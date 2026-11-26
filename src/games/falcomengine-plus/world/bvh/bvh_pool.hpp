@@ -1199,6 +1199,13 @@ struct PoolStats {
   uint64_t albedo_sliced_copies_freed = 0u;  // albedo-only copies freed once their texture was sliced
   uint64_t albedo_dead_freed = 0u;      // albedo-only copies freed when the game destroyed their texture
   uint64_t albedo_dead_textures = 0u;   // sliced textures the game destroyed
+  uint64_t albedo_jobs = 0u;            // ready albedo source jobs in SyncLiveAlbedo (gauge)
+  uint64_t albedo_can_blit_false = 0u;  // SyncLiveAlbedo presents where EnsureAlbedoGpu returned false
+  uint64_t albedo_acquired = 0u;        // albedo atlas slices acquired in SyncLiveAlbedo
+  uint64_t albedo_blit_ok = 0u;         // albedo atlas blits that succeeded
+  uint64_t albedo_blit_fail = 0u;       // albedo atlas blits that failed
+  uint64_t albedo_purged_unused = 0u;   // albedo atlas slices purged because no material used them
+  uint64_t albedo_post_blit_freed = 0u;  // albedo-only copies freed immediately after a successful blit
   uint64_t albedo_meshes_with_uvs = 0u;  // gauges from the pool snapshot in SyncLiveAlbedo
   uint64_t albedo_meshes_total = 0u;
   uint64_t uv_refresh_queued = 0u;
@@ -4301,7 +4308,7 @@ inline uint64_t CapturePoolAlphaSource(reshade::api::device* device, reshade::ap
   uint32_t proxy_width = desc.texture.width;
   uint32_t proxy_height = desc.texture.height;
   uint32_t source_mip = 0u;
-  if (albedo && desc.texture.levels > 1u) {
+  if (albedo && pt::g_pt_atlas_copy_mip > 0.5f && desc.texture.levels > 1u) {
     for (uint32_t level = 0u; level < desc.texture.levels; ++level) {
       const uint32_t width = (std::max)(1u, desc.texture.width >> level);
       if (width < 256u) break;
@@ -8090,6 +8097,14 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
       << ", \"albedo_meshes_with_uvs\": " << stats.albedo_meshes_with_uvs
       << ", \"albedo_meshes_total\": " << stats.albedo_meshes_total
       << ", \"albedo_dead_freed\": " << stats.albedo_dead_freed
+      << ", \"albedo_jobs\": " << stats.albedo_jobs
+      << ", \"albedo_can_blit_false\": " << stats.albedo_can_blit_false
+      << ", \"albedo_acquired\": " << stats.albedo_acquired
+      << ", \"albedo_blit_ok\": " << stats.albedo_blit_ok
+      << ", \"albedo_blit_fail\": " << stats.albedo_blit_fail
+      << ", \"albedo_purged_unused\": " << stats.albedo_purged_unused
+      << ", \"albedo_post_blit_freed\": " << stats.albedo_post_blit_freed
+      << ", \"albedo_copy_mip\": " << (pt::g_pt_atlas_copy_mip > 0.5f ? "true" : "false")
       << ", \"albedo_live_list\": [";
   for (size_t i = 0; i < albedo_live_list.size(); ++i) {
     const PoolAlbedoSourceDump& entry = albedo_live_list[i];

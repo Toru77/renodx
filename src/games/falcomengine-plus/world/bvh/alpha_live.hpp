@@ -336,6 +336,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     gpu.sources = static_cast<uint32_t>(albedo.slice_of_texture.size());
     g_pool.stats.albedo_live_sources = g_pool.albedo_live_sources;
     g_pool.stats.albedo_textures_sliced = static_cast<uint64_t>(albedo.slice_of_texture.size());
+    g_pool.stats.albedo_jobs = static_cast<uint64_t>(sources.size());
     gpu.slices_used = albedo.slices.used;
     gpu.materials_used = albedo.material_table.used;
     gpu.keys_mapped = static_cast<uint32_t>(albedo.material_of_key.size());
@@ -354,7 +355,9 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       break;
     }
   }
+  const uint64_t can_blit_false = (can_blit ? 0u : 1u);
   uint32_t pending = 0u;
+  uint64_t acquired = 0u;
   if (can_blit) {
     for (AlbedoSourceJob& job : sources) {
       if (albedo.slice_of_texture.count(job.texture) != 0u || dead_textures.count(job.texture) != 0u) continue;
@@ -368,6 +371,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       job.blit = true;
       albedo.slice_of_texture[job.texture] = job.slice;
       pending += 1u;
+      acquired += 1u;
     }
   }
 
@@ -477,6 +481,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
   for (const auto& entry : albedo.material_of_key) {
     slices_in_use.insert(albedo.material_table.entries[entry.second].gpu.slice);
   }
+  uint64_t purged_unused = 0u;
   for (auto it = albedo.slice_of_texture.begin(); it != albedo.slice_of_texture.end();) {
     if (slices_in_use.count(it->second) != 0u) {
       ++it;
@@ -484,6 +489,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     }
     albedo.quarantine.emplace_back(it->second, frame);
     it = albedo.slice_of_texture.erase(it);
+    purged_unused += 1u;
     mappings_changed = true;
   }
   for (auto it = albedo.quarantine.begin(); it != albedo.quarantine.end();) {
@@ -500,6 +506,9 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     g_pool.albedo_material_keys.clear();
     for (const auto& [key, index] : albedo.material_of_key) g_pool.albedo_material_keys.insert(key);
     g_pool.stats.albedo_textures_sliced = static_cast<uint64_t>(albedo.slice_of_texture.size());
+    g_pool.stats.albedo_can_blit_false += can_blit_false;
+    g_pool.stats.albedo_acquired += acquired;
+    g_pool.stats.albedo_purged_unused += purged_unused;
   }
   if (mappings_changed) data->store_version += 1u;
   {
@@ -572,6 +581,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
         g_pool.albedo_material_keys.clear();
         for (const auto& [key, index] : albedo.material_of_key) g_pool.albedo_material_keys.insert(key);
         g_pool.stats.albedo_textures_sliced = static_cast<uint64_t>(albedo.slice_of_texture.size());
+        g_pool.stats.albedo_blit_fail += 1u;
       }
       renodx::utils::log::w("[world-bvh] albedo atlas: slice ", slice, " for source ", job.source, " not written: ", error);
       continue;
@@ -584,8 +594,10 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       if (source_it != g_pool.alpha_sources.end() && source_it->second.proxy.handle == job.proxy.handle
           && source_it->second.albedo_only) {
         free_albedo_only_source(job.source, source_it->second);
+        g_pool.stats.albedo_post_blit_freed += 1u;
         g_pool.alpha_sources.erase(source_it);
       }
+      g_pool.stats.albedo_blit_ok += 1u;
     }
     blits += 1u;
   }

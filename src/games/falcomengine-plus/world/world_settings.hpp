@@ -797,6 +797,17 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       },
   });
   settings->push_back(new Setting{
+      .key = "PtMaterialAtlasCopyMip",
+      .binding = &pt::g_pt_atlas_copy_mip,
+      .value_type = SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .label = "Material Atlas Downsampled Copies",
+      .section = "Path Tracing Debug",
+      .tooltip = "Off (default): copies mip 0 of albedo textures. On: copies a downsampled mip (>=256 px wide) to reduce proxy memory.",
+      .labels = {"Off", "On"},
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
       .key = "RtxdiScenePrepStatus",
       .value_type = SettingValueType::CUSTOM,
       .can_reset = false,

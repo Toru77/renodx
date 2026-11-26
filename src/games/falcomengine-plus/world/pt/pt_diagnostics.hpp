@@ -87,6 +87,8 @@ inline std::string SerializePtReport() {
   uint64_t uv_refresh_queued = 0u, uv_refresh_done = 0u, uv_refresh_mismatch = 0u, uv_refresh_skipped = 0u;
   uint64_t unready_freed = 0u, meshes_with_uvs = 0u, meshes_total = 0u;
   uint64_t sliced_freed = 0u, dead_textures = 0u, dead_freed = 0u;
+  uint64_t jobs = 0u, can_blit_false = 0u, acquired = 0u, blit_ok = 0u, blit_fail = 0u, purged_unused = 0u,
+           post_blit_freed = 0u;
   {
     std::lock_guard lock(bvh::g_pool.mutex);
     atlas = bvh::g_pool.albedo_gpu;
@@ -108,6 +110,13 @@ inline std::string SerializePtReport() {
     dead_freed = stats.albedo_dead_freed;
     meshes_with_uvs = stats.albedo_meshes_with_uvs;
     meshes_total = stats.albedo_meshes_total;
+    jobs = stats.albedo_jobs;
+    can_blit_false = stats.albedo_can_blit_false;
+    acquired = stats.albedo_acquired;
+    blit_ok = stats.albedo_blit_ok;
+    blit_fail = stats.albedo_blit_fail;
+    purged_unused = stats.albedo_purged_unused;
+    post_blit_freed = stats.albedo_post_blit_freed;
   }
   out << "atlas: sources " << atlas.sources << "; slices " << atlas.slices_used << "/" << kAlbedoAtlasSlices
       << "; materials " << atlas.materials_used << "/" << kAlbedoMaterials
@@ -119,6 +128,9 @@ inline std::string SerializePtReport() {
       << "; uv over cap " << uv_over_cap << "; uv refresh " << uv_refresh_queued << "/" << uv_refresh_done << "/"
       << uv_refresh_mismatch << "/" << uv_refresh_skipped << "; unready freed " << unready_freed
       << "; sliced freed " << sliced_freed << "; dead textures " << dead_textures << "; dead freed " << dead_freed
+      << "; jobs " << jobs << "; acquired " << acquired << "; blit ok/fail " << blit_ok << "/" << blit_fail
+      << "; purged " << purged_unused << "; post-blit freed " << post_blit_freed << "; can_blit false "
+      << can_blit_false << "; copy mip " << (g_pt_atlas_copy_mip > 0.5f ? "on" : "off")
       << "; static meshes with UVs " << meshes_with_uvs << "/" << meshes_total << "\n";
   out << "gpu_lock_drops: " << p.gpu_lock_drops << "\n";
   out << "gpu_writes: " << p.gpu_writes << "\n";
