@@ -332,19 +332,9 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
         ++it;
       }
     }
-    PoolAlbedoGpuStats& gpu = g_pool.albedo_gpu;
-    gpu.sources = static_cast<uint32_t>(albedo.slice_of_texture.size());
     g_pool.stats.albedo_live_sources = g_pool.albedo_live_sources;
     g_pool.stats.albedo_textures_sliced = static_cast<uint64_t>(albedo.slice_of_texture.size());
     g_pool.stats.albedo_jobs = static_cast<uint64_t>(sources.size());
-    gpu.slices_used = albedo.slices.used;
-    gpu.materials_used = albedo.material_table.used;
-    gpu.keys_mapped = static_cast<uint32_t>(albedo.material_of_key.size());
-    gpu.cap_refused_slices = albedo.cap_refused_slices;
-    gpu.cap_refused_materials = albedo.cap_refused_materials;
-    gpu.copies = g_pool.stats.albedo_source_copies;
-    gpu.refused = g_pool.stats.albedo_source_refused;
-    gpu.tlas_albedo_instances = data->live.tlas_albedo_instances;
   }
 
   // A source whose GPU objects cannot be made keeps its copy (still in the map): it is retried at the next present.
@@ -509,6 +499,16 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     g_pool.stats.albedo_can_blit_false += can_blit_false;
     g_pool.stats.albedo_acquired += acquired;
     g_pool.stats.albedo_purged_unused += purged_unused;
+    PoolAlbedoGpuStats& gpu = g_pool.albedo_gpu;
+    gpu.sources = static_cast<uint32_t>(albedo.slice_of_texture.size());
+    gpu.slices_used = albedo.slices.used;
+    gpu.materials_used = albedo.material_table.used;
+    gpu.keys_mapped = static_cast<uint32_t>(albedo.material_of_key.size());
+    gpu.cap_refused_slices = albedo.cap_refused_slices;
+    gpu.cap_refused_materials = albedo.cap_refused_materials;
+    gpu.copies = g_pool.stats.albedo_source_copies;
+    gpu.refused = g_pool.stats.albedo_source_refused;
+    gpu.tlas_albedo_instances = data->live.tlas_albedo_instances;
   }
   if (mappings_changed) data->store_version += 1u;
   {
@@ -670,7 +670,6 @@ inline void SyncLiveAlpha(reshade::api::device* device, reshade::api::command_li
   }
   if (!on) {
     DestroyAlphaGpu(device, data);
-    SyncLiveAlbedo(device, cmd_list, data, frame);
     return;
   }
 
@@ -822,6 +821,5 @@ inline void SyncLiveAlpha(reshade::api::device* device, reshade::api::command_li
   }
   alpha.blits += blits;
   alpha.blits_frame = blits;
-  SyncLiveAlbedo(device, cmd_list, data, frame);
 }
 }  // namespace falcom_world::bvh

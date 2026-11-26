@@ -2550,6 +2550,8 @@ inline void UpdateLiveBvh(reshade::api::device* device, reshade::api::command_qu
     RefreshLiveMeshUvs(device, cmd_list, data);
     stage.Set("live bvh: alpha");
     SyncLiveAlpha(device, cmd_list, data, frame);
+    stage.Set("live bvh: albedo");
+    SyncLiveAlbedo(device, cmd_list, data, frame);
     stage.Set("live bvh: tlas");
     const PoolRegion region = CurrentPoolRegion();
     const char* change = LiveTlasChange(*data, revision, visibility_revision, region);
