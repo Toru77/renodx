@@ -429,6 +429,9 @@ constexpr uint32_t kSwizzleZZZW = 0xEAu;  // .x=z .y=z .z=z .w=w (velocity rV.zz
 // Number of prev-World slots the rigid VS probes for nearest-translation selection.
 // MUST equal kRigidPrevWorldSlots in addon.cpp.
 constexpr uint32_t kRigidWorldSlots = 4u;
+// Nearest prev-match reject: candidates farther than 0.5 units (dist^2 0.25f)
+// are another instance -> fall back to the current transform (zero object motion).
+constexpr uint32_t kNearestMatchMaxDist2 = 0x3E800000u;  // 0.25f
 // Number of prev-bone SRV slots the skinned VS probes for nearest-root-bone
 // selection. MUST equal kBoneSlots in addon.cpp.
 constexpr uint32_t kBoneSlots = 4u;
@@ -2159,7 +2162,7 @@ inline bool PatchSkinnedVertexShader(std::vector<std::byte>& data, uint32_t* out
       EmitAdd(body, rCurAcc, 0x7u, rCurAcc, kSwizzleXYZW, rEye, kSwizzleXYZW);
     }
     if (!no_bind && !minimal) {
-      EmitMovImm1(body, rCmp, 0x1u, 0x3E800000u);
+      EmitMovImm1(body, rCmp, 0x1u, kNearestMatchMaxDist2);
       EmitLt(body, rCmp, 0x1u, rCmp, kSwizzleXXXX, rBestD, kSwizzleXXXX);
       EmitMovc(body, rAcc, 0xFu, rCmp, kSwizzleXXXX, rCurAcc, kSwizzleXYZW, rAcc, kSwizzleXYZW);
     }
@@ -2408,10 +2411,12 @@ inline bool PatchSkinnedVertexShader(std::vector<std::byte>& data, uint32_t* out
 //   * LightDirForChar (the character directional light - weapons/accessories), or
 //   * BOTH RimLitColor AND WorldViewProjection (rim-lit held items like books and
 //     torches that also cast a dynamic shadow via the pre-multiplied WVP).
-// Every environment VS (walls/floor/ceiling/terrain) declares NONE of these (they
-// use CubeMapIntensity/Fresnel/BlendMulScale2 or plain World instead), so this
-// patcher can never touch walls. Skinned VSs are rejected up front
-// (BLENDINDICES/BLENDWEIGHTS) so they stay on the existing Phase B bone path.
+// WorldViewProjection is present in every material $Globals (often [unused]) and
+// RimLitColor in many static props (e.g. lamps), so this gate is broad.
+// Static/many-instance props are made harmless by the nearest-match distance
+// reject and the addon's per-key instance-count gate, not by this gate.
+// Skinned VSs are rejected up front (BLENDINDICES/BLENDWEIGHTS) so they stay on
+// the existing Phase B bone path.
 //
 // Fails closed: rigid + (LightDirForChar | (RimLitColor & WorldViewProjection)) +
 // World@c44 + TEXCOORD10 output + single return are ALL required; the paired PS is
@@ -2459,8 +2464,11 @@ inline bool PatchRigidVertexShader(std::vector<std::byte>& data, uint32_t* out_n
   // RDEF gate: character-attachment signal + World matrix + _Globals.
   // A rigid object is character-attached when it declares LightDirForChar
   // (weapon/accessory) OR both RimLitColor AND WorldViewProjection (rim-lit held
-  // item like a book/torch that casts a dynamic shadow). Walls/environment
-  // declare none of these.
+  // item like a book/torch that casts a dynamic shadow). WorldViewProjection is
+  // present in every material $Globals (often [unused]) and RimLitColor in many
+  // static props (e.g. lamps), so this gate is broad. Static/many-instance props
+  // are made harmless by the nearest-match distance reject and the addon's per-key
+  // instance-count gate, not by this gate.
   const uint8_t* rdef_data =
       reinterpret_cast<const uint8_t*>(data.data()) + rdef->offset + kChunkHeaderSize;
   std::vector<RdefCbuffer> cbs;
@@ -2593,6 +2601,11 @@ inline bool PatchRigidVertexShader(std::vector<std::byte>& data, uint32_t* out_n
     EmitMovImm1(body, rPW, 0x8u, 0x3F800000u);
     EmitMovc(body, rBestW, 0xFu, rCmp, kSwizzleXXXX, rPW, kSwizzleXYZW, rBestW, kSwizzleXYZW);
   }
+  // Reject a far nearest match (another same-mesh instance, or an unwritten/
+  // placeholder slot): use the CURRENT world position -> zero object motion.
+  EmitMovImm1(body, rCmp, 0x1u, kNearestMatchMaxDist2);
+  EmitLt(body, rCmp, 0x1u, rCmp, kSwizzleXXXX, rBestD, kSwizzleXXXX);
+  EmitMovc(body, rBestW, 0xFu, rCmp, kSwizzleXXXX, rW, kSwizzleXYZW, rBestW, kSwizzleXYZW);
   // prevClip = prevVP x rBestW. Full-MV (default): the addon prevVP cbuffer (unjittered
   // prev ViewProjection). Object-only: the game's CURRENT VP (cb0[10..13]).
   const uint32_t vel_cb = options.velocity_full_mv ? cb_slot_vp : globals_slot;
