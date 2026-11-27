@@ -38,7 +38,7 @@ RWTexture2D<float4> g_pt_diffuse : register(u0);
 RWStructuredBuffer<uint64_t> g_pt_sharc_hash : register(u1);
 RWStructuredBuffer<SharcAccumulationData> g_pt_sharc_accumulation : register(u2);
 RWStructuredBuffer<SharcPackedData> g_pt_sharc_resolved : register(u3);
-RWStructuredBuffer<uint> g_pt_counters : register(u6);  // GPU diagnostics: 0 exact G-buffer, 1 cache hit, 2 grey miss (PtHitMaterial)
+RWStructuredBuffer<uint> g_pt_counters : register(u6);  // GPU diagnostics: 0 exact G-buffer, 1 cache hit, 2 grey miss (PtHitMaterial), 52 G-buffer rejected (character mismatch), 53 G-buffer rejected (normal)
 RWTexture2D<float4> g_pt_specular : register(u7);  // traced reflection (rgb), mean hit distance (a)
 #ifndef RTXDI_ENABLE_PRESAMPLING
 #define RTXDI_ENABLE_PRESAMPLING 0
@@ -378,9 +378,15 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
       const float4 world_h = mul(g_pt_inv_view_proj, float4(center.x * 2.0 - 1.0, 1.0 - center.y * 2.0, depth, 1.0));
       if (depth > 0.0 && depth <= 1.0 && abs(world_h.w) > 1e-8
           && length(world_h.xyz / world_h.w - position) <= 0.05 + 0.02 * length(position - g_sharc_camera)) {
-        PtCount(0u);
-        m = PtGBufferMaterial(pixel);
-        if (m.character == (mesh == DYNAMIC_MESH_MARKER)) {
+        const PtMaterial gb = PtGBufferMaterial(pixel);
+        const bool hit_character = mesh == DYNAMIC_MESH_MARKER;
+        if (gb.character != hit_character) {
+          PtCount(52u);
+        } else if (hit_character && !(dot(DecodeFalcomMrtNormalAsGame(g_pt_normal.Load(int3(pixel, 0)).xy), nh) > 0.5)) {
+          PtCount(53u);
+        } else {
+          PtCount(0u);
+          m = gb;
           const uint2 learned = PtLearnedSlot(instance, mesh, prim, position, nh);
           if (learned.y != 0u) {
             const uint2 old = g_pt_learned_albedo[learned.x];
@@ -392,10 +398,10 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
               PtCount(48u);
             }
           }
+          m.debug_source = 0u; m.debug_index = pixel.x | (pixel.y << 16);
+          m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
+          return m;
         }
-        m.debug_source = 0u; m.debug_index = pixel.x | (pixel.y << 16);
-        m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
-        return m;
       }
     }
   }

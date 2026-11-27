@@ -91,6 +91,8 @@ inline std::string SerializePtReport() {
   out << "gpu_learned_static: " << p.gpu_learned_static << "\n";
   out << "gpu_learned_dynamic: " << p.gpu_learned_dynamic << "\n";
   out << "gpu_atlas_characters: " << p.gpu_atlas_characters << "\n";
+  out << "gpu_gbuffer_rejected_character: " << p.gpu_gbuffer_rejected_character << "\n";
+  out << "gpu_gbuffer_rejected_normal: " << p.gpu_gbuffer_rejected_normal << "\n";
   bvh::PoolAlbedoGpuStats atlas;
   uint64_t refused_cap = 0u, refused_frame = 0u, refused_bytes = 0u, refused_type = 0u;
   uint64_t retries = 0u, uv_over_cap = 0u, live_sources = 0u;
