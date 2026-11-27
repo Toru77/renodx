@@ -90,6 +90,7 @@ inline std::string SerializePtReport() {
   out << "gpu_learned_writes: " << p.gpu_learned_writes << "\n";
   out << "gpu_learned_static: " << p.gpu_learned_static << "\n";
   out << "gpu_learned_dynamic: " << p.gpu_learned_dynamic << "\n";
+  out << "gpu_atlas_characters: " << p.gpu_atlas_characters << "\n";
   bvh::PoolAlbedoGpuStats atlas;
   uint64_t refused_cap = 0u, refused_frame = 0u, refused_bytes = 0u, refused_type = 0u;
   uint64_t retries = 0u, uv_over_cap = 0u, live_sources = 0u;
@@ -129,7 +130,7 @@ inline std::string SerializePtReport() {
   }
   out << "atlas: sources " << atlas.sources << "; slices " << atlas.slices_used << "/" << atlas.slices_total << " @" << atlas.slice_size << "px"
       << "; materials " << atlas.materials_used << "/" << kAlbedoMaterials
-      << "; keys " << atlas.keys_mapped << "; tlas_instances " << atlas.tlas_albedo_instances << " (alpha " << atlas.tlas_alpha_albedo_instances << ")"
+      << "; keys " << atlas.keys_mapped << "; tlas_instances " << atlas.tlas_albedo_instances << " (alpha " << atlas.tlas_alpha_albedo_instances << ")" << "; characters " << atlas.character_keys << "/" << atlas.character_uses
       << "; copies " << atlas.copies << "; refused " << atlas.refused
       << "; cap_refused " << atlas.cap_refused_slices << "/" << atlas.cap_refused_materials
       << "; refused cap/frame/bytes/type " << refused_cap << "/" << refused_frame << "/" << refused_bytes << "/"

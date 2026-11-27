@@ -494,6 +494,15 @@ struct PoolAlbedoGpuStats {
   uint32_t tlas_alpha_albedo_instances = 0u;
   uint32_t slices_total = 0u;  // layers of the live atlas (A43b preset)
   uint32_t slice_size = 0u;
+  uint32_t character_keys = 0u;  // A44b: character albedo keys mapped to a material
+  uint32_t character_uses = 0u;  // A44b: character albedo keys a deform capture used within kAlbedoUnreadyFrames
+};
+
+// A44b: a character's t0 base colour as an albedo key (OnDeformCaptureDraw). SyncLiveAlbedo maps it like a static draw
+// key, with scroll 0: the captured UV already carries the scroll.
+struct PoolCharacterAlbedo {
+  uint32_t seen_frame = 0u;  // last frame a captured character draw sampled this texture with this swizzle
+  uint32_t swizzle = 0u;     // cb_tex_swizzle bit 0
 };
 
 // One live albedo-only source copy, for the dump only (published by SyncLiveAlbedo under the pool lock).
@@ -1671,7 +1680,8 @@ struct PoolState {
   bool alpha_sync_logged = false;     // the first SyncLiveAlpha after alpha_foliage was switched on is logged
   std::unordered_set<uint64_t> alpha_source_done;  // draw keys needing no further copy (refused)
   std::unordered_map<uint64_t, uint64_t> albedo_retry_at;  // atlas-only draw key -> frame it may be captured again
-  std::unordered_set<uint64_t> albedo_material_keys;  // mirror of the albedo atlas' mapped keys (read by the retry gate)
+  std::unordered_map<uint64_t, uint32_t> albedo_material_keys;  // the albedo atlas' mapped keys -> material index (retry gates; A44b character materials)
+  std::unordered_map<uint64_t, PoolCharacterAlbedo> albedo_character_keys;  // A44b: character albedo key -> its last use
   std::vector<PoolAlbedoSourceDump> albedo_live_list;  // dump-only copy of the live albedo-only sources
   std::unordered_set<uint64_t> alpha_indirect_keys;  // keys of indirect alpha draws attached to their source (resolve)
   PoolAlphaDumpMaps alpha_maps;  // dump-only copies of the atlas maps (SyncLiveAlpha)
@@ -6982,6 +6992,7 @@ inline void ResetWorldPool() {
   DrainPoolAlphaSources();
   g_pool.albedo_retry_at.clear();
   g_pool.albedo_material_keys.clear();
+  g_pool.albedo_character_keys.clear();
   g_pool.albedo_sliced_textures.clear();
   g_pool.albedo_key_texture.clear();
   g_pool.albedo_dead_textures.clear();

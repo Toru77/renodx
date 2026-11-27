@@ -335,7 +335,7 @@ RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float dist
     if (usable != 0u && smooth_length > 1e-4 && abs(facing) > 0.1 && dot(shading, dir) < 0.0) s.normal = shading;
   }
   s.viewDir = -dir;
-  const PtMaterial m = PtHitMaterial(position, s.geoNormal, instance, mesh, prim, bary);
+  const PtMaterial m = PtHitMaterial(position, s.geoNormal, instance, mesh, prim, vertex, bary);
   s.material.diffuseAlbedo = m.albedo;
   s.material.specularF0 = (m.character || m.reflective) ? m.f0 * m.spec_scale : 0.0;
   if (!m.character && !m.reflective) s.flags |= 32u;

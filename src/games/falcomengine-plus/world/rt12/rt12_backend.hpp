@@ -316,7 +316,7 @@ inline bool Rt12PtDescriptorIsUav(uint32_t index) {
   return false;
 }
 inline constexpr uint32_t kRt12PtConstants = 52u;  // = PtParams cbuffer (world_pt_common.hlsli), 16-byte padded
-inline constexpr uint32_t kRt12PtCounters = 51u;  // GPU PT counters (uint32 each), world_pt_common.hlsli g_pt_counters
+inline constexpr uint32_t kRt12PtCounters = 52u;  // GPU PT counters (uint32 each), world_pt_common.hlsli g_pt_counters
 inline constexpr uint32_t kRt12ReGirDescriptors = 5u;
 inline constexpr uint32_t kRt12ReGirPasses = 3u;
 inline constexpr uint32_t kRt12ReGirConstants = 2u;
@@ -546,6 +546,8 @@ struct Rt12State {
   uint32_t tlas_prebuild_descs = UINT32_MAX;                       // NumDescs of the cached TLAS prebuild sizes (UINT32_MAX: none)
   uint64_t tlas_prebuild_result = 0u, tlas_prebuild_scratch = 0u;  // Align256 of ResultDataMaxSizeInBytes and ScratchDataSizeInBytes
   reshade::api::pipeline noise_pipeline = {0u}, carrier_pipeline = {0u}, records_carrier_pipeline = {0u};
+  reshade::api::resource character_materials = {0u};  // A44b: D3D11 StructuredBuffer<uint4>[kDynamicMaxObjects] (vertex base, end, albedo material + 1): carrier t12
+  reshade::api::resource_view character_materials_srv = {0u};
   uint64_t noise_source = 0u;  // isfast view handle last copied into `noise`
   uint64_t pt_noise_source = 0u;
   reshade::api::resource atlas_source = {0u};
@@ -1137,6 +1139,7 @@ inline void TeardownRt12(const char* why) {
     denoise::DestroyComputePipeline(s.device, slot.pack_inputs);
     denoise::DestroyComputePipeline(s.device, slot.pack_records);
   }
+  bvh::DestroyBuffer(s.device, &s.character_materials_srv, &s.character_materials);
   DestroyRt12Pipelines(s.device, s);
   compute::DestroyPassLayoutTables(s.device, &s.scene_bindings);
   renodx::utils::log::i("[world-rt12] teardown (", why, ")");
@@ -2391,6 +2394,12 @@ inline SceneTransactionResult RunSceneTransaction(reshade::api::device* device, 
                                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, s.dynamic_attributes))) {
       return fallback(Rt12Reason::TargetFailed);
     }
+    if (s.character_materials.handle == 0u
+        && !bvh::CreatePoolBuffer(device, nullptr, bvh::kDynamicMaxObjects * 16u, 16u, &s.character_materials,
+                                  &s.character_materials_srv,
+                                  reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::copy_dest)) {
+      return fallback(Rt12Reason::TargetFailed);
+    }
   }
   Rt12Shared& records_carrier = (gc ? s.gc_records : s.records);
   const uint32_t records_height = (gc ? kRt12GcRecordCarrierHeight : kRt12RecordCarrierHeight);
@@ -2492,13 +2501,32 @@ inline SceneTransactionResult RunSceneTransaction(reshade::api::device* device, 
   }
 
   // 10b. D3D11 carrier: the characters' arena vertices [0, vertex_end) into the shared RGBA32_UINT carrier (t10 = arena).
+  // A44b: t12 lists the characters with a mapped albedo material (vertex base, end, material + 1), sorted by base; the
+  // carrier writes material + 1 into attribute w bits 1..12 of their vertices (0 = none: the PT falls back to learned albedo).
   if (!characters.empty()) {
+    std::array<std::array<uint32_t, 4>, bvh::kDynamicMaxObjects> character_materials = {};
+    uint32_t character_material_count = 0u;
+    {
+      std::lock_guard<std::mutex> lock(bvh::g_pool.mutex);
+      for (const bvh::DynamicCharacter& character : characters) {
+        if (character.albedo_key == 0u) continue;
+        const auto material = bvh::g_pool.albedo_material_keys.find(character.albedo_key);
+        if (material == bvh::g_pool.albedo_material_keys.end()) continue;
+        if (character_material_count >= bvh::kDynamicMaxObjects) break;
+        character_materials[character_material_count] = {character.vertex_base, character.vertex_base + 3u * character.triangles,
+                                                          material->second + 1u, 0u};
+        character_material_count += 1u;
+      }
+    }
+    std::sort(character_materials.begin(), character_materials.begin() + character_material_count);
+    device->update_buffer_region(character_materials.data(), s.character_materials, 0u, sizeof(character_materials));
     reshade::api::resource_view srvs[compute::kPassSrvCount] = {};
     srvs[10] = arena_srv;
     srvs[11] = attributes_srv;
+    srvs[12] = s.character_materials_srv;
     const reshade::api::resource_view uav_views[compute::kPassUavCount] = {s.carrier.uav11, s.attribute_carrier.uav11};
     bind_pass(s.carrier_pipeline, srvs, uav_views);
-    const uint32_t carrier_push[compute::kPassPushConstantCount] = {static_cast<uint32_t>(vertex_end)};
+    const uint32_t carrier_push[compute::kPassPushConstantCount] = {static_cast<uint32_t>(vertex_end), character_material_count};
     cmd_list->push_constants(DS::all_compute, rd.layout, 3, 0, compute::kPassPushConstantCount, carrier_push);
     cmd_list->dispatch(static_cast<uint32_t>((vertex_end + 63u) / 64u), 1u, 1u);
     compute::NullComputeSlots(cmd_list, compute::kPassSrvCount, compute::kPassUavCount, 0u);

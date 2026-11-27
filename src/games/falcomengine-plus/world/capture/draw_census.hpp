@@ -798,7 +798,7 @@ struct WorldDrawCallback {
       const bvh::PoolCpuTimer probe_timer{&bvh::g_perf_gate.block_us[bvh::kPerfBlockDeformProbeDraw]};
       bvh::OnDeformProbeDraw(device, context.cmd_list, record);
     }
-    bvh::OnDeformCaptureDraw(device, context.cmd_list, record);
+    bvh::OnDeformCaptureDraw(device, context.cmd_list, record, cl_data);
     return {};
   }
 

@@ -31,6 +31,7 @@ inline constexpr uint8_t kTraitNearFade = 2u;          // pixel: applies the map
 inline constexpr uint8_t kTraitCameraView = 4u;        // vertex: projects with the scene camera (VsView::Camera)
 inline constexpr uint8_t kTraitLightView = 8u;         // vertex: projects with the light (VsView::Light)
 inline constexpr uint8_t kTraitAlphaMaterial = 16u;   // pixel: alpha-tested with the contract texture/material layout
+inline constexpr uint8_t kTraitAlbedoTexture = 32u;   // pixel: declares the contract base colour texture t0 (kAlphaTexSlot)
 
 struct ShaderTraits {
   uint8_t cls = 0u;    // VsClass or PsClass, by the map it lives in
@@ -104,6 +105,9 @@ inline void OnInitPipelineClassify(
       if (view == VsView::Light) traits.flags |= kTraitLightView;
     } else if (UsesContractNearFade(reflection)) {
       traits.flags |= kTraitNearFade;
+    }
+    if (!vertex && reflection.FindResource(dxbc::kInputTexture, kAlphaTexSlot) != nullptr) {
+      traits.flags |= kTraitAlbedoTexture;
     }
     if (!vertex && traits.cls == static_cast<uint8_t>(PsClass::AlphaTested)) {
       int32_t threshold_offset = -1;

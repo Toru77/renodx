@@ -47,10 +47,15 @@
 #include <include/reshade.hpp>
 
 #include "../../../../utils/log.hpp"
+#include "../capture/cb_tracking.hpp"
+#include "../capture/cb_value_tracker.hpp"
+#include "../contract/shader_registry.hpp"
 #include "../debug/pool_log_gate.hpp"
 #include "../debug/pool_stage.hpp"
+#include "../pt/pt_state.hpp"
 #include "../world_state.hpp"
 #include "bvh_build.hpp"
+#include "bvh_pool.hpp"
 #include "bvh_resources.hpp"
 #include "deform_probe.hpp"
 #include "gpu_timer.hpp"
@@ -325,6 +330,7 @@ struct DynamicCapture {
   uint32_t first_instance = 0u;
   bool skinned = false;  // VsClass::Skinned: the character set traced by the DXR scene transaction and RTXDI
   bool attributes = false;  // A44a: stream-output slot 1 wrote NORMAL and UV for these vertices
+  uint64_t albedo_key = 0u;  // A44b: albedo key of its t0 texture and swizzle (albedo_character_keys), 0 = none
 };
 
 struct DynamicCaptureShader {
@@ -366,6 +372,7 @@ struct DynamicCharacter {
   uint32_t vertex_base = 0u;  // first float3 vertex in the arena (this frame)
   uint32_t triangles = 0u;
   bool attributes = false;    // DynamicCapture::attributes
+  uint64_t albedo_key = 0u;  // DynamicCapture::albedo_key
 };
 
 // An identity traced at the previous present and not traced at this one (world_deform_live.json).
@@ -498,7 +505,8 @@ inline void CountDynamicSkip(DynamicSkip skip) { g_deform_live.stats.skips[stati
 
 // Draw event, after the probe. Captures the draw's world-space triangles.
 inline void OnDeformCaptureDraw(
-    reshade::api::device* device, reshade::api::command_list* cmd_list, const DrawRecord& draw) {
+    reshade::api::device* device, reshade::api::command_list* cmd_list, const DrawRecord& draw,
+    const WorldCommandListData* cl_data) {
   const PoolCpuTimer cpu_timer{&g_deform_live.cpu_us};
   if (!g_deform_live.enabled.load(std::memory_order_relaxed)) return;
   if (device == nullptr || cmd_list == nullptr) return;
@@ -614,6 +622,41 @@ inline void OnDeformCaptureDraw(
     cmd_list->bind_stream_output_buffers(0u, slots, no_targets, no_offsets, nullptr, nullptr, nullptr);
     cmd_list->bind_pipeline(stages, reshade::api::pipeline{0u});
   }
+  // A44b: a character draw with captured UVs whose pixel shader declares t0 registers that base colour (texture + b10
+  // swizzle bit 0) as an albedo key. SyncLiveAlbedo gives the texture a slice and the key a material with scroll 0 (the
+  // UV already carries it); the copy is retried like an atlas-only static key. An unreadable swizzle skips the draw.
+  const bool skinned = static_cast<contract::VsClass>(traits.cls) == contract::VsClass::Skinned;
+  uint64_t albedo_key = 0u;
+  if (state == DeformSkip::None && skinned && attributes && cl_data != nullptr && pt::g_pt_material_atlas > 0.5f
+      && cl_data->ps_srv_view[contract::kAlphaTexSlot].handle != 0u
+      && (contract::LookupPixelTraits(draw.ps_pipeline).flags & contract::kTraitAlbedoTexture) != 0u) {
+    stage.Set("deform capture: albedo");
+    const reshade::api::resource_view view = cl_data->ps_srv_view[contract::kAlphaTexSlot];
+    const reshade::api::resource texture = device->get_resource_from_view(view);
+    const reshade::api::resource swizzle_cb = cl_data->ps_cb[contract::kAlphaSwizzleSlot];
+    uint32_t swizzle = 0u;
+    const bool swizzle_read = swizzle_cb.handle == 0u
+                              || (cl_data->ps_cb_offset[contract::kAlphaSwizzleSlot] == 0u
+                                  && ReadTrackedCbBytes(cmd_list, swizzle_cb, &swizzle, sizeof(swizzle)));
+    if (texture.handle != 0u && swizzle_read) {
+      swizzle &= 1u;  // the shader reads bit 0 only
+      albedo_key = PoolMix(PoolMix(0xA44B0000u, texture.handle), swizzle);  // seeded apart from pool draw keys
+      bool capture_due = false;
+      {
+        std::lock_guard<std::mutex> lock(g_pool.mutex);
+        g_pool.albedo_character_keys[albedo_key] = {.seen_frame = draw.frame, .swizzle = swizzle};
+        const auto retry = g_pool.albedo_retry_at.find(albedo_key);
+        capture_due = g_pool.albedo_material_keys.count(albedo_key) == 0u && g_pool.alpha_key_source.count(albedo_key) == 0u
+                      && (retry == g_pool.albedo_retry_at.end() || retry->second <= draw.frame);
+        if (capture_due) {
+          g_pool.albedo_retry_at[albedo_key] = draw.frame + kAlbedoRetryFrames;
+        }
+      }
+      if (capture_due) {
+        CapturePoolAlphaSource(device, cmd_list, albedo_key, view.handle, true, true);
+      }
+    }
+  }
   std::lock_guard<std::mutex> lock(g_deform_live.mutex);
   if (state != DeformSkip::None) return CountDynamicSkip(DynamicSkip::GameState);
   if (g_deform_live.capture_frame != draw.frame) return;  // the frame was reset meanwhile
@@ -630,8 +673,9 @@ inline void OnDeformCaptureDraw(
   capture.index_count = draw.index_count;
   capture.instance_count = instances;
   capture.first_instance = draw.first_instance;
-  capture.skinned = static_cast<contract::VsClass>(traits.cls) == contract::VsClass::Skinned;
+  capture.skinned = skinned;
   capture.attributes = attributes;
+  capture.albedo_key = albedo_key;
   g_deform_live.captures.push_back(capture);
   g_deform_live.frame_keys.insert(key);
   g_deform_live.stats.captures += 1u;
@@ -1503,7 +1547,7 @@ inline DynamicTraceInputs RefitDeformLiveCharacters(reshade::api::device* device
     for (const DynamicCapture& capture : g_deform_live.captures) {
       if (!capture.skinned) continue;
       if (characters.size() >= kDynamicMaxObjects) break;
-      characters.push_back({.key = capture.key, .vertex_base = capture.vertex_base, .triangles = capture.triangles, .attributes = capture.attributes});
+      characters.push_back({.key = capture.key, .vertex_base = capture.vertex_base, .triangles = capture.triangles, .attributes = capture.attributes, .albedo_key = capture.albedo_key});
     }
   }
   if (characters.empty()) return inputs;
@@ -1540,7 +1584,7 @@ inline DynamicTraceInputs RefitDeformLiveCharacters(reshade::api::device* device
       if (it == g_deform_live.identities.end() || !it->second.resident) continue;
       if (character_objects.size() >= kDynamicMaxObjects) break;
       character_objects.push_back(MakeDynamicObjectGPU(it->second, capture.vertex_base));
-      characters.push_back({.key = capture.key, .vertex_base = capture.vertex_base, .triangles = capture.triangles, .attributes = capture.attributes});
+      characters.push_back({.key = capture.key, .vertex_base = capture.vertex_base, .triangles = capture.triangles, .attributes = capture.attributes, .albedo_key = capture.albedo_key});
     }
     objects_buffer = g_deform_live.lighting_objects_buffer;
     objects_srv = g_deform_live.lighting_objects_srv;

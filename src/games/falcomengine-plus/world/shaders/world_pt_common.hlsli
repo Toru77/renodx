@@ -83,7 +83,7 @@ RWTexture2D<uint4> g_pt_sun_detail : register(u16);
 RWTexture2D<float4> g_pt_sun_visibility : register(u17);
 RWTexture2D<float4> g_pt_initial_color : register(u18);
 RWStructuredBuffer<uint2> g_pt_learned_albedo : register(u19);  // A42c: uint2(tag, rgb8 | count << 24), g_mat_capacity slots
-StructuredBuffer<uint4> g_rt12_dynamic_attributes : register(t60);  // A44a: per character carrier vertex: x octahedral normal snorm16x2, y/z asuint(uv incl. scroll), w bit 0 normal usable (other bits reserved for A44b)
+StructuredBuffer<uint4> g_rt12_dynamic_attributes : register(t60);  // A44a: per character carrier vertex: x octahedral normal snorm16x2, y/z asuint(uv incl. scroll), w bit 0 normal usable, bits 1..12 albedo material + 1 (A44b, 0 = none)
 #define RTXDI_PT_SAMPLE_ID_TEXTURE g_pt_sample_id
 #define RTXDI_PT_DUPLICATION_MAP g_pt_duplication_map
 #define RTXDI_PT_SMOOTHED_DUPLICATION_MAP g_pt_smoothed_duplication
@@ -261,43 +261,58 @@ bool PtCacheMaterial(float3 position, float3 nh, out PtMaterial m) {
   m.debug_source = 1u; m.debug_index = index;
   return true;
 }
-// Albedo at a static mesh hit from the atlas: the instance descriptor's header.w carries slice + 1 (0 = no slice).
-bool PtAtlasAlbedo(uint instance, uint mesh, uint prim, float2 bary, out float3 albedo) {
+// Albedo from the atlas at a hit. A static mesh: its instance descriptor's header.w carries material + 1 (0 = none), its
+// mesh the UVs. A44b: a character with captured attributes: its carrier vertices carry material + 1 in w bits 1..12 and the
+// UV in y/z with the VS scroll already added, so its material scroll is 0. Bilinear wrap; swizzle bit 0 reads (r, r, r).
+bool PtAtlasAlbedo(uint instance, uint mesh, uint prim, uint vertex, float2 bary, out float3 albedo) {
   albedo = 0.0;
-  if ((instance & DYNAMIC_INSTANCE_FLAG) != 0u || instance == 0xFFFFFFFFu || mesh == 0xFFFFFFFFu || prim == 0xFFFFFFFFu) return false;
-  uint instance_count;
-  uint instance_stride;
-  g_trace_instances.GetDimensions(instance_count, instance_stride);
-  if (instance >= instance_count) return false;
-  const WorldInstanceGPU descriptor = g_trace_instances[instance];
-  if (!isfinite(descriptor.header.w)) return false;
-  const uint slice1 = (uint)descriptor.header.w;
-  uint mesh_count;
-  uint mesh_stride;
-  g_trace_meshes.GetDimensions(mesh_count, mesh_stride);
-  if (slice1 == 0u) {
-    // A42b.1: 45 shadow-only, 46 alpha-tested, 47 camera-visible without UVs; the rest have UVs but no mapped key.
-    PtCount(43u);
-    if (((uint)(descriptor.visibility.z + 0.5) & INSTANCE_CAMERA_VISIBLE) == 0u) PtCount(45u);
-    else if (descriptor.header.z != 0.0) PtCount(46u);
-    else if (mesh < mesh_count && g_trace_meshes[mesh].bbox_min.w == 0.0) PtCount(47u);
-    return false;
+  if (instance == 0xFFFFFFFFu || mesh == 0xFFFFFFFFu || prim == 0xFFFFFFFFu) return false;
+  uint material1;
+  float2 uv;
+  if (mesh == DYNAMIC_MESH_MARKER) {
+    if (vertex == 0xFFFFFFFFu) return false;
+    const uint4 a0 = g_rt12_dynamic_attributes[vertex];
+    const uint4 a1 = g_rt12_dynamic_attributes[vertex + 1u];
+    const uint4 a2 = g_rt12_dynamic_attributes[vertex + 2u];
+    material1 = (a0.w >> 1) & 0xFFFu;
+    if (material1 == 0u) return false;
+    uv = asfloat(a0.yz) * (1.0 - bary.x - bary.y) + asfloat(a1.yz) * bary.x + asfloat(a2.yz) * bary.y;
+  } else {
+    if ((instance & DYNAMIC_INSTANCE_FLAG) != 0u) return false;
+    uint instance_count;
+    uint instance_stride;
+    g_trace_instances.GetDimensions(instance_count, instance_stride);
+    if (instance >= instance_count) return false;
+    const WorldInstanceGPU descriptor = g_trace_instances[instance];
+    if (!isfinite(descriptor.header.w)) return false;
+    material1 = (uint)descriptor.header.w;
+    uint mesh_count;
+    uint mesh_stride;
+    g_trace_meshes.GetDimensions(mesh_count, mesh_stride);
+    if (material1 == 0u) {
+      // A42b.1: 45 shadow-only, 46 alpha-tested, 47 camera-visible without UVs; the rest have UVs but no mapped key.
+      PtCount(43u);
+      if (((uint)(descriptor.visibility.z + 0.5) & INSTANCE_CAMERA_VISIBLE) == 0u) PtCount(45u);
+      else if (descriptor.header.z != 0.0) PtCount(46u);
+      else if (mesh < mesh_count && g_trace_meshes[mesh].bbox_min.w == 0.0) PtCount(47u);
+      return false;
+    }
+    if (mesh >= mesh_count) return false;
+    const WorldMeshGPU mesh_gpu = g_trace_meshes[mesh];
+    const uint index_offset = (uint)mesh_gpu.header.z;
+    const uint index_count = (uint)mesh_gpu.header.w;
+    if (prim * 3u + 2u >= index_count) return false;
+    const uint i0 = g_trace_indices[index_offset + prim * 3u + 0u];
+    const uint i1 = g_trace_indices[index_offset + prim * 3u + 1u];
+    const uint i2 = g_trace_indices[index_offset + prim * 3u + 2u];
+    uv = MeshHitUv(mesh_gpu.bbox_min.w, i0, i1, i2, bary);
   }
+  if (!all(isfinite(uv))) return false;
   uint material_count;
   uint material_stride;
   g_albedo_materials.GetDimensions(material_count, material_stride);
-  if (slice1 > material_count) return false;
-  if (mesh >= mesh_count) return false;
-  const WorldMeshGPU mesh_gpu = g_trace_meshes[mesh];
-  const uint index_offset = (uint)mesh_gpu.header.z;
-  const uint index_count = (uint)mesh_gpu.header.w;
-  if (prim * 3u + 2u >= index_count) return false;
-  const uint i0 = g_trace_indices[index_offset + prim * 3u + 0u];
-  const uint i1 = g_trace_indices[index_offset + prim * 3u + 1u];
-  const uint i2 = g_trace_indices[index_offset + prim * 3u + 2u];
-  const float2 uv = MeshHitUv(mesh_gpu.bbox_min.w, i0, i1, i2, bary);
-  if (!all(isfinite(uv))) return false;
-  const AlbedoMaterialGPU material = g_albedo_materials[slice1 - 1u];
+  if (material1 > material_count) return false;
+  const AlbedoMaterialGPU material = g_albedo_materials[material1 - 1u];
   uint atlas_width;
   uint atlas_height;
   uint atlas_slices;
@@ -316,6 +331,7 @@ bool PtAtlasAlbedo(uint instance, uint mesh, uint prim, float2 bary, out float3 
   const float3 c01 = g_albedo_atlas.Load(int4(x0, y1, material.slice, 0)).rgb;
   const float3 c11 = g_albedo_atlas.Load(int4(x1, y1, material.slice, 0)).rgb;
   albedo = saturate(lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y));
+  if ((material.swizzle & 1u) != 0u) albedo = albedo.rrr;  // cb_tex_swizzle bit 0: a single-channel texture
   return true;
 }
 // A42c learned albedo: a character triangle (20-bit id from the TLAS InstanceID, local triangle) or a 25 cm world cell and face
@@ -342,8 +358,8 @@ uint2 PtLearnedSlot(uint instance, uint mesh, uint prim, float3 position, float3
   return uint2(PtHash(tag) & (g_mat_capacity - 1u), tag);
 }
 float3 PtLearnedRgb(uint packed) { return float3(packed & 255u, (packed >> 8) & 255u, (packed >> 16) & 255u) * (1.0 / 255.0); }
-// The material at a bounce hit: the G-buffer at the visible surface, then the albedo atlas, then the cache, else grey 0.5.
-PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, uint prim, float2 bary) {
+// The material at a bounce hit: the G-buffer at the visible surface, then the albedo atlas, then (static only) the cache, then learned albedo, else grey 0.5.
+PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, uint prim, uint vertex, float2 bary) {
   PtMaterial m;
   m.albedo = float3(0.5, 0.5, 0.5); m.roughness = 1.0; m.f0 = float3(0.04, 0.04, 0.04); m.spec_scale = 1.0; m.character = false; m.reflective = false;
   m.lamp_scale = 1.0;
@@ -383,45 +399,46 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
       }
     }
   }
-  if (mesh == DYNAMIC_MESH_MARKER) PtCount(42u);
   float3 atlas_albedo;
-  if (PtAtlasAlbedo(instance, mesh, prim, bary, atlas_albedo)) {
-    PtCount(41u);
+  if (mesh == DYNAMIC_MESH_MARKER) {
+    // A44b: a character hit takes its own texture, then its learned triangle colour, then grey; never the 10 cm material
+    // cache. Roughness and F0 are the character constants on every path, as PtGBufferMaterialFrom writes them.
+    PtCount(42u);
+    m.character = true; m.roughness = g_mat_char_roughness; m.f0 = g_mat_char_f0;
+    if (PtAtlasAlbedo(instance, mesh, prim, vertex, bary, atlas_albedo)) {
+      PtCount(41u);
+      PtCount(51u);
+      m.albedo = atlas_albedo;
+      m.debug_source = 5u | 16u;
+      return m;
+    }
+  } else {
+    if (PtAtlasAlbedo(instance, mesh, prim, vertex, bary, atlas_albedo)) {
+      PtCount(41u);
+      PtMaterial cached;
+      if (PtCacheMaterial(position, nh, cached)) { m = cached; PtCount(44u); }  // roughness, F0 and flags stay from the cache when it has an entry
+      m.albedo = atlas_albedo;
+      m.debug_source = 5u;
+      m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
+      return m;
+    }
     PtMaterial cached;
-    if (PtCacheMaterial(position, nh, cached)) { m = cached; PtCount(44u); }  // roughness, F0 and flags stay from the cache when it has an entry
-    m.albedo = atlas_albedo;
-    m.debug_source = 5u;
-    m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
-    return m;
-  }
-  PtMaterial cached;
-  const bool cache_hit = PtCacheMaterial(position, nh, cached);
-  if (cache_hit && mesh != DYNAMIC_MESH_MARKER) {
-    PtCount(1u);
-    m = cached;
-    m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
-    return m;
+    if (PtCacheMaterial(position, nh, cached)) {
+      PtCount(1u);
+      m = cached;
+      m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
+      return m;
+    }
   }
   const uint2 learned = PtLearnedSlot(instance, mesh, prim, position, nh);
   if (learned.y != 0u) {
     const uint2 entry = g_pt_learned_albedo[learned.x];
     if (entry.x == learned.y && (entry.y >> 24) != 0u) {
-      if (mesh == DYNAMIC_MESH_MARKER) {
-        m.character = true; m.roughness = g_mat_char_roughness; m.f0 = g_mat_char_f0;
-        PtCount(50u);
-      } else {
-        PtCount(49u);
-      }
+      PtCount(m.character ? 50u : 49u);
       m.albedo = PtLearnedRgb(entry.y);
       m.debug_source = 6u | (m.character ? 16u : 0u);
       return m;
     }
-  }
-  if (cache_hit) {
-    PtCount(1u);
-    m = cached;
-    m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
-    return m;
   }
   PtCount(2u);
   m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);

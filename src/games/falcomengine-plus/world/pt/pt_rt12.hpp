@@ -407,6 +407,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_learned_writes = values[48];
           pt::g_pt_panel.gpu_learned_static = values[49];
           pt::g_pt_panel.gpu_learned_dynamic = values[50];
+          pt::g_pt_panel.gpu_atlas_characters = values[51];
           pt::g_pt_panel.sparse_sample_active = r.counter_sparse[i];
           pt::g_pt_panel.sparse_selected = values[7];
           pt::g_pt_panel.sparse_valid = values[8];

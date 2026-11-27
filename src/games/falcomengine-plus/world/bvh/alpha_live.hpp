@@ -202,9 +202,9 @@ struct AlbedoSourceJob {
 };
 
 // Fills one albedo atlas slice per source texture and maps every ready draw key to a material entry. Runs on the
-// present thread after SyncLiveAlpha: alpha and albedo share the source copies, but own their slices. Dynamic and
-// character meshes are excluded (they have no UV capture path here); alpha-tested meshes take their colour from the
-// alpha source copy their alpha test reads.
+// present thread after SyncLiveAlpha: alpha and albedo share the source copies, but own their slices. Dynamic meshes
+// are excluded; character keys (A44b, albedo_character_keys) are registered by the deform capture and use scroll 0;
+// alpha-tested meshes take their colour from the alpha source copy their alpha test reads.
 inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_list* cmd_list, BvhDeviceData* data, uint32_t frame) {
   AlbedoGpu& albedo = data->albedo;
   if (pt::g_pt_material_atlas <= 0.5f) {
@@ -230,6 +230,21 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     ReleasePoolAlbedoBudget(source);
     stale.push_back(source.proxy);
   };
+  // A key is ready for the atlas when its static mesh is (resident, with UVs) or when it is a character key (A44b) a deform
+  // capture used within kAlbedoUnreadyFrames; `material` gets its scroll and swizzle. Caller holds g_pool.mutex.
+  const auto ready_material = [&](uint64_t key, AlbedoKeyJob* material) {
+    const auto character = g_pool.albedo_character_keys.find(key);
+    if (character != g_pool.albedo_character_keys.end()) {
+      *material = {.key = key, .scroll = {0.f, 0.f}, .swizzle = character->second.swizzle};
+      return character->second.seen_frame + kAlbedoUnreadyFrames > frame;
+    }
+    const auto mesh_it = g_pool.mesh_by_key.find(key);
+    if (mesh_it == g_pool.mesh_by_key.end() || mesh_it->second >= g_pool.meshes.size()) return false;
+    const WorldMesh& mesh = g_pool.meshes[mesh_it->second];
+    *material = {.key = key, .scroll = {mesh.alpha_state.material.scroll[0], mesh.alpha_state.material.scroll[1]},
+                 .swizzle = mesh.alpha_state.material.swizzle};
+    return ready_uids.count(mesh.uid) != 0u && data->slot_by_uid.count(mesh.uid) != 0u;
+  };
   {
     std::lock_guard<std::mutex> lock(g_pool.mutex);
     for (uint64_t texture : g_pool.albedo_dead_textures) dead_textures.insert(texture);
@@ -250,10 +265,8 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     }
     // A texture-keyed slice outlives its copy: keep the mapping alive while its mesh and slice are alive.
     for (const auto& [key, index] : albedo.material_of_key) {
-      const auto mesh_it = g_pool.mesh_by_key.find(key);
-      if (mesh_it == g_pool.mesh_by_key.end() || mesh_it->second >= g_pool.meshes.size()) continue;
-      const WorldMesh& mesh = g_pool.meshes[mesh_it->second];
-      if (ready_uids.count(mesh.uid) == 0u || data->slot_by_uid.count(mesh.uid) == 0u) continue;
+      AlbedoKeyJob material;
+      if (!ready_material(key, &material)) continue;
       const auto key_texture = albedo.texture_of_key.find(key);
       if (key_texture == albedo.texture_of_key.end() || albedo.slice_of_texture.count(key_texture->second) == 0u) continue;
       ready_keys.insert(key);
@@ -268,15 +281,12 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       if (source.texture_dead) dead_textures.insert(source.texture);
       uint64_t ready_count = 0u;
       for (const uint64_t key : source.keys) {
-        const auto mesh_it = g_pool.mesh_by_key.find(key);
-        if (mesh_it == g_pool.mesh_by_key.end() || mesh_it->second >= g_pool.meshes.size()) continue;
-        const WorldMesh& mesh = g_pool.meshes[mesh_it->second];
-        if (ready_uids.count(mesh.uid) == 0u || data->slot_by_uid.count(mesh.uid) == 0u) continue;
+        AlbedoKeyJob material;
+        if (!ready_material(key, &material)) continue;
         ready_keys.insert(key);
         ready_count += 1u;
         if (source.proxy.handle == 0u) continue;  // its copy is being made (outside the lock)
-        job.keys.push_back({key, {mesh.alpha_state.material.scroll[0], mesh.alpha_state.material.scroll[1]},
-                            mesh.alpha_state.material.swizzle});
+        job.keys.push_back(material);
       }
       albedo_source_ready_counts[source_id] = ready_count;
       if (!job.keys.empty()) sources.push_back(job);
@@ -294,7 +304,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       free_albedo_only_source(it->first, source);
       it = g_pool.alpha_sources.erase(it);
     }
-    // An albedo-only copy whose keys never reach a ready static mesh holds a source budget slot forever.
+    // An albedo-only copy whose keys never reach a ready static mesh or a live character use holds a source budget slot forever.
     // Release it through the same unlink/free path as after a blit and give its keys a fresh retry stamp.
     for (auto it = g_pool.alpha_sources.begin(); it != g_pool.alpha_sources.end();) {
       PoolAlphaSource& source = it->second;
@@ -304,10 +314,8 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       }
       bool any_ready = false;
       for (const uint64_t key : source.keys) {
-        const auto mesh_it = g_pool.mesh_by_key.find(key);
-        if (mesh_it == g_pool.mesh_by_key.end() || mesh_it->second >= g_pool.meshes.size()) continue;
-        const WorldMesh& mesh = g_pool.meshes[mesh_it->second];
-        if (ready_uids.count(mesh.uid) != 0u && data->slot_by_uid.count(mesh.uid) != 0u) {
+        AlbedoKeyJob material;
+        if (ready_material(key, &material)) {
           any_ready = true;
           break;
         }
@@ -347,6 +355,15 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
         it = g_pool.albedo_key_texture.erase(it);
       } else {
         ++it;
+      }
+    }
+    // A44b: character keys unused for kAlbedoUnreadyFrames are forgotten (their mappings are released as unready).
+    for (auto it = g_pool.albedo_character_keys.begin(); it != g_pool.albedo_character_keys.end();) {
+      if (it->second.seen_frame + kAlbedoUnreadyFrames > frame) {
+        ++it;
+      } else {
+        g_pool.albedo_retry_at.erase(it->first);
+        it = g_pool.albedo_character_keys.erase(it);
       }
     }
     g_pool.stats.albedo_live_sources = g_pool.albedo_live_sources;
@@ -430,14 +447,17 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     // Keys mapped without a copy (their texture already has a slice) join the same material table and mirror.
     std::lock_guard<std::mutex> lock(g_pool.mutex);
     for (auto it = g_pool.albedo_key_texture.begin(); it != g_pool.albedo_key_texture.end();) {
-      const auto mesh_it = g_pool.mesh_by_key.find(it->first);
-      if (mesh_it == g_pool.mesh_by_key.end() || mesh_it->second >= g_pool.meshes.size()) {
-        it = g_pool.albedo_key_texture.erase(it);
-        continue;
-      }
-      const WorldMesh& mesh = g_pool.meshes[mesh_it->second];
-      if (ready_uids.count(mesh.uid) == 0u || data->slot_by_uid.count(mesh.uid) == 0u) {
-        ++it;
+      AlbedoKeyJob material;
+      if (!ready_material(it->first, &material)) {
+        // Neither a pooled mesh nor a character use: the key is gone. A key waiting for its mesh or slot is kept.
+        const auto mesh_it = g_pool.mesh_by_key.find(it->first);
+        const bool gone = g_pool.albedo_character_keys.count(it->first) == 0u
+                          && (mesh_it == g_pool.mesh_by_key.end() || mesh_it->second >= g_pool.meshes.size());
+        if (gone) {
+          it = g_pool.albedo_key_texture.erase(it);
+        } else {
+          ++it;
+        }
         continue;
       }
       if (albedo.material_of_key.count(it->first) != 0u) {
@@ -449,8 +469,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
         ++it;
         continue;
       }
-      const int32_t index = albedo.material_table.FindOrInsert(slice_it->second, mesh.alpha_state.material.scroll,
-                                                               mesh.alpha_state.material.swizzle);
+      const int32_t index = albedo.material_table.FindOrInsert(slice_it->second, material.scroll, material.swizzle);
       if (index < 0) {
         albedo.cap_refused_materials += 1u;
         ++it;
@@ -511,7 +530,11 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     // The retry gate runs on draw threads under the pool lock; publish the mapped keys under that lock.
     std::lock_guard<std::mutex> lock(g_pool.mutex);
     g_pool.albedo_material_keys.clear();
-    for (const auto& [key, index] : albedo.material_of_key) g_pool.albedo_material_keys.insert(key);
+    uint32_t character_keys = 0u;
+    for (const auto& [key, index] : albedo.material_of_key) {
+      g_pool.albedo_material_keys[key] = index;
+      character_keys += static_cast<uint32_t>(g_pool.albedo_character_keys.count(key));
+    }
     g_pool.stats.albedo_textures_sliced = static_cast<uint64_t>(albedo.slice_of_texture.size());
     g_pool.stats.albedo_can_blit_false += can_blit_false;
     g_pool.stats.albedo_acquired += acquired;
@@ -523,6 +546,8 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     gpu.slice_size = albedo.slice_size;
     gpu.materials_used = albedo.material_table.used;
     gpu.keys_mapped = static_cast<uint32_t>(albedo.material_of_key.size());
+    gpu.character_keys = character_keys;
+    gpu.character_uses = static_cast<uint32_t>(g_pool.albedo_character_keys.size());
     gpu.cap_refused_slices = albedo.cap_refused_slices;
     gpu.cap_refused_materials = albedo.cap_refused_materials;
     gpu.copies = g_pool.stats.albedo_source_copies;
@@ -600,7 +625,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       {
         std::lock_guard<std::mutex> lock(g_pool.mutex);
         g_pool.albedo_material_keys.clear();
-        for (const auto& [key, index] : albedo.material_of_key) g_pool.albedo_material_keys.insert(key);
+        for (const auto& [key, index] : albedo.material_of_key) g_pool.albedo_material_keys[key] = index;
         g_pool.stats.albedo_textures_sliced = static_cast<uint64_t>(albedo.slice_of_texture.size());
         g_pool.stats.albedo_blit_fail += 1u;
       }
