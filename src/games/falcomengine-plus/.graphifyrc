@@ -1,0 +1,8 @@
+# graphify project config for falcomengine-plus
+# HLSL/HLSLI use the C++ tree-sitter extractor so shader functions and call chains
+# are indexed alongside the world/ C++ code (they were previously invisible).
+language.hlsl=.cpp
+language.hlsli=.cpp
+# Slightly wider/deeper queries to follow C++ <-> shader call chains.
+query_budget=3000
+query_depth=3
