@@ -67,7 +67,7 @@ RWTexture2D<float4> g_pt_neighbor_selection_gbuffer : register(u12);
 RWByteAddressBuffer g_pt_neighbor_selection : register(u13);
 Texture2D<float> g_pt_prev_smoothed_duplication : register(t56);
 StructuredBuffer<LightIndexData> g_pt_tiles : register(t57);
-// Albedo atlas (bound at PT heap slots 55/56 by A35a): one RGBA8 slice per static mesh, with a 32-byte material entry.
+// Albedo atlas (bound at PT heap slots 55/56 by A35a): one RGBA8 slice per source texture (size from the bound atlas, A43b), with a 32-byte material entry.
 struct AlbedoMaterialGPU {
     uint slice;
     float2 scroll;
@@ -75,7 +75,6 @@ struct AlbedoMaterialGPU {
     uint uv_slot;
     uint pad[3];
 };
-static const uint kAlbedoSliceSize = 128u;
 Texture2DArray<float4> g_albedo_atlas : register(t58);
 StructuredBuffer<AlbedoMaterialGPU> g_albedo_materials : register(t59);
 RWTexture2D<float4> g_pt_debug_value : register(u14);
@@ -302,10 +301,20 @@ bool PtAtlasAlbedo(uint instance, uint mesh, uint prim, float2 bary, out float3 
   uint atlas_height;
   uint atlas_slices;
   g_albedo_atlas.GetDimensions(atlas_width, atlas_height, atlas_slices);
-  if (atlas_width != kAlbedoSliceSize || atlas_height != kAlbedoSliceSize || material.slice >= atlas_slices) return false;
-  const uint x = min((uint)floor(frac(uv.x + material.scroll.x) * kAlbedoSliceSize), kAlbedoSliceSize - 1u);
-  const uint y = min((uint)floor(frac(1.0 - (uv.y + material.scroll.y)) * kAlbedoSliceSize), kAlbedoSliceSize - 1u);
-  albedo = saturate(g_albedo_atlas.Load(int4(x, y, material.slice, 0)).rgb);
+  if (atlas_width == 0u || atlas_width != atlas_height || material.slice >= atlas_slices) return false;
+  // Bilinear with wrap addressing (A43b): the game samples t0 with wrap, so seam texels blend with the opposite edge.
+  const float2 texel = float2(frac(uv.x + material.scroll.x), frac(1.0 - (uv.y + material.scroll.y))) * atlas_width - 0.5;
+  const float2 origin = floor(texel);
+  const float2 f = texel - origin;
+  const uint x0 = (uint)((int)origin.x + (int)atlas_width) % atlas_width;
+  const uint y0 = (uint)((int)origin.y + (int)atlas_width) % atlas_width;
+  const uint x1 = (x0 + 1u) % atlas_width;
+  const uint y1 = (y0 + 1u) % atlas_width;
+  const float3 c00 = g_albedo_atlas.Load(int4(x0, y0, material.slice, 0)).rgb;
+  const float3 c10 = g_albedo_atlas.Load(int4(x1, y0, material.slice, 0)).rgb;
+  const float3 c01 = g_albedo_atlas.Load(int4(x0, y1, material.slice, 0)).rgb;
+  const float3 c11 = g_albedo_atlas.Load(int4(x1, y1, material.slice, 0)).rgb;
+  albedo = saturate(lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y));
   return true;
 }
 // A42c learned albedo: a character triangle (20-bit id from the TLAS InstanceID, local triangle) or a 25 cm world cell and face

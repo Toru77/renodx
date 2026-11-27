@@ -984,7 +984,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   albedo_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
   albedo_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
   albedo_srv.Texture2DArray.MipLevels = 1u;
-  albedo_srv.Texture2DArray.ArraySize = kAlbedoAtlasSlices;
+  albedo_srv.Texture2DArray.ArraySize = (std::max)(s.albedo_atlas.array_size, 1u);
   set_srv(55u, albedo_texture, albedo_srv);
   set_srv(56u, albedo_on ? s.albedo_materials.Get() : nullptr, Rt12BufferSrv(32u, kAlbedoMaterials));
   D3D12_SHADER_RESOURCE_VIEW_DESC tlas_srv = {};

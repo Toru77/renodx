@@ -320,7 +320,7 @@ struct AlphaGpu {
 // GPU side of the albedo atlas (alpha_live.hpp), owned by BvhDeviceData::albedo. Created when the material atlas is
 // switched on, destroyed when it goes off or the device goes.
 struct AlbedoGpu {
-  reshade::api::resource atlas = {0u};  // Texture2DArray<R8G8B8A8_UNORM>, kAlbedoAtlasSlices layers of 128 x 128
+  reshade::api::resource atlas = {0u};  // Texture2DArray<R8G8B8A8_UNORM>, slice_count layers of slice_size x slice_size (A43b preset)
   reshade::api::resource_view atlas_srv = {0u};
   reshade::api::resource_view atlas_uav = {0u};
   reshade::api::resource materials = {0u};  // AlbedoMaterialGPU per material index (zero-initialised)
@@ -341,6 +341,8 @@ struct AlbedoGpu {
   uint32_t cap_refused_slices = 0u;     // sources refused a slice (the atlas is full)
   uint32_t cap_refused_materials = 0u;  // keys refused a material (the table is full)
   bool failure_logged = false;
+  uint32_t slice_size = 0u;   // texels per slice side of the live atlas (0 = none); set by EnsureAlbedoGpu
+  uint32_t slice_count = 0u;  // its layers
 };
 
 // P2b (bvh_live.hpp ExpandLiveDynamic): the flagged draws of a present. The arena takes their instance slices and args
@@ -609,6 +611,8 @@ inline void DestroyAlbedoGpu(reshade::api::device* device, BvhDeviceData* data) 
   albedo.quarantine.clear();
   albedo.failure_logged = false;
   albedo.blits_frame = 0u;
+  albedo.slice_size = 0u;
+  albedo.slice_count = 0u;
 }
 
 // P2b GPU objects. The pool stops copying into the arena first (under its lock), then the objects go.

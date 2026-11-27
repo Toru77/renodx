@@ -2140,8 +2140,22 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .default_value = 1.f,
       .label = "Material Atlas",
       .section = "Path Tracing",
-      .tooltip = "Captures the t0 texture and UVs of static meshes into a 128x128 albedo atlas (512 slices) for material reads at off-screen hits.",
+      .tooltip = "Captures the t0 texture and UVs of static meshes into an albedo atlas (size: Material Atlas Resolution) for material reads at off-screen hits.",
       .labels = {"Off", "On"},
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
+      .key = "PtMaterialAtlasResolution",
+      .binding = &pt::g_pt_albedo_atlas_preset,
+      .value_type = SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Material Atlas Resolution",
+      .section = "Path Tracing",
+      .tooltip = "Albedo atlas slice size and count. The D3D12 mirror doubles the memory: 64, 128 or 256 MB in total. Switching rebuilds the atlas; textures refill over a few seconds.",
+      .labels = {"128x128 (512 slices)", "256x256 (256 slices)", "256x256 (512 slices)"},
+      .min = 0.f,
+      .max = 2.f,
+      .format = "%d",
       .is_visible = visible,
   });
   settings->push_back(new Setting{

@@ -130,6 +130,7 @@ struct Rt12Shared {  // a D3D11-created shared texture opened in D3D12
   reshade::api::resource_view uav11 = {0u};
   uint32_t width = 0u;
   uint32_t height = 0u;
+  uint32_t array_size = 0u;
 };
 
 struct Rt12Arena {
@@ -982,6 +983,7 @@ inline HRESULT CreateRt12Shared(Rt12State& state, reshade::api::device* device, 
   }
   out->width = width;
   out->height = height;
+  out->array_size = array_size;
   return S_OK;
 }
 
@@ -1418,8 +1420,9 @@ inline bool CreateRt12(reshade::api::device* device) {
     renodx::utils::log::w("[world-rt12] albedo materials not created hr=", renodx::utils::log::AsHex(static_cast<uint32_t>(hr)));
     s.albedo_materials.Reset();
   }
-  hr = CreateRt12Shared(s, device, DXGI_FORMAT_R8G8B8A8_UNORM, kAlbedoSliceSize, kAlbedoSliceSize,
-                        kAlbedoAtlasSlices, false, &s.albedo_atlas);
+  const AlbedoAtlasPreset albedo_preset = AlbedoAtlasPresetOf(pt::g_pt_albedo_atlas_preset);
+  hr = CreateRt12Shared(s, device, DXGI_FORMAT_R8G8B8A8_UNORM, albedo_preset.slice_size, albedo_preset.slice_size,
+                        albedo_preset.slices, false, &s.albedo_atlas);
   if (FAILED(hr)) {
     renodx::utils::log::w("[world-rt12] albedo mirror not created hr=", renodx::utils::log::AsHex(static_cast<uint32_t>(hr)));
     s.albedo_atlas = Rt12Shared{};
@@ -2206,6 +2209,28 @@ inline void OnPresent(reshade::api::device* device) {
   }
 
   // 10b. Albedo atlas mirror (D3D11), on the same shared-texture fence and frame latency as the alpha atlas.
+  if (data != nullptr && data->albedo.atlas.handle != 0u && data->albedo.atlas.handle != s.albedo_source.handle
+      && (s.albedo_atlas.width != data->albedo.slice_size || s.albedo_atlas.array_size != data->albedo.slice_count)) {
+    // A43b: the D3D11 atlas has a new preset. Submitted D3D12 work keeps the old mirror alive until its fence.
+    RetireObject(s, s.last_signal, s.albedo_atlas.texture12);
+    RetireObject(s, s.last_signal, s.albedo_atlas.texture11);
+    if (s.albedo_atlas.srv11.handle != 0u) {
+      s.device->destroy_resource_view(s.albedo_atlas.srv11);
+    }
+    s.albedo_atlas = Rt12Shared{};
+    s.path_trace.water_frame = UINT32_MAX;  // the water pass must not reuse descriptors of the retired mirror
+    s.path_trace.water_frame_inputs = {};
+    const HRESULT rebuilt = CreateRt12Shared(s, s.device, DXGI_FORMAT_R8G8B8A8_UNORM, data->albedo.slice_size,
+                                             data->albedo.slice_size, data->albedo.slice_count, false, &s.albedo_atlas);
+    if (FAILED(rebuilt)) {
+      renodx::utils::log::w("[world-rt12] albedo mirror not rebuilt hr=", renodx::utils::log::AsHex(static_cast<uint32_t>(rebuilt)));
+      s.albedo_atlas = Rt12Shared{};
+      s.albedo_source = data->albedo.atlas;  // no retry until the D3D11 atlas changes again
+    } else {
+      renodx::utils::log::i("[world-rt12] albedo mirror rebuilt ", data->albedo.slice_size, " x ", data->albedo.slice_count);
+      s.albedo_source = {0u};  // forces the copy below
+    }
+  }
   if (s.albedo_atlas.texture11 && data != nullptr && data->albedo.atlas.handle != 0u
       && (data->albedo.atlas.handle != s.albedo_source.handle || data->albedo.blits != s.albedo_blits)) {
     s.ctx11->CopyResource(s.albedo_atlas.texture11.Get(),

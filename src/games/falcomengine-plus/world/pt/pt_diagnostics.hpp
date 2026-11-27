@@ -127,7 +127,7 @@ inline std::string SerializePtReport() {
     purged_unused = stats.albedo_purged_unused;
     post_blit_freed = stats.albedo_post_blit_freed;
   }
-  out << "atlas: sources " << atlas.sources << "; slices " << atlas.slices_used << "/" << kAlbedoAtlasSlices
+  out << "atlas: sources " << atlas.sources << "; slices " << atlas.slices_used << "/" << atlas.slices_total << " @" << atlas.slice_size << "px"
       << "; materials " << atlas.materials_used << "/" << kAlbedoMaterials
       << "; keys " << atlas.keys_mapped << "; tlas_instances " << atlas.tlas_albedo_instances << " (alpha " << atlas.tlas_alpha_albedo_instances << ")"
       << "; copies " << atlas.copies << "; refused " << atlas.refused

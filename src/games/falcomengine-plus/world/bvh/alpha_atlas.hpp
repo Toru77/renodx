@@ -30,9 +30,18 @@ inline constexpr uint32_t kAlphaSliceQuarantineFrames = 16u;  // a released slic
 inline constexpr uint32_t kAlphaOrphanFrames = 600u;  // a keyless copy (indirect draw) is held this many presents for its resolve
 
 // Albedo atlas: one RGBA8 slice per unique t0 source texture, sampled at the hit's UV by the path tracer (A35).
-inline constexpr uint32_t kAlbedoAtlasSlices = 512u;
-inline constexpr uint32_t kAlbedoSliceSize = 128u;
+// Its size is the Material Atlas Resolution preset (A43b); the D3D12 mirror doubles the memory (MB per copy: 32, 64, 128).
+struct AlbedoAtlasPreset {
+  uint32_t slice_size = 0u;  // texels per slice side
+  uint32_t slices = 0u;
+};
+inline constexpr std::array<AlbedoAtlasPreset, 3> kAlbedoAtlasPresets = {{{128u, 512u}, {256u, 256u}, {256u, 512u}}};
+inline constexpr uint32_t kAlbedoAtlasSlicesMax = 512u;  // the largest preset's slices (slice table size)
 inline constexpr uint32_t kAlbedoMaterials = 2048u;  // one entry per (slice, scroll, swizzle)
+
+inline AlbedoAtlasPreset AlbedoAtlasPresetOf(float setting) {
+  return kAlbedoAtlasPresets[static_cast<size_t>(std::clamp(setting, 0.f, 2.f) + 0.5f)];
+}
 
 enum class AlphaUvRangeStatus { NotRequired,
                                 Valid,
@@ -80,11 +89,11 @@ static_assert(sizeof(AlbedoMaterialGPU) == 32u, "AlbedoMaterialGPU is 32 bytes")
 
 // Same bookkeeping as AlphaSliceTable, sized for the albedo atlas. The owner is a source id, not a mesh uid.
 struct AlbedoSliceTable {
-  std::array<uint64_t, kAlbedoAtlasSlices> owner = {};
+  std::array<uint64_t, kAlbedoAtlasSlicesMax> owner = {};
   uint32_t used = 0u;
 
-  int32_t Acquire(uint64_t source_id) {
-    for (uint32_t slice = 0u; slice < kAlbedoAtlasSlices; ++slice) {
+  int32_t Acquire(uint64_t source_id, uint32_t slices) {
+    for (uint32_t slice = 0u; slice < (std::min)(slices, kAlbedoAtlasSlicesMax); ++slice) {
       if (owner[slice] != 0u) continue;
       owner[slice] = source_id;
       used += 1u;
@@ -94,7 +103,7 @@ struct AlbedoSliceTable {
   }
 
   void Release(uint32_t slice) {
-    if (slice >= kAlbedoAtlasSlices || owner[slice] == 0u) return;
+    if (slice >= kAlbedoAtlasSlicesMax || owner[slice] == 0u) return;
     owner[slice] = 0u;
     used -= 1u;
   }

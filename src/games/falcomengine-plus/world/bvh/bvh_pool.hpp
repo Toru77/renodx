@@ -492,6 +492,8 @@ struct PoolAlbedoGpuStats {
   uint64_t refused = 0u;              // material-atlas draws whose source was not copied
   uint32_t tlas_albedo_instances = 0u;
   uint32_t tlas_alpha_albedo_instances = 0u;
+  uint32_t slices_total = 0u;  // layers of the live atlas (A43b preset)
+  uint32_t slice_size = 0u;
 };
 
 // One live albedo-only source copy, for the dump only (published by SyncLiveAlbedo under the pool lock).
@@ -4336,9 +4338,10 @@ inline uint64_t CapturePoolAlphaSource(reshade::api::device* device, reshade::ap
   uint32_t proxy_height = desc.texture.height;
   uint32_t source_mip = 0u;
   if (albedo && desc.texture.levels > 1u) {
+    const uint32_t min_width = 2u * AlbedoAtlasPresetOf(pt::g_pt_albedo_atlas_preset).slice_size;  // smallest mip >= 2x slice (A43b)
     for (uint32_t level = 0u; level < desc.texture.levels; ++level) {
       const uint32_t width = (std::max)(1u, desc.texture.width >> level);
-      if (width < 256u) break;
+      if (width < min_width) break;
       source_mip = level;
       proxy_width = width;
       proxy_height = (std::max)(1u, desc.texture.height >> level);
@@ -8105,7 +8108,7 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
       << ", \"indirect_source_changed\": " << stats.alpha_indirect_source_changed
       << ", \"wind_refused_off\": " << stats.wind_refused_off << ", \"wind_rest_draws\": " << stats.wind_rest_draws
       << ", \"albedo_sources\": " << albedo_gpu.sources
-      << ", \"albedo_slices_used\": " << albedo_gpu.slices_used << ", \"albedo_slices_total\": " << kAlbedoAtlasSlices
+      << ", \"albedo_slices_used\": " << albedo_gpu.slices_used << ", \"albedo_slices_total\": " << albedo_gpu.slices_total << ", \"albedo_slice_size\": " << albedo_gpu.slice_size
       << ", \"albedo_materials_used\": " << albedo_gpu.materials_used << ", \"albedo_materials_total\": " << kAlbedoMaterials
       << ", \"albedo_keys_mapped\": " << albedo_gpu.keys_mapped
       << ", \"albedo_cap_refused_slices\": " << albedo_gpu.cap_refused_slices

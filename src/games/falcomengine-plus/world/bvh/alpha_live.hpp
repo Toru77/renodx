@@ -100,8 +100,12 @@ inline bool EnsureAlphaGpu(reshade::api::device* device, BvhDeviceData* data) {
 
 // Creates whatever of the albedo atlas is missing (each object once). False when one cannot be created; the
 // meshes keep their source copies and are retried at the next present.
-inline bool EnsureAlbedoGpu(reshade::api::device* device, BvhDeviceData* data) {
+inline bool EnsureAlbedoGpu(reshade::api::device* device, BvhDeviceData* data, const AlbedoAtlasPreset& preset) {
   AlbedoGpu& albedo = data->albedo;
+  if (albedo.atlas.handle == 0u) {  // the live atlas keeps its preset until DestroyAlbedoGpu
+    albedo.slice_size = preset.slice_size;
+    albedo.slice_count = preset.slices;
+  }
   using RU = reshade::api::resource_usage;
   using DS = reshade::api::shader_stage;
   using DT = reshade::api::descriptor_type;
@@ -109,7 +113,7 @@ inline bool EnsureAlbedoGpu(reshade::api::device* device, BvhDeviceData* data) {
   using DR = reshade::api::descriptor_range;
   using P = reshade::api::pipeline_layout_param;
   const reshade::api::resource_view_desc array_view(
-      reshade::api::resource_view_type::texture_2d_array, F::r8g8b8a8_unorm, 0u, 1u, 0u, kAlbedoAtlasSlices);
+      reshade::api::resource_view_type::texture_2d_array, F::r8g8b8a8_unorm, 0u, 1u, 0u, albedo.slice_count);
   const std::vector<uint8_t> zeros(kAlbedoMaterials * sizeof(AlbedoMaterialGPU));
 
   DR srv_range = {0, 0, 0, 1, DS::all_compute, 1, DT::shader_resource_view};
@@ -136,8 +140,8 @@ inline bool EnsureAlbedoGpu(reshade::api::device* device, BvhDeviceData* data) {
 
   bool ready =
       (albedo.atlas.handle != 0u
-       || device->create_resource(reshade::api::resource_desc(reshade::api::resource_type::texture_2d, kAlbedoSliceSize,
-                                                             kAlbedoSliceSize, static_cast<uint16_t>(kAlbedoAtlasSlices), 1,
+       || device->create_resource(reshade::api::resource_desc(reshade::api::resource_type::texture_2d, albedo.slice_size,
+                                                             albedo.slice_size, static_cast<uint16_t>(albedo.slice_count), 1,
                                                              F::r8g8b8a8_unorm, 1, reshade::api::memory_heap::gpu_only,
                                                              RU::shader_resource | RU::unordered_access),
                                   nullptr, RU::unordered_access, &albedo.atlas))
@@ -206,6 +210,12 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
   if (pt::g_pt_material_atlas <= 0.5f) {
     DestroyAlbedoGpu(device, data);
     return;
+  }
+  const AlbedoAtlasPreset preset = AlbedoAtlasPresetOf(pt::g_pt_albedo_atlas_preset);
+  if (albedo.atlas.handle != 0u && (albedo.slice_size != preset.slice_size || albedo.slice_count != preset.slices)) {
+    // A43b: a new Material Atlas Resolution. Same teardown as switching the atlas off, but this present goes on: it
+    // re-publishes the emptied maps, and the slices refill from the kept alpha copies and fresh albedo-only copies.
+    DestroyAlbedoGpu(device, data);
   }
 
   std::vector<AlbedoSourceJob> sources;
@@ -348,7 +358,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
   bool can_blit = true;
   for (const AlbedoSourceJob& job : sources) {
     if (albedo.slice_of_texture.count(job.texture) == 0u) {
-      can_blit = EnsureAlbedoGpu(device, data);
+      can_blit = EnsureAlbedoGpu(device, data, preset);
       break;
     }
   }
@@ -359,7 +369,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     for (AlbedoSourceJob& job : sources) {
       if (albedo.slice_of_texture.count(job.texture) != 0u || dead_textures.count(job.texture) != 0u) continue;
       if (pending >= kAlphaBlitsPerFrame) break;
-      const int32_t slot = albedo.slices.Acquire(job.texture);
+      const int32_t slot = albedo.slices.Acquire(job.texture, albedo.slice_count);
       if (slot < 0) {
         albedo.cap_refused_slices += 1u;
         continue;
@@ -509,6 +519,8 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     PoolAlbedoGpuStats& gpu = g_pool.albedo_gpu;
     gpu.sources = static_cast<uint32_t>(albedo.slice_of_texture.size());
     gpu.slices_used = albedo.slices.used;
+    gpu.slices_total = albedo.slice_count;
+    gpu.slice_size = albedo.slice_size;
     gpu.materials_used = albedo.material_table.used;
     gpu.keys_mapped = static_cast<uint32_t>(albedo.material_of_key.size());
     gpu.cap_refused_slices = albedo.cap_refused_slices;
@@ -566,7 +578,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       cmd_list->bind_descriptor_tables(DS::all_compute, albedo.blit_layout, 0, 3, albedo.blit_tables);
       const uint32_t blit_constants[2] = {slice, job.alpha_weighted ? 1u : 0u};
       cmd_list->push_constants(DS::all_compute, albedo.blit_layout, 3, 0, 2, blit_constants);
-      cmd_list->dispatch(kAlbedoSliceSize / 8u, kAlbedoSliceSize / 8u, 1u);
+      cmd_list->dispatch(albedo.slice_size / 8u, albedo.slice_size / 8u, 1u);
     }
     if (source.handle != 0u) device->destroy_resource_view(source);
     if (!ok) {
