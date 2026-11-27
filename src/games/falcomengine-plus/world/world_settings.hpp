@@ -2371,6 +2371,30 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .is_visible = visible,
   });
   settings->push_back(new Setting{
+      .key = "PtReflectionBounce",
+      .binding = &pt::g_pt_reflection_bounce,
+      .value_type = SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Reflection Bounce",
+      .section = "Path Tracing",
+      .tooltip = "On: traces one diffuse bounce at reflection hits and reads SHARC on hit (sky on miss) instead of flat sky ambient. Off: current flat sky ambient.",
+      .labels = {"Off", "On"},
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
+      .key = "PtReflectionLightSamples",
+      .binding = &pt::g_pt_reflection_light_samples,
+      .value_type = SettingValueType::FLOAT,
+      .default_value = 4.f,
+      .label = "Reflection Light Samples",
+      .section = "Path Tracing",
+      .tooltip = "Minimum uniform lamp NEE candidates at off-screen reflection hits when ReGIR has no valid cell.",
+      .min = 1.f,
+      .max = 16.f,
+      .format = "%.0f",
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
       .key = "PtReflectionWaterRule",
       .binding = &pt::g_pt_reflection_water_rule,
       .value_type = SettingValueType::BOOLEAN,

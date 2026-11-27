@@ -355,8 +355,32 @@ void main(uint3 id : SV_DispatchThreadID) {
         RTXDI_SampledLightData nee_data;
         float nee_pdf, scatter_pdf;
         RAB_LightSample nee_sample;
-        PtSampleNee(hit_surface, refl_rng, lit, nee_data, nee_pdf, scatter_pdf, nee_sample, true);
-        lit += hit_surface.material.diffuseAlbedo * PtSky(hit_surface.normal);
+        PtSampleNee(hit_surface, refl_rng, lit, nee_data, nee_pdf, scatter_pdf, nee_sample, true, true);
+        if ((g_refl_flags & 16u) != 0u) {
+          const float2 u2 = float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
+          float bounce_pdf;
+          const float3 dir2 = TangentToWorld(hit_surface, SampleCosHemisphere(u2, bounce_pdf));
+          PtCount(55u);
+          const WorldTraceHit hit2 = TraceWorldRayDxr(hit_surface.worldPos + hit_surface.normal * g_env_bias, dir2,
+                                                      1e-3, g_ray_max, false, bounce_view, refl_counters);
+          float3 bounce_radiance = 0.0;
+          if (hit2.prim == 0xFFFFFFFFu) {
+            PtCount(57u);
+            bounce_radiance = PtSky(dir2);
+          } else if (g_sharc_enabled != 0u) {
+            const RAB_Surface hit2_surface = PtHitSurface(hit2, dir2);
+            const SharcHitData sharc_data = PtSharcHit(hit2_surface.worldPos, hit2_surface.normal, dir2,
+                                                       hit2_surface.material.diffuseAlbedo);
+            float3 cached = 0.0;
+            if (SharcGetCachedRadiance(PtSharcParameters(), sharc_data, cached, false) && all(isfinite(cached))) {
+              PtCount(56u);
+              bounce_radiance = max(cached, 0.0);
+            }
+          }
+          lit += hit_surface.material.diffuseAlbedo * bounce_radiance;
+        } else {
+          lit += hit_surface.material.diffuseAlbedo * PtSky(hit_surface.normal);
+        }
       }
       lit *= sparse_scale;
       sum += g_refl_sample_clamp > 0.0 ? min(lit, g_refl_sample_clamp) : lit;

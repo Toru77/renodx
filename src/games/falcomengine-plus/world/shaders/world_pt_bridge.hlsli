@@ -798,7 +798,7 @@ RTXDI_DIReservoir PtCombineLocalAndSun(RTXDI_DIReservoir local, RAB_LightSample 
 // NEE at a path vertex: the game's ReGIR pool or uniform local lights, plus the sun.
 void PtSampleNee(RAB_Surface surface, inout RTXDI_RandomSamplerState rng, out float3 radiance_from_lights,
                  out RTXDI_SampledLightData sampled_light_data, out float nee_pdf, out float scatter_pdf,
-                 out RAB_LightSample light_sample, bool sample_sun) {
+                 out RAB_LightSample light_sample, bool sample_sun, bool refl_hit = false) {
   radiance_from_lights = 0.0;
   sampled_light_data = RTXDI_SampledLightData_CreateInvalidData();
   nee_pdf = 0.0;
@@ -819,7 +819,7 @@ void PtSampleNee(RAB_Surface surface, inout RTXDI_RandomSamplerState rng, out fl
       tile_sampled = true;
     }
   }
-  if (!tile_sampled && g_lamp_count > 0u && count > 0u) {
+  if (!tile_sampled && g_lamp_count > 0u && (count > 0u || refl_hit)) {
     const bool regir_eligible = g_regir_enabled != 0u && g_lamp_count <= RTXDI_LIGHT_TABLE_CAPACITY;
     if (regir_eligible) PtCount(9u);
     bool pool_valid = false;
@@ -871,7 +871,11 @@ void PtSampleNee(RAB_Surface surface, inout RTXDI_RandomSamplerState rng, out fl
       if (fallback_reason == 0u) fallback_reason = 3u;
       PtCount(15u + fallback_reason);
     }
-    for (uint i = 0u; i < count; ++i) {
+    const uint local_count = (refl_hit && selection.valid == 0u) ? max(count, g_restir.refl_nee_samples) : count;
+    RTXDI_DIInitialSamplingParameters nee_local = g_restir.nee;
+    nee_local.numLocalLightSamples = local_count;
+    const RTXDI_InitialSamplingMisData local_mis = RTXDI_ComputeInitialSamplingMisData(nee_local);
+    for (uint i = 0u; i < local_count; ++i) {
       uint index;
       float source_pdf;
       if (selection.valid != 0u) {
@@ -883,10 +887,11 @@ void PtSampleNee(RAB_Surface surface, inout RTXDI_RandomSamplerState rng, out fl
       }
       const float2 uv = float2(RTXDI_GetNextRandom(rng), RTXDI_GetNextRandom(rng));
       const RAB_LightInfo info = RAB_LoadLightInfo(index, false);
-      RTXDI_StreamLocalLightAtUVIntoReservoir(rng, mis_data, surface, g_restir.nee.brdfCutoff, mis_data.localLightMisWeight,
-                                              index, uv, 1.0 / source_pdf, info, local_reservoir, local_sample);
+      RTXDI_StreamLocalLightAtUVIntoReservoir(rng, local_mis, surface, g_restir.nee.brdfCutoff,
+                                              local_mis.localLightMisWeight, index, uv, 1.0 / source_pdf, info,
+                                              local_reservoir, local_sample);
     }
-    RTXDI_FinalizeResampling(local_reservoir, 1.0, mis_data.numMisSamples);
+    RTXDI_FinalizeResampling(local_reservoir, 1.0, local_mis.numMisSamples);
     local_reservoir.M = 1.0;
   }
 

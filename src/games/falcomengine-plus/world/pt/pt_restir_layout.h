@@ -60,7 +60,9 @@ struct PtRestirConstants {
   float char_terminator_fade, terminator_padding0, terminator_padding1, terminator_padding2;
   uint32_t ao_rays;
   float ao_radius, char_self_ao_strength, char_self_ao_gap;
-  float char_self_ao_radius, self_ao_padding0, self_ao_padding1, self_ao_padding2;
+  float char_self_ao_radius;
+  uint32_t refl_nee_samples;
+  float self_ao_padding1, self_ao_padding2;
 };
 
 #ifdef __cplusplus

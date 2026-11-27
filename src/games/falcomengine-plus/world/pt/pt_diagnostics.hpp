@@ -164,6 +164,8 @@ inline std::string SerializePtReport() {
       << "; keys " << planar_keys
       << "; ready " << planar_ready
       << "; materials " << planar_materials << "\n";
+  out << "refl bounce: rays " << p.gpu_refl_bounce_rays << "; sharc " << p.gpu_refl_bounce_sharc_hits << "; sky "
+      << p.gpu_refl_bounce_sky << "\n";
   out << "gpu_lock_drops: " << p.gpu_lock_drops << "\n";
   out << "gpu_writes: " << p.gpu_writes << "\n";
   out << "gpu_frame: " << p.gpu_frame << "\n";

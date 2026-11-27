@@ -411,6 +411,9 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_gbuffer_rejected_character = values[52];
           pt::g_pt_panel.gpu_gbuffer_rejected_normal = values[53];
           pt::g_pt_panel.gpu_gbuffer_rejected_layer = values[54];
+          pt::g_pt_panel.gpu_refl_bounce_rays = values[55];
+          pt::g_pt_panel.gpu_refl_bounce_sharc_hits = values[56];
+          pt::g_pt_panel.gpu_refl_bounce_sky = values[57];
           pt::g_pt_panel.sparse_sample_active = r.counter_sparse[i];
           pt::g_pt_panel.sparse_selected = values[7];
           pt::g_pt_panel.sparse_valid = values[8];
@@ -1310,7 +1313,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
       pt::g_pt_reflection_clamp_enabled > 0.5f ? std::bit_cast<uint32_t>(rtxdi::FiniteClamped(pt::g_pt_reflection_sample_clamp, 1.f, 1.f, 1000.f)) : 0u,
       (pt::g_pt_reflection_cap_to_one > 0.5f ? 1u : 0u) | (pt::g_pt_reflection_use_sharc > 0.5f ? 2u : 0u) |
           (pt::g_pt_reflection_footprint > 0.5f ? 4u : 0u) | (pt::g_pt_reflection_water_rule > 0.5f ? 8u : 0u) |
-          (sparse_reflections_requested ? 32u : 0u),
+          (pt::g_pt_reflection_bounce > 0.5f ? 16u : 0u) | (sparse_reflections_requested ? 32u : 0u),
       std::bit_cast<uint32_t>(rtxdi::FiniteClamped(pt::g_pt_reflection_water_roughness, 0.f, 0.f, 1.f)),
       pt::g_pt_gi_clamp_enabled > 0.5f ? std::bit_cast<uint32_t>(rtxdi::FiniteClamped(pt::g_pt_gi_clamp, 1.f, 1.f, 1000.f)) : 0u,  // [42] water roughness, [43] GI clamp (0 = off)
       pt::g_pt_sharc_firefly_clamp_enabled > 0.5f ? 1u : 0u,  // [44] SHARC update clamp on, [45] its limit (multiple of the cell mean)
@@ -1368,6 +1371,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
                           .brdfCutoff = 0.f, .brdfRayMinT = 0.f,
                           .localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::Uniform,
                           .enableInitialVisibility = 0u};
+  restir_constants.refl_nee_samples = static_cast<uint32_t>(std::clamp(pt::g_pt_reflection_light_samples, 1.f, 16.f));
   restir_constants.restir.reservoirBuffer = r.restir->GetReservoirBufferParameters();
   restir_constants.restir.bufferIndices = r.restir->GetBufferIndices();
   restir_constants.restir.initialSampling = r.restir->GetInitialSamplingParameters();
