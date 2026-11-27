@@ -8122,6 +8122,8 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
       << ", \"albedo_slices_used\": " << albedo_gpu.slices_used << ", \"albedo_slices_total\": " << albedo_gpu.slices_total << ", \"albedo_slice_size\": " << albedo_gpu.slice_size
       << ", \"albedo_materials_used\": " << albedo_gpu.materials_used << ", \"albedo_materials_total\": " << kAlbedoMaterials
       << ", \"albedo_keys_mapped\": " << albedo_gpu.keys_mapped
+      << ", \"albedo_character_keys\": " << albedo_gpu.character_keys
+      << ", \"albedo_character_uses\": " << albedo_gpu.character_uses
       << ", \"albedo_cap_refused_slices\": " << albedo_gpu.cap_refused_slices
       << ", \"albedo_cap_refused_materials\": " << albedo_gpu.cap_refused_materials
       << ", \"albedo_copies\": " << albedo_gpu.copies << ", \"albedo_refused\": " << albedo_gpu.refused

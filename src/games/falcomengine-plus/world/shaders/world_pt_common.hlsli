@@ -401,8 +401,8 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
   }
   float3 atlas_albedo;
   if (mesh == DYNAMIC_MESH_MARKER) {
-    // A44b: a character hit takes its own texture, then its learned triangle colour, then grey; never the 10 cm material
-    // cache. Roughness and F0 are the character constants on every path, as PtGBufferMaterialFrom writes them.
+    // A44b.1: a character hit takes atlas, learned, then the material cache, then grey. Roughness and F0 are the
+    // character constants on every path, as PtGBufferMaterialFrom writes them.
     PtCount(42u);
     m.character = true; m.roughness = g_mat_char_roughness; m.f0 = g_mat_char_f0;
     if (PtAtlasAlbedo(instance, mesh, prim, vertex, bary, atlas_albedo)) {
@@ -439,6 +439,12 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
       m.debug_source = 6u | (m.character ? 16u : 0u);
       return m;
     }
+  }
+  PtMaterial cached;
+  if (m.character && PtCacheMaterial(position, nh, cached)) {
+    PtCount(1u);
+    m.albedo = cached.albedo; m.debug_source = cached.debug_source | 16u; m.debug_index = cached.debug_index;
+    return m;  // character roughness/F0 kept
   }
   PtCount(2u);
   m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);

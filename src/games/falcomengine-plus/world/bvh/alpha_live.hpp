@@ -733,10 +733,10 @@ inline void SyncLiveAlpha(reshade::api::device* device, reshade::api::command_li
         ++it;
         continue;
       }
-      bool wanted = false;  // a draw key of the copy has a mesh or waits for one
+      bool wanted = false;  // a draw key of the copy has a mesh, waits for one, or is a live character albedo key (A44b)
       for (const uint64_t key : source.keys) {
         wanted = wanted || g_pool.mesh_by_key.count(key) != 0u || g_pool.mesh_queued.count(key) != 0u
-                 || g_pool.mesh_requests.count(key) != 0u;
+                 || g_pool.mesh_requests.count(key) != 0u || g_pool.albedo_character_keys.count(key) != 0u;
       }
       if (!wanted && source.keys.empty() && source.hold_until != 0u) {  // keyless: held for its indirect draw's resolve
         if (frame <= source.hold_until) {
@@ -749,7 +749,8 @@ inline void SyncLiveAlpha(reshade::api::device* device, reshade::api::command_li
         stale.push_back(source.proxy);
         for (const uint64_t key : source.keys) {
           g_pool.alpha_key_source.erase(key);
-          if (!source.blitted) g_pool.alpha_source_done.insert(key);
+          if (source.albedo_only) g_pool.albedo_retry_at[key] = frame + kAlbedoRetryFrames;  // atlas-only refusals are retried (CapturePoolAlphaSource)
+          else if (!source.blitted) g_pool.alpha_source_done.insert(key);
         }
         UnlinkPoolAlphaTexture(it->first, source);
         ReleasePoolAlbedoBudget(source);
