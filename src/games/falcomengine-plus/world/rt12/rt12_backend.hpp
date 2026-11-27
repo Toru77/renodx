@@ -63,6 +63,7 @@ static_assert(sizeof(bvh::WorldMeshGPU) == 64u);
 static_assert(kRt12MaskDynamic == 8u);
 static_assert(static_cast<uint64_t>(kRt12CarrierWidth) * kRt12CarrierHeight * 12u >= bvh::kDynamicArenaBytes);
 static_assert(static_cast<uint64_t>(kRt12CarrierWidth) * kRt12RecordCarrierHeight >= static_cast<uint64_t>(bvh::kPoolDynamicInstances) * kRt12RecordTexels);
+static_assert(static_cast<uint64_t>(kRt12CarrierWidth) * kRt12CarrierHeight <= kRt12DynamicAttributesFlag);
 static_assert(sizeof(D3D12_RAYTRACING_INSTANCE_DESC) == 64u);
 static_assert(static_cast<uint64_t>(kRt12CarrierWidth) * kRt12GcRecordCarrierHeight >= static_cast<uint64_t>(bvh::kGcSetCapacity + bvh::kGcMovingRecords) * kRt12RecordTexels);
 
@@ -70,8 +71,8 @@ inline constexpr uint32_t kRt12Slots = 4u;          // ring depth per submission
 inline constexpr uint32_t kRt12StuckMs = 2000u;     // no fence progress this long with work pending: stuck
 inline constexpr uint32_t kRt12TeardownMs = 2000u;  // CPU wait budget for a teardown
 // Shader-visible descriptors per lighting slot (Step 10.5); 14 carrier SRV and 15 dynamic vertices UAV (13.1b); 16..19
-// records SRV and descs / instance table UAV (13.1c).
-inline constexpr uint32_t kRt12Descriptors = 20u;
+// records SRV and descs / instance table UAV (13.1c); 20 attribute carrier SRV and 21 dynamic attributes UAV (A44a).
+inline constexpr uint32_t kRt12Descriptors = 22u;
 inline constexpr uint32_t kRt12Timestamps = 7u;  // per slot: present 0..1, lighting 2..6
 inline constexpr uint32_t kRt12DiPerfSamples = 8u;  // RTXDI transfer-slot intervals (2 timestamps each): input, local, distance, NRD, initial, temporal, spatial, sun
 inline constexpr uint32_t kRt12PtPerfBlocks = 2u * kRt12Slots;  // PT timing blocks: main and water (one block per slot each)
@@ -288,7 +289,7 @@ struct Rt12DiTransferState {
 };
 
 // Path tracing (world/pt): its own submission slots, list, root signature, PSOs, descriptors and outputs.
-inline constexpr uint32_t kRt12PtDescriptors = 58u;
+inline constexpr uint32_t kRt12PtDescriptors = 59u;
 
 // PT root-table ranges (register base, count, table offset, UAV); the root signature and the water descriptor copy use this.
 struct Rt12PtRange { uint32_t base, count, offset; bool uav; };
@@ -296,7 +297,7 @@ inline constexpr Rt12PtRange kRt12PtRanges[] = {
     {0u, 4u, 0u, false},  {14u, 3u, 4u, false}, {29u, 1u, 7u, false},  {30u, 1u, 8u, false},  {31u, 5u, 9u, false},
     {0u, 4u, 14u, true},  {36u, 4u, 18u, false}, {4u, 4u, 22u, true},  {40u, 3u, 26u, false}, {8u, 1u, 29u, true},
     {43u, 13u, 30u, false}, {10u, 2u, 43u, true}, {9u, 1u, 45u, true}, {12u, 2u, 46u, true}, {56u, 1u, 48u, false},
-    {57u, 1u, 49u, false}, {14u, 3u, 50u, true}, {17u, 1u, 53u, true}, {18u, 1u, 54u, true}, {58u, 2u, 55u, false}, {19u, 1u, 57u, true}};
+    {57u, 1u, 49u, false}, {14u, 3u, 50u, true}, {17u, 1u, 53u, true}, {18u, 1u, 54u, true}, {58u, 2u, 55u, false}, {19u, 1u, 57u, true}, {60u, 1u, 58u, false}};
 static_assert([] {
   uint32_t next = 0u;
   for (const Rt12PtRange& range : kRt12PtRanges) {
@@ -511,8 +512,9 @@ struct Rt12State {
   std::vector<Rt12Blas> blas;               // index = live store slot
   uint64_t blas_generation = 0u;
   uint64_t blas_bytes = 0u;
-  Rt12Shared depth, normal, scene, noise, texel, raw, stats, atlas, albedo_atlas, carrier, records, gc_records;
+  Rt12Shared depth, normal, scene, noise, texel, raw, stats, atlas, albedo_atlas, carrier, records, gc_records, attribute_carrier;
   Microsoft::WRL::ComPtr<ID3D12Resource> dynamic_vertices;  // DEFAULT, kRt12CarrierWidth * kRt12CarrierHeight float4, COMMON
+  Microsoft::WRL::ComPtr<ID3D12Resource> dynamic_attributes;  // A44a: DEFAULT, kRt12CarrierWidth * kRt12CarrierHeight uint4, COMMON
   Microsoft::WRL::ComPtr<ID3D12RootSignature> unpack_root;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> unpack_pso;
   Microsoft::WRL::ComPtr<ID3D12RootSignature> records_root;  // 13.1c: b0 constants, records SRV t0..t1, UAV u0..u1
@@ -1070,7 +1072,7 @@ inline void TeardownRt12(const char* why) {
     return;
   }
   for (Rt12Shared* shared : {&s.depth, &s.normal, &s.scene, &s.noise, &s.texel, &s.raw, &s.stats, &s.atlas, &s.albedo_atlas,
-                             &s.carrier, &s.records, &s.gc_records}) {
+                             &s.carrier, &s.attribute_carrier, &s.records, &s.gc_records}) {
     if (shared->srv11.handle != 0u) s.device->destroy_resource_view(shared->srv11);
     if (shared->uav11.handle != 0u) s.device->destroy_resource_view(shared->uav11);
   }
@@ -1306,10 +1308,14 @@ inline bool CreateRt12(reshade::api::device* device) {
   hr = s.device12->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&s.root));
   if (FAILED(hr)) return fail(Rt12Reason::CreateFailed, "CreateRootSignature", hr);
 
-  // 10b. Unpack root signature: b0 one value (the vertex count), one table of the carrier SRV t0 and the vertex UAV u0.
-  D3D12_DESCRIPTOR_RANGE unpack_ranges[2] = {};
+  // 10b. Unpack root signature: b0 one value (the vertex count), one table of the carrier SRV t0 and vertex UAV u0 (slot descriptors 14, 15), the attribute carrier SRV t1 and attribute UAV u1 (20, 21).
+  D3D12_DESCRIPTOR_RANGE unpack_ranges[4] = {};
   set_range(unpack_ranges[0], D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 0u);
   set_range(unpack_ranges[1], D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u);
+  set_range(unpack_ranges[2], D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 1u);
+  set_range(unpack_ranges[3], D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 1u);
+  unpack_ranges[2].OffsetInDescriptorsFromTableStart = 6u;  // 16..19 hold the records
+  unpack_ranges[3].OffsetInDescriptorsFromTableStart = 7u;
   D3D12_ROOT_PARAMETER unpack_parameters[2] = {};
   unpack_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   unpack_parameters[0].Constants.ShaderRegister = 0u;
@@ -1317,7 +1323,7 @@ inline bool CreateRt12(reshade::api::device* device) {
   unpack_parameters[0].Constants.Num32BitValues = 1u;
   unpack_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
   unpack_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-  unpack_parameters[1].DescriptorTable.NumDescriptorRanges = 2u;
+  unpack_parameters[1].DescriptorTable.NumDescriptorRanges = 4u;
   unpack_parameters[1].DescriptorTable.pDescriptorRanges = unpack_ranges;
   unpack_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
   D3D12_ROOT_SIGNATURE_DESC unpack_desc = {};
@@ -2333,9 +2339,10 @@ inline SceneTransactionResult RunSceneTransaction(reshade::api::device* device, 
   const uint32_t characters_requested = inputs.characters;
   std::vector<bvh::DynamicCharacter> characters;
   reshade::api::resource_view arena_srv = {0u};
+  reshade::api::resource_view attributes_srv = {0u};
   uint64_t vertex_end = 0u;
   if (characters_requested > 0u) {
-    if (!bvh::GetDeformLiveCharacters(device, &characters, &arena_srv) || characters.size() != characters_requested) {
+    if (!bvh::GetDeformLiveCharacters(device, &characters, &arena_srv, &attributes_srv) || characters.size() != characters_requested) {
       return fallback(Rt12Reason::Characters);
     }
     std::vector<uint32_t> vertex_bases;
@@ -2372,6 +2379,16 @@ inline SceneTransactionResult RunSceneTransaction(reshade::api::device* device, 
     if (s.dynamic_vertices == nullptr
         && FAILED(CreateRt12Buffer(s.device12.Get(), D3D12_HEAP_TYPE_DEFAULT, static_cast<uint64_t>(kRt12CarrierWidth) * kRt12CarrierHeight * 16u,
                                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, s.dynamic_vertices))) {
+      return fallback(Rt12Reason::TargetFailed);
+    }
+    if (s.attribute_carrier.texture12 == nullptr
+        && FAILED(CreateRt12Shared(s, device, DXGI_FORMAT_R32G32B32A32_UINT, kRt12CarrierWidth, kRt12CarrierHeight, 1u, true,
+                                   &s.attribute_carrier))) {
+      return fallback(Rt12Reason::TargetFailed);
+    }
+    if (s.dynamic_attributes == nullptr
+        && FAILED(CreateRt12Buffer(s.device12.Get(), D3D12_HEAP_TYPE_DEFAULT, static_cast<uint64_t>(kRt12CarrierWidth) * kRt12CarrierHeight * 16u,
+                                   D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, s.dynamic_attributes))) {
       return fallback(Rt12Reason::TargetFailed);
     }
   }
@@ -2478,7 +2495,8 @@ inline SceneTransactionResult RunSceneTransaction(reshade::api::device* device, 
   if (!characters.empty()) {
     reshade::api::resource_view srvs[compute::kPassSrvCount] = {};
     srvs[10] = arena_srv;
-    const reshade::api::resource_view uav_views[compute::kPassUavCount] = {s.carrier.uav11};
+    srvs[11] = attributes_srv;
+    const reshade::api::resource_view uav_views[compute::kPassUavCount] = {s.carrier.uav11, s.attribute_carrier.uav11};
     bind_pass(s.carrier_pipeline, srvs, uav_views);
     const uint32_t carrier_push[compute::kPassPushConstantCount] = {static_cast<uint32_t>(vertex_end)};
     cmd_list->push_constants(DS::all_compute, rd.layout, 3, 0, compute::kPassPushConstantCount, carrier_push);
@@ -2627,7 +2645,7 @@ inline SceneTransactionResult RunSceneTransaction(reshade::api::device* device, 
       L.dynamic_scratch_bytes = scratch_total;
     }
 
-    // Descriptors 14 (carrier SRV) and 15 (vertex UAV) of this slot, for the unpack.
+    // Descriptors 14 (carrier SRV), 15 (vertex UAV), 20 (attribute carrier SRV) and 21 (dynamic attributes UAV) of this slot, for the unpack.
     const D3D12_SHADER_RESOURCE_VIEW_DESC carrier_srv = Rt12TextureSrv(DXGI_FORMAT_R32G32B32A32_UINT);
     device12->CreateShaderResourceView(s.carrier.texture12.Get(), &carrier_srv, cpu_at(base + 14u));
     D3D12_UNORDERED_ACCESS_VIEW_DESC vertex_uav = {};
@@ -2636,12 +2654,16 @@ inline SceneTransactionResult RunSceneTransaction(reshade::api::device* device, 
     vertex_uav.Buffer.NumElements = kRt12CarrierWidth * kRt12CarrierHeight;
     vertex_uav.Buffer.StructureByteStride = 16u;
     device12->CreateUnorderedAccessView(s.dynamic_vertices.Get(), nullptr, &vertex_uav, cpu_at(base + 15u));
+    device12->CreateShaderResourceView(s.attribute_carrier.texture12.Get(), &carrier_srv, cpu_at(base + 20u));
+    device12->CreateUnorderedAccessView(s.dynamic_attributes.Get(), nullptr, &vertex_uav, cpu_at(base + 21u));
 
     ID3D12DescriptorHeap* heaps[] = {s.heap.Get()};
     list->SetDescriptorHeaps(1u, heaps);
     barriers.clear();
     Transition(barriers, s.carrier.texture12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Transition(barriers, s.dynamic_vertices.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    Transition(barriers, s.attribute_carrier.texture12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    Transition(barriers, s.dynamic_attributes.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
     list->SetComputeRootSignature(s.unpack_root.Get());
     list->SetPipelineState(s.unpack_pso.Get());
@@ -2650,9 +2672,11 @@ inline SceneTransactionResult RunSceneTransaction(reshade::api::device* device, 
     list->Dispatch(static_cast<UINT>((vertex_end + 63u) / 64u), 1u, 1u);
     barriers.clear();
     UavBarrier(barriers, s.dynamic_vertices.Get());
+    UavBarrier(barriers, s.dynamic_attributes.Get());
     list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
     barriers.clear();
     Transition(barriers, s.dynamic_vertices.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    Transition(barriers, s.dynamic_attributes.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
     list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 
     // Full builds and in-place refits: each character in its own scratch range.
@@ -2674,6 +2698,7 @@ inline SceneTransactionResult RunSceneTransaction(reshade::api::device* device, 
     barriers.clear();
     Transition(barriers, s.dynamic_vertices.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
     Transition(barriers, s.carrier.texture12.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+    Transition(barriers, s.attribute_carrier.texture12.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
     list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 
     for (size_t i = 0u; i < dynamic_plan.size(); ++i) {
@@ -2683,7 +2708,7 @@ inline SceneTransactionResult RunSceneTransaction(reshade::api::device* device, 
       desc.Transform[1][1] = 1.f;
       desc.Transform[2][2] = 1.f;
       desc.InstanceID = kRt12DynamicInstanceBase | static_cast<UINT>((build.key ^ (build.key >> 20) ^ (build.key >> 40)) & 0xFFFFFu);
-      desc.InstanceContributionToHitGroupIndex = characters[i].vertex_base;
+      desc.InstanceContributionToHitGroupIndex = characters[i].vertex_base | (characters[i].attributes ? kRt12DynamicAttributesFlag : 0u);
       desc.InstanceMask = kRt12MaskDynamic;
       desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE | D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE;
       desc.AccelerationStructure = build.buffer->GetGPUVirtualAddress();

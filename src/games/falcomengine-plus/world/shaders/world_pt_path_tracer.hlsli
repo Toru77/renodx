@@ -40,6 +40,7 @@ RAB_RayPayload PtTraceNextBounce(RayDesc ray) {
   RAB_RayPayload payload = (RAB_RayPayload)0;
   payload.prim = 0xFFFFFFFFu;
   payload.t = g_ray_max;
+  payload.vertex = 0xFFFFFFFFu;
   g_rt12_dynamic_mask = g_dynamic_on != 0u ? RT12_MASK_DYNAMIC : 0u;
   WorldTraceCounters counters;
   const WorldCameraView bounce_view = {true, 1.0, 0u, 0u};
@@ -51,6 +52,7 @@ RAB_RayPayload PtTraceNextBounce(RayDesc ray) {
     payload.bary = hit.bary;
     payload.position = hit.position;
     payload.normal = hit.normal;
+    payload.vertex = hit.vertex;
     payload.t = hit.t;
   }
   return payload;

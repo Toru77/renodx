@@ -72,6 +72,7 @@ struct WorldTraceHit
     float2 bary;           // triangle barycentrics of the winning triangle (albedo atlas read)
     float3 position;
     float3 normal;
+    uint vertex;           // rt12 character hit with captured attributes (A44a): first carrier vertex of the triangle; else 0xFFFFFFFF
     uint hidden;           // 1: the game camera does not show the hit surface (only when view.hide is off)
     float facing;          // Round 2 discovery: dot(local normal, local direction) of the winning triangle; 0 for dynamic objects
     uint material;         // Round 2 discovery: instance.header.z of the winning instance (alpha-tested material when != 0); 0 for dynamic objects
@@ -582,6 +583,7 @@ WorldTraceHit TraceWorldRay(
     hit.bary = float2(0.0, 0.0);
     hit.position = float3(0.0, 0.0, 0.0);
     hit.normal = float3(0.0, 0.0, 0.0);
+    hit.vertex = 0xFFFFFFFFu;
     hit.hidden = 0u;
     hit.facing = 0.0;
     hit.material = 0u;

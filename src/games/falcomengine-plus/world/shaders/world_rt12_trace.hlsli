@@ -13,6 +13,7 @@
 #define RT12_WIND_COUNT 0u
 #define RT12_WIND_SKIP 1u
 #define RT12_WIND_ONLY 2u
+#define RT12_DYNAMIC_ATTRIBUTES_FLAG 0x800000u  // rt12_mirror.hpp kRt12DynamicAttributesFlag
 #ifndef RT12_TLAS_REGISTER
 #define RT12_TLAS_REGISTER t20
 #endif
@@ -42,6 +43,7 @@ WorldTraceHit TraceWorldClosestDxr(float3 origin, float3 direction, float t_min,
     hit.bary = float2(0.0, 0.0);
     hit.position = float3(0.0, 0.0, 0.0);
     hit.normal = float3(0.0, 0.0, 0.0);
+    hit.vertex = 0xFFFFFFFFu;
     hit.hidden = 0u;
     hit.facing = 0.0;
     hit.material = 0u;
@@ -117,6 +119,7 @@ WorldTraceHit TraceWorldRayDxr(float3 origin, float3 direction, float t_min, flo
     hit.bary = float2(0.0, 0.0);
     hit.position = float3(0.0, 0.0, 0.0);
     hit.normal = float3(0.0, 0.0, 0.0);
+    hit.vertex = 0xFFFFFFFFu;
     hit.hidden = 0u;
     hit.facing = 0.0;
     hit.material = 0u;
@@ -202,9 +205,13 @@ WorldTraceHit TraceWorldRayDxr(float3 origin, float3 direction, float t_min, flo
     hit.position = origin + direction * hit.t;
     if (query.CommittedInstanceID() >= RT12_DYNAMIC_INSTANCE_BASE)
     {
-        // A character: its triangle is in g_rt12_dynamic_vertices at the instance's contribution + prim * 3.
-        const uint v = query.CommittedInstanceContributionToHitGroupIndex() + hit.prim * 3u;
+        // A character: its triangle is in g_rt12_dynamic_vertices at the contribution's low 23 bits + prim * 3; bit 23 (A44a):
+        // its capture also wrote vertex attributes at the same index (PT t60).
+        const uint contribution = query.CommittedInstanceContributionToHitGroupIndex();
+        const uint v = (contribution & (RT12_DYNAMIC_ATTRIBUTES_FLAG - 1u)) + hit.prim * 3u;
         hit.normal = TriangleNormal(g_rt12_dynamic_vertices[v].xyz, g_rt12_dynamic_vertices[v + 1u].xyz, g_rt12_dynamic_vertices[v + 2u].xyz);
+        hit.bary = query.CommittedTriangleBarycentrics();
+        hit.vertex = (contribution & RT12_DYNAMIC_ATTRIBUTES_FLAG) != 0u ? v : 0xFFFFFFFFu;
         hit.instance = DYNAMIC_INSTANCE_FLAG | (query.CommittedInstanceID() & 0xFFFFFu);
         hit.mesh = DYNAMIC_MESH_MARKER;
         hit.material = 0u;

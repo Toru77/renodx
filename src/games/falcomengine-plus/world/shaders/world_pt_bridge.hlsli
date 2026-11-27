@@ -61,6 +61,7 @@ struct RAB_RayPayload {
   float2 bary;
   float3 position;
   float3 normal;
+  uint vertex;
   float t;
 };
 
@@ -303,16 +304,38 @@ bool RAB_GetNeighborSelectionSurface(int2 pixel, out float3 worldNormal, out flo
 void RAB_LastBounceDenoiserCallback(float3 lightPos, RAB_Surface surface, inout RAB_PathTracerUserData ptud) {}
 void RAB_ReconnectionDenoiserCallback(RTXDI_PTReservoir reservoir, RAB_Surface surface, inout RAB_PathTracerUserData ptud) {}
 
-RAB_Surface PtHitSurface(float3 position, float3 normal, float distance, float3 dir,
+RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float distance, float3 dir,
                          uint instance, uint mesh, uint prim, float2 bary) {
   RAB_Surface s = (RAB_Surface)0;
   s.flags = 1u;
   s.worldPos = position;
   s.viewDepth = distance;
-  s.normal = dot(normal, dir) > 0.0 ? -normal : normal;
-  s.geoNormal = s.normal;
+  s.geoNormal = dot(normal, dir) > 0.0 ? -normal : normal;
+  s.normal = s.geoNormal;
+  if (vertex != 0xFFFFFFFFu) {
+    // A44a: shade a character with its interpolated vertex normal on the side the ray hit. Keep the face normal where a
+    // corner is unusable, the result is nearly perpendicular to the face, or it turns away from the viewer.
+    const float3 weights = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
+    float3 smooth = 0.0;
+    uint usable = 1u;
+    for (uint corner = 0u; corner < 3u; ++corner) {
+      const uint4 attributes = g_rt12_dynamic_attributes[vertex + corner];
+      const float2 e = max(float2(int2(asint(attributes.x << 16), asint(attributes.x)) >> 16) / 32767.0, -1.0);
+      float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+      const float fold = saturate(-n.z);
+      n.x += n.x >= 0.0 ? -fold : fold;
+      n.y += n.y >= 0.0 ? -fold : fold;
+      smooth += weights[corner] * normalize(n);
+      usable &= attributes.w & 1u;
+    }
+    const float smooth_length = length(smooth);
+    const float3 unit = smooth / max(smooth_length, 1e-4);
+    const float facing = dot(unit, s.geoNormal);
+    const float3 shading = facing >= 0.0 ? unit : -unit;
+    if (usable != 0u && smooth_length > 1e-4 && abs(facing) > 0.1 && dot(shading, dir) < 0.0) s.normal = shading;
+  }
   s.viewDir = -dir;
-  const PtMaterial m = PtHitMaterial(position, s.normal, instance, mesh, prim, bary);
+  const PtMaterial m = PtHitMaterial(position, s.geoNormal, instance, mesh, prim, bary);
   s.material.diffuseAlbedo = m.albedo;
   s.material.specularF0 = (m.character || m.reflective) ? m.f0 * m.spec_scale : 0.0;
   if (!m.character && !m.reflective) s.flags |= 32u;
@@ -325,10 +348,10 @@ RAB_Surface PtHitSurface(float3 position, float3 normal, float distance, float3 
   return s;
 }
 RAB_Surface PtHitSurface(WorldTraceHit hit, float3 dir) {
-  return PtHitSurface(hit.position, hit.normal, hit.t, dir, hit.instance, hit.mesh, hit.prim, hit.bary);
+  return PtHitSurface(hit.position, hit.normal, hit.vertex, hit.t, dir, hit.instance, hit.mesh, hit.prim, hit.bary);
 }
 RAB_Surface PtHitSurface(RAB_RayPayload payload, float3 dir) {
-  return PtHitSurface(payload.position, payload.normal, payload.t, dir, payload.instance, payload.mesh, payload.prim, payload.bary);
+  return PtHitSurface(payload.position, payload.normal, payload.vertex, payload.t, dir, payload.instance, payload.mesh, payload.prim, payload.bary);
 }
 
 float3 WorldToTangent(RAB_Surface s, float3 w) {

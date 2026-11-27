@@ -83,6 +83,7 @@ RWTexture2D<uint4> g_pt_sun_detail : register(u16);
 RWTexture2D<float4> g_pt_sun_visibility : register(u17);
 RWTexture2D<float4> g_pt_initial_color : register(u18);
 RWStructuredBuffer<uint2> g_pt_learned_albedo : register(u19);  // A42c: uint2(tag, rgb8 | count << 24), g_mat_capacity slots
+StructuredBuffer<uint4> g_rt12_dynamic_attributes : register(t60);  // A44a: per character carrier vertex: x octahedral normal snorm16x2, y/z asuint(uv incl. scroll), w bit 0 normal usable (other bits reserved for A44b)
 #define RTXDI_PT_SAMPLE_ID_TEXTURE g_pt_sample_id
 #define RTXDI_PT_DUPLICATION_MAP g_pt_duplication_map
 #define RTXDI_PT_SMOOTHED_DUPLICATION_MAP g_pt_smoothed_duplication

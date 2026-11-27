@@ -73,11 +73,13 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   ID3D12Resource* uv_arena = gc ? g_rt12_gc_scene.uvs : s.arenas[kRt12ArenaUvs].buffer.Get();
   const uint64_t uv_count = gc ? g_rt12_gc_scene.uv_count : s.arenas[kRt12ArenaUvs].used;
   ID3D12Resource* dynamic_vertices = s.scene_dynamic_count != 0u ? s.dynamic_vertices.Get() : nullptr;
+  ID3D12Resource* dynamic_attributes = s.scene_dynamic_count != 0u ? s.dynamic_attributes.Get() : nullptr;
   const bool lamps_on = lamps && input.light_count != 0u && input.lights_buffer && input.light_table;
   ID3D12Resource* lights = lamps_on ? input.lights_buffer.Get() : nullptr;
   ID3D12Resource* light_table = lamps_on ? input.light_table.Get() : nullptr;
   if (!scene.tlas || !scene.instance_table || !vertices || !indices || !mesh_table || !uv_arena || !s.atlas.texture12
-      || !s.materials || (s.scene_dynamic_count != 0u && !dynamic_vertices) || !input.depth.texture12
+      || !s.materials || (s.scene_dynamic_count != 0u && !dynamic_vertices)
+      || (s.scene_dynamic_count != 0u && !dynamic_attributes) || !input.depth.texture12
       || !input.normal.texture12 || !input.scene.texture12) {
     return fallback(pt::PtReason::SceneMissing);
   }
@@ -101,7 +103,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     hr = r.water_list->Close();
     if (FAILED(hr)) return fail("pt water close", hr);
     // Table (kRt12PtRanges): t0-t3 | t14-t16 | t29 | t30 | t31-t35 | u0-u3 | t36-t39 | u4-u7 | t40-t42 | u8 | t43-t55
-    // | u10-u11 | u9 | u12-u13 | t56 | t57 | u14-u16 | u18 | t58-t59 | u19.
+    // | u10-u11 | u9 | u12-u13 | t56 | t57 | u14-u16 | u18 | t58-t59 | u19 | t60.
     D3D12_DESCRIPTOR_RANGE ranges[std::size(kRt12PtRanges)] = {};
     for (uint32_t i = 0u; i < std::size(kRt12PtRanges); ++i) {
       const Rt12PtRange& range = kRt12PtRanges[i];
@@ -997,6 +999,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   r.water_frame_inputs.srv_descs[7u] = tlas_srv;
   r.water_frame_inputs.tlas = scene.tlas;
   set_srv(8u, dynamic_vertices, Rt12BufferSrv(16u, dynamic_vertices ? uint64_t{kRt12CarrierWidth} * kRt12CarrierHeight : 1u));
+  set_srv(58u, dynamic_attributes, Rt12BufferSrv(16u, dynamic_attributes ? uint64_t{kRt12CarrierWidth} * kRt12CarrierHeight : 1u));
   set_srv(9u, input.depth.texture12.Get(), Rt12TextureSrv(DXGI_FORMAT_R32_FLOAT));
   set_srv(10u, input.normal.texture12.Get(), Rt12TextureSrv(DXGI_FORMAT_R32G32B32A32_UINT));
   set_srv(11u, input.scene.texture12.Get(), Rt12TextureSrv(DXGI_FORMAT_R32G32B32A32_UINT));
@@ -1114,8 +1117,8 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   D3D12_GPU_DESCRIPTOR_HANDLE table = r.heap->GetGPUDescriptorHandleForHeapStart();
   table.ptr += static_cast<UINT64>(base) * s.descriptor_size;
   ID3D12Resource* const reads[] = {vertices, indices, mesh_table, scene.instance_table.Get(), uv_arena, s.atlas.texture12.Get(),
-                                   s.materials.Get(), dynamic_vertices, input.depth.texture12.Get(), input.normal.texture12.Get(),
-                                   input.scene.texture12.Get(), lights, light_table, albedo_texture};
+                                   s.materials.Get(), dynamic_vertices, dynamic_attributes, input.depth.texture12.Get(),
+                                   input.normal.texture12.Get(), input.scene.texture12.Get(), lights, light_table, albedo_texture};
   std::vector<D3D12_RESOURCE_BARRIER>& barriers = pt_slot.barrier_scratch;
   barriers.clear();
   for (ID3D12Resource* resource : reads) {

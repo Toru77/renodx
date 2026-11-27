@@ -59,6 +59,8 @@ namespace falcom_world::bvh {
 
 inline constexpr uint64_t kDynamicArenaBytes = 24ull * 1024ull * 1024ull;  // captured float3 vertices per frame
 inline constexpr uint32_t kDynamicVertexBytes = 12u;
+inline constexpr uint32_t kDynamicAttributeBytes = 20u;  // A44a: NORMAL xyz + UV xy per captured vertex (stream-output slot 1)
+inline constexpr uint64_t kDynamicAttributeArenaBytes = kDynamicArenaBytes / kDynamicVertexBytes * kDynamicAttributeBytes;
 inline constexpr uint32_t kDynamicMaxObjects = 256u;
 inline constexpr uint32_t kDynamicTopologySlots = 3u;  // read back two presents later
 inline constexpr uint64_t kDynamicTopologySlotBytes = 4ull * 1024ull * 1024ull;
@@ -159,8 +161,9 @@ inline DeformConfirmed LookupDeformConfirmed(uint64_t pipeline) {
   return result;
 }
 
-// Position-only stream-output layout: xyz of the confirmed element.
-inline DeformSoLayout DynamicCaptureLayout(const DeformSoElement& element) {
+// Live capture layout: slot 0 the xyz of the confirmed position element. Slot 1 (A44a) the world NORMAL xyz and the UV, the
+// first float TEXCOORD with x and y that is not the position (uv + uvScroll0 in every character family), when the VS writes both.
+inline DeformSoLayout DynamicCaptureLayout(const DeformSoElement& element, const std::vector<dxbc::SignatureElement>& outputs) {
   DeformSoLayout layout;
   DeformSoElement position = element;
   position.start = 0u;
@@ -172,6 +175,22 @@ inline DeformSoLayout DynamicCaptureLayout(const DeformSoElement& element) {
   layout.stride = kDynamicVertexBytes;
   layout.position = -1;
   layout.candidates = 1u;
+  const dxbc::SignatureElement* normal = nullptr;
+  const dxbc::SignatureElement* uv = nullptr;
+  for (const dxbc::SignatureElement& output : outputs) {
+    if (output.component_type != dxbc::kComponentFloat32 || output.system_value != 0u) continue;
+    if (output.semantic == element.semantic && output.semantic_index == element.semantic_index) continue;
+    if (normal == nullptr && output.semantic == "NORMAL" && (output.mask & 7u) == 7u) {
+      normal = &output;
+    }
+    if (uv == nullptr && output.semantic == "TEXCOORD" && (output.mask & 3u) == 3u) {
+      uv = &output;
+    }
+  }
+  if (normal == nullptr || uv == nullptr) return layout;
+  layout.elements.push_back({.semantic = normal->semantic, .semantic_index = normal->semantic_index, .count = 3u, .slot = 1u});
+  layout.elements.push_back({.semantic = uv->semantic, .semantic_index = uv->semantic_index, .count = 2u, .offset = 3u, .slot = 1u});
+  layout.attribute_stride = kDynamicAttributeBytes;
   return layout;
 }
 
@@ -305,12 +324,14 @@ struct DynamicCapture {
   uint32_t instance_count = 0u;
   uint32_t first_instance = 0u;
   bool skinned = false;  // VsClass::Skinned: the character set traced by the DXR scene transaction and RTXDI
+  bool attributes = false;  // A44a: stream-output slot 1 wrote NORMAL and UV for these vertices
 };
 
 struct DynamicCaptureShader {
   uint32_t hash = 0u;
   uint64_t so_shader = 0u;
   bool failed = false;
+  bool attributes = false;  // its layout has slot 1
   int32_t hr = 0;
 };
 
@@ -344,6 +365,7 @@ struct DynamicCharacter {
   uint64_t key = 0u;          // DeformDrawKey of the identity
   uint32_t vertex_base = 0u;  // first float3 vertex in the arena (this frame)
   uint32_t triangles = 0u;
+  bool attributes = false;    // DynamicCapture::attributes
 };
 
 // An identity traced at the previous present and not traced at this one (world_deform_live.json).
@@ -396,6 +418,8 @@ struct DeformLiveState {
   // Per-frame capture arena (vertices are written by stream output).
   reshade::api::resource arena = {0u};
   reshade::api::resource_view arena_srv = {0u};
+  reshade::api::resource attributes = {0u};       // A44a: kDynamicAttributeBytes per arena vertex, same index (stream-output slot 1)
+  reshade::api::resource_view attributes_srv = {0u};
   uint64_t arena_used = 0u;              // bytes, this frame
   std::vector<DynamicCapture> captures;  // this frame
   std::unordered_set<uint64_t> frame_keys;
@@ -505,7 +529,9 @@ inline void OnDeformCaptureDraw(
 
   bool create = false;
   uint64_t so_shader = 0u;
+  bool attributes = false;
   reshade::api::resource arena = {0u};
+  reshade::api::resource attribute_arena = {0u};
   uint64_t offset = 0u;
   {
     std::lock_guard<std::mutex> lock(g_deform_live.mutex);
@@ -532,7 +558,9 @@ inline void OnDeformCaptureDraw(
         return CountDynamicSkip(DynamicSkip::ArenaFull);
       }
       so_shader = shader.so_shader;
+      attributes = shader.attributes;
       arena = g_deform_live.arena;
+      attribute_arena = g_deform_live.attributes;
       offset = g_deform_live.arena_used;
       g_deform_live.arena_used += bytes;  // reserved; released only by the next frame
     }
@@ -541,20 +569,30 @@ inline void OnDeformCaptureDraw(
   if (create) {
     stage.Set("deform capture: create shader");
     int32_t hr = 0;
+    const DeformSoLayout layout = DynamicCaptureLayout(confirmed.element, code->outputs);
     const uint64_t created = g_deform.backend.create_so_shader != nullptr
-                                 ? g_deform.backend.create_so_shader(device, *code, DynamicCaptureLayout(confirmed.element), &hr)
+                                 ? g_deform.backend.create_so_shader(device, *code, layout, &hr)
                                  : 0u;
-    std::lock_guard<std::mutex> lock(g_deform_live.mutex);
-    DynamicCaptureShader& shader = g_deform_live.shaders[draw.vs_pipeline];
-    shader.hr = hr;
-    if (created == 0u) {
-      shader.failed = true;
-      g_deform_live.stats.last_failure = "capture shader creation failed";
-      CountDynamicSkip(DynamicSkip::ShaderCreateFailed);
-    } else if (shader.so_shader != 0u || shader.hash != confirmed.hash) {
-      g_deform_live.retired_so_shaders.push_back(created);
-    } else {
-      shader.so_shader = created;
+    bool logged = false;
+    {
+      std::lock_guard<std::mutex> lock(g_deform_live.mutex);
+      DynamicCaptureShader& shader = g_deform_live.shaders[draw.vs_pipeline];
+      shader.hr = hr;
+      if (created == 0u) {
+        shader.failed = true;
+        g_deform_live.stats.last_failure = "capture shader creation failed";
+        CountDynamicSkip(DynamicSkip::ShaderCreateFailed);
+      } else if (shader.so_shader != 0u || shader.hash != confirmed.hash) {
+        g_deform_live.retired_so_shaders.push_back(created);
+      } else {
+        shader.so_shader = created;
+        shader.attributes = layout.attribute_stride != 0u;
+        logged = true;
+      }
+    }
+    if (logged) {
+      renodx::utils::log::i("[world-deform] capture shader ", PoolHashText(confirmed.hash),
+                            layout.attribute_stride != 0u ? " with" : " without", " normal/uv attributes");
     }
     return;  // captured from the next draw of this shader on
   }
@@ -565,12 +603,15 @@ inline void OnDeformCaptureDraw(
   if (state == DeformSkip::None) {
     using reshade::api::pipeline_stage;
     const auto stages = pipeline_stage::geometry_shader | pipeline_stage::stream_output;
-    const uint64_t no_offset = 0u;
-    const reshade::api::resource no_buffer = {0u};
+    const uint32_t slots = (attributes ? 2u : 1u);
+    const reshade::api::resource targets[2] = {arena, attribute_arena};
+    const uint64_t offsets[2] = {offset, offset / kDynamicVertexBytes * kDynamicAttributeBytes};
+    const reshade::api::resource no_targets[2] = {};
+    const uint64_t no_offsets[2] = {};
     cmd_list->bind_pipeline(stages, reshade::api::pipeline{so_shader});
-    cmd_list->bind_stream_output_buffers(0u, 1u, &arena, &offset, nullptr, nullptr, nullptr);
+    cmd_list->bind_stream_output_buffers(0u, slots, targets, offsets, nullptr, nullptr, nullptr);
     cmd_list->draw_indexed(draw.index_count, instances, draw.first_index, draw.vertex_offset, draw.first_instance);
-    cmd_list->bind_stream_output_buffers(0u, 1u, &no_buffer, &no_offset, nullptr, nullptr, nullptr);
+    cmd_list->bind_stream_output_buffers(0u, slots, no_targets, no_offsets, nullptr, nullptr, nullptr);
     cmd_list->bind_pipeline(stages, reshade::api::pipeline{0u});
   }
   std::lock_guard<std::mutex> lock(g_deform_live.mutex);
@@ -590,6 +631,7 @@ inline void OnDeformCaptureDraw(
   capture.instance_count = instances;
   capture.first_instance = draw.first_instance;
   capture.skinned = static_cast<contract::VsClass>(traits.cls) == contract::VsClass::Skinned;
+  capture.attributes = attributes;
   g_deform_live.captures.push_back(capture);
   g_deform_live.frame_keys.insert(key);
   g_deform_live.stats.captures += 1u;
@@ -657,6 +699,10 @@ inline void DestroyDynamicResources(reshade::api::device* device, DeformLiveStat
   if (state.arena.handle != 0u) device->destroy_resource(state.arena);
   state.arena_srv = {0u};
   state.arena = {0u};
+  if (state.attributes_srv.handle != 0u) device->destroy_resource_view(state.attributes_srv);
+  if (state.attributes.handle != 0u) device->destroy_resource(state.attributes);
+  state.attributes_srv = {0u};
+  state.attributes = {0u};
   for (DynamicTopologySlot& slot : state.topology) {
     if (slot.staging.handle != 0u) device->destroy_resource(slot.staging);
     if (slot.event != 0u && g_deform.backend.destroy_query != nullptr) g_deform.backend.destroy_query(slot.event);
@@ -693,6 +739,15 @@ inline bool CreateDynamicResources(reshade::api::device* device, DeformLiveState
                                   resource_usage::stream_output | resource_usage::shader_resource | resource_usage::copy_source),
       nullptr, resource_usage::shader_resource, &state.arena);
   ok = ok && device->create_resource_view(state.arena, resource_usage::shader_resource, reshade::api::resource_view_desc(reshade::api::resource_view_type::buffer, reshade::api::format::r32_float, 0, kDynamicArenaBytes / sizeof(float)), &state.arena_srv);
+  ok = ok && device->create_resource(
+      reshade::api::resource_desc(kDynamicAttributeArenaBytes, memory_heap::gpu_only,
+                                  resource_usage::stream_output | resource_usage::shader_resource),
+      nullptr, resource_usage::shader_resource, &state.attributes);
+  ok = ok && device->create_resource_view(
+      state.attributes, resource_usage::shader_resource,
+      reshade::api::resource_view_desc(reshade::api::resource_view_type::buffer, reshade::api::format::r32_float, 0,
+                                       kDynamicAttributeArenaBytes / sizeof(float)),
+      &state.attributes_srv);
   for (DynamicTopologySlot& slot : state.topology) {
     ok = ok && device->create_resource(reshade::api::resource_desc(kDynamicTopologySlotBytes, memory_heap::gpu_to_cpu, resource_usage::copy_dest), nullptr, resource_usage::copy_dest, &slot.staging);
     slot.event = g_deform.backend.create_event != nullptr ? g_deform.backend.create_event(device) : 0u;
@@ -809,6 +864,8 @@ inline void ReleaseDeformLive(reshade::api::device* device) {
     g_deform_live.shaders.clear();
     snapshot_holder.arena = g_deform_live.arena;
     snapshot_holder.arena_srv = g_deform_live.arena_srv;
+    snapshot_holder.attributes = g_deform_live.attributes;
+    snapshot_holder.attributes_srv = g_deform_live.attributes_srv;
     snapshot_holder.topology = g_deform_live.topology;
     snapshot_holder.nodes = g_deform_live.nodes;
     snapshot_holder.leaves = g_deform_live.leaves;
@@ -823,6 +880,8 @@ inline void ReleaseDeformLive(reshade::api::device* device) {
     snapshot_holder.refit_pipeline = g_deform_live.refit_pipeline;
     g_deform_live.arena = {0u};
     g_deform_live.arena_srv = {0u};
+    g_deform_live.attributes = {0u};
+    g_deform_live.attributes_srv = {0u};
     g_deform_live.arena_used = 0u;
     g_deform_live.topology = {};
     g_deform_live.nodes = DynamicArena{};
@@ -1107,6 +1166,8 @@ inline void UpdateDeformLive(reshade::api::device* device, reshade::api::command
     }
     g_deform_live.arena = created.arena;
     g_deform_live.arena_srv = created.arena_srv;
+    g_deform_live.attributes = created.attributes;
+    g_deform_live.attributes_srv = created.attributes_srv;
     g_deform_live.topology = created.topology;
     g_deform_live.nodes = created.nodes;
     g_deform_live.leaves = created.leaves;
@@ -1442,7 +1503,7 @@ inline DynamicTraceInputs RefitDeformLiveCharacters(reshade::api::device* device
     for (const DynamicCapture& capture : g_deform_live.captures) {
       if (!capture.skinned) continue;
       if (characters.size() >= kDynamicMaxObjects) break;
-      characters.push_back({capture.key, capture.vertex_base, capture.triangles});
+      characters.push_back({.key = capture.key, .vertex_base = capture.vertex_base, .triangles = capture.triangles, .attributes = capture.attributes});
     }
   }
   if (characters.empty()) return inputs;
@@ -1479,7 +1540,7 @@ inline DynamicTraceInputs RefitDeformLiveCharacters(reshade::api::device* device
       if (it == g_deform_live.identities.end() || !it->second.resident) continue;
       if (character_objects.size() >= kDynamicMaxObjects) break;
       character_objects.push_back(MakeDynamicObjectGPU(it->second, capture.vertex_base));
-      characters.push_back({capture.key, capture.vertex_base, capture.triangles});
+      characters.push_back({.key = capture.key, .vertex_base = capture.vertex_base, .triangles = capture.triangles, .attributes = capture.attributes});
     }
     objects_buffer = g_deform_live.lighting_objects_buffer;
     objects_srv = g_deform_live.lighting_objects_srv;
@@ -1509,10 +1570,11 @@ inline uint64_t DeformLightingSnapshot(uint32_t frame) {
   return g_deform_live.lighting_frame == frame ? g_deform_live.lighting_snapshot : 0u;
 }
 
-// rt12 (DXR scene): the characters RefitDeformLiveCharacters traced for this frame and the arena they live in.
+// rt12 (DXR scene): the characters RefitDeformLiveCharacters traced for this frame and the arenas they live in.
 // False when that refit did not run this frame or produced nothing.
 inline bool GetDeformLiveCharacters(reshade::api::device* device, std::vector<DynamicCharacter>* out,
-                                    reshade::api::resource_view* arena_srv) {
+                                    reshade::api::resource_view* arena_srv,
+                                    reshade::api::resource_view* attributes_srv) {
   std::lock_guard<std::mutex> lock(g_deform_live.mutex);
   if (!g_deform_live.enabled.load(std::memory_order_relaxed) || g_deform_live.device != device) return false;
   if (g_deform_live.lighting_frame != g_state.frame.load() || g_deform_live.lighting_object_count == 0u
@@ -1521,6 +1583,7 @@ inline bool GetDeformLiveCharacters(reshade::api::device* device, std::vector<Dy
   }
   *out = g_deform_live.lighting_characters;
   *arena_srv = g_deform_live.arena_srv;
+  *attributes_srv = g_deform_live.attributes_srv;
   return true;
 }
 

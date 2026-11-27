@@ -156,12 +156,14 @@ struct DeformSoElement {
   uint32_t offset = 0u;    // floats from the start of a captured vertex
   bool position = false;   // SV_Position
   bool candidate = false;  // float output with xyz at components 0..2
+  uint8_t slot = 0u;       // stream-output buffer: 0 positions, 1 vertex attributes (A44a live capture only)
 };
 
 struct DeformSoLayout {
   std::vector<DeformSoElement> elements;
   uint32_t stride = 0u;    // bytes per captured vertex
   int32_t position = -1;   // index of SV_Position in `elements`
+  uint32_t attribute_stride = 0u;  // bytes per vertex in output slot 1 (0 = slot 0 only)
   uint32_t candidates = 0u;
 };
 
@@ -354,14 +356,14 @@ inline uint64_t CreateDeformSoShaderD3D11(
     entry.SemanticIndex = element.semantic_index;
     entry.StartComponent = element.start;
     entry.ComponentCount = element.count;
-    entry.OutputSlot = 0u;
+    entry.OutputSlot = element.slot;
     entries.push_back(entry);
   }
-  const UINT stride = layout.stride;
+  const UINT strides[2] = {layout.stride, layout.attribute_stride};
   ID3D11GeometryShader* shader = nullptr;
   const HRESULT result = native->CreateGeometryShaderWithStreamOutput(
-      code.bytecode.data(), code.bytecode.size(), entries.data(), static_cast<UINT>(entries.size()), &stride, 1u,
-      D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &shader);
+      code.bytecode.data(), code.bytecode.size(), entries.data(), static_cast<UINT>(entries.size()), strides,
+      layout.attribute_stride != 0u ? 2u : 1u, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &shader);
   *hr = static_cast<int32_t>(result);
   if (FAILED(result) || shader == nullptr) return 0u;
   return reinterpret_cast<uint64_t>(shader);

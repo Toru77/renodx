@@ -89,6 +89,7 @@ inline constexpr uint32_t kRt12MaskDynamic = 8u;         // RT12_MASK_DYNAMIC: c
 inline constexpr uint32_t kRt12DynamicInstanceBase = 0xF00000u;  // InstanceID of a character: base | 20-bit id (not in the instance table)
 inline constexpr uint32_t kRt12CarrierWidth = 4096u;     // carrier texels per row; vertex v at (v % width, v / width)
 inline constexpr uint32_t kRt12CarrierHeight = 512u;     // 4096 * 512 vertices = the 24 MB deform arena of float3
+inline constexpr uint32_t kRt12DynamicAttributesFlag = 1u << 23;  // A44a: InstanceContributionToHitGroupIndex bit of a character whose capture wrote vertex attributes; the low 23 bits are its first carrier vertex
 inline constexpr uint32_t kRt12DynamicRebuildFrames = 30u;  // full BLAS rebuild cadence (owner decision)
 inline constexpr uint32_t kRt12RecordTexels = 12u;          // WorldInstanceGPU = 192 bytes = 12 RGBA32_UINT texels
 inline constexpr uint32_t kRt12RecordCarrierHeight = 96u;   // 4096 * 96 texels = 32768 records (kPoolDynamicInstances)
