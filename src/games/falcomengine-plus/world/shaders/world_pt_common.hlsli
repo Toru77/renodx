@@ -38,7 +38,7 @@ RWTexture2D<float4> g_pt_diffuse : register(u0);
 RWStructuredBuffer<uint64_t> g_pt_sharc_hash : register(u1);
 RWStructuredBuffer<SharcAccumulationData> g_pt_sharc_accumulation : register(u2);
 RWStructuredBuffer<SharcPackedData> g_pt_sharc_resolved : register(u3);
-RWStructuredBuffer<uint> g_pt_counters : register(u6);  // GPU diagnostics: 0 exact G-buffer, 1 cache hit, 2 grey miss (PtHitMaterial), 52 G-buffer rejected (character mismatch), 53 G-buffer rejected (normal)
+RWStructuredBuffer<uint> g_pt_counters : register(u6);  // GPU diagnostics: 0 exact G-buffer, 1 cache hit, 2 grey miss (PtHitMaterial), 52 G-buffer rejected (character mismatch), 53 G-buffer rejected (normal), 54 G-buffer rejected (character layer)
 RWTexture2D<float4> g_pt_specular : register(u7);  // traced reflection (rgb), mean hit distance (a)
 #ifndef RTXDI_ENABLE_PRESAMPLING
 #define RTXDI_ENABLE_PRESAMPLING 0
@@ -261,9 +261,17 @@ bool PtCacheMaterial(float3 position, float3 nh, out PtMaterial m) {
   m.debug_source = 1u; m.debug_index = index;
   return true;
 }
+// A44b.3: an atlas coordinate under the game's t0 address code (albedo material swizzle bits 1..2 u, 3..4 v; static
+// materials are 0): 0 wrap, 1 mirror, 2 clamp, 3 mirror once.
+float PtAtlasAddress(float t, uint mode) {
+  if (mode == 1u) return 1.0 - abs(frac(t * 0.5) * 2.0 - 1.0);
+  if (mode == 2u) return saturate(t);
+  if (mode == 3u) return saturate(abs(t));
+  return frac(t);
+}
 // Albedo from the atlas at a hit. A static mesh: its instance descriptor's header.w carries material + 1 (0 = none), its
 // mesh the UVs. A44b: a character with captured attributes: its carrier vertices carry material + 1 in w bits 1..12 and the
-// UV in y/z with the VS scroll already added, so its material scroll is 0. Bilinear wrap; swizzle bit 0 reads (r, r, r).
+// UV in y/z with the VS scroll already added, so its material scroll is 0. Bilinear, addressed per axis like the game's sampler (A44b.3); swizzle bit 0 reads (r, r, r).
 bool PtAtlasAlbedo(uint instance, uint mesh, uint prim, uint vertex, float2 bary, out float3 albedo) {
   albedo = 0.0;
   if (instance == 0xFFFFFFFFu || mesh == 0xFFFFFFFFu || prim == 0xFFFFFFFFu) return false;
@@ -318,14 +326,19 @@ bool PtAtlasAlbedo(uint instance, uint mesh, uint prim, uint vertex, float2 bary
   uint atlas_slices;
   g_albedo_atlas.GetDimensions(atlas_width, atlas_height, atlas_slices);
   if (atlas_width == 0u || atlas_width != atlas_height || material.slice >= atlas_slices) return false;
-  // Bilinear with wrap addressing (A43b): the game samples t0 with wrap, so seam texels blend with the opposite edge.
-  const float2 texel = float2(frac(uv.x + material.scroll.x), frac(1.0 - (uv.y + material.scroll.y))) * atlas_width - 0.5;
+  // Bilinear (A43b), addressed per axis like the game's t0 sampler (A44b.3): wrap blends across the seam, the other
+  // modes repeat the edge texel.
+  const uint address_u = (material.swizzle >> 1) & 3u;
+  const uint address_v = (material.swizzle >> 3) & 3u;
+  const float2 texel = float2(PtAtlasAddress(uv.x + material.scroll.x, address_u),
+                              PtAtlasAddress(1.0 - (uv.y + material.scroll.y), address_v)) * atlas_width - 0.5;
   const float2 origin = floor(texel);
   const float2 f = texel - origin;
-  const uint x0 = (uint)((int)origin.x + (int)atlas_width) % atlas_width;
-  const uint y0 = (uint)((int)origin.y + (int)atlas_width) % atlas_width;
-  const uint x1 = (x0 + 1u) % atlas_width;
-  const uint y1 = (y0 + 1u) % atlas_width;
+  const int last = (int)atlas_width - 1;
+  const uint x0 = address_u == 0u ? (uint)((int)origin.x + (int)atlas_width) % atlas_width : (uint)clamp((int)origin.x, 0, last);
+  const uint y0 = address_v == 0u ? (uint)((int)origin.y + (int)atlas_width) % atlas_width : (uint)clamp((int)origin.y, 0, last);
+  const uint x1 = address_u == 0u ? (x0 + 1u) % atlas_width : (uint)clamp((int)origin.x + 1, 0, last);
+  const uint y1 = address_v == 0u ? (y0 + 1u) % atlas_width : (uint)clamp((int)origin.y + 1, 0, last);
   const float3 c00 = g_albedo_atlas.Load(int4(x0, y0, material.slice, 0)).rgb;
   const float3 c10 = g_albedo_atlas.Load(int4(x1, y0, material.slice, 0)).rgb;
   const float3 c01 = g_albedo_atlas.Load(int4(x0, y1, material.slice, 0)).rgb;
@@ -376,14 +389,20 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
       const float depth = g_pt_depth.Load(int3(pixel, 0));
       const float2 center = (float2(pixel) + 0.5) / float2(g_size);
       const float4 world_h = mul(g_pt_inv_view_proj, float4(center.x * 2.0 - 1.0, 1.0 - center.y * 2.0, depth, 1.0));
+      const float3 visible = world_h.xyz / world_h.w;
+      const float camera_distance = length(position - g_sharc_camera);
       if (depth > 0.0 && depth <= 1.0 && abs(world_h.w) > 1e-8
-          && length(world_h.xyz / world_h.w - position) <= 0.05 + 0.02 * length(position - g_sharc_camera)) {
+          && length(visible - position) <= 0.05 + 0.02 * camera_distance) {
         const PtMaterial gb = PtGBufferMaterial(pixel);
         const bool hit_character = mesh == DYNAMIC_MESH_MARKER;
         if (gb.character != hit_character) {
           PtCount(52u);
         } else if (hit_character && !(dot(DecodeFalcomMrtNormalAsGame(g_pt_normal.Load(int3(pixel, 0)).xy), nh) > 0.5)) {
           PtCount(53u);
+        } else if (hit_character && abs(dot(visible - position, nh)) > 0.01 + 0.002 * camera_distance) {
+          // A44b.3: the visible pixel is another layer of a character (an arm over the torso, bangs over the face): it
+          // lies off the hit's tangent plane. The same surface stays within the depth reconstruction error.
+          PtCount(54u);
         } else {
           PtCount(0u);
           m = gb;

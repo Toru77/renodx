@@ -502,7 +502,7 @@ struct PoolAlbedoGpuStats {
 // key, with scroll 0: the captured UV already carries the scroll.
 struct PoolCharacterAlbedo {
   uint32_t seen_frame = 0u;  // last frame a captured character draw sampled this texture with this swizzle
-  uint32_t swizzle = 0u;     // cb_tex_swizzle bit 0
+  uint32_t swizzle = 0u;     // cb_tex_swizzle bit 0; A44b.3: t0 sampler address codes in bits 1..2 (u) and 3..4 (v)
 };
 
 // One live albedo-only source copy, for the dump only (published by SyncLiveAlbedo under the pool lock).

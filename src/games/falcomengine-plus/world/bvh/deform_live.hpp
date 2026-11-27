@@ -413,6 +413,8 @@ struct DeformLiveStats {
   uint64_t reset_objects_dropped = 0u;  // traced objects dropped by BLAS store resets (compaction keeps them: stays 0)
   uint32_t compact_failures = 0u;       // store compactions whose new arenas could not be created (retried next present)
   uint64_t reclaimed_bytes = 0u;        // retired BLAS bytes freed by store compactions
+  uint64_t blend_captures = 0u;           // A44b.3: captured draws with blending on render target 0
+  uint64_t no_depth_write_captures = 0u;  // A44b.3: captured draws without depth writes
   std::string last_failure;
 };
 
@@ -640,10 +642,36 @@ inline void OnDeformCaptureDraw(
                                   && ReadTrackedCbBytes(cmd_list, swizzle_cb, &swizzle, sizeof(swizzle)));
     if (texture.handle != 0u && swizzle_read) {
       swizzle &= 1u;  // the shader reads bit 0 only
+      // A44b.3: the PS samples t0 with s0, so s0's address modes decide where u < 0 lands (the tangent families write
+      // sign(u) as the binormal sign: mirrored halves carry negative u). Codes: 0 wrap, 1 mirror, 2 clamp or border,
+      // 3 mirror once; no bound sampler is the D3D11 default (clamp).
+      uint32_t address_u = 2u;
+      uint32_t address_v = 2u;
+#if defined(_WIN32)
+      ID3D11SamplerState* sampler = nullptr;
+      if (auto* context = DeformContextD3D11(cmd_list); context != nullptr) {
+        context->PSGetSamplers(contract::kAlphaTexSlot, 1u, &sampler);  // s0 pairs with t0
+      }
+      if (sampler != nullptr) {
+        D3D11_SAMPLER_DESC desc = {};
+        sampler->GetDesc(&desc);
+        sampler->Release();
+        const auto address_code = [](D3D11_TEXTURE_ADDRESS_MODE mode) -> uint32_t {
+          if (mode == D3D11_TEXTURE_ADDRESS_WRAP) return 0u;
+          if (mode == D3D11_TEXTURE_ADDRESS_MIRROR) return 1u;
+          return (mode == D3D11_TEXTURE_ADDRESS_MIRROR_ONCE ? 3u : 2u);
+        };
+        address_u = address_code(desc.AddressU);
+        address_v = address_code(desc.AddressV);
+      }
+#endif
+      swizzle |= (address_u << 1) | (address_v << 3);
       albedo_key = PoolMix(PoolMix(0xA44B0000u, texture.handle), swizzle);  // seeded apart from pool draw keys
       bool capture_due = false;
+      bool fresh = false;
       {
         std::lock_guard<std::mutex> lock(g_pool.mutex);
+        fresh = g_pool.albedo_character_keys.count(albedo_key) == 0u;
         g_pool.albedo_character_keys[albedo_key] = {.seen_frame = draw.frame, .swizzle = swizzle};
         const auto retry = g_pool.albedo_retry_at.find(albedo_key);
         capture_due = g_pool.albedo_material_keys.count(albedo_key) == 0u && g_pool.alpha_key_source.count(albedo_key) == 0u
@@ -651,6 +679,11 @@ inline void OnDeformCaptureDraw(
         if (capture_due) {
           g_pool.albedo_retry_at[albedo_key] = draw.frame + kAlbedoRetryFrames;
         }
+      }
+      if (fresh) {
+        renodx::utils::log::i("[world-deform] character albedo key ", renodx::utils::log::AsHex(albedo_key), " texture ",
+                              renodx::utils::log::AsHex(texture.handle), " ps ", PoolHashText(draw.ps_hash), " swizzle ",
+                              swizzle & 1u, " address u ", address_u, " v ", address_v);
       }
       if (capture_due) {
         CapturePoolAlphaSource(device, cmd_list, albedo_key, view.handle, true, true);
@@ -679,6 +712,12 @@ inline void OnDeformCaptureDraw(
   g_deform_live.captures.push_back(capture);
   g_deform_live.frame_keys.insert(key);
   g_deform_live.stats.captures += 1u;
+  if (draw.blend_enable) {
+    g_deform_live.stats.blend_captures += 1u;
+  }
+  if (!draw.depth_write) {
+    g_deform_live.stats.no_depth_write_captures += 1u;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1657,7 +1696,8 @@ inline void DumpDeformLive() {
       << ", \"calls_max_per_frame\": " << stats.calls_max_per_frame << ", \"new_identities\": " << stats.new_identities
       << ", \"new_after_warmup\": " << stats.new_after_warmup << ", \"frame_captures\": " << stats.frame_captures << ", \"frame_objects\": " << stats.frame_objects
       << ", \"frame_pending\": " << stats.frame_pending << ", \"warm_frame\": " << warm_frame
-      << ", \"warmup_frames\": " << kDynamicWarmupFrames << ", \"skips\": {";
+      << ", \"warmup_frames\": " << kDynamicWarmupFrames
+      << ", \"blend_captures\": " << stats.blend_captures << ", \"no_depth_write_captures\": " << stats.no_depth_write_captures << ", \"skips\": {";
   bool first = true;
   for (size_t i = 1; i < stats.skips.size(); ++i) {
     if (stats.skips[i] == 0u) continue;

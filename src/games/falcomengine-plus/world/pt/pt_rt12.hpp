@@ -410,6 +410,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_atlas_characters = values[51];
           pt::g_pt_panel.gpu_gbuffer_rejected_character = values[52];
           pt::g_pt_panel.gpu_gbuffer_rejected_normal = values[53];
+          pt::g_pt_panel.gpu_gbuffer_rejected_layer = values[54];
           pt::g_pt_panel.sparse_sample_active = r.counter_sparse[i];
           pt::g_pt_panel.sparse_selected = values[7];
           pt::g_pt_panel.sparse_valid = values[8];
