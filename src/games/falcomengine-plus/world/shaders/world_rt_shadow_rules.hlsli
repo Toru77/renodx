@@ -4,7 +4,8 @@
 #include "../rtxdi/rtxdi_surface_layout.h"
 // One authoritative copy of the world-traced sun shadow rules (foliage, wind, blocker classification, tint and
 // self-softening). Shared by the RTXDI sun pass, the local-light bridge and PT final shading. Functions only:
-// every setting is a parameter and the caller owns the views and globals used by TraceWorldRayDxr.
+// every setting is a parameter. Rt12TraceSunShadow sets the foliage and wind trace globals for its own rays and puts them
+// back to their defaults before it returns; the caller owns g_rt12_dynamic_mask for its other traces.
 
 struct Rt12ShadowResult {
   uint status;
@@ -108,6 +109,13 @@ Rt12ShadowResult Rt12TraceSunShadow(
     result.reason = RTXDI_SUN_REASON_TRUNCATED;
     result.flags |= RTXDI_SUN_FLAG_TRUNCATED;
   }
+  // A43c: later TraceWorldRayDxr calls in this thread (reflections, NEE and lamp visibility) must not inherit the sun
+  // ray's foliage, wind or wind-only state.
+  g_rt12_foliage_transmission = 0.0;
+  g_rt12_foliage_layers = 0u;
+  g_rt12_wind_transmission = 0.0;
+  g_rt12_wind_mode = RT12_WIND_COUNT;
+  g_rt12_wind_layers = 0u;
   return result;
 }
 
