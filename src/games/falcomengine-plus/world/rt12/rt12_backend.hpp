@@ -287,7 +287,7 @@ struct Rt12DiTransferState {
 };
 
 // Path tracing (world/pt): its own submission slots, list, root signature, PSOs, descriptors and outputs.
-inline constexpr uint32_t kRt12PtDescriptors = 57u;
+inline constexpr uint32_t kRt12PtDescriptors = 58u;
 
 // PT root-table ranges (register base, count, table offset, UAV); the root signature and the water descriptor copy use this.
 struct Rt12PtRange { uint32_t base, count, offset; bool uav; };
@@ -295,7 +295,7 @@ inline constexpr Rt12PtRange kRt12PtRanges[] = {
     {0u, 4u, 0u, false},  {14u, 3u, 4u, false}, {29u, 1u, 7u, false},  {30u, 1u, 8u, false},  {31u, 5u, 9u, false},
     {0u, 4u, 14u, true},  {36u, 4u, 18u, false}, {4u, 4u, 22u, true},  {40u, 3u, 26u, false}, {8u, 1u, 29u, true},
     {43u, 13u, 30u, false}, {10u, 2u, 43u, true}, {9u, 1u, 45u, true}, {12u, 2u, 46u, true}, {56u, 1u, 48u, false},
-    {57u, 1u, 49u, false}, {14u, 3u, 50u, true}, {17u, 1u, 53u, true}, {18u, 1u, 54u, true}, {58u, 2u, 55u, false}};
+    {57u, 1u, 49u, false}, {14u, 3u, 50u, true}, {17u, 1u, 53u, true}, {18u, 1u, 54u, true}, {58u, 2u, 55u, false}, {19u, 1u, 57u, true}};
 static_assert([] {
   uint32_t next = 0u;
   for (const Rt12PtRange& range : kRt12PtRanges) {
@@ -314,7 +314,7 @@ inline bool Rt12PtDescriptorIsUav(uint32_t index) {
   return false;
 }
 inline constexpr uint32_t kRt12PtConstants = 52u;  // = PtParams cbuffer (world_pt_common.hlsli), 16-byte padded
-inline constexpr uint32_t kRt12PtCounters = 48u;  // GPU PT counters (uint32 each), world_pt_common.hlsli g_pt_counters
+inline constexpr uint32_t kRt12PtCounters = 51u;  // GPU PT counters (uint32 each), world_pt_common.hlsli g_pt_counters
 inline constexpr uint32_t kRt12ReGirDescriptors = 5u;
 inline constexpr uint32_t kRt12ReGirPasses = 3u;
 inline constexpr uint32_t kRt12ReGirConstants = 2u;
@@ -427,7 +427,7 @@ struct Rt12PtState {
   float sharc_prev_camera[3] = {};
   // Material cache (M3): write PSO (shared root signature), keys (uint64) and values (uint4), clear triggers.
   Microsoft::WRL::ComPtr<ID3D12PipelineState> material_write_pso;
-  Microsoft::WRL::ComPtr<ID3D12Resource> material_keys, material_values;
+  Microsoft::WRL::ComPtr<ID3D12Resource> material_keys, material_values, learned_albedo;  // learned: uint2 per slot, material_capacity slots (A42c)
   uint32_t material_capacity = 0u, material_failed_capacity = 0u;
   bool material_clear = true;
   uint32_t material_last_frame = UINT32_MAX, material_episode = UINT32_MAX, material_cell_scale = 0u, material_reset_seen = 0u;
@@ -2657,7 +2657,7 @@ inline SceneTransactionResult RunSceneTransaction(reshade::api::device* device, 
       desc.Transform[0][0] = 1.f;
       desc.Transform[1][1] = 1.f;
       desc.Transform[2][2] = 1.f;
-      desc.InstanceID = kRt12DynamicInstanceId;
+      desc.InstanceID = kRt12DynamicInstanceBase | static_cast<UINT>((build.key ^ (build.key >> 20) ^ (build.key >> 40)) & 0xFFFFFu);
       desc.InstanceContributionToHitGroupIndex = characters[i].vertex_base;
       desc.InstanceMask = kRt12MaskDynamic;
       desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE | D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE;

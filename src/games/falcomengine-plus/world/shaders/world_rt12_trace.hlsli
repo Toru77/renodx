@@ -9,7 +9,7 @@
 #define RT12_MASK_FOLIAGE_VISIBLE 2u
 #define RT12_MASK_SHADOW_ONLY 4u
 #define RT12_MASK_DYNAMIC 8u
-#define RT12_DYNAMIC_INSTANCE_ID 0xFFFFFFu
+#define RT12_DYNAMIC_INSTANCE_BASE 0xF00000u
 #define RT12_WIND_COUNT 0u
 #define RT12_WIND_SKIP 1u
 #define RT12_WIND_ONLY 2u
@@ -85,10 +85,10 @@ WorldTraceHit TraceWorldClosestDxr(float3 origin, float3 direction, float t_min,
     hit.t = query.CommittedRayT();
     hit.prim = query.CommittedPrimitiveIndex();
     hit.position = origin + direction * hit.t;
-    if (query.CommittedInstanceID() == 0xFFFFFFu)
+    if (query.CommittedInstanceID() >= RT12_DYNAMIC_INSTANCE_BASE)
     {
-        // A character (rt12 kRt12DynamicInstanceId): as the compute path's dynamic objects.
-        hit.instance = DYNAMIC_INSTANCE_FLAG;
+        // A character (rt12 kRt12DynamicInstanceBase): as the compute path's dynamic objects.
+        hit.instance = DYNAMIC_INSTANCE_FLAG | (query.CommittedInstanceID() & 0xFFFFFu);
         hit.mesh = DYNAMIC_MESH_MARKER;
         hit.material = 0u;
     }
@@ -139,7 +139,7 @@ WorldTraceHit TraceWorldRayDxr(float3 origin, float3 direction, float t_min, flo
     while (query.Proceed())
     {
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        if (query.CandidateInstanceID() == RT12_DYNAMIC_INSTANCE_ID)
+        if (query.CandidateInstanceID() >= RT12_DYNAMIC_INSTANCE_BASE)
         {
             if (g_rt12_wind_mode != RT12_WIND_ONLY) query.CommitNonOpaqueTriangleHit();
             continue;
@@ -200,12 +200,12 @@ WorldTraceHit TraceWorldRayDxr(float3 origin, float3 direction, float t_min, flo
     hit.t = query.CommittedRayT();
     hit.prim = query.CommittedPrimitiveIndex();
     hit.position = origin + direction * hit.t;
-    if (query.CommittedInstanceID() == RT12_DYNAMIC_INSTANCE_ID)
+    if (query.CommittedInstanceID() >= RT12_DYNAMIC_INSTANCE_BASE)
     {
         // A character: its triangle is in g_rt12_dynamic_vertices at the instance's contribution + prim * 3.
         const uint v = query.CommittedInstanceContributionToHitGroupIndex() + hit.prim * 3u;
         hit.normal = TriangleNormal(g_rt12_dynamic_vertices[v].xyz, g_rt12_dynamic_vertices[v + 1u].xyz, g_rt12_dynamic_vertices[v + 2u].xyz);
-        hit.instance = DYNAMIC_INSTANCE_FLAG;
+        hit.instance = DYNAMIC_INSTANCE_FLAG | (query.CommittedInstanceID() & 0xFFFFFu);
         hit.mesh = DYNAMIC_MESH_MARKER;
         hit.material = 0u;
         return hit;

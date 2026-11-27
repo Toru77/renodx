@@ -83,6 +83,7 @@ RWTexture2D<uint> g_pt_debug_status : register(u15);
 RWTexture2D<uint4> g_pt_sun_detail : register(u16);
 RWTexture2D<float4> g_pt_sun_visibility : register(u17);
 RWTexture2D<float4> g_pt_initial_color : register(u18);
+RWStructuredBuffer<uint2> g_pt_learned_albedo : register(u19);  // A42c: uint2(tag, rgb8 | count << 24), g_mat_capacity slots
 #define RTXDI_PT_SAMPLE_ID_TEXTURE g_pt_sample_id
 #define RTXDI_PT_DUPLICATION_MAP g_pt_duplication_map
 #define RTXDI_PT_SMOOTHED_DUPLICATION_MAP g_pt_smoothed_duplication
@@ -90,7 +91,7 @@ RWTexture2D<float4> g_pt_initial_color : register(u18);
 #define RTXDI_SPATIAL_NEIGHBOR_SELECTION_BUFFER g_pt_neighbor_selection
 ConstantBuffer<PtRestirConstants> g_restir : register(b1);
 // g_refl_enabled: 1 while PT reflection is on (formerly the reflection sample count; A14.1).
-cbuffer PtParams : register(b0) {  // order = params[] in pt_rt12.hpp (48 dwords)
+cbuffer PtParams : register(b0) {  // order = params[] in pt_rt12.hpp (50 dwords)
   uint2 g_size; uint g_frame; uint g_samples; uint g_max_bounces; uint g_roulette; uint g_roulette_min_bounce;
   uint g_lamp_count; uint g_sun_casters_only; uint g_dynamic_on; float g_ray_max; float g_env_bias; float g_char_bias;
   float g_lamp_clearance; float g_sky_intensity; uint g_sharc_enabled;
@@ -105,6 +106,7 @@ cbuffer PtParams : register(b0) {  // order = params[] in pt_rt12.hpp (48 dwords
   uint g_sharc_firefly_clamp_enabled; float g_sharc_firefly_clamp;  // SHARC update clamp on (1) / off (0); limit as a multiple of the cell mean (OpenRemix sharcFireflyClamp)
   uint g_sparse_levels; uint g_sparse_enabled;
   uint g_regir_enabled;
+  uint g_learned_albedo;  // A42c: learned albedo memory on (1)
 };
 uint PtHash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
 bool PtSparseSelected(uint2 pixel) { return uint(asfloat(g_pt_noise.Load(int3((pixel.x + 53u) % 128u, (pixel.y + 91u) % 128u + 128u * (g_frame % 32u), 0)).x) * 256.0) < g_sparse_levels; }
@@ -117,7 +119,7 @@ static float4x4 g_pt_inv_view_proj;
 struct PtMaterial {
   float3 albedo; float roughness; float3 f0; float spec_scale; bool character; bool reflective;
   float lamp_scale;   // game dynamicLightIntensity (DeferredParam byte 76); 1 for characters, cache entries and misses
-  uint debug_source;  // 0 exact G-buffer, 1 world cache hit, 2 miss (grey), 5 atlas; bit 3 reflective, bit 4 character (debug views only)
+  uint debug_source;  // 0 exact G-buffer, 1 world cache hit, 2 miss (grey), 5 atlas, 6 learned; bit 3 reflective, bit 4 character (debug views only)
   uint debug_index;   // exact: pixel.x | pixel.y << 16; cache: hash-grid index; miss: 0
 };
 // Reconstructs one frame's primary surface without touching the current frame's SHARC/material globals.
@@ -262,7 +264,7 @@ bool PtCacheMaterial(float3 position, float3 nh, out PtMaterial m) {
 // Albedo at a static mesh hit from the atlas: the instance descriptor's header.w carries slice + 1 (0 = no slice).
 bool PtAtlasAlbedo(uint instance, uint mesh, uint prim, float2 bary, out float3 albedo) {
   albedo = 0.0;
-  if (instance == RT12_DYNAMIC_INSTANCE_ID || instance == 0xFFFFFFFFu || mesh == 0xFFFFFFFFu || prim == 0xFFFFFFFFu) return false;
+  if ((instance & DYNAMIC_INSTANCE_FLAG) != 0u || instance == 0xFFFFFFFFu || mesh == 0xFFFFFFFFu || prim == 0xFFFFFFFFu) return false;
   uint instance_count;
   uint instance_stride;
   g_trace_instances.GetDimensions(instance_count, instance_stride);
@@ -306,6 +308,30 @@ bool PtAtlasAlbedo(uint instance, uint mesh, uint prim, float2 bary, out float3 
   albedo = saturate(g_albedo_atlas.Load(int4(x, y, material.slice, 0)).rgb);
   return true;
 }
+// A42c learned albedo: a character triangle (20-bit id from the TLAS InstanceID, local triangle) or a 25 cm world cell and face
+// of a camera-visible, non-alpha static instance without an atlas slice. uint2(slot, tag); tag 0 = no entry for this hit.
+uint2 PtLearnedSlot(uint instance, uint mesh, uint prim, float3 position, float3 nh) {
+  if (g_learned_albedo == 0u || instance == 0xFFFFFFFFu || prim == 0xFFFFFFFFu) return uint2(0u, 0u);
+  uint tag;
+  if (mesh == DYNAMIC_MESH_MARKER) {
+    tag = PtHash(((instance & 0xFFFFFu) * 0x9E3779B1u) ^ PtHash(prim));
+  } else {
+    uint instance_count;
+    uint instance_stride;
+    g_trace_instances.GetDimensions(instance_count, instance_stride);
+    if (instance >= instance_count) return uint2(0u, 0u);
+    const WorldInstanceGPU descriptor = g_trace_instances[instance];
+    // header.w: atlas slice + 1; header.z: alpha slot + 1; visibility.w > 0.5: a moving P2b record (G4)
+    if (descriptor.header.w != 0.0 || descriptor.header.z != 0.0 || descriptor.visibility.w > 0.5
+        || ((uint)(descriptor.visibility.z + 0.5) & INSTANCE_CAMERA_VISIBLE) == 0u) return uint2(0u, 0u);
+    const uint3 cell = asuint(int3(floor(position * 4.0)));
+    const uint3 face = asuint(PtMaterialKeyNormal(nh));
+    tag = PtHash(0x68E31DA4u ^ PtHash(cell.x ^ PtHash(cell.y ^ PtHash(cell.z ^ PtHash(face.x ^ face.y * 3u ^ face.z * 7u)))));
+  }
+  tag = max(tag, 1u);
+  return uint2(PtHash(tag) & (g_mat_capacity - 1u), tag);
+}
+float3 PtLearnedRgb(uint packed) { return float3(packed & 255u, (packed >> 8) & 255u, (packed >> 16) & 255u) * (1.0 / 255.0); }
 // The material at a bounce hit: the G-buffer at the visible surface, then the albedo atlas, then the cache, else grey 0.5.
 PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, uint prim, float2 bary) {
   PtMaterial m;
@@ -328,6 +354,19 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
           && length(world_h.xyz / world_h.w - position) <= 0.05 + 0.02 * length(position - g_sharc_camera)) {
         PtCount(0u);
         m = PtGBufferMaterial(pixel);
+        if (m.character == (mesh == DYNAMIC_MESH_MARKER)) {
+          const uint2 learned = PtLearnedSlot(instance, mesh, prim, position, nh);
+          if (learned.y != 0u) {
+            const uint2 old = g_pt_learned_albedo[learned.x];
+            const uint count = old.x == learned.y ? (old.y >> 24) : 0u;
+            if (count < 16u || ((g_frame ^ learned.x) & 7u) == 0u) {
+              const float3 albedo = count == 0u ? m.albedo : lerp(PtLearnedRgb(old.y), m.albedo, 1.0 / float(min(count + 1u, 16u)));
+              const uint3 q = uint3(saturate(albedo) * 255.0 + 0.5);
+              g_pt_learned_albedo[learned.x] = uint2(learned.y, q.r | (q.g << 8) | (q.b << 16) | (min(count + 1u, 255u) << 24));
+              PtCount(48u);
+            }
+          }
+        }
         m.debug_source = 0u; m.debug_index = pixel.x | (pixel.y << 16);
         m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
         return m;
@@ -346,7 +385,29 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
     return m;
   }
   PtMaterial cached;
-  if (PtCacheMaterial(position, nh, cached)) {
+  const bool cache_hit = PtCacheMaterial(position, nh, cached);
+  if (cache_hit && mesh != DYNAMIC_MESH_MARKER) {
+    PtCount(1u);
+    m = cached;
+    m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
+    return m;
+  }
+  const uint2 learned = PtLearnedSlot(instance, mesh, prim, position, nh);
+  if (learned.y != 0u) {
+    const uint2 entry = g_pt_learned_albedo[learned.x];
+    if (entry.x == learned.y && (entry.y >> 24) != 0u) {
+      if (mesh == DYNAMIC_MESH_MARKER) {
+        m.character = true; m.roughness = g_mat_char_roughness; m.f0 = g_mat_char_f0;
+        PtCount(50u);
+      } else {
+        PtCount(49u);
+      }
+      m.albedo = PtLearnedRgb(entry.y);
+      m.debug_source = 6u | (m.character ? 16u : 0u);
+      return m;
+    }
+  }
+  if (cache_hit) {
     PtCount(1u);
     m = cached;
     m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);

@@ -101,7 +101,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     hr = r.water_list->Close();
     if (FAILED(hr)) return fail("pt water close", hr);
     // Table (kRt12PtRanges): t0-t3 | t14-t16 | t29 | t30 | t31-t35 | u0-u3 | t36-t39 | u4-u7 | t40-t42 | u8 | t43-t55
-    // | u10-u11 | u9 | u12-u13 | t56 | t57 | u14-u16 | u18 | t58-t59.
+    // | u10-u11 | u9 | u12-u13 | t56 | t57 | u14-u16 | u18 | t58-t59 | u19.
     D3D12_DESCRIPTOR_RANGE ranges[std::size(kRt12PtRanges)] = {};
     for (uint32_t i = 0u; i < std::size(kRt12PtRanges); ++i) {
       const Rt12PtRange& range = kRt12PtRanges[i];
@@ -402,6 +402,9 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_unsliced_shadow_only = values[45];
           pt::g_pt_panel.gpu_unsliced_alpha = values[46];
           pt::g_pt_panel.gpu_unsliced_no_uv = values[47];
+          pt::g_pt_panel.gpu_learned_writes = values[48];
+          pt::g_pt_panel.gpu_learned_static = values[49];
+          pt::g_pt_panel.gpu_learned_dynamic = values[50];
           pt::g_pt_panel.sparse_sample_active = r.counter_sparse[i];
           pt::g_pt_panel.sparse_selected = values[7];
           pt::g_pt_panel.sparse_valid = values[8];
@@ -753,20 +756,24 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   if (mat_on && r.material_capacity != mat_capacity_wanted) {
     RetireObject(s, s.last_signal, r.material_keys);
     RetireObject(s, s.last_signal, r.material_values);
+    RetireObject(s, s.last_signal, r.learned_albedo);
     r.material_keys.Reset();
     r.material_values.Reset();
+    r.learned_albedo.Reset();
     r.material_capacity = 0u;
     const auto make_material = [&](uint64_t stride, ComPtr<ID3D12Resource>* out) {
       return CreateRt12Buffer(s.device12.Get(), D3D12_HEAP_TYPE_DEFAULT, uint64_t{mat_capacity_wanted} * stride,
                               D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, *out);
     };
     if (SUCCEEDED(make_material(8u, std::addressof(r.material_keys)))
-        && SUCCEEDED(make_material(pt::kPtMaterialValueStride, std::addressof(r.material_values)))) {
+        && SUCCEEDED(make_material(pt::kPtMaterialValueStride, std::addressof(r.material_values)))
+        && SUCCEEDED(make_material(8u, std::addressof(r.learned_albedo)))) {
       r.material_capacity = mat_capacity_wanted;
       mat_clear_reason = "allocated";
     } else {
       r.material_keys.Reset();
       r.material_values.Reset();
+      r.learned_albedo.Reset();
       r.material_failed_capacity = mat_capacity_wanted;
       pt::PtLogWarn("[world-rt12] pt material buffers failed at capacity " + std::to_string(mat_capacity_wanted) + "; material cache off");
       mat_on = false;
@@ -1097,9 +1104,11 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   };
   set_material_uav(22u, mat_on ? r.material_keys.Get() : nullptr, 8u, mat_on ? r.material_capacity : 1u);
   set_material_uav(23u, mat_on ? r.material_values.Get() : nullptr, 4u, mat_on ? r.material_capacity * 4u : 1u);
+  set_material_uav(57u, mat_on ? r.learned_albedo.Get() : nullptr, 8u, mat_on ? r.material_capacity : 1u);
   set_material_uav(24u, r.counters[k].Get(), 4u, kRt12PtCounters);
   if (layout_mismatch != 0u) return fail("pt descriptor layout", static_cast<HRESULT>(0x80000000u | (layout_mismatch - 1u)));
-  ID3D12Resource* const material_buffers[] = {mat_on ? r.material_keys.Get() : nullptr, mat_on ? r.material_values.Get() : nullptr};
+  ID3D12Resource* const material_buffers[] = {mat_on ? r.material_keys.Get() : nullptr, mat_on ? r.material_values.Get() : nullptr,
+                                              mat_on ? r.learned_albedo.Get() : nullptr};
   ID3D12Resource* const material_reads[] = {gbuf_on ? input.color.texture12.Get() : nullptr, gbuf_on ? input.mrt1.texture12.Get() : nullptr,
                                             gbuf_on ? input.mrt2.texture12.Get() : nullptr, deferred};
   D3D12_GPU_DESCRIPTOR_HANDLE table = r.heap->GetGPUDescriptorHandleForHeapStart();
@@ -1300,7 +1309,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
       pt::g_pt_sharc_firefly_clamp_enabled > 0.5f ? 1u : 0u,  // [44] SHARC update clamp on, [45] its limit (multiple of the cell mean)
       std::bit_cast<uint32_t>(rtxdi::FiniteClamped(pt::g_pt_sharc_firefly_clamp, 10.f, 1.f, 100.f)),
       sparse_requested ? sparse_policy.levels : 0u, sparse_policy.dense_reason == pt::PtSparseDenseReason::None ? 1u : 0u,
-      regir_on ? 1u : 0u, 0u, 0u, 0u};
+      regir_on ? 1u : 0u, pt::g_pt_learned_albedo > 0.5f ? 1u : 0u, 0u, 0u};
   const bool rr = rr::RrRequested() && rr::RrOwnsDenoise();
   const uint32_t resampling_mode = (std::clamp)(static_cast<uint32_t>(pt::g_restir_resampling), 0u, 3u);
   r.restir->SetFrameIndex(frame);

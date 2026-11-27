@@ -86,7 +86,7 @@ inline constexpr uint32_t kRt12MaskOpaqueVisible = 1u;   // RT12_MASK_OPAQUE_VIS
 inline constexpr uint32_t kRt12MaskFoliageVisible = 2u;  // RT12_MASK_FOLIAGE_VISIBLE
 inline constexpr uint32_t kRt12MaskShadowOnly = 4u;      // RT12_MASK_SHADOW_ONLY
 inline constexpr uint32_t kRt12MaskDynamic = 8u;         // RT12_MASK_DYNAMIC: characters (deforming meshes)
-inline constexpr uint32_t kRt12DynamicInstanceId = 0xFFFFFFu;  // InstanceID of a character instance (not in the instance table)
+inline constexpr uint32_t kRt12DynamicInstanceBase = 0xF00000u;  // InstanceID of a character: base | 20-bit id (not in the instance table)
 inline constexpr uint32_t kRt12CarrierWidth = 4096u;     // carrier texels per row; vertex v at (v % width, v / width)
 inline constexpr uint32_t kRt12CarrierHeight = 512u;     // 4096 * 512 vertices = the 24 MB deform arena of float3
 inline constexpr uint32_t kRt12DynamicRebuildFrames = 30u;  // full BLAS rebuild cadence (owner decision)

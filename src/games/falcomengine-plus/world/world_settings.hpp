@@ -2145,6 +2145,17 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .is_visible = visible,
   });
   settings->push_back(new Setting{
+      .key = "PtLearnedAlbedo",
+      .binding = &pt::g_pt_learned_albedo,
+      .value_type = SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Learned Albedo Memory",
+      .section = "Path Tracing",
+      .tooltip = "Remembers the on-screen albedo of character triangles and of static surfaces without an atlas texture (25 cm cells), and uses it at off-screen hits instead of grey. Needs Material Cache.",
+      .labels = {"Off", "On"},
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
       .key = "PtMaterialRate",
       .binding = &pt::g_pt_material_rate,
       .value_type = SettingValueType::INTEGER,

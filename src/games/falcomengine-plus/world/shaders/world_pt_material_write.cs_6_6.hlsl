@@ -10,6 +10,7 @@ void main(uint3 id : SV_DispatchThreadID) {
       const uint base = id.x * 4u;
       g_pt_material_keys[id.x] = 0;
       g_pt_material_values[base] = 0; g_pt_material_values[base + 1u] = 0; g_pt_material_values[base + 2u] = 0; g_pt_material_values[base + 3u] = 0;
+      g_pt_learned_albedo[id.x] = uint2(0u, 0u);
     }
     return;
   }

@@ -52,6 +52,7 @@ float3 PtDebugStatusColor(uint view, uint status)
     if (status == 3u) return float3(0.1, 0.25, 1.0) * RtxdiDebugScale();  // no hit / sky
     if (status == 4u) return float3(0.08, 0.08, 0.08);                    // no surface or sparse-skipped, flat (A21)
     if (status == 5u) return float3(1.0, 0.5, 0.0) * RtxdiDebugScale();   // albedo atlas
+    if (status == 6u) return float3(1.0, 0.2, 0.8) * RtxdiDebugScale();   // learned albedo (A42c)
   }
   return float3(1.0, 0.0, 1.0) * RtxdiDebugScale();
 }
