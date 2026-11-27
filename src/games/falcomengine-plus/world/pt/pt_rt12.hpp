@@ -414,6 +414,8 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_refl_ao_rays = values[55];
           pt::g_pt_panel.gpu_refl_ao_occluded = values[56];
           pt::g_pt_panel.gpu_refl_ao_open = values[57];
+          pt::g_pt_panel.gpu_refl_sun_rays = values[58];
+          pt::g_pt_panel.gpu_refl_sun_visible = values[59];
           pt::g_pt_panel.sparse_sample_active = r.counter_sparse[i];
           pt::g_pt_panel.sparse_selected = values[7];
           pt::g_pt_panel.sparse_valid = values[8];

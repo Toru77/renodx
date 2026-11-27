@@ -160,6 +160,7 @@ struct PtPanel {
   uint32_t gpu_learned_writes = 0u, gpu_learned_static = 0u, gpu_learned_dynamic = 0u, gpu_atlas_characters = 0u;
   uint32_t gpu_gbuffer_rejected_character = 0u, gpu_gbuffer_rejected_normal = 0u, gpu_gbuffer_rejected_layer = 0u;
   uint32_t gpu_refl_ao_rays = 0u, gpu_refl_ao_occluded = 0u, gpu_refl_ao_open = 0u;
+  uint32_t gpu_refl_sun_rays = 0u, gpu_refl_sun_visible = 0u;
   uint32_t regir_eligible = 0u, regir_lookups = 0u, regir_matches = 0u, regir_misses = 0u;
   uint32_t regir_invalid_headers = 0u, regir_invalid_slots = 0u, regir_selections = 0u;
   uint32_t gpu_initial_valid = 0u, gpu_path_len2 = 0u, gpu_path_len3plus = 0u, gpu_nee_connected = 0u;
@@ -286,6 +287,7 @@ inline void DrawPtPanel() {
       ? 100.0f * (1.0f - static_cast<float>(p.gpu_ao_occluded) / static_cast<float>(p.gpu_ao_rays)) : 100.0f;
   ImGui::Text("ao: rays %u | occluded %u | sky visibility %.1f%%", p.gpu_ao_rays, p.gpu_ao_occluded, ao_sky);
   ImGui::Text("refl ao: rays %u; occluded %u; open %u", p.gpu_refl_ao_rays, p.gpu_refl_ao_occluded, p.gpu_refl_ao_open);
+  ImGui::Text("refl sun: rays %u; visible %u", p.gpu_refl_sun_rays, p.gpu_refl_sun_visible);
   ImGui::Text("energy by length: 2 / 3 / 4-5 / 6+: %u / %u / %u / %u", p.gpu_energy_len2, p.gpu_energy_len3,
               p.gpu_energy_len4_5, p.gpu_energy_len6plus);
   ImGui::Text("first hit (PT SHARC view): cached lum %u | traced lum %u", p.gpu_sharc_first_hit_cached_lum,

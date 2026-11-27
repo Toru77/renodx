@@ -166,6 +166,7 @@ inline std::string SerializePtReport() {
       << "; materials " << planar_materials << "\n";
   out << "refl ao: rays " << p.gpu_refl_ao_rays << "; occluded " << p.gpu_refl_ao_occluded << "; open "
       << p.gpu_refl_ao_open << "\n";
+  out << "refl sun: rays " << p.gpu_refl_sun_rays << "; visible " << p.gpu_refl_sun_visible << "\n";
   out << "gpu_lock_drops: " << p.gpu_lock_drops << "\n";
   out << "gpu_writes: " << p.gpu_writes << "\n";
   out << "gpu_frame: " << p.gpu_frame << "\n";

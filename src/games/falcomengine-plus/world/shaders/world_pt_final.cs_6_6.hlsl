@@ -355,21 +355,32 @@ void main(uint3 id : SV_DispatchThreadID) {
         RTXDI_SampledLightData nee_data;
         float nee_pdf, scatter_pdf;
         RAB_LightSample nee_sample;
-        PtSampleNee(hit_surface, refl_rng, lit, nee_data, nee_pdf, scatter_pdf, nee_sample, true, true);
-        if (nee_sample.sun) {
-          // A47 R3b: stylized sun response; lit-factor byte B is unavailable off-screen, so toon uses a soft step of cos.
-          const float v = any(lit > 0.0) ? 1.0 : 0.0;
-          const float sun_cos = saturate(dot(hit_surface.normal, g_pt_sun_dir));
-          float sun_ramp = saturate(sun_cos * 4.0);
-          if (g_restir.sun_bands != 0u) {
-            sun_ramp = floor(sun_ramp * float(g_restir.sun_bands) + 0.5) / float(g_restir.sun_bands);
+        float3 lamp_lit = 0.0;
+        PtSampleNee(hit_surface, refl_rng, lamp_lit, nee_data, nee_pdf, scatter_pdf, nee_sample, false, true);
+        // A48a: deterministic sun with its own shadow ray and game fill + (1 - fill) * x composition.
+        const float sun_cos = dot(hit_surface.normal, g_pt_sun_dir);
+        float sun_x = 0.0;
+        if (sun_cos > 0.0) {
+          const RAB_LightInfo sun_info = RAB_LoadLightInfo(g_lamp_count, false);
+          if (sun_info.index != RTXDI_LIGHT_TABLE_INVALID_INDEX) {
+            const float2 sun_uv = g_restir.isfast_light_jitter != 0u
+                ? asfloat(g_pt_noise.Load(int3(id.xy.x % 128u, id.xy.y % 128u + 128u * ((g_frame + sample) % 32u), 0)).xy)
+                : float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
+            const RAB_LightSample sun_sample = RAB_SamplePolymorphicLight(sun_info, hit_surface, sun_uv);
+            RAB_Surface sun_surface = hit_surface;
+            sun_surface.flags |= 4u;
+            PtCount(58u);
+            const float sun_v = PtLightVisibility(sun_surface, sun_sample.position);
+            if (sun_v > 0.0) PtCount(59u);
+            float sun_ramp = saturate(sun_cos * 4.0);
+            if (g_restir.sun_bands != 0u) {
+              sun_ramp = floor(sun_ramp * float(g_restir.sun_bands) + 0.5) / float(g_restir.sun_bands);
+            }
+            sun_x = lerp(saturate(sun_cos), sun_ramp, g_restir.sun_toon) * sun_v * g_restir.sun_intensity;
           }
-          lit = hit_surface.material.diffuseAlbedo * g_pt_sun_color * g_restir.sun_intensity * v
-                * lerp(sun_cos, sun_ramp, g_restir.sun_toon);
         }
-        // A47 R3a: scene shadow fill (per-material shadow colour is unavailable off-screen).
-        lit += hit_surface.material.diffuseAlbedo * min(g_pt_scene_shadow, 1.0) * g_pt_sun_color
-               * g_restir.sun_fill_scale;
+        const float3 fill = min(g_pt_scene_shadow, 1.0) * g_restir.sun_fill_scale;
+        lit = hit_surface.material.diffuseAlbedo * g_pt_sun_color * (fill + (1.0 - fill) * sun_x) + lamp_lit;
         if ((g_refl_flags & 16u) != 0u) {
           const float2 u2 = float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
           float bounce_pdf;
