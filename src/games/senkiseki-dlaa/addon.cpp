@@ -768,7 +768,8 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
     ID3D11Buffer* cur_buffer[kRigidPrevWorldSlots] = {};
     ID3D11Buffer* prev_buffer[kRigidPrevWorldSlots] = {};
     uint32_t size = 0u;                    // byte size (== the game's b0)
-    uint32_t rr = 0u;                      // round-robin capture cursor (reset at present)
+    uint32_t rr = 0u;                      // draws this frame (slot = rr % K); reset at present
+    uint32_t prev_draws = 0u;              // draws in the last promoted frame (> K = ambiguous many-instance mesh)
     uint64_t last_draw_frame = 0u;
     uint64_t prev_capture_frame = 0u;
     bool drawn_since_last_present = false;
@@ -2629,14 +2630,17 @@ static bool EnsurePrevWorldCb(reshade::api::device* dev, DeviceData* d) {
   if (!nd) return false;
   // The patched rigid VS reads cb#w[world_elem..+2] (c44..c46), so this always-bind
   // placeholder must be at least that large. 2048 bytes (128 regs) covers every
-  // _Globals cbuffer. Content is irrelevant (it is only bound when the carrier is
-  // not consumed), so zero it.
-  std::vector<uint8_t> zeros(2048u, 0);
+  // _Globals cbuffer. Content matters: each register is (0,0,0,1e30), a far-translation
+  // sentinel so the patched VS nearest-match reject falls back to the current transform.
+  std::vector<float> init_data(512u, 0.f);
+  for (size_t i = 3u; i < init_data.size(); i += 4u) {
+    init_data[i] = 1e30f;
+  }
   D3D11_BUFFER_DESC bd = {};
   bd.ByteWidth = 2048u;
   bd.Usage = D3D11_USAGE_DEFAULT;
   bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-  D3D11_SUBRESOURCE_DATA init = {zeros.data(), 0u, 0u};
+  D3D11_SUBRESOURCE_DATA init = {init_data.data(), 0u, 0u};
   if (FAILED(nd->CreateBuffer(&bd, &init, &d->prev_world_identity_cb))) return false;
   return d->prev_world_identity_cb != nullptr;
 }
@@ -3336,6 +3340,7 @@ static void CapturePrevWorlds(reshade::api::command_list* cmd_list, DeviceData* 
         ctx->CopyResource(snap.prev_buffer[s], snap.cur_buffer[s]);
     snap.prev_capture_frame = snap.last_draw_frame;
     snap.drawn_since_last_present = false;
+    snap.prev_draws = snap.rr;
     snap.rr = 0u;
   }
 }
@@ -4707,7 +4712,7 @@ static void MaybeBindPatchedRigidVs(reshade::api::command_list* cmd_list, Device
         // CopySubresourceRegion on a constant-buffer source proved unreliable here
         // (the snapshot stayed identity -> huge wrong MVs).
         const uint32_t slot = world_snap->rr % DeviceData::kRigidPrevWorldSlots;
-        world_snap->rr = (world_snap->rr + 1u) % DeviceData::kRigidPrevWorldSlots;
+        ++world_snap->rr;
         ctx->CopyResource(world_snap->cur_buffer[slot], b0);
         world_snap->drawn_since_last_present = true;
         world_snap->last_draw_frame = d->frame_index;
@@ -4720,10 +4725,11 @@ static void MaybeBindPatchedRigidVs(reshade::api::command_list* cmd_list, Device
         if (g_weapon_motion_debug > 0.5f) {
           LogThrottled(ThrottleKey("report-rigid", vh, (uint32_t)key, (uint32_t)(key >> 32u)).c_str(),
                        reshade::log::level::info, 1u, 60u,
-                       "[DLAA] rigid f=%u vs=0x%08X ps=0x%08X b0=0x%llX vb=0x%llX stride=%u offset=%u key=0x%llX slot=%u age=%llu staleRefresh=%d",
+                       "[DLAA] rigid f=%u vs=0x%08X ps=0x%08X b0=0x%llX vb=0x%llX stride=%u offset=%u key=0x%llX slot=%u age=%llu staleRefresh=%d prevDraws=%u",
                        d->frame_index, vh, CurrentPsHash(cmd_list, d), (unsigned long long)b0k,
                        (unsigned long long)vbk, vb_stride, vb_offset, (unsigned long long)key,
-                       slot, (unsigned long long)snap_age, (int)(snap_age > max_stale_age));
+                       slot, (unsigned long long)snap_age, (int)(snap_age > max_stale_age),
+                       world_snap->prev_draws);
         }
         if (snap_age > max_stale_age)
           for (uint32_t s = 0u; s < DeviceData::kRigidPrevWorldSlots; ++s)
@@ -4768,7 +4774,9 @@ static void MaybeBindPatchedRigidVs(reshade::api::command_list* cmd_list, Device
   ID3D11Buffer* world_binds[DeviceData::kRigidPrevWorldSlots];
   for (uint32_t s = 0u; s < DeviceData::kRigidPrevWorldSlots; ++s) {
     ID3D11Buffer* cb = d->prev_world_identity_cb;
-    if (world_snap && world_snap->prev_buffer[s]) cb = world_snap->prev_buffer[s];
+    if (world_snap && world_snap->prev_draws <= DeviceData::kRigidPrevWorldSlots && world_snap->prev_buffer[s]) {
+      cb = world_snap->prev_buffer[s];
+    }
     world_binds[s] = cb;
     d->last_bound_world_cb[s] = cb;
   }
