@@ -2375,10 +2375,23 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .binding = &pt::g_pt_reflection_bounce,
       .value_type = SettingValueType::BOOLEAN,
       .default_value = 1.f,
-      .label = "Reflection Bounce",
+      .label = "Reflection Ambient Occlusion",
       .section = "Path Tracing",
-      .tooltip = "On: traces one diffuse bounce at reflection hits and reads SHARC on hit (sky on miss) instead of flat sky ambient. Off: current flat sky ambient.",
+      .tooltip = "On: traces one short cosine ray at reflection hits to occlude the game ambient probe. Off: unoccluded game ambient probe.",
       .labels = {"Off", "On"},
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
+      .key = "PtReflectionAoRadius",
+      .binding = &pt::g_pt_reflection_ao_radius,
+      .value_type = SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Reflection AO Radius",
+      .section = "Path Tracing",
+      .tooltip = "Maximum distance in metres for the reflection ambient occlusion ray.",
+      .min = 0.1f,
+      .max = 4.f,
+      .format = "%.2f",
       .is_visible = visible,
   });
   settings->push_back(new Setting{

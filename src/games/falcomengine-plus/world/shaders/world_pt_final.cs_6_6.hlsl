@@ -356,28 +356,36 @@ void main(uint3 id : SV_DispatchThreadID) {
         float nee_pdf, scatter_pdf;
         RAB_LightSample nee_sample;
         PtSampleNee(hit_surface, refl_rng, lit, nee_data, nee_pdf, scatter_pdf, nee_sample, true, true);
+        if (nee_sample.sun) {
+          // A47 R3b: stylized sun response; lit-factor byte B is unavailable off-screen, so toon uses a soft step of cos.
+          const float v = any(lit > 0.0) ? 1.0 : 0.0;
+          const float sun_cos = saturate(dot(hit_surface.normal, g_pt_sun_dir));
+          float sun_ramp = saturate(sun_cos * 4.0);
+          if (g_restir.sun_bands != 0u) {
+            sun_ramp = floor(sun_ramp * float(g_restir.sun_bands) + 0.5) / float(g_restir.sun_bands);
+          }
+          lit = hit_surface.material.diffuseAlbedo * g_pt_sun_color * g_restir.sun_intensity * v
+                * lerp(sun_cos, sun_ramp, g_restir.sun_toon);
+        }
+        // A47 R3a: scene shadow fill (per-material shadow colour is unavailable off-screen).
+        lit += hit_surface.material.diffuseAlbedo * min(g_pt_scene_shadow, 1.0) * g_pt_sun_color
+               * g_restir.sun_fill_scale;
         if ((g_refl_flags & 16u) != 0u) {
           const float2 u2 = float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
           float bounce_pdf;
           const float3 dir2 = TangentToWorld(hit_surface, SampleCosHemisphere(u2, bounce_pdf));
+          const float radius = g_restir.refl_ao_radius;
           PtCount(55u);
           const WorldTraceHit hit2 = TraceWorldRayDxr(hit_surface.worldPos + hit_surface.normal * g_env_bias, dir2,
-                                                      1e-3, g_ray_max, false, bounce_view, refl_counters);
-          float3 bounce_radiance = 0.0;
+                                                      1e-3, radius, false, bounce_view, refl_counters);
+          float ao = 1.0;
           if (hit2.prim == 0xFFFFFFFFu) {
             PtCount(57u);
-            bounce_radiance = PtSky(dir2);
-          } else if (g_sharc_enabled != 0u) {
-            const RAB_Surface hit2_surface = PtHitSurface(hit2, dir2);
-            const SharcHitData sharc_data = PtSharcHit(hit2_surface.worldPos, hit2_surface.normal, dir2,
-                                                       hit2_surface.material.diffuseAlbedo);
-            float3 cached = 0.0;
-            if (SharcGetCachedRadiance(PtSharcParameters(), sharc_data, cached, false) && all(isfinite(cached))) {
-              PtCount(56u);
-              bounce_radiance = max(cached, 0.0);
-            }
+          } else {
+            PtCount(56u);
+            ao = saturate(hit2.t / radius);
           }
-          lit += hit_surface.material.diffuseAlbedo * bounce_radiance;
+          lit += hit_surface.material.diffuseAlbedo * PtSky(hit_surface.normal) * ao;
         } else {
           lit += hit_surface.material.diffuseAlbedo * PtSky(hit_surface.normal);
         }

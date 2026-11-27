@@ -57,12 +57,14 @@ struct PtRestirConstants {
   float lamp_wrap_scale, lamp_intensity;
   uint32_t lamp_material_scale, lamp_bands;
   float sun_toon, char_sun_toon, char_lamp_toon, sun_intensity;
-  float char_terminator_fade, terminator_padding0, terminator_padding1, terminator_padding2;
+  float char_terminator_fade;
+  uint32_t sun_bands;
+  float terminator_padding1, terminator_padding2;
   uint32_t ao_rays;
   float ao_radius, char_self_ao_strength, char_self_ao_gap;
   float char_self_ao_radius;
   uint32_t refl_nee_samples;
-  float self_ao_padding1, self_ao_padding2;
+  float refl_ao_radius, sun_fill_scale;
 };
 
 #ifdef __cplusplus

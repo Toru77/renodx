@@ -102,7 +102,7 @@ cbuffer PtParams : register(b0) {  // order = params[] in pt_rt12.hpp (50 dwords
   uint g_mat_enabled; uint g_mat_capacity; uint g_mat_rate; float g_mat_cell_scale;
   uint g_mat_deferred_count; float g_mat_char_roughness; float g_mat_char_f0; uint g_mat_mode;
   float g_sharc_radiance_scale; uint g_refl_enabled; float g_refl_intensity; float g_refl_roughness_scale;
-  float g_refl_sample_clamp; uint g_refl_flags;  // output clamp (0 = off); flags: 1 = cap to one, 2 = reflection uses SHARC, 4 = SHARC footprint test, 8 = water bed test, 32 = sparse reflections enabled
+  float g_refl_sample_clamp; uint g_refl_flags;  // output clamp (0 = off); flags: 1 = cap to one, 2 = reflection uses SHARC, 4 = SHARC footprint test, 8 = water bed test, 16 = reflection AO, 32 = sparse reflections enabled
   float g_water_roughness; float g_gi_clamp;  // base roughness of water reflections; GI luminance clamp (0 = off)
   uint g_sharc_firefly_clamp_enabled; float g_sharc_firefly_clamp;  // SHARC update clamp on (1) / off (0); limit as a multiple of the cell mean (OpenRemix sharcFireflyClamp)
   uint g_sparse_levels; uint g_sparse_enabled;
@@ -114,6 +114,7 @@ bool PtSparseSelected(uint2 pixel) { return uint(asfloat(g_pt_noise.Load(int3((p
 float PtRandom(inout uint s) { s = PtHash(s + 0x9e3779b9u); return float(s >> 8) * (1.0 / 16777216.0); }
 static float3 g_pt_sun_color;
 static float3 g_pt_sun_dir;
+static float3 g_pt_scene_shadow;
 static float3 g_pt_probe[9];
 static float4x4 g_pt_view_proj;
 static float4x4 g_pt_inv_view_proj;
@@ -152,6 +153,7 @@ bool PtLoadSurface(uint2 pixel, out RtxdiSurfaceResult surface) {
   if (!PtReconstructSurface(g_pt_depth, g_pt_normal, g_pt_scene, pixel, surface)) return false;
   g_pt_sun_color = asfloat(g_pt_scene.Load(int3(25, 0, 0)).xyz);
   g_pt_sun_dir = normalize(-asfloat(g_pt_scene.Load(int3(26, 0, 0)).xyz));
+  g_pt_scene_shadow = asfloat(g_pt_scene.Load(int3(27, 0, 0)).xyz);
   [unroll]
   for (uint i = 0u; i < 9u; ++i) g_pt_probe[i] = asfloat(g_pt_scene.Load(int3(37 + i, 0, 0)).xyz);
 g_pt_view_proj = float4x4(asfloat(g_pt_scene.Load(int3(16, 0, 0))), asfloat(g_pt_scene.Load(int3(17, 0, 0))),

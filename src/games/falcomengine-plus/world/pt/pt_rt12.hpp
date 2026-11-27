@@ -411,9 +411,9 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_gbuffer_rejected_character = values[52];
           pt::g_pt_panel.gpu_gbuffer_rejected_normal = values[53];
           pt::g_pt_panel.gpu_gbuffer_rejected_layer = values[54];
-          pt::g_pt_panel.gpu_refl_bounce_rays = values[55];
-          pt::g_pt_panel.gpu_refl_bounce_sharc_hits = values[56];
-          pt::g_pt_panel.gpu_refl_bounce_sky = values[57];
+          pt::g_pt_panel.gpu_refl_ao_rays = values[55];
+          pt::g_pt_panel.gpu_refl_ao_occluded = values[56];
+          pt::g_pt_panel.gpu_refl_ao_open = values[57];
           pt::g_pt_panel.sparse_sample_active = r.counter_sparse[i];
           pt::g_pt_panel.sparse_selected = values[7];
           pt::g_pt_panel.sparse_valid = values[8];
@@ -1420,6 +1420,9 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   restir_constants.char_lamp_toon = di_clamped(pt::g_pt_char_lamp_toon, 0.f, 0.f, 1.f);
   restir_constants.char_terminator_fade = di_clamped(pt::g_pt_char_terminator_fade, 1.f, 0.f, 1.f);
   restir_constants.sun_intensity = di_clamped(pt::g_pt_sun_intensity, 1.f, 0.f, 4.f);
+  restir_constants.sun_bands = static_cast<uint32_t>(di_clamped(pt::g_pt_sun_bands, 0.f, 0.f, 8.f) + 0.5f);
+  restir_constants.refl_ao_radius = di_clamped(pt::g_pt_reflection_ao_radius, 1.f, 0.1f, 4.f);
+  restir_constants.sun_fill_scale = di_clamped(pt::g_pt_sun_fill, 1.f, 0.f, 2.f);
   restir_constants.ao_rays = static_cast<uint32_t>(di_clamped(pt::g_pt_ao_rays, 8.f, 0.f, 8.f) + 0.5f);
   restir_constants.ao_radius = di_clamped(pt::g_pt_ao_radius, 0.20f, 0.05f, 2.f);
   restir_constants.char_self_ao_strength = di_clamped(pt::g_pt_char_self_ao_strength, 0.5f, 0.f, 1.f);
