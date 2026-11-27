@@ -2408,6 +2408,44 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .is_visible = visible,
   });
   settings->push_back(new Setting{
+      .key = "PtReflectionGi",
+      .binding = &pt::g_pt_reflection_gi,
+      .value_type = SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Reflection GI",
+      .section = "Path Tracing",
+      .tooltip = "On: traces one full diffuse bounce at reflection hits (SHARC when cached, else direct lighting plus game ambient probe, floored by Reflection GI Probe Floor). Off: short-ray reflection ambient occlusion.",
+      .labels = {"Off", "On"},
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
+      .key = "PtReflectionGiFloor",
+      .binding = &pt::g_pt_reflection_gi_floor,
+      .value_type = SettingValueType::FLOAT,
+      .default_value = 0.25f,
+      .label = "Reflection GI Probe Floor",
+      .section = "Path Tracing",
+      .tooltip = "Minimum fraction of the game ambient probe kept by reflection bounce GI. Set to 0 for pure physical bounce GI.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
+      .key = "PtReflectionLampMode",
+      .binding = &pt::g_pt_reflection_lamp_mode,
+      .value_type = SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Reflection Lamp Mode",
+      .section = "Path Tracing",
+      .tooltip = "Local lamp shading at reflection hits and reflection GI bounce vertices. NEE: uniform/ReGIR candidate sampling. Full enumeration: evaluates all light-table lamps with game attenuation and traces one RIS shadow ray.",
+      .labels = {"NEE", "Full enumeration"},
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%d",
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
       .key = "PtReflectionWaterRule",
       .binding = &pt::g_pt_reflection_water_rule,
       .value_type = SettingValueType::BOOLEAN,

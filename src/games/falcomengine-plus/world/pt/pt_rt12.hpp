@@ -416,6 +416,11 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_refl_ao_open = values[57];
           pt::g_pt_panel.gpu_refl_sun_rays = values[58];
           pt::g_pt_panel.gpu_refl_sun_visible = values[59];
+          pt::g_pt_panel.gpu_refl_gi_rays = values[60];
+          pt::g_pt_panel.gpu_refl_gi_sharc = values[61];
+          pt::g_pt_panel.gpu_refl_gi_nee = values[62];
+          pt::g_pt_panel.gpu_refl_lamp_rays = values[63];
+          pt::g_pt_panel.gpu_refl_lamp_visible = values[64];
           pt::g_pt_panel.sparse_sample_active = r.counter_sparse[i];
           pt::g_pt_panel.sparse_selected = values[7];
           pt::g_pt_panel.sparse_valid = values[8];
@@ -1315,7 +1320,8 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
       pt::g_pt_reflection_clamp_enabled > 0.5f ? std::bit_cast<uint32_t>(rtxdi::FiniteClamped(pt::g_pt_reflection_sample_clamp, 1.f, 1.f, 1000.f)) : 0u,
       (pt::g_pt_reflection_cap_to_one > 0.5f ? 1u : 0u) | (pt::g_pt_reflection_use_sharc > 0.5f ? 2u : 0u) |
           (pt::g_pt_reflection_footprint > 0.5f ? 4u : 0u) | (pt::g_pt_reflection_water_rule > 0.5f ? 8u : 0u) |
-          (pt::g_pt_reflection_bounce > 0.5f ? 16u : 0u) | (sparse_reflections_requested ? 32u : 0u),
+          (pt::g_pt_reflection_bounce > 0.5f ? 16u : 0u) | (sparse_reflections_requested ? 32u : 0u) |
+          (pt::g_pt_reflection_gi > 0.5f ? 64u : 0u) | (pt::g_pt_reflection_lamp_mode > 0.5f ? 128u : 0u),
       std::bit_cast<uint32_t>(rtxdi::FiniteClamped(pt::g_pt_reflection_water_roughness, 0.f, 0.f, 1.f)),
       pt::g_pt_gi_clamp_enabled > 0.5f ? std::bit_cast<uint32_t>(rtxdi::FiniteClamped(pt::g_pt_gi_clamp, 1.f, 1.f, 1000.f)) : 0u,  // [42] water roughness, [43] GI clamp (0 = off)
       pt::g_pt_sharc_firefly_clamp_enabled > 0.5f ? 1u : 0u,  // [44] SHARC update clamp on, [45] its limit (multiple of the cell mean)
@@ -1424,6 +1430,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   restir_constants.sun_intensity = di_clamped(pt::g_pt_sun_intensity, 1.f, 0.f, 4.f);
   restir_constants.sun_bands = static_cast<uint32_t>(di_clamped(pt::g_pt_sun_bands, 0.f, 0.f, 8.f) + 0.5f);
   restir_constants.refl_ao_radius = di_clamped(pt::g_pt_reflection_ao_radius, 1.f, 0.1f, 4.f);
+  restir_constants.refl_gi_floor = di_clamped(pt::g_pt_reflection_gi_floor, 0.25f, 0.f, 1.f);
   restir_constants.sun_fill_scale = di_clamped(pt::g_pt_sun_fill, 1.f, 0.f, 2.f);
   restir_constants.ao_rays = static_cast<uint32_t>(di_clamped(pt::g_pt_ao_rays, 8.f, 0.f, 8.f) + 0.5f);
   restir_constants.ao_radius = di_clamped(pt::g_pt_ao_radius, 0.20f, 0.05f, 2.f);

@@ -76,6 +76,7 @@ inline float g_pt_sharc_firefly_clamp_enabled = 1.f, g_pt_sharc_firefly_clamp = 
 inline float g_pt_reflection_cap_to_one = 1.f;
 inline float g_pt_reflection_use_sharc = 1.f, g_pt_reflection_footprint = 1.f;
 inline float g_pt_reflection_bounce = 1.f, g_pt_reflection_ao_radius = 1.f, g_pt_reflection_light_samples = 4.f;
+inline float g_pt_reflection_gi = 1.f, g_pt_reflection_gi_floor = 0.25f, g_pt_reflection_lamp_mode = 1.f;
 inline float g_pt_reflection_water_rule = 0.f;
 inline float g_pt_reflection_water_surface = 1.f;
 inline float g_pt_reflection_water_roughness = 0.f;
@@ -161,6 +162,8 @@ struct PtPanel {
   uint32_t gpu_gbuffer_rejected_character = 0u, gpu_gbuffer_rejected_normal = 0u, gpu_gbuffer_rejected_layer = 0u;
   uint32_t gpu_refl_ao_rays = 0u, gpu_refl_ao_occluded = 0u, gpu_refl_ao_open = 0u;
   uint32_t gpu_refl_sun_rays = 0u, gpu_refl_sun_visible = 0u;
+  uint32_t gpu_refl_gi_rays = 0u, gpu_refl_gi_sharc = 0u, gpu_refl_gi_nee = 0u;
+  uint32_t gpu_refl_lamp_rays = 0u, gpu_refl_lamp_visible = 0u;
   uint32_t regir_eligible = 0u, regir_lookups = 0u, regir_matches = 0u, regir_misses = 0u;
   uint32_t regir_invalid_headers = 0u, regir_invalid_slots = 0u, regir_selections = 0u;
   uint32_t gpu_initial_valid = 0u, gpu_path_len2 = 0u, gpu_path_len3plus = 0u, gpu_nee_connected = 0u;
@@ -288,6 +291,8 @@ inline void DrawPtPanel() {
   ImGui::Text("ao: rays %u | occluded %u | sky visibility %.1f%%", p.gpu_ao_rays, p.gpu_ao_occluded, ao_sky);
   ImGui::Text("refl ao: rays %u; occluded %u; open %u", p.gpu_refl_ao_rays, p.gpu_refl_ao_occluded, p.gpu_refl_ao_open);
   ImGui::Text("refl sun: rays %u; visible %u", p.gpu_refl_sun_rays, p.gpu_refl_sun_visible);
+  ImGui::Text("refl gi: rays %u; sharc %u; nee %u", p.gpu_refl_gi_rays, p.gpu_refl_gi_sharc, p.gpu_refl_gi_nee);
+  ImGui::Text("refl lamp: rays %u; visible %u", p.gpu_refl_lamp_rays, p.gpu_refl_lamp_visible);
   ImGui::Text("energy by length: 2 / 3 / 4-5 / 6+: %u / %u / %u / %u", p.gpu_energy_len2, p.gpu_energy_len3,
               p.gpu_energy_len4_5, p.gpu_energy_len6plus);
   ImGui::Text("first hit (PT SHARC view): cached lum %u | traced lum %u", p.gpu_sharc_first_hit_cached_lum,

@@ -341,7 +341,7 @@ RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float dist
   if (!m.character && !m.reflective) s.flags |= 32u;
   s.material.roughness = saturate(m.roughness);
   s.material.character = m.character;
-  s.lampScale = 1.0;
+  s.lampScale = m.character ? 1.0 : m.lamp_scale;
   s.material_source = m.debug_source;
   s.material_index = m.debug_index;
   s.diffuseProbability = PtSurfaceDiffuseProbability(s);
@@ -960,6 +960,60 @@ float3 PtGameLamp(RAB_Surface surface, inout RTXDI_RandomSamplerState rng) {
     visibility = lerp(1.0, visibility, saturate(ndl / g_restir.char_terminator_fade));
   }
   return selected_response * (response_sum / RTXDI_Luminance(selected_response)) * visibility;
+}
+
+// Full light-table lamp enumeration for reflection hits and their bounce vertex (A48b L1): A24 game lamp response
+// over all g_lamp_count lamps with RIS selection proportional to luminance and one visibility ray to a sphere sample.
+float3 PtReflectionLamps(RAB_Surface s, inout RTXDI_RandomSamplerState rng, out uint lamp_index) {
+  lamp_index = RTXDI_LIGHT_TABLE_INVALID_INDEX;
+  if (g_lamp_count == 0u) return 0.0;
+  float3 selected_response = 0.0;
+  uint selected_index = RTXDI_LIGHT_TABLE_INVALID_INDEX;
+  float response_sum = 0.0;
+  const float lamp_scale = g_restir.lamp_material_scale != 0u ? s.lampScale : 1.0;
+  for (uint i = 0u; i < g_lamp_count; ++i) {
+    const RAB_LightInfo info = RAB_LoadLightInfo(i, false);
+    if (info.index == RTXDI_LIGHT_TABLE_INVALID_INDEX) continue;
+    const LightParam lp = g_pt_lights[i];
+    const float3 to_c = lp.pos - s.worldPos;
+    const float atten = LampDistanceAttenuation(lp, to_c);
+    if (atten <= 0.0) continue;
+    const float d = length(to_c);
+    const float3 l_c = d > 1e-6 ? to_c / d : s.normal;
+    float3 color = max(s.material.character ? lp.charaColor * g_restir.char_lamp_intensity : lp.color * lamp_scale, 0.0)
+                   * atten;
+    if (info.type == LAMP_TYPE_SPOT) {
+      const float cone = LampSpotCone(lp, l_c);
+      if (cone <= 0.0) continue;
+      color *= cone;
+    }
+    if (g_restir.local_clamp_enabled != 0u) {
+      color = min(color, float3(g_restir.local_clamp, g_restir.local_clamp, g_restir.local_clamp));
+    }
+    float toon_d = max(max(dot(s.normal, l_c), lp.translucency * g_restir.lamp_wrap_scale), 0.0);
+    if (toon_d <= 0.0) continue;
+    if (g_restir.lamp_bands != 0u) toon_d = floor(toon_d * g_restir.lamp_bands + 0.5) / g_restir.lamp_bands;
+    const float3 response = color * toon_d * g_restir.lamp_intensity;
+    const float weight = RTXDI_Luminance(response);
+    if (!(weight > 0.0) || !isfinite(weight)) continue;
+    response_sum += weight;
+    if (RTXDI_GetNextRandom(rng) * response_sum < weight) {
+      selected_response = response;
+      selected_index = i;
+    }
+  }
+  if (response_sum <= 0.0 || selected_index == RTXDI_LIGHT_TABLE_INVALID_INDEX) return 0.0;
+  lamp_index = selected_index;
+  const float2 uv = float2(RTXDI_GetNextRandom(rng), RTXDI_GetNextRandom(rng));
+  const RAB_LightSample light_sample = RAB_SamplePolymorphicLight(RAB_LoadLightInfo(selected_index, false), s, uv);
+  PtCount(63u);
+  float visibility = PtLightVisibility(s, light_sample.position);
+  if (visibility > 0.0) PtCount(64u);
+  if (s.material.character && g_restir.char_terminator_fade > 0.0) {
+    const float ndl = dot(s.normal, normalize(light_sample.position - s.worldPos));
+    visibility = lerp(1.0, visibility, saturate(ndl / g_restir.char_terminator_fade));
+  }
+  return selected_response * (response_sum / max(RTXDI_Luminance(selected_response), 1e-8)) * visibility;
 }
 
 #endif  // FALCOM_WORLD_PT_BRIDGE_HLSLI

@@ -352,11 +352,16 @@ void main(uint3 id : SV_DispatchThreadID) {
       float3 lit = 0.0;
       if (!PtSharcTerminal(hit_surface.worldPos, hit_surface.normal, dir, hit.t, alpha, true,
                            hit_surface.material.diffuseAlbedo, lit)) {
-        RTXDI_SampledLightData nee_data;
-        float nee_pdf, scatter_pdf;
-        RAB_LightSample nee_sample;
         float3 lamp_lit = 0.0;
-        PtSampleNee(hit_surface, refl_rng, lamp_lit, nee_data, nee_pdf, scatter_pdf, nee_sample, false, true);
+        if ((g_refl_flags & 128u) != 0u) {
+          uint refl_lamp_index;
+          lamp_lit = hit_surface.material.diffuseAlbedo * PtReflectionLamps(hit_surface, refl_rng, refl_lamp_index);
+        } else {
+          RTXDI_SampledLightData nee_data;
+          float nee_pdf, scatter_pdf;
+          RAB_LightSample nee_sample;
+          PtSampleNee(hit_surface, refl_rng, lamp_lit, nee_data, nee_pdf, scatter_pdf, nee_sample, false, true);
+        }
         // A48a: deterministic sun with its own shadow ray and game fill + (1 - fill) * x composition.
         const float sun_cos = dot(hit_surface.normal, g_pt_sun_dir);
         float sun_x = 0.0;
@@ -381,7 +386,61 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         const float3 fill = min(g_pt_scene_shadow, 1.0) * g_restir.sun_fill_scale;
         lit = hit_surface.material.diffuseAlbedo * g_pt_sun_color * (fill + (1.0 - fill) * sun_x) + lamp_lit;
-        if ((g_refl_flags & 16u) != 0u) {
+        if ((g_refl_flags & 64u) != 0u) {
+          // A48b B1: one full-length cosine bounce (SHARC if valid, else NEE2 + probe), floored by the authored probe.
+          const float2 u2 = float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
+          float bounce_pdf;
+          const float3 dir2 = TangentToWorld(hit_surface, SampleCosHemisphere(u2, bounce_pdf));
+          PtCount(60u);
+          g_rt12_dynamic_mask = g_dynamic_on != 0u ? RT12_MASK_DYNAMIC : 0u;
+          const WorldTraceHit hit2 = TraceWorldRayDxr(hit_surface.worldPos + hit_surface.normal * g_env_bias, dir2,
+                                                      1e-3, g_ray_max, false, bounce_view, refl_counters);
+          float3 l2 = 0.0;
+          if (hit2.prim == 0xFFFFFFFFu) {
+            l2 = PtSky(dir2);
+          } else {
+            const RAB_Surface s2 = PtHitSurface(hit2, dir2);
+            float3 cached = 0.0;
+            if (g_sharc_enabled != 0u
+                && SharcGetCachedRadiance(PtSharcParameters(),
+                                          PtSharcHit(s2.worldPos, s2.normal, dir2, s2.material.diffuseAlbedo),
+                                          cached, false)
+                && all(isfinite(cached))) {
+              PtCount(61u);
+              l2 = max(cached, 0.0);
+            } else {
+              PtCount(62u);
+              if ((g_refl_flags & 128u) != 0u) {
+                float3 sun2 = 0.0;
+                const float sun2_cos = dot(s2.normal, g_pt_sun_dir);
+                if (sun2_cos > 0.0 && any(g_pt_sun_color > 0.0)) {
+                  const RAB_LightInfo sun2_info = RAB_LoadLightInfo(g_lamp_count, false);
+                  if (sun2_info.index != RTXDI_LIGHT_TABLE_INVALID_INDEX) {
+                    const float2 sun2_uv = float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
+                    const RAB_LightSample sun2_sample = RAB_SamplePolymorphicLight(sun2_info, s2, sun2_uv);
+                    RAB_Surface sun2_surface = s2;
+                    sun2_surface.flags |= 4u;
+                    const float sun2_v = PtLightVisibility(sun2_surface, sun2_sample.position);
+                    sun2 = max(g_pt_sun_color, 0.0) * (sun2_cos * sun2_v * g_restir.sun_intensity);
+                  }
+                }
+                uint bounce_lamp_index;
+                l2 = s2.material.diffuseAlbedo
+                     * (PtReflectionLamps(s2, refl_rng, bounce_lamp_index) + sun2 + PtSky(s2.normal));
+              } else {
+                RTXDI_SampledLightData nee2_data;
+                float nee2_pdf, scatter2_pdf;
+                RAB_LightSample nee2_sample;
+                float3 nee2 = 0.0;
+                PtSampleNee(s2, refl_rng, nee2, nee2_data, nee2_pdf, scatter2_pdf, nee2_sample, true, true);
+                l2 = nee2 + s2.material.diffuseAlbedo * PtSky(s2.normal);
+              }
+            }
+          }
+          const float3 probe_floor =
+              hit_surface.material.diffuseAlbedo * PtSky(hit_surface.normal) * g_restir.refl_gi_floor;
+          lit += max(hit_surface.material.diffuseAlbedo * l2, probe_floor);
+        } else if ((g_refl_flags & 16u) != 0u) {
           const float2 u2 = float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
           float bounce_pdf;
           const float3 dir2 = TangentToWorld(hit_surface, SampleCosHemisphere(u2, bounce_pdf));
