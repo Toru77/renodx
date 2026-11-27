@@ -37,7 +37,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   const bool refresh = all(pixel % rate == uint2(phase % rate, phase / rate));
   RtxdiSurfaceResult surface;
   if (!PtLoadSurface(pixel, surface)) return;
-  const float3 cache_position = PtCachePosition(surface.world_position, surface.shading_normal);
+  const float3 cache_position = PtMaterialCachePosition(surface.world_position, surface.shading_normal);
   const float3 key_normal = PtMaterialKeyNormal(surface.shading_normal);
   uint64_t key;
   if (!refresh) {

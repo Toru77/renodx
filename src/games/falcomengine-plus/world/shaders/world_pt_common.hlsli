@@ -192,11 +192,15 @@ float3 PtMaterialKeyNormal(float3 n) {
   const float3 codes[6] = {float3(1, 1, 1), float3(-1, 1, 1), float3(1, -1, 1), float3(1, 1, -1), float3(-1, -1, 1), float3(-1, 1, -1)};
   return codes[axis * 2u + (n[axis] < 0.0 ? 1u : 0u)];
 }
+// Material-cache cells (A42b): the level is pinned to 1 (levelBias -32), so every cell is 8 / g_mat_cell_scale wide
+// (HashGridCommon.h:144-158: edge = 2^(1 - levelBias) / sceneScale) and keys do not depend on the camera.
 HashGridParameters PtMaterialGrid() {
   HashGridParameters p;
-  p.cameraPosition = g_sharc_camera; p.logarithmBase = 2; p.sceneScale = g_mat_cell_scale; p.levelBias = 0;
+  p.cameraPosition = float3(0, 0, 0); p.logarithmBase = 2; p.levelBias = -32.0; p.sceneScale = g_mat_cell_scale * exp2(30.0);
   return p;
 }
+// A material-cache cell position: a fixed quarter cell above the surface, the same for every camera position.
+float3 PtMaterialCachePosition(float3 position, float3 n) { return position + n * (2.0 / g_mat_cell_scale); }
 HashGridData PtMaterialData() { HashGridData d; d.capacity = g_mat_capacity; d.hashEntriesBuffer = g_pt_material_keys; return d; }
 // The G-buffer material of one pixel (lighting :334, :994-1016; world_rtxdi_reconstruct :155, :166, :177).
 PtMaterial PtGBufferMaterialFrom(Texture2D<float4> color, Texture2D<uint4> normal, Texture2D<uint4> mrt1,
@@ -249,7 +253,7 @@ uint4 PtReadMaterial(uint index) {
 bool PtCacheMaterial(float3 position, float3 nh, out PtMaterial m) {
   m = (PtMaterial)0;
   uint64_t key;
-  const uint index = HashGridFindEntry(PtMaterialData(), PtCachePosition(position, nh), PtMaterialKeyNormal(nh), PtMaterialGrid(), key);
+  const uint index = HashGridFindEntry(PtMaterialData(), PtMaterialCachePosition(position, nh), PtMaterialKeyNormal(nh), PtMaterialGrid(), key);
   if (index == HASH_GRID_INVALID_CACHE_INDEX || ((PtReadMaterial(index).w >> 24) & 1u) == 0u) return false;
   m = PtUnpackMaterial(PtReadMaterial(index));
   m.debug_source = 1u; m.debug_index = index;
@@ -266,7 +270,7 @@ bool PtAtlasAlbedo(uint instance, uint mesh, uint prim, float2 bary, out float3 
   const float encoded_slice = g_trace_instances[instance].header.w;
   if (!isfinite(encoded_slice)) return false;
   const uint slice1 = (uint)encoded_slice;
-  if (slice1 == 0u) return false;
+  if (slice1 == 0u) { PtCount(43u); return false; }
   uint material_count;
   uint material_stride;
   g_albedo_materials.GetDimensions(material_count, material_stride);
@@ -323,11 +327,12 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
       }
     }
   }
+  if (mesh == DYNAMIC_MESH_MARKER) PtCount(42u);
   float3 atlas_albedo;
   if (PtAtlasAlbedo(instance, mesh, prim, bary, atlas_albedo)) {
     PtCount(41u);
     PtMaterial cached;
-    if (PtCacheMaterial(position, nh, cached)) m = cached;  // roughness, F0 and flags stay from the cache when it has an entry
+    if (PtCacheMaterial(position, nh, cached)) { m = cached; PtCount(44u); }  // roughness, F0 and flags stay from the cache when it has an entry
     m.albedo = atlas_albedo;
     m.debug_source = 5u;
     m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);

@@ -61,7 +61,6 @@ inline constexpr uint32_t kPtSharcResolvedStride = 24u;     // OpenRemix sharc_p
 inline float g_pt_material_enabled = 1.f, g_pt_material_rate = 4.f, g_pt_material_cell_scale = 80.f,
              g_pt_material_capacity_log2 = 22.f, g_pt_char_roughness = 0.5f, g_pt_char_f0 = 0.04f;
 inline float g_pt_material_atlas = 1.f;  // capture t0 and UVs of static meshes into the albedo atlas
-inline float g_pt_atlas_copy_mip = 0.f;  // copy a downsampled mip (>=256 px wide) for albedo-only sources
 inline constexpr uint32_t kPtMaterialValueStride = 16u;
 inline float g_pt_samples = 1.f, g_pt_max_bounces = 16.f, g_pt_russian_roulette = 1.f,
              g_pt_roulette_min_bounce = 1.f, g_pt_intensity = 1.f, g_pt_char_intensity = 1.f, g_pt_sky_intensity = 1.f,
@@ -153,6 +152,7 @@ struct PtPanel {
   uint32_t gpu_water_pixels = 0u, gpu_water_traces = 0u;
   const char* water_reason = "off";
   uint32_t gpu_exact = 0u, gpu_hits = 0u, gpu_misses = 0u, gpu_atlas_hits = 0u, gpu_lock_drops = 0u, gpu_writes = 0u;
+  uint32_t gpu_dynamic_lookups = 0u, gpu_unsliced_lookups = 0u, gpu_atlas_cache_hits = 0u;
   uint32_t regir_eligible = 0u, regir_lookups = 0u, regir_matches = 0u, regir_misses = 0u;
   uint32_t regir_invalid_headers = 0u, regir_invalid_slots = 0u, regir_selections = 0u;
   uint32_t gpu_initial_valid = 0u, gpu_path_len2 = 0u, gpu_path_len3plus = 0u, gpu_nee_connected = 0u;
@@ -267,9 +267,9 @@ inline void DrawPtPanel() {
     const uint32_t age = now - gpu;
     ImGui::Text("Sparse counters (available, active %s), frame %llu (age %u): selected %u, valid %u",
                 p.sparse_sample_active ? "yes" : "no", static_cast<unsigned long long>(p.gpu_frame), age, p.sparse_selected, p.sparse_valid);
-    ImGui::Text("GPU material lookups, frame %llu (age %u): exact %u, hits %u, grey misses %u, atlas %u; writes %u, lock drops %u",
+    ImGui::Text("GPU material lookups, frame %llu (age %u): exact %u, hits %u, grey misses %u, atlas %u (with cache %u); dynamic %u, unsliced %u; writes %u, lock drops %u",
                 static_cast<unsigned long long>(p.gpu_frame), age,
-                p.gpu_exact, p.gpu_hits, p.gpu_misses, p.gpu_atlas_hits, p.gpu_writes, p.gpu_lock_drops);
+                p.gpu_exact, p.gpu_hits, p.gpu_misses, p.gpu_atlas_hits, p.gpu_atlas_cache_hits, p.gpu_dynamic_lookups, p.gpu_unsliced_lookups, p.gpu_writes, p.gpu_lock_drops);
     ImGui::Text("PT samples: initial valid %u, path len 2 %u, len 3+ %u, NEE %u, SHARC terminal %u/%u, replay rejected %u",
                 p.gpu_initial_valid, p.gpu_path_len2, p.gpu_path_len3plus, p.gpu_nee_connected, p.gpu_sharc_terminated,
                 p.gpu_sharc_terminal_rc, p.gpu_sharc_replay_rejected);

@@ -81,6 +81,9 @@ inline std::string SerializePtReport() {
   out << "gpu_hits: " << p.gpu_hits << "\n";
   out << "gpu_misses: " << p.gpu_misses << "\n";
   out << "gpu_atlas_hits: " << p.gpu_atlas_hits << "\n";
+  out << "gpu_atlas_cache_hits: " << p.gpu_atlas_cache_hits << "\n";
+  out << "gpu_dynamic_lookups: " << p.gpu_dynamic_lookups << "\n";
+  out << "gpu_unsliced_lookups: " << p.gpu_unsliced_lookups << "\n";
   bvh::PoolAlbedoGpuStats atlas;
   uint64_t refused_cap = 0u, refused_frame = 0u, refused_bytes = 0u, refused_type = 0u;
   uint64_t retries = 0u, uv_over_cap = 0u, live_sources = 0u;
@@ -130,7 +133,7 @@ inline std::string SerializePtReport() {
       << "; sliced freed " << sliced_freed << "; dead textures " << dead_textures << "; dead freed " << dead_freed
       << "; jobs " << jobs << "; acquired " << acquired << "; blit ok/fail " << blit_ok << "/" << blit_fail
       << "; purged " << purged_unused << "; post-blit freed " << post_blit_freed << "; can_blit false "
-      << can_blit_false << "; copy mip " << (g_pt_atlas_copy_mip > 0.5f ? "on" : "off")
+      << can_blit_false
       << "; static meshes with UVs " << meshes_with_uvs << "/" << meshes_total << "\n";
   out << "gpu_lock_drops: " << p.gpu_lock_drops << "\n";
   out << "gpu_writes: " << p.gpu_writes << "\n";

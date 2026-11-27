@@ -4308,7 +4308,7 @@ inline uint64_t CapturePoolAlphaSource(reshade::api::device* device, reshade::ap
   uint32_t proxy_width = desc.texture.width;
   uint32_t proxy_height = desc.texture.height;
   uint32_t source_mip = 0u;
-  if (albedo && pt::g_pt_atlas_copy_mip > 0.5f && desc.texture.levels > 1u) {
+  if (albedo && desc.texture.levels > 1u) {
     for (uint32_t level = 0u; level < desc.texture.levels; ++level) {
       const uint32_t width = (std::max)(1u, desc.texture.width >> level);
       if (width < 256u) break;
@@ -8104,7 +8104,6 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
       << ", \"albedo_blit_fail\": " << stats.albedo_blit_fail
       << ", \"albedo_purged_unused\": " << stats.albedo_purged_unused
       << ", \"albedo_post_blit_freed\": " << stats.albedo_post_blit_freed
-      << ", \"albedo_copy_mip\": " << (pt::g_pt_atlas_copy_mip > 0.5f ? "true" : "false")
       << ", \"albedo_live_list\": [";
   for (size_t i = 0; i < albedo_live_list.size(); ++i) {
     const PoolAlbedoSourceDump& entry = albedo_live_list[i];
