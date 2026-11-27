@@ -73,7 +73,8 @@ struct AlbedoMaterialGPU {
     float2 scroll;
     uint swizzle;
     uint uv_slot;
-    uint pad[3];
+    float planar;
+    uint pad[2];
 };
 Texture2DArray<float4> g_albedo_atlas : register(t58);
 StructuredBuffer<AlbedoMaterialGPU> g_albedo_materials : register(t59);
@@ -270,13 +271,14 @@ float PtAtlasAddress(float t, uint mode) {
   return frac(t);
 }
 // Albedo from the atlas at a hit. A static mesh: its instance descriptor's header.w carries material + 1 (0 = none), its
-// mesh the UVs. A44b: a character with captured attributes: its carrier vertices carry material + 1 in w bits 1..12 and the
+// mesh the UVs, or (A43d) a planar material derives them from the hit: u = d/100 * x * sign(N.y), v = d/100 * z, as
+// planarMap0Density_g pixel shaders map t0. A44b: a character with captured attributes: its carrier vertices carry material + 1 in w bits 1..12 and the
 // UV in y/z with the VS scroll already added, so its material scroll is 0. Bilinear, addressed per axis like the game's sampler (A44b.3); swizzle bit 0 reads (r, r, r).
-bool PtAtlasAlbedo(uint instance, uint mesh, uint prim, uint vertex, float2 bary, out float3 albedo) {
+bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint prim, uint vertex, float2 bary, out float3 albedo) {
   albedo = 0.0;
   if (instance == 0xFFFFFFFFu || mesh == 0xFFFFFFFFu || prim == 0xFFFFFFFFu) return false;
   uint material1;
-  float2 uv;
+  float2 uv = 0.0;
   if (mesh == DYNAMIC_MESH_MARKER) {
     if (vertex == 0xFFFFFFFFu) return false;
     const uint4 a0 = g_rt12_dynamic_attributes[vertex];
@@ -306,21 +308,28 @@ bool PtAtlasAlbedo(uint instance, uint mesh, uint prim, uint vertex, float2 bary
       return false;
     }
     if (mesh >= mesh_count) return false;
-    const WorldMeshGPU mesh_gpu = g_trace_meshes[mesh];
-    const uint index_offset = (uint)mesh_gpu.header.z;
-    const uint index_count = (uint)mesh_gpu.header.w;
-    if (prim * 3u + 2u >= index_count) return false;
-    const uint i0 = g_trace_indices[index_offset + prim * 3u + 0u];
-    const uint i1 = g_trace_indices[index_offset + prim * 3u + 1u];
-    const uint i2 = g_trace_indices[index_offset + prim * 3u + 2u];
-    uv = MeshHitUv(mesh_gpu.bbox_min.w, i0, i1, i2, bary);
   }
-  if (!all(isfinite(uv))) return false;
   uint material_count;
   uint material_stride;
   g_albedo_materials.GetDimensions(material_count, material_stride);
   if (material1 > material_count) return false;
   const AlbedoMaterialGPU material = g_albedo_materials[material1 - 1u];
+  if (mesh != DYNAMIC_MESH_MARKER) {
+    if (material.planar != 0.0) {
+      const float facing = nh.y > 1e-4 ? 1.0 : (nh.y < -1e-4 ? -1.0 : 0.0);  // the PS's integer sign of N.y
+      uv = material.planar * 0.01 * float2(position.x * facing, position.z);   // the sampler's v is 1 - v (below)
+    } else {
+      const WorldMeshGPU mesh_gpu = g_trace_meshes[mesh];
+      const uint index_offset = (uint)mesh_gpu.header.z;
+      const uint index_count = (uint)mesh_gpu.header.w;
+      if (prim * 3u + 2u >= index_count) return false;
+      const uint i0 = g_trace_indices[index_offset + prim * 3u + 0u];
+      const uint i1 = g_trace_indices[index_offset + prim * 3u + 1u];
+      const uint i2 = g_trace_indices[index_offset + prim * 3u + 2u];
+      uv = MeshHitUv(mesh_gpu.bbox_min.w, i0, i1, i2, bary);
+    }
+  }
+  if (!all(isfinite(uv))) return false;
   uint atlas_width;
   uint atlas_height;
   uint atlas_slices;
@@ -430,7 +439,7 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
     // character constants on every path, as PtGBufferMaterialFrom writes them.
     PtCount(42u);
     m.character = true; m.roughness = g_mat_char_roughness; m.f0 = g_mat_char_f0;
-    if (PtAtlasAlbedo(instance, mesh, prim, vertex, bary, atlas_albedo)) {
+    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_albedo)) {
       PtCount(41u);
       PtCount(51u);
       m.albedo = atlas_albedo;
@@ -438,7 +447,7 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
       return m;
     }
   } else {
-    if (PtAtlasAlbedo(instance, mesh, prim, vertex, bary, atlas_albedo)) {
+    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_albedo)) {
       PtCount(41u);
       PtMaterial cached;
       if (PtCacheMaterial(position, nh, cached)) { m = cached; PtCount(44u); }  // roughness, F0 and flags stay from the cache when it has an entry

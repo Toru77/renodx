@@ -32,6 +32,7 @@ inline constexpr uint8_t kTraitCameraView = 4u;        // vertex: projects with 
 inline constexpr uint8_t kTraitLightView = 8u;         // vertex: projects with the light (VsView::Light)
 inline constexpr uint8_t kTraitAlphaMaterial = 16u;   // pixel: alpha-tested with the contract texture/material layout
 inline constexpr uint8_t kTraitAlbedoTexture = 32u;   // pixel: declares the contract base colour texture t0 (kAlphaTexSlot)
+inline constexpr uint8_t kTraitPlanarAlbedo = 64u;    // pixel: maps t0 in world XZ by cb_local.planarMap0Density_g (A43d)
 
 struct ShaderTraits {
   uint8_t cls = 0u;    // VsClass or PsClass, by the map it lives in
@@ -39,6 +40,7 @@ struct ShaderTraits {
   uint32_t hash = 0u;  // CRC32 of the bytecode seen at creation; keys the wind layout table (ReadPoolWindInputs)
   uint8_t alpha_reason = 0u;      // AlphaMaterialReason, AlphaTested pixel shaders only (dumps)
   int16_t alpha_offset = -1;      // threshold variable offset, -1 when not found (dumps)
+  int16_t planar_offset = -1;     // kTraitPlanarAlbedo: byte offset of planarMap0Density_g in b5
 };
 
 // Bytecode and output signature of a deforming vertex shader
@@ -108,6 +110,18 @@ inline void OnInitPipelineClassify(
     }
     if (!vertex && reflection.FindResource(dxbc::kInputTexture, kAlphaTexSlot) != nullptr) {
       traits.flags |= kTraitAlbedoTexture;
+    }
+    if ((traits.flags & kTraitAlbedoTexture) != 0u) {
+      const dxbc::ResourceBinding* material = reflection.FindResource(dxbc::kInputCBuffer, kAlphaMaterialSlot);
+      const dxbc::ConstantBuffer* layout = (material != nullptr ? reflection.FindConstantBuffer(material->name, 0u) : nullptr);
+      if (layout != nullptr) {
+        for (const auto& variable : layout->variables) {
+          if (variable.name != "planarMap0Density_g" || !variable.used || variable.offset % 4u != 0u
+              || variable.offset + sizeof(float) > layout->size) continue;
+          traits.flags |= kTraitPlanarAlbedo;
+          traits.planar_offset = static_cast<int16_t>(variable.offset);
+        }
+      }
     }
     if (!vertex && traits.cls == static_cast<uint8_t>(PsClass::AlphaTested)) {
       int32_t threshold_offset = -1;

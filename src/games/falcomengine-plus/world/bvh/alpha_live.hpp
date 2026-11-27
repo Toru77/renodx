@@ -188,6 +188,7 @@ struct AlbedoKeyJob {
   uint64_t key = 0u;  // draw key admitted with this source's texture
   float scroll[2] = {};
   uint32_t swizzle = 0u;
+  float planar = 0.f;  // A43d: PoolPlanarAlbedo::density (0 = UV-mapped)
 };
 
 struct AlbedoSourceJob {
@@ -230,7 +231,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     ReleasePoolAlbedoBudget(source);
     stale.push_back(source.proxy);
   };
-  // A key is ready for the atlas when its static mesh is (resident, with UVs) or when it is a character key (A44b) a deform
+  // A key is ready for the atlas when its static mesh is (resident, with UVs; A43d: resident for a planar key) or when it is a character key (A44b) a deform
   // capture used within kAlbedoUnreadyFrames; `material` gets its scroll and swizzle. Caller holds g_pool.mutex.
   const auto ready_material = [&](uint64_t key, AlbedoKeyJob* material) {
     const auto character = g_pool.albedo_character_keys.find(key);
@@ -241,6 +242,11 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     const auto mesh_it = g_pool.mesh_by_key.find(key);
     if (mesh_it == g_pool.mesh_by_key.end() || mesh_it->second >= g_pool.meshes.size()) return false;
     const WorldMesh& mesh = g_pool.meshes[mesh_it->second];
+    const auto planar = g_pool.albedo_planar_keys.find(key);
+    if (planar != g_pool.albedo_planar_keys.end()) {
+      *material = {.key = key, .swizzle = planar->second.swizzle, .planar = planar->second.density};
+      return !mesh.dynamic && data->slot_by_uid.count(mesh.uid) != 0u;  // A43d: resident; its UVs come from the hit
+    }
     *material = {.key = key, .scroll = {mesh.alpha_state.material.scroll[0], mesh.alpha_state.material.scroll[1]},
                  .swizzle = mesh.alpha_state.material.swizzle};
     return ready_uids.count(mesh.uid) != 0u && data->slot_by_uid.count(mesh.uid) != 0u;
@@ -415,13 +421,13 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
         }
         const AlbedoMaterialGPU& existing = albedo.material_table.entries[mapped->second].gpu;
         if (existing.slice == mapped_slice && existing.scroll[0] == key.scroll[0] && existing.scroll[1] == key.scroll[1]
-            && existing.swizzle == key.swizzle) continue;
+            && existing.swizzle == key.swizzle && existing.planar == key.planar) continue;
         albedo.material_table.Release(mapped->second);
         albedo.material_of_key.erase(mapped);
         if (key_texture != albedo.texture_of_key.end()) albedo.texture_of_key.erase(key_texture);
         mappings_changed = true;
       }
-      const int32_t index = albedo.material_table.FindOrInsert(slice_it->second, key.scroll, key.swizzle);
+      const int32_t index = albedo.material_table.FindOrInsert(slice_it->second, key.scroll, key.swizzle, key.planar);
       if (index < 0) {
         albedo.cap_refused_materials += 1u;
         continue;
@@ -469,7 +475,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
         ++it;
         continue;
       }
-      const int32_t index = albedo.material_table.FindOrInsert(slice_it->second, material.scroll, material.swizzle);
+      const int32_t index = albedo.material_table.FindOrInsert(slice_it->second, material.scroll, material.swizzle, material.planar);
       if (index < 0) {
         albedo.cap_refused_materials += 1u;
         ++it;

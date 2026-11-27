@@ -83,7 +83,8 @@ struct AlbedoMaterialGPU {
   float scroll[2] = {};
   uint32_t swizzle = 0u;
   uint32_t uv_slot = 0u;  // unused by the shader: UVs come from the mesh's bbox_min.w
-  uint32_t pad[3] = {};
+  float planar = 0.f;     // A43d: planarMap0Density_g of a world-XZ mapped material (0 = mesh or captured UVs)
+  uint32_t pad[2] = {};
 };
 static_assert(sizeof(AlbedoMaterialGPU) == 32u, "AlbedoMaterialGPU is 32 bytes");
 
@@ -109,7 +110,7 @@ struct AlbedoSliceTable {
   }
 };
 
-// One entry per distinct (slice, scroll, swizzle), addressed by material index + 1 in the instance header.
+// One entry per distinct (slice, scroll, swizzle, planar), addressed by material index + 1 in the instance header.
 struct AlbedoMaterialTable {
   struct Entry {
     AlbedoMaterialGPU gpu = {};
@@ -119,11 +120,11 @@ struct AlbedoMaterialTable {
   uint32_t used = 0u;
 
   // Adds a reference to a matching entry, or claims a free index for a new one; -1 when the table is full.
-  int32_t FindOrInsert(uint32_t slice, const float scroll[2], uint32_t swizzle) {
+  int32_t FindOrInsert(uint32_t slice, const float scroll[2], uint32_t swizzle, float planar) {
     for (uint32_t i = 0u; i < kAlbedoMaterials; ++i) {
       const Entry& entry = entries[i];
       if (entry.refs != 0u && entry.gpu.slice == slice && entry.gpu.scroll[0] == scroll[0]
-          && entry.gpu.scroll[1] == scroll[1] && entry.gpu.swizzle == swizzle) {
+          && entry.gpu.scroll[1] == scroll[1] && entry.gpu.swizzle == swizzle && entry.gpu.planar == planar) {
         entries[i].refs += 1u;
         return static_cast<int32_t>(i);
       }
@@ -131,7 +132,7 @@ struct AlbedoMaterialTable {
     for (uint32_t i = 0u; i < kAlbedoMaterials; ++i) {
       Entry& entry = entries[i];
       if (entry.refs != 0u) continue;
-      entry.gpu = {.slice = slice, .scroll = {scroll[0], scroll[1]}, .swizzle = swizzle};
+      entry.gpu = {.slice = slice, .scroll = {scroll[0], scroll[1]}, .swizzle = swizzle, .planar = planar};
       entry.refs = 1u;
       used += 1u;
       return static_cast<int32_t>(i);
