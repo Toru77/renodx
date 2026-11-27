@@ -399,6 +399,9 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_dynamic_lookups = values[42];
           pt::g_pt_panel.gpu_unsliced_lookups = values[43];
           pt::g_pt_panel.gpu_atlas_cache_hits = values[44];
+          pt::g_pt_panel.gpu_unsliced_shadow_only = values[45];
+          pt::g_pt_panel.gpu_unsliced_alpha = values[46];
+          pt::g_pt_panel.gpu_unsliced_no_uv = values[47];
           pt::g_pt_panel.sparse_sample_active = r.counter_sparse[i];
           pt::g_pt_panel.sparse_selected = values[7];
           pt::g_pt_panel.sparse_valid = values[8];

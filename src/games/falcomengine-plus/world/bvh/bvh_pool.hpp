@@ -1073,6 +1073,15 @@ struct PoolNoMeshKey {
   uint64_t count = 0u;
 };
 
+// A camera-pass atlas draw of a static mesh without UVs whose UVs could not be re-read (uv_refresh_refused in world_pool.json).
+struct PoolUvRefusal {
+  uint32_t mesh_id = 0u;
+  uint32_t vs_hash = 0u;
+  uint32_t vb_stride = 0u;
+  const char* reason = "";
+  PoolAlphaLayout layout;
+};
+
 // Wind VS draws of one scan path (direct: per draw; indirect: per call, its sub-draws are not expanded).
 struct PoolWindDraws {
   uint64_t draws = 0u;
@@ -1570,6 +1579,7 @@ struct PoolState {
   // Meshes.
   std::unordered_map<uint64_t, PoolMeshRequest> mesh_requests;       // by mesh key
   std::unordered_map<uint64_t, PoolMeshRequest> uv_refresh_requests;  // UV-only re-reads of existing meshes, by draw key
+  std::unordered_map<uint64_t, PoolUvRefusal> uv_refresh_refused;  // first refusal per draw key, at most kPoolDumpMaxNoMeshKeys
   std::unordered_set<uint64_t> uv_refreshed_uids;                     // drained by RefreshLiveMeshUvs
   std::unordered_map<uint64_t, std::vector<uint64_t>> mesh_waiting;  // buffer key -> keys waiting for a copy
   uint64_t next_mesh_serial = 1u;
@@ -3931,8 +3941,24 @@ inline void QueuePoolUvRefresh(uint64_t mesh_key, uint32_t vs_hash, const DrawRe
   int32_t uv_offset = -1;
   reshade::api::format pos_format = reshade::api::format::unknown;
   reshade::api::format uv_format = reshade::api::format::unknown;
-  if (ResolvePoolMeshLayout(draw, &pos_offset, &pos_format, &uv_offset, &uv_format) != nullptr) return;
-  if (uv_offset < 0 && uv.buffer.handle == 0u) return;
+  const char* refusal = ResolvePoolMeshLayout(draw, &pos_offset, &pos_format, &uv_offset, &uv_format);
+  if (refusal == nullptr && uv_offset < 0 && uv.buffer.handle == 0u) {
+    refusal = "no TEXCOORD0 in stream 0 and no TEXCOORD0 stream";
+  }
+  if (refusal != nullptr) {
+    if (g_pool.uv_refresh_refused.size() < kPoolDumpMaxNoMeshKeys && g_pool.uv_refresh_refused.count(mesh_key) == 0u) {
+      PoolUvRefusal& row = g_pool.uv_refresh_refused[mesh_key];
+      row.mesh_id = static_cast<uint32_t>(mesh_it->second);
+      row.vs_hash = vs_hash;
+      row.vb_stride = draw.vb_stride;
+      row.reason = refusal;
+      renodx::utils::scene::InputLayoutInfo layout_info;
+      if (FindPoolInputLayout(draw, &layout_info)) {
+        ClassifyPoolUvLayout(layout_info, draw.vb_stride, &row.layout);
+      }
+    }
+    return;
+  }
   PoolMeshRequest request;
   request.mesh_key = mesh_key;
   request.vs_hash = vs_hash;
@@ -6912,6 +6938,7 @@ inline void ResetWorldPool() {
   }
   g_pool.mesh_requests.clear();
   g_pool.uv_refresh_requests.clear();
+  g_pool.uv_refresh_refused.clear();
   g_pool.uv_refreshed_uids.clear();
   g_pool.mesh_waiting.clear();
   g_pool.mesh_queued.clear();
@@ -7844,6 +7871,7 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
   std::unordered_map<uint64_t, PoolMeshRetry> mesh_retry;
   std::vector<PoolNoMeshDump> no_mesh;
   uint64_t no_mesh_dropped = 0u;
+  std::unordered_map<uint64_t, PoolUvRefusal> uv_refusals;
   PoolRegion region;
   PoolInspectRecord inspect;
   const PoolCameraInfo camera = GetPoolCameraInfo();
@@ -7928,6 +7956,7 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
     mismatch_meshes = g_pool.mismatch_meshes;
     mesh_retry = g_pool.mesh_retry;
     no_mesh_dropped = g_pool.no_mesh_keys_dropped;
+    uv_refusals = g_pool.uv_refresh_refused;
     for (const auto& [key, seen] : g_pool.no_mesh_keys) {
       if (g_pool.mesh_by_key.count(key) != 0u || g_pool.alpha_keys.count(key) == 0u) continue;
       PoolNoMeshDump row{key, seen};
@@ -8621,6 +8650,17 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
     out << (i == 0u ? "" : ",") << "\n    {\"key\": \"" << renodx::utils::log::AsHex(row.key) << "\", \"vs_hash\": \""
         << PoolHashText(row.seen.vs_hash) << "\", \"draw_count\": " << row.seen.count << ", \"first_frame\": " << row.seen.first_frame
         << ", \"last_frame\": " << row.seen.last_frame << ", \"state\": \"" << row.state << "\", \"reason\": \"" << row.reason << "\"}";
+  }
+  out << "\n  ],\n";
+  out << "  \"uv_refresh_refused\": [";
+  first = true;
+  for (const auto& [key, row] : uv_refusals) {
+    out << (first ? "" : ",") << "\n    {\"key\": \"" << renodx::utils::log::AsHex(key) << "\", \"mesh_id\": " << row.mesh_id
+        << ", \"vs_hash\": \"" << PoolHashText(row.vs_hash) << "\", \"vb_stride\": " << row.vb_stride
+        << ", \"reason\": \"" << row.reason << "\"";
+    WritePoolAlphaEvidence(out, PoolAlphaMaterialState{}, row.layout);
+    out << "}";
+    first = false;
   }
   out << "\n  ],\n";
   out << "  \"inspect\": {\"set\": " << (inspect.set ? "true" : "false") << ", \"frame\": " << inspect.frame

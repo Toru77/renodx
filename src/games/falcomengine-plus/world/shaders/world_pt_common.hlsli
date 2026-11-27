@@ -267,17 +267,24 @@ bool PtAtlasAlbedo(uint instance, uint mesh, uint prim, float2 bary, out float3 
   uint instance_stride;
   g_trace_instances.GetDimensions(instance_count, instance_stride);
   if (instance >= instance_count) return false;
-  const float encoded_slice = g_trace_instances[instance].header.w;
-  if (!isfinite(encoded_slice)) return false;
-  const uint slice1 = (uint)encoded_slice;
-  if (slice1 == 0u) { PtCount(43u); return false; }
+  const WorldInstanceGPU descriptor = g_trace_instances[instance];
+  if (!isfinite(descriptor.header.w)) return false;
+  const uint slice1 = (uint)descriptor.header.w;
+  uint mesh_count;
+  uint mesh_stride;
+  g_trace_meshes.GetDimensions(mesh_count, mesh_stride);
+  if (slice1 == 0u) {
+    // A42b.1: 45 shadow-only, 46 alpha-tested, 47 camera-visible without UVs; the rest have UVs but no mapped key.
+    PtCount(43u);
+    if (((uint)(descriptor.visibility.z + 0.5) & INSTANCE_CAMERA_VISIBLE) == 0u) PtCount(45u);
+    else if (descriptor.header.z != 0.0) PtCount(46u);
+    else if (mesh < mesh_count && g_trace_meshes[mesh].bbox_min.w == 0.0) PtCount(47u);
+    return false;
+  }
   uint material_count;
   uint material_stride;
   g_albedo_materials.GetDimensions(material_count, material_stride);
   if (slice1 > material_count) return false;
-  uint mesh_count;
-  uint mesh_stride;
-  g_trace_meshes.GetDimensions(mesh_count, mesh_stride);
   if (mesh >= mesh_count) return false;
   const WorldMeshGPU mesh_gpu = g_trace_meshes[mesh];
   const uint index_offset = (uint)mesh_gpu.header.z;

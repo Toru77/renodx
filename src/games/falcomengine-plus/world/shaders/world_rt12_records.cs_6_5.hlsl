@@ -40,10 +40,12 @@ void main(uint3 id : SV_DispatchThreadID)
     record.bounds_min = RecordTexel(r, 9u);
     record.bounds_max = RecordTexel(r, 10u);
     record.visibility = RecordTexel(r, 11u);
-    g_instances[g_table_base + r] = record;
 
     const uint slot = (uint)record.header.x;
     const bool valid = record.header.w >= 0.5;
+    // header.w of a table entry is the albedo slice + 1 (PtAtlasAlbedo); a record has none (its validity is in the mask).
+    record.header.w = 0.0;
+    g_instances[g_table_base + r] = record;
     const uint2 address = (valid && slot < g_slot_count) ? g_blas_addresses[slot] : uint2(0u, 0u);
     const bool active = address.x != 0u || address.y != 0u;
     const uint flags = (uint)(record.visibility.z + 0.5);

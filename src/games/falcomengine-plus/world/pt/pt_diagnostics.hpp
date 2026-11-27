@@ -84,6 +84,9 @@ inline std::string SerializePtReport() {
   out << "gpu_atlas_cache_hits: " << p.gpu_atlas_cache_hits << "\n";
   out << "gpu_dynamic_lookups: " << p.gpu_dynamic_lookups << "\n";
   out << "gpu_unsliced_lookups: " << p.gpu_unsliced_lookups << "\n";
+  out << "gpu_unsliced_shadow_only: " << p.gpu_unsliced_shadow_only << "\n";
+  out << "gpu_unsliced_alpha: " << p.gpu_unsliced_alpha << "\n";
+  out << "gpu_unsliced_no_uv: " << p.gpu_unsliced_no_uv << "\n";
   bvh::PoolAlbedoGpuStats atlas;
   uint64_t refused_cap = 0u, refused_frame = 0u, refused_bytes = 0u, refused_type = 0u;
   uint64_t retries = 0u, uv_over_cap = 0u, live_sources = 0u;
