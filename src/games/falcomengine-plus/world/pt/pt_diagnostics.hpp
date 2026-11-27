@@ -102,6 +102,9 @@ inline std::string SerializePtReport() {
   uint64_t sliced_freed = 0u, dead_textures = 0u, dead_freed = 0u;
   uint64_t jobs = 0u, can_blit_false = 0u, acquired = 0u, blit_ok = 0u, blit_fail = 0u, purged_unused = 0u,
            post_blit_freed = 0u;
+  uint64_t planar_trait_draws = 0u, planar_fail_cb_offset = 0u, planar_fail_read = 0u, planar_fail_density = 0u,
+           planar_fail_swizzle = 0u, planar_registered = 0u, planar_keys = 0u, planar_ready = 0u,
+           planar_materials = 0u;
   {
     std::lock_guard lock(bvh::g_pool.mutex);
     atlas = bvh::g_pool.albedo_gpu;
@@ -130,6 +133,15 @@ inline std::string SerializePtReport() {
     blit_fail = stats.albedo_blit_fail;
     purged_unused = stats.albedo_purged_unused;
     post_blit_freed = stats.albedo_post_blit_freed;
+    planar_trait_draws = stats.planar_trait_draws;
+    planar_fail_cb_offset = stats.planar_fail_cb_offset;
+    planar_fail_read = stats.planar_fail_read;
+    planar_fail_density = stats.planar_fail_density;
+    planar_fail_swizzle = stats.planar_fail_swizzle;
+    planar_registered = stats.planar_registered;
+    planar_keys = static_cast<uint64_t>(bvh::g_pool.albedo_planar_keys.size());
+    planar_ready = stats.planar_ready;
+    planar_materials = stats.planar_materials;
   }
   out << "atlas: sources " << atlas.sources << "; slices " << atlas.slices_used << "/" << atlas.slices_total << " @" << atlas.slice_size << "px"
       << "; materials " << atlas.materials_used << "/" << kAlbedoMaterials
@@ -145,6 +157,13 @@ inline std::string SerializePtReport() {
       << "; purged " << purged_unused << "; post-blit freed " << post_blit_freed << "; can_blit false "
       << can_blit_false
       << "; static meshes with UVs " << meshes_with_uvs << "/" << meshes_total << "\n";
+  out << "planar: draws " << planar_trait_draws
+      << "; fail offset/read/density/swizzle " << planar_fail_cb_offset << "/" << planar_fail_read << "/"
+      << planar_fail_density << "/" << planar_fail_swizzle
+      << "; registered " << planar_registered
+      << "; keys " << planar_keys
+      << "; ready " << planar_ready
+      << "; materials " << planar_materials << "\n";
   out << "gpu_lock_drops: " << p.gpu_lock_drops << "\n";
   out << "gpu_writes: " << p.gpu_writes << "\n";
   out << "gpu_frame: " << p.gpu_frame << "\n";

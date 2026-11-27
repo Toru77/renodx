@@ -12,15 +12,18 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <include/reshade.hpp>
 
 #include "../../../../utils/hash.hpp"
+#include "../../../../utils/log.hpp"
 #include "shader_contract.hpp"
 
 namespace falcom_world::contract {
@@ -59,6 +62,7 @@ struct ShaderRegistry {
   std::unordered_map<uint64_t, ShaderTraits> vertex;
   std::unordered_map<uint64_t, ShaderTraits> pixel;
   std::unordered_map<uint64_t, std::shared_ptr<const ShaderCode>> deforming_code;  // by VS pipeline handle
+  std::unordered_set<uint32_t> planar_logged;
   std::array<uint32_t, static_cast<size_t>(VsClass::Count)> vertex_counts = {};
   std::array<uint32_t, static_cast<size_t>(PsClass::Count)> pixel_counts = {};
 };
@@ -143,23 +147,34 @@ inline void OnInitPipelineClassify(
     }
 
     auto& registry = Registry();
-    std::unique_lock lock(registry.mutex);
-    if (vertex) {
-      if (code != nullptr) {
-        registry.deforming_code.insert_or_assign(pipeline.handle, std::move(code));
-      } else {
-        registry.deforming_code.erase(pipeline.handle);
+    bool log_planar = false;
+    {
+      std::unique_lock lock(registry.mutex);
+      if (vertex) {
+        if (code != nullptr) {
+          registry.deforming_code.insert_or_assign(pipeline.handle, std::move(code));
+        } else {
+          registry.deforming_code.erase(pipeline.handle);
+        }
+      }
+      auto& map = vertex ? registry.vertex : registry.pixel;
+      // A handle can be reused without a destroy event reaching us; keep the
+      // per-class counts consistent with what the map holds.
+      if (const auto it = map.find(pipeline.handle); it != map.end()) {
+        auto& previous = vertex ? registry.vertex_counts[it->second.cls] : registry.pixel_counts[it->second.cls];
+        if (previous != 0u) previous -= 1u;
+      }
+      map.insert_or_assign(pipeline.handle, traits);
+      (vertex ? registry.vertex_counts[traits.cls] : registry.pixel_counts[traits.cls]) += 1u;
+      if ((traits.flags & kTraitPlanarAlbedo) != 0u) {
+        log_planar = registry.planar_logged.insert(traits.hash).second;
       }
     }
-    auto& map = vertex ? registry.vertex : registry.pixel;
-    // A handle can be reused without a destroy event reaching us; keep the
-    // per-class counts consistent with what the map holds.
-    if (const auto it = map.find(pipeline.handle); it != map.end()) {
-      auto& previous = vertex ? registry.vertex_counts[it->second.cls] : registry.pixel_counts[it->second.cls];
-      if (previous != 0u) previous -= 1u;
+    if (log_planar) {
+      char hash_text[16] = {};
+      std::snprintf(hash_text, sizeof(hash_text), "0x%08X", traits.hash);
+      renodx::utils::log::i("[world-bvh] planar trait ps ", hash_text, " offset ", traits.planar_offset);
     }
-    map.insert_or_assign(pipeline.handle, traits);
-    (vertex ? registry.vertex_counts[traits.cls] : registry.pixel_counts[traits.cls]) += 1u;
   }
 }
 

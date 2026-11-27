@@ -887,6 +887,8 @@ struct PoolIndirectAlpha {
   uint64_t source = 0u;  // alpha source id of the keyless copy (CapturePoolAlphaSource), 0 = none
   bool atlas = false;
   uint64_t albedo_texture = 0u;  // sliced texture mapped without a copy (albedo-only keyless capture)
+  PoolPlanarAlbedo planar;
+  bool planar_valid = false;
 };
 
 struct PoolStagingSlot {
@@ -1240,6 +1242,15 @@ struct PoolStats {
   uint64_t uv_refresh_done = 0u;         // appended in RefreshLiveMeshUvs
   uint64_t uv_refresh_mismatch = 0u;
   uint64_t uv_refresh_skipped = 0u;      // no live slot for the uid, or its slot already has UVs
+  uint64_t planar_trait_draws = 0u;      // atlas-only draws with kTraitPlanarAlbedo (direct + indirect)
+  uint64_t planar_fail_cb_offset = 0u;   // planar read failed: non-zero b5 CB offset
+  uint64_t planar_fail_read = 0u;        // planar read failed: b5 ReadTrackedCbBytes
+  uint64_t planar_fail_density = 0u;     // planar read failed: non-finite or zero density
+  uint64_t planar_fail_swizzle = 0u;     // planar read failed: b10 offset or read
+  uint64_t planar_registered = 0u;       // new planar keys inserted into albedo_planar_keys
+  uint64_t planar_keys = 0u;             // size of albedo_planar_keys (gauge)
+  uint64_t planar_ready = 0u;            // planar keys ready in SyncLiveAlbedo (gauge)
+  uint64_t planar_materials = 0u;        // planar keys mapped to an albedo material in SyncLiveAlbedo (gauge)
   uint64_t alpha_indirect_copies = 0u;   // keyless copies made for indirect alpha draws (mesh_key 0)
   uint64_t alpha_orphans_attached = 0u;  // keyless copies attached to their key at resolve
   uint64_t alpha_orphans_expired = 0u;   // keyless copies freed when their hold ran out (no resolve)
@@ -2250,6 +2261,7 @@ inline void UpdatePoolStats() {
   g_pool.stats.dynamic_live_keys = g_pool.dynamic_keys.size();
   g_pool.stats.dynamic_moving_keys = moving_keys;
   g_pool.stats.dynamic_meshes = dynamic_meshes;
+  g_pool.stats.planar_keys = static_cast<uint64_t>(g_pool.albedo_planar_keys.size());
 }
 
 // ---------------------------------------------------------------------------
@@ -3045,6 +3057,51 @@ inline bool ReadPoolAlphaDraw(reshade::api::command_list* cmd_list, const WorldC
     *out = {};
   }
   return readable;
+}
+
+// Reads planar world-XZ albedo constants (b5 density at planar_offset, b10 swizzle bit 0) for an
+// atlas-only draw whose pixel shader carries kTraitPlanarAlbedo. Counts planar_trait_draws and each
+// failure condition in g_pool.stats.
+inline bool ReadPoolPlanarAlbedo(
+    reshade::api::command_list* cmd_list,
+    const WorldCommandListData& cl_data,
+    const contract::ShaderTraits& ps_traits,
+    PoolPlanarAlbedo* out) {
+  *out = {};
+  if ((ps_traits.flags & contract::kTraitPlanarAlbedo) == 0u) return false;
+  const auto count_result = [&](uint64_t PoolStats::* fail_counter) {
+    if (fail_counter != nullptr) {
+      *out = {};
+    }
+    std::lock_guard<std::mutex> lock(g_pool.mutex);
+    g_pool.stats.planar_trait_draws += 1u;
+    if (fail_counter != nullptr) {
+      g_pool.stats.*fail_counter += 1u;
+    }
+  };
+  if (cl_data.ps_cb_offset[contract::kAlphaMaterialSlot] != 0u) {
+    count_result(&PoolStats::planar_fail_cb_offset);
+    return false;
+  }
+  if (!ReadTrackedCbBytes(cmd_list, cl_data.ps_cb[contract::kAlphaMaterialSlot], &out->density, sizeof(float),
+                          static_cast<uint64_t>(ps_traits.planar_offset))) {
+    count_result(&PoolStats::planar_fail_read);
+    return false;
+  }
+  if (!std::isfinite(out->density) || out->density == 0.f) {
+    count_result(&PoolStats::planar_fail_density);
+    return false;
+  }
+  const reshade::api::resource swizzle_cb = cl_data.ps_cb[contract::kAlphaSwizzleSlot];
+  if (swizzle_cb.handle != 0u
+      && (cl_data.ps_cb_offset[contract::kAlphaSwizzleSlot] != 0u
+          || !ReadTrackedCbBytes(cmd_list, swizzle_cb, &out->swizzle, sizeof(uint32_t)))) {
+    count_result(&PoolStats::planar_fail_swizzle);
+    return false;
+  }
+  out->swizzle &= 1u;  // the shader reads bit 0 only
+  count_result(nullptr);
+  return true;
 }
 // Verdict of one camera sighting (NotePoolMotion). Unknown: no evidence either way.
 enum class PoolSightingVerdict : uint8_t { Unknown, Still, Moving };
@@ -4619,16 +4676,7 @@ inline void OnPoolScanDraw(
   bool planar_new = false;
   if (atlas_only && alpha_material.view != 0u) {
     const contract::ShaderTraits ps_traits = contract::LookupPixelTraits(draw.ps_pipeline);
-    const reshade::api::resource swizzle_cb = cl_data->ps_cb[contract::kAlphaSwizzleSlot];
-    planar_read = (ps_traits.flags & contract::kTraitPlanarAlbedo) != 0u
-                  && cl_data->ps_cb_offset[contract::kAlphaMaterialSlot] == 0u
-                  && ReadTrackedCbBytes(cmd_list, cl_data->ps_cb[contract::kAlphaMaterialSlot], &planar.density, sizeof(float),
-                                        static_cast<uint64_t>(ps_traits.planar_offset))
-                  && std::isfinite(planar.density) && planar.density != 0.f
-                  && (swizzle_cb.handle == 0u
-                      || (cl_data->ps_cb_offset[contract::kAlphaSwizzleSlot] == 0u
-                          && ReadTrackedCbBytes(cmd_list, swizzle_cb, &planar.swizzle, sizeof(uint32_t))));
-    planar.swizzle &= 1u;  // the shader reads bit 0 only
+    planar_read = ReadPoolPlanarAlbedo(cmd_list, *cl_data, ps_traits, &planar);
   }
   PoolVertexBuffers vbs;
   const bool vbs_known = (gate.alpha_material || atlas_draw) && CollectPoolVertexBuffers(cmd_list, &vbs);
@@ -4675,6 +4723,9 @@ inline void OnPoolScanDraw(
     if (atlas_only && mesh_key != 0u && skip == PoolSkip::None && (gate.pass & kPoolPassCamera) != 0u) {
       if (planar_read) {
         planar_new = g_pool.albedo_planar_keys.insert_or_assign(mesh_key, planar).second;
+        if (planar_new) {
+          g_pool.stats.planar_registered += 1u;
+        }
       } else {
         QueuePoolUvRefresh(mesh_key, draw.vs_hash, draw, uv);
       }
@@ -4923,6 +4974,12 @@ inline void OnPoolScanIndirectDraw(
     alpha_material.view = cl_data->ps_srv_view[contract::kAlphaTexSlot].handle;
     alpha_material.resource = cl_data->ps_srv[contract::kAlphaTexSlot].handle;
   }
+  PoolPlanarAlbedo planar;
+  bool planar_valid = false;
+  if (atlas_only && alpha_material.view != 0u) {
+    const contract::ShaderTraits ps_traits = contract::LookupPixelTraits(draw.ps_pipeline);
+    planar_valid = ReadPoolPlanarAlbedo(cmd_list, *cl_data, ps_traits, &planar);
+  }
   PoolVertexBuffers vbs;
   const bool vbs_known = (gate.alpha_material || atlas_draw) && CollectPoolVertexBuffers(cmd_list, &vbs);
   PoolUvStream uv;
@@ -5058,7 +5115,14 @@ inline void OnPoolScanIndirectDraw(
       copy.alpha = alpha_material;
       if (gate.alpha_material || atlas_draw) {
         copy.alpha_index = static_cast<uint32_t>(slot.indirect_alpha.size());
-        slot.indirect_alpha.push_back({uv, vbs, vbs_known, 0u, /*atlas*/ atlas_only, 0u});
+        slot.indirect_alpha.push_back({.uv = uv,
+                                       .vbs = vbs,
+                                       .vbs_known = vbs_known,
+                                       .source = 0u,
+                                       .atlas = atlas_only,
+                                       .albedo_texture = 0u,
+                                       .planar = planar,
+                                       .planar_valid = planar_valid});
         alpha_refs[alpha_ref_count++] = {g_pool.write_slot, copy.alpha_index};
         if (atlas_draw) any_atlas_ref = true;
         if (gate.alpha_material) any_alpha_ref = true;
@@ -6539,7 +6603,16 @@ inline void ResolvePoolSlot(reshade::api::device* device, uint32_t slot_index) {
         const PoolUvStream side_uv = alpha_side != nullptr ? alpha_side->uv : PoolUvStream{};
         QueuePoolMesh(mesh_key, copy.vs_hash, record, true, side_uv, atlas_only);
         if (atlas_only && (copy.pass & kPoolPassCamera) != 0u) {
-          QueuePoolUvRefresh(mesh_key, copy.vs_hash, record, side_uv);
+          if (mesh_key != 0u && alpha_side->planar_valid) {
+            if (g_pool.albedo_planar_keys.insert_or_assign(mesh_key, alpha_side->planar).second) {
+              g_pool.stats.planar_registered += 1u;
+              log_lines.push_back(renodx::utils::log::BuildString(
+                  "[world-bvh] albedo: planar key ", mesh_key, " ps ", PoolHashText(copy.ps_hash), " density ",
+                  alpha_side->planar.density, " swizzle ", alpha_side->planar.swizzle));
+            }
+          } else {
+            QueuePoolUvRefresh(mesh_key, copy.vs_hash, record, side_uv);
+          }
         }
         if (alpha_side != nullptr && alpha_side->source != 0u
             && ((AlphaMode() & 2u) != 0u || atlas_only)) {
@@ -6552,7 +6625,8 @@ inline void ResolvePoolSlot(reshade::api::device* device, uint32_t slot_index) {
           const auto mesh_it = g_pool.mesh_by_key.find(mesh_key);
           const bool mesh_ready = mesh_it != g_pool.mesh_by_key.end()
                                   && (!g_pool.meshes[mesh_it->second].uvs.empty()
-                                      || g_pool.uv_refresh_requests.count(mesh_key) != 0u);
+                                      || g_pool.uv_refresh_requests.count(mesh_key) != 0u
+                                      || g_pool.albedo_planar_keys.count(mesh_key) != 0u);
           const auto retry = g_pool.albedo_retry_at.find(mesh_key);
           if (mesh_ready && (retry == g_pool.albedo_retry_at.end() || retry->second <= frame)
               && g_pool.albedo_material_keys.count(mesh_key) == 0u
@@ -8187,6 +8261,15 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
       << ", \"albedo_blit_fail\": " << stats.albedo_blit_fail
       << ", \"albedo_purged_unused\": " << stats.albedo_purged_unused
       << ", \"albedo_post_blit_freed\": " << stats.albedo_post_blit_freed
+      << ", \"planar_trait_draws\": " << stats.planar_trait_draws
+      << ", \"planar_fail_cb_offset\": " << stats.planar_fail_cb_offset
+      << ", \"planar_fail_read\": " << stats.planar_fail_read
+      << ", \"planar_fail_density\": " << stats.planar_fail_density
+      << ", \"planar_fail_swizzle\": " << stats.planar_fail_swizzle
+      << ", \"planar_registered\": " << stats.planar_registered
+      << ", \"planar_keys\": " << stats.planar_keys
+      << ", \"planar_ready\": " << stats.planar_ready
+      << ", \"planar_materials\": " << stats.planar_materials
       << ", \"albedo_live_list\": [";
   for (size_t i = 0; i < albedo_live_list.size(); ++i) {
     const PoolAlbedoSourceDump& entry = albedo_live_list[i];
