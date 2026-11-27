@@ -1147,6 +1147,7 @@ static void WatchdogStop(DeviceData* d);
 static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot);
 
 // ── Halton jitter ──
+constexpr uint32_t kJitterPhaseCount = 8u;
 static float Halton(uint32_t n, uint32_t base) {
   float r = 0.f, inv = 1.f / (float)base, f = 1.f;
   while (n) { f *= inv; r += f * (float)(n % base); n /= base; }
@@ -5894,9 +5895,9 @@ static void UpdateJitter(DeviceData* d) {
   if (!d) return;
   float jx = 0.f, jy = 0.f;
   if (shader_injection.dlaa_jitter_enabled >= 0.5f) {
-    uint32_t f = d->frame_index;
-    jx = (Halton(f + 1u, 2u) - 0.5f) * 2.f / d->viewport_w;
-    jy = (Halton(f + 1u, 3u) - 0.5f) * 2.f / d->viewport_h;
+    const uint32_t n = (d->frame_index % kJitterPhaseCount) + 1u;
+    jx = (Halton(n, 2u) - 0.5f) * 2.f / d->viewport_w;
+    jy = (Halton(n, 3u) - 0.5f) * 2.f / d->viewport_h;
   }
   d->jitter_x = jx;
   d->jitter_y = jy;
