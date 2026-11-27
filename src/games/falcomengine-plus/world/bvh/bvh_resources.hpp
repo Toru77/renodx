@@ -192,6 +192,7 @@ struct LiveBvhStats {
   uint32_t tlas_alpha_instances = 0u;  // alpha-tested instances in the TLAS (with a material slot)
   uint32_t tlas_alpha_waiting = 0u;    // alpha-tested instances left out: their material is not on the GPU yet
   uint32_t tlas_albedo_instances = 0u;  // static instances in the TLAS with an albedo material
+  uint32_t tlas_alpha_albedo_instances = 0u;  // of those, alpha-tested instances (A43a)
   uint32_t tlas_near_fade = 0u;      // in the TLAS with the game camera's near fade applied
   uint32_t tlas_camera_hidden = 0u;  // in the TLAS, never drawn by a camera VS (shadow-only or no view)
   uint32_t tlas_nodes = 0u;

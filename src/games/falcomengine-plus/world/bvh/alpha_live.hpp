@@ -119,7 +119,7 @@ inline bool EnsureAlbedoGpu(reshade::api::device* device, BvhDeviceData* data) {
   push_range.binding = 0;
   push_range.dx_register_index = 0;
   push_range.dx_register_space = 0;
-  push_range.count = 1;
+  push_range.count = 2;
   push_range.visibility = DS::all_compute;
   P params[4] = {};
   params[0].type = reshade::api::pipeline_layout_param_type::descriptor_table;
@@ -193,12 +193,14 @@ struct AlbedoSourceJob {
   reshade::api::format format = reshade::api::format::unknown;
   uint32_t slice = 0u;
   bool blit = false;
+  bool alpha_weighted = false;  // an alpha-tested source: the blit weights colour by alpha (cut-out texels carry no colour)
   std::vector<AlbedoKeyJob> keys;  // ready draw keys of the source, with their material
 };
 
 // Fills one albedo atlas slice per source texture and maps every ready draw key to a material entry. Runs on the
 // present thread after SyncLiveAlpha: alpha and albedo share the source copies, but own their slices. Dynamic and
-// character meshes are excluded (they have no UV capture path here).
+// character meshes are excluded (they have no UV capture path here); alpha-tested meshes take their colour from the
+// alpha source copy their alpha test reads.
 inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_list* cmd_list, BvhDeviceData* data, uint32_t frame) {
   AlbedoGpu& albedo = data->albedo;
   if (pt::g_pt_material_atlas <= 0.5f) {
@@ -225,7 +227,11 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     g_pool.stats.albedo_meshes_with_uvs = 0u;
     g_pool.stats.albedo_meshes_total = 0u;
     for (const WorldMesh& mesh : g_pool.meshes) {
-      if (mesh.dynamic || mesh.alpha) continue;
+      if (mesh.dynamic) continue;
+      if (mesh.alpha) {
+        if (!mesh.uvs.empty()) ready_uids.insert(mesh.uid);
+        continue;
+      }
       g_pool.stats.albedo_meshes_total += 1u;
       if (!mesh.uvs.empty()) {
         g_pool.stats.albedo_meshes_with_uvs += 1u;
@@ -248,6 +254,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       job.texture = source.texture;
       job.proxy = source.proxy;
       job.format = source.format;
+      job.alpha_weighted = !source.albedo_only;
       if (source.texture_dead) dead_textures.insert(source.texture);
       uint64_t ready_count = 0u;
       for (const uint64_t key : source.keys) {
@@ -509,6 +516,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     gpu.copies = g_pool.stats.albedo_source_copies;
     gpu.refused = g_pool.stats.albedo_source_refused;
     gpu.tlas_albedo_instances = data->live.tlas_albedo_instances;
+    gpu.tlas_alpha_albedo_instances = data->live.tlas_alpha_albedo_instances;
   }
   if (mappings_changed) data->store_version += 1u;
   {
@@ -556,7 +564,8 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       device->update_descriptor_tables(1, &source_update);
       cmd_list->bind_pipeline(reshade::api::pipeline_stage::all_compute, albedo.blit_pipeline);
       cmd_list->bind_descriptor_tables(DS::all_compute, albedo.blit_layout, 0, 3, albedo.blit_tables);
-      cmd_list->push_constants(DS::all_compute, albedo.blit_layout, 3, 0, 1, &slice);
+      const uint32_t blit_constants[2] = {slice, job.alpha_weighted ? 1u : 0u};
+      cmd_list->push_constants(DS::all_compute, albedo.blit_layout, 3, 0, 2, blit_constants);
       cmd_list->dispatch(kAlbedoSliceSize / 8u, kAlbedoSliceSize / 8u, 1u);
     }
     if (source.handle != 0u) device->destroy_resource_view(source);

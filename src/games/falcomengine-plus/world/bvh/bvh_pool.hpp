@@ -491,6 +491,7 @@ struct PoolAlbedoGpuStats {
   uint64_t copies = 0u;               // source copies made for material-atlas draws
   uint64_t refused = 0u;              // material-atlas draws whose source was not copied
   uint32_t tlas_albedo_instances = 0u;
+  uint32_t tlas_alpha_albedo_instances = 0u;
 };
 
 // One live albedo-only source copy, for the dump only (published by SyncLiveAlbedo under the pool lock).
@@ -8147,7 +8148,7 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
       << ", \"uv_refresh_done\": " << stats.uv_refresh_done
       << ", \"uv_refresh_mismatch\": " << stats.uv_refresh_mismatch
       << ", \"uv_refresh_skipped\": " << stats.uv_refresh_skipped
-      << ", \"tlas_albedo_instances\": " << albedo_gpu.tlas_albedo_instances << "},\n";
+      << ", \"tlas_albedo_instances\": " << albedo_gpu.tlas_albedo_instances << ", \"tlas_alpha_albedo_instances\": " << albedo_gpu.tlas_alpha_albedo_instances << "},\n";
   out << "  \"alpha_keys_total\": " << alpha_keys.size() << ", \"alpha_keys\": [";
   for (size_t i = 0; i < alpha_keys.size() && i < kPoolDumpMaxAlphaKeys; ++i) {
     const PoolAlphaKeyDump& entry = alpha_keys[i];

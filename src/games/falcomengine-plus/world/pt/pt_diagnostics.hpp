@@ -129,7 +129,7 @@ inline std::string SerializePtReport() {
   }
   out << "atlas: sources " << atlas.sources << "; slices " << atlas.slices_used << "/" << kAlbedoAtlasSlices
       << "; materials " << atlas.materials_used << "/" << kAlbedoMaterials
-      << "; keys " << atlas.keys_mapped << "; tlas_instances " << atlas.tlas_albedo_instances
+      << "; keys " << atlas.keys_mapped << "; tlas_instances " << atlas.tlas_albedo_instances << " (alpha " << atlas.tlas_alpha_albedo_instances << ")"
       << "; copies " << atlas.copies << "; refused " << atlas.refused
       << "; cap_refused " << atlas.cap_refused_slices << "/" << atlas.cap_refused_materials
       << "; refused cap/frame/bytes/type " << refused_cap << "/" << refused_frame << "/" << refused_bytes << "/"
