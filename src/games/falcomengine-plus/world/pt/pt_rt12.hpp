@@ -123,6 +123,10 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     D3D12_ROOT_SIGNATURE_DESC root_desc = {};
     root_desc.NumParameters = 3u;
     root_desc.pParameters = params;
+    if (s.bindless_supported) {  // A55 M1: heap-indexed bindless albedo (sampled from M2)
+      root_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    }
     ComPtr<ID3DBlob> blob, error;
     hr = s.serialize(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error);
     if (FAILED(hr)) return fail("pt root serialize", hr);
@@ -246,10 +250,49 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     }
     D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {};
     heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    heap_desc.NumDescriptors = 2u * kRt12Slots * kRt12PtDescriptors;  // main blocks, then water blocks
+    heap_desc.NumDescriptors = kRt12PtHeapDescriptors;  // main blocks, then water blocks, then the bindless region (A55)
     heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     hr = s.device12->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&r.heap));
     if (FAILED(hr)) return fail("pt heap", hr);
+    {
+      // A55 M1: every bindless slot starts as a valid null Texture2D SRV.
+      D3D12_SHADER_RESOURCE_VIEW_DESC null_srv = {};
+      null_srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      null_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+      null_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+      null_srv.Texture2D.MipLevels = 1u;
+      D3D12_CPU_DESCRIPTOR_HANDLE handle = r.heap->GetCPUDescriptorHandleForHeapStart();
+      handle.ptr += static_cast<SIZE_T>(kBindlessAlbedoHeapBase) * s.descriptor_size;
+      for (uint32_t i = 0u; i < kBindlessAlbedoCapacity; ++i) {
+        s.device12->CreateShaderResourceView(nullptr, &null_srv, handle);
+        handle.ptr += s.descriptor_size;
+      }
+    }
+    if (s.bindless_supported) {
+      D3D12_DESCRIPTOR_HEAP_DESC sampler_heap_desc = {};
+      sampler_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+      sampler_heap_desc.NumDescriptors = kBindlessAlbedoSamplers;
+      sampler_heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+      hr = s.device12->CreateDescriptorHeap(&sampler_heap_desc, IID_PPV_ARGS(&r.sampler_heap));
+      if (FAILED(hr)) return fail("pt sampler heap", hr);
+      // Index u + 4 * v with the game's address codes (swizzle bits 1..2 and 3..4): wrap, mirror, clamp, mirror once.
+      constexpr D3D12_TEXTURE_ADDRESS_MODE kModes[4] = {D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+                                                        D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE};
+      const UINT sampler_size = s.device12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+      D3D12_CPU_DESCRIPTOR_HANDLE handle = r.sampler_heap->GetCPUDescriptorHandleForHeapStart();
+      for (uint32_t i = 0u; i < kBindlessAlbedoSamplers; ++i) {
+        D3D12_SAMPLER_DESC sampler = {};
+        sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = kModes[i % 4u];
+        sampler.AddressV = kModes[i / 4u];
+        sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.MaxAnisotropy = 1u;
+        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        sampler.MaxLOD = D3D12_FLOAT32_MAX;
+        s.device12->CreateSampler(&sampler, handle);
+        handle.ptr += sampler_size;
+      }
+    }
     if (FAILED(CreateRt12Buffer(s.device12.Get(), D3D12_HEAP_TYPE_UPLOAD, rtxdi::kNeighborBytes,
                                 D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, r.neighbors))) {
       return fail("pt neighbors", E_FAIL);
@@ -291,6 +334,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   {
     std::lock_guard lock(pt::g_pt_panel_mutex);
     if (pt::g_pt_panel.regir_counts_generation != s.generation) pt::g_pt_panel.regir_counts_available = false;
+    pt::g_pt_panel.bindless_supported = s.bindless_supported;
   }
   for (uint32_t i = 0u; i < kRt12Slots; ++i) {
     if (!r.regir_counts_pending[i] || r.regir_counts_fence[i] > completed) continue;
@@ -775,6 +819,65 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   ID3D12GraphicsCommandList4* list = r.list.Get();
   if (FAILED(pt_slot.allocator->Reset()) || FAILED(list->Reset(pt_slot.allocator.Get(), nullptr))) {
     return submit_fail(Rt12Reason::SubmitFailed, "pt reset");
+  }
+  if (s.bindless_supported) {
+    // A55 M1: bindless albedo slots. Retired slots get a null SRV now and are reused once every submission up to
+    // last_signal completed; new mirrors are opened (NT handle closed at once) into their slot with one COMMON ->
+    // NON_PIXEL_SHADER_RESOURCE barrier. Nothing samples the region before M2. The capture's D3D11 copies precede
+    // signal A, which this submission waits on.
+    const uint64_t bindless_completed = Rt12CompletedValue(s);
+    std::vector<D3D12_RESOURCE_BARRIER> bindless_barriers;
+    std::unique_lock lock(g_bindless_albedo.mutex);
+    const auto bindless_cpu = [&r, &s](uint32_t slot) {
+      D3D12_CPU_DESCRIPTOR_HANDLE handle = r.heap->GetCPUDescriptorHandleForHeapStart();
+      handle.ptr += static_cast<SIZE_T>(kBindlessAlbedoHeapBase + slot) * s.descriptor_size;
+      return handle;
+    };
+    for (const uint32_t slot : g_bindless_albedo.retired_slots) {
+      D3D12_SHADER_RESOURCE_VIEW_DESC null_srv = {};
+      null_srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      null_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+      null_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+      null_srv.Texture2D.MipLevels = 1u;
+      s.device12->CreateShaderResourceView(nullptr, &null_srv, bindless_cpu(slot));
+      RetireObject(s, s.last_signal, r.bindless_textures[slot]);
+      r.bindless_textures[slot].Reset();
+      r.bindless_transitioned.reset(slot);
+      g_bindless_albedo.slot_state[slot] = BindlessSlotState::QUARANTINED;
+      g_bindless_albedo.slot_fence[slot] = s.last_signal;
+    }
+    g_bindless_albedo.retired_slots.clear();
+    for (uint32_t slot = 0u; slot < kBindlessAlbedoCapacity; ++slot) {
+      if (g_bindless_albedo.slot_state[slot] == BindlessSlotState::QUARANTINED
+          && bindless_completed >= g_bindless_albedo.slot_fence[slot]) {
+        g_bindless_albedo.slot_state[slot] = BindlessSlotState::FREE;
+      }
+    }
+    for (auto& [texture, mirror] : g_bindless_albedo.mirror_of_texture) {
+      if (mirror.opened || mirror.shared_handle == nullptr) continue;
+      ComPtr<ID3D12Resource> texture12;
+      const HRESULT open_hr = s.device12->OpenSharedHandle(mirror.shared_handle, IID_PPV_ARGS(&texture12));
+      CloseHandle(mirror.shared_handle);
+      mirror.shared_handle = nullptr;
+      if (FAILED(open_hr)) {
+        g_bindless_albedo.stats.open_failures += 1u;
+        continue;
+      }
+      D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+      srv.Format = mirror.format;
+      srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+      srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+      srv.Texture2D.MipLevels = mirror.mips;
+      s.device12->CreateShaderResourceView(texture12.Get(), &srv, bindless_cpu(mirror.slot));
+      if (!r.bindless_transitioned.test(mirror.slot)) {
+        Transition(bindless_barriers, texture12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        r.bindless_transitioned.set(mirror.slot);
+      }
+      r.bindless_textures[mirror.slot] = texture12;
+      mirror.opened = true;
+    }
+    lock.unlock();
+    if (!bindless_barriers.empty()) list->ResourceBarrier(static_cast<UINT>(bindless_barriers.size()), bindless_barriers.data());
   }
   const bool pt_perf_gather = bvh::g_perf_gate.gather.load(std::memory_order_relaxed);
   const uint64_t pt_perf_epoch = bvh::g_perf_gate.gather_epoch.load(std::memory_order_relaxed);
@@ -1434,8 +1537,9 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   if (FAILED(r.constants[k]->Map(0u, nullptr, &constants_data))) return fail("pt constants map", E_FAIL);
   std::memcpy(constants_data, &restir_constants, sizeof(restir_constants));
   r.constants[k]->Unmap(0u, nullptr);
-  ID3D12DescriptorHeap* heaps[] = {r.heap.Get()};
-  list->SetDescriptorHeaps(1u, heaps);
+  // A55 M1: the sampler heap is bound beside the resource heap when the root signature indexes both.
+  ID3D12DescriptorHeap* heaps[] = {r.heap.Get(), r.sampler_heap.Get()};
+  list->SetDescriptorHeaps(r.sampler_heap ? 2u : 1u, heaps);
   list->SetComputeRootSignature(r.root.Get());
   list->SetComputeRoot32BitConstants(0u, kRt12PtConstants, params, 0u);
   list->SetComputeRootConstantBufferView(2u, r.constants[k]->GetGPUVirtualAddress());
@@ -2069,8 +2173,9 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
   Transition(barriers, r.water_counters[k].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
   // Dispatch: the final pass alone traces the design A water reflection (A50 W1).
-  ID3D12DescriptorHeap* heaps[] = {r.heap.Get()};
-  list->SetDescriptorHeaps(1u, heaps);
+  // A55 M1: the sampler heap is bound beside the resource heap when the root signature indexes both.
+  ID3D12DescriptorHeap* heaps[] = {r.heap.Get(), r.sampler_heap.Get()};
+  list->SetDescriptorHeaps(r.sampler_heap ? 2u : 1u, heaps);
   list->SetComputeRootSignature(r.root.Get());
   list->SetComputeRoot32BitConstants(0u, kRt12PtConstants, r.water_params, 0u);
   list->SetComputeRootConstantBufferView(2u, r.water_constants[k]->GetGPUVirtualAddress());

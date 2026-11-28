@@ -40,6 +40,7 @@
 #include "../../../../utils/gpu_fence.hpp"
 #include "../../../../utils/log.hpp"
 #include "../../../../utils/path.hpp"
+#include "../bvh/bindless_albedo.hpp"
 #include "../bvh/bvh_live.hpp"
 #include "../compute/compute_resources.hpp"
 #include "../denoise/denoise_resources.hpp"
@@ -291,6 +292,9 @@ struct Rt12DiTransferState {
 
 // Path tracing (world/pt): its own submission slots, list, root signature, PSOs, descriptors and outputs.
 inline constexpr uint32_t kRt12PtDescriptors = 60u;
+// A55 M1: the persistent bindless albedo SRV region follows the main and water blocks.
+static_assert(kBindlessAlbedoHeapBase == 2u * kRt12Slots * kRt12PtDescriptors, "bindless region starts after the PT blocks");
+inline constexpr uint32_t kRt12PtHeapDescriptors = kBindlessAlbedoHeapBase + kBindlessAlbedoCapacity;  // 2528
 
 // PT root-table ranges (register base, count, table offset, UAV); the root signature and the water descriptor copy use this.
 struct Rt12PtRange { uint32_t base, count, offset; bool uav; };
@@ -371,7 +375,11 @@ struct Rt12PtState {
   bool sparse_effective = false;
   bool sparse_reflections_effective = false;
   uint32_t sparse_effective_levels = 256u;
-  Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;  // shader visible, kRt12Slots * kRt12PtDescriptors
+  Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;  // shader visible: main blocks, water blocks, then the bindless region (kRt12PtHeapDescriptors)
+  // A55 M1: shader-visible sampler heap (kBindlessAlbedoSamplers, index u + 4 * v) and the opened mirror per bindless slot.
+  Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> sampler_heap;
+  std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kBindlessAlbedoCapacity> bindless_textures;
+  std::bitset<kBindlessAlbedoCapacity> bindless_transitioned;  // COMMON -> NON_PIXEL_SHADER_RESOURCE recorded once
   Rt12Shared output[kRt12Slots];                      // RGBA16F, depth size; the lighting draw reads srv11 at t47
   Rt12Shared reflection[kRt12Slots];                  // RGBA16F, depth size: traced reflection, a = hit distance; t48 in lighting and ssr2
   Rt12Shared sun_visibility[kRt12Slots];              // RGBA16F, depth size: world-traced sun visibility for game-lit pixels; t42 in lighting
@@ -456,6 +464,7 @@ struct Rt12State {
   Microsoft::WRL::ComPtr<ID3D12Device5> device12;
   bool wrapped = false;
   bool shader_model_6_6 = false;
+  bool bindless_supported = false;  // A55 M1: SM 6.6 and resource binding tier 3 (heap-indexed root flags)
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue12;
   std::unique_ptr<renodx::utils::gpu_fence::Fence> fence11;  // D3D11 signals, D3D12 waits
   std::unique_ptr<renodx::utils::gpu_fence::Fence> fence12;  // D3D12 signals, D3D11 waits and the CPU polls
@@ -1039,6 +1048,25 @@ inline bool WaitRt12Fence(Rt12State& s, uint64_t value, uint32_t ms) {
 inline void TeardownRt12(const char* why) {
   if (!g_rt12) return;
   {
+    // A55 M1: the session's bindless slots go with it. A live mirror gets a fresh NT handle for the next session's open
+    // (DXGI only, no D3D11 destruction under the lock); retired and quarantined slots are free again.
+    std::unique_lock lock(g_bindless_albedo.mutex);
+    for (auto& [texture, mirror] : g_bindless_albedo.mirror_of_texture) {
+      if (!mirror.opened) continue;
+      mirror.opened = false;
+      Microsoft::WRL::ComPtr<IDXGIResource1> dxgi_resource;
+      if (FAILED(mirror.texture11.As(&dxgi_resource))
+          || FAILED(dxgi_resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &mirror.shared_handle))) {
+        mirror.shared_handle = nullptr;
+        g_bindless_albedo.stats.handle_failures += 1u;
+      }
+    }
+    for (BindlessSlotState& state : g_bindless_albedo.slot_state) {
+      if (state == BindlessSlotState::RETIRED || state == BindlessSlotState::QUARANTINED) state = BindlessSlotState::FREE;
+    }
+    g_bindless_albedo.retired_slots.clear();
+  }
+  {
     std::unique_lock lock(rtxdi::g_di.mutex);
     rtxdi::g_di.snapshot.output_bound = false;
     rtxdi::g_di.snapshot.output_bound_frame = UINT32_MAX;
@@ -1224,6 +1252,11 @@ inline bool CreateRt12(reshade::api::device* device) {
   s.shader_model_6_6 = SUCCEEDED(s.device12->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shader_model_66,
                                                                   sizeof(shader_model_66)))
                        && shader_model_66.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
+  // A55 M1: ResourceDescriptorHeap / SamplerDescriptorHeap indexing needs SM 6.6 and resource binding tier 3.
+  D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
+  s.bindless_supported = s.shader_model_6_6
+                         && SUCCEEDED(s.device12->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)))
+                         && options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3;
 
   // 7. Direct queue.
   D3D12_COMMAND_QUEUE_DESC queue_desc = {};

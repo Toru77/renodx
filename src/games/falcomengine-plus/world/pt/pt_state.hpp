@@ -63,6 +63,7 @@ inline float g_pt_material_enabled = 1.f, g_pt_material_rate = 4.f, g_pt_materia
              g_pt_material_capacity_log2 = 22.f, g_pt_char_roughness = 0.5f, g_pt_char_f0 = 0.04f;
 inline float g_pt_material_atlas = 1.f;  // capture t0 and UVs of static meshes into the albedo atlas
 inline float g_pt_albedo_atlas_preset = 2.f;  // A43b: kAlbedoAtlasPresets index (0 = 128 x 512, 1 = 256 x 256, 2 = 256 x 512; A52 default 2)
+inline float g_pt_bindless_mip_cap = 1.f;  // A55 M1: kBindlessMipCaps index (0 = 256, 1 = 512, 2 = 1024, 3 = full); read-only
 inline float g_pt_learned_albedo = 1.f;  // A42c: learned albedo memory for characters and unsliced static surfaces
 inline float g_pt_atlas_calibration = 1.f;  // A48c: learned per-material calibration of static atlas hits
 inline constexpr uint32_t kPtMaterialValueStride = 16u;
@@ -131,6 +132,7 @@ inline const char* PtReasonName(PtReason r) {
 }
 struct PtPanel {
   PtReason reason = PtReason::Off;
+  bool bindless_supported = false;  // A55 M1: the PT root signature indexes the descriptor heaps (SM 6.6, tier 3)
   PtSparsePolicy sparse_policy = {256u, PtSparseDenseReason::Disabled};
   bool sparse_requested = false, sparse_adaptive = false;
   bool sparse_reflections_requested = false, sparse_reflections_effective = false;

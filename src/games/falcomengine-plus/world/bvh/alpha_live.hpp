@@ -12,6 +12,7 @@
 
 #include "../../../../utils/log.hpp"
 #include "alpha_atlas.hpp"
+#include "bindless_albedo.hpp"
 #include "bvh_pool.hpp"
 #include "bvh_resources.hpp"
 #include "../rt12/rt12_mirror.hpp"
@@ -429,6 +430,9 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
   for (const AlbedoSourceJob& job : sources) {
     const auto slice_it = albedo.slice_of_texture.find(job.texture);
     if (slice_it == albedo.slice_of_texture.end()) continue;
+    uint32_t bindless_slot = 0u;
+    uint32_t bindless_meta = 0u;
+    BindlessAlbedoSlotOf(job.texture, &bindless_slot, &bindless_meta);
     for (const AlbedoKeyJob& key : job.keys) {
       const auto mapped = albedo.material_of_key.find(key.key);
       if (mapped != albedo.material_of_key.end()) {
@@ -441,13 +445,15 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
         }
         const AlbedoMaterialGPU& existing = albedo.material_table.entries[mapped->second].gpu;
         if (existing.slice == mapped_slice && existing.scroll[0] == key.scroll[0] && existing.scroll[1] == key.scroll[1]
-            && existing.swizzle == key.swizzle && existing.planar == key.planar) continue;
+            && existing.swizzle == key.swizzle && existing.planar == key.planar && existing.bindless_slot == bindless_slot
+            && existing.bindless_meta == bindless_meta) continue;
         albedo.material_table.Release(mapped->second);
         albedo.material_of_key.erase(mapped);
         if (key_texture != albedo.texture_of_key.end()) albedo.texture_of_key.erase(key_texture);
         mappings_changed = true;
       }
-      const int32_t index = albedo.material_table.FindOrInsert(slice_it->second, key.scroll, key.swizzle, key.planar);
+      const int32_t index = albedo.material_table.FindOrInsert(slice_it->second, key.scroll, key.swizzle, key.planar,
+                                                               bindless_slot, bindless_meta);
       if (index < 0) {
         albedo.cap_refused_materials += 1u;
         continue;
@@ -495,7 +501,11 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
         ++it;
         continue;
       }
-      const int32_t index = albedo.material_table.FindOrInsert(slice_it->second, material.scroll, material.swizzle, material.planar);
+      uint32_t bindless_slot = 0u;
+      uint32_t bindless_meta = 0u;
+      BindlessAlbedoSlotOf(it->second, &bindless_slot, &bindless_meta);
+      const int32_t index = albedo.material_table.FindOrInsert(slice_it->second, material.scroll, material.swizzle, material.planar,
+                                                               bindless_slot, bindless_meta);
       if (index < 0) {
         albedo.cap_refused_materials += 1u;
         ++it;
@@ -529,6 +539,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     albedo.slice_of_texture.erase(slice_it);
     mappings_changed = true;
   }
+  std::unordered_set<uint64_t> mirrored_textures_alive;  // A55: textures whose bindless mirror is kept
   std::unordered_set<uint32_t> slices_in_use;
   for (const auto& entry : albedo.material_of_key) {
     slices_in_use.insert(albedo.material_table.entries[entry.second].gpu.slice);
@@ -587,6 +598,21 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     gpu.refused = g_pool.stats.albedo_source_refused;
     gpu.tlas_albedo_instances = data->live.tlas_albedo_instances;
     gpu.tlas_alpha_albedo_instances = data->live.tlas_alpha_albedo_instances;
+    for (const auto& [texture, source_id] : g_pool.alpha_source_by_texture) mirrored_textures_alive.insert(texture);
+  }
+  {
+    // A55: a bindless mirror lives while its texture has a slice or a source copy (dead slices were dropped above).
+    for (const auto& [texture, slice] : albedo.slice_of_texture) mirrored_textures_alive.insert(texture);
+    std::vector<Microsoft::WRL::ComPtr<ID3D11Texture2D>> released;
+    std::unique_lock lock(g_bindless_albedo.mutex);
+    for (auto it = g_bindless_albedo.mirror_of_texture.begin(); it != g_bindless_albedo.mirror_of_texture.end();) {
+      if (mirrored_textures_alive.count(it->first) != 0u) {
+        ++it;
+        continue;
+      }
+      RetireBindlessAlbedoMirrorLocked(&it->second, &released);
+      it = g_bindless_albedo.mirror_of_texture.erase(it);
+    }
   }
   if (mappings_changed) data->store_version += 1u;
   {

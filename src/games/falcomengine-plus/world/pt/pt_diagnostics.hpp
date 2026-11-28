@@ -171,6 +171,26 @@ inline std::string SerializePtReport() {
       << "; keys " << planar_keys << "; ready " << planar_ready << "; materials " << planar_materials
       << "; multi-layer keys " << multilayer_keys << "; multi-layer ready " << multilayer_ready
       << "; multi-layer materials " << multilayer_materials << "\n";
+  {
+    // A55 M1: bindless albedo mirrors (built beside the legacy atlas, not sampled yet).
+    std::shared_lock bindless_lock(g_bindless_albedo.mutex);
+    const BindlessAlbedoStats& bindless = g_bindless_albedo.stats;
+    uint32_t slots_used = 0u;
+    uint32_t slots_quarantined = 0u;
+    for (const BindlessSlotState state : g_bindless_albedo.slot_state) {
+      slots_used += (state != BindlessSlotState::FREE ? 1u : 0u);
+      slots_quarantined += (state == BindlessSlotState::RETIRED || state == BindlessSlotState::QUARANTINED ? 1u : 0u);
+    }
+    out << "bindless: supported " << (p.bindless_supported ? 1 : 0) << "; mirrors live "
+        << g_bindless_albedo.mirror_of_texture.size() << "; created " << bindless.created << "; retired " << bindless.retired
+        << "; slots " << slots_used << "/" << kBindlessAlbedoCapacity << " (quarantined " << slots_quarantined << ")"
+        << "; vram " << bindless.vram_bytes << " B; mip cap "
+        << kBindlessMipCaps[static_cast<size_t>(std::clamp(g_pt_bindless_mip_cap, 0.f, 3.f) + 0.5f)]
+        << "; copies " << bindless.copies << "; rejected format " << bindless.rejected_format << "; immutable "
+        << bindless.immutable_sources << "; create/handle/open failures " << bindless.create_failures << "/"
+        << bindless.handle_failures << "/" << bindless.open_failures << "; capacity refused " << bindless.capacity_refused
+        << "\n";
+  }
   out << "refl ao: rays " << p.gpu_refl_ao_rays << "; occluded " << p.gpu_refl_ao_occluded << "; open "
       << p.gpu_refl_ao_open << "\n";
   out << "refl sun: rays " << p.gpu_refl_sun_rays << "; visible " << p.gpu_refl_sun_visible << "\n";

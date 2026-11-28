@@ -90,6 +90,7 @@
 #include "../../../../utils/scene.hpp"
 #include "../capture/buffer_readback.hpp"
 #include "alpha_atlas.hpp"
+#include "bindless_albedo.hpp"
 #include "../capture/cb_tracking.hpp"
 #include "../capture/cb_value_tracker.hpp"
 #include "../contract/shader_registry.hpp"
@@ -4530,6 +4531,14 @@ inline uint64_t CapturePoolAlphaSource(reshade::api::device* device, reshade::ap
   reshade::api::resource proxy = {0u};
   const bool made = device->create_resource(proxy_desc, nullptr, reshade::api::resource_usage::copy_dest, &proxy);
   if (made) cmd_list->copy_texture_region(texture, source_mip, nullptr, proxy, 0u, nullptr);
+  if (made && albedo) {
+    // A55 M1: the bindless mirror of the same texture, made beside the legacy atlas copy (not sampled yet).
+    const uint32_t mip_cap = kBindlessMipCaps[static_cast<size_t>(std::clamp(pt::g_pt_bindless_mip_cap, 0.f, 3.f) + 0.5f)];
+    CreateBindlessAlbedoMirror(reinterpret_cast<ID3D11Device*>(device->get_native()),             // NOLINT(performance-no-int-to-ptr)
+                               reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()),     // NOLINT(performance-no-int-to-ptr)
+                               reinterpret_cast<ID3D11Resource*>(texture.handle), texture.handle,  // NOLINT(performance-no-int-to-ptr)
+                               static_cast<DXGI_FORMAT>(format), mip_cap);
+  }
   bool kept = false;
   {
     std::lock_guard<std::mutex> lock(g_pool.mutex);
@@ -5367,6 +5376,7 @@ inline bool OnCopyResourcePool(reshade::api::command_list*, reshade::api::resour
 inline void OnDestroyResourcePool(reshade::api::device* device, reshade::api::resource resource) {
   (void)device;
   const PoolStageScope stage("buffer release");
+  RetireBindlessAlbedoMirror(resource.handle);  // A55: a reused handle must not find the old mirror (outside g_pool.mutex)
   std::vector<uint64_t> gc_keys;
   {
     std::lock_guard<std::mutex> lock(g_pool.mutex);
@@ -7061,6 +7071,7 @@ inline void DrainPoolScan(reshade::api::device* device, reshade::api::command_qu
 
 inline void ResetWorldPool() {
   if (g_gpu_capture.active.load(std::memory_order_relaxed)) ResetGpuCaptureEntries("pool reset");
+  RetireAllBindlessAlbedoMirrors();  // A55: map change; outside g_pool.mutex (lock rule)
   std::lock_guard<std::mutex> lock(g_pool.mutex);
   g_pool.wind_keys.clear();
   g_pool.wind_sway.clear();
@@ -8231,6 +8242,28 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
     }
     out << "],\n";
   }
+  BindlessAlbedoStats bindless = {};
+  uint32_t bindless_live = 0u;
+  uint32_t bindless_slots_used = 0u;
+  uint32_t bindless_quarantined = 0u;
+  {
+    std::shared_lock bindless_lock(g_bindless_albedo.mutex);
+    bindless = g_bindless_albedo.stats;
+    bindless_live = static_cast<uint32_t>(g_bindless_albedo.mirror_of_texture.size());
+    for (const BindlessSlotState state : g_bindless_albedo.slot_state) {
+      bindless_slots_used += (state != BindlessSlotState::FREE ? 1u : 0u);
+      bindless_quarantined += (state == BindlessSlotState::RETIRED || state == BindlessSlotState::QUARANTINED ? 1u : 0u);
+    }
+  }
+  out << "  \"bindless_albedo\": {\"mirrors_live\": " << bindless_live << ", \"mirrors_created\": " << bindless.created
+      << ", \"mirrors_retired\": " << bindless.retired << ", \"slots_used\": " << bindless_slots_used
+      << ", \"slots_quarantined\": " << bindless_quarantined << ", \"slots_total\": " << kBindlessAlbedoCapacity
+      << ", \"vram_bytes\": " << bindless.vram_bytes
+      << ", \"mip_cap\": " << kBindlessMipCaps[static_cast<size_t>(std::clamp(pt::g_pt_bindless_mip_cap, 0.f, 3.f) + 0.5f)]
+      << ", \"copies\": " << bindless.copies << ", \"rejected_format\": " << bindless.rejected_format
+      << ", \"immutable_sources\": " << bindless.immutable_sources << ", \"create_failures\": " << bindless.create_failures
+      << ", \"handle_failures\": " << bindless.handle_failures << ", \"open_failures\": " << bindless.open_failures
+      << ", \"capacity_refused\": " << bindless.capacity_refused << "},\n";
   out << "  \"alpha_gpu\": {\"slices_used\": " << alpha_gpu.slices_used << ", \"slices_total\": " << kAlphaAtlasSlices
       << ", \"blits\": " << alpha_gpu.blits << ", \"blits_frame\": " << alpha_gpu.blits_frame
       << ", \"proxies\": " << alpha_gpu.proxies << ", \"proxy_bytes\": " << alpha_gpu.proxy_bytes

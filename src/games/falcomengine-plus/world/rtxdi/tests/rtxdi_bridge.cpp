@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "../rtxdi_input_d3d11.hpp"
+#include "../../bvh/bindless_albedo.hpp"
 #include "../../pt/pt_regir_contract.hpp"
 #include "world_regir_selection_contract.h"
 #include "world_regir_register.h"
@@ -1282,6 +1283,100 @@ int main() {
         return 1;
       }
       std::printf("PASS ReGIR production registration %s case %u\n", overflow_case ? "256-cell overflow" : (boundary_case ? "boundary and same-cell dedup" : "reconstruction and rejection"), fixture_case);
+      }
+    }
+    if (scene_rows == 80u) {
+      // A55 M1: the PT root signature flags and heap layout (pt_rt12.hpp): heap-indexed flags on a SM 6.6 / tier 3
+      // device, 480 + 2048 CBV/SRV/UAV descriptors with null Texture2D SRVs in the bindless region, 16 samplers, and both
+      // heaps bound before the root signature.
+      using falcom_world::kBindlessAlbedoCapacity;
+      using falcom_world::kBindlessAlbedoHeapBase;
+      using falcom_world::kBindlessAlbedoSamplers;
+      static_assert(kBindlessAlbedoHeapBase == 480u && kBindlessAlbedoCapacity == 2048u && kBindlessAlbedoSamplers == 16u);
+      D3D12_FEATURE_DATA_SHADER_MODEL model_66 = {D3D_SHADER_MODEL_6_6};
+      D3D12_FEATURE_DATA_D3D12_OPTIONS binding = {};
+      const bool bindless = SUCCEEDED(d12->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model_66, sizeof(model_66)))
+                            && model_66.HighestShaderModel >= D3D_SHADER_MODEL_6_6
+                            && SUCCEEDED(d12->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &binding, sizeof(binding)))
+                            && binding.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3;
+      if (!bindless) {
+        std::printf("SKIP bindless root signature: SM 6.6 or binding tier 3 unavailable\n");
+      } else {
+        D3D12_DESCRIPTOR_RANGE bindless_range = {};
+        bindless_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        bindless_range.NumDescriptors = 1;
+        D3D12_ROOT_PARAMETER bindless_params[2] = {};
+        bindless_params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        bindless_params[0].Constants.Num32BitValues = 4;
+        bindless_params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        bindless_params[1].DescriptorTable.NumDescriptorRanges = 1;
+        bindless_params[1].DescriptorTable.pDescriptorRanges = &bindless_range;
+        D3D12_ROOT_SIGNATURE_DESC bindless_root_desc = {};
+        bindless_root_desc.NumParameters = 2;
+        bindless_root_desc.pParameters = bindless_params;
+        bindless_root_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                                   | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        ComPtr<ID3DBlob> bindless_blob;
+        ComPtr<ID3DBlob> bindless_errors;
+        ComPtr<ID3D12RootSignature> bindless_root;
+        if (!check(D3D12SerializeRootSignature(&bindless_root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &bindless_blob, &bindless_errors),
+                   "serialize bindless root")
+            || !check(d12->CreateRootSignature(0, bindless_blob->GetBufferPointer(), bindless_blob->GetBufferSize(),
+                                               IID_PPV_ARGS(&bindless_root)),
+                      "create bindless root")) return 1;
+        D3D12_DESCRIPTOR_HEAP_DESC resource_heap_desc = {};
+        resource_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        resource_heap_desc.NumDescriptors = kBindlessAlbedoHeapBase + kBindlessAlbedoCapacity;
+        resource_heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        D3D12_DESCRIPTOR_HEAP_DESC sampler_heap_desc = {};
+        sampler_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+        sampler_heap_desc.NumDescriptors = kBindlessAlbedoSamplers;
+        sampler_heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        ComPtr<ID3D12DescriptorHeap> resource_heap;
+        ComPtr<ID3D12DescriptorHeap> sampler_heap;
+        if (!check(d12->CreateDescriptorHeap(&resource_heap_desc, IID_PPV_ARGS(&resource_heap)), "create bindless heap")
+            || !check(d12->CreateDescriptorHeap(&sampler_heap_desc, IID_PPV_ARGS(&sampler_heap)), "create sampler heap")) return 1;
+        D3D12_SHADER_RESOURCE_VIEW_DESC null_srv = {};
+        null_srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        null_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        null_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        null_srv.Texture2D.MipLevels = 1;
+        const UINT resource_size = d12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_CPU_DESCRIPTOR_HANDLE resource_cpu = resource_heap->GetCPUDescriptorHandleForHeapStart();
+        resource_cpu.ptr += static_cast<SIZE_T>(kBindlessAlbedoHeapBase) * resource_size;
+        for (UINT i = 0; i < kBindlessAlbedoCapacity; ++i) {
+          d12->CreateShaderResourceView(nullptr, &null_srv, resource_cpu);
+          resource_cpu.ptr += resource_size;
+        }
+        constexpr D3D12_TEXTURE_ADDRESS_MODE modes[4] = {D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+                                                         D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE};
+        const UINT sampler_size = d12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        D3D12_CPU_DESCRIPTOR_HANDLE sampler_cpu = sampler_heap->GetCPUDescriptorHandleForHeapStart();
+        for (UINT i = 0; i < kBindlessAlbedoSamplers; ++i) {
+          D3D12_SAMPLER_DESC sampler = {};
+          sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+          sampler.AddressU = modes[i % 4u];
+          sampler.AddressV = modes[i / 4u];
+          sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+          sampler.MaxAnisotropy = 1;
+          sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+          sampler.MaxLOD = D3D12_FLOAT32_MAX;
+          d12->CreateSampler(&sampler, sampler_cpu);
+          sampler_cpu.ptr += sampler_size;
+        }
+        ComPtr<ID3D12CommandAllocator> bindless_allocator;
+        ComPtr<ID3D12GraphicsCommandList> bindless_list;
+        if (!check(d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&bindless_allocator)), "create bindless allocator")
+            || !check(d12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, bindless_allocator.Get(), nullptr,
+                                             IID_PPV_ARGS(&bindless_list)),
+                      "create bindless list")) return 1;
+        ID3D12DescriptorHeap* bindless_heaps[] = {resource_heap.Get(), sampler_heap.Get()};
+        bindless_list->SetDescriptorHeaps(2, bindless_heaps);
+        bindless_list->SetComputeRootSignature(bindless_root.Get());
+        bindless_list->SetComputeRootDescriptorTable(1, resource_heap->GetGPUDescriptorHandleForHeapStart());
+        if (!check(bindless_list->Close(), "close bindless list")) return 1;
+        std::printf("PASS bindless root signature flags, %u + %u descriptor heap, %u samplers\n", kBindlessAlbedoHeapBase,
+                    kBindlessAlbedoCapacity, kBindlessAlbedoSamplers);
       }
     }
     const UINT64 message_count = info_queue->GetNumStoredMessagesAllowedByRetrievalFilter();

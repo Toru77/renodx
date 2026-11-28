@@ -73,9 +73,10 @@ struct AlbedoMaterialGPU {
     uint slice;
     float2 scroll;
     uint swizzle;
-    uint uv_slot;
+    uint bindless_slot;  // A55: heap index of the bindless mirror (0 = none); not sampled yet
     float planar;
-    uint pad[2];
+    uint bindless_meta;  // A55: mip count bits 0..3, top width - 1 bits 4..17, top height - 1 bits 18..31
+    uint pad;
 };
 Texture2DArray<float4> g_albedo_atlas : register(t58);
 StructuredBuffer<AlbedoMaterialGPU> g_albedo_materials : register(t59);

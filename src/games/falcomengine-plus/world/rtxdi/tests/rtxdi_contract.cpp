@@ -906,6 +906,35 @@ int main() {
     if (validate_alpha_uv(1u, false, invalid_uv_slot, UINT32_MAX, 0u, 0u, 0u, &alpha_uv_base)
         != AlphaUvRangeStatus::Invalid) return EXIT_FAILURE;
   }
+  {
+    // A55 M1: AlbedoMaterialGPU stays 32 bytes with the bindless fields in the former uv_slot / pad words
+    // (world_pt_common.hlsli mirrors this order), and the material table keys on slice and bindless slot together.
+    using falcom_world::AlbedoMaterialGPU;
+    static_assert(sizeof(AlbedoMaterialGPU) == 32u);
+    static_assert(offsetof(AlbedoMaterialGPU, slice) == 0u);
+    static_assert(offsetof(AlbedoMaterialGPU, scroll) == 4u);
+    static_assert(offsetof(AlbedoMaterialGPU, swizzle) == 12u);
+    static_assert(offsetof(AlbedoMaterialGPU, bindless_slot) == 16u);
+    static_assert(offsetof(AlbedoMaterialGPU, planar) == 20u);
+    static_assert(offsetof(AlbedoMaterialGPU, bindless_meta) == 24u);
+    static_assert(offsetof(AlbedoMaterialGPU, pad) == 28u);
+    const auto table = std::make_unique<falcom_world::AlbedoMaterialTable>();
+    const float scroll[2] = {0.25f, 0.5f};
+    const int32_t legacy_only = table->FindOrInsert(3u, scroll, 1u, 0.f, 0u, 0u);
+    const int32_t bindless = table->FindOrInsert(3u, scroll, 1u, 0.f, 480u, 0x00FFC03Au);
+    const int32_t bindless_again = table->FindOrInsert(3u, scroll, 1u, 0.f, 480u, 0x00FFC03Au);
+    const int32_t other_slot = table->FindOrInsert(3u, scroll, 1u, 0.f, 481u, 0x00FFC03Au);
+    if (legacy_only < 0 || bindless < 0 || other_slot < 0 || legacy_only == bindless || bindless_again != bindless
+        || other_slot == bindless || table->used != 3u || table->entries[bindless].refs != 2u
+        || table->entries[bindless].gpu.slice != 3u || table->entries[bindless].gpu.bindless_slot != 480u
+        || table->entries[bindless].gpu.bindless_meta != 0x00FFC03Au || table->entries[legacy_only].gpu.bindless_slot != 0u) {
+      return EXIT_FAILURE;
+    }
+    table->Release(static_cast<uint32_t>(bindless));
+    table->Release(static_cast<uint32_t>(bindless));
+    if (table->used != 2u || !table->released.test(static_cast<uint32_t>(bindless))
+        || table->entries[bindless].gpu.bindless_slot != 0u) return EXIT_FAILURE;
+  }
   if (validate_alpha_uv(1u, false, 1.f, 1u, 0u, 0u, 0u, &alpha_uv_base) != AlphaUvRangeStatus::Valid
       || alpha_uv_base != 0u
       || validate_alpha_uv(1u, false, 4.f, 4u, 0u, 0u, 0u, &alpha_uv_base) != AlphaUvRangeStatus::Valid

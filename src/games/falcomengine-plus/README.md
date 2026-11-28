@@ -32,6 +32,12 @@ The addon observes game draws and lighting inputs, classifies geometry from shad
 
 **Code:** [`world/capture`](world/capture/), [`world/contract`](world/contract/), [`world/bvh`](world/bvh/), [`world/rt12`](world/rt12/), [`world/docs/ROADMAP.md`](world/docs/ROADMAP.md).
 
+#### Bindless albedo mirrors
+
+Bindless albedo mirrors keep fence-safe, shareable D3D11 copies of material-atlas source mip chains so the D3D12 path tracer can index them through its bindless SRV heap; this milestone builds and reports them without changing sampled pixels. The mirrors use a whitelisted BCn/unorm format set and a read-only top-mip cap, and retired slots are null-scrubbed and quarantined until their fence completes.
+
+**Code:** [`world/bvh/bindless_albedo.hpp`](world/bvh/bindless_albedo.hpp), [`world/bvh/bvh_pool.hpp`](world/bvh/bvh_pool.hpp), [`world/rt12/rt12_backend.hpp`](world/rt12/rt12_backend.hpp), [`world/pt/pt_rt12.hpp`](world/pt/pt_rt12.hpp), [`world/world_settings.hpp`](world/world_settings.hpp).
+
 #### IS-FAST spatio-temporal noise
 
 IS-FAST supplies precomputed blue-noise samples to opted-in effects so spatial samples vary across pixels and frames. Its texture payload is embedded in the addon rather than loaded from a game directory.

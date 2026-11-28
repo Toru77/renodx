@@ -31,6 +31,7 @@
 #include "../debug/crash_log.hpp"
 #include "../rt12/rt12_mirror.hpp"
 #include "alpha_atlas.hpp"
+#include "bindless_albedo.hpp"
 #include "bvh_build.hpp"
 #include "bvh_pool.hpp"
 #include "camera_fade.hpp"
@@ -613,6 +614,7 @@ inline void DestroyAlbedoGpu(reshade::api::device* device, BvhDeviceData* data) 
   albedo.blits_frame = 0u;
   albedo.slice_size = 0u;
   albedo.slice_count = 0u;
+  RetireAllBindlessAlbedoMirrors();  // A55: the mirrors follow the slices (recaptured with fresh copies)
 }
 
 // P2b GPU objects. The pool stops copying into the arena first (under its lock), then the objects go.

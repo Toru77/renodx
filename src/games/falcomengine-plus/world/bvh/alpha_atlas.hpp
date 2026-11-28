@@ -83,9 +83,10 @@ struct AlbedoMaterialGPU {
   uint32_t slice = 0u;
   float scroll[2] = {};
   uint32_t swizzle = 0u;
-  uint32_t uv_slot = 0u;  // unused by the shader: UVs come from the mesh's bbox_min.w
+  uint32_t bindless_slot = 0u;  // A55: heap index of the texture's bindless mirror (0 = none); UVs come from bbox_min.w
   float planar = 0.f;     // A43d: planarMap0Density_g of a world-XZ mapped material (0 = mesh or captured UVs)
-  uint32_t pad[2] = {};
+  uint32_t bindless_meta = 0u;  // A55: PackBindlessAlbedoMeta (mip count, top width and height), 0 = none
+  uint32_t pad = 0u;
 };
 static_assert(sizeof(AlbedoMaterialGPU) == 32u, "AlbedoMaterialGPU is 32 bytes");
 
@@ -122,11 +123,14 @@ struct AlbedoMaterialTable {
   std::bitset<kAlbedoMaterials> released;  // A50 M1: indices freed since the last mirror drain (their calibration is cleared)
 
   // Adds a reference to a matching entry, or claims a free index for a new one; -1 when the table is full.
-  int32_t FindOrInsert(uint32_t slice, const float scroll[2], uint32_t swizzle, float planar) {
+  // A55: keyed by the atlas slice and the bindless mirror slot together (dual keying), so either path can address it.
+  int32_t FindOrInsert(uint32_t slice, const float scroll[2], uint32_t swizzle, float planar, uint32_t bindless_slot,
+                       uint32_t bindless_meta) {
     for (uint32_t i = 0u; i < kAlbedoMaterials; ++i) {
       const Entry& entry = entries[i];
       if (entry.refs != 0u && entry.gpu.slice == slice && entry.gpu.scroll[0] == scroll[0]
-          && entry.gpu.scroll[1] == scroll[1] && entry.gpu.swizzle == swizzle && entry.gpu.planar == planar) {
+          && entry.gpu.scroll[1] == scroll[1] && entry.gpu.swizzle == swizzle && entry.gpu.planar == planar
+          && entry.gpu.bindless_slot == bindless_slot && entry.gpu.bindless_meta == bindless_meta) {
         entries[i].refs += 1u;
         return static_cast<int32_t>(i);
       }
@@ -134,7 +138,8 @@ struct AlbedoMaterialTable {
     for (uint32_t i = 0u; i < kAlbedoMaterials; ++i) {
       Entry& entry = entries[i];
       if (entry.refs != 0u) continue;
-      entry.gpu = {.slice = slice, .scroll = {scroll[0], scroll[1]}, .swizzle = swizzle, .planar = planar};
+      entry.gpu = {.slice = slice, .scroll = {scroll[0], scroll[1]}, .swizzle = swizzle, .bindless_slot = bindless_slot,
+                   .planar = planar, .bindless_meta = bindless_meta};
       entry.refs = 1u;
       used += 1u;
       return static_cast<int32_t>(i);

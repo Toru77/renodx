@@ -2178,6 +2178,21 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .is_visible = visible,
   });
   settings->push_back(new Setting{
+      .key = "PtBindlessMipCap",
+      .binding = &pt::g_pt_bindless_mip_cap,
+      .value_type = SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Bindless Mip Cap",
+      .section = "Path Tracing",
+      .tooltip = "Largest top mip of the bindless albedo mirrors (A55, diagnostic, read-only). The mirrors are made beside the material atlas and not sampled yet.",
+      .labels = {"256", "512", "1024", "Full"},
+      .min = 0.f,
+      .max = 3.f,
+      .format = "%d",
+      .is_enabled = []() { return false; },
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
       .key = "PtLearnedAlbedo",
       .binding = &pt::g_pt_learned_albedo,
       .value_type = SettingValueType::BOOLEAN,
