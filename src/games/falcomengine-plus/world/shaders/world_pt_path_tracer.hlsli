@@ -77,20 +77,6 @@ float3 SampleEmissiveLightFromSurface(const RTXDI_PathTracerContext<PTContextTyp
   return 0.0;
 }
 
-bool PtWaterHit(uint2 pixel, float3 hit_position, float3 n, float3 v) {
-#if defined(PT_WATER_SURFACE)
-  const float4 clip = mul(g_pt_view_proj, float4(hit_position, 1.0));
-  if (clip.w > 1e-6) {
-    const float2 huv = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
-    if (all(huv >= 0.0) && all(huv < 1.0)
-        && (g_pt_normal.Load(int3(min(uint2(huv * float2(g_size)), g_size - 1u), 0)).w & 2u) != 0u) {
-      return true;
-    }
-  }
-#endif
-  return false;
-}
-
 template<typename PTContextType>
 bool ShouldSampleNeeLights(const RTXDI_PathTracerContext<PTContextType> ctx) {
   return IsNeeSamplingEnabled() && ctx.ShouldSampleNee()
@@ -99,23 +85,13 @@ bool ShouldSampleNeeLights(const RTXDI_PathTracerContext<PTContextType> ctx) {
 
 template<typename PTContextType>
 void HandleHit(inout RTXDI_PathTracerContext<PTContextType> ctx, inout RTXDI_PathTracerRandomContext ptRandContext,
-               const RAB_Surface prevSurface, inout RAB_PathTracerUserData ud, uint2 pixel) {
+               const RAB_Surface prevSurface, inout RAB_PathTracerUserData ud) {
   const RAB_RayPayload payload = ctx.GetTraceResult();
   const RayDesc ray = ctx.GetContinuationRay();
   const RAB_Surface surface = PtHitSurface(payload, ray.Direction);
   ctx.RecordPathIntersection(surface);
 
   if (ctx.IsPathTerminated()) return;
-
-#if defined(PT_WATER_SURFACE)
-  if (ctx.GetBounceDepth() == 2u && PtWaterHit(pixel, payload.position, surface.normal, surface.viewDir)) {
-    ctx.RecordEnvironmentMapLightSample(PtGiClampLe(PtSky(reflect(-surface.viewDir, surface.normal)),
-                                                     ctx.GetPathThroughput()), prevSurface,
-                                        ptRandContext.initialRandomSamplerState);
-    ctx.SetPathTermination(true);
-    return;
-  }
-#endif
 
   const RTXDI_BrdfRaySample brs = ctx.GetBrdfRaySample();
   float3 cached = 0.0;
@@ -124,9 +100,6 @@ void HandleHit(inout RTXDI_PathTracerContext<PTContextType> ctx, inout RTXDI_Pat
                          sqrt(max(prevSurface.material.roughness, 0.0)), brs.properties.IsSpecular(),
                          surface.material.diffuseAlbedo, cached);
 #if defined(RTXDI_RESTIR_PT_INITIAL_SAMPLING)
-#if defined(PT_WATER_SURFACE)
-  const bool sharc_debug_hit = false;  // water never writes the PT debug views or their counters
-#else
   // A21: the first path tree that reaches a hit writes the view; status 0 (SHARC) or 3 (Material) means still unset.
   const bool sharc_debug_hit = ctx.GetBounceDepth() == 2u && g_restir.debug_view == PT_DEBUG_VIEW_SHARC
                                && ud.debug_status == 0u;
@@ -161,7 +134,6 @@ void HandleHit(inout RTXDI_PathTracerContext<PTContextType> ctx, inout RTXDI_Pat
     ud.debug_value = float4(hit.material.diffuseAlbedo, hit.material.roughness);
     ud.debug_word = uint4(hit.material_index, hit.material_source >> 3, 0u, 0u);
   }
-#endif
   if (terminal) {
     PtCount(25u);
     const float3 le = PtGiClampLe(cached, ctx.GetPathThroughput());
@@ -237,7 +209,7 @@ bool PtDetermineOutgoingRay(inout RTXDI_PathTracerContext<PTContextType> ctx,
   return ctx.AnalyzePathReconnectibilityBeforeTrace();
 }
 
-#if defined(RTXDI_RESTIR_PT_INITIAL_SAMPLING) && !defined(PT_WATER_SURFACE)
+#if defined(RTXDI_RESTIR_PT_INITIAL_SAMPLING)
 template<typename PTContextType>
 void PtPrimaryNee(inout RTXDI_PathTracerContext<PTContextType> ctx, inout RTXDI_PathTracerRandomContext rng,
                   inout RAB_PathTracerUserData ud) {
@@ -297,7 +269,7 @@ void PtPrimaryNee(inout RTXDI_PathTracerContext<PTContextType> ctx, inout RTXDI_
 template<typename PTContextType>
 void RAB_PathTrace(inout RTXDI_PathTracerContext<PTContextType> ctx, inout RTXDI_PathTracerRandomContext rng,
                    inout RAB_PathTracerUserData ud) {
-#if defined(RTXDI_RESTIR_PT_INITIAL_SAMPLING) && !defined(PT_WATER_SURFACE)
+#if defined(RTXDI_RESTIR_PT_INITIAL_SAMPLING)
   PtPrimaryNee(ctx, rng, ud);
 #endif
   while (ctx.GetBounceDepth() <= ctx.GetMaxPathBounce()) {
@@ -305,14 +277,14 @@ void RAB_PathTrace(inout RTXDI_PathTracerContext<PTContextType> ctx, inout RTXDI
     if (!PtDetermineOutgoingRay(ctx, rng)) break;
     const RAB_Surface prev = ctx.GetIntersectionSurface();
     ctx.SetTraceResult(PtTraceNextBounce(ctx.GetContinuationRay()));
-#if defined(RTXDI_RESTIR_PT_INITIAL_SAMPLING) && !defined(PT_WATER_SURFACE)
+#if defined(RTXDI_RESTIR_PT_INITIAL_SAMPLING)
     if (ctx.GetBounceDepth() == 2u) {
       PtCount(33u);
       if (RAB_IsValidHit(ctx.GetTraceResult())) PtCount(34u);
     }
 #endif
     if (RAB_IsValidHit(ctx.GetTraceResult())) {
-      HandleHit(ctx, rng, prev, ud, ud.pixel);
+      HandleHit(ctx, rng, prev, ud);
       if (ctx.IsPathTerminated()) break;
     } else {
       ctx.RecordPathRadianceMiss(rng.initialRandomSamplerState);

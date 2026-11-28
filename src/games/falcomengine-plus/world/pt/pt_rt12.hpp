@@ -128,7 +128,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     if (FAILED(hr)) return fail("pt root serialize", hr);
     hr = s.device12->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&r.root));
     if (FAILED(hr)) return fail("pt root", hr);
-#if defined(__world_pt_initial_EMBED_FILE) && defined(__world_pt_final_EMBED_FILE) && defined(__world_pt_temporal_EMBED_FILE) && defined(__world_pt_spatial_EMBED_FILE) && defined(__world_pt_duplication_EMBED_FILE) && defined(__world_pt_smoothed_duplication_EMBED_FILE) && defined(__world_pt_neighbor_selection_EMBED_FILE) && defined(__world_pt_water_initial_EMBED_FILE) && defined(__world_pt_water_temporal_EMBED_FILE) && defined(__world_pt_water_spatial_EMBED_FILE) && defined(__world_pt_water_neighbor_selection_EMBED_FILE) && defined(__world_pt_water_duplication_EMBED_FILE) && defined(__world_pt_water_smoothed_duplication_EMBED_FILE) && defined(__world_pt_water_final_EMBED_FILE) && defined(__world_pt_sharc_update_EMBED_FILE) && defined(__world_pt_sharc_resolve_EMBED_FILE) && defined(__world_pt_material_write_EMBED_FILE)
+#if defined(__world_pt_initial_EMBED_FILE) && defined(__world_pt_final_EMBED_FILE) && defined(__world_pt_temporal_EMBED_FILE) && defined(__world_pt_spatial_EMBED_FILE) && defined(__world_pt_duplication_EMBED_FILE) && defined(__world_pt_smoothed_duplication_EMBED_FILE) && defined(__world_pt_neighbor_selection_EMBED_FILE) && defined(__world_pt_water_final_EMBED_FILE) && defined(__world_pt_sharc_update_EMBED_FILE) && defined(__world_pt_sharc_resolve_EMBED_FILE) && defined(__world_pt_material_write_EMBED_FILE)
     D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc = {};
     pso_desc.pRootSignature = r.root.Get();
     pso_desc.CS = {__world_pt_initial.data(), __world_pt_initial.size()};
@@ -152,24 +152,6 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     pso_desc.CS = {__world_pt_final.data(), __world_pt_final.size()};
     hr = s.device12->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&r.final_pso));
     if (FAILED(hr)) return fail("pt final pso", hr);
-    pso_desc.CS = {__world_pt_water_initial.data(), __world_pt_water_initial.size()};
-    hr = s.device12->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&r.water_initial_pso));
-    if (FAILED(hr)) return fail("pt water initial pso", hr);
-    pso_desc.CS = {__world_pt_water_temporal.data(), __world_pt_water_temporal.size()};
-    hr = s.device12->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&r.water_temporal_pso));
-    if (FAILED(hr)) return fail("pt water temporal pso", hr);
-    pso_desc.CS = {__world_pt_water_spatial.data(), __world_pt_water_spatial.size()};
-    hr = s.device12->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&r.water_spatial_pso));
-    if (FAILED(hr)) return fail("pt water spatial pso", hr);
-    pso_desc.CS = {__world_pt_water_neighbor_selection.data(), __world_pt_water_neighbor_selection.size()};
-    hr = s.device12->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&r.water_neighbor_selection_pso));
-    if (FAILED(hr)) return fail("pt water neighbor selection pso", hr);
-    pso_desc.CS = {__world_pt_water_duplication.data(), __world_pt_water_duplication.size()};
-    hr = s.device12->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&r.water_duplication_pso));
-    if (FAILED(hr)) return fail("pt water duplication pso", hr);
-    pso_desc.CS = {__world_pt_water_smoothed_duplication.data(), __world_pt_water_smoothed_duplication.size()};
-    hr = s.device12->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&r.water_smoothed_duplication_pso));
-    if (FAILED(hr)) return fail("pt water smoothed duplication pso", hr);
     pso_desc.CS = {__world_pt_water_final.data(), __world_pt_water_final.size()};
     hr = s.device12->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&r.water_final_pso));
     if (FAILED(hr)) return fail("pt water final pso", hr);
@@ -309,11 +291,6 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   {
     std::lock_guard lock(pt::g_pt_panel_mutex);
     if (pt::g_pt_panel.regir_counts_generation != s.generation) pt::g_pt_panel.regir_counts_available = false;
-    if (pt::g_pt_panel.regir_water_counts_owner_generation != pt::g_pt_panel.regir_owner_generation) {
-      pt::g_pt_panel.regir_water_counts_available = false;
-      pt::g_pt_panel.regir_water_counts_frame = 0u;
-      pt::g_pt_panel.regir_water_counts_owner_generation = 0u;
-    }
   }
   for (uint32_t i = 0u; i < kRt12Slots; ++i) {
     if (!r.regir_counts_pending[i] || r.regir_counts_fence[i] > completed) continue;
@@ -533,83 +510,19 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   const bool refl_on = pt::g_pt_reflection_enabled > 0.5f && input.color.texture12 && input.mrt1.texture12 && input.mrt2.texture12;
   const bool water_on = pt::g_pt_reflection_water_surface > 0.5f && refl_on;
   const bool refl_target = refl_on || pt::g_restir_direct > 0.5f;
-  if ((!water_on || !r.water_restir || r.water_restir_width != w || r.water_restir_height != h)
-      && r.water_reservoirs_last_use <= completed) {
-    RetireObject(s, s.last_signal, r.water_reservoirs);
-    for (const auto& resource : {r.water_sample_id, r.water_duplication_map, r.water_smoothed_duplication[0],
-                                 r.water_smoothed_duplication[1], r.water_neighbor_selection_gbuffer,
-                                 r.water_neighbor_selection}) {
-      RetireObject(s, s.last_signal, resource);
+  // A50 W1: the water pass has no reservoir; only its per-slot b1 constants (a copy of the main ones) remain.
+  if (!water_on) {
+    for (auto& constants : r.water_constants) {
+      RetireObject(s, s.last_signal, constants);
+      constants.Reset();
     }
-    for (auto& constants : r.water_constants) RetireObject(s, s.last_signal, constants);
-    r.water_reservoirs.Reset();
-    r.water_sample_id.Reset();
-    r.water_duplication_map.Reset();
-    r.water_smoothed_duplication[0].Reset();
-    r.water_smoothed_duplication[1].Reset();
-    r.water_neighbor_selection_gbuffer.Reset();
-    r.water_neighbor_selection.Reset();
-    for (auto& constants : r.water_constants) constants.Reset();
-    r.water_restir.reset();
-    r.water_history_valid = false;
-    r.water_history_frame = UINT32_MAX;
-    r.water_history_transfer_slot = -1;
-    if (water_on) {
-      auto context = std::make_unique<::rtxdi::ReSTIRPTContext>(::rtxdi::ReSTIRPTStaticParameters{
-          .RenderWidth = w, .RenderHeight = h, .CheckerboardSamplingMode = ::rtxdi::CheckerboardMode::Off});
-      uint64_t next_configuration = 0u;
-      if (!rtxdi::NextDiConfigurationGeneration(r.configuration_generation, &next_configuration)) {
-        return fail("pt water configuration generation", E_FAIL);
-      }
-      r.configuration_generation = next_configuration;
-      const uint64_t water_bytes = uint64_t{context->GetReservoirBufferParameters().reservoirArrayPitch}
-                                   * ::rtxdi::c_NumReSTIRPTReservoirBuffers * sizeof(RTXDI_PackedPTReservoir);
-      const HRESULT hr_water = CreateRt12Buffer(s.device12.Get(), D3D12_HEAP_TYPE_DEFAULT, water_bytes,
-                                                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                                                r.water_reservoirs);
-      if (FAILED(hr_water)) return fail("pt water reservoirs", hr_water);
-      D3D12_HEAP_PROPERTIES heap = {};
-      heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-      const auto make_texture = [&](DXGI_FORMAT format, ComPtr<ID3D12Resource>* out) {
-        D3D12_RESOURCE_DESC desc = {};
-        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Width = w;
-        desc.Height = h;
-        desc.DepthOrArraySize = 1u;
-        desc.MipLevels = 1u;
-        desc.Format = format;
-        desc.SampleDesc.Count = 1u;
-        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        return s.device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                   IID_PPV_ARGS(out->ReleaseAndGetAddressOf()));
-      };
-      HRESULT hr_maps = make_texture(DXGI_FORMAT_R32_UINT, &r.water_sample_id);
-      if (FAILED(hr_maps)) return fail("pt water sample id", hr_maps);
-      hr_maps = make_texture(DXGI_FORMAT_R32G32_FLOAT, &r.water_duplication_map);
-      if (FAILED(hr_maps)) return fail("pt water duplication map", hr_maps);
-      hr_maps = make_texture(DXGI_FORMAT_R32_FLOAT, &r.water_smoothed_duplication[0]);
-      if (FAILED(hr_maps)) return fail("pt water smoothed duplication", hr_maps);
-      hr_maps = make_texture(DXGI_FORMAT_R32_FLOAT, &r.water_smoothed_duplication[1]);
-      if (FAILED(hr_maps)) return fail("pt water smoothed duplication prev", hr_maps);
-      hr_maps = make_texture(DXGI_FORMAT_R16G16B16A16_FLOAT, &r.water_neighbor_selection_gbuffer);
-      if (FAILED(hr_maps)) return fail("pt water neighbor selection gbuffer", hr_maps);
-      hr_maps = CreateRt12Buffer(s.device12.Get(), D3D12_HEAP_TYPE_DEFAULT, uint64_t{w} * h * 4u * 4u,
-                                 D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                                 r.water_neighbor_selection);
-      if (FAILED(hr_maps)) return fail("pt water neighbor selection buffer", hr_maps);
-      for (auto& constants : r.water_constants) {
-        hr_maps = CreateRt12Buffer(s.device12.Get(), D3D12_HEAP_TYPE_UPLOAD, kPtRestirConstantsBytes,
-                                   D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, constants);
-        if (FAILED(hr_maps)) return fail("pt water restir constants", hr_maps);
-      }
-      r.water_restir = std::move(context);
-      r.water_restir_width = w;
-      r.water_restir_height = h;
+  } else if (!r.water_constants[0]) {
+    for (auto& constants : r.water_constants) {
+      const HRESULT hr_constants = CreateRt12Buffer(s.device12.Get(), D3D12_HEAP_TYPE_UPLOAD, kPtRestirConstantsBytes,
+                                                    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, constants);
+      if (FAILED(hr_constants)) return fail("pt water restir constants", hr_constants);
     }
   }
-  if (water_on && !r.water_restir) return fallback(pt::PtReason::NotCreated);
-  if (water_on && (r.water_restir_width != w || r.water_restir_height != h)) return fallback(pt::PtReason::NotCreated);
   Rt12Shared& refl = r.reflection[k];
   if (refl_target && (!refl.texture11 || refl.width != w || refl.height != h)) {
     RetireShared(s, refl, s.last_signal);
@@ -1772,101 +1685,10 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     }
   }
   if (water_on) {  // publish the water block's inputs for RunPtWaterTrace of this frame
-    bool water_history_valid = false;
-    const char* water_history_reason = "valid";
-    const uint32_t water_prev_slot = r.water_history_slot;
-    const int32_t water_prev_transfer = r.water_history_transfer_slot;
-    if (!r.water_history_valid) water_history_reason = "no_history";
-    else if (r.water_history_frame == UINT32_MAX || r.water_history_frame + 1u != frame) water_history_reason = "frame";
-    else if (r.water_history_configuration_generation == 0u
-             || r.water_history_configuration_generation != r.configuration_generation) water_history_reason = "configuration";
-    else if (r.water_history_owner_generation == 0u || r.water_history_owner_generation != s.generation) {
-      water_history_reason = "owner";
-    } else if (r.water_history_width != w || r.water_history_height != h) water_history_reason = "size";
-    else if (water_prev_transfer < 0 || water_prev_transfer >= static_cast<int32_t>(kRt12Slots)
-             || water_prev_transfer == static_cast<int32_t>(transfer_slot)) water_history_reason = "transfer_slot";
-    else if (r.water_history_cache_epoch != r.cache_epoch) water_history_reason = "cache_epoch";
-    else if (water_prev_slot == k) water_history_reason = "water_slot";
-    else if (!r.water_depth[water_prev_slot].texture12 || !r.water_normal[water_prev_slot].texture12
-             || r.water_depth[water_prev_slot].width != w || r.water_depth[water_prev_slot].height != h
-             || r.water_normal[water_prev_slot].width != w || r.water_normal[water_prev_slot].height != h) {
-      water_history_reason = "previous_copies";
-    } else if (r.water_history_scene_slot >= kRt12Slots
-               || !s.di_transfer.slots[r.water_history_scene_slot].scene.texture12) water_history_reason = "previous_scene";
-    if (r.water_history_valid && water_prev_transfer >= 0 && water_prev_transfer < static_cast<int32_t>(kRt12Slots)
-        && water_prev_slot < kRt12Slots && water_prev_slot != k && r.water_history_frame != UINT32_MAX
-        && r.water_history_frame + 1u == frame && r.water_depth[water_prev_slot].texture12
-        && r.water_normal[water_prev_slot].texture12 && r.water_history_scene_slot < kRt12Slots
-        && s.di_transfer.slots[r.water_history_scene_slot].scene.texture12) {
-      Rt12DiTransferSlot& candidate = s.di_transfer.slots[static_cast<uint32_t>(water_prev_transfer)];
-      const bool previous_inputs = candidate.width == w && candidate.height == h
-          && candidate.depth.texture12 && candidate.normal.texture12 && candidate.scene.texture12
-          && candidate.color.texture12 && candidate.mrt1.texture12 && candidate.mrt2.texture12
-          && candidate.deferred_buffer && candidate.lights_buffer && candidate.light_table
-          && candidate.motion.texture12 && candidate.motion_available;
-      if (rtxdi::ValidDiHistoryIdentity({.previous_frame = r.water_history_frame,
-                                         .current_frame = frame,
-                                         .previous_width = r.water_history_width,
-                                         .previous_height = r.water_history_height,
-                                         .current_width = w,
-                                         .current_height = h,
-                                         .previous_transfer_slot = water_prev_transfer,
-                                         .current_transfer_slot = static_cast<int32_t>(transfer_slot),
-                                         .previous_owner_generation = r.water_history_owner_generation,
-                                         .current_owner_generation = s.generation,
-                                         .previous_configuration_generation = r.water_history_configuration_generation,
-                                         .current_configuration_generation = r.configuration_generation,
-                                         .motion_available = true,
-                                         .previous_inputs_available = previous_inputs})) {
-        water_history_valid = true;
-      } else {
-        water_history_reason = !previous_inputs ? "missing_inputs" : (!input.motion_available ? "motion" : "identity");
-      }
-    }
-    if (!water_history_valid) {
-      r.water_history_frame = UINT32_MAX;
-      r.water_history_width = 0u;
-      r.water_history_height = 0u;
-      r.water_history_transfer_slot = -1;
-      r.water_history_owner_generation = 0u;
-      r.water_history_configuration_generation = 0u;
-      r.water_history_cache_epoch = 0u;
-    }
-    r.water_history_valid = water_history_valid;
-    r.water_restir->SetFrameIndex(frame);
-    r.water_restir->SetResamplingMode(static_cast<::rtxdi::ReSTIRPT_ResamplingMode>(resampling_mode));
-    r.water_restir->SetInitialSamplingParameters({.numInitialSamples = (std::clamp)(
-        static_cast<uint32_t>(pt::g_pt_samples), 1u, 16u),
-        .maxBounceDepth = static_cast<uint32_t>(pt::g_pt_max_bounces) + 1u,
-        .maxRcVertexLength = static_cast<uint32_t>(std::clamp(pt::g_restir_max_rc_vertex_length, 2.f, 8.f))});
-    r.water_restir->SetTemporalResamplingParameters(temporal);
-    r.water_restir->SetSpatialResamplingParameters(spatial);
-    r.water_restir->SetBoilingFilterParameters(boiling);
-    r.water_restir->SetReconnectionParameters(reconnection);
-    r.water_restir->SetHybridShiftParameters({.maxBounceDepth = static_cast<uint32_t>(pt::g_pt_max_bounces) + 1u,
-                                              .maxRcVertexLength = static_cast<uint32_t>(
-                                                  std::clamp(pt::g_restir_max_rc_vertex_length, 2.f, 8.f))});
-    r.water_restir->SetDecorrelationParameters(decorrelation);
     void* water_data = nullptr;
     if (SUCCEEDED(r.water_constants[k]->Map(0u, nullptr, &water_data))) {
-      PtRestirConstants water_restir = restir_constants;
-      water_restir.restir.reservoirBuffer = r.water_restir->GetReservoirBufferParameters();
-      water_restir.restir.bufferIndices = r.water_restir->GetBufferIndices();
-      water_restir.restir.initialSampling = r.water_restir->GetInitialSamplingParameters();
-      water_restir.restir.decorrelation = r.water_restir->GetDecorrelationParameters();
-      water_restir.restir.reconnection = r.water_restir->GetReconnectionParameters();
-      water_restir.restir.temporalResampling = r.water_restir->GetTemporalResamplingParameters();
-      water_restir.restir.hybridShift = r.water_restir->GetHybridShiftParameters();
-      water_restir.restir.boilingFilter = r.water_restir->GetBoilingFilterParameters();
-      water_restir.restir.spatialResampling = r.water_restir->GetSpatialResamplingParameters();
-      water_restir.history_valid = water_history_valid ? 1u : 0u;
-      std::memcpy(water_data, &water_restir, sizeof(water_restir));
+      std::memcpy(water_data, &restir_constants, sizeof(restir_constants));
       r.water_constants[k]->Unmap(0u, nullptr);
-    }
-    {
-      std::lock_guard lock(pt::g_pt_panel_mutex);
-      pt::g_pt_panel.water_history_valid = water_history_valid;
-      pt::g_pt_panel.water_history_reason = water_history_reason;
     }
     std::copy_n(params, kRt12PtConstants, r.water_params);
     r.water_params[46] = 0u;
@@ -1929,11 +1751,6 @@ inline void SetPtWaterOff(const char* reason) {
   pt::g_pt_panel.water_reason = reason;
   pt::g_pt_panel.gpu_water_pixels = 0u;
   pt::g_pt_panel.gpu_water_traces = 0u;
-  pt::g_pt_panel.regir_water_counts_available = false;
-  pt::g_pt_panel.regir_water_counts_frame = 0u;
-  pt::g_pt_panel.regir_water_counts_owner_generation = 0u;
-  pt::g_pt_panel.regir_water_submission_frame = UINT32_MAX;
-  pt::g_pt_panel.regir_water_submission_owner_generation = 0u;
 }
 // Water reflection from the SSR surface (M4): traces the water pixels of the SSR draw, from copies of its depth and mrt0,
 // into water_reflection[k] (read by ssr2). Uses the water block that the main trace of this frame published.
@@ -1984,48 +1801,14 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
   for (uint32_t i = 0u; i < kRt12Slots; ++i) {
     if (!r.water_counter_pending[i] || r.water_counter_fence[i] > completed) continue;
     void* mapped = nullptr;
-    if (FAILED(r.water_counter_readback[i]->Map(0u, nullptr, &mapped))) {
-      std::lock_guard lock(pt::g_pt_panel_mutex);
-      pt::g_pt_panel.regir_water_counts_available = false;
-      pt::g_pt_panel.regir_water_counts_frame = 0u;
-      pt::g_pt_panel.regir_water_counts_owner_generation = 0u;
-      continue;
-    }
+    if (FAILED(r.water_counter_readback[i]->Map(0u, nullptr, &mapped))) continue;
     if (mapped != nullptr) {
       const auto* values = static_cast<const uint32_t*>(mapped);
-      {
+      if (static_cast<int32_t>(r.water_counter_frame[i] - r.water_counter_published_frame) >= 0) {
         std::lock_guard lock(pt::g_pt_panel_mutex);
-        const uint32_t readback_frame = pt::g_pt_panel.regir_water_pending_frame[i];
-        const uint64_t owner_generation = pt::g_pt_panel.regir_water_pending_owner_generation[i];
-        const uint32_t owner = pt::g_pt_panel.regir_water_pending_owner[i];
-        const bool submission_matches = pt::g_pt_panel.regir_water_submission_frame == readback_frame
-                                        && pt::g_pt_panel.regir_water_submission_owner_generation == owner_generation
-                                        && owner == r.water_main_slot;
-        const bool identity_matches = owner_generation != 0u && pt::g_pt_panel.regir_active
-                                      && pt::g_pt_panel.regir_owner_generation == owner_generation;
-        if (submission_matches && identity_matches && readback_frame == r.water_counter_frame[i]
-            && static_cast<int32_t>(readback_frame - r.water_counter_published_frame) >= 0) {
-          pt::g_pt_panel.gpu_water_pixels = values[5];
-          pt::g_pt_panel.gpu_water_traces = values[6];
-          pt::g_pt_panel.water_temporal_selected = values[28];
-          pt::g_pt_panel.water_spatial_selected = values[29];
-          pt::g_pt_panel.regir_water_counts_available = true;
-          pt::g_pt_panel.regir_water_counts_frame = readback_frame;
-          pt::g_pt_panel.regir_water_counts_owner_generation = owner_generation;
-          pt::g_pt_panel.regir_water_eligible = values[9];
-          pt::g_pt_panel.regir_water_lookups = values[10];
-          pt::g_pt_panel.regir_water_matches = values[11];
-          pt::g_pt_panel.regir_water_misses = values[12];
-          pt::g_pt_panel.regir_water_invalid_headers = values[13];
-          pt::g_pt_panel.regir_water_invalid_slots = values[14];
-          pt::g_pt_panel.regir_water_selections = values[15];
-          pt::g_pt_panel.regir_water_fallback_disabled = values[16];
-          pt::g_pt_panel.regir_water_fallback_key = values[17];
-          pt::g_pt_panel.regir_water_fallback_miss = values[18];
-          pt::g_pt_panel.regir_water_fallback_header = values[19];
-          pt::g_pt_panel.regir_water_fallback_slots = values[20];
-          r.water_counter_published_frame = r.water_counter_frame[i];
-        }
+        pt::g_pt_panel.gpu_water_pixels = values[5];
+        pt::g_pt_panel.gpu_water_traces = values[6];
+        r.water_counter_published_frame = r.water_counter_frame[i];
       }
       r.water_counter_pending[i] = false;
     }
@@ -2086,7 +1869,7 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
     DisableMirror();
     return fallback("stuck");
   }
-  if (!r.water_reservoirs || !r.water_restir) return fallback("resources");
+  if (!r.water_constants[k]) return fallback("resources");
   // 4. Copy targets and water reflection at the SSR draw's size (a replaced texture is retired with the last signal).
   if (r.water_depth_format != depth_format) {
     for (Rt12Shared& shared : r.water_depth) RetireShared(s, shared, s.last_signal);
@@ -2163,20 +1946,18 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
     return handle;
   };
   // Water block (R3): every descriptor is written here, after this slot's fence. Null: 14, 16 and 54 (main output, SHARC
-  // accumulation and initial colour, written only by the main trace). 15, 17, 22 and 23 are the cache reads (SHARC hash and
-  // resolved, material keys and values); the water dispatch does not write them, since the material write and SHARC update
-  // passes never run here. 59 (A48c atlas calibration) is read and learned by the water trace as by the main one.
-  const uint32_t water_prev_slot = r.water_history_slot;
-  const bool water_history = r.water_history_valid;
+  // accumulation and initial colour, written only by the main trace), 40 (RTV4 motion) and the reservoir, reuse and
+  // history slots 29-33 and 43-48 (A50 W1: the water pass is the final pass alone). 15, 17, 22 and 23 are the cache reads
+  // (SHARC hash and resolved, material keys and values); the water dispatch does not write them, since the material write
+  // and SHARC update passes never run here. 26 is the IS-FAST light-jitter noise. 57 (learned albedo) and 59 (A48c atlas
+  // calibration) are read and learned by the water trace as by the main one.
   for (uint32_t i = 0u; i < kRt12PtUsedDescriptors; ++i) {
     const D3D12_CPU_DESCRIPTOR_HANDLE handle = cpu_at(base + i);
     const bool uav_index = Rt12PtDescriptorIsUav(i);
     if (!uav_index) {
       ID3D12Resource* resource = in.resources[i].Get();
       D3D12_SHADER_RESOURCE_VIEW_DESC view = in.srv_descs[i];
-      if (i == 26u || i == 40u) {
-        resource = nullptr;  // sparse noise and RTV4 motion are not inputs to the water passes
-      }
+      if (i == 40u || (i >= 30u && i <= 33u) || i == 48u) resource = nullptr;
       if (i == 9u) {
         resource = depth_copy.texture12.Get();
         view = Rt12TextureSrv(depth_view_format);
@@ -2184,22 +1965,6 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
       if (i == 10u) {
         resource = normal_copy.texture12.Get();
         view = Rt12TextureSrv(mrt_view_format);
-      }
-      if (water_history && i == 31u) {
-        resource = r.water_depth[water_prev_slot].texture12.Get();
-        view = Rt12TextureSrv(depth_view_format);
-      }
-      if (water_history && i == 32u) {
-        resource = r.water_normal[water_prev_slot].texture12.Get();
-        view = Rt12TextureSrv(mrt_view_format);
-      }
-      if (water_history && i == 33u) {
-        resource = s.di_transfer.slots[r.water_history_scene_slot].scene.texture12.Get();
-        view = Rt12TextureSrv(DXGI_FORMAT_R32G32B32A32_UINT);
-      }
-      if (i == 48u) {
-        resource = r.water_smoothed_duplication[(frame + 1u) & 1u].Get();
-        view = Rt12TextureSrv(DXGI_FORMAT_R32_FLOAT);
       }
       if (view.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN) {
         FailSession(s, Rt12Reason::CreateFailed, "pt water descriptor", static_cast<HRESULT>(0x80000000u | i));
@@ -2209,19 +1974,9 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
     } else {
       ID3D12Resource* resource = nullptr;
       D3D12_UNORDERED_ACCESS_VIEW_DESC view = in.uav_descs[i];
-      if (i == 15u || i == 17u || i == 22u || i == 23u || i == 59u) resource = in.resources[i].Get();
+      if (i == 15u || i == 17u || i == 22u || i == 23u || i == 57u || i == 59u) resource = in.resources[i].Get();
       if (i == 24u) resource = r.water_counters[k].Get();
       if (i == 25u) resource = refl.texture12.Get();
-      if (i == 29u) {
-        resource = r.water_reservoirs.Get();
-        view.Buffer.NumElements = r.water_restir->GetReservoirBufferParameters().reservoirArrayPitch
-                                  * ::rtxdi::c_NumReSTIRPTReservoirBuffers;
-      }
-      if (i == 43u) resource = r.water_duplication_map.Get();
-      if (i == 44u) resource = r.water_smoothed_duplication[frame & 1u].Get();
-      if (i == 45u) resource = r.water_sample_id.Get();
-      if (i == 46u) resource = r.water_neighbor_selection_gbuffer.Get();
-      if (i == 47u) resource = r.water_neighbor_selection.Get();
       if (i >= 50u && i <= 54u) resource = nullptr;
       if (view.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN) {
         FailSession(s, Rt12Reason::CreateFailed, "pt water descriptor", static_cast<HRESULT>(0x80000000u | i));
@@ -2238,47 +1993,30 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
                                          depth_copy.texture12.Get(), normal_copy.texture12.Get(), in.resources[11].Get(),
                                          in.resources[12].Get(), in.resources[13].Get(), in.resources[18].Get(),
                                          in.resources[19].Get(), in.resources[20].Get(), in.resources[21].Get(),
+                                         in.resources[26].Get(),
                                          r.water_params[48] ? in.resources[27].Get() : nullptr,
                                          r.water_params[48] ? in.resources[28].Get() : nullptr,
-                                         water_history ? r.water_depth[water_prev_slot].texture12.Get() : nullptr,
-                                         water_history ? r.water_normal[water_prev_slot].texture12.Get() : nullptr,
-                                         water_history ? s.di_transfer.slots[r.water_history_scene_slot].scene.texture12.Get()
-                                                       : nullptr,
                                          in.resources[34].Get(), in.resources[35].Get(), in.resources[36].Get(),
                                          in.resources[37].Get(), in.resources[38].Get(), in.resources[39].Get(),
-                                         in.resources[41].Get(), in.resources[42].Get(),
-                                         r.water_smoothed_duplication[(frame + 1u) & 1u].Get()};
+                                         in.resources[41].Get(), in.resources[42].Get(), in.resources[49].Get(),
+                                         in.resources[55].Get(), in.resources[56].Get(), in.resources[58].Get()};
   for (ID3D12Resource* resource : water_reads) {
     if (resource) Transition(barriers, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   }
   // Cache reads are UAV-typed descriptors, so they are in UAV state, as in the main trace.
   ID3D12Resource* const water_cache[] = {in.resources[15].Get(), in.resources[17].Get(), in.resources[22].Get(), in.resources[23].Get(),
-                                         in.resources[59].Get()};
+                                         in.resources[57].Get(), in.resources[59].Get()};
   for (ID3D12Resource* resource : water_cache) {
     if (resource) Transition(barriers, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   }
   Transition(barriers, refl.texture12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  Transition(barriers, r.water_reservoirs.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  for (ID3D12Resource* resource : {r.water_sample_id.Get(), r.water_duplication_map.Get(),
-                                   r.water_smoothed_duplication[frame & 1u].Get(), r.water_neighbor_selection_gbuffer.Get(),
-                                   r.water_neighbor_selection.Get()}) {
-    Transition(barriers, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  }
   Transition(barriers, r.water_counters[k].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
   list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
   list->CopyBufferRegion(r.water_counters[k].Get(), 0u, r.counter_zero.Get(), 0u, kRt12PtCounters * sizeof(uint32_t));
   barriers.clear();
   Transition(barriers, r.water_counters[k].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-  // Dispatch: the full ReSTIR PT schedule on the water reservoir.
-  const uint32_t water_resampling = static_cast<uint32_t>(r.water_restir->GetResamplingMode());
-  const bool has_temporal = water_resampling == 1u || water_resampling == 3u;
-  const bool has_spatial = water_resampling == 2u || water_resampling == 3u;
-  const bool temporal_ran = has_temporal && water_history;
-  const RTXDI_PTDecorrelationParameters water_decorrelation = r.water_restir->GetDecorrelationParameters();
-  const RTXDI_PTTemporalResamplingParameters water_temporal = r.water_restir->GetTemporalResamplingParameters();
-  const bool needs_smoothed = water_decorrelation.decorrelationMode == RTXDI_PTDecorrelationMode::Stagnancy
-                              && water_decorrelation.decorrelationFactor > 0.f && temporal_ran;
+  // Dispatch: the final pass alone traces the design A water reflection (A50 W1).
   ID3D12DescriptorHeap* heaps[] = {r.heap.Get()};
   list->SetDescriptorHeaps(1u, heaps);
   list->SetComputeRootSignature(r.root.Get());
@@ -2290,56 +2028,6 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
   if (water_perf_timing) list->EndQuery(r.perf_queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2u * water_block);
   if (water_perf_timing) list->EndQuery(r.perf_queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
                                         2u * kRt12PtPerfBlocks + 8u * water_block + 6u);
-  list->SetPipelineState(r.water_initial_pso.Get());
-  list->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
-  barriers.clear();
-  UavBarrier(barriers, r.water_reservoirs.Get());
-  list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-  if (r.water_restir->GetSpatialResamplingParameters().enableSpatialHeuristicMode && has_spatial) {
-    barriers.clear();
-    UavBarrier(barriers, r.water_neighbor_selection_gbuffer.Get());
-    list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-    list->SetPipelineState(r.water_neighbor_selection_pso.Get());
-    list->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
-    barriers.clear();
-    UavBarrier(barriers, r.water_neighbor_selection_gbuffer.Get());
-    UavBarrier(barriers, r.water_neighbor_selection.Get());
-    list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-  }
-  if (temporal_ran) {
-    list->SetPipelineState(r.water_temporal_pso.Get());
-    list->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
-    barriers.clear();
-    UavBarrier(barriers, r.water_reservoirs.Get());
-    list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-  }
-  if (has_spatial) {
-    list->SetPipelineState(r.water_spatial_pso.Get());
-    list->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
-    barriers.clear();
-    UavBarrier(barriers, r.water_reservoirs.Get());
-    list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-  }
-  if (::rtxdi::NeedsDuplicationMap(water_temporal, water_decorrelation) && temporal_ran) {
-    barriers.clear();
-    UavBarrier(barriers, r.water_reservoirs.Get());
-    UavBarrier(barriers, r.water_sample_id.Get());
-    UavBarrier(barriers, r.water_duplication_map.Get());
-    UavBarrier(barriers, r.water_smoothed_duplication[frame & 1u].Get());
-    list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-    list->SetPipelineState(r.water_duplication_pso.Get());
-    list->Dispatch((w + 15u) / 16u, (h + 15u) / 16u, 1u);
-    if (needs_smoothed) {
-      barriers.clear();
-      UavBarrier(barriers, r.water_duplication_map.Get());
-      list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-      list->SetPipelineState(r.water_smoothed_duplication_pso.Get());
-      list->Dispatch((w + 15u) / 16u, (h + 15u) / 16u, 1u);
-    }
-    barriers.clear();
-    UavBarrier(barriers, r.water_smoothed_duplication[frame & 1u].Get());
-    list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-  }
   list->SetPipelineState(r.water_final_pso.Get());
   list->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
   if (water_perf_timing) {
@@ -2355,12 +2043,6 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
   }
   barriers.clear();
   Transition(barriers, refl.texture12.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
-  Transition(barriers, r.water_reservoirs.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
-  for (ID3D12Resource* resource : {r.water_sample_id.Get(), r.water_duplication_map.Get(),
-                                   r.water_smoothed_duplication[frame & 1u].Get(), r.water_neighbor_selection_gbuffer.Get(),
-                                   r.water_neighbor_selection.Get()}) {
-    Transition(barriers, resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
-  }
   for (ID3D12Resource* resource : water_cache) {
     if (resource) Transition(barriers, resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
   }
@@ -2410,16 +2092,6 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
   }
   s.unfenced_execution = false;
   water_slot.fence_value = b;
-  r.water_reservoirs_last_use = b;
-  r.water_history_frame = frame;
-  r.water_history_width = w;
-  r.water_history_height = h;
-  r.water_history_slot = k;
-  r.water_history_transfer_slot = r.water_input_slot;
-  r.water_history_scene_slot = static_cast<uint32_t>(r.water_history_transfer_slot);
-  r.water_history_owner_generation = s.generation;
-  r.water_history_configuration_generation = r.configuration_generation;
-  r.water_history_cache_epoch = r.cache_epoch;
   if (water_perf_timing) {
     r.perf_pending[water_block] = true;
     r.perf_fence[water_block] = b;
@@ -2429,15 +2101,6 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
     r.water_counter_fence[k] = b;
     r.water_counter_frame[k] = frame;
     r.water_counter_pending[k] = true;
-    std::lock_guard lock(pt::g_pt_panel_mutex);
-    pt::g_pt_panel.regir_water_pending_frame[k] = frame;
-    pt::g_pt_panel.regir_water_pending_owner_generation[k] = r.water_params[48] != 0u ? regir_identity.owner_generation : 0u;
-    pt::g_pt_panel.regir_water_pending_owner[k] = r.water_params[48] != 0u ? regir_slot : UINT32_MAX;
-    pt::g_pt_panel.regir_water_submission_frame = frame;
-    pt::g_pt_panel.regir_water_submission_owner_generation = r.water_params[48] != 0u ? regir_identity.owner_generation : 0u;
-    pt::g_pt_panel.regir_water_counts_available = false;
-    pt::g_pt_panel.regir_water_counts_frame = 0u;
-    pt::g_pt_panel.regir_water_counts_owner_generation = 0u;
   }
   scene.fence_value = (std::max)(scene.fence_value, b);
   input.fence_value = (std::max)(input.fence_value, b);

@@ -200,17 +200,12 @@ inline std::string SerializePtReport() {
   out << "spatial_selected: " << p.spatial_selected << "\n";
   out << "history_valid: " << p.history_valid << "\n";
   out << "history_reason: " << p.history_reason << "\n";
-  out << "water_temporal_selected: " << p.water_temporal_selected << "\n";
-  out << "water_spatial_selected: " << p.water_spatial_selected << "\n";
-  out << "water_history_valid: " << p.water_history_valid << "\n";
-  out << "water_history_reason: " << p.water_history_reason << "\n";
   out << "material cell scale: " << g_pt_material_cell_scale << "\n";
   out << "samples: " << g_pt_samples << "\n";
   out << "regir requested: " << p.regir_requested << "\n";
   out << "regir active: " << p.regir_active << "\n";
   out << "regir uniform fallback: " << p.regir_fallback_reason << "\n";
   out << "regir per-hit main counts available: " << p.gpu_available << "\n";
-  out << "regir per-hit water counts available: " << p.regir_water_counts_available << "\n";
   out << "regir main eligible calls: " << p.regir_eligible << "\n";
   out << "regir main lookup attempts: " << p.regir_lookups << "\n";
   out << "regir main valid-cell matches: " << p.regir_matches << "\n";
@@ -223,26 +218,6 @@ inline std::string SerializePtReport() {
   out << "regir main uniform fallback miss: " << p.regir_fallback_miss << "\n";
   out << "regir main uniform fallback header: " << p.regir_fallback_header << "\n";
   out << "regir main uniform fallback slots: " << p.regir_fallback_slots << "\n";
-  out << "regir water readback frame: " << p.regir_water_counts_frame << "\n";
-  out << "regir water readback owner generation: " << p.regir_water_counts_owner_generation << "\n";
-  out << "regir water submission frame: " << p.regir_water_submission_frame << "\n";
-  out << "regir water submission owner generation: " << p.regir_water_submission_owner_generation << "\n";
-  if (p.regir_water_counts_available) {
-  out << "regir water eligible calls: " << p.regir_water_eligible << "\n";
-  out << "regir water lookup attempts: " << p.regir_water_lookups << "\n";
-  out << "regir water valid-cell matches: " << p.regir_water_matches << "\n";
-  out << "regir water misses: " << p.regir_water_misses << "\n";
-  out << "regir water invalid headers: " << p.regir_water_invalid_headers << "\n";
-  out << "regir water invalid slots: " << p.regir_water_invalid_slots << "\n";
-  out << "regir water successful selections: " << p.regir_water_selections << "\n";
-  out << "regir water uniform fallback disabled: " << p.regir_water_fallback_disabled << "\n";
-  out << "regir water uniform fallback key: " << p.regir_water_fallback_key << "\n";
-  out << "regir water uniform fallback miss: " << p.regir_water_fallback_miss << "\n";
-  out << "regir water uniform fallback header: " << p.regir_water_fallback_header << "\n";
-  out << "regir water uniform fallback slots: " << p.regir_water_fallback_slots << "\n";
-  } else {
-    out << "regir water counters: unavailable/stale\n";
-  }
   for (uint32_t pass = 0u; pass < 2u; ++pass) {
     const char* pass_name = pass == 0u ? "main" : "water";
     for (uint32_t interval = 0u; interval < 4u; ++interval) {
@@ -313,8 +288,6 @@ inline std::string SerializePtReport() {
   out << "water surface reason: " << p.water_reason << "\n";
   out << "water surface pixels: " << p.gpu_water_pixels << "\n";
   out << "water surface traces: " << p.gpu_water_traces << "\n";
-  out << "water history: " << (p.water_history_valid ? "valid" : "invalid") << " (" << p.water_history_reason << ")\n";
-  out << "water reuse temporal / spatial: " << p.water_temporal_selected << " / " << p.water_spatial_selected << "\n";
   out << "water roughness: " << g_pt_reflection_water_roughness << "\n";
   out << "debug logging: " << PtDiagnosticCaptureEnabled() << "\n";
   std::vector<PtEvent> events;

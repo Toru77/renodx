@@ -8,7 +8,6 @@
 #include <Rtxdi/PT/Decorrelation.hlsli>
 #include <Rtxdi/PT/InitialSampling.hlsli>
 
-#if !defined(PT_WATER_SURFACE)
 // Initial-pass PT debug views own u14-u16 and write every pixel while active, so they never show stale data (A18.2).
 void PtWriteInitialDebug(uint2 pixel, float4 value, uint status, uint4 word) {
   if (g_restir.debug_view != PT_DEBUG_VIEW_SHARC && g_restir.debug_view != PT_DEBUG_VIEW_MATERIAL
@@ -17,15 +16,10 @@ void PtWriteInitialDebug(uint2 pixel, float4 value, uint status, uint4 word) {
   g_pt_debug_status[pixel] = status;
   g_pt_sun_detail[pixel] = word;
 }
-#endif
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
   if (any(id.xy >= g_size)) return;
-#if defined(PT_WATER_SURFACE)
-  PtCount(5u);
-  for (uint trace = 0u; trace < g_restir.restir.initialSampling.numInitialSamples; ++trace) PtCount(6u);
-#else
   if (g_sparse_enabled != 0u && g_sparse_levels < 256u) {
     if (!PtSparseSelected(id.xy)) {
       RTXDI_StorePTReservoir(RTXDI_EmptyPTReservoir(), g_restir.restir.reservoirBuffer, id.xy,
@@ -45,7 +39,6 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     PtCount(7u);
   }
-#endif
   const bool needs_neighbor_selection_gbuffer = g_restir.restir.spatialResampling.enableSpatialHeuristicMode != 0u;
   const RAB_Surface surface = RAB_GetGBufferSurface(id.xy, false);
   if (!RAB_IsSurfaceValid(surface)) {
@@ -56,20 +49,15 @@ void main(uint3 id : SV_DispatchThreadID) {
       RTXDI_StorePTReservoir(RTXDI_EmptyPTReservoir(), g_restir.restir.reservoirBuffer, id.xy,
                              g_restir.restir.bufferIndices.initialPathTracerPreservedBufferIndex);
     }
-#if !defined(PT_WATER_SURFACE)
     PtWriteInitialDebug(id.xy, 0.0, 4u, 0u);
-#endif
     return;
   }
   RAB_PathTracerUserData ud = RAB_EmptyPathTracerUserData();
   ud.pixel = id.xy;
   RAB_PathTracerUserDataSetPathType(ud, RTXDI_PTPathTraceInvocationType_Initial);
-#if !defined(PT_WATER_SURFACE)
   // Debug facts are reset once per pixel, not per path tree, so the first tree that reaches a hit wins (A21); no hit
   // keeps status 0 (SHARC) or 3 (Material): no hit / sky. Value and word are zeroed by RAB_EmptyPathTracerUserData.
   ud.debug_status = g_restir.debug_view == PT_DEBUG_VIEW_MATERIAL ? 3u : 0u;
-#endif
-#if !defined(PT_WATER_SURFACE)
   float ao = 1.0;
   if (g_restir.ao_rays > 0u) {
     RTXDI_RandomSamplerState ao_rng = RTXDI_InitRandomSampler(id.xy, g_frame, 27u);
@@ -101,7 +89,6 @@ void main(uint3 id : SV_DispatchThreadID) {
     ao = (float(unoccluded) - g_restir.char_self_ao_strength * float(self_occluded)) / float(g_restir.ao_rays);
   }
   if (g_restir.debug_view == PT_DEBUG_VIEW_AO) PtWriteInitialDebug(id.xy, float4(ao.xxx, 1.0), 0u, 0u);
-#endif
   const RTXDI_PathTracerRandomContext rc = RTXDI_InitializePathTracerRandomContext(
       id.xy, g_frame, RTXDI_PT_GENERATE_INITIAL_SAMPLES_RANDOM_SEED, RTXDI_PT_GENERATE_INITIAL_SAMPLES_REPLAY_RANDOM_SEED);
   RTXDI_PTInitialSamplingRuntimeParameters isr = RTXDI_EmptyPTInitialSamplingRuntimeParameters();
@@ -116,7 +103,6 @@ void main(uint3 id : SV_DispatchThreadID) {
     RTXDI_StorePTReservoir(reservoir, g_restir.restir.reservoirBuffer, id.xy,
                            g_restir.restir.bufferIndices.initialPathTracerPreservedBufferIndex);
   }
-#if !defined(PT_WATER_SURFACE)
   g_pt_initial_color[id.xy] = float4(ud.color_sum / float(g_restir.restir.initialSampling.numInitialSamples), ao);
   // Initial-pass PT debug views own u14-u16; world_pt_final leaves them untouched for these views (A18).
   if (g_restir.debug_view == PT_DEBUG_VIEW_MATERIAL) {
@@ -154,7 +140,6 @@ void main(uint3 id : SV_DispatchThreadID) {
   } else if (g_restir.debug_view != PT_DEBUG_VIEW_AO) {
     PtWriteInitialDebug(id.xy, ud.debug_value, ud.debug_status, ud.debug_word);
   }
-#endif
   if (RTXDI_IsValidPTReservoir(reservoir)) {
     PtCount(21u);
     if (reservoir.pathLength == 2u) PtCount(22u);

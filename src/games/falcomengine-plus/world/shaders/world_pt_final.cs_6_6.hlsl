@@ -59,10 +59,189 @@ SplitBrdf PtCalculateDirectLighting(RAB_Surface surface, RTXDI_PTReservoir reser
   return EvaluateBrdfPT(surface, n, v, l, is_delta);
 }
 
+// A50 W1: true when a reflection ray hits the visible SSR-time water surface itself: the hit projects onto a water
+// pixel whose depth reconstructs within 5 cm + 2% of camera distance of the hit (the PtHitMaterial reprojection rule).
+bool PtWaterSelfHit(float3 position) {
+  const float4 clip = mul(g_pt_view_proj, float4(position, 1.0));
+  if (clip.w <= 1e-6) return false;
+  const float2 uv = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+  if (any(uv < 0.0) || any(uv >= 1.0)) return false;
+  const uint2 pixel = min(uint2(uv * float2(g_size)), g_size - 1u);
+  if ((g_pt_normal.Load(int3(pixel, 0)).w & 2u) == 0u) return false;
+  const float depth = g_pt_depth.Load(int3(pixel, 0));
+  const float2 center = (float2(pixel) + 0.5) / float2(g_size);
+  const float4 world_h = mul(g_pt_inv_view_proj, float4(center.x * 2.0 - 1.0, 1.0 - center.y * 2.0, depth, 1.0));
+  return depth > 0.0 && depth <= 1.0 && abs(world_h.w) > 1e-8
+         && length(world_h.xyz / world_h.w - position) <= 0.05 + 0.02 * length(position - g_sharc_camera);
+}
+
+// A18 design A reflection (base 22b0badd world_pt_evaluate.hlsli:47-104): g_samples GGX rays shaded with the game sun,
+// lamps and the A48b GI bounce. Shared by reflective primaries and the SSR-time water surface (A50 W1). Returns the sum
+// of the per-sample clamped radiance; distance_sum is the summed hit distance.
+float3 PtTraceDesignAReflection(RAB_Surface surface, uint2 pixel, float sparse_scale, bool water_self_hit,
+                                bool exact_mirror, out float distance_sum) {
+  const float alpha = max(square(surface.material.roughness), 1e-4);
+  const float3 ve = normalize(WorldToTangent(surface, surface.viewDir));
+  RTXDI_RandomSamplerState refl_rng = RTXDI_InitRandomSampler(pixel, g_frame, 11u);
+  WorldTraceCounters refl_counters;
+  const WorldCameraView bounce_view = {true, 1.0, 0u, 0u};
+  float3 sum = 0.0;
+  distance_sum = 0.0;
+  for (uint sample = 0u; sample < g_samples; ++sample) {
+    const float2 u = float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
+    // A50 W1: below the minimum roughness the water reflection is the exact mirror direction; reflective primaries keep
+    // the original VNDF sampling so their non-water output is unchanged.
+    float3 dir = exact_mirror && surface.material.roughness < kMinRoughness
+        ? reflect(-surface.viewDir, surface.normal)
+        : reflect(-surface.viewDir, TangentToWorld(surface, normalize(ImportanceSampleGGX_VNDF(u, sqrt(alpha), ve, 1.0))));
+    if (dot(dir, surface.normal) <= 0.0) dir = reflect(-surface.viewDir, surface.normal);
+    g_rt12_dynamic_mask = g_dynamic_on != 0u ? RT12_MASK_DYNAMIC : 0u;
+    const WorldTraceHit hit = TraceWorldRayDxr(surface.worldPos + surface.normal * g_env_bias, dir, 1e-3, g_ray_max,
+                                               false, bounce_view, refl_counters);
+    // The SSR-time water surface is not in the BVH; a ray that lands on it again takes the sky like a miss.
+    if (hit.prim == 0xFFFFFFFFu || (water_self_hit && PtWaterSelfHit(hit.position))) {
+      sum += PtSky(dir) * sparse_scale;
+      distance_sum += g_ray_max;
+      continue;
+    }
+    const RAB_Surface hit_surface = PtHitSurface(hit, dir);
+    float3 lit = 0.0;
+    if (!PtSharcTerminal(hit_surface.worldPos, hit_surface.normal, dir, hit.t, alpha, true,
+                         hit_surface.material.diffuseAlbedo, lit)) {
+      float3 lamp_lit = 0.0;
+      if ((g_refl_flags & 128u) != 0u) {
+        uint refl_lamp_index;
+        lamp_lit = hit_surface.material.diffuseAlbedo * PtReflectionLamps(hit_surface, refl_rng, refl_lamp_index);
+      } else {
+        RTXDI_SampledLightData nee_data;
+        float nee_pdf, scatter_pdf;
+        RAB_LightSample nee_sample;
+        PtSampleNee(hit_surface, refl_rng, lamp_lit, nee_data, nee_pdf, scatter_pdf, nee_sample, false, true);
+      }
+      // A48a: deterministic sun with its own shadow ray and game fill + (1 - fill) * x composition.
+      const float sun_cos = dot(hit_surface.normal, g_pt_sun_dir);
+      float sun_x = 0.0;
+      if (sun_cos > 0.0) {
+        const RAB_LightInfo sun_info = RAB_LoadLightInfo(g_lamp_count, false);
+        if (sun_info.index != RTXDI_LIGHT_TABLE_INVALID_INDEX) {
+          const float2 sun_uv = g_restir.isfast_light_jitter != 0u
+              ? asfloat(g_pt_noise.Load(int3(pixel.x % 128u, pixel.y % 128u + 128u * ((g_frame + sample) % 32u), 0)).xy)
+              : float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
+          const RAB_LightSample sun_sample = RAB_SamplePolymorphicLight(sun_info, hit_surface, sun_uv);
+          RAB_Surface sun_surface = hit_surface;
+          sun_surface.flags |= 4u;
+          PtCount(58u);
+          const float sun_v = PtLightVisibility(sun_surface, sun_sample.position);
+          if (sun_v > 0.0) PtCount(59u);
+          float sun_ramp = saturate(sun_cos * 4.0);
+          if (g_restir.sun_bands != 0u) {
+            sun_ramp = floor(sun_ramp * float(g_restir.sun_bands) + 0.5) / float(g_restir.sun_bands);
+          }
+          sun_x = lerp(saturate(sun_cos), sun_ramp, g_restir.sun_toon) * sun_v * g_restir.sun_intensity;
+        }
+      }
+      const float3 fill = min(g_pt_scene_shadow, 1.0) * g_restir.sun_fill_scale;
+      lit = hit_surface.material.diffuseAlbedo * g_pt_sun_color * (fill + (1.0 - fill) * sun_x) + lamp_lit;
+      if ((g_refl_flags & 64u) != 0u) {
+        // A48b B1: one full-length cosine bounce (SHARC if valid, else NEE2 + probe), floored by the authored probe.
+        const float2 u2 = float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
+        float bounce_pdf;
+        const float3 dir2 = TangentToWorld(hit_surface, SampleCosHemisphere(u2, bounce_pdf));
+        PtCount(60u);
+        g_rt12_dynamic_mask = g_dynamic_on != 0u ? RT12_MASK_DYNAMIC : 0u;
+        const WorldTraceHit hit2 = TraceWorldRayDxr(hit_surface.worldPos + hit_surface.normal * g_env_bias, dir2,
+                                                    1e-3, g_ray_max, false, bounce_view, refl_counters);
+        float3 l2 = 0.0;
+        if (hit2.prim == 0xFFFFFFFFu) {
+          l2 = PtSky(dir2);
+        } else {
+          const RAB_Surface s2 = PtHitSurface(hit2, dir2);
+          float3 cached = 0.0;
+          if (g_sharc_enabled != 0u
+              && SharcGetCachedRadiance(PtSharcParameters(),
+                                        PtSharcHit(s2.worldPos, s2.normal, dir2, s2.material.diffuseAlbedo),
+                                        cached, false)
+              && all(isfinite(cached))) {
+            PtCount(61u);
+            l2 = max(cached, 0.0);
+          } else {
+            PtCount(62u);
+            if ((g_refl_flags & 128u) != 0u) {
+              float3 sun2 = 0.0;
+              const float sun2_cos = dot(s2.normal, g_pt_sun_dir);
+              if (sun2_cos > 0.0 && any(g_pt_sun_color > 0.0)) {
+                const RAB_LightInfo sun2_info = RAB_LoadLightInfo(g_lamp_count, false);
+                if (sun2_info.index != RTXDI_LIGHT_TABLE_INVALID_INDEX) {
+                  const float2 sun2_uv = float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
+                  const RAB_LightSample sun2_sample = RAB_SamplePolymorphicLight(sun2_info, s2, sun2_uv);
+                  RAB_Surface sun2_surface = s2;
+                  sun2_surface.flags |= 4u;
+                  const float sun2_v = PtLightVisibility(sun2_surface, sun2_sample.position);
+                  sun2 = max(g_pt_sun_color, 0.0) * (sun2_cos * sun2_v * g_restir.sun_intensity);
+                }
+              }
+              uint bounce_lamp_index;
+              l2 = s2.material.diffuseAlbedo
+                   * (PtReflectionLamps(s2, refl_rng, bounce_lamp_index) + sun2 + PtSky(s2.normal));
+            } else {
+              RTXDI_SampledLightData nee2_data;
+              float nee2_pdf, scatter2_pdf;
+              RAB_LightSample nee2_sample;
+              float3 nee2 = 0.0;
+              PtSampleNee(s2, refl_rng, nee2, nee2_data, nee2_pdf, scatter2_pdf, nee2_sample, true, true);
+              l2 = nee2 + s2.material.diffuseAlbedo * PtSky(s2.normal);
+            }
+          }
+        }
+        const float3 probe_floor =
+            hit_surface.material.diffuseAlbedo * PtSky(hit_surface.normal) * g_restir.refl_gi_floor;
+        lit += max(hit_surface.material.diffuseAlbedo * l2, probe_floor);
+      } else if ((g_refl_flags & 16u) != 0u) {
+        const float2 u2 = float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
+        float bounce_pdf;
+        const float3 dir2 = TangentToWorld(hit_surface, SampleCosHemisphere(u2, bounce_pdf));
+        const float radius = g_restir.refl_ao_radius;
+        PtCount(55u);
+        const WorldTraceHit hit2 = TraceWorldRayDxr(hit_surface.worldPos + hit_surface.normal * g_env_bias, dir2,
+                                                    1e-3, radius, false, bounce_view, refl_counters);
+        float ao = 1.0;
+        if (hit2.prim == 0xFFFFFFFFu) {
+          PtCount(57u);
+        } else {
+          PtCount(56u);
+          ao = saturate(hit2.t / radius);
+        }
+        lit += hit_surface.material.diffuseAlbedo * PtSky(hit_surface.normal) * ao;
+      } else {
+        lit += hit_surface.material.diffuseAlbedo * PtSky(hit_surface.normal);
+      }
+    }
+    lit *= sparse_scale;
+    sum += g_refl_sample_clamp > 0.0 ? min(lit, g_refl_sample_clamp) : lit;
+    distance_sum += hit.t;
+  }
+  return sum;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
   if (any(id.xy >= g_size)) return;
-#if !defined(PT_WATER_SURFACE)
+#if defined(PT_WATER_SURFACE)
+  const RAB_Surface surface = RAB_GetGBufferSurface(id.xy, false);
+  if (!RAB_IsSurfaceValid(surface)) {
+    g_pt_specular[id.xy] = float4(0, 0, 0, 0);
+    return;
+  }
+  // A50 W1: the water surface traces the design A reflection directly, with no reservoir. Water is a pure mirror (F0 1),
+  // so the output is the incoming radiance without demodulation (A18), clamped and capped as for reflective primaries.
+  PtCount(5u);
+  for (uint trace = 0u; trace < g_samples; ++trace) PtCount(6u);
+  float distance = 0.0;
+  float3 rgb = PtInvalidPixelGuard(PtTraceDesignAReflection(surface, id.xy, 1.0, true, true, distance)
+                                   / float(max(g_samples, 1u))) * g_refl_intensity;
+  if ((g_refl_flags & 1u) != 0u) rgb = min(rgb, 1.0);
+  g_pt_specular[id.xy] = float4(PtInvalidPixelGuard(rgb), max(distance / float(max(g_samples, 1u)), 1e-3));
+#else
   if (g_sparse_enabled != 0u && g_sparse_levels < 256u && !PtSparseSelected(id.xy)) {
     g_pt_diffuse[id.xy] = float4(0, 0, 0, 2.0);
     const bool character = (RAB_GetGBufferSurface(id.xy, false).flags & 2u) != 0u;
@@ -72,17 +251,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     PtWriteFinalDebug(id.xy, 0.0, 0u, 0u);
     return;
   }
-#endif
   const RAB_Surface surface = RAB_GetGBufferSurface(id.xy, false);
   if (!RAB_IsSurfaceValid(surface)) {
-#if defined(PT_WATER_SURFACE)
-    g_pt_specular[id.xy] = float4(0, 0, 0, 0);
-#else
     g_pt_diffuse[id.xy] = float4(0, 0, 0, 2.0);
     g_pt_specular[id.xy] = float4(0, 0, 0, 0);
     g_pt_sun_visibility[id.xy] = float4(1.0, 1.0, 1.0, -1.0);  // unknown: keep the game's CSM result
     PtWriteFinalDebug(id.xy, 0.0, 0u, 0u);
-#endif
     return;
   }
   const uint2 reservoir_position = id.xy;
@@ -102,9 +276,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   // its specular share is carried by the dedicated reflection rays.
   if ((surface.flags & 16u) != 0u && !is_direct) brdf.specular = 0.0;
   float3 ucw = reservoir.weightSum * reservoir.targetFunction;
-#if !defined(PT_WATER_SURFACE)
   if (g_restir.resampling_none != 0u) ucw = g_pt_initial_color[id.xy].rgb;
-#endif
   const float3 total = brdf.demodulatedDiffuse * surface.material.diffuseAlbedo + brdf.specular;
   float3 diffuse = brdf.demodulatedDiffuse * ucw / max(total, 1e-8);
   float3 specular = brdf.specular * ucw / max(total, 1e-8);
@@ -169,7 +341,6 @@ void main(uint3 id : SV_DispatchThreadID) {
   if (character) debug_status_word |= RTXDI_N1_STATUS_CHARACTER_BIT;
   if (direct) debug_status_word |= RTXDI_N1_STATUS_KNOWN_BIT;
 
-#if !defined(PT_WATER_SURFACE)
   // A14 F2: one sun ray for the game's own sun shading, which every pixel keeps (Direct off, or its toon share under
   // Direct, A24b). rgb carries the foliage tint, a carries RT visibility; a < 0 means unknown and keeps the game's CSM.
   float4 game_sun_visibility = float4(1.0, 1.0, 1.0, -1.0);
@@ -266,11 +437,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
   }
   g_pt_sun_visibility[id.xy] = game_sun_visibility;
-#endif
 
   const bool pt_direct = g_restir.direct_enabled != 0u;
   const float lamp_toon = character ? g_restir.char_lamp_toon : g_restir.lamp_toon;
-#if !defined(PT_WATER_SURFACE)
   float3 game_lamp = 0.0;
   if (pt_direct && lamp_toon > 0.0) {
     // The game's lamp response over the pixel's tile list with RT visibility (A24a). The estimate is bounded by the
@@ -278,7 +447,6 @@ void main(uint3 id : SV_DispatchThreadID) {
     RTXDI_RandomSamplerState lamp_rng = RTXDI_InitRandomSampler(id.xy, g_frame, 13u);
     game_lamp = PtGameLamp(surface, lamp_rng);
   }
-#endif
 
   // Indicator split of the same estimator: intensity scales the indirect part only, and only while direct is on.
   // Direct light is only the d = 2 primary-NEE sample (A10); first-bounce SHARC and sky paths are indirect.
@@ -295,16 +463,6 @@ void main(uint3 id : SV_DispatchThreadID) {
   diffuse = PtInvalidPixelGuard(diffuse);
   specular = PtInvalidPixelGuard(DemodulateSpecular(surface.material.specularF0, specular));
 
-#if defined(PT_WATER_SURFACE)
-  if (RTXDI_IsValidPTReservoir(reservoir) && g_sharc_enabled != 0u && reservoir.rcVertexLength == reservoir.pathLength
-      && !isinf(reservoir.radiance.x)) PtCount(26u);
-  // Water is a pure mirror (F0 1): the output is the incoming radiance, without demodulation (A18).
-  float3 rgb = g_refl_sample_clamp > 0.0 ? min(raw_specular, g_refl_sample_clamp) : raw_specular;
-  rgb = rgb * g_refl_intensity;
-  if ((g_refl_flags & 1u) != 0u) rgb = min(rgb, 1.0);
-  const float hit_t = max(length(reservoir.translatedWorldPosition - surface.worldPos), 1e-3);
-  g_pt_specular[id.xy] = float4(PtInvalidPixelGuard(rgb), isfinite(hit_t) ? hit_t : 1e-3);
-#else
   if (!is_direct && g_restir.gi_clamp_per_bounce == 0u) diffuse = PtClampLuminance(diffuse, g_gi_clamp);
   // Environment game lamps are demodulated like the game's lamp sum, which the lighting shader multiplies by albedo.
   if (!character) diffuse += lamp_toon * game_lamp;
@@ -329,142 +487,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     // A18 design A: reflective primaries trace their reflection here (base 22b0badd world_pt_evaluate.hlsli:47-104); the
     // reservoir carries their diffuse continuation and direct light only. Output is incoming radiance (no F0 division)
     // plus the clamped, demodulated direct highlight, as the game applies its own Fresnel to t48.
-    const float alpha = max(square(surface.material.roughness), 1e-4);
-    const float3 ve = normalize(WorldToTangent(surface, surface.viewDir));
-    RTXDI_RandomSamplerState refl_rng = RTXDI_InitRandomSampler(id.xy, g_frame, 11u);
-    WorldTraceCounters refl_counters;
-    const WorldCameraView bounce_view = {true, 1.0, 0u, 0u};
-    float3 sum = 0.0;
     float distance = 0.0;
-    for (uint sample = 0u; sample < g_samples; ++sample) {
-      const float2 u = float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
-      float3 dir = reflect(-surface.viewDir, TangentToWorld(surface, normalize(ImportanceSampleGGX_VNDF(u, sqrt(alpha), ve, 1.0))));
-      if (dot(dir, surface.normal) <= 0.0) dir = reflect(-surface.viewDir, surface.normal);
-      g_rt12_dynamic_mask = g_dynamic_on != 0u ? RT12_MASK_DYNAMIC : 0u;
-      const WorldTraceHit hit = TraceWorldRayDxr(surface.worldPos + surface.normal * g_env_bias, dir, 1e-3, g_ray_max,
-                                                 false, bounce_view, refl_counters);
-      if (hit.prim == 0xFFFFFFFFu) {
-        sum += PtSky(dir) * sparse_scale;
-        distance += g_ray_max;
-        continue;
-      }
-      const RAB_Surface hit_surface = PtHitSurface(hit, dir);
-      float3 lit = 0.0;
-      if (!PtSharcTerminal(hit_surface.worldPos, hit_surface.normal, dir, hit.t, alpha, true,
-                           hit_surface.material.diffuseAlbedo, lit)) {
-        float3 lamp_lit = 0.0;
-        if ((g_refl_flags & 128u) != 0u) {
-          uint refl_lamp_index;
-          lamp_lit = hit_surface.material.diffuseAlbedo * PtReflectionLamps(hit_surface, refl_rng, refl_lamp_index);
-        } else {
-          RTXDI_SampledLightData nee_data;
-          float nee_pdf, scatter_pdf;
-          RAB_LightSample nee_sample;
-          PtSampleNee(hit_surface, refl_rng, lamp_lit, nee_data, nee_pdf, scatter_pdf, nee_sample, false, true);
-        }
-        // A48a: deterministic sun with its own shadow ray and game fill + (1 - fill) * x composition.
-        const float sun_cos = dot(hit_surface.normal, g_pt_sun_dir);
-        float sun_x = 0.0;
-        if (sun_cos > 0.0) {
-          const RAB_LightInfo sun_info = RAB_LoadLightInfo(g_lamp_count, false);
-          if (sun_info.index != RTXDI_LIGHT_TABLE_INVALID_INDEX) {
-            const float2 sun_uv = g_restir.isfast_light_jitter != 0u
-                ? asfloat(g_pt_noise.Load(int3(id.xy.x % 128u, id.xy.y % 128u + 128u * ((g_frame + sample) % 32u), 0)).xy)
-                : float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
-            const RAB_LightSample sun_sample = RAB_SamplePolymorphicLight(sun_info, hit_surface, sun_uv);
-            RAB_Surface sun_surface = hit_surface;
-            sun_surface.flags |= 4u;
-            PtCount(58u);
-            const float sun_v = PtLightVisibility(sun_surface, sun_sample.position);
-            if (sun_v > 0.0) PtCount(59u);
-            float sun_ramp = saturate(sun_cos * 4.0);
-            if (g_restir.sun_bands != 0u) {
-              sun_ramp = floor(sun_ramp * float(g_restir.sun_bands) + 0.5) / float(g_restir.sun_bands);
-            }
-            sun_x = lerp(saturate(sun_cos), sun_ramp, g_restir.sun_toon) * sun_v * g_restir.sun_intensity;
-          }
-        }
-        const float3 fill = min(g_pt_scene_shadow, 1.0) * g_restir.sun_fill_scale;
-        lit = hit_surface.material.diffuseAlbedo * g_pt_sun_color * (fill + (1.0 - fill) * sun_x) + lamp_lit;
-        if ((g_refl_flags & 64u) != 0u) {
-          // A48b B1: one full-length cosine bounce (SHARC if valid, else NEE2 + probe), floored by the authored probe.
-          const float2 u2 = float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
-          float bounce_pdf;
-          const float3 dir2 = TangentToWorld(hit_surface, SampleCosHemisphere(u2, bounce_pdf));
-          PtCount(60u);
-          g_rt12_dynamic_mask = g_dynamic_on != 0u ? RT12_MASK_DYNAMIC : 0u;
-          const WorldTraceHit hit2 = TraceWorldRayDxr(hit_surface.worldPos + hit_surface.normal * g_env_bias, dir2,
-                                                      1e-3, g_ray_max, false, bounce_view, refl_counters);
-          float3 l2 = 0.0;
-          if (hit2.prim == 0xFFFFFFFFu) {
-            l2 = PtSky(dir2);
-          } else {
-            const RAB_Surface s2 = PtHitSurface(hit2, dir2);
-            float3 cached = 0.0;
-            if (g_sharc_enabled != 0u
-                && SharcGetCachedRadiance(PtSharcParameters(),
-                                          PtSharcHit(s2.worldPos, s2.normal, dir2, s2.material.diffuseAlbedo),
-                                          cached, false)
-                && all(isfinite(cached))) {
-              PtCount(61u);
-              l2 = max(cached, 0.0);
-            } else {
-              PtCount(62u);
-              if ((g_refl_flags & 128u) != 0u) {
-                float3 sun2 = 0.0;
-                const float sun2_cos = dot(s2.normal, g_pt_sun_dir);
-                if (sun2_cos > 0.0 && any(g_pt_sun_color > 0.0)) {
-                  const RAB_LightInfo sun2_info = RAB_LoadLightInfo(g_lamp_count, false);
-                  if (sun2_info.index != RTXDI_LIGHT_TABLE_INVALID_INDEX) {
-                    const float2 sun2_uv = float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
-                    const RAB_LightSample sun2_sample = RAB_SamplePolymorphicLight(sun2_info, s2, sun2_uv);
-                    RAB_Surface sun2_surface = s2;
-                    sun2_surface.flags |= 4u;
-                    const float sun2_v = PtLightVisibility(sun2_surface, sun2_sample.position);
-                    sun2 = max(g_pt_sun_color, 0.0) * (sun2_cos * sun2_v * g_restir.sun_intensity);
-                  }
-                }
-                uint bounce_lamp_index;
-                l2 = s2.material.diffuseAlbedo
-                     * (PtReflectionLamps(s2, refl_rng, bounce_lamp_index) + sun2 + PtSky(s2.normal));
-              } else {
-                RTXDI_SampledLightData nee2_data;
-                float nee2_pdf, scatter2_pdf;
-                RAB_LightSample nee2_sample;
-                float3 nee2 = 0.0;
-                PtSampleNee(s2, refl_rng, nee2, nee2_data, nee2_pdf, scatter2_pdf, nee2_sample, true, true);
-                l2 = nee2 + s2.material.diffuseAlbedo * PtSky(s2.normal);
-              }
-            }
-          }
-          const float3 probe_floor =
-              hit_surface.material.diffuseAlbedo * PtSky(hit_surface.normal) * g_restir.refl_gi_floor;
-          lit += max(hit_surface.material.diffuseAlbedo * l2, probe_floor);
-        } else if ((g_refl_flags & 16u) != 0u) {
-          const float2 u2 = float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));
-          float bounce_pdf;
-          const float3 dir2 = TangentToWorld(hit_surface, SampleCosHemisphere(u2, bounce_pdf));
-          const float radius = g_restir.refl_ao_radius;
-          PtCount(55u);
-          const WorldTraceHit hit2 = TraceWorldRayDxr(hit_surface.worldPos + hit_surface.normal * g_env_bias, dir2,
-                                                      1e-3, radius, false, bounce_view, refl_counters);
-          float ao = 1.0;
-          if (hit2.prim == 0xFFFFFFFFu) {
-            PtCount(57u);
-          } else {
-            PtCount(56u);
-            ao = saturate(hit2.t / radius);
-          }
-          lit += hit_surface.material.diffuseAlbedo * PtSky(hit_surface.normal) * ao;
-        } else {
-          lit += hit_surface.material.diffuseAlbedo * PtSky(hit_surface.normal);
-        }
-      }
-      lit *= sparse_scale;
-      sum += g_refl_sample_clamp > 0.0 ? min(lit, g_refl_sample_clamp) : lit;
-      distance += hit.t;
-    }
-    float3 rgb = PtInvalidPixelGuard(sum / float(max(g_samples, 1u))) * g_refl_intensity;
+    float3 rgb = PtInvalidPixelGuard(PtTraceDesignAReflection(surface, id.xy, sparse_scale, false, false, distance)
+                                     / float(max(g_samples, 1u))) * g_refl_intensity;
     if (direct && reservoir.pathLength == 2u) {
       // A19: demodulate by the Fresnel the lobe evaluated (Schlick at v.h), not F0; the game applies its own Fresnel.
       const float3 f = Schlick_Fresnel(surface.material.specularF0,
