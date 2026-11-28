@@ -73,11 +73,15 @@ struct AlbedoMaterialGPU {
     uint slice;
     float2 scroll;
     uint swizzle;
-    uint bindless_slot;  // A55: heap index of the bindless mirror (0 = none); not sampled yet
+    uint bindless_slot;  // A55: heap index of the bindless mirror (0 = none); sampled when g_albedo_mode is 1 (M2)
     float planar;
     uint bindless_meta;  // A55: mip count bits 0..3, top width - 1 bits 4..17, top height - 1 bits 18..31
     uint pad;
 };
+// A55 M2: bindless albedo region of the PT heap (= bindless_albedo.hpp, rtxdi_contract.cpp static_asserts); samplers u + 4 * v.
+static const uint kPtBindlessAlbedoBase = 480u;
+static const uint kPtBindlessAlbedoCapacity = 2048u;
+static const uint kPtBindlessAlbedoSamplers = 16u;
 Texture2DArray<float4> g_albedo_atlas : register(t58);
 StructuredBuffer<AlbedoMaterialGPU> g_albedo_materials : register(t59);
 RWTexture2D<float4> g_pt_debug_value : register(u14);
@@ -102,7 +106,7 @@ StructuredBuffer<uint4> g_rt12_dynamic_attributes : register(t60);  // A44a: per
 #define RTXDI_SPATIAL_NEIGHBOR_SELECTION_BUFFER g_pt_neighbor_selection
 ConstantBuffer<PtRestirConstants> g_restir : register(b1);
 // g_refl_enabled: 1 while PT reflection is on (formerly the reflection sample count; A14.1).
-cbuffer PtParams : register(b0) {  // order = params[] in pt_rt12.hpp (50 dwords)
+cbuffer PtParams : register(b0) {  // order = params[] in pt_rt12.hpp (56 dwords)
   uint2 g_size; uint g_frame; uint g_samples; uint g_max_bounces; uint g_roulette; uint g_roulette_min_bounce;
   uint g_lamp_count; uint g_sun_casters_only; uint g_dynamic_on; float g_ray_max; float g_env_bias; float g_char_bias;
   float g_lamp_clearance; float g_sky_intensity; uint g_sharc_enabled;
@@ -119,6 +123,9 @@ cbuffer PtParams : register(b0) {  // order = params[] in pt_rt12.hpp (50 dwords
   uint g_regir_enabled;
   uint g_learned_albedo;  // A42c: learned albedo memory on (1)
   uint g_atlas_calibration;  // A48c: learned per-material atlas calibration on (1)
+  uint g_albedo_mode;  // A55 M2: 0 legacy atlas, 1 bindless mirrors
+  float g_bindless_lod_bias;  // A55 M2: mip bias of bindless samples, [-2, 2]
+  uint g_albedo_pad0; uint g_albedo_pad1; uint g_albedo_pad2;
 };
 uint PtHash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
 bool PtSparseSelected(uint2 pixel) { return uint(asfloat(g_pt_noise.Load(int3((pixel.x + 53u) % 128u, (pixel.y + 91u) % 128u + 128u * (g_frame % 32u), 0)).x) * 256.0) < g_sparse_levels; }
@@ -359,8 +366,10 @@ float PtAtlasAddress(float t, uint mode) {
 // steep face (|N.y| < 0.5) of one returns false: a planar XZ projection streaks there, a multi-layer blend shows its rock layer.
 // unsliced (A53, debug views): PT_REFL_WORLD_SOURCE_UNSLICED_ALPHA or _NO_UV when a static instance has no atlas material
 // for that reason (counters 46, 47), else PT_REFL_WORLD_SOURCE_FALLBACK.
-bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint prim, uint vertex, float2 bary, out float3 albedo,
-                   out uint material_index, out bool layered, out uint unsliced) {
+// A55 M2: g_albedo_mode 1 samples the material's bindless mirror instead (counters 80 hits, 82 invalid slot, 83 LOD sum
+// x 256), with a mip from hit_dist (camera distance of the hit); mode 0 reads the atlas (counter 81).
+bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint prim, uint vertex, float2 bary, float hit_dist,
+                   out float3 albedo, out uint material_index, out bool layered, out uint unsliced) {
   albedo = 0.0;
   material_index = 0u;
   layered = false;
@@ -426,6 +435,28 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
     }
   }
   if (!all(isfinite(uv))) return false;
+  if (g_albedo_mode != 0u) {
+    if (material.bindless_slot < kPtBindlessAlbedoBase || material.bindless_slot >= kPtBindlessAlbedoBase + kPtBindlessAlbedoCapacity
+        || material.bindless_meta == 0u) {
+      PtCount(82u);
+      return false;
+    }
+    const uint mips = material.bindless_meta & 15u;
+    const float texture_size = (float)max((material.bindless_meta >> 4) & 0x3FFFu, (material.bindless_meta >> 18) & 0x3FFFu) + 1.0;
+    // One pixel spans about hit_dist / height metres; one UV unit is taken as one metre.
+    const float lod = clamp(log2(max(hit_dist, 1e-3) * texture_size / (float)max(g_size.y, 1u)) + g_bindless_lod_bias,
+                            0.0, (float)max(mips, 1u) - 1.0);
+    const uint sampler_index = ((material.swizzle >> 1) & 3u) + 4u * ((material.swizzle >> 3) & 3u);
+    const Texture2D<float4> mirror = ResourceDescriptorHeap[NonUniformResourceIndex(material.bindless_slot)];
+    const SamplerState mirror_sampler = SamplerDescriptorHeap[NonUniformResourceIndex(sampler_index)];
+    albedo = saturate(mirror.SampleLevel(mirror_sampler, float2(uv.x + material.scroll.x, 1.0 - (uv.y + material.scroll.y)), lod).rgb);
+    if ((material.swizzle & 1u) != 0u) albedo = albedo.rrr;  // cb_tex_swizzle bit 0: a single-channel texture
+    PtCount(80u);
+    uint previous;
+    InterlockedAdd(g_pt_counters[83u], uint(lod * 256.0 + 0.5), previous);
+    material_index = material1 - 1u;
+    return true;
+  }
   uint atlas_width;
   uint atlas_height;
   uint atlas_slices;
@@ -450,6 +481,7 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
   const float3 c11 = g_albedo_atlas.Load(int4(x1, y1, material.slice, 0)).rgb;
   albedo = saturate(lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y));
   if ((material.swizzle & 1u) != 0u) albedo = albedo.rrr;  // cb_tex_swizzle bit 0: a single-channel texture
+  PtCount(81u);
   material_index = material1 - 1u;
   return true;
 }
@@ -559,7 +591,7 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
               && isfinite(m.lamp_scale) && m.emissive_unlit <= 0.0 && m.glow_mul <= 0.0) {
             if (g_trace_instances[instance].header.w != 0.0) {
               // A50 M1 / A51: planar and multi-layer materials never learn: the atlas holds only their base layer.
-              if (!PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_texel, material, atlas_layered,
+              if (!PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, camera_distance, atlas_texel, material, atlas_layered,
                                  atlas_unsliced)
                   || atlas_layered) material = 0xFFFFFFFFu;
             }
@@ -644,7 +676,7 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
     // character constants on every path, as PtGBufferMaterialFrom writes them.
     PtCount(42u);
     m.character = true; m.roughness = g_mat_char_roughness; m.f0 = g_mat_char_f0;
-    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_albedo, atlas_material, atlas_layered, world_reason)) {
+    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, length(position - g_sharc_camera), atlas_albedo, atlas_material, atlas_layered, world_reason)) {
       PtCount(41u);
       PtCount(51u);
       m.albedo = atlas_albedo;
@@ -653,7 +685,7 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
       return m;
     }
   } else {
-    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_albedo, atlas_material, atlas_layered, world_reason)) {
+    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, length(position - g_sharc_camera), atlas_albedo, atlas_material, atlas_layered, world_reason)) {
       PtCount(41u);
       PtMaterial cached;
       const bool cache_hit = PtCacheMaterial(position, nh, cached);

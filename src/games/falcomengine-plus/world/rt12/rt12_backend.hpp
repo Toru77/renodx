@@ -321,8 +321,10 @@ inline bool Rt12PtDescriptorIsUav(uint32_t index) {
   }
   return false;
 }
-inline constexpr uint32_t kRt12PtConstants = 52u;  // = PtParams cbuffer (world_pt_common.hlsli), 16-byte padded
-inline constexpr uint32_t kRt12PtCounters = 80u;  // GPU PT counters (uint32 each), world_pt_common.hlsli g_pt_counters
+inline constexpr uint32_t kRt12PtConstants = 56u;  // = PtParams cbuffer (world_pt_common.hlsli), 16-byte padded
+static_assert((kRt12PtConstants % 4u) == 0u && kRt12PtConstants + 3u <= 64u,
+              "PT root signature: constants + 1 table + 1 root CBV within 64 DWORDs");
+inline constexpr uint32_t kRt12PtCounters = 96u;  // GPU PT counters (uint32 each), world_pt_common.hlsli g_pt_counters
 inline constexpr uint32_t kRt12ReGirDescriptors = 5u;
 inline constexpr uint32_t kRt12ReGirPasses = 3u;
 inline constexpr uint32_t kRt12ReGirConstants = 2u;
@@ -429,6 +431,7 @@ struct Rt12PtState {
   // A48c: uint4 per albedo material (u20); recreated (zeroed) when the albedo atlas texture it was learned against changes.
   Microsoft::WRL::ComPtr<ID3D12Resource> atlas_calib;
   ID3D12Resource* atlas_calib_source = nullptr;
+  bool atlas_calib_bindless = false;  // A55 M2: albedo mode the calibration was learned in
   std::bitset<kAlbedoMaterials> atlas_calib_clear;  // A50 M1: released albedo materials whose entries the next trace zeroes
   uint32_t material_capacity = 0u, material_failed_capacity = 0u;
   bool material_clear = true;
@@ -2180,7 +2183,8 @@ inline void OnPresent(reshade::api::device* device) {
   }
   UpdatePanel([sanitized_total](Rt12Panel& p) { p.sanitized_triangles = sanitized_total; });
   const bool materials_copy = s.materials_dirty;
-  const bool albedo_materials_copy = s.albedo_materials_dirty && s.albedo_materials && s.albedo_atlas.texture12;
+  const bool albedo_materials_copy = s.albedo_materials_dirty && s.albedo_materials
+                                     && (s.albedo_atlas.texture12 || s.bindless_supported);
 
   // 6. CPU-side changes: a store reset empties the scene, retired slots drop their BLAS.
   const uint32_t saved_mesh_count = s.mesh_count;

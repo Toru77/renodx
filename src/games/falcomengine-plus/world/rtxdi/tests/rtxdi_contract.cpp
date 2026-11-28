@@ -1,6 +1,7 @@
 #include "../rtxdi_contract.h"
 #include "../../pt/pt_regir_contract.hpp"
 #include "../../bvh/alpha_atlas.hpp"
+#include "../../bvh/bindless_albedo.hpp"
 #include "../rtxdi_camera_qualification.hpp"
 #include "../rtxdi_config.hpp"
 #include "../rtxdi_debug_layout.h"
@@ -934,6 +935,17 @@ int main() {
     table->Release(static_cast<uint32_t>(bindless));
     if (table->used != 2u || !table->released.test(static_cast<uint32_t>(bindless))
         || table->entries[bindless].gpu.bindless_slot != 0u) return EXIT_FAILURE;
+  }
+  {
+    // A55 M2: world_pt_common.hlsli kPtBindlessAlbedoBase / Capacity / Samplers and its bindless_meta unpack.
+    static_assert(falcom_world::kBindlessAlbedoHeapBase == 480u && falcom_world::kBindlessAlbedoCapacity == 2048u
+                  && falcom_world::kBindlessAlbedoSamplers == 16u);
+    for (const std::array<uint32_t, 3>& case_mwh : {std::array<uint32_t, 3>{1u, 1u, 1u}, std::array<uint32_t, 3>{10u, 512u, 256u},
+                                                   std::array<uint32_t, 3>{15u, 16384u, 16384u}, std::array<uint32_t, 3>{11u, 1024u, 2048u}}) {
+      const uint32_t meta = falcom_world::PackBindlessAlbedoMeta(case_mwh[0], case_mwh[1], case_mwh[2]);
+      if (meta == 0u || (meta & 15u) != case_mwh[0] || ((meta >> 4) & 0x3FFFu) + 1u != case_mwh[1]
+          || ((meta >> 18) & 0x3FFFu) + 1u != case_mwh[2]) return EXIT_FAILURE;
+    }
   }
   if (validate_alpha_uv(1u, false, 1.f, 1u, 0u, 0u, 0u, &alpha_uv_base) != AlphaUvRangeStatus::Valid
       || alpha_uv_base != 0u

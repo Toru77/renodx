@@ -64,6 +64,8 @@ inline float g_pt_material_enabled = 1.f, g_pt_material_rate = 4.f, g_pt_materia
 inline float g_pt_material_atlas = 1.f;  // capture t0 and UVs of static meshes into the albedo atlas
 inline float g_pt_albedo_atlas_preset = 2.f;  // A43b: kAlbedoAtlasPresets index (0 = 128 x 512, 1 = 256 x 256, 2 = 256 x 512; A52 default 2)
 inline float g_pt_bindless_mip_cap = 1.f;  // A55 M1: kBindlessMipCaps index (0 = 256, 1 = 512, 2 = 1024, 3 = full); read-only
+inline float g_pt_albedo_mode = 0.f;  // A55 M2: 0 = legacy atlas, 1 = bindless mirrors (needs bindless support)
+inline float g_pt_bindless_lod_bias = 0.f;  // A55 M2: mip bias of bindless albedo samples, [-2, 2]
 inline float g_pt_learned_albedo = 1.f;  // A42c: learned albedo memory for characters and unsliced static surfaces
 inline float g_pt_atlas_calibration = 1.f;  // A48c: learned per-material calibration of static atlas hits
 inline constexpr uint32_t kPtMaterialValueStride = 16u;
@@ -133,6 +135,7 @@ inline const char* PtReasonName(PtReason r) {
 struct PtPanel {
   PtReason reason = PtReason::Off;
   bool bindless_supported = false;  // A55 M1: the PT root signature indexes the descriptor heaps (SM 6.6, tier 3)
+  bool bindless_active = false;  // A55 M2: effective albedo mode is bindless
   PtSparsePolicy sparse_policy = {256u, PtSparseDenseReason::Disabled};
   bool sparse_requested = false, sparse_adaptive = false;
   bool sparse_reflections_requested = false, sparse_reflections_effective = false;
@@ -179,6 +182,8 @@ struct PtPanel {
   uint32_t gpu_calib_dark_skips = 0u, gpu_mean_tint_applied = 0u;  // A53: counters 74-75
   uint32_t gpu_refl_normal_gbuffer = 0u, gpu_refl_normal_cache = 0u, gpu_refl_normal_geo = 0u;  // A53: counters 76-78
   uint32_t gpu_layered_cache_misses = 0u;  // A53: counter 79
+  uint32_t gpu_bindless_hits = 0u, gpu_legacy_hits = 0u, gpu_bindless_invalid = 0u, gpu_bindless_lod_sum = 0u;  // A55 M2: counters 80-83
+  uint32_t water_bindless_hits = 0u, water_legacy_hits = 0u, water_bindless_invalid = 0u, water_bindless_lod_sum = 0u;
   uint32_t regir_eligible = 0u, regir_lookups = 0u, regir_matches = 0u, regir_misses = 0u;
   uint32_t regir_invalid_headers = 0u, regir_invalid_slots = 0u, regir_selections = 0u;
   uint32_t gpu_initial_valid = 0u, gpu_path_len2 = 0u, gpu_path_len3plus = 0u, gpu_nee_connected = 0u;
@@ -301,6 +306,10 @@ inline void DrawPtPanel() {
               p.gpu_cache_coarse_hits, p.gpu_cache_far_hits, p.gpu_emissive_hits);
   ImGui::Text("atlas calib dark skips %u; mean tint applied %u; layered cache misses %u", p.gpu_calib_dark_skips,
               p.gpu_mean_tint_applied, p.gpu_layered_cache_misses);
+  ImGui::Text("albedo mode: %s; bindless hits %u; legacy hits %u; invalid slot %u; mean lod %.2f",
+              p.bindless_active ? "bindless" : "legacy atlas", p.gpu_bindless_hits, p.gpu_legacy_hits,
+              p.gpu_bindless_invalid,
+              p.gpu_bindless_hits != 0u ? static_cast<float>(p.gpu_bindless_lod_sum) / (256.f * p.gpu_bindless_hits) : 0.f);
   ImGui::Text("refl normal: gbuffer %u; cache %u; geo %u", p.gpu_refl_normal_gbuffer, p.gpu_refl_normal_cache,
               p.gpu_refl_normal_geo);
   ImGui::Text("energy by length: 2 / 3 / 4-5 / 6+: %u / %u / %u / %u", p.gpu_energy_len2, p.gpu_energy_len3,

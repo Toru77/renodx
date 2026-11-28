@@ -2193,6 +2193,34 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .is_visible = visible,
   });
   settings->push_back(new Setting{
+      .key = "PtAlbedoMode",
+      .binding = &pt::g_pt_albedo_mode,
+      .value_type = SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "Albedo Source",
+      .section = "Path Tracing",
+      .tooltip = "Where off-screen hits read albedo (A55). Legacy Atlas: the material atlas slices. Bindless: the full-mip bindless mirrors of the same textures (needs SM 6.6 and resource binding tier 3, else the atlas is used).",
+      .labels = {"Legacy Atlas", "Bindless"},
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%d",
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
+      .key = "PtBindlessLodBias",
+      .binding = &pt::g_pt_bindless_lod_bias,
+      .value_type = SettingValueType::FLOAT,
+      .default_value = 0.f,
+      .label = "Bindless LOD Bias",
+      .section = "Path Tracing",
+      .tooltip = "Mip bias of bindless albedo samples (A55): negative is sharper, positive is softer.",
+      .min = -2.f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_enabled = []() { return pt::g_pt_albedo_mode > 0.5f; },
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
       .key = "PtLearnedAlbedo",
       .binding = &pt::g_pt_learned_albedo,
       .value_type = SettingValueType::BOOLEAN,

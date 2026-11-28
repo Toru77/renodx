@@ -335,6 +335,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     std::lock_guard lock(pt::g_pt_panel_mutex);
     if (pt::g_pt_panel.regir_counts_generation != s.generation) pt::g_pt_panel.regir_counts_available = false;
     pt::g_pt_panel.bindless_supported = s.bindless_supported;
+    pt::g_pt_panel.bindless_active = s.bindless_supported && pt::g_pt_albedo_mode > 0.5f;
   }
   for (uint32_t i = 0u; i < kRt12Slots; ++i) {
     if (!r.regir_counts_pending[i] || r.regir_counts_fence[i] > completed) continue;
@@ -457,6 +458,10 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_refl_normal_cache = values[77];
           pt::g_pt_panel.gpu_refl_normal_geo = values[78];
           pt::g_pt_panel.gpu_layered_cache_misses = values[79];
+          pt::g_pt_panel.gpu_bindless_hits = values[80];
+          pt::g_pt_panel.gpu_legacy_hits = values[81];
+          pt::g_pt_panel.gpu_bindless_invalid = values[82];
+          pt::g_pt_panel.gpu_bindless_lod_sum = values[83];
           pt::g_pt_panel.sparse_sample_active = r.counter_sparse[i];
           pt::g_pt_panel.sparse_selected = values[7];
           pt::g_pt_panel.sparse_valid = values[8];
@@ -1016,7 +1021,9 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   set_srv(2u, mesh_table, Rt12BufferSrv(sizeof(bvh::WorldMeshGPU), mesh_count));
   set_srv(3u, scene.instance_table.Get(), Rt12BufferSrv(sizeof(bvh::WorldInstanceGPU), scene.instance_count));
   set_srv(4u, uv_arena, Rt12BufferSrv(kRt12ArenaStride[kRt12ArenaUvs], uv_count));
-  const bool albedo_on = pt::g_pt_material_atlas > 0.5f && s.albedo_atlas.texture12 != nullptr && s.albedo_materials != nullptr;
+  const bool bindless_active = s.bindless_supported && pt::g_pt_albedo_mode > 0.5f;
+  const bool albedo_on = pt::g_pt_material_atlas > 0.5f && (s.albedo_atlas.texture12 != nullptr || bindless_active)
+                         && s.albedo_materials != nullptr;
   ID3D12Resource* const albedo_texture = albedo_on ? s.albedo_atlas.texture12.Get() : nullptr;
   D3D12_SHADER_RESOURCE_VIEW_DESC atlas_srv = {};
   atlas_srv.Format = DXGI_FORMAT_R32_UINT;
@@ -1039,7 +1046,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   // A53: one PtAtlasCalib entry (world_pt_common.hlsli) per albedo material.
   constexpr uint32_t kPtAtlasCalibStride = 32u;
   const bool calib_wanted = mat_on && albedo_on && pt::g_pt_atlas_calibration > 0.5f;
-  if (calib_wanted && r.atlas_calib_source != albedo_texture) {
+  if (calib_wanted && (r.atlas_calib_source != albedo_texture || r.atlas_calib_bindless != bindless_active)) {
     RetireObject(s, s.last_signal, r.atlas_calib);
     const HRESULT calib_hr = CreateRt12Buffer(s.device12.Get(), D3D12_HEAP_TYPE_DEFAULT, uint64_t{kAlbedoMaterials} * kPtAtlasCalibStride,
                                               D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, r.atlas_calib);
@@ -1050,6 +1057,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
                     + "; atlas calibration off until the atlas changes");
     }
     r.atlas_calib_source = albedo_texture;
+    r.atlas_calib_bindless = bindless_active;
   }
   ID3D12Resource* const atlas_calib = calib_wanted ? r.atlas_calib.Get() : nullptr;
   D3D12_SHADER_RESOURCE_VIEW_DESC tlas_srv = {};
@@ -1396,7 +1404,9 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
       pt::g_pt_sharc_firefly_clamp_enabled > 0.5f ? 1u : 0u,  // [44] SHARC update clamp on, [45] its limit (multiple of the cell mean)
       std::bit_cast<uint32_t>(rtxdi::FiniteClamped(pt::g_pt_sharc_firefly_clamp, 10.f, 1.f, 100.f)),
       sparse_requested ? sparse_policy.levels : 0u, sparse_policy.dense_reason == pt::PtSparseDenseReason::None ? 1u : 0u,
-      regir_on ? 1u : 0u, pt::g_pt_learned_albedo > 0.5f ? 1u : 0u, atlas_calib ? 1u : 0u, 0u};
+      regir_on ? 1u : 0u, pt::g_pt_learned_albedo > 0.5f ? 1u : 0u, atlas_calib ? 1u : 0u,
+      bindless_active ? 1u : 0u,  // [51] albedo mode, [52] bindless LOD bias, [53..55] padding
+      std::bit_cast<uint32_t>(rtxdi::FiniteClamped(pt::g_pt_bindless_lod_bias, 0.f, -2.f, 2.f)), 0u, 0u, 0u};
   const bool rr = rr::RrRequested() && rr::RrOwnsDenoise();
   const uint32_t resampling_mode = (std::clamp)(static_cast<uint32_t>(pt::g_restir_resampling), 0u, 3u);
   r.restir->SetFrameIndex(frame);
@@ -1964,6 +1974,10 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
         pt::g_pt_panel.water_cache_coarse_hits = values[71];
         pt::g_pt_panel.water_cache_far_hits = values[72];
         pt::g_pt_panel.water_emissive_hits = values[73];
+        pt::g_pt_panel.water_bindless_hits = values[80];
+        pt::g_pt_panel.water_legacy_hits = values[81];
+        pt::g_pt_panel.water_bindless_invalid = values[82];
+        pt::g_pt_panel.water_bindless_lod_sum = values[83];
         r.water_counter_published_frame = r.water_counter_frame[i];
       }
       r.water_counter_pending[i] = false;

@@ -1305,14 +1305,19 @@ int main() {
         D3D12_DESCRIPTOR_RANGE bindless_range = {};
         bindless_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         bindless_range.NumDescriptors = 1;
-        D3D12_ROOT_PARAMETER bindless_params[2] = {};
+        // A55 M2: the PT root signature shape: 56 root constants (kRt12PtConstants) + 1 table + 1 root CBV = 59/64 DWORDs.
+        constexpr UINT kPtRootConstants = 56;
+        static_assert(kPtRootConstants + 1 + 2 == 59 && kPtRootConstants + 1 + 2 <= 64);
+        D3D12_ROOT_PARAMETER bindless_params[3] = {};
         bindless_params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        bindless_params[0].Constants.Num32BitValues = 4;
+        bindless_params[0].Constants.Num32BitValues = kPtRootConstants;
         bindless_params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         bindless_params[1].DescriptorTable.NumDescriptorRanges = 1;
         bindless_params[1].DescriptorTable.pDescriptorRanges = &bindless_range;
+        bindless_params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        bindless_params[2].Descriptor.ShaderRegister = 1;
         D3D12_ROOT_SIGNATURE_DESC bindless_root_desc = {};
-        bindless_root_desc.NumParameters = 2;
+        bindless_root_desc.NumParameters = 3;
         bindless_root_desc.pParameters = bindless_params;
         bindless_root_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;

@@ -190,6 +190,14 @@ inline std::string SerializePtReport() {
         << bindless.immutable_sources << "; create/handle/open failures " << bindless.create_failures << "/"
         << bindless.handle_failures << "/" << bindless.open_failures << "; capacity refused " << bindless.capacity_refused
         << "\n";
+    out << "albedo mode: " << (p.bindless_active ? "bindless" : "legacy atlas") << " (setting " << g_pt_albedo_mode
+        << "); lod bias " << g_pt_bindless_lod_bias << "; bindless hits " << p.gpu_bindless_hits << "; legacy hits "
+        << p.gpu_legacy_hits << "; invalid slot " << p.gpu_bindless_invalid << "; mean lod "
+        << (p.gpu_bindless_hits != 0u ? static_cast<double>(p.gpu_bindless_lod_sum) / (256.0 * p.gpu_bindless_hits) : 0.0)
+        << "; water bindless/legacy/invalid " << p.water_bindless_hits << "/" << p.water_legacy_hits << "/"
+        << p.water_bindless_invalid << "; water mean lod "
+        << (p.water_bindless_hits != 0u ? static_cast<double>(p.water_bindless_lod_sum) / (256.0 * p.water_bindless_hits) : 0.0)
+        << "\n";
   }
   out << "refl ao: rays " << p.gpu_refl_ao_rays << "; occluded " << p.gpu_refl_ao_occluded << "; open "
       << p.gpu_refl_ao_open << "\n";
