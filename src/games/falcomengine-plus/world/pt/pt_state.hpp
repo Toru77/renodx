@@ -53,6 +53,7 @@ inline float g_pt_sharc_enabled = 1.f, g_pt_sharc_accumulation_frames = 32.f, g_
 inline float g_pt_sharc_radiance_scale = 100000.f;
 inline float g_pt_sharc_min_bounce = 1.f;
 inline float g_pt_debug_channel = static_cast<float>(PT_DEBUG_CHANNEL_UCW);  // session-only PT ReSTIR view channel
+inline float g_pt_refl_world_channel = static_cast<float>(PT_REFL_WORLD_CHANNEL_ALBEDO);  // A53: session-only PT Reflection World channel
 inline uint32_t g_pt_sharc_reset_request = 0u;  // bumped by the Clear SHARC Cache button
 inline constexpr uint32_t kPtSharcGapFrames = 5u;           // frames without a SHARC trace that clear it (addon.cpp:539 uses 5)
 inline constexpr uint32_t kPtSharcMaxUpdatePaths = 82944u;  // OpenRemix options.h:346 (1920x1080 at downscale 5)
@@ -173,6 +174,9 @@ struct PtPanel {
   uint32_t gpu_calib_writes = 0u, gpu_calib_applied = 0u;
   uint32_t gpu_planar_cache_hits = 0u, gpu_planar_steep_rejects = 0u, gpu_calib_rejects = 0u;  // A50 M1: counters 67-69
   uint32_t gpu_cache_fine_hits = 0u, gpu_cache_coarse_hits = 0u, gpu_cache_far_hits = 0u, gpu_emissive_hits = 0u;  // A52: counters 70-73
+  uint32_t gpu_calib_dark_skips = 0u, gpu_mean_tint_applied = 0u;  // A53: counters 74-75
+  uint32_t gpu_refl_normal_gbuffer = 0u, gpu_refl_normal_cache = 0u, gpu_refl_normal_geo = 0u;  // A53: counters 76-78
+  uint32_t gpu_layered_cache_misses = 0u;  // A53: counter 79
   uint32_t regir_eligible = 0u, regir_lookups = 0u, regir_matches = 0u, regir_misses = 0u;
   uint32_t regir_invalid_headers = 0u, regir_invalid_slots = 0u, regir_selections = 0u;
   uint32_t gpu_initial_valid = 0u, gpu_path_len2 = 0u, gpu_path_len3plus = 0u, gpu_nee_connected = 0u;
@@ -253,8 +257,10 @@ inline void DrawPtPanel() {
   ImGui::Text("Material cache: %s  capacity 2^%u  write 1/%u px  clears %llu (last: %s)", p.mat_on ? "on" : "off",
               p.mat_capacity_log2, p.mat_rate * p.mat_rate, static_cast<unsigned long long>(p.mat_clears), p.mat_clear_reason);
   ImGui::Text("Reflection: %s", p.refl_on ? "on" : "off");
-  ImGui::Text("debug view: %s | channel: %s", kRtxdiDebugViewNames[(std::min)(p.debug_view, PT_DEBUG_VIEW_FINAL_SPECULAR)],
-              kPtDebugChannelNames[(std::min)(p.debug_channel, PT_DEBUG_CHANNEL_INITIAL_VS_REUSED)]);
+  ImGui::Text("debug view: %s | channel: %s", kRtxdiDebugViewNames[(std::min)(p.debug_view, PT_DEBUG_VIEW_REFLECTION_WORLD)],
+              p.debug_view == PT_DEBUG_VIEW_REFLECTION_WORLD
+                  ? kPtReflWorldChannelNames[(std::min)(p.debug_channel, PT_REFL_WORLD_CHANNEL_HIT_ALBEDO)]
+                  : kPtDebugChannelNames[(std::min)(p.debug_channel, PT_DEBUG_CHANNEL_INITIAL_VS_REUSED)]);
   static const char* interval_names[] = {"ReGIR register", "ReGIR weights", "ReGIR build", "PT trace"};
   for (uint32_t pass = 0u; pass < 2u; ++pass) {
     for (uint32_t interval = 0u; interval < 4u; ++interval) {
@@ -291,6 +297,10 @@ inline void DrawPtPanel() {
               p.gpu_calib_applied, p.gpu_calib_rejects, p.gpu_planar_cache_hits, p.gpu_planar_steep_rejects);
   ImGui::Text("material cache hits: fine %u; coarse %u; far %u; emissive refl hits %u", p.gpu_cache_fine_hits,
               p.gpu_cache_coarse_hits, p.gpu_cache_far_hits, p.gpu_emissive_hits);
+  ImGui::Text("atlas calib dark skips %u; mean tint applied %u; layered cache misses %u", p.gpu_calib_dark_skips,
+              p.gpu_mean_tint_applied, p.gpu_layered_cache_misses);
+  ImGui::Text("refl normal: gbuffer %u; cache %u; geo %u", p.gpu_refl_normal_gbuffer, p.gpu_refl_normal_cache,
+              p.gpu_refl_normal_geo);
   ImGui::Text("energy by length: 2 / 3 / 4-5 / 6+: %u / %u / %u / %u", p.gpu_energy_len2, p.gpu_energy_len3,
               p.gpu_energy_len4_5, p.gpu_energy_len6plus);
   ImGui::Text("first hit (PT SHARC view): cached lum %u | traced lum %u", p.gpu_sharc_first_hit_cached_lum,

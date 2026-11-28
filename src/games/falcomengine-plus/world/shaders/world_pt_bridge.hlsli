@@ -294,8 +294,9 @@ bool RAB_GetNeighborSelectionSurface(int2 pixel, out float3 worldNormal, out flo
 void RAB_LastBounceDenoiserCallback(float3 lightPos, RAB_Surface surface, inout RAB_PathTracerUserData ptud) {}
 void RAB_ReconnectionDenoiserCallback(RTXDI_PTReservoir reservoir, RAB_Surface surface, inout RAB_PathTracerUserData ptud) {}
 
+// allow_gbuffer (A53): false takes the off-screen material even where the hit is visible (reflection-world debug view).
 RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float distance, float3 dir,
-                         uint instance, uint mesh, uint prim, float2 bary) {
+                         uint instance, uint mesh, uint prim, float2 bary, bool allow_gbuffer) {
   RAB_Surface s = (RAB_Surface)0;
   s.flags = 1u;
   s.worldPos = position;
@@ -325,9 +326,11 @@ RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float dist
     if (usable != 0u && smooth_length > 1e-4 && abs(facing) > 0.1 && dot(shading, dir) < 0.0) s.normal = shading;
   }
   s.viewDir = -dir;
-  const PtMaterial m = PtHitMaterial(position, s.geoNormal, instance, mesh, prim, vertex, bary);
+  const PtMaterial m = PtHitMaterial(position, s.geoNormal, instance, mesh, prim, vertex, bary, allow_gbuffer);
   // A52: a static or foliage hit shades with the cache's G-buffer shading normal unless it faces away from the hit side;
   // characters keep the vertex normal above. An alpha-tested hit without one is a leaf card for the reflection sun term.
+  // A53: an on-screen hit carries its pixel's decoded shading normal (PtGBufferMaterialFrom), so both sides of the screen
+  // edge take this same path.
   const bool cached_normal = mesh != DYNAMIC_MESH_MARKER && !m.character && dot(m.normal, m.normal) > 0.5
                              && dot(m.normal, s.geoNormal) > -0.25;
   if (cached_normal) s.normal = m.normal;
@@ -351,10 +354,10 @@ RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float dist
   return s;
 }
 RAB_Surface PtHitSurface(WorldTraceHit hit, float3 dir) {
-  return PtHitSurface(hit.position, hit.normal, hit.vertex, hit.t, dir, hit.instance, hit.mesh, hit.prim, hit.bary);
+  return PtHitSurface(hit.position, hit.normal, hit.vertex, hit.t, dir, hit.instance, hit.mesh, hit.prim, hit.bary, true);
 }
 RAB_Surface PtHitSurface(RAB_RayPayload payload, float3 dir) {
-  return PtHitSurface(payload.position, payload.normal, payload.vertex, payload.t, dir, payload.instance, payload.mesh, payload.prim, payload.bary);
+  return PtHitSurface(payload.position, payload.normal, payload.vertex, payload.t, dir, payload.instance, payload.mesh, payload.prim, payload.bary, true);
 }
 
 float3 WorldToTangent(RAB_Surface s, float3 w) {

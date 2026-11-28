@@ -225,7 +225,7 @@ float3 RtxdiDebugPixel(uint2 pixel, uint consumer_decision)
   const uint view = (uint)shader_injection_data.rtxdi_debug_view;
   if (view == RTXDI_DEBUG_VIEW_OFF) return 0.0;
 
-  const bool pt_view = view >= PT_DEBUG_VIEW_SHARC && view <= PT_DEBUG_VIEW_AO;
+  const bool pt_view = view >= PT_DEBUG_VIEW_SHARC && view <= PT_DEBUG_VIEW_REFLECTION_WORLD;
   uint status_width, status_height;
   uint status_word = RTXDI_N1_STATUS_INVALID;
   bool status_bound = false;
@@ -259,6 +259,12 @@ float3 RtxdiDebugPixel(uint2 pixel, uint consumer_decision)
       // A21: world_pt_initial writes display colours with status 0, or status 4 where the pixel has no surface.
       if (status_word == 4u) return PtDebugStatusColor(view, status_word);
       return value.rgb * RtxdiDebugScale();
+    }
+    if (view == PT_DEBUG_VIEW_REFLECTION_WORLD) {
+      // A53: final shading writes display colours; alpha 1 marks albedo and difference channels for the debug brightness,
+      // alpha 0 the false-colour palette; status 4 has no traced value.
+      if (status_word == 4u) return float3(0.08, 0.08, 0.08);
+      return value.a > 0.5 ? value.rgb * RtxdiDebugScale() : value.rgb;
     }
     if (view == PT_DEBUG_VIEW_AO) {
       if (status_word == 4u) return float3(0.08, 0.08, 0.08);

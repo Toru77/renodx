@@ -19,12 +19,34 @@ float3 PtInvalidPixelGuard(float3 value) {
 void PtWriteFinalDebug(uint2 pixel, float4 value, uint status, uint4 word) {
   const uint view = g_restir.debug_view;
   if (view != PT_DEBUG_VIEW_RAW && view != PT_DEBUG_VIEW_RESTIR && view != PT_DEBUG_VIEW_FINAL_DIFFUSE
-      && view != PT_DEBUG_VIEW_FINAL_SPECULAR) return;
+      && view != PT_DEBUG_VIEW_FINAL_SPECULAR && view != PT_DEBUG_VIEW_REFLECTION_WORLD) return;
   g_pt_debug_value[pixel] = value;
   g_pt_debug_status[pixel] = status;
   g_pt_sun_detail[pixel] = word;
 }
+// A53 PT Reflection World palette (PT_REFL_WORLD_SOURCE_* in debug_source bits 5..9).
+float3 PtReflWorldSourceColor(uint debug_source) {
+  const float3 palette[13] = {float3(1.0, 1.0, 1.0),     // G-buffer: white
+                              float3(0.1, 0.9, 0.1),     // atlas calibrated: green
+                              float3(0.6, 0.9, 0.1),     // raw atlas: yellow-green
+                              float3(1.0, 0.55, 0.0),    // unsliced alpha: orange
+                              float3(0.85, 0.25, 0.05),  // unsliced no UV: dark orange-red
+                              float3(0.0, 0.6, 0.55),    // layered cache: teal
+                              float3(0.65, 0.0, 0.15),   // layered steep reject: crimson
+                              float3(0.0, 1.0, 1.0),     // fine cache: cyan
+                              float3(0.1, 0.3, 1.0),     // coarse cache: blue
+                              float3(0.3, 0.0, 0.6),     // far cache: indigo
+                              float3(0.6, 0.3, 1.0),     // learned: violet
+                              float3(1.0, 0.0, 1.0),     // emissive: magenta
+                              float3(1.0, 0.0, 0.0)};    // neutral fallback: red
+  return palette[min((debug_source >> 5) & 31u, PT_REFL_WORLD_SOURCE_FALLBACK)];
+}
 #endif
+
+// A53: the first design A reflection sample of this thread for the PT Reflection World view: 0 not traced, 1 sky, 2 hit.
+static uint g_refl_debug_state = 0u;
+static uint g_refl_debug_source = 0u;
+static float3 g_refl_debug_albedo = 0.0;
 
 // d = 2 NEE samples carry their light data in the INF radiance marker; the reflected direction is resolved from it.
 SplitBrdf PtCalculateDirectLighting(RAB_Surface surface, RTXDI_PTReservoir reservoir, out float3 light_radiance,
@@ -100,11 +122,25 @@ float3 PtTraceDesignAReflection(RAB_Surface surface, uint2 pixel, float sparse_s
                                                false, bounce_view, refl_counters);
     // The SSR-time water surface is not in the BVH; a ray that lands on it again takes the sky like a miss.
     if (hit.prim == 0xFFFFFFFFu || (water_self_hit && PtWaterSelfHit(hit.position))) {
+      if (sample == 0u) g_refl_debug_state = 1u;
       sum += PtSky(dir) * sparse_scale;
       distance_sum += g_ray_max;
       continue;
     }
     const RAB_Surface hit_surface = PtHitSurface(hit, dir);
+    if (sample == 0u) {
+      g_refl_debug_state = 2u;
+      g_refl_debug_source = hit_surface.material_source;
+      g_refl_debug_albedo = hit_surface.material.diffuseAlbedo;
+    }
+    if (hit.mesh != DYNAMIC_MESH_MARKER) {
+      // A53: the normal the hit shades with (PtHitSurface): its pixel's G-buffer normal (76), a cached one (77) or the face (78).
+      if (all(hit_surface.normal == hit_surface.geoNormal)) {
+        PtCount(78u);
+      } else {
+        PtCount((hit_surface.material_source & 7u) == 0u ? 76u : 77u);
+      }
+    }
     float3 lit = 0.0;
     // A52: with lamps in the light table the hit keeps its direct lamp term; a SHARC terminal would replace it with the
     // cell's coarse average and hide local lights.
@@ -564,6 +600,53 @@ void main(uint3 id : SV_DispatchThreadID) {
       debug_status = 0u;
     }
     PtWriteFinalDebug(id.xy, debug_value, debug_status, debug_word);
+  } else if (view == PT_DEBUG_VIEW_REFLECTION_WORLD) {
+    // A53 PT Reflection World, written as display colours (alpha 1: the lighting shader applies the debug brightness;
+    // status 4: flat). Channels 0-2 trace a primary ray to this pixel's surface and read its material as an off-screen
+    // hit would (no G-buffer); channels 3-4 show the first design A reflection sample traced above.
+    const uint channel = g_restir.debug_channel;
+    float4 debug_value = float4(0.08, 0.08, 0.08, 0.0);
+    uint debug_status = 4u;
+    uint source = 0u;
+    if (channel >= PT_REFL_WORLD_CHANNEL_HIT_SOURCE) {
+      if (g_refl_debug_state == 1u) {
+        debug_value = float4(0.1, 0.25, 1.0, 0.0);  // sky
+        debug_status = 0u;
+      } else if (g_refl_debug_state == 2u) {
+        source = g_refl_debug_source;
+        debug_value = channel == PT_REFL_WORLD_CHANNEL_HIT_SOURCE ? float4(PtReflWorldSourceColor(source), 0.0)
+                                                                   : float4(g_refl_debug_albedo, 1.0);
+        debug_status = 0u;
+      }
+    } else {
+      const float3 camera = PtSceneCamera(g_pt_scene);
+      const float3 to_surface = surface.worldPos - camera;
+      const float surface_distance = length(to_surface);
+      const float3 primary_dir = to_surface / max(surface_distance, 1e-6);
+      WorldTraceCounters primary_counters;
+      const WorldCameraView primary_view = {true, 1.0, 0u, 0u};
+      g_rt12_dynamic_mask = g_dynamic_on != 0u ? RT12_MASK_DYNAMIC : 0u;
+      const WorldTraceHit hit = TraceWorldRayDxr(camera, primary_dir, 1e-3, surface_distance * 1.05 + 0.5,
+                                                 false, primary_view, primary_counters);
+      if (hit.prim != 0xFFFFFFFFu && length(hit.position - surface.worldPos) <= 0.05 + 0.02 * surface_distance) {
+        const RAB_Surface world = PtHitSurface(hit.position, hit.normal, hit.vertex, hit.t, primary_dir, hit.instance, hit.mesh,
+                                               hit.prim, hit.bary, false);
+        source = world.material_source;
+        debug_status = 0u;
+        if (channel == PT_REFL_WORLD_CHANNEL_ALBEDO) {
+          debug_value = float4(world.material.diffuseAlbedo, 1.0);
+        } else if (channel == PT_REFL_WORLD_CHANNEL_SOURCE) {
+          debug_value = float4(PtReflWorldSourceColor(source), 0.0);
+        } else {
+          // Switchover difference: off-screen minus G-buffer albedo luminance (R brighter, G darker) and the angle between
+          // the two shading normals (B, 1 at 90 degrees).
+          const float delta = dot(world.material.diffuseAlbedo - surface.material.diffuseAlbedo, float3(0.2126, 0.7152, 0.0722));
+          const float angle = acos(clamp(dot(world.normal, surface.normal), -1.0, 1.0)) * 0.63662;
+          debug_value = float4(max(delta, 0.0), max(-delta, 0.0), saturate(angle), 1.0);
+        }
+      }
+    }
+    PtWriteFinalDebug(id.xy, debug_value, debug_status, uint4(source, channel, 0u, 0u));
   } else if (view != RTXDI_DEBUG_VIEW_OFF && view <= RTXDI_DEBUG_VIEW_SUN_VISIBILITY) {
     if (view == RTXDI_DEBUG_VIEW_RAW_DIFFUSE) {
       g_pt_debug_value[id.xy] = float4(raw_diffuse, 1.0);

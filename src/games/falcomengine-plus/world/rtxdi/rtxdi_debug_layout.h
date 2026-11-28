@@ -19,6 +19,9 @@
 #define PT_DEBUG_VIEW_FINAL_DIFFUSE         14u
 #define PT_DEBUG_VIEW_FINAL_SPECULAR        15u
 #define PT_DEBUG_VIEW_AO                    16u
+// A53: off-screen (atlas / cache / learned) material of the primary surface and of the actual design A reflection hits,
+// written by final shading as display colours.
+#define PT_DEBUG_VIEW_REFLECTION_WORLD      17u
 
 // PT ReSTIR view channel (PtDebugChannel).
 #define PT_DEBUG_CHANNEL_UCW               0u
@@ -27,6 +30,28 @@
 #define PT_DEBUG_CHANNEL_PATH_LENGTH       3u
 #define PT_DEBUG_CHANNEL_RC_LENGTH         4u
 #define PT_DEBUG_CHANNEL_INITIAL_VS_REUSED 5u
+
+// PT Reflection World view channel (PtReflWorldChannel, A53).
+#define PT_REFL_WORLD_CHANNEL_ALBEDO      0u  // off-screen material albedo of the primary surface (primary ray, no G-buffer)
+#define PT_REFL_WORLD_CHANNEL_SOURCE      1u  // its source, false colour
+#define PT_REFL_WORLD_CHANNEL_SWITCH_DIFF 2u  // G-buffer vs off-screen: R off-screen brighter, G darker, B normal angle
+#define PT_REFL_WORLD_CHANNEL_HIT_SOURCE  3u  // first design A reflection hit's material source, false colour
+#define PT_REFL_WORLD_CHANNEL_HIT_ALBEDO  4u  // first design A reflection hit's albedo
+
+// Reflection-world material source (PtMaterial.debug_source bits 5..9, A53), in palette order.
+#define PT_REFL_WORLD_SOURCE_GBUFFER          0u   // white
+#define PT_REFL_WORLD_SOURCE_ATLAS_CALIBRATED 1u   // green
+#define PT_REFL_WORLD_SOURCE_ATLAS_RAW        2u   // yellow-green
+#define PT_REFL_WORLD_SOURCE_UNSLICED_ALPHA   3u   // orange
+#define PT_REFL_WORLD_SOURCE_UNSLICED_NO_UV   4u   // dark orange-red
+#define PT_REFL_WORLD_SOURCE_LAYERED_CACHE    5u   // teal
+#define PT_REFL_WORLD_SOURCE_LAYERED_STEEP    6u   // crimson
+#define PT_REFL_WORLD_SOURCE_CACHE_FINE       7u   // cyan
+#define PT_REFL_WORLD_SOURCE_CACHE_COARSE     8u   // blue
+#define PT_REFL_WORLD_SOURCE_CACHE_FAR        9u   // indigo
+#define PT_REFL_WORLD_SOURCE_LEARNED          10u  // violet
+#define PT_REFL_WORLD_SOURCE_EMISSIVE         11u  // magenta
+#define PT_REFL_WORLD_SOURCE_FALLBACK         12u  // red (neutral grey fallback)
 
 #define RTXDI_SUN_DETAIL_STATUS       0u
 #define RTXDI_SUN_DETAIL_REASON       1u
@@ -73,17 +98,22 @@ enum class RtxdiDebugView : uint32_t {
   PtFinalDiffuse = PT_DEBUG_VIEW_FINAL_DIFFUSE,
   PtFinalSpecular = PT_DEBUG_VIEW_FINAL_SPECULAR,
   PtAo = PT_DEBUG_VIEW_AO,
+  PtReflectionWorld = PT_DEBUG_VIEW_REFLECTION_WORLD,
 };
 
 inline constexpr const char* kRtxdiDebugViewNames[] = {
     "Off", "Local status", "Receiver class", "Selected light/type", "Raw diffuse", "Filtered diffuse",
     "Distance validity", "Distance magnitude", "Consumer selection", "Sun visibility", "PT SHARC", "PT Material",
-    "PT Raw", "PT ReSTIR", "PT Final Diffuse", "PT Final Specular", "PT AO"};
-static_assert(sizeof(kRtxdiDebugViewNames) / sizeof(kRtxdiDebugViewNames[0]) == PT_DEBUG_VIEW_AO + 1u);
+    "PT Raw", "PT ReSTIR", "PT Final Diffuse", "PT Final Specular", "PT AO", "PT Reflection World"};
+static_assert(sizeof(kRtxdiDebugViewNames) / sizeof(kRtxdiDebugViewNames[0]) == PT_DEBUG_VIEW_REFLECTION_WORLD + 1u);
 
 inline constexpr const char* kPtDebugChannelNames[] = {"UCW", "M", "Age", "Path length", "Rc length",
                                                        "Initial vs reused"};
 static_assert(sizeof(kPtDebugChannelNames) / sizeof(kPtDebugChannelNames[0]) == PT_DEBUG_CHANNEL_INITIAL_VS_REUSED + 1u);
+
+inline constexpr const char* kPtReflWorldChannelNames[] = {"Off-screen albedo", "Off-screen source", "Switchover difference",
+                                                           "Reflection hit source", "Reflection hit albedo"};
+static_assert(sizeof(kPtReflWorldChannelNames) / sizeof(kPtReflWorldChannelNames[0]) == PT_REFL_WORLD_CHANNEL_HIT_ALBEDO + 1u);
 
 enum class RtxdiDebugPresentationOwner : uint32_t {
   Lighting,

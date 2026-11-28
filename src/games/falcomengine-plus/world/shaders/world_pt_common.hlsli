@@ -44,6 +44,7 @@ RWTexture2D<float4> g_pt_specular : register(u7);  // traced reflection (rgb), m
 #define RTXDI_ENABLE_PRESAMPLING 0
 #endif
 #include "../pt/pt_restir_layout.h"
+#include "../rtxdi/rtxdi_debug_layout.h"
 RWStructuredBuffer<RTXDI_PackedPTReservoir> g_pt_reservoirs : register(u8);
 #define RTXDI_PT_RESERVOIR_BUFFER g_pt_reservoirs
 Buffer<float2> g_pt_neighbors : register(t43);
@@ -84,9 +85,14 @@ RWTexture2D<uint4> g_pt_sun_detail : register(u16);
 RWTexture2D<float4> g_pt_sun_visibility : register(u17);
 RWTexture2D<float4> g_pt_initial_color : register(u18);
 RWStructuredBuffer<uint2> g_pt_learned_albedo : register(u19);  // A42c: uint2(tag, rgb8 | count << 24), g_mat_capacity slots
-// A48c: per albedo material: x ratio r | g (half), y ratio b | lamp_scale (half), z F0 (half) | roughness8 << 16 | spec_scale8 << 24,
-// w count8 | reflective << 8 | reject7 << 9 | write lock << 31 (A50 M1 / A51)
-globallycoherent RWStructuredBuffer<uint4> g_pt_atlas_calib : register(u20);
+// A48c / A53: one 32-byte entry per albedo material. ratio: x ratio r | g (half), y ratio b | lamp_scale (half),
+// z F0 unorm8x3 | roughness8 << 24, w accepted samples8 | reflective << 8 | write lock << 31. mean: x mean atlas r | g (half),
+// y mean atlas b | disagreement rate (half, EMA), z spec_scale8 | seen samples8 << 8, w 0.
+struct PtAtlasCalib {
+  uint4 ratio;
+  uint4 mean;
+};
+globallycoherent RWStructuredBuffer<PtAtlasCalib> g_pt_atlas_calib : register(u20);
 StructuredBuffer<uint4> g_rt12_dynamic_attributes : register(t60);  // A44a: per character carrier vertex: x octahedral normal snorm16x2, y/z asuint(uv incl. scroll), w bit 0 normal usable, bits 1..12 albedo material + 1 (A44b, 0 = none)
 #define RTXDI_PT_SAMPLE_ID_TEXTURE g_pt_sample_id
 #define RTXDI_PT_DUPLICATION_MAP g_pt_duplication_map
@@ -129,7 +135,8 @@ struct PtMaterial {
   float glow_mul;        // A52: game glow added as albedo * glow_mul (lighting :1857-1871)
   float3 normal;         // A52: cached G-buffer shading normal; 0 when the material has none
   uint cache_level;      // A52: material-cache level of a cache hit (1 fine, 2 coarse, 3 far); 0 otherwise
-  uint debug_source;  // 0 exact G-buffer, 1 world cache hit, 2 miss (grey), 5 atlas, 6 learned; bit 3 reflective, bit 4 character (debug views only)
+  uint debug_source;  // 0 exact G-buffer, 1 world cache hit, 2 miss (grey), 5 atlas, 6 learned; bit 3 reflective, bit 4 character;
+                      // A53: bits 5..9 PT_REFL_WORLD_SOURCE_* (debug views only)
   uint debug_index;   // exact: pixel.x | pixel.y << 16; cache: hash-grid index; miss: 0
 };
 // Reconstructs one frame's primary surface without touching the current frame's SHARC/material globals.
@@ -210,7 +217,9 @@ float3 PtMaterialKeyNormal(float3 n) {
 static const uint kPtMaterialFine = 1u;
 static const uint kPtMaterialCoarse = 2u;
 static const uint kPtMaterialFar = 3u;
-static const float kPtMaterialFarDistance = 40.0;  // far cells are written and read beyond this camera distance (m)
+// A53: far cells are written beyond 25 m and fine cells only within 80 m (m, camera distance); reads try every level.
+static const float kPtMaterialFarWriteDistance = 25.0;
+static const float kPtMaterialFineWriteDistance = 80.0;
 // Material-cache cells (A42b): the fine level is pinned to 1 (levelBias -32), so every cell is 8 / g_mat_cell_scale wide
 // (HashGridCommon.h:144-158: edge = 2^(1 - levelBias) / sceneScale) and keys do not depend on the camera.
 // A52: coarse (8x, 0.8 m at the default scale) and far (24x, 2.4 m) cells put the grid camera 2 m above the cell position,
@@ -239,6 +248,8 @@ PtMaterial PtGBufferMaterialFrom(Texture2D<float4> color, Texture2D<uint4> norma
   m.roughness = g_mat_char_roughness; m.f0 = g_mat_char_f0; m.spec_scale = 1.0; m.reflective = false; m.lamp_scale = 1.0;
   m.emissive_unlit = 0.0; m.glow_mul = 0.0; m.normal = 0.0; m.cache_level = 0u;
   if (!m.character) {
+    // A53: the pixel's shading normal, so an on-screen hit shades like the cached normal of an off-screen one.
+    m.normal = DecodeFalcomMrtNormalAsGame(normal.Load(int3(pixel, 0)).xy);
     m.spec_scale = (mrt1.Load(int3(pixel, 0)).z & 255u) * (1.0 / 255.0);
     const uint2 material_word = mrt2.Load(int3(pixel, 0)).xy;
     if (material_word.x < deferred_count) {
@@ -312,13 +323,13 @@ uint4 PtReadMaterial(uint index) {
   return uint4(g_pt_material_values[base], g_pt_material_values[base + 1u], g_pt_material_values[base + 2u], g_pt_material_values[base + 3u]);
 }
 // The material cache entry at a surface point, keyed exactly as world_pt_material_write fills it. A52: the fine cell, then
-// the coarse cell, then (beyond kPtMaterialFarDistance) the far cell; m.cache_level reports the level (counters 70-72).
+// the coarse cell, then the far cell (A53: at every distance; counter 79 counts a miss on all three); m.cache_level reports
+// the level (counters 70-72).
 bool PtCacheMaterial(float3 position, float3 nh, out PtMaterial m) {
   m = (PtMaterial)0;
   const float3 cache_position = PtMaterialCachePosition(position, nh);
   const float3 key_normal = PtMaterialKeyNormal(nh);
-  const uint last_level = length(position - g_sharc_camera) > kPtMaterialFarDistance ? kPtMaterialFar : kPtMaterialCoarse;
-  for (uint level = kPtMaterialFine; level <= last_level; ++level) {
+  for (uint level = kPtMaterialFine; level <= kPtMaterialFar; ++level) {
     uint64_t key;
     const uint index = HashGridFindEntry(PtMaterialData(), cache_position, key_normal, PtMaterialGrid(level, cache_position), key);
     if (index == HASH_GRID_INVALID_CACHE_INDEX || ((PtReadMaterial(index).w >> 24) & 1u) == 0u) continue;
@@ -327,6 +338,7 @@ bool PtCacheMaterial(float3 position, float3 nh, out PtMaterial m) {
     PtCount(69u + level);
     return true;
   }
+  PtCount(79u);
   return false;
 }
 // A44b.3: an atlas coordinate under the game's t0 address code (albedo material swizzle bits 1..2 u, 3..4 v; static
@@ -344,11 +356,14 @@ float PtAtlasAddress(float t, uint mode) {
 // material_index: the albedo material index (A48c calibration key), valid when it returns true. layered: the hit's material
 // is world-planar (A50 M1) or multi-layer (A51, swizzle bit 5): its atlas slice holds only the base layer. Also set when a
 // steep face (|N.y| < 0.5) of one returns false: a planar XZ projection streaks there, a multi-layer blend shows its rock layer.
+// unsliced (A53, debug views): PT_REFL_WORLD_SOURCE_UNSLICED_ALPHA or _NO_UV when a static instance has no atlas material
+// for that reason (counters 46, 47), else PT_REFL_WORLD_SOURCE_FALLBACK.
 bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint prim, uint vertex, float2 bary, out float3 albedo,
-                   out uint material_index, out bool layered) {
+                   out uint material_index, out bool layered, out uint unsliced) {
   albedo = 0.0;
   material_index = 0u;
   layered = false;
+  unsliced = PT_REFL_WORLD_SOURCE_FALLBACK;
   if (instance == 0xFFFFFFFFu || mesh == 0xFFFFFFFFu || prim == 0xFFFFFFFFu) return false;
   uint material1;
   float2 uv = 0.0;
@@ -376,8 +391,13 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
       // A42b.1: 45 shadow-only, 46 alpha-tested, 47 camera-visible without UVs; the rest have UVs but no mapped key.
       PtCount(43u);
       if (((uint)(descriptor.visibility.z + 0.5) & INSTANCE_CAMERA_VISIBLE) == 0u) PtCount(45u);
-      else if (descriptor.header.z != 0.0) PtCount(46u);
-      else if (mesh < mesh_count && g_trace_meshes[mesh].bbox_min.w == 0.0) PtCount(47u);
+      else if (descriptor.header.z != 0.0) {
+        PtCount(46u);
+        unsliced = PT_REFL_WORLD_SOURCE_UNSLICED_ALPHA;
+      } else if (mesh < mesh_count && g_trace_meshes[mesh].bbox_min.w == 0.0) {
+        PtCount(47u);
+        unsliced = PT_REFL_WORLD_SOURCE_UNSLICED_NO_UV;
+      }
       return false;
     }
     if (mesh >= mesh_count) return false;
@@ -467,18 +487,25 @@ uint2 PtLearnedSlot(uint instance, uint mesh, uint prim, float3 position, float3
   return uint2(PtHash(tag) & (g_mat_capacity - 1u), tag);
 }
 float3 PtLearnedRgb(uint packed) { return float3(packed & 255u, (packed >> 8) & 255u, (packed >> 16) & 255u) * (1.0 / 255.0); }
+// A53: the reflection-world debug source (PT_REFL_WORLD_SOURCE_*) in debug_source bits 5..9, with the reflective and character
+// bits; an emissive or glowing material shows as emissive whatever served it.
+void PtSetWorldSource(inout PtMaterial m, uint source) {
+  const uint shown = (m.emissive_unlit > 0.0 || m.glow_mul > 0.0) ? PT_REFL_WORLD_SOURCE_EMISSIVE : source;
+  m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u) | (shown << 5);
+}
 // The material at a bounce hit: the G-buffer at the visible surface, then the albedo atlas, then (static only) the cache, then learned albedo, else grey 0.5.
-PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, uint prim, uint vertex, float2 bary) {
+// allow_gbuffer (A53): false skips the visible-surface lookup, so the reflection-world debug view sees the off-screen material.
+PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, uint prim, uint vertex, float2 bary, bool allow_gbuffer) {
   PtMaterial m;
   m.albedo = float3(0.5, 0.5, 0.5); m.roughness = 1.0; m.f0 = float3(0.04, 0.04, 0.04); m.spec_scale = 1.0; m.character = false; m.reflective = false;
   m.lamp_scale = 1.0; m.emissive_unlit = 0.0; m.glow_mul = 0.0; m.normal = 0.0; m.cache_level = 0u;
   m.debug_source = 2u; m.debug_index = 0u;
   if (g_mat_enabled == 0u) {
-    m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
+    PtSetWorldSource(m, PT_REFL_WORLD_SOURCE_FALLBACK);
     return m;
   }
   const float4 clip = mul(g_pt_view_proj, float4(position, 1.0));
-  if (clip.w > 1e-6) {
+  if (allow_gbuffer && clip.w > 1e-6) {
     const float2 uv = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
     if (all(uv >= 0.0) && all(uv < 1.0)) {
       const uint2 pixel = min(uint2(uv * float2(g_size)), g_size - 1u);
@@ -524,73 +551,84 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
           float3 atlas_texel = 0.0;
           uint material = 0xFFFFFFFFu;
           bool atlas_layered = false;
+          uint atlas_unsliced;
           // Nested ifs: HLSL 2018 does not short-circuit &&, and PtAtlasAlbedo must not run for unsliced instances.
           // A52: an emissive or glowing pixel is not a diffuse calibration sample.
           if (g_atlas_calibration != 0u && calib_count != 0u && !hit_character && instance < instance_count
               && isfinite(m.lamp_scale) && m.emissive_unlit <= 0.0 && m.glow_mul <= 0.0) {
             if (g_trace_instances[instance].header.w != 0.0) {
               // A50 M1 / A51: planar and multi-layer materials never learn: the atlas holds only their base layer.
-              if (!PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_texel, material, atlas_layered)
+              if (!PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_texel, material, atlas_layered,
+                                 atlas_unsliced)
                   || atlas_layered) material = 0xFFFFFFFFu;
             }
           }
           if (material < calib_count) {
-            const uint peek = g_pt_atlas_calib[material].w;
+            const uint peek = g_pt_atlas_calib[material].ratio.w;
             if ((peek & 0x80000000u) == 0u && ((peek & 255u) < 16u || ((g_frame ^ material) & 7u) == 0u)) {
-              // A50 M1: a dark sample is another surface or layer, not a calibration of this material. A52: the first
-              // sample seeds the ratio (a tinted G-buffer against raw Tex0 is what calibration learns); a later sample is
-              // rejected when its G-buffer / atlas ratio disagrees with the running ratio in chromaticity (0.08) or by more
-              // than 2x in luminance. A51: rejections count in w bits 9..15 (7 bits, saturating at 127); the apply below
-              // disables a ratio that a quarter of the samples disagree with.
-              const float3 luma = float3(0.2126, 0.7152, 0.0722);
-              const float3 sample_ratio = clamp(m.albedo / max(atlas_texel, 1.0 / 255.0), 0.25, 4.0);
-              const uint2 running_word = g_pt_atlas_calib[material].xy;
-              const float3 running_ratio = float3(f16tof32(running_word.x), f16tof32(running_word.x >> 16), f16tof32(running_word.y));
-              const float3 sample_chroma = sample_ratio / (sample_ratio.r + sample_ratio.g + sample_ratio.b);
-              const float3 running_chroma = running_ratio / max(running_ratio.r + running_ratio.g + running_ratio.b, 1e-4);
-              const bool disagrees = (peek & 255u) != 0u
-                  && (any(abs(sample_chroma - running_chroma) > 0.08)
-                      || abs(log2(dot(sample_ratio, luma) / max(dot(running_ratio, luma), 1e-4))) > 1.0);
-              if (max(atlas_texel.r, max(atlas_texel.g, atlas_texel.b)) < 0.04 || max(m.albedo.r, max(m.albedo.g, m.albedo.b)) < 0.02
-                  || disagrees) {
-                PtCount(69u);
-                // A51: saturate the 7-bit field with CAS. An add/undo pair lets concurrent rejects wrap into bit 16,
-                // which the apply gate reads as a small count and would re-enable a poisoned ratio.
-                uint observed = peek;
-                while (((observed >> 9) & 127u) < 127u) {
-                  uint prior;
-                  InterlockedCompareExchange(g_pt_atlas_calib[material].w, observed, observed + 512u, prior);
-                  if (prior == observed) break;
-                  observed = prior;
-                }
+              if (max(atlas_texel.r, max(atlas_texel.g, atlas_texel.b)) < 0.04
+                  || max(m.albedo.r, max(m.albedo.g, m.albedo.b)) < 0.02) {
+                // A53: a dark texel or pixel (another surface or layer, a shadowed crease) is no evidence about the ratio:
+                // it is skipped (counter 74), never counted as a disagreement.
+                PtCount(74u);
               } else {
                 uint previous;
-                InterlockedOr(g_pt_atlas_calib[material].w, 0x80000000u, previous);
+                InterlockedOr(g_pt_atlas_calib[material].ratio.w, 0x80000000u, previous);
                 if ((previous & 0x80000000u) == 0u) {
                   DeviceMemoryBarrier();
-                  const uint4 old = uint4(g_pt_atlas_calib[material].xyz, previous);
-                  const uint count = old.w & 255u;
-                  const float weight = 1.0 / float(min(count + 1u, 16u));
-                  const float3 ratio = lerp(float3(f16tof32(old.x), f16tof32(old.x >> 16), f16tof32(old.y)), sample_ratio, weight);
-                  const float4 fields = lerp(float4(f16tof32(old.y >> 16), f16tof32(old.z), float((old.z >> 16) & 255u) / 255.0,
-                                                    float(old.z >> 24) / 255.0),
-                                             float4(m.lamp_scale, dot(m.f0, float3(0.2126, 0.7152, 0.0722)), saturate(m.roughness),
-                                                    saturate(m.spec_scale)), weight);
-                  g_pt_atlas_calib[material].xyz = uint3(f32tof16(ratio.r) | (f32tof16(ratio.g) << 16),
-                                                         f32tof16(ratio.b) | (f32tof16(fields.x) << 16),
-                                                         f32tof16(fields.y) | (uint(fields.z * 255.0 + 0.5) << 16) | (uint(fields.w * 255.0 + 0.5) << 24));
+                  const uint3 old_ratio = g_pt_atlas_calib[material].ratio.xyz;
+                  const uint4 old_mean = g_pt_atlas_calib[material].mean;
+                  const uint count = previous & 255u;
+                  // A52: the first sample seeds the ratio (a tinted G-buffer against raw Tex0 is what calibration learns); a
+                  // later sample disagrees when its G-buffer / atlas ratio differs from the running ratio in chromaticity
+                  // (0.08) or by more than 2x in luminance. A53: under the lock every sample moves an EMA disagreement rate
+                  // (the apply below disables a ratio at 0.25); only an agreeing sample updates the ratio, the material
+                  // fields and the mean atlas albedo.
+                  const float3 luma = float3(0.2126, 0.7152, 0.0722);
+                  const float3 sample_ratio = clamp(m.albedo / max(atlas_texel, 1.0 / 255.0), 0.25, 4.0);
+                  const float3 running_ratio = float3(f16tof32(old_ratio.x), f16tof32(old_ratio.x >> 16), f16tof32(old_ratio.y));
+                  const float3 sample_chroma = sample_ratio / (sample_ratio.r + sample_ratio.g + sample_ratio.b);
+                  const float3 running_chroma = running_ratio / max(running_ratio.r + running_ratio.g + running_ratio.b, 1e-4);
+                  const bool disagrees = count != 0u
+                      && (any(abs(sample_chroma - running_chroma) > 0.08)
+                          || abs(log2(dot(sample_ratio, luma) / max(dot(running_ratio, luma), 1e-4))) > 1.0);
+                  const uint seen = (old_mean.z >> 8) & 255u;
+                  const float rate = lerp(f16tof32(old_mean.y >> 16), disagrees ? 1.0 : 0.0, 1.0 / float(min(seen + 1u, 16u)));
+                  uint3 new_ratio = old_ratio;
+                  float3 mean_atlas = float3(f16tof32(old_mean.x), f16tof32(old_mean.x >> 16), f16tof32(old_mean.y));
+                  uint spec8 = old_mean.z & 255u;
+                  uint low = previous & 511u;
+                  if (disagrees) {
+                    PtCount(69u);
+                  } else {
+                    const float weight = 1.0 / float(min(count + 1u, 16u));
+                    const float3 ratio = lerp(running_ratio, sample_ratio, weight);
+                    const float3 f0 = lerp(float3(old_ratio.z & 255u, (old_ratio.z >> 8) & 255u, (old_ratio.z >> 16) & 255u) / 255.0,
+                                           saturate(m.f0), weight);
+                    const float3 fields = lerp(float3(f16tof32(old_ratio.y >> 16), float(old_ratio.z >> 24) / 255.0, float(spec8) / 255.0),
+                                               float3(m.lamp_scale, saturate(m.roughness), saturate(m.spec_scale)), weight);
+                    mean_atlas = lerp(mean_atlas, atlas_texel, weight);
+                    const uint3 f08 = uint3(f0 * 255.0 + 0.5);
+                    new_ratio = uint3(f32tof16(ratio.r) | (f32tof16(ratio.g) << 16), f32tof16(ratio.b) | (f32tof16(fields.x) << 16),
+                                      f08.r | (f08.g << 8) | (f08.b << 16) | (uint(fields.y * 255.0 + 0.5) << 24));
+                    spec8 = uint(fields.z * 255.0 + 0.5);
+                    low = min(count + 1u, 255u) | (m.reflective ? 256u : 0u);
+                    PtCount(65u);
+                  }
+                  g_pt_atlas_calib[material].ratio.xyz = new_ratio;
+                  g_pt_atlas_calib[material].mean = uint4(f32tof16(mean_atlas.r) | (f32tof16(mean_atlas.g) << 16),
+                                                          f32tof16(mean_atlas.b) | (f32tof16(rate) << 16),
+                                                          spec8 | (min(seen + 1u, 255u) << 8), 0u);
                   DeviceMemoryBarrier();
-                  // Replaces bits 0..8 and releases bit 31 in one add, keeping the reject count other threads may add to.
-                  const uint low = min(count + 1u, 255u) | (m.reflective ? 256u : 0u);
+                  // Stores the sample count and releases bit 31: no other thread writes this word while the lock is held.
                   uint ignored;
-                  InterlockedAdd(g_pt_atlas_calib[material].w, low - (previous & 511u) - 0x80000000u, ignored);
-                  PtCount(65u);
+                  InterlockedExchange(g_pt_atlas_calib[material].ratio.w, low, ignored);
                 }
               }
             }
           }
           m.debug_source = 0u; m.debug_index = pixel.x | (pixel.y << 16);
-          m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
+          PtSetWorldSource(m, PT_REFL_WORLD_SOURCE_GBUFFER);
           return m;
         }
       }
@@ -599,63 +637,81 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
   float3 atlas_albedo;
   uint atlas_material;
   bool atlas_layered;
+  uint world_reason;  // A53: why the atlas did not serve the hit (debug views); PT_REFL_WORLD_SOURCE_FALLBACK = no specific reason
   if (mesh == DYNAMIC_MESH_MARKER) {
     // A44b.1: a character hit takes atlas, learned, then the material cache, then grey. Roughness and F0 are the
     // character constants on every path, as PtGBufferMaterialFrom writes them.
     PtCount(42u);
     m.character = true; m.roughness = g_mat_char_roughness; m.f0 = g_mat_char_f0;
-    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_albedo, atlas_material, atlas_layered)) {
+    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_albedo, atlas_material, atlas_layered, world_reason)) {
       PtCount(41u);
       PtCount(51u);
       m.albedo = atlas_albedo;
-      m.debug_source = 5u | 16u;
+      m.debug_source = 5u;
+      PtSetWorldSource(m, PT_REFL_WORLD_SOURCE_ATLAS_RAW);
       return m;
     }
   } else {
-    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_albedo, atlas_material, atlas_layered)) {
+    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_albedo, atlas_material, atlas_layered, world_reason)) {
       PtCount(41u);
       PtMaterial cached;
       const bool cache_hit = PtCacheMaterial(position, nh, cached);
       if (cache_hit) { m = cached; PtCount(44u); }  // roughness, F0 and flags stay from the cache when it has an entry
+      uint world_source = PT_REFL_WORLD_SOURCE_LAYERED_CACHE;
       if (atlas_layered && cache_hit) {
         // A50 M1 / A51: the atlas holds only the base layer of a planar or multi-layer draw; the cache saw the visible layer.
         PtCount(67u);
       } else {
         m.albedo = atlas_albedo;
         m.debug_source = 5u;
+        world_source = PT_REFL_WORLD_SOURCE_ATLAS_RAW;
         // A48c: a material learned from at least 4 on-screen samples takes its calibrated albedo and material fields
-        // (never a planar or multi-layer one, A50 M1 / A51), unless a quarter of its samples were rejected (A51).
+        // (never a planar or multi-layer one, A50 M1 / A51) while its disagreement rate is below a quarter (A53 EMA).
+        // A53: its mean atlas albedo, calibrated the same way, is the reference of the cache tint below.
         uint calib_count;
         uint calib_stride;
         g_pt_atlas_calib.GetDimensions(calib_count, calib_stride);
+        bool mean_known = false;
+        float3 ref_atlas = 0.0;
         if (g_atlas_calibration != 0u && !atlas_layered && atlas_material < calib_count) {
-          const uint4 calib = g_pt_atlas_calib[atlas_material];
-          const uint calib_samples = calib.w & 255u;
-          if (calib_samples >= 4u && min((calib.w >> 9) & 255u, 127u) < max(4u, calib_samples / 4u)) {
-            m.albedo = saturate(atlas_albedo * float3(f16tof32(calib.x), f16tof32(calib.x >> 16), f16tof32(calib.y)));
-            m.lamp_scale = f16tof32(calib.y >> 16);
-            m.f0 = f16tof32(calib.z);
-            m.roughness = float((calib.z >> 16) & 255u) / 255.0;
-            m.spec_scale = float(calib.z >> 24) / 255.0;
-            m.reflective = (calib.w & 256u) != 0u;
-            PtCount(66u);
+          const PtAtlasCalib calib = g_pt_atlas_calib[atlas_material];
+          if ((calib.ratio.w & 255u) >= 4u) {
+            mean_known = true;
+            ref_atlas = float3(f16tof32(calib.mean.x), f16tof32(calib.mean.x >> 16), f16tof32(calib.mean.y));
+            if (f16tof32(calib.mean.y >> 16) < 0.25) {
+              const float3 ratio = float3(f16tof32(calib.ratio.x), f16tof32(calib.ratio.x >> 16), f16tof32(calib.ratio.y));
+              m.albedo = saturate(atlas_albedo * ratio);
+              ref_atlas = saturate(ref_atlas * ratio);
+              m.lamp_scale = f16tof32(calib.ratio.y >> 16);
+              m.f0 = float3(calib.ratio.z & 255u, (calib.ratio.z >> 8) & 255u, (calib.ratio.z >> 16) & 255u) / 255.0;
+              m.roughness = float(calib.ratio.z >> 24) / 255.0;
+              m.spec_scale = float(calib.mean.z & 255u) / 255.0;
+              m.reflective = (calib.ratio.w & 256u) != 0u;
+              world_source = PT_REFL_WORLD_SOURCE_ATLAS_CALIBRATED;
+              PtCount(66u);
+            }
           }
         }
-        if (cache_hit) {
-          // A52: the cache saw this surface on screen (tints, vertex colours, detail maps). The atlas texel is tinted per
-          // channel toward the cached albedo, the tint clamped to [0.5, 2] so high-frequency atlas detail survives.
-          m.albedo = saturate(m.albedo * clamp(cached.albedo / max(m.albedo, 1.0 / 255.0), 0.5, 2.0));
+        if (cache_hit && mean_known) {
+          // A53: the cache saw this surface on screen (tints, vertex colours, detail maps). Its albedo against the material's
+          // mean atlas albedo is a spatial tint, so the texel keeps its own detail; the tint is clamped to [0.5, 2].
+          m.albedo = saturate(m.albedo * clamp(cached.albedo / max(ref_atlas, 0.04), 0.5, 2.0));
+          PtCount(75u);
         }
       }
-      m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
+      PtSetWorldSource(m, world_source);
       return m;
     }
-    if (atlas_layered && abs(nh.y) < 0.5) PtCount(68u);
+    if (atlas_layered && abs(nh.y) < 0.5) {
+      PtCount(68u);
+      world_reason = PT_REFL_WORLD_SOURCE_LAYERED_STEEP;
+    }
     PtMaterial cached;
     if (PtCacheMaterial(position, nh, cached)) {
       PtCount(1u);
       m = cached;
-      m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
+      PtSetWorldSource(m, world_reason != PT_REFL_WORLD_SOURCE_FALLBACK ? world_reason
+                                                                         : PT_REFL_WORLD_SOURCE_CACHE_FINE + cached.cache_level - kPtMaterialFine);
       return m;
     }
   }
@@ -665,19 +721,21 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
     if (entry.x == learned.y && (entry.y >> 24) != 0u) {
       PtCount(m.character ? 50u : 49u);
       m.albedo = PtLearnedRgb(entry.y);
-      m.debug_source = 6u | (m.character ? 16u : 0u);
+      m.debug_source = 6u;
+      PtSetWorldSource(m, world_reason != PT_REFL_WORLD_SOURCE_FALLBACK ? world_reason : PT_REFL_WORLD_SOURCE_LEARNED);
       return m;
     }
   }
   PtMaterial cached;
   if (m.character && PtCacheMaterial(position, nh, cached)) {
     PtCount(1u);
-    m.albedo = cached.albedo; m.debug_source = cached.debug_source | 16u; m.debug_index = cached.debug_index;
+    m.albedo = cached.albedo; m.debug_source = cached.debug_source; m.debug_index = cached.debug_index;
+    PtSetWorldSource(m, PT_REFL_WORLD_SOURCE_CACHE_FINE + cached.cache_level - kPtMaterialFine);
     return m;  // character roughness/F0 kept
   }
   PtCount(2u);
   if (atlas_layered) m.albedo = float3(0.35, 0.35, 0.35);  // A50 M1 / A51: an unseen steep layered face (cliff rock), not its grass
-  m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
+  PtSetWorldSource(m, world_reason);
   return m;
 }
 // A bounce hit's cache data (OpenRemix pathtrace.comp:1097-1124): placed slightly above the surface, toward the ray.

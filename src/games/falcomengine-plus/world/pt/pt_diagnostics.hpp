@@ -49,8 +49,12 @@ inline std::string SerializePtReport() {
   out << "resampling: " << resampling_names[(std::clamp)(p.resampling_mode, 0u, 3u)]
       << " | direct: " << (p.direct_enabled ? "on" : "off")
       << " | light table: " << rtxdi::DiStatusName(static_cast<rtxdi::DiStatus>(p.light_table_status)) << "\n";
-  out << "debug view: " << kRtxdiDebugViewNames[(std::min)(p.debug_view, PT_DEBUG_VIEW_FINAL_SPECULAR)]
-      << " | channel: " << kPtDebugChannelNames[(std::min)(p.debug_channel, PT_DEBUG_CHANNEL_INITIAL_VS_REUSED)] << "\n";
+  out << "debug view: " << kRtxdiDebugViewNames[(std::min)(p.debug_view, PT_DEBUG_VIEW_REFLECTION_WORLD)]
+      << " | channel: "
+      << (p.debug_view == PT_DEBUG_VIEW_REFLECTION_WORLD
+              ? kPtReflWorldChannelNames[(std::min)(p.debug_channel, PT_REFL_WORLD_CHANNEL_HIT_ALBEDO)]
+              : kPtDebugChannelNames[(std::min)(p.debug_channel, PT_DEBUG_CHANNEL_INITIAL_VS_REUSED)])
+      << "\n";
   out << "width: " << p.width << "\n";
   out << "height: " << p.height << "\n";
   out << "sparse requested mode: " << (!p.sparse_requested ? "off" : p.sparse_adaptive ? "adaptive" : "fixed") << "\n";
@@ -178,6 +182,10 @@ inline std::string SerializePtReport() {
       << p.gpu_planar_steep_rejects << "\n";
   out << "material cache hits: fine " << p.gpu_cache_fine_hits << "; coarse " << p.gpu_cache_coarse_hits << "; far "
       << p.gpu_cache_far_hits << "; emissive refl hits " << p.gpu_emissive_hits << "\n";
+  out << "atlas calib: dark skips " << p.gpu_calib_dark_skips << "; mean tint applied " << p.gpu_mean_tint_applied
+      << "; layered cache misses " << p.gpu_layered_cache_misses << "\n";
+  out << "refl normal: gbuffer " << p.gpu_refl_normal_gbuffer << "; cache " << p.gpu_refl_normal_cache << "; geo "
+      << p.gpu_refl_normal_geo << "\n";
   out << "water trace: exact " << p.water_gpu_exact << "; misses " << p.water_gpu_misses << "; atlas " << p.water_atlas_hits
       << "; atlas cache " << p.water_atlas_cache_hits << "; calib applied " << p.water_calib_applied << "; layered cache "
       << p.water_planar_cache_hits << "; steep layered " << p.water_planar_steep_rejects << "; gi rays " << p.water_refl_gi_rays

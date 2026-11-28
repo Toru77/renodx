@@ -407,6 +407,12 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_cache_coarse_hits = values[71];
           pt::g_pt_panel.gpu_cache_far_hits = values[72];
           pt::g_pt_panel.gpu_emissive_hits = values[73];
+          pt::g_pt_panel.gpu_calib_dark_skips = values[74];
+          pt::g_pt_panel.gpu_mean_tint_applied = values[75];
+          pt::g_pt_panel.gpu_refl_normal_gbuffer = values[76];
+          pt::g_pt_panel.gpu_refl_normal_cache = values[77];
+          pt::g_pt_panel.gpu_refl_normal_geo = values[78];
+          pt::g_pt_panel.gpu_layered_cache_misses = values[79];
           pt::g_pt_panel.sparse_sample_active = r.counter_sparse[i];
           pt::g_pt_panel.sparse_selected = values[7];
           pt::g_pt_panel.sparse_valid = values[8];
@@ -927,10 +933,12 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   set_srv(56u, albedo_on ? s.albedo_materials.Get() : nullptr, Rt12BufferSrv(32u, kAlbedoMaterials));
   // A48c: the calibration is keyed by albedo material, so a new atlas texture (rebuilt, slices reassigned) starts it from a
   // newly committed (zeroed) buffer. It is only read and written inside the material path, so it needs the material cache.
+  // A53: one PtAtlasCalib entry (world_pt_common.hlsli) per albedo material.
+  constexpr uint32_t kPtAtlasCalibStride = 32u;
   const bool calib_wanted = mat_on && albedo_on && pt::g_pt_atlas_calibration > 0.5f;
   if (calib_wanted && r.atlas_calib_source != albedo_texture) {
     RetireObject(s, s.last_signal, r.atlas_calib);
-    const HRESULT calib_hr = CreateRt12Buffer(s.device12.Get(), D3D12_HEAP_TYPE_DEFAULT, uint64_t{kAlbedoMaterials} * 16u,
+    const HRESULT calib_hr = CreateRt12Buffer(s.device12.Get(), D3D12_HEAP_TYPE_DEFAULT, uint64_t{kAlbedoMaterials} * kPtAtlasCalibStride,
                                               D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, r.atlas_calib);
     r.atlas_calib_clear.reset();  // a new buffer starts zeroed
     if (FAILED(calib_hr)) {
@@ -1060,7 +1068,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   set_material_uav(22u, mat_on ? r.material_keys.Get() : nullptr, 8u, mat_on ? r.material_capacity : 1u);
   set_material_uav(23u, mat_on ? r.material_values.Get() : nullptr, 4u, mat_on ? r.material_capacity * 4u : 1u);
   set_material_uav(57u, mat_on ? r.learned_albedo.Get() : nullptr, 8u, mat_on ? r.material_capacity : 1u);
-  set_material_uav(59u, atlas_calib, 16u, atlas_calib ? kAlbedoMaterials : 1u);
+  set_material_uav(59u, atlas_calib, kPtAtlasCalibStride, atlas_calib ? kAlbedoMaterials : 1u);
   set_material_uav(24u, r.counters[k].Get(), 4u, kRt12PtCounters);
   if (layout_mismatch != 0u) return fail("pt descriptor layout", static_cast<HRESULT>(0x80000000u | (layout_mismatch - 1u)));
   ID3D12Resource* const material_buffers[] = {mat_on ? r.material_keys.Get() : nullptr, mat_on ? r.material_values.Get() : nullptr,
@@ -1103,7 +1111,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   for (ID3D12Resource* resource : material_reads) {
     if (resource) Transition(barriers, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   }
-  // A50 M1: a released or reassigned albedo material starts its calibration from zero (16 bytes from counter_zero, copied
+  // A50 M1: a released or reassigned albedo material starts its calibration from zero (one entry from counter_zero, copied
   // with the counter clear below, which moves the buffer to UNORDERED_ACCESS).
   const bool calib_clear = atlas_calib && r.atlas_calib_clear.any();
   for (ID3D12Resource* resource : material_buffers) {
@@ -1127,7 +1135,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   if (calib_clear) {
     for (uint32_t i = 0u; i < kAlbedoMaterials; ++i) {
       if (r.atlas_calib_clear.test(i)) {
-        list->CopyBufferRegion(atlas_calib, uint64_t{i} * 16u, r.counter_zero.Get(), 0u, 16u);
+        list->CopyBufferRegion(atlas_calib, uint64_t{i} * kPtAtlasCalibStride, r.counter_zero.Get(), 0u, kPtAtlasCalibStride);
       }
     }
     r.atlas_calib_clear.reset();
@@ -1410,6 +1418,9 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
         di_clamped(pt::g_pt_debug_channel, 0.f, 0.f, static_cast<float>(PT_DEBUG_CHANNEL_INITIAL_VS_REUSED)));
   } else if (debug_view == PT_DEBUG_VIEW_MATERIAL) {
     restir_constants.debug_channel = static_cast<uint32_t>(di_clamped(di::g_pt_material_channel, 3.f, 0.f, 4.f));
+  } else if (debug_view == PT_DEBUG_VIEW_REFLECTION_WORLD) {
+    restir_constants.debug_channel = static_cast<uint32_t>(
+        di_clamped(pt::g_pt_refl_world_channel, 0.f, 0.f, static_cast<float>(PT_REFL_WORLD_CHANNEL_HIT_ALBEDO)));
   }
   restir_constants.coverage_min[0] = s.scene_coverage_min[0];
   restir_constants.coverage_min[1] = s.scene_coverage_min[1];

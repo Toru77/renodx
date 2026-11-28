@@ -13,10 +13,14 @@ void main(uint3 id : SV_DispatchThreadID) {
       g_pt_learned_albedo[id.x] = uint2(0u, 0u);
     }
     // A50 M1: the calibration clears with the cache (the dispatch covers g_mat_capacity >= the albedo material count).
+    // A53: both 16-byte halves of the 32-byte entry.
     uint calib_count;
     uint calib_stride;
     g_pt_atlas_calib.GetDimensions(calib_count, calib_stride);
-    if (id.x < calib_count) g_pt_atlas_calib[id.x] = uint4(0u, 0u, 0u, 0u);
+    if (id.x < calib_count) {
+      g_pt_atlas_calib[id.x].ratio = uint4(0u, 0u, 0u, 0u);
+      g_pt_atlas_calib[id.x].mean = uint4(0u, 0u, 0u, 0u);
+    }
     return;
   }
   if (g_mat_mode == 2u) {
@@ -50,10 +54,13 @@ void main(uint3 id : SV_DispatchThreadID) {
   const float3 cache_position = PtMaterialCachePosition(surface.world_position, surface.shading_normal);
   const float3 key_normal = PtMaterialKeyNormal(surface.shading_normal);
   const PtMaterial sample = PtGBufferMaterial(pixel);
-  // A52: the fine and coarse cells (and the far cell beyond kPtMaterialFarDistance) of the pixel, each on the same
+  // A52: the fine and coarse cells (A53: the fine cell only within kPtMaterialFineWriteDistance, the far cell beyond
+  // kPtMaterialFarWriteDistance, so a far cell exists before PtCacheMaterial needs it) of the pixel, each on the same
   // cadence: a missing cell is written at once, an existing one is refreshed from one pixel per rate x rate block.
-  const uint last_level = length(surface.world_position - g_sharc_camera) > kPtMaterialFarDistance ? kPtMaterialFar : kPtMaterialCoarse;
-  for (uint level = kPtMaterialFine; level <= last_level; ++level) {
+  const float camera_distance = length(surface.world_position - g_sharc_camera);
+  const uint first_level = camera_distance > kPtMaterialFineWriteDistance ? kPtMaterialCoarse : kPtMaterialFine;
+  const uint last_level = camera_distance > kPtMaterialFarWriteDistance ? kPtMaterialFar : kPtMaterialCoarse;
+  for (uint level = first_level; level <= last_level; ++level) {
     const HashGridParameters grid = PtMaterialGrid(level, cache_position);
     uint64_t key;
     if (!refresh) {
