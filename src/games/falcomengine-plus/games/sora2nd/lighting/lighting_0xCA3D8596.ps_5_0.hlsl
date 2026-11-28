@@ -261,9 +261,11 @@ float3 RtxdiDebugPixel(uint2 pixel, uint consumer_decision)
       return value.rgb * RtxdiDebugScale();
     }
     if (view == PT_DEBUG_VIEW_REFLECTION_WORLD) {
-      // A53: final shading writes display colours; alpha 1 marks albedo and difference channels for the debug brightness,
-      // alpha 0 the false-colour palette; status 4 has no traced value.
+      // A53: final shading writes display colours; alpha 1 marks the difference channel for the debug brightness, alpha 0
+      // the false-colour palette and (M4) the albedo channels 0 and 4, shown at 1.0x; status 4 has no traced value, status 1
+      // is sky.
       if (status_word == 4u) return float3(0.08, 0.08, 0.08);
+      if (status_word == 1u) return float3(0.1, 0.25, 1.0);
       return value.a > 0.5 ? value.rgb * RtxdiDebugScale() : value.rgb;
     }
     if (view == PT_DEBUG_VIEW_AO) {

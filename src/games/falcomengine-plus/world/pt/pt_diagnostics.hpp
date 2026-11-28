@@ -90,7 +90,9 @@ inline std::string SerializePtReport() {
   out << "gpu_unsliced_lookups: " << p.gpu_unsliced_lookups << "\n";
   out << "gpu_unsliced_shadow_only: " << p.gpu_unsliced_shadow_only << "\n";
   out << "gpu_unsliced_alpha: " << p.gpu_unsliced_alpha << "\n";
-  out << "gpu_unsliced_no_uv: " << p.gpu_unsliced_no_uv << "\n";
+  out << "gpu_unsliced_no_uv: " << p.gpu_unsliced_no_uv << " (includes uv over cap; see atlas: uv over cap)\n";
+  out << "gpu_unsliced_unmapped_key: " << p.gpu_unsliced_unmapped_key << "\n";
+  out << "gpu_layered_modulated: " << p.gpu_layered_modulated << "\n";
   out << "gpu_learned_writes: " << p.gpu_learned_writes << "\n";
   out << "gpu_learned_static: " << p.gpu_learned_static << "\n";
   out << "gpu_learned_dynamic: " << p.gpu_learned_dynamic << "\n";
@@ -226,7 +228,9 @@ inline std::string SerializePtReport() {
       << p.water_planar_cache_hits << "; steep layered " << p.water_planar_steep_rejects << "; gi rays " << p.water_refl_gi_rays
       << "; sun rays " << p.water_refl_sun_rays << "; lamp rays " << p.water_refl_lamp_rays << "; cache fine/coarse/far "
       << p.water_cache_fine_hits << "/" << p.water_cache_coarse_hits << "/" << p.water_cache_far_hits << "; emissive "
-      << p.water_emissive_hits << "\n";
+      << p.water_emissive_hits << "; unsliced " << p.water_unsliced_lookups << " (shadow-only " << p.water_unsliced_shadow_only
+      << ", alpha " << p.water_unsliced_alpha << ", no UV (incl. over-cap) " << p.water_unsliced_no_uv << ", unmapped key "
+      << p.water_unsliced_unmapped_key << "); layered modulated " << p.water_layered_modulated << "\n";
   out << "gpu_lock_drops: " << p.gpu_lock_drops << "\n";
   out << "gpu_writes: " << p.gpu_writes << "\n";
   out << "gpu_frame: " << p.gpu_frame << "\n";

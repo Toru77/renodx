@@ -315,7 +315,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     g_pt_diffuse[id.xy] = float4(0, 0, 0, 2.0);
     g_pt_specular[id.xy] = float4(0, 0, 0, 0);
     g_pt_sun_visibility[id.xy] = float4(1.0, 1.0, 1.0, -1.0);  // unknown: keep the game's CSM result
-    PtWriteFinalDebug(id.xy, 0.0, 0u, 0u);
+    // M4: PT Reflection World shows a sky pixel as sky (status 1), not as a black surface.
+    PtWriteFinalDebug(id.xy, 0.0, g_restir.debug_view == PT_DEBUG_VIEW_REFLECTION_WORLD ? 1u : 0u, 0u);
     return;
   }
   const uint2 reservoir_position = id.xy;
@@ -602,7 +603,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     PtWriteFinalDebug(id.xy, debug_value, debug_status, debug_word);
   } else if (view == PT_DEBUG_VIEW_REFLECTION_WORLD) {
     // A53 PT Reflection World, written as display colours (alpha 1: the lighting shader applies the debug brightness;
-    // status 4: flat). Channels 0-2 trace a primary ray to this pixel's surface and read its material as an off-screen
+    // status 4: flat; status 1: sky). M4: the albedo channels (0, 4) write alpha 0, shown at 1.0x like the palette. Channels 0-2 trace a primary ray to this pixel's surface and read its material as an off-screen
     // hit would (no G-buffer); channels 3-4 show the first design A reflection sample traced above.
     const uint channel = g_restir.debug_channel;
     float4 debug_value = float4(0.08, 0.08, 0.08, 0.0);
@@ -615,7 +616,7 @@ void main(uint3 id : SV_DispatchThreadID) {
       } else if (g_refl_debug_state == 2u) {
         source = g_refl_debug_source;
         debug_value = channel == PT_REFL_WORLD_CHANNEL_HIT_SOURCE ? float4(PtReflWorldSourceColor(source), 0.0)
-                                                                   : float4(g_refl_debug_albedo, 1.0);
+                                                                   : float4(g_refl_debug_albedo, 0.0);
         debug_status = 0u;
       }
     } else {
@@ -634,7 +635,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         source = world.material_source;
         debug_status = 0u;
         if (channel == PT_REFL_WORLD_CHANNEL_ALBEDO) {
-          debug_value = float4(world.material.diffuseAlbedo, 1.0);
+          debug_value = float4(world.material.diffuseAlbedo, 0.0);
         } else if (channel == PT_REFL_WORLD_CHANNEL_SOURCE) {
           debug_value = float4(PtReflWorldSourceColor(source), 0.0);
         } else {

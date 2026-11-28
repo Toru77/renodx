@@ -193,6 +193,9 @@ struct PtPanel {
   uint32_t gpu_layered_cache_misses = 0u;  // A53: counter 79
   uint32_t gpu_bindless_hits = 0u, gpu_legacy_hits = 0u, gpu_bindless_invalid = 0u, gpu_bindless_lod_sum = 0u;  // A55 M2: counters 80-83
   uint32_t water_bindless_hits = 0u, water_legacy_hits = 0u, water_bindless_invalid = 0u, water_bindless_lod_sum = 0u;
+  uint32_t gpu_unsliced_unmapped_key = 0u, gpu_layered_modulated = 0u;  // A55 M4: counters 84-85
+  uint32_t water_unsliced_lookups = 0u, water_unsliced_shadow_only = 0u, water_unsliced_alpha = 0u, water_unsliced_no_uv = 0u;
+  uint32_t water_unsliced_unmapped_key = 0u, water_layered_modulated = 0u;
   uint32_t regir_eligible = 0u, regir_lookups = 0u, regir_matches = 0u, regir_misses = 0u;
   uint32_t regir_invalid_headers = 0u, regir_invalid_slots = 0u, regir_selections = 0u;
   uint32_t gpu_initial_valid = 0u, gpu_path_len2 = 0u, gpu_path_len3plus = 0u, gpu_nee_connected = 0u;
@@ -294,9 +297,9 @@ inline void DrawPtPanel() {
     const uint32_t age = now - gpu;
     ImGui::Text("Sparse counters (available, active %s), frame %llu (age %u): selected %u, valid %u",
                 p.sparse_sample_active ? "yes" : "no", static_cast<unsigned long long>(p.gpu_frame), age, p.sparse_selected, p.sparse_valid);
-    ImGui::Text("GPU material lookups, frame %llu (age %u): exact %u, hits %u, grey misses %u, atlas %u (with cache %u, characters %u); dynamic %u, unsliced %u (shadow-only %u, alpha %u, no UV %u); learned writes %u, hits static %u / dynamic %u; writes %u, lock drops %u; G-buffer rejected char %u / normal %u / layer %u",
+    ImGui::Text("GPU material lookups, frame %llu (age %u): exact %u, hits %u, grey misses %u, atlas %u (with cache %u, characters %u); dynamic %u, unsliced %u (shadow-only %u, alpha %u, no UV (incl. over-cap) %u, unmapped key %u); learned writes %u, hits static %u / dynamic %u; writes %u, lock drops %u; G-buffer rejected char %u / normal %u / layer %u",
                 static_cast<unsigned long long>(p.gpu_frame), age,
-                p.gpu_exact, p.gpu_hits, p.gpu_misses, p.gpu_atlas_hits, p.gpu_atlas_cache_hits, p.gpu_atlas_characters, p.gpu_dynamic_lookups, p.gpu_unsliced_lookups, p.gpu_unsliced_shadow_only, p.gpu_unsliced_alpha, p.gpu_unsliced_no_uv, p.gpu_learned_writes, p.gpu_learned_static, p.gpu_learned_dynamic, p.gpu_writes, p.gpu_lock_drops, p.gpu_gbuffer_rejected_character, p.gpu_gbuffer_rejected_normal, p.gpu_gbuffer_rejected_layer);
+                p.gpu_exact, p.gpu_hits, p.gpu_misses, p.gpu_atlas_hits, p.gpu_atlas_cache_hits, p.gpu_atlas_characters, p.gpu_dynamic_lookups, p.gpu_unsliced_lookups, p.gpu_unsliced_shadow_only, p.gpu_unsliced_alpha, p.gpu_unsliced_no_uv, p.gpu_unsliced_unmapped_key, p.gpu_learned_writes, p.gpu_learned_static, p.gpu_learned_dynamic, p.gpu_writes, p.gpu_lock_drops, p.gpu_gbuffer_rejected_character, p.gpu_gbuffer_rejected_normal, p.gpu_gbuffer_rejected_layer);
     ImGui::Text("PT samples: initial valid %u, path len 2 %u, len 3+ %u, NEE %u, SHARC terminal %u/%u, replay rejected %u",
                 p.gpu_initial_valid, p.gpu_path_len2, p.gpu_path_len3plus, p.gpu_nee_connected, p.gpu_sharc_terminated,
                 p.gpu_sharc_terminal_rc, p.gpu_sharc_replay_rejected);
