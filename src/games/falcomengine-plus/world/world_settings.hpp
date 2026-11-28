@@ -2148,7 +2148,7 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .key = "PtMaterialAtlasResolution",
       .binding = &pt::g_pt_albedo_atlas_preset,
       .value_type = SettingValueType::INTEGER,
-      .default_value = 1.f,
+      .default_value = 2.f,
       .label = "Material Atlas Resolution",
       .section = "Path Tracing",
       .tooltip = "Albedo atlas slice size and count. The D3D12 mirror doubles the memory: 64, 128 or 256 MB in total. Switching rebuilds the atlas; textures refill over a few seconds.",

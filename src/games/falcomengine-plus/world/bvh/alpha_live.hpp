@@ -383,6 +383,15 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       }
     }
     g_pool.stats.planar_ready = planar_ready;
+    // A52: multi-layer keys are reported on their own; a planar multi-layer key counts in both.
+    uint64_t multilayer_ready = 0u;
+    for (const uint64_t key : g_pool.albedo_multilayer_keys) {
+      AlbedoKeyJob material;
+      if (ready_material(key, &material)) {
+        multilayer_ready += 1u;
+      }
+    }
+    g_pool.stats.multilayer_ready = multilayer_ready;
     g_pool.stats.albedo_live_sources = g_pool.albedo_live_sources;
     g_pool.stats.albedo_textures_sliced = static_cast<uint64_t>(albedo.slice_of_texture.size());
     g_pool.stats.albedo_jobs = static_cast<uint64_t>(sources.size());
@@ -549,13 +558,16 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     g_pool.albedo_material_keys.clear();
     uint32_t character_keys = 0u;
     uint64_t planar_materials = 0u;
+    uint64_t multilayer_materials = 0u;
     for (const auto& [key, index] : albedo.material_of_key) {
       g_pool.albedo_material_keys[key] = index;
       character_keys += static_cast<uint32_t>(g_pool.albedo_character_keys.count(key));
       planar_materials += static_cast<uint64_t>(g_pool.albedo_planar_keys.count(key));
+      multilayer_materials += static_cast<uint64_t>(g_pool.albedo_multilayer_keys.count(key));
     }
     g_pool.stats.planar_keys = static_cast<uint64_t>(g_pool.albedo_planar_keys.size());
     g_pool.stats.planar_materials = planar_materials;
+    g_pool.stats.multilayer_materials = multilayer_materials;
     g_pool.stats.albedo_textures_sliced = static_cast<uint64_t>(albedo.slice_of_texture.size());
     g_pool.stats.albedo_can_blit_false += can_blit_false;
     g_pool.stats.albedo_acquired += acquired;

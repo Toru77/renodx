@@ -1252,6 +1252,8 @@ struct PoolStats {
   uint64_t planar_keys = 0u;             // size of albedo_planar_keys (gauge)
   uint64_t planar_ready = 0u;            // planar keys ready in SyncLiveAlbedo (gauge)
   uint64_t planar_materials = 0u;        // planar keys mapped to an albedo material in SyncLiveAlbedo (gauge)
+  uint64_t multilayer_ready = 0u;        // A52: multi-layer keys ready in SyncLiveAlbedo (gauge)
+  uint64_t multilayer_materials = 0u;    // A52: multi-layer keys mapped to an albedo material in SyncLiveAlbedo (gauge)
   uint64_t alpha_indirect_copies = 0u;   // keyless copies made for indirect alpha draws (mesh_key 0)
   uint64_t alpha_orphans_attached = 0u;  // keyless copies attached to their key at resolve
   uint64_t alpha_orphans_expired = 0u;   // keyless copies freed when their hold ran out (no resolve)
@@ -8290,6 +8292,8 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
       << ", \"planar_keys\": " << stats.planar_keys
       << ", \"planar_ready\": " << stats.planar_ready
       << ", \"planar_materials\": " << stats.planar_materials
+      << ", \"multilayer_ready\": " << stats.multilayer_ready
+      << ", \"multilayer_materials\": " << stats.multilayer_materials
       << ", \"albedo_live_list\": [";
   for (size_t i = 0; i < albedo_live_list.size(); ++i) {
     const PoolAlbedoSourceDump& entry = albedo_live_list[i];

@@ -104,7 +104,7 @@ inline std::string SerializePtReport() {
            post_blit_freed = 0u;
   uint64_t planar_trait_draws = 0u, planar_fail_cb_offset = 0u, planar_fail_read = 0u, planar_fail_density = 0u,
            planar_fail_swizzle = 0u, planar_registered = 0u, planar_keys = 0u, multilayer_keys = 0u, planar_ready = 0u,
-           planar_materials = 0u;
+           planar_materials = 0u, multilayer_ready = 0u, multilayer_materials = 0u;
   {
     std::lock_guard lock(bvh::g_pool.mutex);
     atlas = bvh::g_pool.albedo_gpu;
@@ -143,6 +143,8 @@ inline std::string SerializePtReport() {
     multilayer_keys = static_cast<uint64_t>(bvh::g_pool.albedo_multilayer_keys.size());
     planar_ready = stats.planar_ready;
     planar_materials = stats.planar_materials;
+    multilayer_ready = stats.multilayer_ready;
+    multilayer_materials = stats.multilayer_materials;
   }
   out << "atlas: sources " << atlas.sources << "; slices " << atlas.slices_used << "/" << atlas.slices_total << " @" << atlas.slice_size << "px"
       << "; materials " << atlas.materials_used << "/" << kAlbedoMaterials
@@ -162,9 +164,9 @@ inline std::string SerializePtReport() {
       << "; fail offset/read/density/swizzle " << planar_fail_cb_offset << "/" << planar_fail_read << "/"
       << planar_fail_density << "/" << planar_fail_swizzle
       << "; registered " << planar_registered
-      << "; keys " << planar_keys << "; multi-layer keys " << multilayer_keys
-      << "; ready " << planar_ready
-      << "; materials " << planar_materials << "\n";
+      << "; keys " << planar_keys << "; ready " << planar_ready << "; materials " << planar_materials
+      << "; multi-layer keys " << multilayer_keys << "; multi-layer ready " << multilayer_ready
+      << "; multi-layer materials " << multilayer_materials << "\n";
   out << "refl ao: rays " << p.gpu_refl_ao_rays << "; occluded " << p.gpu_refl_ao_occluded << "; open "
       << p.gpu_refl_ao_open << "\n";
   out << "refl sun: rays " << p.gpu_refl_sun_rays << "; visible " << p.gpu_refl_sun_visible << "\n";
@@ -174,10 +176,14 @@ inline std::string SerializePtReport() {
   out << "atlas calib: writes " << p.gpu_calib_writes << "; applied " << p.gpu_calib_applied << "; rejected "
       << p.gpu_calib_rejects << "; planar cache " << p.gpu_planar_cache_hits << "; steep planar "
       << p.gpu_planar_steep_rejects << "\n";
+  out << "material cache hits: fine " << p.gpu_cache_fine_hits << "; coarse " << p.gpu_cache_coarse_hits << "; far "
+      << p.gpu_cache_far_hits << "; emissive refl hits " << p.gpu_emissive_hits << "\n";
   out << "water trace: exact " << p.water_gpu_exact << "; misses " << p.water_gpu_misses << "; atlas " << p.water_atlas_hits
       << "; atlas cache " << p.water_atlas_cache_hits << "; calib applied " << p.water_calib_applied << "; layered cache "
       << p.water_planar_cache_hits << "; steep layered " << p.water_planar_steep_rejects << "; gi rays " << p.water_refl_gi_rays
-      << "; sun rays " << p.water_refl_sun_rays << "; lamp rays " << p.water_refl_lamp_rays << "\n";
+      << "; sun rays " << p.water_refl_sun_rays << "; lamp rays " << p.water_refl_lamp_rays << "; cache fine/coarse/far "
+      << p.water_cache_fine_hits << "/" << p.water_cache_coarse_hits << "/" << p.water_cache_far_hits << "; emissive "
+      << p.water_emissive_hits << "\n";
   out << "gpu_lock_drops: " << p.gpu_lock_drops << "\n";
   out << "gpu_writes: " << p.gpu_writes << "\n";
   out << "gpu_frame: " << p.gpu_frame << "\n";

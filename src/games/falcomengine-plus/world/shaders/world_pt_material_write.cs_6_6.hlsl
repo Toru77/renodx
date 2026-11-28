@@ -22,7 +22,11 @@ void main(uint3 id : SV_DispatchThreadID) {
   if (g_mat_mode == 2u) {
     // Value word 3 bits 27-30 hold the entry's age in eviction steps; the write pass stores age 0.
     // SharcCommon.h:134 sets HASH_GRID_LIMIT_EMPTY_SLOTS = 2: an eviction hole can shadow a later entry; the re-insert fills the hole and the stale copy ages out.
+    // A52: coarse and far cells age on every fourth eviction step (pt_rt12 runs one every 32 frames, about 1920 frames
+    // off-screen); the clear above still drops them with the cache.
     if (id.x < g_mat_capacity && g_pt_material_keys[id.x] != 0) {
+      const uint level = uint(g_pt_material_keys[id.x] >> HASH_GRID_LEVEL_BIT_OFFSET) & HASH_GRID_LEVEL_BIT_MASK;
+      if (level != kPtMaterialFine && ((g_frame >> 5) & 3u) != 0u) return;
       const uint base = id.x * 4u;
       const uint w = g_pt_material_values[base + 3u];
       if ((w & 0x80000000u) != 0u) return;
@@ -45,38 +49,50 @@ void main(uint3 id : SV_DispatchThreadID) {
   if (!PtLoadSurface(pixel, surface)) return;
   const float3 cache_position = PtMaterialCachePosition(surface.world_position, surface.shading_normal);
   const float3 key_normal = PtMaterialKeyNormal(surface.shading_normal);
-  uint64_t key;
-  if (!refresh) {
-    const uint found = HashGridFindEntry(PtMaterialData(), cache_position, key_normal, PtMaterialGrid(), key);
-    if (found != HASH_GRID_INVALID_CACHE_INDEX && ((PtReadMaterial(found).w >> 24) & 1u) != 0u) return;
-  }
   const PtMaterial sample = PtGBufferMaterial(pixel);
-  uint index;
-  if (!HashGridInsertEntry(PtMaterialData(), cache_position, key_normal, PtMaterialGrid(), key, index)) return;
-  const uint base = index * 4u;
-  uint previous;
-  InterlockedOr(g_pt_material_values[base + 3u], 0x80000000u, previous);
-  if ((previous & 0x80000000u) != 0u) {
-    PtCount(3u);
-    return;
+  // A52: the fine and coarse cells (and the far cell beyond kPtMaterialFarDistance) of the pixel, each on the same
+  // cadence: a missing cell is written at once, an existing one is refreshed from one pixel per rate x rate block.
+  const uint last_level = length(surface.world_position - g_sharc_camera) > kPtMaterialFarDistance ? kPtMaterialFar : kPtMaterialCoarse;
+  for (uint level = kPtMaterialFine; level <= last_level; ++level) {
+    const HashGridParameters grid = PtMaterialGrid(level, cache_position);
+    uint64_t key;
+    if (!refresh) {
+      const uint found = HashGridFindEntry(PtMaterialData(), cache_position, key_normal, grid, key);
+      if (found != HASH_GRID_INVALID_CACHE_INDEX && ((PtReadMaterial(found).w >> 24) & 1u) != 0u) continue;
+    }
+    uint index;
+    if (!HashGridInsertEntry(PtMaterialData(), cache_position, key_normal, grid, key, index)) continue;
+    const uint base = index * 4u;
+    uint previous;
+    InterlockedOr(g_pt_material_values[base + 3u], 0x80000000u, previous);
+    if ((previous & 0x80000000u) != 0u) {
+      PtCount(3u);
+      continue;
+    }
+    DeviceMemoryBarrier();
+    const uint4 old = uint4(g_pt_material_values[base], g_pt_material_values[base + 1u],
+                            g_pt_material_values[base + 2u], previous);
+    PtMaterial m = sample;
+    float3 normal = surface.shading_normal;
+    if (((old.w >> 24) & 1u) != 0u) {
+      const PtMaterial o = PtUnpackMaterial(old);
+      m.albedo = lerp(o.albedo, sample.albedo, 0.25);
+      m.roughness = lerp(o.roughness, sample.roughness, 0.25);
+      m.f0 = lerp(o.f0, sample.f0, 0.25);
+      m.spec_scale = lerp(o.spec_scale, sample.spec_scale, 0.25);
+      m.lamp_scale = lerp(o.lamp_scale, sample.lamp_scale, 0.25);
+      m.glow_mul = lerp(o.glow_mul, sample.glow_mul, 0.25);
+      m.emissive_unlit = lerp(o.emissive_unlit, sample.emissive_unlit, 0.25);
+      const float3 blended = lerp(o.normal, surface.shading_normal, 0.25);
+      if (dot(blended, blended) > 1e-4) normal = blended;
+    }
+    const uint4 packed = PtPackMaterial(m, normal);
+    g_pt_material_values[base] = packed.x;
+    g_pt_material_values[base + 1u] = packed.y;
+    g_pt_material_values[base + 2u] = packed.z;
+    DeviceMemoryBarrier();
+    uint ignored;
+    InterlockedExchange(g_pt_material_values[base + 3u], packed.w, ignored);
+    PtCount(4u);
   }
-  DeviceMemoryBarrier();
-  const uint4 old = uint4(g_pt_material_values[base], g_pt_material_values[base + 1u],
-                          g_pt_material_values[base + 2u], previous);
-  PtMaterial m = sample;
-  if (((old.w >> 24) & 1u) != 0u) {
-    const PtMaterial o = PtUnpackMaterial(old);
-    m.albedo = lerp(o.albedo, sample.albedo, 0.25);
-    m.roughness = lerp(o.roughness, sample.roughness, 0.25);
-    m.f0 = lerp(o.f0, sample.f0, 0.25);
-    m.spec_scale = lerp(o.spec_scale, sample.spec_scale, 0.25);
-  }
-  const uint4 packed = PtPackMaterial(m);
-  g_pt_material_values[base] = packed.x;
-  g_pt_material_values[base + 1u] = packed.y;
-  g_pt_material_values[base + 2u] = packed.z;
-  DeviceMemoryBarrier();
-  uint ignored;
-  InterlockedExchange(g_pt_material_values[base + 3u], packed.w, ignored);
-  PtCount(4u);
 }

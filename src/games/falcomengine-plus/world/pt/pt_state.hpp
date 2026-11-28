@@ -61,7 +61,7 @@ inline constexpr uint32_t kPtSharcResolvedStride = 24u;     // OpenRemix sharc_p
 inline float g_pt_material_enabled = 1.f, g_pt_material_rate = 4.f, g_pt_material_cell_scale = 80.f,
              g_pt_material_capacity_log2 = 22.f, g_pt_char_roughness = 0.5f, g_pt_char_f0 = 0.04f;
 inline float g_pt_material_atlas = 1.f;  // capture t0 and UVs of static meshes into the albedo atlas
-inline float g_pt_albedo_atlas_preset = 1.f;  // A43b: kAlbedoAtlasPresets index (0 = 128 x 512, 1 = 256 x 256, 2 = 256 x 512)
+inline float g_pt_albedo_atlas_preset = 2.f;  // A43b: kAlbedoAtlasPresets index (0 = 128 x 512, 1 = 256 x 256, 2 = 256 x 512; A52 default 2)
 inline float g_pt_learned_albedo = 1.f;  // A42c: learned albedo memory for characters and unsliced static surfaces
 inline float g_pt_atlas_calibration = 1.f;  // A48c: learned per-material calibration of static atlas hits
 inline constexpr uint32_t kPtMaterialValueStride = 16u;
@@ -158,6 +158,7 @@ struct PtPanel {
   // A51: the water trace pass's own material and lighting counters (same indices as the main pass).
   uint32_t water_gpu_exact = 0u, water_gpu_misses = 0u, water_atlas_hits = 0u, water_atlas_cache_hits = 0u;
   uint32_t water_calib_applied = 0u, water_planar_cache_hits = 0u, water_planar_steep_rejects = 0u;
+  uint32_t water_cache_fine_hits = 0u, water_cache_coarse_hits = 0u, water_cache_far_hits = 0u, water_emissive_hits = 0u;  // A52
   uint32_t water_refl_gi_rays = 0u, water_refl_sun_rays = 0u, water_refl_lamp_rays = 0u;
   const char* water_reason = "off";
   uint32_t gpu_exact = 0u, gpu_hits = 0u, gpu_misses = 0u, gpu_atlas_hits = 0u, gpu_lock_drops = 0u, gpu_writes = 0u;
@@ -171,6 +172,7 @@ struct PtPanel {
   uint32_t gpu_refl_lamp_rays = 0u, gpu_refl_lamp_visible = 0u;
   uint32_t gpu_calib_writes = 0u, gpu_calib_applied = 0u;
   uint32_t gpu_planar_cache_hits = 0u, gpu_planar_steep_rejects = 0u, gpu_calib_rejects = 0u;  // A50 M1: counters 67-69
+  uint32_t gpu_cache_fine_hits = 0u, gpu_cache_coarse_hits = 0u, gpu_cache_far_hits = 0u, gpu_emissive_hits = 0u;  // A52: counters 70-73
   uint32_t regir_eligible = 0u, regir_lookups = 0u, regir_matches = 0u, regir_misses = 0u;
   uint32_t regir_invalid_headers = 0u, regir_invalid_slots = 0u, regir_selections = 0u;
   uint32_t gpu_initial_valid = 0u, gpu_path_len2 = 0u, gpu_path_len3plus = 0u, gpu_nee_connected = 0u;
@@ -287,6 +289,8 @@ inline void DrawPtPanel() {
   ImGui::Text("refl lamp: rays %u; visible %u", p.gpu_refl_lamp_rays, p.gpu_refl_lamp_visible);
   ImGui::Text("atlas calib: writes %u; applied %u; rejected %u; planar cache %u; steep planar %u", p.gpu_calib_writes,
               p.gpu_calib_applied, p.gpu_calib_rejects, p.gpu_planar_cache_hits, p.gpu_planar_steep_rejects);
+  ImGui::Text("material cache hits: fine %u; coarse %u; far %u; emissive refl hits %u", p.gpu_cache_fine_hits,
+              p.gpu_cache_coarse_hits, p.gpu_cache_far_hits, p.gpu_emissive_hits);
   ImGui::Text("energy by length: 2 / 3 / 4-5 / 6+: %u / %u / %u / %u", p.gpu_energy_len2, p.gpu_energy_len3,
               p.gpu_energy_len4_5, p.gpu_energy_len6plus);
   ImGui::Text("first hit (PT SHARC view): cached lum %u | traced lum %u", p.gpu_sharc_first_hit_cached_lum,

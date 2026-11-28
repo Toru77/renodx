@@ -38,7 +38,7 @@ RWTexture2D<float4> g_pt_diffuse : register(u0);
 RWStructuredBuffer<uint64_t> g_pt_sharc_hash : register(u1);
 RWStructuredBuffer<SharcAccumulationData> g_pt_sharc_accumulation : register(u2);
 RWStructuredBuffer<SharcPackedData> g_pt_sharc_resolved : register(u3);
-RWStructuredBuffer<uint> g_pt_counters : register(u6);  // GPU diagnostics: 0 exact G-buffer, 1 cache hit, 2 grey miss (PtHitMaterial), 52 G-buffer rejected (character mismatch), 53 G-buffer rejected (normal), 54 G-buffer rejected (character layer), 67 planar cache hit, 68 steep planar atlas skip, 69 calibration update rejected
+RWStructuredBuffer<uint> g_pt_counters : register(u6);  // GPU diagnostics: 0 exact G-buffer, 1 cache hit, 2 grey miss (PtHitMaterial), 52 G-buffer rejected (character mismatch), 53 G-buffer rejected (normal), 54 G-buffer rejected (character layer), 67 planar cache hit, 68 steep planar atlas skip, 69 calibration update rejected, 70/71/72 fine/coarse/far material cache hit (A52), 73 emissive reflection hit (A52)
 RWTexture2D<float4> g_pt_specular : register(u7);  // traced reflection (rgb), mean hit distance (a)
 #ifndef RTXDI_ENABLE_PRESAMPLING
 #define RTXDI_ENABLE_PRESAMPLING 0
@@ -124,7 +124,11 @@ static float4x4 g_pt_view_proj;
 static float4x4 g_pt_inv_view_proj;
 struct PtMaterial {
   float3 albedo; float roughness; float3 f0; float spec_scale; bool character; bool reflective;
-  float lamp_scale;   // game dynamicLightIntensity (DeferredParam byte 76); 1 for characters, cache entries and misses
+  float lamp_scale;   // game dynamicLightIntensity (DeferredParam byte 76); 1 for characters and misses
+  float emissive_unlit;  // A52: game emissive * mrt2 mask, lerps the light toward unlit albedo (lighting :1475-1477)
+  float glow_mul;        // A52: game glow added as albedo * glow_mul (lighting :1857-1871)
+  float3 normal;         // A52: cached G-buffer shading normal; 0 when the material has none
+  uint cache_level;      // A52: material-cache level of a cache hit (1 fine, 2 coarse, 3 far); 0 otherwise
   uint debug_source;  // 0 exact G-buffer, 1 world cache hit, 2 miss (grey), 5 atlas, 6 learned; bit 3 reflective, bit 4 character (debug views only)
   uint debug_index;   // exact: pixel.x | pixel.y << 16; cache: hash-grid index; miss: 0
 };
@@ -201,11 +205,25 @@ float3 PtMaterialKeyNormal(float3 n) {
   const float3 codes[6] = {float3(1, 1, 1), float3(-1, 1, 1), float3(1, -1, 1), float3(1, 1, -1), float3(-1, -1, 1), float3(-1, 1, -1)};
   return codes[axis * 2u + (n[axis] < 0.0 ? 1u : 0u)];
 }
-// Material-cache cells (A42b): the level is pinned to 1 (levelBias -32), so every cell is 8 / g_mat_cell_scale wide
+// A52: the material cache keeps three cell levels in one hash table. The level is part of the key
+// (HashGridCommon.h:179-185, LEVEL_BIT_OFFSET), so cells of different levels never collide.
+static const uint kPtMaterialFine = 1u;
+static const uint kPtMaterialCoarse = 2u;
+static const uint kPtMaterialFar = 3u;
+static const float kPtMaterialFarDistance = 40.0;  // far cells are written and read beyond this camera distance (m)
+// Material-cache cells (A42b): the fine level is pinned to 1 (levelBias -32), so every cell is 8 / g_mat_cell_scale wide
 // (HashGridCommon.h:144-158: edge = 2^(1 - levelBias) / sceneScale) and keys do not depend on the camera.
-HashGridParameters PtMaterialGrid() {
+// A52: coarse (8x, 0.8 m at the default scale) and far (24x, 2.4 m) cells put the grid camera 2 m above the cell position,
+// so GetLevel's 0.5 * log2(d^2) is 1 and uint(1 + level - 0.5) is the level; the edge is exp2(0.5) / sceneScale.
+HashGridParameters PtMaterialGrid(uint level, float3 cache_position) {
   HashGridParameters p;
-  p.cameraPosition = float3(0, 0, 0); p.logarithmBase = 2; p.levelBias = -32.0; p.sceneScale = g_mat_cell_scale * exp2(30.0);
+  p.logarithmBase = 2;
+  if (level == kPtMaterialFine) {
+    p.cameraPosition = float3(0, 0, 0); p.levelBias = -32.0; p.sceneScale = g_mat_cell_scale * exp2(30.0);
+    return p;
+  }
+  const float edge = (level == kPtMaterialCoarse ? 64.0 : 192.0) / g_mat_cell_scale;
+  p.cameraPosition = cache_position + float3(0, 2, 0); p.levelBias = float(level) - 0.5; p.sceneScale = exp2(0.5) / edge;
   return p;
 }
 // A material-cache cell position: a fixed quarter cell above the surface, the same for every camera position.
@@ -219,15 +237,29 @@ PtMaterial PtGBufferMaterialFrom(Texture2D<float4> color, Texture2D<uint4> norma
   m.albedo = saturate(color.Load(int3(pixel, 0)).rgb);
   m.character = (normal.Load(int3(pixel, 0)).w & 8u) == 0u;
   m.roughness = g_mat_char_roughness; m.f0 = g_mat_char_f0; m.spec_scale = 1.0; m.reflective = false; m.lamp_scale = 1.0;
+  m.emissive_unlit = 0.0; m.glow_mul = 0.0; m.normal = 0.0; m.cache_level = 0u;
   if (!m.character) {
     m.spec_scale = (mrt1.Load(int3(pixel, 0)).z & 255u) * (1.0 / 255.0);
-    const uint index = mrt2.Load(int3(pixel, 0)).x;
-    if (index < deferred_count) {
-      const GameDeferredParam d = deferred[index];
+    const uint2 material_word = mrt2.Load(int3(pixel, 0)).xy;
+    if (material_word.x < deferred_count) {
+      const GameDeferredParam d = deferred[material_word.x];
       if (all(isfinite(float4(d.head[1].xyz, d.tail[0].z)))) {
         m.roughness = saturate(d.tail[0].z); m.f0 = saturate(d.head[1].xyz);
         m.reflective = (asuint(d.tail[3].z) & 36u) == 4u;
         m.lamp_scale = d.mid.w;  // byte 76, applied to every game lamp sum (lighting_0xCA3D8596 :881, :1442)
+      }
+      // A52 (lighting_0xCA3D8596 :905-909, :1002, :1475-1477): mask = mrt2.y bits 10..14 / 31; emissive (byte 12) * mask
+      // lerps the light toward 1. With flag 16 (:1857-1871) the game adds albedo * glowIntensity (byte 108) * mask times
+      // the glowLumThreshold (byte 112) luminance gate; glowShadowFadeRatio needs the pixel's shadow and is left at 1.
+      if (all(isfinite(float3(d.head[0].w, d.tail[1].w, d.tail[2].x)))) {
+        const float mask = float((material_word.y >> 10) & 31u) / 31.0;
+        m.emissive_unlit = saturate(d.head[0].w * mask);
+        if ((asuint(d.tail[3].z) & 16u) != 0u) {
+          const float threshold = d.tail[2].x;
+          const float gate = threshold > 0.0
+              ? min(1.0, max(0.0, dot(m.albedo, float3(0.299, 0.587, 0.114)) - threshold) / threshold) : 1.0;
+          m.glow_mul = max(d.tail[1].w * mask * gate, 0.0);
+        }
       }
     }
   }
@@ -238,19 +270,40 @@ PtMaterial PtGBufferMaterial(uint2 pixel) {
   m.debug_source = 0u; m.debug_index = 0u;
   return m;
 }
-uint4 PtPackMaterial(PtMaterial m) {
-  return uint4(f32tof16(m.albedo.r) | (f32tof16(m.albedo.g) << 16), f32tof16(m.albedo.b) | (f32tof16(m.roughness) << 16),
-               f32tof16(m.f0.r) | (f32tof16(m.f0.g) << 16),
-               f32tof16(m.f0.b) | (uint(saturate(m.spec_scale) * 255.0 + 0.5) << 16)
+// A52 cache entry (16 bytes): x albedo unorm8x3 | roughness8 << 24; y F0 unorm8x3 | spec_scale8 << 24; z lamp_scale f16 |
+// glow_mul f16 << 16; w octahedral shading normal snorm8x2 | emissive_unlit8 << 16 | flags << 24 (bit 24 valid, 25 character,
+// 26 reflective, 27..30 age, 31 write lock; world_pt_material_write).
+uint4 PtPackMaterial(PtMaterial m, float3 shading_normal) {
+  const uint3 albedo8 = uint3(saturate(m.albedo) * 255.0 + 0.5);
+  const uint3 f08 = uint3(saturate(m.f0) * 255.0 + 0.5);
+  const float3 n = shading_normal / max(abs(shading_normal.x) + abs(shading_normal.y) + abs(shading_normal.z), 1e-6);
+  const float2 folded = (1.0 - abs(n.yx)) * float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+  const uint2 n8 = uint2(int2(round(clamp(n.z >= 0.0 ? n.xy : folded, -1.0, 1.0) * 127.0)) & 255);
+  return uint4(albedo8.r | (albedo8.g << 8) | (albedo8.b << 16) | (uint(saturate(m.roughness) * 255.0 + 0.5) << 24),
+               f08.r | (f08.g << 8) | (f08.b << 16) | (uint(saturate(m.spec_scale) * 255.0 + 0.5) << 24),
+               f32tof16(clamp(m.lamp_scale, 0.0, 65504.0)) | (f32tof16(clamp(m.glow_mul, 0.0, 65504.0)) << 16),
+               n8.x | (n8.y << 8) | (uint(saturate(m.emissive_unlit) * 255.0 + 0.5) << 16)
                 | ((1u | (m.character ? 2u : 0u) | (m.reflective ? 4u : 0u)) << 24));
 }
 PtMaterial PtUnpackMaterial(uint4 v) {
   PtMaterial m;
-  m.albedo = float3(f16tof32(v.x), f16tof32(v.x >> 16), f16tof32(v.y)); m.roughness = f16tof32(v.y >> 16);
-  m.f0 = float3(f16tof32(v.z), f16tof32(v.z >> 16), f16tof32(v.w)); m.spec_scale = ((v.w >> 16) & 255u) * (1.0 / 255.0);
+  m.albedo = float3(v.x & 255u, (v.x >> 8) & 255u, (v.x >> 16) & 255u) * (1.0 / 255.0);
+  m.roughness = (v.x >> 24) * (1.0 / 255.0);
+  m.f0 = float3(v.y & 255u, (v.y >> 8) & 255u, (v.y >> 16) & 255u) * (1.0 / 255.0);
+  m.spec_scale = (v.y >> 24) * (1.0 / 255.0);
+  m.lamp_scale = f16tof32(v.z);
+  m.glow_mul = f16tof32(v.z >> 16);
+  // Octahedral decode as the character carrier normal (world_pt_bridge PtHitSurface).
+  float3 n = float3(max(float2(asint(v.w << 24) >> 24, asint(v.w << 16) >> 24) / 127.0, -1.0), 0.0);
+  n.z = 1.0 - abs(n.x) - abs(n.y);
+  const float fold = saturate(-n.z);
+  n.x += n.x >= 0.0 ? -fold : fold;
+  n.y += n.y >= 0.0 ? -fold : fold;
+  m.normal = normalize(n);
+  m.emissive_unlit = ((v.w >> 16) & 255u) * (1.0 / 255.0);
   m.character = ((v.w >> 24) & 2u) != 0u;
   m.reflective = ((v.w >> 24) & 4u) != 0u;
-  m.lamp_scale = 1.0;
+  m.cache_level = 0u;
   m.debug_source = 1u; m.debug_index = 0u;
   return m;
 }
@@ -258,15 +311,23 @@ uint4 PtReadMaterial(uint index) {
   const uint base = index * 4u;
   return uint4(g_pt_material_values[base], g_pt_material_values[base + 1u], g_pt_material_values[base + 2u], g_pt_material_values[base + 3u]);
 }
-// The material cache entry at a surface point, keyed exactly as world_pt_material_write fills it.
+// The material cache entry at a surface point, keyed exactly as world_pt_material_write fills it. A52: the fine cell, then
+// the coarse cell, then (beyond kPtMaterialFarDistance) the far cell; m.cache_level reports the level (counters 70-72).
 bool PtCacheMaterial(float3 position, float3 nh, out PtMaterial m) {
   m = (PtMaterial)0;
-  uint64_t key;
-  const uint index = HashGridFindEntry(PtMaterialData(), PtMaterialCachePosition(position, nh), PtMaterialKeyNormal(nh), PtMaterialGrid(), key);
-  if (index == HASH_GRID_INVALID_CACHE_INDEX || ((PtReadMaterial(index).w >> 24) & 1u) == 0u) return false;
-  m = PtUnpackMaterial(PtReadMaterial(index));
-  m.debug_source = 1u; m.debug_index = index;
-  return true;
+  const float3 cache_position = PtMaterialCachePosition(position, nh);
+  const float3 key_normal = PtMaterialKeyNormal(nh);
+  const uint last_level = length(position - g_sharc_camera) > kPtMaterialFarDistance ? kPtMaterialFar : kPtMaterialCoarse;
+  for (uint level = kPtMaterialFine; level <= last_level; ++level) {
+    uint64_t key;
+    const uint index = HashGridFindEntry(PtMaterialData(), cache_position, key_normal, PtMaterialGrid(level, cache_position), key);
+    if (index == HASH_GRID_INVALID_CACHE_INDEX || ((PtReadMaterial(index).w >> 24) & 1u) == 0u) continue;
+    m = PtUnpackMaterial(PtReadMaterial(index));
+    m.debug_source = 1u; m.debug_index = index; m.cache_level = level;
+    PtCount(69u + level);
+    return true;
+  }
+  return false;
 }
 // A44b.3: an atlas coordinate under the game's t0 address code (albedo material swizzle bits 1..2 u, 3..4 v; static
 // materials are 0): 0 wrap, 1 mirror, 2 clamp, 3 mirror once.
@@ -372,7 +433,7 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
   return true;
 }
 // A42c learned albedo: a character triangle (20-bit id from the TLAS InstanceID, local triangle) or a 25 cm world cell and face
-// of a camera-visible, non-alpha static instance without an atlas slice. uint2(slot, tag); tag 0 = no entry for this hit.
+// of a camera-visible static instance without an atlas slice (A52: alpha-tested ones included). uint2(slot, tag); tag 0 = no entry for this hit.
 uint2 PtLearnedSlot(uint instance, uint mesh, uint prim, float3 position, float3 nh) {
   if (g_learned_albedo == 0u || instance == 0xFFFFFFFFu || prim == 0xFFFFFFFFu) return uint2(0u, 0u);
   uint tag;
@@ -386,7 +447,8 @@ uint2 PtLearnedSlot(uint instance, uint mesh, uint prim, float3 position, float3
     const WorldInstanceGPU descriptor = g_trace_instances[instance];
     // header.w: albedo material + 1, accepted only on a steep face of a planar (A50 M1) or multi-layer (A51) material, which
     // PtAtlasAlbedo skips;
-    // header.z: alpha slot + 1; visibility.w > 0.5: a moving P2b record (G4)
+    // header.z: alpha slot + 1, accepted only without an atlas material (A52: unsliced alpha foliage); visibility.w > 0.5:
+    // a moving P2b record (G4)
     if (descriptor.header.w != 0.0) {
       uint material_count;
       uint material_stride;
@@ -395,7 +457,7 @@ uint2 PtLearnedSlot(uint instance, uint mesh, uint prim, float3 position, float3
       const AlbedoMaterialGPU material = g_albedo_materials[(uint)descriptor.header.w - 1u];
       if ((material.planar == 0.0 && (material.swizzle & 32u) == 0u) || abs(nh.y) >= 0.5) return uint2(0u, 0u);
     }
-    if (descriptor.header.z != 0.0 || descriptor.visibility.w > 0.5
+    if ((descriptor.header.z != 0.0 && descriptor.header.w != 0.0) || descriptor.visibility.w > 0.5
         || ((uint)(descriptor.visibility.z + 0.5) & INSTANCE_CAMERA_VISIBLE) == 0u) return uint2(0u, 0u);
     const uint3 cell = asuint(int3(floor(position * 4.0)));
     const uint3 face = asuint(PtMaterialKeyNormal(nh));
@@ -409,7 +471,7 @@ float3 PtLearnedRgb(uint packed) { return float3(packed & 255u, (packed >> 8) & 
 PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, uint prim, uint vertex, float2 bary) {
   PtMaterial m;
   m.albedo = float3(0.5, 0.5, 0.5); m.roughness = 1.0; m.f0 = float3(0.04, 0.04, 0.04); m.spec_scale = 1.0; m.character = false; m.reflective = false;
-  m.lamp_scale = 1.0;
+  m.lamp_scale = 1.0; m.emissive_unlit = 0.0; m.glow_mul = 0.0; m.normal = 0.0; m.cache_level = 0u;
   m.debug_source = 2u; m.debug_index = 0u;
   if (g_mat_enabled == 0u) {
     m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
@@ -463,8 +525,9 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
           uint material = 0xFFFFFFFFu;
           bool atlas_layered = false;
           // Nested ifs: HLSL 2018 does not short-circuit &&, and PtAtlasAlbedo must not run for unsliced instances.
+          // A52: an emissive or glowing pixel is not a diffuse calibration sample.
           if (g_atlas_calibration != 0u && calib_count != 0u && !hit_character && instance < instance_count
-              && isfinite(m.lamp_scale)) {
+              && isfinite(m.lamp_scale) && m.emissive_unlit <= 0.0 && m.glow_mul <= 0.0) {
             if (g_trace_instances[instance].header.w != 0.0) {
               // A50 M1 / A51: planar and multi-layer materials never learn: the atlas holds only their base layer.
               if (!PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_texel, material, atlas_layered)
@@ -474,13 +537,22 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
           if (material < calib_count) {
             const uint peek = g_pt_atlas_calib[material].w;
             if ((peek & 0x80000000u) == 0u && ((peek & 255u) < 16u || ((g_frame ^ material) & 7u) == 0u)) {
-              // A50 M1: a dark sample or one whose chromaticity differs from the atlas texel's is another surface or
-              // layer, not a calibration of this material. A51: rejections count in w bits 9..15 (7 bits, saturating at
-              // 127); the apply below disables a ratio that a quarter of the samples disagree with.
-              const float3 gbuffer_chroma = m.albedo / max(m.albedo.r + m.albedo.g + m.albedo.b, 1e-4);
-              const float3 atlas_chroma = atlas_texel / max(atlas_texel.r + atlas_texel.g + atlas_texel.b, 1e-4);
+              // A50 M1: a dark sample is another surface or layer, not a calibration of this material. A52: the first
+              // sample seeds the ratio (a tinted G-buffer against raw Tex0 is what calibration learns); a later sample is
+              // rejected when its G-buffer / atlas ratio disagrees with the running ratio in chromaticity (0.08) or by more
+              // than 2x in luminance. A51: rejections count in w bits 9..15 (7 bits, saturating at 127); the apply below
+              // disables a ratio that a quarter of the samples disagree with.
+              const float3 luma = float3(0.2126, 0.7152, 0.0722);
+              const float3 sample_ratio = clamp(m.albedo / max(atlas_texel, 1.0 / 255.0), 0.25, 4.0);
+              const uint2 running_word = g_pt_atlas_calib[material].xy;
+              const float3 running_ratio = float3(f16tof32(running_word.x), f16tof32(running_word.x >> 16), f16tof32(running_word.y));
+              const float3 sample_chroma = sample_ratio / (sample_ratio.r + sample_ratio.g + sample_ratio.b);
+              const float3 running_chroma = running_ratio / max(running_ratio.r + running_ratio.g + running_ratio.b, 1e-4);
+              const bool disagrees = (peek & 255u) != 0u
+                  && (any(abs(sample_chroma - running_chroma) > 0.08)
+                      || abs(log2(dot(sample_ratio, luma) / max(dot(running_ratio, luma), 1e-4))) > 1.0);
               if (max(atlas_texel.r, max(atlas_texel.g, atlas_texel.b)) < 0.04 || max(m.albedo.r, max(m.albedo.g, m.albedo.b)) < 0.02
-                  || any(abs(gbuffer_chroma - atlas_chroma) > 0.08)) {
+                  || disagrees) {
                 PtCount(69u);
                 // A51: saturate the 7-bit field with CAS. An add/undo pair lets concurrent rejects wrap into bit 16,
                 // which the apply gate reads as a small count and would re-enable a poisoned ratio.
@@ -499,8 +571,7 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
                   const uint4 old = uint4(g_pt_atlas_calib[material].xyz, previous);
                   const uint count = old.w & 255u;
                   const float weight = 1.0 / float(min(count + 1u, 16u));
-                  const float3 ratio = lerp(float3(f16tof32(old.x), f16tof32(old.x >> 16), f16tof32(old.y)),
-                                            clamp(m.albedo / max(atlas_texel, 1.0 / 255.0), 0.25, 4.0), weight);
+                  const float3 ratio = lerp(float3(f16tof32(old.x), f16tof32(old.x >> 16), f16tof32(old.y)), sample_ratio, weight);
                   const float4 fields = lerp(float4(f16tof32(old.y >> 16), f16tof32(old.z), float((old.z >> 16) & 255u) / 255.0,
                                                     float(old.z >> 24) / 255.0),
                                              float4(m.lamp_scale, dot(m.f0, float3(0.2126, 0.7152, 0.0722)), saturate(m.roughness),
@@ -571,17 +642,9 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
           }
         }
         if (cache_hit) {
-          // A51: the cache saw this surface on screen. A chromaticity that differs from the atlas texel's is another
-          // layer or tint, so the cache wins; an agreeing one keeps the atlas detail at the cache's luminance.
-          const float3 cache_chroma = cached.albedo / max(cached.albedo.r + cached.albedo.g + cached.albedo.b, 1e-4);
-          const float3 atlas_chroma = m.albedo / max(m.albedo.r + m.albedo.g + m.albedo.b, 1e-4);
-          if (any(abs(cache_chroma - atlas_chroma) > 0.06)) {
-            m.albedo = cached.albedo;
-            m.debug_source = cached.debug_source;
-          } else {
-            const float3 luma = float3(0.2126, 0.7152, 0.0722);
-            m.albedo = saturate(m.albedo * clamp(dot(cached.albedo, luma) / max(dot(m.albedo, luma), 0.02), 0.25, 2.0));
-          }
+          // A52: the cache saw this surface on screen (tints, vertex colours, detail maps). The atlas texel is tinted per
+          // channel toward the cached albedo, the tint clamped to [0.5, 2] so high-frequency atlas detail survives.
+          m.albedo = saturate(m.albedo * clamp(cached.albedo / max(m.albedo, 1.0 / 255.0), 0.5, 2.0));
         }
       }
       m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);

@@ -46,6 +46,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     // PtSampleNee radiance already includes the hit BRDF (albedo); the base pass multiplied albedo once (22b0badd).
     float3 direct = direct_from_lights;
     if (any(isnan(direct)) || any(isinf(direct))) direct = float3(0, 0, 0);
+    // A52: the hit's game emission (lighting_0xCA3D8596 :1475-1477 emissive toward unlit albedo, :1857-1871 glow) is
+    // radiance leaving the vertex.
+    direct += albedo * (hit_surface.emissiveUnlit + hit_surface.glowScale);
     const SharcHitData sharc_hit = PtSharcHit(hit.position, nh, dir, albedo);
     const float random_value = PtRandom(rng);
     // OpenRemix updateCache: the light passed to the path's earlier cells is limited to g_sharc_firefly_clamp times the mean of this

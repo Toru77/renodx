@@ -403,6 +403,10 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_planar_cache_hits = values[67];
           pt::g_pt_panel.gpu_planar_steep_rejects = values[68];
           pt::g_pt_panel.gpu_calib_rejects = values[69];
+          pt::g_pt_panel.gpu_cache_fine_hits = values[70];
+          pt::g_pt_panel.gpu_cache_coarse_hits = values[71];
+          pt::g_pt_panel.gpu_cache_far_hits = values[72];
+          pt::g_pt_panel.gpu_emissive_hits = values[73];
           pt::g_pt_panel.sparse_sample_active = r.counter_sparse[i];
           pt::g_pt_panel.sparse_selected = values[7];
           pt::g_pt_panel.sparse_valid = values[8];
@@ -1841,6 +1845,10 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
         pt::g_pt_panel.water_calib_applied = values[66];
         pt::g_pt_panel.water_planar_cache_hits = values[67];
         pt::g_pt_panel.water_planar_steep_rejects = values[68];
+        pt::g_pt_panel.water_cache_fine_hits = values[70];
+        pt::g_pt_panel.water_cache_coarse_hits = values[71];
+        pt::g_pt_panel.water_cache_far_hits = values[72];
+        pt::g_pt_panel.water_emissive_hits = values[73];
         r.water_counter_published_frame = r.water_counter_frame[i];
       }
       r.water_counter_pending[i] = false;

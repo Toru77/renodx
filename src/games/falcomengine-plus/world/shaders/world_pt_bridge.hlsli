@@ -39,6 +39,9 @@ struct RAB_Surface {
   uint material_source;
   uint material_index;
   float lampScale;
+  float emissiveUnlit;  // A52: PtMaterial.emissive_unlit of a bounce hit (0 at primaries)
+  float glowScale;      // A52: PtMaterial.glow_mul of a bounce hit (0 at primaries)
+  bool softFoliage;     // A52: an alpha-tested static hit shaded without a cached shading normal
 };
 
 struct RAB_LightInfo {
@@ -323,6 +326,19 @@ RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float dist
   }
   s.viewDir = -dir;
   const PtMaterial m = PtHitMaterial(position, s.geoNormal, instance, mesh, prim, vertex, bary);
+  // A52: a static or foliage hit shades with the cache's G-buffer shading normal unless it faces away from the hit side;
+  // characters keep the vertex normal above. An alpha-tested hit without one is a leaf card for the reflection sun term.
+  const bool cached_normal = mesh != DYNAMIC_MESH_MARKER && !m.character && dot(m.normal, m.normal) > 0.5
+                             && dot(m.normal, s.geoNormal) > -0.25;
+  if (cached_normal) s.normal = m.normal;
+  if (mesh != DYNAMIC_MESH_MARKER && !cached_normal && instance != 0xFFFFFFFFu && (instance & DYNAMIC_INSTANCE_FLAG) == 0u) {
+    uint instance_count;
+    uint instance_stride;
+    g_trace_instances.GetDimensions(instance_count, instance_stride);
+    if (instance < instance_count) s.softFoliage = g_trace_instances[instance].header.z != 0.0;
+  }
+  s.emissiveUnlit = m.emissive_unlit;
+  s.glowScale = m.glow_mul;
   s.material.diffuseAlbedo = m.albedo;
   s.material.specularF0 = (m.character || m.reflective) ? m.f0 * m.spec_scale : 0.0;
   if (!m.character && !m.reflective) s.flags |= 32u;

@@ -106,8 +106,14 @@ float3 PtTraceDesignAReflection(RAB_Surface surface, uint2 pixel, float sparse_s
     }
     const RAB_Surface hit_surface = PtHitSurface(hit, dir);
     float3 lit = 0.0;
-    if (!PtSharcTerminal(hit_surface.worldPos, hit_surface.normal, dir, hit.t, alpha, true,
-                         hit_surface.material.diffuseAlbedo, lit)) {
+    // A52: with lamps in the light table the hit keeps its direct lamp term; a SHARC terminal would replace it with the
+    // cell's coarse average and hide local lights.
+    bool sharc_terminal = false;
+    if (g_lamp_count == 0u) {
+      sharc_terminal = PtSharcTerminal(hit_surface.worldPos, hit_surface.normal, dir, hit.t, alpha, true,
+                                       hit_surface.material.diffuseAlbedo, lit);
+    }
+    if (!sharc_terminal) {
       float3 lamp_lit = 0.0;
       if ((g_refl_flags & 128u) != 0u) {
         uint refl_lamp_index;
@@ -119,7 +125,12 @@ float3 PtTraceDesignAReflection(RAB_Surface surface, uint2 pixel, float sparse_s
         PtSampleNee(hit_surface, refl_rng, lamp_lit, nee_data, nee_pdf, scatter_pdf, nee_sample, false, true);
       }
       // A48a: deterministic sun with its own shadow ray and game fill + (1 - fill) * x composition.
-      const float sun_cos = dot(hit_surface.normal, g_pt_sun_dir);
+      // A52: a leaf card without a cached shading normal takes an upward-biased normal and a half-wrapped soft term
+      // instead of the toon ramp, so a canopy keeps its volume instead of snapping to full sun or full shadow.
+      const float3 sun_normal = hit_surface.softFoliage ? normalize(hit_surface.normal + float3(0.0, 0.5, 0.0))
+                                                        : hit_surface.normal;
+      const float sun_wrap = hit_surface.softFoliage ? 0.5 : 0.0;
+      const float sun_cos = (dot(sun_normal, g_pt_sun_dir) + sun_wrap) / (1.0 + sun_wrap);
       float sun_x = 0.0;
       if (sun_cos > 0.0) {
         const RAB_LightInfo sun_info = RAB_LoadLightInfo(g_lamp_count, false);
@@ -133,7 +144,7 @@ float3 PtTraceDesignAReflection(RAB_Surface surface, uint2 pixel, float sparse_s
           PtCount(58u);
           const float sun_v = PtLightVisibility(sun_surface, sun_sample.position);
           if (sun_v > 0.0) PtCount(59u);
-          float sun_ramp = saturate(sun_cos * 4.0);
+          float sun_ramp = hit_surface.softFoliage ? saturate(sun_cos) : saturate(sun_cos * 4.0);
           if (g_restir.sun_bands != 0u) {
             sun_ramp = floor(sun_ramp * float(g_restir.sun_bands) + 0.5) / float(g_restir.sun_bands);
           }
@@ -218,6 +229,15 @@ float3 PtTraceDesignAReflection(RAB_Surface surface, uint2 pixel, float sparse_s
       } else {
         lit += hit_surface.material.diffuseAlbedo * PtSky(hit_surface.normal);
       }
+    }
+    if (hit_surface.emissiveUnlit > 0.0 || hit_surface.glowScale > 0.0) {
+      // A52: the game's emission (lighting_0xCA3D8596 :1475-1477 lerps the light toward unlit albedo by emissive,
+      // :1857-1871 adds albedo * glow). A SHARC terminal value already holds its cell's emission
+      // (world_pt_sharc_update), so it takes the hit's emission only as a floor.
+      PtCount(73u);
+      const float3 albedo = hit_surface.material.diffuseAlbedo;
+      lit = sharc_terminal ? max(lit, albedo * (hit_surface.emissiveUnlit + hit_surface.glowScale))
+                           : lerp(lit, albedo, hit_surface.emissiveUnlit) + albedo * hit_surface.glowScale;
     }
     lit *= sparse_scale;
     sum += g_refl_sample_clamp > 0.0 ? min(lit, g_refl_sample_clamp) : lit;
