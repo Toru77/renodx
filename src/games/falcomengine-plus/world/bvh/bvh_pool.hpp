@@ -4351,12 +4351,33 @@ inline uint64_t CapturePoolAlphaSource(reshade::api::device* device, reshade::ap
   const auto stamp_retry = [&](uint64_t key) {
     if (albedo && !keyless) g_pool.albedo_retry_at[key] = g_state.frame.load() + kAlbedoRetryFrames;
   };
+  const uint32_t mip_cap = kBindlessMipCaps[static_cast<size_t>(std::clamp(pt::g_pt_bindless_mip_cap, 0.f, 3.f) + 0.5f)];
+  // A59 M4.5a.2: an alpha source whose bindless mirror was deferred (staging budget) retries the mirror, never the
+  // proxy. Runs after g_pool.mutex is dropped: g_pool.mutex and g_bindless_albedo.mutex are never nested.
+  const bool retry_alpha_mirror = !albedo && pt::g_pt_material_atlas > 0.5f;
   {
-    std::lock_guard<std::mutex> lock(g_pool.mutex);
+    std::unique_lock<std::mutex> lock(g_pool.mutex);
     const bool enabled = g_pool.alpha_foliage.load(std::memory_order_relaxed) || pt::g_pt_material_atlas > 0.5f;
     if (!enabled) g_pool.alpha_capture_logged = false;
     if (!enabled || !g_pool.live_on.load(std::memory_order_relaxed)
-        || (!keyless && (g_pool.alpha_source_done.count(mesh_key) != 0u || g_pool.alpha_key_source.count(mesh_key) != 0u))) {
+        || (!keyless && g_pool.alpha_source_done.count(mesh_key) != 0u)) {
+      return 0u;
+    }
+    if (const auto key_source = g_pool.alpha_key_source.find(mesh_key); !keyless && key_source != g_pool.alpha_key_source.end()) {
+      const auto source = g_pool.alpha_sources.find(key_source->second);
+      if (!retry_alpha_mirror || !immediate || source == g_pool.alpha_sources.end() || source->second.proxy.handle == 0u) {
+        return 0u;
+      }
+      const uint64_t source_texture = source->second.texture;
+      const reshade::api::format source_format = source->second.format;
+      lock.unlock();
+      // The bound texture must still be the source's: a destroyed texture's source lives until the next present.
+      if (device->get_resource_from_view({view}).handle == source_texture && !HasBindlessAlbedoMirrorOrPending(source_texture)) {
+        CreateBindlessAlbedoMirror(reinterpret_cast<ID3D11Device*>(device->get_native()),             // NOLINT(performance-no-int-to-ptr)
+                                   reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()),     // NOLINT(performance-no-int-to-ptr)
+                                   reinterpret_cast<ID3D11Resource*>(source_texture), source_texture,  // NOLINT(performance-no-int-to-ptr)
+                                   static_cast<DXGI_FORMAT>(source_format), mip_cap, g_state.frame.load());
+      }
       return 0u;
     }
     if (!g_pool.alpha_capture_logged) {
@@ -4416,7 +4437,6 @@ inline uint64_t CapturePoolAlphaSource(reshade::api::device* device, reshade::ap
     }
     return 0u;
   }
-  const uint32_t mip_cap = kBindlessMipCaps[static_cast<size_t>(std::clamp(pt::g_pt_bindless_mip_cap, 0.f, 3.f) + 0.5f)];
   if (albedo && pt::PtBindlessModeActive()) {
     // A55 M3: the legacy atlas is retired. An albedo-only draw makes no proxy copy: its texture gets a bindless mirror
     // and the key maps straight to it (SyncLiveAlbedo, slice kAlbedoNoSlice).
@@ -4457,7 +4477,7 @@ inline uint64_t CapturePoolAlphaSource(reshade::api::device* device, reshade::ap
       format, reshade::api::format_row_pitch(format, proxy_width), proxy_height);
   uint64_t source_id = 0u;
   {
-    std::lock_guard<std::mutex> lock(g_pool.mutex);
+    std::unique_lock<std::mutex> lock(g_pool.mutex);
     if (albedo && g_pool.albedo_sliced_textures.count(texture.handle) != 0u) {
       g_pool.stats.albedo_copies_avoided += 1u;
       if (keyless) {
@@ -4472,16 +4492,27 @@ inline uint64_t CapturePoolAlphaSource(reshade::api::device* device, reshade::ap
       const auto shared_it = g_pool.alpha_sources.find(link->second);
       if (shared_it == g_pool.alpha_sources.end()) return 0u;
       PoolAlphaSource& shared = shared_it->second;
-      if (keyless) return link->second;  // no refresh of hold_until: an orphan expires kAlphaOrphanFrames after its copy
-      if (!albedo && shared.albedo_only) {  // an alpha key now shares it: the copy moves back to the alpha budget
-        ReleasePoolAlbedoBudget(shared);
-        shared.albedo_only = false;
+      // A keyless draw gets no refresh of hold_until: an orphan expires kAlphaOrphanFrames after its copy.
+      const uint64_t shared_result = keyless ? link->second : 0u;
+      if (!keyless) {
+        if (!albedo && shared.albedo_only) {  // an alpha key now shares it: the copy moves back to the alpha budget
+          ReleasePoolAlbedoBudget(shared);
+          shared.albedo_only = false;
+        }
+        shared.keys.insert(mesh_key);
+        shared.hold_until = 0u;  // a key uses the copy: it is no orphan any more
+        g_pool.alpha_key_source[mesh_key] = link->second;
+        AddPoolResourceKey(texture.handle, mesh_key);
       }
-      shared.keys.insert(mesh_key);
-      shared.hold_until = 0u;  // a key uses the copy: it is no orphan any more
-      g_pool.alpha_key_source[mesh_key] = link->second;
-      AddPoolResourceKey(texture.handle, mesh_key);
-      return 0u;
+      if (!retry_alpha_mirror || shared.proxy.handle == 0u) return shared_result;
+      lock.unlock();
+      if (!HasBindlessAlbedoMirrorOrPending(texture.handle)) {
+        CreateBindlessAlbedoMirror(reinterpret_cast<ID3D11Device*>(device->get_native()),             // NOLINT(performance-no-int-to-ptr)
+                                   reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()),     // NOLINT(performance-no-int-to-ptr)
+                                   reinterpret_cast<ID3D11Resource*>(texture.handle), texture.handle,  // NOLINT(performance-no-int-to-ptr)
+                                   static_cast<DXGI_FORMAT>(format), mip_cap, g_state.frame.load());
+      }
+      return shared_result;
     }
     const uint32_t frame = g_state.frame.load();
     if (g_pool.alpha_copy_frame != frame) {
@@ -4894,7 +4925,7 @@ inline void OnPoolScanDraw(
     pool_log::i("[world-bvh] albedo: planar key ", mesh_key, " ps ", PoolHashText(draw.ps_hash), " density ", planar.density,
                 " swizzle ", planar.swizzle);
   }
-  bool capture_due = false;
+  bool capture_due = !atlas_only;
   if (atlas_only && mesh_key != 0u && alpha_material.view != 0u) {
     std::lock_guard<std::mutex> lock(g_pool.mutex);
     const auto mesh_it = g_pool.mesh_by_key.find(mesh_key);
@@ -5181,7 +5212,8 @@ inline void OnPoolScanIndirectDraw(
         // invalidated by that insertion on a first sighting.
         const bool known_non_empty = schedule->indirect_index_count != 0u && !schedule->indirect_last_empty;
         if (atlas_draw && known_non_empty
-            && (dynamic_key == 0u || g_pool.albedo_material_keys.count(dynamic_key) == 0u)) {
+            && (dynamic_key == 0u
+                || (g_pool.albedo_material_keys.count(dynamic_key) == 0u && g_pool.failed_meshes.count(dynamic_key) == 0u))) {
           any_atlas_ref = true;
         }
         if (gate.alpha_material) any_alpha_ref = true;

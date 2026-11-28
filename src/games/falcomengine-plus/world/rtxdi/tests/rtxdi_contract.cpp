@@ -985,6 +985,30 @@ int main() {
           || stats.retired_reset != 2u || stats.retired_unreferenced != 0u || !registry.mirror_of_texture.empty()
           || registry.slot_state[7u] != falcom_world::BindlessSlotState::FREE) return EXIT_FAILURE;
     }
+    // A59 M4.5a.2: CapturePoolAlphaSource (bvh_pool.hpp, not includable here: ReShade/D3D11) retries the bindless
+    // mirror of an existing alpha source while the material atlas is on, an alpha (not albedo) capture, a made proxy and
+    // no mirror or staging job; the direct capture is due unless the draw is atlas-only. These transcribe its predicates;
+    // HasBindlessAlbedoMirrorOrPending is the real registry query.
+    {
+      falcom_world::BindlessAlbedoRegistry& registry = falcom_world::g_bindless_albedo;
+      const auto retries_mirror = [](bool albedo, float material_atlas, bool proxy_made, uint64_t texture) {
+        return !albedo && material_atlas > 0.5f && proxy_made && !falcom_world::HasBindlessAlbedoMirrorOrPending(texture);
+      };
+      const auto direct_capture_due = [](bool atlas_only, bool atlas_ready) { return !atlas_only || atlas_ready; };
+      const bool deferred_retry = retries_mirror(false, 1.f, true, 0x5101u);
+      registry.pending_staging[0x5101u] = {};
+      const bool pending_retry = retries_mirror(false, 1.f, true, 0x5101u);
+      registry.pending_staging.erase(0x5101u);
+      registry.mirror_of_texture[0x5101u] = {.slot = 10u};
+      const bool mirrored_retry = retries_mirror(false, 1.f, true, 0x5101u);
+      registry.mirror_of_texture.erase(0x5101u);
+      if (!deferred_retry || pending_retry || mirrored_retry || retries_mirror(true, 1.f, true, 0x5101u)
+          || retries_mirror(false, 0.f, true, 0x5101u) || retries_mirror(false, 1.f, false, 0x5101u)
+          || !direct_capture_due(false, false) || direct_capture_due(true, false) || !direct_capture_due(true, true)) {
+        return EXIT_FAILURE;
+      }
+      std::printf("PASS deferred alpha mirror retry and direct alpha capture gate\n");
+    }
     // Tri-state capability: Bindless is the default and stays active while support is unknown or present; Legacy Atlas
     // is used when selected or when rt12 reports no support.
     namespace pt = falcom_world::pt;
