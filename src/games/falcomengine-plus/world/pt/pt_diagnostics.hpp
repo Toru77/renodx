@@ -187,6 +187,8 @@ inline std::string SerializePtReport() {
     }
     out << "bindless: supported " << (p.bindless_supported ? 1 : 0) << "; mirrors live "
         << g_bindless_albedo.mirror_of_texture.size() << "; created " << bindless.created << "; retired " << bindless.retired
+        << " (destroyed " << bindless.retired_destroyed << ", unreferenced " << bindless.retired_unreferenced << ", reset "
+        << bindless.retired_reset << ")"
         << "; slots " << slots_used << "/" << kBindlessAlbedoCapacity << " (quarantined " << slots_quarantined << ")"
         << "; vram " << bindless.vram_bytes << " B; mip cap "
         << kBindlessMipCaps[static_cast<size_t>(std::clamp(g_pt_bindless_mip_cap, 0.f, 3.f) + 0.5f)]

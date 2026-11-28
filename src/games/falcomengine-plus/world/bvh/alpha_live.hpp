@@ -545,9 +545,11 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     for (auto it = g_pool.albedo_key_texture.begin(); it != g_pool.albedo_key_texture.end();) {
       AlbedoKeyJob material;
       if (!ready_material(it->first, &material)) {
-        // Neither a pooled mesh nor a character use: the key is gone. A key waiting for its mesh or slot is kept.
+        // Neither a pooled mesh nor a character use: the key is gone. A key waiting for its mesh or slot is kept
+        // (A58: also a resolved indirect key still queued or requested, as in SyncLiveAlpha).
         const auto mesh_it = g_pool.mesh_by_key.find(it->first);
-        const bool gone = g_pool.albedo_character_keys.count(it->first) == 0u
+        const bool gone = g_pool.albedo_character_keys.count(it->first) == 0u && g_pool.mesh_queued.count(it->first) == 0u
+                          && g_pool.mesh_requests.count(it->first) == 0u
                           && (mesh_it == g_pool.mesh_by_key.end() || mesh_it->second >= g_pool.meshes.size());
         if (gone) {
           it = g_pool.albedo_key_texture.erase(it);
@@ -687,6 +689,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
         continue;
       }
       RetireBindlessAlbedoMirrorLocked(&it->second, &released);
+      g_bindless_albedo.stats.retired_unreferenced += 1u;
       it = g_bindless_albedo.mirror_of_texture.erase(it);
     }
   }

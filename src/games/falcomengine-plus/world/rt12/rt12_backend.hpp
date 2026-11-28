@@ -1064,6 +1064,7 @@ inline void TeardownRt12(const char* why) {
         g_bindless_albedo.slot_state[mirror.slot] = BindlessSlotState::FREE;
         g_bindless_albedo.stats.vram_bytes -= (std::min)(g_bindless_albedo.stats.vram_bytes, mirror.bytes);
         g_bindless_albedo.stats.retired += 1u;
+        g_bindless_albedo.stats.retired_reset += 1u;
         it = g_bindless_albedo.mirror_of_texture.erase(it);
         continue;
       }

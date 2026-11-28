@@ -968,6 +968,23 @@ int main() {
     falcom_world::BindlessAlbedoMirror snapshot;
     if (falcom_world::HasBindlessAlbedoMirror(0x1234u) || falcom_world::SnapshotBindlessAlbedoMirror(0x1234u, &snapshot)
         || falcom_world::RetireBindlessAlbedoMirror(0x1234u) || snapshot.texture11 != nullptr) return EXIT_FAILURE;
+    // A58 M4.5a.1: retirements are counted by cause; a texture without a mirror counts none.
+    {
+      falcom_world::BindlessAlbedoRegistry& registry = falcom_world::g_bindless_albedo;
+      const falcom_world::BindlessAlbedoStats saved_stats = registry.stats;
+      registry.stats = {};
+      registry.mirror_of_texture[0x5001u] = {.slot = 7u};
+      registry.mirror_of_texture[0x5002u] = {.slot = 8u};
+      registry.mirror_of_texture[0x5003u] = {.slot = 9u};
+      const bool destroyed = falcom_world::RetireBindlessAlbedoMirror(0x5001u);
+      const bool destroyed_again = falcom_world::RetireBindlessAlbedoMirror(0x5001u);
+      falcom_world::RetireAllBindlessAlbedoMirrors();
+      const falcom_world::BindlessAlbedoStats stats = registry.stats;
+      registry.stats = saved_stats;
+      if (!destroyed || destroyed_again || stats.retired != 3u || stats.retired_destroyed != 1u
+          || stats.retired_reset != 2u || stats.retired_unreferenced != 0u || !registry.mirror_of_texture.empty()
+          || registry.slot_state[7u] != falcom_world::BindlessSlotState::FREE) return EXIT_FAILURE;
+    }
     // Tri-state capability: Bindless is the default and stays active while support is unknown or present; Legacy Atlas
     // is used when selected or when rt12 reports no support.
     namespace pt = falcom_world::pt;

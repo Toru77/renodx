@@ -929,6 +929,7 @@ struct PoolSchedule {
   uint32_t indirect_index_count = 0u;
   uint32_t indirect_first_index = 0u;
   int32_t indirect_vertex_offset = 0;
+  bool indirect_last_empty = false;  // A58: the last resolve read index or instance count 0 (GPU-culled)
   bool follow = false;            // moving key in follow mode: copies bypass the cooldown
 };
 
@@ -5174,7 +5175,15 @@ inline void OnPoolScanIndirectDraw(
                                        .planar_valid = planar_valid,
                                        .multilayer = multilayer});
         alpha_refs[alpha_ref_count++] = {g_pool.write_slot, copy.alpha_index};
-        if (atlas_draw) any_atlas_ref = true;
+        // A58: the keyless capture serves a known non-empty draw whose key is not mapped yet; a first sighting or a
+        // culled draw is left to the resolve and its retry, so no mirror is captured for args that never map a key.
+        // `schedule` is the entry ReservePoolCopy reserved for this identity; an iterator taken before it could be
+        // invalidated by that insertion on a first sighting.
+        const bool known_non_empty = schedule->indirect_index_count != 0u && !schedule->indirect_last_empty;
+        if (atlas_draw && known_non_empty
+            && (dynamic_key == 0u || g_pool.albedo_material_keys.count(dynamic_key) == 0u)) {
+          any_atlas_ref = true;
+        }
         if (gate.alpha_material) any_alpha_ref = true;
         if (atlas_draw && !gate.alpha_material) g_pool.stats.albedo_indirect_refs += 1u;
       }
@@ -6614,6 +6623,7 @@ inline void ResolvePoolSlot(reshade::api::device* device, uint32_t slot_index) {
           schedule->second.indirect_window = NextPoolIndirectWindow(index_count == 0u ? 0u : instance_count, copy.count);
         }
         if (index_count == 0u || instance_count == 0u) {
+          if (schedule != g_pool.schedule.end()) schedule->second.indirect_last_empty = true;
           g_pool.stats.indirect_empty += 1u;
           continue;
         }
@@ -6638,6 +6648,7 @@ inline void ResolvePoolSlot(reshade::api::device* device, uint32_t slot_index) {
           schedule->second.indirect_index_count = record.index_count;
           schedule->second.indirect_first_index = record.first_index;
           schedule->second.indirect_vertex_offset = record.vertex_offset;
+          schedule->second.indirect_last_empty = false;
         }
         // At the cap, only an identity already learned may still change its mesh; new identities are dropped.
         if (g_pool.dynamic_indirect.size() < kPoolMaxDynamicKeys || g_pool.dynamic_indirect.count(copy.schedule_key) != 0u) {
@@ -8284,7 +8295,9 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
     }
   }
   out << "  \"bindless_albedo\": {\"mirrors_live\": " << bindless_live << ", \"mirrors_created\": " << bindless.created
-      << ", \"mirrors_retired\": " << bindless.retired << ", \"slots_used\": " << bindless_slots_used
+      << ", \"mirrors_retired\": " << bindless.retired << ", \"retired_destroyed\": " << bindless.retired_destroyed
+      << ", \"retired_unreferenced\": " << bindless.retired_unreferenced << ", \"retired_reset\": " << bindless.retired_reset
+      << ", \"slots_used\": " << bindless_slots_used
       << ", \"slots_quarantined\": " << bindless_quarantined << ", \"slots_total\": " << kBindlessAlbedoCapacity
       << ", \"vram_bytes\": " << bindless.vram_bytes
       << ", \"mip_cap\": " << kBindlessMipCaps[static_cast<size_t>(std::clamp(pt::g_pt_bindless_mip_cap, 0.f, 3.f) + 0.5f)]

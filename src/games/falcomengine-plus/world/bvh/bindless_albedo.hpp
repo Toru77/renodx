@@ -75,6 +75,10 @@ struct BindlessStagingJob {
 struct BindlessAlbedoStats {
   uint64_t created = 0u;
   uint64_t retired = 0u;
+  // A58 M4.5a.1: `retired` by cause.
+  uint64_t retired_destroyed = 0u;     // the game texture was destroyed
+  uint64_t retired_unreferenced = 0u;  // no slice, source copy, mapped key or pending key holds the texture
+  uint64_t retired_reset = 0u;         // map change, pool reset, atlas off/rebuilt or rt12 session teardown
   uint64_t copies = 0u;              // CopySubresourceRegion calls (one per mirrored mip)
   uint64_t rejected_format = 0u;     // view format outside the whitelist (depth, planar, video, other)
   uint64_t immutable_sources = 0u;   // IMMUTABLE game textures mirrored (never shared themselves)
@@ -177,6 +181,7 @@ inline bool RetireBindlessAlbedoMirror(uint64_t texture) {
   const auto it = registry.mirror_of_texture.find(texture);
   if (it == registry.mirror_of_texture.end()) return had_staging;
   RetireBindlessAlbedoMirrorLocked(&it->second, &released);
+  registry.stats.retired_destroyed += 1u;
   registry.mirror_of_texture.erase(it);
   return true;
 }
@@ -233,6 +238,7 @@ inline void RetireAllBindlessAlbedoMirrors() {
   registry.stats.staging_pending = 0u;
   registry.retry_frame_of_texture.clear();
   for (auto& [texture, mirror] : registry.mirror_of_texture) RetireBindlessAlbedoMirrorLocked(&mirror, &released);
+  registry.stats.retired_reset += registry.mirror_of_texture.size();
   registry.mirror_of_texture.clear();
 }
 
