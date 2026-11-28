@@ -103,7 +103,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     hr = r.water_list->Close();
     if (FAILED(hr)) return fail("pt water close", hr);
     // Table (kRt12PtRanges): t0-t3 | t14-t16 | t29 | t30 | t31-t35 | u0-u3 | t36-t39 | u4-u7 | t40-t42 | u8 | t43-t55
-    // | u10-u11 | u9 | u12-u13 | t56 | t57 | u14-u16 | u18 | t58-t59 | u19 | t60.
+    // | u10-u11 | u9 | u12-u13 | t56 | t57 | u14-u16 | u18 | t58-t59 | u19 | t60 | u20.
     D3D12_DESCRIPTOR_RANGE ranges[std::size(kRt12PtRanges)] = {};
     for (uint32_t i = 0u; i < std::size(kRt12PtRanges); ++i) {
       const Rt12PtRange& range = kRt12PtRanges[i];
@@ -421,6 +421,8 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_refl_gi_nee = values[62];
           pt::g_pt_panel.gpu_refl_lamp_rays = values[63];
           pt::g_pt_panel.gpu_refl_lamp_visible = values[64];
+          pt::g_pt_panel.gpu_calib_writes = values[65];
+          pt::g_pt_panel.gpu_calib_applied = values[66];
           pt::g_pt_panel.sparse_sample_active = r.counter_sparse[i];
           pt::g_pt_panel.sparse_selected = values[7];
           pt::g_pt_panel.sparse_valid = values[8];
@@ -1003,6 +1005,21 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   albedo_srv.Texture2DArray.ArraySize = (std::max)(s.albedo_atlas.array_size, 1u);
   set_srv(55u, albedo_texture, albedo_srv);
   set_srv(56u, albedo_on ? s.albedo_materials.Get() : nullptr, Rt12BufferSrv(32u, kAlbedoMaterials));
+  // A48c: the calibration is keyed by albedo material, so a new atlas texture (rebuilt, slices reassigned) starts it from a
+  // newly committed (zeroed) buffer. It is only read and written inside the material path, so it needs the material cache.
+  const bool calib_wanted = mat_on && albedo_on && pt::g_pt_atlas_calibration > 0.5f;
+  if (calib_wanted && r.atlas_calib_source != albedo_texture) {
+    RetireObject(s, s.last_signal, r.atlas_calib);
+    const HRESULT calib_hr = CreateRt12Buffer(s.device12.Get(), D3D12_HEAP_TYPE_DEFAULT, uint64_t{kAlbedoMaterials} * 16u,
+                                              D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, r.atlas_calib);
+    if (FAILED(calib_hr)) {
+      r.atlas_calib.Reset();
+      pt::PtLogWarn("[world-rt12] pt atlas calibration buffer failed hr=" + std::to_string(static_cast<uint32_t>(calib_hr))
+                    + "; atlas calibration off until the atlas changes");
+    }
+    r.atlas_calib_source = albedo_texture;
+  }
+  ID3D12Resource* const atlas_calib = calib_wanted ? r.atlas_calib.Get() : nullptr;
   D3D12_SHADER_RESOURCE_VIEW_DESC tlas_srv = {};
   tlas_srv.Format = DXGI_FORMAT_UNKNOWN;
   tlas_srv.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
@@ -1122,10 +1139,11 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   set_material_uav(22u, mat_on ? r.material_keys.Get() : nullptr, 8u, mat_on ? r.material_capacity : 1u);
   set_material_uav(23u, mat_on ? r.material_values.Get() : nullptr, 4u, mat_on ? r.material_capacity * 4u : 1u);
   set_material_uav(57u, mat_on ? r.learned_albedo.Get() : nullptr, 8u, mat_on ? r.material_capacity : 1u);
+  set_material_uav(59u, atlas_calib, 16u, atlas_calib ? kAlbedoMaterials : 1u);
   set_material_uav(24u, r.counters[k].Get(), 4u, kRt12PtCounters);
   if (layout_mismatch != 0u) return fail("pt descriptor layout", static_cast<HRESULT>(0x80000000u | (layout_mismatch - 1u)));
   ID3D12Resource* const material_buffers[] = {mat_on ? r.material_keys.Get() : nullptr, mat_on ? r.material_values.Get() : nullptr,
-                                              mat_on ? r.learned_albedo.Get() : nullptr};
+                                              mat_on ? r.learned_albedo.Get() : nullptr, atlas_calib};
   ID3D12Resource* const material_reads[] = {gbuf_on ? input.color.texture12.Get() : nullptr, gbuf_on ? input.mrt1.texture12.Get() : nullptr,
                                             gbuf_on ? input.mrt2.texture12.Get() : nullptr, deferred};
   D3D12_GPU_DESCRIPTOR_HANDLE table = r.heap->GetGPUDescriptorHandleForHeapStart();
@@ -1327,7 +1345,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
       pt::g_pt_sharc_firefly_clamp_enabled > 0.5f ? 1u : 0u,  // [44] SHARC update clamp on, [45] its limit (multiple of the cell mean)
       std::bit_cast<uint32_t>(rtxdi::FiniteClamped(pt::g_pt_sharc_firefly_clamp, 10.f, 1.f, 100.f)),
       sparse_requested ? sparse_policy.levels : 0u, sparse_policy.dense_reason == pt::PtSparseDenseReason::None ? 1u : 0u,
-      regir_on ? 1u : 0u, pt::g_pt_learned_albedo > 0.5f ? 1u : 0u, 0u, 0u};
+      regir_on ? 1u : 0u, pt::g_pt_learned_albedo > 0.5f ? 1u : 0u, atlas_calib ? 1u : 0u, 0u};
   const bool rr = rr::RrRequested() && rr::RrOwnsDenoise();
   const uint32_t resampling_mode = (std::clamp)(static_cast<uint32_t>(pt::g_restir_resampling), 0u, 3u);
   r.restir->SetFrameIndex(frame);
@@ -2147,7 +2165,7 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
   // Water block (R3): every descriptor is written here, after this slot's fence. Null: 14, 16 and 54 (main output, SHARC
   // accumulation and initial colour, written only by the main trace). 15, 17, 22 and 23 are the cache reads (SHARC hash and
   // resolved, material keys and values); the water dispatch does not write them, since the material write and SHARC update
-  // passes never run here.
+  // passes never run here. 59 (A48c atlas calibration) is read and learned by the water trace as by the main one.
   const uint32_t water_prev_slot = r.water_history_slot;
   const bool water_history = r.water_history_valid;
   for (uint32_t i = 0u; i < kRt12PtUsedDescriptors; ++i) {
@@ -2191,7 +2209,7 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
     } else {
       ID3D12Resource* resource = nullptr;
       D3D12_UNORDERED_ACCESS_VIEW_DESC view = in.uav_descs[i];
-      if (i == 15u || i == 17u || i == 22u || i == 23u) resource = in.resources[i].Get();
+      if (i == 15u || i == 17u || i == 22u || i == 23u || i == 59u) resource = in.resources[i].Get();
       if (i == 24u) resource = r.water_counters[k].Get();
       if (i == 25u) resource = refl.texture12.Get();
       if (i == 29u) {
@@ -2234,7 +2252,8 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
     if (resource) Transition(barriers, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   }
   // Cache reads are UAV-typed descriptors, so they are in UAV state, as in the main trace.
-  ID3D12Resource* const water_cache[] = {in.resources[15].Get(), in.resources[17].Get(), in.resources[22].Get(), in.resources[23].Get()};
+  ID3D12Resource* const water_cache[] = {in.resources[15].Get(), in.resources[17].Get(), in.resources[22].Get(), in.resources[23].Get(),
+                                         in.resources[59].Get()};
   for (ID3D12Resource* resource : water_cache) {
     if (resource) Transition(barriers, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   }

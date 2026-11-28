@@ -2170,6 +2170,17 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .is_visible = visible,
   });
   settings->push_back(new Setting{
+      .key = "PtAtlasCalibration",
+      .binding = &pt::g_pt_atlas_calibration,
+      .value_type = SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Atlas Calibration",
+      .section = "Path Tracing",
+      .tooltip = "Learns, per atlas material, the on-screen G-buffer albedo ratio, lamp scale, F0, roughness, specular scale and reflective flag, and applies them at off-screen atlas hits so reflections keep their colour when the surface leaves the screen. Needs Material Cache and the material atlas.",
+      .labels = {"Off", "On"},
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
       .key = "PtMaterialRate",
       .binding = &pt::g_pt_material_rate,
       .value_type = SettingValueType::INTEGER,

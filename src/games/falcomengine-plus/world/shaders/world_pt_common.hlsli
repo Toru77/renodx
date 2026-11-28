@@ -84,6 +84,8 @@ RWTexture2D<uint4> g_pt_sun_detail : register(u16);
 RWTexture2D<float4> g_pt_sun_visibility : register(u17);
 RWTexture2D<float4> g_pt_initial_color : register(u18);
 RWStructuredBuffer<uint2> g_pt_learned_albedo : register(u19);  // A42c: uint2(tag, rgb8 | count << 24), g_mat_capacity slots
+// A48c: per albedo material: x ratio r | g (half), y ratio b | lamp_scale (half), z F0 (half) | roughness8 << 16 | spec_scale8 << 24, w count8 | reflective << 8
+RWStructuredBuffer<uint4> g_pt_atlas_calib : register(u20);
 StructuredBuffer<uint4> g_rt12_dynamic_attributes : register(t60);  // A44a: per character carrier vertex: x octahedral normal snorm16x2, y/z asuint(uv incl. scroll), w bit 0 normal usable, bits 1..12 albedo material + 1 (A44b, 0 = none)
 #define RTXDI_PT_SAMPLE_ID_TEXTURE g_pt_sample_id
 #define RTXDI_PT_DUPLICATION_MAP g_pt_duplication_map
@@ -108,6 +110,7 @@ cbuffer PtParams : register(b0) {  // order = params[] in pt_rt12.hpp (50 dwords
   uint g_sparse_levels; uint g_sparse_enabled;
   uint g_regir_enabled;
   uint g_learned_albedo;  // A42c: learned albedo memory on (1)
+  uint g_atlas_calibration;  // A48c: learned per-material atlas calibration on (1)
 };
 uint PtHash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
 bool PtSparseSelected(uint2 pixel) { return uint(asfloat(g_pt_noise.Load(int3((pixel.x + 53u) % 128u, (pixel.y + 91u) % 128u + 128u * (g_frame % 32u), 0)).x) * 256.0) < g_sparse_levels; }
@@ -276,8 +279,11 @@ float PtAtlasAddress(float t, uint mode) {
 // mesh the UVs, or (A43d) a planar material derives them from the hit: u = d/100 * x * sign(N.y), v = d/100 * z, as
 // planarMap0Density_g pixel shaders map t0. A44b: a character with captured attributes: its carrier vertices carry material + 1 in w bits 1..12 and the
 // UV in y/z with the VS scroll already added, so its material scroll is 0. Bilinear, addressed per axis like the game's sampler (A44b.3); swizzle bit 0 reads (r, r, r).
-bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint prim, uint vertex, float2 bary, out float3 albedo) {
+// material_index: the albedo material index (A48c calibration key), valid when it returns true.
+bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint prim, uint vertex, float2 bary, out float3 albedo,
+                   out uint material_index) {
   albedo = 0.0;
+  material_index = 0u;
   if (instance == 0xFFFFFFFFu || mesh == 0xFFFFFFFFu || prim == 0xFFFFFFFFu) return false;
   uint material1;
   float2 uv = 0.0;
@@ -356,6 +362,7 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
   const float3 c11 = g_albedo_atlas.Load(int4(x1, y1, material.slice, 0)).rgb;
   albedo = saturate(lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y));
   if ((material.swizzle & 1u) != 0u) albedo = albedo.rrr;  // cb_tex_swizzle bit 0: a single-channel texture
+  material_index = material1 - 1u;
   return true;
 }
 // A42c learned albedo: a character triangle (20-bit id from the TLAS InstanceID, local triangle) or a 25 cm world cell and face
@@ -428,6 +435,41 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
               PtCount(48u);
             }
           }
+          // A48c: a static hit with an atlas material learns the G-buffer / atlas albedo ratio and the material fields. The
+          // header.w test first keeps PtAtlasAlbedo's unsliced counters (43, 45-47) to atlas-branch lookups.
+          uint instance_count;
+          uint instance_stride;
+          g_trace_instances.GetDimensions(instance_count, instance_stride);
+          uint calib_count;
+          uint calib_stride;
+          g_pt_atlas_calib.GetDimensions(calib_count, calib_stride);
+          float3 atlas_texel = 0.0;
+          uint material = 0xFFFFFFFFu;
+          // Nested ifs: HLSL 2018 does not short-circuit &&, and PtAtlasAlbedo must not run for unsliced instances.
+          if (g_atlas_calibration != 0u && calib_count != 0u && !hit_character && instance < instance_count
+              && isfinite(m.lamp_scale)) {
+            if (g_trace_instances[instance].header.w != 0.0) {
+              if (!PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_texel, material)) material = 0xFFFFFFFFu;
+            }
+          }
+          if (material < calib_count) {
+            const uint4 old = g_pt_atlas_calib[material];
+            const uint count = old.w & 255u;
+            if (count < 16u || ((g_frame ^ material) & 7u) == 0u) {
+              const float weight = 1.0 / float(min(count + 1u, 16u));
+              const float3 ratio = lerp(float3(f16tof32(old.x), f16tof32(old.x >> 16), f16tof32(old.y)),
+                                        min(m.albedo / max(atlas_texel, 1.0 / 255.0), 16.0), weight);
+              const float4 fields = lerp(float4(f16tof32(old.y >> 16), f16tof32(old.z), float((old.z >> 16) & 255u) / 255.0,
+                                                float(old.z >> 24) / 255.0),
+                                         float4(m.lamp_scale, dot(m.f0, float3(0.2126, 0.7152, 0.0722)), saturate(m.roughness),
+                                                saturate(m.spec_scale)), weight);
+              g_pt_atlas_calib[material] = uint4(f32tof16(ratio.r) | (f32tof16(ratio.g) << 16),
+                                                 f32tof16(ratio.b) | (f32tof16(fields.x) << 16),
+                                                 f32tof16(fields.y) | (uint(fields.z * 255.0 + 0.5) << 16) | (uint(fields.w * 255.0 + 0.5) << 24),
+                                                 min(count + 1u, 255u) | (m.reflective ? 256u : 0u));
+              PtCount(65u);
+            }
+          }
           m.debug_source = 0u; m.debug_index = pixel.x | (pixel.y << 16);
           m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
           return m;
@@ -436,12 +478,13 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
     }
   }
   float3 atlas_albedo;
+  uint atlas_material;
   if (mesh == DYNAMIC_MESH_MARKER) {
     // A44b.1: a character hit takes atlas, learned, then the material cache, then grey. Roughness and F0 are the
     // character constants on every path, as PtGBufferMaterialFrom writes them.
     PtCount(42u);
     m.character = true; m.roughness = g_mat_char_roughness; m.f0 = g_mat_char_f0;
-    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_albedo)) {
+    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_albedo, atlas_material)) {
       PtCount(41u);
       PtCount(51u);
       m.albedo = atlas_albedo;
@@ -449,11 +492,27 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
       return m;
     }
   } else {
-    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_albedo)) {
+    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, atlas_albedo, atlas_material)) {
       PtCount(41u);
       PtMaterial cached;
       if (PtCacheMaterial(position, nh, cached)) { m = cached; PtCount(44u); }  // roughness, F0 and flags stay from the cache when it has an entry
       m.albedo = atlas_albedo;
+      // A48c: a material learned from at least 4 on-screen samples takes its calibrated albedo and material fields.
+      uint calib_count;
+      uint calib_stride;
+      g_pt_atlas_calib.GetDimensions(calib_count, calib_stride);
+      if (g_atlas_calibration != 0u && atlas_material < calib_count) {
+        const uint4 calib = g_pt_atlas_calib[atlas_material];
+        if ((calib.w & 255u) >= 4u) {
+          m.albedo = saturate(atlas_albedo * float3(f16tof32(calib.x), f16tof32(calib.x >> 16), f16tof32(calib.y)));
+          m.lamp_scale = f16tof32(calib.y >> 16);
+          m.f0 = f16tof32(calib.z);
+          m.roughness = float((calib.z >> 16) & 255u) / 255.0;
+          m.spec_scale = float(calib.z >> 24) / 255.0;
+          m.reflective = (calib.w & 256u) != 0u;
+          PtCount(66u);
+        }
+      }
       m.debug_source = 5u;
       m.debug_source |= (m.reflective ? 8u : 0u) | (m.character ? 16u : 0u);
       return m;

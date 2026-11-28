@@ -63,6 +63,7 @@ inline float g_pt_material_enabled = 1.f, g_pt_material_rate = 4.f, g_pt_materia
 inline float g_pt_material_atlas = 1.f;  // capture t0 and UVs of static meshes into the albedo atlas
 inline float g_pt_albedo_atlas_preset = 1.f;  // A43b: kAlbedoAtlasPresets index (0 = 128 x 512, 1 = 256 x 256, 2 = 256 x 512)
 inline float g_pt_learned_albedo = 1.f;  // A42c: learned albedo memory for characters and unsliced static surfaces
+inline float g_pt_atlas_calibration = 1.f;  // A48c: learned per-material calibration of static atlas hits
 inline constexpr uint32_t kPtMaterialValueStride = 16u;
 inline float g_pt_samples = 1.f, g_pt_max_bounces = 16.f, g_pt_russian_roulette = 1.f,
              g_pt_roulette_min_bounce = 1.f, g_pt_intensity = 1.f, g_pt_char_intensity = 1.f, g_pt_sky_intensity = 1.f,
@@ -164,6 +165,7 @@ struct PtPanel {
   uint32_t gpu_refl_sun_rays = 0u, gpu_refl_sun_visible = 0u;
   uint32_t gpu_refl_gi_rays = 0u, gpu_refl_gi_sharc = 0u, gpu_refl_gi_nee = 0u;
   uint32_t gpu_refl_lamp_rays = 0u, gpu_refl_lamp_visible = 0u;
+  uint32_t gpu_calib_writes = 0u, gpu_calib_applied = 0u;
   uint32_t regir_eligible = 0u, regir_lookups = 0u, regir_matches = 0u, regir_misses = 0u;
   uint32_t regir_invalid_headers = 0u, regir_invalid_slots = 0u, regir_selections = 0u;
   uint32_t gpu_initial_valid = 0u, gpu_path_len2 = 0u, gpu_path_len3plus = 0u, gpu_nee_connected = 0u;
@@ -293,6 +295,7 @@ inline void DrawPtPanel() {
   ImGui::Text("refl sun: rays %u; visible %u", p.gpu_refl_sun_rays, p.gpu_refl_sun_visible);
   ImGui::Text("refl gi: rays %u; sharc %u; nee %u", p.gpu_refl_gi_rays, p.gpu_refl_gi_sharc, p.gpu_refl_gi_nee);
   ImGui::Text("refl lamp: rays %u; visible %u", p.gpu_refl_lamp_rays, p.gpu_refl_lamp_visible);
+  ImGui::Text("atlas calib: writes %u; applied %u", p.gpu_calib_writes, p.gpu_calib_applied);
   ImGui::Text("energy by length: 2 / 3 / 4-5 / 6+: %u / %u / %u / %u", p.gpu_energy_len2, p.gpu_energy_len3,
               p.gpu_energy_len4_5, p.gpu_energy_len6plus);
   ImGui::Text("first hit (PT SHARC view): cached lum %u | traced lum %u", p.gpu_sharc_first_hit_cached_lum,
