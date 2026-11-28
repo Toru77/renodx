@@ -368,7 +368,8 @@ float PtAtlasAddress(float t, uint mode) {
 // unsliced (A53, debug views): PT_REFL_WORLD_SOURCE_UNSLICED_ALPHA or _NO_UV when a static instance has no atlas material
 // for that reason (counters 46, 47), else PT_REFL_WORLD_SOURCE_FALLBACK.
 // A55 M2: g_albedo_mode 1 samples the material's bindless mirror instead (counters 80 hits, 82 invalid slot, 83 LOD sum
-// x 256), with a mip from hit_dist (camera distance of the hit); mode 0 reads the atlas (counter 81).
+// x 256), with a mip from hit_dist (the ray distance of the hit, else its camera distance) and the triangle's UV density
+// (M4.5b: sqrt(UV area / world area), planar d/100); mode 0 reads the atlas (counter 81).
 bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint prim, uint vertex, float2 bary, float hit_dist,
                    out float3 albedo, out uint material_index, out bool layered, out uint unsliced) {
   albedo = 0.0;
@@ -378,6 +379,7 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
   if (instance == 0xFFFFFFFFu || mesh == 0xFFFFFFFFu || prim == 0xFFFFFFFFu) return false;
   uint material1;
   float2 uv = 0.0;
+  float uv_per_meter = 0.0;
   if (mesh == DYNAMIC_MESH_MARKER) {
     if (vertex == 0xFFFFFFFFu) return false;
     const uint4 a0 = g_rt12_dynamic_attributes[vertex];
@@ -386,6 +388,11 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
     material1 = (a0.w >> 1) & 0xFFFu;
     if (material1 == 0u) return false;
     uv = asfloat(a0.yz) * (1.0 - bary.x - bary.y) + asfloat(a1.yz) * bary.x + asfloat(a2.yz) * bary.y;
+    const float2 du1 = asfloat(a1.yz) - asfloat(a0.yz);
+    const float2 du2 = asfloat(a2.yz) - asfloat(a0.yz);
+    const float3 v0 = g_rt12_dynamic_vertices[vertex].xyz;
+    const float world_area = length(cross(g_rt12_dynamic_vertices[vertex + 1u].xyz - v0, g_rt12_dynamic_vertices[vertex + 2u].xyz - v0));
+    uv_per_meter = sqrt(abs(du1.x * du2.y - du1.y * du2.x) / max(world_area, 1e-8));
   } else {
     if ((instance & DYNAMIC_INSTANCE_FLAG) != 0u) return false;
     uint instance_count;
@@ -427,6 +434,7 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
     if (material.planar != 0.0) {
       const float facing = nh.y >= 0.0 ? 1.0 : -1.0;  // the PS's sign of N.y, never 0
       uv = material.planar * 0.01 * float2(position.x * facing, position.z);   // the sampler's v is 1 - v (below)
+      uv_per_meter = abs(material.planar) * 0.01;
     } else {
       const WorldMeshGPU mesh_gpu = g_trace_meshes[mesh];
       const uint index_offset = (uint)mesh_gpu.header.z;
@@ -436,6 +444,15 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
       const uint i1 = g_trace_indices[index_offset + prim * 3u + 1u];
       const uint i2 = g_trace_indices[index_offset + prim * 3u + 2u];
       uv = MeshHitUv(mesh_gpu.bbox_min.w, i0, i1, i2, bary);
+      const float2 du1 = MeshHitUv(mesh_gpu.bbox_min.w, i0, i1, i2, float2(1.0, 0.0)) - MeshHitUv(mesh_gpu.bbox_min.w, i0, i1, i2, 0.0);
+      const float2 du2 = MeshHitUv(mesh_gpu.bbox_min.w, i0, i1, i2, float2(0.0, 1.0)) - MeshHitUv(mesh_gpu.bbox_min.w, i0, i1, i2, 0.0);
+      const uint vertex_offset = (uint)mesh_gpu.header.x;
+      const float3 e1 = g_trace_vertices[vertex_offset + i1].xyz - g_trace_vertices[vertex_offset + i0].xyz;
+      const float3 e2 = g_trace_vertices[vertex_offset + i2].xyz - g_trace_vertices[vertex_offset + i0].xyz;
+      const float4 world[4] = g_trace_instances[instance].world;
+      const float3 we1 = float3(dot(world[0].xyz, e1), dot(world[1].xyz, e1), dot(world[2].xyz, e1));
+      const float3 we2 = float3(dot(world[0].xyz, e2), dot(world[1].xyz, e2), dot(world[2].xyz, e2));
+      uv_per_meter = sqrt(abs(du1.x * du2.y - du1.y * du2.x) / max(length(cross(we1, we2)), 1e-8));
     }
   }
   if (!all(isfinite(uv))) return false;
@@ -447,8 +464,10 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
     }
     const uint mips = material.bindless_meta & 15u;
     const float texture_size = (float)max((material.bindless_meta >> 4) & 0x3FFFu, (material.bindless_meta >> 18) & 0x3FFFu) + 1.0;
-    // One pixel spans about hit_dist / height metres; one UV unit is taken as one metre.
-    const float lod = clamp(log2(max(hit_dist, 1e-3) * texture_size / (float)max(g_size.y, 1u)) + g_bindless_lod_bias,
+    // M4.5b: one pixel spans hit_dist / (0.5 * height * proj_y) metres, proj_y the vertical projection scale (the length of
+    // the view-projection's y row); the texture spans uv_per_meter * texture_size texels per metre.
+    const float pixel_world_size = hit_dist / (0.5 * (float)max(g_size.y, 1u) * max(length(g_pt_view_proj[1].xyz), 1e-6));
+    const float lod = clamp(log2(max(pixel_world_size * uv_per_meter * texture_size, 1e-4)) + g_bindless_lod_bias,
                             0.0, (float)max(mips, 1u) - 1.0);
     const uint sampler_index = ((material.swizzle >> 1) & 3u) + 4u * ((material.swizzle >> 3) & 3u);
     const Texture2D<float4> mirror = ResourceDescriptorHeap[NonUniformResourceIndex(material.bindless_slot)];
@@ -531,7 +550,9 @@ void PtSetWorldSource(inout PtMaterial m, uint source) {
 }
 // The material at a bounce hit: the G-buffer at the visible surface, then the albedo atlas, then (static only) the cache, then learned albedo, else grey 0.5.
 // allow_gbuffer (A53): false skips the visible-surface lookup, so the reflection-world debug view sees the off-screen material.
-PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, uint prim, uint vertex, float2 bary, bool allow_gbuffer) {
+// hit_t (M4.5b): the ray distance of the hit, for the bindless mip; 0 or not finite takes the camera distance.
+PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, uint prim, uint vertex, float2 bary, float hit_t,
+                         bool allow_gbuffer) {
   PtMaterial m;
   m.albedo = float3(0.5, 0.5, 0.5); m.roughness = 1.0; m.f0 = float3(0.04, 0.04, 0.04); m.spec_scale = 1.0; m.character = false; m.reflective = false;
   m.lamp_scale = 1.0; m.emissive_unlit = 0.0; m.glow_mul = 0.0; m.normal = 0.0; m.cache_level = 0u;
@@ -677,12 +698,13 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
   uint atlas_material;
   bool atlas_layered;
   uint world_reason;  // A53: why the atlas did not serve the hit (debug views); PT_REFL_WORLD_SOURCE_FALLBACK = no specific reason
+  const float lod_distance = isfinite(hit_t) && hit_t > 0.0 ? hit_t : length(position - g_sharc_camera);
   if (mesh == DYNAMIC_MESH_MARKER) {
     // A44b.1: a character hit takes atlas, learned, then the material cache, then grey. Roughness and F0 are the
     // character constants on every path, as PtGBufferMaterialFrom writes them.
     PtCount(42u);
     m.character = true; m.roughness = g_mat_char_roughness; m.f0 = g_mat_char_f0;
-    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, length(position - g_sharc_camera), atlas_albedo, atlas_material, atlas_layered, world_reason)) {
+    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, lod_distance, atlas_albedo, atlas_material, atlas_layered, world_reason)) {
       PtCount(41u);
       PtCount(51u);
       m.albedo = atlas_albedo;
@@ -691,7 +713,7 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
       return m;
     }
   } else {
-    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, length(position - g_sharc_camera), atlas_albedo, atlas_material, atlas_layered, world_reason)) {
+    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, lod_distance, atlas_albedo, atlas_material, atlas_layered, world_reason)) {
       PtCount(41u);
       PtMaterial cached;
       const bool cache_hit = PtCacheMaterial(position, nh, cached);

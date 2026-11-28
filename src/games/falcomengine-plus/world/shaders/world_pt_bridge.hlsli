@@ -326,7 +326,7 @@ RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float dist
     if (usable != 0u && smooth_length > 1e-4 && abs(facing) > 0.1 && dot(shading, dir) < 0.0) s.normal = shading;
   }
   s.viewDir = -dir;
-  const PtMaterial m = PtHitMaterial(position, s.geoNormal, instance, mesh, prim, vertex, bary, allow_gbuffer);
+  const PtMaterial m = PtHitMaterial(position, s.geoNormal, instance, mesh, prim, vertex, bary, distance, allow_gbuffer);
   // A52: a static or foliage hit shades with the cache's G-buffer shading normal unless it faces away from the hit side;
   // characters keep the vertex normal above. An alpha-tested hit without one is a leaf card for the reflection sun term.
   // A53: an on-screen hit carries its pixel's decoded shading normal (PtGBufferMaterialFrom), so both sides of the screen
