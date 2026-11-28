@@ -2388,8 +2388,9 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .default_value = 1.f,
       .label = "Reflection Ambient Occlusion",
       .section = "Path Tracing",
-      .tooltip = "On: traces one short cosine ray at reflection hits to occlude the game ambient probe. Off: unoccluded game ambient probe.",
+      .tooltip = "Active when Reflection GI is Off. On: traces one short cosine ray at reflection hits to occlude the game ambient probe. Off: unoccluded game ambient probe.",
       .labels = {"Off", "On"},
+      .is_enabled = []() { return pt::g_pt_reflection_gi <= 0.5f; },
       .is_visible = visible,
   });
   settings->push_back(new Setting{
@@ -2399,7 +2400,7 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .default_value = 1.f,
       .label = "Reflection AO Radius",
       .section = "Path Tracing",
-      .tooltip = "Maximum distance in metres for the reflection ambient occlusion ray.",
+      .tooltip = "Maximum distance in metres for the reflection ambient occlusion ray. With Reflection GI On, the GI bounce ray darkens the probe floor in crevices closer than this distance (no extra ray).",
       .min = 0.1f,
       .max = 4.f,
       .format = "%.2f",

@@ -36,6 +36,7 @@ inline constexpr uint8_t kTraitLightView = 8u;         // vertex: projects with 
 inline constexpr uint8_t kTraitAlphaMaterial = 16u;   // pixel: alpha-tested with the contract texture/material layout
 inline constexpr uint8_t kTraitAlbedoTexture = 32u;   // pixel: declares the contract base colour texture t0 (kAlphaTexSlot)
 inline constexpr uint8_t kTraitPlanarAlbedo = 64u;    // pixel: maps t0 in world XZ by cb_local.planarMap0Density_g (A43d)
+inline constexpr uint8_t kTraitMultiLayerAlbedo = 128u;  // pixel: blends further t0 layers (planarMap1/2Density_g, diffuseMapColor1/2_g; A51)
 
 struct ShaderTraits {
   uint8_t cls = 0u;    // VsClass or PsClass, by the map it lives in
@@ -120,6 +121,11 @@ inline void OnInitPipelineClassify(
       const dxbc::ConstantBuffer* layout = (material != nullptr ? reflection.FindConstantBuffer(material->name, 0u) : nullptr);
       if (layout != nullptr) {
         for (const auto& variable : layout->variables) {
+          if (variable.used
+              && (variable.name == "planarMap1Density_g" || variable.name == "planarMap2Density_g"
+                  || variable.name == "diffuseMapColor1_g" || variable.name == "diffuseMapColor2_g")) {
+            traits.flags |= kTraitMultiLayerAlbedo;
+          }
           if (variable.name != "planarMap0Density_g" || !variable.used || variable.offset % 4u != 0u
               || variable.offset + sizeof(float) > layout->size) continue;
           traits.flags |= kTraitPlanarAlbedo;

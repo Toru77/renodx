@@ -193,8 +193,11 @@ float3 PtTraceDesignAReflection(RAB_Surface surface, uint2 pixel, float sparse_s
             }
           }
         }
+        // A51: crevice AO from the GI ray itself: an occluder closer than the AO radius darkens the probe floor only;
+        // l2 already carries the bounce's occlusion.
+        const float floor_ao = hit2.prim == 0xFFFFFFFFu ? 1.0 : saturate(hit2.t / max(g_restir.refl_ao_radius, 0.05));
         const float3 probe_floor =
-            hit_surface.material.diffuseAlbedo * PtSky(hit_surface.normal) * g_restir.refl_gi_floor;
+            hit_surface.material.diffuseAlbedo * PtSky(hit_surface.normal) * g_restir.refl_gi_floor * floor_ao;
         lit += max(hit_surface.material.diffuseAlbedo * l2, probe_floor);
       } else if ((g_refl_flags & 16u) != 0u) {
         const float2 u2 = float2(RTXDI_GetNextRandom(refl_rng), RTXDI_GetNextRandom(refl_rng));

@@ -1831,6 +1831,16 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
         std::lock_guard lock(pt::g_pt_panel_mutex);
         pt::g_pt_panel.gpu_water_pixels = values[5];
         pt::g_pt_panel.gpu_water_traces = values[6];
+        pt::g_pt_panel.water_gpu_exact = values[0];
+        pt::g_pt_panel.water_gpu_misses = values[2];
+        pt::g_pt_panel.water_atlas_hits = values[41];
+        pt::g_pt_panel.water_atlas_cache_hits = values[44];
+        pt::g_pt_panel.water_refl_sun_rays = values[58];
+        pt::g_pt_panel.water_refl_gi_rays = values[60];
+        pt::g_pt_panel.water_refl_lamp_rays = values[63];
+        pt::g_pt_panel.water_calib_applied = values[66];
+        pt::g_pt_panel.water_planar_cache_hits = values[67];
+        pt::g_pt_panel.water_planar_steep_rejects = values[68];
         r.water_counter_published_frame = r.water_counter_frame[i];
       }
       r.water_counter_pending[i] = false;

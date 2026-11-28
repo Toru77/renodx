@@ -103,7 +103,7 @@ inline std::string SerializePtReport() {
   uint64_t jobs = 0u, can_blit_false = 0u, acquired = 0u, blit_ok = 0u, blit_fail = 0u, purged_unused = 0u,
            post_blit_freed = 0u;
   uint64_t planar_trait_draws = 0u, planar_fail_cb_offset = 0u, planar_fail_read = 0u, planar_fail_density = 0u,
-           planar_fail_swizzle = 0u, planar_registered = 0u, planar_keys = 0u, planar_ready = 0u,
+           planar_fail_swizzle = 0u, planar_registered = 0u, planar_keys = 0u, multilayer_keys = 0u, planar_ready = 0u,
            planar_materials = 0u;
   {
     std::lock_guard lock(bvh::g_pool.mutex);
@@ -140,6 +140,7 @@ inline std::string SerializePtReport() {
     planar_fail_swizzle = stats.planar_fail_swizzle;
     planar_registered = stats.planar_registered;
     planar_keys = static_cast<uint64_t>(bvh::g_pool.albedo_planar_keys.size());
+    multilayer_keys = static_cast<uint64_t>(bvh::g_pool.albedo_multilayer_keys.size());
     planar_ready = stats.planar_ready;
     planar_materials = stats.planar_materials;
   }
@@ -161,7 +162,7 @@ inline std::string SerializePtReport() {
       << "; fail offset/read/density/swizzle " << planar_fail_cb_offset << "/" << planar_fail_read << "/"
       << planar_fail_density << "/" << planar_fail_swizzle
       << "; registered " << planar_registered
-      << "; keys " << planar_keys
+      << "; keys " << planar_keys << "; multi-layer keys " << multilayer_keys
       << "; ready " << planar_ready
       << "; materials " << planar_materials << "\n";
   out << "refl ao: rays " << p.gpu_refl_ao_rays << "; occluded " << p.gpu_refl_ao_occluded << "; open "
@@ -173,6 +174,10 @@ inline std::string SerializePtReport() {
   out << "atlas calib: writes " << p.gpu_calib_writes << "; applied " << p.gpu_calib_applied << "; rejected "
       << p.gpu_calib_rejects << "; planar cache " << p.gpu_planar_cache_hits << "; steep planar "
       << p.gpu_planar_steep_rejects << "\n";
+  out << "water trace: exact " << p.water_gpu_exact << "; misses " << p.water_gpu_misses << "; atlas " << p.water_atlas_hits
+      << "; atlas cache " << p.water_atlas_cache_hits << "; calib applied " << p.water_calib_applied << "; layered cache "
+      << p.water_planar_cache_hits << "; steep layered " << p.water_planar_steep_rejects << "; gi rays " << p.water_refl_gi_rays
+      << "; sun rays " << p.water_refl_sun_rays << "; lamp rays " << p.water_refl_lamp_rays << "\n";
   out << "gpu_lock_drops: " << p.gpu_lock_drops << "\n";
   out << "gpu_writes: " << p.gpu_writes << "\n";
   out << "gpu_frame: " << p.gpu_frame << "\n";

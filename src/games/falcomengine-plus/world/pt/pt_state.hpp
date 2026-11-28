@@ -155,6 +155,10 @@ struct PtPanel {
   uint64_t regir_counts_fence = 0u, regir_counts_generation = 0u;
   bool water_on = false;
   uint32_t gpu_water_pixels = 0u, gpu_water_traces = 0u;
+  // A51: the water trace pass's own material and lighting counters (same indices as the main pass).
+  uint32_t water_gpu_exact = 0u, water_gpu_misses = 0u, water_atlas_hits = 0u, water_atlas_cache_hits = 0u;
+  uint32_t water_calib_applied = 0u, water_planar_cache_hits = 0u, water_planar_steep_rejects = 0u;
+  uint32_t water_refl_gi_rays = 0u, water_refl_sun_rays = 0u, water_refl_lamp_rays = 0u;
   const char* water_reason = "off";
   uint32_t gpu_exact = 0u, gpu_hits = 0u, gpu_misses = 0u, gpu_atlas_hits = 0u, gpu_lock_drops = 0u, gpu_writes = 0u;
   uint32_t gpu_dynamic_lookups = 0u, gpu_unsliced_lookups = 0u, gpu_atlas_cache_hits = 0u;

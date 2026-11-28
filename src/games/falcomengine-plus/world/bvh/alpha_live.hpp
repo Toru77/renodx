@@ -242,13 +242,15 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     const auto mesh_it = g_pool.mesh_by_key.find(key);
     if (mesh_it == g_pool.mesh_by_key.end() || mesh_it->second >= g_pool.meshes.size()) return false;
     const WorldMesh& mesh = g_pool.meshes[mesh_it->second];
+    // A51: swizzle bit 5 marks a multi-layer material: its atlas slice holds only the base layer.
+    const uint32_t multilayer = (g_pool.albedo_multilayer_keys.count(key) != 0u ? 32u : 0u);
     const auto planar = g_pool.albedo_planar_keys.find(key);
     if (planar != g_pool.albedo_planar_keys.end()) {
-      *material = {.key = key, .swizzle = planar->second.swizzle, .planar = planar->second.density};
+      *material = {.key = key, .swizzle = planar->second.swizzle | multilayer, .planar = planar->second.density};
       return !mesh.dynamic && data->slot_by_uid.count(mesh.uid) != 0u;  // A43d: resident; its UVs come from the hit
     }
     *material = {.key = key, .scroll = {mesh.alpha_state.material.scroll[0], mesh.alpha_state.material.scroll[1]},
-                 .swizzle = mesh.alpha_state.material.swizzle};
+                 .swizzle = mesh.alpha_state.material.swizzle | multilayer};
     return ready_uids.count(mesh.uid) != 0u && data->slot_by_uid.count(mesh.uid) != 0u;
   };
   {
