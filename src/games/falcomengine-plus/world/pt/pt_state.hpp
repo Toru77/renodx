@@ -143,6 +143,10 @@ struct PtPanel {
   PtReason reason = PtReason::Off;
   bool bindless_supported = false;  // A55 M1: the PT root signature indexes the descriptor heaps (SM 6.6, tier 3)
   bool bindless_active = false;  // A55 M2: effective albedo mode is bindless
+  // A57 M4.5a: bindless mirror transports (BindlessAlbedoStats, copied by rt12 each PT frame).
+  uint64_t bindless_created_shared = 0u, bindless_created_staged = 0u, bindless_staging_pending = 0u;
+  uint64_t bindless_staging_bytes = 0u, bindless_staging_deferred = 0u, bindless_upload_failures = 0u;
+  uint64_t bindless_cooldown_skipped = 0u;
   bool legacy_atlas_retired = false;  // A55 M3: the legacy atlas is not allocated, captured, blitted or copied
   uint64_t legacy_atlas_bytes = 0u;   // A55 M3: D3D12 legacy atlas mirror bytes (the D3D11 atlas is the same size)
   PtSparsePolicy sparse_policy = {256u, PtSparseDenseReason::Disabled};
@@ -322,6 +326,11 @@ inline void DrawPtPanel() {
               p.bindless_active ? "bindless" : "legacy atlas", p.gpu_bindless_hits, p.gpu_legacy_hits,
               p.gpu_bindless_invalid,
               p.gpu_bindless_hits != 0u ? static_cast<float>(p.gpu_bindless_lod_sum) / (256.f * p.gpu_bindless_hits) : 0.f);
+  ImGui::Text("bindless transport: shared %llu; staged %llu; pending %llu (%llu B); deferred %llu; upload failures %llu; cooldown %llu",
+              static_cast<unsigned long long>(p.bindless_created_shared), static_cast<unsigned long long>(p.bindless_created_staged),
+              static_cast<unsigned long long>(p.bindless_staging_pending), static_cast<unsigned long long>(p.bindless_staging_bytes),
+              static_cast<unsigned long long>(p.bindless_staging_deferred), static_cast<unsigned long long>(p.bindless_upload_failures),
+              static_cast<unsigned long long>(p.bindless_cooldown_skipped));
   ImGui::Text("refl normal: gbuffer %u; cache %u; geo %u", p.gpu_refl_normal_gbuffer, p.gpu_refl_normal_cache,
               p.gpu_refl_normal_geo);
   ImGui::Text("energy by length: 2 / 3 / 4-5 / 6+: %u / %u / %u / %u", p.gpu_energy_len2, p.gpu_energy_len3,

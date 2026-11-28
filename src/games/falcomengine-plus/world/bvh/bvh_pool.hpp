@@ -4419,11 +4419,12 @@ inline uint64_t CapturePoolAlphaSource(reshade::api::device* device, reshade::ap
   if (albedo && pt::PtBindlessModeActive()) {
     // A55 M3: the legacy atlas is retired. An albedo-only draw makes no proxy copy: its texture gets a bindless mirror
     // and the key maps straight to it (SyncLiveAlbedo, slice kAlbedoNoSlice).
-    const bool mirrored = HasBindlessAlbedoMirror(texture.handle)
+    // A57 M4.5a: a texture whose staged copy waits for its upload is accepted; its key maps once the slot is published.
+    const bool mirrored = HasBindlessAlbedoMirrorOrPending(texture.handle)
                           || CreateBindlessAlbedoMirror(reinterpret_cast<ID3D11Device*>(device->get_native()),          // NOLINT(performance-no-int-to-ptr)
                                                         reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()),  // NOLINT(performance-no-int-to-ptr)
                                                         reinterpret_cast<ID3D11Resource*>(texture.handle),               // NOLINT(performance-no-int-to-ptr)
-                                                        texture.handle, static_cast<DXGI_FORMAT>(format), mip_cap);
+                                                        texture.handle, static_cast<DXGI_FORMAT>(format), mip_cap, g_state.frame.load());
     std::lock_guard<std::mutex> lock(g_pool.mutex);
     if (!mirrored) {
       stamp_retry(mesh_key);
@@ -4562,7 +4563,7 @@ inline uint64_t CapturePoolAlphaSource(reshade::api::device* device, reshade::ap
     CreateBindlessAlbedoMirror(reinterpret_cast<ID3D11Device*>(device->get_native()),             // NOLINT(performance-no-int-to-ptr)
                                reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()),     // NOLINT(performance-no-int-to-ptr)
                                reinterpret_cast<ID3D11Resource*>(texture.handle), texture.handle,  // NOLINT(performance-no-int-to-ptr)
-                               static_cast<DXGI_FORMAT>(format), mip_cap);
+                               static_cast<DXGI_FORMAT>(format), mip_cap, g_state.frame.load());
   }
   bool kept = false;
   {
@@ -8290,7 +8291,12 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
       << ", \"copies\": " << bindless.copies << ", \"rejected_format\": " << bindless.rejected_format
       << ", \"immutable_sources\": " << bindless.immutable_sources << ", \"create_failures\": " << bindless.create_failures
       << ", \"handle_failures\": " << bindless.handle_failures << ", \"open_failures\": " << bindless.open_failures
-      << ", \"capacity_refused\": " << bindless.capacity_refused << "},\n";
+      << ", \"capacity_refused\": " << bindless.capacity_refused << ", \"created_shared\": " << bindless.created_shared
+      << ", \"created_staged\": " << bindless.created_staged << ", \"staging_pending\": " << bindless.staging_pending
+      << ", \"staging_bytes\": " << bindless.staging_bytes << ", \"staging_deferred\": " << bindless.staging_deferred
+      << ", \"upload_failures\": " << bindless.upload_failures << ", \"cooldown_skipped\": " << bindless.cooldown_skipped
+      << ", \"first_failure_format\": " << static_cast<uint32_t>(bindless.first_failure_format)
+      << ", \"first_failure_hr\": " << static_cast<uint32_t>(bindless.first_failure_hr) << "},\n";
   out << "  \"alpha_gpu\": {\"slices_used\": " << alpha_gpu.slices_used << ", \"slices_total\": " << kAlphaAtlasSlices
       << ", \"blits\": " << alpha_gpu.blits << ", \"blits_frame\": " << alpha_gpu.blits_frame
       << ", \"proxies\": " << alpha_gpu.proxies << ", \"proxy_bytes\": " << alpha_gpu.proxy_bytes

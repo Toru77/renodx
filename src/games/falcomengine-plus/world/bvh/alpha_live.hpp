@@ -305,8 +305,18 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       AlbedoKeyJob material;
       if (!ready_material(key, &material)) continue;
       const auto key_texture = albedo.texture_of_key.find(key);
+      if (key_texture == albedo.texture_of_key.end()) continue;
       uint32_t slice = kAlbedoNoSlice;
-      if (key_texture == albedo.texture_of_key.end() || !texture_slice(key_texture->second, &slice)) continue;
+      const bool sliced_or_mirrored = texture_slice(key_texture->second, &slice);
+      // A57 M4.5a: in Bindless mode a slice-less material that addresses no published slot (mapped before its upload,
+      // left by a Legacy -> Bindless switch or by an rt12 teardown) is not ready: it is released below and its key
+      // waits in albedo_key_texture for the texture's published mirror.
+      if (bindless && slice == kAlbedoNoSlice && HasBindlessAlbedoMirrorOrPending(key_texture->second)
+          && (!sliced_or_mirrored || albedo.material_table.entries[index].gpu.bindless_slot == 0u)) {
+        g_pool.albedo_key_texture[key] = key_texture->second;
+        continue;
+      }
+      if (!sliced_or_mirrored) continue;
       ready_keys.insert(key);
     }
     for (const auto& [source_id, source] : g_pool.alpha_sources) {
@@ -342,7 +352,8 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
         if (job_it == mirror_job_of_texture.end()) {
           BindlessAlbedoMirror snapshot;
           size_t job_index = SIZE_MAX;
-          if (SnapshotBindlessAlbedoMirror(texture, &snapshot)) {
+          // A57 M4.5a: a staged mirror has no D3D11 texture to re-blit from; its texture waits for a source copy.
+          if (SnapshotBindlessAlbedoMirror(texture, &snapshot) && snapshot.texture11 != nullptr) {
             job_index = sources.size();
             sources.push_back({.texture = texture,
                                .proxy = {reinterpret_cast<uint64_t>(static_cast<ID3D11Resource*>(snapshot.texture11.Get()))},
@@ -654,7 +665,15 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     gpu.tlas_alpha_albedo_instances = data->live.tlas_alpha_albedo_instances;
     for (const auto& [texture, source_id] : g_pool.alpha_source_by_texture) mirrored_textures_alive.insert(texture);
     for (const auto& [key, texture] : g_pool.albedo_key_texture) mirrored_textures_alive.insert(texture);
+    // A57 M4.5a: an indirect draw's keyless capture is mapped only when its copy is processed; until then the
+    // texture is owned by its in-flight indirect alpha entry.
+    for (const PoolStagingSlot& slot : g_pool.slots) {
+      for (const PoolIndirectAlpha& indirect : slot.indirect_alpha) {
+        if (indirect.albedo_texture != 0u) mirrored_textures_alive.insert(indirect.albedo_texture);
+      }
+    }
   }
+  SnapshotPendingBindlessStaging(&mirrored_textures_alive);  // a staged texture is kept until its upload publishes it
   {
     // A55: a bindless mirror lives while its texture has a slice, a source copy, a mapped key or a key waiting for its
     // mesh (A55 M3: the only owners in Bindless mode); dead textures were dropped above.

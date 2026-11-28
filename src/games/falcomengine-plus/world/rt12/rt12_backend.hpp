@@ -382,6 +382,8 @@ struct Rt12PtState {
   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> sampler_heap;
   std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kBindlessAlbedoCapacity> bindless_textures;
   std::bitset<kBindlessAlbedoCapacity> bindless_transitioned;  // COMMON -> NON_PIXEL_SHADER_RESOURCE recorded once
+  Microsoft::WRL::ComPtr<ID3D12Resource> bindless_upload;  // A57 M4.5a: kBindlessUploadRingBytes, kRt12Slots segments
+  uint8_t* bindless_upload_data = nullptr;                 // persistently mapped
   Rt12Shared output[kRt12Slots];                      // RGBA16F, depth size; the lighting draw reads srv11 at t47
   Rt12Shared reflection[kRt12Slots];                  // RGBA16F, depth size: traced reflection, a = hit distance; t48 in lighting and ssr2
   Rt12Shared sun_visibility[kRt12Slots];              // RGBA16F, depth size: world-traced sun visibility for game-lit pixels; t42 in lighting
@@ -1053,8 +1055,19 @@ inline void TeardownRt12(const char* why) {
   {
     // A55 M1: the session's bindless slots go with it. A live mirror gets a fresh NT handle for the next session's open
     // (DXGI only, no D3D11 destruction under the lock); retired and quarantined slots are free again.
+    // A57 M4.5a: a staged mirror has no D3D11 texture to share again; its native D3D12 texture goes with the session,
+    // so the mirror is dropped and its texture is staged again by a later capture.
     std::unique_lock lock(g_bindless_albedo.mutex);
-    for (auto& [texture, mirror] : g_bindless_albedo.mirror_of_texture) {
+    for (auto it = g_bindless_albedo.mirror_of_texture.begin(); it != g_bindless_albedo.mirror_of_texture.end();) {
+      BindlessAlbedoMirror& mirror = it->second;
+      if (mirror.opened && mirror.texture11 == nullptr) {
+        g_bindless_albedo.slot_state[mirror.slot] = BindlessSlotState::FREE;
+        g_bindless_albedo.stats.vram_bytes -= (std::min)(g_bindless_albedo.stats.vram_bytes, mirror.bytes);
+        g_bindless_albedo.stats.retired += 1u;
+        it = g_bindless_albedo.mirror_of_texture.erase(it);
+        continue;
+      }
+      ++it;
       if (!mirror.opened) continue;
       mirror.opened = false;
       Microsoft::WRL::ComPtr<IDXGIResource1> dxgi_resource;

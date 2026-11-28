@@ -16,15 +16,19 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "../../../../../utils/shader_compiler_directx.hpp"
 #include "../rtxdi_input_d3d11.hpp"
 #include "../../bvh/bindless_albedo.hpp"
 #include "../../pt/pt_regir_contract.hpp"
@@ -1382,6 +1386,329 @@ int main() {
         if (!check(bindless_list->Close(), "close bindless list")) return 1;
         std::printf("PASS bindless root signature flags, %u + %u descriptor heap, %u samplers\n", kBindlessAlbedoHeapBase,
                     kBindlessAlbedoCapacity, kBindlessAlbedoSamplers);
+        // A57 M4.5a gate: every mirrored format end to end. A D3D11 game texture -> CreateBindlessAlbedoMirror (shared
+        // or staged by D3D11_FORMAT_SUPPORT2_SHAREABLE) -> PublishBindlessAlbedoMirrors (D3D12 open, or Map +
+        // CopyTextureRegion into a native texture) -> bindless SampleLevel in a test-only cs_6_6 -> readback, compared
+        // texel for texel with a D3D12 reference texture uploaded from the same blocks. Hard-fails without DXC.
+        if (scene_rows == 80u) {
+          std::wstring dxc_path;
+          {
+            std::array<wchar_t, MAX_PATH> module_path = {};
+            GetModuleFileNameW(nullptr, module_path.data(), MAX_PATH);
+            for (std::filesystem::path dir = std::filesystem::path(module_path.data()).parent_path(); dir.has_relative_path();
+                 dir = dir.parent_path()) {
+              if (std::filesystem::exists(dir / L"bin" / L"dxcompiler.dll")) {
+                dxc_path = (dir / L"bin" / L"dxcompiler.dll").wstring();
+                break;
+              }
+            }
+          }
+          namespace dxc = renodx::utils::shader::compiler::directx::internal;
+          if (dxc_path.empty() || dxc::LoadDXCompiler(dxc_path) == nullptr) {
+            std::fprintf(stderr, "FAIL bindless gate: bin\\dxcompiler.dll not found or not loadable\n");
+            return 1;
+          }
+          constexpr char kGateShader[] =
+              "#define RS \"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=4, b0), UAV(u0)\"\n"
+              "cbuffer Gate : register(b0) { uint heap_index; uint base; uint width; uint height; };\n"
+              "RWStructuredBuffer<float4> output : register(u0);\n"
+              "[RootSignature(RS)] [numthreads(8, 8, 1)] void main(uint2 id : SV_DispatchThreadID) {\n"
+              "  if (id.x >= width || id.y >= height) return;\n"
+              "  Texture2D<float4> albedo = ResourceDescriptorHeap[heap_index];\n"
+              "  SamplerState clamp_sampler = SamplerDescriptorHeap[10];\n"
+              "  output[base + id.y * width + id.x] = albedo.SampleLevel(clamp_sampler, (float2(id) + 0.5) / float2(width, height), 0);\n"
+              "  uint2 half_size = uint2(width, height) / 2;\n"
+              "  if (all(id < half_size)) output[base + width * height + id.y * half_size.x + id.x] = albedo.SampleLevel(clamp_sampler, (float2(id) + 0.5) / float2(half_size), 1);\n"
+              "}\n";
+          ComPtr<IDxcLibrary> dxc_library;
+          ComPtr<IDxcBlobEncoding> dxc_source;
+          ComPtr<ID3DBlob> gate_code;
+          ComPtr<ID3DBlob> gate_errors;
+          hr = dxc::CreateLibrary(&dxc_library);
+          if (SUCCEEDED(hr)) hr = dxc_library->CreateBlobWithEncodingFromPinned(kGateShader, sizeof(kGateShader) - 1u, CP_UTF8, &dxc_source);
+          if (SUCCEEDED(hr)) hr = dxc::CompileFromBlob(dxc_source.Get(), L"bindless_gate", nullptr, nullptr, "main", "cs_6_6", 0u, 0u, &gate_code, &gate_errors);
+          if (FAILED(hr)) {
+            std::fprintf(stderr, "FAIL bindless gate shader compile 0x%08lx: %s\n", static_cast<unsigned long>(hr),
+                         gate_errors != nullptr ? static_cast<const char*>(gate_errors->GetBufferPointer()) : "");
+            return 1;
+          }
+          ComPtr<ID3D12RootSignature> gate_root;
+          ComPtr<ID3D12PipelineState> gate_pso;
+          if (!check(d12->CreateRootSignature(0, gate_code->GetBufferPointer(), gate_code->GetBufferSize(), IID_PPV_ARGS(&gate_root)),
+                     "gate root signature")) return 1;
+          D3D12_COMPUTE_PIPELINE_STATE_DESC gate_pso_desc = {};
+          gate_pso_desc.pRootSignature = gate_root.Get();
+          gate_pso_desc.CS = {gate_code->GetBufferPointer(), gate_code->GetBufferSize()};
+          if (!check(d12->CreateComputePipelineState(&gate_pso_desc, IID_PPV_ARGS(&gate_pso)), "gate pipeline")) return 1;
+          constexpr UINT kGateWidth = 64u;
+          constexpr UINT kGateHeight = 32u;
+          constexpr UINT kGateMips = 7u;
+          constexpr UINT kGateTexels = kGateWidth * kGateHeight + (kGateWidth / 2u) * (kGateHeight / 2u);
+          constexpr UINT kReferenceSlot = kBindlessAlbedoCapacity - 1u;
+          const auto gate_buffer = [&](D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state,
+                                       ComPtr<ID3D12Resource>* buffer) {
+            D3D12_HEAP_PROPERTIES heap = {};
+            heap.Type = type;
+            D3D12_RESOURCE_DESC desc = {};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Width = bytes;
+            desc.Height = 1;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.SampleDesc.Count = 1;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            desc.Flags = flags;
+            return check(d12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(buffer->GetAddressOf())),
+                         "gate buffer");
+          };
+          ComPtr<ID3D12Resource> ring;
+          ComPtr<ID3D12Resource> reference_upload;
+          ComPtr<ID3D12Resource> gate_output;
+          ComPtr<ID3D12Resource> gate_readback;
+          void* ring_mapped = nullptr;
+          if (!gate_buffer(D3D12_HEAP_TYPE_UPLOAD, falcom_world::kBindlessUploadRingBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, &ring)
+              || !gate_buffer(D3D12_HEAP_TYPE_UPLOAD, 1u << 20u, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, &reference_upload)
+              || !gate_buffer(D3D12_HEAP_TYPE_DEFAULT, 2u * kGateTexels * 16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                              D3D12_RESOURCE_STATE_COMMON, &gate_output)  // promoted to UAV by the dispatch
+              || !gate_buffer(D3D12_HEAP_TYPE_READBACK, 2u * kGateTexels * 16u, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &gate_readback)
+              || !check(ring->Map(0, nullptr, &ring_mapped), "map gate ring")) return 1;
+          ComPtr<ID3D12CommandAllocator> gate_allocator;
+          ComPtr<ID3D12GraphicsCommandList> gate_list;
+          if (!check(d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&gate_allocator)), "gate allocator")
+              || !check(d12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, gate_allocator.Get(), nullptr, IID_PPV_ARGS(&gate_list)),
+                        "gate list")
+              || !check(gate_list->Close(), "close gate list")) return 1;
+          UINT64 gate_fence = 1000u;
+          const auto gate_submit = [&]() {
+            if (!check(gate_list->Close(), "close gate list")) return false;
+            ID3D12CommandList* gate_lists[] = {gate_list.Get()};
+            queue->ExecuteCommandLists(1, gate_lists);
+            gate_fence += 1u;
+            if (!check(queue->Signal(fence.Get(), gate_fence), "signal gate")) return false;
+            const auto gate_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (fence->GetCompletedValue() < gate_fence && std::chrono::steady_clock::now() < gate_deadline) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return fence->GetCompletedValue() >= gate_fence;
+          };
+          const auto gate_open = [&]() {
+            return check(gate_allocator->Reset(), "reset gate allocator") && check(gate_list->Reset(gate_allocator.Get(), nullptr), "reset gate list");
+          };
+          // D3D11 work is complete before D3D12 reads a shared mirror (the PT path waits on signal A instead).
+          D3D11_QUERY_DESC event_desc = {D3D11_QUERY_EVENT, 0};
+          ComPtr<ID3D11Query> d11_done;
+          if (!check(d11->CreateQuery(&event_desc, &d11_done), "gate D3D11 event")) return 1;
+          const auto wait_d11 = [&]() {
+            ctx->End(d11_done.Get());
+            BOOL done = FALSE;
+            const auto d11_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (ctx->GetData(d11_done.Get(), &done, sizeof(done), 0) != S_OK && std::chrono::steady_clock::now() < d11_deadline) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return done == TRUE;
+          };
+          std::array<ComPtr<ID3D12Resource>, kBindlessAlbedoCapacity> gate_textures;
+          std::bitset<kBindlessAlbedoCapacity> gate_transitioned;
+          D3D12_CPU_DESCRIPTOR_HANDLE region_cpu = resource_heap->GetCPUDescriptorHandleForHeapStart();
+          region_cpu.ptr += static_cast<SIZE_T>(kBindlessAlbedoHeapBase) * resource_size;
+          uint32_t gate_frame = 100u;
+          const auto publish = [&]() {
+            std::vector<D3D12_RESOURCE_BARRIER> publish_barriers;
+            if (!gate_open()) return false;
+            gate_frame += 1u;
+            falcom_world::PublishBindlessAlbedoMirrors(ctx.Get(), d12.Get(), gate_list.Get(), gate_frame, ring.Get(),
+                                                       static_cast<uint8_t*>(ring_mapped), 0u, falcom_world::kBindlessUploadRingBytes, region_cpu,
+                                                       resource_size, &gate_textures, &gate_transitioned, &publish_barriers);
+            if (!publish_barriers.empty()) gate_list->ResourceBarrier(static_cast<UINT>(publish_barriers.size()), publish_barriers.data());
+            return gate_submit();
+          };
+          struct GateFormat {
+            DXGI_FORMAT resource;
+            DXGI_FORMAT view;
+            UINT block_bytes;  // bytes per 4 x 4 block, 0 for a 4-byte texel format
+            const char* name;
+          };
+          constexpr GateFormat kGateFormats[] = {
+              {DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_BC7_UNORM_SRGB, 16u, "BC7_UNORM_SRGB"},
+              {DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM, 16u, "BC7_UNORM"},
+              {DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_UNORM, 8u, "BC4_UNORM"},
+              {DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC5_UNORM, 16u, "BC5_UNORM"},
+              {DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC1_UNORM_SRGB, 8u, "BC1_UNORM_SRGB"},
+              {DXGI_FORMAT_BC3_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM_SRGB, 16u, "BC3_UNORM_SRGB"},
+              {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0u, "R8G8B8A8_UNORM_SRGB"},
+              {DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM_SRGB, 16u, "BC7_TYPELESS+SRGB view"},
+          };
+          bool cancel_checked = false;
+          for (const GateFormat& gate : kGateFormats) {
+            // Deterministic blocks (an xorshift stream) for every mip of a 64 x 32 x 7 texture.
+            std::array<std::vector<uint8_t>, kGateMips> mip_data;
+            std::array<UINT, kGateMips> mip_pitch = {};
+            std::array<UINT, kGateMips> mip_rows = {};
+            std::array<D3D11_SUBRESOURCE_DATA, kGateMips> initial = {};
+            uint32_t seed = 0x9E3779B9u ^ static_cast<uint32_t>(gate.resource);
+            for (UINT mip = 0u; mip < kGateMips; ++mip) {
+              const UINT mip_width = (std::max)(1u, kGateWidth >> mip);
+              const UINT mip_height = (std::max)(1u, kGateHeight >> mip);
+              mip_pitch[mip] = gate.block_bytes != 0u ? ((mip_width + 3u) / 4u) * gate.block_bytes : mip_width * 4u;
+              mip_rows[mip] = gate.block_bytes != 0u ? (mip_height + 3u) / 4u : mip_height;
+              mip_data[mip].resize(static_cast<size_t>(mip_pitch[mip]) * mip_rows[mip]);
+              for (uint8_t& byte : mip_data[mip]) {
+                seed ^= seed << 13u;
+                seed ^= seed >> 17u;
+                seed ^= seed << 5u;
+                byte = static_cast<uint8_t>(seed >> 24u);
+              }
+              initial[mip] = {mip_data[mip].data(), mip_pitch[mip], 0u};
+            }
+            D3D11_TEXTURE2D_DESC source_desc = {};
+            source_desc.Width = kGateWidth;
+            source_desc.Height = kGateHeight;
+            source_desc.MipLevels = kGateMips;
+            source_desc.ArraySize = 1;
+            source_desc.Format = gate.resource;
+            source_desc.SampleDesc.Count = 1;
+            source_desc.Usage = D3D11_USAGE_DEFAULT;
+            source_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            ComPtr<ID3D11Texture2D> source;
+            if (!check(d11->CreateTexture2D(&source_desc, initial.data(), &source), gate.name)) return 1;
+            const auto source_handle = reinterpret_cast<uint64_t>(source.Get());
+            const bool shareable = falcom_world::IsD3D11FormatShareable(d11.Get(), gate.view);
+            if (!shareable && !cancel_checked) {
+              // A cancelled job (the game texture died before its upload) is never published and frees its slot.
+              cancel_checked = true;
+              if (!falcom_world::CreateBindlessAlbedoMirror(d11.Get(), ctx.Get(), source.Get(), source_handle, gate.view, 0u, gate_frame)
+                  || !falcom_world::CancelPendingBindlessStaging(source_handle)
+                  || falcom_world::HasBindlessAlbedoMirrorOrPending(source_handle) || !publish() || !publish()
+                  || falcom_world::HasBindlessAlbedoMirror(source_handle)) {
+                std::fprintf(stderr, "FAIL bindless gate %s: cancelled staging job\n", gate.name);
+                return 1;
+              }
+            }
+            const falcom_world::BindlessAlbedoStats before = falcom_world::g_bindless_albedo.stats;
+            if (!falcom_world::CreateBindlessAlbedoMirror(d11.Get(), ctx.Get(), source.Get(), source_handle, gate.view, 0u, gate_frame)
+                || falcom_world::HasBindlessAlbedoMirror(source_handle) || !falcom_world::HasBindlessAlbedoMirrorOrPending(source_handle)
+                || !wait_d11()) {
+              std::fprintf(stderr, "FAIL bindless gate %s: mirror creation (published before upload?)\n", gate.name);
+              return 1;
+            }
+            uint32_t attempts = 0u;
+            while (!falcom_world::HasBindlessAlbedoMirror(source_handle) && attempts < 64u) {
+              if (!publish()) return 1;
+              attempts += 1u;
+            }
+            uint32_t heap_index = 0u;
+            uint32_t meta = 0u;
+            falcom_world::BindlessAlbedoSlotOf(source_handle, &heap_index, &meta);
+            const falcom_world::BindlessAlbedoStats after = falcom_world::g_bindless_albedo.stats;
+            const bool transport_ok = shareable ? after.created_shared == before.created_shared + 1u
+                                                : after.created_staged == before.created_staged + 1u;
+            if (heap_index < kBindlessAlbedoHeapBase || meta != falcom_world::PackBindlessAlbedoMeta(kGateMips, kGateWidth, kGateHeight)
+                || !transport_ok || after.upload_failures != 0u || after.open_failures != 0u || after.staging_pending != 0u) {
+              std::fprintf(stderr, "FAIL bindless gate %s: not published (slot %u, attempts %u, upload failures %llu)\n", gate.name,
+                           heap_index, attempts, static_cast<unsigned long long>(after.upload_failures));
+              return 1;
+            }
+            // The reference: the same blocks uploaded straight into a D3D12 texture (typeless resource, sRGB view).
+            D3D12_RESOURCE_DESC reference_desc = {};
+            reference_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            reference_desc.Width = kGateWidth;
+            reference_desc.Height = kGateHeight;
+            reference_desc.DepthOrArraySize = 1;
+            reference_desc.MipLevels = kGateMips;
+            reference_desc.Format = gate.resource;
+            reference_desc.SampleDesc.Count = 1;
+            D3D12_HEAP_PROPERTIES default_heap = {};
+            default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            ComPtr<ID3D12Resource> reference;
+            if (!check(d12->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &reference_desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                    nullptr, IID_PPV_ARGS(&reference)),
+                       "gate reference")) return 1;
+            std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, kGateMips> layouts = {};
+            d12->GetCopyableFootprints(&reference_desc, 0u, kGateMips, 0u, layouts.data(), nullptr, nullptr, nullptr);
+            void* reference_mapped = nullptr;
+            if (!check(reference_upload->Map(0, nullptr, &reference_mapped), "map gate reference")) return 1;
+            for (UINT mip = 0u; mip < kGateMips; ++mip) {
+              for (UINT row = 0u; row < mip_rows[mip]; ++row) {
+                std::memcpy(static_cast<uint8_t*>(reference_mapped) + layouts[mip].Offset + static_cast<size_t>(row) * layouts[mip].Footprint.RowPitch,
+                            mip_data[mip].data() + static_cast<size_t>(row) * mip_pitch[mip], mip_pitch[mip]);
+              }
+            }
+            reference_upload->Unmap(0, nullptr);
+            D3D12_SHADER_RESOURCE_VIEW_DESC reference_srv = {};
+            reference_srv.Format = gate.view;
+            reference_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            reference_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            reference_srv.Texture2D.MipLevels = kGateMips;
+            D3D12_CPU_DESCRIPTOR_HANDLE reference_cpu = region_cpu;
+            reference_cpu.ptr += static_cast<SIZE_T>(kReferenceSlot) * resource_size;
+            d12->CreateShaderResourceView(reference.Get(), &reference_srv, reference_cpu);
+            if (!gate_open()) return 1;
+            for (UINT mip = 0u; mip < kGateMips; ++mip) {
+              D3D12_TEXTURE_COPY_LOCATION destination = {};
+              destination.pResource = reference.Get();
+              destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+              destination.SubresourceIndex = mip;
+              D3D12_TEXTURE_COPY_LOCATION upload_source = {};
+              upload_source.pResource = reference_upload.Get();
+              upload_source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+              upload_source.PlacedFootprint = layouts[mip];
+              gate_list->CopyTextureRegion(&destination, 0, 0, 0, &upload_source, nullptr);
+            }
+            D3D12_RESOURCE_BARRIER gate_barrier = {};
+            gate_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            gate_barrier.Transition.pResource = reference.Get();
+            gate_barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            gate_barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            gate_barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            gate_list->ResourceBarrier(1, &gate_barrier);
+            ID3D12DescriptorHeap* gate_heaps[] = {resource_heap.Get(), sampler_heap.Get()};
+            gate_list->SetDescriptorHeaps(2, gate_heaps);
+            gate_list->SetComputeRootSignature(gate_root.Get());
+            gate_list->SetPipelineState(gate_pso.Get());
+            gate_list->SetComputeRootUnorderedAccessView(1, gate_output->GetGPUVirtualAddress());
+            for (const UINT base : {0u, kGateTexels}) {
+              const UINT constants[4] = {base == 0u ? heap_index : kBindlessAlbedoHeapBase + kReferenceSlot, base, kGateWidth, kGateHeight};
+              gate_list->SetComputeRoot32BitConstants(0, 4, constants, 0);
+              gate_list->Dispatch(kGateWidth / 8u, kGateHeight / 8u, 1);
+            }
+            gate_barrier.Transition.pResource = gate_output.Get();
+            gate_barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            gate_barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            gate_list->ResourceBarrier(1, &gate_barrier);
+            gate_list->CopyResource(gate_readback.Get(), gate_output.Get());  // decays to COMMON after the submission
+            if (!gate_submit()) return 1;
+            void* readback_mapped = nullptr;
+            if (!check(gate_readback->Map(0, nullptr, &readback_mapped), "map gate readback")) return 1;
+            const auto* texels = static_cast<const float*>(readback_mapped);
+            uint32_t mismatches = 0u;
+            uint32_t distinct = 0u;
+            for (UINT i = 0u; i < kGateTexels * 4u; ++i) {
+              mismatches += (std::memcmp(&texels[i], &texels[kGateTexels * 4u + i], sizeof(float)) != 0 ? 1u : 0u);
+              distinct += (i >= 4u && texels[i] != texels[i - 4u] ? 1u : 0u);
+            }
+            const float first[4] = {texels[0], texels[1], texels[2], texels[3]};
+            gate_readback->Unmap(0, nullptr);
+            if (mismatches != 0u || distinct < kGateTexels / 4u) {
+              std::fprintf(stderr, "FAIL bindless gate %s: %u of %u channels differ from the reference, %u distinct\n", gate.name,
+                           mismatches, kGateTexels * 4u, distinct);
+              return 1;
+            }
+            if (!falcom_world::RetireBindlessAlbedoMirror(source_handle) || falcom_world::HasBindlessAlbedoMirrorOrPending(source_handle)) {
+              std::fprintf(stderr, "FAIL bindless gate %s: retirement\n", gate.name);
+              return 1;
+            }
+            std::printf("PASS bindless gate %s: %s transport, heap %u, %u publish passes, %u channels bit-exact (first %.4f %.4f %.4f %.4f)\n",
+                        gate.name, shareable ? "shared" : "staged", heap_index, attempts, kGateTexels * 4u, first[0], first[1],
+                        first[2], first[3]);
+          }
+          // The retired slots are scrubbed by rt12 in the PT path; the test device is idle, so they are free again.
+          if (!publish()) return 1;
+          std::unique_lock gate_lock(falcom_world::g_bindless_albedo.mutex);
+          for (const uint32_t slot : falcom_world::g_bindless_albedo.retired_slots) {
+            falcom_world::g_bindless_albedo.slot_state[slot] = falcom_world::BindlessSlotState::FREE;
+          }
+          falcom_world::g_bindless_albedo.retired_slots.clear();
+        }
       }
       // A55 M3: the Bindless -> Legacy Atlas re-blit source. A 1024 x 512 mirror source capped at 512 keeps 10 mips from
       // 512 x 256; the snapshot's single-mip SRV at the re-blit mip is valid, and the snapshot keeps the D3D11 mirror
@@ -1400,8 +1727,8 @@ int main() {
       const auto game_handle = reinterpret_cast<uint64_t>(game_texture.Get());
       falcom_world::BindlessAlbedoMirror snapshot;
       if (!falcom_world::CreateBindlessAlbedoMirror(d11.Get(), ctx.Get(), game_texture.Get(), game_handle,
-                                                    DXGI_FORMAT_R8G8B8A8_UNORM, 512u)
-          || !falcom_world::HasBindlessAlbedoMirror(game_handle)
+                                                    DXGI_FORMAT_R8G8B8A8_UNORM, 512u, 0u)
+          || !falcom_world::HasBindlessAlbedoMirrorOrPending(game_handle)
           || !falcom_world::SnapshotBindlessAlbedoMirror(game_handle, &snapshot) || snapshot.width != 512u
           || snapshot.height != 256u || snapshot.mips != 10u || snapshot.texture11 == nullptr) {
         std::fprintf(stderr, "FAIL bindless mirror snapshot %ux%u mips %u\n", snapshot.width, snapshot.height, snapshot.mips);
@@ -1409,7 +1736,7 @@ int main() {
       }
       const uint32_t reblit_mip = falcom_world::SelectBindlessReblitMip(snapshot.width, snapshot.mips, 128u);
       if (reblit_mip != 1u || !falcom_world::RetireBindlessAlbedoMirror(game_handle)
-          || falcom_world::HasBindlessAlbedoMirror(game_handle) || falcom_world::RetireBindlessAlbedoMirror(game_handle)) {
+          || falcom_world::HasBindlessAlbedoMirrorOrPending(game_handle) || falcom_world::RetireBindlessAlbedoMirror(game_handle)) {
         std::fprintf(stderr, "FAIL bindless re-blit mip %u or retirement\n", reblit_mip);
         return 1;
       }

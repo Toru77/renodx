@@ -194,6 +194,11 @@ inline std::string SerializePtReport() {
         << bindless.immutable_sources << "; create/handle/open failures " << bindless.create_failures << "/"
         << bindless.handle_failures << "/" << bindless.open_failures << "; capacity refused " << bindless.capacity_refused
         << "\n";
+    out << "bindless transport: created shared " << bindless.created_shared << "; created staged " << bindless.created_staged
+        << "; staging pending " << bindless.staging_pending << " (" << bindless.staging_bytes << " B); staging deferred "
+        << bindless.staging_deferred << "; upload failures " << bindless.upload_failures << "; cooldown skipped "
+        << bindless.cooldown_skipped << "; first failure format " << static_cast<uint32_t>(bindless.first_failure_format)
+        << " hr 0x" << std::hex << static_cast<uint32_t>(bindless.first_failure_hr) << std::dec << "\n";
     out << "albedo mode: " << (p.bindless_active ? "bindless" : "legacy atlas") << " (setting " << g_pt_albedo_mode
         << "); lod bias " << g_pt_bindless_lod_bias << "; bindless hits " << p.gpu_bindless_hits << "; legacy hits "
         << p.gpu_legacy_hits << "; invalid slot " << p.gpu_bindless_invalid << "; mean lod "

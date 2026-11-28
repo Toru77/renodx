@@ -292,6 +292,13 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
         s.device12->CreateSampler(&sampler, handle);
         handle.ptr += sampler_size;
       }
+      // A57 M4.5a: the staged mirrors' upload ring, one segment per PT slot (reused once that slot's fence completed).
+      void* upload_mapped = nullptr;
+      hr = CreateRt12Buffer(s.device12.Get(), D3D12_HEAP_TYPE_UPLOAD, kBindlessUploadRingBytes, D3D12_RESOURCE_STATE_GENERIC_READ,
+                            D3D12_RESOURCE_FLAG_NONE, r.bindless_upload);
+      if (SUCCEEDED(hr)) hr = r.bindless_upload->Map(0u, nullptr, &upload_mapped);
+      if (FAILED(hr)) return fail("pt bindless upload ring", hr);
+      r.bindless_upload_data = static_cast<uint8_t*>(upload_mapped);
     }
     if (FAILED(CreateRt12Buffer(s.device12.Get(), D3D12_HEAP_TYPE_UPLOAD, rtxdi::kNeighborBytes,
                                 D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, r.neighbors))) {
@@ -834,8 +841,8 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   if (s.bindless_supported) {
     // A55 M1: bindless albedo slots. Retired slots get a null SRV now and are reused once every submission up to
     // last_signal completed; new mirrors are opened (NT handle closed at once) into their slot with one COMMON ->
-    // NON_PIXEL_SHADER_RESOURCE barrier. Nothing samples the region before M2. The capture's D3D11 copies precede
-    // signal A, which this submission waits on.
+    // NON_PIXEL_SHADER_RESOURCE barrier. The capture's D3D11 copies precede signal A, which this submission waits on.
+    // A57 M4.5a: staged mirrors upload through this PT slot's ring segment (its fence completed above).
     const uint64_t bindless_completed = Rt12CompletedValue(s);
     std::vector<D3D12_RESOURCE_BARRIER> bindless_barriers;
     std::unique_lock lock(g_bindless_albedo.mutex);
@@ -864,30 +871,21 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
         g_bindless_albedo.slot_state[slot] = BindlessSlotState::FREE;
       }
     }
-    for (auto& [texture, mirror] : g_bindless_albedo.mirror_of_texture) {
-      if (mirror.opened || mirror.shared_handle == nullptr) continue;
-      ComPtr<ID3D12Resource> texture12;
-      const HRESULT open_hr = s.device12->OpenSharedHandle(mirror.shared_handle, IID_PPV_ARGS(&texture12));
-      CloseHandle(mirror.shared_handle);
-      mirror.shared_handle = nullptr;
-      if (FAILED(open_hr)) {
-        g_bindless_albedo.stats.open_failures += 1u;
-        continue;
-      }
-      D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
-      srv.Format = mirror.format;
-      srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-      srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-      srv.Texture2D.MipLevels = mirror.mips;
-      s.device12->CreateShaderResourceView(texture12.Get(), &srv, bindless_cpu(mirror.slot));
-      if (!r.bindless_transitioned.test(mirror.slot)) {
-        Transition(bindless_barriers, texture12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        r.bindless_transitioned.set(mirror.slot);
-      }
-      r.bindless_textures[mirror.slot] = texture12;
-      mirror.opened = true;
-    }
+    const BindlessAlbedoStats& bindless_stats = g_bindless_albedo.stats;
+    pt::g_pt_panel.bindless_created_shared = bindless_stats.created_shared;
+    pt::g_pt_panel.bindless_created_staged = bindless_stats.created_staged;
+    pt::g_pt_panel.bindless_staging_pending = bindless_stats.staging_pending;
+    pt::g_pt_panel.bindless_staging_bytes = bindless_stats.staging_bytes;
+    pt::g_pt_panel.bindless_staging_deferred = bindless_stats.staging_deferred;
+    pt::g_pt_panel.bindless_upload_failures = bindless_stats.upload_failures;
+    pt::g_pt_panel.bindless_cooldown_skipped = bindless_stats.cooldown_skipped;
     lock.unlock();
+    constexpr uint64_t kSegmentBytes = kBindlessUploadRingBytes / kRt12Slots;
+    D3D12_CPU_DESCRIPTOR_HANDLE region_cpu = r.heap->GetCPUDescriptorHandleForHeapStart();
+    region_cpu.ptr += static_cast<SIZE_T>(kBindlessAlbedoHeapBase) * s.descriptor_size;
+    PublishBindlessAlbedoMirrors(s.ctx11.Get(), s.device12.Get(), list, frame, r.bindless_upload.Get(), r.bindless_upload_data,
+                                 static_cast<uint64_t>(k) * kSegmentBytes, kSegmentBytes, region_cpu, s.descriptor_size,
+                                 &r.bindless_textures, &r.bindless_transitioned, &bindless_barriers);
     if (!bindless_barriers.empty()) list->ResourceBarrier(static_cast<UINT>(bindless_barriers.size()), bindless_barriers.data());
   }
   const bool pt_perf_gather = bvh::g_perf_gate.gather.load(std::memory_order_relaxed);
