@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <cstdint>
 
@@ -118,6 +119,7 @@ struct AlbedoMaterialTable {
   };
   std::array<Entry, kAlbedoMaterials> entries = {};
   uint32_t used = 0u;
+  std::bitset<kAlbedoMaterials> released;  // A50 M1: indices freed since the last mirror drain (their calibration is cleared)
 
   // Adds a reference to a matching entry, or claims a free index for a new one; -1 when the table is full.
   int32_t FindOrInsert(uint32_t slice, const float scroll[2], uint32_t swizzle, float planar) {
@@ -146,6 +148,7 @@ struct AlbedoMaterialTable {
     if (entries[index].refs == 0u) {
       entries[index] = {};
       used -= 1u;
+      released.set(index);
     }
   }
 };

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -317,7 +318,7 @@ inline bool Rt12PtDescriptorIsUav(uint32_t index) {
   return false;
 }
 inline constexpr uint32_t kRt12PtConstants = 52u;  // = PtParams cbuffer (world_pt_common.hlsli), 16-byte padded
-inline constexpr uint32_t kRt12PtCounters = 67u;  // GPU PT counters (uint32 each), world_pt_common.hlsli g_pt_counters
+inline constexpr uint32_t kRt12PtCounters = 70u;  // GPU PT counters (uint32 each), world_pt_common.hlsli g_pt_counters
 inline constexpr uint32_t kRt12ReGirDescriptors = 5u;
 inline constexpr uint32_t kRt12ReGirPasses = 3u;
 inline constexpr uint32_t kRt12ReGirConstants = 2u;
@@ -420,6 +421,7 @@ struct Rt12PtState {
   // A48c: uint4 per albedo material (u20); recreated (zeroed) when the albedo atlas texture it was learned against changes.
   Microsoft::WRL::ComPtr<ID3D12Resource> atlas_calib;
   ID3D12Resource* atlas_calib_source = nullptr;
+  std::bitset<kAlbedoMaterials> atlas_calib_clear;  // A50 M1: released albedo materials whose entries the next trace zeroes
   uint32_t material_capacity = 0u, material_failed_capacity = 0u;
   bool material_clear = true;
   uint32_t material_last_frame = UINT32_MAX, material_episode = UINT32_MAX, material_cell_scale = 0u, material_reset_seen = 0u;
@@ -2140,6 +2142,8 @@ inline void OnPresent(reshade::api::device* device) {
       s.albedo_material_version_seen = g_rt12_mirror.albedo_material_version;
       s.albedo_materials_dirty = true;
     }
+    s.path_trace.atlas_calib_clear |= g_rt12_mirror.albedo_materials_released;
+    g_rt12_mirror.albedo_materials_released.reset();
   }
   UpdatePanel([sanitized_total](Rt12Panel& p) { p.sanitized_triangles = sanitized_total; });
   const bool materials_copy = s.materials_dirty;

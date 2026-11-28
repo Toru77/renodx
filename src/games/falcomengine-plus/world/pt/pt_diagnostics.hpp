@@ -170,7 +170,9 @@ inline std::string SerializePtReport() {
   out << "refl gi: rays " << p.gpu_refl_gi_rays << "; sharc " << p.gpu_refl_gi_sharc << "; nee "
       << p.gpu_refl_gi_nee << "\n";
   out << "refl lamp: rays " << p.gpu_refl_lamp_rays << "; visible " << p.gpu_refl_lamp_visible << "\n";
-  out << "atlas calib: writes " << p.gpu_calib_writes << "; applied " << p.gpu_calib_applied << "\n";
+  out << "atlas calib: writes " << p.gpu_calib_writes << "; applied " << p.gpu_calib_applied << "; rejected "
+      << p.gpu_calib_rejects << "; planar cache " << p.gpu_planar_cache_hits << "; steep planar "
+      << p.gpu_planar_steep_rejects << "\n";
   out << "gpu_lock_drops: " << p.gpu_lock_drops << "\n";
   out << "gpu_writes: " << p.gpu_writes << "\n";
   out << "gpu_frame: " << p.gpu_frame << "\n";

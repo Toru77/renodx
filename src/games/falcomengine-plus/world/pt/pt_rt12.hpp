@@ -400,6 +400,9 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_refl_lamp_visible = values[64];
           pt::g_pt_panel.gpu_calib_writes = values[65];
           pt::g_pt_panel.gpu_calib_applied = values[66];
+          pt::g_pt_panel.gpu_planar_cache_hits = values[67];
+          pt::g_pt_panel.gpu_planar_steep_rejects = values[68];
+          pt::g_pt_panel.gpu_calib_rejects = values[69];
           pt::g_pt_panel.sparse_sample_active = r.counter_sparse[i];
           pt::g_pt_panel.sparse_selected = values[7];
           pt::g_pt_panel.sparse_valid = values[8];
@@ -925,6 +928,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     RetireObject(s, s.last_signal, r.atlas_calib);
     const HRESULT calib_hr = CreateRt12Buffer(s.device12.Get(), D3D12_HEAP_TYPE_DEFAULT, uint64_t{kAlbedoMaterials} * 16u,
                                               D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, r.atlas_calib);
+    r.atlas_calib_clear.reset();  // a new buffer starts zeroed
     if (FAILED(calib_hr)) {
       r.atlas_calib.Reset();
       pt::PtLogWarn("[world-rt12] pt atlas calibration buffer failed hr=" + std::to_string(static_cast<uint32_t>(calib_hr))
@@ -1095,8 +1099,13 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   for (ID3D12Resource* resource : material_reads) {
     if (resource) Transition(barriers, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   }
+  // A50 M1: a released or reassigned albedo material starts its calibration from zero (16 bytes from counter_zero, copied
+  // with the counter clear below, which moves the buffer to UNORDERED_ACCESS).
+  const bool calib_clear = atlas_calib && r.atlas_calib_clear.any();
   for (ID3D12Resource* resource : material_buffers) {
-    if (resource) Transition(barriers, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (resource && !(calib_clear && resource == atlas_calib)) {
+      Transition(barriers, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
   }
   Transition(barriers, r.reservoirs.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   for (ID3D12Resource* resource : {r.sample_id.Get(), r.duplication_map.Get(), r.smoothed_duplication[frame & 1u].Get(),
@@ -1106,10 +1115,24 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   Transition(barriers, r.smoothed_duplication[(frame + 1u) & 1u].Get(), D3D12_RESOURCE_STATE_COMMON,
              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   Transition(barriers, r.counters[k].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+  if (calib_clear) {
+    Transition(barriers, atlas_calib, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+  }
   list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
   list->CopyBufferRegion(r.counters[k].Get(), 0u, r.counter_zero.Get(), 0u, kRt12PtCounters * sizeof(uint32_t));
+  if (calib_clear) {
+    for (uint32_t i = 0u; i < kAlbedoMaterials; ++i) {
+      if (r.atlas_calib_clear.test(i)) {
+        list->CopyBufferRegion(atlas_calib, uint64_t{i} * 16u, r.counter_zero.Get(), 0u, 16u);
+      }
+    }
+    r.atlas_calib_clear.reset();
+  }
   barriers.clear();
   Transition(barriers, r.counters[k].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  if (calib_clear) {
+    Transition(barriers, atlas_calib, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  }
   list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
   if (regir_on) {
     const uint32_t regir_base = regir_slot * kRt12ReGirPasses * kRt12ReGirDescriptors;

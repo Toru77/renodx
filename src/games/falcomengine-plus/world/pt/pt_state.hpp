@@ -166,6 +166,7 @@ struct PtPanel {
   uint32_t gpu_refl_gi_rays = 0u, gpu_refl_gi_sharc = 0u, gpu_refl_gi_nee = 0u;
   uint32_t gpu_refl_lamp_rays = 0u, gpu_refl_lamp_visible = 0u;
   uint32_t gpu_calib_writes = 0u, gpu_calib_applied = 0u;
+  uint32_t gpu_planar_cache_hits = 0u, gpu_planar_steep_rejects = 0u, gpu_calib_rejects = 0u;  // A50 M1: counters 67-69
   uint32_t regir_eligible = 0u, regir_lookups = 0u, regir_matches = 0u, regir_misses = 0u;
   uint32_t regir_invalid_headers = 0u, regir_invalid_slots = 0u, regir_selections = 0u;
   uint32_t gpu_initial_valid = 0u, gpu_path_len2 = 0u, gpu_path_len3plus = 0u, gpu_nee_connected = 0u;
@@ -280,7 +281,8 @@ inline void DrawPtPanel() {
   ImGui::Text("refl sun: rays %u; visible %u", p.gpu_refl_sun_rays, p.gpu_refl_sun_visible);
   ImGui::Text("refl gi: rays %u; sharc %u; nee %u", p.gpu_refl_gi_rays, p.gpu_refl_gi_sharc, p.gpu_refl_gi_nee);
   ImGui::Text("refl lamp: rays %u; visible %u", p.gpu_refl_lamp_rays, p.gpu_refl_lamp_visible);
-  ImGui::Text("atlas calib: writes %u; applied %u", p.gpu_calib_writes, p.gpu_calib_applied);
+  ImGui::Text("atlas calib: writes %u; applied %u; rejected %u; planar cache %u; steep planar %u", p.gpu_calib_writes,
+              p.gpu_calib_applied, p.gpu_calib_rejects, p.gpu_planar_cache_hits, p.gpu_planar_steep_rejects);
   ImGui::Text("energy by length: 2 / 3 / 4-5 / 6+: %u / %u / %u / %u", p.gpu_energy_len2, p.gpu_energy_len3,
               p.gpu_energy_len4_5, p.gpu_energy_len6plus);
   ImGui::Text("first hit (PT SHARC view): cached lum %u | traced lum %u", p.gpu_sharc_first_hit_cached_lum,

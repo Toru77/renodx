@@ -589,6 +589,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
   }
   for (const reshade::api::resource proxy : stale) device->destroy_resource(proxy);
   stale.clear();
+  rt12::MirrorAlbedoMaterialsReleased(&albedo.material_table.released);
   if (pending == 0u) return;
 
   using RU = reshade::api::resource_usage;
@@ -683,6 +684,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
   albedo.blits += blits;
   albedo.blits_frame = blits;
   for (const reshade::api::resource proxy : stale) device->destroy_resource(proxy);
+  rt12::MirrorAlbedoMaterialsReleased(&albedo.material_table.released);
 }
 
 struct AlphaBlitJob {

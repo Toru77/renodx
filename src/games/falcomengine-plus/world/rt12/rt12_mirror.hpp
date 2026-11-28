@@ -4,6 +4,7 @@
 // D3D12 scene. Std-only (compiled by the harness). Every hook returns at once while `active` is false.
 
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -52,6 +53,7 @@ struct Rt12Mirror {
   // Albedo materials: the same persistent producer copy, drained into the session by its own version.
   std::array<AlbedoMaterialGPU, kAlbedoMaterials> albedo_materials = {};
   uint64_t albedo_material_version = 0u;
+  std::bitset<kAlbedoMaterials> albedo_materials_released;  // A50 M1: freed indices whose PT calibration rt12 clears
   uint64_t sanitized_triangles = 0u;  // total since the scene was created
 };
 inline Rt12Mirror g_rt12_mirror;
@@ -201,6 +203,14 @@ inline void MirrorAlbedoMaterial(uint32_t index, const AlbedoMaterialGPU& materi
     g_rt12_mirror.albedo_materials[index] = material;
     g_rt12_mirror.albedo_material_version += 1u;
   }
+}
+
+// A50 M1: moves the table's freed albedo material indices into the mirror (and clears them in the table).
+inline void MirrorAlbedoMaterialsReleased(std::bitset<kAlbedoMaterials>* released) {
+  if (released->none()) return;
+  std::lock_guard lock(g_rt12_mirror.mutex);
+  g_rt12_mirror.albedo_materials_released |= *released;
+  released->reset();
 }
 
 inline void MirrorMaterialsCleared() {

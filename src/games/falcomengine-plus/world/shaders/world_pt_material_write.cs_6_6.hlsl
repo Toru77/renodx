@@ -12,6 +12,11 @@ void main(uint3 id : SV_DispatchThreadID) {
       g_pt_material_values[base] = 0; g_pt_material_values[base + 1u] = 0; g_pt_material_values[base + 2u] = 0; g_pt_material_values[base + 3u] = 0;
       g_pt_learned_albedo[id.x] = uint2(0u, 0u);
     }
+    // A50 M1: the calibration clears with the cache (the dispatch covers g_mat_capacity >= the albedo material count).
+    uint calib_count;
+    uint calib_stride;
+    g_pt_atlas_calib.GetDimensions(calib_count, calib_stride);
+    if (id.x < calib_count) g_pt_atlas_calib[id.x] = uint4(0u, 0u, 0u, 0u);
     return;
   }
   if (g_mat_mode == 2u) {
