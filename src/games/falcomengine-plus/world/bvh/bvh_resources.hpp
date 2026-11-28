@@ -586,10 +586,11 @@ inline void DestroyAlphaGpu(reshade::api::device* device, BvhDeviceData* data) {
   alpha.blits_frame = 0u;
 }
 
-// Destroys the albedo atlas and its blit (material atlas off, or the device goes).
-inline void DestroyAlbedoGpu(reshade::api::device* device, BvhDeviceData* data) {
+// A55 M3: destroys only the legacy atlas, its slices and its blit (Legacy Atlas -> Bindless, or a new preset). The
+// material table, key mappings and bindless mirrors stay; SyncLiveAlbedo rewrites the slices to kAlbedoNoSlice.
+inline void DestroyAlbedoLegacyAtlasGpu(reshade::api::device* device, BvhDeviceData* data) {
   AlbedoGpu& albedo = data->albedo;
-  if (!albedo.material_of_key.empty()) data->store_version += 1u;
+  if (!albedo.slice_of_texture.empty()) data->store_version += 1u;
   for (reshade::api::descriptor_table& table : albedo.blit_tables) {
     if (table.handle != 0u) device->free_descriptor_table(table);
     table = {0u};
@@ -606,14 +607,22 @@ inline void DestroyAlbedoGpu(reshade::api::device* device, BvhDeviceData* data) 
   albedo.sampler = {0u};
   albedo.slices = {};
   albedo.slice_of_texture.clear();
-  albedo.material_table = {};
-  albedo.material_of_key.clear();
-  albedo.texture_of_key.clear();
   albedo.quarantine.clear();
   albedo.failure_logged = false;
   albedo.blits_frame = 0u;
   albedo.slice_size = 0u;
   albedo.slice_count = 0u;
+}
+
+// Destroys the albedo atlas, its blit, the material mappings and the bindless mirrors (material atlas off, or the
+// device goes).
+inline void DestroyAlbedoGpu(reshade::api::device* device, BvhDeviceData* data) {
+  AlbedoGpu& albedo = data->albedo;
+  if (!albedo.material_of_key.empty()) data->store_version += 1u;
+  DestroyAlbedoLegacyAtlasGpu(device, data);
+  albedo.material_table = {};
+  albedo.material_of_key.clear();
+  albedo.texture_of_key.clear();
   RetireAllBindlessAlbedoMirrors();  // A55: the mirrors follow the slices (recaptured with fresh copies)
 }
 

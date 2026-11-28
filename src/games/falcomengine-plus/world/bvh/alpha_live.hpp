@@ -201,18 +201,46 @@ struct AlbedoSourceJob {
   bool blit = false;
   bool alpha_weighted = false;  // an alpha-tested source: the blit weights colour by alpha (cut-out texels carry no colour)
   std::vector<AlbedoKeyJob> keys;  // ready draw keys of the source, with their material
+  // A55 M3: a re-blit from the texture's bindless mirror (source 0): `proxy` is the mirror, read at mip `first_mip`.
+  // The reference keeps the mirror alive until the blit's view is destroyed, even if the mirror retires meanwhile.
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> mirror;
+  uint32_t first_mip = 0u;
 };
 
 // Fills one albedo atlas slice per source texture and maps every ready draw key to a material entry. Runs on the
 // present thread after SyncLiveAlpha: alpha and albedo share the source copies, but own their slices. Dynamic meshes
 // are excluded; character keys (A44b, albedo_character_keys) are registered by the deform capture and use scroll 0;
 // alpha-tested meshes take their colour from the alpha source copy their alpha test reads.
+// A55 M3: in Bindless mode (the legacy atlas retired) materials have no slice (kAlbedoNoSlice) and address the texture's
+// bindless mirror; nothing is allocated or blitted. Back in Legacy Atlas mode the slices refill at the blit pace, first
+// from the kept source copies, then from a mirror mip of each mirrored texture that has none.
 inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_list* cmd_list, BvhDeviceData* data, uint32_t frame) {
   AlbedoGpu& albedo = data->albedo;
   if (pt::g_pt_material_atlas <= 0.5f) {
     DestroyAlbedoGpu(device, data);
     return;
   }
+  const bool bindless = pt::PtBindlessModeActive();
+  if (bindless && (albedo.atlas.handle != 0u || !albedo.slice_of_texture.empty())) {
+    // Legacy Atlas -> Bindless: the atlas goes (rt12 retires its D3D12 mirror), the mappings stay on their mirrors.
+    DestroyAlbedoLegacyAtlasGpu(device, data);
+    for (uint32_t index = 0u; index < kAlbedoMaterials; ++index) {
+      AlbedoMaterialGPU& material = albedo.material_table.entries[index].gpu;
+      if (albedo.material_table.entries[index].refs == 0u || material.slice == kAlbedoNoSlice) continue;
+      material.slice = kAlbedoNoSlice;
+      rt12::MirrorAlbedoMaterial(index, material);
+    }
+  }
+  // A key's texture can be mapped while it has a legacy slice or a bindless mirror; `slice` is kAlbedoNoSlice without one.
+  const auto texture_slice = [&albedo](uint64_t texture, uint32_t* slice) {
+    const auto slice_it = albedo.slice_of_texture.find(texture);
+    if (slice_it != albedo.slice_of_texture.end()) {
+      *slice = slice_it->second;
+      return true;
+    }
+    *slice = kAlbedoNoSlice;
+    return HasBindlessAlbedoMirror(texture);
+  };
   const AlbedoAtlasPreset preset = AlbedoAtlasPresetOf(pt::g_pt_albedo_atlas_preset);
   if (albedo.atlas.handle != 0u && (albedo.slice_size != preset.slice_size || albedo.slice_count != preset.slices)) {
     // A43b: a new Material Atlas Resolution. Same teardown as switching the atlas off, but this present goes on: it
@@ -277,7 +305,8 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       AlbedoKeyJob material;
       if (!ready_material(key, &material)) continue;
       const auto key_texture = albedo.texture_of_key.find(key);
-      if (key_texture == albedo.texture_of_key.end() || albedo.slice_of_texture.count(key_texture->second) == 0u) continue;
+      uint32_t slice = kAlbedoNoSlice;
+      if (key_texture == albedo.texture_of_key.end() || !texture_slice(key_texture->second, &slice)) continue;
       ready_keys.insert(key);
     }
     for (const auto& [source_id, source] : g_pool.alpha_sources) {
@@ -299,6 +328,32 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       }
       albedo_source_ready_counts[source_id] = ready_count;
       if (!job.keys.empty()) sources.push_back(job);
+    }
+    if (!bindless) {
+      // A55 M3 (Bindless -> Legacy Atlas): a mapped texture with no slice and no source job re-blits from its mirror mip
+      // nearest 2 x slice size (the legacy proxy rule); the source copies above keep their exact (alpha-weighted) blits.
+      std::unordered_map<uint64_t, size_t> mirror_job_of_texture;
+      for (const AlbedoSourceJob& job : sources) mirror_job_of_texture[job.texture] = SIZE_MAX;
+      for (const auto& [key, texture] : albedo.texture_of_key) {
+        if (albedo.slice_of_texture.count(texture) != 0u || dead_textures.count(texture) != 0u) continue;
+        AlbedoKeyJob material;
+        if (!ready_material(key, &material)) continue;
+        auto job_it = mirror_job_of_texture.find(texture);
+        if (job_it == mirror_job_of_texture.end()) {
+          BindlessAlbedoMirror snapshot;
+          size_t job_index = SIZE_MAX;
+          if (SnapshotBindlessAlbedoMirror(texture, &snapshot)) {
+            job_index = sources.size();
+            sources.push_back({.texture = texture,
+                               .proxy = {reinterpret_cast<uint64_t>(static_cast<ID3D11Resource*>(snapshot.texture11.Get()))},
+                               .format = static_cast<reshade::api::format>(snapshot.format),
+                               .mirror = snapshot.texture11,
+                               .first_mip = SelectBindlessReblitMip(snapshot.width, snapshot.mips, preset.slice_size)});
+          }
+          job_it = mirror_job_of_texture.emplace(texture, job_index).first;
+        }
+        if (job_it->second != SIZE_MAX) sources[job_it->second].keys.push_back(material);
+      }
     }
     // A dead texture never blits, so its albedo-only copy would hold a budget slot forever. The next draw recopies it
     // under the live handle; the slice it used is released by the dead-texture handling below.
@@ -399,8 +454,9 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
   }
 
   // A source whose GPU objects cannot be made keeps its copy (still in the map): it is retried at the next present.
-  bool can_blit = true;
+  bool can_blit = !bindless;
   for (const AlbedoSourceJob& job : sources) {
+    if (bindless) break;
     if (albedo.slice_of_texture.count(job.texture) == 0u) {
       can_blit = EnsureAlbedoGpu(device, data, preset);
       break;
@@ -428,8 +484,8 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
 
   bool mappings_changed = false;
   for (const AlbedoSourceJob& job : sources) {
-    const auto slice_it = albedo.slice_of_texture.find(job.texture);
-    if (slice_it == albedo.slice_of_texture.end()) continue;
+    uint32_t job_slice = kAlbedoNoSlice;
+    if (!texture_slice(job.texture, &job_slice)) continue;
     uint32_t bindless_slot = 0u;
     uint32_t bindless_meta = 0u;
     BindlessAlbedoSlotOf(job.texture, &bindless_slot, &bindless_meta);
@@ -438,11 +494,8 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       if (mapped != albedo.material_of_key.end()) {
         // The slice of a key comes from its source's texture, which outlives the source copy.
         const auto key_texture = albedo.texture_of_key.find(key.key);
-        uint32_t mapped_slice = UINT32_MAX;
-        if (key_texture != albedo.texture_of_key.end()) {
-          const auto mapped_slice_it = albedo.slice_of_texture.find(key_texture->second);
-          if (mapped_slice_it != albedo.slice_of_texture.end()) mapped_slice = mapped_slice_it->second;
-        }
+        uint32_t mapped_slice = kAlbedoNoSlice;
+        if (key_texture != albedo.texture_of_key.end()) texture_slice(key_texture->second, &mapped_slice);
         const AlbedoMaterialGPU& existing = albedo.material_table.entries[mapped->second].gpu;
         if (existing.slice == mapped_slice && existing.scroll[0] == key.scroll[0] && existing.scroll[1] == key.scroll[1]
             && existing.swizzle == key.swizzle && existing.planar == key.planar && existing.bindless_slot == bindless_slot
@@ -452,7 +505,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
         if (key_texture != albedo.texture_of_key.end()) albedo.texture_of_key.erase(key_texture);
         mappings_changed = true;
       }
-      const int32_t index = albedo.material_table.FindOrInsert(slice_it->second, key.scroll, key.swizzle, key.planar,
+      const int32_t index = albedo.material_table.FindOrInsert(job_slice, key.scroll, key.swizzle, key.planar,
                                                                bindless_slot, bindless_meta);
       if (index < 0) {
         albedo.cap_refused_materials += 1u;
@@ -496,15 +549,15 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
         it = g_pool.albedo_key_texture.erase(it);
         continue;
       }
-      const auto slice_it = albedo.slice_of_texture.find(it->second);
-      if (slice_it == albedo.slice_of_texture.end()) {
+      uint32_t key_slice = kAlbedoNoSlice;
+      if (!texture_slice(it->second, &key_slice)) {
         ++it;
         continue;
       }
       uint32_t bindless_slot = 0u;
       uint32_t bindless_meta = 0u;
       BindlessAlbedoSlotOf(it->second, &bindless_slot, &bindless_meta);
-      const int32_t index = albedo.material_table.FindOrInsert(slice_it->second, material.scroll, material.swizzle, material.planar,
+      const int32_t index = albedo.material_table.FindOrInsert(key_slice, material.scroll, material.swizzle, material.planar,
                                                                bindless_slot, bindless_meta);
       if (index < 0) {
         albedo.cap_refused_materials += 1u;
@@ -522,8 +575,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     rt12::MirrorAlbedoMaterial(index, albedo.material_table.entries[index].gpu);
   }
   for (uint64_t texture : dead_textures) {
-    const auto slice_it = albedo.slice_of_texture.find(texture);
-    if (slice_it == albedo.slice_of_texture.end()) continue;
+    // A55 M3: a dead mirrored texture has no slice in Bindless mode; its mappings are released all the same.
     for (auto it = albedo.material_of_key.begin(); it != albedo.material_of_key.end();) {
       const auto key_texture = albedo.texture_of_key.find(it->first);
       if (key_texture == albedo.texture_of_key.end() || key_texture->second != texture) {
@@ -535,6 +587,8 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       it = albedo.material_of_key.erase(it);
       mappings_changed = true;
     }
+    const auto slice_it = albedo.slice_of_texture.find(texture);
+    if (slice_it == albedo.slice_of_texture.end()) continue;
     albedo.quarantine.emplace_back(slice_it->second, frame);
     albedo.slice_of_texture.erase(slice_it);
     mappings_changed = true;
@@ -599,10 +653,13 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     gpu.tlas_albedo_instances = data->live.tlas_albedo_instances;
     gpu.tlas_alpha_albedo_instances = data->live.tlas_alpha_albedo_instances;
     for (const auto& [texture, source_id] : g_pool.alpha_source_by_texture) mirrored_textures_alive.insert(texture);
+    for (const auto& [key, texture] : g_pool.albedo_key_texture) mirrored_textures_alive.insert(texture);
   }
   {
-    // A55: a bindless mirror lives while its texture has a slice or a source copy (dead slices were dropped above).
+    // A55: a bindless mirror lives while its texture has a slice, a source copy, a mapped key or a key waiting for its
+    // mesh (A55 M3: the only owners in Bindless mode); dead textures were dropped above.
     for (const auto& [texture, slice] : albedo.slice_of_texture) mirrored_textures_alive.insert(texture);
+    for (const auto& [key, texture] : albedo.texture_of_key) mirrored_textures_alive.insert(texture);
     std::vector<Microsoft::WRL::ComPtr<ID3D11Texture2D>> released;
     std::unique_lock lock(g_bindless_albedo.mutex);
     for (auto it = g_bindless_albedo.mirror_of_texture.begin(); it != g_bindless_albedo.mirror_of_texture.end();) {
@@ -617,9 +674,12 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
   if (mappings_changed) data->store_version += 1u;
   {
     // A copy made for a texture that already has a slice never blits; its slot is free once its keys are mapped.
+    // A55 M3: in Bindless mode a mirrored texture needs no copy either.
     std::lock_guard<std::mutex> lock(g_pool.mutex);
     for (const AlbedoSourceJob& job : sources) {
-      if (job.blit || albedo.slice_of_texture.count(job.texture) == 0u) continue;
+      uint32_t job_slice = kAlbedoNoSlice;
+      if (job.blit || job.source == 0u || !texture_slice(job.texture, &job_slice)
+          || (!bindless && job_slice == kAlbedoNoSlice)) continue;
       const auto source_it = g_pool.alpha_sources.find(job.source);
       if (source_it == g_pool.alpha_sources.end() || !source_it->second.albedo_only) continue;
       free_albedo_only_source(job.source, source_it->second);
@@ -653,7 +713,11 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       }
     }
     reshade::api::resource_view source = {0u};
-    if (!device->create_resource_view(job.proxy, RU::shader_resource, reshade::api::resource_view_desc(job.format), &source)) {
+    // A55 M3: a mirror re-blit reads one mip (the blit samples mip 0 of its view).
+    const reshade::api::resource_view_desc source_desc =
+        (job.mirror ? reshade::api::resource_view_desc(reshade::api::resource_view_type::texture_2d, job.format, job.first_mip, 1u, 0u, 1u)
+                    : reshade::api::resource_view_desc(job.format));
+    if (!device->create_resource_view(job.proxy, RU::shader_resource, source_desc, &source)) {
       ok = false;
     }
     if (ok) {
@@ -704,6 +768,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
         g_pool.alpha_sources.erase(source_it);
       }
       g_pool.stats.albedo_blit_ok += 1u;
+      if (job.mirror) g_pool.stats.albedo_mirror_reblits += 1u;
     }
     blits += 1u;
   }

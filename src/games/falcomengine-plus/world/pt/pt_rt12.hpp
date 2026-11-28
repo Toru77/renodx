@@ -336,6 +336,10 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     if (pt::g_pt_panel.regir_counts_generation != s.generation) pt::g_pt_panel.regir_counts_available = false;
     pt::g_pt_panel.bindless_supported = s.bindless_supported;
     pt::g_pt_panel.bindless_active = s.bindless_supported && pt::g_pt_albedo_mode > 0.5f;
+    pt::g_pt_panel.legacy_atlas_retired = pt::PtBindlessModeActive();
+    pt::g_pt_panel.legacy_atlas_bytes = (s.albedo_atlas.texture12 ? uint64_t{s.albedo_atlas.width} * s.albedo_atlas.width * 4u
+                                                                        * s.albedo_atlas.array_size
+                                                                  : 0u);
   }
   for (uint32_t i = 0u; i < kRt12Slots; ++i) {
     if (!r.regir_counts_pending[i] || r.regir_counts_fence[i] > completed) continue;

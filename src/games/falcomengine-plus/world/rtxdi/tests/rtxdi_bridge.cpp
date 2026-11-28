@@ -1383,6 +1383,47 @@ int main() {
         std::printf("PASS bindless root signature flags, %u + %u descriptor heap, %u samplers\n", kBindlessAlbedoHeapBase,
                     kBindlessAlbedoCapacity, kBindlessAlbedoSamplers);
       }
+      // A55 M3: the Bindless -> Legacy Atlas re-blit source. A 1024 x 512 mirror source capped at 512 keeps 10 mips from
+      // 512 x 256; the snapshot's single-mip SRV at the re-blit mip is valid, and the snapshot keeps the D3D11 mirror
+      // alive after its retirement (AlbedoSourceJob::mirror).
+      D3D11_TEXTURE2D_DESC game_desc = {};
+      game_desc.Width = 1024;
+      game_desc.Height = 512;
+      game_desc.MipLevels = 11;
+      game_desc.ArraySize = 1;
+      game_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      game_desc.SampleDesc.Count = 1;
+      game_desc.Usage = D3D11_USAGE_DEFAULT;
+      game_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      ComPtr<ID3D11Texture2D> game_texture;
+      if (!check(d11->CreateTexture2D(&game_desc, nullptr, &game_texture), "create mirror source")) return 1;
+      const auto game_handle = reinterpret_cast<uint64_t>(game_texture.Get());
+      falcom_world::BindlessAlbedoMirror snapshot;
+      if (!falcom_world::CreateBindlessAlbedoMirror(d11.Get(), ctx.Get(), game_texture.Get(), game_handle,
+                                                    DXGI_FORMAT_R8G8B8A8_UNORM, 512u)
+          || !falcom_world::HasBindlessAlbedoMirror(game_handle)
+          || !falcom_world::SnapshotBindlessAlbedoMirror(game_handle, &snapshot) || snapshot.width != 512u
+          || snapshot.height != 256u || snapshot.mips != 10u || snapshot.texture11 == nullptr) {
+        std::fprintf(stderr, "FAIL bindless mirror snapshot %ux%u mips %u\n", snapshot.width, snapshot.height, snapshot.mips);
+        return 1;
+      }
+      const uint32_t reblit_mip = falcom_world::SelectBindlessReblitMip(snapshot.width, snapshot.mips, 128u);
+      if (reblit_mip != 1u || !falcom_world::RetireBindlessAlbedoMirror(game_handle)
+          || falcom_world::HasBindlessAlbedoMirror(game_handle) || falcom_world::RetireBindlessAlbedoMirror(game_handle)) {
+        std::fprintf(stderr, "FAIL bindless re-blit mip %u or retirement\n", reblit_mip);
+        return 1;
+      }
+      D3D11_SHADER_RESOURCE_VIEW_DESC reblit_view = {};
+      reblit_view.Format = snapshot.format;
+      reblit_view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      reblit_view.Texture2D.MostDetailedMip = reblit_mip;
+      reblit_view.Texture2D.MipLevels = 1;
+      ComPtr<ID3D11ShaderResourceView> reblit_srv;
+      if (!check(d11->CreateShaderResourceView(snapshot.texture11.Get(), &reblit_view, &reblit_srv), "re-blit mirror SRV")) return 1;
+      D3D11_TEXTURE2D_DESC kept_desc = {};
+      snapshot.texture11->GetDesc(&kept_desc);
+      if (kept_desc.Width != 512u || kept_desc.MipLevels != 10u) return 1;
+      std::printf("PASS bindless re-blit source: mirror 512x256 x10 mips, re-blit mip %u, kept after retirement\n", reblit_mip);
     }
     const UINT64 message_count = info_queue->GetNumStoredMessagesAllowedByRetrievalFilter();
     for (UINT64 index = 0; index < message_count; ++index) {

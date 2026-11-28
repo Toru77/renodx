@@ -89,13 +89,42 @@ inline void RetireBindlessAlbedoMirrorLocked(BindlessAlbedoMirror* mirror,
   registry.stats.retired += 1u;
 }
 
-inline void RetireBindlessAlbedoMirror(uint64_t texture) {
+// True when `texture` had a mirror (A55 M3: its material mappings must then be dropped as a dead texture).
+inline bool RetireBindlessAlbedoMirror(uint64_t texture) {
   std::vector<Microsoft::WRL::ComPtr<ID3D11Texture2D>> released;
   std::unique_lock lock(g_bindless_albedo.mutex);
   const auto it = g_bindless_albedo.mirror_of_texture.find(texture);
-  if (it == g_bindless_albedo.mirror_of_texture.end()) return;
+  if (it == g_bindless_albedo.mirror_of_texture.end()) return false;
   RetireBindlessAlbedoMirrorLocked(&it->second, &released);
   g_bindless_albedo.mirror_of_texture.erase(it);
+  return true;
+}
+
+inline bool HasBindlessAlbedoMirror(uint64_t texture) {
+  std::shared_lock lock(g_bindless_albedo.mutex);
+  return g_bindless_albedo.mirror_of_texture.count(texture) != 0u;
+}
+
+// A55 M3: a copy of a texture's mirror for the legacy re-blit (Bindless -> Legacy Atlas). The texture reference keeps
+// the D3D11 mirror alive after a retirement until the blit's view is destroyed; the shared handle is not copied.
+inline bool SnapshotBindlessAlbedoMirror(uint64_t texture, BindlessAlbedoMirror* snapshot) {
+  std::shared_lock lock(g_bindless_albedo.mutex);
+  const auto it = g_bindless_albedo.mirror_of_texture.find(texture);
+  if (it == g_bindless_albedo.mirror_of_texture.end()) return false;
+  *snapshot = {.texture11 = it->second.texture11, .format = it->second.format, .width = it->second.width,
+               .height = it->second.height, .mips = it->second.mips, .bytes = it->second.bytes, .slot = it->second.slot};
+  return true;
+}
+
+// A55 M3: the mirror mip a legacy slice is blitted from: the smallest one at least 2 x slice_size wide (the legacy
+// proxy rule, CapturePoolAlphaSource), else the top mip.
+inline uint32_t SelectBindlessReblitMip(uint32_t width, uint32_t mips, uint32_t slice_size) {
+  uint32_t selected = 0u;
+  for (uint32_t level = 1u; level < mips; ++level) {
+    if ((std::max)(1u, width >> level) < 2u * slice_size) break;
+    selected = level;
+  }
+  return selected;
 }
 
 // Map change, pool reset, material atlas off or rebuilt.
@@ -121,9 +150,10 @@ inline void BindlessAlbedoSlotOf(uint64_t texture, uint32_t* bindless_slot, uint
 
 // Copies the game texture `source` (single-layer 2D, the game's view format `view_format`) into a new shared mirror on
 // the immediate context. Runs at the material-atlas capture, outside g_pool.mutex. A texture that has a mirror is skipped.
-inline void CreateBindlessAlbedoMirror(ID3D11Device* device11, ID3D11DeviceContext* ctx11, ID3D11Resource* source,
+// True when the texture has a mirror on return.
+inline bool CreateBindlessAlbedoMirror(ID3D11Device* device11, ID3D11DeviceContext* ctx11, ID3D11Resource* source,
                                        uint64_t texture, DXGI_FORMAT view_format, uint32_t mip_cap) {
-  if (device11 == nullptr || ctx11 == nullptr || source == nullptr) return;
+  if (device11 == nullptr || ctx11 == nullptr || source == nullptr) return false;
   BindlessAlbedoRegistry& registry = g_bindless_albedo;
   bool block_compressed = false;
   switch (view_format) {
@@ -150,11 +180,11 @@ inline void CreateBindlessAlbedoMirror(ID3D11Device* device11, ID3D11DeviceConte
     default: {
       std::unique_lock lock(registry.mutex);
       registry.stats.rejected_format += 1u;
-      return;
+      return false;
     }
   }
   Microsoft::WRL::ComPtr<ID3D11Texture2D> source2d;
-  if (FAILED(source->QueryInterface(IID_PPV_ARGS(&source2d)))) return;
+  if (FAILED(source->QueryInterface(IID_PPV_ARGS(&source2d)))) return false;
   D3D11_TEXTURE2D_DESC source_desc = {};
   source2d->GetDesc(&source_desc);
   uint32_t top = source_desc.MipLevels - 1u;
@@ -175,7 +205,7 @@ inline void CreateBindlessAlbedoMirror(ID3D11Device* device11, ID3D11DeviceConte
   uint32_t slot = kBindlessAlbedoCapacity;
   {
     std::unique_lock lock(registry.mutex);
-    if (registry.mirror_of_texture.count(texture) != 0u) return;
+    if (registry.mirror_of_texture.count(texture) != 0u) return true;
     for (uint32_t i = 0u; i < kBindlessAlbedoCapacity; ++i) {
       if (registry.slot_state[i] != BindlessSlotState::FREE) continue;
       slot = i;
@@ -184,7 +214,7 @@ inline void CreateBindlessAlbedoMirror(ID3D11Device* device11, ID3D11DeviceConte
     }
     if (slot == kBindlessAlbedoCapacity) {
       registry.stats.capacity_refused += 1u;
-      return;
+      return false;
     }
   }
   D3D11_TEXTURE2D_DESC desc = {};
@@ -223,13 +253,14 @@ inline void CreateBindlessAlbedoMirror(ID3D11Device* device11, ID3D11DeviceConte
     } else {
       registry.stats.create_failures += 1u;
     }
-    return;
+    return false;
   }
   if (source_desc.Usage == D3D11_USAGE_IMMUTABLE) registry.stats.immutable_sources += 1u;
   registry.stats.created += 1u;
   registry.stats.copies += mips;
   registry.stats.vram_bytes += mirror.bytes;
   registry.mirror_of_texture[texture] = std::move(mirror);
+  return true;
 }
 
 }  // namespace falcom_world

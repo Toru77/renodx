@@ -39,6 +39,8 @@ struct AlbedoAtlasPreset {
 inline constexpr std::array<AlbedoAtlasPreset, 3> kAlbedoAtlasPresets = {{{128u, 512u}, {256u, 256u}, {256u, 512u}}};
 inline constexpr uint32_t kAlbedoAtlasSlicesMax = 512u;  // the largest preset's slices (slice table size)
 inline constexpr uint32_t kAlbedoMaterials = 2048u;  // one entry per (slice, scroll, swizzle)
+// A55 M3: AlbedoMaterialGPU::slice of a material with no legacy atlas slice (Bindless mode, or not yet re-blitted).
+inline constexpr uint32_t kAlbedoNoSlice = 0xFFFFFFFFu;
 
 inline AlbedoAtlasPreset AlbedoAtlasPresetOf(float setting) {
   return kAlbedoAtlasPresets[static_cast<size_t>(std::clamp(setting, 0.f, 2.f) + 0.5f)];

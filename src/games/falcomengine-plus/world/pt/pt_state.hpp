@@ -64,7 +64,14 @@ inline float g_pt_material_enabled = 1.f, g_pt_material_rate = 4.f, g_pt_materia
 inline float g_pt_material_atlas = 1.f;  // capture t0 and UVs of static meshes into the albedo atlas
 inline float g_pt_albedo_atlas_preset = 2.f;  // A43b: kAlbedoAtlasPresets index (0 = 128 x 512, 1 = 256 x 256, 2 = 256 x 512; A52 default 2)
 inline float g_pt_bindless_mip_cap = 1.f;  // A55 M1: kBindlessMipCaps index (0 = 256, 1 = 512, 2 = 1024, 3 = full); read-only
-inline float g_pt_albedo_mode = 0.f;  // A55 M2: 0 = legacy atlas, 1 = bindless mirrors (needs bindless support)
+inline float g_pt_albedo_mode = 1.f;  // A55 M3: 0 = legacy atlas (retired), 1 = bindless mirrors (default; needs bindless support)
+// A55 M3: published by rt12 at device creation: 0 = unknown (no D3D12 device yet), 1 = unsupported, 2 = supported.
+inline std::atomic<uint32_t> g_pt_bindless_capability{0u};
+// The legacy atlas is retired (no proxy capture, slices, blits or D3D12 copy) while Bindless is selected and not known
+// to be unsupported. Before rt12 reports, Bindless is assumed: the mirrors re-blit the atlas if it turns out unsupported.
+inline bool PtBindlessModeActive() {
+  return g_pt_albedo_mode > 0.5f && g_pt_bindless_capability.load(std::memory_order_relaxed) != 1u;
+}
 inline float g_pt_bindless_lod_bias = 0.f;  // A55 M2: mip bias of bindless albedo samples, [-2, 2]
 inline float g_pt_learned_albedo = 1.f;  // A42c: learned albedo memory for characters and unsliced static surfaces
 inline float g_pt_atlas_calibration = 1.f;  // A48c: learned per-material calibration of static atlas hits
@@ -136,6 +143,8 @@ struct PtPanel {
   PtReason reason = PtReason::Off;
   bool bindless_supported = false;  // A55 M1: the PT root signature indexes the descriptor heaps (SM 6.6, tier 3)
   bool bindless_active = false;  // A55 M2: effective albedo mode is bindless
+  bool legacy_atlas_retired = false;  // A55 M3: the legacy atlas is not allocated, captured, blitted or copied
+  uint64_t legacy_atlas_bytes = 0u;   // A55 M3: D3D12 legacy atlas mirror bytes (the D3D11 atlas is the same size)
   PtSparsePolicy sparse_policy = {256u, PtSparseDenseReason::Disabled};
   bool sparse_requested = false, sparse_adaptive = false;
   bool sparse_reflections_requested = false, sparse_reflections_effective = false;

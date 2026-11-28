@@ -104,6 +104,7 @@ inline std::string SerializePtReport() {
   uint64_t uv_refresh_queued = 0u, uv_refresh_done = 0u, uv_refresh_mismatch = 0u, uv_refresh_skipped = 0u;
   uint64_t unready_freed = 0u, meshes_with_uvs = 0u, meshes_total = 0u;
   uint64_t sliced_freed = 0u, dead_textures = 0u, dead_freed = 0u;
+  uint64_t mirror_reblits = 0u;  // A55 M3
   uint64_t jobs = 0u, can_blit_false = 0u, acquired = 0u, blit_ok = 0u, blit_fail = 0u, purged_unused = 0u,
            post_blit_freed = 0u;
   uint64_t planar_trait_draws = 0u, planar_fail_cb_offset = 0u, planar_fail_read = 0u, planar_fail_density = 0u,
@@ -134,6 +135,7 @@ inline std::string SerializePtReport() {
     can_blit_false = stats.albedo_can_blit_false;
     acquired = stats.albedo_acquired;
     blit_ok = stats.albedo_blit_ok;
+    mirror_reblits = stats.albedo_mirror_reblits;
     blit_fail = stats.albedo_blit_fail;
     purged_unused = stats.albedo_purged_unused;
     post_blit_freed = stats.albedo_post_blit_freed;
@@ -172,7 +174,7 @@ inline std::string SerializePtReport() {
       << "; multi-layer keys " << multilayer_keys << "; multi-layer ready " << multilayer_ready
       << "; multi-layer materials " << multilayer_materials << "\n";
   {
-    // A55 M1: bindless albedo mirrors (built beside the legacy atlas, not sampled yet).
+    // A55 M1: bindless albedo mirrors. A55 M3: the default albedo source; the legacy atlas is retired while they are used.
     std::shared_lock bindless_lock(g_bindless_albedo.mutex);
     const BindlessAlbedoStats& bindless = g_bindless_albedo.stats;
     uint32_t slots_used = 0u;
@@ -198,6 +200,11 @@ inline std::string SerializePtReport() {
         << p.water_bindless_invalid << "; water mean lod "
         << (p.water_bindless_hits != 0u ? static_cast<double>(p.water_bindless_lod_sum) / (256.0 * p.water_bindless_hits) : 0.0)
         << "\n";
+    // A55 M3: dual reporting. The D3D11 legacy atlas is the same size as its D3D12 mirror (both 0 while retired).
+    out << "legacy atlas: " << (p.legacy_atlas_retired ? "retired" : "active") << "; bindless capability "
+        << g_pt_bindless_capability.load(std::memory_order_relaxed) << " (0 unknown, 1 unsupported, 2 supported)"
+        << "; legacy vram " << 2u * p.legacy_atlas_bytes << " B (D3D11 + D3D12); bindless vram " << bindless.vram_bytes
+        << " B; mirror re-blits " << mirror_reblits << "\n";
   }
   out << "refl ao: rays " << p.gpu_refl_ao_rays << "; occluded " << p.gpu_refl_ao_occluded << "; open "
       << p.gpu_refl_ao_open << "\n";

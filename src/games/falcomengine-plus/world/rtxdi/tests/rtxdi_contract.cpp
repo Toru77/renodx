@@ -2,6 +2,7 @@
 #include "../../pt/pt_regir_contract.hpp"
 #include "../../bvh/alpha_atlas.hpp"
 #include "../../bvh/bindless_albedo.hpp"
+#include "../../pt/pt_state.hpp"
 #include "../rtxdi_camera_qualification.hpp"
 #include "../rtxdi_config.hpp"
 #include "../rtxdi_debug_layout.h"
@@ -946,6 +947,43 @@ int main() {
       if (meta == 0u || (meta & 15u) != case_mwh[0] || ((meta >> 4) & 0x3FFFu) + 1u != case_mwh[1]
           || ((meta >> 18) & 0x3FFFu) + 1u != case_mwh[2]) return EXIT_FAILURE;
     }
+  }
+  {
+    // A55 M3: slice-less (Bindless) materials. The sentinel is outside every atlas layout, a material keyed by it and a
+    // mirror slot stays distinct from the same mirror with a legacy slice (dual keying across a mode switch), the legacy
+    // re-blit mip is the smallest mirror mip at least 2 x slice size wide, and the mirror queries are safe when empty.
+    static_assert(falcom_world::kAlbedoNoSlice == 0xFFFFFFFFu && falcom_world::kAlbedoNoSlice >= falcom_world::kAlbedoAtlasSlicesMax);
+    auto table = std::make_unique<falcom_world::AlbedoMaterialTable>();
+    const float scroll[2] = {0.f, 0.f};
+    const int32_t sliceless = table->FindOrInsert(falcom_world::kAlbedoNoSlice, scroll, 1u, 0.f, 481u, 0x00FFC03Au);
+    const int32_t sliced = table->FindOrInsert(7u, scroll, 1u, 0.f, 481u, 0x00FFC03Au);
+    const int32_t sliceless_again = table->FindOrInsert(falcom_world::kAlbedoNoSlice, scroll, 1u, 0.f, 481u, 0x00FFC03Au);
+    if (sliceless < 0 || sliced < 0 || sliceless == sliced || sliceless_again != sliceless || table->used != 2u
+        || table->entries[sliceless].gpu.slice != falcom_world::kAlbedoNoSlice || table->entries[sliceless].refs != 2u
+        || table->entries[sliced].gpu.slice != 7u || table->entries[sliced].gpu.bindless_slot != 481u) return EXIT_FAILURE;
+    using falcom_world::SelectBindlessReblitMip;
+    if (SelectBindlessReblitMip(512u, 10u, 256u) != 0u || SelectBindlessReblitMip(512u, 10u, 128u) != 1u
+        || SelectBindlessReblitMip(2048u, 12u, 256u) != 2u || SelectBindlessReblitMip(256u, 9u, 256u) != 0u
+        || SelectBindlessReblitMip(4096u, 1u, 128u) != 0u || SelectBindlessReblitMip(1024u, 11u, 128u) != 2u) return EXIT_FAILURE;
+    falcom_world::BindlessAlbedoMirror snapshot;
+    if (falcom_world::HasBindlessAlbedoMirror(0x1234u) || falcom_world::SnapshotBindlessAlbedoMirror(0x1234u, &snapshot)
+        || falcom_world::RetireBindlessAlbedoMirror(0x1234u) || snapshot.texture11 != nullptr) return EXIT_FAILURE;
+    // Tri-state capability: Bindless is the default and stays active while support is unknown or present; Legacy Atlas
+    // is used when selected or when rt12 reports no support.
+    namespace pt = falcom_world::pt;
+    const float saved_mode = pt::g_pt_albedo_mode;
+    const uint32_t saved_capability = pt::g_pt_bindless_capability.load();
+    bool tri_state_ok = saved_mode == 1.f && saved_capability == 0u && pt::PtBindlessModeActive();
+    pt::g_pt_bindless_capability.store(2u);
+    tri_state_ok = tri_state_ok && pt::PtBindlessModeActive();
+    pt::g_pt_bindless_capability.store(1u);
+    tri_state_ok = tri_state_ok && !pt::PtBindlessModeActive();
+    pt::g_pt_bindless_capability.store(2u);
+    pt::g_pt_albedo_mode = 0.f;
+    tri_state_ok = tri_state_ok && !pt::PtBindlessModeActive();
+    pt::g_pt_albedo_mode = saved_mode;
+    pt::g_pt_bindless_capability.store(saved_capability);
+    if (!tri_state_ok) return EXIT_FAILURE;
   }
   if (validate_alpha_uv(1u, false, 1.f, 1u, 0u, 0u, 0u, &alpha_uv_base) != AlphaUvRangeStatus::Valid
       || alpha_uv_base != 0u

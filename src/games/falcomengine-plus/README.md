@@ -34,7 +34,7 @@ The addon observes game draws and lighting inputs, classifies geometry from shad
 
 #### Bindless albedo mirrors
 
-Bindless albedo mirrors keep fence-safe, shareable D3D11 copies of material-atlas source mip chains so the D3D12 path tracer can index them through its bindless SRV heap; this milestone builds and reports them without changing sampled pixels. The mirrors use a whitelisted BCn/unorm format set and a read-only top-mip cap, and retired slots are null-scrubbed and quarantined until their fence completes.
+Bindless albedo mirrors keep fence-safe, shareable D3D11 copies of material-atlas source mip chains so the D3D12 path tracer can index them through its bindless SRV heap; they are the default albedo source, with the legacy atlas kept compiled and toggleable for A/B. The mirrors use a whitelisted BCn/unorm format set and a read-only top-mip cap, and retired slots are null-scrubbed and quarantined until their fence completes.
 
 **Code:** [`world/bvh/bindless_albedo.hpp`](world/bvh/bindless_albedo.hpp), [`world/bvh/bvh_pool.hpp`](world/bvh/bvh_pool.hpp), [`world/rt12/rt12_backend.hpp`](world/rt12/rt12_backend.hpp), [`world/pt/pt_rt12.hpp`](world/pt/pt_rt12.hpp), [`world/world_settings.hpp`](world/world_settings.hpp).
 

@@ -1235,6 +1235,7 @@ struct PoolStats {
   uint64_t albedo_can_blit_false = 0u;  // SyncLiveAlbedo presents where EnsureAlbedoGpu returned false
   uint64_t albedo_acquired = 0u;        // albedo atlas slices acquired in SyncLiveAlbedo
   uint64_t albedo_blit_ok = 0u;         // albedo atlas blits that succeeded
+  uint64_t albedo_mirror_reblits = 0u;  // A55 M3: legacy slices blitted from a bindless mirror mip (Bindless -> Legacy Atlas)
   uint64_t albedo_blit_fail = 0u;       // albedo atlas blits that failed
   uint64_t albedo_purged_unused = 0u;   // albedo atlas slices purged because no material used them
   uint64_t albedo_post_blit_freed = 0u;  // albedo-only copies freed immediately after a successful blit
@@ -4414,6 +4415,29 @@ inline uint64_t CapturePoolAlphaSource(reshade::api::device* device, reshade::ap
     }
     return 0u;
   }
+  const uint32_t mip_cap = kBindlessMipCaps[static_cast<size_t>(std::clamp(pt::g_pt_bindless_mip_cap, 0.f, 3.f) + 0.5f)];
+  if (albedo && pt::PtBindlessModeActive()) {
+    // A55 M3: the legacy atlas is retired. An albedo-only draw makes no proxy copy: its texture gets a bindless mirror
+    // and the key maps straight to it (SyncLiveAlbedo, slice kAlbedoNoSlice).
+    const bool mirrored = HasBindlessAlbedoMirror(texture.handle)
+                          || CreateBindlessAlbedoMirror(reinterpret_cast<ID3D11Device*>(device->get_native()),          // NOLINT(performance-no-int-to-ptr)
+                                                        reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()),  // NOLINT(performance-no-int-to-ptr)
+                                                        reinterpret_cast<ID3D11Resource*>(texture.handle),               // NOLINT(performance-no-int-to-ptr)
+                                                        texture.handle, static_cast<DXGI_FORMAT>(format), mip_cap);
+    std::lock_guard<std::mutex> lock(g_pool.mutex);
+    if (!mirrored) {
+      stamp_retry(mesh_key);
+      g_pool.stats.albedo_source_refused += 1u;
+      return 0u;
+    }
+    g_pool.stats.albedo_copies_avoided += 1u;
+    if (keyless) {
+      if (albedo_texture != nullptr) *albedo_texture = texture.handle;
+    } else {
+      g_pool.albedo_key_texture[mesh_key] = texture.handle;
+    }
+    return 0u;
+  }
   uint32_t proxy_width = desc.texture.width;
   uint32_t proxy_height = desc.texture.height;
   uint32_t source_mip = 0u;
@@ -4531,9 +4555,10 @@ inline uint64_t CapturePoolAlphaSource(reshade::api::device* device, reshade::ap
   reshade::api::resource proxy = {0u};
   const bool made = device->create_resource(proxy_desc, nullptr, reshade::api::resource_usage::copy_dest, &proxy);
   if (made) cmd_list->copy_texture_region(texture, source_mip, nullptr, proxy, 0u, nullptr);
-  if (made && albedo) {
-    // A55 M1: the bindless mirror of the same texture, made beside the legacy atlas copy (not sampled yet).
-    const uint32_t mip_cap = kBindlessMipCaps[static_cast<size_t>(std::clamp(pt::g_pt_bindless_mip_cap, 0.f, 3.f) + 0.5f)];
+  if (made && (albedo || pt::g_pt_material_atlas > 0.5f)) {
+    // A55 M1: the bindless mirror of the same texture, made beside the legacy atlas copy. A55 M3: alpha-tested sources
+    // are mirrored too (their alpha atlas cutout capture is unchanged); bindless samples their authored BCn mips
+    // unweighted by alpha, which the BVH cutout already removes (an alpha-weighted mip is an M5 option).
     CreateBindlessAlbedoMirror(reinterpret_cast<ID3D11Device*>(device->get_native()),             // NOLINT(performance-no-int-to-ptr)
                                reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()),     // NOLINT(performance-no-int-to-ptr)
                                reinterpret_cast<ID3D11Resource*>(texture.handle), texture.handle,  // NOLINT(performance-no-int-to-ptr)
@@ -5376,14 +5401,16 @@ inline bool OnCopyResourcePool(reshade::api::command_list*, reshade::api::resour
 inline void OnDestroyResourcePool(reshade::api::device* device, reshade::api::resource resource) {
   (void)device;
   const PoolStageScope stage("buffer release");
-  RetireBindlessAlbedoMirror(resource.handle);  // A55: a reused handle must not find the old mirror (outside g_pool.mutex)
+  // A55: a reused handle must not find the old mirror (outside g_pool.mutex). A55 M3: a mirrored texture is a dead
+  // texture for SyncLiveAlbedo too, so its slice-less mappings are dropped.
+  const bool mirror_retired = RetireBindlessAlbedoMirror(resource.handle);
   std::vector<uint64_t> gc_keys;
   {
     std::lock_guard<std::mutex> lock(g_pool.mutex);
     if (!g_pool.indirect_refs.empty() && g_pool.indirect_refs.count(resource.handle) != 0u) {
       g_pool.indirect_dead.insert(resource.handle);
     }
-    if (g_pool.albedo_sliced_textures.count(resource.handle) != 0u) {
+    if (mirror_retired || g_pool.albedo_sliced_textures.count(resource.handle) != 0u) {
       g_pool.albedo_dead_textures.insert(resource.handle);
       g_pool.stats.albedo_dead_textures += 1u;
     }
@@ -8313,6 +8340,7 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
       << ", \"albedo_can_blit_false\": " << stats.albedo_can_blit_false
       << ", \"albedo_acquired\": " << stats.albedo_acquired
       << ", \"albedo_blit_ok\": " << stats.albedo_blit_ok
+      << ", \"albedo_mirror_reblits\": " << stats.albedo_mirror_reblits
       << ", \"albedo_blit_fail\": " << stats.albedo_blit_fail
       << ", \"albedo_purged_unused\": " << stats.albedo_purged_unused
       << ", \"albedo_post_blit_freed\": " << stats.albedo_post_blit_freed

@@ -1260,6 +1260,8 @@ inline bool CreateRt12(reshade::api::device* device) {
   s.bindless_supported = s.shader_model_6_6
                          && SUCCEEDED(s.device12->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)))
                          && options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3;
+  // A55 M3: the D3D11 capture retires the legacy atlas only while Bindless is not known to be unsupported.
+  pt::g_pt_bindless_capability.store(s.bindless_supported ? 2u : 1u, std::memory_order_relaxed);
 
   // 7. Direct queue.
   D3D12_COMMAND_QUEUE_DESC queue_desc = {};
@@ -1457,13 +1459,7 @@ inline bool CreateRt12(reshade::api::device* device) {
     renodx::utils::log::w("[world-rt12] albedo materials not created hr=", renodx::utils::log::AsHex(static_cast<uint32_t>(hr)));
     s.albedo_materials.Reset();
   }
-  const AlbedoAtlasPreset albedo_preset = AlbedoAtlasPresetOf(pt::g_pt_albedo_atlas_preset);
-  hr = CreateRt12Shared(s, device, DXGI_FORMAT_R8G8B8A8_UNORM, albedo_preset.slice_size, albedo_preset.slice_size,
-                        albedo_preset.slices, false, &s.albedo_atlas);
-  if (FAILED(hr)) {
-    renodx::utils::log::w("[world-rt12] albedo mirror not created hr=", renodx::utils::log::AsHex(static_cast<uint32_t>(hr)));
-    s.albedo_atlas = Rt12Shared{};
-  }
+  // A55 M3: the legacy albedo atlas mirror is made lazily at step 10b, only while the D3D11 legacy atlas exists.
 
   // 17. Success: the mirror starts, and the live store re-streams every mesh through its hooks.
   {
@@ -2249,9 +2245,8 @@ inline void OnPresent(reshade::api::device* device) {
   }
 
   // 10b. Albedo atlas mirror (D3D11), on the same shared-texture fence and frame latency as the alpha atlas.
-  if (data != nullptr && data->albedo.atlas.handle != 0u && data->albedo.atlas.handle != s.albedo_source.handle
-      && (s.albedo_atlas.width != data->albedo.slice_size || s.albedo_atlas.array_size != data->albedo.slice_count)) {
-    // A43b: the D3D11 atlas has a new preset. Submitted D3D12 work keeps the old mirror alive until its fence.
+  // Submitted D3D12 work keeps a retired mirror alive until its fence; the PT then binds a null t58 SRV.
+  const auto retire_albedo_atlas = [&s]() {
     RetireObject(s, s.last_signal, s.albedo_atlas.texture12);
     RetireObject(s, s.last_signal, s.albedo_atlas.texture11);
     if (s.albedo_atlas.srv11.handle != 0u) {
@@ -2260,6 +2255,17 @@ inline void OnPresent(reshade::api::device* device) {
     s.albedo_atlas = Rt12Shared{};
     s.path_trace.water_frame = UINT32_MAX;  // the water pass must not reuse descriptors of the retired mirror
     s.path_trace.water_frame_inputs = {};
+  };
+  if (s.albedo_atlas.texture11 && (data == nullptr || data->albedo.atlas.handle == 0u)) {
+    // A55 M3: the D3D11 legacy atlas is gone (Bindless mode or the material atlas off): its mirror's VRAM is reclaimed.
+    retire_albedo_atlas();
+    s.albedo_source = {0u};
+    renodx::utils::log::i("[world-rt12] albedo mirror retired (legacy atlas retired)");
+  }
+  if (data != nullptr && data->albedo.atlas.handle != 0u && data->albedo.atlas.handle != s.albedo_source.handle
+      && (s.albedo_atlas.width != data->albedo.slice_size || s.albedo_atlas.array_size != data->albedo.slice_count)) {
+    // A43b: the D3D11 atlas has a new preset, or (A55 M3) it was created: its mirror is made on first use.
+    retire_albedo_atlas();
     const HRESULT rebuilt = CreateRt12Shared(s, s.device, DXGI_FORMAT_R8G8B8A8_UNORM, data->albedo.slice_size,
                                              data->albedo.slice_size, data->albedo.slice_count, false, &s.albedo_atlas);
     if (FAILED(rebuilt)) {
