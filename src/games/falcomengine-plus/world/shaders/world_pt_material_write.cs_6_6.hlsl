@@ -13,13 +13,14 @@ void main(uint3 id : SV_DispatchThreadID) {
       g_pt_learned_albedo[id.x] = uint2(0u, 0u);
     }
     // A50 M1: the calibration clears with the cache (the dispatch covers g_mat_capacity >= the albedo material count).
-    // A53: both 16-byte halves of the 32-byte entry.
+    // A61 P2a: all three uint4 of the 48-byte entry; a stale extra would apply learned scalars to a fresh material.
     uint calib_count;
     uint calib_stride;
     g_pt_atlas_calib.GetDimensions(calib_count, calib_stride);
     if (id.x < calib_count) {
       g_pt_atlas_calib[id.x].ratio = uint4(0u, 0u, 0u, 0u);
       g_pt_atlas_calib[id.x].mean = uint4(0u, 0u, 0u, 0u);
+      g_pt_atlas_calib[id.x].extra = uint4(0u, 0u, 0u, 0u);
     }
     return;
   }

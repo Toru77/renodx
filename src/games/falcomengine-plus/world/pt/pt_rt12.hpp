@@ -475,6 +475,10 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_bindless_lod_sum = values[83];
           pt::g_pt_panel.gpu_unsliced_unmapped_key = values[84];
           pt::g_pt_panel.gpu_layered_modulated = values[85];
+          pt::g_pt_panel.gpu_calib_skip_low_samples = values[86];
+          pt::g_pt_panel.gpu_calib_skip_disagree = values[87];
+          pt::g_pt_panel.gpu_calib_skip_layered = values[88];
+          pt::g_pt_panel.gpu_calib_scalar_only = values[89];
           pt::g_pt_panel.sparse_sample_active = r.counter_sparse[i];
           pt::g_pt_panel.sparse_selected = values[7];
           pt::g_pt_panel.sparse_valid = values[8];
@@ -1047,8 +1051,10 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   set_srv(56u, albedo_on ? s.albedo_materials.Get() : nullptr, Rt12BufferSrv(32u, kAlbedoMaterials));
   // A48c: the calibration is keyed by albedo material, so a new atlas texture (rebuilt, slices reassigned) starts it from a
   // newly committed (zeroed) buffer. It is only read and written inside the material path, so it needs the material cache.
-  // A53: one PtAtlasCalib entry (world_pt_common.hlsli) per albedo material.
-  constexpr uint32_t kPtAtlasCalibStride = 32u;
+  // A53: one PtAtlasCalib entry (world_pt_common.hlsli) per albedo material. A61 P2a: three uint4 (ratio, mean, extra).
+  constexpr uint32_t kPtAtlasCalibStride = 48u;
+  static_assert(kPtAtlasCalibStride == 3u * 4u * sizeof(uint32_t), "PtAtlasCalib in world_pt_common.hlsli is three uint4");
+  static_assert(kPtAtlasCalibStride <= kRt12PtCounters * sizeof(uint32_t), "a calibration entry is cleared from counter_zero");
   const bool calib_wanted = mat_on && albedo_on && pt::g_pt_atlas_calibration > 0.5f;
   if (calib_wanted && (r.atlas_calib_source != albedo_texture || r.atlas_calib_bindless != bindless_active)) {
     RetireObject(s, s.last_signal, r.atlas_calib);
@@ -1988,6 +1994,10 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
         pt::g_pt_panel.water_unsliced_no_uv = values[47];
         pt::g_pt_panel.water_unsliced_unmapped_key = values[84];
         pt::g_pt_panel.water_layered_modulated = values[85];
+        pt::g_pt_panel.water_calib_skip_low_samples = values[86];
+        pt::g_pt_panel.water_calib_skip_disagree = values[87];
+        pt::g_pt_panel.water_calib_skip_layered = values[88];
+        pt::g_pt_panel.water_calib_scalar_only = values[89];
         r.water_counter_published_frame = r.water_counter_frame[i];
       }
       r.water_counter_pending[i] = false;

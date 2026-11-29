@@ -200,6 +200,10 @@ struct PtPanel {
   uint32_t gpu_unsliced_unmapped_key = 0u, gpu_layered_modulated = 0u;  // A55 M4: counters 84-85
   uint32_t water_unsliced_lookups = 0u, water_unsliced_shadow_only = 0u, water_unsliced_alpha = 0u, water_unsliced_no_uv = 0u;
   uint32_t water_unsliced_unmapped_key = 0u, water_layered_modulated = 0u;
+  uint32_t gpu_calib_skip_low_samples = 0u, gpu_calib_skip_disagree = 0u, gpu_calib_skip_layered = 0u;  // A61 P2a: counters 86-89
+  uint32_t gpu_calib_scalar_only = 0u;
+  uint32_t water_calib_skip_low_samples = 0u, water_calib_skip_disagree = 0u, water_calib_skip_layered = 0u;
+  uint32_t water_calib_scalar_only = 0u;
   uint32_t regir_eligible = 0u, regir_lookups = 0u, regir_matches = 0u, regir_misses = 0u;
   uint32_t regir_invalid_headers = 0u, regir_invalid_slots = 0u, regir_selections = 0u;
   uint32_t gpu_initial_valid = 0u, gpu_path_len2 = 0u, gpu_path_len3plus = 0u, gpu_nee_connected = 0u;
@@ -322,6 +326,8 @@ inline void DrawPtPanel() {
               p.gpu_cache_coarse_hits, p.gpu_cache_far_hits, p.gpu_emissive_hits);
   ImGui::Text("atlas calib dark skips %u; mean tint applied %u; layered cache misses %u", p.gpu_calib_dark_skips,
               p.gpu_mean_tint_applied, p.gpu_layered_cache_misses);
+  ImGui::Text("atlas calib skips: low samples %u; disagree %u; layered %u; scalar only %u", p.gpu_calib_skip_low_samples,
+              p.gpu_calib_skip_disagree, p.gpu_calib_skip_layered, p.gpu_calib_scalar_only);
   ImGui::Text("albedo mode: %s; bindless hits %u; legacy hits %u; invalid slot %u; mean lod %.2f",
               p.bindless_active ? "bindless" : "legacy atlas", p.gpu_bindless_hits, p.gpu_legacy_hits,
               p.gpu_bindless_invalid,
