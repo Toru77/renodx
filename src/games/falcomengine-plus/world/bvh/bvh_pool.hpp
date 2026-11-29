@@ -1734,7 +1734,7 @@ struct PoolState {
   bool alpha_indirect_off_applied = false;  // the indirect-source switch-off detach ran (re-armed by switching on)
   std::unordered_set<uint64_t> alpha_uv_requeued;  // keys whose mesh was requeued for its UVs
   std::set<std::pair<uint64_t, uint64_t>> pixel_unknown_logged;  // (vs, ps) pipelines logged as PixelUnknown once
-  uint64_t alpha_held_bytes_max = uint64_t{64} << 20;  // vertex bytes held by requests in the Uvs phase (ON): refused above
+  uint64_t alpha_held_bytes_max = uint64_t{256} << 20;  // vertex bytes held by requests in the Uvs phase (ON): refused above
   std::unordered_map<uint64_t, PoolAlphaSource> alpha_sources;  // by source id; no proxy while its copy is made
   std::unordered_map<uint64_t, uint64_t> alpha_source_by_texture;  // live source texture handle -> source id
   uint64_t alpha_next_source = 1u;  // source id, never reused
