@@ -1824,6 +1824,30 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .is_visible = visible,
   });
   settings->push_back(new Setting{
+      .key = "PtGiProbeFloorEnabled",
+      .binding = &pt::g_pt_gi_probe_floor_enabled,
+      .value_type = SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "GI Probe Floor Enabled",
+      .section = "Path Tracing",
+      .labels = {"Off", "On"},
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
+      .key = "PtGiProbeFloor",
+      .binding = &pt::g_pt_gi_probe_floor,
+      .value_type = SettingValueType::FLOAT,
+      .default_value = 0.25f,
+      .label = "GI Probe Floor",
+      .section = "Path Tracing",
+      .tooltip = "Minimum fraction of the game ambient probe kept where path-traced GI is darker (environment only). 0 = pure path-traced GI.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = [] { return pt::g_pt_gi_probe_floor_enabled > 0.5f; },
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
       .key = "PtCharIntensity",
       .binding = &pt::g_pt_char_intensity,
       .value_type = SettingValueType::FLOAT,
