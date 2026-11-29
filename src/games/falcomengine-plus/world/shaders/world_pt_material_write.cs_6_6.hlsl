@@ -27,11 +27,10 @@ void main(uint3 id : SV_DispatchThreadID) {
   if (g_mat_mode == 2u) {
     // Value word 3 bits 27-30 hold the entry's age in eviction steps; the write pass stores age 0.
     // SharcCommon.h:134 sets HASH_GRID_LIMIT_EMPTY_SLOTS = 2: an eviction hole can shadow a later entry; the re-insert fills the hole and the stale copy ages out.
-    // A52: coarse and far cells age on every fourth eviction step (pt_rt12 runs one every 32 frames, about 1920 frames
-    // off-screen); the clear above still drops them with the cache.
+    // A52 / A63 M4: every cell ages on every fourth eviction step (pt_rt12 runs one every 32 frames, about 1920 frames
+    // off-screen), so a head-down hold keeps its fine cells; the clear above still drops them with the cache.
     if (id.x < g_mat_capacity && g_pt_material_keys[id.x] != 0) {
-      const uint level = uint(g_pt_material_keys[id.x] >> HASH_GRID_LEVEL_BIT_OFFSET) & HASH_GRID_LEVEL_BIT_MASK;
-      if (level != kPtMaterialFine && ((g_frame >> 5) & 3u) != 0u) return;
+      if (((g_frame >> 5) & 3u) != 0u) return;
       const uint base = id.x * 4u;
       const uint w = g_pt_material_values[base + 3u];
       if ((w & 0x80000000u) != 0u) return;

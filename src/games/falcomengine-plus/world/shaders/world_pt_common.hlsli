@@ -458,12 +458,38 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
   const AlbedoMaterialGPU material = g_albedo_materials[material1 - 1u];
   if (mesh != DYNAMIC_MESH_MARKER) {
     layered = material.planar != 0.0 || (material.swizzle & 32u) != 0u;
-    if (material.planar != 0.0 && abs(nh.y) < 0.5) {
+    float3 planar_n = nh;
+    if (material.planar != 0.0) {
+      // M4: planar materials take the mesh's interpolated smooth normal (same math as the bridge) for the steep reject and UV sign.
+      const WorldMeshGPU mesh_gpu = g_trace_meshes[mesh];
+      if (mesh_gpu.bbox_max.w != 0.0 && prim * 3u + 2u < (uint)mesh_gpu.header.w) {
+        const uint index_offset = (uint)mesh_gpu.header.z;
+        const uint vertex_offset = (uint)mesh_gpu.header.x;
+        const float3 weights = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
+        float3 local = 0.0;
+        for (uint corner = 0u; corner < 3u; ++corner) {
+          const uint packed = asuint(g_trace_vertices[vertex_offset + g_trace_indices[index_offset + prim * 3u + corner]].w);
+          const float2 e = max(float2(int2(asint(packed << 16), asint(packed)) >> 16) / 32767.0, -1.0);
+          float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+          const float fold = saturate(-n.z);
+          n.x += n.x >= 0.0 ? -fold : fold;
+          n.y += n.y >= 0.0 ? -fold : fold;
+          local += weights[corner] * normalize(n);
+        }
+        const float4 inverse_world[4] = g_trace_instances[instance].inverse_world;
+        const float3 smooth = inverse_world[0].xyz * local.x + inverse_world[1].xyz * local.y + inverse_world[2].xyz * local.z;
+        const float smooth_length = length(smooth);
+        const float3 unit = smooth / max(smooth_length, 1e-4);
+        const float facing = dot(unit, nh);
+        if (smooth_length > 1e-4 && abs(facing) > 0.1) planar_n = facing >= 0.0 ? unit : -unit;
+      }
+    }
+    if (material.planar != 0.0 && abs(planar_n.y) < 0.5) {
       unsliced = PT_REFL_WORLD_SOURCE_LAYERED_STEEP;
       return false;
     }
     if (material.planar != 0.0) {
-      const float facing = nh.y >= 0.0 ? 1.0 : -1.0;  // the PS's sign of N.y, never 0
+      const float facing = planar_n.y >= 0.0 ? 1.0 : -1.0;  // the PS's sign of N.y, never 0
       uv = material.planar * 0.01 * float2(position.x * facing, position.z);   // the sampler's v is 1 - v (below)
       uv_per_meter = abs(material.planar) * 0.01;
     } else {
@@ -879,6 +905,15 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
           const float3 tint = cached.albedo / max(ref_atlas, 0.04);
           if (abs(log2(max(dot(tint, luma), 1e-4))) <= 1.0) {
             m.albedo = saturate(m.albedo * clamp(tint, 0.5, 2.0));
+            PtCount(75u);
+          }
+        } else if (cache_hit && mean_known && !atlas_layered && !ratio_applies && mean_seen >= 16u
+                   && cached.cache_level != kPtMaterialFine && dot(cached.normal, nh) > 0.92) {
+          // A63 M4: a disagreeing (vertex-coloured) material keeps a coarser cell's tint, clamped to [0.65, 1.5], so a fine
+          // cell's eviction does not pop it to the raw texel.
+          const float3 tint = cached.albedo / max(ref_atlas, 0.04);
+          if (abs(log2(max(dot(tint, luma), 1e-4))) <= 1.0) {
+            m.albedo = saturate(m.albedo * clamp(tint, 0.65, 1.5));
             PtCount(75u);
           }
         }
