@@ -641,9 +641,10 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
           bool atlas_layered = false;
           uint atlas_unsliced;
           // Nested ifs: HLSL 2018 does not short-circuit &&, and PtAtlasAlbedo must not run for unsliced instances.
-          if (g_atlas_calibration != 0u && calib_count != 0u && !hit_character && instance < instance_count
+          // A61 P2b: a character hit learns only the albedo ratio; PtAtlasAlbedo rejects one without a bindless material.
+          if (g_atlas_calibration != 0u && calib_count != 0u && (hit_character || instance < instance_count)
               && isfinite(m.lamp_scale)) {
-            if (g_trace_instances[instance].header.w != 0.0) {
+            if (hit_character || g_trace_instances[instance].header.w != 0.0) {
               // A50 M1 / A51: planar and multi-layer materials never learn a ratio or fields: the atlas holds only their base
               // layer. M4: they learn only the mean atlas albedo, the reference of the layered detail modulation.
               if (!PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, camera_distance, atlas_texel, material, atlas_layered,
@@ -703,8 +704,9 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
                       ratio_count = min(count + 1u, 255u);
                     }
                   }
-                  // A61 P2a: the scalar fields learn from every sample, so a layered or disagreeing material keeps them.
-                  const float scalar_weight = 1.0 / float(min(scalar_count + 1u, 16u));
+                  // A61 P2a: the scalar fields learn from every sample, so a layered or disagreeing material keeps them. P2b: a
+                  // character sample keeps them as stored: a character's roughness and F0 are the character constants.
+                  const float scalar_weight = hit_character ? 0.0 : 1.0 / float(min(scalar_count + 1u, 16u));
                   const float3 f0 = lerp(float3(old_ratio.z & 255u, (old_ratio.z >> 8) & 255u, (old_ratio.z >> 16) & 255u) / 255.0,
                                          saturate(m.f0), scalar_weight);
                   const float3 fields = lerp(float3(f16tof32(old_ratio.y >> 16), float(old_ratio.z >> 24) / 255.0, float(old_mean.z & 255u) / 255.0),
@@ -716,7 +718,7 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
                   const uint3 f08 = uint3(f0 * 255.0 + 0.5);
                   const uint4 shadow_fog8 = uint4(shadow_fog * 255.0 + 0.5);
                   // The emissive count stops with the scalar count at 255, so their fraction stays meaningful.
-                  const uint emissive_count = ((old_extra.z >> 8) & 255u) + ((sample_emissive && scalar_count < 255u) ? 1u : 0u);
+                  const uint emissive_count = ((old_extra.z >> 8) & 255u) + ((sample_emissive && !hit_character && scalar_count < 255u) ? 1u : 0u);
                   g_pt_atlas_calib[material].ratio.xyz = uint3(f32tof16(ratio.r) | (f32tof16(ratio.g) << 16),
                                                                f32tof16(ratio.b) | (f32tof16(fields.x) << 16),
                                                                f08.r | (f08.g << 8) | (f08.b << 16) | (uint(fields.y * 255.0 + 0.5) << 24));
@@ -726,8 +728,9 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
                   g_pt_atlas_calib[material].extra = uint4(
                       shadow_fog8.r | (shadow_fog8.g << 8) | (shadow_fog8.b << 16) | (shadow_fog8.a << 24),
                       f32tof16(emissive_glow.x) | (f32tof16(emissive_glow.y) << 16),
-                      min(scalar_count + 1u, 255u) | (emissive_count << 8) | (old_extra.z & 0x10000u) | (sample_emissive ? 0x10000u : 0u), 0u);
-                  const uint low = ratio_count | (m.reflective ? 256u : 0u);
+                      (hit_character ? scalar_count : min(scalar_count + 1u, 255u)) | (emissive_count << 8) | (old_extra.z & 0x10000u)
+                          | (sample_emissive && !hit_character ? 0x10000u : 0u), 0u);
+                  const uint low = ratio_count | (hit_character ? (previous & 256u) : (m.reflective ? 256u : 0u));
                   DeviceMemoryBarrier();
                   // Stores the sample count and releases bit 31: no other thread writes this word while the lock is held.
                   uint ignored;
@@ -748,54 +751,67 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
   bool atlas_layered;
   uint world_reason;  // A53: why the atlas did not serve the hit (debug views); PT_REFL_WORLD_SOURCE_FALLBACK = no specific reason
   const float lod_distance = isfinite(hit_t) && hit_t > 0.0 ? hit_t : length(position - g_sharc_camera);
+  const bool atlas_hit = PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, lod_distance, atlas_albedo, atlas_material,
+                                       atlas_layered, world_reason);
+  // A53 / M4: a material's mean atlas albedo, learned from at least 4 on-screen samples, is the reference of the cache tint and
+  // of the layered detail modulation below.
+  uint calib_count;
+  uint calib_stride;
+  g_pt_atlas_calib.GetDimensions(calib_count, calib_stride);
+  bool mean_known = false;
+  float3 ref_atlas = 0.0;
+  uint mean_seen = 0u;
+  PtAtlasCalib calib = (PtAtlasCalib)0;
+  bool ratio_applies = false;
+  if (atlas_hit && g_atlas_calibration != 0u && atlas_material < calib_count) {
+    calib = g_pt_atlas_calib[atlas_material];
+    const uint ratio_count = calib.ratio.w & 255u;
+    const float rate = f16tof32(calib.mean.y >> 16);
+    if (ratio_count >= 4u) {
+      mean_known = true;
+      ref_atlas = float3(f16tof32(calib.mean.x), f16tof32(calib.mean.x >> 16), f16tof32(calib.mean.y));
+      mean_seen = (calib.mean.z >> 8) & 255u;
+    }
+    // A61 P2a: why a calibrated material's albedo ratio is not applied (86 few samples, 87 disagreement, 88 layered). P2b: two
+    // agreeing samples (rate 0) are enough for the ratio alone; the mean keeps its 4-sample warmup.
+    if (atlas_layered) {
+      PtCount(88u);
+    } else if (ratio_count < 2u || (ratio_count < 4u && rate != 0.0)) {
+      PtCount(86u);
+    } else if (rate >= 0.25) {
+      PtCount(87u);
+    } else {
+      ratio_applies = true;
+    }
+  }
+  const float3 calib_ratio = float3(f16tof32(calib.ratio.x), f16tof32(calib.ratio.x >> 16), f16tof32(calib.ratio.y));
   if (mesh == DYNAMIC_MESH_MARKER) {
     // A44b.1: a character hit takes atlas, learned, then the material cache, then grey. Roughness and F0 are the
-    // character constants on every path, as PtGBufferMaterialFrom writes them.
+    // character constants on every path, as PtGBufferMaterialFrom writes them. A61 P2b: the atlas albedo takes the
+    // learned ratio under the same gates as a static hit.
     PtCount(42u);
     m.character = true; m.roughness = g_mat_char_roughness; m.f0 = g_mat_char_f0;
-    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, lod_distance, atlas_albedo, atlas_material, atlas_layered, world_reason)) {
+    if (atlas_hit) {
       PtCount(41u);
       PtCount(51u);
       m.albedo = atlas_albedo;
       m.debug_source = 5u;
-      PtSetWorldSource(m, PT_REFL_WORLD_SOURCE_ATLAS_RAW);
+      uint world_source = PT_REFL_WORLD_SOURCE_ATLAS_RAW;
+      if (ratio_applies) {
+        m.albedo = saturate(atlas_albedo * calib_ratio);
+        world_source = PT_REFL_WORLD_SOURCE_ATLAS_CALIBRATED;
+        PtCount(66u);
+      }
+      PtSetWorldSource(m, world_source);
       return m;
     }
   } else {
-    if (PtAtlasAlbedo(position, nh, instance, mesh, prim, vertex, bary, lod_distance, atlas_albedo, atlas_material, atlas_layered, world_reason)) {
+    if (atlas_hit) {
       PtCount(41u);
       PtMaterial cached;
       const bool cache_hit = PtCacheMaterial(position, nh, cached);
       if (cache_hit) { m = cached; PtCount(44u); }  // roughness, F0 and flags stay from the cache when it has an entry
       uint world_source = PT_REFL_WORLD_SOURCE_LAYERED_CACHE;
-      // A53 / M4: a material's mean atlas albedo, learned from at least 4 on-screen samples, is the reference of the cache
-      // tint and of the layered detail modulation below.
-      uint calib_count;
-      uint calib_stride;
-      g_pt_atlas_calib.GetDimensions(calib_count, calib_stride);
-      bool mean_known = false;
-      float3 ref_atlas = 0.0;
-      uint mean_seen = 0u;
-      PtAtlasCalib calib = (PtAtlasCalib)0;
-      bool ratio_applies = false;
-      if (g_atlas_calibration != 0u && atlas_material < calib_count) {
-        calib = g_pt_atlas_calib[atlas_material];
-        if ((calib.ratio.w & 255u) >= 4u) {
-          mean_known = true;
-          ref_atlas = float3(f16tof32(calib.mean.x), f16tof32(calib.mean.x >> 16), f16tof32(calib.mean.y));
-          mean_seen = (calib.mean.z >> 8) & 255u;
-        }
-        // A61 P2a: why a calibrated material's albedo ratio is not applied (86 few samples, 87 disagreement, 88 layered).
-        if (atlas_layered) {
-          PtCount(88u);
-        } else if (!mean_known) {
-          PtCount(86u);
-        } else if (f16tof32(calib.mean.y >> 16) >= 0.25) {
-          PtCount(87u);
-        } else {
-          ratio_applies = true;
-        }
-      }
       const float3 luma = float3(0.2126, 0.7152, 0.0722);
       if (atlas_layered && cache_hit) {
         // A50 M1 / A51: the atlas holds only the base layer of a planar or multi-layer draw; the cache saw the visible layer.
@@ -813,9 +829,8 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
         // A48c: a learned material takes its calibrated albedo (never a planar or multi-layer one, A50 M1 / A51) while its
         // disagreement rate is below a quarter (A53 EMA).
         if (ratio_applies) {
-          const float3 ratio = float3(f16tof32(calib.ratio.x), f16tof32(calib.ratio.x >> 16), f16tof32(calib.ratio.y));
-          m.albedo = saturate(atlas_albedo * ratio);
-          ref_atlas = saturate(ref_atlas * ratio);
+          m.albedo = saturate(atlas_albedo * calib_ratio);
+          ref_atlas = saturate(ref_atlas * calib_ratio);
           world_source = PT_REFL_WORLD_SOURCE_ATLAS_CALIBRATED;
           PtCount(66u);
         }
