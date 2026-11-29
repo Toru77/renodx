@@ -187,7 +187,8 @@ float3 PtTraceDesignAReflection(RAB_Surface surface, uint2 pixel, float sparse_s
           sun_x = lerp(saturate(sun_cos), sun_ramp, g_restir.sun_toon) * sun_v * g_restir.sun_intensity;
         }
       }
-      const float3 fill = min(g_pt_scene_shadow, 1.0) * g_restir.sun_fill_scale;
+      const float3 fill = ((g_refl_flags & 256u) == 0u ? saturate(g_pt_scene_shadow + hit_surface.shadowColor)
+                                                        : min(g_pt_scene_shadow, 1.0)) * g_restir.sun_fill_scale;
       lit = hit_surface.material.diffuseAlbedo * g_pt_sun_color * (fill + (1.0 - fill) * sun_x) + lamp_lit;
       if ((g_refl_flags & 64u) != 0u) {
         // A48b B1: one full-length cosine bounce (SHARC if valid, else NEE2 + probe), floored by the authored probe.
@@ -274,6 +275,14 @@ float3 PtTraceDesignAReflection(RAB_Surface surface, uint2 pixel, float sparse_s
       const float3 albedo = hit_surface.material.diffuseAlbedo;
       lit = sharc_terminal ? max(lit, albedo * (hit_surface.emissiveUnlit + hit_surface.glowScale))
                            : lerp(lit, albedo, hit_surface.emissiveUnlit) + albedo * hit_surface.glowScale;
+    }
+    if ((g_refl_flags & 256u) == 0u) {
+      // A61 P1: the game's distance and height fog over the reflected leg (hit.t), before the sample clamp.
+      const float dist_t = saturate((hit.t - g_pt_fog_near) * g_pt_fog_fade_inv);
+      const float dist_fog = dist_t >= 1.0 ? 1.0 : 1.0 - pow(max(1.0 - dist_t, 1e-6), g_pt_fog_exp);
+      const float height_fog = saturate((hit_surface.worldPos.y - g_pt_fog_height) * g_pt_fog_height_inv);
+      const float fog_factor = saturate(g_pt_fog_intensity * dist_fog * height_fog * hit_surface.fogIntensity);
+      lit = lerp(lit, max(g_pt_fog_color, 0.0), fog_factor);
     }
     lit *= sparse_scale;
     sum += g_refl_sample_clamp > 0.0 ? min(lit, g_refl_sample_clamp) : lit;

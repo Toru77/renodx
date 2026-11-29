@@ -116,7 +116,8 @@ cbuffer PtParams : register(b0) {  // order = params[] in pt_rt12.hpp (56 dwords
   uint g_mat_enabled; uint g_mat_capacity; uint g_mat_rate; float g_mat_cell_scale;
   uint g_mat_deferred_count; float g_mat_char_roughness; float g_mat_char_f0; uint g_mat_mode;
   float g_sharc_radiance_scale; uint g_refl_enabled; float g_refl_intensity; float g_refl_roughness_scale;
-  float g_refl_sample_clamp; uint g_refl_flags;  // output clamp (0 = off); flags: 1 = cap to one, 2 = reflection uses SHARC, 4 = SHARC footprint test, 8 = water bed test, 16 = reflection AO, 32 = sparse reflections enabled
+  float g_refl_sample_clamp; uint g_refl_flags;  // output clamp (0 = off); flags: 1 = cap to one, 2 = reflection uses SHARC, 4 = SHARC footprint test, 8 = water bed test, 16 = reflection AO, 32 = sparse reflections enabled,
+                                // 256 = disable P1 fog and per-material shadowColor (A/B; 0 = enabled)
   float g_water_roughness; float g_gi_clamp;  // base roughness of water reflections; GI luminance clamp (0 = off)
   uint g_sharc_firefly_clamp_enabled; float g_sharc_firefly_clamp;  // SHARC update clamp on (1) / off (0); limit as a multiple of the cell mean (OpenRemix sharcFireflyClamp)
   uint g_sparse_levels; uint g_sparse_enabled;
@@ -133,6 +134,13 @@ float PtRandom(inout uint s) { s = PtHash(s + 0x9e3779b9u); return float(s >> 8)
 static float3 g_pt_sun_color;
 static float3 g_pt_sun_dir;
 static float3 g_pt_scene_shadow;
+static float g_pt_fog_near;
+static float g_pt_fog_fade_inv;
+static float3 g_pt_fog_color;
+static float g_pt_fog_intensity;
+static float g_pt_fog_height;
+static float g_pt_fog_height_inv;
+static float g_pt_fog_exp;
 static float3 g_pt_probe[9];
 static float4x4 g_pt_view_proj;
 static float4x4 g_pt_inv_view_proj;
@@ -142,6 +150,8 @@ struct PtMaterial {
   float emissive_unlit;  // A52: game emissive * mrt2 mask, lerps the light toward unlit albedo (lighting :1475-1477)
   float glow_mul;        // A52: game glow added as albedo * glow_mul (lighting :1857-1871)
   float3 normal;         // A52: cached G-buffer shading normal; 0 when the material has none
+  float3 shadow_color;   // A61 P1: game shadowColor (DeferredParam head[0].xyz); 0 for characters and non-G-buffer hits
+  float fog_intensity;   // A61 P1: game fogIntensity (tail[0].x) times the glow-mask fade; 1 for characters and non-G-buffer hits
   uint cache_level;      // A52: material-cache level of a cache hit (1 fine, 2 coarse, 3 far); 0 otherwise
   uint debug_source;  // 0 exact G-buffer, 1 world cache hit, 2 miss (grey), 5 atlas, 6 learned; bit 3 reflective, bit 4 character;
                       // A53: bits 5..9 PT_REFL_WORLD_SOURCE_* (debug views only)
@@ -177,6 +187,17 @@ bool PtLoadSurface(uint2 pixel, out RtxdiSurfaceResult surface) {
   g_pt_sun_color = asfloat(g_pt_scene.Load(int3(25, 0, 0)).xyz);
   g_pt_sun_dir = normalize(-asfloat(g_pt_scene.Load(int3(26, 0, 0)).xyz));
   g_pt_scene_shadow = asfloat(g_pt_scene.Load(int3(27, 0, 0)).xyz);
+  // A61 P1: the game's fog constants (cb_scene c29.zw near/fade, c30 color/intensity, c31.xy height/range, c32.x exponent).
+  const float2 fog_range = asfloat(g_pt_scene.Load(int3(29, 0, 0)).zw);
+  const float4 fog_color = asfloat(g_pt_scene.Load(int3(30, 0, 0)));
+  const float2 fog_height = asfloat(g_pt_scene.Load(int3(31, 0, 0)).xy);
+  g_pt_fog_exp = asfloat(g_pt_scene.Load(int3(32, 0, 0)).x);
+  g_pt_fog_near = fog_range.x; g_pt_fog_fade_inv = fog_range.y;
+  g_pt_fog_color = fog_color.xyz; g_pt_fog_intensity = fog_color.w;
+  g_pt_fog_height = fog_height.x; g_pt_fog_height_inv = fog_height.y;
+  if (!all(isfinite(float4(fog_range, fog_height))) || !all(isfinite(fog_color)) || !isfinite(g_pt_fog_exp)) {
+    g_pt_fog_intensity = 0.0; g_pt_fog_color = 0.0;
+  }
   [unroll]
   for (uint i = 0u; i < 9u; ++i) g_pt_probe[i] = asfloat(g_pt_scene.Load(int3(37 + i, 0, 0)).xyz);
 g_pt_view_proj = float4x4(asfloat(g_pt_scene.Load(int3(16, 0, 0))), asfloat(g_pt_scene.Load(int3(17, 0, 0))),
@@ -252,16 +273,22 @@ PtMaterial PtGBufferMaterialFrom(Texture2D<float4> color, Texture2D<uint4> norma
                                  uint deferred_count, uint2 pixel) {
   PtMaterial m;
   m.albedo = saturate(color.Load(int3(pixel, 0)).rgb);
-  m.character = (normal.Load(int3(pixel, 0)).w & 8u) == 0u;
+  const uint4 n_raw = normal.Load(int3(pixel, 0));
+  m.character = (n_raw.w & 8u) == 0u;
   m.roughness = g_mat_char_roughness; m.f0 = g_mat_char_f0; m.spec_scale = 1.0; m.reflective = false; m.lamp_scale = 1.0;
-  m.emissive_unlit = 0.0; m.glow_mul = 0.0; m.normal = 0.0; m.cache_level = 0u;
+  m.emissive_unlit = 0.0; m.glow_mul = 0.0; m.normal = 0.0; m.cache_level = 0u; m.shadow_color = 0.0; m.fog_intensity = 1.0;
   if (!m.character) {
     // A53: the pixel's shading normal, so an on-screen hit shades like the cached normal of an off-screen one.
-    m.normal = DecodeFalcomMrtNormalAsGame(normal.Load(int3(pixel, 0)).xy);
+    m.normal = DecodeFalcomMrtNormalAsGame(n_raw.xy);
     m.spec_scale = (mrt1.Load(int3(pixel, 0)).z & 255u) * (1.0 / 255.0);
     const uint2 material_word = mrt2.Load(int3(pixel, 0)).xy;
+    const float mask = float((material_word.y >> 10) & 31u) / 31.0;
     if (material_word.x < deferred_count) {
       const GameDeferredParam d = deferred[material_word.x];
+      if (all(isfinite(float4(d.head[0].xyz, d.tail[0].x)))) {
+        m.shadow_color = saturate(d.head[0].xyz);
+        m.fog_intensity = saturate(d.tail[0].x) * ((n_raw.w & 16u) != 0u ? (1.0 - mask) : 1.0);
+      }
       if (all(isfinite(float4(d.head[1].xyz, d.tail[0].z)))) {
         m.roughness = saturate(d.tail[0].z); m.f0 = saturate(d.head[1].xyz);
         m.reflective = (asuint(d.tail[3].z) & 36u) == 4u;
@@ -271,7 +298,6 @@ PtMaterial PtGBufferMaterialFrom(Texture2D<float4> color, Texture2D<uint4> norma
       // lerps the light toward 1. With flag 16 (:1857-1871) the game adds albedo * glowIntensity (byte 108) * mask times
       // the glowLumThreshold (byte 112) luminance gate; glowShadowFadeRatio needs the pixel's shadow and is left at 1.
       if (all(isfinite(float3(d.head[0].w, d.tail[1].w, d.tail[2].x)))) {
-        const float mask = float((material_word.y >> 10) & 31u) / 31.0;
         m.emissive_unlit = saturate(d.head[0].w * mask);
         if ((asuint(d.tail[3].z) & 16u) != 0u) {
           const float threshold = d.tail[2].x;
@@ -322,7 +348,7 @@ PtMaterial PtUnpackMaterial(uint4 v) {
   m.emissive_unlit = ((v.w >> 16) & 255u) * (1.0 / 255.0);
   m.character = ((v.w >> 24) & 2u) != 0u;
   m.reflective = ((v.w >> 24) & 4u) != 0u;
-  m.cache_level = 0u;
+  m.cache_level = 0u; m.shadow_color = 0.0; m.fog_intensity = 1.0;
   m.debug_source = 1u; m.debug_index = 0u;
   return m;
 }
@@ -556,6 +582,7 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
   PtMaterial m;
   m.albedo = float3(0.5, 0.5, 0.5); m.roughness = 1.0; m.f0 = float3(0.04, 0.04, 0.04); m.spec_scale = 1.0; m.character = false; m.reflective = false;
   m.lamp_scale = 1.0; m.emissive_unlit = 0.0; m.glow_mul = 0.0; m.normal = 0.0; m.cache_level = 0u;
+  m.shadow_color = 0.0; m.fog_intensity = 1.0;
   m.debug_source = 2u; m.debug_index = 0u;
   if (g_mat_enabled == 0u) {
     PtSetWorldSource(m, PT_REFL_WORLD_SOURCE_FALLBACK);

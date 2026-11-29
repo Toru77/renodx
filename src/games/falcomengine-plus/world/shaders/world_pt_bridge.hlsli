@@ -41,6 +41,8 @@ struct RAB_Surface {
   float lampScale;
   float emissiveUnlit;  // A52: PtMaterial.emissive_unlit of a bounce hit (0 at primaries)
   float glowScale;      // A52: PtMaterial.glow_mul of a bounce hit (0 at primaries)
+  float3 shadowColor;   // A61 P1: PtMaterial.shadow_color
+  float fogIntensity;   // A61 P1: PtMaterial.fog_intensity
   bool softFoliage;     // A52: an alpha-tested static hit shaded without a cached shading normal
 };
 
@@ -238,6 +240,7 @@ RAB_Surface RAB_GetGBufferSurface(uint2 pixel, bool prev) {
 #endif
   s.material.character = m.character;
   s.lampScale = m.character ? 1.0 : m.lamp_scale;
+  s.shadowColor = m.shadow_color; s.fogIntensity = m.fog_intensity;
 #if defined(PT_WATER_SURFACE)
   s.material.diffuseAlbedo = 0.0;
   s.material.roughness = saturate(g_water_roughness);
@@ -342,6 +345,7 @@ RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float dist
   }
   s.emissiveUnlit = m.emissive_unlit;
   s.glowScale = m.glow_mul;
+  s.shadowColor = m.shadow_color; s.fogIntensity = m.fog_intensity;
   s.material.diffuseAlbedo = m.albedo;
   s.material.specularF0 = (m.character || m.reflective) ? m.f0 * m.spec_scale : 0.0;
   if (!m.character && !m.reflective) s.flags |= 32u;
