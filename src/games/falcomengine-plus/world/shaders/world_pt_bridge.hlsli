@@ -337,17 +337,6 @@ RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float dist
     if (usable != 0u && smooth_length > 1e-4 && abs(facing) > 0.1 && dot(shading, dir) < 0.0) s.normal = shading;
   }
   s.viewDir = -dir;
-  const PtMaterial m = PtHitMaterial(position, s.geoNormal, instance, mesh, prim, vertex, bary, distance, allow_gbuffer);
-  // A52: a static or foliage hit shades with the cache's G-buffer shading normal unless it faces away from the hit side;
-  // characters keep the vertex normal above. An alpha-tested hit without one is a leaf card for the reflection sun term.
-  // A53: an on-screen hit carries its pixel's decoded shading normal (PtGBufferMaterialFrom), so both sides of the screen
-  // edge take this same path.
-  // A61 P3: the G-buffer normal and a fine cache cell outrank the mesh's interpolated vertex normal (bbox_max.w set); a
-  // coarser cell is used only where the vertex normal is not. Alpha-tested instances keep the cache or face normal.
-  // A62 M3: every alpha-tested hit takes the soft foliage sun term, so swaying leaves do not switch ramps with the cache.
-  const bool cached_normal = mesh != DYNAMIC_MESH_MARKER && !m.character && dot(m.normal, m.normal) > 0.5
-                             && dot(m.normal, s.geoNormal) > -0.25;
-  const bool trusted_normal = cached_normal && ((m.debug_source & 7u) == 0u || m.cache_level == kPtMaterialFine);
   bool static_instance = false;
   bool alpha_tested = false;
   if (mesh != DYNAMIC_MESH_MARKER && instance != 0xFFFFFFFFu && (instance & DYNAMIC_INSTANCE_FLAG) == 0u) {
@@ -357,8 +346,10 @@ RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float dist
     static_instance = instance < instance_count;
     alpha_tested = static_instance && g_trace_instances[instance].header.z != 0.0;
   }
-  g_pt_hit_vertex_normal = false;
-  if (!trusted_normal && static_instance && !alpha_tested && !m.character) {
+  // A64 M2: the static vertex normal is decoded before the material so it keys the cache reads (PtHitMaterial key_normal).
+  float3 vertex_shading = s.geoNormal;
+  bool vertex_usable = false;
+  if (static_instance && !alpha_tested) {
     const WorldMeshGPU mesh_gpu = g_trace_meshes[mesh];
     const uint index_offset = (uint)mesh_gpu.header.z;
     if (mesh_gpu.bbox_max.w != 0.0 && prim * 3u + 2u < (uint)mesh_gpu.header.w) {
@@ -375,11 +366,26 @@ RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float dist
       const float3 unit = smooth / max(smooth_length, 1e-4);
       const float facing = dot(unit, s.geoNormal);
       const float3 shading = facing >= 0.0 ? unit : -unit;
-      if (smooth_length > 1e-4 && abs(facing) > 0.1 && dot(shading, dir) < 0.0) {
-        s.normal = shading;
-        g_pt_hit_vertex_normal = true;
-      }
+      vertex_usable = smooth_length > 1e-4 && abs(facing) > 0.1 && dot(shading, dir) < 0.0;
+      if (vertex_usable) vertex_shading = shading;
     }
+  }
+  const PtMaterial m = PtHitMaterial(position, s.geoNormal, vertex_shading, instance, mesh, prim, vertex, bary, distance,
+                                     allow_gbuffer);
+  // A52: a static or foliage hit shades with the cache's G-buffer shading normal unless it faces away from the hit side;
+  // characters keep the vertex normal above. An alpha-tested hit without one is a leaf card for the reflection sun term.
+  // A53: an on-screen hit carries its pixel's decoded shading normal (PtGBufferMaterialFrom), so both sides of the screen
+  // edge take this same path.
+  // A61 P3: the G-buffer normal and a fine cache cell outrank the mesh's interpolated vertex normal (bbox_max.w set); a
+  // coarser cell is used only where the vertex normal is not. Alpha-tested instances keep the cache or face normal.
+  // A62 M3: every alpha-tested hit takes the soft foliage sun term, so swaying leaves do not switch ramps with the cache.
+  const bool cached_normal = mesh != DYNAMIC_MESH_MARKER && !m.character && dot(m.normal, m.normal) > 0.5
+                             && dot(m.normal, s.geoNormal) > -0.25;
+  const bool trusted_normal = cached_normal && ((m.debug_source & 7u) == 0u || m.cache_level == kPtMaterialFine);
+  g_pt_hit_vertex_normal = false;
+  if (!trusted_normal && vertex_usable && !m.character) {
+    s.normal = vertex_shading;
+    g_pt_hit_vertex_normal = true;
   }
   if (cached_normal && (trusted_normal || !g_pt_hit_vertex_normal)) s.normal = m.normal;
   s.softFoliage = alpha_tested;

@@ -367,15 +367,24 @@ uint4 PtReadMaterial(uint index) {
 bool PtCacheMaterial(float3 position, float3 nh, out PtMaterial m) {
   m = (PtMaterial)0;
   const float3 cache_position = PtMaterialCachePosition(position, nh);
-  const float3 key_normal = PtMaterialKeyNormal(nh);
-  for (uint level = kPtMaterialFine; level <= kPtMaterialFar; ++level) {
-    uint64_t key;
-    const uint index = HashGridFindEntry(PtMaterialData(), cache_position, key_normal, PtMaterialGrid(level, cache_position), key);
-    if (index == HASH_GRID_INVALID_CACHE_INDEX || ((PtReadMaterial(index).w >> 24) & 1u) == 0u) continue;
-    m = PtUnpackMaterial(PtReadMaterial(index));
-    m.debug_source = 1u; m.debug_index = index; m.cache_level = level;
-    PtCount(69u + level);
-    return true;
+  // A64 M2: a miss on the dominant axis probes the second axis where it is within 0.55 of it (a cell written from a
+  // bevelled or sloped face); the level counters count only the probe that hit.
+  const float3 a = abs(nh);
+  const uint axis = (a.x >= a.y && a.x >= a.z) ? 0u : (a.y >= a.z ? 1u : 2u);
+  float3 second_normal = nh;
+  second_normal[axis] = 0.0;
+  const uint probes = max(abs(second_normal.x), max(abs(second_normal.y), abs(second_normal.z))) > 0.55 * a[axis] ? 2u : 1u;
+  for (uint probe = 0u; probe < probes; ++probe) {
+    const float3 key_normal = PtMaterialKeyNormal(probe == 0u ? nh : second_normal);
+    for (uint level = kPtMaterialFine; level <= kPtMaterialFar; ++level) {
+      uint64_t key;
+      const uint index = HashGridFindEntry(PtMaterialData(), cache_position, key_normal, PtMaterialGrid(level, cache_position), key);
+      if (index == HASH_GRID_INVALID_CACHE_INDEX || ((PtReadMaterial(index).w >> 24) & 1u) == 0u) continue;
+      m = PtUnpackMaterial(PtReadMaterial(index));
+      m.debug_source = 1u; m.debug_index = index; m.cache_level = level;
+      PtCount(69u + level);
+      return true;
+    }
   }
   PtCount(79u);
   return false;
@@ -621,8 +630,10 @@ void PtSetWorldSource(inout PtMaterial m, uint source) {
 // The material at a bounce hit: the G-buffer at the visible surface, then the albedo atlas, then (static only) the cache, then learned albedo, else grey 0.5.
 // allow_gbuffer (A53): false skips the visible-surface lookup, so the reflection-world debug view sees the off-screen material.
 // hit_t (M4.5b): the ray distance of the hit, for the bindless mip; 0 or not finite takes the camera distance.
-PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, uint prim, uint vertex, float2 bary, float hit_t,
-                         bool allow_gbuffer) {
+// key_normal (A64 M2): the static hit's smooth vertex normal where usable, else nh; keys the static cache reads like the
+// G-buffer shading normal world_pt_material_write keys its writes with.
+PtMaterial PtHitMaterial(float3 position, float3 nh, float3 key_normal, uint instance, uint mesh, uint prim, uint vertex,
+                         float2 bary, float hit_t, bool allow_gbuffer) {
   PtMaterial m;
   m.albedo = float3(0.5, 0.5, 0.5); m.roughness = 1.0; m.f0 = float3(0.04, 0.04, 0.04); m.spec_scale = 1.0; m.character = false; m.reflective = false;
   m.lamp_scale = 1.0; m.emissive_unlit = 0.0; m.glow_mul = 0.0; m.normal = 0.0; m.cache_level = 0u;
@@ -871,7 +882,9 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
     if (atlas_hit) {
       PtCount(41u);
       PtMaterial cached;
-      const bool cache_hit = PtCacheMaterial(position, nh, cached);
+      const bool cache_hit = PtCacheMaterial(position, key_normal, cached);
+      // A64 M2: a smooth key normal agrees with its cell's G-buffer normal within 0.70; a face normal keeps 0.90/0.92.
+      const bool smooth_key = any(key_normal != nh);
       if (cache_hit) { m = cached; PtCount(44u); }  // roughness, F0 and flags stay from the cache when it has an entry
       uint world_source = PT_REFL_WORLD_SOURCE_LAYERED_CACHE;
       const float3 luma = float3(0.2126, 0.7152, 0.0722);
@@ -901,14 +914,14 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
         // a confident mean (16 samples), a fine cell whose normal agrees with the hit and a tint within 2x in luminance
         // apply it, so a cell straddling a shadow or material boundary does not print a seam.
         if (cache_hit && mean_known && !atlas_layered && mean_seen >= 16u && cached.cache_level == kPtMaterialFine
-            && dot(cached.normal, nh) > 0.9) {
+            && dot(cached.normal, key_normal) > (smooth_key ? 0.7 : 0.9)) {
           const float3 tint = cached.albedo / max(ref_atlas, 0.04);
           if (abs(log2(max(dot(tint, luma), 1e-4))) <= 1.0) {
             m.albedo = saturate(m.albedo * clamp(tint, 0.5, 2.0));
             PtCount(75u);
           }
         } else if (cache_hit && mean_known && !atlas_layered && !ratio_applies && mean_seen >= 16u
-                   && cached.cache_level != kPtMaterialFine && dot(cached.normal, nh) > 0.92) {
+                   && cached.cache_level != kPtMaterialFine && dot(cached.normal, key_normal) > (smooth_key ? 0.7 : 0.92)) {
           // A63 M4: a disagreeing (vertex-coloured) material keeps a coarser cell's tint, clamped to [0.65, 1.5], so a fine
           // cell's eviction does not pop it to the raw texel.
           const float3 tint = cached.albedo / max(ref_atlas, 0.04);
@@ -946,7 +959,7 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
     }
     if (world_reason == PT_REFL_WORLD_SOURCE_LAYERED_STEEP) PtCount(68u);
     PtMaterial cached;
-    if (PtCacheMaterial(position, nh, cached)) {
+    if (PtCacheMaterial(position, key_normal, cached)) {
       PtCount(1u);
       m = cached;
       PtSetWorldSource(m, world_reason != PT_REFL_WORLD_SOURCE_FALLBACK ? world_reason
