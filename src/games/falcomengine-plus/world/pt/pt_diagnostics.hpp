@@ -52,7 +52,7 @@ inline std::string SerializePtReport() {
   out << "debug view: " << kRtxdiDebugViewNames[(std::min)(p.debug_view, PT_DEBUG_VIEW_REFLECTION_WORLD)]
       << " | channel: "
       << (p.debug_view == PT_DEBUG_VIEW_REFLECTION_WORLD
-              ? kPtReflWorldChannelNames[(std::min)(p.debug_channel, PT_REFL_WORLD_CHANNEL_HIT_ALBEDO)]
+              ? kPtReflWorldChannelNames[(std::min)(p.debug_channel, PT_REFL_WORLD_CHANNEL_GBUFFER_ALBEDO)]
               : kPtDebugChannelNames[(std::min)(p.debug_channel, PT_DEBUG_CHANNEL_INITIAL_VS_REUSED)])
       << "\n";
   out << "width: " << p.width << "\n";

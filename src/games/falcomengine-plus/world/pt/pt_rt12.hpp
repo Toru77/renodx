@@ -1545,7 +1545,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     restir_constants.debug_channel = static_cast<uint32_t>(di_clamped(di::g_pt_material_channel, 3.f, 0.f, 4.f));
   } else if (debug_view == PT_DEBUG_VIEW_REFLECTION_WORLD) {
     restir_constants.debug_channel = static_cast<uint32_t>(
-        di_clamped(pt::g_pt_refl_world_channel, 0.f, 0.f, static_cast<float>(PT_REFL_WORLD_CHANNEL_HIT_ALBEDO)));
+        di_clamped(pt::g_pt_refl_world_channel, 0.f, 0.f, static_cast<float>(PT_REFL_WORLD_CHANNEL_GBUFFER_ALBEDO)));
   }
   restir_constants.coverage_min[0] = s.scene_coverage_min[0];
   restir_constants.coverage_min[1] = s.scene_coverage_min[1];

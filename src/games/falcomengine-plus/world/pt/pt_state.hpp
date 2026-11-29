@@ -287,7 +287,7 @@ inline void DrawPtPanel() {
   ImGui::Text("Reflection: %s", p.refl_on ? "on" : "off");
   ImGui::Text("debug view: %s | channel: %s", kRtxdiDebugViewNames[(std::min)(p.debug_view, PT_DEBUG_VIEW_REFLECTION_WORLD)],
               p.debug_view == PT_DEBUG_VIEW_REFLECTION_WORLD
-                  ? kPtReflWorldChannelNames[(std::min)(p.debug_channel, PT_REFL_WORLD_CHANNEL_HIT_ALBEDO)]
+                  ? kPtReflWorldChannelNames[(std::min)(p.debug_channel, PT_REFL_WORLD_CHANNEL_GBUFFER_ALBEDO)]
                   : kPtDebugChannelNames[(std::min)(p.debug_channel, PT_DEBUG_CHANNEL_INITIAL_VS_REUSED)]);
   static const char* interval_names[] = {"ReGIR register", "ReGIR weights", "ReGIR build", "PT trace"};
   for (uint32_t pass = 0u; pass < 2u; ++pass) {

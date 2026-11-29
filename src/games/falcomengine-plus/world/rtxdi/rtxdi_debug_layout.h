@@ -37,6 +37,8 @@
 #define PT_REFL_WORLD_CHANNEL_SWITCH_DIFF 2u  // G-buffer vs off-screen: R off-screen brighter, G darker, B normal angle
 #define PT_REFL_WORLD_CHANNEL_HIT_SOURCE  3u  // first design A reflection hit's material source, false colour
 #define PT_REFL_WORLD_CHANNEL_HIT_ALBEDO  4u  // first design A reflection hit's albedo
+#define PT_REFL_WORLD_CHANNEL_LIT         5u  // channel 0's hit shaded as a design A reflection hit, sky on miss (A64)
+#define PT_REFL_WORLD_CHANNEL_GBUFFER_ALBEDO 6u  // this pixel's unlit G-buffer albedo, to compare with channel 0 (A64)
 
 // Reflection-world material source (PtMaterial.debug_source bits 5..9, A53), in palette order.
 #define PT_REFL_WORLD_SOURCE_GBUFFER          0u   // white
@@ -112,8 +114,9 @@ inline constexpr const char* kPtDebugChannelNames[] = {"UCW", "M", "Age", "Path 
 static_assert(sizeof(kPtDebugChannelNames) / sizeof(kPtDebugChannelNames[0]) == PT_DEBUG_CHANNEL_INITIAL_VS_REUSED + 1u);
 
 inline constexpr const char* kPtReflWorldChannelNames[] = {"Off-screen albedo", "Off-screen source", "Switchover difference",
-                                                           "Reflection hit source", "Reflection hit albedo"};
-static_assert(sizeof(kPtReflWorldChannelNames) / sizeof(kPtReflWorldChannelNames[0]) == PT_REFL_WORLD_CHANNEL_HIT_ALBEDO + 1u);
+                                                           "Reflection hit source", "Reflection hit albedo", "Lit off-screen",
+                                                           "G-buffer albedo"};
+static_assert(sizeof(kPtReflWorldChannelNames) / sizeof(kPtReflWorldChannelNames[0]) == PT_REFL_WORLD_CHANNEL_GBUFFER_ALBEDO + 1u);
 
 enum class RtxdiDebugPresentationOwner : uint32_t {
   Lighting,

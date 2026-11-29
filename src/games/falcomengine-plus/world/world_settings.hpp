@@ -806,7 +806,7 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .tooltip = "Session only. Off-screen albedo, source and switchover difference read each pixel's surface through a primary ray as an off-screen hit (no G-buffer); Reflection hit source and albedo show the first design A reflection hit. Source colours: white G-buffer, green calibrated atlas, yellow-green raw atlas, orange unsliced alpha, dark orange-red unsliced no UV, teal layered cache, crimson layered steep, cyan fine, blue coarse, indigo far cache, violet learned, magenta emissive, red grey fallback. Difference: red off-screen brighter, green darker, blue normal angle.",
       .labels = {std::begin(kPtReflWorldChannelNames), std::end(kPtReflWorldChannelNames)},
       .min = static_cast<float>(PT_REFL_WORLD_CHANNEL_ALBEDO),
-      .max = static_cast<float>(PT_REFL_WORLD_CHANNEL_HIT_ALBEDO),
+      .max = static_cast<float>(PT_REFL_WORLD_CHANNEL_GBUFFER_ALBEDO),
       .is_visible = [visible] {
         return visible() && static_cast<uint32_t>(std::clamp(std::isfinite(rtxdi::g_debug_view)
                                                                  ? rtxdi::g_debug_view
