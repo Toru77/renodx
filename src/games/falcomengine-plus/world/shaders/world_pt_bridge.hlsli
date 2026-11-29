@@ -343,7 +343,8 @@ RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float dist
   // A53: an on-screen hit carries its pixel's decoded shading normal (PtGBufferMaterialFrom), so both sides of the screen
   // edge take this same path.
   // A61 P3: the G-buffer normal and a fine cache cell outrank the mesh's interpolated vertex normal (bbox_max.w set); a
-  // coarser cell is used only where the vertex normal is not. Alpha-tested instances keep the cache or face + softFoliage.
+  // coarser cell is used only where the vertex normal is not. Alpha-tested instances keep the cache or face normal.
+  // A62 M3: every alpha-tested hit takes the soft foliage sun term, so swaying leaves do not switch ramps with the cache.
   const bool cached_normal = mesh != DYNAMIC_MESH_MARKER && !m.character && dot(m.normal, m.normal) > 0.5
                              && dot(m.normal, s.geoNormal) > -0.25;
   const bool trusted_normal = cached_normal && ((m.debug_source & 7u) == 0u || m.cache_level == kPtMaterialFine);
@@ -381,7 +382,7 @@ RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float dist
     }
   }
   if (cached_normal && (trusted_normal || !g_pt_hit_vertex_normal)) s.normal = m.normal;
-  if (!cached_normal) s.softFoliage = alpha_tested;
+  s.softFoliage = alpha_tested;
   s.emissiveUnlit = m.emissive_unlit;
   s.glowScale = m.glow_mul;
   s.shadowColor = m.shadow_color; s.fogIntensity = m.fog_intensity;

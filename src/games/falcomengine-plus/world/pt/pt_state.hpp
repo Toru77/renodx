@@ -88,7 +88,7 @@ inline float g_pt_sharc_firefly_clamp_enabled = 1.f, g_pt_sharc_firefly_clamp = 
 inline float g_pt_reflection_cap_to_one = 1.f;
 inline float g_pt_reflection_use_sharc = 1.f, g_pt_reflection_footprint = 1.f;
 inline float g_pt_reflection_bounce = 1.f, g_pt_reflection_ao_radius = 1.f, g_pt_reflection_light_samples = 4.f;
-inline float g_pt_reflection_gi = 1.f, g_pt_reflection_gi_floor = 0.25f, g_pt_reflection_lamp_mode = 1.f;
+inline float g_pt_reflection_gi = 1.f, g_pt_reflection_gi_floor = 0.25f, g_pt_reflection_lamp_mode = 1.f, g_pt_reflection_fog = 1.f;
 inline float g_pt_reflection_water_rule = 0.f;
 inline float g_pt_reflection_water_surface = 1.f;
 inline float g_pt_reflection_water_roughness = 0.f;

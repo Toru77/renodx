@@ -2521,6 +2521,20 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .is_visible = visible,
   });
   settings->push_back(new Setting{
+      .key = "PtReflectionFog",
+      .binding = &pt::g_pt_reflection_fog,
+      .value_type = SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Reflection Fog",
+      .section = "Path Tracing",
+      .tooltip = "Applies the game's distance and height fog and the material shadow color to reflection hits. Off uses the scene shadow fill only, without fog.",
+      .labels = {"Off", "On"},
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%d",
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
       .key = "PtReflectionWaterRule",
       .binding = &pt::g_pt_reflection_water_rule,
       .value_type = SettingValueType::BOOLEAN,
