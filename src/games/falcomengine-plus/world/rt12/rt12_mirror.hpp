@@ -160,16 +160,17 @@ inline void Rt12RecordDescWords(const float* record48, uint32_t instance_id, uin
 }
 
 // G4: one GPU-cache mesh as WorldMeshGPU words (header = vertex offset, count, index offset, count; bbox_min.w = UV offset
-// + 1, 0 without UV). The DXR trace reads header.z and bbox_min.w for alpha candidates only. False when an index or UV
+// + 1, 0 without UV; bbox_max.w = 1 with packed NORMAL0 normals in vertex.w, A61 P3). The DXR trace reads header.z and bbox_min.w for alpha candidates only. False when an index or UV
 // element offset is not exact in a float (2^24): the slot's alpha slice is then withheld.
 inline bool Rt12GcMeshWords(uint64_t v_off, uint32_t vertex_count, uint64_t i_off, uint32_t index_count, bool has_uv,
-                            uint64_t u_off, float out16[16]) {
+                            uint64_t u_off, bool has_normal, float out16[16]) {
   for (uint32_t k = 0u; k < 16u; ++k) out16[k] = 0.f;
   out16[0] = static_cast<float>(v_off);
   out16[1] = static_cast<float>(vertex_count);
   out16[2] = static_cast<float>(i_off);
   out16[3] = static_cast<float>(index_count);
   if (has_uv) out16[7] = static_cast<float>(u_off + 1u);
+  if (has_normal) out16[11] = 1.f;
   constexpr uint64_t kExact = 1ull << 24u;
   return i_off + index_count < kExact && (!has_uv || u_off + vertex_count < kExact);
 }

@@ -544,6 +544,7 @@ struct WorldMesh {
   float bbox_max[3] = {};
   std::vector<std::array<float, 3>> positions;
   std::vector<std::array<float, 2>> uvs;  // per position; empty when the layout has no UV
+  std::vector<uint32_t> normals;          // A61 P3: per position, PackOctNormal; empty when the layout has no NORMAL0
   uint32_t uv_slot = 0u;  // TEXCOORD0 buffer binding of the captured UV stream
   std::vector<uint32_t> indices;  // flat, three per triangle
   uint64_t signature = 0u;        // content hash (positions + indices + UVs)
@@ -644,6 +645,7 @@ struct ObservedInstance {
 struct PoolDecodedMesh {
   std::vector<std::array<float, 3>> positions;
   std::vector<std::array<float, 2>> uvs;  // per position, when the layout has a decodable UV
+  std::vector<uint32_t> normals;          // A61 P3: per position, PackOctNormal of NORMAL0 when the layout has one
   std::vector<std::array<uint32_t, 3>> triangles;
   std::array<float, 3> bbox_min = {0.f, 0.f, 0.f};
   std::array<float, 3> bbox_max = {0.f, 0.f, 0.f};
@@ -799,6 +801,8 @@ struct PoolMeshRequest {
   reshade::api::format pos_format = reshade::api::format::unknown;
   int32_t uv_offset = -1;  // -1: no decodable UV
   reshade::api::format uv_format = reshade::api::format::unknown;
+  int32_t normal_offset = -1;  // A61 P3: NORMAL0 in stream 0; -1: none
+  reshade::api::format normal_format = reshade::api::format::unknown;
   PoolUvStream uv;                       // TEXCOORD0 in another slot (buffer 0: none)
   bool atlas_only = false;               // atlas-only draw: over-cap UVs finish the mesh instead of failing it
   bool uv_refresh = false;               // re-reads UVs of an existing mesh; never creates or replaces a mesh
@@ -3860,10 +3864,41 @@ inline void ClassifyPoolUvLayout(const renodx::utils::scene::InputLayoutInfo& in
   }
 }
 
-// Position layout of a draw's vertex stream 0, from its input layout.
-// Returns nullptr when usable, else why not.
+// A61 P3: a unit normal oct-encoded as snorm16x2 (x in the low half, y in the high half); world_gc_decode and
+// PtDecodeOctNormal (world_pt_bridge.hlsli) mirror it. A zero or non-finite normal packs to 0.
+inline uint32_t PackOctNormal(const float normal[3]) {
+  const float sum = std::abs(normal[0]) + std::abs(normal[1]) + std::abs(normal[2]);
+  if (!(sum > 1e-20f) || !std::isfinite(sum)) return 0u;
+  float x = normal[0] / sum;
+  float y = normal[1] / sum;
+  if (normal[2] < 0.f) {
+    const float folded_x = (1.f - std::abs(y)) * (x >= 0.f ? 1.f : -1.f);
+    y = (1.f - std::abs(x)) * (y >= 0.f ? 1.f : -1.f);
+    x = folded_x;
+  }
+  const auto quantize = [](float value) {
+    return static_cast<uint32_t>(static_cast<int32_t>(std::nearbyint((std::clamp)(value, -1.f, 1.f) * 32767.f))) & 0xFFFFu;
+  };
+  return quantize(x) | (quantize(y) << 16u);
+}
+
+// Byte size of a NORMAL0 format the pool decodes (A61 P3), 0 for any other.
+inline uint32_t PoolNormalFormatBytes(reshade::api::format format) {
+  switch (format) {
+    case reshade::api::format::r32g32b32_float:    return 12u;
+    case reshade::api::format::r32g32b32a32_float: return 16u;
+    case reshade::api::format::r16g16b16a16_float: return 8u;
+    case reshade::api::format::r16g16b16a16_snorm: return 8u;
+    case reshade::api::format::r8g8b8a8_snorm:     return 4u;
+    default:                                       return 0u;
+  }
+}
+
+// Position layout of a draw's vertex stream 0, from its input layout, and its NORMAL0 (A61 P3) when stream 0 holds
+// it in a decodable format (else normal_offset -1). Returns nullptr when usable, else why not.
 inline const char* ResolvePoolMeshLayout(
-    const DrawRecord& draw, int32_t* pos_offset, reshade::api::format* pos_format, int32_t* uv_offset, reshade::api::format* uv_format) {
+    const DrawRecord& draw, int32_t* pos_offset, reshade::api::format* pos_format, int32_t* uv_offset, reshade::api::format* uv_format,
+    int32_t* normal_offset, reshade::api::format* normal_format) {
   namespace scene = renodx::utils::scene;
   if (draw.method != 1u || !draw.has_index_buffer || draw.vb.handle == 0u || draw.ib.handle == 0u) {
     return "not an indexed draw";
@@ -3893,6 +3928,19 @@ inline const char* ResolvePoolMeshLayout(
   if (uv_info != nullptr && static_cast<uint64_t>(layout.uv_off) + uv_info->byte_size <= draw.vb_stride) {
     *uv_offset = layout.uv_off;
     *uv_format = layout.uv_format;
+  }
+  *normal_offset = -1;
+  *normal_format = reshade::api::format::unknown;
+  for (const auto& element : layout_info.elements) {
+    std::string semantic = element.semantic.c_str();
+    for (auto& c : semantic) c = static_cast<char>(::toupper(static_cast<unsigned char>(c)));
+    if (semantic != "NORMAL" || element.semantic_index != 0u) continue;
+    const uint32_t bytes = PoolNormalFormatBytes(element.format);
+    if (element.buffer_binding == 0u && bytes != 0u && uint64_t{element.offset} + bytes <= draw.vb_stride) {
+      *normal_offset = static_cast<int32_t>(element.offset);
+      *normal_format = element.format;
+    }
+    break;
   }
   return nullptr;
 }
@@ -4000,7 +4048,8 @@ inline void QueuePoolMesh(uint64_t mesh_key, uint32_t vs_hash, const DrawRecord&
   request.queued_frame = g_state.frame.load();
   request.draw = draw;
   request.from_indirect = from_indirect;
-  const char* error = ResolvePoolMeshLayout(draw, &request.pos_offset, &request.pos_format, &request.uv_offset, &request.uv_format);
+  const char* error = ResolvePoolMeshLayout(draw, &request.pos_offset, &request.pos_format, &request.uv_offset, &request.uv_format,
+                                            &request.normal_offset, &request.normal_format);
   if (error != nullptr) {
     RecordPoolMeshFailure(request, error);
     return;
@@ -4026,7 +4075,9 @@ inline void QueuePoolUvRefresh(uint64_t mesh_key, uint32_t vs_hash, const DrawRe
   int32_t uv_offset = -1;
   reshade::api::format pos_format = reshade::api::format::unknown;
   reshade::api::format uv_format = reshade::api::format::unknown;
-  const char* refusal = ResolvePoolMeshLayout(draw, &pos_offset, &pos_format, &uv_offset, &uv_format);
+  int32_t normal_offset = -1;
+  reshade::api::format normal_format = reshade::api::format::unknown;
+  const char* refusal = ResolvePoolMeshLayout(draw, &pos_offset, &pos_format, &uv_offset, &uv_format, &normal_offset, &normal_format);
   if (refusal == nullptr && uv_offset < 0 && uv.buffer.handle == 0u) {
     refusal = "no TEXCOORD0 in stream 0 and no TEXCOORD0 stream";
   }
@@ -4055,6 +4106,8 @@ inline void QueuePoolUvRefresh(uint64_t mesh_key, uint32_t vs_hash, const DrawRe
   request.pos_format = pos_format;
   request.uv_offset = uv_offset;
   request.uv_format = uv_format;
+  request.normal_offset = normal_offset;
+  request.normal_format = normal_format;
   request.uv = uv;
   request.atlas_only = true;
   request.uv_refresh = true;
@@ -5702,6 +5755,7 @@ inline const char* ApplyPoolMesh(
     std::memcpy(world_mesh.bbox_max, mesh.bbox_max.data(), sizeof(float) * 3u);
     world_mesh.positions = std::move(mesh.positions);
     world_mesh.uvs = std::move(mesh.uvs);
+    world_mesh.normals = std::move(mesh.normals);
     world_mesh.uv_slot = origin != nullptr ? origin->uv.slot : 0u;
     world_mesh.indices.reserve(mesh.triangles.size() * 3u);
     for (const auto& triangle : mesh.triangles) {
@@ -5788,6 +5842,8 @@ inline const char* DecodePoolMeshVertices(
     reshade::api::format pos_format,
     int32_t uv_offset,
     reshade::api::format uv_format,
+    int32_t normal_offset,
+    reshade::api::format normal_format,
     const std::vector<uint32_t>& indices,
     uint32_t min_vertex,
     uint32_t max_vertex,
@@ -5814,6 +5870,9 @@ inline const char* DecodePoolMeshVertices(
   const scene::FormatInfo* uv_info = uv_offset >= 0 ? scene::FindFormatInfo(uv_format) : nullptr;
   const uint64_t uv_end = uv_info != nullptr ? static_cast<uint64_t>(uv_offset) + uv_info->byte_size : 0u;
   if (uv_end > uv_stride || uv_size < (vertex_count - 1u) * uv_stride + uv_end) uv_info = nullptr;  // UVs the copy does not hold
+  mesh->normals.clear();
+  const uint64_t normal_end = normal_offset >= 0 ? static_cast<uint64_t>(normal_offset) + PoolNormalFormatBytes(normal_format) : 0u;
+  const bool has_normals = normal_offset >= 0 && normal_end <= stride && size >= (vertex_count - 1u) * stride + normal_end;
   mesh->triangles.clear();
   mesh->triangles.reserve(indices.size() / 3u);
   for (size_t i = 0; i + 2u < indices.size(); i += 3u) {
@@ -5831,6 +5890,33 @@ inline const char* DecodePoolMeshVertices(
         }
         fresh = static_cast<uint32_t>(mesh->positions.size());
         mesh->positions.push_back({position[0], position[1], position[2]});
+        if (has_normals) {
+          const uint8_t* normal_bytes = bytes + static_cast<uint64_t>(absolute - min_vertex) * stride + normal_offset;
+          float normal[3] = {};
+          for (uint32_t k = 0u; k < 3u; ++k) {
+            switch (normal_format) {
+              case reshade::api::format::r16g16b16a16_float: {
+                uint16_t bits = 0u;
+                std::memcpy(&bits, normal_bytes + 2u * k, sizeof(bits));
+                normal[k] = scene::HalfToFloat(bits);
+                break;
+              }
+              case reshade::api::format::r16g16b16a16_snorm: {
+                int16_t value = 0;
+                std::memcpy(&value, normal_bytes + 2u * k, sizeof(value));
+                normal[k] = (std::max)(static_cast<float>(value) / 32767.f, -1.f);
+                break;
+              }
+              case reshade::api::format::r8g8b8a8_snorm:
+                normal[k] = (std::max)(static_cast<float>(static_cast<int8_t>(normal_bytes[k])) / 127.f, -1.f);
+                break;
+              default:
+                std::memcpy(&normal[k], normal_bytes + 4u * k, sizeof(float));
+                break;
+            }
+          }
+          mesh->normals.push_back(PackOctNormal(normal));
+        }
         if (uv_info != nullptr) {
           float uv[4] = {};
           const uint8_t* uv_vertex = uv_bytes + static_cast<uint64_t>(absolute - min_vertex) * uv_stride + uv_offset;
@@ -6114,6 +6200,8 @@ struct PoolMeshJob {
   reshade::api::format pos_format = reshade::api::format::unknown;
   int32_t uv_offset = -1;
   reshade::api::format uv_format = reshade::api::format::unknown;
+  int32_t normal_offset = -1;
+  reshade::api::format normal_format = reshade::api::format::unknown;
   PoolUvStream uv;                    // uv read: the stream (buffer 0: none)
   std::vector<uint8_t> vertex_bytes;  // uv read: the vertex read, moved from the request
   std::vector<uint32_t> indices;  // index read: output; vertex read: moved from the request
@@ -6236,6 +6324,8 @@ inline void ResolvePoolSlot(reshade::api::device* device, uint32_t slot_index) {
         job.pos_format = queued.pos_format;
         job.uv_offset = job.uv_refresh || g_pool.alpha_keys.count(queued.mesh_key) != 0u ? queued.uv_offset : -1;
         job.uv_format = queued.uv_format;
+        job.normal_offset = queued.normal_offset;
+        job.normal_format = queued.normal_format;
         job.uv = queued.uv;
         job.min_vertex = queued.min_vertex;
         job.max_vertex = queued.max_vertex;
@@ -6415,11 +6505,13 @@ inline void ResolvePoolSlot(reshade::api::device* device, uint32_t slot_index) {
         job.vertex_bytes.assign(data, data + job.copy.size);
       } else if (job.copy.phase == PoolMeshPhase::Uvs) {
         job.error = DecodePoolMeshVertices(job.vertex_bytes.data(), job.vertex_bytes.size(), job.stride, job.pos_offset, job.pos_format,
-                                           static_cast<int32_t>(job.uv.element_offset), job.uv.format, job.indices, job.min_vertex,
+                                           static_cast<int32_t>(job.uv.element_offset), job.uv.format, job.normal_offset,
+                                           job.normal_format, job.indices, job.min_vertex,
                                            job.max_vertex, &job.mesh, data, job.copy.size, job.uv.stride);
       } else {
         job.error = DecodePoolMeshVertices(data, job.copy.size, job.stride, job.pos_offset, job.pos_format, job.uv_offset,
-                                           job.uv_format, job.indices, job.min_vertex, job.max_vertex, &job.mesh);
+                                           job.uv_format, job.normal_offset, job.normal_format, job.indices, job.min_vertex,
+                                           job.max_vertex, &job.mesh);
       }
     }
     device->unmap_buffer_region(mesh_buffer);

@@ -134,8 +134,11 @@ float3 PtTraceDesignAReflection(RAB_Surface surface, uint2 pixel, float sparse_s
       g_refl_debug_albedo = hit_surface.material.diffuseAlbedo;
     }
     if (hit.mesh != DYNAMIC_MESH_MARKER) {
-      // A53: the normal the hit shades with (PtHitSurface): its pixel's G-buffer normal (76), a cached one (77) or the face (78).
-      if (all(hit_surface.normal == hit_surface.geoNormal)) {
+      // A53: the normal the hit shades with (PtHitSurface): its pixel's G-buffer normal (76), a cached one (77) or the face (78);
+      // A61 P3: its interpolated static vertex normal (90).
+      if (g_pt_hit_vertex_normal) {
+        PtCount(90u);
+      } else if (all(hit_surface.normal == hit_surface.geoNormal)) {
         PtCount(78u);
       } else {
         PtCount((hit_surface.material_source & 7u) == 0u ? 76u : 77u);

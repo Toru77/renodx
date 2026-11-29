@@ -297,6 +297,19 @@ bool RAB_GetNeighborSelectionSurface(int2 pixel, out float3 worldNormal, out flo
 void RAB_LastBounceDenoiserCallback(float3 lightPos, RAB_Surface surface, inout RAB_PathTracerUserData ptud) {}
 void RAB_ReconnectionDenoiserCallback(RTXDI_PTReservoir reservoir, RAB_Surface surface, inout RAB_PathTracerUserData ptud) {}
 
+// A61 P3: true when the last PtHitSurface shaded a static hit with its interpolated vertex normal (counter 90).
+static bool g_pt_hit_vertex_normal = false;
+
+// The unit normal of an oct-encoded snorm16x2 word (x in the low half, y in the high half).
+float3 PtDecodeOctNormal(uint packed) {
+  const float2 e = max(float2(int2(asint(packed << 16), asint(packed)) >> 16) / 32767.0, -1.0);
+  float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+  const float fold = saturate(-n.z);
+  n.x += n.x >= 0.0 ? -fold : fold;
+  n.y += n.y >= 0.0 ? -fold : fold;
+  return normalize(n);
+}
+
 // allow_gbuffer (A53): false takes the off-screen material even where the hit is visible (reflection-world debug view).
 RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float distance, float3 dir,
                          uint instance, uint mesh, uint prim, float2 bary, bool allow_gbuffer) {
@@ -314,12 +327,7 @@ RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float dist
     uint usable = 1u;
     for (uint corner = 0u; corner < 3u; ++corner) {
       const uint4 attributes = g_rt12_dynamic_attributes[vertex + corner];
-      const float2 e = max(float2(int2(asint(attributes.x << 16), asint(attributes.x)) >> 16) / 32767.0, -1.0);
-      float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
-      const float fold = saturate(-n.z);
-      n.x += n.x >= 0.0 ? -fold : fold;
-      n.y += n.y >= 0.0 ? -fold : fold;
-      smooth += weights[corner] * normalize(n);
+      smooth += weights[corner] * PtDecodeOctNormal(attributes.x);
       usable &= attributes.w & 1u;
     }
     const float smooth_length = length(smooth);
@@ -334,15 +342,46 @@ RAB_Surface PtHitSurface(float3 position, float3 normal, uint vertex, float dist
   // characters keep the vertex normal above. An alpha-tested hit without one is a leaf card for the reflection sun term.
   // A53: an on-screen hit carries its pixel's decoded shading normal (PtGBufferMaterialFrom), so both sides of the screen
   // edge take this same path.
+  // A61 P3: the G-buffer normal and a fine cache cell outrank the mesh's interpolated vertex normal (bbox_max.w set); a
+  // coarser cell is used only where the vertex normal is not. Alpha-tested instances keep the cache or face + softFoliage.
   const bool cached_normal = mesh != DYNAMIC_MESH_MARKER && !m.character && dot(m.normal, m.normal) > 0.5
                              && dot(m.normal, s.geoNormal) > -0.25;
-  if (cached_normal) s.normal = m.normal;
-  if (mesh != DYNAMIC_MESH_MARKER && !cached_normal && instance != 0xFFFFFFFFu && (instance & DYNAMIC_INSTANCE_FLAG) == 0u) {
+  const bool trusted_normal = cached_normal && ((m.debug_source & 7u) == 0u || m.cache_level == kPtMaterialFine);
+  bool static_instance = false;
+  bool alpha_tested = false;
+  if (mesh != DYNAMIC_MESH_MARKER && instance != 0xFFFFFFFFu && (instance & DYNAMIC_INSTANCE_FLAG) == 0u) {
     uint instance_count;
     uint instance_stride;
     g_trace_instances.GetDimensions(instance_count, instance_stride);
-    if (instance < instance_count) s.softFoliage = g_trace_instances[instance].header.z != 0.0;
+    static_instance = instance < instance_count;
+    alpha_tested = static_instance && g_trace_instances[instance].header.z != 0.0;
   }
+  g_pt_hit_vertex_normal = false;
+  if (!trusted_normal && static_instance && !alpha_tested && !m.character) {
+    const WorldMeshGPU mesh_gpu = g_trace_meshes[mesh];
+    const uint index_offset = (uint)mesh_gpu.header.z;
+    if (mesh_gpu.bbox_max.w != 0.0 && prim * 3u + 2u < (uint)mesh_gpu.header.w) {
+      const uint vertex_offset = (uint)mesh_gpu.header.x;
+      const float3 weights = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
+      float3 local = 0.0;
+      for (uint corner = 0u; corner < 3u; ++corner) {
+        const uint index = g_trace_indices[index_offset + prim * 3u + corner];
+        local += weights[corner] * PtDecodeOctNormal(asuint(g_trace_vertices[vertex_offset + index].w));
+      }
+      const float4 inverse_world[4] = g_trace_instances[instance].inverse_world;
+      const float3 smooth = inverse_world[0].xyz * local.x + inverse_world[1].xyz * local.y + inverse_world[2].xyz * local.z;
+      const float smooth_length = length(smooth);
+      const float3 unit = smooth / max(smooth_length, 1e-4);
+      const float facing = dot(unit, s.geoNormal);
+      const float3 shading = facing >= 0.0 ? unit : -unit;
+      if (smooth_length > 1e-4 && abs(facing) > 0.1 && dot(shading, dir) < 0.0) {
+        s.normal = shading;
+        g_pt_hit_vertex_normal = true;
+      }
+    }
+  }
+  if (cached_normal && (trusted_normal || !g_pt_hit_vertex_normal)) s.normal = m.normal;
+  if (!cached_normal) s.softFoliage = alpha_tested;
   s.emissiveUnlit = m.emissive_unlit;
   s.glowScale = m.glow_mul;
   s.shadowColor = m.shadow_color; s.fogIntensity = m.fog_intensity;

@@ -8,6 +8,8 @@
 #define GC_FORMAT_F32X4 3u
 #define GC_FORMAT_F16X2 4u
 #define GC_FORMAT_F16X4 5u
+#define GC_FORMAT_SN16X4 6u  // A61 P3: NORMAL0 only
+#define GC_FORMAT_SN8X4 7u   // A61 P3: NORMAL0 only
 #define GC_NO_UV 0xFFFFFFFFu
 
 ByteAddressBuffer g_gc_staging : register(t0);
@@ -18,6 +20,7 @@ cbuffer cb_gc : register(b0) {
   uint4 g_gc_c1;  // vertex_byte, stride, pos_offset, pos_format
   uint4 g_gc_c2;  // uv_byte, uv_stride, uv_offset, uv_format
   uint4 g_gc_c3;  // vertex_count, min_vertex, vtx_texel, idx_texel
+  uint4 g_gc_c4;  // A61 P3: normal_offset (GC_NO_UV = none), normal_format, 0, 0
 };
 
 uint LoadU32(uint address) {
@@ -72,6 +75,21 @@ float4 DecodeAttribute(uint address, uint code) {
   return value;
 }
 
+// A61 P3: PackOctNormal (bvh_pool.hpp); 0 for a zero or non-finite normal.
+uint PackOctNormal(float3 normal) {
+  const float sum = abs(normal.x) + abs(normal.y) + abs(normal.z);
+  if (!(sum > 1e-20f) || !isfinite(sum)) return 0u;
+  float x = normal.x / sum;
+  float y = normal.y / sum;
+  if (normal.z < 0.f) {
+    const float folded_x = (1.f - abs(y)) * (x >= 0.f ? 1.f : -1.f);
+    y = (1.f - abs(x)) * (y >= 0.f ? 1.f : -1.f);
+    x = folded_x;
+  }
+  const int2 quantized = int2(round(clamp(float2(x, y), -1.f, 1.f) * 32767.f));
+  return (asuint(quantized.x) & 0xFFFFu) | ((asuint(quantized.y) & 0xFFFFu) << 16u);
+}
+
 // The relative index i of the job (raw + base_vertex - min_vertex); 0 past the end or outside the vertices.
 uint RelativeIndex(uint i) {
   const uint index_count = g_gc_c0.z;
@@ -108,7 +126,22 @@ void main(uint3 id : SV_DispatchThreadID) {
 
   if (t < vertex_count) {
     const float4 position = DecodeAttribute(vertex_byte + t * stride + pos_offset, pos_format);
-    StoreTexel(vtx_texel + t, asuint(float4(position.xyz, 1.f)));
+    uint packed_norm = asuint(1.f);
+    if (g_gc_c4.x != GC_NO_UV) {
+      const uint address = vertex_byte + t * stride + g_gc_c4.x;
+      float3 normal;
+      if (g_gc_c4.y == GC_FORMAT_SN16X4) {
+        const uint2 words = uint2(LoadU32(address), LoadU32(address + 4u));
+        normal = max(float3(int3(asint(words.x << 16), asint(words.x), asint(words.y << 16)) >> 16) / 32767.f, -1.f);
+      } else if (g_gc_c4.y == GC_FORMAT_SN8X4) {
+        const uint word = LoadU32(address);
+        normal = max(float3(int3(asint(word << 24), asint(word << 16), asint(word << 8)) >> 24) / 127.f, -1.f);
+      } else {
+        normal = DecodeAttribute(address, g_gc_c4.y).xyz;
+      }
+      packed_norm = PackOctNormal(normal);
+    }
+    StoreTexel(vtx_texel + t, uint4(asuint(position.xyz), packed_norm));
   }
   if (t < index_texels) {
     const uint4 quad = uint4(RelativeIndex(4u * t), RelativeIndex(4u * t + 1u), RelativeIndex(4u * t + 2u), RelativeIndex(4u * t + 3u));

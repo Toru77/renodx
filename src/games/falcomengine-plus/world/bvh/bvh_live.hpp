@@ -163,7 +163,18 @@ struct LiveMeshUpload {
   std::vector<std::array<float, 3>> positions;
   std::vector<uint32_t> indices;
   std::vector<std::array<float, 2>> uvs;  // empty unless the mesh has UVs
+  std::vector<uint32_t> normals;          // A61 P3: PackOctNormal per position; empty unless the mesh has NORMAL0
 };
+
+// A61 P3: a live vertex is {position, asfloat(PackOctNormal)}; 1.f in w when the mesh has no normals. The bits are
+// copied, never computed on, so a NaN pattern stays intact.
+inline void AppendLiveVertices(const LiveMeshUpload& mesh, std::vector<float>* out) {
+  for (size_t i = 0; i < mesh.positions.size(); ++i) {
+    float w = 1.f;
+    if (!mesh.normals.empty()) std::memcpy(&w, &mesh.normals[i], sizeof(w));
+    out->insert(out->end(), {mesh.positions[i][0], mesh.positions[i][1], mesh.positions[i][2], w});
+  }
+}
 
 struct LiveMeshScan {
   uint64_t revision = 0u;
@@ -196,6 +207,7 @@ inline LiveMeshScan ScanLiveMeshes(const BvhDeviceData& data, bool collect_uploa
     upload.positions = mesh.positions;
     upload.indices = mesh.indices;
     upload.uvs = mesh.uvs;
+    upload.normals = mesh.normals;
   }
   return scan;
 }
@@ -406,12 +418,8 @@ inline LiveUploadResult UploadLiveMeshes(
       uv_batch.insert(uv_batch.end(), upload.uvs.begin(), upload.uvs.end());
     }
 
-    for (const auto& position : upload.positions) {
-      vertex_batch.push_back(position[0]);
-      vertex_batch.push_back(position[1]);
-      vertex_batch.push_back(position[2]);
-      vertex_batch.push_back(1.f);
-    }
+    AppendLiveVertices(upload, &vertex_batch);
+    slot.has_normals = !upload.normals.empty();
     index_batch.insert(index_batch.end(), upload.indices.begin(), upload.indices.end());
 #if defined(FALCOM_WINDOWS_HARNESS)
     leaf_batch.insert(leaf_batch.end(), mesh.blas.leaves.begin(), mesh.blas.leaves.end());
@@ -470,6 +478,8 @@ inline LiveUploadResult UploadLiveMeshes(
     }
     // bbox_min.w: uv_offset + 1 for a mesh with UVs, 0 for none (the trace reads UVs only when it is set).
     if (slot.uv_count != 0u) descriptor.bbox_min[3] = static_cast<float>(slot.uv_offset + 1u);
+    // bbox_max.w (A61 P3): 1 when vertex.w holds packed NORMAL0 normals, 0 for none.
+    descriptor.bbox_max[3] = slot.has_normals ? 1.f : 0.f;
     descriptor.build[0] = static_cast<float>(slot.node_offset);
     descriptor.build[1] = 0.f;
     descriptor.build[2] = static_cast<float>(slot.leaf_offset);
@@ -1807,6 +1817,7 @@ inline void CheckLiveBvhOnGpu(reshade::api::device* device, reshade::api::comman
       copy.positions = mesh.positions;
       copy.indices = mesh.indices;
       copy.uvs = mesh.uvs;
+      copy.normals = mesh.normals;
     }
   }
 
@@ -1828,9 +1839,7 @@ inline void CheckLiveBvhOnGpu(reshade::api::device* device, reshade::api::comman
     MeshBlas blas;
     std::vector<float> vertex_values;
     vertex_values.reserve(source->second.positions.size() * 4u);
-    for (const auto& position : source->second.positions) {
-      vertex_values.insert(vertex_values.end(), {position[0], position[1], position[2], 1.f});
-    }
+    AppendLiveVertices(source->second, &vertex_values);
     const bool equal =
         BuildMeshBlas(source->second.positions, source->second.indices, &blas) == nullptr
         && blas.leaves.size() == slot.leaf_count && blas.nodes.size() == slot.node_count

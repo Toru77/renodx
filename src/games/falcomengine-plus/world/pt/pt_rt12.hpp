@@ -468,6 +468,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_refl_normal_gbuffer = values[76];
           pt::g_pt_panel.gpu_refl_normal_cache = values[77];
           pt::g_pt_panel.gpu_refl_normal_geo = values[78];
+          pt::g_pt_panel.gpu_refl_normal_vertex = values[90];
           pt::g_pt_panel.gpu_layered_cache_misses = values[79];
           pt::g_pt_panel.gpu_bindless_hits = values[80];
           pt::g_pt_panel.gpu_legacy_hits = values[81];

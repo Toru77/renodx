@@ -36,6 +36,7 @@ struct Rt12GcMesh {
   uint64_t v_off = 0u, i_off = 0u, u_off = 0u;  // element offsets in the arenas (16, 4 and 8 bytes)
   uint32_t vertex_count = 0u, index_count = 0u;
   bool has_uv = false;
+  bool has_normal = false;  // A61 P3: WorldMeshGPU bbox_max.w
   Microsoft::WRL::ComPtr<ID3D12Resource> blas;
   uint64_t blas_bytes = 0u;
   uint32_t vb_usage = 0u, vb_flags = 0u, ib_usage = 0u, ib_flags = 0u, pos_format = 0u, index_size = 0u;
@@ -315,14 +316,14 @@ inline bool CreateGc(reshade::api::device* device, Rt12State& s, Rt12GcState& gc
     const HRESULT query_hr = native11->CreateQuery(&event_desc, &query);
     if (FAILED(query_hr)) return fail("readback query", query_hr);
   }
-  const auto make_layout = [&](uint32_t srv_count, uint32_t uav_count, reshade::api::pipeline_layout* out) {
+  const auto make_layout = [&](uint32_t srv_count, uint32_t uav_count, uint32_t push_count, reshade::api::pipeline_layout* out) {
     DR srv_range = {0, 0, 0, srv_count, DS::all_compute, 1, DT::shader_resource_view};
     DR uav_range = {0, 0, 0, uav_count, DS::all_compute, 1, DT::unordered_access_view};
     reshade::api::constant_range push_range = {};
     push_range.binding = 0;
     push_range.dx_register_index = 0;
     push_range.dx_register_space = 0;
-    push_range.count = 16;
+    push_range.count = push_count;
     push_range.visibility = DS::all_compute;
     P params[3] = {};
     params[0].type = reshade::api::pipeline_layout_param_type::descriptor_table;
@@ -335,7 +336,7 @@ inline bool CreateGc(reshade::api::device* device, Rt12State& s, Rt12GcState& gc
     params[2].push_constants = push_range;
     return device->create_pipeline_layout(3, params, out);
   };
-  if (!make_layout(1u, 2u, &gc.layout)) return fail("layout", E_FAIL);
+  if (!make_layout(1u, 2u, 20u, &gc.layout)) return fail("layout", E_FAIL);
   if (!device->allocate_descriptor_table(gc.layout, 0, &gc.srv_table)
       || !device->allocate_descriptor_table(gc.layout, 1, &gc.uav_table)) {
     return fail("descriptor tables", E_FAIL);
@@ -437,7 +438,7 @@ inline bool CreateGc(reshade::api::device* device, Rt12State& s, Rt12GcState& gc
   }
   const HRESULT compare_query_hr = native11->CreateQuery(&event_desc, &gc.compare_done);
   if (FAILED(compare_query_hr)) return fail("compare query", compare_query_hr);
-  if (!make_layout(4u, 5u, &gc.inst_layout)) return fail("instance layout", E_FAIL);
+  if (!make_layout(4u, 5u, 16u, &gc.inst_layout)) return fail("instance layout", E_FAIL);
   if (!device->allocate_descriptor_table(gc.inst_layout, 0, &gc.inst_srv_table)
       || !device->allocate_descriptor_table(gc.inst_layout, 1, &gc.inst_uav_table)) {
     return fail("instance descriptor tables", E_FAIL);
@@ -1356,7 +1357,7 @@ inline void OnGcPresent(reshade::api::device* device, reshade::api::command_queu
   const bool readback_free = gc.readback_jobs[present % bvh::kGcReadbackSlots].empty();
   std::vector<bvh::GcJob> range_dispatched;
   std::vector<std::array<uint32_t, 16>> range_words;
-  std::vector<std::array<uint32_t, 16>> decode_words;
+  std::vector<std::array<uint32_t, 20>> decode_words;
   std::vector<bvh::GcDecoded> decoded;
   uint32_t texels_used = 0u;
   std::vector<bvh::GcInstanceDrawGPU> inst_draws;
@@ -1435,7 +1436,9 @@ inline void OnGcPresent(reshade::api::device* device, reshade::api::command_queu
       params.min_vertex = entry.min_vertex;
       params.vtx_texel = texels_used;
       params.idx_texel = texels_used + vertex_count;
-      std::array<uint32_t, 16> words = {};
+      params.normal_offset = entry.normal_offset >= 0 ? static_cast<uint32_t>(entry.normal_offset) : bvh::kGcNoUv;
+      params.normal_format = entry.normal_format;
+      std::array<uint32_t, 20> words = {};
       std::memcpy(words.data(), &params, sizeof(params));
       decode_words.push_back(words);
       bvh::GcDecoded done;
@@ -1444,6 +1447,7 @@ inline void OnGcPresent(reshade::api::device* device, reshade::api::command_queu
       done.vertex_count = vertex_count;
       done.index_count = index_count;
       done.has_uv = has_uv;
+      done.has_normal = entry.normal_offset >= 0;
       done.vtx_texel = params.vtx_texel;
       done.idx_texel = params.idx_texel;
       done.uv_texel = params.idx_texel + (index_count + 3u) / 4u;
@@ -1504,8 +1508,8 @@ inline void OnGcPresent(reshade::api::device* device, reshade::api::command_queu
       const reshade::api::descriptor_table_update uav_update = {gc.uav_table, 0, 0, 2, DT::unordered_access_view, decode_views};
       device->update_descriptor_tables(1, &uav_update);
       cmd_list->bind_descriptor_tables(DS::all_compute, gc.layout, 0, 2, tables);
-      for (const std::array<uint32_t, 16>& words : decode_words) {
-        cmd_list->push_constants(DS::all_compute, gc.layout, 2, 0, 16, words.data());
+      for (const std::array<uint32_t, 20>& words : decode_words) {
+        cmd_list->push_constants(DS::all_compute, gc.layout, 2, 0, 20, words.data());
         const uint32_t loops = (std::max)(words[12], (words[2] + 3u) / 4u);
         const uint32_t groups = (loops + 63u) / 64u;
         cmd_list->dispatch((std::min)(groups, 65535u), (groups + 65534u) / 65535u, 1u);
@@ -1586,7 +1590,8 @@ inline void OnGcPresent(reshade::api::device* device, reshade::api::command_queu
       if (alpha_foliage && slice != bvh_data->alpha.slot_of_uid.end() && gc_mesh != gc.meshes.end()) {
         const Rt12GcMesh& mesh = gc_mesh->second;
         float words16[16] = {};
-        if (Rt12GcMeshWords(mesh.v_off, mesh.vertex_count, mesh.i_off, mesh.index_count, mesh.has_uv, mesh.u_off, words16)) {
+        if (Rt12GcMeshWords(mesh.v_off, mesh.vertex_count, mesh.i_off, mesh.index_count, mesh.has_uv, mesh.u_off, mesh.has_normal,
+                            words16)) {
           material_words[slot] |= (slice->second + 1u) & bvh::kGcMaterialSliceMask;
         } else {
           gc.alpha_inexact += 1u;
@@ -1759,6 +1764,7 @@ inline void OnGcPresent(reshade::api::device* device, reshade::api::command_queu
     mesh.vertex_count = source.vertex_count;
     mesh.index_count = source.index_count;
     mesh.has_uv = source.has_uv;
+    mesh.has_normal = source.has_normal;
     mesh.vb_usage = source.vb_usage;
     mesh.vb_flags = source.vb_flags;
     mesh.ib_usage = source.ib_usage;
@@ -2108,7 +2114,8 @@ inline void OnGcPresent(reshade::api::device* device, reshade::api::command_queu
       const auto mesh_it = gc.meshes.find(scene_slot_keys[slot]);
       if (mesh_it == gc.meshes.end()) continue;
       const Rt12GcMesh& mesh = mesh_it->second;
-      Rt12GcMeshWords(mesh.v_off, mesh.vertex_count, mesh.i_off, mesh.index_count, mesh.has_uv, mesh.u_off, &g_rt12_gc_scene.meshes[slot * 16u]);
+      Rt12GcMeshWords(mesh.v_off, mesh.vertex_count, mesh.i_off, mesh.index_count, mesh.has_uv, mesh.u_off, mesh.has_normal,
+                      &g_rt12_gc_scene.meshes[slot * 16u]);
       g_rt12_gc_scene.addresses[slot] = (mesh.blas != nullptr ? mesh.blas->GetGPUVirtualAddress() : 0u);
     }
     g_rt12_gc_scene.version = ++g_rt12_gc_epoch;

@@ -145,6 +145,7 @@ struct LiveMeshSlot {
   // UV arena range (one float2 per vertex); uv_count 0 = the mesh has no UVs.
   uint32_t uv_offset = 0u;
   uint32_t uv_count = 0u;
+  bool has_normals = false;  // A61 P3: vertex.w holds packed NORMAL0 normals (WorldMeshGPU bbox_max.w)
 };
 
 struct LiveBvhStats {

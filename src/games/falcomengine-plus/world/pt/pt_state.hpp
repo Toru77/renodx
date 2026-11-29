@@ -194,6 +194,7 @@ struct PtPanel {
   uint32_t gpu_cache_fine_hits = 0u, gpu_cache_coarse_hits = 0u, gpu_cache_far_hits = 0u, gpu_emissive_hits = 0u;  // A52: counters 70-73
   uint32_t gpu_calib_dark_skips = 0u, gpu_mean_tint_applied = 0u;  // A53: counters 74-75
   uint32_t gpu_refl_normal_gbuffer = 0u, gpu_refl_normal_cache = 0u, gpu_refl_normal_geo = 0u;  // A53: counters 76-78
+  uint32_t gpu_refl_normal_vertex = 0u;  // A61 P3: counter 90
   uint32_t gpu_layered_cache_misses = 0u;  // A53: counter 79
   uint32_t gpu_bindless_hits = 0u, gpu_legacy_hits = 0u, gpu_bindless_invalid = 0u, gpu_bindless_lod_sum = 0u;  // A55 M2: counters 80-83
   uint32_t water_bindless_hits = 0u, water_legacy_hits = 0u, water_bindless_invalid = 0u, water_bindless_lod_sum = 0u;
@@ -337,8 +338,8 @@ inline void DrawPtPanel() {
               static_cast<unsigned long long>(p.bindless_staging_pending), static_cast<unsigned long long>(p.bindless_staging_bytes),
               static_cast<unsigned long long>(p.bindless_staging_deferred), static_cast<unsigned long long>(p.bindless_upload_failures),
               static_cast<unsigned long long>(p.bindless_cooldown_skipped));
-  ImGui::Text("refl normal: gbuffer %u; cache %u; geo %u", p.gpu_refl_normal_gbuffer, p.gpu_refl_normal_cache,
-              p.gpu_refl_normal_geo);
+  ImGui::Text("refl normal: gbuffer %u; cache %u; vertex %u; geo %u", p.gpu_refl_normal_gbuffer, p.gpu_refl_normal_cache,
+              p.gpu_refl_normal_vertex, p.gpu_refl_normal_geo);
   ImGui::Text("energy by length: 2 / 3 / 4-5 / 6+: %u / %u / %u / %u", p.gpu_energy_len2, p.gpu_energy_len3,
               p.gpu_energy_len4_5, p.gpu_energy_len6plus);
   ImGui::Text("first hit (PT SHARC view): cached lum %u | traced lum %u", p.gpu_sharc_first_hit_cached_lum,

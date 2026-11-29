@@ -232,7 +232,8 @@ inline std::string SerializePtReport() {
       << p.gpu_cache_far_hits << "; emissive refl hits " << p.gpu_emissive_hits << "\n";
   out << "atlas calib: dark skips " << p.gpu_calib_dark_skips << "; mean tint applied " << p.gpu_mean_tint_applied
       << "; layered cache misses " << p.gpu_layered_cache_misses << "\n";
-  out << "refl normal: gbuffer " << p.gpu_refl_normal_gbuffer << "; cache " << p.gpu_refl_normal_cache << "; geo "
+  out << "refl normal: gbuffer " << p.gpu_refl_normal_gbuffer << "; cache " << p.gpu_refl_normal_cache << "; vertex "
+      << p.gpu_refl_normal_vertex << "; geo "
       << p.gpu_refl_normal_geo << "\n";
   out << "water trace: exact " << p.water_gpu_exact << "; misses " << p.water_gpu_misses << "; atlas " << p.water_atlas_hits
       << "; atlas cache " << p.water_atlas_cache_hits << "; calib applied " << p.water_calib_applied << "; layered cache "
