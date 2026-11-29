@@ -393,7 +393,7 @@ enum class PoolNormalVerdict : uint8_t {
 };
 
 inline constexpr uint32_t kPoolLayoutElementsMax = 16u;
-inline constexpr uint32_t kPoolVbSlotsMax = 4u;
+inline constexpr uint32_t kPoolVbSlotsMax = 8u;
 
 struct PoolLayoutElement {
   char semantic[12] = {};
@@ -1274,6 +1274,9 @@ struct PoolStats {
   uint64_t uv_refresh_queued = 0u;
   uint64_t uv_refresh_done = 0u;         // appended in RefreshLiveMeshUvs
   uint64_t uv_refresh_mismatch = 0u;
+  uint64_t uv_refresh_mismatch_range = 0u;     // A63 M3: buckets of uv_refresh_mismatch (copy range refused)
+  uint64_t uv_refresh_mismatch_decode = 0u;    // vertex decode failed
+  uint64_t uv_refresh_mismatch_vertices = 0u;  // decoded vertices differ from the mesh, or nothing to fill
   uint64_t uv_refresh_skipped = 0u;      // no live slot for the uid, or its slot already has UVs
   uint64_t normal_refresh_pool = 0u;     // A62 M2: normals filled into a pool mesh (uv refresh or dedup promotion)
   uint64_t normal_refresh_done = 0u;     // live slots whose vertex.w was rewritten (RefreshLiveMeshUvs)
@@ -4344,6 +4347,7 @@ inline uint32_t ReservePoolMeshCopies(
       keys.erase(keys.begin() + static_cast<std::ptrdiff_t>(index));
       if (request.uv_refresh) {
         g_pool.stats.uv_refresh_mismatch += 1u;
+        g_pool.stats.uv_refresh_mismatch_range += 1u;
         requests->erase(key);
       } else {
         FailPoolMesh(requests->find(key), error);
@@ -6366,9 +6370,10 @@ inline const char* ApplyOrVerifyPoolMesh(
 
 // Caller holds g_pool.mutex. A UV refresh only fills the existing mesh's missing UVs (atlas draws) and NORMAL0
 // normals (A62 M2) when the decoded vertices match it at both ends; it never changes the mesh's key, uid,
-// positions, indices or BLAS.
+// positions, indices or BLAS. A refused over-cap refresh (uv stream skipped) is not a mismatch: it stays retryable.
 inline const char* ApplyPoolUvRefresh(
-    std::unordered_map<uint64_t, PoolMeshRequest>::iterator request, const PoolDecodedMesh& decoded) {
+    std::unordered_map<uint64_t, PoolMeshRequest>::iterator request, const PoolDecodedMesh& decoded,
+    bool over_cap = false) {
   const PoolMeshRequest& queued = request->second;
   const auto mesh_it = g_pool.mesh_by_key.find(queued.mesh_key);
   bool accepted = mesh_it != g_pool.mesh_by_key.end();
@@ -6396,7 +6401,10 @@ inline const char* ApplyPoolUvRefresh(
       g_pool.uv_refreshed_uids.insert(mesh.uid);
     }
   }
-  if (!accepted) g_pool.stats.uv_refresh_mismatch += 1u;
+  if (!accepted && !over_cap) {
+    g_pool.stats.uv_refresh_mismatch += 1u;
+    g_pool.stats.uv_refresh_mismatch_vertices += 1u;
+  }
   g_pool.uv_refresh_requests.erase(request);
   return accepted ? "uvs refreshed" : "uv refresh discarded (vertices differ)";
 }
@@ -6546,7 +6554,7 @@ inline void ResolvePoolSlot(reshade::api::device* device, uint32_t slot_index) {
         job.stride = queued.draw.vb_stride;
         job.pos_offset = queued.pos_offset;
         job.pos_format = queued.pos_format;
-        job.uv_offset = job.uv_refresh || g_pool.alpha_keys.count(queued.mesh_key) != 0u ? queued.uv_offset : -1;
+        job.uv_offset = job.uv_refresh || queued.atlas_only || g_pool.alpha_keys.count(queued.mesh_key) != 0u ? queued.uv_offset : -1;
         job.uv_format = queued.uv_format;
         job.normal_offset = queued.normal_offset;
         job.normal_format = queued.normal_format;
@@ -6816,6 +6824,7 @@ inline void ResolvePoolSlot(reshade::api::device* device, uint32_t slot_index) {
       } else if (job.error != nullptr) {
         if (job.uv_refresh) {
           g_pool.stats.uv_refresh_mismatch += 1u;
+          g_pool.stats.uv_refresh_mismatch_decode += 1u;
           requests->erase(job.copy.mesh_key);
           outcome = "uv refresh discarded (decode failed)";
         } else {
@@ -6841,7 +6850,7 @@ inline void ResolvePoolSlot(reshade::api::device* device, uint32_t slot_index) {
             // Atlas-only work finishes without the separate UV stream; alpha requests still fail.
             const PoolCpuTimer cpu_timer{&g_pool.cpu_capture_us};
             if (job.uv_refresh) {
-              ApplyPoolUvRefresh(requests->find(job.copy.mesh_key), job.mesh);
+              ApplyPoolUvRefresh(requests->find(job.copy.mesh_key), job.mesh, true);
             } else {
               ApplyOrVerifyPoolMesh(requests->find(job.copy.mesh_key), job.mesh, PoolIndexSignature(job.indices), frame,
                                     &warning_lines);
@@ -8755,6 +8764,9 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
   out << "\n  ], \"uv_refresh_queued\": " << stats.uv_refresh_queued
       << ", \"uv_refresh_done\": " << stats.uv_refresh_done
       << ", \"uv_refresh_mismatch\": " << stats.uv_refresh_mismatch
+      << ", \"uv_refresh_mismatch_range\": " << stats.uv_refresh_mismatch_range
+      << ", \"uv_refresh_mismatch_decode\": " << stats.uv_refresh_mismatch_decode
+      << ", \"uv_refresh_mismatch_vertices\": " << stats.uv_refresh_mismatch_vertices
       << ", \"uv_refresh_skipped\": " << stats.uv_refresh_skipped
       << ", \"normal_refresh_pool\": " << stats.normal_refresh_pool
       << ", \"normal_refresh_done\": " << stats.normal_refresh_done
