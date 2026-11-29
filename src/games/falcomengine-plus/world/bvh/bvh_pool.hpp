@@ -1280,6 +1280,8 @@ struct PoolStats {
   uint64_t meshes_with_normals = 0u;     // gauges from SyncLiveAlbedo: static pool meshes with NORMAL0 (of albedo_meshes_total)
   uint64_t live_meshes_with_normals = 0u;  // live slots with has_normals
   std::array<uint64_t, static_cast<size_t>(PoolNormalVerdict::Count)> normal_verdicts = {};  // per queued mesh/refresh request
+  uint64_t normals_cpu_smooth = 0u;      // A63 M2: static meshes whose normals came from positions + indices
+  uint64_t normals_vb = 0u;              // A63 M2: static meshes whose normals came from a decoded NORMAL0 stream
   uint64_t planar_trait_draws = 0u;      // atlas-only draws with kTraitPlanarAlbedo (direct + indirect)
   uint64_t planar_fail_cb_offset = 0u;   // planar read failed: non-zero b5 CB offset
   uint64_t planar_fail_read = 0u;        // planar read failed: b5 ReadTrackedCbBytes
@@ -5911,6 +5913,44 @@ inline const char* ApplyPoolMesh(
     world_mesh.positions = std::move(mesh.positions);
     world_mesh.uvs = std::move(mesh.uvs);
     world_mesh.normals = std::move(mesh.normals);
+    const bool static_mesh = alpha_key == g_pool.alpha_keys.end() && g_pool.dynamic_keys.count(mesh_key) == 0u;
+    if (static_mesh && world_mesh.normals.size() == world_mesh.positions.size() && !world_mesh.normals.empty()) {
+      g_pool.stats.normals_vb += 1u;
+    } else if (static_mesh && !world_mesh.positions.empty() && !mesh.triangles.empty()) {
+      // A63 M2: angle-weighted smooth normals. Decoded vertices keep the source index split, so authored hard
+      // creases (split vertices) stay hard; only shared indices are smoothed.
+      std::vector<std::array<float, 3>> accumulated(world_mesh.positions.size(), {0.f, 0.f, 0.f});
+      for (const auto& triangle : mesh.triangles) {
+        if (triangle[0] >= accumulated.size() || triangle[1] >= accumulated.size() || triangle[2] >= accumulated.size()) continue;
+        const std::array<float, 3>* corners[3] = {&world_mesh.positions[triangle[0]], &world_mesh.positions[triangle[1]],
+                                                  &world_mesh.positions[triangle[2]]};
+        float edges[3][3] = {};
+        for (int e = 0; e < 3; ++e) {
+          for (int c = 0; c < 3; ++c) edges[e][c] = (*corners[(e + 1) % 3])[c] - (*corners[e])[c];
+        }
+        const float face[3] = {edges[0][1] * edges[2][2] - edges[0][2] * edges[2][1],
+                               edges[0][2] * edges[2][0] - edges[0][0] * edges[2][2],
+                               edges[0][0] * edges[2][1] - edges[0][1] * edges[2][0]};
+        const float face_length = std::sqrt(face[0] * face[0] + face[1] * face[1] + face[2] * face[2]);
+        if (!(face_length > 1e-20f) || !std::isfinite(face_length)) continue;
+        for (int v = 0; v < 3; ++v) {
+          // Corner v lies between outgoing edge v and incoming edge v-1 (reversed).
+          const float* outgoing = edges[v];
+          const float* incoming = edges[(v + 2) % 3];
+          const float dot = -(outgoing[0] * incoming[0] + outgoing[1] * incoming[1] + outgoing[2] * incoming[2]);
+          const float lengths = std::sqrt((outgoing[0] * outgoing[0] + outgoing[1] * outgoing[1] + outgoing[2] * outgoing[2])
+                                          * (incoming[0] * incoming[0] + incoming[1] * incoming[1] + incoming[2] * incoming[2]));
+          if (!(lengths > 1e-20f)) continue;
+          const float angle = std::acos((std::clamp)(dot / lengths, -1.f, 1.f));
+          std::array<float, 3>& target = accumulated[triangle[v]];
+          for (int c = 0; c < 3; ++c) target[c] += face[c] * (angle / face_length);
+        }
+      }
+      world_mesh.normals.clear();
+      world_mesh.normals.reserve(accumulated.size());
+      for (const auto& normal : accumulated) world_mesh.normals.push_back(PackOctNormal(normal.data()));
+      g_pool.stats.normals_cpu_smooth += 1u;
+    }
     world_mesh.uv_slot = origin != nullptr ? origin->uv.slot : 0u;
     world_mesh.indices.reserve(mesh.triangles.size() * 3u);
     for (const auto& triangle : mesh.triangles) {
@@ -8720,6 +8760,7 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
       << ", \"normal_refresh_done\": " << stats.normal_refresh_done
       << ", \"meshes_with_normals\": " << stats.meshes_with_normals
       << ", \"live_meshes_with_normals\": " << stats.live_meshes_with_normals
+      << ", \"normals_cpu_smooth\": " << stats.normals_cpu_smooth << ", \"normals_vb\": " << stats.normals_vb
       << ", \"normal0_verdicts\": {";
   for (size_t v = 0; v < stats.normal_verdicts.size(); ++v) {
     out << (v != 0u ? ", " : "") << "\"" << PoolNormalVerdictName(static_cast<PoolNormalVerdict>(v)) << "\": "
