@@ -526,6 +526,14 @@ struct PoolPlanarAlbedo {
   uint32_t swizzle = 0u;  // cb_tex_swizzle bit 0
 };
 
+// A63: the material of a non-alpha atlas-only static draw key beyond t0 (alpha keys keep theirs in WorldMesh::alpha_state).
+struct PoolStaticAlbedo {
+  float scroll[2] = {};   // cb_local.uvScroll0_g
+  uint32_t swizzle = 0u;  // bit 0 cb_tex_swizzle, bits 1..4 s0 address U/V, bit 6 kTraitWorldScaleUv
+  float tint[3] = {1.f, 1.f, 1.f};  // cb_local.diffuseMapColor0_g
+  bool tinted = false;    // the tint was read (the pixel shader uses diffuseMapColor0_g)
+};
+
 // One live albedo-only source copy, for the dump only (published by SyncLiveAlbedo under the pool lock).
 struct PoolAlbedoSourceDump {
   uint64_t id = 0u;
@@ -910,6 +918,8 @@ struct PoolIndirectAlpha {
   PoolPlanarAlbedo planar;
   bool planar_valid = false;
   bool multilayer = false;  // A51: the pixel shader has kTraitMultiLayerAlbedo
+  PoolStaticAlbedo static_albedo;
+  bool static_valid = false;
 };
 
 struct PoolStagingSlot {
@@ -1732,6 +1742,7 @@ struct PoolState {
   std::unordered_map<uint64_t, PoolCharacterAlbedo> albedo_character_keys;  // A44b: character albedo key -> its last use
   std::unordered_map<uint64_t, PoolPlanarAlbedo> albedo_planar_keys;  // A43d: planar static draw key -> density and swizzle
   std::unordered_set<uint64_t> albedo_multilayer_keys;  // A51: atlas-only draw keys whose PS has kTraitMultiLayerAlbedo
+  std::unordered_map<uint64_t, PoolStaticAlbedo> albedo_static_keys;  // A63: atlas-only draw key -> scroll, swizzle, tint
   std::vector<PoolAlbedoSourceDump> albedo_live_list;  // dump-only copy of the live albedo-only sources
   std::unordered_set<uint64_t> alpha_indirect_keys;  // keys of indirect alpha draws attached to their source (resolve)
   PoolAlphaDumpMaps alpha_maps;  // dump-only copies of the atlas maps (SyncLiveAlpha)
@@ -3132,6 +3143,59 @@ inline bool ReadPoolPlanarAlbedo(
   }
   out->swizzle &= 1u;  // the shader reads bit 0 only
   count_result(nullptr);
+  return true;
+}
+
+// A63: reads the material an atlas-only static draw applies beyond t0: b5 uvScroll0_g and (when the pixel shader uses it)
+// diffuseMapColor0_g, b10 swizzle bit 0, s0 address modes (bits 1..4, coded as in deform_live.hpp) and swizzle bit 6 when
+// the vertex shader scales TEXCOORD0 by the instance world scale. False when b5 or b10 is not readable.
+inline bool ReadPoolStaticAlbedo(
+    reshade::api::command_list* cmd_list,
+    const WorldCommandListData& cl_data,
+    const DrawRecord& draw,
+    const contract::ShaderTraits& ps_traits,
+    PoolStaticAlbedo* out) {
+  *out = {};
+  const reshade::api::resource material = cl_data.ps_cb[contract::kAlphaMaterialSlot];
+  if (material.handle == 0u || cl_data.ps_cb_offset[contract::kAlphaMaterialSlot] != 0u
+      || !ReadTrackedCbBytes(cmd_list, material, out->scroll, sizeof(out->scroll), contract::kAlphaUvScrollOffset)) {
+    *out = {};
+    return false;
+  }
+  if (ps_traits.diffuse_color_offset >= 0) {
+    out->tinted = ReadTrackedCbBytes(cmd_list, material, out->tint, sizeof(out->tint),
+                                     static_cast<uint64_t>(ps_traits.diffuse_color_offset));
+    if (!out->tinted) std::fill(std::begin(out->tint), std::end(out->tint), 1.f);
+  }
+  const reshade::api::resource swizzle_cb = cl_data.ps_cb[contract::kAlphaSwizzleSlot];
+  if (swizzle_cb.handle != 0u
+      && (cl_data.ps_cb_offset[contract::kAlphaSwizzleSlot] != 0u
+          || !ReadTrackedCbBytes(cmd_list, swizzle_cb, &out->swizzle, sizeof(uint32_t)))) {
+    *out = {};
+    return false;
+  }
+  out->swizzle &= 1u;  // the shader reads bit 0 only
+  // s0 pairs with t0; no bound sampler is the D3D11 default (clamp). Codes: 0 wrap, 1 mirror, 2 clamp or border, 3 mirror once.
+  uint32_t address_u = 2u;
+  uint32_t address_v = 2u;
+  ID3D11SamplerState* sampler = nullptr;
+  if (auto* context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()); context != nullptr) {  // NOLINT(performance-no-int-to-ptr)
+    context->PSGetSamplers(contract::kAlphaTexSlot, 1u, &sampler);
+  }
+  if (sampler != nullptr) {
+    D3D11_SAMPLER_DESC desc = {};
+    sampler->GetDesc(&desc);
+    sampler->Release();
+    const auto address_code = [](D3D11_TEXTURE_ADDRESS_MODE mode) -> uint32_t {
+      if (mode == D3D11_TEXTURE_ADDRESS_WRAP) return 0u;
+      if (mode == D3D11_TEXTURE_ADDRESS_MIRROR) return 1u;
+      return (mode == D3D11_TEXTURE_ADDRESS_MIRROR_ONCE ? 3u : 2u);
+    };
+    address_u = address_code(desc.AddressU);
+    address_v = address_code(desc.AddressV);
+  }
+  out->swizzle |= (address_u << 1) | (address_v << 3);
+  if ((contract::LookupVertexTraits(draw.vs_pipeline).flags & contract::kTraitWorldScaleUv) != 0u) out->swizzle |= 64u;
   return true;
 }
 // Verdict of one camera sighting (NotePoolMotion). Unknown: no evidence either way.
@@ -4869,10 +4933,13 @@ inline void OnPoolScanDraw(
   bool planar_read = false;
   bool planar_new = false;
   bool multilayer = false;
+  PoolStaticAlbedo static_albedo;
+  bool static_read = false;
   if (atlas_only && alpha_material.view != 0u) {
     const contract::ShaderTraits ps_traits = contract::LookupPixelTraits(draw.ps_pipeline);
     planar_read = ReadPoolPlanarAlbedo(cmd_list, *cl_data, ps_traits, &planar);
     multilayer = (ps_traits.flags & contract::kTraitMultiLayerAlbedo) != 0u;
+    static_read = ReadPoolStaticAlbedo(cmd_list, *cl_data, draw, ps_traits, &static_albedo);
   }
   PoolVertexBuffers vbs;
   // The stream keys this draw's copies (PoolBufferKey), so it stays the capture's: a non-atlas camera draw refreshes
@@ -4933,6 +5000,7 @@ inline void OnPoolScanDraw(
             g_pool.stats.planar_registered += 1u;
           }
         }
+        if (static_read) g_pool.albedo_static_keys.insert_or_assign(mesh_key, static_albedo);
       }
       QueuePoolUvRefresh(mesh_key, draw.vs_hash, draw, uv, atlas_only && !planar_read);
     }
@@ -5183,10 +5251,13 @@ inline void OnPoolScanIndirectDraw(
   PoolPlanarAlbedo planar;
   bool planar_valid = false;
   bool multilayer = false;
+  PoolStaticAlbedo static_albedo;
+  bool static_valid = false;
   if (atlas_only && alpha_material.view != 0u) {
     const contract::ShaderTraits ps_traits = contract::LookupPixelTraits(draw.ps_pipeline);
     planar_valid = ReadPoolPlanarAlbedo(cmd_list, *cl_data, ps_traits, &planar);
     multilayer = (ps_traits.flags & contract::kTraitMultiLayerAlbedo) != 0u;
+    static_valid = ReadPoolStaticAlbedo(cmd_list, *cl_data, draw, ps_traits, &static_albedo);
   }
   PoolVertexBuffers vbs;
   const bool vbs_known = (gate.alpha_material || atlas_draw) && CollectPoolVertexBuffers(cmd_list, &vbs);
@@ -5331,7 +5402,9 @@ inline void OnPoolScanIndirectDraw(
                                        .albedo_texture = 0u,
                                        .planar = planar,
                                        .planar_valid = planar_valid,
-                                       .multilayer = multilayer});
+                                       .multilayer = multilayer,
+                                       .static_albedo = static_albedo,
+                                       .static_valid = static_valid});
         alpha_refs[alpha_ref_count++] = {g_pool.write_slot, copy.alpha_index};
         // A58: the keyless capture serves a known non-empty draw whose key is not mapped yet; a first sighting or a
         // culled draw is left to the resolve and its retry, so no mirror is captured for args that never map a key.
@@ -5472,6 +5545,7 @@ inline void InvalidatePoolMeshKey(uint64_t mesh_key) {
   g_pool.albedo_material_keys.erase(mesh_key);
   g_pool.albedo_planar_keys.erase(mesh_key);
   g_pool.albedo_multilayer_keys.erase(mesh_key);
+  g_pool.albedo_static_keys.erase(mesh_key);
   g_pool.alpha_indirect_keys.erase(mesh_key);
   g_pool.wind_keys.erase(mesh_key);
   g_pool.wind_sway.erase(mesh_key);
@@ -6916,6 +6990,9 @@ inline void ResolvePoolSlot(reshade::api::device* device, uint32_t slot_index) {
                   alpha_side->planar.density, " swizzle ", alpha_side->planar.swizzle));
             }
           }
+          if (mesh_key != 0u && alpha_side->static_valid) {
+            g_pool.albedo_static_keys.insert_or_assign(mesh_key, alpha_side->static_albedo);
+          }
         }
         if ((copy.pass & kPoolPassCamera) != 0u) {
           QueuePoolUvRefresh(mesh_key, copy.vs_hash, record, side_uv, atlas_only && !alpha_side->planar_valid);
@@ -7412,6 +7489,7 @@ inline void ResetWorldPool() {
   g_pool.albedo_character_keys.clear();
   g_pool.albedo_planar_keys.clear();
   g_pool.albedo_multilayer_keys.clear();
+  g_pool.albedo_static_keys.clear();
   g_pool.albedo_sliced_textures.clear();
   g_pool.albedo_key_texture.clear();
   g_pool.albedo_dead_textures.clear();

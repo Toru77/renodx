@@ -88,7 +88,7 @@ struct AlbedoMaterialGPU {
   uint32_t bindless_slot = 0u;  // A55: heap index of the texture's bindless mirror (0 = none); UVs come from bbox_min.w
   float planar = 0.f;     // A43d: planarMap0Density_g of a world-XZ mapped material (0 = mesh or captured UVs)
   uint32_t bindless_meta = 0u;  // A55: PackBindlessAlbedoMeta (mip count, top width and height), 0 = none
-  uint32_t pad = 0u;
+  uint32_t tint = 0u;  // A63: diffuseMapColor0_g, 10 bits per channel over [0, 4] (r bits 0..9), bit 30 set when present; 0 = untinted
 };
 static_assert(sizeof(AlbedoMaterialGPU) == 32u, "AlbedoMaterialGPU is 32 bytes");
 
@@ -114,7 +114,7 @@ struct AlbedoSliceTable {
   }
 };
 
-// One entry per distinct (slice, scroll, swizzle, planar), addressed by material index + 1 in the instance header.
+// One entry per distinct (slice, scroll, swizzle, planar, tint), addressed by material index + 1 in the instance header.
 struct AlbedoMaterialTable {
   struct Entry {
     AlbedoMaterialGPU gpu = {};
@@ -127,12 +127,12 @@ struct AlbedoMaterialTable {
   // Adds a reference to a matching entry, or claims a free index for a new one; -1 when the table is full.
   // A55: keyed by the atlas slice and the bindless mirror slot together (dual keying), so either path can address it.
   int32_t FindOrInsert(uint32_t slice, const float scroll[2], uint32_t swizzle, float planar, uint32_t bindless_slot,
-                       uint32_t bindless_meta) {
+                       uint32_t bindless_meta, uint32_t tint) {
     for (uint32_t i = 0u; i < kAlbedoMaterials; ++i) {
       const Entry& entry = entries[i];
       if (entry.refs != 0u && entry.gpu.slice == slice && entry.gpu.scroll[0] == scroll[0]
           && entry.gpu.scroll[1] == scroll[1] && entry.gpu.swizzle == swizzle && entry.gpu.planar == planar
-          && entry.gpu.bindless_slot == bindless_slot && entry.gpu.bindless_meta == bindless_meta) {
+          && entry.gpu.bindless_slot == bindless_slot && entry.gpu.bindless_meta == bindless_meta && entry.gpu.tint == tint) {
         entries[i].refs += 1u;
         return static_cast<int32_t>(i);
       }
@@ -141,7 +141,7 @@ struct AlbedoMaterialTable {
       Entry& entry = entries[i];
       if (entry.refs != 0u) continue;
       entry.gpu = {.slice = slice, .scroll = {scroll[0], scroll[1]}, .swizzle = swizzle, .bindless_slot = bindless_slot,
-                   .planar = planar, .bindless_meta = bindless_meta};
+                   .planar = planar, .bindless_meta = bindless_meta, .tint = tint};
       entry.refs = 1u;
       used += 1u;
       return static_cast<int32_t>(i);

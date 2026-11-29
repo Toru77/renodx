@@ -29,22 +29,24 @@
 namespace falcom_world::contract {
 
 // ShaderTraits::flags.
-inline constexpr uint8_t kTraitVisibilityLayout = 1u;  // vertex: instance element has the color/param contract layout
-inline constexpr uint8_t kTraitNearFade = 2u;          // pixel: applies the map-object near fade (UsesContractNearFade)
-inline constexpr uint8_t kTraitCameraView = 4u;        // vertex: projects with the scene camera (VsView::Camera)
-inline constexpr uint8_t kTraitLightView = 8u;         // vertex: projects with the light (VsView::Light)
-inline constexpr uint8_t kTraitAlphaMaterial = 16u;   // pixel: alpha-tested with the contract texture/material layout
-inline constexpr uint8_t kTraitAlbedoTexture = 32u;   // pixel: declares the contract base colour texture t0 (kAlphaTexSlot)
-inline constexpr uint8_t kTraitPlanarAlbedo = 64u;    // pixel: maps t0 in world XZ by cb_local.planarMap0Density_g (A43d)
-inline constexpr uint8_t kTraitMultiLayerAlbedo = 128u;  // pixel: blends further t0 layers (planarMap1/2Density_g, diffuseMapColor1/2_g; A51)
+inline constexpr uint16_t kTraitVisibilityLayout = 1u;  // vertex: instance element has the color/param contract layout
+inline constexpr uint16_t kTraitNearFade = 2u;          // pixel: applies the map-object near fade (UsesContractNearFade)
+inline constexpr uint16_t kTraitCameraView = 4u;        // vertex: projects with the scene camera (VsView::Camera)
+inline constexpr uint16_t kTraitLightView = 8u;         // vertex: projects with the light (VsView::Light)
+inline constexpr uint16_t kTraitAlphaMaterial = 16u;   // pixel: alpha-tested with the contract texture/material layout
+inline constexpr uint16_t kTraitAlbedoTexture = 32u;   // pixel: declares the contract base colour texture t0 (kAlphaTexSlot)
+inline constexpr uint16_t kTraitPlanarAlbedo = 64u;    // pixel: maps t0 in world XZ by cb_local.planarMap0Density_g (A43d)
+inline constexpr uint16_t kTraitMultiLayerAlbedo = 128u;  // pixel: blends further t0 layers (planarMap1/2Density_g, diffuseMapColor1/2_g; A51)
+inline constexpr uint16_t kTraitWorldScaleUv = 256u;  // vertex: rigid camera VS scaling TEXCOORD0 by instance world scale (sqrt; A63)
 
 struct ShaderTraits {
   uint8_t cls = 0u;    // VsClass or PsClass, by the map it lives in
-  uint8_t flags = 0u;  // kTrait* bits
+  uint16_t flags = 0u;  // kTrait* bits
   uint32_t hash = 0u;  // CRC32 of the bytecode seen at creation; keys the wind layout table (ReadPoolWindInputs)
   uint8_t alpha_reason = 0u;      // AlphaMaterialReason, AlphaTested pixel shaders only (dumps)
   int16_t alpha_offset = -1;      // threshold variable offset, -1 when not found (dumps)
   int16_t planar_offset = -1;     // kTraitPlanarAlbedo: byte offset of planarMap0Density_g in b5
+  int16_t diffuse_color_offset = -1;  // byte offset of the used diffuseMapColor0_g tint in b5, -1 when absent
 };
 
 // Bytecode and output signature of a deforming vertex shader
@@ -53,7 +55,7 @@ struct ShaderTraits {
 struct ShaderCode {
   uint32_t hash = 0u;
   uint8_t cls = 0u;
-  uint8_t flags = 0u;
+  uint16_t flags = 0u;
   std::vector<uint8_t> bytecode;
   std::vector<dxbc::SignatureElement> outputs;
 };
@@ -110,6 +112,10 @@ inline void OnInitPipelineClassify(
       const VsView view = ClassifyVertexView(reflection);
       if (view == VsView::Camera) traits.flags |= kTraitCameraView;
       if (view == VsView::Light) traits.flags |= kTraitLightView;
+      if (traits.cls == static_cast<uint8_t>(VsClass::Rigid) && view == VsView::Camera && reflection.has_sqrt
+          && reflection.HasInput("TEXCOORD", 0u)) {
+        traits.flags |= kTraitWorldScaleUv;
+      }
     } else if (UsesContractNearFade(reflection)) {
       traits.flags |= kTraitNearFade;
     }
@@ -125,6 +131,10 @@ inline void OnInitPipelineClassify(
               && (variable.name == "planarMap1Density_g" || variable.name == "planarMap2Density_g"
                   || variable.name == "diffuseMapColor1_g" || variable.name == "diffuseMapColor2_g")) {
             traits.flags |= kTraitMultiLayerAlbedo;
+          }
+          if (variable.name == "diffuseMapColor0_g" && variable.used && variable.offset % 4u == 0u
+              && variable.offset + 3u * sizeof(float) <= layout->size) {
+            traits.diffuse_color_offset = static_cast<int16_t>(variable.offset);
           }
           if (variable.name != "planarMap0Density_g" || !variable.used || variable.offset % 4u != 0u
               || variable.offset + sizeof(float) > layout->size) continue;
@@ -276,7 +286,7 @@ inline RegistryCounts SnapshotRegistryCounts() {
 struct RegistryEntry {
   uint32_t hash = 0u;
   uint8_t cls = 0u;
-  uint8_t flags = 0u;
+  uint16_t flags = 0u;
   uint8_t alpha_reason = 0u;
   int16_t alpha_offset = -1;
 };

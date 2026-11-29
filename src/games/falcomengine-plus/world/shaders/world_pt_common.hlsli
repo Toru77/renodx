@@ -76,7 +76,7 @@ struct AlbedoMaterialGPU {
     uint bindless_slot;  // A55: heap index of the bindless mirror (0 = none); sampled when g_albedo_mode is 1 (M2)
     float planar;
     uint bindless_meta;  // A55: mip count bits 0..3, top width - 1 bits 4..17, top height - 1 bits 18..31
-    uint pad;
+    uint tint;  // A63: diffuseMapColor0_g, 10 bits per channel over [0, 4] (r bits 0..9), bit 30 set when present; 0 = untinted
 };
 // A55 M2: bindless albedo region of the PT heap (= bindless_albedo.hpp, rtxdi_contract.cpp static_asserts); samplers u + 4 * v.
 static const uint kPtBindlessAlbedoBase = 480u;
@@ -484,9 +484,20 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
       const float3 we1 = float3(dot(world[0].xyz, e1), dot(world[1].xyz, e1), dot(world[2].xyz, e1));
       const float3 we2 = float3(dot(world[0].xyz, e2), dot(world[1].xyz, e2), dot(world[2].xyz, e2));
       uv_per_meter = sqrt(abs(du1.x * du2.y - du1.y * du2.x) / max(length(cross(we1, we2)), 1e-8));
+      if ((material.swizzle & 64u) != 0u) {
+        // A63 swizzle bit 6: the VS multiplies TEXCOORD0 by the instance world scale (kTraitWorldScaleUv).
+        const float world_scale = max(length(float3(world[0].x, world[1].x, world[2].x)),
+                                      max(length(float3(world[0].y, world[1].y, world[2].y)),
+                                          length(float3(world[0].z, world[1].z, world[2].z))));
+        uv *= world_scale;
+        uv_per_meter *= world_scale;
+      }
     }
   }
   if (!all(isfinite(uv))) return false;
+  const float3 tint = (material.tint & 0x40000000u) != 0u
+                          ? float3(material.tint & 1023u, (material.tint >> 10) & 1023u, (material.tint >> 20) & 1023u) * (4.0 / 1023.0)
+                          : float3(1.0, 1.0, 1.0);
   if (g_albedo_mode != 0u) {
     if (material.bindless_slot < kPtBindlessAlbedoBase || material.bindless_slot >= kPtBindlessAlbedoBase + kPtBindlessAlbedoCapacity
         || material.bindless_meta == 0u) {
@@ -505,6 +516,7 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
     const SamplerState mirror_sampler = SamplerDescriptorHeap[NonUniformResourceIndex(sampler_index)];
     albedo = saturate(mirror.SampleLevel(mirror_sampler, float2(uv.x + material.scroll.x, 1.0 - (uv.y + material.scroll.y)), lod).rgb);
     if ((material.swizzle & 1u) != 0u) albedo = albedo.rrr;  // cb_tex_swizzle bit 0: a single-channel texture
+    albedo = saturate(albedo * tint);
     PtCount(80u);
     uint previous;
     InterlockedAdd(g_pt_counters[83u], uint(lod * 256.0 + 0.5), previous);
@@ -535,6 +547,7 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
   const float3 c11 = g_albedo_atlas.Load(int4(x1, y1, material.slice, 0)).rgb;
   albedo = saturate(lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y));
   if ((material.swizzle & 1u) != 0u) albedo = albedo.rrr;  // cb_tex_swizzle bit 0: a single-channel texture
+  albedo = saturate(albedo * tint);
   PtCount(81u);
   material_index = material1 - 1u;
   return true;

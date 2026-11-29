@@ -919,13 +919,13 @@ int main() {
     static_assert(offsetof(AlbedoMaterialGPU, bindless_slot) == 16u);
     static_assert(offsetof(AlbedoMaterialGPU, planar) == 20u);
     static_assert(offsetof(AlbedoMaterialGPU, bindless_meta) == 24u);
-    static_assert(offsetof(AlbedoMaterialGPU, pad) == 28u);
+    static_assert(offsetof(AlbedoMaterialGPU, tint) == 28u);
     const auto table = std::make_unique<falcom_world::AlbedoMaterialTable>();
     const float scroll[2] = {0.25f, 0.5f};
-    const int32_t legacy_only = table->FindOrInsert(3u, scroll, 1u, 0.f, 0u, 0u);
-    const int32_t bindless = table->FindOrInsert(3u, scroll, 1u, 0.f, 480u, 0x00FFC03Au);
-    const int32_t bindless_again = table->FindOrInsert(3u, scroll, 1u, 0.f, 480u, 0x00FFC03Au);
-    const int32_t other_slot = table->FindOrInsert(3u, scroll, 1u, 0.f, 481u, 0x00FFC03Au);
+    const int32_t legacy_only = table->FindOrInsert(3u, scroll, 1u, 0.f, 0u, 0u, 0u);
+    const int32_t bindless = table->FindOrInsert(3u, scroll, 1u, 0.f, 480u, 0x00FFC03Au, 0u);
+    const int32_t bindless_again = table->FindOrInsert(3u, scroll, 1u, 0.f, 480u, 0x00FFC03Au, 0u);
+    const int32_t other_slot = table->FindOrInsert(3u, scroll, 1u, 0.f, 481u, 0x00FFC03Au, 0u);
     if (legacy_only < 0 || bindless < 0 || other_slot < 0 || legacy_only == bindless || bindless_again != bindless
         || other_slot == bindless || table->used != 3u || table->entries[bindless].refs != 2u
         || table->entries[bindless].gpu.slice != 3u || table->entries[bindless].gpu.bindless_slot != 480u
@@ -936,6 +936,20 @@ int main() {
     table->Release(static_cast<uint32_t>(bindless));
     if (table->used != 2u || !table->released.test(static_cast<uint32_t>(bindless))
         || table->entries[bindless].gpu.bindless_slot != 0u) return EXIT_FAILURE;
+  }
+  {
+    // A63: the quantized diffuseMapColor0_g tint keys the material table, so two tints sharing one t0 slice get
+    // separate entries (and calibration), while the same tint shares one.
+    const auto table = std::make_unique<falcom_world::AlbedoMaterialTable>();
+    const float scroll[2] = {0.f, 0.f};
+    const uint32_t red = 0x40000000u | 1023u;
+    const int32_t untinted = table->FindOrInsert(5u, scroll, 0u, 0.f, 0u, 0u, 0u);
+    const int32_t tinted = table->FindOrInsert(5u, scroll, 0u, 0.f, 0u, 0u, red);
+    const int32_t tinted_again = table->FindOrInsert(5u, scroll, 0u, 0.f, 0u, 0u, red);
+    const int32_t other_tint = table->FindOrInsert(5u, scroll, 0u, 0.f, 0u, 0u, 0x40000000u | (1023u << 10));
+    if (untinted < 0 || tinted < 0 || other_tint < 0 || untinted == tinted || tinted_again != tinted || other_tint == tinted
+        || table->used != 3u || table->entries[tinted].refs != 2u || table->entries[tinted].gpu.tint != red
+        || table->entries[untinted].gpu.tint != 0u) return EXIT_FAILURE;
   }
   {
     // A55 M2: world_pt_common.hlsli kPtBindlessAlbedoBase / Capacity / Samplers and its bindless_meta unpack.
@@ -955,9 +969,9 @@ int main() {
     static_assert(falcom_world::kAlbedoNoSlice == 0xFFFFFFFFu && falcom_world::kAlbedoNoSlice >= falcom_world::kAlbedoAtlasSlicesMax);
     auto table = std::make_unique<falcom_world::AlbedoMaterialTable>();
     const float scroll[2] = {0.f, 0.f};
-    const int32_t sliceless = table->FindOrInsert(falcom_world::kAlbedoNoSlice, scroll, 1u, 0.f, 481u, 0x00FFC03Au);
-    const int32_t sliced = table->FindOrInsert(7u, scroll, 1u, 0.f, 481u, 0x00FFC03Au);
-    const int32_t sliceless_again = table->FindOrInsert(falcom_world::kAlbedoNoSlice, scroll, 1u, 0.f, 481u, 0x00FFC03Au);
+    const int32_t sliceless = table->FindOrInsert(falcom_world::kAlbedoNoSlice, scroll, 1u, 0.f, 481u, 0x00FFC03Au, 0u);
+    const int32_t sliced = table->FindOrInsert(7u, scroll, 1u, 0.f, 481u, 0x00FFC03Au, 0u);
+    const int32_t sliceless_again = table->FindOrInsert(falcom_world::kAlbedoNoSlice, scroll, 1u, 0.f, 481u, 0x00FFC03Au, 0u);
     if (sliceless < 0 || sliced < 0 || sliceless == sliced || sliceless_again != sliceless || table->used != 2u
         || table->entries[sliceless].gpu.slice != falcom_world::kAlbedoNoSlice || table->entries[sliceless].refs != 2u
         || table->entries[sliced].gpu.slice != 7u || table->entries[sliced].gpu.bindless_slot != 481u) return EXIT_FAILURE;

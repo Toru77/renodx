@@ -41,6 +41,7 @@ inline constexpr uint16_t kTypeFloat = 3u;
 
 inline constexpr uint32_t kVariableUsedFlag = 0x2u;  // D3D_SVF_USED
 inline constexpr uint32_t kOpcodeDiscard = 0x0Du;
+inline constexpr uint32_t kOpcodeSqrt = 0x4Bu;  // D3D10_SB_OPCODE_SQRT (RSQ is 0x44)
 inline constexpr uint32_t kOpcodeCustomData = 0x35u;
 
 struct ResourceBinding {
@@ -102,6 +103,7 @@ struct Reflection {
   std::vector<SignatureElement> inputs;
   std::vector<SignatureElement> outputs;
   bool has_discard = false;
+  bool has_sqrt = false;
   std::string error;
 
   [[nodiscard]] const ResourceBinding* FindResource(uint32_t type, uint32_t bind_point) const {
@@ -350,9 +352,9 @@ inline bool ParseSignature(const Span& signature, uint32_t element_size, uint32_
   return true;
 }
 
-// Walks the instruction stream only far enough to find a discard; operand
-// decoding is not needed because every instruction token states its length.
-inline bool ScanForDiscard(const Span& shader, bool* out_discard) {
+// Walks the instruction stream only far enough to find a discard and a sqrt;
+// operand decoding is not needed because every instruction token states its length.
+inline bool ScanOpcodes(const Span& shader, bool* out_discard, bool* out_sqrt) {
   uint32_t length = 0u;
   if (!shader.Read32(4u, &length)) return false;
   const size_t token_count = shader.size() / 4u;
@@ -367,10 +369,9 @@ inline bool ScanForDiscard(const Span& shader, bool* out_discard) {
       if (!shader.Read32((token + 1u) * 4u, &instruction_length)) return false;
     }
     if (instruction_length == 0u) return false;
-    if (opcode == kOpcodeDiscard) {
-      *out_discard = true;
-      return true;
-    }
+    if (opcode == kOpcodeDiscard) *out_discard = true;
+    if (opcode == kOpcodeSqrt) *out_sqrt = true;
+    if (*out_discard && *out_sqrt) return true;
     token += instruction_length;
   }
   return true;
@@ -424,7 +425,7 @@ inline Reflection Parse(const void* code, size_t size) {
   internal::Span program;
   if (internal::ChunkData(base, size, internal::FourCC('S', 'H', 'E', 'X'), &program)
       || internal::ChunkData(base, size, internal::FourCC('S', 'H', 'D', 'R'), &program)) {
-    if (!internal::ScanForDiscard(program, &reflection.has_discard)) {
+    if (!internal::ScanOpcodes(program, &reflection.has_discard, &reflection.has_sqrt)) {
       reflection.error = "malformed shader program";
       return reflection;
     }

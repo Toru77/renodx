@@ -190,6 +190,7 @@ struct AlbedoKeyJob {
   float scroll[2] = {};
   uint32_t swizzle = 0u;
   float planar = 0.f;  // A43d: PoolPlanarAlbedo::density (0 = UV-mapped)
+  uint32_t tint = 0u;  // A63: AlbedoMaterialGPU::tint (0 = untinted)
 };
 
 struct AlbedoSourceJob {
@@ -273,13 +274,31 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     const WorldMesh& mesh = g_pool.meshes[mesh_it->second];
     // A51: swizzle bit 5 marks a multi-layer material: its atlas slice holds only the base layer.
     const uint32_t multilayer = (g_pool.albedo_multilayer_keys.count(key) != 0u ? 32u : 0u);
+    // A63: a non-alpha static key's own scroll, swizzle and tint (AlbedoMaterialGPU::tint: 10 bits per channel over
+    // [0, 4], bit 30 set when present; 0 = untinted).
+    const auto static_albedo = g_pool.albedo_static_keys.find(key);
+    const bool has_static = static_albedo != g_pool.albedo_static_keys.end();
+    uint32_t tint = 0u;
+    if (has_static && static_albedo->second.tinted) {
+      tint = 0x40000000u;
+      for (uint32_t c = 0u; c < 3u; ++c) {
+        const float value = static_albedo->second.tint[c];
+        const float unit = (std::isfinite(value) ? std::clamp(value * 0.25f, 0.f, 1.f) : 0.25f);
+        tint |= static_cast<uint32_t>(std::lround(unit * 1023.f)) << (10u * c);
+      }
+    }
     const auto planar = g_pool.albedo_planar_keys.find(key);
     if (planar != g_pool.albedo_planar_keys.end()) {
-      *material = {.key = key, .swizzle = planar->second.swizzle | multilayer, .planar = planar->second.density};
+      *material = {.key = key, .swizzle = planar->second.swizzle | multilayer, .planar = planar->second.density, .tint = tint};
       return !mesh.dynamic && data->slot_by_uid.count(mesh.uid) != 0u;  // A43d: resident; its UVs come from the hit
     }
-    *material = {.key = key, .scroll = {mesh.alpha_state.material.scroll[0], mesh.alpha_state.material.scroll[1]},
-                 .swizzle = mesh.alpha_state.material.swizzle | multilayer};
+    if (has_static) {
+      *material = {.key = key, .scroll = {static_albedo->second.scroll[0], static_albedo->second.scroll[1]},
+                   .swizzle = static_albedo->second.swizzle | multilayer, .tint = tint};
+    } else {
+      *material = {.key = key, .scroll = {mesh.alpha_state.material.scroll[0], mesh.alpha_state.material.scroll[1]},
+                   .swizzle = mesh.alpha_state.material.swizzle | multilayer};
+    }
     return ready_uids.count(mesh.uid) != 0u && data->slot_by_uid.count(mesh.uid) != 0u;
   };
   {
@@ -516,14 +535,14 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
         const AlbedoMaterialGPU& existing = albedo.material_table.entries[mapped->second].gpu;
         if (existing.slice == mapped_slice && existing.scroll[0] == key.scroll[0] && existing.scroll[1] == key.scroll[1]
             && existing.swizzle == key.swizzle && existing.planar == key.planar && existing.bindless_slot == bindless_slot
-            && existing.bindless_meta == bindless_meta) continue;
+            && existing.bindless_meta == bindless_meta && existing.tint == key.tint) continue;
         albedo.material_table.Release(mapped->second);
         albedo.material_of_key.erase(mapped);
         if (key_texture != albedo.texture_of_key.end()) albedo.texture_of_key.erase(key_texture);
         mappings_changed = true;
       }
       const int32_t index = albedo.material_table.FindOrInsert(job_slice, key.scroll, key.swizzle, key.planar,
-                                                               bindless_slot, bindless_meta);
+                                                               bindless_slot, bindless_meta, key.tint);
       if (index < 0) {
         albedo.cap_refused_materials += 1u;
         continue;
@@ -577,7 +596,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       uint32_t bindless_meta = 0u;
       BindlessAlbedoSlotOf(it->second, &bindless_slot, &bindless_meta);
       const int32_t index = albedo.material_table.FindOrInsert(key_slice, material.scroll, material.swizzle, material.planar,
-                                                               bindless_slot, bindless_meta);
+                                                               bindless_slot, bindless_meta, material.tint);
       if (index < 0) {
         albedo.cap_refused_materials += 1u;
         ++it;
