@@ -32,7 +32,7 @@ struct PtRestirConstants {
   uint32_t local_clamp_enabled;
   float char_lamp_intensity;
   float local_char_self_softening, sun_char_self_softening;
-  float retired_sun_pad0, retired_sun_pad1, retired_sun_pad2;
+  float local_gi_intensity, sun_gi_intensity, retired_sun_pad2;
   float foliage_tint_padding0, foliage_tint_padding1;
 #ifdef __cplusplus
   float retired_sun_pad3[3];

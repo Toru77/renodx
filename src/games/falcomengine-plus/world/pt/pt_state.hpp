@@ -77,8 +77,8 @@ inline float g_pt_learned_albedo = 1.f;  // A42c: learned albedo memory for char
 inline float g_pt_atlas_calibration = 1.f;  // A48c: learned per-material calibration of static atlas hits
 inline constexpr uint32_t kPtMaterialValueStride = 16u;
 inline float g_pt_samples = 1.f, g_pt_max_bounces = 16.f, g_pt_russian_roulette = 1.f,
-             g_pt_roulette_min_bounce = 1.f, g_pt_intensity = 1.f, g_pt_gi_probe_floor = 0.25f,
-             g_pt_gi_probe_floor_enabled = 1.f, g_pt_char_intensity = 1.f, g_pt_sky_intensity = 1.f,
+             g_pt_roulette_min_bounce = 1.f, g_pt_intensity = 1.f, g_pt_local_gi_intensity = 1.f,
+             g_pt_sun_gi_intensity = 1.f, g_pt_char_intensity = 1.f, g_pt_sky_intensity = 1.f,
              g_pt_ray_max = 500.f, g_pt_env_bias = 0.02f, g_pt_char_bias = 0.02f, g_pt_lamp_clearance = 0.2f, g_pt_sun_casters = 0.f;
 inline float g_pt_reflection_enabled = 1.f, g_pt_reflection_intensity = 1.f,
              g_pt_reflection_roughness_scale = 0.f;

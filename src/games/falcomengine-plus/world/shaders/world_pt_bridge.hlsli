@@ -606,6 +606,9 @@ RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo info, RAB_Surface surfa
     if ((surface.flags & 8u) != 0u) {
       s.radiance *= 1.0 - (surface.material.character ? g_restir.char_sun_toon : g_restir.sun_toon);
     }
+    if ((surface.flags & (8u | 64u)) == 0u) {
+      s.radiance *= g_restir.sun_gi_intensity;
+    }
     s.position = surface.worldPos + direction * kPtFarLightDistance;
     return s;
   }
@@ -655,6 +658,9 @@ RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo info, RAB_Surface surfa
   s.radiance = color * (3.14159265 * s.solidAnglePdf) * g_restir.lamp_intensity;
   if ((surface.flags & 8u) != 0u) {
     s.radiance *= 1.0 - (surface.material.character ? g_restir.char_lamp_toon : g_restir.lamp_toon);
+  }
+  if ((surface.flags & (8u | 64u)) == 0u) {
+    s.radiance *= g_restir.local_gi_intensity;
   }
   s.position = center;
   return s;

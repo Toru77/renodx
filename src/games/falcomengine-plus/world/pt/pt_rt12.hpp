@@ -1505,6 +1505,8 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   restir_constants.sun_darkening = di_clamped(di::g_sun_shadow_darkening, 1.f, 0.f, 1.f);
   restir_constants.sun_char_darkening = di_clamped(di::g_sun_character_shadow_darkening, 1.f, 0.f, 1.f);
   restir_constants.pt_intensity = di_clamped(pt::g_pt_intensity, 1.f, 0.f, 2.f);
+  restir_constants.local_gi_intensity = di_clamped(pt::g_pt_local_gi_intensity, 1.f, 0.f, 3.f);
+  restir_constants.sun_gi_intensity = di_clamped(pt::g_pt_sun_gi_intensity, 1.f, 0.f, 3.f);
   restir_constants.pt_char_intensity = di_clamped(pt::g_pt_char_intensity, 1.f, 0.f, 1.f);
   restir_constants.direct_enabled = pt::g_restir_direct > 0.5f ? 1u : 0u;
   restir_constants.direct_clamp = pt::g_restir_direct_clamp_enabled > 0.5f

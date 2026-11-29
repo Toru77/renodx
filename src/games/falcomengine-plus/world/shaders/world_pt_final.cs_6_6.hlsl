@@ -119,7 +119,9 @@ float3 PtShadeDesignAHit(RAB_Surface hit_surface, float hit_t, float3 dir, float
       RTXDI_SampledLightData nee_data;
       float nee_pdf, scatter_pdf;
       RAB_LightSample nee_sample;
-      PtSampleNee(hit_surface, refl_rng, lamp_lit, nee_data, nee_pdf, scatter_pdf, nee_sample, false, true);
+      RAB_Surface nee_surface = hit_surface;
+      nee_surface.flags |= 64u;
+      PtSampleNee(nee_surface, refl_rng, lamp_lit, nee_data, nee_pdf, scatter_pdf, nee_sample, false, true);
     }
     // A48a: deterministic sun with its own shadow ray and game fill + (1 - fill) * x composition.
     // A52: a leaf card without a cached shading normal takes an upward-biased normal and a half-wrapped soft term
@@ -186,12 +188,14 @@ float3 PtShadeDesignAHit(RAB_Surface hit_surface, float hit_t, float3 dir, float
                 RAB_Surface sun2_surface = s2;
                 sun2_surface.flags |= 4u;
                 const float sun2_v = PtLightVisibility(sun2_surface, sun2_sample.position);
-                sun2 = max(g_pt_sun_color, 0.0) * (sun2_cos * sun2_v * g_restir.sun_intensity);
+                sun2 = max(g_pt_sun_color, 0.0) * (sun2_cos * sun2_v * g_restir.sun_intensity)
+                     * g_restir.sun_gi_intensity;
               }
             }
             uint bounce_lamp_index;
             l2 = s2.material.diffuseAlbedo
-                 * (PtReflectionLamps(s2, refl_rng, bounce_lamp_index) + sun2 + PtSky(s2.normal));
+                 * (PtReflectionLamps(s2, refl_rng, bounce_lamp_index) * g_restir.local_gi_intensity + sun2
+                    + PtSky(s2.normal));
           } else {
             RTXDI_SampledLightData nee2_data;
             float nee2_pdf, scatter2_pdf;

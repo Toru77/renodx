@@ -346,6 +346,8 @@ inline std::string SerializePtReport() {
   out << "sun casters: " << g_pt_sun_casters << "\n";
   out << "sky intensity: " << g_pt_sky_intensity << "\n";
   out << "intensity: " << g_pt_intensity << "\n";
+  out << "local gi intensity: " << g_pt_local_gi_intensity << "\n";
+  out << "sun gi intensity: " << g_pt_sun_gi_intensity << "\n";
   out << "char intensity: " << g_pt_char_intensity << "\n";
   out << "sharc enabled: " << g_pt_sharc_enabled << "\n";
   out << "sharc capacity log2 setting: " << g_pt_sharc_capacity_log2 << "\n";

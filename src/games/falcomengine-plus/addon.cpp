@@ -107,7 +107,7 @@ ShaderInjectData shader_injection = {
     .cortao_shadow_fill_strength = 1.f,
     .cortao_specular_strength = 1.f,
     .cortao_specular_smooth_fade = 0.f,
-    .pt_gi_probe_floor = 0.f,
+    .reserved_slot_09 = 0.f,
     .reserved_slot_10 = 1.f,
     .cs_contact_local_bound = 0.f,
     .cs_contact_local_normal_bias = 0.05f,
@@ -12233,8 +12233,6 @@ static void RunPtInline(reshade::api::command_list* cmd_list, DeviceData* dd) {
   const bool pt_direct = pt::g_restir_direct > 0.5f;
   shader_injection.pt_direct_bound = pt_direct ? 1.f : 0.f;
   shader_injection.pt_intensity = pt_direct ? 1.f : di::FiniteClamped(pt::g_pt_intensity, 1.f, 0.f, 2.f);
-  shader_injection.pt_gi_probe_floor =
-      (pt::g_pt_gi_probe_floor_enabled > 0.5f ? di::FiniteClamped(pt::g_pt_gi_probe_floor, 0.25f, 0.f, 1.f) : 0.f);
   shader_injection.pt_char_intensity = pt_direct ? 1.f : di::FiniteClamped(pt::g_pt_char_intensity, 1.f, 0.f, 1.f);
   shader_injection.rtxdi_debug_bound = 0.f;
   shader_injection.rtxdi_debug_distance_bound = 0.f;
