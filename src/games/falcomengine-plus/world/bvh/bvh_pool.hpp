@@ -4941,10 +4941,13 @@ inline void OnPoolScanDraw(
   bool multilayer = false;
   PoolStaticAlbedo static_albedo;
   bool static_read = false;
-  if (atlas_only && alpha_material.view != 0u) {
+  if (atlas_draw && alpha_material.view != 0u) {
     const contract::ShaderTraits ps_traits = contract::LookupPixelTraits(draw.ps_pipeline);
-    planar_read = ReadPoolPlanarAlbedo(cmd_list, *cl_data, ps_traits, &planar);
-    multilayer = (ps_traits.flags & contract::kTraitMultiLayerAlbedo) != 0u;
+    if (atlas_only) {
+      planar_read = ReadPoolPlanarAlbedo(cmd_list, *cl_data, ps_traits, &planar);
+      multilayer = (ps_traits.flags & contract::kTraitMultiLayerAlbedo) != 0u;
+    }
+    // A64 M3: alpha-tested draws capture their diffuseMapColor0_g tint too.
     static_read = ReadPoolStaticAlbedo(cmd_list, *cl_data, draw, ps_traits, &static_albedo);
   }
   PoolVertexBuffers vbs;
@@ -5006,8 +5009,8 @@ inline void OnPoolScanDraw(
             g_pool.stats.planar_registered += 1u;
           }
         }
-        if (static_read) g_pool.albedo_static_keys.insert_or_assign(mesh_key, static_albedo);
       }
+      if (static_read) g_pool.albedo_static_keys.insert_or_assign(mesh_key, static_albedo);
       QueuePoolUvRefresh(mesh_key, draw.vs_hash, draw, uv, atlas_only && !planar_read);
     }
     if (gate.alpha_material) NotePoolAlphaMaterial(PoolMeshKey(draw), alpha_material, vbs_known ? &vbs : nullptr);
@@ -5259,10 +5262,12 @@ inline void OnPoolScanIndirectDraw(
   bool multilayer = false;
   PoolStaticAlbedo static_albedo;
   bool static_valid = false;
-  if (atlas_only && alpha_material.view != 0u) {
+  if (atlas_draw && alpha_material.view != 0u) {
     const contract::ShaderTraits ps_traits = contract::LookupPixelTraits(draw.ps_pipeline);
-    planar_valid = ReadPoolPlanarAlbedo(cmd_list, *cl_data, ps_traits, &planar);
-    multilayer = (ps_traits.flags & contract::kTraitMultiLayerAlbedo) != 0u;
+    if (atlas_only) {
+      planar_valid = ReadPoolPlanarAlbedo(cmd_list, *cl_data, ps_traits, &planar);
+      multilayer = (ps_traits.flags & contract::kTraitMultiLayerAlbedo) != 0u;
+    }
     static_valid = ReadPoolStaticAlbedo(cmd_list, *cl_data, draw, ps_traits, &static_albedo);
   }
   PoolVertexBuffers vbs;
@@ -7039,9 +7044,9 @@ inline void ResolvePoolSlot(reshade::api::device* device, uint32_t slot_index) {
                   alpha_side->planar.density, " swizzle ", alpha_side->planar.swizzle));
             }
           }
-          if (mesh_key != 0u && alpha_side->static_valid) {
-            g_pool.albedo_static_keys.insert_or_assign(mesh_key, alpha_side->static_albedo);
-          }
+        }
+        if (mesh_key != 0u && alpha_side != nullptr && alpha_side->static_valid && (copy.pass & kPoolPassCamera) != 0u) {
+          g_pool.albedo_static_keys.insert_or_assign(mesh_key, alpha_side->static_albedo);
         }
         if ((copy.pass & kPoolPassCamera) != 0u) {
           QueuePoolUvRefresh(mesh_key, copy.vs_hash, record, side_uv, atlas_only && !alpha_side->planar_valid);

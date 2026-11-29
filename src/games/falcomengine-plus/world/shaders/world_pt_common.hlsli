@@ -418,6 +418,7 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
   unsliced = PT_REFL_WORLD_SOURCE_FALLBACK;
   if (instance == 0xFFFFFFFFu || mesh == 0xFFFFFFFFu || prim == 0xFFFFFFFFu) return false;
   uint material1;
+  float3 instance_color = 1.0;
   float2 uv = 0.0;
   float uv_per_meter = 0.0;
   if (mesh == DYNAMIC_MESH_MARKER) {
@@ -442,6 +443,11 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
     const WorldInstanceGPU descriptor = g_trace_instances[instance];
     if (!isfinite(descriptor.header.w)) return false;
     material1 = (uint)descriptor.header.w;
+    // A64 M3: InstanceParam.color.rgb, applied with the material tint before any calibration.
+    if (descriptor.bounds_min.w >= 1.0) {
+      const uint color = (uint)descriptor.bounds_min.w - 1u;
+      instance_color = float3(color & 255u, (color >> 8) & 255u, (color >> 16) & 255u) / 255.0;
+    }
     uint mesh_count;
     uint mesh_stride;
     g_trace_meshes.GetDimensions(mesh_count, mesh_stride);
@@ -530,9 +536,9 @@ bool PtAtlasAlbedo(float3 position, float3 nh, uint instance, uint mesh, uint pr
     }
   }
   if (!all(isfinite(uv))) return false;
-  const float3 tint = (material.tint & 0x40000000u) != 0u
+  const float3 tint = ((material.tint & 0x40000000u) != 0u
                           ? float3(material.tint & 1023u, (material.tint >> 10) & 1023u, (material.tint >> 20) & 1023u) * (4.0 / 1023.0)
-                          : float3(1.0, 1.0, 1.0);
+                          : float3(1.0, 1.0, 1.0)) * instance_color;
   if (g_albedo_mode != 0u) {
     if (material.bindless_slot < kPtBindlessAlbedoBase || material.bindless_slot >= kPtBindlessAlbedoBase + kPtBindlessAlbedoCapacity
         || material.bindless_meta == 0u) {

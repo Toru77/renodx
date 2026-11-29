@@ -843,6 +843,16 @@ inline WorldInstanceGPU MakeLiveInstanceGPU(const LiveTlasInstance& instance, ui
     descriptor.bounds_min[k] = instance.bounds_min[k];
     descriptor.bounds_max[k] = instance.bounds_max[k];
   }
+  // A64 M3: bounds_min.w = 1 + InstanceParam.color.rgb as UNORM8 (r in bits 0..7); 0 = white.
+  const PoolVisibility& inputs = instance.visibility.inputs;
+  if (inputs.valid) {
+    uint32_t color = 0u;
+    for (uint32_t c = 0u; c < 3u; ++c) {
+      const float unit = std::isfinite(inputs.color[c]) ? std::clamp(inputs.color[c], 0.f, 1.f) : 1.f;
+      color |= static_cast<uint32_t>(std::lround(unit * 255.f)) << (8u * c);
+    }
+    descriptor.bounds_min[3] = static_cast<float>(color + 1u);
+  }
   FillInstanceVisibility(instance.visibility, instance.foliage, instance.alpha, descriptor.visibility);
   return descriptor;
 }

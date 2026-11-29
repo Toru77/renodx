@@ -24,7 +24,7 @@ struct WorldInstanceGPU
     float4 header;         // x = mesh_id, y = source
     float4 world[4];
     float4 inverse_world[4];
-    float4 bounds_min;
+    float4 bounds_min;     // w = 1 + instance colour UNORM8 rgb (r bits 0..7), 0 = white (A64 M3)
     float4 bounds_max;
     float4 visibility;     // x = near-fade start (m), y = near-fade 1/range, z = INSTANCE_* flags, w = 0
 };

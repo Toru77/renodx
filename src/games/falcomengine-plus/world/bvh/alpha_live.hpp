@@ -274,7 +274,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     const WorldMesh& mesh = g_pool.meshes[mesh_it->second];
     // A51: swizzle bit 5 marks a multi-layer material: its atlas slice holds only the base layer.
     const uint32_t multilayer = (g_pool.albedo_multilayer_keys.count(key) != 0u ? 32u : 0u);
-    // A63: a non-alpha static key's own scroll, swizzle and tint (AlbedoMaterialGPU::tint: 10 bits per channel over
+    // A63: a static key's own scroll, swizzle and tint (A64 M3: an alpha key keeps its alpha scroll and swizzle) (AlbedoMaterialGPU::tint: 10 bits per channel over
     // [0, 4], bit 30 set when present; 0 = untinted).
     const auto static_albedo = g_pool.albedo_static_keys.find(key);
     const bool has_static = static_albedo != g_pool.albedo_static_keys.end();
@@ -292,12 +292,12 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
       *material = {.key = key, .swizzle = planar->second.swizzle | multilayer, .planar = planar->second.density, .tint = tint};
       return !mesh.dynamic && data->slot_by_uid.count(mesh.uid) != 0u;  // A43d: resident; its UVs come from the hit
     }
-    if (has_static) {
+    if (has_static && !mesh.alpha) {
       *material = {.key = key, .scroll = {static_albedo->second.scroll[0], static_albedo->second.scroll[1]},
                    .swizzle = static_albedo->second.swizzle | multilayer, .tint = tint};
     } else {
       *material = {.key = key, .scroll = {mesh.alpha_state.material.scroll[0], mesh.alpha_state.material.scroll[1]},
-                   .swizzle = mesh.alpha_state.material.swizzle | multilayer};
+                   .swizzle = mesh.alpha_state.material.swizzle | multilayer, .tint = tint};
     }
     return ready_uids.count(mesh.uid) != 0u && data->slot_by_uid.count(mesh.uid) != 0u;
   };
