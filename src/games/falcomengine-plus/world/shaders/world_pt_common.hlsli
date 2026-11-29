@@ -93,8 +93,9 @@ RWStructuredBuffer<uint2> g_pt_learned_albedo : register(u19);  // A42c: uint2(t
 // A48c / A53 / A61 P2a: one 48-byte entry per albedo material (kPtAtlasCalibStride in pt_rt12.hpp). ratio: x ratio r | g
 // (half), y ratio b | lamp_scale (half), z F0 unorm8x3 | roughness8 << 24, w accepted ratio samples8 | reflective << 8 | write
 // lock << 31. mean: x mean atlas r | g (half), y mean atlas b | disagreement rate (half, EMA), z spec_scale8 | seen samples8
-// << 8, w 0. extra: x shadowColor unorm8x3 | fogIntensity8 << 24, y emissive_unlit | glow_mul << 16 (half), z scalar samples8
-// | emissive samples8 << 8 | any emissive seen << 16, w 0. lamp_scale, F0, roughness, spec_scale, reflective and extra are the
+// << 8, w reflective samples (A62 M1). extra: x shadowColor unorm8x3 | fogIntensity8 << 24, y emissive_unlit | glow_mul << 16
+// (half), z scalar samples8 | emissive samples8 << 8 | any emissive seen << 16 | ratio disabled (hysteresis) << 17, w frame of
+// the last write (A62 M1). lamp_scale, F0, roughness, spec_scale, reflective and extra are the
 // scalar fields: every sample under the lock moves them, whatever the ratio state.
 struct PtAtlasCalib {
   uint4 ratio;
@@ -652,8 +653,14 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
             }
           }
           if (material < calib_count) {
+            // A62 M1: at most one write per frame while fewer than 16 ratio samples were seen, then one per 8 frames; a
+            // P2b character material stops learning once 8 samples show a disagreement rate of 0.10 or more.
             const uint peek = g_pt_atlas_calib[material].ratio.w;
-            if ((peek & 0x80000000u) == 0u && ((peek & 255u) < 16u || ((g_frame ^ material) & 7u) == 0u)) {
+            const uint peek_last = g_pt_atlas_calib[material].extra.w;
+            const uint peek_seen = (g_pt_atlas_calib[material].mean.z >> 8) & 255u;
+            const bool peek_character_ok = !hit_character || peek_seen < 8u || f16tof32(g_pt_atlas_calib[material].mean.y >> 16) < 0.10;
+            if ((peek & 0x80000000u) == 0u && peek_last != g_frame && (peek_seen < 16u || (g_frame - peek_last) >= 8u)
+                && peek_character_ok) {
               if (max(atlas_texel.r, max(atlas_texel.g, atlas_texel.b)) < 0.04
                   || max(m.albedo.r, max(m.albedo.g, m.albedo.b)) < 0.02) {
                 // A53: a dark texel or pixel (another surface or layer, a shadowed crease) is no evidence about the ratio:
@@ -668,73 +675,85 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
                   const uint4 old_mean = g_pt_atlas_calib[material].mean;
                   const uint count = previous & 255u;
                   const uint4 old_extra = g_pt_atlas_calib[material].extra;
-                  const uint scalar_count = old_extra.z & 255u;
-                  // A52 / A61 P2a: an emissive or glowing pixel is not a diffuse ratio sample; it learns only the scalar fields.
-                  const bool sample_emissive = m.emissive_unlit > 0.0 || m.glow_mul > 0.0;
-                  // A52: the first sample seeds the ratio (a tinted G-buffer against raw Tex0 is what calibration learns); a
-                  // later sample disagrees when its G-buffer / atlas ratio differs from the running ratio in chromaticity
-                  // (0.08) or by more than 2x in luminance. A53: under the lock every ratio sample moves an EMA disagreement
-                  // rate (the apply below disables a ratio at 0.25); only an agreeing sample updates the ratio and the mean
-                  // atlas albedo.
-                  const float3 luma = float3(0.2126, 0.7152, 0.0722);
-                  const float3 sample_ratio = clamp(m.albedo / max(atlas_texel, 1.0 / 255.0), 0.25, 4.0);
-                  const float3 running_ratio = float3(f16tof32(old_ratio.x), f16tof32(old_ratio.x >> 16), f16tof32(old_ratio.y));
-                  const float3 sample_chroma = sample_ratio / (sample_ratio.r + sample_ratio.g + sample_ratio.b);
-                  const float3 running_chroma = running_ratio / max(running_ratio.r + running_ratio.g + running_ratio.b, 1e-4);
-                  const bool disagrees = !atlas_layered && count != 0u
-                      && (any(abs(sample_chroma - running_chroma) > 0.08)
-                          || abs(log2(dot(sample_ratio, luma) / max(dot(running_ratio, luma), 1e-4))) > 1.0);
-                  uint seen = (old_mean.z >> 8) & 255u;
-                  float rate = f16tof32(old_mean.y >> 16);
-                  float3 ratio = running_ratio;
-                  float3 mean_atlas = float3(f16tof32(old_mean.x), f16tof32(old_mean.x >> 16), f16tof32(old_mean.y));
-                  uint ratio_count = count;
-                  if (!sample_emissive) {
-                    rate = lerp(rate, disagrees ? 1.0 : 0.0, 1.0 / float(min(seen + 1u, 16u)));
-                    seen = min(seen + 1u, 255u);
-                    if (disagrees) {
-                      PtCount(69u);
-                    } else {
-                      const float weight = 1.0 / float(min(count + 1u, 16u));
-                      if (!atlas_layered) {
-                        ratio = lerp(running_ratio, sample_ratio, weight);
-                        PtCount(65u);
+                  // A62 M1: the cadence is checked again under the lock; a thread that lost the race releases unchanged.
+                  const uint locked_seen = (old_mean.z >> 8) & 255u;
+                  if (old_extra.w != g_frame && (locked_seen < 16u || (g_frame - old_extra.w) >= 8u)) {
+                    const uint scalar_count = old_extra.z & 255u;
+                    // A52 / A61 P2a: an emissive or glowing pixel is not a diffuse ratio sample; it learns only the scalar fields.
+                    const bool sample_emissive = m.emissive_unlit > 0.0 || m.glow_mul > 0.0;
+                    // A52: the first sample seeds the ratio (a tinted G-buffer against raw Tex0 is what calibration learns); a
+                    // later sample disagrees when its G-buffer / atlas ratio differs from the running ratio in chromaticity
+                    // (0.08) or by more than 2x in luminance. A53: under the lock every ratio sample moves an EMA disagreement
+                    // rate; only an agreeing sample updates the ratio and the mean
+                    // atlas albedo. A62 M1: the EMAs average up to 128 samples and the ratio statistics freeze after 128 seen
+                    // samples; the ratio disables at a rate of 0.30 and re-enables only at 0.15 (hysteresis bit 17 of extra.z).
+                    const float3 luma = float3(0.2126, 0.7152, 0.0722);
+                    const float3 sample_ratio = clamp(m.albedo / max(atlas_texel, 1.0 / 255.0), 0.25, 4.0);
+                    const float3 running_ratio = float3(f16tof32(old_ratio.x), f16tof32(old_ratio.x >> 16), f16tof32(old_ratio.y));
+                    const float3 sample_chroma = sample_ratio / (sample_ratio.r + sample_ratio.g + sample_ratio.b);
+                    const float3 running_chroma = running_ratio / max(running_ratio.r + running_ratio.g + running_ratio.b, 1e-4);
+                    const bool disagrees = !atlas_layered && count != 0u
+                        && (any(abs(sample_chroma - running_chroma) > 0.08)
+                            || abs(log2(dot(sample_ratio, luma) / max(dot(running_ratio, luma), 1e-4))) > 1.0);
+                    uint seen = (old_mean.z >> 8) & 255u;
+                    float rate = f16tof32(old_mean.y >> 16);
+                    float3 ratio = running_ratio;
+                    float3 mean_atlas = float3(f16tof32(old_mean.x), f16tof32(old_mean.x >> 16), f16tof32(old_mean.y));
+                    uint ratio_count = count;
+                    if (!sample_emissive && seen < 128u) {
+                      rate = lerp(rate, disagrees ? 1.0 : 0.0, 1.0 / float(min(seen + 1u, 128u)));
+                      seen = min(seen + 1u, 255u);
+                      if (disagrees) {
+                        PtCount(69u);
+                      } else {
+                        const float weight = 1.0 / float(min(count + 1u, 128u));
+                        if (!atlas_layered) {
+                          ratio = lerp(running_ratio, sample_ratio, weight);
+                          PtCount(65u);
+                        }
+                        mean_atlas = lerp(mean_atlas, atlas_texel, weight);
+                        ratio_count = min(count + 1u, 255u);
                       }
-                      mean_atlas = lerp(mean_atlas, atlas_texel, weight);
-                      ratio_count = min(count + 1u, 255u);
                     }
+                    // A61 P2a: the scalar fields learn from every sample, so a layered or disagreeing material keeps them. P2b: a
+                    // character sample keeps them as stored: a character's roughness and F0 are the character constants.
+                    const float scalar_weight = hit_character ? 0.0 : 1.0 / float(min(scalar_count + 1u, 128u));
+                    const float3 f0 = lerp(float3(old_ratio.z & 255u, (old_ratio.z >> 8) & 255u, (old_ratio.z >> 16) & 255u) / 255.0,
+                                           saturate(m.f0), scalar_weight);
+                    const float3 fields = lerp(float3(f16tof32(old_ratio.y >> 16), float(old_ratio.z >> 24) / 255.0, float(old_mean.z & 255u) / 255.0),
+                                               float3(m.lamp_scale, saturate(m.roughness), saturate(m.spec_scale)), scalar_weight);
+                    const float4 shadow_fog = lerp(float4(old_extra.x & 255u, (old_extra.x >> 8) & 255u, (old_extra.x >> 16) & 255u, old_extra.x >> 24) / 255.0,
+                                                   float4(saturate(m.shadow_color), saturate(m.fog_intensity)), scalar_weight);
+                    const float2 emissive_glow = lerp(float2(f16tof32(old_extra.y), f16tof32(old_extra.y >> 16)),
+                                                      float2(saturate(m.emissive_unlit), clamp(m.glow_mul, 0.0, 65504.0)), scalar_weight);
+                    const uint3 f08 = uint3(f0 * 255.0 + 0.5);
+                    const uint4 shadow_fog8 = uint4(shadow_fog * 255.0 + 0.5);
+                    // The emissive count stops with the scalar count at 255, so their fraction stays meaningful.
+                    const uint emissive_count = ((old_extra.z >> 8) & 255u) + ((sample_emissive && !hit_character && scalar_count < 255u) ? 1u : 0u);
+                    // A62 M1: reflective is the majority of the scalar samples, not the last writer.
+                    const uint reflective_count = old_mean.w + ((m.reflective && !hit_character && scalar_count < 255u) ? 1u : 0u);
+                    const uint new_scalar_count = hit_character ? scalar_count : min(scalar_count + 1u, 255u);
+                    const bool ratio_disabled = (old_extra.z & 0x20000u) != 0u ? rate > 0.15 : rate >= 0.30;
+                    g_pt_atlas_calib[material].ratio.xyz = uint3(f32tof16(ratio.r) | (f32tof16(ratio.g) << 16),
+                                                                 f32tof16(ratio.b) | (f32tof16(fields.x) << 16),
+                                                                 f08.r | (f08.g << 8) | (f08.b << 16) | (uint(fields.y * 255.0 + 0.5) << 24));
+                    g_pt_atlas_calib[material].mean = uint4(f32tof16(mean_atlas.r) | (f32tof16(mean_atlas.g) << 16),
+                                                            f32tof16(mean_atlas.b) | (f32tof16(rate) << 16),
+                                                            uint(fields.z * 255.0 + 0.5) | (seen << 8), reflective_count);
+                    g_pt_atlas_calib[material].extra = uint4(
+                        shadow_fog8.r | (shadow_fog8.g << 8) | (shadow_fog8.b << 16) | (shadow_fog8.a << 24),
+                        f32tof16(emissive_glow.x) | (f32tof16(emissive_glow.y) << 16),
+                        new_scalar_count | (emissive_count << 8) | (old_extra.z & 0x10000u)
+                            | (sample_emissive && !hit_character ? 0x10000u : 0u) | (ratio_disabled ? 0x20000u : 0u), g_frame);
+                    const uint low = ratio_count | (hit_character ? (previous & 256u) : (reflective_count * 2u >= new_scalar_count ? 256u : 0u));
+                    DeviceMemoryBarrier();
+                    // Stores the sample count and releases bit 31: no other thread writes this word while the lock is held.
+                    uint ignored;
+                    InterlockedExchange(g_pt_atlas_calib[material].ratio.w, low, ignored);
+                  } else {
+                    uint ignored;
+                    InterlockedExchange(g_pt_atlas_calib[material].ratio.w, previous, ignored);
                   }
-                  // A61 P2a: the scalar fields learn from every sample, so a layered or disagreeing material keeps them. P2b: a
-                  // character sample keeps them as stored: a character's roughness and F0 are the character constants.
-                  const float scalar_weight = hit_character ? 0.0 : 1.0 / float(min(scalar_count + 1u, 16u));
-                  const float3 f0 = lerp(float3(old_ratio.z & 255u, (old_ratio.z >> 8) & 255u, (old_ratio.z >> 16) & 255u) / 255.0,
-                                         saturate(m.f0), scalar_weight);
-                  const float3 fields = lerp(float3(f16tof32(old_ratio.y >> 16), float(old_ratio.z >> 24) / 255.0, float(old_mean.z & 255u) / 255.0),
-                                             float3(m.lamp_scale, saturate(m.roughness), saturate(m.spec_scale)), scalar_weight);
-                  const float4 shadow_fog = lerp(float4(old_extra.x & 255u, (old_extra.x >> 8) & 255u, (old_extra.x >> 16) & 255u, old_extra.x >> 24) / 255.0,
-                                                 float4(saturate(m.shadow_color), saturate(m.fog_intensity)), scalar_weight);
-                  const float2 emissive_glow = lerp(float2(f16tof32(old_extra.y), f16tof32(old_extra.y >> 16)),
-                                                    float2(saturate(m.emissive_unlit), clamp(m.glow_mul, 0.0, 65504.0)), scalar_weight);
-                  const uint3 f08 = uint3(f0 * 255.0 + 0.5);
-                  const uint4 shadow_fog8 = uint4(shadow_fog * 255.0 + 0.5);
-                  // The emissive count stops with the scalar count at 255, so their fraction stays meaningful.
-                  const uint emissive_count = ((old_extra.z >> 8) & 255u) + ((sample_emissive && !hit_character && scalar_count < 255u) ? 1u : 0u);
-                  g_pt_atlas_calib[material].ratio.xyz = uint3(f32tof16(ratio.r) | (f32tof16(ratio.g) << 16),
-                                                               f32tof16(ratio.b) | (f32tof16(fields.x) << 16),
-                                                               f08.r | (f08.g << 8) | (f08.b << 16) | (uint(fields.y * 255.0 + 0.5) << 24));
-                  g_pt_atlas_calib[material].mean = uint4(f32tof16(mean_atlas.r) | (f32tof16(mean_atlas.g) << 16),
-                                                          f32tof16(mean_atlas.b) | (f32tof16(rate) << 16),
-                                                          uint(fields.z * 255.0 + 0.5) | (seen << 8), 0u);
-                  g_pt_atlas_calib[material].extra = uint4(
-                      shadow_fog8.r | (shadow_fog8.g << 8) | (shadow_fog8.b << 16) | (shadow_fog8.a << 24),
-                      f32tof16(emissive_glow.x) | (f32tof16(emissive_glow.y) << 16),
-                      (hit_character ? scalar_count : min(scalar_count + 1u, 255u)) | (emissive_count << 8) | (old_extra.z & 0x10000u)
-                          | (sample_emissive && !hit_character ? 0x10000u : 0u), 0u);
-                  const uint low = ratio_count | (hit_character ? (previous & 256u) : (m.reflective ? 256u : 0u));
-                  DeviceMemoryBarrier();
-                  // Stores the sample count and releases bit 31: no other thread writes this word while the lock is held.
-                  uint ignored;
-                  InterlockedExchange(g_pt_atlas_calib[material].ratio.w, low, ignored);
                 }
               }
             }
@@ -765,6 +784,8 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
   bool ratio_applies = false;
   if (atlas_hit && g_atlas_calibration != 0u && atlas_material < calib_count) {
     calib = g_pt_atlas_calib[atlas_material];
+    // A62 M1: an entry read while a writer holds the lock may be torn; this hit takes no calibration.
+    if ((calib.ratio.w & 0x80000000u) != 0u) calib = (PtAtlasCalib)0;
     const uint ratio_count = calib.ratio.w & 255u;
     const float rate = f16tof32(calib.mean.y >> 16);
     if (ratio_count >= 4u) {
@@ -772,13 +793,15 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
       ref_atlas = float3(f16tof32(calib.mean.x), f16tof32(calib.mean.x >> 16), f16tof32(calib.mean.y));
       mean_seen = (calib.mean.z >> 8) & 255u;
     }
-    // A61 P2a: why a calibrated material's albedo ratio is not applied (86 few samples, 87 disagreement, 88 layered). P2b: two
-    // agreeing samples (rate 0) are enough for the ratio alone; the mean keeps its 4-sample warmup.
+    // A61 P2a: why a calibrated material's albedo ratio is not applied (86 few samples, 87 disagreement, 88 layered). A62 M1:
+    // 4 samples and the hysteresis bit (disabled at 0.30, re-enabled at 0.15); a character also needs 8 seen samples at a
+    // rate below 0.10.
+    const bool character_hit = mesh == DYNAMIC_MESH_MARKER;
     if (atlas_layered) {
       PtCount(88u);
-    } else if (ratio_count < 2u || (ratio_count < 4u && rate != 0.0)) {
+    } else if (ratio_count < 4u || (character_hit && ((calib.mean.z >> 8) & 255u) < 8u)) {
       PtCount(86u);
-    } else if (rate >= 0.25) {
+    } else if ((calib.extra.z & 0x20000u) != 0u || (character_hit && rate >= 0.10)) {
       PtCount(87u);
     } else {
       ratio_applies = true;
@@ -851,19 +874,22 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, uint instance, uint mesh, u
       // the samples were emissive, so a mixed atlas does not glow off screen.
       const uint scalar_count = calib.extra.z & 255u;
       if (scalar_count >= 4u) {
-        m.lamp_scale = f16tof32(calib.ratio.y >> 16);
-        m.f0 = float3(calib.ratio.z & 255u, (calib.ratio.z >> 8) & 255u, (calib.ratio.z >> 16) & 255u) / 255.0;
-        m.roughness = float(calib.ratio.z >> 24) / 255.0;
-        m.spec_scale = float(calib.mean.z & 255u) / 255.0;
-        m.reflective = (calib.ratio.w & 256u) != 0u;
         m.shadow_color = float3(calib.extra.x & 255u, (calib.extra.x >> 8) & 255u, (calib.extra.x >> 16) & 255u) / 255.0;
         m.fog_intensity = float(calib.extra.x >> 24) / 255.0;
-        const float emissive_unlit = f16tof32(calib.extra.y);
-        const float glow_mul = f16tof32(calib.extra.y >> 16);
-        const float emissive_fraction = float((calib.extra.z >> 8) & 255u) / float(scalar_count);
-        if ((emissive_unlit >= 0.15 || glow_mul >= 0.15) && emissive_fraction >= 0.5) {
-          m.emissive_unlit = emissive_unlit;
-          m.glow_mul = glow_mul;
+        // A62 M1: a fine cache cell saw this surface; it keeps its own F0, roughness, spec scale, reflective, lamp and emission.
+        if (!(cache_hit && cached.cache_level == kPtMaterialFine)) {
+          m.lamp_scale = f16tof32(calib.ratio.y >> 16);
+          m.f0 = float3(calib.ratio.z & 255u, (calib.ratio.z >> 8) & 255u, (calib.ratio.z >> 16) & 255u) / 255.0;
+          m.roughness = float(calib.ratio.z >> 24) / 255.0;
+          m.spec_scale = float(calib.mean.z & 255u) / 255.0;
+          m.reflective = (calib.ratio.w & 256u) != 0u;
+          const float emissive_unlit = f16tof32(calib.extra.y);
+          const float glow_mul = f16tof32(calib.extra.y >> 16);
+          const float emissive_fraction = float((calib.extra.z >> 8) & 255u) / float(scalar_count);
+          if ((emissive_unlit >= 0.15 || glow_mul >= 0.15) && emissive_fraction >= 0.5) {
+            m.emissive_unlit = emissive_unlit;
+            m.glow_mul = glow_mul;
+          }
         }
         if (!ratio_applies) PtCount(89u);
       }
