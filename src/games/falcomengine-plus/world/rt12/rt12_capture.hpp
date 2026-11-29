@@ -1438,6 +1438,7 @@ inline void OnGcPresent(reshade::api::device* device, reshade::api::command_queu
       params.idx_texel = texels_used + vertex_count;
       params.normal_offset = entry.normal_offset >= 0 ? static_cast<uint32_t>(entry.normal_offset) : bvh::kGcNoUv;
       params.normal_format = entry.normal_format;
+      params.normal_in_uv_stream = entry.normal_in_uv_stream ? 1u : 0u;
       std::array<uint32_t, 20> words = {};
       std::memcpy(words.data(), &params, sizeof(params));
       decode_words.push_back(words);

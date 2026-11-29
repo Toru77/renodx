@@ -525,16 +525,28 @@ inline bool UploadLiveMeshDescriptors(reshade::api::device* device, BvhDeviceDat
 }
 
 // Present thread. Appends UVs refreshed in the pool into the live UV arena and rewrites only the mesh
-// descriptor's UV slot. Slot, uid, positions, indices and BLAS are unchanged; there is no old range to free.
+// descriptor's UV slot; A62 M2: rewrites vertex.w of a slot without normals in place (packed NORMAL0, positions
+// unchanged) and sets bbox_max.w. Slot, uid, positions, indices and BLAS are unchanged; there is no old range to free.
 inline void RefreshLiveMeshUvs(reshade::api::device* device, reshade::api::command_list* cmd_list, BvhDeviceData* data) {
+  struct RefreshedMesh {
+    std::vector<std::array<float, 2>> uvs;
+    std::vector<std::array<float, 3>> positions;
+    std::vector<uint32_t> normals;
+  };
   std::unordered_set<uint64_t> pending;
-  std::unordered_map<uint64_t, std::vector<std::array<float, 2>>> refreshed;
+  std::unordered_map<uint64_t, RefreshedMesh> refreshed;
   {
     std::lock_guard<std::mutex> lock(g_pool.mutex);
     pending.swap(g_pool.uv_refreshed_uids);
     if (pending.empty()) return;
     for (const WorldMesh& mesh : g_pool.meshes) {
-      if (pending.count(mesh.uid) != 0u && !mesh.uvs.empty()) refreshed.emplace(mesh.uid, mesh.uvs);
+      if (pending.count(mesh.uid) == 0u || (mesh.uvs.empty() && mesh.normals.empty())) continue;
+      RefreshedMesh& entry = refreshed[mesh.uid];
+      entry.uvs = mesh.uvs;
+      if (!mesh.normals.empty()) {
+        entry.positions = mesh.positions;
+        entry.normals = mesh.normals;
+      }
     }
   }
 
@@ -545,48 +557,82 @@ inline void RefreshLiveMeshUvs(reshade::api::device* device, reshade::api::comma
   };
   std::vector<UvRefreshTarget> targets;
   std::vector<std::array<float, 2>> uv_batch;
-  for (const auto& [uid, uvs] : refreshed) {
+  std::vector<uint32_t> normal_targets;  // slot indices whose vertex.w gets the normals
+  std::vector<const RefreshedMesh*> normal_sources;
+  for (const auto& [uid, mesh] : refreshed) {
     const auto slot_it = data->slot_by_uid.find(uid);
     if (slot_it == data->slot_by_uid.end() || slot_it->second >= data->slots.size()
         || slot_it->second >= data->mesh_descriptors.size()) {
       g_pool.stats.uv_refresh_skipped += 1u;
       continue;
     }
-    LiveMeshSlot& slot = data->slots[slot_it->second];
-    if (!slot.live || slot.uv_count != 0u || uvs.size() != slot.vertex_count) {
+    const LiveMeshSlot& slot = data->slots[slot_it->second];
+    const bool uvs_fit = slot.live && slot.uv_count == 0u && !mesh.uvs.empty() && mesh.uvs.size() == slot.vertex_count;
+    const bool normals_fit = slot.live && !slot.has_normals && !mesh.normals.empty()
+                             && mesh.normals.size() == slot.vertex_count && mesh.positions.size() == slot.vertex_count;
+    if (!uvs_fit && !normals_fit) {
       g_pool.stats.uv_refresh_skipped += 1u;
       continue;
     }
-    targets.push_back({slot_it->second, static_cast<uint32_t>(data->uvs.used + uv_batch.size()),
-                       static_cast<uint32_t>(uvs.size())});
-    uv_batch.insert(uv_batch.end(), uvs.begin(), uvs.end());
+    if (uvs_fit) {
+      targets.push_back({slot_it->second, static_cast<uint32_t>(data->uvs.used + uv_batch.size()),
+                         static_cast<uint32_t>(mesh.uvs.size())});
+      uv_batch.insert(uv_batch.end(), mesh.uvs.begin(), mesh.uvs.end());
+    }
+    if (normals_fit) {
+      normal_targets.push_back(slot_it->second);
+      normal_sources.push_back(&mesh);
+    }
   }
-  if (targets.empty()) return;
+  if (targets.empty() && normal_targets.empty()) return;
 
   std::string error;
-  if (!EnsureLiveArena(device, cmd_list, data, &data->uvs, data->uvs.used + uv_batch.size(), &error)
-      || !WriteBufferRange(device, cmd_list, data->uvs.buffer, data->uvs.stride, data->uvs.used * data->uvs.stride,
-                           uv_batch.data(), uv_batch.size() * data->uvs.stride, &error)) {
-    g_pool.stats.uv_refresh_skipped += static_cast<uint32_t>(targets.size());
-    data->live.upload_failures += 1u;
-    data->live.last_failure = "live uv refresh failed: " + error;
-    data->upload_retry_frame = g_state.frame.load() + kLiveRetryFrames;
-    return;
-  }
-  for (const UvRefreshTarget& target : targets) {
-    LiveMeshSlot& slot = data->slots[target.index];
-    slot.uv_offset = target.offset;
-    slot.uv_count = target.count;
-    data->mesh_descriptors[target.index].bbox_min[3] = static_cast<float>(target.offset + 1u);
-  }
-  const uint64_t uv_first = data->uvs.used;
-  data->uvs.used += uv_batch.size();
   const std::vector<float> no_vertices;
   const std::vector<uint32_t> no_indices;
+  const std::vector<std::array<float, 2>> no_uvs;
   const std::vector<rt12::Rt12MirrorSlot> no_slots;
-  rt12::MirrorUpload(data->vertices.used, no_vertices, data->indices.used, no_indices, uv_first, uv_batch, no_slots);
+  if (!targets.empty()) {
+    if (!EnsureLiveArena(device, cmd_list, data, &data->uvs, data->uvs.used + uv_batch.size(), &error)
+        || !WriteBufferRange(device, cmd_list, data->uvs.buffer, data->uvs.stride, data->uvs.used * data->uvs.stride,
+                             uv_batch.data(), uv_batch.size() * data->uvs.stride, &error)) {
+      g_pool.stats.uv_refresh_skipped += static_cast<uint32_t>(targets.size() + normal_targets.size());
+      data->live.upload_failures += 1u;
+      data->live.last_failure = "live uv refresh failed: " + error;
+      data->upload_retry_frame = g_state.frame.load() + kLiveRetryFrames;
+      return;
+    }
+    for (const UvRefreshTarget& target : targets) {
+      LiveMeshSlot& slot = data->slots[target.index];
+      slot.uv_offset = target.offset;
+      slot.uv_count = target.count;
+      data->mesh_descriptors[target.index].bbox_min[3] = static_cast<float>(target.offset + 1u);
+    }
+    const uint64_t uv_first = data->uvs.used;
+    data->uvs.used += uv_batch.size();
+    rt12::MirrorUpload(data->vertices.used, no_vertices, data->indices.used, no_indices, uv_first, uv_batch, no_slots);
+    g_pool.stats.uv_refresh_done += static_cast<uint32_t>(targets.size());
+  }
+  uint32_t normals_done = 0u;
+  for (size_t i = 0; i < normal_targets.size(); ++i) {
+    LiveMeshSlot& slot = data->slots[normal_targets[i]];
+    std::vector<float> vertex_batch;
+    vertex_batch.reserve(static_cast<size_t>(slot.vertex_count) * 4u);
+    AppendLiveVertices({.positions = normal_sources[i]->positions, .normals = normal_sources[i]->normals}, &vertex_batch);
+    if (!WriteBufferRange(device, cmd_list, data->vertices.buffer, data->vertices.stride,
+                          uint64_t{slot.vertex_offset} * data->vertices.stride, vertex_batch.data(),
+                          uint64_t{slot.vertex_count} * data->vertices.stride, &error)) {
+      g_pool.stats.uv_refresh_skipped += 1u;
+      data->live.upload_failures += 1u;
+      data->live.last_failure = "live normal refresh failed: " + error;
+      continue;
+    }
+    rt12::MirrorUpload(slot.vertex_offset, vertex_batch, data->indices.used, no_indices, data->uvs.used, no_uvs, no_slots);
+    slot.has_normals = true;
+    data->mesh_descriptors[normal_targets[i]].bbox_max[3] = 1.f;
+    normals_done += 1u;
+  }
+  g_pool.stats.normal_refresh_done += normals_done;
   UploadLiveMeshDescriptors(device, data, g_state.frame.load());
-  g_pool.stats.uv_refresh_done += static_cast<uint32_t>(targets.size());
 }
 
 inline void SyncLiveMeshes(

@@ -380,6 +380,18 @@ enum class PoolUvVerdict : uint8_t {
   TexcoordBeyondStride,
 };
 
+// NORMAL0 verdict of a draw's vertex input (ClassifyPoolNormal0), for diagnostics. OtherSlot normals are still
+// decoded when they share the TEXCOORD0 stream (ResolvePoolNormalStream).
+enum class PoolNormalVerdict : uint8_t {
+  NotEvaluated,
+  Ok,
+  NoNormal,
+  OtherSlot,
+  UnsupportedFormat,
+  BeyondStride,
+  Count,
+};
+
 inline constexpr uint32_t kPoolLayoutElementsMax = 16u;
 inline constexpr uint32_t kPoolVbSlotsMax = 4u;
 
@@ -420,6 +432,7 @@ struct PoolUvStream {
 struct PoolAlphaLayout {
   bool valid = false;  // ClassifyPoolUvLayout ran
   PoolUvVerdict verdict = PoolUvVerdict::NotEvaluated;
+  PoolNormalVerdict normal_verdict = PoolNormalVerdict::NotEvaluated;
   bool uv_exists = false;
   uint32_t uv_slot = 0u;
   uint32_t uv_offset = 0u;
@@ -801,11 +814,13 @@ struct PoolMeshRequest {
   reshade::api::format pos_format = reshade::api::format::unknown;
   int32_t uv_offset = -1;  // -1: no decodable UV
   reshade::api::format uv_format = reshade::api::format::unknown;
-  int32_t normal_offset = -1;  // A61 P3: NORMAL0 in stream 0; -1: none
+  int32_t normal_offset = -1;  // A61 P3: NORMAL0 in stream 0 or in the uv stream; -1: none
   reshade::api::format normal_format = reshade::api::format::unknown;
+  bool normal_in_uv_stream = false;      // NORMAL0 shares the TEXCOORD0 stream (normal_offset is within its stride)
   PoolUvStream uv;                       // TEXCOORD0 in another slot (buffer 0: none)
   bool atlas_only = false;               // atlas-only draw: over-cap UVs finish the mesh instead of failing it
-  bool uv_refresh = false;               // re-reads UVs of an existing mesh; never creates or replaces a mesh
+  bool uv_refresh = false;               // re-reads UVs/normals of an existing mesh; never creates or replaces a mesh
+  bool refresh_uvs = false;              // uv_refresh: an atlas draw, its UVs may fill the mesh (else only normals)
   std::vector<uint8_t> vertex_bytes;     // the vertex read, held until the uv read decodes it
   PoolMeshPhase phase = PoolMeshPhase::Indices;
   bool in_flight = false;
@@ -1250,6 +1265,11 @@ struct PoolStats {
   uint64_t uv_refresh_done = 0u;         // appended in RefreshLiveMeshUvs
   uint64_t uv_refresh_mismatch = 0u;
   uint64_t uv_refresh_skipped = 0u;      // no live slot for the uid, or its slot already has UVs
+  uint64_t normal_refresh_pool = 0u;     // A62 M2: normals filled into a pool mesh (uv refresh or dedup promotion)
+  uint64_t normal_refresh_done = 0u;     // live slots whose vertex.w was rewritten (RefreshLiveMeshUvs)
+  uint64_t meshes_with_normals = 0u;     // gauges from SyncLiveAlbedo: static pool meshes with NORMAL0 (of albedo_meshes_total)
+  uint64_t live_meshes_with_normals = 0u;  // live slots with has_normals
+  std::array<uint64_t, static_cast<size_t>(PoolNormalVerdict::Count)> normal_verdicts = {};  // per queued mesh/refresh request
   uint64_t planar_trait_draws = 0u;      // atlas-only draws with kTraitPlanarAlbedo (direct + indirect)
   uint64_t planar_fail_cb_offset = 0u;   // planar read failed: non-zero b5 CB offset
   uint64_t planar_fail_read = 0u;        // planar read failed: b5 ReadTrackedCbBytes
@@ -3827,6 +3847,38 @@ inline const renodx::utils::scene::InputElementCopy* FindPoolTexcoord0(const ren
   return nullptr;
 }
 
+// Byte size of a NORMAL0 format the pool decodes (A61 P3), 0 for any other.
+inline uint32_t PoolNormalFormatBytes(reshade::api::format format) {
+  switch (format) {
+    case reshade::api::format::r32g32b32_float:    return 12u;
+    case reshade::api::format::r32g32b32a32_float: return 16u;
+    case reshade::api::format::r16g16b16a16_float: return 8u;
+    case reshade::api::format::r16g16b16a16_snorm: return 8u;
+    case reshade::api::format::r8g8b8a8_snorm:     return 4u;
+    case reshade::api::format::r16g16b16a16_unorm: return 8u;  // unorm: decoded as 2v - 1
+    case reshade::api::format::r8g8b8a8_unorm:     return 4u;
+    case reshade::api::format::r10g10b10a2_unorm:  return 4u;
+    default:                                       return 0u;
+  }
+}
+
+// NORMAL0 verdict of an input layout for a slot-0 stride; `element` (optional) receives the NORMAL0 element.
+inline PoolNormalVerdict ClassifyPoolNormal0(const renodx::utils::scene::InputLayoutInfo& info, uint32_t stride,
+                                             const renodx::utils::scene::InputElementCopy** element) {
+  for (const auto& candidate : info.elements) {
+    std::string semantic = candidate.semantic.c_str();
+    for (auto& c : semantic) c = static_cast<char>(::toupper(static_cast<unsigned char>(c)));
+    if (semantic != "NORMAL" || candidate.semantic_index != 0u) continue;
+    if (element != nullptr) *element = &candidate;
+    if (candidate.buffer_binding != 0u) return PoolNormalVerdict::OtherSlot;
+    const uint32_t bytes = PoolNormalFormatBytes(candidate.format);
+    if (bytes == 0u) return PoolNormalVerdict::UnsupportedFormat;
+    if (uint64_t{candidate.offset} + bytes > stride) return PoolNormalVerdict::BeyondStride;
+    return PoolNormalVerdict::Ok;
+  }
+  return PoolNormalVerdict::NoNormal;
+}
+
 inline void ClassifyPoolUvLayout(const renodx::utils::scene::InputLayoutInfo& info, uint32_t stride, PoolAlphaLayout* out) {
   namespace scene = renodx::utils::scene;
   out->valid = true;
@@ -3845,6 +3897,7 @@ inline void ClassifyPoolUvLayout(const renodx::utils::scene::InputLayoutInfo& in
   }
   const scene::InputElementCopy* uv = FindPoolTexcoord0(info);
   out->uv_exists = uv != nullptr;
+  out->normal_verdict = ClassifyPoolNormal0(info, stride, nullptr);
   if (uv == nullptr) {
     out->verdict = PoolUvVerdict::NoTexcoord;
     return;
@@ -3882,23 +3935,36 @@ inline uint32_t PackOctNormal(const float normal[3]) {
   return quantize(x) | (quantize(y) << 16u);
 }
 
-// Byte size of a NORMAL0 format the pool decodes (A61 P3), 0 for any other.
-inline uint32_t PoolNormalFormatBytes(reshade::api::format format) {
-  switch (format) {
-    case reshade::api::format::r32g32b32_float:    return 12u;
-    case reshade::api::format::r32g32b32a32_float: return 16u;
-    case reshade::api::format::r16g16b16a16_float: return 8u;
-    case reshade::api::format::r16g16b16a16_snorm: return 8u;
-    case reshade::api::format::r8g8b8a8_snorm:     return 4u;
-    default:                                       return 0u;
+// A62 M2: where a draw's NORMAL0 is read from: stream 0, or the TEXCOORD0 stream `uv` when NORMAL0 shares its slot
+// (the uv copy is reused). normal_offset -1 when neither holds a decodable NORMAL0. Returns the layout verdict.
+inline PoolNormalVerdict ResolvePoolNormalStream(const DrawRecord& draw, const PoolUvStream& uv, int32_t* normal_offset,
+                                                 reshade::api::format* normal_format, bool* in_uv_stream) {
+  *normal_offset = -1;
+  *normal_format = reshade::api::format::unknown;
+  *in_uv_stream = false;
+  renodx::utils::scene::InputLayoutInfo layout_info;
+  if (!FindPoolInputLayout(draw, &layout_info)) return PoolNormalVerdict::NotEvaluated;
+  const renodx::utils::scene::InputElementCopy* element = nullptr;
+  const PoolNormalVerdict verdict = ClassifyPoolNormal0(layout_info, draw.vb_stride, &element);
+  if (verdict == PoolNormalVerdict::Ok) {
+    *normal_offset = static_cast<int32_t>(element->offset);
+    *normal_format = element->format;
+  } else if (verdict == PoolNormalVerdict::OtherSlot && uv.buffer.handle != 0u && element->buffer_binding == uv.slot) {
+    const uint32_t bytes = PoolNormalFormatBytes(element->format);
+    if (bytes == 0u) return PoolNormalVerdict::UnsupportedFormat;
+    if (uint64_t{element->offset} + bytes > uv.stride) return PoolNormalVerdict::BeyondStride;
+    *normal_offset = static_cast<int32_t>(element->offset);
+    *normal_format = element->format;
+    *in_uv_stream = true;
+    return PoolNormalVerdict::Ok;
   }
+  return verdict;
 }
 
-// Position layout of a draw's vertex stream 0, from its input layout, and its NORMAL0 (A61 P3) when stream 0 holds
-// it in a decodable format (else normal_offset -1). Returns nullptr when usable, else why not.
+// Position layout of a draw's vertex stream 0, from its input layout (NORMAL0: ResolvePoolNormalStream). Returns
+// nullptr when usable, else why not.
 inline const char* ResolvePoolMeshLayout(
-    const DrawRecord& draw, int32_t* pos_offset, reshade::api::format* pos_format, int32_t* uv_offset, reshade::api::format* uv_format,
-    int32_t* normal_offset, reshade::api::format* normal_format) {
+    const DrawRecord& draw, int32_t* pos_offset, reshade::api::format* pos_format, int32_t* uv_offset, reshade::api::format* uv_format) {
   namespace scene = renodx::utils::scene;
   if (draw.method != 1u || !draw.has_index_buffer || draw.vb.handle == 0u || draw.ib.handle == 0u) {
     return "not an indexed draw";
@@ -3928,19 +3994,6 @@ inline const char* ResolvePoolMeshLayout(
   if (uv_info != nullptr && static_cast<uint64_t>(layout.uv_off) + uv_info->byte_size <= draw.vb_stride) {
     *uv_offset = layout.uv_off;
     *uv_format = layout.uv_format;
-  }
-  *normal_offset = -1;
-  *normal_format = reshade::api::format::unknown;
-  for (const auto& element : layout_info.elements) {
-    std::string semantic = element.semantic.c_str();
-    for (auto& c : semantic) c = static_cast<char>(::toupper(static_cast<unsigned char>(c)));
-    if (semantic != "NORMAL" || element.semantic_index != 0u) continue;
-    const uint32_t bytes = PoolNormalFormatBytes(element.format);
-    if (element.buffer_binding == 0u && bytes != 0u && uint64_t{element.offset} + bytes <= draw.vb_stride) {
-      *normal_offset = static_cast<int32_t>(element.offset);
-      *normal_format = element.format;
-    }
-    break;
   }
   return nullptr;
 }
@@ -4048,12 +4101,14 @@ inline void QueuePoolMesh(uint64_t mesh_key, uint32_t vs_hash, const DrawRecord&
   request.queued_frame = g_state.frame.load();
   request.draw = draw;
   request.from_indirect = from_indirect;
-  const char* error = ResolvePoolMeshLayout(draw, &request.pos_offset, &request.pos_format, &request.uv_offset, &request.uv_format,
-                                            &request.normal_offset, &request.normal_format);
+  const char* error = ResolvePoolMeshLayout(draw, &request.pos_offset, &request.pos_format, &request.uv_offset, &request.uv_format);
   if (error != nullptr) {
     RecordPoolMeshFailure(request, error);
     return;
   }
+  const PoolNormalVerdict normal_verdict = ResolvePoolNormalStream(draw, uv, &request.normal_offset, &request.normal_format,
+                                                                   &request.normal_in_uv_stream);
+  g_pool.stats.normal_verdicts[static_cast<size_t>(normal_verdict)] += 1u;
   request.serial = g_pool.next_mesh_serial++;
   request.uv = uv;
   request.atlas_only = atlas_only;
@@ -4062,24 +4117,36 @@ inline void QueuePoolMesh(uint64_t mesh_key, uint32_t vs_hash, const DrawRecord&
   g_pool.mesh_requests.emplace(mesh_key, std::move(request));
 }
 
-// Caller holds g_pool.mutex. A camera-pass atlas draw can re-read the UVs of a static mesh first captured
-// from a light-pass draw. The request uses the normal Indices -> Vertices -> Uvs phases and never maps a new
-// mesh or key; a matching decode only fills the existing mesh's UVs.
-inline void QueuePoolUvRefresh(uint64_t mesh_key, uint32_t vs_hash, const DrawRecord& draw, const PoolUvStream& uv) {
+// Caller holds g_pool.mutex. A camera-pass draw can re-read the UVs (atlas draws, `refresh_uvs`) and the NORMAL0
+// normals (A62 M2, any camera draw) of a static mesh first captured from a light-pass draw. The request uses the
+// normal Indices -> Vertices -> Uvs phases and never maps a new mesh or key; a matching decode only fills the
+// existing mesh's missing UVs and normals.
+inline void QueuePoolUvRefresh(uint64_t mesh_key, uint32_t vs_hash, const DrawRecord& draw, const PoolUvStream& uv,
+                               bool refresh_uvs) {
   if (mesh_key == 0u || g_pool.uv_refresh_requests.count(mesh_key) != 0u) return;
   const auto mesh_it = g_pool.mesh_by_key.find(mesh_key);
   if (mesh_it == g_pool.mesh_by_key.end()) return;
   const WorldMesh& mesh = g_pool.meshes[mesh_it->second];
-  if (mesh.alpha || mesh.dynamic || !mesh.uvs.empty()) return;
+  const bool wants_uvs = refresh_uvs && mesh.uvs.empty();
+  if (mesh.alpha || mesh.dynamic || (!wants_uvs && !mesh.normals.empty())) return;
   int32_t pos_offset = 0;
   int32_t uv_offset = -1;
   reshade::api::format pos_format = reshade::api::format::unknown;
   reshade::api::format uv_format = reshade::api::format::unknown;
   int32_t normal_offset = -1;
   reshade::api::format normal_format = reshade::api::format::unknown;
-  const char* refusal = ResolvePoolMeshLayout(draw, &pos_offset, &pos_format, &uv_offset, &uv_format, &normal_offset, &normal_format);
-  if (refusal == nullptr && uv_offset < 0 && uv.buffer.handle == 0u) {
-    refusal = "no TEXCOORD0 in stream 0 and no TEXCOORD0 stream";
+  bool normal_in_uv_stream = false;
+  const char* refusal = ResolvePoolMeshLayout(draw, &pos_offset, &pos_format, &uv_offset, &uv_format);
+  PoolNormalVerdict normal_verdict = PoolNormalVerdict::NotEvaluated;
+  if (refusal == nullptr) {
+    normal_verdict = ResolvePoolNormalStream(draw, uv, &normal_offset, &normal_format, &normal_in_uv_stream);
+    const bool uvs_available = wants_uvs && (uv_offset >= 0 || uv.buffer.handle != 0u);
+    const bool normals_available = mesh.normals.empty() && normal_offset >= 0;
+    if (!uvs_available && !normals_available) {
+      // Only a draw that could have filled UVs is a refusal worth listing; a normal-less camera draw just has nothing to add.
+      if (!wants_uvs) return;
+      refusal = "no TEXCOORD0 in stream 0 and no TEXCOORD0 stream";
+    }
   }
   if (refusal != nullptr) {
     if (g_pool.uv_refresh_refused.size() < kPoolDumpMaxNoMeshKeys && g_pool.uv_refresh_refused.count(mesh_key) == 0u) {
@@ -4108,13 +4175,16 @@ inline void QueuePoolUvRefresh(uint64_t mesh_key, uint32_t vs_hash, const DrawRe
   request.uv_format = uv_format;
   request.normal_offset = normal_offset;
   request.normal_format = normal_format;
+  request.normal_in_uv_stream = normal_in_uv_stream;
   request.uv = uv;
   request.atlas_only = true;
   request.uv_refresh = true;
+  request.refresh_uvs = wants_uvs;
   request.buffer_key = PoolBufferKey(draw, uv);
   AddPoolMeshWaiting(request);
   g_pool.uv_refresh_requests.emplace(mesh_key, std::move(request));
   g_pool.stats.uv_refresh_queued += 1u;
+  g_pool.stats.normal_verdicts[static_cast<size_t>(normal_verdict)] += 1u;
 }
 
 // One draw-time copy, reserved under g_pool.mutex and recorded after it.
@@ -4805,7 +4875,10 @@ inline void OnPoolScanDraw(
     multilayer = (ps_traits.flags & contract::kTraitMultiLayerAlbedo) != 0u;
   }
   PoolVertexBuffers vbs;
+  // The stream keys this draw's copies (PoolBufferKey), so it stays the capture's: a non-atlas camera draw refreshes
+  // only stream-0 normals.
   const bool vbs_known = (gate.alpha_material || atlas_draw) && CollectPoolVertexBuffers(cmd_list, &vbs);
+  const bool camera_pass = (gate.pass & kPoolPassCamera) != 0u;
   PoolUvStream uv;
   if (vbs_known) ResolvePoolUvStream(device, draw, vbs, &uv);
   PoolSkip skip = gate.skip;
@@ -4846,21 +4919,22 @@ inline void OnPoolScanDraw(
   const auto lock_start = PerfNow();
   {
     std::lock_guard<std::mutex> lock(g_pool.mutex);
-    if (atlas_only && mesh_key != 0u && skip == PoolSkip::None && (gate.pass & kPoolPassCamera) != 0u) {
-      // A51: the atlas holds only the base layer of a multi-layer draw (swizzle bit 5 in SyncLiveAlbedo).
-      if (multilayer) {
-        g_pool.albedo_multilayer_keys.insert(mesh_key);
-      } else {
-        g_pool.albedo_multilayer_keys.erase(mesh_key);
-      }
-      if (planar_read) {
-        planar_new = g_pool.albedo_planar_keys.insert_or_assign(mesh_key, planar).second;
-        if (planar_new) {
-          g_pool.stats.planar_registered += 1u;
+    if (mesh_key != 0u && skip == PoolSkip::None && camera_pass) {
+      if (atlas_only) {
+        // A51: the atlas holds only the base layer of a multi-layer draw (swizzle bit 5 in SyncLiveAlbedo).
+        if (multilayer) {
+          g_pool.albedo_multilayer_keys.insert(mesh_key);
+        } else {
+          g_pool.albedo_multilayer_keys.erase(mesh_key);
         }
-      } else {
-        QueuePoolUvRefresh(mesh_key, draw.vs_hash, draw, uv);
+        if (planar_read) {
+          planar_new = g_pool.albedo_planar_keys.insert_or_assign(mesh_key, planar).second;
+          if (planar_new) {
+            g_pool.stats.planar_registered += 1u;
+          }
+        }
       }
+      QueuePoolUvRefresh(mesh_key, draw.vs_hash, draw, uv, atlas_only && !planar_read);
     }
     if (gate.alpha_material) NotePoolAlphaMaterial(PoolMeshKey(draw), alpha_material, vbs_known ? &vbs : nullptr);
     if (wind_read) g_pool.wind_sway[mesh_key] = wind;
@@ -5722,6 +5796,13 @@ inline const char* ApplyPoolMesh(
     mesh_id = signature_it->second;
     g_pool.stats.mesh_dedup += 1u;
     outcome = "merged (same content)";
+    // A62 M2: a camera decode merged onto a light-pass mesh without NORMAL0 hands it its normals.
+    WorldMesh& existing = g_pool.meshes[mesh_id];
+    if (existing.normals.empty() && !existing.dynamic && !existing.alpha && mesh.normals.size() == existing.positions.size()) {
+      existing.normals = std::move(mesh.normals);
+      g_pool.stats.normal_refresh_pool += 1u;
+      g_pool.uv_refreshed_uids.insert(existing.uid);
+    }
   } else {
     if (alpha_identity) g_pool.stats.alpha_identity_meshes += 1u;
     if (g_pool.meshes.size() >= kPoolMaxMeshes) {
@@ -5844,6 +5925,7 @@ inline const char* DecodePoolMeshVertices(
     reshade::api::format uv_format,
     int32_t normal_offset,
     reshade::api::format normal_format,
+    bool normal_in_uv_bytes,  // NORMAL0 is in the TEXCOORD0 stream (uv_bytes, uv_stride)
     const std::vector<uint32_t>& indices,
     uint32_t min_vertex,
     uint32_t max_vertex,
@@ -5871,8 +5953,12 @@ inline const char* DecodePoolMeshVertices(
   const uint64_t uv_end = uv_info != nullptr ? static_cast<uint64_t>(uv_offset) + uv_info->byte_size : 0u;
   if (uv_end > uv_stride || uv_size < (vertex_count - 1u) * uv_stride + uv_end) uv_info = nullptr;  // UVs the copy does not hold
   mesh->normals.clear();
+  const uint8_t* normal_stream = normal_in_uv_bytes ? uv_bytes : bytes;
+  const uint64_t normal_stream_size = normal_in_uv_bytes ? uv_size : size;
+  const uint32_t normal_stride = normal_in_uv_bytes ? uv_stride : stride;
   const uint64_t normal_end = normal_offset >= 0 ? static_cast<uint64_t>(normal_offset) + PoolNormalFormatBytes(normal_format) : 0u;
-  const bool has_normals = normal_offset >= 0 && normal_end <= stride && size >= (vertex_count - 1u) * stride + normal_end;
+  const bool has_normals = normal_offset >= 0 && normal_end <= normal_stride
+                           && normal_stream_size >= (vertex_count - 1u) * normal_stride + normal_end;
   mesh->triangles.clear();
   mesh->triangles.reserve(indices.size() / 3u);
   for (size_t i = 0; i + 2u < indices.size(); i += 3u) {
@@ -5891,10 +5977,25 @@ inline const char* DecodePoolMeshVertices(
         fresh = static_cast<uint32_t>(mesh->positions.size());
         mesh->positions.push_back({position[0], position[1], position[2]});
         if (has_normals) {
-          const uint8_t* normal_bytes = bytes + static_cast<uint64_t>(absolute - min_vertex) * stride + normal_offset;
+          const uint8_t* normal_bytes = normal_stream + static_cast<uint64_t>(absolute - min_vertex) * normal_stride + normal_offset;
           float normal[3] = {};
           for (uint32_t k = 0u; k < 3u; ++k) {
             switch (normal_format) {
+              case reshade::api::format::r16g16b16a16_unorm: {
+                uint16_t value = 0u;
+                std::memcpy(&value, normal_bytes + 2u * k, sizeof(value));
+                normal[k] = 2.f * (static_cast<float>(value) / 65535.f) - 1.f;
+                break;
+              }
+              case reshade::api::format::r8g8b8a8_unorm:
+                normal[k] = 2.f * (static_cast<float>(normal_bytes[k]) / 255.f) - 1.f;
+                break;
+              case reshade::api::format::r10g10b10a2_unorm: {
+                uint32_t packed = 0u;
+                std::memcpy(&packed, normal_bytes, sizeof(packed));
+                normal[k] = 2.f * (static_cast<float>((packed >> (10u * k)) & 0x3FFu) / 1023.f) - 1.f;
+                break;
+              }
               case reshade::api::format::r16g16b16a16_float: {
                 uint16_t bits = 0u;
                 std::memcpy(&bits, normal_bytes + 2u * k, sizeof(bits));
@@ -6149,8 +6250,9 @@ inline const char* ApplyOrVerifyPoolMesh(
   return mismatch ? "differs from the previous capture, capturing again" : "captured, verifying with a second capture";
 }
 
-// Caller holds g_pool.mutex. A UV refresh only fills the existing mesh's UVs when the decoded vertices match
-// it at both ends; it never changes the mesh's key, uid, positions, indices or BLAS.
+// Caller holds g_pool.mutex. A UV refresh only fills the existing mesh's missing UVs (atlas draws) and NORMAL0
+// normals (A62 M2) when the decoded vertices match it at both ends; it never changes the mesh's key, uid,
+// positions, indices or BLAS.
 inline const char* ApplyPoolUvRefresh(
     std::unordered_map<uint64_t, PoolMeshRequest>::iterator request, const PoolDecodedMesh& decoded) {
   const PoolMeshRequest& queued = request->second;
@@ -6164,12 +6266,19 @@ inline const char* ApplyPoolUvRefresh(
       }
       return true;
     };
-    accepted = decoded.positions.size() == mesh.positions.size()
-               && decoded.uvs.size() == decoded.positions.size() && !decoded.positions.empty()
+    const bool fills_uvs = queued.refresh_uvs && mesh.uvs.empty() && decoded.uvs.size() == decoded.positions.size();
+    const bool fills_normals = mesh.normals.empty() && decoded.normals.size() == decoded.positions.size();
+    accepted = decoded.positions.size() == mesh.positions.size() && (fills_uvs || fills_normals)
+               && !decoded.positions.empty()
                && close(decoded.positions.front(), mesh.positions.front())
                && close(decoded.positions.back(), mesh.positions.back());
     if (accepted) {
-      g_pool.meshes[mesh_it->second].uvs = decoded.uvs;
+      WorldMesh& target = g_pool.meshes[mesh_it->second];
+      if (fills_uvs) target.uvs = decoded.uvs;
+      if (fills_normals) {
+        target.normals = decoded.normals;
+        g_pool.stats.normal_refresh_pool += 1u;
+      }
       g_pool.uv_refreshed_uids.insert(mesh.uid);
     }
   }
@@ -6202,6 +6311,7 @@ struct PoolMeshJob {
   reshade::api::format uv_format = reshade::api::format::unknown;
   int32_t normal_offset = -1;
   reshade::api::format normal_format = reshade::api::format::unknown;
+  bool normal_in_uv_stream = false;
   PoolUvStream uv;                    // uv read: the stream (buffer 0: none)
   std::vector<uint8_t> vertex_bytes;  // uv read: the vertex read, moved from the request
   std::vector<uint32_t> indices;  // index read: output; vertex read: moved from the request
@@ -6326,6 +6436,7 @@ inline void ResolvePoolSlot(reshade::api::device* device, uint32_t slot_index) {
         job.uv_format = queued.uv_format;
         job.normal_offset = queued.normal_offset;
         job.normal_format = queued.normal_format;
+        job.normal_in_uv_stream = queued.normal_in_uv_stream;
         job.uv = queued.uv;
         job.min_vertex = queued.min_vertex;
         job.max_vertex = queued.max_vertex;
@@ -6506,11 +6617,11 @@ inline void ResolvePoolSlot(reshade::api::device* device, uint32_t slot_index) {
       } else if (job.copy.phase == PoolMeshPhase::Uvs) {
         job.error = DecodePoolMeshVertices(job.vertex_bytes.data(), job.vertex_bytes.size(), job.stride, job.pos_offset, job.pos_format,
                                            static_cast<int32_t>(job.uv.element_offset), job.uv.format, job.normal_offset,
-                                           job.normal_format, job.indices, job.min_vertex,
+                                           job.normal_format, job.normal_in_uv_stream, job.indices, job.min_vertex,
                                            job.max_vertex, &job.mesh, data, job.copy.size, job.uv.stride);
       } else {
         job.error = DecodePoolMeshVertices(data, job.copy.size, job.stride, job.pos_offset, job.pos_format, job.uv_offset,
-                                           job.uv_format, job.normal_offset, job.normal_format, job.indices, job.min_vertex,
+                                           job.uv_format, job.normal_offset, job.normal_format, job.normal_in_uv_stream, job.indices, job.min_vertex,
                                            job.max_vertex, &job.mesh);
       }
     }
@@ -6804,9 +6915,10 @@ inline void ResolvePoolSlot(reshade::api::device* device, uint32_t slot_index) {
                   "[world-bvh] albedo: planar key ", mesh_key, " ps ", PoolHashText(copy.ps_hash), " density ",
                   alpha_side->planar.density, " swizzle ", alpha_side->planar.swizzle));
             }
-          } else {
-            QueuePoolUvRefresh(mesh_key, copy.vs_hash, record, side_uv);
           }
+        }
+        if ((copy.pass & kPoolPassCamera) != 0u) {
+          QueuePoolUvRefresh(mesh_key, copy.vs_hash, record, side_uv, atlas_only && !alpha_side->planar_valid);
         }
         if (alpha_side != nullptr && alpha_side->source != 0u
             && ((AlphaMode() & 2u) != 0u || atlas_only)) {
@@ -8038,6 +8150,19 @@ inline const char* PoolUvVerdictName(PoolUvVerdict verdict) {
   return "unknown";
 }
 
+inline const char* PoolNormalVerdictName(PoolNormalVerdict verdict) {
+  switch (verdict) {
+    case PoolNormalVerdict::NotEvaluated:      return "not_evaluated";
+    case PoolNormalVerdict::Ok:                return "ok";
+    case PoolNormalVerdict::NoNormal:          return "no_normal";
+    case PoolNormalVerdict::OtherSlot:         return "other_slot";
+    case PoolNormalVerdict::UnsupportedFormat: return "unsupported_format";
+    case PoolNormalVerdict::BeyondStride:      return "beyond_stride";
+    case PoolNormalVerdict::Count:             break;
+  }
+  return "unknown";
+}
+
 // Dump order: the flagged entries (alpha or wind rest pose) first, the rest after; each group keeps its order.
 inline std::vector<size_t> PoolDumpOrder(const std::vector<uint8_t>& first) {
   std::vector<size_t> order(first.size());
@@ -8065,6 +8190,7 @@ inline void WritePoolAlphaMaterial(std::ostream& out, const PoolAlphaMaterial& m
 inline void WritePoolAlphaEvidence(std::ostream& out, const PoolAlphaMaterialState& state, const PoolAlphaLayout& layout) {
   const uint32_t element_count = (std::min)(layout.element_total, kPoolLayoutElementsMax);
   out << ", \"uv_verdict\": \"" << PoolUvVerdictName(layout.verdict) << "\""
+      << ", \"normal_verdict\": \"" << PoolNormalVerdictName(layout.normal_verdict) << "\""
       << ", \"uv\": {\"exists\": " << (layout.uv_exists ? "true" : "false") << ", \"slot\": " << layout.uv_slot
       << ", \"offset\": " << layout.uv_offset << ", \"format\": " << layout.uv_format << "}"
       << ", \"vertex_stride\": " << layout.vertex_stride << ", \"layout_element_total\": " << layout.element_total
@@ -8512,6 +8638,16 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
       << ", \"uv_refresh_done\": " << stats.uv_refresh_done
       << ", \"uv_refresh_mismatch\": " << stats.uv_refresh_mismatch
       << ", \"uv_refresh_skipped\": " << stats.uv_refresh_skipped
+      << ", \"normal_refresh_pool\": " << stats.normal_refresh_pool
+      << ", \"normal_refresh_done\": " << stats.normal_refresh_done
+      << ", \"meshes_with_normals\": " << stats.meshes_with_normals
+      << ", \"live_meshes_with_normals\": " << stats.live_meshes_with_normals
+      << ", \"normal0_verdicts\": {";
+  for (size_t v = 0; v < stats.normal_verdicts.size(); ++v) {
+    out << (v != 0u ? ", " : "") << "\"" << PoolNormalVerdictName(static_cast<PoolNormalVerdict>(v)) << "\": "
+        << stats.normal_verdicts[v];
+  }
+  out << "}"
       << ", \"tlas_albedo_instances\": " << albedo_gpu.tlas_albedo_instances << ", \"tlas_alpha_albedo_instances\": " << albedo_gpu.tlas_alpha_albedo_instances << "},\n";
   out << "  \"alpha_keys_total\": " << alpha_keys.size() << ", \"alpha_keys\": [";
   for (size_t i = 0; i < alpha_keys.size() && i < kPoolDumpMaxAlphaKeys; ++i) {

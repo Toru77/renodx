@@ -109,6 +109,7 @@ inline std::string SerializePtReport() {
   uint64_t retries = 0u, uv_over_cap = 0u, live_sources = 0u;
   uint64_t uv_refresh_queued = 0u, uv_refresh_done = 0u, uv_refresh_mismatch = 0u, uv_refresh_skipped = 0u;
   uint64_t unready_freed = 0u, meshes_with_uvs = 0u, meshes_total = 0u;
+  uint64_t meshes_with_normals = 0u, live_meshes_with_normals = 0u, normal_refresh_pool = 0u, normal_refresh_done = 0u;
   uint64_t sliced_freed = 0u, dead_textures = 0u, dead_freed = 0u;
   uint64_t mirror_reblits = 0u;  // A55 M3
   uint64_t jobs = 0u, can_blit_false = 0u, acquired = 0u, blit_ok = 0u, blit_fail = 0u, purged_unused = 0u,
@@ -137,6 +138,10 @@ inline std::string SerializePtReport() {
     dead_freed = stats.albedo_dead_freed;
     meshes_with_uvs = stats.albedo_meshes_with_uvs;
     meshes_total = stats.albedo_meshes_total;
+    meshes_with_normals = stats.meshes_with_normals;
+    live_meshes_with_normals = stats.live_meshes_with_normals;
+    normal_refresh_pool = stats.normal_refresh_pool;
+    normal_refresh_done = stats.normal_refresh_done;
     jobs = stats.albedo_jobs;
     can_blit_false = stats.albedo_can_blit_false;
     acquired = stats.albedo_acquired;
@@ -171,7 +176,9 @@ inline std::string SerializePtReport() {
       << "; jobs " << jobs << "; acquired " << acquired << "; blit ok/fail " << blit_ok << "/" << blit_fail
       << "; purged " << purged_unused << "; post-blit freed " << post_blit_freed << "; can_blit false "
       << can_blit_false
-      << "; static meshes with UVs " << meshes_with_uvs << "/" << meshes_total << "\n";
+      << "; static meshes with UVs " << meshes_with_uvs << "/" << meshes_total
+      << "; with normals " << meshes_with_normals << "/" << meshes_total << " (live " << live_meshes_with_normals
+      << ", refreshed pool/live " << normal_refresh_pool << "/" << normal_refresh_done << ")\n";
   out << "planar: draws " << planar_trait_draws
       << "; fail offset/read/density/swizzle " << planar_fail_cb_offset << "/" << planar_fail_read << "/"
       << planar_fail_density << "/" << planar_fail_swizzle

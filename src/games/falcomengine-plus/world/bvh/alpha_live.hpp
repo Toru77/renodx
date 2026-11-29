@@ -288,6 +288,11 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
     g_pool.albedo_dead_textures.clear();
     g_pool.stats.albedo_meshes_with_uvs = 0u;
     g_pool.stats.albedo_meshes_total = 0u;
+    g_pool.stats.meshes_with_normals = 0u;
+    g_pool.stats.live_meshes_with_normals = 0u;
+    for (const LiveMeshSlot& slot : data->slots) {
+      if (slot.live && slot.has_normals) g_pool.stats.live_meshes_with_normals += 1u;
+    }
     for (const WorldMesh& mesh : g_pool.meshes) {
       if (mesh.dynamic) continue;
       if (mesh.alpha) {
@@ -295,6 +300,7 @@ inline void SyncLiveAlbedo(reshade::api::device* device, reshade::api::command_l
         continue;
       }
       g_pool.stats.albedo_meshes_total += 1u;
+      if (!mesh.normals.empty()) g_pool.stats.meshes_with_normals += 1u;
       if (!mesh.uvs.empty()) {
         g_pool.stats.albedo_meshes_with_uvs += 1u;
         ready_uids.insert(mesh.uid);

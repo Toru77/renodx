@@ -35,6 +35,8 @@ inline constexpr uint32_t kGcFormatNone = 0u, kGcFormatF32x2 = 1u, kGcFormatF32x
                           kGcFormatF16x2 = 4u, kGcFormatF16x4 = 5u;
 // A61 P3: NORMAL0-only codes (GcDecodeParams normal_format); never position or UV codes.
 inline constexpr uint32_t kGcFormatSn16x4 = 6u, kGcFormatSn8x4 = 7u;
+// A62 M2: unorm NORMAL0 codes, decoded as 2v - 1 (PoolNormalFormatBytes).
+inline constexpr uint32_t kGcFormatUn16x4 = 8u, kGcFormatUn8x4 = 9u, kGcFormatUn10x3 = 10u;
 inline constexpr uint32_t kGcNoUv = 0xFFFFFFFFu;    // GcDecodeParams uv_offset: the draw has no UV
 inline constexpr uint32_t kGcNoArgs = 0xFFFFFFFFu;  // GcInstanceDrawGPU args_float4: a direct draw (G3b)
 // G3: the GPU instance set (rt12/rt12_capture.hpp step 7b; world_gc_insert / world_gc_compact.cs_5_0.hlsl).
@@ -95,8 +97,9 @@ struct GcEntry {
   uint32_t pos_format = kGcFormatNone;
   int32_t uv_offset = -1;  // in the VB (uv.buffer 0) or in the UV stream (uv.buffer set): -1 = no UV
   uint32_t uv_format = kGcFormatNone;
-  int32_t normal_offset = -1;  // A61 P3: NORMAL0 in the VB; -1 = none
+  int32_t normal_offset = -1;  // A61 P3: NORMAL0 in the VB or (normal_in_uv_stream) the UV stream; -1 = none
   uint32_t normal_format = kGcFormatNone;
+  bool normal_in_uv_stream = false;
   PoolUvStream uv;
   uint32_t min_vertex = 0u, max_vertex = 0u;
   uint32_t rewrites = 0u;
@@ -413,11 +416,14 @@ inline uint32_t GpuCaptureOnDraw(reshade::api::command_list* cmd_list, const Dra
       reshade::api::format layout_uv_format = reshade::api::format::unknown;
       int32_t layout_uv_offset = -1;
       reshade::api::format normal_format = reshade::api::format::unknown;
-      const char* refusal = ResolvePoolMeshLayout(draw, &created.pos_offset, &pos_format, &layout_uv_offset, &layout_uv_format,
-                                                  &created.normal_offset, &normal_format);
+      const char* refusal = ResolvePoolMeshLayout(draw, &created.pos_offset, &pos_format, &layout_uv_offset, &layout_uv_format);
+      ResolvePoolNormalStream(draw, uv, &created.normal_offset, &normal_format, &created.normal_in_uv_stream);
       switch (normal_format) {
         case reshade::api::format::r16g16b16a16_snorm: created.normal_format = kGcFormatSn16x4; break;
         case reshade::api::format::r8g8b8a8_snorm:     created.normal_format = kGcFormatSn8x4; break;
+        case reshade::api::format::r16g16b16a16_unorm: created.normal_format = kGcFormatUn16x4; break;
+        case reshade::api::format::r8g8b8a8_unorm:     created.normal_format = kGcFormatUn8x4; break;
+        case reshade::api::format::r10g10b10a2_unorm:  created.normal_format = kGcFormatUn10x3; break;
         default:                                       created.normal_format = GcFormatCode(normal_format); break;
       }
       const bool stream = uv.buffer.handle != 0u;
@@ -638,7 +644,8 @@ struct GcDecodeParams {
   uint32_t vertex_byte = 0u, stride = 0u, pos_offset = 0u, pos_format = 0u;
   uint32_t uv_byte = 0u, uv_stride = 0u, uv_offset = kGcNoUv, uv_format = 0u;
   uint32_t vertex_count = 0u, min_vertex = 0u, vtx_texel = 0u, idx_texel = 0u;
-  uint32_t normal_offset = kGcNoUv, normal_format = 0u, reserved0 = 0u, reserved1 = 0u;  // A61 P3: kGcNoUv = no NORMAL0
+  // A61 P3: kGcNoUv = no NORMAL0; A62 M2: normal_in_uv_stream 1 = NORMAL0 read at uv_byte/uv_stride.
+  uint32_t normal_offset = kGcNoUv, normal_format = 0u, normal_in_uv_stream = 0u, reserved1 = 0u;
 };
 static_assert(sizeof(GcDecodeParams) == 80u);
 
@@ -661,12 +668,28 @@ inline void GcDecodeJob(const uint8_t* staging, uint64_t size, const GcDecodePar
       const float xyz[3] = {position[0], position[1], position[2]};
       uint32_t w = 0x3F800000u;  // 1.f without a NORMAL0
       if (p.normal_offset != kGcNoUv) {
-        const uint32_t address = p.vertex_byte + t * p.stride + p.normal_offset;
+        const uint32_t address = p.normal_in_uv_stream != 0u ? p.uv_byte + t * p.uv_stride + p.normal_offset
+                                                             : p.vertex_byte + t * p.stride + p.normal_offset;
         float normal[4] = {};
         if (p.normal_format == kGcFormatSn16x4) {
           for (uint32_t k = 0u; k < 3u; ++k) {
             const int16_t value = static_cast<int16_t>(GcLoadU32(staging, size, address + 2u * k) & 0xFFFFu);
             normal[k] = (std::max)(static_cast<float>(value) / 32767.f, -1.f);
+          }
+        } else if (p.normal_format == kGcFormatUn16x4) {
+          for (uint32_t k = 0u; k < 3u; ++k) {
+            const uint32_t value = (GcLoadU32(staging, size, address + 2u * k) & 0xFFFFu);
+            normal[k] = 2.f * (static_cast<float>(value) / 65535.f) - 1.f;
+          }
+        } else if (p.normal_format == kGcFormatUn8x4) {
+          for (uint32_t k = 0u; k < 3u; ++k) {
+            const uint32_t value = (GcLoadU32(staging, size, address + k) & 0xFFu);
+            normal[k] = 2.f * (static_cast<float>(value) / 255.f) - 1.f;
+          }
+        } else if (p.normal_format == kGcFormatUn10x3) {
+          const uint32_t packed = GcLoadU32(staging, size, address);
+          for (uint32_t k = 0u; k < 3u; ++k) {
+            normal[k] = 2.f * (static_cast<float>((packed >> (10u * k)) & 0x3FFu) / 1023.f) - 1.f;
           }
         } else if (p.normal_format == kGcFormatSn8x4) {
           for (uint32_t k = 0u; k < 3u; ++k) {

@@ -10,6 +10,9 @@
 #define GC_FORMAT_F16X4 5u
 #define GC_FORMAT_SN16X4 6u  // A61 P3: NORMAL0 only
 #define GC_FORMAT_SN8X4 7u   // A61 P3: NORMAL0 only
+#define GC_FORMAT_UN16X4 8u  // A62 M2: NORMAL0 only, 2v - 1
+#define GC_FORMAT_UN8X4 9u
+#define GC_FORMAT_UN10X3 10u
 #define GC_NO_UV 0xFFFFFFFFu
 
 ByteAddressBuffer g_gc_staging : register(t0);
@@ -20,7 +23,7 @@ cbuffer cb_gc : register(b0) {
   uint4 g_gc_c1;  // vertex_byte, stride, pos_offset, pos_format
   uint4 g_gc_c2;  // uv_byte, uv_stride, uv_offset, uv_format
   uint4 g_gc_c3;  // vertex_count, min_vertex, vtx_texel, idx_texel
-  uint4 g_gc_c4;  // A61 P3: normal_offset (GC_NO_UV = none), normal_format, 0, 0
+  uint4 g_gc_c4;  // A61 P3: normal_offset (GC_NO_UV = none), normal_format, A62 M2: normal in the UV stream (1), 0
 };
 
 uint LoadU32(uint address) {
@@ -128,11 +131,20 @@ void main(uint3 id : SV_DispatchThreadID) {
     const float4 position = DecodeAttribute(vertex_byte + t * stride + pos_offset, pos_format);
     uint packed_norm = asuint(1.f);
     if (g_gc_c4.x != GC_NO_UV) {
-      const uint address = vertex_byte + t * stride + g_gc_c4.x;
+      const uint address = g_gc_c4.z != 0u ? uv_byte + t * uv_stride + g_gc_c4.x : vertex_byte + t * stride + g_gc_c4.x;
       float3 normal;
       if (g_gc_c4.y == GC_FORMAT_SN16X4) {
         const uint2 words = uint2(LoadU32(address), LoadU32(address + 4u));
         normal = max(float3(int3(asint(words.x << 16), asint(words.x), asint(words.y << 16)) >> 16) / 32767.f, -1.f);
+      } else if (g_gc_c4.y == GC_FORMAT_UN16X4) {
+        const uint2 words = uint2(LoadU32(address), LoadU32(address + 4u));
+        normal = 2.f * (float3(words.x & 0xFFFFu, words.x >> 16, words.y & 0xFFFFu) / 65535.f) - 1.f;
+      } else if (g_gc_c4.y == GC_FORMAT_UN8X4) {
+        const uint word = LoadU32(address);
+        normal = 2.f * (float3(word & 0xFFu, (word >> 8) & 0xFFu, (word >> 16) & 0xFFu) / 255.f) - 1.f;
+      } else if (g_gc_c4.y == GC_FORMAT_UN10X3) {
+        const uint word = LoadU32(address);
+        normal = 2.f * (float3(word & 0x3FFu, (word >> 10) & 0x3FFu, (word >> 20) & 0x3FFu) / 1023.f) - 1.f;
       } else if (g_gc_c4.y == GC_FORMAT_SN8X4) {
         const uint word = LoadU32(address);
         normal = max(float3(int3(asint(word << 24), asint(word << 16), asint(word << 8)) >> 24) / 127.f, -1.f);
