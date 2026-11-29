@@ -4941,7 +4941,7 @@ inline void OnPoolScanDraw(
   bool multilayer = false;
   PoolStaticAlbedo static_albedo;
   bool static_read = false;
-  if (atlas_draw && alpha_material.view != 0u) {
+  if ((atlas_draw || (gate.alpha_material && gate.skip == PoolSkip::None && (gate.pass & kPoolPassCamera) != 0u)) && alpha_material.view != 0u) {
     const contract::ShaderTraits ps_traits = contract::LookupPixelTraits(draw.ps_pipeline);
     if (atlas_only) {
       planar_read = ReadPoolPlanarAlbedo(cmd_list, *cl_data, ps_traits, &planar);
@@ -5262,7 +5262,7 @@ inline void OnPoolScanIndirectDraw(
   bool multilayer = false;
   PoolStaticAlbedo static_albedo;
   bool static_valid = false;
-  if (atlas_draw && alpha_material.view != 0u) {
+  if ((atlas_draw || (gate.alpha_material && gate.skip == PoolSkip::None && (gate.pass & kPoolPassCamera) != 0u)) && alpha_material.view != 0u) {
     const contract::ShaderTraits ps_traits = contract::LookupPixelTraits(draw.ps_pipeline);
     if (atlas_only) {
       planar_valid = ReadPoolPlanarAlbedo(cmd_list, *cl_data, ps_traits, &planar);
