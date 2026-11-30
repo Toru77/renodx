@@ -59,7 +59,7 @@ struct PtRestirConstants {
   float sun_toon, char_sun_toon, char_lamp_toon, sun_intensity;
   float char_terminator_fade;
   uint32_t sun_bands;
-  float refl_gi_floor, terminator_padding2;
+  float refl_gi_floor, ao_normal_bias;
   uint32_t ao_rays;
   float ao_radius, char_self_ao_strength, char_self_ao_gap;
   float char_self_ao_radius;

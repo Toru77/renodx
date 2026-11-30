@@ -102,7 +102,7 @@ inline float g_pt_lamp_toon = 1.f, g_pt_lamp_bands = 0.f;
 inline float g_pt_char_sun_toon = 0.f, g_pt_char_lamp_toon = 0.f, g_pt_char_fill = 1.f;
 inline float g_pt_char_terminator_fade = 1.f;
 inline float g_pt_char_cast_shadow = 0.4f;
-inline float g_pt_ao_rays = 8.f, g_pt_ao_radius = 0.20f, g_pt_ao_strength = 0.5f;
+inline float g_pt_ao_rays = 8.f, g_pt_ao_radius = 0.20f, g_pt_ao_strength = 0.5f, g_pt_ao_normal_bias = 0.020f;
 inline float g_pt_foliage_ao_strength = 0.f;
 inline float g_pt_char_self_ao_strength = 0.5f, g_pt_char_self_ao_gap = 0.020f, g_pt_char_self_ao_radius = 0.05f;
 inline float g_restir_game_sun_shadows = 1.f;

@@ -1527,6 +1527,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   restir_constants.sun_fill_scale = di_clamped(pt::g_pt_sun_fill, 1.f, 0.f, 2.f);
   restir_constants.ao_rays = static_cast<uint32_t>(di_clamped(pt::g_pt_ao_rays, 8.f, 0.f, 8.f) + 0.5f);
   restir_constants.ao_radius = di_clamped(pt::g_pt_ao_radius, 0.20f, 0.05f, 2.f);
+  restir_constants.ao_normal_bias = di_clamped(pt::g_pt_ao_normal_bias, 0.02f, 0.f, 0.5f);
   restir_constants.char_self_ao_strength = di_clamped(pt::g_pt_char_self_ao_strength, 0.5f, 0.f, 1.f);
   restir_constants.char_self_ao_gap = di_clamped(pt::g_pt_char_self_ao_gap, 0.020f, 0.005f, 0.1f);
   restir_constants.char_self_ao_radius = di_clamped(pt::g_pt_char_self_ao_radius, 0.05f, 0.05f, 0.5f);

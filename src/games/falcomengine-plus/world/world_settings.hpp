@@ -1888,6 +1888,19 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .is_visible = visible,
   });
   settings->push_back(new Setting{
+      .key = "PtAoNormalBias",
+      .binding = &pt::g_pt_ao_normal_bias,
+      .value_type = SettingValueType::FLOAT,
+      .default_value = 0.020f,
+      .label = "PT AO Normal Bias (m)",
+      .section = "Path Tracing",
+      .tooltip = "AO rays start this far along the camera-facing surface normal to avoid depth self-hits (0 = old offset).",
+      .min = 0.f,
+      .max = 0.5f,
+      .format = "%.3f",
+      .is_visible = visible,
+  });
+  settings->push_back(new Setting{
       .key = "PtAoStrength",
       .binding = &pt::g_pt_ao_strength,
       .value_type = SettingValueType::FLOAT,

@@ -60,6 +60,11 @@ void main(uint3 id : SV_DispatchThreadID) {
   ud.debug_status = g_restir.debug_view == PT_DEBUG_VIEW_MATERIAL ? 3u : 0u;
   float ao = 1.0;
   if (g_restir.ao_rays > 0u) {
+    RAB_Surface ao_surface = surface;
+    if (dot(ao_surface.normal, surface.viewDir) < 0.0) {
+      ao_surface.normal = -ao_surface.normal;
+    }
+    const float3 ao_origin = surface.worldPos + ao_surface.normal * g_restir.ao_normal_bias;
     RTXDI_RandomSamplerState ao_rng = RTXDI_InitRandomSampler(id.xy, g_frame, 27u);
     const WorldCameraView ao_view = {true, 1.0, 0u, 0u};
     WorldTraceCounters ao_counters;
@@ -69,17 +74,17 @@ void main(uint3 id : SV_DispatchThreadID) {
     for (uint ray = 0u; ray < g_restir.ao_rays; ++ray) {
       const float2 u = float2(RTXDI_GetNextRandom(ao_rng), RTXDI_GetNextRandom(ao_rng));
       float pdf;
-      const float3 dir = TangentToWorld(surface, SampleCosHemisphere(u, pdf));
+      const float3 dir = TangentToWorld(ao_surface, SampleCosHemisphere(u, pdf));
       // A32: character receivers take environment-only AO (no proxy self-hit).
       g_rt12_dynamic_mask = g_dynamic_on != 0u && !character ? RT12_MASK_DYNAMIC : 0u;
-      const WorldTraceHit hit = TraceWorldRayDxr(surface.worldPos + surface.geoNormal * 1e-3, dir, 1e-3,
+      const WorldTraceHit hit = TraceWorldRayDxr(ao_origin, dir, max(1e-3, g_restir.ao_normal_bias),
                                                  g_restir.ao_radius, true, ao_view, ao_counters);
       if (hit.prim == 0xFFFFFFFFu) {
         ++unoccluded;
         // A33: character self-AO: character meshes included, hits nearer than the gap ignored (no self-hit blotch).
         if (character && g_dynamic_on != 0u && g_restir.char_self_ao_strength > 0.0) {
           g_rt12_dynamic_mask = RT12_MASK_DYNAMIC;
-          if (TraceWorldRayDxr(surface.worldPos + surface.geoNormal * 1e-3, dir, g_restir.char_self_ao_gap,
+          if (TraceWorldRayDxr(ao_origin, dir, g_restir.char_self_ao_gap,
                                g_restir.char_self_ao_radius, true, ao_view, ao_counters).prim != 0xFFFFFFFFu) {
             ++self_occluded;
           }
