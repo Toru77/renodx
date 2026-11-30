@@ -30,7 +30,7 @@ target_sources(falcom-rtxdi-bridge PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}/${ADDON}.include/embed/world_regir_build.h"
   "${CMAKE_CURRENT_BINARY_DIR}/${ADDON}.include/embed/world_regir_selection_contract.h")
 
-# A74 M1.0 offline DXBC gate: HLSL fixtures plus the real DevKit dumps, Level None only.
+# A74 M1.1 offline DXBC gate: HLSL fixtures plus the real DevKit dumps, Levels None and Rehash.
 add_executable(falcom-dxbc-patch-test EXCLUDE_FROM_ALL
   "${ADDON_PATH}/world/contract/tests/dxbc_patch_test.cpp")
 target_include_directories(falcom-dxbc-patch-test PRIVATE $<TARGET_PROPERTY:${ADDON},INCLUDE_DIRECTORIES>)
