@@ -30,6 +30,22 @@ target_sources(falcom-rtxdi-bridge PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}/${ADDON}.include/embed/world_regir_build.h"
   "${CMAKE_CURRENT_BINARY_DIR}/${ADDON}.include/embed/world_regir_selection_contract.h")
 
+# A74 M1.0 offline DXBC gate: HLSL fixtures plus the real DevKit dumps, Level None only.
+add_executable(falcom-dxbc-patch-test EXCLUDE_FROM_ALL
+  "${ADDON_PATH}/world/contract/tests/dxbc_patch_test.cpp")
+target_include_directories(falcom-dxbc-patch-test PRIVATE $<TARGET_PROPERTY:${ADDON},INCLUDE_DIRECTORIES>)
+target_link_libraries(falcom-dxbc-patch-test PRIVATE d3d11 d3dcompiler dxgi)
+target_compile_definitions(falcom-dxbc-patch-test PRIVATE
+  FALCOM_BYTECODE_DIR="${CMAKE_SOURCE_DIR}/.falcom-dev/bytecode/")
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag("/fsanitize=address" FALCOM_DXBC_TEST_ASAN)
+if(FALCOM_DXBC_TEST_ASAN)
+  target_compile_options(falcom-dxbc-patch-test PRIVATE $<$<CONFIG:Debug>:/fsanitize=address>)
+  target_link_options(falcom-dxbc-patch-test PRIVATE $<$<CONFIG:Debug>:/fsanitize=address>)
+else()
+  target_compile_options(falcom-dxbc-patch-test PRIVATE $<$<CONFIG:Debug>:/RTC1>)
+endif()
+
 option(FALCOM_NRD_ENABLED "Enable the private NRD path in falcomengine-plus" ON)
 set(FALCOM_NRD_SDK_ROOT "" CACHE PATH "Optional NRD 4.17.1 SDK root for the private D3D12 adapter harness")
 if(NOT FALCOM_NRD_SDK_ROOT AND EXISTS "${CMAKE_BINARY_DIR}/nrd-sdk/include/NRD.h")
