@@ -2365,9 +2365,9 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .default_value = 0.f,
       .label = "Reflection Roughness Scale",
       .section = "Path Tracing",
-      .tooltip = "Multiplies the game's reflection roughness for the traced ray. Below 1 = sharper reflections, above 1 = blurrier. Ray length uses Max Ray Distance.",
+      .tooltip = "Scales reflection roughness for the traced ray. 0 = mirror, 1 = vanilla sharpness (the game's roughness, remapped to match its cubemap blur), above 1 = blurrier than vanilla. Water uses Water roughness instead. Ray length uses Max Ray Distance.",
       .min = 0.f,
-      .max = 2.f,
+      .max = 3.f,
       .format = "%.2f",
       .is_visible = visible,
   });

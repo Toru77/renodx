@@ -248,9 +248,10 @@ RAB_Surface RAB_GetGBufferSurface(uint2 pixel, bool prev) {
   const float mrt_scale = prev ? (g_pt_prev_mrt1.Load(int3(pixel, 0)).y & 255u) * (1.0 / 255.0)
                                : (g_pt_mrt1.Load(int3(pixel, 0)).y & 255u) * (1.0 / 255.0);
   const bool water_rule = (g_refl_flags & 8u) != 0u && (normal_flags & 2u) != 0u;
+  // A70: square() remaps the game's linear mip-pick roughness to GGX so scale 1 approximates vanilla cube mip blur.
   s.material.roughness = m.character ? saturate(m.roughness)
-      : (water_rule ? saturate(g_water_roughness * g_refl_roughness_scale)
-                    : saturate(m.roughness * mrt_scale * g_refl_roughness_scale));
+      : (water_rule ? saturate(g_water_roughness)
+                    : saturate(g_refl_roughness_scale * square(m.roughness * mrt_scale)));
 #endif
   s.diffuseProbability = PtSurfaceDiffuseProbability(s);
   return s;
