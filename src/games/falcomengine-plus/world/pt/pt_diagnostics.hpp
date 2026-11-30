@@ -6,6 +6,7 @@
 #include <vector>
 #include "../../../../utils/log.hpp"
 #include "../bvh/bvh_pool.hpp"
+#include "../contract/shader_registry.hpp"
 #include "../rtxdi/rtxdi_state.hpp"
 #include "pt_state.hpp"
 namespace falcom_world::pt {
@@ -195,6 +196,10 @@ inline std::string SerializePtReport() {
       << "; keys " << planar_keys << "; ready " << planar_ready << "; materials " << planar_materials
       << "; multi-layer keys " << multilayer_keys << "; multi-layer ready " << multilayer_ready
       << "; multi-layer materials " << multilayer_materials << "\n";
+  const auto forward_env = contract::SnapshotForwardEnv();
+  out << "forward env: shaders " << forward_env.size() << "; hashes";
+  for (const auto& info : forward_env) out << " " << renodx::utils::log::AsHex(info.hash);
+  out << "\n";
   {
     // A55 M1: bindless albedo mirrors. A55 M3: the default albedo source; the legacy atlas is retired while they are used.
     std::shared_lock bindless_lock(g_bindless_albedo.mutex);

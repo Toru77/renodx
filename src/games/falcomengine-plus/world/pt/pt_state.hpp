@@ -82,6 +82,7 @@ inline float g_pt_samples = 1.f, g_pt_max_bounces = 16.f, g_pt_russian_roulette 
              g_pt_ray_max = 500.f, g_pt_env_bias = 0.02f, g_pt_char_bias = 0.02f, g_pt_lamp_clearance = 0.2f, g_pt_sun_casters = 0.f;
 inline float g_pt_reflection_enabled = 1.f, g_pt_reflection_intensity = 1.f,
              g_pt_reflection_roughness_scale = 0.f;
+inline float g_pt_forward_reflections = 0.f;  // A74 D0: diagnostic toggle only, no shader binding yet
 inline float g_pt_reflection_sample_clamp = 1.f;
 inline float g_pt_reflection_clamp_enabled = 1.f;
 inline float g_pt_gi_clamp_enabled = 1.f, g_pt_gi_clamp = 1.f, g_pt_gi_clamp_mode = 0.f;

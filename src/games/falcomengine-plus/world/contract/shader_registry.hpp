@@ -38,6 +38,7 @@ inline constexpr uint16_t kTraitAlbedoTexture = 32u;   // pixel: declares the co
 inline constexpr uint16_t kTraitPlanarAlbedo = 64u;    // pixel: maps t0 in world XZ by cb_local.planarMap0Density_g (A43d)
 inline constexpr uint16_t kTraitMultiLayerAlbedo = 128u;  // pixel: blends further t0 layers (planarMap1/2Density_g, diffuseMapColor1/2_g; A51)
 inline constexpr uint16_t kTraitWorldScaleUv = 256u;  // vertex: rigid camera VS scaling TEXCOORD0 by instance world scale (sqrt; A63)
+inline constexpr uint16_t kTraitForwardEnv = 512u;   // pixel: samples texEnvMap_g (t17) with SmplCube_s (s14) and declares SV_Position0 (A74 D0)
 
 struct ShaderTraits {
   uint8_t cls = 0u;    // VsClass or PsClass, by the map it lives in
@@ -64,6 +65,7 @@ struct ShaderRegistry {
   std::shared_mutex mutex;
   std::unordered_map<uint64_t, ShaderTraits> vertex;
   std::unordered_map<uint64_t, ShaderTraits> pixel;
+  std::unordered_map<uint32_t, ForwardEnvInfo> forward_env;  // A74 D0 census, keyed by shader hash
   std::unordered_map<uint64_t, std::shared_ptr<const ShaderCode>> deforming_code;  // by VS pipeline handle
   std::unordered_set<uint32_t> planar_logged;
   std::array<uint32_t, static_cast<size_t>(VsClass::Count)> vertex_counts = {};
@@ -143,6 +145,12 @@ inline void OnInitPipelineClassify(
         }
       }
     }
+    ForwardEnvInfo forward_env;
+    if (!vertex) {
+      forward_env = ClassifyForwardEnv(reflection);
+      forward_env.hash = traits.hash;
+      if (forward_env.verdict == ForwardEnvVerdict::ForwardEnv) traits.flags |= kTraitForwardEnv;
+    }
     if (!vertex && traits.cls == static_cast<uint8_t>(PsClass::AlphaTested)) {
       int32_t threshold_offset = -1;
       const AlphaMaterialReason reason = ClassifyAlphaMaterial(reflection, &threshold_offset);
@@ -182,6 +190,9 @@ inline void OnInitPipelineClassify(
       }
       map.insert_or_assign(pipeline.handle, traits);
       (vertex ? registry.vertex_counts[traits.cls] : registry.pixel_counts[traits.cls]) += 1u;
+      if (forward_env.verdict == ForwardEnvVerdict::ForwardEnv) {
+        registry.forward_env.insert_or_assign(traits.hash, forward_env);
+      }
       if ((traits.flags & kTraitPlanarAlbedo) != 0u) {
         log_planar = registry.planar_logged.insert(traits.hash).second;
       }
@@ -315,6 +326,20 @@ inline RegistryEntries SnapshotRegistryEntries() {
   collect(registry.vertex, &entries.vertex);
   collect(registry.pixel, &entries.pixel);
   return entries;
+}
+
+// A74 D0 census rows, one per distinct shader hash; never keyed by draw index.
+inline std::vector<ForwardEnvInfo> SnapshotForwardEnv() {
+  auto& registry = Registry();
+  std::shared_lock lock(registry.mutex);
+  std::vector<ForwardEnvInfo> rows;
+  rows.reserve(registry.forward_env.size());
+  for (const auto& [hash, info] : registry.forward_env) {
+    (void)hash;
+    rows.push_back(info);
+  }
+  std::sort(rows.begin(), rows.end(), [](const ForwardEnvInfo& a, const ForwardEnvInfo& b) { return a.hash < b.hash; });
+  return rows;
 }
 
 inline void RegisterShaderRegistry() {

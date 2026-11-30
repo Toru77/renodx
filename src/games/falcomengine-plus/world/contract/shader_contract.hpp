@@ -42,8 +42,10 @@
 // only draws through light views (shadow-only casters) is never seen by the
 // camera.
 
+#include <algorithm>
 #include <cstdint>
 #include <string_view>
+#include <vector>
 
 #include "dxbc_reflect.hpp"
 
@@ -67,6 +69,12 @@ inline constexpr uint32_t kAlphaTexSlot = 0u;              // alpha-tested PS: T
 inline constexpr uint32_t kAlphaMaterialSlot = 5u;          // alpha-tested PS: cb_local (b5)
 inline constexpr uint32_t kAlphaUvScrollOffset = 0u;         // cb_local.uvScroll0_g (c0)
 inline constexpr uint32_t kAlphaSwizzleSlot = 10u;            // cb_tex_swizzle.swizzle_flags_g (b10)
+inline constexpr uint32_t kForwardEnvTextureSlot = 17u;       // forward reflections: TextureCube texEnvMap_g (t17)
+inline constexpr uint32_t kForwardEnvSamplerSlot = 14u;       // forward reflections: SamplerState SmplCube_s (s14)
+inline constexpr uint32_t kForwardEnvMaterialSlot = 5u;       // cb_local (b5) material offsets
+inline constexpr std::string_view kForwardEnvTextureName = "texEnvMap_g";
+inline constexpr std::string_view kForwardEnvSamplerName = "SmplCube_s";
+inline constexpr uint32_t kForwardEnvMaxSlotScan = 64u;       // diagnostic free-slot scan limit
 
 enum class VsClass : uint8_t {
   Unclassified = 0,  // pipeline created before the classifier was listening
@@ -326,6 +334,115 @@ inline AlphaMaterialReason ClassifyAlphaMaterial(const dxbc::Reflection& reflect
     return scroll_at_zero ? AlphaMaterialReason::Ok : AlphaMaterialReason::UvScrollMismatch;
   }
   return AlphaMaterialReason::NoThresholdVar;
+}
+
+// A74 D0 census: a forward-reflection pixel shader samples texEnvMap_g at t17
+// with SmplCube_s at s14 and declares SV_Position0. Everything here comes from
+// the shader's own reflection; the anchor strings below are observations from
+// the live D0 census and are never used to decide the verdict.
+enum class ForwardEnvVerdict : uint8_t {
+  No,
+  ParseFailed,
+  NotForwardEnv,
+  ForwardEnv,
+};
+
+inline const char* ForwardEnvVerdictName(ForwardEnvVerdict verdict) {
+  switch (verdict) {
+    case ForwardEnvVerdict::ParseFailed:   return "parse_failed";
+    case ForwardEnvVerdict::NotForwardEnv: return "not_forward_env";
+    case ForwardEnvVerdict::ForwardEnv:    return "forward_env";
+    default:                               return "no";
+  }
+}
+
+struct ForwardEnvInfo {
+  uint32_t hash = 0u;
+  uint8_t major = 0u;
+  uint8_t minor = 0u;
+  ForwardEnvVerdict verdict = ForwardEnvVerdict::No;
+  int16_t metalness_offset = -1;
+  int16_t roughness_offset = -1;
+  int16_t fresnel0_offset = -1;
+  std::vector<uint32_t> srv_slots;
+  std::vector<uint32_t> cbv_slots;
+  std::vector<uint32_t> free_srv_slots;
+  std::vector<uint32_t> free_cbv_slots;
+};
+
+struct ForwardEnvObservedAnchor {
+  uint32_t hash;
+  std::string_view line;
+};
+
+inline constexpr ForwardEnvObservedAnchor kForwardEnvObservedAnchors[] = {
+    {0x0FD9719Fu, "r4.yzw = texEnvMap_g.SampleLevel(SmplCube_s, r4.yzw, r3.z).xyz;"},
+    {0xECBAA364u, "r4.xyz = texEnvMap_g.SampleLevel(SmplCube_s, r4.xyz, r3.y).xyz;"},
+    {0x9B6612FFu, "r4.xyz = texEnvMap_g.SampleLevel(SmplCube_s, r4.xyz, r3.y).xyz;"},
+    {0xC2468BF2u, "r3.xyz = texEnvMap_g.SampleLevel(SmplCube_s, r3.xyz, r4.x).xyz;"},
+    {0x2162672Fu, "r6.xyz = texEnvMap_g.SampleLevel(SmplCube_s, r6.xyz, 0).xyz;"},
+};
+
+inline std::string_view ForwardEnvAnchorLine(uint32_t hash) {
+  for (const ForwardEnvObservedAnchor& anchor : kForwardEnvObservedAnchors) {
+    if (anchor.hash == hash) return anchor.line;
+  }
+  return "texEnvMap_g.SampleLevel(SmplCube_s, <coord>, <lod>)";
+}
+
+inline ForwardEnvInfo ClassifyForwardEnv(const dxbc::Reflection& reflection) {
+  ForwardEnvInfo info;
+  info.major = reflection.major;
+  info.minor = reflection.minor;
+  if (!reflection.valid) {
+    info.verdict = ForwardEnvVerdict::ParseFailed;
+    return info;
+  }
+  const dxbc::ResourceBinding* texture = reflection.FindResource(dxbc::kInputTexture, kForwardEnvTextureSlot);
+  const dxbc::ResourceBinding* sampler = reflection.FindResource(dxbc::kInputSampler, kForwardEnvSamplerSlot);
+  bool position = false;
+  for (const dxbc::SignatureElement& input : reflection.inputs) {
+    if (input.system_value == dxbc::kSystemValuePosition && input.semantic_index == 0u) position = true;
+  }
+  // The RDEF name of the s14 cube sampler is "SmplCube" in some shaders and
+  // "SmplCube_s" in the live census; the bind point is the stable contract.
+  const bool sampler_name = sampler != nullptr
+      && (sampler->name == kForwardEnvSamplerName || sampler->name == "SmplCube");
+  if (texture == nullptr || texture->name != kForwardEnvTextureName || !sampler_name || !position) {
+    info.verdict = ForwardEnvVerdict::NotForwardEnv;
+    return info;
+  }
+  info.verdict = ForwardEnvVerdict::ForwardEnv;
+
+  for (const dxbc::ResourceBinding& resource : reflection.resources) {
+    if (resource.type == dxbc::kInputTexture) info.srv_slots.push_back(resource.bind_point);
+    if (resource.type == dxbc::kInputCBuffer) info.cbv_slots.push_back(resource.bind_point);
+  }
+  std::sort(info.srv_slots.begin(), info.srv_slots.end());
+  info.srv_slots.erase(std::unique(info.srv_slots.begin(), info.srv_slots.end()), info.srv_slots.end());
+  std::sort(info.cbv_slots.begin(), info.cbv_slots.end());
+  info.cbv_slots.erase(std::unique(info.cbv_slots.begin(), info.cbv_slots.end()), info.cbv_slots.end());
+  for (uint32_t slot = 0u; slot < kForwardEnvMaxSlotScan; ++slot) {
+    if (std::find(info.srv_slots.begin(), info.srv_slots.end(), slot) == info.srv_slots.end()) {
+      info.free_srv_slots.push_back(slot);
+    }
+    if (std::find(info.cbv_slots.begin(), info.cbv_slots.end(), slot) == info.cbv_slots.end()) {
+      info.free_cbv_slots.push_back(slot);
+    }
+  }
+
+  const dxbc::ResourceBinding* material = reflection.FindResource(dxbc::kInputCBuffer, kForwardEnvMaterialSlot);
+  const dxbc::ConstantBuffer* layout = (material != nullptr ? reflection.FindConstantBuffer(material->name, 0u) : nullptr);
+  if (layout != nullptr) {
+    for (const dxbc::Variable& variable : layout->variables) {
+      if (!variable.used || variable.offset % 4u != 0u || variable.offset + sizeof(float) > layout->size) continue;
+      const auto offset = static_cast<int16_t>(variable.offset);
+      if (variable.name == "metalness_g") info.metalness_offset = offset;
+      if (variable.name == "roughness_g") info.roughness_offset = offset;
+      if (variable.name == "fresnel0_g") info.fresnel0_offset = offset;
+    }
+  }
+  return info;
 }
 
 inline PsClass ClassifyPixelShader(const dxbc::Reflection& reflection) {

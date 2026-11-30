@@ -32,6 +32,12 @@ The addon observes game draws and lighting inputs, classifies geometry from shad
 
 **Code:** [`world/capture`](world/capture/), [`world/contract`](world/contract/), [`world/bvh`](world/bvh/), [`world/rt12`](world/rt12/), [`world/docs/ROADMAP.md`](world/docs/ROADMAP.md).
 
+#### Forward reflection census
+
+The Forward Reflections tab holds the diagnostic toggle for future path-traced reflections on forward t17 shaders; the shader census records texEnvMap_g/SmplCube_s pixel shaders by hash in `world_pool.json`. This milestone is diagnostic only: it does not bind resources or change rendering.
+
+**Code:** [`world/contract/shader_registry.hpp`](world/contract/shader_registry.hpp), [`world/contract/shader_contract.hpp`](world/contract/shader_contract.hpp), [`world/world_settings.hpp`](world/world_settings.hpp).
+
 #### Bindless albedo mirrors
 
 Bindless albedo mirrors keep fence-safe D3D11 copies of material-atlas source mip chains so the D3D12 path tracer can index them through its bindless SRV heap; they are the default albedo source, with the legacy atlas kept compiled and toggleable for A/B. Shareable formats use zero-copy SHARED_NTHANDLE mirrors; non-shareable BC7/BC4/BC5 textures are staged through a budgeted D3D11 copy and uploaded into native D3D12 BCn textures. A mirror is published to materials only after its upload and SRV are in place, and retired slots are null-scrubbed and quarantined until their fence completes.

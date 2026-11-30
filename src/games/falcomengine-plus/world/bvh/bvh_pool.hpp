@@ -8424,6 +8424,7 @@ struct PoolStaleDynamicDump {
 inline void DumpWorldPool(bool hide_camera_hidden = true) {
   const uint32_t frame = g_state.frame.load();
   std::vector<WorldMesh> meshes;
+  std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> forward_env_camera_counts;  // hash -> meshes, camera draws
   std::vector<WorldInstance> instances;
   std::vector<PoolCameraVisibility> visibility;  // per instance
   std::unordered_map<uint32_t, PoolFamilyStats> families;
@@ -8474,10 +8475,17 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
   }
   const contract::RegistryCounts registry_counts = contract::SnapshotRegistryCounts();
   const contract::RegistryEntries registry_entries = contract::SnapshotRegistryEntries();
+  const std::vector<contract::ForwardEnvInfo> forward_env = contract::SnapshotForwardEnv();
   {
     std::lock_guard<std::mutex> lock(g_pool.mutex);
     UpdatePoolStats();
     meshes = g_pool.meshes;
+    for (const WorldMesh& mesh : meshes) {
+      if (mesh.camera_ps_hash == 0u) continue;
+      auto& [mesh_count, draw_count] = forward_env_camera_counts[mesh.camera_ps_hash];
+      mesh_count += 1u;
+      draw_count += mesh.camera_draws;
+    }
     instances = g_pool.instances;
     visibility.reserve(instances.size());
     for (const WorldInstance& instance : instances) {
@@ -9033,6 +9041,40 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
     out << "}";
   }
   out << "\n  ],\n";
+  out << "  \"forward_env\": {\"shaders\": [";
+  for (size_t i = 0u; i < forward_env.size(); ++i) {
+    const contract::ForwardEnvInfo& info = forward_env[i];
+    char program[16] = {};
+    std::snprintf(program, sizeof(program), "ps_%u_%u", info.major, info.minor);
+    const auto counted = forward_env_camera_counts.find(info.hash);
+    const uint32_t mesh_count = counted != forward_env_camera_counts.end() ? counted->second.first : 0u;
+    const uint32_t camera_draws = counted != forward_env_camera_counts.end() ? counted->second.second : 0u;
+    if (i != 0u) out << ",";
+    out << "\n    {\"hash\": \"" << PoolHashText(info.hash) << "\", \"program\": \"" << program
+        << "\", \"trait_verdict\": \"" << contract::ForwardEnvVerdictName(info.verdict)
+        << "\", \"anchor_line_form\": \"" << PoolJsonEscape(std::string(contract::ForwardEnvAnchorLine(info.hash)))
+        << "\", \"metalness_offset\": " << info.metalness_offset
+        << ", \"roughness_offset\": " << info.roughness_offset
+        << ", \"fresnel0_offset\": " << info.fresnel0_offset
+        << ", \"srv_slots\": [";
+    for (size_t slot = 0u; slot < info.srv_slots.size(); ++slot) {
+      out << (slot == 0u ? "" : ",") << info.srv_slots[slot];
+    }
+    out << "], \"cbv_slots\": [";
+    for (size_t slot = 0u; slot < info.cbv_slots.size(); ++slot) {
+      out << (slot == 0u ? "" : ",") << info.cbv_slots[slot];
+    }
+    out << "], \"free_srv_slots\": [";
+    for (size_t slot = 0u; slot < info.free_srv_slots.size(); ++slot) {
+      out << (slot == 0u ? "" : ",") << info.free_srv_slots[slot];
+    }
+    out << "], \"free_cbv_slots\": [";
+    for (size_t slot = 0u; slot < info.free_cbv_slots.size(); ++slot) {
+      out << (slot == 0u ? "" : ",") << info.free_cbv_slots[slot];
+    }
+    out << "], \"meshes\": " << mesh_count << ", \"camera_draws\": " << camera_draws << "}";
+  }
+  out << "\n  ]},\n";
 
   WritePoolMotion(out, stats.motion, motion_detail, instances);
   WritePoolDynamic(out, dynamic, stats);

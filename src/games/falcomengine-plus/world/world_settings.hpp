@@ -2359,6 +2359,18 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .is_visible = visible,
   });
   settings->push_back(new Setting{
+      .key = "PtForwardReflections",
+      .binding = &pt::g_pt_forward_reflections,
+      .value_type = SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .label = "Forward Reflections",
+      .section = "Forward Reflections",
+      .tooltip = "Path-traced reflections for forward t17 shaders. Requires PT Reflections.",
+      .labels = {"Off", "On"},
+      .is_enabled = []() { return pt::g_pt_reflection_enabled > 0.5f; },
+      .is_visible = [visible]() { return visible() && pt::g_pt_reflection_enabled > 0.5f; },
+  });
+  settings->push_back(new Setting{
       .key = "PtReflectionIntensity",
       .binding = &pt::g_pt_reflection_intensity,
       .value_type = SettingValueType::FLOAT,
