@@ -193,11 +193,14 @@ struct PtPanel {
   uint32_t forward_frame = UINT32_MAX;  // A74: frame of the forward_* CPU counts below
   uint32_t forward_glass_exports = 0u, forward_glass_binds = 0u, forward_skip_targets = 0u, forward_skip_size = 0u, forward_skip_uav = 0u;
   uint32_t forward_char_exports = 0u;  // A74 M3.1: opaque (character) exports this frame
+  uint32_t forward_skip_capture = 0u;  // A74 F2: opaque draws whose capture was refused (no export)
   uint32_t forward_captured = 0u;  // A74 M4.1: opaque forward-env draws captured this frame
-  const char* forward_capture_reason = "none";  // A74 M4.1: first capture refusal of the frame
+  uint32_t forward_capture_refused = 0u;  // A74 F2: capture refusals this frame (the reason is the last one)
+  const char* forward_capture_reason = "none";  // A74 F2: last capture refusal of the frame
   uint32_t forward_replayed = 0u, forward_replay_frame_seen = UINT32_MAX;  // A74 M4.2: the replay's draw count and its frame
   uint32_t gpu_glass_exported = 0u, gpu_glass_traced = 0u;  // water counters 91, 92
   uint32_t gpu_forward_exported = 0u, gpu_forward_traced = 0u, gpu_forward_suppressed = 0u;  // main counters 93-95
+  uint32_t gpu_forward_depth_rejected = 0u;  // A74 F2: main counter 98, character export rejected by depth ownership
   uint32_t gpu_exact = 0u, gpu_hits = 0u, gpu_misses = 0u, gpu_atlas_hits = 0u, gpu_lock_drops = 0u, gpu_writes = 0u;
   uint32_t gpu_dynamic_lookups = 0u, gpu_unsliced_lookups = 0u, gpu_atlas_cache_hits = 0u;
   uint32_t gpu_unsliced_shadow_only = 0u, gpu_unsliced_alpha = 0u, gpu_unsliced_no_uv = 0u;
@@ -320,9 +323,11 @@ inline void DrawPtPanel() {
   ImGui::Text("Water roughness: %.2f", g_pt_reflection_water_roughness);
   ImGui::Text("Forward glass: exports %u, binds %u, skips rtv/size/uav %u/%u/%u, GPU exported %u, traced %u", p.forward_glass_exports,
               p.forward_glass_binds, p.forward_skip_targets, p.forward_skip_size, p.forward_skip_uav, p.gpu_glass_exported, p.gpu_glass_traced);
-  ImGui::Text("Forward characters: exports %u, GPU exported %u, traced %u, specular suppressed %u", p.forward_char_exports,
-              p.gpu_forward_exported, p.gpu_forward_traced, p.gpu_forward_suppressed);
-  ImGui::Text("Forward capture: draws %u, reason %s", p.forward_captured, p.forward_capture_reason);
+  ImGui::Text("Forward characters: exports %u, GPU exported %u, traced %u, specular suppressed %u, skips capture %u, depth rejected %u",
+              p.forward_char_exports, p.gpu_forward_exported, p.gpu_forward_traced, p.gpu_forward_suppressed,
+              p.forward_skip_capture, p.gpu_forward_depth_rejected);
+  ImGui::Text("Forward capture: draws %u, refused %u, last reason %s", p.forward_captured, p.forward_capture_refused,
+              p.forward_capture_reason);
   ImGui::Text("Forward replay: draws %u (frame %u)", p.forward_replayed, p.forward_replay_frame_seen);
   if (p.gpu_available) {
     const uint32_t now = static_cast<uint32_t>(falcom_world::g_state.frame.load());

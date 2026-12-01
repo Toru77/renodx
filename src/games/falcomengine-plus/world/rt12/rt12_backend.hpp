@@ -324,7 +324,7 @@ inline bool Rt12PtDescriptorIsUav(uint32_t index) {
 inline constexpr uint32_t kRt12PtConstants = 56u;  // = PtParams cbuffer (world_pt_common.hlsli), 16-byte padded
 static_assert((kRt12PtConstants % 4u) == 0u && kRt12PtConstants + 3u <= 64u,
               "PT root signature: constants + 1 table + 1 root CBV within 64 DWORDs");
-inline constexpr uint32_t kRt12PtCounters = 96u;  // GPU PT counters (uint32 each), world_pt_common.hlsli g_pt_counters
+inline constexpr uint32_t kRt12PtCounters = 99u;  // GPU PT counters (uint32 each), world_pt_common.hlsli g_pt_counters
 inline constexpr uint32_t kRt12ReGirDescriptors = 5u;
 inline constexpr uint32_t kRt12ReGirPasses = 3u;
 inline constexpr uint32_t kRt12ReGirConstants = 2u;
@@ -339,7 +339,7 @@ struct Rt12PtWaterFrame {
   Microsoft::WRL::ComPtr<ID3D12Resource> tlas;
 };
 inline constexpr uint32_t kRt12ForwardMaxDraws = 256u;   // A74 M4: opaque forward-env draws captured per frame
-inline constexpr uint32_t kRt12ForwardSrvSlots = 32u;    // t0..t31 captured; a draw binding t32..t48 is refused
+inline constexpr uint32_t kRt12ForwardSrvSlots = 32u;    // t0..t31 captured; a draw whose VS declares t32+ is refused (PS guaranteed by ForwardEnvIneligibility)
 // A74 M4.1: one captured opaque forward-env draw, bound again by the replay. [0] = vertex stage, [1] = pixel stage.
 // Constant buffers and DYNAMIC buffers point at Rt12ForwardCopies storage (copied at draw time); the rest are the game's objects.
 struct Rt12ForwardDraw {
@@ -461,8 +461,8 @@ struct Rt12PtState {
   // A74 M4.1: this frame's opaque forward-env captures and the replay resources (D3D11, immediate context only).
   std::vector<Rt12ForwardDraw> forward_draws;    // resized to kRt12ForwardMaxDraws on first capture
   std::vector<Rt12ForwardCopies> forward_copies;
-  uint32_t forward_draw_count = 0u, forward_draw_frame = UINT32_MAX;
-  const char* forward_capture_reason = "none";  // first refusal of the frame; "none" = every draw captured
+  uint32_t forward_draw_count = 0u, forward_draw_frame = UINT32_MAX, forward_capture_refused = 0u;
+  const char* forward_capture_reason = "none";  // last refusal of the frame; "none" = no draw refused this frame (diagnostic only)
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> forward_color_target;  // RT0 of the captured draws
   Microsoft::WRL::ComPtr<ID3D11DepthStencilView> forward_depth_target;
   uint32_t forward_color_width = 0u, forward_color_height = 0u;

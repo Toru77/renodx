@@ -475,6 +475,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_forward_exported = values[93];
           pt::g_pt_panel.gpu_forward_traced = values[94];
           pt::g_pt_panel.gpu_forward_suppressed = values[95];
+          pt::g_pt_panel.gpu_forward_depth_rejected = values[98];
           pt::g_pt_panel.gpu_layered_cache_misses = values[79];
           pt::g_pt_panel.gpu_bindless_hits = values[80];
           pt::g_pt_panel.gpu_legacy_hits = values[81];
@@ -645,10 +646,10 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
       pt::PtLogWarn("[world-rt12] forward reflection target failed; characters keep the cube");
     }
   }
-  // A74 M4.2: the replay owns exported character specular only when it can run: a complete capture of this frame whose RT0
-  // matches the trace size and whose replay resources exist.
+  // A74 M4.2/F2: the replay owns exported character specular only when it can run: this frame has >= 1 captured draw whose RT0
+  // matches the trace size and whose replay resources exist. Refused draws (F2) never export, so they need no gate here.
   const bool forward_replay = forward_pass && forward_lod_opaque_bound && r.forward_draw_frame == frame && r.forward_draw_count > 0u
-                              && std::string_view(r.forward_capture_reason) == "none" && r.forward_color_width == w
+                              && r.forward_color_width == w
                               && r.forward_color_height == h && r.forward_context_state && r.forward_delta_ps
                               && r.forward_replay_targets[0] && r.forward_replay_targets[1];
   const bool game_sun_shadows = pt::g_restir_game_sun_shadows > 0.5f;

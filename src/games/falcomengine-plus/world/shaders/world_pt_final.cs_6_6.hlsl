@@ -357,6 +357,17 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     return;
   }
+  // A74 F2: the export must belong to this final surface; otherwise a stale export of an earlier draw would trace here.
+  if (!PtForwardOwned(forward_lod, g_pt_depth.Load(int3(id.xy, 0)))) {
+    PtCount(98u);
+    g_pt_forward_reflection[id.xy] = float4(0, 0, 0, 0);
+    if (forward_debug) {
+      g_pt_debug_value[id.xy] = float4(0, 0, 0, 0);
+      g_pt_debug_status[id.xy] = 2u;
+      g_pt_sun_detail[id.xy] = 0u;
+    }
+    return;
+  }
   PtCount(94u);
   surface.material.roughness = saturate(square(PtForwardLodLinearRoughness(forward_lod)));
   surface.worldPos += surface.normal * g_char_bias;  // the trace adds g_env_bias on top: characters keep their own clearance
@@ -608,7 +619,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     const float3 clamped = (is_direct || g_refl_sample_clamp <= 0.0)
         ? raw_specular : min(raw_specular, g_refl_sample_clamp);
     // A74 M4.2: the forward replay supplies this pixel's environment reflection; drop the reservoir's indirect specular.
-    const bool forward_owned = (g_forward_flags & 4u) != 0u && g_pt_forward_lod.Load(int3(id.xy, 0)) != 0u;
+    // A74 F2: only where the export's depth is this pixel's final surface, so an unreplayed draw keeps its own specular.
+    const bool forward_owned = (g_forward_flags & 4u) != 0u
+        && PtForwardOwned(g_pt_forward_lod.Load(int3(id.xy, 0)), g_pt_depth.Load(int3(id.xy, 0)));
     if (forward_owned && !is_direct) PtCount(95u);
     const float3 char_spec = (g_refl_enabled != 0u && !(forward_owned && !is_direct)) ? clamped : 0.0;
     g_pt_specular[id.xy] = pt_direct

@@ -389,8 +389,10 @@ inline std::string SerializePtReport() {
       << p.forward_skip_targets << "/" << p.forward_skip_size << "/" << p.forward_skip_uav << ", gpu exported "
       << p.gpu_glass_exported << ", traced " << p.gpu_glass_traced << "\n";
   out << "forward characters: exports " << p.forward_char_exports << ", gpu exported " << p.gpu_forward_exported << ", traced "
-      << p.gpu_forward_traced << ", specular suppressed " << p.gpu_forward_suppressed << "\n";
-  out << "forward capture: draws " << p.forward_captured << ", reason " << p.forward_capture_reason << "\n";
+      << p.gpu_forward_traced << ", specular suppressed " << p.gpu_forward_suppressed << ", skips capture "
+      << p.forward_skip_capture << ", depth rejected " << p.gpu_forward_depth_rejected << "\n";
+  out << "forward capture: draws " << p.forward_captured << ", refused " << p.forward_capture_refused << ", last reason "
+      << p.forward_capture_reason << "\n";
   out << "forward replay: draws " << p.forward_replayed << " (frame " << p.forward_replay_frame_seen << ")\n";
   out << "water roughness: " << g_pt_reflection_water_roughness << "\n";
   out << "debug logging: " << PtDiagnosticCaptureEnabled() << "\n";

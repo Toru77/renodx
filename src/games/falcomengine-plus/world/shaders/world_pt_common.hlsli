@@ -142,6 +142,10 @@ float PtRandom(inout uint s) { s = PtHash(s + 0x9e3779b9u); return float(s >> 8)
 static const float kPtForwardCubeMaxLod = 9.0;  // A74: game cube mip = roughness * (mips - 1), 10 mips (A73)
 // A74: linear (game mip-pick) roughness of a forward-env LOD export; lod8 is the mip in 1/16 steps.
 float PtForwardLodLinearRoughness(uint packed) { return saturate(float(packed & 255u) / (16.0 * kPtForwardCubeMaxLod)); }
+// A74 F2: the export belongs to the final surface: its depth24 equals the G-buffer depth (±1 for D24 rounding).
+bool PtForwardOwned(uint packed, float raw_depth) {
+  return packed != 0u && abs(int(packed >> 8) - int(uint(saturate(raw_depth) * 16777215.0))) <= 1;
+}
 static float3 g_pt_sun_color;
 static float3 g_pt_sun_dir;
 static float3 g_pt_scene_shadow;

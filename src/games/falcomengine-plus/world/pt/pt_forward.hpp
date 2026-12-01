@@ -27,13 +27,13 @@ struct ForwardEnvDrawCallback {
     Rt12PtState& r = g_rt12->path_trace;
     if (!r.created) return {};
 
+    // A74 F1: role dispatch is structural. The bound pipeline's own traits say it samples t17; its census row carries
+    // the G-buffer flag literal that says which consumer exists. F2 also reads the bound vertex shader's declared slots.
+    auto* const shader_state = renodx::utils::shader::GetCurrentState(context.cmd_list);
+    if (shader_state == nullptr) return {};
     bool patched = false;
     int32_t gbuffer_flag = -1;
     {
-      // A74 F1: role dispatch is structural. The bound pipeline's own traits say it samples t17; its census row carries
-      // the G-buffer flag literal that says which consumer exists.
-      auto* const shader_state = renodx::utils::shader::GetCurrentState(context.cmd_list);
-      if (shader_state == nullptr) return {};
       const contract::ShaderTraits traits =
           contract::LookupPixelTraits(shader_state->stage_states[renodx::utils::shader::PIXEL_INDEX].pipeline.handle);
       if ((traits.flags & contract::kTraitForwardEnv) == 0u) return {};
@@ -71,18 +71,25 @@ struct ForwardEnvDrawCallback {
     Rt12Shared& glass = r.water_reflection[r.forward_glass_slot];
     const bool consume = blended && r.forward_glass_frame == frame && glass.srv11.handle != 0u
                          && r.forward_lod_transparent.srv11.handle != 0u;
-    // The export rule: the draw must write one target of the export size and no UAV; the target is cleared once per frame
-    // and bound at u7 for the draw. Returns nullptr when the export is bound, else the skip reason for the panel.
-    const auto export_to = [&](Rt12Shared* target, uint32_t* target_frame) -> const char* {
+    // The export rule: the draw must write one target of the export size and no UAV. export_check is the eligibility
+    // test (no D3D state change) and leaves RT0, its descs and the depth view for the opaque capture, so the output
+    // merger is queried once. export_bind clears the target once per frame and binds it at u7 for the draw.
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv0;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depth_target;
+    D3D11_TEXTURE2D_DESC rtv0_texture_desc = {};
+    D3D11_RENDER_TARGET_VIEW_DESC rtv0_view_desc = {};
+    const auto export_check = [&](Rt12Shared* target) -> const char* {
       using Microsoft::WRL::ComPtr;
       ID3D11RenderTargetView* rtv_handles[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
       ID3D11UnorderedAccessView* uav_handles[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
-      ctx->OMGetRenderTargetsAndUnorderedAccessViews(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtv_handles, nullptr, 0u,
-                                                     D3D11_PS_CS_UAV_REGISTER_COUNT, uav_handles);
+      ID3D11DepthStencilView* depth_handle = nullptr;
+      ctx->OMGetRenderTargetsAndUnorderedAccessViews(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtv_handles, &depth_handle,
+                                                     0u, D3D11_PS_CS_UAV_REGISTER_COUNT, uav_handles);
       ComPtr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
       ComPtr<ID3D11UnorderedAccessView> uavs[D3D11_PS_CS_UAV_REGISTER_COUNT];
       for (uint32_t i = 0u; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) rtvs[i].Attach(rtv_handles[i]);
       for (uint32_t i = 0u; i < D3D11_PS_CS_UAV_REGISTER_COUNT; ++i) uavs[i].Attach(uav_handles[i]);
+      depth_target.Attach(depth_handle);
       uint32_t target_count = 0u;
       for (uint32_t i = 0u; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
         if (rtvs[i]) target_count = i + 1u;
@@ -104,6 +111,12 @@ struct ForwardEnvDrawCallback {
       }
       if (rtv0_desc.Width != target->width || rtv0_desc.Height != target->height) return "size";
       if (target->uav11.handle == 0u) return "targets";
+      rtvs[0]->GetDesc(&rtv0_view_desc);
+      rtv0_texture_desc = rtv0_desc;
+      rtv0 = rtvs[0];
+      return nullptr;
+    };
+    const auto export_bind = [&](Rt12Shared* target, uint32_t* target_frame) {
       auto* const uav = reinterpret_cast<ID3D11UnorderedAccessView*>(target->uav11.handle);  // NOLINT(performance-no-int-to-ptr)
       if (*target_frame != frame) {
         const UINT zeros[4] = {};
@@ -112,7 +125,6 @@ struct ForwardEnvDrawCallback {
       }
       ctx->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr,
                                                     contract::kForwardEnvLodSlot, 1u, &uav, nullptr);
-      return nullptr;
     };
     const char* skipped = nullptr;
     if (blended) {
@@ -123,12 +135,16 @@ struct ForwardEnvDrawCallback {
             reshade::api::descriptor_table_update{
                 {}, contract::kForwardEnvFrrSlot, 0u, 2u, reshade::api::descriptor_type::texture_shader_resource_view, views});
       } else {
-        skipped = export_to(&r.forward_lod_transparent, &r.forward_lod_transparent_frame);
+        skipped = export_check(&r.forward_lod_transparent);
+        if (skipped == nullptr) {
+          export_bind(&r.forward_lod_transparent, &r.forward_lod_transparent_frame);
+        }
       }
     } else {
-      // A74 M4.1: snapshot this draw before export_to binds our u7, so the capture reads only the game's state. The export
-      // still runs for a frame whose capture was refused. The per-frame reset runs before the reason gate, so a refusal in
-      // one frame does not keep every later frame stuck off.
+      // A74 M4.1: snapshot this draw before export_bind binds our u7, so the capture reads only the game's state. F2: the
+      // export rule runs first and only an exported draw is captured; a refusal is per draw, clears that draw's snapshot
+      // and leaves `skipped = "capture"` for the panel. The per-frame reset runs before the export rule, so a refusal in
+      // one frame does not keep every later frame off.
       if (r.forward_draw_frame != frame) {
         if (r.forward_draws.empty()) {
           r.forward_draws.resize(kRt12ForwardMaxDraws);
@@ -140,12 +156,16 @@ struct ForwardEnvDrawCallback {
         r.forward_draw_count = 0u;
         r.forward_draw_frame = frame;
         r.forward_capture_reason = "none";
+        r.forward_capture_refused = 0u;
         r.forward_color_target.Reset();
         r.forward_depth_target.Reset();
       }
-      if (r.forward_draw_count == kRt12ForwardMaxDraws) {
+      skipped = export_check(&r.forward_lod_opaque);
+      if (skipped == nullptr && r.forward_draw_count == kRt12ForwardMaxDraws) {
         r.forward_capture_reason = "overflow";
-      } else if (std::string_view(r.forward_capture_reason) == "none") {
+        ++r.forward_capture_refused;
+        skipped = "capture";
+      } else if (skipped == nullptr) {
         Rt12ForwardDraw& draw = r.forward_draws[r.forward_draw_count];
         Rt12ForwardCopies& copies = r.forward_copies[r.forward_draw_count];
         const bool first_capture = (r.forward_color_target == nullptr);
@@ -182,52 +202,30 @@ struct ForwardEnvDrawCallback {
         }
         ctx->VSGetShaderResources(0u, kRt12ForwardSrvSlots, draw.shader_resources[0][0].GetAddressOf());
         ctx->PSGetShaderResources(0u, kRt12ForwardSrvSlots, draw.shader_resources[1][0].GetAddressOf());
-        ID3D11ShaderResourceView* beyond_slots[2][17] = {};  // t32..t48 are refused, not captured
-        ctx->VSGetShaderResources(kRt12ForwardSrvSlots, 17u, beyond_slots[0]);
-        ctx->PSGetShaderResources(kRt12ForwardSrvSlots, 17u, beyond_slots[1]);
-        bool srv_range = false;
-        for (uint32_t stage = 0u; stage < 2u; ++stage) {
-          for (uint32_t slot = 0u; slot < 17u; ++slot) {
-            if (beyond_slots[stage][slot] == nullptr) continue;
-            srv_range = true;
-            beyond_slots[stage][slot]->Release();
-          }
-        }
         ctx->VSGetSamplers(0u, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, draw.samplers[0][0].GetAddressOf());
         ctx->PSGetSamplers(0u, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, draw.samplers[1][0].GetAddressOf());
-        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> color_target;
-        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depth_target;
-        ctx->OMGetRenderTargets(1u, color_target.GetAddressOf(), depth_target.GetAddressOf());
-        D3D11_TEXTURE2D_DESC color_desc = {};
-        D3D11_RENDER_TARGET_VIEW_DESC color_view_desc = {};
-        if (color_target) {
-          color_target->GetDesc(&color_view_desc);
-          Microsoft::WRL::ComPtr<ID3D11Resource> color_resource;
-          color_target->GetResource(color_resource.GetAddressOf());
-          Microsoft::WRL::ComPtr<ID3D11Texture2D> color_texture;
-          if (color_resource) {
-            color_resource.As(&color_texture);
-          }
-          if (color_texture) {
-            color_texture->GetDesc(&color_desc);
-          }
-        }
+        // A74 F2: only a declared slot at t32+ makes the 32-slot capture incomplete; stale bound SRVs above it are irrelevant
+        // to the private replay and the PS is guaranteed below t32 by ForwardEnvIneligibility.
+        const contract::ShaderTraits vs_traits = contract::LookupVertexTraits(
+            shader_state->stage_states[renodx::utils::shader::VERTEX_INDEX].pipeline.handle);
         const char* reason = nullptr;
         if (vs_instance_count != 0u || ps_instance_count != 0u) {
           reason = "class_instances";
-        } else if (srv_range) {
-          reason = "srv_range";
-        } else if (!color_target || !depth_target) {
+        } else if (vs_traits.cls == static_cast<uint8_t>(contract::VsClass::Unclassified)) {
+          reason = "vs_unclassified";
+        } else if (static_cast<uint32_t>(vs_traits.srv_end) > kRt12ForwardSrvSlots) {
+          reason = "vs_srv_range";
+        } else if (!depth_target) {
           reason = "targets";
         } else if (!first_capture) {
-          if (color_target.Get() != r.forward_color_target.Get() || depth_target.Get() != r.forward_depth_target.Get()) {
+          if (rtv0.Get() != r.forward_color_target.Get() || depth_target.Get() != r.forward_depth_target.Get()) {
             reason = "targets";
           }
         } else {
-          r.forward_color_target = color_target;
+          r.forward_color_target = rtv0;
           r.forward_depth_target = depth_target;
-          r.forward_color_width = color_desc.Width;
-          r.forward_color_height = color_desc.Height;
+          r.forward_color_width = rtv0_texture_desc.Width;
+          r.forward_color_height = rtv0_texture_desc.Height;
         }
         if constexpr (std::is_same_v<Arguments, renodx::utils::command_action::DrawIndexedArguments>) {
           draw.indexed = true;
@@ -408,13 +406,13 @@ struct ForwardEnvDrawCallback {
             r.forward_replay_textures[0]->GetDesc(&existing_desc);
           }
           if (!r.forward_replay_textures[0] || existing_desc.Width != r.forward_color_width
-              || existing_desc.Height != r.forward_color_height || r.forward_replay_format != color_view_desc.Format) {
+              || existing_desc.Height != r.forward_color_height || r.forward_replay_format != rtv0_view_desc.Format) {
             const D3D11_TEXTURE2D_DESC replay_desc = {
                 .Width = r.forward_color_width,
                 .Height = r.forward_color_height,
                 .MipLevels = 1u,
                 .ArraySize = 1u,
-                .Format = color_view_desc.Format,
+                .Format = rtv0_view_desc.Format,
                 .SampleDesc = {1u, 0u},
                 .Usage = D3D11_USAGE_DEFAULT,
                 .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE};
@@ -430,17 +428,19 @@ struct ForwardEnvDrawCallback {
                 reason = "resources";
               }
             }
-            r.forward_replay_format = color_view_desc.Format;
+            r.forward_replay_format = rtv0_view_desc.Format;
           }
         }
         if (reason == nullptr) {
           ++r.forward_draw_count;
+          export_bind(&r.forward_lod_opaque, &r.forward_lod_opaque_frame);
         } else {
           draw = {};
           r.forward_capture_reason = reason;
+          ++r.forward_capture_refused;
+          skipped = "capture";
         }
       }
-      skipped = export_to(&r.forward_lod_opaque, &r.forward_lod_opaque_frame);
     }
     // Counts are per frame, so the panel reports this frame's forward draws: the first one zeroes them.
     {
@@ -453,8 +453,10 @@ struct ForwardEnvDrawCallback {
         pt::g_pt_panel.forward_skip_targets = 0u;
         pt::g_pt_panel.forward_skip_size = 0u;
         pt::g_pt_panel.forward_skip_uav = 0u;
+        pt::g_pt_panel.forward_skip_capture = 0u;
       }
       pt::g_pt_panel.forward_captured = r.forward_draw_count;
+      pt::g_pt_panel.forward_capture_refused = r.forward_capture_refused;
       pt::g_pt_panel.forward_capture_reason = r.forward_capture_reason;
       if (blended && consume) {
         ++pt::g_pt_panel.forward_glass_binds;
@@ -468,6 +470,8 @@ struct ForwardEnvDrawCallback {
         ++pt::g_pt_panel.forward_skip_size;
       } else if (std::string_view(skipped) == "uav") {
         ++pt::g_pt_panel.forward_skip_uav;
+      } else if (std::string_view(skipped) == "capture") {
+        ++pt::g_pt_panel.forward_skip_capture;
       } else {
         ++pt::g_pt_panel.forward_skip_targets;
       }
