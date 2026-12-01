@@ -38,7 +38,7 @@ RWTexture2D<float4> g_pt_diffuse : register(u0);
 RWStructuredBuffer<uint64_t> g_pt_sharc_hash : register(u1);
 RWStructuredBuffer<SharcAccumulationData> g_pt_sharc_accumulation : register(u2);
 RWStructuredBuffer<SharcPackedData> g_pt_sharc_resolved : register(u3);
-RWStructuredBuffer<uint> g_pt_counters : register(u6);  // GPU diagnostics: 0 exact G-buffer, 1 cache hit, 2 grey miss (PtHitMaterial), 52 G-buffer rejected (character mismatch), 53 G-buffer rejected (normal), 54 G-buffer rejected (character layer), 67 planar cache hit, 68 steep planar atlas skip, 69 calibration update rejected, 70/71/72 fine/coarse/far material cache hit (A52), 73 emissive reflection hit (A52), 86-89 calibration ratio skips (low samples, disagree, layered) and scalar-only applies (A61 P2a)
+RWStructuredBuffer<uint> g_pt_counters : register(u6);  // GPU diagnostics: 0 exact G-buffer, 1 cache hit, 2 grey miss (PtHitMaterial), 52 G-buffer rejected (character mismatch), 53 G-buffer rejected (normal), 54 G-buffer rejected (character layer), 67 planar cache hit, 68 steep planar atlas skip, 69 calibration update rejected, 70/71/72 fine/coarse/far material cache hit (A52), 73 emissive reflection hit (A52), 86-89 calibration ratio skips (low samples, disagree, layered) and scalar-only applies (A61 P2a), 96-102 A74 forward glass/character diagnostics (readback in pt_rt12.hpp)
 RWTexture2D<float4> g_pt_specular : register(u7);  // traced reflection (rgb), mean hit distance (a)
 #ifndef RTXDI_ENABLE_PRESAMPLING
 #define RTXDI_ENABLE_PRESAMPLING 0
@@ -142,9 +142,15 @@ float PtRandom(inout uint s) { s = PtHash(s + 0x9e3779b9u); return float(s >> 8)
 static const float kPtForwardCubeMaxLod = 9.0;  // A74: game cube mip = roughness * (mips - 1), 10 mips (A73)
 // A74: linear (game mip-pick) roughness of a forward-env LOD export; lod8 is the mip in 1/16 steps.
 float PtForwardLodLinearRoughness(uint packed) { return saturate(float(packed & 255u) / (16.0 * kPtForwardCubeMaxLod)); }
+// A74 F4.0: 24-bit device depth as the FRR export packs it (ftou truncation; reversed-Z, larger = nearer, 0 = sky).
+int PtDepth24(float raw_depth) { return int(uint(saturate(raw_depth) * 16777215.0)); }
 // A74 F2: the export belongs to the final surface: its depth24 equals the G-buffer depth (±1 for D24 rounding).
 bool PtForwardOwned(uint packed, float raw_depth) {
-  return packed != 0u && abs(int(packed >> 8) - int(uint(saturate(raw_depth) * 16777215.0))) <= 1;
+  return packed != 0u && abs(int(packed >> 8) - PtDepth24(raw_depth)) <= 1;
+}
+// A74 F4.0: the export lies in front of or at the surface of raw_depth (reversed-Z; ±1 for D24 rounding).
+bool PtForwardInFront(uint packed, float raw_depth) {
+  return packed != 0u && int(packed >> 8) >= PtDepth24(raw_depth) - 1;
 }
 static float3 g_pt_sun_color;
 static float3 g_pt_sun_dir;
@@ -199,6 +205,51 @@ float3 PtSceneCamera(Texture2D<uint4> scene) {
   return float3(asfloat(scene.Load(int3(RTXDI_SURFACE_INVERSE_VIEW_ROW + 0u, 0, 0)).w),
                 asfloat(scene.Load(int3(RTXDI_SURFACE_INVERSE_VIEW_ROW + 1u, 0, 0)).w),
                 asfloat(scene.Load(int3(RTXDI_SURFACE_INVERSE_VIEW_ROW + 2u, 0, 0)).w));
+}
+// A74 F4.0: world position of the forward export at a pixel centre (its own depth24), from the scene's inverse view-projection.
+float3 PtForwardExportPosition(int2 pixel, uint packed, float4x4 inv_view_proj) {
+  const float2 uv = (float2(pixel) + 0.5) / float2(g_size);
+  const float4 world_h = mul(inv_view_proj, float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, float(packed >> 8) * (1.0 / 16777215.0), 1.0));
+  return world_h.xyz / world_h.w;
+}
+// A74 F4.0: geometric normal of the forward export surface at pixel from g_pt_forward_lod (t61; call only while it is bound).
+// On each axis the in-screen neighbour with an export (!= 0) whose depth24 is closest to the centre's wins (ties: the -1
+// side); it must lie within 0.01 m + 2% of the camera distance of the centre, else that axis has no neighbour and the
+// result is false. The normal faces the camera.
+bool PtForwardDepthNormal(uint2 pixel, uint packed, out float3 normal) {
+  normal = 0.0;
+  if (packed == 0u) return false;
+  float4x4 inv_view_proj;
+  [unroll] for (uint row = 0u; row < 4u; ++row) {
+    inv_view_proj[row] = asfloat(g_pt_scene.Load(int3(RTXDI_SURFACE_INVERSE_VIEW_PROJECTION_ROW + row, 0, 0)));
+  }
+  const float3 camera = PtSceneCamera(g_pt_scene);
+  const float3 center = PtForwardExportPosition(int2(pixel), packed, inv_view_proj);
+  const float reach = 0.01 + 0.02 * length(center - camera);
+  float3 axis[2];
+  [unroll] for (uint a = 0u; a < 2u; ++a) {
+    const int2 step = a == 0u ? int2(1, 0) : int2(0, 1);
+    int best_side = 0;
+    uint best_packed = 0u;
+    uint best_diff = 0xFFFFFFFFu;
+    [unroll] for (int side = -1; side <= 1; side += 2) {
+      const int2 q = int2(pixel) + step * side;
+      if (any(q < 0) || any(q >= int2(g_size))) continue;
+      const uint n = g_pt_forward_lod.Load(int3(q, 0));
+      if (n == 0u) continue;
+      const uint diff = uint(abs(int(n >> 8) - int(packed >> 8)));
+      if (diff < best_diff) { best_diff = diff; best_side = side; best_packed = n; }
+    }
+    if (best_side == 0) return false;
+    const float3 delta = PtForwardExportPosition(int2(pixel) + step * best_side, best_packed, inv_view_proj) - center;
+    if (!(length(delta) <= reach)) return false;  // also rejects NaN
+    axis[a] = delta * float(best_side);  // always the +x / +y screen direction
+  }
+  const float3 n = cross(axis[0], axis[1]);
+  if (!(dot(n, n) > 1e-20)) return false;
+  normal = normalize(n);
+  if (dot(normal, camera - center) < 0.0) normal = -normal;  // orientation by the camera; handedness does not matter
+  return all(isfinite(normal));
 }
 // Loads the scene rows, the sun and the ambient probe, and reconstructs the pixel's primary surface at raw_depth.
 bool PtLoadSurfaceAt(uint2 pixel, float raw_depth, out RtxdiSurfaceResult surface) {
@@ -690,6 +741,11 @@ PtMaterial PtHitMaterial(float3 position, float3 nh, float3 key_normal, uint ins
           PtCount(54u);
         } else {
           PtCount(0u);
+#if defined(PT_WATER_SURFACE)
+          // A74 F4.0: the water pass reads SSR-layer depth/mrt0 with the main colour/mrt1/mrt2; on a water or glass pixel
+          // the served material (and any learning below) mixes two layers.
+          if ((g_pt_normal.Load(int3(pixel, 0)).w & 66u) != 0u) PtCount(102u);
+#endif
           m = gb;
           const uint2 learned = PtLearnedSlot(instance, mesh, prim, position, nh);
           if (learned.y != 0u) {

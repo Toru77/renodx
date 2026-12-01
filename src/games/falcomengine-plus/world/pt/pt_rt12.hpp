@@ -1591,7 +1591,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
         di_clamped(pt::g_pt_debug_channel, 0.f, 0.f, static_cast<float>(PT_DEBUG_CHANNEL_INITIAL_VS_REUSED)));
   } else if (debug_view == PT_DEBUG_VIEW_MATERIAL) {
     restir_constants.debug_channel = static_cast<uint32_t>(di_clamped(di::g_pt_material_channel, 3.f, 0.f, 4.f));
-  } else if (debug_view == PT_DEBUG_VIEW_REFLECTION_WORLD) {
+  } else if (debug_view == PT_DEBUG_VIEW_REFLECTION_WORLD || debug_view == PT_DEBUG_VIEW_FORWARD_REFLECTION) {
     restir_constants.debug_channel = static_cast<uint32_t>(
         di_clamped(pt::g_pt_refl_world_channel, 0.f, 0.f, static_cast<float>(PT_REFL_WORLD_CHANNEL_GBUFFER_ALBEDO)));
   }
@@ -2072,6 +2072,13 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
         pt::g_pt_panel.gpu_glass_traced = values[92];
         pt::g_pt_panel.gpu_glass_depth_moved = values[96];  // A74 F3
         pt::g_pt_panel.gpu_glass_unflagged = values[97];
+        pt::g_pt_panel.gpu_glass_unflagged_front = values[99];  // A74 F4.0
+        pt::g_pt_panel.gpu_glass_normal_disagree = values[100];
+        pt::g_pt_panel.gpu_glass_normal_checked = values[101];
+        pt::g_pt_panel.water_mixed_exact = values[102];
+        pt::g_pt_panel.water_learned_writes = values[48];
+        pt::g_pt_panel.water_calib_learned = values[65];
+        pt::g_pt_panel.water_calib_disagree = values[69];
         r.water_counter_published_frame = r.water_counter_frame[i];
       }
       r.water_counter_pending[i] = false;

@@ -202,6 +202,10 @@ struct PtPanel {
   uint32_t gpu_glass_depth_moved = 0u, gpu_glass_unflagged = 0u;  // A74 F3: water counters 96, 97
   uint32_t gpu_forward_exported = 0u, gpu_forward_traced = 0u, gpu_forward_suppressed = 0u;  // main counters 93-95
   uint32_t gpu_forward_depth_rejected = 0u;  // A74 F2: main counter 98, character export rejected by depth ownership
+  uint32_t forward_skip_late = 0u;  // A74 F4.0: opaque draws after the frame's main trace (not captured, not exported)
+  uint32_t gpu_glass_unflagged_front = 0u;  // A74 F4.0: water counter 99 (subset of 97 in front of / at the SSR depth)
+  uint32_t gpu_glass_normal_checked = 0u, gpu_glass_normal_disagree = 0u;  // A74 F4.0: water counters 101, 100
+  uint32_t water_mixed_exact = 0u, water_learned_writes = 0u, water_calib_learned = 0u, water_calib_disagree = 0u;  // A74 F4.0: water 102, 48, 65, 69
   uint32_t gpu_exact = 0u, gpu_hits = 0u, gpu_misses = 0u, gpu_atlas_hits = 0u, gpu_lock_drops = 0u, gpu_writes = 0u;
   uint32_t gpu_dynamic_lookups = 0u, gpu_unsliced_lookups = 0u, gpu_atlas_cache_hits = 0u;
   uint32_t gpu_unsliced_shadow_only = 0u, gpu_unsliced_alpha = 0u, gpu_unsliced_no_uv = 0u;
@@ -308,7 +312,7 @@ inline void DrawPtPanel() {
               p.mat_capacity_log2, p.mat_rate * p.mat_rate, static_cast<unsigned long long>(p.mat_clears), p.mat_clear_reason);
   ImGui::Text("Reflection: %s", p.refl_on ? "on" : "off");
   ImGui::Text("debug view: %s | channel: %s", kRtxdiDebugViewNames[(std::min)(p.debug_view, PT_DEBUG_VIEW_FORWARD_REFLECTION)],
-              p.debug_view == PT_DEBUG_VIEW_REFLECTION_WORLD
+              (p.debug_view == PT_DEBUG_VIEW_REFLECTION_WORLD || p.debug_view == PT_DEBUG_VIEW_FORWARD_REFLECTION)
                   ? kPtReflWorldChannelNames[(std::min)(p.debug_channel, PT_REFL_WORLD_CHANNEL_GBUFFER_ALBEDO)]
                   : kPtDebugChannelNames[(std::min)(p.debug_channel, PT_DEBUG_CHANNEL_INITIAL_VS_REUSED)]);
   static const char* interval_names[] = {"ReGIR register", "ReGIR weights", "ReGIR build", "PT trace"};
@@ -322,12 +326,16 @@ inline void DrawPtPanel() {
   ImGui::Text("Water surface: %s, reason %s, pixels %u, traces %u", p.water_on ? "on" : "off", p.water_reason, p.gpu_water_pixels,
               p.gpu_water_traces);
   ImGui::Text("Water roughness: %.2f", g_pt_reflection_water_roughness);
-  ImGui::Text("Forward glass: exports %u, binds %u, skips rtv/size/uav %u/%u/%u, GPU exported %u, traced %u, depth moved %u, unflagged %u",
+  ImGui::Text("Water learning: exact %u, mixed-layer exact %u, learned albedo writes %u, calib ratio updates %u, calib disagree %u",
+              p.water_gpu_exact, p.water_mixed_exact, p.water_learned_writes, p.water_calib_learned, p.water_calib_disagree);
+  ImGui::Text("Forward glass: exports %u, binds %u, skips rtv/size/uav %u/%u/%u, gpu exported %u, traced %u, depth moved %u, unflagged %u (front %u, behind %u), normal checked %u, disagree %u",
               p.forward_glass_exports, p.forward_glass_binds, p.forward_skip_targets, p.forward_skip_size, p.forward_skip_uav,
-              p.gpu_glass_exported, p.gpu_glass_traced, p.gpu_glass_depth_moved, p.gpu_glass_unflagged);
-  ImGui::Text("Forward characters: exports %u, GPU exported %u, traced %u, specular suppressed %u, skips capture %u, depth rejected %u",
+              p.gpu_glass_exported, p.gpu_glass_traced, p.gpu_glass_depth_moved, p.gpu_glass_unflagged, p.gpu_glass_unflagged_front,
+              p.gpu_glass_unflagged - (std::min)(p.gpu_glass_unflagged_front, p.gpu_glass_unflagged), p.gpu_glass_normal_checked,
+              p.gpu_glass_normal_disagree);
+  ImGui::Text("Forward characters: exports %u, GPU exported %u, traced %u, specular suppressed %u, skips capture %u, late %u, depth rejected %u",
               p.forward_char_exports, p.gpu_forward_exported, p.gpu_forward_traced, p.gpu_forward_suppressed,
-              p.forward_skip_capture, p.gpu_forward_depth_rejected);
+              p.forward_skip_capture, p.forward_skip_late, p.gpu_forward_depth_rejected);
   ImGui::Text("Forward capture: draws %u, refused %u, last reason %s", p.forward_captured, p.forward_capture_refused,
               p.forward_capture_reason);
   ImGui::Text("Forward replay: draws %u (frame %u)", p.forward_replayed, p.forward_replay_frame_seen);

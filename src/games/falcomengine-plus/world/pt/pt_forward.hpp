@@ -126,6 +126,8 @@ struct ForwardEnvDrawCallback {
       ctx->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr,
                                                     contract::kForwardEnvLodSlot, 1u, &uav, nullptr);
     };
+    // A74 F4.0: pt_rt12.hpp RunPtTrace sets forward_reflection_frame once this frame's main trace has consumed the opaque export.
+    const bool after_trace = !blended && r.forward_reflection_frame == frame;
     const char* skipped = nullptr;
     if (blended) {
       if (consume) {
@@ -160,7 +162,7 @@ struct ForwardEnvDrawCallback {
         r.forward_color_target.Reset();
         r.forward_depth_target.Reset();
       }
-      skipped = export_check(&r.forward_lod_opaque);
+      skipped = (after_trace ? "after_trace" : export_check(&r.forward_lod_opaque));
       if (skipped == nullptr && r.forward_draw_count == kRt12ForwardMaxDraws) {
         r.forward_capture_reason = "overflow";
         ++r.forward_capture_refused;
@@ -454,10 +456,13 @@ struct ForwardEnvDrawCallback {
         pt::g_pt_panel.forward_skip_size = 0u;
         pt::g_pt_panel.forward_skip_uav = 0u;
         pt::g_pt_panel.forward_skip_capture = 0u;
+        pt::g_pt_panel.forward_skip_late = 0u;
       }
-      pt::g_pt_panel.forward_captured = r.forward_draw_count;
-      pt::g_pt_panel.forward_capture_refused = r.forward_capture_refused;
-      pt::g_pt_panel.forward_capture_reason = r.forward_capture_reason;
+      if (!blended && !after_trace) {
+        pt::g_pt_panel.forward_captured = r.forward_draw_count;
+        pt::g_pt_panel.forward_capture_refused = r.forward_capture_refused;
+        pt::g_pt_panel.forward_capture_reason = r.forward_capture_reason;
+      }
       if (blended && consume) {
         ++pt::g_pt_panel.forward_glass_binds;
       } else if (skipped == nullptr) {
@@ -466,6 +471,8 @@ struct ForwardEnvDrawCallback {
         } else {
           ++pt::g_pt_panel.forward_char_exports;
         }
+      } else if (after_trace) {
+        ++pt::g_pt_panel.forward_skip_late;
       } else if (std::string_view(skipped) == "size") {
         ++pt::g_pt_panel.forward_skip_size;
       } else if (std::string_view(skipped) == "uav") {

@@ -803,16 +803,16 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .default_value = static_cast<float>(PT_REFL_WORLD_CHANNEL_ALBEDO),
       .label = "PT Reflection World Channel",
       .section = "Path Tracing Debug",
-      .tooltip = "Session only. Off-screen albedo, source and switchover difference read each pixel's surface through a primary ray as an off-screen hit (no G-buffer); Reflection hit source and albedo show the first design A reflection hit. Source colours: white G-buffer, green calibrated atlas, yellow-green raw atlas, orange unsliced alpha, dark orange-red unsliced no UV, teal layered cache, crimson layered steep, cyan fine, blue coarse, indigo far cache, violet learned, magenta emissive, red grey fallback. Difference: red off-screen brighter, green darker, blue normal angle.",
+      .tooltip = "Session only. Off-screen albedo, source and switchover difference read each pixel's surface through a primary ray as an off-screen hit (no G-buffer); Reflection hit source and albedo show the first design A reflection hit. Source colours: white G-buffer, green calibrated atlas, yellow-green raw atlas, orange unsliced alpha, dark orange-red unsliced no UV, teal layered cache, crimson layered steep, cyan fine, blue coarse, indigo far cache, violet learned, magenta emissive, red grey fallback. Difference: red off-screen brighter, green darker, blue normal angle. In PT Forward Reflection, Reflection hit source and albedo show the first reflection hit of characters and glass (character hits in black bands; glass is seen through the game's glass shading, so its colours are tinted); the other channels show the traced radiance and glass coverage.",
       .labels = {std::begin(kPtReflWorldChannelNames), std::end(kPtReflWorldChannelNames)},
       .min = static_cast<float>(PT_REFL_WORLD_CHANNEL_ALBEDO),
       .max = static_cast<float>(PT_REFL_WORLD_CHANNEL_GBUFFER_ALBEDO),
       .is_visible = [visible] {
-        return visible() && static_cast<uint32_t>(std::clamp(std::isfinite(rtxdi::g_debug_view)
-                                                                 ? rtxdi::g_debug_view
-                                                                 : 0.f,
-                                                             0.f, static_cast<float>(PT_DEBUG_VIEW_FORWARD_REFLECTION)))
-               == PT_DEBUG_VIEW_REFLECTION_WORLD;
+        const uint32_t view = static_cast<uint32_t>(std::clamp(std::isfinite(rtxdi::g_debug_view)
+                                                                  ? rtxdi::g_debug_view
+                                                                  : 0.f,
+                                                              0.f, static_cast<float>(PT_DEBUG_VIEW_FORWARD_REFLECTION)));
+        return visible() && (view == PT_DEBUG_VIEW_REFLECTION_WORLD || view == PT_DEBUG_VIEW_FORWARD_REFLECTION);
       },
   });
   settings->push_back(new Setting{

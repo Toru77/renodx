@@ -324,7 +324,7 @@ inline bool Rt12PtDescriptorIsUav(uint32_t index) {
 inline constexpr uint32_t kRt12PtConstants = 56u;  // = PtParams cbuffer (world_pt_common.hlsli), 16-byte padded
 static_assert((kRt12PtConstants % 4u) == 0u && kRt12PtConstants + 3u <= 64u,
               "PT root signature: constants + 1 table + 1 root CBV within 64 DWORDs");
-inline constexpr uint32_t kRt12PtCounters = 99u;  // GPU PT counters (uint32 each), world_pt_common.hlsli g_pt_counters
+inline constexpr uint32_t kRt12PtCounters = 103u;  // GPU PT counters (uint32 each), world_pt_common.hlsli g_pt_counters
 inline constexpr uint32_t kRt12ReGirDescriptors = 5u;
 inline constexpr uint32_t kRt12ReGirPasses = 3u;
 inline constexpr uint32_t kRt12ReGirConstants = 2u;

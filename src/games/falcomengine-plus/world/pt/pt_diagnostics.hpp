@@ -52,7 +52,7 @@ inline std::string SerializePtReport() {
       << " | light table: " << rtxdi::DiStatusName(static_cast<rtxdi::DiStatus>(p.light_table_status)) << "\n";
   out << "debug view: " << kRtxdiDebugViewNames[(std::min)(p.debug_view, PT_DEBUG_VIEW_FORWARD_REFLECTION)]
       << " | channel: "
-      << (p.debug_view == PT_DEBUG_VIEW_REFLECTION_WORLD
+      << ((p.debug_view == PT_DEBUG_VIEW_REFLECTION_WORLD || p.debug_view == PT_DEBUG_VIEW_FORWARD_REFLECTION)
               ? kPtReflWorldChannelNames[(std::min)(p.debug_channel, PT_REFL_WORLD_CHANNEL_GBUFFER_ALBEDO)]
               : kPtDebugChannelNames[(std::min)(p.debug_channel, PT_DEBUG_CHANNEL_INITIAL_VS_REUSED)])
       << "\n";
@@ -266,6 +266,9 @@ inline std::string SerializePtReport() {
       << p.water_unsliced_unmapped_key << "); layered modulated " << p.water_layered_modulated << "; calib skips low/disagree/layered "
       << p.water_calib_skip_low_samples << "/" << p.water_calib_skip_disagree << "/" << p.water_calib_skip_layered
       << "; calib scalar only " << p.water_calib_scalar_only << "\n";
+  out << "water learning: exact " << p.water_gpu_exact << ", mixed-layer exact " << p.water_mixed_exact
+      << ", learned albedo writes " << p.water_learned_writes << ", calib ratio updates " << p.water_calib_learned
+      << ", calib disagree " << p.water_calib_disagree << "\n";
   out << "gpu_lock_drops: " << p.gpu_lock_drops << "\n";
   out << "gpu_writes: " << p.gpu_writes << "\n";
   out << "gpu_frame: " << p.gpu_frame << "\n";
@@ -388,10 +391,13 @@ inline std::string SerializePtReport() {
   out << "forward glass: exports " << p.forward_glass_exports << ", binds " << p.forward_glass_binds << ", skips rtv/size/uav "
       << p.forward_skip_targets << "/" << p.forward_skip_size << "/" << p.forward_skip_uav << ", gpu exported "
       << p.gpu_glass_exported << ", traced " << p.gpu_glass_traced << ", depth moved " << p.gpu_glass_depth_moved
-      << ", unflagged " << p.gpu_glass_unflagged << "\n";
+      << ", unflagged " << p.gpu_glass_unflagged << " (front " << p.gpu_glass_unflagged_front << ", behind "
+      << p.gpu_glass_unflagged - (std::min)(p.gpu_glass_unflagged_front, p.gpu_glass_unflagged) << "), normal checked "
+      << p.gpu_glass_normal_checked << ", disagree " << p.gpu_glass_normal_disagree << "\n";
   out << "forward characters: exports " << p.forward_char_exports << ", gpu exported " << p.gpu_forward_exported << ", traced "
       << p.gpu_forward_traced << ", specular suppressed " << p.gpu_forward_suppressed << ", skips capture "
-      << p.forward_skip_capture << ", depth rejected " << p.gpu_forward_depth_rejected << "\n";
+      << p.forward_skip_capture << ", late " << p.forward_skip_late << ", depth rejected "
+      << p.gpu_forward_depth_rejected << "\n";
   out << "forward capture: draws " << p.forward_captured << ", refused " << p.forward_capture_refused << ", last reason "
       << p.forward_capture_reason << "\n";
   out << "forward replay: draws " << p.forward_replayed << " (frame " << p.forward_replay_frame_seen << ")\n";

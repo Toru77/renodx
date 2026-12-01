@@ -24,6 +24,7 @@ void PtWriteFinalDebug(uint2 pixel, float4 value, uint status, uint4 word) {
   g_pt_debug_status[pixel] = status;
   g_pt_sun_detail[pixel] = word;
 }
+#endif
 // A53 PT Reflection World palette (PT_REFL_WORLD_SOURCE_* in debug_source bits 5..9).
 float3 PtReflWorldSourceColor(uint debug_source) {
   const float3 palette[13] = {float3(1.0, 1.0, 1.0),     // G-buffer: white
@@ -41,12 +42,25 @@ float3 PtReflWorldSourceColor(uint debug_source) {
                               float3(1.0, 0.0, 0.0)};    // neutral fallback: red
   return palette[min((debug_source >> 5) & 31u, PT_REFL_WORLD_SOURCE_FALLBACK)];
 }
-#endif
 
 // A53: the first design A reflection sample of this thread for the PT Reflection World view: 0 not traced, 1 sky, 2 hit.
 static uint g_refl_debug_state = 0u;
 static uint g_refl_debug_source = 0u;
 static float3 g_refl_debug_albedo = 0.0;
+// A74 F4.0: PT Forward Reflection channels "Reflection hit source" / "Reflection hit albedo" show the first reflection
+// sample of this pixel: its PT Reflection World source colour (a character hit in alternating 4-px black bands) or its raw
+// albedo; sky blue on a miss, grey when nothing was traced. Every other channel keeps `traced`.
+bool PtForwardDebugPalette() {
+  return g_restir.debug_channel == PT_REFL_WORLD_CHANNEL_HIT_SOURCE || g_restir.debug_channel == PT_REFL_WORLD_CHANNEL_HIT_ALBEDO;
+}
+float3 PtForwardDebugColor(uint2 pixel, float3 traced) {
+  if (!PtForwardDebugPalette()) return traced;
+  if (g_refl_debug_state == 1u) return float3(0.1, 0.25, 1.0);
+  if (g_refl_debug_state != 2u) return float3(0.08, 0.08, 0.08);
+  if (g_restir.debug_channel == PT_REFL_WORLD_CHANNEL_HIT_ALBEDO) return g_refl_debug_albedo;
+  if ((g_refl_debug_source & 16u) != 0u && (((pixel.x + pixel.y) >> 2) & 1u) != 0u) return 0.0;
+  return PtReflWorldSourceColor(g_refl_debug_source);
+}
 
 // d = 2 NEE samples carry their light data in the INF radiance marker; the reflected direction is resolved from it.
 SplitBrdf PtCalculateDirectLighting(RAB_Surface surface, RTXDI_PTReservoir reservoir, out float3 light_radiance,
@@ -316,12 +330,25 @@ void main(uint3 id : SV_DispatchThreadID) {
   const uint normal_flags = g_pt_normal.Load(int3(id.xy, 0)).w;
   const bool water_pixel = (g_forward_flags & 1u) != 0u && (normal_flags & 2u) != 0u;
   if (glass_lod != 0u) PtCount(91u);
-  // A74 F3: 97 = export present but the SSR-layer mrt0 lacks the glass flag (the export lies behind an opaque surface).
-  if (glass_lod != 0u && (normal_flags & 64u) == 0u) PtCount(97u);
+  // A74 F3/F4.0: 97 = export present but the SSR-layer mrt0 lacks the glass flag; 99 = of those, the export is in front of
+  // or at the SSR depth (visible glass whose flag a later mrt0 write replaced); the rest lie behind an opaque surface.
+  if (glass_lod != 0u && (normal_flags & 64u) == 0u) {
+    PtCount(97u);
+    if (PtForwardInFront(glass_lod, g_pt_depth.Load(int3(id.xy, 0)))) PtCount(99u);
+  }
   // A74 F3: 96 = glass whose SSR-layer depth differs from its export: before F3 those rays started on the surface behind
   // the pane or were skipped as sky, which is the wrong-origin root cause.
   if (!water_pixel && glass_lod != 0u && (normal_flags & 64u) != 0u
       && !PtForwardOwned(glass_lod, g_pt_depth.Load(int3(id.xy, 0)))) PtCount(96u);
+  // A74 F4.0: 101 = flagged glass with a depth-derived normal; 100 = of those, the SSR-layer mrt0 normal is more than ~26
+  // degrees off it.
+  if (!water_pixel && glass_lod != 0u && (normal_flags & 64u) != 0u) {
+    float3 depth_normal;
+    if (PtForwardDepthNormal(id.xy, glass_lod, depth_normal)) {
+      PtCount(101u);
+      if (dot(DecodeFalcomMrtNormalAsGame(g_pt_normal.Load(int3(id.xy, 0)).xy), depth_normal) < 0.9) PtCount(100u);
+    }
+  }
   const RAB_Surface surface = RAB_GetGBufferSurface(id.xy, false);
   if (!RAB_IsSurfaceValid(surface)) {
     g_pt_specular[id.xy] = float4(0, 0, 0, 0);
@@ -339,7 +366,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   float3 rgb = PtInvalidPixelGuard(PtTraceDesignAReflection(surface, id.xy, 1.0, true, true, distance)
                                    / float(max(g_samples, 1u))) * g_refl_intensity;
   if ((g_refl_flags & 1u) != 0u) rgb = min(rgb, 1.0);
-  if (!water_pixel && g_restir.debug_view == PT_DEBUG_VIEW_FORWARD_REFLECTION) rgb = float3(1.0, 0.0, 1.0);  // A74 M3.2: glass coverage
+  if (!water_pixel && g_restir.debug_view == PT_DEBUG_VIEW_FORWARD_REFLECTION) rgb = PtForwardDebugColor(id.xy, float3(1.0, 0.0, 1.0));  // A74 M3.2 coverage / F4.0 hit channels
   g_pt_specular[id.xy] = float4(PtInvalidPixelGuard(rgb), max(distance / float(max(g_samples, 1u)), 1e-3));
 #elif defined(PT_FORWARD_CHARACTER)
   // A74 M3.1: FRR_char: exported character pixels trace the design A reflection with the exported roughness; the output is
@@ -386,7 +413,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   if ((g_refl_flags & 1u) != 0u) rgb = min(rgb, 1.0);
   g_pt_forward_reflection[id.xy] = float4(PtInvalidPixelGuard(rgb), max(distance / float(max(g_samples, 1u)), 1e-3));
   if (forward_debug) {
-    g_pt_debug_value[id.xy] = float4(rgb, 1.0);
+    g_pt_debug_value[id.xy] = float4(PtForwardDebugColor(id.xy, rgb), PtForwardDebugPalette() ? 0.0 : 1.0);
     g_pt_debug_status[id.xy] = 0u;
     g_pt_sun_detail[id.xy] = 0u;
   }

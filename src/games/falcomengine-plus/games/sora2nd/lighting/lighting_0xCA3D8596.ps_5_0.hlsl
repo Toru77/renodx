@@ -262,9 +262,10 @@ float3 RtxdiDebugPixel(uint2 pixel, uint consumer_decision)
     }
     if (view == PT_DEBUG_VIEW_FORWARD_REFLECTION) {
       // A74 M3.2: forward pass status 4 = no character export, 2 = exported without a character surface, 0 = traced.
+      // F4.0: alpha 0 = display colour (hit source/albedo channels), shown at 1.0x.
       if (status_word == 4u) return float3(0.08, 0.08, 0.08);
       if (status_word == 2u) return float3(1.0, 0.0, 1.0);
-      return value.rgb * RtxdiDebugScale();
+      return value.a > 0.5 ? value.rgb * RtxdiDebugScale() : value.rgb;
     }
     if (view == PT_DEBUG_VIEW_REFLECTION_WORLD) {
       // A53: final shading writes display colours; alpha 1 marks the difference channel for the debug brightness, alpha 0
