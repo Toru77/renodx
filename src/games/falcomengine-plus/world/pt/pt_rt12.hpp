@@ -645,6 +645,12 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
       pt::PtLogWarn("[world-rt12] forward reflection target failed; characters keep the cube");
     }
   }
+  // A74 M4.2: the replay owns exported character specular only when it can run: a complete capture of this frame whose RT0
+  // matches the trace size and whose replay resources exist.
+  const bool forward_replay = forward_pass && forward_lod_opaque_bound && r.forward_draw_frame == frame && r.forward_draw_count > 0u
+                              && std::string_view(r.forward_capture_reason) == "none" && r.forward_color_width == w
+                              && r.forward_color_height == h && r.forward_context_state && r.forward_delta_ps
+                              && r.forward_replay_targets[0] && r.forward_replay_targets[1];
   const bool game_sun_shadows = pt::g_restir_game_sun_shadows > 0.5f;
   Rt12Shared& sun_vis = r.sun_visibility[k];
   if (game_sun_shadows && (!sun_vis.texture11 || sun_vis.width != w || sun_vis.height != h)) {
@@ -1456,7 +1462,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
       sparse_requested ? sparse_policy.levels : 0u, sparse_policy.dense_reason == pt::PtSparseDenseReason::None ? 1u : 0u,
       regir_on ? 1u : 0u, pt::g_pt_learned_albedo > 0.5f ? 1u : 0u, atlas_calib ? 1u : 0u,
       bindless_active ? 1u : 0u,  // [51] albedo mode, [52] bindless LOD bias, [53] forward flags, [54..55] padding
-      std::bit_cast<uint32_t>(rtxdi::FiniteClamped(pt::g_pt_bindless_lod_bias, 0.f, -2.f, 2.f)), 0u, 0u, 0u};
+      std::bit_cast<uint32_t>(rtxdi::FiniteClamped(pt::g_pt_bindless_lod_bias, 0.f, -2.f, 2.f)), forward_replay ? 4u : 0u, 0u, 0u};
   const bool rr = rr::RrRequested() && rr::RrOwnsDenoise();
   const uint32_t resampling_mode = (std::clamp)(static_cast<uint32_t>(pt::g_restir_resampling), 0u, 3u);
   r.restir->SetFrameIndex(frame);
@@ -1892,6 +1898,8 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     r.forward_reflection_frame = frame;
     r.forward_reflection_slot = k;
   }
+  // A74 M4.2: this frame's main pass dropped indirect character specular, so the replay must run before the lighting draw.
+  if (forward_replay) r.forward_replay_frame = frame;
   const uint32_t sparse_effective_levels = sparse_policy.dense_reason == pt::PtSparseDenseReason::None ? sparse_policy.levels : 256u;
   if (r.sparse_effective != sparse_effective || r.sparse_effective_levels != sparse_effective_levels ||
       r.sparse_reflections_effective != sparse_reflections_effective) {

@@ -476,6 +476,7 @@ struct Rt12PtState {
   Microsoft::WRL::ComPtr<ID3D11VertexShader> forward_delta_vs;
   Microsoft::WRL::ComPtr<ID3D11PixelShader> forward_delta_ps;
   Microsoft::WRL::ComPtr<ID3DDeviceContextState> forward_context_state;
+  uint32_t forward_replay_frame = UINT32_MAX;  // A74 M4.2: frame whose main pass suppressed character specular; the replay must run
   // SHARC (M2): update and resolve PSOs (the trace PSO's root signature), the three cache buffers (DEFAULT, rest state COMMON)
   // and the clear-trigger state (OpenRemix sharc.cpp:368-475).
   Microsoft::WRL::ComPtr<ID3D12PipelineState> sharc_update_pso, sharc_resolve_pso;

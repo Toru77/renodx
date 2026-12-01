@@ -34,7 +34,7 @@ The addon observes game draws and lighting inputs, classifies geometry from shad
 
 #### Forward reflection census
 
-The Forward Reflections tab holds Forward Reflections, which patches allowlisted texEnvMap_g/SmplCube_s pixel shaders at creation (`world/contract/dxbc_patch.hpp`): after each t17 sample they export depth and mip to u7 and take t49 where it is valid and t50 matches their depth. Glass (blended draws) exports at the SSR layer, the water pass (`world/pt/pt_rt12.hpp` `RunPtWaterTrace`) traces those pixels with the exported roughness, and the post-SSR glass draw binds that output (`world/pt/pt_forward.hpp`); characters (opaque draws) export before lighting, and a forward pass after final shading traces their exported pixels with the exported roughness into FRR_char. Patch status is in `world_pool.json` `forward_env`.
+The Forward Reflections tab patches allowlisted texEnvMap_g/SmplCube_s pixel shaders at creation (`world/contract/dxbc_patch.hpp`) so that after each t17 sample they export depth and mip to u7 and take t49 where it is valid and t50 matches their depth. Glass exports at the SSR layer, is traced in the water pass and binds that output when drawn over the scene; characters export before lighting, a forward pass traces FRR_char, and their draws are replayed with the cube and with FRR_char so that the difference is added to RT0 before lighting (`world/pt/pt_forward.hpp`, `world/pt/pt_rt12.hpp`). Patch status is in `world_pool.json` `forward_env` and the forward counters are on the Path Tracing panel.
 
 **Code:** [`world/contract/shader_registry.hpp`](world/contract/shader_registry.hpp), [`world/contract/shader_contract.hpp`](world/contract/shader_contract.hpp), [`world/world_settings.hpp`](world/world_settings.hpp).
 

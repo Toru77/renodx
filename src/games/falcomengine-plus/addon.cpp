@@ -12221,6 +12221,7 @@ static void RunPtInline(reshade::api::command_list* cmd_list, DeviceData* dd) {
                                                             &reflection_view, &sun_visibility_view, pt_debug_views,
                                                             static_cast<uint32_t>(di_snapshot.status));
   if (view.handle == 0u) return;
+  falcom_world::rt12::RunPtForwardReplay(cmd_list);  // A74 M4.2: character forward reflections before the lighting draw
   cmd_list->push_descriptors(reshade::api::shader_stage::pixel, reshade::api::pipeline_layout{0}, 0,
                              reshade::api::descriptor_table_update{{}, kLightingPtRegister, 0u, 1u,
                                                                    reshade::api::descriptor_type::texture_shader_resource_view, &view});

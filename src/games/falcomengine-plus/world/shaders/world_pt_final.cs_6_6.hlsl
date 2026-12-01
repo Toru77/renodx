@@ -607,7 +607,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     // lamps whatever the Reflections setting, which only gates the specular (A22.2).
     const float3 clamped = (is_direct || g_refl_sample_clamp <= 0.0)
         ? raw_specular : min(raw_specular, g_refl_sample_clamp);
-    const float3 char_spec = g_refl_enabled != 0u ? clamped : 0.0;
+    // A74 M4.2: the forward replay supplies this pixel's environment reflection; drop the reservoir's indirect specular.
+    const bool forward_owned = (g_forward_flags & 4u) != 0u && g_pt_forward_lod.Load(int3(id.xy, 0)) != 0u;
+    if (forward_owned && !is_direct) PtCount(95u);
+    const float3 char_spec = (g_refl_enabled != 0u && !(forward_owned && !is_direct)) ? clamped : 0.0;
     g_pt_specular[id.xy] = pt_direct
         ? float4(char_spec + surface.material.diffuseAlbedo * game_lamp * lamp_toon, 1.0)
         : float4(0, 0, 0, 0);

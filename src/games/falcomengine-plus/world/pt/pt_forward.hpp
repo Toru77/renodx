@@ -484,4 +484,138 @@ struct ForwardEnvDrawCallback {
     return Record(context);
   }
 };
+
+// A74 M4.2: called from the lighting hook after RunPtTrace. Replays this frame's captured opaque forward-env draws twice in a
+// private context state and adds (PT - cube) into their RT0 where FRR_char is valid; the game's D3D11 state is swapped back.
+inline void RunPtForwardReplay(reshade::api::command_list* cmd_list) {
+  using Microsoft::WRL::ComPtr;
+  // 1. Gates: one replay per published trace, on the immediate context that captured the draws.
+  if (!g_rt12 || g_rt12->device != cmd_list->get_device()) return;
+  Rt12State& s = *g_rt12;
+  if (reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()) != s.ctx11.Get()) {  // NOLINT(performance-no-int-to-ptr)
+    return;
+  }
+  Rt12PtState& r = s.path_trace;
+  const uint32_t frame = g_state.frame.load();
+  if (r.forward_replay_frame != frame || r.forward_reflection_frame != frame) return;
+  // 2. What the PT pass binds instead of the cube: this frame's FRR_char and the opaque export of the same size.
+  auto* const frr = reinterpret_cast<ID3D11ShaderResourceView*>(
+      r.forward_reflection[r.forward_reflection_slot].srv11.handle);  // NOLINT(performance-no-int-to-ptr)
+  auto* const lod = reinterpret_cast<ID3D11ShaderResourceView*>(
+      r.forward_lod_opaque.srv11.handle);  // NOLINT(performance-no-int-to-ptr)
+  if (frr == nullptr || lod == nullptr) return;
+  ComPtr<ID3D11DeviceContext1> context;
+  if (FAILED(s.ctx11.As(&context))) return;
+  const uint32_t replay_count = r.forward_draw_count;
+  // 3. Swap in the private state; swapping back below restores the game's full D3D11 state byte for byte.
+  ComPtr<ID3DDeviceContextState> previous;
+  context->SwapDeviceContextState(r.forward_context_state.Get(), previous.GetAddressOf());
+  // 4. The delta is PT - cube over the whole target, so both replays start from zero.
+  const FLOAT zeros[4] = {};
+  context->ClearRenderTargetView(r.forward_replay_targets[0].Get(), zeros);
+  context->ClearRenderTargetView(r.forward_replay_targets[1].Get(), zeros);
+  // 5. Both passes replay every captured draw with depth EQUAL and no depth write: pass 0 the cube (t49/t50 unbound),
+  // pass 1 FRR_char at t49 and the opaque export at t50.
+  ID3D11RenderTargetView* const replay_targets[2] = {r.forward_replay_targets[0].Get(), r.forward_replay_targets[1].Get()};
+  ID3D11ShaderResourceView* const frr_views[2] = {frr, lod};
+  ID3D11ShaderResourceView* const cube_views[2] = {};
+  for (uint32_t pass = 0u; pass < 2u; ++pass) {
+    context->OMSetRenderTargets(1u, &replay_targets[pass], r.forward_depth_target.Get());
+    context->OMSetDepthStencilState(r.forward_equal_depth.Get(), 0u);
+    context->OMSetBlendState(r.forward_opaque_blend.Get(), nullptr, 0xFFFFFFFFu);
+    for (uint32_t i = 0u; i < replay_count; ++i) {
+      const Rt12ForwardDraw& draw = r.forward_draws[i];
+      ID3D11Buffer* vertex_buffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
+      ID3D11ShaderResourceView* shader_resources[2][kRt12ForwardSrvSlots] = {};
+      ID3D11SamplerState* samplers[2][D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
+      for (uint32_t slot = 0u; slot < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++slot) {
+        vertex_buffers[slot] = draw.vertex_buffers[slot].Get();
+      }
+      for (uint32_t stage = 0u; stage < 2u; ++stage) {
+        for (uint32_t slot = 0u; slot < kRt12ForwardSrvSlots; ++slot) {
+          shader_resources[stage][slot] = draw.shader_resources[stage][slot].Get();
+        }
+        for (uint32_t slot = 0u; slot < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; ++slot) {
+          samplers[stage][slot] = draw.samplers[stage][slot].Get();
+        }
+      }
+      context->IASetInputLayout(draw.input_layout.Get());
+      context->IASetPrimitiveTopology(draw.topology);
+      context->IASetVertexBuffers(0u, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, vertex_buffers,
+                                  draw.vertex_strides.data(), draw.vertex_offsets.data());
+      context->IASetIndexBuffer(draw.index_buffer.Get(), draw.index_format, draw.index_offset);
+      context->VSSetShader(draw.vertex_shader.Get(), nullptr, 0u);
+      context->PSSetShader(draw.pixel_shader.Get(), nullptr, 0u);
+      context->RSSetState(draw.rasterizer.Get());
+      context->RSSetViewports(draw.viewport_count, draw.viewports.data());
+      context->RSSetScissorRects(draw.scissor_count, draw.scissors.data());
+      // The captured first/count restore a partial range; a whole-buffer binding takes the plain call.
+      for (uint32_t stage = 0u; stage < 2u; ++stage) {
+        for (uint32_t slot = 0u; slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; ++slot) {
+          ID3D11Buffer* const buffer = draw.constant_buffers[stage][slot].Get();
+          UINT first = draw.constant_first[stage][slot];
+          UINT count = draw.constant_count[stage][slot];
+          if (stage == 0u) {
+            if (first == 0u) {
+              context->VSSetConstantBuffers(slot, 1u, &buffer);
+            } else {
+              context->VSSetConstantBuffers1(slot, 1u, &buffer, &first, &count);
+            }
+          } else {
+            if (first == 0u) {
+              context->PSSetConstantBuffers(slot, 1u, &buffer);
+            } else {
+              context->PSSetConstantBuffers1(slot, 1u, &buffer, &first, &count);
+            }
+          }
+        }
+      }
+      context->VSSetShaderResources(0u, kRt12ForwardSrvSlots, shader_resources[0]);
+      context->PSSetShaderResources(0u, kRt12ForwardSrvSlots, shader_resources[1]);
+      context->VSSetSamplers(0u, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers[0]);
+      context->PSSetSamplers(0u, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers[1]);
+      ID3D11ShaderResourceView* const* const views = (pass == 0u ? cube_views : frr_views);
+      context->PSSetShaderResources(contract::kForwardEnvFrrSlot, 2u, views);
+      if (draw.indexed) {
+        context->DrawIndexedInstanced(draw.count, draw.instance_count, draw.first, draw.vertex_offset, draw.first_instance);
+      } else {
+        context->DrawInstanced(draw.count, draw.instance_count, draw.first, draw.first_instance);
+      }
+    }
+  }
+  // 6. Delta: add (PT replay - cube replay) into RT0 where FRR_char is valid. The add blend writes RGB only and the shader
+  // discards elsewhere, so untouched pixels and alpha keep their exact bits.
+  ID3D11RenderTargetView* const color_target = r.forward_color_target.Get();
+  context->OMSetRenderTargets(1u, &color_target, nullptr);
+  context->OMSetBlendState(r.forward_add_blend.Get(), nullptr, 0xFFFFFFFFu);
+  context->OMSetDepthStencilState(nullptr, 0u);
+  context->RSSetState(r.forward_fullscreen_raster.Get());
+  const D3D11_VIEWPORT viewport = {0.f, 0.f, static_cast<float>(r.forward_color_width),
+                                   static_cast<float>(r.forward_color_height), 0.f, 1.f};
+  context->RSSetViewports(1u, &viewport);
+  context->IASetInputLayout(nullptr);
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context->VSSetShader(r.forward_delta_vs.Get(), nullptr, 0u);
+  context->PSSetShader(r.forward_delta_ps.Get(), nullptr, 0u);
+  ID3D11ShaderResourceView* const delta_views[3] = {r.forward_replay_views[0].Get(), r.forward_replay_views[1].Get(), frr};
+  context->PSSetShaderResources(0u, 3u, delta_views);
+  context->Draw(3u, 0u);
+  // 7. Swap back: ClearState drops every binding of the private state, then the game's state returns as it was.
+  context->ClearState();
+  context->SwapDeviceContextState(previous.Get(), nullptr);
+  // 8. Release this frame's captures: the replay keeps no game reference past this call.
+  for (uint32_t i = 0u; i < replay_count; ++i) {
+    r.forward_draws[i] = {};
+  }
+  r.forward_draw_count = 0u;
+  r.forward_color_target.Reset();
+  r.forward_depth_target.Reset();
+  r.forward_replay_frame = UINT32_MAX;
+  // 9. Panel counts only, after every D3D call (lock rule).
+  {
+    std::lock_guard lock(pt::g_pt_panel_mutex);
+    pt::g_pt_panel.forward_replayed = replay_count;
+    pt::g_pt_panel.forward_replay_frame_seen = frame;
+  }
+}
 }  // namespace falcom_world::rt12

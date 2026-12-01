@@ -2389,7 +2389,7 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .default_value = 1.f,
       .label = "Forward Characters",
       .section = "Forward Reflections",
-      .tooltip = "Opaque forward t17 materials (characters) take the path-traced reflection with the material's own roughness. Takes effect immediately.",
+      .tooltip = "Opaque forward t17 materials (characters) take the path-traced reflection: their draws are replayed with the cube and with the traced reflection, and the difference is added before lighting; the traced specular those pixels already had is dropped. Takes effect immediately.",
       .labels = {"Off", "On"},
       .is_enabled = []() { return pt::g_pt_reflection_enabled > 0.5f && pt::g_pt_forward_reflections > 0.5f; },
       .is_visible = [visible]() { return visible() && pt::g_pt_reflection_enabled > 0.5f; },
