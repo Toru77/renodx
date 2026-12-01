@@ -87,6 +87,10 @@ inline float g_pt_forward_glass = 1.f;  // A74 M2.3: glass (blended forward-env 
 inline bool PtForwardGlassOn() {
   return g_pt_reflection_enabled > 0.5f && g_pt_forward_reflections > 0.5f && g_pt_forward_glass > 0.5f;
 }
+inline float g_pt_forward_characters = 1.f;  // A74 M3.1: opaque (character) forward-env draws export for the forward pass
+inline bool PtForwardCharactersOn() {
+  return g_pt_reflection_enabled > 0.5f && g_pt_forward_reflections > 0.5f && g_pt_forward_characters > 0.5f;
+}
 inline float g_pt_reflection_sample_clamp = 1.f;
 inline float g_pt_reflection_clamp_enabled = 1.f;
 inline float g_pt_gi_clamp_enabled = 1.f, g_pt_gi_clamp = 1.f, g_pt_gi_clamp_mode = 0.f;
@@ -188,7 +192,9 @@ struct PtPanel {
   const char* water_reason = "off";
   uint32_t forward_frame = UINT32_MAX;  // A74: frame of the forward_* CPU counts below
   uint32_t forward_glass_exports = 0u, forward_glass_binds = 0u, forward_skip_targets = 0u, forward_skip_size = 0u, forward_skip_uav = 0u;
+  uint32_t forward_char_exports = 0u;  // A74 M3.1: opaque (character) exports this frame
   uint32_t gpu_glass_exported = 0u, gpu_glass_traced = 0u;  // water counters 91, 92
+  uint32_t gpu_forward_exported = 0u, gpu_forward_traced = 0u, gpu_forward_suppressed = 0u;  // main counters 93-95
   uint32_t gpu_exact = 0u, gpu_hits = 0u, gpu_misses = 0u, gpu_atlas_hits = 0u, gpu_lock_drops = 0u, gpu_writes = 0u;
   uint32_t gpu_dynamic_lookups = 0u, gpu_unsliced_lookups = 0u, gpu_atlas_cache_hits = 0u;
   uint32_t gpu_unsliced_shadow_only = 0u, gpu_unsliced_alpha = 0u, gpu_unsliced_no_uv = 0u;
@@ -311,6 +317,8 @@ inline void DrawPtPanel() {
   ImGui::Text("Water roughness: %.2f", g_pt_reflection_water_roughness);
   ImGui::Text("Forward glass: exports %u, binds %u, skips rtv/size/uav %u/%u/%u, GPU exported %u, traced %u", p.forward_glass_exports,
               p.forward_glass_binds, p.forward_skip_targets, p.forward_skip_size, p.forward_skip_uav, p.gpu_glass_exported, p.gpu_glass_traced);
+  ImGui::Text("Forward characters: exports %u, GPU exported %u, traced %u, specular suppressed %u", p.forward_char_exports,
+              p.gpu_forward_exported, p.gpu_forward_traced, p.gpu_forward_suppressed);
   if (p.gpu_available) {
     const uint32_t now = static_cast<uint32_t>(falcom_world::g_state.frame.load());
     const uint32_t gpu = static_cast<uint32_t>(p.gpu_frame);

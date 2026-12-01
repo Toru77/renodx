@@ -2383,6 +2383,18 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .is_visible = [visible]() { return visible() && pt::g_pt_reflection_enabled > 0.5f; },
   });
   settings->push_back(new Setting{
+      .key = "PtForwardCharacters",
+      .binding = &pt::g_pt_forward_characters,
+      .value_type = SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Forward Characters",
+      .section = "Forward Reflections",
+      .tooltip = "Opaque forward t17 materials (characters) take the path-traced reflection with the material's own roughness. Takes effect immediately.",
+      .labels = {"Off", "On"},
+      .is_enabled = []() { return pt::g_pt_reflection_enabled > 0.5f && pt::g_pt_forward_reflections > 0.5f; },
+      .is_visible = [visible]() { return visible() && pt::g_pt_reflection_enabled > 0.5f; },
+  });
+  settings->push_back(new Setting{
       .key = "PtReflectionIntensity",
       .binding = &pt::g_pt_reflection_intensity,
       .value_type = SettingValueType::FLOAT,

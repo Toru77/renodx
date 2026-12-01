@@ -132,7 +132,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     if (FAILED(hr)) return fail("pt root serialize", hr);
     hr = s.device12->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&r.root));
     if (FAILED(hr)) return fail("pt root", hr);
-#if defined(__world_pt_initial_EMBED_FILE) && defined(__world_pt_final_EMBED_FILE) && defined(__world_pt_temporal_EMBED_FILE) && defined(__world_pt_spatial_EMBED_FILE) && defined(__world_pt_duplication_EMBED_FILE) && defined(__world_pt_smoothed_duplication_EMBED_FILE) && defined(__world_pt_neighbor_selection_EMBED_FILE) && defined(__world_pt_water_final_EMBED_FILE) && defined(__world_pt_sharc_update_EMBED_FILE) && defined(__world_pt_sharc_resolve_EMBED_FILE) && defined(__world_pt_material_write_EMBED_FILE)
+#if defined(__world_pt_initial_EMBED_FILE) && defined(__world_pt_final_EMBED_FILE) && defined(__world_pt_temporal_EMBED_FILE) && defined(__world_pt_spatial_EMBED_FILE) && defined(__world_pt_duplication_EMBED_FILE) && defined(__world_pt_smoothed_duplication_EMBED_FILE) && defined(__world_pt_neighbor_selection_EMBED_FILE) && defined(__world_pt_water_final_EMBED_FILE) && defined(__world_pt_forward_final_EMBED_FILE) && defined(__world_pt_sharc_update_EMBED_FILE) && defined(__world_pt_sharc_resolve_EMBED_FILE) && defined(__world_pt_material_write_EMBED_FILE)
     D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc = {};
     pso_desc.pRootSignature = r.root.Get();
     pso_desc.CS = {__world_pt_initial.data(), __world_pt_initial.size()};
@@ -159,6 +159,9 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     pso_desc.CS = {__world_pt_water_final.data(), __world_pt_water_final.size()};
     hr = s.device12->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&r.water_final_pso));
     if (FAILED(hr)) return fail("pt water final pso", hr);
+    pso_desc.CS = {__world_pt_forward_final.data(), __world_pt_forward_final.size()};
+    hr = s.device12->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&r.forward_final_pso));
+    if (FAILED(hr)) return fail("pt forward final pso", hr);
     pso_desc.CS = {__world_pt_sharc_update.data(), __world_pt_sharc_update.size()};
     hr = s.device12->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&r.sharc_update_pso));
     if (FAILED(hr)) return fail("pt sharc update pso", hr);
@@ -469,6 +472,9 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
           pt::g_pt_panel.gpu_refl_normal_cache = values[77];
           pt::g_pt_panel.gpu_refl_normal_geo = values[78];
           pt::g_pt_panel.gpu_refl_normal_vertex = values[90];
+          pt::g_pt_panel.gpu_forward_exported = values[93];
+          pt::g_pt_panel.gpu_forward_traced = values[94];
+          pt::g_pt_panel.gpu_forward_suppressed = values[95];
           pt::g_pt_panel.gpu_layered_cache_misses = values[79];
           pt::g_pt_panel.gpu_bindless_hits = values[80];
           pt::g_pt_panel.gpu_legacy_hits = values[81];
@@ -611,18 +617,33 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
       return fallback(pt::PtReason::TargetFailed);
     }
   }
-  // A74 M2.3: glass LOD export target at the trace size; a recreated texture holds no export until the next clear.
-  if (pt::PtForwardGlassOn() && (!r.forward_lod_transparent.texture11 || r.forward_lod_transparent.width != w
-                                 || r.forward_lod_transparent.height != h)) {
-    RetireShared(s, r.forward_lod_transparent, s.last_signal);
-    r.forward_lod_transparent_frame = UINT32_MAX;
-    if (FAILED(CreateRt12Shared(s, device, DXGI_FORMAT_R32_UINT, w, h, 1u, true, &r.forward_lod_transparent))) {
-      RetireShared(s, r.forward_lod_transparent, s.last_signal);
-      pt::PtLogWarn("[world-rt12] forward glass LOD target failed; glass keeps the cube");
+  // A74 M3.1: forward-env LOD export targets at the trace size; a recreated texture holds no export until the next clear.
+  const auto ensure_forward_lod = [&](Rt12Shared* target, uint32_t* target_frame, bool wanted, const char* name) {
+    if (wanted && (!target->texture11 || target->width != w || target->height != h)) {
+      RetireShared(s, *target, s.last_signal);
+      *target_frame = UINT32_MAX;
+      if (FAILED(CreateRt12Shared(s, device, DXGI_FORMAT_R32_UINT, w, h, 1u, true, target))) {
+        RetireShared(s, *target, s.last_signal);
+        pt::PtLogWarn("[world-rt12] forward " + std::string(name) + " LOD target failed; it keeps the cube");
+      }
+    } else if (!wanted && target->texture11) {
+      RetireShared(s, *target, s.last_signal);
+      *target_frame = UINT32_MAX;
     }
-  } else if (!pt::PtForwardGlassOn() && r.forward_lod_transparent.texture11) {
-    RetireShared(s, r.forward_lod_transparent, s.last_signal);
-    r.forward_lod_transparent_frame = UINT32_MAX;
+  };
+  ensure_forward_lod(&r.forward_lod_transparent, &r.forward_lod_transparent_frame, pt::PtForwardGlassOn(), "glass");
+  ensure_forward_lod(&r.forward_lod_opaque, &r.forward_lod_opaque_frame, pt::PtForwardCharactersOn(), "character");
+  const bool forward_lod_opaque_bound = pt::PtForwardCharactersOn() && r.forward_lod_opaque_frame == frame
+                                        && r.forward_lod_opaque.texture12 != nullptr;
+  bool forward_pass = refl_on && forward_lod_opaque_bound;
+  Rt12Shared& forward_reflection = r.forward_reflection[k];
+  if (forward_pass && (!forward_reflection.texture11 || forward_reflection.width != w || forward_reflection.height != h)) {
+    RetireShared(s, forward_reflection, s.last_signal);
+    if (FAILED(CreateRt12Shared(s, device, DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, 1u, true, &forward_reflection))) {
+      RetireShared(s, forward_reflection, s.last_signal);
+      forward_pass = false;
+      pt::PtLogWarn("[world-rt12] forward reflection target failed; characters keep the cube");
+    }
   }
   const bool game_sun_shadows = pt::g_restir_game_sun_shadows > 0.5f;
   Rt12Shared& sun_vis = r.sun_visibility[k];
@@ -1205,8 +1226,8 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   set_material_uav(57u, mat_on ? r.learned_albedo.Get() : nullptr, 8u, mat_on ? r.material_capacity : 1u);
   set_material_uav(59u, atlas_calib, kPtAtlasCalibStride, atlas_calib ? kAlbedoMaterials : 1u);
   set_material_uav(24u, r.counters[k].Get(), 4u, kRt12PtCounters);
-  set_srv(60u, nullptr, Rt12TextureSrv(DXGI_FORMAT_R32_UINT));
-  set_texture_uav(61u, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+  set_srv(60u, forward_lod_opaque_bound ? r.forward_lod_opaque.texture12.Get() : nullptr, Rt12TextureSrv(DXGI_FORMAT_R32_UINT));
+  set_texture_uav(61u, forward_pass ? forward_reflection.texture12.Get() : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
   if (layout_mismatch != 0u) return fail("pt descriptor layout", static_cast<HRESULT>(0x80000000u | (layout_mismatch - 1u)));
   ID3D12Resource* const material_buffers[] = {mat_on ? r.material_keys.Get() : nullptr, mat_on ? r.material_values.Get() : nullptr,
                                               mat_on ? r.learned_albedo.Get() : nullptr, atlas_calib};
@@ -1216,7 +1237,8 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   table.ptr += static_cast<UINT64>(base) * s.descriptor_size;
   ID3D12Resource* const reads[] = {vertices, indices, mesh_table, scene.instance_table.Get(), uv_arena, s.atlas.texture12.Get(),
                                    s.materials.Get(), dynamic_vertices, dynamic_attributes, input.depth.texture12.Get(),
-                                   input.normal.texture12.Get(), input.scene.texture12.Get(), lights, light_table, albedo_texture};
+                                   input.normal.texture12.Get(), input.scene.texture12.Get(), lights, light_table, albedo_texture,
+                                   forward_lod_opaque_bound ? r.forward_lod_opaque.texture12.Get() : nullptr};
   std::vector<D3D12_RESOURCE_BARRIER>& barriers = pt_slot.barrier_scratch;
   barriers.clear();
   for (ID3D12Resource* resource : reads) {
@@ -1240,6 +1262,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   }
   Transition(barriers, out.texture12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   if (refl_target) Transition(barriers, refl.texture12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  if (forward_pass) Transition(barriers, forward_reflection.texture12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   for (ID3D12Resource* resource : sharc_buffers) {
     if (resource) {
       Transition(barriers, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1716,9 +1739,18 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
                              16ull * kRt12PtPerfBlocks + 64ull * k + 16ull * interval);
     }
   }
+  if (forward_pass) {
+    // A74 M3.1: the forward pass reads the caches and learned albedo the final pass wrote.
+    barriers.clear();
+    UavBarrier(barriers, nullptr);
+    list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    list->SetPipelineState(r.forward_final_pso.Get());
+    list->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+  }
   barriers.clear();
   Transition(barriers, out.texture12.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
   if (refl_target) Transition(barriers, refl.texture12.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+  if (forward_pass) Transition(barriers, forward_reflection.texture12.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
   for (ID3D12Resource* resource : sharc_buffers) {
     if (resource) {
       Transition(barriers, resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
@@ -1856,6 +1888,10 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   }
   if (!waited) return submit_fail(Rt12Reason::SubmitFailed, "pt d3d11 wait on fence B");
   RecordRt12WaitB(s, b, GpuEvidenceSource::Pt);
+  if (forward_pass) {
+    r.forward_reflection_frame = frame;
+    r.forward_reflection_slot = k;
+  }
   const uint32_t sparse_effective_levels = sparse_policy.dense_reason == pt::PtSparseDenseReason::None ? sparse_policy.levels : 256u;
   if (r.sparse_effective != sparse_effective || r.sparse_effective_levels != sparse_effective_levels ||
       r.sparse_reflections_effective != sparse_reflections_effective) {

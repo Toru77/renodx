@@ -357,7 +357,7 @@ struct Rt12PtState {
   Microsoft::WRL::ComPtr<ID3D12PipelineState> initial_pso, final_pso;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> temporal_pso, spatial_pso;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> duplication_pso, smoothed_duplication_pso, neighbor_selection_pso;
-  Microsoft::WRL::ComPtr<ID3D12PipelineState> water_final_pso;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> water_final_pso, forward_final_pso;
   Microsoft::WRL::ComPtr<ID3D12Resource> reservoirs;
   Microsoft::WRL::ComPtr<ID3D12Resource> sample_id, duplication_map, smoothed_duplication[2];
   Microsoft::WRL::ComPtr<ID3D12Resource> neighbor_selection_gbuffer, neighbor_selection;
@@ -421,6 +421,10 @@ struct Rt12PtState {
   uint32_t forward_lod_transparent_frame = UINT32_MAX;
   uint32_t forward_glass_frame = UINT32_MAX;  // frame whose water dispatch traced glass; its output is water_reflection[forward_glass_slot]
   uint32_t forward_glass_slot = 0u;
+  Rt12Shared forward_lod_opaque;  // A74 M3.1: opaque (character) forward-env export, cleared by the frame's first opaque export
+  uint32_t forward_lod_opaque_frame = UINT32_MAX;
+  Rt12Shared forward_reflection[kRt12Slots];  // A74 M3.1: FRR_char, RGBA16F, written by the forward pass (u21), a > 0 valid
+  uint32_t forward_reflection_frame = UINT32_MAX, forward_reflection_slot = 0u;
   // SHARC (M2): update and resolve PSOs (the trace PSO's root signature), the three cache buffers (DEFAULT, rest state COMMON)
   // and the clear-trigger state (OpenRemix sharc.cpp:368-475).
   Microsoft::WRL::ComPtr<ID3D12PipelineState> sharc_update_pso, sharc_resolve_pso;

@@ -44,12 +44,13 @@ struct ForwardEnvDrawCallback {
       blend->GetDesc(&blend_desc);
     }
     // A74 M2.3: a null blend state is opaque. Glass is the blended draws; opaque exports serve the character replay (M3.1).
-    if (!blend || !blend_desc.RenderTarget[0].BlendEnable) return {};
-    if (!pt::PtForwardGlassOn()) return {};
+    const bool blended = blend && blend_desc.RenderTarget[0].BlendEnable;
+    if (blended && !pt::PtForwardGlassOn()) return {};
+    if (!blended && !pt::PtForwardCharactersOn()) return {};
 
     const uint32_t frame = g_state.frame.load();
     Rt12Shared& glass = r.water_reflection[r.forward_glass_slot];
-    const bool consume = r.forward_glass_frame == frame && glass.srv11.handle != 0u
+    const bool consume = blended && r.forward_glass_frame == frame && glass.srv11.handle != 0u
                          && r.forward_lod_transparent.srv11.handle != 0u;
     // The export rule: the draw must write one target of the export size and no UAV; the target is cleared once per frame
     // and bound at u7 for the draw. Returns nullptr when the export is bound, else the skip reason for the panel.
@@ -95,14 +96,18 @@ struct ForwardEnvDrawCallback {
       return nullptr;
     };
     const char* skipped = nullptr;
-    if (consume) {
-      const reshade::api::resource_view views[2] = {glass.srv11, r.forward_lod_transparent.srv11};
-      context.cmd_list->push_descriptors(
-          reshade::api::shader_stage::pixel, reshade::api::pipeline_layout{0}, 0u,
-          reshade::api::descriptor_table_update{
-              {}, contract::kForwardEnvFrrSlot, 0u, 2u, reshade::api::descriptor_type::texture_shader_resource_view, views});
+    if (blended) {
+      if (consume) {
+        const reshade::api::resource_view views[2] = {glass.srv11, r.forward_lod_transparent.srv11};
+        context.cmd_list->push_descriptors(
+            reshade::api::shader_stage::pixel, reshade::api::pipeline_layout{0}, 0u,
+            reshade::api::descriptor_table_update{
+                {}, contract::kForwardEnvFrrSlot, 0u, 2u, reshade::api::descriptor_type::texture_shader_resource_view, views});
+      } else {
+        skipped = export_to(&r.forward_lod_transparent, &r.forward_lod_transparent_frame);
+      }
     } else {
-      skipped = export_to(&r.forward_lod_transparent, &r.forward_lod_transparent_frame);
+      skipped = export_to(&r.forward_lod_opaque, &r.forward_lod_opaque_frame);
     }
     // Counts are per frame, so the panel reports this frame's forward draws: the first one zeroes them.
     {
@@ -111,14 +116,19 @@ struct ForwardEnvDrawCallback {
         pt::g_pt_panel.forward_frame = frame;
         pt::g_pt_panel.forward_glass_exports = 0u;
         pt::g_pt_panel.forward_glass_binds = 0u;
+        pt::g_pt_panel.forward_char_exports = 0u;
         pt::g_pt_panel.forward_skip_targets = 0u;
         pt::g_pt_panel.forward_skip_size = 0u;
         pt::g_pt_panel.forward_skip_uav = 0u;
       }
-      if (consume) {
+      if (blended && consume) {
         ++pt::g_pt_panel.forward_glass_binds;
       } else if (skipped == nullptr) {
-        ++pt::g_pt_panel.forward_glass_exports;
+        if (blended) {
+          ++pt::g_pt_panel.forward_glass_exports;
+        } else {
+          ++pt::g_pt_panel.forward_char_exports;
+        }
       } else if (std::string_view(skipped) == "size") {
         ++pt::g_pt_panel.forward_skip_size;
       } else if (std::string_view(skipped) == "uav") {
@@ -128,7 +138,7 @@ struct ForwardEnvDrawCallback {
       }
     }
     // The draw is replayed with this push, so the unbind follows it.
-    if (consume) {
+    if (blended && consume) {
       return {.post_callback = [](renodx::utils::command_action::CommandContext<Arguments>& post_context, const void*) {
         const reshade::api::resource_view empty[2] = {};
         post_context.cmd_list->push_descriptors(
