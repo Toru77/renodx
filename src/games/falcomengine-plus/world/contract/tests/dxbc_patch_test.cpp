@@ -1,4 +1,4 @@
-// A74 offline DXBC gate, M1.4: Levels None to OneSite, token decode/re-emit identity, the t17 site census and the WARP render harness. Fixtures are compiled from HLSL
+// A74 offline DXBC gate, M1.5: Levels None to AllSites, token decode/re-emit identity, the t17 site census and the WARP render harness. Fixtures are compiled from HLSL
 // with D3DCompile; the real DevKit dumps in FALCOM_BYTECODE_DIR are authority.
 // Every case runs in its own child process so a crash is a reported FAIL.
 #include <windows.h>
@@ -141,6 +141,11 @@ constexpr size_t kFixtureCount = std::size(kFixtures);
 constexpr size_t kNoTempFixture = 6u;
 static_assert(kNoTempFixture < kFixtureCount);
 
+// fxc reuses r0 for the LOD (r0.x) and the .xyz destination, so Patch refuses fixture 2 as LodClobbered.
+constexpr size_t kLodClobberFixture = 2u;
+constexpr const char* kLodClobberFixtureError =
+    "site at instruction 15: LodClobbered (LOD r0 component 0 is in the destination mask)";
+
 struct DumpCase {
   const char* file;
   uint32_t hash;
@@ -195,10 +200,12 @@ constexpr size_t kSweepCase = kFixtureCount + kDumpCount;
 constexpr size_t kCaseCount = kFixtureCount + kDumpCount + 1u;
 constexpr size_t kTailDumpCase = kFixtureCount + 4u;
 static_assert(kDumps[kTailDumpCase - kFixtureCount].hash == 0x2162672Fu);
+constexpr size_t kLodClobberDumpCase = kFixtureCount + 1u;
+static_assert(kDumps[kLodClobberDumpCase - kFixtureCount].hash == 0xECBAA364u);
 
-// RT0 pixel (0,0) with t49 = FRR (1, 0, 0.5, 1), b0-b13 = 0.5f and lights_g unbound (0). Fixture 6 is refused.
+// RT0 pixel (0,0) with t49 = FRR (1, 0, 0.5, 1), b0-b13 = 0.5f and lights_g unbound (0). Fixtures 2 (LodClobbered) and 6 are refused.
 constexpr float kFrrExpected[][4] = {
-    {1.0f, 0.0f, 0.5f, 1.0f},  {0.5f, 1.0f, 0.0f, 0.5f}, {0.5f, 0.0f, 0.25f, 0.5f}, {1.0f, 0.0f, 0.5f, 1.0f},
+    {1.0f, 0.0f, 0.5f, 1.0f},  {0.5f, 1.0f, 0.0f, 0.5f}, {0.0f, 0.0f, 0.0f, 0.0f},  {1.0f, 0.0f, 0.5f, 1.0f},
     {1.0f, 0.0f, 0.5f, 1.0f},  {1.0f, 0.0f, 0.5f, 1.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
 };
 static_assert(std::size(kFrrExpected) == kFixtureCount);
@@ -301,6 +308,8 @@ int main(int argc, char** argv) {
       size_t sites = 0u;
       size_t pixel_files = 0u;
       size_t declared_files = 0u;
+      size_t all_sites_files = 0u;
+      size_t all_sites_total = 0u;
       std::error_code error;
       for (const auto& entry : std::filesystem::directory_iterator(FALCOM_BYTECODE_DIR, error)) {
         if (entry.path().extension() != ".cso") {
@@ -396,6 +405,13 @@ int main(int argc, char** argv) {
               CHECK(declared_sweep.error.find("is not ps_5_0") != std::string::npos,
                     "%s: sweep DECL unexpected error: %s", file_name.c_str(), declared_sweep.error.c_str());
             }
+            const auto all_sites = dxbc::Patch(bytes.data(), bytes.size(), dxbc::PatchLevel::ALL_SITES);
+            CHECK(all_sites.valid == !env.sites.empty(), "%s: sweep ALL_SITES valid=%d sites=%zu: %s",
+                  file_name.c_str(), all_sites.valid ? 1 : 0, all_sites.sites, all_sites.error.c_str());
+            if (all_sites.valid) {
+              ++all_sites_files;
+              all_sites_total += all_sites.sites;
+            }
           }
         }
       }
@@ -414,9 +430,13 @@ int main(int argc, char** argv) {
       CHECK(customdata > 0u, "sweep customdata=%zu", customdata);
       CHECK(declared_files == pixel_files && pixel_files >= kDumpCount,
             "sweep declared=%zu pixel=%zu expected=%zu", declared_files, pixel_files, kDumpCount);
-      std::printf("dump folder sweep: files=%zu long_tail=%zu decoded=%zu identical=%zu instructions=%zu immediates=%zu relative=%zu ext_operand=%zu ext_opcode=%zu customdata=%zu site_files=%zu sites=%zu pixel=%zu declared=%zu\n",
+      CHECK(all_sites_files == kDumpCount && all_sites_total == std::size(kSiteExpectations),
+            "sweep all_sites_files=%zu all_sites=%zu expected files=%zu sites=%zu", all_sites_files,
+            all_sites_total, kDumpCount, std::size(kSiteExpectations));
+      std::printf("dump folder sweep: files=%zu long_tail=%zu decoded=%zu identical=%zu instructions=%zu immediates=%zu relative=%zu ext_operand=%zu ext_opcode=%zu customdata=%zu site_files=%zu sites=%zu pixel=%zu declared=%zu all_sites_files=%zu all_sites=%zu\n",
                   files, long_tail_files, decoded_files, identical_files, instructions, immediates, relative,
-                  ext_operand, ext_opcode, customdata, site_files, sites, pixel_files, declared_files);
+                  ext_operand, ext_opcode, customdata, site_files, sites, pixel_files, declared_files,
+                  all_sites_files, all_sites_total);
       std::fflush(stdout);
       return failures == 0u ? 0 : 1;
     }
@@ -1050,10 +1070,14 @@ int main(int argc, char** argv) {
             }
           }
 
+          constexpr uint32_t kBlockOpcodes[5] = {0x1Cu, 0x36u, 0x2Du, 0x31u, 0x37u};
           const auto one_site = dxbc::Patch(code.data(), code.size(), dxbc::PatchLevel::ONE_SITE);
           if (index == kNoTempFixture) {
             CHECK(!one_site.valid && one_site.error.find("destination is not a plain temp") != std::string::npos,
                   "%s: ONE_SITE accepted output-destination fixture: %s", name, one_site.error.c_str());
+          } else if (index == kLodClobberFixture) {
+            CHECK(!one_site.valid && one_site.error == kLodClobberFixtureError,
+                  "%s: ONE_SITE lod_clobbered=[%s]", name, one_site.error.c_str());
           } else {
             CHECK(one_site.valid && one_site.sites == 1u, "%s: ONE_SITE valid=%d sites=%zu: %s", name,
                   one_site.valid ? 1 : 0, one_site.sites, one_site.error.c_str());
@@ -1082,7 +1106,6 @@ int main(int argc, char** argv) {
 
                 const size_t site_index =
                     static_cast<size_t>(env.sites[0] - decoded.instructions.data()) + (declares_temps ? 1u : 2u);
-                constexpr uint32_t kBlockOpcodes[5] = {0x1Cu, 0x36u, 0x2Du, 0x31u, 0x37u};
                 for (size_t k = 0u; k < std::size(kBlockOpcodes); ++k) {
                   const size_t block_index = site_index + 1u + k;
                   CHECK(block_index < one_site_decoded.instructions.size(),
@@ -1129,6 +1152,140 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
               }
             }
+          }
+
+          size_t expected_sites = 1u;
+          if (index >= kFixtureCount) {
+            expected_sites = 0u;
+            for (const SiteExpectation& expectation : kSiteExpectations) {
+              if (expectation.hash == kDumps[index - kFixtureCount].hash) {
+                ++expected_sites;
+              }
+            }
+          }
+          const auto all_sites = dxbc::Patch(code.data(), code.size(), dxbc::PatchLevel::ALL_SITES);
+          if (index == kNoTempFixture) {
+            CHECK(!all_sites.valid && all_sites.error.find("destination is not a plain temp") != std::string::npos,
+                  "%s: ALL_SITES accepted output-destination fixture: %s", name, all_sites.error.c_str());
+          } else if (index == kLodClobberFixture) {
+            CHECK(!all_sites.valid && all_sites.error == kLodClobberFixtureError,
+                  "%s: ALL_SITES lod_clobbered=[%s]", name, all_sites.error.c_str());
+          } else {
+            CHECK(all_sites.valid && all_sites.sites == expected_sites, "%s: ALL_SITES valid=%d sites=%zu: %s",
+                  name, all_sites.valid ? 1 : 0, all_sites.sites, all_sites.error.c_str());
+          }
+          if (!all_sites.valid) {
+            std::printf("%s: all_sites_refused=[%s]\n", name, all_sites.error.c_str());
+            std::fflush(stdout);
+          }
+          if (all_sites.valid) {
+            std::string all_sites_text;
+            const HRESULT all_sites_disasm_hr = disassemble(all_sites.code, &all_sites_text);
+            CHECK(SUCCEEDED(all_sites_disasm_hr), "%s: ALL_SITES disassembly hr=0x%08X", name,
+                  all_sites_disasm_hr);
+
+            dxbc::internal::Span all_sites_program;
+            const bool all_sites_chunk =
+                dxbc::internal::ProgramChunk(all_sites.code.data(), all_sites.code.size(), &all_sites_program);
+            CHECK(all_sites_chunk, "%s: ALL_SITES no SHEX/SHDR chunk", name);
+            if (all_sites_chunk) {
+              const dxbc::Program all_sites_decoded = dxbc::Decode(all_sites_program);
+              CHECK(all_sites_decoded.valid, "%s: ALL_SITES Decode: %s", name, all_sites_decoded.error.c_str());
+              if (all_sites_decoded.valid) {
+                const size_t all_sites_mismatch =
+                    dxbc::FirstTokenMismatch(all_sites_program, dxbc::Encode(all_sites_decoded));
+                CHECK(all_sites_mismatch == dxbc::TOKENS_IDENTICAL, "%s: ALL_SITES re-encode differs at token %zu",
+                      name, all_sites_mismatch);
+                CHECK(all_sites_decoded.instructions.size()
+                          == decoded.instructions.size() + (declares_temps ? 1u : 2u) + 5u * expected_sites,
+                      "%s: ALL_SITES instructions=%zu expected=%zu", name, all_sites_decoded.instructions.size(),
+                      decoded.instructions.size() + (declares_temps ? 1u : 2u) + 5u * expected_sites);
+
+                for (size_t k = 0u; k < expected_sites; ++k) {
+                  const size_t site_index =
+                      static_cast<size_t>(env.sites[k] - decoded.instructions.data())
+                      + (declares_temps ? 1u : 2u) + 5u * k;
+                  for (size_t block = 0u; block < std::size(kBlockOpcodes); ++block) {
+                    const size_t block_index = site_index + 1u + block;
+                    CHECK(block_index < all_sites_decoded.instructions.size(),
+                          "%s: ALL_SITES block index %zu out of %zu", name, block_index,
+                          all_sites_decoded.instructions.size());
+                    if (block_index < all_sites_decoded.instructions.size()) {
+                      CHECK(all_sites_decoded.instructions[block_index].Opcode() == kBlockOpcodes[block],
+                            "%s: ALL_SITES block inst=%zu opcode=0x%X expected=0x%X", name, block_index,
+                            all_sites_decoded.instructions[block_index].Opcode(), kBlockOpcodes[block]);
+                    }
+                  }
+                }
+
+                if (expected_sites == 1u) {
+                  CHECK(all_sites.code == one_site.code, "%s: ALL_SITES differs from ONE_SITE", name);
+                }
+
+                std::vector<uint8_t> unbound_pixels;
+                const HRESULT unbound_hr = render(all_sites.code, nullptr, &unbound_pixels);
+                CHECK(SUCCEEDED(unbound_hr) && unbound_pixels == vanilla_pixels,
+                      "%s: ALL_SITES unbound pixels differ from vanilla hr=0x%08X", name, unbound_hr);
+
+                std::vector<uint8_t> bound_pixels;
+                const HRESULT bound_hr = render(all_sites.code, frr_view, &bound_pixels);
+                CHECK(SUCCEEDED(bound_hr), "%s: ALL_SITES bound render hr=0x%08X", name, bound_hr);
+                const bool bound_differs = bound_pixels != vanilla_pixels;
+                float rt0[4] = {};
+                if (bound_pixels.size() >= sizeof(rt0)) {
+                  std::memcpy(rt0, bound_pixels.data(), sizeof(rt0));
+                }
+                if (index < kFixtureCount) {
+                  CHECK(bound_differs, "%s: ALL_SITES bound pixels equal vanilla", name);
+                  CHECK(std::memcmp(rt0, kFrrExpected[index], sizeof(rt0)) == 0,
+                        "%s: ALL_SITES FRR rt0=(%g,%g,%g,%g) expected=(%g,%g,%g,%g)", name, rt0[0], rt0[1],
+                        rt0[2], rt0[3], kFrrExpected[index][0], kFrrExpected[index][1], kFrrExpected[index][2],
+                        kFrrExpected[index][3]);
+                }
+                std::printf("%s: all_sites sites=%zu instructions=%zu unbound_identical=%d bound_differs=%d "
+                            "rt0=(%g,%g,%g,%g)\n",
+                            name, all_sites.sites, all_sites_decoded.instructions.size(),
+                            (unbound_pixels == vanilla_pixels ? 1 : 0), (bound_differs ? 1 : 0), rt0[0], rt0[1],
+                            rt0[2], rt0[3]);
+                std::fflush(stdout);
+              }
+            }
+          }
+
+          if (!eligible) {
+            std::printf("%s: registry gate leaves this shader vanilla (no_material_cb)\n", name);
+            std::fflush(stdout);
+          }
+          if (index == kLodClobberDumpCase && !env.sites.empty()) {
+            CHECK(std::memcmp(code.data() + 7640u, "SHEX", 4u) == 0, "%s: no SHEX header at byte 7640", name);
+            const uint32_t site_length = (env.sites[0]->opcode_token >> 24u) & 0x7Fu;
+            CHECK(site_length == 13u, "%s: lod_clobber site length %u expected 13", name, site_length);
+            std::vector<uint8_t> clobbered = code;
+            const size_t lod_byte = 7648u + 4u * (env.sites[0]->token_offset + 12u);
+            uint32_t lod_register = 0u;
+            std::memcpy(&lod_register, clobbered.data() + lod_byte, 4u);
+            CHECK(lod_register == 3u, "%s: lod_clobber register token=%u expected 3", name, lod_register);
+            const uint32_t destination_register = 4u;
+            std::memcpy(clobbered.data() + lod_byte, &destination_register, 4u);
+
+            dxbc::internal::Span clobbered_program;
+            const bool clobbered_chunk =
+                dxbc::internal::ProgramChunk(clobbered.data(), clobbered.size(), &clobbered_program);
+            CHECK(clobbered_chunk, "%s: lod_clobber no SHEX/SHDR chunk", name);
+            if (clobbered_chunk) {
+              const dxbc::Program clobbered_decoded = dxbc::Decode(clobbered_program);
+              CHECK(clobbered_decoded.valid, "%s: lod_clobber Decode: %s", name, clobbered_decoded.error.c_str());
+            }
+            const auto clobbered_all =
+                dxbc::Patch(clobbered.data(), clobbered.size(), dxbc::PatchLevel::ALL_SITES);
+            const auto clobbered_one =
+                dxbc::Patch(clobbered.data(), clobbered.size(), dxbc::PatchLevel::ONE_SITE);
+            CHECK(!clobbered_all.valid && clobbered_all.error.find("LodClobbered") != std::string::npos,
+                  "%s: ALL_SITES accepted the clobbering mutation: %s", name, clobbered_all.error.c_str());
+            CHECK(!clobbered_one.valid && clobbered_one.error.find("LodClobbered") != std::string::npos,
+                  "%s: ONE_SITE accepted the clobbering mutation: %s", name, clobbered_one.error.c_str());
+            std::printf("%s: lod_clobbered=[%s]\n", name, clobbered_all.error.c_str());
+            std::fflush(stdout);
           }
 
           for (UINT slot = 0u; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++slot) {
@@ -1211,6 +1368,6 @@ int main(int argc, char** argv) {
     }
     std::fflush(stdout);
   }
-  std::printf("A74 M1.4 OneSite: %zu failure(s), %zu case(s)\n", failures, kCaseCount);
+  std::printf("A74 M1.5 AllSites: %zu failure(s), %zu case(s)\n", failures, kCaseCount);
   return failures == 0u ? 0 : 1;
 }

@@ -6,6 +6,7 @@
 // NONE and REHASH change no instruction or declaration token. M1.3 adds DECL: dcl_resource_texture2d
 // (float,float,float,float) t49 after the last SRV declaration and dcl_temps + 1, then rebuilds the container.
 // M1.4 adds ONE_SITE: after a t17/s14 sample_l, ftou/mov/ld t49/lt/movc selects FRR.rgb (t17 swizzle) when FRR.a > 0.
+// M1.5 adds ALL_SITES (every site) and refuses a temp LOD whose component the destination overwrites (LodClobbered).
 //
 // fxc container checksum (verified against every DevKit dump, and by WARP for a
 // non-zero short tail): an MD5 variant over bytes [20, size), stored at bytes
@@ -37,6 +38,7 @@ enum class PatchLevel : uint8_t {
   REHASH = 1u,
   DECL = 2u,
   ONE_SITE = 3u,
+  ALL_SITES = 4u,
 };
 
 inline constexpr size_t CHECKSUM_OFFSET = 4u;
@@ -454,7 +456,7 @@ struct PatchedShader {
 };
 
 [[nodiscard]] inline PatchedShader Patch(const uint8_t* data, size_t size, PatchLevel level) {
-  if (level > PatchLevel::ONE_SITE) {
+  if (level > PatchLevel::ALL_SITES) {
     return {.error = "unsupported patch level " + std::to_string(static_cast<int>(level))};
   }
   std::array<uint8_t, CHECKSUM_SIZE> checksum = {};
@@ -559,6 +561,17 @@ struct PatchedShader {
       for (uint32_t component = 0u; component < 4u; ++component) {
         if (((mask >> component) & 1u) != 0u && ((resource.token >> (4u + 2u * component)) & 3u) == 3u) {
           return {.error = site + ": t17 swizzle reads .w, which holds the FRR validity flag"};
+        }
+      }
+      const Operand& lod = instruction.operands[4];
+      if (lod.Type() == OPERAND_TYPE_TEMP) {
+        if (((lod.token >> 2u) & 3u) != 2u || lod.immediates.size() != 1u) {
+          return {.error = site + ": LOD is not a single temp component"};
+        }
+        const uint32_t lod_component = (lod.token >> 4u) & 3u;
+        if (lod.immediates[0] == destination.immediates[0] && ((mask >> lod_component) & 1u) != 0u) {
+          return {.error = site + ": LodClobbered (LOD r" + std::to_string(lod.immediates[0]) + " component "
+                           + std::to_string(lod_component) + " is in the destination mask)"};
         }
       }
       sites.push_back(index);
