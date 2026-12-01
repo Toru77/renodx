@@ -22,6 +22,8 @@
 // A53: off-screen (atlas / cache / learned) material of the primary surface and of the actual design A reflection hits,
 // written by final shading as display colours.
 #define PT_DEBUG_VIEW_REFLECTION_WORLD      17u
+// A74 M3.2: FRR_char from the forward pass; glass shows magenta from the water pass
+#define PT_DEBUG_VIEW_FORWARD_REFLECTION    18u
 
 // PT ReSTIR view channel (PtDebugChannel).
 #define PT_DEBUG_CHANNEL_UCW               0u
@@ -101,13 +103,15 @@ enum class RtxdiDebugView : uint32_t {
   PtFinalSpecular = PT_DEBUG_VIEW_FINAL_SPECULAR,
   PtAo = PT_DEBUG_VIEW_AO,
   PtReflectionWorld = PT_DEBUG_VIEW_REFLECTION_WORLD,
+  PtForwardReflection = PT_DEBUG_VIEW_FORWARD_REFLECTION,
 };
 
 inline constexpr const char* kRtxdiDebugViewNames[] = {
     "Off", "Local status", "Receiver class", "Selected light/type", "Raw diffuse", "Filtered diffuse",
     "Distance validity", "Distance magnitude", "Consumer selection", "Sun visibility", "PT SHARC", "PT Material",
-    "PT Raw", "PT ReSTIR", "PT Final Diffuse", "PT Final Specular", "PT AO", "PT Reflection World"};
-static_assert(sizeof(kRtxdiDebugViewNames) / sizeof(kRtxdiDebugViewNames[0]) == PT_DEBUG_VIEW_REFLECTION_WORLD + 1u);
+    "PT Raw", "PT ReSTIR", "PT Final Diffuse", "PT Final Specular", "PT AO", "PT Reflection World",
+    "PT Forward Reflection"};
+static_assert(sizeof(kRtxdiDebugViewNames) / sizeof(kRtxdiDebugViewNames[0]) == PT_DEBUG_VIEW_FORWARD_REFLECTION + 1u);
 
 inline constexpr const char* kPtDebugChannelNames[] = {"UCW", "M", "Age", "Path length", "Rc length",
                                                        "Initial vs reused"};

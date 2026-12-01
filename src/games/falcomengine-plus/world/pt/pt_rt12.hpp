@@ -635,7 +635,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   ensure_forward_lod(&r.forward_lod_opaque, &r.forward_lod_opaque_frame, pt::PtForwardCharactersOn(), "character");
   const bool forward_lod_opaque_bound = pt::PtForwardCharactersOn() && r.forward_lod_opaque_frame == frame
                                         && r.forward_lod_opaque.texture12 != nullptr;
-  bool forward_pass = refl_on && forward_lod_opaque_bound;
+  bool forward_pass = refl_on && (forward_lod_opaque_bound || debug_view == PT_DEBUG_VIEW_FORWARD_REFLECTION);
   Rt12Shared& forward_reflection = r.forward_reflection[k];
   if (forward_pass && (!forward_reflection.texture11 || forward_reflection.width != w || forward_reflection.height != h)) {
     RetireShared(s, forward_reflection, s.last_signal);

@@ -723,7 +723,7 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .tooltip = "Session only. Observes current RTXDI signals; unavailable sources use a checker. It does not enable sampling or change lighting settings.",
       .labels = {std::begin(kRtxdiDebugViewNames), std::end(kRtxdiDebugViewNames)},
       .min = static_cast<float>(RTXDI_DEBUG_VIEW_OFF),
-      .max = static_cast<float>(PT_DEBUG_VIEW_REFLECTION_WORLD),
+      .max = static_cast<float>(PT_DEBUG_VIEW_FORWARD_REFLECTION),
       .is_visible = visible,
   });
   settings->push_back(new Setting{
@@ -754,7 +754,7 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
         return visible() && static_cast<uint32_t>(std::clamp(std::isfinite(rtxdi::g_debug_view)
                                                                  ? rtxdi::g_debug_view
                                                                  : 0.f,
-                                                             0.f, static_cast<float>(PT_DEBUG_VIEW_REFLECTION_WORLD)))
+                                                             0.f, static_cast<float>(PT_DEBUG_VIEW_FORWARD_REFLECTION)))
                == RTXDI_DEBUG_VIEW_SUN_VISIBILITY;
       },
   });
@@ -773,7 +773,7 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
         return visible() && static_cast<uint32_t>(std::clamp(std::isfinite(rtxdi::g_debug_view)
                                                                  ? rtxdi::g_debug_view
                                                                  : 0.f,
-                                                             0.f, static_cast<float>(PT_DEBUG_VIEW_REFLECTION_WORLD)))
+                                                             0.f, static_cast<float>(PT_DEBUG_VIEW_FORWARD_REFLECTION)))
                == PT_DEBUG_VIEW_RESTIR;
       },
   });
@@ -792,7 +792,7 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
         return visible() && static_cast<uint32_t>(std::clamp(std::isfinite(rtxdi::g_debug_view)
                                                                  ? rtxdi::g_debug_view
                                                                  : 0.f,
-                                                             0.f, static_cast<float>(PT_DEBUG_VIEW_REFLECTION_WORLD)))
+                                                             0.f, static_cast<float>(PT_DEBUG_VIEW_FORWARD_REFLECTION)))
                == PT_DEBUG_VIEW_MATERIAL;
       },
   });
@@ -811,7 +811,7 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
         return visible() && static_cast<uint32_t>(std::clamp(std::isfinite(rtxdi::g_debug_view)
                                                                  ? rtxdi::g_debug_view
                                                                  : 0.f,
-                                                             0.f, static_cast<float>(PT_DEBUG_VIEW_REFLECTION_WORLD)))
+                                                             0.f, static_cast<float>(PT_DEBUG_VIEW_FORWARD_REFLECTION)))
                == PT_DEBUG_VIEW_REFLECTION_WORLD;
       },
   });
@@ -974,7 +974,7 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
         if (logging) {
           const uint32_t live_requested_view = static_cast<uint32_t>(
               std::clamp(std::isfinite(rtxdi::g_debug_view) ? rtxdi::g_debug_view : 0.f, 0.f,
-                         static_cast<float>(PT_DEBUG_VIEW_REFLECTION_WORLD)));
+                         static_cast<float>(PT_DEBUG_VIEW_FORWARD_REFLECTION)));
           const uint64_t live_world_frame = falcom_world::g_state.frame.load();
           const bool live_bvh_active = bvh::g_bvh_debug.mode.load(std::memory_order_relaxed) != 0;
           const uint32_t live_effective_view = ResolveRtxdiDebugEffectiveView(live_requested_view, live_bvh_active);

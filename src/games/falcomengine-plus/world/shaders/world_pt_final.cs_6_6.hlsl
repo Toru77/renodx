@@ -330,19 +330,31 @@ void main(uint3 id : SV_DispatchThreadID) {
   float3 rgb = PtInvalidPixelGuard(PtTraceDesignAReflection(surface, id.xy, 1.0, true, true, distance)
                                    / float(max(g_samples, 1u))) * g_refl_intensity;
   if ((g_refl_flags & 1u) != 0u) rgb = min(rgb, 1.0);
+  if (!water_pixel && g_restir.debug_view == PT_DEBUG_VIEW_FORWARD_REFLECTION) rgb = float3(1.0, 0.0, 1.0);  // A74 M3.2: glass coverage
   g_pt_specular[id.xy] = float4(PtInvalidPixelGuard(rgb), max(distance / float(max(g_samples, 1u)), 1e-3));
 #elif defined(PT_FORWARD_CHARACTER)
   // A74 M3.1: FRR_char: exported character pixels trace the design A reflection with the exported roughness; the output is
   // incoming radiance (the replayed game shader applies its own metal/Fresnel response), a > 0 valid.
+  const bool forward_debug = g_restir.debug_view == PT_DEBUG_VIEW_FORWARD_REFLECTION;
   const uint forward_lod = g_pt_forward_lod.Load(int3(id.xy, 0));
   if (forward_lod == 0u) {
     g_pt_forward_reflection[id.xy] = float4(0, 0, 0, 0);
+    if (forward_debug) {
+      g_pt_debug_value[id.xy] = float4(0, 0, 0, 0);
+      g_pt_debug_status[id.xy] = 4u;
+      g_pt_sun_detail[id.xy] = 0u;
+    }
     return;
   }
   PtCount(93u);
   RAB_Surface surface = RAB_GetGBufferSurface(id.xy, false);
   if (!RAB_IsSurfaceValid(surface) || (surface.flags & 2u) == 0u) {
     g_pt_forward_reflection[id.xy] = float4(0, 0, 0, 0);
+    if (forward_debug) {
+      g_pt_debug_value[id.xy] = float4(0, 0, 0, 0);
+      g_pt_debug_status[id.xy] = 2u;
+      g_pt_sun_detail[id.xy] = 0u;
+    }
     return;
   }
   PtCount(94u);
@@ -353,6 +365,11 @@ void main(uint3 id : SV_DispatchThreadID) {
                                    / float(max(g_samples, 1u))) * g_refl_intensity;
   if ((g_refl_flags & 1u) != 0u) rgb = min(rgb, 1.0);
   g_pt_forward_reflection[id.xy] = float4(PtInvalidPixelGuard(rgb), max(distance / float(max(g_samples, 1u)), 1e-3));
+  if (forward_debug) {
+    g_pt_debug_value[id.xy] = float4(rgb, 1.0);
+    g_pt_debug_status[id.xy] = 0u;
+    g_pt_sun_detail[id.xy] = 0u;
+  }
 #else
   if (g_sparse_enabled != 0u && g_sparse_levels < 256u && !PtSparseSelected(id.xy)) {
     g_pt_diffuse[id.xy] = float4(0, 0, 0, 2.0);

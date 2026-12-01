@@ -225,7 +225,7 @@ float3 RtxdiDebugPixel(uint2 pixel, uint consumer_decision)
   const uint view = (uint)shader_injection_data.rtxdi_debug_view;
   if (view == RTXDI_DEBUG_VIEW_OFF) return 0.0;
 
-  const bool pt_view = view >= PT_DEBUG_VIEW_SHARC && view <= PT_DEBUG_VIEW_REFLECTION_WORLD;
+  const bool pt_view = view >= PT_DEBUG_VIEW_SHARC && view <= PT_DEBUG_VIEW_FORWARD_REFLECTION;
   uint status_width, status_height;
   uint status_word = RTXDI_N1_STATUS_INVALID;
   bool status_bound = false;
@@ -258,6 +258,12 @@ float3 RtxdiDebugPixel(uint2 pixel, uint consumer_decision)
     if (view == PT_DEBUG_VIEW_MATERIAL) {
       // A21: world_pt_initial writes display colours with status 0, or status 4 where the pixel has no surface.
       if (status_word == 4u) return PtDebugStatusColor(view, status_word);
+      return value.rgb * RtxdiDebugScale();
+    }
+    if (view == PT_DEBUG_VIEW_FORWARD_REFLECTION) {
+      // A74 M3.2: forward pass status 4 = no character export, 2 = exported without a character surface, 0 = traced.
+      if (status_word == 4u) return float3(0.08, 0.08, 0.08);
+      if (status_word == 2u) return float3(1.0, 0.0, 1.0);
       return value.rgb * RtxdiDebugScale();
     }
     if (view == PT_DEBUG_VIEW_REFLECTION_WORLD) {

@@ -50,7 +50,7 @@ inline std::string SerializePtReport() {
   out << "resampling: " << resampling_names[(std::clamp)(p.resampling_mode, 0u, 3u)]
       << " | direct: " << (p.direct_enabled ? "on" : "off")
       << " | light table: " << rtxdi::DiStatusName(static_cast<rtxdi::DiStatus>(p.light_table_status)) << "\n";
-  out << "debug view: " << kRtxdiDebugViewNames[(std::min)(p.debug_view, PT_DEBUG_VIEW_REFLECTION_WORLD)]
+  out << "debug view: " << kRtxdiDebugViewNames[(std::min)(p.debug_view, PT_DEBUG_VIEW_FORWARD_REFLECTION)]
       << " | channel: "
       << (p.debug_view == PT_DEBUG_VIEW_REFLECTION_WORLD
               ? kPtReflWorldChannelNames[(std::min)(p.debug_channel, PT_REFL_WORLD_CHANNEL_GBUFFER_ALBEDO)]
