@@ -360,7 +360,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     PtCount(5u);
     for (uint trace = 0u; trace < g_samples; ++trace) PtCount(6u);
   } else {
-    PtCount(92u);  // A74 M2.3: glass pixel traced
+    PtCount(92u);  // A74 M2.3/F4.2: glass pixel traced (export in front of or at the SSR depth)
   }
   float distance = 0.0;
   float3 rgb = PtInvalidPixelGuard(PtTraceDesignAReflection(surface, id.xy, 1.0, true, true, distance)

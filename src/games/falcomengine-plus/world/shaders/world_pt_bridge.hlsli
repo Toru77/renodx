@@ -203,16 +203,22 @@ RAB_Surface RAB_GetGBufferSurface(uint2 pixel, bool prev) {
   if (any(pixel >= g_size) || (prev && g_restir.history_valid == 0u)) return PtEmptySurface();
   RtxdiSurfaceResult rs;
 #if defined(PT_WATER_SURFACE)
-  // A74 M2.3: g_forward_flags 1 traces water (flag 2) pixels, 2 traces glass (flag 64) pixels that have a forward LOD export.
+  // A74 F4.2: glass is any exported glass fragment in front of or at the SSR-layer depth (reversed-Z), flagged or not: the
+  // SSR-layer mrt0 flag can be overwritten by a later draw (F4.0 counter 99). Water pixels keep the SSR surface.
   const uint normal_flags = g_pt_normal.Load(int3(pixel, 0)).w;
   const bool water_pixel = (g_forward_flags & 1u) != 0u && (normal_flags & 2u) != 0u;
-  const uint glass_lod = (!water_pixel && (g_forward_flags & 2u) != 0u && (normal_flags & 64u) != 0u)
-      ? g_pt_forward_lod.Load(int3(pixel, 0)) : 0u;
-  if (!water_pixel && glass_lod == 0u) return PtEmptySurface();
-  // A74 F3: glass is reconstructed at its own exported depth; the SSR-layer depth may hold the surface behind it.
+  const uint glass_lod = (!water_pixel && (g_forward_flags & 2u) != 0u) ? g_pt_forward_lod.Load(int3(pixel, 0)) : 0u;
+  if (!water_pixel && !PtForwardInFront(glass_lod, g_pt_depth.Load(int3(pixel, 0)))) return PtEmptySurface();
   const float surface_raw_depth = water_pixel ? g_pt_depth.Load(int3(pixel, 0))
                                               : float(glass_lod >> 8) * (1.0 / 16777215.0);
   if (!PtLoadSurfaceAt(pixel, surface_raw_depth, rs)) return PtEmptySurface();
+  // A74 F4.2: the glass normal is the export's own depth-derived normal; the SSR-layer mrt0 normal is used only where the
+  // pane is flagged there and a 1-px silhouette has no exported neighbour on an axis. Otherwise the pixel is not traced.
+  float3 glass_normal = rs.shading_normal;
+  if (!water_pixel && !PtForwardDepthNormal(pixel, glass_lod, glass_normal)) {
+    if ((normal_flags & 64u) == 0u) return PtEmptySurface();
+    glass_normal = rs.shading_normal;  // PtForwardDepthNormal zeroed it
+  }
 #else
   if (prev ? !PtReconstructSurface(g_pt_prev_depth, g_pt_prev_normal, g_pt_prev_scene, pixel, rs)
            : !PtLoadSurface(pixel, rs)) return PtEmptySurface();
@@ -226,6 +232,12 @@ RAB_Surface RAB_GetGBufferSurface(uint2 pixel, bool prev) {
   s.normal = rs.shading_normal;
   s.geoNormal = rs.shading_normal;
   s.viewDir = rs.view_direction;
+#if defined(PT_WATER_SURFACE)
+  if (!water_pixel) {
+    s.normal = glass_normal;
+    s.geoNormal = glass_normal;
+  }
+#endif
   PtMaterial m;
   if (prev) {
     m = PtGBufferMaterialFrom(g_pt_prev_color, g_pt_prev_normal, g_pt_prev_mrt1, g_pt_prev_mrt2,
