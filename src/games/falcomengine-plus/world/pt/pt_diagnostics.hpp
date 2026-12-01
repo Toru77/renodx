@@ -390,6 +390,7 @@ inline std::string SerializePtReport() {
       << p.gpu_glass_exported << ", traced " << p.gpu_glass_traced << "\n";
   out << "forward characters: exports " << p.forward_char_exports << ", gpu exported " << p.gpu_forward_exported << ", traced "
       << p.gpu_forward_traced << ", specular suppressed " << p.gpu_forward_suppressed << "\n";
+  out << "forward capture: draws " << p.forward_captured << ", reason " << p.forward_capture_reason << "\n";
   out << "water roughness: " << g_pt_reflection_water_roughness << "\n";
   out << "debug logging: " << PtDiagnosticCaptureEnabled() << "\n";
   std::vector<PtEvent> events;

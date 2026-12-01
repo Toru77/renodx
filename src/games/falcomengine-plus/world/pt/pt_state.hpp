@@ -193,6 +193,8 @@ struct PtPanel {
   uint32_t forward_frame = UINT32_MAX;  // A74: frame of the forward_* CPU counts below
   uint32_t forward_glass_exports = 0u, forward_glass_binds = 0u, forward_skip_targets = 0u, forward_skip_size = 0u, forward_skip_uav = 0u;
   uint32_t forward_char_exports = 0u;  // A74 M3.1: opaque (character) exports this frame
+  uint32_t forward_captured = 0u;  // A74 M4.1: opaque forward-env draws captured this frame
+  const char* forward_capture_reason = "none";  // A74 M4.1: first capture refusal of the frame
   uint32_t gpu_glass_exported = 0u, gpu_glass_traced = 0u;  // water counters 91, 92
   uint32_t gpu_forward_exported = 0u, gpu_forward_traced = 0u, gpu_forward_suppressed = 0u;  // main counters 93-95
   uint32_t gpu_exact = 0u, gpu_hits = 0u, gpu_misses = 0u, gpu_atlas_hits = 0u, gpu_lock_drops = 0u, gpu_writes = 0u;
@@ -319,6 +321,7 @@ inline void DrawPtPanel() {
               p.forward_glass_binds, p.forward_skip_targets, p.forward_skip_size, p.forward_skip_uav, p.gpu_glass_exported, p.gpu_glass_traced);
   ImGui::Text("Forward characters: exports %u, GPU exported %u, traced %u, specular suppressed %u", p.forward_char_exports,
               p.gpu_forward_exported, p.gpu_forward_traced, p.gpu_forward_suppressed);
+  ImGui::Text("Forward capture: draws %u, reason %s", p.forward_captured, p.forward_capture_reason);
   if (p.gpu_available) {
     const uint32_t now = static_cast<uint32_t>(falcom_world::g_state.frame.load());
     const uint32_t gpu = static_cast<uint32_t>(p.gpu_frame);

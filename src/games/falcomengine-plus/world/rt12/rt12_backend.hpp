@@ -338,6 +338,39 @@ struct Rt12PtWaterFrame {
   Microsoft::WRL::ComPtr<ID3D12Resource> resources[kRt12PtDescriptors];
   Microsoft::WRL::ComPtr<ID3D12Resource> tlas;
 };
+inline constexpr uint32_t kRt12ForwardMaxDraws = 256u;   // A74 M4: opaque forward-env draws captured per frame
+inline constexpr uint32_t kRt12ForwardSrvSlots = 32u;    // t0..t31 captured; a draw binding t32..t48 is refused
+// A74 M4.1: one captured opaque forward-env draw, bound again by the replay. [0] = vertex stage, [1] = pixel stage.
+// Constant buffers and DYNAMIC buffers point at Rt12ForwardCopies storage (copied at draw time); the rest are the game's objects.
+struct Rt12ForwardDraw {
+  bool indexed = false;
+  uint32_t count = 0u, instance_count = 0u, first = 0u, first_instance = 0u;
+  int32_t vertex_offset = 0;
+  Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader;
+  Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader;
+  Microsoft::WRL::ComPtr<ID3D11InputLayout> input_layout;
+  D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+  std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertex_buffers;
+  std::array<UINT, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertex_strides = {}, vertex_offsets = {};
+  Microsoft::WRL::ComPtr<ID3D11Buffer> index_buffer;
+  DXGI_FORMAT index_format = DXGI_FORMAT_UNKNOWN;
+  UINT index_offset = 0u;
+  Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizer;
+  std::array<D3D11_VIEWPORT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports = {};
+  std::array<D3D11_RECT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scissors = {};
+  UINT viewport_count = 0u, scissor_count = 0u;
+  std::array<std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT>, 2> constant_buffers;
+  std::array<std::array<UINT, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT>, 2> constant_first = {}, constant_count = {};
+  std::array<std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>, kRt12ForwardSrvSlots>, 2> shader_resources;
+  std::array<std::array<Microsoft::WRL::ComPtr<ID3D11SamplerState>, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT>, 2> samplers;
+};
+// Reused copy storage of one capture index (kept across frames; recreated only when the source description changes).
+struct Rt12ForwardCopies {
+  std::array<std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT>, 2> constants;
+  std::array<std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, kRt12ForwardSrvSlots>, 2> resources;
+  std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertices;
+  Microsoft::WRL::ComPtr<ID3D11Buffer> indices;
+};
 struct Rt12PtState {
   bool created = false;
   std::unique_ptr<::rtxdi::ReSTIRPTContext> restir;
@@ -425,6 +458,24 @@ struct Rt12PtState {
   uint32_t forward_lod_opaque_frame = UINT32_MAX;
   Rt12Shared forward_reflection[kRt12Slots];  // A74 M3.1: FRR_char, RGBA16F, written by the forward pass (u21), a > 0 valid
   uint32_t forward_reflection_frame = UINT32_MAX, forward_reflection_slot = 0u;
+  // A74 M4.1: this frame's opaque forward-env captures and the replay resources (D3D11, immediate context only).
+  std::vector<Rt12ForwardDraw> forward_draws;    // resized to kRt12ForwardMaxDraws on first capture
+  std::vector<Rt12ForwardCopies> forward_copies;
+  uint32_t forward_draw_count = 0u, forward_draw_frame = UINT32_MAX;
+  const char* forward_capture_reason = "none";  // first refusal of the frame; "none" = every draw captured
+  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> forward_color_target;  // RT0 of the captured draws
+  Microsoft::WRL::ComPtr<ID3D11DepthStencilView> forward_depth_target;
+  uint32_t forward_color_width = 0u, forward_color_height = 0u;
+  DXGI_FORMAT forward_replay_format = DXGI_FORMAT_UNKNOWN;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> forward_replay_textures[2];  // 0 = cube replay, 1 = PT replay
+  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> forward_replay_targets[2];
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> forward_replay_views[2];
+  Microsoft::WRL::ComPtr<ID3D11DepthStencilState> forward_equal_depth;
+  Microsoft::WRL::ComPtr<ID3D11BlendState> forward_opaque_blend, forward_add_blend;
+  Microsoft::WRL::ComPtr<ID3D11RasterizerState> forward_fullscreen_raster;
+  Microsoft::WRL::ComPtr<ID3D11VertexShader> forward_delta_vs;
+  Microsoft::WRL::ComPtr<ID3D11PixelShader> forward_delta_ps;
+  Microsoft::WRL::ComPtr<ID3DDeviceContextState> forward_context_state;
   // SHARC (M2): update and resolve PSOs (the trace PSO's root signature), the three cache buffers (DEFAULT, rest state COMMON)
   // and the clear-trigger state (OpenRemix sharc.cpp:368-475).
   Microsoft::WRL::ComPtr<ID3D12PipelineState> sharc_update_pso, sharc_resolve_pso;

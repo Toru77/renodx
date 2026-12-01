@@ -11,6 +11,8 @@
 // A74 forward reflections: export, glass binding (M2.3), character export (M3.1) and capture/replay (M4) of allowlisted
 // forward-env draws.
 namespace falcom_world::rt12 {
+// A74 M4.1: the capture writes the per-slot arrays through the ComPtr storage, so a ComPtr must be exactly a pointer.
+static_assert(sizeof(Microsoft::WRL::ComPtr<ID3D11Buffer>) == sizeof(ID3D11Buffer*));
 struct ForwardEnvDrawCallback {
   template <typename Arguments>
   renodx::utils::command_action::CallbackResult<renodx::utils::command_action::CommandContext<Arguments>>
@@ -107,6 +109,320 @@ struct ForwardEnvDrawCallback {
         skipped = export_to(&r.forward_lod_transparent, &r.forward_lod_transparent_frame);
       }
     } else {
+      // A74 M4.1: snapshot this draw before export_to binds our u7, so the capture reads only the game's state. The export
+      // still runs for a frame whose capture was refused. The per-frame reset runs before the reason gate, so a refusal in
+      // one frame does not keep every later frame stuck off.
+      if (r.forward_draw_frame != frame) {
+        if (r.forward_draws.empty()) {
+          r.forward_draws.resize(kRt12ForwardMaxDraws);
+          r.forward_copies.resize(kRt12ForwardMaxDraws);
+        }
+        for (uint32_t i = 0u; i < r.forward_draw_count; ++i) {
+          r.forward_draws[i] = {};
+        }
+        r.forward_draw_count = 0u;
+        r.forward_draw_frame = frame;
+        r.forward_capture_reason = "none";
+        r.forward_color_target.Reset();
+        r.forward_depth_target.Reset();
+      }
+      if (r.forward_draw_count == kRt12ForwardMaxDraws) {
+        r.forward_capture_reason = "overflow";
+      } else if (std::string_view(r.forward_capture_reason) == "none") {
+        Rt12ForwardDraw& draw = r.forward_draws[r.forward_draw_count];
+        Rt12ForwardCopies& copies = r.forward_copies[r.forward_draw_count];
+        const bool first_capture = (r.forward_color_target == nullptr);
+        ID3D11ClassInstance* vs_instances[1] = {};
+        ID3D11ClassInstance* ps_instances[1] = {};
+        UINT vs_instance_count = 1u, ps_instance_count = 1u;
+        ctx->VSGetShader(draw.vertex_shader.GetAddressOf(), vs_instances, &vs_instance_count);
+        ctx->PSGetShader(draw.pixel_shader.GetAddressOf(), ps_instances, &ps_instance_count);
+        if (vs_instances[0] != nullptr) {
+          vs_instances[0]->Release();
+        }
+        if (ps_instances[0] != nullptr) {
+          ps_instances[0]->Release();
+        }
+        ctx->IAGetInputLayout(draw.input_layout.GetAddressOf());
+        ctx->IAGetPrimitiveTopology(&draw.topology);
+        ctx->IAGetVertexBuffers(0u, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, draw.vertex_buffers[0].GetAddressOf(),
+                                draw.vertex_strides.data(), draw.vertex_offsets.data());
+        ctx->IAGetIndexBuffer(draw.index_buffer.GetAddressOf(), &draw.index_format, &draw.index_offset);
+        ctx->RSGetState(draw.rasterizer.GetAddressOf());
+        draw.viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        ctx->RSGetViewports(&draw.viewport_count, draw.viewports.data());
+        draw.scissor_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        ctx->RSGetScissorRects(&draw.scissor_count, draw.scissors.data());
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext1> ctx1;
+        g_rt12->ctx11.As(&ctx1);
+        if (ctx1) {
+          ctx1->VSGetConstantBuffers1(0u, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT,
+                                      draw.constant_buffers[0][0].GetAddressOf(), draw.constant_first[0].data(),
+                                      draw.constant_count[0].data());
+          ctx1->PSGetConstantBuffers1(0u, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT,
+                                      draw.constant_buffers[1][0].GetAddressOf(), draw.constant_first[1].data(),
+                                      draw.constant_count[1].data());
+        }
+        ctx->VSGetShaderResources(0u, kRt12ForwardSrvSlots, draw.shader_resources[0][0].GetAddressOf());
+        ctx->PSGetShaderResources(0u, kRt12ForwardSrvSlots, draw.shader_resources[1][0].GetAddressOf());
+        ID3D11ShaderResourceView* beyond_slots[2][17] = {};  // t32..t48 are refused, not captured
+        ctx->VSGetShaderResources(kRt12ForwardSrvSlots, 17u, beyond_slots[0]);
+        ctx->PSGetShaderResources(kRt12ForwardSrvSlots, 17u, beyond_slots[1]);
+        bool srv_range = false;
+        for (uint32_t stage = 0u; stage < 2u; ++stage) {
+          for (uint32_t slot = 0u; slot < 17u; ++slot) {
+            if (beyond_slots[stage][slot] == nullptr) continue;
+            srv_range = true;
+            beyond_slots[stage][slot]->Release();
+          }
+        }
+        ctx->VSGetSamplers(0u, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, draw.samplers[0][0].GetAddressOf());
+        ctx->PSGetSamplers(0u, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, draw.samplers[1][0].GetAddressOf());
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> color_target;
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depth_target;
+        ctx->OMGetRenderTargets(1u, color_target.GetAddressOf(), depth_target.GetAddressOf());
+        D3D11_TEXTURE2D_DESC color_desc = {};
+        D3D11_RENDER_TARGET_VIEW_DESC color_view_desc = {};
+        if (color_target) {
+          color_target->GetDesc(&color_view_desc);
+          Microsoft::WRL::ComPtr<ID3D11Resource> color_resource;
+          color_target->GetResource(color_resource.GetAddressOf());
+          Microsoft::WRL::ComPtr<ID3D11Texture2D> color_texture;
+          if (color_resource) {
+            color_resource.As(&color_texture);
+          }
+          if (color_texture) {
+            color_texture->GetDesc(&color_desc);
+          }
+        }
+        const char* reason = nullptr;
+        if (vs_instance_count != 0u || ps_instance_count != 0u) {
+          reason = "class_instances";
+        } else if (srv_range) {
+          reason = "srv_range";
+        } else if (!color_target || !depth_target) {
+          reason = "targets";
+        } else if (!first_capture) {
+          if (color_target.Get() != r.forward_color_target.Get() || depth_target.Get() != r.forward_depth_target.Get()) {
+            reason = "targets";
+          }
+        } else {
+          r.forward_color_target = color_target;
+          r.forward_depth_target = depth_target;
+          r.forward_color_width = color_desc.Width;
+          r.forward_color_height = color_desc.Height;
+        }
+        if constexpr (std::is_same_v<Arguments, renodx::utils::command_action::DrawIndexedArguments>) {
+          draw.indexed = true;
+          draw.count = context.arguments.index_count;
+          draw.first = context.arguments.first_index;
+          draw.vertex_offset = context.arguments.vertex_offset;
+          draw.instance_count = context.arguments.instance_count;
+          draw.first_instance = context.arguments.first_instance;
+        } else {
+          draw.count = context.arguments.vertex_count;
+          draw.first = context.arguments.first_vertex;
+          draw.instance_count = context.arguments.instance_count;
+          draw.first_instance = context.arguments.first_instance;
+        }
+        // Copies are full-buffer CopyResource into DEFAULT storage; partial CB ranges are re-applied from the captured
+        // first/count at bind time.
+        const auto copy_buffer = [&](Microsoft::WRL::ComPtr<ID3D11Buffer>* storage, ID3D11Buffer* source,
+                                     UINT bind_flags) -> bool {
+          D3D11_BUFFER_DESC wanted = {};
+          source->GetDesc(&wanted);
+          wanted.Usage = D3D11_USAGE_DEFAULT;
+          wanted.CPUAccessFlags = 0u;
+          wanted.BindFlags = bind_flags;
+          wanted.MiscFlags &= (D3D11_RESOURCE_MISC_BUFFER_STRUCTURED | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS);
+          D3D11_BUFFER_DESC existing = {};
+          if (*storage) {
+            (*storage)->GetDesc(&existing);
+          }
+          if (!*storage || existing.ByteWidth != wanted.ByteWidth || existing.BindFlags != wanted.BindFlags
+              || existing.MiscFlags != wanted.MiscFlags || existing.StructureByteStride != wanted.StructureByteStride) {
+            if (FAILED(g_rt12->device11->CreateBuffer(&wanted, nullptr, storage->ReleaseAndGetAddressOf()))) return false;
+          }
+          g_rt12->ctx11->CopyResource(storage->Get(), source);
+          return true;
+        };
+        if (reason == nullptr) {
+          for (uint32_t stage = 0u; stage < 2u; ++stage) {
+            for (uint32_t slot = 0u; slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; ++slot) {
+              if (!draw.constant_buffers[stage][slot]) continue;
+              if (copy_buffer(&copies.constants[stage][slot], draw.constant_buffers[stage][slot].Get(),
+                              D3D11_BIND_CONSTANT_BUFFER)) {
+                draw.constant_buffers[stage][slot] = copies.constants[stage][slot];
+              } else {
+                reason = "snapshot";
+              }
+            }
+          }
+        }
+        if (reason == nullptr) {
+          for (uint32_t stage = 0u; stage < 2u; ++stage) {
+            for (uint32_t slot = 0u; slot < kRt12ForwardSrvSlots; ++slot) {
+              ID3D11ShaderResourceView* const view = draw.shader_resources[stage][slot].Get();
+              if (view == nullptr) continue;
+              D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
+              view->GetDesc(&view_desc);
+              if (view_desc.ViewDimension != D3D11_SRV_DIMENSION_BUFFER
+                  && view_desc.ViewDimension != D3D11_SRV_DIMENSION_BUFFEREX) {
+                continue;
+              }
+              Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+              view->GetResource(resource.GetAddressOf());
+              Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+              if (resource) {
+                resource.As(&buffer);
+              }
+              D3D11_BUFFER_DESC buffer_desc = {};
+              if (buffer) {
+                buffer->GetDesc(&buffer_desc);
+              }
+              if (!buffer || buffer_desc.Usage != D3D11_USAGE_DYNAMIC) continue;
+              if (!copy_buffer(&copies.resources[stage][slot], buffer.Get(), D3D11_BIND_SHADER_RESOURCE)) {
+                reason = "snapshot";
+                continue;
+              }
+              Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> copied_view;
+              if (FAILED(g_rt12->device11->CreateShaderResourceView(copies.resources[stage][slot].Get(), &view_desc,
+                                                                    copied_view.GetAddressOf()))) {
+                reason = "snapshot";
+                continue;
+              }
+              draw.shader_resources[stage][slot] = copied_view;
+            }
+          }
+        }
+        if (reason == nullptr) {
+          for (uint32_t slot = 0u; slot < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++slot) {
+            ID3D11Buffer* const vertex_buffer = draw.vertex_buffers[slot].Get();
+            if (vertex_buffer == nullptr) continue;
+            D3D11_BUFFER_DESC buffer_desc = {};
+            vertex_buffer->GetDesc(&buffer_desc);
+            if (buffer_desc.Usage != D3D11_USAGE_DYNAMIC) continue;
+            if (copy_buffer(&copies.vertices[slot], vertex_buffer, D3D11_BIND_VERTEX_BUFFER)) {
+              draw.vertex_buffers[slot] = copies.vertices[slot];
+            } else {
+              reason = "snapshot";
+            }
+          }
+          if (draw.index_buffer) {
+            D3D11_BUFFER_DESC index_desc = {};
+            draw.index_buffer->GetDesc(&index_desc);
+            if (index_desc.Usage == D3D11_USAGE_DYNAMIC) {
+              if (copy_buffer(&copies.indices, draw.index_buffer.Get(), D3D11_BIND_INDEX_BUFFER)) {
+                draw.index_buffer = copies.indices;
+              } else {
+                reason = "snapshot";
+              }
+            }
+          }
+        }
+        if (reason == nullptr && first_capture) {
+          const D3D11_DEPTH_STENCIL_DESC depth_desc = {
+              .DepthEnable = TRUE, .DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO, .DepthFunc = D3D11_COMPARISON_EQUAL,
+              .StencilEnable = FALSE};
+          if (!r.forward_equal_depth
+              && FAILED(g_rt12->device11->CreateDepthStencilState(&depth_desc, r.forward_equal_depth.GetAddressOf()))) {
+            reason = "resources";
+          }
+          D3D11_BLEND_DESC opaque_desc = {};
+          opaque_desc.RenderTarget[0] = {
+              .BlendEnable = FALSE, .SrcBlend = D3D11_BLEND_ONE, .DestBlend = D3D11_BLEND_ZERO, .BlendOp = D3D11_BLEND_OP_ADD,
+              .SrcBlendAlpha = D3D11_BLEND_ONE, .DestBlendAlpha = D3D11_BLEND_ZERO, .BlendOpAlpha = D3D11_BLEND_OP_ADD,
+              .RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL};
+          if (!r.forward_opaque_blend
+              && FAILED(g_rt12->device11->CreateBlendState(&opaque_desc, r.forward_opaque_blend.GetAddressOf()))) {
+            reason = "resources";
+          }
+          D3D11_BLEND_DESC add_desc = {};
+          add_desc.RenderTarget[0] = {.BlendEnable = TRUE,
+                                      .SrcBlend = D3D11_BLEND_ONE,
+                                      .DestBlend = D3D11_BLEND_ONE,
+                                      .BlendOp = D3D11_BLEND_OP_ADD,
+                                      .SrcBlendAlpha = D3D11_BLEND_ZERO,
+                                      .DestBlendAlpha = D3D11_BLEND_ONE,
+                                      .BlendOpAlpha = D3D11_BLEND_OP_ADD,
+                                      .RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN
+                                                               | D3D11_COLOR_WRITE_ENABLE_BLUE};
+          if (!r.forward_add_blend
+              && FAILED(g_rt12->device11->CreateBlendState(&add_desc, r.forward_add_blend.GetAddressOf()))) {
+            reason = "resources";
+          }
+          const D3D11_RASTERIZER_DESC fullscreen_desc = {
+              .FillMode = D3D11_FILL_SOLID, .CullMode = D3D11_CULL_NONE, .DepthClipEnable = TRUE};
+          if (!r.forward_fullscreen_raster
+              && FAILED(g_rt12->device11->CreateRasterizerState(&fullscreen_desc, r.forward_fullscreen_raster.GetAddressOf()))) {
+            reason = "resources";
+          }
+#if defined(__world_bvh_blit_vs_EMBED_FILE) && defined(__world_forward_delta_EMBED_FILE)
+          if (!r.forward_delta_vs
+              && FAILED(g_rt12->device11->CreateVertexShader(__world_bvh_blit_vs.data(), __world_bvh_blit_vs.size(), nullptr,
+                                                             r.forward_delta_vs.GetAddressOf()))) {
+            reason = "resources";
+          }
+          if (!r.forward_delta_ps
+              && FAILED(g_rt12->device11->CreatePixelShader(__world_forward_delta.data(), __world_forward_delta.size(), nullptr,
+                                                            r.forward_delta_ps.GetAddressOf()))) {
+            reason = "resources";
+          }
+#else
+          reason = "resources";
+#endif
+          if (!r.forward_context_state) {
+            if (!g_rt12->device11_1) {
+              reason = "resources";
+            } else {
+              D3D_FEATURE_LEVEL level = g_rt12->device11->GetFeatureLevel();
+              if (FAILED(g_rt12->device11_1->CreateDeviceContextState(
+                      ((g_rt12->device11->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) != 0u
+                           ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED
+                           : 0u),
+                      &level, 1u, D3D11_SDK_VERSION, __uuidof(ID3D11Device), nullptr,
+                      r.forward_context_state.GetAddressOf()))) {
+                reason = "resources";
+              }
+            }
+          }
+          D3D11_TEXTURE2D_DESC existing_desc = {};
+          if (r.forward_replay_textures[0]) {
+            r.forward_replay_textures[0]->GetDesc(&existing_desc);
+          }
+          if (!r.forward_replay_textures[0] || existing_desc.Width != r.forward_color_width
+              || existing_desc.Height != r.forward_color_height || r.forward_replay_format != color_view_desc.Format) {
+            const D3D11_TEXTURE2D_DESC replay_desc = {
+                .Width = r.forward_color_width,
+                .Height = r.forward_color_height,
+                .MipLevels = 1u,
+                .ArraySize = 1u,
+                .Format = color_view_desc.Format,
+                .SampleDesc = {1u, 0u},
+                .Usage = D3D11_USAGE_DEFAULT,
+                .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE};
+            for (uint32_t i = 0u; i < 2u; ++i) {
+              r.forward_replay_targets[i].Reset();
+              r.forward_replay_views[i].Reset();
+              r.forward_replay_textures[i].Reset();
+              if (FAILED(g_rt12->device11->CreateTexture2D(&replay_desc, nullptr, r.forward_replay_textures[i].GetAddressOf()))
+                  || FAILED(g_rt12->device11->CreateRenderTargetView(r.forward_replay_textures[i].Get(), nullptr,
+                                                                     r.forward_replay_targets[i].GetAddressOf()))
+                  || FAILED(g_rt12->device11->CreateShaderResourceView(r.forward_replay_textures[i].Get(), nullptr,
+                                                                       r.forward_replay_views[i].GetAddressOf()))) {
+                reason = "resources";
+              }
+            }
+            r.forward_replay_format = color_view_desc.Format;
+          }
+        }
+        if (reason == nullptr) {
+          ++r.forward_draw_count;
+        } else {
+          draw = {};
+          r.forward_capture_reason = reason;
+        }
+      }
       skipped = export_to(&r.forward_lod_opaque, &r.forward_lod_opaque_frame);
     }
     // Counts are per frame, so the panel reports this frame's forward draws: the first one zeroes them.
@@ -121,6 +437,8 @@ struct ForwardEnvDrawCallback {
         pt::g_pt_panel.forward_skip_size = 0u;
         pt::g_pt_panel.forward_skip_uav = 0u;
       }
+      pt::g_pt_panel.forward_captured = r.forward_draw_count;
+      pt::g_pt_panel.forward_capture_reason = r.forward_capture_reason;
       if (blended && consume) {
         ++pt::g_pt_panel.forward_glass_binds;
       } else if (skipped == nullptr) {
