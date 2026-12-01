@@ -139,6 +139,9 @@ cbuffer PtParams : register(b0) {  // order = params[] in pt_rt12.hpp (56 dwords
 uint PtHash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
 bool PtSparseSelected(uint2 pixel) { return uint(asfloat(g_pt_noise.Load(int3((pixel.x + 53u) % 128u, (pixel.y + 91u) % 128u + 128u * (g_frame % 32u), 0)).x) * 256.0) < g_sparse_levels; }
 float PtRandom(inout uint s) { s = PtHash(s + 0x9e3779b9u); return float(s >> 8) * (1.0 / 16777216.0); }
+static const float kPtForwardCubeMaxLod = 9.0;  // A74: game cube mip = roughness * (mips - 1), 10 mips (A73)
+// A74: linear (game mip-pick) roughness of a forward-env LOD export; lod8 is the mip in 1/16 steps.
+float PtForwardLodLinearRoughness(uint packed) { return saturate(float(packed & 255u) / (16.0 * kPtForwardCubeMaxLod)); }
 static float3 g_pt_sun_color;
 static float3 g_pt_sun_dir;
 static float3 g_pt_scene_shadow;

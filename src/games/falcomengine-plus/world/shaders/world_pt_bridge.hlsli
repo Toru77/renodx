@@ -206,7 +206,11 @@ RAB_Surface RAB_GetGBufferSurface(uint2 pixel, bool prev) {
            : !PtLoadSurface(pixel, rs)) return PtEmptySurface();
   const uint normal_flags = prev ? g_pt_prev_normal.Load(int3(pixel, 0)).w : g_pt_normal.Load(int3(pixel, 0)).w;
 #if defined(PT_WATER_SURFACE)
-  if ((normal_flags & 2u) == 0u) return PtEmptySurface();
+  // A74 M2.3: g_forward_flags 1 traces water (flag 2) pixels, 2 traces glass (flag 64) pixels that have a forward LOD export.
+  const bool water_pixel = (g_forward_flags & 1u) != 0u && (normal_flags & 2u) != 0u;
+  const uint glass_lod = (!water_pixel && (g_forward_flags & 2u) != 0u && (normal_flags & 64u) != 0u)
+      ? g_pt_forward_lod.Load(int3(pixel, 0)) : 0u;
+  if (!water_pixel && glass_lod == 0u) return PtEmptySurface();
 #endif
   RAB_Surface s = (RAB_Surface)0;
   s.flags = 1u | 8u | ((rs.flags & RTXDI_SURFACE_FLAG_CHARACTER) != 0u ? 2u : 0u);
@@ -243,7 +247,7 @@ RAB_Surface RAB_GetGBufferSurface(uint2 pixel, bool prev) {
   s.shadowColor = m.shadow_color; s.fogIntensity = m.fog_intensity;
 #if defined(PT_WATER_SURFACE)
   s.material.diffuseAlbedo = 0.0;
-  s.material.roughness = saturate(g_water_roughness);
+  s.material.roughness = water_pixel ? saturate(g_water_roughness) : saturate(square(PtForwardLodLinearRoughness(glass_lod)));
 #else
   const float mrt_scale = prev ? (g_pt_prev_mrt1.Load(int3(pixel, 0)).y & 255u) * (1.0 / 255.0)
                                : (g_pt_mrt1.Load(int3(pixel, 0)).y & 255u) * (1.0 / 255.0);

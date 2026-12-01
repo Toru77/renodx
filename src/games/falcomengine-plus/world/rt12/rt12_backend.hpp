@@ -414,6 +414,13 @@ struct Rt12PtState {
   uint32_t water_counter_frame[kRt12Slots] = {};
   bool water_counter_pending[kRt12Slots] = {};
   uint32_t water_counter_published_frame = 0u;
+  // A74 M2.3: blended forward-env draws export (depth24 << 8 | lod8) here before ssr2 (cleared to 0 by the frame's first
+  // export); the water dispatch reads it as t61 and the post-ssr2 draws as t50. *_frame: frame of the first export
+  // (UINT32_MAX = none or recreated).
+  Rt12Shared forward_lod_transparent;
+  uint32_t forward_lod_transparent_frame = UINT32_MAX;
+  uint32_t forward_glass_frame = UINT32_MAX;  // frame whose water dispatch traced glass; its output is water_reflection[forward_glass_slot]
+  uint32_t forward_glass_slot = 0u;
   // SHARC (M2): update and resolve PSOs (the trace PSO's root signature), the three cache buffers (DEFAULT, rest state COMMON)
   // and the clear-trigger state (OpenRemix sharc.cpp:368-475).
   Microsoft::WRL::ComPtr<ID3D12PipelineState> sharc_update_pso, sharc_resolve_pso;

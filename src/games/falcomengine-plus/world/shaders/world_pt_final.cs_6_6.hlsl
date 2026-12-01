@@ -311,6 +311,7 @@ float3 PtTraceDesignAReflection(RAB_Surface surface, uint2 pixel, float sparse_s
 void main(uint3 id : SV_DispatchThreadID) {
   if (any(id.xy >= g_size)) return;
 #if defined(PT_WATER_SURFACE)
+  if ((g_forward_flags & 2u) != 0u && g_pt_forward_lod.Load(int3(id.xy, 0)) != 0u) PtCount(91u);
   const RAB_Surface surface = RAB_GetGBufferSurface(id.xy, false);
   if (!RAB_IsSurfaceValid(surface)) {
     g_pt_specular[id.xy] = float4(0, 0, 0, 0);
@@ -318,8 +319,13 @@ void main(uint3 id : SV_DispatchThreadID) {
   }
   // A50 W1: the water surface traces the design A reflection directly, with no reservoir. Water is a pure mirror (F0 1),
   // so the output is the incoming radiance without demodulation (A18), clamped and capped as for reflective primaries.
-  PtCount(5u);
-  for (uint trace = 0u; trace < g_samples; ++trace) PtCount(6u);
+  const bool water_pixel = (g_forward_flags & 1u) != 0u && (g_pt_normal.Load(int3(id.xy, 0)).w & 2u) != 0u;
+  if (water_pixel) {
+    PtCount(5u);
+    for (uint trace = 0u; trace < g_samples; ++trace) PtCount(6u);
+  } else {
+    PtCount(92u);  // A74 M2.3: glass pixel traced
+  }
   float distance = 0.0;
   float3 rgb = PtInvalidPixelGuard(PtTraceDesignAReflection(surface, id.xy, 1.0, true, true, distance)
                                    / float(max(g_samples, 1u))) * g_refl_intensity;

@@ -385,6 +385,9 @@ inline std::string SerializePtReport() {
   out << "water surface reason: " << p.water_reason << "\n";
   out << "water surface pixels: " << p.gpu_water_pixels << "\n";
   out << "water surface traces: " << p.gpu_water_traces << "\n";
+  out << "forward glass: exports " << p.forward_glass_exports << ", binds " << p.forward_glass_binds << ", skips rtv/size/uav "
+      << p.forward_skip_targets << "/" << p.forward_skip_size << "/" << p.forward_skip_uav << ", gpu exported "
+      << p.gpu_glass_exported << ", traced " << p.gpu_glass_traced << "\n";
   out << "water roughness: " << g_pt_reflection_water_roughness << "\n";
   out << "debug logging: " << PtDiagnosticCaptureEnabled() << "\n";
   std::vector<PtEvent> events;

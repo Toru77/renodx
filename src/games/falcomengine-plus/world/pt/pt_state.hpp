@@ -82,7 +82,11 @@ inline float g_pt_samples = 1.f, g_pt_max_bounces = 16.f, g_pt_russian_roulette 
              g_pt_ray_max = 500.f, g_pt_env_bias = 0.02f, g_pt_char_bias = 0.02f, g_pt_lamp_clearance = 0.2f, g_pt_sun_casters = 0.f;
 inline float g_pt_reflection_enabled = 1.f, g_pt_reflection_intensity = 1.f,
              g_pt_reflection_roughness_scale = 0.f;
-inline float g_pt_forward_reflections = 0.f;  // A74 M1.6: patches allowlisted t17 shaders at pipeline creation (needs PT Reflections); nothing binds t49 yet
+inline float g_pt_forward_reflections = 0.f;  // A74: patches allowlisted t17 shaders at pipeline creation (needs PT Reflections); glass and characters bind the traced reflection at runtime
+inline float g_pt_forward_glass = 1.f;  // A74 M2.3: glass (blended forward-env draws) takes the traced reflection
+inline bool PtForwardGlassOn() {
+  return g_pt_reflection_enabled > 0.5f && g_pt_forward_reflections > 0.5f && g_pt_forward_glass > 0.5f;
+}
 inline float g_pt_reflection_sample_clamp = 1.f;
 inline float g_pt_reflection_clamp_enabled = 1.f;
 inline float g_pt_gi_clamp_enabled = 1.f, g_pt_gi_clamp = 1.f, g_pt_gi_clamp_mode = 0.f;
@@ -182,6 +186,9 @@ struct PtPanel {
   uint32_t water_cache_fine_hits = 0u, water_cache_coarse_hits = 0u, water_cache_far_hits = 0u, water_emissive_hits = 0u;  // A52
   uint32_t water_refl_gi_rays = 0u, water_refl_sun_rays = 0u, water_refl_lamp_rays = 0u;
   const char* water_reason = "off";
+  uint32_t forward_frame = UINT32_MAX;  // A74: frame of the forward_* CPU counts below
+  uint32_t forward_glass_exports = 0u, forward_glass_binds = 0u, forward_skip_targets = 0u, forward_skip_size = 0u, forward_skip_uav = 0u;
+  uint32_t gpu_glass_exported = 0u, gpu_glass_traced = 0u;  // water counters 91, 92
   uint32_t gpu_exact = 0u, gpu_hits = 0u, gpu_misses = 0u, gpu_atlas_hits = 0u, gpu_lock_drops = 0u, gpu_writes = 0u;
   uint32_t gpu_dynamic_lookups = 0u, gpu_unsliced_lookups = 0u, gpu_atlas_cache_hits = 0u;
   uint32_t gpu_unsliced_shadow_only = 0u, gpu_unsliced_alpha = 0u, gpu_unsliced_no_uv = 0u;
@@ -302,6 +309,8 @@ inline void DrawPtPanel() {
   ImGui::Text("Water surface: %s, reason %s, pixels %u, traces %u", p.water_on ? "on" : "off", p.water_reason, p.gpu_water_pixels,
               p.gpu_water_traces);
   ImGui::Text("Water roughness: %.2f", g_pt_reflection_water_roughness);
+  ImGui::Text("Forward glass: exports %u, binds %u, skips rtv/size/uav %u/%u/%u, GPU exported %u, traced %u", p.forward_glass_exports,
+              p.forward_glass_binds, p.forward_skip_targets, p.forward_skip_size, p.forward_skip_uav, p.gpu_glass_exported, p.gpu_glass_traced);
   if (p.gpu_available) {
     const uint32_t now = static_cast<uint32_t>(falcom_world::g_state.frame.load());
     const uint32_t gpu = static_cast<uint32_t>(p.gpu_frame);

@@ -588,7 +588,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     }
   }
   const bool refl_on = pt::g_pt_reflection_enabled > 0.5f && input.color.texture12 && input.mrt1.texture12 && input.mrt2.texture12;
-  const bool water_on = pt::g_pt_reflection_water_surface > 0.5f && refl_on;
+  const bool water_on = (pt::g_pt_reflection_water_surface > 0.5f || pt::PtForwardGlassOn()) && refl_on;
   const bool refl_target = refl_on || pt::g_restir_direct > 0.5f;
   // A50 W1: the water pass has no reservoir; only its per-slot b1 constants (a copy of the main ones) remain.
   if (!water_on) {
@@ -610,6 +610,19 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
       RetireShared(s, refl, s.last_signal);
       return fallback(pt::PtReason::TargetFailed);
     }
+  }
+  // A74 M2.3: glass LOD export target at the trace size; a recreated texture holds no export until the next clear.
+  if (pt::PtForwardGlassOn() && (!r.forward_lod_transparent.texture11 || r.forward_lod_transparent.width != w
+                                 || r.forward_lod_transparent.height != h)) {
+    RetireShared(s, r.forward_lod_transparent, s.last_signal);
+    r.forward_lod_transparent_frame = UINT32_MAX;
+    if (FAILED(CreateRt12Shared(s, device, DXGI_FORMAT_R32_UINT, w, h, 1u, true, &r.forward_lod_transparent))) {
+      RetireShared(s, r.forward_lod_transparent, s.last_signal);
+      pt::PtLogWarn("[world-rt12] forward glass LOD target failed; glass keeps the cube");
+    }
+  } else if (!pt::PtForwardGlassOn() && r.forward_lod_transparent.texture11) {
+    RetireShared(s, r.forward_lod_transparent, s.last_signal);
+    r.forward_lod_transparent_frame = UINT32_MAX;
   }
   const bool game_sun_shadows = pt::g_restir_game_sun_shadows > 0.5f;
   Rt12Shared& sun_vis = r.sun_visibility[k];
@@ -1964,6 +1977,11 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
       || source_identity.transfer_configuration != s.di_transfer.configuration_generation || source_identity.frame != frame) {
     r.water_params[48] = 0u;
   }
+  // A74 M2.3: flag 1 traces water pixels, flag 2 traces glass pixels that exported depth and LOD this frame.
+  const bool water_pixels = pt::g_pt_reflection_water_surface > 0.5f;
+  const bool glass_pixels = pt::PtForwardGlassOn() && r.forward_lod_transparent_frame == frame
+                            && r.forward_lod_transparent.texture12 != nullptr;
+  r.water_params[53] = (water_pixels ? 1u : 0u) | (glass_pixels ? 2u : 0u);
   const Rt12PtWaterFrame& in = r.water_frame_inputs;
   // Water counters: a completed readback is published once, in frame order; never waits.
   const uint64_t completed = Rt12CompletedValue(s);
@@ -2005,6 +2023,8 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
         pt::g_pt_panel.water_calib_skip_disagree = values[87];
         pt::g_pt_panel.water_calib_skip_layered = values[88];
         pt::g_pt_panel.water_calib_scalar_only = values[89];
+        pt::g_pt_panel.gpu_glass_exported = values[91];
+        pt::g_pt_panel.gpu_glass_traced = values[92];
         r.water_counter_published_frame = r.water_counter_frame[i];
       }
       r.water_counter_pending[i] = false;
@@ -2163,6 +2183,7 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
         resource = normal_copy.texture12.Get();
         view = Rt12TextureSrv(mrt_view_format);
       }
+      if (i == 60u) resource = glass_pixels ? r.forward_lod_transparent.texture12.Get() : nullptr;
       if (view.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN) {
         FailSession(s, Rt12Reason::CreateFailed, "pt water descriptor", static_cast<HRESULT>(0x80000000u | i));
         return fallback("resources");
@@ -2196,7 +2217,8 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
                                          in.resources[34].Get(), in.resources[35].Get(), in.resources[36].Get(),
                                          in.resources[37].Get(), in.resources[38].Get(), in.resources[39].Get(),
                                          in.resources[41].Get(), in.resources[42].Get(), in.resources[49].Get(),
-                                         in.resources[55].Get(), in.resources[56].Get(), in.resources[58].Get()};
+                                         in.resources[55].Get(), in.resources[56].Get(), in.resources[58].Get(),
+                                         glass_pixels ? r.forward_lod_transparent.texture12.Get() : nullptr};
   for (ID3D12Resource* resource : water_reads) {
     if (resource) Transition(barriers, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   }
@@ -2290,6 +2312,10 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
   }
   s.unfenced_execution = false;
   water_slot.fence_value = b;
+  if (glass_pixels) {
+    r.forward_glass_frame = frame;
+    r.forward_glass_slot = k;
+  }
   if (water_perf_timing) {
     r.perf_pending[water_block] = true;
     r.perf_fence[water_block] = b;

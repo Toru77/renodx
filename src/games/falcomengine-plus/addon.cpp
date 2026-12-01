@@ -54,6 +54,7 @@
 #include "./world/compute/compute.hpp"  // shared compute-pass helpers (D3D12 helper-pass layout and null slots)
 #include "./world/rtxdi/rtxdi_debug_layout.h"
 #include "./world/world.hpp"  // Phase 0 world-space research module (DevKit-only)
+#include "./world/pt/pt_forward.hpp"  // A74 forward-env export, glass and character reflection binding
 
 namespace {
 
@@ -9688,7 +9689,8 @@ static bool SoraSSRVanillaActive(reshade::api::command_list* cmd_list) {
 static bool OnBeforeSoraSSR2Draw(reshade::api::command_list* cmd_list) {
   const bool pt_refl = PtReflectionOverride();
   const bool water_surface_on = falcom_world::pt::g_pt_reflection_water_surface > 0.5f;
-  if (!(pt_refl && water_surface_on)) {
+  const bool glass_on = falcom_world::pt::PtForwardGlassOn();
+  if (!(pt_refl && (water_surface_on || glass_on))) {
     // The water path is not active: clear a stale water state once (reason "off" marks it cleared).
     bool water_stale = false;
     {
@@ -9746,12 +9748,12 @@ static bool OnBeforeSoraSSR2Draw(reshade::api::command_list* cmd_list) {
   if (pt_refl) {
     const bool fresh = g_pt_reflection_view.handle != 0u && g_pt_reflection_frame == falcom_world::g_state.frame.load();
     reshade::api::resource_view refl_view = fresh ? g_pt_reflection_view : reshade::api::resource_view{};
-    if (fresh && falcom_world::pt::g_pt_reflection_water_surface > 0.5f && dd->captured_ssr_depth_srv.handle && dd->captured_ssr_depth_live
+    if (fresh && (water_surface_on || glass_on) && dd->captured_ssr_depth_srv.handle && dd->captured_ssr_depth_live
         && dd->captured_ssr_mrt_srv.handle && dd->captured_ssr_mrt_live) {
       const reshade::api::resource_view water_view =
           falcom_world::rt12::RunPtWaterTrace(dev, cmd_list, dd->captured_ssr_depth_srv, dd->captured_ssr_mrt_srv);
-      if (water_view.handle != 0u) refl_view = water_view;
-    } else if (water_surface_on) {
+      if (water_surface_on && water_view.handle != 0u) refl_view = water_view;  // A74 M2.3: glass-only traces keep the main reflection for ssr2
+    } else if (water_surface_on || glass_on) {
       falcom_world::rt12::SetPtWaterOff("gate");
     }
     cmd_list->push_descriptors(
@@ -17242,6 +17244,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   if (fdw_reason == DLL_PROCESS_DETACH) {
     renodx::utils::pipeline::UnregisterOnInitCallback(OnInitPipelineCapture);
     renodx::utils::pipeline::UnregisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
+    renodx::utils::command_action::Unregister(falcom_world::rt12::ForwardEnvDrawCallback{});
   }
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
   if (fdw_reason == DLL_PROCESS_ATTACH) {
@@ -17249,6 +17252,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     // A74 M1.6: utils::pipeline only accepts callbacks once mods::shader::Use has attached it.
     if (falcom_world::g_state.supported && (falcom_world::HookOffMask() & 128u) == 0u) {
       renodx::utils::pipeline::RegisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
+      for (const uint32_t hash : falcom_world::contract::kForwardEnvPatchAllowlist) {
+        renodx::utils::command_action::RegisterCallback(
+            falcom_world::rt12::ForwardEnvDrawCallback{},
+            {.shader_hash = hash,
+             .command_types = renodx::utils::command_action::COMMAND_TYPE_DRAW | renodx::utils::command_action::COMMAND_TYPE_DRAW_INDEXED});
+      }
     }
   }
   return TRUE;

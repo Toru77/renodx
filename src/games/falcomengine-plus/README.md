@@ -34,7 +34,7 @@ The addon observes game draws and lighting inputs, classifies geometry from shad
 
 #### Forward reflection census
 
-The Forward Reflections tab holds the toggle for path-traced reflections on forward t17 shaders; the shader census records texEnvMap_g/SmplCube_s pixel shaders by hash with their patch status in `world_pool.json`. With the toggle on at pipeline creation, the A74 DXBC patcher (`world/contract/dxbc_patch.hpp`) adds a t49 reflection read and select after each t17 cube sample in allowlisted shaders; nothing binds t49 yet, so output is unchanged.
+The Forward Reflections tab holds Forward Reflections, which patches allowlisted texEnvMap_g/SmplCube_s pixel shaders at creation (`world/contract/dxbc_patch.hpp`): after each t17 sample they export depth and mip to u7 and take t49 where it is valid and t50 matches their depth. Glass (blended draws) exports at the SSR layer, the water pass (`world/pt/pt_rt12.hpp` `RunPtWaterTrace`) traces those pixels with the exported roughness, and the post-SSR glass draw binds that output (`world/pt/pt_forward.hpp`). Patch status is in `world_pool.json` `forward_env`.
 
 **Code:** [`world/contract/shader_registry.hpp`](world/contract/shader_registry.hpp), [`world/contract/shader_contract.hpp`](world/contract/shader_contract.hpp), [`world/world_settings.hpp`](world/world_settings.hpp).
 
