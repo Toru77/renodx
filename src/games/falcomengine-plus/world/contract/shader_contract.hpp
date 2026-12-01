@@ -74,6 +74,8 @@ inline constexpr uint32_t kAlphaSwizzleSlot = 10u;            // cb_tex_swizzle.
 inline constexpr uint32_t kForwardEnvTextureSlot = 17u;       // forward reflections: TextureCube texEnvMap_g (t17)
 inline constexpr uint32_t kForwardEnvSamplerSlot = 14u;       // forward reflections: SamplerState SmplCube_s (s14)
 inline constexpr uint32_t kForwardEnvFrrSlot = 49u;           // A74 M1: Texture2D FRR (forward reflection result, RGBA16F, a = valid) read by patched t17 shaders
+inline constexpr uint32_t kForwardEnvDepthSlot = 50u;  // A74 M2: Texture2D<uint> export of the drawing class (depth24 << 8 | lod8) matched by patched t17 shaders
+inline constexpr uint32_t kForwardEnvLodSlot = 7u;     // A74 M2: RWTexture2D<uint> u7, atomic_umax LOD export of patched t17 shaders
 // A74 M1.6: forward-env shaders whose ALL_SITES patch is proven bit-identical on WARP by falcom-dxbc-patch-test
 // (real DevKit dumps). Owner-directed safety gate until the in-game A/B (M1.7, after M4).
 inline constexpr uint32_t kForwardEnvPatchAllowlist[] = {0x0FD9719Fu, 0xECBAA364u, 0x9B6612FFu, 0xC2468BF2u, 0x2162672Fu};

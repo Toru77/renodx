@@ -242,7 +242,7 @@ inline void OnDestroyPipelineClassify(reshade::api::device* device, reshade::api
 }
 
 // A74 M1.6 create_pipeline callback (registered in addon.cpp after mods::shader::Use attaches utils::pipeline).
-// Inert: nothing binds t49 yet, so a patched shader renders bit-identically (falcom-dxbc-patch-test M1.5). Only
+// Inert: nothing binds t49 yet, so a patched shader renders bit-identically (falcom-dxbc-patch-test M2.1, FRR_EXPORT). Only
 // pure CPU work runs under the registry lock.
 inline bool OnCreatePipelineForwardEnvPatch(
     reshade::api::device* device,
@@ -274,7 +274,7 @@ inline bool OnCreatePipelineForwardEnvPatch(
         registry.forward_env_patch.insert_or_assign(hash, "refused: not a forward-env material shader (b5/b10)");
         continue;
       }
-      dxbc::PatchedShader result = dxbc::Patch(bytes, desc->code_size, dxbc::PatchLevel::ALL_SITES);
+      dxbc::PatchedShader result = dxbc::Patch(bytes, desc->code_size, dxbc::PatchLevel::FRR_EXPORT);
       if (!result.valid) {
         registry.forward_env_patch.insert_or_assign(hash, "refused: " + result.error);
         continue;

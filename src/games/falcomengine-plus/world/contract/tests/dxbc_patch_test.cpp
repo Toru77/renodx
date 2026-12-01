@@ -1,4 +1,5 @@
-// A74 offline DXBC gate, M1.5: Levels None to AllSites, token decode/re-emit identity, the t17 site census and the WARP render harness. Fixtures are compiled from HLSL
+// A74 offline DXBC gate, M2.1: Levels None to FRR_EXPORT, token decode/re-emit identity, the t17 site census, the
+// encoding oracle and the WARP render harness. Fixtures are compiled from HLSL
 // with D3DCompile; the real DevKit dumps in FALCOM_BYTECODE_DIR are authority.
 // Every case runs in its own child process so a crash is a reported FAIL.
 #include <windows.h>
@@ -221,6 +222,33 @@ constexpr const char* kTailOneSiteLines[] = {
     "movc r6.xyz, r12.wwww, r12.xyzw, r6.xyzw\n",
 };
 
+// u7 at pixel (0,0) after an FRR_EXPORT render: z = 0.5 -> depth24 0x7FFFFF; LOD 0.5 (b-registers 0.5f) -> 8, immediate 0 -> 0.
+constexpr uint32_t kLodExportExpected[] = {0x7FFFFF08u, 0x7FFFFF08u, 0u, 0x7FFFFF00u, 0x7FFFFF08u, 0x7FFFFF08u, 0u};
+static_assert(std::size(kLodExportExpected) == kFixtureCount);
+constexpr uint32_t kExportBlockOpcodes[17] = {0x1Cu, 0x36u, 0x38u, 0x1Cu, 0x32u, 0x33u, 0x1Cu, 0x8Cu, 0xB0u,
+                                              0x2Du, 0x55u, 0x55u, 0x20u, 0x2Du, 0x31u, 0x01u, 0x37u};
+// D3DDisassemble lines of the 0x2162672F FRR_EXPORT patch: dcl_temps 12 -> 14, T = r12, U = r13, site r6.xyz, LOD l(0).
+constexpr const char* kTailExportLines[] = {
+    "dcl_resource_texture2d (uint,uint,uint,uint) t50\n", "dcl_uav_typed_texture2d (uint,uint,uint,uint) u7\n",
+    "dcl_input_ps_siv linear noperspective v0.xyz, position\n", "dcl_temps 14\n",
+    "mul r13.x, v0.z, l(16777215.000000)\n", "mad r13.y, l(0.000000), l(16.000000), l(0.500000)\n",
+    "min r13.y, r13.y, l(255.000000)\n", "bfi r13.x, l(24), l(8), r13.x, r13.y\n",
+    "atomic_umax u7, r12.xyxx, r13.x\n",
+    "ld_indexable(texture2d)(uint,uint,uint,uint) r13.y, r12.xyzw, t50.xxxx\n",
+    "ushr r13.x, r13.x, l(8)\n", "ieq r13.x, r13.x, r13.y\n", "and r12.w, r12.w, r13.x\n",
+    "movc r6.xyz, r12.wwww, r12.xyzw, r6.xyzw\n"};
+// fxc authority for the t50/u7/SV_Position.xyz tokens the FRR_EXPORT block and declarations use.
+constexpr const char* kEncodingOracleSource = R"hlsl(
+Texture2D<uint> forward_depth : register(t50);
+RWTexture2D<uint> forward_lod : register(u7);
+cbuffer oracle_constants : register(b0) { uint4 oracle_values; };
+float4 main(float4 position : SV_Position) : SV_Target {
+  InterlockedMax(forward_lod[uint2(position.xy)], oracle_values.x);
+  const uint depth = forward_depth.Load(int3(position.xy, 0));
+  return float4(depth, position.z, 0.0, 1.0);
+}
+)hlsl";
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -310,7 +338,118 @@ int main(int argc, char** argv) {
       size_t declared_files = 0u;
       size_t all_sites_files = 0u;
       size_t all_sites_total = 0u;
+      size_t export_files = 0u;
+      size_t export_sites = 0u;
       std::error_code error;
+      {
+        ID3DBlob* oracle_code = nullptr;
+        ID3DBlob* oracle_errors = nullptr;
+        const HRESULT oracle_compile_hr =
+            D3DCompile(kEncodingOracleSource, std::strlen(kEncodingOracleSource), "encoding oracle", nullptr, nullptr,
+                       "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0u, &oracle_code, &oracle_errors);
+        if (oracle_errors != nullptr) {
+          std::printf("encoding oracle: D3DCompile: %.*s\n", static_cast<int>(oracle_errors->GetBufferSize()),
+                      static_cast<const char*>(oracle_errors->GetBufferPointer()));
+          oracle_errors->Release();
+        }
+        CHECK(SUCCEEDED(oracle_compile_hr) && oracle_code != nullptr, "encoding oracle: D3DCompile hr=0x%08X",
+              oracle_compile_hr);
+        if (SUCCEEDED(oracle_compile_hr) && oracle_code != nullptr) {
+          const auto* oracle_begin = static_cast<const uint8_t*>(oracle_code->GetBufferPointer());
+          const std::vector<uint8_t> oracle_bytes(oracle_begin, oracle_begin + oracle_code->GetBufferSize());
+          oracle_code->Release();
+          const auto token_text = [](const std::vector<uint32_t>& tokens) {
+            std::string text;
+            char word[16] = {};
+            for (const uint32_t token : tokens) {
+              std::snprintf(word, sizeof(word), "0x%08X ", token);
+              text += word;
+            }
+            return text;
+          };
+          dxbc::internal::Span oracle_program;
+          const bool oracle_chunk =
+              dxbc::internal::ProgramChunk(oracle_bytes.data(), oracle_bytes.size(), &oracle_program);
+          CHECK(oracle_chunk, "encoding oracle: no SHEX/SHDR chunk");
+          if (oracle_chunk) {
+            const dxbc::Program oracle = dxbc::Decode(oracle_program);
+            CHECK(oracle.valid, "encoding oracle: Decode: %s", oracle.error.c_str());
+            if (oracle.valid) {
+              const dxbc::Instruction* uav_declaration = nullptr;
+              const dxbc::Instruction* depth_declaration = nullptr;
+              const dxbc::Instruction* lod_atomic = nullptr;
+              const dxbc::Instruction* depth_load = nullptr;
+              const dxbc::Instruction* position_declaration = nullptr;
+              for (const dxbc::Instruction& instruction : oracle.instructions) {
+                if (instruction.Opcode() == dxbc::OPCODE_DCL_UAV_TYPED && uav_declaration == nullptr) {
+                  uav_declaration = &instruction;
+                }
+                if (instruction.Opcode() == dxbc::OPCODE_DCL_RESOURCE && instruction.declaration_tokens.size() >= 2u
+                    && instruction.declaration_tokens[1] == contract::kForwardEnvDepthSlot) {
+                  depth_declaration = &instruction;
+                }
+                if (instruction.Opcode() == 0xB0u && lod_atomic == nullptr) {
+                  lod_atomic = &instruction;
+                }
+                if (instruction.Opcode() == 0x2Du && depth_load == nullptr) {
+                  depth_load = &instruction;
+                }
+                if (instruction.Opcode() == dxbc::OPCODE_DCL_INPUT_PS_SIV && instruction.declaration_tokens.size() == 3u
+                    && instruction.declaration_tokens[2] == dxbc::kSystemValuePosition) {
+                  position_declaration = &instruction;
+                }
+              }
+              CHECK(uav_declaration != nullptr && uav_declaration->opcode_token == 0x0400189Cu
+                        && uav_declaration->declaration_tokens
+                               == (std::vector<uint32_t>{0x0011E000u, contract::kForwardEnvLodSlot, 0x00004444u}),
+                    "encoding oracle: u7 declaration opcode=0x%08X tokens=[%s]",
+                    (uav_declaration != nullptr ? uav_declaration->opcode_token : 0u),
+                    (uav_declaration != nullptr ? token_text(uav_declaration->declaration_tokens).c_str() : ""));
+              CHECK(depth_declaration != nullptr && depth_declaration->opcode_token == 0x04001858u
+                        && depth_declaration->declaration_tokens
+                               == (std::vector<uint32_t>{0x00107000u, contract::kForwardEnvDepthSlot, 0x00004444u}),
+                    "encoding oracle: t50 declaration opcode=0x%08X tokens=[%s]",
+                    (depth_declaration != nullptr ? depth_declaration->opcode_token : 0u),
+                    (depth_declaration != nullptr ? token_text(depth_declaration->declaration_tokens).c_str() : ""));
+              CHECK(lod_atomic != nullptr && lod_atomic->operands.size() == 3u
+                        && lod_atomic->operands[0].token == 0x0011E000u
+                        && lod_atomic->operands[0].immediates == (std::vector<uint32_t>{contract::kForwardEnvLodSlot}),
+                    "encoding oracle: atomic_umax u7 operand=0x%08X tokens=[%s]",
+                    (lod_atomic != nullptr && !lod_atomic->operands.empty() ? lod_atomic->operands[0].token : 0u),
+                    (lod_atomic != nullptr && !lod_atomic->operands.empty()
+                         ? token_text(lod_atomic->operands[0].immediates).c_str()
+                         : ""));
+              CHECK(depth_load != nullptr
+                        && depth_load->extended_opcode_tokens
+                               == (std::vector<uint32_t>{0x800000C2u, 0x00111103u}),
+                    "encoding oracle: t50 load extended=[%s]",
+                    (depth_load != nullptr ? token_text(depth_load->extended_opcode_tokens).c_str() : ""));
+              CHECK(position_declaration != nullptr
+                        && position_declaration->declaration_tokens[0] == 0x00101072u,
+                    "encoding oracle: SV_Position declaration=[%s]",
+                    (position_declaration != nullptr ? token_text(position_declaration->declaration_tokens).c_str() : ""));
+              dxbc::internal::Span oracle_signature;
+              bool oracle_rw_read = false;
+              uint8_t oracle_rw_mask = 0u;
+              if (dxbc::internal::ChunkData(oracle_bytes.data(), oracle_bytes.size(),
+                                            dxbc::internal::FourCC('I', 'S', 'G', 'N'), &oracle_signature)) {
+                uint32_t oracle_elements = 0u;
+                (void)oracle_signature.Read32(0u, &oracle_elements);
+                for (uint32_t element = 0u; element < oracle_elements && !oracle_rw_read; ++element) {
+                  uint32_t oracle_system_value = 0u;
+                  if (!oracle_signature.Read32(8u + 24u * element + 8u, &oracle_system_value)) break;
+                  if (oracle_system_value != dxbc::kSystemValuePosition) continue;
+                  oracle_rw_read = oracle_signature.Read8(8u + 24u * element + 21u, &oracle_rw_mask);
+                }
+              }
+              CHECK(oracle_rw_read && oracle_rw_mask == 0x7u, "encoding oracle: ISGN SV_Position rw mask=0x%02X",
+                    oracle_rw_mask);
+              std::printf("encoding oracle: %s\n", (failures == 0u ? "ok" : "mismatch"));
+              std::fflush(stdout);
+            }
+          }
+        }
+      }
       for (const auto& entry : std::filesystem::directory_iterator(FALCOM_BYTECODE_DIR, error)) {
         if (entry.path().extension() != ".cso") {
           continue;
@@ -412,6 +551,13 @@ int main(int argc, char** argv) {
               ++all_sites_files;
               all_sites_total += all_sites.sites;
             }
+            const auto exported = dxbc::Patch(bytes.data(), bytes.size(), dxbc::PatchLevel::FRR_EXPORT);
+            CHECK(exported.valid == !env.sites.empty(), "%s: sweep FRR_EXPORT valid=%d sites=%zu: %s",
+                  file_name.c_str(), exported.valid ? 1 : 0, exported.sites, exported.error.c_str());
+            if (exported.valid) {
+              ++export_files;
+              export_sites += exported.sites;
+            }
           }
         }
       }
@@ -433,10 +579,13 @@ int main(int argc, char** argv) {
       CHECK(all_sites_files == kDumpCount && all_sites_total == std::size(kSiteExpectations),
             "sweep all_sites_files=%zu all_sites=%zu expected files=%zu sites=%zu", all_sites_files,
             all_sites_total, kDumpCount, std::size(kSiteExpectations));
-      std::printf("dump folder sweep: files=%zu long_tail=%zu decoded=%zu identical=%zu instructions=%zu immediates=%zu relative=%zu ext_operand=%zu ext_opcode=%zu customdata=%zu site_files=%zu sites=%zu pixel=%zu declared=%zu all_sites_files=%zu all_sites=%zu\n",
+      CHECK(export_files == kDumpCount && export_sites == std::size(kSiteExpectations),
+            "sweep export_files=%zu export_sites=%zu expected files=%zu sites=%zu", export_files, export_sites,
+            kDumpCount, std::size(kSiteExpectations));
+      std::printf("dump folder sweep: files=%zu long_tail=%zu decoded=%zu identical=%zu instructions=%zu immediates=%zu relative=%zu ext_operand=%zu ext_opcode=%zu customdata=%zu site_files=%zu sites=%zu pixel=%zu declared=%zu all_sites_files=%zu all_sites=%zu export_files=%zu export_sites=%zu\n",
                   files, long_tail_files, decoded_files, identical_files, instructions, immediates, relative,
                   ext_operand, ext_opcode, customdata, site_files, sites, pixel_files, declared_files,
-                  all_sites_files, all_sites_total);
+                  all_sites_files, all_sites_total, export_files, export_sites);
       std::fflush(stdout);
       return failures == 0u ? 0 : 1;
     }
@@ -869,6 +1018,53 @@ int main(int argc, char** argv) {
           ID3D11ShaderResourceView* frr_view = nullptr;
           (void)device->CreateShaderResourceView(frr_texture, nullptr, &frr_view);
 
+          const D3D11_TEXTURE2D_DESC lod_desc = {.Width = kRenderSize,
+                                                 .Height = kRenderSize,
+                                                 .MipLevels = 1u,
+                                                 .ArraySize = 1u,
+                                                 .Format = DXGI_FORMAT_R32_UINT,
+                                                 .SampleDesc = {.Count = 1u},
+                                                 .Usage = D3D11_USAGE_DEFAULT,
+                                                 .BindFlags = D3D11_BIND_UNORDERED_ACCESS};
+          const D3D11_TEXTURE2D_DESC lod_readback_desc = {.Width = kRenderSize,
+                                                          .Height = kRenderSize,
+                                                          .MipLevels = 1u,
+                                                          .ArraySize = 1u,
+                                                          .Format = DXGI_FORMAT_R32_UINT,
+                                                          .SampleDesc = {.Count = 1u},
+                                                          .Usage = D3D11_USAGE_STAGING,
+                                                          .BindFlags = 0u,
+                                                          .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+          ID3D11Texture2D* lod_texture = nullptr;
+          (void)device->CreateTexture2D(&lod_desc, nullptr, &lod_texture);
+          ID3D11Texture2D* lod_readback = nullptr;
+          (void)device->CreateTexture2D(&lod_readback_desc, nullptr, &lod_readback);
+          ID3D11UnorderedAccessView* lod_uav = nullptr;
+          (void)device->CreateUnorderedAccessView(lod_texture, nullptr, &lod_uav);
+
+          std::vector<uint32_t> depth_match_texels(kRenderSize * kRenderSize, 0x7FFFFF00u);
+          std::vector<uint32_t> depth_mismatch_texels(kRenderSize * kRenderSize, 0x12345600u);
+          const D3D11_TEXTURE2D_DESC depth_desc = {.Width = kRenderSize,
+                                                   .Height = kRenderSize,
+                                                   .MipLevels = 1u,
+                                                   .ArraySize = 1u,
+                                                   .Format = DXGI_FORMAT_R32_UINT,
+                                                   .SampleDesc = {.Count = 1u},
+                                                   .Usage = D3D11_USAGE_IMMUTABLE,
+                                                   .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+          const D3D11_SUBRESOURCE_DATA depth_match_data = {.pSysMem = depth_match_texels.data(),
+                                                           .SysMemPitch = kRenderSize * 4u};
+          const D3D11_SUBRESOURCE_DATA depth_mismatch_data = {.pSysMem = depth_mismatch_texels.data(),
+                                                              .SysMemPitch = kRenderSize * 4u};
+          ID3D11Texture2D* depth_match_texture = nullptr;
+          ID3D11Texture2D* depth_mismatch_texture = nullptr;
+          (void)device->CreateTexture2D(&depth_desc, &depth_match_data, &depth_match_texture);
+          (void)device->CreateTexture2D(&depth_desc, &depth_mismatch_data, &depth_mismatch_texture);
+          ID3D11ShaderResourceView* depth_match_view = nullptr;
+          ID3D11ShaderResourceView* depth_mismatch_view = nullptr;
+          (void)device->CreateShaderResourceView(depth_match_texture, nullptr, &depth_match_view);
+          (void)device->CreateShaderResourceView(depth_mismatch_texture, nullptr, &depth_mismatch_view);
+
           const std::vector<uint32_t> constants(16384u, (index < kFixtureCount ? 0x3F000000u : 0u));
           const D3D11_BUFFER_DESC constant_desc = {.ByteWidth = 65536u,
                                                     .Usage = D3D11_USAGE_IMMUTABLE,
@@ -900,6 +1096,7 @@ int main(int argc, char** argv) {
                 "%s: render harness setup failed", name);
 
           const auto render = [&](const std::vector<uint8_t>& pixel_code, ID3D11ShaderResourceView* frr,
+                                  ID3D11ShaderResourceView* depth, ID3D11UnorderedAccessView* lod,
                                   std::vector<uint8_t>* pixels) -> HRESULT {
             pixels->clear();
             if (vertex_shader == nullptr) return E_FAIL;
@@ -916,7 +1113,8 @@ int main(int argc, char** argv) {
             const D3D11_VIEWPORT viewport = {.Width = static_cast<float>(kRenderSize),
                                              .Height = static_cast<float>(kRenderSize),
                                              .MaxDepth = 1.f};
-            context->OMSetRenderTargets(target_count, target_views, nullptr);
+            context->OMSetRenderTargetsAndUnorderedAccessViews(target_count, target_views, nullptr,
+                                                               contract::kForwardEnvLodSlot, 1u, &lod, nullptr);
             context->RSSetViewports(1u, &viewport);
             context->RSSetState(rasterizer);
             context->IASetInputLayout(nullptr);
@@ -927,6 +1125,7 @@ int main(int argc, char** argv) {
             context->PSSetSamplers(0u, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
             context->PSSetShaderResources(contract::kForwardEnvTextureSlot, 1u, &cube_view);
             context->PSSetShaderResources(contract::kForwardEnvFrrSlot, 1u, &frr);
+            context->PSSetShaderResources(contract::kForwardEnvDepthSlot, 1u, &depth);
             context->Draw(3u, 0u);
             for (UINT slot = 0u; slot < target_count; ++slot) {
               if (targets[slot] == nullptr || readbacks[slot] == nullptr) continue;
@@ -944,7 +1143,7 @@ int main(int argc, char** argv) {
           };
 
           std::vector<uint8_t> vanilla_pixels;
-          const HRESULT vanilla_hr = render(code, frr_view, &vanilla_pixels);
+          const HRESULT vanilla_hr = render(code, frr_view, nullptr, nullptr, &vanilla_pixels);
           CHECK(SUCCEEDED(vanilla_hr) && !vanilla_pixels.empty(), "%s: vanilla render hr=0x%08X", name, vanilla_hr);
 
           uint32_t original_temps = 0u;
@@ -1016,7 +1215,7 @@ int main(int argc, char** argv) {
                 }
 
                 std::vector<uint8_t> declared_pixels;
-                const HRESULT declared_hr = render(declared.code, frr_view, &declared_pixels);
+                const HRESULT declared_hr = render(declared.code, frr_view, nullptr, nullptr, &declared_pixels);
                 CHECK(SUCCEEDED(declared_hr) && declared_pixels == vanilla_pixels,
                       "%s: DECL pixels differ from vanilla hr=0x%08X", name, declared_hr);
 
@@ -1045,6 +1244,12 @@ int main(int argc, char** argv) {
             CHECK(!limited.valid && limited.error == "dcl_temps 4096 + 1 exceeds 4096",
                   "%s: decl_temps_limit=[%s]", name, limited.error.c_str());
             std::printf("%s: decl_temps_limit=[%s]\n", name, limited.error.c_str());
+            std::fflush(stdout);
+            const auto export_limited =
+                dxbc::Patch(temps_mutated.data(), temps_mutated.size(), dxbc::PatchLevel::FRR_EXPORT);
+            CHECK(!export_limited.valid && export_limited.error == "dcl_temps 4096 + 1 exceeds 4096",
+                  "%s: export_decl_temps_limit=[%s]", name, export_limited.error.c_str());
+            std::printf("%s: export_decl_temps_limit=[%s]\n", name, export_limited.error.c_str());
             std::fflush(stdout);
 
             size_t position_byte = 0u;
@@ -1117,12 +1322,12 @@ int main(int argc, char** argv) {
                 }
 
                 std::vector<uint8_t> unbound_pixels;
-                const HRESULT unbound_hr = render(one_site.code, nullptr, &unbound_pixels);
+                const HRESULT unbound_hr = render(one_site.code, nullptr, nullptr, nullptr, &unbound_pixels);
                 CHECK(SUCCEEDED(unbound_hr) && unbound_pixels == vanilla_pixels,
                       "%s: ONE_SITE unbound pixels differ from vanilla hr=0x%08X", name, unbound_hr);
 
                 std::vector<uint8_t> bound_pixels;
-                const HRESULT bound_hr = render(one_site.code, frr_view, &bound_pixels);
+                const HRESULT bound_hr = render(one_site.code, frr_view, nullptr, nullptr, &bound_pixels);
                 CHECK(SUCCEEDED(bound_hr), "%s: ONE_SITE bound render hr=0x%08X", name, bound_hr);
                 const bool bound_differs = bound_pixels != vanilla_pixels;
                 float rt0[4] = {};
@@ -1221,12 +1426,12 @@ int main(int argc, char** argv) {
                 }
 
                 std::vector<uint8_t> unbound_pixels;
-                const HRESULT unbound_hr = render(all_sites.code, nullptr, &unbound_pixels);
+                const HRESULT unbound_hr = render(all_sites.code, nullptr, nullptr, nullptr, &unbound_pixels);
                 CHECK(SUCCEEDED(unbound_hr) && unbound_pixels == vanilla_pixels,
                       "%s: ALL_SITES unbound pixels differ from vanilla hr=0x%08X", name, unbound_hr);
 
                 std::vector<uint8_t> bound_pixels;
-                const HRESULT bound_hr = render(all_sites.code, frr_view, &bound_pixels);
+                const HRESULT bound_hr = render(all_sites.code, frr_view, nullptr, nullptr, &bound_pixels);
                 CHECK(SUCCEEDED(bound_hr), "%s: ALL_SITES bound render hr=0x%08X", name, bound_hr);
                 const bool bound_differs = bound_pixels != vanilla_pixels;
                 float rt0[4] = {};
@@ -1245,6 +1450,132 @@ int main(int argc, char** argv) {
                             name, all_sites.sites, all_sites_decoded.instructions.size(),
                             (unbound_pixels == vanilla_pixels ? 1 : 0), (bound_differs ? 1 : 0), rt0[0], rt0[1],
                             rt0[2], rt0[3]);
+                std::fflush(stdout);
+              }
+            }
+          }
+
+          const auto exported = dxbc::Patch(code.data(), code.size(), dxbc::PatchLevel::FRR_EXPORT);
+          if (index == kNoTempFixture) {
+            CHECK(!exported.valid && exported.error.find("destination is not a plain temp") != std::string::npos,
+                  "%s: FRR_EXPORT accepted output-destination fixture: %s", name, exported.error.c_str());
+          } else if (index == kLodClobberFixture) {
+            CHECK(!exported.valid && exported.error == kLodClobberFixtureError,
+                  "%s: FRR_EXPORT lod_clobbered=[%s]", name, exported.error.c_str());
+          } else {
+            CHECK(exported.valid && exported.sites == expected_sites, "%s: FRR_EXPORT valid=%d sites=%zu: %s", name,
+                  exported.valid ? 1 : 0, exported.sites, exported.error.c_str());
+          }
+          if (!exported.valid) {
+            std::printf("%s: frr_export_refused=[%s]\n", name, exported.error.c_str());
+            std::fflush(stdout);
+          }
+          if (exported.valid) {
+            std::string export_text;
+            const HRESULT export_disasm_hr = disassemble(exported.code, &export_text);
+            CHECK(SUCCEEDED(export_disasm_hr), "%s: FRR_EXPORT disassembly hr=0x%08X", name, export_disasm_hr);
+
+            dxbc::internal::Span export_program;
+            const bool export_chunk =
+                dxbc::internal::ProgramChunk(exported.code.data(), exported.code.size(), &export_program);
+            CHECK(export_chunk, "%s: FRR_EXPORT no SHEX/SHDR chunk", name);
+            if (export_chunk) {
+              const dxbc::Program exported_decoded = dxbc::Decode(export_program);
+              CHECK(exported_decoded.valid, "%s: FRR_EXPORT Decode: %s", name, exported_decoded.error.c_str());
+              if (exported_decoded.valid) {
+                const size_t export_mismatch =
+                    dxbc::FirstTokenMismatch(export_program, dxbc::Encode(exported_decoded));
+                CHECK(export_mismatch == dxbc::TOKENS_IDENTICAL, "%s: FRR_EXPORT re-encode differs at token %zu",
+                      name, export_mismatch);
+                CHECK(exported_decoded.instructions.size()
+                          == decoded.instructions.size() + (declares_temps ? 3u : 4u) + 17u * expected_sites,
+                      "%s: FRR_EXPORT instructions=%zu expected=%zu", name, exported_decoded.instructions.size(),
+                      decoded.instructions.size() + (declares_temps ? 3u : 4u) + 17u * expected_sites);
+
+                for (size_t k = 0u; k < expected_sites; ++k) {
+                  const size_t site_index = static_cast<size_t>(env.sites[k] - decoded.instructions.data())
+                                            + (declares_temps ? 3u : 4u) + 17u * k;
+                  for (size_t block = 0u; block < std::size(kExportBlockOpcodes); ++block) {
+                    const size_t block_index = site_index + 1u + block;
+                    CHECK(block_index < exported_decoded.instructions.size(),
+                          "%s: FRR_EXPORT block index %zu out of %zu", name, block_index,
+                          exported_decoded.instructions.size());
+                    if (block_index < exported_decoded.instructions.size()) {
+                      CHECK(exported_decoded.instructions[block_index].Opcode() == kExportBlockOpcodes[block],
+                            "%s: FRR_EXPORT block inst=%zu opcode=0x%X expected=0x%X", name, block_index,
+                            exported_decoded.instructions[block_index].Opcode(), kExportBlockOpcodes[block]);
+                    }
+                  }
+                }
+
+                if (index == kTailDumpCase) {
+                  for (const char* line : kTailExportLines) {
+                    CHECK(export_text.find(line) != std::string::npos, "%s: FRR_EXPORT disassembly lacks %s", name,
+                          line);
+                  }
+                }
+
+                std::vector<uint8_t> export_unbound_pixels;
+                const HRESULT export_unbound_hr =
+                    render(exported.code, nullptr, nullptr, nullptr, &export_unbound_pixels);
+                CHECK(SUCCEEDED(export_unbound_hr) && export_unbound_pixels == vanilla_pixels,
+                      "%s: FRR_EXPORT unbound pixels differ from vanilla hr=0x%08X", name, export_unbound_hr);
+
+                constexpr UINT kLodClear[4] = {};
+                context->ClearUnorderedAccessViewUint(lod_uav, kLodClear);
+                std::vector<uint8_t> lod_pixels;
+                const HRESULT lod_hr = render(exported.code, nullptr, nullptr, lod_uav, &lod_pixels);
+                CHECK(SUCCEEDED(lod_hr) && lod_pixels == vanilla_pixels,
+                      "%s: FRR_EXPORT lod pixels differ from vanilla hr=0x%08X", name, lod_hr);
+                context->CopyResource(lod_readback, lod_texture);
+                uint32_t lod_export = 0u;
+                D3D11_MAPPED_SUBRESOURCE lod_map = {};
+                if (SUCCEEDED(context->Map(lod_readback, 0u, D3D11_MAP_READ, 0u, &lod_map))) {
+                  lod_export = *static_cast<const uint32_t*>(lod_map.pData);
+                  context->Unmap(lod_readback, 0u);
+                }
+                if (index < kFixtureCount) {
+                  CHECK(lod_export == kLodExportExpected[index],
+                        "%s: FRR_EXPORT lod=0x%08X expected=0x%08X", name, lod_export, kLodExportExpected[index]);
+                } else if (eligible) {
+                  CHECK((lod_export >> 8u) == 0x7FFFFFu, "%s: FRR_EXPORT lod=0x%08X depth24=0x%X", name, lod_export,
+                        lod_export >> 8u);
+                } else {
+                  CHECK(lod_export == 0u || (lod_export >> 8u) == 0x7FFFFFu, "%s: FRR_EXPORT non-eligible lod=0x%08X",
+                        name, lod_export);
+                }
+
+                std::vector<uint8_t> match_pixels;
+                const HRESULT match_hr = render(exported.code, frr_view, depth_match_view, nullptr, &match_pixels);
+                CHECK(SUCCEEDED(match_hr), "%s: FRR_EXPORT depth match render hr=0x%08X", name, match_hr);
+                float match_rt0[4] = {};
+                if (match_pixels.size() >= sizeof(match_rt0)) {
+                  std::memcpy(match_rt0, match_pixels.data(), sizeof(match_rt0));
+                }
+                if (index < kFixtureCount) {
+                  CHECK(match_pixels != vanilla_pixels, "%s: FRR_EXPORT match pixels equal vanilla", name);
+                  CHECK(std::memcmp(match_rt0, kFrrExpected[index], sizeof(match_rt0)) == 0,
+                        "%s: FRR_EXPORT match rt0=(%g,%g,%g,%g) expected=(%g,%g,%g,%g)", name, match_rt0[0],
+                        match_rt0[1], match_rt0[2], match_rt0[3], kFrrExpected[index][0], kFrrExpected[index][1],
+                        kFrrExpected[index][2], kFrrExpected[index][3]);
+                }
+
+                std::vector<uint8_t> mismatch_pixels;
+                const HRESULT mismatch_hr =
+                    render(exported.code, frr_view, depth_mismatch_view, nullptr, &mismatch_pixels);
+                CHECK(SUCCEEDED(mismatch_hr) && mismatch_pixels == vanilla_pixels,
+                      "%s: FRR_EXPORT depth mismatch pixels differ from vanilla hr=0x%08X", name, mismatch_hr);
+
+                std::vector<uint8_t> frr_only_pixels;
+                const HRESULT frr_only_hr = render(exported.code, frr_view, nullptr, nullptr, &frr_only_pixels);
+                CHECK(SUCCEEDED(frr_only_hr) && frr_only_pixels == vanilla_pixels,
+                      "%s: FRR_EXPORT frr-only pixels differ from vanilla hr=0x%08X", name, frr_only_hr);
+
+                std::printf("%s: frr_export sites=%zu unbound_identical=%d export_identical=%d lod=0x%08X match_rt0=(%g,%g,%g,%g) mismatch_identical=%d frr_only_identical=%d\n",
+                            name, exported.sites, (export_unbound_pixels == vanilla_pixels ? 1 : 0),
+                            (lod_pixels == vanilla_pixels ? 1 : 0), lod_export, match_rt0[0], match_rt0[1],
+                            match_rt0[2], match_rt0[3], (mismatch_pixels == vanilla_pixels ? 1 : 0),
+                            (frr_only_pixels == vanilla_pixels ? 1 : 0));
                 std::fflush(stdout);
               }
             }
@@ -1312,6 +1643,27 @@ int main(int argc, char** argv) {
           if (frr_texture != nullptr) {
             frr_texture->Release();
           }
+          if (lod_uav != nullptr) {
+            lod_uav->Release();
+          }
+          if (lod_readback != nullptr) {
+            lod_readback->Release();
+          }
+          if (lod_texture != nullptr) {
+            lod_texture->Release();
+          }
+          if (depth_match_view != nullptr) {
+            depth_match_view->Release();
+          }
+          if (depth_match_texture != nullptr) {
+            depth_match_texture->Release();
+          }
+          if (depth_mismatch_view != nullptr) {
+            depth_mismatch_view->Release();
+          }
+          if (depth_mismatch_texture != nullptr) {
+            depth_mismatch_texture->Release();
+          }
           if (cube_view != nullptr) {
             cube_view->Release();
           }
@@ -1366,6 +1718,6 @@ int main(int argc, char** argv) {
     }
     std::fflush(stdout);
   }
-  std::printf("A74 M1.5 AllSites: %zu failure(s), %zu case(s)\n", failures, kCaseCount);
+  std::printf("A74 M2.1 FrrExport: %zu failure(s), %zu case(s)\n", failures, kCaseCount);
   return failures == 0u ? 0 : 1;
 }

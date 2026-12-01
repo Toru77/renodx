@@ -7,6 +7,7 @@
 // (float,float,float,float) t49 after the last SRV declaration and dcl_temps + 1, then rebuilds the container.
 // M1.4 adds ONE_SITE: after a t17/s14 sample_l, ftou/mov/ld t49/lt/movc selects FRR.rgb (t17 swizzle) when FRR.a > 0.
 // M1.5 adds ALL_SITES (every site) and refuses a temp LOD whose component the destination overwrites (LodClobbered).
+// M2.1 adds FRR_EXPORT: t50/u7 declarations, SV_Position .xyz (SHEX and ISGN rw mask), dcl_temps + 2 and a 17-instruction block: LOD export atomic_umax u7 = (depth24 << 8) | lod8, and FRR.rgb only where FRR.a > 0 and t50 >> 8 equals this fragment's depth24.
 //
 // fxc container checksum (verified against every DevKit dump, and by WARP for a
 // non-zero short tail): an MD5 variant over bytes [20, size), stored at bytes
@@ -39,6 +40,7 @@ enum class PatchLevel : uint8_t {
   DECL = 2u,
   ONE_SITE = 3u,
   ALL_SITES = 4u,
+  FRR_EXPORT = 5u,
 };
 
 inline constexpr size_t CHECKSUM_OFFSET = 4u;
@@ -72,6 +74,9 @@ inline constexpr size_t TOKENS_IDENTICAL = SIZE_MAX;
 inline constexpr uint32_t OPCODE_RESINFO = 0x3Du;
 inline constexpr uint32_t OPCODE_DCL_INPUT_PS_SIV = 0x64u;
 inline constexpr uint32_t OPERAND_TYPE_INPUT = 1u;
+inline constexpr uint32_t OPCODE_DCL_UAV_TYPED = 0x9Cu;
+inline constexpr uint32_t OPCODE_DCL_UAV_RAW = 0x9Du;
+inline constexpr uint32_t OPCODE_DCL_UAV_STRUCTURED = 0x9Eu;
 
 struct Operand {
   uint32_t token = 0u;
@@ -456,7 +461,7 @@ struct PatchedShader {
 };
 
 [[nodiscard]] inline PatchedShader Patch(const uint8_t* data, size_t size, PatchLevel level) {
-  if (level > PatchLevel::ALL_SITES) {
+  if (level > PatchLevel::FRR_EXPORT) {
     return {.error = "unsupported patch level " + std::to_string(static_cast<int>(level))};
   }
   std::array<uint8_t, CHECKSUM_SIZE> checksum = {};
@@ -503,7 +508,17 @@ struct PatchedShader {
         && instruction.declaration_tokens[1] == contract::kForwardEnvFrrSlot) {
       return {.error = "t49 already declared"};
     }
-    if (shader_resource || opcode == OPCODE_DCL_GLOBAL_FLAGS || opcode == kOpcodeCustomData
+    if (level == PatchLevel::FRR_EXPORT && shader_resource && instruction.declaration_tokens.size() >= 2u
+        && instruction.declaration_tokens[1] == contract::kForwardEnvDepthSlot) {
+      return {.error = "t50 already declared"};
+    }
+    const bool uav = opcode == OPCODE_DCL_UAV_TYPED || opcode == OPCODE_DCL_UAV_RAW
+                     || opcode == OPCODE_DCL_UAV_STRUCTURED;
+    if (level == PatchLevel::FRR_EXPORT && uav && instruction.declaration_tokens.size() >= 2u
+        && instruction.declaration_tokens[1] == contract::kForwardEnvLodSlot) {
+      return {.error = "u7 already declared"};
+    }
+    if (shader_resource || uav || opcode == OPCODE_DCL_GLOBAL_FLAGS || opcode == kOpcodeCustomData
         || opcode == OPCODE_DCL_CONSTANT_BUFFER || opcode == OPCODE_DCL_SAMPLER) {
       resource_end = declarations_end + 1u;
     }
@@ -522,6 +537,9 @@ struct PatchedShader {
   const uint32_t frr_temp = (temps_index != SIZE_MAX ? decoded.instructions[temps_index].declaration_tokens[0] : 0u);
   if (frr_temp >= MAX_TEMPS) {
     return {.error = "dcl_temps " + std::to_string(frr_temp) + " + 1 exceeds " + std::to_string(MAX_TEMPS)};
+  }
+  if (level == PatchLevel::FRR_EXPORT && frr_temp + 2u > MAX_TEMPS) {
+    return {.error = "dcl_temps " + std::to_string(frr_temp) + " + 2 exceeds " + std::to_string(MAX_TEMPS)};
   }
 
   std::vector<size_t> sites;
@@ -574,6 +592,14 @@ struct PatchedShader {
                            + std::to_string(lod_component) + " is in the destination mask)"};
         }
       }
+      if (level == PatchLevel::FRR_EXPORT) {
+        const bool immediate_lod = lod.token == 0x00004001u && lod.immediates.size() == 1u;
+        const bool scalar_lod = lod.Type() != OPERAND_TYPE_IMMEDIATE32 && lod.Type() != OPERAND_TYPE_IMMEDIATE64
+                                && ((lod.token >> 2u) & 3u) == 2u && lod.relative.empty();
+        if (!immediate_lod && !scalar_lod) {
+          return {.error = site + ": LOD operand is not a scalar select or a 1-component immediate"};
+        }
+      }
       sites.push_back(index);
     }
     if (sites.empty()) {
@@ -588,6 +614,9 @@ struct PatchedShader {
       return {.error = "SV_Position is not declared with .xy"};
     }
     position_register = position[1];
+    if (level == PatchLevel::FRR_EXPORT) {
+      decoded.instructions[position_index].declaration_tokens[0] |= 0x40u;  // .xy -> .xyz: the export packs SV_Position.z
+    }
   }
   const size_t patched_sites = (level == PatchLevel::ONE_SITE ? 1u : sites.size());
   for (size_t k = patched_sites; k-- > 0u;) {
@@ -595,51 +624,168 @@ struct PatchedShader {
     // Copies: the insert below reallocates the instruction vector.
     const Operand destination = decoded.instructions[site].operands[0];
     const uint32_t resource_swizzle = decoded.instructions[site].operands[2].token & 0xFF0u;
-    decoded.instructions.insert(
-        decoded.instructions.begin() + static_cast<ptrdiff_t>(site + 1u),
-        {
-            // ftou rT.xy, vPos.xyxx
-            Instruction{.opcode_token = 0x0500001Cu,
-                        .operands = {Operand{.token = 0x00100032u, .immediates = {frr_temp}},
-                                     Operand{.token = 0x00101046u, .immediates = {position_register}}}},
-            // mov rT.zw, l(0,0,0,0): ld address z (unused) and w (mip 0)
-            Instruction{.opcode_token = 0x08000036u,
-                        .operands = {Operand{.token = 0x001000C2u, .immediates = {frr_temp}},
-                                     Operand{.token = 0x00004002u, .immediates = {0u, 0u, 0u, 0u}}}},
-            // ld_indexable(texture2d)(float,float,float,float) rT.xyzw, rT.xyzw, t49.xyzw
-            Instruction{.opcode_token = 0x8900002Du,
-                        .extended_opcode_tokens = {0x800000C2u, 0x00155543u},
-                        .operands = {Operand{.token = 0x001000F2u, .immediates = {frr_temp}},
-                                     Operand{.token = 0x00100E46u, .immediates = {frr_temp}},
-                                     Operand{.token = 0x00107E46u,
-                                             .immediates = {contract::kForwardEnvFrrSlot}}}},
-            // lt rT.w, l(0.0), rT.w: FRR.a is the validity flag; an unbound t49 reads 0, so the cube value is kept.
-            Instruction{.opcode_token = 0x07000031u,
-                        .operands = {Operand{.token = 0x00100082u, .immediates = {frr_temp}},
-                                     Operand{.token = 0x00004001u, .immediates = {0u}},
-                                     Operand{.token = 0x0010003Au, .immediates = {frr_temp}}}},
-            // movc dst.mask, rT.wwww, rT.<t17 swizzle>, dst.xyzw: the identity swizzle keeps raw bits when invalid.
-            Instruction{.opcode_token = 0x09000037u,
-                        .operands = {destination,
-                                     Operand{.token = 0x00100FF6u, .immediates = {frr_temp}},
-                                     Operand{.token = 0x00100006u | resource_swizzle, .immediates = {frr_temp}},
-                                     Operand{.token = 0x00100E46u, .immediates = {destination.immediates[0]}}}},
-        });
+    if (level == PatchLevel::FRR_EXPORT) {
+      const Operand lod = decoded.instructions[site].operands[4];
+      std::vector<uint32_t> lod_tokens;
+      internal::WriteOperand(lod, &lod_tokens);
+      const uint32_t lod_temp = frr_temp + 1u;
+      const uint32_t mad_token = 0x32u | (static_cast<uint32_t>(7u + lod_tokens.size()) << 24u);
+      decoded.instructions.insert(
+          decoded.instructions.begin() + static_cast<ptrdiff_t>(site + 1u),
+          {
+              // ftou rT.xy, vPos.xyxx: the fragment's pixel coordinate
+              Instruction{.opcode_token = 0x0500001Cu,
+                          .operands = {Operand{.token = 0x00100032u, .immediates = {frr_temp}},
+                                       Operand{.token = 0x00101046u, .immediates = {position_register}}}},
+              // mov rT.zw, l(0,0,0,0): the export address z is unused and w selects mip 0
+              Instruction{.opcode_token = 0x08000036u,
+                          .operands = {Operand{.token = 0x001000C2u, .immediates = {frr_temp}},
+                                       Operand{.token = 0x00004002u, .immediates = {0u, 0u, 0u, 0u}}}},
+              // mul rU.x, vPos.z, l(16777215.0): depth24 = the 24 most significant bits of the packed export
+              Instruction{.opcode_token = 0x07000038u,
+                          .operands = {Operand{.token = 0x00100012u, .immediates = {lod_temp}},
+                                       Operand{.token = 0x0010102Au, .immediates = {position_register}},
+                                       Operand{.token = 0x00004001u, .immediates = {0x4B7FFFFFu}}}},
+              // ftou rU.x, rU.x
+              Instruction{.opcode_token = 0x0500001Cu,
+                          .operands = {Operand{.token = 0x00100012u, .immediates = {lod_temp}},
+                                       Operand{.token = 0x0010000Au, .immediates = {lod_temp}}}},
+              // mad rU.y, L, l(16.0), l(0.5): LOD * 16 + 0.5, rounding it into the low byte
+              Instruction{.opcode_token = mad_token,
+                          .operands = {Operand{.token = 0x00100022u, .immediates = {lod_temp}},
+                                       lod,
+                                       Operand{.token = 0x00004001u, .immediates = {0x41800000u}},
+                                       Operand{.token = 0x00004001u, .immediates = {0x3F000000u}}}},
+              // min rU.y, rU.y, l(255.0): clamp the rounded LOD to the low byte
+              Instruction{.opcode_token = 0x07000033u,
+                          .operands = {Operand{.token = 0x00100022u, .immediates = {lod_temp}},
+                                       Operand{.token = 0x0010001Au, .immediates = {lod_temp}},
+                                       Operand{.token = 0x00004001u, .immediates = {0x437F0000u}}}},
+              // ftou rU.y, rU.y
+              Instruction{.opcode_token = 0x0500001Cu,
+                          .operands = {Operand{.token = 0x00100022u, .immediates = {lod_temp}},
+                                       Operand{.token = 0x0010001Au, .immediates = {lod_temp}}}},
+              // bfi rU.x, l(24), l(8), rU.x, rU.y: packed = (depth24 << 8) | lod8
+              Instruction{.opcode_token = 0x0B00008Cu,
+                          .operands = {Operand{.token = 0x00100012u, .immediates = {lod_temp}},
+                                       Operand{.token = 0x00004001u, .immediates = {24u}},
+                                       Operand{.token = 0x00004001u, .immediates = {8u}},
+                                       Operand{.token = 0x0010000Au, .immediates = {lod_temp}},
+                                       Operand{.token = 0x0010001Au, .immediates = {lod_temp}}}},
+              // atomic_umax u7, rT.xyxx, rU.x: reversed-Z, so the nearest fragment keeps its export
+              Instruction{.opcode_token = 0x070000B0u,
+                          .operands = {Operand{.token = 0x0011E000u, .immediates = {contract::kForwardEnvLodSlot}},
+                                       Operand{.token = 0x00100046u, .immediates = {frr_temp}},
+                                       Operand{.token = 0x0010000Au, .immediates = {lod_temp}}}},
+              // ld_indexable(texture2d)(uint,uint,uint,uint) rU.y, rT.xyzw, t50.xxxx
+              Instruction{.opcode_token = 0x8900002Du,
+                          .extended_opcode_tokens = {0x800000C2u, 0x00111103u},
+                          .operands = {Operand{.token = 0x00100022u, .immediates = {lod_temp}},
+                                       Operand{.token = 0x00100E46u, .immediates = {frr_temp}},
+                                       Operand{.token = 0x00107006u,
+                                               .immediates = {contract::kForwardEnvDepthSlot}}}},
+              // ushr rU.y, rU.y, l(8): the depth24 the exporting draw wrote here
+              Instruction{.opcode_token = 0x07000055u,
+                          .operands = {Operand{.token = 0x00100022u, .immediates = {lod_temp}},
+                                       Operand{.token = 0x0010001Au, .immediates = {lod_temp}},
+                                       Operand{.token = 0x00004001u, .immediates = {8u}}}},
+              // ushr rU.x, rU.x, l(8): this fragment's depth24
+              Instruction{.opcode_token = 0x07000055u,
+                          .operands = {Operand{.token = 0x00100012u, .immediates = {lod_temp}},
+                                       Operand{.token = 0x0010000Au, .immediates = {lod_temp}},
+                                       Operand{.token = 0x00004001u, .immediates = {8u}}}},
+              // ieq rU.x, rU.x, rU.y: draw the export only at the exporting draw's depth
+              Instruction{.opcode_token = 0x07000020u,
+                          .operands = {Operand{.token = 0x00100012u, .immediates = {lod_temp}},
+                                       Operand{.token = 0x0010000Au, .immediates = {lod_temp}},
+                                       Operand{.token = 0x0010001Au, .immediates = {lod_temp}}}},
+              // ld_indexable(texture2d)(float,float,float,float) rT.xyzw, rT.xyzw, t49.xyzw
+              Instruction{.opcode_token = 0x8900002Du,
+                          .extended_opcode_tokens = {0x800000C2u, 0x00155543u},
+                          .operands = {Operand{.token = 0x001000F2u, .immediates = {frr_temp}},
+                                       Operand{.token = 0x00100E46u, .immediates = {frr_temp}},
+                                       Operand{.token = 0x00107E46u,
+                                               .immediates = {contract::kForwardEnvFrrSlot}}}},
+              // lt rT.w, l(0.0), rT.w: FRR.a is the validity flag; an unbound t49 reads 0, so the cube value is kept.
+              Instruction{.opcode_token = 0x07000031u,
+                          .operands = {Operand{.token = 0x00100082u, .immediates = {frr_temp}},
+                                       Operand{.token = 0x00004001u, .immediates = {0u}},
+                                       Operand{.token = 0x0010003Au, .immediates = {frr_temp}}}},
+              // and rT.w, rT.w, rU.x: valid export and matching depth
+              Instruction{.opcode_token = 0x07000001u,
+                          .operands = {Operand{.token = 0x00100082u, .immediates = {frr_temp}},
+                                       Operand{.token = 0x0010003Au, .immediates = {frr_temp}},
+                                       Operand{.token = 0x0010000Au, .immediates = {lod_temp}}}},
+              // movc dst.mask, rT.wwww, rT.<t17 swizzle>, dst.xyzw: the identity swizzle keeps raw bits when invalid.
+              Instruction{.opcode_token = 0x09000037u,
+                          .operands = {destination,
+                                       Operand{.token = 0x00100FF6u, .immediates = {frr_temp}},
+                                       Operand{.token = 0x00100006u | resource_swizzle, .immediates = {frr_temp}},
+                                       Operand{.token = 0x00100E46u, .immediates = {destination.immediates[0]}}}},
+          });
+    } else {
+      decoded.instructions.insert(
+          decoded.instructions.begin() + static_cast<ptrdiff_t>(site + 1u),
+          {
+              // ftou rT.xy, vPos.xyxx
+              Instruction{.opcode_token = 0x0500001Cu,
+                          .operands = {Operand{.token = 0x00100032u, .immediates = {frr_temp}},
+                                       Operand{.token = 0x00101046u, .immediates = {position_register}}}},
+              // mov rT.zw, l(0,0,0,0): ld address z (unused) and w (mip 0)
+              Instruction{.opcode_token = 0x08000036u,
+                          .operands = {Operand{.token = 0x001000C2u, .immediates = {frr_temp}},
+                                       Operand{.token = 0x00004002u, .immediates = {0u, 0u, 0u, 0u}}}},
+              // ld_indexable(texture2d)(float,float,float,float) rT.xyzw, rT.xyzw, t49.xyzw
+              Instruction{.opcode_token = 0x8900002Du,
+                          .extended_opcode_tokens = {0x800000C2u, 0x00155543u},
+                          .operands = {Operand{.token = 0x001000F2u, .immediates = {frr_temp}},
+                                       Operand{.token = 0x00100E46u, .immediates = {frr_temp}},
+                                       Operand{.token = 0x00107E46u,
+                                               .immediates = {contract::kForwardEnvFrrSlot}}}},
+              // lt rT.w, l(0.0), rT.w: FRR.a is the validity flag; an unbound t49 reads 0, so the cube value is kept.
+              Instruction{.opcode_token = 0x07000031u,
+                          .operands = {Operand{.token = 0x00100082u, .immediates = {frr_temp}},
+                                       Operand{.token = 0x00004001u, .immediates = {0u}},
+                                       Operand{.token = 0x0010003Au, .immediates = {frr_temp}}}},
+              // movc dst.mask, rT.wwww, rT.<t17 swizzle>, dst.xyzw: the identity swizzle keeps raw bits when invalid.
+              Instruction{.opcode_token = 0x09000037u,
+                          .operands = {destination,
+                                       Operand{.token = 0x00100FF6u, .immediates = {frr_temp}},
+                                       Operand{.token = 0x00100006u | resource_swizzle, .immediates = {frr_temp}},
+                                       Operand{.token = 0x00100E46u, .immediates = {destination.immediates[0]}}}},
+          });
+    }
   }
 
   if (temps_index != SIZE_MAX) {
-    decoded.instructions[temps_index].declaration_tokens[0] = frr_temp + 1u;
+    decoded.instructions[temps_index].declaration_tokens[0] = frr_temp + (level == PatchLevel::FRR_EXPORT ? 2u : 1u);
   } else {
     // dcl_temps 1
     decoded.instructions.insert(decoded.instructions.begin() + static_cast<ptrdiff_t>(declarations_end),
-                                Instruction{.opcode_token = 0x02000068u, .declaration_tokens = {1u}, .declaration = true});
+                                Instruction{.opcode_token = 0x02000068u,
+                                            .declaration_tokens = {(level == PatchLevel::FRR_EXPORT ? 2u : 1u)},
+                                            .declaration = true});
   }
-  // dcl_resource_texture2d (float,float,float,float) t49
-  decoded.instructions.insert(
-      decoded.instructions.begin() + static_cast<ptrdiff_t>(resource_end),
+  std::vector<Instruction> declarations = {
+      // dcl_resource_texture2d (float,float,float,float) t49
       Instruction{.opcode_token = 0x04001858u,
                   .declaration_tokens = {0x00107000u, contract::kForwardEnvFrrSlot, 0x00005555u},
-                  .declaration = true});
+                  .declaration = true},
+  };
+  if (level == PatchLevel::FRR_EXPORT) {
+    declarations.push_back(
+        // dcl_resource_texture2d (uint,uint,uint,uint) t50: the exporting draw's depth24 << 8 | lod8
+        Instruction{.opcode_token = 0x04001858u,
+                    .declaration_tokens = {0x00107000u, contract::kForwardEnvDepthSlot, 0x00004444u},
+                    .declaration = true});
+    declarations.push_back(
+        // dcl_uav_typed_texture2d (uint,uint,uint,uint) u7: this draw's LOD export
+        Instruction{.opcode_token = 0x0400189Cu,
+                    .declaration_tokens = {0x0011E000u, contract::kForwardEnvLodSlot, 0x00004444u},
+                    .declaration = true});
+  }
+  decoded.instructions.insert(decoded.instructions.begin() + static_cast<ptrdiff_t>(resource_end),
+                              declarations.begin(), declarations.end());
 
   const std::vector<uint32_t> tokens = Encode(decoded);
   const size_t program_offset = static_cast<size_t>(program.data() - data);
@@ -667,6 +813,24 @@ struct PatchedShader {
   }
   write32(program_offset - 4u, static_cast<uint32_t>(program_size));
   write32(24u, static_cast<uint32_t>(patched.code.size()));
+  if (level == PatchLevel::FRR_EXPORT) {
+    internal::Span signature;
+    if (!internal::ChunkData(patched.code.data(), patched.code.size(), internal::FourCC('I', 'S', 'G', 'N'),
+                             &signature)) {
+      return {.error = "no ISGN chunk"};
+    }
+    uint32_t element_count = 0u;
+    (void)signature.Read32(0u, &element_count);
+    bool position_found = false;
+    for (uint32_t element = 0u; element < element_count && !position_found; ++element) {
+      uint32_t system_value = 0u;
+      if (!signature.Read32(8u + 24u * element + 8u, &system_value)) break;
+      if (system_value != kSystemValuePosition) continue;
+      patched.code[static_cast<size_t>(signature.data() - patched.code.data()) + 8u + 24u * element + 21u] |= 0x4u;
+      position_found = true;
+    }
+    if (!position_found) return {.error = "ISGN has no SV_Position element"};
+  }
   if (!ComputeHash(patched.code.data(), patched.code.size(), &checksum)) {
     return {.error = "patched container rejected by ComputeHash"};
   }
