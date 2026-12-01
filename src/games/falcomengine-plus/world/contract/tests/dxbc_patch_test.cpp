@@ -1,4 +1,4 @@
-// A74 offline DXBC gate, M1.2: Levels None and Rehash plus token decode/re-emit identity and the t17 site census. Fixtures are compiled from HLSL
+// A74 offline DXBC gate, M1.3: Levels None, Rehash and Decl, token decode/re-emit identity, the t17 site census and the WARP render harness. Fixtures are compiled from HLSL
 // with D3DCompile; the real DevKit dumps in FALCOM_BYTECODE_DIR are authority.
 // Every case runs in its own child process so a crash is a reported FAIL.
 #include <windows.h>
@@ -6,6 +6,7 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -37,6 +38,7 @@ constexpr const char* kFixtureNames[] = {
     "immediate LOD 0",
     "SV_Depth",
     "no b5/b10 (491E80DF shape)",
+    "no temps, output destination",
 };
 
 constexpr const char* kFixtures[] = {
@@ -118,10 +120,20 @@ float4 main(PSInput input) : SV_Target {
   return float4(sampled, 1.0) + lights_g[0] * materialParams_g;
 }
 )hlsl",
+    R"hlsl(
+struct PSInput { float4 position : SV_Position; float3 coord : TEXCOORD0; };
+TextureCube texEnvMap_g : register(t17);
+SamplerState SmplCube_s : register(s14);
+float4 main(PSInput input) : SV_Target {
+  return texEnvMap_g.SampleLevel(SmplCube_s, input.coord, 0);
+}
+)hlsl",
 };
 
 static_assert(std::size(kFixtureNames) == std::size(kFixtures));
 constexpr size_t kFixtureCount = std::size(kFixtures);
+constexpr size_t kNoTempFixture = 6u;
+static_assert(kNoTempFixture < kFixtureCount);
 
 struct DumpCase {
   const char* file;
@@ -252,6 +264,8 @@ int main(int argc, char** argv) {
       size_t customdata = 0u;
       size_t site_files = 0u;
       size_t sites = 0u;
+      size_t pixel_files = 0u;
+      size_t declared_files = 0u;
       std::error_code error;
       for (const auto& entry : std::filesystem::directory_iterator(FALCOM_BYTECODE_DIR, error)) {
         if (entry.path().extension() != ".cso") {
@@ -324,6 +338,29 @@ int main(int argc, char** argv) {
               }
               CHECK(name_matched, "%s: sweep site file not in kDumps", file_name.c_str());
             }
+
+            const bool pixel = (decoded.version_token >> 16u) == 0u;
+            if (pixel) {
+              ++pixel_files;
+            }
+            const auto declared_sweep = dxbc::Patch(bytes.data(), bytes.size(), dxbc::PatchLevel::DECL);
+            CHECK(declared_sweep.valid == pixel, "%s: sweep DECL valid=%d pixel=%d: %s", file_name.c_str(),
+                  declared_sweep.valid ? 1 : 0, pixel ? 1 : 0, declared_sweep.error.c_str());
+            if (declared_sweep.valid) {
+              ++declared_files;
+              dxbc::internal::Span declared_sweep_program;
+              const bool declared_sweep_chunk = dxbc::internal::ProgramChunk(
+                  declared_sweep.code.data(), declared_sweep.code.size(), &declared_sweep_program);
+              CHECK(declared_sweep_chunk, "%s: sweep DECL no SHEX/SHDR chunk", file_name.c_str());
+              if (declared_sweep_chunk) {
+                const dxbc::Program declared_sweep_decoded = dxbc::Decode(declared_sweep_program);
+                CHECK(declared_sweep_decoded.valid, "%s: sweep DECL Decode: %s", file_name.c_str(),
+                      declared_sweep_decoded.error.c_str());
+              }
+            } else {
+              CHECK(declared_sweep.error.find("is not ps_5_0") != std::string::npos,
+                    "%s: sweep DECL unexpected error: %s", file_name.c_str(), declared_sweep.error.c_str());
+            }
           }
         }
       }
@@ -340,9 +377,11 @@ int main(int argc, char** argv) {
       CHECK(ext_operand > 0u, "sweep ext_operand=%zu", ext_operand);
       CHECK(ext_opcode > 0u, "sweep ext_opcode=%zu", ext_opcode);
       CHECK(customdata > 0u, "sweep customdata=%zu", customdata);
-      std::printf("dump folder sweep: files=%zu long_tail=%zu decoded=%zu identical=%zu instructions=%zu immediates=%zu relative=%zu ext_operand=%zu ext_opcode=%zu customdata=%zu site_files=%zu sites=%zu\n",
+      CHECK(declared_files == pixel_files && pixel_files >= kDumpCount,
+            "sweep declared=%zu pixel=%zu expected=%zu", declared_files, pixel_files, kDumpCount);
+      std::printf("dump folder sweep: files=%zu long_tail=%zu decoded=%zu identical=%zu instructions=%zu immediates=%zu relative=%zu ext_operand=%zu ext_opcode=%zu customdata=%zu site_files=%zu sites=%zu pixel=%zu declared=%zu\n",
                   files, long_tail_files, decoded_files, identical_files, instructions, immediates, relative,
-                  ext_operand, ext_opcode, customdata, site_files, sites);
+                  ext_operand, ext_opcode, customdata, site_files, sites, pixel_files, declared_files);
       std::fflush(stdout);
       return failures == 0u ? 0 : 1;
     }
@@ -367,7 +406,7 @@ int main(int argc, char** argv) {
         code.assign(begin, begin + shader_code->GetBufferSize());
         shader_code->Release();
       }
-      if (index == 5u) {
+      if (index >= 5u) {
         expected_eligible = false;
       }
     } else {
@@ -497,12 +536,6 @@ int main(int argc, char** argv) {
                   retagged.valid ? hex(retagged.code.data() + dxbc::CHECKSUM_OFFSET).c_str() : "invalid",
                   stale_hr, tail_hr);
       std::fflush(stdout);
-    }
-    if (context != nullptr) {
-      context->Release();
-    }
-    if (device != nullptr) {
-      device->Release();
     }
     std::printf("%s: rehash computed=%s match=%d none_identical=%d rehash_identical=%d zeroed_warp=0x%08X\n", name,
                 hex(checksum.data()).c_str(), match ? 1 : 0, none_identical ? 1 : 0, rehash_identical ? 1 : 0,
@@ -643,7 +676,375 @@ int main(int argc, char** argv) {
                       length_decoded.error.c_str(), truncated_error.c_str(), representation_error.c_str());
           std::fflush(stdout);
         }
+
+        if (device != nullptr) {
+          // Render harness: a generated fullscreen VS whose outputs mirror this PS's input signature, one float4/uint4/int4
+          // per register. Fixtures get 0.5f in b0-b13; dumps get 0 so loops driven by constant-buffer values stay empty on WARP.
+          std::string vs_fields;
+          std::string vs_values;
+          bool linkable = true;
+          uint32_t output_register = 0u;
+          for (const dxbc::SignatureElement& input : reflection.inputs) {
+            const bool position = input.system_value == dxbc::kSystemValuePosition;
+            if (input.system_value != 0u && !position) {
+              continue;
+            }
+            linkable = linkable && input.reg == output_register;
+            const std::string member = "m" + std::to_string(output_register);
+            const std::string type = (input.component_type == dxbc::kComponentUint32
+                                          ? "uint4"
+                                          : (input.component_type == dxbc::kComponentSint32 ? "int4" : "float4"));
+            vs_fields += "  " + type + " " + member + " : " + input.semantic + std::to_string(input.semantic_index) + ";\n";
+            if (position) {
+              vs_values += "  output." + member + " = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.5, 1.0);\n";
+            } else if (type == "float4") {
+              vs_values += "  output." + member + " = float4(0.5, 0.25, 0.75, 1.0);\n";
+            } else {
+              vs_values += "  output." + member + " = " + type + "(0, 0, 0, 0);\n";
+            }
+            ++output_register;
+          }
+          CHECK(linkable, "%s: input signature is packed; the generated VS cannot link", name);
+          const std::string vs_source = "struct VSOutput {\n" + vs_fields +
+                                        "};\nVSOutput main(uint id : SV_VertexID) {\n  VSOutput output;\n"
+                                        "  const float2 uv = float2((id << 1) & 2, id & 2);\n" +
+                                        vs_values + "  return output;\n}\n";
+          ID3DBlob* vs_code = nullptr;
+          ID3DBlob* vs_errors = nullptr;
+          const HRESULT compile_vs_hr =
+              D3DCompile(vs_source.data(), vs_source.size(), "generated vs", nullptr, nullptr, "main", "vs_5_0",
+                         D3DCOMPILE_OPTIMIZATION_LEVEL3, 0u, &vs_code, &vs_errors);
+          if (vs_errors != nullptr) {
+            std::printf("%s: generated VS D3DCompile: %.*s\n", name, static_cast<int>(vs_errors->GetBufferSize()),
+                        static_cast<const char*>(vs_errors->GetBufferPointer()));
+            vs_errors->Release();
+          }
+          ID3D11VertexShader* vertex_shader = nullptr;
+          HRESULT vs_hr = compile_vs_hr;
+          if (SUCCEEDED(compile_vs_hr)) {
+            vs_hr = device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(), nullptr,
+                                               &vertex_shader);
+          }
+          if (vs_code != nullptr) {
+            vs_code->Release();
+          }
+          CHECK(SUCCEEDED(vs_hr) && vertex_shader != nullptr, "%s: generated VS hr=0x%08X\n%s", name, vs_hr,
+                vs_source.c_str());
+
+          constexpr UINT kRenderSize = 8u;
+          ID3D11Texture2D* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+          ID3D11Texture2D* readbacks[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+          ID3D11RenderTargetView* target_views[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+          UINT target_count = 0u;
+          for (const dxbc::SignatureElement& output : reflection.outputs) {
+            if (output.semantic != "SV_Target" || output.semantic_index >= D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) {
+              continue;
+            }
+            const DXGI_FORMAT format =
+                (output.component_type == dxbc::kComponentUint32
+                     ? DXGI_FORMAT_R32G32B32A32_UINT
+                     : (output.component_type == dxbc::kComponentSint32 ? DXGI_FORMAT_R32G32B32A32_SINT
+                                                                        : DXGI_FORMAT_R32G32B32A32_FLOAT));
+            const D3D11_TEXTURE2D_DESC target_desc = {.Width = kRenderSize,
+                                                      .Height = kRenderSize,
+                                                      .MipLevels = 1u,
+                                                      .ArraySize = 1u,
+                                                      .Format = format,
+                                                      .SampleDesc = {.Count = 1u},
+                                                      .Usage = D3D11_USAGE_DEFAULT,
+                                                      .BindFlags = D3D11_BIND_RENDER_TARGET};
+            if (SUCCEEDED(device->CreateTexture2D(&target_desc, nullptr, &targets[output.semantic_index]))) {
+              const D3D11_TEXTURE2D_DESC readback_desc = {.Width = kRenderSize,
+                                                          .Height = kRenderSize,
+                                                          .MipLevels = 1u,
+                                                          .ArraySize = 1u,
+                                                          .Format = format,
+                                                          .SampleDesc = {.Count = 1u},
+                                                          .Usage = D3D11_USAGE_STAGING,
+                                                          .BindFlags = 0u,
+                                                          .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+              (void)device->CreateTexture2D(&readback_desc, nullptr, &readbacks[output.semantic_index]);
+              (void)device->CreateRenderTargetView(targets[output.semantic_index], nullptr,
+                                                   &target_views[output.semantic_index]);
+            }
+            target_count = std::max(target_count, output.semantic_index + 1u);
+          }
+
+          constexpr uint16_t kCubeTexel[4] = {0x3400u, 0x3800u, 0x3A00u, 0x3C00u};  // (0.25, 0.5, 0.75, 1) half
+          D3D11_SUBRESOURCE_DATA cube_faces[6] = {};
+          for (D3D11_SUBRESOURCE_DATA& face : cube_faces) {
+            face = {.pSysMem = kCubeTexel, .SysMemPitch = sizeof(kCubeTexel)};
+          }
+          const D3D11_TEXTURE2D_DESC cube_desc = {.Width = 1u,
+                                                  .Height = 1u,
+                                                  .MipLevels = 1u,
+                                                  .ArraySize = 6u,
+                                                  .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                                  .SampleDesc = {.Count = 1u},
+                                                  .Usage = D3D11_USAGE_IMMUTABLE,
+                                                  .BindFlags = D3D11_BIND_SHADER_RESOURCE,
+                                                  .MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE};
+          ID3D11Texture2D* cube_texture = nullptr;
+          (void)device->CreateTexture2D(&cube_desc, cube_faces, &cube_texture);
+          D3D11_SHADER_RESOURCE_VIEW_DESC cube_view_desc = {
+              .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+              .ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE,
+          };
+          cube_view_desc.TextureCube.MipLevels = 1u;
+          ID3D11ShaderResourceView* cube_view = nullptr;
+          (void)device->CreateShaderResourceView(cube_texture, &cube_view_desc, &cube_view);
+
+          std::vector<uint16_t> frr_texels(kRenderSize * kRenderSize * 4u);
+          for (size_t texel = 0u; texel < frr_texels.size(); texel += 4u) {
+            frr_texels[texel + 0u] = 0x3C00u;
+            frr_texels[texel + 1u] = 0x0000u;
+            frr_texels[texel + 2u] = 0x3800u;
+            frr_texels[texel + 3u] = 0x3C00u;
+          }
+          const D3D11_TEXTURE2D_DESC frr_desc = {.Width = kRenderSize,
+                                                  .Height = kRenderSize,
+                                                  .MipLevels = 1u,
+                                                  .ArraySize = 1u,
+                                                  .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                                  .SampleDesc = {.Count = 1u},
+                                                  .Usage = D3D11_USAGE_IMMUTABLE,
+                                                  .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+          const D3D11_SUBRESOURCE_DATA frr_data = {.pSysMem = frr_texels.data(),
+                                                   .SysMemPitch = kRenderSize * 8u};
+          ID3D11Texture2D* frr_texture = nullptr;
+          (void)device->CreateTexture2D(&frr_desc, &frr_data, &frr_texture);
+          ID3D11ShaderResourceView* frr_view = nullptr;
+          (void)device->CreateShaderResourceView(frr_texture, nullptr, &frr_view);
+
+          const std::vector<uint32_t> constants(16384u, (index < kFixtureCount ? 0x3F000000u : 0u));
+          const D3D11_BUFFER_DESC constant_desc = {.ByteWidth = 65536u,
+                                                    .Usage = D3D11_USAGE_IMMUTABLE,
+                                                    .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+          const D3D11_SUBRESOURCE_DATA constant_data = {.pSysMem = constants.data()};
+          ID3D11Buffer* constant_buffer = nullptr;
+          (void)device->CreateBuffer(&constant_desc, &constant_data, &constant_buffer);
+          ID3D11Buffer* constant_buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
+          std::fill(std::begin(constant_buffers), std::end(constant_buffers), constant_buffer);
+
+          const D3D11_SAMPLER_DESC sampler_desc = {.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                                                   .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
+                                                   .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
+                                                   .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
+                                                   .ComparisonFunc = D3D11_COMPARISON_NEVER,
+                                                   .MaxLOD = D3D11_FLOAT32_MAX};
+          ID3D11SamplerState* sampler = nullptr;
+          (void)device->CreateSamplerState(&sampler_desc, &sampler);
+          ID3D11SamplerState* samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
+          std::fill(std::begin(samplers), std::end(samplers), sampler);
+          const D3D11_RASTERIZER_DESC rasterizer_desc = {.FillMode = D3D11_FILL_SOLID,
+                                                         .CullMode = D3D11_CULL_NONE,
+                                                         .DepthClipEnable = TRUE};
+          ID3D11RasterizerState* rasterizer = nullptr;
+          (void)device->CreateRasterizerState(&rasterizer_desc, &rasterizer);
+
+          CHECK(target_count > 0u && cube_view != nullptr && frr_view != nullptr && constant_buffer != nullptr
+                    && sampler != nullptr && rasterizer != nullptr,
+                "%s: render harness setup failed", name);
+
+          const auto render = [&](const std::vector<uint8_t>& pixel_code, ID3D11ShaderResourceView* frr,
+                                  std::vector<uint8_t>* pixels) -> HRESULT {
+            pixels->clear();
+            if (vertex_shader == nullptr) return E_FAIL;
+            ID3D11PixelShader* pixel_shader = nullptr;
+            const HRESULT shader_hr =
+                device->CreatePixelShader(pixel_code.data(), pixel_code.size(), nullptr, &pixel_shader);
+            if (FAILED(shader_hr)) return shader_hr;
+            constexpr float kClear[4] = {};
+            for (UINT slot = 0u; slot < target_count; ++slot) {
+              if (target_views[slot] != nullptr) {
+                context->ClearRenderTargetView(target_views[slot], kClear);
+              }
+            }
+            const D3D11_VIEWPORT viewport = {.Width = static_cast<float>(kRenderSize),
+                                             .Height = static_cast<float>(kRenderSize),
+                                             .MaxDepth = 1.f};
+            context->OMSetRenderTargets(target_count, target_views, nullptr);
+            context->RSSetViewports(1u, &viewport);
+            context->RSSetState(rasterizer);
+            context->IASetInputLayout(nullptr);
+            context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context->VSSetShader(vertex_shader, nullptr, 0u);
+            context->PSSetShader(pixel_shader, nullptr, 0u);
+            context->PSSetConstantBuffers(0u, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, constant_buffers);
+            context->PSSetSamplers(0u, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
+            context->PSSetShaderResources(contract::kForwardEnvTextureSlot, 1u, &cube_view);
+            context->PSSetShaderResources(contract::kForwardEnvFrrSlot, 1u, &frr);
+            context->Draw(3u, 0u);
+            for (UINT slot = 0u; slot < target_count; ++slot) {
+              if (targets[slot] == nullptr || readbacks[slot] == nullptr) continue;
+              context->CopyResource(readbacks[slot], targets[slot]);
+              D3D11_MAPPED_SUBRESOURCE mapped = {};
+              if (FAILED(context->Map(readbacks[slot], 0u, D3D11_MAP_READ, 0u, &mapped))) continue;
+              for (UINT row = 0u; row < kRenderSize; ++row) {
+                const auto* row_bytes = static_cast<const uint8_t*>(mapped.pData) + row * mapped.RowPitch;
+                pixels->insert(pixels->end(), row_bytes, row_bytes + kRenderSize * 16u);
+              }
+              context->Unmap(readbacks[slot], 0u);
+            }
+            pixel_shader->Release();
+            return S_OK;
+          };
+
+          std::vector<uint8_t> vanilla_pixels;
+          const HRESULT vanilla_hr = render(code, frr_view, &vanilla_pixels);
+          CHECK(SUCCEEDED(vanilla_hr) && !vanilla_pixels.empty(), "%s: vanilla render hr=0x%08X", name, vanilla_hr);
+
+          uint32_t original_temps = 0u;
+          bool declares_temps = false;
+          for (const dxbc::Instruction& instruction : decoded.instructions) {
+            if (instruction.declaration && instruction.Opcode() == dxbc::OPCODE_DCL_TEMPS) {
+              original_temps = instruction.declaration_tokens[0];
+              declares_temps = true;
+            }
+          }
+
+          const auto declared = dxbc::Patch(code.data(), code.size(), dxbc::PatchLevel::DECL);
+          CHECK(declared.valid, "%s: DECL rejected: %s", name, declared.error.c_str());
+          if (declared.valid) {
+            ID3DBlob* declared_disassembly = nullptr;
+            const HRESULT declared_disasm_hr = D3DDisassemble(declared.code.data(), declared.code.size(), 0u,
+                                                               nullptr, &declared_disassembly);
+            std::string declared_text;
+            if (declared_disassembly != nullptr) {
+              declared_text.assign(static_cast<const char*>(declared_disassembly->GetBufferPointer()),
+                                   declared_disassembly->GetBufferSize());
+              declared_disassembly->Release();
+            }
+            CHECK(SUCCEEDED(declared_disasm_hr), "%s: DECL disassembly hr=0x%08X", name, declared_disasm_hr);
+            CHECK(declared_text.find("dcl_resource_texture2d (float,float,float,float) t49\n") != std::string::npos,
+                  "%s: DECL missing t49 declaration", name);
+            CHECK(declared_text.find("dcl_temps " + std::to_string(original_temps + 1u) + "\n") != std::string::npos,
+                  "%s: DECL dcl_temps %u missing", name, original_temps + 1u);
+
+            dxbc::internal::Span declared_program;
+            const bool declared_chunk =
+                dxbc::internal::ProgramChunk(declared.code.data(), declared.code.size(), &declared_program);
+            CHECK(declared_chunk, "%s: DECL no SHEX/SHDR chunk", name);
+            if (declared_chunk) {
+              const dxbc::Program declared_decoded = dxbc::Decode(declared_program);
+              CHECK(declared_decoded.valid, "%s: DECL Decode: %s", name, declared_decoded.error.c_str());
+              if (declared_decoded.valid) {
+                const size_t declared_mismatch =
+                    dxbc::FirstTokenMismatch(declared_program, dxbc::Encode(declared_decoded));
+                CHECK(declared_mismatch == dxbc::TOKENS_IDENTICAL, "%s: DECL re-encode differs at token %zu", name,
+                      declared_mismatch);
+                CHECK(declared_decoded.instructions.size()
+                          == decoded.instructions.size() + (declares_temps ? 1u : 2u),
+                      "%s: DECL instructions=%zu expected=%zu", name, declared_decoded.instructions.size(),
+                      decoded.instructions.size() + (declares_temps ? 1u : 2u));
+
+                size_t frr_declaration = SIZE_MAX;
+                size_t frr_declarations = 0u;
+                for (size_t i = 0u; i < declared_decoded.instructions.size(); ++i) {
+                  const dxbc::Instruction& instruction = declared_decoded.instructions[i];
+                  if (instruction.declaration && instruction.opcode_token == 0x04001858u
+                      && instruction.declaration_tokens
+                             == std::vector<uint32_t>{0x00107000u, contract::kForwardEnvFrrSlot, 0x00005555u}) {
+                    frr_declaration = i;
+                    ++frr_declarations;
+                  }
+                }
+                CHECK(frr_declarations == 1u, "%s: DECL t49 declarations=%zu expected 1", name, frr_declarations);
+                if (frr_declaration != SIZE_MAX) {
+                  CHECK(frr_declaration > 0u
+                            && (declared_decoded.instructions[frr_declaration - 1u].Opcode()
+                                    == dxbc::OPCODE_DCL_RESOURCE
+                                || declared_decoded.instructions[frr_declaration - 1u].Opcode()
+                                       == dxbc::OPCODE_DCL_RESOURCE_RAW
+                                || declared_decoded.instructions[frr_declaration - 1u].Opcode()
+                                       == dxbc::OPCODE_DCL_RESOURCE_STRUCTURED),
+                        "%s: DECL t49 does not follow an SRV declaration", name);
+                  CHECK(frr_declaration + 1u < declared_decoded.instructions.size()
+                            && declared_decoded.instructions[frr_declaration + 1u].Opcode()
+                                   != dxbc::OPCODE_DCL_RESOURCE
+                            && declared_decoded.instructions[frr_declaration + 1u].Opcode()
+                                   != dxbc::OPCODE_DCL_RESOURCE_RAW
+                            && declared_decoded.instructions[frr_declaration + 1u].Opcode()
+                                   != dxbc::OPCODE_DCL_RESOURCE_STRUCTURED,
+                        "%s: DECL t49 is not after the last SRV declaration", name);
+                }
+
+                std::vector<uint8_t> declared_pixels;
+                const HRESULT declared_hr = render(declared.code, frr_view, &declared_pixels);
+                CHECK(SUCCEEDED(declared_hr) && declared_pixels == vanilla_pixels,
+                      "%s: DECL pixels differ from vanilla hr=0x%08X", name, declared_hr);
+
+                const auto redeclared =
+                    dxbc::Patch(declared.code.data(), declared.code.size(), dxbc::PatchLevel::DECL);
+                CHECK(!redeclared.valid && redeclared.error == "t49 already declared",
+                      "%s: DECL re-patch accepted: %s", name, redeclared.error.c_str());
+
+                std::printf("%s: decl temps=%u->%u instructions=%zu->%zu warp=0x%08X pixels=%s\n", name,
+                            original_temps, original_temps + 1u, decoded.instructions.size(),
+                            declared_decoded.instructions.size(), declared_hr,
+                            declared_pixels == vanilla_pixels ? "identical" : "DIFFERENT");
+                std::fflush(stdout);
+              }
+            }
+          }
+
+          if (index == kTailDumpCase) {
+            std::vector<uint8_t> temps_mutated = code;
+            uint32_t temps_value = 0u;
+            std::memcpy(&temps_value, temps_mutated.data() + 7100u + 4u * 169u, 4u);
+            CHECK(temps_value == 12u, "%s: tail dcl_temps token=%u expected 12", name, temps_value);
+            temps_value = dxbc::MAX_TEMPS;
+            std::memcpy(temps_mutated.data() + 7100u + 4u * 169u, &temps_value, 4u);
+            const auto limited = dxbc::Patch(temps_mutated.data(), temps_mutated.size(), dxbc::PatchLevel::DECL);
+            CHECK(!limited.valid && limited.error == "dcl_temps 4096 + 1 exceeds 4096",
+                  "%s: decl_temps_limit=[%s]", name, limited.error.c_str());
+            std::printf("%s: decl_temps_limit=[%s]\n", name, limited.error.c_str());
+            std::fflush(stdout);
+          }
+
+          for (UINT slot = 0u; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++slot) {
+            if (target_views[slot] != nullptr) {
+              target_views[slot]->Release();
+            }
+            if (readbacks[slot] != nullptr) {
+              readbacks[slot]->Release();
+            }
+            if (targets[slot] != nullptr) {
+              targets[slot]->Release();
+            }
+          }
+          if (rasterizer != nullptr) {
+            rasterizer->Release();
+          }
+          if (sampler != nullptr) {
+            sampler->Release();
+          }
+          if (constant_buffer != nullptr) {
+            constant_buffer->Release();
+          }
+          if (frr_view != nullptr) {
+            frr_view->Release();
+          }
+          if (frr_texture != nullptr) {
+            frr_texture->Release();
+          }
+          if (cube_view != nullptr) {
+            cube_view->Release();
+          }
+          if (cube_texture != nullptr) {
+            cube_texture->Release();
+          }
+          if (vertex_shader != nullptr) {
+            vertex_shader->Release();
+          }
+        }
       }
+    }
+    if (context != nullptr) {
+      context->Release();
+    }
+    if (device != nullptr) {
+      device->Release();
     }
     return failures == 0u ? 0 : 1;
 #undef CHECK
@@ -681,6 +1082,6 @@ int main(int argc, char** argv) {
     }
     std::fflush(stdout);
   }
-  std::printf("A74 M1.2 Decode identity: %zu failure(s), %zu case(s)\n", failures, kCaseCount);
+  std::printf("A74 M1.3 Decl: %zu failure(s), %zu case(s)\n", failures, kCaseCount);
   return failures == 0u ? 0 : 1;
 }

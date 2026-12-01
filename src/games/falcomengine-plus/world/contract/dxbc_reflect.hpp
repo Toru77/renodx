@@ -184,6 +184,8 @@ class Span {
     return true;
   }
 
+  [[nodiscard]] const uint8_t* data() const { return data_; }
+
   [[nodiscard]] size_t size() const { return size_; }
 
  private:

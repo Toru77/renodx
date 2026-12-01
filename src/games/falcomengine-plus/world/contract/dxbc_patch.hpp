@@ -3,7 +3,8 @@
 // A74 offline DXBC patcher.
 //
 // M1.1 provides the container checksum and the NONE/REHASH levels; M1.2 adds the SHEX/SHDR token decoder, and REHASH requires the decoded program to re-encode token-identically.
-// No instruction or declaration token is changed.
+// NONE and REHASH change no instruction or declaration token. M1.3 adds DECL: dcl_resource_texture2d
+// (float,float,float,float) t49 after the last SRV declaration and dcl_temps + 1, then rebuilds the container.
 //
 // fxc container checksum (verified against every DevKit dump, and by WARP for a
 // non-zero short tail): an MD5 variant over bytes [20, size), stored at bytes
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +25,7 @@
 #include <vector>
 
 #include "./dxbc_reflect.hpp"
+#include "./shader_contract.hpp"
 
 namespace falcom_world::dxbc {
 
@@ -31,6 +34,7 @@ static_assert(std::endian::native == std::endian::little);
 enum class PatchLevel : uint8_t {
   NONE = 0u,
   REHASH = 1u,
+  DECL = 2u,
 };
 
 inline constexpr size_t CHECKSUM_OFFSET = 4u;
@@ -43,6 +47,12 @@ inline constexpr uint32_t OPCODE_DCL_GLOBAL_FLAGS = 0x6Au;
 inline constexpr uint32_t OPCODE_DCL_STREAM = 0x8Fu;
 inline constexpr uint32_t OPCODE_DCL_RESOURCE_STRUCTURED = 0xA2u;
 inline constexpr uint32_t OPCODE_DCL_GS_INSTANCE_COUNT = 0xCEu;
+inline constexpr uint32_t OPCODE_DCL_CONSTANT_BUFFER = 0x59u;
+inline constexpr uint32_t OPCODE_DCL_SAMPLER = 0x5Au;
+inline constexpr uint32_t OPCODE_DCL_TEMPS = 0x68u;
+inline constexpr uint32_t OPCODE_DCL_RESOURCE_RAW = 0xA1u;
+inline constexpr uint32_t PS_5_0_VERSION_TOKEN = 0x00000050u;
+inline constexpr uint32_t MAX_TEMPS = 4096u;
 inline constexpr uint32_t OPERAND_TYPE_TEMP = 0u;
 inline constexpr uint32_t OPERAND_TYPE_IMMEDIATE32 = 4u;
 inline constexpr uint32_t OPERAND_TYPE_IMMEDIATE64 = 5u;
@@ -73,6 +83,7 @@ struct Instruction {
   std::vector<uint32_t> extended_opcode_tokens;
   std::vector<Operand> operands;
   std::vector<uint32_t> declaration_tokens;  // declarations and customdata: tokens after the opcode token
+  bool declaration = false;                  // declarations and customdata, whose payload stays opaque
 
   [[nodiscard]] uint32_t Opcode() const { return opcode_token & 0x7FFu; }
 };
@@ -266,6 +277,7 @@ inline void WriteOperand(const Operand& operand, std::vector<uint32_t>* out) {
         (opcode >= OPCODE_DCL_RESOURCE && opcode <= OPCODE_DCL_GLOBAL_FLAGS)
         || (opcode >= OPCODE_DCL_STREAM && opcode <= OPCODE_DCL_RESOURCE_STRUCTURED)
         || opcode == OPCODE_DCL_GS_INSTANCE_COUNT || opcode == kOpcodeCustomData;
+    instruction.declaration = declaration;
     if (declaration) {
       while (cursor < end) {
         uint32_t token = 0u;
@@ -436,7 +448,7 @@ struct PatchedShader {
 };
 
 [[nodiscard]] inline PatchedShader Patch(const uint8_t* data, size_t size, PatchLevel level) {
-  if (level > PatchLevel::REHASH) {
+  if (level > PatchLevel::DECL) {
     return {.error = "unsupported patch level " + std::to_string(static_cast<int>(level))};
   }
   std::array<uint8_t, CHECKSUM_SIZE> checksum = {};
@@ -444,12 +456,13 @@ struct PatchedShader {
     return {.error = "DXBC container rejected (null, size < 32, magic, or stored total size != size), size=" +
                      std::to_string(size)};
   }
+  internal::Span program;
+  Program decoded;
   if (level >= PatchLevel::REHASH) {
-    internal::Span program;
     if (!internal::ProgramChunk(data, size, &program)) {
       return {.error = "no SHEX/SHDR chunk"};
     }
-    const Program decoded = Decode(program);
+    decoded = Decode(program);
     if (!decoded.valid) {
       return {.error = "decode: " + decoded.error};
     }
@@ -458,10 +471,88 @@ struct PatchedShader {
       return {.error = "re-encode differs at token " + std::to_string(mismatch)};
     }
   }
-  PatchedShader patched = {.valid = true, .code = std::vector<uint8_t>(data, data + size)};
-  if (level >= PatchLevel::REHASH) {
-    std::memcpy(patched.code.data() + CHECKSUM_OFFSET, checksum.data(), CHECKSUM_SIZE);
+  if (level < PatchLevel::DECL) {
+    PatchedShader patched = {.valid = true, .code = std::vector<uint8_t>(data, data + size)};
+    if (level == PatchLevel::REHASH) {
+      std::memcpy(patched.code.data() + CHECKSUM_OFFSET, checksum.data(), CHECKSUM_SIZE);
+    }
+    return patched;
   }
+
+  if (decoded.version_token != PS_5_0_VERSION_TOKEN) {
+    return {.error = "program version token " + std::to_string(decoded.version_token) + " is not ps_5_0"};
+  }
+  size_t declarations_end = 0u;
+  size_t resource_end = 0u;
+  size_t temps_index = SIZE_MAX;
+  while (declarations_end < decoded.instructions.size() && decoded.instructions[declarations_end].declaration) {
+    const Instruction& instruction = decoded.instructions[declarations_end];
+    const uint32_t opcode = instruction.Opcode();
+    const bool shader_resource = opcode == OPCODE_DCL_RESOURCE || opcode == OPCODE_DCL_RESOURCE_RAW
+                                 || opcode == OPCODE_DCL_RESOURCE_STRUCTURED;
+    if (shader_resource && instruction.declaration_tokens.size() >= 2u
+        && instruction.declaration_tokens[1] == contract::kForwardEnvFrrSlot) {
+      return {.error = "t49 already declared"};
+    }
+    if (shader_resource || opcode == OPCODE_DCL_GLOBAL_FLAGS || opcode == kOpcodeCustomData
+        || opcode == OPCODE_DCL_CONSTANT_BUFFER || opcode == OPCODE_DCL_SAMPLER) {
+      resource_end = declarations_end + 1u;
+    }
+    if (opcode == OPCODE_DCL_TEMPS) {
+      if (instruction.declaration_tokens.size() != 1u) {
+        return {.error = "dcl_temps has " + std::to_string(instruction.declaration_tokens.size()) + " payload tokens"};
+      }
+      temps_index = declarations_end;
+    }
+    ++declarations_end;
+  }
+  const uint32_t frr_temp = (temps_index != SIZE_MAX ? decoded.instructions[temps_index].declaration_tokens[0] : 0u);
+  if (frr_temp >= MAX_TEMPS) {
+    return {.error = "dcl_temps " + std::to_string(frr_temp) + " + 1 exceeds " + std::to_string(MAX_TEMPS)};
+  }
+
+  if (temps_index != SIZE_MAX) {
+    decoded.instructions[temps_index].declaration_tokens[0] = frr_temp + 1u;
+  } else {
+    // dcl_temps 1
+    decoded.instructions.insert(decoded.instructions.begin() + static_cast<ptrdiff_t>(declarations_end),
+                                Instruction{.opcode_token = 0x02000068u, .declaration_tokens = {1u}, .declaration = true});
+  }
+  // dcl_resource_texture2d (float,float,float,float) t49
+  decoded.instructions.insert(
+      decoded.instructions.begin() + static_cast<ptrdiff_t>(resource_end),
+      Instruction{.opcode_token = 0x04001858u,
+                  .declaration_tokens = {0x00107000u, contract::kForwardEnvFrrSlot, 0x00005555u},
+                  .declaration = true});
+
+  const std::vector<uint32_t> tokens = Encode(decoded);
+  const size_t program_offset = static_cast<size_t>(program.data() - data);
+  const size_t program_size = tokens.size() * 4u;
+  const auto* token_bytes = reinterpret_cast<const uint8_t*>(tokens.data());
+  PatchedShader patched = {.valid = true, .code = std::vector<uint8_t>(data, data + program_offset)};
+  patched.code.insert(patched.code.end(), token_bytes, token_bytes + program_size);
+  patched.code.insert(patched.code.end(), data + program_offset + program.size(), data + size);
+  const auto write32 = [&patched](size_t offset, uint32_t value) {
+    std::memcpy(patched.code.data() + offset, &value, 4u);
+  };
+  const internal::Span container(data, size);
+  uint32_t chunk_count = 0u;
+  (void)container.Read32(28u, &chunk_count);
+  for (uint32_t chunk = 0u; chunk < chunk_count; ++chunk) {
+    uint32_t chunk_offset = 0u;
+    if (!container.Read32(32u + 4u * chunk, &chunk_offset)) {
+      return {.error = "chunk table entry " + std::to_string(chunk) + " out of range"};
+    }
+    if (chunk_offset > program_offset) {
+      write32(32u + 4u * chunk, chunk_offset + static_cast<uint32_t>(program_size - program.size()));
+    }
+  }
+  write32(program_offset - 4u, static_cast<uint32_t>(program_size));
+  write32(24u, static_cast<uint32_t>(patched.code.size()));
+  if (!ComputeHash(patched.code.data(), patched.code.size(), &checksum)) {
+    return {.error = "patched container rejected by ComputeHash"};
+  }
+  std::memcpy(patched.code.data() + CHECKSUM_OFFSET, checksum.data(), CHECKSUM_SIZE);
   return patched;
 }
 

@@ -71,6 +71,7 @@ inline constexpr uint32_t kAlphaUvScrollOffset = 0u;         // cb_local.uvScrol
 inline constexpr uint32_t kAlphaSwizzleSlot = 10u;            // cb_tex_swizzle.swizzle_flags_g (b10)
 inline constexpr uint32_t kForwardEnvTextureSlot = 17u;       // forward reflections: TextureCube texEnvMap_g (t17)
 inline constexpr uint32_t kForwardEnvSamplerSlot = 14u;       // forward reflections: SamplerState SmplCube_s (s14)
+inline constexpr uint32_t kForwardEnvFrrSlot = 49u;           // A74 M1: Texture2D FRR (forward reflection result, RGBA16F, a = valid) read by patched t17 shaders
 inline constexpr uint32_t kForwardEnvMaterialSlot = 5u;       // cb_local (b5) material offsets
 inline constexpr std::string_view kForwardEnvTextureName = "texEnvMap_g";
 inline constexpr std::string_view kForwardEnvSamplerName = "SmplCube_s";
