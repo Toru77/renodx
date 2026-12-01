@@ -79,7 +79,7 @@ struct AlbedoMaterialGPU {
     uint tint;  // A63: diffuseMapColor0_g, 10 bits per channel over [0, 4] (r bits 0..9), bit 30 set when present; 0 = untinted
 };
 // A55 M2: bindless albedo region of the PT heap (= bindless_albedo.hpp, rtxdi_contract.cpp static_asserts); samplers u + 4 * v.
-static const uint kPtBindlessAlbedoBase = 480u;
+static const uint kPtBindlessAlbedoBase = 496u;
 static const uint kPtBindlessAlbedoCapacity = 2048u;
 static const uint kPtBindlessAlbedoSamplers = 16u;
 Texture2DArray<float4> g_albedo_atlas : register(t58);
@@ -104,6 +104,8 @@ struct PtAtlasCalib {
 };
 globallycoherent RWStructuredBuffer<PtAtlasCalib> g_pt_atlas_calib : register(u20);
 StructuredBuffer<uint4> g_rt12_dynamic_attributes : register(t60);  // A44a: per character carrier vertex: x octahedral normal snorm16x2, y/z asuint(uv incl. scroll), w bit 0 normal usable, bits 1..12 albedo material + 1 (A44b, 0 = none)
+Texture2D<uint> g_pt_forward_lod : register(t61);  // A74 M2: forward-env LOD export (depth24 << 8 | lod8, 0 = none): glass in the water pass, characters in the main pass
+RWTexture2D<float4> g_pt_forward_reflection : register(u21);  // A74 M3: character forward reflection (rgb incoming radiance, a > 0 valid)
 #define RTXDI_PT_SAMPLE_ID_TEXTURE g_pt_sample_id
 #define RTXDI_PT_DUPLICATION_MAP g_pt_duplication_map
 #define RTXDI_PT_SMOOTHED_DUPLICATION_MAP g_pt_smoothed_duplication
@@ -131,7 +133,8 @@ cbuffer PtParams : register(b0) {  // order = params[] in pt_rt12.hpp (56 dwords
   uint g_atlas_calibration;  // A48c: learned per-material atlas calibration on (1)
   uint g_albedo_mode;  // A55 M2: 0 legacy atlas, 1 bindless mirrors
   float g_bindless_lod_bias;  // A55 M2: mip bias of bindless samples, [-2, 2]
-  uint g_albedo_pad0; uint g_albedo_pad1; uint g_albedo_pad2;
+  uint g_forward_flags;  // A74: 1 trace water pixels, 2 trace glass pixels (water pass); 4 forward replay owns character specular (main pass)
+  uint g_albedo_pad1; uint g_albedo_pad2;
 };
 uint PtHash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
 bool PtSparseSelected(uint2 pixel) { return uint(asfloat(g_pt_noise.Load(int3((pixel.x + 53u) % 128u, (pixel.y + 91u) % 128u + 128u * (g_frame % 32u), 0)).x) * 256.0) < g_sparse_levels; }

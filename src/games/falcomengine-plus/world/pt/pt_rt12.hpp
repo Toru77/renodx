@@ -103,7 +103,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
     hr = r.water_list->Close();
     if (FAILED(hr)) return fail("pt water close", hr);
     // Table (kRt12PtRanges): t0-t3 | t14-t16 | t29 | t30 | t31-t35 | u0-u3 | t36-t39 | u4-u7 | t40-t42 | u8 | t43-t55
-    // | u10-u11 | u9 | u12-u13 | t56 | t57 | u14-u16 | u18 | t58-t59 | u19 | t60 | u20.
+    // | u10-u11 | u9 | u12-u13 | t56 | t57 | u14-u16 | u18 | t58-t59 | u19 | t60 | u20 | t61 | u21.
     D3D12_DESCRIPTOR_RANGE ranges[std::size(kRt12PtRanges)] = {};
     for (uint32_t i = 0u; i < std::size(kRt12PtRanges); ++i) {
       const Rt12PtRange& range = kRt12PtRanges[i];
@@ -1192,6 +1192,8 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
   set_material_uav(57u, mat_on ? r.learned_albedo.Get() : nullptr, 8u, mat_on ? r.material_capacity : 1u);
   set_material_uav(59u, atlas_calib, kPtAtlasCalibStride, atlas_calib ? kAlbedoMaterials : 1u);
   set_material_uav(24u, r.counters[k].Get(), 4u, kRt12PtCounters);
+  set_srv(60u, nullptr, Rt12TextureSrv(DXGI_FORMAT_R32_UINT));
+  set_texture_uav(61u, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
   if (layout_mismatch != 0u) return fail("pt descriptor layout", static_cast<HRESULT>(0x80000000u | (layout_mismatch - 1u)));
   ID3D12Resource* const material_buffers[] = {mat_on ? r.material_keys.Get() : nullptr, mat_on ? r.material_values.Get() : nullptr,
                                               mat_on ? r.learned_albedo.Get() : nullptr, atlas_calib};
@@ -1417,7 +1419,7 @@ inline reshade::api::resource_view RunPtTrace(reshade::api::device* device, resh
       std::bit_cast<uint32_t>(rtxdi::FiniteClamped(pt::g_pt_sharc_firefly_clamp, 10.f, 1.f, 100.f)),
       sparse_requested ? sparse_policy.levels : 0u, sparse_policy.dense_reason == pt::PtSparseDenseReason::None ? 1u : 0u,
       regir_on ? 1u : 0u, pt::g_pt_learned_albedo > 0.5f ? 1u : 0u, atlas_calib ? 1u : 0u,
-      bindless_active ? 1u : 0u,  // [51] albedo mode, [52] bindless LOD bias, [53..55] padding
+      bindless_active ? 1u : 0u,  // [51] albedo mode, [52] bindless LOD bias, [53] forward flags, [54..55] padding
       std::bit_cast<uint32_t>(rtxdi::FiniteClamped(pt::g_pt_bindless_lod_bias, 0.f, -2.f, 2.f)), 0u, 0u, 0u};
   const bool rr = rr::RrRequested() && rr::RrOwnsDenoise();
   const uint32_t resampling_mode = (std::clamp)(static_cast<uint32_t>(pt::g_restir_resampling), 0u, 3u);

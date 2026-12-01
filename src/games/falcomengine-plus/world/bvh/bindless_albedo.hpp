@@ -29,7 +29,7 @@
 
 namespace falcom_world {
 
-inline constexpr uint32_t kBindlessAlbedoHeapBase = 480u;     // after the PT main and water blocks (rt12_backend.hpp static_assert)
+inline constexpr uint32_t kBindlessAlbedoHeapBase = 496u;     // after the PT main and water blocks (rt12_backend.hpp static_assert)
 inline constexpr uint32_t kBindlessAlbedoCapacity = 2048u;    // SRV slots of the bindless region
 inline constexpr uint32_t kBindlessAlbedoSamplers = 16u;      // u x v address modes: wrap, mirror, clamp, mirror once
 inline constexpr std::array<uint32_t, 4> kBindlessMipCaps = {256u, 512u, 1024u, 0u};  // PtBindlessMipCap index, 0 = full

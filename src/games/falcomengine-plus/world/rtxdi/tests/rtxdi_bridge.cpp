@@ -1291,12 +1291,12 @@ int main() {
     }
     if (scene_rows == 80u) {
       // A55 M1: the PT root signature flags and heap layout (pt_rt12.hpp): heap-indexed flags on a SM 6.6 / tier 3
-      // device, 480 + 2048 CBV/SRV/UAV descriptors with null Texture2D SRVs in the bindless region, 16 samplers, and both
+      // device, 496 + 2048 CBV/SRV/UAV descriptors with null Texture2D SRVs in the bindless region, 16 samplers, and both
       // heaps bound before the root signature.
       using falcom_world::kBindlessAlbedoCapacity;
       using falcom_world::kBindlessAlbedoHeapBase;
       using falcom_world::kBindlessAlbedoSamplers;
-      static_assert(kBindlessAlbedoHeapBase == 480u && kBindlessAlbedoCapacity == 2048u && kBindlessAlbedoSamplers == 16u);
+      static_assert(kBindlessAlbedoHeapBase == 496u && kBindlessAlbedoCapacity == 2048u && kBindlessAlbedoSamplers == 16u);
       D3D12_FEATURE_DATA_SHADER_MODEL model_66 = {D3D_SHADER_MODEL_6_6};
       D3D12_FEATURE_DATA_D3D12_OPTIONS binding = {};
       const bool bindless = SUCCEEDED(d12->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model_66, sizeof(model_66)))

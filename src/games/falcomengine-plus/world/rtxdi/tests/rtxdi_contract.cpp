@@ -923,12 +923,12 @@ int main() {
     const auto table = std::make_unique<falcom_world::AlbedoMaterialTable>();
     const float scroll[2] = {0.25f, 0.5f};
     const int32_t legacy_only = table->FindOrInsert(3u, scroll, 1u, 0.f, 0u, 0u, 0u);
-    const int32_t bindless = table->FindOrInsert(3u, scroll, 1u, 0.f, 480u, 0x00FFC03Au, 0u);
-    const int32_t bindless_again = table->FindOrInsert(3u, scroll, 1u, 0.f, 480u, 0x00FFC03Au, 0u);
+    const int32_t bindless = table->FindOrInsert(3u, scroll, 1u, 0.f, 496u, 0x00FFC03Au, 0u);
+    const int32_t bindless_again = table->FindOrInsert(3u, scroll, 1u, 0.f, 496u, 0x00FFC03Au, 0u);
     const int32_t other_slot = table->FindOrInsert(3u, scroll, 1u, 0.f, 481u, 0x00FFC03Au, 0u);
     if (legacy_only < 0 || bindless < 0 || other_slot < 0 || legacy_only == bindless || bindless_again != bindless
         || other_slot == bindless || table->used != 3u || table->entries[bindless].refs != 2u
-        || table->entries[bindless].gpu.slice != 3u || table->entries[bindless].gpu.bindless_slot != 480u
+        || table->entries[bindless].gpu.slice != 3u || table->entries[bindless].gpu.bindless_slot != 496u
         || table->entries[bindless].gpu.bindless_meta != 0x00FFC03Au || table->entries[legacy_only].gpu.bindless_slot != 0u) {
       return EXIT_FAILURE;
     }
@@ -953,7 +953,7 @@ int main() {
   }
   {
     // A55 M2: world_pt_common.hlsli kPtBindlessAlbedoBase / Capacity / Samplers and its bindless_meta unpack.
-    static_assert(falcom_world::kBindlessAlbedoHeapBase == 480u && falcom_world::kBindlessAlbedoCapacity == 2048u
+    static_assert(falcom_world::kBindlessAlbedoHeapBase == 496u && falcom_world::kBindlessAlbedoCapacity == 2048u
                   && falcom_world::kBindlessAlbedoSamplers == 16u);
     for (const std::array<uint32_t, 3>& case_mwh : {std::array<uint32_t, 3>{1u, 1u, 1u}, std::array<uint32_t, 3>{10u, 512u, 256u},
                                                    std::array<uint32_t, 3>{15u, 16384u, 16384u}, std::array<uint32_t, 3>{11u, 1024u, 2048u}}) {

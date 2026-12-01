@@ -291,10 +291,10 @@ struct Rt12DiTransferState {
 };
 
 // Path tracing (world/pt): its own submission slots, list, root signature, PSOs, descriptors and outputs.
-inline constexpr uint32_t kRt12PtDescriptors = 60u;
+inline constexpr uint32_t kRt12PtDescriptors = 62u;
 // A55 M1: the persistent bindless albedo SRV region follows the main and water blocks.
 static_assert(kBindlessAlbedoHeapBase == 2u * kRt12Slots * kRt12PtDescriptors, "bindless region starts after the PT blocks");
-inline constexpr uint32_t kRt12PtHeapDescriptors = kBindlessAlbedoHeapBase + kBindlessAlbedoCapacity;  // 2528
+inline constexpr uint32_t kRt12PtHeapDescriptors = kBindlessAlbedoHeapBase + kBindlessAlbedoCapacity;  // 2544
 
 // PT root-table ranges (register base, count, table offset, UAV); the root signature and the water descriptor copy use this.
 struct Rt12PtRange { uint32_t base, count, offset; bool uav; };
@@ -303,7 +303,7 @@ inline constexpr Rt12PtRange kRt12PtRanges[] = {
     {0u, 4u, 14u, true},  {36u, 4u, 18u, false}, {4u, 4u, 22u, true},  {40u, 3u, 26u, false}, {8u, 1u, 29u, true},
     {43u, 13u, 30u, false}, {10u, 2u, 43u, true}, {9u, 1u, 45u, true}, {12u, 2u, 46u, true}, {56u, 1u, 48u, false},
     {57u, 1u, 49u, false}, {14u, 3u, 50u, true}, {17u, 1u, 53u, true}, {18u, 1u, 54u, true}, {58u, 2u, 55u, false}, {19u, 1u, 57u, true}, {60u, 1u, 58u, false},
-    {20u, 1u, 59u, true}};
+    {20u, 1u, 59u, true}, {61u, 1u, 60u, false}, {21u, 1u, 61u, true}};
 static_assert([] {
   uint32_t next = 0u;
   for (const Rt12PtRange& range : kRt12PtRanges) {
