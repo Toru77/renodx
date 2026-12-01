@@ -5,6 +5,7 @@
 // M1.1 provides the container checksum and the NONE/REHASH levels; M1.2 adds the SHEX/SHDR token decoder, and REHASH requires the decoded program to re-encode token-identically.
 // NONE and REHASH change no instruction or declaration token. M1.3 adds DECL: dcl_resource_texture2d
 // (float,float,float,float) t49 after the last SRV declaration and dcl_temps + 1, then rebuilds the container.
+// M1.4 adds ONE_SITE: after a t17/s14 sample_l, ftou/mov/ld t49/lt/movc selects FRR.rgb (t17 swizzle) when FRR.a > 0.
 //
 // fxc container checksum (verified against every DevKit dump, and by WARP for a
 // non-zero short tail): an MD5 variant over bytes [20, size), stored at bytes
@@ -35,6 +36,7 @@ enum class PatchLevel : uint8_t {
   NONE = 0u,
   REHASH = 1u,
   DECL = 2u,
+  ONE_SITE = 3u,
 };
 
 inline constexpr size_t CHECKSUM_OFFSET = 4u;
@@ -65,6 +67,9 @@ inline constexpr uint32_t INDEX_IMMEDIATE32_PLUS_RELATIVE = 3u;
 inline constexpr uint32_t INDEX_IMMEDIATE64_PLUS_RELATIVE = 4u;
 inline constexpr uint32_t MAX_RELATIVE_DEPTH = 1u;
 inline constexpr size_t TOKENS_IDENTICAL = SIZE_MAX;
+inline constexpr uint32_t OPCODE_RESINFO = 0x3Du;
+inline constexpr uint32_t OPCODE_DCL_INPUT_PS_SIV = 0x64u;
+inline constexpr uint32_t OPERAND_TYPE_INPUT = 1u;
 
 struct Operand {
   uint32_t token = 0u;
@@ -445,10 +450,11 @@ struct PatchedShader {
   bool valid = false;
   std::vector<uint8_t> code;
   std::string error;
+  size_t sites = 0u;  // patched t17 sample_l sites
 };
 
 [[nodiscard]] inline PatchedShader Patch(const uint8_t* data, size_t size, PatchLevel level) {
-  if (level > PatchLevel::DECL) {
+  if (level > PatchLevel::ONE_SITE) {
     return {.error = "unsupported patch level " + std::to_string(static_cast<int>(level))};
   }
   std::array<uint8_t, CHECKSUM_SIZE> checksum = {};
@@ -485,6 +491,7 @@ struct PatchedShader {
   size_t declarations_end = 0u;
   size_t resource_end = 0u;
   size_t temps_index = SIZE_MAX;
+  size_t position_index = SIZE_MAX;
   while (declarations_end < decoded.instructions.size() && decoded.instructions[declarations_end].declaration) {
     const Instruction& instruction = decoded.instructions[declarations_end];
     const uint32_t opcode = instruction.Opcode();
@@ -504,11 +511,107 @@ struct PatchedShader {
       }
       temps_index = declarations_end;
     }
+    if (opcode == OPCODE_DCL_INPUT_PS_SIV && instruction.declaration_tokens.size() == 3u
+        && instruction.declaration_tokens[2] == kSystemValuePosition) {
+      position_index = declarations_end;
+    }
     ++declarations_end;
   }
   const uint32_t frr_temp = (temps_index != SIZE_MAX ? decoded.instructions[temps_index].declaration_tokens[0] : 0u);
   if (frr_temp >= MAX_TEMPS) {
     return {.error = "dcl_temps " + std::to_string(frr_temp) + " + 1 exceeds " + std::to_string(MAX_TEMPS)};
+  }
+
+  std::vector<size_t> sites;
+  uint32_t position_register = 0u;
+  if (level >= PatchLevel::ONE_SITE) {
+    for (size_t index = declarations_end; index < decoded.instructions.size(); ++index) {
+      const Instruction& instruction = decoded.instructions[index];
+      bool env_reference = false;
+      for (const Operand& operand : instruction.operands) {
+        env_reference = env_reference
+                        || (operand.Type() == OPERAND_TYPE_RESOURCE && operand.Representation(0) == INDEX_IMMEDIATE32
+                            && !operand.immediates.empty()
+                            && operand.immediates[0] == contract::kForwardEnvTextureSlot);
+      }
+      if (!env_reference || instruction.Opcode() == OPCODE_RESINFO) continue;
+      const std::string site = "site at instruction " + std::to_string(index);
+      if (instruction.Opcode() != OPCODE_SAMPLE_L || instruction.operands.size() != 5u) {
+        return {.error = "t17 read by opcode " + std::to_string(instruction.Opcode()) + " at instruction "
+                         + std::to_string(index) + " (only sample_l and resinfo are allowed)"};
+      }
+      const Operand& destination = instruction.operands[0];
+      const Operand& resource = instruction.operands[2];
+      const Operand& sampler = instruction.operands[3];
+      if (sampler.Type() != OPERAND_TYPE_SAMPLER || sampler.immediates.empty()
+          || sampler.immediates[0] != contract::kForwardEnvSamplerSlot) {
+        return {.error = site + ": sampler is not s14"};
+      }
+      if (destination.Type() != OPERAND_TYPE_TEMP || ((destination.token >> 2u) & 3u) != 0u
+          || destination.immediates.size() != 1u || !destination.extended_tokens.empty()
+          || !destination.relative.empty()) {
+        return {.error = site + ": destination is not a plain temp"};
+      }
+      if (((resource.token >> 2u) & 3u) != 1u) {
+        return {.error = site + ": t17 operand is not swizzled"};
+      }
+      const uint32_t mask = (destination.token >> 4u) & 0xFu;
+      for (uint32_t component = 0u; component < 4u; ++component) {
+        if (((mask >> component) & 1u) != 0u && ((resource.token >> (4u + 2u * component)) & 3u) == 3u) {
+          return {.error = site + ": t17 swizzle reads .w, which holds the FRR validity flag"};
+        }
+      }
+      sites.push_back(index);
+    }
+    if (sites.empty()) {
+      return {.error = "no t17 sample_l site"};
+    }
+    if (position_index == SIZE_MAX) {
+      return {.error = "SV_Position is not declared (dcl_input_ps_siv)"};
+    }
+    const std::vector<uint32_t>& position = decoded.instructions[position_index].declaration_tokens;
+    if (((position[0] >> 12u) & 0xFFu) != OPERAND_TYPE_INPUT || ((position[0] >> 2u) & 3u) != 0u
+        || ((position[0] >> 4u) & 3u) != 3u) {
+      return {.error = "SV_Position is not declared with .xy"};
+    }
+    position_register = position[1];
+  }
+  const size_t patched_sites = (level == PatchLevel::ONE_SITE ? 1u : sites.size());
+  for (size_t k = patched_sites; k-- > 0u;) {
+    const size_t site = sites[k];
+    // Copies: the insert below reallocates the instruction vector.
+    const Operand destination = decoded.instructions[site].operands[0];
+    const uint32_t resource_swizzle = decoded.instructions[site].operands[2].token & 0xFF0u;
+    decoded.instructions.insert(
+        decoded.instructions.begin() + static_cast<ptrdiff_t>(site + 1u),
+        {
+            // ftou rT.xy, vPos.xyxx
+            Instruction{.opcode_token = 0x0500001Cu,
+                        .operands = {Operand{.token = 0x00100032u, .immediates = {frr_temp}},
+                                     Operand{.token = 0x00101046u, .immediates = {position_register}}}},
+            // mov rT.zw, l(0,0,0,0): ld address z (unused) and w (mip 0)
+            Instruction{.opcode_token = 0x08000036u,
+                        .operands = {Operand{.token = 0x001000C2u, .immediates = {frr_temp}},
+                                     Operand{.token = 0x00004002u, .immediates = {0u, 0u, 0u, 0u}}}},
+            // ld_indexable(texture2d)(float,float,float,float) rT.xyzw, rT.xyzw, t49.xyzw
+            Instruction{.opcode_token = 0x8900002Du,
+                        .extended_opcode_tokens = {0x800000C2u, 0x00155543u},
+                        .operands = {Operand{.token = 0x001000F2u, .immediates = {frr_temp}},
+                                     Operand{.token = 0x00100E46u, .immediates = {frr_temp}},
+                                     Operand{.token = 0x00107E46u,
+                                             .immediates = {contract::kForwardEnvFrrSlot}}}},
+            // lt rT.w, l(0.0), rT.w: FRR.a is the validity flag; an unbound t49 reads 0, so the cube value is kept.
+            Instruction{.opcode_token = 0x07000031u,
+                        .operands = {Operand{.token = 0x00100082u, .immediates = {frr_temp}},
+                                     Operand{.token = 0x00004001u, .immediates = {0u}},
+                                     Operand{.token = 0x0010003Au, .immediates = {frr_temp}}}},
+            // movc dst.mask, rT.wwww, rT.<t17 swizzle>, dst.xyzw: the identity swizzle keeps raw bits when invalid.
+            Instruction{.opcode_token = 0x09000037u,
+                        .operands = {destination,
+                                     Operand{.token = 0x00100FF6u, .immediates = {frr_temp}},
+                                     Operand{.token = 0x00100006u | resource_swizzle, .immediates = {frr_temp}},
+                                     Operand{.token = 0x00100E46u, .immediates = {destination.immediates[0]}}}},
+        });
   }
 
   if (temps_index != SIZE_MAX) {
@@ -529,7 +632,9 @@ struct PatchedShader {
   const size_t program_offset = static_cast<size_t>(program.data() - data);
   const size_t program_size = tokens.size() * 4u;
   const auto* token_bytes = reinterpret_cast<const uint8_t*>(tokens.data());
-  PatchedShader patched = {.valid = true, .code = std::vector<uint8_t>(data, data + program_offset)};
+  PatchedShader patched = {.valid = true,
+                           .code = std::vector<uint8_t>(data, data + program_offset),
+                           .sites = patched_sites};
   patched.code.insert(patched.code.end(), token_bytes, token_bytes + program_size);
   patched.code.insert(patched.code.end(), data + program_offset + program.size(), data + size);
   const auto write32 = [&patched](size_t offset, uint32_t value) {

@@ -1,4 +1,4 @@
-// A74 offline DXBC gate, M1.3: Levels None, Rehash and Decl, token decode/re-emit identity, the t17 site census and the WARP render harness. Fixtures are compiled from HLSL
+// A74 offline DXBC gate, M1.4: Levels None to OneSite, token decode/re-emit identity, the t17 site census and the WARP render harness. Fixtures are compiled from HLSL
 // with D3DCompile; the real DevKit dumps in FALCOM_BYTECODE_DIR are authority.
 // Every case runs in its own child process so a crash is a reported FAIL.
 #include <windows.h>
@@ -50,6 +50,7 @@ StructuredBuffer<float4> lights_g : register(t11);
 cbuffer cb_local : register(b5) { float4 localParams_g; };
 cbuffer cb_tex_swizzle : register(b10) { float4 swizzleParams_g; };
 float4 main(PSInput input) : SV_Target {
+  clip(input.position.xy);
   float3 sampled = texEnvMap_g.SampleLevel(SmplCube_s, input.coord.xyz, localParams_g.y).xyz;
   return float4(sampled, 1.0) + lights_g[0] * swizzleParams_g;
 }
@@ -62,6 +63,7 @@ StructuredBuffer<float4> lights_g : register(t11);
 cbuffer cb_local : register(b5) { float4 localParams_g; };
 cbuffer cb_tex_swizzle : register(b10) { float4 swizzleParams_g; };
 float4 main(PSInput input) : SV_Target {
+  clip(input.position.xy);
   float4 result = float4(input.coord, 1.0);
   result.yzw = texEnvMap_g.SampleLevel(SmplCube_s, result.yzw, localParams_g.z).xyz;
   return result + lights_g[0] * swizzleParams_g;
@@ -75,6 +77,7 @@ StructuredBuffer<float4> lights_g : register(t11);
 cbuffer cb_local : register(b5) { float4 localParams_g; };
 cbuffer cb_tex_swizzle : register(b10) { float4 swizzleParams_g; };
 float4 main(PSInput input) : SV_Target {
+  clip(input.position.xy);
   float4 lodSource = localParams_g + lights_g[0];
   float3 sampled = texEnvMap_g.SampleLevel(SmplCube_s, input.coord.xyz, lodSource.x).xyz;
   return float4(sampled, 1.0) * swizzleParams_g;
@@ -88,6 +91,7 @@ StructuredBuffer<float4> lights_g : register(t11);
 cbuffer cb_local : register(b5) { float4 localParams_g; };
 cbuffer cb_tex_swizzle : register(b10) { float4 swizzleParams_g; };
 float4 main(PSInput input) : SV_Target {
+  clip(input.position.xy);
   float3 sampled = texEnvMap_g.SampleLevel(SmplCube_s, input.coord.xyz, 0).xyz;
   return float4(sampled, 1.0) + lights_g[0] * (localParams_g + swizzleParams_g);
 }
@@ -101,6 +105,7 @@ StructuredBuffer<float4> lights_g : register(t11);
 cbuffer cb_local : register(b5) { float4 localParams_g; };
 cbuffer cb_tex_swizzle : register(b10) { float4 swizzleParams_g; };
 PSOutput main(PSInput input) {
+  clip(input.position.xy);
   PSOutput output;
   float3 sampled = texEnvMap_g.SampleLevel(SmplCube_s, input.coord.xyz, localParams_g.y).xyz;
   output.color = float4(sampled, 1.0) + lights_g[0] * swizzleParams_g;
@@ -116,6 +121,7 @@ StructuredBuffer<float4> lights_g : register(t11);
 cbuffer cb_scene : register(b0) { float4 sceneParams_g; };
 cbuffer cb_material : register(b2) { float4 materialParams_g; };
 float4 main(PSInput input) : SV_Target {
+  clip(input.position.xy);
   float3 sampled = texEnvMap_g.SampleLevel(SmplCube_s, input.coord.xyz, sceneParams_g.y).xyz;
   return float4(sampled, 1.0) + lights_g[0] * materialParams_g;
 }
@@ -190,6 +196,24 @@ constexpr size_t kCaseCount = kFixtureCount + kDumpCount + 1u;
 constexpr size_t kTailDumpCase = kFixtureCount + 4u;
 static_assert(kDumps[kTailDumpCase - kFixtureCount].hash == 0x2162672Fu);
 
+// RT0 pixel (0,0) with t49 = FRR (1, 0, 0.5, 1), b0-b13 = 0.5f and lights_g unbound (0). Fixture 6 is refused.
+constexpr float kFrrExpected[][4] = {
+    {1.0f, 0.0f, 0.5f, 1.0f},  {0.5f, 1.0f, 0.0f, 0.5f}, {0.5f, 0.0f, 0.25f, 0.5f}, {1.0f, 0.0f, 0.5f, 1.0f},
+    {1.0f, 0.0f, 0.5f, 1.0f},  {1.0f, 0.0f, 0.5f, 1.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
+};
+static_assert(std::size(kFrrExpected) == kFixtureCount);
+
+// D3DDisassemble lines of the 0x2162672F ONE_SITE patch: dcl_temps 12 -> 13, FRR temp r12, site r6.xyz <- t17.xyzw.
+constexpr const char* kTailOneSiteLines[] = {
+    "dcl_resource_texture2d (float,float,float,float) t49\n",
+    "dcl_temps 13\n",
+    "ftou r12.xy, v0.xyxx\n",
+    "mov r12.zw, l(0,0,0,0)\n",
+    "ld_indexable(texture2d)(float,float,float,float) r12.xyzw, r12.xyzw, t49.xyzw\n",
+    "lt r12.w, l(0.000000), r12.w\n",
+    "movc r6.xyz, r12.wwww, r12.xyzw, r6.xyzw\n",
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -239,6 +263,17 @@ int main(int argc, char** argv) {
       ++result.other_env_references;
     }
     return result;
+  };
+
+  const auto disassemble = [](const std::vector<uint8_t>& bytes, std::string* text) -> HRESULT {
+    ID3DBlob* blob = nullptr;
+    const HRESULT disassemble_hr = D3DDisassemble(bytes.data(), bytes.size(), 0u, nullptr, &blob);
+    text->clear();
+    if (blob != nullptr) {
+      text->assign(static_cast<const char*>(blob->GetBufferPointer()), blob->GetBufferSize());
+      blob->Release();
+    }
+    return disassemble_hr;
   };
 
   if (argc == 3 && std::strcmp(argv[1], "--case") == 0) {
@@ -906,15 +941,8 @@ int main(int argc, char** argv) {
           const auto declared = dxbc::Patch(code.data(), code.size(), dxbc::PatchLevel::DECL);
           CHECK(declared.valid, "%s: DECL rejected: %s", name, declared.error.c_str());
           if (declared.valid) {
-            ID3DBlob* declared_disassembly = nullptr;
-            const HRESULT declared_disasm_hr = D3DDisassemble(declared.code.data(), declared.code.size(), 0u,
-                                                               nullptr, &declared_disassembly);
             std::string declared_text;
-            if (declared_disassembly != nullptr) {
-              declared_text.assign(static_cast<const char*>(declared_disassembly->GetBufferPointer()),
-                                   declared_disassembly->GetBufferSize());
-              declared_disassembly->Release();
-            }
+            const HRESULT declared_disasm_hr = disassemble(declared.code, &declared_text);
             CHECK(SUCCEEDED(declared_disasm_hr), "%s: DECL disassembly hr=0x%08X", name, declared_disasm_hr);
             CHECK(declared_text.find("dcl_resource_texture2d (float,float,float,float) t49\n") != std::string::npos,
                   "%s: DECL missing t49 declaration", name);
@@ -1000,6 +1028,107 @@ int main(int argc, char** argv) {
                   "%s: decl_temps_limit=[%s]", name, limited.error.c_str());
             std::printf("%s: decl_temps_limit=[%s]\n", name, limited.error.c_str());
             std::fflush(stdout);
+
+            size_t position_byte = 0u;
+            for (const dxbc::Instruction& instruction : decoded.instructions) {
+              if (instruction.Opcode() == dxbc::OPCODE_DCL_INPUT_PS_SIV && instruction.declaration_tokens.size() == 3u
+                  && instruction.declaration_tokens[2] == dxbc::kSystemValuePosition) {
+                position_byte = 7100u + 4u * (instruction.token_offset + 3u);  // opcode, operand, register, name
+              }
+            }
+            CHECK(position_byte != 0u, "%s: tail has no dcl_input_ps_siv position", name);
+            if (position_byte != 0u) {
+              std::vector<uint8_t> unpositioned = code;
+              constexpr uint32_t kUndefinedName = 0u;  // D3D10_SB_NAME_UNDEFINED
+              std::memcpy(unpositioned.data() + position_byte, &kUndefinedName, 4u);
+              const auto no_position =
+                  dxbc::Patch(unpositioned.data(), unpositioned.size(), dxbc::PatchLevel::ONE_SITE);
+              CHECK(!no_position.valid && no_position.error == "SV_Position is not declared (dcl_input_ps_siv)",
+                    "%s: one_site_no_position=[%s]", name, no_position.error.c_str());
+              std::printf("%s: one_site_no_position=[%s]\n", name, no_position.error.c_str());
+              std::fflush(stdout);
+            }
+          }
+
+          const auto one_site = dxbc::Patch(code.data(), code.size(), dxbc::PatchLevel::ONE_SITE);
+          if (index == kNoTempFixture) {
+            CHECK(!one_site.valid && one_site.error.find("destination is not a plain temp") != std::string::npos,
+                  "%s: ONE_SITE accepted output-destination fixture: %s", name, one_site.error.c_str());
+          } else {
+            CHECK(one_site.valid && one_site.sites == 1u, "%s: ONE_SITE valid=%d sites=%zu: %s", name,
+                  one_site.valid ? 1 : 0, one_site.sites, one_site.error.c_str());
+          }
+          if (one_site.valid) {
+            std::string one_site_text;
+            const HRESULT one_site_disasm_hr = disassemble(one_site.code, &one_site_text);
+            CHECK(SUCCEEDED(one_site_disasm_hr), "%s: ONE_SITE disassembly hr=0x%08X", name, one_site_disasm_hr);
+
+            dxbc::internal::Span one_site_program;
+            const bool one_site_chunk =
+                dxbc::internal::ProgramChunk(one_site.code.data(), one_site.code.size(), &one_site_program);
+            CHECK(one_site_chunk, "%s: ONE_SITE no SHEX/SHDR chunk", name);
+            if (one_site_chunk) {
+              const dxbc::Program one_site_decoded = dxbc::Decode(one_site_program);
+              CHECK(one_site_decoded.valid, "%s: ONE_SITE Decode: %s", name, one_site_decoded.error.c_str());
+              if (one_site_decoded.valid) {
+                const size_t one_site_mismatch =
+                    dxbc::FirstTokenMismatch(one_site_program, dxbc::Encode(one_site_decoded));
+                CHECK(one_site_mismatch == dxbc::TOKENS_IDENTICAL, "%s: ONE_SITE re-encode differs at token %zu", name,
+                      one_site_mismatch);
+                CHECK(one_site_decoded.instructions.size()
+                          == decoded.instructions.size() + (declares_temps ? 1u : 2u) + 5u,
+                      "%s: ONE_SITE instructions=%zu expected=%zu", name, one_site_decoded.instructions.size(),
+                      decoded.instructions.size() + (declares_temps ? 1u : 2u) + 5u);
+
+                const size_t site_index =
+                    static_cast<size_t>(env.sites[0] - decoded.instructions.data()) + (declares_temps ? 1u : 2u);
+                constexpr uint32_t kBlockOpcodes[5] = {0x1Cu, 0x36u, 0x2Du, 0x31u, 0x37u};
+                for (size_t k = 0u; k < std::size(kBlockOpcodes); ++k) {
+                  const size_t block_index = site_index + 1u + k;
+                  CHECK(block_index < one_site_decoded.instructions.size(),
+                        "%s: ONE_SITE block index %zu out of %zu", name, block_index,
+                        one_site_decoded.instructions.size());
+                  if (block_index < one_site_decoded.instructions.size()) {
+                    CHECK(one_site_decoded.instructions[block_index].Opcode() == kBlockOpcodes[k],
+                          "%s: ONE_SITE block inst=%zu opcode=0x%X expected=0x%X", name, block_index,
+                          one_site_decoded.instructions[block_index].Opcode(), kBlockOpcodes[k]);
+                  }
+                }
+
+                std::vector<uint8_t> unbound_pixels;
+                const HRESULT unbound_hr = render(one_site.code, nullptr, &unbound_pixels);
+                CHECK(SUCCEEDED(unbound_hr) && unbound_pixels == vanilla_pixels,
+                      "%s: ONE_SITE unbound pixels differ from vanilla hr=0x%08X", name, unbound_hr);
+
+                std::vector<uint8_t> bound_pixels;
+                const HRESULT bound_hr = render(one_site.code, frr_view, &bound_pixels);
+                CHECK(SUCCEEDED(bound_hr), "%s: ONE_SITE bound render hr=0x%08X", name, bound_hr);
+                const bool bound_differs = bound_pixels != vanilla_pixels;
+                float rt0[4] = {};
+                if (bound_pixels.size() >= sizeof(rt0)) {
+                  std::memcpy(rt0, bound_pixels.data(), sizeof(rt0));
+                }
+                if (index < kFixtureCount) {
+                  CHECK(bound_differs, "%s: ONE_SITE bound pixels equal vanilla", name);
+                  CHECK(std::memcmp(rt0, kFrrExpected[index], sizeof(rt0)) == 0,
+                        "%s: FRR rt0=(%g,%g,%g,%g) expected=(%g,%g,%g,%g)", name, rt0[0], rt0[1], rt0[2], rt0[3],
+                        kFrrExpected[index][0], kFrrExpected[index][1], kFrrExpected[index][2],
+                        kFrrExpected[index][3]);
+                }
+                if (index == kTailDumpCase) {
+                  for (const char* line : kTailOneSiteLines) {
+                    CHECK(one_site_text.find(line) != std::string::npos, "%s: ONE_SITE disassembly lacks %s", name,
+                          line);
+                  }
+                }
+                std::printf("%s: one_site sites=%zu temp=r%u instructions=%zu unbound_identical=%d "
+                            "bound_differs=%d rt0=(%g,%g,%g,%g)\n",
+                            name, one_site.sites, original_temps, one_site_decoded.instructions.size(),
+                            (unbound_pixels == vanilla_pixels ? 1 : 0), (bound_differs ? 1 : 0), rt0[0], rt0[1],
+                            rt0[2], rt0[3]);
+                std::fflush(stdout);
+              }
+            }
           }
 
           for (UINT slot = 0u; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++slot) {
@@ -1082,6 +1211,6 @@ int main(int argc, char** argv) {
     }
     std::fflush(stdout);
   }
-  std::printf("A74 M1.3 Decl: %zu failure(s), %zu case(s)\n", failures, kCaseCount);
+  std::printf("A74 M1.4 OneSite: %zu failure(s), %zu case(s)\n", failures, kCaseCount);
   return failures == 0u ? 0 : 1;
 }
