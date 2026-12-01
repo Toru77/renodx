@@ -1,7 +1,9 @@
 #pragma once
 
-// A74 offline DXBC patcher. M1.1 provides only the container checksum and the
-// NONE/REHASH levels; no instruction or declaration token is changed.
+// A74 offline DXBC patcher.
+//
+// M1.1 provides the container checksum and the NONE/REHASH levels; M1.2 adds the SHEX/SHDR token decoder, and REHASH requires the decoded program to re-encode token-identically.
+// No instruction or declaration token is changed.
 //
 // fxc container checksum (verified against every DevKit dump, and by WARP for a
 // non-zero short tail): an MD5 variant over bytes [20, size), stored at bytes
@@ -11,9 +13,11 @@
 // word instead of RFC 1321's trailing 64-bit length; a tail of 56+ bytes spills
 // into one extra block.
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -31,6 +35,303 @@ enum class PatchLevel : uint8_t {
 
 inline constexpr size_t CHECKSUM_OFFSET = 4u;
 inline constexpr size_t CHECKSUM_SIZE = 16u;
+
+inline constexpr uint32_t EXTENDED_TOKEN_BIT = 0x80000000u;
+inline constexpr uint32_t OPCODE_SAMPLE_L = 0x48u;
+inline constexpr uint32_t OPCODE_DCL_RESOURCE = 0x58u;
+inline constexpr uint32_t OPCODE_DCL_GLOBAL_FLAGS = 0x6Au;
+inline constexpr uint32_t OPCODE_DCL_STREAM = 0x8Fu;
+inline constexpr uint32_t OPCODE_DCL_RESOURCE_STRUCTURED = 0xA2u;
+inline constexpr uint32_t OPCODE_DCL_GS_INSTANCE_COUNT = 0xCEu;
+inline constexpr uint32_t OPERAND_TYPE_TEMP = 0u;
+inline constexpr uint32_t OPERAND_TYPE_IMMEDIATE32 = 4u;
+inline constexpr uint32_t OPERAND_TYPE_IMMEDIATE64 = 5u;
+inline constexpr uint32_t OPERAND_TYPE_SAMPLER = 6u;
+inline constexpr uint32_t OPERAND_TYPE_RESOURCE = 7u;
+inline constexpr uint32_t INDEX_IMMEDIATE32 = 0u;
+inline constexpr uint32_t INDEX_IMMEDIATE64 = 1u;
+inline constexpr uint32_t INDEX_RELATIVE = 2u;
+inline constexpr uint32_t INDEX_IMMEDIATE32_PLUS_RELATIVE = 3u;
+inline constexpr uint32_t INDEX_IMMEDIATE64_PLUS_RELATIVE = 4u;
+inline constexpr uint32_t MAX_RELATIVE_DEPTH = 1u;
+inline constexpr size_t TOKENS_IDENTICAL = SIZE_MAX;
+
+struct Operand {
+  uint32_t token = 0u;
+  std::vector<uint32_t> extended_tokens;
+  // Immediate-operand values, or index immediates in index order (64-bit = 2 tokens).
+  std::vector<uint32_t> immediates;
+  std::vector<Operand> relative;  // relative-index operands, in index order
+
+  [[nodiscard]] uint32_t Type() const { return (token >> 12u) & 0xFFu; }
+  [[nodiscard]] uint32_t Representation(uint32_t index) const { return (token >> (22u + 3u * index)) & 7u; }
+};
+
+struct Instruction {
+  size_t token_offset = 0u;  // dword index of the opcode token in the program chunk
+  uint32_t opcode_token = 0u;
+  std::vector<uint32_t> extended_opcode_tokens;
+  std::vector<Operand> operands;
+  std::vector<uint32_t> declaration_tokens;  // declarations and customdata: tokens after the opcode token
+
+  [[nodiscard]] uint32_t Opcode() const { return opcode_token & 0x7FFu; }
+};
+
+struct Program {
+  bool valid = false;
+  uint32_t version_token = 0u;
+  std::vector<Instruction> instructions;
+  std::string error;
+};
+
+namespace internal {
+
+[[nodiscard]] inline bool ProgramChunk(const uint8_t* data, size_t size, Span* out) {
+  return ChunkData(data, size, FourCC('S', 'H', 'E', 'X'), out)
+      || ChunkData(data, size, FourCC('S', 'H', 'D', 'R'), out);
+}
+
+// Recursive: a relative index is a full operand.
+[[nodiscard]] inline bool ReadOperand(
+    const Span& program, size_t end, uint32_t depth, size_t* cursor, Operand* out, std::string* error) {
+  const auto read = [&program, end, cursor, error](uint32_t* value) {
+    if (*cursor >= end || !program.Read32(*cursor * 4u, value)) {
+      *error = "operand runs past instruction end at token " + std::to_string(*cursor);
+      return false;
+    }
+    ++*cursor;
+    return true;
+  };
+
+  if (!read(&out->token)) {
+    return false;
+  }
+  while ((out->extended_tokens.empty() ? out->token : out->extended_tokens.back()) & EXTENDED_TOKEN_BIT) {
+    uint32_t token = 0u;
+    if (!read(&token)) {
+      return false;
+    }
+    out->extended_tokens.push_back(token);
+  }
+
+  const uint32_t components = out->token & 3u;
+  if (components == 3u) {
+    *error = "N-component operand";
+    return false;
+  }
+
+  const uint32_t type = out->Type();
+  if (type == OPERAND_TYPE_IMMEDIATE32 || type == OPERAND_TYPE_IMMEDIATE64) {
+    if (((out->token >> 20u) & 3u) != 0u || components == 0u) {
+      *error = "immediate with index or no components";
+      return false;
+    }
+    const size_t count =
+        (type == OPERAND_TYPE_IMMEDIATE32 ? (components == 1u ? 1u : 4u) : (components == 1u ? 2u : 4u));
+    for (size_t i = 0u; i < count; ++i) {
+      uint32_t value = 0u;
+      if (!read(&value)) {
+        return false;
+      }
+      out->immediates.push_back(value);
+    }
+    return true;
+  }
+
+  const uint32_t dimension = (out->token >> 20u) & 3u;
+  for (uint32_t index = 0u; index < dimension; ++index) {
+    const uint32_t representation = out->Representation(index);
+    size_t immediate_count = 0u;
+    switch (representation) {
+      case INDEX_IMMEDIATE32:
+      case INDEX_IMMEDIATE32_PLUS_RELATIVE:
+        immediate_count = 1u;
+        break;
+      case INDEX_IMMEDIATE64:
+      case INDEX_IMMEDIATE64_PLUS_RELATIVE:
+        immediate_count = 2u;
+        break;
+      case INDEX_RELATIVE:
+        break;
+      default:
+        *error = "index representation " + std::to_string(representation);
+        return false;
+    }
+    for (size_t i = 0u; i < immediate_count; ++i) {
+      uint32_t value = 0u;
+      if (!read(&value)) {
+        return false;
+      }
+      out->immediates.push_back(value);
+    }
+    if (representation >= INDEX_RELATIVE) {
+      if (depth >= MAX_RELATIVE_DEPTH) {
+        *error = "relative index nesting > 1";
+        return false;
+      }
+      out->relative.emplace_back();
+      if (!ReadOperand(program, end, depth + 1u, cursor, &out->relative.back(), error)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+inline void WriteOperand(const Operand& operand, std::vector<uint32_t>* out) {
+  out->push_back(operand.token);
+  out->insert(out->end(), operand.extended_tokens.begin(), operand.extended_tokens.end());
+
+  const uint32_t type = operand.Type();
+  if (type == OPERAND_TYPE_IMMEDIATE32 || type == OPERAND_TYPE_IMMEDIATE64) {
+    out->insert(out->end(), operand.immediates.begin(), operand.immediates.end());
+    return;
+  }
+
+  size_t immediate_cursor = 0u;
+  size_t relative_cursor = 0u;
+  const uint32_t dimension = (operand.token >> 20u) & 3u;
+  for (uint32_t index = 0u; index < dimension; ++index) {
+    const uint32_t representation = operand.Representation(index);
+    switch (representation) {
+      case INDEX_IMMEDIATE32:
+      case INDEX_IMMEDIATE32_PLUS_RELATIVE:
+        out->push_back(operand.immediates[immediate_cursor++]);
+        break;
+      case INDEX_IMMEDIATE64:
+      case INDEX_IMMEDIATE64_PLUS_RELATIVE:
+        out->push_back(operand.immediates[immediate_cursor++]);
+        out->push_back(operand.immediates[immediate_cursor++]);
+        break;
+      default:
+        break;
+    }
+    if (representation >= INDEX_RELATIVE && representation <= INDEX_IMMEDIATE64_PLUS_RELATIVE) {
+      WriteOperand(operand.relative[relative_cursor++], out);
+    }
+  }
+}
+
+}  // namespace internal
+
+[[nodiscard]] inline Program Decode(const internal::Span& program) {
+  Program decoded;
+  if (program.size() % 4u != 0u || program.size() < 8u) {
+    decoded.error = "program chunk size " + std::to_string(program.size()) + " is not a token stream";
+    return decoded;
+  }
+  const size_t count = program.size() / 4u;
+  uint32_t version = 0u;
+  uint32_t length = 0u;
+  (void)program.Read32(0u, &version);
+  (void)program.Read32(4u, &length);
+  decoded.version_token = version;
+  if (length != count) {
+    decoded.error = "length token " + std::to_string(length) + " != chunk tokens " + std::to_string(count);
+    return decoded;
+  }
+
+  size_t cursor = 2u;
+  while (cursor < count) {
+    uint32_t opcode_token = 0u;
+    (void)program.Read32(cursor * 4u, &opcode_token);
+    const size_t instruction_offset = cursor;
+    const uint32_t opcode = opcode_token & 0x7FFu;
+    char opcode_text[11] = {};
+    std::snprintf(opcode_text, sizeof(opcode_text), "0x%X", opcode);
+    const std::string prefix =
+        "instruction at token " + std::to_string(instruction_offset) + " opcode " + opcode_text;
+    uint32_t instruction_length = (opcode_token >> 24u) & 0x7Fu;
+    if (opcode == kOpcodeCustomData) {
+      uint32_t custom_length = 0u;
+      if (cursor + 1u < count) {
+        (void)program.Read32((cursor + 1u) * 4u, &custom_length);
+      }
+      instruction_length = custom_length;
+    }
+    const uint32_t minimum_length = opcode == kOpcodeCustomData ? 2u : 1u;
+    if (instruction_length < minimum_length || cursor + instruction_length > count) {
+      decoded.error = prefix + " length " + std::to_string(instruction_length) + " exceeds program";
+      return decoded;
+    }
+    const size_t end = cursor + instruction_length;
+
+    decoded.instructions.emplace_back();
+    Instruction& instruction = decoded.instructions.back();
+    instruction.token_offset = instruction_offset;
+    instruction.opcode_token = opcode_token;
+    ++cursor;
+
+    const bool declaration =
+        (opcode >= OPCODE_DCL_RESOURCE && opcode <= OPCODE_DCL_GLOBAL_FLAGS)
+        || (opcode >= OPCODE_DCL_STREAM && opcode <= OPCODE_DCL_RESOURCE_STRUCTURED)
+        || opcode == OPCODE_DCL_GS_INSTANCE_COUNT || opcode == kOpcodeCustomData;
+    if (declaration) {
+      while (cursor < end) {
+        uint32_t token = 0u;
+        (void)program.Read32(cursor * 4u, &token);
+        instruction.declaration_tokens.push_back(token);
+        ++cursor;
+      }
+      continue;
+    }
+
+    while ((instruction.extended_opcode_tokens.empty() ? opcode_token : instruction.extended_opcode_tokens.back())
+           & EXTENDED_TOKEN_BIT) {
+      if (cursor >= end) {
+        decoded.error = prefix + ": extended opcode chain runs past instruction end";
+        return decoded;
+      }
+      uint32_t token = 0u;
+      (void)program.Read32(cursor * 4u, &token);
+      instruction.extended_opcode_tokens.push_back(token);
+      ++cursor;
+    }
+
+    uint32_t operand_index = 0u;
+    while (cursor < end) {
+      instruction.operands.emplace_back();
+      if (!internal::ReadOperand(program, end, 0u, &cursor, &instruction.operands.back(), &decoded.error)) {
+        decoded.error = prefix + " operand " + std::to_string(operand_index) + ": " + decoded.error;
+        return decoded;
+      }
+      ++operand_index;
+    }
+  }
+
+  decoded.valid = true;
+  return decoded;
+}
+
+[[nodiscard]] inline std::vector<uint32_t> Encode(const Program& program) {
+  std::vector<uint32_t> tokens = {program.version_token, 0u};
+  for (const Instruction& instruction : program.instructions) {
+    tokens.push_back(instruction.opcode_token);
+    tokens.insert(tokens.end(), instruction.extended_opcode_tokens.begin(), instruction.extended_opcode_tokens.end());
+    tokens.insert(tokens.end(), instruction.declaration_tokens.begin(), instruction.declaration_tokens.end());
+    for (const Operand& operand : instruction.operands) {
+      internal::WriteOperand(operand, &tokens);
+    }
+  }
+  tokens[1] = static_cast<uint32_t>(tokens.size());
+  return tokens;
+}
+
+[[nodiscard]] inline size_t FirstTokenMismatch(const internal::Span& program, const std::vector<uint32_t>& tokens) {
+  const size_t count = program.size() / 4u;
+  const size_t shared = std::min(count, tokens.size());
+  for (size_t i = 0u; i < shared; ++i) {
+    uint32_t value = 0u;
+    (void)program.Read32(i * 4u, &value);
+    if (value != tokens[i]) {
+      return i;
+    }
+  }
+  if (count != tokens.size()) {
+    return shared;
+  }
+  return TOKENS_IDENTICAL;
+}
 
 [[nodiscard]] inline bool ComputeHash(const uint8_t* data, size_t size, std::array<uint8_t, CHECKSUM_SIZE>* out) {
   if (data == nullptr || size < 32u) {
@@ -142,6 +443,20 @@ struct PatchedShader {
   if (!ComputeHash(data, size, &checksum)) {
     return {.error = "DXBC container rejected (null, size < 32, magic, or stored total size != size), size=" +
                      std::to_string(size)};
+  }
+  if (level >= PatchLevel::REHASH) {
+    internal::Span program;
+    if (!internal::ProgramChunk(data, size, &program)) {
+      return {.error = "no SHEX/SHDR chunk"};
+    }
+    const Program decoded = Decode(program);
+    if (!decoded.valid) {
+      return {.error = "decode: " + decoded.error};
+    }
+    const size_t mismatch = FirstTokenMismatch(program, Encode(decoded));
+    if (mismatch != TOKENS_IDENTICAL) {
+      return {.error = "re-encode differs at token " + std::to_string(mismatch)};
+    }
   }
   PatchedShader patched = {.valid = true, .code = std::vector<uint8_t>(data, data + size)};
   if (level >= PatchLevel::REHASH) {

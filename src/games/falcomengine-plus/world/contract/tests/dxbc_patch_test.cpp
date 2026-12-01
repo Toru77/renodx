@@ -1,4 +1,4 @@
-// A74 offline DXBC gate, M1.1: Levels None and Rehash. Fixtures are compiled from HLSL
+// A74 offline DXBC gate, M1.2: Levels None and Rehash plus token decode/re-emit identity and the t17 site census. Fixtures are compiled from HLSL
 // with D3DCompile; the real DevKit dumps in FALCOM_BYTECODE_DIR are authority.
 // Every case runs in its own child process so a crash is a reported FAIL.
 #include <windows.h>
@@ -128,6 +128,7 @@ struct DumpCase {
   uint32_t hash;
   contract::ForwardEnvVerdict expected;
   bool eligible;
+  size_t other_env_references;
 };
 
 // Deferred: 0x491E80DF (census verdict forward_env, cbv [0,2,4,6,7], no b5/b10)
@@ -135,12 +136,40 @@ struct DumpCase {
 // negative eligibility path is covered by fixture 5. Add
 // {"0x491E80DF.ps.cso", 0x491E80DFu, ForwardEnv, false} once a session tracks it.
 constexpr DumpCase kDumps[] = {
-    {"0x0FD9719F.ps.cso", 0x0FD9719Fu, contract::ForwardEnvVerdict::ForwardEnv, true},
-    {"0xECBAA364.ps.cso", 0xECBAA364u, contract::ForwardEnvVerdict::ForwardEnv, true},
-    {"0x9B6612FF.ps.cso", 0x9B6612FFu, contract::ForwardEnvVerdict::ForwardEnv, true},
-    {"0xC2468BF2.ps.cso", 0xC2468BF2u, contract::ForwardEnvVerdict::ForwardEnv, true},
-    {"0x2162672F.ps.cso", 0x2162672Fu, contract::ForwardEnvVerdict::ForwardEnv, true},
-    {"0xCA3D8596.ps.cso", 0xCA3D8596u, contract::ForwardEnvVerdict::ForwardEnv, false},
+    {"0x0FD9719F.ps.cso", 0x0FD9719Fu, contract::ForwardEnvVerdict::ForwardEnv, true, 1u},
+    {"0xECBAA364.ps.cso", 0xECBAA364u, contract::ForwardEnvVerdict::ForwardEnv, true, 1u},
+    {"0x9B6612FF.ps.cso", 0x9B6612FFu, contract::ForwardEnvVerdict::ForwardEnv, true, 1u},
+    {"0xC2468BF2.ps.cso", 0xC2468BF2u, contract::ForwardEnvVerdict::ForwardEnv, true, 1u},
+    {"0x2162672F.ps.cso", 0x2162672Fu, contract::ForwardEnvVerdict::ForwardEnv, true, 0u},
+    {"0xCA3D8596.ps.cso", 0xCA3D8596u, contract::ForwardEnvVerdict::ForwardEnv, false, 2u},
+};
+
+struct SiteExpectation {
+  uint32_t hash;
+  size_t instruction_index;
+  size_t token_offset;
+  uint32_t dst_register;
+  uint32_t dst_mask;
+  uint32_t coord_register;
+  uint32_t lod_type;
+  uint32_t lod_register;
+  uint32_t lod_component;
+};
+
+constexpr SiteExpectation kSiteExpectations[] = {
+    {0x0FD9719Fu, 308u, 2101u, 4u, 0xEu, 4u, dxbc::OPERAND_TYPE_TEMP, 3u, 2u},
+    {0xECBAA364u, 449u, 3138u, 4u, 0x7u, 4u, dxbc::OPERAND_TYPE_TEMP, 3u, 1u},
+    {0x9B6612FFu, 447u, 3124u, 4u, 0x7u, 4u, dxbc::OPERAND_TYPE_TEMP, 3u, 1u},
+    {0xC2468BF2u, 424u, 2969u, 3u, 0x7u, 3u, dxbc::OPERAND_TYPE_TEMP, 4u, 0u},
+    {0x2162672Fu, 396u, 2784u, 6u, 0x7u, 6u, dxbc::OPERAND_TYPE_IMMEDIATE32, 0u, 0u},
+    {0xCA3D8596u, 447u, 3432u, 21u, 0x7u, 22u, dxbc::OPERAND_TYPE_TEMP, 8u, 2u},
+    {0xCA3D8596u, 500u, 3828u, 21u, 0x7u, 21u, dxbc::OPERAND_TYPE_TEMP, 2u, 0u},
+    {0xCA3D8596u, 508u, 3890u, 19u, 0x7u, 19u, dxbc::OPERAND_TYPE_TEMP, 2u, 0u},
+};
+
+struct SiteCensus {
+  std::vector<const dxbc::Instruction*> sites;
+  size_t other_env_references = 0u;
 };
 
 constexpr size_t kDumpCount = std::size(kDumps);
@@ -171,6 +200,35 @@ int main(int argc, char** argv) {
     return std::string(text);
   };
 
+  const auto census = [](const dxbc::Program& program) -> SiteCensus {
+    SiteCensus result;
+    for (const dxbc::Instruction& instruction : program.instructions) {
+      bool t17_resource = false;
+      for (const dxbc::Operand& operand : instruction.operands) {
+        if (operand.Type() == dxbc::OPERAND_TYPE_RESOURCE
+            && operand.Representation(0) == dxbc::INDEX_IMMEDIATE32
+            && !operand.immediates.empty()
+            && operand.immediates[0] == contract::kForwardEnvTextureSlot) {
+          t17_resource = true;
+        }
+      }
+      if (!t17_resource) {
+        continue;
+      }
+      if (instruction.Opcode() == dxbc::OPCODE_SAMPLE_L && instruction.operands.size() == 5u) {
+        const dxbc::Operand& resource = instruction.operands[2];
+        if (resource.Type() == dxbc::OPERAND_TYPE_RESOURCE
+            && resource.Representation(0) == dxbc::INDEX_IMMEDIATE32
+            && resource.immediates[0] == contract::kForwardEnvTextureSlot) {
+          result.sites.push_back(&instruction);
+          continue;
+        }
+      }
+      ++result.other_env_references;
+    }
+    return result;
+  };
+
   if (argc == 3 && std::strcmp(argv[1], "--case") == 0) {
     const size_t index = static_cast<size_t>(std::strtoul(argv[2], nullptr, 10));
     if (index >= kCaseCount) {
@@ -184,6 +242,16 @@ int main(int argc, char** argv) {
     if (index == kSweepCase) {
       size_t files = 0u;
       size_t long_tail_files = 0u;
+      size_t decoded_files = 0u;
+      size_t identical_files = 0u;
+      size_t instructions = 0u;
+      size_t immediates = 0u;
+      size_t relative = 0u;
+      size_t ext_operand = 0u;
+      size_t ext_opcode = 0u;
+      size_t customdata = 0u;
+      size_t site_files = 0u;
+      size_t sites = 0u;
       std::error_code error;
       for (const auto& entry : std::filesystem::directory_iterator(FALCOM_BYTECODE_DIR, error)) {
         if (entry.path().extension() != ".cso") {
@@ -206,11 +274,75 @@ int main(int argc, char** argv) {
         const auto patched = dxbc::Patch(zeroed.data(), zeroed.size(), dxbc::PatchLevel::REHASH);
         CHECK(patched.valid, "%s: sweep REHASH rejected: %s", file_name.c_str(), patched.error.c_str());
         CHECK(patched.valid && patched.code == bytes, "%s: sweep REHASH not byte-identical", file_name.c_str());
+
+        dxbc::internal::Span program;
+        const bool chunk_found = dxbc::internal::ProgramChunk(bytes.data(), bytes.size(), &program);
+        CHECK(chunk_found, "%s: sweep no SHEX/SHDR chunk", file_name.c_str());
+        if (chunk_found) {
+          const dxbc::Program decoded = dxbc::Decode(program);
+          CHECK(decoded.valid, "%s: sweep Decode: %s", file_name.c_str(), decoded.error.c_str());
+          if (decoded.valid) {
+            ++decoded_files;
+            const size_t mismatch = dxbc::FirstTokenMismatch(program, dxbc::Encode(decoded));
+            CHECK(mismatch == dxbc::TOKENS_IDENTICAL, "%s: sweep re-encode differs at token %zu",
+                  file_name.c_str(), mismatch);
+            if (mismatch == dxbc::TOKENS_IDENTICAL) {
+              ++identical_files;
+            }
+            instructions += decoded.instructions.size();
+            for (const dxbc::Instruction& instruction : decoded.instructions) {
+              ext_opcode += instruction.extended_opcode_tokens.size();
+              if (instruction.Opcode() == dxbc::kOpcodeCustomData) {
+                ++customdata;
+              }
+              for (const dxbc::Operand& operand : instruction.operands) {
+                if (operand.Type() == dxbc::OPERAND_TYPE_IMMEDIATE32) {
+                  ++immediates;
+                }
+                relative += operand.relative.size();
+                ext_operand += operand.extended_tokens.size();
+              }
+            }
+            const SiteCensus env = census(decoded);
+            if (!env.sites.empty()) {
+              ++site_files;
+              sites += env.sites.size();
+              bool name_matched = false;
+              for (size_t i = 0u; i < kDumpCount; ++i) {
+                if (file_name == kDumps[i].file) {
+                  name_matched = true;
+                  size_t expected = 0u;
+                  for (const SiteExpectation& expectation : kSiteExpectations) {
+                    if (expectation.hash == kDumps[i].hash) {
+                      ++expected;
+                    }
+                  }
+                  CHECK(env.sites.size() == expected, "%s: sweep sites=%zu expected=%zu", file_name.c_str(),
+                        env.sites.size(), expected);
+                  break;
+                }
+              }
+              CHECK(name_matched, "%s: sweep site file not in kDumps", file_name.c_str());
+            }
+          }
+        }
       }
       CHECK(!error, "sweep directory_iterator: %s", error.message().c_str());
       CHECK(files >= kDumpCount, "sweep files=%zu expected >= %zu", files, kDumpCount);
       CHECK(long_tail_files >= 1u, "sweep long_tail=%zu", long_tail_files);
-      std::printf("dump folder sweep: files=%zu long_tail=%zu\n", files, long_tail_files);
+      CHECK(decoded_files == files, "sweep decoded=%zu files=%zu", decoded_files, files);
+      CHECK(identical_files == files, "sweep identical=%zu files=%zu", identical_files, files);
+      CHECK(site_files == kDumpCount, "sweep site_files=%zu expected=%zu", site_files, kDumpCount);
+      CHECK(sites == std::size(kSiteExpectations), "sweep sites=%zu expected=%zu", sites,
+            std::size(kSiteExpectations));
+      CHECK(immediates > 0u, "sweep immediates=%zu", immediates);
+      CHECK(relative > 0u, "sweep relative=%zu", relative);
+      CHECK(ext_operand > 0u, "sweep ext_operand=%zu", ext_operand);
+      CHECK(ext_opcode > 0u, "sweep ext_opcode=%zu", ext_opcode);
+      CHECK(customdata > 0u, "sweep customdata=%zu", customdata);
+      std::printf("dump folder sweep: files=%zu long_tail=%zu decoded=%zu identical=%zu instructions=%zu immediates=%zu relative=%zu ext_operand=%zu ext_opcode=%zu customdata=%zu site_files=%zu sites=%zu\n",
+                  files, long_tail_files, decoded_files, identical_files, instructions, immediates, relative,
+                  ext_operand, ext_opcode, customdata, site_files, sites);
       std::fflush(stdout);
       return failures == 0u ? 0 : 1;
     }
@@ -376,6 +508,143 @@ int main(int argc, char** argv) {
                 hex(checksum.data()).c_str(), match ? 1 : 0, none_identical ? 1 : 0, rehash_identical ? 1 : 0,
                 zeroed_hr);
     std::fflush(stdout);
+
+    dxbc::internal::Span program;
+    const bool chunk_found = dxbc::internal::ProgramChunk(code.data(), code.size(), &program);
+    CHECK(chunk_found, "%s: no SHEX/SHDR chunk", name);
+    if (chunk_found) {
+      const dxbc::Program decoded = dxbc::Decode(program);
+      CHECK(decoded.valid, "%s: Decode: %s", name, decoded.error.c_str());
+      if (decoded.valid) {
+        const size_t mismatch = dxbc::FirstTokenMismatch(program, dxbc::Encode(decoded));
+        CHECK(mismatch == dxbc::TOKENS_IDENTICAL, "%s: re-encode differs at token %zu", name, mismatch);
+
+        const SiteCensus env = census(decoded);
+        if (index < kFixtureCount) {
+          CHECK(env.sites.size() == 1u, "%s: fixture sites=%zu expected 1", name, env.sites.size());
+          CHECK(env.other_env_references == 0u, "%s: fixture other_t17=%zu expected 0", name,
+                env.other_env_references);
+        } else {
+          const DumpCase& dump = kDumps[index - kFixtureCount];
+          CHECK(env.other_env_references == dump.other_env_references, "%s: other_t17=%zu expected=%zu", name,
+                env.other_env_references, dump.other_env_references);
+          size_t k = 0u;
+          for (const SiteExpectation& expectation : kSiteExpectations) {
+            if (expectation.hash != dump.hash) {
+              continue;
+            }
+            CHECK(k < env.sites.size(), "%s: site %zu missing", name, k);
+            if (k < env.sites.size()) {
+              const dxbc::Instruction* site = env.sites[k];
+              const size_t instruction_index = static_cast<size_t>(site - decoded.instructions.data());
+              CHECK(instruction_index == expectation.instruction_index, "%s: site %zu inst=%zu expected=%zu", name, k,
+                    instruction_index, expectation.instruction_index);
+              CHECK(site->token_offset == expectation.token_offset, "%s: site %zu token=%zu expected=%zu", name, k,
+                    site->token_offset, expectation.token_offset);
+              const dxbc::Operand& dst = site->operands[0];
+              CHECK(dst.Type() == dxbc::OPERAND_TYPE_TEMP && ((dst.token >> 2u) & 3u) == 0u
+                        && !dst.immediates.empty() && dst.immediates[0] == expectation.dst_register
+                        && ((dst.token >> 4u) & 0xFu) == expectation.dst_mask,
+                    "%s: site %zu dst failed", name, k);
+              const dxbc::Operand& coord = site->operands[1];
+              CHECK(coord.Type() == dxbc::OPERAND_TYPE_TEMP && !coord.immediates.empty()
+                        && coord.immediates[0] == expectation.coord_register,
+                    "%s: site %zu coord failed", name, k);
+              const dxbc::Operand& lod = site->operands[4];
+              if (expectation.lod_type == dxbc::OPERAND_TYPE_TEMP) {
+                CHECK(lod.Type() == dxbc::OPERAND_TYPE_TEMP && ((lod.token >> 2u) & 3u) == 2u
+                          && !lod.immediates.empty() && lod.immediates[0] == expectation.lod_register
+                          && ((lod.token >> 4u) & 3u) == expectation.lod_component,
+                      "%s: site %zu lod failed", name, k);
+              } else {
+                CHECK(lod.Type() == expectation.lod_type && lod.immediates.size() == 1u
+                          && lod.immediates[0] == 0u,
+                      "%s: site %zu lod failed", name, k);
+              }
+              ++k;
+            }
+          }
+          CHECK(env.sites.size() == k, "%s: sites=%zu expected=%zu", name, env.sites.size(), k);
+        }
+
+        std::printf("%s: decode instructions=%zu identical=%d sites=%zu other_t17=%zu\n", name,
+                    decoded.instructions.size(), mismatch == dxbc::TOKENS_IDENTICAL ? 1 : 0, env.sites.size(),
+                    env.other_env_references);
+        for (const dxbc::Instruction* site : env.sites) {
+          const dxbc::Operand& sampler = site->operands[3];
+          CHECK(sampler.Type() == dxbc::OPERAND_TYPE_SAMPLER
+                    && sampler.Representation(0) == dxbc::INDEX_IMMEDIATE32
+                    && !sampler.immediates.empty()
+                    && sampler.immediates[0] == contract::kForwardEnvSamplerSlot,
+                "%s: site sampler s%u", name, contract::kForwardEnvSamplerSlot);
+          const dxbc::Operand& dst = site->operands[0];
+          const dxbc::Operand& lod = site->operands[4];
+          char lod_text[32] = {};
+          if (lod.Type() == dxbc::OPERAND_TYPE_TEMP) {
+            constexpr char kComponents[] = "xyzw";
+            std::snprintf(lod_text, sizeof(lod_text), "r%u.%c", lod.immediates[0],
+                          kComponents[(lod.token >> 4u) & 3u]);
+          } else {
+            std::snprintf(lod_text, sizeof(lod_text), "l(0x%08X)", lod.immediates[0]);
+          }
+          std::printf("%s: site inst=%zu token=%zu dst=r%u mask=0x%X coord=r%u lod=%s\n", name,
+                      static_cast<size_t>(site - decoded.instructions.data()), site->token_offset,
+                      dst.immediates[0], (dst.token >> 4u) & 0xFu, site->operands[1].immediates[0], lod_text);
+        }
+        std::fflush(stdout);
+
+        if (index == kTailDumpCase) {
+          CHECK(std::memcmp(code.data() + 7092u, "SHEX", 4u) == 0, "%s: no SHEX header at byte 7092", name);
+
+          std::vector<uint8_t> length_mutated = code;
+          uint32_t length_token = 0u;
+          std::memcpy(&length_token, length_mutated.data() + 7100u + 4u, 4u);
+          ++length_token;
+          std::memcpy(length_mutated.data() + 7100u + 4u, &length_token, 4u);
+          dxbc::internal::Span length_program;
+          (void)dxbc::internal::ProgramChunk(length_mutated.data(), length_mutated.size(), &length_program);
+          const dxbc::Program length_decoded = dxbc::Decode(length_program);
+          CHECK(!length_decoded.valid && !length_decoded.error.empty(), "%s: length mutation accepted: %s", name,
+                length_decoded.error.c_str());
+
+          std::string truncated_error;
+          std::string representation_error;
+          if (!env.sites.empty()) {
+            std::vector<uint8_t> truncated = code;
+            uint32_t opcode_token = 0u;
+            const size_t site_byte = 7100u + 4u * env.sites[0]->token_offset;
+            std::memcpy(&opcode_token, truncated.data() + site_byte, 4u);
+            opcode_token -= 1u << 24u;
+            std::memcpy(truncated.data() + site_byte, &opcode_token, 4u);
+            dxbc::internal::Span truncated_program;
+            (void)dxbc::internal::ProgramChunk(truncated.data(), truncated.size(), &truncated_program);
+            const dxbc::Program truncated_decoded = dxbc::Decode(truncated_program);
+            truncated_error = truncated_decoded.error;
+            CHECK(!truncated_decoded.valid && !truncated_decoded.error.empty(),
+                  "%s: truncated mutation accepted: %s", name, truncated_error.c_str());
+            CHECK(!dxbc::Patch(truncated.data(), truncated.size(), dxbc::PatchLevel::REHASH).valid,
+                  "%s: truncated REHASH accepted", name);
+
+            std::vector<uint8_t> representation = code;
+            const size_t operand_token =
+                env.sites[0]->token_offset + 1u + env.sites[0]->extended_opcode_tokens.size();
+            uint32_t dst_token = 0u;
+            std::memcpy(&dst_token, representation.data() + 7100u + 4u * operand_token, 4u);
+            dst_token = (dst_token & ~(7u << 22u)) | (5u << 22u);
+            std::memcpy(representation.data() + 7100u + 4u * operand_token, &dst_token, 4u);
+            dxbc::internal::Span representation_program;
+            (void)dxbc::internal::ProgramChunk(representation.data(), representation.size(), &representation_program);
+            const dxbc::Program representation_decoded = dxbc::Decode(representation_program);
+            representation_error = representation_decoded.error;
+            CHECK(!representation_decoded.valid && !representation_decoded.error.empty(),
+                  "%s: representation mutation accepted: %s", name, representation_error.c_str());
+          }
+          std::printf("%s: decode_hardening length=[%s] truncated=[%s] representation=[%s]\n", name,
+                      length_decoded.error.c_str(), truncated_error.c_str(), representation_error.c_str());
+          std::fflush(stdout);
+        }
+      }
+    }
     return failures == 0u ? 0 : 1;
 #undef CHECK
   }
@@ -412,6 +681,6 @@ int main(int argc, char** argv) {
     }
     std::fflush(stdout);
   }
-  std::printf("A74 M1.1 Level Rehash: %zu failure(s), %zu case(s)\n", failures, kCaseCount);
+  std::printf("A74 M1.2 Decode identity: %zu failure(s), %zu case(s)\n", failures, kCaseCount);
   return failures == 0u ? 0 : 1;
 }
