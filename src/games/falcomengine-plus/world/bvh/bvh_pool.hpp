@@ -9056,6 +9056,7 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
         << "\", \"metalness_offset\": " << info.metalness_offset
         << ", \"roughness_offset\": " << info.roughness_offset
         << ", \"fresnel0_offset\": " << info.fresnel0_offset
+        << ", \"gbuffer_flag\": " << info.gbuffer_flag
         << ", \"srv_slots\": [";
     for (size_t slot = 0u; slot < info.srv_slots.size(); ++slot) {
       out << (slot == 0u ? "" : ",") << info.srv_slots[slot];

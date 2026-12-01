@@ -152,6 +152,7 @@ struct DumpCase {
   uint32_t hash;
   contract::ForwardEnvVerdict expected;
   bool eligible;
+  int32_t gbuffer_flag;
   size_t other_env_references;
 };
 
@@ -160,12 +161,13 @@ struct DumpCase {
 // negative eligibility path is covered by fixture 5. Add
 // {"0x491E80DF.ps.cso", 0x491E80DFu, ForwardEnv, false} once a session tracks it.
 constexpr DumpCase kDumps[] = {
-    {"0x0FD9719F.ps.cso", 0x0FD9719Fu, contract::ForwardEnvVerdict::ForwardEnv, true, 1u},
-    {"0xECBAA364.ps.cso", 0xECBAA364u, contract::ForwardEnvVerdict::ForwardEnv, true, 1u},
-    {"0x9B6612FF.ps.cso", 0x9B6612FFu, contract::ForwardEnvVerdict::ForwardEnv, true, 1u},
-    {"0xC2468BF2.ps.cso", 0xC2468BF2u, contract::ForwardEnvVerdict::ForwardEnv, true, 1u},
-    {"0x2162672F.ps.cso", 0x2162672Fu, contract::ForwardEnvVerdict::ForwardEnv, true, 0u},
-    {"0xCA3D8596.ps.cso", 0xCA3D8596u, contract::ForwardEnvVerdict::ForwardEnv, false, 2u},
+    {"0x0FD9719F.ps.cso", 0x0FD9719Fu, contract::ForwardEnvVerdict::ForwardEnv, true, 64, 1u},
+    {"0xECBAA364.ps.cso", 0xECBAA364u, contract::ForwardEnvVerdict::ForwardEnv, true, 1, 1u},
+    {"0x9B6612FF.ps.cso", 0x9B6612FFu, contract::ForwardEnvVerdict::ForwardEnv, true, 1, 1u},
+    {"0xC2468BF2.ps.cso", 0xC2468BF2u, contract::ForwardEnvVerdict::ForwardEnv, true, 1, 1u},
+    {"0x2162672F.ps.cso", 0x2162672Fu, contract::ForwardEnvVerdict::ForwardEnv, true, 1, 0u},
+    {"0xCA3D8596.ps.cso", 0xCA3D8596u, contract::ForwardEnvVerdict::ForwardEnv, false, -1, 2u},
+    {"0xE85C5065.ps.cso", 0xE85C5065u, contract::ForwardEnvVerdict::ForwardEnv, true, 1, 0u},
 };
 
 struct SiteExpectation {
@@ -189,6 +191,7 @@ constexpr SiteExpectation kSiteExpectations[] = {
     {0xCA3D8596u, 447u, 3432u, 21u, 0x7u, 22u, dxbc::OPERAND_TYPE_TEMP, 8u, 2u},
     {0xCA3D8596u, 500u, 3828u, 21u, 0x7u, 21u, dxbc::OPERAND_TYPE_TEMP, 2u, 0u},
     {0xCA3D8596u, 508u, 3890u, 19u, 0x7u, 19u, dxbc::OPERAND_TYPE_TEMP, 2u, 0u},
+    {0xE85C5065u, 221u, 1551u, 5u, 0x7u, 5u, dxbc::OPERAND_TYPE_IMMEDIATE32, 0u, 0u},
 };
 
 struct SiteCensus {
@@ -762,7 +765,13 @@ int main(int argc, char** argv) {
           const DumpCase& dump = kDumps[index - kFixtureCount];
           CHECK(env.other_env_references == dump.other_env_references, "%s: other_t17=%zu expected=%zu", name,
                 env.other_env_references, dump.other_env_references);
-          CHECK(contract::IsForwardEnvPatchAllowlisted(dump.hash) == dump.eligible, "%s: allowlist %d, eligible %d", name, contract::IsForwardEnvPatchAllowlisted(dump.hash), dump.eligible);
+          contract::ForwardEnvInfo info = classification;
+          info.gbuffer_flag = dxbc::GBufferFlagLiteral(code.data(), code.size());
+          CHECK(info.gbuffer_flag == dump.gbuffer_flag, "%s: gbuffer_flag=%d expected=%d", name,
+                info.gbuffer_flag, dump.gbuffer_flag);
+          const char* const ineligibility = contract::ForwardEnvIneligibility(info);
+          CHECK((ineligibility == nullptr) == dump.eligible, "%s: ineligible=%s eligible=%d", name,
+                (ineligibility != nullptr ? ineligibility : "none"), dump.eligible);
           size_t k = 0u;
           for (const SiteExpectation& expectation : kSiteExpectations) {
             if (expectation.hash != dump.hash) {
@@ -1487,6 +1496,12 @@ int main(int argc, char** argv) {
                     dxbc::FirstTokenMismatch(export_program, dxbc::Encode(exported_decoded));
                 CHECK(export_mismatch == dxbc::TOKENS_IDENTICAL, "%s: FRR_EXPORT re-encode differs at token %zu",
                       name, export_mismatch);
+                // A74 F1: the patch never writes o1, so the G-buffer flag literal survives every eligible dump.
+                if (index >= kFixtureCount && kDumps[index - kFixtureCount].eligible) {
+                  CHECK(dxbc::GBufferFlagLiteral(exported.code.data(), exported.code.size())
+                            == kDumps[index - kFixtureCount].gbuffer_flag,
+                        "%s: FRR_EXPORT changed the G-buffer flag literal", name);
+                }
                 CHECK(exported_decoded.instructions.size()
                           == decoded.instructions.size() + (declares_temps ? 3u : 4u) + 17u * expected_sites,
                       "%s: FRR_EXPORT instructions=%zu expected=%zu", name, exported_decoded.instructions.size(),

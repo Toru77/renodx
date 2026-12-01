@@ -44,7 +44,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <iterator>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -76,9 +75,12 @@ inline constexpr uint32_t kForwardEnvSamplerSlot = 14u;       // forward reflect
 inline constexpr uint32_t kForwardEnvFrrSlot = 49u;           // A74 M1: Texture2D FRR (forward reflection result, RGBA16F, a = valid) read by patched t17 shaders
 inline constexpr uint32_t kForwardEnvDepthSlot = 50u;  // A74 M2: Texture2D<uint> export of the drawing class (depth24 << 8 | lod8) matched by patched t17 shaders
 inline constexpr uint32_t kForwardEnvLodSlot = 7u;     // A74 M2: RWTexture2D<uint> u7, atomic_umax LOD export of patched t17 shaders
-// A74 M1.6: forward-env shaders whose ALL_SITES patch is proven bit-identical on WARP by falcom-dxbc-patch-test
-// (real DevKit dumps). Owner-directed safety gate until the in-game A/B (M1.7, after M4).
-inline constexpr uint32_t kForwardEnvPatchAllowlist[] = {0x0FD9719Fu, 0xECBAA364u, 0x9B6612FFu, 0xC2468BF2u, 0x2162672Fu};
+// G-buffer flag word (MRT0 .w = o1.w) bits the forward paths consume: glass takes the traced reflection, characters the
+// forward replay. A74 F1: a shader is structurally eligible only when its literal flag carries one of them.
+inline constexpr uint32_t kForwardEnvCharacterFlag = 1u;
+inline constexpr uint32_t kForwardEnvGlassFlag = 64u;
+// The replay captures t0..t31; must equal rt12::kRt12ForwardSrvSlots (static_assert in pt_forward.hpp).
+inline constexpr uint32_t kForwardEnvMaxSrvSlot = 32u;
 inline constexpr uint32_t kForwardEnvMaterialSlot = 5u;       // cb_local (b5) material offsets
 inline constexpr std::string_view kForwardEnvTextureName = "texEnvMap_g";
 inline constexpr std::string_view kForwardEnvSamplerName = "SmplCube_s";
@@ -362,11 +364,6 @@ inline const char* ForwardEnvVerdictName(ForwardEnvVerdict verdict) {
   }
 }
 
-inline bool IsForwardEnvPatchAllowlisted(uint32_t hash) {
-  return std::find(std::begin(kForwardEnvPatchAllowlist), std::end(kForwardEnvPatchAllowlist), hash)
-         != std::end(kForwardEnvPatchAllowlist);
-}
-
 struct ForwardEnvInfo {
   uint32_t hash = 0u;
   uint8_t major = 0u;
@@ -376,6 +373,8 @@ struct ForwardEnvInfo {
   int16_t roughness_offset = -1;
   int16_t fresnel0_offset = -1;
   bool material = false;  // binds cb_local (b5) and cb_tex_swizzle (b10); fullscreen lighting false positives do not
+  // A74 F1: MRT0 .w literal when the only o1.w writer is mov from an immediate; -1 when computed (GBufferFlagLiteral).
+  int32_t gbuffer_flag = -1;
   std::string patch;      // A74 M1.6, set by SnapshotForwardEnv: "patched sites=N", "refused: ...", or "vanilla: ..."
   std::vector<uint32_t> srv_slots;
   std::vector<uint32_t> cbv_slots;
@@ -440,6 +439,20 @@ inline ForwardEnvInfo ClassifyForwardEnv(const dxbc::Reflection& reflection) {
     }
   }
   return info;
+}
+
+// A74 F1: structural patch eligibility (bytecode facts only; the patcher's own refusals come after this).
+// Returns nullptr when eligible, else the census status suffix.
+inline const char* ForwardEnvIneligibility(const ForwardEnvInfo& info) {
+  if (info.verdict != ForwardEnvVerdict::ForwardEnv) return "not_forward_env";
+  if (!info.material) return "no_material_cb";
+  if (info.gbuffer_flag < 0) return "gbuffer_flag_dynamic";
+  if ((static_cast<uint32_t>(info.gbuffer_flag) & (kForwardEnvCharacterFlag | kForwardEnvGlassFlag))
+      == 0u) {
+    return "no_consumer";
+  }
+  if (!info.srv_slots.empty() && info.srv_slots.back() >= kForwardEnvMaxSrvSlot) return "srv_slot_beyond_capture";
+  return nullptr;
 }
 
 inline PsClass ClassifyPixelShader(const dxbc::Reflection& reflection) {

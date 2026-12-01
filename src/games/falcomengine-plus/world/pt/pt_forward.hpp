@@ -8,11 +8,12 @@
 #include "../contract/shader_registry.hpp"
 #include "../../../../utils/command_action.hpp"
 
-// A74 forward reflections: export, glass binding (M2.3), character export (M3.1) and capture/replay (M4) of allowlisted
-// forward-env draws.
+// A74 forward reflections: export, glass binding (M2.3), character export (M3.1) and capture/replay (M4) of structurally
+// eligible forward-env draws.
 namespace falcom_world::rt12 {
 // A74 M4.1: the capture writes the per-slot arrays through the ComPtr storage, so a ComPtr must be exactly a pointer.
 static_assert(sizeof(Microsoft::WRL::ComPtr<ID3D11Buffer>) == sizeof(ID3D11Buffer*));
+static_assert(contract::kForwardEnvMaxSrvSlot == kRt12ForwardSrvSlots);
 struct ForwardEnvDrawCallback {
   template <typename Arguments>
   renodx::utils::command_action::CallbackResult<renodx::utils::command_action::CommandContext<Arguments>>
@@ -27,10 +28,21 @@ struct ForwardEnvDrawCallback {
     if (!r.created) return {};
 
     bool patched = false;
+    int32_t gbuffer_flag = -1;
     {
+      // A74 F1: role dispatch is structural. The bound pipeline's own traits say it samples t17; its census row carries
+      // the G-buffer flag literal that says which consumer exists.
+      auto* const shader_state = renodx::utils::shader::GetCurrentState(context.cmd_list);
+      if (shader_state == nullptr) return {};
+      const contract::ShaderTraits traits =
+          contract::LookupPixelTraits(shader_state->stage_states[renodx::utils::shader::PIXEL_INDEX].pipeline.handle);
+      if ((traits.flags & contract::kTraitForwardEnv) == 0u) return {};
       auto& registry = contract::Registry();
       std::shared_lock lock(registry.mutex);
-      if (const auto status = registry.forward_env_patch.find(context.matched_shader_hash);
+      const auto row = registry.forward_env.find(traits.hash);
+      if (row == registry.forward_env.end()) return {};
+      gbuffer_flag = row->second.gbuffer_flag;
+      if (const auto status = registry.forward_env_patch.find(traits.hash);
           status != registry.forward_env_patch.end()) {
         patched = std::string_view(status->second).starts_with("patched");
       }
@@ -47,6 +59,11 @@ struct ForwardEnvDrawCallback {
     }
     // A74 M2.3: a null blend state is opaque. Glass is the blended draws; opaque exports serve the character replay (M3.1).
     const bool blended = blend && blend_desc.RenderTarget[0].BlendEnable;
+    // A74 F1: the flag literal decides the role. Anything else has no consumer and stays vanilla: no export, no bind.
+    const uint32_t flag = static_cast<uint32_t>(gbuffer_flag);
+    if ((blended ? (flag & contract::kForwardEnvGlassFlag) == 0u : (flag & contract::kForwardEnvCharacterFlag) == 0u)) {
+      return {};
+    }
     if (blended && !pt::PtForwardGlassOn()) return {};
     if (!blended && !pt::PtForwardCharactersOn()) return {};
 

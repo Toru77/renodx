@@ -8,9 +8,9 @@
 // shader_contract.hpp and remembered by pipeline handle. Draw-time lookups
 // use the pipeline handles RenoDX's shader state already tracks, so no hash
 // list is consulted and unknown shaders are classified on sight.
-// A74 M1.6: with Forward Reflections and PT Reflections on, OnCreatePipelineForwardEnvPatch replaces allowlisted
-// forward-env pixel shaders with their dxbc::Patch ALL_SITES bytecode; init_pipeline maps the patched CRC32 back
-// to the original hash, so every registry key stays the original.
+// A74 M1.6: with Forward Reflections and PT Reflections on, OnCreatePipelineForwardEnvPatch replaces structurally
+// eligible (ForwardEnvIneligibility) forward-env pixel shaders with their dxbc::Patch FRR_EXPORT bytecode; init_pipeline
+// maps the patched CRC32 back to the original hash, so every registry key stays the original.
 
 #include <algorithm>
 #include <array>
@@ -55,6 +55,8 @@ struct ShaderTraits {
   int16_t alpha_offset = -1;      // threshold variable offset, -1 when not found (dumps)
   int16_t planar_offset = -1;     // kTraitPlanarAlbedo: byte offset of planarMap0Density_g in b5
   int16_t diffuse_color_offset = -1;  // byte offset of the used diffuseMapColor0_g tint in b5, -1 when absent
+  // vertex: one past the highest declared SRV slot (texture/tbuffer/structured/byteaddress), 255 cap; A74 F2 capture
+  uint8_t srv_end = 0u;
 };
 
 // Bytecode and output signature of a deforming vertex shader
@@ -133,6 +135,16 @@ inline void OnInitPipelineClassify(
       const VsView view = ClassifyVertexView(reflection);
       if (view == VsView::Camera) traits.flags |= kTraitCameraView;
       if (view == VsView::Light) traits.flags |= kTraitLightView;
+      uint32_t srv_end = 0u;
+      for (const dxbc::ResourceBinding& resource : reflection.resources) {
+        const bool buffer_or_texture = resource.type == dxbc::kInputTBuffer
+                                       || resource.type == dxbc::kInputTexture
+                                       || resource.type == dxbc::kInputStructured
+                                       || resource.type == dxbc::kInputByteAddress;
+        if (!buffer_or_texture) continue;
+        srv_end = std::max(srv_end, resource.bind_point + std::max(resource.bind_count, 1u));
+      }
+      traits.srv_end = static_cast<uint8_t>(std::min(srv_end, 255u));
       if (traits.cls == static_cast<uint8_t>(VsClass::Rigid) && view == VsView::Camera && reflection.has_sqrt
           && reflection.HasInput("TEXCOORD", 0u)) {
         traits.flags |= kTraitWorldScaleUv;
@@ -168,6 +180,8 @@ inline void OnInitPipelineClassify(
     if (!vertex) {
       forward_env = ClassifyForwardEnv(reflection);
       forward_env.hash = traits.hash;
+      // The patch never writes o1, so the literal is the same before and after patching.
+      forward_env.gbuffer_flag = dxbc::GBufferFlagLiteral(static_cast<const uint8_t*>(desc->code), desc->code_size);
       if (forward_env.verdict == ForwardEnvVerdict::ForwardEnv) traits.flags |= kTraitForwardEnv;
     }
     if (!vertex && traits.cls == static_cast<uint8_t>(PsClass::AlphaTested)) {
@@ -261,32 +275,59 @@ inline bool OnCreatePipelineForwardEnvPatch(
     if (desc->code == nullptr || desc->code_size == 0u) continue;
     const auto* bytes = static_cast<const uint8_t*>(desc->code);
     const uint32_t hash = renodx::utils::hash::ComputeCRC32(bytes, desc->code_size);
-    if (!IsForwardEnvPatchAllowlisted(hash)) continue;
 
     auto& registry = Registry();
-    std::unique_lock lock(registry.mutex);
-    auto patched = registry.forward_env_patched.find(hash);
-    if (patched == registry.forward_env_patched.end()) {
-      if (registry.forward_env_patch.contains(hash)) continue;  // refused at an earlier creation
-      const dxbc::Reflection reflection = dxbc::Parse(bytes, desc->code_size);
-      const ForwardEnvInfo info = ClassifyForwardEnv(reflection);
-      if (info.verdict != ForwardEnvVerdict::ForwardEnv || !info.material) {
-        registry.forward_env_patch.insert_or_assign(hash, "refused: not a forward-env material shader (b5/b10)");
-        continue;
-      }
-      dxbc::PatchedShader result = dxbc::Patch(bytes, desc->code_size, dxbc::PatchLevel::FRR_EXPORT);
-      if (!result.valid) {
-        registry.forward_env_patch.insert_or_assign(hash, "refused: " + result.error);
-        continue;
-      }
-      registry.forward_env_original.insert_or_assign(
-          renodx::utils::hash::ComputeCRC32(result.code.data(), result.code.size()), hash);
-      registry.forward_env_patch.insert_or_assign(hash, "patched sites=" + std::to_string(result.sites));
-      patched = registry.forward_env_patched.emplace(hash, std::move(result.code)).first;
+    bool need_patch = false;
+    {
+      std::shared_lock lock(registry.mutex);
+      const bool patched = registry.forward_env_patched.contains(hash);
+      if (!patched && registry.forward_env_patch.contains(hash)) continue;  // refused at an earlier creation
+      need_patch = !patched;
     }
-    desc->code = patched->second.data();
-    desc->code_size = patched->second.size();
-    modified = true;
+
+    std::string status;
+    dxbc::PatchedShader result;
+    if (need_patch) {
+      const dxbc::Reflection reflection = dxbc::Parse(bytes, desc->code_size);
+      ForwardEnvInfo info = ClassifyForwardEnv(reflection);
+      if (info.verdict == ForwardEnvVerdict::ForwardEnv) {
+        info.gbuffer_flag = dxbc::GBufferFlagLiteral(bytes, desc->code_size);
+        const char* const reason = ForwardEnvIneligibility(info);
+        if (reason != nullptr) {
+          status = "vanilla: " + std::string(reason);
+        } else {
+          result = dxbc::Patch(bytes, desc->code_size, dxbc::PatchLevel::FRR_EXPORT);
+          if (!result.valid) {
+            status = "refused: " + result.error;
+          } else if (result.sites == 0u) {
+            status = "vanilla: no_sites";
+          } else {
+            status = "patched sites=" + std::to_string(result.sites) + " flag=" + std::to_string(info.gbuffer_flag);
+          }
+        }
+      } else {
+        // Non-t17 shaders never grow the census or the status map.
+        continue;
+      }
+    }
+
+    // Parse, classify and patch ran outside the lock (graphics-free); only the registry maps are touched here.
+    {
+      std::unique_lock lock(registry.mutex);
+      if (need_patch) {
+        registry.forward_env_patch.try_emplace(hash, std::move(status));
+        if (result.valid) {
+          registry.forward_env_original.try_emplace(
+              renodx::utils::hash::ComputeCRC32(result.code.data(), result.code.size()), hash);
+          registry.forward_env_patched.try_emplace(hash, std::move(result.code));
+        }
+      }
+      const auto patched = registry.forward_env_patched.find(hash);
+      if (patched == registry.forward_env_patched.end()) continue;
+      desc->code = patched->second.data();
+      desc->code_size = patched->second.size();
+      modified = true;
+    }
   }
   return modified;
 }
@@ -408,8 +449,6 @@ inline std::vector<ForwardEnvInfo> SnapshotForwardEnv() {
       row.patch = status->second;
     } else if (!info.material) {
       row.patch = "vanilla: no_material_cb";
-    } else if (!IsForwardEnvPatchAllowlisted(hash)) {
-      row.patch = "vanilla: not_allowlisted";
     } else {
       row.patch = "vanilla: toggle_off_at_creation";
     }

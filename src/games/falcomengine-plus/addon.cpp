@@ -17253,12 +17253,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     // A74 M1.6: utils::pipeline only accepts callbacks once mods::shader::Use has attached it.
     if (falcom_world::g_state.supported && (falcom_world::HookOffMask() & 128u) == 0u) {
       renodx::utils::pipeline::RegisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
-      for (const uint32_t hash : falcom_world::contract::kForwardEnvPatchAllowlist) {
-        renodx::utils::command_action::RegisterCallback(
-            falcom_world::rt12::ForwardEnvDrawCallback{},
-            {.shader_hash = hash,
-             .command_types = renodx::utils::command_action::COMMAND_TYPE_DRAW | renodx::utils::command_action::COMMAND_TYPE_DRAW_INDEXED});
-      }
+      renodx::utils::command_action::RegisterCallback(
+          falcom_world::rt12::ForwardEnvDrawCallback{},
+          {.shader_hash = 0u,
+           .command_types = renodx::utils::command_action::COMMAND_TYPE_DRAW | renodx::utils::command_action::COMMAND_TYPE_DRAW_INDEXED});
     }
   }
   return TRUE;

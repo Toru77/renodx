@@ -74,6 +74,8 @@ inline constexpr size_t TOKENS_IDENTICAL = SIZE_MAX;
 inline constexpr uint32_t OPCODE_RESINFO = 0x3Du;
 inline constexpr uint32_t OPCODE_DCL_INPUT_PS_SIV = 0x64u;
 inline constexpr uint32_t OPERAND_TYPE_INPUT = 1u;
+inline constexpr uint32_t OPERAND_TYPE_OUTPUT = 2u;
+inline constexpr uint32_t OPCODE_MOV = 0x36u;
 inline constexpr uint32_t OPCODE_DCL_UAV_TYPED = 0x9Cu;
 inline constexpr uint32_t OPCODE_DCL_UAV_RAW = 0x9Du;
 inline constexpr uint32_t OPCODE_DCL_UAV_STRUCTURED = 0x9Eu;
@@ -836,6 +838,41 @@ struct PatchedShader {
   }
   std::memcpy(patched.code.data() + CHECKSUM_OFFSET, checksum.data(), CHECKSUM_SIZE);
   return patched;
+}
+
+// A74 F1: the G-buffer flag word (MRT0 .w = o1.w) when exactly one instruction writes o1.w and it is mov from a
+// 32-bit immediate; -1 otherwise (no SHEX, decode failure, several writers, or a computed value).
+[[nodiscard]] inline int32_t GBufferFlagLiteral(const uint8_t* data, size_t size) {
+  internal::Span program;
+  if (!internal::ProgramChunk(data, size, &program)) return -1;
+  const Program decoded = Decode(program);
+  if (!decoded.valid) return -1;
+  const Instruction* writer = nullptr;
+  size_t writers = 0u;
+  for (const Instruction& instruction : decoded.instructions) {
+    if (instruction.declaration || instruction.operands.empty()) continue;
+    const Operand& destination = instruction.operands[0];
+    if (destination.Type() != OPERAND_TYPE_OUTPUT || destination.immediates.empty()
+        || destination.immediates[0] != 1u || ((destination.token >> 2u) & 3u) != 0u
+        || ((destination.token >> 4u) & 8u) == 0u) {
+      continue;
+    }
+    ++writers;
+    writer = &instruction;
+  }
+  if (writers != 1u || writer->Opcode() != OPCODE_MOV || writer->operands.size() < 2u) return -1;
+  const Operand& source = writer->operands[1];
+  if (source.Type() != OPERAND_TYPE_IMMEDIATE32) return -1;
+  uint32_t value = 0u;
+  if (source.immediates.size() == 1u) {
+    value = source.immediates[0];
+  } else if (source.immediates.size() == 4u) {
+    value = source.immediates[3];  // the replicated .w lane of a vector immediate
+  } else {
+    return -1;
+  }
+  if (value > 0xFFFFu) return -1;
+  return static_cast<int32_t>(value);
 }
 
 }  // namespace falcom_world::dxbc
