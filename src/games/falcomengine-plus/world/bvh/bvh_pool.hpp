@@ -9052,7 +9052,7 @@ inline void DumpWorldPool(bool hide_camera_hidden = true) {
     if (i != 0u) out << ",";
     out << "\n    {\"hash\": \"" << PoolHashText(info.hash) << "\", \"program\": \"" << program
         << "\", \"trait_verdict\": \"" << contract::ForwardEnvVerdictName(info.verdict)
-        << "\", \"anchor_line_form\": \"" << PoolJsonEscape(std::string(contract::ForwardEnvAnchorLine(info.hash)))
+        << "\", \"patch\": \"" << PoolJsonEscape(info.patch)
         << "\", \"metalness_offset\": " << info.metalness_offset
         << ", \"roughness_offset\": " << info.roughness_offset
         << ", \"fresnel0_offset\": " << info.fresnel0_offset

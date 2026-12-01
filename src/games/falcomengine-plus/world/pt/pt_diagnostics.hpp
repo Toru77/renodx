@@ -198,7 +198,7 @@ inline std::string SerializePtReport() {
       << "; multi-layer materials " << multilayer_materials << "\n";
   const auto forward_env = contract::SnapshotForwardEnv();
   out << "forward env: shaders " << forward_env.size() << "; hashes";
-  for (const auto& info : forward_env) out << " " << renodx::utils::log::AsHex(info.hash);
+  for (const auto& info : forward_env) { out << " " << renodx::utils::log::AsHex(info.hash) << " [" << info.patch << "]"; }
   out << "\n";
   {
     // A55 M1: bindless albedo mirrors. A55 M3: the default albedo source; the legacy atlas is retired while they are used.

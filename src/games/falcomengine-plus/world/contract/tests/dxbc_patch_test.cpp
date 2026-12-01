@@ -493,10 +493,7 @@ int main(int argc, char** argv) {
           contract::ForwardEnvVerdictName(classification.verdict),
           contract::ForwardEnvVerdictName(expected));
 
-    const bool eligible =
-        classification.verdict == contract::ForwardEnvVerdict::ForwardEnv &&
-        reflection.FindResource(D3D_SIT_CBUFFER, contract::kForwardEnvMaterialSlot) != nullptr &&
-        reflection.FindResource(D3D_SIT_CBUFFER, contract::kAlphaSwizzleSlot) != nullptr;
+    const bool eligible = classification.verdict == contract::ForwardEnvVerdict::ForwardEnv && classification.material;
     CHECK(eligible == expected_eligible, "%s: eligible %d, expected %d", name, eligible,
           expected_eligible);
 
@@ -616,6 +613,7 @@ int main(int argc, char** argv) {
           const DumpCase& dump = kDumps[index - kFixtureCount];
           CHECK(env.other_env_references == dump.other_env_references, "%s: other_t17=%zu expected=%zu", name,
                 env.other_env_references, dump.other_env_references);
+          CHECK(contract::IsForwardEnvPatchAllowlisted(dump.hash) == dump.eligible, "%s: allowlist %d, eligible %d", name, contract::IsForwardEnvPatchAllowlisted(dump.hash), dump.eligible);
           size_t k = 0u;
           for (const SiteExpectation& expectation : kSiteExpectations) {
             if (expectation.hash != dump.hash) {

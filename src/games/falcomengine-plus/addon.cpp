@@ -17241,10 +17241,15 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   }
   if (fdw_reason == DLL_PROCESS_DETACH) {
     renodx::utils::pipeline::UnregisterOnInitCallback(OnInitPipelineCapture);
+    renodx::utils::pipeline::UnregisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
   }
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
   if (fdw_reason == DLL_PROCESS_ATTACH) {
     renodx::utils::pipeline::RegisterOnInitCallback(OnInitPipelineCapture);
+    // A74 M1.6: utils::pipeline only accepts callbacks once mods::shader::Use has attached it.
+    if (falcom_world::g_state.supported && (falcom_world::HookOffMask() & 128u) == 0u) {
+      renodx::utils::pipeline::RegisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
+    }
   }
   return TRUE;
 }

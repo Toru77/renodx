@@ -44,6 +44,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -72,6 +74,9 @@ inline constexpr uint32_t kAlphaSwizzleSlot = 10u;            // cb_tex_swizzle.
 inline constexpr uint32_t kForwardEnvTextureSlot = 17u;       // forward reflections: TextureCube texEnvMap_g (t17)
 inline constexpr uint32_t kForwardEnvSamplerSlot = 14u;       // forward reflections: SamplerState SmplCube_s (s14)
 inline constexpr uint32_t kForwardEnvFrrSlot = 49u;           // A74 M1: Texture2D FRR (forward reflection result, RGBA16F, a = valid) read by patched t17 shaders
+// A74 M1.6: forward-env shaders whose ALL_SITES patch is proven bit-identical on WARP by falcom-dxbc-patch-test
+// (real DevKit dumps). Owner-directed safety gate until the in-game A/B (M1.7, after M4).
+inline constexpr uint32_t kForwardEnvPatchAllowlist[] = {0x0FD9719Fu, 0xECBAA364u, 0x9B6612FFu, 0xC2468BF2u, 0x2162672Fu};
 inline constexpr uint32_t kForwardEnvMaterialSlot = 5u;       // cb_local (b5) material offsets
 inline constexpr std::string_view kForwardEnvTextureName = "texEnvMap_g";
 inline constexpr std::string_view kForwardEnvSamplerName = "SmplCube_s";
@@ -337,10 +342,8 @@ inline AlphaMaterialReason ClassifyAlphaMaterial(const dxbc::Reflection& reflect
   return AlphaMaterialReason::NoThresholdVar;
 }
 
-// A74 D0 census: a forward-reflection pixel shader samples texEnvMap_g at t17
-// with SmplCube_s at s14 and declares SV_Position0. Everything here comes from
-// the shader's own reflection; the anchor strings below are observations from
-// the live D0 census and are never used to decide the verdict.
+// A74 D0/M1: a forward-reflection pixel shader samples texEnvMap_g at t17 with SmplCube_s at s14 and declares
+// SV_Position0. Everything here comes from the shader's own reflection; sites are found in SHEX by dxbc_patch.hpp.
 enum class ForwardEnvVerdict : uint8_t {
   No,
   ParseFailed,
@@ -357,6 +360,11 @@ inline const char* ForwardEnvVerdictName(ForwardEnvVerdict verdict) {
   }
 }
 
+inline bool IsForwardEnvPatchAllowlisted(uint32_t hash) {
+  return std::find(std::begin(kForwardEnvPatchAllowlist), std::end(kForwardEnvPatchAllowlist), hash)
+         != std::end(kForwardEnvPatchAllowlist);
+}
+
 struct ForwardEnvInfo {
   uint32_t hash = 0u;
   uint8_t major = 0u;
@@ -365,31 +373,13 @@ struct ForwardEnvInfo {
   int16_t metalness_offset = -1;
   int16_t roughness_offset = -1;
   int16_t fresnel0_offset = -1;
+  bool material = false;  // binds cb_local (b5) and cb_tex_swizzle (b10); fullscreen lighting false positives do not
+  std::string patch;      // A74 M1.6, set by SnapshotForwardEnv: "patched sites=N", "refused: ...", or "vanilla: ..."
   std::vector<uint32_t> srv_slots;
   std::vector<uint32_t> cbv_slots;
   std::vector<uint32_t> free_srv_slots;
   std::vector<uint32_t> free_cbv_slots;
 };
-
-struct ForwardEnvObservedAnchor {
-  uint32_t hash;
-  std::string_view line;
-};
-
-inline constexpr ForwardEnvObservedAnchor kForwardEnvObservedAnchors[] = {
-    {0x0FD9719Fu, "r4.yzw = texEnvMap_g.SampleLevel(SmplCube_s, r4.yzw, r3.z).xyz;"},
-    {0xECBAA364u, "r4.xyz = texEnvMap_g.SampleLevel(SmplCube_s, r4.xyz, r3.y).xyz;"},
-    {0x9B6612FFu, "r4.xyz = texEnvMap_g.SampleLevel(SmplCube_s, r4.xyz, r3.y).xyz;"},
-    {0xC2468BF2u, "r3.xyz = texEnvMap_g.SampleLevel(SmplCube_s, r3.xyz, r4.x).xyz;"},
-    {0x2162672Fu, "r6.xyz = texEnvMap_g.SampleLevel(SmplCube_s, r6.xyz, 0).xyz;"},
-};
-
-inline std::string_view ForwardEnvAnchorLine(uint32_t hash) {
-  for (const ForwardEnvObservedAnchor& anchor : kForwardEnvObservedAnchors) {
-    if (anchor.hash == hash) return anchor.line;
-  }
-  return "texEnvMap_g.SampleLevel(SmplCube_s, <coord>, <lod>)";
-}
 
 inline ForwardEnvInfo ClassifyForwardEnv(const dxbc::Reflection& reflection) {
   ForwardEnvInfo info;
@@ -416,7 +406,10 @@ inline ForwardEnvInfo ClassifyForwardEnv(const dxbc::Reflection& reflection) {
   info.verdict = ForwardEnvVerdict::ForwardEnv;
 
   for (const dxbc::ResourceBinding& resource : reflection.resources) {
-    if (resource.type == dxbc::kInputTexture) info.srv_slots.push_back(resource.bind_point);
+    if (resource.type == dxbc::kInputTexture || resource.type == dxbc::kInputTBuffer
+        || resource.type == dxbc::kInputStructured || resource.type == dxbc::kInputByteAddress) {
+      info.srv_slots.push_back(resource.bind_point);
+    }
     if (resource.type == dxbc::kInputCBuffer) info.cbv_slots.push_back(resource.bind_point);
   }
   std::sort(info.srv_slots.begin(), info.srv_slots.end());
@@ -433,6 +426,7 @@ inline ForwardEnvInfo ClassifyForwardEnv(const dxbc::Reflection& reflection) {
   }
 
   const dxbc::ResourceBinding* material = reflection.FindResource(dxbc::kInputCBuffer, kForwardEnvMaterialSlot);
+  info.material = material != nullptr && reflection.FindResource(dxbc::kInputCBuffer, kAlphaSwizzleSlot) != nullptr;
   const dxbc::ConstantBuffer* layout = (material != nullptr ? reflection.FindConstantBuffer(material->name, 0u) : nullptr);
   if (layout != nullptr) {
     for (const dxbc::Variable& variable : layout->variables) {

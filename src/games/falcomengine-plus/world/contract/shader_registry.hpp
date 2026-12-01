@@ -8,6 +8,9 @@
 // shader_contract.hpp and remembered by pipeline handle. Draw-time lookups
 // use the pipeline handles RenoDX's shader state already tracks, so no hash
 // list is consulted and unknown shaders are classified on sight.
+// A74 M1.6: with Forward Reflections and PT Reflections on, OnCreatePipelineForwardEnvPatch replaces allowlisted
+// forward-env pixel shaders with their dxbc::Patch ALL_SITES bytecode; init_pipeline maps the patched CRC32 back
+// to the original hash, so every registry key stays the original.
 
 #include <algorithm>
 #include <array>
@@ -16,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -24,7 +28,10 @@
 
 #include "../../../../utils/hash.hpp"
 #include "../../../../utils/log.hpp"
+#include "../../../../utils/pipeline.hpp"
 #include "shader_contract.hpp"
+#include "../pt/pt_state.hpp"
+#include "dxbc_patch.hpp"
 
 namespace falcom_world::contract {
 
@@ -66,6 +73,11 @@ struct ShaderRegistry {
   std::unordered_map<uint64_t, ShaderTraits> vertex;
   std::unordered_map<uint64_t, ShaderTraits> pixel;
   std::unordered_map<uint32_t, ForwardEnvInfo> forward_env;  // A74 D0 census, keyed by shader hash
+  // A74 M1.6, by original hash: ALL_SITES bytecode (entries are never erased, so create_pipeline may point at them),
+  // and patch status. forward_env_original maps a patched CRC32 to its original hash.
+  std::unordered_map<uint32_t, std::vector<uint8_t>> forward_env_patched;
+  std::unordered_map<uint32_t, std::string> forward_env_patch;
+  std::unordered_map<uint32_t, uint32_t> forward_env_original;
   std::unordered_map<uint64_t, std::shared_ptr<const ShaderCode>> deforming_code;  // by VS pipeline handle
   std::unordered_set<uint32_t> planar_logged;
   std::array<uint32_t, static_cast<size_t>(VsClass::Count)> vertex_counts = {};
@@ -103,6 +115,13 @@ inline void OnInitPipelineClassify(
     const dxbc::Reflection reflection = dxbc::Parse(desc->code, desc->code_size);
     ShaderTraits traits;
     traits.hash = renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(desc->code), desc->code_size);
+    auto& registry = Registry();
+    if (!vertex) {
+      std::shared_lock lock(registry.mutex);
+      if (const auto original = registry.forward_env_original.find(traits.hash); original != registry.forward_env_original.end()) {
+        traits.hash = original->second;
+      }
+    }
 
     traits.cls = vertex ? static_cast<uint8_t>(ClassifyVertexShader(reflection))
                         : static_cast<uint8_t>(ClassifyPixelShader(reflection));
@@ -170,7 +189,6 @@ inline void OnInitPipelineClassify(
       code = std::move(copy);
     }
 
-    auto& registry = Registry();
     bool log_planar = false;
     {
       std::unique_lock lock(registry.mutex);
@@ -221,6 +239,56 @@ inline void OnDestroyPipelineClassify(reshade::api::device* device, reshade::api
     if (count != 0u) count -= 1u;
     registry.pixel.erase(it);
   }
+}
+
+// A74 M1.6 create_pipeline callback (registered in addon.cpp after mods::shader::Use attaches utils::pipeline).
+// Inert: nothing binds t49 yet, so a patched shader renders bit-identically (falcom-dxbc-patch-test M1.5). Only
+// pure CPU work runs under the registry lock.
+inline bool OnCreatePipelineForwardEnvPatch(
+    reshade::api::device* device,
+    reshade::api::pipeline_layout layout,
+    uint32_t subobject_count,
+    const reshade::api::pipeline_subobject* subobjects) {
+  (void)device;
+  (void)layout;
+  if (subobjects == nullptr || pt::g_pt_forward_reflections < 0.5f || pt::g_pt_reflection_enabled < 0.5f) return false;
+  bool modified = false;
+  for (uint32_t i = 0; i < subobject_count; ++i) {
+    const auto& subobject = subobjects[i];
+    if (subobject.type != reshade::api::pipeline_subobject_type::pixel_shader || subobject.count == 0u
+        || subobject.data == nullptr) continue;
+    auto* desc = static_cast<reshade::api::shader_desc*>(subobject.data);
+    if (desc->code == nullptr || desc->code_size == 0u) continue;
+    const auto* bytes = static_cast<const uint8_t*>(desc->code);
+    const uint32_t hash = renodx::utils::hash::ComputeCRC32(bytes, desc->code_size);
+    if (!IsForwardEnvPatchAllowlisted(hash)) continue;
+
+    auto& registry = Registry();
+    std::unique_lock lock(registry.mutex);
+    auto patched = registry.forward_env_patched.find(hash);
+    if (patched == registry.forward_env_patched.end()) {
+      if (registry.forward_env_patch.contains(hash)) continue;  // refused at an earlier creation
+      const dxbc::Reflection reflection = dxbc::Parse(bytes, desc->code_size);
+      const ForwardEnvInfo info = ClassifyForwardEnv(reflection);
+      if (info.verdict != ForwardEnvVerdict::ForwardEnv || !info.material) {
+        registry.forward_env_patch.insert_or_assign(hash, "refused: not a forward-env material shader (b5/b10)");
+        continue;
+      }
+      dxbc::PatchedShader result = dxbc::Patch(bytes, desc->code_size, dxbc::PatchLevel::ALL_SITES);
+      if (!result.valid) {
+        registry.forward_env_patch.insert_or_assign(hash, "refused: " + result.error);
+        continue;
+      }
+      registry.forward_env_original.insert_or_assign(
+          renodx::utils::hash::ComputeCRC32(result.code.data(), result.code.size()), hash);
+      registry.forward_env_patch.insert_or_assign(hash, "patched sites=" + std::to_string(result.sites));
+      patched = registry.forward_env_patched.emplace(hash, std::move(result.code)).first;
+    }
+    desc->code = patched->second.data();
+    desc->code_size = patched->second.size();
+    modified = true;
+  }
+  return modified;
 }
 
 inline VsClass LookupVertexClass(uint64_t pipeline) {
@@ -328,15 +396,23 @@ inline RegistryEntries SnapshotRegistryEntries() {
   return entries;
 }
 
-// A74 D0 census rows, one per distinct shader hash; never keyed by draw index.
+// A74 forward-env census rows with patch status, one per distinct original shader hash; never keyed by draw index.
 inline std::vector<ForwardEnvInfo> SnapshotForwardEnv() {
   auto& registry = Registry();
   std::shared_lock lock(registry.mutex);
   std::vector<ForwardEnvInfo> rows;
   rows.reserve(registry.forward_env.size());
   for (const auto& [hash, info] : registry.forward_env) {
-    (void)hash;
-    rows.push_back(info);
+    ForwardEnvInfo& row = rows.emplace_back(info);
+    if (const auto status = registry.forward_env_patch.find(hash); status != registry.forward_env_patch.end()) {
+      row.patch = status->second;
+    } else if (!info.material) {
+      row.patch = "vanilla: no_material_cb";
+    } else if (!IsForwardEnvPatchAllowlisted(hash)) {
+      row.patch = "vanilla: not_allowlisted";
+    } else {
+      row.patch = "vanilla: toggle_off_at_creation";
+    }
   }
   std::sort(rows.begin(), rows.end(), [](const ForwardEnvInfo& a, const ForwardEnvInfo& b) { return a.hash < b.hash; });
   return rows;

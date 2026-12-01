@@ -34,7 +34,7 @@ The addon observes game draws and lighting inputs, classifies geometry from shad
 
 #### Forward reflection census
 
-The Forward Reflections tab holds the diagnostic toggle for future path-traced reflections on forward t17 shaders; the shader census records texEnvMap_g/SmplCube_s pixel shaders by hash in `world_pool.json`. This milestone is diagnostic only: it does not bind resources or change rendering.
+The Forward Reflections tab holds the toggle for path-traced reflections on forward t17 shaders; the shader census records texEnvMap_g/SmplCube_s pixel shaders by hash with their patch status in `world_pool.json`. With the toggle on at pipeline creation, the A74 DXBC patcher (`world/contract/dxbc_patch.hpp`) adds a t49 reflection read and select after each t17 cube sample in allowlisted shaders; nothing binds t49 yet, so output is unchanged.
 
 **Code:** [`world/contract/shader_registry.hpp`](world/contract/shader_registry.hpp), [`world/contract/shader_contract.hpp`](world/contract/shader_contract.hpp), [`world/world_settings.hpp`](world/world_settings.hpp).
 
