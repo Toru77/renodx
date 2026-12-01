@@ -199,6 +199,7 @@ struct PtPanel {
   const char* forward_capture_reason = "none";  // A74 F2: last capture refusal of the frame
   uint32_t forward_replayed = 0u, forward_replay_frame_seen = UINT32_MAX;  // A74 M4.2: the replay's draw count and its frame
   uint32_t gpu_glass_exported = 0u, gpu_glass_traced = 0u;  // water counters 91, 92
+  uint32_t gpu_glass_depth_moved = 0u, gpu_glass_unflagged = 0u;  // A74 F3: water counters 96, 97
   uint32_t gpu_forward_exported = 0u, gpu_forward_traced = 0u, gpu_forward_suppressed = 0u;  // main counters 93-95
   uint32_t gpu_forward_depth_rejected = 0u;  // A74 F2: main counter 98, character export rejected by depth ownership
   uint32_t gpu_exact = 0u, gpu_hits = 0u, gpu_misses = 0u, gpu_atlas_hits = 0u, gpu_lock_drops = 0u, gpu_writes = 0u;
@@ -321,8 +322,9 @@ inline void DrawPtPanel() {
   ImGui::Text("Water surface: %s, reason %s, pixels %u, traces %u", p.water_on ? "on" : "off", p.water_reason, p.gpu_water_pixels,
               p.gpu_water_traces);
   ImGui::Text("Water roughness: %.2f", g_pt_reflection_water_roughness);
-  ImGui::Text("Forward glass: exports %u, binds %u, skips rtv/size/uav %u/%u/%u, GPU exported %u, traced %u", p.forward_glass_exports,
-              p.forward_glass_binds, p.forward_skip_targets, p.forward_skip_size, p.forward_skip_uav, p.gpu_glass_exported, p.gpu_glass_traced);
+  ImGui::Text("Forward glass: exports %u, binds %u, skips rtv/size/uav %u/%u/%u, GPU exported %u, traced %u, depth moved %u, unflagged %u",
+              p.forward_glass_exports, p.forward_glass_binds, p.forward_skip_targets, p.forward_skip_size, p.forward_skip_uav,
+              p.gpu_glass_exported, p.gpu_glass_traced, p.gpu_glass_depth_moved, p.gpu_glass_unflagged);
   ImGui::Text("Forward characters: exports %u, GPU exported %u, traced %u, specular suppressed %u, skips capture %u, depth rejected %u",
               p.forward_char_exports, p.gpu_forward_exported, p.gpu_forward_traced, p.gpu_forward_suppressed,
               p.forward_skip_capture, p.gpu_forward_depth_rejected);

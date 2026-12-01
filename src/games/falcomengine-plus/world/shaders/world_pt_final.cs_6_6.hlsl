@@ -311,7 +311,17 @@ float3 PtTraceDesignAReflection(RAB_Surface surface, uint2 pixel, float sparse_s
 void main(uint3 id : SV_DispatchThreadID) {
   if (any(id.xy >= g_size)) return;
 #if defined(PT_WATER_SURFACE)
-  if ((g_forward_flags & 2u) != 0u && g_pt_forward_lod.Load(int3(id.xy, 0)) != 0u) PtCount(91u);
+  // A74 F3: g_pt_forward_lod (t61) is bound only while bit 2 is set, so it is never loaded from an unbound descriptor.
+  const uint glass_lod = (g_forward_flags & 2u) != 0u ? g_pt_forward_lod.Load(int3(id.xy, 0)) : 0u;
+  const uint normal_flags = g_pt_normal.Load(int3(id.xy, 0)).w;
+  const bool water_pixel = (g_forward_flags & 1u) != 0u && (normal_flags & 2u) != 0u;
+  if (glass_lod != 0u) PtCount(91u);
+  // A74 F3: 97 = export present but the SSR-layer mrt0 lacks the glass flag (the export lies behind an opaque surface).
+  if (glass_lod != 0u && (normal_flags & 64u) == 0u) PtCount(97u);
+  // A74 F3: 96 = glass whose SSR-layer depth differs from its export: before F3 those rays started on the surface behind
+  // the pane or were skipped as sky, which is the wrong-origin root cause.
+  if (!water_pixel && glass_lod != 0u && (normal_flags & 64u) != 0u
+      && !PtForwardOwned(glass_lod, g_pt_depth.Load(int3(id.xy, 0)))) PtCount(96u);
   const RAB_Surface surface = RAB_GetGBufferSurface(id.xy, false);
   if (!RAB_IsSurfaceValid(surface)) {
     g_pt_specular[id.xy] = float4(0, 0, 0, 0);
@@ -319,7 +329,6 @@ void main(uint3 id : SV_DispatchThreadID) {
   }
   // A50 W1: the water surface traces the design A reflection directly, with no reservoir. Water is a pure mirror (F0 1),
   // so the output is the incoming radiance without demodulation (A18), clamped and capped as for reflective primaries.
-  const bool water_pixel = (g_forward_flags & 1u) != 0u && (g_pt_normal.Load(int3(id.xy, 0)).w & 2u) != 0u;
   if (water_pixel) {
     PtCount(5u);
     for (uint trace = 0u; trace < g_samples; ++trace) PtCount(6u);

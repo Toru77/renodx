@@ -172,9 +172,9 @@ struct PtMaterial {
                       // A53: bits 5..9 PT_REFL_WORLD_SOURCE_* (debug views only)
   uint debug_index;   // exact: pixel.x | pixel.y << 16; cache: hash-grid index; miss: 0
 };
-// Reconstructs one frame's primary surface without touching the current frame's SHARC/material globals.
-bool PtReconstructSurface(Texture2D<float> depth, Texture2D<uint4> normal, Texture2D<uint4> scene, uint2 pixel,
-                          out RtxdiSurfaceResult surface) {
+// Reconstructs one frame's primary surface at raw_depth without touching the current frame's SHARC/material globals.
+bool PtReconstructSurfaceAt(float raw_depth, Texture2D<uint4> normal, Texture2D<uint4> scene, uint2 pixel,
+                            out RtxdiSurfaceResult surface) {
   uint4 scene_rows[RTXDI_SURFACE_SCENE_ROW_COUNT];
   [unroll]
   for (uint row = 0u; row < 8u; ++row) {
@@ -188,17 +188,21 @@ bool PtReconstructSurface(Texture2D<float> depth, Texture2D<uint4> normal, Textu
   scene_rows[RTXDI_SURFACE_SUN_RESERVED_ROW - 1u] = scene.Load(int3(RTXDI_SURFACE_SUN_RESERVED_ROW - 1u, 0, 0));
   scene_rows[RTXDI_SURFACE_SUN_RESERVED_ROW] = scene.Load(int3(RTXDI_SURFACE_SUN_RESERVED_ROW, 0, 0));
   scene_rows[RTXDI_SURFACE_RESOLUTION_SCALING_ROW] = scene.Load(int3(RTXDI_SURFACE_RESOLUTION_SCALING_ROW, 0, 0));
-  surface = RtxdiReconstructSurface(depth.Load(int3(pixel, 0)), normal.Load(int3(pixel, 0)), pixel, g_size, scene_rows);
+  surface = RtxdiReconstructSurface(raw_depth, normal.Load(int3(pixel, 0)), pixel, g_size, scene_rows);
   return (surface.flags & RTXDI_SURFACE_FLAG_VALID) != 0u;
+}
+bool PtReconstructSurface(Texture2D<float> depth, Texture2D<uint4> normal, Texture2D<uint4> scene, uint2 pixel,
+                          out RtxdiSurfaceResult surface) {
+  return PtReconstructSurfaceAt(depth.Load(int3(pixel, 0)), normal, scene, pixel, surface);
 }
 float3 PtSceneCamera(Texture2D<uint4> scene) {
   return float3(asfloat(scene.Load(int3(RTXDI_SURFACE_INVERSE_VIEW_ROW + 0u, 0, 0)).w),
                 asfloat(scene.Load(int3(RTXDI_SURFACE_INVERSE_VIEW_ROW + 1u, 0, 0)).w),
                 asfloat(scene.Load(int3(RTXDI_SURFACE_INVERSE_VIEW_ROW + 2u, 0, 0)).w));
 }
-// Loads the scene rows, the sun and the ambient probe, and reconstructs the pixel's primary surface.
-bool PtLoadSurface(uint2 pixel, out RtxdiSurfaceResult surface) {
-  if (!PtReconstructSurface(g_pt_depth, g_pt_normal, g_pt_scene, pixel, surface)) return false;
+// Loads the scene rows, the sun and the ambient probe, and reconstructs the pixel's primary surface at raw_depth.
+bool PtLoadSurfaceAt(uint2 pixel, float raw_depth, out RtxdiSurfaceResult surface) {
+  if (!PtReconstructSurfaceAt(raw_depth, g_pt_normal, g_pt_scene, pixel, surface)) return false;
   g_pt_sun_color = asfloat(g_pt_scene.Load(int3(25, 0, 0)).xyz);
   g_pt_sun_dir = normalize(-asfloat(g_pt_scene.Load(int3(26, 0, 0)).xyz));
   g_pt_scene_shadow = asfloat(g_pt_scene.Load(int3(27, 0, 0)).xyz);
@@ -221,6 +225,9 @@ g_pt_inv_view_proj = float4x4(asfloat(g_pt_scene.Load(int3(20, 0, 0))), asfloat(
                               asfloat(g_pt_scene.Load(int3(22, 0, 0))), asfloat(g_pt_scene.Load(int3(23, 0, 0))));
 // cb_scene is column-major: mul(M_registers, v), as world_rtxdi_surface.hlsli:41-47.
   return true;
+}
+bool PtLoadSurface(uint2 pixel, out RtxdiSurfaceResult surface) {
+  return PtLoadSurfaceAt(pixel, g_pt_depth.Load(int3(pixel, 0)), surface);
 }
 float3 PtSky(float3 dir) {
   const float3 sky = g_pt_probe[0] + g_pt_probe[1] * dir.x + g_pt_probe[2] * dir.y + g_pt_probe[3] * dir.z + g_pt_probe[4] * (dir.z * dir.x)

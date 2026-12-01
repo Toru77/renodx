@@ -202,15 +202,21 @@ float PtSurfaceDiffuseProbability(RAB_Surface s) {
 RAB_Surface RAB_GetGBufferSurface(uint2 pixel, bool prev) {
   if (any(pixel >= g_size) || (prev && g_restir.history_valid == 0u)) return PtEmptySurface();
   RtxdiSurfaceResult rs;
-  if (prev ? !PtReconstructSurface(g_pt_prev_depth, g_pt_prev_normal, g_pt_prev_scene, pixel, rs)
-           : !PtLoadSurface(pixel, rs)) return PtEmptySurface();
-  const uint normal_flags = prev ? g_pt_prev_normal.Load(int3(pixel, 0)).w : g_pt_normal.Load(int3(pixel, 0)).w;
 #if defined(PT_WATER_SURFACE)
   // A74 M2.3: g_forward_flags 1 traces water (flag 2) pixels, 2 traces glass (flag 64) pixels that have a forward LOD export.
+  const uint normal_flags = g_pt_normal.Load(int3(pixel, 0)).w;
   const bool water_pixel = (g_forward_flags & 1u) != 0u && (normal_flags & 2u) != 0u;
   const uint glass_lod = (!water_pixel && (g_forward_flags & 2u) != 0u && (normal_flags & 64u) != 0u)
       ? g_pt_forward_lod.Load(int3(pixel, 0)) : 0u;
   if (!water_pixel && glass_lod == 0u) return PtEmptySurface();
+  // A74 F3: glass is reconstructed at its own exported depth; the SSR-layer depth may hold the surface behind it.
+  const float surface_raw_depth = water_pixel ? g_pt_depth.Load(int3(pixel, 0))
+                                              : float(glass_lod >> 8) * (1.0 / 16777215.0);
+  if (!PtLoadSurfaceAt(pixel, surface_raw_depth, rs)) return PtEmptySurface();
+#else
+  if (prev ? !PtReconstructSurface(g_pt_prev_depth, g_pt_prev_normal, g_pt_prev_scene, pixel, rs)
+           : !PtLoadSurface(pixel, rs)) return PtEmptySurface();
+  const uint normal_flags = prev ? g_pt_prev_normal.Load(int3(pixel, 0)).w : g_pt_normal.Load(int3(pixel, 0)).w;
 #endif
   RAB_Surface s = (RAB_Surface)0;
   s.flags = 1u | 8u | ((rs.flags & RTXDI_SURFACE_FLAG_CHARACTER) != 0u ? 2u : 0u);

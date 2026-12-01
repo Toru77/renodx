@@ -2070,6 +2070,8 @@ inline reshade::api::resource_view RunPtWaterTrace(reshade::api::device* device,
         pt::g_pt_panel.water_calib_scalar_only = values[89];
         pt::g_pt_panel.gpu_glass_exported = values[91];
         pt::g_pt_panel.gpu_glass_traced = values[92];
+        pt::g_pt_panel.gpu_glass_depth_moved = values[96];  // A74 F3
+        pt::g_pt_panel.gpu_glass_unflagged = values[97];
         r.water_counter_published_frame = r.water_counter_frame[i];
       }
       r.water_counter_pending[i] = false;
