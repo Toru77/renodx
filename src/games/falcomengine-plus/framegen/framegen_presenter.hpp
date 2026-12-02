@@ -217,7 +217,8 @@ inline HRESULT OpenSharedFrame(HANDLE texture_handle, HANDLE fence_handle, Prese
 
 // Copies source (a texture shared from D3D11, normally the frame) into the current back buffer and presents it. The GPU
 // waits for the D3D11 side's signal of shared_fence_value. The shared texture stays in COMMON and is promoted to
-// COPY_SOURCE implicitly.
+// COPY_SOURCE implicitly. Returns the Present status (success codes such as DXGI_STATUS_OCCLUDED included) or the first
+// failure.
 inline HRESULT PresentSharedFrame(ID3D12Resource* source, uint64_t shared_fence_value, UINT sync_interval, Presenter* presenter) {
   const UINT back_buffer_index = presenter->swapchain->GetCurrentBackBufferIndex();
   // The allocator of this back buffer may still be in use by a frame the GPU has not finished.
@@ -257,7 +258,8 @@ inline HRESULT PresentSharedFrame(ID3D12Resource* source, uint64_t shared_fence_
   if (FAILED(hr)) return hr;
   presenter->frame_fence_value += 1u;
   presenter->allocator_fence_values[back_buffer_index] = presenter->frame_fence_value;
-  return presenter->queue->Signal(presenter->frame_fence.Get(), presenter->frame_fence_value);
+  const HRESULT signal_hr = presenter->queue->Signal(presenter->frame_fence.Get(), presenter->frame_fence_value);
+  return FAILED(signal_hr) ? signal_hr : hr;
 }
 
 inline void WaitPresenterIdle(Presenter* presenter) {

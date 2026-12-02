@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <format>
 #include <initializer_list>
@@ -24,6 +25,7 @@
 #include <string>
 
 #include "../../../utils/directx.hpp"
+#include "../../../utils/vtable.hpp"
 #include "./framegen_presenter.hpp"
 #include "./framegen_camera.hpp"
 #include "./framegen_runtime.hpp"
@@ -89,6 +91,46 @@ inline bool OnReShadeOpenOverlay(reshade::api::effect_runtime* /*runtime*/, bool
 // addon.cpp's motion notes and the motion blur Camera Direction default say cur - prev). Reversed flips both backends.
 inline float g_motion_reversed = 0.f;
 inline float MotionSign() { return g_motion_reversed >= 0.5f ? -1.f : 1.f; }
+
+// M10: the game's own swapchain is covered by the presenter window. For every frame the presenter showed, its DXGI Present
+// is skipped: ReShade's present events, effects and overlay already ran before it, so only one swapchain presents
+// (overlays see one API, nothing hidden is composed). The hook sits in the native swapchain's vtable, shared with every
+// swapchain of its class, so it skips only the swapchain named for this frame and passes everything else through.
+inline float g_skip_game_present = 1.f;
+inline std::atomic<void*> g_skip_present_of{nullptr};
+inline std::atomic<HRESULT> g_skipped_present_result{S_OK};
+inline std::atomic<uint64_t> g_game_presents_skipped{0u};
+using NativePresent = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+using NativePresent1 = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
+inline NativePresent g_native_present = nullptr;
+inline NativePresent1 g_native_present1 = nullptr;
+
+// Consumes this frame's skip when it names swapchain; test presents always pass through.
+inline bool SkipGamePresent(void* swapchain, UINT flags) {
+  if ((flags & DXGI_PRESENT_TEST) != 0u) return false;
+  void* expected = swapchain;
+  if (!g_skip_present_of.compare_exchange_strong(expected, nullptr)) return false;
+  g_game_presents_skipped.fetch_add(1u, std::memory_order_relaxed);
+  return true;
+}
+
+inline HRESULT STDMETHODCALLTYPE OnNativePresent(IDXGISwapChain* swapchain, UINT sync_interval, UINT flags) {
+  if (SkipGamePresent(swapchain, flags)) return g_skipped_present_result.load(std::memory_order_relaxed);
+  return g_native_present(swapchain, sync_interval, flags);
+}
+
+inline HRESULT STDMETHODCALLTYPE OnNativePresent1(IDXGISwapChain1* swapchain, UINT sync_interval, UINT flags,
+                                                   const DXGI_PRESENT_PARAMETERS* parameters) {
+  if (SkipGamePresent(swapchain, flags)) return g_skipped_present_result.load(std::memory_order_relaxed);
+  return g_native_present1(swapchain, sync_interval, flags, parameters);
+}
+
+// IDXGISwapChain::Present and IDXGISwapChain1::Present1 vtable slots. Installed once and never removed: other hooks
+// (RTSS, Steam overlay) may chain to them later, so the module is pinned at install.
+inline renodx::utils::vtable::Slot<NativePresent> g_present_slot = {
+    .index = 8u, .original = &g_native_present, .replacement = &OnNativePresent};
+inline renodx::utils::vtable::Slot<NativePresent1> g_present1_slot = {
+    .index = 22u, .original = &g_native_present1, .replacement = &OnNativePresent1};
 
 // Set by the tonemap hook, cleared at present: draws before the tonemap skip all frame-generation work.
 inline std::atomic<bool> g_after_tonemap{false};
@@ -193,6 +235,7 @@ struct Status {
   float real_fps = 0.f;    // Presenter presents per second (what external overlays on the game swapchain also show).
   float output_fps = 0.f;  // Frames shown per second, real plus generated.
   std::string failure;
+  std::string present_hook_failure;
   uint64_t hudless_replays = 0u;
   uint64_t frames_without_tonemap = 0u;
   uint64_t frames_without_final_draw = 0u;
@@ -275,7 +318,7 @@ struct FrameInputs {
   SharedInput hudless;  // final draw replayed on the pre-UI scene; back-buffer size, typeless back-buffer format
   SharedInput depth;    // internal-resolution depth, source size and format
   SharedInput motion;   // internal-resolution motion vectors (GBuffer RTV4/RTV3), source size and format
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> scene_copy;  // tonemap output before the UI: the replay's t0
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> scene_copy;  // the final pass's t0 before the frame's first HUD draw into it: the replay's t0
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> scene_copy_srv;
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> hudless_rtv;
   Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depth_uav;
@@ -283,10 +326,15 @@ struct FrameInputs {
   uint64_t replayed_frame = UINT64_MAX;
   // Bumped whenever a shared input is reallocated: frame generation reapplies its options and resets history.
   uint64_t generation = 0u;
+  // The final pass's t0, learned at each final draw; the next frame copies it before its first HUD draw into it.
+  uint64_t hudless_source = 0u;
+  uint64_t copied_frame = UINT64_MAX;  // presented_frames value of the last depth/motion copy
   std::string logged_replay_detail;
   // The last presented frame, for the report.
   std::array<TraceDraw, TRACE_DRAW_LIMIT> last_trace = {};
   uint32_t last_trace_count = 0u;
+  std::array<TraceDraw, TRACE_DRAW_LIMIT> last_head_trace = {};
+  uint32_t last_head_count = 0u;
   uint32_t last_draws_after_tonemap = 0u;
   uint64_t last_tonemap_target = 0u;
   uint64_t last_back_buffer = 0u;
@@ -305,6 +353,9 @@ struct FrameInputs {
   Microsoft::WRL::ComPtr<ID3D11Resource> pending_motion;
   uint32_t tonemap_hash = 0u;
   bool copy_pending = false;
+  bool scene_copied = false;
+  uint64_t scene_copy_source = 0u;
+  uint64_t final_source = 0u;
   bool final_seen = false;
   DrawArgs final_args;
   uint32_t draws_after_final = 0u;
@@ -314,6 +365,7 @@ struct FrameInputs {
   D3D11_VIEWPORT final_viewport = {};
   bool final_views_valid = false;
   std::array<TraceDraw, TRACE_DRAW_LIMIT> trace = {};
+  std::array<TraceDraw, TRACE_DRAW_LIMIT> head_trace = {};
   uint32_t trace_count = 0u;
   uint32_t draws_after_tonemap = 0u;
 };
@@ -500,6 +552,8 @@ inline void OnPresent(reshade::api::swapchain* swapchain) {
 }
 
 inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
+  // A skip is armed only by this frame's successful presenter present (below); anything earlier fails open.
+  g_skip_present_of.store(nullptr, std::memory_order_relaxed);
   if (g_framegen_mode < 0.5f) {
     const std::unique_lock lock(g_state.mutex);
     if (g_state.child_hwnd != nullptr || g_state.presenter.swapchain != nullptr) {
@@ -975,8 +1029,10 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     const camera::Constants camera_frame = take_camera_frame();
     g_state.pcl_set_marker(sl::PCLMarker::eSimulationEnd, *frame_token);
     g_state.pcl_set_marker(sl::PCLMarker::eRenderSubmitStart, *frame_token);
+    // Depth and motion must be this frame's: on frames without the tonemap hook they were not copied.
     const bool inputs_complete = dlssg_requested && camera_frame.fresh && inputs.depth.texture12 != nullptr
-                                 && inputs.motion.texture12 != nullptr;
+                                 && inputs.motion.texture12 != nullptr
+                                 && inputs.copied_frame == g_state.status.presented_frames;
     if (inputs_complete) {
       const auto to_sl = [](const camera::Matrix& matrix, sl::float4x4* output) {
         for (uint32_t row = 0u; row < 4u; ++row) {
@@ -1110,7 +1166,8 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   if (g_state.swapchain_from_ffx) {
     auto& inputs = g_state.inputs;
     const camera::Constants camera_frame = take_camera_frame();
-    const bool inputs_complete = camera_frame.fresh && inputs.depth.texture12 != nullptr && inputs.motion.texture12 != nullptr;
+    const bool inputs_complete = camera_frame.fresh && inputs.depth.texture12 != nullptr && inputs.motion.texture12 != nullptr
+                                 && inputs.copied_frame == g_state.status.presented_frames;
     if (inputs_complete) {
       g_state.complete_streak += 1u;
       g_state.incomplete_streak = 0u;
@@ -1280,6 +1337,31 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
                         DlssgReasonName(g_state.status.dlssg_reason), g_state.status.dlssg_status_bits,
                         g_state.status.dlssg_frames_max, g_state.status.dlssg_dynamic_supported,
                         g_state.status.dlssg_last_result, g_state.status.dlssg_failure));
+  }
+  if (g_skip_game_present >= 0.5f) {
+    if (g_present_slot.installed_address == nullptr && g_state.status.present_hook_failure.empty()) {
+      try {
+        HMODULE own_module = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(&OnNativePresent), &own_module);
+        g_present_slot.object = game_swapchain;
+        renodx::utils::vtable::Install(&g_present_slot);
+        Microsoft::WRL::ComPtr<IDXGISwapChain1> game_swapchain1;
+        if (SUCCEEDED(game_swapchain->QueryInterface(IID_PPV_ARGS(game_swapchain1.GetAddressOf())))
+            && static_cast<void*>(game_swapchain1.Get()) == static_cast<void*>(game_swapchain)) {
+          g_present1_slot.object = game_swapchain;
+          renodx::utils::vtable::Install(&g_present1_slot);
+        }
+        NoteLog("game swapchain present hook installed");
+      } catch (const std::exception& error) {
+        g_state.status.present_hook_failure = error.what();
+        NoteLog(std::format("game swapchain present hook failed: {}", error.what()));
+      }
+    }
+    if (g_present_slot.installed_address != nullptr) {
+      g_skipped_present_result.store(present_hr, std::memory_order_relaxed);
+      g_skip_present_of.store(game_swapchain, std::memory_order_relaxed);
+    }
   }
   g_state.status.presented_frames += 1u;
   // Frame rates over one-second windows. External overlays hook the game's own swapchain and see only the real rate;

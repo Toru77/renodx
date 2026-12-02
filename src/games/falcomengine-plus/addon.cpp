@@ -17258,12 +17258,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
       reshade::register_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
       reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
+      // HUD shaders: the companion's "hud" entries (games/falcomengine/addon.cpp).
       if (IsKai()) {
         falcom_framegen::camera::g_state.prev_view_proj_register = 85;
+        falcom_framegen::inputs::g_hud_pixel_shaders = {0x8C8333BFu, 0xB3719CBFu, 0x2E4EC8C5u};
       } else if (IsSora2nd()) {
         falcom_framegen::camera::g_state.prev_view_proj_register = 75;
+        falcom_framegen::inputs::g_hud_pixel_shaders = {0x31FE6C05u, 0xDCC360B5u, 0u};
       } else if (IsSora1st()) {
         falcom_framegen::camera::g_state.prev_view_proj_register = 74;
+        falcom_framegen::inputs::g_hud_pixel_shaders = {0x31FE6C05u, 0xDCC360B5u, 0u};
       }
       reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
       reshade::register_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
@@ -17377,6 +17381,19 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "generation on: the wrong direction smears and ghosts the whole picture, the right one is clean.",
         .labels = {"Game", "Reversed"},
         .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 1.5f; },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenSkipGamePresent",
+        .binding = &falcom_framegen::passthrough::g_skip_game_present,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Skip hidden game present",
+        .section = "Frame Generation",
+        .tooltip = "On = while the presenter shows the frame, the game's own swapchain (hidden behind it) does not present, "
+                   "so only one swapchain presents: overlays like RivaTuner see the presenter only, and nothing hidden is "
+                   "composed. Off = the game presents as before (troubleshooting).",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenDebugLog",

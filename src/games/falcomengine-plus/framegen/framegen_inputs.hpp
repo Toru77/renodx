@@ -24,6 +24,10 @@
 
 namespace falcom_framegen::inputs {
 
+// The game's HUD pixel shaders (addon.cpp sets them per game at attach; unused entries stay 0). When the final pass reads a
+// target other than the tonemap target (Kai), that target is copied before the first of them draws into it.
+inline std::array<uint32_t, 3> g_hud_pixel_shaders = {};
+
 // (Re)creates a shared input when its size or format changed; the presenter opens the new texture at its next present.
 // A failed creation is not retried until the size or format changes. Caller holds g_state.mutex.
 inline HRESULT EnsureSharedInput(passthrough::SharedInput* input, uint32_t width, uint32_t height, DXGI_FORMAT format,
@@ -50,8 +54,44 @@ inline HRESULT EnsureSharedInput(passthrough::SharedInput* input, uint32_t width
   return input->create_hr;
 }
 
-// Copies this frame's pre-UI scene (the tonemap output), depth and motion. Runs at the first draw after the tonemap,
-// when all three are final, or at present when no draw followed. Caller holds g_state.mutex.
+// Copies the final pass's t0 as it is now, for the HUD-less replay: before the frame's first HUD draw into it, or at the
+// final draw when no HUD draw went into it. Caller holds g_state.mutex.
+inline void CopyHudlessSource(uint64_t source) {
+  auto& state = passthrough::g_state;
+  auto& inputs = state.inputs;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> scene;
+  if (FAILED(reinterpret_cast<ID3D11Resource*>(source)->QueryInterface(IID_PPV_ARGS(scene.GetAddressOf())))) {  // NOLINT(performance-no-int-to-ptr)
+    return;
+  }
+  D3D11_TEXTURE2D_DESC scene_desc = {};
+  scene->GetDesc(&scene_desc);
+  D3D11_TEXTURE2D_DESC copy_desc = {};
+  if (inputs.scene_copy != nullptr) {
+    inputs.scene_copy->GetDesc(&copy_desc);
+  }
+  if (inputs.scene_copy == nullptr || copy_desc.Width != scene_desc.Width || copy_desc.Height != scene_desc.Height
+      || copy_desc.Format != scene_desc.Format || copy_desc.MipLevels != scene_desc.MipLevels
+      || copy_desc.ArraySize != scene_desc.ArraySize) {
+    D3D11_TEXTURE2D_DESC new_desc = scene_desc;
+    new_desc.Usage = D3D11_USAGE_DEFAULT;
+    new_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    new_desc.CPUAccessFlags = 0u;
+    new_desc.MiscFlags = 0u;
+    inputs.scene_copy_srv.Reset();
+    const HRESULT hr = state.device11->CreateTexture2D(&new_desc, nullptr, inputs.scene_copy.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+      inputs.scene_copy.Reset();
+      state.status.inputs_hr = static_cast<uint32_t>(hr);
+      state.status.inputs_failure = "create scene copy";
+      return;
+    }
+  }
+  state.context11->CopyResource(inputs.scene_copy.Get(), scene.Get());
+  inputs.scene_copied = true;
+  inputs.scene_copy_source = source;
+}
+
+// Copies this frame's depth and motion. Runs at the first draw after the tonemap, when both are final, or at present when no draw followed. Caller holds g_state.mutex.
 inline void CopyPendingInputs() {
   auto& state = passthrough::g_state;
   auto& inputs = state.inputs;
@@ -65,33 +105,6 @@ inline void CopyPendingInputs() {
     state.status.inputs_hr = static_cast<uint32_t>(hr);
     state.status.inputs_failure = what;
   };
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> scene;
-  if (inputs.tonemap_target != nullptr && SUCCEEDED(inputs.tonemap_target.As(&scene))) {
-    D3D11_TEXTURE2D_DESC scene_desc = {};
-    scene->GetDesc(&scene_desc);
-    D3D11_TEXTURE2D_DESC copy_desc = {};
-    if (inputs.scene_copy != nullptr) {
-      inputs.scene_copy->GetDesc(&copy_desc);
-    }
-    if (inputs.scene_copy == nullptr || copy_desc.Width != scene_desc.Width || copy_desc.Height != scene_desc.Height
-        || copy_desc.Format != scene_desc.Format || copy_desc.MipLevels != scene_desc.MipLevels
-        || copy_desc.ArraySize != scene_desc.ArraySize) {
-      D3D11_TEXTURE2D_DESC new_desc = scene_desc;
-      new_desc.Usage = D3D11_USAGE_DEFAULT;
-      new_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-      new_desc.CPUAccessFlags = 0u;
-      new_desc.MiscFlags = 0u;
-      inputs.scene_copy_srv.Reset();
-      const HRESULT hr = state.device11->CreateTexture2D(&new_desc, nullptr, inputs.scene_copy.ReleaseAndGetAddressOf());
-      if (FAILED(hr)) {
-        inputs.scene_copy.Reset();
-        record_failure("create scene copy", hr);
-      }
-    }
-    if (inputs.scene_copy != nullptr) {
-      context->CopyResource(inputs.scene_copy.Get(), scene.Get());
-    }
-  }
   const auto copy_input = [&](const Microsoft::WRL::ComPtr<ID3D11Resource>& source, passthrough::SharedInput* input,
                               const char* what) {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> source_texture;
@@ -164,6 +177,7 @@ inline void CopyPendingInputs() {
   copy_input(inputs.pending_motion, &inputs.motion, "share motion");
   inputs.pending_depth_srv.Reset();
   inputs.pending_motion.Reset();
+  inputs.copied_frame = state.status.presented_frames;
   state.status.depth_width = inputs.depth.width;
   state.status.depth_height = inputs.depth.height;
   state.status.depth_format = inputs.depth.format;
@@ -197,6 +211,7 @@ inline void OnTonemapDraw(reshade::api::command_list* cmd_list, reshade::api::re
   inputs.tonemap_hash = tonemap_hash;
   inputs.copy_pending = true;
   inputs.final_seen = false;
+  inputs.scene_copied = false;
   inputs.draws_after_final = 0u;
   passthrough::g_after_tonemap.store(true, std::memory_order_relaxed);
 }
@@ -233,8 +248,22 @@ inline void RecordDrawAfterTonemap(reshade::api::command_list* cmd_list, const p
   if (inputs.copy_pending) {
     CopyPendingInputs();
   }
-  const bool final_candidate = target != 0u && target == reinterpret_cast<uint64_t>(state.back_buffer11) && source == tonemap_target;
+  // The HUD-less source is copied before the first draw into it that adds UI: any draw when it is the tonemap target
+  // (Sora: unchanged since the tonemap until the HUD), a HUD draw otherwise (Kai: the scene is first composed into it).
+  if (!inputs.scene_copied && target != 0u && target == inputs.hudless_source
+      && (target == tonemap_target
+          || (pixel_hash != 0u && std::ranges::find(g_hud_pixel_shaders, pixel_hash) != g_hud_pixel_shaders.end()))) {
+    CopyHudlessSource(target);
+  }
+  // The final composite: the frame's last draw into the back buffer that reads a t0.
+  const bool final_candidate = target != 0u && target == reinterpret_cast<uint64_t>(state.back_buffer11) && source != 0u;
   if (final_candidate) {
+    // No UI went into the source this frame: it is copied as it is. A source that changed is learned for the next frame.
+    if (!inputs.scene_copied && source == inputs.hudless_source) {
+      CopyHudlessSource(source);
+    }
+    inputs.hudless_source = source;
+    inputs.final_source = source;
     inputs.final_seen = true;
     inputs.final_args = args;
     inputs.draws_after_final = 0u;
@@ -262,12 +291,16 @@ inline void RecordDrawAfterTonemap(reshade::api::command_list* cmd_list, const p
   // The trace is a ring of the frame's last TRACE_DRAW_LIMIT post-tonemap draws, so the final draw and anything drawn
   // after it are always in it.
   if (passthrough::g_framegen_debug >= 0.5f) {
-    inputs.trace[inputs.draws_after_tonemap % inputs.trace.size()] = {.ordinal = inputs.draws_after_tonemap,
-                                                                      .pixel_hash = pixel_hash,
-                                                                      .target = target,
-                                                                      .source = source,
-                                                                      .final_candidate = final_candidate};
+    const passthrough::TraceDraw draw = {.ordinal = inputs.draws_after_tonemap,
+                                         .pixel_hash = pixel_hash,
+                                         .target = target,
+                                         .source = source,
+                                         .final_candidate = final_candidate};
+    inputs.trace[inputs.draws_after_tonemap % inputs.trace.size()] = draw;
     inputs.trace_count = std::min<uint32_t>(inputs.trace_count + 1u, static_cast<uint32_t>(inputs.trace.size()));
+    if (inputs.draws_after_tonemap < inputs.head_trace.size()) {
+      inputs.head_trace[inputs.draws_after_tonemap] = draw;
+    }
   }
   inputs.draws_after_tonemap += 1u;
 }
@@ -317,8 +350,8 @@ inline void OnPresent() {
     replay_failure = "no final draw this frame";
   } else if (inputs.draws_after_final != 0u) {
     replay_failure = "draws after the final draw";
-  } else if (inputs.scene_copy == nullptr) {
-    replay_failure = "no scene copy";
+  } else if (!inputs.scene_copied || inputs.scene_copy_source != inputs.final_source) {
+    replay_failure = "no HUD-less source copy";
   } else if (!inputs.final_views_valid) {
     replay_failure = "final draw had no render target or t0";
   }
@@ -423,6 +456,8 @@ inline void OnPresent() {
     }
   };
   copy_trace(&inputs.last_trace);
+  inputs.last_head_trace = inputs.head_trace;
+  inputs.last_head_count = std::min<uint32_t>(inputs.draws_after_tonemap, static_cast<uint32_t>(inputs.head_trace.size()));
   inputs.last_trace_count = inputs.trace_count;
   inputs.last_draws_after_tonemap = inputs.draws_after_tonemap;
   inputs.last_tonemap_target = reinterpret_cast<uint64_t>(inputs.tonemap_target.Get());
@@ -471,6 +506,7 @@ inline void OnPresent() {
   }
   inputs.tonemap_target.Reset();
   inputs.copy_pending = false;
+  inputs.scene_copied = false;
   inputs.final_seen = false;
   inputs.draws_after_final = 0u;
   inputs.final_views_valid = false;

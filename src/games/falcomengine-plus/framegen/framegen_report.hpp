@@ -27,11 +27,14 @@ inline void CopyReportToClipboard(const char* game) {
                         passthrough::g_dlssg_multiplier, passthrough::g_presenter_vsync, passthrough::g_presenter_view,
                         passthrough::g_framegen_debug);
     text += std::format("[presenter] reason={} size={}x{} format={} color_space={} presented={} last_hr=0x{:08x} failure='{}' "
-                        "failed={} swapchain_streamline={} swapchain_ffx={} child_hwnd={} game_hwnd={}\n",
+                        "failed={} swapchain_streamline={} swapchain_ffx={} child_hwnd={} game_hwnd={} skip_game_present={} "
+                        "game_presents_skipped={} present_hook_failure='{}'\n",
                         passthrough::ReasonName(status.reason), status.width, status.height, static_cast<uint32_t>(status.format),
                         static_cast<uint32_t>(status.color_space), status.presented_frames, status.last_hr, status.failure,
                         state.failed, state.swapchain_from_streamline, state.swapchain_from_ffx,
-                        static_cast<const void*>(state.child_hwnd), static_cast<const void*>(state.game_hwnd));
+                        static_cast<const void*>(state.child_hwnd), static_cast<const void*>(state.game_hwnd),
+                        passthrough::g_skip_game_present >= 0.5f, passthrough::g_game_presents_skipped.load(),
+                        status.present_hook_failure);
     text += std::format("[inputs] hudless_replays={} frames_without_final_draw={} frames_without_tonemap={} replay='{}' "
                         "depth={}x{} format={} source_format={} motion={}x{} format={} generation={} inputs_hr=0x{:08x} "
                         "inputs_failure='{}'\n",
@@ -62,6 +65,9 @@ inline void CopyReportToClipboard(const char* game) {
       }
     };
     append_trace(inputs.last_trace, inputs.last_trace_count, inputs.last_back_buffer, inputs.last_tonemap_target);
+    text += std::format("[first draws after tonemap] traced={} hudless_source=0x{:x}\n", inputs.last_head_count,
+                        inputs.hudless_source);
+    append_trace(inputs.last_head_trace, inputs.last_head_count, inputs.last_back_buffer, inputs.last_tonemap_target);
     text += std::format("[last replay failure] '{}' frame={} reason='{}' draws_after_final={} draws_after_tonemap={} "
                         "back_buffer=0x{:x} tonemap_target=0x{:x} traced={}\n",
                         status.last_replay_failure, state.replay_failure.frame, state.replay_failure.reason,
