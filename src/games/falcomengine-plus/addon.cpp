@@ -57,6 +57,7 @@
 #include "./framegen/framegen_census.hpp"  // FG M0: frame generation census (diagnostic)
 #include "./framegen/framegen_passthrough.hpp"  // FG M2: pass-through presenter (layout A)
 #include "./framegen/framegen_inputs.hpp"  // FG M3: HUD-less replay, depth and motion inputs
+#include "./framegen/framegen_camera.hpp"  // FG M4a: cb_scene camera for frame generation constants
 
 namespace {
 
@@ -8343,6 +8344,7 @@ static void OnPushDescriptorsCapture(
   const bool wantMotionBlurPush = shader_injection.mb_mode > 0.5f;
   // Sun contact shadows read the depth, MRT normal and scene CBV captured below.
   // Local contact shadows need the lighting captures and VBGI's slots 0-2, 4 and 5 (material index, materials, lamp lists).
+  // Frame generation needs the lighting depth and cb_scene captures below.
   if (shader_injection.gtvbao_mode < 0.5f
       && !falcom_world::rtxdi::SceneRequested()
       && !falcom_world::rr::RrRequested()
@@ -8351,7 +8353,8 @@ static void OnPushDescriptorsCapture(
       && !wantTAAMotionPush
       && !wantMotionBlurPush
       && shader_injection.cs_contact_enabled < 0.5f
-      && !LocalContactComputeRunning()) {
+      && !LocalContactComputeRunning()
+      && falcom_framegen::passthrough::g_presenter_enabled < 0.5f) {
     return;
   }
   if (capture_timer.armed) {
@@ -8731,6 +8734,9 @@ static void OnPushDescriptorsCapture(
           d->captured_cbv_live = true;
           d->captured_scene_cbv_frame = d->frame_index;
           d->captured_scene_cbv_view = cbv_views[0];
+          if (falcom_framegen::passthrough::g_presenter_enabled >= 0.5f && IsLightingShader(pixel_hash())) {
+            falcom_framegen::camera::OnLightingSceneCb(buf.handle, buffer_size);
+          }
         }
       }
     }
@@ -11664,9 +11670,9 @@ static bool OnBeforeTonemapDraw(reshade::api::command_list* cmd_list) {
   // FG M3: records the tonemap target and this frame's depth and motion; they are copied once the tonemap drew.
   if (falcom_framegen::passthrough::g_presenter_enabled >= 0.5f) {
     MBMotionRtv4Ensure(dev, d);
-    reshade::api::resource fg_depth = {};
+    reshade::api::resource_view fg_depth = {};
     if (d->captured_depth_live.load() && d->captured_depth_srv.handle != 0u) {
-      fg_depth = dev->get_resource_from_view(d->captured_depth_srv);
+      fg_depth = d->captured_depth_srv;
     }
     reshade::api::resource fg_motion = {};
     if (d->mb_rtv4_live.load() && d->mb_rtv4_owned_srv.handle != 0u) {
@@ -17236,6 +17242,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
       reshade::register_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
       reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
+      if (IsKai()) {
+        falcom_framegen::camera::g_state.prev_view_proj_register = 85;
+      } else if (IsSora2nd()) {
+        falcom_framegen::camera::g_state.prev_view_proj_register = 75;
+      } else if (IsSora1st()) {
+        falcom_framegen::camera::g_state.prev_view_proj_register = 74;
+      }
+      reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
+      reshade::register_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
+      reshade::register_event<reshade::addon_event::update_buffer_region>(falcom_framegen::camera::OnUpdateBufferRegion);
       break;
     case DLL_PROCESS_DETACH:
       s_watchdogStop.store(true);
@@ -17260,6 +17276,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
       reshade::unregister_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
       reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
+      reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
+      reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
+      reshade::unregister_event<reshade::addon_event::update_buffer_region>(falcom_framegen::camera::OnUpdateBufferRegion);
       reshade::unregister_addon(h_module);
       break;
   }
@@ -17343,6 +17362,21 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           if (status.inputs_hr != 0u) {
             ImGui::Text("Inputs failure: 0x%08X %s", status.inputs_hr, status.inputs_failure.c_str());
           }
+          falcom_framegen::camera::Constants camera_constants;
+          uint64_t camera_promotions = 0u;
+          uint64_t camera_rejected = 0u;
+          {
+            const std::shared_lock camera_lock(falcom_framegen::camera::g_state.mutex);
+            camera_constants = falcom_framegen::camera::g_state.current;
+            camera_promotions = falcom_framegen::camera::g_state.promotions;
+            camera_rejected = falcom_framegen::camera::g_state.rejected;
+          }
+          ImGui::Text("Camera: near %.3f, far %.1f, fov %.1f deg, depth %s, jitter %.5f %.5f (promoted %llu, rejected %llu)",
+                      camera_constants.near_plane, camera_constants.far_plane, camera_constants.fov_y * 57.29578f,
+                      (camera_constants.depth_inverted ? "inverted" : "standard"), camera_constants.jitter_x_clip,
+                      camera_constants.jitter_y_clip, static_cast<unsigned long long>(camera_promotions),
+                      static_cast<unsigned long long>(camera_rejected));
+          ImGui::Text("Depth source format: %u", static_cast<uint32_t>(status.depth_source_format));
           return false;
         },
     });

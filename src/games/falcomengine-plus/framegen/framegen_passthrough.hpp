@@ -87,6 +87,7 @@ struct Status {
   uint32_t depth_width = 0u;
   uint32_t depth_height = 0u;
   DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
+  DXGI_FORMAT depth_source_format = DXGI_FORMAT_UNKNOWN;
   uint32_t motion_width = 0u;
   uint32_t motion_height = 0u;
   DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
@@ -123,11 +124,15 @@ struct FrameInputs {
   Microsoft::WRL::ComPtr<ID3D11Texture2D> scene_copy;  // tonemap output before the UI: the replay's t0
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> scene_copy_srv;
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> hudless_rtv;
+  Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depth_uav;
+  Microsoft::WRL::ComPtr<ID3D11ComputeShader> depth_convert_cs;
   uint64_t replayed_frame = UINT64_MAX;
   bool last_replayed = false;
+  // Bumped whenever a shared input is reallocated: frame generation reapplies its options and resets history.
+  uint64_t generation = 0u;
   // Per frame.
   Microsoft::WRL::ComPtr<ID3D11Resource> tonemap_target;
-  Microsoft::WRL::ComPtr<ID3D11Resource> pending_depth;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pending_depth_srv;
   Microsoft::WRL::ComPtr<ID3D11Resource> pending_motion;
   uint32_t tonemap_hash = 0u;
   bool copy_pending = false;

@@ -19,6 +19,7 @@
 
 #include "../../../utils/state.hpp"
 #include "./framegen_passthrough.hpp"
+#include <embed/framegen_depth_convert.h>
 
 namespace falcom_framegen::inputs {
 
@@ -36,6 +37,7 @@ inline HRESULT EnsureSharedInput(passthrough::SharedInput* input, uint32_t width
     WaitPresenterIdle(&state.presenter);
   }
   *input = {};
+  state.inputs.generation += 1u;
   input->width = width;
   input->height = height;
   input->format = format;
@@ -101,9 +103,62 @@ inline void CopyPendingInputs() {
     // Whole subresource 0 at (0, 0): the only copy D3D11 allows from a depth-stencil resource.
     context->CopySubresourceRegion(input->texture.Get(), 0u, 0u, 0u, 0u, source_texture.Get(), 0u, nullptr);
   };
-  copy_input(inputs.pending_depth, &inputs.depth, "share depth");
+  // Depth-stencil formats (D24S8, D32S8) cannot be shared with D3D12, so the depth is converted to R32_FLOAT by a
+  // compute pass reading the game's own depth view. Compute state is saved and restored around it.
+  if (inputs.pending_depth_srv != nullptr) {
+    Microsoft::WRL::ComPtr<ID3D11Resource> depth_resource;
+    inputs.pending_depth_srv->GetResource(depth_resource.GetAddressOf());
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> depth_texture;
+    HRESULT hr = depth_resource.As(&depth_texture);
+    D3D11_TEXTURE2D_DESC depth_desc = {};
+    if (SUCCEEDED(hr)) {
+      depth_texture->GetDesc(&depth_desc);
+      hr = EnsureSharedInput(&inputs.depth, depth_desc.Width, depth_desc.Height, DXGI_FORMAT_R32_FLOAT,
+                             static_cast<UINT>(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS));
+    }
+    Microsoft::WRL::ComPtr<ID3D11Resource> uav_resource;
+    if (SUCCEEDED(hr) && inputs.depth_uav != nullptr) {
+      inputs.depth_uav->GetResource(uav_resource.GetAddressOf());
+    }
+    if (SUCCEEDED(hr) && uav_resource.Get() != static_cast<ID3D11Resource*>(inputs.depth.texture.Get())) {
+      hr = state.device11->CreateUnorderedAccessView(inputs.depth.texture.Get(), nullptr, inputs.depth_uav.ReleaseAndGetAddressOf());
+    }
+    if (SUCCEEDED(hr) && inputs.depth_convert_cs == nullptr) {
+      hr = state.device11->CreateComputeShader(__framegen_depth_convert.data(), __framegen_depth_convert.size(), nullptr,
+                                               inputs.depth_convert_cs.ReleaseAndGetAddressOf());
+    }
+    if (SUCCEEDED(hr)) {
+      ID3D11ComputeShader* game_cs = nullptr;
+      context->CSGetShader(&game_cs, nullptr, nullptr);
+      ID3D11ShaderResourceView* game_cs_srv = nullptr;
+      context->CSGetShaderResources(0u, 1u, &game_cs_srv);
+      ID3D11UnorderedAccessView* game_cs_uav = nullptr;
+      context->CSGetUnorderedAccessViews(0u, 1u, &game_cs_uav);
+      ID3D11ShaderResourceView* const depth_srv = inputs.pending_depth_srv.Get();
+      ID3D11UnorderedAccessView* const depth_uav = inputs.depth_uav.Get();
+      context->CSSetShader(inputs.depth_convert_cs.Get(), nullptr, 0u);
+      context->CSSetShaderResources(0u, 1u, &depth_srv);
+      context->CSSetUnorderedAccessViews(0u, 1u, &depth_uav, nullptr);
+      context->Dispatch((depth_desc.Width + 7u) / 8u, (depth_desc.Height + 7u) / 8u, 1u);
+      context->CSSetShader(game_cs, nullptr, 0u);
+      context->CSSetShaderResources(0u, 1u, &game_cs_srv);
+      context->CSSetUnorderedAccessViews(0u, 1u, &game_cs_uav, nullptr);
+      if (game_cs != nullptr) {
+        game_cs->Release();
+      }
+      if (game_cs_srv != nullptr) {
+        game_cs_srv->Release();
+      }
+      if (game_cs_uav != nullptr) {
+        game_cs_uav->Release();
+      }
+      state.status.depth_source_format = depth_desc.Format;
+    } else {
+      record_failure("convert depth", hr);
+    }
+  }
   copy_input(inputs.pending_motion, &inputs.motion, "share motion");
-  inputs.pending_depth.Reset();
+  inputs.pending_depth_srv.Reset();
   inputs.pending_motion.Reset();
   state.status.depth_width = inputs.depth.width;
   state.status.depth_height = inputs.depth.height;
@@ -114,8 +169,8 @@ inline void CopyPendingInputs() {
 }
 
 // Called by the game's tonemap hook (addon.cpp OnBeforeTonemapDraw) before the tonemap draw runs: records its render
-// target (the scene before the UI) and this frame's depth and motion resources. The copies run once the tonemap drew.
-inline void OnTonemapDraw(reshade::api::command_list* cmd_list, reshade::api::resource depth, reshade::api::resource motion) {
+// target (the scene before the UI) and this frame's depth view and motion resource. The copies run once the tonemap drew.
+inline void OnTonemapDraw(reshade::api::command_list* cmd_list, reshade::api::resource_view depth_view, reshade::api::resource motion) {
   if (passthrough::g_presenter_enabled < 0.5f) return;
   reshade::api::device* const device = cmd_list->get_device();
   if (device->get_api() != reshade::api::device_api::d3d11) return;
@@ -133,7 +188,7 @@ inline void OnTonemapDraw(reshade::api::command_list* cmd_list, reshade::api::re
   if (state.presenter.swapchain == nullptr) return;
   auto& inputs = state.inputs;
   inputs.tonemap_target = reinterpret_cast<ID3D11Resource*>(target.handle);  // NOLINT(performance-no-int-to-ptr)
-  inputs.pending_depth = reinterpret_cast<ID3D11Resource*>(depth.handle);    // NOLINT(performance-no-int-to-ptr)
+  inputs.pending_depth_srv = reinterpret_cast<ID3D11ShaderResourceView*>(depth_view.handle);  // NOLINT(performance-no-int-to-ptr)
   inputs.pending_motion = reinterpret_cast<ID3D11Resource*>(motion.handle);  // NOLINT(performance-no-int-to-ptr)
   inputs.tonemap_hash = tonemap_hash;
   inputs.copy_pending = true;

@@ -1645,9 +1645,9 @@ int wmain(int argc, wchar_t* argv[]) {
   }
 
   if (case_filter == "share-formats") {
-    // M3: which formats the frame-generation inputs can share from D3D11 to the presenter device. Depth is copied in its
-    // typeless source format, motion in R16G16_FLOAT, the HUD-less image in the typeless back-buffer format.
-    constexpr std::array<std::pair<DXGI_FORMAT, UINT>, 9> SHARE_FORMATS = {{
+    // M3: which formats the frame-generation inputs can share from D3D11 to the presenter device. Depth is converted to
+    // R32_FLOAT (UAV + SRV), motion in R16G16_FLOAT, the HUD-less image in the typeless back-buffer format.
+    constexpr std::array<std::pair<DXGI_FORMAT, UINT>, 10> SHARE_FORMATS = {{
         {DXGI_FORMAT_R24G8_TYPELESS, D3D11_BIND_SHADER_RESOURCE},
         {DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_SHADER_RESOURCE},
         {DXGI_FORMAT_R32G8X24_TYPELESS, D3D11_BIND_SHADER_RESOURCE},
@@ -1657,6 +1657,7 @@ int wmain(int argc, wchar_t* argv[]) {
         {DXGI_FORMAT_R16G16B16A16_TYPELESS, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE},
         {DXGI_FORMAT_B8G8R8A8_TYPELESS, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE},
         {DXGI_FORMAT_R8G8B8A8_TYPELESS, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE},
+        {DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS},
     }};
     const D3D_FEATURE_LEVEL feature_level = D3D_FEATURE_LEVEL_11_1;
     Microsoft::WRL::ComPtr<ID3D11Device> device11;
