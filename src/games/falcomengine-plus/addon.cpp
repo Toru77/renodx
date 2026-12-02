@@ -55,6 +55,7 @@
 #include "./world/rtxdi/rtxdi_debug_layout.h"
 #include "./world/world.hpp"  // Phase 0 world-space research module (DevKit-only)
 #include "./world/pt/pt_forward.hpp"  // A74 forward-env export, glass and character reflection binding
+#include "./framegen/framegen_census.hpp"  // FG M0: frame generation census (diagnostic)
 
 namespace {
 
@@ -7896,6 +7897,7 @@ static void OnDestroyDevice(reshade::api::device* device) {
 }
 
 static void OnInitSwapchain(reshade::api::swapchain* sc, bool resize) {
+  falcom_framegen::census::OnInitSwapchain();
   auto* d = sc->get_device()->get_private_data<DeviceData>();
   if (!d) return;
   if (resize) {
@@ -9221,6 +9223,17 @@ static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   auto* d = dev->get_private_data<DeviceData>();
   if (!d) return;
   d->frame_index++;
+  falcom_framegen::census::OnPresent(
+      sc, {.log_enabled = shader_injection.custom_shader_logging >= 0.5f,
+           .game = (IsKai() ? "kai" : (IsSora2nd() ? "sora2nd" : (IsSora1st() ? "sora1st" : "other"))),
+           .frame_index = d->frame_index,
+           .working_width = d->working_width,
+           .working_height = d->working_height,
+           .depth_dims = d->captured_depth_dims,
+           .motion_view = d->mb_rtv4_owned_srv,
+           .rr_requested = falcom_world::rr::RrRequested(),
+           .rr_running = falcom_world::rr::g_rr_running.load(),
+           .rr_reason = falcom_world::rr::RrReasonName(falcom_world::rr::g_rr_reason.load())});
   if (g_dyncube_gpu_timing > 0.5f) {
     const auto now = std::chrono::steady_clock::now();
     // The scheduler's 1/sec line resets the window; when it does not run (DynCube off, menus,
@@ -11639,6 +11652,7 @@ static void OnDrawnDofGather(reshade::api::command_list* cmd_list) {
 static bool OnBeforeTonemapDraw(reshade::api::command_list* cmd_list) {
   if (!cmd_list) return true;
   if (!IsMotionBlurGame()) return true;
+  falcom_framegen::census::RecordDraw(cmd_list, 0u, true);
   auto* dev = cmd_list->get_device();
   if (!dev) return true;
   auto* d = dev->get_private_data<DeviceData>();
@@ -17200,6 +17214,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
       reshade::register_event<reshade::addon_event::destroy_resource_view>(OnDestroyResourceView);
       reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipelineCapture);
+      reshade::register_event<reshade::addon_event::draw>(falcom_framegen::census::OnDraw);
+      reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
       break;
     case DLL_PROCESS_DETACH:
       s_watchdogStop.store(true);
@@ -17219,6 +17235,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
       reshade::unregister_event<reshade::addon_event::destroy_resource_view>(OnDestroyResourceView);
       reshade::unregister_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipelineCapture);
+      reshade::unregister_event<reshade::addon_event::draw>(falcom_framegen::census::OnDraw);
+      reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
       reshade::unregister_addon(h_module);
       break;
   }
