@@ -112,6 +112,10 @@ inline float g_dlssg_ui_recomposition = 1.f;
 // stays untouched, because overlays (the Steam overlay) hook every new swapchain by patching the function its Present
 // slot points to, and a patched shared slot made them hook our function and crash (M10, Sora 2nd).
 inline float g_skip_game_present = 1.f;
+// M14: the presenter's window. Child (M2 layout A) = a child of the game window. Popup = a top-level window owned by the
+// game window over its client area (no taskbar entry, never activated, same input pass-through), to test whether Windows
+// presents it without composition when the child is composed.
+inline float g_presenter_window = 0.f;
 inline std::atomic<void*> g_skip_present_of{nullptr};
 inline std::atomic<HRESULT> g_skipped_present_result{S_OK};
 inline std::atomic<uint64_t> g_game_presents_skipped{0u};
@@ -265,6 +269,26 @@ struct GpuTimerFrame11 {
   bool pending = false;
 };
 
+// M14: the game's own D3D11 frame on the GPU, also with frame generation off. Each frame is stamped at its start (the
+// previous present event), at its first draw and at its present event: between = first draw - start (ReShade's work,
+// the add-on's present-time work, handoff waits, idle), game = present - first draw (the game's frame, plus any mid-frame
+// add-on work). Read GAME_TIMER_FRAMES - 1 presents later with D3D11_ASYNC_GETDATA_DONOTFLUSH: never a flush or a wait.
+inline constexpr uint32_t GAME_TIMER_FRAMES = 4u;
+inline constexpr uint32_t GAME_STAMP_START = 0u;
+inline constexpr uint32_t GAME_STAMP_FIRST_DRAW = 1u;
+inline constexpr uint32_t GAME_STAMP_PRESENT = 2u;
+
+struct GameTimerFrame11 {
+  Microsoft::WRL::ComPtr<ID3D11Query> disjoint;
+  std::array<Microsoft::WRL::ComPtr<ID3D11Query>, 3> stamps;
+  bool begun = false;
+  bool has_first_draw = false;
+  bool pending = false;
+};
+
+// Set by the frame's first stamped draw, cleared at its present: after the first draw, a draw costs one relaxed load.
+inline std::atomic<bool> g_game_frame_open{false};
+
 // What the panel and the log show; width, height, format and color space also identify the swapchain being mirrored.
 struct Status {
   Reason reason = Reason::OFF;
@@ -281,6 +305,12 @@ struct Status {
   std::array<float, GPU_SPAN_COUNT> gpu_span_ms = {};  // smoothed GPU ms per frame: inputs, HUD-less, present work
   float gpu_presenter_copy_ms = 0.f;                   // smoothed GPU ms of the presenter's copy (D3D12)
   uint32_t composition_mode = UINT32_MAX;              // DXGI_FRAME_PRESENTATION_MODE of the presenter, UINT32_MAX = n/a
+  uint32_t media_query_hr = 0u;       // QueryInterface(IDXGISwapChainMedia) on the presenter swapchain
+  uint32_t media_statistics_hr = 0u;  // IDXGISwapChainMedia::GetFrameStatisticsMedia
+  uint32_t frame_statistics_hr = 0u;  // IDXGISwapChain::GetFrameStatistics
+  float game_frame_ms = 0.f;    // smoothed wall time between present events (CPU clock)
+  float game_gpu_ms = 0.f;      // smoothed GPU time, first draw -> present event
+  float game_between_ms = 0.f;  // smoothed GPU time, previous present event -> first draw
   std::string failure;
   std::string present_hook_failure;
   uint64_t hudless_replays = 0u;
@@ -525,12 +555,18 @@ struct State {
   void* game_swapchain = nullptr;
   HWND game_hwnd = nullptr;
   HWND child_hwnd = nullptr;
+  bool window_is_popup = false;  // the kind of child_hwnd
   // Set by a failure; cleared when the setting is turned off or the game swapchain is destroyed, so a failing setup is
   // not retried every frame.
   bool failed = false;
   std::array<GpuTimerFrame11, GPU_TIMER_FRAMES> gpu_timer_frames;
   uint32_t gpu_timer_index = 0u;
   bool gpu_timer_failed = false;
+  std::array<GameTimerFrame11, GAME_TIMER_FRAMES> game_timer_frames;
+  uint32_t game_timer_index = 0u;
+  bool game_timer_failed = false;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> game_timer_context;
+  std::chrono::steady_clock::time_point game_timer_last_present;
   Status status;
   Reason logged_reason = Reason::OFF;
   // The game swapchain's color space, recorded by OnPresent: effect_runtime has no color space getter in ReShade API 18.
@@ -688,7 +724,109 @@ inline void MarkGpuSpan(State* state, GpuSpan span, bool end) {
   }
 }
 
-// The presenter's child window never takes input: mouse and keyboard stay with the game window under it.
+// (Re)creates the game-frame queries for this immediate context. Caller holds g_state.mutex.
+inline bool EnsureGameTimer(State* state, ID3D11DeviceContext* context) {
+  if (state->game_timer_failed) return false;
+  if (state->game_timer_context.Get() == context) return true;
+  Microsoft::WRL::ComPtr<ID3D11Device> device;
+  context->GetDevice(device.GetAddressOf());
+  const D3D11_QUERY_DESC disjoint_desc = {.Query = D3D11_QUERY_TIMESTAMP_DISJOINT, .MiscFlags = 0u};
+  const D3D11_QUERY_DESC stamp_desc = {.Query = D3D11_QUERY_TIMESTAMP, .MiscFlags = 0u};
+  HRESULT hr = S_OK;
+  for (GameTimerFrame11& frame : state->game_timer_frames) {
+    frame = {};
+    if (SUCCEEDED(hr)) {
+      hr = device->CreateQuery(&disjoint_desc, frame.disjoint.GetAddressOf());
+    }
+    for (Microsoft::WRL::ComPtr<ID3D11Query>& stamp : frame.stamps) {
+      if (SUCCEEDED(hr)) {
+        hr = device->CreateQuery(&stamp_desc, stamp.GetAddressOf());
+      }
+    }
+  }
+  state->game_timer_failed = FAILED(hr);
+  state->game_timer_context = (SUCCEEDED(hr) ? Microsoft::WRL::ComPtr<ID3D11DeviceContext>(context) : nullptr);
+  state->game_timer_index = 0u;
+  return SUCCEEDED(hr);
+}
+
+// Opens frame: its disjoint query and its start stamp. Caller holds g_state.mutex.
+inline void BeginGameFrame(State* state, GameTimerFrame11* frame) {
+  state->game_timer_context->Begin(frame->disjoint.Get());
+  state->game_timer_context->End(frame->stamps[GAME_STAMP_START].Get());
+  frame->begun = true;
+  frame->has_first_draw = false;
+  frame->pending = false;
+}
+
+// Called by the add-on's draw hooks (framegen_inputs.hpp OnDraw / OnDrawIndexed) before anything else.
+inline void StampFirstGameDraw(reshade::api::command_list* cmd_list) {
+  if (g_game_frame_open.load(std::memory_order_relaxed)) return;
+  if (cmd_list->get_device()->get_api() != reshade::api::device_api::d3d11) return;
+  auto* const context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());  // NOLINT(performance-no-int-to-ptr)
+  if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+  const std::unique_lock lock(g_state.mutex);
+  if (!EnsureGameTimer(&g_state, context)) return;
+  GameTimerFrame11& frame = g_state.game_timer_frames[g_state.game_timer_index];
+  if (!frame.begun) {
+    BeginGameFrame(&g_state, &frame);
+  }
+  context->End(frame.stamps[GAME_STAMP_FIRST_DRAW].Get());
+  frame.has_first_draw = true;
+  g_game_frame_open.store(true, std::memory_order_relaxed);
+}
+
+// Present event callback, registered before the add-on's own present handler (addon.cpp), so it runs before the HUD-less
+// replay and ReShade's effects: closes this frame, reads the oldest frame without flushing or waiting, opens the next.
+inline void OnGameFramePresent(reshade::api::command_queue* queue, reshade::api::swapchain* /*swapchain*/,
+                               const reshade::api::rect* /*source_rect*/, const reshade::api::rect* /*dest_rect*/,
+                               uint32_t /*dirty_rect_count*/, const reshade::api::rect* /*dirty_rects*/) {
+  if (queue->get_device()->get_api() != reshade::api::device_api::d3d11) return;
+  auto* const context =
+      reinterpret_cast<ID3D11DeviceContext*>(queue->get_immediate_command_list()->get_native());  // NOLINT(performance-no-int-to-ptr)
+  const auto now = std::chrono::steady_clock::now();
+  const std::unique_lock lock(g_state.mutex);
+  g_game_frame_open.store(false, std::memory_order_relaxed);
+  if (g_state.game_timer_last_present != std::chrono::steady_clock::time_point{}) {
+    const auto frame_ms = std::chrono::duration<float, std::milli>(now - g_state.game_timer_last_present).count();
+    g_state.status.game_frame_ms += 0.1f * (frame_ms - g_state.status.game_frame_ms);
+  }
+  g_state.game_timer_last_present = now;
+  if (!EnsureGameTimer(&g_state, context)) return;
+  GameTimerFrame11& frame = g_state.game_timer_frames[g_state.game_timer_index];
+  if (!frame.begun) {
+    BeginGameFrame(&g_state, &frame);
+    return;
+  }
+  if (!frame.has_first_draw) return;  // no game draw since the last present: the frame stays open
+  context->End(frame.stamps[GAME_STAMP_PRESENT].Get());
+  context->End(frame.disjoint.Get());
+  frame.begun = false;
+  frame.pending = true;
+  g_state.game_timer_index = (g_state.game_timer_index + 1u) % GAME_TIMER_FRAMES;
+  GameTimerFrame11& oldest = g_state.game_timer_frames[g_state.game_timer_index];
+  D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint_data = {};
+  bool complete = oldest.pending
+                  && context->GetData(oldest.disjoint.Get(), &disjoint_data, sizeof(disjoint_data),
+                                      D3D11_ASYNC_GETDATA_DONOTFLUSH)
+                         == S_OK
+                  && disjoint_data.Disjoint == FALSE && disjoint_data.Frequency != 0u;
+  std::array<uint64_t, 3> stamps = {};
+  for (size_t stamp = 0u; complete && stamp < stamps.size(); ++stamp) {
+    complete = context->GetData(oldest.stamps[stamp].Get(), &stamps[stamp], sizeof(uint64_t), D3D11_ASYNC_GETDATA_DONOTFLUSH)
+               == S_OK;
+  }
+  if (complete) {
+    const double ticks_to_ms = 1000.0 / static_cast<double>(disjoint_data.Frequency);
+    const auto between_ms = static_cast<float>(static_cast<double>(stamps[GAME_STAMP_FIRST_DRAW] - stamps[GAME_STAMP_START]) * ticks_to_ms);
+    const auto game_ms = static_cast<float>(static_cast<double>(stamps[GAME_STAMP_PRESENT] - stamps[GAME_STAMP_FIRST_DRAW]) * ticks_to_ms);
+    g_state.status.game_between_ms += 0.1f * (between_ms - g_state.status.game_between_ms);
+    g_state.status.game_gpu_ms += 0.1f * (game_ms - g_state.status.game_gpu_ms);
+  }
+  BeginGameFrame(&g_state, &oldest);  // the oldest slot becomes the next frame; results not ready by now are dropped
+}
+
+// The presenter's window (child or owned popup) never takes input: mouse and keyboard stay with the game window under it.
 inline LRESULT CALLBACK ChildWindowProc(HWND hwnd, UINT message, WPARAM w_param, LPARAM l_param) {
   switch (message) {
     case WM_NCHITTEST:
@@ -848,6 +986,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   // The child window must be created and destroyed on the game window's thread (Sora 2nd presents on it).
   const bool on_window_thread = GetWindowThreadProcessId(game_hwnd, nullptr) == GetCurrentThreadId();
   const bool minimized = IsIconic(game_hwnd) != FALSE;
+  const bool game_visible = IsWindowVisible(game_hwnd) != FALSE;
   RECT client_rect = {};
   GetClientRect(game_hwnd, &client_rect);
   const uint32_t width = back_buffer_desc.texture.width;
@@ -906,6 +1045,11 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     set_reason(blocked, S_OK);
     return;
   }
+  // Windows hides an owned popup with a minimized owner, but not with a hidden one; the child follows its parent anyway.
+  if (g_state.window_is_popup && g_state.child_hwnd != nullptr && (minimized || !game_visible)) {
+    ShowWindow(g_state.child_hwnd, SW_HIDE);
+    return;
+  }
   if (minimized) return;
 
   const bool mirrors_swapchain = g_state.presenter.swapchain != nullptr && g_state.game_swapchain == game_swapchain
@@ -916,7 +1060,8 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
                                  && !(FsrfgRequested() && !g_state.ffx_attempted)
                                  && g_state.swapchain_from_ffx == (FsrfgRequested() && g_state.ffx_ready)
                                  && g_state.swapchain_from_streamline
-                                        == (g_state.streamline_factory != nullptr && !(FsrfgRequested() && g_state.ffx_ready));
+                                        == (g_state.streamline_factory != nullptr && !(FsrfgRequested() && g_state.ffx_ready))
+                                 && g_state.window_is_popup == (g_presenter_window >= 0.5f);
   if (!mirrors_swapchain) {
     TeardownSwapchain(&g_state);
     if (g_state.presenter.device == nullptr) {
@@ -1119,9 +1264,25 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       RegisterClassExW(&window_class);
       return module;
     }();
-    g_state.child_hwnd = CreateWindowExW(WS_EX_NOPARENTNOTIFY, CHILD_WINDOW_CLASS, L"",
-                                         WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_CLIPSIBLINGS, 0, 0, client_rect.right,
-                                         client_rect.bottom, game_hwnd, nullptr, window_module, nullptr);
+    g_state.window_is_popup = g_presenter_window >= 0.5f;
+    if (g_state.window_is_popup) {
+      // Owned by the game window: always above it, hidden with it when minimized, destroyed with it. Created on the game's
+      // window thread (on_window_thread), so WM_NCHITTEST's HTTRANSPARENT passes the mouse to the game window beneath and
+      // WS_DISABLED keeps it out of hit testing; never activated, no taskbar or Alt-Tab entry. Not layered (a layered
+      // window is always composed).
+      POINT client_origin = {.x = 0, .y = 0};
+      ClientToScreen(game_hwnd, &client_origin);
+      g_state.child_hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, CHILD_WINDOW_CLASS, L"", WS_POPUP | WS_DISABLED,
+                                           client_origin.x, client_origin.y, client_rect.right, client_rect.bottom, game_hwnd,
+                                           nullptr, window_module, nullptr);
+      if (g_state.child_hwnd != nullptr) {
+        ShowWindow(g_state.child_hwnd, SW_SHOWNOACTIVATE);
+      }
+    } else {
+      g_state.child_hwnd = CreateWindowExW(WS_EX_NOPARENTNOTIFY, CHILD_WINDOW_CLASS, L"",
+                                           WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_CLIPSIBLINGS, 0, 0, client_rect.right,
+                                           client_rect.bottom, game_hwnd, nullptr, window_module, nullptr);
+    }
     if (g_state.child_hwnd == nullptr) {
       fail(Reason::WINDOW_FAILED, HRESULT_FROM_WIN32(GetLastError()));
       return;
@@ -1229,11 +1390,21 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     g_state.status.format = format;
     g_state.status.color_space = color_space;
   }
-  // The child follows the game's client area; DXGI stretches the presenter swapchain to it as it does the game's own.
-  RECT child_rect = {};
-  GetClientRect(g_state.child_hwnd, &child_rect);
-  if (child_rect.right != client_rect.right || child_rect.bottom != client_rect.bottom) {
-    SetWindowPos(g_state.child_hwnd, nullptr, 0, 0, client_rect.right, client_rect.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
+  // The presenter window follows the game's client area (screen coordinates for the popup, parent client for the child);
+  // DXGI stretches the presenter swapchain to it as it does the game's own.
+  POINT client_origin = {.x = 0, .y = 0};
+  ClientToScreen(game_hwnd, &client_origin);
+  RECT presenter_rect = {};
+  GetWindowRect(g_state.child_hwnd, &presenter_rect);
+  if (presenter_rect.left != client_origin.x || presenter_rect.top != client_origin.y
+      || presenter_rect.right - presenter_rect.left != client_rect.right
+      || presenter_rect.bottom - presenter_rect.top != client_rect.bottom) {
+    const POINT position = (g_state.window_is_popup ? client_origin : POINT{.x = 0, .y = 0});
+    SetWindowPos(g_state.child_hwnd, nullptr, position.x, position.y, client_rect.right, client_rect.bottom,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+  if (g_state.window_is_popup && IsWindowVisible(g_state.child_hwnd) == FALSE) {
+    ShowWindow(g_state.child_hwnd, SW_SHOWNOACTIVATE);
   }
   g_state.back_buffer11 = back_buffer11;
   // The frame and this frame's inputs use the set the presenter released two presents ago.
@@ -1774,14 +1945,18 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     g_state.rate_window_shown = 0u;
     g_state.rate_window_ffx_generated = ffx_generated;
     g_state.rate_window_cpu_ms = 0.0;
-    // How the presenter swapchain is presented (IDXGISwapChainMedia). Not every swapchain proxy forwards it.
+    // How the presenter swapchain is presented, with each call's raw result (M13 showed only "unavailable").
     Microsoft::WRL::ComPtr<IDXGISwapChainMedia> swapchain_media;
     DXGI_FRAME_STATISTICS_MEDIA media_statistics = {};
+    const HRESULT media_query_hr = g_state.presenter.swapchain.As(&swapchain_media);
+    const HRESULT media_statistics_hr =
+        (SUCCEEDED(media_query_hr) ? swapchain_media->GetFrameStatisticsMedia(&media_statistics) : media_query_hr);
+    DXGI_FRAME_STATISTICS frame_statistics = {};
+    g_state.status.media_query_hr = static_cast<uint32_t>(media_query_hr);
+    g_state.status.media_statistics_hr = static_cast<uint32_t>(media_statistics_hr);
+    g_state.status.frame_statistics_hr = static_cast<uint32_t>(g_state.presenter.swapchain->GetFrameStatistics(&frame_statistics));
     g_state.status.composition_mode =
-        ((SUCCEEDED(g_state.presenter.swapchain.As(&swapchain_media))
-          && SUCCEEDED(swapchain_media->GetFrameStatisticsMedia(&media_statistics)))
-             ? static_cast<uint32_t>(media_statistics.CompositionMode)
-             : UINT32_MAX);
+        (SUCCEEDED(media_statistics_hr) ? static_cast<uint32_t>(media_statistics.CompositionMode) : UINT32_MAX);
   }
   set_reason(Reason::PRESENTING, S_OK);
 }
