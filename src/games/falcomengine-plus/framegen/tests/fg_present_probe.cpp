@@ -41,10 +41,10 @@ constexpr uint32_t PROBE_HEIGHT = 720u;
 constexpr wchar_t WINDOW_CLASS_NAME[] = L"FalcomFgPresentProbe";
 constexpr const char* USAGE =
     "usage: falcom-fg-present-probe "
-    "[--case all|isolation|second-swapchain|layout-a|layout-b|streamline|ffx|dlssg|ngx-coexist] "
+    "[--case all|isolation|second-swapchain|layout-a|layout-b|streamline|ffx|dlssg|ngx-coexist|ngx-two-devices] "
     "[--layout a|b] [--hdr10] [--borderless] [--extent-cycle] [--dll-dir <path>] [--ffx-preload] [--seconds <n>] "
-    "[--ngx-order sl-first|rr-first] [--base-fps <n>]\n"
-    "  dlssg and ngx-coexist run only when named; they are not part of all. "
+    "[--ngx-order sl-first|rr-first] [--rr-device shared|presenter] [--ngx-identity same|different] [--base-fps <n>]\n"
+    "  dlssg, ngx-coexist and ngx-two-devices run only when named; they are not part of all. "
     "--base-fps caps its real frames (default 60, 0 = uncapped).\n";
 constexpr std::array<std::pair<const char*, wchar_t>, 2> LAYOUT_CASES = {{{"layout-a", L'a'}, {"layout-b", L'b'}}};
 
@@ -208,11 +208,34 @@ void PrintLoadedModules(const char* case_name, std::wstring_view prefix) {
   }
 }
 
+// Last-chance report for a crash inside a runtime (NGX, Streamline): the faulting module and offset, printed before the
+// process dies. stdout is unbuffered (wmain), so the lines before it are the real last steps.
+LONG WINAPI OnUnhandledException(EXCEPTION_POINTERS* exception) {
+  const EXCEPTION_RECORD* record = exception->ExceptionRecord;
+  HMODULE module = nullptr;
+  std::array<wchar_t, 1024> module_path = {};
+  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         static_cast<LPCWSTR>(record->ExceptionAddress), &module)
+      != FALSE) {
+    GetModuleFileNameW(module, module_path.data(), static_cast<DWORD>(module_path.size()));
+  }
+  std::printf("[crash] code=0x%08lx module=%s offset=0x%llx thread=%lu\n", record->ExceptionCode,
+              falcom_framegen::ToUtf8(module_path.data()).c_str(),
+              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(record->ExceptionAddress)
+                                              - reinterpret_cast<uintptr_t>(module)),
+              GetCurrentThreadId());
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
   // Window and swapchain sizes are physical pixels; a DPI-virtualized window is stretched by DWM and always composed.
   const BOOL dpi_aware = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  // Redirected stdout is block-buffered; a runtime crash would drop the last lines, which are the ones that locate it.
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  SetUnhandledExceptionFilter(&OnUnhandledException);
+  std::printf("[probe] main_thread=%lu\n", GetCurrentThreadId());
   std::string case_filter = "all";
   std::filesystem::path dll_directory;
   wchar_t layout = L'a';
@@ -220,6 +243,8 @@ int wmain(int argc, wchar_t* argv[]) {
   bool ffx_preload = false;
   bool borderless = false;
   bool rr_first = false;
+  bool rr_on_presenter = false;
+  bool ngx_same_identity = false;
   bool extent_cycle = false;
   uint32_t base_fps = DLSSG_DEFAULT_BASE_FPS;
   uint32_t seconds = 10u;
@@ -251,6 +276,22 @@ int wmain(int argc, wchar_t* argv[]) {
         return 2;
       }
       rr_first = ngx_order == L"rr-first";
+    } else if (argument == L"--rr-device" && has_value) {
+      index += 1;
+      const std::wstring_view rr_device = argv[index];
+      if (rr_device != L"shared" && rr_device != L"presenter") {
+        std::printf("%s", USAGE);
+        return 2;
+      }
+      rr_on_presenter = rr_device == L"presenter";
+    } else if (argument == L"--ngx-identity" && has_value) {
+      index += 1;
+      const std::wstring_view ngx_identity = argv[index];
+      if (ngx_identity != L"same" && ngx_identity != L"different") {
+        std::printf("%s", USAGE);
+        return 2;
+      }
+      ngx_same_identity = ngx_identity == L"same";
     } else if (argument == L"--extent-cycle") {
       extent_cycle = true;
     } else if (argument == L"--borderless") {
@@ -740,6 +781,180 @@ int wmain(int argc, wchar_t* argv[]) {
     }
   }
 
+  // Q10 RR stand-in, used by ngx-coexist and ngx-two-devices. RR's calls (world/rr/rr_d3d12.hpp), with a log line before
+  // every NGX call so a crash is located by the last line printed.
+  const std::wstring ngx_path = falcom_framegen::ResolveRuntimeDirectory(dll_directory).wstring();
+  const std::array<const wchar_t*, 1> ngx_feature_paths = {ngx_path.c_str()};
+  NVSDK_NGX_FeatureCommonInfo ngx_common_info = {};
+  ngx_common_info.PathListInfo.Path = ngx_feature_paths.data();
+  ngx_common_info.PathListInfo.Length = static_cast<unsigned int>(ngx_feature_paths.size());
+  bool ngx_actions_ok = true;
+  const auto rr_create_objects = [](RrNgxSession* session) -> HRESULT {
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {
+        .Type = D3D12_COMMAND_LIST_TYPE_DIRECT,
+        .Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
+        .Flags = D3D12_COMMAND_QUEUE_FLAG_NONE,
+        .NodeMask = 0u,
+    };
+    HRESULT hr = session->device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(session->queue.GetAddressOf()));
+    if (SUCCEEDED(hr)) {
+      hr = session->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(session->allocator.GetAddressOf()));
+    }
+    if (SUCCEEDED(hr)) {
+      hr = session->device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, session->allocator.Get(), nullptr,
+                                              IID_PPV_ARGS(session->command_list.GetAddressOf()));
+    }
+    if (SUCCEEDED(hr)) {
+      hr = session->command_list->Close();
+    }
+    if (SUCCEEDED(hr)) {
+      hr = session->device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(session->fence.GetAddressOf()));
+    }
+    session->fence_event.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    session->ready = SUCCEEDED(hr) && session->fence_event != nullptr;
+    return hr;
+  };
+  // Records the RayReconstruction CreateFeature with RR's creation parameters on the session's device and waits for it.
+  const auto rr_create_feature = [&](RrNgxSession* session) -> NVSDK_NGX_Result {
+    if (!session->initialized) return NVSDK_NGX_Result_Fail;
+    if (session->feature != nullptr) {
+      std::printf("[ngx] CALL NVSDK_NGX_D3D12_ReleaseFeature device=%p\n", static_cast<void*>(session->device.Get()));
+      session->release_feature(std::exchange(session->feature, nullptr));
+    }
+    if (session->feature_parameters == nullptr) {
+      std::printf("[ngx] CALL NVSDK_NGX_D3D12_AllocateParameters device=%p\n", static_cast<void*>(session->device.Get()));
+      const NVSDK_NGX_Result allocate_result = session->allocate_parameters(&session->feature_parameters);
+      if (NVSDK_NGX_FAILED(allocate_result) || session->feature_parameters == nullptr) return NVSDK_NGX_Result_Fail;
+    }
+    NVSDK_NGX_Parameter* parameters = session->feature_parameters;
+    parameters->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
+    parameters->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
+    parameters->Set(NVSDK_NGX_Parameter_Width, width / 2u);
+    parameters->Set(NVSDK_NGX_Parameter_Height, height / 2u);
+    parameters->Set(NVSDK_NGX_Parameter_OutWidth, width);
+    parameters->Set(NVSDK_NGX_Parameter_OutHeight, height);
+    parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue, static_cast<int>(NVSDK_NGX_PerfQuality_Value_MaxPerf));
+    parameters->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
+                    static_cast<int>(NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
+                                     | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted));
+    parameters->Set(NVSDK_NGX_Parameter_DLSS_Denoise_Mode, static_cast<int>(NVSDK_NGX_DLSS_Denoise_Mode_DLUnified));
+    parameters->Set(NVSDK_NGX_Parameter_DLSS_Roughness_Mode, static_cast<unsigned int>(NVSDK_NGX_DLSS_Roughness_Mode_Packed));
+    parameters->Set(NVSDK_NGX_Parameter_Use_HW_Depth, static_cast<unsigned int>(NVSDK_NGX_DLSS_Depth_Type_HW));
+    parameters->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
+    HRESULT hr = session->allocator->Reset();
+    if (SUCCEEDED(hr)) {
+      hr = session->command_list->Reset(session->allocator.Get(), nullptr);
+    }
+    if (FAILED(hr)) return NVSDK_NGX_Result_Fail;
+    std::printf("[ngx] CALL NVSDK_NGX_D3D12_CreateFeature(RayReconstruction) device=%p\n", static_cast<void*>(session->device.Get()));
+    const NVSDK_NGX_Result create_result =
+        session->create_feature(session->command_list.Get(), NVSDK_NGX_Feature_RayReconstruction, parameters, &session->feature);
+    hr = session->command_list->Close();
+    if (SUCCEEDED(hr)) {
+      std::array<ID3D12CommandList*, 1> command_lists = {session->command_list.Get()};
+      session->queue->ExecuteCommandLists(static_cast<UINT>(command_lists.size()), command_lists.data());
+      session->fence_value += 1u;
+      hr = session->queue->Signal(session->fence.Get(), session->fence_value);
+    }
+    if (SUCCEEDED(hr)) {
+      hr = session->fence->SetEventOnCompletion(session->fence_value, session->fence_event.get());
+    }
+    if (FAILED(hr)) return NVSDK_NGX_Result_Fail;
+    WaitForSingleObject(session->fence_event.get(), INFINITE);
+    std::printf("[ngx] DONE CreateFeature result=0x%08x\n", static_cast<uint32_t>(create_result));
+    return create_result;
+  };
+  // RR's shutdown order (rr_d3d12.hpp Shutdown): capability parameters, feature, feature parameters, Shutdown1.
+  const auto rr_shutdown = [&](RrNgxSession* session) -> NVSDK_NGX_Result {
+    if (!session->initialized) return NVSDK_NGX_Result_Fail;
+    std::printf("[ngx] CALL DestroyParameters/ReleaseFeature device=%p\n", static_cast<void*>(session->device.Get()));
+    if (session->capability_parameters != nullptr) {
+      session->destroy_parameters(std::exchange(session->capability_parameters, nullptr));
+    }
+    if (session->feature != nullptr) {
+      session->release_feature(std::exchange(session->feature, nullptr));
+    }
+    if (session->feature_parameters != nullptr) {
+      session->destroy_parameters(std::exchange(session->feature_parameters, nullptr));
+    }
+    session->initialized = false;
+    std::printf("[ngx] CALL NVSDK_NGX_D3D12_Shutdown1 device=%p\n", static_cast<void*>(session->device.Get()));
+    return session->shutdown1(session->device.Get());
+  };
+  const auto rr_init = [&](RrNgxSession* session, const char* phase_name, const char* project_id) {
+    std::printf("[ngx] BEGIN phase=%s action=rr-init device=%p project=%s\n", phase_name,
+                static_cast<void*>(session->device.Get()), project_id);
+    if (session->ready && session->ngx_module == nullptr) {
+      session->ngx_module = GetModuleHandleW(L"_nvngx.dll");
+      session->ngx_was_loaded = session->ngx_module != nullptr;
+      const HMODULE driver_module = GetModuleHandleW(L"nvwgf2umx.dll");
+      if (session->ngx_module == nullptr && driver_module != nullptr) {
+        std::array<wchar_t, 32768> driver_path = {};
+        const DWORD driver_length = GetModuleFileNameW(driver_module, driver_path.data(), static_cast<DWORD>(driver_path.size()));
+        if (driver_length != 0u && driver_length < driver_path.size()) {
+          std::string load_failure;
+          session->ngx_module = falcom_framegen::LoadModuleFromPath(
+              std::filesystem::path(driver_path.data()).parent_path() / L"_nvngx.dll", &load_failure);
+          if (session->ngx_module == nullptr) {
+            std::printf("[ngx] INFO _nvngx.dll %s\n", load_failure.c_str());
+          }
+        }
+      }
+      if (session->ngx_module != nullptr) {
+        session->init_project_id =
+            reinterpret_cast<NgxD3D12InitProjectIdFn>(GetProcAddress(session->ngx_module, "NVSDK_NGX_D3D12_Init_ProjectID"));
+        session->get_capability_parameters = reinterpret_cast<decltype(session->get_capability_parameters)>(
+            GetProcAddress(session->ngx_module, "NVSDK_NGX_D3D12_GetCapabilityParameters"));
+        session->allocate_parameters = reinterpret_cast<decltype(session->allocate_parameters)>(
+            GetProcAddress(session->ngx_module, "NVSDK_NGX_D3D12_AllocateParameters"));
+        session->destroy_parameters = reinterpret_cast<decltype(session->destroy_parameters)>(
+            GetProcAddress(session->ngx_module, "NVSDK_NGX_D3D12_DestroyParameters"));
+        session->create_feature = reinterpret_cast<decltype(session->create_feature)>(
+            GetProcAddress(session->ngx_module, "NVSDK_NGX_D3D12_CreateFeature"));
+        session->release_feature = reinterpret_cast<decltype(session->release_feature)>(
+            GetProcAddress(session->ngx_module, "NVSDK_NGX_D3D12_ReleaseFeature"));
+        session->shutdown1 =
+            reinterpret_cast<decltype(session->shutdown1)>(GetProcAddress(session->ngx_module, "NVSDK_NGX_D3D12_Shutdown1"));
+        session->d3d11_init_project_id =
+            reinterpret_cast<NgxD3D11InitProjectIdFn>(GetProcAddress(session->ngx_module, "NVSDK_NGX_D3D11_Init_ProjectID"));
+        // nvsdk_ngx.h declares the global NVSDK_NGX_D3D11_Shutdown only as deprecated; the driver still exports it.
+        session->d3d11_shutdown =
+            reinterpret_cast<NgxD3D11ShutdownFn>(GetProcAddress(session->ngx_module, "NVSDK_NGX_D3D11_Shutdown"));
+      }
+      std::printf("[ngx] INFO ngx_module=%d already_loaded=%d\n", static_cast<int>(session->ngx_module != nullptr),
+                  static_cast<int>(session->ngx_was_loaded));
+      PrintLoadedModules("ngx", L"_nvngx");
+    }
+    const bool exports_ready = session->init_project_id != nullptr && session->get_capability_parameters != nullptr
+                               && session->allocate_parameters != nullptr && session->destroy_parameters != nullptr
+                               && session->create_feature != nullptr && session->release_feature != nullptr
+                               && session->shutdown1 != nullptr;
+    NVSDK_NGX_Result init_result = NVSDK_NGX_Result_Fail;
+    if (session->ready && exports_ready) {
+      std::printf("[ngx] CALL NVSDK_NGX_D3D12_Init_ProjectID device=%p\n", static_cast<void*>(session->device.Get()));
+      init_result = session->init_project_id(project_id, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "0.0", ngx_path.c_str(),
+                                             session->device.Get(), NVSDK_NGX_Version_API, &ngx_common_info);
+    }
+    NVSDK_NGX_Result capability_result = NVSDK_NGX_Result_Fail;
+    int available = 0;
+    if (NVSDK_NGX_SUCCEED(init_result)) {
+      session->initialized = true;
+      std::printf("[ngx] CALL NVSDK_NGX_D3D12_GetCapabilityParameters device=%p\n", static_cast<void*>(session->device.Get()));
+      capability_result = session->get_capability_parameters(&session->capability_parameters);
+    }
+    if (NVSDK_NGX_SUCCEED(capability_result) && session->capability_parameters != nullptr) {
+      capability_result = session->capability_parameters->Get(NVSDK_NGX_Parameter_SuperSamplingDenoising_Available, &available);
+    }
+    NVSDK_NGX_Result create_result = NVSDK_NGX_Result_Fail;
+    if (available != 0) {
+      create_result = rr_create_feature(session);
+    }
+    ngx_actions_ok = ngx_actions_ok && NVSDK_NGX_SUCCEED(create_result);
+    std::printf("[ngx] INFO phase=%s action=rr-init init=0x%08x capability=0x%08x available=%d create=0x%08x\n", phase_name,
+                static_cast<uint32_t>(init_result), static_cast<uint32_t>(capability_result), available,
+                static_cast<uint32_t>(create_result));
+  };
+
   if (case_filter == "dlssg" || case_filter == "ngx-coexist") {
     const bool ngx_coexist = case_filter == "ngx-coexist";
     if (ngx_coexist) {
@@ -750,176 +965,22 @@ int wmain(int argc, wchar_t* argv[]) {
       seconds = (std::max)(seconds, static_cast<uint32_t>(2u * EXTENT_CYCLE_SCALES.size()
                                                           * static_cast<size_t>(EXTENT_STEP_DURATION.count())) + 2u);
     }
-    const std::wstring ngx_path = falcom_framegen::ResolveRuntimeDirectory(dll_directory).wstring();
-    const std::array<const wchar_t*, 1> ngx_feature_paths = {ngx_path.c_str()};
-    NVSDK_NGX_FeatureCommonInfo ngx_common_info = {};
-    ngx_common_info.PathListInfo.Path = ngx_feature_paths.data();
-    ngx_common_info.PathListInfo.Length = static_cast<unsigned int>(ngx_feature_paths.size());
     RrNgxSession rr;
-    if (ngx_coexist) {
+    if (ngx_coexist && !rr_on_presenter) {
       HRESULT rr_hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(rr.device.GetAddressOf()));
-      const D3D12_COMMAND_QUEUE_DESC rr_queue_desc = {
-          .Type = D3D12_COMMAND_LIST_TYPE_DIRECT,
-          .Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
-          .Flags = D3D12_COMMAND_QUEUE_FLAG_NONE,
-          .NodeMask = 0u,
-      };
       if (SUCCEEDED(rr_hr)) {
-        rr_hr = rr.device->CreateCommandQueue(&rr_queue_desc, IID_PPV_ARGS(rr.queue.GetAddressOf()));
+        rr_hr = rr_create_objects(&rr);
       }
-      if (SUCCEEDED(rr_hr)) {
-        rr_hr = rr.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(rr.allocator.GetAddressOf()));
-      }
-      if (SUCCEEDED(rr_hr)) {
-        rr_hr = rr.device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, rr.allocator.Get(), nullptr,
-                                             IID_PPV_ARGS(rr.command_list.GetAddressOf()));
-      }
-      if (SUCCEEDED(rr_hr)) {
-        rr_hr = rr.command_list->Close();
-      }
-      if (SUCCEEDED(rr_hr)) {
-        rr_hr = rr.device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(rr.fence.GetAddressOf()));
-      }
-      rr.fence_event.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-      rr.ready = SUCCEEDED(rr_hr) && rr.fence_event != nullptr;
-      std::printf("[ngx-coexist] INFO order=%s rr_device_hr=0x%08lx ready=%d\n", (rr_first ? "rr-first" : "sl-first"),
+      std::printf("[ngx-coexist] INFO order=%s rr_device=shared rr_device_hr=0x%08lx ready=%d\n", (rr_first ? "rr-first" : "sl-first"),
                   static_cast<unsigned long>(rr_hr), static_cast<int>(rr.ready));
     }
-    bool ngx_actions_ok = true;
-    // Records the RayReconstruction CreateFeature with RR's creation parameters on the shared device and waits for it.
-    const auto rr_create_feature = [&]() -> NVSDK_NGX_Result {
-      if (!rr.initialized) return NVSDK_NGX_Result_Fail;
-      if (rr.feature != nullptr) {
-        rr.release_feature(std::exchange(rr.feature, nullptr));
-      }
-      if (rr.feature_parameters == nullptr) {
-        const NVSDK_NGX_Result allocate_result = rr.allocate_parameters(&rr.feature_parameters);
-        if (NVSDK_NGX_FAILED(allocate_result) || rr.feature_parameters == nullptr) return NVSDK_NGX_Result_Fail;
-      }
-      NVSDK_NGX_Parameter* parameters = rr.feature_parameters;
-      parameters->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
-      parameters->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
-      parameters->Set(NVSDK_NGX_Parameter_Width, width / 2u);
-      parameters->Set(NVSDK_NGX_Parameter_Height, height / 2u);
-      parameters->Set(NVSDK_NGX_Parameter_OutWidth, width);
-      parameters->Set(NVSDK_NGX_Parameter_OutHeight, height);
-      parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue, static_cast<int>(NVSDK_NGX_PerfQuality_Value_MaxPerf));
-      parameters->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
-                      static_cast<int>(NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
-                                       | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted));
-      parameters->Set(NVSDK_NGX_Parameter_DLSS_Denoise_Mode, static_cast<int>(NVSDK_NGX_DLSS_Denoise_Mode_DLUnified));
-      parameters->Set(NVSDK_NGX_Parameter_DLSS_Roughness_Mode, static_cast<unsigned int>(NVSDK_NGX_DLSS_Roughness_Mode_Packed));
-      parameters->Set(NVSDK_NGX_Parameter_Use_HW_Depth, static_cast<unsigned int>(NVSDK_NGX_DLSS_Depth_Type_HW));
-      parameters->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
-      HRESULT hr = rr.allocator->Reset();
-      if (SUCCEEDED(hr)) {
-        hr = rr.command_list->Reset(rr.allocator.Get(), nullptr);
-      }
-      if (FAILED(hr)) return NVSDK_NGX_Result_Fail;
-      const NVSDK_NGX_Result create_result =
-          rr.create_feature(rr.command_list.Get(), NVSDK_NGX_Feature_RayReconstruction, parameters, &rr.feature);
-      hr = rr.command_list->Close();
-      if (SUCCEEDED(hr)) {
-        std::array<ID3D12CommandList*, 1> command_lists = {rr.command_list.Get()};
-        rr.queue->ExecuteCommandLists(static_cast<UINT>(command_lists.size()), command_lists.data());
-        rr.fence_value += 1u;
-        hr = rr.queue->Signal(rr.fence.Get(), rr.fence_value);
-      }
-      if (SUCCEEDED(hr)) {
-        hr = rr.fence->SetEventOnCompletion(rr.fence_value, rr.fence_event.get());
-      }
-      if (FAILED(hr)) return NVSDK_NGX_Result_Fail;
-      WaitForSingleObject(rr.fence_event.get(), INFINITE);
-      return create_result;
-    };
-    // RR's shutdown order (rr_d3d12.hpp Shutdown): capability parameters, feature, feature parameters, Shutdown1.
-    const auto rr_shutdown = [&]() -> NVSDK_NGX_Result {
-      if (!rr.initialized) return NVSDK_NGX_Result_Fail;
-      if (rr.capability_parameters != nullptr) {
-        rr.destroy_parameters(std::exchange(rr.capability_parameters, nullptr));
-      }
-      if (rr.feature != nullptr) {
-        rr.release_feature(std::exchange(rr.feature, nullptr));
-      }
-      if (rr.feature_parameters != nullptr) {
-        rr.destroy_parameters(std::exchange(rr.feature_parameters, nullptr));
-      }
-      rr.initialized = false;
-      return rr.shutdown1(rr.device.Get());
-    };
-    const auto rr_init = [&](const char* phase_name) {
-      if (rr.ready && rr.ngx_module == nullptr) {
-        rr.ngx_module = GetModuleHandleW(L"_nvngx.dll");
-        rr.ngx_was_loaded = rr.ngx_module != nullptr;
-        const HMODULE driver_module = GetModuleHandleW(L"nvwgf2umx.dll");
-        if (rr.ngx_module == nullptr && driver_module != nullptr) {
-          std::array<wchar_t, 32768> driver_path = {};
-          const DWORD driver_length = GetModuleFileNameW(driver_module, driver_path.data(), static_cast<DWORD>(driver_path.size()));
-          if (driver_length != 0u && driver_length < driver_path.size()) {
-            std::string load_failure;
-            rr.ngx_module = falcom_framegen::LoadModuleFromPath(
-                std::filesystem::path(driver_path.data()).parent_path() / L"_nvngx.dll", &load_failure);
-            if (rr.ngx_module == nullptr) {
-              std::printf("[ngx-coexist] INFO _nvngx.dll %s\n", load_failure.c_str());
-            }
-          }
-        }
-        if (rr.ngx_module != nullptr) {
-          rr.init_project_id =
-              reinterpret_cast<NgxD3D12InitProjectIdFn>(GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D12_Init_ProjectID"));
-          rr.get_capability_parameters = reinterpret_cast<decltype(rr.get_capability_parameters)>(
-              GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D12_GetCapabilityParameters"));
-          rr.allocate_parameters = reinterpret_cast<decltype(rr.allocate_parameters)>(
-              GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D12_AllocateParameters"));
-          rr.destroy_parameters = reinterpret_cast<decltype(rr.destroy_parameters)>(
-              GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D12_DestroyParameters"));
-          rr.create_feature =
-              reinterpret_cast<decltype(rr.create_feature)>(GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D12_CreateFeature"));
-          rr.release_feature =
-              reinterpret_cast<decltype(rr.release_feature)>(GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D12_ReleaseFeature"));
-          rr.shutdown1 = reinterpret_cast<decltype(rr.shutdown1)>(GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D12_Shutdown1"));
-          rr.d3d11_init_project_id =
-              reinterpret_cast<NgxD3D11InitProjectIdFn>(GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D11_Init_ProjectID"));
-          // nvsdk_ngx.h declares the global NVSDK_NGX_D3D11_Shutdown only as deprecated; the driver still exports it.
-          rr.d3d11_shutdown = reinterpret_cast<NgxD3D11ShutdownFn>(GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D11_Shutdown"));
-        }
-        std::printf("[ngx-coexist] INFO ngx_module=%d already_loaded=%d\n", static_cast<int>(rr.ngx_module != nullptr),
-                    static_cast<int>(rr.ngx_was_loaded));
-        PrintLoadedModules("ngx-coexist", L"_nvngx");
-      }
-      const bool exports_ready = rr.init_project_id != nullptr && rr.get_capability_parameters != nullptr
-                                 && rr.allocate_parameters != nullptr && rr.destroy_parameters != nullptr
-                                 && rr.create_feature != nullptr && rr.release_feature != nullptr && rr.shutdown1 != nullptr;
-      NVSDK_NGX_Result init_result = NVSDK_NGX_Result_Fail;
-      if (rr.ready && exports_ready) {
-        init_result = rr.init_project_id(SORA2ND_NGX_PROJECT_ID, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "0.0", ngx_path.c_str(),
-                                         rr.device.Get(), NVSDK_NGX_Version_API, &ngx_common_info);
-      }
-      NVSDK_NGX_Result capability_result = NVSDK_NGX_Result_Fail;
-      int available = 0;
-      if (NVSDK_NGX_SUCCEED(init_result)) {
-        rr.initialized = true;
-        capability_result = rr.get_capability_parameters(&rr.capability_parameters);
-      }
-      if (NVSDK_NGX_SUCCEED(capability_result) && rr.capability_parameters != nullptr) {
-        capability_result = rr.capability_parameters->Get(NVSDK_NGX_Parameter_SuperSamplingDenoising_Available, &available);
-      }
-      NVSDK_NGX_Result create_result = NVSDK_NGX_Result_Fail;
-      if (available != 0) {
-        create_result = rr_create_feature();
-      }
-      ngx_actions_ok = ngx_actions_ok && NVSDK_NGX_SUCCEED(create_result);
-      std::printf("[ngx-coexist] INFO phase=%s action=rr-init init=0x%08x capability=0x%08x available=%d create=0x%08x\n",
-                  phase_name, static_cast<uint32_t>(init_result), static_cast<uint32_t>(capability_result), available,
-                  static_cast<uint32_t>(create_result));
-    };
     size_t phases_completed = 0u;
     bool phases_ok = true;
     uint64_t phase_presented = 0u;
     uint32_t phase_start_frame = 0u;
     auto phase_start = std::chrono::steady_clock::now();
-    if (ngx_coexist && rr_first) {
-      rr_init("pre-streamline");
+    if (ngx_coexist && rr_first && !rr_on_presenter) {
+      rr_init(&rr, "pre-streamline", SORA2ND_NGX_PROJECT_ID);
     }
     g_streamline_info_log.store(true, std::memory_order_relaxed);
     const falcom_framegen::StreamlineRuntime streamline =
@@ -935,6 +996,17 @@ int wmain(int argc, wchar_t* argv[]) {
         if (FAILED(device_hr)) {
           std::printf("[dlssg] FAIL presenter device %s\n", presenter.failure.c_str());
         } else {
+          // --rr-device presenter: the RR stand-in shares the device Streamline gets (single-device NGX, Option A). In
+          // rr-first it initializes NGX before slSetD3DDevice, which is when Streamline initializes its own.
+          if (ngx_coexist && rr_on_presenter) {
+            rr.device = presenter.device;
+            const HRESULT rr_hr = rr_create_objects(&rr);
+            std::printf("[ngx-coexist] INFO order=%s rr_device=presenter rr_device_hr=0x%08lx ready=%d\n",
+                        (rr_first ? "rr-first" : "sl-first"), static_cast<unsigned long>(rr_hr), static_cast<int>(rr.ready));
+            if (rr_first) {
+              rr_init(&rr, "pre-streamline", SORA2ND_NGX_PROJECT_ID);
+            }
+          }
           const sl::Result device_result = streamline.set_d3d_device(presenter.device.Get());
           // Manual hooking: DLSS-G only tracks a queue created through Streamline's device proxy (Far Cry 6 routes queue
           // creation the same way, farcry6/dlss/fg_factory.hpp HookCreateCommandQueue). The swapchain and every
@@ -1225,14 +1297,15 @@ int wmain(int argc, wchar_t* argv[]) {
                         // rr-first already ran the first RR init before Streamline loaded.
                         const NgxAction action =
                             ((rr_first && phases_completed == 1u) ? NgxAction::NONE : phase_action);
+                        std::printf("[ngx] BEGIN phase=%s\n", phase_name);
                         switch (action) {
                           case NgxAction::NONE:
                             break;
                           case NgxAction::RR_INIT:
-                            rr_init(phase_name);
+                            rr_init(&rr, phase_name, SORA2ND_NGX_PROJECT_ID);
                             break;
                           case NgxAction::RR_SHUTDOWN: {
-                            const NVSDK_NGX_Result shutdown_result = rr_shutdown();
+                            const NVSDK_NGX_Result shutdown_result = rr_shutdown(&rr);
                             ngx_actions_ok = ngx_actions_ok && NVSDK_NGX_SUCCEED(shutdown_result);
                             std::printf("[ngx-coexist] INFO phase=%s action=rr-shutdown1 result=0x%08x\n", phase_name,
                                         static_cast<uint32_t>(shutdown_result));
@@ -1261,7 +1334,7 @@ int wmain(int argc, wchar_t* argv[]) {
                             break;
                           }
                           case NgxAction::RR_RECREATE_FEATURE: {
-                            const NVSDK_NGX_Result recreate_result = rr_create_feature();
+                            const NVSDK_NGX_Result recreate_result = rr_create_feature(&rr);
                             ngx_actions_ok = ngx_actions_ok && NVSDK_NGX_SUCCEED(recreate_result);
                             std::printf("[ngx-coexist] INFO phase=%s action=rr-recreate-feature result=0x%08x\n", phase_name,
                                         static_cast<uint32_t>(recreate_result));
@@ -1333,18 +1406,56 @@ int wmain(int argc, wchar_t* argv[]) {
     }
     if (ngx_coexist) {
       // Streamline is shut down by now: RR's NGX must still create a feature and shut down cleanly.
-      const NVSDK_NGX_Result after_sl_result = rr_create_feature();
+      std::printf("[ngx] BEGIN phase=after-slShutdown\n");
+      const NVSDK_NGX_Result after_sl_result = rr_create_feature(&rr);
       std::printf("[ngx-coexist] INFO action=rr-recreate-after-slShutdown result=0x%08x\n",
                   static_cast<uint32_t>(after_sl_result));
-      const NVSDK_NGX_Result final_shutdown_result = rr_shutdown();
+      const NVSDK_NGX_Result final_shutdown_result = rr_shutdown(&rr);
       std::printf("[ngx-coexist] INFO action=rr-final-shutdown1 result=0x%08x\n",
                   static_cast<uint32_t>(final_shutdown_result));
       const bool pass = phases_completed == NGX_PHASES.size() && phases_ok && ngx_actions_ok
                         && NVSDK_NGX_SUCCEED(after_sl_result) && NVSDK_NGX_SUCCEED(final_shutdown_result);
-      std::printf("[ngx-coexist] %s order=%s phases=%zu/%zu phases_ok=%d actions_ok=%d\n", (pass ? "PASS" : "FAIL"),
+      std::printf("[ngx-coexist] %s order=%s phases=%zu/%zu phases_ok=%d actions_ok=%d rr_device=%s\n", (pass ? "PASS" : "FAIL"),
                   (rr_first ? "rr-first" : "sl-first"), phases_completed, NGX_PHASES.size(), static_cast<int>(phases_ok),
-                  static_cast<int>(ngx_actions_ok));
+                  static_cast<int>(ngx_actions_ok), (rr_on_presenter ? "presenter" : "shared"));
     }
+  }
+
+  if (case_filter == "ngx-two-devices") {
+    // Q10 control without Streamline: NGX contexts on two D3D12 devices in one process, the frame generation presenter's
+    // (ID3D12DeviceFactory) and RR's (D3D12CreateDevice), each with a RayReconstruction feature. --ngx-identity same gives
+    // both the game's project ID; different gives the presenter's the Streamline project ID, as slInit does.
+    falcom_framegen::Presenter isolated_presenter;
+    RrNgxSession isolated_session;
+    RrNgxSession shared_session;
+    HRESULT isolated_hr = falcom_framegen::CreatePresenterDevice(adapter.Get(), &isolated_presenter);
+    if (SUCCEEDED(isolated_hr)) {
+      isolated_session.device = isolated_presenter.device;
+      isolated_hr = rr_create_objects(&isolated_session);
+    }
+    HRESULT shared_hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(shared_session.device.GetAddressOf()));
+    if (SUCCEEDED(shared_hr)) {
+      shared_hr = rr_create_objects(&shared_session);
+    }
+    const char* isolated_project_id = (ngx_same_identity ? SORA2ND_NGX_PROJECT_ID : falcom_framegen::STREAMLINE_PROJECT_ID);
+    std::printf("[ngx-two-devices] INFO isolated_hr=0x%08lx shared_hr=0x%08lx identity=%s\n", static_cast<unsigned long>(isolated_hr),
+                static_cast<unsigned long>(shared_hr), (ngx_same_identity ? "same" : "different"));
+    rr_init(&isolated_session, "isolated-init", isolated_project_id);
+    rr_init(&shared_session, "shared-init", SORA2ND_NGX_PROJECT_ID);
+    std::printf("[ngx] BEGIN phase=isolated-recreate-with-both\n");
+    const NVSDK_NGX_Result both_result = rr_create_feature(&isolated_session);
+    std::printf("[ngx] BEGIN phase=shared-shutdown1\n");
+    const NVSDK_NGX_Result shared_shutdown_result = rr_shutdown(&shared_session);
+    std::printf("[ngx] BEGIN phase=isolated-recreate-after-shared-shutdown\n");
+    const NVSDK_NGX_Result after_shutdown_result = rr_create_feature(&isolated_session);
+    std::printf("[ngx] BEGIN phase=isolated-shutdown1\n");
+    const NVSDK_NGX_Result isolated_shutdown_result = rr_shutdown(&isolated_session);
+    const bool pass = ngx_actions_ok && NVSDK_NGX_SUCCEED(both_result) && NVSDK_NGX_SUCCEED(shared_shutdown_result)
+                      && NVSDK_NGX_SUCCEED(after_shutdown_result) && NVSDK_NGX_SUCCEED(isolated_shutdown_result);
+    std::printf("[ngx-two-devices] %s identity=%s both=0x%08x shared_shutdown1=0x%08x after_shutdown=0x%08x isolated_shutdown1=0x%08x\n",
+                (pass ? "PASS" : "FAIL"), (ngx_same_identity ? "same" : "different"), static_cast<uint32_t>(both_result),
+                static_cast<uint32_t>(shared_shutdown_result), static_cast<uint32_t>(after_shutdown_result),
+                static_cast<uint32_t>(isolated_shutdown_result));
   }
   return 0;
 }
