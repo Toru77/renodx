@@ -21,6 +21,7 @@
 #include "../../../utils/state.hpp"
 #include "./framegen_passthrough.hpp"
 #include <embed/framegen_depth_convert.h>
+#include <embed/framegen_difference.h>
 
 namespace falcom_framegen::inputs {
 
@@ -97,10 +98,7 @@ inline void CopyPendingInputs() {
   auto& inputs = state.inputs;
   inputs.copy_pending = false;
   ID3D11DeviceContext4* const context = state.context11.Get();
-  if (state.consumed_fence11->GetCompletedValue() < state.presenter.frame_fence_value) {
-    state.status.presenter_wait_pending += 1u;
-  }
-  context->Wait(state.consumed_fence11.Get(), state.presenter.frame_fence_value);
+  passthrough::AcquireFrameSlot(&state);
   const auto record_failure = [&state](const char* what, HRESULT hr) {
     state.status.inputs_hr = static_cast<uint32_t>(hr);
     state.status.inputs_failure = what;
@@ -377,6 +375,7 @@ inline void OnPresent() {
   HRESULT hr = S_OK;
   bool replayed = false;
   if (replay_failure == nullptr) {
+    passthrough::AcquireFrameSlot(&state);
     // The HUD-less texture is the typeless member of the back buffer's group, so its view can use the format of the
     // game's own back-buffer view (an sRGB view encodes on write).
     DXGI_FORMAT hudless_format = DXGI_FORMAT_UNKNOWN;
@@ -416,7 +415,6 @@ inline void OnPresent() {
       }
     }
     if (SUCCEEDED(hr)) {
-      context->Wait(state.consumed_fence11.Get(), state.presenter.frame_fence_value);
       ID3D11RenderTargetView* const hudless_rtv = inputs.hudless_rtv.Get();
       ID3D11ShaderResourceView* const scene_srv = inputs.scene_copy_srv.Get();
       context->OMSetRenderTargets(1u, &hudless_rtv, game_dsv);
@@ -474,6 +472,67 @@ inline void OnPresent() {
     inputs.replayed_frame = state.status.presented_frames;
     state.status.hudless_replays += 1u;
     state.status.replay_detail = "ok";
+    // "Difference" view (debug): |frame - HUD-less| x8, so only the UI may light up.
+    const bool difference_format = (state.status.format == DXGI_FORMAT_R10G10B10A2_UNORM
+                                    || state.status.format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    if (passthrough::g_presenter_view >= 1.5f && difference_format) {
+      hr = EnsureSharedInput(&inputs.difference, state.status.width, state.status.height, state.status.format,
+                             static_cast<UINT>(D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE));
+      Microsoft::WRL::ComPtr<ID3D11Resource> difference_resource;
+      if (SUCCEEDED(hr) && inputs.difference_uav != nullptr) {
+        inputs.difference_uav->GetResource(difference_resource.GetAddressOf());
+      }
+      if (SUCCEEDED(hr) && difference_resource.Get() != static_cast<ID3D11Resource*>(inputs.difference.texture.Get())) {
+        hr = state.device11->CreateUnorderedAccessView(inputs.difference.texture.Get(), nullptr,
+                                                       inputs.difference_uav.ReleaseAndGetAddressOf());
+      }
+      if (SUCCEEDED(hr) && inputs.difference_cs == nullptr) {
+        hr = state.device11->CreateComputeShader(__framegen_difference.data(), __framegen_difference.size(), nullptr,
+                                                 inputs.difference_cs.ReleaseAndGetAddressOf());
+      }
+      D3D11_SHADER_RESOURCE_VIEW_DESC difference_srv_desc = {};
+      difference_srv_desc.Format = state.status.format;
+      difference_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      difference_srv_desc.Texture2D.MipLevels = 1u;
+      Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> frame_srv;
+      Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> hudless_srv;
+      if (SUCCEEDED(hr)) {
+        hr = state.device11->CreateShaderResourceView(state.back_buffer11, &difference_srv_desc, frame_srv.GetAddressOf());
+      }
+      if (SUCCEEDED(hr)) {
+        hr = state.device11->CreateShaderResourceView(inputs.hudless.texture.Get(), &difference_srv_desc,
+                                                      hudless_srv.GetAddressOf());
+      }
+      if (SUCCEEDED(hr)) {
+        ID3D11ComputeShader* game_cs = nullptr;
+        context->CSGetShader(&game_cs, nullptr, nullptr);
+        std::array<ID3D11ShaderResourceView*, 2> game_srvs = {};
+        context->CSGetShaderResources(0u, static_cast<UINT>(game_srvs.size()), game_srvs.data());
+        ID3D11UnorderedAccessView* game_uav = nullptr;
+        context->CSGetUnorderedAccessViews(0u, 1u, &game_uav);
+        ID3D11ShaderResourceView* const sources[2] = {frame_srv.Get(), hudless_srv.Get()};
+        ID3D11UnorderedAccessView* const difference_uav = inputs.difference_uav.Get();
+        context->CSSetShader(inputs.difference_cs.Get(), nullptr, 0u);
+        context->CSSetShaderResources(0u, 2u, sources);
+        context->CSSetUnorderedAccessViews(0u, 1u, &difference_uav, nullptr);
+        context->Dispatch((state.status.width + 7u) / 8u, (state.status.height + 7u) / 8u, 1u);
+        context->CSSetShader(game_cs, nullptr, 0u);
+        context->CSSetShaderResources(0u, static_cast<UINT>(game_srvs.size()), game_srvs.data());
+        context->CSSetUnorderedAccessViews(0u, 1u, &game_uav, nullptr);
+        if (game_cs != nullptr) {
+          game_cs->Release();
+        }
+        for (ID3D11ShaderResourceView* game_srv : game_srvs) {
+          if (game_srv != nullptr) {
+            game_srv->Release();
+          }
+        }
+        if (game_uav != nullptr) {
+          game_uav->Release();
+        }
+        inputs.difference_frame = state.status.presented_frames;
+      }
+    }
   } else {
     state.status.replay_detail = std::format("{} (hr=0x{:08x})", replay_failure, static_cast<uint32_t>(hr));
     if (passthrough::HudlessRequested()) {

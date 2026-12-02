@@ -23,6 +23,7 @@
 #include <memory>
 #include <shared_mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../../../utils/directx.hpp"
@@ -94,6 +95,10 @@ inline bool OnReShadeOpenOverlay(reshade::api::effect_runtime* /*runtime*/, bool
 // addon.cpp's motion notes and the motion blur Camera Direction default say cur - prev). Reversed flips both backends.
 inline float g_motion_reversed = 0.f;
 inline float MotionSign() { return g_motion_reversed >= 0.5f ? -1.f : 1.f; }
+
+// Whether the game's motion vectors carry the frame's jitter. The writers add a jitter term (Sora +jitterDiff_g c79,
+// Kai -motionJitterOffset_g c93) whose sign convention is unproven; DLSS-G and FSR are told the same thing.
+inline float g_motion_jittered = 1.f;
 
 // M10/M11: the game's own swapchain is covered by the presenter window. For every frame the presenter showed, its DXGI
 // Present is skipped: ReShade's present events, effects and overlay already ran before it, so only one swapchain presents.
@@ -232,7 +237,7 @@ struct Status {
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   uint32_t last_hr = 0u;
   uint64_t presented_frames = 0u;
-  uint64_t presenter_wait_pending = 0u;
+  uint64_t presenter_wait_pending = 0u;  // D3D11 waits actually issued for a shared set the presenter had not released
   float real_fps = 0.f;    // Presenter presents per second (what external overlays on the game swapchain also show).
   float output_fps = 0.f;  // Frames shown per second, real plus generated.
   float present_cpu_ms = 0.f;  // average CPU time of the presenter's reshade_present work
@@ -320,14 +325,28 @@ struct FrameInputs {
   SharedInput hudless;  // final draw replayed on the pre-UI scene; back-buffer size, typeless back-buffer format
   SharedInput depth;    // internal-resolution depth, source size and format
   SharedInput motion;   // internal-resolution motion vectors (GBuffer RTV4/RTV3), source size and format
+  SharedInput difference;  // "Difference" view source: |frame - HUD-less| x8 (debug, single-buffered)
   Microsoft::WRL::ComPtr<ID3D11Texture2D> scene_copy;  // the final pass's t0 before the frame's first HUD draw into it: the replay's t0
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> scene_copy_srv;
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> hudless_rtv;
   Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depth_uav;
   Microsoft::WRL::ComPtr<ID3D11ComputeShader> depth_convert_cs;
+  Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> difference_uav;
+  Microsoft::WRL::ComPtr<ID3D11ComputeShader> difference_cs;
   uint64_t replayed_frame = UINT64_MAX;
   // Bumped whenever a shared input is reallocated: frame generation reapplies its options and resets history.
   uint64_t generation = 0u;
+  // M12: the spare set of the double-buffered shared inputs. AcquireFrameSlot swaps it with the members above once per
+  // frame, so D3D11 writes one set while the presenter may still read the other.
+  SharedInput spare_hudless;
+  SharedInput spare_depth;
+  SharedInput spare_motion;
+  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> spare_hudless_rtv;
+  Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> spare_depth_uav;
+  // Presenter frame-fence value after the last present that read each set; D3D11 waits for it before rewriting the set.
+  uint64_t release_value = 0u;
+  uint64_t spare_release_value = 0u;
+  uint64_t difference_frame = UINT64_MAX;  // presented_frames value of the last "Difference" dispatch
   // The final pass's t0, learned at each final draw; the next frame copies it before its first HUD draw into it.
   uint64_t hudless_source = 0u;
   uint64_t copied_frame = UINT64_MAX;  // presented_frames value of the last depth/motion copy
@@ -381,6 +400,12 @@ struct State {
   Microsoft::WRL::ComPtr<ID3D11Device5> device11;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context11;
   SharedFrame11 shared;
+  // M12: the spare shared frame texture and its presenter-side opening, swapped with shared.texture and
+  // presenter.shared_texture together with the input sets. slot_frame: presented_frames value of the last swap.
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> shared_spare_texture;
+  UniqueHandle shared_spare_handle;
+  Microsoft::WRL::ComPtr<ID3D12Resource> shared_spare_texture12;
+  uint64_t slot_frame = UINT64_MAX;
   // The presenter's frame fence opened on D3D11 (created with the device, lives with it). The D3D11 queue waits on it
   // before overwriting a shared texture the presenter may still be reading.
   Microsoft::WRL::ComPtr<ID3D11Fence> consumed_fence11;
@@ -410,6 +435,7 @@ struct State {
   bool reflex_low_latency = false;
   bool history_reset = true;
   float applied_motion_sign = 1.f;
+  float applied_motion_jittered = 1.f;
   DlssgReason logged_dlssg_reason = DlssgReason::OFF;
   // M6: AMD FidelityFX frame generation on the presenter device and queue (M5). The loader is loaded on the first FSR
   // request and stays loaded; the swapchain and FG contexts follow the presenter swapchain.
@@ -421,7 +447,8 @@ struct State {
   ffxContext ffx_fg_context = nullptr;
   FfxDispatchCounter ffx_counter;
   ReplayFailure replay_failure;
-  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> ffx_prepare_allocator;
+  std::array<Microsoft::WRL::ComPtr<ID3D12CommandAllocator>, PRESENT_BUFFER_COUNT> ffx_prepare_allocators;
+  std::array<uint64_t, PRESENT_BUFFER_COUNT> ffx_prepare_allocator_values = {};
   Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> ffx_prepare_list;
   Microsoft::WRL::ComPtr<ID3D12Fence> ffx_prepare_fence;
   UniqueHandle ffx_prepare_event;
@@ -448,6 +475,27 @@ struct State {
   void* color_space_swapchain = nullptr;
   reshade::api::color_space game_color_space = reshade::api::color_space::unknown;
 };
+
+// Called before the frame's first D3D11 write to a shared texture (inputs copy, HUD-less replay or frame copy); later
+// calls in the same frame return at once. Swaps in the spare set, then makes the D3D11 queue wait for the presenter's
+// release of it (two presents ago), issuing the wait only when the fence has not passed already. Caller holds the mutex.
+inline void AcquireFrameSlot(State* state) {
+  if (state->slot_frame == state->status.presented_frames) return;
+  state->slot_frame = state->status.presented_frames;
+  auto& inputs = state->inputs;
+  std::swap(inputs.hudless, inputs.spare_hudless);
+  std::swap(inputs.depth, inputs.spare_depth);
+  std::swap(inputs.motion, inputs.spare_motion);
+  std::swap(inputs.hudless_rtv, inputs.spare_hudless_rtv);
+  std::swap(inputs.depth_uav, inputs.spare_depth_uav);
+  std::swap(inputs.release_value, inputs.spare_release_value);
+  std::swap(state->shared.texture, state->shared_spare_texture);
+  std::swap(state->presenter.shared_texture, state->shared_spare_texture12);
+  if (state->consumed_fence11->GetCompletedValue() < inputs.release_value) {
+    state->status.presenter_wait_pending += 1u;
+    state->context11->Wait(state->consumed_fence11.Get(), inputs.release_value);
+  }
+}
 
 inline State g_state;
 
@@ -526,6 +574,10 @@ inline void TeardownSwapchain(State* state) {
   }
   state->child_hwnd = nullptr;
   state->shared = {};
+  state->shared_spare_texture.Reset();
+  state->shared_spare_handle.reset();
+  state->shared_spare_texture12.Reset();
+  state->slot_frame = UINT64_MAX;
   state->inputs = {};
   state->back_buffer11 = nullptr;
   state->game_swapchain = nullptr;
@@ -828,13 +880,15 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       g_state.ffx_attempted = true;
       g_state.ffx = LoadFfx({}, false);
       HRESULT ffx_hr = (g_state.ffx.failure.empty() ? S_OK : E_FAIL);
-      if (SUCCEEDED(ffx_hr)) {
+      for (auto& allocator : g_state.ffx_prepare_allocators) {
+        if (FAILED(ffx_hr)) break;
         ffx_hr = g_state.presenter.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                                                  IID_PPV_ARGS(g_state.ffx_prepare_allocator.GetAddressOf()));
+                                                                  IID_PPV_ARGS(allocator.GetAddressOf()));
       }
       if (SUCCEEDED(ffx_hr)) {
-        ffx_hr = g_state.presenter.device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, g_state.ffx_prepare_allocator.Get(),
-                                                             nullptr, IID_PPV_ARGS(g_state.ffx_prepare_list.GetAddressOf()));
+        ffx_hr = g_state.presenter.device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                             g_state.ffx_prepare_allocators[0].Get(), nullptr,
+                                                             IID_PPV_ARGS(g_state.ffx_prepare_list.GetAddressOf()));
       }
       if (SUCCEEDED(ffx_hr)) {
         ffx_hr = g_state.ffx_prepare_list->Close();
@@ -936,6 +990,9 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
             .flags = (depth_inverted ? static_cast<uint32_t>(FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED) : 0u)
                      | (color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
                             ? static_cast<uint32_t>(FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE)
+                            : 0u)
+                     | (g_motion_jittered >= 0.5f
+                            ? static_cast<uint32_t>(FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION)
                             : 0u),
             .displaySize = {.width = width, .height = height},
             .maxRenderSize = {.width = width, .height = height},
@@ -961,6 +1018,15 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     if (SUCCEEDED(hr)) {
       hr = OpenSharedFrame(g_state.shared.texture_handle.get(), g_state.shared.fence_handle.get(), &g_state.presenter);
     }
+    if (SUCCEEDED(hr)) {
+      hr = CreateSharedTexture11(g_state.device11.Get(), width, height, format,
+                                 static_cast<UINT>(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE),
+                                 &g_state.shared_spare_texture, &g_state.shared_spare_handle);
+    }
+    if (SUCCEEDED(hr)) {
+      hr = g_state.presenter.device->OpenSharedHandle(g_state.shared_spare_handle.get(),
+                                                      IID_PPV_ARGS(g_state.shared_spare_texture12.ReleaseAndGetAddressOf()));
+    }
     if (FAILED(hr)) {
       fail(Reason::SHARED_FRAME_FAILED, hr);
       return;
@@ -979,16 +1045,14 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     SetWindowPos(g_state.child_hwnd, nullptr, 0, 0, client_rect.right, client_rect.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
   }
   g_state.back_buffer11 = back_buffer11;
-  // The presenter may still be copying last frame's shared textures: the D3D11 queue waits for its last present first.
-  if (g_state.consumed_fence11->GetCompletedValue() < g_state.presenter.frame_fence_value) {
-    g_state.status.presenter_wait_pending += 1u;
-  }
-  g_state.context11->Wait(g_state.consumed_fence11.Get(), g_state.presenter.frame_fence_value);
+  // The frame and this frame's inputs use the set the presenter released two presents ago.
+  AcquireFrameSlot(&g_state);
   g_state.context11->CopyResource(g_state.shared.texture.Get(), back_buffer11);
   g_state.shared.fence_value += 1u;
   HRESULT present_hr = g_state.context11->Signal(g_state.shared.fence.Get(), g_state.shared.fence_value);
   g_state.context11->Flush();
-  for (SharedInput* input : {&g_state.inputs.hudless, &g_state.inputs.depth, &g_state.inputs.motion}) {
+  for (SharedInput* input :
+       {&g_state.inputs.hudless, &g_state.inputs.depth, &g_state.inputs.motion, &g_state.inputs.difference}) {
     if (input->texture == nullptr || input->texture12 != nullptr || input->open_failed) continue;
     const HRESULT open_hr = g_state.presenter.device->OpenSharedHandle(input->handle.get(), IID_PPV_ARGS(input->texture12.GetAddressOf()));
     if (FAILED(open_hr)) {
@@ -1004,8 +1068,12 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
                                && g_state.inputs.replayed_frame == g_state.status.presented_frames
                                && g_state.inputs.hudless.texture12 != nullptr;
   g_state.status.hudless_presented = present_hudless;
+  const bool present_difference = g_presenter_view >= 1.5f && !g_overlay_open.load(std::memory_order_relaxed)
+                                  && g_state.inputs.difference_frame == g_state.status.presented_frames
+                                  && g_state.inputs.difference.texture12 != nullptr;
   ID3D12Resource* const present_source =
-      (present_hudless ? g_state.inputs.hudless.texture12.Get() : g_state.presenter.shared_texture.Get());
+      (present_difference ? g_state.inputs.difference.texture12.Get()
+                          : (present_hudless ? g_state.inputs.hudless.texture12.Get() : g_state.presenter.shared_texture.Get()));
   // The frame's camera, taken once by whichever frame generation backend presents this frame.
   const auto take_camera_frame = []() {
     const std::unique_lock camera_lock(camera::g_state.mutex);
@@ -1017,8 +1085,9 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   // generation keeps running on depth, motion and camera, without the HUD-less input for that frame.
   const bool hudless_ready = g_state.inputs.replayed_frame == g_state.status.presented_frames
                              && g_state.inputs.hudless.texture12 != nullptr;
-  if (g_state.applied_motion_sign != MotionSign()) {
+  if (g_state.applied_motion_sign != MotionSign() || g_state.applied_motion_jittered != g_motion_jittered) {
     g_state.applied_motion_sign = MotionSign();
+    g_state.applied_motion_jittered = g_motion_jittered;
     g_state.history_reset = true;
   }
   // DLSS Frame Generation (Streamline, manual hooking, as in the M1b probe). The frame's token was taken at the end of
@@ -1070,7 +1139,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       constants.depthInverted = (camera_frame.depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse);
       constants.cameraMotionIncluded = sl::Boolean::eTrue;
       constants.motionVectors3D = sl::Boolean::eFalse;
-      constants.motionVectorsJittered = sl::Boolean::eTrue;
+      constants.motionVectorsJittered = (g_motion_jittered >= 0.5f ? sl::Boolean::eTrue : sl::Boolean::eFalse);
       constants.reset = (g_state.history_reset ? sl::Boolean::eTrue : sl::Boolean::eFalse);
       g_state.history_reset = false;
       // Shared inputs stay in COMMON; nativeFormat is the view format (the HUD-less texture is typeless).
@@ -1209,12 +1278,15 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     };
     g_state.status.fsrfg_configure_result = g_state.ffx.configure(&g_state.ffx_fg_context, &configure.header);
     if (inputs_complete) {
-      if (g_state.ffx_prepare_fence->GetCompletedValue() < g_state.ffx_prepare_fence_value) {
-        g_state.ffx_prepare_fence->SetEventOnCompletion(g_state.ffx_prepare_fence_value, g_state.ffx_prepare_event.get());
+      // Three allocators in turn: the CPU waits only if the one it reuses is still in use three prepares later.
+      const size_t prepare_index = static_cast<size_t>(g_state.ffx_frame_id % PRESENT_BUFFER_COUNT);
+      const uint64_t prepare_release = g_state.ffx_prepare_allocator_values[prepare_index];
+      if (g_state.ffx_prepare_fence->GetCompletedValue() < prepare_release) {
+        g_state.ffx_prepare_fence->SetEventOnCompletion(prepare_release, g_state.ffx_prepare_event.get());
         WaitForSingleObject(g_state.ffx_prepare_event.get(), INFINITE);
       }
-      g_state.ffx_prepare_allocator->Reset();
-      g_state.ffx_prepare_list->Reset(g_state.ffx_prepare_allocator.Get(), nullptr);
+      g_state.ffx_prepare_allocators[prepare_index]->Reset();
+      g_state.ffx_prepare_list->Reset(g_state.ffx_prepare_allocators[prepare_index].Get(), nullptr);
       const auto now = std::chrono::steady_clock::now();
       const float frame_time_ms =
           std::clamp(std::chrono::duration<float, std::milli>(now - g_state.ffx_last_frame_time).count(), 1.f, 100.f);
@@ -1255,6 +1327,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       g_state.presenter.queue->ExecuteCommandLists(static_cast<UINT>(prepare_lists.size()), prepare_lists.data());
       g_state.ffx_prepare_fence_value += 1u;
       g_state.presenter.queue->Signal(g_state.ffx_prepare_fence.Get(), g_state.ffx_prepare_fence_value);
+      g_state.ffx_prepare_allocator_values[prepare_index] = g_state.ffx_prepare_fence_value;
     }
   }
   FsrfgReason fsrfg_reason = FsrfgReason::OFF;
@@ -1288,6 +1361,8 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     fail(Reason::PRESENT_FAILED, present_hr);
     return;
   }
+  // This present (and the generation work queued before it) read the current set: it is free once the frame fence passes.
+  g_state.inputs.release_value = g_state.presenter.frame_fence_value;
   uint32_t frames_shown = 1u;
   if (streamline_ready && g_state.swapchain_from_streamline) {
     if (frame_token != nullptr) {

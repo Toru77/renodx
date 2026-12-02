@@ -17370,8 +17370,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "before the UI, also while frame generation runs: the UI and ReShade effects are missing by design, "
                    "colors and brightness must match Frame. Frames whose final pass could not be replayed show Frame. It "
                    "shows only while the ReShade overlay is closed, so opening the overlay always brings back the frame and "
-                   "this menu.",
-        .labels = {"Frame", "HUD-less"},
+                   "this menu. Difference = |frame - HUD-less| x8: only the UI may light up; any lit world pixel is treated "
+                   "as UI by frame generation (a ghosting source).",
+        .labels = {"Frame", "HUD-less", "Difference"},
         .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -17384,6 +17385,19 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "Debug. The direction of the game's motion vectors handed to DLSS-G and FSR FG. Pan the camera with frame "
                    "generation on: the wrong direction smears and ghosts the whole picture, the right one is clean.",
         .labels = {"Game", "Reversed"},
+        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 1.5f; },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenMotionJitter",
+        .binding = &falcom_framegen::passthrough::g_motion_jittered,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Motion vector jitter",
+        .section = "Frame Generation",
+        .tooltip = "Debug. Whether the game's motion vectors include the camera jitter. Pan slowly with frame generation on: "
+                   "the wrong value shimmers and ghosts moving edges. FSR applies a change after switching the frame generation "
+                   "mode.",
+        .labels = {"Unjittered", "Jittered"},
         .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 1.5f; },
     });
     settings.push_back(new renodx::utils::settings::Setting{
