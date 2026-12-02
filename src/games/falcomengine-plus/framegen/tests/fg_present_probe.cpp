@@ -29,6 +29,8 @@
 #include "../amd/ffx/framegeneration/include/ffx_framegeneration.h"
 #include "../amd/ffx/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
 #include "../nvidia/streamline/include/sl_dlss_g.h"
+#include "../nvidia/streamline/include/sl_pcl.h"
+#include "../nvidia/streamline/include/sl_reflex.h"
 
 namespace {
 
@@ -36,9 +38,20 @@ constexpr uint32_t PROBE_WIDTH = 1280u;
 constexpr uint32_t PROBE_HEIGHT = 720u;
 constexpr wchar_t WINDOW_CLASS_NAME[] = L"FalcomFgPresentProbe";
 constexpr const char* USAGE =
-    "usage: falcom-fg-present-probe [--case all|isolation|second-swapchain|layout-a|layout-b|streamline|ffx] "
-    "[--layout a|b] [--hdr10] [--dll-dir <path>] [--ffx-preload] [--seconds <n>]\n";
+    "usage: falcom-fg-present-probe [--case all|isolation|second-swapchain|layout-a|layout-b|streamline|ffx|dlssg] "
+    "[--layout a|b] [--hdr10] [--borderless] [--dll-dir <path>] [--ffx-preload] [--seconds <n>]\n"
+    "  dlssg runs only when named; it is not part of all.\n";
 constexpr std::array<std::pair<const char*, wchar_t>, 2> LAYOUT_CASES = {{{"layout-a", L'a'}, {"layout-b", L'b'}}};
+
+// DLSS-G is switched on after this many complete tagged frames (Far Cry 6 waits for 8 complete input frames).
+constexpr uint32_t DLSSG_WARMUP_FRAMES = 8u;
+// With one generated frame per real frame, about two frames reach the display per real frame.
+constexpr double DLSSG_MIN_PRESENT_RATIO = 1.8;
+
+// Points in a probe frame where a case's per-frame hook runs (see run_layout).
+enum class FrameStage : uint8_t { BEFORE_RENDER,
+                                  BEFORE_PRESENT,
+                                  AFTER_PRESENT };
 
 std::atomic<uint32_t> g_top_mouse_messages{0u};
 std::atomic<uint32_t> g_top_key_messages{0u};
@@ -124,11 +137,14 @@ void PrintLoadedModules(const char* case_name, std::wstring_view prefix) {
 }  // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
+  // Window and swapchain sizes are physical pixels; a DPI-virtualized window is stretched by DWM and always composed.
+  const BOOL dpi_aware = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   std::string case_filter = "all";
   std::filesystem::path dll_directory;
   wchar_t layout = L'a';
   bool hdr10 = false;
   bool ffx_preload = false;
+  bool borderless = false;
   uint32_t seconds = 10u;
   for (int index = 1; index < argc; ++index) {
     const std::wstring_view argument = argv[index];
@@ -147,6 +163,8 @@ int wmain(int argc, wchar_t* argv[]) {
       seconds = static_cast<uint32_t>(std::wcstoul(argv[index], nullptr, 10));
     } else if (argument == L"--hdr10") {
       hdr10 = true;
+    } else if (argument == L"--borderless") {
+      borderless = true;
     } else if (argument == L"--ffx-preload") {
       ffx_preload = true;
     } else {
@@ -158,12 +176,27 @@ int wmain(int argc, wchar_t* argv[]) {
     std::printf("%s", USAGE);
     return 2;
   }
+  uint32_t width = PROBE_WIDTH;
+  uint32_t height = PROBE_HEIGHT;
+  RECT monitor_rect = {};
+  if (borderless) {
+    MONITORINFO monitor_info = {.cbSize = sizeof(MONITORINFO)};
+    const HMONITOR primary_monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (GetMonitorInfoW(primary_monitor, &monitor_info) == FALSE) {
+      std::printf("[probe] FAIL GetMonitorInfoW error=%lu\n", GetLastError());
+      return 1;
+    }
+    monitor_rect = monitor_info.rcMonitor;
+    width = static_cast<uint32_t>(monitor_rect.right - monitor_rect.left);
+    height = static_cast<uint32_t>(monitor_rect.bottom - monitor_rect.top);
+  }
   const auto run_case = [&](std::string_view name) { return case_filter == "all" || case_filter == name; };
   const DXGI_FORMAT format = (hdr10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM);
   const DXGI_COLOR_SPACE_TYPE color_space =
       (hdr10 ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-  std::printf("[probe] format=%u color_space=%u layout=%lc seconds=%u\n", static_cast<uint32_t>(format),
-              static_cast<uint32_t>(color_space), static_cast<wint_t>(layout), seconds);
+  std::printf("[probe] format=%u color_space=%u layout=%lc seconds=%u borderless=%d width=%u height=%u dpi_aware=%d\n",
+              static_cast<uint32_t>(format), static_cast<uint32_t>(color_space), static_cast<wint_t>(layout), seconds,
+              static_cast<int>(borderless), width, height, static_cast<int>(dpi_aware));
 
   Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
   HRESULT hr = CreateDXGIFactory2(0u, IID_PPV_ARGS(factory.GetAddressOf()));
@@ -200,20 +233,27 @@ int wmain(int argc, wchar_t* argv[]) {
   }
 
   const auto create_layout_windows = [&](wchar_t window_layout) {
-    RECT window_rect = {0, 0, static_cast<LONG>(PROBE_WIDTH), static_cast<LONG>(PROBE_HEIGHT)};
-    AdjustWindowRect(&window_rect, WS_OVERLAPPEDWINDOW, FALSE);
     LayoutWindows windows = {};
-    windows.top = CreateWindowExW(0u, WINDOW_CLASS_NAME, L"falcom-fg-present-probe", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                                  CW_USEDEFAULT, CW_USEDEFAULT, window_rect.right - window_rect.left,
-                                  window_rect.bottom - window_rect.top, nullptr, nullptr, instance, nullptr);
+    if (borderless) {
+      // Sora 2nd's window: WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS (0x94000000) covering the whole monitor.
+      windows.top = CreateWindowExW(0u, WINDOW_CLASS_NAME, L"falcom-fg-present-probe", WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS,
+                                    monitor_rect.left, monitor_rect.top, static_cast<int>(width), static_cast<int>(height),
+                                    nullptr, nullptr, instance, nullptr);
+    } else {
+      RECT window_rect = {0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+      AdjustWindowRect(&window_rect, WS_OVERLAPPEDWINDOW, FALSE);
+      windows.top = CreateWindowExW(0u, WINDOW_CLASS_NAME, L"falcom-fg-present-probe", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                    CW_USEDEFAULT, CW_USEDEFAULT, window_rect.right - window_rect.left,
+                                    window_rect.bottom - window_rect.top, nullptr, nullptr, instance, nullptr);
+    }
     if (window_layout == L'a') {
-      windows.child = CreateWindowExW(0u, WINDOW_CLASS_NAME, L"", WS_CHILD | WS_VISIBLE, 0, 0, static_cast<int>(PROBE_WIDTH),
-                                      static_cast<int>(PROBE_HEIGHT), windows.top, nullptr, instance, nullptr);
+      windows.child = CreateWindowExW(0u, WINDOW_CLASS_NAME, L"", WS_CHILD | WS_VISIBLE, 0, 0, static_cast<int>(width),
+                                      static_cast<int>(height), windows.top, nullptr, instance, nullptr);
       windows.presenter_hwnd = windows.child;
       windows.game_hwnd = windows.top;
     } else {
-      windows.hidden = CreateWindowExW(0u, WINDOW_CLASS_NAME, L"", WS_OVERLAPPEDWINDOW, 0, 0, static_cast<int>(PROBE_WIDTH),
-                                       static_cast<int>(PROBE_HEIGHT), nullptr, nullptr, instance, nullptr);
+      windows.hidden = CreateWindowExW(0u, WINDOW_CLASS_NAME, L"", WS_OVERLAPPEDWINDOW, 0, 0, static_cast<int>(width),
+                                       static_cast<int>(height), nullptr, nullptr, instance, nullptr);
       windows.presenter_hwnd = windows.top;
       windows.game_hwnd = windows.hidden;
     }
@@ -242,8 +282,8 @@ int wmain(int argc, wchar_t* argv[]) {
       game_hr = context.As(&game->context);
     }
     const DXGI_SWAP_CHAIN_DESC1 swapchain_desc = {
-        .Width = PROBE_WIDTH,
-        .Height = PROBE_HEIGHT,
+        .Width = width,
+        .Height = height,
         .Format = format,
         .Stereo = FALSE,
         .SampleDesc = {.Count = 1u, .Quality = 0u},
@@ -266,8 +306,8 @@ int wmain(int argc, wchar_t* argv[]) {
       game_hr = swapchain3->SetColorSpace1(color_space);
     }
     const D3D11_TEXTURE2D_DESC texture_desc = {
-        .Width = PROBE_WIDTH,
-        .Height = PROBE_HEIGHT,
+        .Width = width,
+        .Height = height,
         .MipLevels = 1u,
         .ArraySize = 1u,
         .Format = format,
@@ -306,8 +346,11 @@ int wmain(int argc, wchar_t* argv[]) {
 
   // Presents for `seconds`: the D3D11 "game" clears the shared texture to a cycling color, signals the shared fence and
   // presents its own swapchain on game_hwnd, as the game would; the presenter copies that frame into its swapchain on
-  // presenter_hwnd. Reports the first failing HRESULTs and how much input reached the top-level window.
-  const auto run_layout = [&](const char* case_name, const LayoutWindows& windows, falcom_framegen::Presenter* presenter) {
+  // presenter_hwnd. on_frame(frame, stage) runs at each FrameStage of every frame; the DLSS-G case drives Streamline from
+  // it. Reports the first failing HRESULTs and how much input reached the top-level window.
+  const auto no_frame_hook = [](uint32_t, FrameStage) {};
+  const auto run_layout = [&](const char* case_name, const LayoutWindows& windows, falcom_framegen::Presenter* presenter,
+                              const auto& on_frame) {
     GameFrame game;
     HRESULT layout_hr = create_game_frame(windows.game_hwnd, &game);
     if (SUCCEEDED(layout_hr)) {
@@ -331,6 +374,7 @@ int wmain(int argc, wchar_t* argv[]) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
       }
+      on_frame(frames, FrameStage::BEFORE_RENDER);
       const float level = static_cast<float>(frames % 120u) / 119.f;
       const std::array<float, 4> clear_color = {level, 0.25f, 1.f - level, 1.f};
       game.context->ClearRenderTargetView(game.shared_render_target.Get(), clear_color.data());
@@ -341,8 +385,10 @@ int wmain(int argc, wchar_t* argv[]) {
       if (FAILED(game_present_hr) && SUCCEEDED(first_game_present_hr)) {
         first_game_present_hr = game_present_hr;
       }
+      on_frame(frames, FrameStage::BEFORE_PRESENT);
       presenter_hr = falcom_framegen::PresentSharedFrame(game.fence_value, 0u, presenter);
       if (FAILED(presenter_hr)) break;
+      on_frame(frames, FrameStage::AFTER_PRESENT);
       frames += 1u;
     }
     falcom_framegen::WaitPresenterIdle(presenter);
@@ -379,7 +425,7 @@ int wmain(int argc, wchar_t* argv[]) {
       falcom_framegen::Presenter presenter;
       HRESULT presenter_hr = falcom_framegen::CreatePresenterDevice(adapter.Get(), &presenter);
       if (SUCCEEDED(game_hr) && SUCCEEDED(presenter_hr)) {
-        presenter_hr = falcom_framegen::CreatePresenterSwapchain(factory.Get(), windows.top, PROBE_WIDTH, PROBE_HEIGHT, format,
+        presenter_hr = falcom_framegen::CreatePresenterSwapchain(factory.Get(), windows.top, width, height, format,
                                                                  color_space, &presenter);
       }
       // DXGI allows one flip-model swapchain per window; a failure (E_ACCESSDENIED) is the expected result.
@@ -398,11 +444,11 @@ int wmain(int argc, wchar_t* argv[]) {
       falcom_framegen::Presenter presenter;
       HRESULT layout_hr = falcom_framegen::CreatePresenterDevice(adapter.Get(), &presenter);
       if (SUCCEEDED(layout_hr)) {
-        layout_hr = falcom_framegen::CreatePresenterSwapchain(factory.Get(), windows.presenter_hwnd, PROBE_WIDTH, PROBE_HEIGHT,
+        layout_hr = falcom_framegen::CreatePresenterSwapchain(factory.Get(), windows.presenter_hwnd, width, height,
                                                               format, color_space, &presenter);
       }
       if (SUCCEEDED(layout_hr)) {
-        run_layout(case_name, windows, &presenter);
+        run_layout(case_name, windows, &presenter, no_frame_hook);
       } else {
         std::printf("[%s] FAIL presenter hr=0x%08lx failure=%s\n", case_name, static_cast<unsigned long>(layout_hr),
                     presenter.failure.c_str());
@@ -447,12 +493,12 @@ int wmain(int argc, wchar_t* argv[]) {
           if (streamline_factory == nullptr) {
             std::printf("[streamline] FAIL slUpgradeInterface(factory)=%d\n", static_cast<int>(upgrade_result));
           } else {
-            streamline_hr = falcom_framegen::CreatePresenterSwapchain(streamline_factory.Get(), windows.presenter_hwnd,
-                                                                      PROBE_WIDTH, PROBE_HEIGHT, format, color_space, &presenter);
+            streamline_hr = falcom_framegen::CreatePresenterSwapchain(streamline_factory.Get(), windows.presenter_hwnd, width, height,
+                                                                      format, color_space, &presenter);
             if (FAILED(streamline_hr)) {
               std::printf("[streamline] FAIL proxy swapchain %s\n", presenter.failure.c_str());
             } else {
-              run_layout("streamline", windows, &presenter);
+              run_layout("streamline", windows, &presenter, no_frame_hook);
               void* get_state_function = nullptr;
               const sl::Result function_result =
                   streamline.get_feature_function(sl::kFeatureDLSS_G, "slDLSSGGetState", get_state_function);
@@ -515,7 +561,7 @@ int wmain(int argc, wchar_t* argv[]) {
                         (version_names[index] != nullptr ? version_names[index] : "?"));
           }
           DXGI_SWAP_CHAIN_DESC1 swapchain_desc =
-              falcom_framegen::PresenterSwapchainDesc(factory.Get(), PROBE_WIDTH, PROBE_HEIGHT, format, &presenter);
+              falcom_framegen::PresenterSwapchainDesc(factory.Get(), width, height, format, &presenter);
           IDXGISwapChain4* ffx_swapchain = nullptr;
           ffxCreateContextDescFrameGenerationSwapChainVersionDX12 swapchain_version = {
               .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12, .pNext = nullptr},
@@ -550,8 +596,8 @@ int wmain(int argc, wchar_t* argv[]) {
             ffxCreateContextDescFrameGeneration frame_generation_create = {
                 .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, .pNext = &backend.header},
                 .flags = (hdr10 ? static_cast<uint32_t>(FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE) : 0u),
-                .displaySize = {.width = PROBE_WIDTH, .height = PROBE_HEIGHT},
-                .maxRenderSize = {.width = PROBE_WIDTH, .height = PROBE_HEIGHT},
+                .displaySize = {.width = width, .height = height},
+                .maxRenderSize = {.width = width, .height = height},
                 .backBufferFormat = ffxApiGetSurfaceFormatDX12(format),
             };
             ffxContext frame_generation_context = nullptr;
@@ -570,7 +616,7 @@ int wmain(int argc, wchar_t* argv[]) {
                         (provider_query.versionName != nullptr ? provider_query.versionName : "?"));
             PrintLoadedModules("ffx", L"amd_fidelityfx");
             if (SUCCEEDED(ffx_hr)) {
-              run_layout("ffx", windows, &presenter);
+              run_layout("ffx", windows, &presenter, no_frame_hook);
             } else {
               std::printf("[ffx] FAIL %s\n", presenter.failure.c_str());
             }
@@ -583,6 +629,286 @@ int wmain(int argc, wchar_t* argv[]) {
           }
           presenter.swapchain.Reset();
         }
+      }
+      destroy_layout_windows(windows);
+    }
+  }
+
+  if (case_filter == "dlssg") {
+    const falcom_framegen::StreamlineRuntime streamline =
+        falcom_framegen::LoadStreamline(dll_directory, &OnStreamlineLog, sl::LogLevel::eVerbose);
+    std::printf("[dlssg] INFO directory=%s\n", falcom_framegen::ToUtf8(streamline.directory.wstring()).c_str());
+    if (!streamline.failure.empty()) {
+      std::printf("[dlssg] FAIL %s\n", streamline.failure.c_str());
+    } else {
+      const LayoutWindows windows = create_layout_windows(layout);
+      {
+        falcom_framegen::Presenter presenter;
+        const HRESULT device_hr = falcom_framegen::CreatePresenterDevice(adapter.Get(), &presenter);
+        if (FAILED(device_hr)) {
+          std::printf("[dlssg] FAIL presenter device %s\n", presenter.failure.c_str());
+        } else {
+          const sl::Result device_result = streamline.set_d3d_device(presenter.device.Get());
+          // Manual hooking: DLSS-G only tracks a queue created through Streamline's device proxy (Far Cry 6 routes queue
+          // creation the same way, farcry6/dlss/fg_factory.hpp HookCreateCommandQueue). The swapchain and every
+          // submission then use the native queue that slGetNativeInterface returns.
+          void* device_interface = presenter.device.Get();
+          const sl::Result device_upgrade_result = streamline.upgrade_interface(&device_interface);
+          Microsoft::WRL::ComPtr<ID3D12Device> streamline_device;
+          if (device_upgrade_result == sl::Result::eOk && device_interface != presenter.device.Get()) {
+            streamline_device.Attach(static_cast<ID3D12Device*>(device_interface));
+          }
+          HRESULT proxy_queue_hr = E_NOINTERFACE;
+          sl::Result native_queue_result = sl::Result::eErrorInvalidParameter;
+          if (streamline_device != nullptr) {
+            const D3D12_COMMAND_QUEUE_DESC queue_desc = {
+                .Type = D3D12_COMMAND_LIST_TYPE_DIRECT,
+                .Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
+                .Flags = D3D12_COMMAND_QUEUE_FLAG_NONE,
+                .NodeMask = 0u,
+            };
+            Microsoft::WRL::ComPtr<ID3D12CommandQueue> proxy_queue;
+            proxy_queue_hr = streamline_device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(proxy_queue.GetAddressOf()));
+            void* native_queue = nullptr;
+            if (SUCCEEDED(proxy_queue_hr)) {
+              native_queue_result = streamline.get_native_interface(proxy_queue.Get(), &native_queue);
+            }
+            // The native queue comes back with a reference the caller owns. Attach replaces the unused queue that
+            // CreatePresenterDevice made.
+            if (native_queue_result == sl::Result::eOk && native_queue != nullptr) {
+              presenter.queue.Attach(static_cast<ID3D12CommandQueue*>(native_queue));
+            }
+          }
+          const auto resolve = [&streamline](sl::Feature feature, const char* function_name) {
+            void* function = nullptr;
+            const sl::Result function_result = streamline.get_feature_function(feature, function_name, function);
+            return (function_result == sl::Result::eOk ? function : nullptr);
+          };
+          auto* const dlssg_set_options =
+              reinterpret_cast<PFun_slDLSSGSetOptions*>(resolve(sl::kFeatureDLSS_G, "slDLSSGSetOptions"));
+          auto* const dlssg_get_state = reinterpret_cast<PFun_slDLSSGGetState*>(resolve(sl::kFeatureDLSS_G, "slDLSSGGetState"));
+          auto* const reflex_set_options =
+              reinterpret_cast<PFun_slReflexSetOptions*>(resolve(sl::kFeatureReflex, "slReflexSetOptions"));
+          auto* const reflex_sleep = reinterpret_cast<PFun_slReflexSleep*>(resolve(sl::kFeatureReflex, "slReflexSleep"));
+          auto* const pcl_set_marker = reinterpret_cast<PFun_slPCLSetMarker*>(resolve(sl::kFeaturePCL, "slPCLSetMarker"));
+          const bool functions_ready = dlssg_set_options != nullptr && dlssg_get_state != nullptr && reflex_set_options != nullptr
+                                       && reflex_sleep != nullptr && pcl_set_marker != nullptr;
+          std::printf("[dlssg] INFO slSetD3DDevice=%d device_proxy=%d proxy_queue_hr=0x%08lx slGetNativeInterface=%d functions=%d\n",
+                      static_cast<int>(device_result), static_cast<int>(streamline_device != nullptr),
+                      static_cast<unsigned long>(proxy_queue_hr), static_cast<int>(native_queue_result),
+                      static_cast<int>(functions_ready));
+          if (native_queue_result != sl::Result::eOk || !functions_ready) {
+            std::printf("[dlssg] FAIL setup\n");
+          } else {
+            void* factory_interface = factory.Get();
+            const sl::Result factory_upgrade_result = streamline.upgrade_interface(&factory_interface);
+            Microsoft::WRL::ComPtr<IDXGIFactory6> streamline_factory;
+            if (factory_upgrade_result == sl::Result::eOk && factory_interface != factory.Get()) {
+              streamline_factory.Attach(static_cast<IDXGIFactory6*>(factory_interface));
+            }
+            HRESULT input_hr = E_NOINTERFACE;
+            if (streamline_factory != nullptr) {
+              input_hr = falcom_framegen::CreatePresenterSwapchain(streamline_factory.Get(), windows.presenter_hwnd, width, height,
+                                                                   format, color_space, &presenter);
+            }
+            // Depth and motion at half the display size, as in Sora 2nd (1280x720 depth and RTV4 motion for 2560x1440).
+            const uint32_t render_width = width / 2u;
+            const uint32_t render_height = height / 2u;
+            const D3D12_RESOURCE_STATES input_state =
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            const D3D12_HEAP_PROPERTIES heap_properties = {
+                .Type = D3D12_HEAP_TYPE_DEFAULT,
+                .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+                .CreationNodeMask = 1u,
+                .VisibleNodeMask = 1u,
+            };
+            // Committed default-heap resources start zeroed: depth 0 (the far plane with inverted depth) and zero motion,
+            // a static scene whose only change is the game frame's color.
+            const auto create_input = [&](DXGI_FORMAT input_format, Microsoft::WRL::ComPtr<ID3D12Resource>* input) {
+              const D3D12_RESOURCE_DESC input_desc = {
+                  .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                  .Alignment = 0u,
+                  .Width = render_width,
+                  .Height = render_height,
+                  .DepthOrArraySize = 1u,
+                  .MipLevels = 1u,
+                  .Format = input_format,
+                  .SampleDesc = {.Count = 1u, .Quality = 0u},
+                  .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                  .Flags = D3D12_RESOURCE_FLAG_NONE,
+              };
+              return presenter.device->CreateCommittedResource(&heap_properties, D3D12_HEAP_FLAG_NONE, &input_desc, input_state,
+                                                               nullptr, IID_PPV_ARGS(input->GetAddressOf()));
+            };
+            Microsoft::WRL::ComPtr<ID3D12Resource> depth;
+            Microsoft::WRL::ComPtr<ID3D12Resource> motion;
+            if (SUCCEEDED(input_hr)) {
+              input_hr = create_input(DXGI_FORMAT_R32_FLOAT, &depth);
+            }
+            if (SUCCEEDED(input_hr)) {
+              input_hr = create_input(DXGI_FORMAT_R16G16_FLOAT, &motion);
+            }
+            if (FAILED(input_hr)) {
+              std::printf("[dlssg] FAIL inputs hr=0x%08lx slUpgradeInterface(factory)=%d failure=%s\n",
+                          static_cast<unsigned long>(input_hr), static_cast<int>(factory_upgrade_result), presenter.failure.c_str());
+            } else {
+              const auto set_identity = [](sl::float4x4* matrix) {
+                for (uint32_t row = 0u; row < 4u; ++row) {
+                  matrix->setRow(row, sl::float4((row == 0u ? 1.f : 0.f), (row == 1u ? 1.f : 0.f), (row == 2u ? 1.f : 0.f),
+                                                 (row == 3u ? 1.f : 0.f)));
+                }
+              };
+              sl::Constants constants = {};
+              set_identity(&constants.cameraViewToClip);
+              set_identity(&constants.clipToCameraView);
+              set_identity(&constants.clipToLensClip);
+              set_identity(&constants.clipToPrevClip);
+              set_identity(&constants.prevClipToClip);
+              constants.jitterOffset = sl::float2(0.f, 0.f);
+              constants.mvecScale = sl::float2(1.f / static_cast<float>(render_width), 1.f / static_cast<float>(render_height));
+              constants.cameraPinholeOffset = sl::float2(0.f, 0.f);
+              constants.cameraPos = sl::float3(0.f, 0.f, 0.f);
+              constants.cameraUp = sl::float3(0.f, 1.f, 0.f);
+              constants.cameraRight = sl::float3(1.f, 0.f, 0.f);
+              constants.cameraFwd = sl::float3(0.f, 0.f, 1.f);
+              constants.cameraNear = 0.1f;
+              constants.cameraFar = 1000.f;
+              constants.cameraFOV = 1.0471976f;
+              constants.cameraAspectRatio = static_cast<float>(width) / static_cast<float>(height);
+              constants.depthInverted = sl::Boolean::eTrue;
+              constants.cameraMotionIncluded = sl::Boolean::eTrue;
+              constants.motionVectors3D = sl::Boolean::eFalse;
+              constants.motionVectorsJittered = sl::Boolean::eFalse;
+              // DLSS-G reports eFailReflexNotDetectedAtRuntime without Reflex.
+              sl::ReflexOptions reflex_options = {};
+              reflex_options.mode = sl::ReflexMode::eLowLatency;
+              const sl::Result reflex_result = reflex_set_options(reflex_options);
+              sl::DLSSGOptions dlssg_options = {};
+              dlssg_options.mode = sl::DLSSGMode::eOn;
+              dlssg_options.numFramesToGenerate = 1u;
+              dlssg_options.numBackBuffers = falcom_framegen::PRESENT_BUFFER_COUNT;
+              dlssg_options.mvecDepthWidth = render_width;
+              dlssg_options.mvecDepthHeight = render_height;
+              dlssg_options.colorWidth = width;
+              dlssg_options.colorHeight = height;
+              dlssg_options.colorBufferFormat = static_cast<uint32_t>(format);
+              dlssg_options.mvecBufferFormat = static_cast<uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
+              dlssg_options.depthBufferFormat = static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT);
+              dlssg_options.hudLessBufferFormat = static_cast<uint32_t>(format);
+              const sl::ViewportHandle viewport(0u);
+              const sl::Extent input_extent = {.top = 0u, .left = 0u, .width = render_width, .height = render_height};
+              const sl::Extent display_extent = {.top = 0u, .left = 0u, .width = width, .height = height};
+              const std::array<sl::ResourceTag, 3> clear_tags = {{
+                  {nullptr, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent},
+                  {nullptr, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent},
+                  {nullptr, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent},
+              }};
+              sl::FrameToken* frame_token = nullptr;
+              sl::Result first_failure = sl::Result::eOk;
+              const char* first_failure_call = "none";
+              sl::Result options_result = sl::Result::eErrorInvalidParameter;
+              sl::Result state_result = sl::Result::eErrorInvalidParameter;
+              sl::DLSSGState last_state = {};
+              uint32_t enable_frame = UINT32_MAX;
+              uint32_t completed_frames = 0u;
+              uint64_t presented_total = 0u;
+              auto last_poll = std::chrono::steady_clock::now();
+              const auto check = [&](const char* call, sl::Result result) {
+                if (result != sl::Result::eOk && first_failure == sl::Result::eOk) {
+                  first_failure = result;
+                  first_failure_call = call;
+                }
+              };
+              // numFramesActuallyPresented counts the frames presented since the previous slDLSSGGetState call.
+              const auto poll_state = [&](uint32_t frame) {
+                state_result = dlssg_get_state(viewport, last_state, nullptr);
+                if (state_result == sl::Result::eOk) {
+                  presented_total += last_state.numFramesActuallyPresented;
+                }
+                std::printf("[dlssg] INFO frame=%u slDLSSGGetState=%d status=%u presented=%u min_size=%u vram=%llu\n", frame,
+                            static_cast<int>(state_result), static_cast<uint32_t>(last_state.status),
+                            last_state.numFramesActuallyPresented, last_state.minWidthOrHeight,
+                            static_cast<unsigned long long>(last_state.estimatedVRAMUsageInBytes));
+              };
+              const auto dlssg_frame = [&](uint32_t frame, FrameStage stage) {
+                switch (stage) {
+                  case FrameStage::BEFORE_RENDER:
+                    frame_token = nullptr;
+                    check("slGetNewFrameToken", streamline.get_new_frame_token(frame_token, &frame));
+                    if (frame_token == nullptr) return;
+                    check("slReflexSleep", reflex_sleep(*frame_token));
+                    check("eSimulationStart", pcl_set_marker(sl::PCLMarker::eSimulationStart, *frame_token));
+                    check("eSimulationEnd", pcl_set_marker(sl::PCLMarker::eSimulationEnd, *frame_token));
+                    check("eRenderSubmitStart", pcl_set_marker(sl::PCLMarker::eRenderSubmitStart, *frame_token));
+                    break;
+                  case FrameStage::BEFORE_PRESENT: {
+                    if (frame_token == nullptr) return;
+                    constants.reset = (frame == 0u ? sl::Boolean::eTrue : sl::Boolean::eFalse);
+                    check("slSetConstants", streamline.set_constants(constants, *frame_token, viewport));
+                    sl::Resource depth_resource(sl::ResourceType::eTex2d, depth.Get(), static_cast<uint32_t>(input_state));
+                    sl::Resource motion_resource(sl::ResourceType::eTex2d, motion.Get(), static_cast<uint32_t>(input_state));
+                    // The probe frame has no UI, so the shared game frame is its own HUD-less image.
+                    sl::Resource hudless_resource(sl::ResourceType::eTex2d, presenter.shared_texture.Get(),
+                                                  static_cast<uint32_t>(D3D12_RESOURCE_STATE_COMMON));
+                    const std::array<sl::ResourceTag, 3> tags = {{
+                        {&depth_resource, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &input_extent},
+                        {&motion_resource, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &input_extent},
+                        {&hudless_resource, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, &display_extent},
+                    }};
+                    check("slSetTagForFrame", streamline.set_tag_for_frame(*frame_token, viewport, tags.data(),
+                                                                          static_cast<uint32_t>(tags.size()), nullptr));
+                    check("eRenderSubmitEnd", pcl_set_marker(sl::PCLMarker::eRenderSubmitEnd, *frame_token));
+                    check("ePresentStart", pcl_set_marker(sl::PCLMarker::ePresentStart, *frame_token));
+                    break;
+                  }
+                  case FrameStage::AFTER_PRESENT: {
+                    if (frame_token == nullptr) return;
+                    check("ePresentEnd", pcl_set_marker(sl::PCLMarker::ePresentEnd, *frame_token));
+                    // Tags are cleared after every present, as Far Cry 6 does, so no input stays referenced past its frame.
+                    check("slSetTagForFrame(clear)", streamline.set_tag_for_frame(*frame_token, viewport, clear_tags.data(),
+                                                                                 static_cast<uint32_t>(clear_tags.size()), nullptr));
+                    completed_frames = frame + 1u;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (completed_frames == DLSSG_WARMUP_FRAMES) {
+                      options_result = dlssg_set_options(viewport, dlssg_options);
+                      poll_state(frame);
+                      presented_total = 0u;
+                      enable_frame = frame;
+                      last_poll = now;
+                    } else if (enable_frame != UINT32_MAX && now - last_poll >= std::chrono::seconds(1)) {
+                      poll_state(frame);
+                      last_poll = now;
+                    }
+                    break;
+                  }
+                }
+              };
+              std::printf("[dlssg] INFO slReflexSetOptions=%d\n", static_cast<int>(reflex_result));
+              run_layout("dlssg-present", windows, &presenter, dlssg_frame);
+              poll_state(completed_frames);
+              const uint32_t frames_after_enable = (enable_frame == UINT32_MAX ? 0u : completed_frames - enable_frame - 1u);
+              const double present_ratio =
+                  (frames_after_enable > 0u ? static_cast<double>(presented_total) / frames_after_enable : 0.0);
+              const bool pass = reflex_result == sl::Result::eOk && options_result == sl::Result::eOk
+                                && state_result == sl::Result::eOk && last_state.status == sl::DLSSGStatus::eOk
+                                && first_failure == sl::Result::eOk && present_ratio >= DLSSG_MIN_PRESENT_RATIO;
+              std::printf("[dlssg] %s real_frames=%u presented=%llu ratio=%.2f status=%u slDLSSGSetOptions=%d first_failure=%s:%d "
+                          "frames_to_generate_max=%u vram=%llu\n",
+                          (pass ? "PASS" : "FAIL"), frames_after_enable, static_cast<unsigned long long>(presented_total),
+                          present_ratio, static_cast<uint32_t>(last_state.status), static_cast<int>(options_result),
+                          first_failure_call, static_cast<int>(first_failure), last_state.numFramesToGenerateMax,
+                          static_cast<unsigned long long>(last_state.estimatedVRAMUsageInBytes));
+            }
+            presenter.swapchain.Reset();
+            streamline_factory.Reset();
+          }
+          PrintLoadedModules("dlssg", L"sl.");
+          PrintLoadedModules("dlssg", L"nvngx");
+          PrintLoadedModules("dlssg", L"_nvngx");
+        }
+        presenter.swapchain.Reset();
+        std::printf("[dlssg] INFO slShutdown=%d\n", static_cast<int>(streamline.shutdown()));
       }
       destroy_layout_windows(windows);
     }

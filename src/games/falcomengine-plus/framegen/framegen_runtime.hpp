@@ -42,7 +42,8 @@
 namespace falcom_framegen {
 
 inline constexpr std::wstring_view NVIDIA_SIGNER = L"NVIDIA Corporation";
-inline constexpr std::wstring_view AMD_SIGNER = L"Advanced Micro Devices, Inc.";
+// Subject CN of AMD's FidelityFX DLL certificate (FSR SDK 2.4.0: loader 2.3.0.4555, framegeneration 4.0.2.4555).
+inline constexpr std::wstring_view AMD_SIGNER = L"Advanced Micro Devices";
 inline constexpr const wchar_t* STREAMLINE_INTERPOSER_FILE = L"sl.interposer.dll";
 // Streamline verifies its plugins itself; they are checked for presence so a missing one is reported by name.
 inline constexpr std::array<const wchar_t*, 5> STREAMLINE_PLUGIN_FILES = {
@@ -60,6 +61,10 @@ struct StreamlineRuntime {
   PFun_slIsFeatureSupported* is_feature_supported = nullptr;
   PFun_slGetFeatureFunction* get_feature_function = nullptr;
   PFun_slUpgradeInterface* upgrade_interface = nullptr;
+  PFun_slGetNativeInterface* get_native_interface = nullptr;
+  PFun_slGetNewFrameToken* get_new_frame_token = nullptr;
+  PFun_slSetConstants* set_constants = nullptr;
+  PFun_slSetTagForFrame* set_tag_for_frame = nullptr;
   std::filesystem::path directory;
   std::string failure;
 };
@@ -197,9 +202,15 @@ inline StreamlineRuntime LoadStreamline(const std::filesystem::path& dll_directo
   runtime.is_feature_supported = reinterpret_cast<PFun_slIsFeatureSupported*>(GetProcAddress(runtime.module, "slIsFeatureSupported"));
   runtime.get_feature_function = reinterpret_cast<PFun_slGetFeatureFunction*>(GetProcAddress(runtime.module, "slGetFeatureFunction"));
   runtime.upgrade_interface = reinterpret_cast<PFun_slUpgradeInterface*>(GetProcAddress(runtime.module, "slUpgradeInterface"));
+  runtime.get_native_interface = reinterpret_cast<PFun_slGetNativeInterface*>(GetProcAddress(runtime.module, "slGetNativeInterface"));
+  runtime.get_new_frame_token = reinterpret_cast<PFun_slGetNewFrameToken*>(GetProcAddress(runtime.module, "slGetNewFrameToken"));
+  runtime.set_constants = reinterpret_cast<PFun_slSetConstants*>(GetProcAddress(runtime.module, "slSetConstants"));
+  runtime.set_tag_for_frame = reinterpret_cast<PFun_slSetTagForFrame*>(GetProcAddress(runtime.module, "slSetTagForFrame"));
   if (runtime.init == nullptr || runtime.shutdown == nullptr || runtime.set_d3d_device == nullptr
       || runtime.is_feature_supported == nullptr || runtime.get_feature_function == nullptr
-      || runtime.upgrade_interface == nullptr) {
+      || runtime.upgrade_interface == nullptr || runtime.get_native_interface == nullptr
+      || runtime.get_new_frame_token == nullptr || runtime.set_constants == nullptr
+      || runtime.set_tag_for_frame == nullptr) {
     runtime.failure = "missing export in sl.interposer.dll";
     return runtime;
   }
