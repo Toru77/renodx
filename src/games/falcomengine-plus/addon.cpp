@@ -8354,7 +8354,7 @@ static void OnPushDescriptorsCapture(
       && !wantMotionBlurPush
       && shader_injection.cs_contact_enabled < 0.5f
       && !LocalContactComputeRunning()
-      && falcom_framegen::passthrough::g_presenter_enabled < 0.5f) {
+      && falcom_framegen::passthrough::g_framegen_mode < 0.5f) {
     return;
   }
   if (capture_timer.armed) {
@@ -8734,7 +8734,7 @@ static void OnPushDescriptorsCapture(
           d->captured_cbv_live = true;
           d->captured_scene_cbv_frame = d->frame_index;
           d->captured_scene_cbv_view = cbv_views[0];
-          if (falcom_framegen::passthrough::g_presenter_enabled >= 0.5f && IsLightingShader(pixel_hash())) {
+          if (falcom_framegen::passthrough::g_framegen_mode >= 1.5f && IsLightingShader(pixel_hash())) {
             falcom_framegen::camera::OnLightingSceneCb(buf.handle, buffer_size);
           }
         }
@@ -11668,7 +11668,7 @@ static bool OnBeforeTonemapDraw(reshade::api::command_list* cmd_list) {
   auto* d = dev->get_private_data<DeviceData>();
   if (!d) return true;
   // FG M3: records the tonemap target and this frame's depth and motion; they are copied once the tonemap drew.
-  if (falcom_framegen::passthrough::g_presenter_enabled >= 0.5f) {
+  if (falcom_framegen::passthrough::g_framegen_mode >= 0.5f) {
     MBMotionRtv4Ensure(dev, d);
     reshade::api::resource_view fg_depth = {};
     if (d->captured_depth_live.load() && d->captured_depth_srv.handle != 0u) {
@@ -17298,15 +17298,28 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     falcom_world::AddSettings(&settings, IsSora2nd(), IsAdvancedSettingsMode);
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenPresenter",
-        .binding = &falcom_framegen::passthrough::g_presenter_enabled,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .binding = &falcom_framegen::passthrough::g_framegen_mode,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 0.f,
-        .label = "Frame generation presenter",
+        .label = "Frame generation",
         .section = "Frame Generation",
-        .tooltip = "Presents the final frame (after ReShade) through the add-on's own D3D12 swapchain on a child window over "
-                   "the game, the base for frame generation. SDR and HDR10 only; scRGB keeps the game's presentation. "
-                   "Off = the game presents as usual.",
-        .labels = {"Off", "On"},
+        .tooltip = "Off = the game presents as usual. Presenter only = the final frame is presented through the add-on's own "
+                   "D3D12 swapchain without generated frames (test). DLSS Frame Generation = NVIDIA DLSS-G through Streamline "
+                   "(RTX 40/50, Streamline DLLs next to the add-on); falls back to the presenter when unavailable. SDR and "
+                   "HDR10 only.",
+        .labels = {"Off", "Presenter only (test)", "DLSS Frame Generation"},
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenDlssgMultiplier",
+        .binding = &falcom_framegen::passthrough::g_dlssg_multiplier,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "DLSS-G multiplier",
+        .section = "Frame Generation",
+        .tooltip = "Generated frames per rendered frame, clamped to what the GPU supports (RTX 40: 2x). Dynamic uses DLSS "
+                   "Multi Frame Generation's dynamic mode where supported, otherwise the highest multiplier.",
+        .labels = {"2x", "3x", "4x", "Dynamic"},
+        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 1.5f; },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenPresenterVsync",
@@ -17318,7 +17331,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "On = the presenter waits for vertical blank (no tearing). Off = it presents immediately with tearing "
                    "when the display allows it.",
         .labels = {"Off", "On"},
-        .is_visible = []() { return falcom_framegen::passthrough::g_presenter_enabled >= 0.5f; },
+        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenPresenterView",
@@ -17331,7 +17344,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "image frame generation interpolates: the UI and ReShade effects are missing by design, colors and "
                    "brightness must match Frame.",
         .labels = {"Frame", "HUD-less"},
-        .is_visible = []() { return falcom_framegen::passthrough::g_presenter_enabled >= 0.5f; },
+        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenStatus",
@@ -17377,6 +17390,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                       camera_constants.jitter_y_clip, static_cast<unsigned long long>(camera_promotions),
                       static_cast<unsigned long long>(camera_rejected));
           ImGui::Text("Depth source format: %u", static_cast<uint32_t>(status.depth_source_format));
+          ImGui::Text("DLSS-G: %s, last present %u frame(s), generated presents %llu, max generated %u, dynamic %s",
+                      falcom_framegen::passthrough::DlssgReasonName(status.dlssg_reason), status.dlssg_last_presented,
+                      static_cast<unsigned long long>(status.dlssg_generated_presents), status.dlssg_frames_max,
+                      (status.dlssg_dynamic_supported ? "yes" : "no"));
+          if (!status.dlssg_failure.empty() || status.dlssg_status_bits != 0u) {
+            ImGui::Text("DLSS-G failure: %s (result %d, status 0x%X)", status.dlssg_failure.c_str(), status.dlssg_last_result,
+                        status.dlssg_status_bits);
+          }
           return false;
         },
     });

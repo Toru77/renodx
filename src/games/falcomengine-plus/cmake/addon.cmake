@@ -96,6 +96,11 @@ if(FALCOM_NRD_SDK_ROOT)
   endif()
 endif()
 
+# Frame generation (M4b): the Streamline runtime loader checks sl.interposer.dll's Authenticode signature before
+# loading it (framegen/framegen_runtime.hpp VerifySignedBy: WinVerifyTrust/WTHelper* from wintrust, CertGetNameStringW
+# from crypt32).
+target_link_libraries(${ADDON} PRIVATE wintrust crypt32)
+
 # Frame generation M1 probe: presentation layouts, device isolation and runtime loading, with no ReShade and no game.
 # Its vendored Streamline/FidelityFX headers are reached only through quoted relative includes.
 add_executable(falcom-fg-present-probe EXCLUDE_FROM_ALL "${ADDON_PATH}/framegen/tests/fg_present_probe.cpp")

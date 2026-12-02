@@ -171,7 +171,7 @@ inline void CopyPendingInputs() {
 // Called by the game's tonemap hook (addon.cpp OnBeforeTonemapDraw) before the tonemap draw runs: records its render
 // target (the scene before the UI) and this frame's depth view and motion resource. The copies run once the tonemap drew.
 inline void OnTonemapDraw(reshade::api::command_list* cmd_list, reshade::api::resource_view depth_view, reshade::api::resource motion) {
-  if (passthrough::g_presenter_enabled < 0.5f) return;
+  if (passthrough::g_framegen_mode < 0.5f) return;
   reshade::api::device* const device = cmd_list->get_device();
   if (device->get_api() != reshade::api::device_api::d3d11) return;
   // The copies use the immediate context; a tonemap recorded on a deferred context is not handled.
@@ -200,7 +200,7 @@ inline void OnTonemapDraw(reshade::api::command_list* cmd_list, reshade::api::re
 // Every draw after the tonemap: runs the pending copies, and records the final composite draw (it writes the back
 // buffer and reads the tonemap target at t0) so present can replay it. A draw after it cancels the replay.
 inline void RecordDrawAfterTonemap(reshade::api::command_list* cmd_list, const passthrough::DrawArgs& args) {
-  if (passthrough::g_presenter_enabled < 0.5f || !passthrough::g_after_tonemap.load(std::memory_order_relaxed)) return;
+  if (passthrough::g_framegen_mode < 0.5f || !passthrough::g_after_tonemap.load(std::memory_order_relaxed)) return;
   reshade::api::device* const device = cmd_list->get_device();
   if (device->get_api() != reshade::api::device_api::d3d11) return;
   auto* const native_context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());  // NOLINT(performance-no-int-to-ptr)
@@ -265,7 +265,7 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
 // still bound: its shader, constants, samplers and geometry. Only RTV0 and PS t0 are swapped for the replay, then
 // restored; the replay writes the HUD-less input.
 inline void OnPresent() {
-  if (passthrough::g_presenter_enabled < 0.5f) return;
+  if (passthrough::g_framegen_mode < 0.5f) return;
   const bool after_tonemap = passthrough::g_after_tonemap.exchange(false, std::memory_order_relaxed);
   auto& state = passthrough::g_state;
   const std::unique_lock lock(state.mutex);
