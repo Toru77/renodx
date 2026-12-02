@@ -17430,16 +17430,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
     });
     settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenPresenterWindow",
-        .binding = &falcom_framegen::passthrough::g_presenter_window,
+        .key = "FrameGenSlotWait",
+        .binding = &falcom_framegen::passthrough::g_slot_wait_gpu,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 0.f,
-        .label = "Presenter window",
+        .label = "Shared frame sync",
         .section = "Frame Generation",
-        .tooltip = "Debug A/B. Child = the presenter draws in a child of the game window (default). Popup = a separate "
-                   "top-level window owned by the game window, over its client area, never activated and passing input "
-                   "through. Compare frame rates: if Popup is faster, Windows was compositing the child window.",
-        .labels = {"Child", "Popup"},
+        .tooltip = "CPU = the game's thread waits for the presenter before reusing a shared frame, and the game's GPU queue "
+                   "never waits on the presenter (default). GPU = the game's GPU queue waits instead (M12 behaviour), for "
+                   "comparison.",
+        .labels = {"CPU", "GPU"},
         .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -17500,8 +17500,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           ImGui::Text("Swapchain: %ux%u, format %u, color space %u", status.width, status.height,
                       static_cast<uint32_t>(status.format), static_cast<uint32_t>(status.color_space));
           ImGui::Text("Frames presented: %llu", static_cast<unsigned long long>(status.presented_frames));
-          ImGui::Text("Frame rate: %.1f real, %.1f output (presenter CPU %.2f ms/frame)", status.real_fps, status.output_fps,
-                      status.present_cpu_ms);
+          ImGui::Text("Frame rate: %.1f real, %.1f output (presenter CPU %.2f ms/frame, slot wait %.2f ms)", status.real_fps,
+                      status.output_fps, status.present_cpu_ms, status.slot_wait_ms);
           ImGui::Text("GPU (add-on): inputs %.2f, HUD-less %.2f, present work %.2f, presenter copy %.2f ms; presentation: %s "
                       "(media 0x%08X / 0x%08X, stats 0x%08X)",
                       status.gpu_span_ms[0], status.gpu_span_ms[1], status.gpu_span_ms[2], status.gpu_presenter_copy_ms,

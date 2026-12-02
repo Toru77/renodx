@@ -30,13 +30,13 @@ inline void CopyReportToClipboard(const char* game) {
                         status.game_frame_ms, status.game_gpu_ms, status.game_between_ms, state.game_timer_failed);
     text += std::format("[presenter] reason={} size={}x{} format={} color_space={} presented={} last_hr=0x{:08x} failure='{}' "
                         "failed={} swapchain_streamline={} swapchain_ffx={} child_hwnd={} game_hwnd={} skip_game_present={} "
-                        "game_presents_skipped={} present_hook_failure='{}' window={}\n",
+                        "game_presents_skipped={} present_hook_failure='{}'\n",
                         passthrough::ReasonName(status.reason), status.width, status.height, static_cast<uint32_t>(status.format),
                         static_cast<uint32_t>(status.color_space), status.presented_frames, status.last_hr, status.failure,
                         state.failed, state.swapchain_from_streamline, state.swapchain_from_ffx,
                         static_cast<const void*>(state.child_hwnd), static_cast<const void*>(state.game_hwnd),
                         passthrough::g_skip_game_present >= 0.5f, passthrough::g_game_presents_skipped.load(),
-                        status.present_hook_failure, (state.window_is_popup ? "popup" : "child"));
+                        status.present_hook_failure);
     text += std::format("[inputs] hudless_replays={} frames_without_final_draw={} frames_without_tonemap={} replay='{}' "
                         "depth={}x{} format={} source_format={} motion={}x{} format={} generation={} inputs_hr=0x{:08x} "
                         "inputs_failure='{}' compute_failure='{}'\n",
@@ -80,7 +80,8 @@ inline void CopyReportToClipboard(const char* game) {
     append_trace(state.replay_failure.trace, state.replay_failure.trace_count, state.replay_failure.back_buffer,
                  state.replay_failure.tonemap_target);
     text += std::format("[rate] real_fps={:.1f} output_fps={:.1f} view={} hudless_presented={} motion={} overlay_open={} "
-                        "presenter_wait_pending={} hudless_input={} present_cpu_ms={:.2f} jitter={} difference_presented={}\n",
+                        "presenter_wait_pending={} hudless_input={} present_cpu_ms={:.2f} jitter={} difference_presented={} "
+                        "slot_wait={} slot_wait_ms={:.3f}\n",
                         status.real_fps, status.output_fps,
                         (passthrough::g_presenter_view >= 1.5f
                              ? "difference"
@@ -88,7 +89,8 @@ inline void CopyReportToClipboard(const char* game) {
                         status.hudless_presented, (passthrough::g_motion_reversed >= 0.5f ? "reversed" : "game"),
                         passthrough::g_overlay_open.load(), status.presenter_wait_pending,
                         (passthrough::g_hudless_input >= 0.5f), status.present_cpu_ms,
-                        (passthrough::g_motion_jittered >= 0.5f ? "jittered" : "unjittered"), status.difference_presented);
+                        (passthrough::g_motion_jittered >= 0.5f ? "jittered" : "unjittered"), status.difference_presented,
+                        (passthrough::g_slot_wait_gpu >= 0.5f ? "gpu" : "cpu"), status.slot_wait_ms);
     text += std::format("[gpu] inputs_ms={:.3f} hudless_ms={:.3f} present_work_ms={:.3f} presenter_copy_ms={:.3f} "
                         "presentation={} timer_failed={} presenter_timestamps_failed={} media_qi=0x{:08x} media_stats=0x{:08x} "
                         "frame_stats=0x{:08x}\n",

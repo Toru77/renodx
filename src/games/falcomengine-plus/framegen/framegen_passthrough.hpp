@@ -112,10 +112,10 @@ inline float g_dlssg_ui_recomposition = 1.f;
 // stays untouched, because overlays (the Steam overlay) hook every new swapchain by patching the function its Present
 // slot points to, and a patched shared slot made them hook our function and crash (M10, Sora 2nd).
 inline float g_skip_game_present = 1.f;
-// M14: the presenter's window. Child (M2 layout A) = a child of the game window. Popup = a top-level window owned by the
-// game window over its client area (no taskbar entry, never activated, same input pass-through), to test whether Windows
-// presents it without composition when the child is composed.
-inline float g_presenter_window = 0.f;
+// M15: how a frame waits for the presenter to release the shared set it is about to overwrite. CPU (default): the present
+// thread waits on the presenter's frame fence, so the D3D11 queue never carries a cross-device wait (Windows' scheduler
+// resolves those between the two devices; M14 measured +1.0 ms per frame where the wait sits). GPU: the M12 D3D11 Wait.
+inline float g_slot_wait_gpu = 0.f;
 inline std::atomic<void*> g_skip_present_of{nullptr};
 inline std::atomic<HRESULT> g_skipped_present_result{S_OK};
 inline std::atomic<uint64_t> g_game_presents_skipped{0u};
@@ -298,7 +298,8 @@ struct Status {
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   uint32_t last_hr = 0u;
   uint64_t presented_frames = 0u;
-  uint64_t presenter_wait_pending = 0u;  // D3D11 waits actually issued for a shared set the presenter had not released
+  uint64_t presenter_wait_pending = 0u;  // frames whose shared set the presenter had not yet released (a wait followed)
+  float slot_wait_ms = 0.f;  // smoothed CPU time the present thread waited for the presenter to release a shared set
   float real_fps = 0.f;    // Presenter presents per second (what external overlays on the game swapchain also show).
   float output_fps = 0.f;  // Frames shown per second, real plus generated.
   float present_cpu_ms = 0.f;  // average CPU time of the presenter's reshade_present work
@@ -493,6 +494,7 @@ struct State {
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> shared_srv;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> shared_spare_srv;
   uint64_t slot_frame = UINT64_MAX;
+  UniqueHandle slot_event;  // signalled by the presenter's frame fence for the CPU slot wait (created on first use)
   // The presenter's frame fence opened on D3D11 (created with the device, lives with it). The D3D11 queue waits on it
   // before overwriting a shared texture the presenter may still be reading.
   Microsoft::WRL::ComPtr<ID3D11Fence> consumed_fence11;
@@ -555,7 +557,6 @@ struct State {
   void* game_swapchain = nullptr;
   HWND game_hwnd = nullptr;
   HWND child_hwnd = nullptr;
-  bool window_is_popup = false;  // the kind of child_hwnd
   // Set by a failure; cleared when the setting is turned off or the game swapchain is destroyed, so a failing setup is
   // not retried every frame.
   bool failed = false;
@@ -593,10 +594,24 @@ inline void AcquireFrameSlot(State* state) {
   std::swap(inputs.release_value, inputs.spare_release_value);
   std::swap(state->shared.texture, state->shared_spare_texture);
   std::swap(state->presenter.shared_texture, state->shared_spare_texture12);
-  if (state->consumed_fence11->GetCompletedValue() < inputs.release_value) {
-    state->status.presenter_wait_pending += 1u;
-    state->context11->Wait(state->consumed_fence11.Get(), inputs.release_value);
+  if (state->presenter.frame_fence->GetCompletedValue() >= inputs.release_value) return;
+  state->status.presenter_wait_pending += 1u;
+  if (g_slot_wait_gpu < 0.5f) {
+    if (state->slot_event == nullptr) {
+      state->slot_event.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    }
+    // CPU wait: D3D11 work submitted after this runs after the presenter's release, with no cross-device wait on the
+    // D3D11 queue. Bounded: a presenter that stops progressing falls back to the GPU wait below.
+    const auto wait_start = std::chrono::steady_clock::now();
+    const bool released =
+        state->slot_event != nullptr
+        && SUCCEEDED(state->presenter.frame_fence->SetEventOnCompletion(inputs.release_value, state->slot_event.get()))
+        && WaitForSingleObject(state->slot_event.get(), 1000u) == WAIT_OBJECT_0;
+    const auto wait_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - wait_start).count();
+    state->status.slot_wait_ms += 0.1f * (wait_ms - state->status.slot_wait_ms);
+    if (released) return;
   }
+  state->context11->Wait(state->consumed_fence11.Get(), inputs.release_value);
 }
 
 inline State g_state;
@@ -826,7 +841,7 @@ inline void OnGameFramePresent(reshade::api::command_queue* queue, reshade::api:
   BeginGameFrame(&g_state, &oldest);  // the oldest slot becomes the next frame; results not ready by now are dropped
 }
 
-// The presenter's window (child or owned popup) never takes input: mouse and keyboard stay with the game window under it.
+// The presenter's child window never takes input: mouse and keyboard stay with the game window under it.
 inline LRESULT CALLBACK ChildWindowProc(HWND hwnd, UINT message, WPARAM w_param, LPARAM l_param) {
   switch (message) {
     case WM_NCHITTEST:
@@ -986,7 +1001,6 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   // The child window must be created and destroyed on the game window's thread (Sora 2nd presents on it).
   const bool on_window_thread = GetWindowThreadProcessId(game_hwnd, nullptr) == GetCurrentThreadId();
   const bool minimized = IsIconic(game_hwnd) != FALSE;
-  const bool game_visible = IsWindowVisible(game_hwnd) != FALSE;
   RECT client_rect = {};
   GetClientRect(game_hwnd, &client_rect);
   const uint32_t width = back_buffer_desc.texture.width;
@@ -1045,11 +1059,6 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     set_reason(blocked, S_OK);
     return;
   }
-  // Windows hides an owned popup with a minimized owner, but not with a hidden one; the child follows its parent anyway.
-  if (g_state.window_is_popup && g_state.child_hwnd != nullptr && (minimized || !game_visible)) {
-    ShowWindow(g_state.child_hwnd, SW_HIDE);
-    return;
-  }
   if (minimized) return;
 
   const bool mirrors_swapchain = g_state.presenter.swapchain != nullptr && g_state.game_swapchain == game_swapchain
@@ -1060,8 +1069,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
                                  && !(FsrfgRequested() && !g_state.ffx_attempted)
                                  && g_state.swapchain_from_ffx == (FsrfgRequested() && g_state.ffx_ready)
                                  && g_state.swapchain_from_streamline
-                                        == (g_state.streamline_factory != nullptr && !(FsrfgRequested() && g_state.ffx_ready))
-                                 && g_state.window_is_popup == (g_presenter_window >= 0.5f);
+                                        == (g_state.streamline_factory != nullptr && !(FsrfgRequested() && g_state.ffx_ready));
   if (!mirrors_swapchain) {
     TeardownSwapchain(&g_state);
     if (g_state.presenter.device == nullptr) {
@@ -1264,25 +1272,9 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       RegisterClassExW(&window_class);
       return module;
     }();
-    g_state.window_is_popup = g_presenter_window >= 0.5f;
-    if (g_state.window_is_popup) {
-      // Owned by the game window: always above it, hidden with it when minimized, destroyed with it. Created on the game's
-      // window thread (on_window_thread), so WM_NCHITTEST's HTTRANSPARENT passes the mouse to the game window beneath and
-      // WS_DISABLED keeps it out of hit testing; never activated, no taskbar or Alt-Tab entry. Not layered (a layered
-      // window is always composed).
-      POINT client_origin = {.x = 0, .y = 0};
-      ClientToScreen(game_hwnd, &client_origin);
-      g_state.child_hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, CHILD_WINDOW_CLASS, L"", WS_POPUP | WS_DISABLED,
-                                           client_origin.x, client_origin.y, client_rect.right, client_rect.bottom, game_hwnd,
-                                           nullptr, window_module, nullptr);
-      if (g_state.child_hwnd != nullptr) {
-        ShowWindow(g_state.child_hwnd, SW_SHOWNOACTIVATE);
-      }
-    } else {
-      g_state.child_hwnd = CreateWindowExW(WS_EX_NOPARENTNOTIFY, CHILD_WINDOW_CLASS, L"",
-                                           WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_CLIPSIBLINGS, 0, 0, client_rect.right,
-                                           client_rect.bottom, game_hwnd, nullptr, window_module, nullptr);
-    }
+    g_state.child_hwnd = CreateWindowExW(WS_EX_NOPARENTNOTIFY, CHILD_WINDOW_CLASS, L"",
+                                         WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_CLIPSIBLINGS, 0, 0, client_rect.right,
+                                         client_rect.bottom, game_hwnd, nullptr, window_module, nullptr);
     if (g_state.child_hwnd == nullptr) {
       fail(Reason::WINDOW_FAILED, HRESULT_FROM_WIN32(GetLastError()));
       return;
@@ -1390,21 +1382,11 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     g_state.status.format = format;
     g_state.status.color_space = color_space;
   }
-  // The presenter window follows the game's client area (screen coordinates for the popup, parent client for the child);
-  // DXGI stretches the presenter swapchain to it as it does the game's own.
-  POINT client_origin = {.x = 0, .y = 0};
-  ClientToScreen(game_hwnd, &client_origin);
-  RECT presenter_rect = {};
-  GetWindowRect(g_state.child_hwnd, &presenter_rect);
-  if (presenter_rect.left != client_origin.x || presenter_rect.top != client_origin.y
-      || presenter_rect.right - presenter_rect.left != client_rect.right
-      || presenter_rect.bottom - presenter_rect.top != client_rect.bottom) {
-    const POINT position = (g_state.window_is_popup ? client_origin : POINT{.x = 0, .y = 0});
-    SetWindowPos(g_state.child_hwnd, nullptr, position.x, position.y, client_rect.right, client_rect.bottom,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
-  }
-  if (g_state.window_is_popup && IsWindowVisible(g_state.child_hwnd) == FALSE) {
-    ShowWindow(g_state.child_hwnd, SW_SHOWNOACTIVATE);
+  // The child follows the game's client area; DXGI stretches the presenter swapchain to it as it does the game's own.
+  RECT child_rect = {};
+  GetClientRect(g_state.child_hwnd, &child_rect);
+  if (child_rect.right != client_rect.right || child_rect.bottom != client_rect.bottom) {
+    SetWindowPos(g_state.child_hwnd, nullptr, 0, 0, client_rect.right, client_rect.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
   }
   g_state.back_buffer11 = back_buffer11;
   // The frame and this frame's inputs use the set the presenter released two presents ago.
