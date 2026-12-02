@@ -67,7 +67,7 @@ SVGF reprojects and validates temporal history, estimates variance, then applies
 
 #### DLSS Ray Reconstruction
 
-The RR integration observes the game's D3D11 NGX session and initializes a separate D3D12 NGX runtime for the add-on. Its ownership and denoiser-bypass logic is isolated from the effect implementations.
+The RR integration observes the game's D3D11 NGX session and initializes a separate D3D12 NGX runtime for the add-on. Its ownership and denoiser-bypass logic is isolated from the effect implementations. It runs only while Path Traced GI is on; with Path Traced GI off the game's DLSS Super Resolution is used.
 
 **Code:** [`world/rr`](world/rr/).
 

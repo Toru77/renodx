@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 
+#include "../pt/pt_state.hpp"
 #include "../world_state.hpp"
 
 namespace falcom_world::rr {
@@ -37,8 +38,11 @@ inline bool RrDebugLogEnabled() { return g_rr_debug_log > 0.5f; }
 // Adapter vendor of the device this addon runs on: -1 no device yet, 0 other vendor, 1 NVIDIA (PCI 0x10DE).
 inline std::atomic<int> g_rr_gpu_nvidia{-1};
 
-// RR is requested when the game is supported, the adapter is NVIDIA and the row is on.
-inline bool RrRequested() { return g_state.supported && g_rr_gpu_nvidia.load() == 1 && g_rr_enabled > 0.5f; }
+// RR is requested when the game is supported, the adapter is NVIDIA, the row is on and Path Traced GI is on. With PT off
+// the row keeps its value, so turning PT on restores the row's choice; with PT on the row toggles RR freely (debugging).
+inline bool RrRequested() {
+  return g_state.supported && g_rr_gpu_nvidia.load() == 1 && g_rr_enabled > 0.5f && pt::PtRequested();
+}
 
 // Why the RR guide buffers are not (or are) produced this frame; shown on the status row.
 enum class GuideReason : uint8_t { Off,

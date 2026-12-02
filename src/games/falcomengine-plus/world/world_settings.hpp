@@ -332,9 +332,9 @@ inline void AddSettings(renodx::utils::settings::Settings* settings, bool suppor
       .default_value = 1.f,
       .label = "DLSS Ray Reconstruction",
       .section = "Ray Tracing",
-      .tooltip = "Runs DLSS Ray Reconstruction through a separate D3D12 NGX runtime and shared-resource bridge while the game remains on D3D11. The selected preset is shown below. Needs an NVIDIA RTX GPU and DLSS selected in the game's graphics options; game DLSS Super Resolution is used as the fallback when RR cannot submit an output.",
+      .tooltip = "Runs DLSS Ray Reconstruction through a separate D3D12 NGX runtime and shared-resource bridge while the game remains on D3D11. The selected preset is shown below. Needs an NVIDIA RTX GPU and DLSS selected in the game's graphics options; game DLSS Super Resolution is used as the fallback when RR cannot submit an output. Needs Path Traced GI: while it is off, RR stays off and game DLSS Super Resolution is used.",
       .labels = {"Off", "On"},
-      .is_enabled = []() { return rr::g_rr_gpu_nvidia.load() == 1; },
+      .is_enabled = []() { return rr::g_rr_gpu_nvidia.load() == 1 && pt::PtRequested(); },
       .is_visible = [visible]() { return rr::g_rr_perf_rows > 0.5f && visible(); },  // TEMP perf test (remove)
   });
   settings->push_back(new Setting{
