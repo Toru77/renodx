@@ -95,3 +95,8 @@ if(FALCOM_NRD_SDK_ROOT)
     target_compile_definitions(${ADDON} PRIVATE FALCOM_NRD_ENABLED=1)
   endif()
 endif()
+
+# Frame generation M1 probe: presentation layouts, device isolation and runtime loading, with no ReShade and no game.
+# Its vendored Streamline/FidelityFX headers are reached only through quoted relative includes.
+add_executable(falcom-fg-present-probe EXCLUDE_FROM_ALL "${ADDON_PATH}/framegen/tests/fg_present_probe.cpp")
+target_link_libraries(falcom-fg-present-probe PRIVATE d3d11 d3d12 dxgi wintrust crypt32)

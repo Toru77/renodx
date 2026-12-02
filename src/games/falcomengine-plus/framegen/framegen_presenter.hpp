@@ -1,0 +1,213 @@
+#pragma once
+
+// Frame generation presenter core: the D3D12 device, queue and swapchain that real (and later generated) frames are
+// presented through, fed from the D3D11 game frame by a shared NT-handle texture and a shared fence (the same handoff
+// RR uses, rr_interop.hpp).
+
+#include <Windows.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <cstdint>
+#include <format>
+#include <memory>
+#include <string>
+#include <utility>
+
+namespace falcom_framegen {
+
+inline constexpr uint32_t PRESENT_BUFFER_COUNT = 3u;
+// CLSID_D3D12DeviceFactory from d3d12.h, spelled out so neither dxguid.lib nor INITGUID is needed (as rt12_probe.hpp
+// does for the SDK configuration CLSID).
+inline constexpr GUID D3D12_DEVICE_FACTORY_CLSID = {0x114863bf, 0xc386, 0x4aee, {0xb3, 0x9d, 0x8f, 0x0b, 0xbb, 0x06, 0x29, 0x55}};
+
+struct HandleCloser {
+  void operator()(HANDLE handle) const { CloseHandle(handle); }
+};
+using UniqueHandle = std::unique_ptr<void, HandleCloser>;
+
+struct Presenter {
+  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+  std::array<Microsoft::WRL::ComPtr<ID3D12CommandAllocator>, PRESENT_BUFFER_COUNT> allocators;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list;
+  Microsoft::WRL::ComPtr<ID3D12Fence> frame_fence;
+  UniqueHandle frame_event;
+  std::array<uint64_t, PRESENT_BUFFER_COUNT> allocator_fence_values = {};
+  uint64_t frame_fence_value = 0u;
+  Microsoft::WRL::ComPtr<IDXGISwapChain3> swapchain;
+  bool allow_tearing = false;
+  Microsoft::WRL::ComPtr<ID3D12Resource> shared_texture;
+  Microsoft::WRL::ComPtr<ID3D12Fence> shared_fence;
+  std::string failure;
+};
+
+// D3D12CreateDevice returns one shared device per adapter, so RR (rr_d3d12.hpp) and rt12 (rt12_backend.hpp) already
+// share one native device. The frame generation device comes from ID3D12DeviceFactory with the singleton disabled, so
+// NGX and Streamline state on it is separate from RR's, and RR's NVSDK_NGX_D3D12_Shutdown1 cannot reach it (Q10).
+inline HRESULT CreatePresenterDevice(IDXGIAdapter* adapter, Presenter* presenter) {
+  const auto fail = [presenter](const char* step, HRESULT hr) {
+    presenter->failure = std::format("{} hr=0x{:08x}", step, static_cast<uint32_t>(hr));
+    return hr;
+  };
+  static HMODULE d3d12_module = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (d3d12_module == nullptr) return fail("load d3d12.dll", E_FAIL);
+  const auto get_interface = reinterpret_cast<PFN_D3D12_GET_INTERFACE>(GetProcAddress(d3d12_module, "D3D12GetInterface"));
+  if (get_interface == nullptr) return fail("D3D12GetInterface export", E_NOINTERFACE);
+  Microsoft::WRL::ComPtr<ID3D12DeviceFactory> device_factory;
+  HRESULT hr = get_interface(D3D12_DEVICE_FACTORY_CLSID, IID_PPV_ARGS(device_factory.GetAddressOf()));
+  if (FAILED(hr)) return fail("D3D12GetInterface(DeviceFactory)", hr);
+  hr = device_factory->SetFlags(D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON);
+  if (FAILED(hr)) return fail("ID3D12DeviceFactory::SetFlags", hr);
+  hr = device_factory->CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(presenter->device.GetAddressOf()));
+  if (FAILED(hr)) return fail("ID3D12DeviceFactory::CreateDevice", hr);
+  const D3D12_COMMAND_QUEUE_DESC queue_desc = {
+      .Type = D3D12_COMMAND_LIST_TYPE_DIRECT,
+      .Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
+      .Flags = D3D12_COMMAND_QUEUE_FLAG_NONE,
+      .NodeMask = 0u,
+  };
+  hr = presenter->device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(presenter->queue.GetAddressOf()));
+  if (FAILED(hr)) return fail("CreateCommandQueue", hr);
+  for (auto& allocator : presenter->allocators) {
+    hr = presenter->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()));
+    if (FAILED(hr)) return fail("CreateCommandAllocator", hr);
+  }
+  hr = presenter->device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, presenter->allocators[0].Get(), nullptr,
+                                            IID_PPV_ARGS(presenter->command_list.GetAddressOf()));
+  if (FAILED(hr)) return fail("CreateCommandList", hr);
+  hr = presenter->command_list->Close();
+  if (FAILED(hr)) return fail("CommandList::Close", hr);
+  hr = presenter->device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(presenter->frame_fence.GetAddressOf()));
+  if (FAILED(hr)) return fail("CreateFence", hr);
+  presenter->frame_event.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+  if (!presenter->frame_event) return fail("CreateEventW", HRESULT_FROM_WIN32(GetLastError()));
+  return S_OK;
+}
+
+// Flip-model description in the game's back-buffer size and format. Tearing is requested when the system supports it,
+// so a sync interval of 0 presents unthrottled; pacing belongs to the frame generation swapchain (Q11).
+inline DXGI_SWAP_CHAIN_DESC1 PresenterSwapchainDesc(IDXGIFactory2* factory, uint32_t width, uint32_t height, DXGI_FORMAT format,
+                                                    Presenter* presenter) {
+  BOOL tearing_supported = FALSE;
+  Microsoft::WRL::ComPtr<IDXGIFactory5> factory5;
+  if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(factory5.GetAddressOf())))
+      && FAILED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing_supported, sizeof(tearing_supported)))) {
+    tearing_supported = FALSE;
+  }
+  presenter->allow_tearing = tearing_supported != FALSE;
+  return {
+      .Width = width,
+      .Height = height,
+      .Format = format,
+      .Stereo = FALSE,
+      .SampleDesc = {.Count = 1u, .Quality = 0u},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
+      .BufferCount = PRESENT_BUFFER_COUNT,
+      .Scaling = DXGI_SCALING_STRETCH,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
+      .AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED,
+      .Flags = (presenter->allow_tearing ? static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : 0u),
+  };
+}
+
+// Mirrors the game swapchain's color space (SDR or HDR10) at creation and whenever it changes.
+inline HRESULT ApplyPresenterColorSpace(DXGI_COLOR_SPACE_TYPE color_space, Presenter* presenter) {
+  UINT support = 0u;
+  HRESULT hr = presenter->swapchain->CheckColorSpaceSupport(color_space, &support);
+  if (SUCCEEDED(hr) && (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0u) {
+    hr = DXGI_ERROR_UNSUPPORTED;
+  }
+  if (SUCCEEDED(hr)) {
+    hr = presenter->swapchain->SetColorSpace1(color_space);
+  }
+  if (FAILED(hr)) {
+    presenter->failure = std::format("color space {} hr=0x{:08x}", static_cast<uint32_t>(color_space), static_cast<uint32_t>(hr));
+  }
+  return hr;
+}
+
+// factory is the native DXGI factory, or a Streamline proxy of it when DLSS-G owns the swapchain.
+inline HRESULT CreatePresenterSwapchain(IDXGIFactory2* factory, HWND hwnd, uint32_t width, uint32_t height, DXGI_FORMAT format,
+                                        DXGI_COLOR_SPACE_TYPE color_space, Presenter* presenter) {
+  const DXGI_SWAP_CHAIN_DESC1 desc = PresenterSwapchainDesc(factory, width, height, format, presenter);
+  Microsoft::WRL::ComPtr<IDXGISwapChain1> swapchain1;
+  HRESULT hr = factory->CreateSwapChainForHwnd(presenter->queue.Get(), hwnd, &desc, nullptr, nullptr, swapchain1.GetAddressOf());
+  if (SUCCEEDED(hr)) {
+    hr = swapchain1.As(&presenter->swapchain);
+  }
+  if (FAILED(hr)) {
+    presenter->failure = std::format("CreateSwapChainForHwnd hr=0x{:08x}", static_cast<uint32_t>(hr));
+    return hr;
+  }
+  return ApplyPresenterColorSpace(color_space, presenter);
+}
+
+inline HRESULT OpenSharedFrame(HANDLE texture_handle, HANDLE fence_handle, Presenter* presenter) {
+  HRESULT hr = presenter->device->OpenSharedHandle(texture_handle, IID_PPV_ARGS(presenter->shared_texture.ReleaseAndGetAddressOf()));
+  if (FAILED(hr)) {
+    presenter->failure = std::format("OpenSharedHandle texture hr=0x{:08x}", static_cast<uint32_t>(hr));
+    return hr;
+  }
+  hr = presenter->device->OpenSharedHandle(fence_handle, IID_PPV_ARGS(presenter->shared_fence.ReleaseAndGetAddressOf()));
+  if (FAILED(hr)) {
+    presenter->failure = std::format("OpenSharedHandle fence hr=0x{:08x}", static_cast<uint32_t>(hr));
+  }
+  return hr;
+}
+
+// Copies the shared D3D11 frame into the current back buffer and presents it. The GPU waits for the D3D11 side's signal
+// of shared_fence_value. The shared texture stays in COMMON and is promoted to COPY_SOURCE implicitly.
+inline HRESULT PresentSharedFrame(uint64_t shared_fence_value, UINT sync_interval, Presenter* presenter) {
+  const UINT back_buffer_index = presenter->swapchain->GetCurrentBackBufferIndex();
+  // The allocator of this back buffer may still be in use by a frame the GPU has not finished.
+  if (presenter->frame_fence->GetCompletedValue() < presenter->allocator_fence_values[back_buffer_index]) {
+    const HRESULT wait_hr = presenter->frame_fence->SetEventOnCompletion(presenter->allocator_fence_values[back_buffer_index],
+                                                                         presenter->frame_event.get());
+    if (FAILED(wait_hr)) return wait_hr;
+    WaitForSingleObject(presenter->frame_event.get(), INFINITE);
+  }
+  Microsoft::WRL::ComPtr<ID3D12Resource> back_buffer;
+  HRESULT hr = presenter->swapchain->GetBuffer(back_buffer_index, IID_PPV_ARGS(back_buffer.GetAddressOf()));
+  if (SUCCEEDED(hr)) {
+    hr = presenter->allocators[back_buffer_index]->Reset();
+  }
+  if (SUCCEEDED(hr)) {
+    hr = presenter->command_list->Reset(presenter->allocators[back_buffer_index].Get(), nullptr);
+  }
+  if (FAILED(hr)) return hr;
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  barrier.Transition.pResource = back_buffer.Get();
+  barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+  barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+  barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+  presenter->command_list->ResourceBarrier(1u, &barrier);
+  presenter->command_list->CopyResource(back_buffer.Get(), presenter->shared_texture.Get());
+  std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+  presenter->command_list->ResourceBarrier(1u, &barrier);
+  hr = presenter->command_list->Close();
+  if (FAILED(hr)) return hr;
+  hr = presenter->queue->Wait(presenter->shared_fence.Get(), shared_fence_value);
+  if (FAILED(hr)) return hr;
+  std::array<ID3D12CommandList*, 1> command_lists = {presenter->command_list.Get()};
+  presenter->queue->ExecuteCommandLists(static_cast<UINT>(command_lists.size()), command_lists.data());
+  const UINT present_flags = ((sync_interval == 0u && presenter->allow_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0u);
+  hr = presenter->swapchain->Present(sync_interval, present_flags);
+  if (FAILED(hr)) return hr;
+  presenter->frame_fence_value += 1u;
+  presenter->allocator_fence_values[back_buffer_index] = presenter->frame_fence_value;
+  return presenter->queue->Signal(presenter->frame_fence.Get(), presenter->frame_fence_value);
+}
+
+inline void WaitPresenterIdle(Presenter* presenter) {
+  presenter->frame_fence_value += 1u;
+  if (SUCCEEDED(presenter->queue->Signal(presenter->frame_fence.Get(), presenter->frame_fence_value))
+      && SUCCEEDED(presenter->frame_fence->SetEventOnCompletion(presenter->frame_fence_value, presenter->frame_event.get()))) {
+    WaitForSingleObject(presenter->frame_event.get(), INFINITE);
+  }
+}
+
+}  // namespace falcom_framegen
