@@ -1,0 +1,123 @@
+#pragma once
+
+// Frame generation diagnostics: the "Copy report" button's plain-text report (settings, presenter, inputs and the last
+// frame's final-draw trace, camera tracking, DLSS-G, FSR FG, and the recent frame generation log), copied to the Windows
+// clipboard so one paste carries everything.
+
+#include <Windows.h>
+
+#include <cstdint>
+#include <format>
+#include <shared_mutex>
+#include <string>
+
+#include "./framegen_camera.hpp"
+#include "./framegen_passthrough.hpp"
+
+namespace falcom_framegen::report {
+
+inline void CopyReportToClipboard(const char* game) {
+  std::string text = std::format("Falcom Engine+ frame generation report\ngame={} tick={}\n", game, GetTickCount64());
+  {
+    const std::shared_lock lock(passthrough::g_state.mutex);
+    const auto& state = passthrough::g_state;
+    const auto& status = state.status;
+    const auto& inputs = state.inputs;
+    text += std::format("[settings] mode={} dlssg_multiplier={} vsync={} view={} debug={}\n", passthrough::g_framegen_mode,
+                        passthrough::g_dlssg_multiplier, passthrough::g_presenter_vsync, passthrough::g_presenter_view,
+                        passthrough::g_framegen_debug);
+    text += std::format("[presenter] reason={} size={}x{} format={} color_space={} presented={} last_hr=0x{:08x} failure='{}' "
+                        "failed={} swapchain_streamline={} swapchain_ffx={} child_hwnd={} game_hwnd={}\n",
+                        passthrough::ReasonName(status.reason), status.width, status.height, static_cast<uint32_t>(status.format),
+                        static_cast<uint32_t>(status.color_space), status.presented_frames, status.last_hr, status.failure,
+                        state.failed, state.swapchain_from_streamline, state.swapchain_from_ffx,
+                        static_cast<const void*>(state.child_hwnd), static_cast<const void*>(state.game_hwnd));
+    text += std::format("[inputs] hudless_replays={} frames_without_final_draw={} frames_without_tonemap={} replay='{}' "
+                        "depth={}x{} format={} source_format={} motion={}x{} format={} generation={} inputs_hr=0x{:08x} "
+                        "inputs_failure='{}'\n",
+                        status.hudless_replays, status.frames_without_final_draw, status.frames_without_tonemap,
+                        status.replay_detail, status.depth_width, status.depth_height, static_cast<uint32_t>(status.depth_format),
+                        static_cast<uint32_t>(status.depth_source_format), status.motion_width, status.motion_height,
+                        static_cast<uint32_t>(status.motion_format), inputs.generation, status.inputs_hr, status.inputs_failure);
+    text += std::format("[final draw] seen={} draws_after_final={} indexed={} count={} instances={} first={} vertex_offset={} "
+                        "rtv_format={} srv_format={} viewport={}x{}+{},{} present_bound rtv={} srv={} ps={} back_buffer=0x{:x} "
+                        "tonemap_target=0x{:x} draws_after_tonemap={} traced={}\n",
+                        inputs.last_final_seen, inputs.last_draws_after_final, inputs.last_final_args.indexed,
+                        inputs.last_final_args.count, inputs.last_final_args.instance_count, inputs.last_final_args.first,
+                        inputs.last_final_args.vertex_offset, static_cast<uint32_t>(inputs.last_final_rtv_format),
+                        static_cast<uint32_t>(inputs.last_final_srv_format), inputs.last_final_viewport.Width,
+                        inputs.last_final_viewport.Height, inputs.last_final_viewport.TopLeftX, inputs.last_final_viewport.TopLeftY,
+                        inputs.last_present_rtv_bound, inputs.last_present_srv_bound, inputs.last_present_ps_bound,
+                        inputs.last_back_buffer, inputs.last_tonemap_target, inputs.last_draws_after_tonemap,
+                        inputs.last_trace_count);
+    for (uint32_t index = 0u; index < inputs.last_trace_count; ++index) {
+      const passthrough::TraceDraw& draw = inputs.last_trace[index];
+      const char* const target_name = (draw.target == inputs.last_back_buffer
+                                           ? " (back buffer)"
+                                           : (draw.target == inputs.last_tonemap_target ? " (tonemap target)" : ""));
+      text += std::format("  draw {} ps=0x{:08x} rt=0x{:x}{} t0=0x{:x}{}{}\n", index, draw.pixel_hash, draw.target, target_name,
+                          draw.source, (draw.source == inputs.last_tonemap_target ? " (tonemap target)" : ""),
+                          (draw.final_candidate ? " FINAL" : ""));
+    }
+    text += std::format("[dlssg] reason={} streamline_attempted={} ready={} streamline_failure='{}' on={} complete_streak={} "
+                        "incomplete_streak={} frames_max={} dynamic={} last_presented={} generated_presents={} status=0x{:x} "
+                        "result={} failure='{}' reflex_low_latency={}\n",
+                        passthrough::DlssgReasonName(status.dlssg_reason), state.streamline_attempted,
+                        state.streamline_device != nullptr, state.streamline.failure, state.dlssg_on, state.complete_streak,
+                        state.incomplete_streak, status.dlssg_frames_max, status.dlssg_dynamic_supported,
+                        status.dlssg_last_presented, status.dlssg_generated_presents, status.dlssg_status_bits,
+                        status.dlssg_last_result, status.dlssg_failure, state.reflex_low_latency);
+    text += std::format("[fsrfg] reason={} ffx_attempted={} ready={} ffx_failure='{}' enabled={} dispatched={} failed={} "
+                        "first_failure={} configure={} prepare={} failure='{}'\n",
+                        passthrough::FsrfgReasonName(status.fsrfg_reason), state.ffx_attempted, state.ffx_ready,
+                        state.ffx.failure, state.fsrfg_enabled, status.fsrfg_dispatched, status.fsrfg_failed,
+                        status.fsrfg_first_failure, status.fsrfg_configure_result, status.fsrfg_prepare_result,
+                        status.fsrfg_failure);
+  }
+  {
+    const std::shared_lock camera_lock(camera::g_state.mutex);
+    const auto& camera_state = camera::g_state;
+    const size_t tracked = camera::g_tracked_count.load(std::memory_order_relaxed);
+    text += std::format("[camera] prev_register={} lighting_binds={} promotions={} rejected={} last='{}' near={} far={} "
+                        "fov={} depth_inverted={} jitter={},{} tracked={}\n",
+                        camera_state.prev_view_proj_register, camera_state.lighting_binds, camera_state.promotions,
+                        camera_state.rejected, camera_state.last_reason, camera_state.current.near_plane,
+                        camera_state.current.far_plane, camera_state.current.fov_y, camera_state.current.depth_inverted,
+                        camera_state.current.jitter_x_clip, camera_state.current.jitter_y_clip, tracked);
+    for (size_t index = 0u; index < tracked; ++index) {
+      text += std::format("  cb 0x{:x} floats={} contents={} maps={} updates={}\n", camera_state.tracked_buffers[index],
+                          camera_state.tracked_floats[index], camera_state.content_floats[index],
+                          camera_state.map_counts[index], camera_state.update_counts[index]);
+    }
+  }
+  {
+    const std::shared_lock ring_lock(passthrough::g_log_ring.mutex);
+    const auto& ring = passthrough::g_log_ring;
+    text += "[log]\n";
+    for (size_t index = 0u; index < ring.count; ++index) {
+      text += "  " + ring.lines[(ring.next + ring.lines.size() - ring.count + index) % ring.lines.size()] + "\n";
+    }
+  }
+  // The clipboard takes UTF-16 text; the report is pasted as is.
+  const int wide_length = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+  bool copied = false;
+  if (wide_length > 0 && OpenClipboard(nullptr) != FALSE) {
+    EmptyClipboard();
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, (static_cast<size_t>(wide_length) + 1u) * sizeof(wchar_t));
+    auto* const wide = (memory != nullptr ? static_cast<wchar_t*>(GlobalLock(memory)) : nullptr);
+    if (wide != nullptr) {
+      MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide, wide_length);
+      wide[wide_length] = L'\0';
+      GlobalUnlock(memory);
+      copied = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
+    }
+    if (!copied && memory != nullptr) {
+      GlobalFree(memory);
+    }
+    CloseClipboard();
+  }
+  passthrough::NoteLog(std::format("report {} ({} characters)", (copied ? "copied to the clipboard" : "could not be copied"),
+                                   text.size()));
+}
+
+}  // namespace falcom_framegen::report

@@ -234,8 +234,32 @@ inline void RecordDrawAfterTonemap(reshade::api::command_list* cmd_list, const p
     inputs.final_seen = true;
     inputs.final_args = args;
     inputs.draws_after_final = 0u;
+    // The final draw's render target, t0 and viewport, recorded now: the game may unbind them before present.
+    ID3D11RenderTargetView* final_rtv = nullptr;
+    native_context->OMGetRenderTargets(1u, &final_rtv, nullptr);
+    ID3D11ShaderResourceView* final_srv = nullptr;
+    native_context->PSGetShaderResources(0u, 1u, &final_srv);
+    UINT viewport_count = 1u;
+    D3D11_VIEWPORT final_viewport = {};
+    native_context->RSGetViewports(&viewport_count, &final_viewport);
+    inputs.final_views_valid = final_rtv != nullptr && final_srv != nullptr && viewport_count >= 1u;
+    if (final_rtv != nullptr) {
+      final_rtv->GetDesc(&inputs.final_rtv_desc);
+      final_rtv->Release();
+    }
+    if (final_srv != nullptr) {
+      final_srv->GetDesc(&inputs.final_srv_desc);
+      final_srv->Release();
+    }
+    inputs.final_viewport = final_viewport;
   } else if (inputs.final_seen) {
     inputs.draws_after_final += 1u;
+  }
+  inputs.draws_after_tonemap += 1u;
+  if (passthrough::g_framegen_debug >= 0.5f && inputs.trace_count < inputs.trace.size()) {
+    inputs.trace[inputs.trace_count] = {
+        .pixel_hash = pixel_hash, .target = target, .source = source, .final_candidate = final_candidate};
+    inputs.trace_count += 1u;
   }
 }
 
@@ -261,9 +285,10 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
   return false;
 }
 
-// The present event (before ReShade renders its effects, before reshade_present). The final draw's native state is
-// still bound: its shader, constants, samplers and geometry. Only RTV0 and PS t0 are swapped for the replay, then
-// restored; the replay writes the HUD-less input.
+// The present event (before ReShade renders its effects, before reshade_present). The final draw's shader, constants,
+// samplers and geometry are still bound; its render target, t0 and viewport may already be unbound, so the descriptions
+// recorded at the draw are used. Only RTV0, PS t0 and the viewport are swapped for the replay, then restored to whatever
+// is bound now; the replay writes the HUD-less input.
 inline void OnPresent() {
   if (passthrough::g_framegen_mode < 0.5f) return;
   const bool after_tonemap = passthrough::g_after_tonemap.exchange(false, std::memory_order_relaxed);
@@ -278,16 +303,36 @@ inline void OnPresent() {
   if (inputs.copy_pending) {
     CopyPendingInputs();
   }
+  const char* replay_failure = nullptr;
+  if (!inputs.final_seen) {
+    replay_failure = "no final draw this frame";
+  } else if (inputs.draws_after_final != 0u) {
+    replay_failure = "draws after the final draw";
+  } else if (inputs.scene_copy == nullptr) {
+    replay_failure = "no scene copy";
+  } else if (!inputs.final_views_valid) {
+    replay_failure = "final draw had no render target or t0";
+  }
+  ID3D11DeviceContext4* const context = state.context11.Get();
+  std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> game_rtvs = {};
+  ID3D11DepthStencilView* game_dsv = nullptr;
+  ID3D11ShaderResourceView* game_srv = nullptr;
+  ID3D11PixelShader* game_ps = nullptr;
+  std::array<D3D11_VIEWPORT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> game_viewports = {};
+  auto game_viewport_count = static_cast<UINT>(game_viewports.size());
+  context->OMGetRenderTargets(static_cast<UINT>(game_rtvs.size()), game_rtvs.data(), &game_dsv);
+  context->PSGetShaderResources(0u, 1u, &game_srv);
+  context->PSGetShader(&game_ps, nullptr, nullptr);
+  context->RSGetViewports(&game_viewport_count, game_viewports.data());
+  inputs.last_present_rtv_bound = game_rtvs[0] != nullptr;
+  inputs.last_present_srv_bound = game_srv != nullptr;
+  inputs.last_present_ps_bound = game_ps != nullptr;
+  if (replay_failure == nullptr && game_ps == nullptr) {
+    replay_failure = "pixel shader unbound at present";
+  }
+  HRESULT hr = S_OK;
   bool replayed = false;
-  HRESULT hr = E_UNEXPECTED;
-  if (inputs.final_seen && inputs.draws_after_final == 0u && inputs.scene_copy != nullptr) {
-    ID3D11DeviceContext4* const context = state.context11.Get();
-    std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> game_rtvs = {};
-    ID3D11DepthStencilView* game_dsv = nullptr;
-    context->OMGetRenderTargets(static_cast<UINT>(game_rtvs.size()), game_rtvs.data(), &game_dsv);
-    ID3D11ShaderResourceView* game_srv = nullptr;
-    context->PSGetShaderResources(0u, 1u, &game_srv);
-    hr = ((game_rtvs[0] != nullptr && game_srv != nullptr) ? S_OK : E_UNEXPECTED);
+  if (replay_failure == nullptr) {
     // The HUD-less texture is the typeless member of the back buffer's group, so its view can use the format of the
     // game's own back-buffer view (an sRGB view encodes on write).
     DXGI_FORMAT hudless_format = DXGI_FORMAT_UNKNOWN;
@@ -298,37 +343,31 @@ inline void OnPresent() {
       case DXGI_FORMAT_R16G16B16A16_FLOAT: hudless_format = DXGI_FORMAT_R16G16B16A16_TYPELESS; break;
       default:                             break;
     }
+    hr = EnsureSharedInput(&inputs.hudless, state.status.width, state.status.height, hudless_format,
+                           static_cast<UINT>(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE));
     if (SUCCEEDED(hr)) {
-      hr = EnsureSharedInput(&inputs.hudless, state.status.width, state.status.height, hudless_format,
-                             static_cast<UINT>(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE));
-    }
-    if (SUCCEEDED(hr)) {
-      D3D11_RENDER_TARGET_VIEW_DESC game_rtv_desc = {};
-      game_rtvs[0]->GetDesc(&game_rtv_desc);
       D3D11_RENDER_TARGET_VIEW_DESC hudless_rtv_desc = {};
       Microsoft::WRL::ComPtr<ID3D11Resource> hudless_rtv_resource;
       if (inputs.hudless_rtv != nullptr) {
         inputs.hudless_rtv->GetDesc(&hudless_rtv_desc);
         inputs.hudless_rtv->GetResource(hudless_rtv_resource.GetAddressOf());
       }
-      if (inputs.hudless_rtv == nullptr || hudless_rtv_desc.Format != game_rtv_desc.Format
+      if (inputs.hudless_rtv == nullptr || hudless_rtv_desc.Format != inputs.final_rtv_desc.Format
           || hudless_rtv_resource.Get() != static_cast<ID3D11Resource*>(inputs.hudless.texture.Get())) {
-        hr = state.device11->CreateRenderTargetView(inputs.hudless.texture.Get(), &game_rtv_desc,
+        hr = state.device11->CreateRenderTargetView(inputs.hudless.texture.Get(), &inputs.final_rtv_desc,
                                                     inputs.hudless_rtv.ReleaseAndGetAddressOf());
       }
     }
     if (SUCCEEDED(hr)) {
-      D3D11_SHADER_RESOURCE_VIEW_DESC game_srv_desc = {};
-      game_srv->GetDesc(&game_srv_desc);
       D3D11_SHADER_RESOURCE_VIEW_DESC scene_srv_desc = {};
       Microsoft::WRL::ComPtr<ID3D11Resource> scene_srv_resource;
       if (inputs.scene_copy_srv != nullptr) {
         inputs.scene_copy_srv->GetDesc(&scene_srv_desc);
         inputs.scene_copy_srv->GetResource(scene_srv_resource.GetAddressOf());
       }
-      if (inputs.scene_copy_srv == nullptr || scene_srv_desc.Format != game_srv_desc.Format
+      if (inputs.scene_copy_srv == nullptr || scene_srv_desc.Format != inputs.final_srv_desc.Format
           || scene_srv_resource.Get() != static_cast<ID3D11Resource*>(inputs.scene_copy.Get())) {
-        hr = state.device11->CreateShaderResourceView(inputs.scene_copy.Get(), &game_srv_desc,
+        hr = state.device11->CreateShaderResourceView(inputs.scene_copy.Get(), &inputs.final_srv_desc,
                                                       inputs.scene_copy_srv.ReleaseAndGetAddressOf());
       }
     }
@@ -338,6 +377,7 @@ inline void OnPresent() {
       ID3D11ShaderResourceView* const scene_srv = inputs.scene_copy_srv.Get();
       context->OMSetRenderTargets(1u, &hudless_rtv, game_dsv);
       context->PSSetShaderResources(0u, 1u, &scene_srv);
+      context->RSSetViewports(1u, &inputs.final_viewport);
       const passthrough::DrawArgs& args = inputs.final_args;
       if (args.indexed) {
         context->DrawIndexedInstanced(args.count, args.instance_count, args.first, args.vertex_offset, args.first_instance);
@@ -346,44 +386,70 @@ inline void OnPresent() {
       }
       context->OMSetRenderTargets(static_cast<UINT>(game_rtvs.size()), game_rtvs.data(), game_dsv);
       context->PSSetShaderResources(0u, 1u, &game_srv);
+      context->RSSetViewports(game_viewport_count, game_viewports.data());
       replayed = true;
-    }
-    for (ID3D11RenderTargetView* game_rtv : game_rtvs) {
-      if (game_rtv != nullptr) {
-        game_rtv->Release();
-      }
-    }
-    if (game_dsv != nullptr) {
-      game_dsv->Release();
-    }
-    if (game_srv != nullptr) {
-      game_srv->Release();
+    } else {
+      replay_failure = "create HUD-less view";
     }
   }
+  for (ID3D11RenderTargetView* game_rtv : game_rtvs) {
+    if (game_rtv != nullptr) {
+      game_rtv->Release();
+    }
+  }
+  if (game_dsv != nullptr) {
+    game_dsv->Release();
+  }
+  if (game_srv != nullptr) {
+    game_srv->Release();
+  }
+  if (game_ps != nullptr) {
+    game_ps->Release();
+  }
+  inputs.last_trace = inputs.trace;
+  inputs.last_trace_count = inputs.trace_count;
+  inputs.last_draws_after_tonemap = inputs.draws_after_tonemap;
+  inputs.last_tonemap_target = reinterpret_cast<uint64_t>(inputs.tonemap_target.Get());
+  inputs.last_back_buffer = reinterpret_cast<uint64_t>(state.back_buffer11);
+  inputs.last_final_seen = inputs.final_seen;
+  inputs.last_draws_after_final = inputs.draws_after_final;
+  inputs.last_final_args = inputs.final_args;
+  inputs.last_final_rtv_format = inputs.final_rtv_desc.Format;
+  inputs.last_final_srv_format = inputs.final_srv_desc.Format;
+  inputs.last_final_viewport = inputs.final_viewport;
   if (replayed) {
     inputs.replayed_frame = state.status.presented_frames;
     state.status.hudless_replays += 1u;
+    state.status.replay_detail = "ok";
   } else {
     state.status.frames_without_final_draw += 1u;
-    if (inputs.final_seen) {
-      state.status.inputs_hr = static_cast<uint32_t>(hr);
-      state.status.inputs_failure = "replay final draw";
-    }
+    state.status.replay_detail = std::format("{} (hr=0x{:08x})", replay_failure, static_cast<uint32_t>(hr));
+    state.status.inputs_hr = static_cast<uint32_t>(FAILED(hr) ? hr : E_UNEXPECTED);
+    state.status.inputs_failure = std::string("replay final draw: ") + replay_failure;
   }
-  if (replayed != inputs.last_replayed) {
-    inputs.last_replayed = replayed;
-    reshade::log::message(
-        reshade::log::level::info,
-        std::format("[Falcom Engine+] [framegen] HUD-less replay {} final_draw_seen={} draws_after_final={} indexed={} "
-                    "count={} hr=0x{:08x}",
-                    (replayed ? "active" : "inactive"), inputs.final_seen, inputs.draws_after_final,
-                    inputs.final_args.indexed, inputs.final_args.count, static_cast<uint32_t>(hr))
-            .c_str());
+  if (state.status.replay_detail != inputs.logged_replay_detail) {
+    inputs.logged_replay_detail = state.status.replay_detail;
+    passthrough::NoteLog(std::format("HUD-less replay {} final_draw_seen={} draws_after_final={} indexed={} count={} "
+                                     "present_bound rtv={} srv={} ps={}",
+                                     state.status.replay_detail, inputs.final_seen, inputs.draws_after_final,
+                                     inputs.final_args.indexed, inputs.final_args.count, inputs.last_present_rtv_bound,
+                                     inputs.last_present_srv_bound, inputs.last_present_ps_bound));
+  }
+  if (passthrough::g_framegen_debug >= 0.5f && state.status.presented_frames % 300u == 0u) {
+    passthrough::NoteLog(std::format("summary presented={} replays={} without_final={} without_tonemap={} draws_after_tonemap={} "
+                                     "dlssg={} fsrfg={}",
+                                     state.status.presented_frames, state.status.hudless_replays,
+                                     state.status.frames_without_final_draw, state.status.frames_without_tonemap,
+                                     inputs.draws_after_tonemap, passthrough::DlssgReasonName(state.status.dlssg_reason),
+                                     passthrough::FsrfgReasonName(state.status.fsrfg_reason)));
   }
   inputs.tonemap_target.Reset();
   inputs.copy_pending = false;
   inputs.final_seen = false;
   inputs.draws_after_final = 0u;
+  inputs.final_views_valid = false;
+  inputs.trace_count = 0u;
+  inputs.draws_after_tonemap = 0u;
 }
 
 }  // namespace falcom_framegen::inputs

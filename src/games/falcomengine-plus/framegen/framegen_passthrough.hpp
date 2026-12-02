@@ -41,6 +41,34 @@ inline float g_framegen_mode = 0.f;  // 0 = off, 1 = presenter only (test), 2 = 
 
 inline bool DlssgRequested() { return g_framegen_mode >= 1.5f && g_framegen_mode < 2.5f; }
 inline bool FsrfgRequested() { return g_framegen_mode >= 2.5f; }
+
+inline float g_framegen_debug = 0.f;  // "Frame generation debug log": draw trace and periodic summaries for the report
+
+// Recent frame generation events, for the report and ReShade.log. Leaf lock: taken last, never while waiting for another.
+struct LogRing {
+  std::shared_mutex mutex;
+  std::array<std::string, 128> lines;
+  size_t next = 0u;
+  size_t count = 0u;
+};
+
+inline LogRing g_log_ring;
+
+inline void NoteLog(const std::string& line, reshade::log::level level = reshade::log::level::info) {
+  reshade::log::message(level, ("[Falcom Engine+] [framegen] " + line).c_str());
+  const std::unique_lock lock(g_log_ring.mutex);
+  g_log_ring.lines[g_log_ring.next] = std::format("{} {}", GetTickCount64(), line);
+  g_log_ring.next = (g_log_ring.next + 1u) % g_log_ring.lines.size();
+  g_log_ring.count = std::min(g_log_ring.count + 1u, g_log_ring.lines.size());
+}
+
+// Streamline warnings and errors go to ReShade's log; info lines are dropped.
+inline void OnStreamlineLog(sl::LogType type, const char* message) {
+  if (type == sl::LogType::eInfo || message == nullptr) return;
+  NoteLog(std::format("[streamline] {}", message),
+          (type == sl::LogType::eError ? reshade::log::level::error : reshade::log::level::warning));
+}
+
 inline float g_dlssg_multiplier = 0.f;  // 0 = 2x, 1 = 3x, 2 = 4x, 3 = dynamic
 inline float g_presenter_vsync = 1.f;
 inline float g_presenter_view = 0.f;
@@ -94,13 +122,6 @@ inline const char* FsrfgReasonName(FsrfgReason reason) {
     case FsrfgReason::DISPATCH_FAILED:    return "dispatch_failed";
   }
   return "unknown";
-}
-
-// Streamline warnings and errors go to ReShade's log; info lines are dropped.
-inline void OnStreamlineLog(sl::LogType type, const char* message) {
-  if (type == sl::LogType::eInfo || message == nullptr) return;
-  reshade::log::message((type == sl::LogType::eError ? reshade::log::level::error : reshade::log::level::warning),
-                        std::format("[Falcom Engine+] [streamline] {}", message).c_str());
 }
 
 enum class Reason : uint8_t {
@@ -162,6 +183,7 @@ struct Status {
   DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
   uint32_t inputs_hr = 0u;
   std::string inputs_failure;
+  std::string replay_detail;
   DlssgReason dlssg_reason = DlssgReason::OFF;
   uint32_t dlssg_frames_max = 0u;
   bool dlssg_dynamic_supported = false;
@@ -200,6 +222,16 @@ struct DrawArgs {
   uint32_t first_instance = 0u;
 };
 
+// One post-tonemap draw of the frame, for the report (recorded only while the debug log is on).
+struct TraceDraw {
+  uint32_t pixel_hash = 0u;
+  uint64_t target = 0u;
+  uint64_t source = 0u;
+  bool final_candidate = false;
+};
+
+inline constexpr size_t TRACE_DRAW_LIMIT = 32u;
+
 // M3 inputs (framegen_inputs.hpp). Members under "per frame" are reset at every present.
 struct FrameInputs {
   SharedInput hudless;  // final draw replayed on the pre-UI scene; back-buffer size, typeless back-buffer format
@@ -211,9 +243,24 @@ struct FrameInputs {
   Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depth_uav;
   Microsoft::WRL::ComPtr<ID3D11ComputeShader> depth_convert_cs;
   uint64_t replayed_frame = UINT64_MAX;
-  bool last_replayed = false;
   // Bumped whenever a shared input is reallocated: frame generation reapplies its options and resets history.
   uint64_t generation = 0u;
+  std::string logged_replay_detail;
+  // The last presented frame, for the report.
+  std::array<TraceDraw, TRACE_DRAW_LIMIT> last_trace = {};
+  uint32_t last_trace_count = 0u;
+  uint32_t last_draws_after_tonemap = 0u;
+  uint64_t last_tonemap_target = 0u;
+  uint64_t last_back_buffer = 0u;
+  bool last_final_seen = false;
+  uint32_t last_draws_after_final = 0u;
+  DrawArgs last_final_args;
+  DXGI_FORMAT last_final_rtv_format = DXGI_FORMAT_UNKNOWN;
+  DXGI_FORMAT last_final_srv_format = DXGI_FORMAT_UNKNOWN;
+  D3D11_VIEWPORT last_final_viewport = {};
+  bool last_present_rtv_bound = false;
+  bool last_present_srv_bound = false;
+  bool last_present_ps_bound = false;
   // Per frame.
   Microsoft::WRL::ComPtr<ID3D11Resource> tonemap_target;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pending_depth_srv;
@@ -223,6 +270,14 @@ struct FrameInputs {
   bool final_seen = false;
   DrawArgs final_args;
   uint32_t draws_after_final = 0u;
+  // The final draw's render target, t0 and viewport, recorded at the draw: the game may unbind them before present.
+  D3D11_RENDER_TARGET_VIEW_DESC final_rtv_desc = {};
+  D3D11_SHADER_RESOURCE_VIEW_DESC final_srv_desc = {};
+  D3D11_VIEWPORT final_viewport = {};
+  bool final_views_valid = false;
+  std::array<TraceDraw, TRACE_DRAW_LIMIT> trace = {};
+  uint32_t trace_count = 0u;
+  uint32_t draws_after_tonemap = 0u;
 };
 
 struct State {
@@ -477,13 +532,10 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     g_state.status.failure = g_state.presenter.failure;
     if (reason == g_state.logged_reason) return;
     g_state.logged_reason = reason;
-    reshade::log::message(
-        reshade::log::level::info,
-        std::format("[Falcom Engine+] [framegen] presenter {} hr=0x{:08x} {}x{} format={} color_space={} failure={}",
-                    ReasonName(reason), static_cast<uint32_t>(hr), g_state.status.width, g_state.status.height,
-                    static_cast<uint32_t>(g_state.status.format), static_cast<uint32_t>(g_state.status.color_space),
-                    g_state.presenter.failure)
-            .c_str());
+    NoteLog(std::format("presenter {} hr=0x{:08x} {}x{} format={} color_space={} failure={}",
+                        ReasonName(reason), static_cast<uint32_t>(hr), g_state.status.width, g_state.status.height,
+                        static_cast<uint32_t>(g_state.status.format), static_cast<uint32_t>(g_state.status.color_space),
+                        g_state.presenter.failure));
   };
   const auto fail = [&](Reason reason, HRESULT hr) {
     TeardownSwapchain(&g_state);
@@ -1098,14 +1150,11 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   g_state.status.fsrfg_first_failure = g_state.ffx_counter.first_failure.load(std::memory_order_relaxed);
   if (fsrfg_reason != g_state.logged_fsrfg_reason) {
     g_state.logged_fsrfg_reason = fsrfg_reason;
-    reshade::log::message(
-        reshade::log::level::info,
-        std::format("[Falcom Engine+] [framegen] FSR FG {} dispatched={} failed={} first_failure={} configure={} prepare={} "
-                    "failure={}",
-                    FsrfgReasonName(fsrfg_reason), g_state.status.fsrfg_dispatched, g_state.status.fsrfg_failed,
-                    g_state.status.fsrfg_first_failure, g_state.status.fsrfg_configure_result,
-                    g_state.status.fsrfg_prepare_result, g_state.status.fsrfg_failure)
-            .c_str());
+    NoteLog(std::format("FSR FG {} dispatched={} failed={} first_failure={} configure={} prepare={} "
+                        "failure={}",
+                        FsrfgReasonName(fsrfg_reason), g_state.status.fsrfg_dispatched, g_state.status.fsrfg_failed,
+                        g_state.status.fsrfg_first_failure, g_state.status.fsrfg_configure_result,
+                        g_state.status.fsrfg_prepare_result, g_state.status.fsrfg_failure));
   }
   if (SUCCEEDED(present_hr)) {
     present_hr = PresentSharedFrame(present_source, g_state.shared.fence_value, (g_presenter_vsync >= 0.5f ? 1u : 0u),
@@ -1162,13 +1211,10 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   }
   if (g_state.status.dlssg_reason != g_state.logged_dlssg_reason) {
     g_state.logged_dlssg_reason = g_state.status.dlssg_reason;
-    reshade::log::message(
-        reshade::log::level::info,
-        std::format("[Falcom Engine+] [framegen] DLSS-G {} status=0x{:x} frames_max={} dynamic={} result={} failure={}",
-                    DlssgReasonName(g_state.status.dlssg_reason), g_state.status.dlssg_status_bits,
-                    g_state.status.dlssg_frames_max, g_state.status.dlssg_dynamic_supported,
-                    g_state.status.dlssg_last_result, g_state.status.dlssg_failure)
-            .c_str());
+    NoteLog(std::format("DLSS-G {} status=0x{:x} frames_max={} dynamic={} result={} failure={}",
+                        DlssgReasonName(g_state.status.dlssg_reason), g_state.status.dlssg_status_bits,
+                        g_state.status.dlssg_frames_max, g_state.status.dlssg_dynamic_supported,
+                        g_state.status.dlssg_last_result, g_state.status.dlssg_failure));
   }
   g_state.status.presented_frames += 1u;
   set_reason(Reason::PRESENTING, S_OK);

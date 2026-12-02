@@ -58,6 +58,7 @@
 #include "./framegen/framegen_passthrough.hpp"  // FG M2: pass-through presenter (layout A)
 #include "./framegen/framegen_inputs.hpp"  // FG M3: HUD-less replay, depth and motion inputs
 #include "./framegen/framegen_camera.hpp"  // FG M4a: cb_scene camera for frame generation constants
+#include "./framegen/framegen_report.hpp"  // FG M7: debug report (Copy report)
 
 namespace {
 
@@ -8394,6 +8395,23 @@ static void OnPushDescriptorsCapture(
         && views[0].handle != 0u) {
       uint32_t hash = pixel_hash();
       if (IsLightingShader(hash)) {
+        // FG M7: the frame generation camera is cb_scene as the lighting draw holds it. b0 is bound long before this
+        // pixel shader (its own push never sees the lighting shader), so it is read from the context here.
+        if (falcom_framegen::passthrough::g_framegen_mode >= 1.5f && device->get_api() == reshade::api::device_api::d3d11) {
+          auto* const lighting_context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());  // NOLINT(performance-no-int-to-ptr)
+          ID3D11Buffer* scene_cb = nullptr;
+          lighting_context->PSGetConstantBuffers(0u, 1u, &scene_cb);
+          uint64_t scene_cb_bytes = 0u;
+          if (scene_cb != nullptr) {
+            D3D11_BUFFER_DESC scene_cb_desc = {};
+            scene_cb->GetDesc(&scene_cb_desc);
+            scene_cb_bytes = scene_cb_desc.ByteWidth;
+          }
+          falcom_framegen::camera::OnLightingSceneCb(reinterpret_cast<uint64_t>(scene_cb), scene_cb_bytes);
+          if (scene_cb != nullptr) {
+            scene_cb->Release();
+          }
+        }
         if (d->captured_depth_srv.handle != views[0].handle
             || !d->captured_depth_live.load(std::memory_order_acquire)) {
           auto info = CSResolveCapture(device, views[0]);
@@ -8734,9 +8752,6 @@ static void OnPushDescriptorsCapture(
           d->captured_cbv_live = true;
           d->captured_scene_cbv_frame = d->frame_index;
           d->captured_scene_cbv_view = cbv_views[0];
-          if (falcom_framegen::passthrough::g_framegen_mode >= 1.5f && IsLightingShader(pixel_hash())) {
-            falcom_framegen::camera::OnLightingSceneCb(buf.handle, buffer_size);
-          }
         }
       }
     }
@@ -17348,6 +17363,34 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
     });
     settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenDebugLog",
+        .binding = &falcom_framegen::passthrough::g_framegen_debug,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "Frame generation debug log",
+        .section = "Frame Generation",
+        .tooltip = "Records the last frame's draw trace and periodic summaries for the report, and shows Copy report, which "
+                   "copies everything (settings, status, draw trace, camera, DLSS-G, FSR FG, recent log) to the clipboard.",
+        .labels = {"Off", "On"},
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenCopyReport",
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .can_reset = false,
+        .label = "Frame generation report",
+        .section = "Frame Generation",
+        .on_draw = []() {
+          if (ImGui::Button("Copy report")) {
+            falcom_framegen::report::CopyReportToClipboard(
+                (IsKai() ? "kai" : (IsSora2nd() ? "sora2nd" : (IsSora1st() ? "sora1st" : "other"))));
+          }
+          ImGui::SameLine();
+          ImGui::TextDisabled("Copies the full frame generation report to the clipboard.");
+          return false;
+        },
+        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_debug >= 0.5f; },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenStatus",
         .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
         .can_reset = false,
@@ -17370,6 +17413,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                       static_cast<unsigned long long>(status.hudless_replays),
                       static_cast<unsigned long long>(status.frames_without_final_draw),
                       static_cast<unsigned long long>(status.frames_without_tonemap));
+          ImGui::Text("HUD-less replay: %s", status.replay_detail.c_str());
           ImGui::Text("Depth: %ux%u format %u, motion: %ux%u format %u", status.depth_width, status.depth_height,
                       static_cast<uint32_t>(status.depth_format), status.motion_width, status.motion_height,
                       static_cast<uint32_t>(status.motion_format));
@@ -17379,17 +17423,23 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           falcom_framegen::camera::Constants camera_constants;
           uint64_t camera_promotions = 0u;
           uint64_t camera_rejected = 0u;
+          uint64_t camera_lighting_binds = 0u;
+          const char* camera_reason = "";
           {
             const std::shared_lock camera_lock(falcom_framegen::camera::g_state.mutex);
             camera_constants = falcom_framegen::camera::g_state.current;
             camera_promotions = falcom_framegen::camera::g_state.promotions;
             camera_rejected = falcom_framegen::camera::g_state.rejected;
+            camera_lighting_binds = falcom_framegen::camera::g_state.lighting_binds;
+            camera_reason = falcom_framegen::camera::g_state.last_reason;
           }
           ImGui::Text("Camera: near %.3f, far %.1f, fov %.1f deg, depth %s, jitter %.5f %.5f (promoted %llu, rejected %llu)",
                       camera_constants.near_plane, camera_constants.far_plane, camera_constants.fov_y * 57.29578f,
                       (camera_constants.depth_inverted ? "inverted" : "standard"), camera_constants.jitter_x_clip,
                       camera_constants.jitter_y_clip, static_cast<unsigned long long>(camera_promotions),
                       static_cast<unsigned long long>(camera_rejected));
+          ImGui::Text("Camera tracking: lighting binds %llu, last: %s", static_cast<unsigned long long>(camera_lighting_binds),
+                      camera_reason);
           ImGui::Text("Depth source format: %u", static_cast<uint32_t>(status.depth_source_format));
           ImGui::Text("DLSS-G: %s, last present %u frame(s), generated presents %llu, max generated %u, dynamic %s",
                       falcom_framegen::passthrough::DlssgReasonName(status.dlssg_reason), status.dlssg_last_presented,

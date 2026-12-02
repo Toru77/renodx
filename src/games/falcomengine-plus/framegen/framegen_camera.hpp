@@ -64,6 +64,10 @@ struct State {
   Constants current;
   uint64_t promotions = 0u;
   uint64_t rejected = 0u;
+  uint64_t lighting_binds = 0u;
+  std::array<uint64_t, TRACKED_BUFFER_LIMIT> map_counts = {};
+  std::array<uint64_t, TRACKED_BUFFER_LIMIT> update_counts = {};
+  const char* last_reason = "no lighting bind yet";
 };
 
 inline State g_state;
@@ -102,6 +106,7 @@ inline void OnUnmapBufferRegion(reshade::api::device*, reshade::api::resource re
   if (index != TRACKED_BUFFER_LIMIT) {
     std::memcpy(g_state.contents[index].data(), g_state.mapped_data, g_state.mapped_floats * sizeof(float));
     g_state.content_floats[index] = g_state.mapped_floats;
+    g_state.map_counts[index] += 1u;
   }
   g_state.mapped_buffer = 0u;
   g_state.mapped_data = nullptr;
@@ -118,29 +123,42 @@ inline bool OnUpdateBufferRegion(reshade::api::device*, const void* data, reshad
                                          g_state.tracked_floats[index]);
   std::memcpy(g_state.contents[index].data(), data, floats * sizeof(float));
   g_state.content_floats[index] = floats;
+  g_state.update_counts[index] += 1u;
   return false;
 }
 
-// Called by addon.cpp when the lighting pass binds cb_scene. An unknown buffer is tracked from now on (its contents
-// arrive with the game's next update); a tracked one's latest contents become the frame's camera.
+// Called by addon.cpp at the lighting draw's depth bind (the lighting pixel shader is bound then) with the b0 buffer the
+// context holds: cb_scene as that draw uses it. buffer 0 = no b0 bound. An unknown buffer is tracked from now on (its
+// contents arrive with the game's next update); a tracked one's latest contents become the frame's camera.
 inline void OnLightingSceneCb(uint64_t buffer, uint64_t buffer_size) {
   const std::unique_lock lock(g_state.mutex);
-  if (g_state.prev_view_proj_register < 0) return;
+  g_state.lighting_binds += 1u;
+  if (buffer == 0u) {
+    g_state.last_reason = "lighting pass has no b0";
+    return;
+  }
+  if (g_state.prev_view_proj_register < 0) {
+    g_state.last_reason = "no camera layout for this game";
+    return;
+  }
   const size_t index = TrackedIndex(buffer);
   if (index == TRACKED_BUFFER_LIMIT) {
     const size_t count = g_tracked_count.load(std::memory_order_relaxed);
+    g_state.last_reason = "tracked buffer limit reached";
     if (count == TRACKED_BUFFER_LIMIT) return;
     g_state.tracked_buffers[count] = buffer;
     g_state.tracked_floats[count] =
         std::min<size_t>(static_cast<size_t>(std::min<uint64_t>(buffer_size, SIZE_MAX)) / sizeof(float), SCENE_FLOAT_LIMIT);
     g_state.content_floats[count] = 0u;
     g_tracked_count.store(count + 1u, std::memory_order_relaxed);
+    g_state.last_reason = "tracking a new cb_scene buffer";
     return;
   }
   const auto prev_register = static_cast<uint32_t>(g_state.prev_view_proj_register);
   const auto& floats = g_state.contents[index];
   if (g_state.content_floats[index] < (prev_register + 4u) * 4u) {
     g_state.rejected += 1u;
+    g_state.last_reason = "cb_scene contents not captured (no Map or Update seen)";
     return;
   }
   const auto load_matrix = [&floats](uint32_t first_register) {
@@ -233,11 +251,13 @@ inline void OnLightingSceneCb(uint64_t buffer, uint64_t buffer_size) {
           && std::isfinite(frame.fov_y) && frame.near_plane > 0.f && frame.far_plane > frame.near_plane;
   if (!valid) {
     g_state.rejected += 1u;
+    g_state.last_reason = "camera matrices invalid";
     return;
   }
   frame.fresh = true;
   g_state.current = frame;
   g_state.promotions += 1u;
+  g_state.last_reason = "promoted";
 }
 
 }  // namespace falcom_framegen::camera
