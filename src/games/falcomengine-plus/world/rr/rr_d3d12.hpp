@@ -184,7 +184,6 @@ class RrD3D12Runtime {
   using CreateFeatureFn = decltype(&NVSDK_NGX_D3D12_CreateFeature);
   using EvaluateFeatureFn = decltype(&NVSDK_NGX_D3D12_EvaluateFeature);
   using ReleaseFeatureFn = decltype(&NVSDK_NGX_D3D12_ReleaseFeature);
-  using ShutdownFn = decltype(&NVSDK_NGX_D3D12_Shutdown1);
 
   struct Slot {
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
@@ -251,6 +250,12 @@ class RrD3D12Runtime {
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(ngx_module_),
                             &ngx_module_owner_)) {
       return Fail("Retain NGX module", HRESULT_FROM_WIN32(GetLastError()), Failure::Exports);
+    }
+    // The NGX context is never shut down (see Shutdown), so _nvngx.dll must not unload while the process lives.
+    HMODULE pinned_ngx = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(ngx_module_), &pinned_ngx)) {
+      return Fail("Pin NGX module", HRESULT_FROM_WIN32(GetLastError()), Failure::Exports);
     }
     if (!ResolveNgx()) return false;
     if (!InitializeNgx(identity)) return false;
@@ -356,10 +361,9 @@ class RrD3D12Runtime {
       }
       slot.frame_owner.reset();
     }
-    if (ngx_initialized_) {
-      if (shutdown_ != nullptr) shutdown_(device12_.Get());
-      ngx_initialized_ = false;
-    }
+    // NVSDK_NGX_D3D12_Shutdown1 is never called: with driver 621.40 (_nvngx 32.0.16.2140) it faults at _nvngx+0x46694
+    // even as the only NGX client (framegen probe M1d). The context stays initialized for the process lifetime; the next
+    // runtime re-initializes NGX on the same device, which works without a shutdown.
     if (ngx_module_owner_ != nullptr) {
       FreeLibrary(ngx_module_owner_);
       ngx_module_owner_ = nullptr;
@@ -1027,7 +1031,7 @@ class RrD3D12Runtime {
   }
 
   bool ResolveNgx() {
-    if (!Resolve(ngx_module_, "NVSDK_NGX_D3D12_Init", &init_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_Init_Ext", &init_ext_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_Init_ProjectID", &init_project_id_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_GetCapabilityParameters", &get_capability_parameters_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_AllocateParameters", &allocate_parameters_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_DestroyParameters", &destroy_parameters_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_CreateFeature", &create_feature_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_EvaluateFeature", &evaluate_feature_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_ReleaseFeature", &release_feature_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_Shutdown1", &shutdown_)) {
+    if (!Resolve(ngx_module_, "NVSDK_NGX_D3D12_Init", &init_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_Init_Ext", &init_ext_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_Init_ProjectID", &init_project_id_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_GetCapabilityParameters", &get_capability_parameters_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_AllocateParameters", &allocate_parameters_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_DestroyParameters", &destroy_parameters_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_CreateFeature", &create_feature_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_EvaluateFeature", &evaluate_feature_) || !Resolve(ngx_module_, "NVSDK_NGX_D3D12_ReleaseFeature", &release_feature_)) {
       return false;
     }
     return true;
@@ -1053,7 +1057,6 @@ class RrD3D12Runtime {
                          &common_info);
     }
     if (NVSDK_NGX_FAILED(result)) return FailNgx("Initialize D3D12 NGX", result);
-    ngx_initialized_ = true;
     return true;
   }
 
@@ -1072,7 +1075,6 @@ class RrD3D12Runtime {
   NVSDK_NGX_Parameter* feature_parameters_ = nullptr;
   NVSDK_NGX_Handle* feature_ = nullptr;
   RrD3D12FeatureKey feature_key_;
-  bool ngx_initialized_ = false;
   bool initialized_ = false;
   bool shutdown_done_ = false;
   bool submission_unsafe_ = false;
@@ -1121,7 +1123,6 @@ class RrD3D12Runtime {
   CreateFeatureFn create_feature_ = nullptr;
   EvaluateFeatureFn evaluate_feature_ = nullptr;
   ReleaseFeatureFn release_feature_ = nullptr;
-  ShutdownFn shutdown_ = nullptr;
 };
 
 inline std::shared_mutex g_rr_d3d12_mutex;

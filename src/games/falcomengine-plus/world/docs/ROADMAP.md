@@ -339,6 +339,7 @@ Game facts: all world VS read `StructuredBuffer<InstanceParam> instances_g : t15
 - FXC was never available in the cloud; shaders were checked with DXC cs_6_0 there. On this PC the addon build runs FXC (`fxc.exe` in the repo `bin/`); a clean addon build is the compile check.
 - clang-tidy cannot run on addon.cpp on this PC: the VS-bundled clang-tidy 19.1.5 fails on the MSVC 18 STL (STL1000 requires Clang 20+). Until a clang-tidy 20+ is installed, the addon build is the only C++ check; clang-format 19.1.5 still applies to changed statements.
 - Build the addon from an MSVC x64 environment: run the build command inside vcvars64 (cmd /c "call C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat && cmake --build E:\RenoDX\renodx\build --config Release --target falcomengine-plus"); a plain shell fails.
+- NGX D3D12 lifecycle: never call `NVSDK_NGX_D3D12_Shutdown1`, and never `slShutdown()` while RR's NGX context lives. With driver 621.40 (`_nvngx` 32.0.16.2140) `Shutdown1` faults at `_nvngx+0x46694` even as the only client, and `slShutdown()` tears down process-wide NGX under RR (next RR call faults at `+0x6aa85` or returns `0xBAD0000B`). Contexts live for the process; re-init on the same device without a shutdown works; `_nvngx.dll` is pinned (framegen probe M1d, `framegen/tests/fg_present_probe.cpp --case ngx-shutdown|ngx-coexist`).
 
 ### Native test harness (`<repo>/.falcom-dev/harness`)
 
