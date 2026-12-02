@@ -31,6 +31,8 @@
 #include "../nvidia/streamline/include/sl_dlss_g.h"
 #include "../nvidia/streamline/include/sl_pcl.h"
 #include "../nvidia/streamline/include/sl_reflex.h"
+#include "../../../../../external/DLSS/include/nvsdk_ngx.h"
+#include "../../../../../external/DLSS/include/nvsdk_ngx_defs_dlssd.h"
 
 namespace {
 
@@ -38,9 +40,12 @@ constexpr uint32_t PROBE_WIDTH = 1280u;
 constexpr uint32_t PROBE_HEIGHT = 720u;
 constexpr wchar_t WINDOW_CLASS_NAME[] = L"FalcomFgPresentProbe";
 constexpr const char* USAGE =
-    "usage: falcom-fg-present-probe [--case all|isolation|second-swapchain|layout-a|layout-b|streamline|ffx|dlssg] "
-    "[--layout a|b] [--hdr10] [--borderless] [--dll-dir <path>] [--ffx-preload] [--seconds <n>] [--base-fps <n>]\n"
-    "  dlssg runs only when named; it is not part of all. --base-fps caps its real frames (default 60, 0 = uncapped).\n";
+    "usage: falcom-fg-present-probe "
+    "[--case all|isolation|second-swapchain|layout-a|layout-b|streamline|ffx|dlssg|ngx-coexist] "
+    "[--layout a|b] [--hdr10] [--borderless] [--extent-cycle] [--dll-dir <path>] [--ffx-preload] [--seconds <n>] "
+    "[--ngx-order sl-first|rr-first] [--base-fps <n>]\n"
+    "  dlssg and ngx-coexist run only when named; they are not part of all. "
+    "--base-fps caps its real frames (default 60, 0 = uncapped).\n";
 constexpr std::array<std::pair<const char*, wchar_t>, 2> LAYOUT_CASES = {{{"layout-a", L'a'}, {"layout-b", L'b'}}};
 
 // DLSS-G is switched on after this many complete tagged frames (Far Cry 6 waits for 8 complete input frames).
@@ -56,6 +61,66 @@ constexpr uint32_t DLSSG_DEFAULT_BASE_FPS = 60u;
 enum class FrameStage : uint8_t { BEFORE_RENDER,
                                   BEFORE_PRESENT,
                                   AFTER_PRESENT };
+
+// Driver exports that nvsdk_ngx.h does not declare (the static NGX library wraps them), with the signatures
+// world/rr/rr_d3d12.hpp and rr_ngx.hpp use.
+using NgxD3D12InitProjectIdFn = NVSDK_NGX_Result(NVSDK_CONV*)(const char*, NVSDK_NGX_EngineType, const char*, const wchar_t*,
+                                                             ID3D12Device*, NVSDK_NGX_Version, const NVSDK_NGX_FeatureCommonInfo*);
+using NgxD3D11InitProjectIdFn = NVSDK_NGX_Result(NVSDK_CONV*)(const char*, NVSDK_NGX_EngineType, const char*, const wchar_t*,
+                                                             ID3D11Device*, NVSDK_NGX_Version, const NVSDK_NGX_FeatureCommonInfo*);
+using NgxD3D11ShutdownFn = NVSDK_NGX_Result(NVSDK_CONV*)();
+
+// Sora 2nd's own NGX identity (its NVSDK_NGX_D3D11_Init_ProjectID call); RR replays the game's identity on D3D12.
+constexpr const char* SORA2ND_NGX_PROJECT_ID = "a0f57b54-1daf-4934-90ae-c4035c19df04";
+
+enum class NgxAction : uint8_t { NONE,
+                                 RR_INIT,
+                                 RR_SHUTDOWN,
+                                 GAME_D3D11_SHUTDOWN,
+                                 RR_RECREATE_FEATURE };
+// Q10 coexistence matrix: DLSS-G runs on the isolated presenter device through every phase while the RR stand-in changes
+// NGX state on the shared device.
+constexpr std::array<std::pair<const char*, NgxAction>, 6> NGX_PHASES = {{
+    {"baseline", NgxAction::NONE},
+    {"rr-init", NgxAction::RR_INIT},
+    {"rr-shutdown1", NgxAction::RR_SHUTDOWN},
+    {"rr-reinit", NgxAction::RR_INIT},
+    {"game-d3d11-global-shutdown", NgxAction::GAME_D3D11_SHUTDOWN},
+    {"rr-recreate-feature", NgxAction::RR_RECREATE_FEATURE},
+}};
+constexpr std::chrono::seconds NGX_PHASE_DURATION{3};
+
+// --extent-cycle: the depth/motion extent as a fraction of the display size, stepped every EXTENT_STEP_DURATION while
+// the inputs stay allocated at display size (how M2-M4 follow the game's internal resolution).
+constexpr std::array<float, 4> EXTENT_CYCLE_SCALES = {0.5f, 0.58f, 0.67f, 1.f};
+constexpr std::chrono::seconds EXTENT_STEP_DURATION{2};
+
+// RR stand-in: the shared D3D12CreateDevice device (as RR and rt12 get it) and the driver's NGX exports.
+struct RrNgxSession {
+  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list;
+  Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+  falcom_framegen::UniqueHandle fence_event;
+  uint64_t fence_value = 0u;
+  bool ready = false;
+  HMODULE ngx_module = nullptr;
+  bool ngx_was_loaded = false;
+  NgxD3D12InitProjectIdFn init_project_id = nullptr;
+  decltype(&NVSDK_NGX_D3D12_GetCapabilityParameters) get_capability_parameters = nullptr;
+  decltype(&NVSDK_NGX_D3D12_AllocateParameters) allocate_parameters = nullptr;
+  decltype(&NVSDK_NGX_D3D12_DestroyParameters) destroy_parameters = nullptr;
+  decltype(&NVSDK_NGX_D3D12_CreateFeature) create_feature = nullptr;
+  decltype(&NVSDK_NGX_D3D12_ReleaseFeature) release_feature = nullptr;
+  decltype(&NVSDK_NGX_D3D12_Shutdown1) shutdown1 = nullptr;
+  NgxD3D11InitProjectIdFn d3d11_init_project_id = nullptr;
+  NgxD3D11ShutdownFn d3d11_shutdown = nullptr;
+  NVSDK_NGX_Parameter* capability_parameters = nullptr;
+  NVSDK_NGX_Parameter* feature_parameters = nullptr;
+  NVSDK_NGX_Handle* feature = nullptr;
+  bool initialized = false;
+};
 
 std::atomic<uint32_t> g_top_mouse_messages{0u};
 std::atomic<uint32_t> g_top_key_messages{0u};
@@ -154,6 +219,8 @@ int wmain(int argc, wchar_t* argv[]) {
   bool hdr10 = false;
   bool ffx_preload = false;
   bool borderless = false;
+  bool rr_first = false;
+  bool extent_cycle = false;
   uint32_t base_fps = DLSSG_DEFAULT_BASE_FPS;
   uint32_t seconds = 10u;
   for (int index = 1; index < argc; ++index) {
@@ -176,6 +243,16 @@ int wmain(int argc, wchar_t* argv[]) {
     } else if (argument == L"--base-fps" && has_value) {
       index += 1;
       base_fps = static_cast<uint32_t>(std::wcstoul(argv[index], nullptr, 10));
+    } else if (argument == L"--ngx-order" && has_value) {
+      index += 1;
+      const std::wstring_view ngx_order = argv[index];
+      if (ngx_order != L"sl-first" && ngx_order != L"rr-first") {
+        std::printf("%s", USAGE);
+        return 2;
+      }
+      rr_first = ngx_order == L"rr-first";
+    } else if (argument == L"--extent-cycle") {
+      extent_cycle = true;
     } else if (argument == L"--borderless") {
       borderless = true;
     } else if (argument == L"--ffx-preload") {
@@ -663,7 +740,187 @@ int wmain(int argc, wchar_t* argv[]) {
     }
   }
 
-  if (case_filter == "dlssg") {
+  if (case_filter == "dlssg" || case_filter == "ngx-coexist") {
+    const bool ngx_coexist = case_filter == "ngx-coexist";
+    if (ngx_coexist) {
+      seconds = static_cast<uint32_t>(NGX_PHASES.size() * static_cast<size_t>(NGX_PHASE_DURATION.count())) + 2u;
+    }
+    if (extent_cycle) {
+      // Two full cycles, so the 100% -> 50% wrap is measured too.
+      seconds = (std::max)(seconds, static_cast<uint32_t>(2u * EXTENT_CYCLE_SCALES.size()
+                                                          * static_cast<size_t>(EXTENT_STEP_DURATION.count())) + 2u);
+    }
+    const std::wstring ngx_path = falcom_framegen::ResolveRuntimeDirectory(dll_directory).wstring();
+    const std::array<const wchar_t*, 1> ngx_feature_paths = {ngx_path.c_str()};
+    NVSDK_NGX_FeatureCommonInfo ngx_common_info = {};
+    ngx_common_info.PathListInfo.Path = ngx_feature_paths.data();
+    ngx_common_info.PathListInfo.Length = static_cast<unsigned int>(ngx_feature_paths.size());
+    RrNgxSession rr;
+    if (ngx_coexist) {
+      HRESULT rr_hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(rr.device.GetAddressOf()));
+      const D3D12_COMMAND_QUEUE_DESC rr_queue_desc = {
+          .Type = D3D12_COMMAND_LIST_TYPE_DIRECT,
+          .Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
+          .Flags = D3D12_COMMAND_QUEUE_FLAG_NONE,
+          .NodeMask = 0u,
+      };
+      if (SUCCEEDED(rr_hr)) {
+        rr_hr = rr.device->CreateCommandQueue(&rr_queue_desc, IID_PPV_ARGS(rr.queue.GetAddressOf()));
+      }
+      if (SUCCEEDED(rr_hr)) {
+        rr_hr = rr.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(rr.allocator.GetAddressOf()));
+      }
+      if (SUCCEEDED(rr_hr)) {
+        rr_hr = rr.device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, rr.allocator.Get(), nullptr,
+                                             IID_PPV_ARGS(rr.command_list.GetAddressOf()));
+      }
+      if (SUCCEEDED(rr_hr)) {
+        rr_hr = rr.command_list->Close();
+      }
+      if (SUCCEEDED(rr_hr)) {
+        rr_hr = rr.device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(rr.fence.GetAddressOf()));
+      }
+      rr.fence_event.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+      rr.ready = SUCCEEDED(rr_hr) && rr.fence_event != nullptr;
+      std::printf("[ngx-coexist] INFO order=%s rr_device_hr=0x%08lx ready=%d\n", (rr_first ? "rr-first" : "sl-first"),
+                  static_cast<unsigned long>(rr_hr), static_cast<int>(rr.ready));
+    }
+    bool ngx_actions_ok = true;
+    // Records the RayReconstruction CreateFeature with RR's creation parameters on the shared device and waits for it.
+    const auto rr_create_feature = [&]() -> NVSDK_NGX_Result {
+      if (!rr.initialized) return NVSDK_NGX_Result_Fail;
+      if (rr.feature != nullptr) {
+        rr.release_feature(std::exchange(rr.feature, nullptr));
+      }
+      if (rr.feature_parameters == nullptr) {
+        const NVSDK_NGX_Result allocate_result = rr.allocate_parameters(&rr.feature_parameters);
+        if (NVSDK_NGX_FAILED(allocate_result) || rr.feature_parameters == nullptr) return NVSDK_NGX_Result_Fail;
+      }
+      NVSDK_NGX_Parameter* parameters = rr.feature_parameters;
+      parameters->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
+      parameters->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
+      parameters->Set(NVSDK_NGX_Parameter_Width, width / 2u);
+      parameters->Set(NVSDK_NGX_Parameter_Height, height / 2u);
+      parameters->Set(NVSDK_NGX_Parameter_OutWidth, width);
+      parameters->Set(NVSDK_NGX_Parameter_OutHeight, height);
+      parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue, static_cast<int>(NVSDK_NGX_PerfQuality_Value_MaxPerf));
+      parameters->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
+                      static_cast<int>(NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
+                                       | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted));
+      parameters->Set(NVSDK_NGX_Parameter_DLSS_Denoise_Mode, static_cast<int>(NVSDK_NGX_DLSS_Denoise_Mode_DLUnified));
+      parameters->Set(NVSDK_NGX_Parameter_DLSS_Roughness_Mode, static_cast<unsigned int>(NVSDK_NGX_DLSS_Roughness_Mode_Packed));
+      parameters->Set(NVSDK_NGX_Parameter_Use_HW_Depth, static_cast<unsigned int>(NVSDK_NGX_DLSS_Depth_Type_HW));
+      parameters->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
+      HRESULT hr = rr.allocator->Reset();
+      if (SUCCEEDED(hr)) {
+        hr = rr.command_list->Reset(rr.allocator.Get(), nullptr);
+      }
+      if (FAILED(hr)) return NVSDK_NGX_Result_Fail;
+      const NVSDK_NGX_Result create_result =
+          rr.create_feature(rr.command_list.Get(), NVSDK_NGX_Feature_RayReconstruction, parameters, &rr.feature);
+      hr = rr.command_list->Close();
+      if (SUCCEEDED(hr)) {
+        std::array<ID3D12CommandList*, 1> command_lists = {rr.command_list.Get()};
+        rr.queue->ExecuteCommandLists(static_cast<UINT>(command_lists.size()), command_lists.data());
+        rr.fence_value += 1u;
+        hr = rr.queue->Signal(rr.fence.Get(), rr.fence_value);
+      }
+      if (SUCCEEDED(hr)) {
+        hr = rr.fence->SetEventOnCompletion(rr.fence_value, rr.fence_event.get());
+      }
+      if (FAILED(hr)) return NVSDK_NGX_Result_Fail;
+      WaitForSingleObject(rr.fence_event.get(), INFINITE);
+      return create_result;
+    };
+    // RR's shutdown order (rr_d3d12.hpp Shutdown): capability parameters, feature, feature parameters, Shutdown1.
+    const auto rr_shutdown = [&]() -> NVSDK_NGX_Result {
+      if (!rr.initialized) return NVSDK_NGX_Result_Fail;
+      if (rr.capability_parameters != nullptr) {
+        rr.destroy_parameters(std::exchange(rr.capability_parameters, nullptr));
+      }
+      if (rr.feature != nullptr) {
+        rr.release_feature(std::exchange(rr.feature, nullptr));
+      }
+      if (rr.feature_parameters != nullptr) {
+        rr.destroy_parameters(std::exchange(rr.feature_parameters, nullptr));
+      }
+      rr.initialized = false;
+      return rr.shutdown1(rr.device.Get());
+    };
+    const auto rr_init = [&](const char* phase_name) {
+      if (rr.ready && rr.ngx_module == nullptr) {
+        rr.ngx_module = GetModuleHandleW(L"_nvngx.dll");
+        rr.ngx_was_loaded = rr.ngx_module != nullptr;
+        const HMODULE driver_module = GetModuleHandleW(L"nvwgf2umx.dll");
+        if (rr.ngx_module == nullptr && driver_module != nullptr) {
+          std::array<wchar_t, 32768> driver_path = {};
+          const DWORD driver_length = GetModuleFileNameW(driver_module, driver_path.data(), static_cast<DWORD>(driver_path.size()));
+          if (driver_length != 0u && driver_length < driver_path.size()) {
+            std::string load_failure;
+            rr.ngx_module = falcom_framegen::LoadModuleFromPath(
+                std::filesystem::path(driver_path.data()).parent_path() / L"_nvngx.dll", &load_failure);
+            if (rr.ngx_module == nullptr) {
+              std::printf("[ngx-coexist] INFO _nvngx.dll %s\n", load_failure.c_str());
+            }
+          }
+        }
+        if (rr.ngx_module != nullptr) {
+          rr.init_project_id =
+              reinterpret_cast<NgxD3D12InitProjectIdFn>(GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D12_Init_ProjectID"));
+          rr.get_capability_parameters = reinterpret_cast<decltype(rr.get_capability_parameters)>(
+              GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D12_GetCapabilityParameters"));
+          rr.allocate_parameters = reinterpret_cast<decltype(rr.allocate_parameters)>(
+              GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D12_AllocateParameters"));
+          rr.destroy_parameters = reinterpret_cast<decltype(rr.destroy_parameters)>(
+              GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D12_DestroyParameters"));
+          rr.create_feature =
+              reinterpret_cast<decltype(rr.create_feature)>(GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D12_CreateFeature"));
+          rr.release_feature =
+              reinterpret_cast<decltype(rr.release_feature)>(GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D12_ReleaseFeature"));
+          rr.shutdown1 = reinterpret_cast<decltype(rr.shutdown1)>(GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D12_Shutdown1"));
+          rr.d3d11_init_project_id =
+              reinterpret_cast<NgxD3D11InitProjectIdFn>(GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D11_Init_ProjectID"));
+          // nvsdk_ngx.h declares the global NVSDK_NGX_D3D11_Shutdown only as deprecated; the driver still exports it.
+          rr.d3d11_shutdown = reinterpret_cast<NgxD3D11ShutdownFn>(GetProcAddress(rr.ngx_module, "NVSDK_NGX_D3D11_Shutdown"));
+        }
+        std::printf("[ngx-coexist] INFO ngx_module=%d already_loaded=%d\n", static_cast<int>(rr.ngx_module != nullptr),
+                    static_cast<int>(rr.ngx_was_loaded));
+        PrintLoadedModules("ngx-coexist", L"_nvngx");
+      }
+      const bool exports_ready = rr.init_project_id != nullptr && rr.get_capability_parameters != nullptr
+                                 && rr.allocate_parameters != nullptr && rr.destroy_parameters != nullptr
+                                 && rr.create_feature != nullptr && rr.release_feature != nullptr && rr.shutdown1 != nullptr;
+      NVSDK_NGX_Result init_result = NVSDK_NGX_Result_Fail;
+      if (rr.ready && exports_ready) {
+        init_result = rr.init_project_id(SORA2ND_NGX_PROJECT_ID, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "0.0", ngx_path.c_str(),
+                                         rr.device.Get(), NVSDK_NGX_Version_API, &ngx_common_info);
+      }
+      NVSDK_NGX_Result capability_result = NVSDK_NGX_Result_Fail;
+      int available = 0;
+      if (NVSDK_NGX_SUCCEED(init_result)) {
+        rr.initialized = true;
+        capability_result = rr.get_capability_parameters(&rr.capability_parameters);
+      }
+      if (NVSDK_NGX_SUCCEED(capability_result) && rr.capability_parameters != nullptr) {
+        capability_result = rr.capability_parameters->Get(NVSDK_NGX_Parameter_SuperSamplingDenoising_Available, &available);
+      }
+      NVSDK_NGX_Result create_result = NVSDK_NGX_Result_Fail;
+      if (available != 0) {
+        create_result = rr_create_feature();
+      }
+      ngx_actions_ok = ngx_actions_ok && NVSDK_NGX_SUCCEED(create_result);
+      std::printf("[ngx-coexist] INFO phase=%s action=rr-init init=0x%08x capability=0x%08x available=%d create=0x%08x\n",
+                  phase_name, static_cast<uint32_t>(init_result), static_cast<uint32_t>(capability_result), available,
+                  static_cast<uint32_t>(create_result));
+    };
+    size_t phases_completed = 0u;
+    bool phases_ok = true;
+    uint64_t phase_presented = 0u;
+    uint32_t phase_start_frame = 0u;
+    auto phase_start = std::chrono::steady_clock::now();
+    if (ngx_coexist && rr_first) {
+      rr_init("pre-streamline");
+    }
     g_streamline_info_log.store(true, std::memory_order_relaxed);
     const falcom_framegen::StreamlineRuntime streamline =
         falcom_framegen::LoadStreamline(dll_directory, &OnStreamlineLog, sl::LogLevel::eVerbose);
@@ -744,6 +1001,10 @@ int wmain(int argc, wchar_t* argv[]) {
             // Depth and motion at half the display size, as in Sora 2nd (1280x720 depth and RTV4 motion for 2560x1440).
             const uint32_t render_width = width / 2u;
             const uint32_t render_height = height / 2u;
+            // --extent-cycle allocates the inputs at display size and moves only the tag extent; otherwise the inputs are
+            // exactly render-sized as in M1b.
+            const uint32_t input_width = (extent_cycle ? width : render_width);
+            const uint32_t input_height = (extent_cycle ? height : render_height);
             const D3D12_RESOURCE_STATES input_state =
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             const D3D12_HEAP_PROPERTIES heap_properties = {
@@ -759,8 +1020,8 @@ int wmain(int argc, wchar_t* argv[]) {
               const D3D12_RESOURCE_DESC input_desc = {
                   .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                   .Alignment = 0u,
-                  .Width = render_width,
-                  .Height = render_height,
+                  .Width = input_width,
+                  .Height = input_height,
                   .DepthOrArraySize = 1u,
                   .MipLevels = 1u,
                   .Format = input_format,
@@ -819,8 +1080,13 @@ int wmain(int argc, wchar_t* argv[]) {
               dlssg_options.mode = sl::DLSSGMode::eOn;
               dlssg_options.numFramesToGenerate = 1u;
               dlssg_options.numBackBuffers = falcom_framegen::PRESENT_BUFFER_COUNT;
-              dlssg_options.mvecDepthWidth = render_width;
-              dlssg_options.mvecDepthHeight = render_height;
+              dlssg_options.mvecDepthWidth = input_width;
+              dlssg_options.mvecDepthHeight = input_height;
+              if (extent_cycle) {
+                dlssg_options.flags = sl::DLSSGFlags::eDynamicResolutionEnabled;
+                dlssg_options.dynamicResWidth = render_width;
+                dlssg_options.dynamicResHeight = render_height;
+              }
               dlssg_options.colorWidth = width;
               dlssg_options.colorHeight = height;
               dlssg_options.colorBufferFormat = static_cast<uint32_t>(format);
@@ -828,7 +1094,7 @@ int wmain(int argc, wchar_t* argv[]) {
               dlssg_options.depthBufferFormat = static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT);
               dlssg_options.hudLessBufferFormat = static_cast<uint32_t>(format);
               const sl::ViewportHandle viewport(0u);
-              const sl::Extent input_extent = {.top = 0u, .left = 0u, .width = render_width, .height = render_height};
+              sl::Extent input_extent = {.top = 0u, .left = 0u, .width = render_width, .height = render_height};
               const sl::Extent display_extent = {.top = 0u, .left = 0u, .width = width, .height = height};
               const std::array<sl::ResourceTag, 3> clear_tags = {{
                   {nullptr, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent},
@@ -848,6 +1114,11 @@ int wmain(int argc, wchar_t* argv[]) {
               uint64_t window_presented = 0u;
               uint32_t window_frames = 0u;
               auto last_poll = std::chrono::steady_clock::now();
+              uint32_t extent_steps_completed = 0u;
+              bool extent_steps_ok = true;
+              uint64_t extent_step_presented = 0u;
+              uint32_t extent_step_start_frame = 0u;
+              auto extent_step_start = std::chrono::steady_clock::now();
               const auto check = [&](const char* call, sl::Result result) {
                 if (result != sl::Result::eOk && first_failure == sl::Result::eOk) {
                   first_failure = result;
@@ -860,6 +1131,8 @@ int wmain(int argc, wchar_t* argv[]) {
                 state_result = dlssg_get_state(viewport, last_state, nullptr);
                 if (state_result == sl::Result::eOk) {
                   presented_total += last_state.numFramesActuallyPresented;
+                  phase_presented += last_state.numFramesActuallyPresented;
+                  extent_step_presented += last_state.numFramesActuallyPresented;
                   window_presented += last_state.numFramesActuallyPresented;
                   if (last_state.numFramesActuallyPresented > 1u) {
                     generated_presents += 1u;
@@ -909,6 +1182,12 @@ int wmain(int argc, wchar_t* argv[]) {
                       options_result = dlssg_set_options(viewport, dlssg_options);
                       enable_frame = frame;
                       last_poll = now;
+                      phase_presented = 0u;
+                      phase_start_frame = frame;
+                      phase_start = now;
+                      extent_step_presented = 0u;
+                      extent_step_start_frame = frame;
+                      extent_step_start = now;
                     } else if (enable_frame != UINT32_MAX) {
                       poll_state();
                       window_frames += 1u;
@@ -924,25 +1203,121 @@ int wmain(int argc, wchar_t* argv[]) {
                         last_poll = now;
                       }
                     }
+                    if (ngx_coexist && enable_frame != UINT32_MAX && phases_completed < NGX_PHASES.size()
+                        && now - phase_start >= NGX_PHASE_DURATION) {
+                      const uint32_t phase_frames = frame - phase_start_frame;
+                      const double phase_ratio =
+                          (phase_frames > 0u ? static_cast<double>(phase_presented) / phase_frames : 0.0);
+                      const bool phase_ok = state_result == sl::Result::eOk && last_state.status == sl::DLSSGStatus::eOk
+                                            && phase_ratio >= DLSSG_MIN_PRESENT_RATIO;
+                      phases_ok = phases_ok && phase_ok;
+                      std::printf("[ngx-coexist] PHASE %s name=%s real_frames=%u presented=%llu ratio=%.2f status=%u\n",
+                                  (phase_ok ? "OK" : "BROKEN"), NGX_PHASES[phases_completed].first, phase_frames,
+                                  static_cast<unsigned long long>(phase_presented), phase_ratio,
+                                  static_cast<uint32_t>(last_state.status));
+                      phases_completed += 1u;
+                      phase_presented = 0u;
+                      phase_start_frame = frame;
+                      phase_start = now;
+                      last_poll = now;
+                      if (phases_completed < NGX_PHASES.size()) {
+                        const auto& [phase_name, phase_action] = NGX_PHASES[phases_completed];
+                        // rr-first already ran the first RR init before Streamline loaded.
+                        const NgxAction action =
+                            ((rr_first && phases_completed == 1u) ? NgxAction::NONE : phase_action);
+                        switch (action) {
+                          case NgxAction::NONE:
+                            break;
+                          case NgxAction::RR_INIT:
+                            rr_init(phase_name);
+                            break;
+                          case NgxAction::RR_SHUTDOWN: {
+                            const NVSDK_NGX_Result shutdown_result = rr_shutdown();
+                            ngx_actions_ok = ngx_actions_ok && NVSDK_NGX_SUCCEED(shutdown_result);
+                            std::printf("[ngx-coexist] INFO phase=%s action=rr-shutdown1 result=0x%08x\n", phase_name,
+                                        static_cast<uint32_t>(shutdown_result));
+                            break;
+                          }
+                          case NgxAction::GAME_D3D11_SHUTDOWN: {
+                            Microsoft::WRL::ComPtr<ID3D11Device> game_device;
+                            const D3D_FEATURE_LEVEL game_feature_level = D3D_FEATURE_LEVEL_11_1;
+                            const HRESULT game_device_hr =
+                                D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0u, &game_feature_level, 1u,
+                                                  D3D11_SDK_VERSION, game_device.GetAddressOf(), nullptr, nullptr);
+                            NVSDK_NGX_Result game_init_result = NVSDK_NGX_Result_Fail;
+                            NVSDK_NGX_Result game_shutdown_result = NVSDK_NGX_Result_Fail;
+                            if (SUCCEEDED(game_device_hr) && rr.d3d11_init_project_id != nullptr && rr.d3d11_shutdown != nullptr) {
+                              game_init_result = rr.d3d11_init_project_id(SORA2ND_NGX_PROJECT_ID, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "0.0",
+                                                                          ngx_path.c_str(), game_device.Get(),
+                                                                          NVSDK_NGX_Version_API, &ngx_common_info);
+                              game_shutdown_result = rr.d3d11_shutdown();
+                            }
+                            ngx_actions_ok =
+                                ngx_actions_ok && NVSDK_NGX_SUCCEED(game_init_result) && NVSDK_NGX_SUCCEED(game_shutdown_result);
+                            std::printf("[ngx-coexist] INFO phase=%s action=game-d3d11-global-shutdown device_hr=0x%08lx "
+                                        "init=0x%08x shutdown=0x%08x\n",
+                                        phase_name, static_cast<unsigned long>(game_device_hr),
+                                        static_cast<uint32_t>(game_init_result), static_cast<uint32_t>(game_shutdown_result));
+                            break;
+                          }
+                          case NgxAction::RR_RECREATE_FEATURE: {
+                            const NVSDK_NGX_Result recreate_result = rr_create_feature();
+                            ngx_actions_ok = ngx_actions_ok && NVSDK_NGX_SUCCEED(recreate_result);
+                            std::printf("[ngx-coexist] INFO phase=%s action=rr-recreate-feature result=0x%08x\n", phase_name,
+                                        static_cast<uint32_t>(recreate_result));
+                            break;
+                          }
+                        }
+                      }
+                    }
+                    if (extent_cycle && enable_frame != UINT32_MAX && now - extent_step_start >= EXTENT_STEP_DURATION) {
+                      const uint32_t step_frames = frame - extent_step_start_frame;
+                      const double step_ratio =
+                          (step_frames > 0u ? static_cast<double>(extent_step_presented) / step_frames : 0.0);
+                      const bool step_ok = state_result == sl::Result::eOk && last_state.status == sl::DLSSGStatus::eOk
+                                           && first_failure == sl::Result::eOk && step_ratio >= DLSSG_MIN_PRESENT_RATIO;
+                      extent_steps_ok = extent_steps_ok && step_ok;
+                      std::printf("[extent-cycle] STEP %s index=%u extent=%ux%u allocation=%ux%u real_frames=%u presented=%llu "
+                                  "ratio=%.2f status=%u\n",
+                                  (step_ok ? "OK" : "BROKEN"), extent_steps_completed, input_extent.width, input_extent.height,
+                                  input_width, input_height, step_frames, static_cast<unsigned long long>(extent_step_presented),
+                                  step_ratio, static_cast<uint32_t>(last_state.status));
+                      extent_steps_completed += 1u;
+                      // The next extent applies from the next frame's tags and constants; reset stays false.
+                      const float next_scale = EXTENT_CYCLE_SCALES[extent_steps_completed % EXTENT_CYCLE_SCALES.size()];
+                      input_extent.width = static_cast<uint32_t>(static_cast<float>(width) * next_scale);
+                      input_extent.height = static_cast<uint32_t>(static_cast<float>(height) * next_scale);
+                      constants.mvecScale = sl::float2(1.f / static_cast<float>(input_extent.width),
+                                                       1.f / static_cast<float>(input_extent.height));
+                      extent_step_presented = 0u;
+                      extent_step_start_frame = frame;
+                      extent_step_start = now;
+                      last_poll = now;
+                    }
                     break;
                   }
                 }
               };
-              std::printf("[dlssg] INFO slReflexSetOptions=%d base_fps_cap=%u frame_limit_us=%u\n", static_cast<int>(reflex_result),
-                          base_fps, reflex_options.frameLimitUs);
+              std::printf("[dlssg] INFO slReflexSetOptions=%d base_fps_cap=%u frame_limit_us=%u extent_cycle=%d "
+                          "input_allocation=%ux%u\n",
+                          static_cast<int>(reflex_result), base_fps, reflex_options.frameLimitUs,
+                          static_cast<int>(extent_cycle), input_width, input_height);
               run_layout("dlssg-present", windows, &presenter, dlssg_frame);
               const uint32_t frames_after_enable = (enable_frame == UINT32_MAX ? 0u : completed_frames - enable_frame - 1u);
               const double present_ratio =
                   (frames_after_enable > 0u ? static_cast<double>(presented_total) / frames_after_enable : 0.0);
+              const bool extent_pass =
+                  !extent_cycle || (extent_steps_completed >= 2u * EXTENT_CYCLE_SCALES.size() && extent_steps_ok);
               const bool pass = reflex_result == sl::Result::eOk && options_result == sl::Result::eOk
                                 && state_result == sl::Result::eOk && last_state.status == sl::DLSSGStatus::eOk
-                                && first_failure == sl::Result::eOk && present_ratio >= DLSSG_MIN_PRESENT_RATIO;
+                                && first_failure == sl::Result::eOk && present_ratio >= DLSSG_MIN_PRESENT_RATIO && extent_pass;
               std::printf("[dlssg] %s real_frames=%u presented=%llu ratio=%.2f generated_presents=%llu status=%u slDLSSGSetOptions=%d "
-                          "first_failure=%s:%d frames_to_generate_max=%u base_fps_cap=%u\n",
+                          "first_failure=%s:%d frames_to_generate_max=%u base_fps_cap=%u extent_steps=%u extent_ok=%d\n",
                           (pass ? "PASS" : "FAIL"), frames_after_enable, static_cast<unsigned long long>(presented_total),
                           present_ratio, static_cast<unsigned long long>(generated_presents),
                           static_cast<uint32_t>(last_state.status), static_cast<int>(options_result), first_failure_call,
-                          static_cast<int>(first_failure), last_state.numFramesToGenerateMax, base_fps);
+                          static_cast<int>(first_failure), last_state.numFramesToGenerateMax, base_fps, extent_steps_completed,
+                          static_cast<int>(extent_steps_ok));
             }
             presenter.swapchain.Reset();
             streamline_factory.Reset();
@@ -955,6 +1330,20 @@ int wmain(int argc, wchar_t* argv[]) {
         std::printf("[dlssg] INFO slShutdown=%d\n", static_cast<int>(streamline.shutdown()));
       }
       destroy_layout_windows(windows);
+    }
+    if (ngx_coexist) {
+      // Streamline is shut down by now: RR's NGX must still create a feature and shut down cleanly.
+      const NVSDK_NGX_Result after_sl_result = rr_create_feature();
+      std::printf("[ngx-coexist] INFO action=rr-recreate-after-slShutdown result=0x%08x\n",
+                  static_cast<uint32_t>(after_sl_result));
+      const NVSDK_NGX_Result final_shutdown_result = rr_shutdown();
+      std::printf("[ngx-coexist] INFO action=rr-final-shutdown1 result=0x%08x\n",
+                  static_cast<uint32_t>(final_shutdown_result));
+      const bool pass = phases_completed == NGX_PHASES.size() && phases_ok && ngx_actions_ok
+                        && NVSDK_NGX_SUCCEED(after_sl_result) && NVSDK_NGX_SUCCEED(final_shutdown_result);
+      std::printf("[ngx-coexist] %s order=%s phases=%zu/%zu phases_ok=%d actions_ok=%d\n", (pass ? "PASS" : "FAIL"),
+                  (rr_first ? "rr-first" : "sl-first"), phases_completed, NGX_PHASES.size(), static_cast<int>(phases_ok),
+                  static_cast<int>(ngx_actions_ok));
     }
   }
   return 0;
