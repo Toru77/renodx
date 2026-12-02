@@ -41,10 +41,12 @@ constexpr uint32_t PROBE_HEIGHT = 720u;
 constexpr wchar_t WINDOW_CLASS_NAME[] = L"FalcomFgPresentProbe";
 constexpr const char* USAGE =
     "usage: falcom-fg-present-probe "
-    "[--case all|isolation|second-swapchain|layout-a|layout-b|streamline|ffx|dlssg|ngx-coexist|ngx-two-devices] "
+    "[--case all|isolation|second-swapchain|layout-a|layout-b|streamline|ffx|dlssg|ngx-coexist|ngx-two-devices|ngx-shutdown] "
     "[--layout a|b] [--hdr10] [--borderless] [--extent-cycle] [--dll-dir <path>] [--ffx-preload] [--seconds <n>] "
-    "[--ngx-order sl-first|rr-first] [--rr-device shared|presenter] [--ngx-identity same|different] [--base-fps <n>]\n"
-    "  dlssg, ngx-coexist and ngx-two-devices run only when named; they are not part of all. "
+    "[--ngx-order sl-first|rr-first] [--rr-device shared|presenter] [--ngx-identity same|different]"
+    " [--rr-shutdown1 never|phase] [--rr-final-shutdown1] [--rr-evaluate]"
+    " [--ngx-shutdown-variant solo|solo-keep-capability|other-context|d3d11-alive] [--base-fps <n>]\n"
+    "  dlssg, ngx-coexist, ngx-two-devices and ngx-shutdown run only when named; they are not part of all. "
     "--base-fps caps its real frames (default 60, 0 = uncapped).\n";
 constexpr std::array<std::pair<const char*, wchar_t>, 2> LAYOUT_CASES = {{{"layout-a", L'a'}, {"layout-b", L'b'}}};
 
@@ -83,7 +85,7 @@ enum class NgxAction : uint8_t { NONE,
 constexpr std::array<std::pair<const char*, NgxAction>, 6> NGX_PHASES = {{
     {"baseline", NgxAction::NONE},
     {"rr-init", NgxAction::RR_INIT},
-    {"rr-shutdown1", NgxAction::RR_SHUTDOWN},
+    {"rr-teardown", NgxAction::RR_SHUTDOWN},
     {"rr-reinit", NgxAction::RR_INIT},
     {"game-d3d11-global-shutdown", NgxAction::GAME_D3D11_SHUTDOWN},
     {"rr-recreate-feature", NgxAction::RR_RECREATE_FEATURE},
@@ -114,6 +116,15 @@ struct RrNgxSession {
   decltype(&NVSDK_NGX_D3D12_CreateFeature) create_feature = nullptr;
   decltype(&NVSDK_NGX_D3D12_ReleaseFeature) release_feature = nullptr;
   decltype(&NVSDK_NGX_D3D12_Shutdown1) shutdown1 = nullptr;
+  decltype(&NVSDK_NGX_D3D12_EvaluateFeature) evaluate_feature = nullptr;
+  // --rr-evaluate inputs, zero-filled committed resources: render-size guides, display-size UAV output.
+  Microsoft::WRL::ComPtr<ID3D12Resource> eval_color;
+  Microsoft::WRL::ComPtr<ID3D12Resource> eval_depth;
+  Microsoft::WRL::ComPtr<ID3D12Resource> eval_motion;
+  Microsoft::WRL::ComPtr<ID3D12Resource> eval_albedo;
+  Microsoft::WRL::ComPtr<ID3D12Resource> eval_specular;
+  Microsoft::WRL::ComPtr<ID3D12Resource> eval_normals;
+  Microsoft::WRL::ComPtr<ID3D12Resource> eval_output;
   NgxD3D11InitProjectIdFn d3d11_init_project_id = nullptr;
   NgxD3D11ShutdownFn d3d11_shutdown = nullptr;
   NVSDK_NGX_Parameter* capability_parameters = nullptr;
@@ -245,6 +256,10 @@ int wmain(int argc, wchar_t* argv[]) {
   bool rr_first = false;
   bool rr_on_presenter = false;
   bool ngx_same_identity = false;
+  bool rr_runtime_shutdown1 = false;
+  bool rr_final_shutdown1 = false;
+  bool rr_evaluate = false;
+  std::string ngx_shutdown_variant = "solo";
   bool extent_cycle = false;
   uint32_t base_fps = DLSSG_DEFAULT_BASE_FPS;
   uint32_t seconds = 10u;
@@ -294,6 +309,26 @@ int wmain(int argc, wchar_t* argv[]) {
       ngx_same_identity = ngx_identity == L"same";
     } else if (argument == L"--extent-cycle") {
       extent_cycle = true;
+    } else if (argument == L"--rr-shutdown1" && has_value) {
+      index += 1;
+      const std::wstring_view rr_shutdown1 = argv[index];
+      if (rr_shutdown1 != L"never" && rr_shutdown1 != L"phase") {
+        std::printf("%s", USAGE);
+        return 2;
+      }
+      rr_runtime_shutdown1 = rr_shutdown1 == L"phase";
+    } else if (argument == L"--rr-final-shutdown1") {
+      rr_final_shutdown1 = true;
+    } else if (argument == L"--rr-evaluate") {
+      rr_evaluate = true;
+    } else if (argument == L"--ngx-shutdown-variant" && has_value) {
+      index += 1;
+      ngx_shutdown_variant = falcom_framegen::ToUtf8(argv[index]);
+      if (ngx_shutdown_variant != "solo" && ngx_shutdown_variant != "solo-keep-capability"
+          && ngx_shutdown_variant != "other-context" && ngx_shutdown_variant != "d3d11-alive") {
+        std::printf("%s", USAGE);
+        return 2;
+      }
     } else if (argument == L"--borderless") {
       borderless = true;
     } else if (argument == L"--ffx-preload") {
@@ -789,7 +824,7 @@ int wmain(int argc, wchar_t* argv[]) {
   ngx_common_info.PathListInfo.Path = ngx_feature_paths.data();
   ngx_common_info.PathListInfo.Length = static_cast<unsigned int>(ngx_feature_paths.size());
   bool ngx_actions_ok = true;
-  const auto rr_create_objects = [](RrNgxSession* session) -> HRESULT {
+  const auto rr_create_objects = [&](RrNgxSession* session) -> HRESULT {
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {
         .Type = D3D12_COMMAND_LIST_TYPE_DIRECT,
         .Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
@@ -809,6 +844,54 @@ int wmain(int argc, wchar_t* argv[]) {
     }
     if (SUCCEEDED(hr)) {
       hr = session->device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(session->fence.GetAddressOf()));
+    }
+    const D3D12_HEAP_PROPERTIES eval_heap = {
+        .Type = D3D12_HEAP_TYPE_DEFAULT,
+        .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+        .CreationNodeMask = 1u,
+        .VisibleNodeMask = 1u,
+    };
+    const auto create_eval = [&](uint32_t eval_width, uint32_t eval_height, DXGI_FORMAT eval_format, bool unordered,
+                                 Microsoft::WRL::ComPtr<ID3D12Resource>* resource) {
+      const D3D12_RESOURCE_DESC eval_desc = {
+          .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+          .Alignment = 0u,
+          .Width = eval_width,
+          .Height = eval_height,
+          .DepthOrArraySize = 1u,
+          .MipLevels = 1u,
+          .Format = eval_format,
+          .SampleDesc = {.Count = 1u, .Quality = 0u},
+          .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+          .Flags = (unordered ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE),
+      };
+      const D3D12_RESOURCE_STATES eval_state =
+          (unordered ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                     : (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+      return session->device->CreateCommittedResource(&eval_heap, D3D12_HEAP_FLAG_NONE, &eval_desc, eval_state, nullptr,
+                                                      IID_PPV_ARGS(resource->GetAddressOf()));
+    };
+    if (SUCCEEDED(hr)) {
+      hr = create_eval(width / 2u, height / 2u, DXGI_FORMAT_R16G16B16A16_FLOAT, false, &session->eval_color);
+    }
+    if (SUCCEEDED(hr)) {
+      hr = create_eval(width / 2u, height / 2u, DXGI_FORMAT_R32_FLOAT, false, &session->eval_depth);
+    }
+    if (SUCCEEDED(hr)) {
+      hr = create_eval(width / 2u, height / 2u, DXGI_FORMAT_R16G16_FLOAT, false, &session->eval_motion);
+    }
+    if (SUCCEEDED(hr)) {
+      hr = create_eval(width / 2u, height / 2u, DXGI_FORMAT_R8G8B8A8_UNORM, false, &session->eval_albedo);
+    }
+    if (SUCCEEDED(hr)) {
+      hr = create_eval(width / 2u, height / 2u, DXGI_FORMAT_R8G8B8A8_UNORM, false, &session->eval_specular);
+    }
+    if (SUCCEEDED(hr)) {
+      hr = create_eval(width / 2u, height / 2u, DXGI_FORMAT_R16G16B16A16_FLOAT, false, &session->eval_normals);
+    }
+    if (SUCCEEDED(hr)) {
+      hr = create_eval(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &session->eval_output);
     }
     session->fence_event.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     session->ready = SUCCEEDED(hr) && session->fence_event != nullptr;
@@ -864,11 +947,13 @@ int wmain(int argc, wchar_t* argv[]) {
     std::printf("[ngx] DONE CreateFeature result=0x%08x\n", static_cast<uint32_t>(create_result));
     return create_result;
   };
-  // RR's shutdown order (rr_d3d12.hpp Shutdown): capability parameters, feature, feature parameters, Shutdown1.
-  const auto rr_shutdown = [&](RrNgxSession* session) -> NVSDK_NGX_Result {
+  // RR's teardown order (rr_d3d12.hpp Shutdown): capability parameters, feature, feature parameters, then Shutdown1 only
+  // when shutdown_ngx is set; otherwise the NGX context is kept and the session can create features again.
+  const auto rr_shutdown = [&](RrNgxSession* session, bool destroy_capability, bool shutdown_ngx) -> NVSDK_NGX_Result {
     if (!session->initialized) return NVSDK_NGX_Result_Fail;
-    std::printf("[ngx] CALL DestroyParameters/ReleaseFeature device=%p\n", static_cast<void*>(session->device.Get()));
-    if (session->capability_parameters != nullptr) {
+    std::printf("[ngx] CALL DestroyParameters/ReleaseFeature device=%p destroy_capability=%d\n",
+                static_cast<void*>(session->device.Get()), static_cast<int>(destroy_capability));
+    if (destroy_capability && session->capability_parameters != nullptr) {
       session->destroy_parameters(std::exchange(session->capability_parameters, nullptr));
     }
     if (session->feature != nullptr) {
@@ -876,6 +961,10 @@ int wmain(int argc, wchar_t* argv[]) {
     }
     if (session->feature_parameters != nullptr) {
       session->destroy_parameters(std::exchange(session->feature_parameters, nullptr));
+    }
+    if (!shutdown_ngx) {
+      std::printf("[ngx] SKIP NVSDK_NGX_D3D12_Shutdown1 device=%p (context kept)\n", static_cast<void*>(session->device.Get()));
+      return NVSDK_NGX_Result_Success;
     }
     session->initialized = false;
     std::printf("[ngx] CALL NVSDK_NGX_D3D12_Shutdown1 device=%p\n", static_cast<void*>(session->device.Get()));
@@ -915,6 +1004,8 @@ int wmain(int argc, wchar_t* argv[]) {
             GetProcAddress(session->ngx_module, "NVSDK_NGX_D3D12_ReleaseFeature"));
         session->shutdown1 =
             reinterpret_cast<decltype(session->shutdown1)>(GetProcAddress(session->ngx_module, "NVSDK_NGX_D3D12_Shutdown1"));
+        session->evaluate_feature = reinterpret_cast<decltype(session->evaluate_feature)>(
+            GetProcAddress(session->ngx_module, "NVSDK_NGX_D3D12_EvaluateFeature"));
         session->d3d11_init_project_id =
             reinterpret_cast<NgxD3D11InitProjectIdFn>(GetProcAddress(session->ngx_module, "NVSDK_NGX_D3D11_Init_ProjectID"));
         // nvsdk_ngx.h declares the global NVSDK_NGX_D3D11_Shutdown only as deprecated; the driver still exports it.
@@ -979,6 +1070,10 @@ int wmain(int argc, wchar_t* argv[]) {
     uint64_t phase_presented = 0u;
     uint32_t phase_start_frame = 0u;
     auto phase_start = std::chrono::steady_clock::now();
+    uint32_t rr_evaluations = 0u;
+    uint32_t rr_evaluation_failures = 0u;
+    NVSDK_NGX_Result rr_first_evaluation_failure = NVSDK_NGX_Result_Success;
+    const NVSDK_NGX_Handle* rr_evaluated_feature = nullptr;
     if (ngx_coexist && rr_first && !rr_on_presenter) {
       rr_init(&rr, "pre-streamline", SORA2ND_NGX_PROJECT_ID);
     }
@@ -1221,6 +1316,56 @@ int wmain(int argc, wchar_t* argv[]) {
                     check("eSimulationStart", pcl_set_marker(sl::PCLMarker::eSimulationStart, *frame_token));
                     check("eSimulationEnd", pcl_set_marker(sl::PCLMarker::eSimulationEnd, *frame_token));
                     check("eRenderSubmitStart", pcl_set_marker(sl::PCLMarker::eRenderSubmitStart, *frame_token));
+                    // --rr-evaluate: one RR EvaluateFeature per frame on the RR session's own queue while DLSS-G runs, with
+                    // RR's input set (rr_d3d12.hpp:716-736) on zero-filled resources; reset whenever the feature is new.
+                    if (ngx_coexist && rr_evaluate && rr.feature != nullptr && rr.evaluate_feature != nullptr) {
+                      NVSDK_NGX_Parameter* eval_parameters = rr.feature_parameters;
+                      eval_parameters->Set(NVSDK_NGX_Parameter_Color, rr.eval_color.Get());
+                      eval_parameters->Set(NVSDK_NGX_Parameter_Output, rr.eval_output.Get());
+                      eval_parameters->Set(NVSDK_NGX_Parameter_Depth, rr.eval_depth.Get());
+                      eval_parameters->Set(NVSDK_NGX_Parameter_MotionVectors, rr.eval_motion.Get());
+                      eval_parameters->Set(NVSDK_NGX_Parameter_DiffuseAlbedo, rr.eval_albedo.Get());
+                      eval_parameters->Set(NVSDK_NGX_Parameter_SpecularAlbedo, rr.eval_specular.Get());
+                      eval_parameters->Set(NVSDK_NGX_Parameter_GBuffer_Normals, rr.eval_normals.Get());
+                      eval_parameters->Set(NVSDK_NGX_Parameter_GBuffer_Roughness, rr.eval_normals.Get());
+                      eval_parameters->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, 0.f);
+                      eval_parameters->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, 0.f);
+                      eval_parameters->Set(NVSDK_NGX_Parameter_MV_Scale_X, 1.f);
+                      eval_parameters->Set(NVSDK_NGX_Parameter_MV_Scale_Y, 1.f);
+                      eval_parameters->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.f);
+                      eval_parameters->Set(NVSDK_NGX_Parameter_Reset, (rr.feature != rr_evaluated_feature ? 1 : 0));
+                      eval_parameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, width / 2u);
+                      eval_parameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, height / 2u);
+                      rr_evaluated_feature = rr.feature;
+                      NVSDK_NGX_Result eval_result = NVSDK_NGX_Result_Fail;
+                      HRESULT eval_hr = rr.allocator->Reset();
+                      if (SUCCEEDED(eval_hr)) {
+                        eval_hr = rr.command_list->Reset(rr.allocator.Get(), nullptr);
+                      }
+                      if (SUCCEEDED(eval_hr)) {
+                        eval_result = rr.evaluate_feature(rr.command_list.Get(), rr.feature, eval_parameters, nullptr);
+                        eval_hr = rr.command_list->Close();
+                      }
+                      if (SUCCEEDED(eval_hr)) {
+                        std::array<ID3D12CommandList*, 1> eval_lists = {rr.command_list.Get()};
+                        rr.queue->ExecuteCommandLists(static_cast<UINT>(eval_lists.size()), eval_lists.data());
+                        rr.fence_value += 1u;
+                        eval_hr = rr.queue->Signal(rr.fence.Get(), rr.fence_value);
+                      }
+                      if (SUCCEEDED(eval_hr)) {
+                        eval_hr = rr.fence->SetEventOnCompletion(rr.fence_value, rr.fence_event.get());
+                      }
+                      if (SUCCEEDED(eval_hr)) {
+                        WaitForSingleObject(rr.fence_event.get(), INFINITE);
+                      }
+                      rr_evaluations += 1u;
+                      if (FAILED(eval_hr) || NVSDK_NGX_FAILED(eval_result)) {
+                        if (rr_evaluation_failures == 0u) {
+                          rr_first_evaluation_failure = eval_result;
+                        }
+                        rr_evaluation_failures += 1u;
+                      }
+                    }
                     break;
                   case FrameStage::BEFORE_PRESENT: {
                     if (frame_token == nullptr) return;
@@ -1305,9 +1450,9 @@ int wmain(int argc, wchar_t* argv[]) {
                             rr_init(&rr, phase_name, SORA2ND_NGX_PROJECT_ID);
                             break;
                           case NgxAction::RR_SHUTDOWN: {
-                            const NVSDK_NGX_Result shutdown_result = rr_shutdown(&rr);
+                            const NVSDK_NGX_Result shutdown_result = rr_shutdown(&rr, true, rr_runtime_shutdown1);
                             ngx_actions_ok = ngx_actions_ok && NVSDK_NGX_SUCCEED(shutdown_result);
-                            std::printf("[ngx-coexist] INFO phase=%s action=rr-shutdown1 result=0x%08x\n", phase_name,
+                            std::printf("[ngx-coexist] INFO phase=%s action=rr-teardown result=0x%08x\n", phase_name,
                                         static_cast<uint32_t>(shutdown_result));
                             break;
                           }
@@ -1410,14 +1555,18 @@ int wmain(int argc, wchar_t* argv[]) {
       const NVSDK_NGX_Result after_sl_result = rr_create_feature(&rr);
       std::printf("[ngx-coexist] INFO action=rr-recreate-after-slShutdown result=0x%08x\n",
                   static_cast<uint32_t>(after_sl_result));
-      const NVSDK_NGX_Result final_shutdown_result = rr_shutdown(&rr);
+      const NVSDK_NGX_Result final_shutdown_result = rr_shutdown(&rr, true, rr_final_shutdown1);
       std::printf("[ngx-coexist] INFO action=rr-final-shutdown1 result=0x%08x\n",
                   static_cast<uint32_t>(final_shutdown_result));
-      const bool pass = phases_completed == NGX_PHASES.size() && phases_ok && ngx_actions_ok
+      const bool evaluate_ok = !rr_evaluate || (rr_evaluations > 0u && rr_evaluation_failures == 0u);
+      const bool pass = phases_completed == NGX_PHASES.size() && phases_ok && ngx_actions_ok && evaluate_ok
                         && NVSDK_NGX_SUCCEED(after_sl_result) && NVSDK_NGX_SUCCEED(final_shutdown_result);
-      std::printf("[ngx-coexist] %s order=%s phases=%zu/%zu phases_ok=%d actions_ok=%d rr_device=%s\n", (pass ? "PASS" : "FAIL"),
-                  (rr_first ? "rr-first" : "sl-first"), phases_completed, NGX_PHASES.size(), static_cast<int>(phases_ok),
-                  static_cast<int>(ngx_actions_ok), (rr_on_presenter ? "presenter" : "shared"));
+      std::printf("[ngx-coexist] %s order=%s phases=%zu/%zu phases_ok=%d actions_ok=%d rr_device=%s rr_shutdown1=%s "
+                  "final_shutdown1=%d evaluations=%u evaluation_failures=%u first_evaluation_failure=0x%08x\n",
+                  (pass ? "PASS" : "FAIL"), (rr_first ? "rr-first" : "sl-first"), phases_completed, NGX_PHASES.size(),
+                  static_cast<int>(phases_ok), static_cast<int>(ngx_actions_ok), (rr_on_presenter ? "presenter" : "shared"),
+                  (rr_runtime_shutdown1 ? "phase" : "never"), static_cast<int>(rr_final_shutdown1), rr_evaluations,
+                  rr_evaluation_failures, static_cast<uint32_t>(rr_first_evaluation_failure));
     }
   }
 
@@ -1445,17 +1594,68 @@ int wmain(int argc, wchar_t* argv[]) {
     std::printf("[ngx] BEGIN phase=isolated-recreate-with-both\n");
     const NVSDK_NGX_Result both_result = rr_create_feature(&isolated_session);
     std::printf("[ngx] BEGIN phase=shared-shutdown1\n");
-    const NVSDK_NGX_Result shared_shutdown_result = rr_shutdown(&shared_session);
+    const NVSDK_NGX_Result shared_shutdown_result = rr_shutdown(&shared_session, true, true);
     std::printf("[ngx] BEGIN phase=isolated-recreate-after-shared-shutdown\n");
     const NVSDK_NGX_Result after_shutdown_result = rr_create_feature(&isolated_session);
     std::printf("[ngx] BEGIN phase=isolated-shutdown1\n");
-    const NVSDK_NGX_Result isolated_shutdown_result = rr_shutdown(&isolated_session);
+    const NVSDK_NGX_Result isolated_shutdown_result = rr_shutdown(&isolated_session, true, true);
     const bool pass = ngx_actions_ok && NVSDK_NGX_SUCCEED(both_result) && NVSDK_NGX_SUCCEED(shared_shutdown_result)
                       && NVSDK_NGX_SUCCEED(after_shutdown_result) && NVSDK_NGX_SUCCEED(isolated_shutdown_result);
     std::printf("[ngx-two-devices] %s identity=%s both=0x%08x shared_shutdown1=0x%08x after_shutdown=0x%08x isolated_shutdown1=0x%08x\n",
                 (pass ? "PASS" : "FAIL"), (ngx_same_identity ? "same" : "different"), static_cast<uint32_t>(both_result),
                 static_cast<uint32_t>(shared_shutdown_result), static_cast<uint32_t>(after_shutdown_result),
                 static_cast<uint32_t>(isolated_shutdown_result));
+  }
+
+  if (case_filter == "ngx-shutdown") {
+    // Q10 Shutdown1 controls. M1c-v2 crashed in NVSDK_NGX_D3D12_Shutdown1 (_nvngx+0x46694) whenever another NGX client was
+    // alive. solo: no other client. solo-keep-capability: same, capability parameters left alive. other-context: a second
+    // D3D12 context with no feature. d3d11-alive: a game-style D3D11 NGX context (as the game's DLSS keeps for RR today).
+    RrNgxSession shared_session;
+    HRESULT shared_hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(shared_session.device.GetAddressOf()));
+    if (SUCCEEDED(shared_hr)) {
+      shared_hr = rr_create_objects(&shared_session);
+    }
+    std::printf("[ngx-shutdown] INFO variant=%s shared_hr=0x%08lx\n", ngx_shutdown_variant.c_str(), static_cast<unsigned long>(shared_hr));
+    rr_init(&shared_session, "shared-init", SORA2ND_NGX_PROJECT_ID);
+    falcom_framegen::Presenter isolated_presenter;
+    RrNgxSession isolated_session;
+    Microsoft::WRL::ComPtr<ID3D11Device> game_device;
+    NVSDK_NGX_Result other_result = NVSDK_NGX_Result_Success;
+    if (ngx_shutdown_variant == "other-context") {
+      HRESULT isolated_hr = falcom_framegen::CreatePresenterDevice(adapter.Get(), &isolated_presenter);
+      if (SUCCEEDED(isolated_hr)) {
+        isolated_session.device = isolated_presenter.device;
+        isolated_hr = rr_create_objects(&isolated_session);
+      }
+      std::printf("[ngx-shutdown] INFO isolated_hr=0x%08lx\n", static_cast<unsigned long>(isolated_hr));
+      rr_init(&isolated_session, "isolated-init", falcom_framegen::STREAMLINE_PROJECT_ID);
+      std::printf("[ngx] BEGIN phase=isolated-release\n");
+      other_result = rr_shutdown(&isolated_session, true, false);
+    } else if (ngx_shutdown_variant == "d3d11-alive") {
+      const D3D_FEATURE_LEVEL game_feature_level = D3D_FEATURE_LEVEL_11_1;
+      const HRESULT game_device_hr = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0u, &game_feature_level, 1u,
+                                                       D3D11_SDK_VERSION, game_device.GetAddressOf(), nullptr, nullptr);
+      other_result = NVSDK_NGX_Result_Fail;
+      if (SUCCEEDED(game_device_hr) && shared_session.d3d11_init_project_id != nullptr) {
+        std::printf("[ngx] CALL NVSDK_NGX_D3D11_Init_ProjectID\n");
+        other_result = shared_session.d3d11_init_project_id(SORA2ND_NGX_PROJECT_ID, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "0.0", ngx_path.c_str(),
+                                                            game_device.Get(), NVSDK_NGX_Version_API, &ngx_common_info);
+      }
+      std::printf("[ngx-shutdown] INFO d3d11_device_hr=0x%08lx d3d11_init=0x%08x\n", static_cast<unsigned long>(game_device_hr),
+                  static_cast<uint32_t>(other_result));
+    }
+    std::printf("[ngx] BEGIN phase=shared-teardown\n");
+    const NVSDK_NGX_Result shutdown_result = rr_shutdown(&shared_session, ngx_shutdown_variant != "solo-keep-capability", true);
+    std::printf("[ngx] BEGIN phase=shared-reinit-after-shutdown1\n");
+    rr_init(&shared_session, "shared-reinit", SORA2ND_NGX_PROJECT_ID);
+    std::printf("[ngx] BEGIN phase=shared-final-teardown\n");
+    const NVSDK_NGX_Result final_result = rr_shutdown(&shared_session, true, true);
+    const bool pass = ngx_actions_ok && NVSDK_NGX_SUCCEED(other_result) && NVSDK_NGX_SUCCEED(shutdown_result)
+                      && NVSDK_NGX_SUCCEED(final_result);
+    std::printf("[ngx-shutdown] %s variant=%s other=0x%08x shutdown1=0x%08x final_shutdown1=0x%08x\n", (pass ? "PASS" : "FAIL"),
+                ngx_shutdown_variant.c_str(), static_cast<uint32_t>(other_result), static_cast<uint32_t>(shutdown_result),
+                static_cast<uint32_t>(final_result));
   }
   return 0;
 }
