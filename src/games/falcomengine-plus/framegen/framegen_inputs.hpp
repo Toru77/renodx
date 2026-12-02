@@ -21,39 +21,12 @@
 #include "../../../utils/state.hpp"
 #include "./framegen_passthrough.hpp"
 #include <embed/framegen_depth_convert.h>
-#include <embed/framegen_difference.h>
 
 namespace falcom_framegen::inputs {
 
 // The game's HUD pixel shaders (addon.cpp sets them per game at attach; unused entries stay 0). When the final pass reads a
 // target other than the tonemap target (Kai), that target is copied before the first of them draws into it.
 inline std::array<uint32_t, 3> g_hud_pixel_shaders = {};
-
-// (Re)creates a shared input when its size or format changed; the presenter opens the new texture at its next present.
-// A failed creation is not retried until the size or format changes. Caller holds g_state.mutex.
-inline HRESULT EnsureSharedInput(passthrough::SharedInput* input, uint32_t width, uint32_t height, DXGI_FORMAT format,
-                                 UINT bind_flags) {
-  auto& state = passthrough::g_state;
-  if (input->width == width && input->height == height && input->format == format
-      && (input->texture != nullptr || FAILED(input->create_hr))) {
-    return input->create_hr;
-  }
-  // The presenter may still have the old texture in flight.
-  if (input->texture12 != nullptr) {
-    WaitPresenterIdle(&state.presenter);
-  }
-  *input = {};
-  state.inputs.generation += 1u;
-  input->width = width;
-  input->height = height;
-  input->format = format;
-  input->create_hr = CreateSharedTexture11(state.device11.Get(), width, height, format, bind_flags, &input->texture, &input->handle);
-  if (FAILED(input->create_hr)) {
-    input->texture.Reset();
-    input->handle.reset();
-  }
-  return input->create_hr;
-}
 
 // Copies the final pass's t0 as it is now, for the HUD-less replay: before the frame's first HUD draw into it, or at the
 // final draw when no HUD draw went into it. Caller holds g_state.mutex.
@@ -87,7 +60,9 @@ inline void CopyHudlessSource(uint64_t source) {
       return;
     }
   }
+  passthrough::MarkGpuSpan(&state, passthrough::GpuSpan::HUDLESS, false);
   state.context11->CopyResource(inputs.scene_copy.Get(), scene.Get());
+  passthrough::MarkGpuSpan(&state, passthrough::GpuSpan::HUDLESS, true);
   inputs.scene_copied = true;
   inputs.scene_copy_source = source;
 }
@@ -99,6 +74,7 @@ inline void CopyPendingInputs() {
   inputs.copy_pending = false;
   ID3D11DeviceContext4* const context = state.context11.Get();
   passthrough::AcquireFrameSlot(&state);
+  passthrough::MarkGpuSpan(&state, passthrough::GpuSpan::INPUTS, false);
   const auto record_failure = [&state](const char* what, HRESULT hr) {
     state.status.inputs_hr = static_cast<uint32_t>(hr);
     state.status.inputs_failure = what;
@@ -109,8 +85,8 @@ inline void CopyPendingInputs() {
     if (source == nullptr || FAILED(source.As(&source_texture))) return;
     D3D11_TEXTURE2D_DESC source_desc = {};
     source_texture->GetDesc(&source_desc);
-    const HRESULT hr = EnsureSharedInput(input, source_desc.Width, source_desc.Height, source_desc.Format,
-                                         D3D11_BIND_SHADER_RESOURCE);
+    const HRESULT hr = passthrough::EnsureSharedInput(input, source_desc.Width, source_desc.Height, source_desc.Format,
+                                                      D3D11_BIND_SHADER_RESOURCE);
     if (FAILED(hr)) {
       record_failure(what, hr);
       return;
@@ -128,45 +104,20 @@ inline void CopyPendingInputs() {
     D3D11_TEXTURE2D_DESC depth_desc = {};
     if (SUCCEEDED(hr)) {
       depth_texture->GetDesc(&depth_desc);
-      hr = EnsureSharedInput(&inputs.depth, depth_desc.Width, depth_desc.Height, DXGI_FORMAT_R32_FLOAT,
-                             static_cast<UINT>(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS));
+      hr = passthrough::EnsureSharedInput(&inputs.depth, depth_desc.Width, depth_desc.Height, DXGI_FORMAT_R32_FLOAT,
+                                          static_cast<UINT>(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS));
     }
-    Microsoft::WRL::ComPtr<ID3D11Resource> uav_resource;
-    if (SUCCEEDED(hr) && inputs.depth_uav != nullptr) {
-      inputs.depth_uav->GetResource(uav_resource.GetAddressOf());
-    }
-    if (SUCCEEDED(hr) && uav_resource.Get() != static_cast<ID3D11Resource*>(inputs.depth.texture.Get())) {
-      hr = state.device11->CreateUnorderedAccessView(inputs.depth.texture.Get(), nullptr, inputs.depth_uav.ReleaseAndGetAddressOf());
+    if (SUCCEEDED(hr)) {
+      hr = passthrough::EnsureUnorderedAccessView11(state.device11.Get(), inputs.depth.texture.Get(), &inputs.depth_uav);
     }
     if (SUCCEEDED(hr) && inputs.depth_convert_cs == nullptr) {
       hr = state.device11->CreateComputeShader(__framegen_depth_convert.data(), __framegen_depth_convert.size(), nullptr,
                                                inputs.depth_convert_cs.ReleaseAndGetAddressOf());
     }
     if (SUCCEEDED(hr)) {
-      ID3D11ComputeShader* game_cs = nullptr;
-      context->CSGetShader(&game_cs, nullptr, nullptr);
-      ID3D11ShaderResourceView* game_cs_srv = nullptr;
-      context->CSGetShaderResources(0u, 1u, &game_cs_srv);
-      ID3D11UnorderedAccessView* game_cs_uav = nullptr;
-      context->CSGetUnorderedAccessViews(0u, 1u, &game_cs_uav);
-      ID3D11ShaderResourceView* const depth_srv = inputs.pending_depth_srv.Get();
-      ID3D11UnorderedAccessView* const depth_uav = inputs.depth_uav.Get();
-      context->CSSetShader(inputs.depth_convert_cs.Get(), nullptr, 0u);
-      context->CSSetShaderResources(0u, 1u, &depth_srv);
-      context->CSSetUnorderedAccessViews(0u, 1u, &depth_uav, nullptr);
-      context->Dispatch((depth_desc.Width + 7u) / 8u, (depth_desc.Height + 7u) / 8u, 1u);
-      context->CSSetShader(game_cs, nullptr, 0u);
-      context->CSSetShaderResources(0u, 1u, &game_cs_srv);
-      context->CSSetUnorderedAccessViews(0u, 1u, &game_cs_uav, nullptr);
-      if (game_cs != nullptr) {
-        game_cs->Release();
-      }
-      if (game_cs_srv != nullptr) {
-        game_cs_srv->Release();
-      }
-      if (game_cs_uav != nullptr) {
-        game_cs_uav->Release();
-      }
+      passthrough::DispatchCompute11(context, inputs.depth_convert_cs.Get(),
+                                     {inputs.pending_depth_srv.Get(), nullptr}, inputs.depth_uav.Get(),
+                                     (depth_desc.Width + 7u) / 8u, (depth_desc.Height + 7u) / 8u);
       state.status.depth_source_format = depth_desc.Format;
     } else {
       record_failure("convert depth", hr);
@@ -175,6 +126,7 @@ inline void CopyPendingInputs() {
   copy_input(inputs.pending_motion, &inputs.motion, "share motion");
   inputs.pending_depth_srv.Reset();
   inputs.pending_motion.Reset();
+  passthrough::MarkGpuSpan(&state, passthrough::GpuSpan::INPUTS, true);
   inputs.copied_frame = state.status.presented_frames;
   state.status.depth_width = inputs.depth.width;
   state.status.depth_height = inputs.depth.height;
@@ -386,8 +338,8 @@ inline void OnPresent() {
       case DXGI_FORMAT_R16G16B16A16_FLOAT: hudless_format = DXGI_FORMAT_R16G16B16A16_TYPELESS; break;
       default:                             break;
     }
-    hr = EnsureSharedInput(&inputs.hudless, state.status.width, state.status.height, hudless_format,
-                           static_cast<UINT>(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE));
+    hr = passthrough::EnsureSharedInput(&inputs.hudless, state.status.width, state.status.height, hudless_format,
+                                        static_cast<UINT>(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE));
     if (SUCCEEDED(hr)) {
       D3D11_RENDER_TARGET_VIEW_DESC hudless_rtv_desc = {};
       Microsoft::WRL::ComPtr<ID3D11Resource> hudless_rtv_resource;
@@ -421,11 +373,13 @@ inline void OnPresent() {
       context->PSSetShaderResources(0u, 1u, &scene_srv);
       context->RSSetViewports(1u, &inputs.final_viewport);
       const passthrough::DrawArgs& args = inputs.final_args;
+      passthrough::MarkGpuSpan(&state, passthrough::GpuSpan::HUDLESS, false);
       if (args.indexed) {
         context->DrawIndexedInstanced(args.count, args.instance_count, args.first, args.vertex_offset, args.first_instance);
       } else {
         context->DrawInstanced(args.count, args.instance_count, args.first, args.first_instance);
       }
+      passthrough::MarkGpuSpan(&state, passthrough::GpuSpan::HUDLESS, true);
       context->OMSetRenderTargets(static_cast<UINT>(game_rtvs.size()), game_rtvs.data(), game_dsv);
       context->PSSetShaderResources(0u, 1u, &game_srv);
       context->RSSetViewports(game_viewport_count, game_viewports.data());
@@ -472,67 +426,6 @@ inline void OnPresent() {
     inputs.replayed_frame = state.status.presented_frames;
     state.status.hudless_replays += 1u;
     state.status.replay_detail = "ok";
-    // "Difference" view (debug): |frame - HUD-less| x8, so only the UI may light up.
-    const bool difference_format = (state.status.format == DXGI_FORMAT_R10G10B10A2_UNORM
-                                    || state.status.format == DXGI_FORMAT_R16G16B16A16_FLOAT);
-    if (passthrough::g_presenter_view >= 1.5f && difference_format) {
-      hr = EnsureSharedInput(&inputs.difference, state.status.width, state.status.height, state.status.format,
-                             static_cast<UINT>(D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE));
-      Microsoft::WRL::ComPtr<ID3D11Resource> difference_resource;
-      if (SUCCEEDED(hr) && inputs.difference_uav != nullptr) {
-        inputs.difference_uav->GetResource(difference_resource.GetAddressOf());
-      }
-      if (SUCCEEDED(hr) && difference_resource.Get() != static_cast<ID3D11Resource*>(inputs.difference.texture.Get())) {
-        hr = state.device11->CreateUnorderedAccessView(inputs.difference.texture.Get(), nullptr,
-                                                       inputs.difference_uav.ReleaseAndGetAddressOf());
-      }
-      if (SUCCEEDED(hr) && inputs.difference_cs == nullptr) {
-        hr = state.device11->CreateComputeShader(__framegen_difference.data(), __framegen_difference.size(), nullptr,
-                                                 inputs.difference_cs.ReleaseAndGetAddressOf());
-      }
-      D3D11_SHADER_RESOURCE_VIEW_DESC difference_srv_desc = {};
-      difference_srv_desc.Format = state.status.format;
-      difference_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-      difference_srv_desc.Texture2D.MipLevels = 1u;
-      Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> frame_srv;
-      Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> hudless_srv;
-      if (SUCCEEDED(hr)) {
-        hr = state.device11->CreateShaderResourceView(state.back_buffer11, &difference_srv_desc, frame_srv.GetAddressOf());
-      }
-      if (SUCCEEDED(hr)) {
-        hr = state.device11->CreateShaderResourceView(inputs.hudless.texture.Get(), &difference_srv_desc,
-                                                      hudless_srv.GetAddressOf());
-      }
-      if (SUCCEEDED(hr)) {
-        ID3D11ComputeShader* game_cs = nullptr;
-        context->CSGetShader(&game_cs, nullptr, nullptr);
-        std::array<ID3D11ShaderResourceView*, 2> game_srvs = {};
-        context->CSGetShaderResources(0u, static_cast<UINT>(game_srvs.size()), game_srvs.data());
-        ID3D11UnorderedAccessView* game_uav = nullptr;
-        context->CSGetUnorderedAccessViews(0u, 1u, &game_uav);
-        ID3D11ShaderResourceView* const sources[2] = {frame_srv.Get(), hudless_srv.Get()};
-        ID3D11UnorderedAccessView* const difference_uav = inputs.difference_uav.Get();
-        context->CSSetShader(inputs.difference_cs.Get(), nullptr, 0u);
-        context->CSSetShaderResources(0u, 2u, sources);
-        context->CSSetUnorderedAccessViews(0u, 1u, &difference_uav, nullptr);
-        context->Dispatch((state.status.width + 7u) / 8u, (state.status.height + 7u) / 8u, 1u);
-        context->CSSetShader(game_cs, nullptr, 0u);
-        context->CSSetShaderResources(0u, static_cast<UINT>(game_srvs.size()), game_srvs.data());
-        context->CSSetUnorderedAccessViews(0u, 1u, &game_uav, nullptr);
-        if (game_cs != nullptr) {
-          game_cs->Release();
-        }
-        for (ID3D11ShaderResourceView* game_srv : game_srvs) {
-          if (game_srv != nullptr) {
-            game_srv->Release();
-          }
-        }
-        if (game_uav != nullptr) {
-          game_uav->Release();
-        }
-        inputs.difference_frame = state.status.presented_frames;
-      }
-    }
   } else {
     state.status.replay_detail = std::format("{} (hr=0x{:08x})", replay_failure, static_cast<uint32_t>(hr));
     if (passthrough::HudlessRequested()) {

@@ -17401,6 +17401,20 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 1.5f; },
     });
     settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenDlssgUiRecomposition",
+        .binding = &falcom_framegen::passthrough::g_dlssg_ui_recomposition,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "DLSS-G UI recomposition",
+        .section = "Frame Generation",
+        .tooltip = "On = DLSS-G interpolates the scene without the UI and lays this frame's UI over generated frames (as FSR "
+                   "FG does): no UI ghosting. Costs one full-screen pass. Off = DLSS-G gets the HUD-less image only.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return falcom_framegen::passthrough::g_framegen_mode >= 1.5f && falcom_framegen::passthrough::g_framegen_mode < 2.5f;
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenSkipGamePresent",
         .binding = &falcom_framegen::passthrough::g_skip_game_present,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -17471,6 +17485,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           ImGui::Text("Frames presented: %llu", static_cast<unsigned long long>(status.presented_frames));
           ImGui::Text("Frame rate: %.1f real, %.1f output (presenter CPU %.2f ms/frame)", status.real_fps, status.output_fps,
                       status.present_cpu_ms);
+          ImGui::Text("GPU (add-on): inputs %.2f, HUD-less %.2f, present work %.2f, presenter copy %.2f ms; presentation: %s",
+                      status.gpu_span_ms[0], status.gpu_span_ms[1], status.gpu_span_ms[2], status.gpu_presenter_copy_ms,
+                      falcom_framegen::passthrough::CompositionModeName(status.composition_mode));
           if (status.last_hr != 0u) {
             ImGui::Text("Last failure: 0x%08X %s", status.last_hr, status.failure.c_str());
           }
@@ -17481,9 +17498,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           ImGui::Text("HUD-less replay: %s%s%s", status.replay_detail.c_str(),
                       (status.last_replay_failure.empty() ? "" : ", last failure: "), status.last_replay_failure.c_str());
           if (falcom_framegen::passthrough::g_presenter_view >= 0.5f) {
-            ImGui::Text("Presenter view: %s", (status.hudless_presented
-                                                   ? "HUD-less"
-                                                   : "Frame (HUD-less shows while this overlay is closed, when replayed)"));
+            const char* const shown =
+                (status.difference_presented ? "Difference"
+                                             : (status.hudless_presented ? "HUD-less"
+                                                                         : "Frame (needs this frame's HUD-less image and a closed overlay)"));
+            ImGui::Text("Presenter view: %s", shown);
+          }
+          if (!status.compute_failure.empty()) {
+            ImGui::Text("Difference / UI layer failure: %s", status.compute_failure.c_str());
           }
           ImGui::Text("Depth: %ux%u format %u, motion: %ux%u format %u", status.depth_width, status.depth_height,
                       static_cast<uint32_t>(status.depth_format), status.motion_width, status.motion_height,
@@ -17520,6 +17542,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
             ImGui::Text("DLSS-G failure: %s (result %d, status 0x%X)", status.dlssg_failure.c_str(), status.dlssg_last_result,
                         status.dlssg_status_bits);
           }
+          ImGui::Text("DLSS-G UI recomposition: %s",
+                      (status.ui_recomposition_applied
+                           ? (status.ui_tagged ? "on (tagged)" : "on (no UI layer this frame)")
+                           : "off"));
           ImGui::Text("FSR FG: %s, dispatched %llu, failed %llu (first %u), configure %u, prepare %u",
                       falcom_framegen::passthrough::FsrfgReasonName(status.fsrfg_reason),
                       static_cast<unsigned long long>(status.fsrfg_dispatched), static_cast<unsigned long long>(status.fsrfg_failed),

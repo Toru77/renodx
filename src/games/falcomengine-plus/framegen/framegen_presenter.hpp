@@ -42,6 +42,14 @@ struct Presenter {
   bool allow_tearing = false;
   Microsoft::WRL::ComPtr<ID3D12Resource> shared_texture;
   Microsoft::WRL::ComPtr<ID3D12Fence> shared_fence;
+  // M13: timestamps around the copy in PresentSharedFrame, one pair per back buffer, read once that back buffer's
+  // allocator wait has passed (so never a wait of their own).
+  Microsoft::WRL::ComPtr<ID3D12QueryHeap> timestamp_heap;
+  Microsoft::WRL::ComPtr<ID3D12Resource> timestamp_readback;
+  const uint64_t* timestamp_values = nullptr;
+  std::array<bool, PRESENT_BUFFER_COUNT> timestamps_written = {};
+  bool timestamps_failed = false;
+  float copy_ms = 0.f;
   std::string failure;
 };
 
@@ -228,6 +236,40 @@ inline HRESULT PresentSharedFrame(ID3D12Resource* source, uint64_t shared_fence_
     if (FAILED(wait_hr)) return wait_hr;
     WaitForSingleObject(presenter->frame_event.get(), INFINITE);
   }
+  if (presenter->timestamp_heap == nullptr && !presenter->timestamps_failed) {
+    const D3D12_QUERY_HEAP_DESC heap_desc = {.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = PRESENT_BUFFER_COUNT * 2u, .NodeMask = 0u};
+    const D3D12_HEAP_PROPERTIES readback_heap = {.Type = D3D12_HEAP_TYPE_READBACK};
+    const D3D12_RESOURCE_DESC readback_desc = {
+        .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+        .Alignment = 0u,
+        .Width = PRESENT_BUFFER_COUNT * 2u * sizeof(uint64_t),
+        .Height = 1u,
+        .DepthOrArraySize = 1u,
+        .MipLevels = 1u,
+        .Format = DXGI_FORMAT_UNKNOWN,
+        .SampleDesc = {.Count = 1u, .Quality = 0u},
+        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        .Flags = D3D12_RESOURCE_FLAG_NONE,
+    };
+    void* mapped = nullptr;
+    const bool created =
+        SUCCEEDED(presenter->device->CreateQueryHeap(&heap_desc, IID_PPV_ARGS(presenter->timestamp_heap.GetAddressOf())))
+        && SUCCEEDED(presenter->device->CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE, &readback_desc,
+                                                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                IID_PPV_ARGS(presenter->timestamp_readback.GetAddressOf())))
+        && SUCCEEDED(presenter->timestamp_readback->Map(0u, nullptr, &mapped));
+    presenter->timestamps_failed = !created;
+    presenter->timestamp_values = (created ? static_cast<const uint64_t*>(mapped) : nullptr);
+  }
+  // This back buffer's previous frame has finished (the allocator wait above), so its timestamps are final.
+  if (presenter->timestamp_values != nullptr && presenter->timestamps_written[back_buffer_index]) {
+    uint64_t frequency = 0u;
+    if (SUCCEEDED(presenter->queue->GetTimestampFrequency(&frequency)) && frequency != 0u) {
+      const uint64_t* const pair = presenter->timestamp_values + (static_cast<size_t>(back_buffer_index) * 2u);
+      const auto copy_ms = static_cast<float>(static_cast<double>(pair[1] - pair[0]) * 1000.0 / static_cast<double>(frequency));
+      presenter->copy_ms += 0.1f * (copy_ms - presenter->copy_ms);
+    }
+  }
   Microsoft::WRL::ComPtr<ID3D12Resource> back_buffer;
   HRESULT hr = presenter->swapchain->GetBuffer(back_buffer_index, IID_PPV_ARGS(back_buffer.GetAddressOf()));
   if (SUCCEEDED(hr)) {
@@ -237,6 +279,9 @@ inline HRESULT PresentSharedFrame(ID3D12Resource* source, uint64_t shared_fence_
     hr = presenter->command_list->Reset(presenter->allocators[back_buffer_index].Get(), nullptr);
   }
   if (FAILED(hr)) return hr;
+  if (presenter->timestamp_heap != nullptr) {
+    presenter->command_list->EndQuery(presenter->timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, back_buffer_index * 2u);
+  }
   D3D12_RESOURCE_BARRIER barrier = {};
   barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   barrier.Transition.pResource = back_buffer.Get();
@@ -247,6 +292,13 @@ inline HRESULT PresentSharedFrame(ID3D12Resource* source, uint64_t shared_fence_
   presenter->command_list->CopyResource(back_buffer.Get(), source);
   std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
   presenter->command_list->ResourceBarrier(1u, &barrier);
+  if (presenter->timestamp_heap != nullptr) {
+    presenter->command_list->EndQuery(presenter->timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, back_buffer_index * 2u + 1u);
+    presenter->command_list->ResolveQueryData(presenter->timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, back_buffer_index * 2u,
+                                              2u, presenter->timestamp_readback.Get(),
+                                              static_cast<uint64_t>(back_buffer_index) * 2u * sizeof(uint64_t));
+    presenter->timestamps_written[back_buffer_index] = true;
+  }
   hr = presenter->command_list->Close();
   if (FAILED(hr)) return hr;
   hr = presenter->queue->Wait(presenter->shared_fence.Get(), shared_fence_value);

@@ -37,11 +37,12 @@ inline void CopyReportToClipboard(const char* game) {
                         status.present_hook_failure);
     text += std::format("[inputs] hudless_replays={} frames_without_final_draw={} frames_without_tonemap={} replay='{}' "
                         "depth={}x{} format={} source_format={} motion={}x{} format={} generation={} inputs_hr=0x{:08x} "
-                        "inputs_failure='{}'\n",
+                        "inputs_failure='{}' compute_failure='{}'\n",
                         status.hudless_replays, status.frames_without_final_draw, status.frames_without_tonemap,
                         status.replay_detail, status.depth_width, status.depth_height, static_cast<uint32_t>(status.depth_format),
                         static_cast<uint32_t>(status.depth_source_format), status.motion_width, status.motion_height,
-                        static_cast<uint32_t>(status.motion_format), inputs.generation, status.inputs_hr, status.inputs_failure);
+                        static_cast<uint32_t>(status.motion_format), inputs.generation, status.inputs_hr, status.inputs_failure,
+                        status.compute_failure);
     text += std::format("[final draw] seen={} draws_after_final={} indexed={} count={} instances={} first={} vertex_offset={} "
                         "rtv_format={} srv_format={} viewport={}x{}+{},{} present_bound rtv={} srv={} ps={} back_buffer=0x{:x} "
                         "tonemap_target=0x{:x} draws_after_tonemap={} traced={}\n",
@@ -77,7 +78,7 @@ inline void CopyReportToClipboard(const char* game) {
     append_trace(state.replay_failure.trace, state.replay_failure.trace_count, state.replay_failure.back_buffer,
                  state.replay_failure.tonemap_target);
     text += std::format("[rate] real_fps={:.1f} output_fps={:.1f} view={} hudless_presented={} motion={} overlay_open={} "
-                        "presenter_wait_pending={} hudless_input={} present_cpu_ms={:.2f} jitter={}\n",
+                        "presenter_wait_pending={} hudless_input={} present_cpu_ms={:.2f} jitter={} difference_presented={}\n",
                         status.real_fps, status.output_fps,
                         (passthrough::g_presenter_view >= 1.5f
                              ? "difference"
@@ -85,15 +86,21 @@ inline void CopyReportToClipboard(const char* game) {
                         status.hudless_presented, (passthrough::g_motion_reversed >= 0.5f ? "reversed" : "game"),
                         passthrough::g_overlay_open.load(), status.presenter_wait_pending,
                         (passthrough::g_hudless_input >= 0.5f), status.present_cpu_ms,
-                        (passthrough::g_motion_jittered >= 0.5f ? "jittered" : "unjittered"));
+                        (passthrough::g_motion_jittered >= 0.5f ? "jittered" : "unjittered"), status.difference_presented);
+    text += std::format("[gpu] inputs_ms={:.3f} hudless_ms={:.3f} present_work_ms={:.3f} presenter_copy_ms={:.3f} "
+                        "presentation={} timer_failed={} presenter_timestamps_failed={}\n",
+                        status.gpu_span_ms[0], status.gpu_span_ms[1], status.gpu_span_ms[2], status.gpu_presenter_copy_ms,
+                        passthrough::CompositionModeName(status.composition_mode), state.gpu_timer_failed,
+                        state.presenter.timestamps_failed);
     text += std::format("[dlssg] reason={} streamline_attempted={} ready={} streamline_failure='{}' on={} complete_streak={} "
                         "incomplete_streak={} frames_max={} dynamic={} last_presented={} generated_presents={} status=0x{:x} "
-                        "result={} failure='{}' reflex_low_latency={}\n",
+                        "result={} failure='{}' reflex_low_latency={} ui_recomposition={} ui_tagged={}\n",
                         passthrough::DlssgReasonName(status.dlssg_reason), state.streamline_attempted,
                         state.streamline_device != nullptr, state.streamline.failure, state.dlssg_on, state.complete_streak,
                         state.incomplete_streak, status.dlssg_frames_max, status.dlssg_dynamic_supported,
                         status.dlssg_last_presented, status.dlssg_generated_presents, status.dlssg_status_bits,
-                        status.dlssg_last_result, status.dlssg_failure, state.reflex_low_latency);
+                        status.dlssg_last_result, status.dlssg_failure, state.reflex_low_latency,
+                        state.applied_ui_recomposition, state.dlssg_ui_tagged);
     text += std::format("[fsrfg] reason={} ffx_attempted={} ready={} ffx_failure='{}' enabled={} dispatched={} failed={} "
                         "first_failure={} configure={} prepare={} failure='{}'\n",
                         passthrough::FsrfgReasonName(status.fsrfg_reason), state.ffx_attempted, state.ffx_ready,

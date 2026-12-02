@@ -35,6 +35,8 @@
 #include "./nvidia/streamline/include/sl_reflex.h"
 #include "./amd/ffx/api/include/dx12/ffx_api_dx12.h"
 #include "./amd/ffx/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
+#include <embed/framegen_difference.h>
+#include <embed/framegen_ui_layer.h>
 
 namespace falcom_framegen::passthrough {
 
@@ -99,6 +101,10 @@ inline float MotionSign() { return g_motion_reversed >= 0.5f ? -1.f : 1.f; }
 // Whether the game's motion vectors carry the frame's jitter. The writers add a jitter term (Sora +jitterDiff_g c79,
 // Kai -motionJitterOffset_g c93) whose sign convention is unproven; DLSS-G and FSR are told the same thing.
 inline float g_motion_jittered = 1.f;
+
+// DLSS-G UI recomposition: DLSS-G interpolates the HUD-less scene and recomposes the UI layer (S2) instead of generating
+// UI pixels itself (sl_dlss_g.h DLSSGOptions::enableUserInterfaceRecomposition). Off = HUD-less input only (M12 behaviour).
+inline float g_dlssg_ui_recomposition = 1.f;
 
 // M10/M11: the game's own swapchain is covered by the presenter window. For every frame the presenter showed, its DXGI
 // Present is skipped: ReShade's present events, effects and overlay already ran before it, so only one swapchain presents.
@@ -228,6 +234,37 @@ inline const char* ReasonName(Reason reason) {
   return "unknown";
 }
 
+inline const char* CompositionModeName(uint32_t mode) {
+  switch (mode) {
+    case DXGI_FRAME_PRESENTATION_MODE_COMPOSED:            return "composed";
+    case DXGI_FRAME_PRESENTATION_MODE_OVERLAY:             return "overlay";
+    case DXGI_FRAME_PRESENTATION_MODE_NONE:                return "not composed";
+    case DXGI_FRAME_PRESENTATION_MODE_COMPOSITION_FAILURE: return "composition failure";
+    default:                                               return "unavailable";
+  }
+}
+
+// M13: GPU time of the add-on's own D3D11 work, from timestamp queries read GPU_TIMER_FRAMES - 1 presents later with
+// D3D11_ASYNC_GETDATA_DONOTFLUSH: never a flush or a wait; results not ready by then are dropped. A span is timed up to
+// GPU_SPAN_OCCURRENCES times per frame (the inputs copy can run twice, the HUD-less work is a copy plus a replay).
+enum class GpuSpan : uint32_t {
+  INPUTS,
+  HUDLESS,
+  PRESENT_WORK,
+  COUNT,
+};
+inline constexpr uint32_t GPU_SPAN_COUNT = static_cast<uint32_t>(GpuSpan::COUNT);
+inline constexpr uint32_t GPU_SPAN_OCCURRENCES = 2u;
+inline constexpr uint32_t GPU_TIMER_FRAMES = 4u;
+
+struct GpuTimerFrame11 {
+  Microsoft::WRL::ComPtr<ID3D11Query> disjoint;
+  std::array<Microsoft::WRL::ComPtr<ID3D11Query>, GPU_SPAN_COUNT * GPU_SPAN_OCCURRENCES * 2u> stamps;
+  std::array<uint32_t, GPU_SPAN_COUNT> ended = {};
+  bool begun = false;
+  bool pending = false;
+};
+
 // What the panel and the log show; width, height, format and color space also identify the swapchain being mirrored.
 struct Status {
   Reason reason = Reason::OFF;
@@ -241,6 +278,9 @@ struct Status {
   float real_fps = 0.f;    // Presenter presents per second (what external overlays on the game swapchain also show).
   float output_fps = 0.f;  // Frames shown per second, real plus generated.
   float present_cpu_ms = 0.f;  // average CPU time of the presenter's reshade_present work
+  std::array<float, GPU_SPAN_COUNT> gpu_span_ms = {};  // smoothed GPU ms per frame: inputs, HUD-less, present work
+  float gpu_presenter_copy_ms = 0.f;                   // smoothed GPU ms of the presenter's copy (D3D12)
+  uint32_t composition_mode = UINT32_MAX;              // DXGI_FRAME_PRESENTATION_MODE of the presenter, UINT32_MAX = n/a
   std::string failure;
   std::string present_hook_failure;
   uint64_t hudless_replays = 0u;
@@ -258,6 +298,8 @@ struct Status {
   std::string replay_detail;
   std::string last_replay_failure;
   bool hudless_presented = false;
+  std::string compute_failure;  // last Difference or UI-layer failure
+  bool difference_presented = false;
   DlssgReason dlssg_reason = DlssgReason::OFF;
   uint32_t dlssg_frames_max = 0u;
   bool dlssg_dynamic_supported = false;
@@ -266,6 +308,8 @@ struct Status {
   uint32_t dlssg_status_bits = 0u;
   int32_t dlssg_last_result = 0;
   std::string dlssg_failure;
+  bool ui_recomposition_applied = false;
+  bool ui_tagged = false;
   FsrfgReason fsrfg_reason = FsrfgReason::OFF;
   uint64_t fsrfg_dispatched = 0u;
   uint64_t fsrfg_failed = 0u;
@@ -343,6 +387,16 @@ struct FrameInputs {
   SharedInput spare_motion;
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> spare_hudless_rtv;
   Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> spare_depth_uav;
+  // M13: shader views of the HUD-less image (this set / spare set), read by the Difference view and the UI layer.
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> hudless_srv;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> spare_hudless_srv;
+  // M13: DLSS-G UI layer (premultiplied UI colour and alpha, FP16), double-buffered like the other shared inputs.
+  SharedInput ui;
+  SharedInput spare_ui;
+  Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> ui_uav;
+  Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> spare_ui_uav;
+  Microsoft::WRL::ComPtr<ID3D11ComputeShader> ui_cs;
+  uint64_t ui_frame = UINT64_MAX;  // presented_frames value of the last UI layer extraction
   // Presenter frame-fence value after the last present that read each set; D3D11 waits for it before rewriting the set.
   uint64_t release_value = 0u;
   uint64_t spare_release_value = 0u;
@@ -405,6 +459,9 @@ struct State {
   Microsoft::WRL::ComPtr<ID3D11Texture2D> shared_spare_texture;
   UniqueHandle shared_spare_handle;
   Microsoft::WRL::ComPtr<ID3D12Resource> shared_spare_texture12;
+  // M13: shader views of the shared frame copy (current / spare set); the swapchain buffer itself has no shader usage.
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> shared_srv;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> shared_spare_srv;
   uint64_t slot_frame = UINT64_MAX;
   // The presenter's frame fence opened on D3D11 (created with the device, lives with it). The D3D11 queue waits on it
   // before overwriting a shared texture the presenter may still be reading.
@@ -429,8 +486,10 @@ struct State {
   uint32_t incomplete_streak = 0u;
   bool dlssg_on = false;
   bool dlssg_tagged = false;
+  bool dlssg_ui_tagged = false;
   uint32_t applied_frames_to_generate = 0u;
   bool applied_dynamic = false;
+  bool applied_ui_recomposition = false;
   uint64_t applied_inputs_generation = 0u;
   bool reflex_low_latency = false;
   bool history_reset = true;
@@ -469,6 +528,9 @@ struct State {
   // Set by a failure; cleared when the setting is turned off or the game swapchain is destroyed, so a failing setup is
   // not retried every frame.
   bool failed = false;
+  std::array<GpuTimerFrame11, GPU_TIMER_FRAMES> gpu_timer_frames;
+  uint32_t gpu_timer_index = 0u;
+  bool gpu_timer_failed = false;
   Status status;
   Reason logged_reason = Reason::OFF;
   // The game swapchain's color space, recorded by OnPresent: effect_runtime has no color space getter in ReShade API 18.
@@ -488,6 +550,10 @@ inline void AcquireFrameSlot(State* state) {
   std::swap(inputs.motion, inputs.spare_motion);
   std::swap(inputs.hudless_rtv, inputs.spare_hudless_rtv);
   std::swap(inputs.depth_uav, inputs.spare_depth_uav);
+  std::swap(inputs.hudless_srv, inputs.spare_hudless_srv);
+  std::swap(inputs.ui, inputs.spare_ui);
+  std::swap(inputs.ui_uav, inputs.spare_ui_uav);
+  std::swap(state->shared_srv, state->shared_spare_srv);
   std::swap(inputs.release_value, inputs.spare_release_value);
   std::swap(state->shared.texture, state->shared_spare_texture);
   std::swap(state->presenter.shared_texture, state->shared_spare_texture12);
@@ -498,6 +564,129 @@ inline void AcquireFrameSlot(State* state) {
 }
 
 inline State g_state;
+
+// (Re)creates a shared input when its size or format changed; the presenter opens the new texture at its next present.
+// A failed creation is not retried until the size or format changes. Caller holds g_state.mutex.
+inline HRESULT EnsureSharedInput(passthrough::SharedInput* input, uint32_t width, uint32_t height, DXGI_FORMAT format,
+                                 UINT bind_flags) {
+  auto& state = passthrough::g_state;
+  if (input->width == width && input->height == height && input->format == format
+      && (input->texture != nullptr || FAILED(input->create_hr))) {
+    return input->create_hr;
+  }
+  // The presenter may still have the old texture in flight.
+  if (input->texture12 != nullptr) {
+    WaitPresenterIdle(&state.presenter);
+  }
+  *input = {};
+  state.inputs.generation += 1u;
+  input->width = width;
+  input->height = height;
+  input->format = format;
+  input->create_hr = CreateSharedTexture11(state.device11.Get(), width, height, format, bind_flags, &input->texture, &input->handle);
+  if (FAILED(input->create_hr)) {
+    input->texture.Reset();
+    input->handle.reset();
+  }
+  return input->create_hr;
+}
+
+// (Re)creates a shader-resource view of resource when the cached one views something else. format: the view format
+// (needed for typeless textures). Caller holds g_state.mutex.
+inline HRESULT EnsureShaderResourceView11(ID3D11Device* device, ID3D11Resource* resource, DXGI_FORMAT format,
+                                          Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>* view) {
+  Microsoft::WRL::ComPtr<ID3D11Resource> viewed;
+  if (*view != nullptr) {
+    (*view)->GetResource(viewed.GetAddressOf());
+  }
+  if (*view != nullptr && viewed.Get() == resource) return S_OK;
+  const D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {
+      .Format = format,
+      .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+      .Texture2D = {.MostDetailedMip = 0u, .MipLevels = 1u},
+  };
+  return device->CreateShaderResourceView(resource, &view_desc, view->ReleaseAndGetAddressOf());
+}
+
+// (Re)creates an unordered-access view of resource (its own format) when the cached one views something else.
+inline HRESULT EnsureUnorderedAccessView11(ID3D11Device* device, ID3D11Resource* resource,
+                                           Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>* view) {
+  Microsoft::WRL::ComPtr<ID3D11Resource> viewed;
+  if (*view != nullptr) {
+    (*view)->GetResource(viewed.GetAddressOf());
+  }
+  if (*view != nullptr && viewed.Get() == resource) return S_OK;
+  return device->CreateUnorderedAccessView(resource, nullptr, view->ReleaseAndGetAddressOf());
+}
+
+// One compute dispatch on the game's immediate context with t0, t1 and u0 bound; the game's compute shader and those
+// slots are restored afterwards.
+inline void DispatchCompute11(ID3D11DeviceContext* context, ID3D11ComputeShader* shader,
+                              const std::array<ID3D11ShaderResourceView*, 2>& sources, ID3D11UnorderedAccessView* output,
+                              uint32_t groups_x, uint32_t groups_y) {
+  ID3D11ComputeShader* game_shader = nullptr;
+  context->CSGetShader(&game_shader, nullptr, nullptr);
+  std::array<ID3D11ShaderResourceView*, 2> game_sources = {};
+  context->CSGetShaderResources(0u, static_cast<UINT>(game_sources.size()), game_sources.data());
+  ID3D11UnorderedAccessView* game_output = nullptr;
+  context->CSGetUnorderedAccessViews(0u, 1u, &game_output);
+  context->CSSetShader(shader, nullptr, 0u);
+  context->CSSetShaderResources(0u, static_cast<UINT>(sources.size()), sources.data());
+  context->CSSetUnorderedAccessViews(0u, 1u, &output, nullptr);
+  context->Dispatch(groups_x, groups_y, 1u);
+  context->CSSetShader(game_shader, nullptr, 0u);
+  context->CSSetShaderResources(0u, static_cast<UINT>(game_sources.size()), game_sources.data());
+  context->CSSetUnorderedAccessViews(0u, 1u, &game_output, nullptr);
+  if (game_shader != nullptr) {
+    game_shader->Release();
+  }
+  for (ID3D11ShaderResourceView* game_source : game_sources) {
+    if (game_source != nullptr) {
+      game_source->Release();
+    }
+  }
+  if (game_output != nullptr) {
+    game_output->Release();
+  }
+}
+
+// Marks the start (end = false) or end of a GPU span on the immediate context. Caller holds g_state.mutex.
+inline void MarkGpuSpan(State* state, GpuSpan span, bool end) {
+  if (state->gpu_timer_failed) return;
+  if (state->gpu_timer_frames[0].disjoint == nullptr) {
+    const D3D11_QUERY_DESC disjoint_desc = {.Query = D3D11_QUERY_TIMESTAMP_DISJOINT, .MiscFlags = 0u};
+    const D3D11_QUERY_DESC stamp_desc = {.Query = D3D11_QUERY_TIMESTAMP, .MiscFlags = 0u};
+    HRESULT hr = S_OK;
+    for (GpuTimerFrame11& frame : state->gpu_timer_frames) {
+      if (SUCCEEDED(hr)) {
+        hr = state->device11->CreateQuery(&disjoint_desc, frame.disjoint.ReleaseAndGetAddressOf());
+      }
+      for (Microsoft::WRL::ComPtr<ID3D11Query>& stamp : frame.stamps) {
+        if (SUCCEEDED(hr)) {
+          hr = state->device11->CreateQuery(&stamp_desc, stamp.ReleaseAndGetAddressOf());
+        }
+      }
+    }
+    if (FAILED(hr)) {
+      state->gpu_timer_failed = true;
+      return;
+    }
+  }
+  GpuTimerFrame11& frame = state->gpu_timer_frames[state->gpu_timer_index];
+  if (!frame.begun) {
+    state->context11->Begin(frame.disjoint.Get());
+    frame.begun = true;
+    frame.pending = false;
+    frame.ended = {};
+  }
+  const auto span_index = static_cast<uint32_t>(span);
+  const uint32_t occurrence = frame.ended[span_index];
+  if (occurrence >= GPU_SPAN_OCCURRENCES) return;
+  state->context11->End(frame.stamps[((span_index * GPU_SPAN_OCCURRENCES) + occurrence) * 2u + (end ? 1u : 0u)].Get());
+  if (end) {
+    frame.ended[span_index] = occurrence + 1u;
+  }
+}
 
 // The presenter's child window never takes input: mouse and keyboard stay with the game window under it.
 inline LRESULT CALLBACK ChildWindowProc(HWND hwnd, UINT message, WPARAM w_param, LPARAM l_param) {
@@ -577,6 +766,8 @@ inline void TeardownSwapchain(State* state) {
   state->shared_spare_texture.Reset();
   state->shared_spare_handle.reset();
   state->shared_spare_texture12.Reset();
+  state->shared_srv.Reset();
+  state->shared_spare_srv.Reset();
   state->slot_frame = UINT64_MAX;
   state->inputs = {};
   state->back_buffer11 = nullptr;
@@ -1047,12 +1238,60 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   g_state.back_buffer11 = back_buffer11;
   // The frame and this frame's inputs use the set the presenter released two presents ago.
   AcquireFrameSlot(&g_state);
+  MarkGpuSpan(&g_state, GpuSpan::PRESENT_WORK, false);
   g_state.context11->CopyResource(g_state.shared.texture.Get(), back_buffer11);
+  // M13: the Difference view and DLSS-G's UI layer compare this frame's copy with its HUD-less image (the swapchain buffer
+  // has no shader usage, BufferUsage 0x20). Both run before the signal, so the presenter sees them with the frame.
+  const bool difference_wanted = g_presenter_view >= 1.5f;
+  const bool ui_wanted = DlssgRequested() && g_dlssg_ui_recomposition >= 0.5f;
+  if ((difference_wanted || ui_wanted) && g_state.inputs.replayed_frame == g_state.status.presented_frames) {
+    auto& inputs = g_state.inputs;
+    HRESULT views_hr = EnsureShaderResourceView11(g_state.device11.Get(), g_state.shared.texture.Get(), g_state.status.format,
+                                                  &g_state.shared_srv);
+    if (SUCCEEDED(views_hr)) {
+      views_hr = EnsureShaderResourceView11(g_state.device11.Get(), inputs.hudless.texture.Get(), g_state.status.format,
+                                            &inputs.hudless_srv);
+    }
+    const auto extract = [&](const char* what, SharedInput* output, DXGI_FORMAT output_format,
+                             Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>* output_uav,
+                             Microsoft::WRL::ComPtr<ID3D11ComputeShader>* shader, const auto& shader_code) {
+      HRESULT hr = views_hr;
+      if (SUCCEEDED(hr)) {
+        hr = EnsureSharedInput(output, g_state.status.width, g_state.status.height, output_format,
+                               static_cast<UINT>(D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE));
+      }
+      if (SUCCEEDED(hr)) {
+        hr = EnsureUnorderedAccessView11(g_state.device11.Get(), output->texture.Get(), output_uav);
+      }
+      if (SUCCEEDED(hr) && *shader == nullptr) {
+        hr = g_state.device11->CreateComputeShader(shader_code.data(), shader_code.size(), nullptr,
+                                                   shader->ReleaseAndGetAddressOf());
+      }
+      if (FAILED(hr)) {
+        g_state.status.compute_failure = std::format("{} hr=0x{:08x}", what, static_cast<uint32_t>(hr));
+        return false;
+      }
+      DispatchCompute11(g_state.context11.Get(), shader->Get(), {g_state.shared_srv.Get(), inputs.hudless_srv.Get()},
+                        output_uav->Get(), (g_state.status.width + 7u) / 8u, (g_state.status.height + 7u) / 8u);
+      return true;
+    };
+    if (difference_wanted
+        && extract("difference", &inputs.difference, g_state.status.format, &inputs.difference_uav, &inputs.difference_cs,
+                   __framegen_difference)) {
+      inputs.difference_frame = g_state.status.presented_frames;
+    }
+    if (ui_wanted
+        && extract("UI layer", &inputs.ui, DXGI_FORMAT_R16G16B16A16_FLOAT, &inputs.ui_uav, &inputs.ui_cs,
+                   __framegen_ui_layer)) {
+      inputs.ui_frame = g_state.status.presented_frames;
+    }
+  }
+  MarkGpuSpan(&g_state, GpuSpan::PRESENT_WORK, true);
   g_state.shared.fence_value += 1u;
   HRESULT present_hr = g_state.context11->Signal(g_state.shared.fence.Get(), g_state.shared.fence_value);
   g_state.context11->Flush();
   for (SharedInput* input :
-       {&g_state.inputs.hudless, &g_state.inputs.depth, &g_state.inputs.motion, &g_state.inputs.difference}) {
+       {&g_state.inputs.hudless, &g_state.inputs.depth, &g_state.inputs.motion, &g_state.inputs.difference, &g_state.inputs.ui}) {
     if (input->texture == nullptr || input->texture12 != nullptr || input->open_failed) continue;
     const HRESULT open_hr = g_state.presenter.device->OpenSharedHandle(input->handle.get(), IID_PPV_ARGS(input->texture12.GetAddressOf()));
     if (FAILED(open_hr)) {
@@ -1071,6 +1310,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   const bool present_difference = g_presenter_view >= 1.5f && !g_overlay_open.load(std::memory_order_relaxed)
                                   && g_state.inputs.difference_frame == g_state.status.presented_frames
                                   && g_state.inputs.difference.texture12 != nullptr;
+  g_state.status.difference_presented = present_difference;
   ID3D12Resource* const present_source =
       (present_difference ? g_state.inputs.difference.texture12.Get()
                           : (present_hudless ? g_state.inputs.hudless.texture12.Get() : g_state.presenter.shared_texture.Get()));
@@ -1097,6 +1337,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   sl::FrameToken* const frame_token = g_state.frame_token;
   const sl::ViewportHandle viewport(0u);
   g_state.dlssg_tagged = false;
+  g_state.dlssg_ui_tagged = false;
   if (streamline_ready && g_state.swapchain_from_streamline && frame_token != nullptr) {
     auto& inputs = g_state.inputs;
     const camera::Constants camera_frame = take_camera_frame();
@@ -1158,18 +1399,24 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       const sl::Extent depth_extent = {.top = 0u, .left = 0u, .width = inputs.depth.width, .height = inputs.depth.height};
       const sl::Extent motion_extent = {.top = 0u, .left = 0u, .width = inputs.motion.width, .height = inputs.motion.height};
       const sl::Extent display_extent = {.top = 0u, .left = 0u, .width = g_state.status.width, .height = g_state.status.height};
-      const std::array<sl::ResourceTag, 3> tags = {{
+      const bool ui_ready = hudless_ready && g_state.inputs.ui_frame == g_state.status.presented_frames
+                            && inputs.ui.texture12 != nullptr;
+      sl::Resource ui_resource(sl::ResourceType::eTex2d, inputs.ui.texture12.Get(), static_cast<uint32_t>(D3D12_RESOURCE_STATE_COMMON));
+      ui_resource.width = g_state.status.width;
+      ui_resource.height = g_state.status.height;
+      ui_resource.nativeFormat = static_cast<uint32_t>(DXGI_FORMAT_R16G16B16A16_FLOAT);
+      const std::array<sl::ResourceTag, 4> tags = {{
           {&depth_resource, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &depth_extent},
           {&motion_resource, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &motion_extent},
           {&hudless_resource, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, &display_extent},
+          {&ui_resource, sl::kBufferTypeUIColorAndAlpha, sl::ResourceLifecycle::eValidUntilPresent, &display_extent},
       }};
       const sl::Result constants_result = g_state.streamline.set_constants(constants, *frame_token, viewport);
       const sl::Result tag_result =
-          g_state.streamline.set_tag_for_frame(*frame_token, viewport, tags.data(),
-                                               (hudless_ready ? static_cast<uint32_t>(tags.size())
-                                                              : static_cast<uint32_t>(tags.size()) - 1u),
+          g_state.streamline.set_tag_for_frame(*frame_token, viewport, tags.data(), (ui_ready ? 4u : (hudless_ready ? 3u : 2u)),
                                                nullptr);
       g_state.dlssg_tagged = tag_result == sl::Result::eOk;
+      g_state.dlssg_ui_tagged = g_state.dlssg_tagged && ui_ready;
       if (constants_result != sl::Result::eOk || tag_result != sl::Result::eOk) {
         g_state.status.dlssg_last_result =
             static_cast<int32_t>(constants_result != sl::Result::eOk ? constants_result : tag_result);
@@ -1191,9 +1438,11 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     const bool want_on = dlssg_requested
                          && (g_state.dlssg_on ? g_state.incomplete_streak < DLSSG_DISABLE_STREAK
                                               : g_state.complete_streak >= DLSSG_ENABLE_STREAK);
+    const bool ui_recomposition = g_dlssg_ui_recomposition >= 0.5f;
     const bool reapply = want_on
                          && (g_state.applied_frames_to_generate != wanted_frames || g_state.applied_dynamic != wanted_dynamic
-                             || g_state.applied_inputs_generation != inputs.generation);
+                             || g_state.applied_inputs_generation != inputs.generation
+                             || g_state.applied_ui_recomposition != ui_recomposition);
     if (want_on != g_state.dlssg_on || reapply) {
       sl::DLSSGOptions options = {};
       options.mode = (want_on ? (wanted_dynamic ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn) : sl::DLSSGMode::eOff);
@@ -1207,14 +1456,17 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       options.mvecBufferFormat = static_cast<uint32_t>(inputs.motion.format);
       options.depthBufferFormat = static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT);
       options.hudLessBufferFormat = static_cast<uint32_t>(g_state.status.format);
+      options.uiBufferFormat = static_cast<uint32_t>(DXGI_FORMAT_R16G16B16A16_FLOAT);
+      options.enableUserInterfaceRecomposition = (ui_recomposition ? sl::Boolean::eTrue : sl::Boolean::eFalse);
       const sl::Result options_result = g_state.dlssg_set_options(viewport, options);
       if (options_result == sl::Result::eOk) {
-        if (want_on && (!g_state.dlssg_on || g_state.applied_inputs_generation != inputs.generation)) {
+        if (want_on && (!g_state.dlssg_on || g_state.applied_inputs_generation != inputs.generation || g_state.applied_ui_recomposition != ui_recomposition)) {
           g_state.history_reset = true;
         }
         g_state.dlssg_on = want_on;
         g_state.applied_frames_to_generate = wanted_frames;
         g_state.applied_dynamic = wanted_dynamic;
+        g_state.applied_ui_recomposition = ui_recomposition;
         g_state.applied_inputs_generation = inputs.generation;
       } else {
         g_state.dlssg_on = false;
@@ -1369,10 +1621,11 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       g_state.pcl_set_marker(sl::PCLMarker::ePresentEnd, *frame_token);
       if (g_state.dlssg_tagged) {
         // Tags are cleared after every present (as Far Cry 6 and the probe do): no input stays referenced past its frame.
-        const std::array<sl::ResourceTag, 3> clear_tags = {{
+        const std::array<sl::ResourceTag, 4> clear_tags = {{
             {nullptr, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent},
             {nullptr, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent},
             {nullptr, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent},
+            {nullptr, sl::kBufferTypeUIColorAndAlpha, sl::ResourceLifecycle::eValidUntilPresent},
         }};
         g_state.streamline.set_tag_for_frame(*frame_token, viewport, clear_tags.data(), static_cast<uint32_t>(clear_tags.size()), nullptr);
       }
@@ -1410,6 +1663,8 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     g_state.frame_token = nullptr;
     g_state.status.dlssg_reason = DlssgReason::OFF;
   }
+  g_state.status.ui_recomposition_applied = g_state.applied_ui_recomposition;
+  g_state.status.ui_tagged = g_state.dlssg_ui_tagged;
   if (g_state.status.dlssg_reason != g_state.logged_dlssg_reason) {
     g_state.logged_dlssg_reason = g_state.status.dlssg_reason;
     NoteLog(std::format("DLSS-G {} status=0x{:x} frames_max={} dynamic={} result={} failure={}",
@@ -1461,6 +1716,42 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     }
   }
   g_state.status.presented_frames += 1u;
+  // GPU timing: close this frame's queries, then read the oldest frame's without flushing or waiting.
+  if (GpuTimerFrame11& timer_frame = g_state.gpu_timer_frames[g_state.gpu_timer_index]; timer_frame.begun) {
+    g_state.context11->End(timer_frame.disjoint.Get());
+    timer_frame.begun = false;
+    timer_frame.pending = true;
+    g_state.gpu_timer_index = (g_state.gpu_timer_index + 1u) % GPU_TIMER_FRAMES;
+    GpuTimerFrame11& oldest = g_state.gpu_timer_frames[g_state.gpu_timer_index];
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint_data = {};
+    if (oldest.pending
+        && g_state.context11->GetData(oldest.disjoint.Get(), &disjoint_data, sizeof(disjoint_data),
+                                      D3D11_ASYNC_GETDATA_DONOTFLUSH)
+               == S_OK
+        && disjoint_data.Disjoint == FALSE && disjoint_data.Frequency != 0u) {
+      for (uint32_t span_index = 0u; span_index < GPU_SPAN_COUNT; ++span_index) {
+        uint64_t ticks = 0u;
+        bool complete = true;
+        for (uint32_t occurrence = 0u; occurrence < oldest.ended[span_index]; ++occurrence) {
+          std::array<uint64_t, 2> edges = {};
+          for (uint32_t edge = 0u; edge < 2u; ++edge) {
+            complete = complete
+                       && g_state.context11->GetData(
+                              oldest.stamps[((span_index * GPU_SPAN_OCCURRENCES) + occurrence) * 2u + edge].Get(),
+                              &edges[edge], sizeof(uint64_t), D3D11_ASYNC_GETDATA_DONOTFLUSH)
+                              == S_OK;
+          }
+          ticks += (complete ? edges[1] - edges[0] : 0u);
+        }
+        if (complete) {
+          const auto span_ms = static_cast<float>(static_cast<double>(ticks) * 1000.0 / static_cast<double>(disjoint_data.Frequency));
+          g_state.status.gpu_span_ms[span_index] += 0.1f * (span_ms - g_state.status.gpu_span_ms[span_index]);
+        }
+      }
+    }
+    oldest.pending = false;
+  }
+  g_state.status.gpu_presenter_copy_ms = g_state.presenter.copy_ms;
   // Frame rates over one-second windows. External overlays hook the game's own swapchain and see only the real rate;
   // generated frames exist only on the presenter swapchain (DLSS-G: numFramesActuallyPresented per present, FSR FG: the
   // generated frames its dispatch callback reports).
@@ -1483,6 +1774,14 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     g_state.rate_window_shown = 0u;
     g_state.rate_window_ffx_generated = ffx_generated;
     g_state.rate_window_cpu_ms = 0.0;
+    // How the presenter swapchain is presented (IDXGISwapChainMedia). Not every swapchain proxy forwards it.
+    Microsoft::WRL::ComPtr<IDXGISwapChainMedia> swapchain_media;
+    DXGI_FRAME_STATISTICS_MEDIA media_statistics = {};
+    g_state.status.composition_mode =
+        ((SUCCEEDED(g_state.presenter.swapchain.As(&swapchain_media))
+          && SUCCEEDED(swapchain_media->GetFrameStatisticsMedia(&media_statistics)))
+             ? static_cast<uint32_t>(media_statistics.CompositionMode)
+             : UINT32_MAX);
   }
   set_reason(Reason::PRESENTING, S_OK);
 }
