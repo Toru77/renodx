@@ -39,14 +39,18 @@ constexpr uint32_t PROBE_HEIGHT = 720u;
 constexpr wchar_t WINDOW_CLASS_NAME[] = L"FalcomFgPresentProbe";
 constexpr const char* USAGE =
     "usage: falcom-fg-present-probe [--case all|isolation|second-swapchain|layout-a|layout-b|streamline|ffx|dlssg] "
-    "[--layout a|b] [--hdr10] [--borderless] [--dll-dir <path>] [--ffx-preload] [--seconds <n>]\n"
-    "  dlssg runs only when named; it is not part of all.\n";
+    "[--layout a|b] [--hdr10] [--borderless] [--dll-dir <path>] [--ffx-preload] [--seconds <n>] [--base-fps <n>]\n"
+    "  dlssg runs only when named; it is not part of all. --base-fps caps its real frames (default 60, 0 = uncapped).\n";
 constexpr std::array<std::pair<const char*, wchar_t>, 2> LAYOUT_CASES = {{{"layout-a", L'a'}, {"layout-b", L'b'}}};
 
 // DLSS-G is switched on after this many complete tagged frames (Far Cry 6 waits for 8 complete input frames).
 constexpr uint32_t DLSSG_WARMUP_FRAMES = 8u;
 // With one generated frame per real frame, about two frames reach the display per real frame.
 constexpr double DLSSG_MIN_PRESENT_RATIO = 1.8;
+// Default real-frame rate for the dlssg case, enforced by Reflex's frame limiter inside slReflexSleep. DLSS-G shows a
+// generated frame only when it can be presented before the next real frame; an uncapped base of 1000+ fps leaves no
+// room for one (M1b runs: 1:1 presents at ~1240 fps).
+constexpr uint32_t DLSSG_DEFAULT_BASE_FPS = 60u;
 
 // Points in a probe frame where a case's per-frame hook runs (see run_layout).
 enum class FrameStage : uint8_t { BEFORE_RENDER,
@@ -105,11 +109,16 @@ LRESULT CALLBACK ProbeWindowProc(HWND hwnd, UINT message, WPARAM w_param, LPARAM
   return DefWindowProcW(hwnd, message, w_param, l_param);
 }
 
-// Warnings and errors always; info lines only when they name a DLL or an NGX snippet (where plugins loaded from).
+// Set by the dlssg case so DLSS-G's own state lines reach the output.
+std::atomic<bool> g_streamline_info_log{false};
+
+// Warnings and errors always. Info lines when they name a DLL or an NGX snippet (where plugins loaded from), and every
+// other info line except the NGX loader's while g_streamline_info_log is set.
 void OnStreamlineLog(sl::LogType type, const char* message) {
   const std::string_view text = (message != nullptr ? message : "");
   const bool names_module = text.find("nvngx") != std::string_view::npos || text.find(".dll") != std::string_view::npos;
-  if (type == sl::LogType::eInfo && !names_module) return;
+  const bool ngx_line = text.find("ngxLog") != std::string_view::npos;
+  if (type == sl::LogType::eInfo && !names_module && (!g_streamline_info_log.load(std::memory_order_relaxed) || ngx_line)) return;
   std::printf("[streamline-log] %.*s\n", static_cast<int>(text.size()), text.data());
 }
 
@@ -145,6 +154,7 @@ int wmain(int argc, wchar_t* argv[]) {
   bool hdr10 = false;
   bool ffx_preload = false;
   bool borderless = false;
+  uint32_t base_fps = DLSSG_DEFAULT_BASE_FPS;
   uint32_t seconds = 10u;
   for (int index = 1; index < argc; ++index) {
     const std::wstring_view argument = argv[index];
@@ -163,6 +173,9 @@ int wmain(int argc, wchar_t* argv[]) {
       seconds = static_cast<uint32_t>(std::wcstoul(argv[index], nullptr, 10));
     } else if (argument == L"--hdr10") {
       hdr10 = true;
+    } else if (argument == L"--base-fps" && has_value) {
+      index += 1;
+      base_fps = static_cast<uint32_t>(std::wcstoul(argv[index], nullptr, 10));
     } else if (argument == L"--borderless") {
       borderless = true;
     } else if (argument == L"--ffx-preload") {
@@ -257,7 +270,17 @@ int wmain(int argc, wchar_t* argv[]) {
       windows.presenter_hwnd = windows.top;
       windows.game_hwnd = windows.hidden;
     }
+    // A process started from a background shell may not take the foreground. Attaching to the foreground thread's input
+    // lets SetForegroundWindow succeed; Independent Flip and DLSS-G presentation need a focused window.
+    const DWORD foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+    const DWORD probe_thread = GetCurrentThreadId();
+    const bool input_attached = foreground_thread != 0u && foreground_thread != probe_thread
+                                && AttachThreadInput(probe_thread, foreground_thread, TRUE) != FALSE;
     SetForegroundWindow(windows.top);
+    BringWindowToTop(windows.top);
+    if (input_attached) {
+      AttachThreadInput(probe_thread, foreground_thread, FALSE);
+    }
     return windows;
   };
   const auto destroy_layout_windows = [](const LayoutWindows& windows) {
@@ -366,6 +389,7 @@ int wmain(int argc, wchar_t* argv[]) {
     g_top_key_messages.store(0u, std::memory_order_relaxed);
     const auto start = std::chrono::steady_clock::now();
     uint32_t frames = 0u;
+    uint32_t foreground_frames = 0u;
     HRESULT first_game_present_hr = S_OK;
     HRESULT presenter_hr = S_OK;
     while (std::chrono::steady_clock::now() - start < std::chrono::seconds(seconds)) {
@@ -373,6 +397,9 @@ int wmain(int argc, wchar_t* argv[]) {
       while (PeekMessageW(&message, nullptr, 0u, 0u, PM_REMOVE) != FALSE) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
+      }
+      if (GetForegroundWindow() == windows.top) {
+        foreground_frames += 1u;
       }
       on_frame(frames, FrameStage::BEFORE_RENDER);
       const float level = static_cast<float>(frames % 120u) / 119.f;
@@ -395,10 +422,12 @@ int wmain(int argc, wchar_t* argv[]) {
     presenter->shared_texture.Reset();
     presenter->shared_fence.Reset();
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    std::printf("[%s] %s frames=%u fps=%.1f presenter_hr=0x%08lx game_present_hr=0x%08lx tearing=%d top_mouse=%u top_keys=%u\n",
+    std::printf("[%s] %s frames=%u fps=%.1f presenter_hr=0x%08lx game_present_hr=0x%08lx tearing=%d top_mouse=%u top_keys=%u "
+                "foreground=%u/%u\n",
                 case_name, (SUCCEEDED(presenter_hr) ? "PASS" : "FAIL"), frames, (elapsed > 0.0 ? frames / elapsed : 0.0),
                 static_cast<unsigned long>(presenter_hr), static_cast<unsigned long>(first_game_present_hr),
-                static_cast<int>(presenter->allow_tearing), g_top_mouse_messages.load(), g_top_key_messages.load());
+                static_cast<int>(presenter->allow_tearing), g_top_mouse_messages.load(), g_top_key_messages.load(),
+                foreground_frames, frames);
   };
 
   if (run_case("isolation")) {
@@ -635,6 +664,7 @@ int wmain(int argc, wchar_t* argv[]) {
   }
 
   if (case_filter == "dlssg") {
+    g_streamline_info_log.store(true, std::memory_order_relaxed);
     const falcom_framegen::StreamlineRuntime streamline =
         falcom_framegen::LoadStreamline(dll_directory, &OnStreamlineLog, sl::LogLevel::eVerbose);
     std::printf("[dlssg] INFO directory=%s\n", falcom_framegen::ToUtf8(streamline.directory.wstring()).c_str());
@@ -783,6 +813,7 @@ int wmain(int argc, wchar_t* argv[]) {
               // DLSS-G reports eFailReflexNotDetectedAtRuntime without Reflex.
               sl::ReflexOptions reflex_options = {};
               reflex_options.mode = sl::ReflexMode::eLowLatency;
+              reflex_options.frameLimitUs = (base_fps == 0u ? 0u : 1000000u / base_fps);
               const sl::Result reflex_result = reflex_set_options(reflex_options);
               sl::DLSSGOptions dlssg_options = {};
               dlssg_options.mode = sl::DLSSGMode::eOn;
@@ -813,6 +844,9 @@ int wmain(int argc, wchar_t* argv[]) {
               uint32_t enable_frame = UINT32_MAX;
               uint32_t completed_frames = 0u;
               uint64_t presented_total = 0u;
+              uint64_t generated_presents = 0u;
+              uint64_t window_presented = 0u;
+              uint32_t window_frames = 0u;
               auto last_poll = std::chrono::steady_clock::now();
               const auto check = [&](const char* call, sl::Result result) {
                 if (result != sl::Result::eOk && first_failure == sl::Result::eOk) {
@@ -820,16 +854,17 @@ int wmain(int argc, wchar_t* argv[]) {
                   first_failure_call = call;
                 }
               };
-              // numFramesActuallyPresented counts the frames presented since the previous slDLSSGGetState call.
-              const auto poll_state = [&](uint32_t frame) {
+              // numFramesActuallyPresented is the frame count of the most recent present: 1 for the real frame, plus the
+              // generated frames DLSS-G actually showed. It is not a running total, so it is read once after every present.
+              const auto poll_state = [&]() {
                 state_result = dlssg_get_state(viewport, last_state, nullptr);
                 if (state_result == sl::Result::eOk) {
                   presented_total += last_state.numFramesActuallyPresented;
+                  window_presented += last_state.numFramesActuallyPresented;
+                  if (last_state.numFramesActuallyPresented > 1u) {
+                    generated_presents += 1u;
+                  }
                 }
-                std::printf("[dlssg] INFO frame=%u slDLSSGGetState=%d status=%u presented=%u min_size=%u vram=%llu\n", frame,
-                            static_cast<int>(state_result), static_cast<uint32_t>(last_state.status),
-                            last_state.numFramesActuallyPresented, last_state.minWidthOrHeight,
-                            static_cast<unsigned long long>(last_state.estimatedVRAMUsageInBytes));
               };
               const auto dlssg_frame = [&](uint32_t frame, FrameStage stage) {
                 switch (stage) {
@@ -872,33 +907,42 @@ int wmain(int argc, wchar_t* argv[]) {
                     const auto now = std::chrono::steady_clock::now();
                     if (completed_frames == DLSSG_WARMUP_FRAMES) {
                       options_result = dlssg_set_options(viewport, dlssg_options);
-                      poll_state(frame);
-                      presented_total = 0u;
                       enable_frame = frame;
                       last_poll = now;
-                    } else if (enable_frame != UINT32_MAX && now - last_poll >= std::chrono::seconds(1)) {
-                      poll_state(frame);
-                      last_poll = now;
+                    } else if (enable_frame != UINT32_MAX) {
+                      poll_state();
+                      window_frames += 1u;
+                      if (now - last_poll >= std::chrono::seconds(1)) {
+                        std::printf("[dlssg] INFO frame=%u slDLSSGGetState=%d status=%u frames=%u presented=%llu "
+                                    "generated_presents=%llu foreground=%d\n",
+                                    frame, static_cast<int>(state_result), static_cast<uint32_t>(last_state.status), window_frames,
+                                    static_cast<unsigned long long>(window_presented),
+                                    static_cast<unsigned long long>(generated_presents),
+                                    static_cast<int>(GetForegroundWindow() == windows.top));
+                        window_frames = 0u;
+                        window_presented = 0u;
+                        last_poll = now;
+                      }
                     }
                     break;
                   }
                 }
               };
-              std::printf("[dlssg] INFO slReflexSetOptions=%d\n", static_cast<int>(reflex_result));
+              std::printf("[dlssg] INFO slReflexSetOptions=%d base_fps_cap=%u frame_limit_us=%u\n", static_cast<int>(reflex_result),
+                          base_fps, reflex_options.frameLimitUs);
               run_layout("dlssg-present", windows, &presenter, dlssg_frame);
-              poll_state(completed_frames);
               const uint32_t frames_after_enable = (enable_frame == UINT32_MAX ? 0u : completed_frames - enable_frame - 1u);
               const double present_ratio =
                   (frames_after_enable > 0u ? static_cast<double>(presented_total) / frames_after_enable : 0.0);
               const bool pass = reflex_result == sl::Result::eOk && options_result == sl::Result::eOk
                                 && state_result == sl::Result::eOk && last_state.status == sl::DLSSGStatus::eOk
                                 && first_failure == sl::Result::eOk && present_ratio >= DLSSG_MIN_PRESENT_RATIO;
-              std::printf("[dlssg] %s real_frames=%u presented=%llu ratio=%.2f status=%u slDLSSGSetOptions=%d first_failure=%s:%d "
-                          "frames_to_generate_max=%u vram=%llu\n",
+              std::printf("[dlssg] %s real_frames=%u presented=%llu ratio=%.2f generated_presents=%llu status=%u slDLSSGSetOptions=%d "
+                          "first_failure=%s:%d frames_to_generate_max=%u base_fps_cap=%u\n",
                           (pass ? "PASS" : "FAIL"), frames_after_enable, static_cast<unsigned long long>(presented_total),
-                          present_ratio, static_cast<uint32_t>(last_state.status), static_cast<int>(options_result),
-                          first_failure_call, static_cast<int>(first_failure), last_state.numFramesToGenerateMax,
-                          static_cast<unsigned long long>(last_state.estimatedVRAMUsageInBytes));
+                          present_ratio, static_cast<unsigned long long>(generated_presents),
+                          static_cast<uint32_t>(last_state.status), static_cast<int>(options_result), first_failure_call,
+                          static_cast<int>(first_failure), last_state.numFramesToGenerateMax, base_fps);
             }
             presenter.swapchain.Reset();
             streamline_factory.Reset();
