@@ -17396,6 +17396,18 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
     });
     settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenHudlessInput",
+        .binding = &falcom_framegen::passthrough::g_hudless_input,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "HUD-less input",
+        .section = "Frame Generation",
+        .tooltip = "Debug. On = frame generation gets the HUD-less image (much less UI ghosting; costs a copy and a "
+                   "full-screen pass, plus the backend's UI handling). Off = no HUD-less input, to measure that cost.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 1.5f; },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenDebugLog",
         .binding = &falcom_framegen::passthrough::g_framegen_debug,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
@@ -17439,8 +17451,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           ImGui::Text("Swapchain: %ux%u, format %u, color space %u", status.width, status.height,
                       static_cast<uint32_t>(status.format), static_cast<uint32_t>(status.color_space));
           ImGui::Text("Frames presented: %llu", static_cast<unsigned long long>(status.presented_frames));
-          ImGui::Text("Frame rate: %.1f real, %.1f output (external overlays show the real rate)", status.real_fps,
-                      status.output_fps);
+          ImGui::Text("Frame rate: %.1f real, %.1f output (presenter CPU %.2f ms/frame)", status.real_fps, status.output_fps,
+                      status.present_cpu_ms);
           if (status.last_hr != 0u) {
             ImGui::Text("Last failure: 0x%08X %s", status.last_hr, status.failure.c_str());
           }

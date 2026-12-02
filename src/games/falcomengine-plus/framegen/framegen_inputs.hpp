@@ -250,7 +250,7 @@ inline void RecordDrawAfterTonemap(reshade::api::command_list* cmd_list, const p
   }
   // The HUD-less source is copied before the first draw into it that adds UI: any draw when it is the tonemap target
   // (Sora: unchanged since the tonemap until the HUD), a HUD draw otherwise (Kai: the scene is first composed into it).
-  if (!inputs.scene_copied && target != 0u && target == inputs.hudless_source
+  if (passthrough::HudlessRequested() && !inputs.scene_copied && target != 0u && target == inputs.hudless_source
       && (target == tonemap_target
           || (pixel_hash != 0u && std::ranges::find(g_hud_pixel_shaders, pixel_hash) != g_hud_pixel_shaders.end()))) {
     CopyHudlessSource(target);
@@ -259,7 +259,7 @@ inline void RecordDrawAfterTonemap(reshade::api::command_list* cmd_list, const p
   const bool final_candidate = target != 0u && target == reinterpret_cast<uint64_t>(state.back_buffer11) && source != 0u;
   if (final_candidate) {
     // No UI went into the source this frame: it is copied as it is. A source that changed is learned for the next frame.
-    if (!inputs.scene_copied && source == inputs.hudless_source) {
+    if (passthrough::HudlessRequested() && !inputs.scene_copied && source == inputs.hudless_source) {
       CopyHudlessSource(source);
     }
     inputs.hudless_source = source;
@@ -346,7 +346,9 @@ inline void OnPresent() {
     CopyPendingInputs();
   }
   const char* replay_failure = nullptr;
-  if (!inputs.final_seen) {
+  if (!passthrough::HudlessRequested()) {
+    replay_failure = "HUD-less input off";
+  } else if (!inputs.final_seen) {
     replay_failure = "no final draw this frame";
   } else if (inputs.draws_after_final != 0u) {
     replay_failure = "draws after the final draw";
@@ -473,20 +475,22 @@ inline void OnPresent() {
     state.status.hudless_replays += 1u;
     state.status.replay_detail = "ok";
   } else {
-    state.status.frames_without_final_draw += 1u;
     state.status.replay_detail = std::format("{} (hr=0x{:08x})", replay_failure, static_cast<uint32_t>(hr));
-    // Kept apart from inputs_failure (copy/share errors): a replay failure belongs to its frame and is shown as the last
-    // one, with that frame's trace kept for the report.
-    state.status.last_replay_failure = std::format("{} at frame {}", replay_failure, state.status.presented_frames);
-    auto& failure = state.replay_failure;
-    copy_trace(&failure.trace);
-    failure.trace_count = inputs.trace_count;
-    failure.draws_after_tonemap = inputs.draws_after_tonemap;
-    failure.draws_after_final = inputs.draws_after_final;
-    failure.frame = state.status.presented_frames;
-    failure.tonemap_target = reinterpret_cast<uint64_t>(inputs.tonemap_target.Get());
-    failure.back_buffer = reinterpret_cast<uint64_t>(state.back_buffer11);
-    failure.reason = replay_failure;
+    if (passthrough::HudlessRequested()) {
+      state.status.frames_without_final_draw += 1u;
+      // Kept apart from inputs_failure (copy/share errors): a replay failure belongs to its frame and is shown as the last
+      // one, with that frame's trace kept for the report.
+      state.status.last_replay_failure = std::format("{} at frame {}", replay_failure, state.status.presented_frames);
+      auto& failure = state.replay_failure;
+      copy_trace(&failure.trace);
+      failure.trace_count = inputs.trace_count;
+      failure.draws_after_tonemap = inputs.draws_after_tonemap;
+      failure.draws_after_final = inputs.draws_after_final;
+      failure.frame = state.status.presented_frames;
+      failure.tonemap_target = reinterpret_cast<uint64_t>(inputs.tonemap_target.Get());
+      failure.back_buffer = reinterpret_cast<uint64_t>(state.back_buffer11);
+      failure.reason = replay_failure;
+    }
   }
   if (state.status.replay_detail != inputs.logged_replay_detail) {
     inputs.logged_replay_detail = state.status.replay_detail;

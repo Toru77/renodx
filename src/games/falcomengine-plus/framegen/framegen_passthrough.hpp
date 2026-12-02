@@ -17,15 +17,15 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <exception>
 #include <filesystem>
 #include <format>
 #include <initializer_list>
+#include <memory>
 #include <shared_mutex>
 #include <string>
+#include <vector>
 
 #include "../../../utils/directx.hpp"
-#include "../../../utils/vtable.hpp"
 #include "./framegen_presenter.hpp"
 #include "./framegen_camera.hpp"
 #include "./framegen_runtime.hpp"
@@ -77,6 +77,9 @@ inline float g_presenter_view = 0.f;
 // Depth, motion, the scene copy and the HUD-less replay are needed by a frame generation backend or the HUD-less view;
 // "Presenter only" with the Frame view skips them.
 inline bool InputsRequested() { return DlssgRequested() || FsrfgRequested() || g_presenter_view >= 0.5f; }
+// HUD-less input for frame generation (debug A/B of its cost); the HUD-less view always needs it.
+inline float g_hudless_input = 1.f;
+inline bool HudlessRequested() { return g_hudless_input >= 0.5f || g_presenter_view >= 0.5f; }
 
 // The ReShade overlay is drawn into the frame, never into the HUD-less image: the HUD-less view is shown only while the
 // overlay is closed, so opening it always shows the frame with the menu.
@@ -92,10 +95,11 @@ inline bool OnReShadeOpenOverlay(reshade::api::effect_runtime* /*runtime*/, bool
 inline float g_motion_reversed = 0.f;
 inline float MotionSign() { return g_motion_reversed >= 0.5f ? -1.f : 1.f; }
 
-// M10: the game's own swapchain is covered by the presenter window. For every frame the presenter showed, its DXGI Present
-// is skipped: ReShade's present events, effects and overlay already ran before it, so only one swapchain presents
-// (overlays see one API, nothing hidden is composed). The hook sits in the native swapchain's vtable, shared with every
-// swapchain of its class, so it skips only the swapchain named for this frame and passes everything else through.
+// M10/M11: the game's own swapchain is covered by the presenter window. For every frame the presenter showed, its DXGI
+// Present is skipped: ReShade's present events, effects and overlay already ran before it, so only one swapchain presents.
+// Only the game's swapchain object is redirected, through its own copy of its vtable: DXGI's shared swapchain vtable
+// stays untouched, because overlays (the Steam overlay) hook every new swapchain by patching the function its Present
+// slot points to, and a patched shared slot made them hook our function and crash (M10, Sora 2nd).
 inline float g_skip_game_present = 1.f;
 inline std::atomic<void*> g_skip_present_of{nullptr};
 inline std::atomic<HRESULT> g_skipped_present_result{S_OK};
@@ -104,6 +108,10 @@ using NativePresent = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using NativePresent1 = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 inline NativePresent g_native_present = nullptr;
 inline NativePresent1 g_native_present1 = nullptr;
+// DXGI's swapchain vtable has 47 entries (10.0.26100); the copy covers it with room to spare.
+inline constexpr size_t GAME_VTABLE_COPY_SIZE = 64u;
+// Copies handed to game swapchain objects; never freed (an object may outlive the frame that redirected it).
+inline std::vector<std::unique_ptr<std::array<void*, GAME_VTABLE_COPY_SIZE>>> g_game_vtables;
 
 // Consumes this frame's skip when it names swapchain; test presents always pass through.
 inline bool SkipGamePresent(void* swapchain, UINT flags) {
@@ -124,13 +132,6 @@ inline HRESULT STDMETHODCALLTYPE OnNativePresent1(IDXGISwapChain1* swapchain, UI
   if (SkipGamePresent(swapchain, flags)) return g_skipped_present_result.load(std::memory_order_relaxed);
   return g_native_present1(swapchain, sync_interval, flags, parameters);
 }
-
-// IDXGISwapChain::Present and IDXGISwapChain1::Present1 vtable slots. Installed once and never removed: other hooks
-// (RTSS, Steam overlay) may chain to them later, so the module is pinned at install.
-inline renodx::utils::vtable::Slot<NativePresent> g_present_slot = {
-    .index = 8u, .original = &g_native_present, .replacement = &OnNativePresent};
-inline renodx::utils::vtable::Slot<NativePresent1> g_present1_slot = {
-    .index = 22u, .original = &g_native_present1, .replacement = &OnNativePresent1};
 
 // Set by the tonemap hook, cleared at present: draws before the tonemap skip all frame-generation work.
 inline std::atomic<bool> g_after_tonemap{false};
@@ -234,6 +235,7 @@ struct Status {
   uint64_t presenter_wait_pending = 0u;
   float real_fps = 0.f;    // Presenter presents per second (what external overlays on the game swapchain also show).
   float output_fps = 0.f;  // Frames shown per second, real plus generated.
+  float present_cpu_ms = 0.f;  // average CPU time of the presenter's reshade_present work
   std::string failure;
   std::string present_hook_failure;
   uint64_t hudless_replays = 0u;
@@ -431,6 +433,7 @@ struct State {
   uint64_t rate_window_real = 0u;
   uint64_t rate_window_shown = 0u;
   uint64_t rate_window_ffx_generated = 0u;  // ffx_counter.generated at the window start.
+  double rate_window_cpu_ms = 0.0;
   bool fsrfg_enabled = false;
   FsrfgReason logged_fsrfg_reason = FsrfgReason::OFF;
   void* game_swapchain = nullptr;
@@ -564,6 +567,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     g_state.status.reason = Reason::OFF;
     return;
   }
+  const auto present_start = std::chrono::steady_clock::now();
   // Lock rule: every ReShade API call happens before the lock; under it only native D3D11/D3D12/DXGI and window calls.
   reshade::api::device* const device = runtime->get_device();
   const bool is_d3d11 = device->get_api() == reshade::api::device_api::d3d11;
@@ -1339,26 +1343,44 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
                         g_state.status.dlssg_last_result, g_state.status.dlssg_failure));
   }
   if (g_skip_game_present >= 0.5f) {
-    if (g_present_slot.installed_address == nullptr && g_state.status.present_hook_failure.empty()) {
-      try {
-        HMODULE own_module = nullptr;
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                           reinterpret_cast<LPCWSTR>(&OnNativePresent), &own_module);
-        g_present_slot.object = game_swapchain;
-        renodx::utils::vtable::Install(&g_present_slot);
-        Microsoft::WRL::ComPtr<IDXGISwapChain1> game_swapchain1;
-        if (SUCCEEDED(game_swapchain->QueryInterface(IID_PPV_ARGS(game_swapchain1.GetAddressOf())))
-            && static_cast<void*>(game_swapchain1.Get()) == static_cast<void*>(game_swapchain)) {
-          g_present1_slot.object = game_swapchain;
-          renodx::utils::vtable::Install(&g_present1_slot);
+    auto** const game_vtable = *reinterpret_cast<void***>(game_swapchain);
+    if (game_vtable[8] != reinterpret_cast<void*>(&OnNativePresent) && g_state.status.present_hook_failure.empty()) {
+      // The copied range must be readable (a wrapper's vtable may be shorter than DXGI's).
+      MEMORY_BASIC_INFORMATION memory = {};
+      const bool readable =
+          VirtualQuery(game_vtable, &memory, sizeof(memory)) != 0u && memory.State == MEM_COMMIT
+          && (memory.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0u
+          && reinterpret_cast<const uint8_t*>(game_vtable + GAME_VTABLE_COPY_SIZE)
+                 <= static_cast<const uint8_t*>(memory.BaseAddress) + memory.RegionSize;
+      const auto original_present = reinterpret_cast<NativePresent>(game_vtable[8]);
+      const auto original_present1 = (readable ? reinterpret_cast<NativePresent1>(game_vtable[22]) : nullptr);
+      if (!readable) {
+        g_state.status.present_hook_failure = "game swapchain vtable not readable";
+      } else if ((g_native_present != nullptr && g_native_present != original_present)
+                 || (g_native_present1 != nullptr && g_native_present1 != original_present1)) {
+        g_state.status.present_hook_failure = "game swapchain Present differs from the redirected one";
+      } else {
+        if (g_game_vtables.empty()) {
+          // Pinned: a redirected object calls into this module for as long as it lives.
+          HMODULE own_module = nullptr;
+          GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                             reinterpret_cast<LPCWSTR>(&OnNativePresent), &own_module);
         }
-        NoteLog("game swapchain present hook installed");
-      } catch (const std::exception& error) {
-        g_state.status.present_hook_failure = error.what();
-        NoteLog(std::format("game swapchain present hook failed: {}", error.what()));
+        auto vtable_copy = std::make_unique<std::array<void*, GAME_VTABLE_COPY_SIZE>>();
+        std::copy_n(game_vtable, GAME_VTABLE_COPY_SIZE, vtable_copy->begin());
+        (*vtable_copy)[8] = reinterpret_cast<void*>(&OnNativePresent);
+        (*vtable_copy)[22] = reinterpret_cast<void*>(&OnNativePresent1);
+        g_native_present = original_present;
+        g_native_present1 = original_present1;
+        *reinterpret_cast<void***>(game_swapchain) = vtable_copy->data();
+        g_game_vtables.push_back(std::move(vtable_copy));
+        NoteLog("game swapchain present redirected (own vtable copy)");
+      }
+      if (!g_state.status.present_hook_failure.empty()) {
+        NoteLog(std::format("game swapchain present not redirected: {}", g_state.status.present_hook_failure));
       }
     }
-    if (g_present_slot.installed_address != nullptr) {
+    if ((*reinterpret_cast<void***>(game_swapchain))[8] == reinterpret_cast<void*>(&OnNativePresent)) {
       g_skipped_present_result.store(present_hr, std::memory_order_relaxed);
       g_skip_present_of.store(game_swapchain, std::memory_order_relaxed);
     }
@@ -1370,6 +1392,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   g_state.rate_window_real += 1u;
   g_state.rate_window_shown += frames_shown;
   const auto rate_now = std::chrono::steady_clock::now();
+  g_state.rate_window_cpu_ms += std::chrono::duration<double, std::milli>(rate_now - present_start).count();
   const std::chrono::duration<float> rate_window = rate_now - g_state.rate_window_start;
   if (rate_window.count() >= 1.f) {
     const uint64_t ffx_generated = g_state.ffx_counter.generated.load(std::memory_order_relaxed);
@@ -1378,11 +1401,13 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       g_state.status.output_fps =
           static_cast<float>(g_state.rate_window_shown + (ffx_generated - g_state.rate_window_ffx_generated))
           / rate_window.count();
+      g_state.status.present_cpu_ms = static_cast<float>(g_state.rate_window_cpu_ms / static_cast<double>(g_state.rate_window_real));
     }
     g_state.rate_window_start = rate_now;
     g_state.rate_window_real = 0u;
     g_state.rate_window_shown = 0u;
     g_state.rate_window_ffx_generated = ffx_generated;
+    g_state.rate_window_cpu_ms = 0.0;
   }
   set_reason(Reason::PRESENTING, S_OK);
 }
