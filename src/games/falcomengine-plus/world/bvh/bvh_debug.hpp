@@ -30,7 +30,7 @@ namespace falcom_world::bvh {
 struct BvhDebugState {
   std::atomic_int mode{0};  // BvhView
   std::atomic<reshade::api::device*> device{nullptr};
-  std::atomic_int inputs{0};  // BVH inputs, set by ApplyBvhInputs: 0 idle, 1 Pool Scan or debug view, 2 forced on by RT effects
+  std::atomic_int inputs{0};  // BVH inputs, set by ApplyBvhInputs: 0 idle (Path Traced GI off), 1 on (Path Traced GI on)
   std::atomic<const char*> status{"off"};  // GPU Debug pass: "drawn" or why it did not draw (string literal)
   // Mirror bound to the settings system so the GPU Debug mode survives a restart.
   float mode_setting{0.f};
@@ -164,6 +164,17 @@ inline void RunBvhDebugPass(
     g_bvh_debug.status.store("off", std::memory_order_relaxed);
     return;
   }
+  if (!rtxdi::SceneRequested()) {
+    // PT off M5 (strict): no BVH trace while Path Traced GI is off (ApplyBvhInputs resets the BVH); a debug target left by
+    // an earlier trace is released.
+    auto* device = queue->get_device();
+    const BvhDeviceData* data = (device != nullptr ? GetBvhDeviceData(device) : nullptr);
+    if (data != nullptr && data->debug_texture.handle != 0u) {
+      DestroyBvhDebugResources(device);
+    }
+    g_bvh_debug.status.store("Path Traced GI off", std::memory_order_relaxed);
+    return;
+  }
   const PoolCpuTimer debug_timer{&g_perf_gate.block_us[kPerfBlockDebugPass]};
   auto* device = queue->get_device();
   if (device == nullptr) {
@@ -273,12 +284,14 @@ inline void RunBvhDebugPass(
 }
 
 // Draw observation (pool scan, live camera for the debug views) runs while
-// either needs it, independently of the research census toggle.
+// either needs it, independently of the research census toggle. PT off M5: only
+// while Path Traced GI is on; a GPU Debug view or a panel toggle alone starts nothing.
 inline void RefreshPoolCaptureRequest() {
-  const bool requested = g_pool.scan_active.load(std::memory_order_relaxed)
-                         || g_bvh_debug.mode.load(std::memory_order_relaxed) != 0
-                         || g_deform.enabled.load(std::memory_order_relaxed)
-                         || g_deform_live.enabled.load(std::memory_order_relaxed);
+  const bool requested = rtxdi::SceneRequested()
+                         && (g_pool.scan_active.load(std::memory_order_relaxed)
+                             || g_bvh_debug.mode.load(std::memory_order_relaxed) != 0
+                             || g_deform.enabled.load(std::memory_order_relaxed)
+                             || g_deform_live.enabled.load(std::memory_order_relaxed));
   g_state.pool_capture_requested.store(requested, std::memory_order_relaxed);
   if (!CaptureActive()) {
     g_state.tracking_epoch.fetch_add(1u, std::memory_order_relaxed);
@@ -300,24 +313,24 @@ inline void ApplyBvhInputs() {
   }
   const bool demand = RtBvhDemanded();
   const bool scan_setting = g_pool.scan_active_setting > 0.5f;
-  const bool diagnostic = scan_setting || g_bvh_debug.mode.load(std::memory_order_relaxed) != 0;
-  const int bvh_inputs = (demand ? 2 : (diagnostic ? 1 : 0));
+  // PT off M5 (strict): Pool Scan, the GPU Debug views and the deform diagnostics no longer keep the inputs on by
+  // themselves. With Path Traced GI on every input runs anyway, so the inputs follow it alone.
+  const int bvh_inputs = (demand ? 1 : 0);
   if (g_bvh_debug.inputs.exchange(bvh_inputs, std::memory_order_relaxed) != 0 && bvh_inputs == 0) {
     // No BVH consumer is left: release the pool, the D3D11 bindless mirrors and (in UpdateLiveBvh, this present) the
     // live store; no module lock is held here. Never fires at DLL attach, where inputs is still 0.
     ResetWorldPool();
     g_live_bvh.reset_requested.store(true, std::memory_order_relaxed);
   }
-  const bool deform_setting = g_deform_live.enabled_setting > 0.5f;
   auto store = [](std::atomic_bool& flag, bool value) {
     if (flag.load(std::memory_order_relaxed) != value) {
       flag.store(value, std::memory_order_relaxed);
     }
   };
-  store(g_pool.scan_active, scan_setting || demand);
-  store(g_live_bvh.enabled, demand || (diagnostic && g_live_bvh.enabled_setting > 0.5f));
-  store(g_deform.enabled, demand || (diagnostic && deform_setting));
-  store(g_deform_live.enabled, demand || (diagnostic && deform_setting));
+  store(g_pool.scan_active, demand);
+  store(g_live_bvh.enabled, demand);
+  store(g_deform.enabled, demand);
+  store(g_deform_live.enabled, demand);
   // G5: reduce the CPU pool while the DXR scene transaction is the only RT consumer.
   const rt12::Rt12State* rt12_state = rt12::g_rt12.get();
   UpdateGcPoolReduce(GcPoolReduceInputs{.switch_on = g_gpu_capture.reduce_pool.load(std::memory_order_relaxed),

@@ -2796,7 +2796,10 @@ inline void UpdateCacheDiag(reshade::api::device* device, std::chrono::steady_cl
   }
   PoolStageScope stage("cache diag");
   const uint32_t frame = g_state.frame.load();
-  const bool enabled = g_cache_diag.enabled.load(std::memory_order_relaxed);
+  // PT off M5: collected only while the live BVH runs (ApplyBvhInputs ties it to Path Traced GI); the frame interval
+  // below (Performance tab) is updated either way.
+  const bool enabled = g_cache_diag.enabled.load(std::memory_order_relaxed)
+                       && g_live_bvh.enabled.load(std::memory_order_relaxed);
   g_pool.resight.enabled.store(enabled);
   const bool force_tiers = g_cache_diag.force_tiers_requested.exchange(false, std::memory_order_relaxed);
   // Camera and region take g_state.mutex: read before the pool lock.

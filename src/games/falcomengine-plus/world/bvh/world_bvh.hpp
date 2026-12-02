@@ -493,12 +493,12 @@ inline bool DrawBvhPanel() {
   bool changed = false;
 
   ImGui::TextDisabled("Pool admits draws whose vertex shader the bytecode classifier marks rigid and whose pixel shader does not alpha-test.");
-  static const char* const kBvhInputsText[] = {"idle (nothing runs)", "Pool Scan or debug view (follows the rows below)", "forced on by RT effects"};
+  static const char* const kBvhInputsText[] = {"idle (Path Traced GI off: Pool Scan, GPU Debug and the deform diagnostics need it)", "on (Path Traced GI)"};
   ImGui::TextDisabled("BVH inputs: %s", kBvhInputsText[g_bvh_debug.inputs.load(std::memory_order_relaxed)]);
 
   bool scan = g_pool.scan_active.load(std::memory_order_relaxed);
   if (ImGui::Checkbox("Pool Scan", &scan)) {
-    g_pool.scan_active.store(scan, std::memory_order_relaxed);
+    g_pool.scan_active.store(scan && RtBvhDemanded(), std::memory_order_relaxed);
     g_pool.scan_active_setting = scan ? 1.f : 0.f;
     if (auto* s = FindSetting("WorldPoolScan")) { s->Set(g_pool.scan_active_setting); s->Write(); }
     RefreshPoolCaptureRequest();
