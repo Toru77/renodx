@@ -70,9 +70,12 @@ inline void CopyReportToClipboard(const char* game) {
                         state.replay_failure.trace_count);
     append_trace(state.replay_failure.trace, state.replay_failure.trace_count, state.replay_failure.back_buffer,
                  state.replay_failure.tonemap_target);
-    text += std::format("[rate] real_fps={:.1f} output_fps={:.1f} view={} hudless_presented={}\n", status.real_fps,
-                        status.output_fps, (passthrough::g_presenter_view >= 0.5f ? "hudless" : "frame"),
-                        status.hudless_presented);
+    text += std::format("[rate] real_fps={:.1f} output_fps={:.1f} view={} hudless_presented={} motion={} overlay_open={} "
+                        "presenter_wait_pending={}\n",
+                        status.real_fps, status.output_fps,
+                        (passthrough::g_presenter_view >= 0.5f ? "hudless" : "frame"), status.hudless_presented,
+                        (passthrough::g_motion_reversed >= 0.5f ? "reversed" : "game"),
+                        passthrough::g_overlay_open.load(), status.presenter_wait_pending);
     text += std::format("[dlssg] reason={} streamline_attempted={} ready={} streamline_failure='{}' on={} complete_streak={} "
                         "incomplete_streak={} frames_max={} dynamic={} last_presented={} generated_presents={} status=0x{:x} "
                         "result={} failure='{}' reflex_low_latency={}\n",

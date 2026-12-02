@@ -72,6 +72,24 @@ inline void OnStreamlineLog(sl::LogType type, const char* message) {
 inline float g_dlssg_multiplier = 0.f;  // 0 = 2x, 1 = 3x, 2 = 4x, 3 = dynamic
 inline float g_presenter_vsync = 1.f;
 inline float g_presenter_view = 0.f;
+// Depth, motion, the scene copy and the HUD-less replay are needed by a frame generation backend or the HUD-less view;
+// "Presenter only" with the Frame view skips them.
+inline bool InputsRequested() { return DlssgRequested() || FsrfgRequested() || g_presenter_view >= 0.5f; }
+
+// The ReShade overlay is drawn into the frame, never into the HUD-less image: the HUD-less view is shown only while the
+// overlay is closed, so opening it always shows the frame with the menu.
+inline std::atomic<bool> g_overlay_open{false};
+
+inline bool OnReShadeOpenOverlay(reshade::api::effect_runtime* /*runtime*/, bool open, reshade::api::input_source /*source*/) {
+  g_overlay_open.store(open, std::memory_order_relaxed);
+  return false;
+}
+
+// Which of the game's motion varyings is the previous position is unproven (motion_blur_common.hlsli says prev - cur,
+// addon.cpp's motion notes and the motion blur Camera Direction default say cur - prev). Reversed flips both backends.
+inline float g_motion_reversed = 0.f;
+inline float MotionSign() { return g_motion_reversed >= 0.5f ? -1.f : 1.f; }
+
 // Set by the tonemap hook, cleared at present: draws before the tonemap skip all frame-generation work.
 inline std::atomic<bool> g_after_tonemap{false};
 
@@ -171,6 +189,7 @@ struct Status {
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   uint32_t last_hr = 0u;
   uint64_t presented_frames = 0u;
+  uint64_t presenter_wait_pending = 0u;
   float real_fps = 0.f;    // Presenter presents per second (what external overlays on the game swapchain also show).
   float output_fps = 0.f;  // Frames shown per second, real plus generated.
   std::string failure;
@@ -336,6 +355,7 @@ struct State {
   uint64_t applied_inputs_generation = 0u;
   bool reflex_low_latency = false;
   bool history_reset = true;
+  float applied_motion_sign = 1.f;
   DlssgReason logged_dlssg_reason = DlssgReason::OFF;
   // M6: AMD FidelityFX frame generation on the presenter device and queue (M5). The loader is loaded on the first FSR
   // request and stays loaded; the swapchain and FG contexts follow the presenter swapchain.
@@ -902,6 +922,9 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   }
   g_state.back_buffer11 = back_buffer11;
   // The presenter may still be copying last frame's shared textures: the D3D11 queue waits for its last present first.
+  if (g_state.consumed_fence11->GetCompletedValue() < g_state.presenter.frame_fence_value) {
+    g_state.status.presenter_wait_pending += 1u;
+  }
   g_state.context11->Wait(g_state.consumed_fence11.Get(), g_state.presenter.frame_fence_value);
   g_state.context11->CopyResource(g_state.shared.texture.Get(), back_buffer11);
   g_state.shared.fence_value += 1u;
@@ -917,8 +940,10 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     }
   }
   // Presenter view "HUD-less" (debug) shows this frame's replayed HUD-less image instead of the frame, also while frame
-  // generation runs (the presenter then generates from it; HUD-less is the tagged input as well, so they stay consistent).
-  const bool present_hudless = g_presenter_view >= 0.5f && g_state.inputs.replayed_frame == g_state.status.presented_frames
+  // generation runs (the presenter then generates from it; HUD-less is the tagged input as well, so they stay consistent),
+  // and only while the ReShade overlay is closed (the overlay is part of the frame).
+  const bool present_hudless = g_presenter_view >= 0.5f && !g_overlay_open.load(std::memory_order_relaxed)
+                               && g_state.inputs.replayed_frame == g_state.status.presented_frames
                                && g_state.inputs.hudless.texture12 != nullptr;
   g_state.status.hudless_presented = present_hudless;
   ID3D12Resource* const present_source =
@@ -934,6 +959,10 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   // generation keeps running on depth, motion and camera, without the HUD-less input for that frame.
   const bool hudless_ready = g_state.inputs.replayed_frame == g_state.status.presented_frames
                              && g_state.inputs.hudless.texture12 != nullptr;
+  if (g_state.applied_motion_sign != MotionSign()) {
+    g_state.applied_motion_sign = MotionSign();
+    g_state.history_reset = true;
+  }
   // DLSS Frame Generation (Streamline, manual hooking, as in the M1b probe). The frame's token was taken at the end of
   // the previous present, where Reflex slept and the simulation-start marker was set.
   const bool streamline_ready = g_state.streamline_device != nullptr;
@@ -967,7 +996,8 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
                                           -camera_frame.jitter_y_clip * render_height * 0.5f);
       // The game's motion is (previous pixel - current pixel) at the motion texture's size plus the frame's jitter delta
       // (customshaders/motionblur/motion_blur_common.hlsli MBGameMotionToUV).
-      constants.mvecScale = sl::float2(1.f / static_cast<float>(inputs.motion.width), 1.f / static_cast<float>(inputs.motion.height));
+      constants.mvecScale = sl::float2(MotionSign() / static_cast<float>(inputs.motion.width),
+                                       MotionSign() / static_cast<float>(inputs.motion.height));
       constants.cameraPinholeOffset = sl::float2(0.f, 0.f);
       constants.cameraPos = sl::float3(camera_frame.position[0], camera_frame.position[1], camera_frame.position[2]);
       constants.cameraUp = sl::float3(camera_frame.up[0], camera_frame.up[1], camera_frame.up[2]);
@@ -1140,7 +1170,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
           .renderSize = {.width = inputs.depth.width, .height = inputs.depth.height},
           .jitterOffset = {.x = camera_frame.jitter_x_clip * render_width * 0.5f,
                            .y = -camera_frame.jitter_y_clip * render_height * 0.5f},
-          .motionVectorScale = {.x = 1.f, .y = 1.f},
+          .motionVectorScale = {.x = MotionSign(), .y = MotionSign()},
           .frameTimeDelta = frame_time_ms,
           .reset = g_state.history_reset,
           .cameraNear = camera_frame.near_plane,
@@ -1157,6 +1187,9 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       g_state.history_reset = false;
       g_state.status.fsrfg_prepare_result = g_state.ffx.dispatch(&g_state.ffx_fg_context, &prepare.header);
       g_state.ffx_prepare_list->Close();
+      // The prepare pass reads this frame's depth and motion, written on the D3D11 queue: the presenter queue waits for the
+      // D3D11 signal that follows them (PresentSharedFrame waits on the same value; a satisfied wait is free).
+      g_state.presenter.queue->Wait(g_state.presenter.shared_fence.Get(), g_state.shared.fence_value);
       std::array<ID3D12CommandList*, 1> prepare_lists = {g_state.ffx_prepare_list.Get()};
       g_state.presenter.queue->ExecuteCommandLists(static_cast<UINT>(prepare_lists.size()), prepare_lists.data());
       g_state.ffx_prepare_fence_value += 1u;

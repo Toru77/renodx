@@ -8355,7 +8355,7 @@ static void OnPushDescriptorsCapture(
       && !wantMotionBlurPush
       && shader_injection.cs_contact_enabled < 0.5f
       && !LocalContactComputeRunning()
-      && falcom_framegen::passthrough::g_framegen_mode < 0.5f) {
+      && !falcom_framegen::passthrough::InputsRequested()) {
     return;
   }
   if (capture_timer.armed) {
@@ -17243,6 +17243,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
       reshade::register_event<reshade::addon_event::present>(OnPresent);
       reshade::register_event<reshade::addon_event::reshade_present>(falcom_framegen::passthrough::OnReShadePresent);
+      reshade::register_event<reshade::addon_event::reshade_open_overlay>(falcom_framegen::passthrough::OnReShadeOpenOverlay);
       reshade::register_event<reshade::addon_event::map_buffer_region>(OnKaiHeroMapBuffer);
       reshade::register_event<reshade::addon_event::unmap_buffer_region>(OnKaiHeroUnmapBuffer);
       reshade::register_event<reshade::addon_event::bind_descriptor_tables>(OnBindDescriptorTables);
@@ -17277,6 +17278,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
       reshade::unregister_event<reshade::addon_event::reshade_present>(falcom_framegen::passthrough::OnReShadePresent);
+      reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(falcom_framegen::passthrough::OnReShadeOpenOverlay);
       reshade::unregister_event<reshade::addon_event::map_buffer_region>(OnKaiHeroMapBuffer);
       reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(OnKaiHeroUnmapBuffer);
       reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(OnBindDescriptorTables);
@@ -17358,9 +17360,23 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .section = "Frame Generation",
         .tooltip = "Debug. Frame = the final frame (use this for play). HUD-less = the game's final pass replayed on the scene "
                    "before the UI, also while frame generation runs: the UI and ReShade effects are missing by design, "
-                   "colors and brightness must match Frame. Frames whose final pass could not be replayed show Frame.",
+                   "colors and brightness must match Frame. Frames whose final pass could not be replayed show Frame. It "
+                   "shows only while the ReShade overlay is closed, so opening the overlay always brings back the frame and "
+                   "this menu.",
         .labels = {"Frame", "HUD-less"},
         .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenMotionDirection",
+        .binding = &falcom_framegen::passthrough::g_motion_reversed,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Motion vector direction",
+        .section = "Frame Generation",
+        .tooltip = "Debug. The direction of the game's motion vectors handed to DLSS-G and FSR FG. Pan the camera with frame "
+                   "generation on: the wrong direction smears and ghosts the whole picture, the right one is clean.",
+        .labels = {"Game", "Reversed"},
+        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 1.5f; },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenDebugLog",
@@ -17418,7 +17434,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           ImGui::Text("HUD-less replay: %s%s%s", status.replay_detail.c_str(),
                       (status.last_replay_failure.empty() ? "" : ", last failure: "), status.last_replay_failure.c_str());
           if (falcom_framegen::passthrough::g_presenter_view >= 0.5f) {
-            ImGui::Text("Presenter view: %s", (status.hudless_presented ? "HUD-less" : "Frame (no HUD-less image this frame)"));
+            ImGui::Text("Presenter view: %s", (status.hudless_presented
+                                                   ? "HUD-less"
+                                                   : "Frame (HUD-less shows while this overlay is closed, when replayed)"));
           }
           ImGui::Text("Depth: %ux%u format %u, motion: %ux%u format %u", status.depth_width, status.depth_height,
                       static_cast<uint32_t>(status.depth_format), status.motion_width, status.motion_height,

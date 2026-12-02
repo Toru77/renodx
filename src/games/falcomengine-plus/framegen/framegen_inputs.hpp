@@ -57,6 +57,9 @@ inline void CopyPendingInputs() {
   auto& inputs = state.inputs;
   inputs.copy_pending = false;
   ID3D11DeviceContext4* const context = state.context11.Get();
+  if (state.consumed_fence11->GetCompletedValue() < state.presenter.frame_fence_value) {
+    state.status.presenter_wait_pending += 1u;
+  }
   context->Wait(state.consumed_fence11.Get(), state.presenter.frame_fence_value);
   const auto record_failure = [&state](const char* what, HRESULT hr) {
     state.status.inputs_hr = static_cast<uint32_t>(hr);
@@ -172,7 +175,7 @@ inline void CopyPendingInputs() {
 // Called by the game's tonemap hook (addon.cpp OnBeforeTonemapDraw) before the tonemap draw runs: records its render
 // target (the scene before the UI) and this frame's depth view and motion resource. The copies run once the tonemap drew.
 inline void OnTonemapDraw(reshade::api::command_list* cmd_list, reshade::api::resource_view depth_view, reshade::api::resource motion) {
-  if (passthrough::g_framegen_mode < 0.5f) return;
+  if (!passthrough::InputsRequested()) return;
   reshade::api::device* const device = cmd_list->get_device();
   if (device->get_api() != reshade::api::device_api::d3d11) return;
   // The copies use the immediate context; a tonemap recorded on a deferred context is not handled.
@@ -201,7 +204,7 @@ inline void OnTonemapDraw(reshade::api::command_list* cmd_list, reshade::api::re
 // Every draw after the tonemap: runs the pending copies, and records the final composite draw (it writes the back
 // buffer and reads the tonemap target at t0) so present can replay it. A draw after it cancels the replay.
 inline void RecordDrawAfterTonemap(reshade::api::command_list* cmd_list, const passthrough::DrawArgs& args) {
-  if (passthrough::g_framegen_mode < 0.5f || !passthrough::g_after_tonemap.load(std::memory_order_relaxed)) return;
+  if (!passthrough::InputsRequested() || !passthrough::g_after_tonemap.load(std::memory_order_relaxed)) return;
   reshade::api::device* const device = cmd_list->get_device();
   if (device->get_api() != reshade::api::device_api::d3d11) return;
   auto* const native_context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());  // NOLINT(performance-no-int-to-ptr)
@@ -296,7 +299,7 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
 // recorded at the draw are used. Only RTV0, PS t0 and the viewport are swapped for the replay, then restored to whatever
 // is bound now; the replay writes the HUD-less input.
 inline void OnPresent() {
-  if (passthrough::g_framegen_mode < 0.5f) return;
+  if (!passthrough::InputsRequested()) return;
   const bool after_tonemap = passthrough::g_after_tonemap.exchange(false, std::memory_order_relaxed);
   auto& state = passthrough::g_state;
   const std::unique_lock lock(state.mutex);
