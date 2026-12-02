@@ -36,7 +36,6 @@
 
 #include "../../mods/shader.hpp"
 #include "../../utils/descriptor.hpp"
-#include "../../utils/dlss_hook.hpp"
 #include "../../utils/pipeline_layout.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/shader.hpp"
@@ -56,6 +55,7 @@
 #include "./world/world.hpp"  // Phase 0 world-space research module (DevKit-only)
 #include "./world/pt/pt_forward.hpp"  // A74 forward-env export, glass and character reflection binding
 #include "./framegen/framegen_census.hpp"  // FG M0: frame generation census (diagnostic)
+#include "./framegen/framegen_passthrough.hpp"  // FG M2: pass-through presenter (layout A)
 
 namespace {
 
@@ -7924,6 +7924,7 @@ static void OnInitSwapchain(reshade::api::swapchain* sc, bool resize) {
 }
 
 static void OnDestroySwapchain(reshade::api::swapchain* sc, bool resize) {
+  falcom_framegen::passthrough::OnDestroySwapchain(sc);
   auto* d = sc->get_device()->get_private_data<DeviceData>();
   if (!d) return;
   if (resize) {
@@ -9218,6 +9219,7 @@ static void OnKaiHeroUnmapBuffer(reshade::api::device* device, reshade::api::res
 static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* sc,
                       const reshade::api::rect*, const reshade::api::rect*,
                       uint32_t, const reshade::api::rect*) {
+  falcom_framegen::passthrough::OnPresent(sc);
   auto* dev = queue->get_device();
   auto* cl = queue->get_immediate_command_list();
   auto* d = dev->get_private_data<DeviceData>();
@@ -17204,6 +17206,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
       reshade::register_event<reshade::addon_event::present>(OnPresent);
+      reshade::register_event<reshade::addon_event::reshade_present>(falcom_framegen::passthrough::OnReShadePresent);
       reshade::register_event<reshade::addon_event::map_buffer_region>(OnKaiHeroMapBuffer);
       reshade::register_event<reshade::addon_event::unmap_buffer_region>(OnKaiHeroUnmapBuffer);
       reshade::register_event<reshade::addon_event::bind_descriptor_tables>(OnBindDescriptorTables);
@@ -17225,6 +17228,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
+      reshade::unregister_event<reshade::addon_event::reshade_present>(falcom_framegen::passthrough::OnReShadePresent);
       reshade::unregister_event<reshade::addon_event::map_buffer_region>(OnKaiHeroMapBuffer);
       reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(OnKaiHeroUnmapBuffer);
       reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(OnBindDescriptorTables);
@@ -17254,6 +17258,52 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
          .default_depth_rejection = 0.2f, .default_normal_rejection = 0.f});
     falcom_world::AddSvgfRows(&settings, []() { return VbgiRowVisible(); }, IsAdvancedSettingsMode, {.prefix = "Vbgi", .temporal_section = "GTVBGI Temporal Accumulation", .temporal_enabled_tooltip = "Reprojects the previous frame's GTVBGI with the game motion and blends it in after validation. Runs only with inline dispatch.", .temporal_enabled = &g_vbgi_temporal_enabled, .full_res_denoise = &g_vbgi_full_res_denoise, .temporal_far_only = &g_vbgi_temporal_far_only, .history_weight = &g_vbgi_history_weight, .depth_rejection = &g_vbgi_depth_rejection, .normal_rejection = &g_vbgi_normal_rejection, .spatial_section = "GTVBGI Spatial Filter", .spatial_enabled_tooltip = "Denoises the final GTVBGI output with edge-aware weights (depth plane and normal). Off = no filter.", .spatial_enabled = &g_vbgi_spatial_enabled, .iterations = &g_vbgi_svgf_iterations, .luminance_edge_stop = &g_vbgi_svgf_luminance_edge_stop, .depth_sigma = &g_vbgi_svgf_depth_sigma, .normal_power = &g_vbgi_svgf_normal_power, .history_length = &g_vbgi_svgf_history_length, .radius_scale = &g_vbgi_svgf_radius_scale, .default_temporal_enabled = 1.f, .default_temporal_far_only = 1.f, .default_history_weight = 0.99f, .default_history_length = 128.f, .default_depth_rejection = 0.2f, .default_normal_rejection = 0.f, .default_spatial_enabled = 1.f, .default_iterations = 5.f, .default_luminance_edge_stop = 16.f, .default_depth_sigma = 8.f, .default_normal_power = 128.f, .default_radius_scale = 4.f});
     falcom_world::AddSettings(&settings, IsSora2nd(), IsAdvancedSettingsMode);
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenPresenter",
+        .binding = &falcom_framegen::passthrough::g_presenter_enabled,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "Frame generation presenter",
+        .section = "Frame Generation",
+        .tooltip = "Presents the final frame (after ReShade) through the add-on's own D3D12 swapchain on a child window over "
+                   "the game, the base for frame generation. SDR and HDR10 only; scRGB keeps the game's presentation. "
+                   "Off = the game presents as usual.",
+        .labels = {"Off", "On"},
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenPresenterVsync",
+        .binding = &falcom_framegen::passthrough::g_presenter_vsync,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Presenter VSync",
+        .section = "Frame Generation",
+        .tooltip = "On = the presenter waits for vertical blank (no tearing). Off = it presents immediately with tearing "
+                   "when the display allows it.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return falcom_framegen::passthrough::g_presenter_enabled >= 0.5f; },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenStatus",
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .can_reset = false,
+        .label = "Frame generation status",
+        .section = "Frame Generation",
+        .on_draw = []() {
+          auto& state = falcom_framegen::passthrough::g_state;
+          const falcom_framegen::passthrough::Status status = [&state]() {
+            const std::shared_lock lock(state.mutex);
+            return state.status;
+          }();
+          ImGui::Text("Presenter: %s", falcom_framegen::passthrough::ReasonName(status.reason));
+          ImGui::Text("Swapchain: %ux%u, format %u, color space %u", status.width, status.height,
+                      static_cast<uint32_t>(status.format), static_cast<uint32_t>(status.color_space));
+          ImGui::Text("Frames presented: %llu", static_cast<unsigned long long>(status.presented_frames));
+          if (status.last_hr != 0u) {
+            ImGui::Text("Last failure: 0x%08X %s", status.last_hr, status.failure.c_str());
+          }
+          return false;
+        },
+    });
   }
   falcom_world::Use(fdw_reason, IsSora2nd());
   falcom_ui::Use(fdw_reason, &settings);

@@ -5,6 +5,7 @@
 // RR uses, rr_interop.hpp).
 
 #include <Windows.h>
+#include <d3d11_4.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -143,6 +144,52 @@ inline HRESULT CreatePresenterSwapchain(IDXGIFactory2* factory, HWND hwnd, uint3
     return hr;
   }
   return ApplyPresenterColorSpace(color_space, presenter);
+}
+
+// D3D11 side of the handoff: the texture the final frame is copied into and the fence signalled after the copy, both
+// shared through NT handles that OpenSharedFrame opens on the presenter device.
+struct SharedFrame11 {
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+  Microsoft::WRL::ComPtr<ID3D11Fence> fence;
+  UniqueHandle texture_handle;
+  UniqueHandle fence_handle;
+  uint64_t fence_value = 0u;
+};
+
+inline HRESULT CreateSharedFrame11(ID3D11Device5* device, uint32_t width, uint32_t height, DXGI_FORMAT format,
+                                   SharedFrame11* frame) {
+  const D3D11_TEXTURE2D_DESC texture_desc = {
+      .Width = width,
+      .Height = height,
+      .MipLevels = 1u,
+      .ArraySize = 1u,
+      .Format = format,
+      .SampleDesc = {.Count = 1u, .Quality = 0u},
+      .Usage = D3D11_USAGE_DEFAULT,
+      .BindFlags = static_cast<UINT>(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE),
+      .CPUAccessFlags = 0u,
+      .MiscFlags = static_cast<UINT>(D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE),
+  };
+  HRESULT hr = device->CreateTexture2D(&texture_desc, nullptr, frame->texture.ReleaseAndGetAddressOf());
+  Microsoft::WRL::ComPtr<IDXGIResource1> shared_resource;
+  if (SUCCEEDED(hr)) {
+    hr = frame->texture.As(&shared_resource);
+  }
+  HANDLE texture_handle = nullptr;
+  if (SUCCEEDED(hr)) {
+    hr = shared_resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &texture_handle);
+  }
+  frame->texture_handle.reset(texture_handle);
+  if (SUCCEEDED(hr)) {
+    hr = device->CreateFence(0u, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(frame->fence.ReleaseAndGetAddressOf()));
+  }
+  HANDLE fence_handle = nullptr;
+  if (SUCCEEDED(hr)) {
+    hr = frame->fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &fence_handle);
+  }
+  frame->fence_handle.reset(fence_handle);
+  frame->fence_value = 0u;
+  return hr;
 }
 
 inline HRESULT OpenSharedFrame(HANDLE texture_handle, HANDLE fence_handle, Presenter* presenter) {

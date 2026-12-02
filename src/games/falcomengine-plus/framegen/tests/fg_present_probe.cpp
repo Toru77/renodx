@@ -150,12 +150,8 @@ struct GameFrame {
   Microsoft::WRL::ComPtr<ID3D11Device5> device;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context;
   Microsoft::WRL::ComPtr<IDXGISwapChain1> swapchain;
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> shared_texture;
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> shared_render_target;
-  Microsoft::WRL::ComPtr<ID3D11Fence> shared_fence;
-  falcom_framegen::UniqueHandle shared_texture_handle;
-  falcom_framegen::UniqueHandle shared_fence_handle;
-  uint64_t fence_value = 0u;
+  falcom_framegen::SharedFrame11 shared;
 };
 
 LRESULT CALLBACK ProbeWindowProc(HWND hwnd, UINT message, WPARAM w_param, LPARAM l_param) {
@@ -481,42 +477,12 @@ int wmain(int argc, wchar_t* argv[]) {
     if (SUCCEEDED(game_hr)) {
       game_hr = swapchain3->SetColorSpace1(color_space);
     }
-    const D3D11_TEXTURE2D_DESC texture_desc = {
-        .Width = width,
-        .Height = height,
-        .MipLevels = 1u,
-        .ArraySize = 1u,
-        .Format = format,
-        .SampleDesc = {.Count = 1u, .Quality = 0u},
-        .Usage = D3D11_USAGE_DEFAULT,
-        .BindFlags = static_cast<UINT>(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE),
-        .CPUAccessFlags = 0u,
-        .MiscFlags = static_cast<UINT>(D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE),
-    };
     if (SUCCEEDED(game_hr)) {
-      game_hr = game->device->CreateTexture2D(&texture_desc, nullptr, game->shared_texture.GetAddressOf());
+      game_hr = falcom_framegen::CreateSharedFrame11(game->device.Get(), width, height, format, &game->shared);
     }
     if (SUCCEEDED(game_hr)) {
-      game_hr = game->device->CreateRenderTargetView(game->shared_texture.Get(), nullptr, game->shared_render_target.GetAddressOf());
+      game_hr = game->device->CreateRenderTargetView(game->shared.texture.Get(), nullptr, game->shared_render_target.GetAddressOf());
     }
-    Microsoft::WRL::ComPtr<IDXGIResource1> shared_resource;
-    if (SUCCEEDED(game_hr)) {
-      game_hr = game->shared_texture.As(&shared_resource);
-    }
-    HANDLE texture_handle = nullptr;
-    if (SUCCEEDED(game_hr)) {
-      game_hr = shared_resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr,
-                                                    &texture_handle);
-    }
-    game->shared_texture_handle.reset(texture_handle);
-    if (SUCCEEDED(game_hr)) {
-      game_hr = game->device->CreateFence(0u, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(game->shared_fence.GetAddressOf()));
-    }
-    HANDLE fence_handle = nullptr;
-    if (SUCCEEDED(game_hr)) {
-      game_hr = game->shared_fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &fence_handle);
-    }
-    game->shared_fence_handle.reset(fence_handle);
     return game_hr;
   };
 
@@ -530,7 +496,7 @@ int wmain(int argc, wchar_t* argv[]) {
     GameFrame game;
     HRESULT layout_hr = create_game_frame(windows.game_hwnd, &game);
     if (SUCCEEDED(layout_hr)) {
-      layout_hr = falcom_framegen::OpenSharedFrame(game.shared_texture_handle.get(), game.shared_fence_handle.get(), presenter);
+      layout_hr = falcom_framegen::OpenSharedFrame(game.shared.texture_handle.get(), game.shared.fence_handle.get(), presenter);
     }
     if (FAILED(layout_hr)) {
       std::printf("[%s] FAIL setup hr=0x%08lx failure=%s\n", case_name, static_cast<unsigned long>(layout_hr), presenter->failure.c_str());
@@ -558,15 +524,15 @@ int wmain(int argc, wchar_t* argv[]) {
       const float level = static_cast<float>(frames % 120u) / 119.f;
       const std::array<float, 4> clear_color = {level, 0.25f, 1.f - level, 1.f};
       game.context->ClearRenderTargetView(game.shared_render_target.Get(), clear_color.data());
-      game.fence_value += 1u;
-      game.context->Signal(game.shared_fence.Get(), game.fence_value);
+      game.shared.fence_value += 1u;
+      game.context->Signal(game.shared.fence.Get(), game.shared.fence_value);
       game.context->Flush();
       const HRESULT game_present_hr = game.swapchain->Present(0u, 0u);
       if (FAILED(game_present_hr) && SUCCEEDED(first_game_present_hr)) {
         first_game_present_hr = game_present_hr;
       }
       on_frame(frames, FrameStage::BEFORE_PRESENT);
-      presenter_hr = falcom_framegen::PresentSharedFrame(game.fence_value, 0u, presenter);
+      presenter_hr = falcom_framegen::PresentSharedFrame(game.shared.fence_value, 0u, presenter);
       if (FAILED(presenter_hr)) break;
       on_frame(frames, FrameStage::AFTER_PRESENT);
       frames += 1u;
