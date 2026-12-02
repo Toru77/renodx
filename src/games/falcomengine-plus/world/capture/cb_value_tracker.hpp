@@ -25,6 +25,7 @@
 
 #include "../bvh/perf_gate.hpp"
 #include "../rtxdi/rtxdi_input_validation.hpp"
+#include "../rtxdi/rtxdi_state.hpp"
 #include "../world_state.hpp"
 
 namespace falcom_world {
@@ -167,7 +168,7 @@ inline void OnMapBufferRegionCbTracker(
     void** data) {
   const bvh::PoolCpuTimer cb_timer{&bvh::g_perf_gate.block_us[bvh::kPerfBlockCbHooks]};
 #if defined(FALCOM_NRD_ENABLED)
-  if (access != reshade::api::map_access::read_only && data != nullptr && *data != nullptr) {
+  if (rtxdi::SceneRequested() && access != reshade::api::map_access::read_only && data != nullptr && *data != nullptr) {
     rtxdi::BeginSceneCpuMap(reinterpret_cast<uintptr_t>(device), resource.handle, offset, size, *data);
   }
 #endif
@@ -193,7 +194,9 @@ inline void OnMapBufferRegionCbTracker(
 inline void OnUnmapBufferRegionCbTracker(reshade::api::device* device, reshade::api::resource resource) {
   const bvh::PoolCpuTimer cb_timer{&bvh::g_perf_gate.block_us[bvh::kPerfBlockCbHooks]};
 #if defined(FALCOM_NRD_ENABLED)
-  rtxdi::FinishSceneCpuMap(reinterpret_cast<uintptr_t>(device), resource.handle, g_state.frame.load(std::memory_order_relaxed));
+  if (rtxdi::SceneRequested()) {
+    rtxdi::FinishSceneCpuMap(reinterpret_cast<uintptr_t>(device), resource.handle, g_state.frame.load(std::memory_order_relaxed));
+  }
 #endif
   (void)device;
   auto& tracker = CbTracker();
@@ -247,16 +250,18 @@ inline bool OnUpdateBufferRegionCbTracker(
     uint64_t offset,
     uint64_t size) {
 #if defined(FALCOM_NRD_ENABLED)
-  uint64_t write_size = size;
-  if (size == UINT64_MAX && device != nullptr) {
-    const auto desc = device->get_resource_desc(resource);
-    if (desc.type == reshade::api::resource_type::buffer && offset <= desc.buffer.size) {
-      write_size = desc.buffer.size - offset;
+  if (rtxdi::SceneRequested()) {
+    uint64_t write_size = size;
+    if (size == UINT64_MAX && device != nullptr) {
+      const auto desc = device->get_resource_desc(resource);
+      if (desc.type == reshade::api::resource_type::buffer && offset <= desc.buffer.size) {
+        write_size = desc.buffer.size - offset;
+      }
     }
-  }
-  if (write_size != UINT64_MAX) {
-    rtxdi::MirrorSceneCpuWrite(reinterpret_cast<uintptr_t>(device), resource.handle, data, offset,
-                               write_size, g_state.frame.load(std::memory_order_relaxed));
+    if (write_size != UINT64_MAX) {
+      rtxdi::MirrorSceneCpuWrite(reinterpret_cast<uintptr_t>(device), resource.handle, data, offset,
+                                 write_size, g_state.frame.load(std::memory_order_relaxed));
+    }
   }
 #else
   (void)device;

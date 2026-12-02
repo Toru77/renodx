@@ -354,6 +354,12 @@ inline void OnWorldPresentBvh(
   }
   g_bvh_debug.device.store(device, std::memory_order_relaxed);
   ApplyBvhInputs();
+#if defined(FALCOM_NRD_ENABLED)
+  // PT Off: the CB hooks no longer feed the scene CPU mirror, so drop it; the first PT On lighting draw registers and seeds it again.
+  if (!rtxdi::SceneRequested()) {
+    rtxdi::ResetSceneCpuMirrorsForDevice(reinterpret_cast<uintptr_t>(device));
+  }
+#endif
 
   PerfExtraGpu extra;
   if (g_perf_gate.gather.load(std::memory_order_relaxed)) {

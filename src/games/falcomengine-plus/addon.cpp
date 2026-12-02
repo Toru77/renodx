@@ -8323,7 +8323,9 @@ static void OnPushDescriptorsCapture(
   // Whole-hook timer, started before the gate so the calls the gate rejects are timed too.
   const falcom_world::bvh::PoolCpuTimer capture_timer{&falcom_world::bvh::g_perf_gate.block_us[falcom_world::bvh::kPerfBlockCaptureHook]};
   if (!cmd_list) return;
-  TrackRtxdiPush(cmd_list, stages, layout, param_index, update);
+  if (falcom_world::rtxdi::SceneRequested()) {
+    TrackRtxdiPush(cmd_list, stages, layout, param_index, update);
+  }
   // Fast path: no feature consumes the captured snapshots -> skip ALL capture work.
   // (Fired on every push_descriptors in the frame; without this gate the body below
   //  runs thousands of times per frame even when every addon feature is disabled.)
@@ -8769,7 +8771,9 @@ static void OnBindDescriptorTables(
     reshade::api::pipeline_layout layout,
     uint32_t first, uint32_t count,
     const reshade::api::descriptor_table* tables) {
-  TrackRtxdiTables(cmd_list, stages, layout, first, count, tables);
+  if (falcom_world::rtxdi::SceneRequested()) {
+    TrackRtxdiTables(cmd_list, stages, layout, first, count, tables);
+  }
   // Fast path: GTVBAO and the DXR scene consumers use these captures (depth, scene CBV).
   if (shader_injection.gtvbao_mode < 0.5f && !falcom_world::rtxdi::SceneRequested() && !VbgiRunning()) return;
   if (!cmd_list || !tables || count == 0u) return;
