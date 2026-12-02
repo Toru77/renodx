@@ -73,7 +73,7 @@ The RR integration observes the game's D3D11 NGX session and initializes a separ
 
 #### Frame generation
 
-The final frame, after ReShade's effects and overlay, can be presented through the add-on's own D3D12 flip swapchain on a child window over the game, fed by a shared texture and fence; this pass-through presenter is the base for DLSS Frame Generation and FSR Frame Generation, which are not implemented yet. It is off by default and runs for SDR and HDR10 swapchains only. NVIDIA Streamline, once used, runs NVIDIA's read-only NGX update check (`nvngx_update.exe -bootstrap`) when it loads; no plugins are downloaded.
+The final frame, after ReShade's effects and overlay, can be presented through the add-on's own D3D12 flip swapchain on a child window over the game, fed by shared textures and fences; frame generation inputs are prepared alongside it: a HUD-less image made by replaying the game's final pass on the scene before the UI (so it is encoded exactly like the frame), and the internal-resolution depth and motion vectors. DLSS Frame Generation and FSR Frame Generation are not implemented yet, the presenter is off by default, and it runs for SDR and HDR10 swapchains only. NVIDIA Streamline, once used, runs NVIDIA's read-only NGX update check (`nvngx_update.exe -bootstrap`) when it loads; no plugins are downloaded.
 
 **Code:** [`framegen`](framegen/), probe [`framegen/tests/fg_present_probe.cpp`](framegen/tests/fg_present_probe.cpp). **Licenses:** [`Streamline-LICENSE.txt`](licenses/Streamline-LICENSE.txt), [`FidelityFX-SDK-LICENSE.md`](licenses/FidelityFX-SDK-LICENSE.md) (vendored headers, see [`licenses/NOTICE.md`](licenses/NOTICE.md)).
 

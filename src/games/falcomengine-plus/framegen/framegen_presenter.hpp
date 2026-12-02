@@ -81,7 +81,8 @@ inline HRESULT CreatePresenterDevice(IDXGIAdapter* adapter, Presenter* presenter
   if (FAILED(hr)) return fail("CreateCommandList", hr);
   hr = presenter->command_list->Close();
   if (FAILED(hr)) return fail("CommandList::Close", hr);
-  hr = presenter->device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(presenter->frame_fence.GetAddressOf()));
+  // Shared: the D3D11 side waits on it before overwriting a shared texture the presenter may still be reading.
+  hr = presenter->device->CreateFence(0u, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(presenter->frame_fence.GetAddressOf()));
   if (FAILED(hr)) return fail("CreateFence", hr);
   presenter->frame_event.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
   if (!presenter->frame_event) return fail("CreateEventW", HRESULT_FROM_WIN32(GetLastError()));
@@ -148,6 +149,34 @@ inline HRESULT CreatePresenterSwapchain(IDXGIFactory2* factory, HWND hwnd, uint3
 
 // D3D11 side of the handoff: the texture the final frame is copied into and the fence signalled after the copy, both
 // shared through NT handles that OpenSharedFrame opens on the presenter device.
+// A D3D11 texture shared through an NT handle, for the presenter device to open.
+inline HRESULT CreateSharedTexture11(ID3D11Device5* device, uint32_t width, uint32_t height, DXGI_FORMAT format, UINT bind_flags,
+                                     Microsoft::WRL::ComPtr<ID3D11Texture2D>* texture, UniqueHandle* handle) {
+  const D3D11_TEXTURE2D_DESC texture_desc = {
+      .Width = width,
+      .Height = height,
+      .MipLevels = 1u,
+      .ArraySize = 1u,
+      .Format = format,
+      .SampleDesc = {.Count = 1u, .Quality = 0u},
+      .Usage = D3D11_USAGE_DEFAULT,
+      .BindFlags = bind_flags,
+      .CPUAccessFlags = 0u,
+      .MiscFlags = static_cast<UINT>(D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE),
+  };
+  HRESULT hr = device->CreateTexture2D(&texture_desc, nullptr, texture->ReleaseAndGetAddressOf());
+  Microsoft::WRL::ComPtr<IDXGIResource1> shared_resource;
+  if (SUCCEEDED(hr)) {
+    hr = texture->As(&shared_resource);
+  }
+  HANDLE shared_handle = nullptr;
+  if (SUCCEEDED(hr)) {
+    hr = shared_resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &shared_handle);
+  }
+  handle->reset(shared_handle);
+  return hr;
+}
+
 struct SharedFrame11 {
   Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
   Microsoft::WRL::ComPtr<ID3D11Fence> fence;
@@ -158,28 +187,9 @@ struct SharedFrame11 {
 
 inline HRESULT CreateSharedFrame11(ID3D11Device5* device, uint32_t width, uint32_t height, DXGI_FORMAT format,
                                    SharedFrame11* frame) {
-  const D3D11_TEXTURE2D_DESC texture_desc = {
-      .Width = width,
-      .Height = height,
-      .MipLevels = 1u,
-      .ArraySize = 1u,
-      .Format = format,
-      .SampleDesc = {.Count = 1u, .Quality = 0u},
-      .Usage = D3D11_USAGE_DEFAULT,
-      .BindFlags = static_cast<UINT>(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE),
-      .CPUAccessFlags = 0u,
-      .MiscFlags = static_cast<UINT>(D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE),
-  };
-  HRESULT hr = device->CreateTexture2D(&texture_desc, nullptr, frame->texture.ReleaseAndGetAddressOf());
-  Microsoft::WRL::ComPtr<IDXGIResource1> shared_resource;
-  if (SUCCEEDED(hr)) {
-    hr = frame->texture.As(&shared_resource);
-  }
-  HANDLE texture_handle = nullptr;
-  if (SUCCEEDED(hr)) {
-    hr = shared_resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &texture_handle);
-  }
-  frame->texture_handle.reset(texture_handle);
+  HRESULT hr = CreateSharedTexture11(device, width, height, format,
+                                     static_cast<UINT>(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE),
+                                     &frame->texture, &frame->texture_handle);
   if (SUCCEEDED(hr)) {
     hr = device->CreateFence(0u, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(frame->fence.ReleaseAndGetAddressOf()));
   }
@@ -205,9 +215,10 @@ inline HRESULT OpenSharedFrame(HANDLE texture_handle, HANDLE fence_handle, Prese
   return hr;
 }
 
-// Copies the shared D3D11 frame into the current back buffer and presents it. The GPU waits for the D3D11 side's signal
-// of shared_fence_value. The shared texture stays in COMMON and is promoted to COPY_SOURCE implicitly.
-inline HRESULT PresentSharedFrame(uint64_t shared_fence_value, UINT sync_interval, Presenter* presenter) {
+// Copies source (a texture shared from D3D11, normally the frame) into the current back buffer and presents it. The GPU
+// waits for the D3D11 side's signal of shared_fence_value. The shared texture stays in COMMON and is promoted to
+// COPY_SOURCE implicitly.
+inline HRESULT PresentSharedFrame(ID3D12Resource* source, uint64_t shared_fence_value, UINT sync_interval, Presenter* presenter) {
   const UINT back_buffer_index = presenter->swapchain->GetCurrentBackBufferIndex();
   // The allocator of this back buffer may still be in use by a frame the GPU has not finished.
   if (presenter->frame_fence->GetCompletedValue() < presenter->allocator_fence_values[back_buffer_index]) {
@@ -232,7 +243,7 @@ inline HRESULT PresentSharedFrame(uint64_t shared_fence_value, UINT sync_interva
   barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
   barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
   presenter->command_list->ResourceBarrier(1u, &barrier);
-  presenter->command_list->CopyResource(back_buffer.Get(), presenter->shared_texture.Get());
+  presenter->command_list->CopyResource(back_buffer.Get(), source);
   std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
   presenter->command_list->ResourceBarrier(1u, &barrier);
   hr = presenter->command_list->Close();

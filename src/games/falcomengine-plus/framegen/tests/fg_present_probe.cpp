@@ -41,12 +41,12 @@ constexpr uint32_t PROBE_HEIGHT = 720u;
 constexpr wchar_t WINDOW_CLASS_NAME[] = L"FalcomFgPresentProbe";
 constexpr const char* USAGE =
     "usage: falcom-fg-present-probe "
-    "[--case all|isolation|second-swapchain|layout-a|layout-b|streamline|ffx|dlssg|ngx-coexist|ngx-two-devices|ngx-shutdown] "
-    "[--layout a|b] [--hdr10] [--borderless] [--extent-cycle] [--dll-dir <path>] [--ffx-preload] [--seconds <n>] "
+    "[--case all|isolation|second-swapchain|layout-a|layout-b|streamline|ffx|dlssg|ngx-coexist|ngx-two-devices|ngx-shutdown|share-formats] "
+    "[--layout a|b] [--hdr10] [--borderless] [--monitor <n>] [--extent-cycle] [--dll-dir <path>] [--ffx-preload] [--seconds <n>] "
     "[--ngx-order sl-first|rr-first] [--rr-device shared|presenter] [--ngx-identity same|different]"
     " [--rr-shutdown1 never|phase] [--rr-final-shutdown1] [--rr-evaluate]"
     " [--ngx-shutdown-variant solo|solo-keep-capability|other-context|d3d11-alive] [--base-fps <n>]\n"
-    "  dlssg, ngx-coexist, ngx-two-devices and ngx-shutdown run only when named; they are not part of all. "
+    "  dlssg, ngx-coexist, ngx-two-devices, ngx-shutdown and share-formats run only when named; they are not part of all. "
     "--base-fps caps its real frames (default 60, 0 = uncapped).\n";
 constexpr std::array<std::pair<const char*, wchar_t>, 2> LAYOUT_CASES = {{{"layout-a", L'a'}, {"layout-b", L'b'}}};
 
@@ -249,6 +249,7 @@ int wmain(int argc, wchar_t* argv[]) {
   bool hdr10 = false;
   bool ffx_preload = false;
   bool borderless = false;
+  uint32_t monitor_number = 0u;
   bool rr_first = false;
   bool rr_on_presenter = false;
   bool ngx_same_identity = false;
@@ -325,6 +326,9 @@ int wmain(int argc, wchar_t* argv[]) {
         std::printf("%s", USAGE);
         return 2;
       }
+    } else if (argument == L"--monitor" && has_value) {
+      index += 1;
+      monitor_number = static_cast<uint32_t>(std::wcstoul(argv[index], nullptr, 10));
     } else if (argument == L"--borderless") {
       borderless = true;
     } else if (argument == L"--ffx-preload") {
@@ -343,8 +347,24 @@ int wmain(int argc, wchar_t* argv[]) {
   RECT monitor_rect = {};
   if (borderless) {
     MONITORINFO monitor_info = {.cbSize = sizeof(MONITORINFO)};
-    const HMONITOR primary_monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    if (GetMonitorInfoW(primary_monitor, &monitor_info) == FALSE) {
+    // --monitor n picks the n-th monitor in EnumDisplayMonitors order; without it, the primary monitor.
+    HMONITOR target_monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (monitor_number != 0u) {
+      std::vector<HMONITOR> monitors;
+      EnumDisplayMonitors(
+          nullptr, nullptr,
+          [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
+            reinterpret_cast<std::vector<HMONITOR>*>(data)->push_back(monitor);
+            return TRUE;
+          },
+          reinterpret_cast<LPARAM>(&monitors));
+      if (monitor_number > monitors.size()) {
+        std::printf("[probe] FAIL --monitor %u: %zu monitors\n", monitor_number, monitors.size());
+        return 1;
+      }
+      target_monitor = monitors[monitor_number - 1u];
+    }
+    if (GetMonitorInfoW(target_monitor, &monitor_info) == FALSE) {
       std::printf("[probe] FAIL GetMonitorInfoW error=%lu\n", GetLastError());
       return 1;
     }
@@ -532,7 +552,7 @@ int wmain(int argc, wchar_t* argv[]) {
         first_game_present_hr = game_present_hr;
       }
       on_frame(frames, FrameStage::BEFORE_PRESENT);
-      presenter_hr = falcom_framegen::PresentSharedFrame(game.shared.fence_value, 0u, presenter);
+      presenter_hr = falcom_framegen::PresentSharedFrame(presenter->shared_texture.Get(), game.shared.fence_value, 0u, presenter);
       if (FAILED(presenter_hr)) break;
       on_frame(frames, FrameStage::AFTER_PRESENT);
       frames += 1u;
@@ -1622,6 +1642,55 @@ int wmain(int argc, wchar_t* argv[]) {
     std::printf("[ngx-shutdown] %s variant=%s other=0x%08x shutdown1=0x%08x final_shutdown1=0x%08x\n", (pass ? "PASS" : "FAIL"),
                 ngx_shutdown_variant.c_str(), static_cast<uint32_t>(other_result), static_cast<uint32_t>(shutdown_result),
                 static_cast<uint32_t>(final_result));
+  }
+
+  if (case_filter == "share-formats") {
+    // M3: which formats the frame-generation inputs can share from D3D11 to the presenter device. Depth is copied in its
+    // typeless source format, motion in R16G16_FLOAT, the HUD-less image in the typeless back-buffer format.
+    constexpr std::array<std::pair<DXGI_FORMAT, UINT>, 9> SHARE_FORMATS = {{
+        {DXGI_FORMAT_R24G8_TYPELESS, D3D11_BIND_SHADER_RESOURCE},
+        {DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_SHADER_RESOURCE},
+        {DXGI_FORMAT_R32G8X24_TYPELESS, D3D11_BIND_SHADER_RESOURCE},
+        {DXGI_FORMAT_R16_TYPELESS, D3D11_BIND_SHADER_RESOURCE},
+        {DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE},
+        {DXGI_FORMAT_R10G10B10A2_TYPELESS, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE},
+        {DXGI_FORMAT_R16G16B16A16_TYPELESS, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE},
+        {DXGI_FORMAT_B8G8R8A8_TYPELESS, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE},
+        {DXGI_FORMAT_R8G8B8A8_TYPELESS, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE},
+    }};
+    const D3D_FEATURE_LEVEL feature_level = D3D_FEATURE_LEVEL_11_1;
+    Microsoft::WRL::ComPtr<ID3D11Device> device11;
+    HRESULT share_hr = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0u, &feature_level, 1u, D3D11_SDK_VERSION,
+                                         device11.GetAddressOf(), nullptr, nullptr);
+    Microsoft::WRL::ComPtr<ID3D11Device5> device11_5;
+    if (SUCCEEDED(share_hr)) {
+      share_hr = device11.As(&device11_5);
+    }
+    falcom_framegen::Presenter presenter;
+    if (SUCCEEDED(share_hr)) {
+      share_hr = falcom_framegen::CreatePresenterDevice(adapter.Get(), &presenter);
+    }
+    if (FAILED(share_hr)) {
+      std::printf("[share-formats] FAIL setup hr=0x%08lx %s\n", static_cast<unsigned long>(share_hr), presenter.failure.c_str());
+    } else {
+      bool all_shared = true;
+      for (const auto& [share_format, bind_flags] : SHARE_FORMATS) {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        falcom_framegen::UniqueHandle handle;
+        const HRESULT create_hr = falcom_framegen::CreateSharedTexture11(device11_5.Get(), 1280u, 720u, share_format, bind_flags,
+                                                                         &texture, &handle);
+        HRESULT open_hr = create_hr;
+        Microsoft::WRL::ComPtr<ID3D12Resource> texture12;
+        if (SUCCEEDED(create_hr)) {
+          open_hr = presenter.device->OpenSharedHandle(handle.get(), IID_PPV_ARGS(texture12.GetAddressOf()));
+        }
+        all_shared = all_shared && SUCCEEDED(open_hr);
+        std::printf("[share-formats] INFO format=%u bind=0x%x create_hr=0x%08lx open_hr=0x%08lx\n",
+                    static_cast<uint32_t>(share_format), bind_flags, static_cast<unsigned long>(create_hr),
+                    static_cast<unsigned long>(open_hr));
+      }
+      std::printf("[share-formats] %s\n", (all_shared ? "PASS" : "FAIL"));
+    }
   }
   return 0;
 }

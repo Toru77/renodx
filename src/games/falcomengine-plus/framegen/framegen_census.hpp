@@ -36,6 +36,8 @@ namespace falcom_framegen::census {
 inline constexpr uint64_t SNAPSHOT_PRESENT = 300u;
 // Draws kept from the end of the recorded frame: the final composite and the UI draws before it.
 inline constexpr size_t LAST_DRAW_COUNT = 16u;
+// Draws kept after the tonemap (everything between it and present): tells scene effects from UI for the HUD-less image.
+inline constexpr size_t AFTER_TONEMAP_DRAW_LIMIT = 128u;
 // Modules whose load paths decide the frame generation layout: ReShade as dxgi.dll or d3d11.dll, NGX and the frame
 // generation runtimes. Every *.addon64 module (the HDR companion and other add-ons) is listed as well.
 inline constexpr std::array<std::wstring_view, 10> MODULE_NAMES = {
@@ -50,6 +52,7 @@ struct DrawRecord {
   uint32_t render_target_format = 0u;
   uint32_t render_target_width = 0u;
   uint32_t render_target_height = 0u;
+  uint64_t pixel_srv0 = 0u;
 };
 
 struct FrameRecords {
@@ -58,6 +61,7 @@ struct FrameRecords {
   DrawRecord tonemap_draw = {};
   std::array<DrawRecord, LAST_DRAW_COUNT> last_draws = {};
   size_t last_draw_next = 0u;
+  std::vector<DrawRecord> after_tonemap;
 };
 
 struct State {
@@ -106,6 +110,11 @@ inline void RecordDraw(reshade::api::command_list* cmd_list, uint32_t vertex_or_
     record.render_target_width = render_target_desc.texture.width;
     record.render_target_height = render_target_desc.texture.height;
   }
+  const reshade::api::resource_view pixel_srv0 = renodx::utils::state::GetBoundResourceView(
+      cmd_list, reshade::api::shader_stage::pixel, reshade::api::descriptor_type::shader_resource_view, 0u, 0u, &state_cache);
+  if (pixel_srv0.handle != 0u) {
+    record.pixel_srv0 = cmd_list->get_device()->get_resource_from_view(pixel_srv0).handle;
+  }
   std::unique_lock lock(g_census.mutex);
   record.draw_ordinal = g_census.frame.draw_count;
   if (tonemap) {
@@ -116,6 +125,9 @@ inline void RecordDraw(reshade::api::command_list* cmd_list, uint32_t vertex_or_
   g_census.frame.draw_count += 1u;
   g_census.frame.last_draws[g_census.frame.last_draw_next] = record;
   g_census.frame.last_draw_next = (g_census.frame.last_draw_next + 1u) % LAST_DRAW_COUNT;
+  if (g_census.frame.tonemap_seen && g_census.frame.after_tonemap.size() < AFTER_TONEMAP_DRAW_LIMIT) {
+    g_census.frame.after_tonemap.push_back(record);
+  }
 }
 
 inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t vertex_count, uint32_t, uint32_t, uint32_t) {
@@ -171,9 +183,9 @@ inline void OnPresent(reshade::api::swapchain* swapchain, const PresentInputs& i
     const bool is_back_buffer = std::ranges::find(back_buffers, draw.render_target) != back_buffers.end();
     return std::format(
         "{{\"ordinal\": {}, \"pixel_shader_hash\": \"0x{:08x}\", \"count\": {}, \"render_target\": \"0x{:x}\", "
-        "\"render_target_is_back_buffer\": {}, \"format\": {}, \"width\": {}, \"height\": {}}}",
+        "\"render_target_is_back_buffer\": {}, \"format\": {}, \"width\": {}, \"height\": {}, \"pixel_srv0\": \"0x{:x}\"}}",
         draw.draw_ordinal, draw.pixel_shader_hash, draw.vertex_or_index_count, draw.render_target, is_back_buffer,
-        draw.render_target_format, draw.render_target_width, draw.render_target_height);
+        draw.render_target_format, draw.render_target_width, draw.render_target_height, draw.pixel_srv0);
   };
 
   const reshade::api::resource_desc back_buffer_desc = device->get_resource_desc(swapchain->get_current_back_buffer());
@@ -248,9 +260,16 @@ inline void OnPresent(reshade::api::swapchain* swapchain, const PresentInputs& i
     last_draws_json += draw_json(draw);
   }
   const std::string tonemap_json = (frame.tonemap_seen ? draw_json(frame.tonemap_draw) : std::string("null"));
+  std::string after_tonemap_json;
+  for (const DrawRecord& draw : frame.after_tonemap) {
+    if (!after_tonemap_json.empty()) {
+      after_tonemap_json += ", ";
+    }
+    after_tonemap_json += draw_json(draw);
+  }
 
   std::string text = "{\n";
-  text += std::format("  \"schema\": 1,\n  \"game\": \"{}\",\n  \"frame_index\": {},\n", inputs.game, inputs.frame_index);
+  text += std::format("  \"schema\": 2,\n  \"game\": \"{}\",\n  \"frame_index\": {},\n", inputs.game, inputs.frame_index);
   text += std::format(
       "  \"swapchain\": {{\"reshade_back_buffer\": {{\"format\": {}, \"width\": {}, \"height\": {}}}, \"back_buffer_count\": {}, "
       "\"color_space\": \"{}\", \"color_space_value\": {},\n",
@@ -271,8 +290,8 @@ inline void OnPresent(reshade::api::swapchain* swapchain, const PresentInputs& i
                       inputs.working_width, inputs.working_height, inputs.depth_dims, motion_json);
   text += std::format("  \"rr\": {{\"requested\": {}, \"running\": {}, \"reason\": \"{}\"}},\n",
                       inputs.rr_requested, inputs.rr_running, inputs.rr_reason);
-  text += std::format("  \"frame\": {{\"draw_count\": {}, \"tonemap\": {}, \"last_draws\": [{}]}},\n",
-                      frame.draw_count, tonemap_json, last_draws_json);
+  text += std::format("  \"frame\": {{\"draw_count\": {}, \"tonemap\": {}, \"last_draws\": [{}], \"after_tonemap\": [{}]}},\n",
+                      frame.draw_count, tonemap_json, last_draws_json, after_tonemap_json);
   text += std::format("  \"modules\": [{}]\n}}\n", modules_json);
 
   const std::filesystem::path output_directory = renodx::utils::path::GetOutputPath() / "falcomengine-plus" / "framegen";

@@ -13,9 +13,11 @@
 #include <wrl/client.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <format>
+#include <initializer_list>
 #include <shared_mutex>
 #include <string>
 
@@ -28,6 +30,9 @@ inline constexpr wchar_t CHILD_WINDOW_CLASS[] = L"FalcomFramegenPresenter";
 
 inline float g_presenter_enabled = 0.f;
 inline float g_presenter_vsync = 1.f;
+inline float g_presenter_view = 0.f;
+// Set by the tonemap hook, cleared at present: draws before the tonemap skip all frame-generation work.
+inline std::atomic<bool> g_after_tonemap{false};
 
 enum class Reason : uint8_t {
   OFF,
@@ -76,6 +81,59 @@ struct Status {
   uint32_t last_hr = 0u;
   uint64_t presented_frames = 0u;
   std::string failure;
+  uint64_t hudless_replays = 0u;
+  uint64_t frames_without_tonemap = 0u;
+  uint64_t frames_without_final_draw = 0u;
+  uint32_t depth_width = 0u;
+  uint32_t depth_height = 0u;
+  DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
+  uint32_t motion_width = 0u;
+  uint32_t motion_height = 0u;
+  DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
+  uint32_t inputs_hr = 0u;
+  std::string inputs_failure;
+};
+
+// A frame-generation input: a D3D11 texture shared through an NT handle and its counterpart on the presenter device.
+struct SharedInput {
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+  UniqueHandle handle;
+  Microsoft::WRL::ComPtr<ID3D12Resource> texture12;
+  HRESULT create_hr = S_OK;
+  bool open_failed = false;
+  uint32_t width = 0u;
+  uint32_t height = 0u;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+};
+
+struct DrawArgs {
+  bool indexed = false;
+  uint32_t count = 0u;
+  uint32_t instance_count = 0u;
+  uint32_t first = 0u;
+  int32_t vertex_offset = 0;
+  uint32_t first_instance = 0u;
+};
+
+// M3 inputs (framegen_inputs.hpp). Members under "per frame" are reset at every present.
+struct FrameInputs {
+  SharedInput hudless;  // final draw replayed on the pre-UI scene; back-buffer size, typeless back-buffer format
+  SharedInput depth;    // internal-resolution depth, source size and format
+  SharedInput motion;   // internal-resolution motion vectors (GBuffer RTV4/RTV3), source size and format
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> scene_copy;  // tonemap output before the UI: the replay's t0
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> scene_copy_srv;
+  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> hudless_rtv;
+  uint64_t replayed_frame = UINT64_MAX;
+  bool last_replayed = false;
+  // Per frame.
+  Microsoft::WRL::ComPtr<ID3D11Resource> tonemap_target;
+  Microsoft::WRL::ComPtr<ID3D11Resource> pending_depth;
+  Microsoft::WRL::ComPtr<ID3D11Resource> pending_motion;
+  uint32_t tonemap_hash = 0u;
+  bool copy_pending = false;
+  bool final_seen = false;
+  DrawArgs final_args;
+  uint32_t draws_after_final = 0u;
 };
 
 struct State {
@@ -87,6 +145,12 @@ struct State {
   Microsoft::WRL::ComPtr<ID3D11Device5> device11;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context11;
   SharedFrame11 shared;
+  // The presenter's frame fence opened on D3D11 (created with the device, lives with it). The D3D11 queue waits on it
+  // before overwriting a shared texture the presenter may still be reading.
+  Microsoft::WRL::ComPtr<ID3D11Fence> consumed_fence11;
+  // The game's back buffer: under the D3D11 flip model the application always renders to buffer 0. Identity only.
+  ID3D11Resource* back_buffer11 = nullptr;
+  FrameInputs inputs;
   void* game_swapchain = nullptr;
   HWND game_hwnd = nullptr;
   HWND child_hwnd = nullptr;
@@ -133,6 +197,8 @@ inline void TeardownSwapchain(State* state) {
   }
   state->child_hwnd = nullptr;
   state->shared = {};
+  state->inputs = {};
+  state->back_buffer11 = nullptr;
   state->game_swapchain = nullptr;
   state->game_hwnd = nullptr;
   state->status.width = 0u;
@@ -320,8 +386,18 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
           }
         }
       }
+      if (SUCCEEDED(hr)) {
+        HANDLE consumed_handle = nullptr;
+        hr = g_state.presenter.device->CreateSharedHandle(g_state.presenter.frame_fence.Get(), nullptr, GENERIC_ALL, nullptr,
+                                                          &consumed_handle);
+        const UniqueHandle consumed_handle_owner(consumed_handle);
+        if (SUCCEEDED(hr)) {
+          hr = g_state.device11->OpenSharedFence(consumed_handle, IID_PPV_ARGS(g_state.consumed_fence11.ReleaseAndGetAddressOf()));
+        }
+      }
       if (FAILED(hr)) {
         g_state.presenter = {};
+        g_state.consumed_fence11.Reset();
         fail(Reason::DEVICE_FAILED, hr);
         return;
       }
@@ -381,12 +457,30 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   if (child_rect.right != client_rect.right || child_rect.bottom != client_rect.bottom) {
     SetWindowPos(g_state.child_hwnd, nullptr, 0, 0, client_rect.right, client_rect.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
   }
+  g_state.back_buffer11 = back_buffer11;
+  // The presenter may still be copying last frame's shared textures: the D3D11 queue waits for its last present first.
+  g_state.context11->Wait(g_state.consumed_fence11.Get(), g_state.presenter.frame_fence_value);
   g_state.context11->CopyResource(g_state.shared.texture.Get(), back_buffer11);
   g_state.shared.fence_value += 1u;
   HRESULT present_hr = g_state.context11->Signal(g_state.shared.fence.Get(), g_state.shared.fence_value);
   g_state.context11->Flush();
+  for (SharedInput* input : {&g_state.inputs.hudless, &g_state.inputs.depth, &g_state.inputs.motion}) {
+    if (input->texture == nullptr || input->texture12 != nullptr || input->open_failed) continue;
+    const HRESULT open_hr = g_state.presenter.device->OpenSharedHandle(input->handle.get(), IID_PPV_ARGS(input->texture12.GetAddressOf()));
+    if (FAILED(open_hr)) {
+      input->open_failed = true;
+      g_state.status.inputs_hr = static_cast<uint32_t>(open_hr);
+      g_state.status.inputs_failure = "open shared input on the presenter device";
+    }
+  }
+  // Presenter view "HUD-less" (debug) shows this frame's replayed HUD-less image instead of the frame.
+  const bool present_hudless = g_presenter_view >= 0.5f && g_state.inputs.replayed_frame == g_state.status.presented_frames
+                               && g_state.inputs.hudless.texture12 != nullptr;
+  ID3D12Resource* const present_source =
+      (present_hudless ? g_state.inputs.hudless.texture12.Get() : g_state.presenter.shared_texture.Get());
   if (SUCCEEDED(present_hr)) {
-    present_hr = PresentSharedFrame(g_state.shared.fence_value, (g_presenter_vsync >= 0.5f ? 1u : 0u), &g_state.presenter);
+    present_hr = PresentSharedFrame(present_source, g_state.shared.fence_value, (g_presenter_vsync >= 0.5f ? 1u : 0u),
+                                    &g_state.presenter);
   }
   if (FAILED(present_hr)) {
     fail(Reason::PRESENT_FAILED, present_hr);

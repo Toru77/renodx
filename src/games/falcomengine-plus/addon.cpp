@@ -56,6 +56,7 @@
 #include "./world/pt/pt_forward.hpp"  // A74 forward-env export, glass and character reflection binding
 #include "./framegen/framegen_census.hpp"  // FG M0: frame generation census (diagnostic)
 #include "./framegen/framegen_passthrough.hpp"  // FG M2: pass-through presenter (layout A)
+#include "./framegen/framegen_inputs.hpp"  // FG M3: HUD-less replay, depth and motion inputs
 
 namespace {
 
@@ -9220,6 +9221,7 @@ static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
                       const reshade::api::rect*, const reshade::api::rect*,
                       uint32_t, const reshade::api::rect*) {
   falcom_framegen::passthrough::OnPresent(sc);
+  falcom_framegen::inputs::OnPresent();
   auto* dev = queue->get_device();
   auto* cl = queue->get_immediate_command_list();
   auto* d = dev->get_private_data<DeviceData>();
@@ -11659,6 +11661,19 @@ static bool OnBeforeTonemapDraw(reshade::api::command_list* cmd_list) {
   if (!dev) return true;
   auto* d = dev->get_private_data<DeviceData>();
   if (!d) return true;
+  // FG M3: records the tonemap target and this frame's depth and motion; they are copied once the tonemap drew.
+  if (falcom_framegen::passthrough::g_presenter_enabled >= 0.5f) {
+    MBMotionRtv4Ensure(dev, d);
+    reshade::api::resource fg_depth = {};
+    if (d->captured_depth_live.load() && d->captured_depth_srv.handle != 0u) {
+      fg_depth = dev->get_resource_from_view(d->captured_depth_srv);
+    }
+    reshade::api::resource fg_motion = {};
+    if (d->mb_rtv4_live.load() && d->mb_rtv4_owned_srv.handle != 0u) {
+      fg_motion = dev->get_resource_from_view(d->mb_rtv4_owned_srv);
+    }
+    falcom_framegen::inputs::OnTonemapDraw(cmd_list, fg_depth, fg_motion);
+  }
 
   // Per-channel activation. Each channel runs on its own mode: Always On every
   // frame, Cutscene Only only on frames whose DoF gather drew. The chain runs
@@ -17219,6 +17234,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipelineCapture);
       reshade::register_event<reshade::addon_event::draw>(falcom_framegen::census::OnDraw);
       reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
+      reshade::register_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
+      reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
       break;
     case DLL_PROCESS_DETACH:
       s_watchdogStop.store(true);
@@ -17241,6 +17258,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipelineCapture);
       reshade::unregister_event<reshade::addon_event::draw>(falcom_framegen::census::OnDraw);
       reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
+      reshade::unregister_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
+      reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
       reshade::unregister_addon(h_module);
       break;
   }
@@ -17283,6 +17302,19 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_visible = []() { return falcom_framegen::passthrough::g_presenter_enabled >= 0.5f; },
     });
     settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenPresenterView",
+        .binding = &falcom_framegen::passthrough::g_presenter_view,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Presenter view",
+        .section = "Frame Generation",
+        .tooltip = "Debug. Frame = the final frame. HUD-less = the game's final pass replayed on the scene before the UI, the "
+                   "image frame generation interpolates: the UI and ReShade effects are missing by design, colors and "
+                   "brightness must match Frame.",
+        .labels = {"Frame", "HUD-less"},
+        .is_visible = []() { return falcom_framegen::passthrough::g_presenter_enabled >= 0.5f; },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenStatus",
         .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
         .can_reset = false,
@@ -17300,6 +17332,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           ImGui::Text("Frames presented: %llu", static_cast<unsigned long long>(status.presented_frames));
           if (status.last_hr != 0u) {
             ImGui::Text("Last failure: 0x%08X %s", status.last_hr, status.failure.c_str());
+          }
+          ImGui::Text("HUD-less replays: %llu, frames without final draw: %llu, frames without tonemap: %llu",
+                      static_cast<unsigned long long>(status.hudless_replays),
+                      static_cast<unsigned long long>(status.frames_without_final_draw),
+                      static_cast<unsigned long long>(status.frames_without_tonemap));
+          ImGui::Text("Depth: %ux%u format %u, motion: %ux%u format %u", status.depth_width, status.depth_height,
+                      static_cast<uint32_t>(status.depth_format), status.motion_width, status.motion_height,
+                      static_cast<uint32_t>(status.motion_format));
+          if (status.inputs_hr != 0u) {
+            ImGui::Text("Inputs failure: 0x%08X %s", status.inputs_hr, status.inputs_failure.c_str());
           }
           return false;
         },
