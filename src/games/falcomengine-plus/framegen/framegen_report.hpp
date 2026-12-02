@@ -64,10 +64,15 @@ inline void CopyReportToClipboard(const char* game) {
     append_trace(inputs.last_trace, inputs.last_trace_count, inputs.last_back_buffer, inputs.last_tonemap_target);
     text += std::format("[last replay failure] '{}' frame={} reason='{}' draws_after_final={} draws_after_tonemap={} "
                         "back_buffer=0x{:x} tonemap_target=0x{:x} traced={}\n",
-                        status.last_replay_failure, inputs.failed_frame, inputs.failed_reason, inputs.failed_draws_after_final,
-                        inputs.failed_draws_after_tonemap, inputs.failed_back_buffer, inputs.failed_tonemap_target,
-                        inputs.failed_trace_count);
-    append_trace(inputs.failed_trace, inputs.failed_trace_count, inputs.failed_back_buffer, inputs.failed_tonemap_target);
+                        status.last_replay_failure, state.replay_failure.frame, state.replay_failure.reason,
+                        state.replay_failure.draws_after_final, state.replay_failure.draws_after_tonemap,
+                        state.replay_failure.back_buffer, state.replay_failure.tonemap_target,
+                        state.replay_failure.trace_count);
+    append_trace(state.replay_failure.trace, state.replay_failure.trace_count, state.replay_failure.back_buffer,
+                 state.replay_failure.tonemap_target);
+    text += std::format("[rate] real_fps={:.1f} output_fps={:.1f} view={} hudless_presented={}\n", status.real_fps,
+                        status.output_fps, (passthrough::g_presenter_view >= 0.5f ? "hudless" : "frame"),
+                        status.hudless_presented);
     text += std::format("[dlssg] reason={} streamline_attempted={} ready={} streamline_failure='{}' on={} complete_streak={} "
                         "incomplete_streak={} frames_max={} dynamic={} last_presented={} generated_presents={} status=0x{:x} "
                         "result={} failure='{}' reflex_low_latency={}\n",

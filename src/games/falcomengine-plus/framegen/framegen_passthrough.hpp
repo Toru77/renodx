@@ -75,10 +75,11 @@ inline float g_presenter_view = 0.f;
 // Set by the tonemap hook, cleared at present: draws before the tonemap skip all frame-generation work.
 inline std::atomic<bool> g_after_tonemap{false};
 
-// DLSS-G turns on after this many complete frames (as the M1b probe and Far Cry 6 do) and off after this many incomplete
-// ones.
+// DLSS-G / FSR FG turn on after this many complete frames (as the M1b probe and Far Cry 6 do) and off on the first
+// incomplete one: generating without that frame's constants and tags makes Streamline error ("Unable to find 'common'
+// constants", missing global depth/motion tags).
 inline constexpr uint32_t DLSSG_ENABLE_STREAK = 8u;
-inline constexpr uint32_t DLSSG_DISABLE_STREAK = 2u;
+inline constexpr uint32_t DLSSG_DISABLE_STREAK = 1u;
 
 enum class DlssgReason : uint8_t {
   OFF,
@@ -170,6 +171,8 @@ struct Status {
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   uint32_t last_hr = 0u;
   uint64_t presented_frames = 0u;
+  float real_fps = 0.f;    // Presenter presents per second (what external overlays on the game swapchain also show).
+  float output_fps = 0.f;  // Frames shown per second, real plus generated.
   std::string failure;
   uint64_t hudless_replays = 0u;
   uint64_t frames_without_tonemap = 0u;
@@ -185,6 +188,7 @@ struct Status {
   std::string inputs_failure;
   std::string replay_detail;
   std::string last_replay_failure;
+  bool hudless_presented = false;
   DlssgReason dlssg_reason = DlssgReason::OFF;
   uint32_t dlssg_frames_max = 0u;
   bool dlssg_dynamic_supported = false;
@@ -234,6 +238,19 @@ struct TraceDraw {
 
 inline constexpr size_t TRACE_DRAW_LIMIT = 32u;
 
+// The last frame whose HUD-less replay failed, for the report. Lives in State, not FrameInputs, so a swapchain teardown
+// (mode switch, resize) does not erase it.
+struct ReplayFailure {
+  std::array<TraceDraw, TRACE_DRAW_LIMIT> trace = {};
+  uint32_t trace_count = 0u;
+  uint32_t draws_after_tonemap = 0u;
+  uint32_t draws_after_final = 0u;
+  uint64_t frame = 0u;
+  uint64_t tonemap_target = 0u;
+  uint64_t back_buffer = 0u;
+  std::string reason;
+};
+
 // M3 inputs (framegen_inputs.hpp). Members under "per frame" are reset at every present.
 struct FrameInputs {
   SharedInput hudless;  // final draw replayed on the pre-UI scene; back-buffer size, typeless back-buffer format
@@ -263,15 +280,6 @@ struct FrameInputs {
   bool last_present_rtv_bound = false;
   bool last_present_srv_bound = false;
   bool last_present_ps_bound = false;
-  // The last frame whose replay failed, for the report.
-  std::array<TraceDraw, TRACE_DRAW_LIMIT> failed_trace = {};
-  uint32_t failed_trace_count = 0u;
-  uint32_t failed_draws_after_tonemap = 0u;
-  uint32_t failed_draws_after_final = 0u;
-  uint64_t failed_frame = 0u;
-  uint64_t failed_tonemap_target = 0u;
-  uint64_t failed_back_buffer = 0u;
-  std::string failed_reason;
   // Per frame.
   Microsoft::WRL::ComPtr<ID3D11Resource> tonemap_target;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pending_depth_srv;
@@ -338,6 +346,7 @@ struct State {
   ffxContext ffx_swapchain_context = nullptr;
   ffxContext ffx_fg_context = nullptr;
   FfxDispatchCounter ffx_counter;
+  ReplayFailure replay_failure;
   Microsoft::WRL::ComPtr<ID3D12CommandAllocator> ffx_prepare_allocator;
   Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> ffx_prepare_list;
   Microsoft::WRL::ComPtr<ID3D12Fence> ffx_prepare_fence;
@@ -345,6 +354,11 @@ struct State {
   uint64_t ffx_prepare_fence_value = 0u;
   uint64_t ffx_frame_id = 0u;
   std::chrono::steady_clock::time_point ffx_last_frame_time;
+  // One-second frame-rate window for the panel.
+  std::chrono::steady_clock::time_point rate_window_start;
+  uint64_t rate_window_real = 0u;
+  uint64_t rate_window_shown = 0u;
+  uint64_t rate_window_ffx_generated = 0u;  // ffx_counter.generated at the window start.
   bool fsrfg_enabled = false;
   FsrfgReason logged_fsrfg_reason = FsrfgReason::OFF;
   void* game_swapchain = nullptr;
@@ -902,9 +916,11 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       g_state.status.inputs_failure = "open shared input on the presenter device";
     }
   }
-  // Presenter view "HUD-less" (debug) shows this frame's replayed HUD-less image instead of the frame.
+  // Presenter view "HUD-less" (debug) shows this frame's replayed HUD-less image instead of the frame, also while frame
+  // generation runs (the presenter then generates from it; HUD-less is the tagged input as well, so they stay consistent).
   const bool present_hudless = g_presenter_view >= 0.5f && g_state.inputs.replayed_frame == g_state.status.presented_frames
-                               && g_state.inputs.hudless.texture12 != nullptr && !g_state.dlssg_on && !g_state.swapchain_from_ffx;
+                               && g_state.inputs.hudless.texture12 != nullptr;
+  g_state.status.hudless_presented = present_hudless;
   ID3D12Resource* const present_source =
       (present_hudless ? g_state.inputs.hudless.texture12.Get() : g_state.presenter.shared_texture.Get());
   // The frame's camera, taken once by whichever frame generation backend presents this frame.
@@ -1178,6 +1194,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     fail(Reason::PRESENT_FAILED, present_hr);
     return;
   }
+  uint32_t frames_shown = 1u;
   if (streamline_ready && g_state.swapchain_from_streamline) {
     if (frame_token != nullptr) {
       g_state.pcl_set_marker(sl::PCLMarker::ePresentEnd, *frame_token);
@@ -1195,6 +1212,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     sl::DLSSGState dlssg_state = {};
     if (g_state.dlssg_get_state(viewport, dlssg_state, nullptr) == sl::Result::eOk) {
       g_state.status.dlssg_last_presented = dlssg_state.numFramesActuallyPresented;
+      frames_shown = std::max(dlssg_state.numFramesActuallyPresented, 1u);
       if (dlssg_state.numFramesActuallyPresented > 1u) {
         g_state.status.dlssg_generated_presents += 1u;
       }
@@ -1231,6 +1249,26 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
                         g_state.status.dlssg_last_result, g_state.status.dlssg_failure));
   }
   g_state.status.presented_frames += 1u;
+  // Frame rates over one-second windows. External overlays hook the game's own swapchain and see only the real rate;
+  // generated frames exist only on the presenter swapchain (DLSS-G: numFramesActuallyPresented per present, FSR FG: the
+  // generated frames its dispatch callback reports).
+  g_state.rate_window_real += 1u;
+  g_state.rate_window_shown += frames_shown;
+  const auto rate_now = std::chrono::steady_clock::now();
+  const std::chrono::duration<float> rate_window = rate_now - g_state.rate_window_start;
+  if (rate_window.count() >= 1.f) {
+    const uint64_t ffx_generated = g_state.ffx_counter.generated.load(std::memory_order_relaxed);
+    if (g_state.rate_window_start != std::chrono::steady_clock::time_point{}) {
+      g_state.status.real_fps = static_cast<float>(g_state.rate_window_real) / rate_window.count();
+      g_state.status.output_fps =
+          static_cast<float>(g_state.rate_window_shown + (ffx_generated - g_state.rate_window_ffx_generated))
+          / rate_window.count();
+    }
+    g_state.rate_window_start = rate_now;
+    g_state.rate_window_real = 0u;
+    g_state.rate_window_shown = 0u;
+    g_state.rate_window_ffx_generated = ffx_generated;
+  }
   set_reason(Reason::PRESENTING, S_OK);
 }
 

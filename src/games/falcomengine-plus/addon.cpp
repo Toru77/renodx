@@ -17357,8 +17357,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .label = "Presenter view",
         .section = "Frame Generation",
         .tooltip = "Debug. Frame = the final frame (use this for play). HUD-less = the game's final pass replayed on the scene "
-                   "before the UI, shown only while no frame generation is active: the UI and ReShade effects are missing by "
-                   "design, colors and brightness must match Frame.",
+                   "before the UI, also while frame generation runs: the UI and ReShade effects are missing by design, "
+                   "colors and brightness must match Frame. Frames whose final pass could not be replayed show Frame.",
         .labels = {"Frame", "HUD-less"},
         .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
     });
@@ -17406,6 +17406,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           ImGui::Text("Swapchain: %ux%u, format %u, color space %u", status.width, status.height,
                       static_cast<uint32_t>(status.format), static_cast<uint32_t>(status.color_space));
           ImGui::Text("Frames presented: %llu", static_cast<unsigned long long>(status.presented_frames));
+          ImGui::Text("Frame rate: %.1f real, %.1f output (external overlays show the real rate)", status.real_fps,
+                      status.output_fps);
           if (status.last_hr != 0u) {
             ImGui::Text("Last failure: 0x%08X %s", status.last_hr, status.failure.c_str());
           }
@@ -17415,6 +17417,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                       static_cast<unsigned long long>(status.frames_without_tonemap));
           ImGui::Text("HUD-less replay: %s%s%s", status.replay_detail.c_str(),
                       (status.last_replay_failure.empty() ? "" : ", last failure: "), status.last_replay_failure.c_str());
+          if (falcom_framegen::passthrough::g_presenter_view >= 0.5f) {
+            ImGui::Text("Presenter view: %s", (status.hudless_presented ? "HUD-less" : "Frame (no HUD-less image this frame)"));
+          }
           ImGui::Text("Depth: %ux%u format %u, motion: %ux%u format %u", status.depth_width, status.depth_height,
                       static_cast<uint32_t>(status.depth_format), status.motion_width, status.motion_height,
                       static_cast<uint32_t>(status.motion_format));

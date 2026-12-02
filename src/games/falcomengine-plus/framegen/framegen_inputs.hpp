@@ -440,14 +440,15 @@ inline void OnPresent() {
     // Kept apart from inputs_failure (copy/share errors): a replay failure belongs to its frame and is shown as the last
     // one, with that frame's trace kept for the report.
     state.status.last_replay_failure = std::format("{} at frame {}", replay_failure, state.status.presented_frames);
-    copy_trace(&inputs.failed_trace);
-    inputs.failed_trace_count = inputs.trace_count;
-    inputs.failed_draws_after_tonemap = inputs.draws_after_tonemap;
-    inputs.failed_draws_after_final = inputs.draws_after_final;
-    inputs.failed_frame = state.status.presented_frames;
-    inputs.failed_tonemap_target = reinterpret_cast<uint64_t>(inputs.tonemap_target.Get());
-    inputs.failed_back_buffer = reinterpret_cast<uint64_t>(state.back_buffer11);
-    inputs.failed_reason = replay_failure;
+    auto& failure = state.replay_failure;
+    copy_trace(&failure.trace);
+    failure.trace_count = inputs.trace_count;
+    failure.draws_after_tonemap = inputs.draws_after_tonemap;
+    failure.draws_after_final = inputs.draws_after_final;
+    failure.frame = state.status.presented_frames;
+    failure.tonemap_target = reinterpret_cast<uint64_t>(inputs.tonemap_target.Get());
+    failure.back_buffer = reinterpret_cast<uint64_t>(state.back_buffer11);
+    failure.reason = replay_failure;
   }
   if (state.status.replay_detail != inputs.logged_replay_detail) {
     inputs.logged_replay_detail = state.status.replay_detail;

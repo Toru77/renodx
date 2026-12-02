@@ -275,6 +275,7 @@ struct FfxDispatchCounter {
   PfnFfxDispatch dispatch = nullptr;
   ffxContext* context = nullptr;
   std::atomic<uint64_t> dispatched{0u};
+  std::atomic<uint64_t> generated{0u};  // Sum of numGeneratedFrames over successful dispatches (output frame rate).
   std::atomic<uint64_t> failed{0u};
   std::atomic<uint32_t> first_failure{FFX_API_RETURN_OK};
 };
@@ -284,6 +285,7 @@ inline ffxReturnCode_t ForwardFrameGenerationDispatch(ffxDispatchDescFrameGenera
   const ffxReturnCode_t dispatch_result = counter->dispatch(counter->context, &params->header);
   if (dispatch_result == FFX_API_RETURN_OK) {
     counter->dispatched.fetch_add(1u, std::memory_order_relaxed);
+    counter->generated.fetch_add(params->numGeneratedFrames, std::memory_order_relaxed);
   } else {
     uint32_t expected = FFX_API_RETURN_OK;
     counter->first_failure.compare_exchange_strong(expected, dispatch_result);
