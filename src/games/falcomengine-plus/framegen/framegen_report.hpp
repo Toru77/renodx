@@ -50,15 +50,24 @@ inline void CopyReportToClipboard(const char* game) {
                         inputs.last_present_rtv_bound, inputs.last_present_srv_bound, inputs.last_present_ps_bound,
                         inputs.last_back_buffer, inputs.last_tonemap_target, inputs.last_draws_after_tonemap,
                         inputs.last_trace_count);
-    for (uint32_t index = 0u; index < inputs.last_trace_count; ++index) {
-      const passthrough::TraceDraw& draw = inputs.last_trace[index];
-      const char* const target_name = (draw.target == inputs.last_back_buffer
-                                           ? " (back buffer)"
-                                           : (draw.target == inputs.last_tonemap_target ? " (tonemap target)" : ""));
-      text += std::format("  draw {} ps=0x{:08x} rt=0x{:x}{} t0=0x{:x}{}{}\n", index, draw.pixel_hash, draw.target, target_name,
-                          draw.source, (draw.source == inputs.last_tonemap_target ? " (tonemap target)" : ""),
-                          (draw.final_candidate ? " FINAL" : ""));
-    }
+    const auto append_trace = [&text](const std::array<passthrough::TraceDraw, passthrough::TRACE_DRAW_LIMIT>& trace,
+                                      uint32_t count, uint64_t back_buffer, uint64_t tonemap_target) {
+      for (uint32_t index = 0u; index < count; ++index) {
+        const passthrough::TraceDraw& draw = trace[index];
+        const char* const target_name =
+            (draw.target == back_buffer ? " (back buffer)" : (draw.target == tonemap_target ? " (tonemap target)" : ""));
+        text += std::format("  draw {} ps=0x{:08x} rt=0x{:x}{} t0=0x{:x}{}{}\n", draw.ordinal, draw.pixel_hash, draw.target,
+                            target_name, draw.source, (draw.source == tonemap_target ? " (tonemap target)" : ""),
+                            (draw.final_candidate ? " FINAL" : ""));
+      }
+    };
+    append_trace(inputs.last_trace, inputs.last_trace_count, inputs.last_back_buffer, inputs.last_tonemap_target);
+    text += std::format("[last replay failure] '{}' frame={} reason='{}' draws_after_final={} draws_after_tonemap={} "
+                        "back_buffer=0x{:x} tonemap_target=0x{:x} traced={}\n",
+                        status.last_replay_failure, inputs.failed_frame, inputs.failed_reason, inputs.failed_draws_after_final,
+                        inputs.failed_draws_after_tonemap, inputs.failed_back_buffer, inputs.failed_tonemap_target,
+                        inputs.failed_trace_count);
+    append_trace(inputs.failed_trace, inputs.failed_trace_count, inputs.failed_back_buffer, inputs.failed_tonemap_target);
     text += std::format("[dlssg] reason={} streamline_attempted={} ready={} streamline_failure='{}' on={} complete_streak={} "
                         "incomplete_streak={} frames_max={} dynamic={} last_presented={} generated_presents={} status=0x{:x} "
                         "result={} failure='{}' reflex_low_latency={}\n",

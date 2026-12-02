@@ -17356,9 +17356,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 0.f,
         .label = "Presenter view",
         .section = "Frame Generation",
-        .tooltip = "Debug. Frame = the final frame. HUD-less = the game's final pass replayed on the scene before the UI, the "
-                   "image frame generation interpolates: the UI and ReShade effects are missing by design, colors and "
-                   "brightness must match Frame.",
+        .tooltip = "Debug. Frame = the final frame (use this for play). HUD-less = the game's final pass replayed on the scene "
+                   "before the UI, shown only while no frame generation is active: the UI and ReShade effects are missing by "
+                   "design, colors and brightness must match Frame.",
         .labels = {"Frame", "HUD-less"},
         .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
     });
@@ -17413,7 +17413,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                       static_cast<unsigned long long>(status.hudless_replays),
                       static_cast<unsigned long long>(status.frames_without_final_draw),
                       static_cast<unsigned long long>(status.frames_without_tonemap));
-          ImGui::Text("HUD-less replay: %s", status.replay_detail.c_str());
+          ImGui::Text("HUD-less replay: %s%s%s", status.replay_detail.c_str(),
+                      (status.last_replay_failure.empty() ? "" : ", last failure: "), status.last_replay_failure.c_str());
           ImGui::Text("Depth: %ux%u format %u, motion: %ux%u format %u", status.depth_width, status.depth_height,
                       static_cast<uint32_t>(status.depth_format), status.motion_width, status.motion_height,
                       static_cast<uint32_t>(status.motion_format));

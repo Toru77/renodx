@@ -184,6 +184,7 @@ struct Status {
   uint32_t inputs_hr = 0u;
   std::string inputs_failure;
   std::string replay_detail;
+  std::string last_replay_failure;
   DlssgReason dlssg_reason = DlssgReason::OFF;
   uint32_t dlssg_frames_max = 0u;
   bool dlssg_dynamic_supported = false;
@@ -224,6 +225,7 @@ struct DrawArgs {
 
 // One post-tonemap draw of the frame, for the report (recorded only while the debug log is on).
 struct TraceDraw {
+  uint32_t ordinal = 0u;  // index among the frame's post-tonemap draws
   uint32_t pixel_hash = 0u;
   uint64_t target = 0u;
   uint64_t source = 0u;
@@ -261,6 +263,15 @@ struct FrameInputs {
   bool last_present_rtv_bound = false;
   bool last_present_srv_bound = false;
   bool last_present_ps_bound = false;
+  // The last frame whose replay failed, for the report.
+  std::array<TraceDraw, TRACE_DRAW_LIMIT> failed_trace = {};
+  uint32_t failed_trace_count = 0u;
+  uint32_t failed_draws_after_tonemap = 0u;
+  uint32_t failed_draws_after_final = 0u;
+  uint64_t failed_frame = 0u;
+  uint64_t failed_tonemap_target = 0u;
+  uint64_t failed_back_buffer = 0u;
+  std::string failed_reason;
   // Per frame.
   Microsoft::WRL::ComPtr<ID3D11Resource> tonemap_target;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pending_depth_srv;
@@ -903,6 +914,10 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     camera::g_state.current.fresh = false;
     return camera_frame;
   };
+  // HUD-less is optional per frame: when the final pass could not be replayed this frame (something drew after it), frame
+  // generation keeps running on depth, motion and camera, without the HUD-less input for that frame.
+  const bool hudless_ready = g_state.inputs.replayed_frame == g_state.status.presented_frames
+                             && g_state.inputs.hudless.texture12 != nullptr;
   // DLSS Frame Generation (Streamline, manual hooking, as in the M1b probe). The frame's token was taken at the end of
   // the previous present, where Reflex slept and the simulation-start marker was set.
   const bool streamline_ready = g_state.streamline_device != nullptr;
@@ -915,9 +930,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     const camera::Constants camera_frame = take_camera_frame();
     g_state.pcl_set_marker(sl::PCLMarker::eSimulationEnd, *frame_token);
     g_state.pcl_set_marker(sl::PCLMarker::eRenderSubmitStart, *frame_token);
-    const bool inputs_complete = dlssg_requested && camera_frame.fresh
-                                 && inputs.replayed_frame == g_state.status.presented_frames
-                                 && inputs.hudless.texture12 != nullptr && inputs.depth.texture12 != nullptr
+    const bool inputs_complete = dlssg_requested && camera_frame.fresh && inputs.depth.texture12 != nullptr
                                  && inputs.motion.texture12 != nullptr;
     if (inputs_complete) {
       const auto to_sl = [](const camera::Matrix& matrix, sl::float4x4* output) {
@@ -977,7 +990,10 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       }};
       const sl::Result constants_result = g_state.streamline.set_constants(constants, *frame_token, viewport);
       const sl::Result tag_result =
-          g_state.streamline.set_tag_for_frame(*frame_token, viewport, tags.data(), static_cast<uint32_t>(tags.size()), nullptr);
+          g_state.streamline.set_tag_for_frame(*frame_token, viewport, tags.data(),
+                                               (hudless_ready ? static_cast<uint32_t>(tags.size())
+                                                              : static_cast<uint32_t>(tags.size()) - 1u),
+                                               nullptr);
       g_state.dlssg_tagged = tag_result == sl::Result::eOk;
       if (constants_result != sl::Result::eOk || tag_result != sl::Result::eOk) {
         g_state.status.dlssg_last_result =
@@ -1048,9 +1064,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   if (g_state.swapchain_from_ffx) {
     auto& inputs = g_state.inputs;
     const camera::Constants camera_frame = take_camera_frame();
-    const bool inputs_complete = camera_frame.fresh && inputs.replayed_frame == g_state.status.presented_frames
-                                 && inputs.hudless.texture12 != nullptr && inputs.depth.texture12 != nullptr
-                                 && inputs.motion.texture12 != nullptr;
+    const bool inputs_complete = camera_frame.fresh && inputs.depth.texture12 != nullptr && inputs.motion.texture12 != nullptr;
     if (inputs_complete) {
       g_state.complete_streak += 1u;
       g_state.incomplete_streak = 0u;
@@ -1066,7 +1080,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     g_state.fsrfg_enabled = generation_enabled;
     g_state.ffx_frame_id += 1u;
     FfxApiResource hudless_ffx = {};
-    if (inputs.hudless.texture12 != nullptr) {
+    if (hudless_ready) {
       hudless_ffx = ffxApiGetResourceDX12(inputs.hudless.texture12.Get(), FFX_API_RESOURCE_STATE_COMMON);
       hudless_ffx.description.format = ffxApiGetSurfaceFormatDX12(g_state.status.format);
     }

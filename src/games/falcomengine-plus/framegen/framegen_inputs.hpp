@@ -11,6 +11,7 @@
 #include <d3d11_4.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -255,12 +256,17 @@ inline void RecordDrawAfterTonemap(reshade::api::command_list* cmd_list, const p
   } else if (inputs.final_seen) {
     inputs.draws_after_final += 1u;
   }
-  inputs.draws_after_tonemap += 1u;
-  if (passthrough::g_framegen_debug >= 0.5f && inputs.trace_count < inputs.trace.size()) {
-    inputs.trace[inputs.trace_count] = {
-        .pixel_hash = pixel_hash, .target = target, .source = source, .final_candidate = final_candidate};
-    inputs.trace_count += 1u;
+  // The trace is a ring of the frame's last TRACE_DRAW_LIMIT post-tonemap draws, so the final draw and anything drawn
+  // after it are always in it.
+  if (passthrough::g_framegen_debug >= 0.5f) {
+    inputs.trace[inputs.draws_after_tonemap % inputs.trace.size()] = {.ordinal = inputs.draws_after_tonemap,
+                                                                      .pixel_hash = pixel_hash,
+                                                                      .target = target,
+                                                                      .source = source,
+                                                                      .final_candidate = final_candidate};
+    inputs.trace_count = std::min<uint32_t>(inputs.trace_count + 1u, static_cast<uint32_t>(inputs.trace.size()));
   }
+  inputs.draws_after_tonemap += 1u;
 }
 
 inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
@@ -406,7 +412,14 @@ inline void OnPresent() {
   if (game_ps != nullptr) {
     game_ps->Release();
   }
-  inputs.last_trace = inputs.trace;
+  // The trace ring in draw order.
+  const auto copy_trace = [&inputs](std::array<passthrough::TraceDraw, passthrough::TRACE_DRAW_LIMIT>* destination) {
+    const uint32_t first = inputs.draws_after_tonemap - inputs.trace_count;
+    for (uint32_t index = 0u; index < inputs.trace_count; ++index) {
+      (*destination)[index] = inputs.trace[(first + index) % inputs.trace.size()];
+    }
+  };
+  copy_trace(&inputs.last_trace);
   inputs.last_trace_count = inputs.trace_count;
   inputs.last_draws_after_tonemap = inputs.draws_after_tonemap;
   inputs.last_tonemap_target = reinterpret_cast<uint64_t>(inputs.tonemap_target.Get());
@@ -424,8 +437,17 @@ inline void OnPresent() {
   } else {
     state.status.frames_without_final_draw += 1u;
     state.status.replay_detail = std::format("{} (hr=0x{:08x})", replay_failure, static_cast<uint32_t>(hr));
-    state.status.inputs_hr = static_cast<uint32_t>(FAILED(hr) ? hr : E_UNEXPECTED);
-    state.status.inputs_failure = std::string("replay final draw: ") + replay_failure;
+    // Kept apart from inputs_failure (copy/share errors): a replay failure belongs to its frame and is shown as the last
+    // one, with that frame's trace kept for the report.
+    state.status.last_replay_failure = std::format("{} at frame {}", replay_failure, state.status.presented_frames);
+    copy_trace(&inputs.failed_trace);
+    inputs.failed_trace_count = inputs.trace_count;
+    inputs.failed_draws_after_tonemap = inputs.draws_after_tonemap;
+    inputs.failed_draws_after_final = inputs.draws_after_final;
+    inputs.failed_frame = state.status.presented_frames;
+    inputs.failed_tonemap_target = reinterpret_cast<uint64_t>(inputs.tonemap_target.Get());
+    inputs.failed_back_buffer = reinterpret_cast<uint64_t>(state.back_buffer11);
+    inputs.failed_reason = replay_failure;
   }
   if (state.status.replay_detail != inputs.logged_replay_detail) {
     inputs.logged_replay_detail = state.status.replay_detail;
