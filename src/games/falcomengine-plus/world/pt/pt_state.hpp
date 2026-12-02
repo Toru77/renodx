@@ -82,7 +82,7 @@ inline float g_pt_samples = 1.f, g_pt_max_bounces = 16.f, g_pt_russian_roulette 
              g_pt_ray_max = 500.f, g_pt_env_bias = 0.02f, g_pt_char_bias = 0.02f, g_pt_lamp_clearance = 0.2f, g_pt_sun_casters = 0.f;
 inline float g_pt_reflection_enabled = 1.f, g_pt_reflection_intensity = 1.f,
              g_pt_reflection_roughness_scale = 0.f;
-inline float g_pt_forward_reflections = 0.f;  // A74: patches structurally eligible t17 shaders (G-buffer flag 1 or 64) at pipeline creation (needs PT Reflections); glass and characters bind the traced reflection at runtime
+inline float g_pt_forward_reflections = 0.f;  // A74: patches structurally eligible t17 shaders (G-buffer flag 1 or 64) at pipeline creation (needs Path Traced GI and PT Reflections); glass and characters bind the traced reflection at runtime
 inline float g_pt_forward_glass = 1.f;  // A74 M2.3: glass (blended forward-env draws) takes the traced reflection
 inline bool PtForwardGlassOn() {
   return g_pt_reflection_enabled > 0.5f && g_pt_forward_reflections > 0.5f && g_pt_forward_glass > 0.5f;

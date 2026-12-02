@@ -8,9 +8,9 @@
 // shader_contract.hpp and remembered by pipeline handle. Draw-time lookups
 // use the pipeline handles RenoDX's shader state already tracks, so no hash
 // list is consulted and unknown shaders are classified on sight.
-// A74 M1.6: with Forward Reflections and PT Reflections on, OnCreatePipelineForwardEnvPatch replaces structurally
-// eligible (ForwardEnvIneligibility) forward-env pixel shaders with their dxbc::Patch FRR_EXPORT bytecode; init_pipeline
-// maps the patched CRC32 back to the original hash, so every registry key stays the original.
+// A74 M1.6: with Path Traced GI, PT Reflections and Forward Reflections on, OnCreatePipelineForwardEnvPatch replaces
+// structurally eligible (ForwardEnvIneligibility) forward-env pixel shaders with their dxbc::Patch FRR_EXPORT bytecode;
+// init_pipeline maps the patched CRC32 back to the original hash, so every registry key stays the original.
 
 #include <algorithm>
 #include <array>
@@ -265,7 +265,8 @@ inline bool OnCreatePipelineForwardEnvPatch(
     const reshade::api::pipeline_subobject* subobjects) {
   (void)device;
   (void)layout;
-  if (subobjects == nullptr || pt::g_pt_forward_reflections < 0.5f || pt::g_pt_reflection_enabled < 0.5f) return false;
+  if (subobjects == nullptr || !pt::PtRequested() || pt::g_pt_forward_reflections < 0.5f
+      || pt::g_pt_reflection_enabled < 0.5f) return false;
   bool modified = false;
   for (uint32_t i = 0; i < subobject_count; ++i) {
     const auto& subobject = subobjects[i];
