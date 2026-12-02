@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -41,13 +42,14 @@ constexpr uint32_t PROBE_HEIGHT = 720u;
 constexpr wchar_t WINDOW_CLASS_NAME[] = L"FalcomFgPresentProbe";
 constexpr const char* USAGE =
     "usage: falcom-fg-present-probe "
-    "[--case all|isolation|second-swapchain|layout-a|layout-b|streamline|ffx|dlssg|ngx-coexist|ngx-two-devices|ngx-shutdown|share-formats] "
+    "[--case all|isolation|second-swapchain|layout-a|layout-b|streamline|ffx|dlssg|ngx-coexist|ngx-two-devices|ngx-shutdown|share-formats|fsrfg] "
     "[--layout a|b] [--hdr10] [--borderless] [--monitor <n>] [--extent-cycle] [--dll-dir <path>] [--ffx-preload] [--seconds <n>] "
     "[--ngx-order sl-first|rr-first] [--rr-device shared|presenter] [--ngx-identity same|different]"
     " [--rr-shutdown1 never|phase] [--rr-final-shutdown1] [--rr-evaluate]"
-    " [--ngx-shutdown-variant solo|solo-keep-capability|other-context|d3d11-alive] [--base-fps <n>]\n"
-    "  dlssg, ngx-coexist, ngx-two-devices, ngx-shutdown and share-formats run only when named; they are not part of all. "
-    "--base-fps caps its real frames (default 60, 0 = uncapped).\n";
+    " [--ngx-shutdown-variant solo|solo-keep-capability|other-context|d3d11-alive] [--base-fps <n>]"
+    " [--ffx-prepare v2|legacy] [--rr-alive] [--after-streamline]\n"
+    "  dlssg, ngx-coexist, ngx-two-devices, ngx-shutdown, share-formats and fsrfg run only when named; they are not part of all. "
+    "--base-fps caps their real frames (default 60, 0 = uncapped).\n";
 constexpr std::array<std::pair<const char*, wchar_t>, 2> LAYOUT_CASES = {{{"layout-a", L'a'}, {"layout-b", L'b'}}};
 
 // DLSS-G is switched on after this many complete tagged frames (Far Cry 6 waits for 8 complete input frames).
@@ -58,6 +60,21 @@ constexpr double DLSSG_MIN_PRESENT_RATIO = 1.8;
 // generated frame only when it can be presented before the next real frame; an uncapped base of 1000+ fps leaves no
 // room for one (M1b runs: 1:1 presents at ~1240 fps).
 constexpr uint32_t DLSSG_DEFAULT_BASE_FPS = 60u;
+
+// FSR FG is enabled after this many frames (the same warm-up as DLSS-G), and passes when the swapchain dispatched frame
+// generation for at least this share of the enabled real frames.
+constexpr uint32_t FSRFG_WARMUP_FRAMES = 8u;
+constexpr double FSRFG_MIN_DISPATCH_RATIO = 0.9;
+
+// The FFX swapchain calls the frame generation callback, possibly on its own thread; the probe forwards it to
+// ffxDispatch on the frame generation context (as AMD's samples do) and counts the results.
+struct FsrDispatchCounter {
+  PfnFfxDispatch dispatch = nullptr;
+  ffxContext* context = nullptr;
+  std::atomic<uint64_t> dispatched{0u};
+  std::atomic<uint64_t> failed{0u};
+  std::atomic<uint32_t> first_failure{FFX_API_RETURN_OK};
+};
 
 // Points in a probe frame where a case's per-frame hook runs (see run_layout).
 enum class FrameStage : uint8_t { BEFORE_RENDER,
@@ -259,6 +276,9 @@ int wmain(int argc, wchar_t* argv[]) {
   std::string ngx_shutdown_variant = "solo";
   bool extent_cycle = false;
   uint32_t base_fps = DLSSG_DEFAULT_BASE_FPS;
+  bool ffx_prepare_legacy = false;
+  bool rr_alive = false;
+  bool after_streamline = false;
   uint32_t seconds = 10u;
   for (int index = 1; index < argc; ++index) {
     const std::wstring_view argument = argv[index];
@@ -329,6 +349,18 @@ int wmain(int argc, wchar_t* argv[]) {
     } else if (argument == L"--monitor" && has_value) {
       index += 1;
       monitor_number = static_cast<uint32_t>(std::wcstoul(argv[index], nullptr, 10));
+    } else if (argument == L"--ffx-prepare" && has_value) {
+      index += 1;
+      const std::wstring_view ffx_prepare = argv[index];
+      if (ffx_prepare != L"v2" && ffx_prepare != L"legacy") {
+        std::printf("%s", USAGE);
+        return 2;
+      }
+      ffx_prepare_legacy = ffx_prepare == L"legacy";
+    } else if (argument == L"--rr-alive") {
+      rr_alive = true;
+    } else if (argument == L"--after-streamline") {
+      after_streamline = true;
     } else if (argument == L"--borderless") {
       borderless = true;
     } else if (argument == L"--ffx-preload") {
@@ -1691,6 +1723,367 @@ int wmain(int argc, wchar_t* argv[]) {
                     static_cast<unsigned long>(open_hr));
       }
       std::printf("[share-formats] %s\n", (all_shared ? "PASS" : "FAIL"));
+    }
+  }
+
+  if (case_filter == "fsrfg") {
+    // M5: FSR frame generation on the presenter device (configure + prepare every frame; the swapchain's generation
+    // callback forwarded to ffxDispatch). --rr-alive keeps an RR NGX context alive on the shared device throughout;
+    // --after-streamline first binds Streamline to the presenter device and replaces its queue (as the add-on does),
+    // presents through Streamline's proxy swapchain, then runs FSR FG on the same queue and returns to Streamline.
+    // Streamline is never shut down here and RR only releases its feature (Q10).
+    const falcom_framegen::FfxRuntime ffx = falcom_framegen::LoadFfx(dll_directory, ffx_preload);
+    std::printf("[fsrfg] INFO directory=%s prepare=%s rr_alive=%d after_streamline=%d base_fps_cap=%u\n",
+                falcom_framegen::ToUtf8(ffx.directory.wstring()).c_str(), (ffx_prepare_legacy ? "legacy" : "v2"),
+                static_cast<int>(rr_alive), static_cast<int>(after_streamline), base_fps);
+    RrNgxSession rr;
+    if (!ffx.failure.empty()) {
+      std::printf("[fsrfg] FAIL %s\n", ffx.failure.c_str());
+    } else {
+      const LayoutWindows windows = create_layout_windows(layout);
+      {
+        falcom_framegen::Presenter presenter;
+        HRESULT fsr_hr = falcom_framegen::CreatePresenterDevice(adapter.Get(), &presenter);
+        if (SUCCEEDED(fsr_hr) && rr_alive) {
+          HRESULT rr_hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(rr.device.GetAddressOf()));
+          if (SUCCEEDED(rr_hr)) {
+            rr_hr = rr_create_objects(&rr);
+          }
+          std::printf("[fsrfg] INFO rr_device_hr=0x%08lx\n", static_cast<unsigned long>(rr_hr));
+          rr_init(&rr, "pre-fsrfg", SORA2ND_NGX_PROJECT_ID);
+        }
+        const uint32_t case_seconds = seconds;
+        falcom_framegen::StreamlineRuntime streamline;
+        Microsoft::WRL::ComPtr<ID3D12Device> streamline_device;
+        Microsoft::WRL::ComPtr<IDXGIFactory2> streamline_factory;
+        if (SUCCEEDED(fsr_hr) && after_streamline) {
+          streamline = falcom_framegen::LoadStreamline(dll_directory, &OnStreamlineLog, sl::LogLevel::eDefault);
+          sl::Result device_result = sl::Result::eErrorInvalidParameter;
+          if (streamline.failure.empty()) {
+            device_result = streamline.set_d3d_device(presenter.device.Get());
+          }
+          void* device_interface = presenter.device.Get();
+          if (device_result == sl::Result::eOk && streamline.upgrade_interface(&device_interface) == sl::Result::eOk
+              && device_interface != presenter.device.Get()) {
+            streamline_device.Attach(static_cast<ID3D12Device*>(device_interface));
+          }
+          void* native_queue = nullptr;
+          if (streamline_device != nullptr) {
+            const D3D12_COMMAND_QUEUE_DESC queue_desc = {
+                .Type = D3D12_COMMAND_LIST_TYPE_DIRECT,
+                .Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
+                .Flags = D3D12_COMMAND_QUEUE_FLAG_NONE,
+                .NodeMask = 0u,
+            };
+            Microsoft::WRL::ComPtr<ID3D12CommandQueue> proxy_queue;
+            if (SUCCEEDED(streamline_device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(proxy_queue.GetAddressOf())))
+                && streamline.get_native_interface(proxy_queue.Get(), &native_queue) != sl::Result::eOk) {
+              native_queue = nullptr;
+            }
+          }
+          if (native_queue != nullptr) {
+            presenter.queue.Attach(static_cast<ID3D12CommandQueue*>(native_queue));
+            void* factory_interface = factory.Get();
+            if (streamline.upgrade_interface(&factory_interface) == sl::Result::eOk && factory_interface != factory.Get()) {
+              streamline_factory.Attach(static_cast<IDXGIFactory2*>(factory_interface));
+            }
+          }
+          std::printf("[fsrfg] INFO streamline failure='%s' slSetD3DDevice=%d device_proxy=%d queue=%d factory_proxy=%d\n",
+                      streamline.failure.c_str(), static_cast<int>(device_result), static_cast<int>(streamline_device != nullptr),
+                      static_cast<int>(native_queue != nullptr), static_cast<int>(streamline_factory != nullptr));
+          if (streamline_factory == nullptr) {
+            fsr_hr = E_NOINTERFACE;
+          } else {
+            fsr_hr = falcom_framegen::CreatePresenterSwapchain(streamline_factory.Get(), windows.presenter_hwnd, width, height,
+                                                               format, color_space, &presenter);
+            if (SUCCEEDED(fsr_hr)) {
+              seconds = 2u;
+              run_layout("fsrfg-streamline-before", windows, &presenter, no_frame_hook);
+              seconds = case_seconds;
+            }
+            presenter.swapchain.Reset();
+          }
+        }
+        if (FAILED(fsr_hr)) {
+          std::printf("[fsrfg] FAIL setup hr=0x%08lx failure=%s\n", static_cast<unsigned long>(fsr_hr), presenter.failure.c_str());
+        } else {
+          DXGI_SWAP_CHAIN_DESC1 swapchain_desc =
+              falcom_framegen::PresenterSwapchainDesc(factory.Get(), width, height, format, &presenter);
+          IDXGISwapChain4* ffx_swapchain = nullptr;
+          ffxCreateContextDescFrameGenerationSwapChainVersionDX12 swapchain_version = {
+              .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12, .pNext = nullptr},
+              .version = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION,
+          };
+          ffxCreateContextDescFrameGenerationSwapChainForHwndDX12 swapchain_create = {
+              .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12,
+                         .pNext = &swapchain_version.header},
+              .swapchain = &ffx_swapchain,
+              .hwnd = windows.presenter_hwnd,
+              .desc = &swapchain_desc,
+              .fullscreenDesc = nullptr,
+              .dxgiFactory = factory.Get(),
+              .gameQueue = presenter.queue.Get(),
+          };
+          ffxContext swapchain_context = nullptr;
+          ffxReturnCode_t ffx_result = ffx.create_context(&swapchain_context, &swapchain_create.header, nullptr);
+          ffxContext frame_generation_context = nullptr;
+          if (ffx_result == FFX_API_RETURN_OK) {
+            presenter.swapchain.Attach(ffx_swapchain);
+            fsr_hr = falcom_framegen::ApplyPresenterColorSpace(color_space, &presenter);
+            ffxCreateContextDescFrameGenerationVersion frame_generation_version = {
+                .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION, .pNext = nullptr},
+                .version = FFX_FRAMEGENERATION_VERSION,
+            };
+            ffxCreateBackendDX12Desc backend = {
+                .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12, .pNext = &frame_generation_version.header},
+                .device = presenter.device.Get(),
+            };
+            // The probe's depth is all zero with inverted depth (the far plane), as in the dlssg case.
+            ffxCreateContextDescFrameGeneration frame_generation_create = {
+                .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, .pNext = &backend.header},
+                .flags = static_cast<uint32_t>(FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED)
+                         | (hdr10 ? static_cast<uint32_t>(FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE) : 0u),
+                .displaySize = {.width = width, .height = height},
+                .maxRenderSize = {.width = width, .height = height},
+                .backBufferFormat = ffxApiGetSurfaceFormatDX12(format),
+            };
+            ffx_result = ffx.create_context(&frame_generation_context, &frame_generation_create.header, nullptr);
+          }
+          std::printf("[fsrfg] INFO swapchain_context/frame_generation_context result=%u color_space_hr=0x%08lx\n", ffx_result,
+                      static_cast<unsigned long>(fsr_hr));
+          const uint32_t render_width = width / 2u;
+          const uint32_t render_height = height / 2u;
+          const D3D12_RESOURCE_STATES input_state =
+              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+          const D3D12_HEAP_PROPERTIES heap_properties = {
+              .Type = D3D12_HEAP_TYPE_DEFAULT,
+              .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+              .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+              .CreationNodeMask = 1u,
+              .VisibleNodeMask = 1u,
+          };
+          // Zero-filled committed inputs at half the display size: R32_FLOAT depth (the format the add-on shares, M4a)
+          // and R16G16_FLOAT motion.
+          const auto create_input = [&](DXGI_FORMAT input_format, Microsoft::WRL::ComPtr<ID3D12Resource>* input) {
+            const D3D12_RESOURCE_DESC input_desc = {
+                .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                .Alignment = 0u,
+                .Width = render_width,
+                .Height = render_height,
+                .DepthOrArraySize = 1u,
+                .MipLevels = 1u,
+                .Format = input_format,
+                .SampleDesc = {.Count = 1u, .Quality = 0u},
+                .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                .Flags = D3D12_RESOURCE_FLAG_NONE,
+            };
+            return presenter.device->CreateCommittedResource(&heap_properties, D3D12_HEAP_FLAG_NONE, &input_desc, input_state,
+                                                             nullptr, IID_PPV_ARGS(input->GetAddressOf()));
+          };
+          Microsoft::WRL::ComPtr<ID3D12Resource> depth;
+          Microsoft::WRL::ComPtr<ID3D12Resource> motion;
+          if (SUCCEEDED(fsr_hr) && ffx_result == FFX_API_RETURN_OK) {
+            fsr_hr = create_input(DXGI_FORMAT_R32_FLOAT, &depth);
+          }
+          if (SUCCEEDED(fsr_hr) && ffx_result == FFX_API_RETURN_OK) {
+            fsr_hr = create_input(DXGI_FORMAT_R16G16_FLOAT, &motion);
+          }
+          // The prepare dispatch is recorded on its own list and executed on the presenter queue before the present.
+          Microsoft::WRL::ComPtr<ID3D12CommandAllocator> prepare_allocator;
+          Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> prepare_list;
+          Microsoft::WRL::ComPtr<ID3D12Fence> prepare_fence;
+          const falcom_framegen::UniqueHandle prepare_event(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+          uint64_t prepare_fence_value = 0u;
+          if (SUCCEEDED(fsr_hr) && ffx_result == FFX_API_RETURN_OK) {
+            fsr_hr = presenter.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                              IID_PPV_ARGS(prepare_allocator.GetAddressOf()));
+          }
+          if (SUCCEEDED(fsr_hr) && ffx_result == FFX_API_RETURN_OK) {
+            fsr_hr = presenter.device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, prepare_allocator.Get(), nullptr,
+                                                         IID_PPV_ARGS(prepare_list.GetAddressOf()));
+          }
+          if (SUCCEEDED(fsr_hr) && ffx_result == FFX_API_RETURN_OK) {
+            fsr_hr = prepare_list->Close();
+          }
+          if (SUCCEEDED(fsr_hr) && ffx_result == FFX_API_RETURN_OK) {
+            fsr_hr = presenter.device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(prepare_fence.GetAddressOf()));
+          }
+          if (FAILED(fsr_hr) || ffx_result != FFX_API_RETURN_OK) {
+            std::printf("[fsrfg] FAIL fsr setup hr=0x%08lx ffx=%u failure=%s\n", static_cast<unsigned long>(fsr_hr), ffx_result,
+                        presenter.failure.c_str());
+          } else {
+            FsrDispatchCounter counter;
+            counter.dispatch = ffx.dispatch;
+            counter.context = &frame_generation_context;
+            ffxReturnCode_t first_configure_failure = FFX_API_RETURN_OK;
+            ffxReturnCode_t first_prepare_failure = FFX_API_RETURN_OK;
+            uint32_t enabled_frames = 0u;
+            const auto frame_period = std::chrono::microseconds((base_fps == 0u ? 0u : 1000000u / base_fps));
+            auto next_frame_start = std::chrono::steady_clock::now();
+            const auto fsr_frame = [&](uint32_t frame, FrameStage stage) {
+              if (stage == FrameStage::BEFORE_RENDER) {
+                // FFX has no Reflex limiter: the real frame rate is capped here so generated frames fit between real ones.
+                if (base_fps != 0u) {
+                  std::this_thread::sleep_until(next_frame_start);
+                  next_frame_start += frame_period;
+                }
+                return;
+              }
+              if (stage != FrameStage::BEFORE_PRESENT) return;
+              const bool enabled = frame + 1u >= FSRFG_WARMUP_FRAMES;
+              if (enabled) {
+                enabled_frames += 1u;
+              }
+              ffxConfigureDescFrameGeneration configure = {
+                  .header = {.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION, .pNext = nullptr},
+                  .swapChain = presenter.swapchain.Get(),
+                  .presentCallback = nullptr,
+                  .presentCallbackUserContext = nullptr,
+                  .frameGenerationCallback = [](ffxDispatchDescFrameGeneration* params, void* user_context) -> ffxReturnCode_t {
+                    auto* dispatch_counter = static_cast<FsrDispatchCounter*>(user_context);
+                    const ffxReturnCode_t dispatch_result = dispatch_counter->dispatch(dispatch_counter->context, &params->header);
+                    if (dispatch_result == FFX_API_RETURN_OK) {
+                      dispatch_counter->dispatched.fetch_add(1u, std::memory_order_relaxed);
+                    } else {
+                      uint32_t expected = FFX_API_RETURN_OK;
+                      dispatch_counter->first_failure.compare_exchange_strong(expected, dispatch_result);
+                      dispatch_counter->failed.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    return dispatch_result;
+                  },
+                  .frameGenerationCallbackUserContext = &counter,
+                  .frameGenerationEnabled = enabled,
+                  .allowAsyncWorkloads = false,
+                  .HUDLessColor = ffxApiGetResourceDX12(presenter.shared_texture.Get(), FFX_API_RESOURCE_STATE_COMMON),
+                  .flags = 0u,
+                  .onlyPresentGenerated = false,
+                  .generationRect = {.left = 0, .top = 0, .width = static_cast<int32_t>(width), .height = static_cast<int32_t>(height)},
+                  .frameID = frame,
+              };
+              const ffxReturnCode_t configure_result = ffx.configure(&frame_generation_context, &configure.header);
+              if (configure_result != FFX_API_RETURN_OK && first_configure_failure == FFX_API_RETURN_OK) {
+                first_configure_failure = configure_result;
+              }
+              if (prepare_fence->GetCompletedValue() < prepare_fence_value) {
+                prepare_fence->SetEventOnCompletion(prepare_fence_value, prepare_event.get());
+                WaitForSingleObject(prepare_event.get(), INFINITE);
+              }
+              prepare_allocator->Reset();
+              prepare_list->Reset(prepare_allocator.Get(), nullptr);
+              ffxReturnCode_t prepare_result = FFX_API_RETURN_OK;
+              if (ffx_prepare_legacy) {
+#pragma FFX_PRAGMA_WARNING_PUSH
+#pragma FFX_PRAGMA_WARNING_DISABLE_DEPRECATIONS
+                ffxDispatchDescFrameGenerationPrepareCameraInfo camera_info = {
+                    .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO, .pNext = nullptr},
+                    .cameraPosition = {0.f, 0.f, 0.f},
+                    .cameraUp = {0.f, 1.f, 0.f},
+                    .cameraRight = {1.f, 0.f, 0.f},
+                    .cameraForward = {0.f, 0.f, 1.f},
+                };
+                ffxDispatchDescFrameGenerationPrepare prepare = {
+                    .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE, .pNext = &camera_info.header},
+                    .frameID = frame,
+                    .flags = 0u,
+                    .commandList = prepare_list.Get(),
+                    .renderSize = {.width = render_width, .height = render_height},
+                    .jitterOffset = {.x = 0.f, .y = 0.f},
+                    .motionVectorScale = {.x = 1.f, .y = 1.f},
+                    .frameTimeDelta = (base_fps == 0u ? 1.f : 1000.f / static_cast<float>(base_fps)),
+                    .unused_reset = false,
+                    .cameraNear = 0.1f,
+                    .cameraFar = 1000.f,
+                    .cameraFovAngleVertical = 1.0471976f,
+                    .viewSpaceToMetersFactor = 1.f,
+                    .depth = ffxApiGetResourceDX12(depth.Get(), FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ),
+                    .motionVectors = ffxApiGetResourceDX12(motion.Get(), FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ),
+                };
+                prepare_result = ffx.dispatch(&frame_generation_context, &prepare.header);
+#pragma FFX_PRAGMA_WARNING_POP
+              } else {
+                ffxDispatchDescFrameGenerationPrepareV2 prepare = {
+                    .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2, .pNext = nullptr},
+                    .frameID = frame,
+                    .flags = 0u,
+                    .commandList = prepare_list.Get(),
+                    .renderSize = {.width = render_width, .height = render_height},
+                    .jitterOffset = {.x = 0.f, .y = 0.f},
+                    .motionVectorScale = {.x = 1.f, .y = 1.f},
+                    .frameTimeDelta = (base_fps == 0u ? 1.f : 1000.f / static_cast<float>(base_fps)),
+                    .reset = frame + 1u == FSRFG_WARMUP_FRAMES,
+                    .cameraNear = 0.1f,
+                    .cameraFar = 1000.f,
+                    .cameraFovAngleVertical = 1.0471976f,
+                    .viewSpaceToMetersFactor = 1.f,
+                    .depth = ffxApiGetResourceDX12(depth.Get(), FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ),
+                    .motionVectors = ffxApiGetResourceDX12(motion.Get(), FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ),
+                    .cameraPosition = {0.f, 0.f, 0.f},
+                    .cameraUp = {0.f, 1.f, 0.f},
+                    .cameraRight = {1.f, 0.f, 0.f},
+                    .cameraForward = {0.f, 0.f, 1.f},
+                };
+                prepare_result = ffx.dispatch(&frame_generation_context, &prepare.header);
+              }
+              if (prepare_result != FFX_API_RETURN_OK && first_prepare_failure == FFX_API_RETURN_OK) {
+                first_prepare_failure = prepare_result;
+              }
+              prepare_list->Close();
+              std::array<ID3D12CommandList*, 1> prepare_lists = {prepare_list.Get()};
+              presenter.queue->ExecuteCommandLists(static_cast<UINT>(prepare_lists.size()), prepare_lists.data());
+              prepare_fence_value += 1u;
+              presenter.queue->Signal(prepare_fence.Get(), prepare_fence_value);
+            };
+            run_layout("fsrfg-present", windows, &presenter, fsr_frame);
+            const uint64_t dispatched = counter.dispatched.load();
+            const double dispatch_ratio = (enabled_frames > 0u ? static_cast<double>(dispatched) / enabled_frames : 0.0);
+            const bool pass = first_configure_failure == FFX_API_RETURN_OK && first_prepare_failure == FFX_API_RETURN_OK
+                              && counter.failed.load() == 0u && dispatch_ratio >= FSRFG_MIN_DISPATCH_RATIO;
+            std::printf("[fsrfg] %s enabled_frames=%u dispatched=%llu ratio=%.2f callback_failures=%llu first_callback_failure=%u "
+                        "first_configure_failure=%u first_prepare_failure=%u prepare=%s hdr10=%d\n",
+                        (pass ? "PASS" : "FAIL"), enabled_frames, static_cast<unsigned long long>(dispatched), dispatch_ratio,
+                        static_cast<unsigned long long>(counter.failed.load()), counter.first_failure.load(),
+                        first_configure_failure, first_prepare_failure, (ffx_prepare_legacy ? "legacy" : "v2"),
+                        static_cast<int>(hdr10));
+          }
+          // Teardown: FG off, FG context, wait for the swapchain's queued presents, swapchain context, then the swapchain.
+          falcom_framegen::WaitPresenterIdle(&presenter);
+          if (frame_generation_context != nullptr) {
+            ffxConfigureDescFrameGeneration disable = {
+                .header = {.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION, .pNext = nullptr},
+                .swapChain = presenter.swapchain.Get(),
+                .frameGenerationEnabled = false,
+            };
+            ffx.configure(&frame_generation_context, &disable.header);
+            ffx.destroy_context(&frame_generation_context, nullptr);
+          }
+          if (swapchain_context != nullptr) {
+            ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 wait_for_presents = {
+                .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12, .pNext = nullptr},
+            };
+            ffx.dispatch(&swapchain_context, &wait_for_presents.header);
+            ffx.destroy_context(&swapchain_context, nullptr);
+          }
+          presenter.swapchain.Reset();
+          if (streamline_factory != nullptr) {
+            // Back to Streamline on the same device and queue, as the add-on does when the mode returns to DLSS-G.
+            const HRESULT return_hr = falcom_framegen::CreatePresenterSwapchain(streamline_factory.Get(), windows.presenter_hwnd,
+                                                                                width, height, format, color_space, &presenter);
+            std::printf("[fsrfg] INFO return to streamline swapchain hr=0x%08lx\n", static_cast<unsigned long>(return_hr));
+            if (SUCCEEDED(return_hr)) {
+              seconds = 2u;
+              run_layout("fsrfg-streamline-after", windows, &presenter, no_frame_hook);
+              seconds = case_seconds;
+            }
+            presenter.swapchain.Reset();
+            std::printf("[fsrfg] INFO slShutdown skipped (Q10)\n");
+          }
+        }
+        if (rr_alive) {
+          const NVSDK_NGX_Result rr_release = rr_shutdown(&rr, true, false);
+          std::printf("[fsrfg] INFO rr release-only teardown result=0x%08x\n", static_cast<uint32_t>(rr_release));
+        }
+      }
+      destroy_layout_windows(windows);
     }
   }
   return 0;

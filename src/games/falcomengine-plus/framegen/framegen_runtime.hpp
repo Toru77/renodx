@@ -74,6 +74,8 @@ struct FfxRuntime {
   PfnFfxCreateContext create_context = nullptr;
   PfnFfxDestroyContext destroy_context = nullptr;
   PfnFfxQuery query = nullptr;
+  PfnFfxConfigure configure = nullptr;
+  PfnFfxDispatch dispatch = nullptr;
   std::filesystem::path directory;
   std::string failure;
 };
@@ -256,7 +258,10 @@ inline FfxRuntime LoadFfx(const std::filesystem::path& dll_directory, bool prelo
   runtime.create_context = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(runtime.module, "ffxCreateContext"));
   runtime.destroy_context = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(runtime.module, "ffxDestroyContext"));
   runtime.query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(runtime.module, "ffxQuery"));
-  if (runtime.create_context == nullptr || runtime.destroy_context == nullptr || runtime.query == nullptr) {
+  runtime.configure = reinterpret_cast<PfnFfxConfigure>(GetProcAddress(runtime.module, "ffxConfigure"));
+  runtime.dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(runtime.module, "ffxDispatch"));
+  if (runtime.create_context == nullptr || runtime.destroy_context == nullptr || runtime.query == nullptr
+      || runtime.configure == nullptr || runtime.dispatch == nullptr) {
     runtime.failure = "missing export in amd_fidelityfx_loader_dx12.dll";
   }
   return runtime;
