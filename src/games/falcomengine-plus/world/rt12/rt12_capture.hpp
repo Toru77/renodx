@@ -1188,7 +1188,7 @@ inline void OnGcPresent(reshade::api::device* device, reshade::api::command_queu
   using DS = reshade::api::shader_stage;
   using DT = reshade::api::descriptor_type;
   const bool switch_on = bvh::g_gpu_capture.enabled.load(std::memory_order_relaxed);
-  const bool dxr_on = g_rt12_enabled.load(std::memory_order_relaxed);
+  const bool dxr_on = Rt12Wanted();
   const bool dxr_ok = g_rt12 && g_rt12->device == device && !g_rt12->failed && !g_rt12->stuck;
   // The state belongs to an earlier DXR state whose device is gone: no graphics call on its objects. Leaked on purpose.
   if (g_rt12_gc && g_rt12 && g_rt12_gc->owner != g_rt12.get()) {
@@ -1207,7 +1207,7 @@ inline void OnGcPresent(reshade::api::device* device, reshade::api::command_queu
       if (!switch_on) {
         why = "switch off";
       } else if (!dxr_on) {
-        why = "dxr off";
+        why = (g_rt12_enabled.load(std::memory_order_relaxed) ? "pt off" : "dxr off");
       }
       TeardownGc(device, why);
       std::lock_guard lock(g_gc_panel_mutex);

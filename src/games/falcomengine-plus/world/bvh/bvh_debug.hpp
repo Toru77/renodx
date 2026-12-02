@@ -301,7 +301,13 @@ inline void ApplyBvhInputs() {
   const bool demand = RtBvhDemanded();
   const bool scan_setting = g_pool.scan_active_setting > 0.5f;
   const bool diagnostic = scan_setting || g_bvh_debug.mode.load(std::memory_order_relaxed) != 0;
-  g_bvh_debug.inputs.store(demand ? 2 : (diagnostic ? 1 : 0), std::memory_order_relaxed);
+  const int bvh_inputs = (demand ? 2 : (diagnostic ? 1 : 0));
+  if (g_bvh_debug.inputs.exchange(bvh_inputs, std::memory_order_relaxed) != 0 && bvh_inputs == 0) {
+    // No BVH consumer is left: release the pool, the D3D11 bindless mirrors and (in UpdateLiveBvh, this present) the
+    // live store; no module lock is held here. Never fires at DLL attach, where inputs is still 0.
+    ResetWorldPool();
+    g_live_bvh.reset_requested.store(true, std::memory_order_relaxed);
+  }
   const bool deform_setting = g_deform_live.enabled_setting > 0.5f;
   auto store = [](std::atomic_bool& flag, bool value) {
     if (flag.load(std::memory_order_relaxed) != value) {

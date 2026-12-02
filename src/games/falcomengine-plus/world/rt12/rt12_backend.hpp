@@ -633,6 +633,11 @@ inline std::atomic<bool> g_rt12_enabled{true};  // the panel switch (session onl
 inline std::atomic_uint64_t g_rt12_generation{0u};
 inline std::unique_ptr<Rt12State> g_rt12;  // one D3D11 device in this game
 
+// The DXR state lives only while the panel switch is on and Path Traced GI requests the scene (both present handlers).
+inline bool Rt12Wanted() {
+  return g_rt12_enabled.load(std::memory_order_relaxed) && rtxdi::SceneRequested();
+}
+
 struct Rt12Panel {  // copied under g_rt12_panel_mutex for the panel and the JSON; written on the render thread
   Rt12Reason reason = Rt12Reason::Off;
   std::string failed_stage;
@@ -1872,13 +1877,15 @@ inline bool SubmitPresent(Rt12State& s, const bvh::BvhDeviceData* data, const st
 // Called once per present, after UpdateLiveBvh (10.6).
 inline void OnPresent(reshade::api::device* device) {
 #if defined(_WIN32)
-  if (!g_rt12_enabled.load(std::memory_order_relaxed)) {
-    if (g_rt12) TeardownRt12("switch off");
+  if (!Rt12Wanted()) {
+    if (g_rt12) {
+      TeardownRt12(g_rt12_enabled.load(std::memory_order_relaxed) ? "pt off" : "switch off");
+    }
     UpdatePanel([](Rt12Panel& p) { p.reason = Rt12Reason::Off; });
     return;
   }
   if (!g_rt12) {
-    if (rtxdi::SceneRequested()) CreateRt12(device);
+    CreateRt12(device);
     return;
   }
   Rt12State& s = *g_rt12;
