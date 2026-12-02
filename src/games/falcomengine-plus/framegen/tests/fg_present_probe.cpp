@@ -66,16 +66,6 @@ constexpr uint32_t DLSSG_DEFAULT_BASE_FPS = 60u;
 constexpr uint32_t FSRFG_WARMUP_FRAMES = 8u;
 constexpr double FSRFG_MIN_DISPATCH_RATIO = 0.9;
 
-// The FFX swapchain calls the frame generation callback, possibly on its own thread; the probe forwards it to
-// ffxDispatch on the frame generation context (as AMD's samples do) and counts the results.
-struct FsrDispatchCounter {
-  PfnFfxDispatch dispatch = nullptr;
-  ffxContext* context = nullptr;
-  std::atomic<uint64_t> dispatched{0u};
-  std::atomic<uint64_t> failed{0u};
-  std::atomic<uint32_t> first_failure{FFX_API_RETURN_OK};
-};
-
 // Points in a probe frame where a case's per-frame hook runs (see run_layout).
 enum class FrameStage : uint8_t { BEFORE_RENDER,
                                   BEFORE_PRESENT,
@@ -1912,7 +1902,7 @@ int wmain(int argc, wchar_t* argv[]) {
             std::printf("[fsrfg] FAIL fsr setup hr=0x%08lx ffx=%u failure=%s\n", static_cast<unsigned long>(fsr_hr), ffx_result,
                         presenter.failure.c_str());
           } else {
-            FsrDispatchCounter counter;
+            falcom_framegen::FfxDispatchCounter counter;
             counter.dispatch = ffx.dispatch;
             counter.context = &frame_generation_context;
             ffxReturnCode_t first_configure_failure = FFX_API_RETURN_OK;
@@ -1939,18 +1929,7 @@ int wmain(int argc, wchar_t* argv[]) {
                   .swapChain = presenter.swapchain.Get(),
                   .presentCallback = nullptr,
                   .presentCallbackUserContext = nullptr,
-                  .frameGenerationCallback = [](ffxDispatchDescFrameGeneration* params, void* user_context) -> ffxReturnCode_t {
-                    auto* dispatch_counter = static_cast<FsrDispatchCounter*>(user_context);
-                    const ffxReturnCode_t dispatch_result = dispatch_counter->dispatch(dispatch_counter->context, &params->header);
-                    if (dispatch_result == FFX_API_RETURN_OK) {
-                      dispatch_counter->dispatched.fetch_add(1u, std::memory_order_relaxed);
-                    } else {
-                      uint32_t expected = FFX_API_RETURN_OK;
-                      dispatch_counter->first_failure.compare_exchange_strong(expected, dispatch_result);
-                      dispatch_counter->failed.fetch_add(1u, std::memory_order_relaxed);
-                    }
-                    return dispatch_result;
-                  },
+                  .frameGenerationCallback = &falcom_framegen::ForwardFrameGenerationDispatch,
                   .frameGenerationCallbackUserContext = &counter,
                   .frameGenerationEnabled = enabled,
                   .allowAsyncWorkloads = false,

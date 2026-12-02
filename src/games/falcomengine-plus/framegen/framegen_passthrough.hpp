@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <format>
@@ -29,12 +30,17 @@
 #include "./nvidia/streamline/include/sl_dlss_g.h"
 #include "./nvidia/streamline/include/sl_pcl.h"
 #include "./nvidia/streamline/include/sl_reflex.h"
+#include "./amd/ffx/api/include/dx12/ffx_api_dx12.h"
+#include "./amd/ffx/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
 
 namespace falcom_framegen::passthrough {
 
 inline constexpr wchar_t CHILD_WINDOW_CLASS[] = L"FalcomFramegenPresenter";
 
-inline float g_framegen_mode = 0.f;  // 0 = off, 1 = presenter only (test), 2 = DLSS Frame Generation
+inline float g_framegen_mode = 0.f;  // 0 = off, 1 = presenter only (test), 2 = DLSS Frame Generation, 3 = FSR Frame Generation
+
+inline bool DlssgRequested() { return g_framegen_mode >= 1.5f && g_framegen_mode < 2.5f; }
+inline bool FsrfgRequested() { return g_framegen_mode >= 2.5f; }
 inline float g_dlssg_multiplier = 0.f;  // 0 = 2x, 1 = 3x, 2 = 4x, 3 = dynamic
 inline float g_presenter_vsync = 1.f;
 inline float g_presenter_view = 0.f;
@@ -67,6 +73,25 @@ inline const char* DlssgReasonName(DlssgReason reason) {
     case DlssgReason::ACTIVE:             return "active";
     case DlssgReason::OPTIONS_FAILED:     return "options_failed";
     case DlssgReason::STATUS_ERROR:       return "status_error";
+  }
+  return "unknown";
+}
+
+enum class FsrfgReason : uint8_t {
+  OFF,
+  FFX_FAILED,
+  WAITING_FOR_INPUTS,
+  ACTIVE,
+  DISPATCH_FAILED,
+};
+
+inline const char* FsrfgReasonName(FsrfgReason reason) {
+  switch (reason) {
+    case FsrfgReason::OFF:                return "off";
+    case FsrfgReason::FFX_FAILED:         return "ffx_failed";
+    case FsrfgReason::WAITING_FOR_INPUTS: return "waiting_for_inputs";
+    case FsrfgReason::ACTIVE:             return "active";
+    case FsrfgReason::DISPATCH_FAILED:    return "dispatch_failed";
   }
   return "unknown";
 }
@@ -145,6 +170,13 @@ struct Status {
   uint32_t dlssg_status_bits = 0u;
   int32_t dlssg_last_result = 0;
   std::string dlssg_failure;
+  FsrfgReason fsrfg_reason = FsrfgReason::OFF;
+  uint64_t fsrfg_dispatched = 0u;
+  uint64_t fsrfg_failed = 0u;
+  uint32_t fsrfg_first_failure = 0u;
+  uint32_t fsrfg_configure_result = 0u;
+  uint32_t fsrfg_prepare_result = 0u;
+  std::string fsrfg_failure;
 };
 
 // A frame-generation input: a D3D11 texture shared through an NT handle and its counterpart on the presenter device.
@@ -231,6 +263,24 @@ struct State {
   bool reflex_low_latency = false;
   bool history_reset = true;
   DlssgReason logged_dlssg_reason = DlssgReason::OFF;
+  // M6: AMD FidelityFX frame generation on the presenter device and queue (M5). The loader is loaded on the first FSR
+  // request and stays loaded; the swapchain and FG contexts follow the presenter swapchain.
+  FfxRuntime ffx;
+  bool ffx_attempted = false;
+  bool ffx_ready = false;
+  bool swapchain_from_ffx = false;
+  ffxContext ffx_swapchain_context = nullptr;
+  ffxContext ffx_fg_context = nullptr;
+  FfxDispatchCounter ffx_counter;
+  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> ffx_prepare_allocator;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> ffx_prepare_list;
+  Microsoft::WRL::ComPtr<ID3D12Fence> ffx_prepare_fence;
+  UniqueHandle ffx_prepare_event;
+  uint64_t ffx_prepare_fence_value = 0u;
+  uint64_t ffx_frame_id = 0u;
+  std::chrono::steady_clock::time_point ffx_last_frame_time;
+  bool fsrfg_enabled = false;
+  FsrfgReason logged_fsrfg_reason = FsrfgReason::OFF;
   void* game_swapchain = nullptr;
   HWND game_hwnd = nullptr;
   HWND child_hwnd = nullptr;
@@ -259,8 +309,20 @@ inline LRESULT CALLBACK ChildWindowProc(HWND hwnd, UINT message, WPARAM w_param,
   return DefWindowProcW(hwnd, message, w_param, l_param);
 }
 
+// Reflex low latency belongs to DLSS-G only: it is switched off whenever DLSS-G is not the selected mode (Streamline
+// stays loaded, Q10).
+inline void ReflexOffUnlessDlssg(State* state) {
+  if (!state->reflex_low_latency || state->reflex_set_options == nullptr || DlssgRequested()) return;
+  sl::ReflexOptions reflex_options = {};
+  reflex_options.mode = sl::ReflexMode::eOff;
+  if (state->reflex_set_options(reflex_options) == sl::Result::eOk) {
+    state->reflex_low_latency = false;
+  }
+}
+
 // Releases everything tied to one game swapchain. The presenter device and queue stay (see State).
 inline void TeardownSwapchain(State* state) {
+  ReflexOffUnlessDlssg(state);
   // DLSS-G is switched off before its swapchain goes, as on a mode change; Streamline itself stays loaded (Q10).
   if (state->dlssg_on && state->dlssg_set_options != nullptr) {
     sl::DLSSGOptions off_options = {};
@@ -270,9 +332,31 @@ inline void TeardownSwapchain(State* state) {
   state->dlssg_on = false;
   state->complete_streak = 0u;
   state->history_reset = true;
+  state->fsrfg_enabled = false;
   if (state->presenter.swapchain != nullptr) {
     WaitPresenterIdle(&state->presenter);
   }
+  // FSR frame generation in the M5 order: generation off, its context, the swapchain's queued presents, the swapchain
+  // context; the swapchain reference is released below.
+  if (state->ffx_fg_context != nullptr) {
+    ffxConfigureDescFrameGeneration disable = {
+        .header = {.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION, .pNext = nullptr},
+        .swapChain = state->presenter.swapchain.Get(),
+        .frameGenerationEnabled = false,
+    };
+    state->ffx.configure(&state->ffx_fg_context, &disable.header);
+    state->ffx.destroy_context(&state->ffx_fg_context, nullptr);
+    state->ffx_fg_context = nullptr;
+  }
+  if (state->ffx_swapchain_context != nullptr) {
+    ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 wait_for_presents = {
+        .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12, .pNext = nullptr},
+    };
+    state->ffx.dispatch(&state->ffx_swapchain_context, &wait_for_presents.header);
+    state->ffx.destroy_context(&state->ffx_swapchain_context, nullptr);
+    state->ffx_swapchain_context = nullptr;
+  }
+  state->swapchain_from_ffx = false;
   state->presenter.swapchain.Reset();
   state->swapchain_from_streamline = false;
   state->presenter.shared_texture.Reset();
@@ -321,6 +405,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     if (g_state.child_hwnd != nullptr || g_state.presenter.swapchain != nullptr) {
       TeardownSwapchain(&g_state);
     }
+    ReflexOffUnlessDlssg(&g_state);
     g_state.failed = false;
     g_state.status.reason = Reason::OFF;
     return;
@@ -429,8 +514,11 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
                                  && g_state.game_hwnd == game_hwnd && g_state.status.width == width
                                  && g_state.status.height == height && g_state.status.format == format
                                  && g_state.status.color_space == color_space
-                                 && !(g_framegen_mode >= 1.5f && !g_state.streamline_attempted)
-                                 && g_state.swapchain_from_streamline == (g_state.streamline_factory != nullptr);
+                                 && !(DlssgRequested() && !g_state.streamline_attempted)
+                                 && !(FsrfgRequested() && !g_state.ffx_attempted)
+                                 && g_state.swapchain_from_ffx == (FsrfgRequested() && g_state.ffx_ready)
+                                 && g_state.swapchain_from_streamline
+                                        == (g_state.streamline_factory != nullptr && !(FsrfgRequested() && g_state.ffx_ready));
   if (!mirrors_swapchain) {
     TeardownSwapchain(&g_state);
     if (g_state.presenter.device == nullptr) {
@@ -497,7 +585,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     // DLSS-G requested: Streamline loads once from the add-on's folder, binds to the presenter device and is never shut
     // down (Q10). The presenting queue is recreated through Streamline's device proxy, the only queue DLSS-G tracks
     // (M1b). On any failure the presenter keeps presenting without frame generation.
-    if (g_framegen_mode >= 1.5f && !g_state.streamline_attempted) {
+    if (DlssgRequested() && !g_state.streamline_attempted) {
       g_state.streamline_attempted = true;
       const auto streamline_failed = [](DlssgReason reason, const std::string& failure) {
         g_state.status.dlssg_reason = reason;
@@ -579,6 +667,37 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
         }
       }
     }
+    // FSR requested: the FidelityFX loader loads once from the add-on's folder (signature-checked, no preload: M1b) and
+    // stays loaded. The prepare dispatch gets its own command list on the presenter device (M5).
+    if (FsrfgRequested() && !g_state.ffx_attempted) {
+      g_state.ffx_attempted = true;
+      g_state.ffx = LoadFfx({}, false);
+      HRESULT ffx_hr = (g_state.ffx.failure.empty() ? S_OK : E_FAIL);
+      if (SUCCEEDED(ffx_hr)) {
+        ffx_hr = g_state.presenter.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                                  IID_PPV_ARGS(g_state.ffx_prepare_allocator.GetAddressOf()));
+      }
+      if (SUCCEEDED(ffx_hr)) {
+        ffx_hr = g_state.presenter.device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, g_state.ffx_prepare_allocator.Get(),
+                                                             nullptr, IID_PPV_ARGS(g_state.ffx_prepare_list.GetAddressOf()));
+      }
+      if (SUCCEEDED(ffx_hr)) {
+        ffx_hr = g_state.ffx_prepare_list->Close();
+      }
+      if (SUCCEEDED(ffx_hr)) {
+        ffx_hr = g_state.presenter.device->CreateFence(0u, D3D12_FENCE_FLAG_NONE,
+                                                       IID_PPV_ARGS(g_state.ffx_prepare_fence.GetAddressOf()));
+      }
+      g_state.ffx_prepare_event.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+      g_state.ffx_ready = SUCCEEDED(ffx_hr) && g_state.ffx_prepare_event != nullptr;
+      if (g_state.ffx_ready) {
+        g_state.ffx_counter.dispatch = g_state.ffx.dispatch;
+        g_state.ffx_counter.context = &g_state.ffx_fg_context;
+      } else {
+        g_state.status.fsrfg_failure =
+            (g_state.ffx.failure.empty() ? std::format("prepare list hr=0x{:08x}", static_cast<uint32_t>(ffx_hr)) : g_state.ffx.failure);
+      }
+    }
     static const HMODULE window_module = [] {
       HMODULE module = nullptr;
       GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -607,17 +726,82 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       fail(Reason::WINDOW_FAILED, HRESULT_FROM_WIN32(GetLastError()));
       return;
     }
-    // Once Streamline is usable, the presenter swapchain always comes from its factory proxy; DLSS-G is then switched
-    // with slDLSSGSetOptions only.
-    IDXGIFactory2* const swapchain_factory =
-        (g_state.streamline_factory != nullptr ? g_state.streamline_factory.Get() : g_state.factory.Get());
-    HRESULT hr = CreatePresenterSwapchain(swapchain_factory, g_state.child_hwnd, width, height, format, color_space,
-                                          &g_state.presenter);
+    // Swapchain kind: FSR uses its frame interpolation swapchain on the System32 factory and the presenter queue (M5);
+    // otherwise Streamline's factory proxy once Streamline is usable (DLSS-G switched with slDLSSGSetOptions), else the
+    // plain factory.
+    const bool use_ffx = FsrfgRequested() && g_state.ffx_ready;
+    const bool use_streamline = !use_ffx && g_state.streamline_factory != nullptr;
+    HRESULT hr = S_OK;
+    if (use_ffx) {
+      DXGI_SWAP_CHAIN_DESC1 swapchain_desc = PresenterSwapchainDesc(g_state.factory.Get(), width, height, format, &g_state.presenter);
+      IDXGISwapChain4* ffx_swapchain = nullptr;
+      ffxCreateContextDescFrameGenerationSwapChainVersionDX12 swapchain_version = {
+          .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12, .pNext = nullptr},
+          .version = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION,
+      };
+      ffxCreateContextDescFrameGenerationSwapChainForHwndDX12 swapchain_create = {
+          .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12,
+                     .pNext = &swapchain_version.header},
+          .swapchain = &ffx_swapchain,
+          .hwnd = g_state.child_hwnd,
+          .desc = &swapchain_desc,
+          .fullscreenDesc = nullptr,
+          .dxgiFactory = g_state.factory.Get(),
+          .gameQueue = g_state.presenter.queue.Get(),
+      };
+      ffxReturnCode_t ffx_result = g_state.ffx.create_context(&g_state.ffx_swapchain_context, &swapchain_create.header, nullptr);
+      if (ffx_result == FFX_API_RETURN_OK) {
+        g_state.presenter.swapchain.Attach(ffx_swapchain);
+        hr = ApplyPresenterColorSpace(color_space, &g_state.presenter);
+      }
+      if (ffx_result == FFX_API_RETURN_OK && SUCCEEDED(hr)) {
+        // The games' depth is inverted (their DLSS init reports it); the camera module's reading is used once it has one.
+        bool depth_inverted = true;
+        {
+          const std::shared_lock camera_lock(camera::g_state.mutex);
+          if (camera::g_state.promotions != 0u) {
+            depth_inverted = camera::g_state.current.depth_inverted;
+          }
+        }
+        ffxCreateContextDescFrameGenerationVersion frame_generation_version = {
+            .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION, .pNext = nullptr},
+            .version = FFX_FRAMEGENERATION_VERSION,
+        };
+        ffxCreateBackendDX12Desc backend = {
+            .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12, .pNext = &frame_generation_version.header},
+            .device = g_state.presenter.device.Get(),
+        };
+        // The HUD-less input is a typeless texture; its view format is the back buffer's.
+        ffxCreateContextDescFrameGenerationHudless hudless_format = {
+            .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS, .pNext = &backend.header},
+            .hudlessBackBufferFormat = ffxApiGetSurfaceFormatDX12(format),
+        };
+        ffxCreateContextDescFrameGeneration frame_generation_create = {
+            .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, .pNext = &hudless_format.header},
+            .flags = (depth_inverted ? static_cast<uint32_t>(FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED) : 0u)
+                     | (color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                            ? static_cast<uint32_t>(FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE)
+                            : 0u),
+            .displaySize = {.width = width, .height = height},
+            .maxRenderSize = {.width = width, .height = height},
+            .backBufferFormat = ffxApiGetSurfaceFormatDX12(format),
+        };
+        ffx_result = g_state.ffx.create_context(&g_state.ffx_fg_context, &frame_generation_create.header, nullptr);
+      }
+      if (ffx_result != FFX_API_RETURN_OK) {
+        g_state.status.fsrfg_failure = std::format("ffxCreateContext result={}", ffx_result);
+        hr = E_FAIL;
+      }
+    } else {
+      IDXGIFactory2* const swapchain_factory = (use_streamline ? g_state.streamline_factory.Get() : g_state.factory.Get());
+      hr = CreatePresenterSwapchain(swapchain_factory, g_state.child_hwnd, width, height, format, color_space, &g_state.presenter);
+    }
     if (FAILED(hr)) {
       fail(Reason::SWAPCHAIN_FAILED, hr);
       return;
     }
-    g_state.swapchain_from_streamline = g_state.streamline_factory != nullptr;
+    g_state.swapchain_from_streamline = use_streamline;
+    g_state.swapchain_from_ffx = use_ffx;
     hr = CreateSharedFrame11(g_state.device11.Get(), width, height, format, &g_state.shared);
     if (SUCCEEDED(hr)) {
       hr = OpenSharedFrame(g_state.shared.texture_handle.get(), g_state.shared.fence_handle.get(), &g_state.presenter);
@@ -657,24 +841,26 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   }
   // Presenter view "HUD-less" (debug) shows this frame's replayed HUD-less image instead of the frame.
   const bool present_hudless = g_presenter_view >= 0.5f && g_state.inputs.replayed_frame == g_state.status.presented_frames
-                               && g_state.inputs.hudless.texture12 != nullptr && !g_state.dlssg_on;
+                               && g_state.inputs.hudless.texture12 != nullptr && !g_state.dlssg_on && !g_state.swapchain_from_ffx;
   ID3D12Resource* const present_source =
       (present_hudless ? g_state.inputs.hudless.texture12.Get() : g_state.presenter.shared_texture.Get());
+  // The frame's camera, taken once by whichever frame generation backend presents this frame.
+  const auto take_camera_frame = []() {
+    const std::unique_lock camera_lock(camera::g_state.mutex);
+    camera::Constants camera_frame = camera::g_state.current;
+    camera::g_state.current.fresh = false;
+    return camera_frame;
+  };
   // DLSS Frame Generation (Streamline, manual hooking, as in the M1b probe). The frame's token was taken at the end of
   // the previous present, where Reflex slept and the simulation-start marker was set.
   const bool streamline_ready = g_state.streamline_device != nullptr;
-  const bool dlssg_requested = g_framegen_mode >= 1.5f;
+  const bool dlssg_requested = DlssgRequested();
   sl::FrameToken* const frame_token = g_state.frame_token;
   const sl::ViewportHandle viewport(0u);
   g_state.dlssg_tagged = false;
-  if (streamline_ready && frame_token != nullptr) {
+  if (streamline_ready && g_state.swapchain_from_streamline && frame_token != nullptr) {
     auto& inputs = g_state.inputs;
-    camera::Constants camera_frame;
-    {
-      const std::unique_lock camera_lock(camera::g_state.mutex);
-      camera_frame = camera::g_state.current;
-      camera::g_state.current.fresh = false;
-    }
+    const camera::Constants camera_frame = take_camera_frame();
     g_state.pcl_set_marker(sl::PCLMarker::eSimulationEnd, *frame_token);
     g_state.pcl_set_marker(sl::PCLMarker::eRenderSubmitStart, *frame_token);
     const bool inputs_complete = dlssg_requested && camera_frame.fresh
@@ -804,6 +990,123 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     g_state.pcl_set_marker(sl::PCLMarker::eRenderSubmitEnd, *frame_token);
     g_state.pcl_set_marker(sl::PCLMarker::ePresentStart, *frame_token);
   }
+  // FSR Frame Generation (M5, prepare V2): configure every frame; the prepare dispatch runs on its own list on the
+  // presenter queue before the present; the swapchain's generation callback dispatches on the FG context. Enabling uses
+  // the same complete/incomplete streaks as DLSS-G.
+  if (g_state.swapchain_from_ffx) {
+    auto& inputs = g_state.inputs;
+    const camera::Constants camera_frame = take_camera_frame();
+    const bool inputs_complete = camera_frame.fresh && inputs.replayed_frame == g_state.status.presented_frames
+                                 && inputs.hudless.texture12 != nullptr && inputs.depth.texture12 != nullptr
+                                 && inputs.motion.texture12 != nullptr;
+    if (inputs_complete) {
+      g_state.complete_streak += 1u;
+      g_state.incomplete_streak = 0u;
+    } else {
+      g_state.incomplete_streak += 1u;
+      g_state.complete_streak = 0u;
+    }
+    const bool generation_enabled = (g_state.fsrfg_enabled ? g_state.incomplete_streak < DLSSG_DISABLE_STREAK
+                                                           : g_state.complete_streak >= DLSSG_ENABLE_STREAK);
+    if (generation_enabled && !g_state.fsrfg_enabled) {
+      g_state.history_reset = true;
+    }
+    g_state.fsrfg_enabled = generation_enabled;
+    g_state.ffx_frame_id += 1u;
+    FfxApiResource hudless_ffx = {};
+    if (inputs.hudless.texture12 != nullptr) {
+      hudless_ffx = ffxApiGetResourceDX12(inputs.hudless.texture12.Get(), FFX_API_RESOURCE_STATE_COMMON);
+      hudless_ffx.description.format = ffxApiGetSurfaceFormatDX12(g_state.status.format);
+    }
+    ffxConfigureDescFrameGeneration configure = {
+        .header = {.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION, .pNext = nullptr},
+        .swapChain = g_state.presenter.swapchain.Get(),
+        .presentCallback = nullptr,
+        .presentCallbackUserContext = nullptr,
+        .frameGenerationCallback = &ForwardFrameGenerationDispatch,
+        .frameGenerationCallbackUserContext = &g_state.ffx_counter,
+        .frameGenerationEnabled = generation_enabled,
+        .allowAsyncWorkloads = false,
+        .HUDLessColor = hudless_ffx,
+        .flags = 0u,
+        .onlyPresentGenerated = false,
+        .generationRect = {.left = 0, .top = 0, .width = static_cast<int32_t>(g_state.status.width),
+                           .height = static_cast<int32_t>(g_state.status.height)},
+        .frameID = g_state.ffx_frame_id,
+    };
+    g_state.status.fsrfg_configure_result = g_state.ffx.configure(&g_state.ffx_fg_context, &configure.header);
+    if (inputs_complete) {
+      if (g_state.ffx_prepare_fence->GetCompletedValue() < g_state.ffx_prepare_fence_value) {
+        g_state.ffx_prepare_fence->SetEventOnCompletion(g_state.ffx_prepare_fence_value, g_state.ffx_prepare_event.get());
+        WaitForSingleObject(g_state.ffx_prepare_event.get(), INFINITE);
+      }
+      g_state.ffx_prepare_allocator->Reset();
+      g_state.ffx_prepare_list->Reset(g_state.ffx_prepare_allocator.Get(), nullptr);
+      const auto now = std::chrono::steady_clock::now();
+      const float frame_time_ms =
+          std::clamp(std::chrono::duration<float, std::milli>(now - g_state.ffx_last_frame_time).count(), 1.f, 100.f);
+      g_state.ffx_last_frame_time = now;
+      const auto render_width = static_cast<float>(inputs.depth.width);
+      const auto render_height = static_cast<float>(inputs.depth.height);
+      // The game's motion is in pixels (previous - current + jitter delta), so its scale is (1, 1); the jitter
+      // conversion matches the DLSS-G constants.
+      ffxDispatchDescFrameGenerationPrepareV2 prepare = {
+          .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2, .pNext = nullptr},
+          .frameID = g_state.ffx_frame_id,
+          .flags = 0u,
+          .commandList = g_state.ffx_prepare_list.Get(),
+          .renderSize = {.width = inputs.depth.width, .height = inputs.depth.height},
+          .jitterOffset = {.x = camera_frame.jitter_x_clip * render_width * 0.5f,
+                           .y = -camera_frame.jitter_y_clip * render_height * 0.5f},
+          .motionVectorScale = {.x = 1.f, .y = 1.f},
+          .frameTimeDelta = frame_time_ms,
+          .reset = g_state.history_reset,
+          .cameraNear = camera_frame.near_plane,
+          .cameraFar = camera_frame.far_plane,
+          .cameraFovAngleVertical = camera_frame.fov_y,
+          .viewSpaceToMetersFactor = 1.f,
+          .depth = ffxApiGetResourceDX12(inputs.depth.texture12.Get(), FFX_API_RESOURCE_STATE_COMMON),
+          .motionVectors = ffxApiGetResourceDX12(inputs.motion.texture12.Get(), FFX_API_RESOURCE_STATE_COMMON),
+          .cameraPosition = {camera_frame.position[0], camera_frame.position[1], camera_frame.position[2]},
+          .cameraUp = {camera_frame.up[0], camera_frame.up[1], camera_frame.up[2]},
+          .cameraRight = {camera_frame.right[0], camera_frame.right[1], camera_frame.right[2]},
+          .cameraForward = {camera_frame.forward[0], camera_frame.forward[1], camera_frame.forward[2]},
+      };
+      g_state.history_reset = false;
+      g_state.status.fsrfg_prepare_result = g_state.ffx.dispatch(&g_state.ffx_fg_context, &prepare.header);
+      g_state.ffx_prepare_list->Close();
+      std::array<ID3D12CommandList*, 1> prepare_lists = {g_state.ffx_prepare_list.Get()};
+      g_state.presenter.queue->ExecuteCommandLists(static_cast<UINT>(prepare_lists.size()), prepare_lists.data());
+      g_state.ffx_prepare_fence_value += 1u;
+      g_state.presenter.queue->Signal(g_state.ffx_prepare_fence.Get(), g_state.ffx_prepare_fence_value);
+    }
+  }
+  FsrfgReason fsrfg_reason = FsrfgReason::OFF;
+  if (FsrfgRequested()) {
+    if (!g_state.ffx_ready) {
+      fsrfg_reason = FsrfgReason::FFX_FAILED;
+    } else if (g_state.fsrfg_enabled) {
+      fsrfg_reason = (g_state.ffx_counter.failed.load(std::memory_order_relaxed) != 0u ? FsrfgReason::DISPATCH_FAILED
+                                                                                       : FsrfgReason::ACTIVE);
+    } else {
+      fsrfg_reason = FsrfgReason::WAITING_FOR_INPUTS;
+    }
+  }
+  g_state.status.fsrfg_reason = fsrfg_reason;
+  g_state.status.fsrfg_dispatched = g_state.ffx_counter.dispatched.load(std::memory_order_relaxed);
+  g_state.status.fsrfg_failed = g_state.ffx_counter.failed.load(std::memory_order_relaxed);
+  g_state.status.fsrfg_first_failure = g_state.ffx_counter.first_failure.load(std::memory_order_relaxed);
+  if (fsrfg_reason != g_state.logged_fsrfg_reason) {
+    g_state.logged_fsrfg_reason = fsrfg_reason;
+    reshade::log::message(
+        reshade::log::level::info,
+        std::format("[Falcom Engine+] [framegen] FSR FG {} dispatched={} failed={} first_failure={} configure={} prepare={} "
+                    "failure={}",
+                    FsrfgReasonName(fsrfg_reason), g_state.status.fsrfg_dispatched, g_state.status.fsrfg_failed,
+                    g_state.status.fsrfg_first_failure, g_state.status.fsrfg_configure_result,
+                    g_state.status.fsrfg_prepare_result, g_state.status.fsrfg_failure)
+            .c_str());
+  }
   if (SUCCEEDED(present_hr)) {
     present_hr = PresentSharedFrame(present_source, g_state.shared.fence_value, (g_presenter_vsync >= 0.5f ? 1u : 0u),
                                     &g_state.presenter);
@@ -812,7 +1115,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     fail(Reason::PRESENT_FAILED, present_hr);
     return;
   }
-  if (streamline_ready) {
+  if (streamline_ready && g_state.swapchain_from_streamline) {
     if (frame_token != nullptr) {
       g_state.pcl_set_marker(sl::PCLMarker::ePresentEnd, *frame_token);
       if (g_state.dlssg_tagged) {
@@ -852,6 +1155,10 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
                                                                           : DlssgReason::WAITING_FOR_INPUTS);
     }
     g_state.status.dlssg_reason = dlssg_reason;
+  } else {
+    // Not presenting through Streamline this frame: no token is carried over; DLSS-G reports off.
+    g_state.frame_token = nullptr;
+    g_state.status.dlssg_reason = DlssgReason::OFF;
   }
   if (g_state.status.dlssg_reason != g_state.logged_dlssg_reason) {
     g_state.logged_dlssg_reason = g_state.status.dlssg_reason;

@@ -7,6 +7,7 @@
 #include <Windows.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cwchar>
 #include <filesystem>
@@ -38,6 +39,7 @@
 #include <wintrust.h>
 
 #include "./amd/ffx/api/include/ffx_api.h"
+#include "./amd/ffx/framegeneration/include/ffx_framegeneration.h"
 
 namespace falcom_framegen {
 
@@ -265,6 +267,29 @@ inline FfxRuntime LoadFfx(const std::filesystem::path& dll_directory, bool prelo
     runtime.failure = "missing export in amd_fidelityfx_loader_dx12.dll";
   }
   return runtime;
+}
+
+// The FFX frame interpolation swapchain calls the frame generation callback, possibly on its own thread. It is forwarded
+// to ffxDispatch on the frame generation context (as AMD's samples do) and counted (M5 probe, add-on M6).
+struct FfxDispatchCounter {
+  PfnFfxDispatch dispatch = nullptr;
+  ffxContext* context = nullptr;
+  std::atomic<uint64_t> dispatched{0u};
+  std::atomic<uint64_t> failed{0u};
+  std::atomic<uint32_t> first_failure{FFX_API_RETURN_OK};
+};
+
+inline ffxReturnCode_t ForwardFrameGenerationDispatch(ffxDispatchDescFrameGeneration* params, void* user_context) {
+  auto* const counter = static_cast<FfxDispatchCounter*>(user_context);
+  const ffxReturnCode_t dispatch_result = counter->dispatch(counter->context, &params->header);
+  if (dispatch_result == FFX_API_RETURN_OK) {
+    counter->dispatched.fetch_add(1u, std::memory_order_relaxed);
+  } else {
+    uint32_t expected = FFX_API_RETURN_OK;
+    counter->first_failure.compare_exchange_strong(expected, dispatch_result);
+    counter->failed.fetch_add(1u, std::memory_order_relaxed);
+  }
+  return dispatch_result;
 }
 
 }  // namespace falcom_framegen

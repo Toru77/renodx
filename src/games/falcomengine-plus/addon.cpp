@@ -17305,9 +17305,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .section = "Frame Generation",
         .tooltip = "Off = the game presents as usual. Presenter only = the final frame is presented through the add-on's own "
                    "D3D12 swapchain without generated frames (test). DLSS Frame Generation = NVIDIA DLSS-G through Streamline "
-                   "(RTX 40/50, Streamline DLLs next to the add-on); falls back to the presenter when unavailable. SDR and "
-                   "HDR10 only.",
-        .labels = {"Off", "Presenter only (test)", "DLSS Frame Generation"},
+                   "(RTX 40/50, Streamline DLLs next to the add-on). FSR Frame Generation = AMD FidelityFX frame generation "
+                   "(any DX12 GPU, FidelityFX loader and frame generation DLLs next to the add-on). Either falls back to the "
+                   "presenter when unavailable. SDR and HDR10 only.",
+        .labels = {"Off", "Presenter only (test)", "DLSS Frame Generation", "FSR Frame Generation"},
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenDlssgMultiplier",
@@ -17319,7 +17320,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "Generated frames per rendered frame, clamped to what the GPU supports (RTX 40: 2x). Dynamic uses DLSS "
                    "Multi Frame Generation's dynamic mode where supported, otherwise the highest multiplier.",
         .labels = {"2x", "3x", "4x", "Dynamic"},
-        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 1.5f; },
+        .is_visible = []() { return falcom_framegen::passthrough::DlssgRequested(); },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenPresenterVsync",
@@ -17397,6 +17398,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           if (!status.dlssg_failure.empty() || status.dlssg_status_bits != 0u) {
             ImGui::Text("DLSS-G failure: %s (result %d, status 0x%X)", status.dlssg_failure.c_str(), status.dlssg_last_result,
                         status.dlssg_status_bits);
+          }
+          ImGui::Text("FSR FG: %s, dispatched %llu, failed %llu (first %u), configure %u, prepare %u",
+                      falcom_framegen::passthrough::FsrfgReasonName(status.fsrfg_reason),
+                      static_cast<unsigned long long>(status.fsrfg_dispatched), static_cast<unsigned long long>(status.fsrfg_failed),
+                      status.fsrfg_first_failure, status.fsrfg_configure_result, status.fsrfg_prepare_result);
+          if (!status.fsrfg_failure.empty()) {
+            ImGui::Text("FSR FG failure: %s", status.fsrfg_failure.c_str());
           }
           return false;
         },
