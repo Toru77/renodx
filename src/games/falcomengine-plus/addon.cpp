@@ -17596,11 +17596,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                       falcom_framegen::passthrough::DlssgReasonName(status.dlssg_reason), status.dlssg_last_presented,
                       static_cast<unsigned long long>(status.dlssg_generated_presents), status.dlssg_frames_max,
                       (status.dlssg_dynamic_supported ? "yes" : "no"));
-          ImGui::Text("DLSS-G MFG: GPU architecture 0x%X, plug-in cap %s (max %u), provider %s %s%s%s",
+          ImGui::Text("DLSS-G MFG: GPU architecture 0x%X, plug-in cap %s (max %u), provider %s %s, midpoint %s%s%s",
                       status.mfg_architecture, falcom_framegen::mfg::PatchStateName(status.mfg_plugin),
                       status.mfg_plugin_maximum + 1u, falcom_framegen::mfg::PatchStateName(status.mfg_provider),
-                      status.mfg_provider_version.c_str(), (status.mfg_hold.empty() ? "" : ", held at 2x: "),
-                      status.mfg_hold.c_str());
+                      status.mfg_provider_version.c_str(), falcom_framegen::mfg::PatchStateName(status.mfg_midpoint),
+                      (status.mfg_hold.empty() ? "" : ", held at 2x: "), status.mfg_hold.c_str());
+          if (!status.mfg_midpoint_detail.empty()) {
+            ImGui::Text("DLSS-G midpoint fix: %s", status.mfg_midpoint_detail.c_str());
+          }
           if (!status.dlssg_failure.empty() || status.dlssg_status_bits != 0u) {
             ImGui::Text("DLSS-G failure: %s (result %d, status 0x%X)", status.dlssg_failure.c_str(), status.dlssg_last_result,
                         status.dlssg_status_bits);

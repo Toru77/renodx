@@ -352,6 +352,8 @@ struct Status {
   uint32_t mfg_plugin_maximum = 0u;                                // its compiled generated-frame maximum
   mfg::PatchState mfg_provider = mfg::PatchState::NOT_APPLICABLE;  // DLSS-G provider count check
   std::string mfg_provider_version;
+  mfg::PatchState mfg_midpoint = mfg::PatchState::NOT_APPLICABLE;  // M17: provider temporal kernel (midpoint fix)
+  std::string mfg_midpoint_detail;
   std::string mfg_hold;  // why RTX 40 is held at 2x ("" = not held)
   uint32_t dlssg_last_presented = 0u;
   uint64_t dlssg_generated_presents = 0u;
@@ -596,6 +598,8 @@ struct State {
   bool applied_dynamic = false;
   float applied_dynamic_target = 0.f;
   HMODULE mfg_provider_module = nullptr;  // provider whose version is in status.mfg_provider_version
+  HMODULE mfg_midpoint_module = nullptr;  // M17: provider whose temporal kernel was rewritten
+  bool mfg_midpoint_closed = false;       // M17: DLSS-G was turned on (kernels compiled): no later midpoint attempt
   bool applied_ui_recomposition = false;
   uint64_t applied_inputs_generation = 0u;
   bool reflex_low_latency = false;
@@ -1037,6 +1041,24 @@ inline void ReflexOffUnlessDlssg(State* state) {
   }
 }
 
+// M17: applies the RTX 40 midpoint fix once the plug-in cap and the provider check are lifted, until DLSS-G first turns
+// on (the provider compiles its kernels then). Retries only while the provider is not loaded or not filled in yet.
+// Present thread; Win32 calls only.
+inline void ApplyMidpointFix() {
+  auto& status = g_state.status;
+  if (g_state.mfg_midpoint_closed || status.mfg_plugin != mfg::PatchState::PATCHED
+      || (status.mfg_midpoint != mfg::PatchState::NOT_LOADED && status.mfg_midpoint != mfg::PatchState::NOT_READY)
+      || static_cast<mfg::PatchState>(mfg::g_provider_state.load(std::memory_order_acquire))
+             != mfg::PatchState::PATCHED) {
+    return;
+  }
+  const HMODULE provider = mfg::g_provider_module.load(std::memory_order_relaxed);
+  status.mfg_midpoint = mfg::PatchTemporalKernel(provider, &status.mfg_midpoint_detail);
+  if (status.mfg_midpoint == mfg::PatchState::PATCHED) {
+    g_state.mfg_midpoint_module = provider;
+  }
+}
+
 // Releases everything tied to one game swapchain. The presenter device and queue stay (see State).
 inline void TeardownSwapchain(State* state) {
   ReflexOffUnlessDlssg(state);
@@ -1317,10 +1339,12 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
         g_state.status.dlssg_failure = failure;
       };
       // MFG-1: RTX 40 (Ada) only. The plug-in cap is lifted after slInit loads the plug-ins and before slSetD3DDevice
-      // starts them; the provider's check when NGX loads it (notification) or right after slSetD3DDevice (already loaded).
+      // starts them; the provider's check when NGX loads it (notification) or right after slSetD3DDevice (already loaded);
+      // the midpoint fix right after, or lazily before DLSS-G first turns on.
       g_state.status.mfg_architecture = mfg::AdapterArchitecture(g_state.presenter.device->GetAdapterLuid());
       const bool mfg_ada = g_state.status.mfg_architecture == mfg::ARCHITECTURE_ADA;
       if (mfg_ada) {
+        g_state.status.mfg_midpoint = mfg::PatchState::NOT_LOADED;
         mfg::WatchProviderLoads();
       }
       g_state.streamline = LoadStreamline({}, &OnStreamlineLog, sl::LogLevel::eDefault);
@@ -1333,6 +1357,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
         const sl::Result device_result = g_state.streamline.set_d3d_device(g_state.presenter.device.Get());
         if (mfg_ada) {
           mfg::InspectLoadedProviders();
+          ApplyMidpointFix();
         }
         LUID luid = g_state.presenter.device->GetAdapterLuid();
         sl::AdapterInfo adapter_info = {};
@@ -1775,14 +1800,20 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     }
     // Options: on after DLSSG_ENABLE_STREAK complete frames, off after DLSSG_DISABLE_STREAK incomplete ones or when not
     // requested; reapplied when the multiplier, the Dynamic target or an input allocation changes. The multiplier is
-    // clamped to what Streamline reports. MFG-1: on RTX 40 more than one generated frame needs both lifts; until the
-    // provider's is confirmed (it may load only with the first frame-generation feature) DLSS-G runs at 2x.
+    // clamped to what Streamline reports. MFG-1: on RTX 40 more than one generated frame needs all three changes
+    // (plug-in cap, provider check, midpoint fix); until they are confirmed (the provider may load only with the first
+    // frame-generation feature) DLSS-G runs at 2x.
     if (g_state.status.mfg_architecture == mfg::ARCHITECTURE_ADA) {
       g_state.status.mfg_provider = static_cast<mfg::PatchState>(mfg::g_provider_state.load(std::memory_order_acquire));
+      ApplyMidpointFix();
       if (g_state.status.mfg_plugin != mfg::PatchState::PATCHED) {
         g_state.status.mfg_hold = std::format("Streamline plug-in cap {}", mfg::PatchStateName(g_state.status.mfg_plugin));
       } else if (g_state.status.mfg_provider != mfg::PatchState::PATCHED) {
         g_state.status.mfg_hold = std::format("DLSS-G provider check {}", mfg::PatchStateName(g_state.status.mfg_provider));
+      } else if (g_state.status.mfg_midpoint != mfg::PatchState::PATCHED) {
+        g_state.status.mfg_hold = std::format("DLSS-G midpoint fix {}", mfg::PatchStateName(g_state.status.mfg_midpoint));
+      } else if (mfg::g_provider_module.load(std::memory_order_relaxed) != g_state.mfg_midpoint_module) {
+        g_state.status.mfg_hold = "DLSS-G provider changed after the midpoint fix";
       } else {
         g_state.status.mfg_hold.clear();
       }
@@ -1819,6 +1850,15 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       options.enableUserInterfaceRecomposition = (ui_recomposition ? sl::Boolean::eTrue : sl::Boolean::eFalse);
       const sl::Result options_result = g_state.dlssg_set_options(viewport, options);
       if (options_result == sl::Result::eOk) {
+        if (want_on && !g_state.mfg_midpoint_closed) {
+          g_state.mfg_midpoint_closed = true;
+          if (g_state.status.mfg_architecture == mfg::ARCHITECTURE_ADA
+              && g_state.status.mfg_midpoint != mfg::PatchState::PATCHED) {
+            g_state.status.mfg_midpoint_detail =
+                std::format("{}{}DLSS-G turned on first: 2x until restart", g_state.status.mfg_midpoint_detail,
+                            (g_state.status.mfg_midpoint_detail.empty() ? "" : "; "));
+          }
+        }
         if (want_on && (!g_state.dlssg_on || g_state.applied_inputs_generation != inputs.generation || g_state.applied_ui_recomposition != ui_recomposition)) {
           g_state.history_reset = true;
         }
