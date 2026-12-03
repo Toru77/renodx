@@ -56,6 +56,7 @@ static const std::unordered_map<std::string_view, std::string_view> kSectionCate
     {"RTXDI Local", "Shadows"},
     {"RTXDI Sun", "Shadows"},
     {"RTXDI Shared", "Shadows"},
+    {"Extended Shadows", "Shadows"},
     {"GTVBAO", "Ambient Occlusion"},
     {"GTVBAO Temporal Accumulation", "Ambient Occlusion"},
     {"GTVBAO Spatial Filter", "Ambient Occlusion"},

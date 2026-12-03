@@ -59,6 +59,7 @@
 #include "./framegen/framegen_inputs.hpp"  // FG M3: HUD-less replay, depth and motion inputs
 #include "./framegen/framegen_camera.hpp"  // FG M4a: cb_scene camera for frame generation constants
 #include "./framegen/framegen_report.hpp"  // FG M7: debug report (Copy report)
+#include "./extended_shadows_diag.hpp"  // Extended Shadows: M0 diagnostics and M1 cube shadow maps
 
 namespace {
 
@@ -12476,6 +12477,7 @@ static void OnDrawnLightingShader(reshade::api::command_list* cmd_list) {
 }
 
 static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
+  falcom_extended_shadows::OnLightingDraw(cmd_list);
   PromoteRtxdiSceneBinding(cmd_list);
   // IMPORTANT: returning false would BYPASS the draw (skip it entirely).
   if (IsKai() && g_kai_hero_light_toggle > 0.5f) {
@@ -17325,6 +17327,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
       reshade::register_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
       reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
+      reshade::register_event<reshade::addon_event::draw>(falcom_extended_shadows::OnDraw);
+      reshade::register_event<reshade::addon_event::draw_indexed>(falcom_extended_shadows::OnDrawIndexed);
+      reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_extended_shadows::OnDrawOrDispatchIndirect);
+      reshade::register_event<reshade::addon_event::present>(falcom_extended_shadows::OnPresent);
+      reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_extended_shadows::OnDestroyPipeline);
+      reshade::register_event<reshade::addon_event::destroy_device>(falcom_extended_shadows::OnDestroyDevice);
       // HUD shaders: the companion's "hud" entries (games/falcomengine/addon.cpp).
       if (IsKai()) {
         falcom_framegen::camera::g_state.prev_view_proj_register = 85;
@@ -17365,6 +17373,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
       reshade::unregister_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
       reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
+      reshade::unregister_event<reshade::addon_event::draw>(falcom_extended_shadows::OnDraw);
+      reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_extended_shadows::OnDrawIndexed);
+      reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_extended_shadows::OnDrawOrDispatchIndirect);
+      reshade::unregister_event<reshade::addon_event::present>(falcom_extended_shadows::OnPresent);
+      reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_extended_shadows::OnDestroyPipeline);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_extended_shadows::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
       reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
       reshade::unregister_event<reshade::addon_event::update_buffer_region>(falcom_framegen::camera::OnUpdateBufferRegion);
@@ -17747,6 +17761,143 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         },
     });
   }
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    // Extended Shadows: M0 feasibility diagnostics and M1 cube shadow maps.
+    const auto extended_shadows_visible = []() { return IsSora1st() || IsSora2nd() || IsKai(); };
+    const auto extended_shadows_diagnostics_on = []() { return falcom_extended_shadows::g_diag_enabled >= 0.5f; };
+    const auto extended_shadows_probe_on = []() {
+      return falcom_extended_shadows::g_diag_enabled >= 0.5f && falcom_extended_shadows::g_probe_enabled >= 0.5f;
+    };
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowDiagEnabled",
+        .binding = &falcom_extended_shadows::g_diag_enabled,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "Enable Diagnostics",
+        .section = "Extended Shadows",
+        .tooltip = "Measurement only. Groups the shadow-map draws by depth target, counts the G-buffer pass, reads the lamp "
+                   "buffers back without stalls and times the shadow passes. Off = no per-frame work, queries or readbacks.",
+        .labels = {"Off", "On"},
+        .is_visible = extended_shadows_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowProbeEnabled",
+        .binding = &falcom_extended_shadows::g_probe_enabled,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "Fan-out GS Timing Probe",
+        .section = "Extended Shadows",
+        .tooltip = "On odd frames, re-issues every light-view shadow draw with a cull-all geometry shader built from its own "
+                   "vertex shader (nothing is rasterized). Even frames are the baseline; the GPU time difference is the cost.",
+        .labels = {"Off", "On"},
+        .is_enabled = extended_shadows_diagnostics_on,
+        .is_visible = extended_shadows_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowProbeFanout",
+        .binding = &falcom_extended_shadows::g_probe_fanout,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Probe Fan-out",
+        .section = "Extended Shadows",
+        .tooltip = "How many times each light-view draw is re-issued by the probe (6 = one cube map's faces).",
+        .min = 1.f,
+        .max = 6.f,
+        .format = "%d",
+        .is_enabled = extended_shadows_probe_on,
+        .is_visible = extended_shadows_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowProbeGroupLimit",
+        .binding = &falcom_extended_shadows::g_probe_group_limit,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Probe Group Limit",
+        .section = "Extended Shadows",
+        .tooltip = "Probe only shadow groups #0 to #N-1 in their order of first use this frame. 0 = all groups.",
+        .min = 0.f,
+        .max = 16.f,
+        .format = "%d",
+        .is_enabled = extended_shadows_probe_on,
+        .is_visible = extended_shadows_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowSceneTag",
+        .binding = &falcom_extended_shadows::g_scene_tag,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Scene Tag",
+        .section = "Extended Shadows",
+        .tooltip = "Written into the copied snapshot so interior and exterior readings can be told apart.",
+        .labels = std::vector<std::string>(falcom_extended_shadows::SCENE_TAG_NAMES.begin(),
+                                           falcom_extended_shadows::SCENE_TAG_NAMES.end()),
+        .is_visible = extended_shadows_visible,
+    });
+    // Extended Shadows M1: point-light cube shadow maps (independent of Enable Diagnostics).
+    const auto extended_shadows_cube_on = []() { return falcom_extended_shadows::g_cube_enabled >= 0.5f; };
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCubeEnabled",
+        .binding = &falcom_extended_shadows::g_cube_enabled,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "Cube Shadow Maps",
+        .section = "Extended Shadows",
+        .tooltip = "Renders depth cube maps for up to 4 nearby point lights from the game's own shadow-caster draws (re-drawn "
+                   "once through a geometry shader). Lighting does not use them yet: check the preview below. Off = no work.",
+        .labels = {"Off", "On"},
+        .is_visible = extended_shadows_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCubeDedup",
+        .binding = &falcom_extended_shadows::g_cube_dedup_enabled,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Skip Repeated Caster Draws",
+        .section = "Extended Shadows",
+        .tooltip = "Draws a caster that the game renders into several shadow maps only once. Turn off to check that no "
+                   "shadow-casting geometry goes missing from the preview.",
+        .labels = {"Off", "On"},
+        .is_enabled = extended_shadows_cube_on,
+        .is_visible = extended_shadows_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCubePreview",
+        .binding = &falcom_extended_shadows::g_cube_preview_enabled,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Cube Debug Preview",
+        .section = "Extended Shadows",
+        .tooltip = "Shows the six depth faces of one light slot in the Telemetry panel (near casters white, empty faces navy).",
+        .labels = {"Off", "On"},
+        .is_enabled = extended_shadows_cube_on,
+        .is_visible = extended_shadows_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCubePreviewSlot",
+        .binding = &falcom_extended_shadows::g_cube_preview_slot,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Preview Light Slot",
+        .section = "Extended Shadows",
+        .tooltip = "Which of the selected lights the preview shows (see the [Cube] slot lines).",
+        .min = 0.f,
+        .max = static_cast<float>(falcom_extended_shadows::MAX_CUBE_LIGHTS - 1u),
+        .format = "%d",
+        .is_enabled = [extended_shadows_cube_on]() {
+          return extended_shadows_cube_on() && falcom_extended_shadows::g_cube_preview_enabled >= 0.5f;
+        },
+        .is_visible = extended_shadows_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowTelemetry",
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .can_reset = false,
+        .label = "Telemetry",
+        .section = "Extended Shadows",
+        .on_draw = falcom_extended_shadows::DrawTelemetryPanel,
+        .is_visible = extended_shadows_visible,
+    });
+  }
   falcom_world::Use(fdw_reason, IsSora2nd());
   falcom_ui::Use(fdw_reason, &settings);
   if (fdw_reason == DLL_PROCESS_ATTACH) {
@@ -17754,12 +17905,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   }
   if (fdw_reason == DLL_PROCESS_DETACH) {
     renodx::utils::pipeline::UnregisterOnInitCallback(OnInitPipelineCapture);
+    renodx::utils::pipeline::UnregisterOnInitCallback(falcom_extended_shadows::OnInitPipeline);
     renodx::utils::pipeline::UnregisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
     renodx::utils::command_action::Unregister(falcom_world::rt12::ForwardEnvDrawCallback{});
   }
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
   if (fdw_reason == DLL_PROCESS_ATTACH) {
     renodx::utils::pipeline::RegisterOnInitCallback(OnInitPipelineCapture);
+    renodx::utils::pipeline::RegisterOnInitCallback(falcom_extended_shadows::OnInitPipeline);
     // A74 M1.6: utils::pipeline only accepts callbacks once mods::shader::Use has attached it.
     if (falcom_world::g_state.supported && (falcom_world::HookOffMask() & 128u) == 0u) {
       renodx::utils::pipeline::RegisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);

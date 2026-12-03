@@ -241,6 +241,13 @@ The Sora 1st sky pass has a game-specific pixel-shader override. Its shader is i
 
 **Code:** [`games/sora1st/sky`](games/sora1st/sky/).
 
+#### Extended Shadows (raster point-light cube shadow maps)
+
+Extended Shadows measures the game's shadow passes and lamp buffers, and renders depth cube maps for up to four nearby unshadowed point lights without ray tracing. Each light-view shadow draw is re-issued with `cb_shadow` replaced by an identity matrix, and a geometry shader culls triangles by light radius and fans them out to the touched faces of a D16 cube-map array. Rigid casters accumulate over a short frame window while other casters are drawn every frame, and a panel preview shows the selected light's six faces.
+
+**Code:** [`extended_shadows_diag.hpp`](extended_shadows_diag.hpp), settings in [`addon.cpp`](addon.cpp).
+**Inputs:** light-view shaders classified with [`world/contract/shader_contract.hpp`](world/contract/shader_contract.hpp); lamp records from t11/t12 as laid out in [`world/game_lights.hpp`](world/game_lights.hpp).
+
 ## Shared game resources
 
 The addon captures resources from specific game shader bindings and draw events; a register number alone is not enough to identify a resource. Capture and validation logic is in [`addon.cpp`](addon.cpp) and [`world/capture`](world/capture/).
