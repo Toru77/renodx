@@ -2867,6 +2867,9 @@ renodx::mods::shader::CustomShaders custom_shaders = {
 
 // ----------- Settings -----------
 
+// Declared ahead of the table: the Settings Mode callback resets frame generation rows defined below it.
+static void ResetFrameGenAdvancedSettings();
+
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .key = "SettingsMode",
@@ -2893,6 +2896,7 @@ renodx::utils::settings::Settings settings = {
                 s->Write();
               }
             }
+            ResetFrameGenAdvancedSettings();
           }
         },
         .is_global = true,
@@ -7846,7 +7850,44 @@ renodx::utils::settings::Settings settings = {
 
 // ----------- GTVBAO Backend � implementation -----------
 
+// Value-level filtering for the frame generation mode combo: DLSS-G is offered only on RTX 40/50.
+static bool SettingValueAllowed(const renodx::utils::settings::Setting* setting, int value) {
+  if (setting == nullptr || setting->key != "FrameGenPresenter") return true;
+  switch (value) {
+    case 0: return true;
+    case 1: return IsAdvancedSettingsMode();
+    case 2: return falcom_framegen::passthrough::GpuAllowsDlssg();
+    case 3: return true;
+    default: return true;
+  }
+}
+
 #include "./settings_ui.h"
+
+// Basic mode hides the frame generation tuning rows; reset them so a later Advanced session starts from defaults. The
+// controls that remain in Basic (mode, multiplier, Dynamic target) are kept, and a saved "Presenter only" selection is
+// normalised to Off. Both callers reach this without holding the settings lock.
+static void ResetFrameGenAdvancedSettings() {
+  const std::unique_lock lock(renodx::utils::mutex::global_mutex);
+  for (auto* s : settings) {
+    if (s->section != "Frame Generation") continue;
+    if (s->key.empty() || !s->can_reset || s->is_global) continue;
+    if (s->value_type >= renodx::utils::settings::SettingValueType::BUTTON) continue;
+    if (s->key == "FrameGenPresenter" || s->key == "FrameGenDlssgMultiplier"
+        || s->key == "FrameGenDlssgDynamicTarget") {
+      continue;
+    }
+    s->Set(s->default_value)->Write();
+  }
+  if (falcom_framegen::passthrough::g_framegen_mode >= 0.5f
+      && falcom_framegen::passthrough::g_framegen_mode < 1.5f) {
+    for (auto* s : settings) {
+      if (s->key != "FrameGenPresenter") continue;
+      s->Set(0.f)->Write();
+      break;
+    }
+  }
+}
 
 static void OnInitDevice(reshade::api::device* device) {
   reshade::log::message(reshade::log::level::info, "[sora-vanillaplus] Device init � addon loaded.");
@@ -9246,6 +9287,26 @@ static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
                       const reshade::api::rect*, const reshade::api::rect*,
                       uint32_t, const reshade::api::rect*) {
   falcom_framegen::passthrough::OnPresent(sc);
+  // D2: DLSS Frame Generation is offered only on RTX 40/50. Once the adapter is known, a saved DLSS selection on any
+  // other GPU moves to FSR once so the mode still generates frames, and the INI is updated to match.
+  static bool s_fg_gpu_migrated = false;
+  if (!s_fg_gpu_migrated
+      && falcom_framegen::passthrough::g_gpu_kind.load(std::memory_order_relaxed)
+             != static_cast<uint32_t>(falcom_framegen::passthrough::GpuKind::UNKNOWN)) {
+    s_fg_gpu_migrated = true;
+    if (!falcom_framegen::passthrough::GpuAllowsDlssg()
+        && falcom_framegen::passthrough::g_framegen_mode >= 1.5f
+        && falcom_framegen::passthrough::g_framegen_mode < 2.5f) {
+      const std::unique_lock lock(renodx::utils::mutex::global_mutex);
+      for (auto* s : settings) {
+        if (s->key != "FrameGenPresenter") continue;
+        s->Set(3.f)->Write();
+        break;
+      }
+      falcom_framegen::passthrough::NoteLog(
+          "DLSS Frame Generation needs an RTX 40/50 GPU; switched the mode to FSR Frame Generation");
+    }
+  }
   falcom_framegen::inputs::OnPresent();
   auto* dev = queue->get_device();
   auto* cl = queue->get_immediate_command_list();
@@ -9392,6 +9453,7 @@ static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
           s->Write();
         }
       }
+      ResetFrameGenAdvancedSettings();
     }
   }
 
@@ -17332,9 +17394,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .section = "Frame Generation",
         .tooltip = "Off = the game presents as usual. Presenter only = the final frame is presented through the add-on's own "
                    "D3D12 swapchain without generated frames (test). DLSS Frame Generation = NVIDIA DLSS-G through Streamline "
-                   "(RTX 40/50, Streamline DLLs next to the add-on). FSR Frame Generation = AMD FidelityFX frame generation "
-                   "(any DX12 GPU, FidelityFX loader and frame generation DLLs next to the add-on). Either falls back to the "
-                   "presenter when unavailable. SDR and HDR10 only.",
+                   "(RTX 40/50). FSR Frame Generation = AMD FidelityFX frame generation (any DX12 GPU). Either falls back to "
+                   "the presenter when unavailable; required files are listed below. SDR and HDR10 only.",
         .labels = {"Off", "Presenter only (test)", "DLSS Frame Generation", "FSR Frame Generation"},
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -17364,16 +17425,49 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         },
     });
     settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenRequiredFiles",
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .can_reset = false,
+        .label = "Required files",
+        .section = "Frame Generation",
+        .on_draw = []() {
+          static const std::string dlss_files = [] {
+            std::string files = falcom_framegen::ToUtf8(falcom_framegen::STREAMLINE_INTERPOSER_FILE);
+            for (const wchar_t* plugin : falcom_framegen::STREAMLINE_PLUGIN_FILES) {
+              files += ", " + falcom_framegen::ToUtf8(plugin);
+            }
+            return files;
+          }();
+          static const std::string fsr_files = [] {
+            std::string files = falcom_framegen::ToUtf8(falcom_framegen::FFX_LOADER_FILE);
+            for (const wchar_t* provider : falcom_framegen::FFX_PROVIDER_FILES) {
+              files += ", " + falcom_framegen::ToUtf8(provider);
+            }
+            return files;
+          }();
+          ImGui::TextWrapped(
+              "Place these next to renodx-falcomengine-plus.addon64 (normally the game's .exe folder):");
+          if (falcom_framegen::passthrough::GpuAllowsDlssg()) {
+            ImGui::TextWrapped("DLSS Frame Generation: %s", dlss_files.c_str());
+          }
+          ImGui::TextWrapped(
+              "FSR Frame Generation: %s (FidelityFX SDK 2.4.0; serves FSR 3.1.6 and FSR 4)", fsr_files.c_str());
+          return false;
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenPresenterVsync",
         .binding = &falcom_framegen::passthrough::g_presenter_vsync,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
+        .default_value = 0.f,
         .label = "Presenter VSync",
         .section = "Frame Generation",
         .tooltip = "On = the presenter waits for vertical blank (no tearing). Off = it presents immediately with tearing "
                    "when the display allows it.",
         .labels = {"Off", "On"},
-        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
+        .is_visible = []() {
+          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 0.5f;
+        },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenPresenterView",
@@ -17389,7 +17483,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "this menu. Difference = |frame - HUD-less| x8: only the UI may light up; any lit world pixel is treated "
                    "as UI by frame generation (a ghosting source).",
         .labels = {"Frame", "HUD-less", "Difference"},
-        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
+        .is_visible = []() {
+          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 0.5f;
+        },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenMotionDirection",
@@ -17401,7 +17497,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "Debug. The direction of the game's motion vectors handed to DLSS-G and FSR FG. Pan the camera with frame "
                    "generation on: the wrong direction smears and ghosts the whole picture, the right one is clean.",
         .labels = {"Game", "Reversed"},
-        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 1.5f; },
+        .is_visible = []() {
+          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 1.5f;
+        },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenMotionJitter",
@@ -17414,7 +17512,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "the wrong value shimmers and ghosts moving edges. FSR applies a change after switching the frame generation "
                    "mode.",
         .labels = {"Unjittered", "Jittered"},
-        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 1.5f; },
+        .is_visible = []() {
+          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 1.5f;
+        },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenDlssgUiRecomposition",
@@ -17427,7 +17527,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "FG does): no UI ghosting. Costs one full-screen pass. Off = DLSS-G gets the HUD-less image only.",
         .labels = {"Off", "On"},
         .is_visible = []() {
-          return falcom_framegen::passthrough::g_framegen_mode >= 1.5f && falcom_framegen::passthrough::g_framegen_mode < 2.5f;
+          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::DlssgRequested();
         },
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -17441,7 +17541,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "so only one swapchain presents: overlays like RivaTuner see the presenter only, and nothing hidden is "
                    "composed. Off = the game presents as before (troubleshooting).",
         .labels = {"Off", "On"},
-        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
+        .is_visible = []() {
+          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 0.5f;
+        },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenSlotWait",
@@ -17454,7 +17556,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "never waits on the presenter (default). GPU = the game's GPU queue waits instead (M12 behaviour), for "
                    "comparison.",
         .labels = {"CPU", "GPU"},
-        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
+        .is_visible = []() {
+          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 0.5f;
+        },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenFsrAsync",
@@ -17466,7 +17570,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "Experimental. On = FSR frame generation runs on async compute where the driver allows it. Measure the "
                    "frame rate with both; keep Off if it does not help or shows artifacts.",
         .labels = {"Off", "On"},
-        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 2.5f; },
+        .is_visible = []() {
+          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 2.5f;
+        },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenHudlessInput",
@@ -17478,7 +17584,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "Debug. On = frame generation gets the HUD-less image (much less UI ghosting; costs a copy and a "
                    "full-screen pass, plus the backend's UI handling). Off = no HUD-less input, to measure that cost.",
         .labels = {"Off", "On"},
-        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 1.5f; },
+        .is_visible = []() {
+          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 1.5f;
+        },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenHudlessDirect",
@@ -17491,7 +17599,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "Copy = the scene is copied before the HUD and the final pass replayed at present (previous method). "
                    "Compare with Presenter view = Difference: only the UI may light up in both.",
         .labels = {"Copy", "Direct"},
-        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 1.5f; },
+        .is_visible = []() {
+          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 1.5f;
+        },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenDebugLog",
@@ -17503,6 +17613,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "Records the last frame's draw trace and periodic summaries for the report, and shows Copy report, which "
                    "copies everything (settings, status, draw trace, camera, DLSS-G, FSR FG, recent log) to the clipboard.",
         .labels = {"Off", "On"},
+        .is_visible = []() { return IsAdvancedSettingsMode(); },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenCopyReport",
@@ -17519,7 +17630,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           ImGui::TextDisabled("Copies the full frame generation report to the clipboard.");
           return false;
         },
-        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_debug >= 0.5f; },
+        .is_visible = []() {
+          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_debug >= 0.5f;
+        },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenStatus",
@@ -17535,6 +17648,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           }();
           ImGui::Text("Game frame: %.2f ms (GPU: game %.2f ms, between frames %.2f ms)", status.game_frame_ms,
                       status.game_gpu_ms, status.game_between_ms);
+          if (!IsAdvancedSettingsMode()) return false;
           ImGui::Text("Presenter: %s", falcom_framegen::passthrough::ReasonName(status.reason));
           ImGui::Text("Swapchain: %ux%u, format %u, color space %u", status.width, status.height,
                       static_cast<uint32_t>(status.format), static_cast<uint32_t>(status.color_space));
@@ -17618,6 +17732,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                       status.fsrfg_first_failure, status.fsrfg_configure_result, status.fsrfg_prepare_result);
           if (!status.fsrfg_failure.empty()) {
             ImGui::Text("FSR FG failure: %s", status.fsrfg_failure.c_str());
+          }
+          if (!status.fsrfg_swapchain_provider.empty() || !status.fsrfg_fg_provider.empty()) {
+            ImGui::Text("FSR FG providers: swapchain %s, frame generation %s",
+                        (status.fsrfg_swapchain_provider.empty() ? "?" : status.fsrfg_swapchain_provider.c_str()),
+                        (status.fsrfg_fg_provider.empty() ? "?" : status.fsrfg_fg_provider.c_str()));
+          }
+          if (!status.fsrfg_swapchain_versions.empty() || !status.fsrfg_fg_versions.empty()) {
+            ImGui::Text("FSR FG available: swapchain %s, frame generation %s",
+                        (status.fsrfg_swapchain_versions.empty() ? "?" : status.fsrfg_swapchain_versions.c_str()),
+                        (status.fsrfg_fg_versions.empty() ? "?" : status.fsrfg_fg_versions.c_str()));
           }
           return false;
         },

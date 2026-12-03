@@ -43,6 +43,7 @@ static constexpr std::string_view kCategories[] = {
     "Character",
     "Anti-Aliasing",
     "Post Processing",
+    "Frame Generation",
     "Ray Tracing",
     "Performance",
 };
@@ -78,6 +79,7 @@ static const std::unordered_map<std::string_view, std::string_view> kSectionCate
     {"Custom TAA", "Anti-Aliasing"},
     {"Depth of Field", "Post Processing"},
     {"Motion Blur", "Post Processing"},
+    {"Frame Generation", "Frame Generation"},
     {"Ray Tracing", "Ray Tracing"},
     {"BVH Diagnostics", "Ray Tracing"},
     {"Performance", "Performance"},
@@ -524,16 +526,27 @@ static bool DrawSettingRow(Setting* setting) {
     case SettingValueType::INTEGER:
       if (!setting->labels.empty()) {
         std::string items;
+        std::vector<int> allowed_values;
         const int first = static_cast<int>(setting->min);  // labels below min are hidden (e.g. GTVBGI Full)
         for (int i = first; i < static_cast<int>(setting->labels.size()); ++i) {
+          if (!SettingValueAllowed(setting, i)) continue;
+          allowed_values.push_back(i);
           items += setting->labels[i];
           items.push_back('\0');
         }
         items.push_back('\0');
-        int selected = setting->value_as_int - first;
-        if (ImGui::Combo("##Value", &selected, items.c_str())) {
-          setting->value_as_int = selected + first;
-          changed = true;
+        if (!allowed_values.empty()) {
+          int selected = 0;
+          for (size_t index = 0u; index < allowed_values.size(); ++index) {
+            if (allowed_values[index] != setting->value_as_int) continue;
+            selected = static_cast<int>(index);
+            break;
+          }
+          if (ImGui::Combo("##Value", &selected, items.c_str()) && selected >= 0
+              && static_cast<size_t>(selected) < allowed_values.size()) {
+            setting->value_as_int = allowed_values[static_cast<size_t>(selected)];
+            changed = true;
+          }
         }
       } else {
         changed |= ImGui::SliderInt(

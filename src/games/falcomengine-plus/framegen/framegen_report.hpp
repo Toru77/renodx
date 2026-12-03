@@ -116,11 +116,15 @@ inline void CopyReportToClipboard(const char* game) {
                         mfg::PatchStateName(status.mfg_midpoint), status.mfg_midpoint_detail, status.mfg_hold,
                         passthrough::g_dlssg_dynamic_target);
     text += std::format("[fsrfg] reason={} ffx_attempted={} ready={} ffx_failure='{}' enabled={} dispatched={} failed={} "
-                        "first_failure={} configure={} prepare={} failure='{}' async={}\n",
+                        "first_failure={} configure={} prepare={} failure='{}' async={} swapchain_versions='{}' "
+                        "fg_versions='{}' swapchain_provider='{}' fg_provider='{}' gpu_kind={}\n",
                         passthrough::FsrfgReasonName(status.fsrfg_reason), state.ffx_attempted, state.ffx_ready,
                         state.ffx.failure, state.fsrfg_enabled, status.fsrfg_dispatched, status.fsrfg_failed,
                         status.fsrfg_first_failure, status.fsrfg_configure_result, status.fsrfg_prepare_result,
-                        status.fsrfg_failure, state.ffx_async);
+                        status.fsrfg_failure, state.ffx_async, status.fsrfg_swapchain_versions,
+                        status.fsrfg_fg_versions, status.fsrfg_swapchain_provider, status.fsrfg_fg_provider,
+                        passthrough::GpuKindName(static_cast<passthrough::GpuKind>(
+                            passthrough::g_gpu_kind.load(std::memory_order_relaxed))));
   }
   {
     const std::shared_lock camera_lock(camera::g_state.mutex);

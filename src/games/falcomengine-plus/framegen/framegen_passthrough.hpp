@@ -45,7 +45,35 @@ inline constexpr wchar_t CHILD_WINDOW_CLASS[] = L"FalcomFramegenPresenter";
 
 inline float g_framegen_mode = 0.f;  // 0 = off, 1 = presenter only (test), 2 = DLSS Frame Generation, 3 = FSR Frame Generation
 
-inline bool DlssgRequested() { return g_framegen_mode >= 1.5f && g_framegen_mode < 2.5f; }
+// DLSS Frame Generation runs only on RTX 40/50; the mode combo and the setup paths use this classification.
+enum class GpuKind : uint32_t {
+  UNKNOWN = 0u,
+  NVIDIA_DLSSG = 1u,
+  NVIDIA_OTHER = 2u,
+  AMD = 3u,
+  OTHER = 4u,
+};
+
+inline std::atomic<uint32_t> g_gpu_kind = static_cast<uint32_t>(GpuKind::UNKNOWN);
+
+// Before detection the adapter is trusted so an existing DLSS selection is not torn down on the first frame.
+inline bool GpuAllowsDlssg() {
+  const auto kind = static_cast<GpuKind>(g_gpu_kind.load(std::memory_order_relaxed));
+  return kind == GpuKind::UNKNOWN || kind == GpuKind::NVIDIA_DLSSG;
+}
+
+inline const char* GpuKindName(GpuKind kind) {
+  switch (kind) {
+    case GpuKind::UNKNOWN:      return "unknown";
+    case GpuKind::NVIDIA_DLSSG: return "nvidia-dlssg";
+    case GpuKind::NVIDIA_OTHER: return "nvidia-other";
+    case GpuKind::AMD:          return "amd";
+    case GpuKind::OTHER:        return "other";
+  }
+  return "unknown";
+}
+
+inline bool DlssgRequested() { return g_framegen_mode >= 1.5f && g_framegen_mode < 2.5f && GpuAllowsDlssg(); }
 inline bool FsrfgRequested() { return g_framegen_mode >= 2.5f; }
 
 inline float g_framegen_debug = 0.f;  // "Frame generation debug log": draw trace and periodic summaries for the report
@@ -75,10 +103,46 @@ inline void OnStreamlineLog(sl::LogType type, const char* message) {
           (type == sl::LogType::eError ? reshade::log::level::error : reshade::log::level::warning));
 }
 
+// Classifies the game's adapter once, from its D3D11 device, before any frame generation setup and outside the state
+// mutex. XeSS/Intel and other vendors are OTHER; only NVIDIA RTX 40/50 (Ada or newer) may run DLSS-G.
+inline void DetectGpuKindOnce(reshade::api::device* device) {
+  static std::atomic<bool> detected = false;
+  if (detected.load(std::memory_order_relaxed)) return;
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11) return;
+  auto* const d3d11_device = reinterpret_cast<ID3D11Device*>(device->get_native());  // NOLINT(performance-no-int-to-ptr)
+  if (d3d11_device == nullptr) return;
+  Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
+  Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+  Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter1;
+  DXGI_ADAPTER_DESC1 desc = {};
+  if (FAILED(d3d11_device->QueryInterface(IID_PPV_ARGS(dxgi_device.GetAddressOf())))
+      || FAILED(dxgi_device->GetAdapter(adapter.GetAddressOf()))
+      || FAILED(adapter->QueryInterface(IID_PPV_ARGS(adapter1.GetAddressOf()))) || FAILED(adapter1->GetDesc1(&desc))) {
+    return;
+  }
+  uint32_t architecture = 0u;
+  GpuKind kind = GpuKind::OTHER;
+  switch (desc.VendorId) {
+    case 0x10DEu:
+      architecture = mfg::AdapterArchitecture(desc.AdapterLuid);
+      kind = (architecture >= mfg::ARCHITECTURE_ADA ? GpuKind::NVIDIA_DLSSG : GpuKind::NVIDIA_OTHER);
+      break;
+    case 0x1002u:
+      kind = GpuKind::AMD;
+      break;
+    default:
+      break;
+  }
+  g_gpu_kind.store(static_cast<uint32_t>(kind), std::memory_order_relaxed);
+  detected.store(true, std::memory_order_relaxed);
+  NoteLog(std::format("gpu kind={} vendor=0x{:04x} architecture=0x{:x}", GpuKindName(kind), desc.VendorId,
+                      architecture));
+}
+
 inline float g_dlssg_multiplier = 0.f;  // 0..4 = 2x..6x, 5 = Dynamic
 // Dynamic MFG's target frame rate (DLSSGOptions::dynamicTargetFrameRate); 0 = the display's refresh rate.
 inline float g_dlssg_dynamic_target = 0.f;
-inline float g_presenter_vsync = 1.f;
+inline float g_presenter_vsync = 0.f;
 inline float g_presenter_view = 0.f;
 // Depth, motion, the scene copy and the HUD-less replay are needed by a frame generation backend or the HUD-less view;
 // "Presenter only" with the Frame view skips them.
@@ -369,7 +433,56 @@ struct Status {
   uint32_t fsrfg_configure_result = 0u;
   uint32_t fsrfg_prepare_result = 0u;
   std::string fsrfg_failure;
+  // Provider telemetry: every version the loader can serve for each create type, and the provider the created context
+  // chose. Empty when the loader is not ready or the context does not exist.
+  std::string fsrfg_swapchain_versions;
+  std::string fsrfg_fg_versions;
+  std::string fsrfg_swapchain_provider;
+  std::string fsrfg_fg_provider;
 };
+
+// Enumerates the FidelityFX providers the loader can serve for one create type, as "name (0xid)" pairs.
+inline std::string QueryFfxVersions(const FfxRuntime& ffx, ID3D12Device* device, uint64_t create_desc_type) {
+  if (ffx.query == nullptr || device == nullptr) return "unavailable";
+  uint64_t count = 0u;
+  ffxQueryDescGetVersions query = {
+      .header = {.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS, .pNext = nullptr},
+      .createDescType = create_desc_type,
+      .device = device,
+      .outputCount = &count,
+      .versionIds = nullptr,
+      .versionNames = nullptr,
+  };
+  ffxReturnCode_t result = ffx.query(nullptr, &query.header);
+  if (result != FFX_API_RETURN_OK) return std::format("query_rc={}", result);
+  if (count == 0u) return "none";
+  std::vector<uint64_t> version_ids(static_cast<size_t>(count));
+  std::vector<const char*> version_names(static_cast<size_t>(count));
+  query.versionIds = version_ids.data();
+  query.versionNames = version_names.data();
+  result = ffx.query(nullptr, &query.header);
+  if (result != FFX_API_RETURN_OK) return std::format("query_rc={}", result);
+  std::string versions;
+  for (size_t index = 0u; index < version_ids.size(); ++index) {
+    if (!versions.empty()) versions += ", ";
+    versions += std::format("{} (0x{:x})", (version_names[index] != nullptr ? version_names[index] : "?"),
+                            version_ids[index]);
+  }
+  return versions;
+}
+
+// The provider a created FidelityFX context chose, as "name (0xid)".
+inline std::string QueryFfxProviderVersion(const FfxRuntime& ffx, ffxContext* context) {
+  if (ffx.query == nullptr || context == nullptr || *context == nullptr) return "unavailable";
+  ffxQueryGetProviderVersion query = {
+      .header = {.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION, .pNext = nullptr},
+      .versionId = 0u,
+      .versionName = nullptr,
+  };
+  const ffxReturnCode_t result = ffx.query(context, &query.header);
+  if (result != FFX_API_RETURN_OK) return std::format("query_rc={}", result);
+  return std::format("{} (0x{:x})", (query.versionName != nullptr ? query.versionName : "?"), query.versionId);
+}
 
 // A frame-generation input: a D3D11 texture shared through an NT handle and its counterpart on the presenter device.
 struct SharedInput {
@@ -1068,6 +1181,9 @@ inline void TeardownSwapchain(State* state) {
   state->complete_streak = 0u;
   state->history_reset = true;
   state->fsrfg_enabled = false;
+  // The contexts are gone: their chosen providers no longer apply (the enumerated versions stay for the next setup).
+  state->status.fsrfg_swapchain_provider.clear();
+  state->status.fsrfg_fg_provider.clear();
   if (state->presenter.swapchain != nullptr) {
     WaitPresenterIdle(&state->presenter);
   }
@@ -1144,6 +1260,9 @@ inline void OnPresent(reshade::api::swapchain* swapchain) {
 inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   // A skip is armed only by this frame's successful presenter present (below); anything earlier fails open.
   g_skip_present_of.store(nullptr, std::memory_order_relaxed);
+  // GPU gating must know the adapter even while frame generation is off (a saved DLSS selection migrates to FSR).
+  reshade::api::device* const device = runtime->get_device();
+  DetectGpuKindOnce(device);
   if (g_framegen_mode < 0.5f) {
     const std::unique_lock lock(g_state.mutex);
     if (g_state.child_hwnd != nullptr || g_state.presenter.swapchain != nullptr) {
@@ -1156,7 +1275,6 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   }
   const auto present_start = std::chrono::steady_clock::now();
   // Lock rule: every ReShade API call happens before the lock; under it only native D3D11/D3D12/DXGI and window calls.
-  reshade::api::device* const device = runtime->get_device();
   const bool is_d3d11 = device->get_api() == reshade::api::device_api::d3d11;
   const reshade::api::resource back_buffer = runtime->get_current_back_buffer();
   const reshade::api::resource_desc back_buffer_desc = device->get_resource_desc(back_buffer);
@@ -1197,6 +1315,14 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   const uint32_t width = back_buffer_desc.texture.width;
   const uint32_t height = back_buffer_desc.texture.height;
 
+  struct DeferredLogs {
+    std::vector<std::string> lines;
+    ~DeferredLogs() {
+      for (const auto& line : lines) {
+        NoteLog(line);
+      }
+    }
+  } deferred_logs;
   const std::unique_lock lock(g_state.mutex);
   // No present event seen for this swapchain yet (first frame after creation): wait one frame for its color space.
   if (g_state.color_space_swapchain != game_swapchain) return;
@@ -1454,6 +1580,13 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       if (g_state.ffx_ready) {
         g_state.ffx_counter.dispatch = g_state.ffx.dispatch;
         g_state.ffx_counter.context = &g_state.ffx_fg_context;
+        g_state.status.fsrfg_swapchain_versions =
+            QueryFfxVersions(g_state.ffx, g_state.presenter.device.Get(),
+                             FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12);
+        g_state.status.fsrfg_fg_versions = QueryFfxVersions(
+            g_state.ffx, g_state.presenter.device.Get(), FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION);
+        deferred_logs.lines.push_back(std::format("ffx versions swapchain='{}' fg='{}'",
+                                                  g_state.status.fsrfg_swapchain_versions, g_state.status.fsrfg_fg_versions));
       } else {
         g_state.status.fsrfg_failure =
             (g_state.ffx.failure.empty() ? std::format("prepare list hr=0x{:08x}", static_cast<uint32_t>(ffx_hr)) : g_state.ffx.failure);
@@ -1494,6 +1627,15 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     const bool use_streamline = !use_ffx && g_state.streamline_factory != nullptr;
     HRESULT hr = S_OK;
     if (use_ffx) {
+      if (g_state.status.fsrfg_swapchain_versions.empty()) {
+        g_state.status.fsrfg_swapchain_versions =
+            QueryFfxVersions(g_state.ffx, g_state.presenter.device.Get(),
+                             FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12);
+      }
+      if (g_state.status.fsrfg_fg_versions.empty()) {
+        g_state.status.fsrfg_fg_versions = QueryFfxVersions(
+            g_state.ffx, g_state.presenter.device.Get(), FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION);
+      }
       DXGI_SWAP_CHAIN_DESC1 swapchain_desc = PresenterSwapchainDesc(g_state.factory.Get(), width, height, format, &g_state.presenter);
       IDXGISwapChain4* ffx_swapchain = nullptr;
       ffxCreateContextDescFrameGenerationSwapChainVersionDX12 swapchain_version = {
@@ -1513,6 +1655,8 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       ffxReturnCode_t ffx_result = g_state.ffx.create_context(&g_state.ffx_swapchain_context, &swapchain_create.header, nullptr);
       if (ffx_result == FFX_API_RETURN_OK) {
         g_state.presenter.swapchain.Attach(ffx_swapchain);
+        g_state.status.fsrfg_swapchain_provider =
+            QueryFfxProviderVersion(g_state.ffx, &g_state.ffx_swapchain_context);
         hr = ApplyPresenterColorSpace(color_space, &g_state.presenter);
       }
       if (ffx_result == FFX_API_RETURN_OK && SUCCEEDED(hr)) {
@@ -1554,6 +1698,11 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
             .backBufferFormat = ffxApiGetSurfaceFormatDX12(format),
         };
         ffx_result = g_state.ffx.create_context(&g_state.ffx_fg_context, &frame_generation_create.header, nullptr);
+        if (ffx_result == FFX_API_RETURN_OK) {
+          g_state.status.fsrfg_fg_provider = QueryFfxProviderVersion(g_state.ffx, &g_state.ffx_fg_context);
+          deferred_logs.lines.push_back(std::format("ffx providers swapchain='{}' fg='{}'",
+                                                    g_state.status.fsrfg_swapchain_provider, g_state.status.fsrfg_fg_provider));
+        }
       }
       if (ffx_result != FFX_API_RETURN_OK) {
         g_state.status.fsrfg_failure = std::format("ffxCreateContext result={}", ffx_result);
