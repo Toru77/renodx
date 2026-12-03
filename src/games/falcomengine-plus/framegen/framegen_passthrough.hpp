@@ -30,6 +30,7 @@
 #include "./framegen_presenter.hpp"
 #include "./framegen_camera.hpp"
 #include "./framegen_runtime.hpp"
+#include "./framegen_mfg.hpp"
 #include "./nvidia/streamline/include/sl_dlss_g.h"
 #include "./nvidia/streamline/include/sl_pcl.h"
 #include "./nvidia/streamline/include/sl_reflex.h"
@@ -74,7 +75,9 @@ inline void OnStreamlineLog(sl::LogType type, const char* message) {
           (type == sl::LogType::eError ? reshade::log::level::error : reshade::log::level::warning));
 }
 
-inline float g_dlssg_multiplier = 0.f;  // 0 = 2x, 1 = 3x, 2 = 4x, 3 = dynamic
+inline float g_dlssg_multiplier = 0.f;  // 0..4 = 2x..6x, 5 = Dynamic
+// Dynamic MFG's target frame rate (DLSSGOptions::dynamicTargetFrameRate); 0 = the display's refresh rate.
+inline float g_dlssg_dynamic_target = 0.f;
 inline float g_presenter_vsync = 1.f;
 inline float g_presenter_view = 0.f;
 // Depth, motion, the scene copy and the HUD-less replay are needed by a frame generation backend or the HUD-less view;
@@ -342,6 +345,12 @@ struct Status {
   DlssgReason dlssg_reason = DlssgReason::OFF;
   uint32_t dlssg_frames_max = 0u;
   bool dlssg_dynamic_supported = false;
+  uint32_t mfg_architecture = 0u;                                  // NV_GPU_ARCHITECTURE_* of the presenter's GPU
+  mfg::PatchState mfg_plugin = mfg::PatchState::NOT_APPLICABLE;    // Streamline DLSS-G plug-in cap
+  uint32_t mfg_plugin_maximum = 0u;                                // its compiled generated-frame maximum
+  mfg::PatchState mfg_provider = mfg::PatchState::NOT_APPLICABLE;  // DLSS-G provider count check
+  std::string mfg_provider_version;
+  std::string mfg_hold;  // why RTX 40 is held at 2x ("" = not held)
   uint32_t dlssg_last_presented = 0u;
   uint64_t dlssg_generated_presents = 0u;
   uint32_t dlssg_status_bits = 0u;
@@ -577,6 +586,8 @@ struct State {
   bool dlssg_ui_tagged = false;
   uint32_t applied_frames_to_generate = 0u;
   bool applied_dynamic = false;
+  float applied_dynamic_target = 0.f;
+  HMODULE mfg_provider_module = nullptr;  // provider whose version is in status.mfg_provider_version
   bool applied_ui_recomposition = false;
   uint64_t applied_inputs_generation = 0u;
   bool reflex_low_latency = false;
@@ -1297,11 +1308,24 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
         g_state.status.dlssg_reason = reason;
         g_state.status.dlssg_failure = failure;
       };
+      // MFG-1: RTX 40 (Ada) only. The plug-in cap is lifted after slInit loads the plug-ins and before slSetD3DDevice
+      // starts them; the provider's check when NGX loads it (notification) or right after slSetD3DDevice (already loaded).
+      g_state.status.mfg_architecture = mfg::AdapterArchitecture(g_state.presenter.device->GetAdapterLuid());
+      const bool mfg_ada = g_state.status.mfg_architecture == mfg::ARCHITECTURE_ADA;
+      if (mfg_ada) {
+        mfg::WatchProviderLoads();
+      }
       g_state.streamline = LoadStreamline({}, &OnStreamlineLog, sl::LogLevel::eDefault);
       if (!g_state.streamline.failure.empty()) {
         streamline_failed(DlssgReason::STREAMLINE_FAILED, g_state.streamline.failure);
       } else {
+        if (mfg_ada) {
+          g_state.status.mfg_plugin = mfg::PatchStreamlinePlugin(&g_state.status.mfg_plugin_maximum);
+        }
         const sl::Result device_result = g_state.streamline.set_d3d_device(g_state.presenter.device.Get());
+        if (mfg_ada) {
+          mfg::InspectLoadedProviders();
+        }
         LUID luid = g_state.presenter.device->GetAdapterLuid();
         sl::AdapterInfo adapter_info = {};
         adapter_info.deviceLUID = reinterpret_cast<uint8_t*>(&luid);
@@ -1742,22 +1766,38 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       g_state.complete_streak = 0u;
     }
     // Options: on after DLSSG_ENABLE_STREAK complete frames, off after DLSSG_DISABLE_STREAK incomplete ones or when not
-    // requested; reapplied when the multiplier or an input allocation changes. The multiplier is clamped to the GPU.
-    const uint32_t wanted_frames = std::clamp(static_cast<uint32_t>(g_dlssg_multiplier) + 1u, 1u,
-                                              std::max(g_state.status.dlssg_frames_max, 1u));
-    const bool wanted_dynamic = g_dlssg_multiplier >= 2.5f && g_state.status.dlssg_dynamic_supported;
+    // requested; reapplied when the multiplier, the Dynamic target or an input allocation changes. The multiplier is
+    // clamped to what Streamline reports. MFG-1: on RTX 40 more than one generated frame needs both lifts; until the
+    // provider's is confirmed (it may load only with the first frame-generation feature) DLSS-G runs at 2x.
+    if (g_state.status.mfg_architecture == mfg::ARCHITECTURE_ADA) {
+      g_state.status.mfg_provider = static_cast<mfg::PatchState>(mfg::g_provider_state.load(std::memory_order_acquire));
+      if (g_state.status.mfg_plugin != mfg::PatchState::PATCHED) {
+        g_state.status.mfg_hold = std::format("Streamline plug-in cap {}", mfg::PatchStateName(g_state.status.mfg_plugin));
+      } else if (g_state.status.mfg_provider != mfg::PatchState::PATCHED) {
+        g_state.status.mfg_hold = std::format("DLSS-G provider check {}", mfg::PatchStateName(g_state.status.mfg_provider));
+      } else {
+        g_state.status.mfg_hold.clear();
+      }
+    }
+    const bool mfg_held = !g_state.status.mfg_hold.empty();
+    const uint32_t frames_cap = (mfg_held ? 1u : std::max(g_state.status.dlssg_frames_max, 1u));
+    const uint32_t wanted_frames = std::clamp(static_cast<uint32_t>(g_dlssg_multiplier) + 1u, 1u, frames_cap);
+    const bool wanted_dynamic = g_dlssg_multiplier >= 4.5f && g_state.status.dlssg_dynamic_supported && !mfg_held;
+    const float wanted_dynamic_target = (wanted_dynamic ? g_dlssg_dynamic_target : 0.f);
     const bool want_on = dlssg_requested
                          && (g_state.dlssg_on ? g_state.incomplete_streak < DLSSG_DISABLE_STREAK
                                               : g_state.complete_streak >= DLSSG_ENABLE_STREAK);
     const bool ui_recomposition = g_dlssg_ui_recomposition >= 0.5f;
     const bool reapply = want_on
                          && (g_state.applied_frames_to_generate != wanted_frames || g_state.applied_dynamic != wanted_dynamic
+                             || g_state.applied_dynamic_target != wanted_dynamic_target
                              || g_state.applied_inputs_generation != inputs.generation
                              || g_state.applied_ui_recomposition != ui_recomposition);
     if (want_on != g_state.dlssg_on || reapply) {
       sl::DLSSGOptions options = {};
       options.mode = (want_on ? (wanted_dynamic ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn) : sl::DLSSGMode::eOff);
       options.numFramesToGenerate = wanted_frames;
+      options.dynamicTargetFrameRate = wanted_dynamic_target;
       options.numBackBuffers = PRESENT_BUFFER_COUNT;
       options.mvecDepthWidth = inputs.depth.width;
       options.mvecDepthHeight = inputs.depth.height;
@@ -1777,6 +1817,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
         g_state.dlssg_on = want_on;
         g_state.applied_frames_to_generate = wanted_frames;
         g_state.applied_dynamic = wanted_dynamic;
+        g_state.applied_dynamic_target = wanted_dynamic_target;
         g_state.applied_ui_recomposition = ui_recomposition;
         g_state.applied_inputs_generation = inputs.generation;
       } else {
@@ -1784,6 +1825,10 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
         g_state.status.dlssg_last_result = static_cast<int32_t>(options_result);
         g_state.status.dlssg_failure = "slDLSSGSetOptions";
       }
+    }
+    if (const HMODULE provider = mfg::g_provider_module.load(std::memory_order_relaxed); provider != g_state.mfg_provider_module) {
+      g_state.mfg_provider_module = provider;
+      g_state.status.mfg_provider_version = (provider != nullptr ? mfg::ModuleVersion(provider) : std::string());
     }
     // DLSS-G needs Reflex low latency; it is off whenever DLSS-G is not requested.
     if (dlssg_requested != g_state.reflex_low_latency) {

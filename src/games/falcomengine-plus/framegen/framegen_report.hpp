@@ -101,13 +101,17 @@ inline void CopyReportToClipboard(const char* game) {
                         status.frame_statistics_hr);
     text += std::format("[dlssg] reason={} streamline_attempted={} ready={} streamline_failure='{}' on={} complete_streak={} "
                         "incomplete_streak={} frames_max={} dynamic={} last_presented={} generated_presents={} status=0x{:x} "
-                        "result={} failure='{}' reflex_low_latency={} ui_recomposition={} ui_tagged={}\n",
+                        "result={} failure='{}' reflex_low_latency={} ui_recomposition={} ui_tagged={} "
+                        "mfg_arch=0x{:x} plugin={} plugin_max={} provider={} provider_version='{}' hold='{}' dynamic_target={:.0f}\n",
                         passthrough::DlssgReasonName(status.dlssg_reason), state.streamline_attempted,
                         state.streamline_device != nullptr, state.streamline.failure, state.dlssg_on, state.complete_streak,
                         state.incomplete_streak, status.dlssg_frames_max, status.dlssg_dynamic_supported,
                         status.dlssg_last_presented, status.dlssg_generated_presents, status.dlssg_status_bits,
                         status.dlssg_last_result, status.dlssg_failure, state.reflex_low_latency,
-                        state.applied_ui_recomposition, state.dlssg_ui_tagged);
+                        state.applied_ui_recomposition, state.dlssg_ui_tagged,
+                        status.mfg_architecture, mfg::PatchStateName(status.mfg_plugin), status.mfg_plugin_maximum,
+                        mfg::PatchStateName(status.mfg_provider), status.mfg_provider_version, status.mfg_hold,
+                        passthrough::g_dlssg_dynamic_target);
     text += std::format("[fsrfg] reason={} ffx_attempted={} ready={} ffx_failure='{}' enabled={} dispatched={} failed={} "
                         "first_failure={} configure={} prepare={} failure='{}' async={}\n",
                         passthrough::FsrfgReasonName(status.fsrfg_reason), state.ffx_attempted, state.ffx_ready,

@@ -17344,10 +17344,24 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 0.f,
         .label = "DLSS-G multiplier",
         .section = "Frame Generation",
-        .tooltip = "Generated frames per rendered frame, clamped to what the GPU supports (RTX 40: 2x). Dynamic uses DLSS "
-                   "Multi Frame Generation's dynamic mode where supported, otherwise the highest multiplier.",
-        .labels = {"2x", "3x", "4x", "Dynamic"},
+        .tooltip = "Generated frames per rendered frame, clamped to what Streamline reports for this GPU. RTX 50: native. "
+                   "RTX 40: up to 6x and Dynamic through the in-memory unlock (2x if it cannot apply; see the status). "
+                   "Dynamic: DLSS Multi Frame Generation's dynamic mode where supported, otherwise the highest multiplier.",
+        .labels = {"2x", "3x", "4x", "5x", "6x", "Dynamic"},
         .is_visible = []() { return falcom_framegen::passthrough::DlssgRequested(); },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenDlssgDynamicTarget",
+        .binding = &falcom_framegen::passthrough::g_dlssg_dynamic_target,
+        .default_value = 0.f,
+        .label = "Dynamic MFG target FPS",
+        .section = "Frame Generation",
+        .tooltip = "Output frame rate Dynamic MFG aims for. 0 = the display's refresh rate.",
+        .max = 360.f,
+        .format = "%.0f",
+        .is_visible = []() {
+          return falcom_framegen::passthrough::DlssgRequested() && falcom_framegen::passthrough::g_dlssg_multiplier >= 4.5f;
+        },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenPresenterVsync",
@@ -17582,6 +17596,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                       falcom_framegen::passthrough::DlssgReasonName(status.dlssg_reason), status.dlssg_last_presented,
                       static_cast<unsigned long long>(status.dlssg_generated_presents), status.dlssg_frames_max,
                       (status.dlssg_dynamic_supported ? "yes" : "no"));
+          ImGui::Text("DLSS-G MFG: GPU architecture 0x%X, plug-in cap %s (max %u), provider %s %s%s%s",
+                      status.mfg_architecture, falcom_framegen::mfg::PatchStateName(status.mfg_plugin),
+                      status.mfg_plugin_maximum + 1u, falcom_framegen::mfg::PatchStateName(status.mfg_provider),
+                      status.mfg_provider_version.c_str(), (status.mfg_hold.empty() ? "" : ", held at 2x: "),
+                      status.mfg_hold.c_str());
           if (!status.dlssg_failure.empty() || status.dlssg_status_bits != 0u) {
             ImGui::Text("DLSS-G failure: %s (result %d, status 0x%X)", status.dlssg_failure.c_str(), status.dlssg_last_result,
                         status.dlssg_status_bits);
