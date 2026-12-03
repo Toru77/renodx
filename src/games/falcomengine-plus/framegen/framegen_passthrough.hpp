@@ -506,8 +506,6 @@ struct FrameInputs {
   std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, PIPELINE_CB_SLOTS> ps_cb_snapshots;
   std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, PIPELINE_VB_SLOTS> vb_snapshots;
   Microsoft::WRL::ComPtr<ID3D11Buffer> ib_snapshot;
-  uint64_t copied_game_frame = UINT64_MAX;  // S2: game frame of the last complete depth/motion copy
-  uint64_t pending_game_frame = UINT64_MAX;  // S2: game frame the pending copy belongs to
   std::string logged_replay_detail;
   // The last presented frame, for the report.
   std::array<TraceDraw, TRACE_DRAW_LIMIT> last_trace = {};
@@ -645,7 +643,6 @@ struct State {
   bool gpu_timer_failed = false;
   std::array<GameTimerFrame11, GAME_TIMER_FRAMES> game_timer_frames;
   uint32_t game_timer_index = 0u;
-  uint64_t game_frames = 0u;  // present events seen (one per game frame), for once-per-frame work
   bool game_timer_failed = false;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> game_timer_context;
   std::chrono::steady_clock::time_point game_timer_last_present;
@@ -977,7 +974,6 @@ inline void OnGameFramePresent(reshade::api::command_queue* queue, reshade::api:
   const auto now = std::chrono::steady_clock::now();
   const std::unique_lock lock(g_state.mutex);
   g_game_frame_open.store(false, std::memory_order_relaxed);
-  g_state.game_frames += 1u;
   if (g_state.game_timer_last_present != std::chrono::steady_clock::time_point{}) {
     const auto frame_ms = std::chrono::duration<float, std::milli>(now - g_state.game_timer_last_present).count();
     g_state.status.game_frame_ms += 0.1f * (frame_ms - g_state.status.game_frame_ms);

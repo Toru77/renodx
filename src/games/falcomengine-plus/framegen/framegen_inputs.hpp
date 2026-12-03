@@ -210,10 +210,9 @@ inline void CopyPendingInputs() {
   inputs.pending_depth_srv.Reset();
   inputs.pending_motion.Reset();
   passthrough::MarkGpuSpan(&state, passthrough::GpuSpan::INPUTS, true);
-  // Only a complete copy counts: frame generation needs both, and a failed copy lets a later tonemap call retry this frame.
+  // Only a complete copy counts: frame generation needs both depth and motion.
   if (depth_copied && motion_copied) {
     inputs.copied_frame = state.status.presented_frames;
-    inputs.copied_game_frame = inputs.pending_game_frame;
   }
   state.status.depth_width = inputs.depth.width;
   state.status.depth_height = inputs.depth.height;
@@ -244,14 +243,11 @@ inline void OnTonemapDraw(reshade::api::command_list* cmd_list, reshade::api::re
   auto& inputs = state.inputs;
   inputs.tonemap_target = reinterpret_cast<ID3D11Resource*>(target.handle);  // NOLINT(performance-no-int-to-ptr)
   inputs.tonemap_hash = tonemap_hash;
-  // M16: depth and motion are copied once per game frame. A second tonemap call in the same frame (Sora runs its tonemap
-  // shader twice, Kai its overlay pass twice) re-arms only the HUD-less tracking below, unless this frame's copy failed.
-  if (inputs.copied_game_frame != state.game_frames) {
-    inputs.pending_depth_srv = reinterpret_cast<ID3D11ShaderResourceView*>(depth_view.handle);  // NOLINT(performance-no-int-to-ptr)
-    inputs.pending_motion = reinterpret_cast<ID3D11Resource*>(motion.handle);  // NOLINT(performance-no-int-to-ptr)
-    inputs.pending_game_frame = state.game_frames;
-    inputs.copy_pending = true;
-  }
+  // Re-arm depth and motion on every hook call so the last call of the frame wins (Kai runs its overlay pass twice in
+  // some frames; locking on the first call caused character ghosting in both FSR and DLSS FG).
+  inputs.pending_depth_srv = reinterpret_cast<ID3D11ShaderResourceView*>(depth_view.handle);  // NOLINT(performance-no-int-to-ptr)
+  inputs.pending_motion = reinterpret_cast<ID3D11Resource*>(motion.handle);  // NOLINT(performance-no-int-to-ptr)
+  inputs.copy_pending = true;
   inputs.final_seen = false;
   inputs.scene_copied = false;
   inputs.direct_replayed = false;
