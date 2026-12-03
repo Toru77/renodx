@@ -226,8 +226,10 @@ inline HRESULT OpenSharedFrame(HANDLE texture_handle, HANDLE fence_handle, Prese
 // Copies source (a texture shared from D3D11, normally the frame) into the current back buffer and presents it. The GPU
 // waits for the D3D11 side's signal of shared_fence_value. The shared texture stays in COMMON and is promoted to
 // COPY_SOURCE implicitly. Returns the Present status (success codes such as DXGI_STATUS_OCCLUDED included) or the first
-// failure.
-inline HRESULT PresentSharedFrame(ID3D12Resource* source, uint64_t shared_fence_value, UINT sync_interval, Presenter* presenter) {
+// failure. first_list (optional, FSR's prepare) goes out in the same ExecuteCommandLists, ahead of the copy and after the
+// wait for the D3D11 signal.
+inline HRESULT PresentSharedFrame(ID3D12Resource* source, uint64_t shared_fence_value, UINT sync_interval,
+                                  ID3D12CommandList* first_list, Presenter* presenter) {
   const UINT back_buffer_index = presenter->swapchain->GetCurrentBackBufferIndex();
   // The allocator of this back buffer may still be in use by a frame the GPU has not finished.
   if (presenter->frame_fence->GetCompletedValue() < presenter->allocator_fence_values[back_buffer_index]) {
@@ -303,8 +305,10 @@ inline HRESULT PresentSharedFrame(ID3D12Resource* source, uint64_t shared_fence_
   if (FAILED(hr)) return hr;
   hr = presenter->queue->Wait(presenter->shared_fence.Get(), shared_fence_value);
   if (FAILED(hr)) return hr;
-  std::array<ID3D12CommandList*, 1> command_lists = {presenter->command_list.Get()};
-  presenter->queue->ExecuteCommandLists(static_cast<UINT>(command_lists.size()), command_lists.data());
+  const std::array<ID3D12CommandList*, 2> command_lists = {first_list, presenter->command_list.Get()};
+  const UINT first_index = (first_list != nullptr ? 0u : 1u);
+  presenter->queue->ExecuteCommandLists(static_cast<UINT>(command_lists.size()) - first_index,
+                                        command_lists.data() + first_index);
   const UINT present_flags = ((sync_interval == 0u && presenter->allow_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0u);
   hr = presenter->swapchain->Present(sync_interval, present_flags);
   if (FAILED(hr)) return hr;

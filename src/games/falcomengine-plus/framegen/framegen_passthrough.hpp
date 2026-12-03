@@ -83,6 +83,10 @@ inline bool InputsRequested() { return DlssgRequested() || FsrfgRequested() || g
 // HUD-less input for frame generation (debug A/B of its cost); the HUD-less view always needs it.
 inline float g_hudless_input = 1.f;
 inline bool HudlessRequested() { return g_hudless_input >= 0.5f || g_presenter_view >= 0.5f; }
+// M16: how the HUD-less image is made. Direct (default) = the final pass, as recorded at the previous frame's final draw,
+// is replayed on its t0 before the frame's first HUD draw (no 1440p scene copy). Copy = the M10 copy before the HUD plus
+// the replay at present (A/B and fallback).
+inline float g_hudless_direct = 1.f;
 
 // The ReShade overlay is drawn into the frame, never into the HUD-less image: the HUD-less view is shown only while the
 // overlay is closed, so opening it always shows the frame with the menu.
@@ -116,6 +120,9 @@ inline float g_skip_game_present = 1.f;
 // thread waits on the presenter's frame fence, so the D3D11 queue never carries a cross-device wait (Windows' scheduler
 // resolves those between the two devices; M14 measured +1.0 ms per frame where the wait sits). GPU: the M12 D3D11 Wait.
 inline float g_slot_wait_gpu = 0.f;
+// M16 (experimental): FSR FG on async compute (FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT + allowAsyncWorkloads).
+// The FFX swapchain owns any async queue it uses; toggling rebuilds the FSR swapchain and FG context (FFX stays loaded).
+inline float g_fsr_async = 0.f;
 inline std::atomic<void*> g_skip_present_of{nullptr};
 inline std::atomic<HRESULT> g_skipped_present_result{S_OK};
 inline std::atomic<uint64_t> g_game_presents_skipped{0u};
@@ -315,6 +322,7 @@ struct Status {
   std::string failure;
   std::string present_hook_failure;
   uint64_t hudless_replays = 0u;
+  uint64_t hudless_direct_replays = 0u;
   uint64_t frames_without_tonemap = 0u;
   uint64_t frames_without_final_draw = 0u;
   uint32_t depth_width = 0u;
@@ -360,6 +368,46 @@ struct SharedInput {
   uint32_t width = 0u;
   uint32_t height = 0u;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+};
+
+// M16: a D3D11 pipeline state, captured with references. Slot counts cover the Falcom final passes (b0, RenoDX's b13,
+// s0, t0, one vertex buffer) with margin. Targets (RTVs, DSV, PS t0) are captured only for a state restored within the
+// same call: a kept reference to a back buffer view would block ResizeBuffers.
+inline constexpr uint32_t PIPELINE_CB_SLOTS = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+inline constexpr uint32_t PIPELINE_SAMPLER_SLOTS = 4u;
+inline constexpr uint32_t PIPELINE_VB_SLOTS = 2u;
+
+struct PipelineState11 {
+  Microsoft::WRL::ComPtr<ID3D11InputLayout> input_layout;
+  D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+  std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, PIPELINE_VB_SLOTS> vertex_buffers;
+  std::array<UINT, PIPELINE_VB_SLOTS> vertex_strides = {};
+  std::array<UINT, PIPELINE_VB_SLOTS> vertex_offsets = {};
+  Microsoft::WRL::ComPtr<ID3D11Buffer> index_buffer;
+  DXGI_FORMAT index_format = DXGI_FORMAT_UNKNOWN;
+  UINT index_offset = 0u;
+  Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader;
+  Microsoft::WRL::ComPtr<ID3D11HullShader> hull_shader;
+  Microsoft::WRL::ComPtr<ID3D11DomainShader> domain_shader;
+  Microsoft::WRL::ComPtr<ID3D11GeometryShader> geometry_shader;
+  Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader;
+  std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, PIPELINE_CB_SLOTS> vs_constant_buffers;
+  std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, PIPELINE_CB_SLOTS> ps_constant_buffers;
+  std::array<Microsoft::WRL::ComPtr<ID3D11SamplerState>, PIPELINE_SAMPLER_SLOTS> ps_samplers;
+  Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizer;
+  Microsoft::WRL::ComPtr<ID3D11BlendState> blend;
+  std::array<FLOAT, 4> blend_factor = {};
+  UINT sample_mask = 0xFFFFFFFFu;
+  Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depth_stencil;
+  UINT stencil_ref = 0u;
+  std::array<D3D11_VIEWPORT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports = {};
+  UINT viewport_count = 0u;
+  std::array<D3D11_RECT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scissors = {};
+  UINT scissor_count = 0u;
+  bool has_targets = false;
+  std::array<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> render_targets;
+  Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depth_target;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> ps_t0;
 };
 
 struct DrawArgs {
@@ -435,6 +483,12 @@ struct FrameInputs {
   // The final pass's t0, learned at each final draw; the next frame copies it before its first HUD draw into it.
   uint64_t hudless_source = 0u;
   uint64_t copied_frame = UINT64_MAX;  // presented_frames value of the last depth/motion copy
+  // M16 Direct: the final pass as recorded at the last final draw (no targets) and the source SRV it is replayed on.
+  PipelineState11 final_pipeline;
+  bool final_pipeline_valid = false;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> source_srv;
+  uint64_t copied_game_frame = UINT64_MAX;  // S2: game frame of the last complete depth/motion copy
+  uint64_t pending_game_frame = UINT64_MAX;  // S2: game frame the pending copy belongs to
   std::string logged_replay_detail;
   // The last presented frame, for the report.
   std::array<TraceDraw, TRACE_DRAW_LIMIT> last_trace = {};
@@ -461,6 +515,8 @@ struct FrameInputs {
   bool copy_pending = false;
   bool scene_copied = false;
   uint64_t scene_copy_source = 0u;
+  bool direct_replayed = false;   // M16: this frame's HUD-less image was replayed before the HUD
+  bool direct_mismatch = false;   // M16: this frame's final draw used other shaders than the replayed ones
   uint64_t final_source = 0u;
   bool final_seen = false;
   DrawArgs final_args;
@@ -534,6 +590,7 @@ struct State {
   bool ffx_attempted = false;
   bool ffx_ready = false;
   bool swapchain_from_ffx = false;
+  bool ffx_async = false;  // async workloads of the current FFX FG context
   ffxContext ffx_swapchain_context = nullptr;
   ffxContext ffx_fg_context = nullptr;
   FfxDispatchCounter ffx_counter;
@@ -565,6 +622,7 @@ struct State {
   bool gpu_timer_failed = false;
   std::array<GameTimerFrame11, GAME_TIMER_FRAMES> game_timer_frames;
   uint32_t game_timer_index = 0u;
+  uint64_t game_frames = 0u;  // present events seen (one per game frame), for once-per-frame work
   bool game_timer_failed = false;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> game_timer_context;
   std::chrono::steady_clock::time_point game_timer_last_present;
@@ -701,6 +759,100 @@ inline void DispatchCompute11(ID3D11DeviceContext* context, ID3D11ComputeShader*
   }
 }
 
+// Captures context's pipeline state into *state (released and replaced); with_targets also the RTVs, DSV and PS t0.
+inline void CapturePipelineState11(ID3D11DeviceContext* context, bool with_targets, PipelineState11* state) {
+  *state = {};
+  context->IAGetInputLayout(state->input_layout.GetAddressOf());
+  context->IAGetPrimitiveTopology(&state->topology);
+  std::array<ID3D11Buffer*, PIPELINE_VB_SLOTS> vertex_buffers = {};
+  context->IAGetVertexBuffers(0u, PIPELINE_VB_SLOTS, vertex_buffers.data(), state->vertex_strides.data(),
+                              state->vertex_offsets.data());
+  context->IAGetIndexBuffer(state->index_buffer.GetAddressOf(), &state->index_format, &state->index_offset);
+  context->VSGetShader(state->vertex_shader.GetAddressOf(), nullptr, nullptr);
+  context->HSGetShader(state->hull_shader.GetAddressOf(), nullptr, nullptr);
+  context->DSGetShader(state->domain_shader.GetAddressOf(), nullptr, nullptr);
+  context->GSGetShader(state->geometry_shader.GetAddressOf(), nullptr, nullptr);
+  context->PSGetShader(state->pixel_shader.GetAddressOf(), nullptr, nullptr);
+  std::array<ID3D11Buffer*, PIPELINE_CB_SLOTS> vs_constant_buffers = {};
+  context->VSGetConstantBuffers(0u, PIPELINE_CB_SLOTS, vs_constant_buffers.data());
+  std::array<ID3D11Buffer*, PIPELINE_CB_SLOTS> ps_constant_buffers = {};
+  context->PSGetConstantBuffers(0u, PIPELINE_CB_SLOTS, ps_constant_buffers.data());
+  std::array<ID3D11SamplerState*, PIPELINE_SAMPLER_SLOTS> ps_samplers = {};
+  context->PSGetSamplers(0u, PIPELINE_SAMPLER_SLOTS, ps_samplers.data());
+  // The Get* calls above returned references; the ComPtrs take them over without another AddRef.
+  for (uint32_t slot = 0u; slot < PIPELINE_VB_SLOTS; ++slot) {
+    state->vertex_buffers[slot].Attach(vertex_buffers[slot]);
+  }
+  for (uint32_t slot = 0u; slot < PIPELINE_CB_SLOTS; ++slot) {
+    state->vs_constant_buffers[slot].Attach(vs_constant_buffers[slot]);
+    state->ps_constant_buffers[slot].Attach(ps_constant_buffers[slot]);
+  }
+  for (uint32_t slot = 0u; slot < PIPELINE_SAMPLER_SLOTS; ++slot) {
+    state->ps_samplers[slot].Attach(ps_samplers[slot]);
+  }
+  context->RSGetState(state->rasterizer.GetAddressOf());
+  context->OMGetBlendState(state->blend.GetAddressOf(), state->blend_factor.data(), &state->sample_mask);
+  context->OMGetDepthStencilState(state->depth_stencil.GetAddressOf(), &state->stencil_ref);
+  state->viewport_count = static_cast<UINT>(state->viewports.size());
+  context->RSGetViewports(&state->viewport_count, state->viewports.data());
+  state->scissor_count = static_cast<UINT>(state->scissors.size());
+  context->RSGetScissorRects(&state->scissor_count, state->scissors.data());
+  state->has_targets = with_targets;
+  if (!with_targets) return;
+  std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> render_targets = {};
+  context->OMGetRenderTargets(static_cast<UINT>(render_targets.size()), render_targets.data(),
+                              state->depth_target.GetAddressOf());
+  for (size_t slot = 0u; slot < render_targets.size(); ++slot) {
+    state->render_targets[slot].Attach(render_targets[slot]);
+  }
+  context->PSGetShaderResources(0u, 1u, state->ps_t0.GetAddressOf());
+}
+
+// Binds state on context. Targets (if captured) go before PS t0, so a resource bound as both ends up as the RTV the
+// state names and the SRV the state names, in that order.
+inline void ApplyPipelineState11(ID3D11DeviceContext* context, const PipelineState11& state) {
+  context->IASetInputLayout(state.input_layout.Get());
+  context->IASetPrimitiveTopology(state.topology);
+  std::array<ID3D11Buffer*, PIPELINE_VB_SLOTS> vertex_buffers = {};
+  for (uint32_t slot = 0u; slot < PIPELINE_VB_SLOTS; ++slot) {
+    vertex_buffers[slot] = state.vertex_buffers[slot].Get();
+  }
+  context->IASetVertexBuffers(0u, PIPELINE_VB_SLOTS, vertex_buffers.data(), state.vertex_strides.data(),
+                              state.vertex_offsets.data());
+  context->IASetIndexBuffer(state.index_buffer.Get(), state.index_format, state.index_offset);
+  context->VSSetShader(state.vertex_shader.Get(), nullptr, 0u);
+  context->HSSetShader(state.hull_shader.Get(), nullptr, 0u);
+  context->DSSetShader(state.domain_shader.Get(), nullptr, 0u);
+  context->GSSetShader(state.geometry_shader.Get(), nullptr, 0u);
+  context->PSSetShader(state.pixel_shader.Get(), nullptr, 0u);
+  std::array<ID3D11Buffer*, PIPELINE_CB_SLOTS> vs_constant_buffers = {};
+  std::array<ID3D11Buffer*, PIPELINE_CB_SLOTS> ps_constant_buffers = {};
+  for (uint32_t slot = 0u; slot < PIPELINE_CB_SLOTS; ++slot) {
+    vs_constant_buffers[slot] = state.vs_constant_buffers[slot].Get();
+    ps_constant_buffers[slot] = state.ps_constant_buffers[slot].Get();
+  }
+  context->VSSetConstantBuffers(0u, PIPELINE_CB_SLOTS, vs_constant_buffers.data());
+  context->PSSetConstantBuffers(0u, PIPELINE_CB_SLOTS, ps_constant_buffers.data());
+  std::array<ID3D11SamplerState*, PIPELINE_SAMPLER_SLOTS> ps_samplers = {};
+  for (uint32_t slot = 0u; slot < PIPELINE_SAMPLER_SLOTS; ++slot) {
+    ps_samplers[slot] = state.ps_samplers[slot].Get();
+  }
+  context->PSSetSamplers(0u, PIPELINE_SAMPLER_SLOTS, ps_samplers.data());
+  context->RSSetState(state.rasterizer.Get());
+  context->OMSetBlendState(state.blend.Get(), state.blend_factor.data(), state.sample_mask);
+  context->OMSetDepthStencilState(state.depth_stencil.Get(), state.stencil_ref);
+  context->RSSetViewports(state.viewport_count, state.viewports.data());
+  context->RSSetScissorRects(state.scissor_count, state.scissors.data());
+  if (!state.has_targets) return;
+  std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> render_targets = {};
+  for (size_t slot = 0u; slot < render_targets.size(); ++slot) {
+    render_targets[slot] = state.render_targets[slot].Get();
+  }
+  context->OMSetRenderTargets(static_cast<UINT>(render_targets.size()), render_targets.data(), state.depth_target.Get());
+  ID3D11ShaderResourceView* const ps_t0 = state.ps_t0.Get();
+  context->PSSetShaderResources(0u, 1u, &ps_t0);
+}
+
 // Marks the start (end = false) or end of a GPU span on the immediate context. Caller holds g_state.mutex.
 inline void MarkGpuSpan(State* state, GpuSpan span, bool end) {
   if (state->gpu_timer_failed) return;
@@ -802,6 +954,7 @@ inline void OnGameFramePresent(reshade::api::command_queue* queue, reshade::api:
   const auto now = std::chrono::steady_clock::now();
   const std::unique_lock lock(g_state.mutex);
   g_game_frame_open.store(false, std::memory_order_relaxed);
+  g_state.game_frames += 1u;
   if (g_state.game_timer_last_present != std::chrono::steady_clock::time_point{}) {
     const auto frame_ms = std::chrono::duration<float, std::milli>(now - g_state.game_timer_last_present).count();
     g_state.status.game_frame_ms += 0.1f * (frame_ms - g_state.status.game_frame_ms);
@@ -902,6 +1055,7 @@ inline void TeardownSwapchain(State* state) {
     state->ffx_swapchain_context = nullptr;
   }
   state->swapchain_from_ffx = false;
+  state->ffx_async = false;
   state->presenter.swapchain.Reset();
   state->swapchain_from_streamline = false;
   state->presenter.shared_texture.Reset();
@@ -1068,6 +1222,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
                                  && !(DlssgRequested() && !g_state.streamline_attempted)
                                  && !(FsrfgRequested() && !g_state.ffx_attempted)
                                  && g_state.swapchain_from_ffx == (FsrfgRequested() && g_state.ffx_ready)
+                                 && (!g_state.swapchain_from_ffx || g_state.ffx_async == (g_fsr_async >= 0.5f))
                                  && g_state.swapchain_from_streamline
                                         == (g_state.streamline_factory != nullptr && !(FsrfgRequested() && g_state.ffx_ready));
   if (!mirrors_swapchain) {
@@ -1329,6 +1484,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
             .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS, .pNext = &backend.header},
             .hudlessBackBufferFormat = ffxApiGetSurfaceFormatDX12(format),
         };
+        g_state.ffx_async = g_fsr_async >= 0.5f;
         ffxCreateContextDescFrameGeneration frame_generation_create = {
             .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, .pNext = &hudless_format.header},
             .flags = (depth_inverted ? static_cast<uint32_t>(FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED) : 0u)
@@ -1337,7 +1493,9 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
                             : 0u)
                      | (g_motion_jittered >= 0.5f
                             ? static_cast<uint32_t>(FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION)
-                            : 0u),
+                            : 0u)
+                     | (g_state.ffx_async ? static_cast<uint32_t>(FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT)
+                                          : 0u),
             .displaySize = {.width = width, .height = height},
             .maxRenderSize = {.width = width, .height = height},
             .backBufferFormat = ffxApiGetSurfaceFormatDX12(format),
@@ -1641,6 +1799,9 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   // FSR Frame Generation (M5, prepare V2): configure every frame; the prepare dispatch runs on its own list on the
   // presenter queue before the present; the swapchain's generation callback dispatches on the FG context. Enabling uses
   // the same complete/incomplete streaks as DLSS-G.
+  // FSR's prepare list for this frame, submitted with the present's copy (one ExecuteCommandLists; M16).
+  ID3D12GraphicsCommandList* prepare_list = nullptr;
+  size_t prepare_index = 0u;
   if (g_state.swapchain_from_ffx) {
     auto& inputs = g_state.inputs;
     const camera::Constants camera_frame = take_camera_frame();
@@ -1673,7 +1834,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
         .frameGenerationCallback = &ForwardFrameGenerationDispatch,
         .frameGenerationCallbackUserContext = &g_state.ffx_counter,
         .frameGenerationEnabled = generation_enabled,
-        .allowAsyncWorkloads = false,
+        .allowAsyncWorkloads = g_state.ffx_async,
         .HUDLessColor = hudless_ffx,
         .flags = 0u,
         .onlyPresentGenerated = false,
@@ -1684,7 +1845,7 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     g_state.status.fsrfg_configure_result = g_state.ffx.configure(&g_state.ffx_fg_context, &configure.header);
     if (inputs_complete) {
       // Three allocators in turn: the CPU waits only if the one it reuses is still in use three prepares later.
-      const size_t prepare_index = static_cast<size_t>(g_state.ffx_frame_id % PRESENT_BUFFER_COUNT);
+      prepare_index = static_cast<size_t>(g_state.ffx_frame_id % PRESENT_BUFFER_COUNT);
       const uint64_t prepare_release = g_state.ffx_prepare_allocator_values[prepare_index];
       if (g_state.ffx_prepare_fence->GetCompletedValue() < prepare_release) {
         g_state.ffx_prepare_fence->SetEventOnCompletion(prepare_release, g_state.ffx_prepare_event.get());
@@ -1725,14 +1886,8 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       g_state.history_reset = false;
       g_state.status.fsrfg_prepare_result = g_state.ffx.dispatch(&g_state.ffx_fg_context, &prepare.header);
       g_state.ffx_prepare_list->Close();
-      // The prepare pass reads this frame's depth and motion, written on the D3D11 queue: the presenter queue waits for the
-      // D3D11 signal that follows them (PresentSharedFrame waits on the same value; a satisfied wait is free).
-      g_state.presenter.queue->Wait(g_state.presenter.shared_fence.Get(), g_state.shared.fence_value);
-      std::array<ID3D12CommandList*, 1> prepare_lists = {g_state.ffx_prepare_list.Get()};
-      g_state.presenter.queue->ExecuteCommandLists(static_cast<UINT>(prepare_lists.size()), prepare_lists.data());
-      g_state.ffx_prepare_fence_value += 1u;
-      g_state.presenter.queue->Signal(g_state.ffx_prepare_fence.Get(), g_state.ffx_prepare_fence_value);
-      g_state.ffx_prepare_allocator_values[prepare_index] = g_state.ffx_prepare_fence_value;
+      // Submitted by PresentSharedFrame after its wait for the D3D11 signal that follows depth and motion.
+      prepare_list = g_state.ffx_prepare_list.Get();
     }
   }
   FsrfgReason fsrfg_reason = FsrfgReason::OFF;
@@ -1760,11 +1915,17 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   }
   if (SUCCEEDED(present_hr)) {
     present_hr = PresentSharedFrame(present_source, g_state.shared.fence_value, (g_presenter_vsync >= 0.5f ? 1u : 0u),
-                                    &g_state.presenter);
+                                    prepare_list, &g_state.presenter);
   }
   if (FAILED(present_hr)) {
     fail(Reason::PRESENT_FAILED, present_hr);
     return;
+  }
+  if (prepare_list != nullptr) {
+    // The prepare list went out with this present's copy: its allocator is reusable once this signal passes.
+    g_state.ffx_prepare_fence_value += 1u;
+    g_state.presenter.queue->Signal(g_state.ffx_prepare_fence.Get(), g_state.ffx_prepare_fence_value);
+    g_state.ffx_prepare_allocator_values[prepare_index] = g_state.ffx_prepare_fence_value;
   }
   // This present (and the generation work queued before it) read the current set: it is free once the frame fence passes.
   g_state.inputs.release_value = g_state.presenter.frame_fence_value;

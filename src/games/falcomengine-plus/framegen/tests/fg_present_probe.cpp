@@ -574,7 +574,8 @@ int wmain(int argc, wchar_t* argv[]) {
         first_game_present_hr = game_present_hr;
       }
       on_frame(frames, FrameStage::BEFORE_PRESENT);
-      presenter_hr = falcom_framegen::PresentSharedFrame(presenter->shared_texture.Get(), game.shared.fence_value, 0u, presenter);
+      presenter_hr =
+          falcom_framegen::PresentSharedFrame(presenter->shared_texture.Get(), game.shared.fence_value, 0u, nullptr, presenter);
       if (FAILED(presenter_hr)) break;
       on_frame(frames, FrameStage::AFTER_PRESENT);
       frames += 1u;

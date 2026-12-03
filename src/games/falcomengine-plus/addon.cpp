@@ -17443,6 +17443,18 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 0.5f; },
     });
     settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenFsrAsync",
+        .binding = &falcom_framegen::passthrough::g_fsr_async,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "FSR FG async compute",
+        .section = "Frame Generation",
+        .tooltip = "Experimental. On = FSR frame generation runs on async compute where the driver allows it. Measure the "
+                   "frame rate with both; keep Off if it does not help or shows artifacts.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 2.5f; },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
         .key = "FrameGenHudlessInput",
         .binding = &falcom_framegen::passthrough::g_hudless_input,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -17452,6 +17464,19 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "Debug. On = frame generation gets the HUD-less image (much less UI ghosting; costs a copy and a "
                    "full-screen pass, plus the backend's UI handling). Off = no HUD-less input, to measure that cost.",
         .labels = {"Off", "On"},
+        .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 1.5f; },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "FrameGenHudlessDirect",
+        .binding = &falcom_framegen::passthrough::g_hudless_direct,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "HUD-less capture",
+        .section = "Frame Generation",
+        .tooltip = "Direct = the game's final pass is replayed before the HUD is drawn (no full-screen scene copy, faster). "
+                   "Copy = the scene is copied before the HUD and the final pass replayed at present (previous method). "
+                   "Compare with Presenter view = Difference: only the UI may light up in both.",
+        .labels = {"Copy", "Direct"},
         .is_visible = []() { return falcom_framegen::passthrough::g_framegen_mode >= 1.5f; },
     });
     settings.push_back(new renodx::utils::settings::Setting{

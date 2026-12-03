@@ -67,6 +67,85 @@ inline void CopyHudlessSource(uint64_t source) {
   inputs.scene_copy_source = source;
 }
 
+// This frame's HUD-less texture (typeless member of the back buffer's group) and its RTV in the final draw's view format.
+// Caller holds g_state.mutex and has acquired the frame slot.
+inline HRESULT EnsureHudlessTarget() {
+  auto& state = passthrough::g_state;
+  auto& inputs = state.inputs;
+  // The HUD-less texture is the typeless member of the back buffer's group, so its view can use the format of the game's
+  // own back-buffer view (an sRGB view encodes on write).
+  DXGI_FORMAT hudless_format = DXGI_FORMAT_UNKNOWN;
+  switch (state.status.format) {
+    case DXGI_FORMAT_B8G8R8A8_UNORM:     hudless_format = DXGI_FORMAT_B8G8R8A8_TYPELESS; break;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:     hudless_format = DXGI_FORMAT_R8G8B8A8_TYPELESS; break;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:  hudless_format = DXGI_FORMAT_R10G10B10A2_TYPELESS; break;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: hudless_format = DXGI_FORMAT_R16G16B16A16_TYPELESS; break;
+    default:                             break;
+  }
+  HRESULT hr = passthrough::EnsureSharedInput(&inputs.hudless, state.status.width, state.status.height, hudless_format,
+                                              static_cast<UINT>(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE));
+  if (SUCCEEDED(hr)) {
+    D3D11_RENDER_TARGET_VIEW_DESC hudless_rtv_desc = {};
+    Microsoft::WRL::ComPtr<ID3D11Resource> hudless_rtv_resource;
+    if (inputs.hudless_rtv != nullptr) {
+      inputs.hudless_rtv->GetDesc(&hudless_rtv_desc);
+      inputs.hudless_rtv->GetResource(hudless_rtv_resource.GetAddressOf());
+    }
+    if (inputs.hudless_rtv == nullptr || hudless_rtv_desc.Format != inputs.final_rtv_desc.Format
+        || hudless_rtv_resource.Get() != static_cast<ID3D11Resource*>(inputs.hudless.texture.Get())) {
+      hr = state.device11->CreateRenderTargetView(inputs.hudless.texture.Get(), &inputs.final_rtv_desc,
+                                                  inputs.hudless_rtv.ReleaseAndGetAddressOf());
+    }
+  }
+  return hr;
+}
+
+// M16 Direct: replays the final pass recorded at the previous frame's final draw on source (its t0, still without UI) into
+// this frame's HUD-less texture, with the game's pipeline state saved and restored around it. Returns false when it cannot
+// (no recorded state, view creation failure); the caller then copies the scene (M10 path). Caller holds g_state.mutex.
+inline bool ReplayHudlessDirect(uint64_t source) {
+  auto& state = passthrough::g_state;
+  auto& inputs = state.inputs;
+  if (!inputs.final_pipeline_valid || inputs.final_pipeline.pixel_shader == nullptr) return false;
+  passthrough::AcquireFrameSlot(&state);
+  HRESULT hr = EnsureHudlessTarget();
+  if (SUCCEEDED(hr)) {
+    hr = passthrough::EnsureShaderResourceView11(state.device11.Get(), reinterpret_cast<ID3D11Resource*>(source),  // NOLINT(performance-no-int-to-ptr)
+                                                inputs.final_srv_desc.Format, &inputs.source_srv);
+  }
+  if (FAILED(hr)) {
+    state.status.inputs_hr = static_cast<uint32_t>(hr);
+    state.status.inputs_failure = "direct HUD-less views";
+    return false;
+  }
+  ID3D11DeviceContext* const context = state.context11.Get();
+  passthrough::PipelineState11 game_state;
+  passthrough::CapturePipelineState11(context, true, &game_state);
+  passthrough::ApplyPipelineState11(context, inputs.final_pipeline);
+  ID3D11RenderTargetView* const hudless_rtv = inputs.hudless_rtv.Get();
+  ID3D11ShaderResourceView* const source_srv = inputs.source_srv.Get();
+  context->OMSetRenderTargets(1u, &hudless_rtv, nullptr);
+  context->PSSetShaderResources(0u, 1u, &source_srv);
+  context->RSSetViewports(1u, &inputs.final_viewport);
+  const passthrough::DrawArgs& args = inputs.final_args;
+  passthrough::MarkGpuSpan(&state, passthrough::GpuSpan::HUDLESS, false);
+  if (args.indexed) {
+    context->DrawIndexedInstanced(args.count, args.instance_count, args.first, args.vertex_offset, args.first_instance);
+  } else {
+    context->DrawInstanced(args.count, args.instance_count, args.first, args.first_instance);
+  }
+  passthrough::MarkGpuSpan(&state, passthrough::GpuSpan::HUDLESS, true);
+  // The game's RTV0 can alias source: unbind the SRV first so restoring it is not an RTV/SRV hazard.
+  ID3D11ShaderResourceView* const unbind_srv = nullptr;
+  context->PSSetShaderResources(0u, 1u, &unbind_srv);
+  passthrough::ApplyPipelineState11(context, game_state);
+  inputs.scene_copied = true;
+  inputs.scene_copy_source = source;
+  inputs.direct_replayed = true;
+  state.status.hudless_direct_replays += 1u;
+  return true;
+}
+
 // Copies this frame's depth and motion. Runs at the first draw after the tonemap, when both are final, or at present when no draw followed. Caller holds g_state.mutex.
 inline void CopyPendingInputs() {
   auto& state = passthrough::g_state;
@@ -82,20 +161,22 @@ inline void CopyPendingInputs() {
   const auto copy_input = [&](const Microsoft::WRL::ComPtr<ID3D11Resource>& source, passthrough::SharedInput* input,
                               const char* what) {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> source_texture;
-    if (source == nullptr || FAILED(source.As(&source_texture))) return;
+    if (source == nullptr || FAILED(source.As(&source_texture))) return false;
     D3D11_TEXTURE2D_DESC source_desc = {};
     source_texture->GetDesc(&source_desc);
     const HRESULT hr = passthrough::EnsureSharedInput(input, source_desc.Width, source_desc.Height, source_desc.Format,
                                                       D3D11_BIND_SHADER_RESOURCE);
     if (FAILED(hr)) {
       record_failure(what, hr);
-      return;
+      return false;
     }
     // Whole subresource 0 at (0, 0): the only copy D3D11 allows from a depth-stencil resource.
     context->CopySubresourceRegion(input->texture.Get(), 0u, 0u, 0u, 0u, source_texture.Get(), 0u, nullptr);
+    return true;
   };
   // Depth-stencil formats (D24S8, D32S8) cannot be shared with D3D12, so the depth is converted to R32_FLOAT by a
   // compute pass reading the game's own depth view. Compute state is saved and restored around it.
+  bool depth_copied = false;
   if (inputs.pending_depth_srv != nullptr) {
     Microsoft::WRL::ComPtr<ID3D11Resource> depth_resource;
     inputs.pending_depth_srv->GetResource(depth_resource.GetAddressOf());
@@ -118,16 +199,21 @@ inline void CopyPendingInputs() {
       passthrough::DispatchCompute11(context, inputs.depth_convert_cs.Get(),
                                      {inputs.pending_depth_srv.Get(), nullptr}, inputs.depth_uav.Get(),
                                      (depth_desc.Width + 7u) / 8u, (depth_desc.Height + 7u) / 8u);
+      depth_copied = true;
       state.status.depth_source_format = depth_desc.Format;
     } else {
       record_failure("convert depth", hr);
     }
   }
-  copy_input(inputs.pending_motion, &inputs.motion, "share motion");
+  const bool motion_copied = copy_input(inputs.pending_motion, &inputs.motion, "share motion");
   inputs.pending_depth_srv.Reset();
   inputs.pending_motion.Reset();
   passthrough::MarkGpuSpan(&state, passthrough::GpuSpan::INPUTS, true);
-  inputs.copied_frame = state.status.presented_frames;
+  // Only a complete copy counts: frame generation needs both, and a failed copy lets a later tonemap call retry this frame.
+  if (depth_copied && motion_copied) {
+    inputs.copied_frame = state.status.presented_frames;
+    inputs.copied_game_frame = inputs.pending_game_frame;
+  }
   state.status.depth_width = inputs.depth.width;
   state.status.depth_height = inputs.depth.height;
   state.status.depth_format = inputs.depth.format;
@@ -156,12 +242,19 @@ inline void OnTonemapDraw(reshade::api::command_list* cmd_list, reshade::api::re
   if (state.presenter.swapchain == nullptr) return;
   auto& inputs = state.inputs;
   inputs.tonemap_target = reinterpret_cast<ID3D11Resource*>(target.handle);  // NOLINT(performance-no-int-to-ptr)
-  inputs.pending_depth_srv = reinterpret_cast<ID3D11ShaderResourceView*>(depth_view.handle);  // NOLINT(performance-no-int-to-ptr)
-  inputs.pending_motion = reinterpret_cast<ID3D11Resource*>(motion.handle);  // NOLINT(performance-no-int-to-ptr)
   inputs.tonemap_hash = tonemap_hash;
-  inputs.copy_pending = true;
+  // M16: depth and motion are copied once per game frame. A second tonemap call in the same frame (Sora runs its tonemap
+  // shader twice, Kai its overlay pass twice) re-arms only the HUD-less tracking below, unless this frame's copy failed.
+  if (inputs.copied_game_frame != state.game_frames) {
+    inputs.pending_depth_srv = reinterpret_cast<ID3D11ShaderResourceView*>(depth_view.handle);  // NOLINT(performance-no-int-to-ptr)
+    inputs.pending_motion = reinterpret_cast<ID3D11Resource*>(motion.handle);  // NOLINT(performance-no-int-to-ptr)
+    inputs.pending_game_frame = state.game_frames;
+    inputs.copy_pending = true;
+  }
   inputs.final_seen = false;
   inputs.scene_copied = false;
+  inputs.direct_replayed = false;
+  inputs.direct_mismatch = false;
   inputs.draws_after_final = 0u;
   passthrough::g_after_tonemap.store(true, std::memory_order_relaxed);
 }
@@ -203,7 +296,10 @@ inline void RecordDrawAfterTonemap(reshade::api::command_list* cmd_list, const p
   if (passthrough::HudlessRequested() && !inputs.scene_copied && target != 0u && target == inputs.hudless_source
       && (target == tonemap_target
           || (pixel_hash != 0u && std::ranges::find(g_hud_pixel_shaders, pixel_hash) != g_hud_pixel_shaders.end()))) {
-    CopyHudlessSource(target);
+    const bool replayed_direct = passthrough::g_hudless_direct >= 0.5f && ReplayHudlessDirect(target);
+    if (!replayed_direct) {
+      CopyHudlessSource(target);
+    }
   }
   // The final composite: the frame's last draw into the back buffer that reads a t0.
   const bool final_candidate = target != 0u && target == reinterpret_cast<uint64_t>(state.back_buffer11) && source != 0u;
@@ -235,6 +331,24 @@ inline void RecordDrawAfterTonemap(reshade::api::command_list* cmd_list, const p
       final_srv->Release();
     }
     inputs.final_viewport = final_viewport;
+    if (passthrough::g_hudless_direct >= 0.5f) {
+      // A frame whose HUD-less image was replayed with other shaders than its own final draw's is not used.
+      ID3D11PixelShader* final_pixel_shader = nullptr;
+      native_context->PSGetShader(&final_pixel_shader, nullptr, nullptr);
+      ID3D11VertexShader* final_vertex_shader = nullptr;
+      native_context->VSGetShader(&final_vertex_shader, nullptr, nullptr);
+      inputs.direct_mismatch = inputs.direct_replayed
+                               && (final_pixel_shader != inputs.final_pipeline.pixel_shader.Get()
+                                   || final_vertex_shader != inputs.final_pipeline.vertex_shader.Get());
+      if (final_pixel_shader != nullptr) {
+        final_pixel_shader->Release();
+      }
+      if (final_vertex_shader != nullptr) {
+        final_vertex_shader->Release();
+      }
+      passthrough::CapturePipelineState11(native_context, false, &inputs.final_pipeline);
+      inputs.final_pipeline_valid = inputs.final_views_valid;
+    }
   } else if (inputs.final_seen) {
     inputs.draws_after_final += 1u;
   }
@@ -304,6 +418,8 @@ inline void OnPresent() {
     replay_failure = "no final draw this frame";
   } else if (inputs.draws_after_final != 0u) {
     replay_failure = "draws after the final draw";
+  } else if (inputs.direct_mismatch) {
+    replay_failure = "final pass changed since the direct replay";
   } else if (!inputs.scene_copied || inputs.scene_copy_source != inputs.final_source) {
     replay_failure = "no HUD-less source copy";
   } else if (!inputs.final_views_valid) {
@@ -323,38 +439,16 @@ inline void OnPresent() {
   inputs.last_present_rtv_bound = game_rtvs[0] != nullptr;
   inputs.last_present_srv_bound = game_srv != nullptr;
   inputs.last_present_ps_bound = game_ps != nullptr;
-  if (replay_failure == nullptr && game_ps == nullptr) {
+  if (replay_failure == nullptr && !inputs.direct_replayed && game_ps == nullptr) {
     replay_failure = "pixel shader unbound at present";
   }
   HRESULT hr = S_OK;
   bool replayed = false;
-  if (replay_failure == nullptr) {
+  if (replay_failure == nullptr && inputs.direct_replayed) {
+    replayed = true;  // M16 Direct: replayed before the HUD; nothing left to draw at present
+  } else if (replay_failure == nullptr) {
     passthrough::AcquireFrameSlot(&state);
-    // The HUD-less texture is the typeless member of the back buffer's group, so its view can use the format of the
-    // game's own back-buffer view (an sRGB view encodes on write).
-    DXGI_FORMAT hudless_format = DXGI_FORMAT_UNKNOWN;
-    switch (state.status.format) {
-      case DXGI_FORMAT_B8G8R8A8_UNORM:     hudless_format = DXGI_FORMAT_B8G8R8A8_TYPELESS; break;
-      case DXGI_FORMAT_R8G8B8A8_UNORM:     hudless_format = DXGI_FORMAT_R8G8B8A8_TYPELESS; break;
-      case DXGI_FORMAT_R10G10B10A2_UNORM:  hudless_format = DXGI_FORMAT_R10G10B10A2_TYPELESS; break;
-      case DXGI_FORMAT_R16G16B16A16_FLOAT: hudless_format = DXGI_FORMAT_R16G16B16A16_TYPELESS; break;
-      default:                             break;
-    }
-    hr = passthrough::EnsureSharedInput(&inputs.hudless, state.status.width, state.status.height, hudless_format,
-                                        static_cast<UINT>(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE));
-    if (SUCCEEDED(hr)) {
-      D3D11_RENDER_TARGET_VIEW_DESC hudless_rtv_desc = {};
-      Microsoft::WRL::ComPtr<ID3D11Resource> hudless_rtv_resource;
-      if (inputs.hudless_rtv != nullptr) {
-        inputs.hudless_rtv->GetDesc(&hudless_rtv_desc);
-        inputs.hudless_rtv->GetResource(hudless_rtv_resource.GetAddressOf());
-      }
-      if (inputs.hudless_rtv == nullptr || hudless_rtv_desc.Format != inputs.final_rtv_desc.Format
-          || hudless_rtv_resource.Get() != static_cast<ID3D11Resource*>(inputs.hudless.texture.Get())) {
-        hr = state.device11->CreateRenderTargetView(inputs.hudless.texture.Get(), &inputs.final_rtv_desc,
-                                                    inputs.hudless_rtv.ReleaseAndGetAddressOf());
-      }
-    }
+    hr = EnsureHudlessTarget();
     if (SUCCEEDED(hr)) {
       D3D11_SHADER_RESOURCE_VIEW_DESC scene_srv_desc = {};
       Microsoft::WRL::ComPtr<ID3D11Resource> scene_srv_resource;
@@ -427,7 +521,7 @@ inline void OnPresent() {
   if (replayed) {
     inputs.replayed_frame = state.status.presented_frames;
     state.status.hudless_replays += 1u;
-    state.status.replay_detail = "ok";
+    state.status.replay_detail = (inputs.direct_replayed ? "ok (direct)" : "ok");
   } else {
     state.status.replay_detail = std::format("{} (hr=0x{:08x})", replay_failure, static_cast<uint32_t>(hr));
     if (passthrough::HudlessRequested()) {
@@ -465,6 +559,8 @@ inline void OnPresent() {
   inputs.tonemap_target.Reset();
   inputs.copy_pending = false;
   inputs.scene_copied = false;
+  inputs.direct_replayed = false;
+  inputs.direct_mismatch = false;
   inputs.final_seen = false;
   inputs.draws_after_final = 0u;
   inputs.final_views_valid = false;
