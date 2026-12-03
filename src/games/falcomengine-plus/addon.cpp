@@ -17484,7 +17484,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "FrameGenHudlessDirect",
         .binding = &falcom_framegen::passthrough::g_hudless_direct,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
+        .default_value = 0.f,
         .label = "HUD-less capture",
         .section = "Frame Generation",
         .tooltip = "Direct = the game's final pass is replayed before the HUD is drawn (no full-screen scene copy, faster). "

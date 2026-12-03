@@ -39,13 +39,14 @@ inline void CopyReportToClipboard(const char* game) {
                         status.present_hook_failure);
     text += std::format("[inputs] hudless_replays={} frames_without_final_draw={} frames_without_tonemap={} replay='{}' "
                         "depth={}x{} format={} source_format={} motion={}x{} format={} generation={} inputs_hr=0x{:08x} "
-                        "inputs_failure='{}' compute_failure='{}' hudless_capture={} direct_replays={}\n",
+                        "inputs_failure='{}' compute_failure='{}' hudless_capture={} direct_replays={} snapshot_buffers={} "
+                        "snapshot_bytes={}\n",
                         status.hudless_replays, status.frames_without_final_draw, status.frames_without_tonemap,
                         status.replay_detail, status.depth_width, status.depth_height, static_cast<uint32_t>(status.depth_format),
                         static_cast<uint32_t>(status.depth_source_format), status.motion_width, status.motion_height,
                         static_cast<uint32_t>(status.motion_format), inputs.generation, status.inputs_hr, status.inputs_failure,
                         status.compute_failure, (passthrough::g_hudless_direct >= 0.5f ? "direct" : "copy"),
-                        status.hudless_direct_replays);
+                        status.hudless_direct_replays, status.hudless_snapshot_buffers, status.hudless_snapshot_bytes);
     text += std::format("[final draw] seen={} draws_after_final={} indexed={} count={} instances={} first={} vertex_offset={} "
                         "rtv_format={} srv_format={} viewport={}x{}+{},{} present_bound rtv={} srv={} ps={} back_buffer=0x{:x} "
                         "tonemap_target=0x{:x} draws_after_tonemap={} traced={}\n",

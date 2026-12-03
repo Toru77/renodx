@@ -86,10 +86,10 @@ inline bool InputsRequested() { return DlssgRequested() || FsrfgRequested() || g
 // HUD-less input for frame generation (debug A/B of its cost); the HUD-less view always needs it.
 inline float g_hudless_input = 1.f;
 inline bool HudlessRequested() { return g_hudless_input >= 0.5f || g_presenter_view >= 0.5f; }
-// M16: how the HUD-less image is made. Direct (default) = the final pass, as recorded at the previous frame's final draw,
-// is replayed on its t0 before the frame's first HUD draw (no 1440p scene copy). Copy = the M10 copy before the HUD plus
-// the replay at present (A/B and fallback).
-inline float g_hudless_direct = 1.f;
+// M16: how the HUD-less image is made. Copy (default) = the M10 copy before the HUD plus the replay at present (A/B and
+// fallback). Direct = the final pass recorded at the previous frame's final draw, replayed on its t0 before the frame's
+// first HUD draw (no 1440p scene copy).
+inline float g_hudless_direct = 0.f;
 
 // The ReShade overlay is drawn into the frame, never into the HUD-less image: the HUD-less view is shown only while the
 // overlay is closed, so opening it always shows the frame with the menu.
@@ -326,6 +326,8 @@ struct Status {
   std::string present_hook_failure;
   uint64_t hudless_replays = 0u;
   uint64_t hudless_direct_replays = 0u;
+  uint32_t hudless_snapshot_buffers = 0u;  // M17: buffers in the last Direct snapshot
+  uint64_t hudless_snapshot_bytes = 0u;    // M17: their total size
   uint64_t frames_without_tonemap = 0u;
   uint64_t frames_without_final_draw = 0u;
   uint32_t depth_width = 0u;
@@ -496,6 +498,12 @@ struct FrameInputs {
   PipelineState11 final_pipeline;
   bool final_pipeline_valid = false;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> source_srv;
+  // M17 Direct: the final pass's buffer contents as they were at present (persistent, recreated only when a source buffer's
+  // description changes). final_pipeline points at them after each snapshot; inputs = {} releases them.
+  std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, PIPELINE_CB_SLOTS> vs_cb_snapshots;
+  std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, PIPELINE_CB_SLOTS> ps_cb_snapshots;
+  std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, PIPELINE_VB_SLOTS> vb_snapshots;
+  Microsoft::WRL::ComPtr<ID3D11Buffer> ib_snapshot;
   uint64_t copied_game_frame = UINT64_MAX;  // S2: game frame of the last complete depth/motion copy
   uint64_t pending_game_frame = UINT64_MAX;  // S2: game frame the pending copy belongs to
   std::string logged_replay_detail;

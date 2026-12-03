@@ -101,8 +101,9 @@ inline HRESULT EnsureHudlessTarget() {
 }
 
 // M16 Direct: replays the final pass recorded at the previous frame's final draw on source (its t0, still without UI) into
-// this frame's HUD-less texture, with the game's pipeline state saved and restored around it. Returns false when it cannot
-// (no recorded state, view creation failure); the caller then copies the scene (M10 path). Caller holds g_state.mutex.
+// this frame's HUD-less texture, with the game's pipeline state saved and restored around it. M17: the pass is replayed
+// with that frame's buffer contents, copied at its present. Returns false when it cannot (no recorded state, view creation
+// failure); the caller then copies the scene (M10 path). Caller holds g_state.mutex.
 inline bool ReplayHudlessDirect(uint64_t source) {
   auto& state = passthrough::g_state;
   auto& inputs = state.inputs;
@@ -348,6 +349,8 @@ inline void RecordDrawAfterTonemap(reshade::api::command_list* cmd_list, const p
       }
       passthrough::CapturePipelineState11(native_context, false, &inputs.final_pipeline);
       inputs.final_pipeline_valid = inputs.final_views_valid;
+    } else {
+      inputs.final_pipeline_valid = false;
     }
   } else if (inputs.final_seen) {
     inputs.draws_after_final += 1u;
@@ -497,6 +500,72 @@ inline void OnPresent() {
   }
   if (game_ps != nullptr) {
     game_ps->Release();
+  }
+  // M17 Direct: the final pass's buffers still hold what its draw read (ReShade rewrites RenoDX's b13 on every push, so
+  // by the next frame's HUD they hold other values). Their contents are copied now, when the final draw was the frame's
+  // last, and the recorded state points at the copies: the next direct replay reads this frame's values and no game
+  // buffer stays referenced across frames. Otherwise the next frame copies the scene (M10 path).
+  if (inputs.final_pipeline_valid && inputs.final_seen && inputs.draws_after_final == 0u) {
+    HRESULT snapshot_hr = S_OK;
+    uint32_t snapshot_buffers = 0u;
+    uint64_t snapshot_bytes = 0u;
+    const auto snapshot_buffer = [&](Microsoft::WRL::ComPtr<ID3D11Buffer>* bound,
+                                     Microsoft::WRL::ComPtr<ID3D11Buffer>* snapshot) {
+      if (*bound == nullptr || FAILED(snapshot_hr)) return;
+      D3D11_BUFFER_DESC source_desc = {};
+      (*bound)->GetDesc(&source_desc);
+      // CopyResource needs the same type and size; usage and CPU access may differ (a DYNAMIC or IMMUTABLE source
+      // copies into a DEFAULT buffer). Only buffer-layout misc flags are kept (never SHARED or GDI flags).
+      constexpr UINT LAYOUT_MISC_FLAGS = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS
+                                         | D3D11_RESOURCE_MISC_BUFFER_STRUCTURED | D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+      const D3D11_BUFFER_DESC snapshot_desc = {
+          .ByteWidth = source_desc.ByteWidth,
+          .Usage = D3D11_USAGE_DEFAULT,
+          .BindFlags = source_desc.BindFlags,
+          .CPUAccessFlags = 0u,
+          .MiscFlags = source_desc.MiscFlags & LAYOUT_MISC_FLAGS,
+          .StructureByteStride = ((source_desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) != 0u
+                                      ? source_desc.StructureByteStride
+                                      : 0u),
+      };
+      D3D11_BUFFER_DESC existing_desc = {};
+      if (*snapshot != nullptr) {
+        (*snapshot)->GetDesc(&existing_desc);
+      }
+      if (*snapshot == nullptr || existing_desc.ByteWidth != snapshot_desc.ByteWidth
+          || existing_desc.BindFlags != snapshot_desc.BindFlags || existing_desc.MiscFlags != snapshot_desc.MiscFlags
+          || existing_desc.StructureByteStride != snapshot_desc.StructureByteStride) {
+        snapshot_hr = state.device11->CreateBuffer(&snapshot_desc, nullptr, snapshot->ReleaseAndGetAddressOf());
+        if (FAILED(snapshot_hr)) return;
+      }
+      context->CopyResource(snapshot->Get(), bound->Get());
+      *bound = *snapshot;
+      snapshot_buffers += 1u;
+      snapshot_bytes += source_desc.ByteWidth;
+    };
+    passthrough::PipelineState11& pipeline = inputs.final_pipeline;
+    for (uint32_t slot = 0u; slot < passthrough::PIPELINE_CB_SLOTS; ++slot) {
+      snapshot_buffer(&pipeline.vs_constant_buffers[slot], &inputs.vs_cb_snapshots[slot]);
+      snapshot_buffer(&pipeline.ps_constant_buffers[slot], &inputs.ps_cb_snapshots[slot]);
+    }
+    for (uint32_t slot = 0u; slot < passthrough::PIPELINE_VB_SLOTS; ++slot) {
+      snapshot_buffer(&pipeline.vertex_buffers[slot], &inputs.vb_snapshots[slot]);
+    }
+    if (inputs.final_args.indexed) {
+      snapshot_buffer(&pipeline.index_buffer, &inputs.ib_snapshot);
+    } else {
+      pipeline.index_buffer.Reset();  // a non-indexed final draw reads none; no game buffer is kept
+    }
+    if (SUCCEEDED(snapshot_hr)) {
+      state.status.hudless_snapshot_buffers = snapshot_buffers;
+      state.status.hudless_snapshot_bytes = snapshot_bytes;
+    } else {
+      inputs.final_pipeline_valid = false;
+      state.status.inputs_hr = static_cast<uint32_t>(snapshot_hr);
+      state.status.inputs_failure = "direct buffer snapshot";
+    }
+  } else {
+    inputs.final_pipeline_valid = false;
   }
   // The trace ring in draw order.
   const auto copy_trace = [&inputs](std::array<passthrough::TraceDraw, passthrough::TRACE_DRAW_LIMIT>* destination) {
