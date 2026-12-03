@@ -17848,16 +17848,15 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_visible = extended_shadows_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCubeDedup",
-        .binding = &falcom_extended_shadows::g_cube_dedup_enabled,
+        .key = "ExtShadowCubeGpuTiming",
+        .binding = &falcom_extended_shadows::g_cube_gpu_timing_enabled,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Skip Repeated Caster Draws",
+        .default_value = 0.f,
+        .label = "Cube GPU Timing",
         .section = "Extended Shadows",
-        .tooltip = "Draws a caster that the game renders into several shadow maps only once. Turn off to check that no "
-                   "shadow-casting geometry goes missing from the preview.",
+        .tooltip = "Samples one frame in 8 with whole-frame and shadow-pass GPU timestamps (no per-draw queries), kept "
+                   "separately for Cube Shadow Maps on and off. For clean numbers keep Enable Diagnostics off.",
         .labels = {"Off", "On"},
-        .is_enabled = extended_shadows_cube_on,
         .is_visible = extended_shadows_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
