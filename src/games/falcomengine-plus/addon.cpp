@@ -131,7 +131,8 @@ ShaderInjectData shader_injection = {
     .gtvbao_denoise_leak_threshold = 2.5f,
     .gtvbao_denoise_leak_strength = 0.5f,
     .gtvbao_temporal_blend = 0.f,
-    .gtvbao_disocclusion_threshold = 0.01f,
+    .ext_char_point_shadow_cel_threshold = 0.5f,
+    .ext_char_point_shadow_cel_softness = 0.2f,
     .gtvbao_debug_view = 0.f,
     .gtvbao_debug_logging = 0.f,
     .gtvbao_dedicated_bound = 0.f,
@@ -290,7 +291,7 @@ ShaderInjectData shader_injection = {
     .ext_point_shadow_sample_count = 12.f,
     .ext_point_shadow_cross_face = 1.f,
     .ext_char_point_shadow = 1.f,
-    .ext_char_point_shadow_strength = 0.75f,
+    .ext_char_point_shadow_strength = 0.5f,
     .dynCube_ssr_enabled = 0.f,
     .dynCube_ssr_samples = 16.f,
     .dynCube_ssr_distance = 20.f,
@@ -312,6 +313,7 @@ ShaderInjectData shader_injection = {
     .dynCube_force_ssr = 0.f,
     .dynCube_layer_mix = -1.f,
     .dynCube_blur = 0.f,
+    .ext_char_point_shadow_warmth = 0.5f,
     .dynCube_lookup_direction_flip = 0.f,
     .dynCube_coverage_fade = 0.f,
     .dynCube_coverage_width = 2.f,
@@ -323,7 +325,7 @@ ShaderInjectData shader_injection = {
     .dynCube_vertical_offset = 0.f,
     .dynCube_worldbox_contrib = 0.25f,
     .ext_char_point_shadow_bias = 1.5f,
-    .ext_char_point_shadow_blur_radius = 0.05f,
+    .ext_char_point_shadow_blur_radius = 0.025f,
     .ext_char_point_shadow_light_size = 0.1f,
     .ext_char_point_shadow_terminator_fade = 0.25f,
     .ext_point_shadow_contact_fix = 1.f,
@@ -382,8 +384,8 @@ ShaderInjectData shader_injection = {
     .fxaa_edge_threshold_min = 0.0625f,
     // �� GTVBAO low-resolution spatial pipeline defaults: Full = existing behavior ��
     .gtvbao_resolution = 0.f,
-    .gtvbao_upscale_plane_sigma = 40.f,
-    .gtvbao_upscale_normal_power = 16.f,
+    .ext_point_shadow_fade_start = 25.f,
+    .ext_point_shadow_fade_end = 35.f,
     .gtvbao_upscale_debug = 0.f,
     // �� DOF IS-FAST rotated gather ��
     .dof_isfast_enabled = 1.f,
@@ -18110,6 +18112,37 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_enabled = extended_shadows_apply_on,
         .is_visible = extended_shadows_apply_visible,
     });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowPointFadeStart",
+        .binding = &shader_injection.ext_point_shadow_fade_start,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 25.f,
+        .label = "Point Shadow Fade Start",
+        .section = "Extended Shadows",
+        .tooltip = "Camera distance in world units where point-light shadows (surfaces and characters) start fading out, so "
+                   "distant cube shadows appear gradually instead of popping in. Measured straight from the camera, so turning "
+                   "the camera changes nothing.",
+        .min = 0.f,
+        .max = 100.f,
+        .format = "%.1f",
+        .is_enabled = extended_shadows_apply_on,
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowPointFadeEnd",
+        .binding = &shader_injection.ext_point_shadow_fade_end,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 35.f,
+        .label = "Point Shadow Fade End",
+        .section = "Extended Shadows",
+        .tooltip = "Camera distance in world units where point-light shadows are fully faded out. At or below Fade Start, "
+                   "shadows cut off at Fade Start.",
+        .min = 0.f,
+        .max = 100.f,
+        .format = "%.1f",
+        .is_enabled = extended_shadows_apply_on,
+        .is_visible = extended_shadows_apply_visible,
+    });
     const auto extended_shadows_character_on = [extended_shadows_apply_on]() {
       return extended_shadows_apply_on() && shader_injection.ext_char_point_shadow >= 0.5f;
     };
@@ -18131,7 +18164,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCharStrength",
         .binding = &shader_injection.ext_char_point_shadow_strength,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.75f,
+        .default_value = 0.5f,
         .label = "Character Strength",
         .section = "Extended Shadows",
         .tooltip = "How much of a point light the cube shadow removes from characters. The ratio also dims the character's "
@@ -18162,7 +18195,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCharBlurRadius",
         .binding = &shader_injection.ext_char_point_shadow_blur_radius,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.05f,
+        .default_value = 0.025f,
         .label = "Character Blur Radius",
         .section = "Extended Shadows",
         .tooltip = "Blur radius in world units for shadows on characters (Fixed Radius; with Contact Hardening, the floor "
@@ -18201,6 +18234,53 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "The game lights characters on the side facing away from a lamp too, where the cube only shows the "
                    "character's own body. A lamp's shadow fades in from surfaces at right angles to it (N.L 0) to N.L of this "
                    "value. 0 = no fade (hard self-shadow line).",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = extended_shadows_character_on,
+        .is_visible = extended_shadows_char_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCharCelSoftness",
+        .binding = &shader_injection.ext_char_point_shadow_cel_softness,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.2f,
+        .label = "Character Cel Softness",
+        .section = "Extended Shadows",
+        .tooltip = "Width of the shadow edge on characters, as a share of the filtered shadow. Low = crisp cel-shaded shadow "
+                   "shapes; 1 = the filter's own soft edge (off).",
+        .min = 0.05f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = extended_shadows_character_on,
+        .is_visible = extended_shadows_char_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCharCelThreshold",
+        .binding = &shader_injection.ext_char_point_shadow_cel_threshold,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.5f,
+        .label = "Character Cel Threshold",
+        .section = "Extended Shadows",
+        .tooltip = "Where the crisp shadow edge on characters sits within the soft one. Higher = larger shadows, lower = "
+                   "smaller shadows.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = [extended_shadows_character_on]() {
+          return extended_shadows_character_on() && shader_injection.ext_char_point_shadow_cel_softness < 1.f;
+        },
+        .is_visible = extended_shadows_char_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCharWarmth",
+        .binding = &shader_injection.ext_char_point_shadow_warmth,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.5f,
+        .label = "Character Shadow Warmth",
+        .section = "Extended Shadows",
+        .tooltip = "Tints character pixels that point-light shadows darken slightly warmer, more so the darker the shadow, "
+                   "so shadowed skin stays rich instead of turning grey. Never brightens. 0 = neutral.",
         .min = 0.f,
         .max = 1.f,
         .format = "%.2f",

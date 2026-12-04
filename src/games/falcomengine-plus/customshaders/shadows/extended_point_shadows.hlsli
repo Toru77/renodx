@@ -6,17 +6,19 @@
 // LIGHTING_CUBE_DEPTH_REGISTER) and passes them in; nothing here declares a register.
 
 #include "../../shared.h"
+#include "shadows_common.hlsli"
 
 // Light records in CubeLightConstants: MAX_CUBE_LIGHTS in extended_shadows_diag.hpp (static_assert there).
 #define FALCOM_CUBE_MAX_LIGHTS 64u
 
-// Mirrors CubeLightConstants (cbuffer CubeLights in CUBE_SHADER_SOURCE), 2080 bytes.
+// Mirrors CubeLightConstants (cbuffer CubeLights in CUBE_SHADER_SOURCE), 2336 bytes.
 struct FalcomCubeShadowLights
 {
   float4 position_radius[FALCOM_CUBE_MAX_LIGHTS];  // xyz light position, w far plane (the radius at assignment); w = 0: slot inactive
   float4 depth[FALCOM_CUBE_MAX_LIGHTS];            // x A, y B (stored depth = A + B / major-axis distance), z near plane, w match distance squared
   uint4 preview;                                   // x panel preview slot, y resolution, z Local Light Budget (slots searched)
   float4 clearance;                                // x Light Clearance (world units), y its square: receivers inside it are lit
+  float4 fade[FALCOM_CUBE_MAX_LIGHTS / 4u];        // fade-in of slot n's shadow [0, 1] is fade[n >> 2][n & 3] (M5.5)
 };
 
 // Point Shadow Debug View 2: colours of light slots 0..7, repeating every 8 slots.
@@ -121,10 +123,13 @@ float3 FalcomCubeShadowTap(Texture2DArray<float> cubeDepth, SamplerState gatherS
 // debugAccum (start at float4(0, 0, 0, 1)): rgb sums the colours of the matched slots, a keeps the lowest visibility.
 // shadowStrength, shadowBiasTexels, shadowBlurRadius and shadowLightSize are the Shadow Strength, Shadow Bias, Blur Radius
 // and Light Size of the receiver's surface class: FalcomExtPointShadow passes the environment settings,
-// FalcomExtCharPointShadow the character settings.
+// FalcomExtCharPointShadow the character settings. celEdge (x threshold, y softness) is the character Cel Edge;
+// FalcomExtPointShadow passes float2(0.5, 1.0), which keeps the filter's own edge.
+// M5.5: the shadow is scaled by the slot's fade-in (lights.fade) and by the receiver distance fade (Point Shadow Fade
+// Start to End, radial from the camera, so turning the camera changes nothing); a fully faded shadow skips the filter.
 float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, float rotation, FalcomCubeShadowLights lights,
                             Texture2DArray<float> cubeDepth, SamplerState gatherSampler, float shadowStrength,
-                            float shadowBiasTexels, float shadowBlurRadius, float shadowLightSize, inout float4 debugAccum)
+                            float shadowBiasTexels, float shadowBlurRadius, float shadowLightSize, float2 celEdge, inout float4 debugAccum)
 {
   if (shader_injection_data.ext_point_shadow_bound < 0.5f) return 1.0;
   // The lowest matching slot below the Local Light Budget (no slot at or above it is ever active).
@@ -157,9 +162,13 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, flo
   const float3 faceCoordinates = FalcomCubeFaceCoordinates(direction, face);
   const float major = faceCoordinates.z;
 
+  const float fadeStart = shader_injection_data.ext_point_shadow_fade_start;
+  const float shadowFade = lights.fade[(uint)slot >> 2u][(uint)slot & 3u]
+                           * (1.0 - smoothstep(fadeStart, max(shader_injection_data.ext_point_shadow_fade_end, fadeStart + 0.001),
+                                                length(worldPos - FalcomCameraWorldPosition())));
   float visibility = 1.0;
   // A receiver inside the Light Clearance sphere is part of the fixture and stays lit.
-  if (major > depth.z && major < light.w && dot(fromLight, fromLight) > lights.clearance.y)
+  if (shadowFade > 0.0 && major > depth.z && major < light.w && dot(fromLight, fromLight) > lights.clearance.y)
   {
     const float2 texelPosition = (faceCoordinates.xy / major * 0.5 + 0.5) * resolution - 0.5;
     // Filter radii stop at 1/32 of a face edge.
@@ -214,7 +223,16 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, flo
                                    angle, filterRadius, (uint)slot, resolution, major, texelWorld, biasTexels,
                                    biasOffsetFloor, depth).x;
       }
-      visibility = lerp(1.0, lit / (float)filterCount, saturate(shadowStrength));
+      // Cel Edge: the lit fraction through a smoothstep of width celEdge.y around celEdge.x, clamped to [0, 1] so a fully
+      // lit receiver stays lit and a fully blocked one stays blocked.
+      float litFraction = lit / (float)filterCount;
+      if (celEdge.y < 1.0)
+      {
+        const float celThreshold = saturate(celEdge.x);
+        const float celHalfWidth = max(celEdge.y, 0.01) * 0.5;
+        litFraction = smoothstep(max(celThreshold - celHalfWidth, 0.0), min(celThreshold + celHalfWidth, 1.0), litFraction);
+      }
+      visibility = lerp(1.0, litFraction, saturate(shadowStrength) * shadowFade);
     }
   }
   debugAccum.rgb += kFalcomCubeSlotColors[(uint)slot & 7u] * 0.5;
@@ -229,10 +247,13 @@ float FalcomExtPointShadow(float3 lightPos, float3 worldPos, float3 normal, floa
   return FalcomCubePointShadow(lightPos, worldPos, normal, rotation, lights, cubeDepth, gatherSampler,
                                shader_injection_data.ext_point_shadow_strength, shader_injection_data.ext_point_shadow_bias,
                                shader_injection_data.ext_point_shadow_blur_radius,
-                               shader_injection_data.ext_point_shadow_light_size, debugAccum);
+                               shader_injection_data.ext_point_shadow_light_size, float2(0.5, 1.0), debugAccum);
 }
 
-// Extended Shadows M4: per-channel factor for a forward-lit character pixel's colour (colorTexture). The forward character
+// Character Shadow Warmth target: a warm tint with BT.709 luminance 1.0 (0.2126 * 1.24 + 0.7152 * 0.957 + 0.0722 * 0.72).
+static const float3 kFalcomCharShadowWarmTint = float3(1.24, 0.957, 0.72);
+
+// Extended Shadows M4: factor for a forward-lit character pixel's colour (colorTexture). The forward character
 // shaders (verified live: Sora 2nd 0x65816CC6 body and 0x9DC08C52 hair; Sora 1st body permutations such as 0x36157578
 // and 0x5E55260D, and hair 0x52EB2866 and 0xA1C35929) add every point light in the pixel's t11/t12 cell as
 // charaColor * falloff (no N.L, no shadow) into L = min(c, sun + points + spots), c = 1.0 or 1.1 by permutation and 1.0
@@ -244,6 +265,9 @@ float FalcomExtPointShadow(float3 lightPos, float3 worldPos, float3 normal, floa
 // Kai character lighting (verified live on Kai character PS 0x9251B251) instead sums min(max(0.8 * (spots + points), sunTerm), 1.1),
 // so kaiLampMix selects that term; there a lamp shadow shows only where the lamps beat sunTerm, unless Character Lamp Shadow
 // Over Sun is on.
+// M5.5: the factor is one BT.709 luminance ratio of those terms for all three channels, so a shadow never shifts the hue
+// of warm-lit skin. Character Shadow Warmth tints it by kFalcomCharShadowWarmTint (luminance 1) in proportion to
+// warmth * (1 - factor); for warmth <= 1 every channel stays in (0, 1], so it never brightens or goes negative.
 float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBuffer<LightIndexData> cells, float2 pixel,
                                 float2 tileSizeInv, float viewZ, float3 worldPos, uint2 normalBits, float3 sunTerm,
                                 float rotation, FalcomCubeShadowLights lights, Texture2DArray<float> cubeDepth,
@@ -277,7 +301,10 @@ float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBu
                                              shader_injection_data.ext_char_point_shadow_strength,
                                              shader_injection_data.ext_char_point_shadow_bias,
                                              shader_injection_data.ext_char_point_shadow_blur_radius,
-                                             shader_injection_data.ext_char_point_shadow_light_size, debugAccum);
+                                             shader_injection_data.ext_char_point_shadow_light_size,
+                                             float2(shader_injection_data.ext_char_point_shadow_cel_threshold,
+                                                    shader_injection_data.ext_char_point_shadow_cel_softness),
+                                             debugAccum);
     // Terminator Fade: with no N.L in the game's character lighting, the side facing away from a lamp keeps its light and
     // the cube there only shows the character's own body; the shadow fades in from N.L = 0 to N.L = terminatorFade.
     if (terminatorFade > 0.0)
@@ -301,17 +328,23 @@ float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBu
                                           lamp.attenuationAngle));
     spots += lamp.charaColor * (falloff * cone);
   }
-  const float3 others = sunTerm + spots;
+  const float3 luma = float3(0.2126, 0.7152, 0.0722);
+  float factor;
   if (kaiLampMix) {
     const float3 lampLight = min(0.8 * (spots + points), 1.1);
     const float3 shadowedLampLight = min(0.8 * (spots + shadowedPoints), 1.1);
-    const float3 gameMix = min(max(shadowedLampLight, sunTerm), 1.1) / max(min(max(lampLight, sunTerm), 1.1), 1e-4);
-    if (shader_injection_data.ext_char_point_shadow_kai_lamp_share < 0.5f) return gameMix;
+    factor = dot(min(max(shadowedLampLight, sunTerm), 1.1), luma) / max(dot(min(max(lampLight, sunTerm), 1.1), luma), 1e-4);
     // Lamp Shadow Over Sun: each lamp removes its additive share of sun + lamps, so a faint lamp barely darkens a sunlit
     // character; never lighter than the game's mix.
-    return min(gameMix, (sunTerm + shadowedLampLight) / max(sunTerm + lampLight, 1e-4));
+    if (shader_injection_data.ext_char_point_shadow_kai_lamp_share >= 0.5f) {
+      factor = min(factor, dot(sunTerm + shadowedLampLight, luma) / max(dot(sunTerm + lampLight, luma), 1e-4));
+    }
+  } else {
+    const float3 others = sunTerm + spots;
+    factor = dot(min(others + shadowedPoints, 1.0), luma) / max(dot(min(others + points, 1.0), luma), 1e-4);
   }
-  return min(others + shadowedPoints, 1.0) / max(min(others + points, 1.0), 1e-4);
+  factor = saturate(factor);
+  return factor * lerp(1.0, kFalcomCharShadowWarmTint, saturate(shader_injection_data.ext_char_point_shadow_warmth) * (1.0 - factor));
 }
 
 // Point Shadow Debug View colour from the term FalcomExtPointShadow accumulated (1 = Shadow Mask, 2 = Light Slots).

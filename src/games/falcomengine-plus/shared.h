@@ -107,8 +107,8 @@ struct ShaderInjectData {
   float gtvbao_denoise_leak_threshold; // [1..4], default 2.5 — edge leak threshold (lower=more leak)
   float gtvbao_denoise_leak_strength; // [0..1], default 0.5 — edge leak strength (higher=less flicker)
   float gtvbao_temporal_blend;       // DEPRECATED: always 0 (spatial only)
-  float gtvbao_temporal_frame_count; // DEPRECATED: unused (spatial only)
-  float gtvbao_disocclusion_threshold; // DEPRECATED: unused (spatial only)
+  float ext_char_point_shadow_cel_threshold;  // Extended Shadows Character Cel Threshold [0..1]: lit fraction at the middle of the character shadow edge (M5.5); was gtvbao_temporal_frame_count (deprecated, unused)
+  float ext_char_point_shadow_cel_softness;   // Extended Shadows Character Cel Softness [0.05..1]: width of the character shadow edge, 1 = the filter's own edge (M5.5); was gtvbao_disocclusion_threshold (deprecated, unused)
   float gtvbao_noise_type;         // 0=IS-FAST, 1=IGN, 2=Hilbert — noise selection when IS-FAST on
   float gtvbao_debug_view;          // internal GTVBAO debug mode: 0=Off, 1=AO Only, 22-26=compute views (set each frame from GTVBAODebugMode)
   float gtvbao_debug_logging;       // 0=Off, 1=On
@@ -355,7 +355,7 @@ struct ShaderInjectData {
   float dynCube_layer_mix;                      // -1=automatic confidence blend, 0..2=manual (0=SSR,1=Dynamic,2=Vanilla)
   float dynCube_blur;                           // artistic mip-offset blur on the dynamic cube sample (fractional), 0=sharp
   float ext_char_point_shadow_kai_lamp_share;  // Extended Shadows Character Lamp Shadow Over Sun 0/1 (Kai): lamps remove their additive share even where the sun term wins; was dynCube_reserved_6
-  float dynCube_reserved_7;
+  float ext_char_point_shadow_warmth;  // Extended Shadows Character Shadow Warmth [0..1]: warm tint where point shadows darken a character (M5.5); was dynCube_reserved_7
   float dynCube_lookup_direction_flip;        // reserved: sampling convention is baked in capture now (bare lookup correct); kept for b13 layout stability, always 0
   float dynCube_coverage_fade;                 // 0=off 1=on (smooth binary validity edge in direction space)
   float dynCube_coverage_width;                // validity smoothing cone half-angle in degrees [0..8], default 2
@@ -428,8 +428,8 @@ struct ShaderInjectData {
   float fxaa_edge_threshold_min;             // default 0.0625 — dark trim (0 = process darks fully)
   // —— GTVBAO low-resolution spatial pipeline (appended last: do not insert above) ——
   float gtvbao_resolution;                   // 0=Full (existing behavior), 1=Half (low-res AO/GI + full-res reconstruction)
-  float gtvbao_upscale_plane_sigma;          // RETIRED: unread (the upscale uses the shared SVGF weights)
-  float gtvbao_upscale_normal_power;         // RETIRED: unread (the upscale uses the shared SVGF weights)
+  float ext_point_shadow_fade_start;         // Extended Shadows Point Shadow Fade Start (world units): camera distance where point shadows start fading out (M5.5); was gtvbao_upscale_plane_sigma (retired, unread)
+  float ext_point_shadow_fade_end;           // Extended Shadows Point Shadow Fade End (world units): camera distance where point shadows are gone; <= Start cuts off at Start (M5.5); was gtvbao_upscale_normal_power (retired, unread)
   float gtvbao_upscale_debug;                // RETIRED: never set by the host; the upscale diagnostics are removed
   // —— DOF IS-FAST rotated gather (appended last: do not insert above) ——
   float dof_isfast_enabled;                  // 0/1 — per-pixel rotated bokeh gather (Improved mode)

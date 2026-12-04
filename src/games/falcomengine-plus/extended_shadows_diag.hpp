@@ -45,6 +45,9 @@
 // M5.3: Local Light Budget goes up to MAX_CUBE_LIGHTS = 64. gs_5_0 allows 32 GS instances, so the fan-out shader is
 // compiled per group of CUBE_FANOUT_PASS_SLOTS slots (CUBE_SLOT_BASE) and a re-issued draw runs a group's pass only when
 // its mask has a slot there; above 32 lights the applied Cube Resolution is capped at CUBE_HIGH_BUDGET_MAX_RESOLUTION.
+// M5.5: a newly assigned slot's shadow fades in over CUBE_FADE_SECONDS once casters have been drawn into it
+// (CubeLightConstants fade), and light selection ranks lights from the camera moved ahead along its view axis by its
+// smoothed forward speed (at most CUBE_LOOKAHEAD_MAX_DISTANCE, below half of CUBE_REPLACE_MARGIN).
 //
 // Off: draw, lighting and present hooks return after one atomic load. Only OnInitPipeline (one DXBC parse per created
 // shader) and OnDestroyPipeline always run, so shaders created before the switch is turned on are known.
@@ -160,6 +163,28 @@ inline constexpr float CUBE_REPLACE_MARGIN = 5.f;
 // M5.4: a slot missed in earlier readbacks follows only a light of its own radius (within CUBE_MATCH_DISTANCE); a slot that
 // ever followed a moving light is released after this many readbacks without it.
 inline constexpr uint32_t CUBE_MOVING_RELEASE_READBACKS = 4u;
+// M5.5: a slot's shadow fades in over CUBE_FADE_SECONDS of wall-clock time. It advances at presents after the slot's
+// faces were cleared, once a single map has fed the slot or CUBE_FADE_CASTER_WAIT_FRAMES presents after assignment
+// (lights with dynamic casters only), so an empty slot never fades in blank. A present advances it by at most
+// CUBE_FADE_MAX_STEP_SECONDS.
+inline constexpr float CUBE_FADE_SECONDS = 0.4f;
+inline constexpr float CUBE_FADE_MAX_STEP_SECONDS = 0.1f;
+inline constexpr uint64_t CUBE_FADE_CASTER_WAIT_FRAMES = 4u;
+// M5.5: selection lookahead. Camera velocity between readbacks is smoothed with time constant
+// CUBE_LOOKAHEAD_SMOOTHING_SECONDS; it resets on the first readback, after a gap over CUBE_LOOKAHEAD_MAX_INTERVAL_SECONDS,
+// and on a jump faster than CUBE_LOOKAHEAD_CUT_SPEED units/s (camera cut, teleport); readbacks closer than
+// CUBE_LOOKAHEAD_MIN_INTERVAL_SECONDS wait for the next. Its component along the view axis, times CUBE_LOOKAHEAD_SECONDS,
+// moves the ranking camera; under CUBE_LOOKAHEAD_MIN_SPEED there is none.
+inline constexpr float CUBE_LOOKAHEAD_SECONDS = 0.5f;
+inline constexpr float CUBE_LOOKAHEAD_MAX_DISTANCE = 2.f;
+inline constexpr float CUBE_LOOKAHEAD_MIN_SPEED = 0.5f;
+inline constexpr float CUBE_LOOKAHEAD_CUT_SPEED = 30.f;
+inline constexpr float CUBE_LOOKAHEAD_SMOOTHING_SECONDS = 0.25f;
+inline constexpr float CUBE_LOOKAHEAD_MIN_INTERVAL_SECONDS = 0.005f;
+inline constexpr float CUBE_LOOKAHEAD_MAX_INTERVAL_SECONDS = 0.5f;
+// Gap is 1-Lipschitz in the camera position: a lookahead change of at most 2 * max can move two gaps 4 * max apart,
+// which must stay under the 2 * CUBE_REPLACE_MARGIN a swap and its reversal need, or reversing direction could thrash.
+static_assert(2.f * CUBE_LOOKAHEAD_MAX_DISTANCE < CUBE_REPLACE_MARGIN, "lookahead must stay below half the replacement margin");
 // Near plane = max(radius * CUBE_NEAR_RATIO, CUBE_MIN_NEAR); Light Clearance is a separate sphere (M3.0). A light needs
 // radius > 2 * max(CUBE_MIN_NEAR, Light Clearance).
 inline constexpr float CUBE_NEAR_RATIO = 0.02f;
@@ -528,7 +553,8 @@ static_assert(MAX_CUBE_LIGHTS == 64u && CUBE_PREVIEW_TILE == 256u,
 
 // b0 of both cube shaders: per light (xyz position, radius = far plane) and (A, B, near, match distance squared); preview
 // (slot, resolution, Local Light Budget: the lighting shaders search slots below it); clearance (Light Clearance, its
-// square). M2 binds the same buffer at LIGHTING_CUBE_LIGHTS_REGISTER;
+// square); fade (M5.5: each slot's shadow fade-in, read only by the lighting shaders). M2 binds the same buffer at
+// LIGHTING_CUBE_LIGHTS_REGISTER;
 // extended_point_shadows.hlsli mirrors it as FalcomCubeShadowLights, and its FalcomCubeFaceCoordinates mirrors
 // FaceCoordinates below.
 // b1 of the fan-out shader is g_cube.slot_mask_constants, rewritten when a re-issued draw's mask changes: x = the light
@@ -538,8 +564,9 @@ struct CubeLightConstants {
   std::array<std::array<float, 4>, MAX_CUBE_LIGHTS> depth = {};
   std::array<uint32_t, 4> preview = {};
   std::array<float, 4> clearance = {};
+  std::array<float, MAX_CUBE_LIGHTS> fade = {};
 };
-static_assert(sizeof(CubeLightConstants) == 2080u, "CubeLightConstants mirrors cbuffer CubeLights");
+static_assert(sizeof(CubeLightConstants) == 2336u, "CubeLightConstants mirrors cbuffer CubeLights");
 
 inline constexpr const char CUBE_SHADER_SOURCE[] = R"hlsl(
 cbuffer CubeLights : register(b0)
@@ -548,6 +575,7 @@ cbuffer CubeLights : register(b0)
   float4 g_light_depth[64];
   uint4 g_preview;
   float4 g_clearance;
+  float4 g_light_fade[16];
 };
 
 cbuffer CubeSlotMask : register(b1)
@@ -724,6 +752,8 @@ struct CubeSlot {
   // Set when the slot followed its light to a new position (M5.4).
   bool moving = false;
   bool clear_pending = false;
+  // M5.5: shadow fade-in [0, 1]; a follow to a moving light keeps it.
+  float fade = 0.f;
   uint32_t static_source_count = 0u;
   std::array<CubeStaticSource, CUBE_MAX_STATIC_SOURCES> static_sources = {};
 };
@@ -821,6 +851,15 @@ struct CubeState {
   uint32_t evictions = 0u;
   uint32_t releases = 0u;
   uint32_t uploaded_preview_slot = 0u;
+  // M5.5: present time of the last fade-in step.
+  std::chrono::steady_clock::time_point fade_time = {};
+  // M5.5: selection lookahead (CUBE_LOOKAHEAD_*): the camera at the last velocity sample and the smoothed velocity.
+  bool lookahead_camera_tracked = false;
+  std::array<float, 3> lookahead_camera_position = {};
+  std::chrono::steady_clock::time_point lookahead_camera_time = {};
+  std::array<float, 3> lookahead_velocity = {};
+  // Signed lookahead along the view axis of the last selection, in world units.
+  float lookahead = 0.f;
   std::vector<CubeTarget> targets;
   CubeFrameStats frame;
   CubeTimingStats timing;
@@ -849,6 +888,7 @@ struct CubeSnapshot {
   std::vector<CubeTarget> targets;
   uint64_t preview_view = 0u;
   uint32_t preview_slot = 0u;
+  float lookahead = 0.f;
 };
 
 struct CubePublishedState {
@@ -2239,13 +2279,59 @@ inline void OnPresent(
         // retained until taken, or released after CUBE_MOVING_RELEASE_READBACKS readbacks if it ever moved. A light takes a
         // free slot of the Local Light Budget at any distance, or the occupied slot with the largest gap (distance - radius)
         // when its own gap is at least CUBE_REPLACE_MARGIN smaller. Assigning or moving a slot clears only its faces.
+        // M5.5: distances and gaps here are from the lookahead camera (CUBE_LOOKAHEAD_*), for candidates and slots alike.
         if (g_cube.created && stats.scene_valid && slot.frame_serial >= g_render.lights.frame_serial) {
+          const auto camera_time = std::chrono::steady_clock::now();
+          const float camera_seconds = std::chrono::duration<float>(camera_time - g_cube.lookahead_camera_time).count();
+          if (!g_cube.lookahead_camera_tracked || camera_seconds > CUBE_LOOKAHEAD_MAX_INTERVAL_SECONDS) {
+            g_cube.lookahead_velocity = {};
+            g_cube.lookahead_camera_position = stats.camera_position;
+            g_cube.lookahead_camera_time = camera_time;
+            g_cube.lookahead_camera_tracked = true;
+          } else if (camera_seconds >= CUBE_LOOKAHEAD_MIN_INTERVAL_SECONDS) {
+            const std::array<float, 3> camera_velocity = {
+                (stats.camera_position[0] - g_cube.lookahead_camera_position[0]) / camera_seconds,
+                (stats.camera_position[1] - g_cube.lookahead_camera_position[1]) / camera_seconds,
+                (stats.camera_position[2] - g_cube.lookahead_camera_position[2]) / camera_seconds,
+            };
+            if (std::hypot(camera_velocity[0], camera_velocity[1], camera_velocity[2]) > CUBE_LOOKAHEAD_CUT_SPEED) {
+              g_cube.lookahead_velocity = {};
+            } else {
+              const float smoothing = 1.f - std::exp(-camera_seconds / CUBE_LOOKAHEAD_SMOOTHING_SECONDS);
+              for (size_t axis = 0u; axis < 3u; ++axis) {
+                g_cube.lookahead_velocity[axis] += (camera_velocity[axis] - g_cube.lookahead_velocity[axis]) * smoothing;
+              }
+            }
+            g_cube.lookahead_camera_position = stats.camera_position;
+            g_cube.lookahead_camera_time = camera_time;
+          }
+          // Only the speed along the view axis counts: a camera orbiting its target moves across that axis, so turning the
+          // camera leaves the ranking alone. camera_back is the view z axis (pointing behind the camera).
+          const float camera_back_length = std::hypot(stats.camera_back[0], stats.camera_back[1], stats.camera_back[2]);
+          g_cube.lookahead = 0.f;
+          if (camera_back_length > 1e-3f) {
+            const float forward_speed = -(g_cube.lookahead_velocity[0] * stats.camera_back[0]
+                                          + g_cube.lookahead_velocity[1] * stats.camera_back[1]
+                                          + g_cube.lookahead_velocity[2] * stats.camera_back[2])
+                                        / camera_back_length;
+            if (std::abs(forward_speed) >= CUBE_LOOKAHEAD_MIN_SPEED) {
+              g_cube.lookahead = std::clamp(forward_speed * CUBE_LOOKAHEAD_SECONDS, -CUBE_LOOKAHEAD_MAX_DISTANCE,
+                                            CUBE_LOOKAHEAD_MAX_DISTANCE);
+            }
+          }
+          // Candidates and occupied slots are both ranked from this camera (see the static_assert on CUBE_LOOKAHEAD_MAX_DISTANCE).
+          const float lookahead_per_back = g_cube.lookahead / std::max(camera_back_length, 1e-3f);
+          const std::array<float, 3> ranking_camera = {stats.camera_position[0] - stats.camera_back[0] * lookahead_per_back,
+                                                       stats.camera_position[1] - stats.camera_back[1] * lookahead_per_back,
+                                                       stats.camera_position[2] - stats.camera_back[2] * lookahead_per_back};
           std::vector<ListedLight> candidates;
           for (const auto& light : point_lights) {
             if (light.shadowmap_index >= 0 || light.color_max <= 0.f || !std::isfinite(light.radius)
                 || light.radius <= 2.f * std::max(CUBE_MIN_NEAR, g_cube.applied.light_clearance)
                 || !std::isfinite(light.distance)) continue;
             candidates.push_back(light);
+            candidates.back().distance = std::hypot(light.position[0] - ranking_camera[0], light.position[1] - ranking_camera[1],
+                                                    light.position[2] - ranking_camera[2]);
           }
           const auto gap = [](float distance, float radius) { return std::max(distance - radius, 0.f); };
           std::ranges::sort(candidates, [&](const ListedLight& left, const ListedLight& right) {
@@ -2300,8 +2386,10 @@ inline void OnPresent(
             };
             const auto moved = std::ranges::min_element(candidates, std::less{}, move_distance);
             if (moved != candidates.end() && move_distance(*moved) <= CUBE_MOVE_DISTANCE) {
+              const float fade = cube_slot.fade;
               cube_slot = assigned_slot(*moved);
               cube_slot.moving = true;
+              cube_slot.fade = fade;
               candidates.erase(moved);
               assignment_changed = true;
               continue;
@@ -2313,9 +2401,9 @@ inline void OnPresent(
               assignment_changed = true;
               continue;
             }
-            cube_slot.distance = std::hypot(cube_slot.position[0] - stats.camera_position[0],
-                                            cube_slot.position[1] - stats.camera_position[1],
-                                            cube_slot.position[2] - stats.camera_position[2]);
+            cube_slot.distance = std::hypot(cube_slot.position[0] - ranking_camera[0],
+                                            cube_slot.position[1] - ranking_camera[1],
+                                            cube_slot.position[2] - ranking_camera[2]);
           }
           const auto budget_end = g_cube.slots.begin() + g_cube.applied.light_budget;
           for (const auto& light : candidates) {
@@ -2786,7 +2874,20 @@ inline void OnPresent(
         context->End(gpu_slot.maintenance_begin);
       }
       const uint32_t preview_slot = std::min(static_cast<uint32_t>(std::max(g_cube_preview_slot, 0.f)), g_cube.applied.light_budget - 1u);
-      if (g_cube.slots_changed || preview_slot != g_cube.uploaded_preview_slot) {
+      const auto fade_time = std::chrono::steady_clock::now();
+      const float fade_step = std::clamp(std::chrono::duration<float>(fade_time - g_cube.fade_time).count(), 0.f,
+                                         CUBE_FADE_MAX_STEP_SECONDS)
+                              / CUBE_FADE_SECONDS;
+      g_cube.fade_time = fade_time;
+      bool fade_changed = false;
+      for (auto& cube_slot : g_cube.slots) {
+        if (!cube_slot.active || cube_slot.clear_pending || cube_slot.fade >= 1.f) continue;
+        if (cube_slot.static_source_count == 0u
+            && g_render.frame_serial - cube_slot.assigned_frame < CUBE_FADE_CASTER_WAIT_FRAMES) continue;
+        cube_slot.fade = std::min(cube_slot.fade + fade_step, 1.f);
+        fade_changed = true;
+      }
+      if (g_cube.slots_changed || fade_changed || preview_slot != g_cube.uploaded_preview_slot) {
         CubeLightConstants constants = {};
         for (uint32_t index = 0u; index < MAX_CUBE_LIGHTS; ++index) {
           const CubeSlot& cube_slot = g_cube.slots[index];
@@ -2797,6 +2898,7 @@ inline void OnPresent(
           constants.depth[index] = {far_distance / (far_distance - near_distance),
                                     -(far_distance * near_distance) / (far_distance - near_distance), near_distance,
                                     CUBE_MATCH_DISTANCE * CUBE_MATCH_DISTANCE};
+          constants.fade[index] = cube_slot.fade;
         }
         constants.preview = {preview_slot, g_cube.applied.resolution, g_cube.applied.light_budget, 0u};
         constants.clearance = {g_cube.applied.light_clearance, g_cube.applied.light_clearance * g_cube.applied.light_clearance,
@@ -2835,6 +2937,7 @@ inline void OnPresent(
           .targets = g_cube.targets,
           .preview_view = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_cube.preview_view)),
           .preview_slot = g_cube.uploaded_preview_slot,
+          .lookahead = g_cube.lookahead,
       };
       std::unique_lock lock(g_cube_published.mutex);
       g_cube_published.snapshot = std::move(cube_snapshot);
@@ -3225,6 +3328,12 @@ inline bool DrawTelemetryPanel() {
                    CUBE_STATIC_REISSUE_NAMES[std::min(static_cast<size_t>(std::max(g_cube_static_reissue, 0.f)),
                                                       CUBE_STATIC_REISSUE_NAMES.size() - 1u)],
                    cube_snapshot.timing.cpu_ms_ema);
+    const auto fading_slots = std::ranges::count_if(cube_snapshot.slots,
+                                                    [](const CubeSlot& cube_slot) { return cube_slot.active && cube_slot.fade < 1.f; });
+    std::format_to(out,
+                   "[Cube] fade-in: {} slots fading over {:.2f} s; selection lookahead {:+.2f} units along the view axis (at "
+                   "most {:.1f}); slot distances below are from that camera\n",
+                   fading_slots, CUBE_FADE_SECONDS, cube_snapshot.lookahead, CUBE_LOOKAHEAD_MAX_DISTANCE);
     uint32_t dynamic_source_draws = 0u;
     uint32_t other_array_draws_max = 0u;
     for (const auto& target : cube_snapshot.targets) {
@@ -3255,10 +3364,10 @@ inline bool DrawTelemetryPanel() {
         continue;
       }
       std::format_to(out,
-                     "[Cube] slot {}: record #{}, position ({:.2f}, {:.2f}, {:.2f}), radius {:.2f}, near {:.3f}, distance {:.2f}, "
+                     "[Cube] slot {}: record #{}, position ({:.2f}, {:.2f}, {:.2f}), radius {:.2f}, near {:.3f}, distance {:.2f}, fade {:.2f}, "
                      "assigned frame {}, missed readbacks {}{}{}, static sources {}",
                      index, cube_slot.record_index, cube_slot.position[0], cube_slot.position[1], cube_slot.position[2],
-                     cube_slot.radius, cube_slot.near_distance, cube_slot.distance, cube_slot.assigned_frame,
+                     cube_slot.radius, cube_slot.near_distance, cube_slot.distance, cube_slot.fade, cube_slot.assigned_frame,
                      cube_slot.missed_readbacks, (cube_slot.missed_readbacks != 0u ? " (retained, out of view)" : ""),
                      (cube_slot.moving ? " moving" : ""), cube_slot.static_source_count);
       for (uint32_t source = 0u; source < cube_slot.static_source_count; ++source) {
