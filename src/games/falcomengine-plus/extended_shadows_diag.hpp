@@ -122,11 +122,12 @@ inline constexpr uint32_t CUBE_PREVIEW_HEIGHT = CUBE_PREVIEW_TILE * 2u;
 // cb_shadow is 80 bytes in every dumped light-view shader: shadowViewProj_g (c0-c3) and shadowAlphaTestEnable_g (c4).
 inline constexpr uint32_t CUBE_SHADOW_CB_BYTES = 80u;
 // Candidate lights: point lights in screen tiles, unshadowed by the game. A light enters a free slot when its sphere is
-// within CUBE_SELECT_RANGE units and keeps its slot while within CUBE_KEEP_RANGE; a slot whose light is missing from more
-// than CUBE_KEEP_MISSED_READBACKS readbacks in a row is freed.
+// within CUBE_SELECT_RANGE units and keeps its slot while within CUBE_KEEP_RANGE. M3.1: the game's t11/t12 list only lamps
+// that touch the view, so a slot whose light is missing from a readback is retained, static faces and all, while the
+// light's sphere stays within CUBE_KEEP_RANGE of the camera; when the budget is full, a new light evicts the retained slot
+// missing longest.
 inline constexpr float CUBE_SELECT_RANGE = 20.f;
 inline constexpr float CUBE_KEEP_RANGE = 25.f;
-inline constexpr uint32_t CUBE_KEEP_MISSED_READBACKS = 6u;
 inline constexpr float CUBE_MATCH_DISTANCE = 0.05f;
 // A slot whose light is found within this distance of its old position follows it and is cleared.
 inline constexpr float CUBE_MOVE_DISTANCE = 2.f;
@@ -750,6 +751,7 @@ struct CubeState {
   bool slots_changed = false;
   uint32_t assignment_changes = 0u;
   uint32_t slot_clears = 0u;
+  uint32_t evictions = 0u;
   uint32_t uploaded_preview_slot = 0u;
   std::vector<CubeTarget> targets;
   CubeFrameStats frame;
@@ -774,6 +776,7 @@ struct CubeSnapshot {
   uint32_t active_slots = 0u;
   uint32_t assignment_changes = 0u;
   uint32_t slot_clears = 0u;
+  uint32_t evictions = 0u;
   std::vector<CubeTarget> targets;
   uint64_t preview_view = 0u;
   uint32_t preview_slot = 0u;
@@ -2110,11 +2113,11 @@ inline void OnPresent(
               .position = {record.pos[0], record.pos[1], record.pos[2]},
           });
         }
-        // Extended Shadows M1.1: cube light selection from the newest readback. A slot keeps its light (position within
-        // CUBE_MATCH_DISTANCE; the far plane stays the radius at assignment) while it is within CUBE_KEEP_RANGE, follows it
-        // when it moves up to CUBE_MOVE_DISTANCE, and is freed after CUBE_KEEP_MISSED_READBACKS readbacks without it. A
-        // light enters a free slot of the Local Light Budget within CUBE_SELECT_RANGE. Assigning or moving a slot clears
-        // only that slot's faces.
+        // Extended Shadows M1.1/M3.1: cube light selection from the newest readback. A slot keeps its light (position within
+        // CUBE_MATCH_DISTANCE; the far plane stays the radius at assignment), follows it when it moves up to CUBE_MOVE_DISTANCE
+        // (only a light seen in the previous readback can move), and is retained while its light is missing and its sphere
+        // stays within CUBE_KEEP_RANGE of the camera. A light enters a free slot of the Local Light Budget within
+        // CUBE_SELECT_RANGE, or evicts the retained slot missing longest. Assigning or moving a slot clears only its faces.
         if (g_cube.created && stats.scene_valid && slot.frame_serial >= g_render.lights.frame_serial) {
           std::vector<ListedLight> candidates;
           for (const auto& light : point_lights) {
@@ -2163,17 +2166,22 @@ inline void OnPresent(
           for (uint32_t slot_index = 0u; slot_index < MAX_CUBE_LIGHTS; ++slot_index) {
             CubeSlot& cube_slot = g_cube.slots[slot_index];
             if (!cube_slot.active || kept[slot_index]) continue;
-            const auto moved = std::ranges::find_if(candidates, [&](const ListedLight& light) {
-              return distance_to(light, cube_slot) <= CUBE_MOVE_DISTANCE;
-            });
-            if (moved != candidates.end()) {
-              cube_slot = assigned_slot(*moved);
-              candidates.erase(moved);
-              assignment_changed = true;
-              continue;
+            if (cube_slot.missed_readbacks == 0u) {
+              const auto moved = std::ranges::find_if(candidates, [&](const ListedLight& light) {
+                return distance_to(light, cube_slot) <= CUBE_MOVE_DISTANCE;
+              });
+              if (moved != candidates.end()) {
+                cube_slot = assigned_slot(*moved);
+                candidates.erase(moved);
+                assignment_changed = true;
+                continue;
+              }
             }
             cube_slot.missed_readbacks += 1u;
-            if (cube_slot.missed_readbacks > CUBE_KEEP_MISSED_READBACKS) {
+            cube_slot.distance = std::hypot(cube_slot.position[0] - stats.camera_position[0],
+                                            cube_slot.position[1] - stats.camera_position[1],
+                                            cube_slot.position[2] - stats.camera_position[2]);
+            if (cube_slot.distance - cube_slot.radius > CUBE_KEEP_RANGE) {
               cube_slot = CubeSlot{};
               assignment_changed = true;
             }
@@ -2181,9 +2189,17 @@ inline void OnPresent(
           for (const auto& light : candidates) {
             if (light.distance - light.radius > CUBE_SELECT_RANGE) continue;
             const auto budget_end = g_cube.slots.begin() + g_cube.applied.light_budget;
-            const auto free_slot = std::ranges::find(g_cube.slots.begin(), budget_end, false, &CubeSlot::active);
-            if (free_slot == budget_end) break;
-            *free_slot = assigned_slot(light);
+            auto target_slot = std::ranges::find(g_cube.slots.begin(), budget_end, false, &CubeSlot::active);
+            if (target_slot == budget_end) {
+              // Full budget: the retained slot missing longest (the farthest on a tie) gives way; slots in view are kept.
+              target_slot = std::ranges::max_element(g_cube.slots.begin(), budget_end, [](const CubeSlot& left, const CubeSlot& right) {
+                if (left.missed_readbacks != right.missed_readbacks) return left.missed_readbacks < right.missed_readbacks;
+                return left.distance < right.distance;
+              });
+              if (target_slot->missed_readbacks == 0u) break;
+              g_cube.evictions += 1u;
+            }
+            *target_slot = assigned_slot(light);
             assignment_changed = true;
           }
           if (assignment_changed) {
@@ -2659,6 +2675,7 @@ inline void OnPresent(
           .active_slots = g_cube.active_slots,
           .assignment_changes = g_cube.assignment_changes,
           .slot_clears = g_cube.slot_clears,
+          .evictions = g_cube.evictions,
           .targets = g_cube.targets,
           .preview_view = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_cube.preview_view)),
           .preview_slot = g_cube.uploaded_preview_slot,
@@ -3029,10 +3046,10 @@ inline bool DrawTelemetryPanel() {
                    cube_frame.skipped_tessellation, cube_frame.skipped_stream_output, cube_frame.skipped_class_instances,
                    cube_frame.skipped_nonrigid_static_target);
     std::format_to(out,
-                   "[Cube] slot clears {}, light assignment changes {}; enter {:.0f} / keep {:.0f} units, freed after {} missed "
-                   "readbacks; a single map feeds a slot for {} frames; CPU ms {:.3f}\n",
-                   cube_snapshot.slot_clears, cube_snapshot.assignment_changes, CUBE_SELECT_RANGE, CUBE_KEEP_RANGE,
-                   CUBE_KEEP_MISSED_READBACKS, CUBE_STATIC_SOURCE_FRAMES, cube_snapshot.timing.cpu_ms_ema);
+                   "[Cube] slot clears {}, light assignment changes {}, evictions {}; enter {:.0f} / keep {:.0f} units, lights "
+                   "out of view are retained within keep range; a single map feeds a slot for {} frames; CPU ms {:.3f}\n",
+                   cube_snapshot.slot_clears, cube_snapshot.assignment_changes, cube_snapshot.evictions, CUBE_SELECT_RANGE,
+                   CUBE_KEEP_RANGE, CUBE_STATIC_SOURCE_FRAMES, cube_snapshot.timing.cpu_ms_ema);
     uint32_t dynamic_source_draws = 0u;
     uint32_t other_array_draws_max = 0u;
     for (const auto& target : cube_snapshot.targets) {
@@ -3063,10 +3080,11 @@ inline bool DrawTelemetryPanel() {
       }
       std::format_to(out,
                      "[Cube] slot {}: record #{}, position ({:.2f}, {:.2f}, {:.2f}), radius {:.2f}, near {:.3f}, distance {:.2f}, "
-                     "assigned frame {}, missed readbacks {}, static sources {}\n",
+                     "assigned frame {}, missed readbacks {}{}, static sources {}\n",
                      index, cube_slot.record_index, cube_slot.position[0], cube_slot.position[1], cube_slot.position[2],
                      cube_slot.radius, cube_slot.near_distance, cube_slot.distance, cube_slot.assigned_frame,
-                     cube_slot.missed_readbacks, cube_slot.static_source_count);
+                     cube_slot.missed_readbacks, (cube_slot.missed_readbacks != 0u ? " (retained, out of view)" : ""),
+                     cube_slot.static_source_count);
       for (uint32_t source = 0u; source < cube_slot.static_source_count; ++source) {
         std::format_to(out, "[Cube] slot {} source 0x{:X}: fed {}/{} frames\n", index, cube_slot.static_sources[source].view,
                        cube_slot.static_sources[source].frames, CUBE_STATIC_SOURCE_FRAMES);
