@@ -428,8 +428,8 @@ struct ShaderInjectData {
   float fxaa_edge_threshold_min;             // default 0.0625 — dark trim (0 = process darks fully)
   // —— GTVBAO low-resolution spatial pipeline (appended last: do not insert above) ——
   float gtvbao_resolution;                   // 0=Full (existing behavior), 1=Half (low-res AO/GI + full-res reconstruction)
-  float ext_point_shadow_fade_start;         // Extended Shadows Point Shadow Fade Start (world units): camera distance where point shadows start fading out (M5.5); was gtvbao_upscale_plane_sigma (retired, unread)
-  float ext_point_shadow_fade_end;           // Extended Shadows Point Shadow Fade End (world units): camera distance where point shadows are gone; <= Start cuts off at Start (M5.5); was gtvbao_upscale_normal_power (retired, unread)
+  float ext_point_shadow_fade_start;         // Extended Shadows Point Shadow Full-Strength Distance (world units): camera distance where point shadows start fading out (M5.5); was gtvbao_upscale_plane_sigma (retired, unread)
+  float ext_point_shadow_fade_end;           // Extended Shadows Point Shadow Cut-Off Distance (world units): camera distance where point shadows are gone; <= Full-Strength cuts off there (M5.5); was gtvbao_upscale_normal_power (retired, unread)
   float gtvbao_upscale_debug;                // RETIRED: never set by the host; the upscale diagnostics are removed
   // —— DOF IS-FAST rotated gather (appended last: do not insert above) ——
   float dof_isfast_enabled;                  // 0/1 — per-pixel rotated bokeh gather (Improved mode)
@@ -524,9 +524,9 @@ struct ShaderInjectData {
                                   // change with framerate. Applying it once,
                                   // in MBGameMotionToUV, puts all of them into
                                   // reference-frame units together. 1.0 = no-op.
-  // Retired per-present state slot; it takes the place of a motion-blur field so
-  // later packoffsets do not move.
-  float reserved_slot_17;
+  // Extended Shadows Character Self-Shadow Clearance [0..0.5] world units (M5.6a): character cube shadows ignore blockers
+  // this close to the receiver along the light's major axis, so limbs do not shadow themselves; 0 = M5.5; was reserved_slot_17
+  float ext_char_point_shadow_self_clearance;
   // ---- convention probe (appended last) ----
   // The game's motion encoding is documented inconsistently in this repo:
   // motion_blur_common.hlsli says prevPixel - curPixel, while the decompiled

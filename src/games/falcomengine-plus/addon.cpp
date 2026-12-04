@@ -327,7 +327,7 @@ ShaderInjectData shader_injection = {
     .ext_char_point_shadow_bias = 1.5f,
     .ext_char_point_shadow_blur_radius = 0.025f,
     .ext_char_point_shadow_light_size = 0.1f,
-    .ext_char_point_shadow_terminator_fade = 0.25f,
+    .ext_char_point_shadow_terminator_fade = 0.f,
     .ext_point_shadow_contact_fix = 1.f,
     .dynCube_capture_soften = 0.f,
     .dynCube_global_strength = 1.f,
@@ -424,7 +424,7 @@ ShaderInjectData shader_injection = {
     .mb_halfres_px = 10.f,
     .mb_frame_rate_reference = 60.f,
     .mb_frame_scale = 1.f,
-    .reserved_slot_17 = 0.f,
+    .ext_char_point_shadow_self_clearance = 0.12f,
     .mb_camera_sign = 1.f,
     .mb_camera_jitter = 1.f,
     .mb_camera_cut = 1.f,
@@ -592,7 +592,7 @@ constexpr uint64_t kSceneCbMinimumBytes = 95u * 16u;
 enum ShadowsPass : uint32_t {
   kShadowsPassContact = 0u,       // contact_shadows.cs_5_0.hlsl  (t0 depth, t1 mrt, t2 noise -> u0)
   kShadowsPassDenoise = 1u,       // contact_denoise.cs_5_0.hlsl  (t0 depth, t1 mrt, t2 contact -> u0), one axis per dispatch
-  kShadowsPassLocal = 2u,         // contact_local.cs_5_0.hlsl  (t0 depth, t1 mrt, t2 noise, t3 lamps, t4 light cells, t5 material index, t6 materials -> u0), one dispatch writes all four channels
+  kShadowsPassLocal = 2u,         // contact_local.cs_5_0.hlsl  (t0 depth, t1 mrt, t2 noise, t3 lamps, t4 light cells, t5 material index, t6 materials, b9 cube constants while cube shadows are bound -> u0), one dispatch writes all four channels
   kShadowsPassLocalDenoise = 3u,  // contact_local_denoise.cs_5_0.hlsl (t0 depth, t1 mrt, t2 local -> u0), one axis per dispatch
   kShadowsPassCount = 4u,
 };
@@ -13769,7 +13769,32 @@ static bool RunShadows(reshade::api::command_list* cl, DeviceData* d, int fromHo
           d->captured_depth_srv, d->captured_mrt_normal_srv,
           isfast_ready ? d->isfast_noise_srv : d->fallback_srv,
           d->vbgi_in_srv[4], d->vbgi_in_srv[5], d->vbgi_in_srv[material_k], d->vbgi_in_srv[2]};
+      // Extended Shadows M5.6b: the pass reads CubeLightConstants at b9 (the lighting draw's cube binding) to leave the
+      // lamps the cube shadow covers to it. Bound natively and restored as found, plain or ranged, like OnLightingDrawn.
+      namespace es = falcom_extended_shadows;
+      const bool cube_bound = shader_injection.ext_point_shadow_bound >= 0.5f;
+      auto* context = reinterpret_cast<ID3D11DeviceContext*>(cl->get_native());  // NOLINT(performance-no-int-to-ptr)
+      ID3D11Buffer* saved_constants = nullptr;
+      UINT saved_first_constant = 0u;
+      UINT saved_constant_count = 0u;
+      if (cube_bound) {
+        es::g_cube.context1->CSGetConstantBuffers1(es::LIGHTING_CUBE_LIGHTS_REGISTER, 1u, &saved_constants,
+                                                   &saved_first_constant, &saved_constant_count);
+        context->CSSetConstantBuffers(es::LIGHTING_CUBE_LIGHTS_REGISTER, 1u, &es::g_cube.light_constants);
+      }
       run_pass(kShadowsPassLocal, local_srvs, 7, d->contact_local_uav, d->contact_local_texture);
+      if (cube_bound) {
+        // A plain CSSetConstantBuffers binding reads back as range (0, 4096); restore it the same way.
+        if (saved_constants == nullptr || (saved_first_constant == 0u && saved_constant_count == 4096u)) {
+          context->CSSetConstantBuffers(es::LIGHTING_CUBE_LIGHTS_REGISTER, 1u, &saved_constants);
+        } else {
+          es::g_cube.context1->CSSetConstantBuffers1(es::LIGHTING_CUBE_LIGHTS_REGISTER, 1u, &saved_constants,
+                                                     &saved_first_constant, &saved_constant_count);
+        }
+        if (saved_constants != nullptr) {
+          saved_constants->Release();
+        }
+      }
       if (shader_injection.cs_contact_local_denoise_enabled > 0.5f) {
         run_denoise(kShadowsPassLocalDenoise, shader_injection.cs_contact_local_denoise_passes, d->contact_local_srv,
                     d->contact_local_uav, d->contact_local_texture);
@@ -18117,11 +18142,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .binding = &shader_injection.ext_point_shadow_fade_start,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
         .default_value = 25.f,
-        .label = "Point Shadow Fade Start",
+        .label = "Point Shadow Full-Strength Distance",
         .section = "Extended Shadows",
-        .tooltip = "Camera distance in world units where point-light shadows (surfaces and characters) start fading out, so "
-                   "distant cube shadows appear gradually instead of popping in. Measured straight from the camera, so turning "
-                   "the camera changes nothing.",
+        .tooltip = "Point-light shadows (on surfaces and characters) are at full strength up to this distance from the "
+                   "camera, in world units, then start to fade out toward Point Shadow Cut-Off Distance. Measured straight "
+                   "from the camera, so turning the camera changes nothing.",
         .min = 0.f,
         .max = 100.f,
         .format = "%.1f",
@@ -18133,10 +18158,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .binding = &shader_injection.ext_point_shadow_fade_end,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
         .default_value = 35.f,
-        .label = "Point Shadow Fade End",
+        .label = "Point Shadow Cut-Off Distance",
         .section = "Extended Shadows",
-        .tooltip = "Camera distance in world units where point-light shadows are fully faded out. At or below Fade Start, "
-                   "shadows cut off at Fade Start.",
+        .tooltip = "Beyond this distance from the camera, in world units, there are no point-light shadows. Between "
+                   "Full-Strength Distance and this distance they fade smoothly; at or below Full-Strength Distance they "
+                   "stop sharply at Full-Strength Distance. Raise both to keep shadows farther away, at some GPU cost.",
         .min = 0.f,
         .max = 100.f,
         .format = "%.1f",
@@ -18225,15 +18251,32 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_visible = extended_shadows_char_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCharSelfClearance",
+        .binding = &shader_injection.ext_char_point_shadow_self_clearance,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.12f,
+        .label = "Character Self-Shadow Clearance",
+        .section = "Extended Shadows",
+        .tooltip = "Distance in world units in front of a character surface where nothing casts a point-light shadow on it. "
+                   "The game lights characters all round with no shading, so an arm or leg shadowing its own far side draws "
+                   "hard lines along it. Raise it if limbs show lines; lower it if shadows between nearby body parts "
+                   "disappear. 0 = off (M5.5 behaviour).",
+        .min = 0.f,
+        .max = 0.5f,
+        .format = "%.3f",
+        .is_enabled = extended_shadows_character_on,
+        .is_visible = extended_shadows_char_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowCharTerminatorFade",
         .binding = &shader_injection.ext_char_point_shadow_terminator_fade,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.25f,
+        .default_value = 0.f,
         .label = "Character Terminator Fade",
         .section = "Extended Shadows",
-        .tooltip = "The game lights characters on the side facing away from a lamp too, where the cube only shows the "
-                   "character's own body. A lamp's shadow fades in from surfaces at right angles to it (N.L 0) to N.L of this "
-                   "value. 0 = no fade (hard self-shadow line).",
+        .tooltip = "Fades a lamp's character shadow in from surfaces at right angles to it (N.L 0) to N.L of this value. "
+                   "Off by default: Character Self-Shadow Clearance removes the self-shadow lines; with several lamps this fade "
+                   "can leave a pale band where the lamps graze. 0 = off.",
         .min = 0.f,
         .max = 1.f,
         .format = "%.2f",

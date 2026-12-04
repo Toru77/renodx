@@ -1582,10 +1582,12 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
         r13.x = dynamicLights_g[r2.w].color.x;
         r13.y = dynamicLights_g[r2.w].color.y;
         r13.z = dynamicLights_g[r2.w].color.z;
-        // Extended Shadows cube shadow: the darker of it and the local contact term, so one occluder is not counted twice.
+        // Extended Shadows cube shadow: it takes over this lamp's local contact term where it covers the lamp (M5.6b).
+        float extPointCoverage;
         const float extPointVis = FalcomExtPointShadow(dynamicLights_g[r2.w].pos, r4.xyz, cortaoSurfaceN, extPointRotation,
-                                                       extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug);
-        r13.xyz *= min(csLocalPointVis, extPointVis);
+                                                       extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug,
+                                                       extPointCoverage);
+        r13.xyz *= lerp(csLocalPointVis, 1.0, extPointCoverage) * extPointVis;
         // ── BRDF Point Light ──
         float brdf_rawNdotL_pt = r6.w;
         float3 brdf_H_pt = normalize(brdf_V + r12.xyz);
@@ -1789,10 +1791,12 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
         r11.x = dynamicLights_g[r1.y].color.x;
         r11.y = dynamicLights_g[r1.y].color.y;
         r11.z = dynamicLights_g[r1.y].color.z;
-        // Extended Shadows cube shadow: the darker of it and the local contact term, so one occluder is not counted twice.
+        // Extended Shadows cube shadow: it takes over this lamp's local contact term where it covers the lamp (M5.6b).
+        float extPointCoverage;
         const float extPointVis = FalcomExtPointShadow(dynamicLights_g[r1.y].pos, r4.xyz, cortaoSurfaceN, extPointRotation,
-                                                       extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug);
-        r11.xyz *= min(csLocalPointVis, extPointVis);
+                                                       extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug,
+                                                       extPointCoverage);
+        r11.xyz *= lerp(csLocalPointVis, 1.0, extPointCoverage) * extPointVis;
         r11.xyz = r11.xyz * r5.zzz;
         float3 brdf_vanilla_diffuse_pt_env = r11.xyz * r5.yyy;
         if (brdf_use_hammon) {

@@ -60,12 +60,14 @@ static const float kFalcomCubeGoldenAngle = 2.39996323;
 // block, z = how many of the four block. A tap that leans toward the light's side of the receiver's tangent plane (via
 // `normal`) compares against the depth where its ray meets that plane, so wide taps do not shadow the receiver's own
 // surface; the `(1 + max(length(offset), floor))` bias margin (floor in texels, 0 without Bias Floor) still covers
-// normal-mapped detail. With Cross-Face Filtering the tap
+// normal-mapped detail. selfClearance (world units, 0 for environment receivers) also moves the compared point toward the
+// light, so blockers that close to the receiver (its own limb) do not shadow it. With Cross-Face Filtering the tap
 // moves across the face's plane in world units and is re-projected onto the face its direction then falls on; inside a
 // face this is the same texel as the face-space offset.
 float3 FalcomCubeShadowTap(Texture2DArray<float> cubeDepth, SamplerState gatherSampler, float3 direction, float3 normal,
                            uint face, float2 texelPosition, uint tap, uint tapCount, float angle, float radius, uint slot,
-                           float resolution, float major, float texelWorld, float biasTexels, float biasOffsetFloor, float4 depth)
+                           float resolution, float major, float texelWorld, float biasTexels, float biasOffsetFloor,
+                           float selfClearance, float4 depth)
 {
   const float spiral = (float)tap * kFalcomCubeGoldenAngle + angle;
   const float2 offset = sqrt(((float)tap + 0.5) / (float)tapCount) * radius * float2(cos(spiral), sin(spiral));
@@ -93,8 +95,9 @@ float3 FalcomCubeShadowTap(Texture2DArray<float> cubeDepth, SamplerState gatherS
   // shadow, so taps parallel to or away from the plane keep their own depth.
   const float facing = dot(normal, direction);
   const float planeScale = facing < 0.0 ? facing / min(dot(normal, tapDirection), facing) : 1.0;
-  const float receiverDepth =
-      depth.x + depth.y / max(planeScale * tapMajor - texelWorld * biasTexels * (1.0 + max(length(offset), biasOffsetFloor)), depth.z);
+  const float receiverDepth = depth.x + depth.y / max(planeScale * tapMajor
+                                                      - texelWorld * biasTexels * (1.0 + max(length(offset), biasOffsetFloor))
+                                                      - selfClearance, depth.z);
   // LESS_EQUAL: a stored depth at or behind the receiver lets the light through.
   const float4 passes = step(receiverDepth, texels);
   const float2 weight = frac(position);
@@ -111,29 +114,16 @@ float3 FalcomCubeShadowTap(Texture2DArray<float> cubeDepth, SamplerState gatherS
   return float3(lit, dot(blocks, blockerDistance), dot(blocks, float4(1.0, 1.0, 1.0, 1.0)));
 }
 
-// Visibility (1 = lit) of the point light at lightPos at a receiver, when that light owns a cube slot.
+// The cube slot of the point light at lightPos (slot = -1 when nothing is bound or the light has no slot) and its shadow
+// fade at worldPos: the slot's fade-in (lights.fade) times the receiver distance fade from Point Shadow Full-Strength
+// Distance to Cut-Off Distance, radial from the camera so turning the camera changes nothing. 0 without a slot.
 // Lights are matched to slots by position within the host's own keep distance (depth.w), not by record index: the
 // slots come from a lamp-buffer readback every few frames and the record order can change in between.
-// Returns 1 when nothing is bound or the light has no slot; a receiver outside the slot's near/far range is lit.
-// rotation in [0, 1) turns the filter disk per pixel (IS-FAST noise; 0.5 when none is bound). Softness Mode Fixed Radius
-// filters over Blur Radius at the receiver; Contact Hardening (PCSS-lite) searches for blockers over Light Size at the
-// receiver, filters over the penumbra their mean distance gives, and is lit when it finds none. Contact Hardening Fix
-// floors Contact Hardening with Blur Radius: 1 (Bias Floor) in every tap's depth-bias margin, 2 (Radius Floor) in the
-// filter radius once blockers are found.
-// debugAccum (start at float4(0, 0, 0, 1)): rgb sums the colours of the matched slots, a keeps the lowest visibility.
-// shadowStrength, shadowBiasTexels, shadowBlurRadius and shadowLightSize are the Shadow Strength, Shadow Bias, Blur Radius
-// and Light Size of the receiver's surface class: FalcomExtPointShadow passes the environment settings,
-// FalcomExtCharPointShadow the character settings. celEdge (x threshold, y softness) is the character Cel Edge;
-// FalcomExtPointShadow passes float2(0.5, 1.0), which keeps the filter's own edge.
-// M5.5: the shadow is scaled by the slot's fade-in (lights.fade) and by the receiver distance fade (Point Shadow Fade
-// Start to End, radial from the camera, so turning the camera changes nothing); a fully faded shadow skips the filter.
-float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, float rotation, FalcomCubeShadowLights lights,
-                            Texture2DArray<float> cubeDepth, SamplerState gatherSampler, float shadowStrength,
-                            float shadowBiasTexels, float shadowBlurRadius, float shadowLightSize, float2 celEdge, inout float4 debugAccum)
+float FalcomCubeSlotFade(float3 lightPos, float3 worldPos, FalcomCubeShadowLights lights, out int slot)
 {
-  if (shader_injection_data.ext_point_shadow_bound < 0.5f) return 1.0;
+  slot = -1;
+  if (shader_injection_data.ext_point_shadow_bound < 0.5f) return 0.0;
   // The lowest matching slot below the Local Light Budget (no slot at or above it is ever active).
-  int slot = -1;
   const uint slotCount = min(lights.preview.z, FALCOM_CUBE_MAX_LIGHTS);
   [loop]
   for (uint index = 0u; index < slotCount; ++index)
@@ -145,6 +135,41 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, flo
       break;
     }
   }
+  if (slot < 0) return 0.0;
+  const float fadeStart = shader_injection_data.ext_point_shadow_fade_start;
+  return lights.fade[(uint)slot >> 2u][(uint)slot & 3u]
+         * (1.0 - smoothstep(fadeStart, max(shader_injection_data.ext_point_shadow_fade_end, fadeStart + 0.001),
+                              length(worldPos - FalcomCameraWorldPosition())));
+}
+
+// The share of a point lamp's local contact term the environment cube shadow takes over (M5.6b): its shadow fade at the
+// environment Shadow Strength. FalcomExtPointShadow and contact_local.cs_5_0.hlsl must agree on it.
+float FalcomExtPointShadowCoverage(float shadowFade)
+{
+  return shadowFade * saturate(shader_injection_data.ext_point_shadow_strength);
+}
+
+// Visibility (1 = lit) of the point light at lightPos at a receiver, when that light owns a cube slot.
+// Returns 1 when nothing is bound or the light has no slot; a receiver outside the slot's near/far range is lit.
+// rotation in [0, 1) turns the filter disk per pixel (IS-FAST noise; 0.5 when none is bound). Softness Mode Fixed Radius
+// filters over Blur Radius at the receiver; Contact Hardening (PCSS-lite) searches for blockers over Light Size at the
+// receiver, filters over the penumbra their mean distance gives, and is lit when it finds none. Contact Hardening Fix
+// floors Contact Hardening with Blur Radius: 1 (Bias Floor) in every tap's depth-bias margin, 2 (Radius Floor) in the
+// filter radius once blockers are found.
+// debugAccum (start at float4(0, 0, 0, 1)): rgb sums the colours of the matched slots, a keeps the lowest visibility.
+// shadowStrength, shadowBiasTexels, shadowBlurRadius and shadowLightSize are the Shadow Strength, Shadow Bias, Blur Radius
+// and Light Size of the receiver's surface class: FalcomExtPointShadow passes the environment settings,
+// FalcomExtCharPointShadow the character settings. selfClearance is the Character Self-Shadow Clearance (FalcomExtPointShadow
+// passes 0). celEdge (x threshold, y softness) is the character Cel Edge;
+// FalcomExtPointShadow passes float2(0.5, 1.0), which keeps the filter's own edge.
+// The shadow is scaled by FalcomCubeSlotFade, returned in shadowFade (0 without a slot); a fully faded shadow skips the filter.
+float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, float rotation, FalcomCubeShadowLights lights,
+                            Texture2DArray<float> cubeDepth, SamplerState gatherSampler, float shadowStrength,
+                            float shadowBiasTexels, float shadowBlurRadius, float shadowLightSize, float2 celEdge,
+                            float selfClearance, inout float4 debugAccum, out float shadowFade)
+{
+  int slot;
+  shadowFade = FalcomCubeSlotFade(lightPos, worldPos, lights, slot);
   if (slot < 0) return 1.0;
 
   const float4 light = lights.position_radius[slot];
@@ -161,11 +186,6 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, flo
   const uint face = FalcomCubeMajorFace(direction);
   const float3 faceCoordinates = FalcomCubeFaceCoordinates(direction, face);
   const float major = faceCoordinates.z;
-
-  const float fadeStart = shader_injection_data.ext_point_shadow_fade_start;
-  const float shadowFade = lights.fade[(uint)slot >> 2u][(uint)slot & 3u]
-                           * (1.0 - smoothstep(fadeStart, max(shader_injection_data.ext_point_shadow_fade_end, fadeStart + 0.001),
-                                                length(worldPos - FalcomCameraWorldPosition())));
   float visibility = 1.0;
   // A receiver inside the Light Clearance sphere is part of the fixture and stays lit.
   if (shadowFade > 0.0 && major > depth.z && major < light.w && dot(fromLight, fromLight) > lights.clearance.y)
@@ -197,7 +217,7 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, flo
       {
         blockers += FalcomCubeShadowTap(cubeDepth, gatherSampler, direction, normal, face, texelPosition, tap, searchCount,
                                         angle, (searchWide ? searchRadius : 0.0), (uint)slot, resolution, major, texelWorld,
-                                        biasTexels, biasOffsetFloor, depth).yz;
+                                        biasTexels, biasOffsetFloor, selfClearance, depth).yz;
       }
       blocked = blockers.y > 0.0;
       // Similar triangles: a light of radius lightSize behind a blocker at distance d gives a penumbra of
@@ -221,7 +241,7 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, flo
       {
         lit += FalcomCubeShadowTap(cubeDepth, gatherSampler, direction, normal, face, texelPosition, tap, filterCount,
                                    angle, filterRadius, (uint)slot, resolution, major, texelWorld, biasTexels,
-                                   biasOffsetFloor, depth).x;
+                                   biasOffsetFloor, selfClearance, depth).x;
       }
       // Cel Edge: the lit fraction through a smoothstep of width celEdge.y around celEdge.x, clamped to [0, 1] so a fully
       // lit receiver stays lit and a fully blocked one stays blocked.
@@ -241,13 +261,20 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, flo
 }
 
 // Environment receivers: FalcomCubePointShadow with the environment Shadow Strength, Shadow Bias, Blur Radius and Light Size.
+// coverage (FalcomExtPointShadowCoverage) is how much of this lamp's local contact term the cube takes over.
 float FalcomExtPointShadow(float3 lightPos, float3 worldPos, float3 normal, float rotation, FalcomCubeShadowLights lights,
-                           Texture2DArray<float> cubeDepth, SamplerState gatherSampler, inout float4 debugAccum)
+                           Texture2DArray<float> cubeDepth, SamplerState gatherSampler, inout float4 debugAccum,
+                           out float coverage)
 {
-  return FalcomCubePointShadow(lightPos, worldPos, normal, rotation, lights, cubeDepth, gatherSampler,
-                               shader_injection_data.ext_point_shadow_strength, shader_injection_data.ext_point_shadow_bias,
-                               shader_injection_data.ext_point_shadow_blur_radius,
-                               shader_injection_data.ext_point_shadow_light_size, float2(0.5, 1.0), debugAccum);
+  float shadowFade;
+  const float visibility = FalcomCubePointShadow(lightPos, worldPos, normal, rotation, lights, cubeDepth, gatherSampler,
+                                                 shader_injection_data.ext_point_shadow_strength,
+                                                 shader_injection_data.ext_point_shadow_bias,
+                                                 shader_injection_data.ext_point_shadow_blur_radius,
+                                                 shader_injection_data.ext_point_shadow_light_size, float2(0.5, 1.0), 0.0,
+                                                 debugAccum, shadowFade);
+  coverage = FalcomExtPointShadowCoverage(shadowFade);
+  return visibility;
 }
 
 // Character Shadow Warmth target: a warm tint with BT.709 luminance 1.0 (0.2126 * 1.24 + 0.7152 * 0.957 + 0.0722 * 0.72).
@@ -297,6 +324,7 @@ float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBu
     const float3 toLamp = lamp.pos - worldPos;
     const float falloff = max(0.0, 1.0 - pow(abs(length(toLamp) * lamp.radiusInv), lamp.attenuation));
     if (falloff <= 0.0) continue;
+    float lampShadowFade;
     float visibility = FalcomCubePointShadow(lamp.pos, worldPos, normal, rotation, lights, cubeDepth, gatherSampler,
                                              shader_injection_data.ext_char_point_shadow_strength,
                                              shader_injection_data.ext_char_point_shadow_bias,
@@ -304,7 +332,8 @@ float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBu
                                              shader_injection_data.ext_char_point_shadow_light_size,
                                              float2(shader_injection_data.ext_char_point_shadow_cel_threshold,
                                                     shader_injection_data.ext_char_point_shadow_cel_softness),
-                                             debugAccum);
+                                             max(shader_injection_data.ext_char_point_shadow_self_clearance, 0.0), debugAccum,
+                                             lampShadowFade);
     // Terminator Fade: with no N.L in the game's character lighting, the side facing away from a lamp keeps its light and
     // the cube there only shows the character's own body; the shadow fades in from N.L = 0 to N.L = terminatorFade.
     if (terminatorFade > 0.0)

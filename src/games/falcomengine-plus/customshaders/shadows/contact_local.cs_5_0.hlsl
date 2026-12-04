@@ -4,6 +4,8 @@
 // (diffuse weight), runs the shared contact march toward each and
 // writes, per kind, the diffuse-weighted share of the kind's lamp light the march blocks. Lamps past the Local Light
 // Budget count as unblocked. The lighting shaders scale every lamp of a kind by 1 - Local Strength x share (t40).
+// Extended Shadows M5.6b: a point lamp's weight is scaled by 1 - FalcomExtPointShadowCoverage, so lamps the cube shadow
+// covers are left to it; the lighting loops scale each point lamp by lerp(1 - Local Strength x share, 1, coverage).
 //
 // Only the kinds the pixel's material path uses are marched. The path is the lighting shaders' own test, bit 2 of the
 // pixel's DeferredParam.flag: set is the specular path (Point / Spot), clear the diffuse-only path (Env Point / Env
@@ -23,6 +25,7 @@
 //   t4 light cells  the game's lightIndices_g (LightIndexData)
 //   t5 material     the game's material index texture, index in .x of a uint4 (Sora's uint2 mrtTexture2 and Kai's uint4 mrtTexture1 both bind to it)
 //   t6 materials    the game's deferredParams_g (DeferredParam, 144 bytes)
+//   b9 cube         CubeLightConstants (Extended Shadows), bound while ext_point_shadow_bound is set
 //   u0 output       rgba8_unorm: .x point share, .y diagnostic code / 255, .z spot share, .w 1 = written
 
 #include "../../world/shaders/world_rt_lamps.hlsli"
@@ -44,6 +47,13 @@ cbuffer cb_scene : register(b0)
 };
 
 #include "shadows_common.hlsli"
+#include "extended_point_shadows.hlsli"
+
+// b9: Extended Shadows CubeLightConstants, bound around this dispatch while ext_point_shadow_bound is set (RunShadows).
+cbuffer cb_ext_cube_lights : register(b9)
+{
+  FalcomCubeShadowLights extCubeLights_g : packoffset(c0);
+}
 
 Texture2D<float4> g_srcDepth                    : register(t0);
 Texture2D<uint4>  g_srcMrtNormal                : register(t1);
@@ -149,6 +159,10 @@ void main(uint2 p : SV_DispatchThreadID)
     }
     if (att <= 0.0) continue;
     float w = dot(lamp.color, float3(0.2126, 0.7152, 0.0722)) * att * max(dot(N, dir), lamp.translucency);
+    if (!spot) {
+      int cubeSlot;
+      w *= 1.0 - FalcomExtPointShadowCoverage(FalcomCubeSlotFade(lamp.pos, P, extCubeLights_g, cubeSlot));
+    }
     if (w <= 0.0) continue;
     if (spot) {
       spotSum += w;
