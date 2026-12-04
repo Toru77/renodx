@@ -243,10 +243,10 @@ The Sora 1st sky pass has a game-specific pixel-shader override. Its shader is i
 
 #### Extended Shadows (raster point-light cube shadow maps)
 
-Extended Shadows measures the game's shadow passes and lamp buffers, and renders depth cube maps for up to four nearby unshadowed point lights without ray tracing. Each light-view shadow draw is re-issued with `cb_shadow` replaced by an identity matrix, and a geometry shader culls triangles by light radius and fans them out to the touched faces of a D16 cube-map array. Draws into the game's single (cached) shadow maps accumulate permanently into each light's static faces for a bounded number of frames per map, draws into the cascade and spot shadow arrays are re-drawn once per frame as dynamic casters, and a panel preview shows the selected light's six faces.
+Extended Shadows renders depth cube maps for up to four nearby unshadowed point lights without ray tracing, and measures the game's shadow passes and lamp buffers. Each light-view shadow draw is re-issued with `cb_shadow` replaced by an identity matrix, and a geometry shader culls triangles by light radius and fans them out to the touched faces of a D16 cube-map array (cached single maps accumulate into persistent static faces; cascade and spot arrays are re-drawn each frame as dynamic casters). On Sora 2nd the lighting shader's point-light loops match each lamp to a cube slot by position and apply a bilinear PCF cube shadow, taking the darker of it and the local contact term.
 
-**Code:** [`extended_shadows_diag.hpp`](extended_shadows_diag.hpp), settings in [`addon.cpp`](addon.cpp).
-**Inputs:** light-view shaders classified with [`world/contract/shader_contract.hpp`](world/contract/shader_contract.hpp); lamp records from t11/t12 as laid out in [`world/game_lights.hpp`](world/game_lights.hpp).
+**Code:** [`extended_shadows_diag.hpp`](extended_shadows_diag.hpp), [`customshaders/shadows/extended_point_shadows.hlsli`](customshaders/shadows/extended_point_shadows.hlsli), [`games/sora2nd/lighting/lighting_0xCA3D8596.ps_5_0.hlsl`](games/sora2nd/lighting/lighting_0xCA3D8596.ps_5_0.hlsl), settings in [`addon.cpp`](addon.cpp).
+**Inputs:** light-view shaders classified with [`world/contract/shader_contract.hpp`](world/contract/shader_contract.hpp); lamp records from t11/t12 as laid out in [`world/game_lights.hpp`](world/game_lights.hpp); the cube array and its light constants are bound to the Sora 2nd lighting draw at t41 and b9.
 
 ## Shared game resources
 

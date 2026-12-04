@@ -113,8 +113,8 @@ ShaderInjectData shader_injection = {
     .cortao_shadow_fill_strength = 1.f,
     .cortao_specular_strength = 1.f,
     .cortao_specular_smooth_fade = 0.f,
-    .reserved_slot_09 = 0.f,
-    .reserved_slot_10 = 1.f,
+    .ext_point_shadow_bound = 0.f,
+    .ext_point_shadow_strength = 1.f,
     .cs_contact_local_bound = 0.f,
     .cs_contact_local_normal_bias = 0.05f,
     .gtvbao_mode = 1.f,
@@ -138,7 +138,7 @@ ShaderInjectData shader_injection = {
     .gtvbao_fix_experimental = 0.f,
     .gtvbao_vbgi_bound = 0.f,
     .gtvbao_vbgi_debug = 0.f,
-    .vbgi_enabled = 0.f,
+    .ext_point_shadow_softness = 1.f,
     .vbgi_intensity = 1.0f,
     .vbgi_saturation = 1.0f,
     .vbgi_char_mask_strength = 0.f,
@@ -150,6 +150,7 @@ ShaderInjectData shader_injection = {
     .pt_char_cast_shadow = 0.4f,
     .pt_ao_strength = 0.5f,
     .pt_foliage_ao_strength = 0.f,
+    .ext_point_shadow_bias = 1.f,
     .vbgi_max_clamp = 0.f,
     .vbgi_reduce_ao = 0.f,
     .vbgi_reduce_ao_strength = 1.f,
@@ -498,7 +499,7 @@ ShaderInjectData shader_injection = {
     .char_cam_max_darkening = 0.6f,
     .char_cam_isfast_enabled = 1.f,
     .char_cam_debug = 0.f,
-    .reserved_slot_18 = 0.f,
+    .ext_point_shadow_debug = 0.f,
     .rtxdi_debug_brightness = 4.f,
     .rtxdi_debug_view = 0.f,
     .rtxdi_debug_bound = 0.f,
@@ -12435,6 +12436,7 @@ static void RunRrGuidesInline(reshade::api::command_list* cmd_list) {
 
 // Records the lighting draw in the RTXDI diagnostics.
 static void OnDrawnLightingShader(reshade::api::command_list* cmd_list) {
+  falcom_extended_shadows::OnLightingDrawn(cmd_list);
   auto* dev = cmd_list->get_device();
   auto* dd = dev ? dev->get_private_data<DeviceData>() : nullptr;
   if (dd == nullptr || cmd_list != dd->immediate_cmd_list) return;
@@ -12477,7 +12479,8 @@ static void OnDrawnLightingShader(reshade::api::command_list* cmd_list) {
 }
 
 static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
-  falcom_extended_shadows::OnLightingDraw(cmd_list);
+  const bool ext_point_shadows_bound = falcom_extended_shadows::OnLightingDraw(cmd_list, IsSora2nd());
+  shader_injection.ext_point_shadow_bound = (ext_point_shadows_bound ? 1.f : 0.f);
   PromoteRtxdiSceneBinding(cmd_list);
   // IMPORTANT: returning false would BYPASS the draw (skip it entirely).
   if (IsKai() && g_kai_hero_light_toggle > 0.5f) {
@@ -17843,9 +17846,85 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .label = "Cube Shadow Maps",
         .section = "Extended Shadows",
         .tooltip = "Renders depth cube maps for up to 4 nearby point lights from the game's own shadow-caster draws (re-drawn "
-                   "once through a geometry shader). Lighting does not use them yet: check the preview below. Off = no work.",
+                   "once through a geometry shader). On Sora 2nd, Point Light Shadows below applies them to the lighting. Off = "
+                   "no work.",
         .labels = {"Off", "On"},
         .is_visible = extended_shadows_visible,
+    });
+    const auto extended_shadows_apply_visible = []() { return IsSora2nd(); };
+    const auto extended_shadows_apply_on = [extended_shadows_cube_on]() {
+      return extended_shadows_cube_on() && falcom_extended_shadows::g_cube_apply_enabled >= 0.5f;
+    };
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowPointShadows",
+        .binding = &falcom_extended_shadows::g_cube_apply_enabled,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Point Light Shadows",
+        .section = "Extended Shadows",
+        .tooltip = "Applies the cube shadow maps to the point lights they were rendered for, in the lighting pass (environment "
+                   "surfaces; characters are lit in their own pass). Off = vanilla lighting; the cube maps keep updating, so "
+                   "turning it back on is instant.",
+        .labels = {"Off", "On"},
+        .is_enabled = extended_shadows_cube_on,
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowPointStrength",
+        .binding = &shader_injection.ext_point_shadow_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Shadow Strength",
+        .section = "Extended Shadows",
+        .tooltip = "How much of a point light the cube shadow removes. 0 = no shadow, 1 = full shadow.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = extended_shadows_apply_on,
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowPointSoftness",
+        .binding = &shader_injection.ext_point_shadow_softness,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Shadow Softness",
+        .section = "Extended Shadows",
+        .tooltip = "Filter spacing in cube texels. 0 = one bilinear tap (hard edge); higher spreads 3x3 taps wider (softer edge).",
+        .min = 0.f,
+        .max = 3.f,
+        .format = "%.2f",
+        .is_enabled = extended_shadows_apply_on,
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowPointBias",
+        .binding = &shader_injection.ext_point_shadow_bias,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Shadow Bias",
+        .section = "Extended Shadows",
+        .tooltip = "Normal offset and depth bias, in cube texels at the receiver. Raise it if lit surfaces show stripes or "
+                   "speckles; lower it if shadows detach from the objects casting them.",
+        .min = 0.f,
+        .max = 4.f,
+        .format = "%.2f",
+        .is_enabled = extended_shadows_apply_on,
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowPointDebug",
+        .binding = &shader_injection.ext_point_shadow_debug,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Point Shadow Debug View",
+        .section = "Extended Shadows",
+        .tooltip = "Shadow Mask: white = lit, black = shadowed by a cube light, navy = no cube light reaches the surface (or "
+                   "nothing is bound). Light Slots: red, green, blue, yellow = slots 0-3 reach the surface (mixed where several "
+                   "do). Characters keep their normal colour.",
+        .labels = {"Off", "Shadow Mask", "Light Slots"},
+        .is_enabled = extended_shadows_apply_on,
+        .is_visible = extended_shadows_apply_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowCubeGpuTiming",

@@ -211,6 +211,14 @@ Texture2D<float4> ptReflTexture : register(t48);
 #define RTXDI_DEBUG_BRIGHTNESS (shader_injection_data.rtxdi_debug_brightness)
 #include "../../../world/shaders/world_rtxdi_debug.hlsli"
 #include "../../../customshaders/shadows/shadows_common.hlsli"
+#include "../../../customshaders/shadows/extended_point_shadows.hlsli"
+// b9 / t41: Extended Shadows cube shadows for the point-light loops (extended_shadows_diag.hpp OnLightingDraw), bound
+// while ext_point_shadow_bound is set: CubeLightConstants and the final D16 cube layer, slice = light slot * 6 + face.
+cbuffer cb_ext_cube_lights : register(b9)
+{
+  FalcomCubeShadowLights extCubeLights_g : packoffset(c0);
+}
+Texture2DArray<float> extCubeDepth_g : register(t41);
 #include "../../../customshaders/cortao/cortao_specular_occlusion.hlsli"
 #include "../../../customshaders/dyncube/dyncube_sample.hlsli"
 #include "../../../customshaders/dyncube/dyncube_resolve.hlsli"
@@ -1511,6 +1519,8 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
                                          : shader_injection_data.cs_contact_local_env_spot) > 0.5f;
   const float csLocalPointVis = csLocalPointOn ? 1.0 - csLocalShare.x * csLocalStrength : 1.0;
   const float csLocalSpotVis = csLocalSpotOn ? 1.0 - csLocalShare.y * csLocalStrength : 1.0;
+  // Extended Shadows: Point Shadow Debug View term (FalcomExtPointShadow).
+  float4 extPointShadowDebug = float4(0, 0, 0, 1);
   uint pt_point_loop_count = min(lightIndices_g[r1.x].pointLightCount, 63u);
   uint pt_spot_loop_count = min(lightIndices_g[r1.x].spotLightCount, 63u);
   if (shader_injection_data.pt_direct_bound > 0.5f && ptGiValid) {
@@ -1552,7 +1562,10 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
         r13.x = dynamicLights_g[r2.w].color.x;
         r13.y = dynamicLights_g[r2.w].color.y;
         r13.z = dynamicLights_g[r2.w].color.z;
-        r13.xyz *= csLocalPointVis;
+        // Extended Shadows cube shadow: the darker of it and the local contact term, so one occluder is not counted twice.
+        const float extPointVis = FalcomExtPointShadow(dynamicLights_g[r2.w].pos, r4.xyz, cortaoSurfaceN, extCubeLights_g,
+                                                       extCubeDepth_g, samPoint_s, extPointShadowDebug);
+        r13.xyz *= min(csLocalPointVis, extPointVis);
         // ── BRDF Point Light ──
         float brdf_rawNdotL_pt = r6.w;
         float3 brdf_H_pt = normalize(brdf_V + r12.xyz);
@@ -1756,7 +1769,10 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
         r11.x = dynamicLights_g[r1.y].color.x;
         r11.y = dynamicLights_g[r1.y].color.y;
         r11.z = dynamicLights_g[r1.y].color.z;
-        r11.xyz *= csLocalPointVis;
+        // Extended Shadows cube shadow: the darker of it and the local contact term, so one occluder is not counted twice.
+        const float extPointVis = FalcomExtPointShadow(dynamicLights_g[r1.y].pos, r4.xyz, cortaoSurfaceN, extCubeLights_g,
+                                                       extCubeDepth_g, samPoint_s, extPointShadowDebug);
+        r11.xyz *= min(csLocalPointVis, extPointVis);
         r11.xyz = r11.xyz * r5.zzz;
         float3 brdf_vanilla_diffuse_pt_env = r11.xyz * r5.yyy;
         if (brdf_use_hammon) {
@@ -1985,6 +2001,7 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
   o2.y = min(0x0000ffff, (uint)r0.x);
   o0.w = 1;
   o2.x = 0;
+  if (shader_injection_data.ext_point_shadow_debug > 0.5f) o0.rgb = FalcomExtPointShadowDebugColor(extPointShadowDebug);
   if (shader_injection_data.rtxdi_debug_view > 0.5f) o0.rgb = RtxdiDebugPixel((uint2)v0.xy, rtxdi_debug_consumer);
   return;
 }

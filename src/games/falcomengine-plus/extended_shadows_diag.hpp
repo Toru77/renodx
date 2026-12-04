@@ -26,6 +26,9 @@
 // is cleared only when it is assigned a light or its light moves. Draws into an array shadow map (sun cascades, spot
 // shadows) are dynamic: the game draws the same casters into every slice, so they are re-issued only from the first
 // array view of the frame, into the final layer on top of a copy of the static layer.
+// M2 (Point Light Shadows, Sora 2nd): OnLightingDraw binds the final layer at t41 and CubeLightConstants at b9 to the
+// lighting pixel stage; its point-light loops match each lamp to a slot by position and filter that slot's faces with
+// customshaders/shadows/extended_point_shadows.hlsli. OnLightingDrawn restores the game's bindings after the draw.
 // Depth is standard D3D cube addressing with a per-light perspective depth: depth = A + B / major_axis_distance,
 // A = far / (far - near), B = -far * near / (far - near), far = light radius at assignment, cleared to 1, LESS.
 // Cube GPU Timing (off by default) samples one frame in GPU_TIMING_INTERVAL with whole-frame, shadow-span and cube
@@ -120,6 +123,10 @@ inline constexpr float CUBE_MATCH_DISTANCE = 0.05f;
 inline constexpr float CUBE_MOVE_DISTANCE = 2.f;
 inline constexpr float CUBE_NEAR_RATIO = 0.02f;
 inline constexpr float CUBE_MIN_NEAR = 0.05f;
+// M2: pixel-stage registers of the cube shadows in the lighting shaders. No Sora 1st, Sora 2nd or Kai lighting shader
+// declares t41 or b9, and no other path pushes them.
+inline constexpr uint32_t LIGHTING_CUBE_DEPTH_REGISTER = 41u;
+inline constexpr uint32_t LIGHTING_CUBE_LIGHTS_REGISTER = 9u;
 inline constexpr uint64_t GPU_TIMING_INTERVAL = 8u;
 inline constexpr uint32_t GPU_TIMING_SLOT_COUNT = 4u;
 inline constexpr uint32_t MAX_SHADOW_SPANS = 8u;
@@ -136,6 +143,7 @@ inline float g_cube_enabled = 0.f;
 inline float g_cube_gpu_timing_enabled = 0.f;
 inline float g_cube_preview_enabled = 1.f;
 inline float g_cube_preview_slot = 0.f;
+inline float g_cube_apply_enabled = 1.f;
 
 // Bytecode and SV_Position output of a light-view vertex shader: what the probe's stream-output shader is created from.
 struct ProbeSource {
@@ -450,7 +458,9 @@ inline GpuTimingPublishedState g_gpu_timing_published;
 
 static_assert(MAX_CUBE_LIGHTS == 4u && CUBE_PREVIEW_TILE == 256u, "CUBE_SHADER_SOURCE hard-codes 4 lights and 256-texel preview tiles");
 
-// b0 of both cube shaders: per light (xyz position, radius = far plane) and (A, B, near, 0); preview (slot, resolution).
+// b0 of both cube shaders: per light (xyz position, radius = far plane) and (A, B, near, match distance squared); preview
+// (slot, resolution). M2 binds the same buffer at LIGHTING_CUBE_LIGHTS_REGISTER; extended_point_shadows.hlsli mirrors it
+// as FalcomCubeShadowLights, and its FalcomCubeFaceCoordinates mirrors FaceCoordinates below.
 // b1 of the fan-out shader is one of g_cube.slot_mask_constants: x = the light slots the draw renders into.
 struct CubeLightConstants {
   std::array<std::array<float, 4>, MAX_CUBE_LIGHTS> position_radius = {};
@@ -650,6 +660,7 @@ struct CubeFrameStats {
   uint32_t skipped_stream_output = 0u;
   uint32_t skipped_class_instances = 0u;
   uint32_t skipped_nonrigid_static_target = 0u;
+  uint32_t lighting_binds = 0u;
   double cpu_ms = 0.0;
 };
 
@@ -688,6 +699,12 @@ struct CubeState {
   std::vector<CubeTarget> targets;
   CubeFrameStats frame;
   CubeTimingStats timing;
+  // From OnLightingDraw to OnLightingDrawn: the game's pixel-stage bindings the cube shadows replaced (held references).
+  bool lighting_bound = false;
+  ID3D11ShaderResourceView* lighting_saved_view = nullptr;
+  ID3D11Buffer* lighting_saved_constants = nullptr;
+  UINT lighting_saved_first_constant = 0u;
+  UINT lighting_saved_constant_count = 0u;
 };
 
 inline CubeState g_cube;
@@ -746,6 +763,8 @@ inline void ReleaseCubeResources() {
   release(g_cube.identity_shadow_constants);
   release(g_cube.rasterizer);
   release(g_cube.depth_state);
+  release(g_cube.lighting_saved_view);
+  release(g_cube.lighting_saved_constants);
   g_cube = CubeState{};
 }
 
@@ -1641,18 +1660,35 @@ inline bool OnDrawOrDispatchIndirect(
   return false;
 }
 
-// Called first in the game lighting draw (OnBeforeLightingShaderDraw): every LIGHT_READBACK_INTERVAL frames, copies
-// t11 dynamicLights_g, t12 lightIndices_g and b0 cb_scene to a free staging slot. OnPresent maps them later.
-inline void OnLightingDraw(reshade::api::command_list* cmd_list) {
-  if (!g_active.load(std::memory_order_relaxed)) return;
+// Called first in the game lighting draw (OnBeforeLightingShaderDraw). M2: when bind_cube_shadows is set (the lighting
+// shader declares LIGHTING_CUBE_DEPTH_REGISTER and LIGHTING_CUBE_LIGHTS_REGISTER) and Point Light Shadows has a light,
+// binds the final cube layer and CubeLightConstants to the pixel stage and returns true; OnLightingDrawn restores the
+// game's bindings. Every LIGHT_READBACK_INTERVAL frames, also copies t11 dynamicLights_g, t12 lightIndices_g and b0
+// cb_scene to a free staging slot. OnPresent maps them later.
+inline bool OnLightingDraw(reshade::api::command_list* cmd_list, bool bind_cube_shadows) {
+  if (!g_active.load(std::memory_order_relaxed)) return false;
   auto* device = cmd_list->get_device();
-  if (device->get_api() != reshade::api::device_api::d3d11) return;
+  if (device->get_api() != reshade::api::device_api::d3d11) return false;
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
   if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
     g_deferred_lighting_draws.fetch_add(1u, std::memory_order_relaxed);
-    return;
+    return false;
   }
-  if (g_render.lights_captured_this_frame || (g_render.frame_serial % LIGHT_READBACK_INTERVAL) != 0u) return;
+  const bool cube_shadows_bound = bind_cube_shadows && g_cube_enabled >= 0.5f && g_cube_apply_enabled >= 0.5f
+                                  && g_cube.created && g_cube.active_slots != 0u;
+  if (cube_shadows_bound) {
+    // A lighting draw whose on_drawn never ran still holds the game's bindings from before it; keep those.
+    if (!g_cube.lighting_bound) {
+      context->PSGetShaderResources(LIGHTING_CUBE_DEPTH_REGISTER, 1u, &g_cube.lighting_saved_view);
+      g_cube.context1->PSGetConstantBuffers1(LIGHTING_CUBE_LIGHTS_REGISTER, 1u, &g_cube.lighting_saved_constants,
+                                             &g_cube.lighting_saved_first_constant, &g_cube.lighting_saved_constant_count);
+      g_cube.lighting_bound = true;
+    }
+    context->PSSetShaderResources(LIGHTING_CUBE_DEPTH_REGISTER, 1u, &g_cube.final_view);
+    context->PSSetConstantBuffers(LIGHTING_CUBE_LIGHTS_REGISTER, 1u, &g_cube.light_constants);
+    g_cube.frame.lighting_binds += 1u;
+  }
+  if (g_render.lights_captured_this_frame || (g_render.frame_serial % LIGHT_READBACK_INTERVAL) != 0u) return cube_shadows_bound;
   g_render.lights_captured_this_frame = true;
   const HookTimer hook_timer{};
   SceneLayout layout;
@@ -1662,12 +1698,12 @@ inline void OnLightingDraw(reshade::api::command_list* cmd_list) {
   }
   if (!layout.known) {
     g_render.lights.status = "lighting layout unknown: no pixel shader declares t11 dynamicLights_g, t12 lightIndices_g and cb_scene";
-    return;
+    return cube_shadows_bound;
   }
   const auto free_slot = std::ranges::find(g_render.light_slots, false, &LightSlot::pending);
   if (free_slot == g_render.light_slots.end()) {
     g_render.light_readback_busy += 1u;
-    return;
+    return cube_shadows_bound;
   }
   const auto buffer_of = [](ID3D11ShaderResourceView* view) -> ID3D11Buffer* {
     if (view == nullptr) return nullptr;
@@ -1749,6 +1785,35 @@ inline void OnLightingDraw(reshade::api::command_list* cmd_list) {
       source->Release();
     }
   }
+  return cube_shadows_bound;
+}
+
+// on_drawn of a lighting draw that OnLightingDraw bound the cube shadows for: restores the game's pixel-stage bindings,
+// so the final cube layer is no longer a shader resource when the next shadow pass binds it as a depth target.
+inline void OnLightingDrawn(reshade::api::command_list* cmd_list) {
+  if (!g_cube.lighting_bound) return;
+  auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
+  if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+  context->PSSetShaderResources(LIGHTING_CUBE_DEPTH_REGISTER, 1u, &g_cube.lighting_saved_view);
+  // A plain PSSetConstantBuffers binding reads back as range (0, 4096); restore it the same way.
+  if (g_cube.lighting_saved_constants == nullptr
+      || (g_cube.lighting_saved_first_constant == 0u && g_cube.lighting_saved_constant_count == 4096u)) {
+    context->PSSetConstantBuffers(LIGHTING_CUBE_LIGHTS_REGISTER, 1u, &g_cube.lighting_saved_constants);
+  } else {
+    g_cube.context1->PSSetConstantBuffers1(LIGHTING_CUBE_LIGHTS_REGISTER, 1u, &g_cube.lighting_saved_constants,
+                                           &g_cube.lighting_saved_first_constant, &g_cube.lighting_saved_constant_count);
+  }
+  if (g_cube.lighting_saved_view != nullptr) {
+    g_cube.lighting_saved_view->Release();
+  }
+  if (g_cube.lighting_saved_constants != nullptr) {
+    g_cube.lighting_saved_constants->Release();
+  }
+  g_cube.lighting_saved_view = nullptr;
+  g_cube.lighting_saved_constants = nullptr;
+  g_cube.lighting_saved_first_constant = 0u;
+  g_cube.lighting_saved_constant_count = 0u;
+  g_cube.lighting_bound = false;
 }
 
 // Present: closes the frame's queries, reads finished timing and light slots without waiting, publishes a snapshot,
@@ -2469,7 +2534,8 @@ inline void OnPresent(
           const float near_distance = cube_slot.near_distance;
           constants.position_radius[index] = {cube_slot.position[0], cube_slot.position[1], cube_slot.position[2], far_distance};
           constants.depth[index] = {far_distance / (far_distance - near_distance),
-                                    -(far_distance * near_distance) / (far_distance - near_distance), near_distance, 0.f};
+                                    -(far_distance * near_distance) / (far_distance - near_distance), near_distance,
+                                    CUBE_MATCH_DISTANCE * CUBE_MATCH_DISTANCE};
         }
         constants.preview = {preview_slot, CUBE_RESOLUTION, 0u, 0u};
         context->UpdateSubresource(g_cube.light_constants, 0u, nullptr, &constants, 0u, 0u);
@@ -2857,6 +2923,9 @@ inline bool DrawTelemetryPanel() {
                    "static source overflow {}, untracked targets {}\n",
                    cube_frame.light_view_draws, cube_frame.static_reissued, cube_frame.static_settled, cube_frame.dynamic_reissued,
                    cube_frame.dynamic_deduplicated, cube_frame.static_source_overflow, cube_frame.untracked_targets);
+    std::format_to(out, "[Cube] lighting: point light shadows {}, bound to {} lighting draws this frame (t{}, b{})\n",
+                   (g_cube_apply_enabled >= 0.5f ? "on" : "off"), cube_frame.lighting_binds, LIGHTING_CUBE_DEPTH_REGISTER,
+                   LIGHTING_CUBE_LIGHTS_REGISTER);
     std::format_to(out,
                    "[Cube] skipped: incompatible VS {}, alpha-tested {}, no lights {}, multi-draw indirect {}, non-triangle {}, "
                    "game GS {}, tessellation {}, stream-out {}, class instances {}, non-rigid into single map {}\n",

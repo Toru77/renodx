@@ -87,8 +87,8 @@ struct ShaderInjectData {
   float cortao_shadow_fill_strength;   // CORTAO Shadow Fill AO Strength [0..2] (M8, stylistic): scales the M6e fill AO weight; 1 = game; was reserved_slot_06
   float cortao_specular_strength;      // CORTAO Specular Occlusion Strength [0..2] (M8, stylistic): lerp(1, so, s); 1 = unscaled; was reserved_slot_07
   float cortao_specular_smooth_fade;   // CORTAO Smooth Surface Fade [0..0.5] (M9, stylistic): fades specular occlusion out below this raw roughness; 0 = off; was reserved_slot_08
-  float reserved_slot_09;              // reserved: unused slot kept so later packoffsets do not move
-  float reserved_slot_10;              // reserved: unused slot kept so later packoffsets do not move
+  float ext_point_shadow_bound;        // 0/1: Extended Shadows M2: t41/b9 hold the cube shadows for this lighting draw (runtime); was reserved_slot_09
+  float ext_point_shadow_strength;     // Extended Shadows Shadow Strength [0..1], 1 = full cube shadow; was reserved_slot_10
   float cs_contact_local_bound;        // runtime 0/1: t40 holds this frame's local contact term (DeployShadows)
   float cs_contact_local_normal_bias;  // [0..0.5] world units to lift the local march origin along N (contact_local.cs_5_0.hlsl)
 
@@ -118,7 +118,7 @@ struct ShaderInjectData {
   float gtvbao_vbgi_debug;          // 0=Off (add GI), 1=On (replace scene with GI)
 
   // —— VBGI (Visibility-Based Global Illumination) ——
-  float vbgi_enabled;               // RETIRED: no UI and nothing assigns or reads it. Kept for the layout.
+  float ext_point_shadow_softness;   // Extended Shadows Shadow Softness [0..3]: PCF tap spacing in cube texels (0 = one bilinear tap); was vbgi_enabled (retired, unread)
   float vbgi_intensity;             // [0..5], default 1.0
   float vbgi_saturation;            // RETIRED: no UI, neutral default, read only by legacy VBGI blocks (was SSGISaturation), kept for the layout
   float vbgi_char_mask_strength;    // RETIRED: no setting drives it (was SSGICharMaskStrength), kept for the layout
@@ -137,7 +137,7 @@ struct ShaderInjectData {
   float cortao_bent_ambient_strength;  // CORTAO Bent Ambient Strength [0..1], read only while cortao_bent_bound (M5); was reserved_slot_30
   float pt_foliage_ao_strength;  // PT Foliage AO Strength [0..1], mod-marked foliage pixels (mrt0.w bit 15); was reserved_slot_31
   float vbgi_adaptive_luma_strength;  // RETIRED: no setting drives it, kept for the layout
-  float rtxdi_sun_wind_transmission;  // RETIRED: unread; kept for the layout
+  float ext_point_shadow_bias;  // Extended Shadows Shadow Bias [0..4]: normal offset and depth bias in cube texels; was rtxdi_sun_wind_transmission (retired, unread)
   float vbgi_max_clamp;             // RETIRED: no UI, neutral default, read only by legacy VBGI blocks (was SSGIMaxClamp), kept for the layout
   float vbgi_reduce_ao;             // RETIRED: no UI, neutral default, read only by legacy VBGI blocks (was SSGIReduceAO), kept for the layout
   float vbgi_reduce_ao_strength;    // RETIRED: no UI, neutral default, read only by legacy VBGI blocks (was SSGIReduceAOStrength), kept for the layout
@@ -719,7 +719,7 @@ struct ShaderInjectData {
   // a pre-scaled vector (the Sora/Kai 10-step march needs it to be), and the Ray
   // Length default should be set against a measured number rather than a guess.
   float char_cam_debug;
-  float reserved_slot_18;  // reserved: unused slot kept so later packoffsets do not move
+  float ext_point_shadow_debug;  // Extended Shadows Point Shadow Debug View: 0 Off, 1 Shadow Mask, 2 Light Slots; was reserved_slot_18
   // Appended runtime gate; preserves all existing injection offsets.
   float rtxdi_debug_brightness;  // session-only PT debug view brightness (A20.1 D1); replaces retired reserved_slot_32, layout unchanged
   float rtxdi_debug_view;            // session-only selector; does not affect RTXDI production or history
