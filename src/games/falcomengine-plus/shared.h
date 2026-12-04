@@ -118,7 +118,7 @@ struct ShaderInjectData {
   float gtvbao_vbgi_debug;          // 0=Off (add GI), 1=On (replace scene with GI)
 
   // —— VBGI (Visibility-Based Global Illumination) ——
-  float ext_point_shadow_softness;   // Extended Shadows Shadow Softness [0..3]: PCF tap spacing in cube texels (0 = one bilinear tap); was vbgi_enabled (retired, unread)
+  float ext_point_shadow_blur_radius;  // Extended Shadows Blur Radius [0..0.5] world units at the receiver (Softness Mode Fixed Radius); was ext_point_shadow_softness (PCF tap spacing), earlier vbgi_enabled (retired, unread)
   float vbgi_intensity;             // [0..5], default 1.0
   float vbgi_saturation;            // RETIRED: no UI, neutral default, read only by legacy VBGI blocks (was SSGISaturation), kept for the layout
   float vbgi_char_mask_strength;    // RETIRED: no setting drives it (was SSGICharMaskStrength), kept for the layout
@@ -327,9 +327,9 @@ struct ShaderInjectData {
   float dynCube_debug_face;                // 0..5 face for preview when debug=1/2/5/6
   float dynCube_debug_mip;                 // 0..7 mip for GGX filtered preview when debug=8
   float dynCube_force_mip;                 // debug: -1=normal roughness LOD, 0..7=force t17 mip
-  float reserved_slot_11;  // reserved: unused slot kept so later packoffsets do not move
-  float reserved_slot_12;  // reserved: unused slot kept so later packoffsets do not move
-  float reserved_slot_13;  // reserved: unused slot kept so later packoffsets do not move
+  float ext_point_shadow_soft_mode;     // Extended Shadows Softness Mode: 0 Fixed Radius, 1 Contact Hardening (PCSS-lite); was reserved_slot_11
+  float ext_point_shadow_light_size;    // Extended Shadows Light Size [0..1] world-unit light radius for Contact Hardening; was reserved_slot_12
+  float ext_point_shadow_sample_count;  // Extended Shadows Shadow Samples [4..32] filter taps per light (the blocker search uses half, at least 4); was reserved_slot_13
   float reserved_slot_14;  // reserved: unused slot kept so later packoffsets do not move
   float reserved_slot_15;  // reserved: unused slot kept so later packoffsets do not move
   float reserved_slot_16;  // reserved: unused slot kept so later packoffsets do not move

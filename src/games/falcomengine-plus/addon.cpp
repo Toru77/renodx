@@ -138,7 +138,7 @@ ShaderInjectData shader_injection = {
     .gtvbao_fix_experimental = 0.f,
     .gtvbao_vbgi_bound = 0.f,
     .gtvbao_vbgi_debug = 0.f,
-    .ext_point_shadow_softness = 1.f,
+    .ext_point_shadow_blur_radius = 0.05f,
     .vbgi_intensity = 1.0f,
     .vbgi_saturation = 1.0f,
     .vbgi_char_mask_strength = 0.f,
@@ -285,6 +285,9 @@ ShaderInjectData shader_injection = {
     .dynCube_debug_face = 0.f,
     .dynCube_debug_mip = 0.f,
     .dynCube_force_mip = -1.f,
+    .ext_point_shadow_soft_mode = 1.f,
+    .ext_point_shadow_light_size = 0.1f,
+    .ext_point_shadow_sample_count = 12.f,
     .dynCube_ssr_enabled = 0.f,
     .dynCube_ssr_samples = 16.f,
     .dynCube_ssr_distance = 20.f,
@@ -2270,6 +2273,8 @@ static void DeployShadows(reshade::api::command_list* cmd_list, int fromHook) {
 // Shared by the Kai character pass and both Sora SSAO passes because all three run
 // the custom camera-facing contact march and all three dither it with the same
 // volume, so they share one body and one register.
+// The Sora lighting draw calls it too while Extended Shadows point shadows are bound: their filter
+// rotation reads the same volume at the same register.
 //
 // cs_noise_frame is written here as well as in RunShadows and pushInlineShadowInputs, and that is the point:
 // these passes do not call RunShadows and can be the first consumer of the frame, so
@@ -12481,6 +12486,10 @@ static void OnDrawnLightingShader(reshade::api::command_list* cmd_list) {
 static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
   const bool ext_point_shadows_bound = falcom_extended_shadows::OnLightingDraw(cmd_list, IsSora2nd());
   shader_injection.ext_point_shadow_bound = (ext_point_shadows_bound ? 1.f : 0.f);
+  if (ext_point_shadows_bound) {
+    // The point-shadow filter rotation reads t35 and cs_noise_frame, also while Contact Shadows is off.
+    charShadowsPushISFAST(cmd_list);
+  }
   PromoteRtxdiSceneBinding(cmd_list);
   // IMPORTANT: returning false would BYPASS the draw (skip it entirely).
   if (IsKai() && g_kai_hero_light_toggle > 0.5f) {
@@ -17928,16 +17937,63 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_visible = extended_shadows_apply_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowPointSoftness",
-        .binding = &shader_injection.ext_point_shadow_softness,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .key = "ExtShadowPointSoftMode",
+        .binding = &shader_injection.ext_point_shadow_soft_mode,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
-        .label = "Shadow Softness",
+        .label = "Softness Mode",
         .section = "Extended Shadows",
-        .tooltip = "Filter spacing in cube texels. 0 = one bilinear tap (hard edge); higher spreads 3x3 taps wider (softer edge).",
+        .tooltip = "Contact Hardening (PCSS-lite): shadows are sharp where a caster meets the surface and widen with distance "
+                   "from it, from Light Size. Fixed Radius: the same blur width everywhere, from Blur Radius.",
+        .labels = {"Fixed Radius", "Contact Hardening"},
+        .is_enabled = extended_shadows_apply_on,
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowPointLightSize",
+        .binding = &shader_injection.ext_point_shadow_light_size,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.1f,
+        .label = "Light Size",
+        .section = "Extended Shadows",
+        .tooltip = "Radius of the light in world units (Contact Hardening). Larger = softer shadows away from their casters. "
+                   "0 = hard edges.",
         .min = 0.f,
-        .max = 3.f,
+        .max = 1.f,
         .format = "%.2f",
+        .is_enabled = [extended_shadows_apply_on]() {
+          return extended_shadows_apply_on() && shader_injection.ext_point_shadow_soft_mode >= 0.5f;
+        },
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowPointBlurRadius",
+        .binding = &shader_injection.ext_point_shadow_blur_radius,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.05f,
+        .label = "Blur Radius",
+        .section = "Extended Shadows",
+        .tooltip = "Blur radius at the shadowed surface in world units (Fixed Radius). 0 = hard edges.",
+        .min = 0.f,
+        .max = 0.5f,
+        .format = "%.3f",
+        .is_enabled = [extended_shadows_apply_on]() {
+          return extended_shadows_apply_on() && shader_injection.ext_point_shadow_soft_mode < 0.5f;
+        },
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowPointSamples",
+        .binding = &shader_injection.ext_point_shadow_sample_count,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 12.f,
+        .label = "Shadow Samples",
+        .section = "Extended Shadows",
+        .tooltip = "Filter taps per light and pixel; Contact Hardening's blocker search adds half as many (at least 4). Taps "
+                   "are turned per pixel by IS-FAST blue noise while IS-FAST Noise is on. Higher = smoother and slower.",
+        .min = 4.f,
+        .max = 32.f,
+        .format = "%d",
         .is_enabled = extended_shadows_apply_on,
         .is_visible = extended_shadows_apply_visible,
     });
@@ -17948,8 +18004,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 1.f,
         .label = "Shadow Bias",
         .section = "Extended Shadows",
-        .tooltip = "Normal offset and depth bias, in cube texels at the receiver. Raise it if lit surfaces show stripes or "
-                   "speckles; lower it if shadows detach from the objects casting them.",
+        .tooltip = "Normal offset and depth bias in cube texels at the receiver; wider filter taps add depth bias with their "
+                   "distance from the centre. Raise it if lit surfaces show stripes or speckles; lower it if shadows detach "
+                   "from the objects casting them.",
         .min = 0.f,
         .max = 4.f,
         .format = "%.2f",

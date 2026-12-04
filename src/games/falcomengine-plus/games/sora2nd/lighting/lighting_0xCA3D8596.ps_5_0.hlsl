@@ -1519,6 +1519,17 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
                                          : shader_injection_data.cs_contact_local_env_spot) > 0.5f;
   const float csLocalPointVis = csLocalPointOn ? 1.0 - csLocalShare.x * csLocalStrength : 1.0;
   const float csLocalSpotVis = csLocalSpotOn ? 1.0 - csLocalShare.y * csLocalStrength : 1.0;
+  // Extended Shadows: per-pixel turn of the point-shadow filter disk, from the IS-FAST volume at t35 that the host pushes
+  // with cs_noise_frame while ext_point_shadow_bound is set; 0.5 (a fixed disk) when the volume is unavailable.
+  const float extPointRotation =
+      (shader_injection_data.ext_point_shadow_bound > 0.5f && shader_injection_data.cs_noise_frame >= 0.0f)
+          ? FalcomSampleISFAST(csIsfastNoise, samPoint_s, uint2(v0.xy), (uint)shader_injection_data.cs_noise_frame,
+                               128.0, 32.0,
+                               shader_injection_data.shadow_isfast_spatial_scale,
+                               shader_injection_data.shadow_isfast_temporal_speed,
+                               shader_injection_data.shadow_isfast_seed_offset,
+                               shader_injection_data.shadow_isfast_texture_loaded)
+          : 0.5;
   // Extended Shadows: Point Shadow Debug View term (FalcomExtPointShadow).
   float4 extPointShadowDebug = float4(0, 0, 0, 1);
   uint pt_point_loop_count = min(lightIndices_g[r1.x].pointLightCount, 63u);
@@ -1563,8 +1574,8 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
         r13.y = dynamicLights_g[r2.w].color.y;
         r13.z = dynamicLights_g[r2.w].color.z;
         // Extended Shadows cube shadow: the darker of it and the local contact term, so one occluder is not counted twice.
-        const float extPointVis = FalcomExtPointShadow(dynamicLights_g[r2.w].pos, r4.xyz, cortaoSurfaceN, extCubeLights_g,
-                                                       extCubeDepth_g, samPoint_s, extPointShadowDebug);
+        const float extPointVis = FalcomExtPointShadow(dynamicLights_g[r2.w].pos, r4.xyz, cortaoSurfaceN, extPointRotation,
+                                                       extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug);
         r13.xyz *= min(csLocalPointVis, extPointVis);
         // ── BRDF Point Light ──
         float brdf_rawNdotL_pt = r6.w;
@@ -1770,8 +1781,8 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
         r11.y = dynamicLights_g[r1.y].color.y;
         r11.z = dynamicLights_g[r1.y].color.z;
         // Extended Shadows cube shadow: the darker of it and the local contact term, so one occluder is not counted twice.
-        const float extPointVis = FalcomExtPointShadow(dynamicLights_g[r1.y].pos, r4.xyz, cortaoSurfaceN, extCubeLights_g,
-                                                       extCubeDepth_g, samPoint_s, extPointShadowDebug);
+        const float extPointVis = FalcomExtPointShadow(dynamicLights_g[r1.y].pos, r4.xyz, cortaoSurfaceN, extPointRotation,
+                                                       extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug);
         r11.xyz *= min(csLocalPointVis, extPointVis);
         r11.xyz = r11.xyz * r5.zzz;
         float3 brdf_vanilla_diffuse_pt_env = r11.xyz * r5.yyy;
