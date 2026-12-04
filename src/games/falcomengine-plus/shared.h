@@ -370,7 +370,7 @@ struct ShaderInjectData {
   float ext_char_point_shadow_blur_radius;      // Extended Shadows Character Blur Radius [0..0.5] world units (Fixed Radius); was dynCube_reserved_9
   float ext_char_point_shadow_light_size;       // Extended Shadows Character Light Size [0..1] world units (Contact Hardening); was dynCube_reserved_10
   float ext_char_point_shadow_terminator_fade;  // Extended Shadows Character Terminator Fade [0..1] N.L over which a lamp's shadow fades in; 0 = off; was dynCube_reserved_11
-  float dynCube_reserved_12;
+  float ext_point_shadow_contact_fix;  // Extended Shadows Contact Hardening Fix (M3.5): 0 Off, 1 Bias Floor, 2 Radius Floor; was dynCube_reserved_12
   float dynCube_capture_soften;              // [0..1] variant soften for global pushes (lighting unaffected), default 0
   float dynCube_global_strength;             // [0..1] variant strength for global pushes (lighting unaffected), default 1
   float dynCube_ssr_replacement;             // 0=vanilla Sora SSR passes, 1=replace ssr1/ssr2 with DynCube composite (appended last: do not insert above)

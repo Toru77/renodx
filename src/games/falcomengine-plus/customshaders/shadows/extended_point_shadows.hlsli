@@ -54,12 +54,13 @@ static const float kFalcomCubeGoldenAngle = 2.39996323;
 // `face`, turned by `angle`. x = bilinear lit fraction of its 2x2 texels, y = summed light distance of the texels that
 // block, z = how many of the four block. A tap that leans toward the light's side of the receiver's tangent plane (via
 // `normal`) compares against the depth where its ray meets that plane, so wide taps do not shadow the receiver's own
-// surface; the `(1 + length(offset))` bias margin still covers normal-mapped detail. With Cross-Face Filtering the tap
+// surface; the `(1 + max(length(offset), floor))` bias margin (floor in texels, 0 without Bias Floor) still covers
+// normal-mapped detail. With Cross-Face Filtering the tap
 // moves across the face's plane in world units and is re-projected onto the face its direction then falls on; inside a
 // face this is the same texel as the face-space offset.
 float3 FalcomCubeShadowTap(Texture2DArray<float> cubeDepth, SamplerState gatherSampler, float3 direction, float3 normal,
                            uint face, float2 texelPosition, uint tap, uint tapCount, float angle, float radius, uint slot,
-                           float resolution, float major, float texelWorld, float biasTexels, float4 depth)
+                           float resolution, float major, float texelWorld, float biasTexels, float biasOffsetFloor, float4 depth)
 {
   const float spiral = (float)tap * kFalcomCubeGoldenAngle + angle;
   const float2 offset = sqrt(((float)tap + 0.5) / (float)tapCount) * radius * float2(cos(spiral), sin(spiral));
@@ -87,15 +88,21 @@ float3 FalcomCubeShadowTap(Texture2DArray<float> cubeDepth, SamplerState gatherS
   // shadow, so taps parallel to or away from the plane keep their own depth.
   const float facing = dot(normal, direction);
   const float planeScale = facing < 0.0 ? facing / min(dot(normal, tapDirection), facing) : 1.0;
-  const float receiverDepth = depth.x + depth.y / max(planeScale * tapMajor - texelWorld * biasTexels * (1.0 + length(offset)), depth.z);
+  const float receiverDepth =
+      depth.x + depth.y / max(planeScale * tapMajor - texelWorld * biasTexels * (1.0 + max(length(offset), biasOffsetFloor)), depth.z);
   // LESS_EQUAL: a stored depth at or behind the receiver lets the light through.
   const float4 passes = step(receiverDepth, texels);
   const float2 weight = frac(position);
   // Gather order: w (left, top), z (right, top), x (left, bottom), y (right, bottom).
   const float lit = lerp(lerp(passes.w, passes.z, weight.x), lerp(passes.x, passes.y, weight.x), weight.y);
   const float4 blocks = 1.0 - passes;
-  // Stored depth = A + B / distance, so a blocking texel lies B / (stored - A) from the light (stored <= 1 < A).
-  const float4 blockerDistance = depth.y / min(texels - depth.x, -1e-6);
+  // Stored depth = A + B / distance, so a blocking texel lies B / (stored - A) from the light (stored <= 1 < A). With
+  // Contact Hardening Fix on, that distance is scaled by major / (planeScale * tapMajor): the blocker keeps its fraction of
+  // the way to the point this tap compares against, on the receiver's axis, so the similar-triangles penumbra is exact for
+  // taps leaning toward the light and for cross-face taps (the scale is 1 for the centre tap).
+  const float blockerScale =
+      (shader_injection_data.ext_point_shadow_contact_fix >= 0.5f ? major / max(planeScale * tapMajor, depth.z) : 1.0);
+  const float4 blockerDistance = depth.y / min(texels - depth.x, -1e-6) * blockerScale;
   return float3(lit, dot(blocks, blockerDistance), dot(blocks, float4(1.0, 1.0, 1.0, 1.0)));
 }
 
@@ -105,7 +112,9 @@ float3 FalcomCubeShadowTap(Texture2DArray<float> cubeDepth, SamplerState gatherS
 // Returns 1 when nothing is bound or the light has no slot; a receiver outside the slot's near/far range is lit.
 // rotation in [0, 1) turns the filter disk per pixel (IS-FAST noise; 0.5 when none is bound). Softness Mode Fixed Radius
 // filters over Blur Radius at the receiver; Contact Hardening (PCSS-lite) searches for blockers over Light Size at the
-// receiver, filters over the penumbra their mean distance gives, and is lit when it finds none.
+// receiver, filters over the penumbra their mean distance gives, and is lit when it finds none. Contact Hardening Fix
+// floors Contact Hardening with Blur Radius: 1 (Bias Floor) in every tap's depth-bias margin, 2 (Radius Floor) in the
+// filter radius once blockers are found.
 // debugAccum (start at float4(0, 0, 0, 1)): rgb sums the colours of the matched slots, a keeps the lowest visibility.
 // shadowStrength, shadowBiasTexels, shadowBlurRadius and shadowLightSize are the Shadow Strength, Shadow Bias, Blur Radius
 // and Light Size of the receiver's surface class: FalcomExtPointShadow passes the environment settings,
@@ -149,9 +158,15 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, flo
     const uint sampleCount = (uint)clamp(floor(shader_injection_data.ext_point_shadow_sample_count + 0.5), 4.0, 32.0);
     const float angle = rotation * 6.28318531;
     bool blocked = true;
-    float radius = min(max(shadowBlurRadius, 0.0) / texelWorld, maxRadius);
+    const float fixedRadius = min(max(shadowBlurRadius, 0.0) / texelWorld, maxRadius);
+    float radius = fixedRadius;
+    float biasOffsetFloor = 0.0;
     if (shader_injection_data.ext_point_shadow_soft_mode >= 0.5f)
     {
+      // Bias Floor biases every tap as if it lay at least the Fixed Radius from the centre: grazing receivers find no
+      // blockers in their own surface, and contacts stay sharp.
+      const float contactFix = shader_injection_data.ext_point_shadow_contact_fix;
+      biasOffsetFloor = (contactFix >= 0.5f && contactFix < 1.5f ? fixedRadius : 0.0);
       // The search covers Light Size at the receiver: the reach of casters in the receiver-side half of the light path,
       // whose narrow penumbrae are what contact hardening is about.
       const float lightSize = max(shadowLightSize, 0.0);
@@ -164,13 +179,18 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, flo
       {
         blockers += FalcomCubeShadowTap(cubeDepth, gatherSampler, direction, normal, face, texelPosition, tap, searchCount,
                                         angle, (searchWide ? searchRadius : 0.0), (uint)slot, resolution, major, texelWorld,
-                                        biasTexels, depth).yz;
+                                        biasTexels, biasOffsetFloor, depth).yz;
       }
       blocked = blockers.y > 0.0;
       // Similar triangles: a light of radius lightSize behind a blocker at distance d gives a penumbra of
       // lightSize * (receiver - d) / d at the receiver.
       const float blockerDistance = blockers.x / max(blockers.y, 1.0);
       radius = min(lightSize * max(major - blockerDistance, 0.0) / max(blockerDistance, depth.z) / texelWorld, maxRadius);
+      // Radius Floor: blocked receivers are filtered over at least the Fixed Radius.
+      if (contactFix >= 1.5f)
+      {
+        radius = max(radius, fixedRadius);
+      }
     }
     if (blocked)
     {
@@ -182,7 +202,8 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, flo
       for (uint tap = 0u; tap < filterCount; ++tap)
       {
         lit += FalcomCubeShadowTap(cubeDepth, gatherSampler, direction, normal, face, texelPosition, tap, filterCount,
-                                   angle, filterRadius, (uint)slot, resolution, major, texelWorld, biasTexels, depth).x;
+                                   angle, filterRadius, (uint)slot, resolution, major, texelWorld, biasTexels,
+                                   biasOffsetFloor, depth).x;
       }
       visibility = lerp(1.0, lit / (float)filterCount, saturate(shadowStrength));
     }

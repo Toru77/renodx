@@ -326,6 +326,7 @@ ShaderInjectData shader_injection = {
     .ext_char_point_shadow_blur_radius = 0.05f,
     .ext_char_point_shadow_light_size = 0.1f,
     .ext_char_point_shadow_terminator_fade = 0.25f,
+    .ext_point_shadow_contact_fix = 1.f,
     .dynCube_capture_soften = 0.f,
     .dynCube_global_strength = 1.f,
     .dynCube_ssr_replacement = 0.f,
@@ -17992,18 +17993,38 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_visible = extended_shadows_apply_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowPointContactFix",
+        .binding = &shader_injection.ext_point_shadow_contact_fix,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Contact Hardening Fix",
+        .section = "Extended Shadows",
+        .tooltip = "Against blocky texel squares in Contact Hardening shadows, on surfaces and characters. Bias Floor: every "
+                   "tap gets at least the depth bias of a tap Blur Radius from the centre, so surfaces stop shadowing "
+                   "themselves at grazing angles while contacts stay sharp. Radius Floor: shadows are never blurred less than "
+                   "Blur Radius (smooth, weaker contact hardening). Both also measure blocker distances along each tap's own "
+                   "ray. Off: the unfixed filter, for comparison.",
+        .labels = {"Off", "Bias Floor (Sharp)", "Radius Floor (Smooth)"},
+        .is_enabled = [extended_shadows_apply_on]() {
+          return extended_shadows_apply_on() && shader_injection.ext_point_shadow_soft_mode >= 0.5f;
+        },
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowPointBlurRadius",
         .binding = &shader_injection.ext_point_shadow_blur_radius,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
         .default_value = 0.05f,
         .label = "Blur Radius",
         .section = "Extended Shadows",
-        .tooltip = "Blur radius at the shadowed surface in world units (Fixed Radius). 0 = hard edges.",
+        .tooltip = "Blur radius at the shadowed surface in world units (Fixed Radius; with Contact Hardening, the floor that "
+                   "Contact Hardening Fix applies). 0 = hard edges.",
         .min = 0.f,
         .max = 0.5f,
         .format = "%.3f",
         .is_enabled = [extended_shadows_apply_on]() {
-          return extended_shadows_apply_on() && shader_injection.ext_point_shadow_soft_mode < 0.5f;
+          return extended_shadows_apply_on()
+                 && (shader_injection.ext_point_shadow_soft_mode < 0.5f || shader_injection.ext_point_shadow_contact_fix >= 0.5f);
         },
         .is_visible = extended_shadows_apply_visible,
     });
@@ -18106,12 +18127,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 0.05f,
         .label = "Character Blur Radius",
         .section = "Extended Shadows",
-        .tooltip = "Blur radius in world units for shadows on characters (Fixed Radius). 0 = hard edges.",
+        .tooltip = "Blur radius in world units for shadows on characters (Fixed Radius; with Contact Hardening, the floor "
+                   "that Contact Hardening Fix applies). 0 = hard edges.",
         .min = 0.f,
         .max = 0.5f,
         .format = "%.3f",
         .is_enabled = [extended_shadows_character_on]() {
-          return extended_shadows_character_on() && shader_injection.ext_point_shadow_soft_mode < 0.5f;
+          return extended_shadows_character_on()
+                 && (shader_injection.ext_point_shadow_soft_mode < 0.5f || shader_injection.ext_point_shadow_contact_fix >= 0.5f);
         },
         .is_visible = extended_shadows_apply_visible,
     });
