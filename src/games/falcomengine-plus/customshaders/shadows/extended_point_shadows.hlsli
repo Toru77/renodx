@@ -233,8 +233,10 @@ float FalcomExtPointShadow(float3 lightPos, float3 worldPos, float3 normal, floa
 }
 
 // Extended Shadows M4: per-channel factor for a forward-lit character pixel's colour (colorTexture). The forward character
-// shaders (Sora 2nd 0x65816CC6 body and 0x9DC08C52 hair, verified live) add every point light in the pixel's t11/t12 cell
-// as charaColor * falloff (no N.L, no shadow) into L = min(1.1 body | 1.0 hair, sun + points + spots); the toon ramp and
+// shaders (verified live: Sora 2nd 0x65816CC6 body and 0x9DC08C52 hair; Sora 1st body permutations such as 0x36157578
+// and 0x5E55260D, and hair 0x52EB2866 and 0xA1C35929) add every point light in the pixel's t11/t12 cell as
+// charaColor * falloff (no N.L, no shadow) into L = min(c, sun + points + spots), c = 1.0 or 1.1 by permutation and 1.0
+// on hair (Sora 1st hair takes the unshadowed lightColor_g as its sun term); the toon ramp and
 // specular scale with L, while rim, SH ambient, emissive and fog do not. The factor is
 // min(1, others + shadowed points) / min(1, others + points), others = sunTerm + spots (unshadowed), so light the game
 // already clamps is not removed; 1.0 is the lighter of the two clamps. The including shader declares LightParam and
