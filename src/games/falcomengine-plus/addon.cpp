@@ -2800,8 +2800,24 @@ renodx::mods::shader::CustomShaders custom_shaders = {
         },
     },
     // -- Kai lighting (GTVBAO + VBGI) --
-    CustomShaderEntryCallback(0x430ED091, OnBeforeLightingShaderDraw),
-    CustomShaderEntryCallback(0xF6C55E5F, OnBeforeLightingShaderDraw),
+    {
+        0x430ED091u,
+        renodx::mods::shader::CustomShader{
+            .crc32 = 0x430ED091u,
+            .code = __0x430ED091,
+            .on_replace = OnBeforeLightingShaderDraw,
+            .on_drawn = OnDrawnLightingShader,
+        },
+    },
+    {
+        0xF6C55E5Fu,
+        renodx::mods::shader::CustomShader{
+            .crc32 = 0xF6C55E5Fu,
+            .code = __0xF6C55E5F,
+            .on_replace = OnBeforeLightingShaderDraw,
+            .on_drawn = OnDrawnLightingShader,
+        },
+    },
     // -- Kai volumetric fog (IS-FAST + Haze AA) --
     CustomShaderEntryCallback(0xBD7DFE49, OnBeforeKaiVolFogDraw),
     // -- Kai character lighting (Env SSS + Character Shadowing) --
@@ -17784,9 +17800,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   }
   if (fdw_reason == DLL_PROCESS_ATTACH) {
     // Extended Shadows: M0 feasibility diagnostics and M1 cube shadow maps.
-    falcom_extended_shadows::g_cube_supported = IsSora1st() || IsSora2nd();
+    falcom_extended_shadows::g_cube_supported = IsSora1st() || IsSora2nd() || IsKai();
     const auto extended_shadows_visible = []() { return IsSora1st() || IsSora2nd() || IsKai(); };
     const auto extended_shadows_apply_visible = []() { return falcom_extended_shadows::g_cube_supported; };
+    const auto extended_shadows_char_visible = []() { return IsSora1st() || IsSora2nd(); };
     const auto extended_shadows_diagnostics_on = []() { return falcom_extended_shadows::g_diag_enabled >= 0.5f; };
     const auto extended_shadows_probe_on = []() {
       return falcom_extended_shadows::g_diag_enabled >= 0.5f && falcom_extended_shadows::g_probe_enabled >= 0.5f;
@@ -17959,8 +17976,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .label = "Point Light Shadows",
         .section = "Extended Shadows",
         .tooltip = "Applies the cube shadow maps to the point lights they were rendered for, in the lighting pass (environment "
-                   "surfaces; characters through Character Point Shadows). Off = vanilla lighting; the cube maps keep updating, "
-                   "so turning it back on is instant.",
+                   "surfaces and Kai characters; Sora characters through Character Point Shadows). Off = vanilla lighting; the "
+                   "cube maps keep updating, so turning it back on is instant.",
         .labels = {"Off", "On"},
         .is_enabled = extended_shadows_cube_on,
         .is_visible = extended_shadows_apply_visible,
@@ -18104,7 +18121,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "cube shadows remove. Off automatically where path-traced direct lighting replaces the game's lamps.",
         .labels = {"Off", "On"},
         .is_enabled = extended_shadows_apply_on,
-        .is_visible = extended_shadows_apply_visible,
+        .is_visible = extended_shadows_char_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowCharStrength",
@@ -18119,7 +18136,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .max = 1.f,
         .format = "%.2f",
         .is_enabled = extended_shadows_character_on,
-        .is_visible = extended_shadows_apply_visible,
+        .is_visible = extended_shadows_char_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowCharLightSize",
@@ -18135,7 +18152,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_enabled = [extended_shadows_character_on]() {
           return extended_shadows_character_on() && shader_injection.ext_point_shadow_soft_mode >= 0.5f;
         },
-        .is_visible = extended_shadows_apply_visible,
+        .is_visible = extended_shadows_char_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowCharBlurRadius",
@@ -18153,7 +18170,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           return extended_shadows_character_on()
                  && (shader_injection.ext_point_shadow_soft_mode < 0.5f || shader_injection.ext_point_shadow_contact_fix >= 0.5f);
         },
-        .is_visible = extended_shadows_apply_visible,
+        .is_visible = extended_shadows_char_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowCharBias",
@@ -18168,7 +18185,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .max = 4.f,
         .format = "%.2f",
         .is_enabled = extended_shadows_character_on,
-        .is_visible = extended_shadows_apply_visible,
+        .is_visible = extended_shadows_char_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowCharTerminatorFade",
@@ -18184,7 +18201,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .max = 1.f,
         .format = "%.2f",
         .is_enabled = extended_shadows_character_on,
-        .is_visible = extended_shadows_apply_visible,
+        .is_visible = extended_shadows_char_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowPointDebug",

@@ -40,8 +40,8 @@
 // Cube GPU Timing (off by default) samples one frame in GPU_TIMING_INTERVAL with whole-frame, shadow-span and cube
 // maintenance timestamps only; there are no per-draw queries.
 // M5.0: M0 diagnostics also run on Kai, whose cb_scene has no shadowmapCascadeCount_g and a float2 shadowSplitDistance_g.
-// Cube Shadow Maps (M1 onward) run only where g_cube_supported is set: Sora 1st and Sora 2nd, whose lighting shaders
-// declare the cube registers.
+// Cube Shadow Maps (M1 onward) run only where g_cube_supported is set: Sora 1st, Sora 2nd and Kai (M5.1), whose lighting
+// shaders declare the cube registers.
 //
 // Off: draw, lighting and present hooks return after one atomic load. Only OnInitPipeline (one DXBC parse per created
 // shader) and OnDestroyPipeline always run, so shaders created before the switch is turned on are known.
@@ -148,8 +148,8 @@ inline constexpr float CUBE_MOVE_DISTANCE = 2.f;
 // radius > 2 * max(CUBE_MIN_NEAR, Light Clearance).
 inline constexpr float CUBE_NEAR_RATIO = 0.02f;
 inline constexpr float CUBE_MIN_NEAR = 0.05f;
-// M2: pixel-stage registers of the cube shadows in the Sora 1st and Sora 2nd lighting shaders, which declare them. No
-// other pixel shader declares t41 or b9, and no other path pushes them.
+// M2/M5.1: pixel-stage registers of the cube shadows in the Sora 1st, Sora 2nd and Kai lighting shaders, which declare
+// them. No other pixel shader declares t41 or b9, and no other path pushes them.
 inline constexpr uint32_t LIGHTING_CUBE_DEPTH_REGISTER = 41u;
 inline constexpr uint32_t LIGHTING_CUBE_LIGHTS_REGISTER = 9u;
 inline constexpr uint64_t GPU_TIMING_INTERVAL = 8u;
@@ -223,6 +223,7 @@ struct ShaderTable {
   SceneLayout scene_layout;
   std::vector<ID3D11GeometryShader*> retired_probe_shaders;
   uint32_t parse_failures = 0u;
+  std::string first_parse_failure;
 };
 
 inline ShaderTable g_shaders;
@@ -388,6 +389,7 @@ struct Snapshot {
   uint32_t pixel_shaders = 0u;
   uint32_t alpha_tested_pixel_shaders = 0u;
   uint32_t parse_failures = 0u;
+  std::string first_parse_failure;
   SceneLayout scene_layout;
 };
 
@@ -960,6 +962,10 @@ inline void OnInitPipeline(
     if (!reflection.valid) {
       std::unique_lock lock(g_shaders.mutex);
       g_shaders.parse_failures += 1u;
+      if (g_shaders.first_parse_failure.empty()) {
+        g_shaders.first_parse_failure =
+            std::format("{} 0x{:08X} ({} bytes): {}", is_vertex ? "VS" : "PS", hash, desc->code_size, reflection.error);
+      }
       continue;
     }
     if (is_pixel) {
@@ -2346,6 +2352,7 @@ inline void OnPresent(
           }
         }
         snapshot.parse_failures = g_shaders.parse_failures;
+        snapshot.first_parse_failure = g_shaders.first_parse_failure;
         snapshot.scene_layout = g_shaders.scene_layout;
       }
       std::unique_lock lock(g_published.mutex);
@@ -2953,6 +2960,9 @@ inline bool DrawTelemetryPanel() {
                    snapshot.vertex_shaders, snapshot.light_view_vertex_shaders, snapshot.camera_view_vertex_shaders,
                    snapshot.pixel_shaders, snapshot.alpha_tested_pixel_shaders, snapshot.parse_failures,
                    (snapshot.scene_layout.known ? "known" : "unknown"));
+    if (!snapshot.first_parse_failure.empty()) {
+      std::format_to(out, "[Shaders] first parse failure: {}\n", snapshot.first_parse_failure);
+    }
     std::format_to(out,
                    "[Draws] immediate {}, deferred-context {} (lighting {}), VS unclassified {}, light view without depth {}, "
                    "non-triangle {}, group overflow {}, run overflow {}\n",

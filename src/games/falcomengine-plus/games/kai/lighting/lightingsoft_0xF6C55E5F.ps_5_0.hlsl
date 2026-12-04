@@ -242,6 +242,14 @@ Texture2D<float4> csLocalContactTex : register(t40);
 
 #include "../../../shared.h"
 #include "../../../customshaders/shadows/shadows_common.hlsli"
+#include "../../../customshaders/shadows/extended_point_shadows.hlsli"
+// b9 / t41: Extended Shadows cube shadows for the point-light loops (extended_shadows_diag.hpp OnLightingDraw), bound
+// while ext_point_shadow_bound is set: CubeLightConstants and the final D16 cube layer, slice = light slot * 6 + face.
+cbuffer cb_ext_cube_lights : register(b9)
+{
+  FalcomCubeShadowLights extCubeLights_g : packoffset(c0);
+}
+Texture2DArray<float> extCubeDepth_g : register(t41);
 #include "../../../customshaders/cortao/cortao_specular_occlusion.hlsli"
 #include "../../../reference/rendering.hlsl"
 #include "../../../reference/brdf.hlsli"
@@ -1666,6 +1674,19 @@ void main(
   r4.y = min(1, r6.w);
   r6.xyw = float3(1,1,1) + -r8.xyz;
   r6.xyw = r4.yyy * r6.xyw + r8.xyz;
+  // Extended Shadows: per-pixel turn of the point-shadow filter disk, from the IS-FAST volume at t35 that the host pushes
+  // with cs_noise_frame while ext_point_shadow_bound is set; 0.5 (a fixed disk) when the volume is unavailable.
+  const float extPointRotation =
+      (shader_injection_data.ext_point_shadow_bound > 0.5f && shader_injection_data.cs_noise_frame >= 0.0f)
+          ? FalcomSampleISFAST(csIsfastNoise, samPoint_s, uint2(v0.xy), (uint)shader_injection_data.cs_noise_frame,
+                               128.0, 32.0,
+                               shader_injection_data.shadow_isfast_spatial_scale,
+                               shader_injection_data.shadow_isfast_temporal_speed,
+                               shader_injection_data.shadow_isfast_seed_offset,
+                               shader_injection_data.shadow_isfast_texture_loaded)
+          : 0.5;
+  // Extended Shadows: Point Shadow Debug View term (FalcomExtPointShadow).
+  float4 extPointShadowDebug = float4(0, 0, 0, 1);
   // -- Local contact shadows (customshaders/shadows/contact_local.cs_5_0.hlsl): x point, z spot share of the lamp light the march
   // blocks; 0 = the game's behaviour. The material path (r19.y) picks Point/Spot or Env Point/Env Spot.
   float2 csLocalShare = float2(0, 0);
@@ -1723,7 +1744,10 @@ void main(
         r11.x = dynamicLights_g[lightIdx].color.x;
         r11.y = dynamicLights_g[lightIdx].color.y;
         r11.z = dynamicLights_g[lightIdx].color.z;
-        r11.xyz *= csLocalPointVis;
+        // Extended Shadows cube shadow: the darker of it and the local contact term, so one occluder is not counted twice.
+        const float extPointVis = FalcomExtPointShadow(dynamicLights_g[lightIdx].pos, r2.xyz, cortaoSurfaceN, extPointRotation,
+                                                       extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug);
+        r11.xyz *= min(csLocalPointVis, extPointVis);
         // Save light direction before H computation for NdotL
         float3 brdf_pt_L = r10.xyz;
         float brdf_NdotL_pt = saturate(dot(brdf_N, brdf_pt_L));
@@ -1908,7 +1932,10 @@ void main(
         r10.x = dynamicLights_g[lightIdx].color.x;
         r10.y = dynamicLights_g[lightIdx].color.y;
         r10.z = dynamicLights_g[lightIdx].color.z;
-        r10.xyz *= csLocalPointVis;
+        // Extended Shadows cube shadow: the darker of it and the local contact term, so one occluder is not counted twice.
+        const float extPointVis = FalcomExtPointShadow(dynamicLights_g[lightIdx].pos, r2.xyz, cortaoSurfaceN, extPointRotation,
+                                                       extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug);
+        r10.xyz *= min(csLocalPointVis, extPointVis);
         r10.xyz = r10.xyz * r6.zzz;
         float3 brdf_vanilla_diffuse_pt_env = r10.xyz * r4.zzz;
         if (brdf_use_hammon) {
@@ -2431,6 +2458,7 @@ void main(
                                   contactShadowTex);
   // GTVBGI (M7.7): after the shadow terms, attenuated by the fog and haze transmittance.
   o0.xyz += r24.xyz * vbgi_plain_scale * kaiFogKeep * kaiExtinction;
+  if (shader_injection_data.ext_point_shadow_debug > 0.5f) o0.rgb = FalcomExtPointShadowDebugColor(extPointShadowDebug);
   o0.w = 1;
   o1.z = r0.y;
   return;
