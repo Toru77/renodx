@@ -12493,7 +12493,7 @@ static void OnDrawnLightingShader(reshade::api::command_list* cmd_list) {
 }
 
 static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
-  const bool ext_point_shadows_bound = falcom_extended_shadows::OnLightingDraw(cmd_list, IsSora1st() || IsSora2nd());
+  const bool ext_point_shadows_bound = falcom_extended_shadows::OnLightingDraw(cmd_list);
   shader_injection.ext_point_shadow_bound = (ext_point_shadows_bound ? 1.f : 0.f);
   if (ext_point_shadows_bound) {
     // The point-shadow filter rotation reads t35 and cs_noise_frame, also while Contact Shadows is off.
@@ -17784,7 +17784,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   }
   if (fdw_reason == DLL_PROCESS_ATTACH) {
     // Extended Shadows: M0 feasibility diagnostics and M1 cube shadow maps.
+    falcom_extended_shadows::g_cube_supported = IsSora1st() || IsSora2nd();
     const auto extended_shadows_visible = []() { return IsSora1st() || IsSora2nd() || IsKai(); };
+    const auto extended_shadows_apply_visible = []() { return falcom_extended_shadows::g_cube_supported; };
     const auto extended_shadows_diagnostics_on = []() { return falcom_extended_shadows::g_diag_enabled >= 0.5f; };
     const auto extended_shadows_probe_on = []() {
       return falcom_extended_shadows::g_diag_enabled >= 0.5f && falcom_extended_shadows::g_probe_enabled >= 0.5f;
@@ -17864,10 +17866,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .label = "Cube Shadow Maps",
         .section = "Extended Shadows",
         .tooltip = "Renders depth cube maps for up to Local Light Budget nearby point lights from the game's own shadow-caster draws (re-drawn "
-                   "once through a geometry shader). On Sora 1st and Sora 2nd, Point Light Shadows below applies them to the lighting. Off = "
+                   "once through a geometry shader). Point Light Shadows below applies them to the lighting. Off = "
                    "no work.",
         .labels = {"Off", "On"},
-        .is_visible = extended_shadows_visible,
+        .is_visible = extended_shadows_apply_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowCubeResolution",
@@ -17881,7 +17883,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "second; shadows refill as the game redraws its shadow maps.",
         .labels = {"256", "512", "1024"},
         .is_enabled = extended_shadows_cube_on,
-        .is_visible = extended_shadows_visible,
+        .is_visible = extended_shadows_apply_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowCubeLightBudget",
@@ -17898,7 +17900,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .max = static_cast<float>(falcom_extended_shadows::MAX_CUBE_LIGHTS),
         .format = "%d",
         .is_enabled = extended_shadows_cube_on,
-        .is_visible = extended_shadows_visible,
+        .is_visible = extended_shadows_apply_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowCubeLightClearance",
@@ -17914,7 +17916,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .max = 1.f,
         .format = "%.2f",
         .is_enabled = extended_shadows_cube_on,
-        .is_visible = extended_shadows_visible,
+        .is_visible = extended_shadows_apply_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowCubeStaticReissue",
@@ -17930,7 +17932,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .labels = std::vector<std::string>(falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.begin(),
                                            falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.end()),
         .is_enabled = extended_shadows_cube_on,
-        .is_visible = extended_shadows_visible,
+        .is_visible = extended_shadows_apply_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowLightReadback",
@@ -17946,7 +17948,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                                            falcom_extended_shadows::LIGHT_READBACK_NAMES.end()),
         .is_visible = extended_shadows_visible,
     });
-    const auto extended_shadows_apply_visible = []() { return IsSora1st() || IsSora2nd(); };
     const auto extended_shadows_apply_on = [extended_shadows_cube_on]() {
       return extended_shadows_cube_on() && falcom_extended_shadows::g_cube_apply_enabled >= 0.5f;
     };
@@ -18223,7 +18224,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "Shows the six depth faces of one light slot in the Telemetry panel (near casters white, empty faces navy).",
         .labels = {"Off", "On"},
         .is_enabled = extended_shadows_cube_on,
-        .is_visible = extended_shadows_visible,
+        .is_visible = extended_shadows_apply_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowCubePreviewSlot",
@@ -18239,7 +18240,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_enabled = [extended_shadows_cube_on]() {
           return extended_shadows_cube_on() && falcom_extended_shadows::g_cube_preview_enabled >= 0.5f;
         },
-        .is_visible = extended_shadows_visible,
+        .is_visible = extended_shadows_apply_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowTelemetry",

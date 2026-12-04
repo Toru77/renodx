@@ -39,6 +39,9 @@
 // A = far / (far - near), B = -far * near / (far - near), far = light radius at assignment, cleared to 1, LESS.
 // Cube GPU Timing (off by default) samples one frame in GPU_TIMING_INTERVAL with whole-frame, shadow-span and cube
 // maintenance timestamps only; there are no per-draw queries.
+// M5.0: M0 diagnostics also run on Kai, whose cb_scene has no shadowmapCascadeCount_g and a float2 shadowSplitDistance_g.
+// Cube Shadow Maps (M1 onward) run only where g_cube_supported is set: Sora 1st and Sora 2nd, whose lighting shaders
+// declare the cube registers.
 //
 // Off: draw, lighting and present hooks return after one atomic load. Only OnInitPipeline (one DXBC parse per created
 // shader) and OnDestroyPipeline always run, so shaders created before the switch is turned on are known.
@@ -170,6 +173,10 @@ inline float g_cube_resolution = 1.f;
 inline float g_cube_light_budget = 16.f;
 inline float g_cube_light_clearance = 0.2f;
 inline float g_cube_static_reissue = 1.f;
+
+// Set once at attach by the host: Cube Shadow Maps run only on games whose lighting shaders declare the cube registers.
+inline bool g_cube_supported = false;
+
 inline float g_light_readback = 2.f;
 
 // Frames between lamp-buffer readbacks (Light Readback).
@@ -197,12 +204,15 @@ struct VertexShaderInfo {
 };
 
 // cb_scene byte offsets, read by variable name from the first pixel shader that declares t11 dynamicLights_g,
-// t12 lightIndices_g and cb_scene with shadowmapCascadeCount_g, shadowSplitDistance_g and viewInv_g.
+// t12 lightIndices_g and cb_scene with shadowSplitDistance_g and viewInv_g. shadowmapCascadeCount_g is optional (Kai has
+// none); shadowSplitDistance_g is float3 on Sora and float2 on Kai.
 struct SceneLayout {
   bool known = false;
+  bool cascade_count_known = false;
   uint32_t lighting_shader_hash = 0u;
   uint32_t cascade_count_offset = 0u;
   uint32_t split_distance_offset = 0u;
+  uint32_t split_distance_count = 0u;
   uint32_t view_inverse_offset = 0u;
 };
 
@@ -968,13 +978,15 @@ inline void OnInitPipeline(
             found_variables |= 1u;
           } else if (variable.name == "shadowSplitDistance_g") {
             layout.split_distance_offset = variable.offset;
+            layout.split_distance_count = std::min(variable.size / 4u, 3u);
             found_variables |= 2u;
           } else if (variable.name == "viewInv_g") {
             layout.view_inverse_offset = variable.offset;
             found_variables |= 4u;
           }
         }
-        layout.known = found_variables == 7u;
+        layout.cascade_count_known = (found_variables & 1u) != 0u;
+        layout.known = (found_variables & 6u) == 6u && layout.split_distance_count != 0u;
       }
       const bool alpha_tested = contract::ClassifyPixelShader(reflection) == contract::PsClass::AlphaTested;
       std::unique_lock lock(g_shaders.mutex);
@@ -1763,12 +1775,12 @@ inline bool OnDrawOrDispatchIndirect(
   return false;
 }
 
-// Called first in the game lighting draw (OnBeforeLightingShaderDraw). M2: when bind_cube_shadows is set (the lighting
+// Called first in the game lighting draw (OnBeforeLightingShaderDraw). M2: when g_cube_supported is set (the lighting
 // shader declares LIGHTING_CUBE_DEPTH_REGISTER and LIGHTING_CUBE_LIGHTS_REGISTER) and Point Light Shadows has a light,
 // binds the final cube layer and CubeLightConstants to the pixel stage and returns true; OnLightingDrawn restores the
 // game's bindings. Every Light Readback interval, also copies t11 dynamicLights_g, t12 lightIndices_g and b0
 // cb_scene to a free staging slot. OnPresent maps them later.
-inline bool OnLightingDraw(reshade::api::command_list* cmd_list, bool bind_cube_shadows) {
+inline bool OnLightingDraw(reshade::api::command_list* cmd_list) {
   if (!g_active.load(std::memory_order_relaxed)) return false;
   auto* device = cmd_list->get_device();
   if (device->get_api() != reshade::api::device_api::d3d11) return false;
@@ -1777,7 +1789,7 @@ inline bool OnLightingDraw(reshade::api::command_list* cmd_list, bool bind_cube_
     g_deferred_lighting_draws.fetch_add(1u, std::memory_order_relaxed);
     return false;
   }
-  const bool cube_shadows_bound = bind_cube_shadows && g_cube_enabled >= 0.5f && g_cube_apply_enabled >= 0.5f
+  const bool cube_shadows_bound = g_cube_supported && g_cube_enabled >= 0.5f && g_cube_apply_enabled >= 0.5f
                                   && g_cube.created && g_cube.active_slots != 0u;
   if (cube_shadows_bound) {
     // A lighting draw whose on_drawn never ran still holds the game's bindings from before it; keep those.
@@ -1935,7 +1947,7 @@ inline void OnPresent(
   (void)dirty_rects;
   const bool was_active = g_active.load(std::memory_order_relaxed);
   const bool want_diagnostics = g_diag_enabled >= 0.5f;
-  const bool want_cube = g_cube_enabled >= 0.5f;
+  const bool want_cube = g_cube_supported && g_cube_enabled >= 0.5f;
   const bool want_gpu_timing = g_cube_gpu_timing_enabled >= 0.5f;
   const bool want_active = want_diagnostics || want_cube || want_gpu_timing;
   if (!was_active && !want_active) return;
@@ -2098,13 +2110,17 @@ inline void OnPresent(
               static_cast<float>(static_cast<double>(point_references) / static_cast<double>(stats.nonempty_point_tiles));
         }
         const uint32_t scene_end = slot.scene_offset
-                                   + std::max({slot.layout.cascade_count_offset + 4u, slot.layout.split_distance_offset + 12u,
+                                   + std::max({slot.layout.cascade_count_known ? slot.layout.cascade_count_offset + 4u : 0u,
+                                               slot.layout.split_distance_offset + slot.layout.split_distance_count * 4u,
                                                slot.layout.view_inverse_offset + 48u});
         stats.scene_valid = scene_end <= slot.scene_bytes;
         if (stats.scene_valid) {
           const uint8_t* scene_base = scene + slot.scene_offset;
-          std::memcpy(&stats.cascade_count, scene_base + slot.layout.cascade_count_offset, sizeof(int32_t));
-          std::memcpy(stats.split_distance.data(), scene_base + slot.layout.split_distance_offset, sizeof(float) * 3u);
+          if (slot.layout.cascade_count_known) {
+            std::memcpy(&stats.cascade_count, scene_base + slot.layout.cascade_count_offset, sizeof(int32_t));
+          }
+          std::memcpy(stats.split_distance.data(), scene_base + slot.layout.split_distance_offset,
+                      sizeof(float) * slot.layout.split_distance_count);
           // viewInv_g is column-major: the camera position (_m30, _m31, _m32) is the w of its first three registers.
           std::memcpy(&stats.camera_position[0], scene_base + slot.layout.view_inverse_offset + 12u, sizeof(float));
           std::memcpy(&stats.camera_position[1], scene_base + slot.layout.view_inverse_offset + 28u, sizeof(float));
@@ -2913,11 +2929,19 @@ inline bool DrawTelemetryPanel() {
       light_view_triangles += group.light_view_triangles;
     }
     if (lights.scene_valid) {
-      std::format_to(out,
-                     "[Scene] cb_scene (readback frame {}): shadowmapCascadeCount_g {}, shadowSplitDistance_g ({:.2f}, {:.2f}, {:.2f}), "
-                     "camera ({:.2f}, {:.2f}, {:.2f})\n",
-                     lights.frame_serial, lights.cascade_count, lights.split_distance[0], lights.split_distance[1],
-                     lights.split_distance[2], lights.camera_position[0], lights.camera_position[1], lights.camera_position[2]);
+      const auto& scene_layout = snapshot.scene_layout;
+      std::format_to(out, "[Scene] cb_scene (readback frame {}): shadowmapCascadeCount_g ", lights.frame_serial);
+      if (scene_layout.cascade_count_known) {
+        std::format_to(out, "{}", lights.cascade_count);
+      } else {
+        std::format_to(out, "not declared");
+      }
+      std::format_to(out, ", shadowSplitDistance_g (");
+      for (uint32_t index = 0u; index < scene_layout.split_distance_count; ++index) {
+        std::format_to(out, "{}{:.2f}", index == 0u ? "" : ", ", lights.split_distance[index]);
+      }
+      std::format_to(out, "), camera ({:.2f}, {:.2f}, {:.2f})\n", lights.camera_position[0], lights.camera_position[1],
+                     lights.camera_position[2]);
     } else {
       std::format_to(out, "[Scene] cb_scene not read: {}\n", lights.status);
     }
