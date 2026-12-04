@@ -55,11 +55,16 @@ uint FalcomCubeMajorFace(float3 direction)
 // Golden angle in radians: consecutive taps of a Vogel disk turn by it.
 static const float kFalcomCubeGoldenAngle = 2.39996323;
 
+// Maximum receiver-plane slope (cot alpha) for grazing-angle bias pullback; fades smoothly to 0 as alpha -> 0 so
+// grazing shadowed surfaces cannot pull receiverDepth in front of real blockers and leak light.
+static const float kFalcomCubeMaxPlaneSlope = 8.0;
+
 // One filter tap on a cube slot: tap `tap` of `tapCount` on a Vogel disk of `radius` texels around texelPosition on face
 // `face`, turned by `angle`. x = bilinear lit fraction of its 2x2 texels, y = summed light distance of the texels that
 // block, z = how many of the four block. A tap that leans toward the light's side of the receiver's tangent plane (via
-// `normal`) compares against the depth where its ray meets that plane, so wide taps do not shadow the receiver's own
-// surface; the `(1 + max(length(offset), floor))` bias margin (floor in texels, 0 without Bias Floor) still covers
+// `normal`) compares against the depth where its ray meets that plane, bounded by kFalcomCubeMaxPlaneSlope and faded to
+// 0 as the surface approaches edge-on, so wide taps do not shadow the receiver's own surface without pulling in front of
+// real blockers; the `(1 + max(length(offset), floor))` bias margin (floor in texels, 0 without Bias Floor) still covers
 // normal-mapped detail. selfClearance (world units, 0 for environment receivers) also moves the compared point toward the
 // light, so blockers that close to the receiver (its own limb) do not shadow it. With Cross-Face Filtering the tap
 // moves across the face's plane in world units and is re-projected onto the face its direction then falls on; inside a
@@ -92,9 +97,18 @@ float3 FalcomCubeShadowTap(Texture2DArray<float> cubeDepth, SamplerState gatherS
   const float4 texels = cubeDepth.GatherRed(gatherSampler, float3((floor(position) + 1.0) / resolution, (float)(slot * 6u + tapFace)));
   // The tap's ray meets the receiver plane at s = facing / dot(normal, tapDirection) times the tap's own depth. Only
   // taps leaning toward the light's side of the plane (s < 1) take it: s > 1 raises the stored-depth test and would
-  // shadow, so taps parallel to or away from the plane keep their own depth.
+  // shadow, so taps parallel to or away from the plane keep their own depth. Bound the pullback to at most
+  // kFalcomCubeMaxPlaneSlope * |faceOffset| and fade that bound smoothly to 0 as sin(alpha) -> 0 so grazing shadowed
+  // surfaces (such as curved character limbs) never pull receiverDepth in front of real blockers and meet the back
+  // side (planeScale = 1) continuously.
   const float facing = dot(normal, direction);
-  const float planeScale = facing < 0.0 ? facing / min(dot(normal, tapDirection), facing) : 1.0;
+  const float elev = -facing / max(length(direction), 1e-6);
+  const float maxPullback =
+      length(faceOffset) * kFalcomCubeMaxPlaneSlope * saturate(kFalcomCubeMaxPlaneSlope * elev);
+  const float planeScale =
+      facing < 0.0
+          ? max(facing / min(dot(normal, tapDirection), facing), 1.0 - maxPullback / max(tapMajor, 1e-6))
+          : 1.0;
   const float receiverDepth = depth.x + depth.y / max(planeScale * tapMajor
                                                       - texelWorld * biasTexels * (1.0 + max(length(offset), biasOffsetFloor))
                                                       - selfClearance, depth.z);
@@ -107,7 +121,8 @@ float3 FalcomCubeShadowTap(Texture2DArray<float> cubeDepth, SamplerState gatherS
   // Stored depth = A + B / distance, so a blocking texel lies B / (stored - A) from the light (stored <= 1 < A). With
   // Contact Hardening Fix on, that distance is scaled by major / (planeScale * tapMajor): the blocker keeps its fraction of
   // the way to the point this tap compares against, on the receiver's axis, so the similar-triangles penumbra is exact for
-  // taps leaning toward the light and for cross-face taps (the scale is 1 for the centre tap).
+  // taps leaning toward the light and for cross-face taps (the scale is 1 for the centre tap and wherever the bounded
+  // pullback keeps planeScale at 1).
   const float blockerScale =
       (shader_injection_data.ext_point_shadow_contact_fix >= 0.5f ? major / max(planeScale * tapMajor, depth.z) : 1.0);
   const float4 blockerDistance = depth.y / min(texels - depth.x, -1e-6) * blockerScale;

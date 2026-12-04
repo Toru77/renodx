@@ -424,7 +424,7 @@ ShaderInjectData shader_injection = {
     .mb_halfres_px = 10.f,
     .mb_frame_rate_reference = 60.f,
     .mb_frame_scale = 1.f,
-    .ext_char_point_shadow_self_clearance = 0.12f,
+    .ext_char_point_shadow_self_clearance = 0.f,
     .mb_camera_sign = 1.f,
     .mb_camera_jitter = 1.f,
     .mb_camera_cut = 1.f,
@@ -18254,13 +18254,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCharSelfClearance",
         .binding = &shader_injection.ext_char_point_shadow_self_clearance,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.12f,
+        .default_value = 0.f,
         .label = "Character Self-Shadow Clearance",
         .section = "Extended Shadows",
         .tooltip = "Distance in world units in front of a character surface where nothing casts a point-light shadow on it. "
-                   "The game lights characters all round with no shading, so an arm or leg shadowing its own far side draws "
-                   "hard lines along it. Raise it if limbs show lines; lower it if shadows between nearby body parts "
-                   "disappear. 0 = off (M5.5 behaviour).",
+                   "Raise it if close limb self-shadowing looks too strong; lower it if shadows between nearby body parts "
+                   "(such as a sleeve on a wrist) disappear. 0 = off (default).",
         .min = 0.f,
         .max = 0.5f,
         .format = "%.3f",
