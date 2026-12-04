@@ -126,13 +126,12 @@ inline constexpr uint32_t CUBE_PREVIEW_WIDTH = CUBE_PREVIEW_TILE * 3u;
 inline constexpr uint32_t CUBE_PREVIEW_HEIGHT = CUBE_PREVIEW_TILE * 2u;
 // cb_shadow is 80 bytes in every dumped light-view shader: shadowViewProj_g (c0-c3) and shadowAlphaTestEnable_g (c4).
 inline constexpr uint32_t CUBE_SHADOW_CB_BYTES = 80u;
-// Candidate lights: point lights in screen tiles, unshadowed by the game. A light enters a free slot when its sphere is
-// within CUBE_SELECT_RANGE units and keeps its slot while within CUBE_KEEP_RANGE. M3.1: the game's t11/t12 list only lamps
-// that touch the view, so a slot whose light is missing from a readback is retained, static faces and all, while the
-// light's sphere stays within CUBE_KEEP_RANGE of the camera; when the budget is full, a new light evicts the retained slot
-// missing longest.
-inline constexpr float CUBE_SELECT_RANGE = 20.f;
-inline constexpr float CUBE_KEEP_RANGE = 25.f;
+// Candidate lights: point lights in screen tiles unshadowed by the game. Any candidate can take a free slot at any
+// distance. The game's t11/t12 list only lamps that touch the view, so a slot whose light is missing from a readback is
+// retained, static faces and all, until evicted; when the budget is full, a new light evicts the retained slot missing
+// longest, or an in-view slot at least CUBE_PREEMPT_MARGIN units farther from the camera.
+// An in-view slot gives way to a new light at least this much closer to the camera.
+inline constexpr float CUBE_PREEMPT_MARGIN = 5.f;
 inline constexpr float CUBE_MATCH_DISTANCE = 0.05f;
 // A slot whose light is found within this distance of its old position follows it and is cleared.
 inline constexpr float CUBE_MOVE_DISTANCE = 2.f;
@@ -2124,15 +2123,16 @@ inline void OnPresent(
         }
         // Extended Shadows M1.1/M3.1: cube light selection from the newest readback. A slot keeps its light (position within
         // CUBE_MATCH_DISTANCE; the far plane stays the radius at assignment), follows it when it moves up to CUBE_MOVE_DISTANCE
-        // (only a light seen in the previous readback can move), and is retained while its light is missing and its sphere
-        // stays within CUBE_KEEP_RANGE of the camera. A light enters a free slot of the Local Light Budget within
-        // CUBE_SELECT_RANGE, or evicts the retained slot missing longest. Assigning or moving a slot clears only its faces.
+        // (only a light seen in the previous readback can move), and is retained while its light is missing, at any distance,
+        // until evicted. A light enters a free slot of the Local Light Budget at any distance, or evicts the retained slot
+        // missing longest, or an in-view slot at least CUBE_PREEMPT_MARGIN units farther from the camera. Assigning or moving
+        // a slot clears only its faces.
         if (g_cube.created && stats.scene_valid && slot.frame_serial >= g_render.lights.frame_serial) {
           std::vector<ListedLight> candidates;
           for (const auto& light : point_lights) {
             if (light.shadowmap_index >= 0 || light.color_max <= 0.f || !std::isfinite(light.radius)
-                || light.radius <= 2.f * std::max(CUBE_MIN_NEAR, g_cube.applied.light_clearance) || !std::isfinite(light.distance)
-                || light.distance - light.radius > CUBE_KEEP_RANGE) continue;
+                || light.radius <= 2.f * std::max(CUBE_MIN_NEAR, g_cube.applied.light_clearance)
+                || !std::isfinite(light.distance)) continue;
             candidates.push_back(light);
           }
           std::ranges::sort(candidates, [](const ListedLight& left, const ListedLight& right) {
@@ -2190,22 +2190,18 @@ inline void OnPresent(
             cube_slot.distance = std::hypot(cube_slot.position[0] - stats.camera_position[0],
                                             cube_slot.position[1] - stats.camera_position[1],
                                             cube_slot.position[2] - stats.camera_position[2]);
-            if (cube_slot.distance - cube_slot.radius > CUBE_KEEP_RANGE) {
-              cube_slot = CubeSlot{};
-              assignment_changed = true;
-            }
           }
           for (const auto& light : candidates) {
-            if (light.distance - light.radius > CUBE_SELECT_RANGE) continue;
             const auto budget_end = g_cube.slots.begin() + g_cube.applied.light_budget;
             auto target_slot = std::ranges::find(g_cube.slots.begin(), budget_end, false, &CubeSlot::active);
             if (target_slot == budget_end) {
-              // Full budget: the retained slot missing longest (the farthest on a tie) gives way; slots in view are kept.
+              // Full budget: the retained slot missing longest (the farthest on a tie) gives way, else an in-view slot at
+              // least CUBE_PREEMPT_MARGIN units farther from the camera.
               target_slot = std::ranges::max_element(g_cube.slots.begin(), budget_end, [](const CubeSlot& left, const CubeSlot& right) {
                 if (left.missed_readbacks != right.missed_readbacks) return left.missed_readbacks < right.missed_readbacks;
                 return left.distance < right.distance;
               });
-              if (target_slot->missed_readbacks == 0u) break;
+              if (target_slot->missed_readbacks == 0u && light.distance + CUBE_PREEMPT_MARGIN >= target_slot->distance) break;
               g_cube.evictions += 1u;
             }
             *target_slot = assigned_slot(light);
@@ -3055,11 +3051,11 @@ inline bool DrawTelemetryPanel() {
                    cube_frame.skipped_tessellation, cube_frame.skipped_stream_output, cube_frame.skipped_class_instances,
                    cube_frame.skipped_nonrigid_static_target);
     std::format_to(out,
-                   "[Cube] slot clears {}, light assignment changes {}, evictions {}; enter {:.0f} / keep {:.0f} units, lights "
-                   "out of view are retained within keep range; a single map feeds a slot for its first {} drawn frames, then {}; "
-                   "CPU ms {:.3f}\n",
-                   cube_snapshot.slot_clears, cube_snapshot.assignment_changes, cube_snapshot.evictions, CUBE_SELECT_RANGE,
-                   CUBE_KEEP_RANGE, CUBE_STATIC_SOURCE_FRAMES,
+                   "[Cube] slot clears {}, light assignment changes {}, evictions {}; lights out of view are retained until "
+                   "evicted; a light {:.0f} units closer takes an in-view slot; a single map feeds a slot for its first {} drawn "
+                   "frames, then {}; CPU ms {:.3f}\n",
+                   cube_snapshot.slot_clears, cube_snapshot.assignment_changes, cube_snapshot.evictions, CUBE_PREEMPT_MARGIN,
+                   CUBE_STATIC_SOURCE_FRAMES,
                    CUBE_STATIC_REISSUE_NAMES[std::min(static_cast<size_t>(std::max(g_cube_static_reissue, 0.f)),
                                                       CUBE_STATIC_REISSUE_NAMES.size() - 1u)],
                    cube_snapshot.timing.cpu_ms_ema);
