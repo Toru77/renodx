@@ -26,9 +26,10 @@
 // is cleared only when it is assigned a light or its light moves. Draws into an array shadow map (sun cascades, spot
 // shadows) are dynamic: the game draws the same casters into every slice, so they are re-issued only from the first
 // array view of the frame, into the final layer on top of a copy of the static layer.
-// M2 (Point Light Shadows, Sora 2nd): OnLightingDraw binds the final layer at t41 and CubeLightConstants at b9 to the
-// lighting pixel stage; its point-light loops match each lamp to a slot by position and filter that slot's faces with
-// customshaders/shadows/extended_point_shadows.hlsli. OnLightingDrawn restores the game's bindings after the draw.
+// M2 (Point Light Shadows; Sora 2nd, and Sora 1st since M2.3): OnLightingDraw binds the final layer at t41 and
+// CubeLightConstants at b9 to the lighting pixel stage; its point-light loops match each lamp to a slot by position and
+// filter that slot's faces with customshaders/shadows/extended_point_shadows.hlsli. OnLightingDrawn restores the game's
+// bindings after the draw.
 // M2.1: Cube Resolution, Local Light Budget (active light slots, at most MAX_CUBE_LIGHTS; the fan-out shader is compiled
 // with one GS instance per slot) and Light Clearance (the near plane, so a lamp's own fixture casts nothing) are applied
 // by rebuilding every cube resource once a changed value has held for CUBE_SETTINGS_SETTLE_FRAMES presents.
@@ -131,8 +132,8 @@ inline constexpr float CUBE_MOVE_DISTANCE = 2.f;
 // Light Clearance).
 inline constexpr float CUBE_NEAR_RATIO = 0.02f;
 inline constexpr float CUBE_MIN_NEAR = 0.05f;
-// M2: pixel-stage registers of the cube shadows in the lighting shaders. No Sora 1st, Sora 2nd or Kai lighting shader
-// declares t41 or b9, and no other path pushes them.
+// M2: pixel-stage registers of the cube shadows in the Sora 1st and Sora 2nd lighting shaders, which declare them. No
+// other pixel shader declares t41 or b9, and no other path pushes them.
 inline constexpr uint32_t LIGHTING_CUBE_DEPTH_REGISTER = 41u;
 inline constexpr uint32_t LIGHTING_CUBE_LIGHTS_REGISTER = 9u;
 inline constexpr uint64_t GPU_TIMING_INTERVAL = 8u;

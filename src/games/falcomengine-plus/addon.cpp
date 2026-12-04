@@ -2779,6 +2779,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
             .crc32 = 0xFDAAF80Eu,
             .code = __0xFDAAF80E,
             .on_draw = OnBeforeLightingShaderDraw,
+            .on_drawn = OnDrawnLightingShader,
         },
     },
     // Kyoto lighting (GTVBAO + VBGI)
@@ -12484,7 +12485,7 @@ static void OnDrawnLightingShader(reshade::api::command_list* cmd_list) {
 }
 
 static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
-  const bool ext_point_shadows_bound = falcom_extended_shadows::OnLightingDraw(cmd_list, IsSora2nd());
+  const bool ext_point_shadows_bound = falcom_extended_shadows::OnLightingDraw(cmd_list, IsSora1st() || IsSora2nd());
   shader_injection.ext_point_shadow_bound = (ext_point_shadows_bound ? 1.f : 0.f);
   if (ext_point_shadows_bound) {
     // The point-shadow filter rotation reads t35 and cs_noise_frame, also while Contact Shadows is off.
@@ -17855,7 +17856,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .label = "Cube Shadow Maps",
         .section = "Extended Shadows",
         .tooltip = "Renders depth cube maps for up to Local Light Budget nearby point lights from the game's own shadow-caster draws (re-drawn "
-                   "once through a geometry shader). On Sora 2nd, Point Light Shadows below applies them to the lighting. Off = "
+                   "once through a geometry shader). On Sora 1st and Sora 2nd, Point Light Shadows below applies them to the lighting. Off = "
                    "no work.",
         .labels = {"Off", "On"},
         .is_visible = extended_shadows_visible,
@@ -17904,7 +17905,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_enabled = extended_shadows_cube_on,
         .is_visible = extended_shadows_visible,
     });
-    const auto extended_shadows_apply_visible = []() { return IsSora2nd(); };
+    const auto extended_shadows_apply_visible = []() { return IsSora1st() || IsSora2nd(); };
     const auto extended_shadows_apply_on = [extended_shadows_cube_on]() {
       return extended_shadows_cube_on() && falcom_extended_shadows::g_cube_apply_enabled >= 0.5f;
     };

@@ -218,6 +218,14 @@ Texture2D<float4> csLocalContactTex : register(t40);
 
 #include "../../../shared.h"
 #include "../../../customshaders/shadows/shadows_common.hlsli"
+#include "../../../customshaders/shadows/extended_point_shadows.hlsli"
+// b9 / t41: Extended Shadows cube shadows for the point-light loops (extended_shadows_diag.hpp OnLightingDraw), bound
+// while ext_point_shadow_bound is set: CubeLightConstants and the final D16 cube layer, slice = light slot * 6 + face.
+cbuffer cb_ext_cube_lights : register(b9)
+{
+  FalcomCubeShadowLights extCubeLights_g : packoffset(c0);
+}
+Texture2DArray<float> extCubeDepth_g : register(t41);
 #include "../../../customshaders/cortao/cortao_specular_occlusion.hlsli"
 #include "../../../customshaders/dyncube/dyncube_sample.hlsli"
 #include "../../../customshaders/dyncube/dyncube_resolve.hlsli"
@@ -1234,6 +1242,19 @@ void main(
                                          : shader_injection_data.cs_contact_local_env_spot) > 0.5f;
   const float csLocalPointVis = csLocalPointOn ? 1.0 - csLocalShare.x * csLocalStrength : 1.0;
   const float csLocalSpotVis = csLocalSpotOn ? 1.0 - csLocalShare.y * csLocalStrength : 1.0;
+  // Extended Shadows: per-pixel turn of the point-shadow filter disk, from the IS-FAST volume at t35 that the host pushes
+  // with cs_noise_frame while ext_point_shadow_bound is set; 0.5 (a fixed disk) when the volume is unavailable.
+  const float extPointRotation =
+      (shader_injection_data.ext_point_shadow_bound > 0.5f && shader_injection_data.cs_noise_frame >= 0.0f)
+          ? FalcomSampleISFAST(csIsfastNoise, samPoint_s, uint2(v0.xy), (uint)shader_injection_data.cs_noise_frame,
+                               128.0, 32.0,
+                               shader_injection_data.shadow_isfast_spatial_scale,
+                               shader_injection_data.shadow_isfast_temporal_speed,
+                               shader_injection_data.shadow_isfast_seed_offset,
+                               shader_injection_data.shadow_isfast_texture_loaded)
+          : 0.5;
+  // Extended Shadows: Point Shadow Debug View term (FalcomExtPointShadow).
+  float4 extPointShadowDebug = float4(0, 0, 0, 1);
   if (r16.y != 0) {
     r1.w = lightIndices_g[r3.y].pointLightCount;
     r1.w = min(63, (uint)r1.w);
@@ -1273,7 +1294,10 @@ void main(
         r13.y = dynamicLights_g[r2.w].color.x;
         r13.z = dynamicLights_g[r2.w].color.y;
         r13.w = dynamicLights_g[r2.w].color.z;
-        r13.yzw *= csLocalPointVis;
+        // Extended Shadows cube shadow: the darker of it and the local contact term, so one occluder is not counted twice.
+        const float extPointVis = FalcomExtPointShadow(dynamicLights_g[r2.w].pos, r5.xyz, cortaoSurfaceN, extPointRotation,
+                                                       extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug);
+        r13.yzw *= min(csLocalPointVis, extPointVis);
         // ── BRDF Diffuse (Hammon) ──
         float3 brdf_vanilla_diffuse_pt = r13.yzw * brdf_combinedAtten_pt;
         if (brdf_use_hammon) {
@@ -1471,7 +1495,10 @@ void main(
         // its local lights at all. r10.xyz holds the colour, r11.xyz still holds
         // the normalised light vector but brdf_rawNdotL_env has already consumed
         // it by now, and r1.w is the light index.
-        r10.xyz *= csLocalPointVis;
+        // Extended Shadows cube shadow: the darker of it and the local contact term, so one occluder is not counted twice.
+        const float extPointVis = FalcomExtPointShadow(dynamicLights_g[r1.w].pos, r5.xyz, cortaoSurfaceN, extPointRotation,
+                                                       extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug);
+        r10.xyz *= min(csLocalPointVis, extPointVis);
         // ── BRDF Diffuse (Hammon) ──
         float3 brdf_vanilla_diffuse_env = r10.xyz * brdf_combinedAtten_env;
         if (brdf_use_hammon) {
@@ -1833,6 +1860,7 @@ void main(
            : (dynCubeReflSrc == 1) ? float3(0, 1, 0)
                                    : float3(0, 0, 1);
   }
+  if (shader_injection_data.ext_point_shadow_debug > 0.5f) o0.rgb = FalcomExtPointShadowDebugColor(extPointShadowDebug);
   o0.w = 1;
   o2.x = 0;
   return;
