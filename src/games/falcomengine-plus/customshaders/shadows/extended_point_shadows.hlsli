@@ -15,9 +15,9 @@
 struct FalcomCubeShadowLights
 {
   float4 position_radius[FALCOM_CUBE_MAX_LIGHTS];  // xyz light position, w far plane (the radius at assignment); w = 0: slot inactive
-  float4 depth[FALCOM_CUBE_MAX_LIGHTS];            // x A, y B (stored depth = A + B / major-axis distance), z near plane, w match distance squared
-  uint4 preview;                                   // x panel preview slot, y resolution, z Local Light Budget (slots searched)
-  float4 clearance;                                // x Light Clearance (world units), y its square: receivers inside it are lit
+  float4 depth[FALCOM_CUBE_MAX_LIGHTS];            // x A, y B (stored depth = A + B / major-axis distance), z near plane, w unused
+  uint4 preview;                                   // x panel preview slot, y resolution, z Local Light Budget, w highest active slot + 1 (slots searched)
+  float4 clearance;                                // x Light Clearance (world units), y its square: receivers inside it are lit; z match distance squared
   float4 fade[FALCOM_CUBE_MAX_LIGHTS / 4u];        // fade-in of slot n's shadow [0, 1] is fade[n >> 2][n & 3] (M5.5)
 };
 
@@ -132,29 +132,33 @@ float3 FalcomCubeShadowTap(Texture2DArray<float> cubeDepth, SamplerState gatherS
 // The cube slot of the point light at lightPos (slot = -1 when nothing is bound or the light has no slot) and its shadow
 // fade at worldPos: the slot's fade-in (lights.fade) times the receiver distance fade from Point Shadow Full-Strength
 // Distance to Cut-Off Distance, radial from the camera so turning the camera changes nothing. 0 without a slot.
-// Lights are matched to slots by position within the host's own keep distance (depth.w), not by record index: the
+// Lights are matched to slots by position within the host's own keep distance (clearance.z), not by record index: the
 // slots come from a lamp-buffer readback every few frames and the record order can change in between.
+// Beyond Cut-Off Distance the fade is 0 for every slot, so the search is skipped (slot = -1) unless Point Shadow Debug
+// View is on, which shows the slots that reach a surface at any distance.
 float FalcomCubeSlotFade(float3 lightPos, float3 worldPos, FalcomCubeShadowLights lights, out int slot)
 {
   slot = -1;
   if (shader_injection_data.ext_point_shadow_bound < 0.5f) return 0.0;
-  // The lowest matching slot below the Local Light Budget (no slot at or above it is ever active).
-  const uint slotCount = min(lights.preview.z, FALCOM_CUBE_MAX_LIGHTS);
+  const float fadeStart = shader_injection_data.ext_point_shadow_fade_start;
+  const float distanceFade = 1.0 - smoothstep(fadeStart, max(shader_injection_data.ext_point_shadow_fade_end, fadeStart + 0.001),
+                                              length(worldPos - FalcomCameraWorldPosition()));
+  if (distanceFade <= 0.0 && shader_injection_data.ext_point_shadow_debug < 0.5f) return 0.0;
+  // The lowest matching slot below the highest active slot + 1 (no slot at or above it is active).
+  const uint slotCount = min(lights.preview.w, FALCOM_CUBE_MAX_LIGHTS);
   [loop]
   for (uint index = 0u; index < slotCount; ++index)
   {
-    const float3 offset = lights.position_radius[index].xyz - lightPos;
-    if (lights.position_radius[index].w > 0.0 && dot(offset, offset) <= lights.depth[index].w)
+    const float4 light = lights.position_radius[index];
+    const float3 offset = light.xyz - lightPos;
+    if (light.w > 0.0 && dot(offset, offset) <= lights.clearance.z)
     {
       slot = (int)index;
       break;
     }
   }
   if (slot < 0) return 0.0;
-  const float fadeStart = shader_injection_data.ext_point_shadow_fade_start;
-  return lights.fade[(uint)slot >> 2u][(uint)slot & 3u]
-         * (1.0 - smoothstep(fadeStart, max(shader_injection_data.ext_point_shadow_fade_end, fadeStart + 0.001),
-                              length(worldPos - FalcomCameraWorldPosition())));
+  return lights.fade[(uint)slot >> 2u][(uint)slot & 3u] * distanceFade;
 }
 
 // The share of a point lamp's local contact term the environment cube shadow takes over (M5.6b): its shadow fade at the

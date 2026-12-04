@@ -132,14 +132,14 @@ ShaderInjectData shader_injection = {
     .gtvbao_denoise_leak_strength = 0.5f,
     .gtvbao_temporal_blend = 0.f,
     .ext_char_point_shadow_cel_threshold = 0.5f,
-    .ext_char_point_shadow_cel_softness = 0.2f,
+    .ext_char_point_shadow_cel_softness = 1.f,
     .gtvbao_debug_view = 0.f,
     .gtvbao_debug_logging = 0.f,
     .gtvbao_dedicated_bound = 0.f,
     .gtvbao_fix_experimental = 0.f,
     .gtvbao_vbgi_bound = 0.f,
     .gtvbao_vbgi_debug = 0.f,
-    .ext_point_shadow_blur_radius = 0.05f,
+    .ext_point_shadow_blur_radius = 0.f,
     .vbgi_intensity = 1.0f,
     .vbgi_saturation = 1.0f,
     .vbgi_char_mask_strength = 0.f,
@@ -287,11 +287,11 @@ ShaderInjectData shader_injection = {
     .dynCube_debug_mip = 0.f,
     .dynCube_force_mip = -1.f,
     .ext_point_shadow_soft_mode = 1.f,
-    .ext_point_shadow_light_size = 0.1f,
+    .ext_point_shadow_light_size = 0.2f,
     .ext_point_shadow_sample_count = 12.f,
     .ext_point_shadow_cross_face = 1.f,
     .ext_char_point_shadow = 1.f,
-    .ext_char_point_shadow_strength = 0.5f,
+    .ext_char_point_shadow_strength = 1.f,
     .dynCube_ssr_enabled = 0.f,
     .dynCube_ssr_samples = 16.f,
     .dynCube_ssr_distance = 20.f,
@@ -313,7 +313,7 @@ ShaderInjectData shader_injection = {
     .dynCube_force_ssr = 0.f,
     .dynCube_layer_mix = -1.f,
     .dynCube_blur = 0.f,
-    .ext_char_point_shadow_warmth = 0.5f,
+    .ext_char_point_shadow_warmth = 1.f,
     .dynCube_lookup_direction_flip = 0.f,
     .dynCube_coverage_fade = 0.f,
     .dynCube_coverage_width = 2.f,
@@ -324,11 +324,11 @@ ShaderInjectData shader_injection = {
     .dynCube_ssr_confidence_fallback = 0.f,
     .dynCube_vertical_offset = 0.f,
     .dynCube_worldbox_contrib = 0.25f,
-    .ext_char_point_shadow_bias = 1.5f,
+    .ext_char_point_shadow_bias = 2.f,
     .ext_char_point_shadow_blur_radius = 0.025f,
     .ext_char_point_shadow_light_size = 0.1f,
     .ext_char_point_shadow_terminator_fade = 0.f,
-    .ext_point_shadow_contact_fix = 1.f,
+    .ext_point_shadow_contact_fix = 2.f,
     .dynCube_capture_soften = 0.f,
     .dynCube_global_strength = 1.f,
     .dynCube_ssr_replacement = 0.f,
@@ -384,8 +384,8 @@ ShaderInjectData shader_injection = {
     .fxaa_edge_threshold_min = 0.0625f,
     // �� GTVBAO low-resolution spatial pipeline defaults: Full = existing behavior ��
     .gtvbao_resolution = 0.f,
-    .ext_point_shadow_fade_start = 25.f,
-    .ext_point_shadow_fade_end = 35.f,
+    .ext_point_shadow_fade_start = 85.f,
+    .ext_point_shadow_fade_end = 100.f,
     .gtvbao_upscale_debug = 0.f,
     // �� DOF IS-FAST rotated gather ��
     .dof_isfast_enabled = 1.f,
@@ -17939,8 +17939,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .section = "Extended Shadows",
         .tooltip = "How many nearby point lights get a cube shadow map at once. Each light adds geometry-shader work to every "
                    "re-drawn shadow caster and video memory (16 lights: 96 MiB at 512, 384 MiB at 1024; 32 lights: twice "
-                   "that). Above 32 lights Cube Resolution is capped at 512 (64 lights: 384 MiB) and casters for lights 33 "
-                   "and up are re-drawn a second time. A new light takes a free map, or the map of the light farthest beyond "
+                   "that). Above 32 lights Cube Resolution is capped at 512 (64 lights: 384 MiB), and a caster drawn into "
+                   "more than 32 lights is re-drawn a second time. A new light takes a free map, or the map of the light "
+                   "farthest beyond "
                    "its radius (in view or not) when it is at least 5 units nearer; lights out of view keep their maps until "
                    "then, and a moving light's map is freed soon after it leaves. A change rebuilds the cube maps once it has "
                    "held for half a second.",
@@ -17954,7 +17955,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCubeLightClearance",
         .binding = &falcom_extended_shadows::g_cube_light_clearance,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.2f,
+        .default_value = 0.35f,
         .label = "Light Clearance",
         .section = "Extended Shadows",
         .tooltip = "Radius in world units of a sphere around each light: casters inside it are ignored (whole triangles skipped, "
@@ -17975,7 +17976,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .section = "Extended Shadows",
         .tooltip = "How long the game's cached shadow maps keep adding casters to a light's static cube faces. Settle: their "
                    "first 16 drawn frames only (cheapest; casters drawn later are missed). Every 4th Frame: then every 4th "
-                   "frame they are drawn. Every Frame: every frame they are drawn (most complete, most GPU work). Takes effect "
+                   "frame they are drawn, staggered across casters. Every Frame: every frame they are drawn (most complete, most GPU work). Takes effect "
                    "at once; casters already captured stay.",
         .labels = std::vector<std::string>(falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.begin(),
                                            falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.end()),
@@ -18044,7 +18045,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowPointLightSize",
         .binding = &shader_injection.ext_point_shadow_light_size,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.1f,
+        .default_value = 0.2f,
         .label = "Light Size",
         .section = "Extended Shadows",
         .tooltip = "Radius of the light in world units (Contact Hardening). Larger = softer shadows away from their casters. "
@@ -18061,7 +18062,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowPointContactFix",
         .binding = &shader_injection.ext_point_shadow_contact_fix,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
+        .default_value = 2.f,
         .label = "Contact Hardening Fix",
         .section = "Extended Shadows",
         .tooltip = "Against blocky texel squares in Contact Hardening shadows, on surfaces and characters. Bias Floor: every "
@@ -18079,7 +18080,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowPointBlurRadius",
         .binding = &shader_injection.ext_point_shadow_blur_radius,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.05f,
+        .default_value = 0.f,
         .label = "Blur Radius",
         .section = "Extended Shadows",
         .tooltip = "Blur radius at the shadowed surface in world units (Fixed Radius; with Contact Hardening, the floor that "
@@ -18141,7 +18142,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowPointFadeStart",
         .binding = &shader_injection.ext_point_shadow_fade_start,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 25.f,
+        .default_value = 85.f,
         .label = "Point Shadow Full-Strength Distance",
         .section = "Extended Shadows",
         .tooltip = "Point-light shadows (on surfaces and characters) are at full strength up to this distance from the "
@@ -18157,7 +18158,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowPointFadeEnd",
         .binding = &shader_injection.ext_point_shadow_fade_end,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 35.f,
+        .default_value = 100.f,
         .label = "Point Shadow Cut-Off Distance",
         .section = "Extended Shadows",
         .tooltip = "Beyond this distance from the camera, in world units, there are no point-light shadows. Between "
@@ -18190,11 +18191,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCharStrength",
         .binding = &shader_injection.ext_char_point_shadow_strength,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.5f,
+        .default_value = 1.f,
         .label = "Character Strength",
         .section = "Extended Shadows",
         .tooltip = "How much of a point light the cube shadow removes from characters. The ratio also dims the character's "
-                   "rim, ambient and glow, so values below 1 look more natural. 0 = no shadow.",
+                   "rim, ambient and glow. 0 = no shadow.",
         .min = 0.f,
         .max = 1.f,
         .format = "%.2f",
@@ -18239,7 +18240,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCharBias",
         .binding = &shader_injection.ext_char_point_shadow_bias,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.5f,
+        .default_value = 2.f,
         .label = "Character Bias",
         .section = "Extended Shadows",
         .tooltip = "Normal offset and depth bias in cube texels for shadows on characters. Raise it if faces or clothes show "
@@ -18286,7 +18287,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCharCelSoftness",
         .binding = &shader_injection.ext_char_point_shadow_cel_softness,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.2f,
+        .default_value = 1.f,
         .label = "Character Cel Softness",
         .section = "Extended Shadows",
         .tooltip = "Width of the shadow edge on characters, as a share of the filtered shadow. Low = crisp cel-shaded shadow "
@@ -18318,7 +18319,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCharWarmth",
         .binding = &shader_injection.ext_char_point_shadow_warmth,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.5f,
+        .default_value = 1.f,
         .label = "Character Shadow Warmth",
         .section = "Extended Shadows",
         .tooltip = "Tints character pixels that point-light shadows darken slightly warmer, more so the darker the shadow, "
@@ -18375,7 +18376,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCubePreview",
         .binding = &falcom_extended_shadows::g_cube_preview_enabled,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
+        .default_value = 0.f,
         .label = "Cube Debug Preview",
         .section = "Extended Shadows",
         .tooltip = "Shows the six depth faces of one light slot in the Telemetry panel (near casters white, empty faces navy).",

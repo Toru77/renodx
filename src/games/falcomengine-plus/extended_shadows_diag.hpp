@@ -48,6 +48,10 @@
 // M5.5: a newly assigned slot's shadow fades in over CUBE_FADE_SECONDS once casters have been drawn into it
 // (CubeLightConstants fade), and light selection ranks lights from the camera moved ahead along its view axis by its
 // smoothed forward speed (at most CUBE_LOOKAHEAD_MAX_DISTANCE, below half of CUBE_REPLACE_MARGIN).
+// M5.8: b1 lists the slots a re-issued draw renders into; the fan-out shader is compiled with 8, 16 or 32 GS instances
+// per pass (CUBE_FANOUT_INSTANCE_COUNTS) and a draw runs the smallest one that holds its list, one pass per
+// CUBE_FANOUT_PASS_SLOTS listed slots. Every 4th Frame staggers each draw's static refresh by a hash of its arguments
+// over its map's drawn frames, and while some slots are free only the active slots' faces are copied to the final layer.
 //
 // Off: draw, lighting and present hooks return after one atomic load. Only OnInitPipeline (one DXBC parse per created
 // shader) and OnDestroyPipeline always run, so shaders created before the switch is turned on are known.
@@ -117,14 +121,18 @@ inline constexpr std::array<float, 3> NEAR_DISTANCES = {15.f, 30.f, 60.f};
 inline constexpr size_t LISTED_LIGHT_COUNT = 4u;
 inline constexpr std::array<const char*, 3> SCENE_TAG_NAMES = {"Unspecified", "Interior", "Exterior"};
 // Largest Local Light Budget: CubeLightConstants and CUBE_SHADER_SOURCE hold this many light records; slot masks are
-// uint64_t. gs_5_0 allows at most 32 GS instances, so the fan-out shader is compiled once per CUBE_FANOUT_PASS_SLOTS
-// slots and b1 holds one 32-bit mask word per pass.
+// uint64_t. gs_5_0 allows at most 32 GS instances, so a re-issued draw runs one fan-out pass per CUBE_FANOUT_PASS_SLOTS
+// slots of its list (CubeSlotListConstants), each with the smallest CUBE_FANOUT_INSTANCE_COUNTS variant that holds them.
 inline constexpr uint32_t MAX_CUBE_LIGHTS = 64u;
 inline constexpr uint32_t CUBE_FANOUT_PASS_SLOTS = 32u;
 inline constexpr uint32_t CUBE_FANOUT_PASS_COUNT = 2u;
+inline constexpr std::array<uint32_t, 3> CUBE_FANOUT_INSTANCE_COUNTS = {8u, 16u, 32u};
+// Fan-out shader variant pass * CUBE_FANOUT_INSTANCE_COUNTS.size() + size index.
+inline constexpr size_t CUBE_FANOUT_VARIANT_COUNT = CUBE_FANOUT_PASS_COUNT * CUBE_FANOUT_INSTANCE_COUNTS.size();
 static_assert(MAX_CUBE_LIGHTS >= 1u && MAX_CUBE_LIGHTS <= CUBE_FANOUT_PASS_SLOTS * CUBE_FANOUT_PASS_COUNT
-                  && CUBE_FANOUT_PASS_SLOTS == 32u && CUBE_FANOUT_PASS_COUNT == 2u,
-              "slot masks are uint64_t, gs_5_0 allows at most 32 GS instances, and CubeFanoutGS reads mask word x or y");
+                  && CUBE_FANOUT_PASS_SLOTS == 32u && CUBE_FANOUT_PASS_COUNT == 2u
+                  && CUBE_FANOUT_INSTANCE_COUNTS.back() == CUBE_FANOUT_PASS_SLOTS,
+              "slot masks are uint64_t, gs_5_0 allows at most 32 GS instances, and the largest variant covers a whole pass");
 // Above CUBE_FANOUT_PASS_SLOTS lights the applied Cube Resolution is at most this: 64 lights at 1024 would take 1.5 GiB of D16.
 inline constexpr uint32_t CUBE_HIGH_BUDGET_MAX_RESOLUTION = 512u;
 inline constexpr uint32_t CUBE_FACE_COUNT = 6u;
@@ -207,12 +215,12 @@ inline float g_probe_group_limit = 0.f;
 inline float g_scene_tag = 0.f;
 inline float g_cube_enabled = 0.f;
 inline float g_cube_gpu_timing_enabled = 0.f;
-inline float g_cube_preview_enabled = 1.f;
+inline float g_cube_preview_enabled = 0.f;
 inline float g_cube_preview_slot = 0.f;
 inline float g_cube_apply_enabled = 1.f;
 inline float g_cube_resolution = 1.f;
 inline float g_cube_light_budget = 16.f;
-inline float g_cube_light_clearance = 0.2f;
+inline float g_cube_light_clearance = 0.35f;
 inline float g_cube_static_reissue = 1.f;
 
 // Set once at attach by the host: Cube Shadow Maps run only on games whose lighting shaders declare the cube registers.
@@ -551,14 +559,16 @@ inline GpuTimingPublishedState g_gpu_timing_published;
 static_assert(MAX_CUBE_LIGHTS == 64u && CUBE_PREVIEW_TILE == 256u,
               "CUBE_SHADER_SOURCE and FALCOM_CUBE_MAX_LIGHTS hard-code 64 light records and 256-texel preview tiles");
 
-// b0 of both cube shaders: per light (xyz position, radius = far plane) and (A, B, near, match distance squared); preview
-// (slot, resolution, Local Light Budget: the lighting shaders search slots below it); clearance (Light Clearance, its
-// square); fade (M5.5: each slot's shadow fade-in, read only by the lighting shaders). M2 binds the same buffer at
+// b0 of both cube shaders: per light (xyz position, radius = far plane; w = 0: inactive) and (A, B, near, unused); preview
+// (slot, resolution, Local Light Budget, highest active slot + 1: the lighting shaders search slots below it); clearance
+// (Light Clearance, its square, match distance squared: a lamp owns a slot within it); fade (M5.5: each slot's shadow
+// fade-in, read only by the lighting shaders). M2 binds the same buffer at
 // LIGHTING_CUBE_LIGHTS_REGISTER;
 // extended_point_shadows.hlsli mirrors it as FalcomCubeShadowLights, and its FalcomCubeFaceCoordinates mirrors
 // FaceCoordinates below.
-// b1 of the fan-out shader is g_cube.slot_mask_constants, rewritten when a re-issued draw's mask changes: x = the light
-// slots 0..31 the draw renders into, y = slots 32..63 (pass 0 reads x, pass 1 reads y).
+// b1 of the fan-out shader is g_cube.slot_list_constants (CubeSlotListConstants), rewritten when a re-issued draw's slot
+// mask changes: the number of slots the draw renders into and those slots in ascending order; pass p reads list entries
+// p * CUBE_FANOUT_PASS_SLOTS onward.
 struct CubeLightConstants {
   std::array<std::array<float, 4>, MAX_CUBE_LIGHTS> position_radius = {};
   std::array<std::array<float, 4>, MAX_CUBE_LIGHTS> depth = {};
@@ -567,6 +577,13 @@ struct CubeLightConstants {
   std::array<float, MAX_CUBE_LIGHTS> fade = {};
 };
 static_assert(sizeof(CubeLightConstants) == 2336u, "CubeLightConstants mirrors cbuffer CubeLights");
+
+struct CubeSlotListConstants {
+  // x = listed slot count.
+  std::array<uint32_t, 4> count = {};
+  std::array<uint32_t, MAX_CUBE_LIGHTS> slots = {};
+};
+static_assert(sizeof(CubeSlotListConstants) == 272u, "CubeSlotListConstants mirrors cbuffer CubeSlotList");
 
 inline constexpr const char CUBE_SHADER_SOURCE[] = R"hlsl(
 cbuffer CubeLights : register(b0)
@@ -578,9 +595,10 @@ cbuffer CubeLights : register(b0)
   float4 g_light_fade[16];
 };
 
-cbuffer CubeSlotMask : register(b1)
+cbuffer CubeSlotList : register(b1)
 {
-  uint4 g_slot_mask;
+  uint4 g_slot_count;     // x = listed slots
+  uint4 g_slot_list[16];  // list entry n is g_slot_list[n >> 2][n & 3]
 };
 
 struct FanoutInput
@@ -610,16 +628,18 @@ float3 FaceCoordinates(float3 direction, uint face)
   }
 }
 
-// One pass per 32 light slots: CUBE_SLOT_BASE is the pass's first slot and CUBE_LIGHT_COUNT its slot count (at most 32).
-[instance(CUBE_LIGHT_COUNT)]
+// One pass per 32 listed slots: CUBE_LIST_BASE is the pass's first list entry and CUBE_INSTANCE_COUNT (8, 16 or 32) its
+// GS instance count; instances past the end of the list do nothing.
+[instance(CUBE_INSTANCE_COUNT)]
 [maxvertexcount(18)]
 void CubeFanoutGS(triangle FanoutInput input[3], uint instance : SV_GSInstanceID, inout TriangleStream<FanoutOutput> stream)
 {
-  if (((CUBE_SLOT_BASE == 0u ? g_slot_mask.x : g_slot_mask.y) & (1u << instance)) == 0u)
+  const uint entry = CUBE_LIST_BASE + instance;
+  if (entry >= g_slot_count.x)
   {
     return;
   }
-  const uint slot = CUBE_SLOT_BASE + instance;
+  const uint slot = g_slot_list[entry >> 2u][entry & 3u];
   const float4 light = g_light_position_radius[slot];
   if (light.w <= 0.0)
   {
@@ -767,6 +787,8 @@ struct CubeTarget {
   uint32_t first_slice = 0u;
   uint32_t array_size = 1u;
   uint32_t frame_draws = 0u;
+  // Frames this view has been drawn in since it was first tracked: the shared phase of Every 4th Frame (M5.8).
+  uint32_t drawn_frames = 0u;
   uint32_t last_draws = 0u;
   uint64_t last_drawn_frame = 0u;
   uint64_t history = 0u;
@@ -778,7 +800,7 @@ struct CubeFrameStats {
   uint32_t static_settled = 0u;
   uint32_t dynamic_reissued = 0u;
   uint32_t dynamic_deduplicated = 0u;
-  // Re-issued draws that also ran fan-out pass 1 (slots 32..63).
+  // Re-issued draws that also ran fan-out pass 1 (draws into more than CUBE_FANOUT_PASS_SLOTS slots).
   uint32_t upper_pass_reissued = 0u;
   uint64_t dynamic_source_view = 0u;
   uint32_t static_source_overflow = 0u;
@@ -822,8 +844,8 @@ struct CubeState {
   uint32_t pending_frames = 0u;
   std::string status = "off";
   ID3D11DeviceContext1* context1 = nullptr;
-  // Fan-out pass p renders slots p * CUBE_FANOUT_PASS_SLOTS onward; pass 1 exists only above CUBE_FANOUT_PASS_SLOTS lights.
-  std::array<ID3D11GeometryShader*, CUBE_FANOUT_PASS_COUNT> fanout_shaders = {};
+  // Fan-out variants (CUBE_FANOUT_VARIANT_COUNT); only those a draw can select under the applied budget are created.
+  std::array<ID3D11GeometryShader*, CUBE_FANOUT_VARIANT_COUNT> fanout_shaders = {};
   ID3D11ComputeShader* preview_shader = nullptr;
   ID3D11PixelShader* clearance_shader = nullptr;
   std::array<ID3D11Texture2D*, CUBE_LAYER_COUNT> depth_textures = {};
@@ -835,8 +857,8 @@ struct CubeState {
   ID3D11UnorderedAccessView* preview_target = nullptr;
   ID3D11ShaderResourceView* preview_view = nullptr;
   ID3D11Buffer* light_constants = nullptr;
-  ID3D11Buffer* slot_mask_constants = nullptr;
-  // The mask slot_mask_constants holds; 0 = nothing uploaded yet (a re-issued draw always has a non-zero mask).
+  ID3D11Buffer* slot_list_constants = nullptr;
+  // The slot mask whose list slot_list_constants holds; 0 = nothing uploaded yet (a re-issued draw always has a non-zero mask).
   uint64_t uploaded_slot_mask = 0u;
   ID3D11Buffer* identity_shadow_constants = nullptr;
   ID3D11RasterizerState* rasterizer = nullptr;
@@ -928,7 +950,7 @@ inline void ReleaseCubeResources() {
   release(g_cube.preview_target);
   release(g_cube.preview_texture);
   release(g_cube.light_constants);
-  release(g_cube.slot_mask_constants);
+  release(g_cube.slot_list_constants);
   release(g_cube.identity_shadow_constants);
   release(g_cube.rasterizer);
   release(g_cube.depth_state);
@@ -1304,11 +1326,17 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     // or spot shadow) holds the casters the game draws every frame.
     const auto depth_key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(depth_view));
     bool array_target = false;
+    // The view's drawn frames, shared by every slot it feeds; 0 = untracked view (CUBE_MAX_TARGETS reached).
+    uint32_t map_frames = 0u;
     if (auto target = std::ranges::find(g_cube.targets, depth_key, &CubeTarget::view); target != g_cube.targets.end()) {
+      if (target->frame_draws == 0u) {
+        target->drawn_frames += 1u;
+      }
       target->frame_draws += 1u;
       array_target = target->array_size > 1u;
+      map_frames = target->drawn_frames;
     } else {
-      CubeTarget new_target = {.view = depth_key, .frame_draws = 1u};
+      CubeTarget new_target = {.view = depth_key, .frame_draws = 1u, .drawn_frames = 1u};
       D3D11_DEPTH_STENCIL_VIEW_DESC view_desc = {};
       depth_view->GetDesc(&view_desc);
       if (view_desc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY) {
@@ -1331,6 +1359,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       array_target = new_target.array_size > 1u;
       if (g_cube.targets.size() < CUBE_MAX_TARGETS) {
         g_cube.targets.push_back(new_target);
+        map_frames = 1u;
       } else {
         cube_frame.untracked_targets += 1u;
       }
@@ -1382,6 +1411,13 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       }
     } else {
       const auto static_reissue = static_cast<uint32_t>(std::clamp(g_cube_static_reissue, 0.f, 2.f));
+      // Every 4th Frame: each draw refreshes every CUBE_STATIC_REFRESH_INTERVAL-th drawn frame of its map, at a phase
+      // hashed from its own arguments, so a map's draws are spread over the interval instead of all landing on one frame.
+      uint32_t draw_phase = call.count * 0x9E3779B1u ^ call.first * 0x85EBCA77u
+                            ^ static_cast<uint32_t>(call.vertex_offset) * 0xC2B2AE3Du ^ call.first_instance * 0x27D4EB2Fu
+                            ^ call.arguments_offset * 0x165667B1u;
+      draw_phase = (draw_phase ^ (draw_phase >> 16u)) * 0x7FEB352Du;
+      draw_phase ^= draw_phase >> 15u;
       for (uint32_t slot_index = 0u; slot_index < MAX_CUBE_LIGHTS; ++slot_index) {
         CubeSlot& cube_slot = g_cube.slots[slot_index];
         if (!cube_slot.active) continue;
@@ -1399,8 +1435,10 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
           source->frames += 1u;
           source->last_frame = g_render.frame_serial;
         }
-        const bool feeding = source->frames <= CUBE_STATIC_SOURCE_FRAMES || static_reissue == 2u
-                             || (static_reissue == 1u && (source->frames % CUBE_STATIC_REFRESH_INTERVAL) == 0u);
+        const bool feeding =
+            source->frames <= CUBE_STATIC_SOURCE_FRAMES || static_reissue == 2u
+            || (static_reissue == 1u
+                && ((map_frames != 0u ? map_frames : source->frames) + draw_phase) % CUBE_STATIC_REFRESH_INTERVAL == 0u);
         if (!feeding) continue;
         slot_mask |= 1ull << slot_index;
       }
@@ -1410,11 +1448,14 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     }
     if (slot_mask != 0u && slot_mask != g_cube.uploaded_slot_mask) {
       D3D11_MAPPED_SUBRESOURCE mapped_mask = {};
-      if (SUCCEEDED(context->Map(g_cube.slot_mask_constants, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped_mask))) {
-        const std::array<uint32_t, 4> mask_data = {static_cast<uint32_t>(slot_mask), static_cast<uint32_t>(slot_mask >> 32u), 0u,
-                                                   0u};
-        std::memcpy(mapped_mask.pData, mask_data.data(), sizeof(mask_data));
-        context->Unmap(g_cube.slot_mask_constants, 0u);
+      if (SUCCEEDED(context->Map(g_cube.slot_list_constants, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped_mask))) {
+        CubeSlotListConstants slot_list = {};
+        for (uint64_t remaining = slot_mask; remaining != 0u; remaining &= remaining - 1u) {
+          slot_list.slots[slot_list.count[0]] = static_cast<uint32_t>(std::countr_zero(remaining));
+          slot_list.count[0] += 1u;
+        }
+        std::memcpy(mapped_mask.pData, &slot_list, sizeof(slot_list));
+        context->Unmap(g_cube.slot_list_constants, 0u);
         g_cube.uploaded_slot_mask = slot_mask;
       } else {
         cube_frame.skipped_mask_upload += 1u;
@@ -1450,7 +1491,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
           .MinDepth = 0.f,
           .MaxDepth = 1.f,
       };
-      const std::array<ID3D11Buffer*, 2> cube_geometry_constants = {g_cube.light_constants, g_cube.slot_mask_constants};
+      const std::array<ID3D11Buffer*, 2> cube_geometry_constants = {g_cube.light_constants, g_cube.slot_list_constants};
       context->VSSetConstantBuffers(shadow_slot, 1u, &g_cube.identity_shadow_constants);
       context->GSSetConstantBuffers(0u, 2u, cube_geometry_constants.data());
       context->PSSetShader((g_cube.applied.light_clearance > 0.f ? g_cube.clearance_shader : nullptr), nullptr, 0u);
@@ -1458,10 +1499,17 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       context->RSSetViewports(1u, &cube_viewport);
       context->RSSetState(g_cube.rasterizer);
       context->OMSetDepthStencilState(g_cube.depth_state, 0u);
-      // Pass p renders the slots of mask word p; pass 1 exists only above CUBE_FANOUT_PASS_SLOTS lights.
-      for (uint32_t pass = 0u; pass < CUBE_FANOUT_PASS_COUNT; ++pass) {
-        if (g_cube.fanout_shaders[pass] == nullptr || static_cast<uint32_t>(slot_mask >> (pass * CUBE_FANOUT_PASS_SLOTS)) == 0u) continue;
-        context->GSSetShader(g_cube.fanout_shaders[pass], nullptr, 0u);
+      // Pass p renders list entries p * CUBE_FANOUT_PASS_SLOTS onward with the smallest variant that holds them.
+      const auto listed_slots = static_cast<uint32_t>(std::popcount(slot_mask));
+      for (uint32_t pass = 0u; pass * CUBE_FANOUT_PASS_SLOTS < listed_slots; ++pass) {
+        const uint32_t pass_slots = std::min(listed_slots - pass * CUBE_FANOUT_PASS_SLOTS, CUBE_FANOUT_PASS_SLOTS);
+        size_t size_index = 0u;
+        while (CUBE_FANOUT_INSTANCE_COUNTS[size_index] < pass_slots) {
+          size_index += 1u;
+        }
+        ID3D11GeometryShader* fanout_shader = g_cube.fanout_shaders[pass * CUBE_FANOUT_INSTANCE_COUNTS.size() + size_index];
+        if (fanout_shader == nullptr) continue;
+        context->GSSetShader(fanout_shader, nullptr, 0u);
         issue_draw();
         cube_frame.upper_pass_reissued += (pass != 0u ? 1u : 0u);
       }
@@ -2571,24 +2619,14 @@ inline void OnPresent(
         failure = std::format("{} failed: 0x{:08X}", operation, static_cast<uint32_t>(result));
         return false;
       };
-      // CUBE_LIGHT_COUNT is a fan-out pass's GS instance count and CUBE_SLOT_BASE its first slot: pass 0 covers slots
-      // 0..min(budget, 32) - 1; pass 1, built only above CUBE_FANOUT_PASS_SLOTS lights, covers slots 32..budget - 1.
-      const uint32_t fanout_passes = (wanted.light_budget > CUBE_FANOUT_PASS_SLOTS ? 2u : 1u);
-      const std::array<std::string, CUBE_FANOUT_PASS_COUNT> light_counts = {
-          std::to_string(std::min(wanted.light_budget, CUBE_FANOUT_PASS_SLOTS)),
-          std::to_string(wanted.light_budget - std::min(wanted.light_budget, CUBE_FANOUT_PASS_SLOTS)),
-      };
-      const std::array<std::array<D3D_SHADER_MACRO, 3>, CUBE_FANOUT_PASS_COUNT> pass_defines = {{
-          {{
-              {.Name = "CUBE_LIGHT_COUNT", .Definition = light_counts[0].c_str()},
-              {.Name = "CUBE_SLOT_BASE", .Definition = "0u"},
-              {.Name = nullptr, .Definition = nullptr},
-          }},
-          {{
-              {.Name = "CUBE_LIGHT_COUNT", .Definition = light_counts[1].c_str()},
-              {.Name = "CUBE_SLOT_BASE", .Definition = "32u"},
-              {.Name = nullptr, .Definition = nullptr},
-          }},
+      // CUBE_INSTANCE_COUNT is a variant's GS instance count and CUBE_LIST_BASE its first list entry. A variant is built
+      // only when some draw can select it: its pass has slots under the budget and the next smaller variant cannot hold
+      // them all (pass 1 exists only above CUBE_FANOUT_PASS_SLOTS lights). CubeClearancePS and CubePreviewCS are compiled
+      // with the smallest variant's macros so the shared source preprocesses.
+      const std::array<D3D_SHADER_MACRO, 3> base_defines = {{
+          {.Name = "CUBE_INSTANCE_COUNT", .Definition = "8"},
+          {.Name = "CUBE_LIST_BASE", .Definition = "0u"},
+          {.Name = nullptr, .Definition = nullptr},
       }};
       const auto compile = [&failure](const char* entry_point, const char* target, const D3D_SHADER_MACRO* defines, ID3DBlob** code) {
         renodx::utils::directx::Initialize();
@@ -2612,22 +2650,36 @@ inline void OnPresent(
         }
         return SUCCEEDED(result);
       };
-      std::array<ID3DBlob*, CUBE_FANOUT_PASS_COUNT> fanout_code = {};
+      std::array<ID3DBlob*, CUBE_FANOUT_VARIANT_COUNT> fanout_code = {};
       ID3DBlob* clearance_code = nullptr;
       ID3DBlob* preview_code = nullptr;
       bool ok = true;
-      for (uint32_t pass = 0u; ok && pass < fanout_passes; ++pass) {
-        ok = compile("CubeFanoutGS", "gs_5_0", pass_defines[pass].data(), &fanout_code[pass]);
+      for (size_t variant = 0u; ok && variant < CUBE_FANOUT_VARIANT_COUNT; ++variant) {
+        const auto list_base = static_cast<uint32_t>(variant / CUBE_FANOUT_INSTANCE_COUNTS.size()) * CUBE_FANOUT_PASS_SLOTS;
+        const size_t size_index = variant % CUBE_FANOUT_INSTANCE_COUNTS.size();
+        const uint32_t smaller_count = (size_index == 0u ? 0u : CUBE_FANOUT_INSTANCE_COUNTS[size_index - 1u]);
+        if (list_base >= wanted.light_budget
+            || smaller_count >= std::min(wanted.light_budget - list_base, CUBE_FANOUT_PASS_SLOTS)) continue;
+        const std::string instance_count = std::to_string(CUBE_FANOUT_INSTANCE_COUNTS[size_index]);
+        const std::string list_base_text = std::format("{}u", list_base);
+        const std::array<D3D_SHADER_MACRO, 3> variant_defines = {{
+            {.Name = "CUBE_INSTANCE_COUNT", .Definition = instance_count.c_str()},
+            {.Name = "CUBE_LIST_BASE", .Definition = list_base_text.c_str()},
+            {.Name = nullptr, .Definition = nullptr},
+        }};
+        ok = compile("CubeFanoutGS", "gs_5_0", variant_defines.data(), &fanout_code[variant]);
       }
       if (ok) {
-        ok = compile("CubeClearancePS", "ps_5_0", pass_defines[0].data(), &clearance_code);
+        ok = compile("CubeClearancePS", "ps_5_0", base_defines.data(), &clearance_code);
       }
       if (ok) {
-        ok = compile("CubePreviewCS", "cs_5_0", pass_defines[0].data(), &preview_code);
+        ok = compile("CubePreviewCS", "cs_5_0", base_defines.data(), &preview_code);
       }
-      for (uint32_t pass = 0u; ok && pass < fanout_passes; ++pass) {
-        ok = check(native_device->CreateGeometryShader(fanout_code[pass]->GetBufferPointer(), fanout_code[pass]->GetBufferSize(),
-                                                       nullptr, &g_cube.fanout_shaders[pass]),
+      for (size_t variant = 0u; ok && variant < CUBE_FANOUT_VARIANT_COUNT; ++variant) {
+        if (fanout_code[variant] == nullptr) continue;
+        ok = check(native_device->CreateGeometryShader(fanout_code[variant]->GetBufferPointer(),
+                                                       fanout_code[variant]->GetBufferSize(), nullptr,
+                                                       &g_cube.fanout_shaders[variant]),
                    "CreateGeometryShader");
       }
       if (ok) {
@@ -2640,7 +2692,12 @@ inline void OnPresent(
                                                       &g_cube.preview_shader),
                    "CreateComputeShader");
       }
-      for (auto* code : {fanout_code[0], fanout_code[1], clearance_code, preview_code}) {
+      for (auto* code : fanout_code) {
+        if (code != nullptr) {
+          code->Release();
+        }
+      }
+      for (auto* code : {clearance_code, preview_code}) {
         if (code != nullptr) {
           code->Release();
         }
@@ -2726,14 +2783,14 @@ inline void OnPresent(
       }
       if (ok) {
         const D3D11_BUFFER_DESC mask_desc = {
-            .ByteWidth = 16u,
+            .ByteWidth = sizeof(CubeSlotListConstants),
             .Usage = D3D11_USAGE_DYNAMIC,
             .BindFlags = D3D11_BIND_CONSTANT_BUFFER,
             .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
             .MiscFlags = 0u,
             .StructureByteStride = 0u,
         };
-        ok = check(native_device->CreateBuffer(&mask_desc, nullptr, &g_cube.slot_mask_constants), "CreateBuffer (cube slot mask)");
+        ok = check(native_device->CreateBuffer(&mask_desc, nullptr, &g_cube.slot_list_constants), "CreateBuffer (cube slot list)");
       }
       if (ok) {
         // shadowViewProj_g = identity (c0-c3), shadowAlphaTestEnable_g = 0 (c4).
@@ -2889,6 +2946,7 @@ inline void OnPresent(
       }
       if (g_cube.slots_changed || fade_changed || preview_slot != g_cube.uploaded_preview_slot) {
         CubeLightConstants constants = {};
+        uint32_t slot_end = 0u;
         for (uint32_t index = 0u; index < MAX_CUBE_LIGHTS; ++index) {
           const CubeSlot& cube_slot = g_cube.slots[index];
           if (!cube_slot.active) continue;
@@ -2896,25 +2954,38 @@ inline void OnPresent(
           const float near_distance = cube_slot.near_distance;
           constants.position_radius[index] = {cube_slot.position[0], cube_slot.position[1], cube_slot.position[2], far_distance};
           constants.depth[index] = {far_distance / (far_distance - near_distance),
-                                    -(far_distance * near_distance) / (far_distance - near_distance), near_distance,
-                                    CUBE_MATCH_DISTANCE * CUBE_MATCH_DISTANCE};
+                                    -(far_distance * near_distance) / (far_distance - near_distance), near_distance, 0.f};
           constants.fade[index] = cube_slot.fade;
+          slot_end = index + 1u;
         }
-        constants.preview = {preview_slot, g_cube.applied.resolution, g_cube.applied.light_budget, 0u};
+        constants.preview = {preview_slot, g_cube.applied.resolution, g_cube.applied.light_budget, slot_end};
         constants.clearance = {g_cube.applied.light_clearance, g_cube.applied.light_clearance * g_cube.applied.light_clearance,
-                               0.f, 0.f};
+                               CUBE_MATCH_DISTANCE * CUBE_MATCH_DISTANCE, 0.f};
         context->UpdateSubresource(g_cube.light_constants, 0u, nullptr, &constants, 0u, 0u);
         g_cube.uploaded_preview_slot = preview_slot;
         g_cube.slots_changed = false;
       }
+      // While some slots are free, only the active slots' faces are copied: free slots are never drawn into (dynamic draws
+      // use active_slot_mask) nor read (their light record has w = 0), and a slot is copied again from the present it
+      // becomes active.
+      const bool copy_all_slots = g_cube.active_slots >= g_cube.applied.light_budget;
       for (uint32_t slot_index = 0u; slot_index < MAX_CUBE_LIGHTS; ++slot_index) {
         CubeSlot& cube_slot = g_cube.slots[slot_index];
-        if (!cube_slot.clear_pending) continue;
-        context->ClearDepthStencilView(g_cube.static_slot_views[slot_index], D3D11_CLEAR_DEPTH, 1.f, 0u);
-        cube_slot.clear_pending = false;
-        g_cube.slot_clears += 1u;
+        if (cube_slot.clear_pending) {
+          context->ClearDepthStencilView(g_cube.static_slot_views[slot_index], D3D11_CLEAR_DEPTH, 1.f, 0u);
+          cube_slot.clear_pending = false;
+          g_cube.slot_clears += 1u;
+        }
+        if (copy_all_slots || !cube_slot.active) continue;
+        for (uint32_t face = 0u; face < CUBE_FACE_COUNT; ++face) {
+          const UINT subresource = D3D11CalcSubresource(0u, slot_index * CUBE_FACE_COUNT + face, 1u);
+          context->CopySubresourceRegion(g_cube.depth_textures[CUBE_LAYER_FINAL], subresource, 0u, 0u, 0u,
+                                         g_cube.depth_textures[CUBE_LAYER_STATIC], subresource, nullptr);
+        }
       }
-      context->CopyResource(g_cube.depth_textures[CUBE_LAYER_FINAL], g_cube.depth_textures[CUBE_LAYER_STATIC]);
+      if (copy_all_slots) {
+        context->CopyResource(g_cube.depth_textures[CUBE_LAYER_FINAL], g_cube.depth_textures[CUBE_LAYER_STATIC]);
+      }
       if (gpu_slot.open) {
         context->End(gpu_slot.maintenance_end);
         gpu_slot.maintenance_timed = true;
@@ -3304,7 +3375,7 @@ inline bool DrawTelemetryPanel() {
                    cube_snapshot.settings.light_clearance);
     std::format_to(out,
                    "[Cube] draws this frame: light-view {}, static re-issued {} settled {}, dynamic re-issued {} deduplicated {}, "
-                   "slots 32+ pass {}, static source overflow {}, untracked targets {}\n",
+                   "over-32-slot pass {}, static source overflow {}, untracked targets {}\n",
                    cube_frame.light_view_draws, cube_frame.static_reissued, cube_frame.static_settled, cube_frame.dynamic_reissued,
                    cube_frame.dynamic_deduplicated, cube_frame.upper_pass_reissued, cube_frame.static_source_overflow,
                    cube_frame.untracked_targets);
