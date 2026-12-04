@@ -1170,7 +1170,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     if (skipped != nullptr) {
       *skipped += 1u;
     } else if (array_target) {
-      // Every cascade and spot slice receives the same dynamic casters: re-issue them only from the frame's first array view.
+      // Every cascade and spot slice receives the same dynamic casters: re-issue them only from the most frequently drawn array view (chosen last frame).
       if (cube_frame.dynamic_source_view == 0u) {
         cube_frame.dynamic_source_view = depth_key;
       }
@@ -2392,15 +2392,26 @@ inline void OnPresent(
       }
     }
 
+    uint64_t next_dynamic_source = 0u;
     if (g_cube.created) {
       blend(&g_cube.timing.cpu_ms_ema, g_cube.frame.cpu_ms, g_cube.timing.cpu_samples);
       g_cube.timing.cpu_samples += 1u;
       // Cadence of every target view over the last CUBE_CADENCE_FRAMES frames; a view idle for that long is forgotten.
+      uint32_t best_frames = 0u;
+      uint32_t best_draws = 0u;
       for (auto& target : g_cube.targets) {
         target.history = (target.history << 1u) | static_cast<uint64_t>(target.frame_draws != 0u);
         if (target.frame_draws != 0u) {
           target.last_draws = target.frame_draws;
           target.last_drawn_frame = g_render.frame_serial;
+        }
+        if (target.array_size > 1u && (target.history & 1u) != 0u) {
+          const auto frames = static_cast<uint32_t>(std::popcount(target.history));
+          if (frames > best_frames || (frames == best_frames && target.last_draws > best_draws)) {
+            best_frames = frames;
+            best_draws = target.last_draws;
+            next_dynamic_source = target.view;
+          }
         }
         target.frame_draws = 0u;
       }
@@ -2496,7 +2507,7 @@ inline void OnPresent(
       std::unique_lock lock(g_cube_published.mutex);
       g_cube_published.snapshot = std::move(cube_snapshot);
     }
-    g_cube.frame = CubeFrameStats{};
+    g_cube.frame = CubeFrameStats{.dynamic_source_view = next_dynamic_source};
   }
 
   g_render.frame_serial += 1u;
