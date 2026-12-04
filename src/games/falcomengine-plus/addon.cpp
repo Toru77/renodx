@@ -17887,11 +17887,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCubeLightBudget",
         .binding = &falcom_extended_shadows::g_cube_light_budget,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 4.f,
+        .default_value = 16.f,
         .label = "Local Light Budget",
         .section = "Extended Shadows",
         .tooltip = "How many nearby point lights get a cube shadow map at once. Each light adds geometry-shader work to every "
-                   "re-drawn shadow caster and video memory. A change rebuilds the cube maps once it has held for half a second.",
+                   "re-drawn shadow caster and video memory (16 lights: 96 MiB at 512, 384 MiB at 1024; 32 lights: twice "
+                   "that). Lights in view keep their maps; a new light takes a free map or the one whose light has been out "
+                   "of view longest. A change rebuilds the cube maps once it has held for half a second.",
         .min = 1.f,
         .max = static_cast<float>(falcom_extended_shadows::MAX_CUBE_LIGHTS),
         .format = "%d",
@@ -17928,6 +17930,20 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .labels = std::vector<std::string>(falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.begin(),
                                            falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.end()),
         .is_enabled = extended_shadows_cube_on,
+        .is_visible = extended_shadows_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowLightReadback",
+        .binding = &falcom_extended_shadows::g_light_readback,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 2.f,
+        .label = "Light Readback",
+        .section = "Extended Shadows",
+        .tooltip = "How often the game's lamp list is copied back to pick the cube lights (and for the diagnostics). More "
+                   "often = a lamp that comes into view gets its cube map sooner, for a little more copying and CPU sorting. "
+                   "Takes effect at once.",
+        .labels = std::vector<std::string>(falcom_extended_shadows::LIGHT_READBACK_NAMES.begin(),
+                                           falcom_extended_shadows::LIGHT_READBACK_NAMES.end()),
         .is_visible = extended_shadows_visible,
     });
     const auto extended_shadows_apply_visible = []() { return IsSora1st() || IsSora2nd(); };
@@ -18178,7 +18194,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .section = "Extended Shadows",
         .tooltip = "Shadow Mask: white = lit, black = shadowed by a cube light, navy = no cube light reaches the surface (or "
                    "nothing is bound). Light Slots: red, green, blue, yellow, magenta, cyan, orange, white = slots 0-7 reach the "
-                   "surface (mixed where several do). Character pixels show the same colours for Character Point Shadows (navy "
+                   "surface, repeating for slots 8-15, 16-23 and 24-31 (mixed where several do). Character pixels show the "
+                   "same colours for Character Point Shadows (navy "
                    "where it does not apply).",
         .labels = {"Off", "Shadow Mask", "Light Slots"},
         .is_enabled = extended_shadows_apply_on,

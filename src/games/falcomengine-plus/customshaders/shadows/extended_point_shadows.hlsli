@@ -7,16 +7,19 @@
 
 #include "../../shared.h"
 
-// Mirrors CubeLightConstants (cbuffer CubeLights in CUBE_SHADER_SOURCE), 288 bytes.
+// Light records in CubeLightConstants: MAX_CUBE_LIGHTS in extended_shadows_diag.hpp (static_assert there).
+#define FALCOM_CUBE_MAX_LIGHTS 32u
+
+// Mirrors CubeLightConstants (cbuffer CubeLights in CUBE_SHADER_SOURCE), 1056 bytes.
 struct FalcomCubeShadowLights
 {
-  float4 position_radius[8];  // xyz light position, w far plane (the radius at assignment); w = 0: slot inactive
-  float4 depth[8];            // x A, y B (stored depth = A + B / major-axis distance), z near plane, w match distance squared
-  uint4 preview;              // panel preview selector; not read here
-  float4 clearance;           // x Light Clearance (world units), y its square: receivers inside it are lit
+  float4 position_radius[FALCOM_CUBE_MAX_LIGHTS];  // xyz light position, w far plane (the radius at assignment); w = 0: slot inactive
+  float4 depth[FALCOM_CUBE_MAX_LIGHTS];            // x A, y B (stored depth = A + B / major-axis distance), z near plane, w match distance squared
+  uint4 preview;                                   // x panel preview slot, y resolution, z Local Light Budget (slots searched)
+  float4 clearance;                                // x Light Clearance (world units), y its square: receivers inside it are lit
 };
 
-// Point Shadow Debug View 2: colours of light slots 0..7.
+// Point Shadow Debug View 2: colours of light slots 0..7, repeating every 8 slots.
 static const float3 kFalcomCubeSlotColors[8] = {
   float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), float3(0.0, 0.0, 1.0), float3(1.0, 1.0, 0.0),
   float3(1.0, 0.0, 1.0), float3(0.0, 1.0, 1.0), float3(1.0, 0.5, 0.0), float3(1.0, 1.0, 1.0)
@@ -124,12 +127,18 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, flo
                             float shadowBiasTexels, float shadowBlurRadius, float shadowLightSize, inout float4 debugAccum)
 {
   if (shader_injection_data.ext_point_shadow_bound < 0.5f) return 1.0;
+  // The lowest matching slot below the Local Light Budget (no slot at or above it is ever active).
   int slot = -1;
-  [unroll]
-  for (int index = 7; index >= 0; --index)
+  const uint slotCount = min(lights.preview.z, FALCOM_CUBE_MAX_LIGHTS);
+  [loop]
+  for (uint index = 0u; index < slotCount; ++index)
   {
     const float3 offset = lights.position_radius[index].xyz - lightPos;
-    if (lights.position_radius[index].w > 0.0 && dot(offset, offset) <= lights.depth[index].w) slot = index;
+    if (lights.position_radius[index].w > 0.0 && dot(offset, offset) <= lights.depth[index].w)
+    {
+      slot = (int)index;
+      break;
+    }
   }
   if (slot < 0) return 1.0;
 
@@ -208,7 +217,7 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, flo
       visibility = lerp(1.0, lit / (float)filterCount, saturate(shadowStrength));
     }
   }
-  debugAccum.rgb += kFalcomCubeSlotColors[slot] * 0.5;
+  debugAccum.rgb += kFalcomCubeSlotColors[(uint)slot & 7u] * 0.5;
   debugAccum.a = min(debugAccum.a, visibility);
   return visibility;
 }
