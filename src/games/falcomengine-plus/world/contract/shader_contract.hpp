@@ -234,6 +234,25 @@ inline VsView ClassifyVertexView(const dxbc::Reflection& reflection) {
   return camera ? VsView::Camera : VsView::Light;
 }
 
+// How a vertex shader moves its vertices beyond the instance world matrix, from reflection alone. ClassifyVertexShader
+// applies it once the instance contract holds; Extended Shadows also applies it to games whose InstanceParam is not the
+// 160-byte contract (Sora 1st and Kai declare 192 bytes with a float4x4 world).
+inline VsClass ClassifyVertexMotion(const dxbc::Reflection& reflection) {
+  const dxbc::ResourceBinding* bones = reflection.FindResource(dxbc::kInputStructured, kBonesSlot);
+  if ((bones != nullptr && bones->stride == kBonesStride) || reflection.HasInput("BLENDINDICES")) return VsClass::Skinned;
+
+  const dxbc::ResourceBinding* camera_cb = reflection.FindResource(dxbc::kInputCBuffer, kSceneCbSlot);
+  if (camera_cb == nullptr || camera_cb->name != kSceneCbName) return VsClass::OtherView;
+
+  if (reflection.UsesVariable("windWaveTime_g") || reflection.UsesVariable("windForce_g")
+      || reflection.UsesVariable("windWaveFrequency_g") || reflection.UsesVariable("windDirection_g")) {
+    return VsClass::Wind;
+  }
+  if (reflection.UsesVariable("viewInv_g") || reflection.UsesVariable("view_g")) return VsClass::Billboard;
+  if (reflection.UsesVariable("gameTime_g") || reflection.UsesVariable("sceneTime_g")) return VsClass::Animated;
+  return VsClass::Rigid;
+}
+
 inline VsClass ClassifyVertexShader(const dxbc::Reflection& reflection) {
   if (!reflection.valid) return VsClass::ParseFailed;
 
@@ -258,31 +277,16 @@ inline VsClass ClassifyVertexShader(const dxbc::Reflection& reflection) {
   // Any buffer or texture input besides the instances (and the bones of the
   // skinned path) means the transform or the instance index depends on data
   // the contract does not model, e.g. instanceIndices_g indirection.
-  bool has_bones = false;
   for (const auto& resource : reflection.resources) {
     const bool buffer_or_texture = resource.type == dxbc::kInputTBuffer
                                    || resource.type == dxbc::kInputTexture
                                    || resource.type == dxbc::kInputStructured
                                    || resource.type == dxbc::kInputByteAddress;
     if (!buffer_or_texture || &resource == instances) continue;
-    if (resource.type == dxbc::kInputStructured && resource.bind_point == kBonesSlot && resource.stride == kBonesStride) {
-      has_bones = true;
-      continue;
-    }
+    if (resource.type == dxbc::kInputStructured && resource.bind_point == kBonesSlot && resource.stride == kBonesStride) continue;
     return VsClass::ExtraInputs;
   }
-  if (has_bones || reflection.HasInput("BLENDINDICES")) return VsClass::Skinned;
-
-  const dxbc::ResourceBinding* camera_cb = reflection.FindResource(dxbc::kInputCBuffer, kSceneCbSlot);
-  if (camera_cb == nullptr || camera_cb->name != kSceneCbName) return VsClass::OtherView;
-
-  if (reflection.UsesVariable("windWaveTime_g") || reflection.UsesVariable("windForce_g")
-      || reflection.UsesVariable("windWaveFrequency_g") || reflection.UsesVariable("windDirection_g")) {
-    return VsClass::Wind;
-  }
-  if (reflection.UsesVariable("viewInv_g") || reflection.UsesVariable("view_g")) return VsClass::Billboard;
-  if (reflection.UsesVariable("gameTime_g") || reflection.UsesVariable("sceneTime_g")) return VsClass::Animated;
-  return VsClass::Rigid;
+  return ClassifyVertexMotion(reflection);
 }
 
 // Why an alpha-tested pixel shader does or does not get the contract material

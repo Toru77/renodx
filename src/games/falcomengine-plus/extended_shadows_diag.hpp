@@ -989,6 +989,13 @@ inline void OnInitPipeline(
         .view = contract::ClassifyVertexView(reflection),
         .vs_class = contract::ClassifyVertexShader(reflection),
     };
+    // Sora 1st and Kai declare a 192-byte InstanceParam (float4x4 world), which the 160-byte path-tracing contract reports
+    // as not_instanced; the cube only needs to know how such a shader moves its vertices.
+    if (const dxbc::ResourceBinding* instances = reflection.FindResource(dxbc::kInputStructured, contract::kInstanceSlot);
+        vertex.vs_class == contract::VsClass::NotInstanced && instances != nullptr
+        && instances->stride != contract::kInstanceStride) {
+      vertex.vs_class = contract::ClassifyVertexMotion(reflection);
+    }
     if (vertex.view == contract::VsView::Light) {
       for (const auto& resource : reflection.resources) {
         if (resource.type == dxbc::kInputCBuffer && resource.name == "cb_shadow") {
