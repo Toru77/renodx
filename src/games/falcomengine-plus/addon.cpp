@@ -17896,7 +17896,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .label = "Cube Resolution",
         .section = "Extended Shadows",
         .tooltip = "Texels per cube face edge. Higher = sharper shadows and more video memory (two layers of six faces per "
-                   "light; the Telemetry panel shows the total). A change rebuilds the cube maps once it has held for half a "
+                   "light; the Telemetry panel shows the size in use and the total). Above 32 lights (Local Light Budget) the "
+                   "cube maps are built at no more than 512. A change rebuilds the cube maps once it has held for half a "
                    "second; shadows refill as the game redraws its shadow maps.",
         .labels = {"256", "512", "1024"},
         .is_enabled = extended_shadows_cube_on,
@@ -17911,8 +17912,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .section = "Extended Shadows",
         .tooltip = "How many nearby point lights get a cube shadow map at once. Each light adds geometry-shader work to every "
                    "re-drawn shadow caster and video memory (16 lights: 96 MiB at 512, 384 MiB at 1024; 32 lights: twice "
-                   "that). Lights in view keep their maps; a new light takes a free map or the one whose light has been out "
-                   "of view longest. A change rebuilds the cube maps once it has held for half a second.",
+                   "that). Above 32 lights Cube Resolution is capped at 512 (64 lights: 384 MiB) and casters for lights 33 "
+                   "and up are re-drawn a second time. Lights in view keep their maps; a new light takes a free map or the "
+                   "one whose light has been out of view longest. A change rebuilds the cube maps once it has held for half a second.",
         .min = 1.f,
         .max = static_cast<float>(falcom_extended_shadows::MAX_CUBE_LIGHTS),
         .format = "%d",

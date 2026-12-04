@@ -8,9 +8,9 @@
 #include "../../shared.h"
 
 // Light records in CubeLightConstants: MAX_CUBE_LIGHTS in extended_shadows_diag.hpp (static_assert there).
-#define FALCOM_CUBE_MAX_LIGHTS 32u
+#define FALCOM_CUBE_MAX_LIGHTS 64u
 
-// Mirrors CubeLightConstants (cbuffer CubeLights in CUBE_SHADER_SOURCE), 1056 bytes.
+// Mirrors CubeLightConstants (cbuffer CubeLights in CUBE_SHADER_SOURCE), 2080 bytes.
 struct FalcomCubeShadowLights
 {
   float4 position_radius[FALCOM_CUBE_MAX_LIGHTS];  // xyz light position, w far plane (the radius at assignment); w = 0: slot inactive
