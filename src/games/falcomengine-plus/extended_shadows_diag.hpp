@@ -113,6 +113,11 @@ inline constexpr uint32_t CUBE_ALL_SLOTS_MASK = (1u << MAX_CUBE_LIGHTS) - 1u;
 // Frames in which one single shadow map's draws are re-issued into a light slot's static faces.
 inline constexpr uint32_t CUBE_STATIC_SOURCE_FRAMES = 16u;
 inline constexpr uint32_t CUBE_MAX_STATIC_SOURCES = 16u;
+// Static Caster Refresh (M3.2): after its first CUBE_STATIC_SOURCE_FRAMES drawn frames a single map stops (Settle), feeds
+// every CUBE_STATIC_REFRESH_INTERVAL-th frame it is drawn (Every 4th Frame), or feeds every frame it is drawn (Every Frame).
+inline constexpr uint32_t CUBE_STATIC_REFRESH_INTERVAL = 4u;
+inline constexpr std::array<const char*, 3> CUBE_STATIC_REISSUE_NAMES = {"Settle (16 Frames)", "Every 4th Frame", "Every Frame"};
+static_assert(CUBE_STATIC_SOURCE_FRAMES == 16u && CUBE_STATIC_REFRESH_INTERVAL == 4u, "CUBE_STATIC_REISSUE_NAMES spells out these counts");
 inline constexpr size_t CUBE_MAX_TARGETS = 32u;
 // Frames covered by CubeTarget::history (one bit per frame).
 inline constexpr uint32_t CUBE_CADENCE_FRAMES = 64u;
@@ -159,6 +164,7 @@ inline float g_cube_apply_enabled = 1.f;
 inline float g_cube_resolution = 1.f;
 inline float g_cube_light_budget = 4.f;
 inline float g_cube_light_clearance = 0.2f;
+inline float g_cube_static_reissue = 1.f;
 
 // Bytecode and SV_Position output of a light-view vertex shader: what the probe's stream-output shader is created from.
 struct ProbeSource {
@@ -1259,6 +1265,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
         cube_frame.dynamic_deduplicated += 1u;
       }
     } else {
+      const auto static_reissue = static_cast<uint32_t>(std::clamp(g_cube_static_reissue, 0.f, 2.f));
       for (uint32_t slot_index = 0u; slot_index < MAX_CUBE_LIGHTS; ++slot_index) {
         CubeSlot& cube_slot = g_cube.slots[slot_index];
         if (!cube_slot.active) continue;
@@ -1273,10 +1280,12 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
           cube_slot.static_source_count += 1u;
         }
         if (source->last_frame != g_render.frame_serial) {
-          if (source->frames >= CUBE_STATIC_SOURCE_FRAMES) continue;
           source->frames += 1u;
           source->last_frame = g_render.frame_serial;
         }
+        const bool feeding = source->frames <= CUBE_STATIC_SOURCE_FRAMES || static_reissue == 2u
+                             || (static_reissue == 1u && (source->frames % CUBE_STATIC_REFRESH_INTERVAL) == 0u);
+        if (!feeding) continue;
         slot_mask |= 1u << slot_index;
       }
       if (slot_mask == 0u) {
@@ -3047,9 +3056,13 @@ inline bool DrawTelemetryPanel() {
                    cube_frame.skipped_nonrigid_static_target);
     std::format_to(out,
                    "[Cube] slot clears {}, light assignment changes {}, evictions {}; enter {:.0f} / keep {:.0f} units, lights "
-                   "out of view are retained within keep range; a single map feeds a slot for {} frames; CPU ms {:.3f}\n",
+                   "out of view are retained within keep range; a single map feeds a slot for its first {} drawn frames, then {}; "
+                   "CPU ms {:.3f}\n",
                    cube_snapshot.slot_clears, cube_snapshot.assignment_changes, cube_snapshot.evictions, CUBE_SELECT_RANGE,
-                   CUBE_KEEP_RANGE, CUBE_STATIC_SOURCE_FRAMES, cube_snapshot.timing.cpu_ms_ema);
+                   CUBE_KEEP_RANGE, CUBE_STATIC_SOURCE_FRAMES,
+                   CUBE_STATIC_REISSUE_NAMES[std::min(static_cast<size_t>(std::max(g_cube_static_reissue, 0.f)),
+                                                      CUBE_STATIC_REISSUE_NAMES.size() - 1u)],
+                   cube_snapshot.timing.cpu_ms_ema);
     uint32_t dynamic_source_draws = 0u;
     uint32_t other_array_draws_max = 0u;
     for (const auto& target : cube_snapshot.targets) {
@@ -3086,8 +3099,9 @@ inline bool DrawTelemetryPanel() {
                      cube_slot.missed_readbacks, (cube_slot.missed_readbacks != 0u ? " (retained, out of view)" : ""),
                      cube_slot.static_source_count);
       for (uint32_t source = 0u; source < cube_slot.static_source_count; ++source) {
-        std::format_to(out, "[Cube] slot {} source 0x{:X}: fed {}/{} frames\n", index, cube_slot.static_sources[source].view,
-                       cube_slot.static_sources[source].frames, CUBE_STATIC_SOURCE_FRAMES);
+        std::format_to(out, "[Cube] slot {} source 0x{:X}: drawn {} frames (the first {} always feed it)\n", index,
+                       cube_slot.static_sources[source].view, cube_slot.static_sources[source].frames,
+                       CUBE_STATIC_SOURCE_FRAMES);
       }
     }
   }

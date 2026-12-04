@@ -17907,6 +17907,22 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_enabled = extended_shadows_cube_on,
         .is_visible = extended_shadows_visible,
     });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCubeStaticReissue",
+        .binding = &falcom_extended_shadows::g_cube_static_reissue,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Static Caster Refresh",
+        .section = "Extended Shadows",
+        .tooltip = "How long the game's cached shadow maps keep adding casters to a light's static cube faces. Settle: their "
+                   "first 16 drawn frames only (cheapest; casters drawn later are missed). Every 4th Frame: then every 4th "
+                   "frame they are drawn. Every Frame: every frame they are drawn (most complete, most GPU work). Takes effect "
+                   "at once; casters already captured stay.",
+        .labels = std::vector<std::string>(falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.begin(),
+                                           falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.end()),
+        .is_enabled = extended_shadows_cube_on,
+        .is_visible = extended_shadows_visible,
+    });
     const auto extended_shadows_apply_visible = []() { return IsSora1st() || IsSora2nd(); };
     const auto extended_shadows_apply_on = [extended_shadows_cube_on]() {
       return extended_shadows_cube_on() && falcom_extended_shadows::g_cube_apply_enabled >= 0.5f;
