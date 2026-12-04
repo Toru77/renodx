@@ -241,10 +241,12 @@ float FalcomExtPointShadow(float3 lightPos, float3 worldPos, float3 normal, floa
 // min(1, others + shadowed points) / min(1, others + points), others = sunTerm + spots (unshadowed), so light the game
 // already clamps is not removed; 1.0 is the lighter of the two clamps. The including shader declares LightParam and
 // LightIndexData (the game's t11/t12 layouts). Returns 1 when nothing is bound or Character Point Shadows is off.
+// Kai character lighting (verified live on Kai character PS 0x9251B251) instead sums min(max(0.8 * (spots + points), sunTerm), 1.1),
+// so kaiLampMix selects that term.
 float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBuffer<LightIndexData> cells, float2 pixel,
                                 float2 tileSizeInv, float viewZ, float3 worldPos, uint2 normalBits, float3 sunTerm,
                                 float rotation, FalcomCubeShadowLights lights, Texture2DArray<float> cubeDepth,
-                                SamplerState gatherSampler, inout float4 debugAccum)
+                                SamplerState gatherSampler, inout float4 debugAccum, bool kaiLampMix = false)
 {
   if (shader_injection_data.ext_point_shadow_bound < 0.5f || shader_injection_data.ext_char_point_shadow < 0.5f) return 1.0;
   // The game's light cell, indexed as the forward shaders do: 32 tiles per row, 8 depth slices of 576 cells.
@@ -299,6 +301,9 @@ float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBu
     spots += lamp.charaColor * (falloff * cone);
   }
   const float3 others = sunTerm + spots;
+  if (kaiLampMix) {
+    return min(max(0.8 * (spots + shadowedPoints), sunTerm), 1.1) / max(min(max(0.8 * (spots + points), sunTerm), 1.1), 1e-4);
+  }
   return min(others + shadowedPoints, 1.0) / max(min(others + points, 1.0), 1e-4);
 }
 

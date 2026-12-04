@@ -662,8 +662,32 @@ void main(
   // Character pixels: plain add scaled by GTVBGI Character Mask Strength; the Character SSGI composite keeps the Falcom SSGI.
   const float vbgi_char_mask = 1.0 - saturate(shader_injection_data.char_gtvbgi_mask_strength);
   const float vbgi_plain_scale = is_character_pixel ? vbgi_char_mask : 1.0;
+  // Extended Shadows: per-pixel turn of the point-shadow filter disk, from the IS-FAST volume at t35 that the host pushes
+  // with cs_noise_frame while ext_point_shadow_bound is set; 0.5 (a fixed disk) when the volume is unavailable.
+  const float extPointRotation =
+      (shader_injection_data.ext_point_shadow_bound > 0.5f && shader_injection_data.cs_noise_frame >= 0.0f)
+          ? FalcomSampleISFAST(csIsfastNoise, samPoint_s, uint2(v0.xy), (uint)shader_injection_data.cs_noise_frame,
+                               128.0, 32.0,
+                               shader_injection_data.shadow_isfast_spatial_scale,
+                               shader_injection_data.shadow_isfast_temporal_speed,
+                               shader_injection_data.shadow_isfast_seed_offset,
+                               shader_injection_data.shadow_isfast_texture_loaded)
+          : 0.5;
+  // Extended Shadows: Point Shadow Debug View term (FalcomExtPointShadow).
+  float4 extPointShadowDebug = float4(0, 0, 0, 1);
   r3.x = (int)r0.w & 8;
   if (r3.x == 0) {
+    if (is_character_pixel && shader_injection_data.ext_point_shadow_bound > 0.5f
+        && shader_injection_data.ext_char_point_shadow > 0.5f) {
+      const float4 extCharClip = float4(v1.zw * float2(2, -2) + float2(-1, 1), r2.z, 1);
+      const float4 extCharWorld = float4(dot(extCharClip, viewProjInv_g._m00_m10_m20_m30), dot(extCharClip, viewProjInv_g._m01_m11_m21_m31),
+                                         dot(extCharClip, viewProjInv_g._m02_m12_m22_m32), dot(extCharClip, viewProjInv_g._m03_m13_m23_m33));
+      const float4 extCharPosition = extCharWorld / extCharWorld.w;
+      r0.xyz *= FalcomExtCharPointShadow(dynamicLights_g, lightIndices_g, v0.xy, lightTileSizeInv_g,
+                                         dot(view_g._m02_m12_m22_m32, extCharPosition), extCharPosition.xyz, mrt0_raw.xy,
+                                         chrLightIntensity_g * lightColor_g, extPointRotation, extCubeLights_g, extCubeDepth_g,
+                                         samPoint_s, extPointShadowDebug, true);
+    }
     r6.y = (uint)r1.y >> 8;
     r6.x = r1.y;
     r3.xw = (int2)r6.xy & int2(255,255);
@@ -898,6 +922,7 @@ void main(
                                     contactShadowTex);
     // GTVBGI (M7.7): added after the shadow terms like the Sora composite; no fog on this path.
     o0.xyz += r24.xyz * vbgi_plain_scale;
+    if (shader_injection_data.ext_point_shadow_debug > 0.5f) o0.rgb = FalcomExtPointShadowDebugColor(extPointShadowDebug);
     o0.w = 1;
     o1.xyzw = r1.xyzw;
     return;
@@ -1674,19 +1699,6 @@ void main(
   r4.y = min(1, r6.w);
   r6.xyw = float3(1,1,1) + -r8.xyz;
   r6.xyw = r4.yyy * r6.xyw + r8.xyz;
-  // Extended Shadows: per-pixel turn of the point-shadow filter disk, from the IS-FAST volume at t35 that the host pushes
-  // with cs_noise_frame while ext_point_shadow_bound is set; 0.5 (a fixed disk) when the volume is unavailable.
-  const float extPointRotation =
-      (shader_injection_data.ext_point_shadow_bound > 0.5f && shader_injection_data.cs_noise_frame >= 0.0f)
-          ? FalcomSampleISFAST(csIsfastNoise, samPoint_s, uint2(v0.xy), (uint)shader_injection_data.cs_noise_frame,
-                               128.0, 32.0,
-                               shader_injection_data.shadow_isfast_spatial_scale,
-                               shader_injection_data.shadow_isfast_temporal_speed,
-                               shader_injection_data.shadow_isfast_seed_offset,
-                               shader_injection_data.shadow_isfast_texture_loaded)
-          : 0.5;
-  // Extended Shadows: Point Shadow Debug View term (FalcomExtPointShadow).
-  float4 extPointShadowDebug = float4(0, 0, 0, 1);
   // -- Local contact shadows (customshaders/shadows/contact_local.cs_5_0.hlsl): x point, z spot share of the lamp light the march
   // blocks; 0 = the game's behaviour. The material path (r19.y) picks Point/Spot or Env Point/Env Spot.
   float2 csLocalShare = float2(0, 0);
