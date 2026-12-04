@@ -558,11 +558,33 @@ if (shader_injection_data.pt_gi_bound > 0.5f) {
     }
     r7.xyzw = volSample.xyzw;
   }
+  // Extended Shadows: per-pixel turn of the point-shadow filter disk, from the IS-FAST volume at t35 that the host pushes
+  // with cs_noise_frame while ext_point_shadow_bound is set; 0.5 (a fixed disk) when the volume is unavailable.
+  const float extPointRotation =
+      (shader_injection_data.ext_point_shadow_bound > 0.5f && shader_injection_data.cs_noise_frame >= 0.0f)
+          ? FalcomSampleISFAST(csIsfastNoise, samPoint_s, uint2(v0.xy), (uint)shader_injection_data.cs_noise_frame,
+                               128.0, 32.0,
+                               shader_injection_data.shadow_isfast_spatial_scale,
+                               shader_injection_data.shadow_isfast_temporal_speed,
+                               shader_injection_data.shadow_isfast_seed_offset,
+                               shader_injection_data.shadow_isfast_texture_loaded)
+          : 0.5;
+  // Extended Shadows: Point Shadow Debug View term (FalcomExtPointShadow).
+  float4 extPointShadowDebug = float4(0, 0, 0, 1);
   r3.z = (int)r1.z & 8;
   csIsCharacter = (r3.z == 0) ? 1.0 : 0.0;
   if (r3.z == 0) {
     if (ptGiValid) r5.x = ptAo;
     if (cortaoCharScale) r5.x = cortaoCharAo;  // CORTAO M9: the game character AO tint and the Char Mask multiply both read r5.x
+    const float charCsm = shadowTexture.SampleLevel(samLinear_s, min(shadowUVClamp_g.xy, v1.xy), 0).x;
+    // Extended Shadows M4.1: the forward character pass lit colorTexture (r0) with every point light at full strength;
+    // scale it by the shadowed share of its lamp term (FalcomExtCharPointShadow), before r0 feeds the AO tint below.
+    // Character shading pixels only (flag bit 0), and not where path-traced direct light replaces the game's lamps.
+    if (((uint)r1.z & 1u) != 0u && !(shader_injection_data.pt_direct_bound > 0.5f && ptGiValid)) {
+      r0.xyz *= FalcomExtCharPointShadow(dynamicLights_g, lightIndices_g, v0.xy, lightTileSizeInv_g, r1.w, r4.xyz, (uint2)r1.xy,
+                                         lerp(chrShadowColor_g, lightColor_g, charCsm * 0.75 + 0.25), extPointRotation,
+                                         extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug);
+    }
     r8.yz = (uint2)r3.xx >> int2(5,10);
     r8.x = r3.x;
     r8.xyz = (int3)r8.xyz & int3(31,31,31);
@@ -593,7 +615,6 @@ if (shader_injection_data.pt_gi_bound > 0.5f) {
       if (shader_injection_data.char_shadow_mode >= 0.5f) {
         r3.z = r3.z * saturate(r5.z);
       }
-      const float charCsm = shadowTexture.SampleLevel(samLinear_s, min(shadowUVClamp_g.xy, v1.xy), 0).x;
       float charSunVis = 1.0f;
       if (shader_injection_data.pt_sun_vis_bound > 0.5f) {
         const float4 v = ptSunVisibility_g.Load(int3(v0.xy, 0));
@@ -897,6 +918,7 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
     o0.w = r0.w;
     o1.xyzw = r2.xyzw;
     o2.xy = r3.xy;
+    if (shader_injection_data.ext_point_shadow_debug > 0.5f) o0.rgb = FalcomExtPointShadowDebugColor(extPointShadowDebug);
     if (shader_injection_data.rtxdi_debug_view > 0.5f) o0.rgb = RtxdiDebugPixel((uint2)v0.xy, rtxdi_debug_consumer);
     return;
   }
@@ -1519,19 +1541,6 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
                                          : shader_injection_data.cs_contact_local_env_spot) > 0.5f;
   const float csLocalPointVis = csLocalPointOn ? 1.0 - csLocalShare.x * csLocalStrength : 1.0;
   const float csLocalSpotVis = csLocalSpotOn ? 1.0 - csLocalShare.y * csLocalStrength : 1.0;
-  // Extended Shadows: per-pixel turn of the point-shadow filter disk, from the IS-FAST volume at t35 that the host pushes
-  // with cs_noise_frame while ext_point_shadow_bound is set; 0.5 (a fixed disk) when the volume is unavailable.
-  const float extPointRotation =
-      (shader_injection_data.ext_point_shadow_bound > 0.5f && shader_injection_data.cs_noise_frame >= 0.0f)
-          ? FalcomSampleISFAST(csIsfastNoise, samPoint_s, uint2(v0.xy), (uint)shader_injection_data.cs_noise_frame,
-                               128.0, 32.0,
-                               shader_injection_data.shadow_isfast_spatial_scale,
-                               shader_injection_data.shadow_isfast_temporal_speed,
-                               shader_injection_data.shadow_isfast_seed_offset,
-                               shader_injection_data.shadow_isfast_texture_loaded)
-          : 0.5;
-  // Extended Shadows: Point Shadow Debug View term (FalcomExtPointShadow).
-  float4 extPointShadowDebug = float4(0, 0, 0, 1);
   uint pt_point_loop_count = min(lightIndices_g[r1.x].pointLightCount, 63u);
   uint pt_spot_loop_count = min(lightIndices_g[r1.x].spotLightCount, 63u);
   if (shader_injection_data.pt_direct_bound > 0.5f && ptGiValid) {

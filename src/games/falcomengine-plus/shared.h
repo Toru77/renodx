@@ -331,8 +331,8 @@ struct ShaderInjectData {
   float ext_point_shadow_light_size;    // Extended Shadows Light Size [0..1] world-unit light radius for Contact Hardening; was reserved_slot_12
   float ext_point_shadow_sample_count;  // Extended Shadows Shadow Samples [4..32] filter taps per light (the blocker search uses half, at least 4); was reserved_slot_13
   float ext_point_shadow_cross_face;  // Extended Shadows Cross-Face Filtering 0/1: filter taps re-project onto the neighbouring cube face; was reserved_slot_14
-  float reserved_slot_15;  // reserved: unused slot kept so later packoffsets do not move
-  float reserved_slot_16;  // reserved: unused slot kept so later packoffsets do not move
+  float ext_char_point_shadow;           // Extended Shadows Character Point Shadows 0/1 (M4): cube shadows on forward-lit characters; was reserved_slot_15
+  float ext_char_point_shadow_strength;  // Extended Shadows Character Strength [0..1]; was reserved_slot_16
   float dynCube_ssr_enabled;                     // 0=off 1=on (simple screen-space SSR)
   float dynCube_ssr_samples;                     // SSR march sample count [4..96], default 16
   float dynCube_ssr_distance;                    // SSR search distance, world units [4..192], default 20
@@ -366,10 +366,10 @@ struct ShaderInjectData {
   float dynCube_ssr_confidence_fallback;       // [0..0.9] AUTO SSR confidence fallback, 0 = today's weighting, higher = low-conf SSR yields to Dynamic sooner
   float dynCube_vertical_offset;               // TEST: vertical tilt of dyn cube lookup, degrees; 0 = no-op, + = slide content down
   float dynCube_worldbox_contrib;
-  float dynCube_reserved_8;
-  float dynCube_reserved_9;
-  float dynCube_reserved_10;
-  float dynCube_reserved_11;
+  float ext_char_point_shadow_bias;             // Extended Shadows Character Bias [0..4] cube texels; was dynCube_reserved_8
+  float ext_char_point_shadow_blur_radius;      // Extended Shadows Character Blur Radius [0..0.5] world units (Fixed Radius); was dynCube_reserved_9
+  float ext_char_point_shadow_light_size;       // Extended Shadows Character Light Size [0..1] world units (Contact Hardening); was dynCube_reserved_10
+  float ext_char_point_shadow_terminator_fade;  // Extended Shadows Character Terminator Fade [0..1] N.L over which a lamp's shadow fades in; 0 = off; was dynCube_reserved_11
   float dynCube_reserved_12;
   float dynCube_capture_soften;              // [0..1] variant soften for global pushes (lighting unaffected), default 0
   float dynCube_global_strength;             // [0..1] variant strength for global pushes (lighting unaffected), default 1

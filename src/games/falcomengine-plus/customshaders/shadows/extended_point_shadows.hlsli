@@ -101,8 +101,12 @@ float3 FalcomCubeShadowTap(Texture2DArray<float> cubeDepth, SamplerState gatherS
 // filters over Blur Radius at the receiver; Contact Hardening (PCSS-lite) searches for blockers over Light Size at the
 // receiver, filters over the penumbra their mean distance gives, and is lit when it finds none.
 // debugAccum (start at float4(0, 0, 0, 1)): rgb sums the colours of the matched slots, a keeps the lowest visibility.
-float FalcomExtPointShadow(float3 lightPos, float3 worldPos, float3 normal, float rotation, FalcomCubeShadowLights lights,
-                           Texture2DArray<float> cubeDepth, SamplerState gatherSampler, inout float4 debugAccum)
+// shadowStrength, shadowBiasTexels, shadowBlurRadius and shadowLightSize are the Shadow Strength, Shadow Bias, Blur Radius
+// and Light Size of the receiver's surface class: FalcomExtPointShadow passes the environment settings,
+// FalcomExtCharPointShadow the character settings.
+float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, float rotation, FalcomCubeShadowLights lights,
+                            Texture2DArray<float> cubeDepth, SamplerState gatherSampler, float shadowStrength,
+                            float shadowBiasTexels, float shadowBlurRadius, float shadowLightSize, inout float4 debugAccum)
 {
   if (shader_injection_data.ext_point_shadow_bound < 0.5f) return 1.0;
   int slot = -1;
@@ -122,7 +126,7 @@ float FalcomExtPointShadow(float3 lightPos, float3 worldPos, float3 normal, floa
   const float3 fromLight = worldPos - light.xyz;
   // A face covers [-major, major] over `resolution` texels, so one texel spans 2 * major / resolution world units here.
   const float texelWorld = 2.0 * max(abs(fromLight.x), max(abs(fromLight.y), abs(fromLight.z))) / resolution;
-  const float biasTexels = max(shader_injection_data.ext_point_shadow_bias, 0.0);
+  const float biasTexels = max(shadowBiasTexels, 0.0);
   // The normal offset lifts the receiver one bias step off its own surface; each filter tap adds its own depth bias.
   const float3 direction = fromLight + normal * (texelWorld * biasTexels);
   const uint face = FalcomCubeMajorFace(direction);
@@ -139,12 +143,12 @@ float FalcomExtPointShadow(float3 lightPos, float3 worldPos, float3 normal, floa
     const uint sampleCount = (uint)clamp(floor(shader_injection_data.ext_point_shadow_sample_count + 0.5), 4.0, 32.0);
     const float angle = rotation * 6.28318531;
     bool blocked = true;
-    float radius = min(max(shader_injection_data.ext_point_shadow_blur_radius, 0.0) / texelWorld, maxRadius);
+    float radius = min(max(shadowBlurRadius, 0.0) / texelWorld, maxRadius);
     if (shader_injection_data.ext_point_shadow_soft_mode >= 0.5f)
     {
       // The search covers Light Size at the receiver: the reach of casters in the receiver-side half of the light path,
       // whose narrow penumbrae are what contact hardening is about.
-      const float lightSize = max(shader_injection_data.ext_point_shadow_light_size, 0.0);
+      const float lightSize = max(shadowLightSize, 0.0);
       const float searchRadius = min(lightSize / texelWorld, maxRadius);
       const bool searchWide = searchRadius >= 0.5;
       const uint searchCount = searchWide ? max(sampleCount / 2u, 4u) : 1u;
@@ -174,12 +178,90 @@ float FalcomExtPointShadow(float3 lightPos, float3 worldPos, float3 normal, floa
         lit += FalcomCubeShadowTap(cubeDepth, gatherSampler, direction, face, texelPosition, tap, filterCount, angle, filterRadius,
                                    (uint)slot, resolution, major, texelWorld, biasTexels, depth).x;
       }
-      visibility = lerp(1.0, lit / (float)filterCount, saturate(shader_injection_data.ext_point_shadow_strength));
+      visibility = lerp(1.0, lit / (float)filterCount, saturate(shadowStrength));
     }
   }
   debugAccum.rgb += kFalcomCubeSlotColors[slot] * 0.5;
   debugAccum.a = min(debugAccum.a, visibility);
   return visibility;
+}
+
+// Environment receivers: FalcomCubePointShadow with the environment Shadow Strength, Shadow Bias, Blur Radius and Light Size.
+float FalcomExtPointShadow(float3 lightPos, float3 worldPos, float3 normal, float rotation, FalcomCubeShadowLights lights,
+                           Texture2DArray<float> cubeDepth, SamplerState gatherSampler, inout float4 debugAccum)
+{
+  return FalcomCubePointShadow(lightPos, worldPos, normal, rotation, lights, cubeDepth, gatherSampler,
+                               shader_injection_data.ext_point_shadow_strength, shader_injection_data.ext_point_shadow_bias,
+                               shader_injection_data.ext_point_shadow_blur_radius,
+                               shader_injection_data.ext_point_shadow_light_size, debugAccum);
+}
+
+// Extended Shadows M4: per-channel factor for a forward-lit character pixel's colour (colorTexture). The forward character
+// shaders (Sora 2nd 0x65816CC6 body and 0x9DC08C52 hair, verified live) add every point light in the pixel's t11/t12 cell
+// as charaColor * falloff (no N.L, no shadow) into L = min(1.1 body | 1.0 hair, sun + points + spots); the toon ramp and
+// specular scale with L, while rim, SH ambient, emissive and fog do not. The factor is
+// min(1, others + shadowed points) / min(1, others + points), others = sunTerm + spots (unshadowed), so light the game
+// already clamps is not removed; 1.0 is the lighter of the two clamps. The including shader declares LightParam and
+// LightIndexData (the game's t11/t12 layouts). Returns 1 when nothing is bound or Character Point Shadows is off.
+float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBuffer<LightIndexData> cells, float2 pixel,
+                                float2 tileSizeInv, float viewZ, float3 worldPos, uint2 normalBits, float3 sunTerm,
+                                float rotation, FalcomCubeShadowLights lights, Texture2DArray<float> cubeDepth,
+                                SamplerState gatherSampler, inout float4 debugAccum)
+{
+  if (shader_injection_data.ext_point_shadow_bound < 0.5f || shader_injection_data.ext_char_point_shadow < 0.5f) return 1.0;
+  // The game's light cell, indexed as the forward shaders do: 32 tiles per row, 8 depth slices of 576 cells.
+  const uint2 tile = (uint2)(tileSizeInv * pixel);
+  const uint row = tile.y << 5;
+  const uint slice = (uint)clamp(cells[tile.x + row].tileDepthInv * -viewZ, 0.0, 7.0);
+  const uint cell = min(slice * 576u + row + tile.x, 4607u);
+  // G-buffer normal bits: x = (azimuth / pi + 1) * 32767.5, y = (z + 1) * 32767.5, as the lighting shaders decode them.
+  const float2 encoded = (float2)normalBits * 3.05180438e-05 - 1.0;
+  float sinAzimuth;
+  float cosAzimuth;
+  sincos(3.14159274 * encoded.x, sinAzimuth, cosAzimuth);
+  const float sinPolar = sqrt(saturate(1.0 - encoded.y * encoded.y));
+  const float3 normal = float3(cosAzimuth * sinPolar, sinAzimuth * sinPolar, encoded.y);
+  const float terminatorFade = max(shader_injection_data.ext_char_point_shadow_terminator_fade, 0.0);
+  float3 points = 0.0;
+  float3 shadowedPoints = 0.0;
+  const uint pointCount = min(cells[cell].pointLightCount, 63u);
+  [loop]
+  for (uint entry = 0u; entry < pointCount; ++entry)
+  {
+    const LightParam lamp = lamps[cells[cell].pointLightIndices[entry]];
+    const float3 toLamp = lamp.pos - worldPos;
+    const float falloff = max(0.0, 1.0 - pow(abs(length(toLamp) * lamp.radiusInv), lamp.attenuation));
+    if (falloff <= 0.0) continue;
+    float visibility = FalcomCubePointShadow(lamp.pos, worldPos, normal, rotation, lights, cubeDepth, gatherSampler,
+                                             shader_injection_data.ext_char_point_shadow_strength,
+                                             shader_injection_data.ext_char_point_shadow_bias,
+                                             shader_injection_data.ext_char_point_shadow_blur_radius,
+                                             shader_injection_data.ext_char_point_shadow_light_size, debugAccum);
+    // Terminator Fade: with no N.L in the game's character lighting, the side facing away from a lamp keeps its light and
+    // the cube there only shows the character's own body; the shadow fades in from N.L = 0 to N.L = terminatorFade.
+    if (terminatorFade > 0.0)
+    {
+      visibility = lerp(1.0, visibility, saturate(dot(normalize(toLamp), normal) / terminatorFade));
+    }
+    points += lamp.charaColor * falloff;
+    shadowedPoints += lamp.charaColor * (falloff * visibility);
+  }
+  if (all(shadowedPoints >= points)) return 1.0;
+  float3 spots = 0.0;
+  const uint spotCount = min(cells[cell].spotLightCount, 63u);
+  [loop]
+  for (uint spotEntry = 0u; spotEntry < spotCount; ++spotEntry)
+  {
+    const LightParam lamp = lamps[cells[cell].spotLightIndices[spotEntry]];
+    const float3 toLamp = lamp.pos - worldPos;
+    const float distance = max(length(toLamp), 1e-4);
+    const float falloff = max(0.0, 1.0 - pow(abs(distance * lamp.radiusInv), lamp.attenuation));
+    const float cone = max(0.0, 1.0 - pow(abs((1.0 - max(0.0, dot(toLamp / distance, lamp.vec))) * lamp.spotAngleInv),
+                                          lamp.attenuationAngle));
+    spots += lamp.charaColor * (falloff * cone);
+  }
+  const float3 others = sunTerm + spots;
+  return min(others + shadowedPoints, 1.0) / max(min(others + points, 1.0), 1e-4);
 }
 
 // Point Shadow Debug View colour from the term FalcomExtPointShadow accumulated (1 = Shadow Mask, 2 = Light Slots).

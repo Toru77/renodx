@@ -289,6 +289,8 @@ ShaderInjectData shader_injection = {
     .ext_point_shadow_light_size = 0.1f,
     .ext_point_shadow_sample_count = 12.f,
     .ext_point_shadow_cross_face = 1.f,
+    .ext_char_point_shadow = 1.f,
+    .ext_char_point_shadow_strength = 0.75f,
     .dynCube_ssr_enabled = 0.f,
     .dynCube_ssr_samples = 16.f,
     .dynCube_ssr_distance = 20.f,
@@ -320,6 +322,10 @@ ShaderInjectData shader_injection = {
     .dynCube_ssr_confidence_fallback = 0.f,
     .dynCube_vertical_offset = 0.f,
     .dynCube_worldbox_contrib = 0.25f,
+    .ext_char_point_shadow_bias = 1.5f,
+    .ext_char_point_shadow_blur_radius = 0.05f,
+    .ext_char_point_shadow_light_size = 0.1f,
+    .ext_char_point_shadow_terminator_fade = 0.25f,
     .dynCube_capture_soften = 0.f,
     .dynCube_global_strength = 1.f,
     .dynCube_ssr_replacement = 0.f,
@@ -17935,8 +17941,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .label = "Point Light Shadows",
         .section = "Extended Shadows",
         .tooltip = "Applies the cube shadow maps to the point lights they were rendered for, in the lighting pass (environment "
-                   "surfaces; characters are lit in their own pass). Off = vanilla lighting; the cube maps keep updating, so "
-                   "turning it back on is instant.",
+                   "surfaces; characters through Character Point Shadows). Off = vanilla lighting; the cube maps keep updating, "
+                   "so turning it back on is instant.",
         .labels = {"Off", "On"},
         .is_enabled = extended_shadows_cube_on,
         .is_visible = extended_shadows_apply_visible,
@@ -18045,6 +18051,101 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_enabled = extended_shadows_apply_on,
         .is_visible = extended_shadows_apply_visible,
     });
+    const auto extended_shadows_character_on = [extended_shadows_apply_on]() {
+      return extended_shadows_apply_on() && shader_injection.ext_char_point_shadow >= 0.5f;
+    };
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCharPointShadows",
+        .binding = &shader_injection.ext_char_point_shadow,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Character Point Shadows",
+        .section = "Extended Shadows",
+        .tooltip = "Applies the cube shadows to characters. The game lights them in their own pass with every point light at "
+                   "full strength; the lighting pass recomputes that lamp light and darkens the character by the share the "
+                   "cube shadows remove. Off automatically where path-traced direct lighting replaces the game's lamps.",
+        .labels = {"Off", "On"},
+        .is_enabled = extended_shadows_apply_on,
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCharStrength",
+        .binding = &shader_injection.ext_char_point_shadow_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.75f,
+        .label = "Character Strength",
+        .section = "Extended Shadows",
+        .tooltip = "How much of a point light the cube shadow removes from characters. The ratio also dims the character's "
+                   "rim, ambient and glow, so values below 1 look more natural. 0 = no shadow.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = extended_shadows_character_on,
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCharLightSize",
+        .binding = &shader_injection.ext_char_point_shadow_light_size,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.1f,
+        .label = "Character Light Size",
+        .section = "Extended Shadows",
+        .tooltip = "Light radius in world units for shadows on characters (Contact Hardening). 0 = hard edges.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = [extended_shadows_character_on]() {
+          return extended_shadows_character_on() && shader_injection.ext_point_shadow_soft_mode >= 0.5f;
+        },
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCharBlurRadius",
+        .binding = &shader_injection.ext_char_point_shadow_blur_radius,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.05f,
+        .label = "Character Blur Radius",
+        .section = "Extended Shadows",
+        .tooltip = "Blur radius in world units for shadows on characters (Fixed Radius). 0 = hard edges.",
+        .min = 0.f,
+        .max = 0.5f,
+        .format = "%.3f",
+        .is_enabled = [extended_shadows_character_on]() {
+          return extended_shadows_character_on() && shader_injection.ext_point_shadow_soft_mode < 0.5f;
+        },
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCharBias",
+        .binding = &shader_injection.ext_char_point_shadow_bias,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.5f,
+        .label = "Character Bias",
+        .section = "Extended Shadows",
+        .tooltip = "Normal offset and depth bias in cube texels for shadows on characters. Raise it if faces or clothes show "
+                   "speckles or stripes; lower it if shadows detach from their casters.",
+        .min = 0.f,
+        .max = 4.f,
+        .format = "%.2f",
+        .is_enabled = extended_shadows_character_on,
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCharTerminatorFade",
+        .binding = &shader_injection.ext_char_point_shadow_terminator_fade,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.25f,
+        .label = "Character Terminator Fade",
+        .section = "Extended Shadows",
+        .tooltip = "The game lights characters on the side facing away from a lamp too, where the cube only shows the "
+                   "character's own body. A lamp's shadow fades in from surfaces at right angles to it (N.L 0) to N.L of this "
+                   "value. 0 = no fade (hard self-shadow line).",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = extended_shadows_character_on,
+        .is_visible = extended_shadows_apply_visible,
+    });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowPointDebug",
         .binding = &shader_injection.ext_point_shadow_debug,
@@ -18054,7 +18155,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .section = "Extended Shadows",
         .tooltip = "Shadow Mask: white = lit, black = shadowed by a cube light, navy = no cube light reaches the surface (or "
                    "nothing is bound). Light Slots: red, green, blue, yellow, magenta, cyan, orange, white = slots 0-7 reach the "
-                   "surface (mixed where several do). Characters keep their normal colour.",
+                   "surface (mixed where several do). Character pixels show the same colours for Character Point Shadows (navy "
+                   "where it does not apply).",
         .labels = {"Off", "Shadow Mask", "Light Slots"},
         .is_enabled = extended_shadows_apply_on,
         .is_visible = extended_shadows_apply_visible,
