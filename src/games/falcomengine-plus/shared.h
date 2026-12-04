@@ -330,7 +330,7 @@ struct ShaderInjectData {
   float ext_point_shadow_soft_mode;     // Extended Shadows Softness Mode: 0 Fixed Radius, 1 Contact Hardening (PCSS-lite); was reserved_slot_11
   float ext_point_shadow_light_size;    // Extended Shadows Light Size [0..1] world-unit light radius for Contact Hardening; was reserved_slot_12
   float ext_point_shadow_sample_count;  // Extended Shadows Shadow Samples [4..32] filter taps per light (the blocker search uses half, at least 4); was reserved_slot_13
-  float reserved_slot_14;  // reserved: unused slot kept so later packoffsets do not move
+  float ext_point_shadow_cross_face;  // Extended Shadows Cross-Face Filtering 0/1: filter taps re-project onto the neighbouring cube face; was reserved_slot_14
   float reserved_slot_15;  // reserved: unused slot kept so later packoffsets do not move
   float reserved_slot_16;  // reserved: unused slot kept so later packoffsets do not move
   float dynCube_ssr_enabled;                     // 0=off 1=on (simple screen-space SSR)

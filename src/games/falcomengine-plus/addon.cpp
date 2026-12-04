@@ -288,6 +288,7 @@ ShaderInjectData shader_injection = {
     .ext_point_shadow_soft_mode = 1.f,
     .ext_point_shadow_light_size = 0.1f,
     .ext_point_shadow_sample_count = 12.f,
+    .ext_point_shadow_cross_face = 1.f,
     .dynCube_ssr_enabled = 0.f,
     .dynCube_ssr_samples = 16.f,
     .dynCube_ssr_distance = 20.f,
@@ -17897,8 +17898,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 0.2f,
         .label = "Light Clearance",
         .section = "Extended Shadows",
-        .tooltip = "World units around each light in which casters are ignored, so the lamp's own bulb, glass and housing do "
-                   "not shadow its light. A change rebuilds the cube maps once it has held for half a second.",
+        .tooltip = "Radius in world units of a sphere around each light: casters inside it are ignored (whole triangles skipped, "
+                   "crossing triangles cut per pixel) and surfaces inside it stay lit, so the lamp's own bulb, glass and housing "
+                   "do not shadow its light. A change rebuilds the cube maps once it has held for half a second.",
         .min = 0.f,
         .max = 1.f,
         .format = "%.2f",
@@ -17995,6 +17997,19 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .min = 4.f,
         .max = 32.f,
         .format = "%d",
+        .is_enabled = extended_shadows_apply_on,
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowPointCrossFace",
+        .binding = &shader_injection.ext_point_shadow_cross_face,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Cross-Face Filtering",
+        .section = "Extended Shadows",
+        .tooltip = "On: filter taps near a cube face edge continue onto the neighbouring face, so soft shadows stay smooth "
+                   "across the face seams. Off: taps are held on the receiver's face (the M2 filter).",
+        .labels = {"Off", "On"},
         .is_enabled = extended_shadows_apply_on,
         .is_visible = extended_shadows_apply_visible,
     });

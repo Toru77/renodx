@@ -31,8 +31,10 @@
 // filter that slot's faces with customshaders/shadows/extended_point_shadows.hlsli. OnLightingDrawn restores the game's
 // bindings after the draw.
 // M2.1: Cube Resolution, Local Light Budget (active light slots, at most MAX_CUBE_LIGHTS; the fan-out shader is compiled
-// with one GS instance per slot) and Light Clearance (the near plane, so a lamp's own fixture casts nothing) are applied
-// by rebuilding every cube resource once a changed value has held for CUBE_SETTINGS_SETTLE_FRAMES presents.
+// with one GS instance per slot) and Light Clearance are applied by rebuilding every cube resource once a changed value
+// has held for CUBE_SETTINGS_SETTLE_FRAMES presents. M3.0: Light Clearance is a sphere around each lamp, separate from
+// the near plane: the fan-out shader skips triangles inside it, CubeClearancePS discards the fragments of triangles that
+// cross it, and the lighting shaders leave receivers inside it lit, so a lamp's own fixture casts nothing.
 // Depth is standard D3D cube addressing with a per-light perspective depth: depth = A + B / major_axis_distance,
 // A = far / (far - near), B = -far * near / (far - near), far = light radius at assignment, cleared to 1, LESS.
 // Cube GPU Timing (off by default) samples one frame in GPU_TIMING_INTERVAL with whole-frame, shadow-span and cube
@@ -128,8 +130,8 @@ inline constexpr uint32_t CUBE_KEEP_MISSED_READBACKS = 6u;
 inline constexpr float CUBE_MATCH_DISTANCE = 0.05f;
 // A slot whose light is found within this distance of its old position follows it and is cleared.
 inline constexpr float CUBE_MOVE_DISTANCE = 2.f;
-// Near plane = max(radius * CUBE_NEAR_RATIO, CUBE_MIN_NEAR, Light Clearance); a light needs radius > 2 * max(CUBE_MIN_NEAR,
-// Light Clearance).
+// Near plane = max(radius * CUBE_NEAR_RATIO, CUBE_MIN_NEAR); Light Clearance is a separate sphere (M3.0). A light needs
+// radius > 2 * max(CUBE_MIN_NEAR, Light Clearance).
 inline constexpr float CUBE_NEAR_RATIO = 0.02f;
 inline constexpr float CUBE_MIN_NEAR = 0.05f;
 // M2: pixel-stage registers of the cube shadows in the Sora 1st and Sora 2nd lighting shaders, which declare them. No
@@ -471,15 +473,17 @@ inline GpuTimingPublishedState g_gpu_timing_published;
 static_assert(MAX_CUBE_LIGHTS == 8u && CUBE_PREVIEW_TILE == 256u, "CUBE_SHADER_SOURCE hard-codes 8 light records and 256-texel preview tiles");
 
 // b0 of both cube shaders: per light (xyz position, radius = far plane) and (A, B, near, match distance squared); preview
-// (slot, resolution). M2 binds the same buffer at LIGHTING_CUBE_LIGHTS_REGISTER; extended_point_shadows.hlsli mirrors it
-// as FalcomCubeShadowLights, and its FalcomCubeFaceCoordinates mirrors FaceCoordinates below.
+// (slot, resolution); clearance (Light Clearance, its square). M2 binds the same buffer at LIGHTING_CUBE_LIGHTS_REGISTER;
+// extended_point_shadows.hlsli mirrors it as FalcomCubeShadowLights, and its FalcomCubeFaceCoordinates mirrors
+// FaceCoordinates below.
 // b1 of the fan-out shader is one of g_cube.slot_mask_constants: x = the light slots the draw renders into.
 struct CubeLightConstants {
   std::array<std::array<float, 4>, MAX_CUBE_LIGHTS> position_radius = {};
   std::array<std::array<float, 4>, MAX_CUBE_LIGHTS> depth = {};
   std::array<uint32_t, 4> preview = {};
+  std::array<float, 4> clearance = {};
 };
-static_assert(sizeof(CubeLightConstants) == 272u, "CubeLightConstants mirrors cbuffer CubeLights");
+static_assert(sizeof(CubeLightConstants) == 288u, "CubeLightConstants mirrors cbuffer CubeLights");
 
 inline constexpr const char CUBE_SHADER_SOURCE[] = R"hlsl(
 cbuffer CubeLights : register(b0)
@@ -487,6 +491,7 @@ cbuffer CubeLights : register(b0)
   float4 g_light_position_radius[8];
   float4 g_light_depth[8];
   uint4 g_preview;
+  float4 g_clearance;
 };
 
 cbuffer CubeSlotMask : register(b1)
@@ -502,6 +507,8 @@ struct FanoutInput
 struct FanoutOutput
 {
   float4 position : SV_Position;
+  float3 from_light : TEXCOORD0;
+  nointerpolation float clearance_squared : TEXCOORD1;
   uint slice : SV_RenderTargetArrayIndex;
 };
 
@@ -552,6 +559,14 @@ void CubeFanoutGS(triangle FanoutInput input[3], uint slot : SV_GSInstanceID, in
   {
     return;
   }
+  // Light Clearance: the sphere is convex, so a triangle with all three corners inside it is entirely inside and skipped.
+  // CubeClearancePS discards the inside part of a triangle that crosses it.
+  const float clearance_squared = g_clearance.y;
+  if (dot(direction[0], direction[0]) <= clearance_squared && dot(direction[1], direction[1]) <= clearance_squared
+      && dot(direction[2], direction[2]) <= clearance_squared)
+  {
+    return;
+  }
   const float4 depth = g_light_depth[slot];
   [unroll]
   for (uint face = 0u; face < 6u; ++face)
@@ -575,10 +590,24 @@ void CubeFanoutGS(triangle FanoutInput input[3], uint slot : SV_GSInstanceID, in
     {
       FanoutOutput output;
       output.position = clip[corner];
+      output.from_light = direction[corner];
+      output.clearance_squared = clearance_squared;
       output.slice = slot * 6u + face;
       stream.Append(output);
     }
     stream.RestartStrip();
+  }
+}
+
+// Bound with the fan-out shader while Light Clearance > 0. It reads no resources: the GS passes the offset from the light
+// (linear in world space, so perspective-correct interpolation is exact) and the clearance squared. SV_Position is
+// declared so the inputs line up with the GS output registers.
+void CubeClearancePS(float4 position : SV_Position, float3 from_light : TEXCOORD0,
+                     nointerpolation float clearance_squared : TEXCOORD1)
+{
+  if (dot(from_light, from_light) <= clearance_squared)
+  {
+    discard;
   }
 }
 
@@ -702,6 +731,7 @@ struct CubeState {
   ID3D11DeviceContext1* context1 = nullptr;
   ID3D11GeometryShader* fanout_shader = nullptr;
   ID3D11ComputeShader* preview_shader = nullptr;
+  ID3D11PixelShader* clearance_shader = nullptr;
   std::array<ID3D11Texture2D*, CUBE_LAYER_COUNT> depth_textures = {};
   std::array<ID3D11DepthStencilView*, CUBE_LAYER_COUNT> depth_views = {};
   // Six-slice views of the static layer: clearing one slot never touches another slot's faces.
@@ -771,6 +801,7 @@ inline void ReleaseCubeResources() {
   release(g_cube.context1);
   release(g_cube.fanout_shader);
   release(g_cube.preview_shader);
+  release(g_cube.clearance_shader);
   for (uint32_t layer = 0u; layer < CUBE_LAYER_COUNT; ++layer) {
     release(g_cube.depth_views[layer]);
     release(g_cube.depth_textures[layer]);
@@ -1282,7 +1313,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       context->VSSetConstantBuffers(shadow_slot, 1u, &g_cube.identity_shadow_constants);
       context->GSSetShader(g_cube.fanout_shader, nullptr, 0u);
       context->GSSetConstantBuffers(0u, 2u, cube_geometry_constants.data());
-      context->PSSetShader(nullptr, nullptr, 0u);
+      context->PSSetShader((g_cube.applied.light_clearance > 0.f ? g_cube.clearance_shader : nullptr), nullptr, 0u);
       context->OMSetRenderTargets(0u, nullptr, g_cube.depth_views[(array_target ? CUBE_LAYER_FINAL : CUBE_LAYER_STATIC)]);
       context->RSSetViewports(1u, &cube_viewport);
       context->RSSetState(g_cube.rasterizer);
@@ -2104,7 +2135,7 @@ inline void OnPresent(
                 .record_index = light.index,
                 .position = light.position,
                 .radius = light.radius,
-                .near_distance = std::max({light.radius * CUBE_NEAR_RATIO, CUBE_MIN_NEAR, g_cube.applied.light_clearance}),
+                .near_distance = std::max(light.radius * CUBE_NEAR_RATIO, CUBE_MIN_NEAR),
                 .distance = light.distance,
                 .assigned_frame = g_render.frame_serial,
                 .clear_pending = true,
@@ -2321,8 +2352,12 @@ inline void OnPresent(
         return SUCCEEDED(result);
       };
       ID3DBlob* fanout_code = nullptr;
+      ID3DBlob* clearance_code = nullptr;
       ID3DBlob* preview_code = nullptr;
       bool ok = compile("CubeFanoutGS", "gs_5_0", &fanout_code);
+      if (ok) {
+        ok = compile("CubeClearancePS", "ps_5_0", &clearance_code);
+      }
       if (ok) {
         ok = compile("CubePreviewCS", "cs_5_0", &preview_code);
       }
@@ -2332,15 +2367,19 @@ inline void OnPresent(
                    "CreateGeometryShader");
       }
       if (ok) {
+        ok = check(native_device->CreatePixelShader(clearance_code->GetBufferPointer(), clearance_code->GetBufferSize(), nullptr,
+                                                    &g_cube.clearance_shader),
+                   "CreatePixelShader");
+      }
+      if (ok) {
         ok = check(native_device->CreateComputeShader(preview_code->GetBufferPointer(), preview_code->GetBufferSize(), nullptr,
                                                       &g_cube.preview_shader),
                    "CreateComputeShader");
       }
-      if (fanout_code != nullptr) {
-        fanout_code->Release();
-      }
-      if (preview_code != nullptr) {
-        preview_code->Release();
+      for (auto* code : {fanout_code, clearance_code, preview_code}) {
+        if (code != nullptr) {
+          code->Release();
+        }
       }
       // TEXTURECUBE lets M2 view the same resource as a TextureCubeArray.
       const D3D11_TEXTURE2D_DESC depth_desc = {
@@ -2589,6 +2628,8 @@ inline void OnPresent(
                                     CUBE_MATCH_DISTANCE * CUBE_MATCH_DISTANCE};
         }
         constants.preview = {preview_slot, g_cube.applied.resolution, 0u, 0u};
+        constants.clearance = {g_cube.applied.light_clearance, g_cube.applied.light_clearance * g_cube.applied.light_clearance,
+                               0.f, 0.f};
         context->UpdateSubresource(g_cube.light_constants, 0u, nullptr, &constants, 0u, 0u);
         g_cube.uploaded_preview_slot = preview_slot;
         g_cube.slots_changed = false;
