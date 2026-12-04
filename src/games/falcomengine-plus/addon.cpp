@@ -17913,8 +17913,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "How many nearby point lights get a cube shadow map at once. Each light adds geometry-shader work to every "
                    "re-drawn shadow caster and video memory (16 lights: 96 MiB at 512, 384 MiB at 1024; 32 lights: twice "
                    "that). Above 32 lights Cube Resolution is capped at 512 (64 lights: 384 MiB) and casters for lights 33 "
-                   "and up are re-drawn a second time. Lights in view keep their maps; a new light takes a free map or the "
-                   "one whose light has been out of view longest. A change rebuilds the cube maps once it has held for half a second.",
+                   "and up are re-drawn a second time. A new light takes a free map, or the map of the light farthest beyond "
+                   "its radius (in view or not) when it is at least 5 units nearer; lights out of view keep their maps until "
+                   "then, and a moving light's map is freed soon after it leaves. A change rebuilds the cube maps once it has "
+                   "held for half a second.",
         .min = 1.f,
         .max = static_cast<float>(falcom_extended_shadows::MAX_CUBE_LIGHTS),
         .format = "%d",
@@ -18204,6 +18206,20 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .format = "%.2f",
         .is_enabled = extended_shadows_character_on,
         .is_visible = extended_shadows_char_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCharKaiLampShare",
+        .binding = &shader_injection.ext_char_point_shadow_kai_lamp_share,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "Character Lamp Shadow Over Sun",
+        .section = "Extended Shadows",
+        .tooltip = "Kai lights characters with the stronger of the sun and the lamps, so a lamp's shadow only shows where the "
+                   "lamps are brighter than the sun. On: each lamp removes its share of sun plus lamps, so close lamps cast "
+                   "shadows in daylight while faint ones barely do. Never lighter than Off.",
+        .labels = {"Off", "On"},
+        .is_enabled = extended_shadows_character_on,
+        .is_visible = []() { return IsKai(); },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "ExtShadowPointDebug",

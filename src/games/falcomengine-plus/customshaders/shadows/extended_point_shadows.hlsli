@@ -242,7 +242,8 @@ float FalcomExtPointShadow(float3 lightPos, float3 worldPos, float3 normal, floa
 // already clamps is not removed; 1.0 is the lighter of the two clamps. The including shader declares LightParam and
 // LightIndexData (the game's t11/t12 layouts). Returns 1 when nothing is bound or Character Point Shadows is off.
 // Kai character lighting (verified live on Kai character PS 0x9251B251) instead sums min(max(0.8 * (spots + points), sunTerm), 1.1),
-// so kaiLampMix selects that term.
+// so kaiLampMix selects that term; there a lamp shadow shows only where the lamps beat sunTerm, unless Character Lamp Shadow
+// Over Sun is on.
 float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBuffer<LightIndexData> cells, float2 pixel,
                                 float2 tileSizeInv, float viewZ, float3 worldPos, uint2 normalBits, float3 sunTerm,
                                 float rotation, FalcomCubeShadowLights lights, Texture2DArray<float> cubeDepth,
@@ -302,7 +303,13 @@ float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBu
   }
   const float3 others = sunTerm + spots;
   if (kaiLampMix) {
-    return min(max(0.8 * (spots + shadowedPoints), sunTerm), 1.1) / max(min(max(0.8 * (spots + points), sunTerm), 1.1), 1e-4);
+    const float3 lampLight = min(0.8 * (spots + points), 1.1);
+    const float3 shadowedLampLight = min(0.8 * (spots + shadowedPoints), 1.1);
+    const float3 gameMix = min(max(shadowedLampLight, sunTerm), 1.1) / max(min(max(lampLight, sunTerm), 1.1), 1e-4);
+    if (shader_injection_data.ext_char_point_shadow_kai_lamp_share < 0.5f) return gameMix;
+    // Lamp Shadow Over Sun: each lamp removes its additive share of sun + lamps, so a faint lamp barely darkens a sunlit
+    // character; never lighter than the game's mix.
+    return min(gameMix, (sunTerm + shadowedLampLight) / max(sunTerm + lampLight, 1e-4));
   }
   return min(others + shadowedPoints, 1.0) / max(min(others + points, 1.0), 1e-4);
 }

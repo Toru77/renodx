@@ -67,8 +67,10 @@
 #include <format>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -146,13 +148,18 @@ inline constexpr uint32_t CUBE_PREVIEW_WIDTH = CUBE_PREVIEW_TILE * 3u;
 inline constexpr uint32_t CUBE_PREVIEW_HEIGHT = CUBE_PREVIEW_TILE * 2u;
 // cb_shadow is 80 bytes in every dumped light-view shader: shadowViewProj_g (c0-c3) and shadowAlphaTestEnable_g (c4).
 inline constexpr uint32_t CUBE_SHADOW_CB_BYTES = 80u;
-// Candidate lights: point lights in screen tiles unshadowed by the game. Any candidate can take a free slot at any
-// distance. The game's t11/t12 list only lamps that touch the view, so a slot whose light is missing from a readback is
-// retained, static faces and all, until evicted; when the budget is full, a new light evicts the retained slot missing
-// longest. A slot whose light is in view is never taken (M3.6).
+// Candidate lights: point lights in screen tiles unshadowed by the game. The game's t11/t12 list only lamps that touch the
+// view, so a slot whose light is missing from a readback is retained, static faces and all (M3.6). A light takes a free
+// slot at any distance; with the budget full it takes the slot with the largest gap (distance - radius), in view or
+// retained, when its own gap is at least CUBE_REPLACE_MARGIN smaller (M5.4).
 inline constexpr float CUBE_MATCH_DISTANCE = 0.05f;
 // A slot whose light is found within this distance of its old position follows it and is cleared.
 inline constexpr float CUBE_MOVE_DISTANCE = 2.f;
+// M5.4: replacement hysteresis in world units (see the candidate comment above).
+inline constexpr float CUBE_REPLACE_MARGIN = 5.f;
+// M5.4: a slot missed in earlier readbacks follows only a light of its own radius (within CUBE_MATCH_DISTANCE); a slot that
+// ever followed a moving light is released after this many readbacks without it.
+inline constexpr uint32_t CUBE_MOVING_RELEASE_READBACKS = 4u;
 // Near plane = max(radius * CUBE_NEAR_RATIO, CUBE_MIN_NEAR); Light Clearance is a separate sphere (M3.0). A light needs
 // radius > 2 * max(CUBE_MIN_NEAR, Light Clearance).
 inline constexpr float CUBE_NEAR_RATIO = 0.02f;
@@ -353,10 +360,17 @@ struct LightStats {
   float average_points_per_nonempty_tile = 0.f;
   std::array<uint32_t, 3> points_within = {};
   uint32_t moved_points = 0u;
+  // M5.4: lit records (radius > 0, colour > 0) in no t12 tile, those behind the camera by more than their radius, and the
+  // nearest one's distance.
+  uint32_t off_tile_lit_records = 0u;
+  uint32_t off_tile_behind_camera = 0u;
+  float off_tile_nearest = std::numeric_limits<float>::infinity();
   bool scene_valid = false;
   int32_t cascade_count = 0;
   std::array<float, 3> split_distance = {};
   std::array<float, 3> camera_position = {};
+  // The view z axis in world space; the camera looks down -z.
+  std::array<float, 3> camera_back = {};
   std::vector<ListedLight> nearest;
   std::vector<ListedLight> brightest;
 };
@@ -707,6 +721,8 @@ struct CubeSlot {
   float distance = 0.f;
   uint64_t assigned_frame = 0u;
   uint32_t missed_readbacks = 0u;
+  // Set when the slot followed its light to a new position (M5.4).
+  bool moving = false;
   bool clear_pending = false;
   uint32_t static_source_count = 0u;
   std::array<CubeStaticSource, CUBE_MAX_STATIC_SOURCES> static_sources = {};
@@ -803,6 +819,7 @@ struct CubeState {
   uint32_t assignment_changes = 0u;
   uint32_t slot_clears = 0u;
   uint32_t evictions = 0u;
+  uint32_t releases = 0u;
   uint32_t uploaded_preview_slot = 0u;
   std::vector<CubeTarget> targets;
   CubeFrameStats frame;
@@ -828,6 +845,7 @@ struct CubeSnapshot {
   uint32_t assignment_changes = 0u;
   uint32_t slot_clears = 0u;
   uint32_t evictions = 0u;
+  uint32_t releases = 0u;
   std::vector<CubeTarget> targets;
   uint64_t preview_view = 0u;
   uint32_t preview_slot = 0u;
@@ -2152,9 +2170,13 @@ inline void OnPresent(
           std::memcpy(stats.split_distance.data(), scene_base + slot.layout.split_distance_offset,
                       sizeof(float) * slot.layout.split_distance_count);
           // viewInv_g is column-major: the camera position (_m30, _m31, _m32) is the w of its first three registers.
+          // Its view z axis is their z.
           std::memcpy(&stats.camera_position[0], scene_base + slot.layout.view_inverse_offset + 12u, sizeof(float));
           std::memcpy(&stats.camera_position[1], scene_base + slot.layout.view_inverse_offset + 28u, sizeof(float));
           std::memcpy(&stats.camera_position[2], scene_base + slot.layout.view_inverse_offset + 44u, sizeof(float));
+          std::memcpy(&stats.camera_back[0], scene_base + slot.layout.view_inverse_offset + 8u, sizeof(float));
+          std::memcpy(&stats.camera_back[1], scene_base + slot.layout.view_inverse_offset + 24u, sizeof(float));
+          std::memcpy(&stats.camera_back[2], scene_base + slot.layout.view_inverse_offset + 40u, sizeof(float));
         }
         std::vector<std::array<float, 3>> positions(stats.record_count);
         std::vector<ListedLight> point_lights;
@@ -2164,6 +2186,15 @@ inline void OnPresent(
           const float color_max = std::max({record.color[0], record.color[1], record.color[2]});
           if (record.radius > 0.f && color_max > 0.f) {
             stats.lit_records += 1u;
+            if (referenced[light_index] == 0u && stats.scene_valid) {
+              const std::array<float, 3> offset = {record.pos[0] - stats.camera_position[0], record.pos[1] - stats.camera_position[1],
+                                                   record.pos[2] - stats.camera_position[2]};
+              stats.off_tile_lit_records += 1u;
+              if (offset[0] * stats.camera_back[0] + offset[1] * stats.camera_back[1] + offset[2] * stats.camera_back[2] > record.radius) {
+                stats.off_tile_behind_camera += 1u;
+              }
+              stats.off_tile_nearest = std::min(stats.off_tile_nearest, std::hypot(offset[0], offset[1], offset[2]));
+            }
           }
           if ((referenced[light_index] & 2u) != 0u) {
             stats.spot_lights += 1u;
@@ -2202,11 +2233,12 @@ inline void OnPresent(
               .position = {record.pos[0], record.pos[1], record.pos[2]},
           });
         }
-        // Extended Shadows M1.1/M3.1: cube light selection from the newest readback. A slot keeps its light (position within
-        // CUBE_MATCH_DISTANCE; the far plane stays the radius at assignment), follows it when it moves up to CUBE_MOVE_DISTANCE
-        // (only a light seen in the previous readback can move), and is retained while its light is missing, at any distance,
-        // until evicted. A light enters a free slot of the Local Light Budget at any distance, or evicts the retained slot
-        // missing longest; a slot whose light is in view is never taken. Assigning or moving a slot clears only its faces.
+        // Extended Shadows M1.1/M3.1/M5.4: cube light selection from the newest readback. A slot keeps its light (position
+        // within CUBE_MATCH_DISTANCE; the far plane stays the radius at assignment), else follows the nearest light within
+        // CUBE_MOVE_DISTANCE, slots seen last readback first (once missed, only a light of its own radius). A missed slot is
+        // retained until taken, or released after CUBE_MOVING_RELEASE_READBACKS readbacks if it ever moved. A light takes a
+        // free slot of the Local Light Budget at any distance, or the occupied slot with the largest gap (distance - radius)
+        // when its own gap is at least CUBE_REPLACE_MARGIN smaller. Assigning or moving a slot clears only its faces.
         if (g_cube.created && stats.scene_valid && slot.frame_serial >= g_render.lights.frame_serial) {
           std::vector<ListedLight> candidates;
           for (const auto& light : point_lights) {
@@ -2215,10 +2247,12 @@ inline void OnPresent(
                 || !std::isfinite(light.distance)) continue;
             candidates.push_back(light);
           }
-          std::ranges::sort(candidates, [](const ListedLight& left, const ListedLight& right) {
-            const float left_gap = std::max(left.distance - left.radius, 0.f);
-            const float right_gap = std::max(right.distance - right.radius, 0.f);
+          const auto gap = [](float distance, float radius) { return std::max(distance - radius, 0.f); };
+          std::ranges::sort(candidates, [&](const ListedLight& left, const ListedLight& right) {
+            const float left_gap = gap(left.distance, left.radius);
+            const float right_gap = gap(right.distance, right.radius);
             if (left_gap != right_gap) return left_gap < right_gap;
+            if (left.distance != right.distance) return left.distance < right.distance;
             return left.color_max * left.radius > right.color_max * right.radius;
           });
           const auto assigned_slot = [](const ListedLight& light) {
@@ -2252,35 +2286,50 @@ inline void OnPresent(
             kept[slot_index] = true;
             candidates.erase(match);
           }
-          for (uint32_t slot_index = 0u; slot_index < MAX_CUBE_LIGHTS; ++slot_index) {
+          std::array<uint32_t, MAX_CUBE_LIGHTS> follow_order = {};
+          std::iota(follow_order.begin(), follow_order.end(), 0u);
+          std::ranges::stable_sort(follow_order, std::less{},
+                                   [](uint32_t slot_index) { return g_cube.slots[slot_index].missed_readbacks; });
+          for (const uint32_t slot_index : follow_order) {
             CubeSlot& cube_slot = g_cube.slots[slot_index];
             if (!cube_slot.active || kept[slot_index]) continue;
-            if (cube_slot.missed_readbacks == 0u) {
-              const auto moved = std::ranges::find_if(candidates, [&](const ListedLight& light) {
-                return distance_to(light, cube_slot) <= CUBE_MOVE_DISTANCE;
-              });
-              if (moved != candidates.end()) {
-                cube_slot = assigned_slot(*moved);
-                candidates.erase(moved);
-                assignment_changed = true;
-                continue;
-              }
+            const auto move_distance = [&](const ListedLight& light) {
+              return (cube_slot.missed_readbacks == 0u || std::abs(light.radius - cube_slot.radius) <= CUBE_MATCH_DISTANCE)
+                         ? distance_to(light, cube_slot)
+                         : std::numeric_limits<float>::infinity();
+            };
+            const auto moved = std::ranges::min_element(candidates, std::less{}, move_distance);
+            if (moved != candidates.end() && move_distance(*moved) <= CUBE_MOVE_DISTANCE) {
+              cube_slot = assigned_slot(*moved);
+              cube_slot.moving = true;
+              candidates.erase(moved);
+              assignment_changed = true;
+              continue;
             }
             cube_slot.missed_readbacks += 1u;
+            if (cube_slot.moving && cube_slot.missed_readbacks >= CUBE_MOVING_RELEASE_READBACKS) {
+              cube_slot = CubeSlot{};
+              g_cube.releases += 1u;
+              assignment_changed = true;
+              continue;
+            }
             cube_slot.distance = std::hypot(cube_slot.position[0] - stats.camera_position[0],
                                             cube_slot.position[1] - stats.camera_position[1],
                                             cube_slot.position[2] - stats.camera_position[2]);
           }
+          const auto budget_end = g_cube.slots.begin() + g_cube.applied.light_budget;
           for (const auto& light : candidates) {
-            const auto budget_end = g_cube.slots.begin() + g_cube.applied.light_budget;
             auto target_slot = std::ranges::find(g_cube.slots.begin(), budget_end, false, &CubeSlot::active);
             if (target_slot == budget_end) {
-              // Full budget: the retained slot missing longest (the farthest on a tie) gives way; slots in view are kept.
-              target_slot = std::ranges::max_element(g_cube.slots.begin(), budget_end, [](const CubeSlot& left, const CubeSlot& right) {
-                if (left.missed_readbacks != right.missed_readbacks) return left.missed_readbacks < right.missed_readbacks;
-                return left.distance < right.distance;
+              // Full budget: the slot with the largest gap (missed longest on a tie) gives way to a light whose gap is at least
+              // CUBE_REPLACE_MARGIN smaller. Candidates come in gap order, so when this one cannot, no later one can.
+              target_slot = std::ranges::max_element(g_cube.slots.begin(), budget_end, [&](const CubeSlot& left, const CubeSlot& right) {
+                const float left_gap = gap(left.distance, left.radius);
+                const float right_gap = gap(right.distance, right.radius);
+                if (left_gap != right_gap) return left_gap < right_gap;
+                return left.missed_readbacks < right.missed_readbacks;
               });
-              if (target_slot->missed_readbacks == 0u) break;
+              if (gap(light.distance, light.radius) + CUBE_REPLACE_MARGIN >= gap(target_slot->distance, target_slot->radius)) break;
               g_cube.evictions += 1u;
             }
             *target_slot = assigned_slot(light);
@@ -2782,6 +2831,7 @@ inline void OnPresent(
           .assignment_changes = g_cube.assignment_changes,
           .slot_clears = g_cube.slot_clears,
           .evictions = g_cube.evictions,
+          .releases = g_cube.releases,
           .targets = g_cube.targets,
           .preview_view = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_cube.preview_view)),
           .preview_slot = g_cube.uploaded_preview_slot,
@@ -3077,6 +3127,8 @@ inline bool DrawTelemetryPanel() {
     std::format_to(out, "[Lights] point lights within {:.0f}/{:.0f}/{:.0f} units of the camera {}/{}/{}, moved since previous readback {}\n",
                    NEAR_DISTANCES[0], NEAR_DISTANCES[1], NEAR_DISTANCES[2], lights.points_within[0], lights.points_within[1],
                    lights.points_within[2], lights.moved_points);
+    std::format_to(out, "[Lights] lit records in no tile {}: behind the camera {}, nearest {:.2f} units\n",
+                   lights.off_tile_lit_records, lights.off_tile_behind_camera, lights.off_tile_nearest);
     for (const auto& [label, listed] : {std::pair<const char*, const std::vector<ListedLight>*>{"nearest", &lights.nearest},
                                         std::pair<const char*, const std::vector<ListedLight>*>{"brightest", &lights.brightest}}) {
       for (const auto& light : *listed) {
@@ -3164,11 +3216,12 @@ inline bool DrawTelemetryPanel() {
                    cube_frame.skipped_tessellation, cube_frame.skipped_stream_output, cube_frame.skipped_class_instances,
                    cube_frame.skipped_nonrigid_static_target, cube_frame.skipped_mask_upload);
     std::format_to(out,
-                   "[Cube] slot clears {}, light assignment changes {}, evictions {}; lights out of view are retained until "
-                   "evicted; slots in view are never taken; a single map feeds a slot for its first {} drawn frames, then {}; "
-                   "CPU ms {:.3f}\n",
-                   cube_snapshot.slot_clears, cube_snapshot.assignment_changes, cube_snapshot.evictions,
-                   CUBE_STATIC_SOURCE_FRAMES,
+                   "[Cube] slot clears {}, light assignment changes {}, evictions {}, moving-light releases {}; a light takes a "
+                   "free slot or the slot with the largest gap (distance - radius, in view or retained) when its own gap is "
+                   "{:.0f} units smaller; a slot that followed a moving light is released after {} readbacks without it; a "
+                   "single map feeds a slot for its first {} drawn frames, then {}; CPU ms {:.3f}\n",
+                   cube_snapshot.slot_clears, cube_snapshot.assignment_changes, cube_snapshot.evictions, cube_snapshot.releases,
+                   CUBE_REPLACE_MARGIN, CUBE_MOVING_RELEASE_READBACKS, CUBE_STATIC_SOURCE_FRAMES,
                    CUBE_STATIC_REISSUE_NAMES[std::min(static_cast<size_t>(std::max(g_cube_static_reissue, 0.f)),
                                                       CUBE_STATIC_REISSUE_NAMES.size() - 1u)],
                    cube_snapshot.timing.cpu_ms_ema);
@@ -3203,11 +3256,11 @@ inline bool DrawTelemetryPanel() {
       }
       std::format_to(out,
                      "[Cube] slot {}: record #{}, position ({:.2f}, {:.2f}, {:.2f}), radius {:.2f}, near {:.3f}, distance {:.2f}, "
-                     "assigned frame {}, missed readbacks {}{}, static sources {}",
+                     "assigned frame {}, missed readbacks {}{}{}, static sources {}",
                      index, cube_slot.record_index, cube_slot.position[0], cube_slot.position[1], cube_slot.position[2],
                      cube_slot.radius, cube_slot.near_distance, cube_slot.distance, cube_slot.assigned_frame,
                      cube_slot.missed_readbacks, (cube_slot.missed_readbacks != 0u ? " (retained, out of view)" : ""),
-                     cube_slot.static_source_count);
+                     (cube_slot.moving ? " moving" : ""), cube_slot.static_source_count);
       for (uint32_t source = 0u; source < cube_slot.static_source_count; ++source) {
         std::format_to(out, "{} 0x{:X} drawn {}", (source == 0u ? ":" : ","), cube_slot.static_sources[source].view,
                        cube_slot.static_sources[source].frames);

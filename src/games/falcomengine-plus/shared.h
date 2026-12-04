@@ -354,7 +354,7 @@ struct ShaderInjectData {
   float dynCube_force_ssr;                      // 0=off 1=on (debug: SSR only)
   float dynCube_layer_mix;                      // -1=automatic confidence blend, 0..2=manual (0=SSR,1=Dynamic,2=Vanilla)
   float dynCube_blur;                           // artistic mip-offset blur on the dynamic cube sample (fractional), 0=sharp
-  float dynCube_reserved_6;
+  float ext_char_point_shadow_kai_lamp_share;  // Extended Shadows Character Lamp Shadow Over Sun 0/1 (Kai): lamps remove their additive share even where the sun term wins; was dynCube_reserved_6
   float dynCube_reserved_7;
   float dynCube_lookup_direction_flip;        // reserved: sampling convention is baked in capture now (bare lookup correct); kept for b13 layout stability, always 0
   float dynCube_coverage_fade;                 // 0=off 1=on (smooth binary validity edge in direction space)
