@@ -7,17 +7,18 @@
 
 #include "../../shared.h"
 
-// Mirrors CubeLightConstants (cbuffer CubeLights in CUBE_SHADER_SOURCE), 144 bytes.
+// Mirrors CubeLightConstants (cbuffer CubeLights in CUBE_SHADER_SOURCE), 272 bytes.
 struct FalcomCubeShadowLights
 {
-  float4 position_radius[4];  // xyz light position, w far plane (the radius at assignment); w = 0: slot inactive
-  float4 depth[4];            // x A, y B (stored depth = A + B / major-axis distance), z near plane, w match distance squared
+  float4 position_radius[8];  // xyz light position, w far plane (the radius at assignment); w = 0: slot inactive
+  float4 depth[8];            // x A, y B (stored depth = A + B / major-axis distance), z near plane, w match distance squared
   uint4 preview;              // panel preview selector; not read here
 };
 
-// Point Shadow Debug View 2: colours of light slots 0..3.
-static const float3 kFalcomCubeSlotColors[4] = {
-  float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), float3(0.0, 0.0, 1.0), float3(1.0, 1.0, 0.0)
+// Point Shadow Debug View 2: colours of light slots 0..7.
+static const float3 kFalcomCubeSlotColors[8] = {
+  float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), float3(0.0, 0.0, 1.0), float3(1.0, 1.0, 0.0),
+  float3(1.0, 0.0, 1.0), float3(0.0, 1.0, 1.0), float3(1.0, 0.5, 0.0), float3(1.0, 1.0, 1.0)
 };
 
 // Mirrors FaceCoordinates in CUBE_SHADER_SOURCE: D3D cube-map (sc, tc, ma) of a direction from the light for faces
@@ -47,7 +48,7 @@ float FalcomExtPointShadow(float3 lightPos, float3 worldPos, float3 normal, Falc
   if (shader_injection_data.ext_point_shadow_bound < 0.5f) return 1.0;
   int slot = -1;
   [unroll]
-  for (int index = 3; index >= 0; --index)
+  for (int index = 7; index >= 0; --index)
   {
     const float3 offset = lights.position_radius[index].xyz - lightPos;
     if (lights.position_radius[index].w > 0.0 && dot(offset, offset) <= lights.depth[index].w) slot = index;

@@ -17845,10 +17845,54 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 0.f,
         .label = "Cube Shadow Maps",
         .section = "Extended Shadows",
-        .tooltip = "Renders depth cube maps for up to 4 nearby point lights from the game's own shadow-caster draws (re-drawn "
+        .tooltip = "Renders depth cube maps for up to Local Light Budget nearby point lights from the game's own shadow-caster draws (re-drawn "
                    "once through a geometry shader). On Sora 2nd, Point Light Shadows below applies them to the lighting. Off = "
                    "no work.",
         .labels = {"Off", "On"},
+        .is_visible = extended_shadows_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCubeResolution",
+        .binding = &falcom_extended_shadows::g_cube_resolution,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Cube Resolution",
+        .section = "Extended Shadows",
+        .tooltip = "Texels per cube face edge. Higher = sharper shadows and more video memory (two layers of six faces per "
+                   "light; the Telemetry panel shows the total). A change rebuilds the cube maps once it has held for half a "
+                   "second; shadows refill as the game redraws its shadow maps.",
+        .labels = {"256", "512", "1024"},
+        .is_enabled = extended_shadows_cube_on,
+        .is_visible = extended_shadows_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCubeLightBudget",
+        .binding = &falcom_extended_shadows::g_cube_light_budget,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 4.f,
+        .label = "Local Light Budget",
+        .section = "Extended Shadows",
+        .tooltip = "How many nearby point lights get a cube shadow map at once. Each light adds geometry-shader work to every "
+                   "re-drawn shadow caster and video memory. A change rebuilds the cube maps once it has held for half a second.",
+        .min = 1.f,
+        .max = static_cast<float>(falcom_extended_shadows::MAX_CUBE_LIGHTS),
+        .format = "%d",
+        .is_enabled = extended_shadows_cube_on,
+        .is_visible = extended_shadows_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCubeLightClearance",
+        .binding = &falcom_extended_shadows::g_cube_light_clearance,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.2f,
+        .label = "Light Clearance",
+        .section = "Extended Shadows",
+        .tooltip = "World units around each light in which casters are ignored, so the lamp's own bulb, glass and housing do "
+                   "not shadow its light. A change rebuilds the cube maps once it has held for half a second.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = extended_shadows_cube_on,
         .is_visible = extended_shadows_visible,
     });
     const auto extended_shadows_apply_visible = []() { return IsSora2nd(); };
@@ -17920,8 +17964,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .label = "Point Shadow Debug View",
         .section = "Extended Shadows",
         .tooltip = "Shadow Mask: white = lit, black = shadowed by a cube light, navy = no cube light reaches the surface (or "
-                   "nothing is bound). Light Slots: red, green, blue, yellow = slots 0-3 reach the surface (mixed where several "
-                   "do). Characters keep their normal colour.",
+                   "nothing is bound). Light Slots: red, green, blue, yellow, magenta, cyan, orange, white = slots 0-7 reach the "
+                   "surface (mixed where several do). Characters keep their normal colour.",
         .labels = {"Off", "Shadow Mask", "Light Slots"},
         .is_enabled = extended_shadows_apply_on,
         .is_visible = extended_shadows_apply_visible,

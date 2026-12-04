@@ -29,6 +29,9 @@
 // M2 (Point Light Shadows, Sora 2nd): OnLightingDraw binds the final layer at t41 and CubeLightConstants at b9 to the
 // lighting pixel stage; its point-light loops match each lamp to a slot by position and filter that slot's faces with
 // customshaders/shadows/extended_point_shadows.hlsli. OnLightingDrawn restores the game's bindings after the draw.
+// M2.1: Cube Resolution, Local Light Budget (active light slots, at most MAX_CUBE_LIGHTS; the fan-out shader is compiled
+// with one GS instance per slot) and Light Clearance (the near plane, so a lamp's own fixture casts nothing) are applied
+// by rebuilding every cube resource once a changed value has held for CUBE_SETTINGS_SETTLE_FRAMES presents.
 // Depth is standard D3D cube addressing with a per-light perspective depth: depth = A + B / major_axis_distance,
 // A = far / (far - near), B = -far * near / (far - near), far = light radius at assignment, cleared to 1, LESS.
 // Cube GPU Timing (off by default) samples one frame in GPU_TIMING_INTERVAL with whole-frame, shadow-span and cube
@@ -93,10 +96,13 @@ inline constexpr float MOVED_DISTANCE = 0.01f;
 inline constexpr std::array<float, 3> NEAR_DISTANCES = {15.f, 30.f, 60.f};
 inline constexpr size_t LISTED_LIGHT_COUNT = 4u;
 inline constexpr std::array<const char*, 3> SCENE_TAG_NAMES = {"Unspecified", "Interior", "Exterior"};
-inline constexpr uint32_t MAX_CUBE_LIGHTS = 4u;
+// Largest Local Light Budget: CubeLightConstants and CUBE_SHADER_SOURCE hold this many light records.
+inline constexpr uint32_t MAX_CUBE_LIGHTS = 8u;
 inline constexpr uint32_t CUBE_FACE_COUNT = 6u;
-inline constexpr uint32_t CUBE_SLICE_COUNT = MAX_CUBE_LIGHTS * CUBE_FACE_COUNT;
-inline constexpr uint32_t CUBE_RESOLUTION = 512u;
+// Cube Resolution choices (texels per face edge); the setting stores the index.
+inline constexpr std::array<uint32_t, 3> CUBE_RESOLUTIONS = {256u, 512u, 1024u};
+// Presents a changed Cube Resolution, Local Light Budget or Light Clearance must hold before the cube is rebuilt.
+inline constexpr uint32_t CUBE_SETTINGS_SETTLE_FRAMES = 30u;
 inline constexpr uint32_t CUBE_LAYER_STATIC = 0u;
 inline constexpr uint32_t CUBE_LAYER_FINAL = 1u;
 inline constexpr uint32_t CUBE_LAYER_COUNT = 2u;
@@ -121,6 +127,8 @@ inline constexpr uint32_t CUBE_KEEP_MISSED_READBACKS = 6u;
 inline constexpr float CUBE_MATCH_DISTANCE = 0.05f;
 // A slot whose light is found within this distance of its old position follows it and is cleared.
 inline constexpr float CUBE_MOVE_DISTANCE = 2.f;
+// Near plane = max(radius * CUBE_NEAR_RATIO, CUBE_MIN_NEAR, Light Clearance); a light needs radius > 2 * max(CUBE_MIN_NEAR,
+// Light Clearance).
 inline constexpr float CUBE_NEAR_RATIO = 0.02f;
 inline constexpr float CUBE_MIN_NEAR = 0.05f;
 // M2: pixel-stage registers of the cube shadows in the lighting shaders. No Sora 1st, Sora 2nd or Kai lighting shader
@@ -144,6 +152,9 @@ inline float g_cube_gpu_timing_enabled = 0.f;
 inline float g_cube_preview_enabled = 1.f;
 inline float g_cube_preview_slot = 0.f;
 inline float g_cube_apply_enabled = 1.f;
+inline float g_cube_resolution = 1.f;
+inline float g_cube_light_budget = 4.f;
+inline float g_cube_light_clearance = 0.2f;
 
 // Bytecode and SV_Position output of a light-view vertex shader: what the probe's stream-output shader is created from.
 struct ProbeSource {
@@ -456,7 +467,7 @@ struct RenderState {
 inline RenderState g_render;
 inline GpuTimingPublishedState g_gpu_timing_published;
 
-static_assert(MAX_CUBE_LIGHTS == 4u && CUBE_PREVIEW_TILE == 256u, "CUBE_SHADER_SOURCE hard-codes 4 lights and 256-texel preview tiles");
+static_assert(MAX_CUBE_LIGHTS == 8u && CUBE_PREVIEW_TILE == 256u, "CUBE_SHADER_SOURCE hard-codes 8 light records and 256-texel preview tiles");
 
 // b0 of both cube shaders: per light (xyz position, radius = far plane) and (A, B, near, match distance squared); preview
 // (slot, resolution). M2 binds the same buffer at LIGHTING_CUBE_LIGHTS_REGISTER; extended_point_shadows.hlsli mirrors it
@@ -467,13 +478,13 @@ struct CubeLightConstants {
   std::array<std::array<float, 4>, MAX_CUBE_LIGHTS> depth = {};
   std::array<uint32_t, 4> preview = {};
 };
-static_assert(sizeof(CubeLightConstants) == 144u, "CubeLightConstants mirrors cbuffer CubeLights");
+static_assert(sizeof(CubeLightConstants) == 272u, "CubeLightConstants mirrors cbuffer CubeLights");
 
 inline constexpr const char CUBE_SHADER_SOURCE[] = R"hlsl(
 cbuffer CubeLights : register(b0)
 {
-  float4 g_light_position_radius[4];
-  float4 g_light_depth[4];
+  float4 g_light_position_radius[8];
+  float4 g_light_depth[8];
   uint4 g_preview;
 };
 
@@ -507,7 +518,7 @@ float3 FaceCoordinates(float3 direction, uint face)
   }
 }
 
-[instance(4)]
+[instance(CUBE_LIGHT_COUNT)]
 [maxvertexcount(18)]
 void CubeFanoutGS(triangle FanoutInput input[3], uint slot : SV_GSInstanceID, inout TriangleStream<FanoutOutput> stream)
 {
@@ -583,7 +594,7 @@ void CubePreviewCS(uint3 thread_id : SV_DispatchThreadID)
   }
   const uint face = (thread_id.y / tile_size) * 3u + thread_id.x / tile_size;
   const uint2 tile_texel = thread_id.xy % tile_size;
-  const uint slot = min(g_preview.x, 3u);
+  const uint slot = min(g_preview.x, 7u);
   const float4 light = g_light_position_radius[slot];
   float3 color = float3(0.25, 0.0, 0.0);
   if (light.w > 0.0)
@@ -669,10 +680,23 @@ struct CubeTimingStats {
   float cpu_ms_ema = 0.f;
 };
 
+// Cube Resolution (texels), Local Light Budget (slots) and Light Clearance (world units) of one cube build.
+struct CubeSettings {
+  uint32_t resolution = 0u;
+  uint32_t light_budget = 0u;
+  float light_clearance = 0.f;
+  bool operator==(const CubeSettings&) const = default;
+};
+
 // Render-thread state (immediate-context draw hooks and present only), like g_render.
 struct CubeState {
   bool created = false;
   bool create_failed = false;
+  // Settings the resources were built with; also recorded after a failed build, so it is retried only after a change.
+  CubeSettings applied;
+  // A changed setting and the presents it has held for.
+  CubeSettings pending;
+  uint32_t pending_frames = 0u;
   std::string status = "off";
   ID3D11DeviceContext1* context1 = nullptr;
   ID3D11GeometryShader* fanout_shader = nullptr;
@@ -712,6 +736,7 @@ inline CubeState g_cube;
 struct CubeSnapshot {
   bool enabled = false;
   std::string status;
+  CubeSettings settings;
   CubeFrameStats frame;
   CubeTimingStats timing;
   std::array<CubeSlot, MAX_CUBE_LIGHTS> slots = {};
@@ -1247,8 +1272,8 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       const D3D11_VIEWPORT cube_viewport = {
           .TopLeftX = 0.f,
           .TopLeftY = 0.f,
-          .Width = static_cast<float>(CUBE_RESOLUTION),
-          .Height = static_cast<float>(CUBE_RESOLUTION),
+          .Width = static_cast<float>(g_cube.applied.resolution),
+          .Height = static_cast<float>(g_cube.applied.resolution),
           .MinDepth = 0.f,
           .MaxDepth = 1.f,
       };
@@ -2056,12 +2081,13 @@ inline void OnPresent(
         // Extended Shadows M1.1: cube light selection from the newest readback. A slot keeps its light (position within
         // CUBE_MATCH_DISTANCE; the far plane stays the radius at assignment) while it is within CUBE_KEEP_RANGE, follows it
         // when it moves up to CUBE_MOVE_DISTANCE, and is freed after CUBE_KEEP_MISSED_READBACKS readbacks without it. A
-        // light enters a free slot within CUBE_SELECT_RANGE. Assigning or moving a slot clears only that slot's faces.
+        // light enters a free slot of the Local Light Budget within CUBE_SELECT_RANGE. Assigning or moving a slot clears
+        // only that slot's faces.
         if (g_cube.created && stats.scene_valid && slot.frame_serial >= g_render.lights.frame_serial) {
           std::vector<ListedLight> candidates;
           for (const auto& light : point_lights) {
             if (light.shadowmap_index >= 0 || light.color_max <= 0.f || !std::isfinite(light.radius)
-                || light.radius <= 2.f * CUBE_MIN_NEAR || !std::isfinite(light.distance)
+                || light.radius <= 2.f * std::max(CUBE_MIN_NEAR, g_cube.applied.light_clearance) || !std::isfinite(light.distance)
                 || light.distance - light.radius > CUBE_KEEP_RANGE) continue;
             candidates.push_back(light);
           }
@@ -2077,7 +2103,7 @@ inline void OnPresent(
                 .record_index = light.index,
                 .position = light.position,
                 .radius = light.radius,
-                .near_distance = std::max(light.radius * CUBE_NEAR_RATIO, CUBE_MIN_NEAR),
+                .near_distance = std::max({light.radius * CUBE_NEAR_RATIO, CUBE_MIN_NEAR, g_cube.applied.light_clearance}),
                 .distance = light.distance,
                 .assigned_frame = g_render.frame_serial,
                 .clear_pending = true,
@@ -2122,8 +2148,9 @@ inline void OnPresent(
           }
           for (const auto& light : candidates) {
             if (light.distance - light.radius > CUBE_SELECT_RANGE) continue;
-            const auto free_slot = std::ranges::find(g_cube.slots, false, &CubeSlot::active);
-            if (free_slot == g_cube.slots.end()) break;
+            const auto budget_end = g_cube.slots.begin() + g_cube.applied.light_budget;
+            const auto free_slot = std::ranges::find(g_cube.slots.begin(), budget_end, false, &CubeSlot::active);
+            if (free_slot == budget_end) break;
             *free_slot = assigned_slot(light);
             assignment_changed = true;
           }
@@ -2238,6 +2265,22 @@ inline void OnPresent(
       ReleaseCubeResources();
     }
   } else {
+    const CubeSettings wanted = {
+        .resolution = CUBE_RESOLUTIONS[std::min(static_cast<size_t>(std::max(g_cube_resolution, 0.f)), CUBE_RESOLUTIONS.size() - 1u)],
+        .light_budget = std::clamp(static_cast<uint32_t>(std::max(g_cube_light_budget, 1.f)), 1u, MAX_CUBE_LIGHTS),
+        .light_clearance = std::clamp(g_cube_light_clearance, 0.f, 1.f),
+    };
+    // A changed setting rebuilds the cube once it has held, so dragging a slider never rebuilds or clears per frame.
+    if ((g_cube.created || g_cube.create_failed) && wanted != g_cube.applied) {
+      if (wanted != g_cube.pending) {
+        g_cube.pending = wanted;
+        g_cube.pending_frames = 0u;
+      }
+      g_cube.pending_frames += 1u;
+      if (g_cube.pending_frames >= CUBE_SETTINGS_SETTLE_FRAMES) {
+        ReleaseCubeResources();
+      }
+    }
     bool publish_cube = (g_render.frame_serial % PUBLISH_INTERVAL) == 1u;
     if (!g_cube.created && !g_cube.create_failed) {
       publish_cube = true;
@@ -2248,7 +2291,13 @@ inline void OnPresent(
         failure = std::format("{} failed: 0x{:08X}", operation, static_cast<uint32_t>(result));
         return false;
       };
-      const auto compile = [&failure](const char* entry_point, const char* target, ID3DBlob** code) {
+      // CUBE_LIGHT_COUNT is the fan-out shader's GS instance count: one instance per slot in the Local Light Budget.
+      const std::string light_count = std::to_string(wanted.light_budget);
+      const std::array<D3D_SHADER_MACRO, 2> defines = {{
+          {.Name = "CUBE_LIGHT_COUNT", .Definition = light_count.c_str()},
+          {.Name = nullptr, .Definition = nullptr},
+      }};
+      const auto compile = [&failure, &defines](const char* entry_point, const char* target, ID3DBlob** code) {
         renodx::utils::directx::Initialize();
         if (renodx::utils::directx::pD3DCompile == nullptr) {
           failure = "D3DCompile unavailable: d3dcompiler_47.dll could not be loaded";
@@ -2256,7 +2305,7 @@ inline void OnPresent(
         }
         ID3DBlob* errors = nullptr;
         const HRESULT result = renodx::utils::directx::pD3DCompile(
-            CUBE_SHADER_SOURCE, std::strlen(CUBE_SHADER_SOURCE), "extended_shadows_cube", nullptr, nullptr, entry_point,
+            CUBE_SHADER_SOURCE, std::strlen(CUBE_SHADER_SOURCE), "extended_shadows_cube", defines.data(), nullptr, entry_point,
             target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0u, code, &errors);
         if (FAILED(result)) {
           std::string message;
@@ -2294,10 +2343,10 @@ inline void OnPresent(
       }
       // TEXTURECUBE lets M2 view the same resource as a TextureCubeArray.
       const D3D11_TEXTURE2D_DESC depth_desc = {
-          .Width = CUBE_RESOLUTION,
-          .Height = CUBE_RESOLUTION,
+          .Width = wanted.resolution,
+          .Height = wanted.resolution,
           .MipLevels = 1u,
-          .ArraySize = CUBE_SLICE_COUNT,
+          .ArraySize = wanted.light_budget * CUBE_FACE_COUNT,
           .Format = DXGI_FORMAT_R16_TYPELESS,
           .SampleDesc = {.Count = 1u, .Quality = 0u},
           .Usage = D3D11_USAGE_DEFAULT,
@@ -2310,7 +2359,7 @@ inline void OnPresent(
       depth_view_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
       depth_view_desc.Texture2DArray.MipSlice = 0u;
       depth_view_desc.Texture2DArray.FirstArraySlice = 0u;
-      depth_view_desc.Texture2DArray.ArraySize = CUBE_SLICE_COUNT;
+      depth_view_desc.Texture2DArray.ArraySize = wanted.light_budget * CUBE_FACE_COUNT;
       for (uint32_t layer = 0u; ok && layer < CUBE_LAYER_COUNT; ++layer) {
         ok = check(native_device->CreateTexture2D(&depth_desc, nullptr, &g_cube.depth_textures[layer]), "CreateTexture2D (cube depth)");
         if (ok) {
@@ -2318,7 +2367,7 @@ inline void OnPresent(
                      "CreateDepthStencilView (cube depth)");
         }
       }
-      for (uint32_t slot_index = 0u; ok && slot_index < MAX_CUBE_LIGHTS; ++slot_index) {
+      for (uint32_t slot_index = 0u; ok && slot_index < wanted.light_budget; ++slot_index) {
         D3D11_DEPTH_STENCIL_VIEW_DESC slot_view_desc = depth_view_desc;
         slot_view_desc.Texture2DArray.FirstArraySlice = slot_index * CUBE_FACE_COUNT;
         slot_view_desc.Texture2DArray.ArraySize = CUBE_FACE_COUNT;
@@ -2333,7 +2382,7 @@ inline void OnPresent(
         final_view_desc.Texture2DArray.MostDetailedMip = 0u;
         final_view_desc.Texture2DArray.MipLevels = 1u;
         final_view_desc.Texture2DArray.FirstArraySlice = 0u;
-        final_view_desc.Texture2DArray.ArraySize = CUBE_SLICE_COUNT;
+        final_view_desc.Texture2DArray.ArraySize = wanted.light_budget * CUBE_FACE_COUNT;
         ok = check(native_device->CreateShaderResourceView(g_cube.depth_textures[CUBE_LAYER_FINAL], &final_view_desc, &g_cube.final_view),
                    "CreateShaderResourceView (cube depth)");
       }
@@ -2455,6 +2504,7 @@ inline void OnPresent(
         g_cube.status = failure;
         renodx::utils::log::i("[extended-shadows] cube shadow maps unavailable: ", failure);
       }
+      g_cube.applied = wanted;
     }
 
     uint64_t next_dynamic_source = 0u;
@@ -2524,7 +2574,7 @@ inline void OnPresent(
       if (gpu_slot.open) {
         context->End(gpu_slot.maintenance_begin);
       }
-      const uint32_t preview_slot = std::min(static_cast<uint32_t>(std::max(g_cube_preview_slot, 0.f)), MAX_CUBE_LIGHTS - 1u);
+      const uint32_t preview_slot = std::min(static_cast<uint32_t>(std::max(g_cube_preview_slot, 0.f)), g_cube.applied.light_budget - 1u);
       if (g_cube.slots_changed || preview_slot != g_cube.uploaded_preview_slot) {
         CubeLightConstants constants = {};
         for (uint32_t index = 0u; index < MAX_CUBE_LIGHTS; ++index) {
@@ -2537,7 +2587,7 @@ inline void OnPresent(
                                     -(far_distance * near_distance) / (far_distance - near_distance), near_distance,
                                     CUBE_MATCH_DISTANCE * CUBE_MATCH_DISTANCE};
         }
-        constants.preview = {preview_slot, CUBE_RESOLUTION, 0u, 0u};
+        constants.preview = {preview_slot, g_cube.applied.resolution, 0u, 0u};
         context->UpdateSubresource(g_cube.light_constants, 0u, nullptr, &constants, 0u, 0u);
         g_cube.uploaded_preview_slot = preview_slot;
         g_cube.slots_changed = false;
@@ -2560,6 +2610,7 @@ inline void OnPresent(
       CubeSnapshot cube_snapshot = {
           .enabled = true,
           .status = g_cube.status,
+          .settings = g_cube.applied,
           .frame = g_cube.frame,
           .timing = g_cube.timing,
           .slots = g_cube.slots,
@@ -2911,13 +2962,15 @@ inline bool DrawTelemetryPanel() {
   if (cube_snapshot.enabled) {
     auto out = std::back_inserter(text);
     const auto& cube_frame = cube_snapshot.frame;
-    const double depth_mib = static_cast<double>(CUBE_LAYER_COUNT) * CUBE_SLICE_COUNT * CUBE_RESOLUTION * CUBE_RESOLUTION * 2.0
-                             / (1024.0 * 1024.0);
+    const uint32_t slice_count = cube_snapshot.settings.light_budget * CUBE_FACE_COUNT;
+    const double depth_mib = static_cast<double>(CUBE_LAYER_COUNT) * slice_count * cube_snapshot.settings.resolution
+                             * cube_snapshot.settings.resolution * 2.0 / (1024.0 * 1024.0);
     std::format_to(out,
-                   "Extended Shadows M1.1 cube shadow maps | status {} | lights {}/{} | {}x{} D16, {} slices x {} layers ({:.1f} MiB), "
-                   "alpha-tested casters skipped\n",
-                   cube_snapshot.status, cube_snapshot.active_slots, MAX_CUBE_LIGHTS, CUBE_RESOLUTION, CUBE_RESOLUTION,
-                   CUBE_SLICE_COUNT, CUBE_LAYER_COUNT, depth_mib);
+                   "Extended Shadows cube shadow maps | status {} | lights {}/{} | {}x{} D16, {} slices x {} layers ({:.1f} MiB), "
+                   "light clearance {:.2f}, alpha-tested casters skipped\n",
+                   cube_snapshot.status, cube_snapshot.active_slots, cube_snapshot.settings.light_budget,
+                   cube_snapshot.settings.resolution, cube_snapshot.settings.resolution, slice_count, CUBE_LAYER_COUNT, depth_mib,
+                   cube_snapshot.settings.light_clearance);
     std::format_to(out,
                    "[Cube] draws this frame: light-view {}, static re-issued {} settled {}, dynamic re-issued {} deduplicated {}, "
                    "static source overflow {}, untracked targets {}\n",
@@ -2960,7 +3013,7 @@ inline bool DrawTelemetryPanel() {
                      target.last_draws, target.last_drawn_frame,
                      (target.view == cube_frame.dynamic_source_view ? " DYNAMIC SOURCE" : ""));
     }
-    for (uint32_t index = 0u; index < MAX_CUBE_LIGHTS; ++index) {
+    for (uint32_t index = 0u; index < cube_snapshot.settings.light_budget; ++index) {
       const CubeSlot& cube_slot = cube_snapshot.slots[index];
       if (!cube_slot.active) {
         std::format_to(out, "[Cube] slot {}: empty\n", index);
