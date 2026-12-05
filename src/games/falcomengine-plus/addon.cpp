@@ -13777,13 +13777,22 @@ static bool RunShadows(reshade::api::command_list* cl, DeviceData* d, int fromHo
       ID3D11Buffer* saved_constants = nullptr;
       UINT saved_first_constant = 0u;
       UINT saved_constant_count = 0u;
+      ID3D11ShaderResourceView* saved_record_slot_srv = nullptr;
       if (cube_bound) {
         es::g_cube.context1->CSGetConstantBuffers1(es::LIGHTING_CUBE_LIGHTS_REGISTER, 1u, &saved_constants,
                                                    &saved_first_constant, &saved_constant_count);
         context->CSSetConstantBuffers(es::LIGHTING_CUBE_LIGHTS_REGISTER, 1u, &es::g_cube.light_constants);
+        // M5.9d: t43 is the per-frame t11 record index -> cube slot table OnLightingDraw built for this lighting draw.
+        context->CSGetShaderResources(es::LIGHTING_CUBE_RECORD_SLOT_REGISTER, 1u, &saved_record_slot_srv);
+        ID3D11ShaderResourceView* record_slot_srv = (es::g_cube.record_slot_valid ? es::g_cube.record_slot_srv : nullptr);
+        context->CSSetShaderResources(es::LIGHTING_CUBE_RECORD_SLOT_REGISTER, 1u, &record_slot_srv);
       }
       run_pass(kShadowsPassLocal, local_srvs, 7, d->contact_local_uav, d->contact_local_texture);
       if (cube_bound) {
+        context->CSSetShaderResources(es::LIGHTING_CUBE_RECORD_SLOT_REGISTER, 1u, &saved_record_slot_srv);
+        if (saved_record_slot_srv != nullptr) {
+          saved_record_slot_srv->Release();
+        }
         // A plain CSSetConstantBuffers binding reads back as range (0, 4096); restore it the same way.
         if (saved_constants == nullptr || (saved_first_constant == 0u && saved_constant_count == 4096u)) {
           context->CSSetConstantBuffers(es::LIGHTING_CUBE_LIGHTS_REGISTER, 1u, &saved_constants);

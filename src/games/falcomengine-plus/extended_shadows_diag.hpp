@@ -25,11 +25,11 @@
 // slot for at most CUBE_STATIC_SOURCE_FRAMES frames, after which its draws are no longer re-issued for that slot. A slot
 // is cleared only when it is assigned a light or its light moves. Draws into an array shadow map (sun cascades, spot
 // shadows) are dynamic: the game draws the same casters into every slice, so they are re-issued only from the first
-// array view of the frame, into the final layer on top of a copy of the static layer.
-// M2 (Point Light Shadows; Sora 2nd, and Sora 1st since M2.3): OnLightingDraw binds the final layer at t41 and
-// CubeLightConstants at b9 to the lighting pixel stage; its point-light loops match each lamp to a slot by position and
-// filter that slot's faces with customshaders/shadows/extended_point_shadows.hlsli. OnLightingDrawn restores the game's
-// bindings after the draw.
+// array view of the frame, into the dynamic layer. The filter reads min(static, dynamic) (M5.9c).
+// M2 (Point Light Shadows; Sora 2nd, and Sora 1st since M2.3): OnLightingDraw binds the merged static + dynamic cube
+// depth array at t41 and CubeLightConstants at b9 to the lighting pixel stage; its point-light loops match each lamp to a
+// slot by position and filter that slot's faces with customshaders/shadows/extended_point_shadows.hlsli. OnLightingDrawn
+// restores the game's bindings after the draw.
 // M2.1: Cube Resolution, Local Light Budget (active light slots, at most MAX_CUBE_LIGHTS; the fan-out shader is compiled
 // with one GS instance per slot, per pass) and Light Clearance are applied by rebuilding every cube resource once a changed
 // value has held for CUBE_SETTINGS_SETTLE_FRAMES presents. M3.0: Light Clearance is a sphere around each lamp, separate from
@@ -50,8 +50,11 @@
 // smoothed forward speed (at most CUBE_LOOKAHEAD_MAX_DISTANCE, below half of CUBE_REPLACE_MARGIN).
 // M5.8: b1 lists the slots a re-issued draw renders into; the fan-out shader is compiled with 8, 16 or 32 GS instances
 // per pass (CUBE_FANOUT_INSTANCE_COUNTS) and a draw runs the smallest one that holds its list, one pass per
-// CUBE_FANOUT_PASS_SLOTS listed slots. Every 4th Frame staggers each draw's static refresh by a hash of its arguments
-// over its map's drawn frames, and while some slots are free only the active slots' faces are copied to the final layer.
+// CUBE_FANOUT_PASS_SLOTS listed slots. Every 4th Frame refreshes each slot's static faces on that slot's own phase over
+// its map's drawn frames.
+// M5.9: with Diagnostics off TileBitmaskCS compresses t12 to one bit per referenced t11 record, so the readback copies
+// 512 bytes instead of every tile, and cb_scene is copied as the subrange OnPresent reads; the cube depth array is two
+// layers of one texture, the dynamic one cleared each frame instead of being copied over the static layer.
 //
 // Off: draw, lighting and present hooks return after one atomic load. Only OnInitPipeline (one DXBC parse per created
 // shader) and OnDestroyPipeline always run, so shaders created before the switch is turned on are known.
@@ -114,6 +117,68 @@ inline constexpr size_t MAX_DUPLICATE_KEYS = 16384u;
 inline constexpr size_t MAX_VERTEX_ROWS = 256u;
 inline constexpr size_t SHOWN_VERTEX_ROWS = 16u;
 inline constexpr uint32_t MAX_READBACK_BYTES = 8u * 1024u * 1024u;
+// M5.9a: compact light readback. TileBitmaskCS turns t12 into one bit per t11 record some tile lists, so with Diagnostics
+// off the readback staging copy is COMPACT_BITMASK_BYTES instead of the whole tile buffer.
+inline constexpr uint32_t COMPACT_BITMASK_WORDS = 128u;
+inline constexpr uint32_t COMPACT_BITMASK_MAX_RECORDS = COMPACT_BITMASK_WORDS * 32u;
+inline constexpr uint32_t COMPACT_BITMASK_BYTES = COMPACT_BITMASK_WORDS * sizeof(uint32_t);
+inline constexpr const char TILE_BITMASK_SHADER_SOURCE[] = R"hlsl(
+struct TileLightIndices
+{
+  int point_indices[63];
+  uint point_count;
+  int spot_indices[63];
+  uint spot_count;
+  int probe_indices[14];
+  uint probe_count;
+  float tile_depth_inv;
+};
+
+StructuredBuffer<TileLightIndices> g_tiles : register(t0);
+RWBuffer<uint> g_point_bitmask : register(u0);
+
+groupshared uint s_mask[128];
+
+[numthreads(64, 1, 1)]
+void TileBitmaskCS(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIndex)
+{
+  s_mask[group_index] = 0u;
+  s_mask[group_index + 64u] = 0u;
+  GroupMemoryBarrierWithGroupSync();
+
+  uint tile_count = 0u;
+  uint tile_stride = 0u;
+  g_tiles.GetDimensions(tile_count, tile_stride);
+  if (dispatch_id.x < tile_count)
+  {
+    const uint point_count = min(g_tiles[dispatch_id.x].point_count, 63u);
+    [loop]
+    for (uint entry = 0u; entry < point_count; ++entry)
+    {
+      const int light_index = g_tiles[dispatch_id.x].point_indices[entry];
+      if (light_index >= 0 && (uint)light_index < 4096u)
+      {
+        const uint index = (uint)light_index;
+        InterlockedOr(s_mask[index >> 5u], 1u << (index & 31u));
+      }
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  const uint word0 = s_mask[group_index];
+  if (word0 != 0u)
+  {
+    InterlockedOr(g_point_bitmask[group_index], word0);
+  }
+  const uint word1 = s_mask[group_index + 64u];
+  if (word1 != 0u)
+  {
+    InterlockedOr(g_point_bitmask[group_index + 64u], word1);
+  }
+}
+)hlsl";
+static_assert(COMPACT_BITMASK_MAX_RECORDS == 4096u && sizeof(falcom_world::game_lights::LightIndexDataCpu) == 576u,
+              "TileBitmaskCS hard-codes the 4096-record bitmask and mirrors LightIndexData");
 inline constexpr uint32_t MAX_PROBE_FANOUT = 6u;
 inline constexpr float EMA_WEIGHT = 0.05f;
 inline constexpr float MOVED_DISTANCE = 0.01f;
@@ -141,7 +206,7 @@ inline constexpr std::array<uint32_t, 3> CUBE_RESOLUTIONS = {256u, 512u, 1024u};
 // Presents a changed Cube Resolution, Local Light Budget or Light Clearance must hold before the cube is rebuilt.
 inline constexpr uint32_t CUBE_SETTINGS_SETTLE_FRAMES = 30u;
 inline constexpr uint32_t CUBE_LAYER_STATIC = 0u;
-inline constexpr uint32_t CUBE_LAYER_FINAL = 1u;
+inline constexpr uint32_t CUBE_LAYER_DYNAMIC = 1u;
 inline constexpr uint32_t CUBE_LAYER_COUNT = 2u;
 // Frames in which one single shadow map's draws are re-issued into a light slot's static faces.
 inline constexpr uint32_t CUBE_STATIC_SOURCE_FRAMES = 16u;
@@ -201,6 +266,11 @@ inline constexpr float CUBE_MIN_NEAR = 0.05f;
 // them. No other pixel shader declares t41 or b9, and no other path pushes them.
 inline constexpr uint32_t LIGHTING_CUBE_DEPTH_REGISTER = 41u;
 inline constexpr uint32_t LIGHTING_CUBE_LIGHTS_REGISTER = 9u;
+inline constexpr uint32_t LIGHTING_CUBE_RECORD_SLOT_REGISTER = 43u;
+inline constexpr uint32_t CUBE_RECORD_SLOT_CAPACITY = 4096u;
+static_assert(CUBE_RECORD_SLOT_CAPACITY == COMPACT_BITMASK_MAX_RECORDS && (CUBE_RECORD_SLOT_CAPACITY % 64u) == 0u,
+              "the record-slot table covers every t11 record and dispatches whole threadgroups");
+static_assert(sizeof(falcom_world::game_lights::LightParamCpu) == 112u, "CubeLightRecord in CUBE_SHADER_SOURCE is 112 bytes");
 inline constexpr uint64_t GPU_TIMING_INTERVAL = 8u;
 inline constexpr uint32_t GPU_TIMING_SLOT_COUNT = 4u;
 inline constexpr uint32_t MAX_SHADOW_SPANS = 8u;
@@ -481,7 +551,8 @@ struct LightSlot {
   uint32_t lights_bytes = 0u;
   uint32_t tiles_bytes = 0u;
   uint32_t scene_bytes = 0u;
-  uint32_t scene_offset = 0u;
+  uint32_t tile_count = 0u;
+  bool compact_tiles = false;
   uint32_t light_stride = 0u;
   uint32_t tile_stride = 0u;
   SceneLayout layout;
@@ -542,6 +613,12 @@ struct RenderState {
   std::array<LightSlot, LIGHT_SLOT_COUNT> light_slots = {};
   bool lights_captured_this_frame = false;
   uint64_t light_readback_busy = 0u;
+  // M5.9a: TileBitmaskCS and its 512-byte typed uint bitmask (see EnsureTileBitmaskResources).
+  ID3D11ComputeShader* tile_bitmask_shader = nullptr;
+  ID3D11Buffer* tile_bitmask_buffer = nullptr;
+  ID3D11UnorderedAccessView* tile_bitmask_uav = nullptr;
+  bool tile_bitmask_attempted = false;
+  bool tile_bitmask_failed = false;
   std::vector<std::array<float, 3>> previous_light_positions;
   LightStats lights;
   TimingStats timing;
@@ -736,7 +813,10 @@ void CubePreviewCS(uint3 thread_id : SV_DispatchThreadID)
   if (light.w > 0.0)
   {
     const uint2 cube_texel = (tile_texel * g_preview.y) / tile_size;
-    const float depth = g_cube_depth.Load(int4(cube_texel, slot * 6u + face, 0));
+    const uint static_slice = slot * 6u + face;
+    const uint dynamic_slice = static_slice + g_preview.z * 6u;
+    const float depth = min(g_cube_depth.Load(int4(cube_texel, static_slice, 0)),
+                            g_cube_depth.Load(int4(cube_texel, dynamic_slice, 0)));
     color = float3(0.02, 0.03, 0.10);
     if (depth < 1.0)
     {
@@ -750,6 +830,51 @@ void CubePreviewCS(uint3 thread_id : SV_DispatchThreadID)
     color = float3(0.9, 0.8, 0.1);
   }
   g_preview_target[thread_id.xy] = float4(color, 1.0);
+}
+
+// M5.9d: one table entry per t11 record: 0 = table not populated, -1 = no cube slot, slot + 1 = the record's slot. The
+// lighting and contact_local shaders read it at t43 and fall back to the position scan on 0.
+struct CubeLightRecord
+{
+  float3 pos;
+  float radius;
+  float4 tail[6];
+};
+
+StructuredBuffer<CubeLightRecord> g_record_lights : register(t1);
+RWBuffer<int> g_record_slot : register(u1);
+
+[numthreads(64, 1, 1)]
+void CubeRecordSlotCS(uint3 dispatch_id : SV_DispatchThreadID)
+{
+  const uint idx = dispatch_id.x;
+  if (idx >= 4096u)
+  {
+    return;
+  }
+  uint record_count = 0u;
+  uint record_stride = 0u;
+  g_record_lights.GetDimensions(record_count, record_stride);
+  if (idx >= record_count)
+  {
+    g_record_slot[idx] = 0;
+    return;
+  }
+  const float3 lamp_pos = g_record_lights[idx].pos;
+  const uint slot_count = min(g_preview.w, 64u);
+  int encoded = -1;
+  [loop]
+  for (uint slot = 0u; slot < slot_count; ++slot)
+  {
+    const float4 light = g_light_position_radius[slot];
+    const float3 offset = light.xyz - lamp_pos;
+    if (light.w > 0.0 && dot(offset, offset) <= g_clearance.z)
+    {
+      encoded = (int)slot + 1;
+      break;
+    }
+  }
+  g_record_slot[idx] = encoded;
 }
 )hlsl";
 
@@ -848,14 +973,23 @@ struct CubeState {
   std::array<ID3D11GeometryShader*, CUBE_FANOUT_VARIANT_COUNT> fanout_shaders = {};
   ID3D11ComputeShader* preview_shader = nullptr;
   ID3D11PixelShader* clearance_shader = nullptr;
-  std::array<ID3D11Texture2D*, CUBE_LAYER_COUNT> depth_textures = {};
+  // One merged depth array: CUBE_LAYER_STATIC holds the persistent static casters, CUBE_LAYER_DYNAMIC is cleared every
+  // frame and holds the dynamic (array-target) casters; both are read as min(static, dynamic).
+  ID3D11Texture2D* depth_texture = nullptr;
   std::array<ID3D11DepthStencilView*, CUBE_LAYER_COUNT> depth_views = {};
   // Six-slice views of the static layer: clearing one slot never touches another slot's faces.
   std::array<ID3D11DepthStencilView*, MAX_CUBE_LIGHTS> static_slot_views = {};
-  ID3D11ShaderResourceView* final_view = nullptr;
+  ID3D11ShaderResourceView* depth_srv = nullptr;
   ID3D11Texture2D* preview_texture = nullptr;
   ID3D11UnorderedAccessView* preview_target = nullptr;
   ID3D11ShaderResourceView* preview_view = nullptr;
+  // M5.9d: per-frame t11 record index -> cube slot table (CubeRecordSlotCS). Without it the shaders read a null Buffer<int>
+  // (0) and fall back to the position scan in FalcomCubeSlotFade.
+  ID3D11ComputeShader* record_slot_shader = nullptr;
+  ID3D11Buffer* record_slot_buffer = nullptr;
+  ID3D11UnorderedAccessView* record_slot_uav = nullptr;
+  ID3D11ShaderResourceView* record_slot_srv = nullptr;
+  bool record_slot_valid = false;
   ID3D11Buffer* light_constants = nullptr;
   ID3D11Buffer* slot_list_constants = nullptr;
   // The slot mask whose list slot_list_constants holds; 0 = nothing uploaded yet (a re-issued draw always has a non-zero mask).
@@ -888,6 +1022,7 @@ struct CubeState {
   // From OnLightingDraw to OnLightingDrawn: the game's pixel-stage bindings the cube shadows replaced (held references).
   bool lighting_bound = false;
   ID3D11ShaderResourceView* lighting_saved_view = nullptr;
+  ID3D11ShaderResourceView* lighting_saved_record_slot_view = nullptr;
   ID3D11Buffer* lighting_saved_constants = nullptr;
   UINT lighting_saved_first_constant = 0u;
   UINT lighting_saved_constant_count = 0u;
@@ -938,23 +1073,28 @@ inline void ReleaseCubeResources() {
   }
   release(g_cube.preview_shader);
   release(g_cube.clearance_shader);
-  for (uint32_t layer = 0u; layer < CUBE_LAYER_COUNT; ++layer) {
-    release(g_cube.depth_views[layer]);
-    release(g_cube.depth_textures[layer]);
+  for (auto* depth_view : g_cube.depth_views) {
+    release(depth_view);
   }
+  release(g_cube.depth_texture);
   for (auto* slot_view : g_cube.static_slot_views) {
     release(slot_view);
   }
-  release(g_cube.final_view);
+  release(g_cube.depth_srv);
   release(g_cube.preview_view);
   release(g_cube.preview_target);
   release(g_cube.preview_texture);
+  release(g_cube.record_slot_shader);
+  release(g_cube.record_slot_srv);
+  release(g_cube.record_slot_uav);
+  release(g_cube.record_slot_buffer);
   release(g_cube.light_constants);
   release(g_cube.slot_list_constants);
   release(g_cube.identity_shadow_constants);
   release(g_cube.rasterizer);
   release(g_cube.depth_state);
   release(g_cube.lighting_saved_view);
+  release(g_cube.lighting_saved_record_slot_view);
   release(g_cube.lighting_saved_constants);
   g_cube = CubeState{};
 }
@@ -1016,6 +1156,9 @@ inline void ReleaseResources() {
     release(slot.tiles);
     release(slot.scene);
   }
+  release(g_render.tile_bitmask_uav);
+  release(g_render.tile_bitmask_buffer);
+  release(g_render.tile_bitmask_shader);
   g_render = RenderState{};
   std::vector<ID3D11GeometryShader*> probe_shaders;
   {
@@ -1411,13 +1554,8 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       }
     } else {
       const auto static_reissue = static_cast<uint32_t>(std::clamp(g_cube_static_reissue, 0.f, 2.f));
-      // Every 4th Frame: each draw refreshes every CUBE_STATIC_REFRESH_INTERVAL-th drawn frame of its map, at a phase
-      // hashed from its own arguments, so a map's draws are spread over the interval instead of all landing on one frame.
-      uint32_t draw_phase = call.count * 0x9E3779B1u ^ call.first * 0x85EBCA77u
-                            ^ static_cast<uint32_t>(call.vertex_offset) * 0xC2B2AE3Du ^ call.first_instance * 0x27D4EB2Fu
-                            ^ call.arguments_offset * 0x165667B1u;
-      draw_phase = (draw_phase ^ (draw_phase >> 16u)) * 0x7FEB352Du;
-      draw_phase ^= draw_phase >> 15u;
+      // Every 4th Frame: each active slot refreshes on its own phase (its slot index) over its map's drawn frames, so a
+      // map's draws are spread over the interval instead of all landing on one frame.
       for (uint32_t slot_index = 0u; slot_index < MAX_CUBE_LIGHTS; ++slot_index) {
         CubeSlot& cube_slot = g_cube.slots[slot_index];
         if (!cube_slot.active) continue;
@@ -1438,7 +1576,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
         const bool feeding =
             source->frames <= CUBE_STATIC_SOURCE_FRAMES || static_reissue == 2u
             || (static_reissue == 1u
-                && ((map_frames != 0u ? map_frames : source->frames) + draw_phase) % CUBE_STATIC_REFRESH_INTERVAL == 0u);
+                && ((map_frames != 0u ? map_frames : source->frames) + slot_index) % CUBE_STATIC_REFRESH_INTERVAL == 0u);
         if (!feeding) continue;
         slot_mask |= 1ull << slot_index;
       }
@@ -1495,7 +1633,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       context->VSSetConstantBuffers(shadow_slot, 1u, &g_cube.identity_shadow_constants);
       context->GSSetConstantBuffers(0u, 2u, cube_geometry_constants.data());
       context->PSSetShader((g_cube.applied.light_clearance > 0.f ? g_cube.clearance_shader : nullptr), nullptr, 0u);
-      context->OMSetRenderTargets(0u, nullptr, g_cube.depth_views[(array_target ? CUBE_LAYER_FINAL : CUBE_LAYER_STATIC)]);
+      context->OMSetRenderTargets(0u, nullptr, g_cube.depth_views[(array_target ? CUBE_LAYER_DYNAMIC : CUBE_LAYER_STATIC)]);
       context->RSSetViewports(1u, &cube_viewport);
       context->RSSetState(g_cube.rasterizer);
       context->OMSetDepthStencilState(g_cube.depth_state, 0u);
@@ -1911,9 +2049,86 @@ inline bool OnDrawOrDispatchIndirect(
   return false;
 }
 
+// M5.9a: creates TileBitmaskCS and its typed uint bitmask once; without them (or on any failure) the readback copies the
+// whole t12 buffer instead. Immediate context only, like OnLightingDraw.
+inline bool EnsureTileBitmaskResources(ID3D11Device* native_device) {
+  if (g_render.tile_bitmask_shader != nullptr) return true;
+  if (g_render.tile_bitmask_attempted) return false;
+  g_render.tile_bitmask_attempted = true;
+  renodx::utils::directx::Initialize();
+  if (renodx::utils::directx::pD3DCompile == nullptr) {
+    g_render.tile_bitmask_failed = true;
+    return false;
+  }
+  ID3DBlob* code = nullptr;
+  ID3DBlob* errors = nullptr;
+  const HRESULT result = renodx::utils::directx::pD3DCompile(
+      TILE_BITMASK_SHADER_SOURCE, std::strlen(TILE_BITMASK_SHADER_SOURCE), "extended_shadows_tile_bitmask", nullptr, nullptr,
+      "TileBitmaskCS", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0u, &code, &errors);
+  std::string failure;
+  if (FAILED(result)) {
+    std::string message;
+    if (errors != nullptr) {
+      message.assign(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
+    }
+    failure = std::format("TileBitmaskCS compile failed: 0x{:08X} {}", static_cast<uint32_t>(result), message);
+  }
+  if (errors != nullptr) {
+    errors->Release();
+  }
+  const auto release = [](IUnknown* object) {
+    if (object != nullptr) {
+      object->Release();
+    }
+  };
+  if (failure.empty()) {
+    if (FAILED(native_device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+                                                  &g_render.tile_bitmask_shader))) {
+      failure = "CreateComputeShader (tile bitmask) failed";
+    }
+  }
+  release(code);
+  if (failure.empty()) {
+    const D3D11_BUFFER_DESC buffer_desc = {
+        .ByteWidth = COMPACT_BITMASK_BYTES,
+        .Usage = D3D11_USAGE_DEFAULT,
+        .BindFlags = D3D11_BIND_UNORDERED_ACCESS,
+        .CPUAccessFlags = 0u,
+        .MiscFlags = 0u,
+        .StructureByteStride = 0u,
+    };
+    if (FAILED(native_device->CreateBuffer(&buffer_desc, nullptr, &g_render.tile_bitmask_buffer))) {
+      failure = "CreateBuffer (tile bitmask) failed";
+    }
+  }
+  if (failure.empty()) {
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
+    uav_desc.Format = DXGI_FORMAT_R32_UINT;
+    uav_desc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    uav_desc.Buffer.FirstElement = 0u;
+    uav_desc.Buffer.NumElements = COMPACT_BITMASK_WORDS;
+    uav_desc.Buffer.Flags = 0u;
+    if (FAILED(native_device->CreateUnorderedAccessView(g_render.tile_bitmask_buffer, &uav_desc, &g_render.tile_bitmask_uav))) {
+      failure = "CreateUnorderedAccessView (tile bitmask) failed";
+    }
+  }
+  if (!failure.empty()) {
+    release(g_render.tile_bitmask_uav);
+    release(g_render.tile_bitmask_buffer);
+    release(g_render.tile_bitmask_shader);
+    g_render.tile_bitmask_uav = nullptr;
+    g_render.tile_bitmask_buffer = nullptr;
+    g_render.tile_bitmask_shader = nullptr;
+    g_render.tile_bitmask_failed = true;
+    renodx::utils::log::i("[extended-shadows] compact tile bitmask CS unavailable, falling back to full t12 readback: ", failure);
+    return false;
+  }
+  return true;
+}
+
 // Called first in the game lighting draw (OnBeforeLightingShaderDraw). M2: when g_cube_supported is set (the lighting
 // shader declares LIGHTING_CUBE_DEPTH_REGISTER and LIGHTING_CUBE_LIGHTS_REGISTER) and Point Light Shadows has a light,
-// binds the final cube layer and CubeLightConstants to the pixel stage and returns true; OnLightingDrawn restores the
+// binds the merged cube depth array and CubeLightConstants to the pixel stage and returns true; OnLightingDrawn restores the
 // game's bindings. Every Light Readback interval, also copies t11 dynamicLights_g, t12 lightIndices_g and b0
 // cb_scene to a free staging slot. OnPresent maps them later.
 inline bool OnLightingDraw(reshade::api::command_list* cmd_list) {
@@ -1931,12 +2146,90 @@ inline bool OnLightingDraw(reshade::api::command_list* cmd_list) {
     // A lighting draw whose on_drawn never ran still holds the game's bindings from before it; keep those.
     if (!g_cube.lighting_bound) {
       context->PSGetShaderResources(LIGHTING_CUBE_DEPTH_REGISTER, 1u, &g_cube.lighting_saved_view);
+      context->PSGetShaderResources(LIGHTING_CUBE_RECORD_SLOT_REGISTER, 1u, &g_cube.lighting_saved_record_slot_view);
       g_cube.context1->PSGetConstantBuffers1(LIGHTING_CUBE_LIGHTS_REGISTER, 1u, &g_cube.lighting_saved_constants,
                                              &g_cube.lighting_saved_first_constant, &g_cube.lighting_saved_constant_count);
       g_cube.lighting_bound = true;
+    } else {
+      // The last draw's t43 is still bound: unbind it before CubeRecordSlotCS writes its buffer through u1 (M5.9d).
+      ID3D11ShaderResourceView* null_srv = nullptr;
+      context->PSSetShaderResources(LIGHTING_CUBE_RECORD_SLOT_REGISTER, 1u, &null_srv);
     }
-    context->PSSetShaderResources(LIGHTING_CUBE_DEPTH_REGISTER, 1u, &g_cube.final_view);
+    // M5.9d: rebuild the t11 record index -> cube slot table from the live t11 buffer, before contact_local and the
+    // lighting draw read it at t43.
+    g_cube.record_slot_valid = false;
+    ID3D11ShaderResourceView* t11_srv = nullptr;
+    context->PSGetShaderResources(falcom_world::game_lights::kLightingLightsRegister, 1u, &t11_srv);
+    if (g_cube.record_slot_shader != nullptr && g_cube.record_slot_uav != nullptr && g_cube.record_slot_srv != nullptr
+        && t11_srv != nullptr) {
+      ID3D11Resource* t11_resource = nullptr;
+      t11_srv->GetResource(&t11_resource);
+      D3D11_RESOURCE_DIMENSION t11_dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+      if (t11_resource != nullptr) {
+        t11_resource->GetType(&t11_dimension);
+      }
+      auto* t11_buffer = (t11_dimension == D3D11_RESOURCE_DIMENSION_BUFFER ? static_cast<ID3D11Buffer*>(t11_resource) : nullptr);
+      D3D11_BUFFER_DESC t11_desc = {};
+      if (t11_buffer != nullptr) {
+        t11_buffer->GetDesc(&t11_desc);
+      }
+      if (t11_buffer != nullptr && t11_desc.StructureByteStride == sizeof(falcom_world::game_lights::LightParamCpu)
+          && t11_desc.ByteWidth >= sizeof(falcom_world::game_lights::LightParamCpu)) {
+        ID3D11ComputeShader* saved_cs = nullptr;
+        std::array<ID3D11ClassInstance*, 1> cs_instances = {};
+        UINT cs_instance_count = 1u;
+        context->CSGetShader(&saved_cs, cs_instances.data(), &cs_instance_count);
+        if (cs_instances[0] != nullptr) {
+          cs_instances[0]->Release();
+        }
+        if (cs_instance_count == 0u) {
+          ID3D11ShaderResourceView* saved_srv = nullptr;
+          ID3D11UnorderedAccessView* saved_uav = nullptr;
+          ID3D11Buffer* saved_constants = nullptr;
+          UINT saved_first_constant = 0u;
+          UINT saved_constant_count = 0u;
+          context->CSGetShaderResources(1u, 1u, &saved_srv);
+          context->CSGetUnorderedAccessViews(1u, 1u, &saved_uav);
+          g_cube.context1->CSGetConstantBuffers1(0u, 1u, &saved_constants, &saved_first_constant, &saved_constant_count);
+          context->CSSetShader(g_cube.record_slot_shader, nullptr, 0u);
+          context->CSSetShaderResources(1u, 1u, &t11_srv);
+          context->CSSetUnorderedAccessViews(1u, 1u, &g_cube.record_slot_uav, nullptr);
+          context->CSSetConstantBuffers(0u, 1u, &g_cube.light_constants);
+          context->Dispatch(CUBE_RECORD_SLOT_CAPACITY / 64u, 1u, 1u);
+          const UINT keep_counter = static_cast<UINT>(-1);
+          context->CSSetUnorderedAccessViews(1u, 1u, &saved_uav, &keep_counter);
+          context->CSSetShaderResources(1u, 1u, &saved_srv);
+          // A plain CSSetConstantBuffers binding reads back as range (0, 4096); restore it the same way.
+          if (saved_constants == nullptr || (saved_first_constant == 0u && saved_constant_count == 4096u)) {
+            context->CSSetConstantBuffers(0u, 1u, &saved_constants);
+          } else {
+            g_cube.context1->CSSetConstantBuffers1(0u, 1u, &saved_constants, &saved_first_constant, &saved_constant_count);
+          }
+          context->CSSetShader(saved_cs, nullptr, 0u);
+          const std::array<IUnknown*, 4> restored = {saved_cs, saved_srv, saved_uav, saved_constants};
+          for (auto* object : restored) {
+            if (object != nullptr) {
+              object->Release();
+            }
+          }
+          g_cube.record_slot_valid = true;
+        } else if (saved_cs != nullptr) {
+          saved_cs->Release();
+        }
+      }
+      if (t11_buffer != nullptr) {
+        t11_buffer->Release();
+      } else if (t11_resource != nullptr) {
+        t11_resource->Release();
+      }
+    }
+    if (t11_srv != nullptr) {
+      t11_srv->Release();
+    }
+    context->PSSetShaderResources(LIGHTING_CUBE_DEPTH_REGISTER, 1u, &g_cube.depth_srv);
     context->PSSetConstantBuffers(LIGHTING_CUBE_LIGHTS_REGISTER, 1u, &g_cube.light_constants);
+    ID3D11ShaderResourceView* const record_slot_srv = (g_cube.record_slot_valid ? g_cube.record_slot_srv : nullptr);
+    context->PSSetShaderResources(LIGHTING_CUBE_RECORD_SLOT_REGISTER, 1u, &record_slot_srv);
     g_cube.frame.lighting_binds += 1u;
   }
   if (g_render.lights_captured_this_frame || (g_render.frame_serial % LightReadbackInterval()) != 0u) return cube_shadows_bound;
@@ -1960,7 +2253,6 @@ inline bool OnLightingDraw(reshade::api::command_list* cmd_list) {
     if (view == nullptr) return nullptr;
     ID3D11Resource* resource = nullptr;
     view->GetResource(&resource);
-    view->Release();
     if (resource == nullptr) return nullptr;
     D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
     resource->GetType(&dimension);
@@ -1995,34 +2287,120 @@ inline bool OnLightingDraw(reshade::api::command_list* cmd_list) {
       break;
     }
     sources[index]->GetDesc(&source_descs[index]);
-    if (source_descs[index].ByteWidth > MAX_READBACK_BYTES) {
+    if (index < 2u && source_descs[index].ByteWidth > MAX_READBACK_BYTES) {
       failure = "a lighting buffer exceeds the 8 MB readback limit";
       break;
     }
-    if (*staging[index] != nullptr && *staging_bytes[index] == source_descs[index].ByteWidth) continue;
-    if (*staging[index] != nullptr) {
-      (*staging[index])->Release();
-      *staging[index] = nullptr;
-      *staging_bytes[index] = 0u;
-    }
-    // Readback form of the DirectX SDK BasicCompute11 sample: the source description with staging usage.
-    D3D11_BUFFER_DESC staging_desc = source_descs[index];
-    staging_desc.Usage = D3D11_USAGE_STAGING;
-    staging_desc.BindFlags = 0u;
-    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    staging_desc.MiscFlags = 0u;
-    if (FAILED(native_device->CreateBuffer(&staging_desc, nullptr, staging[index]))) {
-      *staging[index] = nullptr;
-      failure = "staging buffer creation failed";
-      break;
-    }
-    *staging_bytes[index] = staging_desc.ByteWidth;
+  }
+  // M5.9a: cb_scene is copied as the subrange OnPresent reads, starting at the first constant of its bound range, so the
+  // staging slot holds exactly those bytes at offset 0.
+  const uint32_t scene_offset = scene_first_constant * 16u;
+  uint32_t scene_copy_bytes =
+      (std::max({layout.cascade_count_known ? layout.cascade_count_offset + 4u : 0u,
+                 layout.split_distance_offset + layout.split_distance_count * 4u, layout.view_inverse_offset + 48u})
+       + 15u)
+      & ~15u;
+  if (failure == nullptr && (scene_copy_bytes == 0u || scene_offset >= source_descs[2].ByteWidth)) {
+    failure = "the lighting draw's cb_scene does not hold the scene constants";
   }
   if (failure == nullptr) {
-    for (size_t index = 0u; index < sources.size(); ++index) {
-      context->CopyResource(*staging[index], sources[index]);
+    scene_copy_bytes = std::min(scene_copy_bytes, source_descs[2].ByteWidth - scene_offset);
+    if ((scene_copy_bytes & 15u) != 0u || scene_copy_bytes > MAX_READBACK_BYTES) {
+      failure = "the cb_scene subrange is not a 16-byte multiple within the 8 MB readback limit";
     }
-    slot.scene_offset = scene_first_constant * 16u;
+  }
+  const uint32_t record_count = (source_descs[0].StructureByteStride == sizeof(falcom_world::game_lights::LightParamCpu)
+                                     ? source_descs[0].ByteWidth / source_descs[0].StructureByteStride
+                                     : 0u);
+  const uint32_t tile_count = (source_descs[1].StructureByteStride == sizeof(falcom_world::game_lights::LightIndexDataCpu)
+                                   ? source_descs[1].ByteWidth / source_descs[1].StructureByteStride
+                                   : 0u);
+  bool use_compact =
+      failure == nullptr && !g_render.diagnostics && light_views[1] != nullptr
+      && source_descs[0].StructureByteStride == sizeof(falcom_world::game_lights::LightParamCpu)
+      && source_descs[1].StructureByteStride == sizeof(falcom_world::game_lights::LightIndexDataCpu)
+      && record_count <= COMPACT_BITMASK_MAX_RECORDS && EnsureTileBitmaskResources(native_device);
+  if (use_compact) {
+    // TileBitmaskCS runs before the staging copies: it reads t12 as bound on the pixel stage and writes the 512-byte
+    // bitmask buffer, which is then copied instead of every tile. CS state is saved and restored around the dispatch.
+    ID3D11ComputeShader* saved_cs = nullptr;
+    std::array<ID3D11ClassInstance*, 1> cs_instances = {};
+    UINT cs_instance_count = 1u;
+    context->CSGetShader(&saved_cs, cs_instances.data(), &cs_instance_count);
+    if (cs_instances[0] != nullptr) {
+      cs_instances[0]->Release();
+    }
+    if (cs_instance_count != 0u) {
+      if (saved_cs != nullptr) {
+        saved_cs->Release();
+      }
+      use_compact = false;
+    } else {
+      ID3D11ShaderResourceView* saved_cs_srv0 = nullptr;
+      ID3D11UnorderedAccessView* saved_cs_uav0 = nullptr;
+      context->CSGetShaderResources(0u, 1u, &saved_cs_srv0);
+      context->CSGetUnorderedAccessViews(0u, 1u, &saved_cs_uav0);
+      const UINT zero_clear[4] = {0u, 0u, 0u, 0u};
+      context->ClearUnorderedAccessViewUint(g_render.tile_bitmask_uav, zero_clear);
+      if (tile_count != 0u) {
+        context->CSSetShader(g_render.tile_bitmask_shader, nullptr, 0u);
+        context->CSSetShaderResources(0u, 1u, &light_views[1]);
+        context->CSSetUnorderedAccessViews(0u, 1u, &g_render.tile_bitmask_uav, nullptr);
+        context->Dispatch((tile_count + 63u) / 64u, 1u, 1u);
+      }
+      const UINT keep_counter = static_cast<UINT>(-1);
+      context->CSSetUnorderedAccessViews(0u, 1u, &saved_cs_uav0, &keep_counter);
+      context->CSSetShaderResources(0u, 1u, &saved_cs_srv0);
+      context->CSSetShader(saved_cs, nullptr, 0u);
+      const std::array<IUnknown*, 3> restored = {saved_cs, saved_cs_srv0, saved_cs_uav0};
+      for (auto* object : restored) {
+        if (object != nullptr) {
+          object->Release();
+        }
+      }
+    }
+  }
+  if (failure == nullptr) {
+    const std::array<uint32_t, 3> needed_bytes = {
+        source_descs[0].ByteWidth, (use_compact ? COMPACT_BITMASK_BYTES : source_descs[1].ByteWidth), scene_copy_bytes};
+    for (size_t index = 0u; index < staging.size(); ++index) {
+      if (*staging[index] != nullptr && *staging_bytes[index] == needed_bytes[index]) continue;
+      if (*staging[index] != nullptr) {
+        (*staging[index])->Release();
+        *staging[index] = nullptr;
+        *staging_bytes[index] = 0u;
+      }
+      // Readback form of the DirectX SDK BasicCompute11 sample: the needed size with staging usage.
+      const D3D11_BUFFER_DESC staging_desc = {
+          .ByteWidth = needed_bytes[index],
+          .Usage = D3D11_USAGE_STAGING,
+          .BindFlags = 0u,
+          .CPUAccessFlags = D3D11_CPU_ACCESS_READ,
+          .MiscFlags = 0u,
+          .StructureByteStride = 0u,
+      };
+      if (FAILED(native_device->CreateBuffer(&staging_desc, nullptr, staging[index]))) {
+        *staging[index] = nullptr;
+        failure = "staging buffer creation failed";
+        break;
+      }
+      *staging_bytes[index] = staging_desc.ByteWidth;
+    }
+  }
+  if (failure == nullptr) {
+    context->CopyResource(slot.lights, sources[0]);
+    context->CopyResource(slot.tiles, (use_compact ? g_render.tile_bitmask_buffer : sources[1]));
+    const D3D11_BOX scene_box = {
+        .left = scene_offset,
+        .top = 0u,
+        .front = 0u,
+        .right = scene_offset + scene_copy_bytes,
+        .bottom = 1u,
+        .back = 1u,
+    };
+    context->CopySubresourceRegion(slot.scene, 0u, 0u, 0u, 0u, sources[2], 0u, &scene_box);
+    slot.compact_tiles = use_compact;
+    slot.tile_count = tile_count;
     slot.light_stride = source_descs[0].StructureByteStride;
     slot.tile_stride = source_descs[1].StructureByteStride;
     slot.layout = layout;
@@ -2036,16 +2414,23 @@ inline bool OnLightingDraw(reshade::api::command_list* cmd_list) {
       source->Release();
     }
   }
+  for (auto* view : light_views) {
+    if (view != nullptr) {
+      view->Release();
+    }
+  }
   return cube_shadows_bound;
 }
 
 // on_drawn of a lighting draw that OnLightingDraw bound the cube shadows for: restores the game's pixel-stage bindings,
-// so the final cube layer is no longer a shader resource when the next shadow pass binds it as a depth target.
+// so the cube depth array is no longer a shader resource when the next shadow pass binds its slices as depth targets.
 inline void OnLightingDrawn(reshade::api::command_list* cmd_list) {
   if (!g_cube.lighting_bound) return;
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
   if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
   context->PSSetShaderResources(LIGHTING_CUBE_DEPTH_REGISTER, 1u, &g_cube.lighting_saved_view);
+  context->PSSetShaderResources(LIGHTING_CUBE_RECORD_SLOT_REGISTER, 1u, &g_cube.lighting_saved_record_slot_view);
+  g_cube.record_slot_valid = false;
   // A plain PSSetConstantBuffers binding reads back as range (0, 4096); restore it the same way.
   if (g_cube.lighting_saved_constants == nullptr
       || (g_cube.lighting_saved_first_constant == 0u && g_cube.lighting_saved_constant_count == 4096u)) {
@@ -2057,10 +2442,14 @@ inline void OnLightingDrawn(reshade::api::command_list* cmd_list) {
   if (g_cube.lighting_saved_view != nullptr) {
     g_cube.lighting_saved_view->Release();
   }
+  if (g_cube.lighting_saved_record_slot_view != nullptr) {
+    g_cube.lighting_saved_record_slot_view->Release();
+  }
   if (g_cube.lighting_saved_constants != nullptr) {
     g_cube.lighting_saved_constants->Release();
   }
   g_cube.lighting_saved_view = nullptr;
+  g_cube.lighting_saved_record_slot_view = nullptr;
   g_cube.lighting_saved_constants = nullptr;
   g_cube.lighting_saved_first_constant = 0u;
   g_cube.lighting_saved_constant_count = 0u;
@@ -2208,50 +2597,65 @@ inline void OnPresent(
           .tile_stride = slot.tile_stride,
       };
       const bool layout_matches = slot.light_stride == sizeof(game_lights::LightParamCpu)
-                                  && slot.tile_stride == sizeof(game_lights::LightIndexDataCpu);
+                                  && slot.tile_stride == sizeof(game_lights::LightIndexDataCpu)
+                                  && (!slot.compact_tiles || slot.tiles_bytes == COMPACT_BITMASK_BYTES);
       if (SUCCEEDED(map_result) && layout_matches) {
         const auto* records = static_cast<const game_lights::LightParamCpu*>(mapped[0].pData);
-        const auto* tiles = static_cast<const game_lights::LightIndexDataCpu*>(mapped[1].pData);
         const auto* scene = static_cast<const uint8_t*>(mapped[2].pData);
         stats.record_count = slot.lights_bytes / static_cast<uint32_t>(sizeof(game_lights::LightParamCpu));
-        stats.tile_count = slot.tiles_bytes / static_cast<uint32_t>(sizeof(game_lights::LightIndexDataCpu));
         // Bit 0: a tile lists the record as a point light. Bit 1: as a spot light.
         std::vector<uint8_t> referenced(stats.record_count, 0u);
         uint64_t point_references = 0u;
-        for (uint32_t tile_index = 0u; tile_index < stats.tile_count; ++tile_index) {
-          const auto& tile = tiles[tile_index];
-          const uint32_t point_count = std::min(tile.point_count, static_cast<uint32_t>(std::size(tile.point_indices)));
-          const uint32_t spot_count = std::min(tile.spot_count, static_cast<uint32_t>(std::size(tile.spot_indices)));
-          stats.max_points_per_tile = std::max(stats.max_points_per_tile, point_count);
-          stats.max_spots_per_tile = std::max(stats.max_spots_per_tile, spot_count);
-          if (point_count != 0u) {
-            stats.nonempty_point_tiles += 1u;
-            point_references += point_count;
-          }
-          for (uint32_t entry = 0u; entry < point_count; ++entry) {
-            const int32_t light_index = tile.point_indices[entry];
-            if (light_index >= 0 && static_cast<uint32_t>(light_index) < stats.record_count) {
-              referenced[light_index] |= 1u;
+        if (slot.compact_tiles) {
+          // M5.9a: TileBitmaskCS already walked every tile, so a set bit is a point-light reference. Tile statistics that
+          // only the full t12 readback can produce stay zero here; they are kept when Diagnostics is on.
+          stats.tile_count = slot.tile_count;
+          const auto* bitmask = static_cast<const uint32_t*>(mapped[1].pData);
+          for (uint32_t word = 0u; word < COMPACT_BITMASK_WORDS; ++word) {
+            for (uint32_t bits = bitmask[word]; bits != 0u; bits &= bits - 1u) {
+              const uint32_t light_index = (word << 5u) + static_cast<uint32_t>(std::countr_zero(bits));
+              if (light_index < stats.record_count) {
+                referenced[light_index] |= 1u;
+              }
             }
           }
-          for (uint32_t entry = 0u; entry < spot_count; ++entry) {
-            const int32_t light_index = tile.spot_indices[entry];
-            if (light_index >= 0 && static_cast<uint32_t>(light_index) < stats.record_count) {
-              referenced[light_index] |= 2u;
+        } else {
+          const auto* tiles = static_cast<const game_lights::LightIndexDataCpu*>(mapped[1].pData);
+          stats.tile_count = slot.tiles_bytes / static_cast<uint32_t>(sizeof(game_lights::LightIndexDataCpu));
+          for (uint32_t tile_index = 0u; tile_index < stats.tile_count; ++tile_index) {
+            const auto& tile = tiles[tile_index];
+            const uint32_t point_count = std::min(tile.point_count, static_cast<uint32_t>(std::size(tile.point_indices)));
+            const uint32_t spot_count = std::min(tile.spot_count, static_cast<uint32_t>(std::size(tile.spot_indices)));
+            stats.max_points_per_tile = std::max(stats.max_points_per_tile, point_count);
+            stats.max_spots_per_tile = std::max(stats.max_spots_per_tile, spot_count);
+            if (point_count != 0u) {
+              stats.nonempty_point_tiles += 1u;
+              point_references += point_count;
+            }
+            for (uint32_t entry = 0u; entry < point_count; ++entry) {
+              const int32_t light_index = tile.point_indices[entry];
+              if (light_index >= 0 && static_cast<uint32_t>(light_index) < stats.record_count) {
+                referenced[light_index] |= 1u;
+              }
+            }
+            for (uint32_t entry = 0u; entry < spot_count; ++entry) {
+              const int32_t light_index = tile.spot_indices[entry];
+              if (light_index >= 0 && static_cast<uint32_t>(light_index) < stats.record_count) {
+                referenced[light_index] |= 2u;
+              }
             }
           }
+          if (stats.nonempty_point_tiles != 0u) {
+            stats.average_points_per_nonempty_tile =
+                static_cast<float>(static_cast<double>(point_references) / static_cast<double>(stats.nonempty_point_tiles));
+          }
         }
-        if (stats.nonempty_point_tiles != 0u) {
-          stats.average_points_per_nonempty_tile =
-              static_cast<float>(static_cast<double>(point_references) / static_cast<double>(stats.nonempty_point_tiles));
-        }
-        const uint32_t scene_end = slot.scene_offset
-                                   + std::max({slot.layout.cascade_count_known ? slot.layout.cascade_count_offset + 4u : 0u,
-                                               slot.layout.split_distance_offset + slot.layout.split_distance_count * 4u,
-                                               slot.layout.view_inverse_offset + 48u});
+        const uint32_t scene_end = std::max({slot.layout.cascade_count_known ? slot.layout.cascade_count_offset + 4u : 0u,
+                                              slot.layout.split_distance_offset + slot.layout.split_distance_count * 4u,
+                                              slot.layout.view_inverse_offset + 48u});
         stats.scene_valid = scene_end <= slot.scene_bytes;
         if (stats.scene_valid) {
-          const uint8_t* scene_base = scene + slot.scene_offset;
+          const uint8_t* scene_base = scene;
           if (slot.layout.cascade_count_known) {
             std::memcpy(&stats.cascade_count, scene_base + slot.layout.cascade_count_offset, sizeof(int32_t));
           }
@@ -2702,49 +3106,53 @@ inline void OnPresent(
           code->Release();
         }
       }
-      // TEXTURECUBE lets M2 view the same resource as a TextureCubeArray.
+      // M5.9c: one depth array of 2 * budget * 6 slices. The first half is the persistent static layer and the second the
+      // dynamic layer, cleared each frame; no view needs TEXTURECUBE, and the lighting shaders read min(static, dynamic).
       const D3D11_TEXTURE2D_DESC depth_desc = {
           .Width = wanted.resolution,
           .Height = wanted.resolution,
           .MipLevels = 1u,
-          .ArraySize = wanted.light_budget * CUBE_FACE_COUNT,
+          .ArraySize = CUBE_LAYER_COUNT * wanted.light_budget * CUBE_FACE_COUNT,
           .Format = DXGI_FORMAT_R16_TYPELESS,
           .SampleDesc = {.Count = 1u, .Quality = 0u},
           .Usage = D3D11_USAGE_DEFAULT,
           .BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE,
           .CPUAccessFlags = 0u,
-          .MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE,
+          .MiscFlags = 0u,
       };
+      if (ok) {
+        ok = check(native_device->CreateTexture2D(&depth_desc, nullptr, &g_cube.depth_texture), "CreateTexture2D (cube depth)");
+      }
       D3D11_DEPTH_STENCIL_VIEW_DESC depth_view_desc = {};
       depth_view_desc.Format = DXGI_FORMAT_D16_UNORM;
       depth_view_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
       depth_view_desc.Texture2DArray.MipSlice = 0u;
+      // SV_RenderTargetArrayIndex is relative to the bound view's FirstArraySlice, so CubeFanoutGS's slot * 6 + face is
+      // the same in both layers.
       depth_view_desc.Texture2DArray.FirstArraySlice = 0u;
       depth_view_desc.Texture2DArray.ArraySize = wanted.light_budget * CUBE_FACE_COUNT;
       for (uint32_t layer = 0u; ok && layer < CUBE_LAYER_COUNT; ++layer) {
-        ok = check(native_device->CreateTexture2D(&depth_desc, nullptr, &g_cube.depth_textures[layer]), "CreateTexture2D (cube depth)");
-        if (ok) {
-          ok = check(native_device->CreateDepthStencilView(g_cube.depth_textures[layer], &depth_view_desc, &g_cube.depth_views[layer]),
-                     "CreateDepthStencilView (cube depth)");
-        }
+        depth_view_desc.Texture2DArray.FirstArraySlice = layer * wanted.light_budget * CUBE_FACE_COUNT;
+        ok = check(native_device->CreateDepthStencilView(g_cube.depth_texture, &depth_view_desc, &g_cube.depth_views[layer]),
+                   "CreateDepthStencilView (cube depth)");
       }
       for (uint32_t slot_index = 0u; ok && slot_index < wanted.light_budget; ++slot_index) {
         D3D11_DEPTH_STENCIL_VIEW_DESC slot_view_desc = depth_view_desc;
         slot_view_desc.Texture2DArray.FirstArraySlice = slot_index * CUBE_FACE_COUNT;
         slot_view_desc.Texture2DArray.ArraySize = CUBE_FACE_COUNT;
-        ok = check(native_device->CreateDepthStencilView(g_cube.depth_textures[CUBE_LAYER_STATIC], &slot_view_desc,
+        ok = check(native_device->CreateDepthStencilView(g_cube.depth_texture, &slot_view_desc,
                                                          &g_cube.static_slot_views[slot_index]),
                    "CreateDepthStencilView (cube slot)");
       }
       if (ok) {
-        D3D11_SHADER_RESOURCE_VIEW_DESC final_view_desc = {};
-        final_view_desc.Format = DXGI_FORMAT_R16_UNORM;
-        final_view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-        final_view_desc.Texture2DArray.MostDetailedMip = 0u;
-        final_view_desc.Texture2DArray.MipLevels = 1u;
-        final_view_desc.Texture2DArray.FirstArraySlice = 0u;
-        final_view_desc.Texture2DArray.ArraySize = wanted.light_budget * CUBE_FACE_COUNT;
-        ok = check(native_device->CreateShaderResourceView(g_cube.depth_textures[CUBE_LAYER_FINAL], &final_view_desc, &g_cube.final_view),
+        D3D11_SHADER_RESOURCE_VIEW_DESC depth_srv_desc = {};
+        depth_srv_desc.Format = DXGI_FORMAT_R16_UNORM;
+        depth_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        depth_srv_desc.Texture2DArray.MostDetailedMip = 0u;
+        depth_srv_desc.Texture2DArray.MipLevels = 1u;
+        depth_srv_desc.Texture2DArray.FirstArraySlice = 0u;
+        depth_srv_desc.Texture2DArray.ArraySize = CUBE_LAYER_COUNT * wanted.light_budget * CUBE_FACE_COUNT;
+        ok = check(native_device->CreateShaderResourceView(g_cube.depth_texture, &depth_srv_desc, &g_cube.depth_srv),
                    "CreateShaderResourceView (cube depth)");
       }
       if (ok) {
@@ -2846,6 +3254,87 @@ inline void OnPresent(
       if (ok) {
         ok = check(context->QueryInterface(IID_PPV_ARGS(&g_cube.context1)), "QueryInterface (ID3D11DeviceContext1)");
       }
+      // M5.9d: the t11 record index -> cube slot table is optional. If it cannot be compiled or created, the table SRV
+      // stays null (reads 0) and the lighting shaders use the position scan instead.
+      if (ok) {
+        ID3DBlob* record_slot_code = nullptr;
+        ID3DBlob* record_slot_errors = nullptr;
+        const HRESULT record_slot_result = renodx::utils::directx::pD3DCompile(
+            CUBE_SHADER_SOURCE, std::strlen(CUBE_SHADER_SOURCE), "extended_shadows_cube", base_defines.data(), nullptr,
+            "CubeRecordSlotCS", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0u, &record_slot_code, &record_slot_errors);
+        std::string record_slot_failure;
+        if (FAILED(record_slot_result)) {
+          std::string message;
+          if (record_slot_errors != nullptr) {
+            message.assign(static_cast<const char*>(record_slot_errors->GetBufferPointer()), record_slot_errors->GetBufferSize());
+          }
+          record_slot_failure =
+              std::format("CubeRecordSlotCS compile failed: 0x{:08X} {}", static_cast<uint32_t>(record_slot_result), message);
+        }
+        if (record_slot_errors != nullptr) {
+          record_slot_errors->Release();
+        }
+        if (record_slot_failure.empty()) {
+          if (FAILED(native_device->CreateComputeShader(record_slot_code->GetBufferPointer(), record_slot_code->GetBufferSize(),
+                                                        nullptr, &g_cube.record_slot_shader))) {
+            record_slot_failure = "CreateComputeShader (record slot) failed";
+          }
+        }
+        if (record_slot_code != nullptr) {
+          record_slot_code->Release();
+        }
+        if (record_slot_failure.empty()) {
+          const D3D11_BUFFER_DESC record_slot_desc = {
+              .ByteWidth = CUBE_RECORD_SLOT_CAPACITY * sizeof(int32_t),
+              .Usage = D3D11_USAGE_DEFAULT,
+              .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+              .CPUAccessFlags = 0u,
+              .MiscFlags = 0u,
+              .StructureByteStride = 0u,
+          };
+          if (FAILED(native_device->CreateBuffer(&record_slot_desc, nullptr, &g_cube.record_slot_buffer))) {
+            record_slot_failure = "CreateBuffer (record slot) failed";
+          }
+        }
+        if (record_slot_failure.empty()) {
+          D3D11_UNORDERED_ACCESS_VIEW_DESC record_slot_uav_desc = {};
+          record_slot_uav_desc.Format = DXGI_FORMAT_R32_SINT;
+          record_slot_uav_desc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+          record_slot_uav_desc.Buffer.FirstElement = 0u;
+          record_slot_uav_desc.Buffer.NumElements = CUBE_RECORD_SLOT_CAPACITY;
+          record_slot_uav_desc.Buffer.Flags = 0u;
+          if (FAILED(native_device->CreateUnorderedAccessView(g_cube.record_slot_buffer, &record_slot_uav_desc,
+                                                              &g_cube.record_slot_uav))) {
+            record_slot_failure = "CreateUnorderedAccessView (record slot) failed";
+          }
+        }
+        if (record_slot_failure.empty()) {
+          D3D11_SHADER_RESOURCE_VIEW_DESC record_slot_srv_desc = {};
+          record_slot_srv_desc.Format = DXGI_FORMAT_R32_SINT;
+          record_slot_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+          record_slot_srv_desc.Buffer.FirstElement = 0u;
+          record_slot_srv_desc.Buffer.NumElements = CUBE_RECORD_SLOT_CAPACITY;
+          if (FAILED(native_device->CreateShaderResourceView(g_cube.record_slot_buffer, &record_slot_srv_desc,
+                                                             &g_cube.record_slot_srv))) {
+            record_slot_failure = "CreateShaderResourceView (record slot) failed";
+          }
+        }
+        if (!record_slot_failure.empty()) {
+          renodx::utils::log::i("[extended-shadows] record-slot table unavailable, lighting shaders use the position scan: ",
+                                record_slot_failure);
+          const std::array<IUnknown*, 4> record_slot_objects = {g_cube.record_slot_srv, g_cube.record_slot_uav,
+                                                                g_cube.record_slot_buffer, g_cube.record_slot_shader};
+          for (auto* object : record_slot_objects) {
+            if (object != nullptr) {
+              object->Release();
+            }
+          }
+          g_cube.record_slot_srv = nullptr;
+          g_cube.record_slot_uav = nullptr;
+          g_cube.record_slot_buffer = nullptr;
+          g_cube.record_slot_shader = nullptr;
+        }
+      }
       if (ok) {
         g_cube.created = true;
         g_cube.status = "ready";
@@ -2888,7 +3377,7 @@ inline void OnPresent(
       }
       std::erase_if(g_cube.targets, [](const CubeTarget& target) { return target.history == 0u; });
 
-      // The preview shows the final layer of the frame that just ended, before maintenance prepares the next one.
+      // The preview shows both layers of the frame that just ended, before maintenance clears the dynamic layer.
       if (g_cube_preview_enabled >= 0.5f) {
         ID3D11ComputeShader* game_compute_shader = nullptr;
         std::array<ID3D11ClassInstance*, 1> compute_instances = {};
@@ -2905,7 +3394,7 @@ inline void OnPresent(
           ID3D11Buffer* game_compute_constants = nullptr;
           context->CSGetConstantBuffers(0u, 1u, &game_compute_constants);
           context->CSSetShader(g_cube.preview_shader, nullptr, 0u);
-          context->CSSetShaderResources(0u, 1u, &g_cube.final_view);
+          context->CSSetShaderResources(0u, 1u, &g_cube.depth_srv);
           context->CSSetUnorderedAccessViews(0u, 1u, &g_cube.preview_target, nullptr);
           context->CSSetConstantBuffers(0u, 1u, &g_cube.light_constants);
           context->Dispatch(CUBE_PREVIEW_WIDTH / 8u, CUBE_PREVIEW_HEIGHT / 8u, 1u);
@@ -2965,10 +3454,8 @@ inline void OnPresent(
         g_cube.uploaded_preview_slot = preview_slot;
         g_cube.slots_changed = false;
       }
-      // While some slots are free, only the active slots' faces are copied: free slots are never drawn into (dynamic draws
-      // use active_slot_mask) nor read (their light record has w = 0), and a slot is copied again from the present it
-      // becomes active.
-      const bool copy_all_slots = g_cube.active_slots >= g_cube.applied.light_budget;
+      // M5.9c: the static layer is never copied. The dynamic layer is cleared in one hardware clear and the lighting
+      // shaders read min(static, dynamic), so moving casters stay sharp and static ones keep their persistent faces.
       for (uint32_t slot_index = 0u; slot_index < MAX_CUBE_LIGHTS; ++slot_index) {
         CubeSlot& cube_slot = g_cube.slots[slot_index];
         if (cube_slot.clear_pending) {
@@ -2976,16 +3463,8 @@ inline void OnPresent(
           cube_slot.clear_pending = false;
           g_cube.slot_clears += 1u;
         }
-        if (copy_all_slots || !cube_slot.active) continue;
-        for (uint32_t face = 0u; face < CUBE_FACE_COUNT; ++face) {
-          const UINT subresource = D3D11CalcSubresource(0u, slot_index * CUBE_FACE_COUNT + face, 1u);
-          context->CopySubresourceRegion(g_cube.depth_textures[CUBE_LAYER_FINAL], subresource, 0u, 0u, 0u,
-                                         g_cube.depth_textures[CUBE_LAYER_STATIC], subresource, nullptr);
-        }
       }
-      if (copy_all_slots) {
-        context->CopyResource(g_cube.depth_textures[CUBE_LAYER_FINAL], g_cube.depth_textures[CUBE_LAYER_STATIC]);
-      }
+      context->ClearDepthStencilView(g_cube.depth_views[CUBE_LAYER_DYNAMIC], D3D11_CLEAR_DEPTH, 1.f, 0u);
       if (gpu_slot.open) {
         context->End(gpu_slot.maintenance_end);
         gpu_slot.maintenance_timed = true;
@@ -3379,9 +3858,9 @@ inline bool DrawTelemetryPanel() {
                    cube_frame.light_view_draws, cube_frame.static_reissued, cube_frame.static_settled, cube_frame.dynamic_reissued,
                    cube_frame.dynamic_deduplicated, cube_frame.upper_pass_reissued, cube_frame.static_source_overflow,
                    cube_frame.untracked_targets);
-    std::format_to(out, "[Cube] lighting: point light shadows {}, bound to {} lighting draws this frame (t{}, b{})\n",
+    std::format_to(out, "[Cube] lighting: point light shadows {}, bound to {} lighting draws this frame (t{}, t{}, b{})\n",
                    (g_cube_apply_enabled >= 0.5f ? "on" : "off"), cube_frame.lighting_binds, LIGHTING_CUBE_DEPTH_REGISTER,
-                   LIGHTING_CUBE_LIGHTS_REGISTER);
+                   LIGHTING_CUBE_RECORD_SLOT_REGISTER, LIGHTING_CUBE_LIGHTS_REGISTER);
     std::format_to(out,
                    "[Cube] skipped: incompatible VS {}, alpha-tested {}, no lights {}, multi-draw indirect {}, non-triangle {}, "
                    "game GS {}, tessellation {}, stream-out {}, class instances {}, non-rigid into single map {}, slot mask upload failed {}\n",

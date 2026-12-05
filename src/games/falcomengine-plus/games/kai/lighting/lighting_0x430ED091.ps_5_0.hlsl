@@ -248,13 +248,16 @@ Texture2D<float4> csLocalContactTex : register(t40);
 #include "../../../shared.h"
 #include "../../../customshaders/shadows/shadows_common.hlsli"
 #include "../../../customshaders/shadows/extended_point_shadows.hlsli"
-// b9 / t41: Extended Shadows cube shadows for the point-light loops (extended_shadows_diag.hpp OnLightingDraw), bound
-// while ext_point_shadow_bound is set: CubeLightConstants and the final D16 cube layer, slice = light slot * 6 + face.
+// b9 / t41 / t43: Extended Shadows cube shadows for the point-light loops (extended_shadows_diag.hpp OnLightingDraw),
+// bound while ext_point_shadow_bound is set: CubeLightConstants, the merged static + dynamic D16 cube depth array
+// (slice = light slot * 6 + face, dynamic layer offset by the Local Light Budget * 6) and the per-frame t11 record index
+// -> cube slot table (0 = not built: fall back to the position scan).
 cbuffer cb_ext_cube_lights : register(b9)
 {
   FalcomCubeShadowLights extCubeLights_g : packoffset(c0);
 }
 Texture2DArray<float> extCubeDepth_g : register(t41);
+Buffer<int> extCubeRecordSlot_g : register(t43);
 #include "../../../customshaders/cortao/cortao_specular_occlusion.hlsli"
 #include "../../../reference/rendering.hlsl"
 #include "../../../reference/brdf.hlsli"
@@ -717,8 +720,8 @@ void main(
       const float4 extCharPosition = extCharWorld / extCharWorld.w;
       r0.xyz *= FalcomExtCharPointShadow(dynamicLights_g, lightIndices_g, v0.xy, lightTileSizeInv_g,
                                          dot(view_g._m02_m12_m22_m32, extCharPosition), extCharPosition.xyz, mrt0_raw.xy,
-                                         chrLightIntensity_g * lightColor_g, extPointRotation, extCubeLights_g, extCubeDepth_g,
-                                         samPoint_s, extPointShadowDebug, true);
+                                         chrLightIntensity_g * lightColor_g, extPointRotation, extCubeRecordSlot_g,
+                                         extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug, true);
     }
     r6.y = (uint)r1.y >> 8;
     r6.x = r1.y;
@@ -2008,10 +2011,15 @@ void main(
         r11.y = dynamicLights_g[lightIdx].color.y;
         r11.z = dynamicLights_g[lightIdx].color.z;
         // Extended Shadows cube shadow: it takes over this lamp's local contact term where it covers the lamp (M5.6b).
-        float extPointCoverage;
-        const float extPointVis = FalcomExtPointShadow(dynamicLights_g[lightIdx].pos, r2.xyz, cortaoSurfaceN, extPointRotation,
-                                                       extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug,
-                                                       extPointCoverage);
+        // Zero diffuse attenuation or zero lamp colour leaves this lamp no diffuse and no specular light: skip the cube
+        // filter for it, except in the Debug View that shows every matched slot.
+        float extPointCoverage = 0.0;
+        float extPointVis = 1.0;
+        if ((r10.w != 0.0 && any(r11.xyz != 0.0)) || shader_injection_data.ext_point_shadow_debug >= 0.5f) {
+          extPointVis = FalcomExtPointShadow(dynamicLights_g[lightIdx].pos, r2.xyz, cortaoSurfaceN, (uint)lightIdx,
+                                             extCubeRecordSlot_g, extPointRotation, extCubeLights_g, extCubeDepth_g,
+                                             samPoint_s, extPointShadowDebug, extPointCoverage);
+        }
         r11.xyz *= lerp(csLocalPointVis, 1.0, extPointCoverage) * extPointVis;
         // Save light direction before H computation for NdotL
         float3 brdf_pt_L = r10.xyz;
@@ -2204,10 +2212,15 @@ void main(
         r10.y = dynamicLights_g[lightIdx].color.y;
         r10.z = dynamicLights_g[lightIdx].color.z;
         // Extended Shadows cube shadow: it takes over this lamp's local contact term where it covers the lamp (M5.6b).
-        float extPointCoverage;
-        const float extPointVis = FalcomExtPointShadow(dynamicLights_g[lightIdx].pos, r2.xyz, cortaoSurfaceN, extPointRotation,
-                                                       extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug,
-                                                       extPointCoverage);
+        // Zero diffuse attenuation or zero lamp colour leaves this lamp no diffuse and no specular light: skip the cube
+        // filter for it, except in the Debug View that shows every matched slot.
+        float extPointCoverage = 0.0;
+        float extPointVis = 1.0;
+        if ((r4.z != 0.0 && any(r10.xyz != 0.0)) || shader_injection_data.ext_point_shadow_debug >= 0.5f) {
+          extPointVis = FalcomExtPointShadow(dynamicLights_g[lightIdx].pos, r2.xyz, cortaoSurfaceN, (uint)lightIdx,
+                                             extCubeRecordSlot_g, extPointRotation, extCubeLights_g, extCubeDepth_g,
+                                             samPoint_s, extPointShadowDebug, extPointCoverage);
+        }
         r10.xyz *= lerp(csLocalPointVis, 1.0, extPointCoverage) * extPointVis;
         r10.xyz = r10.xyz * r6.zzz;
         float3 brdf_vanilla_diffuse_pt_env = r10.xyz * r4.zzz;

@@ -26,6 +26,7 @@
 //   t5 material     the game's material index texture, index in .x of a uint4 (Sora's uint2 mrtTexture2 and Kai's uint4 mrtTexture1 both bind to it)
 //   t6 materials    the game's deferredParams_g (DeferredParam, 144 bytes)
 //   b9 cube         CubeLightConstants (Extended Shadows), bound while ext_point_shadow_bound is set
+//   t43 record slot t11 record index -> cube slot table (Extended Shadows): 0 = not built, -1 = no slot, slot + 1
 //   u0 output       rgba8_unorm: .x point share, .y diagnostic code / 255, .z spot share, .w 1 = written
 
 #include "../../world/shaders/world_rt_lamps.hlsli"
@@ -54,6 +55,8 @@ cbuffer cb_ext_cube_lights : register(b9)
 {
   FalcomCubeShadowLights extCubeLights_g : packoffset(c0);
 }
+// t43: the per-frame t11 record index -> cube slot table OnLightingDraw built (M5.9d); a null binding reads 0.
+Buffer<int> extCubeRecordSlot_g : register(t43);
 
 Texture2D<float4> g_srcDepth                    : register(t0);
 Texture2D<uint4>  g_srcMrtNormal                : register(t1);
@@ -159,11 +162,12 @@ void main(uint2 p : SV_DispatchThreadID)
     }
     if (att <= 0.0) continue;
     float w = dot(lamp.color, float3(0.2126, 0.7152, 0.0722)) * att * max(dot(N, dir), lamp.translucency);
+    if (w <= 0.0) continue;
     if (!spot) {
       int cubeSlot;
-      w *= 1.0 - FalcomExtPointShadowCoverage(FalcomCubeSlotFade(lamp.pos, P, extCubeLights_g, cubeSlot));
+      w *= 1.0 - FalcomExtPointShadowCoverage(FalcomCubeSlotFade(lamp.pos, P, li, extCubeRecordSlot_g, extCubeLights_g, cubeSlot));
+      if (w <= 0.0) continue;
     }
-    if (w <= 0.0) continue;
     if (spot) {
       spotSum += w;
     } else {
