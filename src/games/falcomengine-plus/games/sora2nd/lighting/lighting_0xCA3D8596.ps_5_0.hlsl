@@ -222,6 +222,7 @@ cbuffer cb_ext_cube_lights : register(b9)
 }
 Texture2DArray<float> extCubeDepth_g : register(t41);
 Buffer<int> extCubeRecordSlot_g : register(t43);
+SamplerComparisonState extCubeCmpSampler_g : register(s10);
 #include "../../../customshaders/cortao/cortao_specular_occlusion.hlsli"
 #include "../../../customshaders/dyncube/dyncube_sample.hlsli"
 #include "../../../customshaders/dyncube/dyncube_resolve.hlsli"
@@ -597,7 +598,7 @@ if (shader_injection_data.pt_gi_bound > 0.5f) {
                                          lerp(chrShadowColor_g, lightColor_g, charCsm * 0.75 + 0.25),
                                          max(lightProbe_g[0].xyz, 0.0), extCharCenterDepth, extCharNeighborDepths,
                                          v1.zw, invVPSize_g, extCubeRecordSlot_g, extCubeLights_g, extCubeDepth_g,
-                                         samPoint_s, extPointShadowDebug);
+                                         samPoint_s, extCubeCmpSampler_g, extPointShadowDebug);
     }
     r8.yz = (uint2)r3.xx >> int2(5,10);
     r8.x = r3.x;
@@ -1604,7 +1605,7 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
         if ((r5.y != 0.0 && any(r13.xyz != 0.0)) || shader_injection_data.ext_point_shadow_debug >= 0.5f) {
           extPointVis = FalcomExtPointShadow(dynamicLights_g[r2.w].pos, r4.xyz, cortaoSurfaceN, (uint)(int)r2.w,
                                              extCubeRecordSlot_g, extPointRotation, extCubeLights_g, extCubeDepth_g,
-                                             samPoint_s, extPointShadowDebug, extPointCoverage);
+                                             samPoint_s, extCubeCmpSampler_g, extPointShadowDebug, extPointCoverage);
         }
         r13.xyz *= lerp(csLocalPointVis, 1.0, extPointCoverage) * extPointVis;
         // ── BRDF Point Light ──
@@ -1818,7 +1819,7 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
         if ((r5.y != 0.0 && any(r11.xyz != 0.0)) || shader_injection_data.ext_point_shadow_debug >= 0.5f) {
           extPointVis = FalcomExtPointShadow(dynamicLights_g[r1.y].pos, r4.xyz, cortaoSurfaceN, (uint)(int)r1.y,
                                              extCubeRecordSlot_g, extPointRotation, extCubeLights_g, extCubeDepth_g,
-                                             samPoint_s, extPointShadowDebug, extPointCoverage);
+                                             samPoint_s, extCubeCmpSampler_g, extPointShadowDebug, extPointCoverage);
         }
         r11.xyz *= lerp(csLocalPointVis, 1.0, extPointCoverage) * extPointVis;
         r11.xyz = r11.xyz * r5.zzz;

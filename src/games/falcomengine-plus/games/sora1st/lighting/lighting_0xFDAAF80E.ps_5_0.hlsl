@@ -229,6 +229,7 @@ cbuffer cb_ext_cube_lights : register(b9)
 }
 Texture2DArray<float> extCubeDepth_g : register(t41);
 Buffer<int> extCubeRecordSlot_g : register(t43);
+SamplerComparisonState extCubeCmpSampler_g : register(s10);
 #include "../../../customshaders/cortao/cortao_specular_occlusion.hlsli"
 #include "../../../customshaders/dyncube/dyncube_sample.hlsli"
 #include "../../../customshaders/dyncube/dyncube_resolve.hlsli"
@@ -402,7 +403,7 @@ void main(
                                               shadowTexture.SampleLevel(samLinear_s, min(shadowUVClamp_g.xy, v1.xy), 0).x * 0.75 + 0.25),
                                          max(lightProbe_g[0].xyz, 0.0), extCharCenterDepth, extCharNeighborDepths,
                                          v1.zw, invVPSize_g, extCubeRecordSlot_g, extCubeLights_g, extCubeDepth_g,
-                                         samPoint_s, extPointShadowDebug);
+                                         samPoint_s, extCubeCmpSampler_g, extPointShadowDebug);
     }
     r5.yz = (uint2)r3.xx >> int2(5,10);
     r5.x = r3.x;
@@ -1330,7 +1331,7 @@ void main(
         if ((brdf_combinedAtten_pt != 0.0 && any(r13.yzw != 0.0)) || shader_injection_data.ext_point_shadow_debug >= 0.5f) {
           extPointVis = FalcomExtPointShadow(dynamicLights_g[r2.w].pos, r5.xyz, cortaoSurfaceN, (uint)(int)r2.w,
                                              extCubeRecordSlot_g, extPointRotation, extCubeLights_g, extCubeDepth_g,
-                                             samPoint_s, extPointShadowDebug, extPointCoverage);
+                                             samPoint_s, extCubeCmpSampler_g, extPointShadowDebug, extPointCoverage);
         }
         r13.yzw *= lerp(csLocalPointVis, 1.0, extPointCoverage) * extPointVis;
         // ── BRDF Diffuse (Hammon) ──
@@ -1538,7 +1539,7 @@ void main(
         if ((brdf_combinedAtten_env != 0.0 && any(r10.xyz != 0.0)) || shader_injection_data.ext_point_shadow_debug >= 0.5f) {
           extPointVis = FalcomExtPointShadow(dynamicLights_g[r1.w].pos, r5.xyz, cortaoSurfaceN, (uint)(int)r1.w,
                                              extCubeRecordSlot_g, extPointRotation, extCubeLights_g, extCubeDepth_g,
-                                             samPoint_s, extPointShadowDebug, extPointCoverage);
+                                             samPoint_s, extCubeCmpSampler_g, extPointShadowDebug, extPointCoverage);
         }
         r10.xyz *= lerp(csLocalPointVis, 1.0, extPointCoverage) * extPointVis;
         // ── BRDF Diffuse (Hammon) ──

@@ -324,10 +324,10 @@ ShaderInjectData shader_injection = {
     .dynCube_ssr_confidence_fallback = 0.f,
     .dynCube_vertical_offset = 0.f,
     .dynCube_worldbox_contrib = 0.25f,
-    .ext_char_point_shadow_bias = 1.f,
+    .ext_char_point_shadow_bias = 1.5f,
     .ext_char_point_shadow_blur_radius = 0.015f,
     .ext_char_point_shadow_light_size = 0.1f,
-    .ext_char_point_shadow_terminator_fade = 0.35f,
+    .ext_char_point_shadow_terminator_fade = 0.f,
     .ext_point_shadow_contact_fix = 2.f,
     .dynCube_capture_soften = 0.f,
     .dynCube_global_strength = 1.f,
@@ -17967,9 +17967,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 0.35f,
         .label = "Light Clearance",
         .section = "Extended Shadows",
-        .tooltip = "Radius in world units of a sphere around each light: casters inside it are ignored (whole triangles skipped, "
-                   "crossing triangles cut per pixel) and surfaces inside it stay lit, so the lamp's own bulb, glass and housing "
-                   "do not shadow its light. A change rebuilds the cube maps once it has held for half a second.",
+        .tooltip = "Clearance distance in world units around each light: casters inside the near-plane clearance cube are clipped "
+                   "in hardware and surfaces inside the clearance sphere stay lit, so the lamp's own bulb, glass and housing do "
+                   "not shadow its light. A change rebuilds the cube maps once it has held for half a second.",
         .min = 0.f,
         .max = 1.f,
         .format = "%.2f",
@@ -17983,10 +17983,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 1.f,
         .label = "Static Caster Refresh",
         .section = "Extended Shadows",
-        .tooltip = "How long the game's cached shadow maps keep adding casters to a light's static cube faces. Settle: their "
-                   "first 16 drawn frames only (cheapest; casters drawn later are missed). Every 4th Frame: then every 4th "
-                   "frame they are drawn, staggered across casters. Every Frame: every frame they are drawn (most complete, most GPU work). Takes effect "
-                   "at once; casters already captured stay.",
+        .tooltip = "How the game's static shadow maps feed each light's static cube faces. Settle (6 Frames): first 6 drawn "
+                   "frames per visible light only. Auto (Settle + Dirty): settles after 6 drawn frames, then automatically "
+                   "refreshes only if a static shadow map's casters change or it redraws after idling (0 static draws on steady "
+                   "frames). Every Frame: every frame they are drawn. Takes effect at once; casters already captured stay.",
         .labels = std::vector<std::string>(falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.begin(),
                                            falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.end()),
         .is_enabled = extended_shadows_cube_on,
@@ -18249,7 +18249,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCharBias",
         .binding = &shader_injection.ext_char_point_shadow_bias,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
+        .default_value = 1.5f,
         .label = "Character Bias",
         .section = "Extended Shadows",
         .tooltip = "Normal offset and depth bias in cube texels for shadows on characters. Raise it if faces or clothes show "
@@ -18280,12 +18280,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCharTerminatorFade",
         .binding = &shader_injection.ext_char_point_shadow_terminator_fade,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.35f,
+        .default_value = 0.f,
         .label = "Character Form Shading",
         .section = "Extended Shadows",
         .tooltip = "Smoothly shades a character's surface into shadow as its normal turns away from a point light (N.L from this "
                    "value down to 0), using the G-buffer normal while keeping cube self-shadowing on geometric normals. Also "
-                   "skips cube shadow reads on the back hemisphere. 0 = off.",
+                   "skips cube shadow reads on the back hemisphere. 0 = off (default, preserves vanilla omnidirectional "
+                   "character lighting outside cast shadows).",
         .min = 0.f,
         .max = 1.f,
         .format = "%.2f",

@@ -32,9 +32,8 @@
 // restores the game's bindings after the draw.
 // M2.1: Cube Resolution, Local Light Budget (active light slots, at most MAX_CUBE_LIGHTS; the fan-out shader is compiled
 // with one GS instance per slot, per pass) and Light Clearance are applied by rebuilding every cube resource once a changed
-// value has held for CUBE_SETTINGS_SETTLE_FRAMES presents. M3.0: Light Clearance is a sphere around each lamp, separate from
-// the near plane: the fan-out shader skips triangles inside it, CubeClearancePS discards the fragments of triangles that
-// cross it, and the lighting shaders leave receivers inside it lit, so a lamp's own fixture casts nothing.
+// value has held for CUBE_SETTINGS_SETTLE_FRAMES presents. M5.11: Light Clearance is folded into the hardware near plane of
+// the depth-only cube pass, and the lighting shaders leave receivers inside it lit, so a lamp's own fixture casts nothing.
 // Depth is standard D3D cube addressing with a per-light perspective depth: depth = A + B / major_axis_distance,
 // A = far / (far - near), B = -far * near / (far - near), far = light radius at assignment, cleared to 1, LESS.
 // Cube GPU Timing (off by default) samples one frame in GPU_TIMING_INTERVAL with whole-frame, shadow-span and cube
@@ -50,8 +49,7 @@
 // smoothed forward speed (at most CUBE_LOOKAHEAD_MAX_DISTANCE, below half of CUBE_REPLACE_MARGIN).
 // M5.8: b1 lists the slots a re-issued draw renders into; the fan-out shader is compiled with 1, 4, 8, 16 or 32 GS instances
 // per pass (CUBE_FANOUT_INSTANCE_COUNTS) and a draw runs the smallest one that holds its list, one pass per
-// CUBE_FANOUT_PASS_SLOTS listed slots. Every 4th Frame refreshes each slot's static faces on that slot's own phase over
-// its map's drawn frames.
+// CUBE_FANOUT_PASS_SLOTS listed slots. M5.11 replaces the periodic static refresh with settle-count, dirty and idle triggers.
 // M5.9: with Diagnostics off TileBitmaskCS compresses t12 to one bit per referenced t11 record, so the readback copies
 // 512 bytes instead of every tile, and cb_scene is copied as the subrange OnPresent reads; the cube depth array is two
 // layers of one texture, the dynamic one cleared each frame instead of being copied over the static layer.
@@ -209,14 +207,20 @@ inline constexpr uint32_t CUBE_LAYER_STATIC = 0u;
 inline constexpr uint32_t CUBE_LAYER_DYNAMIC = 1u;
 inline constexpr uint32_t CUBE_LAYER_COUNT = 2u;
 // Frames in which one single shadow map's draws are re-issued into a light slot's static faces.
-inline constexpr uint32_t CUBE_STATIC_SOURCE_FRAMES = 16u;
-inline constexpr uint32_t CUBE_MAX_STATIC_SOURCES = 16u;
-// Static Caster Refresh (M3.2): after its first CUBE_STATIC_SOURCE_FRAMES drawn frames a single map stops (Settle), feeds
-// every CUBE_STATIC_REFRESH_INTERVAL-th frame it is drawn (Every 4th Frame), or feeds every frame it is drawn (Every Frame).
-inline constexpr uint32_t CUBE_STATIC_REFRESH_INTERVAL = 4u;
-inline constexpr std::array<const char*, 3> CUBE_STATIC_REISSUE_NAMES = {"Settle (16 Frames)", "Every 4th Frame", "Every Frame"};
-static_assert(CUBE_STATIC_SOURCE_FRAMES == 16u && CUBE_STATIC_REFRESH_INTERVAL == 4u, "CUBE_STATIC_REISSUE_NAMES spells out these counts");
-inline constexpr size_t CUBE_MAX_TARGETS = 32u;
+inline constexpr uint32_t CUBE_STATIC_SOURCE_FRAMES = 6u;
+inline constexpr uint32_t CUBE_MAX_STATIC_SOURCES = 32u;
+// Static Caster Refresh (M5.11 A2): a single map settles after CUBE_STATIC_SOURCE_FRAMES drawn frames. Auto (Settle + Dirty)
+// then re-issues it only when its casters change (CUBE_STATIC_DIRTY_COOLDOWN_FRAMES) or it redraws after idling
+// (CUBE_STATIC_IDLE_REDRAW_GAP) frames; Every Frame always re-issues it.
+inline constexpr uint32_t CUBE_STATIC_DIRTY_COOLDOWN_FRAMES = 4u;
+inline constexpr uint64_t CUBE_STATIC_IDLE_REDRAW_GAP = 16u;
+inline constexpr size_t CUBE_MAX_STATIC_MESH_KEYS = 8192u;
+inline constexpr uint32_t CUBE_STALE_RELEASE_READBACKS = 32u;
+inline constexpr float CUBE_STALE_RELEASE_GAP = 80.f;
+inline constexpr std::array<const char*, 3> CUBE_STATIC_REISSUE_NAMES = {
+    "Settle (6 Frames)", "Auto (Settle + Dirty)", "Every Frame"};
+static_assert(CUBE_STATIC_SOURCE_FRAMES == 6u, "CUBE_STATIC_REISSUE_NAMES spells out the settle count");
+inline constexpr size_t CUBE_MAX_TARGETS = 64u;
 // Frames covered by CubeTarget::history (one bit per frame).
 inline constexpr uint32_t CUBE_CADENCE_FRAMES = 64u;
 inline constexpr uint32_t CUBE_PREVIEW_TILE = 256u;
@@ -258,8 +262,9 @@ inline constexpr float CUBE_LOOKAHEAD_MAX_INTERVAL_SECONDS = 0.5f;
 // Gap is 1-Lipschitz in the camera position: a lookahead change of at most 2 * max can move two gaps 4 * max apart,
 // which must stay under the 2 * CUBE_REPLACE_MARGIN a swap and its reversal need, or reversing direction could thrash.
 static_assert(2.f * CUBE_LOOKAHEAD_MAX_DISTANCE < CUBE_REPLACE_MARGIN, "lookahead must stay below half the replacement margin");
-// Near plane = max(radius * CUBE_NEAR_RATIO, CUBE_MIN_NEAR); Light Clearance is a separate sphere (M3.0). A light needs
-// radius > 2 * max(CUBE_MIN_NEAR, Light Clearance).
+// Near plane = max({radius * CUBE_NEAR_RATIO, CUBE_MIN_NEAR, Light Clearance}): casters inside the clearance cube are
+// clipped by hardware near-plane clipping during depth-only (PS = nullptr) cube rasterization, and receivers inside the
+// clearance sphere stay lit in the lighting shader. A light needs radius > 2 * max(CUBE_MIN_NEAR, Light Clearance).
 inline constexpr float CUBE_NEAR_RATIO = 0.02f;
 inline constexpr float CUBE_MIN_NEAR = 0.05f;
 // M2/M5.1: pixel-stage registers of the cube shadows in the Sora 1st, Sora 2nd and Kai lighting shaders, which declare
@@ -267,6 +272,8 @@ inline constexpr float CUBE_MIN_NEAR = 0.05f;
 inline constexpr uint32_t LIGHTING_CUBE_DEPTH_REGISTER = 41u;
 inline constexpr uint32_t LIGHTING_CUBE_LIGHTS_REGISTER = 9u;
 inline constexpr uint32_t LIGHTING_CUBE_RECORD_SLOT_REGISTER = 43u;
+// M5.11 A3: comparison sampler for the hardware SampleCmpLevelZero PCF, verified free in all four lighting shaders.
+inline constexpr uint32_t LIGHTING_CUBE_CMP_SAMPLER_REGISTER = 10u;
 inline constexpr uint32_t CUBE_RECORD_SLOT_CAPACITY = 4096u;
 static_assert(CUBE_RECORD_SLOT_CAPACITY == COMPACT_BITMASK_MAX_RECORDS && (CUBE_RECORD_SLOT_CAPACITY % 64u) == 0u,
               "the record-slot table covers every t11 record and dispatches whole threadgroups");
@@ -648,7 +655,7 @@ static_assert(MAX_CUBE_LIGHTS == 64u && CUBE_PREVIEW_TILE == 256u,
 
 // b0 of both cube shaders: per light (xyz position, radius = far plane; w = 0: inactive) and (A, B, near, unused); preview
 // (slot, resolution, Local Light Budget, highest active slot + 1: the lighting shaders search slots below it); clearance
-// (Light Clearance, its square, match distance squared: a lamp owns a slot within it); fade (M5.5: each slot's shadow
+// (Light Clearance, its square, match distance squared, unused: a lamp owns a slot within it); fade (M5.5: each slot's shadow
 // fade-in, read only by the lighting shaders). M2 binds the same buffer at
 // LIGHTING_CUBE_LIGHTS_REGISTER;
 // extended_point_shadows.hlsli mirrors it as FalcomCubeShadowLights, and its FalcomCubeFaceCoordinates mirrors
@@ -696,8 +703,6 @@ struct FanoutInput
 struct FanoutOutput
 {
   float4 position : SV_Position;
-  float3 from_light : TEXCOORD0;
-  nointerpolation float clearance_squared : TEXCOORD1;
   uint slice : SV_RenderTargetArrayIndex;
 };
 
@@ -752,15 +757,13 @@ void CubeFanoutGS(triangle FanoutInput input[3], uint instance : SV_GSInstanceID
   {
     return;
   }
-  // Light Clearance: the sphere is convex, so a triangle with all three corners inside it is entirely inside and skipped.
-  // CubeClearancePS discards the inside part of a triangle that crosses it.
-  const float clearance_squared = g_clearance.y;
-  if (dot(direction[0], direction[0]) <= clearance_squared && dot(direction[1], direction[1]) <= clearance_squared
-      && dot(direction[2], direction[2]) <= clearance_squared)
+  const float4 depth = g_light_depth[slot];
+  // Light Clearance is folded into depth.z (the hardware near plane): a triangle whose AABB lies wholly
+  // inside [-depth.z, depth.z]^3 is behind the near plane of every cube face and can be skipped early.
+  if (all(box_min >= -depth.z) && all(box_max <= depth.z))
   {
     return;
   }
-  const float4 depth = g_light_depth[slot];
   [unroll]
   for (uint face = 0u; face < 6u; ++face)
   {
@@ -769,7 +772,7 @@ void CubeFanoutGS(triangle FanoutInput input[3], uint instance : SV_GSInstanceID
                               face == 2u ? box_max.y :
                               face == 3u ? -box_min.y :
                               face == 4u ? box_max.z : -box_min.z);
-    if (face_w_max < depth.z)
+    if (face_w_max <= depth.z)
     {
       continue;
     }
@@ -789,7 +792,7 @@ void CubeFanoutGS(triangle FanoutInput input[3], uint instance : SV_GSInstanceID
     const float3 x = float3(clip[0].x, clip[1].x, clip[2].x);
     const float3 y = float3(clip[0].y, clip[1].y, clip[2].y);
     const float3 w = float3(clip[0].w, clip[1].w, clip[2].w);
-    if (all(x > w) || all(x < -w) || all(y > w) || all(y < -w) || all(w < depth.z))
+    if (all(x > w) || all(x < -w) || all(y > w) || all(y < -w) || all(w <= depth.z))
     {
       continue;
     }
@@ -798,24 +801,10 @@ void CubeFanoutGS(triangle FanoutInput input[3], uint instance : SV_GSInstanceID
     {
       FanoutOutput output;
       output.position = clip[output_corner];
-      output.from_light = direction[output_corner];
-      output.clearance_squared = clearance_squared;
       output.slice = slot * 6u + face;
       stream.Append(output);
     }
     stream.RestartStrip();
-  }
-}
-
-// Bound with the fan-out shader while Light Clearance > 0. It reads no resources: the GS passes the offset from the light
-// (linear in world space, so perspective-correct interpolation is exact) and the clearance squared. SV_Position is
-// declared so the inputs line up with the GS output registers.
-void CubeClearancePS(float4 position : SV_Position, float3 from_light : TEXCOORD0,
-                     nointerpolation float clearance_squared : TEXCOORD1)
-{
-  if (dot(from_light, from_light) <= clearance_squared)
-  {
-    discard;
   }
 }
 
@@ -857,9 +846,8 @@ void CubePreviewCS(uint3 thread_id : SV_DispatchThreadID)
   g_preview_target[thread_id.xy] = float4(color, 1.0);
 }
 
-// M5.9d: one table entry per t11 record: 0 = table not populated, -1 = no cube slot, slot + 1 = the record's slot in bits
-// 0-6. Bit 7 (128) = the slot received dynamic casters this frame (M5.10b), so the lighting shaders can skip the dynamic
-// cube layer otherwise. The lighting and contact_local shaders read it at t43 and fall back to the position scan on 0.
+// M5.11a: one table entry per t11 record: 0 = table not populated/OOB, -1 = no cube slot, 1..64 = slot + 1.
+// The lighting and contact_local shaders read it at t43 and fall back to the position scan on 0.
 struct CubeLightRecord
 {
   float3 pos;
@@ -868,7 +856,6 @@ struct CubeLightRecord
 };
 
 StructuredBuffer<CubeLightRecord> g_record_lights : register(t1);
-Buffer<uint> g_dyn_occupancy : register(t2);
 RWBuffer<int> g_record_slot : register(u1);
 
 [numthreads(64, 1, 1)]
@@ -897,34 +884,11 @@ void CubeRecordSlotCS(uint3 dispatch_id : SV_DispatchThreadID)
     const float3 offset = light.xyz - lamp_pos;
     if (light.w > 0.0 && dot(offset, offset) <= g_clearance.z)
     {
-      const bool has_dynamic = (g_clearance.w < 0.5 || g_dyn_occupancy[slot] != 0u);
-      encoded = ((int)slot + 1) | (has_dynamic ? 128 : 0);
+      encoded = (int)slot + 1;
       break;
     }
   }
   g_record_slot[idx] = encoded;
-}
-)hlsl";
-
-// M5.10b: dynamic-layer occupancy. One pass over a re-issued dynamic draw sets g_dyn_occupancy[slot] when any of its
-// fragments survives the Light Clearance discard, so CubeRecordSlotCS can mark those slots as having dynamic casters.
-// Standalone (not part of CUBE_SHADER_SOURCE) so its register(u0) does not collide with the preview target.
-inline constexpr const char* CUBE_CLEARANCE_DYN_SHADER_SOURCE = R"hlsl(
-RWBuffer<uint> g_dyn_occupancy : register(u0);
-
-void CubeClearanceDynPS(float4 position : SV_Position, float3 from_light : TEXCOORD0,
-                        nointerpolation float clearance_squared : TEXCOORD1,
-                        nointerpolation uint slice : SV_RenderTargetArrayIndex)
-{
-  if (dot(from_light, from_light) <= clearance_squared)
-  {
-    discard;
-  }
-  const uint slot = slice / 6u;
-  if (slot < 64u && g_dyn_occupancy[slot] == 0u)
-  {
-    g_dyn_occupancy[slot] = 1u;
-  }
 }
 )hlsl";
 
@@ -953,19 +917,23 @@ struct CubeSlot {
   std::array<CubeStaticSource, CUBE_MAX_STATIC_SOURCES> static_sources = {};
 };
 
-// A depth view the game renders light-view draws into. array_size is the texture's: 1 = single (static) map, more =
-// array slice (dynamic). history bit n is set when the view was drawn n frames ago.
+// A depth view the game renders light-view draws into. array_size is the texture's: 1 = single (static) map, more = array
+// slice (static or dynamic, see the classification in ObserveDraw). history bit n is set when the view was drawn n frames ago.
 struct CubeTarget {
   uint64_t view = 0u;
+  uint64_t resource = 0u;
   uint32_t width = 0u;
   uint32_t height = 0u;
   uint32_t first_slice = 0u;
   uint32_t array_size = 1u;
+  bool ever_skinned = false;
   uint32_t frame_draws = 0u;
-  // Frames this view has been drawn in since it was first tracked: the shared phase of Every 4th Frame (M5.8).
+  uint64_t frame_draw_sig = 0u;
   uint32_t drawn_frames = 0u;
   uint32_t last_draws = 0u;
+  uint64_t last_draw_sig = 0u;
   uint64_t last_drawn_frame = 0u;
+  uint32_t dirty_frames = 0u;
   uint64_t history = 0u;
 };
 
@@ -975,9 +943,14 @@ struct CubeFrameStats {
   uint32_t static_settled = 0u;
   uint32_t dynamic_reissued = 0u;
   uint32_t dynamic_deduplicated = 0u;
+  // Rigid direct draws skipped because every visible slot already captured that mesh from a static target.
+  uint32_t dynamic_static_deduplicated = 0u;
+  // Static re-issues caused by the Auto (Settle + Dirty) change/idle latch rather than burn-in.
+  uint32_t static_dirty_reissued = 0u;
   // Re-issued draws that also ran fan-out pass 1 (draws into more than CUBE_FANOUT_PASS_SLOTS slots).
   uint32_t upper_pass_reissued = 0u;
   uint64_t dynamic_source_view = 0u;
+  uint64_t dynamic_source_resource = 0u;
   uint32_t static_source_overflow = 0u;
   uint32_t untracked_targets = 0u;
   uint32_t skipped_incompatible_vs = 0u;
@@ -1022,7 +995,6 @@ struct CubeState {
   // Fan-out variants (CUBE_FANOUT_VARIANT_COUNT); only those a draw can select under the applied budget are created.
   std::array<ID3D11GeometryShader*, CUBE_FANOUT_VARIANT_COUNT> fanout_shaders = {};
   ID3D11ComputeShader* preview_shader = nullptr;
-  ID3D11PixelShader* clearance_shader = nullptr;
   // One merged depth array: CUBE_LAYER_STATIC holds the persistent static casters, CUBE_LAYER_DYNAMIC is cleared every
   // frame and holds the dynamic (array-target) casters; both are read as min(static, dynamic).
   ID3D11Texture2D* depth_texture = nullptr;
@@ -1040,12 +1012,7 @@ struct CubeState {
   ID3D11UnorderedAccessView* record_slot_uav = nullptr;
   ID3D11ShaderResourceView* record_slot_srv = nullptr;
   bool record_slot_valid = false;
-  // M5.10b: optional dynamic-layer occupancy table (CubeClearanceDynPS / CubeRecordSlotCS); without it every slot samples
-  // both cube layers.
-  ID3D11PixelShader* clearance_dyn_shader = nullptr;
-  ID3D11Buffer* dyn_occupancy_buffer = nullptr;
-  ID3D11UnorderedAccessView* dyn_occupancy_uav = nullptr;
-  ID3D11ShaderResourceView* dyn_occupancy_srv = nullptr;
+  ID3D11SamplerState* cmp_sampler = nullptr;
   ID3D11Buffer* light_constants = nullptr;
   ID3D11Buffer* slot_list_constants = nullptr;
   // The slot mask whose list slot_list_constants holds; 0 = nothing uploaded yet (a re-issued draw always has a non-zero mask).
@@ -1065,6 +1032,7 @@ struct CubeState {
   uint32_t slot_clears = 0u;
   uint32_t evictions = 0u;
   uint32_t releases = 0u;
+  uint32_t stale_releases = 0u;
   uint32_t uploaded_preview_slot = 0u;
   // M5.5: present time of the last fade-in step.
   std::chrono::steady_clock::time_point fade_time = {};
@@ -1075,6 +1043,11 @@ struct CubeState {
   std::array<float, 3> lookahead_velocity = {};
   // Signed lookahead along the view axis of the last selection, in world units.
   float lookahead = 0.f;
+  // M5.11 A2: rigid direct meshes seen on static targets (mesh_key -> static target DSV handle), double-buffered every
+  // CUBE_CADENCE_FRAMES presents so settled static targets stay deduplicated on the dynamic pass without unbounded growth.
+  std::unordered_map<uint64_t, uint64_t> static_mesh_current;
+  std::unordered_map<uint64_t, uint64_t> static_mesh_previous;
+  uint64_t static_mesh_epoch_frame = 0u;
   std::vector<CubeTarget> targets;
   CubeFrameStats frame;
   CubeTimingStats timing;
@@ -1082,6 +1055,7 @@ struct CubeState {
   bool lighting_bound = false;
   ID3D11ShaderResourceView* lighting_saved_view = nullptr;
   ID3D11ShaderResourceView* lighting_saved_record_slot_view = nullptr;
+  ID3D11SamplerState* lighting_saved_cmp_sampler = nullptr;
   ID3D11Buffer* lighting_saved_constants = nullptr;
   UINT lighting_saved_first_constant = 0u;
   UINT lighting_saved_constant_count = 0u;
@@ -1101,6 +1075,7 @@ struct CubeSnapshot {
   uint32_t slot_clears = 0u;
   uint32_t evictions = 0u;
   uint32_t releases = 0u;
+  uint32_t stale_releases = 0u;
   std::vector<CubeTarget> targets;
   uint64_t preview_view = 0u;
   uint32_t preview_slot = 0u;
@@ -1133,7 +1108,6 @@ inline void ReleaseCubeResources() {
     release(fanout_shader);
   }
   release(g_cube.preview_shader);
-  release(g_cube.clearance_shader);
   for (auto* depth_view : g_cube.depth_views) {
     release(depth_view);
   }
@@ -1149,10 +1123,7 @@ inline void ReleaseCubeResources() {
   release(g_cube.record_slot_srv);
   release(g_cube.record_slot_uav);
   release(g_cube.record_slot_buffer);
-  release(g_cube.clearance_dyn_shader);
-  release(g_cube.dyn_occupancy_srv);
-  release(g_cube.dyn_occupancy_uav);
-  release(g_cube.dyn_occupancy_buffer);
+  release(g_cube.cmp_sampler);
   release(g_cube.light_constants);
   release(g_cube.slot_list_constants);
   release(g_cube.identity_shadow_constants);
@@ -1160,6 +1131,7 @@ inline void ReleaseCubeResources() {
   release(g_cube.depth_state);
   release(g_cube.lighting_saved_view);
   release(g_cube.lighting_saved_record_slot_view);
+  release(g_cube.lighting_saved_cmp_sampler);
   release(g_cube.lighting_saved_constants);
   g_cube = CubeState{};
 }
@@ -1397,6 +1369,34 @@ struct DrawCall {
   uint32_t indirect_draw_count = 0u;
 };
 
+// Zero-API-call identity of a direct light-view mesh: geometry buffer, range, vertex shader and, with include_instance_range,
+// the buffer offset and instance range. Shared by the cube pass and the duplicate-mesh diagnostics.
+inline uint64_t ComputeDirectMeshKey(ID3D11DeviceContext* context, const DrawCall& call, uint32_t vs_hash,
+                                     bool include_instance_range) {
+  ID3D11Buffer* geometry_buffer = nullptr;
+  UINT buffer_offset = 0u;
+  if (call.kind == DrawKind::INDEXED) {
+    DXGI_FORMAT index_format = DXGI_FORMAT_UNKNOWN;
+    context->IAGetIndexBuffer(&geometry_buffer, &index_format, &buffer_offset);
+  } else {
+    UINT vertex_stride = 0u;
+    context->IAGetVertexBuffers(0u, 1u, &geometry_buffer, &vertex_stride, &buffer_offset);
+  }
+  const auto geometry_key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(geometry_buffer));
+  if (geometry_buffer != nullptr) {
+    geometry_buffer->Release();
+  }
+  uint64_t key = (geometry_key * 0x9E3779B97F4A7C15ull)
+                 ^ ((static_cast<uint64_t>(call.first) << 32u) | call.count)
+                 ^ (static_cast<uint64_t>(vs_hash) * 0xC2B2AE3D27D4EB4Full)
+                 ^ (static_cast<uint64_t>(static_cast<uint32_t>(call.vertex_offset)) * 0x165667B19E3779F9ull);
+  if (include_instance_range) {
+    key ^= (static_cast<uint64_t>(buffer_offset) * 0x94D049BB133111EBull)
+           ^ ((static_cast<uint64_t>(call.first_instance) << 32u) | call.instance_count);
+  }
+  return key;
+}
+
 // Draw events: classifies the draw, accumulates the frame statistics, times shadow-candidate runs and, on probe frames,
 // re-issues light-view draws with the probe geometry shader. Runs before the game's draw executes.
 inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& call) {
@@ -1549,21 +1549,45 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     const auto cube_start = std::chrono::steady_clock::now();
     auto& cube_frame = g_cube.frame;
     cube_frame.light_view_draws += 1u;
-    // The game's target decides the layer: a single shadow map holds cached static casters, an array slice (sun cascade
-    // or spot shadow) holds the casters the game draws every frame.
     const auto depth_key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(depth_view));
-    bool array_target = false;
-    // The view's drawn frames, shared by every slot it feeds; 0 = untracked view (CUBE_MAX_TARGETS reached).
-    uint32_t map_frames = 0u;
+    // Commutative 64-bit mix of everything a static draw call contributes, so any added/removed/resized/replaced static
+    // mesh changes the frame's signature without an API call; draw-order permutations do not.
+    const auto draw_signature = [&call](uint32_t vs_hash) {
+      return (static_cast<uint64_t>(vs_hash) * 0x9E3779B97F4A7C15ull)
+             ^ ((static_cast<uint64_t>(call.first) << 32u) | call.count)
+             ^ (static_cast<uint64_t>(call.instance_count) * 0xC2B2AE3D27D4EB4Full)
+             ^ (static_cast<uint64_t>(static_cast<uint32_t>(call.vertex_offset)) * 0x165667B19E3779F9ull)
+             ^ (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(call.arguments)) * 0x94D049BB133111EBull)
+             ^ (static_cast<uint64_t>(call.arguments_offset) * 0x2545F4914F6CDD1Dull);
+    };
+    const uint64_t draw_sig_entry = draw_signature(vertex.hash);
+    CubeTarget new_target = {.view = depth_key};
+    CubeTarget* tracked_target = nullptr;
+    bool promoted_to_skinned = false;
     if (auto target = std::ranges::find(g_cube.targets, depth_key, &CubeTarget::view); target != g_cube.targets.end()) {
-      if (target->frame_draws == 0u) {
-        target->drawn_frames += 1u;
+      tracked_target = &*target;
+      if (tracked_target->frame_draws == 0u) {
+        tracked_target->drawn_frames += 1u;
+        // An on-demand cached static map that wakes up after a long sleep marks itself dirty on draw #1, so the wake-up
+        // frame itself is captured instead of waiting for the next change.
+        if (tracked_target->last_drawn_frame != 0u
+            && g_render.frame_serial >= tracked_target->last_drawn_frame + CUBE_STATIC_IDLE_REDRAW_GAP) {
+          tracked_target->dirty_frames = std::max(tracked_target->dirty_frames, CUBE_STATIC_DIRTY_COOLDOWN_FRAMES);
+        }
       }
-      target->frame_draws += 1u;
-      array_target = target->array_size > 1u;
-      map_frames = target->drawn_frames;
+      tracked_target->frame_draws += 1u;
+      tracked_target->frame_draw_sig += draw_sig_entry;
+      if (skinned && !tracked_target->ever_skinned) {
+        tracked_target->ever_skinned = true;
+        promoted_to_skinned = true;
+      }
     } else {
-      CubeTarget new_target = {.view = depth_key, .frame_draws = 1u, .drawn_frames = 1u};
+      new_target = {.view = depth_key,
+                    .ever_skinned = skinned,
+                    .frame_draws = 1u,
+                    .frame_draw_sig = draw_sig_entry,
+                    .drawn_frames = 1u};
+      promoted_to_skinned = skinned;
       D3D11_DEPTH_STENCIL_VIEW_DESC view_desc = {};
       depth_view->GetDesc(&view_desc);
       if (view_desc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY) {
@@ -1581,16 +1605,53 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
           new_target.height = texture_desc.Height;
           new_target.array_size = texture_desc.ArraySize;
         }
+        new_target.resource = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(depth_resource));
         depth_resource->Release();
       }
-      array_target = new_target.array_size > 1u;
       if (g_cube.targets.size() < CUBE_MAX_TARGETS) {
         g_cube.targets.push_back(new_target);
-        map_frames = 1u;
+        tracked_target = &g_cube.targets.back();
       } else {
         cube_frame.untracked_targets += 1u;
       }
     }
+    const CubeTarget& target_info = (tracked_target != nullptr ? *tracked_target : new_target);
+    // If a multi-slice array target (or a sibling slice on the same texture) previously ran rigid draws before its first
+    // skinned caster arrived, purge it from static_sources, the rigid-dedup cache, and CUBE_LAYER_STATIC so dynamic rigid
+    // casters are never permanently deduplicated against a stale frame-1 capture.
+    if (promoted_to_skinned && target_info.array_size > 1u) {
+      const uint64_t promoted_resource = target_info.resource;
+      if (promoted_resource != 0u) {
+        for (auto& sibling : g_cube.targets) {
+          if (sibling.resource == promoted_resource) {
+            sibling.ever_skinned = true;
+          }
+        }
+      }
+      const auto matches_promoted = [depth_key, promoted_resource](uint64_t view) {
+        if (view == depth_key) return true;
+        if (promoted_resource == 0u) return false;
+        const auto found = std::ranges::find(g_cube.targets, view, &CubeTarget::view);
+        return found != g_cube.targets.end() && found->resource == promoted_resource;
+      };
+      std::erase_if(g_cube.static_mesh_current, [&](const auto& entry) { return matches_promoted(entry.second); });
+      std::erase_if(g_cube.static_mesh_previous, [&](const auto& entry) { return matches_promoted(entry.second); });
+      for (auto& cube_slot : g_cube.slots) {
+        if (!cube_slot.active || cube_slot.static_source_count == 0u) continue;
+        const auto sources_end = cube_slot.static_sources.begin() + cube_slot.static_source_count;
+        if (std::ranges::any_of(cube_slot.static_sources.begin(), sources_end,
+                                [&](const CubeStaticSource& src) { return matches_promoted(src.view); })) {
+          cube_slot.static_source_count = 0u;
+          cube_slot.clear_pending = true;
+        }
+      }
+    }
+    // Issue 1: only a target that has ever carried skinned casters is the dynamic source; non-skinned array targets (for
+    // example 4096x4096x9 interior static slices) stay on the static layer, slice by slice.
+    const bool is_dynamic_resource =
+        target_info.array_size > 1u && target_info.resource != 0u && target_info.resource == cube_frame.dynamic_source_resource;
+    const bool is_dynamic_target = target_info.array_size > 1u && (is_dynamic_resource || target_info.ever_skinned);
+    const bool target_dirty = tracked_target != nullptr && tracked_target->dirty_frames > 0u;
     D3D11_PRIMITIVE_TOPOLOGY cube_topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
     context->IAGetPrimitiveTopology(&cube_topology);
     ID3D11PixelShader* game_pixel_shader = nullptr;
@@ -1619,28 +1680,68 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       skipped = &cube_frame.skipped_stream_output;
     } else if (pixel_instance_count != 0u) {
       skipped = &cube_frame.skipped_class_instances;
-    } else if (!array_target && vertex.vs_class != contract::VsClass::Rigid) {
+    } else if (!is_dynamic_target && vertex.vs_class != contract::VsClass::Rigid) {
       // Static faces are never wiped: a deforming caster there would leave a permanent trail.
       skipped = &cube_frame.skipped_nonrigid_static_target;
     }
     uint64_t slot_mask = 0u;
+    bool dirty_triggered = false;
     if (skipped != nullptr) {
       *skipped += 1u;
-    } else if (array_target) {
-      // Every cascade and spot slice receives the same dynamic casters: re-issue them only from the most frequently drawn array view (chosen last frame).
-      if (cube_frame.dynamic_source_view == 0u) {
+    } else if (is_dynamic_target) {
+      // Every dynamic slice receives the same casters: re-issue them only from the elected skinned array view.
+      if (cube_frame.dynamic_source_view == 0u && target_info.ever_skinned) {
         cube_frame.dynamic_source_view = depth_key;
+        cube_frame.dynamic_source_resource = target_info.resource;
       }
       if (depth_key == cube_frame.dynamic_source_view) {
         slot_mask = g_cube.visible_slot_mask;
+        // Rigid meshes already captured into every visible slot from a static target need no dynamic re-issue.
+        if (slot_mask != 0u && direct && vertex.vs_class == contract::VsClass::Rigid) {
+          const uint64_t mesh_key = ComputeDirectMeshKey(context, call, vertex.hash, true);
+          uint64_t static_view = 0u;
+          if (const auto found = g_cube.static_mesh_current.find(mesh_key); found != g_cube.static_mesh_current.end()) {
+            static_view = found->second;
+          } else if (const auto prev = g_cube.static_mesh_previous.find(mesh_key); prev != g_cube.static_mesh_previous.end()) {
+            static_view = prev->second;
+          }
+          if (static_view != 0u) {
+            uint64_t covered_slots = 0u;
+            for (uint64_t remaining = slot_mask; remaining != 0u; remaining &= remaining - 1u) {
+              const uint32_t slot_index = static_cast<uint32_t>(std::countr_zero(remaining));
+              const CubeSlot& cube_slot = g_cube.slots[slot_index];
+              if (cube_slot.clear_pending) continue;
+              const auto sources_end = cube_slot.static_sources.begin() + cube_slot.static_source_count;
+              if (std::ranges::find(cube_slot.static_sources.begin(), sources_end, static_view, &CubeStaticSource::view)
+                  != sources_end) {
+                covered_slots |= (1ull << slot_index);
+              }
+            }
+            slot_mask &= ~covered_slots;
+            if (slot_mask == 0u) {
+              cube_frame.dynamic_static_deduplicated += 1u;
+            }
+          }
+        }
+      } else if (target_info.resource != 0u && target_info.resource == cube_frame.dynamic_source_resource) {
+        cube_frame.dynamic_deduplicated += 1u;
       } else {
+        // Another skinned array resource distinct from dynamic_source_resource (e.g. a spot shadow array carrying skinned
+        // draws): deduplicate against dynamic_source_view so characters aren't re-issued twice.
         cube_frame.dynamic_deduplicated += 1u;
       }
     } else {
+      // Record rigid direct meshes before the slot check so settled static targets stay deduplicated once their burn-in ends.
+      if (direct && vertex.vs_class == contract::VsClass::Rigid) {
+        if (g_cube.static_mesh_current.size() < CUBE_MAX_STATIC_MESH_KEYS) {
+          g_cube.static_mesh_current.insert_or_assign(ComputeDirectMeshKey(context, call, vertex.hash, true), depth_key);
+        }
+      }
       const auto static_reissue = static_cast<uint32_t>(std::clamp(g_cube_static_reissue, 0.f, 2.f));
-      // Every 4th Frame: each active slot refreshes on its own phase (its slot index) over its map's drawn frames, so a
-      // map's draws are spread over the interval instead of all landing on one frame.
+      // Issue 1: only visible slots burn in; stale out-of-view exterior slots must not feed newly entered room targets.
       for (uint32_t slot_index = 0u; slot_index < MAX_CUBE_LIGHTS; ++slot_index) {
+        const uint64_t slot_bit = 1ull << slot_index;
+        if ((g_cube.visible_slot_mask & slot_bit) == 0u) continue;
         CubeSlot& cube_slot = g_cube.slots[slot_index];
         if (!cube_slot.active) continue;
         const auto sources_end = cube_slot.static_sources.begin() + cube_slot.static_source_count;
@@ -1657,17 +1758,14 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
           source->frames += 1u;
           source->last_frame = g_render.frame_serial;
         }
-        // M5.10 P2: a retained slot keeps its static faces but stops refreshing them until its light is seen again; a newly
-        // assigned slot still burns in over its first CUBE_STATIC_SOURCE_FRAMES drawn frames.
-        const uint64_t slot_bit = 1ull << slot_index;
-        const bool slot_visible = (g_cube.visible_slot_mask & slot_bit) != 0u;
-        const bool refresh_due =
-            slot_visible
-            && (static_reissue == 2u
-                || (static_reissue == 1u
-                    && ((map_frames != 0u ? map_frames : source->frames) + slot_index) % CUBE_STATIC_REFRESH_INTERVAL == 0u));
-        if (source->frames <= CUBE_STATIC_SOURCE_FRAMES || refresh_due) {
+        const bool burn_in = source->frames <= CUBE_STATIC_SOURCE_FRAMES;
+        const bool dirty_refresh = (static_reissue == 1u && target_dirty);
+        const bool every_frame = (static_reissue == 2u);
+        if (burn_in || dirty_refresh || every_frame) {
           slot_mask |= slot_bit;
+          if (!burn_in && dirty_refresh) {
+            dirty_triggered = true;
+          }
         }
       }
       if (slot_mask == 0u) {
@@ -1707,20 +1805,6 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       ID3D11DepthStencilState* game_depth_state = nullptr;
       UINT game_stencil_reference = 0u;
       context->OMGetDepthStencilState(&game_depth_state, &game_stencil_reference);
-      // M5.10b: a dynamic draw with Light Clearance and a working occupancy table binds CubeClearanceDynPS, which marks the
-      // slots its fragments land in; OM UAVs above the restored render targets are saved and put back around the pass.
-      // D3D11 has no UAV slot at index D3D11_PS_CS_UAV_REGISTER_COUNT, so a full set of render targets saves nothing.
-      const bool use_dyn_occupancy = array_target && g_cube.applied.light_clearance > 0.f
-                                     && g_cube.clearance_dyn_shader != nullptr
-                                     && g_cube.dyn_occupancy_uav != nullptr;
-      const UINT saved_uav_start = render_target_slot_count;
-      const UINT saved_uav_count = D3D11_PS_CS_UAV_REGISTER_COUNT - saved_uav_start;
-      std::array<ID3D11UnorderedAccessView*, D3D11_PS_CS_UAV_REGISTER_COUNT> saved_om_uavs = {};
-      if (use_dyn_occupancy && saved_uav_count != 0u) {
-        context->OMGetRenderTargetsAndUnorderedAccessViews(0u, nullptr, nullptr, saved_uav_start, saved_uav_count,
-                                                           saved_om_uavs.data());
-      }
-
       const D3D11_VIEWPORT cube_viewport = {
           .TopLeftX = 0.f,
           .TopLeftY = 0.f,
@@ -1732,17 +1816,9 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       const std::array<ID3D11Buffer*, 2> cube_geometry_constants = {g_cube.light_constants, g_cube.slot_list_constants};
       context->VSSetConstantBuffers(shadow_slot, 1u, &g_cube.identity_shadow_constants);
       context->GSSetConstantBuffers(0u, 2u, cube_geometry_constants.data());
-      ID3D11PixelShader* cube_ps = nullptr;
-      if (g_cube.applied.light_clearance > 0.f) {
-        cube_ps = (use_dyn_occupancy ? g_cube.clearance_dyn_shader : g_cube.clearance_shader);
-      }
-      context->PSSetShader(cube_ps, nullptr, 0u);
-      if (use_dyn_occupancy) {
-        context->OMSetRenderTargetsAndUnorderedAccessViews(0u, nullptr, g_cube.depth_views[CUBE_LAYER_DYNAMIC],
-                                                           0u, 1u, &g_cube.dyn_occupancy_uav, nullptr);
-      } else {
-        context->OMSetRenderTargets(0u, nullptr, g_cube.depth_views[(array_target ? CUBE_LAYER_DYNAMIC : CUBE_LAYER_STATIC)]);
-      }
+      // Depth-only rasterization for both layers: Light Clearance is the hardware near plane and needs no pixel shader.
+      context->PSSetShader(nullptr, nullptr, 0u);
+      context->OMSetRenderTargets(0u, nullptr, g_cube.depth_views[(is_dynamic_target ? CUBE_LAYER_DYNAMIC : CUBE_LAYER_STATIC)]);
       context->RSSetViewports(1u, &cube_viewport);
       context->RSSetState(g_cube.rasterizer);
       context->OMSetDepthStencilState(g_cube.depth_state, 0u);
@@ -1764,21 +1840,8 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       context->OMSetDepthStencilState(game_depth_state, game_stencil_reference);
       context->RSSetState(game_rasterizer);
       context->RSSetViewports(game_viewport_count, game_viewports.data());
-      if (use_dyn_occupancy && saved_uav_count != 0u) {
-        std::array<UINT, D3D11_PS_CS_UAV_REGISTER_COUNT> keep_counters;
-        keep_counters.fill(static_cast<UINT>(-1));
-        context->OMSetRenderTargetsAndUnorderedAccessViews(
-            render_target_slot_count, (render_target_slot_count != 0u ? render_targets.data() : nullptr), depth_view,
-            saved_uav_start, saved_uav_count, saved_om_uavs.data(), keep_counters.data());
-        for (UINT index = 0u; index < saved_uav_count; ++index) {
-          if (saved_om_uavs[index] != nullptr) {
-            saved_om_uavs[index]->Release();
-          }
-        }
-      } else {
-        context->OMSetRenderTargets(
-            render_target_slot_count, (render_target_slot_count != 0u ? render_targets.data() : nullptr), depth_view);
-      }
+      context->OMSetRenderTargets(
+          render_target_slot_count, (render_target_slot_count != 0u ? render_targets.data() : nullptr), depth_view);
       context->PSSetShader(game_pixel_shader, nullptr, 0u);
       context->GSSetConstantBuffers(0u, 2u, game_geometry_constants.data());
       context->GSSetShader(nullptr, nullptr, 0u);
@@ -1796,10 +1859,13 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
           object->Release();
         }
       }
-      if (array_target) {
+      if (is_dynamic_target) {
         cube_frame.dynamic_reissued += 1u;
       } else {
         cube_frame.static_reissued += 1u;
+        if (dirty_triggered) {
+          cube_frame.static_dirty_reissued += 1u;
+        }
       }
     }
     if (game_pixel_shader != nullptr) {
@@ -1976,25 +2042,8 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     }
     if (direct) {
       frame.light_view_direct_draws += 1u;
-      ID3D11Buffer* geometry_buffer = nullptr;
-      if (call.kind == DrawKind::INDEXED) {
-        DXGI_FORMAT index_format = DXGI_FORMAT_UNKNOWN;
-        UINT index_offset = 0u;
-        context->IAGetIndexBuffer(&geometry_buffer, &index_format, &index_offset);
-      } else {
-        UINT vertex_stride = 0u;
-        UINT vertex_buffer_offset = 0u;
-        context->IAGetVertexBuffers(0u, 1u, &geometry_buffer, &vertex_stride, &vertex_buffer_offset);
-      }
-      const auto geometry_key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(geometry_buffer));
-      if (geometry_buffer != nullptr) {
-        geometry_buffer->Release();
-      }
       // Same vertex shader, buffer and range: the same mesh drawn into another group.
-      const uint64_t mesh_key = (geometry_key * 0x9E3779B97F4A7C15ull)
-                                ^ ((static_cast<uint64_t>(call.first) << 32u) | call.count)
-                                ^ (static_cast<uint64_t>(vertex.hash) * 0xC2B2AE3D27D4EB4Full)
-                                ^ (static_cast<uint64_t>(static_cast<uint32_t>(call.vertex_offset)) * 0x165667B19E3779F9ull);
+      const uint64_t mesh_key = ComputeDirectMeshKey(context, call, vertex.hash, false);
       if (auto found = g_render.mesh_group_masks.find(mesh_key); found != g_render.mesh_group_masks.end()) {
         found->second |= (1u << group_index);
       } else if (g_render.mesh_group_masks.size() < MAX_DUPLICATE_KEYS) {
@@ -2259,6 +2308,7 @@ inline bool OnLightingDraw(reshade::api::command_list* cmd_list) {
     if (!g_cube.lighting_bound) {
       context->PSGetShaderResources(LIGHTING_CUBE_DEPTH_REGISTER, 1u, &g_cube.lighting_saved_view);
       context->PSGetShaderResources(LIGHTING_CUBE_RECORD_SLOT_REGISTER, 1u, &g_cube.lighting_saved_record_slot_view);
+      context->PSGetSamplers(LIGHTING_CUBE_CMP_SAMPLER_REGISTER, 1u, &g_cube.lighting_saved_cmp_sampler);
       g_cube.context1->PSGetConstantBuffers1(LIGHTING_CUBE_LIGHTS_REGISTER, 1u, &g_cube.lighting_saved_constants,
                                              &g_cube.lighting_saved_first_constant, &g_cube.lighting_saved_constant_count);
       g_cube.lighting_bound = true;
@@ -2295,23 +2345,22 @@ inline bool OnLightingDraw(reshade::api::command_list* cmd_list) {
           cs_instances[0]->Release();
         }
         if (cs_instance_count == 0u) {
-          std::array<ID3D11ShaderResourceView*, 2> saved_srvs = {};
+          ID3D11ShaderResourceView* saved_srv = nullptr;
           ID3D11UnorderedAccessView* saved_uav = nullptr;
           ID3D11Buffer* saved_constants = nullptr;
           UINT saved_first_constant = 0u;
           UINT saved_constant_count = 0u;
-          context->CSGetShaderResources(1u, 2u, saved_srvs.data());
+          context->CSGetShaderResources(1u, 1u, &saved_srv);
           context->CSGetUnorderedAccessViews(1u, 1u, &saved_uav);
           g_cube.context1->CSGetConstantBuffers1(0u, 1u, &saved_constants, &saved_first_constant, &saved_constant_count);
           context->CSSetShader(g_cube.record_slot_shader, nullptr, 0u);
-          const std::array<ID3D11ShaderResourceView*, 2> record_srvs = {t11_srv, g_cube.dyn_occupancy_srv};
-          context->CSSetShaderResources(1u, 2u, record_srvs.data());
+          context->CSSetShaderResources(1u, 1u, &t11_srv);
           context->CSSetUnorderedAccessViews(1u, 1u, &g_cube.record_slot_uav, nullptr);
           context->CSSetConstantBuffers(0u, 1u, &g_cube.light_constants);
           context->Dispatch(CUBE_RECORD_SLOT_CAPACITY / 64u, 1u, 1u);
           const UINT keep_counter = static_cast<UINT>(-1);
           context->CSSetUnorderedAccessViews(1u, 1u, &saved_uav, &keep_counter);
-          context->CSSetShaderResources(1u, 2u, saved_srvs.data());
+          context->CSSetShaderResources(1u, 1u, &saved_srv);
           // A plain CSSetConstantBuffers binding reads back as range (0, 4096); restore it the same way.
           if (saved_constants == nullptr || (saved_first_constant == 0u && saved_constant_count == 4096u)) {
             context->CSSetConstantBuffers(0u, 1u, &saved_constants);
@@ -2319,7 +2368,7 @@ inline bool OnLightingDraw(reshade::api::command_list* cmd_list) {
             g_cube.context1->CSSetConstantBuffers1(0u, 1u, &saved_constants, &saved_first_constant, &saved_constant_count);
           }
           context->CSSetShader(saved_cs, nullptr, 0u);
-          const std::array<IUnknown*, 5> restored = {saved_cs, saved_srvs[0], saved_srvs[1], saved_uav, saved_constants};
+          const std::array<IUnknown*, 4> restored = {saved_cs, saved_srv, saved_uav, saved_constants};
           for (auto* object : restored) {
             if (object != nullptr) {
               object->Release();
@@ -2343,6 +2392,7 @@ inline bool OnLightingDraw(reshade::api::command_list* cmd_list) {
     context->PSSetConstantBuffers(LIGHTING_CUBE_LIGHTS_REGISTER, 1u, &g_cube.light_constants);
     ID3D11ShaderResourceView* const record_slot_srv = (g_cube.record_slot_valid ? g_cube.record_slot_srv : nullptr);
     context->PSSetShaderResources(LIGHTING_CUBE_RECORD_SLOT_REGISTER, 1u, &record_slot_srv);
+    context->PSSetSamplers(LIGHTING_CUBE_CMP_SAMPLER_REGISTER, 1u, &g_cube.cmp_sampler);
     g_cube.frame.lighting_binds += 1u;
   }
   if (g_render.lights_captured_this_frame || (g_render.frame_serial % LightReadbackInterval()) != 0u) return cube_shadows_bound;
@@ -2543,6 +2593,7 @@ inline void OnLightingDrawn(reshade::api::command_list* cmd_list) {
   if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
   context->PSSetShaderResources(LIGHTING_CUBE_DEPTH_REGISTER, 1u, &g_cube.lighting_saved_view);
   context->PSSetShaderResources(LIGHTING_CUBE_RECORD_SLOT_REGISTER, 1u, &g_cube.lighting_saved_record_slot_view);
+  context->PSSetSamplers(LIGHTING_CUBE_CMP_SAMPLER_REGISTER, 1u, &g_cube.lighting_saved_cmp_sampler);
   g_cube.record_slot_valid = false;
   // A plain PSSetConstantBuffers binding reads back as range (0, 4096); restore it the same way.
   if (g_cube.lighting_saved_constants == nullptr
@@ -2558,11 +2609,15 @@ inline void OnLightingDrawn(reshade::api::command_list* cmd_list) {
   if (g_cube.lighting_saved_record_slot_view != nullptr) {
     g_cube.lighting_saved_record_slot_view->Release();
   }
+  if (g_cube.lighting_saved_cmp_sampler != nullptr) {
+    g_cube.lighting_saved_cmp_sampler->Release();
+  }
   if (g_cube.lighting_saved_constants != nullptr) {
     g_cube.lighting_saved_constants->Release();
   }
   g_cube.lighting_saved_view = nullptr;
   g_cube.lighting_saved_record_slot_view = nullptr;
+  g_cube.lighting_saved_cmp_sampler = nullptr;
   g_cube.lighting_saved_constants = nullptr;
   g_cube.lighting_saved_first_constant = 0u;
   g_cube.lighting_saved_constant_count = 0u;
@@ -2916,7 +2971,7 @@ inline void OnPresent(
                 .record_index = light.index,
                 .position = light.position,
                 .radius = light.radius,
-                .near_distance = std::max(light.radius * CUBE_NEAR_RATIO, CUBE_MIN_NEAR),
+                .near_distance = std::max({light.radius * CUBE_NEAR_RATIO, CUBE_MIN_NEAR, g_cube.applied.light_clearance}),
                 .distance = light.distance,
                 .assigned_frame = g_render.frame_serial,
                 .clear_pending = true,
@@ -2973,6 +3028,13 @@ inline void OnPresent(
             cube_slot.distance = std::hypot(cube_slot.position[0] - ranking_camera[0],
                                             cube_slot.position[1] - ranking_camera[1],
                                             cube_slot.position[2] - ranking_camera[2]);
+            if (cube_slot.missed_readbacks >= CUBE_STALE_RELEASE_READBACKS
+                && gap(cube_slot.distance, cube_slot.radius) > CUBE_STALE_RELEASE_GAP) {
+              cube_slot = CubeSlot{};
+              g_cube.stale_releases += 1u;
+              assignment_changed = true;
+              continue;
+            }
           }
           const auto budget_end = g_cube.slots.begin() + g_cube.applied.light_budget;
           for (const auto& light : candidates) {
@@ -3157,8 +3219,8 @@ inline void OnPresent(
       };
       // CUBE_INSTANCE_COUNT is a variant's GS instance count and CUBE_LIST_BASE its first list entry. A variant is built
       // only when some draw can select it: its pass has slots under the budget and the next smaller variant cannot hold
-      // them all (pass 1 exists only above CUBE_FANOUT_PASS_SLOTS lights). CubeClearancePS and CubePreviewCS are compiled
-      // with the smallest variant's macros so the shared source preprocesses.
+      // them all (pass 1 exists only above CUBE_FANOUT_PASS_SLOTS lights). CubePreviewCS is compiled with the smallest
+      // variant's macros so the shared source preprocesses.
       const std::array<D3D_SHADER_MACRO, 3> base_defines = {{
           {.Name = "CUBE_INSTANCE_COUNT", .Definition = "1"},
           {.Name = "CUBE_LIST_BASE", .Definition = "0u"},
@@ -3187,7 +3249,6 @@ inline void OnPresent(
         return SUCCEEDED(result);
       };
       std::array<ID3DBlob*, CUBE_FANOUT_VARIANT_COUNT> fanout_code = {};
-      ID3DBlob* clearance_code = nullptr;
       ID3DBlob* preview_code = nullptr;
       bool ok = true;
       for (size_t variant = 0u; ok && variant < CUBE_FANOUT_VARIANT_COUNT; ++variant) {
@@ -3206,9 +3267,6 @@ inline void OnPresent(
         ok = compile("CubeFanoutGS", "gs_5_0", variant_defines.data(), &fanout_code[variant]);
       }
       if (ok) {
-        ok = compile("CubeClearancePS", "ps_5_0", base_defines.data(), &clearance_code);
-      }
-      if (ok) {
         ok = compile("CubePreviewCS", "cs_5_0", base_defines.data(), &preview_code);
       }
       for (size_t variant = 0u; ok && variant < CUBE_FANOUT_VARIANT_COUNT; ++variant) {
@@ -3217,11 +3275,6 @@ inline void OnPresent(
                                                        fanout_code[variant]->GetBufferSize(), nullptr,
                                                        &g_cube.fanout_shaders[variant]),
                    "CreateGeometryShader");
-      }
-      if (ok) {
-        ok = check(native_device->CreatePixelShader(clearance_code->GetBufferPointer(), clearance_code->GetBufferSize(), nullptr,
-                                                    &g_cube.clearance_shader),
-                   "CreatePixelShader");
       }
       if (ok) {
         ok = check(native_device->CreateComputeShader(preview_code->GetBufferPointer(), preview_code->GetBufferSize(), nullptr,
@@ -3233,10 +3286,8 @@ inline void OnPresent(
           code->Release();
         }
       }
-      for (auto* code : {clearance_code, preview_code}) {
-        if (code != nullptr) {
-          code->Release();
-        }
+      if (preview_code != nullptr) {
+        preview_code->Release();
       }
       // M5.9c: one depth array of 2 * budget * 6 slices. The first half is the persistent static layer and the second the
       // dynamic layer, cleared each frame; no view needs TEXTURECUBE, and the lighting shaders read min(static, dynamic).
@@ -3384,6 +3435,21 @@ inline void OnPresent(
         ok = check(native_device->CreateDepthStencilState(&depth_state_desc, &g_cube.depth_state), "CreateDepthStencilState");
       }
       if (ok) {
+        const D3D11_SAMPLER_DESC cmp_sampler_desc = {
+            .Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT,
+            .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
+            .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
+            .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
+            .MipLODBias = 0.f,
+            .MaxAnisotropy = 1u,
+            .ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL,
+            .BorderColor = {1.f, 1.f, 1.f, 1.f},
+            .MinLOD = 0.f,
+            .MaxLOD = 0.f,
+        };
+        ok = check(native_device->CreateSamplerState(&cmp_sampler_desc, &g_cube.cmp_sampler), "CreateSamplerState (cube cmp)");
+      }
+      if (ok) {
         ok = check(context->QueryInterface(IID_PPV_ARGS(&g_cube.context1)), "QueryInterface (ID3D11DeviceContext1)");
       }
       // M5.9d: the t11 record index -> cube slot table is optional. If it cannot be compiled or created, the table SRV
@@ -3467,98 +3533,12 @@ inline void OnPresent(
           g_cube.record_slot_shader = nullptr;
         }
       }
-      // M5.10b: the dynamic-layer occupancy table is optional. If it cannot be compiled or created, no dynamic draw binds
-      // CubeClearanceDynPS and clearance[3] stays 0, so every record samples both cube layers.
-      if (ok) {
-        ID3DBlob* clearance_dyn_code = nullptr;
-        ID3DBlob* clearance_dyn_errors = nullptr;
-        const HRESULT clearance_dyn_result = renodx::utils::directx::pD3DCompile(
-            CUBE_CLEARANCE_DYN_SHADER_SOURCE, std::strlen(CUBE_CLEARANCE_DYN_SHADER_SOURCE), "extended_shadows_cube_clearance_dyn",
-            nullptr, nullptr, "CubeClearanceDynPS", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0u, &clearance_dyn_code,
-            &clearance_dyn_errors);
-        std::string occupancy_failure;
-        if (FAILED(clearance_dyn_result)) {
-          std::string message;
-          if (clearance_dyn_errors != nullptr) {
-            message.assign(static_cast<const char*>(clearance_dyn_errors->GetBufferPointer()), clearance_dyn_errors->GetBufferSize());
-          }
-          occupancy_failure = std::format("CubeClearanceDynPS compile failed: 0x{:08X} {}",
-                                          static_cast<uint32_t>(clearance_dyn_result), message);
-        }
-        if (clearance_dyn_errors != nullptr) {
-          clearance_dyn_errors->Release();
-        }
-        if (occupancy_failure.empty()
-            && FAILED(native_device->CreatePixelShader(clearance_dyn_code->GetBufferPointer(), clearance_dyn_code->GetBufferSize(),
-                                                       nullptr, &g_cube.clearance_dyn_shader))) {
-          occupancy_failure = "CreatePixelShader (dynamic occupancy) failed";
-        }
-        if (clearance_dyn_code != nullptr) {
-          clearance_dyn_code->Release();
-        }
-        if (occupancy_failure.empty()) {
-          const D3D11_BUFFER_DESC occupancy_desc = {
-              .ByteWidth = MAX_CUBE_LIGHTS * sizeof(uint32_t),
-              .Usage = D3D11_USAGE_DEFAULT,
-              .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
-              .CPUAccessFlags = 0u,
-              .MiscFlags = 0u,
-              .StructureByteStride = 0u,
-          };
-          if (FAILED(native_device->CreateBuffer(&occupancy_desc, nullptr, &g_cube.dyn_occupancy_buffer))) {
-            occupancy_failure = "CreateBuffer (dynamic occupancy) failed";
-          }
-        }
-        if (occupancy_failure.empty()) {
-          D3D11_UNORDERED_ACCESS_VIEW_DESC occupancy_uav_desc = {};
-          occupancy_uav_desc.Format = DXGI_FORMAT_R32_UINT;
-          occupancy_uav_desc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-          occupancy_uav_desc.Buffer.FirstElement = 0u;
-          occupancy_uav_desc.Buffer.NumElements = MAX_CUBE_LIGHTS;
-          occupancy_uav_desc.Buffer.Flags = 0u;
-          if (FAILED(native_device->CreateUnorderedAccessView(g_cube.dyn_occupancy_buffer, &occupancy_uav_desc,
-                                                              &g_cube.dyn_occupancy_uav))) {
-            occupancy_failure = "CreateUnorderedAccessView (dynamic occupancy) failed";
-          }
-        }
-        if (occupancy_failure.empty()) {
-          D3D11_SHADER_RESOURCE_VIEW_DESC occupancy_srv_desc = {};
-          occupancy_srv_desc.Format = DXGI_FORMAT_R32_UINT;
-          occupancy_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-          occupancy_srv_desc.Buffer.FirstElement = 0u;
-          occupancy_srv_desc.Buffer.NumElements = MAX_CUBE_LIGHTS;
-          if (FAILED(native_device->CreateShaderResourceView(g_cube.dyn_occupancy_buffer, &occupancy_srv_desc,
-                                                             &g_cube.dyn_occupancy_srv))) {
-            occupancy_failure = "CreateShaderResourceView (dynamic occupancy) failed";
-          }
-        }
-        if (!occupancy_failure.empty()) {
-          renodx::utils::log::i("[extended-shadows] dynamic occupancy unavailable, sampling both cube layers: ",
-                                occupancy_failure);
-          const std::array<IUnknown*, 4> occupancy_objects = {g_cube.dyn_occupancy_srv, g_cube.dyn_occupancy_uav,
-                                                              g_cube.dyn_occupancy_buffer, g_cube.clearance_dyn_shader};
-          for (auto* object : occupancy_objects) {
-            if (object != nullptr) {
-              object->Release();
-            }
-          }
-          g_cube.dyn_occupancy_srv = nullptr;
-          g_cube.dyn_occupancy_uav = nullptr;
-          g_cube.dyn_occupancy_buffer = nullptr;
-          g_cube.clearance_dyn_shader = nullptr;
-        }
-      }
       if (ok) {
         g_cube.created = true;
         g_cube.status = "ready";
-        // Fresh textures hold undefined data: clear both layers and the occupancy table; the first maintenance uploads the
-        // constants.
+        // Fresh textures hold undefined data: clear both layers; the first maintenance uploads the constants.
         for (auto* depth_view : g_cube.depth_views) {
           context->ClearDepthStencilView(depth_view, D3D11_CLEAR_DEPTH, 1.f, 0u);
-        }
-        if (g_cube.dyn_occupancy_uav != nullptr) {
-          const UINT zero_occupancy[4] = {0u, 0u, 0u, 0u};
-          context->ClearUnorderedAccessViewUint(g_cube.dyn_occupancy_uav, zero_occupancy);
         }
         g_cube.slots_changed = true;
       } else {
@@ -3571,29 +3551,60 @@ inline void OnPresent(
     }
 
     uint64_t next_dynamic_source = 0u;
+    uint64_t next_dynamic_resource = 0u;
     if (g_cube.created) {
       blend(&g_cube.timing.cpu_ms_ema, g_cube.frame.cpu_ms, g_cube.timing.cpu_samples);
       g_cube.timing.cpu_samples += 1u;
       // Cadence of every target view over the last CUBE_CADENCE_FRAMES frames; a view idle for that long is forgotten.
       uint32_t best_frames = 0u;
       uint32_t best_draws = 0u;
+      uint32_t best_slice = UINT32_MAX;
       for (auto& target : g_cube.targets) {
         target.history = (target.history << 1u) | static_cast<uint64_t>(target.frame_draws != 0u);
         if (target.frame_draws != 0u) {
+          // Static target changes (draw count or commutative draw signature) latch Auto (Settle + Dirty) for a few frames.
+          if (target.last_draws != 0u
+              && (target.frame_draws != target.last_draws || target.frame_draw_sig != target.last_draw_sig)) {
+            target.dirty_frames = CUBE_STATIC_DIRTY_COOLDOWN_FRAMES;
+          } else if (target.dirty_frames > 0u) {
+            target.dirty_frames -= 1u;
+          }
           target.last_draws = target.frame_draws;
+          target.last_draw_sig = target.frame_draw_sig;
           target.last_drawn_frame = g_render.frame_serial;
         }
-        if (target.array_size > 1u && (target.history & 1u) != 0u) {
+        // Issue 1: only an array target that has ever carried skinned casters can be the dynamic source. Non-skinned array
+        // targets (for example 4096x4096x9 interior static shadow slices) stay on CUBE_LAYER_STATIC.
+        if (target.array_size > 1u && target.ever_skinned && (target.history & 1u) != 0u) {
           const auto frames = static_cast<uint32_t>(std::popcount(target.history));
-          if (frames > best_frames || (frames == best_frames && target.last_draws > best_draws)) {
+          if (frames > best_frames
+              || (frames == best_frames && target.last_draws > best_draws)
+              || (frames == best_frames && target.last_draws == best_draws && target.first_slice < best_slice)) {
             best_frames = frames;
             best_draws = target.last_draws;
+            best_slice = target.first_slice;
             next_dynamic_source = target.view;
+            next_dynamic_resource = target.resource;
           }
         }
         target.frame_draws = 0u;
+        target.frame_draw_sig = 0u;
       }
       std::erase_if(g_cube.targets, [](const CubeTarget& target) { return target.history == 0u; });
+      // Fallback: if no skinned array target drew this exact frame (e.g., transient pause), retain the prior skinned dynamic
+      // source if it is still tracked so sibling slices don't flip layers for 1 frame.
+      if (next_dynamic_source == 0u && g_cube.frame.dynamic_source_view != 0u) {
+        if (const auto found = std::ranges::find(g_cube.targets, g_cube.frame.dynamic_source_view, &CubeTarget::view);
+            found != g_cube.targets.end() && found->ever_skinned) {
+          next_dynamic_source = found->view;
+          next_dynamic_resource = found->resource;
+        }
+      }
+      if (g_render.frame_serial - g_cube.static_mesh_epoch_frame >= CUBE_CADENCE_FRAMES) {
+        g_cube.static_mesh_previous = std::move(g_cube.static_mesh_current);
+        g_cube.static_mesh_current.clear();
+        g_cube.static_mesh_epoch_frame = g_render.frame_serial;
+      }
 
       // The preview shows both layers of the frame that just ended, before maintenance clears the dynamic layer. M5.10 P6:
       // only while the ReShade overlay is being drawn.
@@ -3671,12 +3682,8 @@ inline void OnPresent(
           slot_end = index + 1u;
         }
         constants.preview = {preview_slot, g_cube.applied.resolution, g_cube.applied.light_budget, slot_end};
-        const bool dyn_occupancy_active = g_cube.applied.light_clearance > 0.f
-                                          && g_cube.clearance_dyn_shader != nullptr
-                                          && g_cube.dyn_occupancy_uav != nullptr
-                                          && g_cube.dyn_occupancy_srv != nullptr;
         constants.clearance = {g_cube.applied.light_clearance, g_cube.applied.light_clearance * g_cube.applied.light_clearance,
-                               CUBE_MATCH_DISTANCE * CUBE_MATCH_DISTANCE, (dyn_occupancy_active ? 1.f : 0.f)};
+                               CUBE_MATCH_DISTANCE * CUBE_MATCH_DISTANCE, 0.f};
         context->UpdateSubresource(g_cube.light_constants, 0u, nullptr, &constants, 0u, 0u);
         g_cube.uploaded_preview_slot = preview_slot;
         g_cube.slots_changed = false;
@@ -3692,10 +3699,6 @@ inline void OnPresent(
         }
       }
       context->ClearDepthStencilView(g_cube.depth_views[CUBE_LAYER_DYNAMIC], D3D11_CLEAR_DEPTH, 1.f, 0u);
-      if (g_cube.dyn_occupancy_uav != nullptr) {
-        const UINT zero_occupancy[4] = {0u, 0u, 0u, 0u};
-        context->ClearUnorderedAccessViewUint(g_cube.dyn_occupancy_uav, zero_occupancy);
-      }
       if (gpu_slot.open) {
         context->End(gpu_slot.maintenance_end);
         gpu_slot.maintenance_timed = true;
@@ -3715,6 +3718,7 @@ inline void OnPresent(
           .slot_clears = g_cube.slot_clears,
           .evictions = g_cube.evictions,
           .releases = g_cube.releases,
+          .stale_releases = g_cube.stale_releases,
           .targets = g_cube.targets,
           .preview_view = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_cube.preview_view)),
           .preview_slot = g_cube.uploaded_preview_slot,
@@ -3724,7 +3728,7 @@ inline void OnPresent(
       g_cube_published.snapshot = std::move(cube_snapshot);
       g_cube_published.version += 1u;
     }
-    g_cube.frame = CubeFrameStats{.dynamic_source_view = next_dynamic_source};
+    g_cube.frame = CubeFrameStats{.dynamic_source_view = next_dynamic_source, .dynamic_source_resource = next_dynamic_resource};
   }
 
   g_render.frame_serial += 1u;
@@ -4142,14 +4146,15 @@ inline bool DrawTelemetryPanel() {
                      cube_snapshot.settings.resolution, cube_snapshot.settings.resolution, slice_count, CUBE_LAYER_COUNT, depth_mib,
                      cube_snapshot.settings.light_clearance);
       std::format_to(out,
-                     "[Cube] draws this frame: light-view {}, static re-issued {} settled {}, dynamic re-issued {} deduplicated {}, "
-                     "over-32-slot pass {}, static source overflow {}, untracked targets {}\n",
-                     cube_frame.light_view_draws, cube_frame.static_reissued, cube_frame.static_settled, cube_frame.dynamic_reissued,
-                     cube_frame.dynamic_deduplicated, cube_frame.upper_pass_reissued, cube_frame.static_source_overflow,
+                     "[Cube] draws this frame: light-view {}, static re-issued {} (dirty {}) settled {}, dynamic re-issued {} "
+                     "deduplicated {} (static-dedup {}), over-32-slot pass {}, static source overflow {}, untracked targets {}\n",
+                     cube_frame.light_view_draws, cube_frame.static_reissued, cube_frame.static_dirty_reissued,
+                     cube_frame.static_settled, cube_frame.dynamic_reissued, cube_frame.dynamic_deduplicated,
+                     cube_frame.dynamic_static_deduplicated, cube_frame.upper_pass_reissued, cube_frame.static_source_overflow,
                      cube_frame.untracked_targets);
-      std::format_to(out, "[Cube] lighting: point light shadows {}, bound to {} lighting draws this frame (t{}, t{}, b{})\n",
+      std::format_to(out, "[Cube] lighting: point light shadows {}, bound to {} lighting draws this frame (t{}, t{}, b{}, s{})\n",
                      (g_cube_apply_enabled >= 0.5f ? "on" : "off"), cube_frame.lighting_binds, LIGHTING_CUBE_DEPTH_REGISTER,
-                     LIGHTING_CUBE_RECORD_SLOT_REGISTER, LIGHTING_CUBE_LIGHTS_REGISTER);
+                     LIGHTING_CUBE_RECORD_SLOT_REGISTER, LIGHTING_CUBE_LIGHTS_REGISTER, LIGHTING_CUBE_CMP_SAMPLER_REGISTER);
       std::format_to(out,
                      "[Cube] skipped: incompatible VS {}, alpha-tested {}, no lights {}, multi-draw indirect {}, non-triangle {}, "
                      "game GS {}, tessellation {}, stream-out {}, class instances {}, non-rigid into single map {}, slot mask upload failed {}\n",
@@ -4158,12 +4163,12 @@ inline bool DrawTelemetryPanel() {
                      cube_frame.skipped_tessellation, cube_frame.skipped_stream_output, cube_frame.skipped_class_instances,
                      cube_frame.skipped_nonrigid_static_target, cube_frame.skipped_mask_upload);
       std::format_to(out,
-                     "[Cube] slot clears {}, light assignment changes {}, evictions {}, moving-light releases {}; a light takes a "
-                     "free slot or the slot with the largest gap (distance - radius, in view or retained) when its own gap is "
-                     "{:.0f} units smaller; a slot that followed a moving light is released after {} readbacks without it; a "
+                     "[Cube] slot clears {}, light assignment changes {}, evictions {}, moving-light releases {}, stale releases {}; a "
+                     "light takes a free slot or the slot with the largest gap (distance - radius, in view or retained) when its own "
+                     "gap is {:.0f} units smaller; a slot that followed a moving light is released after {} readbacks without it; a "
                      "single map feeds a slot for its first {} drawn frames, then {}; CPU ms {:.3f}\n",
                      cube_snapshot.slot_clears, cube_snapshot.assignment_changes, cube_snapshot.evictions, cube_snapshot.releases,
-                     CUBE_REPLACE_MARGIN, CUBE_MOVING_RELEASE_READBACKS, CUBE_STATIC_SOURCE_FRAMES,
+                     cube_snapshot.stale_releases, CUBE_REPLACE_MARGIN, CUBE_MOVING_RELEASE_READBACKS, CUBE_STATIC_SOURCE_FRAMES,
                      CUBE_STATIC_REISSUE_NAMES[std::min(static_cast<size_t>(std::max(g_cube_static_reissue, 0.f)),
                                                         CUBE_STATIC_REISSUE_NAMES.size() - 1u)],
                      cube_snapshot.timing.cpu_ms_ema);
@@ -4176,6 +4181,7 @@ inline bool DrawTelemetryPanel() {
       uint32_t dynamic_source_draws = 0u;
       uint32_t other_array_draws_max = 0u;
       for (const auto& target : cube_snapshot.targets) {
+        if (cube_frame.dynamic_source_resource == 0u || target.resource != cube_frame.dynamic_source_resource) continue;
         if (target.array_size <= 1u || (target.history & 1u) == 0u) continue;
         if (target.view == cube_frame.dynamic_source_view) {
           dynamic_source_draws = target.last_draws;
@@ -4189,10 +4195,16 @@ inline bool DrawTelemetryPanel() {
       std::format_to(out, "[Cube targets] view kind WxHxArray slice drawn-frames/{} last-draws last-drawn-frame\n",
                      CUBE_CADENCE_FRAMES);
       for (const auto& target : cube_snapshot.targets) {
-        std::format_to(out, "0x{:X} {} {}x{}x{} slice {} drawn {}/{} last {} draws at frame {}{}\n", target.view,
-                       (target.array_size > 1u ? "array (dynamic)" : "single (static)"), target.width, target.height,
-                       target.array_size, target.first_slice, std::popcount(target.history), CUBE_CADENCE_FRAMES,
-                       target.last_draws, target.last_drawn_frame,
+        const bool is_dyn = target.array_size > 1u
+                            && (target.ever_skinned
+                                || (target.resource != 0u && target.resource == cube_frame.dynamic_source_resource));
+        const char* kind = (is_dyn ? "array (dynamic)" : (target.array_size > 1u ? "array (static)" : "single (static)"));
+        const std::string dirty_flag =
+            (target.dirty_frames > 0u ? std::format(" dirty {}", target.dirty_frames) : std::string{});
+        std::format_to(out, "0x{:X} {} {}x{}x{} slice {} drawn {}/{} last {} draws at frame {}{}{}{}\n", target.view, kind,
+                       target.width, target.height, target.array_size, target.first_slice, std::popcount(target.history),
+                       CUBE_CADENCE_FRAMES, target.last_draws, target.last_drawn_frame,
+                       (target.ever_skinned ? " skinned" : ""), dirty_flag,
                        (target.view == cube_frame.dynamic_source_view ? " DYNAMIC SOURCE" : ""));
       }
       std::string empty_slots;

@@ -253,6 +253,7 @@ cbuffer cb_ext_cube_lights : register(b9)
 }
 Texture2DArray<float> extCubeDepth_g : register(t41);
 Buffer<int> extCubeRecordSlot_g : register(t43);
+SamplerComparisonState extCubeCmpSampler_g : register(s10);
 #include "../../../customshaders/cortao/cortao_specular_occlusion.hlsli"
 #include "../../../reference/rendering.hlsl"
 #include "../../../reference/brdf.hlsli"
@@ -696,7 +697,7 @@ void main(
                                          dot(view_g._m02_m12_m22_m32, extCharPosition), extCharPosition.xyz, mrt0_raw.xy,
                                          chrLightIntensity_g * lightColor_g, max(lightProbe_g[0].xyz, 0.0), r2.z,
                                          extCharNeighborDepths, v1.zw, invVPSize_g, extCubeRecordSlot_g,
-                                         extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug, true);
+                                         extCubeLights_g, extCubeDepth_g, samPoint_s, extCubeCmpSampler_g, extPointShadowDebug, true);
     }
     r6.y = (uint)r1.y >> 8;
     r6.x = r1.y;
@@ -1774,7 +1775,7 @@ void main(
         if ((r10.w != 0.0 && any(r11.xyz != 0.0)) || shader_injection_data.ext_point_shadow_debug >= 0.5f) {
           extPointVis = FalcomExtPointShadow(dynamicLights_g[lightIdx].pos, r2.xyz, cortaoSurfaceN, (uint)lightIdx,
                                              extCubeRecordSlot_g, extPointRotation, extCubeLights_g, extCubeDepth_g,
-                                             samPoint_s, extPointShadowDebug, extPointCoverage);
+                                             samPoint_s, extCubeCmpSampler_g, extPointShadowDebug, extPointCoverage);
         }
         r11.xyz *= lerp(csLocalPointVis, 1.0, extPointCoverage) * extPointVis;
         // Save light direction before H computation for NdotL
@@ -1969,7 +1970,7 @@ void main(
         if ((r4.z != 0.0 && any(r10.xyz != 0.0)) || shader_injection_data.ext_point_shadow_debug >= 0.5f) {
           extPointVis = FalcomExtPointShadow(dynamicLights_g[lightIdx].pos, r2.xyz, cortaoSurfaceN, (uint)lightIdx,
                                              extCubeRecordSlot_g, extPointRotation, extCubeLights_g, extCubeDepth_g,
-                                             samPoint_s, extPointShadowDebug, extPointCoverage);
+                                             samPoint_s, extCubeCmpSampler_g, extPointShadowDebug, extPointCoverage);
         }
         r10.xyz *= lerp(csLocalPointVis, 1.0, extPointCoverage) * extPointVis;
         r10.xyz = r10.xyz * r6.zzz;
