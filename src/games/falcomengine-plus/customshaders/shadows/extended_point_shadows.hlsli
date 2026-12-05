@@ -17,7 +17,7 @@ struct FalcomCubeShadowLights
   float4 position_radius[FALCOM_CUBE_MAX_LIGHTS];  // xyz light position, w far plane (the radius at assignment); w = 0: slot inactive
   float4 depth[FALCOM_CUBE_MAX_LIGHTS];            // x A, y B (stored depth = A + B / major-axis distance), z near plane, w unused
   uint4 preview;                                   // x panel preview slot, y resolution, z Local Light Budget, w highest active slot + 1 (slots searched)
-  float4 clearance;                                // x Light Clearance (world units), y its square: receivers inside it are lit; z match distance squared
+  float4 clearance;                                // x Light Clearance (world units), y its square: receivers inside it are lit; z match distance squared; w = 1 when the dynamic occupancy table is active
   float4 fade[FALCOM_CUBE_MAX_LIGHTS / 4u];        // fade-in of slot n's shadow [0, 1] is fade[n >> 2][n & 3] (M5.5)
 };
 
@@ -70,8 +70,10 @@ uint FalcomCubeMajorFace(float3 direction)
   return direction.z >= 0.0 ? 4u : 5u;
 }
 
-// Golden angle in radians: consecutive taps of a Vogel disk turn by it.
-static const float kFalcomCubeGoldenAngle = 2.39996323;
+// Golden angle in radians: consecutive taps of a Vogel disk turn by it. Turned by one recurrence per tap instead of a
+// sincos per tap (M5.10 P4b); cos(2.39996323) and sin(2.39996323).
+static const float kFalcomCubeGoldenCos = -0.73736888;
+static const float kFalcomCubeGoldenSin = 0.67549029;
 
 // Maximum receiver-plane slope (cot alpha) for grazing-angle bias pullback; fades smoothly to 0 as alpha -> 0 so
 // grazing shadowed surfaces cannot pull receiverDepth in front of real blockers and leak light.
@@ -99,32 +101,31 @@ struct FalcomCubeTapContext
   float biasOffsetFloor;
   float selfClearance;
   float4 depth;
-  bool crossFace;
+  bool nearFaceEdge;
   bool contactFixEnabled;
+  // M5.10b: the slot received dynamic casters this frame (bit 7 of its t43 entry); when false only the static layer is read.
+  bool hasDynamic;
+  // M5.10c: base and per-tap scale of the depth-bias margin (1 / 1 for environment receivers, 0.5 / 0.5 for characters).
+  float biasBase;
+  float biasTapScale;
 };
 
-// One filter tap on a cube slot: tap `tap` of `tapCount` on a Vogel disk of `radius` texels around ctx.texelPosition on
-// ctx.face, turned by `angle`. x = bilinear lit fraction of its 2x2 texels, y = summed light distance of the texels that
-// block, z = how many of the four block. A tap that leans toward the light's side of the receiver's tangent plane compares
-// against the depth where its ray meets that plane, bounded by kFalcomCubeMaxPlaneSlope and faded to 0 as the surface
-// approaches edge-on, so wide taps do not shadow the receiver's own surface without pulling in front of real blockers;
-// the `(1 + max(tapDist, biasOffsetFloor))` bias margin (floor in texels, 0 without Bias Floor) still covers normal-mapped
-// detail. selfClearance (world units, 0 for environment receivers) also moves the compared point toward the light, so
-// blockers that close to the receiver (its own limb) do not shadow it. With Cross-Face Filtering the tap moves across the
-// face's plane in world units and is re-projected onto the face its direction then falls on; inside a face this is the
-// same texel as the face-space offset.
-float3 FalcomCubeShadowTap(Texture2DArray<float> cubeDepth, SamplerState gatherSampler, FalcomCubeTapContext ctx, uint tap,
-                           uint tapCount, float angle, float radius)
+// One filter tap on a cube slot at `offset` texels from ctx.texelPosition on ctx.face (tapDist is its length). x = bilinear
+// lit fraction of its 2x2 texels, y = summed light distance of the texels that block, z = how many of the four block. A tap
+// that leans toward the light's side of the receiver's tangent plane compares against the depth where its ray meets that
+// plane, bounded by kFalcomCubeMaxPlaneSlope and faded to 0 as the surface approaches edge-on, so wide taps do not shadow
+// the receiver's own surface without pulling in front of real blockers; the
+// `biasStep * (biasBase + biasTapScale * max(tapDist, biasOffsetFloor))` margin (floor in texels, 0 without Bias Floor)
+// still covers normal-mapped detail. selfClearance (world units, 0 for environment receivers) also moves the compared
+// point toward the light, so blockers that close to the receiver (its own limb) do not shadow it. nearFaceEdge re-projects
+// the tap onto the face its direction then falls on; inside a face this is the same texel as the face-space offset.
+float3 FalcomCubeShadowTapOffset(Texture2DArray<float> cubeDepth, SamplerState gatherSampler, FalcomCubeTapContext ctx,
+                                 float2 offset, float tapDist)
 {
-  const float spiral = (float)tap * kFalcomCubeGoldenAngle + angle;
-  float sinSpiral, cosSpiral;
-  sincos(spiral, sinSpiral, cosSpiral);
-  const float tapDist = sqrt(((float)tap + 0.5) / (float)tapCount) * radius;
-  const float2 offset = tapDist * float2(cosSpiral, sinSpiral);
   uint tapFace = ctx.face;
   float tapMajor = ctx.major;
   float2 tapPosition = ctx.texelPosition + offset;
-  if (ctx.crossFace)
+  if (ctx.nearFaceEdge)
   {
     const float3 tapDirection = ctx.direction + ctx.faceStepU * offset.x + ctx.faceStepV * offset.y;
     tapFace = FalcomCubeMajorFace(tapDirection);
@@ -137,10 +138,12 @@ float3 FalcomCubeShadowTap(Texture2DArray<float> cubeDepth, SamplerState gatherS
   const float2 gatherUv = (floor(position) + 1.0) * ctx.invResolution;
   const uint staticSlice = ctx.slotBaseSlice + tapFace;
   // M5.9c: the merged array holds the static layer first and the dynamic layer at slice + light budget * 6; the deeper of
-  // the two occludes.
-  const float4 texels = min(
-      cubeDepth.GatherRed(gatherSampler, float3(gatherUv, (float)staticSlice)),
-      cubeDepth.GatherRed(gatherSampler, float3(gatherUv, (float)(staticSlice + ctx.dynamicSliceOffset))));
+  // the two occludes. M5.10b: a slot with no dynamic casters this frame reads only the static layer.
+  float4 texels = cubeDepth.GatherRed(gatherSampler, float3(gatherUv, (float)staticSlice));
+  if (ctx.hasDynamic)
+  {
+    texels = min(texels, cubeDepth.GatherRed(gatherSampler, float3(gatherUv, (float)(staticSlice + ctx.dynamicSliceOffset))));
+  }
   // The tap's ray meets the receiver plane at s = facing / dot(normal, tapDirection) times the tap's own depth. Only taps
   // leaning toward the light's side of the plane (s < 1) take it: s > 1 raises the stored-depth test and would shadow, so
   // taps parallel to or away from the plane keep their own depth. Bound the pullback to at most
@@ -154,7 +157,7 @@ float3 FalcomCubeShadowTap(Texture2DArray<float> cubeDepth, SamplerState gatherS
           ? max(ctx.facing / min(tapFacing, ctx.facing), 1.0 - maxPullback / max(tapMajor, 1e-6))
           : 1.0;
   const float receiverDepth = ctx.depth.x + ctx.depth.y / max(planeScale * tapMajor
-                                                              - ctx.biasStep * (1.0 + max(tapDist, ctx.biasOffsetFloor))
+                                                              - ctx.biasStep * (ctx.biasBase + ctx.biasTapScale * max(tapDist, ctx.biasOffsetFloor))
                                                               - ctx.selfClearance, ctx.depth.z);
   // LESS_EQUAL: a stored depth at or behind the receiver lets the light through.
   const float4 passes = step(receiverDepth, texels);
@@ -176,23 +179,27 @@ float3 FalcomCubeShadowTap(Texture2DArray<float> cubeDepth, SamplerState gatherS
 // fade at worldPos: the slot's fade-in (lights.fade) times the receiver distance fade from Point Shadow Full-Strength
 // Distance to Cut-Off Distance, radial from the camera so turning the camera changes nothing. 0 without a slot.
 // recordSlot (t43) maps the lamp's t11 record index to its slot in O(1); 0 means the host did not build the table and the
-// fallback matches the lamp to slots by position within the host's own keep distance (clearance.z).
+// fallback matches the lamp to slots by position within the host's own keep distance (clearance.z). Bits 0-6 are slot + 1;
+// bit 7 (M5.10b) is set when the slot received dynamic casters this frame and is returned in hasDynamic.
 // Beyond Cut-Off Distance the fade is 0 for every slot, so the lookup is skipped (slot = -1) unless Point Shadow Debug
 // View is on, which shows the slots that reach a surface at any distance.
 float FalcomCubeSlotFade(float3 lightPos, float3 worldPos, uint recordIndex, Buffer<int> recordSlot,
-                         FalcomCubeShadowLights lights, out int slot)
+                         FalcomCubeShadowLights lights, out int slot, out bool hasDynamic)
 {
   slot = -1;
+  hasDynamic = true;
   if (shader_injection_data.ext_point_shadow_bound < 0.5f) return 0.0;
   const float fadeStart = shader_injection_data.ext_point_shadow_fade_start;
   const float distanceFade = 1.0 - smoothstep(fadeStart, max(shader_injection_data.ext_point_shadow_fade_end, fadeStart + 0.001),
                                               length(worldPos - FalcomCameraWorldPosition()));
   if (distanceFade <= 0.0 && shader_injection_data.ext_point_shadow_debug < 0.5f) return 0.0;
-  // O(1) lookup from CubeRecordSlotCS (t43): 0 = unbound/OOB (fall back to the position scan), -1 = miss, 1..64 = slot + 1.
+  // O(1) lookup from CubeRecordSlotCS (t43): 0 = unbound/OOB (fall back to the position scan), -1 = miss, bits 0-6 =
+  // slot + 1, bit 7 = the slot received dynamic casters this frame.
   const int encoded = recordSlot.Load(recordIndex);
   if (encoded > 0)
   {
-    slot = encoded - 1;
+    slot = (encoded & 127) - 1;
+    hasDynamic = (encoded & 128) != 0;
   }
   else if (encoded == 0)
   {
@@ -220,28 +227,23 @@ float FalcomExtPointShadowCoverage(float shadowFade)
   return shadowFade * saturate(shader_injection_data.ext_point_shadow_strength);
 }
 
-// Visibility (1 = lit) of the point light at lightPos at a receiver, when that light owns a cube slot.
-// Returns 1 when nothing is bound or the light has no slot; a receiver outside the slot's near/far range is lit.
-// rotation in [0, 1) turns the filter disk per pixel (IS-FAST noise; 0.5 when none is bound). Softness Mode Fixed Radius
-// filters over Blur Radius at the receiver; Contact Hardening (PCSS-lite) searches for blockers over Light Size at the
-// receiver, filters over the penumbra their mean distance gives, and is lit when it finds none. Contact Hardening Fix
-// floors Contact Hardening with Blur Radius: 1 (Bias Floor) in every tap's depth-bias margin, 2 (Radius Floor) in the
-// filter radius once blockers are found.
+// Environment receivers: the cube tap filter at the environment Shadow Strength, Shadow Bias, Blur Radius and Light Size,
+// with no Cel Edge and no self-clearance. coverage (FalcomExtPointShadowCoverage) is how much of this lamp's local contact
+// term the cube takes over. Returns 1 when nothing is bound or the light has no slot; a receiver outside the slot's near/far
+// range is lit. rotation in [0, 1) turns the filter disk per pixel (IS-FAST noise; 0.5 when none is bound). Softness Mode
+// Fixed Radius filters over Blur Radius at the receiver; Contact Hardening (PCSS-lite) searches for blockers over Light Size
+// at the receiver and filters over the penumbra their mean distance gives; Contact Hardening Fix floors it with Blur Radius:
+// 1 (Bias Floor) in every tap's depth-bias margin, 2 (Radius Floor) in the filter radius once blockers are found.
 // debugAccum (start at float4(0, 0, 0, 1)): rgb sums the colours of the matched slots, a keeps the lowest visibility.
-// shadowStrength, shadowBiasTexels, shadowBlurRadius and shadowLightSize are the Shadow Strength, Shadow Bias, Blur Radius
-// and Light Size of the receiver's surface class: FalcomExtPointShadow passes the environment settings,
-// FalcomExtCharPointShadow the character settings. selfClearance is the Character Self-Shadow Clearance (FalcomExtPointShadow
-// passes 0). celEdge (x threshold, y softness) is the character Cel Edge;
-// FalcomExtPointShadow passes float2(0.5, 1.0), which keeps the filter's own edge.
-// The shadow is scaled by FalcomCubeSlotFade, returned in shadowFade (0 without a slot); a fully faded shadow skips the filter.
-float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, uint recordIndex, Buffer<int> recordSlot,
-                            float rotation, FalcomCubeShadowLights lights, Texture2DArray<float> cubeDepth,
-                            SamplerState gatherSampler, float shadowStrength, float shadowBiasTexels, float shadowBlurRadius,
-                            float shadowLightSize, float2 celEdge, float selfClearance, inout float4 debugAccum,
-                            out float shadowFade)
+// The shadow is scaled by FalcomCubeSlotFade (0 without a slot); a fully faded shadow skips the filter.
+float FalcomExtPointShadow(float3 lightPos, float3 worldPos, float3 normal, uint recordIndex, Buffer<int> recordSlot,
+                           float rotation, FalcomCubeShadowLights lights, Texture2DArray<float> cubeDepth,
+                           SamplerState gatherSampler, inout float4 debugAccum, out float coverage)
 {
   int slot;
-  shadowFade = FalcomCubeSlotFade(lightPos, worldPos, recordIndex, recordSlot, lights, slot);
+  bool hasDynamic;
+  const float shadowFade = FalcomCubeSlotFade(lightPos, worldPos, recordIndex, recordSlot, lights, slot, hasDynamic);
+  coverage = FalcomExtPointShadowCoverage(shadowFade);
   if (slot < 0) return 1.0;
 
   const float4 light = lights.position_radius[slot];
@@ -253,7 +255,7 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, uin
   const float3 fromLight = worldPos - light.xyz;
   // A face covers [-major, major] over `resolution` texels, so one texel spans 2 * major / resolution world units here.
   const float texelWorld = 2.0 * max(abs(fromLight.x), max(abs(fromLight.y), abs(fromLight.z))) / resolution;
-  const float biasTexels = max(shadowBiasTexels, 0.0);
+  const float biasTexels = max(shader_injection_data.ext_point_shadow_bias, 0.0);
   // The normal offset lifts the receiver one bias step off its own surface; each filter tap adds its own depth bias.
   const float3 direction = fromLight + normal * (texelWorld * biasTexels);
   const uint face = FalcomCubeMajorFace(direction);
@@ -282,16 +284,22 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, uin
     ctx.pullbackPerTexel = faceTexelWorld * kFalcomCubeMaxPlaneSlope * saturate(kFalcomCubeMaxPlaneSlope * elev);
     ctx.biasStep = texelWorld * biasTexels;
     ctx.biasOffsetFloor = 0.0;
-    ctx.selfClearance = selfClearance;
+    ctx.selfClearance = 0.0;
     ctx.depth = depth;
-    ctx.crossFace = shader_injection_data.ext_point_shadow_cross_face >= 0.5f;
+    const bool crossFace = shader_injection_data.ext_point_shadow_cross_face >= 0.5f;
+    ctx.nearFaceEdge = false;
     ctx.contactFixEnabled = shader_injection_data.ext_point_shadow_contact_fix >= 0.5f;
+    ctx.hasDynamic = hasDynamic;
+    ctx.biasBase = 1.0;
+    ctx.biasTapScale = 1.0;
     // Filter radii stop at 1/32 of a face edge.
     const float maxRadius = resolution / 32.0;
     const uint sampleCount = (uint)clamp(floor(shader_injection_data.ext_point_shadow_sample_count + 0.5), 4.0, 32.0);
-    const float angle = rotation * 6.28318531;
+    float sinAngle, cosAngle;
+    sincos(rotation * 6.28318531, sinAngle, cosAngle);
+    const float2 initRot = float2(cosAngle, sinAngle);
     bool blocked = true;
-    const float fixedRadius = min(max(shadowBlurRadius, 0.0) / texelWorld, maxRadius);
+    const float fixedRadius = min(max(shader_injection_data.ext_point_shadow_blur_radius, 0.0) / texelWorld, maxRadius);
     float radius = fixedRadius;
     if (shader_injection_data.ext_point_shadow_soft_mode >= 0.5f)
     {
@@ -301,16 +309,23 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, uin
       ctx.biasOffsetFloor = (contactFix >= 0.5f && contactFix < 1.5f ? fixedRadius : 0.0);
       // The search covers Light Size at the receiver: the reach of casters in the receiver-side half of the light path,
       // whose narrow penumbrae are what contact hardening is about.
-      const float lightSize = max(shadowLightSize, 0.0);
+      const float lightSize = max(shader_injection_data.ext_point_shadow_light_size, 0.0);
       const float searchRadius = min(lightSize / texelWorld, maxRadius);
       const bool searchWide = searchRadius >= 0.5;
       const uint searchCount = searchWide ? max(sampleCount / 2u, 4u) : 1u;
+      // M5.10 P4a: only a tap that can leave the face is re-projected; the recurrence turns each tap by the golden angle.
+      const float searchExtent = (searchWide ? searchRadius : 0.0);
+      ctx.nearFaceEdge = crossFace && searchExtent > 0.0
+                         && (any(ctx.texelPosition < searchExtent) || any(ctx.texelPosition > (resolution - 1.0 - searchExtent)));
       float2 blockers = float2(0.0, 0.0);
+      float2 rot = initRot;
       [loop]
       for (uint tap = 0u; tap < searchCount; ++tap)
       {
-        blockers += FalcomCubeShadowTap(cubeDepth, gatherSampler, ctx, tap, searchCount, angle,
-                                        (searchWide ? searchRadius : 0.0)).yz;
+        const float tapDist = sqrt(((float)tap + 0.5) / (float)searchCount) * searchExtent;
+        blockers += FalcomCubeShadowTapOffset(cubeDepth, gatherSampler, ctx, tapDist * rot, tapDist).yz;
+        rot = float2(rot.x * kFalcomCubeGoldenCos - rot.y * kFalcomCubeGoldenSin,
+                     rot.x * kFalcomCubeGoldenSin + rot.y * kFalcomCubeGoldenCos);
       }
       blocked = blockers.y > 0.0;
       // Similar triangles: a light of radius lightSize behind a blocker at distance d gives a penumbra of
@@ -329,42 +344,23 @@ float FalcomCubePointShadow(float3 lightPos, float3 worldPos, float3 normal, uin
       const float filterRadius = (radius < 0.5 ? 0.0 : radius);
       const uint filterCount = (filterRadius > 0.0 ? sampleCount : 1u);
       float lit = 0.0;
+      ctx.nearFaceEdge = crossFace && filterRadius > 0.0
+                         && (any(ctx.texelPosition < filterRadius) || any(ctx.texelPosition > (resolution - 1.0 - filterRadius)));
+      float2 rot = initRot;
       [loop]
       for (uint tap = 0u; tap < filterCount; ++tap)
       {
-        lit += FalcomCubeShadowTap(cubeDepth, gatherSampler, ctx, tap, filterCount, angle, filterRadius).x;
+        const float tapDist = sqrt(((float)tap + 0.5) / (float)filterCount) * filterRadius;
+        lit += FalcomCubeShadowTapOffset(cubeDepth, gatherSampler, ctx, tapDist * rot, tapDist).x;
+        rot = float2(rot.x * kFalcomCubeGoldenCos - rot.y * kFalcomCubeGoldenSin,
+                     rot.x * kFalcomCubeGoldenSin + rot.y * kFalcomCubeGoldenCos);
       }
-      // Cel Edge: the lit fraction through a smoothstep of width celEdge.y around celEdge.x, clamped to [0, 1] so a fully
-      // lit receiver stays lit and a fully blocked one stays blocked.
       float litFraction = lit / (float)filterCount;
-      if (celEdge.y < 1.0)
-      {
-        const float celThreshold = saturate(celEdge.x);
-        const float celHalfWidth = max(celEdge.y, 0.01) * 0.5;
-        litFraction = smoothstep(max(celThreshold - celHalfWidth, 0.0), min(celThreshold + celHalfWidth, 1.0), litFraction);
-      }
-      visibility = lerp(1.0, litFraction, saturate(shadowStrength) * shadowFade);
+      visibility = lerp(1.0, litFraction, saturate(shader_injection_data.ext_point_shadow_strength) * shadowFade);
     }
   }
   debugAccum.rgb += kFalcomCubeSlotColors[(uint)slot & 7u] * 0.5;
   debugAccum.a = min(debugAccum.a, visibility);
-  return visibility;
-}
-
-// Environment receivers: FalcomCubePointShadow with the environment Shadow Strength, Shadow Bias, Blur Radius and Light Size.
-// coverage (FalcomExtPointShadowCoverage) is how much of this lamp's local contact term the cube takes over.
-float FalcomExtPointShadow(float3 lightPos, float3 worldPos, float3 normal, uint recordIndex, Buffer<int> recordSlot,
-                           float rotation, FalcomCubeShadowLights lights, Texture2DArray<float> cubeDepth,
-                           SamplerState gatherSampler, inout float4 debugAccum, out float coverage)
-{
-  float shadowFade;
-  const float visibility = FalcomCubePointShadow(lightPos, worldPos, normal, recordIndex, recordSlot, rotation, lights,
-                                                 cubeDepth, gatherSampler, shader_injection_data.ext_point_shadow_strength,
-                                                 shader_injection_data.ext_point_shadow_bias,
-                                                 shader_injection_data.ext_point_shadow_blur_radius,
-                                                 shader_injection_data.ext_point_shadow_light_size, float2(0.5, 1.0), 0.0,
-                                                 debugAccum, shadowFade);
-  coverage = FalcomExtPointShadowCoverage(shadowFade);
   return visibility;
 }
 
@@ -386,9 +382,14 @@ static const float3 kFalcomCharShadowWarmTint = float3(1.24, 0.957, 0.72);
 // M5.5: the factor is one BT.709 luminance ratio of those terms for all three channels, so a shadow never shifts the hue
 // of warm-lit skin. Character Shadow Warmth tints it by kFalcomCharShadowWarmTint (luminance 1) in proportion to
 // warmth * (1 - factor); for warmth <= 1 every channel stays in (0, 1], so it never brightens or goes negative.
+// M5.10d: the cube lookup uses a reconstructed geometric normal (so normal-mapped detail cannot shadow itself), while the
+// character's form shading uses the G-buffer normal (Character Form Shading): a noise-free 5-tap blocker search and 3x3
+// Gaussian filter replace the environment Vogel disk, and back-hemisphere pixels skip the cube reads entirely. The SH
+// ambient floor is added outside the game's clamps so a fully shadowed character keeps scene ambient.
 float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBuffer<LightIndexData> cells, float2 pixel,
                                 float2 tileSizeInv, float viewZ, float3 worldPos, uint2 normalBits, float3 sunTerm,
-                                float rotation, Buffer<int> recordSlot, FalcomCubeShadowLights lights,
+                                float3 ambientLight, float centerDepth, float4 neighborDepths, float2 viewportUv,
+                                float2 invVpSize, Buffer<int> recordSlot, FalcomCubeShadowLights lights,
                                 Texture2DArray<float> cubeDepth, SamplerState gatherSampler, inout float4 debugAccum,
                                 bool kaiLampMix = false)
 {
@@ -398,44 +399,206 @@ float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBu
   const uint row = tile.y << 5;
   const uint slice = (uint)clamp(cells[tile.x + row].tileDepthInv * -viewZ, 0.0, 7.0);
   const uint cell = min(slice * 576u + row + tile.x, 4607u);
+  const uint pointCount = min(cells[cell].pointLightCount, 63u);
+  if (pointCount == 0u) return 1.0;
   // G-buffer normal bits: x = (azimuth / pi + 1) * 32767.5, y = (z + 1) * 32767.5, as the lighting shaders decode them.
   const float2 encoded = (float2)normalBits * 3.05180438e-05 - 1.0;
   float sinAzimuth;
   float cosAzimuth;
   sincos(3.14159274 * encoded.x, sinAzimuth, cosAzimuth);
   const float sinPolar = sqrt(saturate(1.0 - encoded.y * encoded.y));
-  const float3 normal = float3(cosAzimuth * sinPolar, sinAzimuth * sinPolar, encoded.y);
-  const float terminatorFade = max(shader_injection_data.ext_char_point_shadow_terminator_fade, 0.0);
+  const float3 mrtNormal = float3(cosAzimuth * sinPolar, sinAzimuth * sinPolar, encoded.y);
+  // The smaller-delta neighbour on each axis feeds the geometric normal, so a normal map does not bend the cube lookup;
+  // sky neighbours, a degenerate homogeneous W and depths that jump (silhouettes, edges) fall back to the G-buffer normal.
+  float3 geoN = mrtNormal;
+  {
+    const bool useRight = abs(neighborDepths.y - centerDepth) < abs(neighborDepths.x - centerDepth);
+    const bool useDown = abs(neighborDepths.w - centerDepth) < abs(neighborDepths.z - centerDepth);
+    const float depthX = (useRight ? neighborDepths.y : neighborDepths.x);
+    const float depthY = (useDown ? neighborDepths.w : neighborDepths.z);
+    const float2 signUv = float2((useRight ? 1.0 : -1.0), (useDown ? 1.0 : -1.0));
+    if (depthX > 0.0 && depthY > 0.0)
+    {
+      const float4 clipX = float4((viewportUv + float2(signUv.x * invVpSize.x, 0.0)) * float2(2.0, -2.0) + float2(-1.0, 1.0),
+                                  depthX, 1.0);
+      const float4 clipY = float4((viewportUv + float2(0.0, signUv.y * invVpSize.y)) * float2(2.0, -2.0) + float2(-1.0, 1.0),
+                                  depthY, 1.0);
+      const float4 worldX = mul(clipX, viewProjInv_g);
+      const float4 worldY = mul(clipY, viewProjInv_g);
+      if (abs(worldX.w) > 1e-6 && abs(worldY.w) > 1e-6)
+      {
+        const float3 dPx = (worldX.xyz / worldX.w - worldPos) * signUv.x;
+        const float3 dPy = (worldY.xyz / worldY.w - worldPos) * signUv.y;
+        const float3 toCam = FalcomCameraWorldPosition() - worldPos;
+        const float maxStep = max(0.05 * length(toCam), 0.05);
+        if (dot(dPx, dPx) <= maxStep * maxStep && dot(dPy, dPy) <= maxStep * maxStep)
+        {
+          const float3 rawGeoN = cross(dPx, dPy);
+          if (dot(rawGeoN, rawGeoN) > 1e-12)
+          {
+            geoN = normalize(rawGeoN);
+            if (dot(geoN, toCam) < 0.0) geoN = -geoN;
+          }
+        }
+      }
+    }
+  }
+  const float charStrength = shader_injection_data.ext_char_point_shadow_strength;
+  const float biasTexels = max(shader_injection_data.ext_char_point_shadow_bias, 0.0);
+  const float blurRadius = max(shader_injection_data.ext_char_point_shadow_blur_radius, 0.0);
+  const float lightSize = max(shader_injection_data.ext_char_point_shadow_light_size, 0.0);
+  const float2 celEdge = float2(shader_injection_data.ext_char_point_shadow_cel_threshold,
+                                shader_injection_data.ext_char_point_shadow_cel_softness);
+  const float selfClearance = max(shader_injection_data.ext_char_point_shadow_self_clearance, 0.0);
+  const float formWrap = max(shader_injection_data.ext_char_point_shadow_terminator_fade, 0.0);
+  const bool softMode = shader_injection_data.ext_point_shadow_soft_mode >= 0.5f;
+  const float contactFix = shader_injection_data.ext_point_shadow_contact_fix;
+  const bool crossFace = shader_injection_data.ext_point_shadow_cross_face >= 0.5f;
+  const float resolution = (float)lights.preview.y;
   float3 points = 0.0;
   float3 shadowedPoints = 0.0;
-  const uint pointCount = min(cells[cell].pointLightCount, 63u);
   [loop]
   for (uint entry = 0u; entry < pointCount; ++entry)
   {
     const LightParam lamp = lamps[cells[cell].pointLightIndices[entry]];
     const float3 toLamp = lamp.pos - worldPos;
-    const float falloff = max(0.0, 1.0 - pow(abs(length(toLamp) * lamp.radiusInv), lamp.attenuation));
+    const float dist = length(toLamp);
+    const float falloff = max(0.0, 1.0 - pow(abs(dist * lamp.radiusInv), lamp.attenuation));
     if (falloff <= 0.0) continue;
-    float lampShadowFade;
-    float visibility = FalcomCubePointShadow(lamp.pos, worldPos, normal, (uint)cells[cell].pointLightIndices[entry], recordSlot,
-                                             rotation, lights, cubeDepth, gatherSampler,
-                                             shader_injection_data.ext_char_point_shadow_strength,
-                                             shader_injection_data.ext_char_point_shadow_bias,
-                                             shader_injection_data.ext_char_point_shadow_blur_radius,
-                                             shader_injection_data.ext_char_point_shadow_light_size,
-                                             float2(shader_injection_data.ext_char_point_shadow_cel_threshold,
-                                                    shader_injection_data.ext_char_point_shadow_cel_softness),
-                                             max(shader_injection_data.ext_char_point_shadow_self_clearance, 0.0), debugAccum,
-                                             lampShadowFade);
-    // Terminator Fade: with no N.L in the game's character lighting, the side facing away from a lamp keeps its light and
-    // the cube there only shows the character's own body; the shadow fades in from N.L = 0 to N.L = terminatorFade.
-    if (terminatorFade > 0.0)
+    int slot;
+    bool hasDynamic;
+    const float shadowFade = FalcomCubeSlotFade(lamp.pos, worldPos, (uint)cells[cell].pointLightIndices[entry], recordSlot,
+                                                lights, slot, hasDynamic);
+    float visibility = 1.0;
+    if (slot >= 0)
     {
-      visibility = lerp(1.0, visibility, saturate(dot(normalize(toLamp), normal) / terminatorFade));
+      debugAccum.rgb += kFalcomCubeSlotColors[(uint)slot & 7u] * 0.5;
+      if (lights.preview.y > 0u && shadowFade > 0.0)
+      {
+        const float4 light = lights.position_radius[slot];
+        const float4 depth = lights.depth[slot];
+        const float invResolution = 1.0 / resolution;
+        const float3 fromLight = worldPos - light.xyz;
+        const float texelWorld = 2.0 * max(abs(fromLight.x), max(abs(fromLight.y), abs(fromLight.z))) / resolution;
+        const float3 direction = fromLight + geoN * (texelWorld * biasTexels);
+        const uint face = FalcomCubeMajorFace(direction);
+        const float3 faceCoordinates = FalcomCubeFaceCoordinates(direction, face);
+        const float major = faceCoordinates.z;
+        if (major > depth.z && major < light.w && dot(fromLight, fromLight) > lights.clearance.y)
+        {
+          const float mrtNL = dot(toLamp / max(dist, 1e-6), mrtNormal);
+          const float formVis = (formWrap > 0.0 ? smoothstep(0.0, formWrap, mrtNL) : 1.0);
+          float litFraction = 0.0;
+          // Back hemisphere: formVis is exactly 0 there, so the combined fraction is 0 without any cube fetch.
+          if (formWrap > 0.0 && mrtNL <= 0.0)
+          {
+            litFraction = 0.0;
+          }
+          else
+          {
+            FalcomCubeTapContext ctx;
+            ctx.direction = direction;
+            const float faceTexelWorld = 2.0 * major * invResolution;
+            ctx.faceStepU = kFalcomCubeFaceU[face] * faceTexelWorld;
+            ctx.faceStepV = kFalcomCubeFaceV[face] * faceTexelWorld;
+            ctx.texelPosition = (faceCoordinates.xy / major * 0.5 + 0.5) * resolution - 0.5;
+            ctx.normalFaceStep = float2(dot(geoN, ctx.faceStepU), dot(geoN, ctx.faceStepV));
+            ctx.face = face;
+            ctx.slotBaseSlice = (uint)slot * 6u;
+            ctx.dynamicSliceOffset = lights.preview.z * 6u;
+            ctx.resolution = resolution;
+            ctx.invResolution = invResolution;
+            ctx.maxTexelCoord = resolution - 1.001;
+            ctx.major = major;
+            ctx.facing = dot(geoN, direction);
+            const float elev = -ctx.facing / max(length(direction), 1e-6);
+            ctx.pullbackPerTexel = faceTexelWorld * kFalcomCubeMaxPlaneSlope * saturate(kFalcomCubeMaxPlaneSlope * elev);
+            ctx.biasStep = texelWorld * biasTexels;
+            ctx.biasOffsetFloor = 0.0;
+            ctx.selfClearance = selfClearance;
+            ctx.depth = depth;
+            ctx.nearFaceEdge = false;
+            ctx.contactFixEnabled = contactFix >= 0.5f;
+            ctx.hasDynamic = hasDynamic;
+            ctx.biasBase = 0.5;
+            ctx.biasTapScale = 0.5;
+            // Filter radii stop at 1/32 of a face edge.
+            const float maxRadius = resolution / 32.0;
+            const float fixedRadius = min(blurRadius / texelWorld, maxRadius);
+            bool blocked = true;
+            float radius = fixedRadius;
+            if (softMode)
+            {
+              // Bias Floor biases every tap as if it lay at least the Fixed Radius from the centre, as for environment
+              // receivers.
+              ctx.biasOffsetFloor = (contactFix >= 0.5f && contactFix < 1.5f ? fixedRadius : 0.0);
+              // Noise-free 5-tap search (centre plus four diagonals), so the penumbra is stable frame to frame.
+              const float searchRadius = min(lightSize / texelWorld, maxRadius);
+              const float s = min(searchRadius * 0.7, 3.0);
+              ctx.nearFaceEdge = crossFace && s >= 0.5
+                                 && (any(ctx.texelPosition < s) || any(ctx.texelPosition > (resolution - 1.0 - s)));
+              float2 blockers = FalcomCubeShadowTapOffset(cubeDepth, gatherSampler, ctx, float2(0.0, 0.0), 0.0).yz;
+              if (s >= 0.5)
+              {
+                const float diagonal = s * 1.41421356;
+                blockers += FalcomCubeShadowTapOffset(cubeDepth, gatherSampler, ctx, float2(s, s), diagonal).yz;
+                blockers += FalcomCubeShadowTapOffset(cubeDepth, gatherSampler, ctx, float2(-s, s), diagonal).yz;
+                blockers += FalcomCubeShadowTapOffset(cubeDepth, gatherSampler, ctx, float2(s, -s), diagonal).yz;
+                blockers += FalcomCubeShadowTapOffset(cubeDepth, gatherSampler, ctx, float2(-s, -s), diagonal).yz;
+              }
+              blocked = blockers.y > 0.0;
+              const float blockerDistance = blockers.x / max(blockers.y, 1.0);
+              radius = min(lightSize * max(major - blockerDistance, 0.0) / max(blockerDistance, depth.z) / texelWorld, maxRadius);
+              if (contactFix >= 1.5f)
+              {
+                radius = max(radius, fixedRadius);
+              }
+            }
+            if (blocked)
+            {
+              float cubeLitFraction = 1.0;
+              if (radius < 0.5)
+              {
+                ctx.nearFaceEdge = false;
+                cubeLitFraction = FalcomCubeShadowTapOffset(cubeDepth, gatherSampler, ctx, float2(0.0, 0.0), 0.0).x;
+              }
+              else
+              {
+                // 3x3 Gaussian ([1,2,1] x [1,2,1] / 16): no Vogel dither, so character shadows do not sparkle.
+                const float step = clamp(radius * 0.5, 0.5, 1.35);
+                ctx.nearFaceEdge = crossFace
+                                   && (any(ctx.texelPosition < step) || any(ctx.texelPosition > (resolution - 1.0 - step)));
+                float litSum = 0.0;
+                [unroll]
+                for (int iy = -1; iy <= 1; ++iy)
+                {
+                  [unroll]
+                  for (int ix = -1; ix <= 1; ++ix)
+                  {
+                    const float2 offset = float2(ix, iy) * step;
+                    const float weight = (ix == 0 ? 2.0 : 1.0) * (iy == 0 ? 2.0 : 1.0);
+                    litSum += weight * FalcomCubeShadowTapOffset(cubeDepth, gatherSampler, ctx, offset, length(offset)).x;
+                  }
+                }
+                cubeLitFraction = litSum * 0.0625;
+              }
+              litFraction = min(cubeLitFraction, formVis);
+            }
+          }
+          if (celEdge.y < 1.0)
+          {
+            const float celThreshold = saturate(celEdge.x);
+            const float celHalfWidth = max(celEdge.y, 0.01) * 0.5;
+            litFraction = smoothstep(max(celThreshold - celHalfWidth, 0.0), min(celThreshold + celHalfWidth, 1.0), litFraction);
+          }
+          visibility = lerp(1.0, litFraction, saturate(charStrength) * shadowFade);
+        }
+      }
     }
     points += lamp.charaColor * falloff;
     shadowedPoints += lamp.charaColor * (falloff * visibility);
   }
+  // Nothing shadowed: leave debugAccum.a at 1 so Shadow Mask stays white where slots cover the pixel.
   if (all(shadowedPoints >= points)) return 1.0;
   float3 spots = 0.0;
   const uint spotCount = min(cells[cell].spotLightCount, 63u);
@@ -451,21 +614,28 @@ float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBu
     spots += lamp.charaColor * (falloff * cone);
   }
   const float3 luma = float3(0.2126, 0.7152, 0.0722);
+  // The scene SH ambient is where the game's own clamp stops; adding it outside the min keeps a fully shadowed character
+  // lifted by ambient instead of crushed to black.
+  const float3 ambientFloor = max(ambientLight, 0.0);
   float factor;
   if (kaiLampMix) {
     const float3 lampLight = min(0.8 * (spots + points), 1.1);
     const float3 shadowedLampLight = min(0.8 * (spots + shadowedPoints), 1.1);
-    factor = dot(min(max(shadowedLampLight, sunTerm), 1.1), luma) / max(dot(min(max(lampLight, sunTerm), 1.1), luma), 1e-4);
+    factor = dot(min(max(shadowedLampLight, sunTerm), 1.1) + ambientFloor, luma)
+             / max(dot(min(max(lampLight, sunTerm), 1.1) + ambientFloor, luma), 1e-4);
     // Lamp Shadow Over Sun: each lamp removes its additive share of sun + lamps, so a faint lamp barely darkens a sunlit
     // character; never lighter than the game's mix.
     if (shader_injection_data.ext_char_point_shadow_kai_lamp_share >= 0.5f) {
-      factor = min(factor, dot(sunTerm + shadowedLampLight, luma) / max(dot(sunTerm + lampLight, luma), 1e-4));
+      factor = min(factor, dot(sunTerm + shadowedLampLight + ambientFloor, luma)
+                              / max(dot(sunTerm + lampLight + ambientFloor, luma), 1e-4));
     }
   } else {
     const float3 others = sunTerm + spots;
-    factor = dot(min(others + shadowedPoints, 1.0), luma) / max(dot(min(others + points, 1.0), luma), 1e-4);
+    factor = dot(min(others + shadowedPoints, 1.0) + ambientFloor, luma)
+             / max(dot(min(others + points, 1.0) + ambientFloor, luma), 1e-4);
   }
   factor = saturate(factor);
+  debugAccum.a = min(debugAccum.a, factor);
   return factor * lerp(1.0, kFalcomCharShadowWarmTint, saturate(shader_injection_data.ext_char_point_shadow_warmth) * (1.0 - factor));
 }
 

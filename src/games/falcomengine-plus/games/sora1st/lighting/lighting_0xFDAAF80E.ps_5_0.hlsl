@@ -385,16 +385,24 @@ void main(
     // toggle checks skip that work while Character Point Shadows cannot apply.
     if (((uint)r1.z & 1u) != 0u && shader_injection_data.ext_point_shadow_bound > 0.5f
         && shader_injection_data.ext_char_point_shadow > 0.5f) {
-      const float4 extCharClip = float4(v1.zw * float2(2, -2) + float2(-1, 1), depthTexture.SampleLevel(samPoint_s, v1.xy, 0).x, 1);
+      const float extCharCenterDepth = depthTexture.SampleLevel(samPoint_s, v1.xy, 0).x;
+      const float4 extCharClip = float4(v1.zw * float2(2, -2) + float2(-1, 1), extCharCenterDepth, 1);
       const float4 extCharWorld = float4(dot(extCharClip, viewProjInv_g._m00_m10_m20_m30), dot(extCharClip, viewProjInv_g._m01_m11_m21_m31),
                                          dot(extCharClip, viewProjInv_g._m02_m12_m22_m32), dot(extCharClip, viewProjInv_g._m03_m13_m23_m33));
       const float4 extCharPosition = extCharWorld / extCharWorld.w;
+      const float2 extCharDepthStep = invVPSize_g * resolutionScaling_g;
+      const float4 extCharNeighborDepths = float4(
+          depthTexture.SampleLevel(samPoint_s, v1.xy + float2(-extCharDepthStep.x, 0.0), 0).x,
+          depthTexture.SampleLevel(samPoint_s, v1.xy + float2( extCharDepthStep.x, 0.0), 0).x,
+          depthTexture.SampleLevel(samPoint_s, v1.xy + float2(0.0, -extCharDepthStep.y), 0).x,
+          depthTexture.SampleLevel(samPoint_s, v1.xy + float2(0.0,  extCharDepthStep.y), 0).x);
       r0.xyz *= FalcomExtCharPointShadow(dynamicLights_g, lightIndices_g, v0.xy, lightTileSizeInv_g,
                                          dot(view_g._m02_m12_m22_m32, extCharPosition), extCharPosition.xyz, mrt0_xy_raw,
                                          lerp(chrShadowColor_g, lightColor_g,
                                               shadowTexture.SampleLevel(samLinear_s, min(shadowUVClamp_g.xy, v1.xy), 0).x * 0.75 + 0.25),
-                                         extPointRotation, extCubeRecordSlot_g, extCubeLights_g, extCubeDepth_g, samPoint_s,
-                                         extPointShadowDebug);
+                                         max(lightProbe_g[0].xyz, 0.0), extCharCenterDepth, extCharNeighborDepths,
+                                         v1.zw, invVPSize_g, extCubeRecordSlot_g, extCubeLights_g, extCubeDepth_g,
+                                         samPoint_s, extPointShadowDebug);
     }
     r5.yz = (uint2)r3.xx >> int2(5,10);
     r5.x = r3.x;

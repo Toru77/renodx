@@ -313,7 +313,7 @@ ShaderInjectData shader_injection = {
     .dynCube_force_ssr = 0.f,
     .dynCube_layer_mix = -1.f,
     .dynCube_blur = 0.f,
-    .ext_char_point_shadow_warmth = 1.f,
+    .ext_char_point_shadow_warmth = 0.35f,
     .dynCube_lookup_direction_flip = 0.f,
     .dynCube_coverage_fade = 0.f,
     .dynCube_coverage_width = 2.f,
@@ -324,10 +324,10 @@ ShaderInjectData shader_injection = {
     .dynCube_ssr_confidence_fallback = 0.f,
     .dynCube_vertical_offset = 0.f,
     .dynCube_worldbox_contrib = 0.25f,
-    .ext_char_point_shadow_bias = 2.f,
-    .ext_char_point_shadow_blur_radius = 0.025f,
+    .ext_char_point_shadow_bias = 1.f,
+    .ext_char_point_shadow_blur_radius = 0.015f,
     .ext_char_point_shadow_light_size = 0.1f,
-    .ext_char_point_shadow_terminator_fade = 0.f,
+    .ext_char_point_shadow_terminator_fade = 0.35f,
     .ext_point_shadow_contact_fix = 2.f,
     .dynCube_capture_soften = 0.f,
     .dynCube_global_strength = 1.f,
@@ -18231,7 +18231,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCharBlurRadius",
         .binding = &shader_injection.ext_char_point_shadow_blur_radius,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.025f,
+        .default_value = 0.015f,
         .label = "Character Blur Radius",
         .section = "Extended Shadows",
         .tooltip = "Blur radius in world units for shadows on characters (Fixed Radius; with Contact Hardening, the floor "
@@ -18249,7 +18249,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCharBias",
         .binding = &shader_injection.ext_char_point_shadow_bias,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 2.f,
+        .default_value = 1.f,
         .label = "Character Bias",
         .section = "Extended Shadows",
         .tooltip = "Normal offset and depth bias in cube texels for shadows on characters. Raise it if faces or clothes show "
@@ -18280,12 +18280,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCharTerminatorFade",
         .binding = &shader_injection.ext_char_point_shadow_terminator_fade,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.f,
-        .label = "Character Terminator Fade",
+        .default_value = 0.35f,
+        .label = "Character Form Shading",
         .section = "Extended Shadows",
-        .tooltip = "Fades a lamp's character shadow in from surfaces at right angles to it (N.L 0) to N.L of this value. "
-                   "Off by default: Character Self-Shadow Clearance removes the self-shadow lines; with several lamps this fade "
-                   "can leave a pale band where the lamps graze. 0 = off.",
+        .tooltip = "Smoothly shades a character's surface into shadow as its normal turns away from a point light (N.L from this "
+                   "value down to 0), using the G-buffer normal while keeping cube self-shadowing on geometric normals. Also "
+                   "skips cube shadow reads on the back hemisphere. 0 = off.",
         .min = 0.f,
         .max = 1.f,
         .format = "%.2f",
@@ -18328,7 +18328,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCharWarmth",
         .binding = &shader_injection.ext_char_point_shadow_warmth,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
+        .default_value = 0.35f,
         .label = "Character Shadow Warmth",
         .section = "Extended Shadows",
         .tooltip = "Tints character pixels that point-light shadows darken slightly warmer, more so the darker the shadow, "
@@ -18361,8 +18361,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .label = "Point Shadow Debug View",
         .section = "Extended Shadows",
         .tooltip = "Shadow Mask: white = lit, black = shadowed by a cube light, navy = no cube light reaches the surface (or "
-                   "nothing is bound). Light Slots: red, green, blue, yellow, magenta, cyan, orange, white = slots 0-7 reach the "
-                   "surface, repeating for slots 8-15, 16-23 and 24-31 (mixed where several do). Character pixels show the "
+                   "nothing is bound). On characters Shadow Mask shows the effective post-mix character shadow factor. Light "
+                   "Slots: red, green, blue, yellow, magenta, cyan, orange, white = slots 0-7 reach the surface, repeating for "
+                   "slots 8-15, 16-23 and 24-31 (mixed where several do). Character pixels show the "
                    "same colours for Character Point Shadows (navy "
                    "where it does not apply).",
         .labels = {"Off", "Shadow Mask", "Light Slots"},

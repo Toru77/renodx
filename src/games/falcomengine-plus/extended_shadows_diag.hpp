@@ -48,7 +48,7 @@
 // M5.5: a newly assigned slot's shadow fades in over CUBE_FADE_SECONDS once casters have been drawn into it
 // (CubeLightConstants fade), and light selection ranks lights from the camera moved ahead along its view axis by its
 // smoothed forward speed (at most CUBE_LOOKAHEAD_MAX_DISTANCE, below half of CUBE_REPLACE_MARGIN).
-// M5.8: b1 lists the slots a re-issued draw renders into; the fan-out shader is compiled with 8, 16 or 32 GS instances
+// M5.8: b1 lists the slots a re-issued draw renders into; the fan-out shader is compiled with 1, 4, 8, 16 or 32 GS instances
 // per pass (CUBE_FANOUT_INSTANCE_COUNTS) and a draw runs the smallest one that holds its list, one pass per
 // CUBE_FANOUT_PASS_SLOTS listed slots. Every 4th Frame refreshes each slot's static faces on that slot's own phase over
 // its map's drawn frames.
@@ -191,7 +191,7 @@ inline constexpr std::array<const char*, 3> SCENE_TAG_NAMES = {"Unspecified", "I
 inline constexpr uint32_t MAX_CUBE_LIGHTS = 64u;
 inline constexpr uint32_t CUBE_FANOUT_PASS_SLOTS = 32u;
 inline constexpr uint32_t CUBE_FANOUT_PASS_COUNT = 2u;
-inline constexpr std::array<uint32_t, 3> CUBE_FANOUT_INSTANCE_COUNTS = {8u, 16u, 32u};
+inline constexpr std::array<uint32_t, 5> CUBE_FANOUT_INSTANCE_COUNTS = {1u, 4u, 8u, 16u, 32u};
 // Fan-out shader variant pass * CUBE_FANOUT_INSTANCE_COUNTS.size() + size index.
 inline constexpr size_t CUBE_FANOUT_VARIANT_COUNT = CUBE_FANOUT_PASS_COUNT * CUBE_FANOUT_INSTANCE_COUNTS.size();
 static_assert(MAX_CUBE_LIGHTS >= 1u && MAX_CUBE_LIGHTS <= CUBE_FANOUT_PASS_SLOTS * CUBE_FANOUT_PASS_COUNT
@@ -522,11 +522,17 @@ struct Snapshot {
 struct PublishedState {
   std::shared_mutex mutex;
   Snapshot snapshot;
+  uint64_t version = 0u;
 };
 
 inline PublishedState g_published;
 inline std::atomic_bool g_active{false};
 inline std::atomic_bool g_reset_requested{false};
+// M5.10 P6: CubePreviewCS runs only while the ReShade overlay is being drawn. OnPresent advances g_present_frame_serial every
+// presented frame and DrawTelemetryPanel records the serial it was drawn at; the preview stops CUBE_PREVIEW_IDLE_FRAMES later.
+inline constexpr uint64_t CUBE_PREVIEW_IDLE_FRAMES = 4u;
+inline std::atomic_uint64_t g_present_frame_serial{1u};
+inline std::atomic_uint64_t g_panel_drawn_frame{0u};
 inline std::atomic_uint64_t g_deferred_draws{0u};
 inline std::atomic_uint64_t g_deferred_lighting_draws{0u};
 
@@ -597,6 +603,7 @@ struct GpuTimingPublishedState {
   std::shared_mutex mutex;
   bool enabled = false;
   GpuTimingStats stats;
+  uint64_t version = 0u;
 };
 
 struct RenderState {
@@ -628,6 +635,9 @@ struct RenderState {
   bool gpu_timing_failed = false;
   bool span_open = false;
   GpuTimingStats gpu_timing;
+  // M5.10 P6: set while the published snapshot holds data, so turning the panel off clears it once instead of every frame.
+  bool published_diag_active = false;
+  bool published_gpu_timing_enabled = false;
 };
 
 inline RenderState g_render;
@@ -705,8 +715,8 @@ float3 FaceCoordinates(float3 direction, uint face)
   }
 }
 
-// One pass per 32 listed slots: CUBE_LIST_BASE is the pass's first list entry and CUBE_INSTANCE_COUNT (8, 16 or 32) its
-// GS instance count; instances past the end of the list do nothing.
+// One pass per 32 listed slots: CUBE_LIST_BASE is the pass's first list entry and CUBE_INSTANCE_COUNT (1, 4, 8, 16 or 32)
+// its GS instance count; instances past the end of the list do nothing.
 [instance(CUBE_INSTANCE_COUNT)]
 [maxvertexcount(18)]
 void CubeFanoutGS(triangle FanoutInput input[3], uint instance : SV_GSInstanceID, inout TriangleStream<FanoutOutput> stream)
@@ -754,12 +764,27 @@ void CubeFanoutGS(triangle FanoutInput input[3], uint instance : SV_GSInstanceID
   [unroll]
   for (uint face = 0u; face < 6u; ++face)
   {
+    const float face_w_max = (face == 0u ? box_max.x :
+                              face == 1u ? -box_min.x :
+                              face == 2u ? box_max.y :
+                              face == 3u ? -box_min.y :
+                              face == 4u ? box_max.z : -box_min.z);
+    if (face_w_max < depth.z)
+    {
+      continue;
+    }
+    const float2 face_u = (face < 2u ? float2(box_min.z, box_max.z) : float2(box_min.x, box_max.x));
+    const float2 face_v = ((face == 2u || face == 3u) ? float2(box_min.z, box_max.z) : float2(box_min.y, box_max.y));
+    if (face_u.x > face_w_max || face_u.y < -face_w_max || face_v.x > face_w_max || face_v.y < -face_w_max)
+    {
+      continue;
+    }
     float4 clip[3];
     [unroll]
-    for (uint corner = 0u; corner < 3u; ++corner)
+    for (uint clip_corner = 0u; clip_corner < 3u; ++clip_corner)
     {
-      const float3 face_coordinates = FaceCoordinates(direction[corner], face);
-      clip[corner] = float4(face_coordinates.x, -face_coordinates.y, depth.x * face_coordinates.z + depth.y, face_coordinates.z);
+      const float3 face_coordinates = FaceCoordinates(direction[clip_corner], face);
+      clip[clip_corner] = float4(face_coordinates.x, -face_coordinates.y, depth.x * face_coordinates.z + depth.y, face_coordinates.z);
     }
     const float3 x = float3(clip[0].x, clip[1].x, clip[2].x);
     const float3 y = float3(clip[0].y, clip[1].y, clip[2].y);
@@ -769,11 +794,11 @@ void CubeFanoutGS(triangle FanoutInput input[3], uint instance : SV_GSInstanceID
       continue;
     }
     [unroll]
-    for (uint corner = 0u; corner < 3u; ++corner)
+    for (uint output_corner = 0u; output_corner < 3u; ++output_corner)
     {
       FanoutOutput output;
-      output.position = clip[corner];
-      output.from_light = direction[corner];
+      output.position = clip[output_corner];
+      output.from_light = direction[output_corner];
       output.clearance_squared = clearance_squared;
       output.slice = slot * 6u + face;
       stream.Append(output);
@@ -832,8 +857,9 @@ void CubePreviewCS(uint3 thread_id : SV_DispatchThreadID)
   g_preview_target[thread_id.xy] = float4(color, 1.0);
 }
 
-// M5.9d: one table entry per t11 record: 0 = table not populated, -1 = no cube slot, slot + 1 = the record's slot. The
-// lighting and contact_local shaders read it at t43 and fall back to the position scan on 0.
+// M5.9d: one table entry per t11 record: 0 = table not populated, -1 = no cube slot, slot + 1 = the record's slot in bits
+// 0-6. Bit 7 (128) = the slot received dynamic casters this frame (M5.10b), so the lighting shaders can skip the dynamic
+// cube layer otherwise. The lighting and contact_local shaders read it at t43 and fall back to the position scan on 0.
 struct CubeLightRecord
 {
   float3 pos;
@@ -842,6 +868,7 @@ struct CubeLightRecord
 };
 
 StructuredBuffer<CubeLightRecord> g_record_lights : register(t1);
+Buffer<uint> g_dyn_occupancy : register(t2);
 RWBuffer<int> g_record_slot : register(u1);
 
 [numthreads(64, 1, 1)]
@@ -870,11 +897,34 @@ void CubeRecordSlotCS(uint3 dispatch_id : SV_DispatchThreadID)
     const float3 offset = light.xyz - lamp_pos;
     if (light.w > 0.0 && dot(offset, offset) <= g_clearance.z)
     {
-      encoded = (int)slot + 1;
+      const bool has_dynamic = (g_clearance.w < 0.5 || g_dyn_occupancy[slot] != 0u);
+      encoded = ((int)slot + 1) | (has_dynamic ? 128 : 0);
       break;
     }
   }
   g_record_slot[idx] = encoded;
+}
+)hlsl";
+
+// M5.10b: dynamic-layer occupancy. One pass over a re-issued dynamic draw sets g_dyn_occupancy[slot] when any of its
+// fragments survives the Light Clearance discard, so CubeRecordSlotCS can mark those slots as having dynamic casters.
+// Standalone (not part of CUBE_SHADER_SOURCE) so its register(u0) does not collide with the preview target.
+inline constexpr const char* CUBE_CLEARANCE_DYN_SHADER_SOURCE = R"hlsl(
+RWBuffer<uint> g_dyn_occupancy : register(u0);
+
+void CubeClearanceDynPS(float4 position : SV_Position, float3 from_light : TEXCOORD0,
+                        nointerpolation float clearance_squared : TEXCOORD1,
+                        nointerpolation uint slice : SV_RenderTargetArrayIndex)
+{
+  if (dot(from_light, from_light) <= clearance_squared)
+  {
+    discard;
+  }
+  const uint slot = slice / 6u;
+  if (slot < 64u && g_dyn_occupancy[slot] == 0u)
+  {
+    g_dyn_occupancy[slot] = 1u;
+  }
 }
 )hlsl";
 
@@ -990,6 +1040,12 @@ struct CubeState {
   ID3D11UnorderedAccessView* record_slot_uav = nullptr;
   ID3D11ShaderResourceView* record_slot_srv = nullptr;
   bool record_slot_valid = false;
+  // M5.10b: optional dynamic-layer occupancy table (CubeClearanceDynPS / CubeRecordSlotCS); without it every slot samples
+  // both cube layers.
+  ID3D11PixelShader* clearance_dyn_shader = nullptr;
+  ID3D11Buffer* dyn_occupancy_buffer = nullptr;
+  ID3D11UnorderedAccessView* dyn_occupancy_uav = nullptr;
+  ID3D11ShaderResourceView* dyn_occupancy_srv = nullptr;
   ID3D11Buffer* light_constants = nullptr;
   ID3D11Buffer* slot_list_constants = nullptr;
   // The slot mask whose list slot_list_constants holds; 0 = nothing uploaded yet (a re-issued draw always has a non-zero mask).
@@ -1001,6 +1057,9 @@ struct CubeState {
   uint32_t active_slots = 0u;
   // Bit n set when slots[n] is active: the mask of re-issued dynamic (array-target) draws.
   uint64_t active_slot_mask = 0u;
+  // Subset of active_slot_mask that was seen in the latest readback: retained out-of-view slots keep their static faces but
+  // receive no dynamic draws and no settled static refreshes (M5.10 P2).
+  uint64_t visible_slot_mask = 0u;
   bool slots_changed = false;
   uint32_t assignment_changes = 0u;
   uint32_t slot_clears = 0u;
@@ -1051,6 +1110,7 @@ struct CubeSnapshot {
 struct CubePublishedState {
   std::shared_mutex mutex;
   CubeSnapshot snapshot;
+  uint64_t version = 0u;
 };
 
 inline CubePublishedState g_cube_published;
@@ -1061,6 +1121,7 @@ inline void ReleaseCubeResources() {
   {
     std::unique_lock lock(g_cube_published.mutex);
     g_cube_published.snapshot = CubeSnapshot{};
+    g_cube_published.version += 1u;
   }
   const auto release = [](IUnknown* object) {
     if (object != nullptr) {
@@ -1088,6 +1149,10 @@ inline void ReleaseCubeResources() {
   release(g_cube.record_slot_srv);
   release(g_cube.record_slot_uav);
   release(g_cube.record_slot_buffer);
+  release(g_cube.clearance_dyn_shader);
+  release(g_cube.dyn_occupancy_srv);
+  release(g_cube.dyn_occupancy_uav);
+  release(g_cube.dyn_occupancy_buffer);
   release(g_cube.light_constants);
   release(g_cube.slot_list_constants);
   release(g_cube.identity_shadow_constants);
@@ -1124,6 +1189,7 @@ inline void ReleaseResources() {
     std::unique_lock lock(g_gpu_timing_published.mutex);
     g_gpu_timing_published.enabled = false;
     g_gpu_timing_published.stats = GpuTimingStats{};
+    g_gpu_timing_published.version += 1u;
   }
   const auto release = [](IUnknown* object) {
     if (object != nullptr) {
@@ -1372,6 +1438,10 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     frame.unclassified_vertex_draws += 1u;
   }
   const bool light_view = vertex.view == contract::VsView::Light;
+  // M5.10 P5a: cube-only frames skip every camera and HDR draw before any render-target query.
+  if (!light_view && !g_render.diagnostics && !g_render.span_open) {
+    return;
+  }
   const bool skinned = vertex.vs_class == contract::VsClass::Skinned;
   const bool direct = call.kind == DrawKind::DIRECT || call.kind == DrawKind::INDEXED;
 
@@ -1396,15 +1466,29 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
   std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> render_targets = {};
   ID3D11DepthStencilView* depth_view = nullptr;
   context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, render_targets.data(), &depth_view);
-  uint32_t render_target_count = 0u;
-  for (auto* render_target : render_targets) {
-    if (render_target == nullptr) continue;
-    render_target_count += 1u;
-    render_target->Release();
-  }
-  // The depth view stays alive while the game keeps it bound; only its pointer and descriptions are used below.
-  if (depth_view != nullptr) {
-    depth_view->Release();
+  // M5.10 P5a: the views stay alive to the end of ObserveDraw, so the cube re-issue restores exactly what it replaced instead
+  // of querying the output-merger state a second time.
+  struct OmTargetsGuard {
+    std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT>* rtvs;
+    ID3D11DepthStencilView** dsv;
+    ~OmTargetsGuard() {
+      for (auto* rtv : *rtvs) {
+        if (rtv != nullptr) {
+          rtv->Release();
+        }
+      }
+      if (*dsv != nullptr) {
+        (*dsv)->Release();
+      }
+    }
+  } om_targets_guard{&render_targets, &depth_view};
+  UINT render_target_count = 0u;
+  UINT render_target_slot_count = 0u;
+  for (UINT index = 0u; index < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++index) {
+    if (render_targets[index] != nullptr) {
+      render_target_count += 1u;
+      render_target_slot_count = index + 1u;
+    }
   }
   if (light_view && depth_view == nullptr) {
     frame.light_view_draws_without_depth += 1u;
@@ -1548,7 +1632,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
         cube_frame.dynamic_source_view = depth_key;
       }
       if (depth_key == cube_frame.dynamic_source_view) {
-        slot_mask = g_cube.active_slot_mask;
+        slot_mask = g_cube.visible_slot_mask;
       } else {
         cube_frame.dynamic_deduplicated += 1u;
       }
@@ -1573,12 +1657,18 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
           source->frames += 1u;
           source->last_frame = g_render.frame_serial;
         }
-        const bool feeding =
-            source->frames <= CUBE_STATIC_SOURCE_FRAMES || static_reissue == 2u
-            || (static_reissue == 1u
-                && ((map_frames != 0u ? map_frames : source->frames) + slot_index) % CUBE_STATIC_REFRESH_INTERVAL == 0u);
-        if (!feeding) continue;
-        slot_mask |= 1ull << slot_index;
+        // M5.10 P2: a retained slot keeps its static faces but stops refreshing them until its light is seen again; a newly
+        // assigned slot still burns in over its first CUBE_STATIC_SOURCE_FRAMES drawn frames.
+        const uint64_t slot_bit = 1ull << slot_index;
+        const bool slot_visible = (g_cube.visible_slot_mask & slot_bit) != 0u;
+        const bool refresh_due =
+            slot_visible
+            && (static_reissue == 2u
+                || (static_reissue == 1u
+                    && ((map_frames != 0u ? map_frames : source->frames) + slot_index) % CUBE_STATIC_REFRESH_INTERVAL == 0u));
+        if (source->frames <= CUBE_STATIC_SOURCE_FRAMES || refresh_due) {
+          slot_mask |= slot_bit;
+        }
       }
       if (slot_mask == 0u) {
         cube_frame.static_settled += 1u;
@@ -1609,9 +1699,6 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
                                              &game_shadow_constant_count);
       std::array<ID3D11Buffer*, 2> game_geometry_constants = {};
       context->GSGetConstantBuffers(0u, 2u, game_geometry_constants.data());
-      std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> game_render_targets = {};
-      ID3D11DepthStencilView* game_depth_view = nullptr;
-      context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, game_render_targets.data(), &game_depth_view);
       std::array<D3D11_VIEWPORT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> game_viewports = {};
       UINT game_viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
       context->RSGetViewports(&game_viewport_count, game_viewports.data());
@@ -1620,6 +1707,19 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       ID3D11DepthStencilState* game_depth_state = nullptr;
       UINT game_stencil_reference = 0u;
       context->OMGetDepthStencilState(&game_depth_state, &game_stencil_reference);
+      // M5.10b: a dynamic draw with Light Clearance and a working occupancy table binds CubeClearanceDynPS, which marks the
+      // slots its fragments land in; OM UAVs above the restored render targets are saved and put back around the pass.
+      // D3D11 has no UAV slot at index D3D11_PS_CS_UAV_REGISTER_COUNT, so a full set of render targets saves nothing.
+      const bool use_dyn_occupancy = array_target && g_cube.applied.light_clearance > 0.f
+                                     && g_cube.clearance_dyn_shader != nullptr
+                                     && g_cube.dyn_occupancy_uav != nullptr;
+      const UINT saved_uav_start = render_target_slot_count;
+      const UINT saved_uav_count = D3D11_PS_CS_UAV_REGISTER_COUNT - saved_uav_start;
+      std::array<ID3D11UnorderedAccessView*, D3D11_PS_CS_UAV_REGISTER_COUNT> saved_om_uavs = {};
+      if (use_dyn_occupancy && saved_uav_count != 0u) {
+        context->OMGetRenderTargetsAndUnorderedAccessViews(0u, nullptr, nullptr, saved_uav_start, saved_uav_count,
+                                                           saved_om_uavs.data());
+      }
 
       const D3D11_VIEWPORT cube_viewport = {
           .TopLeftX = 0.f,
@@ -1632,8 +1732,17 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       const std::array<ID3D11Buffer*, 2> cube_geometry_constants = {g_cube.light_constants, g_cube.slot_list_constants};
       context->VSSetConstantBuffers(shadow_slot, 1u, &g_cube.identity_shadow_constants);
       context->GSSetConstantBuffers(0u, 2u, cube_geometry_constants.data());
-      context->PSSetShader((g_cube.applied.light_clearance > 0.f ? g_cube.clearance_shader : nullptr), nullptr, 0u);
-      context->OMSetRenderTargets(0u, nullptr, g_cube.depth_views[(array_target ? CUBE_LAYER_DYNAMIC : CUBE_LAYER_STATIC)]);
+      ID3D11PixelShader* cube_ps = nullptr;
+      if (g_cube.applied.light_clearance > 0.f) {
+        cube_ps = (use_dyn_occupancy ? g_cube.clearance_dyn_shader : g_cube.clearance_shader);
+      }
+      context->PSSetShader(cube_ps, nullptr, 0u);
+      if (use_dyn_occupancy) {
+        context->OMSetRenderTargetsAndUnorderedAccessViews(0u, nullptr, g_cube.depth_views[CUBE_LAYER_DYNAMIC],
+                                                           0u, 1u, &g_cube.dyn_occupancy_uav, nullptr);
+      } else {
+        context->OMSetRenderTargets(0u, nullptr, g_cube.depth_views[(array_target ? CUBE_LAYER_DYNAMIC : CUBE_LAYER_STATIC)]);
+      }
       context->RSSetViewports(1u, &cube_viewport);
       context->RSSetState(g_cube.rasterizer);
       context->OMSetDepthStencilState(g_cube.depth_state, 0u);
@@ -1652,16 +1761,24 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
         cube_frame.upper_pass_reissued += (pass != 0u ? 1u : 0u);
       }
 
-      UINT game_render_target_count = 0u;
-      for (UINT index = 0u; index < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++index) {
-        if (game_render_targets[index] != nullptr) {
-          game_render_target_count = index + 1u;
-        }
-      }
       context->OMSetDepthStencilState(game_depth_state, game_stencil_reference);
       context->RSSetState(game_rasterizer);
       context->RSSetViewports(game_viewport_count, game_viewports.data());
-      context->OMSetRenderTargets(game_render_target_count, game_render_targets.data(), game_depth_view);
+      if (use_dyn_occupancy && saved_uav_count != 0u) {
+        std::array<UINT, D3D11_PS_CS_UAV_REGISTER_COUNT> keep_counters;
+        keep_counters.fill(static_cast<UINT>(-1));
+        context->OMSetRenderTargetsAndUnorderedAccessViews(
+            render_target_slot_count, (render_target_slot_count != 0u ? render_targets.data() : nullptr), depth_view,
+            saved_uav_start, saved_uav_count, saved_om_uavs.data(), keep_counters.data());
+        for (UINT index = 0u; index < saved_uav_count; ++index) {
+          if (saved_om_uavs[index] != nullptr) {
+            saved_om_uavs[index]->Release();
+          }
+        }
+      } else {
+        context->OMSetRenderTargets(
+            render_target_slot_count, (render_target_slot_count != 0u ? render_targets.data() : nullptr), depth_view);
+      }
       context->PSSetShader(game_pixel_shader, nullptr, 0u);
       context->GSSetConstantBuffers(0u, 2u, game_geometry_constants.data());
       context->GSSetShader(nullptr, nullptr, 0u);
@@ -1672,13 +1789,8 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
         g_cube.context1->VSSetConstantBuffers1(shadow_slot, 1u, &game_shadow_constants, &game_shadow_first_constant,
                                                &game_shadow_constant_count);
       }
-      for (auto* render_target : game_render_targets) {
-        if (render_target != nullptr) {
-          render_target->Release();
-        }
-      }
-      const std::array<IUnknown*, 6> restored = {game_shadow_constants, game_geometry_constants[0], game_geometry_constants[1],
-                                                 game_depth_view, game_rasterizer, game_depth_state};
+      const std::array<IUnknown*, 5> restored = {game_shadow_constants, game_geometry_constants[0], game_geometry_constants[1],
+                                                 game_rasterizer, game_depth_state};
       for (auto* object : restored) {
         if (object != nullptr) {
           object->Release();
@@ -2183,22 +2295,23 @@ inline bool OnLightingDraw(reshade::api::command_list* cmd_list) {
           cs_instances[0]->Release();
         }
         if (cs_instance_count == 0u) {
-          ID3D11ShaderResourceView* saved_srv = nullptr;
+          std::array<ID3D11ShaderResourceView*, 2> saved_srvs = {};
           ID3D11UnorderedAccessView* saved_uav = nullptr;
           ID3D11Buffer* saved_constants = nullptr;
           UINT saved_first_constant = 0u;
           UINT saved_constant_count = 0u;
-          context->CSGetShaderResources(1u, 1u, &saved_srv);
+          context->CSGetShaderResources(1u, 2u, saved_srvs.data());
           context->CSGetUnorderedAccessViews(1u, 1u, &saved_uav);
           g_cube.context1->CSGetConstantBuffers1(0u, 1u, &saved_constants, &saved_first_constant, &saved_constant_count);
           context->CSSetShader(g_cube.record_slot_shader, nullptr, 0u);
-          context->CSSetShaderResources(1u, 1u, &t11_srv);
+          const std::array<ID3D11ShaderResourceView*, 2> record_srvs = {t11_srv, g_cube.dyn_occupancy_srv};
+          context->CSSetShaderResources(1u, 2u, record_srvs.data());
           context->CSSetUnorderedAccessViews(1u, 1u, &g_cube.record_slot_uav, nullptr);
           context->CSSetConstantBuffers(0u, 1u, &g_cube.light_constants);
           context->Dispatch(CUBE_RECORD_SLOT_CAPACITY / 64u, 1u, 1u);
           const UINT keep_counter = static_cast<UINT>(-1);
           context->CSSetUnorderedAccessViews(1u, 1u, &saved_uav, &keep_counter);
-          context->CSSetShaderResources(1u, 1u, &saved_srv);
+          context->CSSetShaderResources(1u, 2u, saved_srvs.data());
           // A plain CSSetConstantBuffers binding reads back as range (0, 4096); restore it the same way.
           if (saved_constants == nullptr || (saved_first_constant == 0u && saved_constant_count == 4096u)) {
             context->CSSetConstantBuffers(0u, 1u, &saved_constants);
@@ -2206,7 +2319,7 @@ inline bool OnLightingDraw(reshade::api::command_list* cmd_list) {
             g_cube.context1->CSSetConstantBuffers1(0u, 1u, &saved_constants, &saved_first_constant, &saved_constant_count);
           }
           context->CSSetShader(saved_cs, nullptr, 0u);
-          const std::array<IUnknown*, 4> restored = {saved_cs, saved_srv, saved_uav, saved_constants};
+          const std::array<IUnknown*, 5> restored = {saved_cs, saved_srvs[0], saved_srvs[1], saved_uav, saved_constants};
           for (auto* object : restored) {
             if (object != nullptr) {
               object->Release();
@@ -2499,6 +2612,7 @@ inline void OnPresent(
     ReleaseResources();
     std::unique_lock lock(g_published.mutex);
     g_published.snapshot = Snapshot{};
+    g_published.version += 1u;
     return;
   }
 
@@ -2510,10 +2624,13 @@ inline void OnPresent(
   for (auto* shader : retired_probe_shaders) {
     shader->Release();
   }
+  bool force_publish = false;
   if (g_reset_requested.exchange(false, std::memory_order_relaxed)) {
     g_render.timing = TimingStats{};
     g_cube.timing = CubeTimingStats{};
     g_render.gpu_timing = GpuTimingStats{};
+    // M5.10 P6: refresh the cached panel text on the next published frame.
+    force_publish = true;
   }
   auto& timing = g_render.timing;
   const auto blend = [](float* average, double value, uint32_t samples) {
@@ -2879,10 +2996,20 @@ inline void OnPresent(
             g_cube.slots_changed = true;
             g_cube.assignment_changes += 1u;
           }
+          // M5.10 P2: a slot the latest readback did not find any more stays active (its static faces stay instant on a 180°
+          // turn and it still burns in when newly assigned) but leaves visible_slot_mask, so dynamic draws and settled static
+          // refreshes skip it. Every second readback missed counts as out of view unless readbacks run every frame.
+          const uint32_t out_of_view_threshold = (LightReadbackInterval() == 1u ? 1u : 2u);
           g_cube.active_slot_mask = 0u;
+          g_cube.visible_slot_mask = 0u;
           for (uint32_t slot_index = 0u; slot_index < MAX_CUBE_LIGHTS; ++slot_index) {
-            if (g_cube.slots[slot_index].active) {
-              g_cube.active_slot_mask |= 1ull << slot_index;
+            const CubeSlot& cube_slot = g_cube.slots[slot_index];
+            if (cube_slot.active) {
+              const uint64_t bit = 1ull << slot_index;
+              g_cube.active_slot_mask |= bit;
+              if (cube_slot.missed_readbacks < out_of_view_threshold) {
+                g_cube.visible_slot_mask |= bit;
+              }
             }
           }
           g_cube.active_slots = static_cast<uint32_t>(std::popcount(g_cube.active_slot_mask));
@@ -2932,7 +3059,7 @@ inline void OnPresent(
       timing.probe_cpu_samples += 1u;
     }
 
-    if (want_diagnostics && (g_render.frame_serial % PUBLISH_INTERVAL) == 1u) {
+    if (want_diagnostics && ((g_render.frame_serial % PUBLISH_INTERVAL) == 1u || force_publish)) {
       auto& frame = g_render.frame;
       frame.unique_light_meshes = static_cast<uint32_t>(g_render.mesh_group_masks.size());
       for (const auto& [mesh_key, group_mask] : g_render.mesh_group_masks) {
@@ -2976,15 +3103,20 @@ inline void OnPresent(
       }
       std::unique_lock lock(g_published.mutex);
       g_published.snapshot = std::move(snapshot);
+      g_published.version += 1u;
+      g_render.published_diag_active = true;
     }
   } else {
     g_deferred_draws.store(0u, std::memory_order_relaxed);
     g_deferred_lighting_draws.store(0u, std::memory_order_relaxed);
   }
 
-  if (!want_diagnostics) {
+  // M5.10 P6: clearing the published snapshot only matters on the falling edge of Enable Diagnostics.
+  if (!want_diagnostics && g_render.published_diag_active) {
     std::unique_lock lock(g_published.mutex);
     g_published.snapshot = Snapshot{};
+    g_published.version += 1u;
+    g_render.published_diag_active = false;
   }
 
   // Extended Shadows M1: cube resources, timing, preview and per-frame layer maintenance.
@@ -3028,7 +3160,7 @@ inline void OnPresent(
       // them all (pass 1 exists only above CUBE_FANOUT_PASS_SLOTS lights). CubeClearancePS and CubePreviewCS are compiled
       // with the smallest variant's macros so the shared source preprocesses.
       const std::array<D3D_SHADER_MACRO, 3> base_defines = {{
-          {.Name = "CUBE_INSTANCE_COUNT", .Definition = "8"},
+          {.Name = "CUBE_INSTANCE_COUNT", .Definition = "1"},
           {.Name = "CUBE_LIST_BASE", .Definition = "0u"},
           {.Name = nullptr, .Definition = nullptr},
       }};
@@ -3335,12 +3467,98 @@ inline void OnPresent(
           g_cube.record_slot_shader = nullptr;
         }
       }
+      // M5.10b: the dynamic-layer occupancy table is optional. If it cannot be compiled or created, no dynamic draw binds
+      // CubeClearanceDynPS and clearance[3] stays 0, so every record samples both cube layers.
+      if (ok) {
+        ID3DBlob* clearance_dyn_code = nullptr;
+        ID3DBlob* clearance_dyn_errors = nullptr;
+        const HRESULT clearance_dyn_result = renodx::utils::directx::pD3DCompile(
+            CUBE_CLEARANCE_DYN_SHADER_SOURCE, std::strlen(CUBE_CLEARANCE_DYN_SHADER_SOURCE), "extended_shadows_cube_clearance_dyn",
+            nullptr, nullptr, "CubeClearanceDynPS", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0u, &clearance_dyn_code,
+            &clearance_dyn_errors);
+        std::string occupancy_failure;
+        if (FAILED(clearance_dyn_result)) {
+          std::string message;
+          if (clearance_dyn_errors != nullptr) {
+            message.assign(static_cast<const char*>(clearance_dyn_errors->GetBufferPointer()), clearance_dyn_errors->GetBufferSize());
+          }
+          occupancy_failure = std::format("CubeClearanceDynPS compile failed: 0x{:08X} {}",
+                                          static_cast<uint32_t>(clearance_dyn_result), message);
+        }
+        if (clearance_dyn_errors != nullptr) {
+          clearance_dyn_errors->Release();
+        }
+        if (occupancy_failure.empty()
+            && FAILED(native_device->CreatePixelShader(clearance_dyn_code->GetBufferPointer(), clearance_dyn_code->GetBufferSize(),
+                                                       nullptr, &g_cube.clearance_dyn_shader))) {
+          occupancy_failure = "CreatePixelShader (dynamic occupancy) failed";
+        }
+        if (clearance_dyn_code != nullptr) {
+          clearance_dyn_code->Release();
+        }
+        if (occupancy_failure.empty()) {
+          const D3D11_BUFFER_DESC occupancy_desc = {
+              .ByteWidth = MAX_CUBE_LIGHTS * sizeof(uint32_t),
+              .Usage = D3D11_USAGE_DEFAULT,
+              .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+              .CPUAccessFlags = 0u,
+              .MiscFlags = 0u,
+              .StructureByteStride = 0u,
+          };
+          if (FAILED(native_device->CreateBuffer(&occupancy_desc, nullptr, &g_cube.dyn_occupancy_buffer))) {
+            occupancy_failure = "CreateBuffer (dynamic occupancy) failed";
+          }
+        }
+        if (occupancy_failure.empty()) {
+          D3D11_UNORDERED_ACCESS_VIEW_DESC occupancy_uav_desc = {};
+          occupancy_uav_desc.Format = DXGI_FORMAT_R32_UINT;
+          occupancy_uav_desc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+          occupancy_uav_desc.Buffer.FirstElement = 0u;
+          occupancy_uav_desc.Buffer.NumElements = MAX_CUBE_LIGHTS;
+          occupancy_uav_desc.Buffer.Flags = 0u;
+          if (FAILED(native_device->CreateUnorderedAccessView(g_cube.dyn_occupancy_buffer, &occupancy_uav_desc,
+                                                              &g_cube.dyn_occupancy_uav))) {
+            occupancy_failure = "CreateUnorderedAccessView (dynamic occupancy) failed";
+          }
+        }
+        if (occupancy_failure.empty()) {
+          D3D11_SHADER_RESOURCE_VIEW_DESC occupancy_srv_desc = {};
+          occupancy_srv_desc.Format = DXGI_FORMAT_R32_UINT;
+          occupancy_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+          occupancy_srv_desc.Buffer.FirstElement = 0u;
+          occupancy_srv_desc.Buffer.NumElements = MAX_CUBE_LIGHTS;
+          if (FAILED(native_device->CreateShaderResourceView(g_cube.dyn_occupancy_buffer, &occupancy_srv_desc,
+                                                             &g_cube.dyn_occupancy_srv))) {
+            occupancy_failure = "CreateShaderResourceView (dynamic occupancy) failed";
+          }
+        }
+        if (!occupancy_failure.empty()) {
+          renodx::utils::log::i("[extended-shadows] dynamic occupancy unavailable, sampling both cube layers: ",
+                                occupancy_failure);
+          const std::array<IUnknown*, 4> occupancy_objects = {g_cube.dyn_occupancy_srv, g_cube.dyn_occupancy_uav,
+                                                              g_cube.dyn_occupancy_buffer, g_cube.clearance_dyn_shader};
+          for (auto* object : occupancy_objects) {
+            if (object != nullptr) {
+              object->Release();
+            }
+          }
+          g_cube.dyn_occupancy_srv = nullptr;
+          g_cube.dyn_occupancy_uav = nullptr;
+          g_cube.dyn_occupancy_buffer = nullptr;
+          g_cube.clearance_dyn_shader = nullptr;
+        }
+      }
       if (ok) {
         g_cube.created = true;
         g_cube.status = "ready";
-        // Fresh textures hold undefined data: clear both layers; the first maintenance uploads the constants.
+        // Fresh textures hold undefined data: clear both layers and the occupancy table; the first maintenance uploads the
+        // constants.
         for (auto* depth_view : g_cube.depth_views) {
           context->ClearDepthStencilView(depth_view, D3D11_CLEAR_DEPTH, 1.f, 0u);
+        }
+        if (g_cube.dyn_occupancy_uav != nullptr) {
+          const UINT zero_occupancy[4] = {0u, 0u, 0u, 0u};
+          context->ClearUnorderedAccessViewUint(g_cube.dyn_occupancy_uav, zero_occupancy);
         }
         g_cube.slots_changed = true;
       } else {
@@ -3377,8 +3595,13 @@ inline void OnPresent(
       }
       std::erase_if(g_cube.targets, [](const CubeTarget& target) { return target.history == 0u; });
 
-      // The preview shows both layers of the frame that just ended, before maintenance clears the dynamic layer.
-      if (g_cube_preview_enabled >= 0.5f) {
+      // The preview shows both layers of the frame that just ended, before maintenance clears the dynamic layer. M5.10 P6:
+      // only while the ReShade overlay is being drawn.
+      const uint64_t present_serial = g_present_frame_serial.load(std::memory_order_relaxed);
+      const uint64_t drawn_serial = g_panel_drawn_frame.load(std::memory_order_relaxed);
+      const bool panel_recently_drawn = drawn_serial != 0u && present_serial >= drawn_serial
+                                        && (present_serial - drawn_serial) <= CUBE_PREVIEW_IDLE_FRAMES;
+      if (g_cube_preview_enabled >= 0.5f && panel_recently_drawn) {
         ID3D11ComputeShader* game_compute_shader = nullptr;
         std::array<ID3D11ClassInstance*, 1> compute_instances = {};
         UINT compute_instance_count = 1u;
@@ -3448,8 +3671,12 @@ inline void OnPresent(
           slot_end = index + 1u;
         }
         constants.preview = {preview_slot, g_cube.applied.resolution, g_cube.applied.light_budget, slot_end};
+        const bool dyn_occupancy_active = g_cube.applied.light_clearance > 0.f
+                                          && g_cube.clearance_dyn_shader != nullptr
+                                          && g_cube.dyn_occupancy_uav != nullptr
+                                          && g_cube.dyn_occupancy_srv != nullptr;
         constants.clearance = {g_cube.applied.light_clearance, g_cube.applied.light_clearance * g_cube.applied.light_clearance,
-                               CUBE_MATCH_DISTANCE * CUBE_MATCH_DISTANCE, 0.f};
+                               CUBE_MATCH_DISTANCE * CUBE_MATCH_DISTANCE, (dyn_occupancy_active ? 1.f : 0.f)};
         context->UpdateSubresource(g_cube.light_constants, 0u, nullptr, &constants, 0u, 0u);
         g_cube.uploaded_preview_slot = preview_slot;
         g_cube.slots_changed = false;
@@ -3465,6 +3692,10 @@ inline void OnPresent(
         }
       }
       context->ClearDepthStencilView(g_cube.depth_views[CUBE_LAYER_DYNAMIC], D3D11_CLEAR_DEPTH, 1.f, 0u);
+      if (g_cube.dyn_occupancy_uav != nullptr) {
+        const UINT zero_occupancy[4] = {0u, 0u, 0u, 0u};
+        context->ClearUnorderedAccessViewUint(g_cube.dyn_occupancy_uav, zero_occupancy);
+      }
       if (gpu_slot.open) {
         context->End(gpu_slot.maintenance_end);
         gpu_slot.maintenance_timed = true;
@@ -3491,6 +3722,7 @@ inline void OnPresent(
       };
       std::unique_lock lock(g_cube_published.mutex);
       g_cube_published.snapshot = std::move(cube_snapshot);
+      g_cube_published.version += 1u;
     }
     g_cube.frame = CubeFrameStats{.dynamic_source_view = next_dynamic_source};
   }
@@ -3632,12 +3864,18 @@ inline void OnPresent(
     std::unique_lock lock(g_gpu_timing_published.mutex);
     g_gpu_timing_published.enabled = true;
     g_gpu_timing_published.stats = gpu_timing;
-  } else if (!want_gpu_timing) {
+    g_gpu_timing_published.version += 1u;
+    g_render.published_gpu_timing_enabled = true;
+  } else if (!want_gpu_timing && g_render.published_gpu_timing_enabled) {
     std::unique_lock lock(g_gpu_timing_published.mutex);
     g_gpu_timing_published.enabled = false;
+    g_gpu_timing_published.stats = GpuTimingStats{};
+    g_gpu_timing_published.version += 1u;
+    g_render.published_gpu_timing_enabled = false;
   }
   g_render.diagnostics = want_diagnostics;
   g_active.store(true, std::memory_order_relaxed);
+  g_present_frame_serial.fetch_add(1u, std::memory_order_relaxed);
 }
 
 // destroy_device event: drops every resource created on the game device.
@@ -3651,302 +3889,357 @@ inline void OnDestroyDevice(reshade::api::device* device) {
 // Copy snapshot puts the same text on the clipboard and in the ReShade log; Reset timing clears the GPU and CPU
 // averages and peaks.
 inline bool DrawTelemetryPanel() {
-  Snapshot snapshot;
+  g_panel_drawn_frame.store(g_present_frame_serial.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  uint64_t published_version = 0u;
   {
     std::shared_lock lock(g_published.mutex);
-    snapshot = g_published.snapshot;
+    published_version = g_published.version;
   }
-  CubeSnapshot cube_snapshot;
+  uint64_t cube_version = 0u;
+  uint64_t preview_view = 0u;
+  uint32_t preview_slot = 0u;
   {
     std::shared_lock lock(g_cube_published.mutex);
-    cube_snapshot = g_cube_published.snapshot;
+    cube_version = g_cube_published.version;
+    preview_view = g_cube_published.snapshot.preview_view;
+    preview_slot = g_cube_published.snapshot.preview_slot;
   }
-  bool gpu_timing_enabled = false;
-  GpuTimingStats gpu_timing;
+  uint64_t gpu_version = 0u;
   {
     std::shared_lock lock(g_gpu_timing_published.mutex);
-    gpu_timing_enabled = g_gpu_timing_published.enabled;
-    gpu_timing = g_gpu_timing_published.stats;
+    gpu_version = g_gpu_timing_published.version;
   }
-  std::string text;
-  if (!snapshot.active) {
-    text = "Diagnostics are off. Turn on Enable Diagnostics; the first numbers appear within 30 frames.\n";
-  } else {
-    auto out = std::back_inserter(text);
-    const auto& frame = snapshot.frame;
-    const auto& lights = snapshot.lights;
-    const auto& timing = snapshot.timing;
-    const size_t tag_index = std::min(static_cast<size_t>(std::max(g_scene_tag, 0.f)), SCENE_TAG_NAMES.size() - 1u);
-    std::format_to(out, "Extended Shadows M0 | scene tag {} | frame {} | lighting PS 0x{:08X}\n", SCENE_TAG_NAMES[tag_index],
-                   snapshot.frame_serial, snapshot.scene_layout.lighting_shader_hash);
-    uint32_t light_groups = 0u;
-    uint32_t light_view_draws = 0u;
-    uint64_t light_view_triangles = 0u;
-    for (const auto& group : frame.groups) {
-      if (group.light_view_draws == 0u) continue;
-      light_groups += 1u;
-      light_view_draws += group.light_view_draws;
-      light_view_triangles += group.light_view_triangles;
+  // M5.10 P6: the panel text is rebuilt only when a published snapshot or a live UI value it prints changes; the preview
+  // image widget keeps drawing every frame from the values read above.
+  struct TelemetryCacheKey {
+    uint64_t published_version;
+    uint64_t cube_version;
+    uint64_t gpu_version;
+    int scene_tag;
+    int light_readback;
+    bool probe_enabled;
+    int probe_fanout;
+    int probe_group_limit;
+    bool cube_apply_enabled;
+    int cube_static_reissue;
+    bool operator==(const TelemetryCacheKey&) const = default;
+  };
+  static TelemetryCacheKey cached_key{};
+  static std::string cached_text;
+  static bool has_cached_text = false;
+  const TelemetryCacheKey current_key = {
+      .published_version = published_version,
+      .cube_version = cube_version,
+      .gpu_version = gpu_version,
+      .scene_tag = static_cast<int>(g_scene_tag),
+      .light_readback = static_cast<int>(g_light_readback),
+      .probe_enabled = g_probe_enabled >= 0.5f,
+      .probe_fanout = static_cast<int>(g_probe_fanout),
+      .probe_group_limit = static_cast<int>(g_probe_group_limit),
+      .cube_apply_enabled = g_cube_apply_enabled >= 0.5f,
+      .cube_static_reissue = static_cast<int>(g_cube_static_reissue),
+  };
+  if (!has_cached_text || !(current_key == cached_key)) {
+    Snapshot snapshot;
+    {
+      std::shared_lock lock(g_published.mutex);
+      snapshot = g_published.snapshot;
     }
-    if (lights.scene_valid) {
-      const auto& scene_layout = snapshot.scene_layout;
-      std::format_to(out, "[Scene] cb_scene (readback frame {}): shadowmapCascadeCount_g ", lights.frame_serial);
-      if (scene_layout.cascade_count_known) {
-        std::format_to(out, "{}", lights.cascade_count);
-      } else {
-        std::format_to(out, "not declared");
-      }
-      std::format_to(out, ", shadowSplitDistance_g (");
-      for (uint32_t index = 0u; index < scene_layout.split_distance_count; ++index) {
-        std::format_to(out, "{}{:.2f}", index == 0u ? "" : ", ", lights.split_distance[index]);
-      }
-      std::format_to(out, "), camera ({:.2f}, {:.2f}, {:.2f})\n", lights.camera_position[0], lights.camera_position[1],
-                     lights.camera_position[2]);
+    CubeSnapshot cube_snapshot;
+    {
+      std::shared_lock lock(g_cube_published.mutex);
+      cube_snapshot = g_cube_published.snapshot;
+    }
+    bool gpu_timing_enabled = false;
+    GpuTimingStats gpu_timing;
+    {
+      std::shared_lock lock(g_gpu_timing_published.mutex);
+      gpu_timing_enabled = g_gpu_timing_published.enabled;
+      gpu_timing = g_gpu_timing_published.stats;
+    }
+    std::string text;
+    if (!snapshot.active) {
+      text = "Diagnostics are off. Turn on Enable Diagnostics; the first numbers appear within 30 frames.\n";
     } else {
-      std::format_to(out, "[Scene] cb_scene not read: {}\n", lights.status);
-    }
-    std::format_to(out,
-                   "[Scene] shadow-candidate groups {} (with light-view draws {}), light-view draws {}, light-view triangles {} "
-                   "(direct draws only)\n",
-                   frame.groups.size(), light_groups, light_view_draws, light_view_triangles);
-    std::format_to(out, "[Shaders] VS {} (light view {}, camera view {}), PS {} (alpha-tested {}), parse failures {}, lighting layout {}\n",
-                   snapshot.vertex_shaders, snapshot.light_view_vertex_shaders, snapshot.camera_view_vertex_shaders,
-                   snapshot.pixel_shaders, snapshot.alpha_tested_pixel_shaders, snapshot.parse_failures,
-                   (snapshot.scene_layout.known ? "known" : "unknown"));
-    if (!snapshot.first_parse_failure.empty()) {
-      std::format_to(out, "[Shaders] first parse failure: {}\n", snapshot.first_parse_failure);
-    }
-    std::format_to(out,
-                   "[Draws] immediate {}, deferred-context {} (lighting {}), VS unclassified {}, light view without depth {}, "
-                   "non-triangle {}, group overflow {}, run overflow {}\n",
-                   frame.immediate_draws, snapshot.deferred_draws, snapshot.deferred_lighting_draws, frame.unclassified_vertex_draws,
-                   frame.light_view_draws_without_depth, frame.non_triangle_draws, frame.group_overflow_draws, frame.run_overflow_draws);
-    std::format_to(out,
-                   "[Groups] # depth-view DSV-format/texture-format WxHxArray slices first+count MSAA viewport draws(indirect) "
-                   "light/camera/other tris instances alpha noPS skinned withRTV distinctVS cb_shadow ordinals GPU-ms(baseline/probe) "
-                   "probe-draws\n");
-    for (size_t index = 0u; index < frame.groups.size(); ++index) {
-      const auto& group = frame.groups[index];
-      std::format_to(out,
-                     "#{} 0x{:X} fmt {}/{} {}x{}x{} slices {}+{} msaa {} vp ({:.0f},{:.0f} {:.0f}x{:.0f}) draws {} ({}) L/C/O {}/{}/{} "
-                     "tris {} inst {} alpha {} noPS {} skinned {} rtv {} VS {} cb {} ord {}-{} gpu {:.3f}/{:.3f} probe {}{}\n",
-                     index, group.depth_view, group.depth_format, group.resource_format, group.width, group.height,
-                     group.array_size, group.first_slice, group.slice_count, group.sample_count, group.viewport_x,
-                     group.viewport_y, group.viewport_width, group.viewport_height, group.draws, group.indirect_draws,
-                     group.light_view_draws, group.camera_view_draws, group.other_view_draws, group.triangles, group.instances,
-                     group.alpha_tested_draws, group.null_pixel_draws, group.skinned_draws, group.render_target_draws,
-                     group.vertex_hashes.size(), group.shadow_buffers.size(), group.first_draw, group.last_draw,
-                     timing.baseline.group_ms_ema[index], timing.probe.group_ms_ema[index], group.probe_draws,
-                     (group.skinned_draws == group.draws ? " CHARACTERS-ONLY" : ""));
-    }
-    const float draws_per_mesh = (frame.unique_light_meshes != 0u
-                                      ? static_cast<float>(frame.light_view_direct_draws) / static_cast<float>(frame.unique_light_meshes)
-                                      : 0.f);
-    std::format_to(out,
-                   "[Duplication] light-view direct draws {}, unique meshes {}, draws per mesh {:.2f}, meshes in 1/2/3/4/5+ groups "
-                   "{}/{}/{}/{}/{}{}\n",
-                   frame.light_view_direct_draws, frame.unique_light_meshes, draws_per_mesh, frame.meshes_by_group_count[0],
-                   frame.meshes_by_group_count[1], frame.meshes_by_group_count[2], frame.meshes_by_group_count[3],
-                   frame.meshes_by_group_count[4], (frame.duplicate_keys_capped ? " (key limit reached)" : ""));
-    std::format_to(out, "[Light VS] top {} by triangles: hash class draws tris group-mask cb_shadow-slot probe-shader cube\n",
-                   frame.vertex_rows.size());
-    for (const auto& row : frame.vertex_rows) {
-      std::string probe_status = "not created yet";
-      if (!row.has_probe_source) {
-        probe_status = "no SV_Position output";
-      } else if (row.probe_ready) {
-        probe_status = "ready";
-      } else if (row.probe_create_attempted) {
-        probe_status = std::format("create failed 0x{:08X}", static_cast<uint32_t>(row.probe_create_result));
+      auto out = std::back_inserter(text);
+      const auto& frame = snapshot.frame;
+      const auto& lights = snapshot.lights;
+      const auto& timing = snapshot.timing;
+      const size_t tag_index = std::min(static_cast<size_t>(std::max(g_scene_tag, 0.f)), SCENE_TAG_NAMES.size() - 1u);
+      std::format_to(out, "Extended Shadows M0 | scene tag {} | frame {} | lighting PS 0x{:08X}\n", SCENE_TAG_NAMES[tag_index],
+                     snapshot.frame_serial, snapshot.scene_layout.lighting_shader_hash);
+      uint32_t light_groups = 0u;
+      uint32_t light_view_draws = 0u;
+      uint64_t light_view_triangles = 0u;
+      for (const auto& group : frame.groups) {
+        if (group.light_view_draws == 0u) continue;
+        light_groups += 1u;
+        light_view_draws += group.light_view_draws;
+        light_view_triangles += group.light_view_triangles;
       }
-      std::format_to(out, "VS 0x{:08X} {} draws {} tris {} groups 0x{:X} b{} probe {} cube {}\n", row.hash,
-                     falcom_world::contract::VsClassName(row.vs_class), row.draws, row.triangles, row.group_mask,
-                     row.shadow_cb_slot, probe_status, (row.cube_compatible ? "yes" : "no"));
-    }
-    std::format_to(out,
-                   "[G-buffer] camera-view draws with 2+ render targets {}, indirect {}, triangles {}, skinned {}, alpha-tested {}, "
-                   "distinct VS {}\n",
-                   frame.gbuffer.draws, frame.gbuffer.indirect_draws, frame.gbuffer.triangles, frame.gbuffer.skinned_draws,
-                   frame.gbuffer.alpha_tested_draws, frame.gbuffer.vertex_hashes.size());
-    std::format_to(out, "[Lights] {} (readback frame {}, every {} frames, busy {})\n", lights.status, lights.frame_serial,
-                   LightReadbackInterval(), snapshot.light_readback_busy);
-    std::format_to(out, "[Lights] t11 records {} (stride {}), t12 tiles {} (stride {}), records with radius>0 and colour>0 {}\n",
-                   lights.record_count, lights.record_stride, lights.tile_count, lights.tile_stride, lights.lit_records);
-    std::format_to(out, "[Lights] point lights in tiles {} (shadowmapIndex>=0 {}), spot lights in tiles {} (shadowmapIndex>=0 {})\n",
-                   lights.point_lights, lights.point_lights_with_shadow, lights.spot_lights, lights.spot_lights_with_shadow);
-    std::format_to(out, "[Lights] points per tile max {}, avg {:.2f} over {} non-empty tiles; spots per tile max {}\n",
-                   lights.max_points_per_tile, lights.average_points_per_nonempty_tile, lights.nonempty_point_tiles,
-                   lights.max_spots_per_tile);
-    std::format_to(out, "[Lights] point lights within {:.0f}/{:.0f}/{:.0f} units of the camera {}/{}/{}, moved since previous readback {}\n",
-                   NEAR_DISTANCES[0], NEAR_DISTANCES[1], NEAR_DISTANCES[2], lights.points_within[0], lights.points_within[1],
-                   lights.points_within[2], lights.moved_points);
-    std::format_to(out, "[Lights] lit records in no tile {}: behind the camera {}, nearest {:.2f} units\n",
-                   lights.off_tile_lit_records, lights.off_tile_behind_camera, lights.off_tile_nearest);
-    for (const auto& [label, listed] : {std::pair<const char*, const std::vector<ListedLight>*>{"nearest", &lights.nearest},
-                                        std::pair<const char*, const std::vector<ListedLight>*>{"brightest", &lights.brightest}}) {
-      for (const auto& light : *listed) {
-        std::format_to(out, "[Lights] {} point #{}: distance {:.2f}, radius {:.2f}, colour max {:.2f}, shadowmapIndex {}\n", label,
-                       light.index, light.distance, light.radius, light.color_max, light.shadowmap_index);
-      }
-    }
-    std::format_to(out, "[Timing] queries {}, probe {} (fan-out {}, group limit {}), samples baseline {} probe {}, busy {}, disjoint {}\n",
-                   (snapshot.timing_available ? "ok" : "unavailable"), (g_probe_enabled >= 0.5f ? "on" : "off"),
-                   static_cast<int>(g_probe_fanout), static_cast<int>(g_probe_group_limit), timing.baseline.samples,
-                   timing.probe.samples, timing.busy_frames, timing.disjoint_frames);
-    const float probe_cost = (timing.baseline.samples != 0u && timing.probe.samples != 0u
-                                  ? timing.probe.shadow_ms_ema - timing.baseline.shadow_ms_ema
-                                  : 0.f);
-    std::format_to(out,
-                   "[Timing] shadow-candidate GPU ms: baseline {:.3f} (peak {:.3f}), probe frames {:.3f} (peak {:.3f}), probe cost {:.3f}\n",
-                   timing.baseline.shadow_ms_ema, timing.baseline.shadow_ms_peak, timing.probe.shadow_ms_ema,
-                   timing.probe.shadow_ms_peak, probe_cost);
-    std::format_to(out, "[Timing] frame GPU ms: baseline {:.3f}, probe frames {:.3f}\n", timing.baseline.frame_ms_ema,
-                   timing.probe.frame_ms_ema);
-    for (const auto& [label, series] : {std::pair<const char*, const TimingSeries*>{"baseline", &timing.baseline},
-                                        std::pair<const char*, const TimingSeries*>{"probe frames", &timing.probe}}) {
-      std::format_to(out,
-                     "[Timing] pipeline statistics {} (shadow-candidate runs): IA primitives {}, VS {}, GS {}, GS primitives {}, "
-                     "clipper {}, clipper primitives {}, PS {}\n",
-                     label, series->statistics.IAPrimitives, series->statistics.VSInvocations, series->statistics.GSInvocations,
-                     series->statistics.GSPrimitives, series->statistics.CInvocations, series->statistics.CPrimitives,
-                     series->statistics.PSInvocations);
-    }
-    std::format_to(out, "[Timing] CPU ms per frame: diagnostics draw hooks {:.3f}, probe submit {:.3f}, present {:.3f}\n",
-                   timing.hook_cpu_ms_ema, timing.probe_cpu_ms_ema, timing.present_cpu_ms_ema);
-    const auto& probe = frame.probe;
-    std::format_to(out,
-                   "[Probe] this frame{}: issued {}, skipped group filter {}, no SV_Position {}, game GS {}, tessellation {}, "
-                   "stream-out bound {}, create failed {}, multi-draw indirect {}, GS restore errors {}\n",
-                   (frame.probe_frame ? "" : " (baseline frame)"), probe.issued, probe.skipped_group_filter,
-                   probe.skipped_no_position, probe.skipped_game_geometry_shader, probe.skipped_tessellation,
-                   probe.skipped_stream_output, probe.skipped_create_failed, probe.skipped_multi_draw_indirect,
-                   probe.restore_errors);
-  }
-  if (gpu_timing_enabled) {
-    auto out = std::back_inserter(text);
-    std::format_to(out,
-                   "[GPU timing] one frame in {} sampled with whole-frame, shadow-span and cube-maintenance timestamps (no per-draw "
-                   "queries); busy {}, disjoint {}, span overflow frames {}\n",
-                   GPU_TIMING_INTERVAL, gpu_timing.busy_frames, gpu_timing.disjoint_frames, gpu_timing.span_overflow_frames);
-    for (const auto& [label, series] : {std::pair<const char*, const GpuTimingSeries*>{"Cube off", &gpu_timing.cube_off},
-                                        std::pair<const char*, const GpuTimingSeries*>{"Cube on", &gpu_timing.cube_on}}) {
-      std::format_to(out, "[GPU timing] {}: samples {}, frame {:.3f} ms, shadow spans {:.3f} ms (peak {:.3f}), cube maintenance {:.3f} ms\n",
-                     label, series->samples, series->frame_ms_ema, series->shadow_ms_ema, series->shadow_ms_peak,
-                     series->maintenance_ms_ema);
-    }
-    if (gpu_timing.cube_off.samples != 0u && gpu_timing.cube_on.samples != 0u) {
-      std::format_to(out, "[GPU timing] Cube on minus off: frame {:+.3f} ms, shadow spans {:+.3f} ms\n",
-                     gpu_timing.cube_on.frame_ms_ema - gpu_timing.cube_off.frame_ms_ema,
-                     gpu_timing.cube_on.shadow_ms_ema - gpu_timing.cube_off.shadow_ms_ema);
-    }
-  }
-  if (cube_snapshot.enabled) {
-    auto out = std::back_inserter(text);
-    const auto& cube_frame = cube_snapshot.frame;
-    const uint32_t slice_count = cube_snapshot.settings.light_budget * CUBE_FACE_COUNT;
-    const double depth_mib = static_cast<double>(CUBE_LAYER_COUNT) * slice_count * cube_snapshot.settings.resolution
-                             * cube_snapshot.settings.resolution * 2.0 / (1024.0 * 1024.0);
-    std::format_to(out,
-                   "Extended Shadows cube shadow maps | status {} | lights {}/{} | {}x{} D16, {} slices x {} layers ({:.1f} MiB), "
-                   "light clearance {:.2f}, alpha-tested casters skipped\n",
-                   cube_snapshot.status, cube_snapshot.active_slots, cube_snapshot.settings.light_budget,
-                   cube_snapshot.settings.resolution, cube_snapshot.settings.resolution, slice_count, CUBE_LAYER_COUNT, depth_mib,
-                   cube_snapshot.settings.light_clearance);
-    std::format_to(out,
-                   "[Cube] draws this frame: light-view {}, static re-issued {} settled {}, dynamic re-issued {} deduplicated {}, "
-                   "over-32-slot pass {}, static source overflow {}, untracked targets {}\n",
-                   cube_frame.light_view_draws, cube_frame.static_reissued, cube_frame.static_settled, cube_frame.dynamic_reissued,
-                   cube_frame.dynamic_deduplicated, cube_frame.upper_pass_reissued, cube_frame.static_source_overflow,
-                   cube_frame.untracked_targets);
-    std::format_to(out, "[Cube] lighting: point light shadows {}, bound to {} lighting draws this frame (t{}, t{}, b{})\n",
-                   (g_cube_apply_enabled >= 0.5f ? "on" : "off"), cube_frame.lighting_binds, LIGHTING_CUBE_DEPTH_REGISTER,
-                   LIGHTING_CUBE_RECORD_SLOT_REGISTER, LIGHTING_CUBE_LIGHTS_REGISTER);
-    std::format_to(out,
-                   "[Cube] skipped: incompatible VS {}, alpha-tested {}, no lights {}, multi-draw indirect {}, non-triangle {}, "
-                   "game GS {}, tessellation {}, stream-out {}, class instances {}, non-rigid into single map {}, slot mask upload failed {}\n",
-                   cube_frame.skipped_incompatible_vs, cube_frame.skipped_alpha_tested, cube_frame.skipped_no_lights,
-                   cube_frame.skipped_multi_draw_indirect, cube_frame.skipped_topology, cube_frame.skipped_game_geometry_shader,
-                   cube_frame.skipped_tessellation, cube_frame.skipped_stream_output, cube_frame.skipped_class_instances,
-                   cube_frame.skipped_nonrigid_static_target, cube_frame.skipped_mask_upload);
-    std::format_to(out,
-                   "[Cube] slot clears {}, light assignment changes {}, evictions {}, moving-light releases {}; a light takes a "
-                   "free slot or the slot with the largest gap (distance - radius, in view or retained) when its own gap is "
-                   "{:.0f} units smaller; a slot that followed a moving light is released after {} readbacks without it; a "
-                   "single map feeds a slot for its first {} drawn frames, then {}; CPU ms {:.3f}\n",
-                   cube_snapshot.slot_clears, cube_snapshot.assignment_changes, cube_snapshot.evictions, cube_snapshot.releases,
-                   CUBE_REPLACE_MARGIN, CUBE_MOVING_RELEASE_READBACKS, CUBE_STATIC_SOURCE_FRAMES,
-                   CUBE_STATIC_REISSUE_NAMES[std::min(static_cast<size_t>(std::max(g_cube_static_reissue, 0.f)),
-                                                      CUBE_STATIC_REISSUE_NAMES.size() - 1u)],
-                   cube_snapshot.timing.cpu_ms_ema);
-    const auto fading_slots = std::ranges::count_if(cube_snapshot.slots,
-                                                    [](const CubeSlot& cube_slot) { return cube_slot.active && cube_slot.fade < 1.f; });
-    std::format_to(out,
-                   "[Cube] fade-in: {} slots fading over {:.2f} s; selection lookahead {:+.2f} units along the view axis (at "
-                   "most {:.1f}); slot distances below are from that camera\n",
-                   fading_slots, CUBE_FADE_SECONDS, cube_snapshot.lookahead, CUBE_LOOKAHEAD_MAX_DISTANCE);
-    uint32_t dynamic_source_draws = 0u;
-    uint32_t other_array_draws_max = 0u;
-    for (const auto& target : cube_snapshot.targets) {
-      if (target.array_size <= 1u || (target.history & 1u) == 0u) continue;
-      if (target.view == cube_frame.dynamic_source_view) {
-        dynamic_source_draws = target.last_draws;
+      if (lights.scene_valid) {
+        const auto& scene_layout = snapshot.scene_layout;
+        std::format_to(out, "[Scene] cb_scene (readback frame {}): shadowmapCascadeCount_g ", lights.frame_serial);
+        if (scene_layout.cascade_count_known) {
+          std::format_to(out, "{}", lights.cascade_count);
+        } else {
+          std::format_to(out, "not declared");
+        }
+        std::format_to(out, ", shadowSplitDistance_g (");
+        for (uint32_t index = 0u; index < scene_layout.split_distance_count; ++index) {
+          std::format_to(out, "{}{:.2f}", index == 0u ? "" : ", ", lights.split_distance[index]);
+        }
+        std::format_to(out, "), camera ({:.2f}, {:.2f}, {:.2f})\n", lights.camera_position[0], lights.camera_position[1],
+                       lights.camera_position[2]);
       } else {
-        other_array_draws_max = std::max(other_array_draws_max, target.last_draws);
-      }
-    }
-    std::format_to(out, "[Cube] dynamic source view 0x{:X}: {} light-view draws; most on another array view this frame {}{}\n",
-                   cube_frame.dynamic_source_view, dynamic_source_draws, other_array_draws_max,
-                   (other_array_draws_max > dynamic_source_draws ? " WARNING: another array view has more casters" : ""));
-    std::format_to(out, "[Cube targets] view kind WxHxArray slice drawn-frames/{} last-draws last-drawn-frame\n",
-                   CUBE_CADENCE_FRAMES);
-    for (const auto& target : cube_snapshot.targets) {
-      std::format_to(out, "0x{:X} {} {}x{}x{} slice {} drawn {}/{} last {} draws at frame {}{}\n", target.view,
-                     (target.array_size > 1u ? "array (dynamic)" : "single (static)"), target.width, target.height,
-                     target.array_size, target.first_slice, std::popcount(target.history), CUBE_CADENCE_FRAMES,
-                     target.last_draws, target.last_drawn_frame,
-                     (target.view == cube_frame.dynamic_source_view ? " DYNAMIC SOURCE" : ""));
-    }
-    std::string empty_slots;
-    for (uint32_t index = 0u; index < cube_snapshot.settings.light_budget; ++index) {
-      const CubeSlot& cube_slot = cube_snapshot.slots[index];
-      if (!cube_slot.active) {
-        std::format_to(std::back_inserter(empty_slots), "{}{}", (empty_slots.empty() ? "" : ", "), index);
-        continue;
+        std::format_to(out, "[Scene] cb_scene not read: {}\n", lights.status);
       }
       std::format_to(out,
-                     "[Cube] slot {}: record #{}, position ({:.2f}, {:.2f}, {:.2f}), radius {:.2f}, near {:.3f}, distance {:.2f}, fade {:.2f}, "
-                     "assigned frame {}, missed readbacks {}{}{}, static sources {}",
-                     index, cube_slot.record_index, cube_slot.position[0], cube_slot.position[1], cube_slot.position[2],
-                     cube_slot.radius, cube_slot.near_distance, cube_slot.distance, cube_slot.fade, cube_slot.assigned_frame,
-                     cube_slot.missed_readbacks, (cube_slot.missed_readbacks != 0u ? " (retained, out of view)" : ""),
-                     (cube_slot.moving ? " moving" : ""), cube_slot.static_source_count);
-      for (uint32_t source = 0u; source < cube_slot.static_source_count; ++source) {
-        std::format_to(out, "{} 0x{:X} drawn {}", (source == 0u ? ":" : ","), cube_slot.static_sources[source].view,
-                       cube_slot.static_sources[source].frames);
+                     "[Scene] shadow-candidate groups {} (with light-view draws {}), light-view draws {}, light-view triangles {} "
+                     "(direct draws only)\n",
+                     frame.groups.size(), light_groups, light_view_draws, light_view_triangles);
+      std::format_to(out, "[Shaders] VS {} (light view {}, camera view {}), PS {} (alpha-tested {}), parse failures {}, lighting layout {}\n",
+                     snapshot.vertex_shaders, snapshot.light_view_vertex_shaders, snapshot.camera_view_vertex_shaders,
+                     snapshot.pixel_shaders, snapshot.alpha_tested_pixel_shaders, snapshot.parse_failures,
+                     (snapshot.scene_layout.known ? "known" : "unknown"));
+      if (!snapshot.first_parse_failure.empty()) {
+        std::format_to(out, "[Shaders] first parse failure: {}\n", snapshot.first_parse_failure);
       }
-      std::format_to(out, "\n");
+      std::format_to(out,
+                     "[Draws] immediate {}, deferred-context {} (lighting {}), VS unclassified {}, light view without depth {}, "
+                     "non-triangle {}, group overflow {}, run overflow {}\n",
+                     frame.immediate_draws, snapshot.deferred_draws, snapshot.deferred_lighting_draws, frame.unclassified_vertex_draws,
+                     frame.light_view_draws_without_depth, frame.non_triangle_draws, frame.group_overflow_draws, frame.run_overflow_draws);
+      std::format_to(out,
+                     "[Groups] # depth-view DSV-format/texture-format WxHxArray slices first+count MSAA viewport draws(indirect) "
+                     "light/camera/other tris instances alpha noPS skinned withRTV distinctVS cb_shadow ordinals GPU-ms(baseline/probe) "
+                     "probe-draws\n");
+      for (size_t index = 0u; index < frame.groups.size(); ++index) {
+        const auto& group = frame.groups[index];
+        std::format_to(out,
+                       "#{} 0x{:X} fmt {}/{} {}x{}x{} slices {}+{} msaa {} vp ({:.0f},{:.0f} {:.0f}x{:.0f}) draws {} ({}) L/C/O {}/{}/{} "
+                       "tris {} inst {} alpha {} noPS {} skinned {} rtv {} VS {} cb {} ord {}-{} gpu {:.3f}/{:.3f} probe {}{}\n",
+                       index, group.depth_view, group.depth_format, group.resource_format, group.width, group.height,
+                       group.array_size, group.first_slice, group.slice_count, group.sample_count, group.viewport_x,
+                       group.viewport_y, group.viewport_width, group.viewport_height, group.draws, group.indirect_draws,
+                       group.light_view_draws, group.camera_view_draws, group.other_view_draws, group.triangles, group.instances,
+                       group.alpha_tested_draws, group.null_pixel_draws, group.skinned_draws, group.render_target_draws,
+                       group.vertex_hashes.size(), group.shadow_buffers.size(), group.first_draw, group.last_draw,
+                       timing.baseline.group_ms_ema[index], timing.probe.group_ms_ema[index], group.probe_draws,
+                       (group.skinned_draws == group.draws ? " CHARACTERS-ONLY" : ""));
+      }
+      const float draws_per_mesh = (frame.unique_light_meshes != 0u
+                                        ? static_cast<float>(frame.light_view_direct_draws) / static_cast<float>(frame.unique_light_meshes)
+                                        : 0.f);
+      std::format_to(out,
+                     "[Duplication] light-view direct draws {}, unique meshes {}, draws per mesh {:.2f}, meshes in 1/2/3/4/5+ groups "
+                     "{}/{}/{}/{}/{}{}\n",
+                     frame.light_view_direct_draws, frame.unique_light_meshes, draws_per_mesh, frame.meshes_by_group_count[0],
+                     frame.meshes_by_group_count[1], frame.meshes_by_group_count[2], frame.meshes_by_group_count[3],
+                     frame.meshes_by_group_count[4], (frame.duplicate_keys_capped ? " (key limit reached)" : ""));
+      std::format_to(out, "[Light VS] top {} by triangles: hash class draws tris group-mask cb_shadow-slot probe-shader cube\n",
+                     frame.vertex_rows.size());
+      for (const auto& row : frame.vertex_rows) {
+        std::string probe_status = "not created yet";
+        if (!row.has_probe_source) {
+          probe_status = "no SV_Position output";
+        } else if (row.probe_ready) {
+          probe_status = "ready";
+        } else if (row.probe_create_attempted) {
+          probe_status = std::format("create failed 0x{:08X}", static_cast<uint32_t>(row.probe_create_result));
+        }
+        std::format_to(out, "VS 0x{:08X} {} draws {} tris {} groups 0x{:X} b{} probe {} cube {}\n", row.hash,
+                       falcom_world::contract::VsClassName(row.vs_class), row.draws, row.triangles, row.group_mask,
+                       row.shadow_cb_slot, probe_status, (row.cube_compatible ? "yes" : "no"));
+      }
+      std::format_to(out,
+                     "[G-buffer] camera-view draws with 2+ render targets {}, indirect {}, triangles {}, skinned {}, alpha-tested {}, "
+                     "distinct VS {}\n",
+                     frame.gbuffer.draws, frame.gbuffer.indirect_draws, frame.gbuffer.triangles, frame.gbuffer.skinned_draws,
+                     frame.gbuffer.alpha_tested_draws, frame.gbuffer.vertex_hashes.size());
+      std::format_to(out, "[Lights] {} (readback frame {}, every {} frames, busy {})\n", lights.status, lights.frame_serial,
+                     LightReadbackInterval(), snapshot.light_readback_busy);
+      std::format_to(out, "[Lights] t11 records {} (stride {}), t12 tiles {} (stride {}), records with radius>0 and colour>0 {}\n",
+                     lights.record_count, lights.record_stride, lights.tile_count, lights.tile_stride, lights.lit_records);
+      std::format_to(out, "[Lights] point lights in tiles {} (shadowmapIndex>=0 {}), spot lights in tiles {} (shadowmapIndex>=0 {})\n",
+                     lights.point_lights, lights.point_lights_with_shadow, lights.spot_lights, lights.spot_lights_with_shadow);
+      std::format_to(out, "[Lights] points per tile max {}, avg {:.2f} over {} non-empty tiles; spots per tile max {}\n",
+                     lights.max_points_per_tile, lights.average_points_per_nonempty_tile, lights.nonempty_point_tiles,
+                     lights.max_spots_per_tile);
+      std::format_to(out, "[Lights] point lights within {:.0f}/{:.0f}/{:.0f} units of the camera {}/{}/{}, moved since previous readback {}\n",
+                     NEAR_DISTANCES[0], NEAR_DISTANCES[1], NEAR_DISTANCES[2], lights.points_within[0], lights.points_within[1],
+                     lights.points_within[2], lights.moved_points);
+      std::format_to(out, "[Lights] lit records in no tile {}: behind the camera {}, nearest {:.2f} units\n",
+                     lights.off_tile_lit_records, lights.off_tile_behind_camera, lights.off_tile_nearest);
+      for (const auto& [label, listed] : {std::pair<const char*, const std::vector<ListedLight>*>{"nearest", &lights.nearest},
+                                          std::pair<const char*, const std::vector<ListedLight>*>{"brightest", &lights.brightest}}) {
+        for (const auto& light : *listed) {
+          std::format_to(out, "[Lights] {} point #{}: distance {:.2f}, radius {:.2f}, colour max {:.2f}, shadowmapIndex {}\n", label,
+                         light.index, light.distance, light.radius, light.color_max, light.shadowmap_index);
+        }
+      }
+      std::format_to(out, "[Timing] queries {}, probe {} (fan-out {}, group limit {}), samples baseline {} probe {}, busy {}, disjoint {}\n",
+                     (snapshot.timing_available ? "ok" : "unavailable"), (g_probe_enabled >= 0.5f ? "on" : "off"),
+                     static_cast<int>(g_probe_fanout), static_cast<int>(g_probe_group_limit), timing.baseline.samples,
+                     timing.probe.samples, timing.busy_frames, timing.disjoint_frames);
+      const float probe_cost = (timing.baseline.samples != 0u && timing.probe.samples != 0u
+                                    ? timing.probe.shadow_ms_ema - timing.baseline.shadow_ms_ema
+                                    : 0.f);
+      std::format_to(out,
+                     "[Timing] shadow-candidate GPU ms: baseline {:.3f} (peak {:.3f}), probe frames {:.3f} (peak {:.3f}), probe cost {:.3f}\n",
+                     timing.baseline.shadow_ms_ema, timing.baseline.shadow_ms_peak, timing.probe.shadow_ms_ema,
+                     timing.probe.shadow_ms_peak, probe_cost);
+      std::format_to(out, "[Timing] frame GPU ms: baseline {:.3f}, probe frames {:.3f}\n", timing.baseline.frame_ms_ema,
+                     timing.probe.frame_ms_ema);
+      for (const auto& [label, series] : {std::pair<const char*, const TimingSeries*>{"baseline", &timing.baseline},
+                                          std::pair<const char*, const TimingSeries*>{"probe frames", &timing.probe}}) {
+        std::format_to(out,
+                       "[Timing] pipeline statistics {} (shadow-candidate runs): IA primitives {}, VS {}, GS {}, GS primitives {}, "
+                       "clipper {}, clipper primitives {}, PS {}\n",
+                       label, series->statistics.IAPrimitives, series->statistics.VSInvocations, series->statistics.GSInvocations,
+                       series->statistics.GSPrimitives, series->statistics.CInvocations, series->statistics.CPrimitives,
+                       series->statistics.PSInvocations);
+      }
+      std::format_to(out, "[Timing] CPU ms per frame: diagnostics draw hooks {:.3f}, probe submit {:.3f}, present {:.3f}\n",
+                     timing.hook_cpu_ms_ema, timing.probe_cpu_ms_ema, timing.present_cpu_ms_ema);
+      const auto& probe = frame.probe;
+      std::format_to(out,
+                     "[Probe] this frame{}: issued {}, skipped group filter {}, no SV_Position {}, game GS {}, tessellation {}, "
+                     "stream-out bound {}, create failed {}, multi-draw indirect {}, GS restore errors {}\n",
+                     (frame.probe_frame ? "" : " (baseline frame)"), probe.issued, probe.skipped_group_filter,
+                     probe.skipped_no_position, probe.skipped_game_geometry_shader, probe.skipped_tessellation,
+                     probe.skipped_stream_output, probe.skipped_create_failed, probe.skipped_multi_draw_indirect,
+                     probe.restore_errors);
     }
-    if (!empty_slots.empty()) {
-      std::format_to(out, "[Cube] empty slots: {}\n", empty_slots);
+    if (gpu_timing_enabled) {
+      auto out = std::back_inserter(text);
+      std::format_to(out,
+                     "[GPU timing] one frame in {} sampled with whole-frame, shadow-span and cube-maintenance timestamps (no per-draw "
+                     "queries); busy {}, disjoint {}, span overflow frames {}\n",
+                     GPU_TIMING_INTERVAL, gpu_timing.busy_frames, gpu_timing.disjoint_frames, gpu_timing.span_overflow_frames);
+      for (const auto& [label, series] : {std::pair<const char*, const GpuTimingSeries*>{"Cube off", &gpu_timing.cube_off},
+                                          std::pair<const char*, const GpuTimingSeries*>{"Cube on", &gpu_timing.cube_on}}) {
+        std::format_to(out, "[GPU timing] {}: samples {}, frame {:.3f} ms, shadow spans {:.3f} ms (peak {:.3f}), cube maintenance {:.3f} ms\n",
+                       label, series->samples, series->frame_ms_ema, series->shadow_ms_ema, series->shadow_ms_peak,
+                       series->maintenance_ms_ema);
+      }
+      if (gpu_timing.cube_off.samples != 0u && gpu_timing.cube_on.samples != 0u) {
+        std::format_to(out, "[GPU timing] Cube on minus off: frame {:+.3f} ms, shadow spans {:+.3f} ms\n",
+                       gpu_timing.cube_on.frame_ms_ema - gpu_timing.cube_off.frame_ms_ema,
+                       gpu_timing.cube_on.shadow_ms_ema - gpu_timing.cube_off.shadow_ms_ema);
+      }
     }
+    if (cube_snapshot.enabled) {
+      auto out = std::back_inserter(text);
+      const auto& cube_frame = cube_snapshot.frame;
+      const uint32_t slice_count = cube_snapshot.settings.light_budget * CUBE_FACE_COUNT;
+      const double depth_mib = static_cast<double>(CUBE_LAYER_COUNT) * slice_count * cube_snapshot.settings.resolution
+                               * cube_snapshot.settings.resolution * 2.0 / (1024.0 * 1024.0);
+      std::format_to(out,
+                     "Extended Shadows cube shadow maps | status {} | lights {}/{} | {}x{} D16, {} slices x {} layers ({:.1f} MiB), "
+                     "light clearance {:.2f}, alpha-tested casters skipped\n",
+                     cube_snapshot.status, cube_snapshot.active_slots, cube_snapshot.settings.light_budget,
+                     cube_snapshot.settings.resolution, cube_snapshot.settings.resolution, slice_count, CUBE_LAYER_COUNT, depth_mib,
+                     cube_snapshot.settings.light_clearance);
+      std::format_to(out,
+                     "[Cube] draws this frame: light-view {}, static re-issued {} settled {}, dynamic re-issued {} deduplicated {}, "
+                     "over-32-slot pass {}, static source overflow {}, untracked targets {}\n",
+                     cube_frame.light_view_draws, cube_frame.static_reissued, cube_frame.static_settled, cube_frame.dynamic_reissued,
+                     cube_frame.dynamic_deduplicated, cube_frame.upper_pass_reissued, cube_frame.static_source_overflow,
+                     cube_frame.untracked_targets);
+      std::format_to(out, "[Cube] lighting: point light shadows {}, bound to {} lighting draws this frame (t{}, t{}, b{})\n",
+                     (g_cube_apply_enabled >= 0.5f ? "on" : "off"), cube_frame.lighting_binds, LIGHTING_CUBE_DEPTH_REGISTER,
+                     LIGHTING_CUBE_RECORD_SLOT_REGISTER, LIGHTING_CUBE_LIGHTS_REGISTER);
+      std::format_to(out,
+                     "[Cube] skipped: incompatible VS {}, alpha-tested {}, no lights {}, multi-draw indirect {}, non-triangle {}, "
+                     "game GS {}, tessellation {}, stream-out {}, class instances {}, non-rigid into single map {}, slot mask upload failed {}\n",
+                     cube_frame.skipped_incompatible_vs, cube_frame.skipped_alpha_tested, cube_frame.skipped_no_lights,
+                     cube_frame.skipped_multi_draw_indirect, cube_frame.skipped_topology, cube_frame.skipped_game_geometry_shader,
+                     cube_frame.skipped_tessellation, cube_frame.skipped_stream_output, cube_frame.skipped_class_instances,
+                     cube_frame.skipped_nonrigid_static_target, cube_frame.skipped_mask_upload);
+      std::format_to(out,
+                     "[Cube] slot clears {}, light assignment changes {}, evictions {}, moving-light releases {}; a light takes a "
+                     "free slot or the slot with the largest gap (distance - radius, in view or retained) when its own gap is "
+                     "{:.0f} units smaller; a slot that followed a moving light is released after {} readbacks without it; a "
+                     "single map feeds a slot for its first {} drawn frames, then {}; CPU ms {:.3f}\n",
+                     cube_snapshot.slot_clears, cube_snapshot.assignment_changes, cube_snapshot.evictions, cube_snapshot.releases,
+                     CUBE_REPLACE_MARGIN, CUBE_MOVING_RELEASE_READBACKS, CUBE_STATIC_SOURCE_FRAMES,
+                     CUBE_STATIC_REISSUE_NAMES[std::min(static_cast<size_t>(std::max(g_cube_static_reissue, 0.f)),
+                                                        CUBE_STATIC_REISSUE_NAMES.size() - 1u)],
+                     cube_snapshot.timing.cpu_ms_ema);
+      const auto fading_slots = std::ranges::count_if(cube_snapshot.slots,
+                                                      [](const CubeSlot& cube_slot) { return cube_slot.active && cube_slot.fade < 1.f; });
+      std::format_to(out,
+                     "[Cube] fade-in: {} slots fading over {:.2f} s; selection lookahead {:+.2f} units along the view axis (at "
+                     "most {:.1f}); slot distances below are from that camera\n",
+                     fading_slots, CUBE_FADE_SECONDS, cube_snapshot.lookahead, CUBE_LOOKAHEAD_MAX_DISTANCE);
+      uint32_t dynamic_source_draws = 0u;
+      uint32_t other_array_draws_max = 0u;
+      for (const auto& target : cube_snapshot.targets) {
+        if (target.array_size <= 1u || (target.history & 1u) == 0u) continue;
+        if (target.view == cube_frame.dynamic_source_view) {
+          dynamic_source_draws = target.last_draws;
+        } else {
+          other_array_draws_max = std::max(other_array_draws_max, target.last_draws);
+        }
+      }
+      std::format_to(out, "[Cube] dynamic source view 0x{:X}: {} light-view draws; most on another array view this frame {}{}\n",
+                     cube_frame.dynamic_source_view, dynamic_source_draws, other_array_draws_max,
+                     (other_array_draws_max > dynamic_source_draws ? " WARNING: another array view has more casters" : ""));
+      std::format_to(out, "[Cube targets] view kind WxHxArray slice drawn-frames/{} last-draws last-drawn-frame\n",
+                     CUBE_CADENCE_FRAMES);
+      for (const auto& target : cube_snapshot.targets) {
+        std::format_to(out, "0x{:X} {} {}x{}x{} slice {} drawn {}/{} last {} draws at frame {}{}\n", target.view,
+                       (target.array_size > 1u ? "array (dynamic)" : "single (static)"), target.width, target.height,
+                       target.array_size, target.first_slice, std::popcount(target.history), CUBE_CADENCE_FRAMES,
+                       target.last_draws, target.last_drawn_frame,
+                       (target.view == cube_frame.dynamic_source_view ? " DYNAMIC SOURCE" : ""));
+      }
+      std::string empty_slots;
+      for (uint32_t index = 0u; index < cube_snapshot.settings.light_budget; ++index) {
+        const CubeSlot& cube_slot = cube_snapshot.slots[index];
+        if (!cube_slot.active) {
+          std::format_to(std::back_inserter(empty_slots), "{}{}", (empty_slots.empty() ? "" : ", "), index);
+          continue;
+        }
+        std::format_to(out,
+                       "[Cube] slot {}: record #{}, position ({:.2f}, {:.2f}, {:.2f}), radius {:.2f}, near {:.3f}, distance {:.2f}, fade {:.2f}, "
+                       "assigned frame {}, missed readbacks {}{}{}, static sources {}",
+                       index, cube_slot.record_index, cube_slot.position[0], cube_slot.position[1], cube_slot.position[2],
+                       cube_slot.radius, cube_slot.near_distance, cube_slot.distance, cube_slot.fade, cube_slot.assigned_frame,
+                       cube_slot.missed_readbacks, (cube_slot.missed_readbacks != 0u ? " (retained, out of view)" : ""),
+                       (cube_slot.moving ? " moving" : ""), cube_slot.static_source_count);
+        for (uint32_t source = 0u; source < cube_slot.static_source_count; ++source) {
+          std::format_to(out, "{} 0x{:X} drawn {}", (source == 0u ? ":" : ","), cube_slot.static_sources[source].view,
+                         cube_slot.static_sources[source].frames);
+        }
+        std::format_to(out, "\n");
+      }
+      if (!empty_slots.empty()) {
+        std::format_to(out, "[Cube] empty slots: {}\n", empty_slots);
+      }
+    }
+    cached_text = std::move(text);
+    cached_key = current_key;
+    has_cached_text = true;
   }
   if (ImGui::Button("Copy snapshot")) {
-    ImGui::SetClipboardText(text.c_str());
-    renodx::utils::log::i("[extended-shadows] snapshot\n", text);
+    ImGui::SetClipboardText(cached_text.c_str());
+    renodx::utils::log::i("[extended-shadows] snapshot\n", cached_text);
   }
   ImGui::SameLine();
   if (ImGui::Button("Reset timing")) {
     g_reset_requested.store(true, std::memory_order_relaxed);
   }
-  if (cube_snapshot.preview_view != 0u && g_cube_preview_enabled >= 0.5f) {
+  if (preview_view != 0u && g_cube_preview_enabled >= 0.5f) {
     ImGui::TextWrapped("Cube preview, light slot %u: top row +X -X +Y, bottom row -Y +Z -Z. White = near caster, grey = far, "
                        "navy = empty, dark red = no light in this slot.",
-                       cube_snapshot.preview_slot);
+                       preview_slot);
     const float preview_width = std::min(ImGui::GetContentRegionAvail().x, static_cast<float>(CUBE_PREVIEW_WIDTH));
     const float preview_height = preview_width * static_cast<float>(CUBE_PREVIEW_HEIGHT) / static_cast<float>(CUBE_PREVIEW_WIDTH);
-    ImGui::Image(ImTextureRef(static_cast<ImTextureID>(cube_snapshot.preview_view)), ImVec2(preview_width, preview_height));
+    ImGui::Image(ImTextureRef(static_cast<ImTextureID>(preview_view)), ImVec2(preview_width, preview_height));
   }
-  ImGui::TextUnformatted(text.c_str());
+  ImGui::TextUnformatted(cached_text.c_str());
   return false;
 }
 

@@ -686,9 +686,16 @@ void main(
       const float4 extCharWorld = float4(dot(extCharClip, viewProjInv_g._m00_m10_m20_m30), dot(extCharClip, viewProjInv_g._m01_m11_m21_m31),
                                          dot(extCharClip, viewProjInv_g._m02_m12_m22_m32), dot(extCharClip, viewProjInv_g._m03_m13_m23_m33));
       const float4 extCharPosition = extCharWorld / extCharWorld.w;
+      const float2 extCharDepthStep = invVPSize_g * resolutionScaling_g;
+      const float4 extCharNeighborDepths = float4(
+          depthTexture.SampleLevel(samPoint_s, v1.xy + float2(-extCharDepthStep.x, 0.0), 0).x,
+          depthTexture.SampleLevel(samPoint_s, v1.xy + float2( extCharDepthStep.x, 0.0), 0).x,
+          depthTexture.SampleLevel(samPoint_s, v1.xy + float2(0.0, -extCharDepthStep.y), 0).x,
+          depthTexture.SampleLevel(samPoint_s, v1.xy + float2(0.0,  extCharDepthStep.y), 0).x);
       r0.xyz *= FalcomExtCharPointShadow(dynamicLights_g, lightIndices_g, v0.xy, lightTileSizeInv_g,
                                          dot(view_g._m02_m12_m22_m32, extCharPosition), extCharPosition.xyz, mrt0_raw.xy,
-                                         chrLightIntensity_g * lightColor_g, extPointRotation, extCubeRecordSlot_g,
+                                         chrLightIntensity_g * lightColor_g, max(lightProbe_g[0].xyz, 0.0), r2.z,
+                                         extCharNeighborDepths, v1.zw, invVPSize_g, extCubeRecordSlot_g,
                                          extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug, true);
     }
     r6.y = (uint)r1.y >> 8;

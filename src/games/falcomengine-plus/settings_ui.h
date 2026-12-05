@@ -317,8 +317,8 @@ static std::string_view CategoryFor(const ClassifiedRow& row) {
   return "General";
 }
 
-static bool CategoryHasRows(std::string_view category) {
-  for (const auto& row : ClassifiedRows()) {
+static bool CategoryHasRows(std::string_view category, const std::vector<ClassifiedRow>& rows) {
+  for (const auto& row : rows) {
     if (!IsRowDrawable(row)) continue;
     if (CategoryFor(row) != category) continue;
     if (row.setting->is_visible == nullptr || row.setting->is_visible()) return true;
@@ -326,9 +326,9 @@ static bool CategoryHasRows(std::string_view category) {
   return false;
 }
 
-static std::vector<std::string_view> SectionsForCategory(std::string_view category) {
+static std::vector<std::string_view> SectionsForCategory(std::string_view category, const std::vector<ClassifiedRow>& rows) {
   std::vector<std::string_view> sections;
-  for (const auto& row : ClassifiedRows()) {
+  for (const auto& row : rows) {
     if (!IsRowDrawable(row)) continue;
     if (CategoryFor(row) != category) continue;
     const std::string& section = row.setting->section;
@@ -653,11 +653,11 @@ static bool DrawHeader() {
   return changed;
 }
 
-static void DrawSidebar(float height) {
+static void DrawSidebar(float height, const std::vector<ClassifiedRow>& rows) {
   ImGui::PushStyleColor(ImGuiCol_ChildBg, kSurface);
   ImGui::BeginChild("##FalcomSidebar", ImVec2(kSidebarWidth, height), ImGuiChildFlags_Borders);
   for (const auto& category : kCategories) {
-    if (!CategoryHasRows(category)) continue;
+    if (!CategoryHasRows(category, rows)) continue;
 
     const bool selected = (ActiveCategory() == category);
     if (selected) {
@@ -746,10 +746,10 @@ static bool DrawCategoryHeader(std::string_view category) {
   return changed;
 }
 
-static bool ResetCategory(std::string_view category) {
+static bool ResetCategory(std::string_view category, const std::vector<ClassifiedRow>& rows) {
   bool changed = false;
   const std::unique_lock lock(renodx::utils::mutex::global_mutex);
-  for (const auto& row : ClassifiedRows()) {
+  for (const auto& row : rows) {
     if (!IsRowDrawable(row)) continue;
     if (CategoryFor(row) != category) continue;
     auto* setting = row.setting;
@@ -761,7 +761,7 @@ static bool ResetCategory(std::string_view category) {
   return changed;
 }
 
-static bool DrawSectionCard(std::string_view category, std::string_view section) {
+static bool DrawSectionCard(std::string_view category, std::string_view section, const std::vector<ClassifiedRow>& rows) {
   bool changed = false;
 
   ImGui::PushID(section.data());
@@ -790,7 +790,7 @@ static bool DrawSectionCard(std::string_view category, std::string_view section)
 
   bool table_open = false;
   int table_index = 0;
-  for (const auto& row : ClassifiedRows()) {
+  for (const auto& row : rows) {
     if (!IsRowDrawable(row)) continue;
     if (CategoryFor(row) != category) continue;
     if (row.setting->section != section) continue;
@@ -829,16 +829,17 @@ static bool DrawSectionCard(std::string_view category, std::string_view section)
   return changed;
 }
 
-static bool DrawCategoryContent(std::string_view category, float height) {
+static bool DrawCategoryContent(std::string_view category, float height, std::vector<ClassifiedRow>* rows) {
   bool changed = false;
   const std::string child_id = "##FalcomContent" + std::string(category);
   ImGui::BeginChild(child_id.c_str(), ImVec2(0.f, height), ImGuiChildFlags_AlwaysUseWindowPadding);
   if (DrawCategoryHeader(category)) {
     changed = true;
-    ResetCategory(category);
+    ResetCategory(category, *rows);
+    *rows = ClassifiedRows();
   }
-  for (const auto& section : SectionsForCategory(category)) {
-    changed |= DrawSectionCard(category, section);
+  for (const auto& section : SectionsForCategory(category, *rows)) {
+    changed |= DrawSectionCard(category, section, *rows);
   }
   ImGui::Dummy(ImVec2(0.f, 4.f));
   ImGui::EndChild();
@@ -852,24 +853,32 @@ static bool DrawCategoryContent(std::string_view category, float height) {
 static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
   (void)runtime;
 
-  if (!CategoryHasRows(ActiveCategory())) {
+  // M5.10 P6: classify the settings once per overlay frame instead of on every category and section query.
+  std::vector<ClassifiedRow> rows = ClassifiedRows();
+  const auto ensure_active_category = [&rows]() {
+    if (CategoryHasRows(ActiveCategory(), rows)) return;
     for (const auto& category : kCategories) {
-      if (CategoryHasRows(category)) {
+      if (CategoryHasRows(category, rows)) {
         ActiveCategory().assign(category);
-        break;
+        return;
       }
     }
-  }
+  };
+  ensure_active_category();
 
   PushOverlayTheme();
 
   bool any_change = DrawHeader();
+  if (any_change) {
+    rows = ClassifiedRows();
+    ensure_active_category();
+  }
   ImGui::Separator();
 
   const float content_height = std::max(160.f, ImGui::GetContentRegionAvail().y);
-  DrawSidebar(content_height);
+  DrawSidebar(content_height, rows);
   ImGui::SameLine();
-  any_change |= DrawCategoryContent(ActiveCategory(), content_height);
+  any_change |= DrawCategoryContent(ActiveCategory(), content_height, &rows);
 
   PopOverlayTheme();
 

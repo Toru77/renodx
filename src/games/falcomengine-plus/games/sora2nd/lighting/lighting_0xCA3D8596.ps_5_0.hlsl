@@ -397,6 +397,7 @@ void main(
   r3.zw = float2(0,0);
   r3.xy = mrtTexture2.Load(r3.xyz).xy;
   r4.z = depthTexture.SampleLevel(samPoint_s, v1.xy, 0).x;
+  const float extCharCenterDepth = r4.z;
   r5.xyz = ssaoTexture.SampleLevel(samLinear_s, v1.xy, 0).xyz;
   // Sample AO: always read vanilla SSAO first, then conditionally
   // replace only the .x channel with GTVBAO (kai-vanillaplus pattern).
@@ -583,10 +584,20 @@ if (shader_injection_data.pt_gi_bound > 0.5f) {
     // Extended Shadows M4.1: the forward character pass lit colorTexture (r0) with every point light at full strength;
     // scale it by the shadowed share of its lamp term (FalcomExtCharPointShadow), before r0 feeds the AO tint below.
     // Character shading pixels only (flag bit 0), and not where path-traced direct light replaces the game's lamps.
-    if (((uint)r1.z & 1u) != 0u && !(shader_injection_data.pt_direct_bound > 0.5f && ptGiValid)) {
+    if (((uint)r1.z & 1u) != 0u && !(shader_injection_data.pt_direct_bound > 0.5f && ptGiValid)
+        && shader_injection_data.ext_point_shadow_bound > 0.5f
+        && shader_injection_data.ext_char_point_shadow > 0.5f) {
+      const float2 extCharDepthStep = invVPSize_g * resolutionScaling_g;
+      const float4 extCharNeighborDepths = float4(
+          depthTexture.SampleLevel(samPoint_s, v1.xy + float2(-extCharDepthStep.x, 0.0), 0).x,
+          depthTexture.SampleLevel(samPoint_s, v1.xy + float2( extCharDepthStep.x, 0.0), 0).x,
+          depthTexture.SampleLevel(samPoint_s, v1.xy + float2(0.0, -extCharDepthStep.y), 0).x,
+          depthTexture.SampleLevel(samPoint_s, v1.xy + float2(0.0,  extCharDepthStep.y), 0).x);
       r0.xyz *= FalcomExtCharPointShadow(dynamicLights_g, lightIndices_g, v0.xy, lightTileSizeInv_g, r1.w, r4.xyz, (uint2)r1.xy,
-                                         lerp(chrShadowColor_g, lightColor_g, charCsm * 0.75 + 0.25), extPointRotation,
-                                         extCubeRecordSlot_g, extCubeLights_g, extCubeDepth_g, samPoint_s, extPointShadowDebug);
+                                         lerp(chrShadowColor_g, lightColor_g, charCsm * 0.75 + 0.25),
+                                         max(lightProbe_g[0].xyz, 0.0), extCharCenterDepth, extCharNeighborDepths,
+                                         v1.zw, invVPSize_g, extCubeRecordSlot_g, extCubeLights_g, extCubeDepth_g,
+                                         samPoint_s, extPointShadowDebug);
     }
     r8.yz = (uint2)r3.xx >> int2(5,10);
     r8.x = r3.x;

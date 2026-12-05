@@ -165,7 +165,9 @@ void main(uint2 p : SV_DispatchThreadID)
     if (w <= 0.0) continue;
     if (!spot) {
       int cubeSlot;
-      w *= 1.0 - FalcomExtPointShadowCoverage(FalcomCubeSlotFade(lamp.pos, P, li, extCubeRecordSlot_g, extCubeLights_g, cubeSlot));
+      bool cubeHasDynamic;
+      w *= 1.0 - FalcomExtPointShadowCoverage(
+          FalcomCubeSlotFade(lamp.pos, P, li, extCubeRecordSlot_g, extCubeLights_g, cubeSlot, cubeHasDynamic));
       if (w <= 0.0) continue;
     }
     if (spot) {
