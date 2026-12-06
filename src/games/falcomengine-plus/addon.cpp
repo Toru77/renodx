@@ -17983,12 +17983,26 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 1.f,
         .label = "Static Caster Refresh",
         .section = "Extended Shadows",
-        .tooltip = "How the game's static shadow maps feed each light's static cube faces. Settle (6 Frames): first 6 drawn "
-                   "frames per visible light only. Auto (Settle + Dirty): settles after 6 drawn frames, then automatically "
-                   "refreshes only if a static shadow map's casters change or it redraws after idling (0 static draws on steady "
+        .tooltip = "How the game's static shadow maps feed each light's static cube faces. Capture Once: each draw is captured "
+                   "into a visible slot once and never re-captured. Auto (Per-Draw Cache): per-draw cache + per-frame "
+                   "amortization budget + coarse camera-pose refresh for indirect G-buffer chunks (0 static draws on steady "
                    "frames). Every Frame: every frame they are drawn. Takes effect at once; casters already captured stay.",
         .labels = std::vector<std::string>(falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.begin(),
                                            falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.end()),
+        .is_enabled = extended_shadows_cube_on,
+        .is_visible = extended_shadows_apply_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCubeGBufferStatic",
+        .binding = &falcom_extended_shadows::g_cube_gbuffer_static,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Capture G-Buffer Static Casters",
+        .section = "Extended Shadows",
+        .tooltip = "Also captures opaque rigid environment walls, floors and props from the camera G-buffer pass (direct and "
+                   "indirect draws) into the static cube layer, fixing point-light leaks through interior geometry omitted "
+                   "from the game's shadow passes. Cached per draw and amortized across frames (zero steady-state cost).",
+        .labels = {"Off", "On"},
         .is_enabled = extended_shadows_cube_on,
         .is_visible = extended_shadows_apply_visible,
     });
@@ -18194,6 +18208,23 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "cube shadows remove. Off automatically where path-traced direct lighting replaces the game's lamps.",
         .labels = {"Off", "On"},
         .is_enabled = extended_shadows_apply_on,
+        .is_visible = extended_shadows_char_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "ExtShadowCharDynamicMode",
+        .binding = &falcom_extended_shadows::g_cube_char_dynamic_mode,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Character Dynamic Shadows",
+        .section = "Extended Shadows",
+        .tooltip = "Which cube layers cast point-light shadows onto characters (environment surfaces always receive full "
+                   "dynamic shadows from characters). Environment Only (default): static world geometry only — zero facial "
+                   "self-shadow bruises and half the character shadow fetches. Other Characters Only: adds dynamic casters "
+                   "with a 0.45 m dynamic self-clearance so nearby characters cast shadows without own hair/limb bruising. "
+                   "Full Self-Shadow: samples both layers at Character Self-Shadow Clearance. Takes effect immediately.",
+        .labels = std::vector<std::string>(falcom_extended_shadows::CUBE_CHAR_DYNAMIC_MODE_NAMES.begin(),
+                                           falcom_extended_shadows::CUBE_CHAR_DYNAMIC_MODE_NAMES.end()),
+        .is_enabled = extended_shadows_character_on,
         .is_visible = extended_shadows_char_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{

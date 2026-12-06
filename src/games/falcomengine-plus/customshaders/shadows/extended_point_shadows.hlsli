@@ -17,7 +17,7 @@ struct FalcomCubeShadowLights
   float4 position_radius[FALCOM_CUBE_MAX_LIGHTS];  // xyz light position, w far plane (the radius at assignment); w = 0: slot inactive
   float4 depth[FALCOM_CUBE_MAX_LIGHTS];            // x A, y B (stored depth = A + B / major-axis distance), z near plane, w unused
   uint4 preview;                                   // x panel preview slot, y resolution, z Local Light Budget, w highest active slot + 1 (slots searched)
-  float4 clearance;                                // x Light Clearance (world units), y its square: receivers inside it are lit; z match distance squared; w unused
+  float4 clearance;                                // x Light Clearance (world units), y its square: receivers inside it are lit; z match distance squared; w character dynamic shadow mode (< 0: skip dynamic layer; > 0: dynamic-only self-clearance floor; 0: same clearance as static)
   float4 fade[FALCOM_CUBE_MAX_LIGHTS / 4u];        // fade-in of slot n's shadow [0, 1] is fade[n >> 2][n & 3] (M5.5)
 };
 
@@ -100,6 +100,8 @@ struct FalcomCubeTapContext
   float biasStep;
   float biasOffsetFloor;
   float selfClearance;
+  bool sampleDynamic;
+  float dynamicSelfClearance;
   float4 depth;
   bool nearFaceEdge;
   bool contactFixEnabled;
@@ -134,26 +136,44 @@ float2 FalcomCubeBlockerTapOffset(Texture2DArray<float> cubeDepth, SamplerState 
   const uint staticSlice = ctx.slotBaseSlice + tapFace;
   // The merged array holds the static layer first and the dynamic layer at slice + light budget * 6; the deeper of the two
   // occludes.
-  const float4 texels = min(cubeDepth.GatherRed(gatherSampler, float3(gatherUv, (float)staticSlice)),
-                            cubeDepth.GatherRed(gatherSampler, float3(gatherUv, (float)(staticSlice + ctx.dynamicSliceOffset))));
+  const float4 staticTexels = cubeDepth.GatherRed(gatherSampler, float3(gatherUv, (float)staticSlice));
   const float maxPullback = tapDist * ctx.pullbackPerTexel;
   const float tapFacing = ctx.facing + dot(offset, ctx.normalFaceStep);
   const float planeScale =
       ctx.facing < 0.0
           ? max(ctx.facing / min(tapFacing, ctx.facing), 1.0 - maxPullback / max(tapMajor, 1e-6))
           : 1.0;
-  const float receiverDepth = ctx.depth.x + ctx.depth.y / max(planeScale * tapMajor
-                                                              - ctx.biasStep * (1.0 + max(tapDist, ctx.biasOffsetFloor))
-                                                              - ctx.selfClearance, ctx.depth.z);
+  const float baseDist = planeScale * tapMajor - ctx.biasStep * (1.0 + max(tapDist, ctx.biasOffsetFloor));
+  const float receiverDepthStatic = ctx.depth.x + ctx.depth.y / max(baseDist - ctx.selfClearance, ctx.depth.z);
   // LESS_EQUAL: a stored depth at or behind the receiver lets the light through.
-  const float4 blocks = 1.0 - step(receiverDepth, texels);
   // Stored depth = A + B / distance, so a blocking texel lies B / (stored - A) from the light (stored <= 1 < A). With
   // Contact Hardening Fix on, that distance is scaled by major / (planeScale * tapMajor): the blocker keeps its fraction of
   // the way to the point this tap compares against, on the receiver's axis, so the similar-triangles penumbra is exact for
   // taps leaning toward the light and for cross-face taps (the scale is 1 for the centre tap and wherever the bounded
   // pullback keeps planeScale at 1).
   const float blockerScale = (ctx.contactFixEnabled ? ctx.major / max(planeScale * tapMajor, ctx.depth.z) : 1.0);
-  const float4 blockerDistance = ctx.depth.y / min(texels - ctx.depth.x, -1e-6) * blockerScale;
+  if (!ctx.sampleDynamic)
+  {
+    const float4 blocks = 1.0 - step(receiverDepthStatic, staticTexels);
+    const float4 blockerDistance = ctx.depth.y / min(staticTexels - ctx.depth.x, -1e-6) * blockerScale;
+    return float2(dot(blocks, blockerDistance), dot(blocks, float4(1.0, 1.0, 1.0, 1.0)));
+  }
+  const float4 dynamicTexels =
+      cubeDepth.GatherRed(gatherSampler, float3(gatherUv, (float)(staticSlice + ctx.dynamicSliceOffset)));
+  if (ctx.dynamicSelfClearance <= ctx.selfClearance)
+  {
+    const float4 texels = min(staticTexels, dynamicTexels);
+    const float4 blocks = 1.0 - step(receiverDepthStatic, texels);
+    const float4 blockerDistance = ctx.depth.y / min(texels - ctx.depth.x, -1e-6) * blockerScale;
+    return float2(dot(blocks, blockerDistance), dot(blocks, float4(1.0, 1.0, 1.0, 1.0)));
+  }
+  const float receiverDepthDyn = ctx.depth.x + ctx.depth.y / max(baseDist - ctx.dynamicSelfClearance, ctx.depth.z);
+  const float4 blocksStatic = 1.0 - step(receiverDepthStatic, staticTexels);
+  const float4 blocksDyn = 1.0 - step(receiverDepthDyn, dynamicTexels);
+  const float4 blocks = max(blocksStatic, blocksDyn);
+  const float4 effTexels = min(blocksStatic > 0.5 ? staticTexels : 1.0,
+                               blocksDyn > 0.5 ? dynamicTexels : 1.0);
+  const float4 blockerDistance = ctx.depth.y / min(effTexels - ctx.depth.x, -1e-6) * blockerScale;
   return float2(dot(blocks, blockerDistance), dot(blocks, float4(1.0, 1.0, 1.0, 1.0)));
 }
 
@@ -183,12 +203,20 @@ float FalcomCubeFilterTapOffset(Texture2DArray<float> cubeDepth, SamplerComparis
       ctx.facing < 0.0
           ? max(ctx.facing / min(tapFacing, ctx.facing), 1.0 - maxPullback / max(tapMajor, 1e-6))
           : 1.0;
-  const float receiverDepth = ctx.depth.x + ctx.depth.y / max(planeScale * tapMajor
-                                                              - ctx.biasStep * (1.0 + max(tapDist, ctx.biasOffsetFloor))
-                                                              - ctx.selfClearance, ctx.depth.z);
+  const float baseDist = planeScale * tapMajor - ctx.biasStep * (1.0 + max(tapDist, ctx.biasOffsetFloor));
+  const float receiverDepthStatic = ctx.depth.x + ctx.depth.y / max(baseDist - ctx.selfClearance, ctx.depth.z);
   const uint staticSlice = ctx.slotBaseSlice + tapFace;
-  const float litStatic = cubeDepth.SampleCmpLevelZero(cmpSampler, float3(sampleUv, (float)staticSlice), receiverDepth);
-  const float litDynamic = cubeDepth.SampleCmpLevelZero(cmpSampler, float3(sampleUv, (float)(staticSlice + ctx.dynamicSliceOffset)), receiverDepth);
+  const float litStatic = cubeDepth.SampleCmpLevelZero(cmpSampler, float3(sampleUv, (float)staticSlice), receiverDepthStatic);
+  if (!ctx.sampleDynamic)
+  {
+    return litStatic;
+  }
+  const float receiverDepthDyn =
+      (ctx.dynamicSelfClearance > ctx.selfClearance)
+          ? (ctx.depth.x + ctx.depth.y / max(baseDist - ctx.dynamicSelfClearance, ctx.depth.z))
+          : receiverDepthStatic;
+  const float litDynamic = cubeDepth.SampleCmpLevelZero(
+      cmpSampler, float3(sampleUv, (float)(staticSlice + ctx.dynamicSliceOffset)), receiverDepthDyn);
   return min(litStatic, litDynamic);
 }
 
@@ -298,6 +326,8 @@ float FalcomExtPointShadow(float3 lightPos, float3 worldPos, float3 normal, uint
     ctx.biasStep = texelWorld * biasTexels;
     ctx.biasOffsetFloor = 0.0;
     ctx.selfClearance = 0.0;
+    ctx.sampleDynamic = true;
+    ctx.dynamicSelfClearance = 0.0;
     ctx.depth = depth;
     const bool crossFace = shader_injection_data.ext_point_shadow_cross_face >= 0.5f;
     ctx.nearFaceEdge = false;
@@ -462,14 +492,22 @@ float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBu
         const float3 dPx = (worldX.xyz / worldX.w - worldPos) * signUv.x;
         const float3 dPy = (worldY.xyz / worldY.w - worldPos) * signUv.y;
         const float3 toCam = FalcomCameraWorldPosition() - worldPos;
-        const float maxStep = max(0.05 * length(toCam), 0.05);
+        const float camDist = length(toCam);
+        // World-space span of one screen pixel at camDist (proj_g[1][1] = cot(fovY / 2) in all 4 lighting shaders).
+        const float pxWorld = camDist * max(invVpSize.x, invVpSize.y) * 2.0 / max(abs(proj_g[1][1]), 0.5);
+        const float maxStep = clamp(pxWorld * 4.0, 0.004, 0.05);
         if (dot(dPx, dPx) <= maxStep * maxStep && dot(dPy, dPy) <= maxStep * maxStep)
         {
           const float3 rawGeoN = cross(dPx, dPy);
           if (dot(rawGeoN, rawGeoN) > 1e-12)
           {
-            geoN = normalize(rawGeoN);
-            if (dot(geoN, toCam) < 0.0) geoN = -geoN;
+            float3 candidateGeoN = normalize(rawGeoN);
+            if (dot(candidateGeoN, toCam) < 0.0) candidateGeoN = -candidateGeoN;
+            // Reject depth-discontinuity tilts that disagree with the G-buffer normal by more than 60 degrees.
+            if (dot(candidateGeoN, mrtNormal) >= 0.5)
+            {
+              geoN = candidateGeoN;
+            }
           }
         }
       }
@@ -547,6 +585,9 @@ float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBu
             ctx.biasStep = texelWorld * biasTexels;
             ctx.biasOffsetFloor = 0.0;
             ctx.selfClearance = selfClearance;
+            const float dynClearanceParam = lights.clearance.w;
+            ctx.sampleDynamic = (dynClearanceParam >= -0.5);
+            ctx.dynamicSelfClearance = max(selfClearance, max(dynClearanceParam, 0.0));
             ctx.depth = depth;
             ctx.nearFaceEdge = false;
             ctx.contactFixEnabled = contactFix >= 0.5f;
