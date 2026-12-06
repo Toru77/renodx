@@ -1011,11 +1011,13 @@ void CubeRecordSlotCS(uint3 dispatch_id : SV_DispatchThreadID)
 )hlsl";
 
 // M5.12: per-draw static capture cache entry: the slots CUBE_LAYER_STATIC already holds this draw's geometry in, the
-// frame it was last issued (for bounded pruning) and the rigid mesh key to refresh the dynamic-pass dedup map on a hit.
+// frame it was last issued (for bounded pruning), the rigid mesh key to refresh the dynamic-pass dedup map on a hit, and
+// the camera-pose epoch the G-buffer capture belongs to (0 = epoch-independent, light-view).
 struct StaticCaptureEntry {
   uint64_t captured_mask = 0u;
   uint64_t last_seen_frame = 0u;
   uint64_t mesh_key = 0u;
+  uint32_t captured_epoch = 0u;
 };
 
 struct CubeSlot {
@@ -1694,7 +1696,7 @@ inline uint64_t ComputeDirectGeometryKey(ID3D11DeviceContext* context, const Dra
 
 // Full per-draw static cache key for direct static draws (light-view static: source_tag = 0; G-buffer direct: source_tag = 1).
 // Includes VS hash, VB0/IB pointers+offsets, draw args, and b1 instance CB + first_constant (via Context1 when available).
-// Returns base_key; caller mixes same-frame occurrence (and camera_pose_epoch if G-buffer && occurrence > 0).
+// Returns base_key; caller mixes same-frame occurrence. The camera-pose epoch is matched on the cache entry, not the key.
 inline uint64_t ComputeStaticDirectBaseKey(ID3D11DeviceContext* context, const DrawCall& call,
                                            uint32_t vs_hash, uint32_t source_tag, uint64_t* out_geom_key) {
   const uint64_t geom_key = ComputeDirectGeometryKey(context, call);
@@ -1719,9 +1721,9 @@ inline uint64_t ComputeStaticDirectBaseKey(ID3D11DeviceContext* context, const D
   return key;
 }
 
-// Per-draw static cache key for indirect draws (light-view static indirect: epoch = 0; G-buffer indirect: coarse camera_pose_epoch).
-inline uint64_t ComputeStaticIndirectKey(ID3D11DeviceContext* context, const DrawCall& call,
-                                         uint32_t vs_hash, uint32_t source_tag, uint32_t pose_epoch) {
+// Per-draw static cache key for indirect draws; the camera-pose epoch is matched on the cache entry, not the key.
+inline uint64_t ComputeStaticIndirectKey(ID3D11DeviceContext* context, const DrawCall& call, uint32_t vs_hash,
+                                         uint32_t source_tag) {
   ID3D11Buffer* vb0 = nullptr;
   UINT vb_stride = 0u;
   UINT vb_offset = 0u;
@@ -1745,7 +1747,7 @@ inline uint64_t ComputeStaticIndirectKey(ID3D11DeviceContext* context, const Dra
   key = MixKey64(key, vb_ptr);
   key = MixKey64(key, (static_cast<uint64_t>(vb_offset) << 32u) | vb_stride);
   key = MixKey64(key, ib_ptr);
-  key = MixKey64(key, (static_cast<uint64_t>(ib_offset) << 32u) | pose_epoch);
+  key = MixKey64(key, ib_offset);
   return key;
 }
 
@@ -1810,7 +1812,7 @@ inline uint64_t SelectBudgetedStaticSlots(uint64_t needed_mask, uint64_t draw_tr
 // M5.12: records the slots a static draw actually issued into: the frame budget, each slot's captured-draw count, and the
 // per-draw cache entry (only the slots really rendered, so budget-deferred slots are retried on later frames).
 inline void RecordStaticCaptureIssued(uint64_t draw_key, uint64_t issued_mask, uint64_t draw_tris,
-                                      uint64_t mesh_key = 0u) {
+                                      uint64_t mesh_key = 0u, uint32_t captured_epoch = 0u) {
   if (issued_mask == 0u) return;
   const auto issued_slots = static_cast<uint32_t>(std::popcount(issued_mask));
   g_cube.frame.static_slot_draws_used += issued_slots;
@@ -1819,13 +1821,19 @@ inline void RecordStaticCaptureIssued(uint64_t draw_key, uint64_t issued_mask, u
     g_cube.slots[std::countr_zero(remaining)].static_draws_captured += 1u;
   }
   if (const auto found = g_cube.static_captured_slots.find(draw_key); found != g_cube.static_captured_slots.end()) {
-    found->second.captured_mask |= issued_mask;
+    if (found->second.captured_epoch == captured_epoch) {
+      found->second.captured_mask |= issued_mask;
+    } else {
+      found->second.captured_mask = issued_mask;
+      found->second.captured_epoch = captured_epoch;
+    }
     found->second.last_seen_frame = g_render.frame_serial;
     found->second.mesh_key = mesh_key;
   } else if (g_cube.static_captured_slots.size() < CUBE_MAX_STATIC_CAPTURE_KEYS + 2048u) {
     g_cube.static_captured_slots.emplace(draw_key, StaticCaptureEntry{.captured_mask = issued_mask,
                                                                      .last_seen_frame = g_render.frame_serial,
-                                                                     .mesh_key = mesh_key});
+                                                                     .mesh_key = mesh_key,
+                                                                     .captured_epoch = captured_epoch});
   } else {
     g_cube.frame.static_cache_overflow += 1u;
   }
@@ -1881,7 +1889,9 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
   // other camera, UI, post-process, sky, particle, character, foliage, glass or over-budget draw exits with zero D3D11 calls.
   const uint32_t static_reissue = static_cast<uint32_t>(std::clamp(g_cube_static_reissue, 0.f, 2.f));
   const bool gbuffer_static_budget_ok =
-      (static_reissue == 2u) || (g_cube.frame.static_slot_draws_used < CUBE_STATIC_MAX_SLOT_DRAWS_PER_FRAME);
+      (static_reissue == 2u)
+      || (g_cube.frame.static_slot_draws_used < CUBE_STATIC_MAX_SLOT_DRAWS_PER_FRAME
+          && g_cube.frame.static_slot_tris_used < CUBE_STATIC_MAX_SLOT_TRIS_PER_FRAME);
   const bool gbuffer_static_candidate =
       g_cube.created
       && g_cube_gbuffer_static >= 0.5f
@@ -2178,10 +2188,11 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
         const uint32_t occurrence = g_cube.frame_draw_occurrence[base_key]++;
         draw_key = MixKey64(base_key, occurrence);
       } else {
-        draw_key = ComputeStaticIndirectKey(context, call, vertex.hash, /*source_tag=*/0u, /*pose_epoch=*/0u);
+        draw_key = ComputeStaticIndirectKey(context, call, vertex.hash, /*source_tag=*/0u);
       }
       uint64_t captured_mask = 0u;
-      if (const auto found = g_cube.static_captured_slots.find(draw_key); found != g_cube.static_captured_slots.end()) {
+      if (const auto found = g_cube.static_captured_slots.find(draw_key);
+          found != g_cube.static_captured_slots.end() && found->second.captured_epoch == 0u) {
         captured_mask = found->second.captured_mask;
         found->second.last_seen_frame = g_render.frame_serial;
         // M6.3: a cache hit refreshes the dynamic-pass dedup map, so static-dedup does not decay as the 64-frame rotation
@@ -2383,6 +2394,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     };
     // Step A: cheap cache hit and dynamic-x3 exclusion, before any further D3D11 query.
     uint64_t draw_key = 0u;
+    uint32_t draw_epoch = 0u;
     if (direct) {
       uint64_t geom_key = 0u;
       const uint64_t base_key = ComputeStaticDirectBaseKey(context, call, vertex.hash, /*source_tag=*/1u, &geom_key);
@@ -2394,14 +2406,15 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       const uint32_t occurrence = g_cube.frame_draw_occurrence[base_key]++;
       draw_key = MixKey64(base_key, occurrence);
       if (occurrence > 0u && static_reissue == 1u) {
-        draw_key = MixKey64(draw_key, g_cube.camera_pose_epoch);
+        draw_epoch = g_cube.camera_pose_epoch;
       }
     } else {
-      const uint32_t pose_epoch = (static_reissue == 1u ? g_cube.camera_pose_epoch : 0u);
-      draw_key = ComputeStaticIndirectKey(context, call, vertex.hash, /*source_tag=*/2u, pose_epoch);
+      draw_key = ComputeStaticIndirectKey(context, call, vertex.hash, /*source_tag=*/2u);
+      draw_epoch = (static_reissue == 1u ? g_cube.camera_pose_epoch : 0u);
     }
     uint64_t captured_mask = 0u;
-    if (const auto found = g_cube.static_captured_slots.find(draw_key); found != g_cube.static_captured_slots.end()) {
+    if (const auto found = g_cube.static_captured_slots.find(draw_key);
+        found != g_cube.static_captured_slots.end() && found->second.captured_epoch == draw_epoch) {
       captured_mask = found->second.captured_mask;
       found->second.last_seen_frame = g_render.frame_serial;
     }
@@ -2420,18 +2433,45 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
         return;
       }
     }
-    // Step B: full admission checks on a cache miss.
+    // Step B0: cheap budget and topology gates before the Step B COM state queries.
+    uint64_t draw_tris = CUBE_STATIC_INDIRECT_EST_TRIS_PER_SLOT;
+    uint64_t slot_mask = needed_mask;
+    bool budget_deferred = false;
+    if (!direct && static_reissue < 2u) {
+      slot_mask = SelectBudgetedStaticSlots(needed_mask, draw_tris, CUBE_STATIC_MAX_SLOTS_PER_DRAW, &budget_deferred);
+      if (slot_mask == 0u) {
+        if (budget_deferred) {
+          cube_frame.static_budget_deferred += 1u;
+        }
+        add_gbuffer_cpu_ms();
+        return;
+      }
+    }
     D3D11_PRIMITIVE_TOPOLOGY gbuffer_topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
     context->IAGetPrimitiveTopology(&gbuffer_topology);
-    uint64_t draw_tris = 0u;
+    if (gbuffer_topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+        && gbuffer_topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) {
+      cube_frame.skipped_topology += 1u;
+      add_gbuffer_cpu_ms();
+      return;
+    }
     if (direct) {
       const uint64_t primitives = (gbuffer_topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
                                        ? call.count / 3u
                                        : (call.count >= 3u ? call.count - 2u : 0u));
       draw_tris = primitives * call.instance_count;
-    } else {
-      draw_tris = CUBE_STATIC_INDIRECT_EST_TRIS_PER_SLOT;
+      if (static_reissue < 2u) {
+        slot_mask = SelectBudgetedStaticSlots(needed_mask, draw_tris, CUBE_STATIC_MAX_SLOTS_PER_DRAW, &budget_deferred);
+        if (slot_mask == 0u) {
+          if (budget_deferred) {
+            cube_frame.static_budget_deferred += 1u;
+          }
+          add_gbuffer_cpu_ms();
+          return;
+        }
+      }
     }
+    // Step B: full admission checks on a cache miss with a non-empty budgeted slot mask.
     ID3D11DepthStencilState* game_depth_state = nullptr;
     UINT game_stencil_reference = 0u;
     context->OMGetDepthStencilState(&game_depth_state, &game_stencil_reference);
@@ -2493,10 +2533,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       game_blend_state->Release();
     }
     uint32_t* gbuffer_skip = nullptr;
-    if (gbuffer_topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
-        && gbuffer_topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) {
-      gbuffer_skip = &cube_frame.skipped_topology;
-    } else if (!depth_ok || !blend_ok) {
+    if (!depth_ok || !blend_ok) {
       gbuffer_skip = &cube_frame.gbuffer_static_skipped_depth_blend;
     } else if (game_geometry_shader != nullptr) {
       gbuffer_skip = &cube_frame.skipped_game_geometry_shader;
@@ -2515,13 +2552,8 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       add_gbuffer_cpu_ms();
       return;
     }
-    uint64_t slot_mask = needed_mask;
-    if (static_reissue < 2u) {
-      bool deferred = false;
-      slot_mask = SelectBudgetedStaticSlots(needed_mask, draw_tris, CUBE_STATIC_MAX_SLOTS_PER_DRAW, &deferred);
-      if (deferred) {
-        cube_frame.static_budget_deferred += 1u;
-      }
+    if (budget_deferred) {
+      cube_frame.static_budget_deferred += 1u;
     }
     if (slot_mask == 0u) {
       release_gbuffer_state();
@@ -2619,7 +2651,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     }
     context->GSSetShader(nullptr, nullptr, 0u);
     if (issued_mask != 0u) {
-      RecordStaticCaptureIssued(draw_key, issued_mask, draw_tris);
+      RecordStaticCaptureIssued(draw_key, issued_mask, draw_tris, /*mesh_key=*/0u, draw_epoch);
       cube_frame.gbuffer_static_slot_tris += draw_tris * static_cast<uint64_t>(std::popcount(issued_mask));
       cube_frame.gbuffer_static_reissued += 1u;
     }
@@ -4511,7 +4543,10 @@ inline void OnPresent(
       }
       // M5.12: bounded pruning of the per-draw static capture cache, oldest last-seen entries first.
       if (g_cube.static_captured_slots.size() > CUBE_STATIC_CAPTURE_PRUNE_TRIGGER) {
-        std::erase_if(g_cube.static_captured_slots, [](const auto& entry) { return entry.second.captured_mask == 0u; });
+        std::erase_if(g_cube.static_captured_slots, [](const auto& entry) {
+          return entry.second.captured_mask == 0u
+                 || (entry.second.captured_epoch != 0u && entry.second.captured_epoch != g_cube.camera_pose_epoch);
+        });
         if (g_cube.static_captured_slots.size() > CUBE_STATIC_CAPTURE_PRUNE_TARGET) {
           std::erase_if(g_cube.static_captured_slots, [](const auto& entry) {
             return g_render.frame_serial - entry.second.last_seen_frame > CUBE_STATIC_CAPTURE_STALE_FRAMES;
@@ -4675,19 +4710,16 @@ inline void OnPresent(
       }
       // M5.9c: the static layer is never copied. M5.12: only the slots updated this frame have their dynamic faces cleared,
       // and the lighting shaders read min(static, dynamic), so moving casters stay sharp and static ones keep their faces.
-      uint64_t midframe_static_clears = 0u;
       for (uint32_t slot_index = 0u; slot_index < g_cube.applied.light_budget; ++slot_index) {
         CubeSlot& cube_slot = g_cube.slots[slot_index];
         if (cube_slot.clear_pending) {
           context->ClearDepthStencilView(g_cube.static_slot_views[slot_index], D3D11_CLEAR_DEPTH, 1.f, 0u);
           cube_slot.clear_pending = false;
           cube_slot.static_draws_captured = 0u;
-          midframe_static_clears |= (1ull << slot_index);
           g_cube.dynamic_clear_pending_mask |= (1ull << slot_index);
           g_cube.slot_clears += 1u;
         }
       }
-      ClearStaticCapturedSlots(midframe_static_clears);
 
       const uint64_t budget_mask =
           (g_cube.applied.light_budget >= MAX_CUBE_LIGHTS ? ~0ull : ((1ull << g_cube.applied.light_budget) - 1ull));
