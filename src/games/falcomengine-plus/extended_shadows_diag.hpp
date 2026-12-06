@@ -329,24 +329,24 @@ inline float g_probe_enabled = 0.f;
 inline float g_probe_fanout = 1.f;
 inline float g_probe_group_limit = 0.f;
 inline float g_scene_tag = 0.f;
-inline float g_cube_enabled = 0.f;
+inline float g_cube_enabled = 1.f;
 inline float g_cube_gpu_timing_enabled = 0.f;
 inline float g_cube_preview_enabled = 0.f;
 inline float g_cube_preview_slot = 0.f;
 inline float g_cube_apply_enabled = 1.f;
 inline float g_cube_resolution = 1.f;
-inline float g_cube_light_budget = 16.f;
+inline float g_cube_light_budget = 64.f;
 inline float g_cube_light_clearance = 0.35f;
 inline float g_cube_static_reissue = 1.f;
 // M5.12 Issue 1: capture opaque rigid environment geometry from the camera G-buffer into the static cube layer.
 inline float g_cube_gbuffer_static = 1.f;
 // M5.12 Issue 2: Character Dynamic Shadows mode (0 = Environment Only, 1 = Other Characters Only, 2 = Full Self-Shadow).
-inline float g_cube_char_dynamic_mode = 0.f;
+inline float g_cube_char_dynamic_mode = 1.f;
 
 // Set once at attach by the host: Cube Shadow Maps run only on games whose lighting shaders declare the cube registers.
 inline bool g_cube_supported = false;
 
-inline float g_light_readback = 2.f;
+inline float g_light_readback = 3.f;
 
 // Frames between lamp-buffer readbacks (Light Readback).
 inline uint64_t LightReadbackInterval() {

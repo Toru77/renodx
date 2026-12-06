@@ -384,7 +384,7 @@ ShaderInjectData shader_injection = {
     .fxaa_edge_threshold_min = 0.0625f,
     // �� GTVBAO low-resolution spatial pipeline defaults: Full = existing behavior ��
     .gtvbao_resolution = 0.f,
-    .ext_point_shadow_fade_start = 85.f,
+    .ext_point_shadow_fade_start = 100.f,
     .ext_point_shadow_fade_end = 100.f,
     .gtvbao_upscale_debug = 0.f,
     // �� DOF IS-FAST rotated gather ��
@@ -17924,7 +17924,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCubeEnabled",
         .binding = &falcom_extended_shadows::g_cube_enabled,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
+        .default_value = 1.f,
         .label = "Cube Shadow Maps",
         .section = "Extended Shadows",
         .tooltip = "Renders depth cube maps for up to Local Light Budget nearby point lights from the game's own shadow-caster draws (re-drawn "
@@ -17952,7 +17952,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCubeLightBudget",
         .binding = &falcom_extended_shadows::g_cube_light_budget,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 16.f,
+        .default_value = 64.f,
         .label = "Local Light Budget",
         .section = "Extended Shadows",
         .tooltip = "How many nearby point lights get a cube shadow map at once. Each light adds geometry-shader work to every "
@@ -18019,7 +18019,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowLightReadback",
         .binding = &falcom_extended_shadows::g_light_readback,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 2.f,
+        .default_value = 3.f,
         .label = "Light Readback",
         .section = "Extended Shadows",
         .tooltip = "How often the game's lamp list is copied back to pick the cube lights (and for the diagnostics). More "
@@ -18174,7 +18174,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowPointFadeStart",
         .binding = &shader_injection.ext_point_shadow_fade_start,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 85.f,
+        .default_value = 100.f,
         .label = "Point Shadow Full-Strength Distance",
         .section = "Extended Shadows",
         .tooltip = "Point-light shadows (on surfaces and characters) are at full strength up to this distance from the "
@@ -18223,7 +18223,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "ExtShadowCharDynamicMode",
         .binding = &falcom_extended_shadows::g_cube_char_dynamic_mode,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
+        .default_value = 1.f,
         .label = "Character Dynamic Shadows",
         .section = "Extended Shadows",
         .tooltip = "Which cube layers cast point-light shadows onto characters (environment surfaces always receive full "
