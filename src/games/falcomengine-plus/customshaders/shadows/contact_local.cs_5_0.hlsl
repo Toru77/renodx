@@ -131,10 +131,14 @@ void main(uint2 p : SV_DispatchThreadID)
   const uint slice = (uint)clamp(g_lampCells[tile.x + row].tileDepthInv * -viewZ, 0.0, 7.0);
   const uint cell = min(4607u, slice * 576u + row + tile.x);
 
-  uint lampCount, lampStride;
-  g_lamps.GetDimensions(lampCount, lampStride);
   const uint listPoints = pointsOn ? min(63u, g_lampCells[cell].pointLightCount) : 0u;
   const uint listSpots = spotsOn ? min(63u, g_lampCells[cell].spotLightCount) : 0u;
+  if (listPoints == 0u && listSpots == 0u) {
+    g_outLocal[p] = float4(0.0, kContactDiagNoCandidates / 255.0, 0.0, 1.0);
+    return;
+  }
+  uint lampCount, lampStride;
+  g_lamps.GetDimensions(lampCount, lampStride);
 
   // Candidates: every lamp of the cell that lights P, weighted as the game's loops weight it: luminance of the colour x
   // distance falloff x [cone] x max(NdotL, translucency). The largest kLocalContactMaxLamps are kept in descending order.
@@ -148,11 +152,7 @@ void main(uint2 p : SV_DispatchThreadID)
   float spotSum = 0.0;
   const bool extCubeBound = shader_injection_data.ext_point_shadow_bound >= 0.5f;
   const float extStrength = saturate(shader_injection_data.ext_point_shadow_strength);
-  const float extFadeStart = shader_injection_data.ext_point_shadow_fade_start;
-  const float extDistanceFade = extCubeBound
-      ? (1.0 - smoothstep(extFadeStart, max(shader_injection_data.ext_point_shadow_fade_end, extFadeStart + 0.001),
-                          length(P - FalcomCameraWorldPosition())))
-      : 0.0;
+  const float extDistanceFade = extCubeBound ? FalcomCubeDistanceFade(length(P - FalcomCameraWorldPosition())) : 0.0;
   const bool extCheckCube = extCubeBound && extDistanceFade > 0.0 && extStrength > 0.0;
   uint candidates = 0u;
   [loop] for (uint i = 0u; i < listPoints + listSpots; ++i) {
@@ -185,7 +185,7 @@ void main(uint2 p : SV_DispatchThreadID)
       if (extEncodedSlot == 0) {
         int fallbackSlot;
         extPointCoverage = FalcomExtPointShadowCoverage(
-            FalcomCubeSlotFade(lamp.pos, P, li, extCubeRecordSlot_g, extCubeLights_g, fallbackSlot));
+            FalcomCubeSlotFade(lamp.pos, extDistanceFade, li, extCubeRecordSlot_g, extCubeLights_g, fallbackSlot));
       }
       w *= 1.0 - extPointCoverage;
       if (w <= 0.0) continue;

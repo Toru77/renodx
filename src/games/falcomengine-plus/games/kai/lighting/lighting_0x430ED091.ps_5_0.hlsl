@@ -1979,6 +1979,12 @@ void main(
                                          : shader_injection_data.cs_contact_local_env_spot) > 0.5f;
   const float csLocalPointVis = csLocalPointOn ? 1.0 - csLocalShare.x * csLocalStrength : 1.0;
   const float csLocalSpotVis = csLocalSpotOn ? 1.0 - csLocalShare.y * csLocalStrength : 1.0;
+  const bool extPointDebug = shader_injection_data.ext_point_shadow_debug >= 0.5f;
+  const bool extPointBound = shader_injection_data.ext_point_shadow_bound >= 0.5f;
+  const float extPointCameraDist = extPointBound ? length(r2.xyz - FalcomCameraWorldPosition()) : 0.0;
+  const float extPointDistanceFade = extPointBound ? FalcomCubeDistanceFade(extPointCameraDist) : 0.0;
+  const bool extPointActive =
+      extPointBound && ((extPointDistanceFade > 0.0 && shader_injection_data.ext_point_shadow_strength > 0.0) || extPointDebug);
   if (r19.y != 0) {
     r4.y = lightIndices_g[r5.z].pointLightCount;
     r4.y = min(63, (uint)r4.y);
@@ -2023,10 +2029,11 @@ void main(
         // filter for it, except in the Debug View that shows every matched slot.
         float extPointCoverage = 0.0;
         float extPointVis = 1.0;
-        if ((r10.w != 0.0 && any(r11.xyz != 0.0)) || shader_injection_data.ext_point_shadow_debug >= 0.5f) {
+        if (extPointActive && ((r10.w != 0.0 && any(r11.xyz != 0.0)) || shader_injection_data.ext_point_shadow_debug >= 0.5f)) {
           extPointVis = FalcomExtPointShadow(dynamicLights_g[lightIdx].pos, r2.xyz, cortaoSurfaceN, (uint)lightIdx,
-                                             extCubeRecordSlot_g, extPointRotation, extCubeLights_g, extCubeDepth_g,
-                                             samPoint_s, extCubeCmpSampler_g, extPointShadowDebug, extPointCoverage);
+                                             extCubeRecordSlot_g, extPointRotation, extPointCameraDist, extPointDistanceFade,
+                                             extCubeLights_g, extCubeDepth_g, samPoint_s, extCubeCmpSampler_g,
+                                             extPointShadowDebug, extPointCoverage);
         }
         r11.xyz *= lerp(csLocalPointVis, 1.0, extPointCoverage) * extPointVis;
         // Save light direction before H computation for NdotL
@@ -2224,10 +2231,11 @@ void main(
         // filter for it, except in the Debug View that shows every matched slot.
         float extPointCoverage = 0.0;
         float extPointVis = 1.0;
-        if ((r4.z != 0.0 && any(r10.xyz != 0.0)) || shader_injection_data.ext_point_shadow_debug >= 0.5f) {
+        if (extPointActive && ((r4.z != 0.0 && any(r10.xyz != 0.0)) || shader_injection_data.ext_point_shadow_debug >= 0.5f)) {
           extPointVis = FalcomExtPointShadow(dynamicLights_g[lightIdx].pos, r2.xyz, cortaoSurfaceN, (uint)lightIdx,
-                                             extCubeRecordSlot_g, extPointRotation, extCubeLights_g, extCubeDepth_g,
-                                             samPoint_s, extCubeCmpSampler_g, extPointShadowDebug, extPointCoverage);
+                                             extCubeRecordSlot_g, extPointRotation, extPointCameraDist, extPointDistanceFade,
+                                             extCubeLights_g, extCubeDepth_g, samPoint_s, extCubeCmpSampler_g,
+                                             extPointShadowDebug, extPointCoverage);
         }
         r10.xyz *= lerp(csLocalPointVis, 1.0, extPointCoverage) * extPointVis;
         r10.xyz = r10.xyz * r6.zzz;
