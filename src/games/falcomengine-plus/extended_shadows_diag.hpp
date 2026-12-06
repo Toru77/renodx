@@ -630,6 +630,8 @@ struct GpuTimingSlot {
   bool lighting_timed = false;
   bool local_contact_timed = false;
   bool cube_frame = false;
+  // M6.3: the Point Light Shadows flag this sample was opened under; a toggle discards the straddling samples.
+  bool cube_apply = false;
   bool open = false;
   bool pending = false;
 };
@@ -691,6 +693,9 @@ struct RenderState {
   bool lighting_timing_open = false;
   bool local_contact_timing_open = false;
   GpuTimingStats gpu_timing;
+  // M6.3: the Point Light Shadows flag the last present observed, so a toggle resets Cube on and publishes at once.
+  bool gpu_timing_cube_apply_initialized = false;
+  bool gpu_timing_last_cube_apply = false;
   // M5.10 P6: set while the published snapshot holds data, so turning the panel off clears it once instead of every frame.
   bool published_diag_active = false;
   bool published_gpu_timing_enabled = false;
@@ -1005,11 +1010,12 @@ void CubeRecordSlotCS(uint3 dispatch_id : SV_DispatchThreadID)
 }
 )hlsl";
 
-// M5.12: per-draw static capture cache entry: the slots CUBE_LAYER_STATIC already holds this draw's geometry in, and the
-// frame it was last issued (for bounded pruning).
+// M5.12: per-draw static capture cache entry: the slots CUBE_LAYER_STATIC already holds this draw's geometry in, the
+// frame it was last issued (for bounded pruning) and the rigid mesh key to refresh the dynamic-pass dedup map on a hit.
 struct StaticCaptureEntry {
   uint64_t captured_mask = 0u;
   uint64_t last_seen_frame = 0u;
+  uint64_t mesh_key = 0u;
 };
 
 struct CubeSlot {
@@ -1803,7 +1809,8 @@ inline uint64_t SelectBudgetedStaticSlots(uint64_t needed_mask, uint64_t draw_tr
 
 // M5.12: records the slots a static draw actually issued into: the frame budget, each slot's captured-draw count, and the
 // per-draw cache entry (only the slots really rendered, so budget-deferred slots are retried on later frames).
-inline void RecordStaticCaptureIssued(uint64_t draw_key, uint64_t issued_mask, uint64_t draw_tris) {
+inline void RecordStaticCaptureIssued(uint64_t draw_key, uint64_t issued_mask, uint64_t draw_tris,
+                                      uint64_t mesh_key = 0u) {
   if (issued_mask == 0u) return;
   const auto issued_slots = static_cast<uint32_t>(std::popcount(issued_mask));
   g_cube.frame.static_slot_draws_used += issued_slots;
@@ -1814,9 +1821,11 @@ inline void RecordStaticCaptureIssued(uint64_t draw_key, uint64_t issued_mask, u
   if (const auto found = g_cube.static_captured_slots.find(draw_key); found != g_cube.static_captured_slots.end()) {
     found->second.captured_mask |= issued_mask;
     found->second.last_seen_frame = g_render.frame_serial;
+    found->second.mesh_key = mesh_key;
   } else if (g_cube.static_captured_slots.size() < CUBE_MAX_STATIC_CAPTURE_KEYS + 2048u) {
     g_cube.static_captured_slots.emplace(draw_key, StaticCaptureEntry{.captured_mask = issued_mask,
-                                                                     .last_seen_frame = g_render.frame_serial});
+                                                                     .last_seen_frame = g_render.frame_serial,
+                                                                     .mesh_key = mesh_key});
   } else {
     g_cube.frame.static_cache_overflow += 1u;
   }
@@ -1962,10 +1971,14 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
   }
 
   // Stages a re-issued light-view draw cannot share: the probe and the cube pass both bind their own geometry shader.
+  // M6.3: queried lazily, so a deduplicated or cache-hit draw makes none of these calls.
   bool game_geometry_shader_bound = false;
   bool tessellation_bound = false;
   bool stream_output_bound = false;
-  if (light_view && shadow_candidate && (g_cube.created || frame.probe_frame)) {
+  bool stages_queried = false;
+  const auto query_unsupported_stages = [&]() {
+    if (stages_queried) return;
+    stages_queried = true;
     ID3D11GeometryShader* game_geometry_shader = nullptr;
     context->GSGetShader(&game_geometry_shader, nullptr, nullptr);
     if (game_geometry_shader != nullptr) {
@@ -1990,7 +2003,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       stream_output_bound = true;
       target->Release();
     }
-  }
+  };
 
   if (g_cube.created && light_view && shadow_candidate) {
     const auto cube_start = std::chrono::steady_clock::now();
@@ -2068,14 +2081,12 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
         target_info.array_size > 1u && target_info.resource != 0u && target_info.resource == cube_frame.dynamic_source_resource;
     const bool is_dynamic_target = target_info.array_size > 1u && (is_dynamic_resource || target_info.ever_skinned);
     D3D11_PRIMITIVE_TOPOLOGY cube_topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    context->IAGetPrimitiveTopology(&cube_topology);
     ID3D11PixelShader* game_pixel_shader = nullptr;
-    std::array<ID3D11ClassInstance*, 1> pixel_instances = {};
-    UINT pixel_instance_count = 1u;
-    context->PSGetShader(&game_pixel_shader, pixel_instances.data(), &pixel_instance_count);
-    if (pixel_instances[0] != nullptr) {
-      pixel_instances[0]->Release();
-    }
+    uint64_t slot_mask = 0u;
+    uint64_t draw_key = 0u;
+    uint64_t draw_tris = 0u;
+    // M6.3: zero-D3D11-call rejections first; only a draw that still has a re-issue to make queries the stages, topology
+    // and pixel shader below.
     uint32_t* skipped = nullptr;
     if (!vertex.cube_compatible) {
       skipped = &cube_frame.skipped_incompatible_vs;
@@ -2085,32 +2096,18 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       skipped = &cube_frame.skipped_no_lights;
     } else if (!direct && call.indirect_draw_count != 1u) {
       skipped = &cube_frame.skipped_multi_draw_indirect;
-    } else if (cube_topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && cube_topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) {
-      skipped = &cube_frame.skipped_topology;
-    } else if (game_geometry_shader_bound) {
-      skipped = &cube_frame.skipped_game_geometry_shader;
-    } else if (tessellation_bound) {
-      skipped = &cube_frame.skipped_tessellation;
-    } else if (stream_output_bound) {
-      skipped = &cube_frame.skipped_stream_output;
-    } else if (pixel_instance_count != 0u) {
-      skipped = &cube_frame.skipped_class_instances;
     } else if (!is_dynamic_target && vertex.vs_class != contract::VsClass::Rigid) {
       // Static faces are never wiped: a deforming caster there would leave a permanent trail.
       skipped = &cube_frame.skipped_nonrigid_static_target;
     }
-    uint64_t slot_mask = 0u;
-    uint64_t draw_key = 0u;
-    uint64_t draw_tris = 0u;
     if (skipped != nullptr) {
       *skipped += 1u;
     } else if (is_dynamic_target) {
       // Every dynamic slice receives the same casters: re-issue them only from the elected skinned array view.
-      if (cube_frame.dynamic_source_view == 0u && target_info.ever_skinned) {
-        cube_frame.dynamic_source_view = depth_key;
-        cube_frame.dynamic_source_resource = target_info.resource;
-      }
-      if (depth_key == cube_frame.dynamic_source_view) {
+      const bool electing = cube_frame.dynamic_source_view == 0u && target_info.ever_skinned;
+      if (!electing && depth_key != cube_frame.dynamic_source_view) {
+        cube_frame.dynamic_deduplicated += 1u;
+      } else {
         // M5.12: only the slots OnPresent selected for a dynamic update this frame (<= CUBE_DYNAMIC_MAX_SLOTS_PER_FRAME) are
         // re-issued; far visible slots keep their previous dynamic depth instead of flashing empty.
         slot_mask = g_cube.dynamic_update_mask;
@@ -2132,18 +2129,46 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
           slot_mask &= ~covered_slots;
           if (slot_mask == 0u) {
             cube_frame.dynamic_static_deduplicated += 1u;
-          } else if (g_cube.dynamic_rigid_geom_current.size() < CUBE_MAX_STATIC_MESH_KEYS) {
-            // Issue 1: a moving rigid prop on the dynamic pass must not also be frozen into CUBE_LAYER_STATIC from the
-            // G-buffer, so its geometry-only key excludes it for the next 8 frames.
-            g_cube.dynamic_rigid_geom_current.insert_or_assign(ComputeDirectGeometryKey(context, call), 1u);
           }
         }
-      } else if (target_info.resource != 0u && target_info.resource == cube_frame.dynamic_source_resource) {
-        cube_frame.dynamic_deduplicated += 1u;
-      } else {
-        // Another skinned array resource distinct from dynamic_source_resource (e.g. a spot shadow array carrying skinned
-        // draws): deduplicate against dynamic_source_view so characters aren't re-issued twice.
-        cube_frame.dynamic_deduplicated += 1u;
+        if (electing || slot_mask != 0u) {
+          query_unsupported_stages();
+          context->IAGetPrimitiveTopology(&cube_topology);
+          std::array<ID3D11ClassInstance*, 1> pixel_instances = {};
+          UINT pixel_instance_count = 1u;
+          context->PSGetShader(&game_pixel_shader, pixel_instances.data(), &pixel_instance_count);
+          if (pixel_instances[0] != nullptr) {
+            pixel_instances[0]->Release();
+          }
+          if (cube_topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+              && cube_topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) {
+            skipped = &cube_frame.skipped_topology;
+          } else if (game_geometry_shader_bound) {
+            skipped = &cube_frame.skipped_game_geometry_shader;
+          } else if (tessellation_bound) {
+            skipped = &cube_frame.skipped_tessellation;
+          } else if (stream_output_bound) {
+            skipped = &cube_frame.skipped_stream_output;
+          } else if (pixel_instance_count != 0u) {
+            skipped = &cube_frame.skipped_class_instances;
+          }
+          if (skipped != nullptr) {
+            *skipped += 1u;
+            slot_mask = 0u;
+          } else {
+            if (electing) {
+              cube_frame.dynamic_source_view = depth_key;
+              cube_frame.dynamic_source_resource = target_info.resource;
+            }
+            // Issue 1: a moving rigid prop on the dynamic pass must not also be frozen into CUBE_LAYER_STATIC from the
+            // G-buffer, so its geometry-only key excludes it for the next 8 frames. Recorded only for a draw that is
+            // actually re-issued, so a rejected draw still reaches the static capture.
+            if (direct && vertex.vs_class == contract::VsClass::Rigid && slot_mask != 0u
+                && g_cube.dynamic_rigid_geom_current.size() < CUBE_MAX_STATIC_MESH_KEYS) {
+              g_cube.dynamic_rigid_geom_current.insert_or_assign(ComputeDirectGeometryKey(context, call), 1u);
+            }
+          }
+        }
       }
     } else {
       // M5.12: the per-draw static cache decides which visible slots still lack this draw's geometry. Draws fully captured
@@ -2159,6 +2184,17 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       if (const auto found = g_cube.static_captured_slots.find(draw_key); found != g_cube.static_captured_slots.end()) {
         captured_mask = found->second.captured_mask;
         found->second.last_seen_frame = g_render.frame_serial;
+        // M6.3: a cache hit refreshes the dynamic-pass dedup map, so static-dedup does not decay as the 64-frame rotation
+        // ages out captures that are still valid.
+        if (direct && vertex.vs_class == contract::VsClass::Rigid && found->second.mesh_key != 0u && captured_mask != 0u) {
+          const uint64_t mesh_key = found->second.mesh_key;
+          auto entry = g_cube.static_mesh_current.find(mesh_key);
+          if (entry != g_cube.static_mesh_current.end()) {
+            entry->second |= captured_mask;
+          } else if (g_cube.static_mesh_current.size() < CUBE_MAX_STATIC_MESH_KEYS) {
+            g_cube.static_mesh_current.emplace(mesh_key, captured_mask);
+          }
+        }
       }
       // Issue 1: only visible slots burn in; stale out-of-view exterior slots must not feed newly entered room targets.
       uint64_t candidate_mask = g_cube.visible_slot_mask;
@@ -2166,11 +2202,37 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
         const uint32_t slot_index = static_cast<uint32_t>(std::countr_zero(remaining));
         if (g_cube.slots[slot_index].clear_pending) candidate_mask &= ~(1ull << slot_index);
       }
+      uint64_t needed_mask = candidate_mask;
       if (static_reissue < 2u) {
-        const uint64_t needed_mask = candidate_mask & ~captured_mask;
+        needed_mask = candidate_mask & ~captured_mask;
         if (needed_mask == 0u) {
           cube_frame.static_cache_hits += 1u;
           cube_frame.static_settled += 1u;
+        }
+      }
+      if (needed_mask != 0u) {
+        query_unsupported_stages();
+        context->IAGetPrimitiveTopology(&cube_topology);
+        std::array<ID3D11ClassInstance*, 1> pixel_instances = {};
+        UINT pixel_instance_count = 1u;
+        context->PSGetShader(&game_pixel_shader, pixel_instances.data(), &pixel_instance_count);
+        if (pixel_instances[0] != nullptr) {
+          pixel_instances[0]->Release();
+        }
+        if (cube_topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+            && cube_topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) {
+          skipped = &cube_frame.skipped_topology;
+        } else if (game_geometry_shader_bound) {
+          skipped = &cube_frame.skipped_game_geometry_shader;
+        } else if (tessellation_bound) {
+          skipped = &cube_frame.skipped_tessellation;
+        } else if (stream_output_bound) {
+          skipped = &cube_frame.skipped_stream_output;
+        } else if (pixel_instance_count != 0u) {
+          skipped = &cube_frame.skipped_class_instances;
+        }
+        if (skipped != nullptr) {
+          *skipped += 1u;
         } else {
           if (direct) {
             const uint64_t primitives = (cube_topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
@@ -2180,22 +2242,16 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
           } else {
             draw_tris = CUBE_STATIC_INDIRECT_EST_TRIS_PER_SLOT;
           }
-          bool deferred = false;
-          slot_mask =
-              SelectBudgetedStaticSlots(needed_mask, draw_tris, CUBE_STATIC_MAX_SLOTS_PER_DRAW, &deferred);
-          if (deferred) {
-            cube_frame.static_budget_deferred += 1u;
+          if (static_reissue < 2u) {
+            bool deferred = false;
+            slot_mask =
+                SelectBudgetedStaticSlots(needed_mask, draw_tris, CUBE_STATIC_MAX_SLOTS_PER_DRAW, &deferred);
+            if (deferred) {
+              cube_frame.static_budget_deferred += 1u;
+            }
+          } else {
+            slot_mask = candidate_mask;
           }
-        }
-      } else {
-        slot_mask = candidate_mask;
-        if (direct) {
-          const uint64_t primitives = (cube_topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
-                                           ? call.count / 3u
-                                           : (call.count >= 3u ? call.count - 2u : 0u));
-          draw_tris = primitives * call.instance_count;
-        } else {
-          draw_tris = CUBE_STATIC_INDIRECT_EST_TRIS_PER_SLOT;
         }
       }
     }
@@ -2297,11 +2353,12 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
         cube_frame.dynamic_reissued += 1u;
       } else {
         cube_frame.static_reissued += 1u;
-        RecordStaticCaptureIssued(draw_key, slot_mask, draw_tris);
+        const bool rigid_direct = direct && vertex.vs_class == contract::VsClass::Rigid;
+        const uint64_t mesh_key = (rigid_direct ? ComputeDirectMeshKey(context, call, vertex.hash, true) : 0u);
+        RecordStaticCaptureIssued(draw_key, slot_mask, draw_tris, mesh_key);
         cube_frame.static_light_view_slot_tris += draw_tris * static_cast<uint64_t>(std::popcount(slot_mask));
         // The slots this rigid mesh now occupies in CUBE_LAYER_STATIC: the dynamic x3 pass skips them.
-        if (direct && vertex.vs_class == contract::VsClass::Rigid) {
-          const uint64_t mesh_key = ComputeDirectMeshKey(context, call, vertex.hash, true);
+        if (rigid_direct) {
           auto entry = g_cube.static_mesh_current.find(mesh_key);
           if (entry != g_cube.static_mesh_current.end()) {
             entry->second |= slot_mask;
@@ -2321,6 +2378,9 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
   if (gbuffer_static_candidate && gbuffer_draw) {
     const auto cube_start = std::chrono::steady_clock::now();
     auto& cube_frame = g_cube.frame;
+    const auto add_gbuffer_cpu_ms = [&cube_frame, cube_start]() {
+      cube_frame.cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cube_start).count();
+    };
     // Step A: cheap cache hit and dynamic-x3 exclusion, before any further D3D11 query.
     uint64_t draw_key = 0u;
     if (direct) {
@@ -2328,6 +2388,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       const uint64_t base_key = ComputeStaticDirectBaseKey(context, call, vertex.hash, /*source_tag=*/1u, &geom_key);
       if (g_cube.dynamic_rigid_geom_current.contains(geom_key) || g_cube.dynamic_rigid_geom_previous.contains(geom_key)) {
         cube_frame.gbuffer_static_skipped_dynamic_x3 += 1u;
+        add_gbuffer_cpu_ms();
         return;
       }
       const uint32_t occurrence = g_cube.frame_draw_occurrence[base_key]++;
@@ -2355,6 +2416,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       if (needed_mask == 0u) {
         cube_frame.gbuffer_static_cache_hits += 1u;
         cube_frame.static_cache_hits += 1u;
+        add_gbuffer_cpu_ms();
         return;
       }
     }
@@ -2450,6 +2512,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     if (gbuffer_skip != nullptr) {
       *gbuffer_skip += 1u;
       release_gbuffer_state();
+      add_gbuffer_cpu_ms();
       return;
     }
     uint64_t slot_mask = needed_mask;
@@ -2462,6 +2525,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     }
     if (slot_mask == 0u) {
       release_gbuffer_state();
+      add_gbuffer_cpu_ms();
       return;
     }
     // Step C: save state, re-issue the draw through CubeFanoutCameraGS in <=32-slot chunks, restore exactly.
@@ -2558,7 +2622,6 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       RecordStaticCaptureIssued(draw_key, issued_mask, draw_tris);
       cube_frame.gbuffer_static_slot_tris += draw_tris * static_cast<uint64_t>(std::popcount(issued_mask));
       cube_frame.gbuffer_static_reissued += 1u;
-      cube_frame.cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cube_start).count();
     }
     release_gbuffer_state();
     if (game_rasterizer != nullptr) {
@@ -2569,6 +2632,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
         constant_buffer->Release();
       }
     }
+    add_gbuffer_cpu_ms();
   }
   if (!g_render.diagnostics) return;
 
@@ -2784,6 +2848,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     probe.skipped_multi_draw_indirect += 1u;
     return;
   }
+  query_unsupported_stages();
   if (game_geometry_shader_bound) {
     probe.skipped_game_geometry_shader += 1u;
     return;
@@ -3704,6 +3769,16 @@ inline void OnPresent(
             if (light.shadowmap_index >= 0 || light.color_max <= 0.f || !std::isfinite(light.radius)
                 || light.radius <= 2.f * std::max(CUBE_MIN_NEAR, g_cube.applied.light_clearance)
                 || !std::isfinite(light.distance)) continue;
+            // M6.3: co-located lamps share one slot; the merged radius and colour feed the sort key below.
+            const auto co_located = std::ranges::find_if(candidates, [&](const ListedLight& candidate) {
+              return std::hypot(candidate.position[0] - light.position[0], candidate.position[1] - light.position[1],
+                                candidate.position[2] - light.position[2]) <= CUBE_MATCH_DISTANCE;
+            });
+            if (co_located != candidates.end()) {
+              co_located->radius = std::max(co_located->radius, light.radius);
+              co_located->color_max = std::max(co_located->color_max, light.color_max);
+              continue;
+            }
             candidates.push_back(light);
             candidates.back().distance = std::hypot(light.position[0] - ranking_camera[0], light.position[1] - ranking_camera[1],
                                                     light.position[2] - ranking_camera[2]);
@@ -3795,6 +3870,11 @@ inline void OnPresent(
           }
           const auto budget_end = g_cube.slots.begin() + g_cube.applied.light_budget;
           for (const auto& light : candidates) {
+            // M6.3: a lamp already inside CUBE_MATCH_DISTANCE of an active slot must not take a second slot.
+            const bool matches_active_slot = std::ranges::any_of(g_cube.slots.begin(), budget_end, [&](const CubeSlot& cube_slot) {
+              return cube_slot.active && distance_to(light, cube_slot) <= CUBE_MATCH_DISTANCE;
+            });
+            if (matches_active_slot) continue;
             auto target_slot = std::ranges::find(g_cube.slots.begin(), budget_end, false, &CubeSlot::active);
             if (target_slot == budget_end) {
               // Full budget: the slot with the largest gap (missed longest on a tie) gives way to a light whose gap is at least
@@ -4725,6 +4805,7 @@ inline void OnPresent(
   // Cube GPU Timing: closes the sampled frame after cube maintenance, reads finished samples without waiting and opens a
   // sample every GPU_TIMING_INTERVAL frames.
   auto& gpu_timing = g_render.gpu_timing;
+  const bool cube_apply = g_cube_apply_enabled >= 0.5f;
   auto& closing_gpu_slot = g_render.gpu_timing_slots[g_render.gpu_timing_slot];
   if (closing_gpu_slot.open) {
     if (g_render.span_open) {
@@ -4739,8 +4820,19 @@ inline void OnPresent(
     g_render.lighting_timing_open = false;
     g_render.local_contact_timing_open = false;
   }
+  // M6.3: Point Light Shadows changes what the Cube on samples measure, so drop the straddling samples and publish at once.
+  if (g_render.gpu_timing_cube_apply_initialized && g_render.gpu_timing_last_cube_apply != cube_apply) {
+    gpu_timing.cube_on = GpuTimingSeries{};
+    force_publish = true;
+  }
+  g_render.gpu_timing_cube_apply_initialized = true;
+  g_render.gpu_timing_last_cube_apply = cube_apply;
   for (auto& gpu_slot : g_render.gpu_timing_slots) {
     if (!gpu_slot.pending) continue;
+    if (gpu_slot.cube_apply != cube_apply) {
+      gpu_slot.pending = false;
+      continue;
+    }
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint = {};
     const HRESULT disjoint_result = context->GetData(gpu_slot.disjoint, &disjoint, sizeof(disjoint), D3D11_ASYNC_GETDATA_DONOTFLUSH);
     if (disjoint_result == S_FALSE) continue;
@@ -4833,12 +4925,13 @@ inline void OnPresent(
       g_render.lighting_timing_open = false;
       g_render.local_contact_timing_open = false;
       opening_gpu_slot.cube_frame = g_cube.created;
+      opening_gpu_slot.cube_apply = cube_apply;
       context->Begin(opening_gpu_slot.disjoint);
       context->End(opening_gpu_slot.frame_begin);
       opening_gpu_slot.open = true;
     }
   }
-  if (want_gpu_timing && (g_render.frame_serial % PUBLISH_INTERVAL) == 1u) {
+  if (want_gpu_timing && (force_publish || (g_render.frame_serial % PUBLISH_INTERVAL) == 1u)) {
     std::unique_lock lock(g_gpu_timing_published.mutex);
     g_gpu_timing_published.enabled = true;
     g_gpu_timing_published.stats = gpu_timing;
