@@ -479,9 +479,54 @@ float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBu
   const uint cell = min(slice * 576u + row + tile.x, 4607u);
   const uint pointCount = min(cells[cell].pointLightCount, 63u);
   if (pointCount == 0u) return 1.0;
-  bool normalsDecoded = false;
-  float3 mrtNormal = 0.0;
-  float3 geoN = 0.0;
+  // G-buffer normal bits: x = (azimuth / pi + 1) * 32767.5, y = (z + 1) * 32767.5, as the lighting shaders decode them.
+  const float2 encoded = (float2)normalBits * 3.05180438e-05 - 1.0;
+  float sinAzimuth;
+  float cosAzimuth;
+  sincos(3.14159274 * encoded.x, sinAzimuth, cosAzimuth);
+  const float sinPolar = sqrt(saturate(1.0 - encoded.y * encoded.y));
+  const float3 mrtNormal = float3(cosAzimuth * sinPolar, sinAzimuth * sinPolar, encoded.y);
+  // The smaller-delta neighbour on each axis feeds the geometric normal, so a normal map does not bend the cube lookup;
+  // sky neighbours, a degenerate homogeneous W and depths that jump (silhouettes, edges) fall back to the G-buffer normal.
+  float3 geoN = mrtNormal;
+  {
+    const bool useRight = abs(neighborDepths.y - centerDepth) < abs(neighborDepths.x - centerDepth);
+    const bool useDown = abs(neighborDepths.w - centerDepth) < abs(neighborDepths.z - centerDepth);
+    const float depthX = (useRight ? neighborDepths.y : neighborDepths.x);
+    const float depthY = (useDown ? neighborDepths.w : neighborDepths.z);
+    const float2 signUv = float2((useRight ? 1.0 : -1.0), (useDown ? 1.0 : -1.0));
+    if (depthX > 0.0 && depthY > 0.0)
+    {
+      const float4 clipX = float4((viewportUv + float2(signUv.x * invVpSize.x, 0.0)) * float2(2.0, -2.0) + float2(-1.0, 1.0),
+                                  depthX, 1.0);
+      const float4 clipY = float4((viewportUv + float2(0.0, signUv.y * invVpSize.y)) * float2(2.0, -2.0) + float2(-1.0, 1.0),
+                                  depthY, 1.0);
+      const float4 worldX = mul(clipX, viewProjInv_g);
+      const float4 worldY = mul(clipY, viewProjInv_g);
+      if (abs(worldX.w) > 1e-6 && abs(worldY.w) > 1e-6)
+      {
+        const float3 dPx = (worldX.xyz / worldX.w - worldPos) * signUv.x;
+        const float3 dPy = (worldY.xyz / worldY.w - worldPos) * signUv.y;
+        // World-space span of one screen pixel at camDist (proj_g[1][1] = cot(fovY / 2) in all 4 lighting shaders).
+        const float pxWorld = camDist * max(invVpSize.x, invVpSize.y) * 2.0 / max(abs(proj_g[1][1]), 0.5);
+        const float maxStep = clamp(pxWorld * 4.0, 0.004, 0.05);
+        if (dot(dPx, dPx) <= maxStep * maxStep && dot(dPy, dPy) <= maxStep * maxStep)
+        {
+          const float3 rawGeoN = cross(dPx, dPy);
+          if (dot(rawGeoN, rawGeoN) > 1e-12)
+          {
+            float3 candidateGeoN = normalize(rawGeoN);
+            if (dot(candidateGeoN, toCam) < 0.0) candidateGeoN = -candidateGeoN;
+            // Reject depth-discontinuity tilts that disagree with the G-buffer normal by more than 60 degrees.
+            if (dot(candidateGeoN, mrtNormal) >= 0.5)
+            {
+              geoN = candidateGeoN;
+            }
+          }
+        }
+      }
+    }
+  }
   const float biasTexels = max(shader_injection_data.ext_char_point_shadow_bias, 0.0);
   const float blurRadius = max(shader_injection_data.ext_char_point_shadow_blur_radius, 0.0);
   const float lightSize = max(shader_injection_data.ext_char_point_shadow_light_size, 0.0);
@@ -512,58 +557,6 @@ float3 FalcomExtCharPointShadow(StructuredBuffer<LightParam> lamps, StructuredBu
       debugAccum.rgb += kFalcomCubeSlotColors[(uint)slot & 7u] * 0.5;
       if (charStrength > 0.0 && lights.preview.y > 0u && shadowFade > 0.0)
       {
-        if (!normalsDecoded)
-        {
-          // G-buffer normal bits: x = (azimuth / pi + 1) * 32767.5, y = (z + 1) * 32767.5, as the lighting shaders decode them.
-          const float2 encoded = (float2)normalBits * 3.05180438e-05 - 1.0;
-          float sinAzimuth;
-          float cosAzimuth;
-          sincos(3.14159274 * encoded.x, sinAzimuth, cosAzimuth);
-          const float sinPolar = sqrt(saturate(1.0 - encoded.y * encoded.y));
-          mrtNormal = float3(cosAzimuth * sinPolar, sinAzimuth * sinPolar, encoded.y);
-          // The smaller-delta neighbour on each axis feeds the geometric normal, so a normal map does not bend the cube lookup;
-          // sky neighbours, a degenerate homogeneous W and depths that jump (silhouettes, edges) fall back to the G-buffer normal.
-          geoN = mrtNormal;
-          {
-            const bool useRight = abs(neighborDepths.y - centerDepth) < abs(neighborDepths.x - centerDepth);
-            const bool useDown = abs(neighborDepths.w - centerDepth) < abs(neighborDepths.z - centerDepth);
-            const float depthX = (useRight ? neighborDepths.y : neighborDepths.x);
-            const float depthY = (useDown ? neighborDepths.w : neighborDepths.z);
-            const float2 signUv = float2((useRight ? 1.0 : -1.0), (useDown ? 1.0 : -1.0));
-            if (depthX > 0.0 && depthY > 0.0)
-            {
-              const float4 clipX = float4((viewportUv + float2(signUv.x * invVpSize.x, 0.0)) * float2(2.0, -2.0) + float2(-1.0, 1.0),
-                                          depthX, 1.0);
-              const float4 clipY = float4((viewportUv + float2(0.0, signUv.y * invVpSize.y)) * float2(2.0, -2.0) + float2(-1.0, 1.0),
-                                          depthY, 1.0);
-              const float4 worldX = mul(clipX, viewProjInv_g);
-              const float4 worldY = mul(clipY, viewProjInv_g);
-              if (abs(worldX.w) > 1e-6 && abs(worldY.w) > 1e-6)
-              {
-                const float3 dPx = (worldX.xyz / worldX.w - worldPos) * signUv.x;
-                const float3 dPy = (worldY.xyz / worldY.w - worldPos) * signUv.y;
-                // World-space span of one screen pixel at camDist (proj_g[1][1] = cot(fovY / 2) in all 4 lighting shaders).
-                const float pxWorld = camDist * max(invVpSize.x, invVpSize.y) * 2.0 / max(abs(proj_g[1][1]), 0.5);
-                const float maxStep = clamp(pxWorld * 4.0, 0.004, 0.05);
-                if (dot(dPx, dPx) <= maxStep * maxStep && dot(dPy, dPy) <= maxStep * maxStep)
-                {
-                  const float3 rawGeoN = cross(dPx, dPy);
-                  if (dot(rawGeoN, rawGeoN) > 1e-12)
-                  {
-                    float3 candidateGeoN = normalize(rawGeoN);
-                    if (dot(candidateGeoN, toCam) < 0.0) candidateGeoN = -candidateGeoN;
-                    // Reject depth-discontinuity tilts that disagree with the G-buffer normal by more than 60 degrees.
-                    if (dot(candidateGeoN, mrtNormal) >= 0.5)
-                    {
-                      geoN = candidateGeoN;
-                    }
-                  }
-                }
-              }
-            }
-          }
-          normalsDecoded = true;
-        }
         const float4 light = lights.position_radius[slot];
         const float4 depth = lights.depth[slot];
         const float invResolution = 1.0 / resolution;
