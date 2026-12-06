@@ -635,6 +635,8 @@ struct GpuTimingSlot {
   std::array<ID3D11Query*, MAX_SHADOW_SPANS> span_begin = {};
   std::array<ID3D11Query*, MAX_SHADOW_SPANS> span_end = {};
   uint32_t span_count = 0u;
+  // M6.8: the frame this sample covers; its result backfills that frame's hitch record.
+  uint64_t frame_serial = 0u;
   bool span_overflow = false;
   bool maintenance_timed = false;
   bool lighting_timed = false;
@@ -649,9 +651,11 @@ struct GpuTimingSlot {
 struct GpuTimingSeries {
   uint32_t samples = 0u;
   float frame_ms_ema = 0.f;
+  float frame_ms_peak = 0.f;
   float shadow_ms_ema = 0.f;
   float shadow_ms_peak = 0.f;
   float maintenance_ms_ema = 0.f;
+  float maintenance_ms_peak = 0.f;
   float lighting_ms_ema = 0.f;
   float local_contact_ms_ema = 0.f;
   uint32_t lighting_samples = 0u;
@@ -670,6 +674,73 @@ struct GpuTimingPublishedState {
   bool enabled = false;
   GpuTimingStats stats;
   uint64_t version = 0u;
+};
+
+inline constexpr uint32_t CUBE_HITCH_LOG_COUNT = 8u;
+inline constexpr uint32_t CUBE_HITCH_WARMUP_FRAMES = 8u;
+inline constexpr uint32_t CUBE_HITCH_STATIC_REFILL_MIN_DRAWS = 32u;
+inline constexpr uint64_t CUBE_HITCH_STATIC_REFILL_MIN_TRIS = 100000u;
+
+enum CubeHitchReason : uint32_t {
+  HITCH_REASON_NONE = 0u,
+  HITCH_REASON_REBUILD = 1u << 0u,
+  HITCH_REASON_PROMOTED_PURGE = 1u << 1u,
+  HITCH_REASON_EVICTION = 1u << 2u,
+  HITCH_REASON_SOFT_REFRESH = 1u << 3u,
+  HITCH_REASON_STATIC_REFILL = 1u << 4u,
+  HITCH_REASON_SWEEP = 1u << 5u,
+  HITCH_REASON_PRUNE = 1u << 6u,
+  HITCH_REASON_GAME_OR_EXT = 1u << 7u,
+};
+
+struct CubeHitchRecord {
+  uint64_t frame_serial = 0u;
+  float wall_ms = 0.f;
+  float present_cpu_ms = 0.f;
+  float draw_cpu_ms = 0.f;
+  float rebuild_ms = 0.f;
+  float map_walk_ms = 0.f;
+  uint32_t evictions = 0u;
+  uint32_t assignment_changes = 0u;
+  uint32_t soft_refreshes = 0u;
+  uint32_t static_slot_draws = 0u;
+  uint64_t static_light_view_tris = 0u;
+  uint64_t gbuffer_static_tris = 0u;
+  uint64_t dynamic_slot_tris = 0u;
+  uint32_t deferred = 0u;
+  uint32_t static_clears = 0u;
+  uint32_t dynamic_clears = 0u;
+  bool sweep_ran = false;
+  bool prune_ran = false;
+  bool gpu_valid = false;
+  float gpu_frame_ms = 0.f;
+  float gpu_span_ms = 0.f;
+  float gpu_maint_ms = 0.f;
+  uint32_t reason_mask = HITCH_REASON_NONE;
+};
+
+struct CubeHitchFrameScratch {
+  double rebuild_ms = 0.0;
+  double map_walk_ms = 0.0;
+  uint32_t evictions = 0u;
+  uint32_t assignment_changes = 0u;
+  uint32_t soft_refreshes = 0u;
+  uint32_t static_clears = 0u;
+  uint32_t dynamic_clears = 0u;
+  bool rebuilt = false;
+  bool promoted_purge = false;
+  bool sweep_ran = false;
+  bool prune_ran = false;
+};
+
+struct CubeHitchLog {
+  std::array<CubeHitchRecord, CUBE_HITCH_LOG_COUNT> records = {};
+  uint32_t count = 0u;
+  uint64_t frames_observed = 0u;
+  uint32_t warmup_remaining = CUBE_HITCH_WARMUP_FRAMES;
+  std::chrono::steady_clock::time_point last_present_end = {};
+  bool last_present_valid = false;
+  bool publish_pending = false;
 };
 
 struct RenderState {
@@ -709,6 +780,8 @@ struct RenderState {
   // M5.10 P6: set while the published snapshot holds data, so turning the panel off clears it once instead of every frame.
   bool published_diag_active = false;
   bool published_gpu_timing_enabled = false;
+  CubeHitchLog hitch_log;
+  CubeHitchFrameScratch hitch_frame;
 };
 
 inline RenderState g_render;
@@ -1262,6 +1335,9 @@ struct CubeSnapshot {
   size_t static_cache_entries = 0u;
   uint32_t static_slot_refreshes = 0u;
   float static_slot_refreshes_per_sec = 0.f;
+  std::array<CubeHitchRecord, CUBE_HITCH_LOG_COUNT> hitches = {};
+  uint32_t hitch_count = 0u;
+  uint64_t hitch_frames_observed = 0u;
 };
 
 struct CubePublishedState {
@@ -1779,6 +1855,7 @@ enum class StaticCaptureClearScope : uint8_t {
 
 inline void ClearStaticCapturedSlots(uint64_t cleared_slot_mask, StaticCaptureClearScope scope) {
   if (cleared_slot_mask == 0u) return;
+  const auto walk_start = std::chrono::steady_clock::now();
   const uint64_t keep_mask = ~cleared_slot_mask;
   const bool gbuffer_only = (scope == StaticCaptureClearScope::GBUFFER_ONLY);
   for (auto& [key, entry] : g_cube.static_captured_slots) {
@@ -1786,7 +1863,11 @@ inline void ClearStaticCapturedSlots(uint64_t cleared_slot_mask, StaticCaptureCl
     entry.captured_mask &= keep_mask;
   }
   std::erase_if(g_cube.static_captured_slots, [](const auto& entry) { return entry.second.captured_mask == 0u; });
-  if (gbuffer_only) return;
+  if (gbuffer_only) {
+    g_render.hitch_frame.map_walk_ms +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - walk_start).count();
+    return;
+  }
   for (auto& [key, mask] : g_cube.static_mesh_current) {
     mask &= keep_mask;
   }
@@ -1795,6 +1876,8 @@ inline void ClearStaticCapturedSlots(uint64_t cleared_slot_mask, StaticCaptureCl
     mask &= keep_mask;
   }
   std::erase_if(g_cube.static_mesh_previous, [](const auto& entry) { return entry.second == 0u; });
+  g_render.hitch_frame.map_walk_ms +=
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - walk_start).count();
 }
 
 // M5.12: how many of needed_mask's slots this draw may issue under the per-frame static amortization budget. Slots beyond the
@@ -2104,6 +2187,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     // skinned caster arrived, purge the rigid captures in CUBE_LAYER_STATIC and the per-draw cache so dynamic rigid casters
     // are never permanently deduplicated against a stale frame-1 capture.
     if (promoted_to_skinned && target_info.array_size > 1u) {
+      g_render.hitch_frame.promoted_purge = true;
       const uint64_t promoted_resource = target_info.resource;
       if (promoted_resource != 0u) {
         for (auto& sibling : g_cube.targets) {
@@ -3559,6 +3643,8 @@ inline void OnPresent(
     g_render.timing = TimingStats{};
     g_cube.timing = CubeTimingStats{};
     g_render.gpu_timing = GpuTimingStats{};
+    g_render.hitch_log = CubeHitchLog{};
+    g_render.hitch_frame = CubeHitchFrameScratch{};
     g_cube.rate_epoch_time = present_start;
     g_cube.rate_epoch_initialized = true;
     g_cube.rate_epoch_slot_clears = g_cube.slot_clears;
@@ -3943,6 +4029,7 @@ inline void OnPresent(
               cube_slot.fade = fade;
               candidates.erase(moved);
               assignment_changed = true;
+              g_render.hitch_frame.assignment_changes += 1u;
               cleared_slots_this_present |= (1ull << slot_index);
               g_cube.dynamic_clear_pending_mask |= (1ull << slot_index);
               continue;
@@ -3952,6 +4039,7 @@ inline void OnPresent(
               cube_slot = CubeSlot{};
               g_cube.releases += 1u;
               assignment_changed = true;
+              g_render.hitch_frame.assignment_changes += 1u;
               cleared_slots_this_present |= (1ull << slot_index);
               g_cube.dynamic_clear_pending_mask |= (1ull << slot_index);
               continue;
@@ -3964,6 +4052,7 @@ inline void OnPresent(
               cube_slot = CubeSlot{};
               g_cube.stale_releases += 1u;
               assignment_changed = true;
+              g_render.hitch_frame.assignment_changes += 1u;
               cleared_slots_this_present |= (1ull << slot_index);
               g_cube.dynamic_clear_pending_mask |= (1ull << slot_index);
               continue;
@@ -3988,12 +4077,14 @@ inline void OnPresent(
               });
               if (gap(light.distance, light.radius) + CUBE_REPLACE_MARGIN >= gap(target_slot->distance, target_slot->radius)) break;
               g_cube.evictions += 1u;
+              g_render.hitch_frame.evictions += 1u;
             }
             *target_slot = assigned_slot(light);
             const auto target_index = static_cast<uint32_t>(std::distance(g_cube.slots.begin(), target_slot));
             cleared_slots_this_present |= (1ull << target_index);
             g_cube.dynamic_clear_pending_mask |= (1ull << target_index);
             assignment_changed = true;
+            g_render.hitch_frame.assignment_changes += 1u;
           }
           if (assignment_changed) {
             g_cube.slots_changed = true;
@@ -4124,6 +4215,7 @@ inline void OnPresent(
             cube_slot.gbuffer_refresh_pending = true;
             soft_refreshed_slots_this_present |= (1ull << candidate.slot_index);
             g_cube.static_slot_refreshes += 1u;
+            g_render.hitch_frame.soft_refreshes += 1u;
           }
           ClearStaticCapturedSlots(cleared_slots_this_present, StaticCaptureClearScope::ALL);
           ClearStaticCapturedSlots(soft_refreshed_slots_this_present, StaticCaptureClearScope::GBUFFER_ONLY);
@@ -4234,11 +4326,22 @@ inline void OnPresent(
   }
 
   // Extended Shadows M1: cube resources, timing, preview and per-frame layer maintenance.
+  CubeHitchRecord hitch_candidate = {};
   if (!want_cube) {
+    g_render.hitch_log.last_present_valid = false;
+    g_render.hitch_log.warmup_remaining = CUBE_HITCH_WARMUP_FRAMES;
+    g_render.hitch_frame = CubeHitchFrameScratch{};
     if (g_cube.created || g_cube.create_failed) {
       ReleaseCubeResources();
     }
   } else {
+    hitch_candidate.frame_serial = g_render.frame_serial;
+    hitch_candidate.draw_cpu_ms = static_cast<float>(g_cube.frame.cpu_ms);
+    hitch_candidate.static_slot_draws = g_cube.frame.static_slot_draws_used;
+    hitch_candidate.static_light_view_tris = g_cube.frame.static_light_view_slot_tris;
+    hitch_candidate.gbuffer_static_tris = g_cube.frame.gbuffer_static_slot_tris;
+    hitch_candidate.dynamic_slot_tris = g_cube.frame.dynamic_slot_tris;
+    hitch_candidate.deferred = g_cube.frame.static_budget_deferred;
     const uint32_t light_budget = std::clamp(static_cast<uint32_t>(std::max(g_cube_light_budget, 1.f)), 1u, MAX_CUBE_LIGHTS);
     // Above CUBE_FANOUT_PASS_SLOTS lights the applied resolution is capped; crossing that budget at 1024 rebuilds like any change.
     const CubeSettings wanted = {
@@ -4256,11 +4359,16 @@ inline void OnPresent(
       }
       g_cube.pending_frames += 1u;
       if (g_cube.pending_frames >= CUBE_SETTINGS_SETTLE_FRAMES) {
+        const auto rebuild_start = std::chrono::steady_clock::now();
         ReleaseCubeResources();
+        g_render.hitch_frame.rebuild_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rebuild_start).count();
+        g_render.hitch_frame.rebuilt = true;
       }
     }
-    bool publish_cube = (g_render.frame_serial % PUBLISH_INTERVAL) == 1u;
+    bool publish_cube = (g_render.frame_serial % PUBLISH_INTERVAL) == 1u || g_render.hitch_log.publish_pending;
     if (!g_cube.created && !g_cube.create_failed) {
+      const auto rebuild_start = std::chrono::steady_clock::now();
       publish_cube = true;
       auto* native_device = reinterpret_cast<ID3D11Device*>(static_cast<uintptr_t>(device->get_native()));  // NOLINT(performance-no-int-to-ptr)
       std::string failure;
@@ -4635,6 +4743,9 @@ inline void OnPresent(
         renodx::utils::log::i("[extended-shadows] cube shadow maps unavailable: ", failure);
       }
       g_cube.applied = wanted;
+      g_render.hitch_frame.rebuild_ms +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rebuild_start).count();
+      g_render.hitch_frame.rebuilt = true;
     }
 
     uint64_t next_dynamic_source = 0u;
@@ -4693,6 +4804,7 @@ inline void OnPresent(
       }
       // M5.12: bounded pruning of the per-draw static capture cache, oldest last-seen entries first.
       if (g_cube.static_captured_slots.size() > CUBE_STATIC_CAPTURE_PRUNE_TRIGGER) {
+        const auto prune_start = std::chrono::steady_clock::now();
         std::erase_if(g_cube.static_captured_slots, [](const auto& entry) { return entry.second.captured_mask == 0u; });
         if (g_cube.static_captured_slots.size() > CUBE_STATIC_CAPTURE_PRUNE_TARGET) {
           std::erase_if(g_cube.static_captured_slots, [](const auto& entry) {
@@ -4711,6 +4823,9 @@ inline void OnPresent(
             g_cube.static_captured_slots.erase(by_age[index].second);
           }
         }
+        g_render.hitch_frame.map_walk_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prune_start).count();
+        g_render.hitch_frame.prune_ran = true;
       }
 
       // The preview shows both layers of the frame that just ended, before maintenance clears the dynamic layer. M5.10 P6:
@@ -4804,11 +4919,15 @@ inline void OnPresent(
         g_cube.slots_changed = false;
       }
       if (g_render.frame_serial - g_cube.static_capture_sweep_frame >= CUBE_CADENCE_FRAMES) {
+        const auto sweep_start = std::chrono::steady_clock::now();
         for (auto& [key, entry] : g_cube.static_captured_slots) {
           entry.captured_mask &= g_cube.active_slot_mask;
         }
         std::erase_if(g_cube.static_captured_slots, [](const auto& entry) { return entry.second.captured_mask == 0u; });
         g_cube.static_capture_sweep_frame = g_render.frame_serial;
+        g_render.hitch_frame.map_walk_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sweep_start).count();
+        g_render.hitch_frame.sweep_ran = true;
       }
       // M5.12: the present's static slot priority (fading-in first, then unfed, then nearest) and the dynamic update mask
       // frame N+1 draws with: all visible slots up to CUBE_DYNAMIC_MAX_SLOTS_PER_FRAME, else the nearest 8 plus 8 far slots
@@ -4872,6 +4991,7 @@ inline void OnPresent(
           cube_slot.static_draws_captured = 0u;
           g_cube.dynamic_clear_pending_mask |= (1ull << slot_index);
           g_cube.slot_clears += 1u;
+          g_render.hitch_frame.static_clears += 1u;
         }
       }
 
@@ -4882,6 +5002,7 @@ inline void OnPresent(
         const uint32_t slot_index = static_cast<uint32_t>(std::countr_zero(remaining));
         if (g_cube.dynamic_slot_views[slot_index] != nullptr) {
           context->ClearDepthStencilView(g_cube.dynamic_slot_views[slot_index], D3D11_CLEAR_DEPTH, 1.f, 0u);
+          g_render.hitch_frame.dynamic_clears += 1u;
         }
       }
       g_cube.dynamic_clear_pending_mask = 0u;
@@ -4937,10 +5058,14 @@ inline void OnPresent(
           .static_cache_entries = g_cube.static_captured_slots.size(),
           .static_slot_refreshes = g_cube.static_slot_refreshes,
           .static_slot_refreshes_per_sec = static_slot_refreshes_per_sec,
+          .hitches = g_render.hitch_log.records,
+          .hitch_count = g_render.hitch_log.count,
+          .hitch_frames_observed = g_render.hitch_log.frames_observed,
       };
       std::unique_lock lock(g_cube_published.mutex);
       g_cube_published.snapshot = std::move(cube_snapshot);
       g_cube_published.version += 1u;
+      g_render.hitch_log.publish_pending = false;
     }
     g_cube.frame_draw_occurrence.clear();
     g_cube.frame = CubeFrameStats{
@@ -5045,12 +5170,28 @@ inline void OnPresent(
     for (uint32_t span = 0u; span < gpu_slot.span_count; ++span) {
       shadow_ms += elapsed_ms(gpu_slot.span_begin[span], gpu_slot.span_end[span]);
     }
+    const double frame_ms = elapsed_ms(gpu_slot.frame_begin, gpu_slot.frame_end);
+    const double maintenance_ms =
+        (gpu_slot.maintenance_timed ? elapsed_ms(gpu_slot.maintenance_begin, gpu_slot.maintenance_end) : 0.0);
     GpuTimingSeries& series = (gpu_slot.cube_frame ? gpu_timing.cube_on : gpu_timing.cube_off);
-    blend(&series.frame_ms_ema, elapsed_ms(gpu_slot.frame_begin, gpu_slot.frame_end), series.samples);
+    blend(&series.frame_ms_ema, frame_ms, series.samples);
+    series.frame_ms_peak = std::max(series.frame_ms_peak, static_cast<float>(frame_ms));
     blend(&series.shadow_ms_ema, shadow_ms, series.samples);
     series.shadow_ms_peak = std::max(series.shadow_ms_peak, static_cast<float>(shadow_ms));
     if (gpu_slot.maintenance_timed) {
-      blend(&series.maintenance_ms_ema, elapsed_ms(gpu_slot.maintenance_begin, gpu_slot.maintenance_end), series.samples);
+      blend(&series.maintenance_ms_ema, maintenance_ms, series.samples);
+      series.maintenance_ms_peak = std::max(series.maintenance_ms_peak, static_cast<float>(maintenance_ms));
+    }
+    if (gpu_slot.frame_serial != 0u) {
+      for (auto& hitch_record : g_render.hitch_log.records) {
+        if (hitch_record.frame_serial != gpu_slot.frame_serial) continue;
+        hitch_record.gpu_valid = true;
+        hitch_record.gpu_frame_ms = static_cast<float>(frame_ms);
+        hitch_record.gpu_span_ms = static_cast<float>(shadow_ms);
+        hitch_record.gpu_maint_ms = static_cast<float>(maintenance_ms);
+        g_render.hitch_log.publish_pending = true;
+        break;
+      }
     }
     if (gpu_slot.lighting_timed) {
       const uint64_t begin_ticks = read_timestamp(gpu_slot.lighting_begin);
@@ -5119,6 +5260,7 @@ inline void OnPresent(
       g_render.local_contact_timing_open = false;
       opening_gpu_slot.cube_frame = g_cube.created;
       opening_gpu_slot.cube_apply = cube_apply;
+      opening_gpu_slot.frame_serial = g_render.frame_serial;
       context->Begin(opening_gpu_slot.disjoint);
       context->End(opening_gpu_slot.frame_begin);
       opening_gpu_slot.open = true;
@@ -5136,6 +5278,80 @@ inline void OnPresent(
     g_gpu_timing_published.stats = GpuTimingStats{};
     g_gpu_timing_published.version += 1u;
     g_render.published_gpu_timing_enabled = false;
+  }
+  if (want_cube) {
+    const auto present_end = std::chrono::steady_clock::now();
+    if (g_cube.created) {
+      if (g_render.hitch_log.last_present_valid && g_render.hitch_log.warmup_remaining == 0u) {
+        hitch_candidate.wall_ms =
+            static_cast<float>(std::chrono::duration<double, std::milli>(present_end - g_render.hitch_log.last_present_end).count());
+        hitch_candidate.present_cpu_ms =
+            static_cast<float>(std::chrono::duration<double, std::milli>(present_end - present_start).count());
+        hitch_candidate.rebuild_ms = static_cast<float>(g_render.hitch_frame.rebuild_ms);
+        hitch_candidate.map_walk_ms = static_cast<float>(g_render.hitch_frame.map_walk_ms);
+        hitch_candidate.evictions = g_render.hitch_frame.evictions;
+        hitch_candidate.assignment_changes = g_render.hitch_frame.assignment_changes;
+        hitch_candidate.soft_refreshes = g_render.hitch_frame.soft_refreshes;
+        hitch_candidate.static_clears = g_render.hitch_frame.static_clears;
+        hitch_candidate.dynamic_clears = g_render.hitch_frame.dynamic_clears;
+        hitch_candidate.sweep_ran = g_render.hitch_frame.sweep_ran;
+        hitch_candidate.prune_ran = g_render.hitch_frame.prune_ran;
+        uint32_t reason_mask = HITCH_REASON_NONE;
+        if (g_render.hitch_frame.rebuilt) {
+          reason_mask |= HITCH_REASON_REBUILD;
+        }
+        if (g_render.hitch_frame.promoted_purge) {
+          reason_mask |= HITCH_REASON_PROMOTED_PURGE;
+        }
+        if (hitch_candidate.evictions > 0u || hitch_candidate.assignment_changes > 0u) {
+          reason_mask |= HITCH_REASON_EVICTION;
+        }
+        if (hitch_candidate.soft_refreshes > 0u) {
+          reason_mask |= HITCH_REASON_SOFT_REFRESH;
+        }
+        if (hitch_candidate.deferred > 0u || hitch_candidate.static_slot_draws >= CUBE_HITCH_STATIC_REFILL_MIN_DRAWS
+            || hitch_candidate.static_light_view_tris + hitch_candidate.gbuffer_static_tris
+                   >= CUBE_HITCH_STATIC_REFILL_MIN_TRIS) {
+          reason_mask |= HITCH_REASON_STATIC_REFILL;
+        }
+        if (hitch_candidate.sweep_ran) {
+          reason_mask |= HITCH_REASON_SWEEP;
+        }
+        if (hitch_candidate.prune_ran) {
+          reason_mask |= HITCH_REASON_PRUNE;
+        }
+        if (reason_mask == HITCH_REASON_NONE) {
+          reason_mask = HITCH_REASON_GAME_OR_EXT;
+        }
+        hitch_candidate.reason_mask = reason_mask;
+        g_render.hitch_log.frames_observed += 1u;
+        if (g_render.hitch_log.count < CUBE_HITCH_LOG_COUNT
+            || hitch_candidate.wall_ms > g_render.hitch_log.records[g_render.hitch_log.count - 1u].wall_ms) {
+          uint32_t insert_at = 0u;
+          while (insert_at < g_render.hitch_log.count
+                 && g_render.hitch_log.records[insert_at].wall_ms >= hitch_candidate.wall_ms) {
+            insert_at += 1u;
+          }
+          const uint32_t last_index = std::min(g_render.hitch_log.count, CUBE_HITCH_LOG_COUNT - 1u);
+          for (uint32_t index = last_index; index > insert_at; --index) {
+            g_render.hitch_log.records[index] = g_render.hitch_log.records[index - 1u];
+          }
+          g_render.hitch_log.records[insert_at] = hitch_candidate;
+          if (g_render.hitch_log.count < CUBE_HITCH_LOG_COUNT) {
+            g_render.hitch_log.count += 1u;
+          }
+          g_render.hitch_log.publish_pending = true;
+        }
+      } else if (g_render.hitch_log.warmup_remaining != 0u) {
+        g_render.hitch_log.warmup_remaining -= 1u;
+      }
+      g_render.hitch_log.last_present_end = present_end;
+      g_render.hitch_log.last_present_valid = true;
+      g_render.hitch_frame = CubeHitchFrameScratch{};
+    } else {
+      g_render.hitch_log.last_present_valid = false;
+      g_render.hitch_frame = CubeHitchFrameScratch{};
+    }
   }
   g_render.diagnostics = want_diagnostics;
   g_active.store(true, std::memory_order_relaxed);
@@ -5388,10 +5604,12 @@ inline bool DrawTelemetryPanel() {
       for (const auto& [label, series] : {std::pair<const char*, const GpuTimingSeries*>{"Cube off", &gpu_timing.cube_off},
                                           std::pair<const char*, const GpuTimingSeries*>{"Cube on", &gpu_timing.cube_on}}) {
         std::format_to(out,
-                       "[GPU timing] {}: samples {}, frame {:.3f} ms, shadow spans {:.3f} ms (peak {:.3f}), cube maintenance {:.3f} ms, "
+                       "[GPU timing] {}: samples {}, frame {:.3f} ms (peak {:.3f}), shadow spans {:.3f} ms (peak {:.3f}), cube "
+                       "maintenance {:.3f} ms (peak {:.3f}), "
                        "lighting {:.3f} ms, local contact {:.3f} ms\n",
-                       label, series->samples, series->frame_ms_ema, series->shadow_ms_ema, series->shadow_ms_peak,
-                       series->maintenance_ms_ema, series->lighting_ms_ema, series->local_contact_ms_ema);
+                       label, series->samples, series->frame_ms_ema, series->frame_ms_peak, series->shadow_ms_ema,
+                       series->shadow_ms_peak, series->maintenance_ms_ema, series->maintenance_ms_peak, series->lighting_ms_ema,
+                       series->local_contact_ms_ema);
       }
       if (gpu_timing.cube_off.samples != 0u && gpu_timing.cube_on.samples != 0u) {
         std::format_to(out,
@@ -5460,6 +5678,41 @@ inline bool DrawTelemetryPanel() {
                      CUBE_STATIC_REISSUE_NAMES[std::min(static_cast<size_t>(std::max(g_cube_static_reissue, 0.f)),
                                                         CUBE_STATIC_REISSUE_NAMES.size() - 1u)],
                      CUBE_STATIC_MAX_SLOT_DRAWS_PER_FRAME, CUBE_STATIC_MAX_SLOT_TRIS_PER_FRAME, cube_snapshot.timing.cpu_ms_ema);
+      std::format_to(out, "[Cube] hitches: worst {} of {} frames (first {} after enable/reset skipped)\n",
+                     cube_snapshot.hitch_count, cube_snapshot.hitch_frames_observed, CUBE_HITCH_WARMUP_FRAMES);
+      const std::array<std::pair<uint32_t, const char*>, 8> hitch_reason_labels = {{
+          {HITCH_REASON_REBUILD, "REBUILD"},
+          {HITCH_REASON_PROMOTED_PURGE, "PROMOTED_PURGE"},
+          {HITCH_REASON_EVICTION, "EVICTION"},
+          {HITCH_REASON_SOFT_REFRESH, "SOFT_REFRESH"},
+          {HITCH_REASON_STATIC_REFILL, "STATIC_REFILL"},
+          {HITCH_REASON_SWEEP, "SWEEP"},
+          {HITCH_REASON_PRUNE, "PRUNE"},
+          {HITCH_REASON_GAME_OR_EXT, "GAME_OR_EXT"},
+      }};
+      for (uint32_t hitch_index = 0u; hitch_index < cube_snapshot.hitch_count; ++hitch_index) {
+        const CubeHitchRecord& hitch = cube_snapshot.hitches[hitch_index];
+        std::string hitch_reasons;
+        for (const auto& [reason_bit, reason_label] : hitch_reason_labels) {
+          if ((hitch.reason_mask & reason_bit) == 0u) continue;
+          std::format_to(std::back_inserter(hitch_reasons), "{}{}", (hitch_reasons.empty() ? "" : "|"), reason_label);
+        }
+        std::format_to(out,
+                       "[Cube] hitch #{} frame {} wall {:.3f} ms present {:.3f} draw {:.3f} rebuild {:.3f} walk {:.3f} | evict {} assign "
+                       "{} refresh {} sdraw {} slv {} gbuf {} dyn {} defer {} clears {}+{} sweep {} prune {} | ",
+                       hitch_index, hitch.frame_serial, hitch.wall_ms, hitch.present_cpu_ms, hitch.draw_cpu_ms, hitch.rebuild_ms,
+                       hitch.map_walk_ms, hitch.evictions, hitch.assignment_changes, hitch.soft_refreshes, hitch.static_slot_draws,
+                       hitch.static_light_view_tris, hitch.gbuffer_static_tris, hitch.dynamic_slot_tris, hitch.deferred,
+                       hitch.static_clears, hitch.dynamic_clears, static_cast<int>(hitch.sweep_ran),
+                       static_cast<int>(hitch.prune_ran));
+        if (hitch.gpu_valid) {
+          std::format_to(out, "gpu frame {:.3f} span {:.3f} maint {:.3f}", hitch.gpu_frame_ms, hitch.gpu_span_ms,
+                         hitch.gpu_maint_ms);
+        } else {
+          std::format_to(out, "gpu n/a");
+        }
+        std::format_to(out, " | reason {}\n", hitch_reasons);
+      }
       const auto fading_slots = std::ranges::count_if(cube_snapshot.slots,
                                                       [](const CubeSlot& cube_slot) { return cube_slot.active && cube_slot.fade < 1.f; });
       std::format_to(out,
