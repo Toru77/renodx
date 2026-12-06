@@ -207,7 +207,7 @@ float FalcomCubeFilterTapOffset(Texture2DArray<float> cubeDepth, SamplerComparis
   const float receiverDepthStatic = ctx.depth.x + ctx.depth.y / max(baseDist - ctx.selfClearance, ctx.depth.z);
   const uint staticSlice = ctx.slotBaseSlice + tapFace;
   const float litStatic = cubeDepth.SampleCmpLevelZero(cmpSampler, float3(sampleUv, (float)staticSlice), receiverDepthStatic);
-  if (!ctx.sampleDynamic || litStatic <= 0.0)
+  if (!ctx.sampleDynamic)
   {
     return litStatic;
   }
