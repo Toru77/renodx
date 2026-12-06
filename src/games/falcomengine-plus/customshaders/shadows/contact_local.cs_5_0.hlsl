@@ -146,12 +146,30 @@ void main(uint2 p : SV_DispatchThreadID)
   }
   float pointSum = 0.0;
   float spotSum = 0.0;
+  const bool extCubeBound = shader_injection_data.ext_point_shadow_bound >= 0.5f;
+  const float extStrength = saturate(shader_injection_data.ext_point_shadow_strength);
+  const float extFadeStart = shader_injection_data.ext_point_shadow_fade_start;
+  const float extDistanceFade = extCubeBound
+      ? (1.0 - smoothstep(extFadeStart, max(shader_injection_data.ext_point_shadow_fade_end, extFadeStart + 0.001),
+                          length(P - FalcomCameraWorldPosition())))
+      : 0.0;
+  const bool extCheckCube = extCubeBound && extDistanceFade > 0.0 && extStrength > 0.0;
   uint candidates = 0u;
   [loop] for (uint i = 0u; i < listPoints + listSpots; ++i) {
     const bool spot = i >= listPoints;
     const uint li = spot ? (uint)g_lampCells[cell].spotLightIndices[i - listPoints]
                          : (uint)g_lampCells[cell].pointLightIndices[i];
     if (li >= lampCount) continue;
+    int extEncodedSlot = -1;
+    float extPointCoverage = 0.0;
+    if (!spot && extCheckCube) {
+      extEncodedSlot = extCubeRecordSlot_g.Load(li);
+      if (extEncodedSlot > 0) {
+        const uint cubeSlot = (uint)(extEncodedSlot - 1);
+        extPointCoverage = (extCubeLights_g.fade[cubeSlot >> 2u][cubeSlot & 3u] * extDistanceFade) * extStrength;
+        if (extPointCoverage >= 1.0) continue;
+      }
+    }
     const LightParam lamp = g_lamps[li];
     const float3 toLamp = lamp.pos - P;
     if (lamp.radius <= 0.0 || dot(toLamp, toLamp) < 1e-8) continue;
@@ -163,10 +181,13 @@ void main(uint2 p : SV_DispatchThreadID)
     if (att <= 0.0) continue;
     float w = dot(lamp.color, float3(0.2126, 0.7152, 0.0722)) * att * max(dot(N, dir), lamp.translucency);
     if (w <= 0.0) continue;
-    if (!spot) {
-      int cubeSlot;
-      w *= 1.0 - FalcomExtPointShadowCoverage(
-          FalcomCubeSlotFade(lamp.pos, P, li, extCubeRecordSlot_g, extCubeLights_g, cubeSlot));
+    if (!spot && extCheckCube) {
+      if (extEncodedSlot == 0) {
+        int fallbackSlot;
+        extPointCoverage = FalcomExtPointShadowCoverage(
+            FalcomCubeSlotFade(lamp.pos, P, li, extCubeRecordSlot_g, extCubeLights_g, fallbackSlot));
+      }
+      w *= 1.0 - extPointCoverage;
       if (w <= 0.0) continue;
     }
     if (spot) {
@@ -186,6 +207,11 @@ void main(uint2 p : SV_DispatchThreadID)
         id = ti;
       }
     }
+  }
+
+  if (candidates == 0u) {
+    g_outLocal[p] = float4(0.0, kContactDiagNoCandidates / 255.0, 0.0, 1.0);
+    return;
   }
 
   FalcomContactParams params;
