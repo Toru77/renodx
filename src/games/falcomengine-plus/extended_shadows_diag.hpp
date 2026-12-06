@@ -618,11 +618,17 @@ struct GpuTimingSlot {
   ID3D11Query* frame_end = nullptr;
   ID3D11Query* maintenance_begin = nullptr;
   ID3D11Query* maintenance_end = nullptr;
+  ID3D11Query* lighting_begin = nullptr;
+  ID3D11Query* lighting_end = nullptr;
+  ID3D11Query* local_contact_begin = nullptr;
+  ID3D11Query* local_contact_end = nullptr;
   std::array<ID3D11Query*, MAX_SHADOW_SPANS> span_begin = {};
   std::array<ID3D11Query*, MAX_SHADOW_SPANS> span_end = {};
   uint32_t span_count = 0u;
   bool span_overflow = false;
   bool maintenance_timed = false;
+  bool lighting_timed = false;
+  bool local_contact_timed = false;
   bool cube_frame = false;
   bool open = false;
   bool pending = false;
@@ -634,6 +640,9 @@ struct GpuTimingSeries {
   float shadow_ms_ema = 0.f;
   float shadow_ms_peak = 0.f;
   float maintenance_ms_ema = 0.f;
+  float lighting_ms_ema = 0.f;
+  float local_contact_ms_ema = 0.f;
+  uint32_t lighting_samples = 0u;
 };
 
 struct GpuTimingStats {
@@ -679,6 +688,8 @@ struct RenderState {
   bool gpu_timing_created = false;
   bool gpu_timing_failed = false;
   bool span_open = false;
+  bool lighting_timing_open = false;
+  bool local_contact_timing_open = false;
   GpuTimingStats gpu_timing;
   // M5.10 P6: set while the published snapshot holds data, so turning the panel off clears it once instead of every frame.
   bool published_diag_active = false;
@@ -1053,6 +1064,9 @@ struct CubeFrameStats {
   uint32_t static_cache_overflow = 0u;    // draws hitting hard cap on static_captured_slots before OnPresent prune
   uint32_t static_slot_draws_used = 0u;   // total popcount(issued_mask) static fan-out units this frame
   uint64_t static_slot_tris_used = 0u;    // total static triangles * slots this frame
+  uint64_t static_light_view_slot_tris = 0u;
+  uint64_t gbuffer_static_slot_tris = 0u;
+  uint64_t dynamic_slot_tris = 0u;
   uint32_t gbuffer_static_reissued = 0u;  // G-buffer draws captured into static layer
   uint32_t gbuffer_static_cache_hits = 0u;
   uint32_t gbuffer_static_skipped_dynamic_x3 = 0u;
@@ -1152,6 +1166,10 @@ struct CubeState {
   uint32_t evictions = 0u;
   uint32_t releases = 0u;
   uint32_t stale_releases = 0u;
+  std::chrono::steady_clock::time_point rate_epoch_time = {};
+  bool rate_epoch_initialized = false;
+  uint32_t rate_epoch_slot_clears = 0u;
+  uint32_t rate_epoch_evictions = 0u;
   uint32_t uploaded_preview_slot = 0u;
   uint32_t uploaded_char_dynamic_mode = UINT32_MAX;
   // M5.5: present time of the last fade-in step.
@@ -1210,6 +1228,8 @@ struct CubeSnapshot {
   uint32_t assignment_changes = 0u;
   uint32_t slot_clears = 0u;
   uint32_t evictions = 0u;
+  float slot_clears_per_sec = 0.f;
+  float evictions_per_sec = 0.f;
   uint32_t releases = 0u;
   uint32_t stale_releases = 0u;
   std::vector<CubeTarget> targets;
@@ -1328,6 +1348,10 @@ inline void ReleaseResources() {
     release(slot.frame_end);
     release(slot.maintenance_begin);
     release(slot.maintenance_end);
+    release(slot.lighting_begin);
+    release(slot.lighting_end);
+    release(slot.local_contact_begin);
+    release(slot.local_contact_end);
     for (uint32_t span = 0u; span < MAX_SHADOW_SPANS; ++span) {
       release(slot.span_begin[span]);
       release(slot.span_end[span]);
@@ -2263,10 +2287,18 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
         }
       }
       if (is_dynamic_target) {
+        const uint64_t dynamic_draw_tris =
+            (direct ? (cube_topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+                           ? call.count / 3u
+                           : (call.count >= 3u ? call.count - 2u : 0u))
+                          * call.instance_count
+                    : CUBE_STATIC_INDIRECT_EST_TRIS_PER_SLOT);
+        cube_frame.dynamic_slot_tris += dynamic_draw_tris * static_cast<uint64_t>(std::popcount(slot_mask));
         cube_frame.dynamic_reissued += 1u;
       } else {
         cube_frame.static_reissued += 1u;
         RecordStaticCaptureIssued(draw_key, slot_mask, draw_tris);
+        cube_frame.static_light_view_slot_tris += draw_tris * static_cast<uint64_t>(std::popcount(slot_mask));
         // The slots this rigid mesh now occupies in CUBE_LAYER_STATIC: the dynamic x3 pass skips them.
         if (direct && vertex.vs_class == contract::VsClass::Rigid) {
           const uint64_t mesh_key = ComputeDirectMeshKey(context, call, vertex.hash, true);
@@ -2524,6 +2556,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     context->GSSetShader(nullptr, nullptr, 0u);
     if (issued_mask != 0u) {
       RecordStaticCaptureIssued(draw_key, issued_mask, draw_tris);
+      cube_frame.gbuffer_static_slot_tris += draw_tris * static_cast<uint64_t>(std::popcount(issued_mask));
       cube_frame.gbuffer_static_reissued += 1u;
       cube_frame.cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cube_start).count();
     }
@@ -3249,9 +3282,58 @@ inline bool OnLightingDraw(reshade::api::command_list* cmd_list) {
   return cube_shadows_bound;
 }
 
+inline void BeginLightingDrawTiming(reshade::api::command_list* cmd_list) {
+  if (!g_active.load(std::memory_order_relaxed) || cmd_list == nullptr) return;
+  auto& slot = g_render.gpu_timing_slots[g_render.gpu_timing_slot];
+  if (!slot.open || slot.lighting_timed || g_render.lighting_timing_open) return;
+  auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
+  if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+  context->End(slot.lighting_begin);
+  g_render.lighting_timing_open = true;
+}
+
+inline void EndLightingDrawTiming(reshade::api::command_list* cmd_list) {
+  if (!g_render.lighting_timing_open || cmd_list == nullptr) return;
+  auto& slot = g_render.gpu_timing_slots[g_render.gpu_timing_slot];
+  if (!slot.open) {
+    g_render.lighting_timing_open = false;
+    return;
+  }
+  auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
+  if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+  context->End(slot.lighting_end);
+  slot.lighting_timed = true;
+  g_render.lighting_timing_open = false;
+}
+
+inline void BeginLocalContactTiming(reshade::api::command_list* cmd_list) {
+  if (!g_active.load(std::memory_order_relaxed) || cmd_list == nullptr) return;
+  auto& slot = g_render.gpu_timing_slots[g_render.gpu_timing_slot];
+  if (!slot.open || slot.local_contact_timed || g_render.local_contact_timing_open) return;
+  auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
+  if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+  context->End(slot.local_contact_begin);
+  g_render.local_contact_timing_open = true;
+}
+
+inline void EndLocalContactTiming(reshade::api::command_list* cmd_list) {
+  if (!g_render.local_contact_timing_open || cmd_list == nullptr) return;
+  auto& slot = g_render.gpu_timing_slots[g_render.gpu_timing_slot];
+  if (!slot.open) {
+    g_render.local_contact_timing_open = false;
+    return;
+  }
+  auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
+  if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+  context->End(slot.local_contact_end);
+  slot.local_contact_timed = true;
+  g_render.local_contact_timing_open = false;
+}
+
 // on_drawn of a lighting draw that OnLightingDraw bound the cube shadows for: restores the game's pixel-stage bindings,
 // so the cube depth array is no longer a shader resource when the next shadow pass binds its slices as depth targets.
 inline void OnLightingDrawn(reshade::api::command_list* cmd_list) {
+  EndLightingDrawTiming(cmd_list);
   if (!g_cube.lighting_bound) return;
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
   if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
@@ -3348,6 +3430,10 @@ inline void OnPresent(
     g_render.timing = TimingStats{};
     g_cube.timing = CubeTimingStats{};
     g_render.gpu_timing = GpuTimingStats{};
+    g_cube.rate_epoch_time = present_start;
+    g_cube.rate_epoch_initialized = true;
+    g_cube.rate_epoch_slot_clears = g_cube.slot_clears;
+    g_cube.rate_epoch_evictions = g_cube.evictions;
     // M5.10 P6: refresh the cached panel text on the next published frame.
     force_publish = true;
   }
@@ -4540,7 +4626,23 @@ inline void OnPresent(
       }
     }
 
+    if (!g_cube.rate_epoch_initialized) {
+      g_cube.rate_epoch_time = present_start;
+      g_cube.rate_epoch_initialized = true;
+      g_cube.rate_epoch_slot_clears = g_cube.slot_clears;
+      g_cube.rate_epoch_evictions = g_cube.evictions;
+    }
     if (publish_cube) {
+      const double rate_elapsed_sec =
+          std::chrono::duration<double>(present_start - g_cube.rate_epoch_time).count();
+      const float slot_clears_per_sec =
+          (rate_elapsed_sec >= 0.001
+               ? static_cast<float>(static_cast<double>(g_cube.slot_clears - g_cube.rate_epoch_slot_clears) / rate_elapsed_sec)
+               : 0.f);
+      const float evictions_per_sec =
+          (rate_elapsed_sec >= 0.001
+               ? static_cast<float>(static_cast<double>(g_cube.evictions - g_cube.rate_epoch_evictions) / rate_elapsed_sec)
+               : 0.f);
       CubeSnapshot cube_snapshot = {
           .enabled = true,
           .status = g_cube.status,
@@ -4552,6 +4654,8 @@ inline void OnPresent(
           .assignment_changes = g_cube.assignment_changes,
           .slot_clears = g_cube.slot_clears,
           .evictions = g_cube.evictions,
+          .slot_clears_per_sec = slot_clears_per_sec,
+          .evictions_per_sec = evictions_per_sec,
           .releases = g_cube.releases,
           .stale_releases = g_cube.stale_releases,
           .targets = g_cube.targets,
@@ -4632,6 +4736,8 @@ inline void OnPresent(
     context->End(closing_gpu_slot.disjoint);
     closing_gpu_slot.open = false;
     closing_gpu_slot.pending = true;
+    g_render.lighting_timing_open = false;
+    g_render.local_contact_timing_open = false;
   }
   for (auto& gpu_slot : g_render.gpu_timing_slots) {
     if (!gpu_slot.pending) continue;
@@ -4661,6 +4767,23 @@ inline void OnPresent(
     if (gpu_slot.maintenance_timed) {
       blend(&series.maintenance_ms_ema, elapsed_ms(gpu_slot.maintenance_begin, gpu_slot.maintenance_end), series.samples);
     }
+    if (gpu_slot.lighting_timed) {
+      const uint64_t begin_ticks = read_timestamp(gpu_slot.lighting_begin);
+      const uint64_t end_ticks = read_timestamp(gpu_slot.lighting_end);
+      if (begin_ticks != 0u && end_ticks > begin_ticks) {
+        blend(&series.lighting_ms_ema, static_cast<double>(end_ticks - begin_ticks) * ticks_to_ms, series.lighting_samples);
+        series.lighting_samples += 1u;
+      }
+    }
+    if (gpu_slot.local_contact_timed) {
+      const uint64_t begin_ticks = read_timestamp(gpu_slot.local_contact_begin);
+      const uint64_t end_ticks = read_timestamp(gpu_slot.local_contact_end);
+      if (begin_ticks != 0u && end_ticks > begin_ticks) {
+        blend(&series.local_contact_ms_ema, static_cast<double>(end_ticks - begin_ticks) * ticks_to_ms, series.samples);
+      }
+    } else {
+      blend(&series.local_contact_ms_ema, 0.0, series.samples);
+    }
     if (gpu_slot.span_overflow) {
       gpu_timing.span_overflow_frames += 1u;
     }
@@ -4683,6 +4806,10 @@ inline void OnPresent(
       create_query(timestamp_desc, &gpu_slot.frame_end);
       create_query(timestamp_desc, &gpu_slot.maintenance_begin);
       create_query(timestamp_desc, &gpu_slot.maintenance_end);
+      create_query(timestamp_desc, &gpu_slot.lighting_begin);
+      create_query(timestamp_desc, &gpu_slot.lighting_end);
+      create_query(timestamp_desc, &gpu_slot.local_contact_begin);
+      create_query(timestamp_desc, &gpu_slot.local_contact_end);
       for (uint32_t span = 0u; span < MAX_SHADOW_SPANS; ++span) {
         create_query(timestamp_desc, &gpu_slot.span_begin[span]);
         create_query(timestamp_desc, &gpu_slot.span_end[span]);
@@ -4701,6 +4828,10 @@ inline void OnPresent(
       opening_gpu_slot.span_count = 0u;
       opening_gpu_slot.span_overflow = false;
       opening_gpu_slot.maintenance_timed = false;
+      opening_gpu_slot.lighting_timed = false;
+      opening_gpu_slot.local_contact_timed = false;
+      g_render.lighting_timing_open = false;
+      g_render.local_contact_timing_open = false;
       opening_gpu_slot.cube_frame = g_cube.created;
       context->Begin(opening_gpu_slot.disjoint);
       context->End(opening_gpu_slot.frame_begin);
@@ -4965,19 +5096,25 @@ inline bool DrawTelemetryPanel() {
     if (gpu_timing_enabled) {
       auto out = std::back_inserter(text);
       std::format_to(out,
-                     "[GPU timing] one frame in {} sampled with whole-frame, shadow-span and cube-maintenance timestamps (no per-draw "
-                     "queries); busy {}, disjoint {}, span overflow frames {}\n",
+                     "[GPU timing] one frame in {} sampled with whole-frame, shadow-span, cube-maintenance, lighting and local-contact "
+                     "timestamps (no per-draw queries); busy {}, disjoint {}, span overflow frames {}\n",
                      GPU_TIMING_INTERVAL, gpu_timing.busy_frames, gpu_timing.disjoint_frames, gpu_timing.span_overflow_frames);
       for (const auto& [label, series] : {std::pair<const char*, const GpuTimingSeries*>{"Cube off", &gpu_timing.cube_off},
                                           std::pair<const char*, const GpuTimingSeries*>{"Cube on", &gpu_timing.cube_on}}) {
-        std::format_to(out, "[GPU timing] {}: samples {}, frame {:.3f} ms, shadow spans {:.3f} ms (peak {:.3f}), cube maintenance {:.3f} ms\n",
+        std::format_to(out,
+                       "[GPU timing] {}: samples {}, frame {:.3f} ms, shadow spans {:.3f} ms (peak {:.3f}), cube maintenance {:.3f} ms, "
+                       "lighting {:.3f} ms, local contact {:.3f} ms\n",
                        label, series->samples, series->frame_ms_ema, series->shadow_ms_ema, series->shadow_ms_peak,
-                       series->maintenance_ms_ema);
+                       series->maintenance_ms_ema, series->lighting_ms_ema, series->local_contact_ms_ema);
       }
       if (gpu_timing.cube_off.samples != 0u && gpu_timing.cube_on.samples != 0u) {
-        std::format_to(out, "[GPU timing] Cube on minus off: frame {:+.3f} ms, shadow spans {:+.3f} ms\n",
+        std::format_to(out,
+                       "[GPU timing] Cube on minus off: frame {:+.3f} ms, shadow spans {:+.3f} ms, lighting {:+.3f} ms, "
+                       "local contact {:+.3f} ms\n",
                        gpu_timing.cube_on.frame_ms_ema - gpu_timing.cube_off.frame_ms_ema,
-                       gpu_timing.cube_on.shadow_ms_ema - gpu_timing.cube_off.shadow_ms_ema);
+                       gpu_timing.cube_on.shadow_ms_ema - gpu_timing.cube_off.shadow_ms_ema,
+                       gpu_timing.cube_on.lighting_ms_ema - gpu_timing.cube_off.lighting_ms_ema,
+                       gpu_timing.cube_on.local_contact_ms_ema - gpu_timing.cube_off.local_contact_ms_ema);
       }
     }
     if (cube_snapshot.enabled) {
@@ -5005,6 +5142,11 @@ inline bool DrawTelemetryPanel() {
                      cube_frame.dynamic_reissued, cube_frame.dynamic_updated_slots,
                      cube_frame.dynamic_updated_slots + cube_frame.dynamic_deferred_slots, cube_frame.dynamic_deferred_slots,
                      cube_frame.dynamic_deduplicated, cube_frame.dynamic_static_deduplicated, cube_frame.static_settled);
+      std::format_to(out,
+                     "[Cube] slot-triangles this frame: static light-view {}, gbuf static {}, dynamic {}, total {}\n",
+                     cube_frame.static_light_view_slot_tris, cube_frame.gbuffer_static_slot_tris,
+                     cube_frame.dynamic_slot_tris,
+                     cube_frame.static_light_view_slot_tris + cube_frame.gbuffer_static_slot_tris + cube_frame.dynamic_slot_tris);
       std::format_to(out, "[Cube] gbuf skipped: dynamic-x3 {}, depth/blend {}, no cb_scene {}; char dynamic mode: {}\n",
                      cube_frame.gbuffer_static_skipped_dynamic_x3, cube_frame.gbuffer_static_skipped_depth_blend,
                      cube_frame.gbuffer_static_skipped_no_scene_cb,
@@ -5021,11 +5163,12 @@ inline bool DrawTelemetryPanel() {
                      cube_frame.skipped_tessellation, cube_frame.skipped_stream_output, cube_frame.skipped_class_instances,
                      cube_frame.skipped_nonrigid_static_target, cube_frame.skipped_mask_upload);
       std::format_to(out,
-                     "[Cube] slot clears {}, light assignment changes {}, evictions {}, moving-light releases {}, stale releases {}; a "
+                     "[Cube] slot clears {} ({:.2f}/s), light assignment changes {}, evictions {} ({:.2f}/s), moving-light releases {}, stale releases {}; a "
                      "light takes a free slot or the slot with the largest gap (distance - radius, in view or retained) when its own "
                      "gap is {:.0f} units smaller; a slot that followed a moving light is released after {} readbacks without it; "
                      "static capture is {} in, at most {} slot-draws and {} slot-triangles per frame; CPU ms {:.3f}\n",
-                     cube_snapshot.slot_clears, cube_snapshot.assignment_changes, cube_snapshot.evictions, cube_snapshot.releases,
+                     cube_snapshot.slot_clears, cube_snapshot.slot_clears_per_sec, cube_snapshot.assignment_changes,
+                     cube_snapshot.evictions, cube_snapshot.evictions_per_sec, cube_snapshot.releases,
                      cube_snapshot.stale_releases, CUBE_REPLACE_MARGIN, CUBE_MOVING_RELEASE_READBACKS,
                      CUBE_STATIC_REISSUE_NAMES[std::min(static_cast<size_t>(std::max(g_cube_static_reissue, 0.f)),
                                                         CUBE_STATIC_REISSUE_NAMES.size() - 1u)],

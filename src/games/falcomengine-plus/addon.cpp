@@ -12635,12 +12635,18 @@ static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
       dd0->dyncube_needs_reset = true;
     }
   }
-  if (!gtvbao_active && !vbgi_active && !dyncube_active) return true;
+  if (!gtvbao_active && !vbgi_active && !dyncube_active) {
+    falcom_extended_shadows::BeginLightingDrawTiming(cmd_list);
+    return true;
+  }
   if (!cmd_list) return true;
 
   auto* dev = cmd_list->get_device();
   auto* dd = dev ? dev->get_private_data<DeviceData>() : nullptr;
-  if (!dd) return true;
+  if (!dd) {
+    falcom_extended_shadows::BeginLightingDrawTiming(cmd_list);
+    return true;
+  }
 
   // -- VBGI radiance prepass: at this draw in every dispatch mode (the lighting inputs are only alive here). --
   if (vbgi_active && dd->captured_depth_srv.handle && dd->captured_scene_cbv_valid) {
@@ -13151,6 +13157,7 @@ static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
     CSLog("dyncube", "scheduler skipped during resize guard");
   }
 
+  falcom_extended_shadows::BeginLightingDrawTiming(cmd_list);
   return true;
 }
 
@@ -13787,6 +13794,7 @@ static bool RunShadows(reshade::api::command_list* cl, DeviceData* d, int fromHo
         ID3D11ShaderResourceView* record_slot_srv = (es::g_cube.record_slot_valid ? es::g_cube.record_slot_srv : nullptr);
         context->CSSetShaderResources(es::LIGHTING_CUBE_RECORD_SLOT_REGISTER, 1u, &record_slot_srv);
       }
+      es::BeginLocalContactTiming(cl);
       run_pass(kShadowsPassLocal, local_srvs, 7, d->contact_local_uav, d->contact_local_texture);
       if (cube_bound) {
         context->CSSetShaderResources(es::LIGHTING_CUBE_RECORD_SLOT_REGISTER, 1u, &saved_record_slot_srv);
@@ -13808,6 +13816,7 @@ static bool RunShadows(reshade::api::command_list* cl, DeviceData* d, int fromHo
         run_denoise(kShadowsPassLocalDenoise, shader_injection.cs_contact_local_denoise_passes, d->contact_local_srv,
                     d->contact_local_uav, d->contact_local_texture);
       }
+      es::EndLocalContactTiming(cl);
       d->shadows_local_ran_frame = d->frame_index;
       d->shadows_logged_local_inputs_missing = false;
       if (!d->shadows_logged_first_local_dispatch) {
