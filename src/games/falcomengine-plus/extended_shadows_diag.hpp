@@ -222,10 +222,17 @@ inline constexpr uint32_t CUBE_STATIC_MAX_SLOT_DRAWS_PER_FRAME = 512u;
 inline constexpr uint64_t CUBE_STATIC_MAX_SLOT_TRIS_PER_FRAME = 1500000u;
 inline constexpr uint64_t CUBE_STATIC_INDIRECT_EST_TRIS_PER_SLOT = 4000u;
 
-inline constexpr float CUBE_SLOT_REFRESH_PARALLAX_COS = 0.86602540f;  // cos(30 deg)
-inline constexpr float CUBE_SLOT_REFRESH_MIN_PARALLAX_DIST = 0.5f;
-inline constexpr float CUBE_SLOT_REFRESH_UNPIN_DIST = 1.0f;
-inline constexpr float CUBE_SLOT_REFRESH_RADIUS_HYSTERESIS = 0.25f;
+inline constexpr float CUBE_SLOT_REFRESH_PARALLAX_COS = 0.50f;  // cos(60 deg)
+inline constexpr float CUBE_SLOT_REFRESH_MIN_PARALLAX_DIST = 2.0f;
+inline constexpr float CUBE_SLOT_REFRESH_UNPIN_DIST = 3.5f;
+inline constexpr float CUBE_SLOT_REFRESH_FRUSTUM_INSIDE_MARGIN = 0.5f;
+inline constexpr float CUBE_SLOT_REFRESH_MIN_RADIUS = 10.f;
+inline constexpr float CUBE_SLOT_REFRESH_RADIUS_HYSTERESIS_MIN = 0.5f;
+inline constexpr float CUBE_SLOT_REFRESH_RADIUS_HYSTERESIS_MAX = 1.5f;
+inline constexpr uint64_t CUBE_SLOT_REFRESH_COOLDOWN_FRAMES = 45u;
+inline constexpr uint64_t CUBE_SLOT_REFRESH_PENDING_TIMEOUT_FRAMES = 180u;
+inline constexpr uint32_t CUBE_SLOT_REFRESH_MIN_VISIBLE_READBACKS = 2u;
+inline constexpr uint32_t CUBE_SLOT_MAX_REFRESHES_PER_READBACK = 2u;
 
 // M5.12: Distance-tiered dynamic updates (hard cap <= 16 slots/frame; <= 16 visible -> all every frame;
 // > 16 visible -> nearest 8 every frame + 8 far slots via round-robin cursor).
@@ -1019,6 +1026,7 @@ struct StaticCaptureEntry {
   uint64_t captured_mask = 0u;
   uint64_t last_seen_frame = 0u;
   uint64_t mesh_key = 0u;
+  bool gbuffer = false;
 };
 
 struct CubeSlot {
@@ -1039,9 +1047,11 @@ struct CubeSlot {
   uint32_t static_draws_captured = 0u;
   bool static_capture_pose_valid = false;
   std::array<float, 3> static_capture_cam_pos = {};
-  std::array<float, 3> static_capture_cam_back = {};
   uint8_t static_capture_frustum_state = 0u;  // 0 outside, 1 intersecting, 2 inside
   bool static_capture_inside_radius = false;
+  uint64_t last_refresh_frame = 0u;
+  bool gbuffer_refresh_pending = false;
+  uint32_t visible_readbacks = 0u;
 };
 
 // A depth view the game renders light-view draws into. array_size is the texture's: 1 = single (static) map, more = array
@@ -1184,6 +1194,7 @@ struct CubeState {
   bool rate_epoch_initialized = false;
   uint32_t rate_epoch_slot_clears = 0u;
   uint32_t rate_epoch_evictions = 0u;
+  uint32_t rate_epoch_static_slot_refreshes = 0u;
   uint32_t uploaded_preview_slot = 0u;
   uint32_t uploaded_char_dynamic_mode = UINT32_MAX;
   // M5.5: present time of the last fade-in step.
@@ -1250,6 +1261,7 @@ struct CubeSnapshot {
   float lookahead = 0.f;
   size_t static_cache_entries = 0u;
   uint32_t static_slot_refreshes = 0u;
+  float static_slot_refreshes_per_sec = 0.f;
 };
 
 struct CubePublishedState {
@@ -1760,13 +1772,21 @@ inline uint64_t ComputeStaticIndirectKey(ID3D11DeviceContext* context, const Dra
 
 // M5.12: a slot's static faces were (or will be) cleared: every cached draw stops claiming geometry in that slot, so its
 // draws are re-issued into it. Shared by the light-view static and G-buffer static paths and by slot changes in OnPresent.
-inline void ClearStaticCapturedSlots(uint64_t cleared_slot_mask) {
+enum class StaticCaptureClearScope : uint8_t {
+  ALL,
+  GBUFFER_ONLY,
+};
+
+inline void ClearStaticCapturedSlots(uint64_t cleared_slot_mask, StaticCaptureClearScope scope) {
   if (cleared_slot_mask == 0u) return;
   const uint64_t keep_mask = ~cleared_slot_mask;
+  const bool gbuffer_only = (scope == StaticCaptureClearScope::GBUFFER_ONLY);
   for (auto& [key, entry] : g_cube.static_captured_slots) {
+    if (gbuffer_only && !entry.gbuffer) continue;
     entry.captured_mask &= keep_mask;
   }
   std::erase_if(g_cube.static_captured_slots, [](const auto& entry) { return entry.second.captured_mask == 0u; });
+  if (gbuffer_only) return;
   for (auto& [key, mask] : g_cube.static_mesh_current) {
     mask &= keep_mask;
   }
@@ -1822,22 +1842,26 @@ inline uint64_t SelectBudgetedStaticSlots(uint64_t needed_mask, uint64_t draw_tr
 // M5.12: records the slots a static draw actually issued into: the frame budget, each slot's captured-draw count, and the
 // per-draw cache entry (only the slots really rendered, so budget-deferred slots are retried on later frames).
 inline void RecordStaticCaptureIssued(uint64_t draw_key, uint64_t issued_mask, uint64_t draw_tris,
-                                      uint64_t mesh_key = 0u) {
+                                      uint64_t mesh_key, bool gbuffer) {
   if (issued_mask == 0u) return;
   const auto issued_slots = static_cast<uint32_t>(std::popcount(issued_mask));
   g_cube.frame.static_slot_draws_used += issued_slots;
   g_cube.frame.static_slot_tris_used += draw_tris * issued_slots;
   for (uint64_t remaining = issued_mask; remaining != 0u; remaining &= remaining - 1u) {
-    g_cube.slots[std::countr_zero(remaining)].static_draws_captured += 1u;
+    CubeSlot& cube_slot = g_cube.slots[std::countr_zero(remaining)];
+    cube_slot.static_draws_captured += 1u;
+    if (gbuffer) cube_slot.gbuffer_refresh_pending = false;
   }
   if (const auto found = g_cube.static_captured_slots.find(draw_key); found != g_cube.static_captured_slots.end()) {
     found->second.captured_mask |= issued_mask;
     found->second.last_seen_frame = g_render.frame_serial;
     found->second.mesh_key = mesh_key;
+    found->second.gbuffer = gbuffer;
   } else if (g_cube.static_captured_slots.size() < CUBE_MAX_STATIC_CAPTURE_KEYS + 2048u) {
     g_cube.static_captured_slots.emplace(draw_key, StaticCaptureEntry{.captured_mask = issued_mask,
-                                                                     .last_seen_frame = g_render.frame_serial,
-                                                                     .mesh_key = mesh_key});
+                                                                      .last_seen_frame = g_render.frame_serial,
+                                                                      .mesh_key = mesh_key,
+                                                                      .gbuffer = gbuffer});
   } else {
     g_cube.frame.static_cache_overflow += 1u;
   }
@@ -2092,8 +2116,10 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
         if (!cube_slot.active || cube_slot.static_draws_captured == 0u) continue;
         cube_slot.clear_pending = true;
         cube_slot.static_capture_pose_valid = false;
+        cube_slot.gbuffer_refresh_pending = false;
+        cube_slot.last_refresh_frame = g_render.frame_serial;
       }
-      ClearStaticCapturedSlots(g_cube.active_slot_mask);
+      ClearStaticCapturedSlots(g_cube.active_slot_mask, StaticCaptureClearScope::ALL);
     }
     // Issue 1: only a target that has ever carried skinned casters is the dynamic source; non-skinned array targets (for
     // example 4096x4096x9 interior static slices) stay on the static layer, slice by slice.
@@ -2376,7 +2402,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
         cube_frame.static_reissued += 1u;
         const bool rigid_direct = direct && vertex.vs_class == contract::VsClass::Rigid;
         const uint64_t mesh_key = (rigid_direct ? ComputeDirectMeshKey(context, call, vertex.hash, true) : 0u);
-        RecordStaticCaptureIssued(draw_key, slot_mask, draw_tris, mesh_key);
+        RecordStaticCaptureIssued(draw_key, slot_mask, draw_tris, mesh_key, false);
         cube_frame.static_light_view_slot_tris += draw_tris * static_cast<uint64_t>(std::popcount(slot_mask));
         // The slots this rigid mesh now occupies in CUBE_LAYER_STATIC: the dynamic x3 pass skips them.
         if (rigid_direct) {
@@ -2656,7 +2682,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     }
     context->GSSetShader(nullptr, nullptr, 0u);
     if (issued_mask != 0u) {
-      RecordStaticCaptureIssued(draw_key, issued_mask, draw_tris, /*mesh_key=*/0u);
+      RecordStaticCaptureIssued(draw_key, issued_mask, draw_tris, /*mesh_key=*/0u, true);
       cube_frame.gbuffer_static_slot_tris += draw_tris * static_cast<uint64_t>(std::popcount(issued_mask));
       cube_frame.gbuffer_static_reissued += 1u;
     }
@@ -3537,6 +3563,7 @@ inline void OnPresent(
     g_cube.rate_epoch_initialized = true;
     g_cube.rate_epoch_slot_clears = g_cube.slot_clears;
     g_cube.rate_epoch_evictions = g_cube.evictions;
+    g_cube.rate_epoch_static_slot_refreshes = g_cube.static_slot_refreshes;
     // M5.10 P6: refresh the cached panel text on the next published frame.
     force_publish = true;
   }
@@ -3874,6 +3901,7 @@ inline void OnPresent(
                 .distance = light.distance,
                 .assigned_frame = g_render.frame_serial,
                 .clear_pending = true,
+                .last_refresh_frame = g_render.frame_serial,
             };
           };
           const auto distance_to = [](const ListedLight& light, const CubeSlot& cube_slot) {
@@ -3978,13 +4006,18 @@ inline void OnPresent(
           g_cube.active_slot_mask = 0u;
           g_cube.visible_slot_mask = 0u;
           for (uint32_t slot_index = 0u; slot_index < MAX_CUBE_LIGHTS; ++slot_index) {
-            const CubeSlot& cube_slot = g_cube.slots[slot_index];
+            CubeSlot& cube_slot = g_cube.slots[slot_index];
             if (cube_slot.active) {
               const uint64_t bit = 1ull << slot_index;
               g_cube.active_slot_mask |= bit;
               if (cube_slot.missed_readbacks < out_of_view_threshold) {
                 g_cube.visible_slot_mask |= bit;
+                if (cube_slot.visible_readbacks < UINT32_MAX) cube_slot.visible_readbacks += 1u;
+              } else {
+                cube_slot.visible_readbacks = 0u;
               }
+            } else {
+              cube_slot.visible_readbacks = 0u;
             }
           }
           g_cube.active_slots = static_cast<uint32_t>(std::popcount(g_cube.active_slot_mask));
@@ -3994,15 +4027,22 @@ inline void OnPresent(
           g_cube.dynamic_clear_pending_mask |= left_visible;
           g_cube.prev_visible_slot_mask = g_cube.visible_slot_mask;
           const uint32_t present_static_reissue = static_cast<uint32_t>(std::clamp(g_cube_static_reissue, 0.f, 2.f));
-          const bool back_valid = camera_back_length > 1e-3f;
-          const std::array<float, 3> back_direction = back_valid
-              ? std::array<float, 3>{stats.camera_back[0] / camera_back_length,
-                                     stats.camera_back[1] / camera_back_length,
-                                     stats.camera_back[2] / camera_back_length}
-              : std::array<float, 3>{};
+          struct RefreshCandidate {
+            float distance = 0.f;
+            uint32_t slot_index = 0u;
+            uint8_t frustum_state = 0u;
+            bool inside_radius = false;
+          };
+          std::array<RefreshCandidate, MAX_CUBE_LIGHTS> refresh_candidates = {};
+          uint32_t refresh_candidate_count = 0u;
+          uint64_t soft_refreshed_slots_this_present = 0u;
           for (uint32_t slot_index = 0u; slot_index < g_cube.applied.light_budget; ++slot_index) {
             CubeSlot& cube_slot = g_cube.slots[slot_index];
             if (!cube_slot.active) continue;
+            if (cube_slot.gbuffer_refresh_pending
+                && g_render.frame_serial - cube_slot.last_refresh_frame >= CUBE_SLOT_REFRESH_PENDING_TIMEOUT_FRAMES) {
+              cube_slot.gbuffer_refresh_pending = false;
+            }
             const std::array<float, 3> cur_vec = {stats.camera_position[0] - cube_slot.position[0],
                                                   stats.camera_position[1] - cube_slot.position[1],
                                                   stats.camera_position[2] - cube_slot.position[2]};
@@ -4018,14 +4058,13 @@ inline void OnPresent(
                   cur_frustum_state = 0u;
                   break;
                 }
-                if (signed_dist < cube_slot.radius) {
+                if (signed_dist < cube_slot.radius + CUBE_SLOT_REFRESH_FRUSTUM_INSIDE_MARGIN) {
                   cur_frustum_state = 1u;
                 }
               }
             }
             if (!cube_slot.static_capture_pose_valid) {
               cube_slot.static_capture_cam_pos = stats.camera_position;
-              cube_slot.static_capture_cam_back = back_direction;
               cube_slot.static_capture_frustum_state = cur_frustum_state;
               cube_slot.static_capture_inside_radius = cur_inside_radius;
               cube_slot.static_capture_pose_valid = true;
@@ -4034,6 +4073,10 @@ inline void OnPresent(
             if (present_static_reissue != 1u || cube_slot.clear_pending) continue;
             const uint64_t slot_bit = 1ull << slot_index;
             if ((g_cube.visible_slot_mask & slot_bit) == 0u) continue;
+            if (cube_slot.visible_readbacks < CUBE_SLOT_REFRESH_MIN_VISIBLE_READBACKS) continue;
+            if (cube_slot.static_draws_captured == 0u) continue;
+            if (cube_slot.gbuffer_refresh_pending) continue;
+            if (g_render.frame_serial - cube_slot.last_refresh_frame < CUBE_SLOT_REFRESH_COOLDOWN_FRAMES) continue;
             if (frustum_valid && cur_frustum_state == 0u) continue;
             const std::array<float, 3> prev_vec = {cube_slot.static_capture_cam_pos[0] - cube_slot.position[0],
                                                    cube_slot.static_capture_cam_pos[1] - cube_slot.position[1],
@@ -4046,33 +4089,44 @@ inline void OnPresent(
             } else if (prev_dist < CUBE_SLOT_REFRESH_MIN_PARALLAX_DIST && cur_dist >= CUBE_SLOT_REFRESH_UNPIN_DIST) {
               parallax_triggered = true;
             }
-            bool frustum_triggered = false;
-            if (frustum_valid) {
-              const bool entered_or_expanded =
-                  (cur_frustum_state > 0u && cube_slot.static_capture_frustum_state == 0u)
-                  || (cur_frustum_state == 2u && cube_slot.static_capture_frustum_state == 1u);
-              const bool partial_rotated =
-                  cur_frustum_state == 1u && cube_slot.static_capture_frustum_state == 1u && back_valid
-                  && (back_direction[0] * cube_slot.static_capture_cam_back[0]
-                      + back_direction[1] * cube_slot.static_capture_cam_back[1]
-                      + back_direction[2] * cube_slot.static_capture_cam_back[2]) < CUBE_SLOT_REFRESH_PARALLAX_COS;
-              frustum_triggered = entered_or_expanded || partial_rotated;
-            }
-            const float exit_hysteresis = std::min(CUBE_SLOT_REFRESH_RADIUS_HYSTERESIS, cube_slot.radius * 0.1f);
-            const bool radius_crossed = cube_slot.static_capture_inside_radius
-                                            ? (cur_dist > cube_slot.radius + exit_hysteresis)
-                                            : cur_inside_radius;
+            const bool frustum_triggered =
+                (cur_frustum_state > 0u && cube_slot.static_capture_frustum_state == 0u)
+                || (cur_frustum_state == 2u && cube_slot.static_capture_frustum_state == 1u);
+            const float exit_hysteresis = std::clamp(cube_slot.radius * 0.1f, CUBE_SLOT_REFRESH_RADIUS_HYSTERESIS_MIN,
+                                                     CUBE_SLOT_REFRESH_RADIUS_HYSTERESIS_MAX);
+            const bool radius_crossed =
+                cube_slot.radius >= CUBE_SLOT_REFRESH_MIN_RADIUS
+                && (cube_slot.static_capture_inside_radius ? (cur_dist > cube_slot.radius + exit_hysteresis)
+                                                           : cur_inside_radius);
             if (parallax_triggered || frustum_triggered || radius_crossed) {
-              cleared_slots_this_present |= slot_bit;
-              cube_slot.static_draws_captured = 0u;
-              cube_slot.static_capture_cam_pos = stats.camera_position;
-              cube_slot.static_capture_cam_back = back_direction;
-              cube_slot.static_capture_frustum_state = cur_frustum_state;
-              cube_slot.static_capture_inside_radius = cur_inside_radius;
-              g_cube.static_slot_refreshes += 1u;
+              refresh_candidates[refresh_candidate_count] = {.distance = cur_dist,
+                                                             .slot_index = slot_index,
+                                                             .frustum_state = cur_frustum_state,
+                                                             .inside_radius = cur_inside_radius};
+              refresh_candidate_count += 1u;
             }
           }
-          ClearStaticCapturedSlots(cleared_slots_this_present);
+          const uint32_t refresh_count = std::min(refresh_candidate_count, CUBE_SLOT_MAX_REFRESHES_PER_READBACK);
+          std::partial_sort(refresh_candidates.begin(), refresh_candidates.begin() + refresh_count,
+                            refresh_candidates.begin() + refresh_candidate_count,
+                            [](const RefreshCandidate& left, const RefreshCandidate& right) {
+                              if (left.distance != right.distance) return left.distance < right.distance;
+                              return left.slot_index < right.slot_index;
+                            });
+          for (uint32_t index = 0u; index < refresh_count; ++index) {
+            const RefreshCandidate& candidate = refresh_candidates[index];
+            CubeSlot& cube_slot = g_cube.slots[candidate.slot_index];
+            cube_slot.static_capture_cam_pos = stats.camera_position;
+            cube_slot.static_capture_frustum_state =
+                std::max(cube_slot.static_capture_frustum_state, candidate.frustum_state);
+            cube_slot.static_capture_inside_radius = candidate.inside_radius;
+            cube_slot.last_refresh_frame = g_render.frame_serial;
+            cube_slot.gbuffer_refresh_pending = true;
+            soft_refreshed_slots_this_present |= (1ull << candidate.slot_index);
+            g_cube.static_slot_refreshes += 1u;
+          }
+          ClearStaticCapturedSlots(cleared_slots_this_present, StaticCaptureClearScope::ALL);
+          ClearStaticCapturedSlots(soft_refreshed_slots_this_present, StaticCaptureClearScope::GBUFFER_ONLY);
         }
         stats.brightest = point_lights;
         std::ranges::sort(stats.brightest, [](const ListedLight& left, const ListedLight& right) {
@@ -4843,6 +4897,7 @@ inline void OnPresent(
       g_cube.rate_epoch_initialized = true;
       g_cube.rate_epoch_slot_clears = g_cube.slot_clears;
       g_cube.rate_epoch_evictions = g_cube.evictions;
+      g_cube.rate_epoch_static_slot_refreshes = g_cube.static_slot_refreshes;
     }
     if (publish_cube) {
       const double rate_elapsed_sec =
@@ -4854,6 +4909,11 @@ inline void OnPresent(
       const float evictions_per_sec =
           (rate_elapsed_sec >= 0.001
                ? static_cast<float>(static_cast<double>(g_cube.evictions - g_cube.rate_epoch_evictions) / rate_elapsed_sec)
+               : 0.f);
+      const float static_slot_refreshes_per_sec =
+          (rate_elapsed_sec >= 0.001
+               ? static_cast<float>(static_cast<double>(g_cube.static_slot_refreshes - g_cube.rate_epoch_static_slot_refreshes)
+                                    / rate_elapsed_sec)
                : 0.f);
       CubeSnapshot cube_snapshot = {
           .enabled = true,
@@ -4876,6 +4936,7 @@ inline void OnPresent(
           .lookahead = g_cube.lookahead,
           .static_cache_entries = g_cube.static_captured_slots.size(),
           .static_slot_refreshes = g_cube.static_slot_refreshes,
+          .static_slot_refreshes_per_sec = static_slot_refreshes_per_sec,
       };
       std::unique_lock lock(g_cube_published.mutex);
       g_cube_published.snapshot = std::move(cube_snapshot);
@@ -5356,11 +5417,12 @@ inline bool DrawTelemetryPanel() {
                      cube_snapshot.settings.light_clearance);
       std::format_to(out,
                      "[Cube] draws this frame: light-view {}, static re-issued {} (gbuf {}), cache hits {} (gbuf {}), deferred {}, "
-                     "slot-draws {}, cache size {}/{}, slot refreshes {}, over-32-slot pass {}, untracked targets {}\n",
+                     "slot-draws {}, cache size {}/{}, slot refreshes {} ({:.2f}/s), over-32-slot pass {}, untracked targets {}\n",
                      cube_frame.light_view_draws, cube_frame.static_reissued, cube_frame.gbuffer_static_reissued,
                      cube_frame.static_cache_hits, cube_frame.gbuffer_static_cache_hits, cube_frame.static_budget_deferred,
                      cube_frame.static_slot_draws_used, cube_snapshot.static_cache_entries, CUBE_MAX_STATIC_CAPTURE_KEYS,
-                     cube_snapshot.static_slot_refreshes, cube_frame.upper_pass_reissued, cube_frame.untracked_targets);
+                     cube_snapshot.static_slot_refreshes, cube_snapshot.static_slot_refreshes_per_sec,
+                     cube_frame.upper_pass_reissued, cube_frame.untracked_targets);
       std::format_to(out,
                      "[Cube] dynamic re-issued {} ({}/{} visible slots updated, {} deferred), deduplicated {} (static-dedup {}), "
                      "settled {}\n",
