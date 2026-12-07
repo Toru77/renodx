@@ -18565,7 +18565,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "Replaces the lighting output with a WRV debug image on Kai, Sora 1st and Sora 2nd. Selecting a view "
                    "while WRV Quality is Off temporarily activates Mid and allocates the volume; returning the view to "
                    "Off with Quality still Off releases all of it. The top-left compass paints this frame's voxelizer "
-                   "octant coverage (green) and the cumulative clipmap coverage (blue).",
+                   "octant coverage (green) and the decaying clipmap coverage (blue). Debug views replace lighting at "
+                   "t53, so Sora's forward clouds, water and glass composite over them by design.",
         .labels = std::vector<std::string>(falcom_wrv::kWrvDebugViewLabels.begin(),
                                           falcom_wrv::kWrvDebugViewLabels.end()),
         .is_visible = wrv_visible,
@@ -18636,6 +18637,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
               break;
             case falcom_wrv::capture::Phase::Failed:
               ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "Capture failed: %s", status.error.c_str());
+              ImGui::TextDisabled("enqueued=%u saved=%u failed=%u", status.enqueued_count, status.saved_count,
+                                  status.failed_count);
               break;
             case falcom_wrv::capture::Phase::Idle:
               ImGui::TextDisabled("7 8-bit PNGs; Off plus the six debug views.");

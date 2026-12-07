@@ -106,10 +106,10 @@ struct WrvBackendState {
   std::array<std::array<ID3D11ShaderResourceView*, kWrvAnisoMipCount>, kWrvFaceCount> face_mip_srv = {};
   std::array<ID3D11Texture3D*, kWrvFaceCount> bounce_tex = {};
   std::array<ID3D11ShaderResourceView*, kWrvFaceCount> bounce_srv = {};
-  ID3D11Texture3D* opacity_tex = nullptr;
-  ID3D11ShaderResourceView* opacity_srv = nullptr;
-  std::array<ID3D11UnorderedAccessView*, kWrvAnisoMipCount> opacity_mip_uav = {};
-  std::array<ID3D11ShaderResourceView*, kWrvAnisoMipCount> opacity_mip_srv = {};
+  // Aniso mip amortization: cascades whose origin moved this frame (one bit per cascade) plus one rotating far cascade
+  // are refreshed every frame; the rest keep their previous mips. aniso_far_cursor walks 1..cascade_count - 1.
+  uint32_t aniso_dirty_mask = 0u;
+  uint32_t aniso_far_cursor = 1u;
   ID3D11Buffer* octant_buffer = nullptr;
   ID3D11ShaderResourceView* octant_srv = nullptr;
   ID3D11UnorderedAccessView* octant_raw_uav = nullptr;
@@ -195,6 +195,11 @@ struct WrvBackendState {
   bool lamp_camera_valid = false;
   bool octant_clipmap_reset = false;
   std::array<uint32_t, kMaxWrvCascades> relight_cursor = {};
+
+  // Octant decay: each azimuth sector remembers the clipmap epoch that last credited it, so a stationary camera keeps
+  // its mask and a moving one loses coverage after two origin steps.
+  std::array<uint64_t, 8> octant_last_epoch = {};
+  uint64_t octant_readback_epoch = 0u;
 
   // Octant readback.
   bool octant_copy_pending = false;
@@ -422,10 +427,6 @@ inline void ReleaseAll(WrvBackendState& state) {
     ReleaseCom(state.bounce_srv[face]);
     ReleaseCom(state.bounce_tex[face]);
   }
-  for (auto& uav : state.opacity_mip_uav) ReleaseCom(uav);
-  for (auto& srv : state.opacity_mip_srv) ReleaseCom(srv);
-  ReleaseCom(state.opacity_srv);
-  ReleaseCom(state.opacity_tex);
   ReleaseCom(state.albedo_uav);
   ReleaseCom(state.albedo_srv);
   ReleaseCom(state.albedo_tex);
@@ -517,6 +518,10 @@ inline void ReleaseAll(WrvBackendState& state) {
   state.total_shadow_dedup = 0u;
   state.octant_frame = 0u;
   state.octant_clipmap = 0u;
+  state.octant_last_epoch.fill(0u);
+  state.octant_readback_epoch = 0u;
+  state.aniso_dirty_mask = 0u;
+  state.aniso_far_cursor = 1u;
 }
 
 inline HRESULT CompileGeometryShader(ID3D11Device* device, const char* entry_point, ID3D11GeometryShader** out) {
@@ -839,42 +844,26 @@ inline bool CreateWorldResources(ID3D11Device* device, WrvBackendState& state) {
     RecordInitFailure("normal_tex", result);
     return false;
   }
-  state.opacity_tex = CreateTexture3D(device, DXGI_FORMAT_R8_UNORM, width, height, depth, kWrvAnisoMipCount,
-                                      D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &result);
-  if (state.opacity_tex == nullptr) {
-    RecordInitFailure("opacity_tex", result);
-    return false;
-  }
   if (FAILED(device->CreateShaderResourceView(state.albedo_tex, nullptr, &state.albedo_srv))
       || FAILED(device->CreateUnorderedAccessView(state.albedo_tex, nullptr, &state.albedo_uav))
       || FAILED(device->CreateShaderResourceView(state.normal_tex, nullptr, &state.normal_srv))
-      || FAILED(device->CreateUnorderedAccessView(state.normal_tex, nullptr, &state.normal_uav))
-      || FAILED(device->CreateShaderResourceView(state.opacity_tex, nullptr, &state.opacity_srv))) {
+      || FAILED(device->CreateUnorderedAccessView(state.normal_tex, nullptr, &state.normal_uav))) {
     RecordInitFailure("tier_views", E_FAIL);
     return false;
   }
-  for (uint32_t mip = 0u; mip < kWrvAnisoMipCount; ++mip) {
-    state.opacity_mip_uav[mip] = CreateTexture3DUav(device, state.opacity_tex, DXGI_FORMAT_R8_UNORM, mip, &result);
-    if (state.opacity_mip_uav[mip] == nullptr) {
-      RecordInitFailure("opacity_mip_uav", result);
-      return false;
-    }
-    state.opacity_mip_srv[mip] = CreateTexture3DSrv(device, state.opacity_tex, DXGI_FORMAT_R8_UNORM, mip, &result);
-    if (state.opacity_mip_srv[mip] == nullptr) {
-      RecordInitFailure("opacity_mip_srv", result);
-      return false;
-    }
-  }
 
   for (uint32_t face = 0u; face < kWrvFaceCount; ++face) {
-    state.face_tex[face] = CreateTexture3D(device, DXGI_FORMAT_R32_UINT, width, height, depth, kWrvAnisoMipCount,
+    // RGBA16F guarantees typed UAV stores at FL11.0, so the face carries un-premultiplied radiance in .rgb and the
+    // surface's directional coverage in .a; the separate R8_UNORM opacity volume is gone.
+    state.face_tex[face] = CreateTexture3D(device, DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, depth,
+                                           kWrvAnisoMipCount,
                                            D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &result);
     if (state.face_tex[face] == nullptr) {
       RecordInitFailure("face_tex", result);
       return false;
     }
-    state.bounce_tex[face] = CreateTexture3D(device, DXGI_FORMAT_R32_UINT, bounce_width, bounce_height, bounce_depth,
-                                             1u, D3D11_BIND_SHADER_RESOURCE, &result);
+    state.bounce_tex[face] = CreateTexture3D(device, DXGI_FORMAT_R16G16B16A16_FLOAT, bounce_width, bounce_height,
+                                             bounce_depth, 1u, D3D11_BIND_SHADER_RESOURCE, &result);
     if (state.bounce_tex[face] == nullptr) {
       RecordInitFailure("bounce_tex", result);
       return false;
@@ -885,12 +874,14 @@ inline bool CreateWorldResources(ID3D11Device* device, WrvBackendState& state) {
       return false;
     }
     for (uint32_t mip = 0u; mip < kWrvAnisoMipCount; ++mip) {
-      state.face_mip_uav[face][mip] = CreateTexture3DUav(device, state.face_tex[face], DXGI_FORMAT_R32_UINT, mip, &result);
+      state.face_mip_uav[face][mip] = CreateTexture3DUav(device, state.face_tex[face], DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                                         mip, &result);
       if (state.face_mip_uav[face][mip] == nullptr) {
         RecordInitFailure("face_mip_uav", result);
         return false;
       }
-      state.face_mip_srv[face][mip] = CreateTexture3DSrv(device, state.face_tex[face], DXGI_FORMAT_R32_UINT, mip, &result);
+      state.face_mip_srv[face][mip] = CreateTexture3DSrv(device, state.face_tex[face], DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                                         mip, &result);
       if (state.face_mip_srv[face][mip] == nullptr) {
         RecordInitFailure("face_mip_srv", result);
         return false;
@@ -923,9 +914,8 @@ inline bool CreateWorldResources(ID3D11Device* device, WrvBackendState& state) {
   }
 
   state.vram_bytes = Bytes3D(width, height, depth, 1u, 4u) * 2u
-      + Bytes3D(width, height, depth, kWrvAnisoMipCount, 1u)
-      + Bytes3D(width, height, depth, kWrvAnisoMipCount, 4u) * kWrvFaceCount
-      + Bytes3D(bounce_width, bounce_height, bounce_depth, 1u, 4u) * kWrvFaceCount
+      + Bytes3D(width, height, depth, kWrvAnisoMipCount, 8u) * kWrvFaceCount
+      + Bytes3D(bounce_width, bounce_height, bounce_depth, 1u, 8u) * kWrvFaceCount
       + kWrvDummyRtvSize * kWrvDummyRtvSize;
   return true;
 }
@@ -943,17 +933,20 @@ inline void ClearWorldResources(ID3D11DeviceContext* context, WrvBackendState& s
   }
   for (const auto& face_uavs : state.face_mip_uav) {
     for (ID3D11UnorderedAccessView* uav : face_uavs) {
-      context->ClearUnorderedAccessViewUint(uav, zero_uint);
+      context->ClearUnorderedAccessViewFloat(uav, zero_float);
     }
-  }
-  for (ID3D11UnorderedAccessView* uav : state.opacity_mip_uav) {
-    context->ClearUnorderedAccessViewFloat(uav, zero_float);
   }
   const D3D11_BOX box = BounceCopyBox(state);
   for (uint32_t face = 0u; face < kWrvFaceCount; ++face) {
     context->CopySubresourceRegion(state.bounce_tex[face], 0u, 0u, 0u, 0u, state.face_tex[face],
                                    kWrvAnisoMipCount - 1u, &box);
   }
+  // A fresh allocation has no defined mips, so every cascade must be rebuilt before the amortized refresh takes over.
+  state.aniso_dirty_mask = (1u << state.cascade_count) - 1u;
+  state.aniso_far_cursor = 1u;
+  state.octant_last_epoch.fill(0u);
+  state.octant_readback_epoch = 0u;
+  state.octant_clipmap = 0u;
   state.octant_clipmap_reset = true;
 }
 
@@ -965,8 +958,8 @@ inline bool CreateScreenResources(ID3D11Device* device, ID3D11DeviceContext* con
   if (depth_w == 0u || depth_h == 0u) return false;
   const uint32_t radiance_w = std::max(1u, depth_w / 2u);
   const uint32_t radiance_h = std::max(1u, depth_h / 2u);
-  // R11G11B10_FLOAT has no typed-UAV-store support at feature level 11_0, so the mutable radiance targets are
-  // RGBA16F while the world-space face radiance uses the packed R11G11B10 bit layout in R32_UINT textures.
+  // R11G11B10_FLOAT has no typed-UAV-store support at feature level 11_0, so every mutable WRV target is RGBA16F; the
+  // world-space face radiance uses the same format and carries its directional coverage in .a.
   const D3D11_TEXTURE2D_DESC radiance_desc = {
       .Width = radiance_w,
       .Height = radiance_h,
@@ -1116,6 +1109,7 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
     }
     if (!cascade_moved[cascade]) continue;
     moved = true;
+    state.aniso_dirty_mask |= 1u << cascade;
     // Publish the new origin before the clear dispatch. The clear shader resolves WrvStackedFromWindow, i.e.
     // wrap(origin + window), so it must see the origin the clipmap is about to use; clearing against the old origin
     // erases still-visible voxels and leaves the newly exposed band stale.
@@ -1132,6 +1126,12 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
     state.recapture_wave_active = true;
     state.recapture_burst = true;
     state.recapture_pending = false;
+    // A teleport invalidates every cascade's mips and every sector's coverage at once.
+    state.aniso_dirty_mask = (1u << state.cascade_count) - 1u;
+    state.octant_last_epoch.fill(0u);
+    state.octant_readback_epoch = 0u;
+    state.octant_clipmap = 0u;
+    state.octant_clipmap_reset = true;
   } else if (state.recapture_wave_active) {
     state.recapture_pending = true;
   } else {
@@ -1153,8 +1153,8 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
   ID3D11Buffer* clipmap = state.clipmap_cb;
   context->CSSetConstantBuffers(11u, 1u, &clipmap);
 
-  // Clear only the exposed band on each moved axis with the new origin already in b11. Mode 0 clears tier+normal at
-  // u0/u1, mode 1 clears the six faces plus opacity at u0..u6. Two dispatches keep the UAV count legal at FL11.0.
+  // Clear only the exposed band on each moved axis with the new origin already in b11. One dispatch clears u0 tier,
+  // u1 normal and u2..u7 the six RGBA16F faces: exactly the eight UAV slots FL11.0 allows.
   for (uint32_t cascade = 0u; cascade < state.cascade_count; ++cascade) {
     if (!cascade_moved[cascade]) continue;
     for (uint32_t axis = 0u; axis < 3u; ++axis) {
@@ -1164,7 +1164,6 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
       const int32_t minimum = delta[cascade][axis] > 0 ? static_cast<int32_t>(state.grid[axis]) - count : 0;
       WrvPassCb pass = {};
       pass.state[0] = cascade;
-      pass.state[3] = 0u;
       pass.clear_min[axis] = minimum;
       pass.clear_extent[axis] = count;
       for (uint32_t other = 0u; other < 3u; ++other) {
@@ -1183,27 +1182,12 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
       const UINT groups_x = CeilDiv(static_cast<uint32_t>(pass.clear_extent[0]), 8u);
       const UINT groups_y = CeilDiv(static_cast<uint32_t>(pass.clear_extent[1]), 8u);
       const UINT groups_z = CeilDiv(static_cast<uint32_t>(pass.clear_extent[2]), 4u);
-      // Mode 0: albedo/normal, bound to the face slots 0/1 the shader reuses for them.
-      {
-        std::array<ID3D11UnorderedAccessView*, 2> uavs = {state.albedo_uav, state.normal_uav};
-        context->CSSetUnorderedAccessViews(0u, 2u, uavs.data(), nullptr);
-        context->Dispatch(groups_x, groups_y, groups_z);
-        context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
-      }
-      // Mode 1: six faces plus opacity at u0..u6.
-      {
-        std::array<ID3D11UnorderedAccessView*, 7> uavs = {
-            state.face_mip_uav[0][0], state.face_mip_uav[1][0], state.face_mip_uav[2][0], state.face_mip_uav[3][0],
-            state.face_mip_uav[4][0], state.face_mip_uav[5][0], state.opacity_mip_uav[0]};
-        pass.state[3] = 1u;
-        if (SUCCEEDED(context->Map(state.pass_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
-          std::memcpy(mapped.pData, &pass, sizeof(pass));
-          context->Unmap(state.pass_cb, 0u);
-          context->CSSetUnorderedAccessViews(0u, 7u, uavs.data(), nullptr);
-          context->Dispatch(groups_x, groups_y, groups_z);
-          context->CSSetUnorderedAccessViews(0u, 7u, kNullUavs, nullptr);
-        }
-      }
+      std::array<ID3D11UnorderedAccessView*, 8> uavs = {
+          state.albedo_uav, state.normal_uav, state.face_mip_uav[0][0], state.face_mip_uav[1][0],
+          state.face_mip_uav[2][0], state.face_mip_uav[3][0], state.face_mip_uav[4][0], state.face_mip_uav[5][0]};
+      context->CSSetUnorderedAccessViews(0u, 8u, uavs.data(), nullptr);
+      context->Dispatch(groups_x, groups_y, groups_z);
+      context->CSSetUnorderedAccessViews(0u, 8u, kNullUavs, nullptr);
     }
   }
   context->CSSetConstantBuffers(11u, 1u, kNullCbs);
@@ -1813,22 +1797,22 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
   }
 
   // Relight runs before inject: it reads the tier words and writes the six face mips, so injecting first would let the
-  // relight overwrite fresh Tier-3 voxels whenever their slice came around. opacity_srv is deliberately absent at t2:
-  // the pass writes opacity mip 0 (u6), and a whole-chain SRV over the same texture would overlap that UAV subresource.
+  // relight overwrite fresh Tier-3 voxels whenever their slice came around. Each face texel carries un-premultiplied
+  // radiance plus the surface's directional coverage, so six UAVs are enough and the opacity volume is gone.
   {
     PassBegin(context, kPassRelight);
     std::array<ID3D11ShaderResourceView*, 4> srvs = {state.albedo_srv, state.normal_srv, nullptr, state.lamp_srv};
     std::array<ID3D11ShaderResourceView*, 6> faces = {state.bounce_srv[0], state.bounce_srv[1], state.bounce_srv[2],
                                                        state.bounce_srv[3], state.bounce_srv[4], state.bounce_srv[5]};
-    std::array<ID3D11UnorderedAccessView*, 7> uavs = {
+    std::array<ID3D11UnorderedAccessView*, 6> uavs = {
         state.face_mip_uav[0][0], state.face_mip_uav[1][0], state.face_mip_uav[2][0], state.face_mip_uav[3][0],
-        state.face_mip_uav[4][0], state.face_mip_uav[5][0], state.opacity_mip_uav[0]};
+        state.face_mip_uav[4][0], state.face_mip_uav[5][0]};
     context->CSSetShaderResources(0u, 4u, srvs.data());
     context->CSSetShaderResources(10u, 6u, faces.data());
     // b0 carries the SH ambient probe and the scene shadow colour the sun term is scaled by.
     BindComputeConstants(context, inputs.scene_cb);
     context->CSSetShader(state.relight_cs, nullptr, 0u);
-    context->CSSetUnorderedAccessViews(0u, 7u, uavs.data(), nullptr);
+    context->CSSetUnorderedAccessViews(0u, 6u, uavs.data(), nullptr);
     for (uint32_t cascade = 0u; cascade < state.cascade_count; ++cascade) {
       const uint32_t divisor = (state.tier == static_cast<uint32_t>(WrvTier::Low) || cascade != 0u) ? 4u : 2u;
       const uint32_t slices = std::max(1u, CeilDiv(state.grid[2], divisor));
@@ -1842,7 +1826,7 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
       context->Dispatch(CeilDiv(state.grid[0], 8u), CeilDiv(state.grid[1], 8u), count);
       state.relight_cursor[cascade] = (start + count) % state.grid[2];
     }
-    context->CSSetUnorderedAccessViews(0u, 7u, kNullUavs, nullptr);
+    context->CSSetUnorderedAccessViews(0u, 6u, kNullUavs, nullptr);
     context->CSSetShaderResources(0u, 4u, kNullSrvs);
     context->CSSetShaderResources(10u, 6u, kNullSrvs);
     PassEnd(context, kPassRelight);
@@ -1870,34 +1854,54 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
     PassEnd(context, kPassInject);
   }
 
-  // Aniso mips: two dispatches build mips 1 and 2 for all six faces and every cascade (the shader derives the cascade
-  // from the stacked destination z), then mip 2 is copied into the bounce texture. Source and destination are adjacent
-  // mips of the same texture, so the bindings use single-mip SRVs: binding the whole chain while writing a mip UAV
-  // overlaps and D3D11 rejects the dispatch.
+  // Aniso mips: two dispatches build mips 1 and 2 for every face and the cascades that need them. Cascade 0 plus one
+  // rotating far cascade are always refreshed; a cascade whose origin stepped this frame is added through
+  // aniso_dirty_mask. The active set is packed into clear_min and state.z so the shader maps its dispatch slot back to
+  // a real cascade without dynamic indexing, which keeps the pass inside its 0.06 ms budget. Source and destination are
+  // adjacent mips of the same texture, so the bindings use single-mip SRVs: binding the whole chain while writing a mip
+  // UAV overlaps and D3D11 rejects the dispatch.
   {
     PassBegin(context, kPassMips);
     context->CSSetShader(state.aniso_cs, nullptr, 0u);
+    const uint32_t all_mask = (1u << state.cascade_count) - 1u;
+    uint32_t active_mask = (state.aniso_dirty_mask | 1u) & all_mask;
+    if (state.cascade_count > 1u) {
+      const uint32_t far_cascade =
+          1u + ((state.aniso_far_cursor - 1u) % (state.cascade_count - 1u));
+      active_mask |= 1u << far_cascade;
+      state.aniso_far_cursor = (state.aniso_far_cursor % (state.cascade_count - 1u)) + 1u;
+    }
+    uint32_t active[kMaxWrvCascades] = {};
+    uint32_t active_count = 0u;
+    for (uint32_t cascade = 0u; cascade < state.cascade_count; ++cascade) {
+      if ((active_mask & (1u << cascade)) == 0u) continue;
+      active[active_count] = cascade;
+      active_count += 1u;
+    }
+    state.aniso_dirty_mask = 0u;
     for (uint32_t mip = 1u; mip < kWrvAnisoMipCount; ++mip) {
-      std::array<ID3D11ShaderResourceView*, 7> srvs = {
+      std::array<ID3D11ShaderResourceView*, 6> srvs = {
           state.face_mip_srv[0][mip - 1u], state.face_mip_srv[1][mip - 1u], state.face_mip_srv[2][mip - 1u],
-          state.face_mip_srv[3][mip - 1u], state.face_mip_srv[4][mip - 1u], state.face_mip_srv[5][mip - 1u],
-          state.opacity_mip_srv[mip - 1u]};
-      std::array<ID3D11UnorderedAccessView*, 7> uavs = {
+          state.face_mip_srv[3][mip - 1u], state.face_mip_srv[4][mip - 1u], state.face_mip_srv[5][mip - 1u]};
+      std::array<ID3D11UnorderedAccessView*, 6> uavs = {
           state.face_mip_uav[0][mip], state.face_mip_uav[1][mip], state.face_mip_uav[2][mip],
-          state.face_mip_uav[3][mip], state.face_mip_uav[4][mip], state.face_mip_uav[5][mip],
-          state.opacity_mip_uav[mip]};
+          state.face_mip_uav[3][mip], state.face_mip_uav[4][mip], state.face_mip_uav[5][mip]};
       WrvPassCb pass = {};
       pass.flags[2] = mip;
+      pass.state[2] = active_count;
+      for (uint32_t index = 0u; index < active_count; ++index) {
+        pass.clear_min[index] = static_cast<int32_t>(active[index]);
+      }
       UploadPassConstants(context, pass);
-      context->CSSetShaderResources(0u, 7u, srvs.data());
+      context->CSSetShaderResources(0u, 6u, srvs.data());
       BindComputeConstants(context, nullptr);
-      context->CSSetUnorderedAccessViews(0u, 7u, uavs.data(), nullptr);
+      context->CSSetUnorderedAccessViews(0u, 6u, uavs.data(), nullptr);
       const uint32_t width = std::max(1u, state.grid[0] >> mip);
       const uint32_t height = std::max(1u, state.grid[1] >> mip);
       const uint32_t depth = std::max(1u, state.grid[2] >> mip);
-      context->Dispatch(CeilDiv(width, 4u), CeilDiv(height, 4u), CeilDiv(depth * state.cascade_count, 4u));
-      context->CSSetUnorderedAccessViews(0u, 7u, kNullUavs, nullptr);
-      context->CSSetShaderResources(0u, 7u, kNullSrvs);
+      context->Dispatch(CeilDiv(width, 4u), CeilDiv(height, 4u), CeilDiv(depth * active_count, 4u));
+      context->CSSetUnorderedAccessViews(0u, 6u, kNullUavs, nullptr);
+      context->CSSetShaderResources(0u, 6u, kNullSrvs);
     }
     const D3D11_BOX box = BounceCopyBox(state);
     for (uint32_t face = 0u; face < kWrvFaceCount; ++face) {
@@ -1911,7 +1915,7 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
 inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& inputs, uint32_t view) {
   WrvBackendState& state = g_backend;
   if (view == 0u) return;
-  std::array<ID3D11ShaderResourceView*, 6> first = {state.albedo_srv, state.normal_srv, state.opacity_srv,
+  std::array<ID3D11ShaderResourceView*, 6> first = {state.albedo_srv, state.normal_srv, nullptr,
                                                     inputs.depth, state.radiance_srv, state.octant_srv};
   std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                     state.face_srv[3], state.face_srv[4], state.face_srv[5]};
@@ -2002,6 +2006,9 @@ inline bool AdmitVoxelizerDraw(ID3D11DeviceContext* context) {
 inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::DrawCall& call,
                               const internal::VertexShaderInfo& vertex, bool shadow) {
   WrvBackendState& state = g_backend;
+  // Only rigid casters are voxelized: skinned, wind and animated geometry is re-issued from a stale pose and bakes a
+  // permanent trail, so it must never enter the static cache.
+  if (vertex.vs_class != falcom_world::contract::VsClass::Rigid) return;
   if (shadow && (!vertex.shadow_world_compatible || vertex.shadow_cb_slot < 0)) return;
   if (!(call.indirect == false || call.indirect_draw_count == 1u)) return;
 
@@ -2352,7 +2359,11 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     if (rtv != nullptr) rtv_count += 1u;
   }
 
-  const bool shadow = dsv != nullptr && vertex.view == falcom_world::contract::VsView::Light;
+  // Shadow casters must be rigid and non-character: a skinned draw re-issued from a stale pose bakes a permanent grey
+  // trail where the character used to stand, and an alpha-tested caster would need its mask to be voxelized correctly.
+  const bool shadow = dsv != nullptr && vertex.view == falcom_world::contract::VsView::Light
+      && vertex.vs_class == falcom_world::contract::VsClass::Rigid
+      && (pixel_pipeline == 0u || (pixel_known && !pixel.alpha_tested && !pixel.non_static_caster));
   const bool gbuffer = dsv != nullptr && vertex.view == falcom_world::contract::VsView::Camera && rtv_count >= 2u
       && vertex.vs_class == falcom_world::contract::VsClass::Rigid && pixel_known && !pixel.alpha_tested
       && !pixel.non_static_caster;
@@ -2382,7 +2393,23 @@ inline void PollOctantReadback(ID3D11DeviceContext* context) {
     std::array<uint32_t, 2> words = {};
     std::memcpy(words.data(), mapped.pData, sizeof(words));
     state.octant_frame = words[0];
-    state.octant_clipmap = words[1];
+    // Decay: a sector stays published for two origin steps after the last draw that credited it, so a stationary camera
+    // keeps its mask while a moving one loses coverage instead of latching it forever.
+    const uint64_t epoch = state.clipmap_epoch;
+    uint32_t decayed = 0u;
+    for (uint32_t sector = 0u; sector < 8u; ++sector) {
+      if ((words[1] & (1u << sector)) != 0u) state.octant_last_epoch[sector] = epoch;
+      if (state.octant_last_epoch[sector] != 0u && epoch <= state.octant_last_epoch[sector] + 2u) {
+        decayed |= 1u << sector;
+      }
+    }
+    state.octant_clipmap = decayed;
+    // The GPU word accumulates until it is cleared, so restart it whenever the clipmap epoch moved; the published mask
+    // above already carries the two-epoch window.
+    if (epoch != state.octant_readback_epoch) {
+      state.octant_readback_epoch = epoch;
+      state.octant_clipmap_reset = true;
+    }
     context->Unmap(state.octant_staging, 0u);
   }
   state.octant_map_pending = false;
@@ -2439,6 +2466,9 @@ inline void PollVoxelizeTimings(ID3D11DeviceContext* context) {
 
 inline void PublishRuntimeStats() {
   WrvBackendState& state = g_backend;
+  // Read the capture status before taking the stats lock: the capture worker takes its own publication lock and must
+  // never be nested under the stats lock.
+  const capture::CaptureStatus capture_status = capture::GetStatus();
   const std::unique_lock lock(g_runtime_stats.mutex);
   g_runtime_stats.tier =
       state.backend_reason == WrvReasonCode::BACKEND_INIT_FAILED ? 0u : state.tier;
@@ -2466,6 +2496,14 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.tier_implied_by_debug = RequestedQualityTier() == 0u && EffectiveTier() != 0u;
   g_runtime_stats.backend_reason = state.backend_reason;
   g_runtime_stats.backend_status = state.backend_status;
+  g_runtime_stats.capture = WrvCaptureSummary{
+      .phase = capture::PhaseName(capture_status.phase),
+      .view_index = capture_status.view_index,
+      .enqueued = capture_status.enqueued_count,
+      .saved = capture_status.saved_count,
+      .failed = capture_status.failed_count,
+      .error = capture_status.error,
+  };
   // total_ms belongs to WRV: it is the sum of the WRV passes. The M0 frame total (g_render.total_ms) is a different
   // measurement and is published separately as frame_gpu_ms.
   WrvPassTimings timings = state.timings;
@@ -2513,8 +2551,8 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
                       const reshade::api::rect*, const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
   // The debug-view capture runs before the tier gate: a cold capture starts from Off and needs the swapchain readback
   // even while WRV has released every resource. It also runs before ReShade draws its overlay, so the PNGs stay clean.
-  capture::OnPresent(queue, swapchain,
-                     g_backend.recapture_wave_active || g_backend.recapture_pending);
+  capture::OnPresent(queue, swapchain, g_backend.recapture_wave_active || g_backend.recapture_pending,
+                     internal::g_render.frame);
   if (DesiredTier() == 0u) {
     WrvBackendState& state = g_backend;
     if (state.t53_bound && queue != nullptr) {

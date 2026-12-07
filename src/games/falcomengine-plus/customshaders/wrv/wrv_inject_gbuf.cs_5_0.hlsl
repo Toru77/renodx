@@ -5,10 +5,11 @@
 // cascade that contains it:
 //   u0 g_wrv_albedo_tier : WrvPackAlbedoTierEmissive(albedo, 3, radiance.a)
 //   u1 g_wrv_normal      : (3 << 24) | encoded normal
-//   u2..u7 g_wrv_faces   : this frame's screen radiance, directionally weighted by the surface normal
+//   u2..u7 g_wrv_faces   : this frame's screen radiance with the surface's per-face coverage
 // Both tier words are plain stores: a Tier-3 voxel is the freshest visible surface, and the half-resolution grid gives
-// exactly one writer per texel. The octant mask (u3 of the voxelizer) is deliberately not touched here: it proves
-// off-screen voxel coverage and must not be contaminated by the visible G-buffer.
+// exactly one writer per texel. Writing the face coverage here makes a fresh Tier-3 voxel fully opaque on frame 0
+// instead of waiting for relight to reach its slice. The octant mask (u3 of the voxelizer) is deliberately not touched
+// here: it proves off-screen voxel coverage and must not be contaminated by the visible G-buffer.
 //
 // Dynamic character pixels are excluded. They are lit by the game's toon path with their own ambient and rim terms, so
 // injecting them leaves character-shaped ghosts in the volume after the character moves away.
@@ -26,7 +27,7 @@ Texture2D<float4> g_wrv_radiance : register(t3);
 
 RWTexture3D<uint> g_wrv_albedo_tier : register(u0);
 RWTexture3D<uint> g_wrv_normal : register(u1);
-RWTexture3D<uint> g_wrv_faces[6] : register(u2);
+RWTexture3D<float4> g_wrv_faces[6] : register(u2);
 
 cbuffer cb_scene : register(b0)
 {
@@ -80,7 +81,10 @@ void main(uint2 p : SV_DispatchThreadID)
     g_wrv_normal[stacked] = packed_normal;
     [unroll]
     for (uint face = 0u; face < 6u; ++face) {
-      g_wrv_faces[face][stacked] = WrvPackR11G11B10(rad_e.rgb * WrvFaceWeight(face, n));
+      const float face_opacity = WrvFaceOpacity(face, n);
+      g_wrv_faces[face][stacked] = face_opacity > 1e-4
+          ? float4(WrvClampFp16(rad_e.rgb), face_opacity)
+          : float4(0.0, 0.0, 0.0, 0.0);
     }
   }
 }

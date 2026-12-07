@@ -6,10 +6,11 @@
 //   u1 g_wrv_albedo_tier : InterlockedCompareExchange, empty cell -> (1 << 24) | grey8   (Tier-1 neutral geometry)
 //   u2 g_wrv_normal      : plain store by the thread that claimed the cell
 //   u3 g_wrv_voxel_octants: InterlockedOr of the camera-centered azimuth bit at byte 0 (this frame) and byte 4 (clipmap)
-// The claim only succeeds on an empty cell, so a Tier-3 G-buffer voxel is never overwritten by geometry behind it and
-// no write introduces a direction or brightness bias. The bound RTV has RenderTargetWriteMask 0 and only exists so
-// D3D11 never rasterizes into a null render target; the four output-merger slots (RTV target 0 + u1..u3) stay inside
-// D3D11's eight-slot limit.
+// The octant credit is shadow-caster only: camera draws rasterize visible surfaces, not world coverage, so they must not
+// inflate the clipmap mask. The claim only succeeds on an empty cell, so a Tier-3 G-buffer voxel is never overwritten by
+// geometry behind it and no write introduces a direction or brightness bias. The bound RTV has RenderTargetWriteMask 0
+// and only exists so D3D11 never rasterizes into a null render target; the four output-merger slots (RTV target 0 +
+// u1..u3) stay inside D3D11's eight-slot limit.
 //
 // Only Tier-1 and Tier-3 writes exist in M1; Tier-2 mesh albedo is deliberately absent.
 
@@ -23,7 +24,7 @@ struct WrvVoxelOutput
 {
   float4 position : SV_Position;
   nointerpolation float4 plane : TEXCOORD0;  // x cascade, y axis, z slice, w face sign
-  nointerpolation float3 world : TEXCOORD1;  // triangle centroid in world space
+  nointerpolation float4 world : TEXCOORD1;  // xyz triangle centroid in world space, w = shadow caster flag
 };
 
 void main(WrvVoxelOutput input, out float4 dummy : SV_Target0)
@@ -61,9 +62,11 @@ void main(WrvVoxelOutput input, out float4 dummy : SV_Target0)
     g_wrv_normal[stacked] = (1u << 24) | WrvPackNormal24(face_normal);
   }
 
-  const uint octant = WrvAzimuthOctantBit(input.world.x - wrv_camera_pos.x, input.world.z - wrv_camera_pos.z);
-  if (octant != 0u) {
-    g_wrv_voxel_octants.InterlockedOr(0u, octant);
-    g_wrv_voxel_octants.InterlockedOr(4u, octant);
+  if (input.world.w > 0.5f) {
+    const uint octant = WrvAzimuthOctantBit(input.world.x - wrv_camera_pos.x, input.world.z - wrv_camera_pos.z);
+    if (octant != 0u) {
+      g_wrv_voxel_octants.InterlockedOr(0u, octant);
+      g_wrv_voxel_octants.InterlockedOr(4u, octant);
+    }
   }
 }

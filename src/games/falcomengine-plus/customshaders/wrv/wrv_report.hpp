@@ -81,7 +81,6 @@ inline constexpr uint64_t COPY_FEEDBACK_MS = 2000u;
 // Bound to the WRV Debug Log setting; the atomics below are its render-thread mirror.
 inline float g_debug_log_enabled = 0.f;
 inline std::atomic<bool> g_diag_enabled{false};
-inline WrvLogRing g_log_ring;
 inline WrvDiagSnapshot g_wrv_snapshot;
 inline std::atomic<uint64_t> g_copy_feedback_tick{0u};
 inline std::atomic<uint32_t> g_copy_feedback_chars{0u};
@@ -1268,6 +1267,7 @@ inline void PublishSnapshot() {
     census.tier_implied_by_debug = g_runtime_stats.tier_implied_by_debug;
     census.backend_reason = g_runtime_stats.backend_reason;
     census.backend_status = g_runtime_stats.backend_status;
+    census.capture = g_runtime_stats.capture;
   }
   // Slot 9 is the WRV backend's own state: unsupported game, failed creation or incomplete lighting inputs.
   census.reason_codes[9] = WrvReasonName(census.backend_reason);
@@ -1633,6 +1633,11 @@ inline void CopyReportToClipboard(const char* game) {
                         census.static_cache_hits, census.static_shadow_dedup_hits, census.frame_reissue_direct,
                         census.frame_reissue_indirect, census.frame_reissue_triangles, census.frame_cache_hits,
                         census.frame_shadow_dedup_hits, census.frame_oversized_reissues, census.lamp_cache_active);
+    text += std::format("  capture={} view={}/{} enqueued={} saved={} failed={} error={}\n",
+                        census.capture.phase, census.capture.view_index,
+                        static_cast<uint32_t>(WrvDebugView::COUNT), census.capture.enqueued, census.capture.saved,
+                        census.capture.failed,
+                        census.capture.error.empty() ? "none" : census.capture.error.c_str());
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"

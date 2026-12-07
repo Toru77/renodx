@@ -50,12 +50,13 @@ struct WrvVoxelOutput
 {
   float4 position : SV_Position;
   nointerpolation float4 plane : TEXCOORD0;
-  nointerpolation float3 world : TEXCOORD1;
+  nointerpolation float4 world : TEXCOORD1;  // xyz triangle centroid, w = 1 for a shadow caster
 };
 
 // Projects one world-space triangle into cascade `cascade`. Returns without emitting when the triangle is degenerate,
-// faces a different dominant axis slice, or lies wholly outside the plane after the half-texel bloat.
-void EmitCascade(float3 world[3], uint cascade, inout TriangleStream<WrvVoxelOutput> stream)
+// faces a different dominant axis slice, or lies wholly outside the plane after the half-texel bloat. `is_shadow` rides
+// along in world.w so the pixel shader only credits octant coverage to shadow casters, never to camera draws.
+void EmitCascade(float3 world[3], uint cascade, bool is_shadow, inout TriangleStream<WrvVoxelOutput> stream)
 {
   const uint3 grid = wrv_grid_dim.xyz;
   if (cascade >= wrv_grid_dim.w || any(grid == uint3(0, 0, 0))) return;
@@ -150,7 +151,7 @@ void EmitCascade(float3 world[3], uint cascade, inout TriangleStream<WrvVoxelOut
 
   WrvVoxelOutput output;
   output.plane = float4((float)cascade, (float)axis, (float)slice, sign);
-  output.world = (world[0] + world[1] + world[2]) * (1.0 / 3.0);
+  output.world = float4((world[0] + world[1] + world[2]) * (1.0 / 3.0), is_shadow ? 1.0 : 0.0);
   [unroll]
   for (uint emit_corner = 0u; emit_corner < 3u; ++emit_corner)
   {
@@ -176,7 +177,7 @@ void WrvVoxelizeShadowGS(triangle WrvVoxelInput input[3], uint instance : SV_GSI
     }
     world[corner] = input[corner].position.xyz / input[corner].position.w;
   }
-  EmitCascade(world, instance, stream);
+  EmitCascade(world, instance, true, stream);
 }
 
 [instance(4)]
@@ -201,7 +202,7 @@ void WrvVoxelizeCameraGS(triangle WrvVoxelInput input[3], uint instance : SV_GSI
     }
     world[corner] = world_h.xyz / world_h.w;
   }
-  EmitCascade(world, instance, stream);
+  EmitCascade(world, instance, false, stream);
 }
 )hlsl";
 

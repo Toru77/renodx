@@ -1,5 +1,5 @@
-// WRV common HLSL: the b11/b12 constant layout, toroidal voxel addressing, the packed R11G11B10 radiance encoding,
-// the 8-bit octant helper and the 6-face directional lookup shared by every WRV pass.
+// WRV common HLSL: the b11/b12 constant layout, toroidal voxel addressing, the RGBA16F face radiance layout with its
+// per-face coverage, the 8-bit octant helper and the 6-face directional lookup shared by every WRV pass.
 //
 // CPU mirrors of both cbuffers live in wrv_types.hpp (WrvClipmapCb / WrvPassCb); keep them in lockstep.
 // Voxel storage is a Z-stacked RWTexture3D<uint> with tier in bits 24..25, emissive in bits 26..31 and colour in bits
@@ -51,9 +51,11 @@ cbuffer WrvPass : register(b12)
   uint4 wrv_pass_flags;       // x debug_view, y depth_inverted, z mip_level, w plane_size
 };
 
-// Previous-frame face radiance, one stacked Texture3D per face: +X, -X, +Y, -Y, +Z, -Z. Bound t10..t15 by the passes
-// that use the directional lookup; every other WRV pass leaves the array unused and the compiler strips it.
-Texture3D<uint> g_wrv_face_radiance[6] : register(t10);
+// Previous-frame face radiance, one stacked Texture3D per face: +X, -X, +Y, -Y, +Z, -Z. Each texel is un-premultiplied
+// radiance in .rgb and the face's directional coverage in .a, so a lookup can weight colour by coverage without thinning
+// it. Bound t10..t15 by the passes that use the directional lookup; every other WRV pass leaves the array unused and the
+// compiler strips it.
+Texture3D<float4> g_wrv_face_radiance[6] : register(t10);
 
 inline uint WrvGridX() { return wrv_grid_dim.x; }
 inline uint WrvGridY() { return wrv_grid_dim.y; }
@@ -180,56 +182,6 @@ inline uint WrvPackAlbedoTierEmissive(float3 color, uint tier, float emissive)
 
 inline float WrvEmissive(uint packed) { return (float)((packed >> 26u) & 63u) * (1.0 / 63.0); }
 
-// R11G11B10_FLOAT split, canonical DXGI_FORMAT_R11G11B10_FLOAT layout: every channel is an unsigned float with a 5-bit
-// exponent biased by 15 (0 = zero, 31 = inf/NaN) and no sign bit.
-//   R = mantissa6 | (exponent5 << 6)            bits 0..10
-//   G = (mantissa6 << 11) | (exponent5 << 17)   bits 11..21
-//   B = (mantissa5 << 22) | (exponent5 << 27)   bits 22..31
-// exponent = floor(log2(value)); the mantissa is 6 bits for R/G and 5 bits for B.
-// Round-trip reference: 0.5 -> 0.5, 1.0 -> 1.0, 10.0 -> 10.0 (see WrvPackR11G11B10 test values below).
-inline uint WrvEncodeFloatPart(float value, uint mantissa_bits)
-{
-  if (!(value > 0.0f) || !isfinite(value)) return 0u;
-  int frexp_exponent = 0;
-  // frexp returns value = m * 2^e with m in [0.5, 1), so floor(log2(value)) is e - 1 and m * 2 is in [1, 2).
-  const float frexp_mantissa = frexp(value, frexp_exponent);
-  const int exponent = frexp_exponent - 1;
-  // Underflow to zero and saturate to the largest finite field instead of moving into exponent 0 (zero) or 31 (inf).
-  if (exponent < -14) return 0u;
-  const uint mantissa_max = 1u << mantissa_bits;
-  uint field = (uint)(exponent + 15);
-  uint bits = (uint)round((frexp_mantissa * 2.0f - 1.0f) * (float)mantissa_max);
-  if (bits >= mantissa_max) {
-    bits = 0u;
-    field += 1u;
-  }
-  if (field >= 31u) {
-    field = 30u;
-    bits = mantissa_max - 1u;
-  }
-  return (field << mantissa_bits) | bits;
-}
-
-inline float WrvDecodeFloatPart(uint bits, uint mantissa_bits)
-{
-  const uint field = bits >> mantissa_bits;
-  if (field == 0u) return 0.0f;
-  const uint mantissa = bits & ((1u << mantissa_bits) - 1u);
-  return ldexp(1.0f + (float)mantissa * (1.0f / (float)(1u << mantissa_bits)), (int)field - 15);
-}
-
-inline uint WrvPackR11G11B10(float3 color)
-{
-  return WrvEncodeFloatPart(color.r, 6u) | (WrvEncodeFloatPart(color.g, 6u) << 11u)
-       | (WrvEncodeFloatPart(color.b, 5u) << 22u);
-}
-
-inline float3 WrvUnpackR11G11B10(uint packed)
-{
-  return float3(WrvDecodeFloatPart(packed & 0x7FFu, 6u), WrvDecodeFloatPart((packed >> 11u) & 0x7FFu, 6u),
-                WrvDecodeFloatPart(packed >> 22u, 5u));
-}
-
 // Weight of one directional face for a direction; the six weights sum to one for a unit direction.
 inline float WrvFaceWeight(uint face, float3 direction)
 {
@@ -239,20 +191,46 @@ inline float WrvFaceWeight(uint face, float3 direction)
   return weight * weight;
 }
 
-// Directional lookup weighted by dir^2 over the six stacked face textures bound at t10..t15.
-inline float3 WrvDirectionalRadiance(uint3 stacked, float3 direction)
+// How much of the surface's own directional energy faces `face`: a surface only emits along the hemisphere its normal
+// points at, so the -X face of a +X wall carries no coverage even though its radiance is valid.
+inline float WrvFaceOpacity(uint face, float3 normal)
 {
-  const float3 dir = normalize(direction);
-  float3 radiance = 0.0;
+  const float sign = (face & 1u) == 0u ? 1.0 : -1.0;
+  return max(0.0, normal[face >> 1u] * sign);
+}
+
+// RGBA16F has no inf/NaN representation for the writer's purposes; a non-finite component becomes zero and the rest is
+// clamped to the format's finite range so a broken lamp or emissive value cannot poison the whole mip chain.
+inline float3 WrvClampFp16(float3 color)
+{
+  const float3 finite = float3(isfinite(color.x) ? color.x : 0.0, isfinite(color.y) ? color.y : 0.0,
+                               isfinite(color.z) ? color.z : 0.0);
+  return clamp(finite, 0.0, 65000.0.xxx);
+}
+
+// Directional lookup weighted by dir^2 over the six stacked face textures bound at t10..t15. Colour is coverage-normalised
+// so a face that only partly faces the query direction keeps its full radiance, and .a returns the projected coverage the
+// caller needs for cone and bounce attenuation.
+inline float4 WrvDirectionalSample(uint3 stacked, float3 dir, uint mip)
+{
+  const float3 direction = normalize(dir);
+  const int4 address = int4((int)stacked.x, (int)stacked.y, (int)stacked.z, (int)mip);
+  float3 numerator = 0.0;
+  float denominator = 0.0;
   [unroll]
   for (uint face = 0u; face < 6u; ++face) {
-    const float weight = WrvFaceWeight(face, dir);
-    if (weight > 0.0) {
-      radiance += weight * WrvUnpackR11G11B10(g_wrv_face_radiance[face].Load(
-          int4((int)stacked.x, (int)stacked.y, (int)stacked.z, 0)));
-    }
+    const float weight = WrvFaceWeight(face, direction);
+    const float4 sample = g_wrv_face_radiance[face].Load(address);
+    const float coverage = saturate(sample.a);
+    numerator += weight * coverage * sample.rgb;
+    denominator += weight * coverage;
   }
-  return radiance;
+  return float4(denominator > 1e-4 ? numerator / denominator : float3(0.0, 0.0, 0.0), saturate(denominator));
+}
+
+inline float3 WrvDirectionalRadiance(uint3 stacked, float3 dir)
+{
+  return WrvDirectionalSample(stacked, dir, 0u).rgb;
 }
 
 #endif  // WRV_COMMON_HLSLI

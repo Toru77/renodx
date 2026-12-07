@@ -6,15 +6,15 @@
 // + sun diffuse * coarse voxel shadow ray (toward wrv_sun_dir)
 // + the mandatory persistent world-space lamp ring buffer (game attenuation and spot cone)
 // + clamped 1-bounce feedback from the previous frame's coarse WRV faces (gain <= 0.70)
-// and written as six directional R11G11B10 faces (packed into R32_UINT) plus one R8_UNORM opacity voxel. Seven UAVs per
-// cascade dispatch stays inside D3D11's eight-slot limit. Tier-2 albedo is absent in M1.
+// and written as six directional RGBA16F faces carrying un-premultiplied radiance plus the surface's per-face coverage.
+// Six UAVs per cascade dispatch stays inside D3D11's eight-slot limit. Tier-2 albedo is absent in M1.
 //
 // This pass runs before G-buffer injection on the same frame, so the injector's direct stores always win over a relight
 // that read the previous frame's tier words; running it afterwards would clobber fresh Tier-3 voxels for one frame
 // every time their slice came around.
 //
 // Inputs: t0 tier, t1 normal, t3 cached lamps, t10..t15 previous face radiance, b0 cb_scene, b11 WrvClipmap,
-// b12 WrvPass. t2 is unused: the pass writes opacity mip 0 (u6), so it cannot also read the whole opacity chain at t2.
+// b12 WrvPass.
 
 #include "wrv_common.hlsli"
 
@@ -22,8 +22,7 @@ Texture3D<uint> g_wrv_albedo_tier : register(t0);
 Texture3D<uint> g_wrv_normal : register(t1);
 StructuredBuffer<WrvCachedLamp> g_wrv_lamps : register(t3);
 
-RWTexture3D<uint> g_wrv_face_out[6] : register(u0);
-RWTexture3D<unorm float> g_wrv_opacity_out : register(u6);
+RWTexture3D<float4> g_wrv_face_out[6] : register(u0);
 
 cbuffer cb_scene : register(b0)
 {
@@ -70,9 +69,8 @@ void main(uint3 dispatch : SV_DispatchThreadID)
   if (WrvTier(packed_albedo) == 0u) {
     [unroll]
     for (uint empty_face = 0u; empty_face < 6u; ++empty_face) {
-      g_wrv_face_out[empty_face][stacked] = 0u;
+      g_wrv_face_out[empty_face][stacked] = float4(0.0, 0.0, 0.0, 0.0);
     }
-    g_wrv_opacity_out[stacked] = 0.0f;
     return;
   }
 
@@ -120,6 +118,7 @@ void main(uint3 dispatch : SV_DispatchThreadID)
   }
 
   // Clamped 1-bounce feedback from the previous frame's mip-2 face copy (one texel per WRV_ANISO_MIP_DIVISOR voxels).
+  // The coarse copy carries un-premultiplied colour plus coverage, so the bounce term is attenuated by that coverage.
   const int3 coarse_grid = int3(max(1u, grid.x >> WRV_ANISO_MIP_DIVISOR_LOG), max(1u, grid.y >> WRV_ANISO_MIP_DIVISOR_LOG),
                                max(1u, grid.z >> WRV_ANISO_MIP_DIVISOR_LOG));
   const int3 local = int3(WrvWrapInt(origin.x + window.x, grid.x), WrvWrapInt(origin.y + window.y, grid.y),
@@ -127,16 +126,18 @@ void main(uint3 dispatch : SV_DispatchThreadID)
   const uint3 coarse_stacked = uint3((uint)(local.x >> WRV_ANISO_MIP_DIVISOR_LOG),
                                      (uint)(local.y >> WRV_ANISO_MIP_DIVISOR_LOG),
                                      (uint)(local.z >> WRV_ANISO_MIP_DIVISOR_LOG) + cascade * (uint)coarse_grid.z);
-  const float3 bounce = WrvDirectionalRadiance(coarse_stacked, normal);
+  const float4 bounce_sample = WrvDirectionalSample(coarse_stacked, normal, 0u);
+  const float3 bounce = bounce_sample.rgb * bounce_sample.a;
 
   // Emissive is packed into the voxel word, so a lamp-lit sign or glow keeps its own light after relight.
   const float emissive = WrvEmissive(packed_albedo);
   const float3 light = probe + sun + lamps + saturate(wrv_camera_pos.w) * bounce;
   const float3 lit = light + emissive * (1.0 - light);
-  const float3 radiance = albedo * lit;
+  const float3 safe_radiance = WrvClampFp16(albedo * lit);
   [unroll]
   for (uint face = 0u; face < 6u; ++face) {
-    g_wrv_face_out[face][stacked] = WrvPackR11G11B10(radiance * WrvFaceWeight(face, normal));
+    const float face_opacity = WrvFaceOpacity(face, normal);
+    g_wrv_face_out[face][stacked] =
+        face_opacity > 1e-4 ? float4(safe_radiance, face_opacity) : float4(0.0, 0.0, 0.0, 0.0);
   }
-  g_wrv_opacity_out[stacked] = 1.0f;
 }

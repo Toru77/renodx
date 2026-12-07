@@ -204,6 +204,21 @@ struct WrvLogRing {
   }
 };
 
+// The single WRV log ring, shared by the backend, the capture worker and the overlay. Declared here so every WRV header
+// that needs to report a failure includes the same instance.
+inline WrvLogRing g_log_ring;
+
+// Latest debug-view capture state, published with the runtime stats and the census so the overlay, the clipboard report
+// and the log show the same phase, counts and failure reason.
+struct WrvCaptureSummary {
+  std::string phase = "idle";
+  uint32_t view_index = 0u;
+  uint32_t enqueued = 0u;
+  uint32_t saved = 0u;
+  uint32_t failed = 0u;
+  std::string error = {};
+};
+
 // M1-M5 fill these slots. total_ms is the WRV total (sum of the WRV passes); M0's whole-frame GPU total stays in
 // internal::g_render.total_ms and is not published here.
 struct WrvPassTimings {
@@ -251,6 +266,7 @@ struct WrvRuntimeStats {
   bool tier_implied_by_debug = false;
   WrvReasonCode backend_reason = WrvReasonCode::NONE;
   std::string backend_status = "off";
+  WrvCaptureSummary capture = {};
   WrvPassTimings timings = {};
 };
 inline WrvRuntimeStats g_runtime_stats;
@@ -341,6 +357,7 @@ struct WrvM0Census {
   bool tier_implied_by_debug = false;
   WrvReasonCode backend_reason = WrvReasonCode::NONE;
   std::string backend_status = "off";
+  WrvCaptureSummary capture = {};
   std::array<const char*, 10> reason_codes = {"none", "none", "none", "none", "none",
                                               "none", "none", "none", "none", "none"};
 };

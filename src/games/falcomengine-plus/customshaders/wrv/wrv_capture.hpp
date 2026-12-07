@@ -53,8 +53,9 @@ inline constexpr uint32_t kSettleFrames = 2u;
 inline constexpr uint32_t kWarmupMaxFrames = 16u;
 inline constexpr uint32_t kWarmupMinFrames = 6u;
 // A back-buffer readback should complete within a frame or two; past this many presents the GPU is not going to hand
-// the surface back and the capture fails loudly instead of hanging.
-inline constexpr uint32_t kMaxReadbackRetries = 60u;
+// the surface back and the capture fails loudly instead of hanging. 180 presents is roughly 1.5 s at 120 Hz, enough for
+// a moving scene's copy to drain without turning a slow frame into a silent partial capture.
+inline constexpr uint32_t kMaxReadbackRetries = 180u;
 inline constexpr uint32_t kMaxUniqueSuffix = 9999u;
 inline constexpr float kSdrWhiteNits = 203.0f;
 inline constexpr float kScrgWhiteNits = 80.0f;
@@ -72,6 +73,20 @@ enum class Phase : uint32_t {
 inline bool IsBusy(Phase phase) {
   return phase == Phase::Settle || phase == Phase::Warmup || phase == Phase::WaitReadback
       || phase == Phase::DrainingWorker;
+}
+
+// Stable names for the log, the report and the overlay's failure text.
+inline const char* PhaseName(Phase phase) {
+  switch (phase) {
+    case Phase::Idle: return "idle";
+    case Phase::Settle: return "settle";
+    case Phase::Warmup: return "warmup";
+    case Phase::WaitReadback: return "wait_readback";
+    case Phase::DrainingWorker: return "draining_worker";
+    case Phase::Done: return "done";
+    case Phase::Failed: return "failed";
+  }
+  return "unknown";
 }
 
 enum class PixelEncoding : uint8_t {
@@ -94,7 +109,9 @@ struct CaptureJob {
 struct CapturePublication {
   mutable std::shared_mutex mutex;
   uint32_t view_index = 0u;
+  uint32_t enqueued_count = 0u;
   uint32_t saved_count = 0u;
+  uint32_t failed_count = 0u;
   std::string label = {};
   std::string output_directory = {};
   std::string error = {};
@@ -105,7 +122,9 @@ struct CaptureStatus {
   Phase phase = Phase::Idle;
   uint32_t view_index = 0u;
   uint32_t view_total = static_cast<uint32_t>(WrvDebugView::COUNT);
+  uint32_t enqueued_count = 0u;
   uint32_t saved_count = 0u;
+  uint32_t failed_count = 0u;
   std::string label = {};
   std::string output_directory = {};
   std::string error = {};
@@ -135,9 +154,13 @@ struct CaptureState {
   std::deque<CaptureJob> queue = {};
   bool stop_worker = false;
   std::atomic<uint32_t> pending_writes{0u};
+  std::atomic<uint32_t> enqueued_writes{0u};
   std::atomic<uint32_t> failed_writes{0u};
   std::atomic<uint32_t> saved_writes{0u};
   std::thread worker = {};
+  // Present frame the capture last advanced on; diagnostics stamp the ring with it so a failure can be matched to the
+  // frame the owner pressed the button on.
+  uint64_t last_frame = 0u;
 };
 
 inline CaptureState g_capture;
@@ -158,7 +181,9 @@ inline void PublishState(Phase phase, uint32_t view_index, uint32_t saved_count,
   {
     const std::unique_lock lock(g_publication.mutex);
     g_publication.view_index = view_index;
+    g_publication.enqueued_count = g_capture.enqueued_writes.load(std::memory_order_relaxed);
     g_publication.saved_count = saved_count;
+    g_publication.failed_count = g_capture.failed_writes.load(std::memory_order_relaxed);
     g_publication.label.assign(label);
     g_publication.output_directory.assign(directory);
     g_publication.error.assign(error);
@@ -174,7 +199,9 @@ inline CaptureStatus GetStatus() {
   {
     const std::shared_lock lock(g_publication.mutex);
     status.view_index = g_publication.view_index;
+    status.enqueued_count = g_publication.enqueued_count;
     status.saved_count = g_publication.saved_count;
+    status.failed_count = g_publication.failed_count;
     status.label = g_publication.label;
     status.output_directory = g_publication.output_directory;
     status.error = g_publication.error;
@@ -336,7 +363,11 @@ inline bool WriteJob(const CaptureJob& job, std::string* error) {
       target[3] = 255u;
     }
   }
-  return renodx::utils::png::WriteRgba8(job.path, job.width, job.height, rgba);
+  if (!renodx::utils::png::WriteRgba8(job.path, job.width, job.height, rgba)) {
+    *error = std::format("WriteRgba8 failed for {}", job.path.string());
+    return false;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------- worker
@@ -353,6 +384,8 @@ inline void WorkerMain() {
       job = std::move(state.queue.front());
       state.queue.pop_front();
     }
+    // Cleared per job: WriteJob only sets it on an actual failure, so a stale message can never describe this job.
+    error.clear();
     if (WriteJob(job, &error)) {
       state.saved_writes.fetch_add(1u, std::memory_order_relaxed);
     } else {
@@ -369,6 +402,7 @@ inline void WorkerMain() {
 inline void EnqueueJob(CaptureJob&& job) {
   CaptureState& state = g_capture;
   state.pending_writes.fetch_add(1u, std::memory_order_relaxed);
+  state.enqueued_writes.fetch_add(1u, std::memory_order_relaxed);
   {
     const std::unique_lock queue_lock(state.queue_mutex);
     state.queue.push_back(std::move(job));
@@ -411,9 +445,20 @@ inline void AbortCapture(std::string_view reason) {
   CaptureState& state = g_capture;
   g_capture_override_view.store(-1, std::memory_order_relaxed);
   g_capture_keep_tier_alive.store(false, std::memory_order_relaxed);
+  // Draining the worker here is what makes a partial capture final: the queued PNGs still land on disk, so the counts
+  // reported below are what actually exists, not a guess. The reason, view, label and directory survive the abort.
   StopWorker();
   ReleaseCaptureTextures();
-  PublishState(Phase::Failed, state.view_index, state.saved_writes.load(std::memory_order_relaxed), {}, {}, reason);
+  const uint32_t view = std::min(state.view_index + 1u, static_cast<uint32_t>(WrvDebugView::COUNT));
+  const uint32_t enqueued = state.enqueued_writes.load(std::memory_order_relaxed);
+  const uint32_t saved = state.saved_writes.load(std::memory_order_relaxed);
+  const uint32_t failed = state.failed_writes.load(std::memory_order_relaxed);
+  const uint32_t label_index = std::min(state.view_index, static_cast<uint32_t>(WrvDebugView::COUNT) - 1u);
+  const std::string label = kWrvDebugViewLabels[label_index];
+  const std::string message = std::format("{} (at view {}/{} '{}', enqueued={} saved={} failed={})", reason, view,
+                                          static_cast<uint32_t>(WrvDebugView::COUNT), label, enqueued, saved, failed);
+  PublishState(Phase::Failed, state.view_index, saved, label, state.directory.string(), message);
+  g_log_ring.Push(state.last_frame, "capture", message);
 }
 
 inline void StartCapture() {
@@ -423,6 +468,7 @@ inline void StartCapture() {
   state.warmup_frames = 0u;
   state.readback_retries = 0u;
   state.saved_writes.store(0u, std::memory_order_relaxed);
+  state.enqueued_writes.store(0u, std::memory_order_relaxed);
   state.failed_writes.store(0u, std::memory_order_relaxed);
   state.directory = renodx::utils::path::GetOutputPath() / "falcomengine-plus" / "wrv";
   std::error_code error;
@@ -606,8 +652,10 @@ inline void PollReadback(ID3D11DeviceContext* context) {
                kWrvDebugViewLabels[state.view_index], state.directory.string(), {});
 }
 
-inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, bool world_settling) {
+inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, bool world_settling,
+                      uint64_t frame) {
   CaptureState& state = g_capture;
+  state.last_frame = frame;
   const Phase phase = CurrentPhase();
   if (phase == Phase::Idle || phase == Phase::Done || phase == Phase::Failed) {
     if (!g_requested.load(std::memory_order_relaxed)) return;
@@ -658,7 +706,10 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
                          : error);
         return;
       }
+      const std::string message = std::format("done: saved {}/{} PNGs to {}", saved,
+                                              static_cast<uint32_t>(WrvDebugView::COUNT), state.directory.string());
       PublishState(Phase::Done, state.view_index, saved, {}, state.directory.string(), {});
+      g_log_ring.Push(state.last_frame, "capture", message);
       return;
     }
     case Phase::Idle:
@@ -671,11 +722,27 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
 inline void OnDestroyDevice() {
   g_requested.store(false, std::memory_order_relaxed);
   CaptureState& state = g_capture;
+  const Phase phase = CurrentPhase();
   g_capture_override_view.store(-1, std::memory_order_relaxed);
   g_capture_keep_tier_alive.store(false, std::memory_order_relaxed);
   StopWorker();
   ReleaseCaptureTextures();
-  if (CurrentPhase() != Phase::Idle) PublishState(Phase::Idle, 0u, 0u, {}, {}, {});
+  if (IsBusy(phase)) {
+    // The device went away mid-capture; keep the phase and counts instead of pretending the capture never ran.
+    const uint32_t enqueued = state.enqueued_writes.load(std::memory_order_relaxed);
+    const uint32_t saved = state.saved_writes.load(std::memory_order_relaxed);
+    const uint32_t failed = state.failed_writes.load(std::memory_order_relaxed);
+    const uint32_t label_index = std::min(state.view_index, static_cast<uint32_t>(WrvDebugView::COUNT) - 1u);
+    const std::string message = std::format("device lost during {} at view {}/{} (enqueued={} saved={} failed={})",
+                                            PhaseName(phase),
+                                            std::min(state.view_index + 1u, static_cast<uint32_t>(WrvDebugView::COUNT)),
+                                            static_cast<uint32_t>(WrvDebugView::COUNT), enqueued, saved, failed);
+    PublishState(Phase::Failed, state.view_index, saved, kWrvDebugViewLabels[label_index], state.directory.string(),
+                 message);
+    g_log_ring.Push(state.last_frame, "capture", message);
+    return;
+  }
+  if (phase != Phase::Idle) PublishState(Phase::Idle, 0u, 0u, {}, {}, {});
 }
 
 // DllMain(DLL_PROCESS_DETACH) fallback, called with the loader lock held. Joining a worker that is inside WIC or a

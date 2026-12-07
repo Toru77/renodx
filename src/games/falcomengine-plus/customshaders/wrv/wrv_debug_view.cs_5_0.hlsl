@@ -2,21 +2,21 @@
 //
 // Renders every M1 debug mode into wrv_debug_tex at the internal render resolution (depth_w x depth_h):
 //   Voxel Albedo, Voxel Normal, Cascade ID, Voxel Radiance, Aniso Mip, Raymarch Volume.
-// A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = cumulative clipmap) and paints
+// A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = decaying clipmap) and paints
 // the eight azimuth sectors, so real behind-camera voxel coverage is visible without any CPU readback.
 //
-// Every debug image replaces the lighting output and is therefore still tonemapped, exposed and LUT'd by the game. The
-// HDR conditioning at the end keeps it below the game's bloom threshold; it bounds the blowout but cannot remove the
-// game's own exposure and colour grade, which happens downstream.
+// Every debug image replaces the lighting output at t53 and is therefore still tonemapped, exposed and LUT'd by the
+// game. The HDR conditioning at the end keeps it below the game's bloom threshold; it bounds the blowout but cannot
+// remove the game's own exposure and colour grade, which happens downstream. Sora's forward clouds, water and glass
+// composite over the debug image by design because they draw after t53; kSoraTonemapHash stays untouched.
 //
-// Inputs: t0 tier, t1 normal, t2 opacity, t3 depth, t4 screen radiance, t5 octant mask, t10..t15 face radiance,
+// Inputs: t0 tier, t1 normal, t3 depth, t4 screen radiance, t5 octant mask, t10..t15 face radiance,
 // b0 cb_scene, b11 WrvClipmap, b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
 
 #include "wrv_common.hlsli"
 
 Texture3D<uint> g_wrv_albedo_tier : register(t0);
 Texture3D<uint> g_wrv_normal : register(t1);
-Texture3D<unorm float> g_wrv_opacity : register(t2);
 Texture2D<float> g_depth : register(t3);
 Texture2D<float4> g_wrv_radiance : register(t4);
 Buffer<uint> g_wrv_octants : register(t5);
@@ -49,34 +49,24 @@ float3 WrvCascadeColor(uint cascade)
 
 float3 WrvAnisoSample(uint cascade, int3 local, float3 direction, uint mip)
 {
-  const float3 dir = normalize(direction);
   const uint clamped_mip = min(mip, WRV_ANISO_MIP_COUNT - 1u);
   const int3 mip_grid = max(int3(1, 1, 1), int3(wrv_grid_dim.xyz) >> clamped_mip);
   const int3 cell = int3(WrvWrapInt(local.x >> clamped_mip, (uint)mip_grid.x),
                          WrvWrapInt(local.y >> clamped_mip, (uint)mip_grid.y),
                          WrvWrapInt(local.z >> clamped_mip, (uint)mip_grid.z));
   const uint stack_z = (uint)cell.z + cascade * (uint)mip_grid.z;
-  float3 radiance = 0.0;
-  [unroll]
-  for (uint face = 0u; face < 6u; ++face) {
-    const float weight = WrvFaceWeight(face, dir);
-    if (weight > 0.0) {
-      radiance += weight * WrvUnpackR11G11B10(g_wrv_face_radiance[face].Load(
-          int4(cell.x, cell.y, (int)stack_z, (int)clamped_mip)));
-    }
-  }
-  return radiance;
+  return WrvDirectionalSample(uint3((uint)cell.x, (uint)cell.y, stack_z), direction, clamped_mip).rgb;
 }
 
 // Perceptual conditioning applied to the debug image before it reaches the game's tonemap. Albedo and normal views are
-// display-space data, so they only need a linear scale; radiance views are linear HDR and get the perceptual power; the
-// raymarch views carry accumulated radiance and get a soft shoulder instead of a hard clip.
+// display-space data, so they only need a linear scale; Cascade ID is authored as a perceptual hue and keeps its power
+// curve; the raymarch views carry accumulated radiance and get a soft shoulder instead of a hard clip.
 float3 WrvDebugCondition(float3 color, uint view)
 {
   switch (view) {
     case 1u:
-      return saturate(color) * kWrvDebugHdrScale;
     case 2u:
+      return saturate(color) * kWrvDebugHdrScale;
     case 3u:
       return pow(saturate(color), 2.2) * kWrvDebugHdrScale;
     default: {
@@ -153,8 +143,7 @@ void main(uint2 p : SV_DispatchThreadID)
           color = WrvUnpackRgb8(WrvPackedAlbedo(packed_albedo)) * (tier != 0u ? 1.0 : 0.05);
           break;
         case 2u:
-          color = normal * 0.5 + 0.5;
-          if (tier == 0u) color *= 0.1;
+          color = tier != 0u ? normal * 0.5 + 0.5 : float3(0.0, 0.0, 0.0);
           break;
         case 3u:
           color = tier != 0u ? WrvCascadeColor(cascade) : float3(0.02, 0.02, 0.02);
@@ -192,7 +181,8 @@ void main(uint2 p : SV_DispatchThreadID)
       if (!WrvSelectCascade(wrv_camera_pos.xyz + view_dir * travel, probe_cascade, probe_window)) break;
       const uint3 probe_stacked = WrvStackedFromWindow(probe_window, probe_cascade);
       accumulated += transmittance * WrvDirectionalRadiance(probe_stacked, -view_dir);
-      transmittance *= (1.0 - g_wrv_opacity[probe_stacked] * 0.35);
+      const float step_opacity = WrvTier(g_wrv_albedo_tier[probe_stacked]) != 0u ? 1.0 : 0.0;
+      transmittance *= (1.0 - step_opacity * 0.35);
       if (transmittance < 0.05) break;
       travel += wrv_cascade_voxel_size[probe_cascade].x * 0.75;
       if (travel >= march_end) break;
