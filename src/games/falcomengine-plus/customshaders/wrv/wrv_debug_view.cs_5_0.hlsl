@@ -1,7 +1,8 @@
 // WRV debug view.
 //
-// Renders every M1 debug mode into wrv_debug_tex at the internal render resolution (depth_w x depth_h):
-//   Voxel Albedo, Voxel Normal, Cascade ID, Voxel Radiance, Aniso Mip, Raymarch Volume.
+// Renders every debug mode into wrv_debug_tex at the internal render resolution (depth_w x depth_h):
+//   Voxel Albedo, Voxel Normal, Cascade ID, Voxel Radiance, Aniso Mip, Raymarch Volume,
+//   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility.
 // A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = decaying clipmap) and paints
 // the eight azimuth sectors, so real behind-camera voxel coverage is visible without any CPU readback.
 //
@@ -10,8 +11,9 @@
 // remove the game's own exposure and colour grade, which happens downstream. Sora's forward clouds, water and glass
 // composite over the debug image by design because they draw after t53; kSoraTonemapHash stays untouched.
 //
-// Inputs: t0 tier, t1 normal, t3 depth, t4 screen radiance, t5 octant mask, t10..t15 face radiance,
-// b0 cb_scene, b11 WrvClipmap, b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
+// Inputs: t0 tier, t1 normal, t3 depth, t4 screen radiance, t5 octant mask, t6 raw GI, t7 raw AO/sky,
+// t8 denoised GI, t9 denoised AO/sky, t10..t15 face radiance, b0 cb_scene, b11 WrvClipmap,
+// b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
 
 #include "wrv_common.hlsli"
 
@@ -20,6 +22,10 @@ Texture3D<uint> g_wrv_normal : register(t1);
 Texture2D<float> g_depth : register(t3);
 Texture2D<float4> g_wrv_radiance : register(t4);
 Buffer<uint> g_wrv_octants : register(t5);
+Texture2D<float4> g_wrv_gi_raw : register(t6);
+Texture2D<float4> g_wrv_ao_raw : register(t7);
+Texture2D<float4> g_wrv_gi : register(t8);
+Texture2D<float4> g_wrv_ao_sky : register(t9);
 RWTexture2D<float4> g_wrv_debug : register(u0);
 
 cbuffer cb_scene : register(b0)
@@ -34,8 +40,10 @@ static const int kCompassRadius = 42;
 // bloom picks it up as a light source.
 static const float kWrvDebugHdrScale = 0.25f;
 
-// Same ladder as the debug-view labels: 1 albedo, 2 normal, 3 cascade id, 4 radiance, 5 aniso mip, 6 raymarch.
+// Same ladder as the debug-view labels: 1 albedo, 2 normal, 3 cascade id, 4 radiance, 5 aniso mip, 6 raymarch,
+// 7 raw diffuse GI, 8 denoised diffuse GI, 9 denoised AO, 10 sky visibility.
 static const uint kWrvViewRaymarch = 6u;
+static const uint kWrvViewGiRaw = 7u;
 
 float3 WrvCascadeColor(uint cascade)
 {
@@ -66,6 +74,9 @@ float3 WrvDebugCondition(float3 color, uint view)
   switch (view) {
     case 1u:
     case 2u:
+    case 9u:
+    case 10u:
+      // Display-space data: albedo, normals and the AO/sky pair are already 0..1 multipliers.
       return saturate(color) * kWrvDebugHdrScale;
     case 3u:
       return pow(saturate(color), 2.2) * kWrvDebugHdrScale;
@@ -74,6 +85,13 @@ float3 WrvDebugCondition(float3 color, uint view)
       return color * (1.0 / (1.0 + max(peak, 0.0) * 0.5));
     }
   }
+}
+
+// Screen pixel to the source texel of a target whose resolution is the internal depth size (`divisor` 2 for the
+// half-res cone targets). Debug-only nearest mapping: the raw texel nearest the pixel is enough to judge the signal.
+uint2 WrvDebugSourceTexel(uint2 pixel, uint width, uint height, uint divisor)
+{
+  return min(pixel / max(divisor, 1u), uint2(width, height) - 1u);
 }
 
 void WrvCompass(uint2 pixel, uint view, inout float3 color)
@@ -108,6 +126,30 @@ void main(uint2 p : SV_DispatchThreadID)
   const uint view = wrv_pass_flags.x;
   if (view == 0u) {
     g_wrv_debug[p] = float4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+
+  // M2 views 7..10 read the cone-pass and SVGF outputs directly: no voxel selection and no ray march. A missing
+  // target (its effect is off) reads black rather than the clipmap centre.
+  if (view >= kWrvViewGiRaw) {
+    float3 value = 0.0;
+    uint source_w = 0u;
+    uint source_h = 0u;
+    if (view == 7u) {
+      g_wrv_gi_raw.GetDimensions(source_w, source_h);
+      if (source_w != 0u) value = g_wrv_gi_raw.Load(int3(WrvDebugSourceTexel(p, source_w, source_h, 2u), 0)).rgb;
+    } else if (view == 8u) {
+      g_wrv_gi.GetDimensions(source_w, source_h);
+      if (source_w != 0u) value = g_wrv_gi.Load(int3(WrvDebugSourceTexel(p, source_w, source_h, 1u), 0)).rgb;
+    } else if (view == 9u) {
+      g_wrv_ao_sky.GetDimensions(source_w, source_h);
+      if (source_w != 0u) value = g_wrv_ao_sky.Load(int3(WrvDebugSourceTexel(p, source_w, source_h, 1u), 0)).rrr;
+    } else {
+      g_wrv_ao_sky.GetDimensions(source_w, source_h);
+      if (source_w != 0u) value = g_wrv_ao_sky.Load(int3(WrvDebugSourceTexel(p, source_w, source_h, 1u), 0)).ggg;
+    }
+    const float3 debug_color = WrvDebugCondition(value, view);
+    g_wrv_debug[p] = float4(max(debug_color, 0.0), 1.0);
     return;
   }
 

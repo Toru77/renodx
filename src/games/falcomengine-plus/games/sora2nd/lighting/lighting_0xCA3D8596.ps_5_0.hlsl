@@ -202,6 +202,8 @@ Texture2D<float4> csLocalContactTex : register(t40);
 // WRV M1: t51..t53 are verified unbound by the game's lighting draw; the add-on binds a debug image here while
 // WRV Debug View is active. Off leaves this view unbound and wrv_debug_bound at 0.
 Texture2D<float4> wrvDebugTex : register(t53);
+// WRV M2: t51 is the denoised diffuse GI (r11g11b10_float, depth size). Bound while wrv_gi_bound.
+Texture2D<float3> wrvGiTex : register(t51);
 // t47 is the path-traced diffuse GI (rgba16f, depth size; world/pt): rgb irradiance, a = valid. Bound while pt_gi_bound.
 Texture2D<float4> ptGiTexture : register(t47);
 // t42 is the PT world-traced sun visibility for game-lit pixels: rgb = foliage tint, a = RT visibility (negative = unknown).
@@ -934,6 +936,13 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
     // the character/SSGI/GI terms with no isolable sun contribution. Contact is
     // therefore not applied here: attaching it to the final colour instead is the
     // bug that put contact shadows in interiors.
+    // WRV M2 character GI: forward characters receive the same bounce through their albedo, attenuated by the
+    // volumetric transmittance this path already applies.
+    if (shader_injection_data.wrv_gi_bound > 0.5f && all(resolutionScaling_g == float2(1.0, 1.0))) {
+      charColor += wrvGiTex.SampleLevel(samPoint_s, v1.xy, 0) * r0.xyz
+                 * saturate(shader_injection_data.wrv_char_gi_strength) * saturate(r7.w)
+                 * shader_injection_data.wrv_gi_intensity;
+    }
     o0.xyz = FalcomApplyShadowTerms(charColor, v1.xy, csIsCharacter > 0.5, samPoint_s, contactShadowTex);
     if (ptGiValid) {
       o0.xyz += cachedPtGi * (csCharacterShading ? saturate(shader_injection_data.pt_char_intensity) : 1.0);
@@ -1059,6 +1068,23 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
   r13.xyz = lightProbe_g[8].xyz * r1.yyy + r13.xyz;
   r8.xyw = cortaoSurfaceN;  // CORTAO M5: restore the surface normal for every non-SH term
   r13.xyz = max(float3(0,0,0), r13.xyz);
+  // WRV M2 diffuse GI: replace part of the SH probe with the world-traced bounce inside the clipmap reach, then fade
+  // back to the probe so distant surfaces keep their ambient. PT GI keeps precedence, and dynamic resolution leaves the
+  // probe untouched because the SVGF output is neutral then.
+  if (shader_injection_data.wrv_gi_bound > 0.5f && !ptGiValid
+      && all(resolutionScaling_g == float2(1.0, 1.0))) {
+    uint wrvW, wrvH;
+    wrvGiTex.GetDimensions(wrvW, wrvH);
+    if (wrvW > 0u && wrvH > 0u) {
+      const float3 wrvGi = wrvGiTex.Load(int3(min((uint2)v0.xy, uint2(wrvW, wrvH) - 1u), 0))
+                         * shader_injection_data.wrv_gi_intensity;
+      const float wrvReach = max(shader_injection_data.wrv_max_reach_m, 1e-3);
+      const float wrvFade = 1.0 - smoothstep(wrvReach * 0.75,
+                                            wrvReach,
+                                            length(r4.xyz - float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32)));
+      r13.xyz = r13.xyz * lerp(1.0, 1.0 - shader_injection_data.wrv_probe_replace, wrvFade) + wrvGi * wrvFade;
+    }
+  }
   if (ptGiValid) r13.xyz = ptGiIrradiance;  // path-traced GI replaces the probe ambient
   r14.x = viewInv_g._m30 + -r4.x;
   r14.y = viewInv_g._m31 + -r4.y;
@@ -1495,6 +1521,21 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
         brdf_diffuse_str);
   }
   // CORTAO Ambient Only (M6c): the game's AO formula on the ambient term (r13) instead of the final colour.
+  // WRV M2 macro AO: t53 carries denoised AO (r) and sky visibility (g) while wrv_ao_bound is set and no debug view owns
+  // t53. Hybrid Macro only lowers the existing AO (min, never a second multiply); Unified replaces it. PT rays keep
+  // their own AO.
+  if (shader_injection_data.wrv_ao_bound > 0.5f && shader_injection_data.wrv_debug_bound < 0.5f
+      && shader_injection_data.wrv_ao_mode > 0.5f && !ptGiValid) {
+    const float2 wrvAoSky = wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).rg;
+    float wrvAo = pow(saturate(wrvAoSky.x), shader_injection_data.wrv_ao_strength);
+    wrvAo *= lerp(1.0, saturate(wrvAoSky.y), saturate(shader_injection_data.wrv_ao_sky_weight) * 0.5);
+    const bool wrvEnvironment = (cortaoMrtFlags & 8u) != 0u;
+    if (shader_injection_data.wrv_ao_mode > 1.5f) {
+      r5.x = wrvEnvironment ? wrvAo : lerp(1.0, wrvAo, 0.5);
+    } else {
+      r5.x = wrvEnvironment ? min(r5.x, wrvAo) : lerp(r5.x, min(r5.x, wrvAo), 0.5);
+    }
+  }
   const float3 cortaoAmbientIn = r13.xyz;
   // CORTAO M8: the ambient AO weight, scaled by Ambient AO Strength when it is not 1.
   float cortaoAmbientK = (1.0 - r5.x) * r17.z * mapAOIntensity_g;

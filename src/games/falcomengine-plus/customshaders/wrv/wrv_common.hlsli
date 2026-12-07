@@ -233,4 +233,136 @@ inline float3 WrvDirectionalRadiance(uint3 stacked, float3 dir)
   return WrvDirectionalSample(stacked, dir, 0u).rgb;
 }
 
+// ---------------------------------------------------------------- M2 anisotropic cone lookup
+
+// Storage address of one anisotropic mip texel for a wrapped mip-0 local voxel. Every face uses the same address, so the
+// cone reader resolves it once per (depth, lobe) and loads the contributing faces with literal array indices.
+inline int4 WrvAnisoAddress(int3 local, uint cascade, uint lod)
+{
+  const uint clamped_lod = min(lod, WRV_ANISO_MIP_COUNT - 1u);
+  const int3 mip_grid = max(int3(1, 1, 1), int3(wrv_grid_dim.xyz) >> clamped_lod);
+  const int3 cell = int3(WrvWrapInt(local.x >> clamped_lod, (uint)mip_grid.x),
+                         WrvWrapInt(local.y >> clamped_lod, (uint)mip_grid.y),
+                         WrvWrapInt(local.z >> clamped_lod, (uint)mip_grid.z));
+  const uint stack_z = (uint)cell.z + cascade * (uint)mip_grid.z;
+  return int4(cell.x, cell.y, (int)stack_z, (int)clamped_lod);
+}
+
+// Six-way face load with literal indices: a resource array cannot be indexed by a runtime value inside a loop, so the
+// switch keeps every Load address constant and lets the compiler branch instead of unrolling a marching loop.
+inline float4 WrvLoadFace(uint face, int4 address)
+{
+  switch (face) {
+    case 0u: return g_wrv_face_radiance[0].Load(address);
+    case 1u: return g_wrv_face_radiance[1].Load(address);
+    case 2u: return g_wrv_face_radiance[2].Load(address);
+    case 3u: return g_wrv_face_radiance[3].Load(address);
+    case 4u: return g_wrv_face_radiance[4].Load(address);
+    default: return g_wrv_face_radiance[5].Load(address);
+  }
+}
+
+// Directional lookup over the six face textures at one cascade and mip, weighted by dir^2. Colour is coverage
+// normalised so a face that only partly faces the query keeps its full radiance; .a is the projected coverage the cone
+// march needs for its per-step opacity.
+inline float4 WrvDirectionalFaces(int3 local, uint cascade, float3 dir, uint lod)
+{
+  const int4 address = WrvAnisoAddress(local, cascade, lod);
+  float3 numerator = 0.0;
+  float denominator = 0.0;
+  [unroll]
+  for (uint axis = 0u; axis < 3u; ++axis) {
+    const float weight = dir[axis] * dir[axis];
+    if (weight <= 1e-8) continue;
+    // A cone travelling +D sees the face whose stored radiance points the other way.
+    const uint face = axis * 2u + (dir[axis] >= 0.0 ? 1u : 0u);
+    const float4 sample = WrvLoadFace(face, address);
+    const float coverage = saturate(sample.a);
+    numerator += weight * coverage * sample.rgb;
+    denominator += weight * coverage;
+  }
+  return float4(denominator > 1e-4 ? numerator / denominator : float3(0.0, 0.0, 0.0), saturate(denominator));
+}
+
+// Distance from a window position to its cascade's array border, in voxels. The sampler blends toward the next coarser
+// cascade over the outer 2..4 voxel shell, so both the resolved and the fallback path report this value.
+inline float WrvWindowBorderVoxels(int3 candidate, int3 grid_max)
+{
+  return (float)min(min(candidate.x, min(candidate.y, candidate.z)),
+                    min(grid_max.x - 1 - candidate.x,
+                        min(grid_max.y - 1 - candidate.y, grid_max.z - 1 - candidate.z)));
+}
+
+// Finest cascade whose 2-voxel interior margin contains the point and whose resolution still resolves the cone
+// footprint (voxel_size * 4 >= cone_diameter). Window containment is tracked independently of that resolution test: the
+// last (coarsest) containing cascade is kept, so a cone wider than every cascade can resolve still marches inside the
+// coarsest window instead of stopping a few metres out. `inside` is false only when the point is outside every window.
+inline uint WrvSelectConeCascade(float3 world, float cone_diameter, out int3 window, out float border_voxels,
+                                 out bool inside)
+{
+  const uint cascade_count = max(1u, wrv_grid_dim.w);
+  const int3 grid_max = int3(wrv_grid_dim.xyz);
+  const int3 interior_min = int3(2, 2, 2);
+  const int3 interior_max = grid_max - 3;
+  uint any_index = 0u;
+  int3 any_window = int3(0, 0, 0);
+  bool any_found = false;
+  for (uint index = 0u; index < cascade_count; ++index) {
+    const int3 candidate = WrvWindowVoxel(world, index);
+    // Storage is wrapped; the window is not. A point outside the window has no voxel this frame even if it wraps into
+    // the array, so only the window test decides containment.
+    if (!WrvWindowInside(candidate)) continue;
+    any_index = index;
+    any_window = candidate;
+    any_found = true;
+    if (wrv_cascade_voxel_size[index].x * 4.0 < cone_diameter) continue;
+    if (all(candidate >= interior_min) && all(candidate <= interior_max)) {
+      window = candidate;
+      border_voxels = WrvWindowBorderVoxels(candidate, grid_max);
+      inside = true;
+      return index;
+    }
+  }
+  // Nothing resolves the footprint, but the point is still inside a cascade window; return the coarsest containing
+  // cascade and keep marching instead of breaking the cone.
+  inside = any_found;
+  window = any_found ? any_window : int3(0, 0, 0);
+  border_voxels = any_found ? WrvWindowBorderVoxels(any_window, grid_max) : 0.0;
+  return any_index;
+}
+
+// Anisotropic six-face lookup for the WRV cone march. `world_pos` is the point along the cone, `ray_dir` the cone
+// direction, `cone_diameter` its footprint in meters and `linear_clamp` the maximum cross-cascade blend (1 = the full
+// 2..4 voxel shell fade, 0 = a hard cascade switch). Returns un-premultiplied radiance in .rgb and direction-weighted
+// coverage in .a; `in_bounds` is false once the point has left every cascade. The six faces are the t10..t15 globals, so
+// every WRV pass samples the same binding.
+inline float4 WrvSampleAnisoFaces(float3 world_pos, float3 ray_dir, float cone_diameter, float linear_clamp,
+                                  out bool in_bounds)
+{
+  in_bounds = false;
+  const float3 direction = normalize(ray_dir);
+  int3 window = int3(0, 0, 0);
+  float border_voxels = 0.0;
+  bool inside = false;
+  const uint cascade = WrvSelectConeCascade(world_pos, cone_diameter, window, border_voxels, inside);
+  if (!inside) return float4(0.0, 0.0, 0.0, 0.0);
+  in_bounds = true;
+  const float voxel = max(wrv_cascade_voxel_size[cascade].x, 1e-4);
+  const uint lod = (uint)clamp(log2(max(cone_diameter / voxel, 1.0)), 0.0, (float)(WRV_ANISO_MIP_COUNT - 1u));
+  float4 sample = WrvDirectionalFaces(WrvLocalVoxel(world_pos, cascade), cascade, direction, lod);
+  // A cone leaving the fine cascade's interior fades into the next coarser one over the outer shell, so an orbit does
+  // not pop where the finest resolving cascade changes.
+  const float blend = min(saturate((4.0 - border_voxels) * 0.5), saturate(linear_clamp));
+  const uint coarser = cascade + 1u;
+  if (blend > 0.0 && coarser < max(1u, wrv_grid_dim.w)) {
+    const float coarser_voxel = max(wrv_cascade_voxel_size[coarser].x, 1e-4);
+    const uint coarser_lod =
+        (uint)clamp(log2(max(cone_diameter / coarser_voxel, 1.0)), 0.0, (float)(WRV_ANISO_MIP_COUNT - 1u));
+    const float4 coarser_sample =
+        WrvDirectionalFaces(WrvLocalVoxel(world_pos, coarser), coarser, direction, coarser_lod);
+    sample = lerp(sample, coarser_sample, blend);
+  }
+  return sample;
+}
+
 #endif  // WRV_COMMON_HLSLI

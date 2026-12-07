@@ -5,6 +5,8 @@
 // Every tap is checked against its representative full-resolution surface. With d = 1, every algorithm uses the
 // existing pass-through path. Writes the final GI (u0, r11g11b10_float; 0 where there is no surface or valid tap) and
 // debug views 6 and 7 (u1). SVGF_UPSAMPLE_AO_BYTE writes the AO byte to r32_uint; no surface or valid tap = 255.
+// SVGF_UPSAMPLE_AO_SKY writes a half-res AO + sky-visibility pair to r16g16_float; no surface, no valid tap or dynamic
+// resolution = neutral (1, 1), so the WRV AO consumer keeps the existing occlusion untouched.
 
 #include "../../include/mrt_normal.hlsli"
 #include "world_rt_denoise.hlsli"
@@ -16,6 +18,8 @@ Texture2D<float4> g_albedo : register(t3);  // the lighting draw's colorTexture 
 
 #if defined(SVGF_UPSAMPLE_AO_BYTE)
 RWTexture2D<uint> g_final : register(u0);
+#elif defined(SVGF_UPSAMPLE_AO_SKY)
+RWTexture2D<float2> g_final : register(u0);
 #else
 RWTexture2D<float4> g_final : register(u0);
 #endif
@@ -58,6 +62,8 @@ void main(uint3 id : SV_DispatchThreadID)
     const bool surface = depth > 0.0 && dot(N, N) >= 0.5 && all(resolutionScaling_g == float2(1.0, 1.0));
 #if defined(SVGF_UPSAMPLE_AO_BYTE)
     float3 gi = float3(1.0, 1.0, 1.0);  // AO: no surface or no valid tap = no occlusion
+#elif defined(SVGF_UPSAMPLE_AO_SKY)
+    float3 gi = float3(1.0, 1.0, 0.0);  // AO + sky visibility: neutral = fully open, no sky
 #else
     float3 gi = float3(0.0, 0.0, 0.0);
 #endif
@@ -197,6 +203,10 @@ void main(uint3 id : SV_DispatchThreadID)
     g_final[px] = float4(gi, valid ? 1.0 : -1.0);
     return;
 #endif
+#if defined(SVGF_UPSAMPLE_AO_SKY)
+    // AO and sky visibility are multipliers, not radiance: no Rec.709 saturation tweak, neutral outside surfaces.
+    g_final[px] = float2(saturate(gi.r), saturate(gi.g));
+#else
     if (u_extra.x != 1.0)
     {
         float luma = dot(gi, float3(0.2126, 0.7152, 0.0722));
@@ -224,4 +234,5 @@ void main(uint3 id : SV_DispatchThreadID)
         // No surface, or no colour captured this frame (t3 null, width 0): dark purple, as in the other debug views.
         g_svgf_debug[px] = float4(surface && aw > 0u ? applied / (1.0 + applied) : float3(0.25, 0.0, 0.25), 1.0);
     }
+#endif
 }

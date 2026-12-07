@@ -745,8 +745,8 @@ struct ShaderInjectData {
   float wrv_ao_mode;
   float wrv_refl_intensity;
   float wrv_probe_replace;
-  float wrv_pad0;
-  float wrv_pad1;
+  float wrv_ao_sky_weight;  // M2: how much sky visibility scales Macro AO [0..1]; was wrv_pad0
+  float wrv_max_reach_m;    // M2: guaranteed-covered clipmap half-extent in meters, for the GI probe fade; was wrv_pad1
   float wrv_pad2;
                                      // Size: 466 floats = 1864 bytes. The host declares the range as
                                      // sizeof(ShaderInjectData) / 4 push values (CreateShadowsPipelinesIfNeeded and RunShadows);

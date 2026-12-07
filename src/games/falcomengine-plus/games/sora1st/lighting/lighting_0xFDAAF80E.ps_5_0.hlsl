@@ -218,6 +218,8 @@ Texture2D<float4> csLocalContactTex : register(t40);
 // WRV M1: t51..t53 are verified unbound by the game's lighting draw; the add-on binds a debug image here while
 // WRV Debug View is active. Off leaves this view unbound and wrv_debug_bound at 0.
 Texture2D<float4> wrvDebugTex : register(t53);
+// WRV M2: t51 is the denoised diffuse GI (r11g11b10_float, depth size). Bound while wrv_gi_bound.
+Texture2D<float3> wrvGiTex : register(t51);
 
 #include "../../../shared.h"
 #include "../../../customshaders/shadows/shadows_common.hlsli"
@@ -390,6 +392,20 @@ void main(
   bool is_character_pixel = (((uint)r1.z & 8u) == 0u);
   csIsCharacter = is_character_pixel ? 1.0 : 0.0;
   if (cortaoCharScale) r4.x = cortaoCharAo;  // CORTAO M9: the game character AO tint and the Char Mask multiply both read r4.x
+  // WRV M2 macro AO: t53 carries denoised AO (r) and sky visibility (g) while wrv_ao_bound is set and no debug view owns
+  // t53. Hybrid Macro only lowers the existing AO (min, never a second multiply); Unified replaces it.
+  if (shader_injection_data.wrv_ao_bound > 0.5f && shader_injection_data.wrv_debug_bound < 0.5f
+      && shader_injection_data.wrv_ao_mode > 0.5f) {
+    const float2 wrvAoSky = wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).rg;
+    float wrvAo = pow(saturate(wrvAoSky.x), shader_injection_data.wrv_ao_strength);
+    wrvAo *= lerp(1.0, saturate(wrvAoSky.y), saturate(shader_injection_data.wrv_ao_sky_weight) * 0.5);
+    const bool wrvEnvironment = (cortaoMrtFlags & 8u) != 0u;
+    if (shader_injection_data.wrv_ao_mode > 1.5f) {
+      r4.x = wrvEnvironment ? wrvAo : lerp(1.0, wrvAo, 0.5);
+    } else {
+      r4.x = wrvEnvironment ? min(r4.x, wrvAo) : lerp(r4.x, min(r4.x, wrvAo), 0.5);
+    }
+  }
   uint2 mrt0_xy_raw = (uint2)r1.xy;
   r1.w = (int)r1.z & 8;
   if (r1.w == 0) {
@@ -693,6 +709,12 @@ void main(
     // character/SSGI/GI terms with no isolable sun contribution. Contact is
     // therefore not applied here: attaching it to the final colour instead is the
     // bug that put contact shadows in interiors.
+    // WRV M2 character GI: forward characters receive the bounce through their albedo. This path returns before any fog
+    // term is computed and the game itself leaves these characters unfogged here, so no transmittance is folded in.
+    if (shader_injection_data.wrv_gi_bound > 0.5f && all(resolutionScaling_g == float2(1.0, 1.0))) {
+      r6.xyz += wrvGiTex.SampleLevel(samPoint_s, v1.xy, 0) * r0.xyz
+              * saturate(shader_injection_data.wrv_char_gi_strength) * shader_injection_data.wrv_gi_intensity;
+    }
     o0.xyz = FalcomApplyShadowTerms(r6.xyz, v1.xy, csIsCharacter > 0.5, samPoint_s,
                                     contactShadowTex);
     // VBGI (M7.5): added after the shadow terms; Character Mask Strength scales it on this (character) path.
@@ -811,6 +833,22 @@ void main(
   r11.xyz = lightProbe_g[8].xyz * r1.yyy + r11.xyz;
   r6.xyw = cortaoSurfaceN;  // CORTAO M5: restore the surface normal for every non-SH term
   r11.xyz = max(float3(0,0,0), r11.xyz);
+  // WRV M2 diffuse GI: replace part of the SH probe with the world-traced bounce inside the clipmap reach, then fade
+  // back to the probe so distant surfaces keep their ambient. Dynamic resolution leaves the probe untouched because the
+  // SVGF output is neutral then.
+  if (shader_injection_data.wrv_gi_bound > 0.5f && all(resolutionScaling_g == float2(1.0, 1.0))) {
+    uint wrvW, wrvH;
+    wrvGiTex.GetDimensions(wrvW, wrvH);
+    if (wrvW > 0u && wrvH > 0u) {
+      const float3 wrvGi = wrvGiTex.Load(int3(min((uint2)v0.xy, uint2(wrvW, wrvH) - 1u), 0))
+                         * shader_injection_data.wrv_gi_intensity;
+      const float wrvReach = max(shader_injection_data.wrv_max_reach_m, 1e-3);
+      const float wrvFade = 1.0 - smoothstep(wrvReach * 0.75,
+                                            wrvReach,
+                                            length(r5.xyz - float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32)));
+      r11.xyz = r11.xyz * lerp(1.0, 1.0 - shader_injection_data.wrv_probe_replace, wrvFade) + wrvGi * wrvFade;
+    }
+  }
   r12.x = viewInv_g._m30 + -r5.x;
   r12.y = viewInv_g._m31 + -r5.y;
   r12.z = viewInv_g._m32 + -r5.z;

@@ -536,8 +536,8 @@ ShaderInjectData shader_injection = {
     .wrv_ao_mode = 0.f,
     .wrv_refl_intensity = 0.f,
     .wrv_probe_replace = 0.f,
-    .wrv_pad0 = 0.f,
-    .wrv_pad1 = 0.f,
+    .wrv_ao_sky_weight = 0.35f,
+    .wrv_max_reach_m = 0.f,
     .wrv_pad2 = 0.f,
     // ShaderInjectData is pushed by sizeof, so a new float only needs to be appended here.
 };
@@ -17447,8 +17447,33 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    : (IsSora2nd() ? falcom_wrv::WrvGameProfile::Sora2nd
                                   : (IsSora1st() ? falcom_wrv::WrvGameProfile::Sora1st
                                                  : falcom_wrv::WrvGameProfile::Unsupported))));
-      falcom_wrv::backend::SetShaderFlagTargets(&shader_injection.wrv_enabled, &shader_injection.wrv_debug_view,
-                                                &shader_injection.wrv_debug_bound);
+      falcom_wrv::backend::SetShaderFlagTargets({
+          .enabled = &shader_injection.wrv_enabled,
+          .debug_view = &shader_injection.wrv_debug_view,
+          .debug_bound = &shader_injection.wrv_debug_bound,
+          .gi_bound = &shader_injection.wrv_gi_bound,
+          .ao_bound = &shader_injection.wrv_ao_bound,
+          .ao_mode = &shader_injection.wrv_ao_mode,
+          .gi_intensity = &shader_injection.wrv_gi_intensity,
+          .char_gi_strength = &shader_injection.wrv_char_gi_strength,
+          .ao_strength = &shader_injection.wrv_ao_strength,
+          .ao_sky_weight = &shader_injection.wrv_ao_sky_weight,
+          .probe_replace = &shader_injection.wrv_probe_replace,
+          .max_reach = &shader_injection.wrv_max_reach_m,
+      });
+      // WRV M2 temporal inputs: the validated RTV4 motion view plus the add-on's loading-wipe and resize guards. The
+      // provider runs inside the lighting draw hook, where ListenMotion's decisive inputs (UpdateRtMotion) are valid.
+      falcom_wrv::backend::SetTemporalInputProvider(
+          [](reshade::api::device* device) -> falcom_wrv::backend::WrvTemporalInputs {
+            auto* dd = device != nullptr ? device->get_private_data<DeviceData>() : nullptr;
+            if (dd == nullptr) return {};
+            const bool motion_ok = UpdateRtMotion(device, dd, true);
+            return {
+                .motion = motion_ok ? dd->mb_rtv4_owned_srv : reshade::api::resource_view{0u},
+                .frame = dd->frame_index,
+                .guard = dd->dyncube_loadingWipePending || dd->frame_index < dd->resize_guard_until_frame,
+            };
+          });
       reshade::register_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
       reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
       reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
@@ -18524,16 +18549,33 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     });
   }
   if (fdw_reason == DLL_PROCESS_ATTACH) {
-    // WRV M0: the dedicated diagnostics tab. The toggle only feeds the in-memory ring and the passive observers; the
-    // report is never written to reshade.log.
+    // WRV M0-M2: the dedicated diagnostics tab, split into General WRV / GI / AO / Reflections. The toggle only feeds
+    // the in-memory ring and the passive observers; the report is never written to reshade.log.
     const auto wrv_visible = []() { return IsKai() || IsSora1st() || IsSora2nd(); };
+    const auto wrv_advanced = [wrv_visible]() { return wrv_visible() && IsAdvancedSettingsMode(); };
+    const auto wrv_gi_row_enabled = []() { return falcom_wrv::g_gi_enabled >= 0.5f; };
+    const auto wrv_ao_row_enabled = []() { return falcom_wrv::RequestedAoMode() != falcom_wrv::WrvAoMode::Off; };
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvQuality",
+        .binding = &falcom_wrv::g_quality,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "WRV Quality",
+        .section = "General WRV",
+        .tooltip = "Builds the shared world-space radiance volume. Off (default) allocates nothing and changes no "
+                   "pixel, except that a WRV Debug View implies Mid while it is selected. Low: 3 cascades at "
+                   "0.30/0.60/1.20 m. Mid: 4 cascades at 0.25/0.50/1.00/2.00 m. High: 4 larger cascades at "
+                   "0.20/0.40/0.80/1.60 m. Screen-space passes size from the internal depth, never the swapchain.",
+        .labels = {"Off", "Low", "Mid", "High"},
+        .is_visible = wrv_visible,
+    });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvDebugLog",
         .binding = &falcom_wrv::g_debug_log_enabled,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
         .default_value = 0.f,
         .label = "WRV Debug Log",
-        .section = "WRV",
+        .section = "General WRV",
         .tooltip = "Passive M0 observation only: counts the game's shadow, G-buffer, lighting, water SSR and forward t17 "
                    "draws, samples depth polarity, the t11 lamp buffer and the Kai t9 SSGI producer, and keeps the last "
                    "256 lines in memory. It never writes to reshade.log and changes no rendered pixel.",
@@ -18542,41 +18584,43 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_visible = wrv_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvQuality",
-        .binding = &falcom_wrv::g_quality,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "WRV Quality",
-        .section = "WRV",
-        .tooltip = "Builds the shared world-space radiance volume. Off (default in M1) allocates nothing and changes no "
-                   "pixel, except that a WRV Debug View implies Mid while it is selected. Low: 3 cascades at "
-                   "0.30/0.60/1.20 m. Mid: 4 cascades at 0.25/0.50/1.00/2.00 m. High: 4 larger cascades at "
-                   "0.20/0.40/0.80/1.60 m. Screen-space passes size from the internal depth, never the swapchain.",
-        .labels = {"Off", "Low", "Mid", "High"},
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvDebugView",
         .binding = &falcom_wrv::g_debug_view,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 0.f,
         .label = "WRV Debug View",
-        .section = "WRV",
+        .section = "General WRV",
         .tooltip = "Replaces the lighting output with a WRV debug image on Kai, Sora 1st and Sora 2nd. Selecting a view "
                    "while WRV Quality is Off temporarily activates Mid and allocates the volume; returning the view to "
-                   "Off with Quality still Off releases all of it. The top-left compass paints this frame's voxelizer "
-                   "octant coverage (green) and the decaying clipmap coverage (blue). Debug views replace lighting at "
-                   "t53, so Sora's forward clouds, water and glass composite over them by design.",
+                   "Off with Quality still Off releases all of it. Diffuse GI Raw, Diffuse GI, AO Denoised and Sky "
+                   "Visibility force the cone pass and their SVGF chain to run even while GI or AO is toggled off. The "
+                   "top-left compass paints this frame's voxelizer octant coverage (green) and the decaying clipmap "
+                   "coverage (blue). Debug views replace lighting at t53, so Sora's forward clouds, water and glass "
+                   "composite over them by design.",
         .labels = std::vector<std::string>(falcom_wrv::kWrvDebugViewLabels.begin(),
                                           falcom_wrv::kWrvDebugViewLabels.end()),
         .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvMultiBounceGain",
+        .binding = &falcom_wrv::g_multi_bounce_gain,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.75f,
+        .label = "WRV Multi-Bounce Gain",
+        .section = "General WRV",
+        .tooltip = "How much of the previous frame's coarse WRV radiance re-enters the relight as one bounce. The "
+                   "shader saturates it, so values above 1 behave like 1.",
+        .min = 0.f,
+        .max = 1.5f,
+        .format = "%.2f",
+        .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvCopyReport",
         .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
         .can_reset = false,
         .label = "WRV report",
-        .section = "WRV",
+        .section = "General WRV",
         .on_draw = []() {
           if (ImGui::Button("Copy report")) {
             falcom_wrv::CopyReportToClipboard(
@@ -18616,7 +18660,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
         .can_reset = false,
         .label = "WRV debug views",
-        .section = "WRV",
+        .section = "General WRV",
         .on_draw = []() {
           const falcom_wrv::capture::CaptureStatus status = falcom_wrv::capture::GetStatus();
           if (falcom_wrv::capture::IsBusy(status.phase)) ImGui::BeginDisabled();
@@ -18641,9 +18685,216 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                                   status.failed_count);
               break;
             case falcom_wrv::capture::Phase::Idle:
-              ImGui::TextDisabled("7 8-bit PNGs; Off plus the six debug views.");
+              ImGui::TextDisabled("%u 8-bit PNGs; Off plus the %u debug views.",
+                                  static_cast<unsigned>(falcom_wrv::WrvDebugView::COUNT),
+                                  static_cast<unsigned>(falcom_wrv::WrvDebugView::COUNT) - 1u);
               break;
           }
+          return false;
+        },
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvGiEnabled",
+        .binding = &falcom_wrv::g_gi_enabled,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Diffuse GI",
+        .section = "GI",
+        .tooltip = "Adds the world-traced diffuse GI from the shared cone pass, denoised by its own SVGF chain at half "
+                   "resolution and bound at t51. Off releases the GI chain and leaves the game's SH probes, GTVBGI and "
+                   "SSGI untouched.",
+        .labels = {"Off", "On"},
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvGiQuality",
+        .binding = &falcom_wrv::g_gi_quality,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "GI Quality",
+        .section = "GI",
+        .tooltip = "Cone set for the shared half-res pass: Low 4 cones / 12 steps, Mid 5 / 14, High 6 / 18. A shared "
+                   "pass uses the higher of the GI and AO quality while both are on.",
+        .labels = {"Low", "Mid", "High"},
+        .is_enabled = wrv_gi_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvGiIntensity",
+        .binding = &falcom_wrv::g_gi_intensity,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "GI Intensity",
+        .section = "GI",
+        .tooltip = "Scales the WRV diffuse GI added to the SH-probe ambient.",
+        .min = 0.f,
+        .max = 2.5f,
+        .format = "%.2f",
+        .is_enabled = wrv_gi_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvProbeReplace",
+        .binding = &falcom_wrv::g_probe_replace,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.75f,
+        .label = "Probe Replace",
+        .section = "GI",
+        .tooltip = "How much of the game's SH-probe ambient WRV GI replaces inside the clipmap reach. The replacement "
+                   "fades out toward the largest cascade so distant mountains keep their probes with no seam.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = wrv_gi_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCharGiStrength",
+        .binding = &falcom_wrv::g_char_gi_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.75f,
+        .label = "Character GI",
+        .section = "GI",
+        .tooltip = "Scale of the WRV bounce added to forward-lit characters, multiplied by their albedo and the fog "
+                   "transmittance.",
+        .min = 0.f,
+        .max = 1.5f,
+        .format = "%.2f",
+        .is_enabled = wrv_gi_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvGiSvgfHistory",
+        .binding = &falcom_wrv::g_gi_svgf_history,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.90f,
+        .label = "GI History Weight",
+        .section = "GI",
+        .tooltip = "Temporal history weight of the GI SVGF chain. Lower reacts faster and is noisier.",
+        .min = 0.f,
+        .max = 0.98f,
+        .format = "%.2f",
+        .is_enabled = wrv_gi_row_enabled,
+        .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvGiSvgfIterations",
+        .binding = &falcom_wrv::g_gi_svgf_iterations,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 3.f,
+        .label = "GI Iterations",
+        .section = "GI",
+        .tooltip = "A-trous iterations of the GI SVGF chain. Off keeps temporal accumulation only.",
+        .labels = {"Off", "1", "2", "3", "4"},
+        .is_enabled = wrv_gi_row_enabled,
+        .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvAoMode",
+        .binding = &falcom_wrv::g_ao_mode,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = static_cast<float>(falcom_wrv::WrvAoMode::HybridMacro),
+        .label = "Macro AO",
+        .section = "AO",
+        .tooltip = "How the world-traced macro AO combines with the game's AO. Off leaves CORTAO/GTVBAO untouched. "
+                   "Hybrid Macro only lowers the existing AO where the world is more occluded (min, never a second "
+                   "multiply). Unified replaces the deferred AO with the WRV term.",
+        .labels = {"Off", "Hybrid Macro", "Unified"},
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvAoQuality",
+        .binding = &falcom_wrv::g_ao_quality,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "AO Quality",
+        .section = "AO",
+        .tooltip = "Cone set for the shared half-res pass: Low 4 cones / 12 steps, Mid 5 / 14, High 6 / 18. A shared "
+                   "pass uses the higher of the GI and AO quality while both are on.",
+        .labels = {"Low", "Mid", "High"},
+        .is_enabled = wrv_ao_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvAoStrength",
+        .binding = &falcom_wrv::g_ao_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "AO Strength",
+        .section = "AO",
+        .tooltip = "Exponent applied to the WRV macro AO before it composes with the game's AO.",
+        .min = 0.f,
+        .max = 2.f,
+        .format = "%.2f",
+        .is_enabled = wrv_ao_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvAoRadius",
+        .binding = &falcom_wrv::g_ao_radius,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 3.5f,
+        .label = "AO Radius",
+        .section = "AO",
+        .tooltip = "Macro occlusion radius in meters. Short rays read contact detail, long rays read room-scale "
+                   "grounding.",
+        .min = 0.5f,
+        .max = 12.f,
+        .format = "%.2f",
+        .is_enabled = wrv_ao_row_enabled,
+        .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvAoSkyWeight",
+        .binding = &falcom_wrv::g_ao_sky_weight,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.35f,
+        .label = "AO Sky Weight",
+        .section = "AO",
+        .tooltip = "How much sky visibility scales the macro AO. Zero keeps the AO purely geometric.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = wrv_ao_row_enabled,
+        .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvAoSvgfHistory",
+        .binding = &falcom_wrv::g_ao_svgf_history,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.90f,
+        .label = "AO History Weight",
+        .section = "AO",
+        .tooltip = "Temporal history weight of the AO SVGF chain.",
+        .min = 0.f,
+        .max = 0.98f,
+        .format = "%.2f",
+        .is_enabled = wrv_ao_row_enabled,
+        .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvAoSvgfIterations",
+        .binding = &falcom_wrv::g_ao_svgf_iterations,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 2.f,
+        .label = "AO Iterations",
+        .section = "AO",
+        .tooltip = "A-trous iterations of the AO SVGF chain. Off keeps temporal accumulation only.",
+        .labels = {"Off", "1", "2", "3", "4"},
+        .is_enabled = wrv_ao_row_enabled,
+        .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflectionsPlaceholder",
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .can_reset = false,
+        .label = "Reflections",
+        .section = "Reflections",
+        .on_draw = []() {
+          ImGui::BeginDisabled();
+          ImGui::TextWrapped("WRV specular reflections arrive in a later milestone.");
+          ImGui::EndDisabled();
           return false;
         },
         .is_visible = wrv_visible,

@@ -48,7 +48,11 @@ enum class WrvDebugView : uint8_t {
   VOXEL_RADIANCE = 4,
   ANISO_MIP = 5,
   RAYMARCH_VOLUME = 6,
-  COUNT = 7,
+  DIFFUSE_GI_RAW = 7,
+  DIFFUSE_GI_DENOISED = 8,
+  AO_DENOISED = 9,
+  SKY_VISIBILITY = 10,
+  COUNT = 11,
 };
 
 // M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade.
@@ -98,6 +102,14 @@ struct alignas(16) WrvPassCb {
 };
 static_assert(sizeof(WrvPassCb) == 64u, "WrvPassCb mirrors cbuffer WrvPass at b12");
 
+// b10 WrvCone: the half-res hemisphere cone pass (wrv_diffuse_ao.cs_5_0.hlsl). Three 16-byte rows.
+struct alignas(16) WrvConeCb {
+  uint32_t dims[4];    // x trace_w, y trace_h, z cone_count, w max_steps
+  float params[4];     // x ao_radius_m, y cone_tan_half, z normal_bias_voxels, w game_profile
+  uint32_t flags[4];   // x depth_inverted, y write_gi, z write_ao, w frame_index
+};
+static_assert(sizeof(WrvConeCb) == 48u, "WrvConeCb mirrors cbuffer WrvCone at b10");
+
 // StructuredBuffer<WrvCachedLamp>: the persistent world-space lamp table, independent of the game's per-frame frustum
 // culling. The layout is the game's LightParam reduced to the fields relight needs; see wrv_common.hlsli for the GPU
 // mirror. flags bit 0 is is_spot.
@@ -113,11 +125,29 @@ static_assert(sizeof(WrvCachedLamp) == 64u, "WrvCachedLamp must match the religh
 // atomics below so clearing them restores the user's exact settings on completion, cancel, error or device loss.
 inline float g_quality = 0.f;
 inline float g_debug_view = 0.f;
+// M2 diffuse GI and macro AO. GI is on by default once a tier runs; AO mode Hybrid Macro keeps CORTAO/GTVBAO intact and
+// only lowers their result where the world is more occluded (never multiplies two AO terms together).
+inline float g_multi_bounce_gain = 0.75f;
+inline float g_gi_enabled = 1.f;
+inline float g_gi_quality = 1.f;
+inline float g_gi_intensity = 1.f;
+inline float g_probe_replace = 0.75f;
+inline float g_char_gi_strength = 0.75f;
+inline float g_gi_svgf_history = 0.90f;
+inline float g_gi_svgf_iterations = 3.f;
+inline float g_ao_mode = static_cast<float>(WrvAoMode::HybridMacro);
+inline float g_ao_quality = 1.f;
+inline float g_ao_strength = 1.f;
+inline float g_ao_radius = 3.5f;
+inline float g_ao_sky_weight = 0.35f;
+inline float g_ao_svgf_history = 0.90f;
+inline float g_ao_svgf_iterations = 2.f;
 inline std::atomic<int32_t> g_capture_override_view{-1};
 inline std::atomic<bool> g_capture_keep_tier_alive{false};
 
 inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT)> kWrvDebugViewLabels = {
-    "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume"};
+    "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume",
+    "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility"};
 
 inline uint32_t RequestedQualityTier() {
   const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));
@@ -143,6 +173,20 @@ inline uint32_t EffectiveTier() {
     return static_cast<uint32_t>(WrvTier::Mid);
   }
   return 0u;
+}
+
+inline WrvAoMode RequestedAoMode() {
+  const int mode = static_cast<int>(std::lround(std::isfinite(g_ao_mode) ? g_ao_mode : 0.f));
+  return static_cast<WrvAoMode>(std::clamp(mode, 0, static_cast<int>(WrvAoMode::Unified)));
+}
+
+// A consumer is active only while a tier runs, so Off stays bit-identical and allocates nothing.
+inline bool GiActive() {
+  return EffectiveTier() != 0u && g_gi_enabled >= 0.5f;
+}
+
+inline bool AoActive() {
+  return EffectiveTier() != 0u && RequestedAoMode() != WrvAoMode::Off;
 }
 
 enum class WrvReasonCode : uint8_t {
@@ -266,6 +310,10 @@ struct WrvRuntimeStats {
   bool recapture_pending = false;
   // True when a debug view is active while WRV Quality is Off.
   bool tier_implied_by_debug = false;
+  // M2 live ambient-occlusion composition mode, published so the report shows what the lighting shaders apply.
+  uint32_t ao_mode = 0u;
+  uint64_t raw_bytes = 0u;   // half-res cone targets
+  uint64_t svgf_bytes = 0u;  // GI + AO denoise chains
   WrvReasonCode backend_reason = WrvReasonCode::NONE;
   std::string backend_status = "off";
   WrvCaptureSummary capture = {};
@@ -342,6 +390,8 @@ struct WrvM0Census {
   uint32_t internal_depth_w = 0u;
   uint32_t internal_depth_h = 0u;
   uint64_t wrv_vram_bytes = 0u;
+  uint64_t wrv_raw_bytes = 0u;   // M2 half-res cone targets
+  uint64_t wrv_svgf_bytes = 0u;  // M2 GI + AO denoise chains
   uint32_t voxel_octants_frame = 0u;
   uint32_t voxel_octants_clipmap = 0u;
   uint64_t static_reissue_direct = 0u;

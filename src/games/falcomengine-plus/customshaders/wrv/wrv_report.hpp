@@ -1242,14 +1242,18 @@ inline void PublishSnapshot() {
   WrvPassTimings runtime_timings = {};
   uint32_t runtime_tier = 0u;
   uint32_t runtime_debug_view = 0u;
+  uint32_t runtime_ao_mode = 0u;
   {
     const std::shared_lock runtime_lock(g_runtime_stats.mutex);
     runtime_timings = g_runtime_stats.timings;
     runtime_tier = g_runtime_stats.tier;
     runtime_debug_view = g_runtime_stats.debug_view;
+    runtime_ao_mode = g_runtime_stats.ao_mode;
     census.internal_depth_w = g_runtime_stats.internal_depth_w;
     census.internal_depth_h = g_runtime_stats.internal_depth_h;
     census.wrv_vram_bytes = g_runtime_stats.wrv_vram_bytes;
+    census.wrv_raw_bytes = g_runtime_stats.raw_bytes;
+    census.wrv_svgf_bytes = g_runtime_stats.svgf_bytes;
     census.voxel_octants_frame = g_runtime_stats.voxel_octants_frame;
     census.voxel_octants_clipmap = g_runtime_stats.voxel_octants_clipmap;
     census.static_reissue_direct = g_runtime_stats.static_reissue_direct;
@@ -1277,7 +1281,7 @@ inline void PublishSnapshot() {
   g_wrv_snapshot.frame = g_render.frame;
   g_wrv_snapshot.version += 1u;
   g_wrv_snapshot.tier = static_cast<WrvTier>(std::min<uint32_t>(runtime_tier, 3u));
-  g_wrv_snapshot.ao_mode = WrvAoMode::Off;
+  g_wrv_snapshot.ao_mode = static_cast<WrvAoMode>(std::min<uint32_t>(runtime_ao_mode, 2u));
   g_wrv_snapshot.debug_view =
       static_cast<WrvDebugView>(std::min<uint32_t>(runtime_debug_view, static_cast<uint32_t>(WrvDebugView::COUNT) - 1u));
   g_wrv_snapshot.draws_observed = g_render.draws_observed;
@@ -1640,6 +1644,19 @@ inline void CopyReportToClipboard(const char* game) {
                         static_cast<uint32_t>(WrvDebugView::COUNT), census.capture.enqueued, census.capture.saved,
                         census.capture.failed,
                         census.capture.error.empty() ? "none" : census.capture.error.c_str());
+    text += std::format("[wrv_m2]\n  ao_mode={} gi_enabled={} gi_quality={} ao_quality={} ao_radius={:.2f}\n"
+                        "  gi_intensity={:.2f} probe_replace={:.2f} char_gi={:.2f} ao_strength={:.2f} "
+                        "ao_sky_weight={:.2f}\n"
+                        "  gi_svgf_history={:.2f} gi_iterations={:.0f} ao_svgf_history={:.2f} "
+                        "ao_iterations={:.0f}\n"
+                        "  raw_mb={:.2f} svgf_mb={:.2f}\n",
+                        g_ao_mode < 0.5f ? "off" : (g_ao_mode < 1.5f ? "hybrid_macro" : "unified"),
+                        g_gi_enabled >= 0.5f ? 1u : 0u,
+                        static_cast<int>(std::lround(g_gi_quality)), static_cast<int>(std::lround(g_ao_quality)),
+                        g_ao_radius, g_gi_intensity, g_probe_replace, g_char_gi_strength, g_ao_strength,
+                        g_ao_sky_weight, g_gi_svgf_history, g_gi_svgf_iterations, g_ao_svgf_history,
+                        g_ao_svgf_iterations, static_cast<double>(census.wrv_raw_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(census.wrv_svgf_bytes) / (1024.0 * 1024.0));
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"

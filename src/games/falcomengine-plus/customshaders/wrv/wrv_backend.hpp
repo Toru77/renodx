@@ -44,6 +44,7 @@
 #include "../../../../utils/directx.hpp"
 #include "../../../../utils/shader.hpp"
 #include "../../world/contract/shader_contract.hpp"
+#include "../../world/denoise/denoise.hpp"
 #include "./wrv_capture.hpp"
 #include "./wrv_report.hpp"
 #include "./wrv_types.hpp"
@@ -58,7 +59,10 @@ inline constexpr uint32_t kPassInject = 2u;
 inline constexpr uint32_t kPassRelight = 3u;
 inline constexpr uint32_t kPassMips = 4u;
 inline constexpr uint32_t kPassDebug = 5u;
-inline constexpr uint32_t kPassCount = 6u;
+inline constexpr uint32_t kPassDiffuseAo = 6u;
+inline constexpr uint32_t kPassSvgfGi = 7u;
+inline constexpr uint32_t kPassSvgfAo = 8u;
+inline constexpr uint32_t kPassCount = 9u;
 
 // Per-frame amortization budget for static voxelizer reissues. A steady camera re-issues nothing because every captured
 // key stays valid for the current clipmap epoch. After an origin step the current epoch's set is re-queued (M1 has no CPU
@@ -137,10 +141,37 @@ struct WrvBackendState {
   // ReleaseScreenResources and by turning the debug view off.
   bool debug_target_failed = false;
 
+  // M2 half-res diffuse GI + macro AO: the cone pass writes these two RGBA16F targets at trace size; each consumer has
+  // its own lazy SVGF chain. Both targets and both chains are released when their consumer is inactive.
+  ID3D11Texture2D* raw_gi_tex = nullptr;
+  ID3D11ShaderResourceView* raw_gi_srv = nullptr;
+  ID3D11UnorderedAccessView* raw_gi_uav = nullptr;
+  ID3D11Texture2D* raw_ao_tex = nullptr;
+  ID3D11ShaderResourceView* raw_ao_srv = nullptr;
+  ID3D11UnorderedAccessView* raw_ao_uav = nullptr;
+  uint32_t trace_w = 0u;
+  uint32_t trace_h = 0u;
+  uint64_t raw_bytes = 0u;
+  // Temporal validity per chain: a chain reprojects only into the frame that follows its own last run at the same size.
+  struct DenoiseHistory {
+    uint64_t frame = std::numeric_limits<uint64_t>::max();
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    bool valid = false;
+  };
+  DenoiseHistory gi_history = {};
+  DenoiseHistory ao_history = {};
+  falcom_world::denoise::DenoiseSet gi_denoise = {};
+  falcom_world::denoise::DenoiseSet ao_denoise = {};
+  // Borrowed ReShade device, stored only so the owned denoise chains can be destroyed from the tier-Off paths, which
+  // have no device argument. Never dereferenced after OnDestroyDevice clears it.
+  reshade::api::device* rx_device = nullptr;
+
   // Constant buffers and pipelines.
   ID3D11Buffer* clipmap_cb = nullptr;
   ID3D11Buffer* pass_cb = nullptr;
   ID3D11Buffer* radiance_cb = nullptr;
+  ID3D11Buffer* cone_cb = nullptr;
   ID3D11Buffer* identity_shadow_cb = nullptr;
   ID3D11Buffer* lamp_buffer = nullptr;
   ID3D11ShaderResourceView* lamp_srv = nullptr;
@@ -157,6 +188,7 @@ struct WrvBackendState {
   ID3D11ComputeShader* relight_cs = nullptr;
   ID3D11ComputeShader* aniso_cs = nullptr;
   ID3D11ComputeShader* debug_cs = nullptr;
+  ID3D11ComputeShader* diffuse_ao_cs = nullptr;
   ID3D11RasterizerState* voxel_rasterizer = nullptr;
   ID3D11DepthStencilState* voxel_depth_state = nullptr;
   ID3D11BlendState* voxel_blend_state = nullptr;
@@ -222,6 +254,10 @@ struct WrvBackendState {
   std::array<internal::QueryTriple, kPassCount> pass_timings = {};
   WrvPassTimings timings = {};
   bool t53_bound = false;
+  bool t51_bound = false;
+  // Guaranteed-covered clipmap half-extent in meters: the GI probe fade finishes inside it, so the clipmap boundary
+  // never leaves the fade at 1 where the cone pass has no data.
+  float max_reach_m = 0.f;
 
   // Voxelizer timestamp pool: one disjoint plus one begin/end pair per reissued draw, per in-flight frame slot.
   struct VoxelizeTimingSlot {
@@ -244,16 +280,57 @@ struct WrvBackendState {
 
 inline WrvBackendState g_backend;
 inline WrvGameProfile g_game_profile = WrvGameProfile::Unsupported;
-inline float* g_flag_enabled = nullptr;
-inline float* g_flag_debug_view = nullptr;
-inline float* g_flag_debug_bound = nullptr;
+
+// Injection floats the backend writes per lighting draw. Every pointer belongs to shader_injection and stays valid for
+// the lifetime of the add-on.
+struct WrvShaderFlagTargets {
+  float* enabled = nullptr;
+  float* debug_view = nullptr;
+  float* debug_bound = nullptr;
+  float* gi_bound = nullptr;
+  float* ao_bound = nullptr;
+  float* ao_mode = nullptr;
+  float* gi_intensity = nullptr;
+  float* char_gi_strength = nullptr;
+  float* ao_strength = nullptr;
+  float* ao_sky_weight = nullptr;
+  float* probe_replace = nullptr;
+  float* max_reach = nullptr;
+};
+inline WrvShaderFlagTargets g_flag_targets;
+
+// The add-on's per-frame temporal inputs: the validated RTV4 motion view, the frame index and a guard that clears
+// history across loading wipes, resize guards and motion loss. Supplied by addon.cpp, which owns DeviceData.
+struct WrvTemporalInputs {
+  reshade::api::resource_view motion = {};
+  uint64_t frame = 0u;
+  bool guard = true;
+};
+using WrvTemporalProvider = WrvTemporalInputs (*)(reshade::api::device* device);
+inline WrvTemporalProvider g_temporal_provider = nullptr;
 
 inline void SetGameProfile(WrvGameProfile profile) { g_game_profile = profile; }
 
-inline void SetShaderFlagTargets(float* enabled, float* debug_view, float* debug_bound) {
-  g_flag_enabled = enabled;
-  g_flag_debug_view = debug_view;
-  g_flag_debug_bound = debug_bound;
+inline void SetShaderFlagTargets(const WrvShaderFlagTargets& targets) { g_flag_targets = targets; }
+
+inline void SetTemporalInputProvider(WrvTemporalProvider provider) { g_temporal_provider = provider; }
+
+inline void WriteFlag(float* target, float value) {
+  if (target != nullptr) *target = value;
+}
+
+// ReShade D3D11 handles are the native COM pointers, so a view owned by the shared denoise chain can be bound by the
+// native context and vice versa (GetImmediateContext relies on the same identity).
+inline ID3D11ShaderResourceView* NativeView(reshade::api::resource_view view) {
+  return reinterpret_cast<ID3D11ShaderResourceView*>(static_cast<uintptr_t>(view.handle));  // NOLINT(performance-no-int-to-ptr)
+}
+
+inline reshade::api::resource_view RxView(ID3D11ShaderResourceView* view) {
+  return reshade::api::resource_view{static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view))};  // NOLINT(performance-no-int-to-ptr)
+}
+
+inline reshade::api::resource_view RxView(ID3D11Buffer* buffer) {
+  return reshade::api::resource_view{static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buffer))};  // NOLINT(performance-no-int-to-ptr)
 }
 
 // User intent resolved against backend support. An unsupported executable latches a loud reason instead of reporting Off.
@@ -284,15 +361,16 @@ inline ID3D11ShaderResourceView* const kNullSrvs[16] = {};
 inline ID3D11Buffer* const kNullCbs[14] = {};
 inline ID3D11SamplerState* const kNullSamplers[1] = {};
 
-// The compute-stage state a WRV dispatch can disturb: CS shader, b0/b11..b13, t0..t15, u0..u7 and s0. Save it before the
-// first dispatch and restore it after the last one, so the game's own compute pass continues untouched and debug_uav is
-// unbound before its texture is re-bound as t53.
+// The compute-stage state a WRV dispatch can disturb: CS shader, b0/b11..b13, t0..t15, u0..u7 and s0..s1. Save it before
+// the first dispatch and restore it after the last one, so the game's own compute pass continues untouched and debug_uav
+// is unbound before its texture is re-bound as t53.
 struct SavedComputeState {
   ID3D11ComputeShader* shader = nullptr;
   std::array<ID3D11Buffer*, 14> constant_buffers = {};
   std::array<ID3D11ShaderResourceView*, 16> shader_resources = {};
   std::array<ID3D11UnorderedAccessView*, 8> unordered_access_views = {};
-  ID3D11SamplerState* sampler = nullptr;
+  // The shared reproject pipeline binds two CS samplers and NullComputeSlots nulls s0-s1, so both are saved.
+  std::array<ID3D11SamplerState*, 2> samplers = {};
 
   void Save(ID3D11DeviceContext* context) {
     context->CSGetShader(&shader, nullptr, nullptr);
@@ -300,7 +378,7 @@ struct SavedComputeState {
     context->CSGetShaderResources(0u, static_cast<UINT>(shader_resources.size()), shader_resources.data());
     context->CSGetUnorderedAccessViews(0u, static_cast<UINT>(unordered_access_views.size()),
                                       unordered_access_views.data());
-    context->CSGetSamplers(0u, 1u, &sampler);
+    context->CSGetSamplers(0u, static_cast<UINT>(samplers.size()), samplers.data());
   }
 
   void Restore(ID3D11DeviceContext* context) {
@@ -309,7 +387,7 @@ struct SavedComputeState {
     context->CSSetUnorderedAccessViews(0u, static_cast<UINT>(unordered_access_views.size()),
                                        unordered_access_views.data(), nullptr);
     context->CSSetShaderResources(0u, static_cast<UINT>(shader_resources.size()), shader_resources.data());
-    context->CSSetSamplers(0u, 1u, &sampler);
+    context->CSSetSamplers(0u, static_cast<UINT>(samplers.size()), samplers.data());
     if (shader != nullptr) shader->Release();
     for (auto* buffer : constant_buffers) {
       if (buffer != nullptr) buffer->Release();
@@ -320,7 +398,9 @@ struct SavedComputeState {
     for (auto* view : unordered_access_views) {
       if (view != nullptr) view->Release();
     }
-    if (sampler != nullptr) sampler->Release();
+    for (auto* sampler : samplers) {
+      if (sampler != nullptr) sampler->Release();
+    }
   }
 };
 
@@ -387,7 +467,38 @@ inline ID3D11UnorderedAccessView* CreateTexture3DUav(ID3D11Device* device, ID3D1
   return view;
 }
 
+inline void ReleaseRawTargets(WrvBackendState& state) {
+  ReleaseCom(state.raw_gi_uav);
+  ReleaseCom(state.raw_gi_srv);
+  ReleaseCom(state.raw_gi_tex);
+  ReleaseCom(state.raw_ao_uav);
+  ReleaseCom(state.raw_ao_srv);
+  ReleaseCom(state.raw_ao_tex);
+  state.trace_w = 0u;
+  state.trace_h = 0u;
+  state.vram_bytes = state.vram_bytes >= state.raw_bytes ? state.vram_bytes - state.raw_bytes : 0u;
+  state.raw_bytes = 0u;
+}
+
+// Releases the M2 consumer pair: the raw cone targets and both owned SVGF chains. The chains hold ReShade-owned
+// textures, pipelines and samplers, so they can only be destroyed while the device pointer is still borrowed.
+inline void ReleaseConsumerResources(WrvBackendState& state) {
+  ReleaseRawTargets(state);
+  if (state.rx_device != nullptr) {
+    falcom_world::denoise::DestroyDenoiseSet(state.rx_device, &state.gi_denoise);
+    falcom_world::denoise::DestroyDenoiseSet(state.rx_device, &state.ao_denoise);
+  }
+  // DestroyDenoiseSet leaves the pipeline, layout, descriptor and sampler handles behind. Clearing both sets here keeps a
+  // released chain from looking owned, so a later draw cannot destroy the same handles again and a device reset cannot
+  // replay old-device handles on the new device.
+  state.gi_denoise = falcom_world::denoise::DenoiseSet{};
+  state.ao_denoise = falcom_world::denoise::DenoiseSet{};
+  state.gi_history = {};
+  state.ao_history = {};
+}
+
 inline void ReleaseScreenResources(WrvBackendState& state) {
+  ReleaseConsumerResources(state);
   ReleaseCom(state.radiance_uav);
   ReleaseCom(state.radiance_srv);
   ReleaseCom(state.radiance_tex);
@@ -436,6 +547,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.relight_cs);
   ReleaseCom(state.aniso_cs);
   ReleaseCom(state.debug_cs);
+  ReleaseCom(state.diffuse_ao_cs);
   ReleaseCom(state.voxel_rasterizer);
   ReleaseCom(state.voxel_depth_state);
   ReleaseCom(state.voxel_blend_state);
@@ -443,6 +555,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.clipmap_cb);
   ReleaseCom(state.pass_cb);
   ReleaseCom(state.radiance_cb);
+  ReleaseCom(state.cone_cb);
   ReleaseCom(state.identity_shadow_cb);
   ReleaseCom(state.lamp_srv);
   ReleaseCom(state.lamp_buffer);
@@ -483,6 +596,8 @@ inline void ReleaseAll(WrvBackendState& state) {
   state.timings = {};
   state.failed_tier = 0u;
   state.t53_bound = false;
+  state.t51_bound = false;
+  state.max_reach_m = 0.f;
   state.frame_reissues = 0u;
   state.frame_indirect_reissues = 0u;
   state.frame_oversized_reissues = 0u;
@@ -593,6 +708,15 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
         .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
     };
     if (FAILED(device->CreateBuffer(&desc, nullptr, &state.radiance_cb))) return false;
+  }
+  if (state.cone_cb == nullptr) {
+    const D3D11_BUFFER_DESC desc = {
+        .ByteWidth = static_cast<UINT>(sizeof(WrvConeCb)),
+        .Usage = D3D11_USAGE_DYNAMIC,
+        .BindFlags = D3D11_BIND_CONSTANT_BUFFER,
+        .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
+    };
+    if (FAILED(device->CreateBuffer(&desc, nullptr, &state.cone_cb))) return false;
   }
   if (state.identity_shadow_cb == nullptr) {
     const std::array<float, 20> identity = {
@@ -807,6 +931,13 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
       return false;
     }
   }
+  if (state.diffuse_ao_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_diffuse_ao, &state.diffuse_ao_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("diffuse_ao_cs", result);
+      return false;
+    }
+  }
   return true;
 }
 
@@ -992,6 +1123,53 @@ inline bool CreateScreenResources(ID3D11Device* device, ID3D11DeviceContext* con
   return true;
 }
 
+// M2 half-res raw cone targets, created on demand at ceil(depth / 2) and never from the swapchain. A size change
+// releases both chains with them, so history never survives a resolution change.
+inline bool EnsureRawTargets(ID3D11Device* device, ID3D11DeviceContext* context) {
+  WrvBackendState& state = g_backend;
+  if (state.screen_w == 0u || state.screen_h == 0u) return false;
+  const uint32_t trace_w = std::max(1u, CeilDiv(state.screen_w, 2u));
+  const uint32_t trace_h = std::max(1u, CeilDiv(state.screen_h, 2u));
+  if (state.raw_gi_tex != nullptr && state.raw_ao_tex != nullptr && state.trace_w == trace_w
+      && state.trace_h == trace_h) {
+    return true;
+  }
+  ReleaseConsumerResources(state);
+  const auto create = [device](ID3D11Texture2D** texture, ID3D11ShaderResourceView** srv,
+                               ID3D11UnorderedAccessView** uav, uint32_t width, uint32_t height) {
+    const D3D11_TEXTURE2D_DESC desc = {
+        .Width = width,
+        .Height = height,
+        .MipLevels = 1u,
+        .ArraySize = 1u,
+        .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+        .SampleDesc = {.Count = 1u, .Quality = 0u},
+        .Usage = D3D11_USAGE_DEFAULT,
+        .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+    };
+    HRESULT result = device->CreateTexture2D(&desc, nullptr, texture);
+    if (SUCCEEDED(result)) result = device->CreateShaderResourceView(*texture, nullptr, srv);
+    if (SUCCEEDED(result)) result = device->CreateUnorderedAccessView(*texture, nullptr, uav);
+    return SUCCEEDED(result);
+  };
+  if (!create(&state.raw_gi_tex, &state.raw_gi_srv, &state.raw_gi_uav, trace_w, trace_h)
+      || !create(&state.raw_ao_tex, &state.raw_ao_srv, &state.raw_ao_uav, trace_w, trace_h)) {
+    RecordInitFailure("raw_targets", E_FAIL);
+    ReleaseConsumerResources(state);
+    return false;
+  }
+  const FLOAT zero[4] = {0.f, 0.f, 0.f, 0.f};
+  context->ClearUnorderedAccessViewFloat(state.raw_gi_uav, zero);
+  context->ClearUnorderedAccessViewFloat(state.raw_ao_uav, zero);
+  state.trace_w = trace_w;
+  state.trace_h = trace_h;
+  state.raw_bytes = static_cast<uint64_t>(trace_w) * trace_h * 8u * 2u;
+  state.vram_bytes += state.raw_bytes;
+  state.gi_history = {};
+  state.ao_history = {};
+  return true;
+}
+
 inline void ConfigureTier(uint32_t tier, WrvBackendState& state) {
   state.cascade_count = tier == static_cast<uint32_t>(WrvTier::Low) ? 3u : 4u;
   if (tier == static_cast<uint32_t>(WrvTier::High)) {
@@ -1019,6 +1197,17 @@ inline void ConfigureTier(uint32_t tier, WrvBackendState& state) {
       state.voxel_size[cascade] = cascade < voxel.size() ? voxel[cascade] : voxel.back();
     }
   }
+  // Guaranteed-covered half-extent in meters for the GI probe fade. The coarsest window is snapped down to a multiple of
+  // four voxels, so its +axis face sits at most 4 voxels closer than grid/2; reserving that margin keeps the fade inside
+  // real coverage, otherwise it is still 1 where the cone pass writes zeros and leaves a dark ring at the clipmap edge.
+  // The rectangular per-axis fade that recovers the corner reach is deferred to M5. This is not the lamp eviction reach,
+  // which uses the box half-diagonal.
+  const float grid_x = static_cast<float>(state.grid[0]);
+  const float grid_y = static_cast<float>(state.grid[1]);
+  const float grid_z = static_cast<float>(state.grid[2]);
+  const float far_voxel = state.voxel_size[std::max(1u, state.cascade_count) - 1u];
+  const float min_half_grid = 0.5f * std::min({grid_x, grid_y, grid_z});
+  state.max_reach_m = std::max(1.f, min_half_grid - 4.f) * far_voxel;
 }
 
 inline bool EnsureWorldResources(ID3D11Device* device, ID3D11DeviceContext* context, uint32_t tier) {
@@ -1201,7 +1390,7 @@ inline void UploadClipmapConstants(ID3D11DeviceContext* context) {
   cb.camera_pos[0] = render.camera_pos[0];
   cb.camera_pos[1] = render.camera_pos[1];
   cb.camera_pos[2] = render.camera_pos[2];
-  cb.camera_pos[3] = 0.70f;
+  cb.camera_pos[3] = g_multi_bounce_gain;
   cb.internal_depth_w = state.screen_w;
   cb.internal_depth_h = state.screen_h;
   cb.sun_dir[0] = render.sun_dir[0];
@@ -1947,26 +2136,88 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
   }
 }
 
-inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& inputs, uint32_t view) {
+inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& inputs, uint32_t view,
+                         ID3D11ShaderResourceView* gi_raw, ID3D11ShaderResourceView* ao_raw,
+                         ID3D11ShaderResourceView* gi, ID3D11ShaderResourceView* ao_sky) {
   WrvBackendState& state = g_backend;
   if (view == 0u || state.debug_uav == nullptr) return;
-  std::array<ID3D11ShaderResourceView*, 6> first = {state.albedo_srv, state.normal_srv, nullptr,
-                                                    inputs.depth, state.radiance_srv, state.octant_srv};
+  std::array<ID3D11ShaderResourceView*, 10> first = {state.albedo_srv, state.normal_srv, nullptr,
+                                                     inputs.depth,      state.radiance_srv, state.octant_srv,
+                                                     gi_raw,            ao_raw,             gi,               ao_sky};
   std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                     state.face_srv[3], state.face_srv[4], state.face_srv[5]};
   WrvPassCb pass = {};
   pass.flags[0] = view;
   pass.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
   UploadPassConstants(context, pass);
-  context->CSSetShaderResources(0u, 6u, first.data());
+  context->CSSetShaderResources(0u, 10u, first.data());
   context->CSSetShaderResources(10u, 6u, faces.data());
   BindComputeConstants(context, inputs.scene_cb);
   context->CSSetShader(state.debug_cs, nullptr, 0u);
   context->CSSetUnorderedAccessViews(0u, 1u, &state.debug_uav, nullptr);
   context->Dispatch(CeilDiv(state.screen_w, 8u), CeilDiv(state.screen_h, 8u), 1u);
   context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
-  context->CSSetShaderResources(0u, 6u, kNullSrvs);
+  context->CSSetShaderResources(0u, 10u, kNullSrvs);
   context->CSSetShaderResources(10u, 6u, kNullSrvs);
+}
+
+// M2: one shared half-res hemisphere cone dispatch for both consumers. `write_gi`/`write_ao` gate the two stores; both
+// targets exist whenever the pass runs. Quality selects the cone set: Low 4 cones / 12 steps / tan 0.70, Mid 5 / 14 /
+// 0.58, High 6 / 18 / 0.50.
+inline void RunDiffuseAoPass(ID3D11DeviceContext* context, const WrvLightingInputs& inputs, uint32_t quality,
+                             bool write_gi, bool write_ao) {
+  WrvBackendState& state = g_backend;
+  if (state.diffuse_ao_cs == nullptr || state.cone_cb == nullptr || state.raw_gi_uav == nullptr
+      || state.raw_ao_uav == nullptr) {
+    return;
+  }
+  uint32_t cone_count = 5u;
+  uint32_t max_steps = 14u;
+  float tan_half = 0.58f;
+  if (quality <= 1u) {
+    cone_count = 4u;
+    max_steps = 12u;
+    tan_half = 0.70f;
+  } else if (quality >= 3u) {
+    cone_count = 6u;
+    max_steps = 18u;
+    tan_half = 0.50f;
+  }
+  WrvConeCb cone = {};
+  cone.dims[0] = state.trace_w;
+  cone.dims[1] = state.trace_h;
+  cone.dims[2] = cone_count;
+  cone.dims[3] = max_steps;
+  cone.params[0] = std::clamp(g_ao_radius, 0.5f, 12.f);
+  cone.params[1] = tan_half;
+  cone.params[2] = 1.25f;
+  cone.params[3] = static_cast<float>(static_cast<uint32_t>(g_game_profile) - 1u);
+  cone.flags[0] = internal::g_render.depth_inverted ? 1u : 0u;
+  cone.flags[1] = write_gi ? 1u : 0u;
+  cone.flags[2] = write_ao ? 1u : 0u;
+  cone.flags[3] = static_cast<uint32_t>(state.frame_index);
+  D3D11_MAPPED_SUBRESOURCE mapped = {};
+  if (FAILED(context->Map(state.cone_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+  std::memcpy(mapped.pData, &cone, sizeof(cone));
+  context->Unmap(state.cone_cb, 0u);
+
+  PassBegin(context, kPassDiffuseAo);
+  std::array<ID3D11ShaderResourceView*, 2> first = {inputs.depth, inputs.mrt0};
+  std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
+                                                    state.face_srv[3], state.face_srv[4], state.face_srv[5]};
+  std::array<ID3D11UnorderedAccessView*, 2> uavs = {state.raw_gi_uav, state.raw_ao_uav};
+  context->CSSetShaderResources(0u, 2u, first.data());
+  context->CSSetShaderResources(10u, 6u, faces.data());
+  ID3D11Buffer* cone_cb = state.cone_cb;
+  context->CSSetConstantBuffers(10u, 1u, &cone_cb);
+  BindComputeConstants(context, inputs.scene_cb);
+  context->CSSetShader(state.diffuse_ao_cs, nullptr, 0u);
+  context->CSSetUnorderedAccessViews(0u, 2u, uavs.data(), nullptr);
+  context->Dispatch(CeilDiv(state.trace_w, 8u), CeilDiv(state.trace_h, 8u), 1u);
+  context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
+  context->CSSetShaderResources(0u, 2u, kNullSrvs);
+  context->CSSetShaderResources(10u, 6u, kNullSrvs);
+  PassEnd(context, kPassDiffuseAo);
 }
 
 inline float* TimingField(WrvPassTimings& timings, uint32_t pass) {
@@ -1975,6 +2226,9 @@ inline float* TimingField(WrvPassTimings& timings, uint32_t pass) {
     case kPassInject: return &timings.inject_ms;
     case kPassRelight: return &timings.relight_ms;
     case kPassMips: return &timings.mips_ms;
+    case kPassDiffuseAo: return &timings.diffuse_ao_ms;
+    case kPassSvgfGi: return &timings.svgf_gi_ms;
+    case kPassSvgfAo: return &timings.svgf_ao_ms;
     default: return &timings.total_ms;
   }
 }
@@ -2002,6 +2256,14 @@ inline void UnbindDebug(ID3D11DeviceContext* context) {
   ID3D11ShaderResourceView* null_view = nullptr;
   context->PSSetShaderResources(53u, 1u, &null_view);
   g_backend.t53_bound = false;
+}
+
+// Same rule for the GI consumer at t51: its SRV belongs to a chain that may be destroyed on a toggle or a resize.
+inline void UnbindGi(ID3D11DeviceContext* context) {
+  if (context == nullptr || !g_backend.t51_bound) return;
+  ID3D11ShaderResourceView* null_view = nullptr;
+  context->PSSetShaderResources(51u, 1u, &null_view);
+  g_backend.t51_bound = false;
 }
 
 // Debug target owner: only a selected debug view needs the RGBA16F image, so allocating and releasing it here keeps
@@ -2221,14 +2483,21 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
   }
 }
 
-inline void RunLightingPasses(ID3D11DeviceContext* context, uint32_t ps_hash) {
+inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11DeviceContext* context,
+                              uint32_t ps_hash) {
   WrvBackendState& state = g_backend;
   if (!IsSupportedLightingHash(g_game_profile, ps_hash) || state.radiance_tex == nullptr
       || state.albedo_tex == nullptr) {
-    if (g_flag_debug_bound != nullptr) *g_flag_debug_bound = 0.f;
+    WriteFlag(g_flag_targets.debug_bound, 0.f);
+    WriteFlag(g_flag_targets.gi_bound, 0.f);
+    WriteFlag(g_flag_targets.ao_bound, 0.f);
+    UnbindGi(context);
     UnbindDebug(context);
     return;
   }
+  // Drop last frame's consumer bindings before anything (raw targets, chains, resize) can be released this frame.
+  UnbindGi(context);
+  UnbindDebug(context);
 
   const uint32_t depth_register = g_lighting_depth_register.load(std::memory_order_relaxed);
   const bool depth_register_valid = depth_register != std::numeric_limits<uint32_t>::max();
@@ -2306,7 +2575,9 @@ inline void RunLightingPasses(ID3D11DeviceContext* context, uint32_t ps_hash) {
     if (state.backend_status != status) g_log_ring.Push(state.frame_index, "wrv", status);
     state.backend_reason = WrvReasonCode::LIGHTING_INPUTS_INCOMPLETE;
     state.backend_status = status;
-    if (g_flag_debug_bound != nullptr) *g_flag_debug_bound = 0.f;
+    WriteFlag(g_flag_targets.debug_bound, 0.f);
+    WriteFlag(g_flag_targets.gi_bound, 0.f);
+    WriteFlag(g_flag_targets.ao_bound, 0.f);
     UnbindDebug(context);
     release_inputs(inputs);
     return;
@@ -2320,27 +2591,201 @@ inline void RunLightingPasses(ID3D11DeviceContext* context, uint32_t ps_hash) {
   UploadLampTable(context);
   UploadClipmapConstants(context);
 
+  const uint32_t debug_view = RequestedDebugView();
+  reshade::api::device* rx_device = cmd_list != nullptr ? cmd_list->get_device() : nullptr;
+  state.rx_device = rx_device;
+  const bool view_gi = debug_view == static_cast<uint32_t>(WrvDebugView::DIFFUSE_GI_RAW)
+                       || debug_view == static_cast<uint32_t>(WrvDebugView::DIFFUSE_GI_DENOISED);
+  const bool view_ao = debug_view == static_cast<uint32_t>(WrvDebugView::AO_DENOISED)
+                       || debug_view == static_cast<uint32_t>(WrvDebugView::SKY_VISIBILITY);
+  // A debug view forces its chain to run even while the consumer is toggled off, so views 7..10 always have data.
+  const bool need_gi = GiActive() || view_gi;
+  const bool need_ao = AoActive() || view_ao;
+  // Toggling a consumer off releases its chain on that lighting draw, so the report drops back to 0 ms and 0 MB. The
+  // t51/t53 bindings were already dropped above; both chains are re-created lazily when the consumer returns.
+  const auto release_idle_chain = [rx_device](falcom_world::denoise::DenoiseSet& set, bool wanted,
+                                             WrvBackendState::DenoiseHistory& history) {
+    if (wanted || rx_device == nullptr) return;
+    const bool owned = set.output.texture[0].handle != 0u || set.history_color.texture[0].handle != 0u
+                       || set.reproject_pipeline.pipeline.handle != 0u || set.upsample_pipeline.pipeline.handle != 0u;
+    if (!owned) return;
+    falcom_world::denoise::DestroyDenoiseSet(rx_device, &set);
+    set = falcom_world::denoise::DenoiseSet{};
+    history = {};
+  };
+  release_idle_chain(state.gi_denoise, need_gi, state.gi_history);
+  release_idle_chain(state.ao_denoise, need_ao, state.ao_history);
+  if (need_gi || need_ao) {
+    ID3D11Device* device = nullptr;
+    context->GetDevice(&device);
+    const bool raw_ready = device != nullptr && EnsureRawTargets(device, context);
+    if (device != nullptr) device->Release();
+    if (!raw_ready) {
+      // The raw targets own the only cone outputs; without them the consumers stay unbound this frame.
+      WriteFlag(g_flag_targets.gi_bound, 0.f);
+      WriteFlag(g_flag_targets.ao_bound, 0.f);
+    }
+  }
+
+  // The temporal provider is the add-on's only view onto RTV4 and the loading/resize guards.
+  WrvTemporalInputs temporal = {};
+  if (g_temporal_provider != nullptr && rx_device != nullptr) temporal = g_temporal_provider(rx_device);
+  const bool motion_ok = temporal.motion.handle != 0u && !temporal.guard && temporal.frame != 0u;
+
+  // One shared half-res cone pass feeds both consumers; quality is the higher of the two requested sets.
+  const uint32_t gi_quality = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_gi_quality)), 1, 3));
+  const uint32_t ao_quality = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_ao_quality)), 1, 3));
+  const uint32_t cone_quality = std::max({1u, need_gi ? gi_quality : 1u, need_ao ? ao_quality : 1u});
+
+  bool gi_ready = false;
+  bool ao_ready = false;
+
   SavedComputeState saved_compute;
   saved_compute.Save(context);
   RunVoxelPasses(context, inputs, static_cast<uint32_t>(g_game_profile) - 1u);
-  const uint32_t debug_view = RequestedDebugView();
-  RunDebugPass(context, inputs, debug_view);
+  if (need_gi || need_ao) {
+    RunDiffuseAoPass(context, inputs, cone_quality, need_gi, need_ao);
+  }
+
+  ID3D11ShaderResourceView* gi_raw_view = (need_gi && state.raw_gi_srv != nullptr) ? state.raw_gi_srv : nullptr;
+  ID3D11ShaderResourceView* ao_raw_view = (need_ao && state.raw_ao_srv != nullptr) ? state.raw_ao_srv : nullptr;
+  ID3D11ShaderResourceView* gi_view = nullptr;
+  ID3D11ShaderResourceView* ao_view = nullptr;
+  if (rx_device != nullptr && cmd_list != nullptr) {
+    // One lazy SVGF chain per consumer: the reprojection reuses the game's depth/normal/motion, the a-trous filter runs
+    // at half resolution and the shared upsample reconstructs to the internal depth size. Iteration count 0 means the
+    // chain runs spatial-off (temporal only); the UI's Off value disables the filter without releasing the chain.
+    const auto run_svgf = [&](falcom_world::denoise::DenoiseSet& set, reshade::api::resource_view raw,
+                              reshade::api::format output_format, std::span<const std::uint8_t> upsample_code,
+                              const char* upsample_name, uint32_t pass_index, uint32_t requested_iterations,
+                              float history_weight, const float* luminance,
+                              WrvBackendState::DenoiseHistory& history) -> bool {
+      namespace denoise = falcom_world::denoise;
+      const bool pipeline_ok = denoise::EnsureComputePipeline(rx_device, &set.upsample_pipeline,
+                                                             {.srv_count = denoise::kUpsampleSrvCount,
+                                                              .uav_count = denoise::kUpsampleUavCount,
+                                                              .sampler_count = 0u,
+                                                              .push_count = denoise::kUpsamplePushCount,
+                                                              .code = upsample_code,
+                                                              .name = upsample_name,
+                                                              .log_enabled = false});
+      if (!pipeline_ok || state.trace_w == 0u || state.trace_h == 0u) return false;
+      const uint32_t iterations = std::min(requested_iterations, denoise::kSvgfMaxIterations);
+      const bool temporal_ok = motion_ok && history.valid && history.frame + 1u == temporal.frame
+                               && history.width == state.trace_w && history.height == state.trace_h;
+      const denoise::DenoiseReady ready = denoise::EnsureDenoise(
+          rx_device, &set,
+          {.output_format = output_format,
+           .output_bytes_per_pixel = 4u,
+           .trace_width = state.trace_w,
+           .trace_height = state.trace_h,
+           .full_width = state.screen_w,
+           .full_height = state.screen_h,
+           .temporal = temporal_ok,
+           .spatial = iterations != 0u,
+           .log_prefix = "[wrv]",
+           .full_resolution = false,
+           .nearest_fallback = false,
+           .history_only = false,
+           .bypass_svgf = false,
+           .log_enabled = false});
+      history.valid = false;
+      if (!ready.ok) return false;
+      PassBegin(context, pass_index);
+      std::vector<reshade::api::descriptor_table_update> table_nulls;
+      denoise::DispatchDenoise(
+          rx_device, cmd_list, &set,
+          {.raw_view = raw,
+           .depth_view = RxView(inputs.depth),
+           .mrt_normal_view = RxView(inputs.mrt0),
+           .scene_cbv_view = RxView(inputs.scene_cb),
+           .motion_view = temporal.motion,
+           .albedo_view = reshade::api::resource_view{0u},
+           .stats_uav = reshade::api::resource_view{0u},
+           .debug_uav = reshade::api::resource_view{0u},
+           .debug_texture = reshade::api::resource{0u},
+           .trace_width = state.trace_w,
+           .trace_height = state.trace_h,
+           .full_width = state.screen_w,
+           .full_height = state.screen_h,
+           .divisor = 2.f,
+           .debug_mode = 0,
+           .svgf = {.history_weight = history_weight,
+                    .depth_rejection = 0.2f,
+                    .normal_rejection = 0.f,
+                    .history_valid = temporal_ok,
+                    .iterations = static_cast<float>(std::max(iterations, 1u)),
+                    .luminance_edge_stop = 4.f,
+                    .depth_sigma = 1.f,
+                    .normal_power = 128.f,
+                    .full_resolution = false,
+                    .history_length = 32.f,
+                    .radius_scale = 1.f},
+           .luminance_weights = luminance,
+           .upsample_intensity = 1.f,
+           .upsample_char_intensity = 1.f,
+           .upsample_saturation = 1.f,
+           .upsample = {.algorithm = 0.f, .depth_plane_sigma = 0.02f, .normal_edge_power = 16.f,
+                        .bilinear_weight_sharpness = 1.f, .nearest_valid_fallback = 0.f},
+           .history_only = false},
+          ready, &table_nulls);
+      if (!table_nulls.empty()) {
+        rx_device->update_descriptor_tables(static_cast<uint32_t>(table_nulls.size()), table_nulls.data());
+      }
+      PassEnd(context, pass_index);
+      history = {.frame = temporal.frame, .width = state.trace_w, .height = state.trace_h, .valid = ready.reproject};
+      return set.output.srv[set.output_index].handle != 0u;
+    };
+
+    if (need_gi && gi_raw_view != nullptr) {
+      const uint32_t iterations =
+          static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_gi_svgf_iterations)), 0, 4));
+      gi_ready = run_svgf(state.gi_denoise, RxView(gi_raw_view), reshade::api::format::r11g11b10_float,
+                          __world_svgf_upsample, "wrv gi upsample", kPassSvgfGi, iterations, g_gi_svgf_history,
+                          falcom_world::denoise::kSvgfLuminanceRgb, state.gi_history);
+      if (gi_ready) gi_view = NativeView(state.gi_denoise.output.srv[state.gi_denoise.output_index]);
+    }
+    if (need_ao && ao_raw_view != nullptr) {
+      const uint32_t iterations =
+          static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_ao_svgf_iterations)), 0, 4));
+      const float ao_luminance[3] = {0.6f, 0.4f, 0.0f};  // AO dominates, sky visibility is a secondary gate
+      ao_ready = run_svgf(state.ao_denoise, RxView(ao_raw_view), reshade::api::format::r16g16_float, __wrv_ao_upsample,
+                          "wrv ao upsample", kPassSvgfAo, iterations, g_ao_svgf_history, ao_luminance,
+                          state.ao_history);
+      if (ao_ready) ao_view = NativeView(state.ao_denoise.output.srv[state.ao_denoise.output_index]);
+    }
+  }
+
+  RunDebugPass(context, inputs, debug_view, gi_raw_view, ao_raw_view, gi_ready ? gi_view : nullptr,
+               ao_ready ? ao_view : nullptr);
   // Restoring the game's compute bindings also unbinds debug_uav, which the debug texture is about to be bound as t53.
   saved_compute.Restore(context);
 
   ID3D11ShaderResourceView* null_view = nullptr;
+  context->PSSetShaderResources(51u, 1u, gi_ready ? &gi_view : &null_view);
+  state.t51_bound = gi_ready;
+  // t53 multiplex: the debug view wins, then the denoised AO + sky pair, then null.
+  ID3D11ShaderResourceView* t53_view = nullptr;
   if (debug_view != 0u && state.debug_srv != nullptr) {
-    context->PSSetShaderResources(53u, 1u, &state.debug_srv);
-    state.t53_bound = true;
-  } else {
-    context->PSSetShaderResources(53u, 1u, &null_view);
-    state.t53_bound = false;
+    t53_view = state.debug_srv;
+  } else if (ao_ready) {
+    t53_view = ao_view;
   }
-  if (g_flag_enabled != nullptr) *g_flag_enabled = 1.f;
-  if (g_flag_debug_view != nullptr) *g_flag_debug_view = static_cast<float>(debug_view);
-  if (g_flag_debug_bound != nullptr) {
-    *g_flag_debug_bound = (debug_view != 0u && state.debug_srv != nullptr) ? 1.f : 0.f;
-  }
+  context->PSSetShaderResources(53u, 1u, t53_view != nullptr ? &t53_view : &null_view);
+  state.t53_bound = t53_view != nullptr;
+
+  WriteFlag(g_flag_targets.enabled, 1.f);
+  WriteFlag(g_flag_targets.debug_view, static_cast<float>(debug_view));
+  WriteFlag(g_flag_targets.debug_bound, (debug_view != 0u && state.debug_srv != nullptr) ? 1.f : 0.f);
+  WriteFlag(g_flag_targets.gi_bound, gi_ready ? 1.f : 0.f);
+  WriteFlag(g_flag_targets.ao_bound, (ao_ready && debug_view == 0u) ? 1.f : 0.f);
+  WriteFlag(g_flag_targets.ao_mode, ao_ready ? static_cast<float>(static_cast<uint32_t>(RequestedAoMode())) : 0.f);
+  WriteFlag(g_flag_targets.gi_intensity, g_gi_intensity);
+  WriteFlag(g_flag_targets.char_gi_strength, g_char_gi_strength);
+  WriteFlag(g_flag_targets.ao_strength, g_ao_strength);
+  WriteFlag(g_flag_targets.ao_sky_weight, g_ao_sky_weight);
+  WriteFlag(g_flag_targets.probe_replace, g_probe_replace);
+  WriteFlag(g_flag_targets.max_reach, state.max_reach_m);
 
   release_inputs(inputs);
 }
@@ -2349,15 +2794,16 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   const uint32_t tier = DesiredTier();
   WrvBackendState& state = g_backend;
   if (tier == 0u) {
-    if (state.tier != 0u || state.t53_bound) {
-      if (state.t53_bound) {
+    if (state.tier != 0u || state.t53_bound || state.t51_bound) {
+      if (state.t53_bound || state.t51_bound) {
         if (ID3D11DeviceContext* context = GetImmediateContext(cmd_list); context != nullptr) {
-          ID3D11ShaderResourceView* null_view = nullptr;
-          context->PSSetShaderResources(53u, 1u, &null_view);
+          UnbindDebug(context);
+          UnbindGi(context);
         }
       }
       if (state.tier != 0u) ReleaseAll(state);
       state.t53_bound = false;
+      state.t51_bound = false;
     }
     state.failed_tier = 0u;
     // Returning to Off clears every failure; an unsupported game's reason is re-latched by DesiredTier each draw.
@@ -2365,8 +2811,11 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
       state.backend_reason = WrvReasonCode::NONE;
       state.backend_status = "off";
     }
-    if (g_flag_enabled != nullptr) *g_flag_enabled = 0.f;
-    if (g_flag_debug_bound != nullptr) *g_flag_debug_bound = 0.f;
+    WriteFlag(g_flag_targets.enabled, 0.f);
+    WriteFlag(g_flag_targets.debug_bound, 0.f);
+    WriteFlag(g_flag_targets.gi_bound, 0.f);
+    WriteFlag(g_flag_targets.ao_bound, 0.f);
+    WriteFlag(g_flag_targets.ao_mode, 0.f);
     return;
   }
   ID3D11DeviceContext* context = GetImmediateContext(cmd_list);
@@ -2375,7 +2824,10 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   ID3D11Device* device = nullptr;
   context->GetDevice(&device);
   if (device == nullptr) return;
-  if (state.tier != 0u && state.tier != tier) UnbindDebug(context);
+  if (state.tier != 0u && state.tier != tier) {
+    UnbindDebug(context);
+    UnbindGi(context);
+  }
   const bool resources_ready = EnsureWorldResources(device, context, tier);
   if (!resources_ready) {
     device->Release();
@@ -2410,6 +2862,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   if (render.depth_w != 0u && render.depth_h != 0u
       && (state.screen_w != render.depth_w || state.screen_h != render.depth_h || state.radiance_tex == nullptr)) {
     UnbindDebug(context);
+    UnbindGi(context);
     CreateScreenResources(device, context, render.depth_w, render.depth_h);
     UploadClipmapConstants(context);
   }
@@ -2419,7 +2872,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
 
   uint32_t ps_hash = renodx::utils::state::GetCurrentShaderHash(cmd_list, reshade::api::pipeline_stage::pixel_shader);
   if (IsSupportedLightingHash(g_game_profile, ps_hash)) {
-    RunLightingPasses(context, ps_hash);
+    RunLightingPasses(cmd_list, context, ps_hash);
     return;
   }
 
@@ -2567,7 +3020,12 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.debug_view = RequestedDebugView();
   g_runtime_stats.internal_depth_w = state.screen_w;
   g_runtime_stats.internal_depth_h = state.screen_h;
-  g_runtime_stats.wrv_vram_bytes = state.vram_bytes;
+  // Raw cone targets are already counted in vram_bytes; the two chains own their own ReShade textures.
+  const uint64_t svgf_bytes = falcom_world::denoise::DenoiseTextureBytes(state.gi_denoise)
+                              + falcom_world::denoise::DenoiseTextureBytes(state.ao_denoise);
+  g_runtime_stats.wrv_vram_bytes = state.vram_bytes + svgf_bytes;
+  g_runtime_stats.raw_bytes = state.raw_bytes;
+  g_runtime_stats.svgf_bytes = svgf_bytes;
   g_runtime_stats.voxel_octants_frame = state.octant_frame;
   g_runtime_stats.voxel_octants_clipmap = state.octant_clipmap;
   g_runtime_stats.static_reissue_direct = state.total_reissue_direct;
@@ -2587,6 +3045,7 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.frame_oversized_reissues = state.frame_oversized_reissues;
   g_runtime_stats.recapture_pending = state.recapture_pending;
   g_runtime_stats.tier_implied_by_debug = RequestedQualityTier() == 0u && EffectiveTier() != 0u;
+  g_runtime_stats.ao_mode = static_cast<uint32_t>(RequestedAoMode());
   g_runtime_stats.backend_reason = state.backend_reason;
   g_runtime_stats.backend_status = state.backend_status;
   g_runtime_stats.capture = WrvCaptureSummary{
@@ -2600,7 +3059,8 @@ inline void PublishRuntimeStats() {
   // total_ms belongs to WRV: it is the sum of the WRV passes. The M0 frame total (g_render.total_ms) is a different
   // measurement and is published separately as frame_gpu_ms.
   WrvPassTimings timings = state.timings;
-  timings.total_ms = timings.voxelize_ms + timings.radiance_ms + timings.inject_ms + timings.relight_ms + timings.mips_ms;
+  timings.total_ms = timings.voxelize_ms + timings.radiance_ms + timings.inject_ms + timings.relight_ms
+                     + timings.mips_ms + timings.diffuse_ao_ms + timings.svgf_gi_ms + timings.svgf_ao_ms;
   g_runtime_stats.timings = timings;
 }
 
@@ -2648,20 +3108,24 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
                      internal::g_render.frame);
   if (DesiredTier() == 0u) {
     WrvBackendState& state = g_backend;
-    if (state.t53_bound && queue != nullptr) {
+    if ((state.t53_bound || state.t51_bound) && queue != nullptr) {
       if (auto* immediate = queue->get_immediate_command_list(); immediate != nullptr) {
         auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(immediate->get_native()));  // NOLINT(performance-no-int-to-ptr)
         if (context != nullptr) {
-          ID3D11ShaderResourceView* null_view = nullptr;
-          context->PSSetShaderResources(53u, 1u, &null_view);
+          UnbindDebug(context);
+          UnbindGi(context);
         }
       }
       state.t53_bound = false;
+      state.t51_bound = false;
     }
     if (state.tier != 0u) ReleaseAll(state);
     state.failed_tier = 0u;
-    if (g_flag_enabled != nullptr) *g_flag_enabled = 0.f;
-    if (g_flag_debug_bound != nullptr) *g_flag_debug_bound = 0.f;
+    WriteFlag(g_flag_targets.enabled, 0.f);
+    WriteFlag(g_flag_targets.debug_bound, 0.f);
+    WriteFlag(g_flag_targets.gi_bound, 0.f);
+    WriteFlag(g_flag_targets.ao_bound, 0.f);
+    WriteFlag(g_flag_targets.ao_mode, 0.f);
     PublishRuntimeStats();
     return;
   }
@@ -2695,9 +3159,15 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
 inline void OnDestroyDevice(reshade::api::device* device) {
   (void)device;
   capture::OnDestroyDevice();
+  // DestroyDenoiseSet needs the device, so release while rx_device is still the live handle, then drop it.
+  g_backend.rx_device = device;
   ReleaseAll(g_backend);
-  if (g_flag_enabled != nullptr) *g_flag_enabled = 0.f;
-  if (g_flag_debug_bound != nullptr) *g_flag_debug_bound = 0.f;
+  g_backend.rx_device = nullptr;
+  WriteFlag(g_flag_targets.enabled, 0.f);
+  WriteFlag(g_flag_targets.debug_bound, 0.f);
+  WriteFlag(g_flag_targets.gi_bound, 0.f);
+  WriteFlag(g_flag_targets.ao_bound, 0.f);
+  WriteFlag(g_flag_targets.ao_mode, 0.f);
 }
 
 }  // namespace backend
