@@ -731,7 +731,24 @@ struct ShaderInjectData {
   float pt_char_intensity;  // Path Tracing Character GI Intensity [0..1]; read only while pt_gi_bound
   float pt_refl_override;  // 0/1: Sora 2nd PtReflection is on: dynamic cubes and game SSR are off in the shaders (runtime only)
   float pt_refl_bound;     // 0/1: t48 holds this frame's path-traced reflection (rgb, a = hit distance) for this draw
-                                     // Size: 450 floats = 1800 bytes. The host declares the range as
+  // WRV M1-M5 runtime block, reserved once so ShaderInjectData never shifts again.
+  float wrv_enabled;            // 0/1: WRV runs this draw
+  float wrv_debug_view;         // WrvDebugView
+  float wrv_debug_bound;        // 0/1: t53 holds this frame's WRV debug view
+  float wrv_gi_bound;           // 0/1: t51 holds WRV diffuse GI
+  float wrv_ao_bound;           // 0/1: t53.r/g holds WRV AO and sky visibility
+  float wrv_spec_bound;         // 0/1: t52 holds WRV specular reflections
+  float wrv_water_bound;        // 0/1: t52 holds WRV water reflections
+  float wrv_gi_intensity;
+  float wrv_char_gi_strength;
+  float wrv_ao_strength;
+  float wrv_ao_mode;
+  float wrv_refl_intensity;
+  float wrv_probe_replace;
+  float wrv_pad0;
+  float wrv_pad1;
+  float wrv_pad2;
+                                     // Size: 466 floats = 1864 bytes. The host declares the range as
                                      // sizeof(ShaderInjectData) / 4 push values (CreateShadowsPipelinesIfNeeded and RunShadows);
                                      // the next added float starts a new float4, and the host range grows with sizeof automatically.
                                      // Prefer reusing a RETIRED slot.

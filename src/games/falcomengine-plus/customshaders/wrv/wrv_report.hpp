@@ -117,11 +117,20 @@ struct DrawCall {
   uint32_t first = 0u;
   uint32_t vertex_offset = 0u;
   uint32_t first_instance = 0u;
+  // DrawInstancedIndirect / DrawIndexedInstancedIndirect identity, forwarded to the WRV static capture cache.
+  ID3D11Buffer* arguments = nullptr;
+  uint32_t arguments_offset = 0u;
+  uint32_t indirect_draw_count = 0u;
 };
 
 struct VertexShaderInfo {
+  uint32_t hash = 0u;
   falcom_world::contract::VsView view = falcom_world::contract::VsView::Other;
+  falcom_world::contract::VsClass vs_class = falcom_world::contract::VsClass::Unclassified;
   int32_t shadow_cb_slot = -1;
+  int32_t scene_cb_slot = -1;
+  // Light-view shader whose cb_shadow starts with shadowViewProj_g, so an identity binding makes SV_Position world space.
+  bool shadow_world_compatible = false;
 };
 
 struct PixelShaderInfo {
@@ -129,6 +138,9 @@ struct PixelShaderInfo {
   // True when neither the o1.w (Sora) nor the o1.z (Kai) flag word is a literal, i.e. the shader computes it.
   bool computed_flag = false;
   int32_t gbuffer_flag = -1;
+  bool alpha_tested = false;
+  // Forward-lit character/glass/transparent PS: excluded from G-buffer static voxel capture.
+  bool non_static_caster = false;
 };
 
 struct ShaderCache {
@@ -197,8 +209,11 @@ struct RenderState {
   float camera_pos[3] = {};
   float camera_back[3] = {};
   bool camera_valid = false;
-  // Direction from the camera toward the sun, i.e. -lightDirection_g (cb_scene c26, floats 104..106).
+  // lightDirection_g points from the light to the scene, so the sun sits opposite it.
   uint32_t sun_azimuth_mask = 0u;
+  // Unit direction toward the sun and the game's sun colour, published to the WRV relight constants.
+  float sun_dir[3] = {};
+  float sun_color[3] = {};
   // Horizontal sectors 45 degrees wide, one bit per sector, around the camera.
   uint32_t lamp_azimuth_mask = 0u;
   float resolution_scaling[2] = {};
@@ -235,6 +250,7 @@ struct RenderState {
   uint32_t shadow_dsv_width = 0u;
   uint32_t shadow_dsv_height = 0u;
   uint32_t shadow_dsv_array_size = 0u;
+  uint32_t shadow_tex_array_size = 0u;
 
   StagingSlot cb_staging = {};
   StagingSlot lamps_staging = {};
@@ -643,7 +659,7 @@ inline void PollConstantBufferReadback(ID3D11DeviceContext* context) {
   const HRESULT result = context->Map(slot.buffer, 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
   if (result == S_OK) {
     const auto* data = static_cast<const float*>(mapped.pData);
-    const uint32_t first = g_render.cb_first_constant;
+    const uint32_t first = g_render.cb_first_constant * 4u;
     const uint32_t available = slot.bytes / static_cast<uint32_t>(sizeof(float));
     // Indexes below are absolute cb_scene float indexes; the staged range starts at first_constant.
     const auto read = [data, first, available](uint32_t index, uint32_t count) -> const float* {
@@ -672,9 +688,21 @@ inline void PollConstantBufferReadback(ID3D11DeviceContext* context) {
     // It is zero when there is no sun this frame, which must not produce an octant.
     if (const float* light = read(104u, 3u); light != nullptr) {
       const float sun_x = -light[0u];
+      const float sun_y = -light[1u];
       const float sun_z = -light[2u];
       g_render.sun_azimuth_mask =
           (std::abs(sun_x) + std::abs(sun_z) > 1e-6f) ? AzimuthOctantBit(sun_x, sun_z) : 0u;
+      const float length = std::sqrt(sun_x * sun_x + sun_y * sun_y + sun_z * sun_z);
+      if (length > 1e-6f) {
+        g_render.sun_dir[0] = sun_x / length;
+        g_render.sun_dir[1] = sun_y / length;
+        g_render.sun_dir[2] = sun_z / length;
+      }
+    }
+    if (const float* light_color = read(100u, 3u); light_color != nullptr) {
+      g_render.sun_color[0] = light_color[0];
+      g_render.sun_color[1] = light_color[1];
+      g_render.sun_color[2] = light_color[2];
     }
     if (const float* scaling = read(196u, 2u); scaling != nullptr) {
       g_render.resolution_scaling[0] = scaling[0u];
@@ -794,6 +822,7 @@ inline void SampleShadowFrustum(ID3D11DeviceContext* context, ID3D11DepthStencil
   uint32_t width = 0u;
   uint32_t height = 0u;
   uint32_t array_size = 0u;
+  uint32_t texture_array_size = 0u;
   uint32_t first_slice = 0u;
   uint32_t format = 0u;
   D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
@@ -804,6 +833,7 @@ inline void SampleShadowFrustum(ID3D11DeviceContext* context, ID3D11DepthStencil
     width = desc.Width;
     height = desc.Height;
     array_size = desc.ArraySize;
+    texture_array_size = desc.ArraySize;
     format = static_cast<uint32_t>(desc.Format);
     D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc = {};
     dsv->GetDesc(&dsv_desc);
@@ -823,10 +853,11 @@ inline void SampleShadowFrustum(ID3D11DeviceContext* context, ID3D11DepthStencil
     g_render.shadow_dsv_width = width;
     g_render.shadow_dsv_height = height;
     g_render.shadow_dsv_array_size = array_size;
+    g_render.shadow_tex_array_size = texture_array_size;
     g_log_ring.Push(g_render.frame, "shadow",
-                    std::format("dsv={}x{} fmt={} array={} slice={} viewport={}x{}", width, height, format,
-                                array_size, first_slice, static_cast<uint32_t>(viewport.Width),
-                                static_cast<uint32_t>(viewport.Height)));
+                    std::format("dsv={}x{} fmt={} tex_array={} view_array={} slice={} viewport={}x{}", width, height,
+                                format, texture_array_size, array_size, first_slice,
+                                static_cast<uint32_t>(viewport.Width), static_cast<uint32_t>(viewport.Height)));
   }
   resource->Release();
 
@@ -919,7 +950,9 @@ inline void PollShadowSamples(ID3D11DeviceContext* context) {
 }
 
 inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& call) {
-  if (!g_diag_enabled.load(std::memory_order_relaxed)) return;
+  // The WRV backend depends on the same depth/camera/sun/classification pass, so observation also runs while Quality is
+  // active even when the debug log is off.
+  if (!g_diag_enabled.load(std::memory_order_relaxed) && g_quality < 0.5f) return;
   auto* device = cmd_list->get_device();
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11) return;
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
@@ -1154,6 +1187,7 @@ inline void PublishSnapshot() {
   census.shadow_dsv_width = g_render.shadow_dsv_width;
   census.shadow_dsv_height = g_render.shadow_dsv_height;
   census.shadow_dsv_array_size = g_render.shadow_dsv_array_size;
+  census.shadow_tex_array_size = g_render.shadow_tex_array_size;
   census.lamp_total_count = g_render.lamp_total_count;
   census.lamp_off_frustum_count = g_render.lamp_off_frustum_count;
   census.lamps_behind_cam = g_render.lamps_behind_cam;
@@ -1181,8 +1215,14 @@ inline void PublishSnapshot() {
       WrvReasonName(g_render.frame_shadow_draws != 0u ? WrvReasonCode::NONE : WrvReasonCode::NO_SHADOW_DRAWS);
   census.reason_codes[3] =
       WrvReasonName(g_render.frame_forward_draws != 0u ? WrvReasonCode::NONE : WrvReasonCode::NO_FORWARD_T17_DRAWS);
-  census.reason_codes[4] = WrvReasonName(g_render.kai_ssgi_producer_hash != 0u ? WrvReasonCode::NONE
-                                                                             : WrvReasonCode::KAI_SSGI_PRODUCER_UNKNOWN);
+  const bool kai_lighting = g_render.lighting_ps_hash == 0x430ED091u || g_render.lighting_ps_hash == 0xF6C55E5Fu;
+  if (kai_lighting) {
+    census.reason_codes[4] = WrvReasonName(g_render.kai_ssgi_producer_hash != 0u
+                                               ? WrvReasonCode::NONE
+                                               : WrvReasonCode::KAI_SSGI_PRODUCER_UNKNOWN);
+  } else {
+    census.reason_codes[4] = "none";
+  }
   census.reason_codes[5] =
       WrvReasonName(g_render.lamp_sample_valid ? WrvReasonCode::NONE : WrvReasonCode::LAMP_READBACK_UNAVAILABLE);
   census.reason_codes[6] = WrvReasonName(shadow_octant_mask != 0u ? WrvReasonCode::NONE
@@ -1194,19 +1234,40 @@ inline void PublishSnapshot() {
                         ? WrvReasonCode::LIGHTING_DEPTH_REGISTER_UNKNOWN
                         : WrvReasonCode::NONE);
 
+  WrvPassTimings runtime_timings = {};
+  uint32_t runtime_tier = 0u;
+  uint32_t runtime_debug_view = 0u;
+  {
+    const std::shared_lock runtime_lock(g_runtime_stats.mutex);
+    runtime_timings = g_runtime_stats.timings;
+    runtime_tier = g_runtime_stats.tier;
+    runtime_debug_view = g_runtime_stats.debug_view;
+    census.internal_depth_w = g_runtime_stats.internal_depth_w;
+    census.internal_depth_h = g_runtime_stats.internal_depth_h;
+    census.wrv_vram_bytes = g_runtime_stats.wrv_vram_bytes;
+    census.voxel_octants_frame = g_runtime_stats.voxel_octants_frame;
+    census.voxel_octants_clipmap = g_runtime_stats.voxel_octants_clipmap;
+    census.static_reissue_direct = g_runtime_stats.static_reissue_direct;
+    census.static_reissue_indirect = g_runtime_stats.static_reissue_indirect;
+    census.static_cache_hits = g_runtime_stats.static_cache_hits;
+    census.static_shadow_dedup_hits = g_runtime_stats.static_shadow_dedup_hits;
+    census.lamp_cache_active = g_runtime_stats.lamp_cache_active;
+  }
+
   const std::unique_lock lock(g_wrv_snapshot.mutex);
   g_wrv_snapshot.frame = g_render.frame;
   g_wrv_snapshot.version += 1u;
-  g_wrv_snapshot.tier = WrvTier::Off;
+  g_wrv_snapshot.tier = static_cast<WrvTier>(std::min<uint32_t>(runtime_tier, 3u));
   g_wrv_snapshot.ao_mode = WrvAoMode::Off;
-  g_wrv_snapshot.debug_view = WrvDebugView::OFF;
+  g_wrv_snapshot.debug_view =
+      static_cast<WrvDebugView>(std::min<uint32_t>(runtime_debug_view, static_cast<uint32_t>(WrvDebugView::COUNT) - 1u));
   g_wrv_snapshot.draws_observed = g_render.draws_observed;
   g_wrv_snapshot.lighting_draws = g_render.frame_lighting_draws;
   g_wrv_snapshot.water_ssr_draws = g_render.frame_water_draws;
   g_wrv_snapshot.shadow_draws = g_render.frame_shadow_draws;
   g_wrv_snapshot.gbuffer_draws = g_render.frame_gbuffer_draws;
   g_wrv_snapshot.forward_t17_draws = g_render.frame_forward_draws;
-  g_wrv_snapshot.timings.total_ms = g_render.total_ms;
+  g_wrv_snapshot.timings = runtime_timings;
   g_wrv_snapshot.census = std::move(census);
 }
 
@@ -1233,6 +1294,7 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
     const auto* code = static_cast<const uint8_t*>(desc->code);
     const dxbc::Reflection reflection = dxbc::Parse(desc->code, desc->code_size);
     if (!reflection.valid) continue;
+    const uint32_t shader_hash = renodx::utils::hash::ComputeCRC32(code, desc->code_size);
     if (is_pixel) {
       const contract::ForwardEnvInfo forward = contract::ClassifyForwardEnv(reflection);
       internal::PixelShaderInfo pixel = {.verdict = forward.verdict};
@@ -1243,15 +1305,63 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
         pixel.gbuffer_flag = sora_flag >= 0 ? sora_flag : kai_flag;
         pixel.computed_flag = pixel.gbuffer_flag < 0;
       }
+      pixel.alpha_tested = contract::ClassifyPixelShader(reflection) == contract::PsClass::AlphaTested;
+      const dxbc::ResourceBinding* lights =
+          reflection.FindResource(dxbc::kInputStructured, falcom_world::game_lights::kLightingLightsRegister);
+      const dxbc::ResourceBinding* light_indices =
+          reflection.FindResource(dxbc::kInputStructured, falcom_world::game_lights::kLightingLightIndicesRegister);
+      pixel.non_static_caster = lights != nullptr || light_indices != nullptr;
+      if (!pixel.non_static_caster
+          && (reflection.UsesVariable("chrLightDir_g") || reflection.UsesVariable("chrShadowColor_g")
+              || reflection.UsesVariable("chrLightIntensity_g"))) {
+        pixel.non_static_caster = true;
+      }
+      if (!pixel.non_static_caster) {
+        // Sora 1st & Sora 2nd: o1.w literal flags (bit 0 = character, bit 3 == 0 = non-deferred env, bit 6 = glass).
+        if (const int32_t sora_flag = dxbc::GBufferFlagLiteral(code, desc->code_size); sora_flag >= 0) {
+          const auto bits = static_cast<uint32_t>(sora_flag);
+          pixel.non_static_caster = (bits & 1u) != 0u || (bits & 8u) == 0u || (bits & 64u) != 0u;
+        }
+      }
+      if (!pixel.non_static_caster) {
+        // Kai: o1.z literal flags (bit 8 = 0x100u = character).
+        if (const int32_t kai_flag = falcom_extended_shadows::KaiGBufferFlagLiteral(code, desc->code_size);
+            kai_flag >= 0) {
+          pixel.non_static_caster = (static_cast<uint32_t>(kai_flag) & 0x100u) != 0u;
+        }
+      }
       const std::unique_lock lock(internal::g_shaders.mutex);
       internal::g_shaders.pixel.insert_or_assign(info->pipeline.handle, pixel);
       continue;
     }
-    internal::VertexShaderInfo vertex = {.view = contract::ClassifyVertexView(reflection)};
+    contract::VsClass vs_class = contract::VsClass::NotInstanced;
+    if (reflection.FindResource(dxbc::kInputStructured, contract::kInstanceSlot) != nullptr) {
+      vs_class = reflection.HasInput("POSITION", 0u) ? contract::ClassifyVertexMotion(reflection)
+                                                      : contract::VsClass::NoPosition;
+    }
+    internal::VertexShaderInfo vertex = {
+        .hash = shader_hash,
+        .view = contract::ClassifyVertexView(reflection),
+        .vs_class = vs_class,
+    };
     if (vertex.view == contract::VsView::Light) {
       for (const auto& resource : reflection.resources) {
         if (resource.type == dxbc::kInputCBuffer && resource.name == "cb_shadow") {
           vertex.shadow_cb_slot = static_cast<int32_t>(resource.bind_point);
+        }
+      }
+      if (const dxbc::ConstantBuffer* shadow_layout = reflection.FindConstantBuffer("cb_shadow", 0u);
+          shadow_layout != nullptr && shadow_layout->size <= 80u) {
+        for (const auto& variable : shadow_layout->variables) {
+          if (variable.name == "shadowViewProj_g" && variable.offset == 0u && variable.size == 64u) {
+            vertex.shadow_world_compatible = true;
+          }
+        }
+      }
+    } else if (vertex.view == contract::VsView::Camera) {
+      for (const auto& resource : reflection.resources) {
+        if (resource.type == dxbc::kInputCBuffer && resource.name == contract::kSceneCbName) {
+          vertex.scene_cb_slot = static_cast<int32_t>(resource.bind_point);
         }
       }
     }
@@ -1285,11 +1395,24 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
 }
 
 inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* cmd_list, reshade::api::indirect_command type,
-                                     reshade::api::resource, uint64_t, uint32_t, uint32_t) {
+                                     reshade::api::resource buffer, uint64_t offset, uint32_t draw_count,
+                                     uint32_t stride) {
+  (void)stride;
   if (type == reshade::api::indirect_command::draw) {
-    internal::ObserveDraw(cmd_list, internal::DrawCall{.indirect = true});
+    internal::ObserveDraw(cmd_list, internal::DrawCall{
+                                       .indirect = true,
+                                       .arguments = reinterpret_cast<ID3D11Buffer*>(static_cast<uintptr_t>(buffer.handle)),  // NOLINT(performance-no-int-to-ptr)
+                                       .arguments_offset = static_cast<uint32_t>(offset),
+                                       .indirect_draw_count = draw_count,
+                                   });
   } else if (type == reshade::api::indirect_command::draw_indexed) {
-    internal::ObserveDraw(cmd_list, internal::DrawCall{.indexed = true, .indirect = true});
+    internal::ObserveDraw(cmd_list, internal::DrawCall{
+                                       .indexed = true,
+                                       .indirect = true,
+                                       .arguments = reinterpret_cast<ID3D11Buffer*>(static_cast<uintptr_t>(buffer.handle)),  // NOLINT(performance-no-int-to-ptr)
+                                       .arguments_offset = static_cast<uint32_t>(offset),
+                                       .indirect_draw_count = draw_count,
+                                   });
   } else if (type == reshade::api::indirect_command::dispatch) {
     internal::ObserveDispatch(cmd_list);
   }
@@ -1304,7 +1427,7 @@ inline bool OnDispatch(reshade::api::command_list* cmd_list, uint32_t, uint32_t,
 inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
                       const reshade::api::rect*, const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
   SyncDebugLog();
-  if (!g_diag_enabled.load(std::memory_order_relaxed)) return;
+  if (!g_diag_enabled.load(std::memory_order_relaxed) && g_quality < 0.5f) return;
   if (queue == nullptr || swapchain == nullptr) return;
   auto* device = queue->get_device();
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11) return;
@@ -1458,22 +1581,31 @@ inline void CopyReportToClipboard(const char* game) {
                         static_cast<uint32_t>(snapshot.debug_view), snapshot.draws_observed,
                         census.resolution_scaling_g, census.resolution_scaling_g_y);
     const WrvPassTimings& timings = snapshot.timings;
-    text += std::format("[timings_ms]\n  total={:.3f} voxelize={:.3f} radiance={:.3f} inject={:.3f} relight={:.3f} "
-                        "mips={:.3f} diffuse_ao={:.3f} svgf_gi={:.3f} svgf_ao={:.3f} mat_extract={:.3f} hiz={:.3f} "
+    text += std::format("[timings_ms]\n  total={:.3f} voxelize_draw={:.3f} radiance={:.3f} inject={:.3f} relight={:.3f} "
+                        "mips={:.3f} internal_res={}x{}\n"
+                        "  diffuse_ao={:.3f} svgf_gi={:.3f} svgf_ao={:.3f} mat_extract={:.3f} hiz={:.3f} "
                         "sssr={:.3f} dnsr={:.3f} water={:.3f} forward={:.3f}\n",
                         timings.total_ms, timings.voxelize_ms, timings.radiance_ms, timings.inject_ms, timings.relight_ms,
-                        timings.mips_ms, timings.diffuse_ao_ms, timings.svgf_gi_ms, timings.svgf_ao_ms,
-                        timings.mat_extract_ms, timings.hiz_ms, timings.sssr_ms, timings.dnsr_ms, timings.water_ms,
-                        timings.forward_ms);
+                        timings.mips_ms, census.internal_depth_w, census.internal_depth_h, timings.diffuse_ao_ms,
+                        timings.svgf_gi_ms, timings.svgf_ao_ms, timings.mat_extract_ms, timings.hiz_ms, timings.sssr_ms,
+                        timings.dnsr_ms, timings.water_ms, timings.forward_ms);
     text += std::format("[counts]\n  lighting_draws={} water_ssr_draws={} shadow_draws={} gbuffer_draws={} "
                         "forward_t17_draws={}\n",
                         snapshot.lighting_draws, snapshot.water_ssr_draws, snapshot.shadow_draws, snapshot.gbuffer_draws,
                         snapshot.forward_t17_draws);
+    text += std::format("[wrv_m1]\n  internal_res={}x{} vram_mb={:.2f}\n"
+                        "  voxel_octants_frame=0x{:02X} voxel_octants_clipmap=0x{:02X}\n"
+                        "  static_reissue_direct={} static_reissue_indirect={} static_cache_hits={} "
+                        "static_shadow_dedup_hits={}\n  lamp_cache_active={}\n",
+                        census.internal_depth_w, census.internal_depth_h,
+                        static_cast<double>(census.wrv_vram_bytes) / (1024.0 * 1024.0), census.voxel_octants_frame,
+                        census.voxel_octants_clipmap, census.static_reissue_direct, census.static_reissue_indirect,
+                        census.static_cache_hits, census.static_shadow_dedup_hits, census.lamp_cache_active);
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"
                         "  shadow_octants_sample_frame={} sun_octants=0x{:02X} lamp_octants=0x{:02X}\n"
-                        "  shadow_indirect={} gbuffer_indirect={} shadow_dsv={}x{}x{} groups={}\n"
+                        "  shadow_indirect={} gbuffer_indirect={} shadow_dsv={}x{}x{} view_array={} tex_array={} groups={}\n"
                         "  lamps={} off_frustum={} behind_cam={}\n"
                         "  fwd_t17_glass={} fwd_t17_opaque={} glass_passes={} rt0_fmt={} max_rtvs={} "
                         "o1w_shaders={}\n"
@@ -1487,7 +1619,9 @@ inline void CopyReportToClipboard(const char* game) {
                         census.shadow_azimuth_coverage_8octants, census.shadow_octants_sample_frame,
                         census.sun_azimuth_mask, census.lamp_azimuth_mask, census.shadow_indirect_draws,
                         census.gbuffer_indirect_draws, census.shadow_dsv_width, census.shadow_dsv_height,
-                        census.shadow_dsv_array_size, census.shadow_dsv_groups, census.lamp_total_count,
+                        census.shadow_dsv_array_size, census.shadow_dsv_array_size, census.shadow_tex_array_size,
+                        census.shadow_dsv_groups,
+                        census.lamp_total_count,
                         census.lamp_off_frustum_count, census.lamps_behind_cam, census.fwd_t17_glass_draws,
                         census.fwd_t17_opaque_draws, census.fwd_t17_glass_pass_count, census.fwd_t17_rt0_fmt,
                         census.fwd_t17_max_rtvs, census.fwd_t17_computed_o1w_shaders, census.pre_water_glass_draws,

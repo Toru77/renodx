@@ -241,6 +241,9 @@ Texture3D<float2> csIsfastNoise : register(t35);
 // same resource so the element type can be fixed in the shared helper (see
 // shadows_common.hlsli).
 Texture2D<float4> csDepthTex : register(t36);
+// WRV M1: t51..t53 are verified unbound by the game's lighting draw; the add-on binds a debug image here while
+// WRV Debug View is active. Off leaves this view unbound and wrv_debug_bound at 0.
+Texture2D<float4> wrvDebugTex : register(t53);
 // t40 is the local contact term (customshaders/shadows/contact_local.cs_5_0.hlsl; depth size): x point, z spot share of the lamp
 // light the march blocks. Bound by DeployShadows while cs_contact_local_bound is set.
 Texture2D<float4> csLocalContactTex : register(t40);
@@ -376,6 +379,14 @@ void main(
   r1.xy = (int2)r1.xy;
   r1.zw = float2(0,0);
   r1.xyzw = mrtTexture1.Load(r1.xyz).xyzw;
+
+  // WRV M1 debug view: replace the lighting output with the WRV image while the add-on has t53 bound.
+  if (shader_injection_data.wrv_debug_bound > 0.5) {
+    o0 = float4(wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).rgb, 1.0);
+    o1 = (uint4)r1;
+    return;
+  }
+
   r2.z = depthTexture.SampleLevel(samPoint_s, v1.xy, 0).x;
   r0.w = cmp(0 >= r2.z);
   if (r0.w != 0) {

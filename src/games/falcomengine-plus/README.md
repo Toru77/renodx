@@ -40,9 +40,10 @@ The Forward Reflections tab patches texEnvMap_g/SmplCube_s pixel shaders whose G
 
 #### World Radiance Volume (WRV)
 
-World Radiance Volume (WRV) is the shared world-space radiance representation planned for ambient occlusion, diffuse GI and reflections. Its code and the M0 runtime census live under [`customshaders/wrv/`](customshaders/wrv/), and the `WRV` sidebar tab adds `WRV Debug Log` plus a clipboard `Copy report` that never writes to `reshade.log`.
+World Radiance Volume (WRV) is the shared world-space radiance representation for ambient occlusion, diffuse GI and reflections. M1 builds its toroidal 3/4-cascade clipmap from direct and indirect static draw reissue, live Tier-3 G-buffer injection and a persistent world-space lamp cache, relights it per voxel slice, and derives six-face anisotropic mips; every screen-space WRV target sizes from the internal depth and `WRV Quality = Off` allocates nothing. The `WRV` tab adds `WRV Quality`, `WRV Debug View`, `WRV Debug Log` and a clipboard `Copy report` that never writes to `reshade.log`.
 
-**Code:** [`customshaders/wrv`](customshaders/wrv/).
+**Code:** [`customshaders/wrv/wrv_backend.hpp`](customshaders/wrv/wrv_backend.hpp), [`customshaders/wrv/wrv_common.hlsli`](customshaders/wrv/wrv_common.hlsli), [`customshaders/wrv/wrv_voxelize.ps_5_0.hlsl`](customshaders/wrv/wrv_voxelize.ps_5_0.hlsl), [`customshaders/wrv/wrv_relight.cs_5_0.hlsl`](customshaders/wrv/wrv_relight.cs_5_0.hlsl), [`customshaders/wrv/wrv_report.hpp`](customshaders/wrv/wrv_report.hpp).
+**Inputs:** Kai lighting depth (t3), `mrtTexture0` (t1), `mrtTexture1` (t2), `colorTexture` (t0), `deferredParams_g` (t5), `dynamicLights_g` (t11), `lightIndices_g` (t12), `shadowMaps` (t16) and `cb_scene` (b0), with draws admitted through [`world/contract/shader_contract.hpp`](world/contract/shader_contract.hpp).
 
 #### Bindless albedo mirrors
 

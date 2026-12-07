@@ -40,6 +40,62 @@ enum class WrvDebugView : uint8_t {
   COUNT = 7,
 };
 
+// M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade.
+inline constexpr uint32_t kMaxWrvCascades = 4u;
+// Six directional faces per voxel: +X, -X, +Y, -Y, +Z, -Z.
+inline constexpr uint32_t kWrvFaceCount = 6u;
+// A voxel radiance texture carries mip 0 plus mip_count - 1 downsampled levels.
+inline constexpr uint32_t kWrvAnisoMipCount = 3u;
+inline constexpr uint32_t kWrvAnisoMipDivisor = 4u;  // mip 2 is 1/4 along each axis
+inline constexpr uint32_t kWrvDummyRtvSize = 128u;
+// Persistent world-space lamp cache: capacity, TTL, and the camera-jump thresholds that force a burst refresh or a wipe.
+inline constexpr uint32_t kWrvLampCapacity = 256u;
+inline constexpr uint64_t kWrvLampTtlMs = 2000u;
+inline constexpr float kWrvLampBurstMeters = 4.f;
+inline constexpr float kWrvLampWipeMeters = 12.f;
+inline constexpr uint64_t kWrvLampSampleIntervalFrames = 2u;
+inline constexpr uint32_t kWrvLampBurstFrames = 8u;
+
+// b11 WrvClipmap, mirrored by wrv_common.hlsli. cascade_origin is an integer voxel origin per cascade; world meters are
+// cascade_origin * cascade_voxel_size. Every row below is one 16-byte constant register.
+struct alignas(16) WrvClipmapCb {
+  int32_t cascade_origin[kMaxWrvCascades][4];
+  float cascade_voxel_size[kMaxWrvCascades][4];
+  uint32_t grid_dim[4];           // x grid_x, y grid_y, z grid_z, w cascade_count
+  uint32_t frame_index;           // c9.x
+  uint32_t lamp_count;            // c9.y
+  uint32_t voxel_octants_mask;    // c9.z (informational; the GPU mask is authoritative)
+  uint32_t frame_state_pad;       // c9.w
+  float camera_pos[4];            // c10.xyz, c10.w = bounce_gain
+  uint32_t internal_depth_w;      // c11.x
+  uint32_t internal_depth_h;      // c11.y
+  uint32_t internal_depth_pad[2]; // c11.zw
+  float sun_dir[4];               // c12.xyz = direction toward the sun
+  float sun_color[4];             // c13.rgb
+};
+static_assert(sizeof(WrvClipmapCb) == 224u, "WrvClipmapCb mirrors cbuffer WrvClipmap at b11");
+
+// b12 WrvPass, shared by every compute pass. One register of pass selectors, one of clear bounds.
+struct alignas(16) WrvPassCb {
+  uint32_t state[4];       // x cascade, y slice_start, z slice_count, w face
+  int32_t clear_min[4];    // xyz camera-window voxel min
+  int32_t clear_extent[4]; // xyz count of voxels to clear
+  uint32_t flags[4];       // x debug_view, y depth_inverted, z mip_level, w plane_size
+};
+static_assert(sizeof(WrvPassCb) == 64u, "WrvPassCb mirrors cbuffer WrvPass at b12");
+
+// StructuredBuffer<WrvCachedLamp>: the persistent world-space lamp table, independent of the game's per-frame frustum
+// culling. rgb is the lamp colour, w is the reachable radius; pos is world space.
+struct alignas(16) WrvCachedLamp {
+  float pos[4];
+  float color[4];
+};
+static_assert(sizeof(WrvCachedLamp) == 32u, "WrvCachedLamp must match the relight StructuredBuffer stride");
+
+// Settings bindings owned by the WRV tab.
+inline float g_quality = 0.f;
+inline float g_debug_view = 0.f;
+
 enum class WrvReasonCode : uint8_t {
   NONE = 0,
   DEBUG_LOG_OFF,
@@ -93,8 +149,8 @@ struct WrvLogRing {
   }
 };
 
-// M1-M5 fill these slots; M0 only publishes the frame total and the Kai SSGI
-// producer measurement, so the report format never changes again.
+// M1-M5 fill these slots. total_ms is the WRV total (sum of the WRV passes); M0's whole-frame GPU total stays in
+// internal::g_render.total_ms and is not published here.
 struct WrvPassTimings {
   float total_ms = 0.f;
   float voxelize_ms = 0.f;
@@ -112,6 +168,25 @@ struct WrvPassTimings {
   float water_ms = 0.f;
   float forward_ms = 0.f;
 };
+
+// WRV M1 runtime snapshot, published once per present under its own lock.
+struct WrvRuntimeStats {
+  mutable std::shared_mutex mutex;
+  uint32_t tier = 0u;
+  uint32_t debug_view = 0u;
+  uint32_t internal_depth_w = 0u;
+  uint32_t internal_depth_h = 0u;
+  uint64_t wrv_vram_bytes = 0u;
+  uint32_t voxel_octants_frame = 0u;
+  uint32_t voxel_octants_clipmap = 0u;
+  uint64_t static_reissue_direct = 0u;
+  uint64_t static_reissue_indirect = 0u;
+  uint64_t static_cache_hits = 0u;
+  uint64_t static_shadow_dedup_hits = 0u;
+  uint32_t lamp_cache_active = 0u;
+  WrvPassTimings timings = {};
+};
+inline WrvRuntimeStats g_runtime_stats;
 
 // Runtime facts M1-M5 need, gathered passively by wrv_report.hpp.
 struct WrvM0Census {
@@ -147,6 +222,8 @@ struct WrvM0Census {
   uint32_t shadow_dsv_width = 0u;
   uint32_t shadow_dsv_height = 0u;
   uint32_t shadow_dsv_array_size = 0u;
+  // Shadow texture ArraySize vs the bound DSV view's Texture2DArray.ArraySize are different facts.
+  uint32_t shadow_tex_array_size = 0u;
   // Defect 1: draws whose geometry key is unavailable (indirect) and therefore excluded from the overlap ratio.
   uint64_t shadow_indirect_draws = 0u;
   uint64_t gbuffer_indirect_draws = 0u;
@@ -176,6 +253,17 @@ struct WrvM0Census {
   // Defect 4: cb_scene.resolutionScaling_g (c49), read past the old 512-byte cap.
   float resolution_scaling_g = 0.f;
   float resolution_scaling_g_y = 0.f;
+  // WRV M1 runtime facts. Screen-space WRV resources size from internal_depth_w/h, never from the swapchain.
+  uint32_t internal_depth_w = 0u;
+  uint32_t internal_depth_h = 0u;
+  uint64_t wrv_vram_bytes = 0u;
+  uint32_t voxel_octants_frame = 0u;
+  uint32_t voxel_octants_clipmap = 0u;
+  uint64_t static_reissue_direct = 0u;
+  uint64_t static_reissue_indirect = 0u;
+  uint64_t static_cache_hits = 0u;
+  uint64_t static_shadow_dedup_hits = 0u;
+  uint32_t lamp_cache_active = 0u;
   std::array<const char*, 9> reason_codes = {"none", "none", "none", "none", "none", "none", "none", "none", "none"};
 };
 
