@@ -1,13 +1,14 @@
 // WRV sender radiance at half the internal render resolution.
 //
 // Clean WRV-owned descendant of customshaders/gtvbao/vbgi_radiance.cs_5_0.hlsl with VBGI_FAR_FEEDBACK stripped: the
-// sender radiance is albedo * (game SH probe + tiled lamps + Kai CSM sun + clamped WRV bounce). The bounce term reads the
+// sender radiance is albedo * (game SH probe + tiled lamps + game sun + clamped WRV bounce). The bounce term reads the
 // previous frame's coarse six-face WRV radiance (the aniso mip-2 copy), so no screen-space history is involved. The
 // output is sized max(1, depth_w / 2) x max(1, depth_h / 2) by the backend and never by the swapchain.
 //
-// Inputs: t0 colorTexture, t1 mrtTexture0, t2 mrtTexture1, t3 depthTexture, t4 deferredParams_g, t5 dynamicLights_g,
-// t6 lightIndices_g, t7 Kai shadowMaps, t10..t15 previous WRV face radiance, b0 cb_scene, b11 WrvClipmap, b12 WrvPass,
-// b13 WrvRadianceParams.
+// Inputs: t0 colorTexture, t1 mrtTexture0, t2 mrtTexture1, t3 mrtTexture2 (Sora only), t4 depthTexture,
+// t5 deferredParams_g, t6 shadowTexture (Sora only), t7 dynamicLights_g, t8 lightIndices_g, t9 Kai shadowMaps,
+// t10..t15 previous WRV face radiance, b0 cb_scene, b11 WrvClipmap, b12 WrvPass, b13 WrvRadianceParams.
+// The backend maps every game's lighting registers onto this fixed layout and passes the executable in c3.
 
 #pragma warning(disable : 3571)  // pow(negative) in the shared game-lamp falloff; the caller's radius is positive.
 
@@ -26,11 +27,13 @@ struct WrvDeferredParam
 Texture2D<float4> g_color : register(t0);
 Texture2D<uint4> g_mrt0 : register(t1);
 Texture2D<uint4> g_mrt1 : register(t2);
-Texture2D<float> g_depth : register(t3);
-StructuredBuffer<WrvDeferredParam> g_deferred : register(t4);
-StructuredBuffer<LightParam> g_lamps : register(t5);
-StructuredBuffer<LightIndexData> g_lamp_tiles : register(t6);
-Texture2DArray<float4> g_csm : register(t7);
+Texture2D<uint2> g_mrt2 : register(t3);
+Texture2D<float4> g_depth : register(t4);
+StructuredBuffer<WrvDeferredParam> g_deferred : register(t5);
+Texture2D<float4> g_shadow : register(t6);
+StructuredBuffer<LightParam> g_lamps : register(t7);
+StructuredBuffer<LightIndexData> g_lamp_tiles : register(t8);
+Texture2DArray<float4> g_csm : register(t9);
 SamplerState g_samp_point : register(s0);
 RWTexture2D<float4> g_wrv_radiance : register(u0);
 
@@ -50,13 +53,13 @@ cbuffer cb_scene : register(b0)
   float kai_shadowFadeRangeInv : packoffset(c62.y);
 };
 
-// Backend-owned pass constants (layout is local to this shader; see WrvRadianceConstants in wrv_backend.hpp).
+// Backend-owned pass constants (layout is local to this shader; see WrvRadianceParams in wrv_backend.hpp).
 cbuffer WrvRadianceParams : register(b13)
 {
   float wrv_radiance_divisor;   // c0: 2 for half internal resolution
   float wrv_radiance_feedback;  // c1: clamped 1-bounce gain, <= 0.70
   float wrv_radiance_clamp;     // c2: sender radiance upper bound
-  float wrv_radiance_pad;       // c3
+  float wrv_radiance_profile;   // c3: 0 = Sora 1st, 1 = Sora 2nd, 2 = Kai
 };
 
 static const float kWrvKaiPenumbra = 2.0f;
@@ -161,11 +164,30 @@ void main(uint2 p : SV_DispatchThreadID)
   uint m1w, m1h;
   g_mrt1.GetDimensions(m1w, m1h);
   const uint4 mrt1 = g_mrt1.Load(int3(WrvRadianceTexel(uv, uint2(m1w, m1h)), 0));
-  const float jitter = 6.28318548f * frac(52.9829189f * frac(dot(float2(pf), float2(0.06711056f, 0.00583715f))));
-  const float3 sun = lightColor_g * (1.0f - min(float3(1.0f, 1.0f, 1.0f), sceneShadowColor_g))
-      * (saturate(dot(n, -lightDirection_g)) * WrvKaiSunVisibility(P, jitter));
-  const uint mat_index = mrt1.x;
-  const float emissive_f = (float)(mrt0.z & 255u) / 255.0f;
+  // Game-specific G-buffer decode, mirrored from vbgi_radiance.cs_5_0.hlsl. Sora: sun byte in mrt1.w, screen shadow mask,
+  // material and emissive bits in mrt2. Kai: material in mrt1.x, emissive factor in mrt0.z, cascaded shadow maps.
+  const bool is_kai = wrv_radiance_profile > 1.5f;
+  float3 sun;
+  uint mat_index;
+  float emissive_f;
+  if (is_kai) {
+    const float jitter = 6.28318548f * frac(52.9829189f * frac(dot(float2(pf), float2(0.06711056f, 0.00583715f))));
+    sun = lightColor_g * (1.0f - min(float3(1.0f, 1.0f, 1.0f), sceneShadowColor_g))
+        * (saturate(dot(n, -lightDirection_g)) * WrvKaiSunVisibility(P, jitter));
+    mat_index = mrt1.x;
+    emissive_f = (float)(mrt0.z & 255u) / 255.0f;
+  } else {
+    const float k = (float)mrt1.w / 255.0f;
+    uint sw, sh;
+    g_shadow.GetDimensions(sw, sh);
+    const float shadow = g_shadow.Load(int3(WrvRadianceTexel(uv, uint2(sw, sh)), 0)).x;
+    sun = lightColor_g * (1.0f - min(float3(1.0f, 1.0f, 1.0f), sceneShadowColor_g)) * (k * shadow);
+    uint m2w, m2h;
+    g_mrt2.GetDimensions(m2w, m2h);
+    const uint2 mrt2 = g_mrt2.Load(int3(WrvRadianceTexel(uv, uint2(m2w, m2h)), 0));
+    mat_index = mrt2.x;
+    emissive_f = (float)((mrt2.y >> 10u) & 31u) / 31.0f;
+  }
   const WrvDeferredParam mat = g_deferred[min(0x4E1Fu, mat_index)];
   const float e = min(1.0f, mat.head[0].w * emissive_f);
 

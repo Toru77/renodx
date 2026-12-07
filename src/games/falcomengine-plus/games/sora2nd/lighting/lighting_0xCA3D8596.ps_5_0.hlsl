@@ -199,6 +199,9 @@ Texture2D<float4> csDepthTex : register(t36);
 // t40 is the local contact term (customshaders/shadows/contact_local.cs_5_0.hlsl; depth size): x point, z spot share of the lamp
 // light the march blocks. Bound by DeployShadows while cs_contact_local_bound is set.
 Texture2D<float4> csLocalContactTex : register(t40);
+// WRV M1: t51..t53 are verified unbound by the game's lighting draw; the add-on binds a debug image here while
+// WRV Debug View is active. Off leaves this view unbound and wrv_debug_bound at 0.
+Texture2D<float4> wrvDebugTex : register(t53);
 // t47 is the path-traced diffuse GI (rgba16f, depth size; world/pt): rgb irradiance, a = valid. Bound while pt_gi_bound.
 Texture2D<float4> ptGiTexture : register(t47);
 // t42 is the PT world-traced sun visibility for game-lit pixels: rgb = foliage tint, a = RT visibility (negative = unknown).
@@ -397,6 +400,15 @@ void main(
   r3.xy = (int2)r3.xy;
   r3.zw = float2(0,0);
   r3.xy = mrtTexture2.Load(r3.xyz).xy;
+
+  // WRV M1 debug view: replace the lighting output with the WRV image while the add-on has t53 bound.
+  if (shader_injection_data.wrv_debug_bound > 0.5) {
+    o0 = float4(wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).rgb, 1.0);
+    o1 = (uint4)r2;
+    o2 = (uint2)r3.xy;
+    return;
+  }
+
   r4.z = depthTexture.SampleLevel(samPoint_s, v1.xy, 0).x;
   const float extCharCenterDepth = r4.z;
   r5.xyz = ssaoTexture.SampleLevel(samLinear_s, v1.xy, 0).xyz;

@@ -59,13 +59,24 @@ inline constexpr uint32_t kPassDebug = 5u;
 inline constexpr uint32_t kPassCount = 6u;
 
 // Per-frame amortization budget for static voxelizer reissues. A steady camera re-issues nothing because every captured
-// key stays valid for the current clipmap epoch. After an origin step the whole static set is re-queued (M1 has no CPU
-// draw bounds, so no narrower invalidation is possible), and the budget must drain that set before walking exposes the
-// next band: 48 draws/frame fell behind a walking camera and left the leading band empty, so the draw budget is 192 and
-// the triangle budget 1M. Only the frames after a step pay it; nothing is re-issued while standing still.
-inline constexpr uint32_t kMaxReissuesPerFrame = 192u;
-inline constexpr uint64_t kMaxReissueTrianglesPerFrame = 1000000u;
-inline constexpr uint64_t kIndirectTriangleEstimate = 20000u;
+// key stays valid for the current clipmap epoch. After an origin step the current epoch's set is re-queued (M1 has no CPU
+// draw bounds, so no narrower invalidation is possible) in waves: a steady wave drains 48 draws / 250k direct triangles
+// per frame, a burst wave (first activation, or a teleport of kWrvLampWipeMeters or more) 96 / 500k. Indirect draws have
+// no CPU-side triangle count, so they are bounded by their own draw cap instead.
+inline constexpr uint32_t kSteadyReissuesPerFrame = 48u;
+inline constexpr uint32_t kSteadyIndirectReissuesPerFrame = 24u;
+inline constexpr uint64_t kSteadyReissueTrianglesPerFrame = 250000u;
+inline constexpr uint32_t kBurstReissuesPerFrame = 96u;
+inline constexpr uint32_t kBurstIndirectReissuesPerFrame = 48u;
+inline constexpr uint64_t kBurstReissueTrianglesPerFrame = 500000u;
+// Telemetry only: an indirect draw's real triangle count needs a staging readback of its argument buffer, so the report
+// charges this estimate per indirect reissue and the caps never use it.
+inline constexpr uint64_t kIndirectTriangleEstimate = 6000u;
+// The per-frame captured-key map keeps every key's last epoch; only entries this far behind can never be a hit again.
+inline constexpr size_t kMaxCapturedEpochEntries = 8192u;
+// Voxelizer GPU timing: one timestamp disjoint plus lazily created begin/end pairs per in-flight frame slot.
+inline constexpr uint32_t kWrvVoxelizeTimingSlots = 4u;
+inline constexpr uint32_t kWrvVoxelizeTimingMaxSamples = 128u;
 
 struct WrvBackendState {
   uint32_t tier = 0u;
@@ -145,7 +156,22 @@ struct WrvBackendState {
   std::unordered_map<uint64_t, uint64_t> captured_epoch = {};
   std::unordered_set<uint64_t> frame_keys = {};
   uint32_t frame_reissues = 0u;
+  uint32_t frame_indirect_reissues = 0u;
+  uint32_t frame_oversized_reissues = 0u;
+  uint32_t frame_cache_hits = 0u;
+  uint32_t frame_shadow_dedup_hits = 0u;
+  uint32_t frame_uncaptured_seen = 0u;
   uint64_t frame_reissue_triangles = 0u;
+  // Recapture waves: a step re-queues the current epoch over several frames instead of clearing the cache outright.
+  bool recapture_wave_active = false;
+  bool recapture_pending = false;
+  bool recapture_burst = false;
+  float clipmap_camera[3] = {};
+  bool clipmap_camera_valid = false;
+
+  // Backend status, published on the same present as tier/debug_view so a failed activation never looks like a silent Off.
+  WrvReasonCode backend_reason = WrvReasonCode::NONE;
+  std::string backend_status = "off";
 
   // Persistent world-space lamp cache (render-thread only).
   struct LampEntry {
@@ -177,6 +203,19 @@ struct WrvBackendState {
   WrvPassTimings timings = {};
   bool t53_bound = false;
 
+  // Voxelizer timestamp pool: one disjoint plus one begin/end pair per reissued draw, per in-flight frame slot.
+  struct VoxelizeTimingSlot {
+    ID3D11Query* disjoint = nullptr;
+    std::array<ID3D11Query*, kWrvVoxelizeTimingMaxSamples> begin = {};
+    std::array<ID3D11Query*, kWrvVoxelizeTimingMaxSamples> end = {};
+    uint32_t sample_count = 0u;
+    bool open = false;
+    bool pending = false;
+  };
+  std::array<VoxelizeTimingSlot, kWrvVoxelizeTimingSlots> voxelize_timings = {};
+  // Index of the slot this frame writes, or kWrvVoxelizeTimingSlots when the frame has no open sample.
+  uint32_t voxelize_timing_active = kWrvVoxelizeTimingSlots;
+
   uint64_t total_reissue_direct = 0u;
   uint64_t total_reissue_indirect = 0u;
   uint64_t total_cache_hits = 0u;
@@ -184,12 +223,12 @@ struct WrvBackendState {
 };
 
 inline WrvBackendState g_backend;
-inline bool g_supported = false;
+inline WrvGameProfile g_game_profile = WrvGameProfile::Unsupported;
 inline float* g_flag_enabled = nullptr;
 inline float* g_flag_debug_view = nullptr;
 inline float* g_flag_debug_bound = nullptr;
 
-inline void SetSupported(bool supported) { g_supported = supported; }
+inline void SetGameProfile(WrvGameProfile profile) { g_game_profile = profile; }
 
 inline void SetShaderFlagTargets(float* enabled, float* debug_view, float* debug_bound) {
   g_flag_enabled = enabled;
@@ -197,10 +236,17 @@ inline void SetShaderFlagTargets(float* enabled, float* debug_view, float* debug
   g_flag_debug_bound = debug_bound;
 }
 
+// User intent resolved against backend support. An unsupported executable latches a loud reason instead of reporting Off.
 inline uint32_t DesiredTier() {
-  if (!g_supported) return 0u;
-  const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));
-  return static_cast<uint32_t>(std::clamp(tier, 0, static_cast<int>(WrvTier::High)));
+  const uint32_t requested = EffectiveTier();
+  if (g_game_profile == WrvGameProfile::Unsupported) {
+    if (requested != 0u) {
+      g_backend.backend_reason = WrvReasonCode::BACKEND_UNSUPPORTED_GAME;
+      g_backend.backend_status = "unsupported_game";
+    }
+    return 0u;
+  }
+  return requested;
 }
 
 template <typename T>
@@ -209,6 +255,61 @@ inline void ReleaseCom(T*& object) {
     object->Release();
     object = nullptr;
   }
+}
+
+// D3D11 treats a null array pointer with a non-zero count as a no-op, which leaves stale bindings behind. Every unbind in
+// this backend passes one of these static null arrays instead.
+inline ID3D11UnorderedAccessView* const kNullUavs[8] = {};
+inline ID3D11ShaderResourceView* const kNullSrvs[16] = {};
+inline ID3D11Buffer* const kNullCbs[14] = {};
+inline ID3D11SamplerState* const kNullSamplers[1] = {};
+
+// The compute-stage state a WRV dispatch can disturb: CS shader, b0/b11..b13, t0..t15, u0..u7 and s0. Save it before the
+// first dispatch and restore it after the last one, so the game's own compute pass continues untouched and debug_uav is
+// unbound before its texture is re-bound as t53.
+struct SavedComputeState {
+  ID3D11ComputeShader* shader = nullptr;
+  std::array<ID3D11Buffer*, 14> constant_buffers = {};
+  std::array<ID3D11ShaderResourceView*, 16> shader_resources = {};
+  std::array<ID3D11UnorderedAccessView*, 8> unordered_access_views = {};
+  ID3D11SamplerState* sampler = nullptr;
+
+  void Save(ID3D11DeviceContext* context) {
+    context->CSGetShader(&shader, nullptr, nullptr);
+    context->CSGetConstantBuffers(0u, static_cast<UINT>(constant_buffers.size()), constant_buffers.data());
+    context->CSGetShaderResources(0u, static_cast<UINT>(shader_resources.size()), shader_resources.data());
+    context->CSGetUnorderedAccessViews(0u, static_cast<UINT>(unordered_access_views.size()),
+                                      unordered_access_views.data());
+    context->CSGetSamplers(0u, 1u, &sampler);
+  }
+
+  void Restore(ID3D11DeviceContext* context) {
+    context->CSSetShader(shader, nullptr, 0u);
+    context->CSSetConstantBuffers(0u, static_cast<UINT>(constant_buffers.size()), constant_buffers.data());
+    context->CSSetUnorderedAccessViews(0u, static_cast<UINT>(unordered_access_views.size()),
+                                       unordered_access_views.data(), nullptr);
+    context->CSSetShaderResources(0u, static_cast<UINT>(shader_resources.size()), shader_resources.data());
+    context->CSSetSamplers(0u, 1u, &sampler);
+    if (shader != nullptr) shader->Release();
+    for (auto* buffer : constant_buffers) {
+      if (buffer != nullptr) buffer->Release();
+    }
+    for (auto* view : shader_resources) {
+      if (view != nullptr) view->Release();
+    }
+    for (auto* view : unordered_access_views) {
+      if (view != nullptr) view->Release();
+    }
+    if (sampler != nullptr) sampler->Release();
+  }
+};
+
+// Latches the failing creation step and its HRESULT so a silent ReleaseAll never looks like the user turning WRV Off.
+inline void RecordInitFailure(const char* step, HRESULT result) {
+  WrvBackendState& state = g_backend;
+  state.backend_reason = WrvReasonCode::BACKEND_INIT_FAILED;
+  state.backend_status = std::format("init_failed:{} hr=0x{:08X}", step, static_cast<uint32_t>(result));
+  g_log_ring.Push(state.frame_index, "wrv", state.backend_status);
 }
 
 inline uint64_t Bytes3D(uint32_t width, uint32_t height, uint32_t depth, uint32_t mip_count, uint32_t bytes_per_voxel) {
@@ -230,7 +331,8 @@ inline int32_t SnapToFour(int32_t value) {
 }
 
 inline ID3D11Texture3D* CreateTexture3D(ID3D11Device* device, DXGI_FORMAT format, uint32_t width, uint32_t height,
-                                       uint32_t depth, uint32_t mip_count, uint32_t bind_flags) {
+                                       uint32_t depth, uint32_t mip_count, uint32_t bind_flags,
+                                       HRESULT* result = nullptr) {
   const D3D11_TEXTURE3D_DESC desc = {
       .Width = width,
       .Height = height,
@@ -243,32 +345,41 @@ inline ID3D11Texture3D* CreateTexture3D(ID3D11Device* device, DXGI_FORMAT format
       .MiscFlags = 0u,
   };
   ID3D11Texture3D* texture = nullptr;
-  if (FAILED(device->CreateTexture3D(&desc, nullptr, &texture))) return nullptr;
+  const HRESULT create_result = device->CreateTexture3D(&desc, nullptr, &texture);
+  if (result != nullptr) *result = create_result;
+  if (FAILED(create_result)) return nullptr;
   return texture;
 }
 
 inline ID3D11UnorderedAccessView* CreateTexture3DUav(ID3D11Device* device, ID3D11Texture3D* texture,
-                                                     DXGI_FORMAT format, uint32_t mip) {
+                                                     DXGI_FORMAT format, uint32_t mip,
+                                                     HRESULT* result = nullptr) {
+  // A zero-initialized WSize means "no depth" and makes CreateUnorderedAccessView fail for a 3D view.
   const D3D11_UNORDERED_ACCESS_VIEW_DESC desc = {
       .Format = format,
       .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D,
-      .Texture3D = {.MipSlice = mip},
+      .Texture3D = {.MipSlice = mip, .FirstWSlice = 0u, .WSize = static_cast<UINT>(-1)},
   };
   ID3D11UnorderedAccessView* view = nullptr;
-  if (FAILED(device->CreateUnorderedAccessView(texture, &desc, &view))) return nullptr;
+  const HRESULT create_result = device->CreateUnorderedAccessView(texture, &desc, &view);
+  if (result != nullptr) *result = create_result;
+  if (FAILED(create_result)) return nullptr;
   return view;
 }
 
 // Single-mip SRV so a mip writer can read the previous mip without overlapping its own UAV subresource.
 inline ID3D11ShaderResourceView* CreateTexture3DSrv(ID3D11Device* device, ID3D11Texture3D* texture,
-                                                    DXGI_FORMAT format, uint32_t mip) {
+                                                    DXGI_FORMAT format, uint32_t mip,
+                                                    HRESULT* result = nullptr) {
   const D3D11_SHADER_RESOURCE_VIEW_DESC desc = {
       .Format = format,
       .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D,
       .Texture3D = {.MostDetailedMip = mip, .MipLevels = 1u},
   };
   ID3D11ShaderResourceView* view = nullptr;
-  if (FAILED(device->CreateShaderResourceView(texture, &desc, &view))) return nullptr;
+  const HRESULT create_result = device->CreateShaderResourceView(texture, &desc, &view);
+  if (result != nullptr) *result = create_result;
+  if (FAILED(create_result)) return nullptr;
   return view;
 }
 
@@ -343,6 +454,15 @@ inline void ReleaseAll(WrvBackendState& state) {
     triple.open = false;
     triple.pending = false;
   }
+  for (auto& slot : state.voxelize_timings) {
+    ReleaseCom(slot.disjoint);
+    for (auto*& query : slot.begin) ReleaseCom(query);
+    for (auto*& query : slot.end) ReleaseCom(query);
+    slot.sample_count = 0u;
+    slot.open = false;
+    slot.pending = false;
+  }
+  state.voxelize_timing_active = kWrvVoxelizeTimingSlots;
   state.captured_epoch.clear();
   state.frame_keys.clear();
   state.lamp_map.clear();
@@ -359,7 +479,18 @@ inline void ReleaseAll(WrvBackendState& state) {
   state.failed_tier = 0u;
   state.t53_bound = false;
   state.frame_reissues = 0u;
+  state.frame_indirect_reissues = 0u;
+  state.frame_oversized_reissues = 0u;
+  state.frame_cache_hits = 0u;
+  state.frame_shadow_dedup_hits = 0u;
+  state.frame_uncaptured_seen = 0u;
   state.frame_reissue_triangles = 0u;
+  state.recapture_wave_active = false;
+  state.recapture_pending = false;
+  state.recapture_burst = false;
+  state.clipmap_camera_valid = false;
+  state.backend_reason = WrvReasonCode::NONE;
+  state.backend_status = "off";
   state.frame_index = 0u;
   state.octant_clipmap_reset = false;
   for (auto& cursor : state.relight_cursor) cursor = 0u;
@@ -371,13 +502,13 @@ inline void ReleaseAll(WrvBackendState& state) {
   state.octant_clipmap = 0u;
 }
 
-inline bool CompileGeometryShader(ID3D11Device* device, const char* entry_point, ID3D11GeometryShader** out) {
+inline HRESULT CompileGeometryShader(ID3D11Device* device, const char* entry_point, ID3D11GeometryShader** out) {
   if (renodx::utils::directx::pD3DCompile == nullptr) {
     renodx::utils::directx::Initialize();
   }
   if (renodx::utils::directx::pD3DCompile == nullptr) {
     g_log_ring.Push(g_backend.frame_index, "wrv", "D3DCompile unavailable: d3dcompiler_47.dll could not be loaded");
-    return false;
+    return E_FAIL;
   }
   ID3DBlob* code = nullptr;
   ID3DBlob* errors = nullptr;
@@ -395,29 +526,30 @@ inline bool CompileGeometryShader(ID3D11Device* device, const char* entry_point,
   if (errors != nullptr) errors->Release();
   if (FAILED(result) || code == nullptr) {
     if (code != nullptr) code->Release();
-    return false;
+    return FAILED(result) ? result : E_FAIL;
   }
   const HRESULT create_result = device->CreateGeometryShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, out);
   code->Release();
-  return SUCCEEDED(create_result);
+  return create_result;
 }
 
 template <typename T, typename CreateFn>
-inline bool CreateShaderFromBytes(ID3D11Device* device, std::span<const uint8_t> bytes, T** out, CreateFn create) {
+inline HRESULT CreateShaderFromBytes(ID3D11Device* device, std::span<const uint8_t> bytes, T** out, CreateFn create) {
   T* shader = nullptr;
-  if (FAILED(create(device, bytes.data(), bytes.size(), nullptr, &shader))) return false;
+  const HRESULT result = create(device, bytes.data(), bytes.size(), nullptr, &shader);
+  if (FAILED(result)) return result;
   *out = shader;
-  return true;
+  return S_OK;
 }
 
-inline bool CreateComputeShader(ID3D11Device* device, std::span<const uint8_t> bytes, ID3D11ComputeShader** out) {
+inline HRESULT CreateComputeShader(ID3D11Device* device, std::span<const uint8_t> bytes, ID3D11ComputeShader** out) {
   return CreateShaderFromBytes(device, bytes, out, [](ID3D11Device* dev, const void* data, size_t size,
                                                      ID3D11ClassLinkage* linkage, ID3D11ComputeShader** shader) {
     return dev->CreateComputeShader(data, size, linkage, shader);
   });
 }
 
-inline bool CreatePixelShader(ID3D11Device* device, std::span<const uint8_t> bytes, ID3D11PixelShader** out) {
+inline HRESULT CreatePixelShader(ID3D11Device* device, std::span<const uint8_t> bytes, ID3D11PixelShader** out) {
   return CreateShaderFromBytes(device, bytes, out, [](ID3D11Device* dev, const void* data, size_t size,
                                                      ID3D11ClassLinkage* linkage, ID3D11PixelShader** shader) {
     return dev->CreatePixelShader(data, size, linkage, shader);
@@ -487,25 +619,39 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
     if (FAILED(device->CreateShaderResourceView(state.lamp_buffer, &srv_desc, &state.lamp_srv))) return false;
   }
   if (state.octant_buffer == nullptr) {
+    // The R32_TYPELESS UAV below uses D3D11_BUFFER_UAV_FLAG_RAW; without ALLOW_RAW_VIEWS the runtime rejects the view
+    // with E_INVALIDARG and the whole backend silently never activates.
     const D3D11_BUFFER_DESC desc = {
         .ByteWidth = 8u,
         .Usage = D3D11_USAGE_DEFAULT,
         .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+        .CPUAccessFlags = 0u,
+        .MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
     };
-    if (FAILED(device->CreateBuffer(&desc, nullptr, &state.octant_buffer))) return false;
+    HRESULT result = device->CreateBuffer(&desc, nullptr, &state.octant_buffer);
+    if (FAILED(result)) {
+      RecordInitFailure("octant_buffer", result);
+      return false;
+    }
     const D3D11_UNORDERED_ACCESS_VIEW_DESC raw_desc = {
         .Format = DXGI_FORMAT_R32_TYPELESS,
         .ViewDimension = D3D11_UAV_DIMENSION_BUFFER,
         .Buffer = {.FirstElement = 0u, .NumElements = 2u, .Flags = D3D11_BUFFER_UAV_FLAG_RAW},
     };
-    if (FAILED(device->CreateUnorderedAccessView(state.octant_buffer, &raw_desc, &state.octant_raw_uav))) return false;
+    result = device->CreateUnorderedAccessView(state.octant_buffer, &raw_desc, &state.octant_raw_uav);
+    if (FAILED(result)) {
+      RecordInitFailure("octant_raw_uav", result);
+      return false;
+    }
     for (uint32_t word = 0u; word < 2u; ++word) {
       const D3D11_UNORDERED_ACCESS_VIEW_DESC clear_desc = {
           .Format = DXGI_FORMAT_R32_UINT,
           .ViewDimension = D3D11_UAV_DIMENSION_BUFFER,
           .Buffer = {.FirstElement = word, .NumElements = 1u},
       };
-      if (FAILED(device->CreateUnorderedAccessView(state.octant_buffer, &clear_desc, &state.octant_clear_uav[word]))) {
+      result = device->CreateUnorderedAccessView(state.octant_buffer, &clear_desc, &state.octant_clear_uav[word]);
+      if (FAILED(result)) {
+        RecordInitFailure("octant_clear_uav", result);
         return false;
       }
     }
@@ -514,7 +660,11 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
         .ViewDimension = D3D11_SRV_DIMENSION_BUFFER,
         .Buffer = {.FirstElement = 0u, .NumElements = 2u},
     };
-    if (FAILED(device->CreateShaderResourceView(state.octant_buffer, &srv_desc, &state.octant_srv))) return false;
+    result = device->CreateShaderResourceView(state.octant_buffer, &srv_desc, &state.octant_srv);
+    if (FAILED(result)) {
+      RecordInitFailure("octant_srv", result);
+      return false;
+    }
 
     const D3D11_BUFFER_DESC staging_desc = {
         .ByteWidth = 8u,
@@ -522,7 +672,11 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
         .BindFlags = 0u,
         .CPUAccessFlags = D3D11_CPU_ACCESS_READ,
     };
-    if (FAILED(device->CreateBuffer(&staging_desc, nullptr, &state.octant_staging))) return false;
+    result = device->CreateBuffer(&staging_desc, nullptr, &state.octant_staging);
+    if (FAILED(result)) {
+      RecordInitFailure("octant_staging", result);
+      return false;
+    }
   }
   if (state.voxel_rasterizer == nullptr) {
     const D3D11_RASTERIZER_DESC desc = {
@@ -532,7 +686,11 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
         .DepthClipEnable = TRUE,
         .ScissorEnable = TRUE,
     };
-    if (FAILED(device->CreateRasterizerState(&desc, &state.voxel_rasterizer))) return false;
+    const HRESULT result = device->CreateRasterizerState(&desc, &state.voxel_rasterizer);
+    if (FAILED(result)) {
+      RecordInitFailure("voxel_rasterizer", result);
+      return false;
+    }
   }
   if (state.voxel_depth_state == nullptr) {
     const D3D11_DEPTH_STENCIL_DESC desc = {
@@ -541,12 +699,20 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
         .DepthFunc = D3D11_COMPARISON_ALWAYS,
         .StencilEnable = FALSE,
     };
-    if (FAILED(device->CreateDepthStencilState(&desc, &state.voxel_depth_state))) return false;
+    const HRESULT result = device->CreateDepthStencilState(&desc, &state.voxel_depth_state);
+    if (FAILED(result)) {
+      RecordInitFailure("voxel_depth_state", result);
+      return false;
+    }
   }
   if (state.voxel_blend_state == nullptr) {
     D3D11_BLEND_DESC desc = {};
     desc.RenderTarget[0].RenderTargetWriteMask = 0u;
-    if (FAILED(device->CreateBlendState(&desc, &state.voxel_blend_state))) return false;
+    const HRESULT result = device->CreateBlendState(&desc, &state.voxel_blend_state);
+    if (FAILED(result)) {
+      RecordInitFailure("voxel_blend_state", result);
+      return false;
+    }
   }
   if (state.point_sampler == nullptr) {
     const D3D11_SAMPLER_DESC desc = {
@@ -558,23 +724,75 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
         .MinLOD = 0.f,
         .MaxLOD = D3D11_FLOAT32_MAX,
     };
-    if (FAILED(device->CreateSamplerState(&desc, &state.point_sampler))) return false;
+    const HRESULT result = device->CreateSamplerState(&desc, &state.point_sampler);
+    if (FAILED(result)) {
+      RecordInitFailure("point_sampler", result);
+      return false;
+    }
   }
-  if (state.voxelize_shadow_gs == nullptr
-      && !CompileGeometryShader(device, "WrvVoxelizeShadowGS", &state.voxelize_shadow_gs)) {
-    return false;
+  if (state.voxelize_shadow_gs == nullptr) {
+    const HRESULT result = CompileGeometryShader(device, "WrvVoxelizeShadowGS", &state.voxelize_shadow_gs);
+    if (FAILED(result)) {
+      RecordInitFailure("voxelize_shadow_gs", result);
+      return false;
+    }
   }
-  if (state.voxelize_camera_gs == nullptr
-      && !CompileGeometryShader(device, "WrvVoxelizeCameraGS", &state.voxelize_camera_gs)) {
-    return false;
+  if (state.voxelize_camera_gs == nullptr) {
+    const HRESULT result = CompileGeometryShader(device, "WrvVoxelizeCameraGS", &state.voxelize_camera_gs);
+    if (FAILED(result)) {
+      RecordInitFailure("voxelize_camera_gs", result);
+      return false;
+    }
   }
-  if (state.voxelize_ps == nullptr && !CreatePixelShader(device, __wrv_voxelize, &state.voxelize_ps)) return false;
-  if (state.radiance_cs == nullptr && !CreateComputeShader(device, __wrv_radiance, &state.radiance_cs)) return false;
-  if (state.clear_cs == nullptr && !CreateComputeShader(device, __wrv_clear_slab, &state.clear_cs)) return false;
-  if (state.inject_cs == nullptr && !CreateComputeShader(device, __wrv_inject_gbuf, &state.inject_cs)) return false;
-  if (state.relight_cs == nullptr && !CreateComputeShader(device, __wrv_relight, &state.relight_cs)) return false;
-  if (state.aniso_cs == nullptr && !CreateComputeShader(device, __wrv_aniso_mips, &state.aniso_cs)) return false;
-  if (state.debug_cs == nullptr && !CreateComputeShader(device, __wrv_debug_view, &state.debug_cs)) return false;
+  if (state.voxelize_ps == nullptr) {
+    const HRESULT result = CreatePixelShader(device, __wrv_voxelize, &state.voxelize_ps);
+    if (FAILED(result)) {
+      RecordInitFailure("voxelize_ps", result);
+      return false;
+    }
+  }
+  if (state.radiance_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_radiance, &state.radiance_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("radiance_cs", result);
+      return false;
+    }
+  }
+  if (state.clear_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_clear_slab, &state.clear_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("clear_cs", result);
+      return false;
+    }
+  }
+  if (state.inject_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_inject_gbuf, &state.inject_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("inject_cs", result);
+      return false;
+    }
+  }
+  if (state.relight_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_relight, &state.relight_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("relight_cs", result);
+      return false;
+    }
+  }
+  if (state.aniso_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_aniso_mips, &state.aniso_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("aniso_cs", result);
+      return false;
+    }
+  }
+  if (state.debug_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_debug_view, &state.debug_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("debug_cs", result);
+      return false;
+    }
+  }
   return true;
 }
 
@@ -586,14 +804,23 @@ inline bool CreateWorldResources(ID3D11Device* device, WrvBackendState& state) {
   const uint32_t bounce_height = std::max(1u, state.grid[1] / kWrvAnisoMipDivisor);
   const uint32_t bounce_depth = std::max(1u, state.grid[2] / kWrvAnisoMipDivisor) * state.cascade_count;
 
+  HRESULT result = S_OK;
   state.albedo_tex = CreateTexture3D(device, DXGI_FORMAT_R32_UINT, width, height, depth, 1u,
-                                     D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE);
+                                     D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &result);
+  if (state.albedo_tex == nullptr) {
+    RecordInitFailure("albedo_tex", result);
+    return false;
+  }
   state.normal_tex = CreateTexture3D(device, DXGI_FORMAT_R32_UINT, width, height, depth, 1u,
-                                     D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE);
+                                     D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &result);
+  if (state.normal_tex == nullptr) {
+    RecordInitFailure("normal_tex", result);
+    return false;
+  }
   state.opacity_tex = CreateTexture3D(device, DXGI_FORMAT_R8_UNORM, width, height, depth, kWrvAnisoMipCount,
-                                      D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE);
-  if (state.albedo_tex == nullptr || state.normal_tex == nullptr || state.opacity_tex == nullptr) {
-    g_log_ring.Push(g_backend.frame_index, "wrv", "world texture creation failed");
+                                      D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &result);
+  if (state.opacity_tex == nullptr) {
+    RecordInitFailure("opacity_tex", result);
     return false;
   }
   if (FAILED(device->CreateShaderResourceView(state.albedo_tex, nullptr, &state.albedo_srv))
@@ -601,32 +828,51 @@ inline bool CreateWorldResources(ID3D11Device* device, WrvBackendState& state) {
       || FAILED(device->CreateShaderResourceView(state.normal_tex, nullptr, &state.normal_srv))
       || FAILED(device->CreateUnorderedAccessView(state.normal_tex, nullptr, &state.normal_uav))
       || FAILED(device->CreateShaderResourceView(state.opacity_tex, nullptr, &state.opacity_srv))) {
-    g_log_ring.Push(g_backend.frame_index, "wrv", "world view creation failed");
+    RecordInitFailure("tier_views", E_FAIL);
     return false;
   }
   for (uint32_t mip = 0u; mip < kWrvAnisoMipCount; ++mip) {
-    state.opacity_mip_uav[mip] = CreateTexture3DUav(device, state.opacity_tex, DXGI_FORMAT_R8_UNORM, mip);
-    state.opacity_mip_srv[mip] = CreateTexture3DSrv(device, state.opacity_tex, DXGI_FORMAT_R8_UNORM, mip);
-    if (state.opacity_mip_uav[mip] == nullptr || state.opacity_mip_srv[mip] == nullptr) return false;
+    state.opacity_mip_uav[mip] = CreateTexture3DUav(device, state.opacity_tex, DXGI_FORMAT_R8_UNORM, mip, &result);
+    if (state.opacity_mip_uav[mip] == nullptr) {
+      RecordInitFailure("opacity_mip_uav", result);
+      return false;
+    }
+    state.opacity_mip_srv[mip] = CreateTexture3DSrv(device, state.opacity_tex, DXGI_FORMAT_R8_UNORM, mip, &result);
+    if (state.opacity_mip_srv[mip] == nullptr) {
+      RecordInitFailure("opacity_mip_srv", result);
+      return false;
+    }
   }
 
   for (uint32_t face = 0u; face < kWrvFaceCount; ++face) {
     state.face_tex[face] = CreateTexture3D(device, DXGI_FORMAT_R32_UINT, width, height, depth, kWrvAnisoMipCount,
-                                           D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE);
+                                           D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &result);
+    if (state.face_tex[face] == nullptr) {
+      RecordInitFailure("face_tex", result);
+      return false;
+    }
     state.bounce_tex[face] = CreateTexture3D(device, DXGI_FORMAT_R32_UINT, bounce_width, bounce_height, bounce_depth,
-                                             1u, D3D11_BIND_SHADER_RESOURCE);
-    if (state.face_tex[face] == nullptr || state.bounce_tex[face] == nullptr) {
-      g_log_ring.Push(g_backend.frame_index, "wrv", std::format("face {} texture creation failed", face));
+                                             1u, D3D11_BIND_SHADER_RESOURCE, &result);
+    if (state.bounce_tex[face] == nullptr) {
+      RecordInitFailure("bounce_tex", result);
       return false;
     }
     if (FAILED(device->CreateShaderResourceView(state.face_tex[face], nullptr, &state.face_srv[face]))
         || FAILED(device->CreateShaderResourceView(state.bounce_tex[face], nullptr, &state.bounce_srv[face]))) {
+      RecordInitFailure("face_srv", E_FAIL);
       return false;
     }
     for (uint32_t mip = 0u; mip < kWrvAnisoMipCount; ++mip) {
-      state.face_mip_uav[face][mip] = CreateTexture3DUav(device, state.face_tex[face], DXGI_FORMAT_R32_UINT, mip);
-      state.face_mip_srv[face][mip] = CreateTexture3DSrv(device, state.face_tex[face], DXGI_FORMAT_R32_UINT, mip);
-      if (state.face_mip_uav[face][mip] == nullptr || state.face_mip_srv[face][mip] == nullptr) return false;
+      state.face_mip_uav[face][mip] = CreateTexture3DUav(device, state.face_tex[face], DXGI_FORMAT_R32_UINT, mip, &result);
+      if (state.face_mip_uav[face][mip] == nullptr) {
+        RecordInitFailure("face_mip_uav", result);
+        return false;
+      }
+      state.face_mip_srv[face][mip] = CreateTexture3DSrv(device, state.face_tex[face], DXGI_FORMAT_R32_UINT, mip, &result);
+      if (state.face_mip_srv[face][mip] == nullptr) {
+        RecordInitFailure("face_mip_srv", result);
+        return false;
+      }
     }
   }
 
@@ -642,8 +888,14 @@ inline bool CreateWorldResources(ID3D11Device* device, WrvBackendState& state) {
         .Usage = D3D11_USAGE_DEFAULT,
         .BindFlags = D3D11_BIND_RENDER_TARGET,
     };
-    if (FAILED(device->CreateTexture2D(&desc, nullptr, &state.dummy_tex))
-        || FAILED(device->CreateRenderTargetView(state.dummy_tex, nullptr, &state.dummy_rtv))) {
+    result = device->CreateTexture2D(&desc, nullptr, &state.dummy_tex);
+    if (FAILED(result)) {
+      RecordInitFailure("dummy_tex", result);
+      return false;
+    }
+    result = device->CreateRenderTargetView(state.dummy_tex, nullptr, &state.dummy_rtv);
+    if (FAILED(result)) {
+      RecordInitFailure("dummy_rtv", result);
       return false;
     }
   }
@@ -685,13 +937,14 @@ inline bool CreateScreenResources(ID3D11Device* device, uint32_t depth_w, uint32
       .Usage = D3D11_USAGE_DEFAULT,
       .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
   };
-  if (FAILED(device->CreateTexture2D(&radiance_desc, nullptr, &state.radiance_tex))
-      || FAILED(device->CreateShaderResourceView(state.radiance_tex, nullptr, &state.radiance_srv))
-      || FAILED(device->CreateUnorderedAccessView(state.radiance_tex, nullptr, &state.radiance_uav))
-      || FAILED(device->CreateTexture2D(&debug_desc, nullptr, &state.debug_tex))
-      || FAILED(device->CreateShaderResourceView(state.debug_tex, nullptr, &state.debug_srv))
-      || FAILED(device->CreateUnorderedAccessView(state.debug_tex, nullptr, &state.debug_uav))) {
-    g_log_ring.Push(g_backend.frame_index, "wrv", "screen target creation failed");
+  HRESULT result = device->CreateTexture2D(&radiance_desc, nullptr, &state.radiance_tex);
+  if (SUCCEEDED(result)) result = device->CreateShaderResourceView(state.radiance_tex, nullptr, &state.radiance_srv);
+  if (SUCCEEDED(result)) result = device->CreateUnorderedAccessView(state.radiance_tex, nullptr, &state.radiance_uav);
+  if (SUCCEEDED(result)) result = device->CreateTexture2D(&debug_desc, nullptr, &state.debug_tex);
+  if (SUCCEEDED(result)) result = device->CreateShaderResourceView(state.debug_tex, nullptr, &state.debug_srv);
+  if (SUCCEEDED(result)) result = device->CreateUnorderedAccessView(state.debug_tex, nullptr, &state.debug_uav);
+  if (FAILED(result)) {
+    RecordInitFailure("screen_targets", result);
     ReleaseScreenResources(state);
     return false;
   }
@@ -742,18 +995,27 @@ inline bool EnsureWorldResources(ID3D11Device* device, uint32_t tier) {
   ReleaseAll(state);
   if (tier == 0u) return false;
   state.tier = tier;
+  state.backend_reason = WrvReasonCode::NONE;
+  state.backend_status = "off";
   ConfigureTier(tier, state);
-  if (!EnsureSharedPipeline(device)) {
-    g_log_ring.Push(g_backend.frame_index, "wrv", "pipeline creation failed");
+  bool created = EnsureSharedPipeline(device);
+  if (!created) {
+    if (state.backend_reason == WrvReasonCode::NONE) RecordInitFailure("pipeline", E_FAIL);
+  } else {
+    created = CreateWorldResources(device, state);
+  }
+  if (!created) {
+    // ReleaseAll clears the published status, so keep the failure latched across it.
+    const WrvReasonCode reason = state.backend_reason;
+    const std::string status = state.backend_status;
     ReleaseAll(state);
     state.failed_tier = tier;
+    state.backend_reason = reason;
+    state.backend_status = status;
     return false;
   }
-  if (!CreateWorldResources(device, state)) {
-    ReleaseAll(state);
-    state.failed_tier = tier;
-    return false;
-  }
+  state.backend_reason = WrvReasonCode::NONE;
+  state.backend_status = "ok";
   return true;
 }
 
@@ -764,6 +1026,19 @@ inline void UploadClipmapConstants(ID3D11DeviceContext* context);
 
 inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camera_pos[3]) {
   WrvBackendState& state = g_backend;
+  // A jump of the same magnitude that wipes the lamp cache also invalidates every cached static draw at once.
+  bool teleport = !state.clipmap_camera_valid;
+  if (state.clipmap_camera_valid) {
+    const float dx = camera_pos[0] - state.clipmap_camera[0];
+    const float dy = camera_pos[1] - state.clipmap_camera[1];
+    const float dz = camera_pos[2] - state.clipmap_camera[2];
+    teleport = std::sqrt(dx * dx + dy * dy + dz * dz) >= kWrvLampWipeMeters;
+  }
+  state.clipmap_camera[0] = camera_pos[0];
+  state.clipmap_camera[1] = camera_pos[1];
+  state.clipmap_camera[2] = camera_pos[2];
+  state.clipmap_camera_valid = true;
+
   bool moved = false;
   int32_t delta[kMaxWrvCascades][3] = {};
   bool cascade_moved[kMaxWrvCascades] = {};
@@ -790,8 +1065,34 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
     // erases still-visible voxels and leaves the newly exposed band stale.
     for (uint32_t axis = 0u; axis < 3u; ++axis) state.origin[cascade][axis] = desired[axis];
   }
+  if (!moved && !teleport) return;
+
+  // Every origin step re-queues the static set for a new epoch. M1 has no CPU-side per-draw world bounds, so it cannot
+  // tell which casters touch the newly exposed band; the wave budgets in kSteady*/kBurst* drain the set over several
+  // frames instead of clearing the cache outright and stalling one frame. A steady camera re-issues nothing.
+  state.clipmap_epoch += 1u;
+  if (teleport) {
+    state.captured_epoch.clear();
+    state.recapture_wave_active = true;
+    state.recapture_burst = true;
+    state.recapture_pending = false;
+  } else if (state.recapture_wave_active) {
+    state.recapture_pending = true;
+  } else {
+    state.recapture_wave_active = true;
+    state.recapture_burst = false;
+    state.recapture_pending = false;
+  }
+  // Keys captured four epochs ago can never be a hit again, so the map is pruned only once it grows past the cap.
+  if (state.captured_epoch.size() > kMaxCapturedEpochEntries) {
+    std::erase_if(state.captured_epoch, [epoch = state.clipmap_epoch](const auto& entry) {
+      return entry.second + 4u < epoch;
+    });
+  }
   if (!moved) return;
 
+  SavedComputeState saved_compute;
+  saved_compute.Save(context);
   UploadClipmapConstants(context);
   ID3D11Buffer* clipmap = state.clipmap_cb;
   context->CSSetConstantBuffers(11u, 1u, &clipmap);
@@ -831,7 +1132,7 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
         std::array<ID3D11UnorderedAccessView*, 2> uavs = {state.albedo_uav, state.normal_uav};
         context->CSSetUnorderedAccessViews(0u, 2u, uavs.data(), nullptr);
         context->Dispatch(groups_x, groups_y, groups_z);
-        context->CSSetUnorderedAccessViews(0u, 2u, nullptr, nullptr);
+        context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
       }
       // Mode 1: six faces plus opacity at u0..u6.
       {
@@ -844,19 +1145,13 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
           context->Unmap(state.pass_cb, 0u);
           context->CSSetUnorderedAccessViews(0u, 7u, uavs.data(), nullptr);
           context->Dispatch(groups_x, groups_y, groups_z);
-          context->CSSetUnorderedAccessViews(0u, 7u, nullptr, nullptr);
+          context->CSSetUnorderedAccessViews(0u, 7u, kNullUavs, nullptr);
         }
       }
     }
   }
-  context->CSSetConstantBuffers(11u, 1u, nullptr);
-
-  // Every origin step invalidates all cached static draws. M1 has no CPU-side per-draw world bounds, so it cannot tell
-  // which casters touch the newly exposed band and must re-queue the whole static set; the per-frame reissue budget in
-  // kMaxReissuesPerFrame / kMaxReissueTrianglesPerFrame is sized so a Kai exterior drains in one or two frames instead
-  // of falling behind the walk. A steady camera re-issues nothing.
-  state.clipmap_epoch += 1u;
-  state.captured_epoch.clear();
+  context->CSSetConstantBuffers(11u, 1u, kNullCbs);
+  saved_compute.Restore(context);
 }
 
 inline void UploadClipmapConstants(ID3D11DeviceContext* context) {
@@ -1098,10 +1393,16 @@ inline void IssueVoxelizerDraw(ID3D11DeviceContext* context, const internal::Dra
   context->RSSetState(saved_rasterizer);
   context->RSSetScissorRects(saved_scissor_count, saved_scissors.data());
   context->RSSetViewports(saved_viewport_count, saved_viewports.data());
-  context->OMSetRenderTargetsAndUnorderedAccessViews(saved_rtv_slot_count,
-                                                     saved_rtv_slot_count != 0u ? saved_rtvs.data() : nullptr,
-                                                     saved_dsv, 0u, static_cast<UINT>(saved_uavs.size()),
-                                                     saved_uavs.data(), nullptr);
+  // D3D11 requires OM UAV slots to start at or above the RTV count, so the saved views are restored at that offset.
+  const UINT saved_uav_slot = saved_rtv_slot_count;
+  const UINT saved_uav_count = static_cast<UINT>(saved_uavs.size()) - saved_uav_slot;
+  if (saved_uav_count == 0u) {
+    context->OMSetRenderTargets(saved_rtv_slot_count, saved_rtvs.data(), saved_dsv);
+  } else {
+    context->OMSetRenderTargetsAndUnorderedAccessViews(saved_rtv_slot_count, saved_rtvs.data(), saved_dsv,
+                                                       saved_uav_slot, saved_uav_count,
+                                                       saved_uavs.data() + saved_uav_slot, nullptr);
+  }
   context->PSSetShader(saved_ps, nullptr, 0u);
   context->GSSetShader(saved_gs, nullptr, 0u);
   if (context1 != nullptr) {
@@ -1318,26 +1619,41 @@ inline void BindComputeConstants(ID3D11DeviceContext* context, ID3D11Buffer* sce
   }
 }
 
-inline void RunVoxelPasses(ID3D11DeviceContext* context, ID3D11ShaderResourceView* color,
-                           ID3D11ShaderResourceView* mrt0, ID3D11ShaderResourceView* mrt1,
-                           ID3D11ShaderResourceView* depth, ID3D11ShaderResourceView* deferred,
-                           ID3D11ShaderResourceView* lamps, ID3D11ShaderResourceView* lamp_tiles,
-                           ID3D11ShaderResourceView* csm, ID3D11Buffer* scene_cb) {
+// Lighting-draw inputs, already mapped onto the registers wrv_radiance.cs_5_0.hlsl declares (t0..t9). Slots a profile
+// does not use stay null.
+struct WrvLightingInputs {
+  ID3D11ShaderResourceView* color = nullptr;
+  ID3D11ShaderResourceView* mrt0 = nullptr;
+  ID3D11ShaderResourceView* mrt1 = nullptr;
+  ID3D11ShaderResourceView* mrt2 = nullptr;
+  ID3D11ShaderResourceView* depth = nullptr;
+  ID3D11ShaderResourceView* deferred = nullptr;
+  ID3D11ShaderResourceView* shadow = nullptr;
+  ID3D11ShaderResourceView* lamps = nullptr;
+  ID3D11ShaderResourceView* lamp_tiles = nullptr;
+  ID3D11ShaderResourceView* csm = nullptr;
+  ID3D11Buffer* scene_cb = nullptr;
+};
+
+inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs& inputs, uint32_t profile) {
   WrvBackendState& state = g_backend;
 
   // Radiance.
   {
     PassBegin(context, kPassRadiance);
-    std::array<ID3D11ShaderResourceView*, 8> srvs = {color, mrt0, mrt1, depth, deferred, lamps, lamp_tiles, csm};
+    std::array<ID3D11ShaderResourceView*, 10> srvs = {
+        inputs.color, inputs.mrt0, inputs.mrt1, inputs.mrt2, inputs.depth,
+        inputs.deferred, inputs.shadow, inputs.lamps, inputs.lamp_tiles, inputs.csm};
     std::array<ID3D11ShaderResourceView*, 6> faces = {state.bounce_srv[0], state.bounce_srv[1], state.bounce_srv[2],
                                                        state.bounce_srv[3], state.bounce_srv[4], state.bounce_srv[5]};
-    context->CSSetShaderResources(0u, 8u, srvs.data());
+    context->CSSetShaderResources(0u, 10u, srvs.data());
     context->CSSetShaderResources(10u, 6u, faces.data());
-    BindComputeConstants(context, scene_cb);
+    BindComputeConstants(context, inputs.scene_cb);
     WrvPassCb radiance_pass = {};
     radiance_pass.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
     UploadPassConstants(context, radiance_pass);
-    const float constants[4] = {2.f, 0.70f, 32.f, 0.f};
+    // c3 tells the shader which executable's G-buffer decode to use (0 Sora 1st, 1 Sora 2nd, 2 Kai).
+    const float constants[4] = {2.f, 0.70f, 32.f, static_cast<float>(profile)};
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (SUCCEEDED(context->Map(state.radiance_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
       std::memcpy(mapped.pData, constants, sizeof(constants));
@@ -1348,18 +1664,18 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, ID3D11ShaderResourceVie
       context->CSSetShader(state.radiance_cs, nullptr, 0u);
       context->CSSetUnorderedAccessViews(0u, 1u, &state.radiance_uav, nullptr);
       context->Dispatch(CeilDiv(state.radiance_w, 8u), CeilDiv(state.radiance_h, 8u), 1u);
-      context->CSSetUnorderedAccessViews(0u, 1u, nullptr, nullptr);
-      context->CSSetSamplers(0u, 1u, nullptr);
+      context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+      context->CSSetSamplers(0u, 1u, kNullSamplers);
     }
-    context->CSSetShaderResources(0u, 8u, nullptr);
-    context->CSSetShaderResources(10u, 6u, nullptr);
+    context->CSSetShaderResources(0u, 10u, kNullSrvs);
+    context->CSSetShaderResources(10u, 6u, kNullSrvs);
     PassEnd(context, kPassRadiance);
   }
 
   // Inject: 8 UAVs, u0/u1 tier+normal, u2..u7 faces.
   {
     PassBegin(context, kPassInject);
-    std::array<ID3D11ShaderResourceView*, 4> srvs = {depth, mrt0, color, state.radiance_srv};
+    std::array<ID3D11ShaderResourceView*, 4> srvs = {inputs.depth, inputs.mrt0, inputs.color, state.radiance_srv};
     std::array<ID3D11UnorderedAccessView*, 8> uavs = {
         state.albedo_uav, state.normal_uav, state.face_mip_uav[0][0], state.face_mip_uav[1][0],
         state.face_mip_uav[2][0], state.face_mip_uav[3][0], state.face_mip_uav[4][0], state.face_mip_uav[5][0]};
@@ -1367,12 +1683,12 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, ID3D11ShaderResourceVie
     pass.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
     UploadPassConstants(context, pass);
     context->CSSetShaderResources(0u, 4u, srvs.data());
-    BindComputeConstants(context, scene_cb);
+    BindComputeConstants(context, inputs.scene_cb);
     context->CSSetShader(state.inject_cs, nullptr, 0u);
     context->CSSetUnorderedAccessViews(0u, 8u, uavs.data(), nullptr);
     context->Dispatch(CeilDiv(state.screen_w, 8u), CeilDiv(state.screen_h, 8u), 1u);
-    context->CSSetUnorderedAccessViews(0u, 8u, nullptr, nullptr);
-    context->CSSetShaderResources(0u, 4u, nullptr);
+    context->CSSetUnorderedAccessViews(0u, 8u, kNullUavs, nullptr);
+    context->CSSetShaderResources(0u, 4u, kNullSrvs);
     PassEnd(context, kPassInject);
   }
 
@@ -1404,9 +1720,9 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, ID3D11ShaderResourceVie
       context->Dispatch(CeilDiv(state.grid[0], 8u), CeilDiv(state.grid[1], 8u), count);
       state.relight_cursor[cascade] = (start + count) % state.grid[2];
     }
-    context->CSSetUnorderedAccessViews(0u, 7u, nullptr, nullptr);
-    context->CSSetShaderResources(0u, 4u, nullptr);
-    context->CSSetShaderResources(10u, 6u, nullptr);
+    context->CSSetUnorderedAccessViews(0u, 7u, kNullUavs, nullptr);
+    context->CSSetShaderResources(0u, 4u, kNullSrvs);
+    context->CSSetShaderResources(10u, 6u, kNullSrvs);
     PassEnd(context, kPassRelight);
   }
 
@@ -1435,8 +1751,8 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, ID3D11ShaderResourceVie
           const uint32_t height = std::max(1u, state.grid[1] >> mip);
           const uint32_t depth = std::max(1u, state.grid[2] >> mip);
           context->Dispatch(CeilDiv(width, 4u), CeilDiv(height, 4u), CeilDiv(depth, 4u));
-          context->CSSetUnorderedAccessViews(0u, 2u, nullptr, nullptr);
-          context->CSSetShaderResources(0u, 2u, nullptr);
+          context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
+          context->CSSetShaderResources(0u, 2u, kNullSrvs);
         }
       }
     }
@@ -1456,12 +1772,11 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, ID3D11ShaderResourceVie
   }
 }
 
-inline void RunDebugPass(ID3D11DeviceContext* context, ID3D11ShaderResourceView* depth, ID3D11Buffer* scene_cb,
-                         uint32_t view) {
+inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& inputs, uint32_t view) {
   WrvBackendState& state = g_backend;
   if (view == 0u) return;
   std::array<ID3D11ShaderResourceView*, 6> first = {state.albedo_srv, state.normal_srv, state.opacity_srv,
-                                                    depth, state.radiance_srv, state.octant_srv};
+                                                    inputs.depth, state.radiance_srv, state.octant_srv};
   std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                     state.face_srv[3], state.face_srv[4], state.face_srv[5]};
   WrvPassCb pass = {};
@@ -1470,18 +1785,17 @@ inline void RunDebugPass(ID3D11DeviceContext* context, ID3D11ShaderResourceView*
   UploadPassConstants(context, pass);
   context->CSSetShaderResources(0u, 6u, first.data());
   context->CSSetShaderResources(10u, 6u, faces.data());
-  BindComputeConstants(context, scene_cb);
+  BindComputeConstants(context, inputs.scene_cb);
   context->CSSetShader(state.debug_cs, nullptr, 0u);
   context->CSSetUnorderedAccessViews(0u, 1u, &state.debug_uav, nullptr);
   context->Dispatch(CeilDiv(state.screen_w, 8u), CeilDiv(state.screen_h, 8u), 1u);
-  context->CSSetUnorderedAccessViews(0u, 1u, nullptr, nullptr);
-  context->CSSetShaderResources(0u, 6u, nullptr);
-  context->CSSetShaderResources(10u, 6u, nullptr);
+  context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+  context->CSSetShaderResources(0u, 6u, kNullSrvs);
+  context->CSSetShaderResources(10u, 6u, kNullSrvs);
 }
 
 inline float* TimingField(WrvPassTimings& timings, uint32_t pass) {
   switch (pass) {
-    case kPassVoxelize: return &timings.voxelize_ms;
     case kPassRadiance: return &timings.radiance_ms;
     case kPassInject: return &timings.inject_ms;
     case kPassRelight: return &timings.relight_ms;
@@ -1490,7 +1804,14 @@ inline float* TimingField(WrvPassTimings& timings, uint32_t pass) {
   }
 }
 
-inline bool IsKaiLightingHash(uint32_t hash) { return hash == 0x430ED091u || hash == 0xF6C55E5Fu; }
+inline bool IsSupportedLightingHash(WrvGameProfile profile, uint32_t hash) {
+  switch (profile) {
+    case WrvGameProfile::Kai: return hash == 0x430ED091u || hash == 0xF6C55E5Fu;
+    case WrvGameProfile::Sora1st: return hash == 0xFDAAF80Eu;
+    case WrvGameProfile::Sora2nd: return hash == 0xCA3D8596u;
+    default: return false;
+  }
+}
 
 inline ID3D11DeviceContext* GetImmediateContext(reshade::api::command_list* cmd_list) {
   auto* device = cmd_list->get_device();
@@ -1552,16 +1873,21 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
   const uint64_t key = ComputeStaticKey(context, call, vertex.hash, source_tag);
   const bool first_this_frame = state.frame_keys.insert(key).second;
   if (!first_this_frame) {
-    if (shadow) state.total_shadow_dedup += 1u;
+    if (shadow) {
+      state.frame_shadow_dedup_hits += 1u;
+      state.total_shadow_dedup += 1u;
+    }
     return;
   }
   const auto captured = state.captured_epoch.find(key);
   if (captured != state.captured_epoch.end() && captured->second == state.clipmap_epoch) {
+    state.frame_cache_hits += 1u;
     state.total_cache_hits += 1u;
     return;
   }
 
-  uint64_t triangles = kIndirectTriangleEstimate;
+  // Only a direct draw has a CPU-side primitive count; an indirect draw is charged to its own draw cap instead.
+  uint64_t triangles = 0u;
   if (!call.indirect) {
     const D3D11_PRIMITIVE_TOPOLOGY topology = [context]() {
       D3D11_PRIMITIVE_TOPOLOGY value = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -1573,10 +1899,27 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
         : (call.count >= 3u ? static_cast<uint64_t>(call.count) - 2u : 0u);
     triangles = primitives * call.instance_count;
   }
-  if (state.frame_reissues >= kMaxReissuesPerFrame
-      || (state.frame_reissue_triangles != 0u
-          && state.frame_reissue_triangles + triangles > kMaxReissueTrianglesPerFrame)) {
+  const bool burst = state.recapture_wave_active && state.recapture_burst;
+  const uint32_t draw_cap = burst ? kBurstReissuesPerFrame : kSteadyReissuesPerFrame;
+  const uint32_t indirect_cap = burst ? kBurstIndirectReissuesPerFrame : kSteadyIndirectReissuesPerFrame;
+  const uint64_t triangle_cap = burst ? kBurstReissueTrianglesPerFrame : kSteadyReissueTrianglesPerFrame;
+  if (state.frame_reissues >= draw_cap) {
+    state.recapture_pending = true;
     return;
+  }
+  if (call.indirect && state.frame_indirect_reissues >= indirect_cap) {
+    state.recapture_pending = true;
+    return;
+  }
+  // Exactly one oversized single-draw exemption per frame keeps one huge mesh from starving the wave entirely; any
+  // further oversized draw is deferred to the next frame.
+  bool oversized = false;
+  if (!call.indirect && state.frame_reissue_triangles + triangles > triangle_cap) {
+    if (state.frame_reissues != 0u) {
+      state.recapture_pending = true;
+      return;
+    }
+    oversized = true;
   }
   if (!AdmitVoxelizerDraw(context)) return;
 
@@ -1586,18 +1929,63 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
     if (scene_cb == nullptr) return;
   }
 
-  // Bracket the reissued draw so the sample covers voxelizer work and not the game commands around it. Only the first
-  // reissue of a frame is sampled: a single query triple cannot hold more than one pending sample, so this is a
-  // per-draw sample reported as voxelize_draw, not a pass total. Accumulating every reissue needs a query pool (M2).
-  PassBegin(context, kPassVoxelize);
+  // Voxelizer GPU timing: the first admitted reissue of a frame takes a free in-flight slot and starts its disjoint;
+  // every reissue then adds a begin/end timestamp pair, so the report reads a real per-frame pass total instead of one
+  // draw's sample.
+  if (state.voxelize_timing_active >= kWrvVoxelizeTimingSlots) {
+    ID3D11Device* device = nullptr;
+    context->GetDevice(&device);
+    const D3D11_QUERY_DESC disjoint_desc = {.Query = D3D11_QUERY_TIMESTAMP_DISJOINT, .MiscFlags = 0u};
+    for (uint32_t index = 0u; device != nullptr && index < kWrvVoxelizeTimingSlots; ++index) {
+      WrvBackendState::VoxelizeTimingSlot& slot = state.voxelize_timings[index];
+      if (slot.open || slot.pending) continue;
+      if (slot.disjoint == nullptr && FAILED(device->CreateQuery(&disjoint_desc, &slot.disjoint))) {
+        slot.disjoint = nullptr;
+        continue;
+      }
+      slot.sample_count = 0u;
+      context->Begin(slot.disjoint);
+      slot.open = true;
+      state.voxelize_timing_active = index;
+      break;
+    }
+    if (device != nullptr) device->Release();
+  }
+  ID3D11Query* timestamp_begin = nullptr;
+  ID3D11Query* timestamp_end = nullptr;
+  WrvBackendState::VoxelizeTimingSlot* timing_slot = nullptr;
+  if (state.voxelize_timing_active < kWrvVoxelizeTimingSlots) {
+    timing_slot = &state.voxelize_timings[state.voxelize_timing_active];
+    if (timing_slot->sample_count < kWrvVoxelizeTimingMaxSamples) {
+      ID3D11Device* device = nullptr;
+      context->GetDevice(&device);
+      if (device != nullptr) {
+        const D3D11_QUERY_DESC timestamp_desc = {.Query = D3D11_QUERY_TIMESTAMP, .MiscFlags = 0u};
+        if (timing_slot->begin[timing_slot->sample_count] == nullptr) {
+          device->CreateQuery(&timestamp_desc, &timing_slot->begin[timing_slot->sample_count]);
+        }
+        if (timing_slot->end[timing_slot->sample_count] == nullptr) {
+          device->CreateQuery(&timestamp_desc, &timing_slot->end[timing_slot->sample_count]);
+        }
+        device->Release();
+      }
+      timestamp_begin = timing_slot->begin[timing_slot->sample_count];
+      timestamp_end = timing_slot->end[timing_slot->sample_count];
+    }
+  }
+  if (timestamp_begin != nullptr) context->End(timestamp_begin);
   IssueVoxelizerDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb);
-  PassEnd(context, kPassVoxelize);
+  if (timestamp_end != nullptr) context->End(timestamp_end);
+  if (timestamp_begin != nullptr && timestamp_end != nullptr) timing_slot->sample_count += 1u;
   if (scene_cb != nullptr) scene_cb->Release();
 
   state.captured_epoch.insert_or_assign(key, state.clipmap_epoch);
   state.frame_reissues += 1u;
-  state.frame_reissue_triangles += triangles;
+  state.frame_reissue_triangles = std::min(state.frame_reissue_triangles + triangles, triangle_cap);
+  state.frame_uncaptured_seen += 1u;
+  if (oversized) state.frame_oversized_reissues += 1u;
   if (call.indirect) {
+    state.frame_indirect_reissues += 1u;
     state.total_reissue_indirect += 1u;
   } else {
     state.total_reissue_direct += 1u;
@@ -1606,7 +1994,8 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
 
 inline void RunLightingPasses(ID3D11DeviceContext* context, uint32_t ps_hash) {
   WrvBackendState& state = g_backend;
-  if (!IsKaiLightingHash(ps_hash) || state.radiance_tex == nullptr || state.albedo_tex == nullptr) {
+  if (!IsSupportedLightingHash(g_game_profile, ps_hash) || state.radiance_tex == nullptr
+      || state.albedo_tex == nullptr) {
     if (g_flag_debug_bound != nullptr) *g_flag_debug_bound = 0.f;
     UnbindDebug(context);
     return;
@@ -1619,50 +2008,97 @@ inline void RunLightingPasses(ID3D11DeviceContext* context, uint32_t ps_hash) {
     context->PSGetShaderResources(reg, 1u, &view);
     return view;
   };
-  ID3D11ShaderResourceView* color = fetch(0u);
-  ID3D11ShaderResourceView* mrt0 = fetch(1u);
-  ID3D11ShaderResourceView* mrt1 = fetch(2u);
-  ID3D11ShaderResourceView* depth = depth_register_valid ? fetch(depth_register) : nullptr;
-  ID3D11ShaderResourceView* deferred = fetch(5u);
-  ID3D11ShaderResourceView* lamps = fetch(11u);
-  ID3D11ShaderResourceView* lamp_tiles = fetch(12u);
-  ID3D11ShaderResourceView* csm = fetch(16u);
-  ID3D11Buffer* scene_cb = nullptr;
-  context->PSGetConstantBuffers(falcom_world::contract::kSceneCbSlot, 1u, &scene_cb);
+  // Each profile's lighting pixel shader binds the shared inputs at different registers; the fetch below is the only
+  // place those game-specific slots are spelled out.
+  WrvLightingInputs inputs = {};
+  inputs.color = fetch(0u);
+  inputs.mrt0 = fetch(1u);
+  inputs.mrt1 = fetch(2u);
+  inputs.depth = depth_register_valid ? fetch(depth_register) : nullptr;
+  inputs.lamps = fetch(11u);
+  inputs.lamp_tiles = fetch(12u);
+  context->PSGetConstantBuffers(falcom_world::contract::kSceneCbSlot, 1u, &inputs.scene_cb);
+  switch (g_game_profile) {
+    case WrvGameProfile::Kai:
+      inputs.deferred = fetch(5u);
+      inputs.csm = fetch(16u);
+      break;
+    case WrvGameProfile::Sora1st:
+      inputs.mrt2 = fetch(3u);
+      inputs.deferred = fetch(6u);
+      inputs.shadow = fetch(9u);
+      break;
+    case WrvGameProfile::Sora2nd:
+      inputs.mrt2 = fetch(3u);
+      inputs.deferred = fetch(6u);
+      inputs.shadow = fetch(7u);
+      break;
+    default:
+      break;
+  }
 
-  const bool inputs_ready = color != nullptr && mrt0 != nullptr && mrt1 != nullptr && depth != nullptr
-      && deferred != nullptr && lamps != nullptr && lamp_tiles != nullptr && csm != nullptr && scene_cb != nullptr;
-  if (!inputs_ready) {
-    static bool logged = false;
-    if (!logged) {
-      logged = true;
-      g_log_ring.Push(state.frame_index, "wrv",
-                      std::format("lighting inputs incomplete color={} mrt0={} mrt1={} depth={} deferred={} "
-                                  "lamps={} tiles={} csm={} scene={}",
-                                  color != nullptr, mrt0 != nullptr, mrt1 != nullptr, depth != nullptr,
-                                  deferred != nullptr, lamps != nullptr, lamp_tiles != nullptr, csm != nullptr,
-                                  scene_cb != nullptr));
-    }
-    if (g_flag_debug_bound != nullptr) *g_flag_debug_bound = 0.f;
-    UnbindDebug(context);
-    for (ID3D11ShaderResourceView* view : {color, mrt0, mrt1, depth, deferred, lamps, lamp_tiles, csm}) {
+  const auto release_inputs = [](WrvLightingInputs& views) {
+    for (ID3D11ShaderResourceView* view : {views.color, views.mrt0, views.mrt1, views.mrt2, views.depth, views.deferred,
+                                           views.shadow, views.lamps, views.lamp_tiles, views.csm}) {
       if (view != nullptr) view->Release();
     }
-    if (scene_cb != nullptr) scene_cb->Release();
+    if (views.scene_cb != nullptr) views.scene_cb->Release();
+  };
+
+  std::string missing;
+  const auto require = [&missing](ID3D11ShaderResourceView* view, const char* name) {
+    if (view != nullptr) return;
+    if (!missing.empty()) missing += ',';
+    missing += name;
+  };
+  require(inputs.color, "color");
+  require(inputs.mrt0, "mrt0");
+  require(inputs.mrt1, "mrt1");
+  require(inputs.depth, "depth");
+  require(inputs.lamps, "lamps");
+  require(inputs.lamp_tiles, "tiles");
+  switch (g_game_profile) {
+    case WrvGameProfile::Kai:
+      require(inputs.deferred, "deferred");
+      require(inputs.csm, "csm");
+      break;
+    case WrvGameProfile::Sora1st:
+    case WrvGameProfile::Sora2nd:
+      require(inputs.mrt2, "mrt2");
+      require(inputs.deferred, "deferred");
+      require(inputs.shadow, "shadow");
+      break;
+    default:
+      break;
+  }
+  if (missing.empty() && inputs.scene_cb == nullptr) missing = "scene_cb";
+  if (!missing.empty()) {
+    const std::string status = std::format("lighting_inputs_incomplete:{}", missing);
+    if (state.backend_status != status) g_log_ring.Push(state.frame_index, "wrv", status);
+    state.backend_reason = WrvReasonCode::LIGHTING_INPUTS_INCOMPLETE;
+    state.backend_status = status;
+    if (g_flag_debug_bound != nullptr) *g_flag_debug_bound = 0.f;
+    UnbindDebug(context);
+    release_inputs(inputs);
     return;
   }
+  state.backend_reason = WrvReasonCode::NONE;
+  state.backend_status = "ok";
 
   SampleLampBuffer(context);
   UploadLampTable(context);
   UploadClipmapConstants(context);
-  RunVoxelPasses(context, color, mrt0, mrt1, depth, deferred, lamps, lamp_tiles, csm, scene_cb);
 
-  const uint32_t debug_view = static_cast<uint32_t>(std::clamp(
-      static_cast<int>(std::lround(std::isfinite(g_debug_view) ? g_debug_view : 0.f)), 0,
-      static_cast<int>(WrvDebugView::COUNT) - 1));
+  SavedComputeState saved_compute;
+  saved_compute.Save(context);
+  RunVoxelPasses(context, inputs, static_cast<uint32_t>(g_game_profile) - 1u);
+  const uint32_t debug_view = RequestedDebugView();
+  RunDebugPass(context, inputs, debug_view);
+  // Restoring the game's compute bindings also unbinds debug_uav, which the debug texture is about to be bound as t53.
+  saved_compute.Restore(context);
+
   ID3D11ShaderResourceView* null_view = nullptr;
   if (debug_view != 0u) {
-    RunDebugPass(context, depth, scene_cb, debug_view);
     context->PSSetShaderResources(53u, 1u, &state.debug_srv);
     state.t53_bound = true;
   } else {
@@ -1673,10 +2109,7 @@ inline void RunLightingPasses(ID3D11DeviceContext* context, uint32_t ps_hash) {
   if (g_flag_debug_view != nullptr) *g_flag_debug_view = static_cast<float>(debug_view);
   if (g_flag_debug_bound != nullptr) *g_flag_debug_bound = debug_view != 0u ? 1.f : 0.f;
 
-  for (ID3D11ShaderResourceView* view : {color, mrt0, mrt1, depth, deferred, lamps, lamp_tiles, csm}) {
-    if (view != nullptr) view->Release();
-  }
-  if (scene_cb != nullptr) scene_cb->Release();
+  release_inputs(inputs);
 }
 
 inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal::DrawCall& call) {
@@ -1694,6 +2127,11 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
       state.t53_bound = false;
     }
     state.failed_tier = 0u;
+    // Returning to Off clears every failure; an unsupported game's reason is re-latched by DesiredTier each draw.
+    if (EffectiveTier() == 0u) {
+      state.backend_reason = WrvReasonCode::NONE;
+      state.backend_status = "off";
+    }
     if (g_flag_enabled != nullptr) *g_flag_enabled = 0.f;
     if (g_flag_debug_bound != nullptr) *g_flag_debug_bound = 0.f;
     return;
@@ -1718,7 +2156,20 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     state.frame_index = frame;
     state.frame_keys.clear();
     state.frame_reissues = 0u;
+    state.frame_indirect_reissues = 0u;
+    state.frame_oversized_reissues = 0u;
+    state.frame_cache_hits = 0u;
+    state.frame_shadow_dedup_hits = 0u;
     state.frame_reissue_triangles = 0u;
+    // A wave is done once a whole frame admitted no uncaptured draw; a wave requested while it ran starts next.
+    if (state.recapture_wave_active && state.frame_uncaptured_seen == 0u) {
+      state.recapture_wave_active = false;
+    }
+    if (!state.recapture_wave_active && state.recapture_pending) {
+      state.recapture_wave_active = true;
+      state.recapture_pending = false;
+    }
+    state.frame_uncaptured_seen = 0u;
     ClearFrameOctantMask(context);
     UpdateClipmapOrigins(context, render.camera_pos);
     UploadClipmapConstants(context);
@@ -1732,7 +2183,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   device->Release();
 
   uint32_t ps_hash = renodx::utils::state::GetCurrentShaderHash(cmd_list, reshade::api::pipeline_stage::pixel_shader);
-  if (IsKaiLightingHash(ps_hash)) {
+  if (IsSupportedLightingHash(g_game_profile, ps_hash)) {
     RunLightingPasses(context, ps_hash);
     return;
   }
@@ -1804,6 +2255,8 @@ inline void PollOctantReadback(ID3D11DeviceContext* context) {
 inline void PollPassTimings(ID3D11DeviceContext* context) {
   WrvBackendState& state = g_backend;
   for (uint32_t pass = 0u; pass < kPassCount; ++pass) {
+    // kPassVoxelize is measured by the per-draw pool below, not by a pass triple.
+    if (pass == kPassVoxelize) continue;
     const double measured = internal::QueryTriplePoll(context, &state.pass_timings[pass]);
     if (measured < 0.0) continue;
     float& field = *TimingField(state.timings, pass);
@@ -1811,13 +2264,49 @@ inline void PollPassTimings(ID3D11DeviceContext* context) {
   }
 }
 
+// Sums one frame slot's begin/end pairs into the voxelizer EMA. Slots are polled without flushing, so a result that is
+// still on the GPU simply waits for a later present.
+inline void PollVoxelizeTimings(ID3D11DeviceContext* context) {
+  WrvBackendState& state = g_backend;
+  for (WrvBackendState::VoxelizeTimingSlot& slot : state.voxelize_timings) {
+    if (!slot.pending) continue;
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint = {};
+    const HRESULT disjoint_result = context->GetData(slot.disjoint, &disjoint, sizeof(disjoint),
+                                                     D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    if (disjoint_result == S_FALSE) continue;
+    slot.pending = false;
+    if (disjoint_result != S_OK || disjoint.Disjoint || disjoint.Frequency == 0u) {
+      slot.sample_count = 0u;
+      continue;
+    }
+    UINT64 total_ticks = 0u;
+    uint32_t samples = 0u;
+    for (uint32_t index = 0u; index < slot.sample_count; ++index) {
+      UINT64 begin = 0u;
+      UINT64 end = 0u;
+      if (context->GetData(slot.begin[index], &begin, sizeof(begin), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK
+          || context->GetData(slot.end[index], &end, sizeof(end), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK
+          || end <= begin) {
+        continue;
+      }
+      total_ticks += end - begin;
+      samples += 1u;
+    }
+    slot.sample_count = 0u;
+    if (samples == 0u) continue;
+    const double milliseconds = static_cast<double>(total_ticks) * 1000.0 / static_cast<double>(disjoint.Frequency);
+    state.timings.voxelize_ms = state.timings.voxelize_ms <= 0.f
+        ? static_cast<float>(milliseconds)
+        : state.timings.voxelize_ms * 0.9f + static_cast<float>(milliseconds) * 0.1f;
+  }
+}
+
 inline void PublishRuntimeStats() {
   WrvBackendState& state = g_backend;
   const std::unique_lock lock(g_runtime_stats.mutex);
-  g_runtime_stats.tier = state.tier;
-  g_runtime_stats.debug_view = static_cast<uint32_t>(std::clamp(
-      static_cast<int>(std::lround(std::isfinite(g_debug_view) ? g_debug_view : 0.f)), 0,
-      static_cast<int>(WrvDebugView::COUNT) - 1));
+  g_runtime_stats.tier =
+      state.backend_reason == WrvReasonCode::BACKEND_INIT_FAILED ? 0u : state.tier;
+  g_runtime_stats.debug_view = RequestedDebugView();
   g_runtime_stats.internal_depth_w = state.screen_w;
   g_runtime_stats.internal_depth_h = state.screen_h;
   g_runtime_stats.wrv_vram_bytes = state.vram_bytes;
@@ -1828,11 +2317,23 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.static_cache_hits = state.total_cache_hits;
   g_runtime_stats.static_shadow_dedup_hits = state.total_shadow_dedup;
   g_runtime_stats.lamp_cache_active = state.lamp_upload_count;
-  // total_ms belongs to WRV: it is the sum of the four passes measured as whole-frame passes. voxelize_ms is a
-  // one-draw sample (see the reissue path) and is deliberately excluded from this sum. The M0 frame total
-  // (g_render.total_ms) is a different measurement and must not overwrite it.
+  g_runtime_stats.frame_reissue_direct = state.frame_reissues - state.frame_indirect_reissues;
+  g_runtime_stats.frame_reissue_indirect = state.frame_indirect_reissues;
+  g_runtime_stats.frame_cache_hits = state.frame_cache_hits;
+  g_runtime_stats.frame_shadow_dedup_hits = state.frame_shadow_dedup_hits;
+  // Direct draws report their exact triangle count; an indirect draw has no CPU-side count, so the report charges the
+  // documented estimate per reissue. Neither value feeds the caps (see CaptureStaticDraw).
+  g_runtime_stats.frame_reissue_triangles = state.frame_reissue_triangles
+      + static_cast<uint64_t>(state.frame_indirect_reissues) * kIndirectTriangleEstimate;
+  g_runtime_stats.frame_oversized_reissues = state.frame_oversized_reissues;
+  g_runtime_stats.recapture_pending = state.recapture_pending;
+  g_runtime_stats.tier_implied_by_debug = RequestedQualityTier() == 0u && EffectiveTier() != 0u;
+  g_runtime_stats.backend_reason = state.backend_reason;
+  g_runtime_stats.backend_status = state.backend_status;
+  // total_ms belongs to WRV: it is the sum of the WRV passes. The M0 frame total (g_render.total_ms) is a different
+  // measurement and is published separately as frame_gpu_ms.
   WrvPassTimings timings = state.timings;
-  timings.total_ms = timings.radiance_ms + timings.inject_ms + timings.relight_ms + timings.mips_ms;
+  timings.total_ms = timings.voxelize_ms + timings.radiance_ms + timings.inject_ms + timings.relight_ms + timings.mips_ms;
   g_runtime_stats.timings = timings;
 }
 
@@ -1894,17 +2395,30 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     PublishRuntimeStats();
     return;
   }
-  if (queue == nullptr) return;
-  auto* immediate = queue->get_immediate_command_list();
-  if (immediate == nullptr) return;
-  auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(immediate->get_native()));  // NOLINT(performance-no-int-to-ptr)
-  if (context == nullptr) return;
   WrvBackendState& state = g_backend;
-  if (state.tier == 0u) return;
-
-  PollLampReadback(context);
-  PollOctantReadback(context);
-  PollPassTimings(context);
+  auto* immediate = queue != nullptr ? queue->get_immediate_command_list() : nullptr;
+  auto* context = immediate != nullptr
+      ? reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(immediate->get_native()))  // NOLINT(performance-no-int-to-ptr)
+      : nullptr;
+  if (context != nullptr && state.tier != 0u) {
+    if (state.voxelize_timing_active < kWrvVoxelizeTimingSlots) {
+      WrvBackendState::VoxelizeTimingSlot& slot = state.voxelize_timings[state.voxelize_timing_active];
+      context->End(slot.disjoint);
+      slot.open = false;
+      slot.pending = true;
+      state.voxelize_timing_active = kWrvVoxelizeTimingSlots;
+    } else if (state.frame_reissues == 0u) {
+      // Standing still re-issues nothing, so the last measured voxelizer time decays to a true zero.
+      state.timings.voxelize_ms *= 0.9f;
+      if (state.timings.voxelize_ms < 0.0005f) state.timings.voxelize_ms = 0.f;
+    }
+    PollLampReadback(context);
+    PollOctantReadback(context);
+    PollPassTimings(context);
+    PollVoxelizeTimings(context);
+  }
+  // A requested tier whose resources never came up (unsupported game or a failed creation) still publishes, with
+  // tier 0 plus the latched backend_reason/backend_status, instead of silently looking like Off.
   PublishRuntimeStats();
 }
 

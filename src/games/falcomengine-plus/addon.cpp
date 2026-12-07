@@ -17439,18 +17439,25 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
       reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_wrv::OnDrawOrDispatchIndirect);
       reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
-      reshade::register_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
-      reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
-      reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
-      // WRV M1 runs on Kai only: the backend owns every WRV GPU resource and releases all of them when Quality is Off.
-      falcom_wrv::backend::SetSupported(IsKai());
+      // WRV M1 runs on Kai, Sora 2nd and Sora 1st: the backend owns every WRV GPU resource, selects the executable's
+      // G-buffer decode by profile, and releases all of it when Quality is Off.
+      falcom_wrv::backend::SetGameProfile(
+          (IsKai() ? falcom_wrv::WrvGameProfile::Kai
+                   : (IsSora2nd() ? falcom_wrv::WrvGameProfile::Sora2nd
+                                  : (IsSora1st() ? falcom_wrv::WrvGameProfile::Sora1st
+                                                 : falcom_wrv::WrvGameProfile::Unsupported))));
       falcom_wrv::backend::SetShaderFlagTargets(&shader_injection.wrv_enabled, &shader_injection.wrv_debug_view,
                                                 &shader_injection.wrv_debug_bound);
       reshade::register_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
       reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
       reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
           falcom_wrv::backend::OnDrawOrDispatchIndirect);
+      // The backend publishes the runtime stats the M0 snapshot copies, so its present hook must run first: ReShade
+      // dispatches present subscribers in registration order.
       reshade::register_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
+      reshade::register_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+      reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
+      reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::backend::OnDestroyDevice);
       // HUD shaders: the companion's "hud" entries (games/falcomengine/addon.cpp).
       if (IsKai()) {
@@ -17502,6 +17509,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
       reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_wrv::OnDrawOrDispatchIndirect);
       reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
+      reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
       reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
       reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
       reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
@@ -17509,7 +17517,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
       reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
           falcom_wrv::backend::OnDrawOrDispatchIndirect);
-      reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
       reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::backend::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
       reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
@@ -18537,11 +18544,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .label = "WRV Quality",
         .section = "WRV",
         .tooltip = "Builds the shared world-space radiance volume. Off (default in M1) allocates nothing and changes no "
-                   "pixel. Low: 3 cascades at 0.30/0.60/1.20 m. Mid: 4 cascades at 0.25/0.50/1.00/2.00 m. High: 4 larger "
-                   "cascades at 0.20/0.40/0.80/1.60 m. Screen-space passes size from the internal depth, never the "
-                   "swapchain.",
+                   "pixel, except that a WRV Debug View implies Mid while it is selected. Low: 3 cascades at "
+                   "0.30/0.60/1.20 m. Mid: 4 cascades at 0.25/0.50/1.00/2.00 m. High: 4 larger cascades at "
+                   "0.20/0.40/0.80/1.60 m. Screen-space passes size from the internal depth, never the swapchain.",
         .labels = {"Off", "Low", "Mid", "High"},
-        .is_visible = []() { return IsKai(); },
+        .is_visible = wrv_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvDebugView",
@@ -18550,11 +18557,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 0.f,
         .label = "WRV Debug View",
         .section = "WRV",
-        .tooltip = "Replaces the Kai lighting output with a WRV debug image. The top-left compass paints this frame's "
-                   "voxelizer octant coverage (green) and the cumulative clipmap coverage (blue).",
+        .tooltip = "Replaces the lighting output with a WRV debug image on Kai, Sora 1st and Sora 2nd. Selecting a view "
+                   "while WRV Quality is Off temporarily activates Mid and allocates the volume; returning the view to "
+                   "Off with Quality still Off releases all of it. The top-left compass paints this frame's voxelizer "
+                   "octant coverage (green) and the cumulative clipmap coverage (blue).",
         .labels = {"Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip",
                    "Raymarch Volume"},
-        .is_visible = []() { return IsKai() && falcom_wrv::g_quality >= 0.5f; },
+        .is_visible = wrv_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvCopyReport",
@@ -18569,10 +18578,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           }
           uint64_t draws = 0u;
           float total_ms = 0.f;
+          std::string backend_status;
           {
             const std::shared_lock lock(falcom_wrv::g_wrv_snapshot.mutex);
             draws = falcom_wrv::g_wrv_snapshot.draws_observed;
             total_ms = falcom_wrv::g_wrv_snapshot.timings.total_ms;
+            backend_status = falcom_wrv::g_wrv_snapshot.census.backend_status;
           }
           const uint64_t copied_tick = falcom_wrv::g_copy_feedback_tick.load(std::memory_order_relaxed);
           ImGui::SameLine();
@@ -18582,11 +18593,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
             ImGui::TextDisabled("Observed %llu draws, WRV %.2f ms.",
                                 static_cast<unsigned long long>(draws), total_ms);
           }
+          // Anything other than the healthy states means WRV is not running as requested; say so instead of failing
+          // silently behind an Off-looking panel.
+          if (backend_status != "ok" && backend_status != "off") {
+            ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "WRV backend: %s", backend_status.c_str());
+          }
           return false;
         },
         .is_visible = [wrv_visible]() {
           return wrv_visible()
-              && (falcom_wrv::g_debug_log_enabled >= 0.5f || falcom_wrv::g_quality >= 0.5f);
+              && (falcom_wrv::g_debug_log_enabled >= 0.5f || falcom_wrv::EffectiveTier() != 0u);
         },
     });
   }

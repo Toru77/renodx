@@ -6,8 +6,10 @@
 // The ring buffer is the only WRV log. It is fixed size and lives in this
 // process only; nothing here may call renodx::utils::log or reshade::log.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <format>
 #include <shared_mutex>
@@ -21,6 +23,15 @@ enum class WrvTier : uint8_t {
   Low = 1,
   Mid = 2,
   High = 3,
+};
+
+// Supported executables. The backend and wrv_radiance select depth/material/shadow inputs by profile; Unsupported fails
+// loudly instead of silently leaving the tier at Off.
+enum class WrvGameProfile : uint8_t {
+  Unsupported = 0,
+  Sora1st = 1,
+  Sora2nd = 2,
+  Kai = 3,
 };
 
 enum class WrvAoMode : uint8_t {
@@ -96,6 +107,24 @@ static_assert(sizeof(WrvCachedLamp) == 32u, "WrvCachedLamp must match the religh
 inline float g_quality = 0.f;
 inline float g_debug_view = 0.f;
 
+inline uint32_t RequestedQualityTier() {
+  const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));
+  return static_cast<uint32_t>(std::clamp(tier, 0, static_cast<int>(WrvTier::High)));
+}
+
+inline uint32_t RequestedDebugView() {
+  const int view = static_cast<int>(std::lround(std::isfinite(g_debug_view) ? g_debug_view : 0.f));
+  return static_cast<uint32_t>(std::clamp(view, 0, static_cast<int>(WrvDebugView::COUNT) - 1));
+}
+
+// A debug view implies Mid so selecting a view with Quality Off renders immediately; returning the view to Off with
+// Quality still Off releases every WRV resource again. Backend support is enforced in wrv_backend.hpp.
+inline uint32_t EffectiveTier() {
+  const uint32_t tier = RequestedQualityTier();
+  if (tier != 0u) return tier;
+  return RequestedDebugView() != 0u ? static_cast<uint32_t>(WrvTier::Mid) : 0u;
+}
+
 enum class WrvReasonCode : uint8_t {
   NONE = 0,
   DEBUG_LOG_OFF,
@@ -108,6 +137,9 @@ enum class WrvReasonCode : uint8_t {
   LAMP_READBACK_UNAVAILABLE,
   SHADOW_AZIMUTH_UNAVAILABLE,
   LIGHTING_DEPTH_REGISTER_UNKNOWN,
+  BACKEND_UNSUPPORTED_GAME,
+  BACKEND_INIT_FAILED,
+  LIGHTING_INPUTS_INCOMPLETE,
   COUNT,
 };
 
@@ -124,6 +156,9 @@ inline const char* WrvReasonName(WrvReasonCode code) {
     case WrvReasonCode::LAMP_READBACK_UNAVAILABLE: return "t11 lamp readback unavailable";
     case WrvReasonCode::SHADOW_AZIMUTH_UNAVAILABLE: return "no shadow frustum sampled (cb_shadow.shadowViewProj_g)";
     case WrvReasonCode::LIGHTING_DEPTH_REGISTER_UNKNOWN: return "lighting depth SRV register not supplied";
+    case WrvReasonCode::BACKEND_UNSUPPORTED_GAME: return "executable is not a supported WRV game";
+    case WrvReasonCode::BACKEND_INIT_FAILED: return "WRV backend resource creation failed";
+    case WrvReasonCode::LIGHTING_INPUTS_INCOMPLETE: return "lighting draw is missing a required input SRV";
     case WrvReasonCode::COUNT: break;
   }
   return "unknown";
@@ -184,6 +219,18 @@ struct WrvRuntimeStats {
   uint64_t static_cache_hits = 0u;
   uint64_t static_shadow_dedup_hits = 0u;
   uint32_t lamp_cache_active = 0u;
+  // Per-frame counters, published next to the cumulative totals above.
+  uint32_t frame_reissue_direct = 0u;
+  uint32_t frame_reissue_indirect = 0u;
+  uint32_t frame_cache_hits = 0u;
+  uint32_t frame_shadow_dedup_hits = 0u;
+  uint64_t frame_reissue_triangles = 0u;
+  uint32_t frame_oversized_reissues = 0u;
+  bool recapture_pending = false;
+  // True when a debug view is active while WRV Quality is Off.
+  bool tier_implied_by_debug = false;
+  WrvReasonCode backend_reason = WrvReasonCode::NONE;
+  std::string backend_status = "off";
   WrvPassTimings timings = {};
 };
 inline WrvRuntimeStats g_runtime_stats;
@@ -264,7 +311,18 @@ struct WrvM0Census {
   uint64_t static_cache_hits = 0u;
   uint64_t static_shadow_dedup_hits = 0u;
   uint32_t lamp_cache_active = 0u;
-  std::array<const char*, 9> reason_codes = {"none", "none", "none", "none", "none", "none", "none", "none", "none"};
+  uint32_t frame_reissue_direct = 0u;
+  uint32_t frame_reissue_indirect = 0u;
+  uint32_t frame_cache_hits = 0u;
+  uint32_t frame_shadow_dedup_hits = 0u;
+  uint64_t frame_reissue_triangles = 0u;
+  uint32_t frame_oversized_reissues = 0u;
+  bool recapture_pending = false;
+  bool tier_implied_by_debug = false;
+  WrvReasonCode backend_reason = WrvReasonCode::NONE;
+  std::string backend_status = "off";
+  std::array<const char*, 10> reason_codes = {"none", "none", "none", "none", "none",
+                                              "none", "none", "none", "none", "none"};
 };
 
 // Published once per present for the overlay and the clipboard report.
@@ -282,6 +340,8 @@ struct WrvDiagSnapshot {
   uint64_t gbuffer_draws = 0u;
   uint64_t forward_t17_draws = 0u;
   WrvPassTimings timings = {};
+  // M0's whole-frame GPU total, published separately so it never overwrites WRV's own pass sum in timings.total_ms.
+  float frame_gpu_ms = 0.f;
   WrvM0Census census = {};
 };
 

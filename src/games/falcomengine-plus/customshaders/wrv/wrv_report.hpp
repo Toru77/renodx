@@ -950,9 +950,9 @@ inline void PollShadowSamples(ID3D11DeviceContext* context) {
 }
 
 inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& call) {
-  // The WRV backend depends on the same depth/camera/sun/classification pass, so observation also runs while Quality is
-  // active even when the debug log is off.
-  if (!g_diag_enabled.load(std::memory_order_relaxed) && g_quality < 0.5f) return;
+  // The WRV backend depends on the same depth/camera/sun/classification pass, so observation also runs whenever a tier
+  // is effective — including a debug view that implies Mid while WRV Quality is Off.
+  if (!g_diag_enabled.load(std::memory_order_relaxed) && EffectiveTier() == 0u) return;
   auto* device = cmd_list->get_device();
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11) return;
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
@@ -1252,7 +1252,19 @@ inline void PublishSnapshot() {
     census.static_cache_hits = g_runtime_stats.static_cache_hits;
     census.static_shadow_dedup_hits = g_runtime_stats.static_shadow_dedup_hits;
     census.lamp_cache_active = g_runtime_stats.lamp_cache_active;
+    census.frame_reissue_direct = g_runtime_stats.frame_reissue_direct;
+    census.frame_reissue_indirect = g_runtime_stats.frame_reissue_indirect;
+    census.frame_cache_hits = g_runtime_stats.frame_cache_hits;
+    census.frame_shadow_dedup_hits = g_runtime_stats.frame_shadow_dedup_hits;
+    census.frame_reissue_triangles = g_runtime_stats.frame_reissue_triangles;
+    census.frame_oversized_reissues = g_runtime_stats.frame_oversized_reissues;
+    census.recapture_pending = g_runtime_stats.recapture_pending;
+    census.tier_implied_by_debug = g_runtime_stats.tier_implied_by_debug;
+    census.backend_reason = g_runtime_stats.backend_reason;
+    census.backend_status = g_runtime_stats.backend_status;
   }
+  // Slot 9 is the WRV backend's own state: unsupported game, failed creation or incomplete lighting inputs.
+  census.reason_codes[9] = WrvReasonName(census.backend_reason);
 
   const std::unique_lock lock(g_wrv_snapshot.mutex);
   g_wrv_snapshot.frame = g_render.frame;
@@ -1268,6 +1280,7 @@ inline void PublishSnapshot() {
   g_wrv_snapshot.gbuffer_draws = g_render.frame_gbuffer_draws;
   g_wrv_snapshot.forward_t17_draws = g_render.frame_forward_draws;
   g_wrv_snapshot.timings = runtime_timings;
+  g_wrv_snapshot.frame_gpu_ms = g_render.total_ms;
   g_wrv_snapshot.census = std::move(census);
 }
 
@@ -1427,7 +1440,7 @@ inline bool OnDispatch(reshade::api::command_list* cmd_list, uint32_t, uint32_t,
 inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
                       const reshade::api::rect*, const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
   SyncDebugLog();
-  if (!g_diag_enabled.load(std::memory_order_relaxed) && g_quality < 0.5f) return;
+  if (!g_diag_enabled.load(std::memory_order_relaxed) && EffectiveTier() == 0u) return;
   if (queue == nullptr || swapchain == nullptr) return;
   auto* device = queue->get_device();
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11) return;
@@ -1581,26 +1594,35 @@ inline void CopyReportToClipboard(const char* game) {
                         static_cast<uint32_t>(snapshot.debug_view), snapshot.draws_observed,
                         census.resolution_scaling_g, census.resolution_scaling_g_y);
     const WrvPassTimings& timings = snapshot.timings;
-    text += std::format("[timings_ms]\n  total={:.3f} voxelize_draw={:.3f} radiance={:.3f} inject={:.3f} relight={:.3f} "
-                        "mips={:.3f} internal_res={}x{}\n"
+    text += std::format("[timings_ms]\n  total={:.3f} frame_gpu={:.3f} voxelize={:.3f} radiance={:.3f} inject={:.3f} "
+                        "relight={:.3f} mips={:.3f} internal_res={}x{}\n"
                         "  diffuse_ao={:.3f} svgf_gi={:.3f} svgf_ao={:.3f} mat_extract={:.3f} hiz={:.3f} "
                         "sssr={:.3f} dnsr={:.3f} water={:.3f} forward={:.3f}\n",
-                        timings.total_ms, timings.voxelize_ms, timings.radiance_ms, timings.inject_ms, timings.relight_ms,
-                        timings.mips_ms, census.internal_depth_w, census.internal_depth_h, timings.diffuse_ao_ms,
-                        timings.svgf_gi_ms, timings.svgf_ao_ms, timings.mat_extract_ms, timings.hiz_ms, timings.sssr_ms,
-                        timings.dnsr_ms, timings.water_ms, timings.forward_ms);
+                        timings.total_ms, snapshot.frame_gpu_ms, timings.voxelize_ms, timings.radiance_ms,
+                        timings.inject_ms, timings.relight_ms, timings.mips_ms, census.internal_depth_w,
+                        census.internal_depth_h, timings.diffuse_ao_ms, timings.svgf_gi_ms, timings.svgf_ao_ms,
+                        timings.mat_extract_ms, timings.hiz_ms, timings.sssr_ms, timings.dnsr_ms, timings.water_ms,
+                        timings.forward_ms);
     text += std::format("[counts]\n  lighting_draws={} water_ssr_draws={} shadow_draws={} gbuffer_draws={} "
                         "forward_t17_draws={}\n",
                         snapshot.lighting_draws, snapshot.water_ssr_draws, snapshot.shadow_draws, snapshot.gbuffer_draws,
                         snapshot.forward_t17_draws);
-    text += std::format("[wrv_m1]\n  internal_res={}x{} vram_mb={:.2f}\n"
+    text += std::format("[wrv_m1]\n  status={} implied_mid={} recapture_pending={}\n"
+                        "  internal_res={}x{} vram_mb={:.2f}\n"
                         "  voxel_octants_frame=0x{:02X} voxel_octants_clipmap=0x{:02X}\n"
                         "  static_reissue_direct={} static_reissue_indirect={} static_cache_hits={} "
-                        "static_shadow_dedup_hits={}\n  lamp_cache_active={}\n",
+                        "static_shadow_dedup_hits={}\n"
+                        "  frame_reissue_direct={} frame_reissue_indirect={} frame_reissue_tris={} frame_cache_hits={} "
+                        "frame_shadow_dedup={} frame_oversized={}\n"
+                        "  lamp_cache_active={}\n",
+                        census.backend_status, census.tier_implied_by_debug ? 1u : 0u,
+                        census.recapture_pending ? 1u : 0u,
                         census.internal_depth_w, census.internal_depth_h,
                         static_cast<double>(census.wrv_vram_bytes) / (1024.0 * 1024.0), census.voxel_octants_frame,
                         census.voxel_octants_clipmap, census.static_reissue_direct, census.static_reissue_indirect,
-                        census.static_cache_hits, census.static_shadow_dedup_hits, census.lamp_cache_active);
+                        census.static_cache_hits, census.static_shadow_dedup_hits, census.frame_reissue_direct,
+                        census.frame_reissue_indirect, census.frame_reissue_triangles, census.frame_cache_hits,
+                        census.frame_shadow_dedup_hits, census.frame_oversized_reissues, census.lamp_cache_active);
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"
