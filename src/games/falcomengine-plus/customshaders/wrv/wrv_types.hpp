@@ -66,7 +66,7 @@ inline const char* WrvReasonName(WrvReasonCode code) {
     case WrvReasonCode::NO_FORWARD_T17_DRAWS: return "no forward t17 draws observed";
     case WrvReasonCode::KAI_SSGI_PRODUCER_UNKNOWN: return "Kai t9 producer not identified";
     case WrvReasonCode::LAMP_READBACK_UNAVAILABLE: return "t11 lamp readback unavailable";
-    case WrvReasonCode::SHADOW_AZIMUTH_UNAVAILABLE: return "shadow azimuth needs draw bounds (M1)";
+    case WrvReasonCode::SHADOW_AZIMUTH_UNAVAILABLE: return "no shadow frustum sampled (cb_shadow.shadowViewProj_g)";
     case WrvReasonCode::LIGHTING_DEPTH_REGISTER_UNKNOWN: return "lighting depth SRV register not supplied";
     case WrvReasonCode::COUNT: break;
   }
@@ -137,14 +137,45 @@ struct WrvM0Census {
   uint64_t gbuffer_draw_count = 0u;
   float vb_ib_overlap_ratio = 0.f;
   uint32_t shadow_azimuth_coverage_8octants = 0u;
+  // Defect 5: the sun and lamp masks are informational only; shadow_octants comes from the shadow frustum alone.
+  uint32_t sun_azimuth_mask = 0u;
+  uint32_t lamp_azimuth_mask = 0u;
+  // Frame of the shadow frustum sample behind shadow_octants; 0 means none was ever measured.
+  uint64_t shadow_octants_sample_frame = 0u;
+  // Distinct shadow DSV/viewport groups seen this frame and the first group's shape.
+  uint32_t shadow_dsv_groups = 0u;
+  uint32_t shadow_dsv_width = 0u;
+  uint32_t shadow_dsv_height = 0u;
+  uint32_t shadow_dsv_array_size = 0u;
+  // Defect 1: draws whose geometry key is unavailable (indirect) and therefore excluded from the overlap ratio.
+  uint64_t shadow_indirect_draws = 0u;
+  uint64_t gbuffer_indirect_draws = 0u;
   uint64_t lamp_total_count = 0u;
   uint64_t lamp_off_frustum_count = 0u;
+  uint64_t lamps_behind_cam = 0u;
+  // Defect 2: 2-pass glass structure around the water SSR draw.
+  uint64_t pre_water_glass_draws = 0u;
+  uint64_t post_water_glass_draws = 0u;
+  uint32_t fwd_t17_glass_rt0_variants = 0u;
   uint64_t fwd_t17_glass_draws = 0u;
   uint64_t fwd_t17_opaque_draws = 0u;
   uint32_t fwd_t17_glass_pass_count = 0u;
   uint32_t fwd_t17_rt0_fmt = 0u;
   uint32_t fwd_t17_max_rtvs = 0u;
   uint32_t fwd_t17_computed_o1w_shaders = 0u;
+  // Defect 3: Kai t9 producer command, timing ring and target.
+  uint64_t kai_ssgi_producer_draws = 0u;
+  uint32_t kai_ssgi_producer_rtv_count = 0u;
+  bool kai_ssgi_producer_before_lighting = false;
+  uint32_t kai_ssgi_producer_samples = 0u;
+  uint32_t kai_ssgi_producer_close_hash = 0u;
+  const char* kai_ssgi_producer_close = "none";
+  uint32_t kai_ssgi_t9_width = 0u;
+  uint32_t kai_ssgi_t9_height = 0u;
+  uint32_t kai_ssgi_t9_format = 0u;
+  // Defect 4: cb_scene.resolutionScaling_g (c49), read past the old 512-byte cap.
+  float resolution_scaling_g = 0.f;
+  float resolution_scaling_g_y = 0.f;
   std::array<const char*, 9> reason_codes = {"none", "none", "none", "none", "none", "none", "none", "none", "none"};
 };
 

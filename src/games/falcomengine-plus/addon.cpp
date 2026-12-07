@@ -17423,6 +17423,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_wrv::OnDrawOrDispatchIndirect);
       reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
       reshade::register_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+      reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
       reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
       // HUD shaders: the companion's "hud" entries (games/falcomengine/addon.cpp).
       if (IsKai()) {
@@ -17475,6 +17476,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_wrv::OnDrawOrDispatchIndirect);
       reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
       reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+      reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
       reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
       reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
@@ -18532,6 +18534,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   if (fdw_reason == DLL_PROCESS_DETACH) {
     renodx::utils::pipeline::UnregisterOnInitCallback(OnInitPipelineCapture);
     renodx::utils::pipeline::UnregisterOnInitCallback(falcom_extended_shadows::OnInitPipeline);
+    renodx::utils::pipeline::UnregisterOnInitCallback(falcom_wrv::OnInitPipeline);
     renodx::utils::pipeline::UnregisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
     renodx::utils::command_action::Unregister(falcom_world::rt12::ForwardEnvDrawCallback{});
   }
@@ -18539,6 +18542,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   if (fdw_reason == DLL_PROCESS_ATTACH) {
     renodx::utils::pipeline::RegisterOnInitCallback(OnInitPipelineCapture);
     renodx::utils::pipeline::RegisterOnInitCallback(falcom_extended_shadows::OnInitPipeline);
+    // WRV M0: classify vertex/pixel shaders once at creation so the draw census is a table lookup.
+    renodx::utils::pipeline::RegisterOnInitCallback(falcom_wrv::OnInitPipeline);
     // A74 M1.6: utils::pipeline only accepts callbacks once mods::shader::Use has attached it.
     if (falcom_world::g_state.supported && (falcom_world::HookOffMask() & 128u) == 0u) {
       renodx::utils::pipeline::RegisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);

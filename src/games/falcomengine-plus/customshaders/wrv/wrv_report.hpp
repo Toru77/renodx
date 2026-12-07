@@ -10,9 +10,21 @@
 // snapshot is updated under its own lock.
 // Non-blocking rule: GetData always uses D3D11_ASYNC_GETDATA_DONOTFLUSH and Map
 // always uses D3D11_MAP_FLAG_DO_NOT_WAIT.
+//
+// Classification: OnInitPipeline parses each vertex shader's DXBC once (its
+// contract::VsView and cb_shadow slot) and each pixel shader once (its
+// contract::ForwardEnv verdict and G-buffer flag literal), so ObserveDraw only
+// looks up the bound pipelines. Shadow draws are camera-independent light-view
+// draws or draws with no render target, G-buffer draws are camera-view draws
+// with two or more render targets.
+//
+// The Kai t9 SSGI producer is timed by a 4-slot timestamp ring closed by the
+// next observed command, and the closing command type and its pixel shader hash
+// are published so the measured gap stays auditable.
 
 #include <Windows.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <dxgi.h>
 
 #include <algorithm>
@@ -33,7 +45,13 @@
 
 #include <include/reshade.hpp>
 
+#include "../../../../utils/hash.hpp"
+#include "../../../../utils/pipeline.hpp"
+#include "../../../../utils/shader.hpp"
 #include "../../../../utils/state.hpp"
+#include "../../extended_shadows_diag.hpp"
+#include "../../world/contract/dxbc_patch.hpp"
+#include "../../world/contract/shader_contract.hpp"
 #include "../../world/game_lights.hpp"
 #include "./wrv_types.hpp"
 
@@ -50,6 +68,13 @@ inline void SetLightingDepthRegister(uint32_t register_index) {
 }
 inline constexpr uint32_t TIMING_SLOT_COUNT = 4u;
 inline constexpr uint64_t LAMP_READBACK_INTERVAL = 30u;
+// A shadow frustum sample costs one 64-byte copy plus one CPU 4x4 inverse, so it runs on one frame out of every
+// SHADOW_SAMPLE_INTERVAL and at most once per distinct depth-view/viewport group.
+inline constexpr uint64_t SHADOW_SAMPLE_INTERVAL = 30u;
+inline constexpr uint64_t SHADOW_SAMPLE_FRESH_FRAMES = SHADOW_SAMPLE_INTERVAL * 2u;
+inline constexpr uint32_t SHADOW_SAMPLE_SLOTS = 4u;
+// cb_scene c0..c49 are copied so resolutionScaling_g (c49, float 196) is included.
+inline constexpr uint32_t SCENE_CB_COPY_BYTES = 800u;
 inline constexpr size_t MAX_OVERLAP_KEYS = 16384u;
 inline constexpr uint64_t COPY_FEEDBACK_MS = 2000u;
 
@@ -86,11 +111,36 @@ struct StagingSlot {
 
 struct DrawCall {
   bool indexed = false;
+  bool indirect = false;
   uint32_t count = 0u;
   uint32_t instance_count = 1u;
   uint32_t first = 0u;
   uint32_t vertex_offset = 0u;
   uint32_t first_instance = 0u;
+};
+
+struct VertexShaderInfo {
+  falcom_world::contract::VsView view = falcom_world::contract::VsView::Other;
+  int32_t shadow_cb_slot = -1;
+};
+
+struct PixelShaderInfo {
+  falcom_world::contract::ForwardEnvVerdict verdict = falcom_world::contract::ForwardEnvVerdict::No;
+  // True when neither the o1.w (Sora) nor the o1.z (Kai) flag word is a literal, i.e. the shader computes it.
+  bool computed_flag = false;
+  int32_t gbuffer_flag = -1;
+};
+
+struct ShaderCache {
+  mutable std::shared_mutex mutex;
+  std::unordered_map<uint64_t, VertexShaderInfo> vertex;
+  std::unordered_map<uint64_t, PixelShaderInfo> pixel;
+};
+
+// cb_shadow.shadowViewProj_g for one shadow depth-view/viewport group, copied on a sample frame.
+struct ShadowSample {
+  StagingSlot slot = {};
+  uint32_t first_constant = 0u;
 };
 
 struct RenderState {
@@ -99,15 +149,27 @@ struct RenderState {
   uint64_t frame_lighting_draws = 0u;
   uint64_t frame_water_draws = 0u;
   uint64_t frame_shadow_draws = 0u;
+  uint64_t frame_shadow_indirect_draws = 0u;
   uint64_t frame_gbuffer_draws = 0u;
+  uint64_t frame_gbuffer_indirect_draws = 0u;
   uint64_t frame_forward_draws = 0u;
   uint64_t frame_glass_draws = 0u;
   uint64_t frame_opaque_draws = 0u;
+  uint64_t frame_pre_water_glass = 0u;
+  uint64_t frame_post_water_glass = 0u;
   uint32_t frame_max_rtvs = 0u;
   uint32_t frame_rt0_fmt = 0u;
-  std::unordered_map<uint32_t, uint32_t> frame_glass_hash_draws = {};
+  // ps_hash -> computed G-buffer flag, for every forward-environment shader drawn this frame.
+  std::unordered_map<uint32_t, bool> frame_forward_shaders = {};
+  // Distinct RT0 handles written by blended forward-environment draws this frame.
+  std::unordered_set<uint64_t> frame_glass_rt0 = {};
   std::unordered_set<uint64_t> shadow_keys = {};
   std::unordered_set<uint64_t> gbuffer_keys = {};
+  std::unordered_set<uint64_t> frame_shadow_groups = {};
+
+  uint64_t frame_producer_draws = 0u;
+  uint32_t frame_producer_rtv_count = 0u;
+  bool frame_producer_before_lighting = false;
 
   bool lighting_seen = false;
   bool water_seen = false;
@@ -119,6 +181,9 @@ struct RenderState {
   uint64_t kai_ssgi_t9_resource = 0u;
   uint32_t kai_ssgi_producer_hash = 0u;
   float kai_ssgi_producer_gpu_ms = 0.f;
+  uint32_t kai_ssgi_t9_width = 0u;
+  uint32_t kai_ssgi_t9_height = 0u;
+  uint32_t kai_ssgi_t9_format = 0u;
 
   uint32_t depth_w = 0u;
   uint32_t depth_h = 0u;
@@ -127,18 +192,22 @@ struct RenderState {
   float view_proj[16] = {};
   bool view_proj_valid = false;
 
-  // camera position = viewInv_g translation, cb_scene floats 19 / 23 / 27 (c4.w, c5.w, c6.w).
+  // camera position = viewInv_g translation, cb_scene floats 19 / 23 / 27 (c4.w, c5.w, c6.w); camera_back is the
+  // view z axis (floats 18 / 22 / 26), which points behind the camera.
   float camera_pos[3] = {};
+  float camera_back[3] = {};
   bool camera_valid = false;
   // Direction from the camera toward the sun, i.e. -lightDirection_g (cb_scene c26, floats 104..106).
   uint32_t sun_azimuth_mask = 0u;
   // Horizontal sectors 45 degrees wide, one bit per sector, around the camera.
   uint32_t lamp_azimuth_mask = 0u;
+  float resolution_scaling[2] = {};
 
   uint64_t lamp_sample_frame = std::numeric_limits<uint64_t>::max();
   bool lamp_sample_valid = false;
   uint64_t lamp_total_count = 0u;
   uint64_t lamp_off_frustum_count = 0u;
+  uint64_t lamps_behind_cam = 0u;
 
   uint32_t swapchain_w = 0u;
   uint32_t swapchain_h = 0u;
@@ -149,15 +218,33 @@ struct RenderState {
   uint32_t timing_slot = 0u;
   bool frame_timing_open = false;
   float total_ms = 0.f;
-  QueryTriple producer_timing = {};
+
+  // The producer timestamp ring: every sample starts at a producer draw and ends at the next observed command.
+  std::array<QueryTriple, TIMING_SLOT_COUNT> producer_timings = {};
+  uint32_t producer_slot = 0u;
+  uint32_t producer_samples = 0u;
+  float producer_ms_ema = 0.f;
+  const char* producer_close = "none";
+  uint32_t producer_close_hash = 0u;
+
+  std::array<ShadowSample, SHADOW_SAMPLE_SLOTS> shadow_samples = {};
+  std::unordered_set<uint64_t> frame_shadow_sample_keys = {};
+  std::unordered_set<uint64_t> shadow_dsv_logged = {};
+  uint32_t shadow_octant_mask = 0u;
+  uint64_t shadow_octant_frame = 0u;
+  uint32_t shadow_dsv_width = 0u;
+  uint32_t shadow_dsv_height = 0u;
+  uint32_t shadow_dsv_array_size = 0u;
 
   StagingSlot cb_staging = {};
   StagingSlot lamps_staging = {};
+  uint32_t cb_first_constant = 0u;
   uint64_t cb_copy_frame = std::numeric_limits<uint64_t>::max();
   uint64_t lamps_copy_frame = std::numeric_limits<uint64_t>::max();
 };
 
 inline RenderState g_render;
+inline ShaderCache g_shaders;
 
 inline bool EnsureQueryTriple(ID3D11Device* device, QueryTriple* triple) {
   if (triple->disjoint != nullptr) return true;
@@ -232,8 +319,28 @@ inline void BeginFrameTiming(ID3D11DeviceContext* context) {
   }
 }
 
-inline void CloseProducerTiming(ID3D11DeviceContext* context) {
-  QueryTripleEnd(context, &g_render.producer_timing);
+inline void BeginProducerTiming(ID3D11DeviceContext* context) {
+  for (uint32_t attempt = 0u; attempt < TIMING_SLOT_COUNT; ++attempt) {
+    const uint32_t index = (g_render.producer_slot + attempt) % TIMING_SLOT_COUNT;
+    QueryTriple& slot = g_render.producer_timings[index];
+    if (slot.pending || slot.open) continue;
+    QueryTripleBegin(context, &slot);
+    if (!slot.open) return;
+    g_render.producer_slot = (index + 1u) % TIMING_SLOT_COUNT;
+    return;
+  }
+}
+
+// The producer timestamp is closed by the next observed command, which is the resolution this hook set allows. The
+// closing command and its pixel shader hash are published so the gap (copies, clears, mips, deferred lists) stays
+// visible instead of being reported as producer time.
+inline void CloseProducerTiming(ID3D11DeviceContext* context, const char* command, uint32_t ps_hash) {
+  for (QueryTriple& slot : g_render.producer_timings) {
+    if (!slot.open) continue;
+    QueryTripleEnd(context, &slot);
+    g_render.producer_close = command;
+    g_render.producer_close_hash = ps_hash;
+  }
 }
 
 inline bool EnsureStaging(ID3D11Device* device, StagingSlot* slot, uint32_t bytes) {
@@ -269,6 +376,72 @@ inline uint32_t AzimuthOctantBit(float x, float z) {
   return 1u << (static_cast<uint32_t>(turns * 8.f) % 8u);
 }
 
+// Gauss-Jordan inverse of a general 4x4 in the row-major float[16] layout of a cbuffer matrix. cb_shadow's
+// shadowViewProj_g is a projection matrix, so the affine-only world/bvh/pool_transform.hpp inverse does not apply.
+inline bool InvertMatrix4x4(const float* matrix, float* out) {
+  float augmented[4][8] = {};
+  for (int row = 0; row < 4; ++row) {
+    for (int column = 0; column < 4; ++column) {
+      augmented[row][column] = matrix[row * 4 + column];
+    }
+    augmented[row][4 + row] = 1.f;
+  }
+  for (int column = 0; column < 4; ++column) {
+    int pivot = column;
+    for (int row = column + 1; row < 4; ++row) {
+      if (std::fabs(augmented[row][column]) > std::fabs(augmented[pivot][column])) pivot = row;
+    }
+    if (std::fabs(augmented[pivot][column]) < 1e-12f) return false;
+    if (pivot != column) {
+      for (int element = 0; element < 8; ++element) {
+        std::swap(augmented[column][element], augmented[pivot][element]);
+      }
+    }
+    const float scale = 1.f / augmented[column][column];
+    for (int element = 0; element < 8; ++element) augmented[column][element] *= scale;
+    for (int row = 0; row < 4; ++row) {
+      if (row == column) continue;
+      const float factor = augmented[row][column];
+      if (factor == 0.f) continue;
+      for (int element = 0; element < 8; ++element) augmented[row][element] -= factor * augmented[column][element];
+    }
+  }
+  for (int row = 0; row < 4; ++row) {
+    for (int column = 0; column < 4; ++column) out[row * 4 + column] = augmented[row][4 + column];
+  }
+  return true;
+}
+
+// Projects the eight corners of the shadow clip volume back to world space and sets the horizontal octant each one
+// occupies around the camera. This is the only source of shadow_octants; sun and lamp positions never feed it.
+// cbuffer matrix convention: stored float 4*i is column i of the game's matrix, and the shader computes
+// clip_i = dot(worldPos4, column_i), i.e. clip = M * world. The stored array is therefore M row by row, so world is
+// M^-1 * clip, which is inverse[column * 4 + row] * clip[row].
+inline void AccumulateShadowOctants(const float* matrix, uint32_t* mask) {
+  if (!g_render.camera_valid) return;
+  float inverse[16] = {};
+  if (!InvertMatrix4x4(matrix, inverse)) return;
+  for (uint32_t corner = 0u; corner < 8u; ++corner) {
+    const float clip[4] = {
+        (corner & 1u) != 0u ? 1.f : -1.f,
+        (corner & 2u) != 0u ? 1.f : -1.f,
+        (corner & 4u) != 0u ? 1.f : 0.f,
+        1.f,
+    };
+    float world[4] = {};
+    for (uint32_t column = 0u; column < 4u; ++column) {
+      for (uint32_t row = 0u; row < 4u; ++row) {
+        world[column] += inverse[column * 4u + row] * clip[row];
+      }
+    }
+    if (std::fabs(world[3]) < 1e-9f) continue;
+    *mask |= AzimuthOctantBit(world[0] / world[3] - g_render.camera_pos[0],
+                              world[2] / world[3] - g_render.camera_pos[2]);
+  }
+}
+
+// Returns zero when the draw has no geometry identity to compare (no vertex or index buffer bound), so an empty
+// key never enters the shadow/G-buffer overlap ratio.
 inline uint64_t OverlapKey(ID3D11DeviceContext* context, const DrawCall& call) {
   ID3D11Buffer* vb = nullptr;
   UINT vb_stride = 0u;
@@ -278,6 +451,9 @@ inline uint64_t OverlapKey(ID3D11DeviceContext* context, const DrawCall& call) {
   DXGI_FORMAT ib_format = DXGI_FORMAT_UNKNOWN;
   UINT ib_offset = 0u;
   context->IAGetIndexBuffer(&ib, &ib_format, &ib_offset);
+  if (vb != nullptr) vb->Release();
+  if (ib != nullptr) ib->Release();
+  if (vb == nullptr && ib == nullptr) return 0u;
   uint64_t key = 0x9E3779B97F4A7C15ull;
   const auto mix = [&key](uint64_t value) {
     key ^= value + 0x9E3779B97F4A7C15ull + (key << 6u) + (key >> 2u);
@@ -286,8 +462,6 @@ inline uint64_t OverlapKey(ID3D11DeviceContext* context, const DrawCall& call) {
   mix(reinterpret_cast<uintptr_t>(ib));
   mix(static_cast<uint64_t>(vb_offset) << 32u | ib_offset);
   mix(static_cast<uint64_t>(call.first) << 32u | call.count);
-  if (vb != nullptr) vb->Release();
-  if (ib != nullptr) ib->Release();
   return key;
 }
 
@@ -335,31 +509,50 @@ inline void ObserveLightingDraw(ID3D11DeviceContext* context, uint32_t ps_hash, 
     ssgi_srv->GetResource(&resource);
     if (resource != nullptr) {
       g_render.kai_ssgi_t9_resource = reinterpret_cast<uintptr_t>(resource);
+      D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+      resource->GetType(&dimension);
+      if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+        D3D11_TEXTURE2D_DESC desc = {};
+        static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
+        g_render.kai_ssgi_t9_width = desc.Width;
+        g_render.kai_ssgi_t9_height = desc.Height;
+        g_render.kai_ssgi_t9_format = static_cast<uint32_t>(desc.Format);
+      }
       resource->Release();
     }
     ssgi_srv->Release();
   }
 
-  // cb_scene: projection (float 32) and view-projection (float 64) drive the
-  // depth polarity and the off-frustum lamp test.
+  // cb_scene: projection (float 32), view-projection (float 64), viewInv_g (float 16) and
+  // resolutionScaling_g (float 196) drive the depth polarity, the lamp test and the reported scale. D3D11.1 exposes
+  // the first constant of the bound range, so the copied subrange starts where the shader's range starts.
   if (g_render.cb_copy_frame != g_render.frame) {
     ID3D11Buffer* cb = nullptr;
-    context->PSGetConstantBuffers(0u, 1u, &cb);
+    UINT first_constant = 0u;
+    UINT constant_count = 0u;
+    ID3D11DeviceContext1* context1 = nullptr;
+    if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&context1)))) {
+      context1->PSGetConstantBuffers1(falcom_world::contract::kSceneCbSlot, 1u, &cb, &first_constant, &constant_count);
+      context1->Release();
+    } else {
+      context->PSGetConstantBuffers(falcom_world::contract::kSceneCbSlot, 1u, &cb);
+    }
     if (cb != nullptr && !g_render.cb_staging.pending) {
-      const D3D11_BUFFER_DESC desc = [cb]() {
-        D3D11_BUFFER_DESC value = {};
-        cb->GetDesc(&value);
-        return value;
-      }();
+      D3D11_BUFFER_DESC desc = {};
+      cb->GetDesc(&desc);
+      const uint32_t offset = first_constant * 16u;
+      const uint32_t bytes = desc.ByteWidth > offset
+          ? std::min<uint32_t>(desc.ByteWidth - offset, SCENE_CB_COPY_BYTES)
+          : 0u;
       ID3D11Device* device = nullptr;
       context->GetDevice(&device);
-      const uint32_t bytes = std::min<uint32_t>(desc.ByteWidth, 512u);
-      if (EnsureStaging(device, &g_render.cb_staging, bytes)) {
-        const D3D11_BOX box = {.left = 0u, .top = 0u, .front = 0u,
-                               .right = bytes, .bottom = 1u, .back = 1u};
+      if (bytes != 0u && EnsureStaging(device, &g_render.cb_staging, bytes)) {
+        const D3D11_BOX box = {.left = offset, .top = 0u, .front = 0u,
+                               .right = offset + bytes, .bottom = 1u, .back = 1u};
         context->CopySubresourceRegion(g_render.cb_staging.buffer, 0u, 0u, 0u, 0u, cb, 0u, &box);
         g_render.cb_staging.pending = true;
         g_render.cb_staging.waiting_presents = 0u;
+        g_render.cb_first_constant = first_constant;
         g_render.cb_copy_frame = g_render.frame;
       }
       if (device != nullptr) device->Release();
@@ -449,27 +642,43 @@ inline void PollConstantBufferReadback(ID3D11DeviceContext* context) {
   D3D11_MAPPED_SUBRESOURCE mapped = {};
   const HRESULT result = context->Map(slot.buffer, 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
   if (result == S_OK) {
-    const float* data = static_cast<const float*>(mapped.pData);
-    if (data != nullptr && slot.bytes >= 96u * sizeof(float)) {
-      const float projection_w = data[32u + 11u];
-      const float projection_a = projection_w != 0.f ? (data[32u + 10u] / projection_w) : 1.f;
-      g_render.depth_inverted = std::abs(projection_a) < 0.5f;
-      std::memcpy(g_render.view_proj, data + 64u, sizeof(g_render.view_proj));
+    const auto* data = static_cast<const float*>(mapped.pData);
+    const uint32_t first = g_render.cb_first_constant;
+    const uint32_t available = slot.bytes / static_cast<uint32_t>(sizeof(float));
+    // Indexes below are absolute cb_scene float indexes; the staged range starts at first_constant.
+    const auto read = [data, first, available](uint32_t index, uint32_t count) -> const float* {
+      return (data != nullptr && index >= first && index - first + count <= available) ? data + (index - first)
+                                                                                       : nullptr;
+    };
+    if (const float* projection = read(32u, 12u); projection != nullptr) {
+      // Reversed-Z inverts the depth mapping, not the projection's xy block.
+      g_render.depth_inverted = std::abs(projection[10u]) < 0.5f;
+    }
+    if (const float* view_projection = read(64u, 16u); view_projection != nullptr) {
+      std::memcpy(g_render.view_proj, view_projection, sizeof(g_render.view_proj));
       g_render.view_proj_valid = true;
     }
-    if (data != nullptr && slot.bytes >= 31u * sizeof(float)) {
-      g_render.camera_pos[0] = data[19u];
-      g_render.camera_pos[1] = data[23u];
-      g_render.camera_pos[2] = data[27u];
+    if (const float* view_inverse = read(16u, 12u); view_inverse != nullptr) {
+      // viewInv_g columns 0..2: their .w is the camera position, their .z the view axis pointing behind it.
+      g_render.camera_pos[0] = view_inverse[3u];
+      g_render.camera_pos[1] = view_inverse[7u];
+      g_render.camera_pos[2] = view_inverse[11u];
+      g_render.camera_back[0] = view_inverse[2u];
+      g_render.camera_back[1] = view_inverse[6u];
+      g_render.camera_back[2] = view_inverse[10u];
       g_render.camera_valid = true;
     }
     // lightDirection_g points from the light to the scene, so the sun sits opposite it.
     // It is zero when there is no sun this frame, which must not produce an octant.
-    if (data != nullptr && slot.bytes >= 107u * sizeof(float)) {
-      const float sun_x = -data[104u];
-      const float sun_z = -data[106u];
+    if (const float* light = read(104u, 3u); light != nullptr) {
+      const float sun_x = -light[0u];
+      const float sun_z = -light[2u];
       g_render.sun_azimuth_mask =
           (std::abs(sun_x) + std::abs(sun_z) > 1e-6f) ? AzimuthOctantBit(sun_x, sun_z) : 0u;
+    }
+    if (const float* scaling = read(196u, 2u); scaling != nullptr) {
+      g_render.resolution_scaling[0] = scaling[0u];
+      g_render.resolution_scaling[1] = scaling[1u];
     }
     context->Unmap(slot.buffer, 0u);
     slot.pending = false;
@@ -513,7 +722,8 @@ inline void PollLampReadback(ID3D11DeviceContext* context) {
         for (auto& coefficient : plane) coefficient /= length;
         planes[plane_count] = plane;
         plane_count += 1u;
-      } else {
+      } else if (plane_index < 4u || plane[3] < 0.f) {
+        // An infinite reverse-Z far plane has a zero normal and non-negative w; only a real degenerate plane rejects.
         frustum_valid = false;
       }
     }
@@ -522,6 +732,7 @@ inline void PollLampReadback(ID3D11DeviceContext* context) {
       const uint64_t record_count = slot.bytes / static_cast<uint32_t>(sizeof(falcom_world::game_lights::LightParamCpu));
       uint64_t lit_count = 0u;
       uint64_t off_frustum = 0u;
+      uint64_t behind_cam = 0u;
       uint32_t shadow_azimuth_mask = 0u;
       for (uint64_t index = 0u; index < record_count; ++index) {
         const auto& record = records[index];
@@ -531,6 +742,16 @@ inline void PollLampReadback(ID3D11DeviceContext* context) {
         if (record.shadowmap_index >= 0 && g_render.camera_valid) {
           shadow_azimuth_mask |= AzimuthOctantBit(record.pos[0] - g_render.camera_pos[0],
                                                   record.pos[2] - g_render.camera_pos[2]);
+        }
+        if (g_render.camera_valid) {
+          const float offset[3] = {record.pos[0] - g_render.camera_pos[0],
+                                   record.pos[1] - g_render.camera_pos[1],
+                                   record.pos[2] - g_render.camera_pos[2]};
+          if (offset[0] * g_render.camera_back[0] + offset[1] * g_render.camera_back[1]
+                  + offset[2] * g_render.camera_back[2]
+              > record.radius) {
+            behind_cam += 1u;
+          }
         }
         bool outside = false;
         for (uint32_t plane_index = 0u; plane_index < plane_count; ++plane_index) {
@@ -545,10 +766,12 @@ inline void PollLampReadback(ID3D11DeviceContext* context) {
       }
       g_render.lamp_total_count = lit_count;
       g_render.lamp_off_frustum_count = off_frustum;
+      g_render.lamps_behind_cam = behind_cam;
       g_render.lamp_azimuth_mask = shadow_azimuth_mask;
       g_render.lamp_sample_valid = true;
       g_log_ring.Push(g_render.frame, "lamps",
-                      std::format("records={} lit={} off_frustum={}", record_count, lit_count, off_frustum));
+                      std::format("records={} lit={} off_frustum={} behind_cam={}", record_count, lit_count,
+                                  off_frustum, behind_cam));
     }
     context->Unmap(slot.buffer, 0u);
     slot.pending = false;
@@ -562,6 +785,139 @@ inline void PollLampReadback(ID3D11DeviceContext* context) {
   }
 }
 
+// One shadow depth-view/viewport group: counts it, logs its shape the first time it is seen, and on a sample frame
+// copies cb_shadow.shadowViewProj_g (c0..c3) so present can turn it into octants.
+inline void SampleShadowFrustum(ID3D11DeviceContext* context, ID3D11DepthStencilView* dsv, int32_t shadow_cb_slot) {
+  ID3D11Resource* resource = nullptr;
+  dsv->GetResource(&resource);
+  if (resource == nullptr) return;
+  uint32_t width = 0u;
+  uint32_t height = 0u;
+  uint32_t array_size = 0u;
+  uint32_t first_slice = 0u;
+  uint32_t format = 0u;
+  D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+  resource->GetType(&dimension);
+  if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+    D3D11_TEXTURE2D_DESC desc = {};
+    static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
+    width = desc.Width;
+    height = desc.Height;
+    array_size = desc.ArraySize;
+    format = static_cast<uint32_t>(desc.Format);
+    D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc = {};
+    dsv->GetDesc(&dsv_desc);
+    if (dsv_desc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY) {
+      array_size = dsv_desc.Texture2DArray.ArraySize;
+      first_slice = dsv_desc.Texture2DArray.FirstArraySlice;
+    }
+  }
+  UINT viewport_count = 1u;
+  D3D11_VIEWPORT viewport = {};
+  context->RSGetViewports(&viewport_count, &viewport);
+
+  uint64_t group_key = reinterpret_cast<uintptr_t>(resource) * 0x9E3779B97F4A7C15ull;
+  group_key ^= (static_cast<uint64_t>(first_slice) << 32u) | (static_cast<uint64_t>(width) << 16u) | height;
+  if (g_render.frame_shadow_groups.size() < 64u) g_render.frame_shadow_groups.insert(group_key);
+  if (g_render.shadow_dsv_logged.size() < 64u && g_render.shadow_dsv_logged.insert(group_key).second) {
+    g_render.shadow_dsv_width = width;
+    g_render.shadow_dsv_height = height;
+    g_render.shadow_dsv_array_size = array_size;
+    g_log_ring.Push(g_render.frame, "shadow",
+                    std::format("dsv={}x{} fmt={} array={} slice={} viewport={}x{}", width, height, format,
+                                array_size, first_slice, static_cast<uint32_t>(viewport.Width),
+                                static_cast<uint32_t>(viewport.Height)));
+  }
+  resource->Release();
+
+  if (shadow_cb_slot < 0) return;
+  if (g_render.frame % SHADOW_SAMPLE_INTERVAL != 0u) return;
+  if (!g_render.frame_shadow_sample_keys.insert(group_key).second) return;
+  if (g_render.frame_shadow_sample_keys.size() > SHADOW_SAMPLE_SLOTS) return;
+  if (g_render.frame_shadow_sample_keys.size() == 1u) g_render.shadow_octant_mask = 0u;
+
+  ShadowSample* sample = nullptr;
+  for (auto& candidate : g_render.shadow_samples) {
+    if (!candidate.slot.pending) {
+      sample = &candidate;
+      break;
+    }
+  }
+  if (sample == nullptr) return;
+
+  ID3D11Buffer* cb = nullptr;
+  UINT first_constant = 0u;
+  UINT constant_count = 0u;
+  ID3D11DeviceContext1* context1 = nullptr;
+  if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&context1)))) {
+    context1->VSGetConstantBuffers1(static_cast<UINT>(shadow_cb_slot), 1u, &cb, &first_constant, &constant_count);
+    context1->Release();
+  } else {
+    context->VSGetConstantBuffers(static_cast<UINT>(shadow_cb_slot), 1u, &cb);
+  }
+  if (cb == nullptr) return;
+  D3D11_BUFFER_DESC cb_desc = {};
+  cb->GetDesc(&cb_desc);
+  const uint32_t offset = first_constant * 16u;
+  const uint32_t bytes = cb_desc.ByteWidth >= offset + 64u ? 64u : 0u;
+  ID3D11Device* device = nullptr;
+  context->GetDevice(&device);
+  if (bytes == 0u || !EnsureStaging(device, &sample->slot, bytes)) {
+    if (device != nullptr) device->Release();
+    cb->Release();
+    g_log_ring.Push(g_render.frame, "shadow",
+                    std::format("cb_shadow range starts at c{} ({} bytes); frustum not sampled", first_constant,
+                                cb_desc.ByteWidth));
+    return;
+  }
+  const D3D11_BOX box = {.left = offset, .top = 0u, .front = 0u,
+                         .right = offset + bytes, .bottom = 1u, .back = 1u};
+  context->CopySubresourceRegion(sample->slot.buffer, 0u, 0u, 0u, 0u, cb, 0u, &box);
+  sample->slot.pending = true;
+  sample->slot.waiting_presents = 0u;
+  sample->first_constant = first_constant;
+  if (device != nullptr) device->Release();
+  cb->Release();
+}
+
+inline void PollShadowSamples(ID3D11DeviceContext* context) {
+  uint32_t mask = 0u;
+  bool sampled = false;
+  for (auto& sample : g_render.shadow_samples) {
+    if (!sample.slot.pending) continue;
+    if (sample.first_constant != 0u) {
+      sample.slot.pending = false;
+      continue;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    const HRESULT result = context->Map(sample.slot.buffer, 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+    if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+      sample.slot.waiting_presents += 1u;
+      if (sample.slot.waiting_presents > 8u) {
+        sample.slot.pending = false;
+        sample.slot.waiting_presents = 0u;
+      }
+      continue;
+    }
+    if (result == S_OK) {
+      const auto* matrix = static_cast<const float*>(mapped.pData);
+      if (matrix != nullptr && sample.slot.bytes >= 16u * sizeof(float)) {
+        AccumulateShadowOctants(matrix, &mask);
+        sampled = true;
+      }
+      context->Unmap(sample.slot.buffer, 0u);
+      sample.slot.pending = false;
+      sample.slot.waiting_presents = 0u;
+    }
+  }
+  if (sampled) {
+    g_render.shadow_octant_mask |= mask;
+    g_render.shadow_octant_frame = g_render.frame;
+    g_log_ring.Push(g_render.frame, "shadow",
+                    std::format("octants=0x{:02X} from shadowViewProj_g", g_render.shadow_octant_mask));
+  }
+}
+
 inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& call) {
   if (!g_diag_enabled.load(std::memory_order_relaxed)) return;
   auto* device = cmd_list->get_device();
@@ -569,12 +925,34 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
   if (context == nullptr || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
 
-  CloseProducerTiming(context);
+  const uint32_t ps_hash = renodx::utils::state::GetCurrentShaderHash(
+      cmd_list, reshade::api::pipeline_stage::pixel_shader);
+  CloseProducerTiming(context, "draw", ps_hash);
   BeginFrameTiming(context);
   g_render.draws_observed += 1u;
 
-  const uint32_t ps_hash = renodx::utils::state::GetCurrentShaderHash(
-      cmd_list, reshade::api::pipeline_stage::pixel_shader);
+  uint64_t vertex_pipeline = 0u;
+  uint64_t pixel_pipeline = 0u;
+  if (auto* shader_state = renodx::utils::shader::GetCurrentState(cmd_list); shader_state != nullptr) {
+    vertex_pipeline = shader_state->stage_states[renodx::utils::shader::VERTEX_INDEX].pipeline.handle;
+    pixel_pipeline = shader_state->stage_states[renodx::utils::shader::PIXEL_INDEX].pipeline.handle;
+  }
+  VertexShaderInfo vertex = {};
+  PixelShaderInfo pixel = {};
+  bool pixel_known = false;
+  {
+    const std::shared_lock lock(g_shaders.mutex);
+    if (const auto found = g_shaders.vertex.find(vertex_pipeline); found != g_shaders.vertex.end()) {
+      vertex = found->second;
+    }
+    if (const auto found = g_shaders.pixel.find(pixel_pipeline); found != g_shaders.pixel.end()) {
+      pixel = found->second;
+      pixel_known = true;
+    }
+  }
+  const bool light_view = vertex.view == falcom_world::contract::VsView::Light;
+  const bool camera_view = vertex.view == falcom_world::contract::VsView::Camera;
+  const bool before_lighting = g_render.frame_lighting_draws == 0u;
 
   std::array<ID3D11RenderTargetView*, 8> rtvs = {};
   ID3D11DepthStencilView* dsv = nullptr;
@@ -584,26 +962,31 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     if (rtv != nullptr) rtv_count += 1u;
   }
 
-  const bool shadow_candidate = (dsv != nullptr && rtv_count == 0u);
-  const bool gbuffer_draw = (dsv != nullptr && rtv_count >= 2u);
+  // Shadow passes bind a render target next to the depth view, so the light-view vertex shader is the discriminator.
+  const bool shadow_candidate = dsv != nullptr && (light_view || rtv_count == 0u);
+  const bool gbuffer_draw = dsv != nullptr && camera_view && rtv_count >= 2u;
   if (shadow_candidate) {
     g_render.frame_shadow_draws += 1u;
-    if (g_render.shadow_keys.size() < MAX_OVERLAP_KEYS) {
-      g_render.shadow_keys.insert(OverlapKey(context, call));
+    if (call.indirect) {
+      g_render.frame_shadow_indirect_draws += 1u;
+    } else if (g_render.shadow_keys.size() < MAX_OVERLAP_KEYS) {
+      if (const uint64_t key = OverlapKey(context, call); key != 0u) g_render.shadow_keys.insert(key);
     }
+    SampleShadowFrustum(context, dsv, vertex.shadow_cb_slot);
   } else if (gbuffer_draw) {
     g_render.frame_gbuffer_draws += 1u;
-    if (g_render.gbuffer_keys.size() < MAX_OVERLAP_KEYS) {
-      g_render.gbuffer_keys.insert(OverlapKey(context, call));
+    if (call.indirect) {
+      g_render.frame_gbuffer_indirect_draws += 1u;
+    } else if (g_render.gbuffer_keys.size() < MAX_OVERLAP_KEYS) {
+      if (const uint64_t key = OverlapKey(context, call); key != 0u) g_render.gbuffer_keys.insert(key);
     }
   }
 
-  ID3D11ShaderResourceView* env_srv = nullptr;
-  if (dsv != nullptr && rtv_count >= 1u) {
-    context->PSGetShaderResources(17u, 1u, &env_srv);
-  }
+  // Forward t17: the shader's own reflection decides, not a stale SRV binding, and the block is independent of the
+  // G-buffer block because Kai glass also writes four render targets.
   const bool known_pass = IsKnownHash(ps_hash, LIGHTING_HASHES) || IsKnownHash(ps_hash, WATER_SSR_HASHES);
-  if (env_srv != nullptr && !known_pass) {
+  if (pixel_known && pixel.verdict == falcom_world::contract::ForwardEnvVerdict::ForwardEnv && !known_pass
+      && rtv_count >= 1u) {
     ID3D11BlendState* blend = nullptr;
     FLOAT blend_factor[4] = {};
     UINT sample_mask = 0u;
@@ -616,6 +999,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       blend->Release();
     }
     g_render.frame_forward_draws += 1u;
+    g_render.frame_forward_shaders[ps_hash] = pixel.computed_flag;
     g_render.frame_max_rtvs = std::max(g_render.frame_max_rtvs, rtv_count);
     if (g_render.frame_rt0_fmt == 0u && rtvs[0] != nullptr) {
       D3D11_RENDER_TARGET_VIEW_DESC desc = {};
@@ -624,14 +1008,23 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     }
     if (blend_enabled) {
       g_render.frame_glass_draws += 1u;
-      g_render.frame_glass_hash_draws[ps_hash] += 1u;
+      // Two-pass glass shows up as blended forward draws on both sides of the water SSR draw.
+      if (g_render.frame_water_draws != 0u) {
+        g_render.frame_post_water_glass += 1u;
+      } else {
+        g_render.frame_pre_water_glass += 1u;
+      }
+      if (rtvs[0] != nullptr) {
+        g_render.frame_glass_rt0.insert(reinterpret_cast<uintptr_t>(rtvs[0]));
+      }
     } else {
       g_render.frame_opaque_draws += 1u;
     }
     if (!g_render.forward_seen) {
       g_render.forward_seen = true;
       g_log_ring.Push(g_render.frame, "forward",
-                      std::format("first t17 draw ps=0x{:08X} blended={}", ps_hash, blend_enabled));
+                      std::format("first forward_env draw ps=0x{:08X} blended={} rtvs={} computed_flag={}", ps_hash,
+                                  blend_enabled, rtv_count, pixel.computed_flag));
     }
   }
 
@@ -648,7 +1041,12 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
             g_log_ring.Push(g_render.frame, "ssgi", std::format("t9 producer ps=0x{:08X}", ps_hash));
           }
           g_render.kai_ssgi_producer_hash = ps_hash;
-          QueryTripleBegin(context, &g_render.producer_timing);
+          g_render.frame_producer_draws += 1u;
+          if (g_render.frame_producer_draws == 1u) {
+            g_render.frame_producer_rtv_count = rtv_count;
+            g_render.frame_producer_before_lighting = before_lighting;
+          }
+          BeginProducerTiming(context);
         }
         resource->Release();
       }
@@ -665,7 +1063,6 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     if (rtv != nullptr) rtv->Release();
   }
   if (dsv != nullptr) dsv->Release();
-  if (env_srv != nullptr) env_srv->Release();
 }
 
 // Compute dispatches that write the t9 resource identify the Kai SSGI producer.
@@ -675,7 +1072,9 @@ inline void ObserveDispatch(reshade::api::command_list* cmd_list) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11) return;
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
   if (context == nullptr || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
-  CloseProducerTiming(context);
+  const uint32_t producer_hash =
+      renodx::utils::state::GetCurrentShaderHash(cmd_list, reshade::api::pipeline_stage::compute_shader);
+  CloseProducerTiming(context, "dispatch", producer_hash);
   if (g_render.kai_ssgi_t9_resource == 0u) return;
   std::array<ID3D11UnorderedAccessView*, 8> uavs = {};
   context->CSGetUnorderedAccessViews(0u, static_cast<UINT>(uavs.size()), uavs.data());
@@ -685,13 +1084,16 @@ inline void ObserveDispatch(reshade::api::command_list* cmd_list) {
     uav->GetResource(&resource);
     if (resource != nullptr) {
       if (reinterpret_cast<uintptr_t>(resource) == g_render.kai_ssgi_t9_resource) {
-        const uint32_t producer_hash =
-            renodx::utils::state::GetCurrentShaderHash(cmd_list, reshade::api::pipeline_stage::compute_shader);
         if (g_render.kai_ssgi_producer_hash == 0u) {
           g_log_ring.Push(g_render.frame, "ssgi", std::format("t9 producer cs=0x{:08X}", producer_hash));
         }
         g_render.kai_ssgi_producer_hash = producer_hash;
-        QueryTripleBegin(context, &g_render.producer_timing);
+        g_render.frame_producer_draws += 1u;
+        if (g_render.frame_producer_draws == 1u) {
+          g_render.frame_producer_rtv_count = 0u;
+          g_render.frame_producer_before_lighting = g_render.frame_lighting_draws == 0u;
+        }
+        BeginProducerTiming(context);
       }
       resource->Release();
     }
@@ -716,8 +1118,19 @@ inline void PublishSnapshot() {
   census.kai_ssgi_t9_res_handle = g_render.kai_ssgi_t9_resource;
   census.kai_ssgi_producer_hash = g_render.kai_ssgi_producer_hash;
   census.kai_ssgi_producer_gpu_ms = g_render.kai_ssgi_producer_gpu_ms;
+  census.kai_ssgi_producer_draws = g_render.frame_producer_draws;
+  census.kai_ssgi_producer_rtv_count = g_render.frame_producer_rtv_count;
+  census.kai_ssgi_producer_before_lighting = g_render.frame_producer_before_lighting;
+  census.kai_ssgi_producer_samples = g_render.producer_samples;
+  census.kai_ssgi_producer_close = g_render.producer_close;
+  census.kai_ssgi_producer_close_hash = g_render.producer_close_hash;
+  census.kai_ssgi_t9_width = g_render.kai_ssgi_t9_width;
+  census.kai_ssgi_t9_height = g_render.kai_ssgi_t9_height;
+  census.kai_ssgi_t9_format = g_render.kai_ssgi_t9_format;
   census.shadow_draw_count = g_render.frame_shadow_draws;
   census.gbuffer_draw_count = g_render.frame_gbuffer_draws;
+  census.shadow_indirect_draws = g_render.frame_shadow_indirect_draws;
+  census.gbuffer_indirect_draws = g_render.frame_gbuffer_indirect_draws;
   const size_t total_keys = g_render.shadow_keys.size() + g_render.gbuffer_keys.size();
   if (total_keys != 0u) {
     size_t intersection = 0u;
@@ -727,20 +1140,40 @@ inline void PublishSnapshot() {
     const size_t shared = g_render.shadow_keys.size() + g_render.gbuffer_keys.size() - intersection;
     census.vb_ib_overlap_ratio = shared != 0u ? static_cast<float>(intersection) / static_cast<float>(shared) : 0.f;
   }
-  const uint32_t shadow_azimuth_mask = g_render.lamp_azimuth_mask | g_render.sun_azimuth_mask;
-  census.shadow_azimuth_coverage_8octants = shadow_azimuth_mask;
+  // shadow_octants only ever holds shadow-frustum data. A sample is published while it is fresh; with no shadow
+  // frustum sampled, the mask stays zero and the reason code says so.
+  const bool shadow_sample_fresh = g_render.shadow_octant_frame != 0u
+      && g_render.frame >= g_render.shadow_octant_frame
+      && g_render.frame - g_render.shadow_octant_frame <= SHADOW_SAMPLE_FRESH_FRAMES;
+  const uint32_t shadow_octant_mask = shadow_sample_fresh ? g_render.shadow_octant_mask : 0u;
+  census.shadow_azimuth_coverage_8octants = shadow_octant_mask;
+  census.shadow_octants_sample_frame = g_render.shadow_octant_frame;
+  census.sun_azimuth_mask = g_render.sun_azimuth_mask;
+  census.lamp_azimuth_mask = g_render.lamp_azimuth_mask;
+  census.shadow_dsv_groups = static_cast<uint32_t>(g_render.frame_shadow_groups.size());
+  census.shadow_dsv_width = g_render.shadow_dsv_width;
+  census.shadow_dsv_height = g_render.shadow_dsv_height;
+  census.shadow_dsv_array_size = g_render.shadow_dsv_array_size;
   census.lamp_total_count = g_render.lamp_total_count;
   census.lamp_off_frustum_count = g_render.lamp_off_frustum_count;
+  census.lamps_behind_cam = g_render.lamps_behind_cam;
+  census.pre_water_glass_draws = g_render.frame_pre_water_glass;
+  census.post_water_glass_draws = g_render.frame_post_water_glass;
+  census.fwd_t17_glass_rt0_variants = static_cast<uint32_t>(g_render.frame_glass_rt0.size());
   census.fwd_t17_glass_draws = g_render.frame_glass_draws;
   census.fwd_t17_opaque_draws = g_render.frame_opaque_draws;
-  uint32_t max_hash_draws = 0u;
-  for (const auto& [hash, draws] : g_render.frame_glass_hash_draws) {
-    max_hash_draws = std::max(max_hash_draws, draws);
-  }
-  census.fwd_t17_glass_pass_count = g_render.frame_glass_draws == 0u ? 0u : (max_hash_draws > 1u ? 2u : 1u);
+  // Two passes only when blended forward draws appear on both sides of the water SSR draw.
+  census.fwd_t17_glass_pass_count = (g_render.frame_pre_water_glass != 0u ? 1u : 0u)
+      + (g_render.frame_post_water_glass != 0u ? 1u : 0u);
   census.fwd_t17_rt0_fmt = g_render.frame_rt0_fmt;
   census.fwd_t17_max_rtvs = g_render.frame_max_rtvs;
-  census.fwd_t17_computed_o1w_shaders = static_cast<uint32_t>(g_render.frame_glass_hash_draws.size());
+  uint32_t computed_flags = 0u;
+  for (const auto& entry : g_render.frame_forward_shaders) {
+    if (entry.second) computed_flags += 1u;
+  }
+  census.fwd_t17_computed_o1w_shaders = computed_flags;
+  census.resolution_scaling_g = g_render.resolution_scaling[0];
+  census.resolution_scaling_g_y = g_render.resolution_scaling[1];
 
   census.reason_codes[0] = WrvReasonName(g_render.lighting_seen ? WrvReasonCode::NONE : WrvReasonCode::NO_LIGHTING_DRAW);
   census.reason_codes[1] = WrvReasonName(g_render.water_seen ? WrvReasonCode::NONE : WrvReasonCode::NO_WATER_SSR_DRAW);
@@ -752,7 +1185,7 @@ inline void PublishSnapshot() {
                                                                              : WrvReasonCode::KAI_SSGI_PRODUCER_UNKNOWN);
   census.reason_codes[5] =
       WrvReasonName(g_render.lamp_sample_valid ? WrvReasonCode::NONE : WrvReasonCode::LAMP_READBACK_UNAVAILABLE);
-  census.reason_codes[6] = WrvReasonName(shadow_azimuth_mask != 0u ? WrvReasonCode::NONE
+  census.reason_codes[6] = WrvReasonName(shadow_octant_mask != 0u ? WrvReasonCode::NONE
                                                                   : WrvReasonCode::SHADOW_AZIMUTH_UNAVAILABLE);
   census.reason_codes[7] = WrvReasonName(g_diag_enabled.load(std::memory_order_relaxed) ? WrvReasonCode::NONE
                                                                                        : WrvReasonCode::DEBUG_LOG_OFF);
@@ -779,6 +1212,61 @@ inline void PublishSnapshot() {
 
 }  // namespace internal
 
+// utils::pipeline init callback: classifies every vertex and pixel shader once at creation, so ObserveDraw is a
+// table lookup instead of a DXBC parse.
+inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t subobject_count,
+                           const reshade::api::pipeline_subobject* subobjects) {
+  if (info == nullptr || subobjects == nullptr || info->pipeline.handle == 0u) return;
+  // D3D11 input layouts arrive as pipelines carrying vertex shader bytecode; they are never bound as shaders.
+  for (uint32_t index = 0u; index < subobject_count; ++index) {
+    if (subobjects[index].type == reshade::api::pipeline_subobject_type::input_layout) return;
+  }
+  namespace contract = falcom_world::contract;
+  namespace dxbc = falcom_world::dxbc;
+  for (uint32_t index = 0u; index < subobject_count; ++index) {
+    const auto& subobject = subobjects[index];
+    const bool is_vertex = subobject.type == reshade::api::pipeline_subobject_type::vertex_shader;
+    const bool is_pixel = subobject.type == reshade::api::pipeline_subobject_type::pixel_shader;
+    if ((!is_vertex && !is_pixel) || subobject.count == 0u || subobject.data == nullptr) continue;
+    const auto* desc = static_cast<const reshade::api::shader_desc*>(subobject.data);
+    if (desc->code == nullptr || desc->code_size == 0u) continue;
+    const auto* code = static_cast<const uint8_t*>(desc->code);
+    const dxbc::Reflection reflection = dxbc::Parse(desc->code, desc->code_size);
+    if (!reflection.valid) continue;
+    if (is_pixel) {
+      const contract::ForwardEnvInfo forward = contract::ClassifyForwardEnv(reflection);
+      internal::PixelShaderInfo pixel = {.verdict = forward.verdict};
+      if (pixel.verdict == contract::ForwardEnvVerdict::ForwardEnv) {
+        // Sora writes the G-buffer flag word to o1.w, Kai to o1.z; -1 means the shader computes it.
+        const int32_t sora_flag = dxbc::GBufferFlagLiteral(code, desc->code_size);
+        const int32_t kai_flag = falcom_extended_shadows::KaiGBufferFlagLiteral(code, desc->code_size);
+        pixel.gbuffer_flag = sora_flag >= 0 ? sora_flag : kai_flag;
+        pixel.computed_flag = pixel.gbuffer_flag < 0;
+      }
+      const std::unique_lock lock(internal::g_shaders.mutex);
+      internal::g_shaders.pixel.insert_or_assign(info->pipeline.handle, pixel);
+      continue;
+    }
+    internal::VertexShaderInfo vertex = {.view = contract::ClassifyVertexView(reflection)};
+    if (vertex.view == contract::VsView::Light) {
+      for (const auto& resource : reflection.resources) {
+        if (resource.type == dxbc::kInputCBuffer && resource.name == "cb_shadow") {
+          vertex.shadow_cb_slot = static_cast<int32_t>(resource.bind_point);
+        }
+      }
+    }
+    const std::unique_lock lock(internal::g_shaders.mutex);
+    internal::g_shaders.vertex.insert_or_assign(info->pipeline.handle, vertex);
+  }
+}
+
+inline void OnDestroyPipeline(reshade::api::device* device, reshade::api::pipeline pipeline) {
+  (void)device;
+  const std::unique_lock lock(internal::g_shaders.mutex);
+  internal::g_shaders.vertex.erase(pipeline.handle);
+  internal::g_shaders.pixel.erase(pipeline.handle);
+}
+
 // Draw / dispatch / present entry points, registered as ReShade events.
 inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t vertex_count, uint32_t instance_count,
                    uint32_t first_vertex, uint32_t first_instance) {
@@ -799,9 +1287,11 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
 inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* cmd_list, reshade::api::indirect_command type,
                                      reshade::api::resource, uint64_t, uint32_t, uint32_t) {
   if (type == reshade::api::indirect_command::draw) {
-    internal::ObserveDraw(cmd_list, internal::DrawCall{});
+    internal::ObserveDraw(cmd_list, internal::DrawCall{.indirect = true});
   } else if (type == reshade::api::indirect_command::draw_indexed) {
-    internal::ObserveDraw(cmd_list, internal::DrawCall{.indexed = true});
+    internal::ObserveDraw(cmd_list, internal::DrawCall{.indexed = true, .indirect = true});
+  } else if (type == reshade::api::indirect_command::dispatch) {
+    internal::ObserveDispatch(cmd_list);
   }
   return false;
 }
@@ -823,7 +1313,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(immediate->get_native()));  // NOLINT(performance-no-int-to-ptr)
   if (context == nullptr) return;
 
-  internal::CloseProducerTiming(context);
+  internal::CloseProducerTiming(context, "present", internal::g_render.lighting_ps_hash);
   if (internal::g_render.frame_timing_open) {
     for (auto& slot : internal::g_render.timing_slots) {
       if (slot.open) {
@@ -842,13 +1332,28 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
                : internal::g_render.total_ms * 0.9f + static_cast<float>(milliseconds) * 0.1f);
     }
   }
-  const double producer_ms = internal::QueryTriplePoll(context, &internal::g_render.producer_timing);
+  double producer_ms = -1.0;
+  for (auto& slot : internal::g_render.producer_timings) {
+    const double measured = internal::QueryTriplePoll(context, &slot);
+    if (measured < 0.0) continue;
+    producer_ms = measured;
+    internal::g_render.producer_samples += 1u;
+    internal::g_render.producer_ms_ema = internal::g_render.producer_samples == 1u
+        ? static_cast<float>(measured)
+        : internal::g_render.producer_ms_ema * 0.9f + static_cast<float>(measured) * 0.1f;
+  }
   if (producer_ms >= 0.0) {
-    internal::g_render.kai_ssgi_producer_gpu_ms = static_cast<float>(producer_ms);
+    internal::g_render.kai_ssgi_producer_gpu_ms = internal::g_render.producer_ms_ema;
+    g_log_ring.Push(internal::g_render.frame, "ssgi",
+                    std::format("producer sample={:.3f}ms ema={:.3f}ms n={} closed_by={} ps=0x{:08X}",
+                                producer_ms, internal::g_render.producer_ms_ema,
+                                internal::g_render.producer_samples, internal::g_render.producer_close,
+                                internal::g_render.producer_close_hash));
   }
 
   internal::PollConstantBufferReadback(context);
   internal::PollLampReadback(context);
+  internal::PollShadowSamples(context);
 
   const auto back_buffer = swapchain->get_current_back_buffer();
   const auto desc = device->get_resource_desc(back_buffer);
@@ -871,16 +1376,26 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   // Frame rollover: the next frame's counters start empty.
   internal::g_render.shadow_keys.clear();
   internal::g_render.gbuffer_keys.clear();
-  internal::g_render.frame_glass_hash_draws.clear();
+  internal::g_render.frame_forward_shaders.clear();
+  internal::g_render.frame_glass_rt0.clear();
+  internal::g_render.frame_shadow_groups.clear();
+  internal::g_render.frame_shadow_sample_keys.clear();
   internal::g_render.frame_lighting_draws = 0u;
   internal::g_render.frame_water_draws = 0u;
   internal::g_render.frame_shadow_draws = 0u;
+  internal::g_render.frame_shadow_indirect_draws = 0u;
   internal::g_render.frame_gbuffer_draws = 0u;
+  internal::g_render.frame_gbuffer_indirect_draws = 0u;
   internal::g_render.frame_forward_draws = 0u;
   internal::g_render.frame_glass_draws = 0u;
   internal::g_render.frame_opaque_draws = 0u;
+  internal::g_render.frame_pre_water_glass = 0u;
+  internal::g_render.frame_post_water_glass = 0u;
   internal::g_render.frame_max_rtvs = 0u;
   internal::g_render.frame_rt0_fmt = 0u;
+  internal::g_render.frame_producer_draws = 0u;
+  internal::g_render.frame_producer_rtv_count = 0u;
+  internal::g_render.frame_producer_before_lighting = false;
   internal::g_render.frame += 1u;
 }
 
@@ -892,16 +1407,29 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     if (slot.end != nullptr) slot.end->Release();
     slot = {};
   }
-  auto& producer = internal::g_render.producer_timing;
-  if (producer.disjoint != nullptr) producer.disjoint->Release();
-  if (producer.begin != nullptr) producer.begin->Release();
-  if (producer.end != nullptr) producer.end->Release();
-  producer = {};
+  for (auto& slot : internal::g_render.producer_timings) {
+    if (slot.disjoint != nullptr) slot.disjoint->Release();
+    if (slot.begin != nullptr) slot.begin->Release();
+    if (slot.end != nullptr) slot.end->Release();
+    slot = {};
+  }
+  for (auto& sample : internal::g_render.shadow_samples) {
+    if (sample.slot.buffer != nullptr) sample.slot.buffer->Release();
+    sample = {};
+  }
   for (auto* slot : {&internal::g_render.cb_staging, &internal::g_render.lamps_staging}) {
     if (slot->buffer != nullptr) slot->buffer->Release();
     *slot = {};
   }
   internal::g_render.frame_timing_open = false;
+  internal::g_render.shadow_octant_mask = 0u;
+  internal::g_render.shadow_octant_frame = 0u;
+  internal::g_render.shadow_dsv_logged.clear();
+  {
+    const std::unique_lock lock(internal::g_shaders.mutex);
+    internal::g_shaders.vertex.clear();
+    internal::g_shaders.pixel.clear();
+  }
 }
 
 // Copies the published snapshot and the log ring to the Windows clipboard. The
@@ -920,12 +1448,15 @@ inline void CopyReportToClipboard(const char* game) {
     text += std::format("[device]\n  api={} adapter='{}' swapchain={}x{} fmt={}\n  depth={}x{} fmt={} inverted={}\n",
                         census.device_api, census.adapter_desc, census.swapchain_w, census.swapchain_h,
                         census.swapchain_fmt, census.depth_w, census.depth_h, census.depth_fmt, census.depth_inverted);
-    text += std::format("[wrv_state]\n  frame={} tier={} ao_mode={} debug_view={} draws_observed={}\n", snapshot.frame,
+    text += std::format("[wrv_state]\n  frame={} tier={} ao_mode={} debug_view={} draws_observed={}\n"
+                        "  resolution_scaling_g={:.4f},{:.4f}\n",
+                        snapshot.frame,
                         snapshot.tier == WrvTier::Off ? "off" : (snapshot.tier == WrvTier::Low ? "low"
                             : (snapshot.tier == WrvTier::Mid ? "mid" : "high")),
                         snapshot.ao_mode == WrvAoMode::Off ? "off" : (snapshot.ao_mode == WrvAoMode::HybridMacro
                             ? "hybrid_macro" : "unified"),
-                        static_cast<uint32_t>(snapshot.debug_view), snapshot.draws_observed);
+                        static_cast<uint32_t>(snapshot.debug_view), snapshot.draws_observed,
+                        census.resolution_scaling_g, census.resolution_scaling_g_y);
     const WrvPassTimings& timings = snapshot.timings;
     text += std::format("[timings_ms]\n  total={:.3f} voxelize={:.3f} radiance={:.3f} inject={:.3f} relight={:.3f} "
                         "mips={:.3f} diffuse_ao={:.3f} svgf_gi={:.3f} svgf_ao={:.3f} mat_extract={:.3f} hiz={:.3f} "
@@ -941,14 +1472,31 @@ inline void CopyReportToClipboard(const char* game) {
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"
-                        "  lamps={} off_frustum={}\n"
-                        "  fwd_t17_glass={} fwd_t17_opaque={} glass_passes={} rt0_fmt={} max_rtvs={} o1w_shaders={}\n",
+                        "  shadow_octants_sample_frame={} sun_octants=0x{:02X} lamp_octants=0x{:02X}\n"
+                        "  shadow_indirect={} gbuffer_indirect={} shadow_dsv={}x{}x{} groups={}\n"
+                        "  lamps={} off_frustum={} behind_cam={}\n"
+                        "  fwd_t17_glass={} fwd_t17_opaque={} glass_passes={} rt0_fmt={} max_rtvs={} "
+                        "o1w_shaders={}\n"
+                        "  pre_water_glass={} post_water_glass={} glass_rt0_variants={}\n"
+                        "  kai_ssgi_producer_draws={} producer_rtv_count={} producer_before_lighting={} "
+                        "producer_samples={}\n"
+                        "  kai_ssgi_producer_closed_by={} close_ps=0x{:08X} t9={}x{} fmt={}\n",
                         census.lighting_ps_hash, census.water_ssr_ps_hash, census.free_srv_slots_verified,
                         census.kai_ssgi_t9_res_handle, census.kai_ssgi_producer_hash, census.kai_ssgi_producer_gpu_ms,
                         census.shadow_draw_count, census.gbuffer_draw_count, census.vb_ib_overlap_ratio,
-                        census.shadow_azimuth_coverage_8octants, census.lamp_total_count, census.lamp_off_frustum_count,
-                        census.fwd_t17_glass_draws, census.fwd_t17_opaque_draws, census.fwd_t17_glass_pass_count,
-                        census.fwd_t17_rt0_fmt, census.fwd_t17_max_rtvs, census.fwd_t17_computed_o1w_shaders);
+                        census.shadow_azimuth_coverage_8octants, census.shadow_octants_sample_frame,
+                        census.sun_azimuth_mask, census.lamp_azimuth_mask, census.shadow_indirect_draws,
+                        census.gbuffer_indirect_draws, census.shadow_dsv_width, census.shadow_dsv_height,
+                        census.shadow_dsv_array_size, census.shadow_dsv_groups, census.lamp_total_count,
+                        census.lamp_off_frustum_count, census.lamps_behind_cam, census.fwd_t17_glass_draws,
+                        census.fwd_t17_opaque_draws, census.fwd_t17_glass_pass_count, census.fwd_t17_rt0_fmt,
+                        census.fwd_t17_max_rtvs, census.fwd_t17_computed_o1w_shaders, census.pre_water_glass_draws,
+                        census.post_water_glass_draws, census.fwd_t17_glass_rt0_variants,
+                        census.kai_ssgi_producer_draws, census.kai_ssgi_producer_rtv_count,
+                        census.kai_ssgi_producer_before_lighting, census.kai_ssgi_producer_samples,
+                        census.kai_ssgi_producer_close != nullptr ? census.kai_ssgi_producer_close : "none",
+                        census.kai_ssgi_producer_close_hash, census.kai_ssgi_t9_width, census.kai_ssgi_t9_height,
+                        census.kai_ssgi_t9_format);
     text += "[reasons]\n";
     for (size_t index = 0u; index < census.reason_codes.size(); ++index) {
       text += std::format("  {}: {}\n", index,
