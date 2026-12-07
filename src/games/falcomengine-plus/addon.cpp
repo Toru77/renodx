@@ -60,6 +60,7 @@
 #include "./framegen/framegen_camera.hpp"  // FG M4a: cb_scene camera for frame generation constants
 #include "./framegen/framegen_report.hpp"  // FG M7: debug report (Copy report)
 #include "./extended_shadows_diag.hpp"  // Extended Shadows: M0 diagnostics and M1 cube shadow maps
+#include "./customshaders/wrv/wrv_report.hpp"  // WRV M0: debug log ring, runtime census and Copy report
 
 namespace {
 
@@ -17415,6 +17416,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::present>(falcom_extended_shadows::OnPresent);
       reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_extended_shadows::OnDestroyPipeline);
       reshade::register_event<reshade::addon_event::destroy_device>(falcom_extended_shadows::OnDestroyDevice);
+      // WRV M0: the census reads the lighting depth SRV at the game-specific register (t4 Sora, t3 Kai).
+      falcom_wrv::SetLightingDepthRegister(IsKai() ? kLightingDepthRegisterKai : kLightingDepthRegister);
+      reshade::register_event<reshade::addon_event::draw>(falcom_wrv::OnDraw);
+      reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
+      reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_wrv::OnDrawOrDispatchIndirect);
+      reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
+      reshade::register_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+      reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
       // HUD shaders: the companion's "hud" entries (games/falcomengine/addon.cpp).
       if (IsKai()) {
         falcom_framegen::camera::g_state.prev_view_proj_register = 85;
@@ -17461,6 +17470,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::present>(falcom_extended_shadows::OnPresent);
       reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_extended_shadows::OnDestroyPipeline);
       reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_extended_shadows::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::OnDraw);
+      reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
+      reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_wrv::OnDrawOrDispatchIndirect);
+      reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
+      reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
       reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
       reshade::unregister_event<reshade::addon_event::update_buffer_region>(falcom_framegen::camera::OnUpdateBufferRegion);
@@ -18459,6 +18474,54 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .section = "Extended Shadows",
         .on_draw = falcom_extended_shadows::DrawTelemetryPanel,
         .is_visible = extended_shadows_visible,
+    });
+  }
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    // WRV M0: the dedicated diagnostics tab. The toggle only feeds the in-memory ring and the passive observers; the
+    // report is never written to reshade.log.
+    const auto wrv_visible = []() { return IsKai() || IsSora1st() || IsSora2nd(); };
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvDebugLog",
+        .binding = &falcom_wrv::g_debug_log_enabled,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "WRV Debug Log",
+        .section = "WRV",
+        .tooltip = "Passive M0 observation only: counts the game's shadow, G-buffer, lighting, water SSR and forward t17 "
+                   "draws, samples depth polarity, the t11 lamp buffer and the Kai t9 SSGI producer, and keeps the last "
+                   "256 lines in memory. It never writes to reshade.log and changes no rendered pixel.",
+        .labels = {"Off", "On"},
+        .on_change = []() { falcom_wrv::SyncDebugLog(); },
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCopyReport",
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .can_reset = false,
+        .label = "WRV report",
+        .section = "WRV",
+        .on_draw = []() {
+          if (ImGui::Button("Copy report")) {
+            falcom_wrv::CopyReportToClipboard(
+                (IsKai() ? "kai" : (IsSora2nd() ? "sora2nd" : (IsSora1st() ? "sora1st" : "other"))));
+          }
+          uint64_t draws = 0u;
+          float total_ms = 0.f;
+          {
+            const std::shared_lock lock(falcom_wrv::g_wrv_snapshot.mutex);
+            draws = falcom_wrv::g_wrv_snapshot.draws_observed;
+            total_ms = falcom_wrv::g_wrv_snapshot.timings.total_ms;
+          }
+          const uint64_t copied_tick = falcom_wrv::g_copy_feedback_tick.load(std::memory_order_relaxed);
+          ImGui::SameLine();
+          if (copied_tick != 0u && GetTickCount64() - copied_tick < falcom_wrv::COPY_FEEDBACK_MS) {
+            ImGui::Text("Copied (%u chars)", falcom_wrv::g_copy_feedback_chars.load(std::memory_order_relaxed));
+          } else {
+            ImGui::TextDisabled("Observed %llu draws, frame %.2f ms.", static_cast<unsigned long long>(draws), total_ms);
+          }
+          return false;
+        },
+        .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::g_debug_log_enabled >= 0.5f; },
     });
   }
   falcom_world::Use(fdw_reason, IsSora2nd());

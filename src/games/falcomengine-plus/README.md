@@ -38,6 +38,12 @@ The Forward Reflections tab patches texEnvMap_g/SmplCube_s pixel shaders whose G
 
 **Code:** [`world/contract/shader_registry.hpp`](world/contract/shader_registry.hpp), [`world/contract/shader_contract.hpp`](world/contract/shader_contract.hpp), [`world/world_settings.hpp`](world/world_settings.hpp).
 
+#### World Radiance Volume (WRV)
+
+World Radiance Volume (WRV) is the shared world-space radiance representation planned for ambient occlusion, diffuse GI and reflections. Its code and the M0 runtime census live under [`customshaders/wrv/`](customshaders/wrv/), and the `WRV` sidebar tab adds `WRV Debug Log` plus a clipboard `Copy report` that never writes to `reshade.log`.
+
+**Code:** [`customshaders/wrv`](customshaders/wrv/).
+
 #### Bindless albedo mirrors
 
 Bindless albedo mirrors keep fence-safe D3D11 copies of material-atlas source mip chains so the D3D12 path tracer can index them through its bindless SRV heap; they are the default albedo source, with the legacy atlas kept compiled and toggleable for A/B. Shareable formats use zero-copy SHARED_NTHANDLE mirrors; non-shareable BC7/BC4/BC5 textures are staged through a budgeted D3D11 copy and uploaded into native D3D12 BCn textures. A mirror is published to materials only after its upload and SRV are in place, and retired slots are null-scrubbed and quarantined until their fence completes.
