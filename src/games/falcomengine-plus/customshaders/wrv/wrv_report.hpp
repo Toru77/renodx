@@ -1257,6 +1257,7 @@ inline void PublishSnapshot() {
     census.static_cache_hits = g_runtime_stats.static_cache_hits;
     census.static_shadow_dedup_hits = g_runtime_stats.static_shadow_dedup_hits;
     census.lamp_cache_active = g_runtime_stats.lamp_cache_active;
+    census.lamp_cache_map = g_runtime_stats.lamp_cache_map;
     census.frame_reissue_direct = g_runtime_stats.frame_reissue_direct;
     census.frame_reissue_indirect = g_runtime_stats.frame_reissue_indirect;
     census.frame_cache_hits = g_runtime_stats.frame_cache_hits;
@@ -1624,7 +1625,7 @@ inline void CopyReportToClipboard(const char* game) {
                         "static_shadow_dedup_hits={}\n"
                         "  frame_reissue_direct={} frame_reissue_indirect={} frame_reissue_tris={} frame_cache_hits={} "
                         "frame_shadow_dedup={} frame_oversized={}\n"
-                        "  lamp_cache_active={}\n",
+                        "  lamp_cache_active={} lamp_cache_map={}\n",
                         census.backend_status, census.tier_implied_by_debug ? 1u : 0u,
                         census.recapture_pending ? 1u : 0u,
                         census.internal_depth_w, census.internal_depth_h,
@@ -1632,7 +1633,8 @@ inline void CopyReportToClipboard(const char* game) {
                         census.voxel_octants_clipmap, census.static_reissue_direct, census.static_reissue_indirect,
                         census.static_cache_hits, census.static_shadow_dedup_hits, census.frame_reissue_direct,
                         census.frame_reissue_indirect, census.frame_reissue_triangles, census.frame_cache_hits,
-                        census.frame_shadow_dedup_hits, census.frame_oversized_reissues, census.lamp_cache_active);
+                        census.frame_shadow_dedup_hits, census.frame_oversized_reissues, census.lamp_cache_active,
+                        census.lamp_cache_map);
     text += std::format("  capture={} view={}/{} enqueued={} saved={} failed={} error={}\n",
                         census.capture.phase, census.capture.view_index,
                         static_cast<uint32_t>(WrvDebugView::COUNT), census.capture.enqueued, census.capture.saved,

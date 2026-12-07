@@ -180,9 +180,14 @@ void main(uint2 p : SV_DispatchThreadID)
       int3 probe_window = int3(0, 0, 0);
       if (!WrvSelectCascade(wrv_camera_pos.xyz + view_dir * travel, probe_cascade, probe_window)) break;
       const uint3 probe_stacked = WrvStackedFromWindow(probe_window, probe_cascade);
-      accumulated += transmittance * WrvDirectionalRadiance(probe_stacked, -view_dir);
+      // Emission is weighted by the coverage the step adds, so a thick surface integrates to 1.0 x L instead of summing
+      // every occupied step's radiance into a white blowout. Empty steps contribute nothing and skip six face loads.
       const float step_opacity = WrvTier(g_wrv_albedo_tier[probe_stacked]) != 0u ? 1.0 : 0.0;
-      transmittance *= (1.0 - step_opacity * 0.35);
+      const float step_alpha = step_opacity * 0.35;
+      if (step_alpha > 0.0) {
+        accumulated += transmittance * step_alpha * WrvDirectionalRadiance(probe_stacked, -view_dir);
+        transmittance *= (1.0 - step_alpha);
+      }
       if (transmittance < 0.05) break;
       travel += wrv_cascade_voxel_size[probe_cascade].x * 0.75;
       if (travel >= march_end) break;

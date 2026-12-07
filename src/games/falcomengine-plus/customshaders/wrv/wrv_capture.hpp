@@ -363,8 +363,23 @@ inline bool WriteJob(const CaptureJob& job, std::string* error) {
       target[3] = 255u;
     }
   }
-  if (!renodx::utils::png::WriteRgba8(job.path, job.width, job.height, rgba)) {
-    *error = std::format("WriteRgba8 failed for {}", job.path.string());
+  // Write beside the destination and rename into place: a crash, a device loss or a full disk can then never leave a
+  // truncated PNG under the final name, and every failure path removes the partial file.
+  std::filesystem::path temporary = job.path;
+  temporary += ".tmp";
+  if (!renodx::utils::png::WriteRgba8(temporary, job.width, job.height, rgba)) {
+    std::error_code remove_error;
+    std::filesystem::remove(temporary, remove_error);
+    *error = std::format("WriteRgba8 failed for {}", temporary.string());
+    return false;
+  }
+  std::error_code rename_error;
+  std::filesystem::rename(temporary, job.path, rename_error);
+  if (rename_error) {
+    std::error_code remove_error;
+    std::filesystem::remove(temporary, remove_error);
+    *error = std::format("rename failed for {} ({}): {}", job.path.string(), rename_error.value(),
+                         rename_error.message());
     return false;
   }
   return true;
@@ -742,7 +757,9 @@ inline void OnDestroyDevice() {
     g_log_ring.Push(state.last_frame, "capture", message);
     return;
   }
-  if (phase != Phase::Idle) PublishState(Phase::Idle, 0u, 0u, {}, {}, {});
+  // A completed capture keeps its phase and counts across device loss so the report still reads capture=done; only a
+  // run that never reached a terminal state is reset.
+  if (phase != Phase::Idle && phase != Phase::Done) PublishState(Phase::Idle, 0u, 0u, {}, {}, {});
 }
 
 // DllMain(DLL_PROCESS_DETACH) fallback, called with the loader lock held. Joining a worker that is inside WIC or a

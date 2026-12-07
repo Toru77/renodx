@@ -254,6 +254,8 @@ struct WrvRuntimeStats {
   uint64_t static_cache_hits = 0u;
   uint64_t static_shadow_dedup_hits = 0u;
   uint32_t lamp_cache_active = 0u;
+  // Distinct fixtures the persistent cache holds; active <= map, and a saturated map is the eviction warning.
+  uint32_t lamp_cache_map = 0u;
   // Per-frame counters, published next to the cumulative totals above.
   uint32_t frame_reissue_direct = 0u;
   uint32_t frame_reissue_indirect = 0u;
@@ -347,6 +349,7 @@ struct WrvM0Census {
   uint64_t static_cache_hits = 0u;
   uint64_t static_shadow_dedup_hits = 0u;
   uint32_t lamp_cache_active = 0u;
+  uint32_t lamp_cache_map = 0u;
   uint32_t frame_reissue_direct = 0u;
   uint32_t frame_reissue_indirect = 0u;
   uint32_t frame_cache_hits = 0u;

@@ -9,6 +9,10 @@
 // and written as six directional RGBA16F faces carrying un-premultiplied radiance plus the surface's per-face coverage.
 // Six UAVs per cascade dispatch stays inside D3D11's eight-slot limit. Tier-2 albedo is absent in M1.
 //
+// Lamps are culled per 8x8 tile before any voxel is shaded. The tile builds the AABB of its 64 voxel centres and keeps
+// every lamp whose sphere reaches that box, so each voxel tests only the lamps that can actually reach its tile instead
+// of all 256. A tile with no occupied voxel never touches the lamp table at all.
+//
 // This pass runs before G-buffer injection on the same frame, so the injector's direct stores always win over a relight
 // that read the previous frame's tier words; running it afterwards would clobber fresh Tier-3 voxels for one frame
 // every time their slice came around.
@@ -32,6 +36,14 @@ cbuffer cb_scene : register(b0)
 
 static const uint kShadowSteps = 10u;
 static const float kShadowStepVoxels = 2.0f;
+// Mirror of kWrvLampCapacity: a tile can keep at most one entry per lamp in the ring buffer.
+static const uint kWrvTileLampCapacity = 256u;
+
+// Shared per 8x8 tile: whether any voxel is occupied and the lamp indices whose sphere reaches the tile's voxel-centre
+// AABB.
+groupshared uint gs_any_occupied;
+groupshared uint gs_lamp_count;
+groupshared uint gs_lamp_indices[kWrvTileLampCapacity];
 
 bool WrvSunVisible(int3 window, uint cascade)
 {
@@ -50,7 +62,7 @@ bool WrvSunVisible(int3 window, uint cascade)
 }
 
 [numthreads(8, 8, 1)]
-void main(uint3 dispatch : SV_DispatchThreadID)
+void main(uint3 dispatch : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint group_index : SV_GroupIndex)
 {
   const uint3 grid = wrv_grid_dim.xyz;
   const uint cascade = wrv_pass_state.x;
@@ -59,17 +71,61 @@ void main(uint3 dispatch : SV_DispatchThreadID)
 
   const uint slice_start = wrv_pass_state.y;
   const uint slice_count = wrv_pass_state.z;
-  if (dispatch.z >= slice_count) return;
   const uint vz = slice_start + dispatch.z;
-  if (vz >= grid.z) return;
-  if (dispatch.x >= grid.x || dispatch.y >= grid.y) return;
 
-  const uint3 stacked = WrvStackedFromWindow(int3(dispatch.xy, vz), cascade);
-  const uint packed_albedo = g_wrv_albedo_tier[stacked];
-  if (WrvTier(packed_albedo) == 0u) {
-    [unroll]
-    for (uint empty_face = 0u; empty_face < 6u; ++empty_face) {
-      g_wrv_face_out[empty_face][stacked] = float4(0.0, 0.0, 0.0, 0.0);
+  const float3 voxel_size = wrv_cascade_voxel_size[cascade].xyz;
+  const int3 origin = wrv_cascade_origin[cascade].xyz;
+
+  // fxc requires every barrier in non-varying flow control, so the per-thread grid and slice tests become one flag and
+  // out-of-grid threads record an empty voxel instead of returning before the barriers below.
+  const bool in_bounds = dispatch.x < grid.x && dispatch.y < grid.y && dispatch.z < slice_count && vz < grid.z;
+  const int3 window = int3(dispatch.xy, vz);
+  uint3 stacked = uint3(0, 0, 0);
+  uint packed_albedo = 0u;
+  bool occupied = false;
+  if (in_bounds) {
+    stacked = WrvStackedFromWindow(window, cascade);
+    packed_albedo = g_wrv_albedo_tier[stacked];
+    occupied = WrvTier(packed_albedo) != 0u;
+  }
+
+  if (group_index == 0u) {
+    gs_any_occupied = 0u;
+    gs_lamp_count = 0u;
+  }
+  GroupMemoryBarrierWithGroupSync();
+  if (occupied) InterlockedOr(gs_any_occupied, 1u);
+  GroupMemoryBarrierWithGroupSync();
+
+  // The tile's voxel centres span one grid cell per axis, so testing the lamp sphere against their AABB is exact: a
+  // lamp that cannot reach any centre of this tile cannot light any voxel in it. The block condition is group-uniform,
+  // and the barrier below stays outside it so fxc keeps the sync in non-varying flow control.
+  if (gs_any_occupied != 0u) {
+    const int3 tile_first = int3((int)(gid.x * 8u), (int)(gid.y * 8u), (int)vz);
+    const int3 tile_last = min(tile_first + int3(7, 7, 0), int3(grid) - 1);
+    const float3 tile_min = ((float3)(origin + tile_first) + 0.5) * voxel_size;
+    const float3 tile_max = ((float3)(origin + tile_last) + 0.5) * voxel_size;
+
+    const uint lamp_count = min(wrv_lamp_count, kWrvTileLampCapacity);
+    for (uint lamp_index = group_index; lamp_index < lamp_count; lamp_index += 64u) {
+      const WrvCachedLamp lamp = g_wrv_lamps[lamp_index];
+      const float radius = lamp.pos_radius.w;
+      if (radius <= 0.0) continue;
+      const float3 offset = lamp.pos_radius.xyz - clamp(lamp.pos_radius.xyz, tile_min, tile_max);
+      if (dot(offset, offset) >= radius * radius) continue;
+      uint slot;
+      InterlockedAdd(gs_lamp_count, 1u, slot);
+      gs_lamp_indices[slot] = lamp_index;
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (!occupied) {
+    if (in_bounds) {
+      [unroll]
+      for (uint empty_face = 0u; empty_face < 6u; ++empty_face) {
+        g_wrv_face_out[empty_face][stacked] = float4(0.0, 0.0, 0.0, 0.0);
+      }
     }
     return;
   }
@@ -78,9 +134,6 @@ void main(uint3 dispatch : SV_DispatchThreadID)
   const float3 albedo = min(WrvUnpackRgb8(WrvPackedAlbedo(packed_albedo)), 0.85.xxx);
   const float3 normal = WrvUnpackNormal24(g_wrv_normal[stacked] & 0x00FFFFFFu);
 
-  const float3 voxel_size = wrv_cascade_voxel_size[cascade].xyz;
-  const int3 window = int3(dispatch.xy, vz);
-  const int3 origin = wrv_cascade_origin[cascade].xyz;
   const float3 world = ((float3)(origin + window) + 0.5) * voxel_size;
 
   // 9-band SH ambient identical to wrv_radiance.cs_5_0.hlsl: the same probe the game lights every deferred surface
@@ -98,14 +151,15 @@ void main(uint3 dispatch : SV_DispatchThreadID)
   // Persistent world-space lamp ring buffer: the engine frustum-culls t11 before upload, so lamps behind the camera only
   // exist here. Attenuation, spot cone and translucency mirror the game's own LightParam falloff.
   float3 lamps = 0.0;
-  const uint lamp_count = min(wrv_lamp_count, 256u);
-  for (uint lamp_index = 0u; lamp_index < lamp_count; ++lamp_index) {
-    const WrvCachedLamp lamp = g_wrv_lamps[lamp_index];
+  const uint culled_lamp_count = min(gs_lamp_count, kWrvTileLampCapacity);
+  for (uint culled_index = 0u; culled_index < culled_lamp_count; ++culled_index) {
+    const WrvCachedLamp lamp = g_wrv_lamps[gs_lamp_indices[culled_index]];
     const float radius = lamp.pos_radius.w;
     if (radius <= 0.0) continue;
     const float3 to_lamp = lamp.pos_radius.xyz - world;
-    const float distance = length(to_lamp);
-    if (distance >= radius) continue;
+    const float dist_sq = dot(to_lamp, to_lamp);
+    if (dist_sq >= radius * radius) continue;
+    const float distance = sqrt(dist_sq);
     const float3 lamp_dir = to_lamp / max(distance, 1e-5);
     const float radius_inv = lamp.params.y > 0.0 ? lamp.params.y : rcp(max(radius, 1e-5));
     const float attenuation = max(0.0, 1.0 - pow(abs(distance * radius_inv), max(lamp.color_attenuation.w, 1e-4)));
