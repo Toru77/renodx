@@ -61,7 +61,10 @@ inline constexpr uint32_t kWrvAnisoMipDivisor = 4u;  // mip 2 is 1/4 along each 
 inline constexpr uint32_t kWrvDummyRtvSize = 128u;
 // Persistent world-space lamp cache: capacity, TTL, and the camera-jump thresholds that force a burst refresh or a wipe.
 inline constexpr uint32_t kWrvLampCapacity = 256u;
-inline constexpr uint64_t kWrvLampTtlMs = 2000u;
+inline constexpr uint64_t kWrvLampTtlMs = 30000u;
+// Two same-kind samples this close are one moving fixture, not two lamps: the 1 cm key separates distinct fixtures, this
+// radius folds a mover's successive keys back into a single slot. The eviction reach is derived per tier in wrv_backend.hpp.
+inline constexpr float kWrvLampMergeMeters = 0.05f;
 inline constexpr float kWrvLampBurstMeters = 4.f;
 inline constexpr float kWrvLampWipeMeters = 12.f;
 inline constexpr uint64_t kWrvLampSampleIntervalFrames = 2u;
@@ -96,16 +99,25 @@ struct alignas(16) WrvPassCb {
 static_assert(sizeof(WrvPassCb) == 64u, "WrvPassCb mirrors cbuffer WrvPass at b12");
 
 // StructuredBuffer<WrvCachedLamp>: the persistent world-space lamp table, independent of the game's per-frame frustum
-// culling. rgb is the lamp colour, w is the reachable radius; pos is world space.
+// culling. The layout is the game's LightParam reduced to the fields relight needs; see wrv_common.hlsli for the GPU
+// mirror. flags bit 0 is is_spot.
 struct alignas(16) WrvCachedLamp {
-  float pos[4];
-  float color[4];
+  float pos_radius[4];          // xyz world position, w radius
+  float color_attenuation[4];   // rgb colour, w attenuation exponent
+  float spot_dir_angle[4];      // xyz spot direction, w inverse spot angle (0 = omnidirectional)
+  float params[4];              // x attenuation_angle, y radius_inv, z translucency, w flags
 };
-static_assert(sizeof(WrvCachedLamp) == 32u, "WrvCachedLamp must match the relight StructuredBuffer stride");
+static_assert(sizeof(WrvCachedLamp) == 64u, "WrvCachedLamp must match the relight StructuredBuffer stride");
 
-// Settings bindings owned by the WRV tab.
+// Settings bindings owned by the WRV tab. A capture never writes these: it stages a debug view through the override
+// atomics below so clearing them restores the user's exact settings on completion, cancel, error or device loss.
 inline float g_quality = 0.f;
 inline float g_debug_view = 0.f;
+inline std::atomic<int32_t> g_capture_override_view{-1};
+inline std::atomic<bool> g_capture_keep_tier_alive{false};
+
+inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT)> kWrvDebugViewLabels = {
+    "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume"};
 
 inline uint32_t RequestedQualityTier() {
   const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));
@@ -113,16 +125,24 @@ inline uint32_t RequestedQualityTier() {
 }
 
 inline uint32_t RequestedDebugView() {
+  const int32_t override_view = g_capture_override_view.load(std::memory_order_relaxed);
+  if (override_view >= 0) {
+    return static_cast<uint32_t>(std::clamp(override_view, 0, static_cast<int32_t>(WrvDebugView::COUNT) - 1));
+  }
   const int view = static_cast<int>(std::lround(std::isfinite(g_debug_view) ? g_debug_view : 0.f));
   return static_cast<uint32_t>(std::clamp(view, 0, static_cast<int>(WrvDebugView::COUNT) - 1));
 }
 
 // A debug view implies Mid so selecting a view with Quality Off renders immediately; returning the view to Off with
-// Quality still Off releases every WRV resource again. Backend support is enforced in wrv_backend.hpp.
+// Quality still Off releases every WRV resource again. Backend support is enforced in wrv_backend.hpp. The capture
+// keeps the tier alive only while its own override is staging a view.
 inline uint32_t EffectiveTier() {
   const uint32_t tier = RequestedQualityTier();
   if (tier != 0u) return tier;
-  return RequestedDebugView() != 0u ? static_cast<uint32_t>(WrvTier::Mid) : 0u;
+  if (RequestedDebugView() != 0u || g_capture_keep_tier_alive.load(std::memory_order_relaxed)) {
+    return static_cast<uint32_t>(WrvTier::Mid);
+  }
+  return 0u;
 }
 
 enum class WrvReasonCode : uint8_t {

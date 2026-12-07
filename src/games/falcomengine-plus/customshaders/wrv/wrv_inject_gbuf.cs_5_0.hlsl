@@ -1,13 +1,20 @@
 // WRV Tier-3 G-buffer injection.
 //
-// One thread per internal-resolution G-buffer pixel (depth_w x depth_h). The world position is reconstructed through
-// cb_scene.viewProjInv_g with the game's depth polarity, the normal from mrt0 and the albedo from colorTexture. Each live
-// pixel is injected as the highest-priority source into every toroidal cascade:
-//   u0 g_wrv_albedo_tier : InterlockedMax (3 << 24) | albedo8
-//   u1 g_wrv_normal      : InterlockedMax (3 << 24) | encoded normal
+// One thread per radiance texel (half the internal depth resolution, the same grid wrv_radiance.cs_5_0.hlsl writes).
+// Each thread maps its texel to the centre of its 2x2 full-resolution block and injects that surface into every toroidal
+// cascade that contains it:
+//   u0 g_wrv_albedo_tier : WrvPackAlbedoTierEmissive(albedo, 3, radiance.a)
+//   u1 g_wrv_normal      : (3 << 24) | encoded normal
 //   u2..u7 g_wrv_faces   : this frame's screen radiance, directionally weighted by the surface normal
-// The octant mask (u3 of the voxelizer) is deliberately not touched here: it proves off-screen voxel coverage and must
-// not be contaminated by the visible G-buffer. Tier-1 neutral geometry and this Tier-3 path are the only sources in M1.
+// Both tier words are plain stores: a Tier-3 voxel is the freshest visible surface, and the half-resolution grid gives
+// exactly one writer per texel. The octant mask (u3 of the voxelizer) is deliberately not touched here: it proves
+// off-screen voxel coverage and must not be contaminated by the visible G-buffer.
+//
+// Dynamic character pixels are excluded. They are lit by the game's toon path with their own ambient and rim terms, so
+// injecting them leaves character-shaped ghosts in the volume after the character moves away.
+//
+// Inputs: t0 depth, t1 mrt0, t2 colorTexture, t3 g_wrv_radiance, b0 cb_scene, b11 WrvClipmap, b12 WrvPass
+// (flags.y = depth inverted, flags.z = profile: 0 Sora 1st, 1 Sora 2nd, 2 Kai).
 
 #include "../../include/mrt_normal.hlsli"
 #include "wrv_common.hlsli"
@@ -29,29 +36,39 @@ cbuffer cb_scene : register(b0)
 [numthreads(8, 8, 1)]
 void main(uint2 p : SV_DispatchThreadID)
 {
+  uint radiance_w = 0u;
+  uint radiance_h = 0u;
+  g_wrv_radiance.GetDimensions(radiance_w, radiance_h);
+  if (radiance_w == 0u || radiance_h == 0u || p.x >= radiance_w || p.y >= radiance_h) return;
   const uint internal_w = wrv_internal_depth_w;
   const uint internal_h = wrv_internal_depth_h;
-  if (internal_w == 0u || internal_h == 0u || p.x >= internal_w || p.y >= internal_h) return;
+  if (internal_w == 0u || internal_h == 0u) return;
   if (wrv_grid_dim.w == 0u) return;
 
-  const float depth = g_depth.Load(int3(p, 0)).x;
+  const int2 pf = min(int2(p) * 2 + 1, int2(internal_w, internal_h) - 1);
+  const float depth = g_depth.Load(int3(pf, 0)).x;
   const bool sky = (wrv_pass_flags.y != 0u) ? (depth <= 0.0f) : (depth >= 1.0f);
   if (sky) return;
 
-  const float2 uv = (float2(p) + 0.5) / float2(internal_w, internal_h);
-  const uint4 mrt0 = g_mrt0.Load(int3(p, 0));
+  const uint4 mrt0 = g_mrt0.Load(int3(pf, 0));
+  // Kai marks dynamic characters in mrt0.z bit 8; Sora keeps the rigid flag in mrt0.w (bit 3 set, bit 0 clear) and the
+  // skin/cloth material bits at bits 0 and 6. Both are the same tests the lighting shaders use.
+  const bool dynamic_character = wrv_pass_flags.z >= 2u
+      ? (mrt0.z & 0x100u) != 0u
+      : ((mrt0.w & 8u) == 0u || (mrt0.w & 1u) != 0u || (mrt0.w & 64u) != 0u);
+  if (dynamic_character) return;
+
+  const float2 uv = (float2(pf) + 0.5) / float2(internal_w, internal_h);
   const float3 n = DecodeFalcomMrtNormalAsGame(mrt0.xy);
-  const float3 albedo = g_color.Load(int3(p, 0)).rgb;
+  const float3 albedo = g_color.Load(int3(pf, 0)).rgb;
 
   const float4 world_h = mul(float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, depth, 1.0f), viewProjInv_g);
   if (abs(world_h.w) <= 1e-6) return;
   const float3 world = world_h.xyz / world_h.w;
 
-  uint rw, rh;
-  g_wrv_radiance.GetDimensions(rw, rh);
-  const float3 radiance = g_wrv_radiance.Load(int3(min(int2(uv * float2(rw, rh)), int2(rw, rh) - 1), 0)).rgb;
+  const float4 rad_e = g_wrv_radiance.Load(int3(p, 0));
 
-  const uint packed_albedo = (3u << 24) | WrvPackRgb8(albedo);
+  const uint packed_albedo = WrvPackAlbedoTierEmissive(albedo, 3u, rad_e.a);
   const uint packed_normal = (3u << 24) | WrvPackNormal24(n);
 
   const uint cascade_count = wrv_grid_dim.w;
@@ -59,11 +76,11 @@ void main(uint2 p : SV_DispatchThreadID)
     const int3 window = WrvWindowVoxel(world, cascade);
     if (!WrvWindowInside(window)) continue;
     const uint3 stacked = WrvStackedFromWindow(window, cascade);
-    InterlockedMax(g_wrv_albedo_tier[stacked], packed_albedo);
-    InterlockedMax(g_wrv_normal[stacked], packed_normal);
+    g_wrv_albedo_tier[stacked] = packed_albedo;
+    g_wrv_normal[stacked] = packed_normal;
     [unroll]
     for (uint face = 0u; face < 6u; ++face) {
-      g_wrv_faces[face][stacked] = WrvPackR11G11B10(radiance * WrvFaceWeight(face, n));
+      g_wrv_faces[face][stacked] = WrvPackR11G11B10(rad_e.rgb * WrvFaceWeight(face, n));
     }
   }
 }

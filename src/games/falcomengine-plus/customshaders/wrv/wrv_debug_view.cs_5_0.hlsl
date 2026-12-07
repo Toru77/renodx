@@ -2,8 +2,12 @@
 //
 // Renders every M1 debug mode into wrv_debug_tex at the internal render resolution (depth_w x depth_h):
 //   Voxel Albedo, Voxel Normal, Cascade ID, Voxel Radiance, Aniso Mip, Raymarch Volume.
-// A small top-left compass reads g_wrv_voxel_octants directly (word 0 = this frame, word 1 = cumulative clipmap) and
-// paints the eight azimuth sectors, so real behind-camera voxel coverage is visible without any CPU readback.
+// A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = cumulative clipmap) and paints
+// the eight azimuth sectors, so real behind-camera voxel coverage is visible without any CPU readback.
+//
+// Every debug image replaces the lighting output and is therefore still tonemapped, exposed and LUT'd by the game. The
+// HDR conditioning at the end keeps it below the game's bloom threshold; it bounds the blowout but cannot remove the
+// game's own exposure and colour grade, which happens downstream.
 //
 // Inputs: t0 tier, t1 normal, t2 opacity, t3 depth, t4 screen radiance, t5 octant mask, t10..t15 face radiance,
 // b0 cb_scene, b11 WrvClipmap, b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
@@ -26,17 +30,12 @@ cbuffer cb_scene : register(b0)
 static const int kCompassSize = 96;
 static const int kCompassCenter = 48;
 static const int kCompassRadius = 42;
+// Display scale for the albedo and normal views: 1.0 albedo would otherwise sit at the top of the game's tonemap and
+// bloom picks it up as a light source.
+static const float kWrvDebugHdrScale = 0.25f;
 
-uint WrvDebugCascade(float3 world)
-{
-  const uint cascade_count = max(1u, wrv_grid_dim.w);
-  for (uint cascade = 0u; cascade + 1u < cascade_count; ++cascade) {
-    const float3 half_extent = (float3)wrv_grid_dim.xyz * wrv_cascade_voxel_size[cascade].xyz * 0.5;
-    const float3 offset = abs(world - wrv_camera_pos.xyz);
-    if (all(offset < half_extent * 0.98)) return cascade;
-  }
-  return cascade_count - 1u;
-}
+// Same ladder as the debug-view labels: 1 albedo, 2 normal, 3 cascade id, 4 radiance, 5 aniso mip, 6 raymarch.
+static const uint kWrvViewRaymarch = 6u;
 
 float3 WrvCascadeColor(uint cascade)
 {
@@ -51,12 +50,11 @@ float3 WrvCascadeColor(uint cascade)
 float3 WrvAnisoSample(uint cascade, int3 local, float3 direction, uint mip)
 {
   const float3 dir = normalize(direction);
-  const uint mip_count = WRV_ANISO_MIP_COUNT;
-  const uint clamped_mip = min(mip, mip_count - 1u);
-  const uint shift = clamped_mip;
-  const int3 mip_grid = max(int3(1, 1, 1), int3(wrv_grid_dim.xyz) >> shift);
-  const int3 cell = int3(WrvWrapInt(local.x >> shift, (uint)mip_grid.x), WrvWrapInt(local.y >> shift, (uint)mip_grid.y),
-                         WrvWrapInt(local.z >> shift, (uint)mip_grid.z));
+  const uint clamped_mip = min(mip, WRV_ANISO_MIP_COUNT - 1u);
+  const int3 mip_grid = max(int3(1, 1, 1), int3(wrv_grid_dim.xyz) >> clamped_mip);
+  const int3 cell = int3(WrvWrapInt(local.x >> clamped_mip, (uint)mip_grid.x),
+                         WrvWrapInt(local.y >> clamped_mip, (uint)mip_grid.y),
+                         WrvWrapInt(local.z >> clamped_mip, (uint)mip_grid.z));
   const uint stack_z = (uint)cell.z + cascade * (uint)mip_grid.z;
   float3 radiance = 0.0;
   [unroll]
@@ -70,13 +68,31 @@ float3 WrvAnisoSample(uint cascade, int3 local, float3 direction, uint mip)
   return radiance;
 }
 
-void WrvCompass(uint2 pixel, inout float3 color)
+// Perceptual conditioning applied to the debug image before it reaches the game's tonemap. Albedo and normal views are
+// display-space data, so they only need a linear scale; radiance views are linear HDR and get the perceptual power; the
+// raymarch views carry accumulated radiance and get a soft shoulder instead of a hard clip.
+float3 WrvDebugCondition(float3 color, uint view)
+{
+  switch (view) {
+    case 1u:
+      return saturate(color) * kWrvDebugHdrScale;
+    case 2u:
+    case 3u:
+      return pow(saturate(color), 2.2) * kWrvDebugHdrScale;
+    default: {
+      const float peak = max(max(color.r, color.g), color.b);
+      return color * (1.0 / (1.0 + max(peak, 0.0) * 0.5));
+    }
+  }
+}
+
+void WrvCompass(uint2 pixel, uint view, inout float3 color)
 {
   if (pixel.x >= (uint)kCompassSize || pixel.y >= (uint)kCompassSize) return;
   const int2 offset = int2(pixel) - int2(kCompassCenter, kCompassCenter);
   const int distance = abs(offset.x) + abs(offset.y);  // diamond is enough for sector readability
   if (distance < 6) {
-    color = float3(1.0, 1.0, 1.0);
+    color = WrvDebugCondition(float3(1.0, 1.0, 1.0), view);
     return;
   }
   if (distance > kCompassRadius) return;
@@ -87,17 +103,17 @@ void WrvCompass(uint2 pixel, inout float3 color)
   const bool frame_set = (frame_mask & (1u << sector)) != 0u;
   const bool clipmap_set = (clipmap_mask & (1u << sector)) != 0u;
   if (distance < kCompassRadius - 12) {
-    color = frame_set ? float3(0.20, 1.0, 0.25) : float3(0.18, 0.18, 0.18);
+    color = WrvDebugCondition(frame_set ? float3(0.20, 1.0, 0.25) : float3(0.18, 0.18, 0.18), view);
   } else {
-    color = clipmap_set ? float3(0.20, 0.60, 1.0) : float3(0.10, 0.10, 0.10);
+    color = WrvDebugCondition(clipmap_set ? float3(0.20, 0.60, 1.0) : float3(0.10, 0.10, 0.10), view);
   }
 }
 
 [numthreads(8, 8, 1)]
 void main(uint2 p : SV_DispatchThreadID)
 {
-  uint width = wrv_internal_depth_w;
-  uint height = wrv_internal_depth_h;
+  const uint width = wrv_internal_depth_w;
+  const uint height = wrv_internal_depth_h;
   if (width == 0u || height == 0u || p.x >= width || p.y >= height) return;
   const uint view = wrv_pass_flags.x;
   if (view == 0u) {
@@ -107,62 +123,84 @@ void main(uint2 p : SV_DispatchThreadID)
 
   const float depth = g_depth.Load(int3(p, 0)).x;
   const bool sky = (wrv_pass_flags.y != 0u) ? (depth <= 0.0f) : (depth >= 1.0f);
-  const float2 uv = (float2(p) + 0.5) / float2(width, height);
-  const float4 world_h = mul(float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, depth, 1.0f), viewProjInv_g);
-  const float3 world = sky ? (wrv_camera_pos.xyz + float3(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 1.0)) * 1.0
-                           : world_h.xyz / world_h.w;
+  const float2 ndc = float2((float)p.x * 2.0 / (float)width - 1.0, 1.0 - (float)p.y * 2.0 / (float)height);
 
-  const uint cascade = WrvDebugCascade(world);
-  const int3 local = WrvWrapLocal(WrvLocalVoxel(world, cascade));
-  const uint3 stacked = WrvStacked(local, cascade);
-  const uint packed_albedo = g_wrv_albedo_tier[stacked];
-  const uint tier = WrvTier(packed_albedo);
-  const float3 normal = WrvUnpackNormal24(g_wrv_normal[stacked] & 0x00FFFFFFu);
-  const float3 to_world = sky ? float3(0.0, 0.0, 1.0) : normalize(world - wrv_camera_pos.xyz);
+  // A real view ray is unprojected for every pixel, including sky: the sky ray uses the far plane, which points in the
+  // direction of that pixel no matter how the game encodes an infinite background. Every debug view therefore marches
+  // the same direction the camera looks.
+  const float ray_z = sky ? ((wrv_pass_flags.y != 0u) ? 0.001f : 0.999f) : depth;
+  const float4 ray_h = mul(float4(ndc, ray_z, 1.0), viewProjInv_g);
+  const bool ray_valid = abs(ray_h.w) > 1e-6;
+  const float3 ray_point = ray_valid ? ray_h.xyz / ray_h.w : wrv_camera_pos.xyz;
+  const float3 view_dir = ray_valid ? normalize(ray_point - wrv_camera_pos.xyz) : float3(0.0, 0.0, -1.0);
+  const float3 world = sky ? (wrv_camera_pos.xyz + view_dir) : ray_point;
+
+  uint cascade = 0u;
+  int3 window = int3(0, 0, 0);
+  const bool inside = !sky && WrvSelectCascade(world, cascade, window);
 
   float3 color = 0.0;
-  switch (view) {
-    case 1u:
-      color = WrvUnpackRgb8(WrvPackedAlbedo(packed_albedo)) * (tier != 0u ? 1.0 : 0.05);
-      break;
-    case 2u:
-      color = normal * 0.5 + 0.5;
-      if (tier == 0u) color *= 0.1;
-      break;
-    case 3u:
-      color = tier != 0u ? WrvCascadeColor(cascade) : float3(0.02, 0.02, 0.02);
-      break;
-    case 4u:
-      color = WrvDirectionalRadiance(stacked, normal);
-      break;
-    case 5u: {
-      const float distance = length(world - wrv_camera_pos.xyz);
-      const uint mip = min((uint)(distance / max(wrv_cascade_voxel_size[cascade].x * 8.0, 1e-3)), WRV_ANISO_MIP_COUNT - 1u);
-      color = WrvAnisoSample(cascade, local, normal, mip);
-      break;
-    }
-    default: {
-      float3 accumulated = 0.0;
-      float transmittance = 1.0;
-      const float3 direction = to_world;
-      const float march_length = min(length(world - wrv_camera_pos.xyz), 24.0);
-      [unroll]
-      for (uint step = 0u; step < 32u; ++step) {
-        const float travel = march_length * ((float)step + 0.5) / 32.0;
-        const int3 probe_local = WrvWrapLocal(WrvLocalVoxel(wrv_camera_pos.xyz + direction * travel, 0u));
-        const uint3 probe_stacked = WrvStacked(probe_local, 0u);
-        const float occupancy = g_wrv_opacity[probe_stacked];
-        if (occupancy > 0.0) {
-          accumulated += transmittance * WrvDirectionalRadiance(probe_stacked, -direction);
-          transmittance *= (1.0 - occupancy * 0.35);
+  if (view != kWrvViewRaymarch) {
+    // Views 1-5 read one voxel: a sky pixel or a point outside every cascade has no voxel to show, so it stays dark
+    // instead of aliasing the clipmap centre.
+    if (inside) {
+      const uint3 stacked = WrvStackedFromWindow(window, cascade);
+      const uint packed_albedo = g_wrv_albedo_tier[stacked];
+      const uint tier = WrvTier(packed_albedo);
+      const float3 normal = WrvUnpackNormal24(g_wrv_normal[stacked] & 0x00FFFFFFu);
+      switch (view) {
+        case 1u:
+          color = WrvUnpackRgb8(WrvPackedAlbedo(packed_albedo)) * (tier != 0u ? 1.0 : 0.05);
+          break;
+        case 2u:
+          color = normal * 0.5 + 0.5;
+          if (tier == 0u) color *= 0.1;
+          break;
+        case 3u:
+          color = tier != 0u ? WrvCascadeColor(cascade) : float3(0.02, 0.02, 0.02);
+          break;
+        case 4u:
+          color = WrvDirectionalRadiance(stacked, normal);
+          break;
+        default: {
+          const float distance = length(world - wrv_camera_pos.xyz);
+          const uint mip = min((uint)(distance / max(wrv_cascade_voxel_size[cascade].x * 8.0, 1e-3)),
+                               WRV_ANISO_MIP_COUNT - 1u);
+          color = WrvAnisoSample(cascade, WrvLocalVoxel(world, cascade), normal, mip);
+          break;
         }
-        if (transmittance < 0.05) break;
       }
-      color = accumulated;
-      break;
     }
+  } else {
+    // March the view ray through whichever cascade currently contains the sample, with the step taken from that
+    // cascade's voxel size, so the far cascades are reached without oversampling the near one. Sky rays march the full
+    // clipmap reach; surface rays stop one voxel past the visible surface.
+    float3 accumulated = 0.0;
+    float transmittance = 1.0;
+    const uint last_cascade = max(1u, wrv_grid_dim.w) - 1u;
+    const float max_reach = length((float3)wrv_grid_dim.xyz * wrv_cascade_voxel_size[last_cascade].xyz * 0.5);
+    float march_end = max_reach;
+    if (!sky) {
+      const float surface_offset = inside ? wrv_cascade_voxel_size[cascade].x * 0.5 : 0.0;
+      march_end = min(length(world - wrv_camera_pos.xyz) + surface_offset, max_reach);
+    }
+    float travel = wrv_cascade_voxel_size[0].x * 0.75;
+    [loop]
+    for (uint step = 0u; step < 96u; ++step) {
+      uint probe_cascade = 0u;
+      int3 probe_window = int3(0, 0, 0);
+      if (!WrvSelectCascade(wrv_camera_pos.xyz + view_dir * travel, probe_cascade, probe_window)) break;
+      const uint3 probe_stacked = WrvStackedFromWindow(probe_window, probe_cascade);
+      accumulated += transmittance * WrvDirectionalRadiance(probe_stacked, -view_dir);
+      transmittance *= (1.0 - g_wrv_opacity[probe_stacked] * 0.35);
+      if (transmittance < 0.05) break;
+      travel += wrv_cascade_voxel_size[probe_cascade].x * 0.75;
+      if (travel >= march_end) break;
+    }
+    color = accumulated;
   }
 
-  WrvCompass(p, color);
+  color = WrvDebugCondition(color, view);
+  WrvCompass(p, view, color);
   g_wrv_debug[p] = float4(max(color, 0.0), 1.0);
 }

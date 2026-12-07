@@ -850,14 +850,20 @@ inline void SampleShadowFrustum(ID3D11DeviceContext* context, ID3D11DepthStencil
   group_key ^= (static_cast<uint64_t>(first_slice) << 32u) | (static_cast<uint64_t>(width) << 16u) | height;
   if (g_render.frame_shadow_groups.size() < 64u) g_render.frame_shadow_groups.insert(group_key);
   if (g_render.shadow_dsv_logged.size() < 64u && g_render.shadow_dsv_logged.insert(group_key).second) {
-    g_render.shadow_dsv_width = width;
-    g_render.shadow_dsv_height = height;
-    g_render.shadow_dsv_array_size = array_size;
-    g_render.shadow_tex_array_size = texture_array_size;
+    // Every group is logged, but the reported shape is the largest-area group: the primary sun CSM at 2048 or 4096
+    // describes the shadow path the game actually uses, while a first-seen 768x768x16 probe cascade would otherwise
+    // win by declaration order alone.
     g_log_ring.Push(g_render.frame, "shadow",
                     std::format("dsv={}x{} fmt={} tex_array={} view_array={} slice={} viewport={}x{}", width, height,
                                 format, texture_array_size, array_size, first_slice,
                                 static_cast<uint32_t>(viewport.Width), static_cast<uint32_t>(viewport.Height)));
+    const uint64_t area = static_cast<uint64_t>(width) * height;
+    if (area > static_cast<uint64_t>(g_render.shadow_dsv_width) * g_render.shadow_dsv_height) {
+      g_render.shadow_dsv_width = width;
+      g_render.shadow_dsv_height = height;
+      g_render.shadow_dsv_array_size = array_size;
+      g_render.shadow_tex_array_size = texture_array_size;
+    }
   }
   resource->Release();
 
@@ -1561,6 +1567,10 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   internal::g_render.shadow_octant_mask = 0u;
   internal::g_render.shadow_octant_frame = 0u;
   internal::g_render.shadow_dsv_logged.clear();
+  internal::g_render.shadow_dsv_width = 0u;
+  internal::g_render.shadow_dsv_height = 0u;
+  internal::g_render.shadow_dsv_array_size = 0u;
+  internal::g_render.shadow_tex_array_size = 0u;
   {
     const std::unique_lock lock(internal::g_shaders.mutex);
     internal::g_shaders.vertex.clear();

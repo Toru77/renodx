@@ -2,8 +2,9 @@
 // the 8-bit octant helper and the 6-face directional lookup shared by every WRV pass.
 //
 // CPU mirrors of both cbuffers live in wrv_types.hpp (WrvClipmapCb / WrvPassCb); keep them in lockstep.
-// Voxel storage is a Z-stacked RWTexture3D<uint> with (tier << 24) | (r8 << 16) | (g8 << 8) | b8: InterlockedMax leaves
-// the highest tier (Tier-3 G-buffer injection > Tier-1 neutral geometry) and, within a tier, the brightest byte triple.
+// Voxel storage is a Z-stacked RWTexture3D<uint> with tier in bits 24..25, emissive in bits 26..31 and colour in bits
+// 0..23: the voxelizer claims an empty cell with InterlockedCompareExchange so the first writer (Tier-1 neutral geometry
+// or Tier-3 G-buffer injection) owns it outright, and no tier can erase a brighter neighbour.
 
 #ifndef WRV_COMMON_HLSLI
 #define WRV_COMMON_HLSLI
@@ -11,12 +12,18 @@
 // Kept in lockstep with wrv_types.hpp (kWrvAnisoMipCount / kWrvAnisoMipDivisor).
 static const uint WRV_ANISO_MIP_COUNT = 3u;
 static const uint WRV_ANISO_MIP_DIVISOR = 4u;
+// log2(WRV_ANISO_MIP_DIVISOR): the coarse bounce copy is mip 2, so a local voxel shifts by this to reach it.
+static const uint WRV_ANISO_MIP_DIVISOR_LOG = 2u;
 
-// Mirrors WrvCachedLamp in wrv_types.hpp (32 bytes): pos.xyz/r, color.rgb.
+// Mirrors WrvCachedLamp in wrv_types.hpp (64 bytes). The lamp is the game's LightParam reduced to what relight needs:
+// pos_radius.xyz/r, color_attenuation.rgb/attenuation, spot_dir_angle.xyz/spot_angle_inv, params.attenuation_angle,
+// params.radius_inv, params.translucency, params.flags (bit 0 = is_spot).
 struct WrvCachedLamp
 {
-  float4 pos;
-  float4 color;
+  float4 pos_radius;
+  float4 color_attenuation;
+  float4 spot_dir_angle;
+  float4 params;
 };
 
 cbuffer WrvClipmap : register(b11)
@@ -84,6 +91,23 @@ inline bool WrvWindowInside(int3 window)
       && window.x < (int)wrv_grid_dim.x && window.y < (int)wrv_grid_dim.y && window.z < (int)wrv_grid_dim.z;
 }
 
+// First cascade whose camera-centered window contains the world position. Cascades are ordered smallest to largest, so
+// the returned index is the finest representation of that point; false means no cascade covers it at all.
+inline bool WrvSelectCascade(float3 world, out uint cascade, out int3 window)
+{
+  const uint cascade_count = max(1u, wrv_grid_dim.w);
+  for (uint index = 0u; index < cascade_count; ++index) {
+    const int3 candidate = WrvWindowVoxel(world, index);
+    if (!WrvWindowInside(candidate)) continue;
+    cascade = index;
+    window = candidate;
+    return true;
+  }
+  cascade = 0u;
+  window = int3(0, 0, 0);
+  return false;
+}
+
 inline int3 WrvWrapLocal(int3 local)
 {
   return int3(WrvWrapInt(local.x, wrv_grid_dim.x), WrvWrapInt(local.y, wrv_grid_dim.y),
@@ -144,8 +168,17 @@ inline float3 WrvUnpackNormal24(uint packed)
   return normalize(WrvUnpackRgb8(packed) * 2.0 - 1.0);
 }
 
-inline uint WrvTier(uint packed) { return packed >> 24; }
+inline uint WrvTier(uint packed) { return (packed >> 24u) & 3u; }
 inline uint WrvPackedAlbedo(uint packed) { return packed & 0x00FFFFFFu; }
+
+// Bits 24..25 select the source tier (0 empty, 1 Tier-1 neutral geometry, 3 Tier-3 G-buffer injection) and bits 26..31
+// carry the material's emissive factor as 0..63. Only the claim path may write the whole word.
+inline uint WrvPackAlbedoTierEmissive(float3 color, uint tier, float emissive)
+{
+  return ((uint)round(saturate(emissive) * 63.0) << 26u) | ((tier & 3u) << 24u) | WrvPackRgb8(color);
+}
+
+inline float WrvEmissive(uint packed) { return (float)((packed >> 26u) & 63u) * (1.0 / 63.0); }
 
 // R11G11B10_FLOAT split, canonical DXGI_FORMAT_R11G11B10_FLOAT layout: every channel is an unsigned float with a 5-bit
 // exponent biased by 15 (0 = zero, 31 = inf/NaN) and no sign bit.

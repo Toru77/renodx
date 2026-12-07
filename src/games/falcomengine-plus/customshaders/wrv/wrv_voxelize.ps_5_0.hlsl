@@ -3,11 +3,13 @@
 // WrvVoxelizeShadowGS / WrvVoxelizeCameraGS rasterize one dominant-axis triangle per cascade into a square plane whose
 // size is max(grid_x, grid_z); this shader turns that 2D footprint into toroidal voxels and writes them without any
 // spinlock:
-//   u1 g_wrv_albedo_tier : InterlockedMax of (1 << 24) | grey8   (Tier-1 neutral geometry)
-//   u2 g_wrv_normal      : InterlockedMax of (1 << 24) | encoded face normal
+//   u1 g_wrv_albedo_tier : InterlockedCompareExchange, empty cell -> (1 << 24) | grey8   (Tier-1 neutral geometry)
+//   u2 g_wrv_normal      : plain store by the thread that claimed the cell
 //   u3 g_wrv_voxel_octants: InterlockedOr of the camera-centered azimuth bit at byte 0 (this frame) and byte 4 (clipmap)
-// The bound RTV has RenderTargetWriteMask 0 and only exists so D3D11 never rasterizes into a null render target; the
-// four output-merger slots (RTV target 0 + u1..u3) stay inside D3D11's eight-slot limit.
+// The claim only succeeds on an empty cell, so a Tier-3 G-buffer voxel is never overwritten by geometry behind it and
+// no write introduces a direction or brightness bias. The bound RTV has RenderTargetWriteMask 0 and only exists so
+// D3D11 never rasterizes into a null render target; the four output-merger slots (RTV target 0 + u1..u3) stay inside
+// D3D11's eight-slot limit.
 //
 // Only Tier-1 and Tier-3 writes exist in M1; Tier-2 mesh albedo is deliberately absent.
 
@@ -53,8 +55,11 @@ void main(WrvVoxelOutput input, out float4 dummy : SV_Target0)
   const float3 face_normal = float3(axis == 0u ? input.plane.w : 0.0, axis == 1u ? input.plane.w : 0.0,
                                     axis == 2u ? input.plane.w : 0.0);
 
-  InterlockedMax(g_wrv_albedo_tier[stacked], (1u << 24) | WrvPackRgb8(0.5.xxx));
-  InterlockedMax(g_wrv_normal[stacked], (1u << 24) | WrvPackNormal24(face_normal));
+  uint previous = 0u;
+  InterlockedCompareExchange(g_wrv_albedo_tier[stacked], 0u, WrvPackAlbedoTierEmissive(0.5.xxx, 1u, 0.0), previous);
+  if (previous == 0u) {
+    g_wrv_normal[stacked] = (1u << 24) | WrvPackNormal24(face_normal);
+  }
 
   const uint octant = WrvAzimuthOctantBit(input.world.x - wrv_camera_pos.x, input.world.z - wrv_camera_pos.z);
   if (octant != 0u) {

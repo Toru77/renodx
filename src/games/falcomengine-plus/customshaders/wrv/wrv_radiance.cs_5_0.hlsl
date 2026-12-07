@@ -111,16 +111,25 @@ uint2 WrvRadianceTexel(float2 uv, uint2 size)
   return min(uint2(uv * float2(size)), size - 1u);
 }
 
-// Coarse WRV face lookup: the previous frame's bounce copy is mip 2, one texel per WRV_ANISO_MIP_DIVISOR voxels.
+// Coarse WRV face lookup: the previous frame's bounce copy is mip 2, one texel per WRV_ANISO_MIP_DIVISOR voxels. The
+// enclosing cascade is selected from the clipmap's own window, so the bounce never aliases the same address across
+// cascades and never reads cascade 0 for a point only a larger cascade still covers.
 float3 WrvCoarseBounce(float3 P, float3 n)
 {
   if (wrv_radiance_feedback <= 0.0) return 0.0;
-  const int3 local = WrvLocalVoxel(P, 0u);
-  const int3 coarse_grid = int3(max(1u, wrv_grid_dim.x >> 2u), max(1u, wrv_grid_dim.y >> 2u), max(1u, wrv_grid_dim.z >> 2u));
-  const int3 coarse = int3(WrvWrapInt((int)floor((float)local.x / (float)WRV_ANISO_MIP_DIVISOR), (uint)coarse_grid.x),
-                           WrvWrapInt((int)floor((float)local.y / (float)WRV_ANISO_MIP_DIVISOR), (uint)coarse_grid.y),
-                           WrvWrapInt((int)floor((float)local.z / (float)WRV_ANISO_MIP_DIVISOR), (uint)coarse_grid.z));
-  return WrvDirectionalRadiance(uint3(coarse), n);
+  uint cascade;
+  int3 window;
+  if (!WrvSelectCascade(P, cascade, window)) return 0.0;
+  const int3 origin = wrv_cascade_origin[cascade].xyz;
+  const int3 coarse_grid = int3(max(1u, wrv_grid_dim.x >> WRV_ANISO_MIP_DIVISOR_LOG),
+                               max(1u, wrv_grid_dim.y >> WRV_ANISO_MIP_DIVISOR_LOG),
+                               max(1u, wrv_grid_dim.z >> WRV_ANISO_MIP_DIVISOR_LOG));
+  const int3 local = int3(WrvWrapInt(origin.x + window.x, wrv_grid_dim.x),
+                          WrvWrapInt(origin.y + window.y, wrv_grid_dim.y),
+                          WrvWrapInt(origin.z + window.z, wrv_grid_dim.z));
+  const uint3 coarse = uint3((uint)(local.x >> WRV_ANISO_MIP_DIVISOR_LOG), (uint)(local.y >> WRV_ANISO_MIP_DIVISOR_LOG),
+                             (uint)(local.z >> WRV_ANISO_MIP_DIVISOR_LOG) + cascade * (uint)coarse_grid.z);
+  return WrvDirectionalRadiance(coarse, n);
 }
 
 [numthreads(8, 8, 1)]
@@ -139,7 +148,8 @@ void main(uint2 p : SV_DispatchThreadID)
   const float depth = g_depth.Load(int3(pf, 0)).x;
   const bool sky = (wrv_pass_flags.y != 0u) ? (depth <= 0.0f) : (depth >= 1.0f);
   if (sky) {
-    g_wrv_radiance[p] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    // Zero alpha marks a sky texel: the injector turns it into no occupancy, never into a black surface with emissive.
+    g_wrv_radiance[p] = float4(0.0f, 0.0f, 0.0f, 0.0f);
     return;
   }
 
@@ -219,5 +229,6 @@ void main(uint2 p : SV_DispatchThreadID)
   const float3 bounce = WrvCoarseBounce(P, n);
   const float3 light = probe + lamps + sun + wrv_radiance_feedback * bounce;
   const float3 lit = light + e * (1.0f - light);
-  g_wrv_radiance[p] = float4(clamp(albedo * lit, 0.0f, wrv_radiance_clamp), 1.0f);
+  // Alpha is the material emissive factor, not coverage: the injector stores it in the voxel's emissive bits.
+  g_wrv_radiance[p] = float4(clamp(albedo * lit, 0.0f, wrv_radiance_clamp), e);
 }

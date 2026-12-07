@@ -62,6 +62,7 @@
 #include "./extended_shadows_diag.hpp"  // Extended Shadows: M0 diagnostics and M1 cube shadow maps
 #include "./customshaders/wrv/wrv_report.hpp"  // WRV M0: debug log ring, runtime census and Copy report
 #include "./customshaders/wrv/wrv_backend.hpp"  // WRV M1: clipmap, voxelizer, relight, aniso mips, debug view
+#include "./customshaders/wrv/wrv_capture.hpp"  // WRV M1.2: non-blocking debug-view screenshot capture
 
 namespace {
 
@@ -17518,6 +17519,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
           falcom_wrv::backend::OnDrawOrDispatchIndirect);
       reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::backend::OnDestroyDevice);
+      // WRV M1.2: the loader lock is held here, so this only stops the capture worker and never joins one that is
+      // mid-WIC or mid-filesystem. The destroy_device handler is unregistered just above, so on this path it cannot
+      // run: a detached worker finishes its queue and exits on its own.
+      falcom_wrv::capture::OnDetach();
       reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
       reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
       reshade::unregister_event<reshade::addon_event::update_buffer_region>(falcom_framegen::camera::OnUpdateBufferRegion);
@@ -18561,8 +18566,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "while WRV Quality is Off temporarily activates Mid and allocates the volume; returning the view to "
                    "Off with Quality still Off releases all of it. The top-left compass paints this frame's voxelizer "
                    "octant coverage (green) and the cumulative clipmap coverage (blue).",
-        .labels = {"Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip",
-                   "Raymarch Volume"},
+        .labels = std::vector<std::string>(falcom_wrv::kWrvDebugViewLabels.begin(),
+                                          falcom_wrv::kWrvDebugViewLabels.end()),
         .is_visible = wrv_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18604,6 +18609,41 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           return wrv_visible()
               && (falcom_wrv::g_debug_log_enabled >= 0.5f || falcom_wrv::EffectiveTier() != 0u);
         },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCaptureDebugViews",
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .can_reset = false,
+        .label = "WRV debug views",
+        .section = "WRV",
+        .on_draw = []() {
+          const falcom_wrv::capture::CaptureStatus status = falcom_wrv::capture::GetStatus();
+          if (falcom_wrv::capture::IsBusy(status.phase)) ImGui::BeginDisabled();
+          if (ImGui::Button("Capture debug views")) falcom_wrv::capture::RequestCapture();
+          if (falcom_wrv::capture::IsBusy(status.phase)) ImGui::EndDisabled();
+          switch (status.phase) {
+            case falcom_wrv::capture::Phase::Settle:
+            case falcom_wrv::capture::Phase::Warmup:
+            case falcom_wrv::capture::Phase::WaitReadback:
+              ImGui::Text("Capturing view %u of %u (%s)...", status.view_index + 1u, status.view_total,
+                          status.label.c_str());
+              break;
+            case falcom_wrv::capture::Phase::DrainingWorker:
+              ImGui::Text("Writing PNGs to %s...", status.output_directory.c_str());
+              break;
+            case falcom_wrv::capture::Phase::Done:
+              ImGui::Text("Saved %u PNGs to %s", status.saved_count, status.output_directory.c_str());
+              break;
+            case falcom_wrv::capture::Phase::Failed:
+              ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "Capture failed: %s", status.error.c_str());
+              break;
+            case falcom_wrv::capture::Phase::Idle:
+              ImGui::TextDisabled("7 8-bit PNGs; Off plus the six debug views.");
+              break;
+          }
+          return false;
+        },
+        .is_visible = wrv_visible,
     });
   }
   falcom_world::Use(fdw_reason, IsSora2nd());
