@@ -260,13 +260,16 @@ struct DenoiseSet {
   reshade::api::sampler linear_sampler = {0u};
   TextureSet<2> history_color;   // rgba16f, trace size: rgb colour, a = variance
   TextureSet<2> history_normal;  // r16g16_float, trace size: octahedral normal
-  TextureSet<2> history_moments; // r32g32b32a32_float, trace size: mu1, mu2, h (history length), 0
+  TextureSet<2> history_moments; // trace size: mu1, mu2, h (history length), 0
   TextureSet<2> history_guide;   // r32g32b32a32_float, trace size: z, dz/dx, dz/dy, dist (z = 0: no surface)
   uint32_t history_index = 0u;       // history[history_index] is read by the reproject pass; the other one is written
   TextureSet<1> integrated;      // rgba16f, trace size: integrated colour C' and sigma'^2 (a = -1: not traced)
   TextureSet<2> atrous;          // rgba16f, trace size: a-trous ping-pong
   TextureSet<2> output;          // full size, the owner's output format
   uint32_t output_index = 0u;        // output[output_index] is the newest
+  // Opt-in memory reductions; both off by default, so GTVBAO/GTVBGI/CORTAO keep their existing footprint.
+  bool output_single = false;        // one output buffer instead of the ping-pong pair
+  uint32_t history_moments_bytes_per_pixel = 16u;
   uint32_t atrous_iterations = 0u;   // effective a-trous iterations of the last run
   bvh::GpuTimer timer = {};          // reproject, variance, a-trous and upsample
 };
@@ -293,13 +296,14 @@ inline uint32_t SvgfEffectiveIterations(float iterations, uint32_t divisor) {
   return static_cast<uint32_t>(std::max(1, requested - shift));
 }
 
-// Bytes of the denoise textures: the trace-size sets, and the full-size output (4 bytes per pixel, two sets).
+// Bytes of the denoise textures: the trace-size sets, and the full-size output (4 bytes per pixel, one or two sets).
 inline uint64_t DenoiseTextureBytes(const DenoiseSet& set) {
   const auto bytes = [](const auto& s, uint32_t bpp) { return static_cast<uint64_t>(s.width) * s.height * bpp; };
-  return bytes(set.history_color, 8u * 2u) + bytes(set.history_normal, 4u * 2u) + bytes(set.history_moments, 16u * 2u)
+  return bytes(set.history_color, 8u * 2u) + bytes(set.history_normal, 4u * 2u)
+      + bytes(set.history_moments, set.history_moments_bytes_per_pixel * 2u)
       + bytes(set.history_guide, 16u * 2u) + bytes(set.integrated, 8u) + bytes(set.atrous, 8u * 2u)
       + bytes(set.reconstructed, 8u)
-      + bytes(set.output, 4u * 2u);
+      + bytes(set.output, 4u * (set.output.texture[1].handle != 0u ? 2u : 1u));
 }
 
 // Destroys one compute pipeline and its descriptor tables.
@@ -325,6 +329,8 @@ inline void ReleaseDenoiseTextures(reshade::api::device* device, DenoiseSet* set
   DestroyTextureSet(device, &set->output);
   set->history_index = 0u;
   set->output_index = 0u;
+  set->output_single = false;
+  set->history_moments_bytes_per_pixel = 16u;
   set->atrous_iterations = 0u;
 }
 

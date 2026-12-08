@@ -65,4 +65,54 @@ int2 GTVBAO_MrtTexel(float2 uvTexelSpace, float2 mrtDims)
   return clamp(int2(floor(uvTexelSpace)), int2(0, 0), d - 1);
 }
 
+// ── Foliage mark (bit 15 of the MRT normal's Sora .w / Kai .z) ──
+//
+// The game foliage shaders set bit 15 of the MRT0 marker word. This pair is the single
+// authoritative test: GTVBAO and WRV both call it, so their idea of "foliage" cannot drift.
+
+// True when this marker word carries the foliage bit. `useZ` selects Kai's .z channel;
+// Sora keeps the word in .w.
+bool FalcomFoliageMarkedTexel(uint4 mrtV, bool useZ)
+{
+  const uint marker = useZ ? mrtV.z : mrtV.w;
+  const bool marked = (marker & 0x8000u) != 0u;
+  return marked;
+}
+
+// True when an AO/trace texel covers at least one marked full-resolution texel.
+// Full mode (d == 1) tests the single texel the work->MRT ratio selects, which is the
+// exact expression the GTVBAO main pass always used. Low-resolution modes (d = 2, 4) test
+// the whole full-res footprint of the AO texel: the {d*t .. d*t+d-1} block, mapped through
+// the full->MRT ratio. A single representative texel is insufficient because alpha-tested
+// foliage marks only the leaf texels, so a block's other texels can hold the mark the
+// representative misses.
+bool FalcomFoliageMarked(Texture2D<uint4> mrtNormal, uint2 workTC, uint2 workDims, uint2 fullDims, uint2 mrtDims,
+                         bool useZ, uint d)
+{
+  if (d == 1u)
+  {
+    const float2 scale = float2(mrtDims) / max(float2(workDims), 1.0.xx);
+    uint4 mrtV = mrtNormal.Load(int3(GTVBAO_MrtTexel((float2(workTC) + 0.5) * scale, float2(mrtDims)), 0));
+    return FalcomFoliageMarkedTexel(mrtV, useZ);
+  }
+
+  const float2 scaleFull = float2(mrtDims) / max(float2(fullDims), 1.0.xx);
+  const int2 blockBase = int2(workTC * d);
+  bool marked = false;
+  [loop]
+  for (int by = 0; by < (int)d; ++by)
+  {
+    [loop]
+    for (int bx = 0; bx < (int)d; ++bx)
+    {
+      uint4 mrtV = mrtNormal.Load(
+          int3(GTVBAO_MrtTexel((float2(blockBase + int2(bx, by)) + 0.5) * scaleFull, float2(mrtDims)), 0));
+      if (FalcomFoliageMarkedTexel(mrtV, useZ)) {
+        marked = true;
+      }
+    }
+  }
+  return marked;
+}
+
 #endif  // SRC_GAMES_FALCOMENGINE_PLUS_INCLUDE_MRT_NORMAL_HLSI_

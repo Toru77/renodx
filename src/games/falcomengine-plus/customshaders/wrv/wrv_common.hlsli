@@ -41,6 +41,7 @@ cbuffer WrvClipmap : register(b11)
   uint2 wrv_internal_depth_pad;
   float4 wrv_sun_dir;               // c12: xyz direction toward the sun
   float4 wrv_sun_color;             // c13: rgb sun colour
+  float4 wrv_relight_scale;         // c14: x sun, y lamp, z emissive bounce scale, w unused
 };
 
 cbuffer WrvPass : register(b12)
@@ -48,7 +49,11 @@ cbuffer WrvPass : register(b12)
   uint4 wrv_pass_state;       // x cascade, y slice_start, z slice_count, w face
   int4 wrv_pass_clear_min;    // xyz unwrapped local voxel min
   int4 wrv_pass_clear_extent; // xyz voxels to clear
-  uint4 wrv_pass_flags;       // x debug_view, y depth_inverted, z mip_level, w plane_size
+  uint4 wrv_pass_flags;       // x debug_view, y depth_inverted, z mip_level/profile, w plane_size/foliage gate
+  uint4 wrv_trace_state;      // cone pass: x trace divisor, y foliage exclusion (0/1)
+  float4 wrv_gi_params;       // cone pass: x cone tan_half, y ring cos, z ring sin, w max march distance (m)
+  float4 wrv_ao_params;       // cone pass: x radius (m), y falloff power, z foliage value, w cone aperture scale
+  float4 wrv_cone_misc;       // cone pass: x GI cone aperture scale
 };
 
 // Previous-frame face radiance, one stacked Texture3D per face: +X, -X, +Y, -Y, +Z, -Z. Each texel is un-premultiplied
@@ -233,55 +238,85 @@ inline float3 WrvDirectionalRadiance(uint3 stacked, float3 dir)
   return WrvDirectionalSample(stacked, dir, 0u).rgb;
 }
 
-// ---------------------------------------------------------------- M2 anisotropic cone lookup
+// ---------------------------------------------------------------- M2.1 anisotropic trilinear cone lookup
 
-// Storage address of one anisotropic mip texel for a wrapped mip-0 local voxel. Every face uses the same address, so the
-// cone reader resolves it once per (depth, lobe) and loads the contributing faces with literal array indices.
-inline int4 WrvAnisoAddress(int3 local, uint cascade, uint lod)
+// Positive wrap of a continuous coordinate into [0, extent): toroidal storage has no border on any axis.
+inline float WrvWrapFloat(float value, float extent)
 {
-  const uint clamped_lod = min(lod, WRV_ANISO_MIP_COUNT - 1u);
-  const int3 mip_grid = max(int3(1, 1, 1), int3(wrv_grid_dim.xyz) >> clamped_lod);
-  const int3 cell = int3(WrvWrapInt(local.x >> clamped_lod, (uint)mip_grid.x),
-                         WrvWrapInt(local.y >> clamped_lod, (uint)mip_grid.y),
-                         WrvWrapInt(local.z >> clamped_lod, (uint)mip_grid.z));
-  const uint stack_z = (uint)cell.z + cascade * (uint)mip_grid.z;
-  return int4(cell.x, cell.y, (int)stack_z, (int)clamped_lod);
+  return value - floor(value / extent) * extent;
 }
 
-// Six-way face load with literal indices: a resource array cannot be indexed by a runtime value inside a loop, so the
-// switch keeps every Load address constant and lets the compiler branch instead of unrolling a marching loop.
-inline float4 WrvLoadFace(uint face, int4 address)
+// One face at one mip, hardware-bilinear in XY and exact in Z: the sample sits on a slice centre, so the volume filter's
+// Z weight is zero and the toroidal Z blend stays manual. AddressW = CLAMP keeps that centre sample from bleeding into a
+// neighbouring cascade's stack slice; AddressU/V = WRAP interpolates across the toroidal seam correctly.
+inline float4 WrvSampleFaceXY(uint face, float3 uvw, float mip_level, SamplerState samp)
 {
   switch (face) {
-    case 0u: return g_wrv_face_radiance[0].Load(address);
-    case 1u: return g_wrv_face_radiance[1].Load(address);
-    case 2u: return g_wrv_face_radiance[2].Load(address);
-    case 3u: return g_wrv_face_radiance[3].Load(address);
-    case 4u: return g_wrv_face_radiance[4].Load(address);
-    default: return g_wrv_face_radiance[5].Load(address);
+    case 0u: return g_wrv_face_radiance[0].SampleLevel(samp, uvw, mip_level);
+    case 1u: return g_wrv_face_radiance[1].SampleLevel(samp, uvw, mip_level);
+    case 2u: return g_wrv_face_radiance[2].SampleLevel(samp, uvw, mip_level);
+    case 3u: return g_wrv_face_radiance[3].SampleLevel(samp, uvw, mip_level);
+    case 4u: return g_wrv_face_radiance[4].SampleLevel(samp, uvw, mip_level);
+    default: return g_wrv_face_radiance[5].SampleLevel(samp, uvw, mip_level);
   }
 }
 
-// Directional lookup over the six face textures at one cascade and mip, weighted by dir^2. Colour is coverage
-// normalised so a face that only partly faces the query keeps its full radiance; .a is the projected coverage the cone
-// march needs for its per-step opacity.
-inline float4 WrvDirectionalFaces(int3 local, uint cascade, float3 dir, uint lod)
+// Six-face directional lookup at one mip: hardware bilinear in XY, manual toroidal two-slice Z lerp, weighted by dir^2.
+// Colour is coverage normalised so a face that only partly faces the query keeps its full radiance; .a is the projected
+// coverage the cone march needs for its per-step opacity.
+inline float4 WrvDirectionalFacesTrilinear(float3 world_pos, uint cascade, float3 direction, uint mip, SamplerState samp)
 {
-  const int4 address = WrvAnisoAddress(local, cascade, lod);
+  const uint clamped_mip = min(mip, WRV_ANISO_MIP_COUNT - 1u);
+  const int3 mip_grid = max(int3(1, 1, 1), int3(wrv_grid_dim.xyz) >> clamped_mip);
+  const uint mip_scale = 1u << clamped_mip;
+  const float3 grid = (float3)wrv_grid_dim.xyz;
+  // Continuous world position in mip-0 voxels, wrapped into the toroidal domain. The stored volume is world anchored modulo
+  // the grid with no camera-origin subtraction, so the wrap has to use the same world coordinate.
+  const float3 world_voxels = world_pos / max(wrv_cascade_voxel_size[cascade].xyz, 1e-4.xxx);
+  const float3 wrapped = float3(WrvWrapFloat(world_voxels.x, grid.x), WrvWrapFloat(world_voxels.y, grid.y),
+                                WrvWrapFloat(world_voxels.z, grid.z));
+  const float3 q = wrapped / (float)mip_scale;
+  // Positive modulo with unsigned arithmetic: every wrapped axis is already in [0, grid), so the mip-0 and mip-1 slices
+  // wrap toroidally without a sign fixup. Z is shifted by the half-texel that puts the manual blend on the between-slice
+  // position the hardware-bilinear XY sampling uses.
+  const uint mip_z = (uint)max(mip_grid.z, 1);
+  const float zf = WrvWrapFloat(q.z - 0.5, (float)mip_z);
+  const uint z0 = (uint)floor(zf) % mip_z;
+  const uint z1 = (z0 + 1u) % mip_z;
+  const float fz = zf - floor(zf);
+  const float2 uv2 = float2(q.x / (float)mip_grid.x, q.y / (float)mip_grid.y);
+  // Per-cascade mip Z extent times the cascade count is the texture's mip depth (grid sizes are powers of two and every
+  // cascade keeps the same per-cascade slice count).
+  const float total_z = (float)(mip_z * max(1u, wrv_grid_dim.w));
+  const float3 uv0 = float3(uv2, ((float)(z0 + cascade * mip_z) + 0.5) / total_z);
+  const float3 uv1 = float3(uv2, ((float)(z1 + cascade * mip_z) + 0.5) / total_z);
   float3 numerator = 0.0;
   float denominator = 0.0;
   [unroll]
   for (uint axis = 0u; axis < 3u; ++axis) {
-    const float weight = dir[axis] * dir[axis];
+    const float weight = direction[axis] * direction[axis];
     if (weight <= 1e-8) continue;
     // A cone travelling +D sees the face whose stored radiance points the other way.
-    const uint face = axis * 2u + (dir[axis] >= 0.0 ? 1u : 0u);
-    const float4 sample = WrvLoadFace(face, address);
+    const uint face = axis * 2u + (direction[axis] >= 0.0 ? 1u : 0u);
+    const float4 sample = lerp(WrvSampleFaceXY(face, uv0, (float)clamped_mip, samp),
+                               WrvSampleFaceXY(face, uv1, (float)clamped_mip, samp), fz);
     const float coverage = saturate(sample.a);
     numerator += weight * coverage * sample.rgb;
     denominator += weight * coverage;
   }
   return float4(denominator > 1e-4 ? numerator / denominator : float3(0.0, 0.0, 0.0), saturate(denominator));
+}
+
+// Anisotropic mip interpolation for one cascade: the footprint-selected mip and, when the fractional LOD is more than
+// 0.05, the next one, blended linearly. Below that fraction the second mip costs four extra samples for a sub-5% change.
+inline float4 WrvSampleAnisoCascade(float3 world_pos, uint cascade, float3 direction, float lod, SamplerState samp)
+{
+  const uint mip0 = (uint)floor(lod);
+  const uint mip1 = min(mip0 + 1u, WRV_ANISO_MIP_COUNT - 1u);
+  const float blend = frac(lod);
+  const float4 sample = WrvDirectionalFacesTrilinear(world_pos, cascade, direction, mip0, samp);
+  if (blend <= 0.05 || mip1 == mip0) return sample;
+  return lerp(sample, WrvDirectionalFacesTrilinear(world_pos, cascade, direction, mip1, samp), blend);
 }
 
 // Distance from a window position to its cascade's array border, in voxels. The sampler blends toward the next coarser
@@ -334,11 +369,13 @@ inline uint WrvSelectConeCascade(float3 world, float cone_diameter, out int3 win
 // Anisotropic six-face lookup for the WRV cone march. `world_pos` is the point along the cone, `ray_dir` the cone
 // direction, `cone_diameter` its footprint in meters and `linear_clamp` the maximum cross-cascade blend (1 = the full
 // 2..4 voxel shell fade, 0 = a hard cascade switch). Returns un-premultiplied radiance in .rgb and direction-weighted
-// coverage in .a; `in_bounds` is false once the point has left every cascade. The six faces are the t10..t15 globals, so
-// every WRV pass samples the same binding.
+// coverage in .a; `in_bounds` is false once the point has left every cascade. `out_cascade` is the cascade the finest
+// sample was taken from, so the caller does not re-run the selection for its step size. The six faces are the t10..t15
+// globals, sampled with `samp` (linear XY, point Z, wrap XY, clamp Z).
 inline float4 WrvSampleAnisoFaces(float3 world_pos, float3 ray_dir, float cone_diameter, float linear_clamp,
-                                  out bool in_bounds)
+                                  SamplerState samp, out uint out_cascade, out bool in_bounds)
 {
+  out_cascade = 0u;
   in_bounds = false;
   const float3 direction = normalize(ray_dir);
   int3 window = int3(0, 0, 0);
@@ -347,20 +384,20 @@ inline float4 WrvSampleAnisoFaces(float3 world_pos, float3 ray_dir, float cone_d
   const uint cascade = WrvSelectConeCascade(world_pos, cone_diameter, window, border_voxels, inside);
   if (!inside) return float4(0.0, 0.0, 0.0, 0.0);
   in_bounds = true;
+  out_cascade = cascade;
   const float voxel = max(wrv_cascade_voxel_size[cascade].x, 1e-4);
-  const uint lod = (uint)clamp(log2(max(cone_diameter / voxel, 1.0)), 0.0, (float)(WRV_ANISO_MIP_COUNT - 1u));
-  float4 sample = WrvDirectionalFaces(WrvLocalVoxel(world_pos, cascade), cascade, direction, lod);
+  const float lod =
+      clamp(log2(max(cone_diameter / voxel, 1.0)), 0.0, (float)(WRV_ANISO_MIP_COUNT - 1u));
+  float4 sample = WrvSampleAnisoCascade(world_pos, cascade, direction, lod, samp);
   // A cone leaving the fine cascade's interior fades into the next coarser one over the outer shell, so an orbit does
   // not pop where the finest resolving cascade changes.
   const float blend = min(saturate((4.0 - border_voxels) * 0.5), saturate(linear_clamp));
   const uint coarser = cascade + 1u;
   if (blend > 0.0 && coarser < max(1u, wrv_grid_dim.w)) {
     const float coarser_voxel = max(wrv_cascade_voxel_size[coarser].x, 1e-4);
-    const uint coarser_lod =
-        (uint)clamp(log2(max(cone_diameter / coarser_voxel, 1.0)), 0.0, (float)(WRV_ANISO_MIP_COUNT - 1u));
-    const float4 coarser_sample =
-        WrvDirectionalFaces(WrvLocalVoxel(world_pos, coarser), coarser, direction, coarser_lod);
-    sample = lerp(sample, coarser_sample, blend);
+    const float coarser_lod = clamp(log2(max(cone_diameter / coarser_voxel, 1.0)), 0.0,
+                                    (float)(WRV_ANISO_MIP_COUNT - 1u));
+    sample = lerp(sample, WrvSampleAnisoCascade(world_pos, coarser, direction, coarser_lod, samp), blend);
   }
   return sample;
 }

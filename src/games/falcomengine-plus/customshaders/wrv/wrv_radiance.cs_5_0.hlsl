@@ -190,7 +190,20 @@ void main(uint2 p : SV_DispatchThreadID)
     const float k = (float)mrt1.w / 255.0f;
     uint sw, sh;
     g_shadow.GetDimensions(sw, sh);
-    const float shadow = g_shadow.Load(int3(WrvRadianceTexel(uv, uint2(sw, sh)), 0)).x;
+    // 5-tap clamped cross average: a single texel makes the sun term step between neighbouring voxels as the shadow map
+    // scrolls, which reads as flicker on Sora 2nd's sunlit walls.
+    const uint2 sp = WrvRadianceTexel(uv, uint2(sw, sh));
+    float shadow = 0.0f;
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy) {
+      [unroll]
+      for (int dx = -1; dx <= 1; ++dx) {
+        if (abs(dx) + abs(dy) > 1) continue;
+        const int2 q = clamp(int2(sp) + int2(dx, dy), int2(0, 0), int2(sw, sh) - 1);
+        shadow += g_shadow.Load(int3(q, 0)).x;
+      }
+    }
+    shadow *= 0.2f;
     sun = lightColor_g * (1.0f - min(float3(1.0f, 1.0f, 1.0f), sceneShadowColor_g)) * (k * shadow);
     uint m2w, m2h;
     g_mrt2.GetDimensions(m2w, m2h);
@@ -198,6 +211,7 @@ void main(uint2 p : SV_DispatchThreadID)
     mat_index = mrt2.x;
     emissive_f = (float)((mrt2.y >> 10u) & 31u) / 31.0f;
   }
+  sun *= max(wrv_relight_scale.x, 0.0f);
   const WrvDeferredParam mat = g_deferred[min(0x4E1Fu, mat_index)];
   const float e = min(1.0f, mat.head[0].w * emissive_f);
 
@@ -225,10 +239,12 @@ void main(uint2 p : SV_DispatchThreadID)
            * max(lamp.translucency, dot(n, dir));
   }
   lamps *= mat.mid.w;
+  lamps *= max(wrv_relight_scale.y, 0.0f);
 
   const float3 bounce = WrvCoarseBounce(P, n);
   const float3 light = probe + lamps + sun + wrv_radiance_feedback * bounce;
-  const float3 lit = light + e * (1.0f - light);
+  const float emissive_scale = max(wrv_relight_scale.z, 0.0f);
+  const float3 lit = light + e * emissive_scale * (1.0f - light);
   // Alpha is the material emissive factor, not coverage: the injector stores it in the voxel's emissive bits.
   g_wrv_radiance[p] = float4(clamp(albedo * lit, 0.0f, wrv_radiance_clamp), e);
 }

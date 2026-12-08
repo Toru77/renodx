@@ -45,9 +45,15 @@ groupshared uint gs_any_occupied;
 groupshared uint gs_lamp_count;
 groupshared uint gs_lamp_indices[kWrvTileLampCapacity];
 
-bool WrvSunVisible(int3 window, uint cascade)
+// Continuous sun transmittance over the coarse shadow ray. A binary any-hit made a single occupied voxel between two
+// sun angles flip the whole voxel between lit and black, which Sora 2nd's sunlit walls showed as 2/4-frame strobing; each
+// occluder now removes a fixed fraction of the remaining light, so the term changes smoothly as the ray slides.
+static const float kWrvSunOccluderTransmittance = 0.65f;
+static const float kWrvSunMinimumTransmittance = 0.05f;
+
+float WrvSunTransmittance(int3 window, uint cascade)
 {
-  bool visible = true;
+  float visibility = 1.0;
   [unroll]
   for (uint step = 1u; step <= kShadowSteps; ++step) {
     const int3 offset = (int3)round(wrv_sun_dir.xyz * ((float)step * kShadowStepVoxels));
@@ -55,10 +61,14 @@ bool WrvSunVisible(int3 window, uint cascade)
     if (!WrvWindowInside(probe)) continue;
     const uint3 stacked = WrvStackedFromWindow(probe, cascade);
     if (WrvTier(g_wrv_albedo_tier[stacked]) != 0u) {
-      visible = false;
+      visibility *= saturate(1.0 - kWrvSunOccluderTransmittance);
+      if (visibility < kWrvSunMinimumTransmittance) {
+        visibility = 0.0;
+        break;
+      }
     }
   }
-  return visible;
+  return visibility;
 }
 
 [numthreads(8, 8, 1)]
@@ -144,9 +154,10 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gro
       + lightProbe_g[6].xyz * (normal.y * normal.x) + lightProbe_g[7].xyz * (3.0 * normal.z * normal.z - 1.0)
       + lightProbe_g[8].xyz * (normal.x * normal.x - normal.y * normal.y));
 
-  const float sun_visibility = dot(normal, wrv_sun_dir.xyz) > 0.0 ? (WrvSunVisible(window, cascade) ? 1.0 : 0.0) : 0.0;
+  const float sun_visibility = dot(normal, wrv_sun_dir.xyz) > 0.0 ? WrvSunTransmittance(window, cascade) : 0.0;
+  const float sun_scale = max(wrv_relight_scale.x, 0.0);
   const float3 sun = wrv_sun_color.rgb * (1.0 - min(float3(1.0, 1.0, 1.0), sceneShadowColor_g))
-      * (saturate(dot(normal, wrv_sun_dir.xyz)) * sun_visibility);
+      * (saturate(dot(normal, wrv_sun_dir.xyz)) * sun_visibility) * sun_scale;
 
   // Persistent world-space lamp ring buffer: the engine frustum-culls t11 before upload, so lamps behind the camera only
   // exist here. Attenuation, spot cone and translucency mirror the game's own LightParam falloff.
@@ -170,6 +181,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gro
     }
     lamps += lamp.color_attenuation.rgb * (attenuation * cone) * max(lamp.params.z, dot(normal, lamp_dir));
   }
+  lamps *= max(wrv_relight_scale.y, 0.0);
 
   // Clamped 1-bounce feedback from the previous frame's mip-2 face copy (one texel per WRV_ANISO_MIP_DIVISOR voxels).
   // The coarse copy carries un-premultiplied colour plus coverage, so the bounce term is attenuated by that coverage.
@@ -184,7 +196,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gro
   const float3 bounce = bounce_sample.rgb * bounce_sample.a;
 
   // Emissive is packed into the voxel word, so a lamp-lit sign or glow keeps its own light after relight.
-  const float emissive = WrvEmissive(packed_albedo);
+  const float emissive = WrvEmissive(packed_albedo) * max(wrv_relight_scale.z, 0.0);
   const float3 light = probe + sun + lamps + saturate(wrv_camera_pos.w) * bounce;
   const float3 lit = light + emissive * (1.0 - light);
   const float3 safe_radiance = WrvClampFp16(albedo * lit);

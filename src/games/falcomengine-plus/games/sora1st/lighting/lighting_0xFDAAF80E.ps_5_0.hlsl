@@ -399,6 +399,9 @@ void main(
     const float2 wrvAoSky = wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).rg;
     float wrvAo = pow(saturate(wrvAoSky.x), shader_injection_data.wrv_ao_strength);
     wrvAo *= lerp(1.0, saturate(wrvAoSky.y), saturate(shader_injection_data.wrv_ao_sky_weight) * 0.5);
+    if ((cortaoMrtFlags & 0x8000u) != 0u) {
+      wrvAo = lerp(1.0, wrvAo, saturate(shader_injection_data.wrv_ao_foliage_value));
+    }
     const bool wrvEnvironment = (cortaoMrtFlags & 8u) != 0u;
     if (shader_injection_data.wrv_ao_mode > 1.5f) {
       r4.x = wrvEnvironment ? wrvAo : lerp(1.0, wrvAo, 0.5);
@@ -835,18 +838,24 @@ void main(
   r11.xyz = max(float3(0,0,0), r11.xyz);
   // WRV M2 diffuse GI: replace part of the SH probe with the world-traced bounce inside the clipmap reach, then fade
   // back to the probe so distant surfaces keep their ambient. Dynamic resolution leaves the probe untouched because the
-  // SVGF output is neutral then.
+  // SVGF output is neutral then. M2.1 fades horizontally only and scales the replacement by the occluded fraction.
   if (shader_injection_data.wrv_gi_bound > 0.5f && all(resolutionScaling_g == float2(1.0, 1.0))) {
     uint wrvW, wrvH;
     wrvGiTex.GetDimensions(wrvW, wrvH);
     if (wrvW > 0u && wrvH > 0u) {
       const float3 wrvGi = wrvGiTex.Load(int3(min((uint2)v0.xy, uint2(wrvW, wrvH) - 1u), 0))
                          * shader_injection_data.wrv_gi_intensity;
+      const float3 wrvCamPos = float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32);
+      const float2 wrvDeltaXZ = r5.xz - wrvCamPos.xz;
+      const float wrvDeltaY = abs(r5.y - wrvCamPos.y);
       const float wrvReach = max(shader_injection_data.wrv_max_reach_m, 1e-3);
-      const float wrvFade = 1.0 - smoothstep(wrvReach * 0.75,
-                                            wrvReach,
-                                            length(r5.xyz - float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32)));
-      r11.xyz = r11.xyz * lerp(1.0, 1.0 - shader_injection_data.wrv_probe_replace, wrvFade) + wrvGi * wrvFade;
+      const float wrvDistNorm = max(length(wrvDeltaXZ) / wrvReach, wrvDeltaY / (wrvReach * 0.43));
+      const float wrvFade = 1.0 - smoothstep(0.45, 0.95, wrvDistNorm);
+      const float wrvOcc = (shader_injection_data.wrv_ao_bound > 0.5f && shader_injection_data.wrv_debug_bound < 0.5f)
+          ? saturate(1.0 - wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).g)
+          : saturate(1.0 - exp(-2.0 * dot(wrvGi, float3(0.2126, 0.7152, 0.0722))));
+      const float wrvReplace = shader_injection_data.wrv_probe_replace * wrvOcc;
+      r11.xyz = r11.xyz * lerp(1.0, 1.0 - wrvReplace, wrvFade) + wrvGi * wrvFade;
     }
   }
   r12.x = viewInv_g._m30 + -r5.x;

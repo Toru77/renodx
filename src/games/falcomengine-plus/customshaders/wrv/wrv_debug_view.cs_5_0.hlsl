@@ -88,10 +88,18 @@ float3 WrvDebugCondition(float3 color, uint view)
 }
 
 // Screen pixel to the source texel of a target whose resolution is the internal depth size (`divisor` 2 for the
-// half-res cone targets). Debug-only nearest mapping: the raw texel nearest the pixel is enough to judge the signal.
+// half-res cone targets, 1 for a Full-resolution consumer). Debug-only nearest mapping: the raw texel nearest the pixel
+// is enough to judge the signal. Deriving the divisor from the bound target's own dimensions keeps Views 7..10 correct
+// when GI and AO run at different resolutions.
 uint2 WrvDebugSourceTexel(uint2 pixel, uint width, uint height, uint divisor)
 {
   return min(pixel / max(divisor, 1u), uint2(width, height) - 1u);
+}
+
+uint WrvDebugDivisor(uint2 full, uint width, uint height)
+{
+  if (width == 0u || height == 0u) return 1u;
+  return max(1u, (full.x + width - 1u) / width);
 }
 
 void WrvCompass(uint2 pixel, uint view, inout float3 color)
@@ -137,16 +145,28 @@ void main(uint2 p : SV_DispatchThreadID)
     uint source_h = 0u;
     if (view == 7u) {
       g_wrv_gi_raw.GetDimensions(source_w, source_h);
-      if (source_w != 0u) value = g_wrv_gi_raw.Load(int3(WrvDebugSourceTexel(p, source_w, source_h, 2u), 0)).rgb;
+      if (source_w != 0u) {
+        value = g_wrv_gi_raw.Load(
+            int3(WrvDebugSourceTexel(p, source_w, source_h, WrvDebugDivisor(uint2(width, height), source_w, source_h)), 0)).rgb;
+      }
     } else if (view == 8u) {
       g_wrv_gi.GetDimensions(source_w, source_h);
-      if (source_w != 0u) value = g_wrv_gi.Load(int3(WrvDebugSourceTexel(p, source_w, source_h, 1u), 0)).rgb;
+      if (source_w != 0u) {
+        value = g_wrv_gi.Load(
+            int3(WrvDebugSourceTexel(p, source_w, source_h, WrvDebugDivisor(uint2(width, height), source_w, source_h)), 0)).rgb;
+      }
     } else if (view == 9u) {
       g_wrv_ao_sky.GetDimensions(source_w, source_h);
-      if (source_w != 0u) value = g_wrv_ao_sky.Load(int3(WrvDebugSourceTexel(p, source_w, source_h, 1u), 0)).rrr;
+      if (source_w != 0u) {
+        value = g_wrv_ao_sky.Load(
+            int3(WrvDebugSourceTexel(p, source_w, source_h, WrvDebugDivisor(uint2(width, height), source_w, source_h)), 0)).rrr;
+      }
     } else {
       g_wrv_ao_sky.GetDimensions(source_w, source_h);
-      if (source_w != 0u) value = g_wrv_ao_sky.Load(int3(WrvDebugSourceTexel(p, source_w, source_h, 1u), 0)).ggg;
+      if (source_w != 0u) {
+        value = g_wrv_ao_sky.Load(
+            int3(WrvDebugSourceTexel(p, source_w, source_h, WrvDebugDivisor(uint2(width, height), source_w, source_h)), 0)).ggg;
+      }
     }
     const float3 debug_color = WrvDebugCondition(value, view);
     g_wrv_debug[p] = float4(max(debug_color, 0.0), 1.0);

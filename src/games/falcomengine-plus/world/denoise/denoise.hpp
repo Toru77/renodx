@@ -40,6 +40,9 @@ struct DenoiseRequest {
   bool history_only = false;
   bool bypass_svgf = false;  // RR owns denoising; keep input conversion and output reconstruction only.
   bool log_enabled = true;  // false suppresses this request's log lines (CORTAO Debug Log Off)
+  // Opt-in memory reductions. Both default off, so every existing owner keeps the same buffers and behaviour.
+  bool single_buffer_output = false;  // one output texture instead of the ping-pong pair
+  bool fp16_moments = false;          // r16g16b16a16_float history moments instead of r32g32b32a32_float
 };
 
 // The passes the chain can run this frame (ok: the output exists).
@@ -80,6 +83,16 @@ inline DenoiseReady EnsureDenoise(reshade::api::device* device, DenoiseSet* set,
     set->mode_valid = false;
     return {};
   }
+  // single_buffer_output owns one output texture: nothing reads the previous output while the upsample writes, because
+  // its input is the trace-size chain, so the ping-pong pair is unnecessary. Any leftover second buffer is freed here.
+  set->output_single = request.single_buffer_output;
+  if (set->output_single) {
+    if (set->output.texture[1].handle != 0u) {
+      bvh::DestroyBuffer(device, &set->output.srv[1], &set->output.texture[1]);
+      bvh::DestroyBuffer(device, &set->output.uav[1], nullptr);
+    }
+    set->output_index = 0u;
+  }
   const uint32_t denoise_width = request.full_resolution ? request.full_width : request.trace_width;
   const uint32_t denoise_height = request.full_resolution ? request.full_height : request.trace_height;
   if (request.full_resolution) {
@@ -96,17 +109,23 @@ inline DenoiseReady EnsureDenoise(reshade::api::device* device, DenoiseSet* set,
   if (reproject_run) {
     const bool history_recreated = set->history_color.texture[0].handle == 0u || set->history_color.width != denoise_width
                                    || set->history_color.height != denoise_height;
+    // fp16_moments halves the moments footprint; the moments are only ever written through a typed UAV store, which
+    // R16G16B16A16_FLOAT supports at feature level 11.0, and read back as an SRV.
+    const reshade::api::format moments_format = request.fp16_moments ? reshade::api::format::r16g16b16a16_float
+                                                                     : reshade::api::format::r32g32b32a32_float;
+    const uint32_t moments_bpp = request.fp16_moments ? 8u : 16u;
     reproject_run = EnsureTextureSet(device, &set->history_color, reshade::api::format::r16g16b16a16_float, 8u, denoise_width, denoise_height)
                     && EnsureTextureSet(device, &set->history_normal, reshade::api::format::r16g16_float, 4u, denoise_width, denoise_height)
-                    && EnsureTextureSet(device, &set->history_moments, reshade::api::format::r32g32b32a32_float, 16u, denoise_width, denoise_height)
+                    && EnsureTextureSet(device, &set->history_moments, moments_format, moments_bpp, denoise_width, denoise_height)
                     && EnsureTextureSet(device, &set->history_guide, reshade::api::format::r32g32b32a32_float, 16u, denoise_width, denoise_height);
-    if (!reproject_run) {
-      if (request.log_enabled) {
-        renodx::utils::log::w(request.log_prefix, " history texture creation failed");
+    if (reproject_run) {
+      set->history_moments_bytes_per_pixel = moments_bpp;
+      if (history_recreated) {
+        set->history_index = 0u;
+        set->mode_valid = false;
       }
-    } else if (history_recreated) {
-      set->history_index = 0u;
-      set->mode_valid = false;
+    } else if (request.log_enabled) {
+      renodx::utils::log::w(request.log_prefix, " history texture creation failed");
     }
   }
   if (reproject_run && set->point_sampler.handle == 0u) {
@@ -367,9 +386,10 @@ inline DenoiseResult DispatchDenoise(reshade::api::device* device, reshade::api:
   static const reshade::api::resource_view null_views[kSvgfReprojectSrvCount] = {};
   static const reshade::api::sampler null_samplers[kSvgfReprojectSamplerCount] = {};
   if (!in.history_only) {
-    // Upsample to the depth size: writes final_gi[final_index ^ 1], which becomes the newest.
+    // Upsample to the depth size: writes final_gi[final_index ^ 1], which becomes the newest. A single-buffer set always
+    // writes its only output.
     const ComputePipeline& upsample = in.svgf.full_resolution ? set->finalize_pipeline : set->upsample_pipeline;
-    const uint32_t final_write = set->output_index ^ 1u;
+    const uint32_t final_write = set->output_single ? 0u : (set->output_index ^ 1u);
     const reshade::api::resource_view upsample_srvs[kUpsampleSrvCount] = {in.depth_view, in.mrt_normal_view, input, in.albedo_view};
     const reshade::api::resource_view upsample_uavs[kUpsampleUavCount] = {
         set->output.uav[final_write], upsample_debug ? in.debug_uav : reshade::api::resource_view{0u}};
@@ -396,7 +416,7 @@ inline DenoiseResult DispatchDenoise(reshade::api::device* device, reshade::api:
     if (upsample_debug) {
       cmd_list->barrier(in.debug_texture, reshade::api::resource_usage::unordered_access, reshade::api::resource_usage::shader_resource);
     }
-    set->output_index = final_write;
+    set->output_index = set->output_single ? 0u : final_write;
     table_nulls->push_back({upsample.srv_table, 0, 0, kUpsampleSrvCount, kSrv, null_views});
     table_nulls->push_back({upsample.uav_table, 0, 0, kUpsampleUavCount, kUav, null_views});
   }

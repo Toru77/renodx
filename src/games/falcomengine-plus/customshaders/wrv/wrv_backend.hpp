@@ -141,17 +141,35 @@ struct WrvBackendState {
   // ReleaseScreenResources and by turning the debug view off.
   bool debug_target_failed = false;
 
-  // M2 half-res diffuse GI + macro AO: the cone pass writes these two RGBA16F targets at trace size; each consumer has
-  // its own lazy SVGF chain. Both targets and both chains are released when their consumer is inactive.
+  // M2.1 diffuse GI + macro AO: the cone pass writes each consumer's raw target at that consumer's own resolution;
+  // GI runs the shared SVGF chain, AO runs the slim WRV chain below. Both targets and both chains are released when
+  // their consumer is inactive.
   ID3D11Texture2D* raw_gi_tex = nullptr;
   ID3D11ShaderResourceView* raw_gi_srv = nullptr;
   ID3D11UnorderedAccessView* raw_gi_uav = nullptr;
   ID3D11Texture2D* raw_ao_tex = nullptr;
   ID3D11ShaderResourceView* raw_ao_srv = nullptr;
   ID3D11UnorderedAccessView* raw_ao_uav = nullptr;
-  uint32_t trace_w = 0u;
-  uint32_t trace_h = 0u;
+  uint32_t gi_w = 0u;
+  uint32_t gi_h = 0u;
+  uint32_t ao_w = 0u;
+  uint32_t ao_h = 0u;
   uint64_t raw_bytes = 0u;
+  // Slim WRV AO chain: temporal EMA history (ao, sky, history length, view distance) plus an octahedral normal history,
+  // an a-trous ping-pong pair and a full-resolution output that only exists while AO runs at 1/2.
+  struct WrvScreenTexture {
+    ID3D11Texture2D* texture = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    ID3D11UnorderedAccessView* uav = nullptr;
+  };
+  std::array<WrvScreenTexture, 2> ao_history = {};
+  std::array<WrvScreenTexture, 2> ao_normal = {};
+  std::array<WrvScreenTexture, 2> ao_ping = {};
+  WrvScreenTexture ao_output = {};
+  uint32_t ao_history_index = 0u;
+  bool ao_ping_allocated = false;
+  bool ao_output_allocated = false;
+  uint64_t ao_denoise_bytes = 0u;
   // Temporal validity per chain: a chain reprojects only into the frame that follows its own last run at the same size.
   struct DenoiseHistory {
     uint64_t frame = std::numeric_limits<uint64_t>::max();
@@ -160,9 +178,10 @@ struct WrvBackendState {
     bool valid = false;
   };
   DenoiseHistory gi_history = {};
-  DenoiseHistory ao_history = {};
+  DenoiseHistory ao_history_state = {};
+  bool gi_temporal_active = false;
+  bool ao_temporal_active = false;
   falcom_world::denoise::DenoiseSet gi_denoise = {};
-  falcom_world::denoise::DenoiseSet ao_denoise = {};
   // Borrowed ReShade device, stored only so the owned denoise chains can be destroyed from the tier-Off paths, which
   // have no device argument. Never dereferenced after OnDestroyDevice clears it.
   reshade::api::device* rx_device = nullptr;
@@ -172,6 +191,7 @@ struct WrvBackendState {
   ID3D11Buffer* pass_cb = nullptr;
   ID3D11Buffer* radiance_cb = nullptr;
   ID3D11Buffer* cone_cb = nullptr;
+  ID3D11Buffer* ao_denoise_cb = nullptr;
   ID3D11Buffer* identity_shadow_cb = nullptr;
   ID3D11Buffer* lamp_buffer = nullptr;
   ID3D11ShaderResourceView* lamp_srv = nullptr;
@@ -189,10 +209,17 @@ struct WrvBackendState {
   ID3D11ComputeShader* aniso_cs = nullptr;
   ID3D11ComputeShader* debug_cs = nullptr;
   ID3D11ComputeShader* diffuse_ao_cs = nullptr;
+  ID3D11ComputeShader* ao_denoise_cs = nullptr;
+  ID3D11ComputeShader* ao_filter_cs = nullptr;
+  ID3D11ComputeShader* ao_upsample_cs = nullptr;
   ID3D11RasterizerState* voxel_rasterizer = nullptr;
   ID3D11DepthStencilState* voxel_depth_state = nullptr;
   ID3D11BlendState* voxel_blend_state = nullptr;
   ID3D11SamplerState* point_sampler = nullptr;
+  ID3D11SamplerState* linear_sampler = nullptr;
+  // Face-radiance sampler for the cone march: hardware bilinear XY, point Z (the shader lerps two toroidal slices), wrap
+  // XY so interpolation crosses the toroidal seam, clamp Z so a slice-centre sample cannot read a neighbouring cascade.
+  ID3D11SamplerState* face_sampler = nullptr;
 
   // Static capture cache. Keys never include the DSV, its array slice or the shadow group.
   std::unordered_map<uint64_t, uint64_t> captured_epoch = {};
@@ -296,6 +323,7 @@ struct WrvShaderFlagTargets {
   float* ao_sky_weight = nullptr;
   float* probe_replace = nullptr;
   float* max_reach = nullptr;
+  float* ao_foliage_value = nullptr;
 };
 inline WrvShaderFlagTargets g_flag_targets;
 
@@ -354,12 +382,42 @@ inline void ReleaseCom(T*& object) {
   }
 }
 
+// One add-on-owned screen texture with both views. The AO chain creates its seven textures through this pair so a
+// release can never leave one of the three handles behind.
+inline void ReleaseWrvScreenTexture(WrvBackendState::WrvScreenTexture& slot) {
+  ReleaseCom(slot.uav);
+  ReleaseCom(slot.srv);
+  ReleaseCom(slot.texture);
+}
+
+inline bool CreateWrvScreenTexture(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format,
+                                   WrvBackendState::WrvScreenTexture& slot) {
+  const D3D11_TEXTURE2D_DESC desc = {
+      .Width = std::max(1u, width),
+      .Height = std::max(1u, height),
+      .MipLevels = 1u,
+      .ArraySize = 1u,
+      .Format = format,
+      .SampleDesc = {.Count = 1u, .Quality = 0u},
+      .Usage = D3D11_USAGE_DEFAULT,
+      .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+  };
+  HRESULT result = device->CreateTexture2D(&desc, nullptr, &slot.texture);
+  if (SUCCEEDED(result)) result = device->CreateShaderResourceView(slot.texture, nullptr, &slot.srv);
+  if (SUCCEEDED(result)) result = device->CreateUnorderedAccessView(slot.texture, nullptr, &slot.uav);
+  if (FAILED(result)) {
+    ReleaseWrvScreenTexture(slot);
+    return false;
+  }
+  return true;
+}
+
 // D3D11 treats a null array pointer with a non-zero count as a no-op, which leaves stale bindings behind. Every unbind in
 // this backend passes one of these static null arrays instead.
 inline ID3D11UnorderedAccessView* const kNullUavs[8] = {};
 inline ID3D11ShaderResourceView* const kNullSrvs[16] = {};
 inline ID3D11Buffer* const kNullCbs[14] = {};
-inline ID3D11SamplerState* const kNullSamplers[1] = {};
+inline ID3D11SamplerState* const kNullSamplers[2] = {};
 
 // The compute-stage state a WRV dispatch can disturb: CS shader, b0/b11..b13, t0..t15, u0..u7 and s0..s1. Save it before
 // the first dispatch and restore it after the last one, so the game's own compute pass continues untouched and debug_uav
@@ -474,27 +532,41 @@ inline void ReleaseRawTargets(WrvBackendState& state) {
   ReleaseCom(state.raw_ao_uav);
   ReleaseCom(state.raw_ao_srv);
   ReleaseCom(state.raw_ao_tex);
-  state.trace_w = 0u;
-  state.trace_h = 0u;
+  state.gi_w = 0u;
+  state.gi_h = 0u;
+  state.ao_w = 0u;
+  state.ao_h = 0u;
   state.vram_bytes = state.vram_bytes >= state.raw_bytes ? state.vram_bytes - state.raw_bytes : 0u;
   state.raw_bytes = 0u;
 }
 
-// Releases the M2 consumer pair: the raw cone targets and both owned SVGF chains. The chains hold ReShade-owned
-// textures, pipelines and samplers, so they can only be destroyed while the device pointer is still borrowed.
+// Releases the slim AO chain: history, normal history, the a-trous ping-pong pair and the full-resolution output. The
+// bytes are tracked separately from vram_bytes so the report can split raw, GI-SVGF and AO-chain footprints.
+inline void ReleaseAoChain(WrvBackendState& state) {
+  for (auto& slot : state.ao_history) ReleaseWrvScreenTexture(slot);
+  for (auto& slot : state.ao_normal) ReleaseWrvScreenTexture(slot);
+  for (auto& slot : state.ao_ping) ReleaseWrvScreenTexture(slot);
+  ReleaseWrvScreenTexture(state.ao_output);
+  state.ao_history_index = 0u;
+  state.ao_ping_allocated = false;
+  state.ao_output_allocated = false;
+  state.ao_denoise_bytes = 0u;
+  state.ao_history_state = {};
+}
+
+// Releases the M2 consumer pair: the raw cone targets, the GI SVGF chain and the slim AO chain. The GI chain holds
+// ReShade-owned textures, pipelines and samplers, so it can only be destroyed while the device pointer is still borrowed.
 inline void ReleaseConsumerResources(WrvBackendState& state) {
   ReleaseRawTargets(state);
+  ReleaseAoChain(state);
   if (state.rx_device != nullptr) {
     falcom_world::denoise::DestroyDenoiseSet(state.rx_device, &state.gi_denoise);
-    falcom_world::denoise::DestroyDenoiseSet(state.rx_device, &state.ao_denoise);
   }
-  // DestroyDenoiseSet leaves the pipeline, layout, descriptor and sampler handles behind. Clearing both sets here keeps a
+  // DestroyDenoiseSet leaves the pipeline, layout, descriptor and sampler handles behind. Clearing the set here keeps a
   // released chain from looking owned, so a later draw cannot destroy the same handles again and a device reset cannot
   // replay old-device handles on the new device.
   state.gi_denoise = falcom_world::denoise::DenoiseSet{};
-  state.ao_denoise = falcom_world::denoise::DenoiseSet{};
   state.gi_history = {};
-  state.ao_history = {};
 }
 
 inline void ReleaseScreenResources(WrvBackendState& state) {
@@ -548,14 +620,20 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.aniso_cs);
   ReleaseCom(state.debug_cs);
   ReleaseCom(state.diffuse_ao_cs);
+  ReleaseCom(state.ao_denoise_cs);
+  ReleaseCom(state.ao_filter_cs);
+  ReleaseCom(state.ao_upsample_cs);
   ReleaseCom(state.voxel_rasterizer);
   ReleaseCom(state.voxel_depth_state);
   ReleaseCom(state.voxel_blend_state);
   ReleaseCom(state.point_sampler);
+  ReleaseCom(state.linear_sampler);
+  ReleaseCom(state.face_sampler);
   ReleaseCom(state.clipmap_cb);
   ReleaseCom(state.pass_cb);
   ReleaseCom(state.radiance_cb);
   ReleaseCom(state.cone_cb);
+  ReleaseCom(state.ao_denoise_cb);
   ReleaseCom(state.identity_shadow_cb);
   ReleaseCom(state.lamp_srv);
   ReleaseCom(state.lamp_buffer);
@@ -598,6 +676,8 @@ inline void ReleaseAll(WrvBackendState& state) {
   state.t53_bound = false;
   state.t51_bound = false;
   state.max_reach_m = 0.f;
+  state.gi_temporal_active = false;
+  state.ao_temporal_active = false;
   state.frame_reissues = 0u;
   state.frame_indirect_reissues = 0u;
   state.frame_oversized_reissues = 0u;
@@ -717,6 +797,15 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
         .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
     };
     if (FAILED(device->CreateBuffer(&desc, nullptr, &state.cone_cb))) return false;
+  }
+  if (state.ao_denoise_cb == nullptr) {
+    const D3D11_BUFFER_DESC desc = {
+        .ByteWidth = static_cast<UINT>(sizeof(WrvAoDenoiseCb)),
+        .Usage = D3D11_USAGE_DYNAMIC,
+        .BindFlags = D3D11_BIND_CONSTANT_BUFFER,
+        .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
+    };
+    if (FAILED(device->CreateBuffer(&desc, nullptr, &state.ao_denoise_cb))) return false;
   }
   if (state.identity_shadow_cb == nullptr) {
     const std::array<float, 20> identity = {
@@ -868,6 +957,42 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
       return false;
     }
   }
+  if (state.face_sampler == nullptr) {
+    // Bilinear XY with point mip sampling: the shader picks the mip and lerps it itself, and it also lerps the two
+    // toroidal Z slices. WRAP XY makes hardware interpolation cross the toroidal seam; CLAMP Z keeps a slice-centre
+    // sample from bleeding into the neighbouring cascade's slice.
+    const D3D11_SAMPLER_DESC desc = {
+        .Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+        .AddressU = D3D11_TEXTURE_ADDRESS_WRAP,
+        .AddressV = D3D11_TEXTURE_ADDRESS_WRAP,
+        .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
+        .ComparisonFunc = D3D11_COMPARISON_NEVER,
+        .MinLOD = 0.f,
+        .MaxLOD = D3D11_FLOAT32_MAX,
+    };
+    const HRESULT result = device->CreateSamplerState(&desc, &state.face_sampler);
+    if (FAILED(result)) {
+      RecordInitFailure("face_sampler", result);
+      return false;
+    }
+  }
+  if (state.linear_sampler == nullptr) {
+    // Bilinear clamp: the slim AO reprojector samples the motion vector field with it, the same way the shared chain does.
+    const D3D11_SAMPLER_DESC desc = {
+        .Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
+        .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
+        .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
+        .ComparisonFunc = D3D11_COMPARISON_NEVER,
+        .MinLOD = 0.f,
+        .MaxLOD = D3D11_FLOAT32_MAX,
+    };
+    const HRESULT result = device->CreateSamplerState(&desc, &state.linear_sampler);
+    if (FAILED(result)) {
+      RecordInitFailure("linear_sampler", result);
+      return false;
+    }
+  }
   if (state.voxelize_shadow_gs == nullptr) {
     const HRESULT result = CompileGeometryShader(device, "WrvVoxelizeShadowGS", &state.voxelize_shadow_gs);
     if (FAILED(result)) {
@@ -935,6 +1060,27 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
     const HRESULT result = CreateComputeShader(device, __wrv_diffuse_ao, &state.diffuse_ao_cs);
     if (FAILED(result)) {
       RecordInitFailure("diffuse_ao_cs", result);
+      return false;
+    }
+  }
+  if (state.ao_denoise_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_ao_denoise, &state.ao_denoise_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("ao_denoise_cs", result);
+      return false;
+    }
+  }
+  if (state.ao_filter_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_ao_filter, &state.ao_filter_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("ao_filter_cs", result);
+      return false;
+    }
+  }
+  if (state.ao_upsample_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_ao_upsample, &state.ao_upsample_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("ao_upsample_cs", result);
       return false;
     }
   }
@@ -1123,26 +1269,32 @@ inline bool CreateScreenResources(ID3D11Device* device, ID3D11DeviceContext* con
   return true;
 }
 
-// M2 half-res raw cone targets, created on demand at ceil(depth / 2) and never from the swapchain. A size change
-// releases both chains with them, so history never survives a resolution change.
-inline bool EnsureRawTargets(ID3D11Device* device, ID3D11DeviceContext* context) {
+// M2.1 raw cone targets, created per active consumer at that consumer's own resolution and never from the swapchain. A
+// size change releases both chains with them, so history never survives a resolution change, a resolution-option switch
+// or a consumer being toggled off (an inactive consumer owns no raw target).
+inline bool EnsureRawTargets(ID3D11Device* device, ID3D11DeviceContext* context, bool want_gi, bool want_ao) {
   WrvBackendState& state = g_backend;
   if (state.screen_w == 0u || state.screen_h == 0u) return false;
-  const uint32_t trace_w = std::max(1u, CeilDiv(state.screen_w, 2u));
-  const uint32_t trace_h = std::max(1u, CeilDiv(state.screen_h, 2u));
-  if (state.raw_gi_tex != nullptr && state.raw_ao_tex != nullptr && state.trace_w == trace_w
-      && state.trace_h == trace_h) {
+  const uint32_t gi_divisor = WrvGiDivisor();
+  const uint32_t ao_divisor = WrvAoDivisor();
+  const uint32_t gi_w = want_gi ? std::max(1u, gi_divisor == 1u ? state.screen_w : CeilDiv(state.screen_w, gi_divisor)) : 0u;
+  const uint32_t gi_h = want_gi ? std::max(1u, gi_divisor == 1u ? state.screen_h : CeilDiv(state.screen_h, gi_divisor)) : 0u;
+  const uint32_t ao_w = want_ao ? std::max(1u, ao_divisor == 1u ? state.screen_w : CeilDiv(state.screen_w, ao_divisor)) : 0u;
+  const uint32_t ao_h = want_ao ? std::max(1u, ao_divisor == 1u ? state.screen_h : CeilDiv(state.screen_h, ao_divisor)) : 0u;
+  if (state.gi_w == gi_w && state.gi_h == gi_h && state.ao_w == ao_w && state.ao_h == ao_h
+      && (state.raw_gi_tex != nullptr) == want_gi && (state.raw_ao_tex != nullptr) == want_ao) {
     return true;
   }
   ReleaseConsumerResources(state);
+  if (!want_gi && !want_ao) return true;
   const auto create = [device](ID3D11Texture2D** texture, ID3D11ShaderResourceView** srv,
-                               ID3D11UnorderedAccessView** uav, uint32_t width, uint32_t height) {
+                               ID3D11UnorderedAccessView** uav, DXGI_FORMAT format, uint32_t width, uint32_t height) {
     const D3D11_TEXTURE2D_DESC desc = {
         .Width = width,
         .Height = height,
         .MipLevels = 1u,
         .ArraySize = 1u,
-        .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+        .Format = format,
         .SampleDesc = {.Count = 1u, .Quality = 0u},
         .Usage = D3D11_USAGE_DEFAULT,
         .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
@@ -1152,21 +1304,31 @@ inline bool EnsureRawTargets(ID3D11Device* device, ID3D11DeviceContext* context)
     if (SUCCEEDED(result)) result = device->CreateUnorderedAccessView(*texture, nullptr, uav);
     return SUCCEEDED(result);
   };
-  if (!create(&state.raw_gi_tex, &state.raw_gi_srv, &state.raw_gi_uav, trace_w, trace_h)
-      || !create(&state.raw_ao_tex, &state.raw_ao_srv, &state.raw_ao_uav, trace_w, trace_h)) {
-    RecordInitFailure("raw_targets", E_FAIL);
+  // GI carries rgb radiance plus the traced/not-traced alpha the SVGF chain rejects on. AO is only two multipliers.
+  if (want_gi
+      && !create(&state.raw_gi_tex, &state.raw_gi_srv, &state.raw_gi_uav, DXGI_FORMAT_R16G16B16A16_FLOAT, gi_w, gi_h)) {
+    RecordInitFailure("raw_gi_target", E_FAIL);
+    ReleaseConsumerResources(state);
+    return false;
+  }
+  if (want_ao && !create(&state.raw_ao_tex, &state.raw_ao_srv, &state.raw_ao_uav, DXGI_FORMAT_R16G16_FLOAT, ao_w, ao_h)) {
+    RecordInitFailure("raw_ao_target", E_FAIL);
     ReleaseConsumerResources(state);
     return false;
   }
   const FLOAT zero[4] = {0.f, 0.f, 0.f, 0.f};
-  context->ClearUnorderedAccessViewFloat(state.raw_gi_uav, zero);
-  context->ClearUnorderedAccessViewFloat(state.raw_ao_uav, zero);
-  state.trace_w = trace_w;
-  state.trace_h = trace_h;
-  state.raw_bytes = static_cast<uint64_t>(trace_w) * trace_h * 8u * 2u;
+  if (state.raw_gi_uav != nullptr) context->ClearUnorderedAccessViewFloat(state.raw_gi_uav, zero);
+  if (state.raw_ao_uav != nullptr) context->ClearUnorderedAccessViewFloat(state.raw_ao_uav, zero);
+  state.gi_w = gi_w;
+  state.gi_h = gi_h;
+  state.ao_w = ao_w;
+  state.ao_h = ao_h;
+  state.raw_bytes = static_cast<uint64_t>(gi_w) * gi_h * 8u + static_cast<uint64_t>(ao_w) * ao_h * 4u;
   state.vram_bytes += state.raw_bytes;
   state.gi_history = {};
-  state.ao_history = {};
+  state.ao_history_state = {};
+  state.gi_temporal_active = false;
+  state.ao_temporal_active = false;
   return true;
 }
 
@@ -1197,16 +1359,16 @@ inline void ConfigureTier(uint32_t tier, WrvBackendState& state) {
       state.voxel_size[cascade] = cascade < voxel.size() ? voxel[cascade] : voxel.back();
     }
   }
-  // Guaranteed-covered half-extent in meters for the GI probe fade. The coarsest window is snapped down to a multiple of
-  // four voxels, so its +axis face sits at most 4 voxels closer than grid/2; reserving that margin keeps the fade inside
-  // real coverage, otherwise it is still 1 where the cone pass writes zeros and leaves a dark ring at the clipmap edge.
-  // The rectangular per-axis fade that recovers the corner reach is deferred to M5. This is not the lamp eviction reach,
-  // which uses the box half-diagonal.
+  // Horizontal (XZ) guaranteed-covered half-extent in meters for the GI probe fade: the fade is a distance ramp on the
+  // ground plane, so the vertical clipmap extent must not shorten it. The coarsest window is snapped down to a multiple
+  // of four voxels, so its +axis face sits at most 4 voxels closer than grid/2; reserving that margin keeps the fade
+  // inside real coverage, otherwise it is still 1 where the cone pass writes zeros and leaves a dark ring at the clipmap
+  // edge. The rectangular per-axis fade that recovers the corner reach is deferred to M5. This is not the lamp eviction
+  // reach, which uses the box half-diagonal.
   const float grid_x = static_cast<float>(state.grid[0]);
-  const float grid_y = static_cast<float>(state.grid[1]);
   const float grid_z = static_cast<float>(state.grid[2]);
   const float far_voxel = state.voxel_size[std::max(1u, state.cascade_count) - 1u];
-  const float min_half_grid = 0.5f * std::min({grid_x, grid_y, grid_z});
+  const float min_half_grid = 0.5f * std::min(grid_x, grid_z);
   state.max_reach_m = std::max(1.f, min_half_grid - 4.f) * far_voxel;
 }
 
@@ -1401,6 +1563,10 @@ inline void UploadClipmapConstants(ID3D11DeviceContext* context) {
   cb.sun_color[1] = render.sun_color[1];
   cb.sun_color[2] = render.sun_color[2];
   cb.sun_color[3] = 0.f;
+  cb.relight_scale[0] = std::clamp(g_sun_bounce_scale, 0.f, 4.f);
+  cb.relight_scale[1] = std::clamp(g_lamp_bounce_scale, 0.f, 4.f);
+  cb.relight_scale[2] = std::clamp(g_emissive_bounce_scale, 0.f, 4.f);
+  cb.relight_scale[3] = 0.f;
   D3D11_MAPPED_SUBRESOURCE mapped = {};
   if (SUCCEEDED(context->Map(state.clipmap_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
     std::memcpy(mapped.pData, &cb, sizeof(cb));
@@ -2077,6 +2243,8 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
     WrvPassCb pass = {};
     pass.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
     pass.flags[2] = profile;
+    // Tier-3 foliage voxels are skipped while WRV Foliage Exclusion is on, so AO and bounce never read a stale leaf.
+    pass.flags[3] = g_ao_exclude_foliage >= 0.5f ? 1u : 0u;
     UploadPassConstants(context, pass);
     context->CSSetShaderResources(0u, 4u, srvs.data());
     BindComputeConstants(context, inputs.scene_cb);
@@ -2161,37 +2329,39 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
   context->CSSetShaderResources(10u, 6u, kNullSrvs);
 }
 
-// M2: one shared half-res hemisphere cone dispatch for both consumers. `write_gi`/`write_ao` gate the two stores; both
-// targets exist whenever the pass runs. Quality selects the cone set: Low 4 cones / 12 steps / tan 0.70, Mid 5 / 14 /
-// 0.58, High 6 / 18 / 0.50.
-inline void RunDiffuseAoPass(ID3D11DeviceContext* context, const WrvLightingInputs& inputs, uint32_t quality,
-                             bool write_gi, bool write_ao) {
+// M2.1: one hemisphere cone dispatch for the active consumers. `write_gi`/`write_ao` select which targets it writes,
+// `divisor` is the resolution both of them share in this dispatch (a mixed-resolution frame runs two targeted dispatches)
+// and each written consumer keeps its own preset. Quality maps 0 = Low, 1 = Mid, 2 = High: GI 4/6/8 cones, 12/16/20
+// steps, tan 0.62/0.52/0.45; AO 3/4/6 cones, 8/10/12 steps, tan 0.75/0.65/0.55. The caller brackets one or both
+// dispatches in one timing window.
+inline void RunDiffuseAoPass(ID3D11DeviceContext* context, const WrvLightingInputs& inputs, uint32_t gi_quality,
+                             uint32_t ao_quality, bool write_gi, bool write_ao, uint32_t divisor) {
   WrvBackendState& state = g_backend;
-  if (state.diffuse_ao_cs == nullptr || state.cone_cb == nullptr || state.raw_gi_uav == nullptr
-      || state.raw_ao_uav == nullptr) {
-    return;
-  }
-  uint32_t cone_count = 5u;
-  uint32_t max_steps = 14u;
-  float tan_half = 0.58f;
-  if (quality <= 1u) {
-    cone_count = 4u;
-    max_steps = 12u;
-    tan_half = 0.70f;
-  } else if (quality >= 3u) {
-    cone_count = 6u;
-    max_steps = 18u;
-    tan_half = 0.50f;
-  }
+  if (state.diffuse_ao_cs == nullptr || state.cone_cb == nullptr) return;
+  if ((write_gi && state.raw_gi_uav == nullptr) || (write_ao && state.raw_ao_uav == nullptr)) return;
+  // Cone presets, indexed by the clamped quality (Low, Mid, High).
+  static constexpr uint32_t kGiCones[3] = {4u, 6u, 8u};
+  static constexpr uint32_t kGiSteps[3] = {12u, 16u, 20u};
+  static constexpr float kGiTanHalf[3] = {0.62f, 0.52f, 0.45f};
+  static constexpr uint32_t kAoCones[3] = {3u, 4u, 6u};
+  static constexpr uint32_t kAoSteps[3] = {8u, 10u, 12u};
+  static constexpr float kAoTanHalf[3] = {0.75f, 0.65f, 0.55f};
+  const uint32_t gi_preset = std::min(gi_quality, 2u);
+  const uint32_t ao_preset = std::min(ao_quality, 2u);
+
+  const uint32_t trace_w = write_gi ? state.gi_w : state.ao_w;
+  const uint32_t trace_h = write_gi ? state.gi_h : state.ao_h;
+  if (trace_w == 0u || trace_h == 0u) return;
+
   WrvConeCb cone = {};
-  cone.dims[0] = state.trace_w;
-  cone.dims[1] = state.trace_h;
-  cone.dims[2] = cone_count;
-  cone.dims[3] = max_steps;
-  cone.params[0] = std::clamp(g_ao_radius, 0.5f, 12.f);
-  cone.params[1] = tan_half;
-  cone.params[2] = 1.25f;
-  cone.params[3] = static_cast<float>(static_cast<uint32_t>(g_game_profile) - 1u);
+  cone.dims[0] = trace_w;
+  cone.dims[1] = trace_h;
+  cone.dims[2] = kGiCones[gi_preset];
+  cone.dims[3] = kGiSteps[gi_preset];
+  cone.lists[0] = static_cast<float>(kAoCones[ao_preset]);
+  cone.lists[1] = static_cast<float>(kAoSteps[ao_preset]);
+  cone.lists[2] = std::clamp(g_cone_normal_bias, 0.f, 8.f);
+  cone.lists[3] = static_cast<float>(static_cast<uint32_t>(g_game_profile) - 1u);
   cone.flags[0] = internal::g_render.depth_inverted ? 1u : 0u;
   cone.flags[1] = write_gi ? 1u : 0u;
   cone.flags[2] = write_ao ? 1u : 0u;
@@ -2201,7 +2371,23 @@ inline void RunDiffuseAoPass(ID3D11DeviceContext* context, const WrvLightingInpu
   std::memcpy(mapped.pData, &cone, sizeof(cone));
   context->Unmap(state.cone_cb, 0u);
 
-  PassBegin(context, kPassDiffuseAo);
+  // The GI ring elevation is a user setting (default 50 degrees); AO keeps the count-keyed mapping in the shader.
+  const float ring_radians = std::clamp(g_gi_ring_elevation, 5.f, 85.f) * 0.017453292519943295f;
+  WrvPassCb pass = {};
+  pass.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
+  pass.trace_state[0] = divisor;
+  pass.trace_state[1] = g_ao_exclude_foliage >= 0.5f ? 1u : 0u;
+  pass.gi_params[0] = kGiTanHalf[gi_preset];
+  pass.gi_params[1] = cos(ring_radians);
+  pass.gi_params[2] = sin(ring_radians);
+  pass.gi_params[3] = state.max_reach_m * std::clamp(g_gi_max_distance, 0.1f, 4.f);
+  pass.ao_params[0] = std::clamp(g_ao_radius, 0.5f, 12.f);
+  pass.ao_params[1] = std::clamp(g_ao_falloff_power, 0.f, 8.f);
+  pass.ao_params[2] = std::clamp(g_ao_foliage_value, 0.f, 1.f);
+  pass.ao_params[3] = kAoTanHalf[ao_preset] * std::clamp(g_ao_cone_aperture_scale, 0.1f, 4.f);
+  pass.cone_misc[0] = std::clamp(g_gi_cone_aperture_scale, 0.1f, 4.f);
+  UploadPassConstants(context, pass);
+
   std::array<ID3D11ShaderResourceView*, 2> first = {inputs.depth, inputs.mrt0};
   std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                     state.face_srv[3], state.face_srv[4], state.face_srv[5]};
@@ -2211,13 +2397,172 @@ inline void RunDiffuseAoPass(ID3D11DeviceContext* context, const WrvLightingInpu
   ID3D11Buffer* cone_cb = state.cone_cb;
   context->CSSetConstantBuffers(10u, 1u, &cone_cb);
   BindComputeConstants(context, inputs.scene_cb);
+  context->CSSetSamplers(0u, 1u, &state.face_sampler);
   context->CSSetShader(state.diffuse_ao_cs, nullptr, 0u);
   context->CSSetUnorderedAccessViews(0u, 2u, uavs.data(), nullptr);
-  context->Dispatch(CeilDiv(state.trace_w, 8u), CeilDiv(state.trace_h, 8u), 1u);
+  context->Dispatch(CeilDiv(trace_w, 8u), CeilDiv(trace_h, 8u), 1u);
   context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
+  context->CSSetSamplers(0u, 1u, kNullSamplers);
   context->CSSetShaderResources(0u, 2u, kNullSrvs);
   context->CSSetShaderResources(10u, 6u, kNullSrvs);
-  PassEnd(context, kPassDiffuseAo);
+}
+
+// Allocates the slim AO chain at the current AO resolution. The history pair is always present; the a-trous ping-pong
+// pair only exists while the spatial filter runs, and the full-resolution output only while AO traces at 1/2. A change
+// in either condition releases and rebuilds the chain, so history never survives a resolution or filter switch.
+inline bool EnsureAoChain(ID3D11Device* device, ID3D11DeviceContext* context, uint32_t divisor, uint32_t iterations) {
+  WrvBackendState& state = g_backend;
+  if (state.ao_w == 0u || state.ao_h == 0u) return false;
+  const bool want_ping = iterations > 0u;
+  const bool want_output = divisor == 2u;
+  if (state.ao_history[0].texture != nullptr && state.ao_ping_allocated == want_ping
+      && state.ao_output_allocated == want_output) {
+    return true;
+  }
+  ReleaseAoChain(state);
+  const auto fail = [&state]() {
+    RecordInitFailure("ao_chain", E_FAIL);
+    ReleaseAoChain(state);
+    return false;
+  };
+  uint64_t bytes = 0u;
+  for (uint32_t slot = 0u; slot < 2u; ++slot) {
+    if (!CreateWrvScreenTexture(device, state.ao_w, state.ao_h, DXGI_FORMAT_R16G16B16A16_FLOAT, state.ao_history[slot])
+        || !CreateWrvScreenTexture(device, state.ao_w, state.ao_h, DXGI_FORMAT_R16G16_SNORM, state.ao_normal[slot])) {
+      return fail();
+    }
+  }
+  bytes += static_cast<uint64_t>(state.ao_w) * state.ao_h * (8u + 4u) * 2u;
+  if (want_ping) {
+    for (uint32_t slot = 0u; slot < 2u; ++slot) {
+      if (!CreateWrvScreenTexture(device, state.ao_w, state.ao_h, DXGI_FORMAT_R16G16_FLOAT, state.ao_ping[slot])) {
+        return fail();
+      }
+    }
+    bytes += static_cast<uint64_t>(state.ao_w) * state.ao_h * 4u * 2u;
+  }
+  if (want_output) {
+    if (!CreateWrvScreenTexture(device, state.screen_w, state.screen_h, DXGI_FORMAT_R16G16_FLOAT, state.ao_output)) {
+      return fail();
+    }
+    bytes += static_cast<uint64_t>(state.screen_w) * state.screen_h * 4u;
+  }
+  // A fresh allocation has no defined contents; seed every channel with its neutral value so frame 0 is unoccluded
+  // instead of reading garbage.
+  const FLOAT neutral[4] = {1.f, 1.f, 0.f, 0.f};
+  const FLOAT zero[4] = {0.f, 0.f, 0.f, 0.f};
+  for (auto& slot : state.ao_history) context->ClearUnorderedAccessViewFloat(slot.uav, neutral);
+  for (auto& slot : state.ao_normal) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
+  for (auto& slot : state.ao_ping) {
+    if (slot.uav != nullptr) context->ClearUnorderedAccessViewFloat(slot.uav, neutral);
+  }
+  if (state.ao_output.uav != nullptr) context->ClearUnorderedAccessViewFloat(state.ao_output.uav, neutral);
+  state.ao_denoise_bytes = bytes;
+  state.ao_history_index = 0u;
+  state.ao_history_state = {};
+  state.ao_ping_allocated = want_ping;
+  state.ao_output_allocated = want_output;
+  return true;
+}
+
+// Runs the slim AO chain for one lighting draw and returns the SRV the lighting shader should see at t53: the temporal
+// history directly when AO traces at Full resolution with no spatial filter, the last a-trous target otherwise, or the
+// full-resolution upsample when AO traces at 1/2. One timing window covers temporal, filter and upsample.
+inline ID3D11ShaderResourceView* RunAoChain(ID3D11DeviceContext* context, const WrvLightingInputs& inputs,
+                                            const WrvTemporalInputs& temporal, bool motion_ok, uint32_t divisor,
+                                            uint32_t iterations) {
+  WrvBackendState& state = g_backend;
+  if (state.ao_denoise_cs == nullptr || state.ao_filter_cs == nullptr || state.ao_upsample_cs == nullptr
+      || state.ao_history[0].texture == nullptr || state.ao_denoise_cb == nullptr) {
+    return nullptr;
+  }
+  const uint32_t read = state.ao_history_index;
+  const uint32_t write = read ^ 1u;
+  const bool history_ok = motion_ok && state.ao_history_state.valid && temporal.frame == state.ao_history_state.frame + 1u
+                          && state.ao_history_state.width == state.ao_w && state.ao_history_state.height == state.ao_h;
+  WrvAoDenoiseCb cb = {};
+  cb.size[0] = state.ao_w;
+  cb.size[1] = state.ao_h;
+  cb.size[2] = state.screen_w;
+  cb.size[3] = state.screen_h;
+  cb.temporal[0] = std::clamp(g_ao_svgf_history, 0.f, 0.98f);
+  cb.temporal[1] = std::clamp(g_ao_denoise_depth_reject, 0.f, 4.f);
+  cb.temporal[2] = std::clamp(g_ao_denoise_normal_reject, -1.f, 1.f);
+  cb.temporal[3] = std::clamp(g_ao_denoise_history_length, 4.f, 128.f);
+  cb.spatial[0] = std::clamp(g_ao_denoise_depth_sigma, 0.05f, 32.f);
+  cb.spatial[1] = std::clamp(g_ao_denoise_normal_power, 0.f, 256.f);
+  cb.spatial[2] = 1.f;
+  cb.spatial[3] = static_cast<float>(iterations);
+  cb.state[0] = history_ok ? 1u : 0u;
+  cb.state[1] = divisor;
+  cb.state[2] = internal::g_render.depth_inverted ? 1u : 0u;
+  cb.state[3] = 1u;
+  const auto upload = [context, &cb](const float filter_step) {
+    WrvAoDenoiseCb staged = cb;
+    staged.spatial[2] = filter_step;
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (SUCCEEDED(context->Map(g_backend.ao_denoise_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+      std::memcpy(mapped.pData, &staged, sizeof(staged));
+      context->Unmap(g_backend.ao_denoise_cb, 0u);
+    }
+  };
+
+  PassBegin(context, kPassSvgfAo);
+  BindComputeConstants(context, inputs.scene_cb);
+  ID3D11Buffer* ao_cb = state.ao_denoise_cb;
+  context->CSSetConstantBuffers(10u, 1u, &ao_cb);
+  std::array<ID3D11SamplerState*, 2> samplers = {state.point_sampler, state.linear_sampler};
+  context->CSSetSamplers(0u, 2u, samplers.data());
+  const uint32_t groups_x = CeilDiv(state.ao_w, 8u);
+  const uint32_t groups_y = CeilDiv(state.ao_h, 8u);
+
+  // Temporal: raw AO -> history[write], normal history alongside.
+  upload(1.f);
+  std::array<ID3D11ShaderResourceView*, 6> temporal_srvs = {
+      state.raw_ao_srv, inputs.depth, inputs.mrt0, NativeView(temporal.motion),
+      state.ao_history[read].srv, state.ao_normal[read].srv};
+  std::array<ID3D11UnorderedAccessView*, 2> temporal_uavs = {state.ao_history[write].uav,
+                                                             state.ao_normal[write].uav};
+  context->CSSetShaderResources(0u, 6u, temporal_srvs.data());
+  context->CSSetUnorderedAccessViews(0u, 2u, temporal_uavs.data(), nullptr);
+  context->CSSetShader(state.ao_denoise_cs, nullptr, 0u);
+  context->Dispatch(groups_x, groups_y, 1u);
+  context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
+  context->CSSetShaderResources(0u, 6u, kNullSrvs);
+  state.ao_history_index = write;
+  state.ao_history_state = {.frame = temporal.frame, .width = state.ao_w, .height = state.ao_h, .valid = true};
+
+  ID3D11ShaderResourceView* final_view = state.ao_history[write].srv;
+  for (uint32_t iteration = 0u; iteration < iterations; ++iteration) {
+    upload(static_cast<float>(1u << iteration));
+    std::array<ID3D11ShaderResourceView*, 3> filter_srvs = {final_view, state.ao_history[write].srv,
+                                                            state.ao_normal[write].srv};
+    ID3D11UnorderedAccessView* filter_uav = state.ao_ping[iteration & 1u].uav;
+    context->CSSetShaderResources(0u, 3u, filter_srvs.data());
+    context->CSSetUnorderedAccessViews(0u, 1u, &filter_uav, nullptr);
+    context->CSSetShader(state.ao_filter_cs, nullptr, 0u);
+    context->Dispatch(groups_x, groups_y, 1u);
+    context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+    context->CSSetShaderResources(0u, 3u, kNullSrvs);
+    final_view = state.ao_ping[iteration & 1u].srv;
+  }
+
+  if (divisor == 2u && state.ao_output.srv != nullptr) {
+    upload(1.f);
+    std::array<ID3D11ShaderResourceView*, 5> upsample_srvs = {inputs.depth, inputs.mrt0, final_view,
+                                                              state.ao_history[write].srv,
+                                                              state.ao_normal[write].srv};
+    context->CSSetShaderResources(0u, 5u, upsample_srvs.data());
+    context->CSSetUnorderedAccessViews(0u, 1u, &state.ao_output.uav, nullptr);
+    context->CSSetShader(state.ao_upsample_cs, nullptr, 0u);
+    context->Dispatch(CeilDiv(state.screen_w, 8u), CeilDiv(state.screen_h, 8u), 1u);
+    context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+    context->CSSetShaderResources(0u, 5u, kNullSrvs);
+    final_view = state.ao_output.srv;
+  }
+  context->CSSetSamplers(0u, 2u, kNullSamplers);
+  PassEnd(context, kPassSvgfAo);
+  return final_view;
 }
 
 inline float* TimingField(WrvPassTimings& timings, uint32_t pass) {
@@ -2578,6 +2923,9 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     WriteFlag(g_flag_targets.debug_bound, 0.f);
     WriteFlag(g_flag_targets.gi_bound, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
+    // No chain ran this frame, so the report must not keep last frame's verdict.
+    state.gi_temporal_active = false;
+    state.ao_temporal_active = false;
     UnbindDebug(context);
     release_inputs(inputs);
     return;
@@ -2614,17 +2962,26 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     history = {};
   };
   release_idle_chain(state.gi_denoise, need_gi, state.gi_history);
-  release_idle_chain(state.ao_denoise, need_ao, state.ao_history);
+  if (!need_ao && state.ao_history[0].texture != nullptr) {
+    ReleaseAoChain(state);
+  }
+  // Cleared unconditionally: the nested guards below may skip a chain (raw targets missing, no device, chain not ready),
+  // so leaving these to the `!need_*` case lets a stale true survive a frame where nothing ran.
+  state.gi_temporal_active = false;
+  state.ao_temporal_active = false;
   if (need_gi || need_ao) {
     ID3D11Device* device = nullptr;
     context->GetDevice(&device);
-    const bool raw_ready = device != nullptr && EnsureRawTargets(device, context);
+    const bool raw_ready = device != nullptr && EnsureRawTargets(device, context, need_gi, need_ao);
     if (device != nullptr) device->Release();
     if (!raw_ready) {
       // The raw targets own the only cone outputs; without them the consumers stay unbound this frame.
       WriteFlag(g_flag_targets.gi_bound, 0.f);
       WriteFlag(g_flag_targets.ao_bound, 0.f);
     }
+  } else {
+    // Both consumers off while the tier stays active: nothing will read the raw cone outputs any more.
+    ReleaseRawTargets(state);
   }
 
   // The temporal provider is the add-on's only view onto RTV4 and the loading/resize guards.
@@ -2632,29 +2989,37 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   if (g_temporal_provider != nullptr && rx_device != nullptr) temporal = g_temporal_provider(rx_device);
   const bool motion_ok = temporal.motion.handle != 0u && !temporal.guard && temporal.frame != 0u;
 
-  // One shared half-res cone pass feeds both consumers; quality is the higher of the two requested sets.
-  const uint32_t gi_quality = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_gi_quality)), 1, 3));
-  const uint32_t ao_quality = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_ao_quality)), 1, 3));
-  const uint32_t cone_quality = std::max({1u, need_gi ? gi_quality : 1u, need_ao ? ao_quality : 1u});
+  const uint32_t gi_divisor = WrvGiDivisor();
+  const uint32_t ao_divisor = WrvAoDivisor();
 
   bool gi_ready = false;
   bool ao_ready = false;
+  ID3D11ShaderResourceView* gi_view = nullptr;
+  ID3D11ShaderResourceView* ao_view = nullptr;
 
   SavedComputeState saved_compute;
   saved_compute.Save(context);
   RunVoxelPasses(context, inputs, static_cast<uint32_t>(g_game_profile) - 1u);
   if (need_gi || need_ao) {
-    RunDiffuseAoPass(context, inputs, cone_quality, need_gi, need_ao);
+    // One dispatch when both consumers share a trace size, two targeted dispatches when they do not, wrapped in one
+    // diffuse_ao timing window.
+    const uint32_t gi_quality = need_gi ? RequestedQuality(g_gi_quality) : 0u;
+    const uint32_t ao_quality = need_ao ? RequestedQuality(g_ao_quality) : 0u;
+    PassBegin(context, kPassDiffuseAo);
+    if (need_gi && need_ao && gi_divisor == ao_divisor) {
+      RunDiffuseAoPass(context, inputs, gi_quality, ao_quality, true, true, gi_divisor);
+    } else {
+      if (need_gi) RunDiffuseAoPass(context, inputs, gi_quality, ao_quality, true, false, gi_divisor);
+      if (need_ao) RunDiffuseAoPass(context, inputs, gi_quality, ao_quality, false, true, ao_divisor);
+    }
+    PassEnd(context, kPassDiffuseAo);
   }
 
   ID3D11ShaderResourceView* gi_raw_view = (need_gi && state.raw_gi_srv != nullptr) ? state.raw_gi_srv : nullptr;
   ID3D11ShaderResourceView* ao_raw_view = (need_ao && state.raw_ao_srv != nullptr) ? state.raw_ao_srv : nullptr;
-  ID3D11ShaderResourceView* gi_view = nullptr;
-  ID3D11ShaderResourceView* ao_view = nullptr;
   if (rx_device != nullptr && cmd_list != nullptr) {
-    // One lazy SVGF chain per consumer: the reprojection reuses the game's depth/normal/motion, the a-trous filter runs
-    // at half resolution and the shared upsample reconstructs to the internal depth size. Iteration count 0 means the
-    // chain runs spatial-off (temporal only); the UI's Off value disables the filter without releasing the chain.
+    // GI keeps the shared SVGF chain: reprojection, variance, a-trous and the shared upsample. The AO consumer runs the
+    // WRV-owned slim chain instead (RunAoChain): a two-channel multiplier needs no moments or RGBA16F ping-pong.
     const auto run_svgf = [&](falcom_world::denoise::DenoiseSet& set, reshade::api::resource_view raw,
                               reshade::api::format output_format, std::span<const std::uint8_t> upsample_code,
                               const char* upsample_name, uint32_t pass_index, uint32_t requested_iterations,
@@ -2669,26 +3034,30 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
                                                               .code = upsample_code,
                                                               .name = upsample_name,
                                                               .log_enabled = false});
-      if (!pipeline_ok || state.trace_w == 0u || state.trace_h == 0u) return false;
+      if (!pipeline_ok || state.gi_w == 0u || state.gi_h == 0u) return false;
       const uint32_t iterations = std::min(requested_iterations, denoise::kSvgfMaxIterations);
       const bool temporal_ok = motion_ok && history.valid && history.frame + 1u == temporal.frame
-                               && history.width == state.trace_w && history.height == state.trace_h;
+                               && history.width == state.gi_w && history.height == state.gi_h;
       const denoise::DenoiseReady ready = denoise::EnsureDenoise(
           rx_device, &set,
           {.output_format = output_format,
            .output_bytes_per_pixel = 4u,
-           .trace_width = state.trace_w,
-           .trace_height = state.trace_h,
+           .trace_width = state.gi_w,
+           .trace_height = state.gi_h,
            .full_width = state.screen_w,
            .full_height = state.screen_h,
-           .temporal = temporal_ok,
+           // Temporal history survives Spatial Off: the reprojection is what keeps the chain alive, so it is requested
+           // whenever motion is available and only the a-trous iterations are gated by the spatial toggle.
+           .temporal = motion_ok,
            .spatial = iterations != 0u,
            .log_prefix = "[wrv]",
            .full_resolution = false,
            .nearest_fallback = false,
            .history_only = false,
            .bypass_svgf = false,
-           .log_enabled = false});
+           .log_enabled = false,
+           .single_buffer_output = true,
+           .fp16_moments = true});
       history.valid = false;
       if (!ready.ok) return false;
       PassBegin(context, pass_index);
@@ -2704,23 +3073,23 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
            .stats_uav = reshade::api::resource_view{0u},
            .debug_uav = reshade::api::resource_view{0u},
            .debug_texture = reshade::api::resource{0u},
-           .trace_width = state.trace_w,
-           .trace_height = state.trace_h,
+           .trace_width = state.gi_w,
+           .trace_height = state.gi_h,
            .full_width = state.screen_w,
            .full_height = state.screen_h,
-           .divisor = 2.f,
+           .divisor = static_cast<float>(gi_divisor),
            .debug_mode = 0,
            .svgf = {.history_weight = history_weight,
-                    .depth_rejection = 0.2f,
-                    .normal_rejection = 0.f,
+                    .depth_rejection = std::clamp(g_gi_svgf_depth_reject, 0.f, 4.f),
+                    .normal_rejection = std::clamp(g_gi_svgf_normal_reject, -1.f, 1.f),
                     .history_valid = temporal_ok,
                     .iterations = static_cast<float>(std::max(iterations, 1u)),
-                    .luminance_edge_stop = 4.f,
-                    .depth_sigma = 1.f,
-                    .normal_power = 128.f,
+                    .luminance_edge_stop = std::clamp(g_gi_svgf_luminance_edge, 0.5f, 64.f),
+                    .depth_sigma = std::clamp(g_gi_svgf_depth_sigma, 0.05f, 32.f),
+                    .normal_power = std::clamp(g_gi_svgf_normal_power, 0.f, 256.f),
                     .full_resolution = false,
-                    .history_length = 32.f,
-                    .radius_scale = 1.f},
+                    .history_length = std::clamp(g_gi_svgf_history_length, 4.f, 128.f),
+                    .radius_scale = std::clamp(g_gi_svgf_radius_scale, 1.f, 4.f)},
            .luminance_weights = luminance,
            .upsample_intensity = 1.f,
            .upsample_char_intensity = 1.f,
@@ -2733,26 +3102,38 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
         rx_device->update_descriptor_tables(static_cast<uint32_t>(table_nulls.size()), table_nulls.data());
       }
       PassEnd(context, pass_index);
-      history = {.frame = temporal.frame, .width = state.trace_w, .height = state.trace_h, .valid = ready.reproject};
+      history = {.frame = temporal.frame, .width = state.gi_w, .height = state.gi_h, .valid = ready.reproject};
       return set.output.srv[set.output_index].handle != 0u;
     };
 
     if (need_gi && gi_raw_view != nullptr) {
-      const uint32_t iterations =
+      const bool gi_spatial = g_gi_svgf_spatial_enabled >= 0.5f;
+      const uint32_t user_iterations =
           static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_gi_svgf_iterations)), 0, 4));
+      // SvgfEffectiveIterations subtracts log2(divisor); add it back so the user's iteration row means the same filter
+      // footprint at 1/2 as at Full resolution (matching GTVBAO's compensation).
+      const uint32_t pass_iterations =
+          (user_iterations > 0u && gi_spatial) ? user_iterations + (gi_divisor == 2u ? 1u : 0u) : 0u;
       gi_ready = run_svgf(state.gi_denoise, RxView(gi_raw_view), reshade::api::format::r11g11b10_float,
-                          __world_svgf_upsample, "wrv gi upsample", kPassSvgfGi, iterations, g_gi_svgf_history,
+                          __world_svgf_upsample, "wrv gi upsample", kPassSvgfGi, pass_iterations, g_gi_svgf_history,
                           falcom_world::denoise::kSvgfLuminanceRgb, state.gi_history);
       if (gi_ready) gi_view = NativeView(state.gi_denoise.output.srv[state.gi_denoise.output_index]);
+      state.gi_temporal_active = gi_ready && motion_ok && state.gi_history.valid;
     }
     if (need_ao && ao_raw_view != nullptr) {
-      const uint32_t iterations =
+      const bool ao_spatial = g_ao_denoise_spatial_enabled >= 0.5f;
+      const uint32_t requested_iterations =
           static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_ao_svgf_iterations)), 0, 4));
-      const float ao_luminance[3] = {0.6f, 0.4f, 0.0f};  // AO dominates, sky visibility is a secondary gate
-      ao_ready = run_svgf(state.ao_denoise, RxView(ao_raw_view), reshade::api::format::r16g16_float, __wrv_ao_upsample,
-                          "wrv ao upsample", kPassSvgfAo, iterations, g_ao_svgf_history, ao_luminance,
-                          state.ao_history);
-      if (ao_ready) ao_view = NativeView(state.ao_denoise.output.srv[state.ao_denoise.output_index]);
+      const uint32_t iterations = ao_spatial ? requested_iterations : 0u;
+      ID3D11Device* device = nullptr;
+      context->GetDevice(&device);
+      const bool chain_ready = device != nullptr && EnsureAoChain(device, context, ao_divisor, iterations);
+      if (device != nullptr) device->Release();
+      if (chain_ready) {
+        ao_view = RunAoChain(context, inputs, temporal, motion_ok, ao_divisor, iterations);
+        ao_ready = ao_view != nullptr;
+        state.ao_temporal_active = ao_ready && motion_ok && state.ao_history_state.valid;
+      }
     }
   }
 
@@ -2786,6 +3167,8 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   WriteFlag(g_flag_targets.ao_sky_weight, g_ao_sky_weight);
   WriteFlag(g_flag_targets.probe_replace, g_probe_replace);
   WriteFlag(g_flag_targets.max_reach, state.max_reach_m);
+  WriteFlag(g_flag_targets.ao_foliage_value, g_ao_exclude_foliage >= 0.5f ? std::clamp(g_ao_foliage_value, 0.f, 1.f)
+                                                                         : 1.f);
 
   release_inputs(inputs);
 }
@@ -2874,6 +3257,12 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   if (IsSupportedLightingHash(g_game_profile, ps_hash)) {
     RunLightingPasses(cmd_list, context, ps_hash);
     return;
+  }
+  // The lighting draw is the only consumer of t51/t53. Any other draw in the frame must not inherit those bindings: a
+  // post/tonemap pass that reuses the slot would sample WRV data whose chain may be released later this frame.
+  if (state.t51_bound || state.t53_bound) {
+    UnbindGi(context);
+    UnbindDebug(context);
   }
 
   uint64_t vertex_pipeline = 0u;
@@ -3020,12 +3409,18 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.debug_view = RequestedDebugView();
   g_runtime_stats.internal_depth_w = state.screen_w;
   g_runtime_stats.internal_depth_h = state.screen_h;
-  // Raw cone targets are already counted in vram_bytes; the two chains own their own ReShade textures.
-  const uint64_t svgf_bytes = falcom_world::denoise::DenoiseTextureBytes(state.gi_denoise)
-                              + falcom_world::denoise::DenoiseTextureBytes(state.ao_denoise);
-  g_runtime_stats.wrv_vram_bytes = state.vram_bytes + svgf_bytes;
+  // Raw cone targets and the slim AO chain are counted in vram_bytes / ao_denoise_bytes; the GI chain owns its own
+  // ReShade textures.
+  const uint64_t svgf_bytes = falcom_world::denoise::DenoiseTextureBytes(state.gi_denoise);
+  g_runtime_stats.wrv_vram_bytes = state.vram_bytes + svgf_bytes + state.ao_denoise_bytes;
   g_runtime_stats.raw_bytes = state.raw_bytes;
   g_runtime_stats.svgf_bytes = svgf_bytes;
+  g_runtime_stats.ao_denoise_bytes = state.ao_denoise_bytes;
+  g_runtime_stats.gi_divisor = WrvGiDivisor();
+  g_runtime_stats.ao_divisor = WrvAoDivisor();
+  g_runtime_stats.gi_temporal_active = state.gi_temporal_active;
+  g_runtime_stats.ao_temporal_active = state.ao_temporal_active;
+  g_runtime_stats.foliage_exclusion = g_ao_exclude_foliage >= 0.5f;
   g_runtime_stats.voxel_octants_frame = state.octant_frame;
   g_runtime_stats.voxel_octants_clipmap = state.octant_clipmap;
   g_runtime_stats.static_reissue_direct = state.total_reissue_direct;
@@ -3134,6 +3529,12 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   auto* context = immediate != nullptr
       ? reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(immediate->get_native()))  // NOLINT(performance-no-int-to-ptr)
       : nullptr;
+  // A present ends the frame for every consumer: the lighting draw was the only place t51/t53 are valid, so no binding
+  // survives into the next frame's pre-lighting passes.
+  if (context != nullptr) {
+    UnbindGi(context);
+    UnbindDebug(context);
+  }
   if (context != nullptr && state.tier != 0u) {
     if (state.voxelize_timing_active < kWrvVoxelizeTimingSlots) {
       WrvBackendState::VoxelizeTimingSlot& slot = state.voxelize_timings[state.voxelize_timing_active];

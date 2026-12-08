@@ -90,25 +90,42 @@ struct alignas(16) WrvClipmapCb {
   uint32_t internal_depth_pad[2]; // c11.zw
   float sun_dir[4];               // c12.xyz = direction toward the sun
   float sun_color[4];             // c13.rgb
+  float relight_scale[4];         // c14: x sun, y lamp, z emissive bounce scale, w unused
 };
-static_assert(sizeof(WrvClipmapCb) == 224u, "WrvClipmapCb mirrors cbuffer WrvClipmap at b11");
+static_assert(sizeof(WrvClipmapCb) == 240u, "WrvClipmapCb mirrors cbuffer WrvClipmap at b11");
 
-// b12 WrvPass, shared by every compute pass. One register of pass selectors, one of clear bounds.
+// b12 WrvPass, shared by every compute pass. The first four rows are the generic pass selectors; the tail carries the
+// M2.1 cone-pass tuning and is unused by the other passes. Per-pass meaning of flags: mips uses flags.z as the mip level
+// and flags.w as the plane size, inject uses flags.z as the profile index and flags.w as the foliage-exclusion gate,
+// the cone pass uses flags.y for depth polarity through wrv_trace_state.
 struct alignas(16) WrvPassCb {
   uint32_t state[4];       // x cascade, y slice_start, z slice_count, w face
   int32_t clear_min[4];    // xyz camera-window voxel min
   int32_t clear_extent[4]; // xyz count of voxels to clear
-  uint32_t flags[4];       // x debug_view, y depth_inverted, z mip_level, w plane_size
+  uint32_t flags[4];       // x debug_view, y depth_inverted, z mip_level/profile, w plane_size/foliage gate
+  uint32_t trace_state[4]; // x trace divisor, y foliage exclusion (0/1), z/w unused
+  float gi_params[4];      // x cone tan_half, y ring cos, z ring sin, w max march distance (m)
+  float ao_params[4];      // x radius (m), y falloff power, z foliage value, w cone aperture scale
+  float cone_misc[4];      // x GI cone aperture scale, y/z/w unused
 };
-static_assert(sizeof(WrvPassCb) == 64u, "WrvPassCb mirrors cbuffer WrvPass at b12");
+static_assert(sizeof(WrvPassCb) == 128u, "WrvPassCb mirrors cbuffer WrvPass at b12");
 
-// b10 WrvCone: the half-res hemisphere cone pass (wrv_diffuse_ao.cs_5_0.hlsl). Three 16-byte rows.
+// b10 WrvCone: the hemisphere cone pass (wrv_diffuse_ao.cs_5_0.hlsl). Three 16-byte rows.
 struct alignas(16) WrvConeCb {
-  uint32_t dims[4];    // x trace_w, y trace_h, z cone_count, w max_steps
-  float params[4];     // x ao_radius_m, y cone_tan_half, z normal_bias_voxels, w game_profile
-  uint32_t flags[4];   // x depth_inverted, y write_gi, z write_ao, w frame_index
+  uint32_t dims[4];   // x trace_w, y trace_h, z GI cone count, w GI max steps
+  float lists[4];     // x AO cone count, y AO max steps, z normal bias (voxels), w game profile index
+  uint32_t flags[4];  // x depth_inverted, y write_gi, z write_ao, w frame_index
 };
 static_assert(sizeof(WrvConeCb) == 48u, "WrvConeCb mirrors cbuffer WrvCone at b10");
+
+// b10 WrvAoDenoise: the slim WRV AO chain (wrv_ao_denoise.cs_5_0.hlsl, wrv_ao_filter.cs_5_0.hlsl). Four 16-byte rows.
+struct alignas(16) WrvAoDenoiseCb {
+  uint32_t size[4];     // x trace_w, y trace_h, z full_w, w full_h
+  float temporal[4];    // x history weight, y depth rejection, z normal rejection, w history length cap
+  float spatial[4];     // x depth sigma (percent of distance), y normal power, z filter step, w filter iterations
+  uint32_t state[4];    // x history valid (0/1), y trace divisor, z depth inverted, w filter radius scale
+};
+static_assert(sizeof(WrvAoDenoiseCb) == 64u, "WrvAoDenoiseCb mirrors cbuffer WrvAoDenoise at b10");
 
 // StructuredBuffer<WrvCachedLamp>: the persistent world-space lamp table, independent of the game's per-frame frustum
 // culling. The layout is the game's LightParam reduced to the fields relight needs; see wrv_common.hlsli for the GPU
@@ -128,20 +145,47 @@ inline float g_debug_view = 0.f;
 // M2 diffuse GI and macro AO. GI is on by default once a tier runs; AO mode Hybrid Macro keeps CORTAO/GTVBAO intact and
 // only lowers their result where the world is more occluded (never multiplies two AO terms together).
 inline float g_multi_bounce_gain = 0.75f;
+inline float g_sun_bounce_scale = 1.f;
+inline float g_lamp_bounce_scale = 1.f;
+inline float g_emissive_bounce_scale = 1.f;
+inline float g_cone_normal_bias = 1.5f;
 inline float g_gi_enabled = 1.f;
 inline float g_gi_quality = 1.f;
+inline float g_gi_resolution = 1.f;   // 0 = Full, 1 = 1/2
 inline float g_gi_intensity = 1.f;
 inline float g_probe_replace = 0.75f;
 inline float g_char_gi_strength = 0.75f;
-inline float g_gi_svgf_history = 0.90f;
+inline float g_gi_cone_aperture_scale = 1.f;
+inline float g_gi_max_distance = 1.f;
+inline float g_gi_ring_elevation = 50.f;  // degrees
+inline float g_gi_svgf_spatial_enabled = 1.f;
+inline float g_gi_svgf_history = 0.94f;
 inline float g_gi_svgf_iterations = 3.f;
+inline float g_gi_svgf_depth_sigma = 3.f;
+inline float g_gi_svgf_normal_power = 24.f;
+inline float g_gi_svgf_luminance_edge = 10.f;
+inline float g_gi_svgf_history_length = 64.f;
+inline float g_gi_svgf_radius_scale = 1.f;
+inline float g_gi_svgf_depth_reject = 0.2f;
+inline float g_gi_svgf_normal_reject = 0.f;
 inline float g_ao_mode = static_cast<float>(WrvAoMode::HybridMacro);
 inline float g_ao_quality = 1.f;
+inline float g_ao_resolution = 0.f;   // 0 = 1/2, 1 = Full (see WrvAoDivisor)
 inline float g_ao_strength = 1.f;
 inline float g_ao_radius = 3.5f;
-inline float g_ao_sky_weight = 0.35f;
+inline float g_ao_falloff_power = 2.f;
+inline float g_ao_cone_aperture_scale = 1.f;
+inline float g_ao_exclude_foliage = 1.f;
+inline float g_ao_foliage_value = 0.f;
+inline float g_ao_sky_weight = 0.20f;
+inline float g_ao_denoise_spatial_enabled = 1.f;
 inline float g_ao_svgf_history = 0.90f;
 inline float g_ao_svgf_iterations = 2.f;
+inline float g_ao_denoise_depth_sigma = 3.f;
+inline float g_ao_denoise_normal_power = 16.f;
+inline float g_ao_denoise_history_length = 32.f;
+inline float g_ao_denoise_depth_reject = 0.15f;
+inline float g_ao_denoise_normal_reject = 0.9f;
 inline std::atomic<int32_t> g_capture_override_view{-1};
 inline std::atomic<bool> g_capture_keep_tier_alive{false};
 
@@ -179,6 +223,19 @@ inline WrvAoMode RequestedAoMode() {
   const int mode = static_cast<int>(std::lround(std::isfinite(g_ao_mode) ? g_ao_mode : 0.f));
   return static_cast<WrvAoMode>(std::clamp(mode, 0, static_cast<int>(WrvAoMode::Unified)));
 }
+
+// Cone quality: 0 = Low, 1 = Mid, 2 = High. The previous M2 build clamped to [1, 3], which made High unreachable and
+// shifted every preset one tier; both the GI and AO quality rows use this clamp.
+inline uint32_t RequestedQuality(float value) {
+  const int quality = static_cast<int>(std::lround(std::isfinite(value) ? value : 1.f));
+  return static_cast<uint32_t>(std::clamp(quality, 0, 2));
+}
+
+// Resolution rows keep the label index the widget writes, and the two rows label their order differently:
+//   WrvGiResolution: 0 = Full (Slow), 1 = 1/2 (Half)  (default 1)
+//   WrvAoResolution: 0 = 1/2 (Half), 1 = Full         (default 0)
+inline uint32_t WrvGiDivisor() { return g_gi_resolution >= 0.5f ? 2u : 1u; }
+inline uint32_t WrvAoDivisor() { return g_ao_resolution >= 0.5f ? 1u : 2u; }
 
 // A consumer is active only while a tier runs, so Off stays bit-identical and allocates nothing.
 inline bool GiActive() {
@@ -312,8 +369,17 @@ struct WrvRuntimeStats {
   bool tier_implied_by_debug = false;
   // M2 live ambient-occlusion composition mode, published so the report shows what the lighting shaders apply.
   uint32_t ao_mode = 0u;
-  uint64_t raw_bytes = 0u;   // half-res cone targets
-  uint64_t svgf_bytes = 0u;  // GI + AO denoise chains
+  // M2.1: resolution divisors actually used this frame (1 or 2) and whether each temporal chain reprojects.
+  uint32_t gi_divisor = 2u;
+  uint32_t ao_divisor = 2u;
+  bool gi_temporal_active = false;
+  bool ao_temporal_active = false;
+  bool foliage_exclusion = false;
+  // GI raw and the slim AO chain are separate allocations: raw_ao targets, the GI SVGF chain (svgf_bytes) and the AO
+  // temporal/filter/upsample chain (ao_denoise_bytes) each report their own footprint.
+  uint64_t ao_denoise_bytes = 0u;
+  uint64_t raw_bytes = 0u;   // cone targets
+  uint64_t svgf_bytes = 0u;  // GI denoise chain
   WrvReasonCode backend_reason = WrvReasonCode::NONE;
   std::string backend_status = "off";
   WrvCaptureSummary capture = {};
@@ -390,8 +456,14 @@ struct WrvM0Census {
   uint32_t internal_depth_w = 0u;
   uint32_t internal_depth_h = 0u;
   uint64_t wrv_vram_bytes = 0u;
-  uint64_t wrv_raw_bytes = 0u;   // M2 half-res cone targets
-  uint64_t wrv_svgf_bytes = 0u;  // M2 GI + AO denoise chains
+  uint64_t wrv_raw_bytes = 0u;  // M2 cone targets
+  uint64_t wrv_svgf_bytes = 0u; // M2 GI denoise chain
+  uint64_t wrv_ao_denoise_bytes = 0u;  // M2.1 slim AO chain
+  uint32_t wrv_gi_divisor = 2u;
+  uint32_t wrv_ao_divisor = 2u;
+  bool wrv_gi_temporal_active = false;
+  bool wrv_ao_temporal_active = false;
+  bool wrv_foliage_exclusion = false;
   uint32_t voxel_octants_frame = 0u;
   uint32_t voxel_octants_clipmap = 0u;
   uint64_t static_reissue_direct = 0u;

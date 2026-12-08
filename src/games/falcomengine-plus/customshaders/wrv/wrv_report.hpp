@@ -1254,6 +1254,12 @@ inline void PublishSnapshot() {
     census.wrv_vram_bytes = g_runtime_stats.wrv_vram_bytes;
     census.wrv_raw_bytes = g_runtime_stats.raw_bytes;
     census.wrv_svgf_bytes = g_runtime_stats.svgf_bytes;
+    census.wrv_ao_denoise_bytes = g_runtime_stats.ao_denoise_bytes;
+    census.wrv_gi_divisor = g_runtime_stats.gi_divisor;
+    census.wrv_ao_divisor = g_runtime_stats.ao_divisor;
+    census.wrv_gi_temporal_active = g_runtime_stats.gi_temporal_active;
+    census.wrv_ao_temporal_active = g_runtime_stats.ao_temporal_active;
+    census.wrv_foliage_exclusion = g_runtime_stats.foliage_exclusion;
     census.voxel_octants_frame = g_runtime_stats.voxel_octants_frame;
     census.voxel_octants_clipmap = g_runtime_stats.voxel_octants_clipmap;
     census.static_reissue_direct = g_runtime_stats.static_reissue_direct;
@@ -1645,18 +1651,35 @@ inline void CopyReportToClipboard(const char* game) {
                         census.capture.failed,
                         census.capture.error.empty() ? "none" : census.capture.error.c_str());
     text += std::format("[wrv_m2]\n  ao_mode={} gi_enabled={} gi_quality={} ao_quality={} ao_radius={:.2f}\n"
+                        "  gi_res={} ao_res={} gi_temporal_active={} ao_temporal_active={} foliage_excl={}\n"
                         "  gi_intensity={:.2f} probe_replace={:.2f} char_gi={:.2f} ao_strength={:.2f} "
                         "ao_sky_weight={:.2f}\n"
-                        "  gi_svgf_history={:.2f} gi_iterations={:.0f} ao_svgf_history={:.2f} "
-                        "ao_iterations={:.0f}\n"
-                        "  raw_mb={:.2f} svgf_mb={:.2f}\n",
+                        "  gi_svgf_history={:.2f} gi_iterations={:.0f} gi_depth_sigma={:.2f} gi_normal_power={:.0f} "
+                        "gi_lum_edge={:.2f} gi_hist_len={:.0f} gi_radius={:.1f} gi_reject={:.2f}/{:.2f}\n"
+                        "  ao_svgf_history={:.2f} ao_iterations={:.0f} ao_depth_sigma={:.2f} ao_normal_power={:.0f} "
+                        "ao_hist_len={:.0f} ao_reject={:.2f}/{:.2f}\n"
+                        "  ao_foliage_value={:.2f} gi_aperture={:.2f} ao_aperture={:.2f} ao_falloff={:.2f} "
+                        "ring_elev={:.0f}\n"
+                        "  raw_mb={:.2f} svgf_mb={:.2f} ao_denoise_mb={:.2f} vram_mb={:.2f}\n",
                         g_ao_mode < 0.5f ? "off" : (g_ao_mode < 1.5f ? "hybrid_macro" : "unified"),
                         g_gi_enabled >= 0.5f ? 1u : 0u,
-                        static_cast<int>(std::lround(g_gi_quality)), static_cast<int>(std::lround(g_ao_quality)),
-                        g_ao_radius, g_gi_intensity, g_probe_replace, g_char_gi_strength, g_ao_strength,
-                        g_ao_sky_weight, g_gi_svgf_history, g_gi_svgf_iterations, g_ao_svgf_history,
-                        g_ao_svgf_iterations, static_cast<double>(census.wrv_raw_bytes) / (1024.0 * 1024.0),
-                        static_cast<double>(census.wrv_svgf_bytes) / (1024.0 * 1024.0));
+                        static_cast<int>(std::lround(RequestedQuality(g_gi_quality))),
+                        static_cast<int>(std::lround(RequestedQuality(g_ao_quality))), g_ao_radius,
+                        census.wrv_gi_divisor == 1u ? "full" : "half",
+                        census.wrv_ao_divisor == 1u ? "full" : "half",
+                        census.wrv_gi_temporal_active ? 1u : 0u,
+                        census.wrv_ao_temporal_active ? 1u : 0u, census.wrv_foliage_exclusion ? 1u : 0u,
+                        g_gi_intensity, g_probe_replace, g_char_gi_strength, g_ao_strength, g_ao_sky_weight,
+                        g_gi_svgf_history, g_gi_svgf_iterations, g_gi_svgf_depth_sigma, g_gi_svgf_normal_power,
+                        g_gi_svgf_luminance_edge, g_gi_svgf_history_length, g_gi_svgf_radius_scale,
+                        g_gi_svgf_depth_reject, g_gi_svgf_normal_reject, g_ao_svgf_history, g_ao_svgf_iterations,
+                        g_ao_denoise_depth_sigma, g_ao_denoise_normal_power, g_ao_denoise_history_length,
+                        g_ao_denoise_depth_reject, g_ao_denoise_normal_reject, g_ao_foliage_value,
+                        g_gi_cone_aperture_scale, g_ao_cone_aperture_scale, g_ao_falloff_power, g_gi_ring_elevation,
+                        static_cast<double>(census.wrv_raw_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(census.wrv_svgf_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(census.wrv_ao_denoise_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(census.wrv_vram_bytes) / (1024.0 * 1024.0));
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"

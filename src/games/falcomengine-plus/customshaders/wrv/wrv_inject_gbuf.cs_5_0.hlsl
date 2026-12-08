@@ -58,6 +58,9 @@ void main(uint2 p : SV_DispatchThreadID)
       ? (mrt0.z & 0x100u) != 0u
       : ((mrt0.w & 8u) == 0u || (mrt0.w & 1u) != 0u || (mrt0.w & 64u) != 0u);
   if (dynamic_character) return;
+  // WRV Foliage Exclusion: the same marked leaf texels the AO receiver test skips must not become volume surfaces either,
+  // otherwise a wind-animated leaf keeps a stale Tier-3 voxel that AO and bounce read as an occluder.
+  if (wrv_pass_flags.w != 0u && FalcomFoliageMarkedTexel(mrt0, wrv_pass_flags.z >= 2u)) return;
 
   const float2 uv = (float2(pf) + 0.5) / float2(internal_w, internal_h);
   const float3 n = DecodeFalcomMrtNormalAsGame(mrt0.xy);
