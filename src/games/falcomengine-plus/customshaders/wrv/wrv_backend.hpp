@@ -62,7 +62,12 @@ inline constexpr uint32_t kPassDebug = 5u;
 inline constexpr uint32_t kPassDiffuseAo = 6u;
 inline constexpr uint32_t kPassSvgfGi = 7u;
 inline constexpr uint32_t kPassSvgfAo = 8u;
-inline constexpr uint32_t kPassCount = 9u;
+// M2.2 Order-1 SH chain: pyramid build, the SH trace and the progressive upsample plus fused full-resolution
+// evaluation. Only measured while a 1/4..1/16 GI row runs.
+inline constexpr uint32_t kPassGiDownsample = 9u;
+inline constexpr uint32_t kPassGiShTrace = 10u;
+inline constexpr uint32_t kPassGiShUpsample = 11u;
+inline constexpr uint32_t kPassCount = 12u;
 
 // Per-frame amortization budget for static voxelizer reissues. A steady camera re-issues nothing because every captured
 // key stays valid for the current clipmap epoch. After an origin step the current epoch's set is re-queued (M1 has no CPU
@@ -170,6 +175,24 @@ struct WrvBackendState {
   bool ao_ping_allocated = false;
   bool ao_output_allocated = false;
   uint64_t ao_denoise_bytes = 0u;
+
+  // M2.2 Order-1 SH chain. dn_pyramid holds the packed linear-depth + octahedral-normal depth of the SH domain;
+  // sh_pyramid holds the packed Color L1 (3 targets) or Luma L1 (2 targets) coefficients. Every texture is allocated at
+  // 1/2 resolution with sh_levels mips and bound through explicit per-mip SRVs and UAVs, because D3D11 rejects an SRV
+  // and a UAV that overlap one subresource of the same texture. sh_gi_out is the fused full-resolution result.
+  struct WrvShPyramid {
+    ID3D11Texture2D* texture = nullptr;
+    std::array<ID3D11ShaderResourceView*, kWrvShMaxLevels> srv = {};
+    std::array<ID3D11UnorderedAccessView*, kWrvShMaxLevels> uav = {};
+  };
+  WrvShPyramid dn_pyramid = {};
+  std::array<WrvShPyramid, 3> sh_pyramid = {};
+  WrvScreenTexture sh_gi_out = {};
+  uint32_t sh_w = 0u;
+  uint32_t sh_h = 0u;
+  uint32_t sh_levels = 0u;
+  bool sh_luma_l1 = false;
+  uint64_t sh_pyramid_bytes = 0u;
   // Temporal validity per chain: a chain reprojects only into the frame that follows its own last run at the same size.
   struct DenoiseHistory {
     uint64_t frame = std::numeric_limits<uint64_t>::max();
@@ -192,6 +215,7 @@ struct WrvBackendState {
   ID3D11Buffer* radiance_cb = nullptr;
   ID3D11Buffer* cone_cb = nullptr;
   ID3D11Buffer* ao_denoise_cb = nullptr;
+  ID3D11Buffer* sh_cb = nullptr;
   ID3D11Buffer* identity_shadow_cb = nullptr;
   ID3D11Buffer* lamp_buffer = nullptr;
   ID3D11ShaderResourceView* lamp_srv = nullptr;
@@ -212,6 +236,10 @@ struct WrvBackendState {
   ID3D11ComputeShader* ao_denoise_cs = nullptr;
   ID3D11ComputeShader* ao_filter_cs = nullptr;
   ID3D11ComputeShader* ao_upsample_cs = nullptr;
+  ID3D11ComputeShader* gi_dn_cs = nullptr;
+  ID3D11ComputeShader* gi_sh_trace_cs = nullptr;
+  ID3D11ComputeShader* gi_sh_upsample_cs = nullptr;
+  ID3D11ComputeShader* gi_sh_eval_cs = nullptr;
   ID3D11RasterizerState* voxel_rasterizer = nullptr;
   ID3D11DepthStencilState* voxel_depth_state = nullptr;
   ID3D11BlendState* voxel_blend_state = nullptr;
@@ -390,6 +418,51 @@ inline void ReleaseWrvScreenTexture(WrvBackendState::WrvScreenTexture& slot) {
   ReleaseCom(slot.texture);
 }
 
+// One add-on-owned per-mip pyramid texture with an explicit single-mip SRV and UAV for every level. D3D11 rejects an SRV
+// and a UAV that overlap a subresource, so a progressive pass must bind exactly one mip slice of each side.
+inline void ReleaseShPyramid(WrvBackendState::WrvShPyramid& pyramid) {
+  for (auto*& view : pyramid.uav) ReleaseCom(view);
+  for (auto*& view : pyramid.srv) ReleaseCom(view);
+  ReleaseCom(pyramid.texture);
+}
+
+inline bool CreateShPyramid(ID3D11Device* device, uint32_t width, uint32_t height, uint32_t mip_levels,
+                            DXGI_FORMAT format, WrvBackendState::WrvShPyramid& pyramid) {
+  const D3D11_TEXTURE2D_DESC desc = {
+      .Width = std::max(1u, width),
+      .Height = std::max(1u, height),
+      .MipLevels = std::max(1u, mip_levels),
+      .ArraySize = 1u,
+      .Format = format,
+      .SampleDesc = {.Count = 1u, .Quality = 0u},
+      .Usage = D3D11_USAGE_DEFAULT,
+      .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+  };
+  HRESULT result = device->CreateTexture2D(&desc, nullptr, &pyramid.texture);
+  if (FAILED(result)) return false;
+  for (uint32_t mip = 0u; mip < desc.MipLevels; ++mip) {
+    const D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {
+        .Format = format,
+        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+        .Texture2D = {.MostDetailedMip = mip, .MipLevels = 1u},
+    };
+    result = device->CreateShaderResourceView(pyramid.texture, &srv_desc, &pyramid.srv[mip]);
+    if (FAILED(result)) break;
+    const D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = {
+        .Format = format,
+        .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D,
+        .Texture2D = {.MipSlice = mip},
+    };
+    result = device->CreateUnorderedAccessView(pyramid.texture, &uav_desc, &pyramid.uav[mip]);
+    if (FAILED(result)) break;
+  }
+  if (FAILED(result)) {
+    ReleaseShPyramid(pyramid);
+    return false;
+  }
+  return true;
+}
+
 inline bool CreateWrvScreenTexture(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format,
                                    WrvBackendState::WrvScreenTexture& slot) {
   const D3D11_TEXTURE2D_DESC desc = {
@@ -554,11 +627,26 @@ inline void ReleaseAoChain(WrvBackendState& state) {
   state.ao_history_state = {};
 }
 
+// Releases the M2.2 SH chain: the packed depth-normal pyramid, the packed SH pyramid and the fused full-resolution
+// output. The bytes are tracked separately so the report can show the SH footprint next to raw/SVGF/AO.
+inline void ReleaseShChain(WrvBackendState& state) {
+  ReleaseShPyramid(state.dn_pyramid);
+  for (auto& pyramid : state.sh_pyramid) ReleaseShPyramid(pyramid);
+  ReleaseWrvScreenTexture(state.sh_gi_out);
+  state.sh_w = 0u;
+  state.sh_h = 0u;
+  state.sh_levels = 0u;
+  state.sh_luma_l1 = false;
+  state.vram_bytes = state.vram_bytes >= state.sh_pyramid_bytes ? state.vram_bytes - state.sh_pyramid_bytes : 0u;
+  state.sh_pyramid_bytes = 0u;
+}
+
 // Releases the M2 consumer pair: the raw cone targets, the GI SVGF chain and the slim AO chain. The GI chain holds
 // ReShade-owned textures, pipelines and samplers, so it can only be destroyed while the device pointer is still borrowed.
 inline void ReleaseConsumerResources(WrvBackendState& state) {
   ReleaseRawTargets(state);
   ReleaseAoChain(state);
+  ReleaseShChain(state);
   if (state.rx_device != nullptr) {
     falcom_world::denoise::DestroyDenoiseSet(state.rx_device, &state.gi_denoise);
   }
@@ -623,6 +711,10 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.ao_denoise_cs);
   ReleaseCom(state.ao_filter_cs);
   ReleaseCom(state.ao_upsample_cs);
+  ReleaseCom(state.gi_dn_cs);
+  ReleaseCom(state.gi_sh_trace_cs);
+  ReleaseCom(state.gi_sh_upsample_cs);
+  ReleaseCom(state.gi_sh_eval_cs);
   ReleaseCom(state.voxel_rasterizer);
   ReleaseCom(state.voxel_depth_state);
   ReleaseCom(state.voxel_blend_state);
@@ -634,6 +726,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.radiance_cb);
   ReleaseCom(state.cone_cb);
   ReleaseCom(state.ao_denoise_cb);
+  ReleaseCom(state.sh_cb);
   ReleaseCom(state.identity_shadow_cb);
   ReleaseCom(state.lamp_srv);
   ReleaseCom(state.lamp_buffer);
@@ -806,6 +899,15 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
         .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
     };
     if (FAILED(device->CreateBuffer(&desc, nullptr, &state.ao_denoise_cb))) return false;
+  }
+  if (state.sh_cb == nullptr) {
+    const D3D11_BUFFER_DESC desc = {
+        .ByteWidth = static_cast<UINT>(sizeof(WrvShCb)),
+        .Usage = D3D11_USAGE_DYNAMIC,
+        .BindFlags = D3D11_BIND_CONSTANT_BUFFER,
+        .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
+    };
+    if (FAILED(device->CreateBuffer(&desc, nullptr, &state.sh_cb))) return false;
   }
   if (state.identity_shadow_cb == nullptr) {
     const std::array<float, 20> identity = {
@@ -1081,6 +1183,34 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
     const HRESULT result = CreateComputeShader(device, __wrv_ao_upsample, &state.ao_upsample_cs);
     if (FAILED(result)) {
       RecordInitFailure("ao_upsample_cs", result);
+      return false;
+    }
+  }
+  if (state.gi_dn_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_gi_dn_downsample, &state.gi_dn_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("gi_dn_cs", result);
+      return false;
+    }
+  }
+  if (state.gi_sh_trace_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_gi_sh_trace, &state.gi_sh_trace_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("gi_sh_trace_cs", result);
+      return false;
+    }
+  }
+  if (state.gi_sh_upsample_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_gi_sh_upsample, &state.gi_sh_upsample_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("gi_sh_upsample_cs", result);
+      return false;
+    }
+  }
+  if (state.gi_sh_eval_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_gi_sh_eval, &state.gi_sh_eval_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("gi_sh_eval_cs", result);
       return false;
     }
   }
@@ -2317,6 +2447,8 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
   WrvPassCb pass = {};
   pass.flags[0] = view;
   pass.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
+  // M2.2: bit 0 tells View 7 that the raw GI is a packed SH L0 coefficient and needs the isotropic scale.
+  pass.flags[2] = WrvGiUsesSh() ? 1u : 0u;
   UploadPassConstants(context, pass);
   context->CSSetShaderResources(0u, 10u, first.data());
   context->CSSetShaderResources(10u, 6u, faces.data());
@@ -2465,6 +2597,198 @@ inline bool EnsureAoChain(ID3D11Device* device, ID3D11DeviceContext* context, ui
   return true;
 }
 
+// Allocates the M2.2 SH chain at the current internal depth size. `sh_levels = log2(gi_divisor)` mips start at 1/2
+// resolution, so 1/4 runs 2 levels, 1/8 three and 1/16 four. A change in size or in the Color/Luma packing releases and
+// rebuilds the whole chain, and the chain only exists while a 1/4..1/16 GI row is the active pipeline.
+inline bool EnsureShChain(ID3D11Device* device, uint32_t gi_divisor, bool luma_l1) {
+  WrvBackendState& state = g_backend;
+  if (state.screen_w == 0u || state.screen_h == 0u) return false;
+  uint32_t levels = 0u;
+  for (uint32_t divisor = gi_divisor; divisor > 1u; divisor >>= 1u) levels += 1u;
+  levels = std::clamp(levels, 1u, kWrvShMaxLevels);
+  const uint32_t width = std::max(1u, state.screen_w >> 1);
+  const uint32_t height = std::max(1u, state.screen_h >> 1);
+  if (state.dn_pyramid.texture != nullptr && state.sh_w == width && state.sh_h == height
+      && state.sh_levels == levels && state.sh_luma_l1 == luma_l1) {
+    return true;
+  }
+  ReleaseShChain(state);
+  const auto fail = [&state]() {
+    RecordInitFailure("sh_chain", E_FAIL);
+    ReleaseShChain(state);
+    return false;
+  };
+  if (!CreateShPyramid(device, width, height, levels, DXGI_FORMAT_R16G16B16A16_FLOAT, state.dn_pyramid)
+      || !CreateShPyramid(device, width, height, levels, DXGI_FORMAT_R16G16B16A16_FLOAT, state.sh_pyramid[0])
+      || !CreateShPyramid(device, width, height, levels,
+                          luma_l1 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT, state.sh_pyramid[1])) {
+    return fail();
+  }
+  if (!luma_l1 && !CreateShPyramid(device, width, height, levels, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                   state.sh_pyramid[2])) {
+    return fail();
+  }
+  if (!CreateWrvScreenTexture(device, state.screen_w, state.screen_h, DXGI_FORMAT_R11G11B10_FLOAT, state.sh_gi_out)) {
+    return fail();
+  }
+  // Every mip of the depth-normal pyramid and every mip of the SH pyramid is fully written before it is read, so no
+  // clear is needed and a fresh chain costs no GPU wait.
+  uint64_t bytes = Bytes3D(width, height, 1u, levels, 8u);                       // dn pyramid
+  bytes += Bytes3D(width, height, 1u, levels, 8u);                               // SH L0
+  bytes += Bytes3D(width, height, 1u, levels, luma_l1 ? 4u : 8u);                // SH L1
+  if (!luma_l1) bytes += Bytes3D(width, height, 1u, levels, 8u);                 // SH extra target
+  bytes += static_cast<uint64_t>(state.screen_w) * state.screen_h * 4u;          // fused full-resolution output
+  state.sh_w = width;
+  state.sh_h = height;
+  state.sh_levels = levels;
+  state.sh_luma_l1 = luma_l1;
+  state.sh_pyramid_bytes = bytes;
+  state.vram_bytes += bytes;
+  return true;
+}
+
+// Runs the M2.2 Order-1 SH chain for one lighting draw: the packed depth-normal pyramid, one trace at the coarsest
+// level, then the progressive upsample down to 1/2 fused with the full-resolution evaluation. Three timing windows, one
+// per pipeline step, with every bind unbound between dispatches.
+inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& inputs, uint32_t gi_quality,
+                         uint32_t gi_divisor, bool luma_l1) {
+  WrvBackendState& state = g_backend;
+  if (state.sh_cb == nullptr || state.dn_pyramid.texture == nullptr || state.gi_dn_cs == nullptr
+      || state.gi_sh_trace_cs == nullptr || state.gi_sh_upsample_cs == nullptr || state.gi_sh_eval_cs == nullptr
+      || state.sh_gi_out.srv == nullptr || state.sh_levels == 0u) {
+    return;
+  }
+  // Cone presets indexed by the clamped quality (Low, Mid, High). The SH sets are denser than M2.1's hemisphere sets
+  // because Order-1 SH needs a smoother directional estimate than a single isotropic colour.
+  static constexpr uint32_t kShCones[3] = {6u, 8u, 12u};
+  static constexpr uint32_t kShSteps[3] = {12u, 16u, 20u};
+  static constexpr float kShTanHalf[3] = {0.70f, 0.58f, 0.48f};
+  const uint32_t preset = std::min(gi_quality, 2u);
+  const uint32_t levels = state.sh_levels;
+  const uint32_t trace_mip = levels - 1u;
+  const auto mip_dim = [](uint32_t base, uint32_t mip) { return std::max(1u, base >> mip); };
+
+  const int downsample_mode =
+      static_cast<int>(std::lround(std::isfinite(g_gi_downsample_mode) ? g_gi_downsample_mode : 0.f));
+  const uint32_t base_flags = (luma_l1 ? kWrvShFlagLumaL1 : 0u)
+                              | ((static_cast<uint32_t>(std::clamp(downsample_mode, 0, 2)) << kWrvShFlagDownsampleShift)
+                                 & kWrvShFlagDownsampleMask)
+                              | (g_gi_sh_calibration >= 0.5f ? kWrvShFlagPaperRaw : 0u)
+                              | (internal::g_render.depth_inverted ? kWrvShFlagDepthInverted : 0u);
+  WrvShCb cb = {};
+  cb.flags[0] = base_flags;
+  cb.flags[1] = kShCones[preset];
+  cb.flags[2] = kShSteps[preset];
+  cb.flags[3] = 0u;
+  cb.trace[0] = kShTanHalf[preset] * std::clamp(g_gi_cone_aperture_scale, 0.1f, 4.f);
+  cb.trace[1] = state.max_reach_m * std::clamp(g_gi_max_distance, 0.1f, 4.f);
+  cb.trace[2] = std::clamp(g_cone_normal_bias, 0.f, 8.f);
+  cb.trace[3] = std::clamp(g_gi_sh_deringing, 0.f, 1.f);
+  cb.upscale[0] = std::clamp(g_gi_upscale_normal_power, 1.f, 32.f);
+  cb.upscale[1] = std::clamp(g_gi_upscale_depth_epsilon, 0.00001f, 0.05f);
+  // 256 m of linear view distance maps to 1.0, which keeps FP16's relative precision uniform over the whole frustum.
+  cb.upscale[2] = 1.f / 256.f;
+  cb.upscale[3] = 0.f;
+
+  BindComputeConstants(context, inputs.scene_cb);
+  const auto upload = [context, &cb](uint32_t dst_w, uint32_t dst_h, uint32_t src_w, uint32_t src_h,
+                                     uint32_t flags) {
+    WrvShCb staged = cb;
+    staged.dims[0] = dst_w;
+    staged.dims[1] = dst_h;
+    staged.dims[2] = src_w;
+    staged.dims[3] = src_h;
+    staged.flags[0] = flags;
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (SUCCEEDED(context->Map(g_backend.sh_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+      std::memcpy(mapped.pData, &staged, sizeof(staged));
+      context->Unmap(g_backend.sh_cb, 0u);
+    }
+    ID3D11Buffer* sh_cb = g_backend.sh_cb;
+    context->CSSetConstantBuffers(10u, 1u, &sh_cb);
+  };
+
+  PassBegin(context, kPassGiDownsample);
+  for (uint32_t mip = 0u; mip < levels; ++mip) {
+    const bool from_gbuffer = mip == 0u;
+    const uint32_t dst_w = mip_dim(state.sh_w, mip);
+    const uint32_t dst_h = mip_dim(state.sh_h, mip);
+    const uint32_t src_w = from_gbuffer ? state.screen_w : mip_dim(state.sh_w, mip - 1u);
+    const uint32_t src_h = from_gbuffer ? state.screen_h : mip_dim(state.sh_h, mip - 1u);
+    upload(dst_w, dst_h, src_w, src_h, base_flags | (from_gbuffer ? kWrvShFlagDownsampleFromGbuf : 0u));
+    std::array<ID3D11ShaderResourceView*, 2> srvs = {from_gbuffer ? inputs.depth : state.dn_pyramid.srv[mip - 1u],
+                                                     from_gbuffer ? inputs.mrt0 : nullptr};
+    ID3D11UnorderedAccessView* uav = state.dn_pyramid.uav[mip];
+    context->CSSetShaderResources(0u, 2u, srvs.data());
+    context->CSSetUnorderedAccessViews(0u, 1u, &uav, nullptr);
+    context->CSSetShader(state.gi_dn_cs, nullptr, 0u);
+    context->Dispatch(CeilDiv(dst_w, 8u), CeilDiv(dst_h, 8u), 1u);
+    context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+    context->CSSetShaderResources(0u, 2u, kNullSrvs);
+  }
+  PassEnd(context, kPassGiDownsample);
+
+  {
+    PassBegin(context, kPassGiShTrace);
+    const uint32_t trace_w = mip_dim(state.sh_w, trace_mip);
+    const uint32_t trace_h = mip_dim(state.sh_h, trace_mip);
+    upload(trace_w, trace_h, state.screen_w, state.screen_h, base_flags);
+    std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
+                                                      state.face_srv[3], state.face_srv[4], state.face_srv[5]};
+    std::array<ID3D11UnorderedAccessView*, 3> uavs = {state.sh_pyramid[0].uav[trace_mip],
+                                                      state.sh_pyramid[1].uav[trace_mip],
+                                                      luma_l1 ? nullptr : state.sh_pyramid[2].uav[trace_mip]};
+    context->CSSetShaderResources(0u, 1u, &state.dn_pyramid.srv[trace_mip]);
+    context->CSSetShaderResources(10u, 6u, faces.data());
+    context->CSSetSamplers(0u, 1u, &state.face_sampler);
+    context->CSSetShader(state.gi_sh_trace_cs, nullptr, 0u);
+    context->CSSetUnorderedAccessViews(0u, 3u, uavs.data(), nullptr);
+    context->Dispatch(CeilDiv(trace_w, 8u), CeilDiv(trace_h, 8u), 1u);
+    context->CSSetUnorderedAccessViews(0u, 3u, kNullUavs, nullptr);
+    context->CSSetSamplers(0u, 1u, kNullSamplers);
+    context->CSSetShaderResources(0u, 1u, kNullSrvs);
+    context->CSSetShaderResources(10u, 6u, kNullSrvs);
+    PassEnd(context, kPassGiShTrace);
+  }
+
+  PassBegin(context, kPassGiShUpsample);
+  for (uint32_t mip = trace_mip; mip > 0u; --mip) {
+    const uint32_t dst_w = mip_dim(state.sh_w, mip - 1u);
+    const uint32_t dst_h = mip_dim(state.sh_h, mip - 1u);
+    const uint32_t src_w = mip_dim(state.sh_w, mip);
+    const uint32_t src_h = mip_dim(state.sh_h, mip);
+    upload(dst_w, dst_h, src_w, src_h, base_flags);
+    std::array<ID3D11ShaderResourceView*, 5> srvs = {
+        state.dn_pyramid.srv[mip - 1u], state.dn_pyramid.srv[mip], state.sh_pyramid[0].srv[mip],
+        state.sh_pyramid[1].srv[mip], luma_l1 ? nullptr : state.sh_pyramid[2].srv[mip]};
+    std::array<ID3D11UnorderedAccessView*, 3> uavs = {state.sh_pyramid[0].uav[mip - 1u],
+                                                      state.sh_pyramid[1].uav[mip - 1u],
+                                                      luma_l1 ? nullptr : state.sh_pyramid[2].uav[mip - 1u]};
+    context->CSSetShaderResources(0u, 5u, srvs.data());
+    context->CSSetUnorderedAccessViews(0u, 3u, uavs.data(), nullptr);
+    context->CSSetShader(state.gi_sh_upsample_cs, nullptr, 0u);
+    context->Dispatch(CeilDiv(dst_w, 8u), CeilDiv(dst_h, 8u), 1u);
+    context->CSSetUnorderedAccessViews(0u, 3u, kNullUavs, nullptr);
+    context->CSSetShaderResources(0u, 5u, kNullSrvs);
+  }
+  {
+    // Fused 1/2 -> Full upsample plus Order-1 evaluation against the native full-resolution shading normal.
+    const uint32_t src_w = state.sh_w;
+    const uint32_t src_h = state.sh_h;
+    upload(state.screen_w, state.screen_h, src_w, src_h, base_flags);
+    std::array<ID3D11ShaderResourceView*, 6> srvs = {
+        inputs.depth, inputs.mrt0, state.dn_pyramid.srv[0], state.sh_pyramid[0].srv[0], state.sh_pyramid[1].srv[0],
+        luma_l1 ? nullptr : state.sh_pyramid[2].srv[0]};
+    context->CSSetShaderResources(0u, 6u, srvs.data());
+    context->CSSetUnorderedAccessViews(0u, 1u, &state.sh_gi_out.uav, nullptr);
+    context->CSSetShader(state.gi_sh_eval_cs, nullptr, 0u);
+    context->Dispatch(CeilDiv(state.screen_w, 8u), CeilDiv(state.screen_h, 8u), 1u);
+    context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+    context->CSSetShaderResources(0u, 6u, kNullSrvs);
+  }
+  PassEnd(context, kPassGiShUpsample);
+}
+
 // Runs the slim AO chain for one lighting draw and returns the SRV the lighting shader should see at t53: the temporal
 // history directly when AO traces at Full resolution with no spatial filter, the last a-trous target otherwise, or the
 // full-resolution upsample when AO traces at 1/2. One timing window covers temporal, filter and upsample.
@@ -2574,6 +2898,9 @@ inline float* TimingField(WrvPassTimings& timings, uint32_t pass) {
     case kPassDiffuseAo: return &timings.diffuse_ao_ms;
     case kPassSvgfGi: return &timings.svgf_gi_ms;
     case kPassSvgfAo: return &timings.svgf_ao_ms;
+    case kPassGiDownsample: return &timings.gi_downsample_ms;
+    case kPassGiShTrace: return &timings.gi_sh_trace_ms;
+    case kPassGiShUpsample: return &timings.gi_sh_upsample_ms;
     default: return &timings.total_ms;
   }
 }
@@ -2949,6 +3276,8 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   // A debug view forces its chain to run even while the consumer is toggled off, so views 7..10 always have data.
   const bool need_gi = GiActive() || view_gi;
   const bool need_ao = AoActive() || view_ao;
+  // M2.2: on 1/4..1/16 the Order-1 SH chain replaces GI SVGF and the raw GI target completely; Full and 1/2 keep M2.1.
+  const bool gi_sh = need_gi && WrvGiUsesSh();
   // Toggling a consumer off releases its chain on that lighting draw, so the report drops back to 0 ms and 0 MB. The
   // t51/t53 bindings were already dropped above; both chains are re-created lazily when the consumer returns.
   const auto release_idle_chain = [rx_device](falcom_world::denoise::DenoiseSet& set, bool wanted,
@@ -2961,9 +3290,24 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     set = falcom_world::denoise::DenoiseSet{};
     history = {};
   };
-  release_idle_chain(state.gi_denoise, need_gi, state.gi_history);
-  if (!need_ao && state.ao_history[0].texture != nullptr) {
-    ReleaseAoChain(state);
+  release_idle_chain(state.gi_denoise, need_gi && !gi_sh, state.gi_history);
+  if (!need_ao) {
+    // Zeroed before the chain is gone: an in-flight svgf_ao query still resolves on OnPresent, so the published value has
+    // to be overridden on every frame AO is off, not only on the frame its resources are released.
+    state.timings.svgf_ao_ms = 0.f;
+    if (state.ao_history[0].texture != nullptr) {
+      ReleaseAoChain(state);
+    }
+  }
+  if (!gi_sh) ReleaseShChain(state);
+  // A pipeline switch must not leave the other pipeline's timers published: the report would claim GI SVGF time while
+  // the SH chain renders, or vice versa.
+  if (gi_sh) {
+    state.timings.svgf_gi_ms = 0.f;
+  } else {
+    state.timings.gi_downsample_ms = 0.f;
+    state.timings.gi_sh_trace_ms = 0.f;
+    state.timings.gi_sh_upsample_ms = 0.f;
   }
   // Cleared unconditionally: the nested guards below may skip a chain (raw targets missing, no device, chain not ready),
   // so leaving these to the `!need_*` case lets a stale true survive a frame where nothing ran.
@@ -2972,7 +3316,8 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   if (need_gi || need_ao) {
     ID3D11Device* device = nullptr;
     context->GetDevice(&device);
-    const bool raw_ready = device != nullptr && EnsureRawTargets(device, context, need_gi, need_ao);
+    // The raw GI target and the SH chain are mutually exclusive: whichever pipeline runs owns its own GI outputs.
+    const bool raw_ready = device != nullptr && EnsureRawTargets(device, context, need_gi && !gi_sh, need_ao);
     if (device != nullptr) device->Release();
     if (!raw_ready) {
       // The raw targets own the only cone outputs; without them the consumers stay unbound this frame.
@@ -3000,7 +3345,16 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   SavedComputeState saved_compute;
   saved_compute.Save(context);
   RunVoxelPasses(context, inputs, static_cast<uint32_t>(g_game_profile) - 1u);
-  if (need_gi || need_ao) {
+  if (gi_sh) {
+    // AO alone in the cone pass at its own resolution; the GI cones are replaced by the SH trace below.
+    if (need_ao) {
+      PassBegin(context, kPassDiffuseAo);
+      RunDiffuseAoPass(context, inputs, 0u, RequestedQuality(g_ao_quality), false, true, ao_divisor);
+      PassEnd(context, kPassDiffuseAo);
+    } else {
+      state.timings.diffuse_ao_ms = 0.f;
+    }
+  } else if (need_gi || need_ao) {
     // One dispatch when both consumers share a trace size, two targeted dispatches when they do not, wrapped in one
     // diffuse_ao timing window.
     const uint32_t gi_quality = need_gi ? RequestedQuality(g_gi_quality) : 0u;
@@ -3013,9 +3367,13 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
       if (need_ao) RunDiffuseAoPass(context, inputs, gi_quality, ao_quality, false, true, ao_divisor);
     }
     PassEnd(context, kPassDiffuseAo);
+  } else {
+    // Neither consumer runs this frame, so no diffuse_ao window opens: without this the last measurement of the chain
+    // that produced GI and AO before both were switched off stays published forever.
+    state.timings.diffuse_ao_ms = 0.f;
   }
 
-  ID3D11ShaderResourceView* gi_raw_view = (need_gi && state.raw_gi_srv != nullptr) ? state.raw_gi_srv : nullptr;
+  ID3D11ShaderResourceView* gi_raw_view = (need_gi && !gi_sh && state.raw_gi_srv != nullptr) ? state.raw_gi_srv : nullptr;
   ID3D11ShaderResourceView* ao_raw_view = (need_ao && state.raw_ao_srv != nullptr) ? state.raw_ao_srv : nullptr;
   if (rx_device != nullptr && cmd_list != nullptr) {
     // GI keeps the shared SVGF chain: reprojection, variance, a-trous and the shared upsample. The AO consumer runs the
@@ -3134,6 +3492,21 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
         ao_ready = ao_view != nullptr;
         state.ao_temporal_active = ao_ready && motion_ok && state.ao_history_state.valid;
       }
+    }
+  }
+
+  if (gi_sh) {
+    ID3D11Device* device = nullptr;
+    context->GetDevice(&device);
+    const bool luma_l1 = g_gi_sh_packing >= 0.5f;
+    const bool chain_ready = device != nullptr && EnsureShChain(device, gi_divisor, luma_l1);
+    if (device != nullptr) device->Release();
+    if (chain_ready) {
+      RunGiShChain(context, inputs, RequestedQuality(g_gi_quality), gi_divisor, luma_l1);
+      gi_ready = state.sh_gi_out.srv != nullptr;
+      gi_view = state.sh_gi_out.srv;
+      // View 7 shows the trace mip's L0 coefficient; View 8 reads the fused full-resolution evaluation.
+      gi_raw_view = state.sh_levels > 0u ? state.sh_pyramid[0].srv[state.sh_levels - 1u] : nullptr;
     }
   }
 
@@ -3416,10 +3789,12 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.raw_bytes = state.raw_bytes;
   g_runtime_stats.svgf_bytes = svgf_bytes;
   g_runtime_stats.ao_denoise_bytes = state.ao_denoise_bytes;
+  g_runtime_stats.sh_pyramid_bytes = state.sh_pyramid_bytes;
   g_runtime_stats.gi_divisor = WrvGiDivisor();
   g_runtime_stats.ao_divisor = WrvAoDivisor();
   g_runtime_stats.gi_temporal_active = state.gi_temporal_active;
   g_runtime_stats.ao_temporal_active = state.ao_temporal_active;
+  g_runtime_stats.gi_sh_active = state.sh_pyramid_bytes != 0u;
   g_runtime_stats.foliage_exclusion = g_ao_exclude_foliage >= 0.5f;
   g_runtime_stats.voxel_octants_frame = state.octant_frame;
   g_runtime_stats.voxel_octants_clipmap = state.octant_clipmap;
@@ -3454,8 +3829,21 @@ inline void PublishRuntimeStats() {
   // total_ms belongs to WRV: it is the sum of the WRV passes. The M0 frame total (g_render.total_ms) is a different
   // measurement and is published separately as frame_gpu_ms.
   WrvPassTimings timings = state.timings;
+  // The published timings follow the pipeline that actually owns GI: a released chain cannot keep reporting the other
+  // pipeline's last measurement while a in-flight query resolves after the switch.
+  if (svgf_bytes == 0u) timings.svgf_gi_ms = 0.f;
+  // Same rule for the cone pass and the slim AO chain: their raw allocations are the proof they ran this frame, so a
+  // query that resolves after either was toggled off cannot write a stale value back into the report.
+  if (state.raw_bytes == 0u) timings.diffuse_ao_ms = 0.f;
+  if (state.ao_denoise_bytes == 0u) timings.svgf_ao_ms = 0.f;
+  if (state.sh_pyramid_bytes == 0u) {
+    timings.gi_downsample_ms = 0.f;
+    timings.gi_sh_trace_ms = 0.f;
+    timings.gi_sh_upsample_ms = 0.f;
+  }
   timings.total_ms = timings.voxelize_ms + timings.radiance_ms + timings.inject_ms + timings.relight_ms
-                     + timings.mips_ms + timings.diffuse_ao_ms + timings.svgf_gi_ms + timings.svgf_ao_ms;
+                     + timings.mips_ms + timings.diffuse_ao_ms + timings.svgf_gi_ms + timings.svgf_ao_ms
+                     + timings.gi_downsample_ms + timings.gi_sh_trace_ms + timings.gi_sh_upsample_ms;
   g_runtime_stats.timings = timings;
 }
 

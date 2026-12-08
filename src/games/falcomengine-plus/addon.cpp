@@ -18557,6 +18557,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     const auto wrv_visible = []() { return IsKai() || IsSora1st() || IsSora2nd(); };
     const auto wrv_advanced = [wrv_visible]() { return wrv_visible() && IsAdvancedSettingsMode(); };
     const auto wrv_gi_row_enabled = []() { return falcom_wrv::g_gi_enabled >= 0.5f; };
+    // M2.2 splits the GI Advanced rows by the pipeline that consumes them: the Order-1 SH/upscaling rows belong to
+    // 1/4..1/16, the hemisphere + SVGF rows belong to Full and 1/2. Both stay visible for A/B, only one is editable.
+    const auto wrv_gi_sh_row_enabled = []() {
+      return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::WrvGiUsesSh();
+    };
+    const auto wrv_gi_svgf_row_enabled = []() {
+      return falcom_wrv::g_gi_enabled >= 0.5f && !falcom_wrv::WrvGiUsesSh();
+    };
     const auto wrv_ao_row_enabled = []() { return falcom_wrv::RequestedAoMode() != falcom_wrv::WrvAoMode::Off; };
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvQuality",
@@ -18772,8 +18780,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 1.f,
         .label = "GI Quality",
         .section = "GI",
-        .tooltip = "Cone set for the GI trace: Low 4 cones / 12 steps, Mid 6 / 16, High 8 / 20. Each step also lowers "
-                   "the cone aperture, so higher tiers resolve tighter contact detail at a higher GPU cost.",
+        .tooltip = "Cone set for the GI trace. On Full and 1/2 (hemisphere + SVGF): Low 4 cones / 12 steps, Mid 6 / 16, "
+                   "High 8 / 20. On 1/4, 1/8 and 1/16 (Order-1 SH): Low 6 cones / 12 steps, Mid 8 / 16, High 12 / 20. "
+                   "Each step also lowers the cone aperture, so higher tiers resolve tighter contact detail at a "
+                   "higher GPU cost.",
         .labels = {"Low", "Mid", "High"},
         .is_enabled = wrv_gi_row_enabled,
         .is_visible = wrv_visible,
@@ -18782,13 +18792,17 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "WrvGiResolution",
         .binding = &falcom_wrv::g_gi_resolution,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
+        .default_value = 2.f,
         .label = "GI Resolution",
         .section = "GI",
-        .tooltip = "Trace and SVGF resolution of the diffuse GI. 1/2 (Half) is the default. Full (Slow) costs about 4x "
-                   "the trace and SVGF GPU time and about 3.6x the GI VRAM of 1/2, so use it only when the half-res "
+        .tooltip = "Trace and reconstruction resolution of the diffuse GI. Full (Slow) and 1/2 (Half) run M2.1's "
+                   "hemisphere cones denoised by GI SVGF. 1/4, 1/8 and 1/16 (SH) run the Order-1 spherical-harmonics "
+                   "pyramid: a packed depth+normal pyramid, a deterministic SH cone trace and a progressive "
+                   "depth-normal-aware upsample that evaluates the SH environment against the full-resolution normal "
+                   "inside t51, with no temporal history at all. 1/4 (SH) is the default. Full costs about 4x the trace "
+                   "and SVGF GPU time and about 3.6x the GI VRAM of 1/2, so use it only when the half-res "
                    "reconstruction is visibly limiting a capture.",
-        .labels = {"Full (Slow)", "1/2 (Half)"},
+        .labels = {"Full (Slow)", "1/2 (Half)", "1/4 (SH)", "1/8 (SH)", "1/16 (SH)"},
         .is_enabled = wrv_gi_row_enabled,
         .is_visible = wrv_visible,
     });
@@ -18868,18 +18882,111 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvGiShPacking",
+        .binding = &falcom_wrv::g_gi_sh_packing,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "GI SH Packing",
+        .section = "GI",
+        .tooltip = "Render-target layout of the Order-1 SH chain. Color L1 keeps a full RGB colour for each directional "
+                   "coefficient in three RGBA16F targets. Luma L1 keeps full RGB only for the isotropic term and stores "
+                   "the three directional coefficients as luminance in one RGBA16F plus one RG16F target, which is "
+                   "cheaper but collapses opposing coloured bounces into one hue.",
+        .labels = {"Color L1 (3 RT)", "Luma L1 (2 RT)"},
+        .is_enabled = wrv_gi_sh_row_enabled,
+        .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvGiDownsampleMode",
+        .binding = &falcom_wrv::g_gi_downsample_mode,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "GI Depth Downsample",
+        .section = "GI",
+        .tooltip = "How each 2x2 depth+normal block is collapsed for the SH trace resolution. Average 2x2 is the "
+                   "article's recommendation: it averages every valid tap, which is what suppresses the flicker of "
+                   "skipping 63 of 64 pixels. Min Depth and Max Depth copy the closest or farthest tap with its exact "
+                   "normal, tightening thin foreground halos but losing that averaging stability.",
+        .labels = {"Average 2x2", "Min Depth", "Max Depth"},
+        .is_enabled = wrv_gi_sh_row_enabled,
+        .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvGiUpscaleNormalPower",
+        .binding = &falcom_wrv::g_gi_upscale_normal_power,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 10.f,
+        .label = "GI Upscale Normal Power",
+        .section = "GI",
+        .tooltip = "Exponent of the normal term in the SH upsample edge stop. 10.0 is the article's standard value; "
+                   "4.0 selects its faster four-multiply path, which softens normal creases slightly.",
+        .min = 1.f,
+        .max = 32.f,
+        .format = "%.1f",
+        .is_enabled = wrv_gi_sh_row_enabled,
+        .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvGiUpscaleDepthEpsilon",
+        .binding = &falcom_wrv::g_gi_upscale_depth_epsilon,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.0001f,
+        .label = "GI Upscale Depth Epsilon",
+        .section = "GI",
+        .tooltip = "Depth-stop epsilon of the SH upsample, in units of the 256 m linear-depth normalisation. 0.00010 is "
+                   "the article's 1e-4, i.e. 2.56 cm; raising it softens the stop until a foreground silhouette bleeds "
+                   "into the background.",
+        .min = 0.00001f,
+        .max = 0.05f,
+        .format = "%.5f",
+        .is_enabled = wrv_gi_sh_row_enabled,
+        .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvGiShDeringing",
+        .binding = &falcom_wrv::g_gi_sh_deringing,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "GI SH Deringing",
+        .section = "GI",
+        .tooltip = "Strength of the Sloan non-negative clamp on the Order-1 directional lobes. 1.00 caps every lobe at "
+                   "L0 / sqrt(3) and removes the dark ringing a strong coloured bounce can produce; 0.00 keeps the raw "
+                   "coefficients for comparison.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = wrv_gi_sh_row_enabled,
+        .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvGiShCalibration",
+        .binding = &falcom_wrv::g_gi_sh_calibration,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "GI SH Irradiance Conv",
+        .section = "GI",
+        .tooltip = "Irradiance applies the Lambertian cosine convolution (A1 = 2/3) to the directional coefficients, "
+                   "which reproduces GI Intensity = 1.0 from the hemisphere path exactly. Paper Raw keeps the article's "
+                   "unconvolved coefficients (A1 = 1), which reads brighter with stronger directional contrast; with "
+                   "Deringing at 1.00 the widest lobes clamp back toward the irradiance result.",
+        .labels = {"Irradiance (Cos A1=2/3)", "Paper Raw (No Conv)"},
+        .is_enabled = wrv_gi_sh_row_enabled,
+        .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvGiRingElevation",
         .binding = &falcom_wrv::g_gi_ring_elevation,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
         .default_value = 50.f,
         .label = "GI Ring Elevation",
         .section = "GI",
-        .tooltip = "Elevation of the ring cones above the surface normal, in degrees. Lower elevations sample the "
-                   "horizon and distant bounce; higher elevations stay close to the normal.",
+        .tooltip = "Elevation of the ring cones above the surface normal, in degrees, for the Full/1/2 hemisphere "
+                   "pipeline. Lower elevations sample the horizon and distant bounce; higher elevations stay close to "
+                   "the normal.",
         .min = 15.f,
         .max = 85.f,
         .format = "%.0f",
-        .is_enabled = wrv_gi_row_enabled,
+        .is_enabled = wrv_gi_svgf_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18892,7 +18999,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "Enables the a-trous spatial filter of the GI SVGF chain. Off keeps temporal accumulation running, so "
                    "the image stays stable but noisier.",
         .labels = {"Off", "On"},
-        .is_enabled = wrv_gi_row_enabled,
+        .is_enabled = wrv_gi_svgf_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18906,7 +19013,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .min = 0.f,
         .max = 0.98f,
         .format = "%.2f",
-        .is_enabled = wrv_gi_row_enabled,
+        .is_enabled = wrv_gi_svgf_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18919,7 +19026,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "A-trous iterations of the GI SVGF chain. The value is compensated for the 1/2 resolution divisor, "
                    "so it means the same filter footprint at Full and 1/2.",
         .labels = {"Off", "1", "2", "3", "4"},
-        .is_enabled = wrv_gi_row_enabled,
+        .is_enabled = wrv_gi_svgf_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18934,7 +19041,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .min = 0.05f,
         .max = 16.f,
         .format = "%.2f",
-        .is_enabled = wrv_gi_row_enabled,
+        .is_enabled = wrv_gi_svgf_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18949,7 +19056,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .min = 0.f,
         .max = 256.f,
         .format = "%.0f",
-        .is_enabled = wrv_gi_row_enabled,
+        .is_enabled = wrv_gi_svgf_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18963,7 +19070,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .min = 0.5f,
         .max = 64.f,
         .format = "%.2f",
-        .is_enabled = wrv_gi_row_enabled,
+        .is_enabled = wrv_gi_svgf_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18977,7 +19084,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .min = 4.f,
         .max = 128.f,
         .format = "%.0f",
-        .is_enabled = wrv_gi_row_enabled,
+        .is_enabled = wrv_gi_svgf_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18992,7 +19099,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .min = 1.f,
         .max = 4.f,
         .format = "%dx",
-        .is_enabled = wrv_gi_row_enabled,
+        .is_enabled = wrv_gi_svgf_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -19007,7 +19114,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .min = 0.f,
         .max = 4.f,
         .format = "%.2f",
-        .is_enabled = wrv_gi_row_enabled,
+        .is_enabled = wrv_gi_svgf_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -19022,7 +19129,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .min = -1.f,
         .max = 1.f,
         .format = "%.2f",
-        .is_enabled = wrv_gi_row_enabled,
+        .is_enabled = wrv_gi_svgf_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{

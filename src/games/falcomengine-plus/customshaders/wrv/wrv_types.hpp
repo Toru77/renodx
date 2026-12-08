@@ -62,6 +62,8 @@ inline constexpr uint32_t kWrvFaceCount = 6u;
 // A voxel radiance texture carries mip 0 plus mip_count - 1 downsampled levels.
 inline constexpr uint32_t kWrvAnisoMipCount = 3u;
 inline constexpr uint32_t kWrvAnisoMipDivisor = 4u;  // mip 2 is 1/4 along each axis
+// M2.2 SH pyramid depth: log2(16) mips starting at 1/2 resolution (1/2, 1/4, 1/8, 1/16).
+inline constexpr uint32_t kWrvShMaxLevels = 4u;
 inline constexpr uint32_t kWrvDummyRtvSize = 128u;
 // Persistent world-space lamp cache: capacity, TTL, and the camera-jump thresholds that force a burst refresh or a wipe.
 inline constexpr uint32_t kWrvLampCapacity = 256u;
@@ -127,6 +129,25 @@ struct alignas(16) WrvAoDenoiseCb {
 };
 static_assert(sizeof(WrvAoDenoiseCb) == 64u, "WrvAoDenoiseCb mirrors cbuffer WrvAoDenoise at b10");
 
+// b10 WrvSh: the M2.2 Order-1 SH downscaling chain (wrv_gi_dn_downsample, wrv_gi_sh_trace, wrv_gi_sh_upsample,
+// wrv_gi_sh_eval). Four 16-byte rows; the dims row is always (dst_w, dst_h, src_w, src_h) so the same buffer serves the
+// downsample, the trace, the progressive upsample and the fused final evaluation.
+struct alignas(16) WrvShCb {
+  uint32_t dims[4];       // x dst_w, y dst_h, z src_w, w src_h
+  uint32_t flags[4];      // x flag bits (see kWrvShFlag*), y cone count, z step count, w profile index (unused)
+  float trace[4];         // x cone tan_half, y max march distance (m), z origin normal bias (voxels), w deringing
+  float upscale[4];       // x normal power, y depth epsilon, z 1/256 depth normalisation, w unused
+};
+static_assert(sizeof(WrvShCb) == 64u, "WrvShCb mirrors cbuffer WrvSh at b10");
+
+// WrvShCb.flags.x bits. Mirrored by wrv_gi_sh_common.hlsli.
+inline constexpr uint32_t kWrvShFlagLumaL1 = 1u << 0u;
+inline constexpr uint32_t kWrvShFlagDownsampleMask = 0x6u;      // bits 1..2: 0 average, 1 min depth, 2 max depth
+inline constexpr uint32_t kWrvShFlagDownsampleShift = 1u;
+inline constexpr uint32_t kWrvShFlagPaperRaw = 1u << 3u;        // skip the A1 = 2/3 cosine convolution
+inline constexpr uint32_t kWrvShFlagDepthInverted = 1u << 4u;
+inline constexpr uint32_t kWrvShFlagDownsampleFromGbuf = 1u << 5u;
+
 // StructuredBuffer<WrvCachedLamp>: the persistent world-space lamp table, independent of the game's per-frame frustum
 // culling. The layout is the game's LightParam reduced to the fields relight needs; see wrv_common.hlsli for the GPU
 // mirror. flags bit 0 is is_spot.
@@ -151,12 +172,19 @@ inline float g_emissive_bounce_scale = 1.f;
 inline float g_cone_normal_bias = 1.5f;
 inline float g_gi_enabled = 1.f;
 inline float g_gi_quality = 1.f;
-inline float g_gi_resolution = 1.f;   // 0 = Full, 1 = 1/2
+inline float g_gi_resolution = 2.f;   // 0 = Full, 1 = 1/2, 2 = 1/4 (SH), 3 = 1/8 (SH), 4 = 1/16 (SH)
 inline float g_gi_intensity = 1.f;
 inline float g_probe_replace = 0.75f;
 inline float g_char_gi_strength = 0.75f;
 inline float g_gi_cone_aperture_scale = 1.f;
 inline float g_gi_max_distance = 1.f;
+// M2.2 Matos Order-1 SH pipeline controls, all consumed by the wrv_gi_* shaders through WrvShCb.
+inline float g_gi_sh_packing = 0.f;              // 0 = Color L1 (3 RT), 1 = Luma L1 (2 RT)
+inline float g_gi_downsample_mode = 0.f;         // 0 = Average 2x2, 1 = Min Depth, 2 = Max Depth
+inline float g_gi_upscale_normal_power = 10.f;   // paper standard; 4.0 selects the paper's 4-multiply path
+inline float g_gi_upscale_depth_epsilon = 0.0001f;
+inline float g_gi_sh_deringing = 1.f;
+inline float g_gi_sh_calibration = 0.f;          // 0 = Irradiance (A1 = 2/3), 1 = Paper Raw (A1 = 1)
 inline float g_gi_ring_elevation = 50.f;  // degrees
 inline float g_gi_svgf_spatial_enabled = 1.f;
 inline float g_gi_svgf_history = 0.94f;
@@ -232,9 +260,15 @@ inline uint32_t RequestedQuality(float value) {
 }
 
 // Resolution rows keep the label index the widget writes, and the two rows label their order differently:
-//   WrvGiResolution: 0 = Full (Slow), 1 = 1/2 (Half)  (default 1)
-//   WrvAoResolution: 0 = 1/2 (Half), 1 = Full         (default 0)
-inline uint32_t WrvGiDivisor() { return g_gi_resolution >= 0.5f ? 2u : 1u; }
+//   WrvGiResolution: 0 = Full (Slow), 1 = 1/2 (Half), 2 = 1/4 (SH), 3 = 1/8 (SH), 4 = 1/16 (SH)  (default 2)
+//   WrvAoResolution: 0 = 1/2 (Half), 1 = Full                                                    (default 0)
+// The first two GI rows keep M2.1's hemisphere cone + SVGF path; the SH rows run the M2.2 Order-1 SH pyramid.
+inline uint32_t WrvGiDivisor() {
+  const int index = static_cast<int>(std::lround(std::isfinite(g_gi_resolution) ? g_gi_resolution : 0.f));
+  return 1u << static_cast<uint32_t>(std::clamp(index, 0, static_cast<int>(kWrvShMaxLevels)));
+}
+// True on the 1/4, 1/8 and 1/16 rows, which replace GI SVGF with the Matos SH chain.
+inline bool WrvGiUsesSh() { return WrvGiDivisor() >= 4u; }
 inline uint32_t WrvAoDivisor() { return g_ao_resolution >= 0.5f ? 1u : 2u; }
 
 // A consumer is active only while a tier runs, so Off stays bit-identical and allocates nothing.
@@ -332,6 +366,10 @@ struct WrvPassTimings {
   float diffuse_ao_ms = 0.f;
   float svgf_gi_ms = 0.f;
   float svgf_ao_ms = 0.f;
+  // M2.2 Order-1 SH chain, only measured while a 1/4..1/16 GI row runs.
+  float gi_downsample_ms = 0.f;
+  float gi_sh_trace_ms = 0.f;
+  float gi_sh_upsample_ms = 0.f;
   float mat_extract_ms = 0.f;
   float hiz_ms = 0.f;
   float sssr_ms = 0.f;
@@ -375,11 +413,15 @@ struct WrvRuntimeStats {
   bool gi_temporal_active = false;
   bool ao_temporal_active = false;
   bool foliage_exclusion = false;
+  // M2.2: true while the Order-1 SH chain is the active GI pipeline.
+  bool gi_sh_active = false;
   // GI raw and the slim AO chain are separate allocations: raw_ao targets, the GI SVGF chain (svgf_bytes) and the AO
-  // temporal/filter/upsample chain (ao_denoise_bytes) each report their own footprint.
+  // temporal/filter/upsample chain (ao_denoise_bytes) each report their own footprint. The SH chain has its own count
+  // (sh_pyramid_bytes) and holds no SVGF or raw GI target at all.
   uint64_t ao_denoise_bytes = 0u;
   uint64_t raw_bytes = 0u;   // cone targets
   uint64_t svgf_bytes = 0u;  // GI denoise chain
+  uint64_t sh_pyramid_bytes = 0u;
   WrvReasonCode backend_reason = WrvReasonCode::NONE;
   std::string backend_status = "off";
   WrvCaptureSummary capture = {};
@@ -459,10 +501,12 @@ struct WrvM0Census {
   uint64_t wrv_raw_bytes = 0u;  // M2 cone targets
   uint64_t wrv_svgf_bytes = 0u; // M2 GI denoise chain
   uint64_t wrv_ao_denoise_bytes = 0u;  // M2.1 slim AO chain
+  uint64_t wrv_sh_pyramid_bytes = 0u;  // M2.2 Order-1 SH pyramid
   uint32_t wrv_gi_divisor = 2u;
   uint32_t wrv_ao_divisor = 2u;
   bool wrv_gi_temporal_active = false;
   bool wrv_ao_temporal_active = false;
+  bool wrv_gi_sh_active = false;
   bool wrv_foliage_exclusion = false;
   uint32_t voxel_octants_frame = 0u;
   uint32_t voxel_octants_clipmap = 0u;

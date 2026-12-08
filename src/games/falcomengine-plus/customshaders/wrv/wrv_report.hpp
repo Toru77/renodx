@@ -1255,10 +1255,12 @@ inline void PublishSnapshot() {
     census.wrv_raw_bytes = g_runtime_stats.raw_bytes;
     census.wrv_svgf_bytes = g_runtime_stats.svgf_bytes;
     census.wrv_ao_denoise_bytes = g_runtime_stats.ao_denoise_bytes;
+    census.wrv_sh_pyramid_bytes = g_runtime_stats.sh_pyramid_bytes;
     census.wrv_gi_divisor = g_runtime_stats.gi_divisor;
     census.wrv_ao_divisor = g_runtime_stats.ao_divisor;
     census.wrv_gi_temporal_active = g_runtime_stats.gi_temporal_active;
     census.wrv_ao_temporal_active = g_runtime_stats.ao_temporal_active;
+    census.wrv_gi_sh_active = g_runtime_stats.gi_sh_active;
     census.wrv_foliage_exclusion = g_runtime_stats.foliage_exclusion;
     census.voxel_octants_frame = g_runtime_stats.voxel_octants_frame;
     census.voxel_octants_clipmap = g_runtime_stats.voxel_octants_clipmap;
@@ -1617,11 +1619,13 @@ inline void CopyReportToClipboard(const char* game) {
     const WrvPassTimings& timings = snapshot.timings;
     text += std::format("[timings_ms]\n  total={:.3f} frame_gpu={:.3f} voxelize={:.3f} radiance={:.3f} inject={:.3f} "
                         "relight={:.3f} mips={:.3f} internal_res={}x{}\n"
-                        "  diffuse_ao={:.3f} svgf_gi={:.3f} svgf_ao={:.3f} mat_extract={:.3f} hiz={:.3f} "
+                        "  diffuse_ao={:.3f} svgf_gi={:.3f} svgf_ao={:.3f} gi_dn={:.3f} gi_sh_trace={:.3f} "
+                        "gi_sh_up={:.3f} mat_extract={:.3f} hiz={:.3f} "
                         "sssr={:.3f} dnsr={:.3f} water={:.3f} forward={:.3f}\n",
                         timings.total_ms, snapshot.frame_gpu_ms, timings.voxelize_ms, timings.radiance_ms,
                         timings.inject_ms, timings.relight_ms, timings.mips_ms, census.internal_depth_w,
                         census.internal_depth_h, timings.diffuse_ao_ms, timings.svgf_gi_ms, timings.svgf_ao_ms,
+                        timings.gi_downsample_ms, timings.gi_sh_trace_ms, timings.gi_sh_upsample_ms,
                         timings.mat_extract_ms, timings.hiz_ms, timings.sssr_ms, timings.dnsr_ms, timings.water_ms,
                         timings.forward_ms);
     text += std::format("[counts]\n  lighting_draws={} water_ssr_draws={} shadow_draws={} gbuffer_draws={} "
@@ -1650,8 +1654,15 @@ inline void CopyReportToClipboard(const char* game) {
                         static_cast<uint32_t>(WrvDebugView::COUNT), census.capture.enqueued, census.capture.saved,
                         census.capture.failed,
                         census.capture.error.empty() ? "none" : census.capture.error.c_str());
+    const char* gi_res = census.wrv_gi_divisor == 1u ? "full"
+        : (census.wrv_gi_divisor == 2u ? "1/2"
+        : (census.wrv_gi_divisor == 4u ? "1/4" : (census.wrv_gi_divisor == 8u ? "1/8" : "1/16")));
+    // The pipeline that actually owns GI this frame: the SH chain only exists while it runs, and the SVGF chain owns its
+    // textures only while it is allocated, so neither label can claim a chain that was released.
+    const char* gi_pipeline = census.wrv_gi_sh_active ? "sh" : (census.wrv_svgf_bytes != 0u ? "svgf" : "off");
     text += std::format("[wrv_m2]\n  ao_mode={} gi_enabled={} gi_quality={} ao_quality={} ao_radius={:.2f}\n"
-                        "  gi_res={} ao_res={} gi_temporal_active={} ao_temporal_active={} foliage_excl={}\n"
+                        "  gi_res={} gi_pipeline={} ao_res={} gi_temporal_active={} ao_temporal_active={} "
+                        "foliage_excl={}\n"
                         "  gi_intensity={:.2f} probe_replace={:.2f} char_gi={:.2f} ao_strength={:.2f} "
                         "ao_sky_weight={:.2f}\n"
                         "  gi_svgf_history={:.2f} gi_iterations={:.0f} gi_depth_sigma={:.2f} gi_normal_power={:.0f} "
@@ -1660,12 +1671,14 @@ inline void CopyReportToClipboard(const char* game) {
                         "ao_hist_len={:.0f} ao_reject={:.2f}/{:.2f}\n"
                         "  ao_foliage_value={:.2f} gi_aperture={:.2f} ao_aperture={:.2f} ao_falloff={:.2f} "
                         "ring_elev={:.0f}\n"
-                        "  raw_mb={:.2f} svgf_mb={:.2f} ao_denoise_mb={:.2f} vram_mb={:.2f}\n",
+                        "  gi_sh_packing={} gi_downsample={} gi_npow={:.1f} gi_deps={:.5f} gi_dering={:.2f} "
+                        "gi_calib={}\n"
+                        "  raw_mb={:.2f} svgf_mb={:.2f} ao_denoise_mb={:.2f} sh_mb={:.2f} vram_mb={:.2f}\n",
                         g_ao_mode < 0.5f ? "off" : (g_ao_mode < 1.5f ? "hybrid_macro" : "unified"),
                         g_gi_enabled >= 0.5f ? 1u : 0u,
                         static_cast<int>(std::lround(RequestedQuality(g_gi_quality))),
                         static_cast<int>(std::lround(RequestedQuality(g_ao_quality))), g_ao_radius,
-                        census.wrv_gi_divisor == 1u ? "full" : "half",
+                        gi_res, gi_pipeline,
                         census.wrv_ao_divisor == 1u ? "full" : "half",
                         census.wrv_gi_temporal_active ? 1u : 0u,
                         census.wrv_ao_temporal_active ? 1u : 0u, census.wrv_foliage_exclusion ? 1u : 0u,
@@ -1676,9 +1689,14 @@ inline void CopyReportToClipboard(const char* game) {
                         g_ao_denoise_depth_sigma, g_ao_denoise_normal_power, g_ao_denoise_history_length,
                         g_ao_denoise_depth_reject, g_ao_denoise_normal_reject, g_ao_foliage_value,
                         g_gi_cone_aperture_scale, g_ao_cone_aperture_scale, g_ao_falloff_power, g_gi_ring_elevation,
+                        g_gi_sh_packing >= 0.5f ? "luma_l1" : "color_l1",
+                        static_cast<int>(std::lround(std::clamp(g_gi_downsample_mode, 0.f, 2.f))),
+                        g_gi_upscale_normal_power, g_gi_upscale_depth_epsilon, g_gi_sh_deringing,
+                        g_gi_sh_calibration >= 0.5f ? "paper_raw" : "irradiance",
                         static_cast<double>(census.wrv_raw_bytes) / (1024.0 * 1024.0),
                         static_cast<double>(census.wrv_svgf_bytes) / (1024.0 * 1024.0),
                         static_cast<double>(census.wrv_ao_denoise_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(census.wrv_sh_pyramid_bytes) / (1024.0 * 1024.0),
                         static_cast<double>(census.wrv_vram_bytes) / (1024.0 * 1024.0));
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"

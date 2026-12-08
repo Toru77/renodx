@@ -87,19 +87,13 @@ float3 WrvDebugCondition(float3 color, uint view)
   }
 }
 
-// Screen pixel to the source texel of a target whose resolution is the internal depth size (`divisor` 2 for the
-// half-res cone targets, 1 for a Full-resolution consumer). Debug-only nearest mapping: the raw texel nearest the pixel
-// is enough to judge the signal. Deriving the divisor from the bound target's own dimensions keeps Views 7..10 correct
-// when GI and AO run at different resolutions.
-uint2 WrvDebugSourceTexel(uint2 pixel, uint width, uint height, uint divisor)
+// Screen pixel to the source texel of a target that is smaller than the internal depth size. The mapping is exact and
+// normalized (pixel centre -> source frame), so a floor-mip source such as 104x58 at 1664x936 lands edge-to-edge with no
+// bottom-row drift, and Views 7..10 stay correct when GI and AO run at different resolutions.
+uint2 WrvDebugSourceTexel(uint2 pixel, uint2 full, uint2 source)
 {
-  return min(pixel / max(divisor, 1u), uint2(width, height) - 1u);
-}
-
-uint WrvDebugDivisor(uint2 full, uint width, uint height)
-{
-  if (width == 0u || height == 0u) return 1u;
-  return max(1u, (full.x + width - 1u) / width);
+  if (source.x == 0u || source.y == 0u || full.x == 0u || full.y == 0u) return uint2(0u, 0u);
+  return min((uint2)((float2(pixel) + 0.5) * float2(source) / float2(full)), source - 1u);
 }
 
 void WrvCompass(uint2 pixel, uint view, inout float3 color)
@@ -146,26 +140,29 @@ void main(uint2 p : SV_DispatchThreadID)
     if (view == 7u) {
       g_wrv_gi_raw.GetDimensions(source_w, source_h);
       if (source_w != 0u) {
-        value = g_wrv_gi_raw.Load(
-            int3(WrvDebugSourceTexel(p, source_w, source_h, WrvDebugDivisor(uint2(width, height), source_w, source_h)), 0)).rgb;
+        value = g_wrv_gi_raw
+                    .Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0))
+                    .rgb;
+        // The SH chain stores the raw L0 coefficient in .rgb, so View 7 needs the isotropic evaluation weight to match
+        // View 8's exposure: E = L0 * Y00, displayed as the 2 * Y00 nominal isotropic term.
+        if ((wrv_pass_flags.z & 1u) != 0u) value *= 0.56418958f;
       }
     } else if (view == 8u) {
       g_wrv_gi.GetDimensions(source_w, source_h);
       if (source_w != 0u) {
-        value = g_wrv_gi.Load(
-            int3(WrvDebugSourceTexel(p, source_w, source_h, WrvDebugDivisor(uint2(width, height), source_w, source_h)), 0)).rgb;
+        value = g_wrv_gi.Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0)).rgb;
       }
     } else if (view == 9u) {
       g_wrv_ao_sky.GetDimensions(source_w, source_h);
       if (source_w != 0u) {
-        value = g_wrv_ao_sky.Load(
-            int3(WrvDebugSourceTexel(p, source_w, source_h, WrvDebugDivisor(uint2(width, height), source_w, source_h)), 0)).rrr;
+        value =
+            g_wrv_ao_sky.Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0)).rrr;
       }
     } else {
       g_wrv_ao_sky.GetDimensions(source_w, source_h);
       if (source_w != 0u) {
-        value = g_wrv_ao_sky.Load(
-            int3(WrvDebugSourceTexel(p, source_w, source_h, WrvDebugDivisor(uint2(width, height), source_w, source_h)), 0)).ggg;
+        value =
+            g_wrv_ao_sky.Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0)).ggg;
       }
     }
     const float3 debug_color = WrvDebugCondition(value, view);
