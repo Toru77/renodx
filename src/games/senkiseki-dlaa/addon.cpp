@@ -20,7 +20,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <cwctype>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -35,7 +34,6 @@
 
 #include <dxgi.h>
 #include <windows.h>
-#include <tlhelp32.h>
 #include <winerror.h>
 #include <winnt.h>
 
@@ -44,7 +42,6 @@
 #include <include/reshade.hpp>
 
 #include "../../mods/shader.hpp"
-#include "../../mods/swapchain.hpp"
 #include "../../utils/dlss/debug.hpp"
 #include "../../utils/path.hpp"
 #include "../../utils/settings.hpp"
@@ -52,6 +49,7 @@
 #include "../../utils/state.hpp"
 #include "./dlss/dlss.hpp"
 #include "./dxbc_patch.hpp"
+#include "./fg/presenter.hpp"
 #include "./shared.h"
 
 namespace {
@@ -7181,127 +7179,6 @@ static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot) {
   return dlaa_ok;  // true = DLSS/debug output was bound at t0 on this draw
 }
 
-// ── Frame Generation proxy (FG2b/FG2c): startup-only, restart to apply ──
-static float fg_backend_setting = 0.f;
-static bool fg_startup_backend = false;
-static bool fg_proxy_started = false;
-static std::string fg_proxy_blocked_reason;
-
-static std::string FgProxyStatusText() {
-  if (!fg_proxy_blocked_reason.empty()) return fg_proxy_blocked_reason;
-  const bool proxy_accessible = renodx::utils::device_proxy::IsProxyRuntimeAccessible();
-  const char* output_owner_name = "none";
-  reshade::api::format target_format = reshade::api::format::unknown;
-  auto* data = renodx::utils::device_proxy::shared.data;
-  if (data != nullptr) {
-    {
-      const std::shared_lock lock(data->backend_mutex);
-      target_format = data->output_configuration.target_format;
-    }
-    if (data->output_owner != nullptr) {
-      output_owner_name = (data->output_owner == &renodx::mods::swapchain::v2::swapchain_handler)
-                              ? "this add-on"
-                              : "HDR mod";
-    }
-  }
-  const char* target_name = "unknown";
-  switch (target_format) {
-    case reshade::api::format::r8g8b8a8_unorm:
-      target_name = "r8g8b8a8_unorm";
-      break;
-    case reshade::api::format::r10g10b10a2_unorm:
-      target_name = "r10g10b10a2_unorm";
-      break;
-    case reshade::api::format::r16g16b16a16_float:
-      target_name = "r16g16b16a16_float";
-      break;
-    default:
-      break;
-  }
-  char line[256];
-  snprintf(line, sizeof(line), "Proxy accessible: %s | output owner: %s | target: %s",
-           proxy_accessible ? "yes" : "no", output_owner_name, target_name);
-  return line;
-}
-
-static bool FgProxyStatusDraw() {
-  if ((fg_backend_setting >= 0.5f) != fg_startup_backend) {
-    ImGui::TextUnformatted("Frame Generation: Restart required");
-    return false;
-  }
-  ImGui::TextUnformatted(FgProxyStatusText().c_str());
-  return false;
-}
-
-// Runs only from the DLL_PROCESS_ATTACH path. Kept out of DllMain and off the
-// stack: the load-order guard scans modules, and threads that merely attach to
-// the process can have too little stack for that frame.
-static __declspec(noinline) void StartFgProxy(HMODULE h_module) {
-  fg_startup_backend = fg_backend_setting >= 0.5f;
-  if (!fg_startup_backend) return;
-  // The HDR mod (earlier file name) must already be loaded: it owns the HDR10
-  // encode, and the proxy can only follow it when it attached first.
-  const bool hdr_mod_loaded = GetModuleHandleW(L"renodx-senkiseki.addon64") != nullptr;
-  if (!hdr_mod_loaded) {
-    std::wstring hdr_mod_path;
-    hdr_mod_path.resize(32768);
-    const DWORD module_path_length = GetModuleFileNameW(
-        h_module, hdr_mod_path.data(), static_cast<DWORD>(hdr_mod_path.size()));
-    hdr_mod_path.resize(module_path_length);
-    const auto directory_end = hdr_mod_path.find_last_of(L"\\/");
-    if (directory_end != std::wstring::npos) {
-      hdr_mod_path.resize(directory_end + 1);
-      hdr_mod_path += L"renodx-senkiseki.addon64";
-      if (GetFileAttributesW(hdr_mod_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        fg_proxy_blocked_reason =
-            "Load order: rename this add-on so it loads after renodx-senkiseki.addon64 (e.g. renodx-senkiseki_dlaa.addon64)";
-      }
-    }
-  }
-  // The DevKit owns the proxy event election when it loads first, so it must
-  // come after us for our module to own the host-to-proxy copy.
-  if (fg_proxy_blocked_reason.empty()) {
-    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
-    if (snapshot != INVALID_HANDLE_VALUE) {
-      MODULEENTRY32W entry = {};
-      entry.dwSize = sizeof(entry);
-      for (BOOL valid = Module32FirstW(snapshot, &entry); valid != FALSE; valid = Module32NextW(snapshot, &entry)) {
-        std::wstring module_name = entry.szModule;
-        for (auto& character : module_name) {
-          character = static_cast<wchar_t>(towlower(character));
-        }
-        if (module_name.find(L"devkit") != std::wstring::npos && module_name.ends_with(L".addon64")) {
-          fg_proxy_blocked_reason =
-              "Load order: the DevKit must load after this add-on (e.g. rename it renodx-zdevkit.addon64)";
-          break;
-        }
-      }
-      CloseHandle(snapshot);
-    }
-  }
-  if (!fg_proxy_blocked_reason.empty()) {
-    MotionReportLog(reshade::log::level::warning,
-                    (std::string("[DLAA] FG proxy disabled: ") + fg_proxy_blocked_reason).c_str());
-    return;
-  }
-  fg_proxy_started = true;
-  renodx::mods::swapchain::v2::RequireOutputDevice(
-      reshade::api::device_api::d3d11, reshade::api::device_api::d3d12, true);
-  renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
-  renodx::mods::swapchain::swap_chain_proxy_shaders = {
-      {reshade::api::device_api::d3d11,
-       {.vertex_shader = __fg_output_vertex_dx11, .pixel_shader = __fg_output_dx11}},
-      {reshade::api::device_api::d3d12,
-       {.vertex_shader = __fg_output_vertex_dx12, .pixel_shader = __fg_output_dx12}},
-  };
-  if (hdr_mod_loaded) {
-    renodx::mods::swapchain::SetUseHDR10(true);
-  } else {
-    renodx::utils::device_proxy::SetTargetFormat(reshade::api::format::r8g8b8a8_unorm);
-    renodx::utils::device_proxy::SetTargetColorSpace(reshade::api::color_space::srgb_nonlinear);
-  }
-}
-
 // ── Settings ──
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
@@ -8104,25 +7981,27 @@ renodx::utils::settings::Settings settings = {
         .on_draw = [] { return DlaaStatusDraw(); },
     },
     new renodx::utils::settings::Setting{
-        .key = "FGBackend",
-        .binding = &fg_backend_setting,
+        .key = "FGMode",
+        .binding = &senkiseki3::fg::g_mode,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 0.f,
-        .label = "Frame Generation backend",
+        .label = "Frame Generation",
         .section = "Frame Generation",
-        .tooltip = "Off: no frame generation proxy. Proxy test: presents the game through the shared D3D12 proxy without generating frames. Requires a game restart.",
-        .labels = {"Off", "Proxy test"},
+        .tooltip = "Off: the game presents normally. Presenter test: the game's finished frame is presented through the add-on's own D3D12 swapchain on a child window, and the game's own Present is skipped. No frames are generated yet.",
+        .labels = {"Off", "Presenter test"},
     },
     new renodx::utils::settings::Setting{
-        .key = "FGProxyStatus",
+        .key = "FGStatus",
         .binding = nullptr,
         .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
         .default_value = 0.f,
-        .label = "Proxy status",
+        .label = "Presenter status",
         .section = "Frame Generation",
-        .tooltip = "Startup proxy state: accessibility, which add-on owns the output encode, and the proxy target format. The DevKit's own D3D12 proxy feature registers an override handler and must stay off while Frame Generation is on.",
-        .on_draw = [] { return FgProxyStatusDraw(); },
-        .is_visible = [] { return fg_startup_backend || fg_backend_setting >= 0.5f; },
+        .tooltip = "Presenter state: presenter format, colour space and child window size, or the reason it is unavailable.",
+        .on_draw = [] {
+          ImGui::TextUnformatted(senkiseki3::fg::StatusText().c_str());
+          return false;
+        },
     },
 };
 
@@ -8830,6 +8709,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
       // skip-guard relies on it — after renodx swaps in a replacement the hash
       // no longer matches custom_shaders' keys).
       reshade::register_event<reshade::addon_event::create_pipeline>(OnCreatePipeline);
+      // Frame generation presenter: colour space at present, the per-frame frame copy and present at reshade_present,
+      // and teardown before the game swapchain goes. Nothing per draw.
+      reshade::register_event<reshade::addon_event::present>(senkiseki3::fg::OnPresent);
+      reshade::register_event<reshade::addon_event::reshade_present>(senkiseki3::fg::OnReShadePresent);
+      reshade::register_event<reshade::addon_event::destroy_swapchain>(senkiseki3::fg::OnDestroySwapchain);
 
       reshade::register_event<reshade::addon_event::present>(
           [](reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
@@ -9098,6 +8982,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
       break;
     case DLL_PROCESS_DETACH:
       senkiseki3::dlss::ShutdownDLSS();
+      senkiseki3::fg::Shutdown();
+      reshade::unregister_event<reshade::addon_event::present>(senkiseki3::fg::OnPresent);
+      reshade::unregister_event<reshade::addon_event::reshade_present>(senkiseki3::fg::OnReShadePresent);
+      reshade::unregister_event<reshade::addon_event::destroy_swapchain>(senkiseki3::fg::OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::draw>(OnDrawMaskHook);
       reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawMaskHookIndexed);
       reshade::unregister_event<reshade::addon_event::map_buffer_region>(OnMapBufferRegionProbe);
@@ -9114,15 +9002,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
       break;
   }
   renodx::utils::settings::Use(fdw_reason, &settings);
-  if (fdw_reason == DLL_PROCESS_ATTACH) {
-    StartFgProxy(h_module);
-  }
-  if (fg_proxy_started) {
-    renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
-    if (fdw_reason == DLL_PROCESS_ATTACH) {
-      MotionReportLog(reshade::log::level::info, (std::string("[DLAA] FG proxy: ") + FgProxyStatusText()).c_str());
-    }
-  }
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
   // The tail below runs for EVERY fdw_reason (DLL_THREAD_ATTACH included), so
   // the banner must be gated to process attach — otherwise it prints once per
