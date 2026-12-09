@@ -22,7 +22,9 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -39,6 +41,7 @@
 #include <include/reshade.hpp>
 
 #include "../../mods/shader.hpp"
+#include "../../utils/dlss/debug.hpp"
 #include "../../utils/path.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/shader.hpp"
@@ -1005,6 +1008,7 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
   bool dof_depth_history_valid = false;
   bool dof_depth_ready_this_frame = false;
   DlaaDeployDiag dlaa_diag;                      // deployment reason/status diagnostics
+  std::optional<renodx::utils::dlss::debug::TaggedResourceProviderHandle> tagged_provider;
 
   // ── Robust DLSS color source (Phase 3 fix) ──
   // The game's PS t0 at the FXAA draw IS the composite. Read it live so the
@@ -1183,6 +1187,9 @@ static void Destroy(reshade::api::device* dev, DeviceData* d) {
   auto dp = [&](reshade::api::pipeline& p) { if(p.handle) dev->destroy_pipeline(p); p={}; };
   auto dl = [&](reshade::api::pipeline_layout& l) { if(l.handle) dev->destroy_pipeline_layout(l); l={}; };
 
+  if (d->tagged_provider) {
+    (void)renodx::utils::dlss::debug::PublishTaggedResources(*d->tagged_provider, {});
+  }
   dv(d->velocity_srv); dv(d->velocity_uav); dr(d->velocity_texture);
   dp(d->velocity_pipeline); dl(d->velocity_layout); FreeTables(dev, d->velocity_tables);
   dv(d->effect_mask_srv); dv(d->effect_mask_rtv); dr(d->effect_mask_texture);
@@ -6109,6 +6116,9 @@ static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot) {
                            ? reshade::api::format::r32g32_float
                            : reshade::api::format::r16g16_float;
   if (d->velocity_texture.handle && d->velocity_format != vel_fmt) {
+    if (d->tagged_provider) {
+      (void)renodx::utils::dlss::debug::PublishTaggedResources(*d->tagged_provider, {});
+    }
     if (shader_injection.dlaa_debug_logging > 0.5f)
       MotionReportLog(reshade::log::level::info, "[DLAA] Velocity format change: recreating MV texture");
     if (d->velocity_srv.handle) dev->destroy_resource_view(d->velocity_srv);
@@ -6386,6 +6396,9 @@ static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot) {
         const bool size_changed = (d->dof_depth_w != w || d->dof_depth_h != h);
         if (nd && (size_changed || !d->dof_depth_uav[0] || !d->dof_depth_uav[1] ||
                    !d->dof_depth_srv[0] || !d->dof_depth_srv[1])) {
+          if (d->tagged_provider) {
+            (void)renodx::utils::dlss::debug::PublishTaggedResources(*d->tagged_provider, {});
+          }
           for (uint32_t i = 0u; i < 2u; ++i) {
             if (d->dof_depth_uav[i]) { d->dof_depth_uav[i]->Release(); d->dof_depth_uav[i] = nullptr; }
             if (d->dof_depth_srv[i]) { d->dof_depth_srv[i]->Release(); d->dof_depth_srv[i] = nullptr; }
@@ -6641,6 +6654,63 @@ static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot) {
           ngx_out = reinterpret_cast<ID3D11Resource*>(senkiseki3::dlss::ngx.output_texture.Get());
           if (dlaa_ok) {
             ++d->evals_this_frame;  // diag: count evals/present (must be 1)
+            std::array<renodx::utils::dlss::debug::TaggedResource, 7> tagged_resources = {
+                renodx::utils::dlss::debug::TaggedResource{
+                    .tag = renodx::utils::dlss::debug::Tag::SCALING_INPUT_COLOR,
+                    .resource = {reinterpret_cast<uintptr_t>(src)},
+                    .frame_index = d->frame_index,
+                    .name = "dlss-input-color",
+                },
+                renodx::utils::dlss::debug::TaggedResource{
+                    .tag = renodx::utils::dlss::debug::Tag::DEPTH,
+                    .resource = {reinterpret_cast<uintptr_t>(dep)},
+                    .frame_index = d->frame_index,
+                    .name = "dlss-depth",
+                },
+                renodx::utils::dlss::debug::TaggedResource{
+                    .tag = renodx::utils::dlss::debug::Tag::MOTION_VECTORS,
+                    .resource = d->velocity_texture,
+                    .frame_index = d->frame_index,
+                    .name = "dlss-motion-vectors",
+                },
+                renodx::utils::dlss::debug::TaggedResource{
+                    .tag = renodx::utils::dlss::debug::Tag::SCALING_OUTPUT_COLOR,
+                    .resource = {reinterpret_cast<uintptr_t>(ngx_out)},
+                    .frame_index = d->frame_index,
+                    .name = "dlss-output",
+                },
+                renodx::utils::dlss::debug::TaggedResource{
+                    .tag = renodx::utils::dlss::debug::Tag::OTHER,
+                    .resource = d->motion_texture,
+                    .frame_index = d->frame_index,
+                    .name = "per-object-motion",
+                },
+                renodx::utils::dlss::debug::TaggedResource{
+                    .tag = renodx::utils::dlss::debug::Tag::OTHER,
+                    .resource = d->effect_mask_texture,
+                    .frame_index = d->frame_index,
+                    .name = "effect-mask",
+                },
+                renodx::utils::dlss::debug::TaggedResource{
+                    .tag = renodx::utils::dlss::debug::Tag::OTHER,
+                    .resource = {(d->dof_depth_ready_this_frame
+                                      ? reinterpret_cast<uintptr_t>(d->dof_depth_tex[d->dof_depth_write_index])
+                                      : 0u)},
+                    .frame_index = d->frame_index,
+                    .name = "dof-stable-depth",
+                },
+            };
+            size_t tagged_count = 0u;
+            for (const auto resource : tagged_resources) {
+              if (resource.resource.handle == 0) continue;
+              tagged_resources[tagged_count++] = resource;
+            }
+            if (d->tagged_provider &&
+                !renodx::utils::dlss::debug::PublishTaggedResources(
+                    *d->tagged_provider, std::span(tagged_resources).first(tagged_count))) {
+              reshade::log::message(reshade::log::level::error,
+                                    "Senkiseki DLAA: could not publish diagnostic resources.");
+            }
             // DIAGNOSTIC: NGX output luma (pure 0 vs dark content) ~1 Hz.
             static int luma_log_count = 0;
             if (shader_injection.dlaa_debug_logging > 0.5f && (++luma_log_count % 60 == 0) &&
@@ -6648,6 +6718,10 @@ static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot) {
               LogNgxOutputLuma(cl, d);
             }
           } else {
+            // The eval can free the NGX output before failing; clear stale publications.
+            if (d->tagged_provider) {
+              (void)renodx::utils::dlss::debug::PublishTaggedResources(*d->tagged_provider, {});
+            }
             d->dlaa_diag.eval_fail++;
             d->dlaa_diag.eval_fail_color_res = color_identity;
             d->dlaa_diag.eval_fail_w = w;
@@ -8438,6 +8512,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(h_module)) return FALSE;
+      renodx::utils::dlss::debug::UseTaggedResources(fdw_reason);
       renodx::utils::settings::use_presets = false;
       renodx::mods::shader::force_pipeline_cloning = true;
       renodx::mods::shader::allow_multiple_push_constants = true;
@@ -8688,6 +8763,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
         if (!dev || dev->get_api() != reshade::api::device_api::d3d11) return;
         auto* d = dev->create_private_data<DeviceData>();
         g_dlaa_diag_device = d;
+        d->tagged_provider = renodx::utils::dlss::debug::RegisterTaggedResourceProvider(dev, "senkiseki-dlaa");
+        if (!d->tagged_provider) {
+          reshade::log::message(reshade::log::level::error,
+                                "Senkiseki DLAA: could not register diagnostic resources.");
+        }
         // HDR-mod detection selects the pre-tone-map injection path in Auto mode.
         d->hdr_detected = GetModuleHandleA("renodx-senkiseki.addon64") != nullptr;
         MotionReportLog(reshade::log::level::info,
@@ -8705,6 +8785,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
           if (g_dlaa_diag_device == d) g_dlaa_diag_device = nullptr;
           if (senkiseki3::fg::g_hook_fg == &d->fg) senkiseki3::fg::g_hook_fg = nullptr;
           senkiseki3::fg::FgProxyRelease(&d->fg);
+          if (d->tagged_provider) {
+            renodx::utils::dlss::debug::UnregisterTaggedResourceProvider(*d->tagged_provider);
+            d->tagged_provider.reset();
+          }
           Destroy(dev, d);
           dev->destroy_private_data<DeviceData>();
         }
@@ -8723,6 +8807,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
       reshade::unregister_event<reshade::addon_event::copy_resource>(OnCopyResourceInvalidate);
       reshade::unregister_event<reshade::addon_event::create_pipeline>(OnCreatePipeline);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchainFg);
+      renodx::utils::dlss::debug::UseTaggedResources(fdw_reason);
       reshade::unregister_addon(h_module);
       break;
   }
