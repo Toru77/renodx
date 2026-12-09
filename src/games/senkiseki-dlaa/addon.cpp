@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2026
  * SPDX-License-Identifier: MIT
  *
@@ -49,7 +49,6 @@
 #include "../../utils/state.hpp"
 #include "./dlss/dlss.hpp"
 #include "./dxbc_patch.hpp"
-#include "./fg/fg_proxy.hpp"
 #include "./shared.h"
 
 namespace {
@@ -74,97 +73,6 @@ ShaderInjectData shader_injection = {
     .dlaa_hdr_inject = 0.f,
     .dlaa_hdr_float_out = 0.f,
 };
-
-static float g_fg_enabled = 0.f;
-static float g_fg_proxy_spike = 0.f;
-static float g_fg_log_status = 0.f;
-static float g_fg_state = 0.f;
-static float g_fg_proxy_state = 0.f;
-static float g_fg_sl_state = 0.f;
-static float g_fg_support_state = 0.f;
-static float g_fg_multiplier = 0.f;
-static float g_fg_gen_frames = 0.f;
-static float g_fg_present_fps = 0.f;
-static float g_fg_game_fps = 0.f;
-static float g_fg_status_code = 0.f;
-static float g_fg_page = 0.f;
-
-static const char* FgStateText() {
-  switch ((int)g_fg_state) {
-    case 0: return "Off";
-    case 1: return "Disabled (requires DLAA + Composite)";
-    case 2: return "Initializing";
-    case 3: return "Ready";
-    case 4: return "Active";
-    default: return "Error";
-  }
-}
-
-static const char* FgProxyStateText() {
-  switch ((int)g_fg_proxy_state) {
-    case 0: return "Off";
-    case 1: return "Initializing";
-    case 2: return "Ready";
-    default: return "Error";
-  }
-}
-
-static const char* FgSlStateText() {
-  switch ((int)g_fg_sl_state) {
-    case 0: return "Not loaded";
-    case 1: return "Loading";
-    case 2: return "Initialized";
-    default: return "Error";
-  }
-}
-
-static const char* FgSupportStateText() {
-  switch ((int)g_fg_support_state) {
-    case 0: return "Unknown";
-    case 1: return "Unsupported";
-    case 2: return "Supported";
-    case 3: return "Ready";
-    default: return "Active";
-  }
-}
-
-static const char* FgReasonText() {
-  switch ((int)g_fg_status_code) {
-    case 0: return "none";
-    case 2: return "DLAA must be enabled";
-    case 3: return "Composite inject mode required";
-    case 20: return "proxy ready, Streamline integration pending";
-    case -1: return "DirectX loader unavailable";
-    case -2: return "game adapter query failed";
-    case -3: return "D3D12 device creation failed";
-    case -4: return "proxy command queue creation failed";
-    case -5: return "proxy fence creation failed";
-    case -6: return "proxy fence event creation failed";
-    case -10: return "shared texture creation failed";
-    case -11: return "shared handle creation failed";
-    case -12: return "D3D12 shared open failed";
-    case -13: return "proxy copy setup failed";
-    case -14: return "shared sync timeout";
-    case -15: return "proxy device removed";
-    case -16: return "backbuffer format not supported";
-    case -17: return "HDR mod must be off for the proxy spike";
-    case -18: return "Present hook install failed";
-    default: return "see ReShade.log";
-  }
-}
-
-static bool FgStatusDraw() {
-  ImGui::Text("FG: %s", FgStateText());
-  ImGui::Text("Proxy: %s", FgProxyStateText());
-  ImGui::Text("Streamline: %s", FgSlStateText());
-  ImGui::Text("DLSS FG: %s", FgSupportStateText());
-  ImGui::Text("Multiplier: %.1f  Generated: %.0f", (double)g_fg_multiplier,
-              (double)g_fg_gen_frames);
-  ImGui::Text("Present FPS: %.1f  Game FPS: %.1f", (double)g_fg_present_fps,
-              (double)g_fg_game_fps);
-  ImGui::Text("Status code: %.0f (%s)", (double)g_fg_status_code, FgReasonText());
-  return false;
-}
 
 // ── Phase B isolation toggles (addon-side floats, NOT in ShaderInjectData —
 // adding fields there would resize the injected cbuffer and break the PS). ──
@@ -834,7 +742,6 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
   std::unordered_map<uint64_t, void*> bone_root_pending_map;
   uint64_t bone_snap_serial = 0u;
   bool skinned_po_motion_valid = true;
-  senkiseki3::fg::FgRuntime fg;
   ID3D11ShaderResourceView* last_bound_bone_srv[kBoneSlots] = {};  // our bound SRVs (is-ours check)
   bool bound_real_prev_bones = false;                              // this draw bound a real per-instance snapshot (vs identity)
 
@@ -7274,61 +7181,6 @@ static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot) {
 // ── Settings ──
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
-        .key = "DLAAFGPage",
-        .binding = &g_fg_page,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Page",
-        .section = "",
-        .tooltip = "Switch the settings page. DLAA: all existing DLAA settings. Frame Generation: FG controls and live status.",
-        .labels = {"DLAA", "Frame Generation"},
-    },
-    new renodx::utils::settings::Setting{
-        .key = "FGEnabled",
-        .binding = &g_fg_enabled,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "Frame Generation",
-        .section = "Frame Generation",
-        .tooltip = "DLSS Frame Generation master switch (Stage 0: proxy bring-up only, no generated frames yet). Requires DLAA enabled and Composite inject mode because FG consumes the post-DLAA HUD-less composite. Unavailable otherwise.",
-        .labels = {"Off", "On"},
-        .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f && (int)shader_injection.dlaa_hdr_inject != 1; },
-        .is_visible = [] { return g_fg_page > 0.5f; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "FGProxySpike",
-        .binding = &g_fg_proxy_spike,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "Proxy spike (dev)",
-        .section = "Frame Generation",
-        .tooltip = "Stage 0 diagnostic: exercise the DX12 proxy device and DX11->DX12 shared-frame sync without Streamline. Game presentation is unchanged. Default off.",
-        .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page > 0.5f; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "FGLogStatus",
-        .binding = &g_fg_log_status,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "Status logging",
-        .section = "Frame Generation",
-        .tooltip = "Log FG proxy/Streamline state transitions and the 1 Hz spike summary. Default off.",
-        .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page > 0.5f; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "FGStatus",
-        .binding = nullptr,
-        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
-        .default_value = 0.f,
-        .label = "Status",
-        .section = "Frame Generation",
-        .tooltip = "Live FG pipeline status.",
-        .on_draw = [] { return FgStatusDraw(); },
-        .is_visible = [] { return g_fg_page > 0.5f; },
-    },
-    new renodx::utils::settings::Setting{
         .key = "DLAAEnabled",
         .binding = &shader_injection.dlaa_enabled,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -7337,7 +7189,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "Off: no anti-aliasing (FXAA pass skipped, native copy). FXAA: the game's original FXAA (no replacement). DLAA: NVIDIA DLAA (requires nvngx_dlss.dll).",
         .labels = {"Off", "FXAA", "DLAA"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPreset",
@@ -7348,7 +7199,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .labels = {"Default", "F-CNN", "J-T1", "K-T1", "L-T2", "M-T2"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAJitter",
@@ -7359,7 +7209,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAZeroMV",
@@ -7371,7 +7220,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Forces all motion vectors to 0. A/B: if image looks similar, MVs aren't helping; if worse, MVs contribute useful info.",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAMVThreshold",
@@ -7385,7 +7233,6 @@ renodx::utils::settings::Settings settings = {
         .max = 5.f,
         .format = "%.2f",
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPerObjectMVThreshold",
@@ -7399,7 +7246,6 @@ renodx::utils::settings::Settings settings = {
         .max = 5.f,
         .format = "%.2f",
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAVelocityFormat",
@@ -7411,7 +7257,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "MV texture precision A/B: r16g16_float (16-bit, default) vs r32g32_float (32-bit). 32-bit costs a little bandwidth; 16-bit is already exact for pixel-space MVs up to 2048px.",
         .labels = {"16-bit (r16g16)", "32-bit (r32g32)"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAExcludeEffects",
@@ -7423,7 +7268,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Masks particles/effects out of DLAA: they get an off-screen motion vector so DLSS falls back to the current frame (no temporal shimmer/ghosting).",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAADepthSource",
@@ -7435,7 +7279,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Which pass's depth DLAA uses. Auto = last full-res depth push (may be wrong). Pick the one that shows a real depth map in MV Debug=Depth. See scan log.",
         .labels = {"Auto", "0x0E83E74E", "0x55D61207", "0x322E20D4"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAForceReset",
@@ -7447,7 +7290,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Forces NGX InReset=1 every frame (no temporal accumulation). A/B test: if identical to Off, history is already disabled.",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPerObjectMotion",
@@ -7459,7 +7301,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Camera Only: camera reprojection MVs only. Per-Object: patched character VSs re-skin with the PREVIOUS frame's per-character bone matrices and provide the object delta to the selected motion transport. Prev-Bone: same mechanism reserved for the deeper prev-bone debug view. Requires Phase B bind mode (NoBind/Minimal off) and a restart.",
         .labels = {"Camera Only", "Per-Object", "Prev-Bone"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAVelocityScale",
@@ -7472,7 +7313,6 @@ renodx::utils::settings::Settings settings = {
         .max = 5.f,
         .format = "%.2f",
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAADebugView",
@@ -7483,7 +7323,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .labels = {"Off", "HSV", "Arrows", "Magnitude", "Reproj", "Depth"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAADebugScale",
@@ -7496,7 +7335,6 @@ renodx::utils::settings::Settings settings = {
         .max = 200.f,
         .format = "%.0f",
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f && shader_injection.dlaa_debug_view >= 1.f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAFlagIsHDR",
@@ -7507,7 +7345,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAFlagDepthInverted",
@@ -7518,7 +7355,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAFlagAutoExposure",
@@ -7529,7 +7365,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAHdrInject",
@@ -7541,7 +7376,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Where DLAA runs the DLSS pass. Auto: runs at the final_blending draw (raw untonemapped scene) when the HDR mod (renodx-senkiseki.addon64) is loaded, so the HDR mod tone maps the DLAA'd image itself. Pre-ToneMap: force that path. Composite: run DLSS on the finished composite at FXAA (post-DOF/post-tonemap); with the HDR mod the FXAA draw runs on the DLAA output so the HDR swapchain stays fed.",
         .labels = {"Auto", "Pre-ToneMap", "Composite"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAADofStableDepth",
@@ -7553,7 +7387,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Pre-ToneMap only. Feeds the game's depth-of-field blend a temporally stabilized depth so the sharp/blurred edge does not flicker with the DLAA jitter.",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAHdrFloatOut",
@@ -7565,7 +7398,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Makes the DLSS output texture r16g16b16a16_float instead of r8g8b8a8. The 8-bit UNORM output clamps highlight values before the HDR mod's tone map / swapchain proxy can recover them (clipping/banding). Float preserves the range and applies on BOTH Pre-ToneMap and Composite when the HDR mod is loaded; without the HDR mod, Composite stays 8-bit. Recreates the DLSS feature once on toggle.",
         .labels = {"Off (8-bit)", "On (r16 float)"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAADebugLogging",
@@ -7575,7 +7407,6 @@ renodx::utils::settings::Settings settings = {
         .label = "Debug Logging",
         .section = "Antialiasing",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhase0Logging",
@@ -7586,7 +7417,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "Prev-pose feasibility probe (bone-buffer SRV pushes at vertex t0, per-object VS skinned/world detection, buffer handle reuse, and vertex-buffer BindFlags to detect GPU-skinned UAV buffers for the Luma-style prev-vertex capture). Kept SEPARATE from Debug Logging so bone logs aren't buried in general spam.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseBDebugLogging",
@@ -7597,7 +7427,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "Isolates the Phase B generic VS patch + per-object motion logs (patched-VS bind, prevVP/prev-bone/prev-World slots, motion RTV append/skip, and the patched-draw output-merger state) from the general Debug Logging spam. Turn this ON with Debug Logging OFF to see ONLY the Phase B / motion machinery.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseBVelDebug",
@@ -7608,7 +7437,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "Diagnostic: make the patched VS encode a RAW NDC component instead of the prevNDC-curNDC delta, so the motionBuf readback reveals whether the injected cur/prev skin NDC is sane (character at screen center -> zeroVel) or NaN (all-zeros -> the injected skin is broken). 0=normal delta, 1=curNDC.x, 2=prevNDC.x, 3=curNDC.y, 4=prevNDC.y, 5=RAW DELTA with a wide +-4 NDC range (zeroVel => delta~0, pos/neg => real finite delta, noData => delta NaN), 6=BOTH skins in one code (Ix=curNDC.x, Iy=prevNDC.x) so a single motionBuf center readback shows which skin is displaced, 7=FULL-RESOLUTION (1px) scan of the motion buffer: counts EVERY non-zeroVel pixel and lists the largest decoded deltas with locations (the 4px readback hides scattered large-delta pixels -> random HSV spots at still). Restart-gated (read at shader patch time).",
         .labels = {"Off", "Cur NDC X", "Prev NDC X", "Cur NDC Y", "Prev NDC Y", "Raw Delta (wide)", "CurX + PrevX", "Full-Resolution Scan"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseBVelFullMV",
@@ -7619,7 +7447,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "Full-MV A/B: On (DEFAULT) = the patched VS encodes the COMPLETE screen-space motion (prevBone x previous VP - curBone x current VP) directly — the exact MV DLAA expects, no decomposition. Off = object-only delta (curVP for both skins; the compute adds the object delta onto the depth-reprojected camera path), which has a camera x object cross-term error that makes the per-object MVs wrong and the character shake/jitter when both the camera and the character move (chase cam + walking). Requires a restart (read at shader patch time).",
         .labels = {"Object-only", "Full-MV"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseBVelFrameDump",
@@ -7629,7 +7456,6 @@ renodx::utils::settings::Settings settings = {
         .label = "Phase B Velocity Frame Burst (diagnostic)",
         .section = "Antialiasing",
         .tooltip = "Diagnostic: set to N (e.g. 90) to decode the per-object delta (px) at the alpha-box center EVERY frame for N frames and log it. The 1/sec motionBuf readback classifies the delta into bands and its zeroVel band hides deltas up to several px, so an oscillating per-object delta reads as 'clean' while the HSV debug view shows the character covered in changing colors. The burst reveals the exact temporal pattern: smooth small sine at still = real idle motion; alternating 0/large or random garbage = stale/wrong prev snapshot. Stand still ~2s then walk ~2s, then paste the [DLAA] burst lines. Auto-resets to 0 when done.",
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseBBurstFrames",
@@ -7642,7 +7468,6 @@ renodx::utils::settings::Settings settings = {
         .min = 1.f,
         .max = 600.f,
         .format = "%.0f",
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     // ROOT-CAUSE fixes (A/B, live — test each separately):
     new renodx::utils::settings::Setting{
@@ -7655,7 +7480,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Root-cause fix 1: when the ViewProjection is unchanged (max |prevVP-curVP| < 1e-4), SKIP the depth reprojection (prevPx = current pixel). At a still camera the reprojection is a mathematical identity that only injects float round-trip noise (~0.01-0.02px on the near character) — the yellow/purple HSV spots. With this ON, static velocity is exactly 0 at the source (no threshold involved). Test SEPARATELY from DLAAPhaseObjectDeltaDirect.",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseObjectDeltaDirect",
@@ -7667,7 +7491,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Character pixels use the exact jitter-corrected per-object delta directly (sub-0.2px values are snapped to zero), rather than the old 12..20px confidence blend that discarded normal low-speed character motion. Full-MV: the delta is the complete screen-space motion. Object-only: it is added to the camera path.",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseBStrictPrev",
@@ -7679,7 +7502,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Root-cause fix 3: only use a prev-bone snapshot when it is EXACTLY 1 frame old. Default (Off) allows a 2-frame-old prev, whose 2-frame accumulated delta intermittently crosses the 12px confidence gate -> the flashing yellow/purple HSV regions on intermittently-drawn parts (and wrong-magnitude MVs that poison DLSS when they move). On = anything stale is forced to prev=cur (delta 0, camera path): every-frame parts keep their constant real MV, intermittent parts go stable. Live (no restart).",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseObjectDepthTest",
@@ -7691,7 +7513,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Reject stale per-object MVs where the character is occluded. The patched Phase E PS stores the character's clip z/w in the motion target; the velocity compute only uses the object MV when that matches the captured scene depth (within DLAAPhaseObjectDepthEps). A mismatch means a later-drawn surface (e.g. a wall) covers the character, so the compute falls back to the correct camera MV of the visible surface. Fixes occluded characters smearing their motion onto foreground geometry. Live.",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseObjectDepthEps",
@@ -7705,7 +7526,6 @@ renodx::utils::settings::Settings settings = {
         .max = 0.1f,
         .format = "%.5f",
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     // Character motion diagnostics and copyable report.
     new renodx::utils::settings::Setting{
@@ -7725,7 +7545,6 @@ renodx::utils::settings::Settings settings = {
             g_character_motion_report.dropped = 0;
             ++g_character_report_generation;
           } },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAWeaponMotionDebug",
@@ -7744,7 +7563,6 @@ renodx::utils::settings::Settings settings = {
             g_weapon_motion_report.dropped = 0;
             ++g_character_report_generation;
           } },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAACopyCharacterMotionReport",
@@ -7799,7 +7617,6 @@ renodx::utils::settings::Settings settings = {
             ImGui::SetClipboardText(report.c_str());
           }
           return false; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     // Phase B generic-patch isolation (crash bisection).
     new renodx::utils::settings::Setting{
@@ -7811,7 +7628,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "Generic DXBC patcher: adds prev-bone re-skin + prevVP to every skinned VS at pipeline creation (per-object motion MVs without per-shader HLSL).",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseE",
@@ -7822,7 +7638,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "Generic dedicated motion target: Phase B writes the raw object delta into existing TEXCOORD10.xy. Phase E classifies PSs structurally, but keeps their original bytecode at creation; it lazily creates/binds a patched twin only for a live patched-VS + exact three-RT G-buffer draw, then restores the original PS before every other draw. Requires restart.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseWRigidWeapon",
@@ -7834,7 +7649,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Patch weapon/accessory rigid objects (LightDirForChar) with per-object motion. Off = these objects are NOT patched and fall back to camera (depth-reprojected) MVs only. Requires restart (read at shader patch time).",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseWRigidItem",
@@ -7846,7 +7660,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Patch rim-lit held-item rigid objects like books/torches (RimLitColor + WorldViewProjection) with per-object motion. Off = these objects are NOT patched and fall back to camera (depth-reprojected) MVs only. Requires restart (read at shader patch time).",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseWItemDump",
@@ -7858,7 +7671,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Diagnostic: dump ORIGINAL + PATCHED VS bytecode for rigid ITEMS only (books/torches, RimLitColor + WorldViewProjection) to renodx-dev/dump/phasew/ and append each rigid-item draw to phasew/item.log. Use to isolate a hang caused by patching held items. Requires restart.",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseDepthConsistency",
@@ -7870,7 +7682,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Previous-depth validation: compare the reprojected previous pixel's predicted depth against the previous frame's captured depth. A mismatch (disocclusion, or a moving surface like a held item) marks the pixel invalid so DLSS falls back to the current frame instead of smearing. Live.",
         .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseDepthConsistencyEps",
@@ -7884,7 +7695,6 @@ renodx::utils::settings::Settings settings = {
         .max = 0.2f,
         .format = "%.4f",
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseDepthConsistencySoft",
@@ -7898,7 +7708,6 @@ renodx::utils::settings::Settings settings = {
         .max = 0.2f,
         .format = "%.4f",
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     // ── Shake-isolation diagnostics ──
     new renodx::utils::settings::Setting{
@@ -7910,7 +7719,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "DIAGNOSTIC: per-object jitter subtraction in the velocity shader A/B (Test A/B with MVJittered off). Off: if the character STOPS shaking, the character was never jittered (we were over-subtracting); if it still shakes, the character IS jittered and compensation isn't the cause.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAPhaseBDump",
@@ -7921,7 +7729,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "Write every patched VS's original + patched bytecode (0x<hash>.cso / 0x<new>.patched.cso) and a per-draw crash trace (drawtrace.log) to renodx-dev/dump/phaseb/. The LAST drawtrace line before a GPU TDR identifies the crashing draw.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     // ── CPU optimizations (A/B, live — enable ONE at a time against baseline) ──
     new renodx::utils::settings::Setting{
@@ -7933,7 +7740,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "CPU opt 1: at present, only CopyResource(cur->prev) for prev-bone snapshots whose instance was drawn this frame. An undrawn snap's cur is byte-identical to its last capture, so the copy is a no-op — this removes hundreds of D3D11 copy commands per present with no content change. Live.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAOptBindCaptureOnly",
@@ -7944,7 +7750,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "CPU opt 2: only run the per-instance prev-bone capture in MaybeBindPatchedVs on draws whose PS actually consumes the velocity encode (velocity-compatible packer PS). Depth/outline/low-res patched draws bind the identity placeholder instead (the encode is dropped there), saving the key COM queries + a full-bone-buffer CopyResource on every patched draw. Live.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAOptDepthCache",
@@ -7955,7 +7760,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "CPU opt 4: cache the _Globals buffer size at upload time (skips get_resource_desc per draw for tracked buffers). Live.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAOptSharedState",
@@ -7966,7 +7770,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "CPU opt 5: query GetCurrentState ONCE per draw in the draw hook and share the VS/PS hashes across all per-draw helpers, instead of ~6 redundant state lookups per draw. Live.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAOptDescCache",
@@ -7977,7 +7780,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "CPU opt 6: OnPushDescriptorsCapture caches view handles already classified as NOT depth-format, so repeated t0/t1 pushes of the same material/color texture skip get_resource_from_view + get_resource_desc. Persistent (resource formats don't change). Live.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAOptRecMap",
@@ -7988,7 +7790,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "CPU opt 7: FindGlobalsRec uses a handle->index map instead of a linear scan over up to 128 _Globals buffer records on every upload/draw lookup. Live.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAOptJitterWriteSkip",
@@ -7999,7 +7800,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "CPU opt 8: skip the draw-time 64-byte _Globals jitter write when this buffer has not been re-uploaded since our last write this frame (upload_seq tracking; Map/Unmap invalidates). Behavior-preserving: the same bytes are already in place. Live.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAOptColorCache",
@@ -8010,7 +7810,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "CPU opt 10: cache view -> resource for the t0 color capture (views map to one immutable resource; entries are dropped on destroy_resource_view). Removes get_resource_from_view from every repeated t0 SRV push. Live.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAOptRtCache",
@@ -8021,7 +7820,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "CPU opt 12: OnBindRenderTargets resolves RTV0's resource only when the view handle changes (cached, invalidated on destroy_resource_view). Live.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAOptPsTwinTrack",
@@ -8032,7 +7830,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "CPU opt 13 (A/B, default OFF): track whether the game rebound its PS since our Phase E twin swap (bind_pipeline event) so Ensure/RestorePhaseEPixelShader skip PSGetShader in steady state. Falls back to the proven query path on any doubt. If per-object MVs break with this ON, turn it OFF. Live.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAOptMotionRtvCache",
@@ -8043,7 +7840,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "CPU opt 14: MaybeAppendMotionRtvStrict caches the live three-RTV G-buffer compatibility verdict (RTV descriptors are immutable; invalidated when one of the cached views is destroyed) instead of re-querying descs/resources on every character draw. Live.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAACpuProfile",
@@ -8054,7 +7850,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "Diagnostic: while DLAA mode is active, record QueryPerformanceCounter time per hook site (draw and its sub-timers, restore, vp-write, bind-vs, bind-rigid, motion-rtv, push-desc, bind-rt, buf-update, run-dlaa, present) for the last 30 frames. Nothing is written to the log; use Copy Report below. Live.",
         .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAACpuProfileReport",
@@ -8172,7 +7967,7 @@ renodx::utils::settings::Settings settings = {
           }
           return false;
         },
-        .is_visible = [] { return g_fg_page < 0.5f && g_cpu_profile > 0.5f; },
+        .is_visible = [] { return g_cpu_profile > 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAStatus",
@@ -8183,236 +7978,8 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "Live DLAA deployment status: which gate is blocking and which inputs were captured.",
         .on_draw = [] { return DlaaStatusDraw(); },
-        .is_visible = [] { return g_fg_page < 0.5f; },
     },
 };
-
-static void FgUpdateStatus(DeviceData* d) {
-  if (!d) return;
-  const bool dlaa_on = shader_injection.dlaa_enabled > 1.5f;
-  const int mode = (int)shader_injection.dlaa_hdr_inject;
-  const bool composite = (mode == 2) || (mode == 0 && !d->hdr_detected);
-  const bool want = g_fg_enabled > 0.5f || g_fg_proxy_spike > 0.5f;
-  float code = 0.f;
-  if (g_fg_enabled < 0.5f) {
-    g_fg_state = 0.f;
-  } else if (!dlaa_on) {
-    g_fg_state = 1.f;
-    code = 2.f;
-  } else if (!composite) {
-    g_fg_state = 1.f;
-    code = 3.f;
-  } else if (!d->fg.device) {
-    g_fg_state = 2.f;
-    code = (float)d->fg.proxy_code;
-  } else {
-    g_fg_state = 2.f;
-    code = 20.f;
-  }
-  if (!want) {
-    g_fg_proxy_state = 0.f;
-  } else if (d->fg.device) {
-    g_fg_proxy_state = 2.f;
-  } else {
-    g_fg_proxy_state = d->fg.proxy_code < 0 ? 3.f : 1.f;
-  }
-  if (code == 0.f && d->fg.proxy_code < 0) code = (float)d->fg.proxy_code;
-  if (g_fg_proxy_spike > 0.5f && d->hdr_detected) code = -17.f;
-  g_fg_status_code = code;
-  g_fg_sl_state = 0.f;
-  g_fg_support_state = 0.f;
-  g_fg_multiplier = 0.f;
-  g_fg_gen_frames = 0.f;
-  g_fg_present_fps = 0.f;
-}
-
-static void FgPresentTick(reshade::api::device* dev, reshade::api::command_queue* queue,
-                          reshade::api::swapchain* swapchain, DeviceData* d) {
-  if (!dev || !queue || !swapchain || !d) return;
-  auto* fg = &d->fg;
-  fg->tick_count++;
-  static thread_local std::chrono::steady_clock::time_point last_t{};
-  const auto now = std::chrono::steady_clock::now();
-  if (last_t.time_since_epoch().count() != 0) {
-    const double dt = std::chrono::duration<double, std::milli>(now - last_t).count();
-    if (dt > 0.0 && dt < 1000.0) {
-      const double inst = 1000.0 / dt;
-      fg->fps_ema = fg->fps_ema > 0.0 ? fg->fps_ema * 0.95 + inst * 0.05 : inst;
-    }
-  }
-  last_t = now;
-  const bool spike_want = g_fg_proxy_spike > 0.5f;
-  const bool hdr_blocks = d->hdr_detected;
-  if (spike_want && hdr_blocks && g_fg_log_status > 0.5f) {
-    LogThrottled("fg-hdr-block", reshade::log::level::info, 1u, 300u,
-                 "[DLAA] FG proxy: spike disabled while HDR mod active");
-  }
-  fg->spike_on = spike_want && !hdr_blocks;
-  if (fg->spike_on && !fg->prev_spike_on) {
-    fg->swap_latched = false;
-    fg->swap_step = 0;
-    fg->hook_install_latched = false;
-    fg->hook_fail_count = 0u;
-  }
-  if (!fg->spike_on && fg->prev_spike_on) {
-    fg->hook_fatal = false;
-    fg->proxy_pattern = true;
-    fg->pattern_ok = 0u;
-    senkiseki3::fg::FgProxyTeardown(fg);
-  }
-  fg->prev_spike_on = fg->spike_on;
-  const bool want = g_fg_enabled > 0.5f || spike_want;
-  if (want && !fg->device && fg->tick_count - fg->last_ensure_tick >= 60u) {
-    fg->last_ensure_tick = fg->tick_count;
-    auto* nd = reinterpret_cast<ID3D11Device*>(dev->get_native());
-    if (nd) senkiseki3::fg::FgProxyEnsure(nd, fg);
-  }
-  if (fg->spike_on && fg->device && !fg->hook_fatal) {
-    HWND hwnd = (HWND)swapchain->get_hwnd();
-    RECT r = {};
-    uint32_t cw = 0u, ch = 0u;
-    if (hwnd && GetClientRect(hwnd, &r) && r.right > r.left && r.bottom > r.top) {
-      cw = (uint32_t)(r.right - r.left);
-      ch = (uint32_t)(r.bottom - r.top);
-    }
-    if (cw >= 64u && ch >= 64u) {
-      if (senkiseki3::fg::FgProxySwapEnsure(fg, hwnd, cw, ch)) {
-        if (senkiseki3::fg::FgHookEnsure(fg)) senkiseki3::fg::FgHookEvaluateLock(fg);
-      } else {
-        const int chr = senkiseki3::fg::FgSwapConsume(fg);
-        if (chr == 0) {
-          char sline[192];
-          snprintf(sline, sizeof(sline),
-                   "[DLAA] FG proxy: swapchain ready %ux%u factory=%d variant=%d", cw, ch,
-                   fg->swap_req_factory, fg->swap_req_variant);
-          MotionReportLog(reshade::log::level::info, sline);
-        } else if (chr != 1) {
-          char eline[192];
-          snprintf(eline, sizeof(eline),
-                   "[DLAA] FG proxy: swapchain attempt factory=%d variant=%d hr=0x%08X",
-                   fg->swap_req_factory, fg->swap_req_variant, (unsigned int)chr);
-          MotionReportLog(reshade::log::level::warning, eline);
-          fg->swap_step++;
-          if (fg->swap_step > 5) {
-            fg->swap_latched = true;
-            MotionReportLog(reshade::log::level::error,
-                            "[DLAA] FG proxy: swap creation latched off until retoggled");
-          }
-        }
-      }
-    }
-    const reshade::api::resource bb = swapchain->get_current_back_buffer();
-    const reshade::api::resource_desc bd = dev->get_resource_desc(bb);
-    if (bd.type == reshade::api::resource_type::texture_2d) {
-      fg->tick_bb = reinterpret_cast<ID3D11Resource*>(bb.handle);
-      fg->tick_fmt = (DXGI_FORMAT)bd.texture.format;
-      fg->tick_w = bd.texture.width;
-      fg->tick_h = bd.texture.height;
-      fg->tick_seq++;
-    } else {
-      fg->tick_bb = nullptr;
-    }
-  } else {
-    fg->tick_bb = nullptr;
-  }
-  if (fg->spike_on && fg->device && !fg->game_locked && fg->tick_count % 30u == 0u) {
-    const reshade::api::resource bb = swapchain->get_current_back_buffer();
-    const reshade::api::resource_desc bd = dev->get_resource_desc(bb);
-    const DXGI_FORMAT bfmt = (DXGI_FORMAT)bd.texture.format;
-    if (bd.type == reshade::api::resource_type::texture_2d && bd.texture.width >= 64u &&
-        bd.texture.height >= 64u && senkiseki3::fg::FgFormatSupported(bfmt)) {
-      auto* nd = reinterpret_cast<ID3D11Device*>(dev->get_native());
-      auto* pcmd = queue->get_immediate_command_list();
-      auto* nctx = pcmd ? reinterpret_cast<ID3D11DeviceContext*>(pcmd->get_native()) : nullptr;
-      if (nd && nctx &&
-          senkiseki3::fg::FgSharedEnsure(nd, fg, bd.texture.width, bd.texture.height, bfmt)) {
-        ID3D11Resource* src = reinterpret_cast<ID3D11Resource*>(bb.handle);
-        double ms = 0.0;
-        const int rc = senkiseki3::fg::FgSharedTest(nd, nctx, src, fg, &ms);
-        if (rc == 0) {
-          fg->last_test_ms = ms;
-          if (g_fg_log_status > 0.5f && fg->frames_tested % 2u == 0u) {
-            char sline[256];
-            snprintf(sline, sizeof(sline),
-                     "[DLAA] FG proxy: spike frames=%llu test=%.3fms fence=%llu suppressed=%llu proxy=%llu dropped=%llu occluded=%llu %s",
-                     (unsigned long long)fg->frames_tested, ms,
-                     (unsigned long long)fg->fence_value, (unsigned long long)fg->suppressed,
-                     (unsigned long long)fg->proxy_presents, (unsigned long long)fg->dropped,
-                     (unsigned long long)fg->occluded, fg->proxy_pattern ? "pattern" : "real");
-            MotionReportLog(reshade::log::level::info, sline);
-          }
-        } else if (rc != fg->last_test_code) {
-          char eline[192];
-          snprintf(eline, sizeof(eline), "[DLAA] FG proxy: spike test failed code=%d", rc);
-          MotionReportLog(reshade::log::level::warning, eline);
-        }
-        fg->last_test_code = rc;
-      }
-    } else if (g_fg_log_status > 0.5f) {
-      LogThrottled(ThrottleKey("fg-skip", (uint32_t)bd.texture.format, bd.texture.width,
-                               bd.texture.height)
-                       .c_str(),
-                   reshade::log::level::info, 1u, 300u,
-                   "[DLAA] FG proxy: spike skipped, backbuffer fmt=%d %ux%u",
-                   (int)bd.texture.format, bd.texture.width, bd.texture.height);
-    }
-  }
-  if (fg->tick_count - fg->fps_pub_tick >= 15u) {
-    fg->fps_pub_tick = fg->tick_count;
-    g_fg_game_fps = (float)fg->fps_ema;
-    static thread_local std::chrono::steady_clock::time_point pub_t{};
-    static thread_local uint64_t pub_p = 0u;
-    if (pub_t.time_since_epoch().count() != 0) {
-      const double dt = std::chrono::duration<double, std::milli>(now - pub_t).count();
-      if (dt > 0.0)
-        g_fg_present_fps = (float)((fg->proxy_presents - pub_p) * 1000.0 / dt);
-    }
-    pub_t = now;
-    pub_p = fg->proxy_presents;
-    FgUpdateStatus(d);
-  }
-}
-
-static thread_local bool in_init_swap = false;
-
-static void OnInitSwapchainFg(reshade::api::swapchain* swapchain, bool resize) {
-  (void)resize;
-  if (in_init_swap) return;
-  if (g_fg_proxy_spike < 0.5f || !swapchain) return;
-  auto* dev = swapchain->get_device();
-  if (!dev || dev->get_api() != reshade::api::device_api::d3d11) return;
-  auto* d = dev->get_private_data<DeviceData>();
-  if (!d || d->hdr_detected) return;
-  auto* fg = &d->fg;
-  if (fg->proxy_swap || fg->hook_fatal || fg->swap_latched) return;
-  if (!fg->device) {
-    auto* nd = reinterpret_cast<ID3D11Device*>(dev->get_native());
-    if (nd) senkiseki3::fg::FgProxyEnsure(nd, fg);
-  }
-  if (!fg->device) return;
-  const reshade::api::resource_desc bbd =
-      dev->get_resource_desc(swapchain->get_current_back_buffer());
-  if (bbd.type != reshade::api::resource_type::texture_2d) return;
-  const uint32_t w = bbd.texture.width;
-  const uint32_t h = bbd.texture.height;
-  if (w < 64u || h < 64u) return;
-  HWND hwnd = (HWND)swapchain->get_hwnd();
-  if (!hwnd) return;
-  char line[192];
-  snprintf(line, sizeof(line), "[DLAA] FG proxy: init_swapchain attempt %ux%u", w, h);
-  MotionReportLog(reshade::log::level::info, line);
-  in_init_swap = true;
-  HRESULT hr = senkiseki3::fg::FgSwapCreateSync(fg, hwnd, w, h, 2, 0);
-  in_init_swap = false;
-  if (SUCCEEDED(hr) && fg->proxy_swap) {
-    snprintf(line, sizeof(line), "[DLAA] FG proxy: swapchain ready %ux%u init-event", w, h);
-    MotionReportLog(reshade::log::level::info, line);
-  } else {
-    snprintf(line, sizeof(line), "[DLAA] FG proxy: init_swapchain attempt hr=0x%08X",
-             (unsigned int)hr);
-    MotionReportLog(reshade::log::level::warning, line);
-  }
-}
 
 // ── Draw hook: FXAA pass (0x96BB8CFF) ──
 // No shader is replaced anymore: OnBeforeFxaaDraw either lets the game's own
@@ -9118,7 +8685,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
       // skip-guard relies on it — after renodx swaps in a replacement the hash
       // no longer matches custom_shaders' keys).
       reshade::register_event<reshade::addon_event::create_pipeline>(OnCreatePipeline);
-      reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchainFg);
 
       reshade::register_event<reshade::addon_event::present>(
           [](reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
@@ -9352,7 +8918,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
           MotionReportLog(reshade::log::level::info, fbuf);
         }
         if (d) d->evals_this_frame = 0;
-        if (d) FgPresentTick(dev, queue, swapchain, d);
       });
 
       MotionReportLog(reshade::log::level::info, "[Senkiseki3 DLAA] Addon loaded");
@@ -9371,18 +8936,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
         MotionReportLog(reshade::log::level::info,
                         d->hdr_detected ? "[DLAA] HDR mod detected: renodx-senkiseki.addon64"
                                         : "[DLAA] HDR mod not detected");
-        if (g_fg_enabled > 0.5f || g_fg_proxy_spike > 0.5f) {
-          auto* nd = reinterpret_cast<ID3D11Device*>(dev->get_native());
-          if (nd) senkiseki3::fg::FgProxyEnsure(nd, &d->fg);
-        }
         reinterpret_cast<ID3D11Device*>(dev->get_native())->GetImmediateContext(&d->native_immediate_ctx);
       });
       reshade::register_event<reshade::addon_event::destroy_device>([](reshade::api::device* dev) {
         auto* d = dev->get_private_data<DeviceData>();
         if (d) {
           if (g_dlaa_diag_device == d) g_dlaa_diag_device = nullptr;
-          if (senkiseki3::fg::g_hook_fg == &d->fg) senkiseki3::fg::g_hook_fg = nullptr;
-          senkiseki3::fg::FgProxyRelease(&d->fg);
           if (d->tagged_provider) {
             renodx::utils::dlss::debug::UnregisterTaggedResourceProvider(*d->tagged_provider);
             d->tagged_provider.reset();
@@ -9405,7 +8964,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
       reshade::unregister_event<reshade::addon_event::copy_buffer_region>(OnCopyBufferRegionInvalidate);
       reshade::unregister_event<reshade::addon_event::copy_resource>(OnCopyResourceInvalidate);
       reshade::unregister_event<reshade::addon_event::create_pipeline>(OnCreatePipeline);
-      reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchainFg);
       renodx::utils::dlss::debug::UseTaggedResources(fdw_reason);
       reshade::unregister_addon(h_module);
       break;
