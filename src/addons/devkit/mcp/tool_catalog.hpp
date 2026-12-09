@@ -69,7 +69,7 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
         "devkit_get_reconstruction_debug",
         {
             .title = "Get Reconstruction Debug",
-            .description = "List the reconstruction input resources published for the selected device.",
+            .description = "List the reconstruction input resources published for the selected device. Each published resourceHandle can be passed to devkit_analyze_resource (diagnosticDisplay depth/motionMagnitude/motionDirection for depth and motion vectors).",
             .input_schema = {.properties = {{"deviceIndex", {.types = {"integer"}, .minimum = 0}}}},
             .annotations = {.read_only_hint = true},
         },
@@ -304,11 +304,12 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
         "devkit_analyze_resource",
         {
             .title = "Analyze Resource",
-            .description = "Read a tracked resource view or its clone. Save a PNG preview, RGBA16F EXR, or tightly packed binary dump. D3D11 volume views require binary output.",
+            .description = "Read a tracked resource view or its clone. Save a PNG preview, RGBA16F EXR, or tightly packed binary dump. D3D11 volume views require binary output. Pass resourceHandle instead of resourceViewHandle to read a resource published by a reconstruction provider (see devkit_get_reconstruction_debug); preferClone is not supported for it.",
             .input_schema = {
                 .properties = {
                     {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
                     {"resourceViewHandle", MakeFlexibleHandleProperty()},
+                    {"resourceHandle", MakeFlexibleHandleProperty()},
                     {"outputPath", {.types = {"string"}}},
                     {"previewMode", {.types = {"string"}, .enum_values = {"clamped", "neutwo"}}},
                     {"diagnosticDisplay", {.types = {"string"}, .enum_values = {"color", "depth", "motionMagnitude", "motionDirection"}}},
@@ -318,7 +319,6 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
                     {"displayMaximum", {.types = {"number"}}},
                     {"preferClone", {.types = {"boolean"}}},
                 },
-                .required = {"resourceViewHandle"},
             },
             .annotations = {
                 .read_only_hint = true,

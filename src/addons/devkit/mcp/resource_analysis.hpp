@@ -29,6 +29,7 @@
 
 #include <include/reshade.hpp>
 
+#include "../../../utils/dlss/debug.hpp"
 #include "../../../utils/exr.hpp"
 #include "../../../utils/mcp/types.hpp"
 #include "../../../utils/mcp/arguments.hpp"
@@ -72,6 +73,7 @@ struct PreviewPixels {
 
 struct PendingRequest {
   reshade::api::resource_view resource_view = {0u};
+  reshade::api::resource published_resource = {0u};
   std::optional<std::filesystem::path> output_path = std::nullopt;
   std::optional<std::filesystem::path> output_directory = std::nullopt;
   std::optional<std::string> name_prefix = std::nullopt;
@@ -641,6 +643,7 @@ inline void EncodePreviewPixel(
     reshade::api::device* device,
     reshade::api::command_queue* queue,
     reshade::api::resource_view resource_view,
+    reshade::api::resource published_resource,
     const std::optional<std::filesystem::path>& output_path,
     const std::optional<std::filesystem::path>& output_directory,
     const std::optional<std::string>& name_prefix,
@@ -651,7 +654,34 @@ inline void EncodePreviewPixel(
     PreviewPixels* captured_preview) {
   AnalysisTarget target = {};
   try {
-    target = ResolveAnalysisTarget(context, resource_view, device, prefer_clone);
+    if (published_resource.handle != 0u) {
+      const auto providers = renodx::utils::dlss::debug::GetTaggedResourceProviders(device);
+      const auto is_published = std::ranges::any_of(providers, [published_resource](const auto& provider) {
+        return std::ranges::any_of(provider.resources, [published_resource](const auto& entry) {
+          return entry.resource == published_resource;
+        });
+      });
+      if (!is_published) {
+        throw std::runtime_error(
+            "resourceHandle is not currently published by a reconstruction provider; "
+            "list them with devkit_get_reconstruction_debug.");
+      }
+      const auto published_resource_desc = device->get_resource_desc(published_resource);
+      if (published_resource_desc.type != reshade::api::resource_type::texture_2d) {
+        throw std::runtime_error("Only 2D textures published by a reconstruction provider are currently supported.");
+      }
+      target = {
+          .requested_view = {0u},
+          .resolved_view = {0u},
+          .resolved_view_desc = reshade::api::resource_view_desc(reshade::api::format_to_default_typed(published_resource_desc.texture.format), 0, 1, 0, 1),
+          .resolved_resource = published_resource,
+          .resolved_resource_desc = published_resource_desc,
+          .used_clone = false,
+      };
+      target.resolved_view_desc.type = reshade::api::resource_view_type::texture_2d;
+    } else {
+      target = ResolveAnalysisTarget(context, resource_view, device, prefer_clone);
+    }
   } catch (const std::exception& exception) {
     const std::string error(exception.what());
     return ToolResult{
@@ -694,11 +724,11 @@ inline void EncodePreviewPixel(
     };
   }
 
-  const auto summary_view = target.used_clone ? target.resolved_view : resource_view;
-  const auto resource_view_summary_value = context.build_resource_view_summary
-                                               ? std::optional<resource_view_summary::ResourceViewSummary>(
-                                                     context.build_resource_view_summary(summary_view, device))
-                                               : std::nullopt;
+  std::optional<resource_view_summary::ResourceViewSummary> resource_view_summary_value = std::nullopt;
+  if (published_resource.handle == 0u && context.build_resource_view_summary) {
+    resource_view_summary_value = context.build_resource_view_summary(
+        target.used_clone ? target.resolved_view : resource_view, device);
+  }
   const auto upload_resource = [&]() {
     if (const auto resource_from_view = renodx::utils::resource::GetResourceFromView(resource_view);
         resource_from_view.handle != 0u) {
@@ -1249,6 +1279,10 @@ inline void EncodePreviewPixel(
           },
       };
       result["analysis"]["statisticsAvailable"] = supported_format;
+      if (published_resource.handle != 0u) {
+        result["resourceHandle"] = FormatHandle(context, published_resource.handle);
+        result["source"] = "published";
+      }
       if (supported_format) {
         result["analysis"].update(json{
             {"channelCount", channel_count},
@@ -1377,12 +1411,25 @@ inline void EncodePreviewPixel(
     throw std::runtime_error("AnalyzeResourceToolContext is not initialized.");
   }
 
-  const auto resource_view_handle = resource_handle::GetRequired(arguments, "resourceViewHandle");
+  const auto* resource_view_argument = mcp_arguments::FindValue(arguments, "resourceViewHandle");
+  const auto* published_resource_argument = mcp_arguments::FindValue(arguments, "resourceHandle");
+  const auto resource_view_handle = (resource_view_argument != nullptr && !resource_view_argument->is_null())
+                                        ? std::optional<std::uint64_t>(resource_handle::GetRequired(arguments, "resourceViewHandle"))
+                                        : std::nullopt;
+  const auto published_resource_handle = (published_resource_argument != nullptr && !published_resource_argument->is_null())
+                                             ? std::optional<std::uint64_t>(resource_handle::GetRequired(arguments, "resourceHandle"))
+                                             : std::nullopt;
+  if (resource_view_handle.has_value() == published_resource_handle.has_value()) {
+    throw std::runtime_error("Pass exactly one of resourceViewHandle or resourceHandle.");
+  }
   const auto device_index = context.resolve_device_index(arguments);
   const auto output_path_value = mcp_arguments::GetOptional<std::string>(arguments, "outputPath").value_or("");
   const auto preview_mode_value = mcp_arguments::GetOptional<std::string>(arguments, "previewMode").value_or("clamped");
   const auto preview_mode = internal::ParsePreviewMode(preview_mode_value);
   const auto prefer_clone = mcp_arguments::GetOptional<bool>(arguments, "preferClone").value_or(false);
+  if (published_resource_handle.has_value() && prefer_clone) {
+    throw std::runtime_error("preferClone is not supported with resourceHandle.");
+  }
 
   std::optional<std::filesystem::path> output_path = std::nullopt;
   if (!output_path_value.empty()) {
@@ -1430,7 +1477,8 @@ inline void EncodePreviewPixel(
   } else if (display != "color") {
     throw std::runtime_error("diagnosticDisplay must be color, depth, motionMagnitude, or motionDirection.");
   }
-  request->resource_view = reshade::api::resource_view{resource_view_handle};
+  request->resource_view = reshade::api::resource_view{resource_view_handle.value_or(0u)};
+  request->published_resource = reshade::api::resource{published_resource_handle.value_or(0u)};
   request->output_path = std::move(output_path);
   request->output_directory = std::nullopt;
   request->name_prefix = std::nullopt;
@@ -1576,6 +1624,7 @@ inline void ProcessPendingRequests(
           device,
           queue,
           request->resource_view,
+          request->published_resource,
           request->output_path,
           request->output_directory,
           request->name_prefix,

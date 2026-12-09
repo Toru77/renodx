@@ -24,7 +24,16 @@
 
 namespace renodx::utils::dlss::debug {
 
-enum class Tag : uint8_t { INPUT_COLOR = 2, UI_COVERAGE = 128 };
+// Values below 128 follow Streamline sl::BufferType numbering; OTHER is for provider-specific intermediates identified by name.
+enum class Tag : uint8_t {
+  DEPTH = 0,
+  MOTION_VECTORS = 1,
+  INPUT_COLOR = 2,
+  SCALING_INPUT_COLOR = 3,
+  SCALING_OUTPUT_COLOR = 4,
+  UI_COVERAGE = 128,
+  OTHER = 255,
+};
 
 // Resource handles identify a publication; reading one does not retain the GPU resource.
 struct TaggedResource {
