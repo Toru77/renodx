@@ -795,6 +795,33 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
     bool drawn_since_last_present = false;
   };
   std::unordered_map<uint64_t, PrevBoneSnap> prev_bone_snaps;  // key = instance composite
+  // Same-mesh ownership index: how many snaps in each mesh group hold a slot
+  // owned by the previous frame. Rebuilt lazily once per frame and kept exact
+  // by the draw-time group move, so the per-draw own check avoids an
+  // O(all snaps) scan.
+  struct MeshGroupKey {
+    uint64_t b0 = 0u;
+    uint64_t vb = 0u;
+    uint32_t stride = 0u;
+    uint32_t offset = 0u;
+    uint32_t size = 0u;
+    bool operator==(const MeshGroupKey& other) const {
+      return b0 == other.b0 && vb == other.vb && stride == other.stride && offset == other.offset &&
+             size == other.size;
+    }
+  };
+  struct MeshGroupHash {
+    size_t operator()(const MeshGroupKey& group) const {
+      uint64_t hash = 0x9e3779b97f4a7c15ull ^ group.b0;
+      hash = (hash ^ group.vb) * 0xff51afd7ed558ccdull;
+      hash = (hash ^ ((static_cast<uint64_t>(group.stride) << 32u) | group.offset)) * 0xc4ceb9fe1a85ec53ull;
+      hash ^= static_cast<uint64_t>(group.size) ^ (hash >> 33u);
+      return static_cast<size_t>(hash);
+    }
+  };
+  std::unordered_map<MeshGroupKey, uint32_t, MeshGroupHash> bone_group_qualified;
+  uint64_t bone_group_index_frame = UINT64_MAX;
+  bool bone_group_index_dirty = true;
   // Root transform (first 64 bytes) of the game's stride-64 bone buffers as the
   // game uploaded it on the CPU, keyed by buffer handle. Erased on any GPU write
   // into the buffer; bone_root_pending_map holds a Map pointer until its Unmap.
@@ -1347,6 +1374,7 @@ static void Destroy(reshade::api::device* dev, DeviceData* d) {
     }
   }
   d->prev_bone_snaps.clear();
+  d->bone_group_index_dirty = true;
   d->diag_bone_keys.clear();
   d->diag_key_bones.clear();
   d->diag_topology_log_frame = 0u;
@@ -2650,6 +2678,7 @@ static DeviceData::PrevBoneSnap* EnsurePrevBoneSnap(reshade::api::device* dev, D
       if (it->second.prev_buffer[s]) it->second.prev_buffer[s]->Release();
     }
     d->prev_bone_snaps.erase(it);
+    d->bone_group_index_dirty = true;
   }
   // LRU evict when at capacity. Raised 512 -> 4096: the boneTopology diagnostic
   // showed ~768 distinct bone buffers with the key space pinned at the old 512
@@ -2676,6 +2705,7 @@ static DeviceData::PrevBoneSnap* EnsurePrevBoneSnap(reshade::api::device* dev, D
       if (o.prev_buffer[s]) o.prev_buffer[s]->Release();
     }
     d->prev_bone_snaps.erase(oldest_key);
+    d->bone_group_index_dirty = true;
   }
   // Create the cur/prev pair (DEFAULT structured buffers, same size + SRVs).
   // Both start as identity bone matrices so frame 0's prev is the safe bind-pose
@@ -2737,6 +2767,7 @@ static DeviceData::PrevBoneSnap* EnsurePrevBoneSnap(reshade::api::device* dev, D
   snap.serial = ++d->bone_snap_serial;
   snap.last_draw_frame = 0u;
   d->prev_bone_snaps.emplace(key, snap);
+  d->bone_group_index_dirty = true;
   return &d->prev_bone_snaps[key];
 }
 
@@ -3412,7 +3443,8 @@ static void MaybeLogMotionBuffer(reshade::api::command_list* cmd_list, DeviceDat
 }
 
 // ── Phase D: frame-end prev-bone promotion ──
-// CopyResource(cur -> prev) for every per-instance snapshot, so the next
+// Promote each recaptured per-instance snapshot slot to prev (swap cur/prev; an
+// unchanged slot already holds identical bytes and is skipped), so the next
 // frame's patched VS re-skins with the PREVIOUS frame's bones (the cur captured
 // at draw time this frame). Called at present (after all draws of frame N).
 // Gated by DLAAPerObjectMotion >= Per-Object (>= 0.5): BOTH per-object and
@@ -3424,8 +3456,7 @@ static void CapturePrevBones(reshade::api::command_list* cmd_list, DeviceData* d
   if (!cmd_list || !d) return;
   if (shader_injection.dlaa_per_object_motion < 0.5f) return;  // per-object motion off
   if (d->prev_bone_snaps.empty()) return;
-  auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
-  if (!ctx) return;
+  if (!cmd_list->get_native()) return;  // no native context: nothing to promote, as before
   for (auto& [key, snap] : d->prev_bone_snaps) {
     // OPT 1: an undrawn snap's cur is byte-identical to its last capture, so
     // copying it to prev is a no-op — skip the copy and keep prev_capture_frame
@@ -3435,14 +3466,23 @@ static void CapturePrevBones(reshade::api::command_list* cmd_list, DeviceData* d
     // RunDLAA before present, so a counter comparison always fails here).
     if (g_opt_promote_drawn_only >= 0.5f && !snap.drawn_since_last_present) continue;
     for (uint32_t s = 0u; s < DeviceData::kBoneSlots; ++s) {
-      if (snap.prev_buffer[s] && snap.cur_buffer[s])
-        ctx->CopyResource(snap.prev_buffer[s], snap.cur_buffer[s]);
-      snap.prev_meta[s] = snap.slot_meta[s];
+      // A slot whose capture metadata is unchanged was not recaptured since the
+      // last promote, so cur and prev already hold the same bytes: nothing to do.
+      const auto& slot_meta = snap.slot_meta[s];
+      const auto& prev_meta = snap.prev_meta[s];
+      if (slot_meta.owner == prev_meta.owner && slot_meta.bone == prev_meta.bone &&
+          slot_meta.frame == prev_meta.frame && slot_meta.seq == prev_meta.seq &&
+          slot_meta.serial == prev_meta.serial)
+        continue;
+      std::swap(snap.cur_buffer[s], snap.prev_buffer[s]);
+      std::swap(snap.cur_srv[s], snap.prev_srv[s]);
+      snap.prev_meta[s] = slot_meta;
     }
     snap.prev_capture_frame = snap.last_draw_frame;  // prev now holds the cur captured at this frame
     snap.drawn_since_last_present = false;
     snap.rr = 0u;
   }
+  d->bone_group_index_dirty = true;  // prev_meta promotion changed qualification inputs
 }
 
 // ── Phase W present-time promotion: copy each registered rigid World snapshot's
@@ -4149,6 +4189,32 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                 d->diag_key_bones[key].insert(gbk);
               }
               if (snap) {
+                const DeviceData::MeshGroupKey mesh_group{b0k, vbk, vb_stride, vb_offset, gd.ByteWidth};
+                // Identical predicate to the old O(all snaps) own scan: a snap
+                // qualifies for the same-mesh ambiguity only when one of its prev
+                // slots is provably its own pose from exactly the previous frame.
+                const auto qualifies = [&](const DeviceData::PrevBoneSnap& candidate, uint64_t candidate_key) {
+                  for (const auto& meta : candidate.prev_meta) {
+                    if (meta.owner == candidate_key && meta.serial == candidate.serial && meta.bone != 0u &&
+                        meta.frame == d->frame_index - 1u)
+                      return true;
+                  }
+                  return false;
+                };
+                // Mesh fields are live (set every draw), so a snap switching mesh
+                // while the index is live for this frame must move its count; a
+                // stale index is rebuilt from these live fields at the check.
+                const DeviceData::MeshGroupKey previous_group{snap->mesh_b0, snap->mesh_vb, snap->mesh_stride,
+                                                             snap->mesh_offset, snap->size};
+                if (d->frame_index > 0u && !d->bone_group_index_dirty &&
+                    d->bone_group_index_frame == d->frame_index && !(previous_group == mesh_group) &&
+                    qualifies(*snap, key)) {
+                  const auto previous_count = d->bone_group_qualified.find(previous_group);
+                  if (previous_count != d->bone_group_qualified.end() && previous_count->second > 0u) {
+                    --previous_count->second;
+                  }
+                  ++d->bone_group_qualified[mesh_group];
+                }
                 snap->mesh_b0 = b0k;
                 snap->mesh_vb = vbk;
                 snap->mesh_stride = vb_stride;
@@ -4246,20 +4312,43 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                 // unique for the mesh: another address group may contain a
                 // different instance from the same previous frame.
                 if (own_sel >= 0 && d->frame_index > 0u) {
-                  for (const auto& [candidate_key, candidate] : d->prev_bone_snaps) {
-                    if (candidate_key == key || candidate.mesh_b0 != b0k || candidate.mesh_vb != vbk || candidate.mesh_stride != vb_stride || candidate.mesh_offset != vb_offset || candidate.size != gd.ByteWidth) continue;
-                    bool other_candidate = false;
-                    for (const auto& meta : candidate.prev_meta) {
-                      if (meta.owner == candidate_key && meta.serial == candidate.serial && meta.bone != 0u && meta.frame == d->frame_index - 1u) {
-                        other_candidate = true;
+                  if (d->bone_group_index_dirty || d->bone_group_index_frame != d->frame_index) {
+                    d->bone_group_qualified.clear();
+                    for (const auto& [candidate_key, candidate] : d->prev_bone_snaps) {
+                      if (!qualifies(candidate, candidate_key)) continue;
+                      ++d->bone_group_qualified[DeviceData::MeshGroupKey{candidate.mesh_b0, candidate.mesh_vb,
+                                                                         candidate.mesh_stride,
+                                                                         candidate.mesh_offset, candidate.size}];
+                    }
+                    d->bone_group_index_frame = d->frame_index;
+                    d->bone_group_index_dirty = false;
+                  }
+                  const auto group_count = d->bone_group_qualified.find(mesh_group);
+                  const uint32_t count = (group_count != d->bone_group_qualified.end()) ? group_count->second : 0u;
+                  const bool self_qualifies = qualifies(*snap, key);
+                  const bool indexed_other = count > (self_qualifies ? 1u : 0u);
+                  // Debug cross-check: run the old full scan and report any
+                  // disagreement instead of trusting the index silently.
+                  if (g_char_motion_debug > 0.5f) {
+                    bool scanned_other = false;
+                    for (const auto& [candidate_key, candidate] : d->prev_bone_snaps) {
+                      if (candidate_key == key || candidate.mesh_b0 != b0k || candidate.mesh_vb != vbk || candidate.mesh_stride != vb_stride || candidate.mesh_offset != vb_offset || candidate.size != gd.ByteWidth) continue;
+                      if (qualifies(candidate, candidate_key)) {
+                        scanned_other = true;
                         break;
                       }
                     }
-                    if (other_candidate) {
-                      own_sel = -1;
-                      own_reason = 3;
-                      break;
+                    if (scanned_other != indexed_other) {
+                      LogThrottled(ThrottleKey("bone-group-index", (uint32_t)key, (uint32_t)(key >> 32u)).c_str(),
+                                   reshade::log::level::warning, 1u, 200u,
+                                   "[DLAA] bone group index mismatch f=%u key=0x%llX count=%u self=%d indexed=%d scanned=%d",
+                                   d->frame_index, (unsigned long long)key, count, (int)self_qualifies,
+                                   (int)indexed_other, (int)scanned_other);
                     }
+                  }
+                  if (indexed_other) {
+                    own_sel = -1;
+                    own_reason = 3;
                   }
                 }
                 if (g_char_motion_debug > 0.5f) {
@@ -4990,46 +5079,6 @@ static void ApplyPerDrawJitter(reshade::api::command_list* cmd_list, DeviceData*
 //   * untracked buffers (upload missed jitter, e.g. Map-updated): fallback write.
 static DeviceData::GlobalsBufferRec* FindGlobalsRec(DeviceData* d, reshade::api::resource res);  // defined below
 
-// The game's native depth is the R24G8 output res we auto-check (captured_depth_res).
-// A draw WRITES that depth when its bound depth-stencil IS that same resource
-// AND no color RT is bound (a true depth-only pass — the game fills the R24G8
-// in its own depth pass, then color draws later). The game's own depth is NOT
-// jittered, so the source patch must leave this buffer's VP unjittered
-// (depth_only) — DLSS then gets the native unjittered depth while the color
-// passes keep the jittered VP. Color passes that merely depth-test against the
-// R24G8 have color RTs bound, so they never match here and stay jittered.
-static bool IsDepthWriteDraw(reshade::api::command_list* cmd_list, DeviceData* d) {
-  if (!cmd_list || !d) return false;
-  if (!d->captured_depth_res.handle) return false;
-  auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
-  if (!ctx) return false;
-  // OPT 4: the event-tracked last OM bind had no depth-stencil (and is current
-  // at draw time), so this draw cannot be a depth write — skip the
-  // OMGetRenderTargets query entirely. (When a DSV IS bound we still query, so
-  // the world-depth prepass vs color-pass distinction is never skipped.)
-  if (g_opt_depth_cache >= 0.5f && !d->last_dsv.handle) return false;
-  ID3D11RenderTargetView* rtvs[8] = {};
-  ID3D11DepthStencilView* dsv = nullptr;
-  UINT num_rtvs = 8;
-  ctx->OMGetRenderTargets(num_rtvs, rtvs, &dsv);
-  if (!dsv) {
-    for (UINT i = 0; i < num_rtvs; ++i) if (rtvs[i]) rtvs[i]->Release();
-    return false;
-  }
-  // Depth-only pass: no color target bound.
-  bool no_color = (num_rtvs == 0u);
-  ID3D11Resource* res = nullptr;
-  dsv->GetResource(&res);
-  bool match = false;
-  if (res) {
-    match = no_color && (reinterpret_cast<uintptr_t>(res) == d->captured_depth_res.handle);
-    res->Release();
-  }
-  dsv->Release();
-  for (UINT i = 0; i < num_rtvs; ++i) if (rtvs[i]) rtvs[i]->Release();
-  return match;
-}
-
 static void MaybeWriteGlobalsVp(reshade::api::command_list* cmd_list, DeviceData* d) {
   if (!cmd_list || !d) return;
   if (shader_injection.dlaa_jitter_enabled < 0.5f) return;
@@ -5057,16 +5106,14 @@ static void MaybeWriteGlobalsVp(reshade::api::command_list* cmd_list, DeviceData
     buf_size = rd.buffer.size;
   }
   // ── Depth passes: keep the VP UNJITTERED so DLSS gets the game's native
-  // depth. Two signals identify a depth-writing draw:
-  //   * IsDepthVs(vh): known depth/shadow VSs (character draws + shadow maps
-  //     whose consumers compare against the unjittered projection);
-  //   * the bound DSV IS the captured R24G8 (captured_depth_res): the WORLD
-  //     depth pass. The game's own depth is NOT jittered, so the source patch
-  //     must NOT jitter this buffer's VP — mark it depth_only here, then the
-  //     source patch (OnUpdateBufferRegion) lets the original upload stand.
-  //     Color passes don't bind the depth buffer as DSV, so they keep the
-  //     jittered VP.
-  if (IsDepthVs(vh) || IsDepthWriteDraw(cmd_list, d)) {
+  // depth. IsDepthVs(vh) identifies the known depth/shadow VSs (character draws
+  // + shadow maps whose consumers compare against the unjittered projection);
+  // marking depth_only makes the source patch (OnUpdateBufferRegion) let the
+  // original upload stand. Color passes keep the jittered VP.
+  // Depth-only (world depth) pass detection is not active: the old
+  // OMGetRenderTargets check never saw a zero RTV count; fixing it is a separate
+  // behaviour change.
+  if (IsDepthVs(vh)) {
     MarkDepthBuffer(d, d->last_b0_buffer);
     if (shader_injection.dlaa_debug_logging > 0.5f) {
       LogThrottled("depth-vs", reshade::log::level::info, 5u, 250u,
@@ -6015,9 +6062,19 @@ static bool OnUpdateBufferRegion(reshade::api::device* dev, const void* data,
   // OPT 8: ANY upload to a tracked _Globals buffer invalidates the draw-time
   // jitter-write skip for it. This also covers partial/offset uploads that the
   // VP-capture filters below ignore but which can still touch the VP region.
-  if (g_opt_jitter_write_skip >= 0.5f && d && dest.handle) {
+  // The record found here is reused by the upload capture below (one lookup).
+  DeviceData::GlobalsBufferRec* rec = nullptr;
+  if (d && dest.handle &&
+      (g_opt_jitter_write_skip >= 0.5f || g_opt_rec_map >= 0.5f || g_opt_depth_cache >= 0.5f)) {
     auto rec_it = d->globals_rec_index.find(dest.handle);
-    if (rec_it != d->globals_rec_index.end()) ++d->globals_recs[rec_it->second].upload_seq;
+    if (rec_it != d->globals_rec_index.end()) {
+      if (g_opt_jitter_write_skip >= 0.5f) {
+        ++d->globals_recs[rec_it->second].upload_seq;
+      }
+      if (g_opt_rec_map >= 0.5f || g_opt_depth_cache >= 0.5f) {
+        rec = &d->globals_recs[rec_it->second];
+      }
+    }
   }
   // ── PROBE: log the first few large-buffer uploads (before any gates) so we
   // can see whether the game uploads b0 via UpdateSubresource and with what
@@ -6056,7 +6113,12 @@ static bool OnUpdateBufferRegion(reshade::api::device* dev, const void* data,
   d->vp_cbv_handle = dest.handle;  // diag: buffer the VP was captured from
   // Per-buffer record: this buffer's own unjittered VP (used by the draw-time
   // effect un-jitter so we never write a stale VP from another buffer).
-  auto* rec = FindGlobalsRec(d, dest);
+  // With OPT 4/7 the early OPT 8 lookup already resolved this handle; the
+  // linear-scan path is only used when both are off (records are never erased,
+  // so a found index stays valid across pushes).
+  if (g_opt_rec_map < 0.5f && g_opt_depth_cache < 0.5f) {
+    rec = FindGlobalsRec(d, dest);
+  }
   if (!rec) {
     if (d->globals_recs.size() < 128) {
       d->globals_recs.push_back({});
@@ -7829,7 +7891,7 @@ renodx::utils::settings::Settings settings = {
         .default_value = 1.f,
         .label = "Opt 4: Cache Depth-Writer Check",
         .section = "Antialiasing",
-        .tooltip = "CPU opt 4: cache the _Globals buffer size at upload time (skips get_resource_desc per draw for tracked buffers) and skip the OMGetRenderTargets depth-writer query when no depth-stencil is bound (event-tracked last OM bind, current at draw time). Draws WITH a DSV still query, so the world-depth prepass vs color-pass distinction is never skipped. Live.",
+        .tooltip = "CPU opt 4: cache the _Globals buffer size at upload time (skips get_resource_desc per draw for tracked buffers). Live.",
         .labels = {"Off", "On"},
         .is_visible = [] { return g_fg_page < 0.5f; },
     },
