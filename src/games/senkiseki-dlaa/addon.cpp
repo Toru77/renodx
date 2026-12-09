@@ -45,6 +45,7 @@
 #include "../../utils/path.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/shader.hpp"
+#include "../../utils/state.hpp"
 #include "./dlss/dlss.hpp"
 #include "./dxbc_patch.hpp"
 #include "./fg/fg_proxy.hpp"
@@ -959,6 +960,7 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
   uint32_t globals_map_count = 0;    // large buffers mapped this frame (diag)
   reshade::api::resource last_b0_buffer = {};  // last b0 CB bound (global jitter writes VP here at draw time)
   bool in_own_upload = false;  // recursion guard: we're re-issuing a jittered _Globals upload
+  ID3D11DeviceContext* native_immediate_ctx = nullptr;  // for re-issued uploads; released in Destroy
   uint32_t frame_index = 0u;
   uint32_t evals_this_frame = 0u;  // EvaluateDLSS calls this frame (diag: must be 1 per presented frame)
   // DLSS history pairing: RunDLAA skips presents that do not deploy, so evals
@@ -1217,13 +1219,13 @@ static bool DlaaStatusDraw() {
 // because their state can differ from the last draw.
 static uint32_t CurrentVsHash(reshade::api::command_list* cmd_list, DeviceData* d) {
   if (g_opt_shared_state >= 0.5f && d) return d->draw_vh;
-  auto* state = renodx::utils::shader::GetCurrentState(cmd_list);
-  return state ? renodx::utils::shader::GetCurrentVertexShaderHash(state) : 0u;
+  return renodx::utils::state::GetCurrentShaderHash(
+      cmd_list, reshade::api::pipeline_stage::vertex_shader);
 }
 static uint32_t CurrentPsHash(reshade::api::command_list* cmd_list, DeviceData* d) {
   if (g_opt_shared_state >= 0.5f && d) return d->draw_ph;
-  auto* state = renodx::utils::shader::GetCurrentState(cmd_list);
-  return state ? renodx::utils::shader::GetCurrentPixelShaderHash(state) : 0u;
+  return renodx::utils::state::GetCurrentShaderHash(
+      cmd_list, reshade::api::pipeline_stage::pixel_shader);
 }
 
 // ── Hang watchdog (full definitions live below WritePhasebDump; forward
@@ -1291,6 +1293,7 @@ static void Destroy(reshade::api::device* dev, DeviceData* d) {
   if (d->prev_depth_srv.handle) { reinterpret_cast<ID3D11ShaderResourceView*>(d->prev_depth_srv.handle)->Release(); d->prev_depth_srv = {}; }
   if (d->prev_depth_tex) { d->prev_depth_tex->Release(); d->prev_depth_tex = nullptr; }
   d->prev_depth_valid = false;
+  if (d->native_immediate_ctx) { d->native_immediate_ctx->Release(); d->native_immediate_ctx = nullptr; }
   if (d->dbg_cs) { d->dbg_cs->Release(); d->dbg_cs = nullptr; }
   if (d->dbg_out_uav) { d->dbg_out_uav->Release(); d->dbg_out_uav = nullptr; }
   if (d->dbg_vel_srv) { d->dbg_vel_srv->Release(); d->dbg_vel_srv = nullptr; }
@@ -4953,6 +4956,7 @@ static void MaybeBindPatchedRigidVs(reshade::api::command_list* cmd_list, Device
 // whether the exclude toggle is 1 at draw time.
 static void MaybeLogEffectDraw(reshade::api::command_list* cmd_list, DeviceData* d) {
   if (!cmd_list || !d) return;
+  if (shader_injection.dlaa_debug_logging < 0.5f) return;
   uint32_t vhash = CurrentVsHash(cmd_list, d);
   uint32_t phash = CurrentPsHash(cmd_list, d);
   if (!IsEffectPs(phash)) return;
@@ -5313,9 +5317,11 @@ static bool OnDrawMaskHook(reshade::api::command_list* cmd_list, uint32_t, uint3
     {
       ScopedCpuTimer cpu_state(kCpuDrawState);
       if (g_opt_shared_state >= 0.5f) {
-        auto* st = renodx::utils::shader::GetCurrentState(cmd_list);
-        d->draw_vh = st ? renodx::utils::shader::GetCurrentVertexShaderHash(st) : 0u;
-        d->draw_ph = st ? renodx::utils::shader::GetCurrentPixelShaderHash(st) : 0u;
+        renodx::utils::state::CommandListStateCache cache;
+        d->draw_vh = renodx::utils::state::GetCurrentShaderHash(
+            cmd_list, reshade::api::pipeline_stage::vertex_shader, &cache);
+        d->draw_ph = renodx::utils::state::GetCurrentShaderHash(
+            cmd_list, reshade::api::pipeline_stage::pixel_shader, &cache);
       }
     }
     {
@@ -5326,17 +5332,8 @@ static bool OnDrawMaskHook(reshade::api::command_list* cmd_list, uint32_t, uint3
     {
       ScopedCpuTimer cpu_diag(kCpuDrawDiag);
       Phase0ProbeDraw(cmd_list, d);
-    }
-    {
-      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
       MaybeTraceCrashWindow(cmd_list, d);
-    }
-    {
-      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
       MaybeLogItemDraw(cmd_list, d);
-    }
-    {
-      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
       MaybeLogOmState(cmd_list, d);
     }
     ApplyPerDrawJitter(cmd_list, d);
@@ -5375,9 +5372,11 @@ static bool OnDrawMaskHookIndexed(reshade::api::command_list* cmd_list, uint32_t
     {
       ScopedCpuTimer cpu_state(kCpuDrawState);
       if (g_opt_shared_state >= 0.5f) {
-        auto* st = renodx::utils::shader::GetCurrentState(cmd_list);
-        d->draw_vh = st ? renodx::utils::shader::GetCurrentVertexShaderHash(st) : 0u;
-        d->draw_ph = st ? renodx::utils::shader::GetCurrentPixelShaderHash(st) : 0u;
+        renodx::utils::state::CommandListStateCache cache;
+        d->draw_vh = renodx::utils::state::GetCurrentShaderHash(
+            cmd_list, reshade::api::pipeline_stage::vertex_shader, &cache);
+        d->draw_ph = renodx::utils::state::GetCurrentShaderHash(
+            cmd_list, reshade::api::pipeline_stage::pixel_shader, &cache);
       }
     }
     {
@@ -5388,17 +5387,8 @@ static bool OnDrawMaskHookIndexed(reshade::api::command_list* cmd_list, uint32_t
     {
       ScopedCpuTimer cpu_diag(kCpuDrawDiag);
       Phase0ProbeDraw(cmd_list, d);
-    }
-    {
-      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
       MaybeTraceCrashWindow(cmd_list, d);
-    }
-    {
-      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
       MaybeLogItemDraw(cmd_list, d);
-    }
-    {
-      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
       MaybeLogOmState(cmd_list, d);
     }
     ApplyPerDrawJitter(cmd_list, d);
@@ -5848,15 +5838,13 @@ static void OnPushDescriptorsCapture(
       bool is_ngx_out = senkiseki3::dlss::ngx.output_texture &&
           res.handle == reinterpret_cast<uintptr_t>(senkiseki3::dlss::ngx.output_texture.Get());
       if (res.handle && !is_ngx_out) {
-        auto* ss = renodx::utils::shader::GetCurrentState(cmd_list);
-        if (ss) {
-          uint32_t hash = renodx::utils::shader::GetCurrentPixelShaderHash(ss);
-          d->dlaa_diag.last_t0_ps_hash = hash;  // capture diagnostics
-          if (hash == 0x96BB8CFFu || hash == 0xE8C7EBA2u) {
-            d->captured_color_srv = views[0];
-            d->captured_color_res = res;
-            d->color_capture_frame = d->frame_index;
-          }
+        uint32_t hash = renodx::utils::state::GetCurrentShaderHash(
+            cmd_list, reshade::api::pipeline_stage::pixel_shader);
+        d->dlaa_diag.last_t0_ps_hash = hash;  // capture diagnostics
+        if (hash == 0x96BB8CFFu || hash == 0xE8C7EBA2u) {
+          d->captured_color_srv = views[0];
+          d->captured_color_res = res;
+          d->color_capture_frame = d->frame_index;
         }
       }
     }
@@ -5892,8 +5880,8 @@ static void OnPushDescriptorsCapture(
               || (float)rd.texture.height != d->swapchain_h) {
             d->dlaa_diag.last_depth_reject = 2u;  // dims != swapchain
           } else {
-            auto* ss = renodx::utils::shader::GetCurrentState(cmd_list);
-            uint32_t hash = ss ? renodx::utils::shader::GetCurrentPixelShaderHash(ss) : 0u;
+            uint32_t hash = renodx::utils::state::GetCurrentShaderHash(
+                cmd_list, reshade::api::pipeline_stage::pixel_shader);
             // Depth-source scan: log each distinct full-res depth pass once (debug).
             if (shader_injection.dlaa_debug_logging > 0.5f) {
               LogThrottled("depth-push", reshade::log::level::info, 25u, 0u,
@@ -5952,9 +5940,9 @@ static void OnPushDescriptorsCapture(
         d->last_b0_buffer = cbv->buffer;
         const bool tracked_globals =
             d->globals_rec_index.find(cbv->buffer.handle) != d->globals_rec_index.end();
-        auto* cbv_ss = renodx::utils::shader::GetCurrentState(cmd_list);
         d->dlaa_diag.last_b0_vs_hash =
-            cbv_ss ? renodx::utils::shader::GetCurrentVertexShaderHash(cbv_ss) : 0u;
+            renodx::utils::state::GetCurrentShaderHash(
+                cmd_list, reshade::api::pipeline_stage::vertex_shader);
         d->dlaa_diag.last_b0_vs_tracked = tracked_globals;
         if (shader_injection.dlaa_debug_logging > 0.5f) {
           auto brd = dev->get_resource_desc(cbv->buffer);
@@ -5995,6 +5983,8 @@ static bool OnUpdateBufferRegion(reshade::api::device* dev, const void* data,
   // Recursion guard: our own re-issued upload below must land unchanged.
   if (d && d->in_own_upload) return false;
   ScopedCpuTimer cpu_site(kCpuUpdateBufferRegion);
+  // The bone path and the jitter path both need the destination desc; resolve it once.
+  std::optional<reshade::api::resource_desc> upload_desc;
   // Bone buffers: keep the CPU copy of the root transform that the draw-time
   // GPU snapshot copies, and drop it when a partial upload rewrites those bytes.
   if (d && data && dest.handle && dest_offset < 64ull) {
@@ -6002,7 +5992,8 @@ static bool OnUpdateBufferRegion(reshade::api::device* dev, const void* data,
     if (dest_offset > 0ull) {
       d->bone_root_cache.erase(dest.handle);
     } else if (size >= 64ull) {
-      const auto bone_desc = dev->get_resource_desc(dest);
+      if (!upload_desc.has_value()) upload_desc = dev->get_resource_desc(dest);
+      const auto& bone_desc = *upload_desc;
       if (bone_desc.type == reshade::api::resource_type::buffer && bone_desc.buffer.stride == 64u) {
         std::array<float, 16> root;
         memcpy(root.data(), data, 64u);
@@ -6046,7 +6037,8 @@ static bool OnUpdateBufferRegion(reshade::api::device* dev, const void* data,
   // Must reach the VP region (c10, bytes 160..208) — excludes small
   // post/shadow cbuffers and our own 64-byte VP writes (size < 208).
   if (dest_offset > 160ull || size < 208ull) return false;
-  auto rd = dev->get_resource_desc(dest);
+  if (!upload_desc.has_value()) upload_desc = dev->get_resource_desc(dest);
+  const auto& rd = *upload_desc;
   if (rd.type != reshade::api::resource_type::buffer || rd.buffer.size < 768ull) return false;
   // Full-buffer (null-box) updates report UINT64_MAX: clamp to the buffer size.
   if (size == UINT64_MAX) size = rd.buffer.size;
@@ -6122,7 +6114,15 @@ static bool OnUpdateBufferRegion(reshade::api::device* dev, const void* data,
                    (unsigned long long)dest.handle, (unsigned long long)size, jx, jy);
     }
     d->in_own_upload = true;
-    dev->update_buffer_region(patched, dest, dest_offset, size);
+    if (d->native_immediate_ctx != nullptr) {
+      const D3D11_BOX box = {static_cast<UINT>(dest_offset), 0, 0,
+                             static_cast<UINT>(dest_offset + size), 1, 1};
+      d->native_immediate_ctx->UpdateSubresource(
+          reinterpret_cast<ID3D11Resource*>(dest.handle), 0, dest_offset != 0ull ? &box : nullptr,
+          patched, static_cast<UINT>(size), 0);
+    } else {
+      dev->update_buffer_region(patched, dest, dest_offset, size);
+    }
     d->in_own_upload = false;
   }
   return true;  // block the game's original (unjittered) upload
@@ -9251,6 +9251,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
           auto* nd = reinterpret_cast<ID3D11Device*>(dev->get_native());
           if (nd) senkiseki3::fg::FgProxyEnsure(nd, &d->fg);
         }
+        reinterpret_cast<ID3D11Device*>(dev->get_native())->GetImmediateContext(&d->native_immediate_ctx);
       });
       reshade::register_event<reshade::addon_event::destroy_device>([](reshade::api::device* dev) {
         auto* d = dev->get_private_data<DeviceData>();
