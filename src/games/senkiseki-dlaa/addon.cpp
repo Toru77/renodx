@@ -1010,6 +1010,16 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
   uint32_t dof_depth_h = 0u;
   bool dof_depth_history_valid = false;
   bool dof_depth_ready_this_frame = false;
+  // Scene alpha restore: DLSS does not resolve alpha, and the bloom chain uses
+  // the scene alpha as its glow mask, so the resolved RGB is recomposited with
+  // the game alpha before any consumer reads the NGX output.
+  ID3D11ComputeShader* alpha_restore_cs = nullptr;
+  ID3D11Texture2D* alpha_restore_tex = nullptr;
+  ID3D11UnorderedAccessView* alpha_restore_uav = nullptr;
+  ID3D11Buffer* alpha_restore_cb = nullptr;
+  uint32_t alpha_restore_w = 0u;
+  uint32_t alpha_restore_h = 0u;
+  DXGI_FORMAT alpha_restore_format = DXGI_FORMAT_UNKNOWN;
   DlaaDeployDiag dlaa_diag;                      // deployment reason/status diagnostics
   std::optional<renodx::utils::dlss::debug::TaggedResourceProviderHandle> tagged_provider;
 
@@ -1247,6 +1257,13 @@ static void Destroy(reshade::api::device* dev, DeviceData* d) {
   d->dof_depth_h = 0u;
   d->dof_depth_history_valid = false;
   d->dof_depth_ready_this_frame = false;
+  if (d->alpha_restore_cs) { d->alpha_restore_cs->Release(); d->alpha_restore_cs = nullptr; }
+  if (d->alpha_restore_uav) { d->alpha_restore_uav->Release(); d->alpha_restore_uav = nullptr; }
+  if (d->alpha_restore_tex) { d->alpha_restore_tex->Release(); d->alpha_restore_tex = nullptr; }
+  if (d->alpha_restore_cb) { d->alpha_restore_cb->Release(); d->alpha_restore_cb = nullptr; }
+  d->alpha_restore_w = 0u;
+  d->alpha_restore_h = 0u;
+  d->alpha_restore_format = DXGI_FORMAT_UNKNOWN;
   d->dof_scene_written_after_dlaa = false;
   d->dof_scene_reads_this_frame = 0u;
   d->dof_reads_before_last_scene_write = 0u;
@@ -6667,6 +6684,116 @@ static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot) {
           ngx_out = reinterpret_cast<ID3D11Resource*>(senkiseki3::dlss::ngx.output_texture.Get());
           if (dlaa_ok) {
             ++d->evals_this_frame;  // diag: count evals/present (must be 1)
+            // Restore the scene alpha into the DLSS output: the bloom chain
+            // reads the scene alpha as its glow mask, and DLSS does not resolve
+            // alpha, so the resolved RGB is recomposited before the consumers
+            // below see the NGX output.
+            if (HdrFinalPathActive(cmd_list)) {
+              auto* nd = reinterpret_cast<ID3D11Device*>(dev->get_native());
+              if (nd && src && senkiseki3::dlss::ngx.output_texture) {
+                D3D11_TEXTURE2D_DESC out_desc = {};
+                senkiseki3::dlss::ngx.output_texture->GetDesc(&out_desc);
+                if (out_desc.Format != DXGI_FORMAT_UNKNOWN) {
+                  if (!d->alpha_restore_tex || !d->alpha_restore_uav ||
+                      d->alpha_restore_w != out_desc.Width || d->alpha_restore_h != out_desc.Height ||
+                      d->alpha_restore_format != out_desc.Format) {
+                    if (d->alpha_restore_uav) { d->alpha_restore_uav->Release(); d->alpha_restore_uav = nullptr; }
+                    if (d->alpha_restore_tex) { d->alpha_restore_tex->Release(); d->alpha_restore_tex = nullptr; }
+                    d->alpha_restore_w = 0u;
+                    d->alpha_restore_h = 0u;
+                    d->alpha_restore_format = DXGI_FORMAT_UNKNOWN;
+                    D3D11_TEXTURE2D_DESC td = {};
+                    td.Width = out_desc.Width;
+                    td.Height = out_desc.Height;
+                    td.MipLevels = 1;
+                    td.ArraySize = 1;
+                    td.Format = out_desc.Format;
+                    td.SampleDesc.Count = 1;
+                    td.Usage = D3D11_USAGE_DEFAULT;
+                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+                    D3D11_UNORDERED_ACCESS_VIEW_DESC uavd = {};
+                    uavd.Format = out_desc.Format;
+                    uavd.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+                    if (SUCCEEDED(nd->CreateTexture2D(&td, nullptr, &d->alpha_restore_tex))) {
+                      if (SUCCEEDED(nd->CreateUnorderedAccessView(
+                              d->alpha_restore_tex, &uavd, &d->alpha_restore_uav))) {
+                        d->alpha_restore_w = out_desc.Width;
+                        d->alpha_restore_h = out_desc.Height;
+                        d->alpha_restore_format = out_desc.Format;
+                      }
+                    }
+                    if (!d->alpha_restore_uav) {
+                      if (d->alpha_restore_tex) { d->alpha_restore_tex->Release(); d->alpha_restore_tex = nullptr; }
+                      LogThrottled("alpha-restore-create", reshade::log::level::warning, 1u, 120u,
+                                   "[DLAA] alpha restore target create failed; DLSS output keeps the NGX alpha");
+                    }
+                  }
+                  if (d->alpha_restore_tex && d->alpha_restore_uav) {
+                    if (!d->alpha_restore_cs) {
+                      nd->CreateComputeShader(__dlss_alpha_restore.data(),
+                                              static_cast<SIZE_T>(__dlss_alpha_restore.size()), nullptr,
+                                              &d->alpha_restore_cs);
+                    }
+                    if (!d->alpha_restore_cb) {
+                      D3D11_BUFFER_DESC bd = {};
+                      bd.ByteWidth = 16;
+                      bd.Usage = D3D11_USAGE_DYNAMIC;
+                      bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                      bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                      nd->CreateBuffer(&bd, nullptr, &d->alpha_restore_cb);
+                    }
+                    if (d->alpha_restore_cs && d->alpha_restore_cb) {
+                      D3D11_SHADER_RESOURCE_VIEW_DESC dlss_srvd = {};
+                      dlss_srvd.Format = out_desc.Format;
+                      dlss_srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                      dlss_srvd.Texture2D.MipLevels = 1;
+                      ID3D11ShaderResourceView* dlss_srv = nullptr;
+                      nd->CreateShaderResourceView(ngx_out, &dlss_srvd, &dlss_srv);
+                      D3D11_TEXTURE2D_DESC scene_desc = {};
+                      reinterpret_cast<ID3D11Texture2D*>(src)->GetDesc(&scene_desc);
+                      D3D11_SHADER_RESOURCE_VIEW_DESC scene_srvd = {};
+                      scene_srvd.Format = scene_desc.Format;
+                      scene_srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                      scene_srvd.Texture2D.MipLevels = 1;
+                      ID3D11ShaderResourceView* scene_srv = nullptr;
+                      nd->CreateShaderResourceView(src, &scene_srvd, &scene_srv);
+                      if (dlss_srv && scene_srv) {
+                        D3D11_MAPPED_SUBRESOURCE map = {};
+                        if (SUCCEEDED(cl->Map(d->alpha_restore_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) {
+                          float* p = static_cast<float*>(map.pData);
+                          p[0] = (float)out_desc.Width;
+                          p[1] = (float)out_desc.Height;
+                          p[2] = 0.f;
+                          p[3] = 0.f;
+                          cl->Unmap(d->alpha_restore_cb, 0);
+                        }
+                        ID3D11ShaderResourceView* alpha_srvs[2] = {dlss_srv, scene_srv};
+                        cl->CSSetShaderResources(0, 2, alpha_srvs);
+                        cl->CSSetConstantBuffers(0, 1, &d->alpha_restore_cb);
+                        cl->CSSetUnorderedAccessViews(0, 1, &d->alpha_restore_uav, nullptr);
+                        cl->CSSetShader(d->alpha_restore_cs, nullptr, 0);
+                        cl->Dispatch((out_desc.Width + 7) / 8, (out_desc.Height + 7) / 8, 1);
+                        ID3D11UnorderedAccessView* null_alpha_uav = nullptr;
+                        cl->CSSetUnorderedAccessViews(0, 1, &null_alpha_uav, nullptr);
+                        ID3D11ShaderResourceView* null_alpha_srvs[2] = {};
+                        cl->CSSetShaderResources(0, 2, null_alpha_srvs);
+                        ID3D11Buffer* null_alpha_cb = nullptr;
+                        cl->CSSetConstantBuffers(0, 1, &null_alpha_cb);
+                        cl->CSSetShader(nullptr, nullptr, 0);
+                        // Every consumer of the NGX output (the t0 bind below,
+                        // the DOF producer slot, the final) must see the alpha.
+                        cl->CopyResource(ngx_out, d->alpha_restore_tex);
+                      } else {
+                        LogThrottled("alpha-restore-srv", reshade::log::level::warning, 1u, 120u,
+                                     "[DLAA] alpha restore SRV create failed; DLSS output keeps the NGX alpha");
+                      }
+                      if (dlss_srv) { dlss_srv->Release(); }
+                      if (scene_srv) { scene_srv->Release(); }
+                    }
+                  }
+                }
+              }
+            }
             std::array<renodx::utils::dlss::debug::TaggedResource, 7> tagged_resources = {
                 renodx::utils::dlss::debug::TaggedResource{
                     .tag = renodx::utils::dlss::debug::Tag::SCALING_INPUT_COLOR,
