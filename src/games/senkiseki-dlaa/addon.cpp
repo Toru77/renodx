@@ -42,6 +42,7 @@
 #include <include/reshade.hpp>
 
 #include "../../mods/shader.hpp"
+#include "../../mods/swapchain.hpp"
 #include "../../utils/dlss/debug.hpp"
 #include "../../utils/path.hpp"
 #include "../../utils/settings.hpp"
@@ -7178,6 +7179,71 @@ static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot) {
   return dlaa_ok;  // true = DLSS/debug output was bound at t0 on this draw
 }
 
+// ── Frame Generation proxy (FG2b): startup-only, restart to apply ──
+static float fg_backend_setting = 0.f;
+static bool fg_startup_backend = false;
+static bool fg_owner_decision_done = false;
+
+static std::string FgProxyStatusText() {
+  const bool proxy_accessible = renodx::utils::device_proxy::IsProxyRuntimeAccessible();
+  const char* output_owner_name = "none";
+  reshade::api::format target_format = reshade::api::format::unknown;
+  auto* data = renodx::utils::device_proxy::shared.data;
+  if (data != nullptr) {
+    {
+      const std::shared_lock lock(data->backend_mutex);
+      target_format = data->output_configuration.target_format;
+    }
+    if (data->output_owner != nullptr) {
+      output_owner_name = (data->output_owner == &renodx::mods::swapchain::v2::swapchain_handler)
+                              ? "this add-on"
+                              : "HDR mod";
+    }
+  }
+  const char* target_name = "unknown";
+  switch (target_format) {
+    case reshade::api::format::r8g8b8a8_unorm:
+      target_name = "r8g8b8a8_unorm";
+      break;
+    case reshade::api::format::r10g10b10a2_unorm:
+      target_name = "r10g10b10a2_unorm";
+      break;
+    case reshade::api::format::r16g16b16a16_float:
+      target_name = "r16g16b16a16_float";
+      break;
+    default:
+      break;
+  }
+  char line[256];
+  snprintf(line, sizeof(line), "Proxy accessible: %s | output owner: %s | target: %s",
+           proxy_accessible ? "yes" : "no", output_owner_name, target_name);
+  return line;
+}
+
+// Deferred owner registration: the owner slot was freed at attach so the HDR mod
+// can take it; without it (SDR, no HDR mod) our bridge becomes the owner here.
+static void OnInitDeviceFgProxyOwner(reshade::api::device*) {
+  if (!fg_startup_backend || fg_owner_decision_done) return;
+  fg_owner_decision_done = true;
+  auto* data = renodx::utils::device_proxy::shared.data;
+  if (data == nullptr) return;
+  if (data->output_owner == nullptr
+      && !renodx::utils::device_proxy::RegisterSwapchainHandler(&renodx::mods::swapchain::v2::swapchain_handler)) {
+    MotionReportLog(reshade::log::level::error, "[DLAA] FG proxy: bridge owner registration rejected");
+    return;
+  }
+  MotionReportLog(reshade::log::level::info, (std::string("[DLAA] FG proxy: ") + FgProxyStatusText()).c_str());
+}
+
+static bool FgProxyStatusDraw() {
+  if ((fg_backend_setting >= 0.5f) != fg_startup_backend) {
+    ImGui::TextUnformatted("Frame Generation: Restart required");
+    return false;
+  }
+  ImGui::TextUnformatted(FgProxyStatusText().c_str());
+  return false;
+}
+
 // ── Settings ──
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
@@ -7978,6 +8044,27 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "Live DLAA deployment status: which gate is blocking and which inputs were captured.",
         .on_draw = [] { return DlaaStatusDraw(); },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "FGBackend",
+        .binding = &fg_backend_setting,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Frame Generation backend",
+        .section = "Frame Generation",
+        .tooltip = "Off: no frame generation proxy. Proxy test: presents the game through the shared D3D12 proxy without generating frames. Requires a game restart.",
+        .labels = {"Off", "Proxy test"},
+    },
+    new renodx::utils::settings::Setting{
+        .key = "FGProxyStatus",
+        .binding = nullptr,
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .default_value = 0.f,
+        .label = "Proxy status",
+        .section = "Frame Generation",
+        .tooltip = "Startup proxy state: accessibility, which add-on owns the output encode, and the proxy target format. The DevKit's own D3D12 proxy feature registers an override handler and must stay off while Frame Generation is on.",
+        .on_draw = [] { return FgProxyStatusDraw(); },
+        .is_visible = [] { return fg_startup_backend || fg_backend_setting >= 0.5f; },
     },
 };
 
@@ -8969,6 +9056,35 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
       break;
   }
   renodx::utils::settings::Use(fdw_reason, &settings);
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    fg_startup_backend = fg_backend_setting >= 0.5f;
+    if (fg_startup_backend) {
+      renodx::mods::swapchain::v2::RequireOutputDevice(
+          reshade::api::device_api::d3d11, reshade::api::device_api::d3d12, true);
+      renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
+      renodx::mods::swapchain::swap_chain_proxy_shaders = {
+          {reshade::api::device_api::d3d11,
+           {.vertex_shader = __fg_output_vertex_dx11, .pixel_shader = __fg_output_dx11}},
+          {reshade::api::device_api::d3d12,
+           {.vertex_shader = __fg_output_vertex_dx12, .pixel_shader = __fg_output_dx12}},
+      };
+      renodx::utils::device_proxy::SetTargetFormat(reshade::api::format::r8g8b8a8_unorm);
+      renodx::utils::device_proxy::SetTargetColorSpace(reshade::api::color_space::srgb_nonlinear);
+    }
+  }
+  if (fg_startup_backend && fdw_reason == DLL_PROCESS_DETACH) {
+    reshade::unregister_event<reshade::addon_event::init_device>(OnInitDeviceFgProxyOwner);
+    renodx::utils::device_proxy::UnregisterSwapchainHandler(&renodx::mods::swapchain::v2::swapchain_handler);
+  }
+  if (fg_startup_backend) {
+    renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
+  }
+  if (fg_startup_backend && fdw_reason == DLL_PROCESS_ATTACH) {
+    // Free the owner slot so the HDR mod (loading after us) keeps its own bridge.
+    // Without it, the first device init takes the slot back for our pass-through.
+    renodx::utils::device_proxy::UnregisterSwapchainHandler(&renodx::mods::swapchain::v2::swapchain_handler);
+    reshade::register_event<reshade::addon_event::init_device>(OnInitDeviceFgProxyOwner);
+  }
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
   // The tail below runs for EVERY fdw_reason (DLL_THREAD_ATTACH included), so
   // the banner must be gated to process attach — otherwise it prints once per
