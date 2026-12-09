@@ -477,12 +477,15 @@ struct DlaaDeployDiag {
   uint32_t run_calls = 0u;     // RunDLAA invocations
   uint32_t eval_ok = 0u;       // successful RunDLAA (eval or debug output bound)
   uint32_t eval_fail = 0u;     // failed EvaluateDLSS
+  uint32_t bone_root_cpu = 0u; // bone roots served from the CPU upload copy
+  uint32_t bone_root_gpu = 0u; // bone roots served from the GPU readback
   uint32_t presents_without_entry = 0u;
   uint32_t last_dof_ps = 0u;   // PS hash of the last DOF producer that triggered
   uint32_t last_dof_slot = 0u; // scene-color slot used at that producer
   // Last-present copies for the ImGui row (counters are reset before ImGui draws).
   uint32_t final_entry_last = 0u, dof_entry_last = 0u, fxaa_entry_last = 0u, run_calls_last = 0u;
   uint32_t eval_ok_last = 0u, eval_fail_last = 0u;
+  uint32_t bone_root_cpu_last = 0u, bone_root_gpu_last = 0u;
   // Deploy edge tracking.
   bool deploy_active = false;
   uint32_t last_logged_reason = kDlaaReasonOk;
@@ -719,6 +722,8 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
     uint64_t frame = 0u;
     uint64_t seq = 0u;
     uint64_t serial = 0u;
+    float root[16] = {};   // first 64 bytes (root transform) of the captured bones
+    bool root_valid = false;
   };
   struct PrevBoneSnap {
     ID3D11Buffer* cur_buffer[kBoneSlots] = {};  // addon-owned structured buffers (this frame's bones)
@@ -745,6 +750,11 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
     bool drawn_since_last_present = false;
   };
   std::unordered_map<uint64_t, PrevBoneSnap> prev_bone_snaps;  // key = instance composite
+  // Root transform (first 64 bytes) of the game's stride-64 bone buffers as the
+  // game uploaded it on the CPU, keyed by buffer handle. Erased on any GPU write
+  // into the buffer; bone_root_pending_map holds a Map pointer until its Unmap.
+  std::unordered_map<uint64_t, std::array<float, 16>> bone_root_cache;
+  std::unordered_map<uint64_t, void*> bone_root_pending_map;
   uint64_t bone_snap_serial = 0u;
   bool skinned_po_motion_valid = true;
   senkiseki3::fg::FgRuntime fg;
@@ -1132,6 +1142,7 @@ static bool DlaaStatusDraw() {
               diag.final_entry_last, diag.dof_entry_last, diag.fxaa_entry_last, diag.run_calls_last,
               diag.eval_ok_last, diag.eval_fail_last, diag.presents_without_entry);
   ImGui::Text("DOF: ps=0x%08X sceneSlot=%u skip=%u", diag.last_dof_ps, diag.last_dof_slot, d->dof_reads_to_skip);
+  ImGui::Text("Bone root: cpu=%u gpu=%u", diag.bone_root_cpu_last, diag.bone_root_gpu_last);
   ImGui::Text("Color f=%u  Depth f=%u  RTV0 f=%u  b0buf=0x%llX",
               d->color_capture_frame, d->depth_capture_frame, diag.rtv0_capture_frame,
               (unsigned long long)d->last_b0_buffer.handle);
@@ -4115,6 +4126,11 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                 snap->rr = (snap->rr + 1u) % DeviceData::kBoneSlots;
                 if (snap->cur_buffer[cap_slot]) ctx->CopyResource(snap->cur_buffer[cap_slot], gb);
                 snap->slot_meta[cap_slot] = {key, gbk, d->frame_index, ++snap->cap_seq, snap->serial};
+                const auto root_it = d->bone_root_cache.find(gbk);
+                if (root_it != d->bone_root_cache.end()) {
+                  memcpy(snap->slot_meta[cap_slot].root, root_it->second.data(), 64u);
+                  snap->slot_meta[cap_slot].root_valid = true;
+                }
                 // OPT 1: mark this snap's cur as refreshed during THIS present
                 // cycle, so CapturePrevBones promotes exactly the snaps that
                 // were actually drawn (frame counters are unreliable at present
@@ -4220,10 +4236,6 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                   // the address mask boundary. Only accept a unique, close
                   // root transform from an exactly previous-frame snapshot.
                   auto* native_device = reinterpret_cast<ID3D11Device*>(cmd_list->get_device()->get_native());
-                  D3D11_BUFFER_DESC read_desc = {};
-                  read_desc.ByteWidth = 64u;
-                  read_desc.Usage = D3D11_USAGE_STAGING;
-                  read_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
                   ID3D11Buffer* readback = nullptr;
                   bool has_candidate = false;
                   if (d->frame_index > 0u) {
@@ -4238,9 +4250,24 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                       if (has_candidate) break;
                     }
                   }
-                  if (has_candidate && native_device && SUCCEEDED(native_device->CreateBuffer(&read_desc, nullptr, &readback))) {
-                    auto read_root = [&](ID3D11Buffer* source, float* matrix) {
+                  if (has_candidate && native_device) {
+                    auto read_root = [&](ID3D11Buffer* source, const float* cpu_root, float* matrix) {
+                      if (cpu_root) {
+                        memcpy(matrix, cpu_root, 64u);
+                        for (uint32_t i = 0; i < 16u; ++i) {
+                          if (!std::isfinite(matrix[i])) return false;
+                        }
+                        ++d->dlaa_diag.bone_root_cpu;
+                        return true;
+                      }
                       if (!source) return false;
+                      if (!readback) {
+                        D3D11_BUFFER_DESC read_desc = {};
+                        read_desc.ByteWidth = 64u;
+                        read_desc.Usage = D3D11_USAGE_STAGING;
+                        read_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                        if (FAILED(native_device->CreateBuffer(&read_desc, nullptr, &readback))) return false;
+                      }
                       D3D11_BOX box = {0u, 0u, 0u, 64u, 1u, 1u};
                       ctx->CopySubresourceRegion(readback, 0u, 0u, 0u, 0u, source, 0u, &box);
                       D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -4250,6 +4277,7 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                       for (uint32_t i = 0; i < 16u; ++i) {
                         if (!std::isfinite(matrix[i])) return false;
                       }
+                      ++d->dlaa_diag.bone_root_gpu;
                       return true;
                     };
                     float current_root[16] = {};
@@ -4258,14 +4286,18 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                     DeviceData::PrevBoneSnap* best_snap = nullptr;
                     int best_slot = -1;
                     bool candidates_read = true;
-                    if (read_root(gb, current_root) && d->frame_index > 0u) {
+                    const auto current_root_it = d->bone_root_cache.find(gbk);
+                    const float* current_cpu_root =
+                        (current_root_it != d->bone_root_cache.end()) ? current_root_it->second.data() : nullptr;
+                    if (read_root(gb, current_cpu_root, current_root) && d->frame_index > 0u) {
                       for (auto& [candidate_key, candidate] : d->prev_bone_snaps) {
                         if (candidate.mesh_b0 != b0k || candidate.mesh_vb != vbk || candidate.mesh_stride != vb_stride || candidate.mesh_offset != vb_offset || candidate.size != gd.ByteWidth) continue;
                         for (uint32_t s = 0u; s < DeviceData::kBoneSlots; ++s) {
                           const auto& meta = candidate.prev_meta[s];
                           if (meta.owner != candidate_key || meta.serial != candidate.serial || meta.bone == 0u || meta.frame != d->frame_index - 1u) continue;
                           float previous_root[16] = {};
-                          if (!read_root(candidate.prev_buffer[s], previous_root)) {
+                          if (!read_root(candidate.prev_buffer[s],
+                                         (meta.root_valid ? meta.root : nullptr), previous_root)) {
                             candidates_read = false;
                             break;
                           }
@@ -4294,7 +4326,7 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                         if (!candidates_read) break;
                       }
                     }
-                    readback->Release();
+                    if (readback) readback->Release();
                     if (candidates_read && best_snap && second_distance - best_distance > 0.0001f) {
                       bound_snap = best_snap;
                       own_sel_slot = best_slot;
@@ -5349,6 +5381,8 @@ static void OnDestroyResource(reshade::api::device* dev, reshade::api::resource 
   }
   if (d->dof_scene_res.handle == res.handle) d->dof_scene_res = {};
   if (d->dof_focus_res.handle == res.handle) d->dof_focus_res = {};
+  d->bone_root_cache.erase(res.handle);
+  d->bone_root_pending_map.erase(res.handle);
 }
 
 // ── Event: capture RTV0 (FXAA output target) ──
@@ -5846,6 +5880,31 @@ static bool OnUpdateBufferRegion(reshade::api::device* dev, const void* data,
   // Recursion guard: our own re-issued upload below must land unchanged.
   if (d && d->in_own_upload) return false;
   ScopedCpuTimer cpu_site(kCpuUpdateBufferRegion);
+  // Bone buffers: keep the CPU copy of the root transform that the draw-time
+  // GPU snapshot copies, and drop it when a partial upload rewrites those bytes.
+  if (d && data && dest.handle && dest_offset < 64ull) {
+    if (dest_offset > 0ull) {
+      d->bone_root_cache.erase(dest.handle);
+    } else if (size >= 64ull) {
+      const auto bone_desc = dev->get_resource_desc(dest);
+      if (bone_desc.type == reshade::api::resource_type::buffer && bone_desc.buffer.stride == 64u) {
+        std::array<float, 16> root;
+        memcpy(root.data(), data, 64u);
+        bool root_finite = true;
+        for (uint32_t i = 0u; i < 16u; ++i) {
+          if (!std::isfinite(root[i])) {
+            root_finite = false;
+            break;
+          }
+        }
+        if (root_finite) {
+          d->bone_root_cache[dest.handle] = root;
+        } else {
+          d->bone_root_cache.erase(dest.handle);
+        }
+      }
+    }
+  }
   // OPT 8: ANY upload to a tracked _Globals buffer invalidates the draw-time
   // jitter-write skip for it. This also covers partial/offset uploads that the
   // VP-capture filters below ignore but which can still touch the VP region.
@@ -5953,10 +6012,14 @@ static bool OnUpdateBufferRegion(reshade::api::device* dev, const void* data,
 // OPT 8: invalidate the draw-time jitter-write skip for a tracked _Globals
 // buffer whose contents may have been rewritten through a path other than the
 // hooked update_buffer_region (Map/Unmap, CopyResource, CopySubresourceRegion).
+// Also drops the bone-root CPU copy on any GPU write, regardless of OPT 8.
 static void InvalidateTrackedGlobalsUpload(reshade::api::device* dev, reshade::api::resource dest) {
   if (!dev || !dest.handle) return;
   auto* d = dev->get_private_data<DeviceData>();
-  if (!d || !d->globals_vp_captured) return;
+  if (!d) return;
+  // A GPU write into a cached bone buffer makes its CPU root copy stale.
+  d->bone_root_cache.erase(dest.handle);
+  if (g_opt_jitter_write_skip < 0.5f || !d->globals_vp_captured) return;
   auto it = d->globals_rec_index.find(dest.handle);
   if (it != d->globals_rec_index.end()) ++d->globals_recs[it->second].upload_seq;
 }
@@ -5964,15 +6027,13 @@ static void InvalidateTrackedGlobalsUpload(reshade::api::device* dev, reshade::a
 static bool OnCopyBufferRegionInvalidate(reshade::api::command_list* cmd_list,
                                          reshade::api::resource, uint64_t,
                                          reshade::api::resource dest, uint64_t, uint64_t) {
-  if (g_opt_jitter_write_skip >= 0.5f && cmd_list)
-    InvalidateTrackedGlobalsUpload(cmd_list->get_device(), dest);
+  if (cmd_list) InvalidateTrackedGlobalsUpload(cmd_list->get_device(), dest);
   return false;  // never block the game's copy
 }
 
 static bool OnCopyResourceInvalidate(reshade::api::command_list* cmd_list, reshade::api::resource,
                                      reshade::api::resource dest) {
-  if (g_opt_jitter_write_skip >= 0.5f && cmd_list)
-    InvalidateTrackedGlobalsUpload(cmd_list->get_device(), dest);
+  if (cmd_list) InvalidateTrackedGlobalsUpload(cmd_list->get_device(), dest);
   return false;  // never block the game's copy
 }
 
@@ -5988,6 +6049,16 @@ static void OnMapBufferRegionProbe(reshade::api::device* dev, reshade::api::reso
   // update_buffer_region did not observe this write path.
   if (g_opt_jitter_write_skip >= 0.5f && shader_injection.dlaa_jitter_enabled >= 0.5f)
     InvalidateTrackedGlobalsUpload(dev, res);
+  if (access == reshade::api::map_access::write_only ||
+      access == reshade::api::map_access::write_discard ||
+      access == reshade::api::map_access::read_write) {
+    const auto map_desc = dev->get_resource_desc(res);
+    if (map_desc.type == reshade::api::resource_type::buffer &&
+        map_desc.buffer.stride == 64u && *data) {
+      auto* d = dev->get_private_data<DeviceData>();
+      if (d) d->bone_root_pending_map[res.handle] = *data;
+    }
+  }
   if (shader_injection.dlaa_debug_logging < 0.5f) return;
   auto rd = dev->get_resource_desc(res);
   if (rd.type != reshade::api::resource_type::buffer || rd.buffer.size < 768ull) return;
@@ -5997,6 +6068,28 @@ static void OnMapBufferRegionProbe(reshade::api::device* dev, reshade::api::reso
                "[DLAA] probe: map buffer=0x%llX bufsize=%llu off=%llu len=%llu",
                (unsigned long long)res.handle, (unsigned long long)rd.buffer.size,
                (unsigned long long)offset, (unsigned long long)size);
+}
+
+// ReShade fires this before the real Unmap, so the Map pointer is still valid:
+// read the game's uploaded root transform out of it.
+static void OnUnmapBufferRegion(reshade::api::device* dev, reshade::api::resource res) {
+  if (!dev || !res.handle) return;
+  auto* d = dev->get_private_data<DeviceData>();
+  if (!d) return;
+  auto it = d->bone_root_pending_map.find(res.handle);
+  if (it == d->bone_root_pending_map.end()) return;
+  void* mapped = it->second;
+  d->bone_root_pending_map.erase(it);
+  if (!mapped) return;
+  std::array<float, 16> root;
+  memcpy(root.data(), mapped, 64u);
+  for (uint32_t i = 0u; i < 16u; ++i) {
+    if (!std::isfinite(root[i])) {
+      d->bone_root_cache.erase(res.handle);
+      return;
+    }
+  }
+  d->bone_root_cache[res.handle] = root;
 }
 
 // ── Jitter update ──
@@ -8649,6 +8742,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
       reshade::register_event<reshade::addon_event::push_descriptors>(OnPushDescriptorsCapture);
       reshade::register_event<reshade::addon_event::update_buffer_region>(OnUpdateBufferRegion);
       reshade::register_event<reshade::addon_event::map_buffer_region>(OnMapBufferRegionProbe);
+      reshade::register_event<reshade::addon_event::unmap_buffer_region>(OnUnmapBufferRegion);
       // OPT 13 / OPT 10-12-14 cache invalidation events.
       reshade::register_event<reshade::addon_event::bind_pipeline>(OnBindPipelinePsTrack);
       reshade::register_event<reshade::addon_event::destroy_resource_view>(OnDestroyResourceView);
@@ -8851,8 +8945,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
             diag.run_calls_last = diag.run_calls;
             diag.eval_ok_last = diag.eval_ok;
             diag.eval_fail_last = diag.eval_fail;
+            diag.bone_root_cpu_last = diag.bone_root_cpu;
+            diag.bone_root_gpu_last = diag.bone_root_gpu;
             diag.final_entry = 0u; diag.dof_entry = 0u; diag.fxaa_entry = 0u;
             diag.run_calls = 0u; diag.eval_ok = 0u; diag.eval_fail = 0u;
+            diag.bone_root_cpu = 0u; diag.bone_root_gpu = 0u;
           }
         }
         if (shader_injection.dlaa_enabled < 1.5f) return;  // NGX only in DLAA mode (2)
@@ -8935,6 +9032,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
       reshade::unregister_event<reshade::addon_event::draw>(OnDrawMaskHook);
       reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawMaskHookIndexed);
       reshade::unregister_event<reshade::addon_event::map_buffer_region>(OnMapBufferRegionProbe);
+      reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(OnUnmapBufferRegion);
       reshade::unregister_event<reshade::addon_event::update_buffer_region>(OnUpdateBufferRegion);
       reshade::unregister_event<reshade::addon_event::bind_pipeline>(OnBindPipelinePsTrack);
       reshade::unregister_event<reshade::addon_event::destroy_resource_view>(OnDestroyResourceView);
