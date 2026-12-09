@@ -29,6 +29,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <dxgi.h>
@@ -795,10 +796,10 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
     bool drawn_since_last_present = false;
   };
   std::unordered_map<uint64_t, PrevBoneSnap> prev_bone_snaps;  // key = instance composite
-  // Same-mesh ownership index: how many snaps in each mesh group hold a slot
+  // Same-mesh ownership index: the snaps in each mesh group that hold a slot
   // owned by the previous frame. Rebuilt lazily once per frame and kept exact
-  // by the draw-time group move, so the per-draw own check avoids an
-  // O(all snaps) scan.
+  // by the draw-time group move, so the own check and the alternate path avoid
+  // an O(all snaps) scan.
   struct MeshGroupKey {
     uint64_t b0 = 0u;
     uint64_t vb = 0u;
@@ -819,7 +820,11 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
       return static_cast<size_t>(hash);
     }
   };
-  std::unordered_map<MeshGroupKey, uint32_t, MeshGroupHash> bone_group_qualified;
+  // Key + live pointer of each mesh group's qualifying snaps. Element pointers
+  // stay valid across inserts (unordered_map does not move elements); every
+  // erase sets bone_group_index_dirty, forcing a rebuild before the next use.
+  std::unordered_map<MeshGroupKey, std::vector<std::pair<uint64_t, PrevBoneSnap*>>, MeshGroupHash>
+      bone_group_qualified;
   uint64_t bone_group_index_frame = UINT64_MAX;
   bool bone_group_index_dirty = true;
   // Root transform (first 64 bytes) of the game's stride-64 bone buffers as the
@@ -4201,19 +4206,40 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                   }
                   return false;
                 };
+                // One lazy rebuild per frame, shared by the own check and the
+                // alternate path. Group membership uses each snap's live mesh
+                // fields, so a stale index is rebuilt from those fields.
+                const auto ensure_bone_group_index = [&]() {
+                  if (!d->bone_group_index_dirty && d->bone_group_index_frame == d->frame_index) return;
+                  d->bone_group_qualified.clear();
+                  for (auto& [candidate_key, candidate] : d->prev_bone_snaps) {
+                    if (!qualifies(candidate, candidate_key)) continue;
+                    d->bone_group_qualified[DeviceData::MeshGroupKey{candidate.mesh_b0, candidate.mesh_vb,
+                                                                     candidate.mesh_stride,
+                                                                     candidate.mesh_offset, candidate.size}]
+                        .emplace_back(candidate_key, &candidate);
+                  }
+                  d->bone_group_index_frame = d->frame_index;
+                  d->bone_group_index_dirty = false;
+                };
                 // Mesh fields are live (set every draw), so a snap switching mesh
-                // while the index is live for this frame must move its count; a
+                // while the index is live for this frame must move its entry; a
                 // stale index is rebuilt from these live fields at the check.
                 const DeviceData::MeshGroupKey previous_group{snap->mesh_b0, snap->mesh_vb, snap->mesh_stride,
                                                              snap->mesh_offset, snap->size};
                 if (d->frame_index > 0u && !d->bone_group_index_dirty &&
                     d->bone_group_index_frame == d->frame_index && !(previous_group == mesh_group) &&
                     qualifies(*snap, key)) {
-                  const auto previous_count = d->bone_group_qualified.find(previous_group);
-                  if (previous_count != d->bone_group_qualified.end() && previous_count->second > 0u) {
-                    --previous_count->second;
+                  const auto previous_members = d->bone_group_qualified.find(previous_group);
+                  if (previous_members != d->bone_group_qualified.end()) {
+                    auto& members = previous_members->second;
+                    for (auto member = members.begin(); member != members.end(); ++member) {
+                      if (member->first != key) continue;
+                      members.erase(member);
+                      break;
+                    }
                   }
-                  ++d->bone_group_qualified[mesh_group];
+                  d->bone_group_qualified[mesh_group].emplace_back(key, snap);
                 }
                 snap->mesh_b0 = b0k;
                 snap->mesh_vb = vbk;
@@ -4312,19 +4338,11 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                 // unique for the mesh: another address group may contain a
                 // different instance from the same previous frame.
                 if (own_sel >= 0 && d->frame_index > 0u) {
-                  if (d->bone_group_index_dirty || d->bone_group_index_frame != d->frame_index) {
-                    d->bone_group_qualified.clear();
-                    for (const auto& [candidate_key, candidate] : d->prev_bone_snaps) {
-                      if (!qualifies(candidate, candidate_key)) continue;
-                      ++d->bone_group_qualified[DeviceData::MeshGroupKey{candidate.mesh_b0, candidate.mesh_vb,
-                                                                         candidate.mesh_stride,
-                                                                         candidate.mesh_offset, candidate.size}];
-                    }
-                    d->bone_group_index_frame = d->frame_index;
-                    d->bone_group_index_dirty = false;
-                  }
-                  const auto group_count = d->bone_group_qualified.find(mesh_group);
-                  const uint32_t count = (group_count != d->bone_group_qualified.end()) ? group_count->second : 0u;
+                  ensure_bone_group_index();
+                  const auto group_members = d->bone_group_qualified.find(mesh_group);
+                  const uint32_t count = (group_members != d->bone_group_qualified.end())
+                                             ? static_cast<uint32_t>(group_members->second.size())
+                                             : 0u;
                   const bool self_qualifies = qualifies(*snap, key);
                   const bool indexed_other = count > (self_qualifies ? 1u : 0u);
                   // Debug cross-check: run the old full scan and report any
@@ -4384,15 +4402,31 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                   ID3D11Buffer* readback = nullptr;
                   bool has_candidate = false;
                   if (d->frame_index > 0u) {
-                    for (const auto& [candidate_key, candidate] : d->prev_bone_snaps) {
-                      if (candidate.mesh_b0 != b0k || candidate.mesh_vb != vbk || candidate.mesh_stride != vb_stride || candidate.mesh_offset != vb_offset || candidate.size != gd.ByteWidth) continue;
-                      for (const auto& meta : candidate.prev_meta) {
-                        if (meta.owner == candidate_key && meta.serial == candidate.serial && meta.bone != 0u && meta.frame == d->frame_index - 1u) {
-                          has_candidate = true;
-                          break;
+                    ensure_bone_group_index();
+                    const auto group_members = d->bone_group_qualified.find(mesh_group);
+                    has_candidate =
+                        group_members != d->bone_group_qualified.end() && !group_members->second.empty();
+                    // Debug cross-check: run the old full scan and report any
+                    // disagreement instead of trusting the index silently.
+                    if (g_char_motion_debug > 0.5f) {
+                      bool scanned_candidate = false;
+                      for (const auto& [candidate_key, candidate] : d->prev_bone_snaps) {
+                        if (candidate.mesh_b0 != b0k || candidate.mesh_vb != vbk || candidate.mesh_stride != vb_stride || candidate.mesh_offset != vb_offset || candidate.size != gd.ByteWidth) continue;
+                        for (const auto& meta : candidate.prev_meta) {
+                          if (meta.owner == candidate_key && meta.serial == candidate.serial && meta.bone != 0u && meta.frame == d->frame_index - 1u) {
+                            scanned_candidate = true;
+                            break;
+                          }
                         }
+                        if (scanned_candidate) break;
                       }
-                      if (has_candidate) break;
+                      if (scanned_candidate != has_candidate) {
+                        LogThrottled(ThrottleKey("bone-group-alt", (uint32_t)key, (uint32_t)(key >> 32u)).c_str(),
+                                     reshade::log::level::warning, 1u, 200u,
+                                     "[DLAA] bone group alt index mismatch f=%u key=0x%llX indexed=%d scanned=%d",
+                                     d->frame_index, (unsigned long long)key, (int)has_candidate,
+                                     (int)scanned_candidate);
+                      }
                     }
                   }
                   if (has_candidate && native_device) {
@@ -4435,40 +4469,43 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                     const float* current_cpu_root =
                         (current_root_it != d->bone_root_cache.end()) ? current_root_it->second.data() : nullptr;
                     if (read_root(gb, current_cpu_root, current_root) && d->frame_index > 0u) {
-                      for (auto& [candidate_key, candidate] : d->prev_bone_snaps) {
-                        if (candidate.mesh_b0 != b0k || candidate.mesh_vb != vbk || candidate.mesh_stride != vb_stride || candidate.mesh_offset != vb_offset || candidate.size != gd.ByteWidth) continue;
-                        for (uint32_t s = 0u; s < DeviceData::kBoneSlots; ++s) {
-                          const auto& meta = candidate.prev_meta[s];
-                          if (meta.owner != candidate_key || meta.serial != candidate.serial || meta.bone == 0u || meta.frame != d->frame_index - 1u) continue;
-                          float previous_root[16] = {};
-                          if (!read_root(candidate.prev_buffer[s],
-                                         (meta.root_valid ? meta.root : nullptr), previous_root)) {
-                            candidates_read = false;
-                            break;
-                          }
-                          float distance = 0.f;
-                          float rotation_difference = 0.f;
-                          for (uint32_t row = 0u; row < 3u; ++row) {
-                            const float delta = current_root[row * 4u + 3u] - previous_root[row * 4u + 3u];
-                            distance += delta * delta;
-                            for (uint32_t col = 0u; col < 3u; ++col) {
-                              const float rotation_delta = current_root[row * 4u + col] - previous_root[row * 4u + col];
-                              rotation_difference += rotation_delta * rotation_delta;
+                      const auto group_members = d->bone_group_qualified.find(mesh_group);
+                      if (group_members != d->bone_group_qualified.end()) {
+                        for (const auto& [candidate_key, candidate_ptr] : group_members->second) {
+                          auto& candidate = *candidate_ptr;
+                          for (uint32_t s = 0u; s < DeviceData::kBoneSlots; ++s) {
+                            const auto& meta = candidate.prev_meta[s];
+                            if (meta.owner != candidate_key || meta.serial != candidate.serial || meta.bone == 0u || meta.frame != d->frame_index - 1u) continue;
+                            float previous_root[16] = {};
+                            if (!read_root(candidate.prev_buffer[s],
+                                           (meta.root_valid ? meta.root : nullptr), previous_root)) {
+                              candidates_read = false;
+                              break;
+                            }
+                            float distance = 0.f;
+                            float rotation_difference = 0.f;
+                            for (uint32_t row = 0u; row < 3u; ++row) {
+                              const float delta = current_root[row * 4u + 3u] - previous_root[row * 4u + 3u];
+                              distance += delta * delta;
+                              for (uint32_t col = 0u; col < 3u; ++col) {
+                                const float rotation_delta = current_root[row * 4u + col] - previous_root[row * 4u + col];
+                                rotation_difference += rotation_delta * rotation_delta;
+                              }
+                            }
+                            if (rotation_difference > 0.04f) continue;
+                            if (distance < best_distance) {
+                              if (best_snap) {
+                                second_distance = best_distance;
+                              }
+                              best_distance = distance;
+                              best_snap = &candidate;
+                              best_slot = (int)s;
+                            } else if (distance < second_distance) {
+                              second_distance = distance;
                             }
                           }
-                          if (rotation_difference > 0.04f) continue;
-                          if (distance < best_distance) {
-                            if (best_snap) {
-                              second_distance = best_distance;
-                            }
-                            best_distance = distance;
-                            best_snap = &candidate;
-                            best_slot = (int)s;
-                          } else if (distance < second_distance) {
-                            second_distance = distance;
-                          }
+                          if (!candidates_read) break;
                         }
-                        if (!candidates_read) break;
                       }
                     }
                     if (readback) readback->Release();
