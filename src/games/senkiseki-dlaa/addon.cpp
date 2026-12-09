@@ -7233,6 +7233,75 @@ static bool FgProxyStatusDraw() {
   return false;
 }
 
+// Runs only from the DLL_PROCESS_ATTACH path. Kept out of DllMain and off the
+// stack: the load-order guard scans modules, and threads that merely attach to
+// the process can have too little stack for that frame.
+static __declspec(noinline) void StartFgProxy(HMODULE h_module) {
+  fg_startup_backend = fg_backend_setting >= 0.5f;
+  if (!fg_startup_backend) return;
+  // The HDR mod (earlier file name) must already be loaded: it owns the HDR10
+  // encode, and the proxy can only follow it when it attached first.
+  const bool hdr_mod_loaded = GetModuleHandleW(L"renodx-senkiseki.addon64") != nullptr;
+  if (!hdr_mod_loaded) {
+    std::wstring hdr_mod_path;
+    hdr_mod_path.resize(32768);
+    const DWORD module_path_length = GetModuleFileNameW(
+        h_module, hdr_mod_path.data(), static_cast<DWORD>(hdr_mod_path.size()));
+    hdr_mod_path.resize(module_path_length);
+    const auto directory_end = hdr_mod_path.find_last_of(L"\\/");
+    if (directory_end != std::wstring::npos) {
+      hdr_mod_path.resize(directory_end + 1);
+      hdr_mod_path += L"renodx-senkiseki.addon64";
+      if (GetFileAttributesW(hdr_mod_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        fg_proxy_blocked_reason =
+            "Load order: rename this add-on so it loads after renodx-senkiseki.addon64 (e.g. renodx-senkiseki_dlaa.addon64)";
+      }
+    }
+  }
+  // The DevKit owns the proxy event election when it loads first, so it must
+  // come after us for our module to own the host-to-proxy copy.
+  if (fg_proxy_blocked_reason.empty()) {
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+      MODULEENTRY32W entry = {};
+      entry.dwSize = sizeof(entry);
+      for (BOOL valid = Module32FirstW(snapshot, &entry); valid != FALSE; valid = Module32NextW(snapshot, &entry)) {
+        std::wstring module_name = entry.szModule;
+        for (auto& character : module_name) {
+          character = static_cast<wchar_t>(towlower(character));
+        }
+        if (module_name.find(L"devkit") != std::wstring::npos && module_name.ends_with(L".addon64")) {
+          fg_proxy_blocked_reason =
+              "Load order: the DevKit must load after this add-on (e.g. rename it renodx-zdevkit.addon64)";
+          break;
+        }
+      }
+      CloseHandle(snapshot);
+    }
+  }
+  if (!fg_proxy_blocked_reason.empty()) {
+    MotionReportLog(reshade::log::level::warning,
+                    (std::string("[DLAA] FG proxy disabled: ") + fg_proxy_blocked_reason).c_str());
+    return;
+  }
+  fg_proxy_started = true;
+  renodx::mods::swapchain::v2::RequireOutputDevice(
+      reshade::api::device_api::d3d11, reshade::api::device_api::d3d12, true);
+  renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
+  renodx::mods::swapchain::swap_chain_proxy_shaders = {
+      {reshade::api::device_api::d3d11,
+       {.vertex_shader = __fg_output_vertex_dx11, .pixel_shader = __fg_output_dx11}},
+      {reshade::api::device_api::d3d12,
+       {.vertex_shader = __fg_output_vertex_dx12, .pixel_shader = __fg_output_dx12}},
+  };
+  if (hdr_mod_loaded) {
+    renodx::mods::swapchain::SetUseHDR10(true);
+  } else {
+    renodx::utils::device_proxy::SetTargetFormat(reshade::api::format::r8g8b8a8_unorm);
+    renodx::utils::device_proxy::SetTargetColorSpace(reshade::api::color_space::srgb_nonlinear);
+  }
+}
+
 // ── Settings ──
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
@@ -9046,68 +9115,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
   }
   renodx::utils::settings::Use(fdw_reason, &settings);
   if (fdw_reason == DLL_PROCESS_ATTACH) {
-    fg_startup_backend = fg_backend_setting >= 0.5f;
-    if (fg_startup_backend) {
-      // The HDR mod (earlier file name) must already be loaded: it owns the HDR10
-      // encode, and the proxy can only follow it when it attached first.
-      const bool hdr_mod_loaded = GetModuleHandleW(L"renodx-senkiseki.addon64") != nullptr;
-      if (!hdr_mod_loaded) {
-        wchar_t module_path[32768] = {};
-        const DWORD module_path_length = GetModuleFileNameW(h_module, module_path, 32768);
-        std::wstring hdr_mod_path(module_path, module_path_length);
-        const auto directory_end = hdr_mod_path.find_last_of(L"\\/");
-        if (directory_end != std::wstring::npos) {
-          hdr_mod_path.resize(directory_end + 1);
-          hdr_mod_path += L"renodx-senkiseki.addon64";
-          if (GetFileAttributesW(hdr_mod_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            fg_proxy_blocked_reason =
-                "Load order: rename this add-on so it loads after renodx-senkiseki.addon64 (e.g. renodx-senkiseki_dlaa.addon64)";
-          }
-        }
-      }
-      // The DevKit owns the proxy event election when it loads first, so it must
-      // come after us for our module to own the host-to-proxy copy.
-      if (fg_proxy_blocked_reason.empty()) {
-        const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
-        if (snapshot != INVALID_HANDLE_VALUE) {
-          MODULEENTRY32W entry = {};
-          entry.dwSize = sizeof(entry);
-          for (BOOL valid = Module32FirstW(snapshot, &entry); valid != FALSE; valid = Module32NextW(snapshot, &entry)) {
-            std::wstring module_name = entry.szModule;
-            for (auto& character : module_name) {
-              character = static_cast<wchar_t>(towlower(character));
-            }
-            if (module_name.find(L"devkit") != std::wstring::npos && module_name.ends_with(L".addon64")) {
-              fg_proxy_blocked_reason =
-                  "Load order: the DevKit must load after this add-on (e.g. rename it renodx-zdevkit.addon64)";
-              break;
-            }
-          }
-          CloseHandle(snapshot);
-        }
-      }
-      if (!fg_proxy_blocked_reason.empty()) {
-        MotionReportLog(reshade::log::level::warning,
-                        (std::string("[DLAA] FG proxy disabled: ") + fg_proxy_blocked_reason).c_str());
-      } else {
-        fg_proxy_started = true;
-        renodx::mods::swapchain::v2::RequireOutputDevice(
-            reshade::api::device_api::d3d11, reshade::api::device_api::d3d12, true);
-        renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
-        renodx::mods::swapchain::swap_chain_proxy_shaders = {
-            {reshade::api::device_api::d3d11,
-             {.vertex_shader = __fg_output_vertex_dx11, .pixel_shader = __fg_output_dx11}},
-            {reshade::api::device_api::d3d12,
-             {.vertex_shader = __fg_output_vertex_dx12, .pixel_shader = __fg_output_dx12}},
-        };
-        if (hdr_mod_loaded) {
-          renodx::mods::swapchain::SetUseHDR10(true);
-        } else {
-          renodx::utils::device_proxy::SetTargetFormat(reshade::api::format::r8g8b8a8_unorm);
-          renodx::utils::device_proxy::SetTargetColorSpace(reshade::api::color_space::srgb_nonlinear);
-        }
-      }
-    }
+    StartFgProxy(h_module);
   }
   if (fg_proxy_started) {
     renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
