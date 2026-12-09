@@ -336,9 +336,9 @@ static float g_opt_motion_rtv_cache = 1.f;   // OPT 14: MaybeAppendMotionRtvStri
                                              // instead of re-querying descs/resources every character draw.
 
 // ── CPU profiler (DLAACpuProfile, default off, DLAA mode only) ──
-// Per-site QueryPerformanceCounter accumulators. The scoped timer costs two
-// predictable branches when the toggle is off. Present logs a per-frame ms
-// breakdown every 120 frames.
+// Per-site QueryPerformanceCounter accumulators copied into a 30-frame ring at
+// present; the settings panel copies the report to the clipboard. The scoped
+// timer costs two predictable branches when the toggle is off.
 static float g_cpu_profile = 0.f;
 enum CpuProfileSite : uint32_t {
   kCpuDrawHook = 0u,
@@ -352,15 +352,53 @@ enum CpuProfileSite : uint32_t {
   kCpuUpdateBufferRegion,
   kCpuRunDlaa,
   kCpuPresent,
+  kCpuDrawState,
+  kCpuDrawDiag,
+  kCpuEffectMask,
+  kCpuDofTrigger,
+  kCpuBvsQuery,
+  kCpuBvsSnap,
+  kCpuBvsCapture,
+  kCpuBvsOwn,
+  kCpuBvsAlt,
+  kCpuBvsBind,
+  kCpuBufBone,
+  kCpuBufJitter,
+  kCpuPrevBones,
   kCpuSiteCount,
 };
 static const char* const kCpuProfileNames[kCpuSiteCount] = {
     "draw", "restore", "vp-write", "bind-vs", "bind-rigid", "motion-rtv",
-    "push-desc", "bind-rt", "buf-update", "run-dlaa", "present"};
+    "push-desc", "bind-rt", "buf-update", "run-dlaa", "present",
+    "state", "diag", "effect-mask", "dof-trigger",
+    "bvs-query", "bvs-snap", "bvs-capture", "bvs-own", "bvs-alt", "bvs-bind",
+    "buf-bone", "buf-jitter", "prev-bones"};
+// -1 = top level; otherwise the parent site. Used for indentation and the
+// "(other)" row only.
+static const int8_t kCpuProfileParent[kCpuSiteCount] = {
+    -1, kCpuDrawHook, kCpuDrawHook, kCpuDrawHook, kCpuDrawHook, kCpuDrawHook,
+    -1, -1, -1, -1, -1,
+    kCpuDrawHook, kCpuDrawHook, kCpuDrawHook, kCpuDrawHook,
+    kCpuBindPatchedVs, kCpuBindPatchedVs, kCpuBindPatchedVs,
+    kCpuBindPatchedVs, kCpuBindPatchedVs, kCpuBindPatchedVs,
+    kCpuUpdateBufferRegion, kCpuUpdateBufferRegion,
+    kCpuPresent,
+};
+constexpr uint32_t kCpuProfileFrames = 30u;
+struct CpuProfileFrame {
+  uint64_t ticks[kCpuSiteCount] = {};
+  uint32_t calls[kCpuSiteCount] = {};
+  uint64_t max_call[kCpuSiteCount] = {};
+  uint64_t frame_ticks = 0u;
+};
 struct CpuProfileState {
   std::atomic<uint64_t> ticks[kCpuSiteCount] = {};
   std::atomic<uint32_t> calls[kCpuSiteCount] = {};
-  uint32_t frames = 0u;
+  std::atomic<uint64_t> max_call[kCpuSiteCount] = {};
+  CpuProfileFrame ring[kCpuProfileFrames] = {};
+  uint32_t write_index = 0u;
+  uint32_t filled = 0u;
+  uint64_t last_present = 0u;
 };
 static CpuProfileState g_cpu_profile_state;
 
@@ -386,40 +424,46 @@ struct ScopedCpuTimer {
   explicit ScopedCpuTimer(CpuProfileSite s) : site(s) {
     start = CpuProfileActive() ? CpuNow() : 0u;
   }
-  ~ScopedCpuTimer() {
+  ~ScopedCpuTimer() { Stop(); }
+  void Stop() {
     if (start == 0u) return;
-    g_cpu_profile_state.ticks[site].fetch_add(CpuNow() - start, std::memory_order_relaxed);
-    g_cpu_profile_state.calls[site].fetch_add(1u, std::memory_order_relaxed);
+    const uint64_t dt = CpuNow() - start;
+    start = 0u;
+    auto& state = g_cpu_profile_state;
+    state.ticks[site].fetch_add(dt, std::memory_order_relaxed);
+    state.calls[site].fetch_add(1u, std::memory_order_relaxed);
+    if (dt > state.max_call[site].load(std::memory_order_relaxed)) {
+      state.max_call[site].store(dt, std::memory_order_relaxed);
+    }
   }
 };
-static void CpuProfileLogFrame() {
+static void CpuProfileEndFrame() {
+  auto& state = g_cpu_profile_state;
   if (!CpuProfileActive()) {
     // Reset so a later enable starts clean.
     for (uint32_t i = 0u; i < kCpuSiteCount; ++i) {
-      g_cpu_profile_state.ticks[i].store(0u, std::memory_order_relaxed);
-      g_cpu_profile_state.calls[i].store(0u, std::memory_order_relaxed);
+      state.ticks[i].store(0u, std::memory_order_relaxed);
+      state.calls[i].store(0u, std::memory_order_relaxed);
+      state.max_call[i].store(0u, std::memory_order_relaxed);
     }
-    g_cpu_profile_state.frames = 0u;
+    state.write_index = 0u;
+    state.filled = 0u;
+    state.last_present = 0u;
     return;
   }
-  ++g_cpu_profile_state.frames;
-  if (g_cpu_profile_state.frames < 120u) return;
-  const double freq = (double)CpuFrequency();
-  const double frames = (double)g_cpu_profile_state.frames;
-  char buf[640];
-  int pos = snprintf(buf, sizeof(buf), "[DLAA] cpu/%.0ff", frames);
-  for (uint32_t i = 0u; i < kCpuSiteCount && pos > 0 && pos < (int)sizeof(buf); ++i) {
-    const double ms = (double)g_cpu_profile_state.ticks[i].load(std::memory_order_relaxed) * 1000.0 / (freq * frames);
-    const uint32_t calls = g_cpu_profile_state.calls[i].load(std::memory_order_relaxed);
-    pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, " %s=%.3fms/%uc", kCpuProfileNames[i], ms,
-                    (unsigned)(calls / (uint32_t)frames));
-  }
-  MotionReportLog(reshade::log::level::info, buf);
+  const uint64_t now = CpuNow();
+  CpuProfileFrame& frame = state.ring[state.write_index];
   for (uint32_t i = 0u; i < kCpuSiteCount; ++i) {
-    g_cpu_profile_state.ticks[i].store(0u, std::memory_order_relaxed);
-    g_cpu_profile_state.calls[i].store(0u, std::memory_order_relaxed);
+    frame.ticks[i] = state.ticks[i].exchange(0u, std::memory_order_relaxed);
+    frame.calls[i] = state.calls[i].exchange(0u, std::memory_order_relaxed);
+    frame.max_call[i] = state.max_call[i].exchange(0u, std::memory_order_relaxed);
   }
-  g_cpu_profile_state.frames = 0u;
+  frame.frame_ticks = (state.last_present != 0u && now > state.last_present) ? (now - state.last_present) : 0u;
+  state.last_present = now;
+  state.write_index = (state.write_index + 1u) % kCpuProfileFrames;
+  if (state.filled < kCpuProfileFrames) {
+    ++state.filled;
+  }
 }
 
 // ── DLAA deployment diagnostics ─────────────────────────────────────────────
@@ -3974,6 +4018,7 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
     // is ring-period stale but never mixed across characters). Only ever bind
     // our own snapshot SRV (never the game's SRV itself) so the ld_structured
     // descriptor kind is always valid.
+    ScopedCpuTimer cpu_query(kCpuBvsQuery);
     ID3D11Buffer* b0 = nullptr;
     ctx->VSGetConstantBuffers(0u, 1u, &b0);
     ID3D11Buffer* vb0 = nullptr;
@@ -4089,8 +4134,11 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                              pvh, pph, (unsigned long long)gbk, (unsigned long long)key,
                              vp_m00, vp_m03);
               }
+              cpu_query.Stop();
+              ScopedCpuTimer cpu_snap(kCpuBvsSnap);
               DeviceData::PrevBoneSnap* snap =
                   EnsurePrevBoneSnap(cmd_list->get_device(), d, key, gd.ByteWidth);
+              cpu_snap.Stop();
               // Phase B diagnostic: which bones are shared across keys (sharing)
               // and which keys rotate through multiple bone handles (ring).
               if (PhasebDbgActive()) {
@@ -4116,6 +4164,7 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                 // (CapturePrevBones), so t1 = prev = the PREVIOUS frame's
                 // FINAL pose = truly 1 frame old for the main-pass draws.
                 const uint64_t prev_last_draw = snap->last_draw_frame;
+                ScopedCpuTimer cpu_capture(kCpuBvsCapture);
                 // Round-robin capture: write THIS frame's bones into slot rr and
                 // advance the cursor. Same-mesh instances (e.g. two identical
                 // robots) share ONE snapshot, so consecutive draws rotate through
@@ -4131,6 +4180,7 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                   memcpy(snap->slot_meta[cap_slot].root, root_it->second.data(), 64u);
                   snap->slot_meta[cap_slot].root_valid = true;
                 }
+                cpu_capture.Stop();
                 // OPT 1: mark this snap's cur as refreshed during THIS present
                 // cycle, so CapturePrevBones promotes exactly the snaps that
                 // were actually drawn (frame counters are unreliable at present
@@ -4143,6 +4193,7 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                 // mismatched, or multi-handle (ambiguous co-tenant) slots are
                 // rejected; the draw then binds no real prev and the motion
                 // target is not appended, so the pixel keeps camera/depth MV.
+                ScopedCpuTimer cpu_own(kCpuBvsOwn);
                 const uint64_t snap_age = snap->prev_capture_frame
                                               ? (d->frame_index - snap->prev_capture_frame)
                                               : UINT64_MAX;
@@ -4224,10 +4275,12 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
                   }
                 }
                 own_sel_slot = own_sel;
+                cpu_own.Stop();
                 if (own_sel >= 0) {
                   bound_snap = snap;
                   d->skinned_po_motion_valid = true;
                 } else {
+                  ScopedCpuTimer cpu_alt(kCpuBvsAlt);
                   bound_snap = nullptr;
                   snap_miss_reason = 7;
                   d->skinned_po_motion_valid = false;
@@ -4672,6 +4725,7 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
   // MaybeRestorePatchedBinds (next draw) puts them back so our extra structured
   // SRV / prevVP CB never leak into later draws that read the slot as a
   // Texture2D/other type (that descriptor-kind mismatch TDRs the GPU).
+  ScopedCpuTimer cpu_bind(kCpuBvsBind);
   for (uint32_t s = 0u; s < DeviceData::kBoneSlots; ++s) {
     ID3D11ShaderResourceView* cur_t = nullptr;
     ctx->VSGetShaderResources(it->second.prev_bone_t_slot + s, 1u, &cur_t);
@@ -4703,6 +4757,7 @@ static void MaybeBindPatchedVs(reshade::api::command_list* cmd_list, DeviceData*
     ID3D11Buffer* cbs[1] = {d->prev_vp_cb};
     ctx->VSSetConstantBuffers(it->second.prev_vp_cb_slot, 1u, cbs);
   }
+  cpu_bind.Stop();
   if (PhasebDbgActive()) {
     if (DiagCtxActive(d)) {
       char bline[256];
@@ -5255,26 +5310,56 @@ static bool OnDrawMaskHook(reshade::api::command_list* cmd_list, uint32_t, uint3
     // OPT 5: query the current pipeline state ONCE per draw and share the VS/PS
     // hashes with all per-draw helpers (the hook never changes pipeline state,
     // so every helper sees the same hashes).
-    if (g_opt_shared_state >= 0.5f) {
-      auto* st = renodx::utils::shader::GetCurrentState(cmd_list);
-      d->draw_vh = st ? renodx::utils::shader::GetCurrentVertexShaderHash(st) : 0u;
-      d->draw_ph = st ? renodx::utils::shader::GetCurrentPixelShaderHash(st) : 0u;
+    {
+      ScopedCpuTimer cpu_state(kCpuDrawState);
+      if (g_opt_shared_state >= 0.5f) {
+        auto* st = renodx::utils::shader::GetCurrentState(cmd_list);
+        d->draw_vh = st ? renodx::utils::shader::GetCurrentVertexShaderHash(st) : 0u;
+        d->draw_ph = st ? renodx::utils::shader::GetCurrentPixelShaderHash(st) : 0u;
+      }
     }
-    WatchdogStampDraw(cmd_list, d, "enter");
+    {
+      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
+      WatchdogStampDraw(cmd_list, d, "enter");
+    }
     MaybeRestorePatchedBinds(cmd_list, d);
-    Phase0ProbeDraw(cmd_list, d);
-    MaybeTraceCrashWindow(cmd_list, d);
-    MaybeLogItemDraw(cmd_list, d);
-    MaybeLogOmState(cmd_list, d);
+    {
+      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
+      Phase0ProbeDraw(cmd_list, d);
+    }
+    {
+      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
+      MaybeTraceCrashWindow(cmd_list, d);
+    }
+    {
+      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
+      MaybeLogItemDraw(cmd_list, d);
+    }
+    {
+      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
+      MaybeLogOmState(cmd_list, d);
+    }
     ApplyPerDrawJitter(cmd_list, d);
     MaybeWriteGlobalsVp(cmd_list, d);
-    MaybeLogEffectDraw(cmd_list, d);
-    MaybeAppendEffectMask(cmd_list, d);
+    {
+      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
+      MaybeLogEffectDraw(cmd_list, d);
+    }
+    {
+      ScopedCpuTimer cpu_mask(kCpuEffectMask);
+      MaybeAppendEffectMask(cmd_list, d);
+    }
     MaybeBindPatchedVs(cmd_list, d);
     MaybeBindPatchedRigidVs(cmd_list, d);
     MaybeAppendMotionRtvStrict(cmd_list, d);
-    MaybeRunDofProducerDlaa(cmd_list, d);
-    WatchdogStampDraw(cmd_list, d, "done");
+    {
+      ScopedCpuTimer cpu_dof(kCpuDofTrigger);
+      MaybeRunDofProducerDlaa(cmd_list, d);
+    }
+    {
+      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
+      WatchdogStampDraw(cmd_list, d, "done");
+    }
   }
   return false;
 }
@@ -5287,26 +5372,56 @@ static bool OnDrawMaskHookIndexed(reshade::api::command_list* cmd_list, uint32_t
     // OPT 5: query the current pipeline state ONCE per draw and share the VS/PS
     // hashes with all per-draw helpers (the hook never changes pipeline state,
     // so every helper sees the same hashes).
-    if (g_opt_shared_state >= 0.5f) {
-      auto* st = renodx::utils::shader::GetCurrentState(cmd_list);
-      d->draw_vh = st ? renodx::utils::shader::GetCurrentVertexShaderHash(st) : 0u;
-      d->draw_ph = st ? renodx::utils::shader::GetCurrentPixelShaderHash(st) : 0u;
+    {
+      ScopedCpuTimer cpu_state(kCpuDrawState);
+      if (g_opt_shared_state >= 0.5f) {
+        auto* st = renodx::utils::shader::GetCurrentState(cmd_list);
+        d->draw_vh = st ? renodx::utils::shader::GetCurrentVertexShaderHash(st) : 0u;
+        d->draw_ph = st ? renodx::utils::shader::GetCurrentPixelShaderHash(st) : 0u;
+      }
     }
-    WatchdogStampDraw(cmd_list, d, "enter");
+    {
+      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
+      WatchdogStampDraw(cmd_list, d, "enter");
+    }
     MaybeRestorePatchedBinds(cmd_list, d);
-    Phase0ProbeDraw(cmd_list, d);
-    MaybeTraceCrashWindow(cmd_list, d);
-    MaybeLogItemDraw(cmd_list, d);
-    MaybeLogOmState(cmd_list, d);
+    {
+      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
+      Phase0ProbeDraw(cmd_list, d);
+    }
+    {
+      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
+      MaybeTraceCrashWindow(cmd_list, d);
+    }
+    {
+      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
+      MaybeLogItemDraw(cmd_list, d);
+    }
+    {
+      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
+      MaybeLogOmState(cmd_list, d);
+    }
     ApplyPerDrawJitter(cmd_list, d);
     MaybeWriteGlobalsVp(cmd_list, d);
-    MaybeLogEffectDraw(cmd_list, d);
-    MaybeAppendEffectMask(cmd_list, d);
+    {
+      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
+      MaybeLogEffectDraw(cmd_list, d);
+    }
+    {
+      ScopedCpuTimer cpu_mask(kCpuEffectMask);
+      MaybeAppendEffectMask(cmd_list, d);
+    }
     MaybeBindPatchedVs(cmd_list, d);
     MaybeBindPatchedRigidVs(cmd_list, d);
     MaybeAppendMotionRtvStrict(cmd_list, d);
-    MaybeRunDofProducerDlaa(cmd_list, d);
-    WatchdogStampDraw(cmd_list, d, "done");
+    {
+      ScopedCpuTimer cpu_dof(kCpuDofTrigger);
+      MaybeRunDofProducerDlaa(cmd_list, d);
+    }
+    {
+      ScopedCpuTimer cpu_diag(kCpuDrawDiag);
+      WatchdogStampDraw(cmd_list, d, "done");
+    }
   }
   return false;
 }
@@ -5883,6 +5998,7 @@ static bool OnUpdateBufferRegion(reshade::api::device* dev, const void* data,
   // Bone buffers: keep the CPU copy of the root transform that the draw-time
   // GPU snapshot copies, and drop it when a partial upload rewrites those bytes.
   if (d && data && dest.handle && dest_offset < 64ull) {
+    ScopedCpuTimer cpu_bone(kCpuBufBone);
     if (dest_offset > 0ull) {
       d->bone_root_cache.erase(dest.handle);
     } else if (size >= 64ull) {
@@ -5990,22 +6106,25 @@ static bool OnUpdateBufferRegion(reshade::api::device* dev, const void* data,
   // bind order, or UpdateSubresource-on-bound-buffer behavior. World (c44+) and
   // every other per-object field are copied verbatim.
   if (size > 2048ull) return false;  // _Globals are 848-1376B; skip anything larger
-  uint8_t patched[2048];
-  memcpy(patched, data, (size_t)size);
-  float* vpd = reinterpret_cast<float*>(patched + (size_t)(160ull - dest_offset));
-  const float jx = d->jitter_x, jy = d->jitter_y;
-  for (int i = 0; i < 4; ++i) {
-    vpd[i] += jx * vpd[12 + i];
-    vpd[4 + i] += jy * vpd[12 + i];
+  {
+    ScopedCpuTimer cpu_jitter(kCpuBufJitter);
+    uint8_t patched[2048];
+    memcpy(patched, data, (size_t)size);
+    float* vpd = reinterpret_cast<float*>(patched + (size_t)(160ull - dest_offset));
+    const float jx = d->jitter_x, jy = d->jitter_y;
+    for (int i = 0; i < 4; ++i) {
+      vpd[i] += jx * vpd[12 + i];
+      vpd[4 + i] += jy * vpd[12 + i];
+    }
+    if (shader_injection.dlaa_debug_logging > 0.5f) {
+      LogThrottled("source-patch", reshade::log::level::info, 5u, 1000u,
+                   "[DLAA] global: SOURCE PATCH buffer=0x%llX size=%llu jx=%.4f jy=%.4f",
+                   (unsigned long long)dest.handle, (unsigned long long)size, jx, jy);
+    }
+    d->in_own_upload = true;
+    dev->update_buffer_region(patched, dest, dest_offset, size);
+    d->in_own_upload = false;
   }
-  if (shader_injection.dlaa_debug_logging > 0.5f) {
-    LogThrottled("source-patch", reshade::log::level::info, 5u, 1000u,
-                 "[DLAA] global: SOURCE PATCH buffer=0x%llX size=%llu jx=%.4f jy=%.4f",
-                 (unsigned long long)dest.handle, (unsigned long long)size, jx, jy);
-  }
-  d->in_own_upload = true;
-  dev->update_buffer_region(patched, dest, dest_offset, size);
-  d->in_own_upload = false;
   return true;  // block the game's original (unjittered) upload
 }
 
@@ -7809,9 +7928,127 @@ renodx::utils::settings::Settings settings = {
         .default_value = 0.f,
         .label = "CPU Profile (DLAA)",
         .section = "Antialiasing",
-        .tooltip = "Diagnostic: while DLAA mode is active, accumulate QueryPerformanceCounter time per hook site (draw, restore, vp-write, bind-vs, bind-rigid, motion-rtv, push-desc, bind-rt, buf-update, run-dlaa, present) and log a per-frame ms breakdown to ReShade.log every 120 frames. Live.",
+        .tooltip = "Diagnostic: while DLAA mode is active, record QueryPerformanceCounter time per hook site (draw and its sub-timers, restore, vp-write, bind-vs, bind-rigid, motion-rtv, push-desc, bind-rt, buf-update, run-dlaa, present) for the last 30 frames. Nothing is written to the log; use Copy Report below. Live.",
         .labels = {"Off", "On"},
         .is_visible = [] { return g_fg_page < 0.5f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "DLAACpuProfileReport",
+        .binding = nullptr,
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .default_value = 0.f,
+        .label = "CPU Profile Report",
+        .section = "Antialiasing",
+        .tooltip = "Copy the last 30 recorded CPU profile frames: per-timer average, worst frame, calls per frame and worst single call.",
+        .on_draw = [] {
+          auto& state = g_cpu_profile_state;
+          if (ImGui::Button("Copy Report")) {
+            const uint32_t frames = state.filled;
+            const double freq = (double)CpuFrequency();
+            const double frame_count = (frames > 0u) ? (double)frames : 1.0;
+            double avg_ms[kCpuSiteCount] = {};
+            double max_ms[kCpuSiteCount] = {};
+            double calls_per_frame[kCpuSiteCount] = {};
+            double max_call_us[kCpuSiteCount] = {};
+            uint64_t frame_time_sum = 0u;
+            uint64_t frame_time_max = 0u;
+            uint32_t frame_time_count = 0u;
+            for (uint32_t f = 0u; f < frames; ++f) {
+              const CpuProfileFrame& frame = state.ring[f];
+              for (uint32_t i = 0u; i < kCpuSiteCount; ++i) {
+                const double site_ms = (double)frame.ticks[i] * 1000.0 / freq;
+                avg_ms[i] += site_ms;
+                if (site_ms > max_ms[i]) {
+                  max_ms[i] = site_ms;
+                }
+                calls_per_frame[i] += (double)frame.calls[i];
+                const double call_us = (double)frame.max_call[i] * 1000000.0 / freq;
+                if (call_us > max_call_us[i]) {
+                  max_call_us[i] = call_us;
+                }
+              }
+              frame_time_sum += frame.frame_ticks;
+              if (frame.frame_ticks != 0u) {
+                ++frame_time_count;
+              }
+              if (frame.frame_ticks > frame_time_max) {
+                frame_time_max = frame.frame_ticks;
+              }
+            }
+            for (uint32_t i = 0u; i < kCpuSiteCount; ++i) {
+              avg_ms[i] /= frame_count;
+              calls_per_frame[i] /= frame_count;
+            }
+            std::string report;
+            char line[192];
+            snprintf(line, sizeof(line), "Senkiseki DLAA CPU profile: last %u frames\n", frames);
+            report += line;
+            snprintf(line, sizeof(line), "frame time: avg %.3f ms  max %.3f ms\n",
+                     (frame_time_count > 0u) ? (double)frame_time_sum * 1000.0 / (freq * (double)frame_time_count) : 0.0,
+                     (double)frame_time_max * 1000.0 / freq);
+            report += line;
+            snprintf(line, sizeof(line), "%-17s %8s %8s %7s %11s\n", "timer", "avg ms", "max ms", "calls/f", "max call us");
+            report += line;
+            auto append_row = [&](uint32_t site, uint32_t depth) {
+              char label[32];
+              snprintf(label, sizeof(label), "%*s%s", (int)(depth * 2u), "", kCpuProfileNames[site]);
+              char row[192];
+              snprintf(row, sizeof(row), "%-17s %8.3f %8.3f %7.1f %11.1f\n", label, avg_ms[site],
+                       max_ms[site], calls_per_frame[site], max_call_us[site]);
+              report += row;
+            };
+            // bind-vs is itself a child of draw, so print depth-first.
+            auto append_tree = [&](auto&& self, uint32_t site, uint32_t depth) -> void {
+              append_row(site, depth);
+              double children_avg = 0.0;
+              bool has_child = false;
+              for (uint32_t child = 0u; child < kCpuSiteCount; ++child) {
+                if (kCpuProfileParent[child] != (int8_t)site) continue;
+                self(self, child, depth + 1u);
+                children_avg += avg_ms[child];
+                has_child = true;
+              }
+              if (!has_child) return;
+              const double other_avg = (avg_ms[site] > children_avg) ? (avg_ms[site] - children_avg) : 0.0;
+              char other_label[32];
+              snprintf(other_label, sizeof(other_label), "%*s(other)", (int)((depth + 1u) * 2u), "");
+              snprintf(line, sizeof(line), "%-17s %8.3f %8s %7s %11s\n", other_label, other_avg, "-", "-", "-");
+              report += line;
+            };
+            for (uint32_t site = 0u; site < kCpuSiteCount; ++site) {
+              if (kCpuProfileParent[site] >= 0) continue;
+              append_tree(append_tree, site, 0u);
+            }
+            uint64_t total_sum = 0u;
+            uint64_t total_max = 0u;
+            for (uint32_t f = 0u; f < frames; ++f) {
+              uint64_t sum = 0u;
+              for (uint32_t i = 0u; i < kCpuSiteCount; ++i) {
+                if (kCpuProfileParent[i] < 0) {
+                  sum += state.ring[f].ticks[i];
+                }
+              }
+              total_sum += sum;
+              if (sum > total_max) {
+                total_max = sum;
+              }
+            }
+            snprintf(line, sizeof(line), "%-17s %8.3f %8.3f\n", "total (top level)",
+                     (double)total_sum * 1000.0 / (freq * frame_count), (double)total_max * 1000.0 / freq);
+            report += line;
+            report += "Legend: indented rows are part of their parent. run-dlaa can run inside dof-trigger. present cost is counted in the next frame. Timers add a small overhead of their own.\n";
+            ImGui::SetClipboardText(report.c_str());
+          }
+          if (shader_injection.dlaa_enabled < 1.5f) {
+            ImGui::TextDisabled("DLAA mode is off: nothing is recorded");
+          } else {
+            char overlay[48];
+            snprintf(overlay, sizeof(overlay), "%u/%u frames", state.filled, kCpuProfileFrames);
+            ImGui::ProgressBar((float)state.filled / (float)kCpuProfileFrames, ImVec2(-1, 0), overlay);
+          }
+          return false;
+        },
+        .is_visible = [] { return g_fg_page < 0.5f && g_cpu_profile > 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "DLAAStatus",
@@ -8764,6 +9001,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
              const reshade::api::rect*, const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
         auto* dev = swapchain->get_device();
         if (!dev) return;
+        CpuProfileEndFrame();
         ScopedCpuTimer cpu_site(kCpuPresent);
         // Always track output resolution for depth validation
         auto* d = dev->get_private_data<DeviceData>();
@@ -8867,13 +9105,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
           // the next frame's patched VS re-skins with the PREVIOUS frame's bones.
           // Gated by DLAAPerObjectMotion = Prev-Bone (handled inside CapturePrevBones).
           {
-            auto* pcmd = queue->get_immediate_command_list();
-            if (pcmd) CapturePrevBones(pcmd, d);
-          }
-          // Phase W: promote rigid (weapon) World snapshots (cur -> prev).
-          {
-            auto* pcmd = queue->get_immediate_command_list();
-            if (pcmd) CapturePrevWorlds(pcmd, d);
+            ScopedCpuTimer cpu_prev_bones(kCpuPrevBones);
+            {
+              auto* pcmd = queue->get_immediate_command_list();
+              if (pcmd) CapturePrevBones(pcmd, d);
+            }
+            // Phase W: promote rigid (weapon) World snapshots (cur -> prev).
+            {
+              auto* pcmd = queue->get_immediate_command_list();
+              if (pcmd) CapturePrevWorlds(pcmd, d);
+            }
           }
           // Phase B diagnostic: read back the swapped motion target so the log
           // shows what the velocity compute actually decodes at char pixels.
@@ -8953,7 +9194,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
           }
         }
         if (shader_injection.dlaa_enabled < 1.5f) return;  // NGX only in DLAA mode (2)
-        CpuProfileLogFrame();  // CPU profile: per-site ms breakdown every 120 DLAA frames
         if (!senkiseki3::dlss::ngx.initialized && !senkiseki3::dlss::ngx.init_failed) {
           if (shader_injection.dlaa_debug_logging > 0.5f)
             MotionReportLog(reshade::log::level::info, "[DLAA] Attempting NGX init...");
