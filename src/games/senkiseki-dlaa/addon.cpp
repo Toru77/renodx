@@ -987,6 +987,9 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
   bool dlaa_ran_this_frame = false;              // DLSS bound t0 at a final_blending draw this frame
   bool dlaa_ran_at_dof_producer = false;         // DLSS evaluated at the DOF producer this frame
   bool dof_scene_written_after_dlaa = false;     // the scene RT was bound again after that eval
+  uint32_t dof_scene_reads_this_frame = 0u;      // qualifying post-scene reads seen so far this frame
+  uint32_t dof_reads_before_last_scene_write = 0u;  // read counter when the scene was last bound as RTV0
+  uint32_t dof_reads_to_skip = 0u;               // skip count learned at present from the previous frame
   // Pre-ToneMap DOF resolve: the final's t0 (raw scene) and t3 (FocusBuffer,
   // full-res non-depth) resources, captured at the final. The first post-scene
   // draw that reads t0 without a depth-stencil runs the DLSS eval, so the DOF
@@ -1118,7 +1121,7 @@ static bool DlaaStatusDraw() {
   ImGui::Text("Entry: final=%u dof=%u fxaa=%u run=%u ok=%u fail=%u noEntry=%u",
               diag.final_entry_last, diag.dof_entry_last, diag.fxaa_entry_last, diag.run_calls_last,
               diag.eval_ok_last, diag.eval_fail_last, diag.presents_without_entry);
-  ImGui::Text("DOF: ps=0x%08X sceneSlot=%u", diag.last_dof_ps, diag.last_dof_slot);
+  ImGui::Text("DOF: ps=0x%08X sceneSlot=%u skip=%u", diag.last_dof_ps, diag.last_dof_slot, d->dof_reads_to_skip);
   ImGui::Text("Color f=%u  Depth f=%u  RTV0 f=%u  b0buf=0x%llX",
               d->color_capture_frame, d->depth_capture_frame, diag.rtv0_capture_frame,
               (unsigned long long)d->last_b0_buffer.handle);
@@ -1245,6 +1248,9 @@ static void Destroy(reshade::api::device* dev, DeviceData* d) {
   d->dof_depth_history_valid = false;
   d->dof_depth_ready_this_frame = false;
   d->dof_scene_written_after_dlaa = false;
+  d->dof_scene_reads_this_frame = 0u;
+  d->dof_reads_before_last_scene_write = 0u;
+  d->dof_reads_to_skip = 0u;
   if (d->ngx_dump_staging) { d->ngx_dump_staging->Release(); d->ngx_dump_staging = nullptr; }
   if (d->color_dump_staging) { d->color_dump_staging->Release(); d->color_dump_staging = nullptr; }
   if (d->motion_dump_staging) { d->motion_dump_staging->Release(); d->motion_dump_staging = nullptr; }
@@ -5110,7 +5116,6 @@ static void MaybeLogOmState(reshade::api::command_list* cmd_list, DeviceData* d)
 static bool MaybeRunDofProducerDlaa(reshade::api::command_list* cmd_list, DeviceData* d) {
   if (!cmd_list || !d) return false;
   if (shader_injection.dlaa_enabled < 1.5f) return false;
-  if (d->dlaa_ran_at_dof_producer || d->dlaa_ran_this_frame) return false;
   if (!d->dof_scene_res.handle) return false;
   const int mode = (int)shader_injection.dlaa_hdr_inject;
   if (!(mode == 1 || (mode == 0 && d->hdr_detected))) return false;  // Pre-ToneMap only
@@ -5161,6 +5166,11 @@ static bool MaybeRunDofProducerDlaa(reshade::api::command_list* cmd_list, Device
                    "[DLAA] DOF producer candidate ps=0x%08X does not read the scene SRV", ps);
     return false;
   }
+  // Count every qualifying read for the whole frame, including reads after the
+  // eval already ran: the skip count is learned from the last scene write.
+  const uint32_t read_index = d->dof_scene_reads_this_frame++;
+  if (d->dlaa_ran_at_dof_producer || d->dlaa_ran_this_frame) return false;
+  if (read_index < d->dof_reads_to_skip) return false;
   d->dlaa_ran_at_dof_producer = RunDLAA(cmd_list, scene_slot);
   if (d->dlaa_ran_at_dof_producer) {
     d->dlaa_ran_this_frame = true;
@@ -5341,11 +5351,14 @@ static void OnBindRenderTargets(
   d->dlaa_diag.rtv0_capture_frame = d->frame_index;
   // Safety net: the early DLSS must run before anything writes the scene again,
   // otherwise the final would consume a stale DLAA image this frame.
-  if (d->dlaa_ran_at_dof_producer && d->captured_rtv0_res.handle &&
-      d->captured_rtv0_res.handle == d->dof_scene_res.handle) {
-    d->dof_scene_written_after_dlaa = true;
-    LogThrottled("dof-scene-rewritten", reshade::log::level::warning, 1u, 600u,
-                 "[DLAA] scene re-written after early DLSS (draw ordering); final uses live scene this frame");
+  if (d->captured_rtv0_res.handle && d->captured_rtv0_res.handle == d->dof_scene_res.handle) {
+    // Learn where the scene's last write falls between this frame's reads.
+    d->dof_reads_before_last_scene_write = d->dof_scene_reads_this_frame;
+    if (d->dlaa_ran_at_dof_producer) {
+      d->dof_scene_written_after_dlaa = true;
+      LogThrottled("dof-scene-rewritten", reshade::log::level::warning, 1u, 600u,
+                   "[DLAA] scene re-written after early DLSS (draw ordering); final uses live scene this frame");
+    }
   }
   // Track the bound RT set for the effect-mask re-bind (skip our own echo).
   bool has_mask = false;
@@ -8572,6 +8585,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
           // Pre-ToneMap DOF resolve: DLSS ran at the FocusBuffer producer?
           d->dlaa_ran_at_dof_producer = false;
           d->dof_scene_written_after_dlaa = false;
+          d->dof_reads_to_skip = d->dof_reads_before_last_scene_write;
+          d->dof_scene_reads_this_frame = 0u;
+          d->dof_reads_before_last_scene_write = 0u;
           d->dof_depth_ready_this_frame = false;
           // Jitter is computed once per frame at PRESENT time, before the next frame's
           // composite (0xE8C7EBA2) draws. Both the composite UV shift and the NGX jitter
