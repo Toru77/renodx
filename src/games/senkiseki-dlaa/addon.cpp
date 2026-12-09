@@ -501,9 +501,6 @@ struct DlaaDeployDiag {
   uint32_t rtv0_capture_frame = 0u;
   // Robustness diagnostics: captures cleared by destroy_resource/view.
   uint32_t capture_invalidations = 0u;
-  // NGX eval-failure identity (recoverable latch).
-  uint64_t eval_fail_color_res = 0u;
-  uint32_t eval_fail_w = 0u, eval_fail_h = 0u;
 };
 
 // ── Descriptor table helpers ──
@@ -910,6 +907,10 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
   bool in_own_upload = false;  // recursion guard: we're re-issuing a jittered _Globals upload
   uint32_t frame_index = 0u;
   uint32_t evals_this_frame = 0u;  // EvaluateDLSS calls this frame (diag: must be 1 per presented frame)
+  // DLSS history pairing: RunDLAA skips presents that do not deploy, so evals
+  // are paired against a per-present index (frame_index also advances in RunDLAA).
+  uint64_t present_index = 0u;
+  uint64_t last_eval_present = UINT64_MAX;
   std::chrono::steady_clock::time_point last_present_time{};  // for DLSS InFrameTimeDeltaInMsec
   bool resources_created = false;
   // Crash capture ring buffer: every draw is recorded in memory (bounded); when
@@ -6666,15 +6667,15 @@ static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot) {
               ? d->live_color_res
               : reinterpret_cast<ID3D11Resource*>(d->captured_color_res.handle);
           src = color_src_res;
-          // Recoverable NGX eval latch: a transient bad eval must not kill DLAA
-          // for the whole session. Retry once the color identity changes.
-          const uint64_t color_identity = (uint64_t)(uintptr_t)color_src_res;
-          if (senkiseki3::dlss::ngx.eval_failed &&
-              (d->dlaa_diag.eval_fail_color_res != color_identity ||
-               d->dlaa_diag.eval_fail_w != w || d->dlaa_diag.eval_fail_h != h)) {
-            senkiseki3::dlss::ngx.eval_failed = false;
-            MotionReportLog(reshade::log::level::info,
-                            "[DLAA] NGX eval-failure latch cleared (color identity changed)");
+          // Tunic rule: history is only continuous if the previous PRESENT
+          // evaluated. RunDLAA can skip presents (no deploy that frame), so
+          // reset on a real gap. A second eval in the SAME present (last eval
+          // present == this present) keeps history.
+          if (d->last_eval_present == UINT64_MAX ||
+              (d->last_eval_present != d->present_index &&
+               d->last_eval_present + 1u != d->present_index)) {
+            senkiseki3::dlss::ngx.reset = true;
+            d->dof_depth_history_valid = false;
           }
           dlaa_ok = senkiseki3::dlss::EvaluateDLSS(cl, src, ngx_out, mv, dep,
                        jitter_px_x, jitter_px_y, mv_scale_x, mv_scale_y);
@@ -6683,6 +6684,7 @@ static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot) {
           ngx_out = reinterpret_cast<ID3D11Resource*>(senkiseki3::dlss::ngx.output_texture.Get());
           if (dlaa_ok) {
             ++d->evals_this_frame;  // diag: count evals/present (must be 1)
+            d->last_eval_present = d->present_index;
             // Restore the scene alpha into the DLSS output: the bloom chain
             // reads the scene alpha as its glow mask, and DLSS does not resolve
             // alpha, so the resolved RGB is recomposited before the consumers
@@ -6862,12 +6864,9 @@ static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot) {
               (void)renodx::utils::dlss::debug::PublishTaggedResources(*d->tagged_provider, {});
             }
             d->dlaa_diag.eval_fail++;
-            d->dlaa_diag.eval_fail_color_res = color_identity;
-            d->dlaa_diag.eval_fail_w = w;
-            d->dlaa_diag.eval_fail_h = h;
             if (senkiseki3::dlss::ngx.eval_failed)
               DlaaDiagSet(d, kDlaaReasonNgxEvalFailed,
-                          "NGX evaluate failed (latched; clears when color identity changes)");
+                          "NGX evaluate failed (retrying with reset)");
             else if (senkiseki3::dlss::ngx.create_failed)
               DlaaDiagSet(d, kDlaaReasonNgxFeatureFailed, "DLSS feature create failed (latched)");
             else if (senkiseki3::dlss::ngx.output_texture == nullptr)
@@ -8703,6 +8702,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
           d->dof_scene_reads_this_frame = 0u;
           d->dof_reads_before_last_scene_write = 0u;
           d->dof_depth_ready_this_frame = false;
+          // One present per frame: RunDLAA pairs each eval against this index.
+          ++d->present_index;
           // Start the watchdog on the first frame a dump toggle is on; it keeps
           // running until Destroy (joining at present could block for 250 ms).
           if ((g_phaseb_dump >= 0.5f || g_phase_item_dump >= 0.5f) &&

@@ -416,7 +416,6 @@ inline bool EvaluateDLSS(ID3D11DeviceContext* command_list,
                          float mv_scale_x, float mv_scale_y) {
   if (command_list == nullptr || dlss_enabled == 0.f || !ngx.supported) return false;
   if (source_color == nullptr || output_color == nullptr || motion_vectors == nullptr || depth_buffer == nullptr) return false;
-  if (ngx.eval_failed) return false;
 
   D3D11_TEXTURE2D_DESC color_desc;
   static_cast<ID3D11Texture2D*>(source_color)->GetDesc(&color_desc);
@@ -467,16 +466,26 @@ inline bool EvaluateDLSS(ID3D11DeviceContext* command_list,
     }
   }
 
+  // Throttle: log the first failure after a success, then once per 300, so a
+  // persistent failure cannot log every frame.
+  static uint32_t consecutive_eval_failures = 0u;
   const NVSDK_NGX_Result result = NGX_D3D11_EVALUATE_DLSS_EXT(command_list, ngx.feature, ngx.runtime_parameters, &eval);
   if (NVSDK_NGX_FAILED(result)) {
     ngx.eval_failed = true;
-    std::stringstream s;
-    s << "[DLAA] evaluation failed: " << ResultToString(result)
-      << " (0x" << std::hex << static_cast<uint32_t>(result) << ")";
-    reshade::log::message(reshade::log::level::error, s.str().c_str());
+    ngx.reset = true;
+    const bool log_failure = (consecutive_eval_failures % 300u) == 0u;
+    ++consecutive_eval_failures;
+    if (log_failure) {
+      std::stringstream s;
+      s << "[DLAA] evaluation failed: " << ResultToString(result)
+        << " (0x" << std::hex << static_cast<uint32_t>(result) << ")";
+      reshade::log::message(reshade::log::level::error, s.str().c_str());
+    }
     return false;
   }
+  ngx.eval_failed = false;
   ngx.reset = false;
+  consecutive_eval_failures = 0u;
 
   if (dlss_debug_logging != 0.f) {
     if (!ngx.logged_success) {
