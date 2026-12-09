@@ -988,7 +988,7 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
   bool dlaa_ran_at_dof_producer = false;         // DLSS evaluated at the DOF producer this frame
   bool dof_scene_written_after_dlaa = false;     // the scene RT was bound again after that eval
   uint32_t dof_scene_reads_this_frame = 0u;      // qualifying post-scene reads seen so far this frame
-  uint32_t dof_reads_before_last_scene_write = 0u;  // read counter when the scene was last bound as RTV0
+  uint32_t dof_reads_before_last_scene_write = 0u;  // read counter at the last draw that wrote the scene
   uint32_t dof_reads_to_skip = 0u;               // skip count learned at present from the previous frame
   // Pre-ToneMap DOF resolve: the final's t0 (raw scene) and t3 (FocusBuffer,
   // full-res non-depth) resources, captured at the final. The first post-scene
@@ -5148,7 +5148,8 @@ static bool MaybeRunDofProducerDlaa(reshade::api::command_list* cmd_list, Device
   }
   const bool has_rtv0 = rtv0 != nullptr;
   const bool has_dsv = dsv != nullptr;
-  // The draw must not write the scene it reads (the draw after the scene pass).
+  // The native RTV0 is the truth for scene writes: the ReShade-level view maps to
+  // the original resource, while dof_scene_res holds the HDR mod's clone.
   const bool writes_scene = rtv0_res &&
       reinterpret_cast<uintptr_t>(rtv0_res) == d->dof_scene_res.handle;
   if (rtv0_res) {
@@ -5160,7 +5161,17 @@ static bool MaybeRunDofProducerDlaa(reshade::api::command_list* cmd_list, Device
   if (dsv) {
     dsv->Release();
   }
-  if (!has_rtv0 || has_dsv || writes_scene) return false;
+  if (writes_scene) {
+    // Learn where the scene's last write falls between this frame's reads.
+    d->dof_reads_before_last_scene_write = d->dof_scene_reads_this_frame;
+    if (d->dlaa_ran_at_dof_producer) {
+      d->dof_scene_written_after_dlaa = true;
+      LogThrottled("dof-scene-rewritten", reshade::log::level::warning, 1u, 600u,
+                   "[DLAA] scene re-written after early DLSS (draw ordering); final uses live scene this frame");
+    }
+    return false;
+  }
+  if (!has_rtv0 || has_dsv) return false;
   ID3D11ShaderResourceView* srvs[8] = {};
   cl->PSGetShaderResources(0, 8, srvs);
   uint32_t scene_slot = 0xFFFFFFFFu;
@@ -5366,17 +5377,6 @@ static void OnBindRenderTargets(
     d->captured_rtv0_view = rtvs[0].handle;
   }
   d->dlaa_diag.rtv0_capture_frame = d->frame_index;
-  // Safety net: the early DLSS must run before anything writes the scene again,
-  // otherwise the final would consume a stale DLAA image this frame.
-  if (d->captured_rtv0_res.handle && d->captured_rtv0_res.handle == d->dof_scene_res.handle) {
-    // Learn where the scene's last write falls between this frame's reads.
-    d->dof_reads_before_last_scene_write = d->dof_scene_reads_this_frame;
-    if (d->dlaa_ran_at_dof_producer) {
-      d->dof_scene_written_after_dlaa = true;
-      LogThrottled("dof-scene-rewritten", reshade::log::level::warning, 1u, 600u,
-                   "[DLAA] scene re-written after early DLSS (draw ordering); final uses live scene this frame");
-    }
-  }
   // Track the bound RT set for the effect-mask re-bind (skip our own echo).
   bool has_mask = false;
   bool has_motion = false;
