@@ -985,6 +985,15 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
   // gives O(1) lookups in FindGlobalsRec instead of a linear scan over up to
   // 128 records). Records are never erased, so indices stay valid.
   std::unordered_map<uint64_t, uint32_t> globals_rec_index;
+  // A buffer's description never changes while the resource lives, so the
+  // upload/Map hooks cache it per handle instead of calling get_resource_desc.
+  // Erased on destroy because handles are reused after it.
+  struct BufferDescInfo {
+    bool is_buffer = false;
+    uint32_t stride = 0u;
+    uint64_t size = 0u;
+  };
+  std::unordered_map<uint64_t, BufferDescInfo> buffer_desc_cache;
   // OPT 5: per-draw VS/PS hashes, cached ONCE per draw by the draw hook and
   // shared across all per-draw helpers when DLAAPhaseBSharedState is on.
   uint32_t draw_vh = 0u, draw_ph = 0u;
@@ -1310,6 +1319,7 @@ static void Destroy(reshade::api::device* dev, DeviceData* d) {
   d->phasee_ps_candidates.clear();
   d->last_rtv_count = 0; d->last_dsv = {};
   d->view_resource_cache.clear();
+  d->buffer_desc_cache.clear();
   d->captured_rtv0_view = 0u;
   d->phasee_twin_binding_intact = false;
   dv(d->captured_depth_srv); dv(d->captured_color_srv);
@@ -5572,6 +5582,7 @@ static void OnDestroyResource(reshade::api::device* dev, reshade::api::resource 
   if (d->dof_focus_res.handle == res.handle) d->dof_focus_res = {};
   d->bone_root_cache.erase(res.handle);
   d->bone_root_pending_map.erase(res.handle);
+  d->buffer_desc_cache.erase(res.handle);
 }
 
 // ── Event: capture RTV0 (FXAA output target) ──
@@ -6061,14 +6072,28 @@ static DeviceData::GlobalsBufferRec* FindGlobalsRec(DeviceData* d, reshade::api:
   return nullptr;
 }
 
+static const DeviceData::BufferDescInfo* GetBufferDescInfo(reshade::api::device* dev, DeviceData* d,
+                                                           reshade::api::resource res) {
+  const auto it = d->buffer_desc_cache.find(res.handle);
+  if (it != d->buffer_desc_cache.end()) return &it->second;
+  const reshade::api::resource_desc desc = dev->get_resource_desc(res);
+  DeviceData::BufferDescInfo info = {};
+  if (desc.type == reshade::api::resource_type::buffer) {
+    info.is_buffer = true;
+    info.stride = desc.buffer.stride;
+    info.size = desc.buffer.size;
+  }
+  return &d->buffer_desc_cache.emplace(res.handle, info).first->second;
+}
+
 static bool OnUpdateBufferRegion(reshade::api::device* dev, const void* data,
                                  reshade::api::resource dest, uint64_t dest_offset, uint64_t size) {
   auto* d = dev ? dev->get_private_data<DeviceData>() : nullptr;
   // Recursion guard: our own re-issued upload below must land unchanged.
   if (d && d->in_own_upload) return false;
   ScopedCpuTimer cpu_site(kCpuUpdateBufferRegion);
-  // The bone path and the jitter path both need the destination desc; resolve it once.
-  std::optional<reshade::api::resource_desc> upload_desc;
+  // The bone path and the jitter path both need the destination desc; look it up once.
+  const DeviceData::BufferDescInfo* upload_info = nullptr;
   // Bone buffers: keep the CPU copy of the root transform that the draw-time
   // GPU snapshot copies, and drop it when a partial upload rewrites those bytes.
   if (d && data && dest.handle && dest_offset < 64ull) {
@@ -6076,9 +6101,8 @@ static bool OnUpdateBufferRegion(reshade::api::device* dev, const void* data,
     if (dest_offset > 0ull) {
       d->bone_root_cache.erase(dest.handle);
     } else if (size >= 64ull) {
-      if (!upload_desc.has_value()) upload_desc = dev->get_resource_desc(dest);
-      const auto& bone_desc = *upload_desc;
-      if (bone_desc.type == reshade::api::resource_type::buffer && bone_desc.buffer.stride == 64u) {
+      if (!upload_info) upload_info = GetBufferDescInfo(dev, d, dest);
+      if (upload_info->is_buffer && upload_info->stride == 64u) {
         std::array<float, 16> root;
         memcpy(root.data(), data, 64u);
         bool root_finite = true;
@@ -6131,11 +6155,11 @@ static bool OnUpdateBufferRegion(reshade::api::device* dev, const void* data,
   // Must reach the VP region (c10, bytes 160..208) — excludes small
   // post/shadow cbuffers and our own 64-byte VP writes (size < 208).
   if (dest_offset > 160ull || size < 208ull) return false;
-  if (!upload_desc.has_value()) upload_desc = dev->get_resource_desc(dest);
-  const auto& rd = *upload_desc;
-  if (rd.type != reshade::api::resource_type::buffer || rd.buffer.size < 768ull) return false;
+  if (!upload_info) upload_info = GetBufferDescInfo(dev, d, dest);
+  const auto& rd = *upload_info;
+  if (!rd.is_buffer || rd.size < 768ull) return false;
   // Full-buffer (null-box) updates report UINT64_MAX: clamp to the buffer size.
-  if (size == UINT64_MAX) size = rd.buffer.size;
+  if (size == UINT64_MAX) size = rd.size;
   if (size < 208ull) return false;
   // Sanity: reject an empty/zero matrix. NOTE: D3D perspective projections have
   // m33 == 0, so we must NOT require m33 != 0 — that rejected every VP.
@@ -6161,13 +6185,13 @@ static bool OnUpdateBufferRegion(reshade::api::device* dev, const void* data,
       d->globals_recs.push_back({});
       d->globals_recs.back().res = dest;
       d->globals_recs.back().unjittered_vp = d->globals_unjittered_vp;
-      d->globals_recs.back().buffer_size = rd.buffer.size;
+      d->globals_recs.back().buffer_size = rd.size;
       d->globals_recs.back().upload_seq = 1u;  // OPT 8: first observed upload
       d->globals_rec_index[dest.handle] = (uint32_t)(d->globals_recs.size() - 1u);
     }
   } else {
     rec->unjittered_vp = d->globals_unjittered_vp;
-    rec->buffer_size = rd.buffer.size;
+    rec->buffer_size = rd.size;
     ++rec->upload_seq;  // OPT 8: invalidate any pending draw-time jitter write
   }
   // ── Character depth/shadow pass buffers: keep VP UNJITTERED ──
@@ -6181,7 +6205,7 @@ static bool OnUpdateBufferRegion(reshade::api::device* dev, const void* data,
     if (shader_injection.dlaa_debug_logging > 0.5f) {
       LogThrottled("depth-unjit", reshade::log::level::info, 5u, 250u,
                    "[DLAA] global: depth buffer unjittered buffer=0x%llX size=%llu",
-                   (unsigned long long)dest.handle, (unsigned long long)rd.buffer.size);
+                   (unsigned long long)dest.handle, (unsigned long long)rd.size);
     }
     return false;  // let the game's original (unjittered) upload proceed
   }
@@ -6270,11 +6294,12 @@ static void OnMapBufferRegionProbe(reshade::api::device* dev, reshade::api::reso
   if (access == reshade::api::map_access::write_only ||
       access == reshade::api::map_access::write_discard ||
       access == reshade::api::map_access::read_write) {
-    const auto map_desc = dev->get_resource_desc(res);
-    if (map_desc.type == reshade::api::resource_type::buffer &&
-        map_desc.buffer.stride == 64u && *data) {
-      auto* d = dev->get_private_data<DeviceData>();
-      if (d) d->bone_root_pending_map[res.handle] = *data;
+    auto* d = dev->get_private_data<DeviceData>();
+    if (d) {
+      const auto* map_desc = GetBufferDescInfo(dev, d, res);
+      if (map_desc->is_buffer && map_desc->stride == 64u && *data) {
+        d->bone_root_pending_map[res.handle] = *data;
+      }
     }
   }
   if (shader_injection.dlaa_debug_logging < 0.5f) return;
