@@ -303,8 +303,6 @@ static float g_opt_bind_capture_only = 0.f;   // OPT 2: MaybeBindPatchedVs runs 
                                               // only on draws whose PS actually consumes the velocity encode
                                               // (velocity-compatible G-buffer packer); other patched draws bind the
                                               // identity placeholder (the encode is dropped there anyway).
-static float g_opt_watchdog_gate = 0.f;       // OPT 3: skip the per-draw watchdog stamp (mutex + format) unless
-                                              // DLAAPhaseBDump is on (the heartbeat is only written when dump is on).
 static float g_opt_depth_cache = 0.f;         // OPT 4: cache the _Globals buffer size at upload time (skips
                                               // get_resource_desc per draw) and skip the depth-writer OM query when
                                               // no depth-stencil is bound on the last OM bind.
@@ -940,8 +938,9 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
   bool patched_bind_restore_pending = false;
 
   // ── Hang watchdog (scene-3 loading-screen freeze) ──
-  // A background thread writes a heartbeat to watchdog.log every 250 ms while
-  // the render thread keeps `watchdog_progress` stamped at every interesting
+  // Only runs after a dump toggle (DLAAPhaseBDump or DLAAPhaseWItemDump) is
+  // enabled: a background thread writes a heartbeat to watchdog.log every 250 ms
+  // while the render thread keeps `watchdog_progress` stamped at every interesting
   // spot (pipeline patch start/end, draw hook enter/done, present). When the
   // game freezes, the render thread stops advancing the string, so the LAST
   // repeated heartbeat names the exact spot — splitting the two failure modes
@@ -7613,17 +7612,6 @@ renodx::utils::settings::Settings settings = {
         .is_visible = [] { return g_fg_page < 0.5f; },
     },
     new renodx::utils::settings::Setting{
-        .key = "DLAAOptWatchdogGate",
-        .binding = &g_opt_watchdog_gate,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Opt 3: Gate Watchdog Stamps",
-        .section = "Antialiasing",
-        .tooltip = "CPU opt 3: skip the per-draw watchdog stamp (mutex + vsnprintf, x2 per draw) unless DLAAPhaseBDump is on. The heartbeat file is only written when dump is on, so the stamp is dead weight otherwise. Live.",
-        .labels = {"Off", "On"},
-        .is_visible = [] { return g_fg_page < 0.5f; },
-    },
-    new renodx::utils::settings::Setting{
         .key = "DLAAOptDepthCache",
         .binding = &g_opt_depth_cache,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
@@ -8380,8 +8368,8 @@ static void WriteItemDump(uint32_t hash, const void* code, size_t size, const ch
 }
 
 // ── Hang watchdog: heartbeat thread ──
-// Writes one line to watchdog.log every 250 ms while DLAAPhaseBDump is ON. The
-// render thread keeps `watchdog_progress` stamped at every interesting spot
+// Only runs after a dump toggle is enabled. Writes one line to watchdog.log
+// every 250 ms; the render thread keeps `watchdog_progress` stamped at every
 // (pipeline patch start/end, draw hook enter/done, present). When the game
 // freezes the render thread stops advancing it, so the repeated tail of the
 // heartbeat file shows exactly where it stopped.
@@ -8393,10 +8381,10 @@ static std::string WatchdogPath() {
 }
 
 static void WatchdogSet(DeviceData* d, const char* fmt, ...) {
+  // The heartbeat file is only written after a dump toggle is enabled, so skip
+  // the mutex lock + formatting in normal use.
+  if (g_phaseb_dump < 0.5f && g_phase_item_dump < 0.5f) return;
   if (!d || !d->watchdog_running.load()) return;
-  // OPT 3: the heartbeat is only ever written when DLAAPhaseBDump is on, so
-  // skip the mutex lock + formatting on every draw in normal use.
-  if (g_opt_watchdog_gate >= 0.5f && g_phaseb_dump < 0.5f && g_phase_item_dump < 0.5f) return;
   char buf[512];
   va_list args;
   va_start(args, fmt);
@@ -8409,10 +8397,9 @@ static void WatchdogSet(DeviceData* d, const char* fmt, ...) {
 }
 
 static void WatchdogStampDraw(reshade::api::command_list* cmd_list, DeviceData* d, const char* tag) {
+  // Also skip the per-draw state query when no dump toggle is on.
+  if (g_phaseb_dump < 0.5f && g_phase_item_dump < 0.5f) return;
   if (!d || !d->watchdog_running.load()) return;
-  // OPT 3: also skip the per-draw state query when the stamp itself is gated
-  // off (the heartbeat file is only written with DLAAPhaseBDump on).
-  if (g_opt_watchdog_gate >= 0.5f && g_phaseb_dump < 0.5f && g_phase_item_dump < 0.5f) return;
   uint32_t vh = CurrentVsHash(cmd_list, d);
   uint32_t ph = CurrentPsHash(cmd_list, d);
   WatchdogSet(d, "draw %s vs=0x%08X ps=0x%08X", tag, vh, ph);
@@ -8716,6 +8703,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
           d->dof_scene_reads_this_frame = 0u;
           d->dof_reads_before_last_scene_write = 0u;
           d->dof_depth_ready_this_frame = false;
+          // Start the watchdog on the first frame a dump toggle is on; it keeps
+          // running until Destroy (joining at present could block for 250 ms).
+          if ((g_phaseb_dump >= 0.5f || g_phase_item_dump >= 0.5f) &&
+              !d->watchdog_running.load()) {
+            WatchdogStart(d);
+          }
           // Jitter is computed once per frame at PRESENT time, before the next frame's
           // composite (0xE8C7EBA2) draws. Both the composite UV shift and the NGX jitter
           // offsets then read the SAME stored value -> rendered jitter == reported jitter.
@@ -8916,7 +8909,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
         MotionReportLog(reshade::log::level::info,
                         d->hdr_detected ? "[DLAA] HDR mod detected: renodx-senkiseki.addon64"
                                         : "[DLAA] HDR mod not detected");
-        WatchdogStart(d);
         if (g_fg_enabled > 0.5f || g_fg_proxy_spike > 0.5f) {
           auto* nd = reinterpret_cast<ID3D11Device*>(dev->get_native());
           if (nd) senkiseki3::fg::FgProxyEnsure(nd, &d->fg);
