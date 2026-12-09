@@ -66,6 +66,15 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
         },
     },
     {
+        "devkit_get_reconstruction_debug",
+        {
+            .title = "Get Reconstruction Debug",
+            .description = "List the reconstruction input resources published for the selected device.",
+            .input_schema = {.properties = {{"deviceIndex", {.types = {"integer"}, .minimum = 0}}}},
+            .annotations = {.read_only_hint = true},
+        },
+    },
+    {
         "devkit_select_device",
         {
             .title = "Select Device",
@@ -132,6 +141,25 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
         },
     },
     {
+        "devkit_search_shaders",
+        {
+            .title = "Search Shaders",
+            .description = "Case-insensitively search disassembly text across tracked shaders and return matching shader metadata and lines.",
+            .input_schema = {
+                .properties = {
+                    {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
+                    {"query", {.types = {"string"}}},
+                    {"stage", {.types = {"string"}}},
+                    {"maxResults", {.types = {"integer"}, .minimum = 1, .maximum = 1000}},
+                },
+                .required = {"query"},
+            },
+            .annotations = {
+                .read_only_hint = true,
+            },
+        },
+    },
+    {
         "devkit_set_tools_path",
         {
             .title = "Set Tools Path",
@@ -164,6 +192,21 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
                 .properties = {
                     {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
                 },
+            },
+        },
+    },
+    {
+        "devkit_reload_live_shader",
+        {
+            .title = "Reload One Live Shader",
+            .description = "Compile and activate exactly one tracked shader without scanning the live directory. Optional absolute path selects a new file; otherwise reload its existing disk file. Compilation failure preserves the active replacement.",
+            .input_schema = {
+                .properties = {
+                    {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
+                    {"shaderHash", MakeFlexibleHandleProperty()},
+                    {"path", {.types = {"string"}}},
+                },
+                .required = {"shaderHash"},
             },
         },
     },
@@ -222,16 +265,57 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
         },
     },
     {
+        "devkit_get_resource_history",
+        {
+            .title = "Get Resource History",
+            .description = "Return the ordered SRV, UAV, render-target, depth/stencil, and copy usage history for a resource in the selected device's current snapshot cache.",
+            .input_schema = {
+                .properties = {
+                    {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
+                    {"resourceHandle", MakeFlexibleHandleProperty()},
+                    {"limit", {.types = {"integer"}, .minimum = 1, .maximum = 5000}},
+                    {"offset", {.types = {"integer"}, .minimum = 0}},
+                },
+                .required = {"resourceHandle"},
+            },
+            .annotations = {
+                .read_only_hint = true,
+            },
+        },
+    },
+    {
+        "devkit_get_snapshot_graph",
+        {
+            .title = "Get Snapshot Graph",
+            .description = "Build a Mermaid flowchart of the selected device's current snapshot, deduplicating shared shaders and resources while tracing shader bindings, render targets, depth/stencil, and copies.",
+            .input_schema = {
+                .properties = {
+                    {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
+                    {"includeUnusedBindings", {.types = {"boolean"}}},
+                    {"includeReadOnlyResources", {.types = {"boolean"}}},
+                },
+            },
+            .annotations = {
+                .read_only_hint = true,
+            },
+        },
+    },
+    {
         "devkit_analyze_resource",
         {
             .title = "Analyze Resource",
-            .description = "Copy a tracked resource view, or its instantiated clone when requested, into a temporary readback texture, summarize its current contents, and optionally save a PNG preview or RGBA16F EXR dump.",
+            .description = "Read a tracked resource view or its clone. Save a PNG preview, RGBA16F EXR, or tightly packed binary dump. D3D11 volume views require binary output.",
             .input_schema = {
                 .properties = {
                     {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
                     {"resourceViewHandle", MakeFlexibleHandleProperty()},
                     {"outputPath", {.types = {"string"}}},
                     {"previewMode", {.types = {"string"}, .enum_values = {"clamped", "neutwo"}}},
+                    {"diagnosticDisplay", {.types = {"string"}, .enum_values = {"color", "depth", "motionMagnitude", "motionDirection"}}},
+                    {"motionScaleX", {.types = {"number"}}},
+                    {"motionScaleY", {.types = {"number"}}},
+                    {"displayMinimum", {.types = {"number"}}},
+                    {"displayMaximum", {.types = {"number"}}},
                     {"preferClone", {.types = {"boolean"}}},
                 },
                 .required = {"resourceViewHandle"},

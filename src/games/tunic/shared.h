@@ -55,6 +55,11 @@ struct ShaderInjectData {
   float custom_noise;
   float custom_screen_glow;
   float custom_motion_blur;
+  float camera_jitter_ndc_x;
+  float camera_jitter_ndc_y;
+  float camera_orthographic_motion_enabled;
+  float custom_depth_of_field;
+  float bloom_reduction;
 };
 
 #ifndef __cplusplus

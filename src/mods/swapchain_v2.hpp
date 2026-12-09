@@ -10,14 +10,18 @@
 #include <d3d9.h>
 #include <dxgi.h>
 #include <dxgi1_6.h>
+#include <wrl/client.h>
 #include <windef.h>
 
 #include <frozen/unordered_map.h>
+#include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <include/reshade_api_device.hpp>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -32,6 +36,9 @@
 #include <include/reshade.hpp>
 
 #include "../utils/bitwise.hpp"
+#include "../utils/custom_command_list.hpp"
+#include "../utils/dlss/streamline.hpp"
+#include "../utils/gpu_fence.hpp"
 #include "../utils/data.hpp"
 #include "../utils/device_proxy.hpp"
 #include "../utils/device_upgrade.hpp"
@@ -43,14 +50,138 @@
 #include "../utils/resource_upgrade.hpp"
 #include "../utils/state.hpp"
 #include "../utils/swapchain.hpp"
+#include "../utils/swapchain_handler.hpp"
 #include "../utils/windowing.hpp"
 
 namespace renodx::mods::swapchain::v2 {
 
+// Only one addon per process may call v2::Use. DeviceData belongs to that addon.
+
+static bool uses_bridge_output = false;
+static utils::swapchain::Handler swapchain_handler;
+// The output callback and reset are serialized with device_proxy recordings.
+// Each backbuffer/queue retains a renderer for every independently retired list.
+static std::unordered_map<uint64_t,
+                          std::unordered_map<reshade::api::command_queue*,
+                                             std::unordered_map<reshade::api::command_list*,
+                                                                std::unique_ptr<utils::swapchain::Handler>>>>
+    bridge_renderers_by_back_buffer;
+static reshade::api::swapchain* bridge_source_swapchain = nullptr;
+static utils::resource::ResourceUpgradeInfo bridge_clone_target = {
+    .new_format = reshade::api::format::r16g16b16a16_float,
+    .use_resource_view_hot_swap = true,
+    .usage_set = static_cast<uint32_t>(reshade::api::resource_usage::shader_resource
+                                     | reshade::api::resource_usage::render_target),
+    .view_upgrades = utils::resource::VIEW_UPGRADES_RGBA16F,
+    .use_resource_view_cloning_and_upgrade = true,
+};
+
+static void ResetBridgeRenderers() {
+  utils::swapchain::Handler::DestroyRecordings(&bridge_renderers_by_back_buffer);
+}
+
+static void PrepareBridgeSwapchainSource(reshade::api::swapchain* swapchain,
+                                        reshade::api::command_queue* queue = nullptr) {
+  if (!utils::device_proxy::IsSelectedHostSwapchain(swapchain)
+      || !utils::device_proxy::IsProxyRuntimeAccessible()
+      || !utils::bitwise::HasFlag(utils::device_proxy::shared.data->device_proxy_features.load(),
+                                 static_cast<uint32_t>(utils::device_proxy::DEVICE_PROXY_FEATURE_OUTPUT))
+      || utils::device_proxy::IsProxyDevice(swapchain->get_device())
+      || !utils::device_proxy::IsSwapchainHandlerSelected(&swapchain_handler)) return;
+  bridge_source_swapchain = swapchain;
+  {
+    const std::shared_lock lock(utils::device_proxy::shared.data->backend_mutex);
+    bridge_clone_target.new_format = utils::device_proxy::shared.data->output_configuration.target_intermediate_format;
+  }
+  switch (bridge_clone_target.new_format) {
+    case reshade::api::format::r16g16b16a16_float:
+      bridge_clone_target.view_upgrades = utils::resource::VIEW_UPGRADES_RGBA16F;
+      break;
+    case reshade::api::format::r8g8b8a8_unorm:
+      bridge_clone_target.view_upgrades = utils::resource::VIEW_UPGRADES_RGBA8_UNORM;
+      break;
+    case reshade::api::format::r10g10b10a2_unorm:
+      bridge_clone_target.view_upgrades = utils::resource::VIEW_UPGRADES_R10G10B10A2_UNORM;
+      break;
+    default:
+      utils::log::e("swapchain: unsupported bridge clone format");
+      assert(false && "Unsupported bridge clone format");
+      return;
+  }
+  utils::swapchain::Handler::PrepareSourceClones(swapchain, queue, &bridge_clone_target);
+}
+
+// Declare the backend requirement before Use; it does not select SDR or HDR.
+inline void RequireOutputDevice(reshade::api::device_api source_api,
+                                reshade::api::device_api required_api,
+                                bool requires_presentation) {
+  if (source_api == required_api) return;
+  auto features = static_cast<uint32_t>(utils::device_proxy::DEVICE_PROXY_FEATURE_DEVICE);
+  if (requires_presentation) {
+    features |= utils::device_proxy::DEVICE_PROXY_FEATURE_OUTPUT;
+  }
+  if (utils::device_proxy::use_device_proxy) {
+    utils::device_proxy::device_proxy_features |= features;
+  } else {
+    utils::device_proxy::device_proxy_features = features;
+  }
+  utils::device_proxy::use_device_proxy = true;
+  utils::device_proxy::SetProxyDeviceTarget(required_api);
+}
+
+static void OnFinishPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
+  PrepareBridgeSwapchainSource(swapchain, queue);
+}
+
 using ResourceUpgradeInfo = utils::resource::ResourceUpgradeInfo;
 using SwapChainUpgradeTarget = utils::resource::ResourceUpgradeInfo;
 
-struct __declspec(uuid("d8712fa7-66e5-45e2-9e07-80fe6354f507")) DeviceData {
+struct __declspec(uuid("ae120887-1452-4d54-b697-b27e84d0b616")) NativeComposition {
+  std::unordered_map<uint64_t, std::unique_ptr<utils::draw::SwapchainProxyPass>> passes_by_back_buffer;
+};
+
+struct OuterRecording {
+  utils::custom_command_list::CustomCommandList<reshade::api::device_api::d3d12> commands;
+  utils::gpu_fence::Fence fence;
+  utils::swapchain::Handler pass;
+  uint64_t retirement = 0;
+
+  OuterRecording(reshade::api::device* device, UINT node_mask, const utils::swapchain::HandlerSettings& settings)
+      : commands(utils::custom_command_list::Create<reshade::api::device_api::d3d12>(device, D3D12_COMMAND_LIST_TYPE_DIRECT, node_mask)),
+        fence(device), pass(settings) {}
+
+  ~OuterRecording() {
+    if (commands != nullptr) {
+      if (!fence.WaitForCompletion(retirement)) {
+        utils::log::e("swapchain v2: cannot release outer recording before GPU retirement");
+        std::terminate();
+      }
+      pass.Destroy(commands->get_device());
+    }
+  }
+};
+
+struct OuterBuffer {
+  reshade::api::device* device;
+  Microsoft::WRL::ComPtr<ID3D12Resource> original;
+  reshade::api::resource replacement;
+  std::vector<std::unique_ptr<OuterRecording>> recordings;
+
+  ~OuterBuffer() {
+    recordings.clear();
+    utils::resource::OnDestroyResource(device, replacement);
+    device->destroy_resource(replacement);
+  }
+};
+
+struct __declspec(uuid("162dd05e-7240-4be9-a413-016a163433db")) OuterComposition {
+  const std::shared_ptr<std::atomic_uint32_t> conversions =
+      std::allocate_shared<std::atomic_uint32_t>(utils::cross_addon::allocator<std::atomic_uint32_t>{}, 0u);
+  std::shared_mutex mutex;
+  std::unordered_map<UINT, OuterBuffer> buffers;
+};
+
+struct __declspec(uuid("9b967dd3-cf41-47ae-aba3-e4163cec0afa")) DeviceData {
   std::shared_mutex mutex;
 
   std::unordered_map<reshade::api::swapchain*, reshade::api::swapchain_desc> upgraded_swapchains;
@@ -92,22 +223,29 @@ struct __declspec(uuid("d8712fa7-66e5-45e2-9e07-80fe6354f507")) DeviceData {
 
   HWND primary_swapchain_window = nullptr;
 
-  // <swap_chain_back_buffer_handle, SwapchainProxyPass*>
-  std::unordered_map<uint64_t, renodx::utils::draw::SwapchainProxyPass*> swapchain_proxy_passes;
   reshade::api::swapchain_desc swapchain_desc = {};
 };
 
 // Variables
 
 static bool attached = false;
+static bool use_streamline = false;
+static bool device_proxy_attached = false;
 static std::vector<utils::resource::ResourceUpgradeInfo> resource_upgrade_infos = {};
 
 // Legacy name
 [[deprecated("Use resource_upgrade_infos instead")]]
 static std::vector<utils::resource::ResourceUpgradeInfo>& swap_chain_upgrade_targets = resource_upgrade_infos;
 static reshade::api::format target_format = reshade::api::format::r16g16b16a16_float;
-static reshade::api::color_space target_color_space = reshade::api::color_space::extended_srgb_linear;
-static bool set_color_space = true;
+static std::atomic<reshade::api::color_space> target_color_space = reshade::api::color_space::extended_srgb_linear;
+static std::atomic_bool live_color_requested = false;
+struct NativeOutput {
+  reshade::api::device* device;
+  reshade::api::color_space last_requested_color_space;
+  reshade::api::effect_runtime* runtime = nullptr;
+};
+static utils::data::ParallelFlatHashMap<uint64_t, NativeOutput, std::shared_mutex> outputs_by_native_swapchain;
+static std::atomic_bool set_color_space = true;
 static bool use_shared_device = false;
 static bool& use_resource_cloning = utils::resource::upgrade::use_resource_cloning;
 static bool& use_resource_cloning_dx12_only = utils::resource::upgrade::use_resource_cloning_dx12_only;
@@ -115,10 +253,13 @@ static bool use_resize_buffer = false;
 static bool use_resize_buffer_on_set_full_screen = false;
 static bool use_resize_buffer_on_demand = false;
 static bool use_resize_buffer_on_present = false;
+[[deprecated("No-op: host/proxy dependencies use GPU fence waits")]]
 static bool& device_proxy_wait_idle_source = utils::device_proxy::device_proxy_wait_idle_source;
+[[deprecated("No-op: host/proxy dependencies use GPU fence waits")]]
 static bool& device_proxy_wait_idle_destination = utils::device_proxy::device_proxy_wait_idle_destination;
 static bool upgrade_resource_views = true;
 static bool prevent_full_screen = true;
+static bool block_focus_loss = false;
 static bool force_borderless = true;
 static bool force_screen_tearing = true;
 static bool swapchain_proxy_compatibility_mode = true;
@@ -151,6 +292,7 @@ static thread_local std::optional<reshade::api::resource_desc> local_original_re
 static thread_local std::optional<reshade::api::resource_view_desc> local_original_resource_view_desc;
 static thread_local bool local_swapchain_resize = false;
 static utils::data::ParallelNodeHashMap<HWND, std::unordered_set<reshade::api::swapchain*>, std::shared_mutex> flip_swapchains_by_window;
+static utils::data::ParallelNodeHashMap<HWND, std::unordered_set<reshade::api::swapchain*>, std::shared_mutex> hooked_swapchains_by_window;
 
 // Methods
 
@@ -158,8 +300,8 @@ static void DeviceProxyThread() {
   // Moved to utils::device_proxy
 }
 
-static ID3D11Device* GetDeviceProxy(renodx::utils::resource::ResourceInfo* host_resource_info, HWND hwnd = nullptr) {
-  return renodx::utils::device_proxy::GetDeviceProxy(host_resource_info, hwnd);
+static IUnknown* GetDeviceProxy(renodx::utils::resource::ResourceInfo* host_resource_info, HWND hwnd = nullptr) {
+  return renodx::utils::device_proxy::GetDeviceProxy(host_resource_info->desc, hwnd);
 }
 
 // clang-format off
@@ -291,6 +433,18 @@ static bool OnSwapchainWindowMessage(
     LPARAM lparam,
     LRESULT* out_result,
     void* callback_context) {
+  if (block_focus_loss) {
+    if (msg == WM_NCACTIVATE && wparam == FALSE) {
+      *out_result = TRUE;
+      return true;
+    }
+    if ((msg == WM_ACTIVATEAPP && wparam == FALSE)
+        || (msg == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE)
+        || msg == WM_KILLFOCUS) {
+      *out_result = 0;
+      return true;
+    }
+  }
   if (msg == WM_ACTIVATEAPP && (wparam != FALSE)) {
     utils::windowing::RestoreWindowIfMinimized(hwnd, true);
   }
@@ -398,6 +552,14 @@ static void SetUseHDR10(const bool& value = true) {
   utils::device_proxy::SetTargetColorSpace(target_color_space);
 }
 
+/// Selects output signaling without changing storage format. The caller supplies matching encoded pixels.
+static void SetColorSpace(reshade::api::color_space value) {
+  target_color_space.store(value, std::memory_order_release);
+  set_color_space.store(true, std::memory_order_release);
+  live_color_requested.store(true, std::memory_order_release);
+  utils::device_proxy::SetTargetColorSpace(value);
+}
+
 inline void SetUpgradeResourceViews(const bool& value = true) {
   upgrade_resource_views = value;
 }
@@ -455,28 +617,159 @@ static void OnInitDevice(reshade::api::device* device) {
   data->swapchain_proxy_revert_state = swapchain_proxy_revert_state;
   data->expected_constant_buffer_index = expected_constant_buffer_index;
   data->expected_constant_buffer_space = expected_constant_buffer_space;
-
-  if (utils::device_proxy::UseProxyRequested()) {
-    renodx::utils::draw::SwapchainProxyPass proxy_settings;
-    proxy_settings.vertex_shader = data->swap_chain_proxy_vertex_shader;
-    proxy_settings.pixel_shader = data->swap_chain_proxy_pixel_shader;
-    proxy_settings.expected_constant_buffer_index = data->expected_constant_buffer_index;
-    proxy_settings.expected_constant_buffer_space = data->expected_constant_buffer_space;
-    proxy_settings.revert_state = data->swapchain_proxy_revert_state;
-    proxy_settings.use_compatibility_mode = UsingSwapchainCompatibilityMode();
-    proxy_settings.proxy_format = swap_chain_proxy_format;
-    proxy_settings.shader_injection = shader_injection;
-    proxy_settings.shader_injection_size = shader_injection_size;
-    renodx::utils::device_proxy::SetProxySettings(proxy_settings);
-  }
 }
 
-static void DestroySwapchainProxyItems(reshade::api::device* device, DeviceData* data) {
-  for (auto& [handle, pass] : data->swapchain_proxy_passes) {
-    assert(pass != nullptr);
-    pass->Destroy(device);
+static void ReleaseBridgeSource(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
+  swapchain_handler.ReleaseSource(queue, swapchain, &bridge_source_swapchain);
+}
+
+static bool RenderBridgeOutput(reshade::api::command_list* commands,
+                               reshade::api::command_queue* queue,
+                               reshade::api::swapchain*,
+                               reshade::api::resource source,
+                               reshade::api::resource target,
+                               const utils::swapchain::HandlerRecordingCompletion& completion) {
+  if (bridge_renderers_by_back_buffer.empty()) {
+    const auto* output = utils::data::Get<DeviceData>(commands->get_device());
+    if (output == nullptr) {
+      utils::log::e("swapchain v2: selected bridge output has no device data");
+      return false;
+    }
+    swapchain_handler.settings = {
+        .vertex_shader = output->swap_chain_proxy_vertex_shader,
+        .pixel_shader = output->swap_chain_proxy_pixel_shader,
+        .expected_constant_buffer_index = output->expected_constant_buffer_index,
+        .expected_constant_buffer_space = output->expected_constant_buffer_space,
+        .shader_injection = shader_injection,
+        .shader_injection_size = shader_injection_size,
+    };
   }
-  data->swapchain_proxy_passes.clear();
+  return swapchain_handler.RenderOutput(&bridge_renderers_by_back_buffer[target.handle][queue][commands],
+                                        commands, source, target, completion);
+}
+
+static bool OnOuterGetBuffer(IDXGISwapChain* chain, UINT index, REFIID iid, IUnknown* resource, IUnknown** result) {
+  auto* paired = utils::dlss::streamline::FindReShadeSwapchain(chain);
+  if (paired == nullptr) return true;
+  auto* composition = utils::data::Get<OuterComposition>(paired);
+  if (composition == nullptr) return true;
+  Microsoft::WRL::ComPtr<ID3D12Resource> original;
+  if (FAILED(resource->QueryInterface(IID_PPV_ARGS(&original)))) return true;
+  const reshade::api::resource handle{reinterpret_cast<uintptr_t>(original.Get())};
+  reshade::api::device* device = nullptr;
+  reshade::api::resource_desc desc{};
+  if (!utils::resource::GetLiveResourceInfo(handle, [&](const auto& info) {
+        device = info.device;
+        desc = info.desc;
+      })) return true;
+  auto* data = utils::data::Get<DeviceData>(device);
+  if (data == nullptr) return true;
+  const std::unique_lock lock(composition->mutex);
+  auto& buffers = composition->buffers;
+  auto it = buffers.find(index);
+  const bool first_acquisition = it == buffers.end();
+  if (first_acquisition) {
+    desc.texture.format = data->swap_chain_clone_info.new_format;
+    desc.flags = reshade::api::resource_flags::none;
+    desc.usage |= reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::render_target;
+    reshade::api::resource replacement{};
+    if (!device->create_resource(desc, nullptr, reshade::api::resource_usage::present, &replacement)) {
+      utils::log::e("swapchain v2: failed to create outer replacement buffer ", index);
+      return false;
+    }
+    utils::resource::OnInitResource(device, desc, nullptr, reshade::api::resource_usage::present, replacement);
+    it = buffers.try_emplace(index, device, std::move(original), replacement).first;
+  }
+  const HRESULT hr = reinterpret_cast<ID3D12Resource*>(it->second.replacement.handle)->QueryInterface(iid, reinterpret_cast<void**>(result));
+  if (FAILED(hr)) {
+    utils::log::e("swapchain v2: replacement buffer interface unavailable: ", hr);
+    if (first_acquisition) buffers.erase(it);
+  }
+  return false;
+}
+
+static HRESULT OnOuterBeforeResize(IDXGISwapChain* chain) {
+  auto* paired = utils::dlss::streamline::FindReShadeSwapchain(chain);
+  if (paired == nullptr) return S_OK;
+  auto* composition = utils::data::Get<OuterComposition>(paired);
+  if (composition == nullptr) return S_OK;
+  const std::unique_lock lock(composition->mutex);
+  for (const auto& [index, buffer] : composition->buffers) {
+    for (const auto& recording : buffer.recordings) {
+      if (!recording->fence.IsComplete(recording->retirement)) return E_FAIL;
+    }
+  }
+  composition->buffers.clear();
+  return S_OK;
+}
+
+static bool OnOuterPresent(IDXGISwapChain* chain, UINT, UINT flags, const DXGI_PRESENT_PARAMETERS*, bool, bool after, HRESULT,
+                           utils::dlss::streamline::internal::swapchain::GameFacingPresentScope* scope) {
+  if (after) return true;
+  if ((flags & DXGI_PRESENT_TEST) != 0) return true;
+  auto* paired = utils::dlss::streamline::FindReShadeSwapchain(chain);
+  if (paired == nullptr) return true;
+  auto* composition = utils::data::Get<OuterComposition>(paired);
+  if (composition == nullptr) return true;
+  Microsoft::WRL::ComPtr<IDXGISwapChain3> indexed;
+  if (FAILED(chain->QueryInterface(IID_PPV_ARGS(&indexed)))) return true;
+  const UINT index = indexed->GetCurrentBackBufferIndex();
+  const std::unique_lock lock(composition->mutex);
+  const auto found = composition->buffers.find(index);
+  if (found == composition->buffers.end()) return true;
+  auto& buffer = found->second;
+  auto* data = utils::data::Get<DeviceData>(buffer.device);
+  const reshade::api::resource target{reinterpret_cast<uintptr_t>(buffer.original.Get())};
+  Microsoft::WRL::ComPtr<utils::dlss::streamline::SwapchainData> owner_data;
+  UINT size = sizeof(void*);
+  Microsoft::WRL::ComPtr<IUnknown> owner;
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+  if (SUCCEEDED(chain->GetPrivateData(__uuidof(utils::dlss::streamline::SwapchainData), &size, owner_data.GetAddressOf()))) {
+    owner.Attach(owner_data->GetOwner(reshade::api::device_api::d3d12));
+  }
+  if (!owner || FAILED(owner.As(&queue))) {
+    utils::log::e("swapchain v2: outer Present has no D3D12 queue");
+    return false;
+  }
+  auto it = std::find_if(buffer.recordings.begin(), buffer.recordings.end(), [](const auto& slot) {
+    return slot->fence.IsComplete(slot->retirement);
+  });
+  if (it == buffer.recordings.end()) {
+    auto slot = std::make_unique<OuterRecording>(buffer.device, queue->GetDesc().NodeMask, utils::swapchain::HandlerSettings{
+        .vertex_shader = data->swap_chain_proxy_vertex_shader, .pixel_shader = data->swap_chain_proxy_pixel_shader,
+        .expected_constant_buffer_index = data->expected_constant_buffer_index,
+        .expected_constant_buffer_space = data->expected_constant_buffer_space,
+        .shader_injection = shader_injection, .shader_injection_size = shader_injection_size});
+    if (!slot->commands) {
+      utils::log::e("swapchain v2: outer Present command list unavailable");
+      return false;
+    }
+    it = buffer.recordings.insert(it, std::move(slot));
+  }
+  auto& slot = **it;
+  if (!utils::custom_command_list::Reset(slot.commands)) return false;
+  auto* list = slot.commands.get();
+  list->barrier(buffer.replacement, reshade::api::resource_usage::present, reshade::api::resource_usage::shader_resource_pixel);
+  const bool rendered = slot.pass.TryRecordOutput(list, buffer.replacement, target);
+  list->barrier(buffer.replacement, reshade::api::resource_usage::shader_resource_pixel, reshade::api::resource_usage::present);
+  if (!utils::custom_command_list::Close(slot.commands)) return false;
+  if (!rendered) {
+    utils::log::e("swapchain v2: outer Present conversion was not recorded");
+    return false;
+  }
+  ID3D12CommandList* submitted[]{reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native())};
+  queue->ExecuteCommandLists(1, submitted);
+  slot.retirement = utils::gpu_fence::QueueSignal(queue.Get(), &slot.fence);
+  if (slot.retirement == utils::gpu_fence::NO_SIGNAL) {
+    slot.retirement = utils::gpu_fence::QueueSignal(queue.Get(), &slot.fence);
+    if (slot.retirement == utils::gpu_fence::NO_SIGNAL) {
+      utils::log::e("swapchain v2: submitted conversion has no retirement point");
+      std::terminate();
+    }
+  }
+  scope->conversions = composition->conversions;
+  scope->conversions->fetch_add(1u, std::memory_order_release);
+  return true;
 }
 
 static void OnDestroyDevice(reshade::api::device* device) {
@@ -489,7 +782,6 @@ static void OnDestroyDevice(reshade::api::device* device) {
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
 
-  DestroySwapchainProxyItems(device, data);
   renodx::utils::data::Delete(device, data);
 }
 
@@ -630,7 +922,21 @@ static bool OnCreateSwapchain(reshade::api::swapchain_desc& desc, void* hwnd) {
   }
 
   if (is_dxgi) {
-    if (!utils::device_proxy::UseProxyRequested()) {
+    if (!utils::device_proxy::IsCreatingProxySwapchain()
+        && uses_bridge_output
+        && utils::device_proxy::UseProxyRequested()) {
+      if (device_api == reshade::api::device_api::d3d12) return false;
+      switch (desc.present_mode) {
+        case static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL):
+          desc.present_mode = static_cast<uint32_t>(DXGI_SWAP_EFFECT_SEQUENTIAL);
+          break;
+        case static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_DISCARD):
+          desc.present_mode = static_cast<uint32_t>(DXGI_SWAP_EFFECT_DISCARD);
+          break;
+      }
+      desc.present_flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+      desc.present_flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    } else if (!utils::device_proxy::UseProxyRequested()) {
       switch (desc.present_mode) {
         case static_cast<uint32_t>(DXGI_SWAP_EFFECT_SEQUENTIAL):
           desc.present_mode = static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
@@ -812,10 +1118,13 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
       && swapchain_desc_optional.has_value()
       && (swapchain_desc_optional->present_mode == static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
           || swapchain_desc_optional->present_mode == static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_DISCARD))) {
-    flip_swapchains_by_window[hwnd].insert(swapchain);
+    flip_swapchains_by_window.lazy_emplace_l(
+        hwnd,
+        [&](auto& entry) { entry.second.insert(swapchain); },
+        [&](const auto& ctor) { ctor(hwnd, std::unordered_set<reshade::api::swapchain*>{swapchain}); });
   }
 
-  if (utils::device_proxy::UseProxyRequested() && device == utils::device_proxy::proxy_device_reshade) {
+  if (utils::device_proxy::IsProxyDevice(device)) {
     // Don't modify proxy device swapchains
     reshade::log::message(reshade::log::level::info, "mods::swapchain::OnInitSwapchain(Abort for proxy device swapchain.)");
     return;
@@ -824,21 +1133,14 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
 
-  auto abort_modification = [=]() {
-    data->upgraded_swapchains.erase(swapchain);
-    if (data->upgraded_swapchains.empty()) {
-      DestroySwapchainProxyItems(device, data);
-      renodx::utils::data::Delete(device, data);
-    }
-  };
-
   if (!ShouldModifySwapchain(hwnd, device->get_api())) {
     std::stringstream s;
     s << "mods::swapchain::OnInitSwapchain(Abort from ShouldModifySwapchain: ";
     s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
     s << ")";
     reshade::log::message(reshade::log::level::info, s.str().c_str());
-    abort_modification();
+    const std::unique_lock lock(data->mutex);
+    data->upgraded_swapchains.erase(swapchain);
     return;
   }
 
@@ -847,6 +1149,7 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   {
     const std::unique_lock lock(data->mutex);
     if (!resize) {
+      bool hook_window = block_focus_loss;
       // OpenGL may not have fired create_swapchain
       if (swapchain_desc_optional.has_value()) {
         data->swapchain_desc = swapchain_desc_optional.value();
@@ -858,7 +1161,7 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
         if (original_swapchain_desc.has_value()) {
           if (original_swapchain_desc->fullscreen_state && !upgraded_swapchain_desc->fullscreen_state) {
             data->fake_fullscreen_pending = true;
-            utils::windowing::HookSwapchainWindowProc(hwnd, OnSwapchainWindowMessage, nullptr);
+            hook_window = true;
             std::stringstream s;
             s << "mods::swapchain::OnInitSwapchain(fake_fullscreen_pending=1, hwnd="
               << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd))
@@ -877,6 +1180,11 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
       } else {
         data->swap_chain_upgrade_info.new_format = primary_swapchain_resource_desc.texture.format;
       }
+      if (hook_window && hwnd != nullptr && utils::windowing::HookSwapchainWindowProc(hwnd, OnSwapchainWindowMessage, nullptr)) {
+        hooked_swapchains_by_window.lazy_emplace_l(
+            hwnd, [&](auto& entry) { entry.second.insert(swapchain); },
+            [&](const auto& ctor) { ctor(hwnd, std::unordered_set<reshade::api::swapchain*>{swapchain}); });
+      }
     }
     data->primary_swapchain_resource_desc = primary_swapchain_resource_desc;
     data->primary_swapchain_window = hwnd;
@@ -892,7 +1200,18 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
     }
 
     if (utils::device_proxy::UseProxyRequested()) {
+      if (uses_bridge_output) {
+        PrepareBridgeSwapchainSource(swapchain);
+      }
       return;
+    }
+  }
+
+  const bool compose = use_resource_cloning && !data->swap_chain_proxy_pixel_shader.empty();
+  if (compose) {
+    utils::data::Create<NativeComposition>(swapchain);
+    if (use_streamline && device->get_api() == reshade::api::device_api::d3d12 && !data->swap_chain_proxy_vertex_shader.empty()) {
+      utils::data::Create<OuterComposition>(swapchain);
     }
   }
 
@@ -910,7 +1229,7 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
           && info->desc.texture.format != data->swap_chain_upgrade_info.new_format) {
         info->upgrade_target = &data->swap_chain_upgrade_info;
       }
-      if (use_resource_cloning && !data->swap_chain_proxy_pixel_shader.empty()) {
+      if (compose) {
         info->clone_target = &data->swap_chain_clone_info;
         info->clone_enabled = utils::device_proxy::UseProxyRequested() || !UsingSwapchainCompatibilityMode();
         info->clone_can_deactivate = false;
@@ -924,17 +1243,39 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
     if (use_resize_buffer_on_demand || use_resize_buffer_on_present) {
       reshade::register_event<reshade::addon_event::present>(OnPresentForResizeBuffer);
     } else if (!use_resize_buffer_on_set_full_screen) {
-      renodx::utils::swapchain::ResizeBuffer(swapchain, target_format, target_color_space);
+      utils::swapchain::ResizeBufferWithColorSpaceSetter(
+          swapchain, target_format, target_color_space, utils::swapchain::TrySetDXGIColorSpace);
+      if (utils::swapchain::IsDXGI(swapchain)) {
+        outputs_by_native_swapchain.insert_or_assign(swapchain->get_native(), NativeOutput{.device = swapchain->get_device(), .last_requested_color_space = swapchain->get_color_space()});
+      }
     }
     return;
   }
 
-  if (set_color_space) {
-    renodx::utils::swapchain::ChangeColorSpace(swapchain, target_color_space);
+  if (utils::swapchain::IsDXGI(swapchain)) {
+    if (set_color_space) {
+      utils::swapchain::TrySetDXGIColorSpace(swapchain, target_color_space);
+    }
+    outputs_by_native_swapchain.insert_or_assign(swapchain->get_native(), NativeOutput{.device = swapchain->get_device(), .last_requested_color_space = swapchain->get_color_space()});
+  } else if (set_color_space) {
+    utils::swapchain::ChangeColorSpace(swapchain, target_color_space);
   }
 }
 
 static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  if (auto* outer = utils::data::Get<OuterComposition>(swapchain)) {
+    utils::data::Delete(swapchain, outer);
+  }
+  if (auto* composition = utils::data::Get<NativeComposition>(swapchain)) {
+    for (auto& [handle, pass] : composition->passes_by_back_buffer) {
+      pass->Destroy(swapchain->get_device());
+    }
+    utils::data::Delete(swapchain, composition);
+  }
+  outputs_by_native_swapchain.erase(swapchain->get_native());
+  if (swapchain == bridge_source_swapchain) {
+    bridge_source_swapchain = nullptr;
+  }
   if (resize) {
     // Next CreateSwapchain/InitSwapchain will be from resize (not new swapchain)
     local_swapchain_resize = true;
@@ -943,21 +1284,15 @@ static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   auto* device = swapchain->get_device();
   HWND hwnd = static_cast<HWND>(swapchain->get_hwnd());
 
+  if (!resize && hwnd != nullptr && utils::swapchain::IsDXGI(swapchain)) {
+    flip_swapchains_by_window.erase_if(hwnd, [&](auto& entry) {
+      entry.second.erase(swapchain);
+      return entry.second.empty();
+    });
+  }
+
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
-
-  const auto& desc = data->swapchain_desc;
-  if (hwnd != nullptr && !resize && utils::swapchain::IsDXGI(swapchain)
-      && (desc.present_mode == static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
-          || desc.present_mode == static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_DISCARD))) {
-    if (auto pair = flip_swapchains_by_window.find(hwnd);
-        pair != flip_swapchains_by_window.end()) {
-      pair->second.erase(swapchain);
-      if (pair->second.empty()) {
-        flip_swapchains_by_window.erase(pair);
-      }
-    }
-  }
 
   bool should_unhook_wndproc = false;
 
@@ -966,21 +1301,12 @@ static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
     if (!resize) {
       data->upgraded_swapchains.erase(swapchain);
 
-      if (data->prevent_full_screen && hwnd != nullptr) {
-        bool has_other_swapchain_on_window = false;
-        for (const auto& [tracked_swapchain, tracked_desc] : data->upgraded_swapchains) {
-          (void)tracked_desc;
-          if (tracked_swapchain == nullptr) continue;
-          if (static_cast<HWND>(tracked_swapchain->get_hwnd()) == hwnd) {
-            has_other_swapchain_on_window = true;
-            break;
-          }
-        }
-        should_unhook_wndproc = !has_other_swapchain_on_window;
+      if (hwnd != nullptr) {
+        should_unhook_wndproc = hooked_swapchains_by_window.erase_if(hwnd, [&](auto& entry) {
+          return entry.second.erase(swapchain) != 0 && entry.second.empty();
+        });
       }
     }
-
-    DestroySwapchainProxyItems(device, data);
   }
 
   if (should_unhook_wndproc) {
@@ -1162,7 +1488,7 @@ inline bool OnCopyTextureRegion(
 
 static bool OnSetFullscreenState(reshade::api::swapchain* swapchain, bool fullscreen, void* hmonitor) {
   auto* device = swapchain->get_device();
-  if (device == utils::device_proxy::proxy_device_reshade) return false;
+  if (utils::device_proxy::IsProxyDevice(device)) return false;
 
   auto* private_data = renodx::utils::data::Get<DeviceData>(device);
   if (private_data == nullptr) return false;
@@ -1228,31 +1554,59 @@ inline void OnPresent(
     return;
   }
 
+  if (auto* outer = utils::data::Get<OuterComposition>(swapchain);
+      outer != nullptr && outer->conversions->load(std::memory_order_acquire) != 0u) return;
+  auto* composition = utils::data::Get<NativeComposition>(swapchain);
+  if (composition == nullptr) return;
   const auto back_buffer_handle = swapchain->get_current_back_buffer().handle;
-  auto pass_pointer = data->swapchain_proxy_passes.find(back_buffer_handle);
-  renodx::utils::draw::SwapchainProxyPass* proxy_pass = nullptr;
-  if (pass_pointer == data->swapchain_proxy_passes.end()) {
-    proxy_pass = new renodx::utils::draw::SwapchainProxyPass{
+  auto& proxy_pass = composition->passes_by_back_buffer[back_buffer_handle];
+  if (!proxy_pass) {
+    proxy_pass = std::make_unique<utils::draw::SwapchainProxyPass>(utils::draw::SwapchainProxyPass{
         .vertex_shader = data->swap_chain_proxy_vertex_shader,
         .pixel_shader = data->swap_chain_proxy_pixel_shader,
         .expected_constant_buffer_index = data->expected_constant_buffer_index,
         .expected_constant_buffer_space = data->expected_constant_buffer_space,
         .revert_state = data->swapchain_proxy_revert_state,
-        .use_compatibility_mode = UsingSwapchainCompatibilityMode(),
         .proxy_format = swap_chain_proxy_format,
         .shader_injection = shader_injection,
         .shader_injection_size = shader_injection_size,
-    };
-    data->swapchain_proxy_passes[back_buffer_handle] = proxy_pass;
-  } else {
-    proxy_pass = pass_pointer->second;
+    });
   }
-  assert(proxy_pass != nullptr);
 
   if (!proxy_pass->Render(swapchain, queue)) {
     proxy_pass->Destroy(device);
-    data->swapchain_proxy_passes.erase(back_buffer_handle);
+    composition->passes_by_back_buffer.erase(back_buffer_handle);
   }
+}
+
+static void OnPresentOutputColor(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
+                                 const reshade::api::rect*, const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
+  if (!live_color_requested.load(std::memory_order_acquire) || !set_color_space) return;
+  const auto native = swapchain->get_native();
+  const auto desired = target_color_space.load(std::memory_order_acquire);
+  NativeOutput output{};
+  if (!outputs_by_native_swapchain.if_contains(native, [&](const auto& entry) { output = entry.second; })
+      || output.last_requested_color_space == desired) return;
+  outputs_by_native_swapchain.modify_if(native, [&](auto& entry) { entry.second.last_requested_color_space = desired; });
+  if (!utils::swapchain::TrySetDXGIColorSpace(swapchain, desired)) {
+    utils::log::e("swapchain v2: failed to apply requested DXGI color space ", static_cast<uint32_t>(desired));
+    return;
+  }
+  if (output.runtime != nullptr) {
+    output.runtime->set_color_space(desired);
+  }
+}
+
+static void OnInitOutputRuntime(reshade::api::effect_runtime* runtime) {
+  outputs_by_native_swapchain.modify_if(runtime->get_native(), [&](auto& entry) {
+    if (entry.second.device == runtime->get_device()) entry.second.runtime = runtime;
+  });
+}
+
+static void OnDestroyOutputRuntime(reshade::api::effect_runtime* runtime) {
+  outputs_by_native_swapchain.modify_if(runtime->get_native(), [&](auto& entry) {
+    if (entry.second.runtime == runtime) entry.second.runtime = nullptr;
+  });
 }
 
 template <typename T = float*>
@@ -1263,6 +1617,24 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
     renodx::utils::swapchain::Use(fdw_reason);
     if (utils::device_proxy::UseProxyRequested()) {
       renodx::utils::device_proxy::Use(fdw_reason);
+      device_proxy_attached = utils::device_proxy::shared.data != nullptr;
+      uses_bridge_output = device_proxy_attached && utils::bitwise::HasFlag(
+          utils::device_proxy::shared.data->device_proxy_features.load(std::memory_order_acquire),
+          static_cast<uint32_t>(utils::device_proxy::DEVICE_PROXY_FEATURE_OUTPUT));
+      if (uses_bridge_output) {
+        utils::resource::upgrade::use_resource_cloning = true;
+        if (new_injections != nullptr) {
+          shader_injection_size = sizeof(T) / sizeof(uint32_t);
+          shader_injection = reinterpret_cast<float*>(new_injections);
+        }
+        swapchain_handler.reset_renderers = ResetBridgeRenderers;
+        swapchain_handler.release = ReleaseBridgeSource;
+        swapchain_handler.source = utils::swapchain::Handler::TryGetSource;
+        swapchain_handler.output = RenderBridgeOutput;
+        if (!utils::device_proxy::RegisterSwapchainHandler(&swapchain_handler)) {
+          utils::log::e("swapchain v2: bridge output handler registration rejected");
+        }
+      }
       renodx::utils::device_upgrade::Use(fdw_reason);
     }
     if (swapchain_proxy_revert_state) {
@@ -1279,6 +1651,13 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
     case DLL_PROCESS_ATTACH:
       if (attached) return;
       attached = true;
+      if (use_streamline && use_resource_cloning) {
+        utils::custom_command_list::Use(fdw_reason);
+        utils::dlss::streamline::RegisterOnSwapchainGetBufferOverrideCallback(OnOuterGetBuffer);
+        utils::dlss::streamline::RegisterOnSwapchainBeforeResizeCallback(OnOuterBeforeResize);
+        utils::dlss::streamline::RegisterOnGameFacingSwapchainPresentCallback(OnOuterPresent);
+        utils::dlss::streamline::Use(fdw_reason);
+      }
       reshade::log::message(reshade::log::level::info, "mods::swapchain attached.");
 #if RESHADE_API_VERSION >= 17
       // create_device handled by utils::device_proxy
@@ -1288,6 +1667,9 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
       reshade::register_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+      reshade::register_event<reshade::addon_event::present>(OnPresentOutputColor);
+      reshade::register_event<reshade::addon_event::init_effect_runtime>(OnInitOutputRuntime);
+      reshade::register_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyOutputRuntime);
 
       // reshade::register_event<reshade::addon_event::create_pipeline>(on_create_pipeline);
 
@@ -1305,12 +1687,22 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
         }
       }
 
+      if (uses_bridge_output) {
+        reshade::register_event<reshade::addon_event::finish_present>(OnFinishPresent);
+      }
       reshade::register_event<reshade::addon_event::set_fullscreen_state>(OnSetFullscreenState);
 
       break;
     case DLL_PROCESS_DETACH:
       if (!attached) return;
       attached = false;
+      if (use_streamline && use_resource_cloning) {
+        utils::dlss::streamline::UnregisterOnGameFacingSwapchainPresentCallback(OnOuterPresent);
+        utils::dlss::streamline::UnregisterOnSwapchainBeforeResizeCallback(OnOuterBeforeResize);
+        utils::dlss::streamline::UnregisterOnSwapchainGetBufferOverrideCallback(OnOuterGetBuffer);
+        utils::dlss::streamline::Use(fdw_reason);
+        utils::custom_command_list::Use(fdw_reason);
+      }
 #if RESHADE_API_VERSION >= 17
       // create_device handled by utils::device_proxy
 #endif
@@ -1321,6 +1713,9 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
       reshade::unregister_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+      reshade::unregister_event<reshade::addon_event::present>(OnPresentOutputColor);
+      reshade::unregister_event<reshade::addon_event::init_effect_runtime>(OnInitOutputRuntime);
+      reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyOutputRuntime);
 
       // reshade::register_event<reshade::addon_event::create_pipeline>(on_create_pipeline);
 
@@ -1331,6 +1726,9 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
 
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
 
+      if (uses_bridge_output) {
+        reshade::unregister_event<reshade::addon_event::finish_present>(OnFinishPresent);
+      }
       reshade::unregister_event<reshade::addon_event::set_fullscreen_state>(OnSetFullscreenState);
 
       break;
@@ -1340,8 +1738,14 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
     if (use_resource_cloning) {
       // renodx::utils::descriptor::Use(fdw_reason);
     }
-    if (utils::device_proxy::UseProxyRequested()) {
+    if (device_proxy_attached) {
+      if (uses_bridge_output) {
+        ResetBridgeRenderers();
+        utils::device_proxy::UnregisterSwapchainHandler(&swapchain_handler);
+      }
       renodx::utils::device_proxy::Use(fdw_reason);
+      device_proxy_attached = false;
+      uses_bridge_output = false;
     }
     renodx::utils::resource::upgrade::Use(fdw_reason);
     if (swapchain_proxy_revert_state) {

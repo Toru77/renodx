@@ -140,7 +140,11 @@ END
 endfunction()
 
 function(build_shader_target ADDON ADDON_PATH)
-  set(EMBED_FOLDER ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}.include/embed)
+  cmake_parse_arguments(BUILD_SHADER "" "EMBED_RELATIVE_DIR" "" ${ARGN})
+  if(NOT BUILD_SHADER_EMBED_RELATIVE_DIR)
+    set(BUILD_SHADER_EMBED_RELATIVE_DIR embed)
+  endif()
+  set(EMBED_FOLDER ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}.include/${BUILD_SHADER_EMBED_RELATIVE_DIR})
   unset(SHADER_BINARIES)
   macro(add_stage_spirv_shader OUTPUT_STEM)
     list(FIND SHADER_BINARIES ${EMBED_FOLDER}/${OUTPUT_STEM}.spv SHADER_BINARY_INDEX)
@@ -283,7 +287,9 @@ function(build_shader_target ADDON ADDON_PATH)
           endif()
         endif()
 
-        get_target_property(SHADER_INCLUDE_DIRS ${ADDON} RENODX_DXC_INCLUDE_DIRS)
+        if(TARGET ${ADDON})
+          get_target_property(SHADER_INCLUDE_DIRS ${ADDON} RENODX_DXC_INCLUDE_DIRS)
+        endif()
         if(SHADER_TARGET_MAJOR GREATER_EQUAL 6 AND SHADER_INCLUDE_DIRS)
           set(SHADER_DXC_INCLUDES)
           foreach(SHADER_INCLUDE_DIR IN LISTS SHADER_INCLUDE_DIRS)
@@ -559,6 +565,53 @@ function(build_shader_target ADDON ADDON_PATH)
     endif()
   endforeach()
 
+  # SPIR-V assembly sources
+  file(MAKE_DIRECTORY ${EMBED_FOLDER})
+  file(GLOB_RECURSE SHADER_SPVASM_SOURCES CONFIGURE_DEPENDS "${ADDON_PATH}/*.spvasm")
+  list(FILTER SHADER_SPVASM_SOURCES EXCLUDE REGEX "(^|[/\\\\])\\.[^/\\\\]+([/\\\\]|$)")
+  set(SHADER_SPVASM_OUTPUTS "")
+  if(SHADER_SPVASM_SOURCES)
+    set(RENODX_SPIRV_TARGET_ENV "vulkan1.3" CACHE STRING
+      "SPIRV-Tools target environment for textual SPIR-V assembly and validation")
+    set(RENODX_SPIRV_VALIDATOR_FLAGS "--uniform-buffer-standard-layout" CACHE STRING
+      "Additional spirv-val flags for Vulkan features enabled by the target application")
+    find_program(SPIRV_AS_BIN NAMES spirv-as.exe spirv-as
+      HINTS "${CMAKE_SOURCE_DIR}/bin" "$ENV{VULKAN_SDK}/Bin")
+    find_program(SPIRV_VAL_BIN NAMES spirv-val.exe spirv-val
+      HINTS "${CMAKE_SOURCE_DIR}/bin" "$ENV{VULKAN_SDK}/Bin")
+    if(NOT SPIRV_AS_BIN OR NOT SPIRV_VAL_BIN)
+      message(FATAL_ERROR
+        "SPIR-V assembly requires spirv-as and spirv-val from SPIRV-Tools. Set SPIRV_AS_BIN and SPIRV_VAL_BIN to the installed tools.")
+    endif()
+  endif()
+  foreach(FILE IN LISTS SHADER_SPVASM_SOURCES)
+    cmake_path(GET FILE FILENAME FILENAME)
+    string(REGEX MATCH "^(.+)\\.(frag|vert|comp)\\.spvasm$" _ "${FILENAME}")
+    set(SPVASM_OUTPUT_STEM "${CMAKE_MATCH_1}")
+    if(NOT SPVASM_OUTPUT_STEM)
+      message(FATAL_ERROR "Invalid SPIR-V assembly filename: ${FILE}; expected name.frag.spvasm, name.vert.spvasm, or name.comp.spvasm")
+    endif()
+    string(REGEX MATCH "0x[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$" SPVASM_HASH "${SPVASM_OUTPUT_STEM}")
+    if(SPVASM_HASH)
+      set(SPVASM_OUTPUT_STEM "${SPVASM_HASH}")
+    endif()
+    set(SPVASM_OUTPUT "${EMBED_FOLDER}/${SPVASM_OUTPUT_STEM}.spv")
+    if(SPVASM_OUTPUT IN_LIST SHADER_BINARIES)
+      message(FATAL_ERROR "Duplicate shader output for ${FILE}: ${SPVASM_OUTPUT}")
+    endif()
+    add_custom_command(
+      OUTPUT "${SPVASM_OUTPUT}"
+      COMMAND "${SPIRV_AS_BIN}" --preserve-numeric-ids --target-env "${RENODX_SPIRV_TARGET_ENV}"
+        "${FILE}" -o "${SPVASM_OUTPUT}.unvalidated"
+      COMMAND "${SPIRV_VAL_BIN}" --target-env "${RENODX_SPIRV_TARGET_ENV}"
+        ${RENODX_SPIRV_VALIDATOR_FLAGS} "${SPVASM_OUTPUT}.unvalidated"
+      COMMAND "${CMAKE_COMMAND}" -E rename "${SPVASM_OUTPUT}.unvalidated" "${SPVASM_OUTPUT}"
+      DEPENDS "${FILE}" "${SPIRV_AS_BIN}" "${SPIRV_VAL_BIN}"
+      VERBATIM)
+    list(APPEND SHADER_BINARIES "${SPVASM_OUTPUT}")
+    list(APPEND SHADER_SPVASM_OUTPUTS "${SPVASM_OUTPUT}")
+  endforeach()
+
   file(GLOB_RECURSE SHADER_SPV_FILES CONFIGURE_DEPENDS ${ADDON_PATH}/*.spv)
   foreach(FILE ${SHADER_SPV_FILES})
     cmake_path(GET FILE FILENAME FILENAME)
@@ -584,6 +637,9 @@ function(build_shader_target ADDON ADDON_PATH)
     endif()
 
     list(FIND SHADER_BINARIES ${EMBED_FOLDER}/${SPV_OUTPUT_STEM}.spv SHADER_BINARY_INDEX)
+    if("${EMBED_FOLDER}/${SPV_OUTPUT_STEM}.spv" IN_LIST SHADER_SPVASM_OUTPUTS)
+      message(FATAL_ERROR "Precompiled shader conflicts with SPIR-V assembly source: ${FILE}")
+    endif()
     if(NOT SHADER_BINARY_INDEX EQUAL -1)
       continue()
     endif()
@@ -753,7 +809,23 @@ block(SCOPE_FOR VARIABLES)
 endblock()
 
 
+add_library(renodx-nvngx-host INTERFACE)
+target_link_libraries(renodx-nvngx-host INTERFACE
+  "${CMAKE_CURRENT_SOURCE_DIR}/external/DLSS/lib/Windows_x86_64/x64/nvsdk_ngx_s$<$<CONFIG:Debug>:_dbg>.lib")
+
 file(GLOB ADDON_FILES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/**/**/addon.cpp)
+file(GLOB GAME_CMAKE_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/games/*/CMakeLists.txt")
+build_shader_target(renodx-mod-streamline ${CMAKE_CURRENT_SOURCE_DIR}/src/mods/streamline EMBED_RELATIVE_DIR renodx/mods/streamline/embed)
+find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+string(REPLACE ";" "\n" ADDON_ENTRY_POINTS "${ADDON_FILES}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/addon-entry-points.txt" "${ADDON_ENTRY_POINTS}")
+set(STREAMLINE_SCANNER "${CMAKE_CURRENT_SOURCE_DIR}/cmake/find-streamline-consumers.py")
+set(STREAMLINE_SCAN_INPUTS "${CMAKE_CURRENT_BINARY_DIR}/streamline-scan-inputs.txt")
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${STREAMLINE_SCANNER}" "${CMAKE_CURRENT_SOURCE_DIR}" "${STREAMLINE_SCAN_INPUTS}"
+  INPUT_FILE "${CMAKE_CURRENT_BINARY_DIR}/addon-entry-points.txt"
+  OUTPUT_VARIABLE STREAMLINE_CONSUMERS OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+file(READ "${STREAMLINE_SCAN_INPUTS}" STREAMLINE_HEADERS)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${STREAMLINE_SCANNER}" ${STREAMLINE_HEADERS})
 set(SKIPPED_ADDON_TARGETS "")
 foreach(FILE ${ADDON_FILES})
   cmake_path(GET FILE PARENT_PATH ADDON_PATH)
@@ -790,12 +862,19 @@ foreach(FILE ${ADDON_FILES})
   add_compile_options(/bigobj)
   add_compile_definitions(NOMINMAX)
   add_library(${ADDON} MODULE ${FILE})
+  if("${ADDON_PATH}/CMakeLists.txt" IN_LIST GAME_CMAKE_FILES)
+    add_subdirectory("${ADDON_PATH}" "games/${ADDON}")
+  endif()
   if(EXISTS "${ADDON_PATH}/cmake/addon.cmake")
     include("${ADDON_PATH}/cmake/addon.cmake")
   endif()
   build_shader_target(${ADDON} ${ADDON_PATH})
   generate_resource_rc(${ADDON})
   add_dependencies(${ADDON} ${ADDON}-shaders)
+  if(FILE IN_LIST STREAMLINE_CONSUMERS)
+    add_dependencies(${ADDON} renodx-mod-streamline-shaders)
+    target_include_directories(${ADDON} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/renodx-mod-streamline.include)
+  endif()
   add_dependencies(${ADDON} detours)
   target_link_libraries(${ADDON} PRIVATE detours minhook)
   if(ADDON STREQUAL "senkiseki-dlaa" OR ADDON STREQUAL "haloinfinite" OR ADDON STREQUAL "farcry6-dlss" OR ADDON STREQUAL "farcry6")
