@@ -217,6 +217,10 @@ static float g_phase_object_delta_direct = 1.f;
 static float g_phaseb_strict_prev = 0.f;
 static float g_char_motion_debug = 0.f;
 static float g_weapon_motion_debug = 0.f;
+// Pre-ToneMap DOF depth stabilization (addon-side float, NOT in
+// ShaderInjectData for the same reason as the Phase B toggles above): feeds the
+// game's DOF blend a temporally stabilized depth instead of the jittered one.
+static float g_dof_stable_depth = 1.f;
 
 struct CharacterMotionReport {
   std::shared_mutex mutex;
@@ -978,13 +982,28 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
   ID3D11Texture2D* ngx_dump_staging = nullptr;   // CPU-readable copy of NGX output (luma diag)
   bool hdr_detected = false;                     // _renodx-senkiseki.addon64 loaded (Phase 3 auto-default)
   bool dlaa_ran_this_frame = false;              // DLSS bound t0 at a final_blending draw this frame
-  bool dlaa_ran_at_dof_producer = false;         // DLSS evaluated at the DOF FocusBuffer producer this frame
+  bool dlaa_ran_at_dof_producer = false;         // DLSS evaluated at the DOF producer this frame
+  bool dof_scene_written_after_dlaa = false;     // the scene RT was bound again after that eval
   // Pre-ToneMap DOF resolve: the final's t0 (raw scene) and t3 (FocusBuffer,
-  // full-res non-depth) resources, captured at the final. The draw that writes
-  // t3 AND reads t0 runs the DLSS eval, so the DOF blur consumes the resolved
-  // scene instead of the aliased one.
+  // full-res non-depth) resources, captured at the final. The first post-scene
+  // draw that reads t0 without a depth-stencil runs the DLSS eval, so the DOF
+  // chain consumes the resolved scene instead of the aliased one.
   reshade::api::resource dof_scene_res = {};
   reshade::api::resource dof_focus_res = {};
+  // DOF depth stabilization: temporally filtered depth bound to the final's t1
+  // so the DOF sharp/blur lerp does not flip with the DLAA jitter.
+  ID3D11ComputeShader* dof_depth_cs = nullptr;
+  ID3D11Texture2D* dof_depth_tex[2] = {};
+  ID3D11ShaderResourceView* dof_depth_srv[2] = {};
+  ID3D11UnorderedAccessView* dof_depth_uav[2] = {};
+  ID3D11ShaderResourceView* dof_velocity_srv = nullptr;
+  ID3D11SamplerState* dof_depth_sampler = nullptr;
+  ID3D11Buffer* dof_depth_cb = nullptr;
+  uint32_t dof_depth_write_index = 0u;
+  uint32_t dof_depth_w = 0u;
+  uint32_t dof_depth_h = 0u;
+  bool dof_depth_history_valid = false;
+  bool dof_depth_ready_this_frame = false;
   DlaaDeployDiag dlaa_diag;                      // deployment reason/status diagnostics
 
   // ── Robust DLSS color source (Phase 3 fix) ──
@@ -1204,6 +1223,21 @@ static void Destroy(reshade::api::device* dev, DeviceData* d) {
   if (d->dbg_prev_srv) { d->dbg_prev_srv->Release(); d->dbg_prev_srv = nullptr; }
   if (d->dbg_linear_sampler) { d->dbg_linear_sampler->Release(); d->dbg_linear_sampler = nullptr; }
   if (d->dbg_cb) { d->dbg_cb->Release(); d->dbg_cb = nullptr; }
+  if (d->dof_depth_cs) { d->dof_depth_cs->Release(); d->dof_depth_cs = nullptr; }
+  if (d->dof_velocity_srv) { d->dof_velocity_srv->Release(); d->dof_velocity_srv = nullptr; }
+  for (uint32_t i = 0u; i < 2u; ++i) {
+    if (d->dof_depth_uav[i]) { d->dof_depth_uav[i]->Release(); d->dof_depth_uav[i] = nullptr; }
+    if (d->dof_depth_srv[i]) { d->dof_depth_srv[i]->Release(); d->dof_depth_srv[i] = nullptr; }
+    if (d->dof_depth_tex[i]) { d->dof_depth_tex[i]->Release(); d->dof_depth_tex[i] = nullptr; }
+  }
+  if (d->dof_depth_sampler) { d->dof_depth_sampler->Release(); d->dof_depth_sampler = nullptr; }
+  if (d->dof_depth_cb) { d->dof_depth_cb->Release(); d->dof_depth_cb = nullptr; }
+  d->dof_depth_write_index = 0u;
+  d->dof_depth_w = 0u;
+  d->dof_depth_h = 0u;
+  d->dof_depth_history_valid = false;
+  d->dof_depth_ready_this_frame = false;
+  d->dof_scene_written_after_dlaa = false;
   if (d->ngx_dump_staging) { d->ngx_dump_staging->Release(); d->ngx_dump_staging = nullptr; }
   if (d->color_dump_staging) { d->color_dump_staging->Release(); d->color_dump_staging = nullptr; }
   if (d->motion_dump_staging) { d->motion_dump_staging->Release(); d->motion_dump_staging = nullptr; }
@@ -5060,22 +5094,44 @@ static void MaybeLogOmState(reshade::api::command_list* cmd_list, DeviceData* d)
 // ── Pre-ToneMap DOF resolve ──
 // In Pre-ToneMap mode DLSS normally runs at the final, but the final's DOF
 // blends the sharp scene with FocusBuffer, which was blurred from the RAW
-// (aliased) scene before the final -> DOF aliasing. When a draw that writes
-// FocusBuffer (captured at the final's t3) also reads the scene color (the
-// final's t0), run the DLSS eval THERE and bind the resolved image to that
-// scene slot: the blur then consumes the DLAA output. The final only re-binds
-// the DLAA output to t0 (no second eval). If no such producer appears this
-// frame, the final evaluates as before (fallback, no behavior change).
+// (aliased) scene before the final -> DOF aliasing. Run the DLSS eval at the
+// FIRST post-scene draw that reads the scene color (the DOF downsample chain),
+// before anything consumes the aliased scene: the whole DOF chain then works on
+// the DLAA output. The final only re-binds the DLAA output to t0 (no second
+// eval). If no such reader appears this frame, the final evaluates as before
+// (fallback, no behavior change).
 static bool MaybeRunDofProducerDlaa(reshade::api::command_list* cmd_list, DeviceData* d) {
   if (!cmd_list || !d) return false;
   if (shader_injection.dlaa_enabled < 1.5f) return false;
   if (d->dlaa_ran_at_dof_producer || d->dlaa_ran_this_frame) return false;
-  if (!d->dof_focus_res.handle || !d->dof_scene_res.handle) return false;
+  if (!d->dof_scene_res.handle) return false;
   const int mode = (int)shader_injection.dlaa_hdr_inject;
   if (!(mode == 1 || (mode == 0 && d->hdr_detected))) return false;  // Pre-ToneMap only
-  if (d->captured_rtv0_res.handle != d->dof_focus_res.handle) return false;
   auto* cl = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
   if (!cl) return false;
+  // Post-process draws have no depth-stencil bound; mid-scene material draws do.
+  ID3D11RenderTargetView* rtv0 = nullptr;
+  ID3D11DepthStencilView* dsv = nullptr;
+  cl->OMGetRenderTargets(1, &rtv0, &dsv);
+  ID3D11Resource* rtv0_res = nullptr;
+  if (rtv0) {
+    rtv0->GetResource(&rtv0_res);
+  }
+  const bool has_rtv0 = rtv0 != nullptr;
+  const bool has_dsv = dsv != nullptr;
+  // The draw must not write the scene it reads (the draw after the scene pass).
+  const bool writes_scene = rtv0_res &&
+      reinterpret_cast<uintptr_t>(rtv0_res) == d->dof_scene_res.handle;
+  if (rtv0_res) {
+    rtv0_res->Release();
+  }
+  if (rtv0) {
+    rtv0->Release();
+  }
+  if (dsv) {
+    dsv->Release();
+  }
+  if (!has_rtv0 || has_dsv || writes_scene) return false;
   ID3D11ShaderResourceView* srvs[8] = {};
   cl->PSGetShaderResources(0, 8, srvs);
   uint32_t scene_slot = 0xFFFFFFFFu;
@@ -5091,8 +5147,8 @@ static bool MaybeRunDofProducerDlaa(reshade::api::command_list* cmd_list, Device
   for (UINT i = 0; i < 8u; ++i) if (srvs[i]) srvs[i]->Release();
   const uint32_t ps = CurrentPsHash(cmd_list, d);
   if (scene_slot == 0xFFFFFFFFu) {
-    // The FocusBuffer writer does not read the full-res scene directly (e.g. a
-    // multi-pass blur reading an intermediate). Name it for the next iteration.
+    // This draw does not read the full-res scene directly (e.g. a multi-pass
+    // chain reading an intermediate). Name it for the next iteration.
     if (shader_injection.dlaa_debug_logging > 0.5f)
       LogThrottled("dof-producer-nosrc", reshade::log::level::info, 2u, 600u,
                    "[DLAA] DOF producer candidate ps=0x%08X does not read the scene SRV", ps);
@@ -5276,6 +5332,14 @@ static void OnBindRenderTargets(
     d->captured_rtv0_view = rtvs[0].handle;
   }
   d->dlaa_diag.rtv0_capture_frame = d->frame_index;
+  // Safety net: the early DLSS must run before anything writes the scene again,
+  // otherwise the final would consume a stale DLAA image this frame.
+  if (d->dlaa_ran_at_dof_producer && d->captured_rtv0_res.handle &&
+      d->captured_rtv0_res.handle == d->dof_scene_res.handle) {
+    d->dof_scene_written_after_dlaa = true;
+    LogThrottled("dof-scene-rewritten", reshade::log::level::warning, 1u, 600u,
+                 "[DLAA] scene re-written after early DLSS (draw ordering); final uses live scene this frame");
+  }
   // Track the bound RT set for the effect-mask re-bind (skip our own echo).
   bool has_mask = false;
   bool has_motion = false;
@@ -6053,6 +6117,7 @@ static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot) {
     d->velocity_texture = {}; d->velocity_srv = {}; d->velocity_uav = {};
     d->velocity_format = {}; d->resources_created = false;
     if (d->dbg_vel_srv) { d->dbg_vel_srv->Release(); d->dbg_vel_srv = nullptr; }
+    if (d->dof_velocity_srv) { d->dof_velocity_srv->Release(); d->dof_velocity_srv = nullptr; }
   }
   if (!d->velocity_texture.handle) {
     reshade::api::resource_desc rd = {};
@@ -6312,6 +6377,113 @@ static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot) {
       ID3D11ShaderResourceView* null_srvs[4] = {};
       cl->CSSetShaderResources(0, 4, null_srvs);
       cl->CSSetShader(nullptr, nullptr, 0);
+
+      // DOF depth stabilization: filter the depth along the velocity field so
+      // the DOF blend's sharp/blur factor does not flip with the jitter.
+      if (g_dof_stable_depth >= 0.5f && HdrFinalPathActive(cmd_list) &&
+          d->captured_depth_srv.handle && d->velocity_texture.handle) {
+        auto* nd = reinterpret_cast<ID3D11Device*>(dev->get_native());
+        const bool size_changed = (d->dof_depth_w != w || d->dof_depth_h != h);
+        if (nd && (size_changed || !d->dof_depth_uav[0] || !d->dof_depth_uav[1] ||
+                   !d->dof_depth_srv[0] || !d->dof_depth_srv[1])) {
+          for (uint32_t i = 0u; i < 2u; ++i) {
+            if (d->dof_depth_uav[i]) { d->dof_depth_uav[i]->Release(); d->dof_depth_uav[i] = nullptr; }
+            if (d->dof_depth_srv[i]) { d->dof_depth_srv[i]->Release(); d->dof_depth_srv[i] = nullptr; }
+            if (d->dof_depth_tex[i]) { d->dof_depth_tex[i]->Release(); d->dof_depth_tex[i] = nullptr; }
+          }
+          d->dof_depth_history_valid = false;
+          d->dof_depth_w = 0u;
+          d->dof_depth_h = 0u;
+          D3D11_TEXTURE2D_DESC td = {};
+          td.Width = w;
+          td.Height = h;
+          td.MipLevels = 1;
+          td.ArraySize = 1;
+          td.Format = DXGI_FORMAT_R32_FLOAT;
+          td.SampleDesc.Count = 1;
+          td.Usage = D3D11_USAGE_DEFAULT;
+          td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+          D3D11_SHADER_RESOURCE_VIEW_DESC svd = {};
+          svd.Format = DXGI_FORMAT_R32_FLOAT;
+          svd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+          svd.Texture2D.MipLevels = 1;
+          D3D11_UNORDERED_ACCESS_VIEW_DESC uavd = {};
+          uavd.Format = DXGI_FORMAT_R32_FLOAT;
+          uavd.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+          for (uint32_t i = 0u; i < 2u; ++i) {
+            if (FAILED(nd->CreateTexture2D(&td, nullptr, &d->dof_depth_tex[i])) ||
+                FAILED(nd->CreateShaderResourceView(d->dof_depth_tex[i], &svd, &d->dof_depth_srv[i])) ||
+                FAILED(nd->CreateUnorderedAccessView(d->dof_depth_tex[i], &uavd, &d->dof_depth_uav[i])))
+              break;
+          }
+          if (d->dof_depth_tex[0] && d->dof_depth_srv[0] && d->dof_depth_uav[0] &&
+              d->dof_depth_tex[1] && d->dof_depth_srv[1] && d->dof_depth_uav[1]) {
+            d->dof_depth_w = w;
+            d->dof_depth_h = h;
+          }
+        }
+        const uint32_t wi = d->dof_depth_write_index;
+        if (nd && d->dof_depth_tex[wi] && d->dof_depth_srv[1u - wi] && d->dof_depth_uav[wi]) {
+          if (!d->dof_velocity_srv) {
+            D3D11_TEXTURE2D_DESC vtd = {};
+            reinterpret_cast<ID3D11Texture2D*>(d->velocity_texture.handle)->GetDesc(&vtd);
+            D3D11_SHADER_RESOURCE_VIEW_DESC vsvd = {};
+            vsvd.Format = vtd.Format;
+            vsvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            vsvd.Texture2D.MipLevels = 1;
+            nd->CreateShaderResourceView(
+                reinterpret_cast<ID3D11Resource*>(d->velocity_texture.handle), &vsvd, &d->dof_velocity_srv);
+          }
+          if (!d->dof_depth_cs) {
+            nd->CreateComputeShader(__dof_depth_stabilize.data(),
+                                    static_cast<SIZE_T>(__dof_depth_stabilize.size()), nullptr, &d->dof_depth_cs);
+          }
+          if (!d->dof_depth_sampler) {
+            D3D11_SAMPLER_DESC sd = {};
+            sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+            sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            nd->CreateSamplerState(&sd, &d->dof_depth_sampler);
+          }
+          if (!d->dof_depth_cb) {
+            D3D11_BUFFER_DESC bd = {};
+            bd.ByteWidth = 16;
+            bd.Usage = D3D11_USAGE_DYNAMIC;
+            bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            nd->CreateBuffer(&bd, nullptr, &d->dof_depth_cb);
+          }
+          if (d->dof_depth_cs && d->dof_depth_sampler && d->dof_depth_cb && d->dof_velocity_srv) {
+            D3D11_MAPPED_SUBRESOURCE map = {};
+            if (SUCCEEDED(cl->Map(d->dof_depth_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) {
+              float* p = static_cast<float*>(map.pData);
+              p[0] = (float)w;
+              p[1] = (float)h;
+              p[2] = 0.9f;
+              p[3] = (!d->dof_depth_history_valid || senkiseki3::dlss::ngx.reset) ? 1.f : 0.f;
+              cl->Unmap(d->dof_depth_cb, 0);
+            }
+            ID3D11ShaderResourceView* dof_srvs[3] = {
+                reinterpret_cast<ID3D11ShaderResourceView*>(d->captured_depth_srv.handle),
+                d->dof_velocity_srv,
+                d->dof_depth_srv[1u - wi]};
+            cl->CSSetShaderResources(0, 3, dof_srvs);
+            cl->CSSetSamplers(0, 1, &d->dof_depth_sampler);
+            cl->CSSetConstantBuffers(0, 1, &d->dof_depth_cb);
+            cl->CSSetUnorderedAccessViews(0, 1, &d->dof_depth_uav[wi], nullptr);
+            cl->CSSetShader(d->dof_depth_cs, nullptr, 0);
+            cl->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+            ID3D11UnorderedAccessView* null_dof_uav = nullptr;
+            cl->CSSetUnorderedAccessViews(0, 1, &null_dof_uav, nullptr);
+            ID3D11ShaderResourceView* null_dof_srvs[3] = {};
+            cl->CSSetShaderResources(0, 3, null_dof_srvs);
+            ID3D11Buffer* null_dof_cb = nullptr;
+            cl->CSSetConstantBuffers(0, 1, &null_dof_cb);
+            cl->CSSetShader(nullptr, nullptr, 0);
+            d->dof_depth_history_valid = true;
+            d->dof_depth_ready_this_frame = true;
+          }
+        }
+      }
 
       auto* src = reinterpret_cast<ID3D11Resource*>(d->captured_color_res.handle);
       auto* mv  = reinterpret_cast<ID3D11Resource*>(d->velocity_texture.handle);
@@ -6820,6 +6992,18 @@ renodx::utils::settings::Settings settings = {
         .section = "Antialiasing",
         .tooltip = "Where DLAA runs the DLSS pass. Auto: runs at the final_blending draw (raw untonemapped scene) when the HDR mod (renodx-senkiseki.addon64) is loaded, so the HDR mod tone maps the DLAA'd image itself. Pre-ToneMap: force that path. Composite: run DLSS on the finished composite at FXAA (post-DOF/post-tonemap); with the HDR mod the FXAA draw runs on the DLAA output so the HDR swapchain stays fed.",
         .labels = {"Auto", "Pre-ToneMap", "Composite"},
+        .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
+        .is_visible = [] { return g_fg_page < 0.5f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "DLAADofStableDepth",
+        .binding = &g_dof_stable_depth,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "DOF Depth Stabilization",
+        .section = "Antialiasing",
+        .tooltip = "Pre-ToneMap only. Feeds the game's depth-of-field blend a temporally stabilized depth so the sharp/blurred edge does not flicker with the DLAA jitter.",
+        .labels = {"Off", "On"},
         .is_enabled = [] { return shader_injection.dlaa_enabled > 1.5f; },
         .is_visible = [] { return g_fg_page < 0.5f; },
     },
@@ -7721,26 +7905,38 @@ static bool HdrFinalPathActive(reshade::api::command_list* cmd_list) {
 
 // Capture the Pre-ToneMap DOF-resolve trigger inputs from the final's live PS
 // bindings, BEFORE any t0 replacement: t0 = raw scene color, t3 = FocusBuffer
-// (when present, full-res and not a depth format). The next frame's draw that
-// writes t3 and reads t0 then runs the DLSS eval (MaybeRunDofProducerDlaa).
+// (when present, full-res and not a depth format). The next frame's first
+// post-scene draw that reads t0 runs the DLSS eval (MaybeRunDofProducerDlaa).
 static void CaptureDofProducerRefs(reshade::api::command_list* cmd_list, DeviceData* d) {
   if (!cmd_list || !d) return;
   auto* cl = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
   if (!cl) return;
   ID3D11ShaderResourceView* srvs[6] = {};
   cl->PSGetShaderResources(0, 6, srvs);
+  ID3D11Resource* scene_res = nullptr;
+  if (srvs[0]) {
+    srvs[0]->GetResource(&scene_res);
+  }
+  // If t0 already holds our NGX output, the early eval ran on this very draw
+  // (no DOF chain read the scene first): keep the previous frame's capture.
+  if (scene_res && senkiseki3::dlss::ngx.output_texture &&
+      scene_res == senkiseki3::dlss::ngx.output_texture.Get()) {
+    scene_res->Release();
+    for (UINT i = 0; i < 6u; ++i) {
+      if (srvs[i]) {
+        srvs[i]->Release();
+      }
+    }
+    return;
+  }
   d->dof_scene_res = {};
   d->dof_focus_res = {};
-  if (srvs[0]) {
-    ID3D11Resource* res = nullptr;
-    srvs[0]->GetResource(&res);
-    if (res) {
-      D3D11_TEXTURE2D_DESC td = {};
-      static_cast<ID3D11Texture2D*>(res)->GetDesc(&td);
-      if (td.Width != 0u)
-        d->dof_scene_res.handle = reinterpret_cast<uintptr_t>(res);
-      res->Release();
-    }
+  if (scene_res) {
+    D3D11_TEXTURE2D_DESC td = {};
+    static_cast<ID3D11Texture2D*>(scene_res)->GetDesc(&td);
+    if (td.Width != 0u)
+      d->dof_scene_res.handle = reinterpret_cast<uintptr_t>(scene_res);
+    scene_res->Release();
   }
   if (srvs[3]) {
     ID3D11Resource* res = nullptr;
@@ -7770,15 +7966,39 @@ static bool OnBeforeFinalBlendingDraw(reshade::api::command_list* cmd_list) {
   CaptureDofProducerRefs(cmd_list, d);
   ++d->dlaa_diag.final_entry;
   if (d->dlaa_ran_at_dof_producer) {
-    // DLSS already evaluated at the FocusBuffer producer this frame; feed the
-    // resolved scene to the final without a second eval.
+    // DLSS already evaluated at the first post-scene reader this frame; feed the
+    // resolved scene to the final without a second eval. If the scene was
+    // written again after that eval, the DLAA image is stale — use the live t0.
     d->dlaa_diag.last_deploy_entry = 3u;
-    auto* cl = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
-    if (cl && BindDlaaOutputSrv(cl, 0u)) d->dlaa_ran_this_frame = true;
-    return true;
+    if (!d->dof_scene_written_after_dlaa) {
+      auto* cl = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
+      if (cl && BindDlaaOutputSrv(cl, 0u)) d->dlaa_ran_this_frame = true;
+    }
+  } else {
+    d->dlaa_diag.last_deploy_entry = 1u;
+    d->dlaa_ran_this_frame = RunDLAA(cmd_list, 0u);
   }
-  d->dlaa_diag.last_deploy_entry = 1u;
-  d->dlaa_ran_this_frame = RunDLAA(cmd_list, 0u);
+  // Feed the DOF blend the stabilized depth instead of the jittered one. Only
+  // when the final's t1 is the captured depth (other finals use t1 differently).
+  if (d->dof_depth_ready_this_frame) {
+    auto* cl = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
+    ID3D11ShaderResourceView* final_t1 = nullptr;
+    if (cl) {
+      cl->PSGetShaderResources(1, 1, &final_t1);
+    }
+    if (final_t1) {
+      ID3D11Resource* t1_res = nullptr;
+      final_t1->GetResource(&t1_res);
+      if (t1_res && reinterpret_cast<uintptr_t>(t1_res) == d->captured_depth_res.handle) {
+        cl->PSSetShaderResources(1, 1, &d->dof_depth_srv[d->dof_depth_write_index]);
+      }
+      if (t1_res) {
+        t1_res->Release();
+      }
+      final_t1->Release();
+    }
+    d->dof_depth_write_index = 1u - d->dof_depth_write_index;
+  }
   return true;  // never skip — the HDR mod's final_blending must tone-map t0
 }
 
@@ -8276,6 +8496,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
           d->dlaa_ran_this_frame = false;
           // Pre-ToneMap DOF resolve: DLSS ran at the FocusBuffer producer?
           d->dlaa_ran_at_dof_producer = false;
+          d->dof_scene_written_after_dlaa = false;
+          d->dof_depth_ready_this_frame = false;
           // Jitter is computed once per frame at PRESENT time, before the next frame's
           // composite (0xE8C7EBA2) draws. Both the composite UV shift and the NGX jitter
           // offsets then read the SAME stored value -> rendered jitter == reported jitter.
