@@ -26,6 +26,7 @@ SamplerState g_wrv_face_sampler : register(s0);
 
 cbuffer cb_scene : register(b0)
 {
+  float4x4 viewInv_g : packoffset(c4);
   float4x4 viewProjInv_g : packoffset(c20);
 };
 
@@ -164,16 +165,17 @@ void main(uint2 tp : SV_DispatchThreadID)
   // Tangent basis rotated per pixel; the ring azimuths stay evenly spaced inside it. Two independent seeds keep the
   // rotation and the per-step jitter from sharing a phase. The IS-FAST volume's .r/.g replace both seeds when bound.
   const uint frame = wrv_cone_flags.w;
-  float phi;
+  float rotation_seed;
   float step_seed;
   if (wrv_cone_flags.y != 0u) {
     const float2 noise = g_isfast_noise.Load(int4(int2(tp & 127u), int(frame) & 31, 0)).rg;
-    phi = 6.28318531 * noise.r;
+    rotation_seed = noise.r;
     step_seed = noise.g;
   } else {
-    phi = 6.28318531 * WrvConeIgn(tp, frame);
+    rotation_seed = WrvConeIgn(tp, frame);
     step_seed = WrvConeIgn(tp + uint2(17u, 31u), frame);
   }
+  const float phi = 6.28318531 * rotation_seed;
   const float3 up = abs(normal.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
   const float3 tangent = normalize(cross(up, normal));
   const float3 bitangent = cross(normal, tangent);
@@ -188,12 +190,12 @@ void main(uint2 tp : SV_DispatchThreadID)
     const float ao_tan_half = max(wrv_ao_params.w, 1e-3);
     // Receiver-side foliage exclusion: a marked leaf texel keeps full AO when Foliage AO Value is 1 and none at 0, so a
     // sweep restores occlusion smoothly. GI cones above still run on foliage.
+    uint mrt_w = 0u;
+    uint mrt_h = 0u;
+    g_mrt_normal.GetDimensions(mrt_w, mrt_h);
+    const bool use_z = wrv_cone_lists.w >= 1.5;
     bool foliage_marked = false;
     if (wrv_trace_state.y != 0u) {
-      uint mrt_w = 0u;
-      uint mrt_h = 0u;
-      g_mrt_normal.GetDimensions(mrt_w, mrt_h);
-      const bool use_z = wrv_cone_lists.w >= 1.5;
       foliage_marked = FalcomFoliageMarked(g_mrt_normal, tp, uint2(trace_w, trace_h), uint2(depth_w, depth_h),
                                            uint2(mrt_w, mrt_h), use_z, divisor);
     }
@@ -227,7 +229,95 @@ void main(uint2 tp : SV_DispatchThreadID)
       sky_weight_sum += sky_weight;
     }
     const float sky_mean = sky_weight_sum > 1e-6 ? sky_vis / sky_weight_sum : 0.0;
-    const float ao_out = foliage_marked ? lerp(1.0, saturate(ao), foliage_value) : saturate(ao);
+    // M2.6 detail AO: a short screen-space horizon term for the contact shading the voxels are too coarse to show. It
+    // runs on the same dispatch and writes the same raw target, so the existing temporal/filter/upsample chain carries it.
+    const float detail_strength = saturate(wrv_micro_params.x);
+    float detail = 1.0;
+    if (detail_strength > 0.001) {
+      const uint detail_slices = clamp((uint)wrv_micro_params.z, 1u, 8u);
+      const uint detail_steps = clamp((uint)wrv_micro_params.w, 1u, 16u);
+      const float detail_radius = max(wrv_micro_params.y, 1e-3);
+      const float pi = 3.14159265358979323846;
+      const float half_pi = 0.5 * pi;
+      // The camera comes from this draw's viewInv_g, never from wrv_camera_pos: that one is an older CPU readback and
+      // would be off while the camera moves.
+      const float3 cam = float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32);
+      const float3 V = normalize(cam - p);
+      const float2 full = float2(depth_w, depth_h);
+      // Metres per pixel of this surface: the same depth one pixel to the right lies on the same surface plane.
+      const float4 right_h = mul(float4((uv.x + 1.0 / full.x) * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0),
+                                 viewProjInv_g);
+      const float mpp = abs(right_h.w) > 1e-6 ? length(right_h.xyz / right_h.w - p) : 0.0;
+      const float radius_px = mpp > 1e-6 ? min(detail_radius / mpp, 64.0) : 0.0;
+      if (radius_px >= 1.5) {
+        float detail_sum = 0.0;
+        [loop]
+        for (uint slice = 0u; slice < detail_slices; ++slice) {
+          const float slice_phi = ((float)slice + rotation_seed) * pi / (float)detail_slices;
+          const float2 sdir = float2(cos(slice_phi), sin(slice_phi));
+          const float2 tuv = uv + sdir / full;
+          const float4 t_h = mul(float4(tuv.x * 2.0 - 1.0, 1.0 - tuv.y * 2.0, depth, 1.0), viewProjInv_g);
+          const float3 T = t_h.xyz / t_h.w - p;
+          const float3 D = normalize(T - V * dot(T, V));
+          const float3 A = normalize(cross(D, V));
+          const float3 PN = normal - A * dot(normal, A);
+          const float plen = length(PN);
+          if (!all(isfinite(PN)) || plen < 1e-3) {
+            // A degenerate slice carries no horizon to measure; count it as fully visible.
+            detail_sum += 1.0;
+            continue;
+          }
+          const float cos_n = saturate(dot(PN, V) / max(plen, 1e-4));
+          const float n = sign(dot(D, PN)) * acos(clamp(cos_n, -1.0, 1.0));
+          const float low0 = cos(n + half_pi);
+          const float low1 = cos(n - half_pi);
+          float hc0 = low0;
+          float hc1 = low1;
+          [unroll]
+          for (uint side = 0u; side < 2u; ++side) {
+            const float2 direction = side == 0u ? sdir : -sdir;
+            const float low = side == 0u ? low0 : low1;
+            float horizon = low;
+            [loop]
+            for (uint step = 0u; step < detail_steps; ++step) {
+              const float t = ((float)step + step_seed) / (float)detail_steps;
+              const float offset_px = max(1.0, t * t * radius_px) + 0.3;
+              const int2 tap = int2(round(float2(pf) + direction * offset_px));
+              if (tap.x < 0 || tap.y < 0 || tap.x >= (int)depth_w || tap.y >= (int)depth_h) break;
+              const float tap_depth = g_depth.Load(int3(tap, 0)).x;
+              const bool tap_sky = (wrv_cone_flags.x != 0u) ? (tap_depth <= 0.0) : (tap_depth >= 1.0);
+              if (tap_sky) continue;
+              // A leaf texel is not an occluder of the detail term while the exclusion runs, exactly like the volume tap.
+              if (wrv_trace_state.y != 0u
+                  && FalcomFoliageMarked(g_mrt_normal, uint2(tap), uint2(depth_w, depth_h), uint2(depth_w, depth_h),
+                                         uint2(mrt_w, mrt_h), use_z, 1u)) {
+                continue;
+              }
+              const float2 tap_uv = (float2(tap) + 0.5) / full;
+              const float4 tap_h = mul(float4(tap_uv.x * 2.0 - 1.0, 1.0 - tap_uv.y * 2.0, tap_depth, 1.0),
+                                       viewProjInv_g);
+              if (abs(tap_h.w) < 1e-6) continue;
+              const float3 delta = tap_h.xyz / tap_h.w - p;
+              const float dist = length(delta);
+              if (dist < 1e-5) continue;
+              const float w = saturate(1.0 - dist * dist / (detail_radius * detail_radius));
+              horizon = max(horizon, lerp(low, dot(delta, V) / dist, w));
+            }
+            if (side == 0u) hc0 = horizon;
+            else hc1 = horizon;
+          }
+          const float h0 = clamp(-acos(clamp(hc1, -1.0, 1.0)), n - half_pi, n + half_pi);
+          const float h1 = clamp(acos(clamp(hc0, -1.0, 1.0)), n - half_pi, n + half_pi);
+          const float arc0 = (cos_n + 2.0 * h0 * sin(n) - cos(2.0 * h0 - n)) * 0.25;
+          const float arc1 = (cos_n + 2.0 * h1 * sin(n) - cos(2.0 * h1 - n)) * 0.25;
+          detail_sum += plen * (arc0 + arc1);
+        }
+        const float mean_detail = detail_sum / (float)detail_slices;
+        detail = isfinite(mean_detail) ? saturate(mean_detail) : 1.0;
+      }
+    }
+    const float ao_detailed = saturate(ao) * lerp(1.0, detail, detail_strength);
+    const float ao_out = foliage_marked ? lerp(1.0, ao_detailed, foliage_value) : ao_detailed;
     const float sky_out = foliage_marked ? lerp(1.0, saturate(sky_mean), foliage_value) : saturate(sky_mean);
     g_wrv_ao_raw[tp] = float2(ao_out, sky_out);
   }

@@ -107,8 +107,9 @@ struct alignas(16) WrvPassCb {
   uint32_t flags[4];       // x debug_view, y depth_inverted, z mip_level/profile, w plane_size/foliage gate
   uint32_t trace_state[4]; // x trace divisor, y foliage exclusion (0/1), z/w unused
   float ao_params[4];      // x radius (m), y falloff power, z foliage value, w cone aperture scale
+  float micro_params[4];   // x detail strength, y detail radius (m), z detail slices, w detail steps per side
 };
-static_assert(sizeof(WrvPassCb) == 96u, "WrvPassCb mirrors cbuffer WrvPass at b12");
+static_assert(sizeof(WrvPassCb) == 112u, "WrvPassCb mirrors cbuffer WrvPass at b12");
 
 // b10 WrvCone: the AO cone pass (wrv_diffuse_ao.cs_5_0.hlsl). Three 16-byte rows.
 struct alignas(16) WrvConeCb {
@@ -205,6 +206,8 @@ inline float g_ao_quality = 1.f;
 inline float g_ao_resolution = 0.f;   // 0 = 1/2, 1 = Full (see WrvAoDivisor)
 inline float g_ao_strength = 1.f;
 inline float g_ao_radius = 3.5f;
+inline float g_ao_detail = 1.f;
+inline float g_ao_detail_radius = 0.4f;
 inline float g_ao_falloff_power = 2.f;
 inline float g_ao_cone_aperture_scale = 1.f;
 inline float g_ao_isfast = 1.f;
@@ -488,6 +491,12 @@ struct WrvRuntimeStats {
   bool gi_temporal_active = false;
   bool ao_temporal_active = false;
   bool foliage_exclusion = false;
+  // M2.6 foliage caster learning: distinct foliage and ambiguous draw identities held, and the camera/shadow captures
+  // the exclusion skipped this frame.
+  uint32_t foliage_pairs = 0u;
+  uint32_t foliage_ambiguous = 0u;
+  uint32_t foliage_skipped_camera = 0u;
+  uint32_t foliage_skipped_shadow = 0u;
   // M2.2: true while the Order-1 SH chain is the active GI pipeline.
   bool gi_sh_active = false;
   // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
@@ -588,6 +597,11 @@ struct WrvM0Census {
   bool wrv_ao_temporal_active = false;
   bool wrv_gi_sh_active = false;
   bool wrv_foliage_exclusion = false;
+  // M2.6 foliage caster learning, published once per present.
+  uint32_t wrv_foliage_pairs = 0u;
+  uint32_t wrv_foliage_ambiguous = 0u;
+  uint32_t wrv_foliage_skipped_camera = 0u;
+  uint32_t wrv_foliage_skipped_shadow = 0u;
   bool wrv_ao_isfast = false;
   bool wrv_gi_sh_isfast = false;
   bool wrv_isfast_noise_bound = false;

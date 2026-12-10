@@ -19,7 +19,7 @@
 //
 // Inputs: t0 packed dn (trace mip), t1 IS-FAST noise (optional), t10..t15 previous-frame face radiance, b0 cb_scene,
 // b10 WrvSh, b11 WrvClipmap, b12 WrvPass, s0 linear-wrap-XY/clamp-Z face sampler. Outputs: u0 SHA, u1 SHB, u2 SHC
-// (Color L1 only).
+// (Color L1 only), u3 the cosine-weighted share of the hemisphere the trace hit.
 
 #include "wrv_common.hlsli"
 #include "wrv_gi_sh_common.hlsli"
@@ -29,6 +29,7 @@ Texture3D<float2> g_isfast_noise : register(t1);
 RWTexture2D<float4> g_sh_a : register(u0);
 RWTexture2D<float4> g_sh_b : register(u1);
 RWTexture2D<float4> g_sh_c : register(u2);
+RWTexture2D<float> g_sh_coverage : register(u3);
 
 SamplerState g_face_sampler : register(s0);
 
@@ -60,6 +61,7 @@ void main(uint2 tp : SV_DispatchThreadID)
     g_sh_a[tp] = float4(0.0, 0.0, 0.0, 0.0);
     g_sh_b[tp] = float4(0.0, 0.0, 0.0, 0.0);
     if (!luma_l1) g_sh_c[tp] = float4(0.0, 0.0, 0.0, 0.0);
+    g_sh_coverage[tp] = 0.0;
     return;
   }
 
@@ -88,6 +90,10 @@ void main(uint2 tp : SV_DispatchThreadID)
   float3 l1x = 0.0;
   float3 l1y = 0.0;
   float3 l1z = 0.0;
+  // Probe coverage: the cosine-weighted share of the hemisphere whose cone hit something, which is exactly the part of
+  // the probe the volume can replace.
+  float coverage_weight_sum = 0.0;
+  float coverage_hit_sum = 0.0;
   [loop]
   for (uint cone = 0u; cone < cone_count; ++cone) {
     const float3 direction = WrvShHammersleyHemisphere(cone, cone_count, normal, sh_noise);
@@ -120,6 +126,9 @@ void main(uint2 tp : SV_DispatchThreadID)
     l1x += radiance * WrvShBasis3(direction);
     l1y += radiance * WrvShBasis1(direction);
     l1z += radiance * WrvShBasis2(direction);
+    const float cos_theta = saturate(dot(direction, normal));
+    coverage_weight_sum += cos_theta;
+    coverage_hit_sum += cos_theta * occlusion;
   }
 
   // Exact hemisphere solid-angle weight from the article.
@@ -177,4 +186,5 @@ void main(uint2 tp : SV_DispatchThreadID)
     g_sh_b[tp] = shb;
     g_sh_c[tp] = shc;
   }
+  g_sh_coverage[tp] = coverage_weight_sum > 1e-6 ? saturate(coverage_hit_sum / coverage_weight_sum) : 0.0;
 }

@@ -6,8 +6,9 @@
 // environment against that exact full-resolution shading normal. That evaluation is what restores normal-mapped surface
 // detail at 1/4..1/16, and fusing it here saves two full-resolution targets and one screen-sized bandwidth pass.
 //
-// Inputs: t0 depth, t1 mrtTexture0, t2 packed dn mip 0, t3..t5 SH mip 0, b0 cb_scene, b10 WrvSh.
-// Output: u0 R11G11B10_FLOAT full-resolution diffuse GI, bound to the lighting draw's t51.
+// Inputs: t0 depth, t1 mrtTexture0, t2 packed dn mip 0, t3..t5 SH mip 0, t6 probe coverage mip 0, b0 cb_scene,
+// b10 WrvSh.
+// Output: u0 RGBA16F full-resolution diffuse GI in .rgb and the probe coverage in .a, bound to the lighting draw's t51.
 
 #include "../../include/mrt_normal.hlsli"
 #include "wrv_common.hlsli"
@@ -19,6 +20,7 @@ Texture2D<float4> g_dn_low : register(t2);
 Texture2D<float4> g_sh_a_low : register(t3);
 Texture2D<float4> g_sh_b_low : register(t4);
 Texture2D<float4> g_sh_c_low : register(t5);
+Texture2D<float> g_coverage_low : register(t6);
 
 RWTexture2D<float4> g_gi_out : register(u0);
 
@@ -60,6 +62,7 @@ void main(uint2 px : SV_DispatchThreadID)
   float4 sum_a = 0.0;
   float4 sum_b = 0.0;
   float4 sum_c = 0.0;
+  float sum_coverage = 0.0;
   float weight_sum = 0.0;
   [unroll]
   for (int tap = 0; tap < 9; ++tap) {
@@ -69,17 +72,20 @@ void main(uint2 px : SV_DispatchThreadID)
     sum_a += weight * g_sh_a_low.Load(address);
     sum_b += weight * g_sh_b_low.Load(address);
     if (!luma_l1) sum_c += weight * g_sh_c_low.Load(address);
+    sum_coverage += weight * g_coverage_low.Load(address).x;
     weight_sum += weight;
   }
   if (weight_sum > 1e-6) {
     sum_a /= weight_sum;
     sum_b /= weight_sum;
     sum_c /= weight_sum;
+    sum_coverage /= weight_sum;
   } else {
     const int3 address = int3(taps[best], 0);
     sum_a = g_sh_a_low.Load(address);
     sum_b = g_sh_b_low.Load(address);
     if (!luma_l1) sum_c = g_sh_c_low.Load(address);
+    sum_coverage = g_coverage_low.Load(address).x;
   }
   float3 gi;
   if (luma_l1) {
@@ -95,5 +101,5 @@ void main(uint2 px : SV_DispatchThreadID)
     gi = max(0.0, sh.l0 * WrvShBasis0() + sh.l1y * WrvShBasis1(normal) + sh.l1z * WrvShBasis2(normal)
                     + sh.l1x * WrvShBasis3(normal));
   }
-  g_gi_out[px] = float4(gi, 0.0);
+  g_gi_out[px] = float4(gi, saturate(sum_coverage));
 }

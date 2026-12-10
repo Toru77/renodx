@@ -89,6 +89,8 @@ inline constexpr uint64_t kRecaptureWaveMaxFrames = 120u;
 inline constexpr uint64_t kIndirectTriangleEstimate = 6000u;
 // The per-frame captured-key map keeps every key's last epoch; only entries this far behind can never be a hit again.
 inline constexpr size_t kMaxCapturedEpochEntries = 8192u;
+// M2.6 foliage caster learning: both the foliage and the solid draw-identity sets clear on overflow instead of growing.
+inline constexpr size_t kMaxFoliagePairEntries = 8192u;
 // Voxelizer GPU timing: one timestamp disjoint plus lazily created begin/end pairs per in-flight frame slot.
 inline constexpr uint32_t kWrvVoxelizeTimingSlots = 4u;
 inline constexpr uint32_t kWrvVoxelizeTimingMaxSamples = 128u;
@@ -182,7 +184,8 @@ struct WrvBackendState {
   // M2.2 Order-1 SH chain. dn_pyramid holds the packed linear-depth + octahedral-normal depth of the SH domain;
   // sh_pyramid holds the packed Color L1 (3 targets) or Luma L1 (2 targets) coefficients. Every texture is allocated at
   // 1/2 resolution with sh_levels mips and bound through explicit per-mip SRVs and UAVs, because D3D11 rejects an SRV
-  // and a UAV that overlap one subresource of the same texture. sh_gi_out is the fused full-resolution result.
+  // and a UAV that overlap one subresource of the same texture. sh_gi_out is the fused full-resolution result: GI in
+  // .rgb and the probe coverage in .a.
   struct WrvShPyramid {
     ID3D11Texture2D* texture = nullptr;
     std::array<ID3D11ShaderResourceView*, kWrvShMaxLevels> srv = {};
@@ -191,6 +194,10 @@ struct WrvBackendState {
   WrvShPyramid dn_pyramid = {};
   std::array<WrvShPyramid, 3> sh_pyramid = {};
   WrvScreenTexture sh_gi_out = {};
+  // M2.6 probe coverage: the cosine-weighted share of the hemisphere the GI trace hit, an R16_FLOAT pyramid on the same
+  // mips as sh_pyramid plus, while GI Temporal runs, a two-slot trace-size history that reprojects with the SH targets.
+  WrvShPyramid sh_coverage = {};
+  std::array<WrvShPyramid, 2> sh_coverage_history = {};
   // M2.5 SH temporal history: ping-pong SH targets in the active packing plus the guide (distance, history length,
   // octahedral normal). Allocated only while GI Temporal is on and released with the chain.
   std::array<std::array<WrvShPyramid, 2>, 3> sh_history = {};
@@ -272,6 +279,19 @@ struct WrvBackendState {
   // Static capture cache. Keys never include the DSV, its array slice or the shadow group.
   std::unordered_map<uint64_t, uint64_t> captured_epoch = {};
   std::unordered_set<uint64_t> frame_keys = {};
+  // M2.6 foliage caster learning. `foliage_draw_pairs` holds the (vertex buffer 0, index buffer) identity of every camera
+  // G-buffer draw a foliage pixel shader drew, `solid_draw_pairs` the identity of every other rigid camera G-buffer draw.
+  // A shadow draw carries no foliage pixel shader, so its identity is the only thing that can identify a leaf caster. A
+  // pair in both sets is ambiguous and keeps casting: losing a building is worse than keeping a leaf.
+  std::unordered_set<uint64_t> foliage_draw_pairs = {};
+  std::unordered_set<uint64_t> solid_draw_pairs = {};
+  uint32_t foliage_ambiguous_pairs = 0u;
+  uint32_t frame_foliage_skipped_camera = 0u;
+  uint32_t frame_foliage_skipped_shadow = 0u;
+  // Foliage exclusion the voxel volume was built with. `valid` is false after a fresh allocation, so the first activation
+  // seeds the state instead of reading as a change and wiping the world it was just built with.
+  bool world_foliage_exclusion = false;
+  bool world_foliage_exclusion_valid = false;
   uint32_t frame_reissues = 0u;
   uint32_t frame_indirect_reissues = 0u;
   uint32_t frame_oversized_reissues = 0u;
@@ -425,6 +445,14 @@ using WrvTemporalProvider = WrvTemporalInputs (*)(reshade::api::device* device);
 inline WrvTemporalProvider g_temporal_provider = nullptr;
 
 inline void SetGameProfile(WrvGameProfile profile) { g_game_profile = profile; }
+
+// M2.6: the pixel shaders the add-on already classifies as foliage, handed over so the capture path reads the
+// authoritative list in addon.cpp instead of a second copy of the hashes.
+inline std::unordered_set<uint32_t> g_foliage_pixel_shaders = {};
+
+inline void SetFoliagePixelShaders(const std::unordered_set<uint32_t>& shaders) {
+  g_foliage_pixel_shaders = shaders;
+}
 
 // M2.4 spike recorder scope: adds one scope's CPU microseconds to `target` when the scope ends. Two steady_clock reads,
 // so a scope that would run per observed draw is armed only while the debug log is on; the reissue, lighting and present
@@ -778,11 +806,14 @@ inline void ReleaseAoChain(WrvBackendState& state) {
   state.ao_history_state = {};
 }
 
-// Releases the M2.2 SH chain: the packed depth-normal pyramid, the packed SH pyramid, the fused full-resolution output
-// and the temporal history. The bytes are tracked separately so the report can show the SH footprint next to raw/AO.
+// Releases the M2.2 SH chain: the packed depth-normal pyramid, the packed SH pyramid, the fused full-resolution output,
+// the M2.6 probe coverage pyramid and the temporal history. The bytes are tracked separately so the report can show the
+// SH footprint next to raw/AO.
 inline void ReleaseShChain(WrvBackendState& state) {
   ReleaseShPyramid(state.dn_pyramid);
   for (auto& pyramid : state.sh_pyramid) ReleaseShPyramid(pyramid);
+  ReleaseShPyramid(state.sh_coverage);
+  for (auto& pyramid : state.sh_coverage_history) ReleaseShPyramid(pyramid);
   for (auto& pair : state.sh_history) {
     for (auto& pyramid : pair) ReleaseShPyramid(pyramid);
   }
@@ -912,6 +943,13 @@ inline void ReleaseAll(WrvBackendState& state) {
   state.voxelize_timing_active = kWrvVoxelizeTimingSlots;
   state.captured_epoch.clear();
   state.frame_keys.clear();
+  state.foliage_draw_pairs.clear();
+  state.solid_draw_pairs.clear();
+  state.foliage_ambiguous_pairs = 0u;
+  state.frame_foliage_skipped_camera = 0u;
+  state.frame_foliage_skipped_shadow = 0u;
+  state.world_foliage_exclusion = false;
+  state.world_foliage_exclusion_valid = false;
   state.lamp_map.clear();
   state.lamp_upload_count = 0u;
   state.lamp_last_poll_ms = 0u;
@@ -1696,6 +1734,22 @@ inline bool EnsureWorldResources(ID3D11Device* device, ID3D11DeviceContext* cont
 // Defined below; the slab clear must publish the new origin into b11 before it dispatches.
 inline void UploadClipmapConstants(ID3D11DeviceContext* context);
 
+// Restarts the static capture after the voxel volume was wiped: the next wave re-issues the whole set against a new epoch
+// as a burst, so the frames right after a teleport or a foliage-exclusion change refill the clipmap quickly. Shared by the
+// teleport branch below and the exclusion change in ObserveWrvDraw so the two restarts cannot drift.
+inline void RestartStaticCapture(WrvBackendState& state) {
+  state.clipmap_epoch += 1u;
+  state.captured_epoch.clear();
+  state.foliage_draw_pairs.clear();
+  state.solid_draw_pairs.clear();
+  state.foliage_ambiguous_pairs = 0u;
+  state.recapture_wave_active = true;
+  state.recapture_burst = true;
+  state.recapture_pending = false;
+  state.recapture_wave_start_frame = state.frame_index;
+  state.capture_wave_epoch = state.clipmap_epoch;
+}
+
 inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camera_pos[3]) {
   WrvBackendState& state = g_backend;
   // A jump of the same magnitude that wipes the lamp cache also invalidates every cached static draw at once.
@@ -1754,14 +1808,8 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
   // Every origin step re-queues the static set for a new epoch. M1 has no CPU-side per-draw world bounds, so it cannot
   // tell which casters touch the newly exposed band; the wave budgets in kSteady*/kBurst* drain the set over several
   // frames instead of clearing the cache outright and stalling one frame. A steady camera re-issues nothing.
-  state.clipmap_epoch += 1u;
   if (teleport) {
-    state.captured_epoch.clear();
-    state.recapture_wave_active = true;
-    state.recapture_burst = true;
-    state.recapture_pending = false;
-    state.recapture_wave_start_frame = state.frame_index;
-    state.capture_wave_epoch = state.clipmap_epoch;
+    RestartStaticCapture(state);
     // A teleport invalidates every cascade's mips and every sector's coverage at once.
     state.aniso_dirty_mask = (1u << state.cascade_count) - 1u;
     state.octant_last_epoch.fill(0u);
@@ -1769,9 +1817,11 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
     state.octant_clipmap = 0u;
     state.octant_clipmap_reset = true;
   } else if (state.recapture_wave_active) {
+    state.clipmap_epoch += 1u;
     // The running wave keeps its epoch; this only asks for the next wave.
     state.recapture_pending = true;
   } else {
+    state.clipmap_epoch += 1u;
     state.recapture_wave_active = true;
     state.recapture_burst = false;
     state.recapture_pending = false;
@@ -1899,25 +1949,19 @@ inline void PassEnd(ID3D11DeviceContext* context, uint32_t pass) {
 
 // ---------------------------------------------------------------- static voxelizer capture
 
-inline uint64_t ComputeStaticKey(ID3D11DeviceContext* context, const internal::DrawCall& call, uint32_t vs_hash,
-                                 uint32_t source_tag) {
-  ID3D11Buffer* vb = nullptr;
-  UINT vb_stride = 0u;
-  UINT vb_offset = 0u;
-  context->IAGetVertexBuffers(0u, 1u, &vb, &vb_stride, &vb_offset);
-  const uint64_t vb_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vb));
-  if (vb != nullptr) vb->Release();
+// The input-assembler buffers of one draw, read once per candidate draw in ObserveWrvDraw so the M2.6 foliage-pair
+// learner and the capture key share the same IAGetVertexBuffers/IAGetIndexBuffer results. `index` is zero for a
+// non-indexed draw.
+struct WrvIaBuffers {
+  uint64_t vertex = 0u;
+  uint64_t index = 0u;
+  uint32_t vertex_stride = 0u;
+  uint32_t vertex_offset = 0u;
+  uint32_t index_offset = 0u;
+};
 
-  uint64_t ib_ptr = 0u;
-  UINT ib_offset = 0u;
-  if (call.indexed) {
-    ID3D11Buffer* ib = nullptr;
-    DXGI_FORMAT ib_format = DXGI_FORMAT_UNKNOWN;
-    context->IAGetIndexBuffer(&ib, &ib_format, &ib_offset);
-    ib_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ib));
-    if (ib != nullptr) ib->Release();
-  }
-
+inline uint64_t ComputeStaticKey(ID3D11DeviceContext* context, const internal::DrawCall& call, const WrvIaBuffers& ia,
+                                 uint32_t vs_hash, uint32_t source_tag) {
   uint64_t key = 0x517CC1B727220A95ull;
   key = falcom_extended_shadows::MixKey64(key, static_cast<uint64_t>(source_tag));
   key = falcom_extended_shadows::MixKey64(key, vs_hash);
@@ -1928,17 +1972,17 @@ inline uint64_t ComputeStaticKey(ID3D11DeviceContext* context, const internal::D
     key = falcom_extended_shadows::MixKey64(key, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(call.arguments)));
     key = falcom_extended_shadows::MixKey64(key, static_cast<uint64_t>(call.arguments_offset));
     key = falcom_extended_shadows::MixKey64(key, static_cast<uint64_t>(call.indexed ? 1u : 0u));
-    key = falcom_extended_shadows::MixKey64(key, vb_ptr);
-    key = falcom_extended_shadows::MixKey64(key, (static_cast<uint64_t>(vb_offset) << 32u) | vb_stride);
-    key = falcom_extended_shadows::MixKey64(key, ib_ptr);
-    key = falcom_extended_shadows::MixKey64(key, ib_offset);
+    key = falcom_extended_shadows::MixKey64(key, ia.vertex);
+    key = falcom_extended_shadows::MixKey64(key, (static_cast<uint64_t>(ia.vertex_offset) << 32u) | ia.vertex_stride);
+    key = falcom_extended_shadows::MixKey64(key, ia.index);
+    key = falcom_extended_shadows::MixKey64(key, ia.index_offset);
     return key;
   }
 
-  key = falcom_extended_shadows::MixKey64(key, vb_ptr);
-  key = falcom_extended_shadows::MixKey64(key, (static_cast<uint64_t>(vb_offset) << 32u) | vb_stride);
-  key = falcom_extended_shadows::MixKey64(key, ib_ptr);
-  key = falcom_extended_shadows::MixKey64(key, (static_cast<uint64_t>(ib_offset) << 32u)
+  key = falcom_extended_shadows::MixKey64(key, ia.vertex);
+  key = falcom_extended_shadows::MixKey64(key, (static_cast<uint64_t>(ia.vertex_offset) << 32u) | ia.vertex_stride);
+  key = falcom_extended_shadows::MixKey64(key, ia.index);
+  key = falcom_extended_shadows::MixKey64(key, (static_cast<uint64_t>(ia.index_offset) << 32u)
                                                 | static_cast<uint32_t>(call.indexed ? 1u : 0u));
   key = falcom_extended_shadows::MixKey64(key, (static_cast<uint64_t>(call.first) << 32u) | call.count);
   key = falcom_extended_shadows::MixKey64(
@@ -2913,6 +2957,9 @@ inline void RunDiffuseAoPass(ID3D11DeviceContext* context, const WrvLightingInpu
   static constexpr uint32_t kAoCones[3] = {3u, 4u, 6u};
   static constexpr uint32_t kAoSteps[3] = {8u, 10u, 12u};
   static constexpr float kAoTanHalf[3] = {0.75f, 0.65f, 0.55f};
+  // Detail AO presets, indexed the same way: screen-space slices and taps per side.
+  static constexpr uint32_t kAoDetailSlices[3] = {1u, 2u, 2u};
+  static constexpr uint32_t kAoDetailSteps[3] = {3u, 3u, 4u};
   const uint32_t ao_preset = std::min(ao_quality, 2u);
 
   const uint32_t trace_w = state.ao_w;
@@ -2943,6 +2990,10 @@ inline void RunDiffuseAoPass(ID3D11DeviceContext* context, const WrvLightingInpu
   pass.ao_params[1] = std::clamp(g_ao_falloff_power, 0.f, 8.f);
   pass.ao_params[2] = std::clamp(g_ao_foliage_value, 0.f, 1.f);
   pass.ao_params[3] = kAoTanHalf[ao_preset] * std::clamp(g_ao_cone_aperture_scale, 0.1f, 4.f);
+  pass.micro_params[0] = std::clamp(g_ao_detail, 0.f, 1.f);
+  pass.micro_params[1] = std::clamp(g_ao_detail_radius, 0.1f, 1.f);
+  pass.micro_params[2] = static_cast<float>(kAoDetailSlices[ao_preset]);
+  pass.micro_params[3] = static_cast<float>(kAoDetailSteps[ao_preset]);
   UploadPassConstants(context, pass);
 
   std::array<ID3D11ShaderResourceView*, 2> first = {inputs.depth, inputs.mrt0};
@@ -3055,7 +3106,11 @@ inline bool EnsureShChain(ID3D11Device* device, uint32_t gi_divisor, bool luma_l
                                    state.sh_pyramid[2])) {
     return fail();
   }
-  if (!CreateWrvScreenTexture(device, state.screen_w, state.screen_h, DXGI_FORMAT_R11G11B10_FLOAT, state.sh_gi_out)) {
+  if (!CreateWrvScreenTexture(device, state.screen_w, state.screen_h, DXGI_FORMAT_R16G16B16A16_FLOAT, state.sh_gi_out)) {
+    return fail();
+  }
+  // M2.6 probe coverage rides the same mips as the SH pyramid; the fused output needs its .a for it.
+  if (!CreateShPyramid(device, width, height, levels, DXGI_FORMAT_R16_FLOAT, state.sh_coverage)) {
     return fail();
   }
   // Every mip of the depth-normal pyramid and every mip of the SH pyramid is fully written before it is read, so no
@@ -3064,7 +3119,8 @@ inline bool EnsureShChain(ID3D11Device* device, uint32_t gi_divisor, bool luma_l
   bytes += Bytes3D(width, height, 1u, levels, 8u);                               // SH L0
   bytes += Bytes3D(width, height, 1u, levels, luma_l1 ? 4u : 8u);                // SH L1
   if (!luma_l1) bytes += Bytes3D(width, height, 1u, levels, 8u);                 // SH extra target
-  bytes += static_cast<uint64_t>(state.screen_w) * state.screen_h * 4u;          // fused full-resolution output
+  bytes += Bytes3D(width, height, 1u, levels, 2u);                               // probe coverage
+  bytes += static_cast<uint64_t>(state.screen_w) * state.screen_h * 8u;          // fused full-resolution output
   const uint32_t trace_w = std::max(1u, width >> (levels - 1u));
   const uint32_t trace_h = std::max(1u, height >> (levels - 1u));
   if (temporal) {
@@ -3077,13 +3133,14 @@ inline bool EnsureShChain(ID3D11Device* device, uint32_t gi_divisor, bool luma_l
               && !CreateShPyramid(device, trace_w, trace_h, 1u, DXGI_FORMAT_R16G16B16A16_FLOAT,
                                   state.sh_history[2][slot]))
           || !CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16G16B16A16_FLOAT,
-                                     state.sh_history_guide[slot])) {
+                                     state.sh_history_guide[slot])
+          || !CreateShPyramid(device, trace_w, trace_h, 1u, DXGI_FORMAT_R16_FLOAT, state.sh_coverage_history[slot])) {
         return fail();
       }
     }
     // Color L1 allocates three SH targets (8 bytes per texel each); Luma L1 allocates two (8 + 4). Both add the RGBA16F
-    // guide and both ping-pong slots.
-    bytes += static_cast<uint64_t>(trace_w) * trace_h * (luma_l1 ? 20u : 32u) * 2u;
+    // guide, the R16 coverage history and both ping-pong slots.
+    bytes += static_cast<uint64_t>(trace_w) * trace_h * (luma_l1 ? 22u : 34u) * 2u;
   }
   state.sh_w = width;
   state.sh_h = height;
@@ -3105,7 +3162,7 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
   WrvBackendState& state = g_backend;
   if (state.sh_cb == nullptr || state.dn_pyramid.texture == nullptr || state.gi_dn_cs == nullptr
       || state.gi_sh_trace_cs == nullptr || state.gi_sh_upsample_cs == nullptr || state.gi_sh_eval_cs == nullptr
-      || state.sh_gi_out.srv == nullptr || state.sh_levels == 0u) {
+      || state.sh_gi_out.srv == nullptr || state.sh_coverage.texture == nullptr || state.sh_levels == 0u) {
     return;
   }
   const uint32_t levels = state.sh_levels;
@@ -3188,9 +3245,10 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
            base_flags | (isfast ? kWrvShFlagIsFastNoise : 0u));
     std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                       state.face_srv[3], state.face_srv[4], state.face_srv[5]};
-    std::array<ID3D11UnorderedAccessView*, 3> uavs = {state.sh_pyramid[0].uav[trace_mip],
+    std::array<ID3D11UnorderedAccessView*, 4> uavs = {state.sh_pyramid[0].uav[trace_mip],
                                                       state.sh_pyramid[1].uav[trace_mip],
-                                                      luma_l1 ? nullptr : state.sh_pyramid[2].uav[trace_mip]};
+                                                      luma_l1 ? nullptr : state.sh_pyramid[2].uav[trace_mip],
+                                                      state.sh_coverage.uav[trace_mip]};
     context->CSSetShaderResources(0u, 1u, &state.dn_pyramid.srv[trace_mip]);
     ID3D11ShaderResourceView* isfast_noise =
         isfast ? NativeView(temporal.isfast_noise) : nullptr;
@@ -3198,9 +3256,9 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
     context->CSSetShaderResources(10u, 6u, faces.data());
     context->CSSetSamplers(0u, 1u, &state.face_sampler);
     context->CSSetShader(state.gi_sh_trace_cs, nullptr, 0u);
-    context->CSSetUnorderedAccessViews(0u, 3u, uavs.data(), nullptr);
+    context->CSSetUnorderedAccessViews(0u, 4u, uavs.data(), nullptr);
     context->Dispatch(CeilDiv(trace_w, 8u), CeilDiv(trace_h, 8u), 1u);
-    context->CSSetUnorderedAccessViews(0u, 3u, kNullUavs, nullptr);
+    context->CSSetUnorderedAccessViews(0u, 4u, kNullUavs, nullptr);
     context->CSSetSamplers(0u, 1u, kNullSamplers);
     context->CSSetShaderResources(0u, 1u, kNullSrvs);
     context->CSSetShaderResources(1u, 1u, kNullSrvs);
@@ -3240,23 +3298,25 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
     BindComputeConstants(context, inputs.scene_cb);
     ID3D11Buffer* temporal_buffer = state.gi_sh_temporal_cb;
     context->CSSetConstantBuffers(10u, 1u, &temporal_buffer);
-    std::array<ID3D11ShaderResourceView*, 10> history_srvs = {
+    std::array<ID3D11ShaderResourceView*, 12> history_srvs = {
         state.sh_pyramid[0].srv[trace_mip], state.sh_pyramid[1].srv[trace_mip],
         luma_l1 ? nullptr : state.sh_pyramid[2].srv[trace_mip], state.dn_pyramid.srv[trace_mip],
         NativeView(temporal.motion), state.sh_history[0][read].srv[0], state.sh_history[1][read].srv[0],
-        luma_l1 ? nullptr : state.sh_history[2][read].srv[0], state.sh_history_guide[read].srv, inputs.depth};
-    std::array<ID3D11UnorderedAccessView*, 4> history_uavs = {
+        luma_l1 ? nullptr : state.sh_history[2][read].srv[0], state.sh_history_guide[read].srv, inputs.depth,
+        state.sh_coverage.srv[trace_mip], state.sh_coverage_history[read].srv[0]};
+    std::array<ID3D11UnorderedAccessView*, 5> history_uavs = {
         state.sh_history[0][write].uav[0], state.sh_history[1][write].uav[0],
-        luma_l1 ? nullptr : state.sh_history[2][write].uav[0], state.sh_history_guide[write].uav};
+        luma_l1 ? nullptr : state.sh_history[2][write].uav[0], state.sh_history_guide[write].uav,
+        state.sh_coverage_history[write].uav[0]};
     std::array<ID3D11SamplerState*, 2> history_samplers = {state.point_sampler, state.linear_sampler};
-    context->CSSetShaderResources(0u, 10u, history_srvs.data());
+    context->CSSetShaderResources(0u, 12u, history_srvs.data());
     context->CSSetSamplers(0u, 2u, history_samplers.data());
     context->CSSetShader(state.gi_sh_temporal_cs, nullptr, 0u);
-    context->CSSetUnorderedAccessViews(0u, 4u, history_uavs.data(), nullptr);
+    context->CSSetUnorderedAccessViews(0u, 5u, history_uavs.data(), nullptr);
     context->Dispatch(CeilDiv(trace_w, 8u), CeilDiv(trace_h, 8u), 1u);
-    context->CSSetUnorderedAccessViews(0u, 4u, kNullUavs, nullptr);
+    context->CSSetUnorderedAccessViews(0u, 5u, kNullUavs, nullptr);
     context->CSSetSamplers(0u, 2u, kNullSamplers);
-    context->CSSetShaderResources(0u, 10u, kNullSrvs);
+    context->CSSetShaderResources(0u, 12u, kNullSrvs);
     // The upsample and the fused evaluation read the same pyramid mips, so the temporal result replaces the trace mips.
     context->CopySubresourceRegion(state.sh_pyramid[0].texture, trace_mip, 0u, 0u, 0u,
                                    state.sh_history[0][write].texture, 0u, nullptr);
@@ -3266,6 +3326,8 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
       context->CopySubresourceRegion(state.sh_pyramid[2].texture, trace_mip, 0u, 0u, 0u,
                                      state.sh_history[2][write].texture, 0u, nullptr);
     }
+    context->CopySubresourceRegion(state.sh_coverage.texture, trace_mip, 0u, 0u, 0u,
+                                   state.sh_coverage_history[write].texture, 0u, nullptr);
     PassEnd(context, kPassGiShTemporal);
     state.sh_history_index = write;
     state.sh_history_state = {
@@ -3285,33 +3347,35 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
     const uint32_t src_w = mip_dim(state.sh_w, mip);
     const uint32_t src_h = mip_dim(state.sh_h, mip);
     upload(dst_w, dst_h, src_w, src_h, base_flags);
-    std::array<ID3D11ShaderResourceView*, 5> srvs = {
+    std::array<ID3D11ShaderResourceView*, 6> srvs = {
         state.dn_pyramid.srv[mip - 1u], state.dn_pyramid.srv[mip], state.sh_pyramid[0].srv[mip],
-        state.sh_pyramid[1].srv[mip], luma_l1 ? nullptr : state.sh_pyramid[2].srv[mip]};
-    std::array<ID3D11UnorderedAccessView*, 3> uavs = {state.sh_pyramid[0].uav[mip - 1u],
+        state.sh_pyramid[1].srv[mip], luma_l1 ? nullptr : state.sh_pyramid[2].srv[mip],
+        state.sh_coverage.srv[mip]};
+    std::array<ID3D11UnorderedAccessView*, 4> uavs = {state.sh_pyramid[0].uav[mip - 1u],
                                                       state.sh_pyramid[1].uav[mip - 1u],
-                                                      luma_l1 ? nullptr : state.sh_pyramid[2].uav[mip - 1u]};
-    context->CSSetShaderResources(0u, 5u, srvs.data());
-    context->CSSetUnorderedAccessViews(0u, 3u, uavs.data(), nullptr);
+                                                      luma_l1 ? nullptr : state.sh_pyramid[2].uav[mip - 1u],
+                                                      state.sh_coverage.uav[mip - 1u]};
+    context->CSSetShaderResources(0u, 6u, srvs.data());
+    context->CSSetUnorderedAccessViews(0u, 4u, uavs.data(), nullptr);
     context->CSSetShader(state.gi_sh_upsample_cs, nullptr, 0u);
     context->Dispatch(CeilDiv(dst_w, 8u), CeilDiv(dst_h, 8u), 1u);
-    context->CSSetUnorderedAccessViews(0u, 3u, kNullUavs, nullptr);
-    context->CSSetShaderResources(0u, 5u, kNullSrvs);
+    context->CSSetUnorderedAccessViews(0u, 4u, kNullUavs, nullptr);
+    context->CSSetShaderResources(0u, 6u, kNullSrvs);
   }
   {
     // Fused 1/2 -> Full upsample plus Order-1 evaluation against the native full-resolution shading normal.
     const uint32_t src_w = state.sh_w;
     const uint32_t src_h = state.sh_h;
     upload(state.screen_w, state.screen_h, src_w, src_h, base_flags);
-    std::array<ID3D11ShaderResourceView*, 6> srvs = {
+    std::array<ID3D11ShaderResourceView*, 7> srvs = {
         inputs.depth, inputs.mrt0, state.dn_pyramid.srv[0], state.sh_pyramid[0].srv[0], state.sh_pyramid[1].srv[0],
-        luma_l1 ? nullptr : state.sh_pyramid[2].srv[0]};
-    context->CSSetShaderResources(0u, 6u, srvs.data());
+        luma_l1 ? nullptr : state.sh_pyramid[2].srv[0], state.sh_coverage.srv[0]};
+    context->CSSetShaderResources(0u, 7u, srvs.data());
     context->CSSetUnorderedAccessViews(0u, 1u, &state.sh_gi_out.uav, nullptr);
     context->CSSetShader(state.gi_sh_eval_cs, nullptr, 0u);
     context->Dispatch(CeilDiv(state.screen_w, 8u), CeilDiv(state.screen_h, 8u), 1u);
     context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
-    context->CSSetShaderResources(0u, 6u, kNullSrvs);
+    context->CSSetShaderResources(0u, 7u, kNullSrvs);
   }
   PassEnd(context, kPassGiShUpsample);
 }
@@ -3550,7 +3614,7 @@ inline bool AdmitVoxelizerDraw(ID3D11DeviceContext* context) {
   return class_instance_count == 0u;
 }
 
-inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::DrawCall& call,
+inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::DrawCall& call, const WrvIaBuffers& ia,
                               const internal::VertexShaderInfo& vertex, bool shadow) {
   WrvBackendState& state = g_backend;
   // Only rigid casters are voxelized: skinned, wind and animated geometry is re-issued from a stale pose and bakes a
@@ -3560,7 +3624,7 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
   if (!(call.indirect == false || call.indirect_draw_count == 1u)) return;
 
   const uint32_t source_tag = shadow ? 0u : 1u;
-  const uint64_t key = ComputeStaticKey(context, call, vertex.hash, source_tag);
+  const uint64_t key = ComputeStaticKey(context, call, ia, vertex.hash, source_tag);
   const bool first_this_frame = state.frame_keys.insert(key).second;
   if (!first_this_frame) {
     if (shadow) {
@@ -4080,6 +4144,8 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     state.frame_cache_hits = 0u;
     state.frame_shadow_dedup_hits = 0u;
     state.frame_reissue_triangles = 0u;
+    state.frame_foliage_skipped_camera = 0u;
+    state.frame_foliage_skipped_shadow = 0u;
     // A wave is done once a whole frame admitted no uncaptured draw, or once a wave that still has queued work outlives
     // kRecaptureWaveMaxFrames: a key whose constant-buffer or indirect argument offsets change every frame misses every
     // frame, so the clean-frame test alone would never let it end and the epoch would stall. A wave requested while one
@@ -4100,6 +4166,16 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
       state.recapture_wave_start_frame = state.frame_index;
       state.capture_wave_epoch = state.clipmap_epoch;
     }
+    // M2.6: a changed exclusion policy invalidates everything the previous one baked into the voxel volume, so the world
+    // is wiped once and re-captured as a burst. The first activation only seeds the state: the volume it was allocated
+    // with already matches, and reading it as a change would wipe a world that was just built.
+    const bool exclusion = g_ao_exclude_foliage >= 0.5f;
+    if (state.world_foliage_exclusion_valid && state.world_foliage_exclusion != exclusion) {
+      ClearWorldResources(context, state);
+      RestartStaticCapture(state);
+    }
+    state.world_foliage_exclusion = exclusion;
+    state.world_foliage_exclusion_valid = true;
     state.frame_uncaptured_seen = 0u;
     ClearFrameOctantMask(context);
     UpdateClipmapOrigins(context, render.camera_pos);
@@ -4156,11 +4232,73 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   const bool shadow = dsv != nullptr && vertex.view == falcom_world::contract::VsView::Light
       && vertex.vs_class == falcom_world::contract::VsClass::Rigid
       && (pixel_pipeline == 0u || (pixel_known && !pixel.alpha_tested && !pixel.non_static_caster));
-  const bool gbuffer = dsv != nullptr && vertex.view == falcom_world::contract::VsView::Camera && rtv_count >= 2u
-      && vertex.vs_class == falcom_world::contract::VsClass::Rigid && pixel_known && !pixel.alpha_tested
-      && !pixel.non_static_caster;
-  if ((shadow || gbuffer) && (!call.indirect || call.indirect_draw_count == 1u)) {
-    CaptureStaticDraw(context, call, vertex, shadow);
+  const bool camera_gbuffer = dsv != nullptr && vertex.view == falcom_world::contract::VsView::Camera && rtv_count >= 2u;
+  const bool gbuffer = camera_gbuffer && vertex.vs_class == falcom_world::contract::VsClass::Rigid && pixel_known
+      && !pixel.alpha_tested && !pixel.non_static_caster;
+  // Foliage leaves cast shadows through a pixel shader that does not identify them, so the caster identity is learned from
+  // the camera draws instead: the (vertex buffer 0, index buffer) pair of a camera draw drawn by a foliage pixel shader is
+  // a leaf caster, every other rigid camera draw a solid one.
+  const bool single_draw = !call.indirect || call.indirect_draw_count == 1u;
+  const bool foliage_camera = camera_gbuffer
+      && !g_foliage_pixel_shaders.empty() && g_foliage_pixel_shaders.contains(ps_hash);
+  const bool learn = camera_gbuffer && single_draw;
+  const bool capturable = (shadow || gbuffer) && single_draw;
+  // The one IA read serves both the learner and the capture key, so a draw never pays for these getters twice.
+  WrvIaBuffers ia = {};
+  if (learn || capturable) {
+    ID3D11Buffer* vb = nullptr;
+    UINT vb_stride = 0u;
+    UINT vb_offset = 0u;
+    context->IAGetVertexBuffers(0u, 1u, &vb, &vb_stride, &vb_offset);
+    ia.vertex = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vb));
+    ia.vertex_stride = vb_stride;
+    ia.vertex_offset = vb_offset;
+    if (vb != nullptr) vb->Release();
+    if (call.indexed) {
+      ID3D11Buffer* ib = nullptr;
+      DXGI_FORMAT ib_format = DXGI_FORMAT_UNKNOWN;
+      context->IAGetIndexBuffer(&ib, &ib_format, &ia.index_offset);
+      ia.index = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ib));
+      if (ib != nullptr) ib->Release();
+    }
+  }
+  const uint64_t ia_pair = falcom_extended_shadows::MixKey64(ia.vertex, ia.index);
+  if (learn) {
+    // A scene with more distinct draw identities than the cap forgets and relearns instead of growing without bound.
+    if (state.foliage_draw_pairs.size() >= kMaxFoliagePairEntries
+        || state.solid_draw_pairs.size() >= kMaxFoliagePairEntries) {
+      state.foliage_draw_pairs.clear();
+      state.solid_draw_pairs.clear();
+      state.foliage_ambiguous_pairs = 0u;
+    }
+    if (foliage_camera) {
+      if (state.foliage_draw_pairs.insert(ia_pair).second && state.solid_draw_pairs.contains(ia_pair)) {
+        state.foliage_ambiguous_pairs += 1u;
+      }
+    } else if (vertex.vs_class == falcom_world::contract::VsClass::Rigid) {
+      if (state.solid_draw_pairs.insert(ia_pair).second && state.foliage_draw_pairs.contains(ia_pair)) {
+        state.foliage_ambiguous_pairs += 1u;
+      }
+    }
+  }
+  const bool exclusion = g_ao_exclude_foliage >= 0.5f;
+  // A camera draw that a foliage shader painted is never re-issued while the exclusion runs, and a shadow draw whose
+  // identity is foliage-only is skipped too. The pairs are learned by camera draws, which run after the shadow draws, so
+  // the frame a restart happened still has the empty set and admits no shadow capture at all.
+  const bool shadow_learning_stale = state.recapture_burst && state.frame_index == state.recapture_wave_start_frame;
+  bool capture = capturable;
+  if (exclusion && gbuffer && foliage_camera) {
+    capture = false;
+    state.frame_foliage_skipped_camera += 1u;
+  } else if (exclusion && shadow
+             && (shadow_learning_stale
+                 || (state.foliage_draw_pairs.contains(ia_pair)
+                     && !state.solid_draw_pairs.contains(ia_pair)))) {
+    capture = false;
+    state.frame_foliage_skipped_shadow += 1u;
+  }
+  if (capture) {
+    CaptureStaticDraw(context, call, ia, vertex, shadow);
   }
 
   for (auto* rtv : rtvs) {
@@ -4283,6 +4421,10 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.ao_temporal_active = state.ao_temporal_active;
   g_runtime_stats.gi_sh_active = state.sh_pyramid_bytes != 0u;
   g_runtime_stats.foliage_exclusion = g_ao_exclude_foliage >= 0.5f;
+  g_runtime_stats.foliage_pairs = static_cast<uint32_t>(state.foliage_draw_pairs.size());
+  g_runtime_stats.foliage_ambiguous = state.foliage_ambiguous_pairs;
+  g_runtime_stats.foliage_skipped_camera = state.frame_foliage_skipped_camera;
+  g_runtime_stats.foliage_skipped_shadow = state.frame_foliage_skipped_shadow;
   g_runtime_stats.ao_isfast = g_ao_isfast >= 0.5f;
   g_runtime_stats.gi_sh_isfast = g_gi_sh_isfast >= 0.5f;
   g_runtime_stats.isfast_noise_bound = state.isfast_noise_bound;

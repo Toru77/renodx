@@ -244,8 +244,9 @@ Texture2D<float4> csDepthTex : register(t36);
 // WRV M1: t51..t53 are verified unbound by the game's lighting draw; the add-on binds a debug image here while
 // WRV Debug View is active. Off leaves this view unbound and wrv_debug_bound at 0.
 Texture2D<float4> wrvDebugTex : register(t53);
-// WRV M2: t51 is the denoised diffuse GI (r11g11b10_float, depth size). Bound while wrv_gi_bound.
-Texture2D<float3> wrvGiTex : register(t51);
+// WRV M2: t51 is the fused diffuse GI (rgba16_float, depth size): .rgb is the GI and .a the share of the hemisphere the
+// GI trace hit. Bound while wrv_gi_bound.
+Texture2D<float4> wrvGiTex : register(t51);
 // t40 is the local contact term (customshaders/shadows/contact_local.cs_5_0.hlsl; depth size): x point, z spot share of the lamp
 // light the march blocks. Bound by DeployShadows while cs_contact_local_bound is set.
 Texture2D<float4> csLocalContactTex : register(t40);
@@ -1007,7 +1008,7 @@ void main(
     // WRV M2 character GI: this path returns before the SH ambient hook below, so the bounce is added here through the
     // character albedo. The game leaves these characters unfogged on this path, so no transmittance is folded in.
     if (shader_injection_data.wrv_gi_bound > 0.5f && all(resolutionScaling_g == float2(1.0, 1.0))) {
-      r4.yzw += wrvGiTex.SampleLevel(samPoint_s, v1.xy, 0) * r0.xyz
+      r4.yzw += wrvGiTex.SampleLevel(samPoint_s, v1.xy, 0).rgb * r0.xyz
               * saturate(shader_injection_data.wrv_char_gi_strength) * shader_injection_data.wrv_gi_intensity;
     }
     o0.xyz = FalcomApplyShadowTerms(r4.yzw, v1.xy, is_character_pixel, samPoint_s,
@@ -1222,24 +1223,20 @@ void main(
   // WRV M2 diffuse GI: replace part of the SH probe with the world-traced bounce inside the clipmap reach, then fade
   // back to the probe so distant surfaces keep their ambient. Dynamic resolution leaves the probe untouched because the
   // SVGF output is neutral then. Character pixels return above this hook, so they receive their own GI term on the
-  // character path. M2.1 fades horizontally only and scales the replacement by the occluded fraction.
+  // character path. The replaced share is what the GI trace itself hit, so it no longer follows the AO aperture.
   if (shader_injection_data.wrv_gi_bound > 0.5f && all(resolutionScaling_g == float2(1.0, 1.0))) {
     uint wrvW, wrvH;
     wrvGiTex.GetDimensions(wrvW, wrvH);
     if (wrvW > 0u && wrvH > 0u) {
-      const float3 wrvGi = wrvGiTex.Load(int3(min((uint2)v0.xy, uint2(wrvW, wrvH) - 1u), 0))
-                         * shader_injection_data.wrv_gi_intensity;
+      const float4 wrvGiSample = wrvGiTex.Load(int3(min((uint2)v0.xy, uint2(wrvW, wrvH) - 1u), 0));
+      const float3 wrvGi = wrvGiSample.rgb * shader_injection_data.wrv_gi_intensity;
       const float3 wrvCamPos = float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32);
       const float2 wrvDeltaXZ = r2.xz - wrvCamPos.xz;
       const float wrvDeltaY = abs(r2.y - wrvCamPos.y);
       const float wrvReach = max(shader_injection_data.wrv_max_reach_m, 1e-3);
       const float wrvDistNorm = max(length(wrvDeltaXZ) / wrvReach, wrvDeltaY / (wrvReach * 0.43));
       const float wrvFade = 1.0 - smoothstep(0.45, 0.95, wrvDistNorm);
-      const float wrvOcc = (shader_injection_data.wrv_ao_bound > 0.5f && shader_injection_data.wrv_debug_bound < 0.5f
-                            && wrvDebugAvailable)
-          ? saturate(1.0 - wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).g)
-          : saturate(1.0 - exp(-2.0 * dot(wrvGi, float3(0.2126, 0.7152, 0.0722))));
-      const float wrvReplace = shader_injection_data.wrv_probe_replace * wrvOcc;
+      const float wrvReplace = shader_injection_data.wrv_probe_replace * saturate(wrvGiSample.a);
       r12.xyz = r12.xyz * lerp(1.0, 1.0 - wrvReplace, wrvFade) + wrvGi * wrvFade;
     }
   }

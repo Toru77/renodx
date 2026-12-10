@@ -1276,6 +1276,10 @@ inline void PublishSnapshot() {
     census.wrv_ao_temporal_active = g_runtime_stats.ao_temporal_active;
     census.wrv_gi_sh_active = g_runtime_stats.gi_sh_active;
     census.wrv_foliage_exclusion = g_runtime_stats.foliage_exclusion;
+    census.wrv_foliage_pairs = g_runtime_stats.foliage_pairs;
+    census.wrv_foliage_ambiguous = g_runtime_stats.foliage_ambiguous;
+    census.wrv_foliage_skipped_camera = g_runtime_stats.foliage_skipped_camera;
+    census.wrv_foliage_skipped_shadow = g_runtime_stats.foliage_skipped_shadow;
     census.wrv_ao_isfast = g_runtime_stats.ao_isfast;
     census.wrv_gi_sh_isfast = g_runtime_stats.gi_sh_isfast;
     census.wrv_isfast_noise_bound = g_runtime_stats.isfast_noise_bound;
@@ -1683,7 +1687,9 @@ inline void CopyReportToClipboard(const char* game) {
                         "static_shadow_dedup_hits={}\n"
                         "  frame_reissue_direct={} frame_reissue_indirect={} frame_reissue_tris={} frame_cache_hits={} "
                         "frame_shadow_dedup={} frame_oversized={}\n"
-                        "  lamp_cache_active={} lamp_cache_map={}\n",
+                        "  lamp_cache_active={} lamp_cache_map={}\n"
+                        "  foliage_pairs={} foliage_ambiguous={} foliage_skipped_camera={} "
+                        "foliage_skipped_shadow={}\n",
                         census.backend_status, census.tier_implied_by_debug ? 1u : 0u,
                         census.recapture_pending ? 1u : 0u,
                         census.internal_depth_w, census.internal_depth_h,
@@ -1692,7 +1698,8 @@ inline void CopyReportToClipboard(const char* game) {
                         census.static_cache_hits, census.static_shadow_dedup_hits, census.frame_reissue_direct,
                         census.frame_reissue_indirect, census.frame_reissue_triangles, census.frame_cache_hits,
                         census.frame_shadow_dedup_hits, census.frame_oversized_reissues, census.lamp_cache_active,
-                        census.lamp_cache_map);
+                        census.lamp_cache_map, census.wrv_foliage_pairs, census.wrv_foliage_ambiguous,
+                        census.wrv_foliage_skipped_camera, census.wrv_foliage_skipped_shadow);
     text += std::format("  capture={} view={}/{} enqueued={} saved={} failed={} error={}\n",
                         census.capture.phase, census.capture.view_index,
                         static_cast<uint32_t>(WrvDebugView::COUNT), census.capture.enqueued, census.capture.saved,
@@ -1710,7 +1717,8 @@ inline void CopyReportToClipboard(const char* game) {
     const char* gi_res = census.wrv_gi_divisor == 2u ? "1/2"
         : (census.wrv_gi_divisor == 4u ? "1/4"
         : (census.wrv_gi_divisor == 8u ? "1/8" : "1/16"));
-    text += std::format("[wrv_m2]\n  ao_mode={} gi_enabled={} gi_quality={} ao_quality={} ao_radius={:.2f}\n"
+    text += std::format("[wrv_m2]\n  ao_mode={} gi_enabled={} gi_quality={} ao_quality={} ao_radius={:.2f} "
+                        "ao_detail={:.2f} ao_detail_radius={:.2f}\n"
                         "  gi_res={} ao_res={} gi_temporal={} gi_temporal_active={} ao_temporal_active={} "
                         "foliage_excl={}\n"
                         "  gi_intensity={:.2f} probe_replace={:.2f} char_gi={:.2f} ao_strength={:.2f} "
@@ -1728,6 +1736,7 @@ inline void CopyReportToClipboard(const char* game) {
                         g_gi_enabled >= 0.5f ? 1u : 0u,
                         static_cast<int>(std::lround(RequestedQuality(g_gi_quality))),
                         static_cast<int>(std::lround(RequestedQuality(g_ao_quality))), g_ao_radius,
+                        g_ao_detail, g_ao_detail_radius,
                         gi_res,
                         census.wrv_ao_divisor == 1u ? "full" : "half",
                         g_gi_temporal >= 0.5f ? 1u : 0u,

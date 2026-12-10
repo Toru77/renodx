@@ -17485,6 +17485,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    : (IsSora2nd() ? falcom_wrv::WrvGameProfile::Sora2nd
                                   : (IsSora1st() ? falcom_wrv::WrvGameProfile::Sora1st
                                                  : falcom_wrv::WrvGameProfile::Unsupported))));
+      // M2.6 foliage exclusion: the entries that mark a draw as foliage also decide which casters the voxelizer skips, so
+      // the WRV set is derived from this list instead of a second copy of the hashes.
+      {
+        std::unordered_set<uint32_t> foliage_pixel_shaders;
+        for (const auto& [crc32, shader] : custom_shaders) {
+          const auto* on_draw = shader.on_draw.target<bool (*)(reshade::api::command_list*)>();
+          if (on_draw != nullptr && *on_draw == &OnBeforeFoliageDraw) foliage_pixel_shaders.insert(crc32);
+        }
+        falcom_wrv::backend::SetFoliagePixelShaders(foliage_pixel_shaders);
+      }
       falcom_wrv::backend::SetShaderFlagTargets({
           .enabled = &shader_injection.wrv_enabled,
           .debug_view = &shader_injection.wrv_debug_view,
@@ -18880,8 +18890,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 0.75f,
         .label = "Probe Replace",
         .section = "GI",
-        .tooltip = "How much of the game's SH-probe ambient WRV GI replaces inside the clipmap reach, scaled by how "
-                   "occluded the surface actually is. The replacement fades out horizontally toward the clipmap edge so "
+        .tooltip = "How much of the game's SH-probe ambient WRV GI replaces inside the clipmap reach, scaled by the "
+                   "share of the hemisphere the GI trace actually hit. That share follows what the world trace sees, "
+                   "independent of the AO settings. The replacement fades out horizontally toward the clipmap edge so "
                    "distant surfaces keep their probes with no seam.",
         .min = 0.f,
         .max = 1.f,
@@ -19183,15 +19194,47 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_visible = wrv_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvAoDetail",
+        .binding = &falcom_wrv::g_ao_detail,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Detail AO",
+        .section = "AO",
+        .tooltip = "Adds short-range screen-space contact shading the voxels are too coarse to show. 0 turns the term "
+                   "off and skips its cost entirely.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = wrv_ao_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvAoDetailRadius",
+        .binding = &falcom_wrv::g_ao_detail_radius,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.4f,
+        .label = "Detail AO Radius",
+        .section = "AO",
+        .tooltip = "Reach of the detail AO term in meters. Short reaches read creases and contact only.",
+        .min = 0.1f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = [wrv_ao_row_enabled]() {
+          return wrv_ao_row_enabled() && falcom_wrv::g_ao_detail > 0.f;
+        },
+        .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvAoExcludeFoliage",
         .binding = &falcom_wrv::g_ao_exclude_foliage,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
         .default_value = 1.f,
         .label = "Foliage Exclusion",
         .section = "AO",
-        .tooltip = "Keeps alpha-tested foliage out of world AO and out of the voxel volume: marked leaf texels are not "
-                   "injected and do not receive world occlusion, which removes dark haloing and wind shimmer. Foliage "
-                   "still receives GI bounce.",
+        .tooltip = "Keeps alpha-tested foliage out of world AO and out of the voxel volume: foliage neither receives "
+                   "nor casts world AO and casts no bounce, but still receives GI bounce. Marked leaf texels and "
+                   "foliage meshes are not injected and keep no world occlusion, which removes dark haloing and "
+                   "wind shimmer on and behind leaves.",
         .labels = {"Off", "On"},
         .is_enabled = wrv_ao_row_enabled,
         .is_visible = wrv_visible,
