@@ -6921,6 +6921,10 @@ static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot) {
             senkiseki3::dlss::ngx.reset = true;
             d->dof_depth_history_valid = false;
           }
+          // Frame generation camera capture. FrameState is published only while FG is on, but NGX's InReset has to be
+          // read here because the eval below clears it.
+          const bool fg_camera_active = senkiseki3::fg::g_mode >= 0.5f;
+          const bool fg_camera_reset = fg_camera_active && senkiseki3::dlss::ngx.reset;
           dlaa_ok = senkiseki3::dlss::EvaluateDLSS(cl, src, ngx_out, mv, dep,
                        jitter_px_x, jitter_px_y, mv_scale_x, mv_scale_y);
           // The DLSS output texture may have been recreated by the eval (e.g.
@@ -6929,6 +6933,31 @@ static bool RunDLAA(reshade::api::command_list* cmd_list, uint32_t color_slot) {
           if (dlaa_ok) {
             ++d->evals_this_frame;  // diag: count evals/present (must be 1)
             d->last_eval_present = d->present_index;
+            if (fg_camera_active) {
+              // Report-only resource facts: no descriptor lookups while the Debug Log is off.
+              const auto describe = [dev](reshade::api::resource resource) {
+                senkiseki3::fg::camera::ResourceInfo info = {};
+                if (resource.handle == 0u || !senkiseki3::fg::DebugLogOn()) {
+                  return info;
+                }
+                const reshade::api::resource_desc desc = dev->get_resource_desc(resource);
+                info.width = desc.texture.width;
+                info.height = desc.texture.height;
+                info.format = static_cast<uint32_t>(desc.texture.format);
+                return info;
+              };
+              senkiseki3::fg::camera::Publish({
+                  .view_proj = d->curr_view_proj,
+                  .render_width = static_cast<uint32_t>(d->viewport_w),
+                  .render_height = static_cast<uint32_t>(d->viewport_h),
+                  .jitter_px = {jitter_px_x, jitter_px_y},
+                  .present_index = d->present_index,
+                  .ngx_reset = fg_camera_reset,
+                  .expected_depth_inverted = shader_injection.dlaa_flag_depth_inverted >= 0.5f,
+                  .depth = describe(d->captured_depth_res),
+                  .motion_vectors = describe(d->velocity_texture),
+              });
+            }
             // Restore the scene alpha into the DLSS output: the bloom chain
             // reads the scene alpha as its glow mask, and DLSS does not resolve
             // alpha, so the resolved RGB is recomposited before the consumers

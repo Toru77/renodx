@@ -28,6 +28,7 @@
 
 #include "../../../utils/directx.hpp"
 
+#include "./camera.hpp"
 #include "./report.hpp"
 
 namespace senkiseki3::fg {
@@ -1213,6 +1214,7 @@ inline std::string ReportText() {
            g_state.present_redirected ? "redirected" : "not redirected",
            g_state.present_hook_failure.empty() ? "" : " failure=", g_state.present_hook_failure.c_str());
   report += line;
+  report += camera::ReportText();
   // Event ring and timings: the writers only take the report lock, so the state lock above can be held here.
   const std::unique_lock report_lock(g_report.mutex);
   snprintf(line, sizeof(line),
