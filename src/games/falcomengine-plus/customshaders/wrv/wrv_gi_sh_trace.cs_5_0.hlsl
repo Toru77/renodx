@@ -1,27 +1,31 @@
-// wrv_gi_sh_trace.cs_5_0.hlsl - WRV M2.2 deterministic Order-1 SH voxel cone trace.
+// wrv_gi_sh_trace.cs_5_0.hlsl - WRV M2.2 Order-1 SH voxel cone trace.
 //
-// One thread per SH trace texel (1/4, 1/8 or 1/16 of the internal depth size). Reads the packed depth-normal pyramid at
-// the trace mip, traces a stratified cosine-hemisphere cone set through the existing six-face anisotropic clipmap, and
-// projects the accumulated radiance into Order-1 SH instead of collapsing it to one colour: that extra directional
-// data is what keeps normal-mapped surface detail alive after the upsampling chain (Matos).
+// One thread per SH trace texel (1/2, 1/4, 1/8 or 1/16 of the internal depth size). Reads the packed depth-normal
+// pyramid at the trace mip, traces a stratified cosine-hemisphere cone set through the existing six-face anisotropic
+// clipmap, and projects the accumulated radiance into Order-1 SH instead of collapsing it to one colour: that extra
+// directional data is what keeps normal-mapped surface detail alive after the upsampling chain (Matos).
 //
-// The trace is 100% deterministic: the cone directions come from the Hammersley radical inverse and the cosine layer
-// (i + 0.5) / count, so nothing jitters with the frame index. Cones are clamped to the upper hemisphere and start
-// `WrvConeNormalBias` voxels along the normal, which is mathematically the article's full-sphere trace with the back
-// hemisphere weighted zero, and keeps every cone in front of the thin wall the surface rests on.
+// Without IS-FAST the trace is 100% deterministic: the cone directions come from the Hammersley radical inverse and the
+// cosine layer (i + 0.5) / count, so nothing jitters with the frame index. While GI Temporal reprojects, the IS-FAST
+// volume shifts each texel's cosine layer and azimuth instead (see WrvShHammersleyHemisphere). Cones are clamped to the
+// upper hemisphere and start `WrvConeNormalBias` voxels along the normal, which is mathematically the article's
+// full-sphere trace with the back hemisphere weighted zero, and keeps every cone in front of the thin wall the surface
+// rests on.
 //
 // Calibration is explicit and matches the article's commented-out steps: `scalar = 2*PI / cone_count` is the exact
 // hemisphere solid-angle weight, `WrvGiShCalibration` selects the 2/3 cosine-irradiance convolution (default, which
 // reproduces M2.1's normalised Lambertian `wrv_gi_intensity = 1.0`) or the paper's raw coefficients, and
 // `WrvGiShDeringing` applies the Sloan non-negative clamp.
 //
-// Inputs: t0 packed dn (trace mip), t10..t15 previous-frame face radiance, b0 cb_scene, b10 WrvSh, b11 WrvClipmap,
-// b12 WrvPass, s0 linear-wrap-XY/clamp-Z face sampler. Outputs: u0 SHA, u1 SHB, u2 SHC (Color L1 only).
+// Inputs: t0 packed dn (trace mip), t1 IS-FAST noise (optional), t10..t15 previous-frame face radiance, b0 cb_scene,
+// b10 WrvSh, b11 WrvClipmap, b12 WrvPass, s0 linear-wrap-XY/clamp-Z face sampler. Outputs: u0 SHA, u1 SHB, u2 SHC
+// (Color L1 only).
 
 #include "wrv_common.hlsli"
 #include "wrv_gi_sh_common.hlsli"
 
 Texture2D<float4> g_dn : register(t0);
+Texture3D<float2> g_isfast_noise : register(t1);
 RWTexture2D<float4> g_sh_a : register(u0);
 RWTexture2D<float4> g_sh_b : register(u1);
 RWTexture2D<float4> g_sh_c : register(u2);
@@ -47,6 +51,10 @@ void main(uint2 tp : SV_DispatchThreadID)
   if (trace_w == 0u || trace_h == 0u || tp.x >= trace_w || tp.y >= trace_h) return;
 
   const bool luma_l1 = (sh_flags.x & WRV_SH_FLAG_LUMA_L1) != 0u;
+  float2 sh_noise = float2(0.5, 0.0);
+  if ((sh_flags.x & WRV_SH_FLAG_ISFAST_NOISE) != 0u) {
+    sh_noise = g_isfast_noise.Load(int4(int2(tp & 127u), int(sh_flags.w) & 31, 0)).rg;
+  }
   const float4 dn = g_dn.Load(int3(tp, 0));
   if (dn.g < 0.5) {
     g_sh_a[tp] = float4(0.0, 0.0, 0.0, 0.0);
@@ -82,7 +90,7 @@ void main(uint2 tp : SV_DispatchThreadID)
   float3 l1z = 0.0;
   [loop]
   for (uint cone = 0u; cone < cone_count; ++cone) {
-    const float3 direction = WrvShHammersleyHemisphere(cone, cone_count, normal);
+    const float3 direction = WrvShHammersleyHemisphere(cone, cone_count, normal, sh_noise);
     float occlusion = 0.0;
     float3 radiance = 0.0;
     float distance = first_step;

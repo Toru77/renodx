@@ -59,6 +59,7 @@
 #include "./framegen/framegen_inputs.hpp"  // FG M3: HUD-less replay, depth and motion inputs
 #include "./framegen/framegen_camera.hpp"  // FG M4a: cb_scene camera for frame generation constants
 #include "./framegen/framegen_report.hpp"  // FG M7: debug report (Copy report)
+#include "./frame_queue.hpp"  // vendor-neutral one-frame queue (DXGI maximum frame latency)
 #include "./extended_shadows_diag.hpp"  // Extended Shadows: M0 diagnostics and M1 cube shadow maps
 #include "./customshaders/wrv/wrv_report.hpp"  // WRV M0: debug log ring, runtime census and Copy report
 #include "./customshaders/wrv/wrv_backend.hpp"  // WRV M1: clipmap, voxelizer, relight, aniso mips, debug view
@@ -1067,6 +1068,8 @@ static bool IsLightingShader(uint32_t hash) {
 static float g_gtvbao_cs_dispatch_fix = 0.f;    // 0=Off, 1=Restore, 2=Null, 3=Null+Restore
 static float g_cpuopt_deferred_dispatch = 1.f;  // dispatch GTVBAO/VBGI in OnPresent, not inline (default ON for Kai)
 static float g_cpuopt_ensure_pipelines = 0.f;   // kai-style: don't destroy/recreate pipelines every frame
+// Vendor-neutral low-latency mode: the game prepares one frame ahead of the GPU instead of a driver-sized queue.
+static float g_limit_frame_queue = 1.f;
 
 static float g_gtvbao_full_res_denoise = 0.f;
 static float g_gtvbao_temporal_enabled = 0.f;
@@ -5653,6 +5656,18 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Off", "On"},
         .is_visible = []() { return IsAdvancedSettingsMode(); },
     },
+    new renodx::utils::settings::Setting{
+        .key = "LimitFrameQueue",
+        .binding = &g_limit_frame_queue,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Limit Frame Queue",
+        .section = "CPU Opt",
+        .tooltip = "Lets the game prepare only one frame ahead of the GPU, which evens out frame times and lowers input "
+                   "delay when the GPU is the bottleneck. May cost a little FPS. Inactive during frame generation.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return IsAdvancedSettingsMode(); },
+    },
     // �� Shadow Maps ��
     new renodx::utils::settings::Setting{
         .key = "ShadowFilterMethod",
@@ -7970,6 +7985,11 @@ static void OnInitDevice(reshade::api::device* device) {
 }
 
 static void OnDestroyDevice(reshade::api::device* device) {
+  // Only a destroyed device can no longer hold the latency value. Forget it without calling into it; any other device
+  // (the frame-generation presenter's D3D12 device) leaves the tracked one untouched.
+  if (device != nullptr && device->get_native() == falcom_frame_queue::GetStatus().device) {
+    falcom_frame_queue::Forget();
+  }
 #if defined(FALCOM_NRD_ENABLED)
   falcom_world::rtxdi::ResetSceneCpuMirrorsForDevice(reinterpret_cast<uintptr_t>(device));
 #endif
@@ -8021,6 +8041,9 @@ static void OnInitSwapchain(reshade::api::swapchain* sc, bool resize) {
 }
 
 static void OnDestroySwapchain(reshade::api::swapchain* sc, bool resize) {
+  if (sc != nullptr && sc->get_native() == falcom_frame_queue::GetStatus().swapchain) {
+    falcom_frame_queue::Restore();
+  }
   falcom_framegen::passthrough::OnDestroySwapchain(sc);
   auto* d = sc->get_device()->get_private_data<DeviceData>();
   if (!d) return;
@@ -9344,6 +9367,10 @@ static void OnKaiHeroUnmapBuffer(reshade::api::device* device, reshade::api::res
 static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* sc,
                       const reshade::api::rect*, const reshade::api::rect*,
                       uint32_t, const reshade::api::rect*) {
+  // One queued frame, independent of WRV: the game's own D3D11 swapchain is the only one acted on.
+  falcom_frame_queue::Update(sc, g_limit_frame_queue >= 0.5f,
+                             falcom_framegen::passthrough::DlssgRequested()
+                                 || falcom_framegen::passthrough::FsrfgRequested());
   falcom_framegen::passthrough::OnPresent(sc);
   // D2: DLSS Frame Generation is offered only on RTX 40/50. Once the adapter is known, a saved DLSS selection on any
   // other GPU moves to FSR once so the mode still generates frames, and the INI is updated to match.
@@ -17480,8 +17507,17 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
             auto* dd = device != nullptr ? device->get_private_data<DeviceData>() : nullptr;
             if (dd == nullptr) return {};
             const bool motion_ok = UpdateRtMotion(device, dd, true);
+            // WRV's own IS-FAST toggles load the shared volume independently of the global IS-FAST master toggle.
+            const bool isfast_wanted =
+                (falcom_wrv::AoActive() && falcom_wrv::g_ao_isfast >= 0.5f)
+                || (falcom_wrv::GiActive() && falcom_wrv::g_gi_temporal >= 0.5f
+                    && falcom_wrv::g_gi_sh_isfast >= 0.5f);
+            if (isfast_wanted) LoadISFASTNoiseTexture(device, dd);
             return {
                 .motion = motion_ok ? dd->mb_rtv4_owned_srv : reshade::api::resource_view{0u},
+                .isfast_noise = (isfast_wanted && dd->isfast_noise_srv.handle != 0u)
+                    ? dd->isfast_noise_srv
+                    : reshade::api::resource_view{0u},
                 .frame = dd->frame_index,
                 .guard = dd->dyncube_loadingWipePending || dd->frame_index < dd->resize_guard_until_frame,
             };
@@ -17513,6 +17549,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::update_buffer_region>(falcom_framegen::camera::OnUpdateBufferRegion);
       break;
     case DLL_PROCESS_DETACH:
+      // Process termination tears the device down with us: restoring here would make COM/DXGI calls into a dying device.
+      if (lpv_reserved == nullptr) falcom_frame_queue::Restore();
       s_watchdogStop.store(true);
       if (s_watchdogThread.joinable()) s_watchdogThread.join();
       reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
@@ -18566,13 +18604,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     const auto wrv_visible = []() { return IsKai() || IsSora1st() || IsSora2nd(); };
     const auto wrv_advanced = [wrv_visible]() { return wrv_visible() && IsAdvancedSettingsMode(); };
     const auto wrv_gi_row_enabled = []() { return falcom_wrv::g_gi_enabled >= 0.5f; };
-    // M2.2 splits the GI Advanced rows by the pipeline that consumes them: the Order-1 SH/upscaling rows belong to
-    // 1/4..1/16, the hemisphere + SVGF rows belong to Full and 1/2. Both stay visible for A/B, only one is editable.
-    const auto wrv_gi_sh_row_enabled = []() {
-      return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::WrvGiUsesSh();
-    };
-    const auto wrv_gi_svgf_row_enabled = []() {
-      return falcom_wrv::g_gi_enabled >= 0.5f && !falcom_wrv::WrvGiUsesSh();
+    // The SH temporal rows belong to GI Temporal, which is only useful while GI runs.
+    const auto wrv_gi_temporal_row_enabled = []() {
+      return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_gi_temporal >= 0.5f;
     };
     const auto wrv_ao_row_enabled = []() { return falcom_wrv::RequestedAoMode() != falcom_wrv::WrvAoMode::Off; };
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18614,7 +18648,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "Replaces the lighting output with a WRV debug image on Kai, Sora 1st and Sora 2nd. Selecting a view "
                    "while WRV Quality is Off temporarily activates Mid and allocates the volume; returning the view to "
                    "Off with Quality still Off releases all of it. Diffuse GI Raw, Diffuse GI, AO Denoised and Sky "
-                   "Visibility force the cone pass and their SVGF chain to run even while GI or AO is toggled off. The "
+                   "Visibility force the Order-1 SH chain and the AO chain to run even while GI or AO is toggled off. The "
                    "top-left compass paints this frame's voxelizer octant coverage (green) and the decaying clipmap "
                    "coverage (blue). Debug views replace lighting at t53, so Sora's forward clouds, water and glass "
                    "composite over them by design.",
@@ -18777,7 +18811,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 1.f,
         .label = "Diffuse GI",
         .section = "GI",
-        .tooltip = "Adds the world-traced diffuse GI from the cone pass, denoised by its own SVGF chain and bound at "
+        .tooltip = "Adds the world-traced diffuse GI from the Order-1 SH chain, reprojected by GI Temporal and bound at "
                    "t51. Off releases the GI chain and leaves the game's SH probes, GTVBGI and SSGI untouched.",
         .labels = {"Off", "On"},
         .is_visible = wrv_visible,
@@ -18789,29 +18823,39 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 1.f,
         .label = "GI Quality",
         .section = "GI",
-        .tooltip = "Cone set for the GI trace. On Full and 1/2 (hemisphere + SVGF): Low 4 cones / 12 steps, Mid 6 / 16, "
-                   "High 8 / 20. On 1/4, 1/8 and 1/16 (Order-1 SH): Low 6 cones / 12 steps, Mid 8 / 16, High 12 / 20. "
-                   "Each step also lowers the cone aperture, so higher tiers resolve tighter contact detail at a "
-                   "higher GPU cost.",
+        .tooltip = "Cone set for the Order-1 SH GI trace: Low 6 cones / 12 steps, Mid 8 / 16, High 12 / 20. Each step "
+                   "also lowers the cone aperture, so higher tiers resolve tighter contact detail at a higher GPU cost.",
         .labels = {"Low", "Mid", "High"},
         .is_enabled = wrv_gi_row_enabled,
         .is_visible = wrv_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiResolution",
-        .binding = &falcom_wrv::g_gi_resolution,
+        .key = "WrvGiShResolution",
+        .binding = &falcom_wrv::g_gi_sh_resolution,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 2.f,
+        .default_value = 1.f,
         .label = "GI Resolution",
         .section = "GI",
-        .tooltip = "Trace and reconstruction resolution of the diffuse GI. Full (Slow) and 1/2 (Half) run M2.1's "
-                   "hemisphere cones denoised by GI SVGF. 1/4, 1/8 and 1/16 (SH) run the Order-1 spherical-harmonics "
-                   "pyramid: a packed depth+normal pyramid, a deterministic SH cone trace and a progressive "
-                   "depth-normal-aware upsample that evaluates the SH environment against the full-resolution normal "
-                   "inside t51, with no temporal history at all. 1/4 (SH) is the default. Full costs about 4x the trace "
-                   "and SVGF GPU time and about 3.6x the GI VRAM of 1/2, so use it only when the half-res "
-                   "reconstruction is visibly limiting a capture.",
-        .labels = {"Full (Slow)", "1/2 (Half)", "1/4 (SH)", "1/8 (SH)", "1/16 (SH)"},
+        .tooltip = "Trace and reconstruction resolution of the Order-1 spherical-harmonics GI pyramid. The packed "
+                   "depth+normal pyramid, the SH cone trace and the progressive depth-normal-aware upsample all scale "
+                   "with it; the fused evaluation against the full-resolution normal stays at full resolution. 1/4 is "
+                   "the default. 1/2 costs about 4x the trace pixels and 2x the GI VRAM of 1/4, so use it only when the "
+                   "quarter-res reconstruction is visibly limiting a capture.",
+        .labels = {"1/2 (Slow)", "1/4", "1/8", "1/16"},
+        .is_enabled = wrv_gi_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvGiTemporal",
+        .binding = &falcom_wrv::g_gi_temporal,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "GI Temporal",
+        .section = "GI",
+        .tooltip = "Reprojects the Order-1 SH trace through the game's motion vectors and accumulates it before the "
+                   "upsample. Needs a valid motion field; during loading wipes and resizes it restarts from the current "
+                   "frame instead of reprojecting.",
+        .labels = {"Off", "On"},
         .is_enabled = wrv_gi_row_enabled,
         .is_visible = wrv_visible,
     });
@@ -18902,7 +18946,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "the three directional coefficients as luminance in one RGBA16F plus one RG16F target, which is "
                    "cheaper but collapses opposing coloured bounces into one hue.",
         .labels = {"Color L1 (3 RT)", "Luma L1 (2 RT)"},
-        .is_enabled = wrv_gi_sh_row_enabled,
+        .is_enabled = wrv_gi_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18917,7 +18961,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "skipping 63 of 64 pixels. Min Depth and Max Depth copy the closest or farthest tap with its exact "
                    "normal, tightening thin foreground halos but losing that averaging stability.",
         .labels = {"Average 2x2", "Min Depth", "Max Depth"},
-        .is_enabled = wrv_gi_sh_row_enabled,
+        .is_enabled = wrv_gi_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18932,7 +18976,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .min = 1.f,
         .max = 32.f,
         .format = "%.1f",
-        .is_enabled = wrv_gi_sh_row_enabled,
+        .is_enabled = wrv_gi_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18948,7 +18992,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .min = 0.00001f,
         .max = 0.05f,
         .format = "%.5f",
-        .is_enabled = wrv_gi_sh_row_enabled,
+        .is_enabled = wrv_gi_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18964,7 +19008,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .min = 0.f,
         .max = 1.f,
         .format = "%.2f",
-        .is_enabled = wrv_gi_sh_row_enabled,
+        .is_enabled = wrv_gi_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18979,36 +19023,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "unconvolved coefficients (A1 = 1), which reads brighter with stronger directional contrast; with "
                    "Deringing at 1.00 the widest lobes clamp back toward the irradiance result.",
         .labels = {"Irradiance (Cos A1=2/3)", "Paper Raw (No Conv)"},
-        .is_enabled = wrv_gi_sh_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiRingElevation",
-        .binding = &falcom_wrv::g_gi_ring_elevation,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 50.f,
-        .label = "GI Ring Elevation",
-        .section = "GI",
-        .tooltip = "Elevation of the ring cones above the surface normal, in degrees, for the Full/1/2 hemisphere "
-                   "pipeline. Lower elevations sample the horizon and distant bounce; higher elevations stay close to "
-                   "the normal.",
-        .min = 15.f,
-        .max = 85.f,
-        .format = "%.0f",
-        .is_enabled = wrv_gi_svgf_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiSvgfSpatialEnabled",
-        .binding = &falcom_wrv::g_gi_svgf_spatial_enabled,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "GI Spatial Filter",
-        .section = "GI",
-        .tooltip = "Enables the a-trous spatial filter of the GI SVGF chain. Off keeps temporal accumulation running, so "
-                   "the image stays stable but noisier.",
-        .labels = {"Off", "On"},
-        .is_enabled = wrv_gi_svgf_row_enabled,
+        .is_enabled = wrv_gi_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -19018,68 +19033,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 0.94f,
         .label = "GI History Weight",
         .section = "GI",
-        .tooltip = "Temporal history weight of the GI SVGF chain. Lower reacts faster and is noisier.",
+        .tooltip = "Temporal weight of the SH history. Lower reacts faster and is noisier; the reprojector still "
+                   "raises the weight toward the history length while the accumulation warms up.",
         .min = 0.f,
         .max = 0.98f,
         .format = "%.2f",
-        .is_enabled = wrv_gi_svgf_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiSvgfIterations",
-        .binding = &falcom_wrv::g_gi_svgf_iterations,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 3.f,
-        .label = "GI Iterations",
-        .section = "GI",
-        .tooltip = "A-trous iterations of the GI SVGF chain. The value is compensated for the 1/2 resolution divisor, "
-                   "so it means the same filter footprint at Full and 1/2.",
-        .labels = {"Off", "1", "2", "3", "4"},
-        .is_enabled = wrv_gi_svgf_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiSvgfDepthSigma",
-        .binding = &falcom_wrv::g_gi_svgf_depth_sigma,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 3.f,
-        .label = "GI Depth Sigma",
-        .section = "GI",
-        .tooltip = "Depth-plane sigma of the GI a-trous filter. Larger values filter across slightly more depth "
-                   "variation.",
-        .min = 0.05f,
-        .max = 16.f,
-        .format = "%.2f",
-        .is_enabled = wrv_gi_svgf_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiSvgfNormalPower",
-        .binding = &falcom_wrv::g_gi_svgf_normal_power,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 24.f,
-        .label = "GI Normal Power",
-        .section = "GI",
-        .tooltip = "Exponent of the normal term in the GI a-trous edge stop. Higher values keep normals sharper across "
-                   "the filter.",
-        .min = 0.f,
-        .max = 256.f,
-        .format = "%.0f",
-        .is_enabled = wrv_gi_svgf_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiSvgfLuminanceEdge",
-        .binding = &falcom_wrv::g_gi_svgf_luminance_edge,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 10.f,
-        .label = "GI Luminance Edge",
-        .section = "GI",
-        .tooltip = "Luminance edge-stop sigma of the GI SVGF chain. Lower values preserve bright/dark boundaries.",
-        .min = 0.5f,
-        .max = 64.f,
-        .format = "%.2f",
-        .is_enabled = wrv_gi_svgf_row_enabled,
+        .is_enabled = wrv_gi_temporal_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -19089,26 +19048,26 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 64.f,
         .label = "GI History Length",
         .section = "GI",
-        .tooltip = "Maximum accumulated history length the chain trusts before it stops raising the temporal weight.",
+        .tooltip = "Maximum accumulated SH history length the reprojector trusts before it stops raising the temporal "
+                   "weight.",
         .min = 4.f,
         .max = 128.f,
         .format = "%.0f",
-        .is_enabled = wrv_gi_svgf_row_enabled,
+        .is_enabled = wrv_gi_temporal_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiSvgfRadiusScale",
-        .binding = &falcom_wrv::g_gi_svgf_radius_scale,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .key = "WrvGiShIsFast",
+        .binding = &falcom_wrv::g_gi_sh_isfast,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
         .default_value = 1.f,
-        .label = "GI Filter Radius",
+        .label = "GI IS-FAST Noise",
         .section = "GI",
-        .tooltip = "Pixel step multiplier of the a-trous filter. Higher values cover a wider area with the same iteration "
-                   "count and a coarser result.",
-        .min = 1.f,
-        .max = 4.f,
-        .format = "%dx",
-        .is_enabled = wrv_gi_svgf_row_enabled,
+        .tooltip = "Rotates each SH cone set with the shared IS-FAST noise volume while GI Temporal is reprojecting, so "
+                   "the temporal accumulation averages a different sampling pattern every frame. Without a usable "
+                   "noise texture or motion it keeps the fixed deterministic cone directions.",
+        .labels = {"Off", "On"},
+        .is_enabled = wrv_gi_temporal_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -19118,12 +19077,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 0.2f,
         .label = "GI Depth Reject",
         .section = "GI",
-        .tooltip = "Relative view-distance tolerance of a reprojected GI history tap. Taps further than this lose their "
+        .tooltip = "Relative view-distance tolerance of a reprojected SH history tap. Taps further than this lose their "
                    "history and reset to the current frame.",
         .min = 0.f,
         .max = 4.f,
         .format = "%.2f",
-        .is_enabled = wrv_gi_svgf_row_enabled,
+        .is_enabled = wrv_gi_temporal_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -19133,12 +19092,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 0.f,
         .label = "GI Normal Reject",
         .section = "GI",
-        .tooltip = "Cosine threshold a reprojected history tap must meet against the current normal. 0 accepts every "
+        .tooltip = "Cosine threshold a reprojected SH history tap must meet against the current normal. 0 accepts every "
                    "orientation; values near 1 reject all but nearly identical normals.",
         .min = -1.f,
         .max = 1.f,
         .format = "%.2f",
-        .is_enabled = wrv_gi_svgf_row_enabled,
+        .is_enabled = wrv_gi_temporal_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -19164,6 +19123,20 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "Cone set for the AO trace: Low 3 cones / 8 steps, Mid 4 / 10, High 6 / 12. Higher tiers resolve "
                    "tighter occlusion at a higher GPU cost.",
         .labels = {"Low", "Mid", "High"},
+        .is_enabled = wrv_ao_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvAoIsFast",
+        .binding = &falcom_wrv::g_ao_isfast,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "AO IS-FAST Noise",
+        .section = "AO",
+        .tooltip = "Uses the shared IS-FAST noise volume to rotate the AO cone basis and its per-cone step seed. Off "
+                   "restores the interleaved-gradient sequence. Without a usable noise texture AO keeps the IGN "
+                   "sequence.",
+        .labels = {"Off", "On"},
         .is_enabled = wrv_ao_row_enabled,
         .is_visible = wrv_visible,
     });

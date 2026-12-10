@@ -50,6 +50,7 @@
 #include "../../../../utils/shader.hpp"
 #include "../../../../utils/state.hpp"
 #include "../../extended_shadows_diag.hpp"
+#include "../../frame_queue.hpp"
 #include "../../world/contract/dxbc_patch.hpp"
 #include "../../world/contract/shader_contract.hpp"
 #include "../../world/game_lights.hpp"
@@ -1267,7 +1268,6 @@ inline void PublishSnapshot() {
     census.internal_depth_h = g_runtime_stats.internal_depth_h;
     census.wrv_vram_bytes = g_runtime_stats.wrv_vram_bytes;
     census.wrv_raw_bytes = g_runtime_stats.raw_bytes;
-    census.wrv_svgf_bytes = g_runtime_stats.svgf_bytes;
     census.wrv_ao_denoise_bytes = g_runtime_stats.ao_denoise_bytes;
     census.wrv_sh_pyramid_bytes = g_runtime_stats.sh_pyramid_bytes;
     census.wrv_gi_divisor = g_runtime_stats.gi_divisor;
@@ -1276,6 +1276,10 @@ inline void PublishSnapshot() {
     census.wrv_ao_temporal_active = g_runtime_stats.ao_temporal_active;
     census.wrv_gi_sh_active = g_runtime_stats.gi_sh_active;
     census.wrv_foliage_exclusion = g_runtime_stats.foliage_exclusion;
+    census.wrv_ao_isfast = g_runtime_stats.ao_isfast;
+    census.wrv_gi_sh_isfast = g_runtime_stats.gi_sh_isfast;
+    census.wrv_isfast_noise_bound = g_runtime_stats.isfast_noise_bound;
+    census.lamp_check = g_runtime_stats.lamp_check;
     census.wrv_lighting_bind_state = g_runtime_stats.lighting_bind_state;
     census.wrv_lighting_t51_actual = g_runtime_stats.lighting_t51_actual;
     census.wrv_lighting_t51_expected = g_runtime_stats.lighting_t51_expected;
@@ -1528,11 +1532,6 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     }
     if (producer_ms >= 0.0) {
       internal::g_render.kai_ssgi_producer_gpu_ms = internal::g_render.producer_ms_ema;
-      g_log_ring.Push(internal::g_render.frame, "ssgi",
-                      std::format("producer sample={:.3f}ms ema={:.3f}ms n={} closed_by={} ps=0x{:08X}",
-                                  producer_ms, internal::g_render.producer_ms_ema,
-                                  internal::g_render.producer_samples, internal::g_render.producer_close,
-                                  internal::g_render.producer_close_hash));
     }
   }
 
@@ -1639,6 +1638,13 @@ inline void CopyReportToClipboard(const char* game) {
     text += std::format("[device]\n  api={} adapter='{}' swapchain={}x{} fmt={}\n  depth={}x{} fmt={} inverted={}\n",
                         census.device_api, census.adapter_desc, census.swapchain_w, census.swapchain_h,
                         census.swapchain_fmt, census.depth_w, census.depth_h, census.depth_fmt, census.depth_inverted);
+    const falcom_frame_queue::Status frame_queue = falcom_frame_queue::GetStatus();
+    const std::string frame_queue_state =
+        frame_queue.mode == falcom_frame_queue::Mode::Failed
+            ? std::format("failed(0x{:08X})", static_cast<uint32_t>(frame_queue.result))
+            : std::string(falcom_frame_queue::ModeName(frame_queue.mode));
+    text += std::format("  frame_queue={} game={} state={}\n", frame_queue.current, frame_queue.game,
+                        frame_queue_state);
     text += std::format("[wrv_state]\n  frame={} tier={} ao_mode={} debug_view={} draws_observed={}\n"
                         "  resolution_scaling_g={:.4f},{:.4f}\n",
                         snapshot.frame,
@@ -1654,12 +1660,12 @@ inline void CopyReportToClipboard(const char* game) {
     if (g_diag_enabled.load(std::memory_order_relaxed)) {
       text += std::format("[timings_ms]\n  total={:.3f} frame_gpu={:.3f} voxelize={:.3f} radiance={:.3f} inject={:.3f} "
                           "relight={:.3f} mips={:.3f} internal_res={}x{}\n"
-                          "  diffuse_ao={:.3f} svgf_gi={:.3f} svgf_ao={:.3f} gi_dn={:.3f} gi_sh_trace={:.3f} "
+                          "  diffuse_ao={:.3f} gi_temporal={:.3f} svgf_ao={:.3f} gi_dn={:.3f} gi_sh_trace={:.3f} "
                           "gi_sh_up={:.3f} mat_extract={:.3f} hiz={:.3f} "
                           "sssr={:.3f} dnsr={:.3f} water={:.3f} forward={:.3f}\n",
                           timings.total_ms, snapshot.frame_gpu_ms, timings.voxelize_ms, timings.radiance_ms,
                           timings.inject_ms, timings.relight_ms, timings.mips_ms, census.internal_depth_w,
-                          census.internal_depth_h, timings.diffuse_ao_ms, timings.svgf_gi_ms, timings.svgf_ao_ms,
+                          census.internal_depth_h, timings.diffuse_ao_ms, timings.gi_sh_temporal_ms, timings.svgf_ao_ms,
                           timings.gi_downsample_ms, timings.gi_sh_trace_ms, timings.gi_sh_upsample_ms,
                           timings.mat_extract_ms, timings.hiz_ms, timings.sssr_ms, timings.dnsr_ms, timings.water_ms,
                           timings.forward_ms);
@@ -1701,48 +1707,44 @@ inline void CopyReportToClipboard(const char* game) {
       lamp_records_last16 += std::format("{}{}", index == 0u ? "" : ",", census.lamp_record_last16[index]);
     }
     text += std::format("  lamp_lit_last16={} lamp_records_last16={}\n", lamp_lit_last16, lamp_records_last16);
-    const char* gi_res = census.wrv_gi_divisor == 1u ? "full"
-        : (census.wrv_gi_divisor == 2u ? "1/2"
-        : (census.wrv_gi_divisor == 4u ? "1/4" : (census.wrv_gi_divisor == 8u ? "1/8" : "1/16")));
-    // The pipeline that actually owns GI this frame: the SH chain only exists while it runs, and the SVGF chain owns its
-    // textures only while it is allocated, so neither label can claim a chain that was released.
-    const char* gi_pipeline = census.wrv_gi_sh_active ? "sh" : (census.wrv_svgf_bytes != 0u ? "svgf" : "off");
+    const char* gi_res = census.wrv_gi_divisor == 2u ? "1/2"
+        : (census.wrv_gi_divisor == 4u ? "1/4"
+        : (census.wrv_gi_divisor == 8u ? "1/8" : "1/16"));
     text += std::format("[wrv_m2]\n  ao_mode={} gi_enabled={} gi_quality={} ao_quality={} ao_radius={:.2f}\n"
-                        "  gi_res={} gi_pipeline={} ao_res={} gi_temporal_active={} ao_temporal_active={} "
+                        "  gi_res={} ao_res={} gi_temporal={} gi_temporal_active={} ao_temporal_active={} "
                         "foliage_excl={}\n"
                         "  gi_intensity={:.2f} probe_replace={:.2f} char_gi={:.2f} ao_strength={:.2f} "
                         "ao_sky_weight={:.2f}\n"
-                        "  gi_svgf_history={:.2f} gi_iterations={:.0f} gi_depth_sigma={:.2f} gi_normal_power={:.0f} "
-                        "gi_lum_edge={:.2f} gi_hist_len={:.0f} gi_radius={:.1f} gi_reject={:.2f}/{:.2f}\n"
+                        "  gi_history={:.2f} gi_hist_len={:.0f} gi_reject={:.2f}/{:.2f}\n"
                         "  ao_svgf_history={:.2f} ao_iterations={:.0f} ao_depth_sigma={:.2f} ao_normal_power={:.0f} "
                         "ao_hist_len={:.0f} ao_reject={:.2f}/{:.2f}\n"
                         "  ao_foliage_value={:.2f} gi_aperture={:.2f} ao_aperture={:.2f} ao_falloff={:.2f} "
-                        "ring_elev={:.0f}\n"
+                        "ao_isfast={} gi_sh_isfast={} noise={}\n"
                         "  gi_sh_packing={} gi_downsample={} gi_npow={:.1f} gi_deps={:.5f} gi_dering={:.2f} "
                         "gi_calib={}\n"
-                        "  raw_mb={:.2f} svgf_mb={:.2f} ao_denoise_mb={:.2f} sh_mb={:.2f} vram_mb={:.2f}\n"
+                        "  raw_mb={:.2f} ao_denoise_mb={:.2f} sh_mb={:.2f} vram_mb={:.2f}\n"
                         "  lighting_bind={} t51={}/{} t53={}/{} temporal_block={}\n",
                         g_ao_mode < 0.5f ? "off" : (g_ao_mode < 1.5f ? "hybrid_macro" : "unified"),
                         g_gi_enabled >= 0.5f ? 1u : 0u,
                         static_cast<int>(std::lround(RequestedQuality(g_gi_quality))),
                         static_cast<int>(std::lround(RequestedQuality(g_ao_quality))), g_ao_radius,
-                        gi_res, gi_pipeline,
+                        gi_res,
                         census.wrv_ao_divisor == 1u ? "full" : "half",
+                        g_gi_temporal >= 0.5f ? 1u : 0u,
                         census.wrv_gi_temporal_active ? 1u : 0u,
                         census.wrv_ao_temporal_active ? 1u : 0u, census.wrv_foliage_exclusion ? 1u : 0u,
                         g_gi_intensity, g_probe_replace, g_char_gi_strength, g_ao_strength, g_ao_sky_weight,
-                        g_gi_svgf_history, g_gi_svgf_iterations, g_gi_svgf_depth_sigma, g_gi_svgf_normal_power,
-                        g_gi_svgf_luminance_edge, g_gi_svgf_history_length, g_gi_svgf_radius_scale,
-                        g_gi_svgf_depth_reject, g_gi_svgf_normal_reject, g_ao_svgf_history, g_ao_svgf_iterations,
-                        g_ao_denoise_depth_sigma, g_ao_denoise_normal_power, g_ao_denoise_history_length,
-                        g_ao_denoise_depth_reject, g_ao_denoise_normal_reject, g_ao_foliage_value,
-                        g_gi_cone_aperture_scale, g_ao_cone_aperture_scale, g_ao_falloff_power, g_gi_ring_elevation,
+                        g_gi_svgf_history, g_gi_svgf_history_length, g_gi_svgf_depth_reject, g_gi_svgf_normal_reject,
+                        g_ao_svgf_history, g_ao_svgf_iterations, g_ao_denoise_depth_sigma, g_ao_denoise_normal_power,
+                        g_ao_denoise_history_length, g_ao_denoise_depth_reject, g_ao_denoise_normal_reject,
+                        g_ao_foliage_value, g_gi_cone_aperture_scale, g_ao_cone_aperture_scale, g_ao_falloff_power,
+                        g_ao_isfast >= 0.5f ? 1u : 0u, g_gi_sh_isfast >= 0.5f ? 1u : 0u,
+                        census.wrv_isfast_noise_bound ? "bound" : "missing",
                         g_gi_sh_packing >= 0.5f ? "luma_l1" : "color_l1",
                         static_cast<int>(std::lround(std::clamp(g_gi_downsample_mode, 0.f, 2.f))),
                         g_gi_upscale_normal_power, g_gi_upscale_depth_epsilon, g_gi_sh_deringing,
                         g_gi_sh_calibration >= 0.5f ? "paper_raw" : "irradiance",
                         static_cast<double>(census.wrv_raw_bytes) / (1024.0 * 1024.0),
-                        static_cast<double>(census.wrv_svgf_bytes) / (1024.0 * 1024.0),
                         static_cast<double>(census.wrv_ao_denoise_bytes) / (1024.0 * 1024.0),
                         static_cast<double>(census.wrv_sh_pyramid_bytes) / (1024.0 * 1024.0),
                         static_cast<double>(census.wrv_vram_bytes) / (1024.0 * 1024.0),
@@ -1783,11 +1785,16 @@ inline void CopyReportToClipboard(const char* game) {
                         census.kai_ssgi_producer_close != nullptr ? census.kai_ssgi_producer_close : "none",
                         census.kai_ssgi_producer_close_hash, census.kai_ssgi_t9_width, census.kai_ssgi_t9_height,
                         census.kai_ssgi_t9_format);
-    // M2.4 spike recorder: the flagged present intervals against the average they were measured against, and where that
-    // frame's WRV CPU time went. Observation is only timed with the log on, so it reads 0 in an off report.
-    text += std::format("[wrv_spikes]\n  average_ms={:.3f} spikes={} spikes_cpu_over_2ms={} logged={}\n",
+    // M2.4 spike recorder: the flagged present intervals against the average they were measured against, the last 32
+    // present intervals (oldest first), and where that frame's WRV CPU time went. Observation is only timed with the log
+    // on, so it reads 0 in an off report.
+    std::string recent_ms;
+    for (uint32_t index = 0u; index < census.spikes.recent_count && index < census.spikes.recent_ms.size(); ++index) {
+      recent_ms += std::format("{}{:.1f}", index == 0u ? "" : ",", census.spikes.recent_ms[index]);
+    }
+    text += std::format("[wrv_spikes]\n  average_ms={:.3f} spikes={} spikes_cpu_over_2ms={} logged={}\n  recent_ms={}\n",
                         census.spikes.average_ms, census.spikes.spike_count, census.spikes.spike_cpu_over_2ms,
-                        census.spikes.count);
+                        census.spikes.count, recent_ms);
     for (uint32_t index = 0u; index < census.spikes.count && index < census.spikes.frames.size(); ++index) {
       const WrvSpikeFrame& frame = census.spikes.frames[index];
       text += std::format(
@@ -1797,6 +1804,27 @@ inline void CopyReportToClipboard(const char* game) {
           frame.present_us, frame.lamp_poll_us, frame.reissues_direct, frame.reissues_indirect,
           frame.reissue_triangles, frame.wave_active ? 1u : 0u, frame.origin_stepped ? 1u : 0u,
           frame.lamp_polled ? 1u : 0u);
+    }
+    // M2.5 lamp check: lit records against the light-index tiles that reference them. Report only; the cache is not
+    // touched. `unavailable(<reason>)` names a missing buffer, a stride that does not match the verified layout, or a
+    // buffer over the 16 MB readback cap.
+    text += "[lamp_check]\n";
+    if (!census.lamp_check.available) {
+      text += std::format("  unavailable({})\n", census.lamp_check.unavailable_reason);
+    } else {
+      text += std::format(
+          "  frame={} lit={} referenced={} unref_in={} unref_out={} duplicates={} dup_unref={} highest_lit={} "
+          "highest_ref={}\n",
+          census.lamp_check.frame, census.lamp_check.lit, census.lamp_check.referenced,
+          census.lamp_check.unreferenced_inside, census.lamp_check.unreferenced_outside, census.lamp_check.duplicates,
+          census.lamp_check.duplicates_unreferenced, census.lamp_check.highest_lit,
+          census.lamp_check.highest_referenced);
+      for (uint32_t index = 0u; index < census.lamp_check.line_count && index < census.lamp_check.lines.size();
+           ++index) {
+        const WrvLampCheckEntry& lamp = census.lamp_check.lines[index];
+        text += std::format("  index={} ref={} in_view={} dist={:.2f} radius={:.2f} duplicate_of={}\n", lamp.index,
+                            lamp.referenced, lamp.in_view, lamp.distance, lamp.radius, lamp.duplicate_of);
+      }
     }
     text += "[reasons]\n";
     for (size_t index = 0u; index < census.reason_codes.size(); ++index) {

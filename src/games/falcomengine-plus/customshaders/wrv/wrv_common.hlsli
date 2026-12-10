@@ -51,9 +51,7 @@ cbuffer WrvPass : register(b12)
   int4 wrv_pass_clear_extent; // xyz voxels to clear
   uint4 wrv_pass_flags;       // x debug_view, y depth_inverted, z mip_level/profile, w plane_size/foliage gate
   uint4 wrv_trace_state;      // cone pass: x trace divisor, y foliage exclusion (0/1)
-  float4 wrv_gi_params;       // cone pass: x cone tan_half, y ring cos, z ring sin, w max march distance (m)
   float4 wrv_ao_params;       // cone pass: x radius (m), y falloff power, z foliage value, w cone aperture scale
-  float4 wrv_cone_misc;       // cone pass: x GI cone aperture scale
 };
 
 // Previous-frame face radiance, one stacked Texture3D per face: +X, -X, +Y, -Y, +Z, -Z. Each texel is un-premultiplied

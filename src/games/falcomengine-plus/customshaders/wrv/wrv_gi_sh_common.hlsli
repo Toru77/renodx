@@ -15,13 +15,17 @@
 #ifndef WRV_GI_SH_COMMON_HLSLI
 #define WRV_GI_SH_COMMON_HLSLI
 
+// The temporal pass declares its own b10 cbuffer (WrvGiShTemporal), so it includes this file with the guard defined to
+// reuse the SH packing and octahedral codec without a duplicate register binding.
+#ifndef WRV_GI_SH_NO_CBUFFER
 cbuffer WrvSh : register(b10)
 {
   uint4 sh_dims;       // x dst_w, y dst_h, z src_w, w src_h
-  uint4 sh_flags;      // x flag bits, y cone count, z step count, w profile index (unused)
+  uint4 sh_flags;      // x flag bits, y cone count, z step count, w frame index (IS-FAST)
   float4 sh_trace;     // x cone tan_half, y max march distance (m), z origin normal bias (voxels), w deringing
   float4 sh_upscale;   // x normal power, y depth epsilon, z 1/256 depth normalisation, w unused
 };
+#endif  // WRV_GI_SH_NO_CBUFFER
 
 // Mirrors the kWrvShFlag* bits in wrv_types.hpp.
 static const uint WRV_SH_FLAG_LUMA_L1 = 1u << 0u;
@@ -30,6 +34,7 @@ static const uint WRV_SH_FLAG_DOWNSAMPLE_MASK = 0x6u;
 static const uint WRV_SH_FLAG_PAPER_RAW = 1u << 3u;
 static const uint WRV_SH_FLAG_DEPTH_INVERTED = 1u << 4u;
 static const uint WRV_SH_FLAG_DOWNSAMPLE_FROM_GBUF = 1u << 5u;
+static const uint WRV_SH_FLAG_ISFAST_NOISE = 1u << 6u;
 
 static const float WRV_SH_PI = 3.14159265358979323846;
 
@@ -171,15 +176,17 @@ void WrvShBuildTangentBasis(float3 normal, out float3 tangent, out float3 bitang
   bitangent = float3(b, sign + normal.y * normal.y * a, -normal.y);
 }
 
-// Stratified cosine-hemisphere direction `index` of `count`, fully deterministic (no frame term): the cosine layer is
-// (i + 0.5) / count, whose discrete mean is exactly 0.5 for every count, and the azimuth comes from the Hammersley Van
-// der Corput radical inverse. Nothing here can flicker with the frame index.
-float3 WrvShHammersleyHemisphere(uint index, uint count, float3 normal)
+// Stratified cosine-hemisphere direction `index` of `count`. With `noise = (0.5, 0)` it is fully deterministic: the
+// cosine layer is (i + 0.5) / count, whose discrete mean is exactly 0.5 for every count, and the azimuth comes from the
+// Hammersley Van der Corput radical inverse. With the IS-FAST volume, `.r` shifts the layer and `.g` shifts the azimuth;
+// the layer is clamped so no cone runs along the surface.
+float3 WrvShHammersleyHemisphere(uint index, uint count, float3 normal, float2 noise)
 {
   const float n = float(max(count, 1u));
-  const float cos_theta = (float(index) + 0.5) / n;
+  const float cos_theta = max((float(index) + noise.x) / n, 0.25 / n);
   const float sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
-  const float phi = 2.0 * WRV_SH_PI * (float(reversebits(index)) * 2.3283064365386963e-10);
+  const float phi =
+      2.0 * WRV_SH_PI * frac(float(reversebits(index)) * 2.3283064365386963e-10 + noise.y);
   float3 tangent;
   float3 bitangent;
   WrvShBuildTangentBasis(normal, tangent, bitangent);

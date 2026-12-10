@@ -131,7 +131,7 @@ void main(uint2 p : SV_DispatchThreadID)
     return;
   }
 
-  // M2 views 7..10 read the cone-pass and SVGF outputs directly: no voxel selection and no ray march. A missing
+  // M2 views 7..10 read the SH trace and the AO chain outputs directly: no voxel selection and no ray march. A missing
   // target (its effect is off) reads black rather than the clipmap centre.
   if (view >= kWrvViewGiRaw) {
     float3 value = 0.0;

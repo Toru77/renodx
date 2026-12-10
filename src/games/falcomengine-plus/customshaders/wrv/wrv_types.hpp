@@ -97,7 +97,7 @@ struct alignas(16) WrvClipmapCb {
 static_assert(sizeof(WrvClipmapCb) == 240u, "WrvClipmapCb mirrors cbuffer WrvClipmap at b11");
 
 // b12 WrvPass, shared by every compute pass. The first four rows are the generic pass selectors; the tail carries the
-// M2.1 cone-pass tuning and is unused by the other passes. Per-pass meaning of flags: mips uses flags.z as the mip level
+// AO cone-pass tuning and is unused by the other passes. Per-pass meaning of flags: mips uses flags.z as the mip level
 // and flags.w as the plane size, inject uses flags.z as the profile index and flags.w as the foliage-exclusion gate,
 // the cone pass uses flags.y for depth polarity through wrv_trace_state.
 struct alignas(16) WrvPassCb {
@@ -106,17 +106,15 @@ struct alignas(16) WrvPassCb {
   int32_t clear_extent[4]; // xyz count of voxels to clear
   uint32_t flags[4];       // x debug_view, y depth_inverted, z mip_level/profile, w plane_size/foliage gate
   uint32_t trace_state[4]; // x trace divisor, y foliage exclusion (0/1), z/w unused
-  float gi_params[4];      // x cone tan_half, y ring cos, z ring sin, w max march distance (m)
   float ao_params[4];      // x radius (m), y falloff power, z foliage value, w cone aperture scale
-  float cone_misc[4];      // x GI cone aperture scale, y/z/w unused
 };
-static_assert(sizeof(WrvPassCb) == 128u, "WrvPassCb mirrors cbuffer WrvPass at b12");
+static_assert(sizeof(WrvPassCb) == 96u, "WrvPassCb mirrors cbuffer WrvPass at b12");
 
-// b10 WrvCone: the hemisphere cone pass (wrv_diffuse_ao.cs_5_0.hlsl). Three 16-byte rows.
+// b10 WrvCone: the AO cone pass (wrv_diffuse_ao.cs_5_0.hlsl). Three 16-byte rows.
 struct alignas(16) WrvConeCb {
-  uint32_t dims[4];   // x trace_w, y trace_h, z GI cone count, w GI max steps
+  uint32_t dims[4];   // x trace_w, y trace_h, z/w unused
   float lists[4];     // x AO cone count, y AO max steps, z normal bias (voxels), w game profile index
-  uint32_t flags[4];  // x depth_inverted, y write_gi, z write_ao, w frame_index
+  uint32_t flags[4];  // x depth_inverted, y AO IS-FAST noise (0/1), z write_ao, w frame_index
 };
 static_assert(sizeof(WrvConeCb) == 48u, "WrvConeCb mirrors cbuffer WrvCone at b10");
 
@@ -134,11 +132,20 @@ static_assert(sizeof(WrvAoDenoiseCb) == 64u, "WrvAoDenoiseCb mirrors cbuffer Wrv
 // downsample, the trace, the progressive upsample and the fused final evaluation.
 struct alignas(16) WrvShCb {
   uint32_t dims[4];       // x dst_w, y dst_h, z src_w, w src_h
-  uint32_t flags[4];      // x flag bits (see kWrvShFlag*), y cone count, z step count, w profile index (unused)
+  uint32_t flags[4];      // x flag bits (see kWrvShFlag*), y cone count, z step count, w frame index (IS-FAST)
   float trace[4];         // x cone tan_half, y max march distance (m), z origin normal bias (voxels), w deringing
   float upscale[4];       // x normal power, y depth epsilon, z 1/256 depth normalisation, w unused
 };
 static_assert(sizeof(WrvShCb) == 64u, "WrvShCb mirrors cbuffer WrvSh at b10");
+
+// b10 WrvGiShTemporal: the SH temporal reprojector (wrv_gi_sh_temporal.cs_5_0.hlsl). Four 16-byte rows.
+struct alignas(16) WrvGiShTemporalCb {
+  uint32_t size[4];       // x trace_w, y trace_h, z full_w, w full_h
+  float temporal[4];      // x history weight, y depth rejection, z normal rejection, w history length cap
+  uint32_t state[4];      // x history valid (0/1), y Luma L1 packing (0/1), z trace divisor, w unused
+  float misc[4];          // x dn .r distance scale (256), y/z/w unused
+};
+static_assert(sizeof(WrvGiShTemporalCb) == 64u, "WrvGiShTemporalCb mirrors cbuffer WrvGiShTemporal at b10");
 
 // WrvShCb.flags.x bits. Mirrored by wrv_gi_sh_common.hlsli.
 inline constexpr uint32_t kWrvShFlagLumaL1 = 1u << 0u;
@@ -147,6 +154,7 @@ inline constexpr uint32_t kWrvShFlagDownsampleShift = 1u;
 inline constexpr uint32_t kWrvShFlagPaperRaw = 1u << 3u;        // skip the A1 = 2/3 cosine convolution
 inline constexpr uint32_t kWrvShFlagDepthInverted = 1u << 4u;
 inline constexpr uint32_t kWrvShFlagDownsampleFromGbuf = 1u << 5u;
+inline constexpr uint32_t kWrvShFlagIsFastNoise = 1u << 6u;     // per-texel IS-FAST rotation/seed
 
 // StructuredBuffer<WrvCachedLamp>: the persistent world-space lamp table, independent of the game's per-frame frustum
 // culling. The layout is the game's LightParam reduced to the fields relight needs; see wrv_common.hlsli for the GPU
@@ -172,7 +180,9 @@ inline float g_emissive_bounce_scale = 1.f;
 inline float g_cone_normal_bias = 1.5f;
 inline float g_gi_enabled = 1.f;
 inline float g_gi_quality = 1.f;
-inline float g_gi_resolution = 2.f;   // 0 = Full, 1 = 1/2, 2 = 1/4 (SH), 3 = 1/8 (SH), 4 = 1/16 (SH)
+inline float g_gi_sh_resolution = 1.f;   // 0 = 1/2, 1 = 1/4, 2 = 1/8, 3 = 1/16 (see WrvGiDivisor)
+inline float g_gi_temporal = 1.f;
+inline float g_gi_sh_isfast = 1.f;
 inline float g_gi_intensity = 1.f;
 inline float g_probe_replace = 0.75f;
 inline float g_char_gi_strength = 0.75f;
@@ -185,15 +195,9 @@ inline float g_gi_upscale_normal_power = 10.f;   // paper standard; 4.0 selects 
 inline float g_gi_upscale_depth_epsilon = 0.0001f;
 inline float g_gi_sh_deringing = 1.f;
 inline float g_gi_sh_calibration = 0.f;          // 0 = Irradiance (A1 = 2/3), 1 = Paper Raw (A1 = 1)
-inline float g_gi_ring_elevation = 50.f;  // degrees
-inline float g_gi_svgf_spatial_enabled = 1.f;
+// SH temporal controls. The SH temporal reprojector replaces GI SVGF; these four keys keep their M2 names.
 inline float g_gi_svgf_history = 0.94f;
-inline float g_gi_svgf_iterations = 3.f;
-inline float g_gi_svgf_depth_sigma = 3.f;
-inline float g_gi_svgf_normal_power = 24.f;
-inline float g_gi_svgf_luminance_edge = 10.f;
 inline float g_gi_svgf_history_length = 64.f;
-inline float g_gi_svgf_radius_scale = 1.f;
 inline float g_gi_svgf_depth_reject = 0.2f;
 inline float g_gi_svgf_normal_reject = 0.f;
 inline float g_ao_mode = static_cast<float>(WrvAoMode::HybridMacro);
@@ -203,6 +207,7 @@ inline float g_ao_strength = 1.f;
 inline float g_ao_radius = 3.5f;
 inline float g_ao_falloff_power = 2.f;
 inline float g_ao_cone_aperture_scale = 1.f;
+inline float g_ao_isfast = 1.f;
 inline float g_ao_exclude_foliage = 1.f;
 inline float g_ao_foliage_value = 0.f;
 inline float g_ao_sky_weight = 0.20f;
@@ -259,16 +264,14 @@ inline uint32_t RequestedQuality(float value) {
   return static_cast<uint32_t>(std::clamp(quality, 0, 2));
 }
 
-// Resolution rows keep the label index the widget writes, and the two rows label their order differently:
-//   WrvGiResolution: 0 = Full (Slow), 1 = 1/2 (Half), 2 = 1/4 (SH), 3 = 1/8 (SH), 4 = 1/16 (SH)  (default 2)
-//   WrvAoResolution: 0 = 1/2 (Half), 1 = Full                                                    (default 0)
-// The first two GI rows keep M2.1's hemisphere cone + SVGF path; the SH rows run the M2.2 Order-1 SH pyramid.
+// Resolution rows keep the label index the widget writes:
+//   WrvGiShResolution: 0 = 1/2 (Slow), 1 = 1/4, 2 = 1/8, 3 = 1/16  (default 1)
+//   WrvAoResolution:   0 = 1/2 (Half), 1 = Full                    (default 0)
+// Every GI row runs the M2.2 Order-1 SH pyramid; the divisor is 2 << index, so one level at 1/2.
 inline uint32_t WrvGiDivisor() {
-  const int index = static_cast<int>(std::lround(std::isfinite(g_gi_resolution) ? g_gi_resolution : 0.f));
-  return 1u << static_cast<uint32_t>(std::clamp(index, 0, static_cast<int>(kWrvShMaxLevels)));
+  const int index = static_cast<int>(std::lround(std::isfinite(g_gi_sh_resolution) ? g_gi_sh_resolution : 1.f));
+  return 2u << static_cast<uint32_t>(std::clamp(index, 0, static_cast<int>(kWrvShMaxLevels) - 1));
 }
-// True on the 1/4, 1/8 and 1/16 rows, which replace GI SVGF with the Matos SH chain.
-inline bool WrvGiUsesSh() { return WrvGiDivisor() >= 4u; }
 inline uint32_t WrvAoDivisor() { return g_ao_resolution >= 0.5f ? 1u : 2u; }
 
 // A consumer is active only while a tier runs, so Off stays bit-identical and allocates nothing.
@@ -364,11 +367,11 @@ struct WrvPassTimings {
   float relight_ms = 0.f;
   float mips_ms = 0.f;
   float diffuse_ao_ms = 0.f;
-  float svgf_gi_ms = 0.f;
   float svgf_ao_ms = 0.f;
-  // M2.2 Order-1 SH chain, only measured while a 1/4..1/16 GI row runs.
+  // M2.2 Order-1 SH chain, always the GI pipeline.
   float gi_downsample_ms = 0.f;
   float gi_sh_trace_ms = 0.f;
+  float gi_sh_temporal_ms = 0.f;
   float gi_sh_upsample_ms = 0.f;
   float mat_extract_ms = 0.f;
   float hiz_ms = 0.f;
@@ -397,14 +400,44 @@ struct WrvSpikeFrame {
   bool lamp_polled = false;
 };
 
-// Published with the runtime stats: the present-interval average the recorder compared against, its totals, and the ring
-// of flagged frames (oldest first).
+// Published with the runtime stats: the present-interval average the recorder compared against, its totals, the last
+// 32 present intervals (oldest first) and the ring of flagged frames (oldest first).
 struct WrvSpikeStats {
   double average_ms = 0.0;
   uint64_t spike_count = 0u;
   uint64_t spike_cpu_over_2ms = 0u;
   uint32_t count = 0u;
   std::array<WrvSpikeFrame, 8> frames = {};
+  std::array<float, 32> recent_ms = {};
+  uint32_t recent_count = 0u;
+};
+
+// M2.5 lamp check: one unreferenced or duplicate record listed in the report.
+struct WrvLampCheckEntry {
+  int32_t index = -1;
+  uint32_t referenced = 0u;
+  uint32_t in_view = 0u;
+  float distance = 0.f;
+  float radius = 0.f;
+  int32_t duplicate_of = -1;
+};
+
+// M2.5 lamp check result. `state=unavailable` carries the reason the readback could not be verified (missing t11/t12,
+// unexpected StructureByteStride, or a buffer over 16 MB); the lit cache is never changed by this diagnostic.
+struct WrvLampCheck {
+  bool available = false;
+  std::string unavailable_reason = "not polled";
+  uint64_t frame = 0u;
+  uint32_t lit = 0u;
+  uint32_t referenced = 0u;
+  uint32_t unreferenced_inside = 0u;
+  uint32_t unreferenced_outside = 0u;
+  uint32_t duplicates = 0u;
+  uint32_t duplicates_unreferenced = 0u;
+  int32_t highest_lit = -1;
+  int32_t highest_referenced = -1;
+  uint32_t line_count = 0u;
+  std::array<WrvLampCheckEntry, 16> lines = {};
 };
 
 // WRV M1 runtime snapshot, published once per present under its own lock.
@@ -457,12 +490,14 @@ struct WrvRuntimeStats {
   bool foliage_exclusion = false;
   // M2.2: true while the Order-1 SH chain is the active GI pipeline.
   bool gi_sh_active = false;
-  // GI raw and the slim AO chain are separate allocations: raw_ao targets, the GI SVGF chain (svgf_bytes) and the AO
-  // temporal/filter/upsample chain (ao_denoise_bytes) each report their own footprint. The SH chain has its own count
-  // (sh_pyramid_bytes) and holds no SVGF or raw GI target at all.
+  // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
+  bool ao_isfast = false;
+  bool gi_sh_isfast = false;
+  bool isfast_noise_bound = false;
+  // The slim AO chain and the SH chain report their own footprints. Every GI row is SH now: it owns the depth-normal
+  // pyramid, the SH pyramid and the temporal history, and holds no SVGF or raw GI target at all.
   uint64_t ao_denoise_bytes = 0u;
-  uint64_t raw_bytes = 0u;   // cone targets
-  uint64_t svgf_bytes = 0u;  // GI denoise chain
+  uint64_t raw_bytes = 0u;   // raw AO cone target
   uint64_t sh_pyramid_bytes = 0u;
   WrvReasonCode backend_reason = WrvReasonCode::NONE;
   std::string backend_status = "off";
@@ -470,6 +505,8 @@ struct WrvRuntimeStats {
   WrvPassTimings timings = {};
   // M2.4 spike recorder, always on while a tier is active.
   WrvSpikeStats spikes = {};
+  // M2.5 lamp check, refreshed every 120 frames while the debug log is on.
+  WrvLampCheck lamp_check = {};
 };
 inline WrvRuntimeStats g_runtime_stats;
 
@@ -542,16 +579,19 @@ struct WrvM0Census {
   uint32_t internal_depth_w = 0u;
   uint32_t internal_depth_h = 0u;
   uint64_t wrv_vram_bytes = 0u;
-  uint64_t wrv_raw_bytes = 0u;  // M2 cone targets
-  uint64_t wrv_svgf_bytes = 0u; // M2 GI denoise chain
+  uint64_t wrv_raw_bytes = 0u;  // raw AO cone target
   uint64_t wrv_ao_denoise_bytes = 0u;  // M2.1 slim AO chain
-  uint64_t wrv_sh_pyramid_bytes = 0u;  // M2.2 Order-1 SH pyramid
+  uint64_t wrv_sh_pyramid_bytes = 0u;  // M2.2 Order-1 SH pyramid plus temporal history
   uint32_t wrv_gi_divisor = 2u;
   uint32_t wrv_ao_divisor = 2u;
   bool wrv_gi_temporal_active = false;
   bool wrv_ao_temporal_active = false;
   bool wrv_gi_sh_active = false;
   bool wrv_foliage_exclusion = false;
+  bool wrv_ao_isfast = false;
+  bool wrv_gi_sh_isfast = false;
+  bool wrv_isfast_noise_bound = false;
+  WrvLampCheck lamp_check = {};
   // M2.3: t51/t53 verification at the lighting draw, and the first temporal input that blocked reprojection.
   uint32_t wrv_lighting_bind_state = 0u;
   uint32_t wrv_lighting_t51_actual = 0u;
