@@ -73,7 +73,7 @@ inline constexpr uint64_t kWrvLampTtlMs = 30000u;
 inline constexpr float kWrvLampMergeMeters = 0.05f;
 inline constexpr float kWrvLampBurstMeters = 4.f;
 inline constexpr float kWrvLampWipeMeters = 12.f;
-inline constexpr uint64_t kWrvLampSampleIntervalFrames = 2u;
+inline constexpr uint64_t kWrvLampSampleIntervalFrames = 8u;
 inline constexpr uint32_t kWrvLampBurstFrames = 8u;
 
 // b11 WrvClipmap, mirrored by wrv_common.hlsli. cascade_origin is an integer voxel origin per cascade; world meters are
@@ -378,6 +378,35 @@ struct WrvPassTimings {
   float forward_ms = 0.f;
 };
 
+// M2.4 spike recorder: one flagged frame. CPU times are microseconds from steady_clock; interval_ms and average_ms are
+// the present-to-present interval of that frame and the EMA it was compared against.
+struct WrvSpikeFrame {
+  uint64_t frame = 0u;
+  double interval_ms = 0.0;
+  double average_ms = 0.0;
+  double observe_us = 0.0;
+  double reissue_us = 0.0;
+  double lighting_us = 0.0;
+  double present_us = 0.0;
+  double lamp_poll_us = 0.0;
+  uint32_t reissues_direct = 0u;
+  uint32_t reissues_indirect = 0u;
+  uint64_t reissue_triangles = 0u;
+  bool wave_active = false;
+  bool origin_stepped = false;
+  bool lamp_polled = false;
+};
+
+// Published with the runtime stats: the present-interval average the recorder compared against, its totals, and the ring
+// of flagged frames (oldest first).
+struct WrvSpikeStats {
+  double average_ms = 0.0;
+  uint64_t spike_count = 0u;
+  uint64_t spike_cpu_over_2ms = 0u;
+  uint32_t count = 0u;
+  std::array<WrvSpikeFrame, 8> frames = {};
+};
+
 // WRV M1 runtime snapshot, published once per present under its own lock.
 struct WrvRuntimeStats {
   mutable std::shared_mutex mutex;
@@ -395,6 +424,10 @@ struct WrvRuntimeStats {
   uint32_t lamp_cache_active = 0u;
   // Distinct fixtures the persistent cache holds; active <= map, and a saturated map is the eviction warning.
   uint32_t lamp_cache_map = 0u;
+  // M2.4 lamp diagnostic: the last 16 polls' lit and record counts, oldest first. A count that flips while the camera
+  // stands still is a poll reading the engine's table mid-update or a stale staging copy, not a cache eviction.
+  std::array<uint32_t, 16> lamp_lit_last16 = {};
+  std::array<uint32_t, 16> lamp_record_last16 = {};
   // Per-frame counters, published next to the cumulative totals above.
   uint32_t frame_reissue_direct = 0u;
   uint32_t frame_reissue_indirect = 0u;
@@ -435,6 +468,8 @@ struct WrvRuntimeStats {
   std::string backend_status = "off";
   WrvCaptureSummary capture = {};
   WrvPassTimings timings = {};
+  // M2.4 spike recorder, always on while a tier is active.
+  WrvSpikeStats spikes = {};
 };
 inline WrvRuntimeStats g_runtime_stats;
 
@@ -532,6 +567,9 @@ struct WrvM0Census {
   uint64_t static_shadow_dedup_hits = 0u;
   uint32_t lamp_cache_active = 0u;
   uint32_t lamp_cache_map = 0u;
+  std::array<uint32_t, 16> lamp_lit_last16 = {};
+  std::array<uint32_t, 16> lamp_record_last16 = {};
+  WrvSpikeStats spikes = {};
   uint32_t frame_reissue_direct = 0u;
   uint32_t frame_reissue_indirect = 0u;
   uint32_t frame_cache_hits = 0u;

@@ -77,9 +77,11 @@ void WrvWriteInvalid(uint2 tp)
 // One cosine-hemisphere cone march. Returns the radiance the cone accumulated; `ao_occlusion` and `alpha_out` are the
 // AO distance-limited occupancy and the radiance transmittance the AO/sky terms need. `max_distance` bounds the march
 // (GI reach); 0 keeps the full step budget so the AO term can still report sky visibility past its occlusion radius.
+// `linear_clamp` and `mip_blend` are the sampling switches WrvSampleAnisoFaces takes: the AO set passes 0/0 for one
+// rounded mip and a hard cascade switch, GI keeps the full blend.
 float3 WrvMarchCone(float3 origin, float3 direction, float first_step, uint max_steps, float tan_half, float voxel_c0,
-                    float ao_radius, float falloff_power, float max_distance, out float ao_occlusion,
-                    out float alpha_out)
+                    float ao_radius, float falloff_power, float max_distance, float linear_clamp, float mip_blend,
+                    out float ao_occlusion, out float alpha_out)
 {
   ao_occlusion = 0.0;
   float acc_alpha = 0.0;
@@ -93,7 +95,8 @@ float3 WrvMarchCone(float3 origin, float3 direction, float first_step, uint max_
     uint cascade = 0u;
     bool in_bounds = false;
     const float4 sample =
-        WrvSampleAnisoFaces(sample_world, direction, diameter, 1.0, g_wrv_face_sampler, cascade, in_bounds);
+        WrvSampleAnisoFaces(sample_world, direction, diameter, linear_clamp, g_wrv_face_sampler, cascade, in_bounds,
+                            mip_blend);
     if (!in_bounds) break;
     const float voxel_c = max(wrv_cascade_voxel_size[cascade].x, voxel_c0);
     const float step_length = max(voxel_c, diameter * 0.75);
@@ -199,7 +202,8 @@ void main(uint2 tp : SV_DispatchThreadID)
       float ignition_alpha = 0.0;
       // The AO terms are unused here (radius 0 skips them); gi_max_distance bounds the GI march.
       const float3 radiance = WrvMarchCone(origin, direction, voxel_c0 * (0.75 + 0.5 * jitter), gi_steps, gi_tan_half,
-                                           voxel_c0, 0.0, 1.0, gi_max_distance, ignition_ao, ignition_alpha);
+                                           voxel_c0, 0.0, 1.0, gi_max_distance, 1.0, 1.0, ignition_ao,
+                                           ignition_alpha);
       gi += gi_weight * radiance;
     }
     g_wrv_gi_raw[tp] = float4(WrvClampFp16(gi), 1.0);
@@ -232,6 +236,10 @@ void main(uint2 tp : SV_DispatchThreadID)
     const float ring_cos = cos(ring_elevation);
     float ao = 0.0;
     float sky_vis = 0.0;
+    // Sky visibility is weighted by the cone's elevation against the surface normal, normalised by the weights that were
+    // used: the normal cone of an upward-facing surface counts 1 while its 60..90 degree ring can only see buildings, so
+    // an equal-weight mean under-reports the sky that surface actually sees.
+    float sky_weight_sum = 0.0;
     const float ao_weight = 1.0 / (float)ao_cones;
     [loop]
     for (uint cone = 0u; cone < ao_cones; ++cone) {
@@ -241,12 +249,15 @@ void main(uint2 tp : SV_DispatchThreadID)
       float occlusion = 0.0;
       float alpha = 0.0;
       WrvMarchCone(origin, direction, voxel_c0 * (0.75 + 0.5 * jitter), ao_steps, ao_tan_half, voxel_c0, ao_radius,
-                   falloff_power, 0.0, occlusion, alpha);
+                   falloff_power, 0.0, 0.0, 0.0, occlusion, alpha);
       ao += ao_weight * (1.0 - occlusion);
-      sky_vis += ao_weight * (1.0 - alpha) * smoothstep(-0.05, 0.25, direction.y);
+      const float sky_weight = max(dot(direction, normal), 0.0);
+      sky_vis += sky_weight * (1.0 - alpha) * smoothstep(-0.05, 0.25, direction.y);
+      sky_weight_sum += sky_weight;
     }
+    const float sky_mean = sky_weight_sum > 1e-6 ? sky_vis / sky_weight_sum : 0.0;
     const float ao_out = foliage_marked ? lerp(1.0, saturate(ao), foliage_value) : saturate(ao);
-    const float sky_out = foliage_marked ? lerp(1.0, saturate(sky_vis), foliage_value) : saturate(sky_vis);
+    const float sky_out = foliage_marked ? lerp(1.0, saturate(sky_mean), foliage_value) : saturate(sky_mean);
     g_wrv_ao_raw[tp] = float2(ao_out, sky_out);
   }
 }

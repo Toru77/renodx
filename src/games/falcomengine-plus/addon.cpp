@@ -8442,6 +8442,8 @@ static void OnPushDescriptorsCapture(
   // Sun contact shadows read the depth, MRT normal and scene CBV captured below.
   // Local contact shadows need the lighting captures and VBGI's slots 0-2, 4 and 5 (material index, materials, lamp lists).
   // Frame generation needs the lighting depth and cb_scene captures below.
+  // WRV needs the lighting depth (vertical extent) and cb_scene (camera/sun) captures for its temporal reprojection, so a
+  // WRV tier keeps this body alive even with every other consumer off.
   if (shader_injection.gtvbao_mode < 0.5f
       && !falcom_world::rtxdi::SceneRequested()
       && !falcom_world::rr::RrRequested()
@@ -8451,6 +8453,7 @@ static void OnPushDescriptorsCapture(
       && !wantMotionBlurPush
       && shader_injection.cs_contact_enabled < 0.5f
       && !LocalContactComputeRunning()
+      && falcom_wrv::EffectiveTier() == 0u
       && !falcom_framegen::passthrough::InputsRequested()) {
     return;
   }

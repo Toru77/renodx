@@ -481,6 +481,10 @@ inline uint64_t OverlapKey(ID3D11DeviceContext* context, const DrawCall& call) {
 }
 
 inline void ObserveLightingDraw(ID3D11DeviceContext* context, uint32_t ps_hash, const DrawCall& call) {
+  // The depth dims, the cb_scene readback and the lighting hash are what the WRV image uses (screen sizing, depth
+  // polarity, view-projection for the lamp frustum, camera/sun for the relight constants). The t51..t53 check, the t9
+  // target and the M0 lamp readback only feed the report and the census, so they follow the debug log.
+  const bool diag = g_diag_enabled.load(std::memory_order_relaxed);
   const uint32_t depth_register = g_lighting_depth_register.load(std::memory_order_relaxed);
   if (depth_register != std::numeric_limits<uint32_t>::max()) {
     ID3D11ShaderResourceView* depth_srv = nullptr;
@@ -506,36 +510,38 @@ inline void ObserveLightingDraw(ID3D11DeviceContext* context, uint32_t ps_hash, 
 
   // t51..t53 must be unbound in the game's lighting shader; that is the
   // collision-free A/B guarantee M2 and M3 rely on.
-  std::array<ID3D11ShaderResourceView*, 3> reserved = {};
-  context->PSGetShaderResources(51u, 3u, reserved.data());
   uint32_t free_mask = 0u;
-  for (uint32_t index = 0u; index < reserved.size(); ++index) {
-    if (reserved[index] == nullptr) {
-      free_mask |= (1u << index);
-    } else {
-      reserved[index]->Release();
-    }
-  }
-
-  ID3D11ShaderResourceView* ssgi_srv = nullptr;
-  context->PSGetShaderResources(9u, 1u, &ssgi_srv);
-  if (ssgi_srv != nullptr) {
-    ID3D11Resource* resource = nullptr;
-    ssgi_srv->GetResource(&resource);
-    if (resource != nullptr) {
-      g_render.kai_ssgi_t9_resource = reinterpret_cast<uintptr_t>(resource);
-      D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
-      resource->GetType(&dimension);
-      if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
-        D3D11_TEXTURE2D_DESC desc = {};
-        static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
-        g_render.kai_ssgi_t9_width = desc.Width;
-        g_render.kai_ssgi_t9_height = desc.Height;
-        g_render.kai_ssgi_t9_format = static_cast<uint32_t>(desc.Format);
+  if (diag) {
+    std::array<ID3D11ShaderResourceView*, 3> reserved = {};
+    context->PSGetShaderResources(51u, 3u, reserved.data());
+    for (uint32_t index = 0u; index < reserved.size(); ++index) {
+      if (reserved[index] == nullptr) {
+        free_mask |= (1u << index);
+      } else {
+        reserved[index]->Release();
       }
-      resource->Release();
     }
-    ssgi_srv->Release();
+
+    ID3D11ShaderResourceView* ssgi_srv = nullptr;
+    context->PSGetShaderResources(9u, 1u, &ssgi_srv);
+    if (ssgi_srv != nullptr) {
+      ID3D11Resource* resource = nullptr;
+      ssgi_srv->GetResource(&resource);
+      if (resource != nullptr) {
+        g_render.kai_ssgi_t9_resource = reinterpret_cast<uintptr_t>(resource);
+        D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+        resource->GetType(&dimension);
+        if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+          D3D11_TEXTURE2D_DESC desc = {};
+          static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
+          g_render.kai_ssgi_t9_width = desc.Width;
+          g_render.kai_ssgi_t9_height = desc.Height;
+          g_render.kai_ssgi_t9_format = static_cast<uint32_t>(desc.Format);
+        }
+        resource->Release();
+      }
+      ssgi_srv->Release();
+    }
   }
 
   // cb_scene: projection (float 32), view-projection (float 64), viewInv_g (float 16) and
@@ -575,7 +581,7 @@ inline void ObserveLightingDraw(ID3D11DeviceContext* context, uint32_t ps_hash, 
     if (cb != nullptr) cb->Release();
   }
 
-  if (g_render.frame % LAMP_READBACK_INTERVAL == 0u && g_render.lamp_sample_frame != g_render.frame
+  if (diag && g_render.frame % LAMP_READBACK_INTERVAL == 0u && g_render.lamp_sample_frame != g_render.frame
       && !g_render.lamps_staging.pending) {
     ID3D11ShaderResourceView* lights_srv = nullptr;
     context->PSGetShaderResources(falcom_world::game_lights::kLightingLightsRegister, 1u, &lights_srv);
@@ -616,7 +622,7 @@ inline void ObserveLightingDraw(ID3D11DeviceContext* context, uint32_t ps_hash, 
   }
   g_render.lighting_seen = true;
   g_render.lighting_ps_hash = ps_hash;
-  g_render.free_srv_slots_verified = free_mask;
+  if (diag) g_render.free_srv_slots_verified = free_mask;
   g_render.frame_lighting_draws += 1u;
   (void)call;
 }
@@ -963,132 +969,145 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
   if (context == nullptr || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
 
+  // Only the lighting hash, its depth dims and the cb_scene readback serve the WRV image. Every counter, overlap key,
+  // frustum sample and census block below exists for the report, the log ring or the M0 census, so a diag-off frame
+  // classifies the draw, counts it and dispatches to the observer that keeps the image working.
+  const bool diag = g_diag_enabled.load(std::memory_order_relaxed);
   const uint32_t ps_hash = renodx::utils::state::GetCurrentShaderHash(
       cmd_list, reshade::api::pipeline_stage::pixel_shader);
-  CloseProducerTiming(context, "draw", ps_hash);
-  BeginFrameTiming(context);
+  if (diag) {
+    CloseProducerTiming(context, "draw", ps_hash);
+    BeginFrameTiming(context);
+  }
   g_render.draws_observed += 1u;
 
-  uint64_t vertex_pipeline = 0u;
-  uint64_t pixel_pipeline = 0u;
-  if (auto* shader_state = renodx::utils::shader::GetCurrentState(cmd_list); shader_state != nullptr) {
-    vertex_pipeline = shader_state->stage_states[renodx::utils::shader::VERTEX_INDEX].pipeline.handle;
-    pixel_pipeline = shader_state->stage_states[renodx::utils::shader::PIXEL_INDEX].pipeline.handle;
-  }
-  VertexShaderInfo vertex = {};
-  PixelShaderInfo pixel = {};
-  bool pixel_known = false;
-  {
-    const std::shared_lock lock(g_shaders.mutex);
-    if (const auto found = g_shaders.vertex.find(vertex_pipeline); found != g_shaders.vertex.end()) {
-      vertex = found->second;
+  if (diag) {
+    uint64_t vertex_pipeline = 0u;
+    uint64_t pixel_pipeline = 0u;
+    if (auto* shader_state = renodx::utils::shader::GetCurrentState(cmd_list); shader_state != nullptr) {
+      vertex_pipeline = shader_state->stage_states[renodx::utils::shader::VERTEX_INDEX].pipeline.handle;
+      pixel_pipeline = shader_state->stage_states[renodx::utils::shader::PIXEL_INDEX].pipeline.handle;
     }
-    if (const auto found = g_shaders.pixel.find(pixel_pipeline); found != g_shaders.pixel.end()) {
-      pixel = found->second;
-      pixel_known = true;
-    }
-  }
-  const bool light_view = vertex.view == falcom_world::contract::VsView::Light;
-  const bool camera_view = vertex.view == falcom_world::contract::VsView::Camera;
-  const bool before_lighting = g_render.frame_lighting_draws == 0u;
-
-  std::array<ID3D11RenderTargetView*, 8> rtvs = {};
-  ID3D11DepthStencilView* dsv = nullptr;
-  context->OMGetRenderTargets(static_cast<UINT>(rtvs.size()), rtvs.data(), &dsv);
-  uint32_t rtv_count = 0u;
-  for (auto* rtv : rtvs) {
-    if (rtv != nullptr) rtv_count += 1u;
-  }
-
-  // Shadow passes bind a render target next to the depth view, so the light-view vertex shader is the discriminator.
-  const bool shadow_candidate = dsv != nullptr && (light_view || rtv_count == 0u);
-  const bool gbuffer_draw = dsv != nullptr && camera_view && rtv_count >= 2u;
-  if (shadow_candidate) {
-    g_render.frame_shadow_draws += 1u;
-    if (call.indirect) {
-      g_render.frame_shadow_indirect_draws += 1u;
-    } else if (g_render.shadow_keys.size() < MAX_OVERLAP_KEYS) {
-      if (const uint64_t key = OverlapKey(context, call); key != 0u) g_render.shadow_keys.insert(key);
-    }
-    SampleShadowFrustum(context, dsv, vertex.shadow_cb_slot);
-  } else if (gbuffer_draw) {
-    g_render.frame_gbuffer_draws += 1u;
-    if (call.indirect) {
-      g_render.frame_gbuffer_indirect_draws += 1u;
-    } else if (g_render.gbuffer_keys.size() < MAX_OVERLAP_KEYS) {
-      if (const uint64_t key = OverlapKey(context, call); key != 0u) g_render.gbuffer_keys.insert(key);
-    }
-  }
-
-  // Forward t17: the shader's own reflection decides, not a stale SRV binding, and the block is independent of the
-  // G-buffer block because Kai glass also writes four render targets.
-  const bool known_pass = IsKnownHash(ps_hash, LIGHTING_HASHES) || IsKnownHash(ps_hash, WATER_SSR_HASHES);
-  if (pixel_known && pixel.verdict == falcom_world::contract::ForwardEnvVerdict::ForwardEnv && !known_pass
-      && rtv_count >= 1u) {
-    ID3D11BlendState* blend = nullptr;
-    FLOAT blend_factor[4] = {};
-    UINT sample_mask = 0u;
-    context->OMGetBlendState(&blend, blend_factor, &sample_mask);
-    bool blend_enabled = false;
-    if (blend != nullptr) {
-      D3D11_BLEND_DESC desc = {};
-      blend->GetDesc(&desc);
-      blend_enabled = desc.RenderTarget[0].BlendEnable != FALSE;
-      blend->Release();
-    }
-    g_render.frame_forward_draws += 1u;
-    g_render.frame_forward_shaders[ps_hash] = pixel.computed_flag;
-    g_render.frame_max_rtvs = std::max(g_render.frame_max_rtvs, rtv_count);
-    if (g_render.frame_rt0_fmt == 0u && rtvs[0] != nullptr) {
-      D3D11_RENDER_TARGET_VIEW_DESC desc = {};
-      rtvs[0]->GetDesc(&desc);
-      g_render.frame_rt0_fmt = static_cast<uint32_t>(desc.Format);
-    }
-    if (blend_enabled) {
-      g_render.frame_glass_draws += 1u;
-      // Two-pass glass shows up as blended forward draws on both sides of the water SSR draw.
-      if (g_render.frame_water_draws != 0u) {
-        g_render.frame_post_water_glass += 1u;
-      } else {
-        g_render.frame_pre_water_glass += 1u;
+    VertexShaderInfo vertex = {};
+    PixelShaderInfo pixel = {};
+    bool pixel_known = false;
+    {
+      const std::shared_lock lock(g_shaders.mutex);
+      if (const auto found = g_shaders.vertex.find(vertex_pipeline); found != g_shaders.vertex.end()) {
+        vertex = found->second;
       }
-      if (rtvs[0] != nullptr) {
-        g_render.frame_glass_rt0.insert(reinterpret_cast<uintptr_t>(rtvs[0]));
+      if (const auto found = g_shaders.pixel.find(pixel_pipeline); found != g_shaders.pixel.end()) {
+        pixel = found->second;
+        pixel_known = true;
       }
-    } else {
-      g_render.frame_opaque_draws += 1u;
     }
-    if (!g_render.forward_seen) {
-      g_render.forward_seen = true;
-      g_log_ring.Push(g_render.frame, "forward",
-                      std::format("first forward_env draw ps=0x{:08X} blended={} rtvs={} computed_flag={}", ps_hash,
-                                  blend_enabled, rtv_count, pixel.computed_flag));
-    }
-  }
+    const bool light_view = vertex.view == falcom_world::contract::VsView::Light;
+    const bool camera_view = vertex.view == falcom_world::contract::VsView::Camera;
+    const bool before_lighting = g_render.frame_lighting_draws == 0u;
 
-  // Kai t9 SSGI producer: any draw that writes the resource the lighting shader
-  // samples at t9.
-  if (g_render.kai_ssgi_t9_resource != 0u) {
+    std::array<ID3D11RenderTargetView*, 8> rtvs = {};
+    ID3D11DepthStencilView* dsv = nullptr;
+    context->OMGetRenderTargets(static_cast<UINT>(rtvs.size()), rtvs.data(), &dsv);
+    uint32_t rtv_count = 0u;
     for (auto* rtv : rtvs) {
-      if (rtv == nullptr) continue;
-      ID3D11Resource* resource = nullptr;
-      rtv->GetResource(&resource);
-      if (resource != nullptr) {
-        if (reinterpret_cast<uintptr_t>(resource) == g_render.kai_ssgi_t9_resource) {
-          if (g_render.kai_ssgi_producer_hash == 0u) {
-            g_log_ring.Push(g_render.frame, "ssgi", std::format("t9 producer ps=0x{:08X}", ps_hash));
-          }
-          g_render.kai_ssgi_producer_hash = ps_hash;
-          g_render.frame_producer_draws += 1u;
-          if (g_render.frame_producer_draws == 1u) {
-            g_render.frame_producer_rtv_count = rtv_count;
-            g_render.frame_producer_before_lighting = before_lighting;
-          }
-          BeginProducerTiming(context);
-        }
-        resource->Release();
+      if (rtv != nullptr) rtv_count += 1u;
+    }
+
+    // Shadow passes bind a render target next to the depth view, so the light-view vertex shader is the discriminator.
+    const bool shadow_candidate = dsv != nullptr && (light_view || rtv_count == 0u);
+    const bool gbuffer_draw = dsv != nullptr && camera_view && rtv_count >= 2u;
+    if (shadow_candidate) {
+      g_render.frame_shadow_draws += 1u;
+      if (call.indirect) {
+        g_render.frame_shadow_indirect_draws += 1u;
+      } else if (g_render.shadow_keys.size() < MAX_OVERLAP_KEYS) {
+        if (const uint64_t key = OverlapKey(context, call); key != 0u) g_render.shadow_keys.insert(key);
+      }
+      SampleShadowFrustum(context, dsv, vertex.shadow_cb_slot);
+    } else if (gbuffer_draw) {
+      g_render.frame_gbuffer_draws += 1u;
+      if (call.indirect) {
+        g_render.frame_gbuffer_indirect_draws += 1u;
+      } else if (g_render.gbuffer_keys.size() < MAX_OVERLAP_KEYS) {
+        if (const uint64_t key = OverlapKey(context, call); key != 0u) g_render.gbuffer_keys.insert(key);
       }
     }
+
+    // Forward t17: the shader's own reflection decides, not a stale SRV binding, and the block is independent of the
+    // G-buffer block because Kai glass also writes four render targets.
+    const bool known_pass = IsKnownHash(ps_hash, LIGHTING_HASHES) || IsKnownHash(ps_hash, WATER_SSR_HASHES);
+    if (pixel_known && pixel.verdict == falcom_world::contract::ForwardEnvVerdict::ForwardEnv && !known_pass
+        && rtv_count >= 1u) {
+      ID3D11BlendState* blend = nullptr;
+      FLOAT blend_factor[4] = {};
+      UINT sample_mask = 0u;
+      context->OMGetBlendState(&blend, blend_factor, &sample_mask);
+      bool blend_enabled = false;
+      if (blend != nullptr) {
+        D3D11_BLEND_DESC desc = {};
+        blend->GetDesc(&desc);
+        blend_enabled = desc.RenderTarget[0].BlendEnable != FALSE;
+        blend->Release();
+      }
+      g_render.frame_forward_draws += 1u;
+      g_render.frame_forward_shaders[ps_hash] = pixel.computed_flag;
+      g_render.frame_max_rtvs = std::max(g_render.frame_max_rtvs, rtv_count);
+      if (g_render.frame_rt0_fmt == 0u && rtvs[0] != nullptr) {
+        D3D11_RENDER_TARGET_VIEW_DESC desc = {};
+        rtvs[0]->GetDesc(&desc);
+        g_render.frame_rt0_fmt = static_cast<uint32_t>(desc.Format);
+      }
+      if (blend_enabled) {
+        g_render.frame_glass_draws += 1u;
+        // Two-pass glass shows up as blended forward draws on both sides of the water SSR draw.
+        if (g_render.frame_water_draws != 0u) {
+          g_render.frame_post_water_glass += 1u;
+        } else {
+          g_render.frame_pre_water_glass += 1u;
+        }
+        if (rtvs[0] != nullptr) {
+          g_render.frame_glass_rt0.insert(reinterpret_cast<uintptr_t>(rtvs[0]));
+        }
+      } else {
+        g_render.frame_opaque_draws += 1u;
+      }
+      if (!g_render.forward_seen) {
+        g_render.forward_seen = true;
+        g_log_ring.Push(g_render.frame, "forward",
+                        std::format("first forward_env draw ps=0x{:08X} blended={} rtvs={} computed_flag={}", ps_hash,
+                                    blend_enabled, rtv_count, pixel.computed_flag));
+      }
+    }
+
+    // Kai t9 SSGI producer: any draw that writes the resource the lighting shader
+    // samples at t9.
+    if (g_render.kai_ssgi_t9_resource != 0u) {
+      for (auto* rtv : rtvs) {
+        if (rtv == nullptr) continue;
+        ID3D11Resource* resource = nullptr;
+        rtv->GetResource(&resource);
+        if (resource != nullptr) {
+          if (reinterpret_cast<uintptr_t>(resource) == g_render.kai_ssgi_t9_resource) {
+            if (g_render.kai_ssgi_producer_hash == 0u) {
+              g_log_ring.Push(g_render.frame, "ssgi", std::format("t9 producer ps=0x{:08X}", ps_hash));
+            }
+            g_render.kai_ssgi_producer_hash = ps_hash;
+            g_render.frame_producer_draws += 1u;
+            if (g_render.frame_producer_draws == 1u) {
+              g_render.frame_producer_rtv_count = rtv_count;
+              g_render.frame_producer_before_lighting = before_lighting;
+            }
+            BeginProducerTiming(context);
+          }
+          resource->Release();
+        }
+      }
+    }
+
+    for (auto* rtv : rtvs) {
+      if (rtv != nullptr) rtv->Release();
+    }
+    if (dsv != nullptr) dsv->Release();
   }
 
   if (IsKnownHash(ps_hash, LIGHTING_HASHES)) {
@@ -1096,11 +1115,6 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
   } else if (IsKnownHash(ps_hash, WATER_SSR_HASHES)) {
     ObserveWaterSsrDraw(ps_hash);
   }
-
-  for (auto* rtv : rtvs) {
-    if (rtv != nullptr) rtv->Release();
-  }
-  if (dsv != nullptr) dsv->Release();
 }
 
 // Compute dispatches that write the t9 resource identify the Kai SSGI producer.
@@ -1276,6 +1290,9 @@ inline void PublishSnapshot() {
     census.static_shadow_dedup_hits = g_runtime_stats.static_shadow_dedup_hits;
     census.lamp_cache_active = g_runtime_stats.lamp_cache_active;
     census.lamp_cache_map = g_runtime_stats.lamp_cache_map;
+    census.lamp_lit_last16 = g_runtime_stats.lamp_lit_last16;
+    census.lamp_record_last16 = g_runtime_stats.lamp_record_last16;
+    census.spikes = g_runtime_stats.spikes;
     census.frame_reissue_direct = g_runtime_stats.frame_reissue_direct;
     census.frame_reissue_indirect = g_runtime_stats.frame_reissue_indirect;
     census.frame_cache_hits = g_runtime_stats.frame_cache_hits;
@@ -1474,6 +1491,11 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(immediate->get_native()));  // NOLINT(performance-no-int-to-ptr)
   if (context == nullptr) return;
 
+  // The frame timing poll, the producer poll and the M0 lamp/shadow polls only fill the report; the cb_scene readback is
+  // what the WRV image reads back (depth polarity, view-projection, camera and sun), so it always runs. An open frame
+  // timing query is closed even after the log is turned off, so its slot comes back.
+  const bool diag = g_diag_enabled.load(std::memory_order_relaxed);
+  // Not gated: a producer query opened before the log went off must still be closed, or its slot never comes back.
   internal::CloseProducerTiming(context, "present", internal::g_render.lighting_ps_hash);
   if (internal::g_render.frame_timing_open) {
     for (auto& slot : internal::g_render.timing_slots) {
@@ -1484,37 +1506,41 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
       }
     }
   }
-  for (auto& slot : internal::g_render.timing_slots) {
-    const double milliseconds = internal::QueryTriplePoll(context, &slot);
-    if (milliseconds >= 0.0) {
-      internal::g_render.total_ms =
-          (internal::g_render.total_ms <= 0.f
-               ? static_cast<float>(milliseconds)
-               : internal::g_render.total_ms * 0.9f + static_cast<float>(milliseconds) * 0.1f);
+  if (diag) {
+    for (auto& slot : internal::g_render.timing_slots) {
+      const double milliseconds = internal::QueryTriplePoll(context, &slot);
+      if (milliseconds >= 0.0) {
+        internal::g_render.total_ms =
+            (internal::g_render.total_ms <= 0.f
+                 ? static_cast<float>(milliseconds)
+                 : internal::g_render.total_ms * 0.9f + static_cast<float>(milliseconds) * 0.1f);
+      }
     }
-  }
-  double producer_ms = -1.0;
-  for (auto& slot : internal::g_render.producer_timings) {
-    const double measured = internal::QueryTriplePoll(context, &slot);
-    if (measured < 0.0) continue;
-    producer_ms = measured;
-    internal::g_render.producer_samples += 1u;
-    internal::g_render.producer_ms_ema = internal::g_render.producer_samples == 1u
-        ? static_cast<float>(measured)
-        : internal::g_render.producer_ms_ema * 0.9f + static_cast<float>(measured) * 0.1f;
-  }
-  if (producer_ms >= 0.0) {
-    internal::g_render.kai_ssgi_producer_gpu_ms = internal::g_render.producer_ms_ema;
-    g_log_ring.Push(internal::g_render.frame, "ssgi",
-                    std::format("producer sample={:.3f}ms ema={:.3f}ms n={} closed_by={} ps=0x{:08X}",
-                                producer_ms, internal::g_render.producer_ms_ema,
-                                internal::g_render.producer_samples, internal::g_render.producer_close,
-                                internal::g_render.producer_close_hash));
+    double producer_ms = -1.0;
+    for (auto& slot : internal::g_render.producer_timings) {
+      const double measured = internal::QueryTriplePoll(context, &slot);
+      if (measured < 0.0) continue;
+      producer_ms = measured;
+      internal::g_render.producer_samples += 1u;
+      internal::g_render.producer_ms_ema = internal::g_render.producer_samples == 1u
+          ? static_cast<float>(measured)
+          : internal::g_render.producer_ms_ema * 0.9f + static_cast<float>(measured) * 0.1f;
+    }
+    if (producer_ms >= 0.0) {
+      internal::g_render.kai_ssgi_producer_gpu_ms = internal::g_render.producer_ms_ema;
+      g_log_ring.Push(internal::g_render.frame, "ssgi",
+                      std::format("producer sample={:.3f}ms ema={:.3f}ms n={} closed_by={} ps=0x{:08X}",
+                                  producer_ms, internal::g_render.producer_ms_ema,
+                                  internal::g_render.producer_samples, internal::g_render.producer_close,
+                                  internal::g_render.producer_close_hash));
+    }
   }
 
   internal::PollConstantBufferReadback(context);
-  internal::PollLampReadback(context);
-  internal::PollShadowSamples(context);
+  if (diag) {
+    internal::PollLampReadback(context);
+    internal::PollShadowSamples(context);
+  }
 
   const auto back_buffer = swapchain->get_current_back_buffer();
   const auto desc = device->get_resource_desc(back_buffer);
@@ -1623,17 +1649,23 @@ inline void CopyReportToClipboard(const char* game) {
                         static_cast<uint32_t>(snapshot.debug_view), snapshot.draws_observed,
                         census.resolution_scaling_g, census.resolution_scaling_g_y);
     const WrvPassTimings& timings = snapshot.timings;
-    text += std::format("[timings_ms]\n  total={:.3f} frame_gpu={:.3f} voxelize={:.3f} radiance={:.3f} inject={:.3f} "
-                        "relight={:.3f} mips={:.3f} internal_res={}x{}\n"
-                        "  diffuse_ao={:.3f} svgf_gi={:.3f} svgf_ao={:.3f} gi_dn={:.3f} gi_sh_trace={:.3f} "
-                        "gi_sh_up={:.3f} mat_extract={:.3f} hiz={:.3f} "
-                        "sssr={:.3f} dnsr={:.3f} water={:.3f} forward={:.3f}\n",
-                        timings.total_ms, snapshot.frame_gpu_ms, timings.voxelize_ms, timings.radiance_ms,
-                        timings.inject_ms, timings.relight_ms, timings.mips_ms, census.internal_depth_w,
-                        census.internal_depth_h, timings.diffuse_ao_ms, timings.svgf_gi_ms, timings.svgf_ao_ms,
-                        timings.gi_downsample_ms, timings.gi_sh_trace_ms, timings.gi_sh_upsample_ms,
-                        timings.mat_extract_ms, timings.hiz_ms, timings.sssr_ms, timings.dnsr_ms, timings.water_ms,
-                        timings.forward_ms);
+    // The pass timings are polled only while the debug log is on, so an off report says so instead of printing the last
+    // measurement as if it were current.
+    if (g_diag_enabled.load(std::memory_order_relaxed)) {
+      text += std::format("[timings_ms]\n  total={:.3f} frame_gpu={:.3f} voxelize={:.3f} radiance={:.3f} inject={:.3f} "
+                          "relight={:.3f} mips={:.3f} internal_res={}x{}\n"
+                          "  diffuse_ao={:.3f} svgf_gi={:.3f} svgf_ao={:.3f} gi_dn={:.3f} gi_sh_trace={:.3f} "
+                          "gi_sh_up={:.3f} mat_extract={:.3f} hiz={:.3f} "
+                          "sssr={:.3f} dnsr={:.3f} water={:.3f} forward={:.3f}\n",
+                          timings.total_ms, snapshot.frame_gpu_ms, timings.voxelize_ms, timings.radiance_ms,
+                          timings.inject_ms, timings.relight_ms, timings.mips_ms, census.internal_depth_w,
+                          census.internal_depth_h, timings.diffuse_ao_ms, timings.svgf_gi_ms, timings.svgf_ao_ms,
+                          timings.gi_downsample_ms, timings.gi_sh_trace_ms, timings.gi_sh_upsample_ms,
+                          timings.mat_extract_ms, timings.hiz_ms, timings.sssr_ms, timings.dnsr_ms, timings.water_ms,
+                          timings.forward_ms);
+    } else {
+      text += "[timings_ms]\n  unavailable (turn on WRV Debug Log)\n";
+    }
     text += std::format("[counts]\n  lighting_draws={} water_ssr_draws={} shadow_draws={} gbuffer_draws={} "
                         "forward_t17_draws={}\n",
                         snapshot.lighting_draws, snapshot.water_ssr_draws, snapshot.shadow_draws, snapshot.gbuffer_draws,
@@ -1660,6 +1692,15 @@ inline void CopyReportToClipboard(const char* game) {
                         static_cast<uint32_t>(WrvDebugView::COUNT), census.capture.enqueued, census.capture.saved,
                         census.capture.failed,
                         census.capture.error.empty() ? "none" : census.capture.error.c_str());
+    // M2.4 lamp diagnostic: both rings left to right, oldest poll first. A lit count that swings while the camera stands
+    // still shows here next to the record count the poll parsed.
+    std::string lamp_lit_last16;
+    std::string lamp_records_last16;
+    for (uint32_t index = 0u; index < census.lamp_lit_last16.size(); ++index) {
+      lamp_lit_last16 += std::format("{}{}", index == 0u ? "" : ",", census.lamp_lit_last16[index]);
+      lamp_records_last16 += std::format("{}{}", index == 0u ? "" : ",", census.lamp_record_last16[index]);
+    }
+    text += std::format("  lamp_lit_last16={} lamp_records_last16={}\n", lamp_lit_last16, lamp_records_last16);
     const char* gi_res = census.wrv_gi_divisor == 1u ? "full"
         : (census.wrv_gi_divisor == 2u ? "1/2"
         : (census.wrv_gi_divisor == 4u ? "1/4" : (census.wrv_gi_divisor == 8u ? "1/8" : "1/16")));
@@ -1742,6 +1783,21 @@ inline void CopyReportToClipboard(const char* game) {
                         census.kai_ssgi_producer_close != nullptr ? census.kai_ssgi_producer_close : "none",
                         census.kai_ssgi_producer_close_hash, census.kai_ssgi_t9_width, census.kai_ssgi_t9_height,
                         census.kai_ssgi_t9_format);
+    // M2.4 spike recorder: the flagged present intervals against the average they were measured against, and where that
+    // frame's WRV CPU time went. Observation is only timed with the log on, so it reads 0 in an off report.
+    text += std::format("[wrv_spikes]\n  average_ms={:.3f} spikes={} spikes_cpu_over_2ms={} logged={}\n",
+                        census.spikes.average_ms, census.spikes.spike_count, census.spikes.spike_cpu_over_2ms,
+                        census.spikes.count);
+    for (uint32_t index = 0u; index < census.spikes.count && index < census.spikes.frames.size(); ++index) {
+      const WrvSpikeFrame& frame = census.spikes.frames[index];
+      text += std::format(
+          "  frame={} interval_ms={:.3f} average_ms={:.3f} observe_us={:.0f} reissue_us={:.0f} lighting_us={:.0f} "
+          "present_us={:.0f} lamp_poll_us={:.0f} reissue={}/{}/{} wave={} origin_stepped={} lamp_polled={}\n",
+          frame.frame, frame.interval_ms, frame.average_ms, frame.observe_us, frame.reissue_us, frame.lighting_us,
+          frame.present_us, frame.lamp_poll_us, frame.reissues_direct, frame.reissues_indirect,
+          frame.reissue_triangles, frame.wave_active ? 1u : 0u, frame.origin_stepped ? 1u : 0u,
+          frame.lamp_polled ? 1u : 0u);
+    }
     text += "[reasons]\n";
     for (size_t index = 0u; index < census.reason_codes.size(); ++index) {
       text += std::format("  {}: {}\n", index,

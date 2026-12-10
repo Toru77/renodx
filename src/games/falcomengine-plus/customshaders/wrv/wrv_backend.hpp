@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -70,16 +71,20 @@ inline constexpr uint32_t kPassGiShUpsample = 11u;
 inline constexpr uint32_t kPassCount = 12u;
 
 // Per-frame amortization budget for static voxelizer reissues. A steady camera re-issues nothing because every captured
-// key stays valid for the current clipmap epoch. After an origin step the current epoch's set is re-queued (M1 has no CPU
-// draw bounds, so no narrower invalidation is possible) in waves: a steady wave drains 48 draws / 250k direct triangles
-// per frame, a burst wave (first activation, or a teleport of kWrvLampWipeMeters or more) 96 / 500k. Indirect draws have
+// key stays valid for the running wave's epoch. After an origin step the current epoch's set is re-queued (M1 has no CPU
+// draw bounds, so no narrower invalidation is possible) in waves: a steady wave drains 16 draws / 100k direct triangles
+// per frame, a burst wave (first activation, or a teleport of kWrvLampWipeMeters or more) 32 / 200k. Indirect draws have
 // no CPU-side triangle count, so they are bounded by their own draw cap instead.
-inline constexpr uint32_t kSteadyReissuesPerFrame = 48u;
-inline constexpr uint32_t kSteadyIndirectReissuesPerFrame = 24u;
-inline constexpr uint64_t kSteadyReissueTrianglesPerFrame = 250000u;
-inline constexpr uint32_t kBurstReissuesPerFrame = 96u;
-inline constexpr uint32_t kBurstIndirectReissuesPerFrame = 48u;
-inline constexpr uint64_t kBurstReissueTrianglesPerFrame = 500000u;
+inline constexpr uint32_t kSteadyReissuesPerFrame = 16u;
+inline constexpr uint32_t kSteadyIndirectReissuesPerFrame = 8u;
+inline constexpr uint64_t kSteadyReissueTrianglesPerFrame = 100000u;
+inline constexpr uint32_t kBurstReissuesPerFrame = 32u;
+inline constexpr uint32_t kBurstIndirectReissuesPerFrame = 16u;
+inline constexpr uint64_t kBurstReissueTrianglesPerFrame = 200000u;
+// Upper bound on a wave that still has queued work. A key bakes in constant-buffer and indirect argument offsets, so some
+// draws can miss on every frame and never let a clean frame end the wave; without this bound the epoch would stall and
+// newly exposed bands would never be recaptured while the camera moves.
+inline constexpr uint64_t kRecaptureWaveMaxFrames = 120u;
 // Telemetry only: an indirect draw's real triangle count needs a staging readback of its argument buffer, so the report
 // charges this estimate per indirect reissue and the caps never use it.
 inline constexpr uint64_t kIndirectTriangleEstimate = 6000u;
@@ -97,6 +102,10 @@ struct WrvBackendState {
   int32_t origin[kMaxWrvCascades][3] = {};
   bool origin_valid[kMaxWrvCascades] = {};
   uint64_t clipmap_epoch = 1u;
+  // Epoch the running capture wave has to satisfy. An origin step bumps clipmap_epoch so the next wave re-queues the set,
+  // but a wave already draining keeps its own epoch: its captured keys stay valid, so a camera walking does not restart
+  // the set from the front every time the origin steps.
+  uint64_t capture_wave_epoch = 1u;
   uint64_t vram_bytes = 0u;
   uint64_t frame_index = 0u;
   uint64_t last_seen_frame = std::numeric_limits<uint64_t>::max();
@@ -263,6 +272,9 @@ struct WrvBackendState {
   bool recapture_wave_active = false;
   bool recapture_pending = false;
   bool recapture_burst = false;
+  // Frame the running wave started. A key that changes every frame keeps the wave uncaptured forever, so the wave expires
+  // after kRecaptureWaveMaxFrames instead of waiting for a clean frame that never comes.
+  uint64_t recapture_wave_start_frame = 0u;
   float clipmap_camera[3] = {};
   bool clipmap_camera_valid = false;
 
@@ -343,6 +355,26 @@ struct WrvBackendState {
   uint64_t total_reissue_indirect = 0u;
   uint64_t total_cache_hits = 0u;
   uint64_t total_shadow_dedup = 0u;
+
+  // M2.4 lamp diagnostic: the last 16 polls' lit and record counts, oldest first once published.
+  std::array<uint32_t, 16> lamp_lit_history = {};
+  std::array<uint32_t, 16> lamp_record_history = {};
+  uint32_t lamp_history_next = 0u;
+
+  // M2.4 spike recorder (render thread). The scopes below accumulate into spike_frame during a frame, and present closes
+  // the frame against the present-to-present interval EMA. It stays cheap by timing only the reissue path, the lighting
+  // passes and the present work; the whole draw observation is timed only while the debug log is on.
+  WrvSpikeFrame spike_frame = {};
+  std::array<WrvSpikeFrame, 8> spike_records = {};
+  uint32_t spike_record_next = 0u;
+  uint32_t spike_record_count = 0u;
+  uint64_t spike_intervals = 0u;
+  uint64_t spike_count = 0u;
+  uint64_t spike_cpu_over_2ms = 0u;
+  double spike_average_ms = 0.0;
+  double spike_last_present_ms = 0.0;
+  bool spike_last_present_valid = false;
+  uint32_t spike_tier = 0u;
 };
 
 inline WrvBackendState g_backend;
@@ -378,6 +410,82 @@ using WrvTemporalProvider = WrvTemporalInputs (*)(reshade::api::device* device);
 inline WrvTemporalProvider g_temporal_provider = nullptr;
 
 inline void SetGameProfile(WrvGameProfile profile) { g_game_profile = profile; }
+
+// M2.4 spike recorder scope: adds one scope's CPU microseconds to `target` when the scope ends. Two steady_clock reads,
+// so a scope that would run per observed draw is armed only while the debug log is on; the reissue, lighting and present
+// scopes run once per frame or per reissued draw and stay armed.
+struct SpikeScope {
+  double* target = nullptr;
+  std::chrono::steady_clock::time_point begin = {};
+  explicit SpikeScope(double* microseconds, bool armed = true) : target(armed ? microseconds : nullptr) {
+    if (target != nullptr) begin = std::chrono::steady_clock::now();
+  }
+  SpikeScope(const SpikeScope&) = delete;
+  SpikeScope& operator=(const SpikeScope&) = delete;
+  ~SpikeScope() {
+    if (target == nullptr) return;
+    *target += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count();
+  }
+};
+
+// M2.4 spike recorder, called once per present with the clock read at its entry. The interval is present-to-present; the
+// first 120 intervals only train the 5 % average, an interval above 1 s is a stall (load, debugger, alt-tab) rather than
+// a spike, and a spike frame never trains the average, so one hitch cannot hide the next. The frame's counters are read
+// here because the next frame's draw resets them.
+inline void UpdateSpikeRecorder(WrvBackendState& state, std::chrono::steady_clock::time_point present_begin) {
+  const auto now = std::chrono::steady_clock::now();
+  if (state.tier != state.spike_tier) {
+    state.spike_tier = state.tier;
+    state.spike_frame = {};
+    state.spike_records = {};
+    state.spike_record_next = 0u;
+    state.spike_record_count = 0u;
+    state.spike_intervals = 0u;
+    state.spike_count = 0u;
+    state.spike_cpu_over_2ms = 0u;
+    state.spike_average_ms = 0.0;
+    state.spike_last_present_valid = false;
+  }
+  const double now_ms = std::chrono::duration<double, std::milli>(now.time_since_epoch()).count();
+  WrvSpikeFrame& frame = state.spike_frame;
+  frame.frame = state.frame_index;
+  frame.present_us = std::max(0.0, std::chrono::duration<double, std::micro>(now - present_begin).count()
+                                       - frame.lamp_poll_us);
+  frame.reissues_direct = state.frame_reissues - state.frame_indirect_reissues;
+  frame.reissues_indirect = state.frame_indirect_reissues;
+  frame.reissue_triangles = state.frame_reissue_triangles;
+  frame.wave_active = state.recapture_wave_active;
+  if (!state.spike_last_present_valid) {
+    state.spike_last_present_valid = true;
+    state.spike_last_present_ms = now_ms;
+    state.spike_frame = {};
+    return;
+  }
+  const double interval_ms = now_ms - state.spike_last_present_ms;
+  state.spike_last_present_ms = now_ms;
+  const bool usable = interval_ms > 0.0 && interval_ms <= 1000.0;
+  const bool spike = usable && state.spike_intervals >= 120u && interval_ms > state.spike_average_ms * 1.3;
+  if (usable && !spike) {
+    state.spike_intervals += 1u;
+    state.spike_average_ms = state.spike_average_ms <= 0.0
+        ? interval_ms
+        : state.spike_average_ms * 0.95 + interval_ms * 0.05;
+  }
+  if (spike) {
+    frame.interval_ms = interval_ms;
+    frame.average_ms = state.spike_average_ms;
+    // Observation already contains the reissue, and is only timed with the log on; the larger of the two is the WRV CPU
+    // cost of the frame against the 2 ms threshold. present_us excludes the lamp poll, which is added back here.
+    const double wrv_cpu_us = std::max(frame.observe_us, frame.reissue_us) + frame.lighting_us + frame.present_us
+        + frame.lamp_poll_us;
+    state.spike_count += 1u;
+    if (wrv_cpu_us > 2000.0) state.spike_cpu_over_2ms += 1u;
+    state.spike_records[state.spike_record_next] = frame;
+    state.spike_record_next = (state.spike_record_next + 1u) % state.spike_records.size();
+    if (state.spike_record_count < state.spike_records.size()) state.spike_record_count += 1u;
+  }
+  state.spike_frame = {};
+}
 
 inline void SetShaderFlagTargets(const WrvShaderFlagTargets& targets) { g_flag_targets = targets; }
 
@@ -806,6 +914,8 @@ inline void ReleaseAll(WrvBackendState& state) {
   state.recapture_wave_active = false;
   state.recapture_pending = false;
   state.recapture_burst = false;
+  state.recapture_wave_start_frame = 0u;
+  state.capture_wave_epoch = state.clipmap_epoch;
   state.clipmap_camera_valid = false;
   state.backend_reason = WrvReasonCode::NONE;
   state.backend_status = "off";
@@ -1584,17 +1694,27 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
   bool cascade_moved[kMaxWrvCascades] = {};
   for (uint32_t cascade = 0u; cascade < state.cascade_count; ++cascade) {
     const float voxel = state.voxel_size[cascade];
+    int32_t raw[3];
     int32_t desired[3];
     for (uint32_t axis = 0u; axis < 3u; ++axis) {
       const int32_t center = static_cast<int32_t>(std::floor(camera_pos[axis] / voxel));
-      desired[axis] = SnapToFour(center - static_cast<int32_t>(state.grid[axis]) / 2);
+      raw[axis] = center - static_cast<int32_t>(state.grid[axis]) / 2;
     }
     if (!state.origin_valid[cascade]) {
-      for (uint32_t axis = 0u; axis < 3u; ++axis) state.origin[cascade][axis] = desired[axis];
+      for (uint32_t axis = 0u; axis < 3u; ++axis) {
+        desired[axis] = SnapToFour(raw[axis]);
+        state.origin[cascade][axis] = desired[axis];
+      }
       state.origin_valid[cascade] = true;
       continue;
     }
     for (uint32_t axis = 0u; axis < 3u; ++axis) {
+      // Hysteresis: hold the current origin while the raw window origin stays inside the -2..5 voxel band around it.
+      // Plain snapping switches by one snap unit both ways around every boundary, so a camera hovering on one would step
+      // the clipmap, and start a capture wave, every frame.
+      const int32_t offset = raw[axis] - state.origin[cascade][axis];
+      desired[axis] =
+          (offset >= -2 && offset <= 5) ? state.origin[cascade][axis] : SnapToFour(raw[axis]);
       delta[cascade][axis] = desired[axis] - state.origin[cascade][axis];
       if (delta[cascade][axis] != 0) cascade_moved[cascade] = true;
     }
@@ -1607,6 +1727,7 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
     for (uint32_t axis = 0u; axis < 3u; ++axis) state.origin[cascade][axis] = desired[axis];
   }
   if (!moved && !teleport) return;
+  state.spike_frame.origin_stepped = true;
 
   // Every origin step re-queues the static set for a new epoch. M1 has no CPU-side per-draw world bounds, so it cannot
   // tell which casters touch the newly exposed band; the wave budgets in kSteady*/kBurst* drain the set over several
@@ -1617,6 +1738,8 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
     state.recapture_wave_active = true;
     state.recapture_burst = true;
     state.recapture_pending = false;
+    state.recapture_wave_start_frame = state.frame_index;
+    state.capture_wave_epoch = state.clipmap_epoch;
     // A teleport invalidates every cascade's mips and every sector's coverage at once.
     state.aniso_dirty_mask = (1u << state.cascade_count) - 1u;
     state.octant_last_epoch.fill(0u);
@@ -1624,15 +1747,19 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
     state.octant_clipmap = 0u;
     state.octant_clipmap_reset = true;
   } else if (state.recapture_wave_active) {
+    // The running wave keeps its epoch; this only asks for the next wave.
     state.recapture_pending = true;
   } else {
     state.recapture_wave_active = true;
     state.recapture_burst = false;
     state.recapture_pending = false;
+    state.recapture_wave_start_frame = state.frame_index;
+    state.capture_wave_epoch = state.clipmap_epoch;
   }
-  // Keys captured four epochs ago can never be a hit again, so the map is pruned only once it grows past the cap.
+  // Keys captured four epochs ago can never be a hit again, so the map is pruned only once it grows past the cap. Keys
+  // are stamped with the wave epoch, so the prune measures against that epoch rather than the clipmap step count.
   if (state.captured_epoch.size() > kMaxCapturedEpochEntries) {
-    std::erase_if(state.captured_epoch, [epoch = state.clipmap_epoch](const auto& entry) {
+    std::erase_if(state.captured_epoch, [epoch = state.capture_wave_epoch](const auto& entry) {
       return entry.second + 4u < epoch;
     });
   }
@@ -1738,9 +1865,12 @@ inline void UploadPassConstants(ID3D11DeviceContext* context, const WrvPassCb& p
 }
 
 inline void PassBegin(ID3D11DeviceContext* context, uint32_t pass) {
+  if (!g_diag_enabled.load(std::memory_order_relaxed)) return;
   internal::QueryTripleBegin(context, &g_backend.pass_timings[pass]);
 }
 
+// Never gated: diag may have been turned off between the pair, and an open query must still be closed so its slot is
+// reusable. With no query open this returns immediately.
 inline void PassEnd(ID3D11DeviceContext* context, uint32_t pass) {
   internal::QueryTripleEnd(context, &g_backend.pass_timings[pass]);
 }
@@ -2128,26 +2258,34 @@ inline void PollLampReadback(ID3D11DeviceContext* context) {
     // over the 30 s TTL, fill all 256 slots with a single mover's recent positions. Same-kind entries within 5 cm are
     // folded into this one, carrying last_seen forward so the merged slot keeps the age of the sample it replaces. An
     // entry already stamped by this poll is a different fixture sampled a moment ago, so it is never folded away.
+    // A key the cache already holds cannot be a mover with a new slot, so the scan only runs for a key it does not hold:
+    // the static lamps, which are most of the table, cost one hash lookup each.
     uint64_t last_seen = now;
-    for (auto iterator = state.lamp_map.begin(); iterator != state.lamp_map.end();) {
-      const WrvCachedLamp& existing = iterator->second.lamp;
-      const float dx = existing.pos_radius[0] - record.pos[0];
-      const float dy = existing.pos_radius[1] - record.pos[1];
-      const float dz = existing.pos_radius[2] - record.pos[2];
-      const bool merge = iterator->first != key && ((existing.params[3] > 0.5f) == is_spot)
-          && iterator->second.last_seen_ms != now
-          && dx * dx + dy * dy + dz * dz <= kWrvLampMergeMeters * kWrvLampMergeMeters;
-      if (merge) {
-        last_seen = std::max(last_seen, iterator->second.last_seen_ms);
-        iterator = state.lamp_map.erase(iterator);
-      } else {
-        ++iterator;
+    if (!state.lamp_map.contains(key)) {
+      for (auto iterator = state.lamp_map.begin(); iterator != state.lamp_map.end();) {
+        const WrvCachedLamp& existing = iterator->second.lamp;
+        const float dx = existing.pos_radius[0] - record.pos[0];
+        const float dy = existing.pos_radius[1] - record.pos[1];
+        const float dz = existing.pos_radius[2] - record.pos[2];
+        const bool merge = ((existing.params[3] > 0.5f) == is_spot)
+            && iterator->second.last_seen_ms != now
+            && dx * dx + dy * dy + dz * dz <= kWrvLampMergeMeters * kWrvLampMergeMeters;
+        if (merge) {
+          last_seen = std::max(last_seen, iterator->second.last_seen_ms);
+          iterator = state.lamp_map.erase(iterator);
+        } else {
+          ++iterator;
+        }
       }
     }
     entry.last_seen_ms = last_seen;
     state.lamp_map.insert_or_assign(key, entry);
   }
   state.lamp_last_poll_ms = now;
+  state.lamp_lit_history[state.lamp_history_next] = static_cast<uint32_t>(lit);
+  state.lamp_record_history[state.lamp_history_next] = static_cast<uint32_t>(record_count);
+  state.lamp_history_next = (state.lamp_history_next + 1u) % static_cast<uint32_t>(state.lamp_lit_history.size());
+  state.spike_frame.lamp_polled = true;
 
   if (lit == 0u && state.lamp_lit_samples != 0u) {
     state.lamp_empty_samples += 1u;
@@ -3068,7 +3206,7 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
     return;
   }
   const auto captured = state.captured_epoch.find(key);
-  if (captured != state.captured_epoch.end() && captured->second == state.clipmap_epoch) {
+  if (captured != state.captured_epoch.end() && captured->second == state.capture_wave_epoch) {
     state.frame_cache_hits += 1u;
     state.total_cache_hits += 1u;
     return;
@@ -3109,6 +3247,8 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
     }
     oversized = true;
   }
+  // M2.4: the admitted reissue, admission included. A few per frame, so the two clock reads never matter.
+  const SpikeScope reissue_scope(&state.spike_frame.reissue_us);
   if (!AdmitVoxelizerDraw(context)) return;
 
   ID3D11Buffer* scene_cb = nullptr;
@@ -3119,8 +3259,9 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
 
   // Voxelizer GPU timing: the first admitted reissue of a frame takes a free in-flight slot and starts its disjoint;
   // every reissue then adds a begin/end timestamp pair, so the report reads a real per-frame pass total instead of one
-  // draw's sample.
-  if (state.voxelize_timing_active >= kWrvVoxelizeTimingSlots) {
+  // draw's sample. A slot already started is still filled and closed below, so turning the log off never strands one.
+  if (g_diag_enabled.load(std::memory_order_relaxed)
+      && state.voxelize_timing_active >= kWrvVoxelizeTimingSlots) {
     ID3D11Device* device = nullptr;
     context->GetDevice(&device);
     const D3D11_QUERY_DESC disjoint_desc = {.Query = D3D11_QUERY_TIMESTAMP_DISJOINT, .MiscFlags = 0u};
@@ -3167,7 +3308,7 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
   if (timestamp_begin != nullptr && timestamp_end != nullptr) timing_slot->sample_count += 1u;
   if (scene_cb != nullptr) scene_cb->Release();
 
-  state.captured_epoch.insert_or_assign(key, state.clipmap_epoch);
+  state.captured_epoch.insert_or_assign(key, state.capture_wave_epoch);
   state.frame_reissues += 1u;
   state.frame_reissue_triangles = std::min(state.frame_reissue_triangles + triangles, triangle_cap);
   state.frame_uncaptured_seen += 1u;
@@ -3183,6 +3324,7 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
 inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11DeviceContext* context,
                               uint32_t ps_hash) {
   WrvBackendState& state = g_backend;
+  const SpikeScope lighting_scope(&state.spike_frame.lighting_us);
   if (!IsSupportedLightingHash(g_game_profile, ps_hash) || state.radiance_tex == nullptr
       || state.albedo_tex == nullptr) {
     // Nothing ran and nothing is bound: the lighting shader must see the same zeros the reports print.
@@ -3675,6 +3817,10 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   }
   ID3D11DeviceContext* context = GetImmediateContext(cmd_list);
   if (context == nullptr) return;
+  // M2.4: the whole observation, voxel reissue included, timed only while the debug log is on: two clock reads on every
+  // draw of the frame would otherwise be most of what the recorder measures.
+  const SpikeScope observe_scope(&state.spike_frame.observe_us,
+                                 g_diag_enabled.load(std::memory_order_relaxed));
 
   ID3D11Device* device = nullptr;
   context->GetDevice(&device);
@@ -3704,13 +3850,25 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     state.frame_cache_hits = 0u;
     state.frame_shadow_dedup_hits = 0u;
     state.frame_reissue_triangles = 0u;
-    // A wave is done once a whole frame admitted no uncaptured draw; a wave requested while it ran starts next.
-    if (state.recapture_wave_active && state.frame_uncaptured_seen == 0u) {
+    // A wave is done once a whole frame admitted no uncaptured draw, or once a wave that still has queued work outlives
+    // kRecaptureWaveMaxFrames: a key whose constant-buffer or indirect argument offsets change every frame misses every
+    // frame, so the clean-frame test alone would never let it end and the epoch would stall. A wave requested while one
+    // ran (an origin step, or a cap deferral, which always follows at least one reissue in its frame and so keeps the wave
+    // alive that way) starts here, and takes the clipmap epoch that is current now: keys still stamped with the finished
+    // wave's epoch stay hits while that epoch is unchanged, so a deferral never re-queues the whole set.
+    if (state.recapture_wave_active
+        && (state.frame_uncaptured_seen == 0u
+            || (state.recapture_pending
+                && state.frame_index - state.recapture_wave_start_frame >= kRecaptureWaveMaxFrames))) {
       state.recapture_wave_active = false;
     }
     if (!state.recapture_wave_active && state.recapture_pending) {
       state.recapture_wave_active = true;
       state.recapture_pending = false;
+      // A chained wave is ordinary work, not a teleport: the burst caps belong to the teleport that started the chain.
+      state.recapture_burst = false;
+      state.recapture_wave_start_frame = state.frame_index;
+      state.capture_wave_epoch = state.clipmap_epoch;
     }
     state.frame_uncaptured_seen = 0u;
     ClearFrameOctantMask(context);
@@ -3784,6 +3942,10 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
 inline void PollOctantReadback(ID3D11DeviceContext* context) {
   WrvBackendState& state = g_backend;
   if (state.octant_staging == nullptr) return;
+  // The published mask and its decay feed the report and the debug view's compass, which reads the octant buffer directly
+  // and therefore needs this poll's epoch reset; nothing in the WRV image path reads them. Diag-off frames skip the copy
+  // and the Map, and the next diag-on frame polls again.
+  if (!g_diag_enabled.load(std::memory_order_relaxed) && RequestedDebugView() == 0u) return;
   if (!state.octant_map_pending) {
     const D3D11_BOX box = {.left = 0u, .top = 0u, .front = 0u, .right = 8u, .bottom = 1u, .back = 1u};
     context->CopySubresourceRegion(state.octant_staging, 0u, 0u, 0u, 0u, state.octant_buffer, 0u, &box);
@@ -3901,6 +4063,23 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.static_shadow_dedup_hits = state.total_shadow_dedup;
   g_runtime_stats.lamp_cache_active = state.lamp_upload_count;
   g_runtime_stats.lamp_cache_map = static_cast<uint32_t>(state.lamp_map.size());
+  // M2.4 lamp diagnostic: the ring is published oldest first, so the report reads one left-to-right poll history.
+  for (uint32_t index = 0u; index < g_runtime_stats.lamp_lit_last16.size(); ++index) {
+    const uint32_t source = (state.lamp_history_next + index) % static_cast<uint32_t>(state.lamp_lit_history.size());
+    g_runtime_stats.lamp_lit_last16[index] = state.lamp_lit_history[source];
+    g_runtime_stats.lamp_record_last16[index] = state.lamp_record_history[source];
+  }
+  // M2.4 spike recorder: same ring order, oldest first, only the entries that were filled.
+  g_runtime_stats.spikes.average_ms = state.spike_average_ms;
+  g_runtime_stats.spikes.spike_count = state.spike_count;
+  g_runtime_stats.spikes.spike_cpu_over_2ms = state.spike_cpu_over_2ms;
+  g_runtime_stats.spikes.count = state.spike_record_count;
+  for (uint32_t index = 0u; index < state.spike_record_count; ++index) {
+    const uint32_t oldest =
+        state.spike_record_count < state.spike_records.size() ? 0u : state.spike_record_next;
+    g_runtime_stats.spikes.frames[index] =
+        state.spike_records[(oldest + index) % static_cast<uint32_t>(state.spike_records.size())];
+  }
   g_runtime_stats.frame_reissue_direct = state.frame_reissues - state.frame_indirect_reissues;
   g_runtime_stats.frame_reissue_indirect = state.frame_indirect_reissues;
   g_runtime_stats.frame_cache_hits = state.frame_cache_hits;
@@ -3988,12 +4167,14 @@ inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* cmd_list, resha
 
 inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
                       const reshade::api::rect*, const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
+  // M2.4: the spike recorder closes the frame here, including the tier-off frame so a switch back to Off resets it.
+  const std::chrono::steady_clock::time_point present_begin = std::chrono::steady_clock::now();
+  WrvBackendState& state = g_backend;
   // The debug-view capture runs before the tier gate: a cold capture starts from Off and needs the swapchain readback
   // even while WRV has released every resource. It also runs before ReShade draws its overlay, so the PNGs stay clean.
-  capture::OnPresent(queue, swapchain, g_backend.recapture_wave_active || g_backend.recapture_pending,
+  capture::OnPresent(queue, swapchain, state.recapture_wave_active || state.recapture_pending,
                      internal::g_render.frame);
   if (DesiredTier() == 0u) {
-    WrvBackendState& state = g_backend;
     if ((state.t53_bound || state.t51_bound) && queue != nullptr) {
       if (auto* immediate = queue->get_immediate_command_list(); immediate != nullptr) {
         auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(immediate->get_native()));  // NOLINT(performance-no-int-to-ptr)
@@ -4012,10 +4193,10 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     WriteFlag(g_flag_targets.gi_bound, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
+    UpdateSpikeRecorder(state, present_begin);
     PublishRuntimeStats();
     return;
   }
-  WrvBackendState& state = g_backend;
   auto* immediate = queue != nullptr ? queue->get_immediate_command_list() : nullptr;
   auto* context = immediate != nullptr
       ? reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(immediate->get_native()))  // NOLINT(performance-no-int-to-ptr)
@@ -4026,7 +4207,9 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     UnbindGi(context);
     UnbindDebug(context);
   }
+  const bool diag = g_diag_enabled.load(std::memory_order_relaxed);
   if (context != nullptr && state.tier != 0u) {
+    // An open voxelizer slot is always closed, whether or not the log is still on, or its timestamp ring would be lost.
     if (state.voxelize_timing_active < kWrvVoxelizeTimingSlots) {
       WrvBackendState::VoxelizeTimingSlot& slot = state.voxelize_timings[state.voxelize_timing_active];
       context->End(slot.disjoint);
@@ -4038,13 +4221,23 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
       state.timings.voxelize_ms *= 0.9f;
       if (state.timings.voxelize_ms < 0.0005f) state.timings.voxelize_ms = 0.f;
     }
+    // The lamp poll is timed separately because it is the one present cost the spike recorder must be able to attribute
+    // on its own: a cache parse of the whole lit table is invisible inside the present total.
+    const auto lamp_poll_begin = std::chrono::steady_clock::now();
     PollLampReadback(context);
+    state.spike_frame.lamp_poll_us +=
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - lamp_poll_begin).count();
+    // PollOctantReadback decides for itself: the report needs it with the log on, the debug view's compass reads the
+    // octant buffer directly and needs it while a view is selected.
     PollOctantReadback(context);
-    PollPassTimings(context);
-    PollVoxelizeTimings(context);
+    if (diag) {
+      PollPassTimings(context);
+      PollVoxelizeTimings(context);
+    }
   }
   // A requested tier whose resources never came up (unsupported game or a failed creation) still publishes, with
   // tier 0 plus the latched backend_reason/backend_status, instead of silently looking like Off.
+  UpdateSpikeRecorder(state, present_begin);
   PublishRuntimeStats();
 }
 

@@ -309,8 +309,13 @@ inline float4 WrvDirectionalFacesTrilinear(float3 world_pos, uint cascade, float
 
 // Anisotropic mip interpolation for one cascade: the footprint-selected mip and, when the fractional LOD is more than
 // 0.05, the next one, blended linearly. Below that fraction the second mip costs four extra samples for a sub-5% change.
-inline float4 WrvSampleAnisoCascade(float3 world_pos, uint cascade, float3 direction, float lod, SamplerState samp)
+// `mip_blend` 0 replaces the pair with the single rounded footprint mip, which halves the face samples of a cone step.
+inline float4 WrvSampleAnisoCascade(float3 world_pos, uint cascade, float3 direction, float lod, float mip_blend,
+                                    SamplerState samp)
 {
+  if (mip_blend <= 0.0) {
+    return WrvDirectionalFacesTrilinear(world_pos, cascade, direction, (uint)round(lod), samp);
+  }
   const uint mip0 = (uint)floor(lod);
   const uint mip1 = min(mip0 + 1u, WRV_ANISO_MIP_COUNT - 1u);
   const float blend = frac(lod);
@@ -368,12 +373,14 @@ inline uint WrvSelectConeCascade(float3 world, float cone_diameter, out int3 win
 
 // Anisotropic six-face lookup for the WRV cone march. `world_pos` is the point along the cone, `ray_dir` the cone
 // direction, `cone_diameter` its footprint in meters and `linear_clamp` the maximum cross-cascade blend (1 = the full
-// 2..4 voxel shell fade, 0 = a hard cascade switch). Returns un-premultiplied radiance in .rgb and direction-weighted
-// coverage in .a; `in_bounds` is false once the point has left every cascade. `out_cascade` is the cascade the finest
-// sample was taken from, so the caller does not re-run the selection for its step size. The six faces are the t10..t15
-// globals, sampled with `samp` (linear XY, point Z, wrap XY, clamp Z).
+// 2..4 voxel shell fade, 0 = a hard cascade switch). `mip_blend` is the same switch for the mip pair: 1 samples the two
+// footprint mips and lerps them, 0 takes the single rounded mip. Returns un-premultiplied radiance in .rgb and
+// direction-weighted coverage in .a; `in_bounds` is false once the point has left every cascade. `out_cascade` is the
+// cascade the finest sample was taken from, so the caller does not re-run the selection for its step size. The six faces
+// are the t10..t15 globals, sampled with `samp` (linear XY, point Z, wrap XY, clamp Z).
 inline float4 WrvSampleAnisoFaces(float3 world_pos, float3 ray_dir, float cone_diameter, float linear_clamp,
-                                  SamplerState samp, out uint out_cascade, out bool in_bounds)
+                                  SamplerState samp, out uint out_cascade, out bool in_bounds,
+                                  float mip_blend = 1.0)
 {
   out_cascade = 0u;
   in_bounds = false;
@@ -388,7 +395,7 @@ inline float4 WrvSampleAnisoFaces(float3 world_pos, float3 ray_dir, float cone_d
   const float voxel = max(wrv_cascade_voxel_size[cascade].x, 1e-4);
   const float lod =
       clamp(log2(max(cone_diameter / voxel, 1.0)), 0.0, (float)(WRV_ANISO_MIP_COUNT - 1u));
-  float4 sample = WrvSampleAnisoCascade(world_pos, cascade, direction, lod, samp);
+  float4 sample = WrvSampleAnisoCascade(world_pos, cascade, direction, lod, mip_blend, samp);
   // A cone leaving the fine cascade's interior fades into the next coarser one over the outer shell, so an orbit does
   // not pop where the finest resolving cascade changes.
   const float blend = min(saturate((4.0 - border_voxels) * 0.5), saturate(linear_clamp));
@@ -397,7 +404,7 @@ inline float4 WrvSampleAnisoFaces(float3 world_pos, float3 ray_dir, float cone_d
     const float coarser_voxel = max(wrv_cascade_voxel_size[coarser].x, 1e-4);
     const float coarser_lod = clamp(log2(max(cone_diameter / coarser_voxel, 1.0)), 0.0,
                                     (float)(WRV_ANISO_MIP_COUNT - 1u));
-    sample = lerp(sample, WrvSampleAnisoCascade(world_pos, coarser, direction, coarser_lod, samp), blend);
+    sample = lerp(sample, WrvSampleAnisoCascade(world_pos, coarser, direction, coarser_lod, mip_blend, samp), blend);
   }
   return sample;
 }
