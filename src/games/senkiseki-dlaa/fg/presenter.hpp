@@ -28,12 +28,17 @@
 
 #include "../../../utils/directx.hpp"
 
+#include "./report.hpp"
+
 namespace senkiseki3::fg {
 
 inline constexpr uint32_t PRESENT_BUFFER_COUNT = 3u;
 // CLSID_D3D12DeviceFactory from d3d12.h, spelled out so neither dxguid.lib nor INITGUID is needed.
 inline constexpr GUID D3D12_DEVICE_FACTORY_CLSID = {0x114863bf, 0xc386, 0x4aee, {0xb3, 0x9d, 0x8f, 0x0b, 0xbb, 0x06, 0x29, 0x55}};
 inline constexpr wchar_t CHILD_WINDOW_CLASS[] = L"SenkisekiFgPresenter";
+inline constexpr wchar_t CHILD_WINDOW_CREATE_MESSAGE[] = L"SenkisekiFgCreateChild";
+// A failed request is sticky and the game's window thread can be busy for seconds while loading, so the timeout is long.
+inline constexpr uint64_t CHILD_WINDOW_REQUEST_TIMEOUT_MS = 10000u;
 
 // "Presenter test" in the panel. 0 = off, 1 = present through the presenter without generating frames.
 inline float g_mode = 0.f;
@@ -232,16 +237,21 @@ inline HRESULT OpenSharedFrame(HANDLE texture_handle, HANDLE fence_handle, Prese
 
 // Copies source (the texture shared from D3D11) into the current back buffer and presents it. The GPU waits for the
 // D3D11 side's signal of shared_fence_value. The shared texture stays in COMMON and is promoted to COPY_SOURCE
-// implicitly. Returns the Present status or the first failure.
+// implicitly. Returns the Present status or the first failure. timing (optional) receives the back buffer wait and the
+// Present call.
 inline HRESULT PresentSharedFrame(ID3D12Resource* source, uint64_t shared_fence_value, UINT sync_interval, bool tearing,
-                                  Presenter* presenter) {
+                                  Presenter* presenter, FrameTiming* timing) {
   const UINT back_buffer_index = presenter->swapchain->GetCurrentBackBufferIndex();
+  const uint64_t wait_start = (timing != nullptr) ? CounterNow() : 0u;
   // The allocator of this back buffer may still be in use by a frame the GPU has not finished.
   if (presenter->frame_fence->GetCompletedValue() < presenter->allocator_fence_values[back_buffer_index]) {
     const HRESULT wait_hr = presenter->frame_fence->SetEventOnCompletion(presenter->allocator_fence_values[back_buffer_index],
                                                                         presenter->frame_event.get());
     if (FAILED(wait_hr)) return wait_hr;
     WaitForSingleObject(presenter->frame_event.get(), INFINITE);
+  }
+  if (timing != nullptr) {
+    timing->back_buffer_wait = CounterNow() - wait_start;
   }
   Microsoft::WRL::ComPtr<ID3D12Resource> back_buffer;
   HRESULT hr = presenter->swapchain->GetBuffer(back_buffer_index, IID_PPV_ARGS(back_buffer.GetAddressOf()));
@@ -270,7 +280,11 @@ inline HRESULT PresentSharedFrame(ID3D12Resource* source, uint64_t shared_fence_
   presenter->queue->ExecuteCommandLists(1u, command_lists);
   const UINT present_flags =
       ((sync_interval == 0u && tearing && presenter->allow_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0u);
+  const uint64_t present_start = (timing != nullptr) ? CounterNow() : 0u;
   hr = presenter->swapchain->Present(sync_interval, present_flags);
+  if (timing != nullptr) {
+    timing->present_call = CounterNow() - present_start;
+  }
   if (FAILED(hr)) return hr;
   presenter->frame_fence_value += 1u;
   presenter->allocator_fence_values[back_buffer_index] = presenter->frame_fence_value;
@@ -293,7 +307,7 @@ enum class Reason : uint8_t {
   UNSUPPORTED_COLOR_SPACE,
   UNSUPPORTED_FORMAT,
   EXCLUSIVE_FULLSCREEN,
-  NOT_WINDOW_THREAD,
+  WAITING_FOR_WINDOW,
   DEVICE_FAILED,
   PRESENTER_DEVICE_WRAPPED,
   WINDOW_FAILED,
@@ -302,7 +316,7 @@ enum class Reason : uint8_t {
   PRESENT_FAILED,
 };
 
-// Read by the status line and by the once-per-change log line.
+// Read by the status line and by the debug log's reason events.
 inline const char* ReasonName(Reason reason) {
   switch (reason) {
     case Reason::OFF: return "off";
@@ -311,7 +325,7 @@ inline const char* ReasonName(Reason reason) {
     case Reason::UNSUPPORTED_COLOR_SPACE: return "unsupported colour space";
     case Reason::UNSUPPORTED_FORMAT: return "unsupported format";
     case Reason::EXCLUSIVE_FULLSCREEN: return "exclusive fullscreen";
-    case Reason::NOT_WINDOW_THREAD: return "not the window thread";
+    case Reason::WAITING_FOR_WINDOW: return "waiting for the game window thread";
     case Reason::DEVICE_FAILED: return "device failed";
     case Reason::PRESENTER_DEVICE_WRAPPED: return "presenter device wrapped by ReShade";
     case Reason::WINDOW_FAILED: return "child window failed";
@@ -321,6 +335,21 @@ inline const char* ReasonName(Reason reason) {
   }
   return "unknown";
 }
+
+// The game's side of the current frame, for the debug log. It outlives the presenter: while the presenter is waiting for
+// the child window, blocked or failed, this is the only game state the report has. Refreshed only while the Debug Log is
+// on, and left alone by TeardownSwapchain.
+struct GameFrameSnapshot {
+  HWND game_hwnd = nullptr;
+  uint32_t game_window_thread_id = 0u;
+  uint32_t present_thread_id = 0u;
+  RECT client_rect = {};
+  bool exclusive_fullscreen = false;
+  uint32_t back_buffer_width = 0u;
+  uint32_t back_buffer_height = 0u;
+  DXGI_FORMAT back_buffer_format = DXGI_FORMAT_UNKNOWN;
+  reshade::api::color_space color_space = reshade::api::color_space::unknown;
+};
 
 struct State {
   std::shared_mutex mutex;
@@ -354,6 +383,12 @@ struct State {
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   uint64_t presented_frames = 0u;
+  // Snapshot of the game's present state, for the debug log only (see GameFrameSnapshot).
+  GameFrameSnapshot game_snapshot;
+  DXGI_SWAP_CHAIN_DESC game_swapchain_desc = {};
+  bool game_swapchain_desc_valid = false;
+  // Re-derived every frame where the skip is armed; the game swapchain keeps its redirected vtable across a teardown.
+  bool present_redirected = false;
   // The game's last native Present pacing, recorded by the native Present hooks. reshade_present runs before the same
   // frame's native Present, so the presenter uses the previous frame's values; until one is recorded it presents without
   // a sync interval and tears only if its swapchain allows it.
@@ -367,7 +402,6 @@ struct State {
   // retried every frame.
   bool failed = false;
   Reason reason = Reason::OFF;
-  Reason logged_reason = Reason::OFF;
   uint32_t last_hr = 0u;
   std::string failure;
   std::string present_hook_failure;
@@ -376,7 +410,7 @@ struct State {
 // Called before the frame's first D3D11 write to the shared texture. Swaps in the spare set, then makes the D3D11 queue
 // wait for the presenter's release of it (two presents ago), issuing the wait only when the fence has not passed
 // already. Caller holds the mutex.
-inline void AcquireFrameSlot(State* state) {
+inline void AcquireFrameSlot(State* state, bool recording) {
   if (state->slot_frame == state->presented_frames) return;
   state->slot_frame = state->presented_frames;
   std::swap(state->shared.texture, state->shared_spare_texture);
@@ -393,6 +427,9 @@ inline void AcquireFrameSlot(State* state) {
       && SUCCEEDED(state->presenter.frame_fence->SetEventOnCompletion(state->release_value, state->slot_event.get()))
       && WaitForSingleObject(state->slot_event.get(), 1000u) == WAIT_OBJECT_0;
   if (released) return;
+  if (recording) {
+    g_report.slot_timeouts.fetch_add(1u, std::memory_order_relaxed);
+  }
   state->context11->Wait(state->consumed_fence11.Get(), state->release_value);
 }
 
@@ -409,6 +446,130 @@ inline LRESULT CALLBACK ChildWindowProc(HWND hwnd, UINT message, WPARAM w_param,
       break;
   }
   return DefWindowProcW(hwnd, message, w_param, l_param);
+}
+
+// CS3 presents on a render thread that does not own its window, and that thread never pumps messages: a window created
+// there could not be resized or destroyed. The present thread posts a request and a WH_GETMESSAGE hook on the game
+// window's thread creates the window inside that thread's message loop. The request has its own lock because the window
+// thread must never take g_state.mutex; the only lock order is g_state.mutex then this one.
+struct ChildWindowRequest {
+  std::shared_mutex mutex;
+  // Set under the mutex; also read without it by the mode-off path so a pending request is not left behind.
+  std::atomic<bool> pending{false};
+  // Request token: a mismatch means the request was cancelled.
+  uint32_t id = 0u;
+  HWND parent = nullptr;
+  uint32_t width = 0u;
+  uint32_t height = 0u;
+  HWND result = nullptr;
+  uint32_t error = 0u;
+  bool done = false;
+  HHOOK hook = nullptr;
+  uint64_t start_tick = 0u;
+};
+
+inline ChildWindowRequest g_child_window_request;
+
+inline UINT ChildWindowCreateMessage() {
+  static const UINT message = RegisterWindowMessageW(CHILD_WINDOW_CREATE_MESSAGE);
+  return message;
+}
+
+// Runs on the game window's thread inside its message loop. Never takes g_state.mutex and never holds the request lock
+// across a window call.
+inline LRESULT CALLBACK ChildWindowCreateHookProc(int code, WPARAM w_param, LPARAM l_param) {
+  if (code == HC_ACTION && w_param == PM_REMOVE) {
+    const auto* message = reinterpret_cast<const MSG*>(l_param);  // NOLINT(performance-no-int-to-ptr)
+    if (message != nullptr && message->message == ChildWindowCreateMessage()) {
+      uint32_t request_id = 0u;
+      HWND parent = nullptr;
+      uint32_t width = 0u;
+      uint32_t height = 0u;
+      bool matches = false;
+      {
+        const std::shared_lock lock(g_child_window_request.mutex);
+        const ChildWindowRequest& request = g_child_window_request;
+        matches = request.pending.load(std::memory_order_relaxed)
+                  && request.id == static_cast<uint32_t>(message->wParam) && request.parent == message->hwnd;
+        request_id = request.id;
+        parent = request.parent;
+        width = request.width;
+        height = request.height;
+      }
+      if (matches) {
+        static const HMODULE window_module = [] {
+          HMODULE module = nullptr;
+          GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             reinterpret_cast<LPCWSTR>(&ChildWindowProc), &module);
+          const WNDCLASSEXW window_class = {
+              .cbSize = sizeof(WNDCLASSEXW),
+              .style = 0u,
+              .lpfnWndProc = ChildWindowProc,
+              .cbClsExtra = 0,
+              .cbWndExtra = 0,
+              .hInstance = module,
+              .hIcon = nullptr,
+              .hCursor = nullptr,
+              .hbrBackground = nullptr,
+              .lpszMenuName = nullptr,
+              .lpszClassName = CHILD_WINDOW_CLASS,
+              .hIconSm = nullptr,
+          };
+          RegisterClassExW(&window_class);
+          return module;
+        }();
+        const HWND child = CreateWindowExW(WS_EX_NOPARENTNOTIFY, CHILD_WINDOW_CLASS, L"",
+                                           WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_CLIPSIBLINGS, 0, 0,
+                                           static_cast<int>(width), static_cast<int>(height), parent, nullptr,
+                                           window_module, nullptr);
+        const uint32_t error = (child != nullptr) ? 0u : GetLastError();
+        bool adopted = false;
+        {
+          const std::unique_lock lock(g_child_window_request.mutex);
+          ChildWindowRequest& request = g_child_window_request;
+          if (request.pending.load(std::memory_order_relaxed) && request.id == request_id) {
+            request.result = child;
+            request.error = error;
+            request.done = true;
+            adopted = true;
+          }
+        }
+        if (!adopted && child != nullptr) {
+          DestroyWindow(child);
+        }
+        if (adopted) {
+          RecordEvent("child window created hwnd=%p error=%u", reinterpret_cast<void*>(child), error);
+        }
+      }
+    }
+  }
+  return CallNextHookEx(nullptr, code, w_param, l_param);
+}
+
+// Cancels the pending request (if any): the id bump makes a hook that is still inside CreateWindowExW destroy the
+// window it created, and a window already created but never adopted is closed by the game's own message loop.
+inline void CancelChildWindowRequest() {
+  HHOOK hook = nullptr;
+  HWND unadopted = nullptr;
+  {
+    const std::unique_lock lock(g_child_window_request.mutex);
+    ChildWindowRequest& request = g_child_window_request;
+    request.id += 1u;
+    request.pending.store(false, std::memory_order_relaxed);
+    request.done = false;
+    hook = request.hook;
+    unadopted = request.result;
+    request.hook = nullptr;
+    request.result = nullptr;
+    request.error = 0u;
+    request.parent = nullptr;
+  }
+  if (hook != nullptr) {
+    UnhookWindowsHookEx(hook);
+  }
+  if (unadopted != nullptr) {
+    PostMessageW(unadopted, WM_CLOSE, 0u, 0);
+  }
 }
 
 // The game's own swapchain is covered by the presenter window. For every frame the presenter showed, its DXGI Present
@@ -439,7 +600,15 @@ inline HRESULT STDMETHODCALLTYPE OnNativePresent(IDXGISwapChain* swapchain, UINT
   g_state.game_sync_interval.store(sync_interval, std::memory_order_relaxed);
   g_state.game_tearing.store((flags & DXGI_PRESENT_ALLOW_TEARING) != 0u, std::memory_order_relaxed);
   g_state.game_present_recorded.store(true, std::memory_order_relaxed);
-  if (SkipGamePresent(swapchain, flags)) return g_skipped_present_result.load(std::memory_order_relaxed);
+  if (SkipGamePresent(swapchain, flags)) {
+    if (DebugLogOn()) {
+      g_report.native_skipped.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return g_skipped_present_result.load(std::memory_order_relaxed);
+  }
+  if (DebugLogOn()) {
+    g_report.native_passed.fetch_add(1u, std::memory_order_relaxed);
+  }
   return g_native_present(swapchain, sync_interval, flags);
 }
 
@@ -448,12 +617,21 @@ inline HRESULT STDMETHODCALLTYPE OnNativePresent1(IDXGISwapChain1* swapchain, UI
   g_state.game_sync_interval.store(sync_interval, std::memory_order_relaxed);
   g_state.game_tearing.store((flags & DXGI_PRESENT_ALLOW_TEARING) != 0u, std::memory_order_relaxed);
   g_state.game_present_recorded.store(true, std::memory_order_relaxed);
-  if (SkipGamePresent(swapchain, flags)) return g_skipped_present_result.load(std::memory_order_relaxed);
+  if (SkipGamePresent(swapchain, flags)) {
+    if (DebugLogOn()) {
+      g_report.native_skipped.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return g_skipped_present_result.load(std::memory_order_relaxed);
+  }
+  if (DebugLogOn()) {
+    g_report.native_passed.fetch_add(1u, std::memory_order_relaxed);
+  }
   return g_native_present1(swapchain, sync_interval, flags, parameters);
 }
 
 // Releases everything tied to one game swapchain. The presenter device and queue stay (see State).
 inline void TeardownSwapchain(State* state) {
+  const bool had_presenter = state->presenter.swapchain != nullptr || state->child_hwnd != nullptr;
   if (state->presenter.swapchain != nullptr) {
     WaitPresenterIdle(&state->presenter);
   }
@@ -483,6 +661,11 @@ inline void TeardownSwapchain(State* state) {
   state->width = 0u;
   state->height = 0u;
   state->format = DXGI_FORMAT_UNKNOWN;
+  state->game_swapchain_desc_valid = false;
+  CancelChildWindowRequest();
+  if (had_presenter) {
+    RecordEvent("presenter swapchain torn down");
+  }
 }
 
 // destroy_swapchain fires before ResizeBuffers and before the final release; the presenter rebuilds on the next present.
@@ -509,13 +692,33 @@ inline void OnPresent(reshade::api::command_queue* /*queue*/, reshade::api::swap
 inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   // A skip is armed only by this frame's successful presenter present (below); anything earlier fails open.
   g_skip_present_of.store(nullptr, std::memory_order_relaxed);
+  FrameReport frame_report;
+  frame_report.enabled = DebugReportTick();
+  if (frame_report.enabled) {
+    frame_report.start_tick = CounterNow();
+  }
+  // Records the state change (and only a change) into the debug log's event ring.
+  const auto set_reason = [](Reason reason, HRESULT hr) {
+    const bool changed = g_state.reason != reason || g_state.last_hr != static_cast<uint32_t>(hr);
+    g_state.reason = reason;
+    g_state.last_hr = static_cast<uint32_t>(hr);
+    g_state.failure = g_state.presenter.failure;
+    if (!changed) {
+      return;
+    }
+    RecordEvent("reason: %s hr=0x%08x game back buffer %ux%u format=%u presenter color_space=%u%s%s", ReasonName(reason),
+                static_cast<uint32_t>(hr), g_state.game_snapshot.back_buffer_width, g_state.game_snapshot.back_buffer_height,
+                static_cast<uint32_t>(g_state.game_snapshot.back_buffer_format), static_cast<uint32_t>(g_state.color_space),
+                g_state.failure.empty() ? "" : " failure=", g_state.failure.c_str());
+  };
   if (g_mode < 0.5f) {
     const std::unique_lock lock(g_state.mutex);
-    if (g_state.child_hwnd != nullptr || g_state.presenter.swapchain != nullptr) {
+    if (g_state.child_hwnd != nullptr || g_state.presenter.swapchain != nullptr
+        || g_child_window_request.pending.load(std::memory_order_relaxed)) {
       TeardownSwapchain(&g_state);
     }
     g_state.failed = false;
-    g_state.reason = Reason::OFF;
+    set_reason(Reason::OFF, S_OK);
     return;
   }
   // Lock rule: every ReShade API call happens before the lock; under it only native D3D11/D3D12/DXGI and window calls.
@@ -552,8 +755,6 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   if (is_d3d11) {
     game_swapchain->GetFullscreenState(&exclusive_fullscreen, nullptr);
   }
-  // The child window must be created and destroyed on the game window's thread.
-  const bool on_window_thread = GetWindowThreadProcessId(game_hwnd, nullptr) == GetCurrentThreadId();
   const bool minimized = IsIconic(game_hwnd) != FALSE;
   RECT client_rect = {};
   GetClientRect(game_hwnd, &client_rect);
@@ -561,6 +762,20 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   const uint32_t height = back_buffer_desc.texture.height;
 
   const std::unique_lock lock(g_state.mutex);
+  // Filled before every early return below, so the report shows the game's side even while the presenter is not running.
+  if (frame_report.enabled) {
+    g_state.game_snapshot = {
+        .game_hwnd = game_hwnd,
+        .game_window_thread_id = GetWindowThreadProcessId(game_hwnd, nullptr),
+        .present_thread_id = GetCurrentThreadId(),
+        .client_rect = client_rect,
+        .exclusive_fullscreen = exclusive_fullscreen != FALSE,
+        .back_buffer_width = width,
+        .back_buffer_height = height,
+        .back_buffer_format = static_cast<DXGI_FORMAT>(back_buffer_desc.texture.format),
+        .color_space = g_state.game_color_space,
+    };
+  }
   // No present event seen for this swapchain yet (first frame after creation): wait one frame for its colour space.
   if (g_state.color_space_swapchain != game_swapchain) return;
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
@@ -577,22 +792,10 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       // sRGB and unknown present as SDR.
       break;
   }
-  const auto set_reason = [](Reason reason, HRESULT hr) {
-    g_state.reason = reason;
-    g_state.last_hr = static_cast<uint32_t>(hr);
-    g_state.failure = g_state.presenter.failure;
-    if (reason == g_state.logged_reason) return;
-    g_state.logged_reason = reason;
-    char line[384];
-    snprintf(line, sizeof(line), "[DLAA] [fg] presenter %s hr=0x%08x %ux%u format=%u color_space=%u failure=%s",
-             ReasonName(reason), static_cast<uint32_t>(hr), g_state.width, g_state.height,
-             static_cast<uint32_t>(g_state.format), static_cast<uint32_t>(g_state.color_space), g_state.failure.c_str());
-    reshade::log::message(reshade::log::level::info, line);
-  };
   const auto fail = [&](Reason reason, HRESULT hr) {
+    set_reason(reason, hr);
     TeardownSwapchain(&g_state);
     g_state.failed = true;
-    set_reason(reason, hr);
   };
   if (g_state.failed) return;
   Reason blocked = Reason::PRESENTING;
@@ -604,12 +807,10 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     blocked = Reason::UNSUPPORTED_FORMAT;
   } else if (exclusive_fullscreen != FALSE) {
     blocked = Reason::EXCLUSIVE_FULLSCREEN;
-  } else if (!on_window_thread) {
-    blocked = Reason::NOT_WINDOW_THREAD;
   }
   if (blocked != Reason::PRESENTING) {
-    TeardownSwapchain(&g_state);
     set_reason(blocked, S_OK);
+    TeardownSwapchain(&g_state);
     return;
   }
   if (minimized) return;
@@ -619,7 +820,10 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
                                  && g_state.height == height && g_state.format == format
                                  && g_state.color_space == color_space;
   if (!mirrors_swapchain) {
-    TeardownSwapchain(&g_state);
+    // A pending window request is not a presenter to tear down: TeardownSwapchain would cancel it every frame.
+    if (g_state.presenter.swapchain != nullptr || g_state.child_hwnd != nullptr) {
+      TeardownSwapchain(&g_state);
+    }
     if (g_state.presenter.device == nullptr) {
       Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
       Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
@@ -681,33 +885,115 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
         return;
       }
     }
-    static const HMODULE window_module = [] {
-      HMODULE module = nullptr;
-      GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                         reinterpret_cast<LPCWSTR>(&ChildWindowProc), &module);
-      const WNDCLASSEXW window_class = {
-          .cbSize = sizeof(WNDCLASSEXW),
-          .style = 0u,
-          .lpfnWndProc = ChildWindowProc,
-          .cbClsExtra = 0,
-          .cbWndExtra = 0,
-          .hInstance = module,
-          .hIcon = nullptr,
-          .hCursor = nullptr,
-          .hbrBackground = nullptr,
-          .lpszMenuName = nullptr,
-          .lpszClassName = CHILD_WINDOW_CLASS,
-          .hIconSm = nullptr,
-      };
-      RegisterClassExW(&window_class);
-      return module;
-    }();
-    g_state.child_hwnd = CreateWindowExW(WS_EX_NOPARENTNOTIFY, CHILD_WINDOW_CLASS, L"",
-                                         WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_CLIPSIBLINGS, 0, 0, client_rect.right,
-                                         client_rect.bottom, game_hwnd, nullptr, window_module, nullptr);
     if (g_state.child_hwnd == nullptr) {
-      fail(Reason::WINDOW_FAILED, HRESULT_FROM_WIN32(GetLastError()));
-      return;
+      // Adopt the window the game window's thread created (see ChildWindowCreateHookProc), or ask for one.
+      HWND created = nullptr;
+      uint32_t creation_error = 0u;
+      HHOOK completed_hook = nullptr;
+      bool cancelled = false;
+      bool timed_out = false;
+      bool waiting = false;
+      bool stale_parent = false;
+      {
+        const std::unique_lock request_lock(g_child_window_request.mutex);
+        ChildWindowRequest& request = g_child_window_request;
+        if (request.pending.load(std::memory_order_relaxed) && request.done) {
+          created = request.result;
+          creation_error = request.error;
+          completed_hook = request.hook;
+          stale_parent = request.parent != game_hwnd;
+          request.pending.store(false, std::memory_order_relaxed);
+          request.done = false;
+          request.result = nullptr;
+          request.parent = nullptr;
+          request.hook = nullptr;
+        } else if (request.pending.load(std::memory_order_relaxed)) {
+          timed_out = GetTickCount64() - request.start_tick > CHILD_WINDOW_REQUEST_TIMEOUT_MS;
+          cancelled = timed_out || request.parent != game_hwnd;
+          waiting = !cancelled;
+        }
+      }
+      if (completed_hook != nullptr) {
+        UnhookWindowsHookEx(completed_hook);
+      }
+      if (stale_parent) {
+        // Created for a previous game window: close it (its owner is the game window's thread) and ask again below.
+        if (created != nullptr) {
+          PostMessageW(created, WM_CLOSE, 0u, 0);
+        }
+        created = nullptr;
+        creation_error = 0u;
+      }
+      if (cancelled) {
+        CancelChildWindowRequest();
+      }
+      if (waiting) {
+        set_reason(Reason::WAITING_FOR_WINDOW, S_OK);
+        return;
+      }
+      if (timed_out) {
+        RecordEvent("child window request timed out");
+        fail(Reason::WINDOW_FAILED, HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+        return;
+      }
+      if (creation_error != 0u) {
+        fail(Reason::WINDOW_FAILED, HRESULT_FROM_WIN32(creation_error));
+        return;
+      }
+      if (created != nullptr && IsWindow(created) == FALSE) {
+        // Created by the window thread but already gone. The handle is dead and may be recycled, so it is not messaged.
+        created = nullptr;
+      }
+      if (created != nullptr) {
+        g_state.child_hwnd = created;
+        RecordEvent("child window adopted hwnd=%p", reinterpret_cast<void*>(created));
+      } else {
+        uint32_t request_id = 0u;
+        {
+          const std::unique_lock request_lock(g_child_window_request.mutex);
+          ChildWindowRequest& request = g_child_window_request;
+          request.id += 1u;
+          request_id = request.id;
+          request.parent = game_hwnd;
+          request.width = static_cast<uint32_t>(client_rect.right);
+          request.height = static_cast<uint32_t>(client_rect.bottom);
+          request.result = nullptr;
+          request.error = 0u;
+          request.done = false;
+          request.start_tick = GetTickCount64();
+          request.hook = nullptr;
+          request.pending.store(true, std::memory_order_relaxed);
+        }
+        // The game window's thread calls the hook into this module: pin it before the first request.
+        HMODULE own_module = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(&ChildWindowCreateHookProc), &own_module);
+        HHOOK hook = SetWindowsHookExW(WH_GETMESSAGE, ChildWindowCreateHookProc, nullptr,
+                                       GetWindowThreadProcessId(game_hwnd, nullptr));
+        DWORD error = ERROR_SUCCESS;
+        if (hook == nullptr) {
+          error = GetLastError();
+        } else {
+          // No cancel can interleave while g_state.mutex is held, so the hook always belongs to this request.
+          const std::unique_lock request_lock(g_child_window_request.mutex);
+          g_child_window_request.hook = hook;
+        }
+        if (error == ERROR_SUCCESS) {
+          RecordEvent("child window requested id=%u %ux%u", request_id, static_cast<uint32_t>(client_rect.right),
+                      static_cast<uint32_t>(client_rect.bottom));
+          if (PostMessageW(game_hwnd, ChildWindowCreateMessage(), static_cast<WPARAM>(request_id), 0) == FALSE) {
+            error = GetLastError();
+          }
+        }
+        if (error != ERROR_SUCCESS) {
+          CancelChildWindowRequest();
+          fail(Reason::WINDOW_FAILED, HRESULT_FROM_WIN32(error));
+          return;
+        }
+        // This frame presents natively; the next frame adopts the window.
+        set_reason(Reason::WAITING_FOR_WINDOW, S_OK);
+        return;
+      }
     }
     HRESULT hr = CreatePresenterSwapchain(g_state.factory.Get(), g_state.child_hwnd, width, height, format, color_space,
                                           &g_state.presenter);
@@ -738,12 +1024,25 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
     g_state.height = height;
     g_state.format = format;
     g_state.color_space = color_space;
+    g_state.presenter.failure.clear();
+    DXGI_SWAP_CHAIN_DESC game_desc = {};
+    if (SUCCEEDED(game_swapchain->GetDesc(&game_desc))) {
+      g_state.game_swapchain_desc = game_desc;
+      g_state.game_swapchain_desc_valid = true;
+    }
+    if (frame_report.enabled) {
+      g_report.swapchain_builds.fetch_add(1u, std::memory_order_relaxed);
+    }
+    RecordEvent("swapchain built %ux%u format=%u color_space=%u", width, height, static_cast<uint32_t>(format),
+                static_cast<uint32_t>(color_space));
   }
   // The child follows the game's client area; DXGI stretches the presenter swapchain to it as it does the game's own.
+  // The window belongs to the game window's thread, so the move must not wait for it.
   RECT child_rect = {};
   GetClientRect(g_state.child_hwnd, &child_rect);
   if (child_rect.right != client_rect.right || child_rect.bottom != client_rect.bottom) {
-    SetWindowPos(g_state.child_hwnd, nullptr, 0, 0, client_rect.right, client_rect.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(g_state.child_hwnd, nullptr, 0, 0, client_rect.right, client_rect.bottom,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
   }
   // The presenter shows the frame at the game's own pacing. This runs before the frame's native Present, so it uses the
   // pacing the game asked for its previous Present; before one is recorded it presents unsynced and tears only if the
@@ -753,16 +1052,24 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   const bool game_tearing = !game_present_recorded || g_state.game_tearing.load(std::memory_order_relaxed);
   g_state.back_buffer11 = back_buffer11;
   // The frame uses the set the presenter released two presents ago.
-  AcquireFrameSlot(&g_state);
+  const uint64_t slot_start = frame_report.enabled ? CounterNow() : 0u;
+  AcquireFrameSlot(&g_state, frame_report.enabled);
+  if (frame_report.enabled) {
+    frame_report.timing.slot_wait = CounterNow() - slot_start;
+  }
+  const uint64_t copy_start = frame_report.enabled ? CounterNow() : 0u;
   g_state.context11->CopyResource(g_state.shared.texture.Get(), back_buffer11);
   g_state.shared.fence_value += 1u;
   HRESULT present_hr = g_state.context11->Signal(g_state.shared.fence.Get(), g_state.shared.fence_value);
   g_state.context11->Flush();
+  if (frame_report.enabled) {
+    frame_report.timing.copy_signal = CounterNow() - copy_start;
+  }
   // A later milestone hands a generated frame to the presenter here; without a backend it shows the copied frame.
   ID3D12Resource* const present_source = g_state.presenter.shared_texture.Get();
   if (SUCCEEDED(present_hr)) {
     present_hr = PresentSharedFrame(present_source, g_state.shared.fence_value, game_sync_interval, game_tearing,
-                                    &g_state.presenter);
+                                    &g_state.presenter, frame_report.enabled ? &frame_report.timing : nullptr);
   }
   if (FAILED(present_hr)) {
     fail(Reason::PRESENT_FAILED, present_hr);
@@ -803,18 +1110,23 @@ inline void OnReShadePresent(reshade::api::effect_runtime* runtime) {
       g_native_present1 = original_present1;
       *reinterpret_cast<void***>(game_swapchain) = vtable_copy->data();
       g_game_vtables.push_back(std::move(vtable_copy));
-      reshade::log::message(reshade::log::level::info, "[DLAA] [fg] game swapchain present redirected (own vtable copy)");
+      RecordEvent("game swapchain present redirected (own vtable copy)");
     }
     if (!g_state.present_hook_failure.empty()) {
-      const std::string line = "[DLAA] [fg] game swapchain present not redirected: " + g_state.present_hook_failure;
-      reshade::log::message(reshade::log::level::warning, line.c_str());
+      RecordEvent("game swapchain present not redirected: %s", g_state.present_hook_failure.c_str());
     }
   }
-  if ((*reinterpret_cast<void***>(game_swapchain))[8] == reinterpret_cast<void*>(&OnNativePresent)) {
+  const bool present_redirected =
+      (*reinterpret_cast<void***>(game_swapchain))[8] == reinterpret_cast<void*>(&OnNativePresent);
+  g_state.present_redirected = present_redirected;
+  if (present_redirected) {
     g_skipped_present_result.store(present_hr, std::memory_order_relaxed);
     g_skip_present_of.store(game_swapchain, std::memory_order_relaxed);
   }
   g_state.presented_frames += 1u;
+  if (frame_report.enabled) {
+    g_report.presenter_frames.fetch_add(1u, std::memory_order_relaxed);
+  }
   set_reason(Reason::PRESENTING, S_OK);
 }
 
@@ -838,9 +1150,117 @@ inline std::string StatusText() {
              g_state.width, g_state.height, g_state.present_sync_interval, (g_state.present_tearing ? " tearing" : ""));
     return line;
   }
+  if (g_state.reason == Reason::WAITING_FOR_WINDOW) {
+    return "Waiting for the game window thread (child window)";
+  }
   snprintf(line, sizeof(line), "Unavailable: %s hr=0x%08x %s", ReasonName(g_state.reason), g_state.last_hr,
            g_state.failure.c_str());
   return line;
+}
+
+// Text shown under the status line and copied by Copy Report: one builder for both, and nothing is built while the
+// Debug Log is off.
+inline std::string ReportText() {
+  if (!DebugLogOn()) return {};
+  std::string report;
+  char line[384];
+  snprintf(line, sizeof(line), "Senkiseki DLAA frame generation report\naddon built %s %s\n", __DATE__, __TIME__);
+  report += line;
+  snprintf(line, sizeof(line), "fg mode: %s\n", g_mode > 0.5f ? "Presenter test" : "Off");
+  report += line;
+  report += "status: ";
+  report += StatusText();
+  report += '\n';
+  const std::shared_lock lock(g_state.mutex);
+  snprintf(line, sizeof(line), "reason: %s hr=0x%08x failed=%s\n", ReasonName(g_state.reason), g_state.last_hr,
+           g_state.failed ? "yes" : "no");
+  report += line;
+  if (!g_state.failure.empty()) {
+    report += "failure: " + g_state.failure + '\n';
+  }
+  snprintf(line, sizeof(line), "game hwnd=%p thread=%u; present thread=%u; child hwnd=%p\n",
+           reinterpret_cast<void*>(g_state.game_snapshot.game_hwnd), g_state.game_snapshot.game_window_thread_id,
+           g_state.game_snapshot.present_thread_id, reinterpret_cast<void*>(g_state.child_hwnd));
+  report += line;
+  snprintf(line, sizeof(line), "game client %ux%u; back buffer %ux%u format=%u; reshade colour space %u\n",
+           static_cast<uint32_t>(g_state.game_snapshot.client_rect.right),
+           static_cast<uint32_t>(g_state.game_snapshot.client_rect.bottom), g_state.game_snapshot.back_buffer_width,
+           g_state.game_snapshot.back_buffer_height, static_cast<uint32_t>(g_state.game_snapshot.back_buffer_format),
+           static_cast<uint32_t>(g_state.game_snapshot.color_space));
+  report += line;
+  snprintf(line, sizeof(line), "presenter %ux%u format=%u colour space %u\n", g_state.width, g_state.height,
+           static_cast<uint32_t>(g_state.format), static_cast<uint32_t>(g_state.color_space));
+  report += line;
+  snprintf(line, sizeof(line),
+           "game present sync=%u tearing=%u; effective sync=%u tearing=%u; presenter tearing supported=%u\n",
+           g_state.game_sync_interval.load(std::memory_order_relaxed),
+           g_state.game_tearing.load(std::memory_order_relaxed) ? 1u : 0u, g_state.present_sync_interval,
+           g_state.present_tearing ? 1u : 0u, g_state.presenter.allow_tearing ? 1u : 0u);
+  report += line;
+  if (g_state.game_swapchain_desc_valid) {
+    const DXGI_SWAP_CHAIN_DESC& desc = g_state.game_swapchain_desc;
+    snprintf(line, sizeof(line),
+             "game swapchain: %ux%u format=%u buffers=%u swap_effect=%u flags=0x%08x usage=0x%08x sample=%u windowed=%u\n",
+             desc.BufferDesc.Width, desc.BufferDesc.Height, static_cast<uint32_t>(desc.BufferDesc.Format), desc.BufferCount,
+             static_cast<uint32_t>(desc.SwapEffect), desc.Flags, desc.BufferUsage, desc.SampleDesc.Count,
+             desc.Windowed ? 1u : 0u);
+    report += line;
+  } else {
+    report += "game swapchain: not captured\n";
+  }
+  snprintf(line, sizeof(line), "exclusive fullscreen=%u; present %s%s%s\n",
+           g_state.game_snapshot.exclusive_fullscreen ? 1u : 0u,
+           g_state.present_redirected ? "redirected" : "not redirected",
+           g_state.present_hook_failure.empty() ? "" : " failure=", g_state.present_hook_failure.c_str());
+  report += line;
+  // Event ring and timings: the writers only take the report lock, so the state lock above can be held here.
+  const std::unique_lock report_lock(g_report.mutex);
+  snprintf(line, sizeof(line),
+           "counters: presenter frames=%llu native skipped=%llu native passed=%llu slot timeouts=%llu "
+           "swapchain builds=%llu\n",
+           static_cast<unsigned long long>(g_report.presenter_frames.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_report.native_skipped.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_report.native_passed.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_report.slot_timeouts.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_report.swapchain_builds.load(std::memory_order_relaxed)));
+  report += line;
+  const uint32_t frames = g_report.frame_filled;
+  snprintf(line, sizeof(line), "timing: last %u frames\n", frames);
+  report += line;
+  if (frames > 0u) {
+    snprintf(line, sizeof(line), "%-18s %8s %8s\n", "timer", "avg ms", "max ms");
+    report += line;
+  }
+  const auto append_timing = [&](const char* name, uint64_t FrameTiming::*field) {
+    if (frames == 0u) {
+      return;
+    }
+    double sum_ms = 0.0;
+    uint64_t max_ticks = 0u;
+    for (uint32_t i = 0u; i < frames; ++i) {
+      const uint64_t ticks = g_report.frames[i].*field;
+      sum_ms += TicksToMs(ticks);
+      if (ticks > max_ticks) {
+        max_ticks = ticks;
+      }
+    }
+    snprintf(line, sizeof(line), "%-18s %8.3f %8.3f\n", name, sum_ms / static_cast<double>(frames), TicksToMs(max_ticks));
+    report += line;
+  };
+  append_timing("present interval", &FrameTiming::present_interval);
+  append_timing("reshade_present", &FrameTiming::reshade_present);
+  append_timing("slot wait", &FrameTiming::slot_wait);
+  append_timing("copy+signal+flush", &FrameTiming::copy_signal);
+  append_timing("back buffer wait", &FrameTiming::back_buffer_wait);
+  append_timing("d3d12 present", &FrameTiming::present_call);
+  snprintf(line, sizeof(line), "events: last %u\n", g_report.event_filled);
+  report += line;
+  for (uint32_t i = 0u; i < g_report.event_filled; ++i) {
+    const uint32_t index = (g_report.event_filled < REPORT_EVENT_COUNT) ? i : ((g_report.event_next + i) % REPORT_EVENT_COUNT);
+    snprintf(line, sizeof(line), "  %9.1f ms  %s\n", TicksToMs(g_report.events[index].elapsed), g_report.events[index].text);
+    report += line;
+  }
+  return report;
 }
 
 // Releases the swapchain, child window, device and queue. Called from the detach path only.
@@ -857,7 +1277,6 @@ inline void Shutdown() {
   g_state.factory.Reset();
   g_state.failed = false;
   g_state.reason = Reason::OFF;
-  g_state.logged_reason = Reason::OFF;
 }
 
 }  // namespace senkiseki3::fg

@@ -8003,6 +8003,34 @@ renodx::utils::settings::Settings settings = {
           return false;
         },
     },
+    new renodx::utils::settings::Setting{
+        .key = "FGDebugLog",
+        .binding = &senkiseki3::fg::g_debug_log,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "Debug Log",
+        .section = "Frame Generation",
+        .tooltip = "Collects frame generation statistics for Copy Report: the last 120 frames' timings, lifetime counters and the last 64 state events. Nothing is written to ReShade.log. Off costs one flag test per frame; turning it off clears the collected data.",
+        .labels = {"Off", "On"},
+    },
+    new renodx::utils::settings::Setting{
+        .key = "FGDebugLogReport",
+        .binding = nullptr,
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .default_value = 0.f,
+        .label = "Debug Log Report",
+        .section = "Frame Generation",
+        .tooltip = "Copy the collected frame generation report (build, presenter state, swapchain, counters, timings, events).",
+        .on_draw = [] {
+          const std::string report = senkiseki3::fg::ReportText();
+          if (ImGui::Button("Copy Report")) {
+            ImGui::SetClipboardText(report.c_str());
+          }
+          ImGui::TextUnformatted(report.c_str());
+          return false;
+        },
+        .is_visible = [] { return senkiseki3::fg::g_debug_log > 0.5f; },
+    },
 };
 
 // ── Draw hook: FXAA pass (0x96BB8CFF) ──
