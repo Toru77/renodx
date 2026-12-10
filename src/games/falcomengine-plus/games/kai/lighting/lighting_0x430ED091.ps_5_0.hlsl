@@ -382,8 +382,12 @@ void main(
   r1.zw = float2(0,0);
   r1.xyzw = mrtTexture1.Load(r1.xyz).xyzw;
 
+  // A missing t53 (nothing bound, or a failed debug-target allocation) must read as neutral, never as a black frame.
+  uint wrvDebugWidth, wrvDebugHeight;
+  wrvDebugTex.GetDimensions(wrvDebugWidth, wrvDebugHeight);
+  const bool wrvDebugAvailable = wrvDebugWidth > 0u && wrvDebugHeight > 0u;
   // WRV M1 debug view: replace the lighting output with the WRV image while the add-on has t53 bound.
-  if (shader_injection_data.wrv_debug_bound > 0.5) {
+  if (shader_injection_data.wrv_debug_bound > 0.5 && wrvDebugAvailable) {
     o0 = float4(wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).rgb, 1.0);
     o1 = (uint4)r1;
     return;
@@ -406,11 +410,9 @@ void main(
   r3.xy = (int2)r3.xy;
   r3.zw = float2(0,0);
   uint4 mrt0_raw = mrtTexture0.Load(r3.xyz);
-  const uint kFoliageMarkerBit = 0x80000000u;
-  const uint kFoliageVariationBit = 0x0200u;
+  const uint kFoliageMarkerBit = 0x8000u;
   uint mrt0z_marked = mrt0_raw.z;
   uint mrt0z_raw = mrt0z_marked & ~kFoliageMarkerBit;
-  uint mrt0z_class = mrt0z_raw & ~kFoliageVariationBit;
   const uint GTVBAO_foliage_mask_method_ui =
       (uint)round(clamp(shader_injection_data.gtvbao_foliage_mask_method, 0.0, 2.0));
   uint4 foliage_mask_t10_raw = mrt0_raw;
@@ -422,16 +424,16 @@ void main(
     foliage_mask_t10_raw = charMaskTexture.Load(int3(foliage_mask_coord, 0));
     foliage_mask_t10_available = true;
   }
-  const bool is_foliage_pixel_t1_sss = (mrt0z_raw == 2303u) || (mrt0z_raw == 3327u);
-  const bool is_foliage_pixel_t1_broad =
-      ((mrt0z_marked & kFoliageMarkerBit) != 0u)
-      || (mrt0z_class == 2303u)
-      || (mrt0z_class == 3327u);
+  // The G-buffer writes the marker only on foliage; an unmarked 2303/3327 is ordinary world geometry.
+  const bool is_foliage_pixel_t1_sss =
+      ((mrt0z_marked & kFoliageMarkerBit) != 0u) && ((mrt0z_raw == 2303u) || (mrt0z_raw == 3327u));
+  const bool is_foliage_pixel_t1_broad = (mrt0z_marked & kFoliageMarkerBit) != 0u;
 
   const uint foliage_t10_z_marked = foliage_mask_t10_raw.z;
   const uint foliage_t10_z_raw = foliage_t10_z_marked & ~kFoliageMarkerBit;
   const bool is_foliage_pixel_t10_strict =
-      (foliage_t10_z_raw == 2303u) || (foliage_t10_z_raw == 3327u);
+      ((foliage_t10_z_marked & kFoliageMarkerBit) != 0u)
+      && ((foliage_t10_z_raw == 2303u) || (foliage_t10_z_raw == 3327u));
   r3.xy = mrt0_raw.xy;
   r3.z = mrt0z_raw;
   const bool is_character_pixel = ((mrt0z_raw >> 8u) & 1u) != 0u;
@@ -508,7 +510,7 @@ void main(
   // t53. Hybrid Macro only lowers the existing AO (min, never a second multiply); Unified replaces it. .x is the deferred
   // AO, .y the character AO.
   if (shader_injection_data.wrv_ao_bound > 0.5f && shader_injection_data.wrv_debug_bound < 0.5f
-      && shader_injection_data.wrv_ao_mode > 0.5f) {
+      && shader_injection_data.wrv_ao_mode > 0.5f && wrvDebugAvailable) {
     const float2 wrvAoSky = wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).rg;
     float wrvAo = pow(saturate(wrvAoSky.x), shader_injection_data.wrv_ao_strength);
     wrvAo *= lerp(1.0, saturate(wrvAoSky.y), saturate(shader_injection_data.wrv_ao_sky_weight) * 0.5);
@@ -1233,7 +1235,8 @@ void main(
       const float wrvReach = max(shader_injection_data.wrv_max_reach_m, 1e-3);
       const float wrvDistNorm = max(length(wrvDeltaXZ) / wrvReach, wrvDeltaY / (wrvReach * 0.43));
       const float wrvFade = 1.0 - smoothstep(0.45, 0.95, wrvDistNorm);
-      const float wrvOcc = (shader_injection_data.wrv_ao_bound > 0.5f && shader_injection_data.wrv_debug_bound < 0.5f)
+      const float wrvOcc = (shader_injection_data.wrv_ao_bound > 0.5f && shader_injection_data.wrv_debug_bound < 0.5f
+                            && wrvDebugAvailable)
           ? saturate(1.0 - wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).g)
           : saturate(1.0 - exp(-2.0 * dot(wrvGi, float3(0.2126, 0.7152, 0.0722))));
       const float wrvReplace = shader_injection_data.wrv_probe_replace * wrvOcc;

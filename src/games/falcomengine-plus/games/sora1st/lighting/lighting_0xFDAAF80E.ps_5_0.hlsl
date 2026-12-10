@@ -282,8 +282,12 @@ void main(
   r3.zw = float2(0,0);
   r3.xy = mrtTexture2.Load(r3.xyz).xy;
 
+  // A missing t53 (nothing bound, or a failed debug-target allocation) must read as neutral, never as a black frame.
+  uint wrvDebugWidth, wrvDebugHeight;
+  wrvDebugTex.GetDimensions(wrvDebugWidth, wrvDebugHeight);
+  const bool wrvDebugAvailable = wrvDebugWidth > 0u && wrvDebugHeight > 0u;
   // WRV M1 debug view: replace the lighting output with the WRV image while the add-on has t53 bound.
-  if (shader_injection_data.wrv_debug_bound > 0.5) {
+  if (shader_injection_data.wrv_debug_bound > 0.5 && wrvDebugAvailable) {
     o0 = float4(wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).rgb, 1.0);
     o1 = (uint4)r2;
     o2 = (uint2)r3.xy;
@@ -395,7 +399,7 @@ void main(
   // WRV M2 macro AO: t53 carries denoised AO (r) and sky visibility (g) while wrv_ao_bound is set and no debug view owns
   // t53. Hybrid Macro only lowers the existing AO (min, never a second multiply); Unified replaces it.
   if (shader_injection_data.wrv_ao_bound > 0.5f && shader_injection_data.wrv_debug_bound < 0.5f
-      && shader_injection_data.wrv_ao_mode > 0.5f) {
+      && shader_injection_data.wrv_ao_mode > 0.5f && wrvDebugAvailable) {
     const float2 wrvAoSky = wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).rg;
     float wrvAo = pow(saturate(wrvAoSky.x), shader_injection_data.wrv_ao_strength);
     wrvAo *= lerp(1.0, saturate(wrvAoSky.y), saturate(shader_injection_data.wrv_ao_sky_weight) * 0.5);
@@ -851,7 +855,8 @@ void main(
       const float wrvReach = max(shader_injection_data.wrv_max_reach_m, 1e-3);
       const float wrvDistNorm = max(length(wrvDeltaXZ) / wrvReach, wrvDeltaY / (wrvReach * 0.43));
       const float wrvFade = 1.0 - smoothstep(0.45, 0.95, wrvDistNorm);
-      const float wrvOcc = (shader_injection_data.wrv_ao_bound > 0.5f && shader_injection_data.wrv_debug_bound < 0.5f)
+      const float wrvOcc = (shader_injection_data.wrv_ao_bound > 0.5f && shader_injection_data.wrv_debug_bound < 0.5f
+                            && wrvDebugAvailable)
           ? saturate(1.0 - wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).g)
           : saturate(1.0 - exp(-2.0 * dot(wrvGi, float3(0.2126, 0.7152, 0.0722))));
       const float wrvReplace = shader_injection_data.wrv_probe_replace * wrvOcc;

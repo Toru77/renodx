@@ -310,6 +310,18 @@ struct WrvBackendState {
   WrvPassTimings timings = {};
   bool t53_bound = false;
   bool t51_bound = false;
+  // M2.3: the lighting shader is the only consumer of t51/t53, so the passes run inside its draw. This flag marks the
+  // draw that ran them, because the post-draw check must not verify a draw that never bound anything.
+  bool lighting_passes_this_draw = false;
+  // M2.3 per-frame verdict, cleared whenever a frame or the backend state starts: 0 = the passes did not run this
+  // frame, 1 = the views the shader can read match the flags, 2 = they do not.
+  uint32_t lighting_bind_state = 0u;
+  uint32_t lighting_t51_actual = 0u;
+  uint32_t lighting_t51_expected = 0u;
+  uint32_t lighting_t53_actual = 0u;
+  uint32_t lighting_t53_expected = 0u;
+  // M2.3 first temporal input that blocked reprojection this frame: 0 = none, 1 = no motion, 2 = guard, 3 = frame 0.
+  uint32_t temporal_block = 0u;
   // Guaranteed-covered clipmap half-extent in meters: the GI probe fade finishes inside it, so the clipmap boundary
   // never leaves the fade at 1 where the cone pass has no data.
   float max_reach_m = 0.f;
@@ -408,6 +420,18 @@ inline void ReleaseCom(T*& object) {
     object->Release();
     object = nullptr;
   }
+}
+
+// The t51/t53 verdict belongs to one frame and one backend lifetime: either boundary clears it so the report can never
+// print the previous frame's result as if the passes had run again.
+inline void ClearLightingBindVerdict(WrvBackendState& state) {
+  state.lighting_passes_this_draw = false;
+  state.lighting_bind_state = 0u;
+  state.lighting_t51_actual = 0u;
+  state.lighting_t51_expected = 0u;
+  state.lighting_t53_actual = 0u;
+  state.lighting_t53_expected = 0u;
+  state.temporal_block = 0u;
 }
 
 // One add-on-owned screen texture with both views. The AO chain creates its seven textures through this pair so a
@@ -768,6 +792,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   state.failed_tier = 0u;
   state.t53_bound = false;
   state.t51_bound = false;
+  ClearLightingBindVerdict(state);
   state.max_reach_m = 0.f;
   state.gi_temporal_active = false;
   state.ao_temporal_active = false;
@@ -3160,9 +3185,13 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   WrvBackendState& state = g_backend;
   if (!IsSupportedLightingHash(g_game_profile, ps_hash) || state.radiance_tex == nullptr
       || state.albedo_tex == nullptr) {
+    // Nothing ran and nothing is bound: the lighting shader must see the same zeros the reports print.
+    WriteFlag(g_flag_targets.enabled, 0.f);
     WriteFlag(g_flag_targets.debug_bound, 0.f);
     WriteFlag(g_flag_targets.gi_bound, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
+    WriteFlag(g_flag_targets.ao_mode, 0.f);
+    state.temporal_block = 0u;
     UnbindGi(context);
     UnbindDebug(context);
     return;
@@ -3247,9 +3276,13 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     if (state.backend_status != status) g_log_ring.Push(state.frame_index, "wrv", status);
     state.backend_reason = WrvReasonCode::LIGHTING_INPUTS_INCOMPLETE;
     state.backend_status = status;
+    // Nothing was bound, so the shader must not be told otherwise, and the report must not keep a verdict either.
+    WriteFlag(g_flag_targets.enabled, 0.f);
     WriteFlag(g_flag_targets.debug_bound, 0.f);
     WriteFlag(g_flag_targets.gi_bound, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
+    WriteFlag(g_flag_targets.ao_mode, 0.f);
+    state.temporal_block = 0u;
     // No chain ran this frame, so the report must not keep last frame's verdict.
     state.gi_temporal_active = false;
     state.ao_temporal_active = false;
@@ -3333,6 +3366,8 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   WrvTemporalInputs temporal = {};
   if (g_temporal_provider != nullptr && rx_device != nullptr) temporal = g_temporal_provider(rx_device);
   const bool motion_ok = temporal.motion.handle != 0u && !temporal.guard && temporal.frame != 0u;
+  state.temporal_block =
+      temporal.motion.handle == 0u ? 1u : (temporal.guard ? 2u : (temporal.frame == 0u ? 3u : 0u));
 
   const uint32_t gi_divisor = WrvGiDivisor();
   const uint32_t ao_divisor = WrvAoDivisor();
@@ -3527,6 +3562,8 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   }
   context->PSSetShaderResources(53u, 1u, t53_view != nullptr ? &t53_view : &null_view);
   state.t53_bound = t53_view != nullptr;
+  // Only a run that reached its final binds may be verified after the draw; every early return above bound nothing.
+  state.lighting_passes_this_draw = true;
 
   WriteFlag(g_flag_targets.enabled, 1.f);
   WriteFlag(g_flag_targets.debug_view, static_cast<float>(debug_view));
@@ -3544,6 +3581,68 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
                                                                          : 1.f);
 
   release_inputs(inputs);
+}
+
+// Runs the WRV passes for the lighting draw itself. Binding inside the draw that reads t51/t53 makes the consumer views
+// valid regardless of which module owns the replayed draw event, and it runs before addon.cpp pushes shader_injection, so
+// the flags written here reach this draw.
+inline void OnLightingDraw(reshade::api::command_list* cmd_list) {
+  WrvBackendState& state = g_backend;
+  const uint32_t tier = DesiredTier();
+  ID3D11DeviceContext* context = cmd_list != nullptr ? GetImmediateContext(cmd_list) : nullptr;
+  const uint32_t ps_hash = cmd_list != nullptr
+      ? renodx::utils::state::GetCurrentShaderHash(cmd_list, reshade::api::pipeline_stage::pixel_shader)
+      : 0u;
+  // The world and screen resources are created by earlier draws in ObserveWrvDraw; a frame whose first draws never
+  // reached the backend has nothing to bind, and binding a released chain would hand the shader dead views.
+  const bool resources_ready = state.tier == tier && state.albedo_tex != nullptr && state.radiance_tex != nullptr;
+  if (context != nullptr && tier != 0u && resources_ready && IsSupportedLightingHash(g_game_profile, ps_hash)) {
+    RunLightingPasses(cmd_list, context, ps_hash);
+    return;
+  }
+  WriteFlag(g_flag_targets.enabled, 0.f);
+  WriteFlag(g_flag_targets.debug_bound, 0.f);
+  WriteFlag(g_flag_targets.gi_bound, 0.f);
+  WriteFlag(g_flag_targets.ao_bound, 0.f);
+  WriteFlag(g_flag_targets.ao_mode, 0.f);
+}
+
+// Runs after the lighting draw. Verifies that the views the shader could read match the flags it was given, then drops
+// the consumer bindings: the chains they point at may be released before the next lighting draw.
+inline void OnLightingDrawn(reshade::api::command_list* cmd_list) {
+  WrvBackendState& state = g_backend;
+  ID3D11DeviceContext* context = cmd_list != nullptr ? GetImmediateContext(cmd_list) : nullptr;
+  if (state.lighting_passes_this_draw) {
+    state.lighting_passes_this_draw = false;
+    const bool expect_t51 = g_flag_targets.gi_bound != nullptr && *g_flag_targets.gi_bound > 0.5f;
+    const bool expect_t53 = (g_flag_targets.debug_bound != nullptr && *g_flag_targets.debug_bound > 0.5f)
+                            || (g_flag_targets.ao_bound != nullptr && *g_flag_targets.ao_bound > 0.5f);
+    state.lighting_t51_expected = expect_t51 ? 1u : 0u;
+    state.lighting_t53_expected = expect_t53 ? 1u : 0u;
+    state.lighting_t51_actual = 0u;
+    state.lighting_t53_actual = 0u;
+    if (context != nullptr) {
+      ID3D11ShaderResourceView* actual_t51 = nullptr;
+      ID3D11ShaderResourceView* actual_t53 = nullptr;
+      context->PSGetShaderResources(51u, 1u, &actual_t51);
+      context->PSGetShaderResources(53u, 1u, &actual_t53);
+      state.lighting_t51_actual = actual_t51 != nullptr ? 1u : 0u;
+      state.lighting_t53_actual = actual_t53 != nullptr ? 1u : 0u;
+      if (actual_t51 != nullptr) actual_t51->Release();
+      if (actual_t53 != nullptr) actual_t53->Release();
+    }
+    const bool bind_matches = state.lighting_t51_actual == state.lighting_t51_expected
+                              && state.lighting_t53_actual == state.lighting_t53_expected;
+    state.lighting_bind_state = bind_matches ? 1u : 2u;
+    // A mismatch means the shader read a neutral or wrong texture while its flags claimed that view existed; the report
+    // names it instead of leaving the healthy "ok" that RunLightingPasses set before the draw.
+    if (!bind_matches) state.backend_status = "lighting_bind_mismatch";
+  }
+  UnbindGi(context);
+  UnbindDebug(context);
+  WriteFlag(g_flag_targets.debug_bound, 0.f);
+  WriteFlag(g_flag_targets.gi_bound, 0.f);
+  WriteFlag(g_flag_targets.ao_bound, 0.f);
 }
 
 inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal::DrawCall& call) {
@@ -3595,6 +3694,9 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   if (state.last_seen_frame != frame) {
     state.last_seen_frame = frame;
     state.frame_index = frame;
+    // A frame starts with no verdict: OnLightingDrawn publishes this frame's result, and a frame without a lighting
+    // draw must report "none" instead of the previous frame's answer.
+    ClearLightingBindVerdict(state);
     state.frame_keys.clear();
     state.frame_reissues = 0u;
     state.frame_indirect_reissues = 0u;
@@ -3628,14 +3730,9 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
 
   uint32_t ps_hash = renodx::utils::state::GetCurrentShaderHash(cmd_list, reshade::api::pipeline_stage::pixel_shader);
   if (IsSupportedLightingHash(g_game_profile, ps_hash)) {
-    RunLightingPasses(cmd_list, context, ps_hash);
+    // The lighting draw is the only consumer of t51/t53, and the passes run from its own draw hook (OnLightingDraw),
+    // after this call has refreshed the frame state and resources they need.
     return;
-  }
-  // The lighting draw is the only consumer of t51/t53. Any other draw in the frame must not inherit those bindings: a
-  // post/tonemap pass that reuses the slot would sample WRV data whose chain may be released later this frame.
-  if (state.t51_bound || state.t53_bound) {
-    UnbindGi(context);
-    UnbindDebug(context);
   }
 
   uint64_t vertex_pipeline = 0u;
@@ -3818,6 +3915,12 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.ao_mode = static_cast<uint32_t>(RequestedAoMode());
   g_runtime_stats.backend_reason = state.backend_reason;
   g_runtime_stats.backend_status = state.backend_status;
+  g_runtime_stats.lighting_bind_state = state.lighting_bind_state;
+  g_runtime_stats.lighting_t51_actual = state.lighting_t51_actual;
+  g_runtime_stats.lighting_t51_expected = state.lighting_t51_expected;
+  g_runtime_stats.lighting_t53_actual = state.lighting_t53_actual;
+  g_runtime_stats.lighting_t53_expected = state.lighting_t53_expected;
+  g_runtime_stats.temporal_block = state.temporal_block;
   g_runtime_stats.capture = WrvCaptureSummary{
       .phase = capture::PhaseName(capture_status.phase),
       .view_index = capture_status.view_index,
@@ -3917,8 +4020,8 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   auto* context = immediate != nullptr
       ? reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(immediate->get_native()))  // NOLINT(performance-no-int-to-ptr)
       : nullptr;
-  // A present ends the frame for every consumer: the lighting draw was the only place t51/t53 are valid, so no binding
-  // survives into the next frame's pre-lighting passes.
+  // Backstop: the lighting draw itself unbinds t51/t53 (OnLightingDrawn), so this only covers a frame whose lighting draw
+  // never arrived. No binding may survive into the next frame's pre-lighting passes.
   if (context != nullptr) {
     UnbindGi(context);
     UnbindDebug(context);

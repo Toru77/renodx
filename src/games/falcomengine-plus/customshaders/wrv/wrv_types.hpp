@@ -405,6 +405,15 @@ struct WrvRuntimeStats {
   bool recapture_pending = false;
   // True when a debug view is active while WRV Quality is Off.
   bool tier_implied_by_debug = false;
+  // M2.3: whether the views the lighting shader could read matched the flags it was given this frame. 0 = the passes did
+  // not run, 1 = match, 2 = mismatch.
+  uint32_t lighting_bind_state = 0u;
+  uint32_t lighting_t51_actual = 0u;
+  uint32_t lighting_t51_expected = 0u;
+  uint32_t lighting_t53_actual = 0u;
+  uint32_t lighting_t53_expected = 0u;
+  // M2.3: first temporal input that blocked reprojection this frame; 0 = none, 1 = no motion, 2 = guard, 3 = frame 0.
+  uint32_t temporal_block = 0u;
   // M2 live ambient-occlusion composition mode, published so the report shows what the lighting shaders apply.
   uint32_t ao_mode = 0u;
   // M2.1: resolution divisors actually used this frame (1 or 2) and whether each temporal chain reprojects.
@@ -508,6 +517,13 @@ struct WrvM0Census {
   bool wrv_ao_temporal_active = false;
   bool wrv_gi_sh_active = false;
   bool wrv_foliage_exclusion = false;
+  // M2.3: t51/t53 verification at the lighting draw, and the first temporal input that blocked reprojection.
+  uint32_t wrv_lighting_bind_state = 0u;
+  uint32_t wrv_lighting_t51_actual = 0u;
+  uint32_t wrv_lighting_t51_expected = 0u;
+  uint32_t wrv_lighting_t53_actual = 0u;
+  uint32_t wrv_lighting_t53_expected = 0u;
+  uint32_t wrv_temporal_block = 0u;
   uint32_t voxel_octants_frame = 0u;
   uint32_t voxel_octants_clipmap = 0u;
   uint64_t static_reissue_direct = 0u;

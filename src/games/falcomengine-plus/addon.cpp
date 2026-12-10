@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright (C) 2026
  * SPDX-License-Identifier: MIT
  */
@@ -4533,7 +4533,7 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .key = "CORTAOMaxRadius",
-        .binding = &g_cortao_max_radius,
+    .binding = &g_cortao_max_radius,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
         .default_value = 1.f,
         .label = "Max Radius",
@@ -12489,6 +12489,8 @@ static void RunRrGuidesInline(reshade::api::command_list* cmd_list) {
 
 // Records the lighting draw in the RTXDI diagnostics.
 static void OnDrawnLightingShader(reshade::api::command_list* cmd_list) {
+  // WRV verifies what this draw could read and drops t51/t53 before its chains can be released.
+  falcom_wrv::backend::OnLightingDrawn(cmd_list);
   falcom_extended_shadows::OnLightingDrawn(cmd_list);
   auto* dev = cmd_list->get_device();
   auto* dd = dev ? dev->get_private_data<DeviceData>() : nullptr;
@@ -12532,6 +12534,9 @@ static void OnDrawnLightingShader(reshade::api::command_list* cmd_list) {
 }
 
 static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
+  // WRV binds t51/t53 from this draw hook, so the views the lighting shader reads are bound immediately before it
+  // instead of from a draw event some other module may have replayed.
+  falcom_wrv::backend::OnLightingDraw(cmd_list);
   const bool ext_point_shadows_bound = falcom_extended_shadows::OnLightingDraw(cmd_list);
   shader_injection.ext_point_shadow_bound = (ext_point_shadows_bound ? 1.f : 0.f);
   if (ext_point_shadows_bound) {
@@ -12649,9 +12654,10 @@ static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
       dd0->dyncube_next_update_frame = 0;
     }
     dd0->dyncube_was_enabled = dyncube_active;
-    if (PtReflectionOverride() && dd0->dyncube_loadingWipePending) {
-      // The override skips the dynamic-cube scheduler, the only consumer of this flag. Left set it holds the loading
-      // guard (PrepareRtxdiSceneInline) forever. Hand the wipe to the next dynamic-cube capture instead.
+    if (!dyncube_active && dd0->dyncube_loadingWipePending) {
+      // The dynamic-cube scheduler is the only consumer of this flag, and it does not run while Dynamic Cubemaps is off
+      // (including the PtReflection override). Left set it holds the WRV/RT loading guard forever and blocks temporal.
+      // Hand the wipe to the next dynamic-cube capture instead.
       dd0->dyncube_loadingWipePending = false;
       dd0->dyncube_needs_reset = true;
     }

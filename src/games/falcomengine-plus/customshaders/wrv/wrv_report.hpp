@@ -1262,6 +1262,12 @@ inline void PublishSnapshot() {
     census.wrv_ao_temporal_active = g_runtime_stats.ao_temporal_active;
     census.wrv_gi_sh_active = g_runtime_stats.gi_sh_active;
     census.wrv_foliage_exclusion = g_runtime_stats.foliage_exclusion;
+    census.wrv_lighting_bind_state = g_runtime_stats.lighting_bind_state;
+    census.wrv_lighting_t51_actual = g_runtime_stats.lighting_t51_actual;
+    census.wrv_lighting_t51_expected = g_runtime_stats.lighting_t51_expected;
+    census.wrv_lighting_t53_actual = g_runtime_stats.lighting_t53_actual;
+    census.wrv_lighting_t53_expected = g_runtime_stats.lighting_t53_expected;
+    census.wrv_temporal_block = g_runtime_stats.temporal_block;
     census.voxel_octants_frame = g_runtime_stats.voxel_octants_frame;
     census.voxel_octants_clipmap = g_runtime_stats.voxel_octants_clipmap;
     census.static_reissue_direct = g_runtime_stats.static_reissue_direct;
@@ -1673,7 +1679,8 @@ inline void CopyReportToClipboard(const char* game) {
                         "ring_elev={:.0f}\n"
                         "  gi_sh_packing={} gi_downsample={} gi_npow={:.1f} gi_deps={:.5f} gi_dering={:.2f} "
                         "gi_calib={}\n"
-                        "  raw_mb={:.2f} svgf_mb={:.2f} ao_denoise_mb={:.2f} sh_mb={:.2f} vram_mb={:.2f}\n",
+                        "  raw_mb={:.2f} svgf_mb={:.2f} ao_denoise_mb={:.2f} sh_mb={:.2f} vram_mb={:.2f}\n"
+                        "  lighting_bind={} t51={}/{} t53={}/{} temporal_block={}\n",
                         g_ao_mode < 0.5f ? "off" : (g_ao_mode < 1.5f ? "hybrid_macro" : "unified"),
                         g_gi_enabled >= 0.5f ? 1u : 0u,
                         static_cast<int>(std::lround(RequestedQuality(g_gi_quality))),
@@ -1697,7 +1704,14 @@ inline void CopyReportToClipboard(const char* game) {
                         static_cast<double>(census.wrv_svgf_bytes) / (1024.0 * 1024.0),
                         static_cast<double>(census.wrv_ao_denoise_bytes) / (1024.0 * 1024.0),
                         static_cast<double>(census.wrv_sh_pyramid_bytes) / (1024.0 * 1024.0),
-                        static_cast<double>(census.wrv_vram_bytes) / (1024.0 * 1024.0));
+                        static_cast<double>(census.wrv_vram_bytes) / (1024.0 * 1024.0),
+                        census.wrv_lighting_bind_state == 1u ? "ok"
+                            : (census.wrv_lighting_bind_state == 2u ? "MISMATCH" : "none"),
+                        census.wrv_lighting_t51_actual, census.wrv_lighting_t51_expected,
+                        census.wrv_lighting_t53_actual, census.wrv_lighting_t53_expected,
+                        census.wrv_temporal_block == 1u ? "no_motion"
+                            : (census.wrv_temporal_block == 2u ? "guard"
+                            : (census.wrv_temporal_block == 3u ? "no_frame" : "none")));
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"
