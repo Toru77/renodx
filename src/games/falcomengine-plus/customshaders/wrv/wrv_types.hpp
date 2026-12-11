@@ -178,10 +178,10 @@ inline float g_multi_bounce_gain = 0.75f;
 inline float g_sun_bounce_scale = 1.f;
 inline float g_lamp_bounce_scale = 1.f;
 inline float g_emissive_bounce_scale = 1.f;
-inline float g_cone_normal_bias = 1.5f;
+inline float g_cone_normal_bias = 1.f;
 inline float g_gi_enabled = 1.f;
-inline float g_gi_quality = 1.f;
-inline float g_gi_sh_resolution = 1.f;   // 0 = 1/2, 1 = 1/4, 2 = 1/8, 3 = 1/16 (see WrvGiDivisor)
+inline float g_gi_quality = 2.f;
+inline float g_gi_sh_resolution = 2.f;   // 0 = 1/2, 1 = 1/4, 2 = 1/8, 3 = 1/16 (see WrvGiDivisor)
 inline float g_gi_temporal = 1.f;
 inline float g_gi_sh_isfast = 1.f;
 inline float g_gi_intensity = 1.f;
@@ -200,14 +200,14 @@ inline float g_gi_sh_calibration = 0.f;          // 0 = Irradiance (A1 = 2/3), 1
 inline float g_gi_svgf_history = 0.94f;
 inline float g_gi_svgf_history_length = 64.f;
 inline float g_gi_svgf_depth_reject = 0.2f;
-inline float g_gi_svgf_normal_reject = 0.f;
-inline float g_ao_mode = static_cast<float>(WrvAoMode::HybridMacro);
-inline float g_ao_quality = 1.f;
+inline float g_gi_svgf_normal_reject = -1.f;
+inline float g_ao_mode = static_cast<float>(WrvAoMode::Unified);
+inline float g_ao_quality = 2.f;
 inline float g_ao_resolution = 0.f;   // 0 = 1/2, 1 = Full (see WrvAoDivisor)
 inline float g_ao_strength = 1.f;
-inline float g_ao_radius = 3.5f;
-inline float g_ao_detail = 1.f;
-inline float g_ao_detail_radius = 0.4f;
+inline float g_ao_radius = 1.f;
+inline float g_ao_detail = 0.5f;
+inline float g_ao_detail_radius = 1.f;
 inline float g_ao_falloff_power = 2.f;
 inline float g_ao_cone_aperture_scale = 1.f;
 inline float g_ao_isfast = 1.f;
@@ -216,12 +216,12 @@ inline float g_ao_foliage_value = 0.f;
 inline float g_ao_sky_weight = 0.20f;
 inline float g_ao_denoise_spatial_enabled = 1.f;
 inline float g_ao_svgf_history = 0.90f;
-inline float g_ao_svgf_iterations = 2.f;
+inline float g_ao_svgf_iterations = 1.f;
 inline float g_ao_denoise_depth_sigma = 3.f;
 inline float g_ao_denoise_normal_power = 16.f;
 inline float g_ao_denoise_history_length = 32.f;
 inline float g_ao_denoise_depth_reject = 0.15f;
-inline float g_ao_denoise_normal_reject = 0.9f;
+inline float g_ao_denoise_normal_reject = -1.f;
 inline std::atomic<int32_t> g_capture_override_view{-1};
 inline std::atomic<bool> g_capture_keep_tier_alive{false};
 
@@ -268,7 +268,7 @@ inline uint32_t RequestedQuality(float value) {
 }
 
 // Resolution rows keep the label index the widget writes:
-//   WrvGiShResolution: 0 = 1/2 (Slow), 1 = 1/4, 2 = 1/8, 3 = 1/16  (default 1)
+//   WrvGiShResolution: 0 = 1/2 (Slow), 1 = 1/4, 2 = 1/8, 3 = 1/16  (default 2)
 //   WrvAoResolution:   0 = 1/2 (Half), 1 = Full                    (default 0)
 // Every GI row runs the M2.2 Order-1 SH pyramid; the divisor is 2 << index, so one level at 1/2.
 inline uint32_t WrvGiDivisor() {

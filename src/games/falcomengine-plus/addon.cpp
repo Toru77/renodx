@@ -18725,7 +18725,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "WrvConeNormalBias",
         .binding = &falcom_wrv::g_cone_normal_bias,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.5f,
+        .default_value = 1.f,
         .label = "Cone Normal Bias",
         .section = "General WRV",
         .tooltip = "Cone origin offset along the surface normal, in cascade-0 voxels. Too low self-occludes the surface, "
@@ -18830,7 +18830,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "WrvGiQuality",
         .binding = &falcom_wrv::g_gi_quality,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
+        .default_value = 2.f,
         .label = "GI Quality",
         .section = "GI",
         .tooltip = "Cone set for the Order-1 SH GI trace: Low 6 cones / 12 steps, Mid 8 / 16, High 12 / 20. Each step "
@@ -18843,14 +18843,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "WrvGiShResolution",
         .binding = &falcom_wrv::g_gi_sh_resolution,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
+        .default_value = 2.f,
         .label = "GI Resolution",
         .section = "GI",
         .tooltip = "Trace and reconstruction resolution of the Order-1 spherical-harmonics GI pyramid. The packed "
                    "depth+normal pyramid, the SH cone trace and the progressive depth-normal-aware upsample all scale "
-                   "with it; the fused evaluation against the full-resolution normal stays at full resolution. 1/4 is "
-                   "the default. 1/2 costs about 4x the trace pixels and 2x the GI VRAM of 1/4, so use it only when the "
-                   "quarter-res reconstruction is visibly limiting a capture.",
+                   "with it; the fused evaluation against the full-resolution normal stays at full resolution. 1/8 is "
+                   "the default. 1/2 costs about 16x the trace pixels and 4x the GI VRAM of 1/8, so use it only when "
+                   "the eighth-res reconstruction is visibly limiting a capture.",
         .labels = {"1/2 (Slow)", "1/4", "1/8", "1/16"},
         .is_enabled = wrv_gi_row_enabled,
         .is_visible = wrv_visible,
@@ -19100,7 +19100,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "WrvGiSvgfNormalReject",
         .binding = &falcom_wrv::g_gi_svgf_normal_reject,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.f,
+        .default_value = -1.f,
         .label = "GI Normal Reject",
         .section = "GI",
         .tooltip = "Cosine threshold a reprojected SH history tap must meet against the current normal. 0 accepts every "
@@ -19115,7 +19115,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "WrvAoMode",
         .binding = &falcom_wrv::g_ao_mode,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = static_cast<float>(falcom_wrv::WrvAoMode::HybridMacro),
+        .default_value = static_cast<float>(falcom_wrv::WrvAoMode::Unified),
         .label = "Macro AO",
         .section = "AO",
         .tooltip = "How the world-traced macro AO combines with the game's AO. Off leaves CORTAO/GTVBAO untouched. "
@@ -19128,7 +19128,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "WrvAoQuality",
         .binding = &falcom_wrv::g_ao_quality,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
+        .default_value = 2.f,
         .label = "AO Quality",
         .section = "AO",
         .tooltip = "Cone set for the AO trace: Low 3 cones / 8 steps, Mid 4 / 10, High 6 / 12. Higher tiers resolve "
@@ -19182,7 +19182,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "WrvAoRadius",
         .binding = &falcom_wrv::g_ao_radius,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 3.5f,
+        .default_value = 1.f,
         .label = "AO Radius",
         .section = "AO",
         .tooltip = "Macro occlusion radius in meters. Short rays read contact detail, long rays read room-scale "
@@ -19197,7 +19197,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "WrvAoDetail",
         .binding = &falcom_wrv::g_ao_detail,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
+        .default_value = 0.5f,
         .label = "Detail AO",
         .section = "AO",
         .tooltip = "Adds short-range screen-space contact shading the voxels are too coarse to show. 0 turns the term "
@@ -19212,7 +19212,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "WrvAoDetailRadius",
         .binding = &falcom_wrv::g_ao_detail_radius,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.4f,
+        .default_value = 1.f,
         .label = "Detail AO Radius",
         .section = "AO",
         .tooltip = "Reach of the detail AO term in meters. Short reaches read creases and contact only.",
@@ -19331,7 +19331,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "WrvAoSvgfIterations",
         .binding = &falcom_wrv::g_ao_svgf_iterations,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 2.f,
+        .default_value = 1.f,
         .label = "AO Iterations",
         .section = "AO",
         .tooltip = "A-trous iterations of the AO spatial filter (steps 1, 2, 4, 8). Off keeps temporal accumulation "
@@ -19403,7 +19403,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "WrvAoDenoiseNormalReject",
         .binding = &falcom_wrv::g_ao_denoise_normal_reject,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.9f,
+        .default_value = -1.f,
         .label = "AO Normal Reject",
         .section = "AO",
         .tooltip = "Cosine threshold a reprojected AO history tap must meet against the current normal. 0 accepts every "
