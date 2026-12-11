@@ -72,6 +72,7 @@ static const std::unordered_map<std::string_view, std::string_view> kSectionCate
     {"Vanilla SSR Improvements", "Reflections"},
     {"Forward Reflections", "Forward Reflections"},
     {"General WRV", "WRV"},
+    {"WRV Profiler", "WRV"},
     {"GI", "WRV"},
     {"AO", "WRV"},
     {"Reflections", "WRV"},

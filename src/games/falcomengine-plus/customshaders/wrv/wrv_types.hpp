@@ -521,29 +521,146 @@ struct WrvCaptureSummary {
   std::string error = {};
 };
 
-// M1-M5 fill these slots. total_ms is the WRV total (sum of the WRV passes); M0's whole-frame GPU total stays in
-// internal::g_render.total_ms and is not published here.
-struct WrvPassTimings {
-  float total_ms = 0.f;
-  float voxelize_ms = 0.f;
-  float radiance_ms = 0.f;
-  float inject_ms = 0.f;
-  float relight_ms = 0.f;
-  float mips_ms = 0.f;
-  float diffuse_ao_ms = 0.f;
-  float svgf_ao_ms = 0.f;
-  // M2.2 Order-1 SH chain, always the GI pipeline.
-  float gi_downsample_ms = 0.f;
-  float gi_sh_trace_ms = 0.f;
-  float gi_sh_temporal_ms = 0.f;
-  float gi_sh_upsample_ms = 0.f;
-  float mat_extract_ms = 0.f;
-  float hiz_ms = 0.f;
-  float sssr_ms = 0.f;
-  float dnsr_ms = 0.f;
-  float water_ms = 0.f;
-  float forward_ms = 0.f;
+// M2.10 WRV profiler: every GPU cost the profiler times is one row. The order is the report/window order; the relight
+// rows are one per cascade and the mip rows are one per face. kWrvGpuComputeRows is the row count the WRV compute total
+// sums (everything before the two consumer draws); the consumer rows are game draws that read WRV output.
+enum class WrvGpuRow : uint32_t {
+  CLIPMAP_CLEAR = 0,
+  VOXELIZE_CAMERA,
+  VOXELIZE_SHADOW,
+  RADIANCE,
+  INJECT_GBUFFER,
+  RELIGHT_C0,
+  RELIGHT_C7 = RELIGHT_C0 + kMaxWrvCascades - 1u,
+  ANISO_MIP_POS_X,
+  ANISO_MIP_NEG_X,
+  ANISO_MIP_POS_Y,
+  ANISO_MIP_NEG_Y,
+  ANISO_MIP_POS_Z,
+  ANISO_MIP_NEG_Z,
+  DIFFUSE_AO,
+  AO_TEMPORAL,
+  AO_SPATIAL,
+  AO_UPSAMPLE,
+  GI_DOWNSAMPLE,
+  GI_SH_TRACE,
+  GI_SH_TEMPORAL,
+  GI_SH_HISTORY_COPY,
+  GI_SH_UPSAMPLE,
+  GI_SH_FINAL,
+  SKY_CAPTURE,
+  SKY_RESOLVE,
+  DEBUG_VIEW,
+  COPY_SCENE_CB,
+  COPY_LAMP_READBACK,
+  COPY_OCTANT_READBACK,
+  GAME_LIGHTING_DRAW,
+  KAI_REFLECTIVE_DRAW,
+  COUNT,
 };
+inline constexpr uint32_t kWrvGpuRowCount = static_cast<uint32_t>(WrvGpuRow::COUNT);
+inline constexpr uint32_t kWrvGpuComputeRows = static_cast<uint32_t>(WrvGpuRow::COPY_OCTANT_READBACK) + 1u;
+
+// M2.10 CPU rows, microseconds from the M2.4 spike recorder's steady_clock scopes. CPU total is summed, not a row.
+enum class WrvCpuRow : uint32_t {
+  DRAW_OBSERVATION = 0,
+  STATIC_REISSUE,
+  LIGHTING_SETUP,
+  SKY_CAPTURE_HOST,
+  CLIPMAP_ORIGIN,
+  CONSTANT_UPLOADS,
+  LAMP_POLL,
+  PRESENT_WORK,
+  COUNT,
+};
+inline constexpr uint32_t kWrvCpuRowCount = static_cast<uint32_t>(WrvCpuRow::COUNT);
+
+// M2.10 profiler counters and memory rows. The relight slices are kept per cascade so the report can print the same
+// progression the backend uses.
+struct WrvProfilerCounters {
+  double draws_observed = 0.0;
+  double reissue_direct = 0.0;
+  double reissue_indirect = 0.0;
+  double reissue_triangles = 0.0;
+  double wave_active = 0.0;
+  double origin_steps = 0.0;
+  double relight_slices = 0.0;
+  std::array<double, kMaxWrvCascades> relight_slices_per_cascade = {};
+  double lamps_uploaded = 0.0;
+  double octants_occupied = 0.0;
+  double mips_refreshed = 0.0;
+};
+
+inline constexpr uint32_t kWrvProfilerMemoryRows = 8u;
+inline constexpr std::array<const char*, kWrvProfilerMemoryRows> kWrvProfilerMemoryLabels = {
+    "Voxel volume", "Aniso mips", "Bounce copy", "AO chain", "SH chain", "Sky targets", "Raw targets", "Total"};
+
+struct WrvProfilerRowStat {
+  const char* name = "";
+  double last = 0.0;
+  double avg = 0.0;
+  double min = 0.0;
+  double max = 0.0;
+  double peak30s = 0.0;
+  double percent_of_wrv = 0.0;
+  double calls_per_frame = 0.0;
+  bool active = false;
+};
+
+struct WrvProfilerWorstRow {
+  const char* name = "";
+  double ms = 0.0;
+};
+
+struct WrvProfilerWorstFrame {
+  bool valid = false;
+  uint64_t frame = 0u;
+  double age_seconds = 0.0;
+  double interval_ms = 0.0;
+  double wrv_gpu_ms = 0.0;
+  double cpu_ms = 0.0;
+  uint64_t reissue_direct = 0u;
+  uint64_t reissue_indirect = 0u;
+  uint64_t reissue_triangles = 0u;
+  bool wave_active = false;
+  bool origin_stepped = false;
+  std::array<WrvProfilerWorstRow, 3> top = {};
+};
+
+// M2.10 published once per polled frame; the overlay and the clipboard report read this copy.
+struct WrvProfilerSnapshot {
+  bool measuring = false;
+  bool profiler_on = false;
+  bool debug_log_on = false;
+  bool paused = false;
+  uint64_t version = 0u;
+  uint32_t window_frames = 120u;
+  uint32_t frames_sampled = 0u;
+  uint64_t overflow_frames = 0u;
+  uint64_t disjoint_frames = 0u;
+  double profiler_on_seconds = 0.0;
+  uint32_t tier = 0u;
+  uint32_t cascade_count = 0u;
+  uint32_t grid[3] = {};
+  std::array<float, kMaxWrvCascades> voxel_size = {};
+  uint32_t internal_w = 0u;
+  uint32_t internal_h = 0u;
+  double frame_time_last = 0.0;
+  double frame_time_avg = 0.0;
+  double frame_time_peak30s = 0.0;
+  uint32_t frames_over_2x_30s = 0u;
+  double frame_gpu_ms = 0.0;
+  double wrv_compute_ms = 0.0;
+  double wrv_with_consumers_ms = 0.0;
+  double wrv_percent_of_frame = 0.0;
+  std::array<WrvProfilerRowStat, kWrvGpuRowCount> gpu = {};
+  std::array<WrvProfilerRowStat, kWrvCpuRowCount> cpu = {};
+  WrvProfilerCounters counters = {};
+  std::array<double, kWrvProfilerMemoryRows> memory_mb = {};
+  uint32_t worst_count = 0u;
+  std::array<WrvProfilerWorstFrame, 5> worst = {};
+};
+inline WrvProfilerSnapshot g_profiler_snapshot;
 
 // M2.4 spike recorder: one flagged frame. CPU times are microseconds from steady_clock; interval_ms and average_ms are
 // the present-to-present interval of that frame and the EMA it was compared against.
@@ -556,6 +673,10 @@ struct WrvSpikeFrame {
   double lighting_us = 0.0;
   double present_us = 0.0;
   double lamp_poll_us = 0.0;
+  // M2.10 profiler CPU rows: the sky capture host work, the clipmap origin update and the constant-buffer uploads.
+  double sky_capture_us = 0.0;
+  double clipmap_us = 0.0;
+  double constant_uploads_us = 0.0;
   uint32_t reissues_direct = 0u;
   uint32_t reissues_indirect = 0u;
   uint64_t reissue_triangles = 0u;
@@ -684,7 +805,6 @@ struct WrvRuntimeStats {
   WrvReasonCode backend_reason = WrvReasonCode::NONE;
   std::string backend_status = "off";
   WrvCaptureSummary capture = {};
-  WrvPassTimings timings = {};
   // M2.4 spike recorder, always on while a tier is active.
   WrvSpikeStats spikes = {};
   // M2.5 lamp check, refreshed every 120 frames while the debug log is on.
@@ -837,8 +957,7 @@ struct WrvDiagSnapshot {
   uint64_t shadow_draws = 0u;
   uint64_t gbuffer_draws = 0u;
   uint64_t forward_t17_draws = 0u;
-  WrvPassTimings timings = {};
-  // M0's whole-frame GPU total, published separately so it never overwrites WRV's own pass sum in timings.total_ms.
+  // M0's whole-frame GPU total, published separately from the profiler's per-row WRV totals.
   float frame_gpu_ms = 0.f;
   WrvM0Census census = {};
 };

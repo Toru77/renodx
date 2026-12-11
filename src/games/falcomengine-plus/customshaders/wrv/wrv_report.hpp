@@ -54,6 +54,7 @@
 #include "../../world/contract/dxbc_patch.hpp"
 #include "../../world/contract/shader_contract.hpp"
 #include "../../world/game_lights.hpp"
+#include "./wrv_profiler.hpp"
 #include "./wrv_types.hpp"
 
 namespace falcom_wrv {
@@ -90,6 +91,8 @@ inline void SyncDebugLog() {
   const bool enabled = g_debug_log_enabled >= 0.5f;
   g_diag_enabled.store(enabled, std::memory_order_relaxed);
   g_log_ring.enabled.store(enabled, std::memory_order_relaxed);
+  // The profiler shares the Debug Log switch: with it on, the same timestamp ring serves the report rows.
+  profiler::SetDebugLogMeasuring(enabled);
 }
 
 namespace internal {
@@ -603,7 +606,9 @@ inline void ObserveLightingDraw(ID3D11DeviceContext* context, uint32_t ps_hash, 
           if (EnsureStaging(device, &g_render.lamps_staging, desc.ByteWidth)) {
             const D3D11_BOX box = {.left = 0u, .top = 0u, .front = 0u,
                                    .right = desc.ByteWidth, .bottom = 1u, .back = 1u};
+            profiler::Begin(context, profiler::WrvGpuRow::COPY_LAMP_READBACK);
             context->CopySubresourceRegion(g_render.lamps_staging.buffer, 0u, 0u, 0u, 0u, resource, 0u, &box);
+            profiler::End(context, profiler::WrvGpuRow::COPY_LAMP_READBACK);
             g_render.lamps_staging.pending = true;
             g_render.lamps_staging.waiting_presents = 0u;
           }
@@ -978,6 +983,9 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       cmd_list, reshade::api::pipeline_stage::pixel_shader);
   if (diag) {
     CloseProducerTiming(context, "draw", ps_hash);
+  }
+  // The whole-frame GPU pair is the profiler's "frame GPU" row, so it runs whenever either measuring switch is on.
+  if (diag || profiler::Measuring()) {
     BeginFrameTiming(context);
   }
   g_render.draws_observed += 1u;
@@ -1254,13 +1262,11 @@ inline void PublishSnapshot() {
                         ? WrvReasonCode::LIGHTING_DEPTH_REGISTER_UNKNOWN
                         : WrvReasonCode::NONE);
 
-  WrvPassTimings runtime_timings = {};
   uint32_t runtime_tier = 0u;
   uint32_t runtime_debug_view = 0u;
   uint32_t runtime_ao_mode = 0u;
   {
     const std::shared_lock runtime_lock(g_runtime_stats.mutex);
-    runtime_timings = g_runtime_stats.timings;
     runtime_tier = g_runtime_stats.tier;
     runtime_debug_view = g_runtime_stats.debug_view;
     runtime_ao_mode = g_runtime_stats.ao_mode;
@@ -1341,7 +1347,6 @@ inline void PublishSnapshot() {
   g_wrv_snapshot.shadow_draws = g_render.frame_shadow_draws;
   g_wrv_snapshot.gbuffer_draws = g_render.frame_gbuffer_draws;
   g_wrv_snapshot.forward_t17_draws = g_render.frame_forward_draws;
-  g_wrv_snapshot.timings = runtime_timings;
   g_wrv_snapshot.frame_gpu_ms = g_render.total_ms;
   g_wrv_snapshot.census = std::move(census);
 }
@@ -1526,7 +1531,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
       }
     }
   }
-  if (diag) {
+  if (diag || profiler::Measuring()) {
     for (auto& slot : internal::g_render.timing_slots) {
       const double milliseconds = internal::QueryTriplePoll(context, &slot);
       if (milliseconds >= 0.0) {
@@ -1536,6 +1541,8 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
                  : internal::g_render.total_ms * 0.9f + static_cast<float>(milliseconds) * 0.1f);
       }
     }
+  }
+  if (diag) {
     double producer_ms = -1.0;
     for (auto& slot : internal::g_render.producer_timings) {
       const double measured = internal::QueryTriplePoll(context, &slot);
@@ -1638,6 +1645,35 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   }
 }
 
+// Shared clipboard write for the full report and the profiler block: UTF-8 to CF_UNICODETEXT, then the same
+// "copied N chars" feedback and log line. Callers pass the tag used in the log ring.
+inline void CopyTextToClipboard(const std::string& text, const char* tag) {
+  const int wide_length = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+  bool copied = false;
+  if (wide_length > 0 && OpenClipboard(nullptr) != FALSE) {
+    EmptyClipboard();
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, (static_cast<size_t>(wide_length) + 1u) * sizeof(wchar_t));
+    auto* wide = (memory != nullptr ? static_cast<wchar_t*>(GlobalLock(memory)) : nullptr);
+    if (wide != nullptr) {
+      MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide, wide_length);
+      wide[wide_length] = L'\0';
+      GlobalUnlock(memory);
+      copied = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
+    }
+    if (!copied && memory != nullptr) {
+      GlobalFree(memory);
+    }
+    CloseClipboard();
+  }
+  if (copied) {
+    g_copy_feedback_tick.store(GetTickCount64(), std::memory_order_relaxed);
+    g_copy_feedback_chars.store(static_cast<uint32_t>(text.size()), std::memory_order_relaxed);
+    g_log_ring.Push(internal::g_render.frame, tag, std::format("copied {} characters", text.size()));
+  } else {
+    g_log_ring.Push(internal::g_render.frame, tag, "clipboard copy failed");
+  }
+}
+
 // Copies the published snapshot and the log ring to the Windows clipboard. The
 // caller is the overlay draw thread; no D3D11 call and no lock is held here
 // after the local text is built.
@@ -1690,24 +1726,11 @@ inline void CopyReportToClipboard(const char* game) {
                           voxel_sizes, coverage, census.wrv_max_reach_m, census.wrv_lamp_reach_m,
                           static_cast<double>(census.wrv_volume_bytes) / (1024.0 * 1024.0));
     }
-    const WrvPassTimings& timings = snapshot.timings;
-    // The pass timings are polled only while the debug log is on, so an off report says so instead of printing the last
-    // measurement as if it were current.
-    if (g_diag_enabled.load(std::memory_order_relaxed)) {
-      text += std::format("[timings_ms]\n  total={:.3f} frame_gpu={:.3f} voxelize={:.3f} radiance={:.3f} inject={:.3f} "
-                          "relight={:.3f} mips={:.3f} internal_res={}x{}\n"
-                          "  diffuse_ao={:.3f} gi_temporal={:.3f} svgf_ao={:.3f} gi_dn={:.3f} gi_sh_trace={:.3f} "
-                          "gi_sh_up={:.3f} mat_extract={:.3f} hiz={:.3f} "
-                          "sssr={:.3f} dnsr={:.3f} water={:.3f} forward={:.3f}\n",
-                          timings.total_ms, snapshot.frame_gpu_ms, timings.voxelize_ms, timings.radiance_ms,
-                          timings.inject_ms, timings.relight_ms, timings.mips_ms, census.internal_depth_w,
-                          census.internal_depth_h, timings.diffuse_ao_ms, timings.gi_sh_temporal_ms, timings.svgf_ao_ms,
-                          timings.gi_downsample_ms, timings.gi_sh_trace_ms, timings.gi_sh_upsample_ms,
-                          timings.mat_extract_ms, timings.hiz_ms, timings.sssr_ms, timings.dnsr_ms, timings.water_ms,
-                          timings.forward_ms);
-    } else {
-      text += "[timings_ms]\n  unavailable (turn on WRV Debug Log)\n";
-    }
+    // M2.10: the profiler block is the one timings source; the Debug Log report appends the same text its Copy Report
+    // produces, so both paths read one average per row. It prints "unavailable" only when both measuring switches are off.
+    const std::string profiler_game =
+        census.game_name.empty() ? (game != nullptr ? game : "unknown") : census.game_name;
+    text += profiler::BuildReportText(profiler_game.c_str());
     text += std::format("[counts]\n  lighting_draws={} water_ssr_draws={} shadow_draws={} gbuffer_draws={} "
                         "forward_t17_draws={}\n",
                         snapshot.lighting_draws, snapshot.water_ssr_draws, snapshot.shadow_draws, snapshot.gbuffer_draws,
@@ -1899,30 +1922,13 @@ inline void CopyReportToClipboard(const char* game) {
     }
   }
 
-  const int wide_length = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
-  bool copied = false;
-  if (wide_length > 0 && OpenClipboard(nullptr) != FALSE) {
-    EmptyClipboard();
-    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, (static_cast<size_t>(wide_length) + 1u) * sizeof(wchar_t));
-    auto* wide = (memory != nullptr ? static_cast<wchar_t*>(GlobalLock(memory)) : nullptr);
-    if (wide != nullptr) {
-      MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide, wide_length);
-      wide[wide_length] = L'\0';
-      GlobalUnlock(memory);
-      copied = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
-    }
-    if (!copied && memory != nullptr) {
-      GlobalFree(memory);
-    }
-    CloseClipboard();
-  }
-  if (copied) {
-    g_copy_feedback_tick.store(GetTickCount64(), std::memory_order_relaxed);
-    g_copy_feedback_chars.store(static_cast<uint32_t>(text.size()), std::memory_order_relaxed);
-    g_log_ring.Push(internal::g_render.frame, "report", std::format("copied {} characters", text.size()));
-  } else {
-    g_log_ring.Push(internal::g_render.frame, "report", "clipboard copy failed");
-  }
+  CopyTextToClipboard(text, "report");
+}
+
+// M2.10 profiler Copy Report: one paste-ready block built by the profiler's text builder and copied through the same
+// clipboard path, feedback and log line as the full Debug Log report.
+inline void CopyProfilerReportToClipboard(const char* game) {
+  CopyTextToClipboard(profiler::BuildReportText(game), "profiler");
 }
 
 }  // namespace falcom_wrv

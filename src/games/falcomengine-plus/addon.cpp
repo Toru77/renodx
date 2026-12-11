@@ -12622,15 +12622,18 @@ static void RunRrGuidesInline(reshade::api::command_list* cmd_list) {
 // chains stay releasable between draws.
 static bool OnBeforeSecondaryLightingShaderDraw(reshade::api::command_list* cmd_list) {
   falcom_wrv::backend::OnSecondaryLightingDraw(cmd_list);
+  falcom_wrv::backend::BeginConsumerDraw(cmd_list, falcom_wrv::profiler::WrvGpuRow::KAI_REFLECTIVE_DRAW);
   return true;
 }
 
 static void OnDrawnSecondaryLightingShader(reshade::api::command_list* cmd_list) {
+  falcom_wrv::backend::EndConsumerDraw(cmd_list, falcom_wrv::profiler::WrvGpuRow::KAI_REFLECTIVE_DRAW);
   falcom_wrv::backend::OnLightingDrawn(cmd_list);
 }
 
 // Records the lighting draw in the RTXDI diagnostics.
 static void OnDrawnLightingShader(reshade::api::command_list* cmd_list) {
+  falcom_wrv::backend::EndConsumerDraw(cmd_list, falcom_wrv::profiler::WrvGpuRow::GAME_LIGHTING_DRAW);
   // WRV verifies what this draw could read and drops t51/t53 before its chains can be released.
   falcom_wrv::backend::OnLightingDrawn(cmd_list);
   falcom_extended_shadows::OnLightingDrawn(cmd_list);
@@ -13340,6 +13343,7 @@ static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
   }
 
   falcom_extended_shadows::BeginLightingDrawTiming(cmd_list);
+  falcom_wrv::backend::BeginConsumerDraw(cmd_list, falcom_wrv::profiler::WrvGpuRow::GAME_LIGHTING_DRAW);
   return true;
 }
 
@@ -17548,6 +17552,263 @@ static bool RunVBGI(reshade::api::command_list* cl, DeviceData* d, bool prefilte
   return true;
 }
 
+// M2.10 WRV Profiler window. Registered on reshade_overlay, so it is drawn every frame ReShade renders the GUI layer,
+// including with the ReShade menu closed; when the menu is open it is a normal movable/resizable window.
+static void OnWrvProfilerOverlay(reshade::api::effect_runtime*) {
+  namespace profiler = falcom_wrv::profiler;
+  if (!profiler::ProfilerOn()) return;
+  falcom_wrv::WrvProfilerSnapshot snapshot;
+  if (!profiler::CopySnapshot(&snapshot)) return;
+
+  ImGui::SetNextWindowBgAlpha(std::clamp(profiler::g_profiler_opacity, 0.2f, 1.f));
+  ImGui::SetNextWindowSize(ImVec2(900.f, 620.f), ImGuiCond_FirstUseEver);
+  if (!ImGui::Begin("WRV Profiler")) {
+    ImGui::End();
+    return;
+  }
+
+  const auto tier_name = [](uint32_t tier) {
+    switch (tier) {
+      case static_cast<uint32_t>(falcom_wrv::WrvTier::Low): return "Low";
+      case static_cast<uint32_t>(falcom_wrv::WrvTier::Mid): return "Mid";
+      case static_cast<uint32_t>(falcom_wrv::WrvTier::High): return "High";
+      case static_cast<uint32_t>(falcom_wrv::WrvTier::Custom): return "Custom";
+      default: return "Off";
+    }
+  };
+  std::string shape = std::format("{}: {} cascades, {}x{}x{}", tier_name(snapshot.tier), snapshot.cascade_count,
+                                  snapshot.grid[0], snapshot.grid[1], snapshot.grid[2]);
+  if (snapshot.cascade_count != 0u) {
+    std::string voxels;
+    for (uint32_t cascade = 0u; cascade < snapshot.cascade_count; ++cascade) {
+      voxels += std::format("{}{:.2f}", cascade == 0u ? " " : "/", snapshot.voxel_size[cascade]);
+    }
+    shape += std::format(" m{}", voxels);
+  }
+  ImGui::TextUnformatted(shape.c_str());
+  ImGui::TextDisabled("Internal %ux%u, %u frames sampled, window %u%s%s", snapshot.internal_w, snapshot.internal_h,
+                      snapshot.frames_sampled, snapshot.window_frames, snapshot.paused ? ", PAUSED" : "",
+                      snapshot.overflow_frames != 0u || snapshot.disjoint_frames != 0u ? ", overflow/disjoint" : "");
+  if (snapshot.overflow_frames != 0u || snapshot.disjoint_frames != 0u) {
+    ImGui::TextColored(ImVec4(1.f, 0.75f, 0.25f, 1.f), "Dropped: %llu overflow, %llu disjoint frames",
+                       static_cast<unsigned long long>(snapshot.overflow_frames),
+                       static_cast<unsigned long long>(snapshot.disjoint_frames));
+  }
+  ImGui::TextDisabled("Frame %.2f ms last, %.2f avg, %.2f peak 30s; %u over 2x avg in 30s; WRV %.2f ms (%.1f%%). "
+                      "Profiler adds a little overhead.",
+                      snapshot.frame_time_last, snapshot.frame_time_avg, snapshot.frame_time_peak30s,
+                      snapshot.frames_over_2x_30s, snapshot.wrv_with_consumers_ms, snapshot.wrv_percent_of_frame);
+
+  bool paused = profiler::g_paused.load(std::memory_order_relaxed);
+  if (ImGui::Button("Reset")) profiler::ResetStats();
+  ImGui::SameLine();
+  if (ImGui::Checkbox("Pause", &paused)) profiler::g_paused.store(paused, std::memory_order_relaxed);
+  ImGui::SameLine();
+  if (ImGui::Button("Copy Report")) {
+    falcom_wrv::CopyProfilerReportToClipboard((IsKai() ? "kai" : (IsSora2nd() ? "sora2nd" : (IsSora1st() ? "sora1st" : "other"))));
+  }
+  ImGui::SameLine();
+  const uint64_t copied_tick = falcom_wrv::g_copy_feedback_tick.load(std::memory_order_relaxed);
+  if (copied_tick != 0u && GetTickCount64() - copied_tick < falcom_wrv::COPY_FEEDBACK_MS) {
+    ImGui::Text("Copied (%u chars)", falcom_wrv::g_copy_feedback_chars.load(std::memory_order_relaxed));
+  }
+
+  const auto table_flags = ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV;
+  const auto begin_table = [table_flags](const char* id) {
+    return ImGui::BeginTable(id, 8, table_flags);
+  };
+  const auto header_columns = []() {
+    ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, 150.f);
+    ImGui::TableSetupColumn("Last", ImGuiTableColumnFlags_WidthFixed, 62.f);
+    ImGui::TableSetupColumn("Avg", ImGuiTableColumnFlags_WidthFixed, 62.f);
+    ImGui::TableSetupColumn("Min", ImGuiTableColumnFlags_WidthFixed, 62.f);
+    ImGui::TableSetupColumn("Max", ImGuiTableColumnFlags_WidthFixed, 62.f);
+    ImGui::TableSetupColumn("Peak 30s", ImGuiTableColumnFlags_WidthFixed, 70.f);
+    ImGui::TableSetupColumn("% of WRV", ImGuiTableColumnFlags_WidthFixed, 64.f);
+    ImGui::TableSetupColumn("Calls/frame", ImGuiTableColumnFlags_WidthFixed, 70.f);
+    ImGui::TableHeadersRow();
+  };
+  const auto draw_row = [](const falcom_wrv::WrvProfilerRowStat& row, bool show_percent) {
+    ImGui::TableNextRow();
+    ImGui::TableSetColumnIndex(0);
+    if (row.active) {
+      ImGui::TextUnformatted(row.name);
+    } else {
+      ImGui::TextDisabled("%s", row.name);
+    }
+    const auto value = [](uint32_t column, double number, const char* format) {
+      ImGui::TableSetColumnIndex(column);
+      if (number <= 0.0) {
+        ImGui::TextUnformatted("-");
+      } else {
+        ImGui::Text(format, number);
+      }
+    };
+    value(1u, row.last, "%.3f");
+    value(2u, row.avg, "%.3f");
+    value(3u, row.min, "%.3f");
+    value(4u, row.max, "%.3f");
+    ImGui::TableSetColumnIndex(5);
+    if (row.peak30s <= 0.0) {
+      ImGui::TextUnformatted("-");
+    } else if (row.avg > 0.0 && row.peak30s > row.avg * 3.0) {
+      ImGui::TextColored(ImVec4(1.f, 0.45f, 0.3f, 1.f), "%.3f", row.peak30s);
+    } else {
+      ImGui::Text("%.3f", row.peak30s);
+    }
+    ImGui::TableSetColumnIndex(6);
+    if (show_percent && row.percent_of_wrv > 0.0) {
+      ImGui::Text("%.1f%%", row.percent_of_wrv);
+    } else {
+      ImGui::TextUnformatted("-");
+    }
+    ImGui::TableSetColumnIndex(7);
+    if (row.calls_per_frame > 0.0) {
+      ImGui::Text("%.2f", row.calls_per_frame);
+    } else {
+      ImGui::TextUnformatted("-");
+    }
+  };
+
+  if (ImGui::CollapsingHeader("GPU (ms)", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (begin_table("wrv_profiler_gpu")) {
+      header_columns();
+      for (uint32_t row = 0u; row < falcom_wrv::kWrvGpuRowCount; ++row) {
+        if (row >= static_cast<uint32_t>(falcom_wrv::WrvGpuRow::RELIGHT_C0)
+            && row <= static_cast<uint32_t>(falcom_wrv::WrvGpuRow::RELIGHT_C7)
+            && row - static_cast<uint32_t>(falcom_wrv::WrvGpuRow::RELIGHT_C0) >= snapshot.cascade_count) {
+          continue;
+        }
+        draw_row(snapshot.gpu[row], true);
+      }
+      for (const auto& [name, value] : {std::pair{"WRV compute total", snapshot.wrv_compute_ms},
+                                        std::pair{"WRV + consumers", snapshot.wrv_with_consumers_ms},
+                                        std::pair{"Frame GPU", snapshot.frame_gpu_ms}}) {
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::Text("%s", name);
+        ImGui::TableSetColumnIndex(1);
+        ImGui::Text("%.3f", value);
+        ImGui::TableSetColumnIndex(2);
+        ImGui::Text("%.3f", value);
+      }
+      ImGui::EndTable();
+    }
+    ImGui::TextDisabled("Mips refreshed: %.2f cascades/frame", snapshot.counters.mips_refreshed);
+  }
+
+  if (profiler::g_profiler_cpu >= 0.5f && ImGui::CollapsingHeader("CPU (us)", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (begin_table("wrv_profiler_cpu")) {
+      header_columns();
+      double total = 0.0;
+      for (const falcom_wrv::WrvProfilerRowStat& row : snapshot.cpu) {
+        draw_row(row, false);
+        total += row.avg;
+      }
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::TextUnformatted("CPU total");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::Text("%.0f", total);
+      ImGui::TableSetColumnIndex(2);
+      ImGui::Text("%.0f", total);
+      ImGui::EndTable();
+    }
+  }
+
+  if (profiler::g_profiler_counters >= 0.5f && ImGui::CollapsingHeader("Counters (per frame)")) {
+    const auto counter = [](const char* name, double value) {
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::TextUnformatted(name);
+      ImGui::TableSetColumnIndex(2);
+      ImGui::Text("%.2f", value);
+    };
+    if (ImGui::BeginTable("wrv_profiler_counters", 3, table_flags)) {
+      ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, 150.f);
+      ImGui::TableSetupColumn("Avg", ImGuiTableColumnFlags_WidthFixed, 62.f);
+      ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 1.f);
+      ImGui::TableHeadersRow();
+      counter("Draws observed", snapshot.counters.draws_observed);
+      counter("Reissued direct", snapshot.counters.reissue_direct);
+      counter("Reissued indirect", snapshot.counters.reissue_indirect);
+      counter("Reissued triangles", snapshot.counters.reissue_triangles);
+      counter("Capture wave active", snapshot.counters.wave_active);
+      counter("Origin steps", snapshot.counters.origin_steps);
+      counter("Relight slices", snapshot.counters.relight_slices);
+      counter("Lamps uploaded", snapshot.counters.lamps_uploaded);
+      counter("Octants occupied", snapshot.counters.octants_occupied);
+      counter("Mips refreshed", snapshot.counters.mips_refreshed);
+      ImGui::EndTable();
+    }
+  }
+
+  if (profiler::g_profiler_memory >= 0.5f && ImGui::CollapsingHeader("Memory (MB)")) {
+    if (ImGui::BeginTable("wrv_profiler_memory", 2, table_flags)) {
+      ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, 150.f);
+      ImGui::TableSetupColumn("MB", ImGuiTableColumnFlags_WidthFixed, 70.f);
+      ImGui::TableHeadersRow();
+      for (uint32_t row = 0u; row < falcom_wrv::kWrvProfilerMemoryRows; ++row) {
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextUnformatted(falcom_wrv::kWrvProfilerMemoryLabels[row]);
+        ImGui::TableSetColumnIndex(1);
+        ImGui::Text("%.2f", snapshot.memory_mb[row]);
+      }
+      ImGui::EndTable();
+    }
+  }
+
+  if (ImGui::CollapsingHeader("Worst frames (30s)", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (snapshot.worst_count == 0u) {
+      ImGui::TextDisabled("No frames sampled yet.");
+    } else if (ImGui::BeginTable("wrv_profiler_worst", 9, table_flags)) {
+      ImGui::TableSetupColumn("Frame", ImGuiTableColumnFlags_WidthFixed, 60.f);
+      ImGui::TableSetupColumn("Age s", ImGuiTableColumnFlags_WidthFixed, 48.f);
+      ImGui::TableSetupColumn("Interval ms", ImGuiTableColumnFlags_WidthFixed, 72.f);
+      ImGui::TableSetupColumn("WRV GPU ms", ImGuiTableColumnFlags_WidthFixed, 76.f);
+      ImGui::TableSetupColumn("CPU ms", ImGuiTableColumnFlags_WidthFixed, 60.f);
+      ImGui::TableSetupColumn("Reissued", ImGuiTableColumnFlags_WidthFixed, 76.f);
+      ImGui::TableSetupColumn("Triangles", ImGuiTableColumnFlags_WidthFixed, 80.f);
+      ImGui::TableSetupColumn("Wave/step", ImGuiTableColumnFlags_WidthFixed, 64.f);
+      ImGui::TableSetupColumn("Top rows", ImGuiTableColumnFlags_WidthFixed, 210.f);
+      ImGui::TableHeadersRow();
+      for (uint32_t index = 0u; index < snapshot.worst_count && index < snapshot.worst.size(); ++index) {
+        const falcom_wrv::WrvProfilerWorstFrame& frame = snapshot.worst[index];
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::Text("%llu", static_cast<unsigned long long>(frame.frame));
+        ImGui::TableSetColumnIndex(1);
+        ImGui::Text("%.1f", frame.age_seconds);
+        ImGui::TableSetColumnIndex(2);
+        ImGui::Text("%.2f", frame.interval_ms);
+        ImGui::TableSetColumnIndex(3);
+        ImGui::Text("%.3f", frame.wrv_gpu_ms);
+        ImGui::TableSetColumnIndex(4);
+        ImGui::Text("%.2f", frame.cpu_ms);
+        ImGui::TableSetColumnIndex(5);
+        ImGui::Text("%llu/%llu", static_cast<unsigned long long>(frame.reissue_direct),
+                    static_cast<unsigned long long>(frame.reissue_indirect));
+        ImGui::TableSetColumnIndex(6);
+        ImGui::Text("%llu", static_cast<unsigned long long>(frame.reissue_triangles));
+        ImGui::TableSetColumnIndex(7);
+        ImGui::Text("%s/%s", frame.wave_active ? "on" : "off", frame.origin_stepped ? "yes" : "no");
+        ImGui::TableSetColumnIndex(8);
+        std::string top;
+        for (const falcom_wrv::WrvProfilerWorstRow& row : frame.top) {
+          if (row.name == nullptr || row.ms <= 0.0) break;
+          if (!top.empty()) top += ", ";
+          top += std::format("{} {:.2f}", row.name, row.ms);
+        }
+        ImGui::TextUnformatted(top.c_str());
+      }
+      ImGui::EndTable();
+    }
+  }
+
+  ImGui::End();
+}
+
 }  // namespace
 
 extern "C" __declspec(dllexport) constexpr const char* NAME = "Falcom Engine+";
@@ -17676,6 +17937,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
       reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::backend::OnDestroyDevice);
+      // M2.10: the WRV Profiler window draws on the GUI layer so it stays visible with the ReShade menu closed.
+      reshade::register_event<reshade::addon_event::reshade_overlay>(OnWrvProfilerOverlay);
       // HUD shaders: the companion's "hud" entries (games/falcomengine/addon.cpp).
       if (IsKai()) {
         falcom_framegen::camera::g_state.prev_view_proj_register = 85;
@@ -17741,6 +18004,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
           falcom_wrv::backend::OnDrawOrDispatchIndirect);
       reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::backend::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::reshade_overlay>(OnWrvProfilerOverlay);
       // WRV M1.2: the loader lock is held here, so this only stops the capture worker and never joins one that is
       // mid-WIC or mid-filesystem. The destroy_device handler is unregistered just above, so on this path it cannot
       // run: a detached worker finishes its queue and exits on its own.
@@ -18809,6 +19073,82 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_visible = wrv_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvProfiler",
+        .binding = &falcom_wrv::profiler::g_profiler_enabled,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "WRV Profiler",
+        .section = "WRV Profiler",
+        .tooltip = "Shows a live WRV Profiler window (visible with the ReShade menu closed) with one row per GPU pass, "
+                   "per-cascade relight, per-face mip build, AO/GI sub-pass, sky, debug and copy, plus CPU scope time, "
+                   "counters and VRAM. Measuring is on while this or WRV Debug Log is on; with both off no query is "
+                   "created or issued. The window adds a little GPU overhead while it runs.",
+        .labels = {"Off", "On"},
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvProfilerWindow",
+        .binding = &falcom_wrv::profiler::g_profiler_window,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 120.f,
+        .label = "Averaging window",
+        .section = "WRV Profiler",
+        .tooltip = "Frames in the profiler's average, minimum and maximum columns.",
+        .min = 10.f,
+        .max = 600.f,
+        .format = "%d frames",
+        .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::profiler::ProfilerOn(); },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvProfilerCpu",
+        .binding = &falcom_wrv::profiler::g_profiler_cpu,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "CPU rows",
+        .section = "WRV Profiler",
+        .tooltip = "Shows the CPU section (draw observation, reissue, lighting setup, sky capture, clipmap origin, "
+                   "constant uploads, lamp poll, present work).",
+        .labels = {"Off", "On"},
+        .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::profiler::ProfilerOn(); },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvProfilerCounters",
+        .binding = &falcom_wrv::profiler::g_profiler_counters,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Counter rows",
+        .section = "WRV Profiler",
+        .tooltip = "Shows the per-frame counter section (observed draws, reissues, triangles, wave, origin steps, "
+                   "relight slices, lamps, octants, mips).",
+        .labels = {"Off", "On"},
+        .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::profiler::ProfilerOn(); },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvProfilerMemory",
+        .binding = &falcom_wrv::profiler::g_profiler_memory,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Memory rows",
+        .section = "WRV Profiler",
+        .tooltip = "Shows the static VRAM section (voxel volume, aniso mips, bounce copy, AO chain, SH chain, sky, "
+                   "raw targets, total).",
+        .labels = {"Off", "On"},
+        .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::profiler::ProfilerOn(); },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvProfilerOpacity",
+        .binding = &falcom_wrv::profiler::g_profiler_opacity,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.85f,
+        .label = "Window opacity",
+        .section = "WRV Profiler",
+        .tooltip = "Background opacity of the floating WRV Profiler window.",
+        .min = 0.2f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::profiler::ProfilerOn(); },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvDebugView",
         .binding = &falcom_wrv::g_debug_view,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -18910,9 +19250,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           float total_ms = 0.f;
           std::string backend_status;
           {
+            falcom_wrv::WrvProfilerSnapshot profiler_snapshot;
+            falcom_wrv::profiler::CopySnapshot(&profiler_snapshot);
+            total_ms = static_cast<float>(profiler_snapshot.wrv_with_consumers_ms);
+          }
+          {
             const std::shared_lock lock(falcom_wrv::g_wrv_snapshot.mutex);
             draws = falcom_wrv::g_wrv_snapshot.draws_observed;
-            total_ms = falcom_wrv::g_wrv_snapshot.timings.total_ms;
             backend_status = falcom_wrv::g_wrv_snapshot.census.backend_status;
           }
           const uint64_t copied_tick = falcom_wrv::g_copy_feedback_tick.load(std::memory_order_relaxed);

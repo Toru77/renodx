@@ -54,22 +54,6 @@
 namespace falcom_wrv {
 namespace backend {
 
-inline constexpr uint32_t kPassVoxelize = 0u;
-inline constexpr uint32_t kPassRadiance = 1u;
-inline constexpr uint32_t kPassInject = 2u;
-inline constexpr uint32_t kPassRelight = 3u;
-inline constexpr uint32_t kPassMips = 4u;
-inline constexpr uint32_t kPassDebug = 5u;
-inline constexpr uint32_t kPassDiffuseAo = 6u;
-inline constexpr uint32_t kPassSvgfAo = 8u;
-// M2.2 Order-1 SH chain: pyramid build, the SH trace, the SH temporal reprojector and the progressive upsample plus
-// fused full-resolution evaluation. Shader timestamps are indexed by these values, so index 7 stays unused.
-inline constexpr uint32_t kPassGiDownsample = 9u;
-inline constexpr uint32_t kPassGiShTrace = 10u;
-inline constexpr uint32_t kPassGiShUpsample = 11u;
-inline constexpr uint32_t kPassGiShTemporal = 12u;
-inline constexpr uint32_t kPassCount = 13u;
-
 // Per-frame amortization budget for static voxelizer reissues. A steady camera re-issues nothing because every captured
 // key stays valid for the running wave's epoch. After an origin step the current epoch's set is re-queued (M1 has no CPU
 // draw bounds, so no narrower invalidation is possible) in waves: a steady wave drains 16 draws / 100k direct triangles
@@ -92,9 +76,6 @@ inline constexpr uint64_t kIndirectTriangleEstimate = 6000u;
 inline constexpr size_t kMaxCapturedEpochEntries = 8192u;
 // M2.6 foliage caster learning: both the foliage and the solid draw-identity sets clear on overflow instead of growing.
 inline constexpr size_t kMaxFoliagePairEntries = 8192u;
-// Voxelizer GPU timing: one timestamp disjoint plus lazily created begin/end pairs per in-flight frame slot.
-inline constexpr uint32_t kWrvVoxelizeTimingSlots = 4u;
-inline constexpr uint32_t kWrvVoxelizeTimingMaxSamples = 128u;
 
 struct WrvBackendState {
   uint32_t tier = 0u;
@@ -372,8 +353,6 @@ struct WrvBackendState {
   uint32_t octant_frame = 0u;
   uint32_t octant_clipmap = 0u;
 
-  std::array<internal::QueryTriple, kPassCount> pass_timings = {};
-  WrvPassTimings timings = {};
   bool t53_bound = false;
   bool t51_bound = false;
   // M2.3: the lighting shader is the only consumer of t51/t53, so the passes run inside its draw. This flag marks the
@@ -411,18 +390,12 @@ struct WrvBackendState {
   // never leaves the fade at 1 where the cone pass has no data.
   float max_reach_m = 0.f;
 
-  // Voxelizer timestamp pool: one disjoint plus one begin/end pair per reissued draw, per in-flight frame slot.
-  struct VoxelizeTimingSlot {
-    ID3D11Query* disjoint = nullptr;
-    std::array<ID3D11Query*, kWrvVoxelizeTimingMaxSamples> begin = {};
-    std::array<ID3D11Query*, kWrvVoxelizeTimingMaxSamples> end = {};
-    uint32_t sample_count = 0u;
-    bool open = false;
-    bool pending = false;
-  };
-  std::array<VoxelizeTimingSlot, kWrvVoxelizeTimingSlots> voxelize_timings = {};
-  // Index of the slot this frame writes, or kWrvVoxelizeTimingSlots when the frame has no open sample.
-  uint32_t voxelize_timing_active = kWrvVoxelizeTimingSlots;
+  // M2.10 profiler per-frame counters, filled while the passes run and read at present.
+  uint32_t frame_origin_steps = 0u;
+  uint32_t frame_mips_refreshed = 0u;
+  std::array<uint32_t, kMaxWrvCascades> frame_relight_slices = {};
+  // Delta of the M0 draw counter since the previous present, i.e. the profiler's hooked-draws-observed row.
+  uint64_t profiler_last_draws_observed = 0u;
 
   uint64_t total_reissue_direct = 0u;
   uint64_t total_reissue_indirect = 0u;
@@ -446,6 +419,8 @@ struct WrvBackendState {
   uint64_t spike_cpu_over_2ms = 0u;
   double spike_average_ms = 0.0;
   double spike_last_present_ms = 0.0;
+  double spike_last_interval_ms = 0.0;
+  double spike_last_present_us = 0.0;
   bool spike_last_present_valid = false;
   std::array<float, 32> spike_recent = {};
   uint32_t spike_recent_next = 0u;
@@ -491,6 +466,17 @@ inline WrvTemporalProvider g_temporal_provider = nullptr;
 
 inline void SetGameProfile(WrvGameProfile profile) { g_game_profile = profile; }
 
+// M2.10 profiler pass brackets. Defined here because the clipmap clear runs before the pass code below; PassBegin/End
+// are thin calls into the profiler's four-frame timestamp ring.
+inline void PassBegin(ID3D11DeviceContext* context, profiler::WrvGpuRow row) {
+  profiler::Begin(context, row);
+}
+
+// Never gated: measuring may have been turned off between the pair, and an open pair must still be closed.
+inline void PassEnd(ID3D11DeviceContext* context, profiler::WrvGpuRow row) {
+  profiler::End(context, row);
+}
+
 // M2.6: the pixel shaders the add-on already classifies as foliage, handed over so the capture path reads the
 // authoritative list in addon.cpp instead of a second copy of the hashes.
 inline std::unordered_set<uint32_t> g_foliage_pixel_shaders = {};
@@ -533,6 +519,7 @@ inline void UpdateSpikeRecorder(WrvBackendState& state, std::chrono::steady_cloc
     state.spike_cpu_over_2ms = 0u;
     state.spike_average_ms = 0.0;
     state.spike_last_present_valid = false;
+    state.spike_last_interval_ms = 0.0;
     state.spike_recent = {};
     state.spike_recent_next = 0u;
     state.spike_recent_count = 0u;
@@ -542,6 +529,7 @@ inline void UpdateSpikeRecorder(WrvBackendState& state, std::chrono::steady_cloc
   frame.frame = state.frame_index;
   frame.present_us = std::max(0.0, std::chrono::duration<double, std::micro>(now - present_begin).count()
                                        - frame.lamp_poll_us);
+  state.spike_last_present_us = frame.present_us;
   frame.reissues_direct = state.frame_reissues - state.frame_indirect_reissues;
   frame.reissues_indirect = state.frame_indirect_reissues;
   frame.reissue_triangles = state.frame_reissue_triangles;
@@ -554,6 +542,7 @@ inline void UpdateSpikeRecorder(WrvBackendState& state, std::chrono::steady_cloc
   }
   const double interval_ms = now_ms - state.spike_last_present_ms;
   state.spike_last_present_ms = now_ms;
+  state.spike_last_interval_ms = interval_ms;
   state.spike_recent[state.spike_recent_next] = static_cast<float>(interval_ms);
   state.spike_recent_next = (state.spike_recent_next + 1u) % static_cast<uint32_t>(state.spike_recent.size());
   if (state.spike_recent_count < state.spike_recent.size()) state.spike_recent_count += 1u;
@@ -1037,22 +1026,6 @@ inline void ReleaseAll(WrvBackendState& state) {
   state.lamp_check_pending = false;
   state.lamp_check = {};
 
-  for (auto& triple : state.pass_timings) {
-    ReleaseCom(triple.disjoint);
-    ReleaseCom(triple.begin);
-    ReleaseCom(triple.end);
-    triple.open = false;
-    triple.pending = false;
-  }
-  for (auto& slot : state.voxelize_timings) {
-    ReleaseCom(slot.disjoint);
-    for (auto*& query : slot.begin) ReleaseCom(query);
-    for (auto*& query : slot.end) ReleaseCom(query);
-    slot.sample_count = 0u;
-    slot.open = false;
-    slot.pending = false;
-  }
-  state.voxelize_timing_active = kWrvVoxelizeTimingSlots;
   state.captured_epoch.clear();
   state.frame_keys.clear();
   state.foliage_draw_pairs.clear();
@@ -1077,7 +1050,6 @@ inline void ReleaseAll(WrvBackendState& state) {
   state.grid[0] = 0u;
   state.grid[1] = 0u;
   state.grid[2] = 0u;
-  state.timings = {};
   state.failed_tier = 0u;
   state.t53_bound = false;
   state.t51_bound = false;
@@ -1912,6 +1884,7 @@ inline void RestartStaticCapture(WrvBackendState& state) {
 
 inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camera_pos[3]) {
   WrvBackendState& state = g_backend;
+  const SpikeScope clipmap_scope(&state.spike_frame.clipmap_us, profiler::Measuring());
   const bool custom = state.tier == static_cast<uint32_t>(WrvTier::Custom);
   const float teleport_meters = custom ? std::clamp(g_custom_applied.teleport_meters, 4.f, 64.f) : kWrvLampWipeMeters;
   // A jump of the same magnitude that wipes the lamp cache also invalidates every cached static draw at once.
@@ -1969,6 +1942,7 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
   }
   if (!moved && !teleport) return;
   state.spike_frame.origin_stepped = true;
+  state.frame_origin_steps += 1u;
 
   // Every origin step re-queues the static set for a new epoch. M1 has no CPU-side per-draw world bounds, so it cannot
   // tell which casters touch the newly exposed band; the wave budgets in kSteady*/kBurst* drain the set over several
@@ -2002,6 +1976,7 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
   }
   if (!moved) return;
 
+  PassBegin(context, profiler::WrvGpuRow::CLIPMAP_CLEAR);
   SavedComputeState saved_compute;
   saved_compute.Save(context);
   UploadClipmapConstants(context);
@@ -2047,9 +2022,11 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
   }
   context->CSSetConstantBuffers(11u, 1u, kNullCbs);
   saved_compute.Restore(context);
+  PassEnd(context, profiler::WrvGpuRow::CLIPMAP_CLEAR);
 }
 
 inline void UploadClipmapConstants(ID3D11DeviceContext* context) {
+  const SpikeScope upload_scope(&g_backend.spike_frame.constant_uploads_us, profiler::Measuring());
   WrvBackendState& state = g_backend;
   WrvClipmapCb cb = {};
   for (uint32_t cascade = 0u; cascade < state.cascade_count; ++cascade) {
@@ -2098,22 +2075,12 @@ inline void UploadClipmapConstants(ID3D11DeviceContext* context) {
 }
 
 inline void UploadPassConstants(ID3D11DeviceContext* context, const WrvPassCb& pass) {
+  const SpikeScope upload_scope(&g_backend.spike_frame.constant_uploads_us, profiler::Measuring());
   D3D11_MAPPED_SUBRESOURCE mapped = {};
   if (SUCCEEDED(context->Map(g_backend.pass_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
     std::memcpy(mapped.pData, &pass, sizeof(pass));
     context->Unmap(g_backend.pass_cb, 0u);
   }
-}
-
-inline void PassBegin(ID3D11DeviceContext* context, uint32_t pass) {
-  if (!g_diag_enabled.load(std::memory_order_relaxed)) return;
-  internal::QueryTripleBegin(context, &g_backend.pass_timings[pass]);
-}
-
-// Never gated: diag may have been turned off between the pair, and an open query must still be closed so its slot is
-// reusable. With no query open this returns immediately.
-inline void PassEnd(ID3D11DeviceContext* context, uint32_t pass) {
-  internal::QueryTripleEnd(context, &g_backend.pass_timings[pass]);
 }
 
 // ---------------------------------------------------------------- static voxelizer capture
@@ -2954,7 +2921,7 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
 
   // Radiance.
   {
-    PassBegin(context, kPassRadiance);
+    PassBegin(context, profiler::WrvGpuRow::RADIANCE);
     std::array<ID3D11ShaderResourceView*, 10> srvs = {
         inputs.color, inputs.mrt0, inputs.mrt1, inputs.mrt2, inputs.depth,
         inputs.deferred, inputs.shadow, inputs.lamps, inputs.lamp_tiles, inputs.csm};
@@ -2986,14 +2953,13 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
     }
     context->CSSetShaderResources(0u, 10u, kNullSrvs);
     context->CSSetShaderResources(10u, 6u, kNullSrvs);
-    PassEnd(context, kPassRadiance);
+    PassEnd(context, profiler::WrvGpuRow::RADIANCE);
   }
 
   // Relight runs before inject: it reads the tier words and writes the six face mips, so injecting first would let the
   // relight overwrite fresh Tier-3 voxels whenever their slice came around. Each face texel carries un-premultiplied
   // radiance plus the surface's directional coverage, so six UAVs are enough and the opacity volume is gone.
   {
-    PassBegin(context, kPassRelight);
     std::array<ID3D11ShaderResourceView*, 4> srvs = {state.albedo_srv, state.normal_srv, nullptr, state.lamp_srv};
     std::array<ID3D11ShaderResourceView*, 6> faces = {state.bounce_srv[0], state.bounce_srv[1], state.bounce_srv[2],
                                                        state.bounce_srv[3], state.bounce_srv[4], state.bounce_srv[5]};
@@ -3018,19 +2984,23 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
       pass.state[1] = start;
       pass.state[2] = count;
       UploadPassConstants(context, pass);
+      PassBegin(context, static_cast<profiler::WrvGpuRow>(static_cast<uint32_t>(profiler::WrvGpuRow::RELIGHT_C0)
+                                                          + cascade));
       context->Dispatch(CeilDiv(state.grid[0], 8u), CeilDiv(state.grid[1], 8u), count);
+      PassEnd(context, static_cast<profiler::WrvGpuRow>(static_cast<uint32_t>(profiler::WrvGpuRow::RELIGHT_C0)
+                                                       + cascade));
       state.relight_cursor[cascade] = (start + count) % state.grid[2];
+      state.frame_relight_slices[cascade] += count;
     }
     context->CSSetUnorderedAccessViews(0u, 6u, kNullUavs, nullptr);
     context->CSSetShaderResources(0u, 4u, kNullSrvs);
     context->CSSetShaderResources(10u, 6u, kNullSrvs);
-    PassEnd(context, kPassRelight);
   }
 
   // Inject: 8 UAVs, u0/u1 tier+normal, u2..u7 faces. The shader runs on the radiance grid (half the internal depth), so
   // the dispatch is sized from radiance_w/h and c3 of WrvPass tells it which executable's material flags to test.
   {
-    PassBegin(context, kPassInject);
+    PassBegin(context, profiler::WrvGpuRow::INJECT_GBUFFER);
     std::array<ID3D11ShaderResourceView*, 4> srvs = {inputs.depth, inputs.mrt0, inputs.color, state.radiance_srv};
     std::array<ID3D11UnorderedAccessView*, 8> uavs = {
         state.albedo_uav, state.normal_uav, state.face_mip_uav[0][0], state.face_mip_uav[1][0],
@@ -3048,7 +3018,7 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
     context->Dispatch(CeilDiv(state.radiance_w, 8u), CeilDiv(state.radiance_h, 8u), 1u);
     context->CSSetUnorderedAccessViews(0u, 8u, kNullUavs, nullptr);
     context->CSSetShaderResources(0u, 4u, kNullSrvs);
-    PassEnd(context, kPassInject);
+    PassEnd(context, profiler::WrvGpuRow::INJECT_GBUFFER);
   }
 
   // Aniso mips: one dispatch per face builds that face's mips 1 and 2 and writes mip 2 straight into the bounce texture.
@@ -3057,7 +3027,6 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
   // back to a real cascade without dynamic indexing. A dispatch reads only its own face's mip 0 (one SRV), so the
   // working set is one face instead of six, and mip 2 no longer needs a CopySubresourceRegion.
   {
-    PassBegin(context, kPassMips);
     context->CSSetShader(state.aniso_cs, nullptr, 0u);
     const uint32_t all_mask = (1u << state.cascade_count) - 1u;
     uint32_t active_mask = state.aniso_dirty_mask & all_mask;
@@ -3102,6 +3071,7 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
     const uint32_t mip1_height = std::max(1u, state.grid[1] >> 1u);
     const uint32_t mip1_depth = std::max(1u, state.grid[2] >> 1u);
     BindComputeConstants(context, nullptr);
+    state.frame_mips_refreshed = active_count;
     for (uint32_t face = 0u; face < kWrvFaceCount; ++face) {
       WrvPassCb pass = {};
       pass.state[2] = active_count;
@@ -3119,11 +3089,14 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
       std::array<ID3D11UnorderedAccessView*, 3> uavs = {
           state.face_mip_uav[face][1], state.face_mip_uav[face][2], state.bounce_uav[face]};
       context->CSSetUnorderedAccessViews(0u, 3u, uavs.data(), nullptr);
+      const profiler::WrvGpuRow mip_row =
+          static_cast<profiler::WrvGpuRow>(static_cast<uint32_t>(profiler::WrvGpuRow::ANISO_MIP_POS_X) + face);
+      PassBegin(context, mip_row);
       context->Dispatch(CeilDiv(mip1_width, 4u), CeilDiv(mip1_height, 4u), CeilDiv(mip1_depth * active_count, 4u));
+      PassEnd(context, mip_row);
       context->CSSetUnorderedAccessViews(0u, 3u, kNullUavs, nullptr);
       context->CSSetShaderResources(0u, 1u, kNullSrvs);
     }
-    PassEnd(context, kPassMips);
   }
 }
 
@@ -3159,7 +3132,9 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
   BindComputeConstants(context, inputs.scene_cb);
   context->CSSetShader(state.debug_cs, nullptr, 0u);
   context->CSSetUnorderedAccessViews(0u, 1u, &state.debug_uav, nullptr);
+  PassBegin(context, profiler::WrvGpuRow::DEBUG_VIEW);
   context->Dispatch(CeilDiv(state.screen_w, 8u), CeilDiv(state.screen_h, 8u), 1u);
+  PassEnd(context, profiler::WrvGpuRow::DEBUG_VIEW);
   context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
   context->CSSetShaderResources(0u, 10u, kNullSrvs);
   context->CSSetShaderResources(10u, 6u, kNullSrvs);
@@ -3480,7 +3455,7 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
     context->CSSetConstantBuffers(10u, 1u, &sh_cb);
   };
 
-  PassBegin(context, kPassGiDownsample);
+  PassBegin(context, profiler::WrvGpuRow::GI_DOWNSAMPLE);
   for (uint32_t mip = 0u; mip < levels; ++mip) {
     const bool from_gbuffer = mip == 0u;
     const uint32_t dst_w = mip_dim(state.sh_w, mip);
@@ -3498,10 +3473,10 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
     context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
     context->CSSetShaderResources(0u, 2u, kNullSrvs);
   }
-  PassEnd(context, kPassGiDownsample);
+  PassEnd(context, profiler::WrvGpuRow::GI_DOWNSAMPLE);
 
   {
-    PassBegin(context, kPassGiShTrace);
+    PassBegin(context, profiler::WrvGpuRow::GI_SH_TRACE);
     const uint32_t trace_w = mip_dim(state.sh_w, trace_mip);
     const uint32_t trace_h = mip_dim(state.sh_h, trace_mip);
     upload(trace_w, trace_h, state.screen_w, state.screen_h,
@@ -3533,7 +3508,7 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
     context->CSSetShaderResources(1u, 1u, kNullSrvs);
     context->CSSetShaderResources(2u, 2u, kNullSrvs);
     context->CSSetShaderResources(10u, 6u, kNullSrvs);
-    PassEnd(context, kPassGiShTrace);
+    PassEnd(context, profiler::WrvGpuRow::GI_SH_TRACE);
     if (isfast) state.isfast_noise_bound = true;
   }
 
@@ -3564,7 +3539,7 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
       std::memcpy(mapped.pData, &temporal_cb, sizeof(temporal_cb));
       context->Unmap(state.gi_sh_temporal_cb, 0u);
     }
-    PassBegin(context, kPassGiShTemporal);
+    PassBegin(context, profiler::WrvGpuRow::GI_SH_TEMPORAL);
     BindComputeConstants(context, inputs.scene_cb);
     ID3D11Buffer* temporal_buffer = state.gi_sh_temporal_cb;
     context->CSSetConstantBuffers(10u, 1u, &temporal_buffer);
@@ -3587,6 +3562,9 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
     context->CSSetUnorderedAccessViews(0u, 5u, kNullUavs, nullptr);
     context->CSSetSamplers(0u, 2u, kNullSamplers);
     context->CSSetShaderResources(0u, 12u, kNullSrvs);
+    PassEnd(context, profiler::WrvGpuRow::GI_SH_TEMPORAL);
+    // M2.10: the three history copies are their own row, so the temporal dispatch is not credited with them.
+    PassBegin(context, profiler::WrvGpuRow::GI_SH_HISTORY_COPY);
     // The upsample and the fused evaluation read the same pyramid mips, so the temporal result replaces the trace mips.
     context->CopySubresourceRegion(state.sh_pyramid[0].texture, trace_mip, 0u, 0u, 0u,
                                    state.sh_history[0][write].texture, 0u, nullptr);
@@ -3598,7 +3576,7 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
     }
     context->CopySubresourceRegion(state.sh_coverage.texture, trace_mip, 0u, 0u, 0u,
                                    state.sh_coverage_history[write].texture, 0u, nullptr);
-    PassEnd(context, kPassGiShTemporal);
+    PassEnd(context, profiler::WrvGpuRow::GI_SH_HISTORY_COPY);
     state.sh_history_index = write;
     state.sh_history_state = {
         .frame = temporal.frame,
@@ -3610,7 +3588,7 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
     state.gi_temporal_active = temporal_active;
   }
 
-  PassBegin(context, kPassGiShUpsample);
+  PassBegin(context, profiler::WrvGpuRow::GI_SH_UPSAMPLE);
   for (uint32_t mip = trace_mip; mip > 0u; --mip) {
     const uint32_t dst_w = mip_dim(state.sh_w, mip - 1u);
     const uint32_t dst_h = mip_dim(state.sh_h, mip - 1u);
@@ -3632,8 +3610,10 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
     context->CSSetUnorderedAccessViews(0u, 4u, kNullUavs, nullptr);
     context->CSSetShaderResources(0u, 6u, kNullSrvs);
   }
+  PassEnd(context, profiler::WrvGpuRow::GI_SH_UPSAMPLE);
   {
     // Fused 1/2 -> Full upsample plus Order-1 evaluation against the native full-resolution shading normal.
+    PassBegin(context, profiler::WrvGpuRow::GI_SH_FINAL);
     const uint32_t src_w = state.sh_w;
     const uint32_t src_h = state.sh_h;
     upload(state.screen_w, state.screen_h, src_w, src_h, base_flags);
@@ -3646,8 +3626,8 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
     context->Dispatch(CeilDiv(state.screen_w, 8u), CeilDiv(state.screen_h, 8u), 1u);
     context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
     context->CSSetShaderResources(0u, 7u, kNullSrvs);
+    PassEnd(context, profiler::WrvGpuRow::GI_SH_FINAL);
   }
-  PassEnd(context, kPassGiShUpsample);
 }
 
 // Runs the slim AO chain for one lighting draw and returns the SRV the lighting shader should see at t53: the temporal
@@ -3692,7 +3672,6 @@ inline ID3D11ShaderResourceView* RunAoChain(ID3D11DeviceContext* context, const 
     }
   };
 
-  PassBegin(context, kPassSvgfAo);
   BindComputeConstants(context, inputs.scene_cb);
   ID3D11Buffer* ao_cb = state.ao_denoise_cb;
   context->CSSetConstantBuffers(10u, 1u, &ao_cb);
@@ -3711,7 +3690,9 @@ inline ID3D11ShaderResourceView* RunAoChain(ID3D11DeviceContext* context, const 
   context->CSSetShaderResources(0u, 6u, temporal_srvs.data());
   context->CSSetUnorderedAccessViews(0u, 2u, temporal_uavs.data(), nullptr);
   context->CSSetShader(state.ao_denoise_cs, nullptr, 0u);
+  PassBegin(context, profiler::WrvGpuRow::AO_TEMPORAL);
   context->Dispatch(groups_x, groups_y, 1u);
+  PassEnd(context, profiler::WrvGpuRow::AO_TEMPORAL);
   context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
   context->CSSetShaderResources(0u, 6u, kNullSrvs);
   state.ao_history_index = write;
@@ -3726,7 +3707,9 @@ inline ID3D11ShaderResourceView* RunAoChain(ID3D11DeviceContext* context, const 
     context->CSSetShaderResources(0u, 3u, filter_srvs.data());
     context->CSSetUnorderedAccessViews(0u, 1u, &filter_uav, nullptr);
     context->CSSetShader(state.ao_filter_cs, nullptr, 0u);
+    PassBegin(context, profiler::WrvGpuRow::AO_SPATIAL);
     context->Dispatch(groups_x, groups_y, 1u);
+    PassEnd(context, profiler::WrvGpuRow::AO_SPATIAL);
     context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
     context->CSSetShaderResources(0u, 3u, kNullSrvs);
     final_view = state.ao_ping[iteration & 1u].srv;
@@ -3740,30 +3723,15 @@ inline ID3D11ShaderResourceView* RunAoChain(ID3D11DeviceContext* context, const 
     context->CSSetShaderResources(0u, 5u, upsample_srvs.data());
     context->CSSetUnorderedAccessViews(0u, 1u, &state.ao_output.uav, nullptr);
     context->CSSetShader(state.ao_upsample_cs, nullptr, 0u);
+    PassBegin(context, profiler::WrvGpuRow::AO_UPSAMPLE);
     context->Dispatch(CeilDiv(state.screen_w, 8u), CeilDiv(state.screen_h, 8u), 1u);
+    PassEnd(context, profiler::WrvGpuRow::AO_UPSAMPLE);
     context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
     context->CSSetShaderResources(0u, 5u, kNullSrvs);
     final_view = state.ao_output.srv;
   }
   context->CSSetSamplers(0u, 2u, kNullSamplers);
-  PassEnd(context, kPassSvgfAo);
   return final_view;
-}
-
-inline float* TimingField(WrvPassTimings& timings, uint32_t pass) {
-  switch (pass) {
-    case kPassRadiance: return &timings.radiance_ms;
-    case kPassInject: return &timings.inject_ms;
-    case kPassRelight: return &timings.relight_ms;
-    case kPassMips: return &timings.mips_ms;
-    case kPassDiffuseAo: return &timings.diffuse_ao_ms;
-    case kPassSvgfAo: return &timings.svgf_ao_ms;
-    case kPassGiDownsample: return &timings.gi_downsample_ms;
-    case kPassGiShTrace: return &timings.gi_sh_trace_ms;
-    case kPassGiShTemporal: return &timings.gi_sh_temporal_ms;
-    case kPassGiShUpsample: return &timings.gi_sh_upsample_ms;
-    default: return &timings.total_ms;
-  }
 }
 
 inline bool IsSupportedLightingHash(WrvGameProfile profile, uint32_t hash) {
@@ -3781,6 +3749,17 @@ inline ID3D11DeviceContext* GetImmediateContext(reshade::api::command_list* cmd_
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
   if (context == nullptr || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return nullptr;
   return context;
+}
+
+// M2.10: the game's lighting draw consumes WRV output, so it is timed as a pair across the draw: the pre-draw shader
+// hook opens it after the WRV passes, and the on_drawn hook closes it. Two rows, one for the main lighting pass and one
+// for Kai's reflective-surface pass.
+inline void BeginConsumerDraw(reshade::api::command_list* cmd_list, profiler::WrvGpuRow row) {
+  profiler::Begin(GetImmediateContext(cmd_list), row);
+}
+
+inline void EndConsumerDraw(reshade::api::command_list* cmd_list, profiler::WrvGpuRow row) {
+  profiler::End(GetImmediateContext(cmd_list), row);
 }
 
 // Releasing a debug texture while its SRV is still bound to t53 keeps the resource alive; always unbind first.
@@ -3968,55 +3947,12 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
     if (scene_cb == nullptr) return;
   }
 
-  // Voxelizer GPU timing: the first admitted reissue of a frame takes a free in-flight slot and starts its disjoint;
-  // every reissue then adds a begin/end timestamp pair, so the report reads a real per-frame pass total instead of one
-  // draw's sample. A slot already started is still filled and closed below, so turning the log off never strands one.
-  if (g_diag_enabled.load(std::memory_order_relaxed)
-      && state.voxelize_timing_active >= kWrvVoxelizeTimingSlots) {
-    ID3D11Device* device = nullptr;
-    context->GetDevice(&device);
-    const D3D11_QUERY_DESC disjoint_desc = {.Query = D3D11_QUERY_TIMESTAMP_DISJOINT, .MiscFlags = 0u};
-    for (uint32_t index = 0u; device != nullptr && index < kWrvVoxelizeTimingSlots; ++index) {
-      WrvBackendState::VoxelizeTimingSlot& slot = state.voxelize_timings[index];
-      if (slot.open || slot.pending) continue;
-      if (slot.disjoint == nullptr && FAILED(device->CreateQuery(&disjoint_desc, &slot.disjoint))) {
-        slot.disjoint = nullptr;
-        continue;
-      }
-      slot.sample_count = 0u;
-      context->Begin(slot.disjoint);
-      slot.open = true;
-      state.voxelize_timing_active = index;
-      break;
-    }
-    if (device != nullptr) device->Release();
-  }
-  ID3D11Query* timestamp_begin = nullptr;
-  ID3D11Query* timestamp_end = nullptr;
-  WrvBackendState::VoxelizeTimingSlot* timing_slot = nullptr;
-  if (state.voxelize_timing_active < kWrvVoxelizeTimingSlots) {
-    timing_slot = &state.voxelize_timings[state.voxelize_timing_active];
-    if (timing_slot->sample_count < kWrvVoxelizeTimingMaxSamples) {
-      ID3D11Device* device = nullptr;
-      context->GetDevice(&device);
-      if (device != nullptr) {
-        const D3D11_QUERY_DESC timestamp_desc = {.Query = D3D11_QUERY_TIMESTAMP, .MiscFlags = 0u};
-        if (timing_slot->begin[timing_slot->sample_count] == nullptr) {
-          device->CreateQuery(&timestamp_desc, &timing_slot->begin[timing_slot->sample_count]);
-        }
-        if (timing_slot->end[timing_slot->sample_count] == nullptr) {
-          device->CreateQuery(&timestamp_desc, &timing_slot->end[timing_slot->sample_count]);
-        }
-        device->Release();
-      }
-      timestamp_begin = timing_slot->begin[timing_slot->sample_count];
-      timestamp_end = timing_slot->end[timing_slot->sample_count];
-    }
-  }
-  if (timestamp_begin != nullptr) context->End(timestamp_begin);
+  // M2.10: the voxelizer draw is one profiler row per caster class; the ring sums every reissue in the frame.
+  const profiler::WrvGpuRow voxelize_row =
+      (shadow ? profiler::WrvGpuRow::VOXELIZE_SHADOW : profiler::WrvGpuRow::VOXELIZE_CAMERA);
+  PassBegin(context, voxelize_row);
   IssueVoxelizerDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb);
-  if (timestamp_end != nullptr) context->End(timestamp_end);
-  if (timestamp_begin != nullptr && timestamp_end != nullptr) timing_slot->sample_count += 1u;
+  PassEnd(context, voxelize_row);
   if (scene_cb != nullptr) scene_cb->Release();
 
   state.captured_epoch.insert_or_assign(key, state.capture_wave_epoch);
@@ -4178,20 +4114,11 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   // Toggling a consumer off releases its chain on that lighting draw, so the report drops back to 0 ms and 0 MB. The
   // t51/t53 bindings were already dropped above; both chains are re-created lazily when the consumer returns.
   if (!need_ao) {
-    // Zeroed before the chain is gone: an in-flight svgf_ao query still resolves on OnPresent, so the published value has
-    // to be overridden on every frame AO is off, not only on the frame its resources are released.
-    state.timings.svgf_ao_ms = 0.f;
     if (state.ao_history[0].texture != nullptr) {
       ReleaseAoChain(state);
     }
   }
   if (!need_gi) {
-    // Zeroed before the chain is gone: an in-flight gi_* query still resolves on OnPresent, so the published values have
-    // to be overridden on every frame GI is off, not only on the frame its resources are released.
-    state.timings.gi_downsample_ms = 0.f;
-    state.timings.gi_sh_trace_ms = 0.f;
-    state.timings.gi_sh_temporal_ms = 0.f;
-    state.timings.gi_sh_upsample_ms = 0.f;
     ReleaseShChain(state);
   }
   // M2.8b: turning Sky Lighting off clears the remembered sky on the same draw. The capture itself runs later, at the
@@ -4219,7 +4146,9 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     }
     if (device != nullptr) device->Release();
     if (state.sky_scene_cb != nullptr && state.sky_scene_cb_bytes == scene_desc.ByteWidth) {
+      profiler::Begin(context, profiler::WrvGpuRow::COPY_SCENE_CB);
       context->CopyResource(state.sky_scene_cb, inputs.scene_cb);
+      profiler::End(context, profiler::WrvGpuRow::COPY_SCENE_CB);
       state.sky_scene_copied_frame = state.frame_index;
     } else {
       state.sky_scene_copied_frame = std::numeric_limits<uint64_t>::max();
@@ -4266,13 +4195,9 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   if (need_ao) {
     ID3D11ShaderResourceView* ao_isfast =
         (g_ao_isfast >= 0.5f && temporal.isfast_noise.handle != 0u) ? NativeView(temporal.isfast_noise) : nullptr;
-    PassBegin(context, kPassDiffuseAo);
+    PassBegin(context, profiler::WrvGpuRow::DIFFUSE_AO);
     RunDiffuseAoPass(context, inputs, RequestedQuality(g_ao_quality), ao_divisor, ao_isfast);
-    PassEnd(context, kPassDiffuseAo);
-  } else {
-    // AO off this frame, so no diffuse_ao window opens: without this the last measurement of the chain that produced
-    // AO before it was switched off stays published forever.
-    state.timings.diffuse_ao_ms = 0.f;
+    PassEnd(context, profiler::WrvGpuRow::DIFFUSE_AO);
   }
 
   ID3D11ShaderResourceView* gi_raw_view = nullptr;
@@ -4518,6 +4443,7 @@ inline void OnSecondaryLightingDraw(reshade::api::command_list* cmd_list) {
 // sky.
 inline void OnSkyCapture(reshade::api::command_list* cmd_list, reshade::api::resource_view depth_view) {
   WrvBackendState& state = g_backend;
+  const SpikeScope sky_scope(&state.spike_frame.sky_capture_us, profiler::Measuring());
   state.sky_skip_reason = "off";
   if (DesiredTier() == 0u || !GiActive() || g_sky_light < 0.5f) return;
   if (state.sky_capture[0].texture == nullptr || state.sky_resolved.texture == nullptr
@@ -4561,14 +4487,18 @@ inline void OnSkyCapture(reshade::api::command_list* cmd_list, reshade::api::res
   context->CSSetSamplers(0u, 2u, samplers.data());
   context->CSSetShader(state.sky_capture_cs, nullptr, 0u);
   context->CSSetUnorderedAccessViews(0u, 1u, &state.sky_capture[write].uav, nullptr);
+  PassBegin(context, profiler::WrvGpuRow::SKY_CAPTURE);
   context->Dispatch(CeilDiv(kWrvSkySize, 8u), CeilDiv(kWrvSkySize, 8u), 1u);
+  PassEnd(context, profiler::WrvGpuRow::SKY_CAPTURE);
   context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
   context->CSSetShaderResources(0u, 3u, kNullSrvs);
 
   context->CSSetShaderResources(0u, 1u, &state.sky_capture[write].srv);
   context->CSSetShader(state.sky_resolve_cs, nullptr, 0u);
   context->CSSetUnorderedAccessViews(0u, 1u, &state.sky_resolved.uav, nullptr);
+  PassBegin(context, profiler::WrvGpuRow::SKY_RESOLVE);
   context->Dispatch(CeilDiv(kWrvSkySize, 8u), CeilDiv(kWrvSkySize, 8u), 1u);
+  PassEnd(context, profiler::WrvGpuRow::SKY_RESOLVE);
   context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
   context->CSSetShaderResources(0u, 1u, kNullSrvs);
   context->CSSetSamplers(0u, 2u, kNullSamplers);
@@ -4613,10 +4543,9 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   }
   ID3D11DeviceContext* context = GetImmediateContext(cmd_list);
   if (context == nullptr) return;
-  // M2.4: the whole observation, voxel reissue included, timed only while the debug log is on: two clock reads on every
-  // draw of the frame would otherwise be most of what the recorder measures.
-  const SpikeScope observe_scope(&state.spike_frame.observe_us,
-                                 g_diag_enabled.load(std::memory_order_relaxed));
+  // M2.4/M2.10: the whole observation, voxel reissue included, is timed while the profiler or the debug log is on: two
+  // clock reads on every draw of the frame would otherwise be most of what the recorder measures.
+  const SpikeScope observe_scope(&state.spike_frame.observe_us, profiler::Measuring());
 
   ID3D11Device* device = nullptr;
   context->GetDevice(&device);
@@ -4636,6 +4565,12 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   if (state.last_seen_frame != frame) {
     state.last_seen_frame = frame;
     state.frame_index = frame;
+    // M2.10: open the profiler frame before any WRV pass can bracket a GPU pair.
+    profiler::BeginFrame(context, frame);
+    state.profiler_last_draws_observed = internal::g_render.draws_observed;
+    state.frame_origin_steps = 0u;
+    state.frame_mips_refreshed = 0u;
+    for (uint32_t& slices : state.frame_relight_slices) slices = 0u;
     // A frame starts with no verdict: OnLightingDrawn publishes this frame's result, and a frame without a lighting
     // draw must report "none" instead of the previous frame's answer.
     ClearLightingBindVerdict(state);
@@ -4817,11 +4752,13 @@ inline void PollOctantReadback(ID3D11DeviceContext* context) {
   if (state.octant_staging == nullptr) return;
   // The published mask and its decay feed the report and the debug view's compass, which reads the octant buffer directly
   // and therefore needs this poll's epoch reset; nothing in the WRV image path reads them. Diag-off frames skip the copy
-  // and the Map, and the next diag-on frame polls again.
-  if (!g_diag_enabled.load(std::memory_order_relaxed) && RequestedDebugView() == 0u) return;
+  // and the Map unless the profiler is measuring, and the next diag-on frame polls again.
+  if (!g_diag_enabled.load(std::memory_order_relaxed) && RequestedDebugView() == 0u && !profiler::Measuring()) return;
   if (!state.octant_map_pending) {
     const D3D11_BOX box = {.left = 0u, .top = 0u, .front = 0u, .right = 8u, .bottom = 1u, .back = 1u};
+    PassBegin(context, profiler::WrvGpuRow::COPY_OCTANT_READBACK);
     context->CopySubresourceRegion(state.octant_staging, 0u, 0u, 0u, 0u, state.octant_buffer, 0u, &box);
+    PassEnd(context, profiler::WrvGpuRow::COPY_OCTANT_READBACK);
     state.octant_map_pending = true;
     return;
   }
@@ -4852,55 +4789,6 @@ inline void PollOctantReadback(ID3D11DeviceContext* context) {
     context->Unmap(state.octant_staging, 0u);
   }
   state.octant_map_pending = false;
-}
-
-inline void PollPassTimings(ID3D11DeviceContext* context) {
-  WrvBackendState& state = g_backend;
-  for (uint32_t pass = 0u; pass < kPassCount; ++pass) {
-    // kPassVoxelize is measured by the per-draw pool below, not by a pass triple.
-    if (pass == kPassVoxelize) continue;
-    const double measured = internal::QueryTriplePoll(context, &state.pass_timings[pass]);
-    if (measured < 0.0) continue;
-    float& field = *TimingField(state.timings, pass);
-    field = field <= 0.f ? static_cast<float>(measured) : field * 0.9f + static_cast<float>(measured) * 0.1f;
-  }
-}
-
-// Sums one frame slot's begin/end pairs into the voxelizer EMA. Slots are polled without flushing, so a result that is
-// still on the GPU simply waits for a later present.
-inline void PollVoxelizeTimings(ID3D11DeviceContext* context) {
-  WrvBackendState& state = g_backend;
-  for (WrvBackendState::VoxelizeTimingSlot& slot : state.voxelize_timings) {
-    if (!slot.pending) continue;
-    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint = {};
-    const HRESULT disjoint_result = context->GetData(slot.disjoint, &disjoint, sizeof(disjoint),
-                                                     D3D11_ASYNC_GETDATA_DONOTFLUSH);
-    if (disjoint_result == S_FALSE) continue;
-    slot.pending = false;
-    if (disjoint_result != S_OK || disjoint.Disjoint || disjoint.Frequency == 0u) {
-      slot.sample_count = 0u;
-      continue;
-    }
-    UINT64 total_ticks = 0u;
-    uint32_t samples = 0u;
-    for (uint32_t index = 0u; index < slot.sample_count; ++index) {
-      UINT64 begin = 0u;
-      UINT64 end = 0u;
-      if (context->GetData(slot.begin[index], &begin, sizeof(begin), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK
-          || context->GetData(slot.end[index], &end, sizeof(end), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK
-          || end <= begin) {
-        continue;
-      }
-      total_ticks += end - begin;
-      samples += 1u;
-    }
-    slot.sample_count = 0u;
-    if (samples == 0u) continue;
-    const double milliseconds = static_cast<double>(total_ticks) * 1000.0 / static_cast<double>(disjoint.Frequency);
-    state.timings.voxelize_ms = state.timings.voxelize_ms <= 0.f
-        ? static_cast<float>(milliseconds)
-        : state.timings.voxelize_ms * 0.9f + static_cast<float>(milliseconds) * 0.1f;
-  }
 }
 
 inline void PublishRuntimeStats() {
@@ -5028,25 +4916,6 @@ inline void PublishRuntimeStats() {
       .failed = capture_status.failed_count,
       .error = capture_status.error,
   };
-  // total_ms belongs to WRV: it is the sum of the WRV passes. The M0 frame total (g_render.total_ms) is a different
-  // measurement and is published separately as frame_gpu_ms.
-  WrvPassTimings timings = state.timings;
-  // A released chain cannot keep reporting its last measurement while an in-flight query resolves after the switch: the
-  // raw allocations are the proof a chain ran this frame, so the cone pass, the slim AO chain and the SH chain each
-  // report zero once their own resources are gone.
-  if (state.raw_bytes == 0u) timings.diffuse_ao_ms = 0.f;
-  if (state.ao_denoise_bytes == 0u) timings.svgf_ao_ms = 0.f;
-  if (state.sh_pyramid_bytes == 0u) {
-    timings.gi_downsample_ms = 0.f;
-    timings.gi_sh_trace_ms = 0.f;
-    timings.gi_sh_temporal_ms = 0.f;
-    timings.gi_sh_upsample_ms = 0.f;
-  }
-  timings.total_ms = timings.voxelize_ms + timings.radiance_ms + timings.inject_ms + timings.relight_ms
-                     + timings.mips_ms + timings.diffuse_ao_ms + timings.svgf_ao_ms
-                     + timings.gi_downsample_ms + timings.gi_sh_trace_ms + timings.gi_sh_temporal_ms
-                     + timings.gi_sh_upsample_ms;
-  g_runtime_stats.timings = timings;
 }
 
 // ---------------------------------------------------------------- public callbacks
@@ -5090,6 +4959,56 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   // M2.4: the spike recorder closes the frame here, including the tier-off frame so a switch back to Off resets it.
   const std::chrono::steady_clock::time_point present_begin = std::chrono::steady_clock::now();
   WrvBackendState& state = g_backend;
+  // M2.10: the profiler frame inputs are read before UpdateSpikeRecorder clears spike_frame for the next frame.
+  profiler::WrvProfilerFrameInputs profiler_inputs = {};
+  const auto read_cpu_rows = [&state, &profiler_inputs]() {
+    profiler_inputs.cpu_us[static_cast<size_t>(profiler::WrvCpuRow::DRAW_OBSERVATION)] = state.spike_frame.observe_us;
+    profiler_inputs.cpu_us[static_cast<size_t>(profiler::WrvCpuRow::STATIC_REISSUE)] = state.spike_frame.reissue_us;
+    profiler_inputs.cpu_us[static_cast<size_t>(profiler::WrvCpuRow::LIGHTING_SETUP)] = state.spike_frame.lighting_us;
+    profiler_inputs.cpu_us[static_cast<size_t>(profiler::WrvCpuRow::SKY_CAPTURE_HOST)] =
+        state.spike_frame.sky_capture_us;
+    profiler_inputs.cpu_us[static_cast<size_t>(profiler::WrvCpuRow::CLIPMAP_ORIGIN)] = state.spike_frame.clipmap_us;
+    profiler_inputs.cpu_us[static_cast<size_t>(profiler::WrvCpuRow::CONSTANT_UPLOADS)] =
+        state.spike_frame.constant_uploads_us;
+    profiler_inputs.cpu_us[static_cast<size_t>(profiler::WrvCpuRow::LAMP_POLL)] = state.spike_frame.lamp_poll_us;
+  };
+  const uint64_t draws_observed = internal::g_render.draws_observed;
+  double relight_slices = 0.0;
+  for (uint32_t slices : state.frame_relight_slices) relight_slices += static_cast<double>(slices);
+  profiler_inputs.counters = {
+      .draws_observed = static_cast<double>(draws_observed - state.profiler_last_draws_observed),
+      .reissue_direct = static_cast<double>(state.frame_reissues - state.frame_indirect_reissues),
+      .reissue_indirect = static_cast<double>(state.frame_indirect_reissues),
+      .reissue_triangles = static_cast<double>(state.frame_reissue_triangles),
+      .wave_active = state.recapture_wave_active ? 1.0 : 0.0,
+      .origin_steps = static_cast<double>(state.frame_origin_steps),
+      .relight_slices = relight_slices,
+      .relight_slices_per_cascade = {},
+      .lamps_uploaded = static_cast<double>(state.lamp_upload_count),
+      .octants_occupied = static_cast<double>(std::popcount(state.octant_clipmap)),
+      .mips_refreshed = static_cast<double>(state.frame_mips_refreshed),
+  };
+  for (uint32_t cascade = 0u; cascade < kMaxWrvCascades; ++cascade) {
+    profiler_inputs.counters.relight_slices_per_cascade[cascade] =
+        static_cast<double>(state.frame_relight_slices[cascade]);
+  }
+  state.profiler_last_draws_observed = draws_observed;
+  const uint32_t volume_depth = state.grid[2] * state.cascade_count;
+  const uint32_t bounce_width = std::max(1u, state.grid[0] / kWrvAnisoMipDivisor);
+  const uint32_t bounce_height = std::max(1u, state.grid[1] / kWrvAnisoMipDivisor);
+  const uint32_t bounce_depth = std::max(1u, state.grid[2] / kWrvAnisoMipDivisor) * state.cascade_count;
+  const auto megabytes = [](uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
+  profiler_inputs.memory_mb = {
+      megabytes(Bytes3D(state.grid[0], state.grid[1], volume_depth, 1u, 4u) * 2u),
+      megabytes(Bytes3D(state.grid[0], state.grid[1], volume_depth, kWrvAnisoMipCount, 8u) * kWrvFaceCount),
+      megabytes(Bytes3D(bounce_width, bounce_height, bounce_depth, 1u, 8u) * kWrvFaceCount),
+      megabytes(state.ao_denoise_bytes),
+      megabytes(state.sh_pyramid_bytes),
+      megabytes(state.sky_bytes + state.sky_open_bytes),
+      megabytes(state.raw_bytes),
+      megabytes(state.vram_bytes + state.ao_denoise_bytes),
+  };
+  profiler_inputs.frame_gpu_ms = internal::g_render.total_ms;
   // The debug-view capture runs before the tier gate: a cold capture starts from Off and needs the swapchain readback
   // even while WRV has released every resource. It also runs before ReShade draws its overlay, so the PNGs stay clean.
   capture::OnPresent(queue, swapchain, state.recapture_wave_active || state.recapture_pending,
@@ -5116,8 +5035,12 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     WriteFlag(g_flag_targets.ao_bound, 0.f);
     WriteFlag(g_flag_targets.char_ao, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
+    read_cpu_rows();
     UpdateSpikeRecorder(state, present_begin);
+    profiler_inputs.cpu_us[static_cast<size_t>(profiler::WrvCpuRow::PRESENT_WORK)] = state.spike_last_present_us;
+    profiler_inputs.frame_time_ms = state.spike_last_interval_ms;
     PublishRuntimeStats();
+    profiler::EndFrame(nullptr, profiler_inputs);
     return;
   }
   auto* immediate = queue != nullptr ? queue->get_immediate_command_list() : nullptr;
@@ -5130,20 +5053,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     UnbindGi(context);
     UnbindDebug(context);
   }
-  const bool diag = g_diag_enabled.load(std::memory_order_relaxed);
   if (context != nullptr && state.tier != 0u) {
-    // An open voxelizer slot is always closed, whether or not the log is still on, or its timestamp ring would be lost.
-    if (state.voxelize_timing_active < kWrvVoxelizeTimingSlots) {
-      WrvBackendState::VoxelizeTimingSlot& slot = state.voxelize_timings[state.voxelize_timing_active];
-      context->End(slot.disjoint);
-      slot.open = false;
-      slot.pending = true;
-      state.voxelize_timing_active = kWrvVoxelizeTimingSlots;
-    } else if (state.frame_reissues == 0u) {
-      // Standing still re-issues nothing, so the last measured voxelizer time decays to a true zero.
-      state.timings.voxelize_ms *= 0.9f;
-      if (state.timings.voxelize_ms < 0.0005f) state.timings.voxelize_ms = 0.f;
-    }
     // The lamp poll is timed separately because it is the one present cost the spike recorder must be able to attribute
     // on its own: a cache parse of the whole lit table is invisible inside the present total.
     const auto lamp_poll_begin = std::chrono::steady_clock::now();
@@ -5153,20 +5063,21 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     // PollOctantReadback decides for itself: the report needs it with the log on, the debug view's compass reads the
     // octant buffer directly and needs it while a view is selected.
     PollOctantReadback(context);
-    if (diag) {
-      PollPassTimings(context);
-      PollVoxelizeTimings(context);
-    }
   }
   // A requested tier whose resources never came up (unsupported game or a failed creation) still publishes, with
   // tier 0 plus the latched backend_reason/backend_status, instead of silently looking like Off.
+  read_cpu_rows();
   UpdateSpikeRecorder(state, present_begin);
+  profiler_inputs.cpu_us[static_cast<size_t>(profiler::WrvCpuRow::PRESENT_WORK)] = state.spike_last_present_us;
+  profiler_inputs.frame_time_ms = state.spike_last_interval_ms;
   PublishRuntimeStats();
+  profiler::EndFrame(context, profiler_inputs);
 }
 
 inline void OnDestroyDevice(reshade::api::device* device) {
   (void)device;
   capture::OnDestroyDevice();
+  profiler::OnDestroyDevice();
   ReleaseAll(g_backend);
   WriteFlag(g_flag_targets.enabled, 0.f);
   WriteFlag(g_flag_targets.debug_bound, 0.f);
