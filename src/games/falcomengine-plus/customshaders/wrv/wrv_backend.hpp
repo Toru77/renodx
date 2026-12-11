@@ -224,6 +224,25 @@ struct WrvBackendState {
   bool ao_temporal_active = false;
   bool isfast_noise_bound = false;
 
+  // M2.8b sky lighting: two 16x16 hemispherical-octahedral captures that ping-pong (a typed UAV cannot be loaded), the
+  // resolved map the GI trace reads, and the trace-size openness the Sky Light debug view shows. The captures are cleared
+  // on allocation, when the feature turns off and after a loading gap, so a scene change cannot reuse an old sky.
+  std::array<WrvScreenTexture, 2> sky_capture = {};
+  WrvScreenTexture sky_resolved = {};
+  WrvScreenTexture sky_open = {};
+  uint32_t sky_index = 0u;
+  uint64_t sky_bytes = 0u;
+  uint64_t sky_open_bytes = 0u;
+  uint64_t sky_last_lighting_frame = std::numeric_limits<uint64_t>::max();
+  uint64_t sky_captured_frame = std::numeric_limits<uint64_t>::max();
+  // M2.8b: the lighting draw's scene constants copied for the tonemap capture. The game may rewrite its own buffer between
+  // the two draws, so the copy is the only source the capture trusts.
+  ID3D11Buffer* sky_scene_cb = nullptr;
+  uint32_t sky_scene_cb_bytes = 0u;
+  uint64_t sky_scene_copied_frame = std::numeric_limits<uint64_t>::max();
+  uint32_t sky_reset_count = 0u;
+  const char* sky_skip_reason = "not run";
+
   // Constant buffers and pipelines.
   ID3D11Buffer* clipmap_cb = nullptr;
   ID3D11Buffer* pass_cb = nullptr;
@@ -268,6 +287,8 @@ struct WrvBackendState {
   ID3D11ComputeShader* gi_sh_temporal_cs = nullptr;
   ID3D11ComputeShader* gi_sh_upsample_cs = nullptr;
   ID3D11ComputeShader* gi_sh_eval_cs = nullptr;
+  ID3D11ComputeShader* sky_capture_cs = nullptr;
+  ID3D11ComputeShader* sky_resolve_cs = nullptr;
   ID3D11RasterizerState* voxel_rasterizer = nullptr;
   ID3D11DepthStencilState* voxel_depth_state = nullptr;
   ID3D11BlendState* voxel_blend_state = nullptr;
@@ -829,10 +850,30 @@ inline void ReleaseAoChain(WrvBackendState& state) {
   state.ao_history_state = {};
 }
 
+// M2.8b: releases the remembered sky (two 16x16 RGBA16F captures and the resolve, 2048 bytes each) and the scene-constant
+// copy the capture reads. The Sky Light view's openness target follows the view selection and the SH chain release instead.
+inline void ReleaseSkyTargets(WrvBackendState& state) {
+  const bool had_targets = state.sky_capture[0].texture != nullptr || state.sky_resolved.texture != nullptr;
+  for (auto& slot : state.sky_capture) ReleaseWrvScreenTexture(slot);
+  ReleaseWrvScreenTexture(state.sky_resolved);
+  ReleaseCom(state.sky_scene_cb);
+  state.sky_scene_cb_bytes = 0u;
+  state.sky_scene_copied_frame = std::numeric_limits<uint64_t>::max();
+  state.vram_bytes = state.vram_bytes >= state.sky_bytes ? state.vram_bytes - state.sky_bytes : 0u;
+  state.sky_bytes = 0u;
+  state.sky_index = 0u;
+  state.sky_captured_frame = std::numeric_limits<uint64_t>::max();
+  if (had_targets) state.sky_reset_count += 1u;
+}
+
 // Releases the M2.2 SH chain: the packed depth-normal pyramid, the packed SH pyramid, the fused full-resolution output,
 // the M2.6 probe coverage pyramid and the temporal history. The bytes are tracked separately so the report can show the
 // SH footprint next to raw/AO.
 inline void ReleaseShChain(WrvBackendState& state) {
+  ReleaseSkyTargets(state);
+  ReleaseWrvScreenTexture(state.sky_open);
+  state.vram_bytes = state.vram_bytes >= state.sky_open_bytes ? state.vram_bytes - state.sky_open_bytes : 0u;
+  state.sky_open_bytes = 0u;
   ReleaseShPyramid(state.dn_pyramid);
   for (auto& pyramid : state.sh_pyramid) ReleaseShPyramid(pyramid);
   ReleaseShPyramid(state.sh_coverage);
@@ -851,6 +892,50 @@ inline void ReleaseShChain(WrvBackendState& state) {
   state.sh_history_state = {};
   state.vram_bytes = state.vram_bytes >= state.sh_pyramid_bytes ? state.vram_bytes - state.sh_pyramid_bytes : 0u;
   state.sh_pyramid_bytes = 0u;
+}
+
+// M2.8b sky capture: edge length of the 16x16 hemispherical-octahedral capture and resolve.
+inline constexpr uint32_t kWrvSkySize = 16u;
+// The loading-gap threshold matches kDynCubeLoadingStaleFrames in addon.cpp; the backend cannot see that anonymous
+// constant.
+inline constexpr uint64_t kWrvSkyLoadingStaleFrames = 5u;
+
+// Clears the captures and the resolve: allocation, the feature turning off and a loading gap all go through here so no
+// remembered sky survives a scene it was not captured in.
+inline void ClearSkyTargets(WrvBackendState& state, ID3D11DeviceContext* context) {
+  if (context == nullptr) return;
+  const FLOAT zero[4] = {0.f, 0.f, 0.f, 0.f};
+  for (auto& slot : state.sky_capture) {
+    if (slot.uav != nullptr) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
+  }
+  if (state.sky_resolved.uav != nullptr) {
+    context->ClearUnorderedAccessViewFloat(state.sky_resolved.uav, zero);
+  }
+  state.sky_index = 0u;
+  state.sky_captured_frame = std::numeric_limits<uint64_t>::max();
+  state.sky_reset_count += 1u;
+}
+
+inline bool EnsureSkyTargets(ID3D11Device* device, ID3D11DeviceContext* context) {
+  WrvBackendState& state = g_backend;
+  if (state.sky_capture[0].texture != nullptr && state.sky_resolved.texture != nullptr) return true;
+  ReleaseSkyTargets(state);
+  for (auto& slot : state.sky_capture) {
+    if (!CreateWrvScreenTexture(device, kWrvSkySize, kWrvSkySize, DXGI_FORMAT_R16G16B16A16_FLOAT, slot)) {
+      RecordInitFailure("sky_capture", E_FAIL);
+      ReleaseSkyTargets(state);
+      return false;
+    }
+  }
+  if (!CreateWrvScreenTexture(device, kWrvSkySize, kWrvSkySize, DXGI_FORMAT_R16G16B16A16_FLOAT, state.sky_resolved)) {
+    RecordInitFailure("sky_resolved", E_FAIL);
+    ReleaseSkyTargets(state);
+    return false;
+  }
+  ClearSkyTargets(state, context);
+  state.sky_bytes = static_cast<uint64_t>(kWrvSkySize) * kWrvSkySize * 8u * 3u;
+  state.vram_bytes += state.sky_bytes;
+  return true;
 }
 
 // Releases the M2 consumer pair: the raw AO cone target and the slim AO and SH chains.
@@ -919,6 +1004,9 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.gi_sh_temporal_cs);
   ReleaseCom(state.gi_sh_upsample_cs);
   ReleaseCom(state.gi_sh_eval_cs);
+  ReleaseCom(state.sky_capture_cs);
+  ReleaseCom(state.sky_resolve_cs);
+  ReleaseCom(state.sky_scene_cb);
   ReleaseCom(state.voxel_rasterizer);
   ReleaseCom(state.voxel_depth_state);
   ReleaseCom(state.voxel_blend_state);
@@ -1450,6 +1538,20 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
     const HRESULT result = CreateComputeShader(device, __wrv_gi_sh_eval, &state.gi_sh_eval_cs);
     if (FAILED(result)) {
       RecordInitFailure("gi_sh_eval_cs", result);
+      return false;
+    }
+  }
+  if (state.sky_capture_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_sky_capture, &state.sky_capture_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("sky_capture_cs", result);
+      return false;
+    }
+  }
+  if (state.sky_resolve_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_sky_resolve, &state.sky_resolve_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("sky_resolve_cs", result);
       return false;
     }
   }
@@ -2795,6 +2897,8 @@ struct WrvLightingInputs {
   ID3D11ShaderResourceView* lamps = nullptr;
   ID3D11ShaderResourceView* lamp_tiles = nullptr;
   ID3D11ShaderResourceView* csm = nullptr;
+  // M2.8b: the lighting draw's t17 environment cube, used as the sky's fallback. Optional, never required.
+  ID3D11ShaderResourceView* env_cube = nullptr;
   ID3D11Buffer* scene_cb = nullptr;
 };
 
@@ -2945,12 +3049,23 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
 
 inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& inputs, uint32_t view,
                          ID3D11ShaderResourceView* gi_raw, ID3D11ShaderResourceView* ao_raw,
-                         ID3D11ShaderResourceView* gi, ID3D11ShaderResourceView* ao_sky) {
+                         ID3D11ShaderResourceView* gi, ID3D11ShaderResourceView* ao_sky,
+                         ID3D11ShaderResourceView* sky_open) {
   WrvBackendState& state = g_backend;
   if (view == 0u || state.debug_uav == nullptr) return;
-  std::array<ID3D11ShaderResourceView*, 10> first = {state.albedo_srv, state.normal_srv, nullptr,
-                                                     inputs.depth,      state.radiance_srv, state.octant_srv,
-                                                     gi_raw,            ao_raw,             gi,               ao_sky};
+  // t7 carries the raw AO for the raymarch view and the trace's sky openness for the Sky Light view; no view reads both.
+  std::array<ID3D11ShaderResourceView*, 10> first = {
+      state.albedo_srv,
+      state.normal_srv,
+      nullptr,
+      inputs.depth,
+      state.radiance_srv,
+      state.octant_srv,
+      gi_raw,
+      (view == static_cast<uint32_t>(WrvDebugView::SKY_LIGHT) ? sky_open : ao_raw),
+      gi,
+      ao_sky,
+  };
   std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                     state.face_srv[3], state.face_srv[4], state.face_srv[5]};
   WrvPassCb pass = {};
@@ -3184,6 +3299,28 @@ inline bool EnsureShChain(ID3D11Device* device, uint32_t gi_divisor, bool luma_l
   return true;
 }
 
+// M2.8b debug view: the trace's cosine-weighted sky openness at trace resolution. Allocated only while the Sky Light view
+// is selected, so normal play pays nothing for it; the SH chain release drops it with the rest.
+inline void EnsureSkyOpenTarget(ID3D11Device* device, bool wanted) {
+  WrvBackendState& state = g_backend;
+  if (!wanted) {
+    ReleaseWrvScreenTexture(state.sky_open);
+    state.vram_bytes =
+        state.vram_bytes >= state.sky_open_bytes ? state.vram_bytes - state.sky_open_bytes : 0u;
+    state.sky_open_bytes = 0u;
+    return;
+  }
+  if (state.sky_open.texture != nullptr || device == nullptr || state.sh_levels == 0u) return;
+  const uint32_t trace_w = std::max(1u, state.sh_w >> (state.sh_levels - 1u));
+  const uint32_t trace_h = std::max(1u, state.sh_h >> (state.sh_levels - 1u));
+  if (!CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16_FLOAT, state.sky_open)) {
+    RecordInitFailure("sky_open", E_FAIL);
+    return;
+  }
+  state.sky_open_bytes = static_cast<uint64_t>(trace_w) * trace_h * 2u;
+  state.vram_bytes += state.sky_open_bytes;
+}
+
 // Runs the M2.2 Order-1 SH chain for one lighting draw: the packed depth-normal pyramid, one trace at the coarsest
 // level, the SH temporal reprojection, then the progressive upsample down to 1/2 fused with the full-resolution
 // evaluation. Four timing windows, one per pipeline step, with every bind unbound between dispatches.
@@ -3227,7 +3364,23 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
   cb.upscale[1] = std::clamp(g_gi_upscale_depth_epsilon, 0.00001f, 0.05f);
   // 256 m of linear view distance maps to 1.0, which keeps FP16's relative precision uniform over the whole frustum.
   cb.upscale[2] = 1.f / 256.f;
-  cb.upscale[3] = 0.f;
+  // M2.8b sky lighting: the resolved sky and the game's environment cube are both optional. The host writes 0 strength and
+  // 0 replace without a resolved sky, and 0 fallback without a bound cube, so the trace skips the fetch entirely and Off
+  // stays numerically identical to the pre-sky chain.
+  const auto sanitize = [](float value, float low, float high, float fallback) {
+    return std::clamp(std::isfinite(value) ? value : fallback, low, high);
+  };
+  const bool sky_on = g_sky_light >= 0.5f && state.sky_resolved.srv != nullptr;
+  const float sky_fallback = (sky_on && g_sky_fallback >= 0.5f && inputs.env_cube != nullptr)
+      ? sanitize(g_sky_fallback_strength, 0.f, 4.f, 1.f)
+      : 0.f;
+  cb.upscale[3] = sky_fallback;
+  cb.sky[0] = sky_on ? sanitize(g_sky_light_strength, 0.f, 4.f, 1.f) : 0.f;
+  cb.sky[1] = sky_on ? sanitize(g_sky_light_replace, 0.f, 1.f, 0.5f) : 0.f;
+  cb.sky[2] = sanitize(g_sky_light_saturation, 0.f, 2.f, 1.f);
+  cb.sky[3] = sanitize(g_sky_occlusion, 1.f, 8.f, 2.f);
+  const bool sky_open_view =
+      RequestedDebugView() == static_cast<uint32_t>(WrvDebugView::SKY_LIGHT) && state.sky_open.uav != nullptr;
 
   BindComputeConstants(context, inputs.scene_cb);
   const auto upload = [context, &cb](uint32_t dst_w, uint32_t dst_h, uint32_t src_w, uint32_t src_h,
@@ -3272,26 +3425,33 @@ inline void RunGiShChain(ID3D11DeviceContext* context, const WrvLightingInputs& 
     const uint32_t trace_w = mip_dim(state.sh_w, trace_mip);
     const uint32_t trace_h = mip_dim(state.sh_h, trace_mip);
     upload(trace_w, trace_h, state.screen_w, state.screen_h,
-           base_flags | (isfast ? kWrvShFlagIsFastNoise : 0u));
+           base_flags | (isfast ? kWrvShFlagIsFastNoise : 0u)
+               | (sky_open_view ? kWrvShFlagSkyOpenView : 0u));
     std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                       state.face_srv[3], state.face_srv[4], state.face_srv[5]};
-    std::array<ID3D11UnorderedAccessView*, 4> uavs = {state.sh_pyramid[0].uav[trace_mip],
+    std::array<ID3D11UnorderedAccessView*, 5> uavs = {state.sh_pyramid[0].uav[trace_mip],
                                                       state.sh_pyramid[1].uav[trace_mip],
                                                       luma_l1 ? nullptr : state.sh_pyramid[2].uav[trace_mip],
-                                                      state.sh_coverage.uav[trace_mip]};
+                                                      state.sh_coverage.uav[trace_mip],
+                                                      sky_open_view ? state.sky_open.uav : nullptr};
     context->CSSetShaderResources(0u, 1u, &state.dn_pyramid.srv[trace_mip]);
     ID3D11ShaderResourceView* isfast_noise =
         isfast ? NativeView(temporal.isfast_noise) : nullptr;
     context->CSSetShaderResources(1u, 1u, &isfast_noise);
+    // M2.8b: the resolved sky at t2 and the game's environment cube at t3, both optional.
+    std::array<ID3D11ShaderResourceView*, 2> sky_srvs = {sky_on ? state.sky_resolved.srv : nullptr, inputs.env_cube};
+    context->CSSetShaderResources(2u, 2u, sky_srvs.data());
     context->CSSetShaderResources(10u, 6u, faces.data());
-    context->CSSetSamplers(0u, 1u, &state.face_sampler);
+    std::array<ID3D11SamplerState*, 2> trace_samplers = {state.face_sampler, state.linear_sampler};
+    context->CSSetSamplers(0u, 2u, trace_samplers.data());
     context->CSSetShader(state.gi_sh_trace_cs, nullptr, 0u);
-    context->CSSetUnorderedAccessViews(0u, 4u, uavs.data(), nullptr);
+    context->CSSetUnorderedAccessViews(0u, 5u, uavs.data(), nullptr);
     context->Dispatch(CeilDiv(trace_w, 8u), CeilDiv(trace_h, 8u), 1u);
-    context->CSSetUnorderedAccessViews(0u, 4u, kNullUavs, nullptr);
-    context->CSSetSamplers(0u, 1u, kNullSamplers);
+    context->CSSetUnorderedAccessViews(0u, 5u, kNullUavs, nullptr);
+    context->CSSetSamplers(0u, 2u, kNullSamplers);
     context->CSSetShaderResources(0u, 1u, kNullSrvs);
     context->CSSetShaderResources(1u, 1u, kNullSrvs);
+    context->CSSetShaderResources(2u, 2u, kNullSrvs);
     context->CSSetShaderResources(10u, 6u, kNullSrvs);
     PassEnd(context, kPassGiShTrace);
     if (isfast) state.isfast_noise_bound = true;
@@ -3821,6 +3981,9 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   inputs.depth = depth_register_valid ? fetch(depth_register) : nullptr;
   inputs.lamps = fetch(11u);
   inputs.lamp_tiles = fetch(12u);
+  // M2.8b: the environment cube is the sky's fallback until the screen has taught the capture that direction. It is
+  // optional, so every profile fetches the same register and a missing cube only disables the fallback.
+  inputs.env_cube = fetch(17u);
   context->PSGetConstantBuffers(falcom_world::contract::kSceneCbSlot, 1u, &inputs.scene_cb);
   switch (g_game_profile) {
     case WrvGameProfile::Kai:
@@ -3843,7 +4006,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
 
   const auto release_inputs = [](WrvLightingInputs& views) {
     for (ID3D11ShaderResourceView* view : {views.color, views.mrt0, views.mrt1, views.mrt2, views.depth, views.deferred,
-                                           views.shadow, views.lamps, views.lamp_tiles, views.csm}) {
+                                           views.shadow, views.lamps, views.lamp_tiles, views.csm, views.env_cube}) {
       if (view != nullptr) view->Release();
     }
     if (views.scene_cb != nullptr) views.scene_cb->Release();
@@ -3913,8 +4076,10 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
                        || debug_view == static_cast<uint32_t>(WrvDebugView::DIFFUSE_GI_DENOISED);
   const bool view_ao = debug_view == static_cast<uint32_t>(WrvDebugView::AO_DENOISED)
                        || debug_view == static_cast<uint32_t>(WrvDebugView::SKY_VISIBILITY);
-  // A debug view forces its chain to run even while the consumer is toggled off, so views 7..10 always have data.
-  const bool need_gi = GiActive() || view_gi;
+  // M2.8b: the Sky Light view shows the trace's own openness, so it needs the trace even with the GI consumer off.
+  const bool view_sky = debug_view == static_cast<uint32_t>(WrvDebugView::SKY_LIGHT);
+  // A debug view forces its chain to run even while the consumer is toggled off, so views 7..11 always have data.
+  const bool need_gi = GiActive() || view_gi || view_sky;
   const bool need_ao = AoActive() || view_ao;
   // Every GI row runs the Order-1 SH chain; AO keeps its own slim chain.
   // Toggling a consumer off releases its chain on that lighting draw, so the report drops back to 0 ms and 0 MB. The
@@ -3935,6 +4100,37 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     state.timings.gi_sh_temporal_ms = 0.f;
     state.timings.gi_sh_upsample_ms = 0.f;
     ReleaseShChain(state);
+  }
+  // M2.8b: turning Sky Lighting off clears the remembered sky on the same draw. The capture itself runs later, at the
+  // tonemap, so releasing here cannot race it.
+  if (g_sky_light < 0.5f) ReleaseSkyTargets(state);
+  // M2.8b: keep this lighting draw's scene constants for the tonemap capture. The game may rewrite its own buffer before
+  // the tonemap draws, and only some capture paths publish a CBV, so the capture reads this WRV-owned copy instead.
+  if (GiActive() && g_sky_light >= 0.5f) {
+    D3D11_BUFFER_DESC scene_desc = {};
+    inputs.scene_cb->GetDesc(&scene_desc);
+    ID3D11Device* device = nullptr;
+    context->GetDevice(&device);
+    if (device != nullptr && state.sky_scene_cb_bytes != scene_desc.ByteWidth) {
+      ReleaseCom(state.sky_scene_cb);
+      const D3D11_BUFFER_DESC desc = {
+          .ByteWidth = scene_desc.ByteWidth,
+          .Usage = D3D11_USAGE_DEFAULT,
+          .BindFlags = D3D11_BIND_CONSTANT_BUFFER,
+      };
+      if (SUCCEEDED(device->CreateBuffer(&desc, nullptr, &state.sky_scene_cb))) {
+        state.sky_scene_cb_bytes = scene_desc.ByteWidth;
+      } else {
+        state.sky_scene_cb_bytes = 0u;
+      }
+    }
+    if (device != nullptr) device->Release();
+    if (state.sky_scene_cb != nullptr && state.sky_scene_cb_bytes == scene_desc.ByteWidth) {
+      context->CopyResource(state.sky_scene_cb, inputs.scene_cb);
+      state.sky_scene_copied_frame = state.frame_index;
+    } else {
+      state.sky_scene_copied_frame = std::numeric_limits<uint64_t>::max();
+    }
   }
   // Cleared unconditionally: the nested guards below may skip a chain (raw targets missing, no device, chain not ready),
   // so leaving these to the `!need_*` case lets a stale true survive a frame where nothing ran.
@@ -4010,6 +4206,11 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     const bool luma_l1 = g_gi_sh_packing >= 0.5f;
     const bool temporal_on = g_gi_temporal >= 0.5f;
     const bool chain_ready = device != nullptr && EnsureShChain(device, gi_divisor, luma_l1, temporal_on);
+    if (chain_ready) {
+      // M2.8b: the sky capture targets live with the GI chain, and the openness target only while its view is selected.
+      if (g_sky_light >= 0.5f) EnsureSkyTargets(device, context);
+      EnsureSkyOpenTarget(device, view_sky);
+    }
     if (device != nullptr) device->Release();
     if (chain_ready) {
       RunGiShChain(context, inputs, RequestedQuality(g_gi_quality), gi_divisor, luma_l1, temporal, motion_ok);
@@ -4021,7 +4222,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   }
 
   RunDebugPass(context, inputs, debug_view, gi_raw_view, ao_raw_view, gi_ready ? gi_view : nullptr,
-               ao_ready ? ao_view : nullptr);
+               ao_ready ? ao_view : nullptr, state.sky_open.srv);
   // Restoring the game's compute bindings also unbinds debug_uav, which the debug texture is about to be bound as t53.
   saved_compute.Restore(context);
 
@@ -4054,6 +4255,14 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   state.t53_bound = t53_view != nullptr;
   // Only a run that reached its final binds may be verified after the draw; every early return above bound nothing.
   state.lighting_passes_this_draw = true;
+  // M2.8b: the sky capture at the tonemap requires the depth and colour of a lighting draw from this frame. A gap since
+  // the previous lighting draw means the remembered sky belongs to another scene, so clear it before stamping this frame.
+  if (state.sky_last_lighting_frame != std::numeric_limits<uint64_t>::max()
+      && (state.frame_index < state.sky_last_lighting_frame
+          || state.frame_index - state.sky_last_lighting_frame > kWrvSkyLoadingStaleFrames)) {
+    ClearSkyTargets(state, context);
+  }
+  state.sky_last_lighting_frame = state.frame_index;
 
   WriteFlag(g_flag_targets.enabled, 1.f);
   WriteFlag(g_flag_targets.debug_view, static_cast<float>(debug_view));
@@ -4207,6 +4416,75 @@ inline void OnSecondaryLightingDraw(reshade::api::command_list* cmd_list) {
   WriteFlag(g_flag_targets.fill_replace, t51_view != nullptr ? bind.fill_replace : 0.f);
   WriteFlag(g_flag_targets.debug_bound, (bind.t53_debug && t53_view != nullptr) ? bind.debug_bound : 0.f);
   WriteFlag(g_flag_targets.ao_bound, (bind.t53_ao && t53_view != nullptr) ? bind.ao_bound : 0.f);
+}
+
+// M2.8b: remembers the sky from the pre-tonemap HDR scene, where the game's own sky has already drawn. The capture and
+// resolve run here, inside the tonemap draw, and save and restore the compute state exactly like the lighting passes.
+// `depth_view` is the add-on's captured lighting depth and must belong to this frame, and the scene constants are the copy
+// RunLightingPasses made on the same frame; a missing or stale one skips the capture rather than teaching the trace an old
+// sky.
+inline void OnSkyCapture(reshade::api::command_list* cmd_list, reshade::api::resource_view depth_view) {
+  WrvBackendState& state = g_backend;
+  state.sky_skip_reason = "off";
+  if (DesiredTier() == 0u || !GiActive() || g_sky_light < 0.5f) return;
+  if (state.sky_capture[0].texture == nullptr || state.sky_resolved.texture == nullptr
+      || state.sky_capture_cs == nullptr || state.sky_resolve_cs == nullptr) {
+    state.sky_skip_reason = "no_resources";
+    return;
+  }
+  ID3D11DeviceContext* context = cmd_list != nullptr ? GetImmediateContext(cmd_list) : nullptr;
+  if (context == nullptr) {
+    state.sky_skip_reason = "no_context";
+    return;
+  }
+  if (state.sky_last_lighting_frame != state.frame_index) {
+    state.sky_skip_reason = "stale_lighting";
+    return;
+  }
+
+  ID3D11ShaderResourceView* color = nullptr;
+  context->PSGetShaderResources(0u, 1u, &color);
+  ID3D11ShaderResourceView* depth = NativeView(depth_view);
+  ID3D11Buffer* scene_cb = (state.sky_scene_copied_frame == state.frame_index ? state.sky_scene_cb : nullptr);
+  if (color == nullptr || depth == nullptr || scene_cb == nullptr) {
+    if (color != nullptr) color->Release();
+    state.sky_skip_reason = color == nullptr ? "no_color" : (depth == nullptr ? "no_depth" : "no_scene_cb");
+    return;
+  }
+
+  SavedComputeState saved_compute;
+  saved_compute.Save(context);
+  WrvPassCb pass = {};
+  pass.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
+  pass.flags[3] = static_cast<uint32_t>(state.frame_index);
+  BindComputeConstants(context, scene_cb);
+  UploadPassConstants(context, pass);
+
+  const uint32_t read = state.sky_index;
+  const uint32_t write = read ^ 1u;
+  std::array<ID3D11ShaderResourceView*, 3> capture_srvs = {color, depth, state.sky_capture[read].srv};
+  std::array<ID3D11SamplerState*, 2> samplers = {state.point_sampler, state.linear_sampler};
+  context->CSSetShaderResources(0u, 3u, capture_srvs.data());
+  context->CSSetSamplers(0u, 2u, samplers.data());
+  context->CSSetShader(state.sky_capture_cs, nullptr, 0u);
+  context->CSSetUnorderedAccessViews(0u, 1u, &state.sky_capture[write].uav, nullptr);
+  context->Dispatch(CeilDiv(kWrvSkySize, 8u), CeilDiv(kWrvSkySize, 8u), 1u);
+  context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+  context->CSSetShaderResources(0u, 3u, kNullSrvs);
+
+  context->CSSetShaderResources(0u, 1u, &state.sky_capture[write].srv);
+  context->CSSetShader(state.sky_resolve_cs, nullptr, 0u);
+  context->CSSetUnorderedAccessViews(0u, 1u, &state.sky_resolved.uav, nullptr);
+  context->Dispatch(CeilDiv(kWrvSkySize, 8u), CeilDiv(kWrvSkySize, 8u), 1u);
+  context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+  context->CSSetShaderResources(0u, 1u, kNullSrvs);
+  context->CSSetSamplers(0u, 2u, kNullSamplers);
+  saved_compute.Restore(context);
+  color->Release();
+
+  state.sky_index = write;
+  state.sky_captured_frame = state.frame_index;
+  state.sky_skip_reason = "captured";
 }
 
 inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal::DrawCall& call) {
@@ -4551,6 +4829,10 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.gi_temporal_active = state.gi_temporal_active;
   g_runtime_stats.ao_temporal_active = state.ao_temporal_active;
   g_runtime_stats.gi_sh_active = state.sh_pyramid_bytes != 0u;
+  g_runtime_stats.sky_light_active = g_sky_light >= 0.5f && state.sky_resolved.texture != nullptr;
+  g_runtime_stats.sky_captured = state.sky_captured_frame == state.frame_index;
+  g_runtime_stats.sky_skip_reason = state.sky_skip_reason;
+  g_runtime_stats.sky_resets = state.sky_reset_count;
   g_runtime_stats.foliage_exclusion = g_ao_exclude_foliage >= 0.5f;
   g_runtime_stats.foliage_pairs = static_cast<uint32_t>(state.foliage_draw_pairs.size());
   g_runtime_stats.foliage_ambiguous = state.foliage_ambiguous_pairs;

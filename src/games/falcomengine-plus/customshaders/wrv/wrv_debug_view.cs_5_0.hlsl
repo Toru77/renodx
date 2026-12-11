@@ -2,7 +2,7 @@
 //
 // Renders every debug mode into wrv_debug_tex at the internal render resolution (depth_w x depth_h):
 //   Voxel Albedo, Voxel Normal, Cascade ID, Voxel Radiance, Aniso Mip, Raymarch Volume,
-//   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility.
+//   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility, Sky Light.
 // A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = decaying clipmap) and paints
 // the eight azimuth sectors, so real behind-camera voxel coverage is visible without any CPU readback.
 //
@@ -11,7 +11,7 @@
 // remove the game's own exposure and colour grade, which happens downstream. Sora's forward clouds, water and glass
 // composite over the debug image by design because they draw after t53; kSoraTonemapHash stays untouched.
 //
-// Inputs: t0 tier, t1 normal, t3 depth, t4 screen radiance, t5 octant mask, t6 raw GI, t7 raw AO/sky,
+// Inputs: t0 tier, t1 normal, t3 depth, t4 screen radiance, t5 octant mask, t6 raw GI, t7 raw AO/sky openness,
 // t8 denoised GI, t9 denoised AO/sky, t10..t15 face radiance, b0 cb_scene, b11 WrvClipmap,
 // b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
 
@@ -23,7 +23,8 @@ Texture2D<float> g_depth : register(t3);
 Texture2D<float4> g_wrv_radiance : register(t4);
 Buffer<uint> g_wrv_octants : register(t5);
 Texture2D<float4> g_wrv_gi_raw : register(t6);
-Texture2D<float4> g_wrv_ao_raw : register(t7);
+// t7 is the raymarch view's raw AO or the Sky Light view's trace openness; RunDebugPass binds whichever that view reads.
+Texture2D<float4> g_wrv_debug_aux : register(t7);
 Texture2D<float4> g_wrv_gi : register(t8);
 Texture2D<float4> g_wrv_ao_sky : register(t9);
 RWTexture2D<float4> g_wrv_debug : register(u0);
@@ -41,7 +42,7 @@ static const int kCompassRadius = 42;
 static const float kWrvDebugHdrScale = 0.25f;
 
 // Same ladder as the debug-view labels: 1 albedo, 2 normal, 3 cascade id, 4 radiance, 5 aniso mip, 6 raymarch,
-// 7 raw diffuse GI, 8 denoised diffuse GI, 9 denoised AO, 10 sky visibility.
+// 7 raw diffuse GI, 8 denoised diffuse GI, 9 denoised AO, 10 sky visibility, 11 sky light.
 static const uint kWrvViewRaymarch = 6u;
 static const uint kWrvViewGiRaw = 7u;
 
@@ -76,7 +77,8 @@ float3 WrvDebugCondition(float3 color, uint view)
     case 2u:
     case 9u:
     case 10u:
-      // Display-space data: albedo, normals and the AO/sky pair are already 0..1 multipliers.
+    case 11u:
+      // Display-space data: albedo, normals, the AO/sky pair and the sky openness are already 0..1 multipliers.
       return saturate(color) * kWrvDebugHdrScale;
     case 3u:
       return pow(saturate(color), 2.2) * kWrvDebugHdrScale;
@@ -89,7 +91,7 @@ float3 WrvDebugCondition(float3 color, uint view)
 
 // Screen pixel to the source texel of a target that is smaller than the internal depth size. The mapping is exact and
 // normalized (pixel centre -> source frame), so a floor-mip source such as 104x58 at 1664x936 lands edge-to-edge with no
-// bottom-row drift, and Views 7..10 stay correct when GI and AO run at different resolutions.
+// bottom-row drift, and Views 7..11 stay correct when GI and AO run at different resolutions.
 uint2 WrvDebugSourceTexel(uint2 pixel, uint2 full, uint2 source)
 {
   if (source.x == 0u || source.y == 0u || full.x == 0u || full.y == 0u) return uint2(0u, 0u);
@@ -157,6 +159,13 @@ void main(uint2 p : SV_DispatchThreadID)
       if (source_w != 0u) {
         value =
             g_wrv_ao_sky.Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0)).rrr;
+      }
+    } else if (view == 11u) {
+      g_wrv_debug_aux.GetDimensions(source_w, source_h);
+      if (source_w != 0u) {
+        value = g_wrv_debug_aux
+                    .Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0))
+                    .rrr;
       }
     } else {
       g_wrv_ao_sky.GetDimensions(source_w, source_h);

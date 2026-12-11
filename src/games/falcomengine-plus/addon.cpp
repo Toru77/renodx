@@ -11922,6 +11922,14 @@ static bool OnBeforeTonemapDraw(reshade::api::command_list* cmd_list) {
   if (!dev) return true;
   auto* d = dev->get_private_data<DeviceData>();
   if (!d) return true;
+  // WRV M2.8b sky lighting: remember the sky before the motion-blur gates below, from this draw's own colour and the depth
+  // the lighting draw captured this frame (the backend keeps its own copy of that draw's scene constants). Sora draws its
+  // sky in its own pass, so the lighting draw's colour is not a reliable source; here the HDR scene is complete.
+  {
+    const bool depth_valid = d->captured_depth_live.load() && d->captured_depth_srv.handle != 0u;
+    falcom_wrv::backend::OnSkyCapture(cmd_list,
+                                      depth_valid ? d->captured_depth_srv : reshade::api::resource_view{});
+  }
   // FG M3: records the tonemap target and this frame's depth and motion; they are copied once the tonemap drew.
   if (falcom_framegen::passthrough::g_framegen_mode >= 0.5f) {
     MBMotionRtv4Ensure(dev, d);
@@ -18743,6 +18751,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     const auto wrv_shadow_fill_row_enabled = []() {
       return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_shadow_fill >= 0.5f;
     };
+    const auto wrv_sky_row_enabled = []() {
+      return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_sky_light >= 0.5f;
+    };
+    const auto wrv_sky_fallback_row_enabled = [wrv_sky_row_enabled]() {
+      return wrv_sky_row_enabled() && falcom_wrv::g_sky_fallback >= 0.5f;
+    };
     const auto wrv_char_ambient_row_enabled = []() {
       return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_char_ambient_replace >= 0.5f;
     };
@@ -19095,6 +19109,103 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .max = 1.f,
         .format = "%.2f",
         .is_enabled = wrv_shadow_fill_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvSkyLight",
+        .binding = &falcom_wrv::g_sky_light,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Sky Lighting",
+        .section = "GI",
+        .tooltip = "Cones that leave the clipmap looking up add the sky remembered from the screen, so open surfaces "
+                   "receive sky light by direction and keep it when the sky is out of view. Voxel geometry blocks it.",
+        .labels = {"Off", "On"},
+        .is_enabled = wrv_gi_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvSkyLightStrength",
+        .binding = &falcom_wrv::g_sky_light_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Sky Strength",
+        .section = "GI",
+        .tooltip = "Scales the sky colour the trace adds to open cones.",
+        .min = 0.f,
+        .max = 4.f,
+        .format = "%.2f",
+        .is_enabled = wrv_sky_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvSkyLightSaturation",
+        .binding = &falcom_wrv::g_sky_light_saturation,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Sky Saturation",
+        .section = "GI",
+        .tooltip = "Saturation of the sky colour added to the GI. 1 keeps the captured sky as it is.",
+        .min = 0.f,
+        .max = 2.f,
+        .format = "%.2f",
+        .is_enabled = wrv_sky_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvSkyLightReplace",
+        .binding = &falcom_wrv::g_sky_light_replace,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.5f,
+        .label = "Sky Replace",
+        .section = "GI",
+        .tooltip = "How much of the game's flat ambient the sky light replaces, so light is not added twice. Scales with "
+                   "Probe Replace.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = wrv_sky_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvSkyFallback",
+        .binding = &falcom_wrv::g_sky_fallback,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Sky Fallback",
+        .section = "GI",
+        .tooltip = "Uses the game's environment cube where the remembered sky has no confidence yet, so sheltered views "
+                   "still receive some sky light instead of none.",
+        .labels = {"Off", "On"},
+        .is_enabled = wrv_sky_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvSkyFallbackStrength",
+        .binding = &falcom_wrv::g_sky_fallback_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Sky Fallback Strength",
+        .section = "GI",
+        .tooltip = "Scales the environment cube's contribution while the captured sky takes over.",
+        .min = 0.f,
+        .max = 4.f,
+        .format = "%.2f",
+        .is_enabled = wrv_sky_fallback_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvSkyOcclusion",
+        .binding = &falcom_wrv::g_sky_occlusion,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 2.f,
+        .label = "Sky Occlusion",
+        .section = "GI",
+        .tooltip = "How strongly walls and ceilings block sky light. Raise it if rooms glow.",
+        .min = 1.f,
+        .max = 8.f,
+        .format = "%.2f",
+        .is_enabled = wrv_sky_row_enabled,
         .is_visible = wrv_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{

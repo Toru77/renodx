@@ -23,7 +23,9 @@ cbuffer WrvSh : register(b10)
   uint4 sh_dims;       // x dst_w, y dst_h, z src_w, w src_h
   uint4 sh_flags;      // x flag bits, y cone count, z step count, w frame index (IS-FAST)
   float4 sh_trace;     // x cone tan_half, y max march distance (m), z origin normal bias (voxels), w deringing
-  float4 sh_upscale;   // x normal power, y depth epsilon, z 1/256 depth normalisation, w unused
+  float4 sh_upscale;   // x normal power, y depth epsilon, z 1/256 depth normalisation, w sky fallback strength
+  // M2.8b sky lighting: strength, replace, saturation and the occlusion power that opens each cone toward the sky.
+  float4 sh_sky;
 };
 #endif  // WRV_GI_SH_NO_CBUFFER
 
@@ -35,6 +37,8 @@ static const uint WRV_SH_FLAG_PAPER_RAW = 1u << 3u;
 static const uint WRV_SH_FLAG_DEPTH_INVERTED = 1u << 4u;
 static const uint WRV_SH_FLAG_DOWNSAMPLE_FROM_GBUF = 1u << 5u;
 static const uint WRV_SH_FLAG_ISFAST_NOISE = 1u << 6u;
+// The trace writes the cosine-weighted mean of the openness it used into u4 while the Sky Light debug view is selected.
+static const uint WRV_SH_FLAG_SKY_OPEN_VIEW = 1u << 7u;
 
 static const float WRV_SH_PI = 3.14159265358979323846;
 
@@ -130,6 +134,22 @@ float3 WrvOctDecode(float2 e)
   float3 v = float3(e.xy, 1.0 - abs(e.x) - abs(e.y));
   if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * WrvOctSignNotZero(v.xy);
   return normalize(v);
+}
+
+// Hemispherical octahedral layout of the upper hemisphere (dir.y >= 0, y is up), rotated 45 degrees so the hemisphere
+// fills the whole square: no corner texel falls outside the hemisphere, so the whole capture carries sky directions and
+// the equator is not over-weighted. Capture and resolve both use this decode on the same grid.
+float2 WrvHemiOctEncode(float3 dir)
+{
+  dir = normalize(dir);
+  const float2 p = dir.xz / max(abs(dir.x) + abs(dir.y) + abs(dir.z), 1e-6);
+  return float2(p.x + p.y, p.x - p.y);
+}
+
+float3 WrvHemiOctDecode(float2 e)
+{
+  const float2 p = float2(e.x + e.y, e.x - e.y) * 0.5;
+  return normalize(float3(p.x, 1.0 - abs(p.x) - abs(p.y), p.y));
 }
 
 // `dn_pyramid` texel: .r = linear view distance / 256, .g = geometry validity, .ba = octahedral world normal. The

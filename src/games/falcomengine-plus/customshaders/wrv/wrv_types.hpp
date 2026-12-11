@@ -52,7 +52,8 @@ enum class WrvDebugView : uint8_t {
   DIFFUSE_GI_DENOISED = 8,
   AO_DENOISED = 9,
   SKY_VISIBILITY = 10,
-  COUNT = 11,
+  SKY_LIGHT = 11,
+  COUNT = 12,
 };
 
 // M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade.
@@ -135,9 +136,10 @@ struct alignas(16) WrvShCb {
   uint32_t dims[4];       // x dst_w, y dst_h, z src_w, w src_h
   uint32_t flags[4];      // x flag bits (see kWrvShFlag*), y cone count, z step count, w frame index (IS-FAST)
   float trace[4];         // x cone tan_half, y max march distance (m), z origin normal bias (voxels), w deringing
-  float upscale[4];       // x normal power, y depth epsilon, z 1/256 depth normalisation, w unused
+  float upscale[4];       // x normal power, y depth epsilon, z 1/256 depth normalisation, w sky fallback strength
+  float sky[4];           // x strength, y replace, z saturation, w occlusion power
 };
-static_assert(sizeof(WrvShCb) == 64u, "WrvShCb mirrors cbuffer WrvSh at b10");
+static_assert(sizeof(WrvShCb) == 80u, "WrvShCb mirrors cbuffer WrvSh at b10");
 
 // b10 WrvGiShTemporal: the SH temporal reprojector (wrv_gi_sh_temporal.cs_5_0.hlsl). Four 16-byte rows.
 struct alignas(16) WrvGiShTemporalCb {
@@ -156,6 +158,7 @@ inline constexpr uint32_t kWrvShFlagPaperRaw = 1u << 3u;        // skip the A1 =
 inline constexpr uint32_t kWrvShFlagDepthInverted = 1u << 4u;
 inline constexpr uint32_t kWrvShFlagDownsampleFromGbuf = 1u << 5u;
 inline constexpr uint32_t kWrvShFlagIsFastNoise = 1u << 6u;     // per-texel IS-FAST rotation/seed
+inline constexpr uint32_t kWrvShFlagSkyOpenView = 1u << 7u;     // trace writes the sky openness for that debug view
 
 // StructuredBuffer<WrvCachedLamp>: the persistent world-space lamp table, independent of the game's per-frame frustum
 // culling. The layout is the game's LightParam reduced to the fields relight needs; see wrv_common.hlsli for the GPU
@@ -193,6 +196,15 @@ inline float g_probe_replace = 0.75f;
 inline float g_shadow_fill = 1.f;
 inline float g_shadow_fill_strength = 1.f;
 inline float g_shadow_fill_replace = 0.8f;
+// M2.8b sky lighting: the upward half of each GI cone adds the sky remembered from the screen, blended from the game's
+// environment cube until the sky has been seen in that direction, and attenuated by the cone's occlusion.
+inline float g_sky_light = 1.f;
+inline float g_sky_light_strength = 1.f;
+inline float g_sky_light_saturation = 1.f;
+inline float g_sky_light_replace = 0.5f;
+inline float g_sky_fallback = 1.f;
+inline float g_sky_fallback_strength = 1.f;
+inline float g_sky_occlusion = 2.f;
 inline float g_char_gi_strength = 0.75f;
 // M2.7c character ambient replace: the estimated probe-ambient share a character colour loses before the bounce is added,
 // so characters only add the world's bounce and match the world around them. Host-resolved, so off means unchanged.
@@ -245,7 +257,7 @@ inline std::atomic<bool> g_capture_keep_tier_alive{false};
 
 inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT)> kWrvDebugViewLabels = {
     "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume",
-    "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility"};
+    "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility", "Sky Light"};
 
 inline uint32_t RequestedQualityTier() {
   const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));
@@ -517,6 +529,12 @@ struct WrvRuntimeStats {
   uint32_t foliage_skipped_shadow = 0u;
   // M2.2: true while the Order-1 SH chain is the active GI pipeline.
   bool gi_sh_active = false;
+  // M2.8b sky lighting: whether the sky capture ran this frame, the reason it did not, and how many times its ping-pong
+  // captures were cleared (allocation, feature off, loading gap).
+  bool sky_light_active = false;
+  bool sky_captured = false;
+  std::string sky_skip_reason = "not run";
+  uint32_t sky_resets = 0u;
   // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
   bool ao_isfast = false;
   bool gi_sh_isfast = false;
@@ -615,6 +633,11 @@ struct WrvM0Census {
   bool wrv_ao_temporal_active = false;
   bool wrv_gi_sh_active = false;
   bool wrv_foliage_exclusion = false;
+  // M2.8b sky lighting capture state, published once per present.
+  bool wrv_sky_light_active = false;
+  bool wrv_sky_captured = false;
+  std::string wrv_sky_skip_reason = "not run";
+  uint32_t wrv_sky_resets = 0u;
   // M2.6 foliage caster learning, published once per present.
   uint32_t wrv_foliage_pairs = 0u;
   uint32_t wrv_foliage_ambiguous = 0u;

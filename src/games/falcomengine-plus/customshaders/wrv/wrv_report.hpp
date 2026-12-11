@@ -1275,6 +1275,10 @@ inline void PublishSnapshot() {
     census.wrv_gi_temporal_active = g_runtime_stats.gi_temporal_active;
     census.wrv_ao_temporal_active = g_runtime_stats.ao_temporal_active;
     census.wrv_gi_sh_active = g_runtime_stats.gi_sh_active;
+    census.wrv_sky_light_active = g_runtime_stats.sky_light_active;
+    census.wrv_sky_captured = g_runtime_stats.sky_captured;
+    census.wrv_sky_skip_reason = g_runtime_stats.sky_skip_reason;
+    census.wrv_sky_resets = g_runtime_stats.sky_resets;
     census.wrv_foliage_exclusion = g_runtime_stats.foliage_exclusion;
     census.wrv_foliage_pairs = g_runtime_stats.foliage_pairs;
     census.wrv_foliage_ambiguous = g_runtime_stats.foliage_ambiguous;
@@ -1773,6 +1777,14 @@ inline void CopyReportToClipboard(const char* game) {
                         census.wrv_temporal_block == 1u ? "no_motion"
                             : (census.wrv_temporal_block == 2u ? "guard"
                             : (census.wrv_temporal_block == 3u ? "no_frame" : "none")));
+    // M2.8b sky lighting: the capture runs at the tonemap, so the skip reason names the exact missing input on a frame
+    // that did not capture, and sky_resets counts every clear (allocation, feature off, loading gap).
+    text += std::format("[wrv_sky]\n  light={} captured={} reason={} strength={:.2f} saturation={:.2f} replace={:.2f} "
+                        "fallback={} fallback_strength={:.2f} occlusion={:.2f} resets={}\n",
+                        census.wrv_sky_light_active ? "on" : "off", census.wrv_sky_captured ? "yes" : "no",
+                        census.wrv_sky_skip_reason.c_str(), g_sky_light_strength, g_sky_light_saturation,
+                        g_sky_light_replace, g_sky_fallback >= 0.5f ? "on" : "off", g_sky_fallback_strength,
+                        g_sky_occlusion, census.wrv_sky_resets);
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"
