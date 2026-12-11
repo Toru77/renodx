@@ -921,6 +921,13 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
       r9.xyz *= WrvCharacterAmbientKeep(lightProbe_g[0].xyz,
                                         lerp(chrShadowColor_g, lightColor_g, charCsm * 0.75 + 0.25), wrvCharGi.a);
     }
+    // WRV M2.7d character AO: this path returns before the environment AO hook at the sun composite, so the t53
+    // macro/detail term is applied to the game colour here, before the fog blend and the bounce, independently of GI.
+    // Both outputs of the r3.w select below (r9.xyz and r5.yzw) start from r9.xyz, so one write covers them.
+    if (shader_injection_data.wrv_char_ao > 0.5f && shader_injection_data.wrv_ao_bound > 0.5f
+        && shader_injection_data.wrv_debug_bound < 0.5f && !ptGiValid && wrvDebugAvailable) {
+      r9.xyz *= saturate(wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).r);
+    }
     r5.yzw = r9.xyz * r7.www + r7.xyz;
     r5.yzw = r5.yzw + -r9.xyz;
     r5.yzw = combineAlpha_g * r5.yzw + r9.xyz;
@@ -1543,9 +1550,9 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
   // CORTAO Ambient Only (M6c): the game's AO formula on the ambient term (r13) instead of the final colour.
   // WRV M2 macro AO: t53 carries denoised AO (r) and sky visibility (g) while wrv_ao_bound is set and no debug view owns
   // t53. Hybrid Macro only lowers the existing AO (min, never a second multiply); Unified replaces it. PT rays keep
-  // their own AO.
+  // their own AO. M2.7d: environment only; the character path takes its own amounts through wrv_char_ao below.
   if (shader_injection_data.wrv_ao_bound > 0.5f && shader_injection_data.wrv_debug_bound < 0.5f
-      && shader_injection_data.wrv_ao_mode > 0.5f && !ptGiValid && wrvDebugAvailable) {
+      && shader_injection_data.wrv_ao_mode > 0.5f && !ptGiValid && (cortaoMrtFlags & 8u) != 0u && wrvDebugAvailable) {
     const float2 wrvAoSky = wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).rg;
     float wrvAo = pow(saturate(wrvAoSky.x), shader_injection_data.wrv_ao_strength);
     wrvAo *= lerp(1.0, saturate(wrvAoSky.y), saturate(shader_injection_data.wrv_ao_sky_weight) * 0.5);
@@ -1554,11 +1561,10 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
     if ((cortaoMrtFlags & 0x8000u) != 0u) {
       wrvAo = lerp(1.0, wrvAo, saturate(shader_injection_data.wrv_ao_foliage_value));
     }
-    const bool wrvEnvironment = (cortaoMrtFlags & 8u) != 0u;
     if (shader_injection_data.wrv_ao_mode > 1.5f) {
-      r5.x = wrvEnvironment ? wrvAo : lerp(1.0, wrvAo, 0.5);
+      r5.x = wrvAo;
     } else {
-      r5.x = wrvEnvironment ? min(r5.x, wrvAo) : lerp(r5.x, min(r5.x, wrvAo), 0.5);
+      r5.x = min(r5.x, wrvAo);
     }
   }
   const float3 cortaoAmbientIn = r13.xyz;

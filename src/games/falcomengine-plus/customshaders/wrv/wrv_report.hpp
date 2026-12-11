@@ -1724,6 +1724,8 @@ inline void CopyReportToClipboard(const char* game) {
                         "  gi_intensity={:.2f} probe_replace={:.2f} fill={} fill_strength={:.2f} fill_replace={:.2f} "
                         "char_gi={:.2f} char_ambient={} char_ambient_strength={:.2f} ao_strength={:.2f} "
                         "ao_sky_weight={:.2f}\n"
+                        "  char_ao={} char_macro={} char_macro_strength={:.2f} char_micro={} "
+                        "char_micro_strength={:.2f}\n"
                         "  gi_history={:.2f} gi_hist_len={:.0f} gi_reject={:.2f}/{:.2f}\n"
                         "  ao_svgf_history={:.2f} ao_iterations={:.0f} ao_depth_sigma={:.2f} ao_normal_power={:.0f} "
                         "ao_hist_len={:.0f} ao_reject={:.2f}/{:.2f}\n"
@@ -1747,6 +1749,9 @@ inline void CopyReportToClipboard(const char* game) {
                         g_shadow_fill_strength, g_shadow_fill_replace, g_char_gi_strength,
                         g_char_ambient_replace >= 0.5f ? "on" : "off", g_char_ambient_replace_strength, g_ao_strength,
                         g_ao_sky_weight,
+                        g_char_ao >= 0.5f ? "on" : "off", g_char_macro_ao >= 0.5f ? "on" : "off",
+                        g_char_macro_ao_strength, g_char_micro_ao >= 0.5f ? "on" : "off",
+                        g_char_micro_ao_strength,
                         g_gi_svgf_history, g_gi_svgf_history_length, g_gi_svgf_depth_reject, g_gi_svgf_normal_reject,
                         g_ao_svgf_history, g_ao_svgf_iterations, g_ao_denoise_depth_sigma, g_ao_denoise_normal_power,
                         g_ao_denoise_history_length, g_ao_denoise_depth_reject, g_ao_denoise_normal_reject,

@@ -10,8 +10,8 @@
 // Nothing here is game-specific: depth polarity comes from flags.x and the G-buffer normal decode is the shared Falcom
 // decode used by wrv_radiance, so Kai, Sora 1st and Sora 2nd all run the same arithmetic.
 //
-// Inputs: t0 depth, t1 mrtTexture0 (normal + foliage marker), t2 IS-FAST noise (optional), t10..t15 previous-frame face
-// radiance, b0 cb_scene, b10 WrvCone, b11 WrvClipmap, b12 WrvPass (trace state, AO tuning),
+// Inputs: t0 depth, t1 mrtTexture0 (normal, foliage marker, character flag), t2 IS-FAST noise (optional),
+// t10..t15 previous-frame face radiance, b0 cb_scene, b10 WrvCone, b11 WrvClipmap, b12 WrvPass (trace state, AO tuning),
 // s0 linear-wrap-XY/clamp-Z face sampler.
 
 #include "../../include/mrt_normal.hlsli"
@@ -32,7 +32,7 @@ cbuffer cb_scene : register(b0)
 
 cbuffer WrvCone : register(b10)
 {
-  uint4 wrv_cone_dims;   // x trace_w, y trace_h, z/w unused
+  uint4 wrv_cone_dims;   // x trace_w, y trace_h, z character macro AO, w character micro AO (floats via bit_cast)
   float4 wrv_cone_lists; // x AO cone count, y AO max steps, z normal bias (voxels), w game profile index
   uint4 wrv_cone_flags;  // x depth_inverted, y AO IS-FAST noise, z write_ao, w frame_index
 };
@@ -140,7 +140,8 @@ void main(uint2 tp : SV_DispatchThreadID)
   const float2 uv = (float2(pf) + 0.5) / float2(depth_w, depth_h);
   const float depth = g_depth.Load(int3(pf, 0)).x;
   const bool sky = (wrv_cone_flags.x != 0u) ? (depth <= 0.0) : (depth >= 1.0);
-  const float3 n = DecodeFalcomMrtNormalAsGame(g_mrt_normal.Load(int3(pf, 0)).xy);
+  const uint4 mrt = g_mrt_normal.Load(int3(pf, 0));
+  const float3 n = DecodeFalcomMrtNormalAsGame(mrt.xy);
   const bool surface = !sky && dot(n, n) >= 0.5 && all(isfinite(n));
   if (!surface) {
     WrvWriteNeutralAo(tp);
@@ -194,8 +195,14 @@ void main(uint2 tp : SV_DispatchThreadID)
     uint mrt_h = 0u;
     g_mrt_normal.GetDimensions(mrt_w, mrt_h);
     const bool use_z = wrv_cone_lists.w >= 1.5;
+    // M2.7d character AO: Kai marks character pixels in mrt0.z bit 8, Sora has the inverse test on mrt0.w bit 3, exactly
+    // as the lighting shaders classify them. Characters take their own macro and detail amounts from WrvCone.dims.zw and
+    // never enter the foliage exclusion or the environment composition.
+    const bool character = use_z ? (mrt.z & 0x100u) != 0u : (mrt.w & 8u) == 0u;
+    const float char_macro = saturate(asfloat(wrv_cone_dims.z));
+    const float char_micro = saturate(asfloat(wrv_cone_dims.w));
     bool foliage_marked = false;
-    if (wrv_trace_state.y != 0u) {
+    if (!character && wrv_trace_state.y != 0u) {
       foliage_marked = FalcomFoliageMarked(g_mrt_normal, tp, uint2(trace_w, trace_h), uint2(depth_w, depth_h),
                                            uint2(mrt_w, mrt_h), use_z, divisor);
     }
@@ -231,7 +238,8 @@ void main(uint2 tp : SV_DispatchThreadID)
     const float sky_mean = sky_weight_sum > 1e-6 ? sky_vis / sky_weight_sum : 0.0;
     // M2.6 detail AO: a short screen-space horizon term for the contact shading the voxels are too coarse to show. It
     // runs on the same dispatch and writes the same raw target, so the existing temporal/filter/upsample chain carries it.
-    const float detail_strength = saturate(wrv_micro_params.x);
+    // M2.7d: characters use their own amount, so the world Detail AO slider never has to run for them.
+    const float detail_strength = character ? char_micro : saturate(wrv_micro_params.x);
     float detail = 1.0;
     if (detail_strength > 0.001) {
       const uint detail_slices = clamp((uint)wrv_micro_params.z, 1u, 8u);
@@ -316,8 +324,13 @@ void main(uint2 tp : SV_DispatchThreadID)
         detail = isfinite(mean_detail) ? saturate(mean_detail) : 1.0;
       }
     }
-    const float ao_detailed = saturate(ao) * lerp(1.0, detail, detail_strength);
-    const float ao_out = foliage_marked ? lerp(1.0, ao_detailed, foliage_value) : ao_detailed;
+    float ao_out;
+    if (character) {
+      ao_out = lerp(1.0, saturate(ao), char_macro) * lerp(1.0, detail, char_micro);
+    } else {
+      const float ao_detailed = saturate(ao) * lerp(1.0, detail, detail_strength);
+      ao_out = foliage_marked ? lerp(1.0, ao_detailed, foliage_value) : ao_detailed;
+    }
     const float sky_out = foliage_marked ? lerp(1.0, saturate(sky_mean), foliage_value) : saturate(sky_mean);
     g_wrv_ao_raw[tp] = float2(ao_out, sky_out);
   }

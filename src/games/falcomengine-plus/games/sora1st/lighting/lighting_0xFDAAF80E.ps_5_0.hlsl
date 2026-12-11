@@ -399,20 +399,20 @@ void main(
   csIsCharacter = is_character_pixel ? 1.0 : 0.0;
   if (cortaoCharScale) r4.x = cortaoCharAo;  // CORTAO M9: the game character AO tint and the Char Mask multiply both read r4.x
   // WRV M2 macro AO: t53 carries denoised AO (r) and sky visibility (g) while wrv_ao_bound is set and no debug view owns
-  // t53. Hybrid Macro only lowers the existing AO (min, never a second multiply); Unified replaces it.
+  // t53. Hybrid Macro only lowers the existing AO (min, never a second multiply); Unified replaces it. M2.7d: environment
+  // only; characters take their own macro and micro amounts through wrv_char_ao on the character path below.
   if (shader_injection_data.wrv_ao_bound > 0.5f && shader_injection_data.wrv_debug_bound < 0.5f
-      && shader_injection_data.wrv_ao_mode > 0.5f && wrvDebugAvailable) {
+      && shader_injection_data.wrv_ao_mode > 0.5f && (cortaoMrtFlags & 8u) != 0u && wrvDebugAvailable) {
     const float2 wrvAoSky = wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).rg;
     float wrvAo = pow(saturate(wrvAoSky.x), shader_injection_data.wrv_ao_strength);
     wrvAo *= lerp(1.0, saturate(wrvAoSky.y), saturate(shader_injection_data.wrv_ao_sky_weight) * 0.5);
     if ((cortaoMrtFlags & 0x8000u) != 0u) {
       wrvAo = lerp(1.0, wrvAo, saturate(shader_injection_data.wrv_ao_foliage_value));
     }
-    const bool wrvEnvironment = (cortaoMrtFlags & 8u) != 0u;
     if (shader_injection_data.wrv_ao_mode > 1.5f) {
-      r4.x = wrvEnvironment ? wrvAo : lerp(1.0, wrvAo, 0.5);
+      r4.x = wrvAo;
     } else {
-      r4.x = wrvEnvironment ? min(r4.x, wrvAo) : lerp(r4.x, min(r4.x, wrvAo), 0.5);
+      r4.x = min(r4.x, wrvAo);
     }
   }
   uint2 mrt0_xy_raw = (uint2)r1.xy;
@@ -714,6 +714,12 @@ void main(
     }
 
     r6.w = r0.w;
+    // WRV M2.7d character AO: this path returns before the environment AO hook above, so the t53 macro/detail term is
+    // applied to the game colour here, before the WRV bounce is added and independently of it.
+    if (shader_injection_data.wrv_char_ao > 0.5f && shader_injection_data.wrv_ao_bound > 0.5f
+        && shader_injection_data.wrv_debug_bound < 0.5f && wrvDebugAvailable) {
+      r6.xyz *= saturate(wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).r);
+    }
     // Early return BEFORE the sun composite at 1152, and r6.xyz is built from the
     // character/SSGI/GI terms with no isolable sun contribution. Contact is
     // therefore not applied here: attaching it to the final colour instead is the

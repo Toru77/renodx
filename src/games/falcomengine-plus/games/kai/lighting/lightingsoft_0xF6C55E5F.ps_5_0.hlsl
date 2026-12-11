@@ -500,24 +500,32 @@ void main(
   ao_sample.y = ao_sample.y * char_shadow_sample;
   r4.xyz = ao_sample;
   // WRV M2 macro AO: t53 carries denoised AO (r) and sky visibility (g) while wrv_ao_bound is set and no debug view owns
-  // t53. Hybrid Macro only lowers the existing AO (min, never a second multiply); Unified replaces it. .x is the deferred
-  // AO, .y the character AO.
+  // t53. Hybrid Macro only lowers the existing AO (min, never a second multiply); Unified replaces it. Environment only
+  // (M2.7d): characters take their own macro and micro amounts through wrv_char_ao instead of the .y half-strength write.
   if (shader_injection_data.wrv_ao_bound > 0.5f && shader_injection_data.wrv_debug_bound < 0.5f
       && shader_injection_data.wrv_ao_mode > 0.5f && wrvDebugAvailable) {
-    const float2 wrvAoSky = wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).rg;
-    float wrvAo = pow(saturate(wrvAoSky.x), shader_injection_data.wrv_ao_strength);
-    wrvAo *= lerp(1.0, saturate(wrvAoSky.y), saturate(shader_injection_data.wrv_ao_sky_weight) * 0.5);
-    if (is_foliage_pixel) {
-      // WRV Foliage Exclusion at the full-resolution composite: marked leaf pixels keep Foliage AO Value of the world
-      // term, so AO cannot halo or shimmer on alpha-tested foliage. The host writes 1.0 while the toggle is Off.
-      wrvAo = lerp(1.0, wrvAo, saturate(shader_injection_data.wrv_ao_foliage_value));
-    }
-    if (shader_injection_data.wrv_ao_mode > 1.5f) {
-      r4.x = wrvAo;
-      r4.y = lerp(1.0, wrvAo, 0.5);
+    if (is_character_pixel) {
+      // M2.7d: a character pixel that stays on this main path (mrt0.z bit 11, the same word the early-return test uses)
+      // takes the character term through r4.x, which the character AO tint and the character GI gate read.
+      if (shader_injection_data.wrv_char_ao > 0.5f && ((mrt0z_raw >> 8u) & 8u) != 0u) {
+        r4.x = min(r4.x, saturate(wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).r));
+      }
     } else {
-      r4.x = min(r4.x, wrvAo);
-      r4.y = lerp(r4.y, min(r4.y, wrvAo), 0.5);
+      const float2 wrvAoSky = wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).rg;
+      float wrvAo = pow(saturate(wrvAoSky.x), shader_injection_data.wrv_ao_strength);
+      wrvAo *= lerp(1.0, saturate(wrvAoSky.y), saturate(shader_injection_data.wrv_ao_sky_weight) * 0.5);
+      if (is_foliage_pixel) {
+        // WRV Foliage Exclusion at the full-resolution composite: marked leaf pixels keep Foliage AO Value of the world
+        // term, so AO cannot halo or shimmer on alpha-tested foliage. The host writes 1.0 while the toggle is Off.
+        wrvAo = lerp(1.0, wrvAo, saturate(shader_injection_data.wrv_ao_foliage_value));
+      }
+      if (shader_injection_data.wrv_ao_mode > 1.5f) {
+        r4.x = wrvAo;
+        r4.y = lerp(1.0, wrvAo, 0.5);
+      } else {
+        r4.x = min(r4.x, wrvAo);
+        r4.y = lerp(r4.y, min(r4.y, wrvAo), 0.5);
+      }
     }
   }
   // CORTAO Ambient Only (M6c), declared here for the M6d AO Target view.
@@ -960,6 +968,13 @@ void main(
     // character/SSGI terms with no isolable sun contribution. Contact is therefore
     // not applied here: attaching it to the final colour instead is the bug that put
     // contact shadows in interiors.
+    // WRV M2.7d character AO: this path returns before the environment AO hook above, so the t53 macro/detail term is
+    // applied to the game colour here, before the WRV bounce is added and independently of it.
+    if (is_character_pixel && shader_injection_data.wrv_char_ao > 0.5f
+        && shader_injection_data.wrv_ao_bound > 0.5f && shader_injection_data.wrv_debug_bound < 0.5f
+        && wrvDebugAvailable) {
+      r4.yzw *= saturate(wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).r);
+    }
     // WRV M2 character GI: this path returns before the SH ambient hook below, so the bounce is added here through the
     // character albedo. The game leaves these characters unfogged on this path, so no transmittance is folded in.
     if (shader_injection_data.wrv_gi_bound > 0.5f && all(resolutionScaling_g == float2(1.0, 1.0))) {

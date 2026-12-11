@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -426,6 +427,7 @@ struct WrvShaderFlagTargets {
   float* gi_intensity = nullptr;
   float* char_gi_strength = nullptr;
   float* char_ambient_replace = nullptr;
+  float* char_ao = nullptr;
   float* ao_strength = nullptr;
   float* ao_sky_weight = nullptr;
   float* probe_replace = nullptr;
@@ -2971,6 +2973,13 @@ inline void RunDiffuseAoPass(ID3D11DeviceContext* context, const WrvLightingInpu
   WrvConeCb cone = {};
   cone.dims[0] = trace_w;
   cone.dims[1] = trace_h;
+  // M2.7d character AO: the amounts the AO pass applies to character pixels, independent of the world Detail AO slider.
+  cone.dims[2] = std::bit_cast<uint32_t>((g_char_ao >= 0.5f && g_char_macro_ao >= 0.5f)
+                                             ? std::clamp(g_char_macro_ao_strength, 0.f, 1.f)
+                                             : 0.f);
+  cone.dims[3] = std::bit_cast<uint32_t>((g_char_ao >= 0.5f && g_char_micro_ao >= 0.5f)
+                                             ? std::clamp(g_char_micro_ao_strength, 0.f, 1.f)
+                                             : 0.f);
   cone.lists[0] = static_cast<float>(kAoCones[ao_preset]);
   cone.lists[1] = static_cast<float>(kAoSteps[ao_preset]);
   cone.lists[2] = std::clamp(g_cone_normal_bias, 0.f, 8.f);
@@ -3764,6 +3773,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     WriteFlag(g_flag_targets.fill_replace, 0.f);
     WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
+    WriteFlag(g_flag_targets.char_ao, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     state.temporal_block = 0u;
     UnbindGi(context);
@@ -3857,6 +3867,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     WriteFlag(g_flag_targets.fill_replace, 0.f);
     WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
+    WriteFlag(g_flag_targets.char_ao, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     state.temporal_block = 0u;
     // No chain ran this frame, so the report must not keep last frame's verdict.
@@ -3917,6 +3928,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     if (!raw_ready) {
       // Without the raw AO target the AO consumer stays unbound this frame.
       WriteFlag(g_flag_targets.ao_bound, 0.f);
+      WriteFlag(g_flag_targets.char_ao, 0.f);
     }
   } else {
     // AO off while the tier stays active: nothing will read the raw cone output any more.
@@ -4012,6 +4024,13 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   WriteFlag(g_flag_targets.debug_bound, (debug_view != 0u && state.debug_srv != nullptr) ? 1.f : 0.f);
   WriteFlag(g_flag_targets.gi_bound, gi_ready ? 1.f : 0.f);
   WriteFlag(g_flag_targets.ao_bound, (ao_ready && debug_view == 0u) ? 1.f : 0.f);
+  // M2.7d: characters take the t53 term only while Character AO is on with at least one of its two amounts. Both are
+  // resolved into the AO pass above, so a zero strength writes a neutral raw target and must not be applied.
+  const bool char_ao_active =
+      g_char_ao >= 0.5f
+      && ((g_char_macro_ao >= 0.5f && g_char_macro_ao_strength > 0.f)
+          || (g_char_micro_ao >= 0.5f && g_char_micro_ao_strength > 0.f));
+  WriteFlag(g_flag_targets.char_ao, (ao_ready && debug_view == 0u && char_ao_active) ? 1.f : 0.f);
   WriteFlag(g_flag_targets.ao_mode, ao_ready ? static_cast<float>(static_cast<uint32_t>(RequestedAoMode())) : 0.f);
   WriteFlag(g_flag_targets.gi_intensity, g_gi_intensity);
   WriteFlag(g_flag_targets.char_gi_strength, g_char_gi_strength);
@@ -4054,6 +4073,7 @@ inline void OnLightingDraw(reshade::api::command_list* cmd_list) {
   WriteFlag(g_flag_targets.fill_replace, 0.f);
   WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
   WriteFlag(g_flag_targets.ao_bound, 0.f);
+  WriteFlag(g_flag_targets.char_ao, 0.f);
   WriteFlag(g_flag_targets.ao_mode, 0.f);
 }
 
@@ -4095,6 +4115,7 @@ inline void OnLightingDrawn(reshade::api::command_list* cmd_list) {
   WriteFlag(g_flag_targets.fill_replace, 0.f);
   WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
   WriteFlag(g_flag_targets.ao_bound, 0.f);
+  WriteFlag(g_flag_targets.char_ao, 0.f);
 }
 
 inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal::DrawCall& call) {
@@ -4124,6 +4145,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     WriteFlag(g_flag_targets.fill_replace, 0.f);
     WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
+    WriteFlag(g_flag_targets.char_ao, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     return;
   }
@@ -4594,6 +4616,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     WriteFlag(g_flag_targets.fill_replace, 0.f);
     WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
+    WriteFlag(g_flag_targets.char_ao, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     UpdateSpikeRecorder(state, present_begin);
     PublishRuntimeStats();
@@ -4653,6 +4676,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   WriteFlag(g_flag_targets.fill_replace, 0.f);
   WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
   WriteFlag(g_flag_targets.ao_bound, 0.f);
+  WriteFlag(g_flag_targets.char_ao, 0.f);
   WriteFlag(g_flag_targets.ao_mode, 0.f);
 }
 

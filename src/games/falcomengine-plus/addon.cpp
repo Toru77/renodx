@@ -17592,6 +17592,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           .gi_intensity = &shader_injection.wrv_gi_intensity,
           .char_gi_strength = &shader_injection.wrv_char_gi_strength,
           .char_ambient_replace = &shader_injection.wrv_char_ambient_replace,
+          .char_ao = &shader_injection.wrv_char_ao,
           .ao_strength = &shader_injection.wrv_ao_strength,
           .ao_sky_weight = &shader_injection.wrv_ao_sky_weight,
           .probe_replace = &shader_injection.wrv_probe_replace,
@@ -18723,6 +18724,15 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_gi_temporal >= 0.5f;
     };
     const auto wrv_ao_row_enabled = []() { return falcom_wrv::RequestedAoMode() != falcom_wrv::WrvAoMode::Off; };
+    const auto wrv_char_ao_row_enabled = [wrv_ao_row_enabled]() {
+      return wrv_ao_row_enabled() && falcom_wrv::g_char_ao >= 0.5f;
+    };
+    const auto wrv_char_macro_ao_row_enabled = [wrv_char_ao_row_enabled]() {
+      return wrv_char_ao_row_enabled() && falcom_wrv::g_char_macro_ao >= 0.5f;
+    };
+    const auto wrv_char_micro_ao_row_enabled = [wrv_char_ao_row_enabled]() {
+      return wrv_char_ao_row_enabled() && falcom_wrv::g_char_micro_ao >= 0.5f;
+    };
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvQuality",
         .binding = &falcom_wrv::g_quality,
@@ -19409,9 +19419,75 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .max = 1.f,
         .format = "%.2f",
         .is_enabled = [wrv_ao_row_enabled]() {
-          return wrv_ao_row_enabled() && falcom_wrv::g_ao_detail > 0.f;
+          return wrv_ao_row_enabled()
+                 && (falcom_wrv::g_ao_detail > 0.f
+                     || (falcom_wrv::g_char_ao >= 0.5f && falcom_wrv::g_char_micro_ao >= 0.5f));
         },
         .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCharAo",
+        .binding = &falcom_wrv::g_char_ao,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Character AO",
+        .section = "AO",
+        .tooltip = "Lets the world voxels shade characters. Off keeps only the game's own character AO.",
+        .labels = {"Off", "On"},
+        .is_enabled = wrv_ao_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCharMacroAo",
+        .binding = &falcom_wrv::g_char_macro_ao,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Character Macro AO",
+        .section = "AO",
+        .tooltip = "Large-scale shading from the voxels on characters: contact with walls, floors and ceilings.",
+        .labels = {"Off", "On"},
+        .is_enabled = wrv_char_ao_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCharMacroAoStrength",
+        .binding = &falcom_wrv::g_char_macro_ao_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.5f,
+        .label = "Character Macro AO Strength",
+        .section = "AO",
+        .tooltip = "How much of the large-scale shading reaches the character colour.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = wrv_char_macro_ao_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCharMicroAo",
+        .binding = &falcom_wrv::g_char_micro_ao,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Character Micro AO",
+        .section = "AO",
+        .tooltip = "Short-range contact shading on characters: creases where the body meets itself or the ground.",
+        .labels = {"Off", "On"},
+        .is_enabled = wrv_char_ao_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCharMicroAoStrength",
+        .binding = &falcom_wrv::g_char_micro_ao_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.5f,
+        .label = "Character Micro AO Strength",
+        .section = "AO",
+        .tooltip = "How much of the short-range contact shading reaches the character colour.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = wrv_char_micro_ao_row_enabled,
+        .is_visible = wrv_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvAoExcludeFoliage",

@@ -113,7 +113,7 @@ static_assert(sizeof(WrvPassCb) == 112u, "WrvPassCb mirrors cbuffer WrvPass at b
 
 // b10 WrvCone: the AO cone pass (wrv_diffuse_ao.cs_5_0.hlsl). Three 16-byte rows.
 struct alignas(16) WrvConeCb {
-  uint32_t dims[4];   // x trace_w, y trace_h, z/w unused
+  uint32_t dims[4];   // x trace_w, y trace_h, z/w character macro/micro AO (floats through bit_cast)
   float lists[4];     // x AO cone count, y AO max steps, z normal bias (voxels), w game profile index
   uint32_t flags[4];  // x depth_inverted, y AO IS-FAST noise (0/1), z write_ao, w frame_index
 };
@@ -225,6 +225,13 @@ inline float g_ao_isfast = 1.f;
 inline float g_ao_exclude_foliage = 1.f;
 inline float g_ao_foliage_value = 0.f;
 inline float g_ao_sky_weight = 0.20f;
+// M2.7d character AO: the macro and detail occlusion characters receive, each with its own toggle and strength. The host
+// resolves both into the AO pass, so characters keep only the game's own AO while this is off.
+inline float g_char_ao = 1.f;
+inline float g_char_macro_ao = 1.f;
+inline float g_char_macro_ao_strength = 0.5f;
+inline float g_char_micro_ao = 1.f;
+inline float g_char_micro_ao_strength = 0.5f;
 inline float g_ao_denoise_spatial_enabled = 1.f;
 inline float g_ao_svgf_history = 0.90f;
 inline float g_ao_svgf_iterations = 1.f;
