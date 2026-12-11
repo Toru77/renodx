@@ -225,6 +225,7 @@ Texture2D<float4> wrvGiTex : register(t51);
 #include "../../../shared.h"
 #include "../../../customshaders/shadows/shadows_common.hlsli"
 #include "../../../customshaders/shadows/extended_point_shadows.hlsli"
+#include "../../../customshaders/wrv/wrv_character.hlsli"
 // b9 / t41 / t43: Extended Shadows cube shadows for the point-light loops (extended_shadows_diag.hpp OnLightingDraw),
 // bound while ext_point_shadow_bound is set: CubeLightConstants, the merged static + dynamic D16 cube depth array
 // (slice = light slot * 6 + face, dynamic layer offset by the Local Light Budget * 6) and the per-frame t11 record index
@@ -720,8 +721,17 @@ void main(
     // WRV M2 character GI: forward characters receive the bounce through their albedo. This path returns before any fog
     // term is computed and the game itself leaves these characters unfogged here, so no transmittance is folded in.
     if (shader_injection_data.wrv_gi_bound > 0.5f && all(resolutionScaling_g == float2(1.0, 1.0))) {
-      r6.xyz += wrvGiTex.SampleLevel(samPoint_s, v1.xy, 0).rgb * r0.xyz
-              * saturate(shader_injection_data.wrv_char_gi_strength) * shader_injection_data.wrv_gi_intensity;
+      const float4 wrvCharGi = wrvGiTex.SampleLevel(samPoint_s, v1.xy, 0);
+      // M2.7c: remove the estimated probe ambient from the game colour first, so the bounce is added on top of it only.
+      if (shader_injection_data.wrv_char_ambient_replace > 0.0f && (cortaoMrtFlags & 1u) != 0u) {
+        r6.xyz *= WrvCharacterAmbientKeep(lightProbe_g[0].xyz,
+                                          lerp(chrShadowColor_g, lightColor_g,
+                                               shadowTexture.SampleLevel(samLinear_s, min(shadowUVClamp_g.xy, v1.xy), 0).x
+                                                       * 0.75 + 0.25),
+                                          wrvCharGi.a);
+      }
+      r6.xyz += wrvCharGi.rgb * r0.xyz * max(shader_injection_data.wrv_char_gi_strength, 0.0)
+              * shader_injection_data.wrv_gi_intensity;
     }
     o0.xyz = FalcomApplyShadowTerms(r6.xyz, v1.xy, csIsCharacter > 0.5, samPoint_s,
                                     contactShadowTex);

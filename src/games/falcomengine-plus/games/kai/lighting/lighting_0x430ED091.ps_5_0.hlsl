@@ -254,6 +254,7 @@ Texture2D<float4> csLocalContactTex : register(t40);
 #include "../../../shared.h"
 #include "../../../customshaders/shadows/shadows_common.hlsli"
 #include "../../../customshaders/shadows/extended_point_shadows.hlsli"
+#include "../../../customshaders/wrv/wrv_character.hlsli"
 // b9 / t41 / t43: Extended Shadows cube shadows for the point-light loops (extended_shadows_diag.hpp OnLightingDraw),
 // bound while ext_point_shadow_bound is set: CubeLightConstants, the merged static + dynamic D16 cube depth array
 // (slice = light slot * 6 + face, dynamic layer offset by the Local Light Budget * 6) and the per-frame t11 record index
@@ -1001,8 +1002,13 @@ void main(
     // WRV M2 character GI: this path returns before the SH ambient hook below, so the bounce is added here through the
     // character albedo. The game leaves these characters unfogged on this path, so no transmittance is folded in.
     if (shader_injection_data.wrv_gi_bound > 0.5f && all(resolutionScaling_g == float2(1.0, 1.0))) {
-      r4.yzw += wrvGiTex.SampleLevel(samPoint_s, v1.xy, 0).rgb * r0.xyz
-              * saturate(shader_injection_data.wrv_char_gi_strength) * shader_injection_data.wrv_gi_intensity;
+      const float4 wrvCharGi = wrvGiTex.SampleLevel(samPoint_s, v1.xy, 0);
+      // M2.7c: remove the estimated probe ambient from the game colour first, so the bounce is added on top of it only.
+      if (shader_injection_data.wrv_char_ambient_replace > 0.0f && is_character_pixel) {
+        r4.yzw *= WrvCharacterAmbientKeep(lightProbe_g[0].xyz, chrLightIntensity_g * lightColor_g, wrvCharGi.a);
+      }
+      r4.yzw += wrvCharGi.rgb * r0.xyz * max(shader_injection_data.wrv_char_gi_strength, 0.0)
+              * shader_injection_data.wrv_gi_intensity;
     }
     o0.xyz = FalcomApplyShadowTerms(r4.yzw, v1.xy, is_character_pixel, samPoint_s,
                                     contactShadowTex);

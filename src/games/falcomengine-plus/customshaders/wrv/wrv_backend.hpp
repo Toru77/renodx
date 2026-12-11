@@ -425,6 +425,7 @@ struct WrvShaderFlagTargets {
   float* ao_mode = nullptr;
   float* gi_intensity = nullptr;
   float* char_gi_strength = nullptr;
+  float* char_ambient_replace = nullptr;
   float* ao_strength = nullptr;
   float* ao_sky_weight = nullptr;
   float* probe_replace = nullptr;
@@ -3761,6 +3762,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     WriteFlag(g_flag_targets.debug_bound, 0.f);
     WriteFlag(g_flag_targets.gi_bound, 0.f);
     WriteFlag(g_flag_targets.fill_replace, 0.f);
+    WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     state.temporal_block = 0u;
@@ -3853,6 +3855,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     WriteFlag(g_flag_targets.debug_bound, 0.f);
     WriteFlag(g_flag_targets.gi_bound, 0.f);
     WriteFlag(g_flag_targets.fill_replace, 0.f);
+    WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     state.temporal_block = 0u;
@@ -4012,6 +4015,9 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   WriteFlag(g_flag_targets.ao_mode, ao_ready ? static_cast<float>(static_cast<uint32_t>(RequestedAoMode())) : 0.f);
   WriteFlag(g_flag_targets.gi_intensity, g_gi_intensity);
   WriteFlag(g_flag_targets.char_gi_strength, g_char_gi_strength);
+  WriteFlag(g_flag_targets.char_ambient_replace, (gi_ready && g_char_ambient_replace >= 0.5f)
+                                                    ? std::clamp(g_char_ambient_replace_strength, 0.f, 1.f)
+                                                    : 0.f);
   WriteFlag(g_flag_targets.ao_strength, g_ao_strength);
   WriteFlag(g_flag_targets.ao_sky_weight, g_ao_sky_weight);
   WriteFlag(g_flag_targets.probe_replace, g_probe_replace);
@@ -4046,6 +4052,7 @@ inline void OnLightingDraw(reshade::api::command_list* cmd_list) {
   WriteFlag(g_flag_targets.debug_bound, 0.f);
   WriteFlag(g_flag_targets.gi_bound, 0.f);
   WriteFlag(g_flag_targets.fill_replace, 0.f);
+  WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
   WriteFlag(g_flag_targets.ao_bound, 0.f);
   WriteFlag(g_flag_targets.ao_mode, 0.f);
 }
@@ -4086,6 +4093,7 @@ inline void OnLightingDrawn(reshade::api::command_list* cmd_list) {
   WriteFlag(g_flag_targets.debug_bound, 0.f);
   WriteFlag(g_flag_targets.gi_bound, 0.f);
   WriteFlag(g_flag_targets.fill_replace, 0.f);
+  WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
   WriteFlag(g_flag_targets.ao_bound, 0.f);
 }
 
@@ -4114,6 +4122,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     WriteFlag(g_flag_targets.debug_bound, 0.f);
     WriteFlag(g_flag_targets.gi_bound, 0.f);
     WriteFlag(g_flag_targets.fill_replace, 0.f);
+    WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     return;
@@ -4583,6 +4592,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     WriteFlag(g_flag_targets.debug_bound, 0.f);
     WriteFlag(g_flag_targets.gi_bound, 0.f);
     WriteFlag(g_flag_targets.fill_replace, 0.f);
+    WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     UpdateSpikeRecorder(state, present_begin);
@@ -4641,6 +4651,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   WriteFlag(g_flag_targets.debug_bound, 0.f);
   WriteFlag(g_flag_targets.gi_bound, 0.f);
   WriteFlag(g_flag_targets.fill_replace, 0.f);
+  WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
   WriteFlag(g_flag_targets.ao_bound, 0.f);
   WriteFlag(g_flag_targets.ao_mode, 0.f);
 }

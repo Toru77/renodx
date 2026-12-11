@@ -17591,6 +17591,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           .ao_mode = &shader_injection.wrv_ao_mode,
           .gi_intensity = &shader_injection.wrv_gi_intensity,
           .char_gi_strength = &shader_injection.wrv_char_gi_strength,
+          .char_ambient_replace = &shader_injection.wrv_char_ambient_replace,
           .ao_strength = &shader_injection.wrv_ao_strength,
           .ao_sky_weight = &shader_injection.wrv_ao_sky_weight,
           .probe_replace = &shader_injection.wrv_probe_replace,
@@ -18714,6 +18715,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     const auto wrv_shadow_fill_row_enabled = []() {
       return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_shadow_fill >= 0.5f;
     };
+    const auto wrv_char_ambient_row_enabled = []() {
+      return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_char_ambient_replace >= 0.5f;
+    };
     // The SH temporal rows belong to GI Temporal, which is only useful while GI runs.
     const auto wrv_gi_temporal_row_enabled = []() {
       return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_gi_temporal >= 0.5f;
@@ -19069,6 +19073,35 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .max = 1.5f,
         .format = "%.2f",
         .is_enabled = wrv_gi_row_enabled,
+        .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCharAmbientReplace",
+        .binding = &falcom_wrv::g_char_ambient_replace,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Character Ambient Replace",
+        .section = "GI",
+        .tooltip = "Characters already carry their full ambient when the WRV bounce is added, so in shade they end up "
+                   "brighter than the world. On removes the estimated share of that ambient first; Off adds the bounce "
+                   "on top of the untouched character colour.",
+        .labels = {"Off", "On"},
+        .is_enabled = wrv_gi_row_enabled,
+        .is_visible = wrv_advanced,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCharAmbientReplaceStrength",
+        .binding = &falcom_wrv::g_char_ambient_replace_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.6f,
+        .label = "Character Ambient Replace Strength",
+        .section = "GI",
+        .tooltip = "How much of the estimated character ambient the WRV bounce replaces, scaled by how much of the "
+                   "bounce actually reaches the character.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = wrv_char_ambient_row_enabled,
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{

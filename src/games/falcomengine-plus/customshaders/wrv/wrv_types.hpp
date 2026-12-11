@@ -194,6 +194,10 @@ inline float g_shadow_fill = 1.f;
 inline float g_shadow_fill_strength = 1.f;
 inline float g_shadow_fill_replace = 0.8f;
 inline float g_char_gi_strength = 0.75f;
+// M2.7c character ambient replace: the estimated probe-ambient share a character colour loses before the bounce is added,
+// so characters only add the world's bounce and match the world around them. Host-resolved, so off means unchanged.
+inline float g_char_ambient_replace = 1.f;
+inline float g_char_ambient_replace_strength = 0.6f;
 inline float g_gi_cone_aperture_scale = 1.f;
 inline float g_gi_max_distance = 1.f;
 // M2.2 Matos Order-1 SH pipeline controls, all consumed by the wrv_gi_* shaders through WrvShCb.

@@ -218,6 +218,7 @@ Texture2D<float4> ptReflTexture : register(t48);
 #include "../../../world/shaders/world_rtxdi_debug.hlsli"
 #include "../../../customshaders/shadows/shadows_common.hlsli"
 #include "../../../customshaders/shadows/extended_point_shadows.hlsli"
+#include "../../../customshaders/wrv/wrv_character.hlsli"
 // b9 / t41 / t43: Extended Shadows cube shadows for the point-light loops (extended_shadows_diag.hpp OnLightingDraw),
 // bound while ext_point_shadow_bound is set: CubeLightConstants, the merged static + dynamic D16 cube depth array
 // (slice = light slot * 6 + face, dynamic layer offset by the Local Light Budget * 6) and the per-frame t11 record index
@@ -912,6 +913,14 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
       r5.yzw = r0.xyz * mapAOColor_g.xyz + -r0.xyz;
       r9.xyz = r3.zzz * r5.yzw + r0.xyz;
     }
+    // M2.7c: remove the estimated probe ambient from the game colour before the fog blend, so only the bounce is added
+    // below; path-traced pixels already take their ambient from the traced world.
+    if (shader_injection_data.wrv_gi_bound > 0.5f && all(resolutionScaling_g == float2(1.0, 1.0))
+        && shader_injection_data.wrv_char_ambient_replace > 0.0f && (cortaoMrtFlags & 1u) != 0u && !ptGiValid) {
+      const float4 wrvCharGi = wrvGiTex.SampleLevel(samPoint_s, v1.xy, 0);
+      r9.xyz *= WrvCharacterAmbientKeep(lightProbe_g[0].xyz,
+                                        lerp(chrShadowColor_g, lightColor_g, charCsm * 0.75 + 0.25), wrvCharGi.a);
+    }
     r5.yzw = r9.xyz * r7.www + r7.xyz;
     r5.yzw = r5.yzw + -r9.xyz;
     r5.yzw = combineAlpha_g * r5.yzw + r9.xyz;
@@ -945,7 +954,7 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
     // volumetric transmittance this path already applies.
     if (shader_injection_data.wrv_gi_bound > 0.5f && all(resolutionScaling_g == float2(1.0, 1.0))) {
       charColor += wrvGiTex.SampleLevel(samPoint_s, v1.xy, 0).rgb * r0.xyz
-                 * saturate(shader_injection_data.wrv_char_gi_strength) * saturate(r7.w)
+                 * max(shader_injection_data.wrv_char_gi_strength, 0.0) * saturate(r7.w)
                  * shader_injection_data.wrv_gi_intensity;
     }
     o0.xyz = FalcomApplyShadowTerms(charColor, v1.xy, csIsCharacter > 0.5, samPoint_s, contactShadowTex);
