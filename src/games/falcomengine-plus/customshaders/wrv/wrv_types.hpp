@@ -180,8 +180,8 @@ inline float g_lamp_bounce_scale = 1.f;
 inline float g_emissive_bounce_scale = 1.f;
 inline float g_cone_normal_bias = 1.f;
 inline float g_gi_enabled = 1.f;
-// M2.7a: 0 = Off skips the game's own SSGI chain while GI runs (Kai only), 1 = On leaves it untouched.
-inline float g_kai_ssgi = 0.f;
+// M2.7a: 0 = Off skips the game's own SSGI chain (Kai only), 1 = On leaves it untouched. Independent of WRV GI.
+inline float g_kai_ssgi = 1.f;
 inline float g_gi_quality = 2.f;
 inline float g_gi_sh_resolution = 2.f;   // 0 = 1/2, 1 = 1/4, 2 = 1/8, 3 = 1/16 (see WrvGiDivisor)
 inline float g_gi_temporal = 1.f;

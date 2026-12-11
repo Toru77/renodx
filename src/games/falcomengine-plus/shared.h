@@ -188,7 +188,7 @@ struct ShaderInjectData {
   float floor_cubemap_mip_scale;       // UNUSED (Improved Cubemap removed): kept for b13 layout stability, always init 4
   // WRV M2.7a-M2.7d feature flags, resolved by the host every frame (0 = feature off: toggle off, WRV off, or wrong
   // game). These reuse the four slots the removed "SSGI (Falcom)" section owned, so the struct layout is unchanged.
-  float wrv_kai_ssgi_off;         // 0/1: the game's own SSGI chain is bypassed while WRV Diffuse GI runs
+  float wrv_kai_ssgi_off;         // 0/1: the game's own SSGI chain is bypassed by the Kai SSGI toggle
   float wrv_fill_replace;         // M2.7b: share of the game's shadow fill the WRV bounce replaces
   float wrv_char_ambient_replace; // M2.7c: share of the character probe ambient the WRV bounce replaces
   float wrv_char_ao;              // M2.7d: 0/1: apply the WRV AO to character pixels

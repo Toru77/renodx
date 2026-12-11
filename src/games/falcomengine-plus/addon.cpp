@@ -2405,16 +2405,12 @@ static bool OnBeforeTonemapDraw(reshade::api::command_list* cmd_list);
 
 // ----------- Kai Falcom SSGI skip (WRV M2.7a) -----------
 //
-// While WRV Diffuse GI runs and "Kai SSGI" is Off, the game's own screen-space GI chain is bypassed and its targets
-// cleared, so the lighting draw reads zero at t9 and keeps the WRV bounce. The host resolves the decision once per
-// frame in OnPresent; every callback here returns without touching the draw while wrv_kai_ssgi_off is 0.
+// While "Kai SSGI" is Off on Kai, the game's own screen-space GI chain is bypassed and its targets cleared, so the
+// lighting draw reads zero at t9. This works with WRV on or off. The host resolves the decision once per frame in
+// OnPresent; every callback here returns without touching the draw while wrv_kai_ssgi_off is 0.
 //
 // The chain in draw order: 0x7B7A8A68 is a second lighting pass into the SSGI-only mini render, the geometry draws that
 // fill that mini render, 0x43F080DB is the march, and six 0x1281ADA8 blurs/upscales write t9.
-
-// Set at every Kai lighting draw from wrv_gi_bound, the flag that says that draw was handed the GI output. The chain
-// runs before the next lighting draw, so this is the state it reads.
-static bool g_kai_ssgi_gi_live = false;
 
 static void ClearKaiSsgiRenderTarget(reshade::api::command_list* cmd_list) {
   auto* dev = cmd_list->get_device();
@@ -9472,10 +9468,8 @@ static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   if (!d) return;
   d->frame_index++;
   // WRV M2.7a: the Kai SSGI decision is resolved here for the next frame, because that chain runs before the lighting
-  // draw that publishes wrv_gi_bound. g_kai_ssgi_gi_live carries the last lighting draw's answer. No latch may survive
-  // a present.
-  shader_injection.wrv_kai_ssgi_off =
-      (IsKai() && falcom_wrv::g_kai_ssgi < 0.5f && falcom_wrv::GiActive() && g_kai_ssgi_gi_live) ? 1.f : 0.f;
+  // draw. The skip follows the "Kai SSGI" toggle alone, so it works with WRV on or off. No latch may survive a present.
+  shader_injection.wrv_kai_ssgi_off = (IsKai() && falcom_wrv::g_kai_ssgi < 0.5f ? 1.f : 0.f);
   d->kai_ssgi_mini_target = {};
   d->kai_ssgi_main_skipped = false;
   falcom_framegen::census::OnPresent(
@@ -12647,10 +12641,8 @@ static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
   // WRV binds t51/t53 from this draw hook, so the views the lighting shader reads are bound immediately before it
   // instead of from a draw event some other module may have replayed.
   falcom_wrv::backend::OnLightingDraw(cmd_list);
-  // WRV M2.7a: wrv_gi_bound now holds this draw's state, which is what the next frame's Kai SSGI chain reads. The
-  // chain's latch and skip arm end here too, so a missing pass can never hide scene geometry.
+  // WRV M2.7a: the Kai SSGI chain's latch and skip arm end here, so a missing pass can never hide scene geometry.
   if (IsKai()) {
-    g_kai_ssgi_gi_live = shader_injection.wrv_gi_bound > 0.5f;
     auto* dev = cmd_list->get_device();
     auto* d = dev != nullptr ? dev->get_private_data<DeviceData>() : nullptr;
     // Falcom SSGI is the term GTVBGI consumes; with the chain skipped there is nothing to consume. The stored setting
@@ -18934,13 +18926,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .key = "WrvKaiSsgi",
         .binding = &falcom_wrv::g_kai_ssgi,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
+        .default_value = 1.f,
         .label = "Kai SSGI",
         .section = "GI",
-        .tooltip = "The game's own screen-space GI. Off skips its passes while Diffuse GI runs, which saves performance "
-                   "and stops it from overwriting the WRV bounce. Has no effect while Diffuse GI is off.",
+        .tooltip = "The game's own screen-space GI. Off skips its passes, which saves performance and stops it from "
+                   "overwriting the WRV bounce. Works with WRV on or off.",
         .labels = {"Off", "On"},
-        .is_enabled = wrv_gi_row_enabled,
         .is_visible = []() { return IsKai(); },
     });
     settings.push_back(new renodx::utils::settings::Setting{

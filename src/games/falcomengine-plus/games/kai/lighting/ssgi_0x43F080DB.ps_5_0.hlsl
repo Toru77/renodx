@@ -78,7 +78,7 @@ Texture2D<float4> depthTexture : register(t1);
 Texture2D<uint4> mrtTexture0 : register(t2);
 Texture2D<float4> prevTexture : register(t3);
 
-// WRV M2.7a: with "Kai SSGI" Off under WRV Diffuse GI the host bypasses this draw and clears its target, so the early
+// WRV M2.7a: with "Kai SSGI" Off the host bypasses this draw and clears its target, so the early
 // out in main is only the safety net for a draw that still reaches the GPU. It zeroes every output (alpha included)
 // because the lighting reads this result at t9 as lerp(ambient, ssgi.rgb, ssgi.a).
 #include "../../../shared.h"
