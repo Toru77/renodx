@@ -364,6 +364,25 @@ struct WrvBackendState {
   uint32_t lighting_t51_expected = 0u;
   uint32_t lighting_t53_actual = 0u;
   uint32_t lighting_t53_expected = 0u;
+  // M2.8a: Kai's reflective-surface pass (0xDC173E86) runs after the main lighting draw and reads the same t51/t53
+  // consumers, but OnLightingDrawn already dropped them. RunLightingPasses records what it bound and the consumer flags
+  // it wrote; OnSecondaryLightingDraw replays them for that pass only while the record still belongs to this frame. The
+  // views are re-read from state at bind time, never held here, so a chain release cannot leave a dead pointer.
+  struct SecondaryLightingBind {
+    uint64_t frame = 0u;
+    bool valid = false;
+    bool t51_gi = false;
+    bool t53_debug = false;
+    bool t53_ao = false;
+    // Which SRV RunAoChain returned: 1 = ao_history[ao_history_index], 2/3 = ao_ping[0]/[1], 4 = ao_output.
+    uint32_t ao_source = 0u;
+    uint32_t ao_history_index = 0u;
+    float debug_bound = 0.f;
+    float gi_bound = 0.f;
+    float ao_bound = 0.f;
+    float fill_replace = 0.f;
+  };
+  SecondaryLightingBind secondary_lighting = {};
   // M2.3 first temporal input that blocked reprojection this frame: 0 = none, 1 = no motion, 2 = guard, 3 = frame 0.
   uint32_t temporal_block = 0u;
   // Guaranteed-covered clipmap half-extent in meters: the GI probe fade finishes inside it, so the clipmap boundary
@@ -3764,6 +3783,8 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
                               uint32_t ps_hash) {
   WrvBackendState& state = g_backend;
   const SpikeScope lighting_scope(&state.spike_frame.lighting_us);
+  // Nothing is bound for the secondary reflective-surface draw until this run reaches its final binds.
+  state.secondary_lighting.valid = false;
   if (!IsSupportedLightingHash(g_game_profile, ps_hash) || state.radiance_tex == nullptr
       || state.albedo_tex == nullptr) {
     // Nothing ran and nothing is bound: the lighting shader must see the same zeros the reports print.
@@ -4008,11 +4029,26 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   context->PSSetShaderResources(51u, 1u, gi_ready ? &gi_view : &null_view);
   state.t51_bound = gi_ready;
   // t53 multiplex: the debug view wins, then the denoised AO + sky pair, then null.
+  const bool t53_debug = debug_view != 0u && state.debug_srv != nullptr;
   ID3D11ShaderResourceView* t53_view = nullptr;
-  if (debug_view != 0u && state.debug_srv != nullptr) {
+  if (t53_debug) {
     t53_view = state.debug_srv;
   } else if (ao_ready) {
     t53_view = ao_view;
+  }
+  // M2.8a: which view the AO chain returned, so the reflective-surface draw can resolve the same one from state later.
+  const bool t53_ao = !t53_debug && ao_ready;
+  uint32_t ao_source = 0u;
+  if (t53_ao && ao_view != nullptr) {
+    if (ao_view == state.ao_history[state.ao_history_index].srv) {
+      ao_source = 1u;
+    } else if (ao_view == state.ao_ping[0].srv) {
+      ao_source = 2u;
+    } else if (ao_view == state.ao_ping[1].srv) {
+      ao_source = 3u;
+    } else if (ao_view == state.ao_output.srv) {
+      ao_source = 4u;
+    }
   }
   context->PSSetShaderResources(53u, 1u, t53_view != nullptr ? &t53_view : &null_view);
   state.t53_bound = t53_view != nullptr;
@@ -4040,12 +4076,29 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   WriteFlag(g_flag_targets.ao_strength, g_ao_strength);
   WriteFlag(g_flag_targets.ao_sky_weight, g_ao_sky_weight);
   WriteFlag(g_flag_targets.probe_replace, g_probe_replace);
-  WriteFlag(g_flag_targets.fill_replace, (gi_ready && g_shadow_fill >= 0.5f)
-                                             ? std::clamp(g_shadow_fill_replace * g_probe_replace, 0.f, 1.f)
-                                             : 0.f);
+  const float fill_replace = (gi_ready && g_shadow_fill >= 0.5f)
+      ? std::clamp(g_shadow_fill_replace * g_probe_replace, 0.f, 1.f)
+      : 0.f;
+  WriteFlag(g_flag_targets.fill_replace, fill_replace);
   WriteFlag(g_flag_targets.max_reach, state.max_reach_m);
   WriteFlag(g_flag_targets.ao_foliage_value, g_ao_exclude_foliage >= 0.5f ? std::clamp(g_ao_foliage_value, 0.f, 1.f)
                                                                          : 1.f);
+
+  // M2.8a: the reflective-surface pass reads the same consumers, but OnLightingDrawn drops them after this draw. Record
+  // the bound views and the exact flag values it will zero, so OnSecondaryLightingDraw can replay them for that pass.
+  state.secondary_lighting = {
+      .frame = state.frame_index,
+      .valid = true,
+      .t51_gi = gi_ready,
+      .t53_debug = t53_debug,
+      .t53_ao = t53_ao,
+      .ao_source = ao_source,
+      .ao_history_index = state.ao_history_index,
+      .debug_bound = (debug_view != 0u && state.debug_srv != nullptr) ? 1.f : 0.f,
+      .gi_bound = gi_ready ? 1.f : 0.f,
+      .ao_bound = (ao_ready && debug_view == 0u) ? 1.f : 0.f,
+      .fill_replace = fill_replace,
+  };
 
   release_inputs(inputs);
 }
@@ -4075,6 +4128,8 @@ inline void OnLightingDraw(reshade::api::command_list* cmd_list) {
   WriteFlag(g_flag_targets.ao_bound, 0.f);
   WriteFlag(g_flag_targets.char_ao, 0.f);
   WriteFlag(g_flag_targets.ao_mode, 0.f);
+  // No run this frame, so the reflective-surface pass must not replay the previous frame's consumers.
+  state.secondary_lighting.valid = false;
 }
 
 // Runs after the lighting draw. Verifies that the views the shader could read match the flags it was given, then drops
@@ -4116,6 +4171,42 @@ inline void OnLightingDrawn(reshade::api::command_list* cmd_list) {
   WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
   WriteFlag(g_flag_targets.ao_bound, 0.f);
   WriteFlag(g_flag_targets.char_ao, 0.f);
+}
+
+// M2.8a: Kai's reflective-surface pass (0xDC173E86) reads the same t51/t53 consumers as the main lighting draw, so replay
+// the record RunLightingPasses left and restore the consumer flags OnLightingDrawn zeroed. A stale record (another frame,
+// WRV off, a released chain) binds nothing and writes zeros, which is what the shader's own gates expect.
+inline void OnSecondaryLightingDraw(reshade::api::command_list* cmd_list) {
+  WrvBackendState& state = g_backend;
+  ID3D11DeviceContext* context = cmd_list != nullptr ? GetImmediateContext(cmd_list) : nullptr;
+  const WrvBackendState::SecondaryLightingBind& bind = state.secondary_lighting;
+  const bool replay = context != nullptr && DesiredTier() != 0u && bind.valid && bind.frame == state.frame_index;
+  ID3D11ShaderResourceView* t51_view = nullptr;
+  if (replay && bind.t51_gi) {
+    t51_view = state.sh_gi_out.srv;
+  }
+  ID3D11ShaderResourceView* t53_view = nullptr;
+  if (replay && bind.t53_debug) {
+    t53_view = state.debug_srv;
+  } else if (replay && bind.t53_ao) {
+    switch (bind.ao_source) {
+      case 1u: t53_view = state.ao_history[bind.ao_history_index].srv; break;
+      case 2u: t53_view = state.ao_ping[0].srv; break;
+      case 3u: t53_view = state.ao_ping[1].srv; break;
+      case 4u: t53_view = state.ao_output.srv; break;
+    }
+  }
+  if (context != nullptr) {
+    ID3D11ShaderResourceView* null_view = nullptr;
+    context->PSSetShaderResources(51u, 1u, t51_view != nullptr ? &t51_view : &null_view);
+    context->PSSetShaderResources(53u, 1u, t53_view != nullptr ? &t53_view : &null_view);
+    state.t51_bound = t51_view != nullptr;
+    state.t53_bound = t53_view != nullptr;
+  }
+  WriteFlag(g_flag_targets.gi_bound, t51_view != nullptr ? bind.gi_bound : 0.f);
+  WriteFlag(g_flag_targets.fill_replace, t51_view != nullptr ? bind.fill_replace : 0.f);
+  WriteFlag(g_flag_targets.debug_bound, (bind.t53_debug && t53_view != nullptr) ? bind.debug_bound : 0.f);
+  WriteFlag(g_flag_targets.ao_bound, (bind.t53_ao && t53_view != nullptr) ? bind.ao_bound : 0.f);
 }
 
 inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal::DrawCall& call) {

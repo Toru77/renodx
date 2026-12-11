@@ -1865,6 +1865,9 @@ static void ResetPresentWindow(DeviceData* d) {
 static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list);
 // Defined below; the CustomShader table needs it first.
 static void OnDrawnLightingShader(reshade::api::command_list* cmd_list);
+// WRV M2.8a: Kai's reflective-surface lighting pass reads the same WRV consumers as the main lighting draw.
+static bool OnBeforeSecondaryLightingShaderDraw(reshade::api::command_list* cmd_list);
+static void OnDrawnSecondaryLightingShader(reshade::api::command_list* cmd_list);
 static bool OnBeforeSoraSSR1Draw(reshade::api::command_list* cmd_list);
 static bool OnReplaceSoraSSR1Draw(reshade::api::command_list* cmd_list);
 static bool OnBeforeSoraSSR2Draw(reshade::api::command_list* cmd_list);
@@ -2934,6 +2937,18 @@ renodx::mods::shader::CustomShaders custom_shaders = {
             .code = __0xF6C55E5F,
             .on_replace = OnBeforeLightingShaderDraw,
             .on_drawn = OnDrawnLightingShader,
+        },
+    },
+    // -- Kai reflective-surface lighting (WRV M2.8a): the second full-screen pass that relights the surfaces the main
+    // lighting pass leaves alone. It is not a WRV lighting consumer entry in IsSupportedLightingHash; it only rebinds the
+    // views that draw already produced, so the WRV passes never run twice.
+    {
+        0xDC173E86u,
+        renodx::mods::shader::CustomShader{
+            .crc32 = 0xDC173E86u,
+            .code = __0xDC173E86,
+            .on_draw = OnBeforeSecondaryLightingShaderDraw,
+            .on_drawn = OnDrawnSecondaryLightingShader,
         },
     },
     // -- Kai Falcom SSGI skip (WRV M2.7a): the SSGI-only second lighting pass (no embedded shader), the march and the
@@ -12589,6 +12604,18 @@ static void RunRrGuidesInline(reshade::api::command_list* cmd_list) {
                                         .width = dd->captured_depth_w,
                                         .height = dd->captured_depth_h,
                                     });
+}
+
+// WRV M2.8a: Kai's reflective-surface lighting pass. OnSecondaryLightingDraw rebinds the t51/t53 consumers and restores
+// the flags the main lighting draw zeroed; returning true keeps the draw. OnLightingDrawn then drops them again so the
+// chains stay releasable between draws.
+static bool OnBeforeSecondaryLightingShaderDraw(reshade::api::command_list* cmd_list) {
+  falcom_wrv::backend::OnSecondaryLightingDraw(cmd_list);
+  return true;
+}
+
+static void OnDrawnSecondaryLightingShader(reshade::api::command_list* cmd_list) {
+  falcom_wrv::backend::OnLightingDrawn(cmd_list);
 }
 
 // Records the lighting draw in the RTXDI diagnostics.

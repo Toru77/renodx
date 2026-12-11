@@ -255,6 +255,7 @@ Texture2D<float4> csLocalContactTex : register(t40);
 #include "../../../customshaders/shadows/shadows_common.hlsli"
 #include "../../../customshaders/shadows/extended_point_shadows.hlsli"
 #include "../../../customshaders/wrv/wrv_character.hlsli"
+#include "../../../customshaders/wrv/wrv_lighting.hlsli"
 // b9 / t41 / t43: Extended Shadows cube shadows for the point-light loops (extended_shadows_diag.hpp OnLightingDraw),
 // bound while ext_point_shadow_bound is set: CubeLightConstants, the merged static + dynamic D16 cube depth array
 // (slice = light slot * 6 + face, dynamic layer offset by the Local Light Budget * 6) and the per-frame t11 record index
@@ -521,13 +522,7 @@ void main(
       }
     } else {
       const float2 wrvAoSky = wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).rg;
-      float wrvAo = pow(saturate(wrvAoSky.x), shader_injection_data.wrv_ao_strength);
-      wrvAo *= lerp(1.0, saturate(wrvAoSky.y), saturate(shader_injection_data.wrv_ao_sky_weight) * 0.5);
-      if (is_foliage_pixel) {
-        // WRV Foliage Exclusion at the full-resolution composite: marked leaf pixels keep Foliage AO Value of the world
-        // term, so AO cannot halo or shimmer on alpha-tested foliage. The host writes 1.0 while the toggle is Off.
-        wrvAo = lerp(1.0, wrvAo, saturate(shader_injection_data.wrv_ao_foliage_value));
-      }
+      const float wrvAo = WrvMacroAoFactor(wrvAoSky, is_foliage_pixel);
       if (shader_injection_data.wrv_ao_mode > 1.5f) {
         r4.x = wrvAo;
         r4.y = lerp(1.0, wrvAo, 0.5);
@@ -1234,28 +1229,9 @@ void main(
   r12.xyz = r7.www ? r12.xyz : 0;
   r12.xyz = max(float3(0,0,0), r12.xyz);
   r12.xyz = r12.xyz + r11.xyz;
-  float wrvFillKeep = 1.0;
-  // WRV M2 diffuse GI: replace part of the SH probe with the world-traced bounce inside the clipmap reach, then fade
-  // back to the probe so distant surfaces keep their ambient. Dynamic resolution leaves the probe untouched because the
-  // SVGF output is neutral then. Character pixels return above this hook, so they receive their own GI term on the
-  // character path. The replaced share is what the GI trace itself hit, so it no longer follows the AO aperture.
-  if (shader_injection_data.wrv_gi_bound > 0.5f && all(resolutionScaling_g == float2(1.0, 1.0))) {
-    uint wrvW, wrvH;
-    wrvGiTex.GetDimensions(wrvW, wrvH);
-    if (wrvW > 0u && wrvH > 0u) {
-      const float4 wrvGiSample = wrvGiTex.Load(int3(min((uint2)v0.xy, uint2(wrvW, wrvH) - 1u), 0));
-      const float3 wrvGi = wrvGiSample.rgb * shader_injection_data.wrv_gi_intensity;
-      const float3 wrvCamPos = float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32);
-      const float2 wrvDeltaXZ = r2.xz - wrvCamPos.xz;
-      const float wrvDeltaY = abs(r2.y - wrvCamPos.y);
-      const float wrvReach = max(shader_injection_data.wrv_max_reach_m, 1e-3);
-      const float wrvDistNorm = max(length(wrvDeltaXZ) / wrvReach, wrvDeltaY / (wrvReach * 0.43));
-      const float wrvFade = 1.0 - smoothstep(0.45, 0.95, wrvDistNorm);
-      wrvFillKeep = 1.0 - saturate(shader_injection_data.wrv_fill_replace * saturate(wrvGiSample.a) * wrvFade);
-      const float wrvReplace = shader_injection_data.wrv_probe_replace * saturate(wrvGiSample.a);
-      r12.xyz = r12.xyz * lerp(1.0, 1.0 - wrvReplace, wrvFade) + wrvGi * wrvFade;
-    }
-  }
+  // WRV M2 diffuse GI (shared with the reflective-surface pass, see customshaders/wrv/wrv_lighting.hlsli): the bounce
+  // replaces part of the SH probe inside the clipmap reach, and its return value is the share the scene shadow fill keeps.
+  const float wrvFillKeep = WrvDiffuseGi(r12.xyz, r2.xyz, v0.xy, wrvGiTex);
   // Always sample Falcom SSGI as base; GTVBAO VBGI is sampled earlier (r24) and applied directly at end.
   r15.xyzw = ssgiTexture.SampleLevel(samLinear_s, v1.zw, 0).xyzw;
   // Save Falcom SSGI for consume feature (before it may be zeroed for GTVBAO_only)
