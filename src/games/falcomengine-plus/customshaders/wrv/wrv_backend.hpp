@@ -98,6 +98,7 @@ inline constexpr uint32_t kWrvVoxelizeTimingMaxSamples = 128u;
 
 struct WrvBackendState {
   uint32_t tier = 0u;
+  uint32_t custom_generation = 0u;
   uint32_t cascade_count = 0u;
   uint32_t grid[3] = {0u, 0u, 0u};
   float voxel_size[kMaxWrvCascades] = {};
@@ -1072,6 +1073,10 @@ inline void ReleaseAll(WrvBackendState& state) {
   for (bool& valid : state.origin_valid) valid = false;
   state.vram_bytes = 0u;
   state.tier = 0u;
+  state.cascade_count = 0u;
+  state.grid[0] = 0u;
+  state.grid[1] = 0u;
+  state.grid[2] = 0u;
   state.timings = {};
   state.failed_tier = 0u;
   state.t53_bound = false;
@@ -1782,9 +1787,17 @@ inline bool EnsureRawTargets(ID3D11Device* device, ID3D11DeviceContext* context)
   return true;
 }
 
-inline void ConfigureTier(uint32_t tier, WrvBackendState& state) {
-  state.cascade_count = tier == static_cast<uint32_t>(WrvTier::Low) ? 3u : 4u;
-  if (tier == static_cast<uint32_t>(WrvTier::High)) {
+inline void ConfigureTier(uint32_t tier, WrvBackendState& state, const WrvCustomEvaluation& custom) {
+  if (tier == static_cast<uint32_t>(WrvTier::Custom)) {
+    state.cascade_count = custom.cascade_count;
+    for (uint32_t axis = 0u; axis < 3u; ++axis) {
+      state.grid[axis] = custom.grid[axis];
+    }
+    for (uint32_t cascade = 0u; cascade < kMaxWrvCascades; ++cascade) {
+      state.voxel_size[cascade] = custom.voxel_size[cascade];
+    }
+  } else if (tier == static_cast<uint32_t>(WrvTier::High)) {
+    state.cascade_count = 4u;
     state.grid[0] = 128u;
     state.grid[1] = 64u;
     state.grid[2] = 128u;
@@ -1793,6 +1806,7 @@ inline void ConfigureTier(uint32_t tier, WrvBackendState& state) {
       state.voxel_size[cascade] = voxel[cascade];
     }
   } else if (tier == static_cast<uint32_t>(WrvTier::Mid)) {
+    state.cascade_count = 4u;
     state.grid[0] = 64u;
     state.grid[1] = 32u;
     state.grid[2] = 64u;
@@ -1801,6 +1815,7 @@ inline void ConfigureTier(uint32_t tier, WrvBackendState& state) {
       state.voxel_size[cascade] = voxel[cascade];
     }
   } else {
+    state.cascade_count = 3u;
     state.grid[0] = 64u;
     state.grid[1] = 32u;
     state.grid[2] = 64u;
@@ -1809,29 +1824,49 @@ inline void ConfigureTier(uint32_t tier, WrvBackendState& state) {
       state.voxel_size[cascade] = cascade < voxel.size() ? voxel[cascade] : voxel.back();
     }
   }
-  // Horizontal (XZ) guaranteed-covered half-extent in meters for the GI probe fade: the fade is a distance ramp on the
-  // ground plane, so the vertical clipmap extent must not shorten it. The coarsest window is snapped down to a multiple
-  // of four voxels, so its +axis face sits at most 4 voxels closer than grid/2; reserving that margin keeps the fade
-  // inside real coverage, otherwise it is still 1 where the cone pass writes zeros and leaves a dark ring at the clipmap
-  // edge. The rectangular per-axis fade that recovers the corner reach is deferred to M5. This is not the lamp eviction
-  // reach, which uses the box half-diagonal.
+  // Guaranteed-covered half-extent in meters for the GI probe fade. The fade is a distance ramp on the ground plane, so
+  // the vertical clipmap extent must not shorten it. The coarsest window is snapped down to a multiple of four voxels, so
+  // its +axis face sits at most 4 voxels closer than grid/2; reserving that margin keeps the fade inside real coverage,
+  // otherwise it is still 1 where the cone pass writes zeros and leaves a dark ring at the clipmap edge. The lighting
+  // shaders keep deltaY / (reach * 0.43), so the host also caps the reach at vertical_reach / 0.43; for the presets
+  // (Y = X/2) that is within a fraction of a metre of the old horizontal-only reach, and for a Custom Grid Height it
+  // keeps the vertical fade inside the real height. This is not the lamp eviction reach, which uses the box half-diagonal.
   const float grid_x = static_cast<float>(state.grid[0]);
+  const float grid_y = static_cast<float>(state.grid[1]);
   const float grid_z = static_cast<float>(state.grid[2]);
   const float far_voxel = state.voxel_size[std::max(1u, state.cascade_count) - 1u];
   const float min_half_grid = 0.5f * std::min(grid_x, grid_z);
-  state.max_reach_m = std::max(1.f, min_half_grid - 4.f) * far_voxel;
+  const float horizontal_reach = std::max(1.f, min_half_grid - 4.f) * far_voxel;
+  const float vertical_reach = std::max(1.f, 0.5f * grid_y - 4.f) * far_voxel;
+  state.max_reach_m = std::min(horizontal_reach, vertical_reach / 0.43f);
 }
 
 inline bool EnsureWorldResources(ID3D11Device* device, ID3D11DeviceContext* context, uint32_t tier) {
   WrvBackendState& state = g_backend;
   if (state.failed_tier == tier) return false;
-  if (state.tier == tier && state.albedo_tex != nullptr) return true;
+  const bool custom_tier = tier == static_cast<uint32_t>(WrvTier::Custom);
+  if (state.tier == tier && state.albedo_tex != nullptr
+      && (!custom_tier || state.custom_generation == g_custom_applied_generation)) {
+    return true;
+  }
+  WrvCustomEvaluation custom = {};
+  if (custom_tier) {
+    custom = EvaluateCustomVolume(g_custom_applied);
+    if (!custom.valid) {
+      ReleaseAll(state);
+      state.failed_tier = tier;
+      state.backend_reason = WrvReasonCode::CUSTOM_VOLUME_INVALID;
+      state.backend_status = std::format("custom_volume_invalid: {}", custom.reason);
+      return false;
+    }
+  }
   ReleaseAll(state);
   if (tier == 0u) return false;
   state.tier = tier;
   state.backend_reason = WrvReasonCode::NONE;
   state.backend_status = "off";
-  ConfigureTier(tier, state);
+  ConfigureTier(tier, state, custom);
+  state.custom_generation = g_custom_applied_generation;
   bool created = EnsureSharedPipeline(device);
   if (!created) {
     if (state.backend_reason == WrvReasonCode::NONE) RecordInitFailure("pipeline", E_FAIL);
@@ -1877,13 +1912,15 @@ inline void RestartStaticCapture(WrvBackendState& state) {
 
 inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camera_pos[3]) {
   WrvBackendState& state = g_backend;
+  const bool custom = state.tier == static_cast<uint32_t>(WrvTier::Custom);
+  const float teleport_meters = custom ? std::clamp(g_custom_applied.teleport_meters, 4.f, 64.f) : kWrvLampWipeMeters;
   // A jump of the same magnitude that wipes the lamp cache also invalidates every cached static draw at once.
   bool teleport = !state.clipmap_camera_valid;
   if (state.clipmap_camera_valid) {
     const float dx = camera_pos[0] - state.clipmap_camera[0];
     const float dy = camera_pos[1] - state.clipmap_camera[1];
     const float dz = camera_pos[2] - state.clipmap_camera[2];
-    teleport = std::sqrt(dx * dx + dy * dy + dz * dz) >= kWrvLampWipeMeters;
+    teleport = std::sqrt(dx * dx + dy * dy + dz * dz) >= teleport_meters;
   }
   state.clipmap_camera[0] = camera_pos[0];
   state.clipmap_camera[1] = camera_pos[1];
@@ -1910,12 +1947,15 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
       continue;
     }
     for (uint32_t axis = 0u; axis < 3u; ++axis) {
-      // Hysteresis: hold the current origin while the raw window origin stays inside the -2..5 voxel band around it.
+      // Hysteresis: hold the current origin while the raw window origin stays inside the -2..N voxel band around it.
       // Plain snapping switches by one snap unit both ways around every boundary, so a camera hovering on one would step
-      // the clipmap, and start a capture wave, every frame.
+      // the clipmap, and start a capture wave, every frame. Custom raises N from 5; the -2 side stays as it is.
+      const int32_t upper = custom
+          ? std::clamp(static_cast<int32_t>(std::lround(g_custom_applied.recenter_threshold)), 2, 16)
+          : 5;
       const int32_t offset = raw[axis] - state.origin[cascade][axis];
       desired[axis] =
-          (offset >= -2 && offset <= 5) ? state.origin[cascade][axis] : SnapToFour(raw[axis]);
+          (offset >= -2 && offset <= upper) ? state.origin[cascade][axis] : SnapToFour(raw[axis]);
       delta[cascade][axis] = desired[axis] - state.origin[cascade][axis];
       if (delta[cascade][axis] != 0) cascade_moved[cascade] = true;
     }
@@ -2024,6 +2064,8 @@ inline void UploadClipmapConstants(ID3D11DeviceContext* context) {
   cb.grid_dim[1] = state.grid[1];
   cb.grid_dim[2] = state.grid[2];
   cb.grid_dim[3] = state.cascade_count;
+  const bool custom = state.tier == static_cast<uint32_t>(WrvTier::Custom);
+  cb.cascade_blend_width = custom ? std::clamp(g_custom_applied.blend_width, 1.f, 8.f) : 4.f;
   cb.frame_index = static_cast<uint32_t>(state.frame_index);
   cb.lamp_count = state.lamp_upload_count;
   cb.voxel_octants_mask = state.octant_clipmap;
@@ -2034,6 +2076,8 @@ inline void UploadClipmapConstants(ID3D11DeviceContext* context) {
   cb.camera_pos[3] = g_multi_bounce_gain;
   cb.internal_depth_w = state.screen_w;
   cb.internal_depth_h = state.screen_h;
+  cb.sun_shadow[0] = custom ? std::clamp(g_custom_applied.sun_shadow_steps, 1.f, 32.f) : 10.f;
+  cb.sun_shadow[1] = custom ? std::clamp(g_custom_applied.sun_shadow_step_voxels, 0.f, 8.f) : 2.f;
   cb.sun_dir[0] = render.sun_dir[0];
   cb.sun_dir[1] = render.sun_dir[1];
   cb.sun_dir[2] = render.sun_dir[2];
@@ -2428,7 +2472,10 @@ inline void SampleLampBuffer(ID3D11DeviceContext* context) {
       const float dy = render.camera_pos[1] - state.lamp_camera[1];
       const float dz = render.camera_pos[2] - state.lamp_camera[2];
       const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-      if (distance > kWrvLampWipeMeters) {
+      const float teleport_meters = state.tier == static_cast<uint32_t>(WrvTier::Custom)
+          ? std::clamp(g_custom_applied.teleport_meters, 4.f, 64.f)
+          : kWrvLampWipeMeters;
+      if (distance > teleport_meters) {
         WipeLampCache();
         state.lamp_burst_frames = kWrvLampBurstFrames;
       } else if (distance > kWrvLampBurstMeters) {
@@ -2920,7 +2967,10 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
     radiance_pass.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
     UploadPassConstants(context, radiance_pass);
     // c3 tells the shader which executable's G-buffer decode to use (0 Sora 1st, 1 Sora 2nd, 2 Kai).
-    const float constants[4] = {2.f, 0.70f, 32.f, static_cast<float>(profile)};
+    const float bounce_gain = state.tier == static_cast<uint32_t>(WrvTier::Custom)
+        ? std::clamp(g_custom_applied.bounce_gain, 0.f, 1.f)
+        : 0.70f;
+    const float constants[4] = {2.f, bounce_gain, 32.f, static_cast<float>(profile)};
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (SUCCEEDED(context->Map(state.radiance_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
       std::memcpy(mapped.pData, constants, sizeof(constants));
@@ -2957,7 +3007,9 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
     context->CSSetShader(state.relight_cs, nullptr, 0u);
     context->CSSetUnorderedAccessViews(0u, 6u, uavs.data(), nullptr);
     for (uint32_t cascade = 0u; cascade < state.cascade_count; ++cascade) {
-      const uint32_t divisor = (state.tier == static_cast<uint32_t>(WrvTier::Low) || cascade != 0u) ? 4u : 2u;
+      const uint32_t divisor = state.tier == static_cast<uint32_t>(WrvTier::Custom)
+          ? (1u << static_cast<uint32_t>(std::clamp(g_custom_applied.relight_rate[cascade], 0.f, 3.f)))
+          : ((state.tier == static_cast<uint32_t>(WrvTier::Low) || cascade != 0u) ? 4u : 2u);
       const uint32_t slices = std::max(1u, CeilDiv(state.grid[2], divisor));
       const uint32_t start = state.relight_cursor[cascade] < state.grid[2] ? state.relight_cursor[cascade] : 0u;
       const uint32_t count = std::min(slices, state.grid[2] - start);
@@ -3008,13 +3060,37 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
     PassBegin(context, kPassMips);
     context->CSSetShader(state.aniso_cs, nullptr, 0u);
     const uint32_t all_mask = (1u << state.cascade_count) - 1u;
-    uint32_t active_mask = (state.aniso_dirty_mask | 1u) & all_mask;
-    if (state.cascade_count > 1u) {
-      const uint32_t far_cascade =
-          1u + ((state.aniso_far_cursor - 1u) % (state.cascade_count - 1u));
-      active_mask |= 1u << far_cascade;
-      state.aniso_far_cursor = (state.aniso_far_cursor % (state.cascade_count - 1u)) + 1u;
+    uint32_t active_mask = state.aniso_dirty_mask & all_mask;
+    if (state.tier == static_cast<uint32_t>(WrvTier::Custom)) {
+      // Custom splits every cascade into always-refresh and round-robin; one round-robin cascade refreshes per frame,
+      // starting at aniso_far_cursor so the default Custom rows cycle 1..n like the presets.
+      uint32_t round_robin = 0u;
+      for (uint32_t cascade = 0u; cascade < state.cascade_count; ++cascade) {
+        if (g_custom_applied.mip_refresh[cascade] < 0.5f) {
+          active_mask |= 1u << cascade;
+        } else {
+          round_robin |= 1u << cascade;
+        }
+      }
+      if (round_robin != 0u) {
+        for (uint32_t step = 0u; step < state.cascade_count; ++step) {
+          const uint32_t cascade = (state.aniso_far_cursor + step) % state.cascade_count;
+          if ((round_robin & (1u << cascade)) == 0u) continue;
+          active_mask |= 1u << cascade;
+          state.aniso_far_cursor = (cascade + 1u) % state.cascade_count;
+          break;
+        }
+      }
+    } else {
+      active_mask |= 1u;
+      if (state.cascade_count > 1u) {
+        const uint32_t far_cascade =
+            1u + ((state.aniso_far_cursor - 1u) % (state.cascade_count - 1u));
+        active_mask |= 1u << far_cascade;
+        state.aniso_far_cursor = (state.aniso_far_cursor % (state.cascade_count - 1u)) + 1u;
+      }
     }
+    state.aniso_dirty_mask = 0u;
     uint32_t active[kMaxWrvCascades] = {};
     uint32_t active_count = 0u;
     for (uint32_t cascade = 0u; cascade < state.cascade_count; ++cascade) {
@@ -3022,7 +3098,6 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
       active[active_count] = cascade;
       active_count += 1u;
     }
-    state.aniso_dirty_mask = 0u;
     const uint32_t mip1_width = std::max(1u, state.grid[0] >> 1u);
     const uint32_t mip1_height = std::max(1u, state.grid[1] >> 1u);
     const uint32_t mip1_depth = std::max(1u, state.grid[2] >> 1u);
@@ -3031,8 +3106,13 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
       WrvPassCb pass = {};
       pass.state[2] = active_count;
       pass.state[3] = face;
+      // clear_min carries slots 0..3 and clear_extent slots 4..7; wrv_aniso_mips maps both rows back to cascades.
       for (uint32_t index = 0u; index < active_count; ++index) {
-        pass.clear_min[index] = static_cast<int32_t>(active[index]);
+        if (index < 4u) {
+          pass.clear_min[index] = static_cast<int32_t>(active[index]);
+        } else {
+          pass.clear_extent[index - 4u] = static_cast<int32_t>(active[index]);
+        }
       }
       UploadPassConstants(context, pass);
       context->CSSetShaderResources(0u, 1u, &state.face_mip0_srv[face]);
@@ -3844,9 +3924,22 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
     triangles = primitives * call.instance_count;
   }
   const bool burst = state.recapture_wave_active && state.recapture_burst;
-  const uint32_t draw_cap = burst ? kBurstReissuesPerFrame : kSteadyReissuesPerFrame;
-  const uint32_t indirect_cap = burst ? kBurstIndirectReissuesPerFrame : kSteadyIndirectReissuesPerFrame;
-  const uint64_t triangle_cap = burst ? kBurstReissueTrianglesPerFrame : kSteadyReissueTrianglesPerFrame;
+  const bool custom = state.tier == static_cast<uint32_t>(WrvTier::Custom);
+  const uint32_t draw_cap = custom
+      ? static_cast<uint32_t>(std::clamp(std::lround(burst ? g_custom_applied.burst_draws
+                                                           : g_custom_applied.steady_draws),
+                                         1L, 4096L))
+      : (burst ? kBurstReissuesPerFrame : kSteadyReissuesPerFrame);
+  const uint32_t indirect_cap = custom
+      ? static_cast<uint32_t>(std::clamp(std::lround(burst ? g_custom_applied.burst_indirect
+                                                           : g_custom_applied.steady_indirect),
+                                         1L, 4096L))
+      : (burst ? kBurstIndirectReissuesPerFrame : kSteadyIndirectReissuesPerFrame);
+  const uint64_t triangle_cap = custom
+      ? static_cast<uint64_t>(std::clamp(std::lround(burst ? g_custom_applied.burst_triangles
+                                                           : g_custom_applied.steady_triangles),
+                                         1L, 100000000L))
+      : (burst ? kBurstReissueTrianglesPerFrame : kSteadyReissueTrianglesPerFrame);
   if (state.frame_reissues >= draw_cap) {
     state.recapture_pending = true;
     return;
@@ -4556,15 +4649,18 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     state.frame_foliage_skipped_camera = 0u;
     state.frame_foliage_skipped_shadow = 0u;
     // A wave is done once a whole frame admitted no uncaptured draw, or once a wave that still has queued work outlives
-    // kRecaptureWaveMaxFrames: a key whose constant-buffer or indirect argument offsets change every frame misses every
+    // the wave cap: a key whose constant-buffer or indirect argument offsets change every frame misses every
     // frame, so the clean-frame test alone would never let it end and the epoch would stall. A wave requested while one
     // ran (an origin step, or a cap deferral, which always follows at least one reissue in its frame and so keeps the wave
     // alive that way) starts here, and takes the clipmap epoch that is current now: keys still stamped with the finished
     // wave's epoch stay hits while that epoch is unchanged, so a deferral never re-queues the whole set.
+    const uint64_t wave_cap = state.tier == static_cast<uint32_t>(WrvTier::Custom)
+        ? static_cast<uint64_t>(std::clamp(std::lround(g_custom_applied.wave_frames), 1L, 600L))
+        : kRecaptureWaveMaxFrames;
     if (state.recapture_wave_active
         && (state.frame_uncaptured_seen == 0u
             || (state.recapture_pending
-                && state.frame_index - state.recapture_wave_start_frame >= kRecaptureWaveMaxFrames))) {
+                && state.frame_index - state.recapture_wave_start_frame >= wave_cap))) {
       state.recapture_wave_active = false;
     }
     if (!state.recapture_wave_active && state.recapture_pending) {
@@ -4814,10 +4910,39 @@ inline void PublishRuntimeStats() {
   const capture::CaptureStatus capture_status = capture::GetStatus();
   const std::unique_lock lock(g_runtime_stats.mutex);
   g_runtime_stats.tier =
-      state.backend_reason == WrvReasonCode::BACKEND_INIT_FAILED ? 0u : state.tier;
+      (state.backend_reason == WrvReasonCode::BACKEND_INIT_FAILED
+       || state.backend_reason == WrvReasonCode::CUSTOM_VOLUME_INVALID)
+          ? 0u
+          : state.tier;
   g_runtime_stats.debug_view = RequestedDebugView();
   g_runtime_stats.internal_depth_w = state.screen_w;
   g_runtime_stats.internal_depth_h = state.screen_h;
+  g_runtime_stats.cascade_count = state.cascade_count;
+  for (uint32_t axis = 0u; axis < 3u; ++axis) {
+    g_runtime_stats.grid[axis] = state.grid[axis];
+  }
+  for (uint32_t cascade = 0u; cascade < kMaxWrvCascades; ++cascade) {
+    g_runtime_stats.voxel_size[cascade] = state.voxel_size[cascade];
+  }
+  g_runtime_stats.max_reach_m = state.max_reach_m;
+  g_runtime_stats.lamp_reach_m = state.cascade_count != 0u
+      ? std::sqrt(static_cast<float>(state.grid[0]) * state.grid[0] + static_cast<float>(state.grid[1]) * state.grid[1]
+                  + static_cast<float>(state.grid[2]) * state.grid[2])
+          * 0.5f * state.voxel_size[state.cascade_count - 1u]
+      : 0.f;
+  if (state.cascade_count != 0u) {
+    WrvCustomVolume active = {};
+    active.cascade_count = static_cast<float>(state.cascade_count);
+    active.grid_x = static_cast<float>(state.grid[0]);
+    active.grid_y = static_cast<float>(state.grid[1]);
+    active.grid_z = static_cast<float>(state.grid[2]);
+    for (uint32_t cascade = 0u; cascade < kMaxWrvCascades; ++cascade) {
+      active.voxel_size[cascade] = state.voxel_size[cascade];
+    }
+    g_runtime_stats.volume_bytes = EvaluateCustomVolume(active).vram_bytes;
+  } else {
+    g_runtime_stats.volume_bytes = 0u;
+  }
   // Raw AO targets, the SH chain and the slim AO chain each add their own footprint; sh_pyramid_bytes already includes
   // the SH temporal history.
   g_runtime_stats.wrv_vram_bytes = state.vram_bytes + state.ao_denoise_bytes;

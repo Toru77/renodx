@@ -1266,6 +1266,14 @@ inline void PublishSnapshot() {
     runtime_ao_mode = g_runtime_stats.ao_mode;
     census.internal_depth_w = g_runtime_stats.internal_depth_w;
     census.internal_depth_h = g_runtime_stats.internal_depth_h;
+    census.wrv_cascade_count = g_runtime_stats.cascade_count;
+    for (uint32_t axis = 0u; axis < 3u; ++axis) {
+      census.wrv_grid[axis] = g_runtime_stats.grid[axis];
+    }
+    census.wrv_voxel_size = g_runtime_stats.voxel_size;
+    census.wrv_max_reach_m = g_runtime_stats.max_reach_m;
+    census.wrv_lamp_reach_m = g_runtime_stats.lamp_reach_m;
+    census.wrv_volume_bytes = g_runtime_stats.volume_bytes;
     census.wrv_vram_bytes = g_runtime_stats.wrv_vram_bytes;
     census.wrv_raw_bytes = g_runtime_stats.raw_bytes;
     census.wrv_ao_denoise_bytes = g_runtime_stats.ao_denoise_bytes;
@@ -1323,7 +1331,7 @@ inline void PublishSnapshot() {
   const std::unique_lock lock(g_wrv_snapshot.mutex);
   g_wrv_snapshot.frame = g_render.frame;
   g_wrv_snapshot.version += 1u;
-  g_wrv_snapshot.tier = static_cast<WrvTier>(std::min<uint32_t>(runtime_tier, 3u));
+  g_wrv_snapshot.tier = static_cast<WrvTier>(std::min<uint32_t>(runtime_tier, 4u));
   g_wrv_snapshot.ao_mode = static_cast<WrvAoMode>(std::min<uint32_t>(runtime_ao_mode, 2u));
   g_wrv_snapshot.debug_view =
       static_cast<WrvDebugView>(std::min<uint32_t>(runtime_debug_view, static_cast<uint32_t>(WrvDebugView::COUNT) - 1u));
@@ -1657,11 +1665,31 @@ inline void CopyReportToClipboard(const char* game) {
                         "  resolution_scaling_g={:.4f},{:.4f}\n",
                         snapshot.frame,
                         snapshot.tier == WrvTier::Off ? "off" : (snapshot.tier == WrvTier::Low ? "low"
-                            : (snapshot.tier == WrvTier::Mid ? "mid" : "high")),
+                            : (snapshot.tier == WrvTier::Mid ? "mid"
+                            : (snapshot.tier == WrvTier::High ? "high" : "custom"))),
                         snapshot.ao_mode == WrvAoMode::Off ? "off" : (snapshot.ao_mode == WrvAoMode::HybridMacro
                             ? "hybrid_macro" : "unified"),
                         static_cast<uint32_t>(snapshot.debug_view), snapshot.draws_observed,
                         census.resolution_scaling_g, census.resolution_scaling_g_y);
+    if (census.wrv_cascade_count != 0u) {
+      std::string voxel_sizes;
+      std::string coverage;
+      for (uint32_t cascade = 0u; cascade < census.wrv_cascade_count; ++cascade) {
+        if (cascade != 0u) {
+          voxel_sizes += '/';
+          coverage += '/';
+        }
+        voxel_sizes += std::format("{:.2f}", census.wrv_voxel_size[cascade]);
+        coverage += std::format("{:.1f}x{:.1f}x{:.1f}", census.wrv_grid[0] * census.wrv_voxel_size[cascade],
+                                census.wrv_grid[1] * census.wrv_voxel_size[cascade],
+                                census.wrv_grid[2] * census.wrv_voxel_size[cascade]);
+      }
+      text += std::format("[wrv_volume]\n  count={} grid={}x{}x{} voxel_m={} coverage_m={} gi_reach={:.1f}m "
+                          "lamp_reach={:.1f}m volume={:.1f}MB\n",
+                          census.wrv_cascade_count, census.wrv_grid[0], census.wrv_grid[1], census.wrv_grid[2],
+                          voxel_sizes, coverage, census.wrv_max_reach_m, census.wrv_lamp_reach_m,
+                          static_cast<double>(census.wrv_volume_bytes) / (1024.0 * 1024.0));
+    }
     const WrvPassTimings& timings = snapshot.timings;
     // The pass timings are polled only while the debug log is on, so an off report says so instead of printing the last
     // measurement as if it were current.

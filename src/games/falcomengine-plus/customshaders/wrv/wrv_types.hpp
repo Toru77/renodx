@@ -23,6 +23,7 @@ enum class WrvTier : uint8_t {
   Low = 1,
   Mid = 2,
   High = 3,
+  Custom = 4,
 };
 
 // Supported executables. The backend and wrv_radiance select depth/material/shadow inputs by profile; Unsupported fails
@@ -56,8 +57,9 @@ enum class WrvDebugView : uint8_t {
   COUNT = 12,
 };
 
-// M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade.
-inline constexpr uint32_t kMaxWrvCascades = 4u;
+// M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade. Custom stores up to eight
+// cascades in the same shared grid; the per-cascade values live in WrvCustomVolume below.
+inline constexpr uint32_t kMaxWrvCascades = 8u;
 // Six directional faces per voxel: +X, -X, +Y, -Y, +Z, -Z.
 inline constexpr uint32_t kWrvFaceCount = 6u;
 // A voxel radiance texture carries mip 0 plus mip_count - 1 downsampled levels.
@@ -86,16 +88,16 @@ struct alignas(16) WrvClipmapCb {
   uint32_t frame_index;           // c9.x
   uint32_t lamp_count;            // c9.y
   uint32_t voxel_octants_mask;    // c9.z (informational; the GPU mask is authoritative)
-  uint32_t frame_state_pad;       // c9.w
+  float cascade_blend_width;      // c9.w: cascade blend shell in voxels
   float camera_pos[4];            // c10.xyz, c10.w = bounce_gain
   uint32_t internal_depth_w;      // c11.x
   uint32_t internal_depth_h;      // c11.y
-  uint32_t internal_depth_pad[2]; // c11.zw
+  float sun_shadow[2];            // c11.zw: x sun shadow steps, y step in voxels
   float sun_dir[4];               // c12.xyz = direction toward the sun
   float sun_color[4];             // c13.rgb
   float relight_scale[4];         // c14: x sun, y lamp, z emissive bounce scale, w shadow fill scale
 };
-static_assert(sizeof(WrvClipmapCb) == 240u, "WrvClipmapCb mirrors cbuffer WrvClipmap at b11");
+static_assert(sizeof(WrvClipmapCb) == 368u, "WrvClipmapCb mirrors cbuffer WrvClipmap at b11");
 
 // b12 WrvPass, shared by every compute pass. The first four rows are the generic pass selectors; the tail carries the
 // AO cone-pass tuning and is unused by the other passes. Per-pass meaning of flags: mips uses flags.z as the mip level
@@ -255,13 +257,140 @@ inline float g_ao_denoise_normal_reject = -1.f;
 inline std::atomic<int32_t> g_capture_override_view{-1};
 inline std::atomic<bool> g_capture_keep_tier_alive{false};
 
+// M2.9a Custom volume. The staged copy is bound to the "WRV Volume" settings rows; Apply copies it into the applied copy
+// and bumps the generation, which is the only thing that makes the backend rebuild the volume. Presets never read either
+// copy: ConfigureTier and the host-side budgets keep using their own constants.
+struct WrvCustomVolume {
+  float cascade_count = 4.f;
+  float grid_x = 64.f;
+  float grid_y = 32.f;
+  float grid_z = 64.f;
+  // Cascades 0..3 seed Mid. Cascades 4..7 continue the doubling as far as the 8 m range allows so an eight-cascade apply
+  // is valid without editing every row first.
+  std::array<float, kMaxWrvCascades> voxel_size = {0.25f, 0.50f, 1.00f, 2.00f, 3.00f, 4.00f, 6.00f, 8.00f};
+  // 0 every frame, 1 1/2, 2 1/4, 3 1/8; cascade 0 halves and the rest quarter, like Mid/High.
+  std::array<float, kMaxWrvCascades> relight_rate = {1.f, 2.f, 2.f, 2.f, 2.f, 2.f, 2.f, 2.f};
+  // 0 every frame, 1 round-robin; cascade 0 every frame and the rest round-robin, like today.
+  std::array<float, kMaxWrvCascades> mip_refresh = {0.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f};
+  float recenter_threshold = 5.f;
+  float blend_width = 4.f;
+  float teleport_meters = 12.f;
+  float steady_draws = 16.f;
+  float steady_indirect = 8.f;
+  float steady_triangles = 100000.f;
+  float burst_draws = 32.f;
+  float burst_indirect = 16.f;
+  float burst_triangles = 200000.f;
+  float wave_frames = 120.f;
+  float sun_shadow_steps = 10.f;
+  float sun_shadow_step_voxels = 2.f;
+  float bounce_gain = 0.70f;
+};
+inline WrvCustomVolume g_custom_staged;
+inline WrvCustomVolume g_custom_applied;
+inline uint32_t g_custom_applied_generation = 1u;
+inline std::string g_custom_apply_status = "Custom volume not applied.";
+inline constexpr uint64_t kWrvCustomVramCapBytes = 2ull * 1024ull * 1024ull * 1024ull;
+
+// Resolved Custom shape: the values the backend would allocate, the per-cascade coverage the panel prints, and the first
+// reason the shape cannot be applied. EvaluateCustomVolume does not allocate anything.
+struct WrvCustomEvaluation {
+  bool valid = true;
+  std::string reason;
+  uint32_t cascade_count = 0u;
+  uint32_t grid[3] = {};
+  std::array<float, kMaxWrvCascades> voxel_size = {};
+  std::array<float, kMaxWrvCascades> coverage[3] = {};
+  uint64_t total_voxels = 0u;
+  uint64_t vram_bytes = 0u;
+  float gi_reach_m = 0.f;
+  float lamp_reach_m = 0.f;
+};
+
+inline WrvCustomEvaluation EvaluateCustomVolume(const WrvCustomVolume& volume) {
+  WrvCustomEvaluation evaluation;
+  evaluation.cascade_count = static_cast<uint32_t>(
+      std::clamp(std::lround(volume.cascade_count), 1L, static_cast<long>(kMaxWrvCascades)));
+  const auto snap16 = [](float value, int minimum, int maximum) {
+    const int snapped = static_cast<int>(std::lround(value / 16.f)) * 16;
+    return static_cast<uint32_t>(std::clamp(snapped, minimum, maximum));
+  };
+  evaluation.grid[0] = snap16(volume.grid_x, 16, 256);
+  evaluation.grid[1] = snap16(volume.grid_y, 16, 128);
+  evaluation.grid[2] = snap16(volume.grid_z, 16, 256);
+  for (uint32_t cascade = 0u; cascade < kMaxWrvCascades; ++cascade) {
+    evaluation.voxel_size[cascade] = std::clamp(volume.voxel_size[cascade], 0.05f, 8.0f);
+  }
+  for (uint32_t cascade = 0u; cascade < evaluation.cascade_count; ++cascade) {
+    for (uint32_t axis = 0u; axis < 3u; ++axis) {
+      evaluation.coverage[axis][cascade] = static_cast<float>(evaluation.grid[axis]) * evaluation.voxel_size[cascade];
+    }
+  }
+  evaluation.total_voxels = static_cast<uint64_t>(evaluation.grid[0]) * evaluation.grid[1] * evaluation.grid[2]
+      * evaluation.cascade_count;
+  // Same footprint CreateWorldResources allocates: tier + normal, six RGBA16F faces with three mips, and the quarter-res
+  // six-face bounce copy. The dummy RTV is constant and folded in so the estimate tracks the reported VRAM.
+  const uint64_t depth = static_cast<uint64_t>(evaluation.grid[2]) * evaluation.cascade_count;
+  evaluation.vram_bytes = static_cast<uint64_t>(evaluation.grid[0]) * evaluation.grid[1] * depth * 4u * 2u;
+  for (uint32_t mip = 0u; mip < kWrvAnisoMipCount; ++mip) {
+    evaluation.vram_bytes += std::max(1u, evaluation.grid[0] >> mip) * static_cast<uint64_t>(std::max(1u, evaluation.grid[1] >> mip))
+        * std::max<uint64_t>(1u, depth >> mip) * 8u * kWrvFaceCount;
+  }
+  evaluation.vram_bytes += std::max(1u, evaluation.grid[0] / kWrvAnisoMipDivisor)
+      * static_cast<uint64_t>(std::max(1u, evaluation.grid[1] / kWrvAnisoMipDivisor))
+      * (std::max(1u, evaluation.grid[2] / kWrvAnisoMipDivisor) * evaluation.cascade_count) * 8u * kWrvFaceCount;
+  evaluation.vram_bytes += static_cast<uint64_t>(kWrvDummyRtvSize) * kWrvDummyRtvSize;
+  const float far_voxel = evaluation.voxel_size[evaluation.cascade_count - 1u];
+  const float horizontal_reach =
+      std::max(1.f, 0.5f * static_cast<float>(std::min(evaluation.grid[0], evaluation.grid[2])) - 4.f) * far_voxel;
+  const float vertical_reach = std::max(1.f, 0.5f * static_cast<float>(evaluation.grid[1]) - 4.f) * far_voxel;
+  evaluation.gi_reach_m = std::min(horizontal_reach, vertical_reach / 0.43f);
+  evaluation.lamp_reach_m = std::sqrt(static_cast<float>(evaluation.grid[0]) * evaluation.grid[0]
+                                      + static_cast<float>(evaluation.grid[1]) * evaluation.grid[1]
+                                      + static_cast<float>(evaluation.grid[2]) * evaluation.grid[2])
+      * 0.5f * far_voxel;
+  if (evaluation.grid[2] * evaluation.cascade_count > 2048u) {
+    evaluation.valid = false;
+    evaluation.reason = "Grid Depth x Cascade Count exceeds the 2048-slice 3D texture limit";
+  } else {
+    for (uint32_t cascade = 1u; cascade < evaluation.cascade_count; ++cascade) {
+      if (evaluation.voxel_size[cascade] <= evaluation.voxel_size[cascade - 1u]) {
+        evaluation.valid = false;
+        evaluation.reason = std::format("Cascade {} must have a larger voxel size than cascade {}",
+                                        cascade + 1u, cascade);
+        break;
+      }
+    }
+  }
+  if (evaluation.valid && evaluation.vram_bytes > kWrvCustomVramCapBytes) {
+    evaluation.valid = false;
+    evaluation.reason = "Estimated VRAM exceeds the 2 GB cap";
+  }
+  return evaluation;
+}
+
+// Apply is the only path that changes the applied volume. It refuses an invalid staged shape and leaves the previous
+// applied volume untouched, so the panel can print the reason without the backend seeing a half-valid shape.
+inline bool ApplyCustomVolume() {
+  const WrvCustomEvaluation evaluation = EvaluateCustomVolume(g_custom_staged);
+  if (!evaluation.valid) {
+    g_custom_apply_status = std::format("Refused: {}", evaluation.reason);
+    return false;
+  }
+  g_custom_applied = g_custom_staged;
+  g_custom_applied_generation += 1u;
+  g_custom_apply_status = "Applied; the volume rebuilds on the next lighting draw.";
+  return true;
+}
+
+
 inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT)> kWrvDebugViewLabels = {
     "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume",
     "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility", "Sky Light"};
 
 inline uint32_t RequestedQualityTier() {
   const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));
-  return static_cast<uint32_t>(std::clamp(tier, 0, static_cast<int>(WrvTier::High)));
+  return static_cast<uint32_t>(std::clamp(tier, 0, static_cast<int>(WrvTier::Custom)));
 }
 
 inline uint32_t RequestedDebugView() {
@@ -331,6 +460,7 @@ enum class WrvReasonCode : uint8_t {
   BACKEND_UNSUPPORTED_GAME,
   BACKEND_INIT_FAILED,
   LIGHTING_INPUTS_INCOMPLETE,
+  CUSTOM_VOLUME_INVALID,
   COUNT,
 };
 
@@ -350,6 +480,7 @@ inline const char* WrvReasonName(WrvReasonCode code) {
     case WrvReasonCode::BACKEND_UNSUPPORTED_GAME: return "executable is not a supported WRV game";
     case WrvReasonCode::BACKEND_INIT_FAILED: return "WRV backend resource creation failed";
     case WrvReasonCode::LIGHTING_INPUTS_INCOMPLETE: return "lighting draw is missing a required input SRV";
+    case WrvReasonCode::CUSTOM_VOLUME_INVALID: return "custom WRV volume is invalid";
     case WrvReasonCode::COUNT: break;
   }
   return "unknown";
@@ -480,6 +611,12 @@ struct WrvRuntimeStats {
   uint32_t debug_view = 0u;
   uint32_t internal_depth_w = 0u;
   uint32_t internal_depth_h = 0u;
+  uint32_t cascade_count = 0u;
+  uint32_t grid[3] = {};
+  std::array<float, kMaxWrvCascades> voxel_size = {};
+  float max_reach_m = 0.f;
+  float lamp_reach_m = 0.f;
+  uint64_t volume_bytes = 0u;
   uint64_t wrv_vram_bytes = 0u;
   uint32_t voxel_octants_frame = 0u;
   uint32_t voxel_octants_clipmap = 0u;
@@ -623,6 +760,12 @@ struct WrvM0Census {
   // WRV M1 runtime facts. Screen-space WRV resources size from internal_depth_w/h, never from the swapchain.
   uint32_t internal_depth_w = 0u;
   uint32_t internal_depth_h = 0u;
+  uint32_t wrv_cascade_count = 0u;
+  uint32_t wrv_grid[3] = {};
+  std::array<float, kMaxWrvCascades> wrv_voxel_size = {};
+  float wrv_max_reach_m = 0.f;
+  float wrv_lamp_reach_m = 0.f;
+  uint64_t wrv_volume_bytes = 0u;
   uint64_t wrv_vram_bytes = 0u;
   uint64_t wrv_raw_bytes = 0u;  // raw AO cone target
   uint64_t wrv_ao_denoise_bytes = 0u;  // M2.1 slim AO chain

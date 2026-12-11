@@ -3061,6 +3061,9 @@ renodx::mods::shader::CustomShaders custom_shaders = {
 // Declared ahead of the table: the Settings Mode callback resets frame generation rows defined below it.
 static void ResetFrameGenAdvancedSettings();
 
+// Hidden WRV Custom rows persist the applied volume without drawing a control.
+static bool HiddenWrvCustomRow() { return false; }
+
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .key = "SettingsMode",
@@ -18784,9 +18787,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .tooltip = "Builds the shared world-space radiance volume. Off (default) allocates nothing and changes no "
                    "pixel, except that a WRV Debug View implies Mid while it is selected. Low: 3 cascades at "
                    "0.30/0.60/1.20 m. Mid: 4 cascades at 0.25/0.50/1.00/2.00 m. High: 4 larger cascades at "
-                   "0.20/0.40/0.80/1.60 m. GI/AO trace each at their own Resolution row; screen-space passes size "
-                   "from the internal depth, never the swapchain.",
-        .labels = {"Off", "Low", "Mid", "High"},
+                   "0.20/0.40/0.80/1.60 m. Custom uses the WRV Volume rows: 1..8 cascades on one shared grid with "
+                   "per-cascade voxel size, relight rate and mip refresh, applied as one volume rebuild. GI/AO trace "
+                   "each at their own Resolution row; screen-space passes size from the internal depth, never the "
+                   "swapchain.",
+        .labels = {"Off", "Low", "Mid", "High", "Custom"},
         .is_visible = wrv_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{
@@ -18969,6 +18974,515 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         },
         .is_visible = wrv_visible,
     });
+    // M2.9a: the active shape summary is read-only and shown for any running tier; the editable Custom rows only appear
+    // while WRV Quality is Custom, and only Apply changes the applied copy the backend allocates from.
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvActiveVolume",
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .can_reset = false,
+        .label = "Active Volume",
+        .section = "General WRV",
+        .on_draw = []() {
+          uint32_t cascade_count = 0u;
+          uint32_t grid[3] = {};
+          std::array<float, falcom_wrv::kMaxWrvCascades> voxel_size = {};
+          float max_reach_m = 0.f;
+          float lamp_reach_m = 0.f;
+          uint64_t volume_bytes = 0u;
+          {
+            const std::shared_lock lock(falcom_wrv::g_runtime_stats.mutex);
+            cascade_count = falcom_wrv::g_runtime_stats.cascade_count;
+            for (uint32_t axis = 0u; axis < 3u; ++axis) {
+              grid[axis] = falcom_wrv::g_runtime_stats.grid[axis];
+            }
+            voxel_size = falcom_wrv::g_runtime_stats.voxel_size;
+            max_reach_m = falcom_wrv::g_runtime_stats.max_reach_m;
+            lamp_reach_m = falcom_wrv::g_runtime_stats.lamp_reach_m;
+            volume_bytes = falcom_wrv::g_runtime_stats.volume_bytes;
+          }
+          if (cascade_count == 0u) {
+            ImGui::TextDisabled("No volume allocated.");
+            return false;
+          }
+          std::string voxels;
+          std::string coverage;
+          for (uint32_t cascade = 0u; cascade < cascade_count; ++cascade) {
+            if (cascade != 0u) {
+              voxels += '/';
+              coverage += '/';
+            }
+            voxels += std::format("{:.2f}", voxel_size[cascade]);
+            coverage += std::format("{:.1f}x{:.1f}x{:.1f}", grid[0] * voxel_size[cascade],
+                                    grid[1] * voxel_size[cascade], grid[2] * voxel_size[cascade]);
+          }
+          ImGui::Text("Active: %u cascades, %ux%ux%u voxels, %s m", cascade_count, grid[0], grid[1], grid[2],
+                      voxels.c_str());
+          ImGui::TextDisabled("%s m coverage, GI reach %.1f m, lamp reach %.1f m, volume %.1f MB", coverage.c_str(),
+                              max_reach_m, lamp_reach_m,
+                              static_cast<double>(volume_bytes) / (1024.0 * 1024.0));
+          return false;
+        },
+        .is_visible = [wrv_visible]() {
+          return wrv_visible()
+              && (falcom_wrv::g_debug_log_enabled >= 0.5f || falcom_wrv::EffectiveTier() != 0u);
+        },
+    });
+    {
+      const auto wrv_custom_visible = [wrv_visible]() {
+        return wrv_visible()
+            && falcom_wrv::RequestedQualityTier() == static_cast<uint32_t>(falcom_wrv::WrvTier::Custom);
+      };
+      const falcom_wrv::WrvCustomVolume custom_defaults = {};
+      // Copy every editable row into the settings objects for the visible staged keys or the hidden applied keys. Apply
+      // and Revert both use it so either action can never update only part of a row.
+      const auto sync_custom_rows = [](const falcom_wrv::WrvCustomVolume& volume, const char* prefix) {
+        renodx::utils::settings::UpdateSetting(std::format("{}CascadeCount", prefix), volume.cascade_count);
+        renodx::utils::settings::UpdateSetting(std::format("{}GridX", prefix), volume.grid_x);
+        renodx::utils::settings::UpdateSetting(std::format("{}GridY", prefix), volume.grid_y);
+        renodx::utils::settings::UpdateSetting(std::format("{}GridZ", prefix), volume.grid_z);
+        for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
+          renodx::utils::settings::UpdateSetting(std::format("{}VoxelSize{}", prefix, cascade),
+                                                 volume.voxel_size[cascade]);
+          renodx::utils::settings::UpdateSetting(std::format("{}RelightRate{}", prefix, cascade),
+                                                 volume.relight_rate[cascade]);
+          renodx::utils::settings::UpdateSetting(std::format("{}MipRefresh{}", prefix, cascade),
+                                                 volume.mip_refresh[cascade]);
+        }
+        renodx::utils::settings::UpdateSetting(std::format("{}RecenterThreshold", prefix), volume.recenter_threshold);
+        renodx::utils::settings::UpdateSetting(std::format("{}BlendWidth", prefix), volume.blend_width);
+        renodx::utils::settings::UpdateSetting(std::format("{}TeleportMeters", prefix), volume.teleport_meters);
+        renodx::utils::settings::UpdateSetting(std::format("{}SteadyDraws", prefix), volume.steady_draws);
+        renodx::utils::settings::UpdateSetting(std::format("{}SteadyIndirect", prefix), volume.steady_indirect);
+        renodx::utils::settings::UpdateSetting(std::format("{}SteadyTriangles", prefix), volume.steady_triangles);
+        renodx::utils::settings::UpdateSetting(std::format("{}BurstDraws", prefix), volume.burst_draws);
+        renodx::utils::settings::UpdateSetting(std::format("{}BurstIndirect", prefix), volume.burst_indirect);
+        renodx::utils::settings::UpdateSetting(std::format("{}BurstTriangles", prefix), volume.burst_triangles);
+        renodx::utils::settings::UpdateSetting(std::format("{}WaveFrames", prefix), volume.wave_frames);
+        renodx::utils::settings::UpdateSetting(std::format("{}SunShadowSteps", prefix), volume.sun_shadow_steps);
+        renodx::utils::settings::UpdateSetting(std::format("{}SunShadowStepVoxels", prefix),
+                                               volume.sun_shadow_step_voxels);
+        renodx::utils::settings::UpdateSetting(std::format("{}BounceGain", prefix), volume.bounce_gain);
+      };
+      const auto grid_snap = [](float value) { return std::round(value / 16.f) * 16.f; };
+      const auto cascade_row_visible = [wrv_custom_visible](uint32_t cascade) {
+        return [wrv_custom_visible, cascade]() {
+          return wrv_custom_visible()
+              && static_cast<uint32_t>(std::lround(falcom_wrv::g_custom_staged.cascade_count)) > cascade;
+        };
+      };
+
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomCascadeCount",
+          .binding = &falcom_wrv::g_custom_staged.cascade_count,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.cascade_count,
+          .label = "Cascade Count",
+          .section = "WRV Volume",
+          .tooltip = "Cascades in the Custom volume. Presets keep three (Low) or four (Mid/High); Custom supports 1..8.",
+          .min = 1.f,
+          .max = static_cast<float>(falcom_wrv::kMaxWrvCascades),
+          .format = "%d",
+          .is_visible = wrv_custom_visible,
+      });
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomGridX",
+          .binding = &falcom_wrv::g_custom_staged.grid_x,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.grid_x,
+          .label = "Grid Width (X)",
+          .section = "WRV Volume",
+          .tooltip = "Voxels along X, shared by every cascade. Snaps to multiples of 16.",
+          .min = 16.f,
+          .max = 256.f,
+          .format = "%d",
+          .parse = grid_snap,
+          .is_visible = wrv_custom_visible,
+      });
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomGridY",
+          .binding = &falcom_wrv::g_custom_staged.grid_y,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.grid_y,
+          .label = "Grid Height (Y)",
+          .section = "WRV Volume",
+          .tooltip = "Voxels along Y, shared by every cascade. Snaps to multiples of 16.",
+          .min = 16.f,
+          .max = 128.f,
+          .format = "%d",
+          .parse = grid_snap,
+          .is_visible = wrv_custom_visible,
+      });
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomGridZ",
+          .binding = &falcom_wrv::g_custom_staged.grid_z,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.grid_z,
+          .label = "Grid Depth (Z)",
+          .section = "WRV Volume",
+          .tooltip = "Voxels along Z per cascade, shared by every cascade. Snaps to multiples of 16; Grid Depth x "
+                     "Cascade Count must stay within the 2048-slice 3D texture limit.",
+          .min = 16.f,
+          .max = 256.f,
+          .format = "%d",
+          .parse = grid_snap,
+          .is_visible = wrv_custom_visible,
+      });
+      for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
+        settings.push_back(new renodx::utils::settings::Setting{
+            .key = std::format("WrvCustomVoxelSize{}", cascade),
+            .binding = &falcom_wrv::g_custom_staged.voxel_size[cascade],
+            .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+            .default_value = custom_defaults.voxel_size[cascade],
+            .label = std::format("Cascade {} Voxel Size", cascade + 1u),
+            .section = "WRV Volume",
+            .tooltip = "Voxel edge in metres. Coverage is the shared grid times this value, so every cascade must be "
+                       "larger than the previous one on every axis.",
+            .min = 0.05f,
+            .max = 8.f,
+            .format = "%.2f",
+            .is_visible = cascade_row_visible(cascade),
+        });
+      }
+      for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
+        settings.push_back(new renodx::utils::settings::Setting{
+            .key = std::format("WrvCustomRelightRate{}", cascade),
+            .binding = &falcom_wrv::g_custom_staged.relight_rate[cascade],
+            .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+            .default_value = custom_defaults.relight_rate[cascade],
+            .label = std::format("Cascade {} Relight Rate", cascade + 1u),
+            .section = "WRV Volume",
+            .tooltip = "Share of the cascade's slices relit per frame.",
+            .labels = {"Every frame", "1/2", "1/4", "1/8"},
+            .is_visible = cascade_row_visible(cascade),
+        });
+      }
+      for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
+        settings.push_back(new renodx::utils::settings::Setting{
+            .key = std::format("WrvCustomMipRefresh{}", cascade),
+            .binding = &falcom_wrv::g_custom_staged.mip_refresh[cascade],
+            .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+            .default_value = custom_defaults.mip_refresh[cascade],
+            .label = std::format("Cascade {} Mip Refresh", cascade + 1u),
+            .section = "WRV Volume",
+            .tooltip = "Every frame rebuilds this cascade's anisotropic mips each frame; Round-robin shares one far "
+                       "cascade refresh per frame.",
+            .labels = {"Every frame", "Round-robin"},
+            .is_visible = cascade_row_visible(cascade),
+        });
+      }
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomRecenterThreshold",
+          .binding = &falcom_wrv::g_custom_staged.recenter_threshold,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.recenter_threshold,
+          .label = "Recenter Threshold",
+          .section = "WRV Volume",
+          .tooltip = "Voxels the window may drift ahead before it recenters; the -2 voxel trailing side stays fixed, "
+                     "like today's -2..5 band.",
+          .min = 2.f,
+          .max = 16.f,
+          .format = "%d",
+          .is_visible = wrv_custom_visible,
+      });
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomBlendWidth",
+          .binding = &falcom_wrv::g_custom_staged.blend_width,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.blend_width,
+          .label = "Cascade Blend Width",
+          .section = "WRV Volume",
+          .tooltip = "Outer shell in voxels over which a cone fades into the next coarser cascade. 4 keeps today's "
+                     "2..4 voxel ramp.",
+          .min = 1.f,
+          .max = 8.f,
+          .format = "%d",
+          .is_visible = wrv_custom_visible,
+      });
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomTeleportMeters",
+          .binding = &falcom_wrv::g_custom_staged.teleport_meters,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.teleport_meters,
+          .label = "Teleport Distance (m)",
+          .section = "WRV Volume",
+          .tooltip = "Camera jump that wipes the clipmap and the lamp cache and restarts static capture as a burst. "
+                     "12 m is today's value.",
+          .min = 4.f,
+          .max = 64.f,
+          .format = "%d",
+          .is_visible = wrv_custom_visible,
+      });
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomSteadyDraws",
+          .binding = &falcom_wrv::g_custom_staged.steady_draws,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.steady_draws,
+          .label = "Steady Draws per Frame",
+          .section = "WRV Volume",
+          .tooltip = "Static voxelizer reissues a steady capture wave may issue per frame.",
+          .min = 1.f,
+          .max = 256.f,
+          .format = "%d",
+          .is_visible = wrv_custom_visible,
+      });
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomSteadyIndirect",
+          .binding = &falcom_wrv::g_custom_staged.steady_indirect,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.steady_indirect,
+          .label = "Steady Indirect Draws",
+          .section = "WRV Volume",
+          .tooltip = "Indirect reissues a steady wave may issue per frame, counted separately from direct draws.",
+          .min = 1.f,
+          .max = 256.f,
+          .format = "%d",
+          .is_visible = wrv_custom_visible,
+      });
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomSteadyTriangles",
+          .binding = &falcom_wrv::g_custom_staged.steady_triangles,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.steady_triangles,
+          .label = "Steady Triangles per Frame",
+          .section = "WRV Volume",
+          .tooltip = "Direct triangles a steady wave may issue per frame. One oversized single draw is still allowed.",
+          .min = 1000.f,
+          .max = 5000000.f,
+          .format = "%d",
+          .is_visible = wrv_custom_visible,
+      });
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomBurstDraws",
+          .binding = &falcom_wrv::g_custom_staged.burst_draws,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.burst_draws,
+          .label = "Burst Draws per Frame",
+          .section = "WRV Volume",
+          .tooltip = "Static reissues a burst wave (first activation or a teleport) may issue per frame.",
+          .min = 1.f,
+          .max = 512.f,
+          .format = "%d",
+          .is_visible = wrv_custom_visible,
+      });
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomBurstIndirect",
+          .binding = &falcom_wrv::g_custom_staged.burst_indirect,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.burst_indirect,
+          .label = "Burst Indirect Draws",
+          .section = "WRV Volume",
+          .tooltip = "Indirect reissues a burst wave may issue per frame.",
+          .min = 1.f,
+          .max = 512.f,
+          .format = "%d",
+          .is_visible = wrv_custom_visible,
+      });
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomBurstTriangles",
+          .binding = &falcom_wrv::g_custom_staged.burst_triangles,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.burst_triangles,
+          .label = "Burst Triangles per Frame",
+          .section = "WRV Volume",
+          .tooltip = "Direct triangles a burst wave may issue per frame. One oversized single draw is still allowed.",
+          .min = 1000.f,
+          .max = 10000000.f,
+          .format = "%d",
+          .is_visible = wrv_custom_visible,
+      });
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomWaveFrames",
+          .binding = &falcom_wrv::g_custom_staged.wave_frames,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.wave_frames,
+          .label = "Capture Wave Cap (frames)",
+          .section = "WRV Volume",
+          .tooltip = "Frames a capture wave that still has queued work may run before the epoch is ended anyway.",
+          .min = 1.f,
+          .max = 600.f,
+          .format = "%d",
+          .is_visible = wrv_custom_visible,
+      });
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomSunShadowSteps",
+          .binding = &falcom_wrv::g_custom_staged.sun_shadow_steps,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.sun_shadow_steps,
+          .label = "Sun Shadow Steps",
+          .section = "WRV Volume",
+          .tooltip = "Voxel probe steps along the sun direction used by relight. 10 is today's value.",
+          .min = 1.f,
+          .max = 32.f,
+          .format = "%d",
+          .is_visible = wrv_custom_visible,
+      });
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomSunShadowStepVoxels",
+          .binding = &falcom_wrv::g_custom_staged.sun_shadow_step_voxels,
+          .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+          .default_value = custom_defaults.sun_shadow_step_voxels,
+          .label = "Sun Shadow Step (voxels)",
+          .section = "WRV Volume",
+          .tooltip = "Spacing between sun shadow probes in voxels. 2 is today's value.",
+          .min = 0.5f,
+          .max = 8.f,
+          .format = "%.2f",
+          .is_visible = wrv_custom_visible,
+      });
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomBounceGain",
+          .binding = &falcom_wrv::g_custom_staged.bounce_gain,
+          .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+          .default_value = custom_defaults.bounce_gain,
+          .label = "Bounce Gain",
+          .section = "WRV Volume",
+          .tooltip = "Gain of the sender radiance's one-bounce feedback. 0.70 is today's value.",
+          .min = 0.f,
+          .max = 1.f,
+          .format = "%.2f",
+          .is_visible = wrv_custom_visible,
+      });
+
+      // Hidden applied rows: they persist the shape the backend actually allocated, so a restart rebuilds the same
+      // volume without pressing Apply even when the staged rows were edited afterwards.
+      struct WrvAppliedRow {
+        std::string key;
+        float* binding = nullptr;
+        float default_value = 0.f;
+        float min = 0.f;
+        float max = 1.f;
+        renodx::utils::settings::SettingValueType type = renodx::utils::settings::SettingValueType::FLOAT;
+        std::vector<std::string> labels = {};
+      };
+      std::vector<WrvAppliedRow> applied_rows;
+      applied_rows.push_back({"WrvCustomAppliedCascadeCount", &falcom_wrv::g_custom_applied.cascade_count,
+                              custom_defaults.cascade_count, 1.f,
+                              static_cast<float>(falcom_wrv::kMaxWrvCascades),
+                              renodx::utils::settings::SettingValueType::INTEGER});
+      applied_rows.push_back({"WrvCustomAppliedGridX", &falcom_wrv::g_custom_applied.grid_x,
+                              custom_defaults.grid_x, 16.f, 256.f,
+                              renodx::utils::settings::SettingValueType::INTEGER});
+      applied_rows.push_back({"WrvCustomAppliedGridY", &falcom_wrv::g_custom_applied.grid_y,
+                              custom_defaults.grid_y, 16.f, 128.f,
+                              renodx::utils::settings::SettingValueType::INTEGER});
+      applied_rows.push_back({"WrvCustomAppliedGridZ", &falcom_wrv::g_custom_applied.grid_z,
+                              custom_defaults.grid_z, 16.f, 256.f,
+                              renodx::utils::settings::SettingValueType::INTEGER});
+      for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
+        applied_rows.push_back({std::format("WrvCustomAppliedVoxelSize{}", cascade),
+                                &falcom_wrv::g_custom_applied.voxel_size[cascade],
+                                custom_defaults.voxel_size[cascade], 0.05f, 8.f,
+                                renodx::utils::settings::SettingValueType::FLOAT});
+        applied_rows.push_back({std::format("WrvCustomAppliedRelightRate{}", cascade),
+                                &falcom_wrv::g_custom_applied.relight_rate[cascade],
+                                custom_defaults.relight_rate[cascade], 0.f, 3.f,
+                                renodx::utils::settings::SettingValueType::INTEGER,
+                                {"Every frame", "1/2", "1/4", "1/8"}});
+        applied_rows.push_back({std::format("WrvCustomAppliedMipRefresh{}", cascade),
+                                &falcom_wrv::g_custom_applied.mip_refresh[cascade],
+                                custom_defaults.mip_refresh[cascade], 0.f, 1.f,
+                                renodx::utils::settings::SettingValueType::INTEGER,
+                                {"Every frame", "Round-robin"}});
+      }
+      applied_rows.push_back({"WrvCustomAppliedRecenterThreshold", &falcom_wrv::g_custom_applied.recenter_threshold,
+                              custom_defaults.recenter_threshold, 2.f, 16.f,
+                              renodx::utils::settings::SettingValueType::INTEGER});
+      applied_rows.push_back({"WrvCustomAppliedBlendWidth", &falcom_wrv::g_custom_applied.blend_width,
+                              custom_defaults.blend_width, 1.f, 8.f,
+                              renodx::utils::settings::SettingValueType::INTEGER});
+      applied_rows.push_back({"WrvCustomAppliedTeleportMeters", &falcom_wrv::g_custom_applied.teleport_meters,
+                              custom_defaults.teleport_meters, 4.f, 64.f,
+                              renodx::utils::settings::SettingValueType::INTEGER});
+      applied_rows.push_back({"WrvCustomAppliedSteadyDraws", &falcom_wrv::g_custom_applied.steady_draws,
+                              custom_defaults.steady_draws, 1.f, 256.f,
+                              renodx::utils::settings::SettingValueType::INTEGER});
+      applied_rows.push_back({"WrvCustomAppliedSteadyIndirect", &falcom_wrv::g_custom_applied.steady_indirect,
+                              custom_defaults.steady_indirect, 1.f, 256.f,
+                              renodx::utils::settings::SettingValueType::INTEGER});
+      applied_rows.push_back({"WrvCustomAppliedSteadyTriangles", &falcom_wrv::g_custom_applied.steady_triangles,
+                              custom_defaults.steady_triangles, 1000.f, 5000000.f,
+                              renodx::utils::settings::SettingValueType::INTEGER});
+      applied_rows.push_back({"WrvCustomAppliedBurstDraws", &falcom_wrv::g_custom_applied.burst_draws,
+                              custom_defaults.burst_draws, 1.f, 512.f,
+                              renodx::utils::settings::SettingValueType::INTEGER});
+      applied_rows.push_back({"WrvCustomAppliedBurstIndirect", &falcom_wrv::g_custom_applied.burst_indirect,
+                              custom_defaults.burst_indirect, 1.f, 512.f,
+                              renodx::utils::settings::SettingValueType::INTEGER});
+      applied_rows.push_back({"WrvCustomAppliedBurstTriangles", &falcom_wrv::g_custom_applied.burst_triangles,
+                              custom_defaults.burst_triangles, 1000.f, 10000000.f,
+                              renodx::utils::settings::SettingValueType::INTEGER});
+      applied_rows.push_back({"WrvCustomAppliedWaveFrames", &falcom_wrv::g_custom_applied.wave_frames,
+                              custom_defaults.wave_frames, 1.f, 600.f,
+                              renodx::utils::settings::SettingValueType::INTEGER});
+      applied_rows.push_back({"WrvCustomAppliedSunShadowSteps", &falcom_wrv::g_custom_applied.sun_shadow_steps,
+                              custom_defaults.sun_shadow_steps, 1.f, 32.f,
+                              renodx::utils::settings::SettingValueType::INTEGER});
+      applied_rows.push_back({"WrvCustomAppliedSunShadowStepVoxels",
+                              &falcom_wrv::g_custom_applied.sun_shadow_step_voxels,
+                              custom_defaults.sun_shadow_step_voxels, 0.5f, 8.f,
+                              renodx::utils::settings::SettingValueType::FLOAT});
+      applied_rows.push_back({"WrvCustomAppliedBounceGain", &falcom_wrv::g_custom_applied.bounce_gain,
+                              custom_defaults.bounce_gain, 0.f, 1.f,
+                              renodx::utils::settings::SettingValueType::FLOAT});
+      for (const WrvAppliedRow& row : applied_rows) {
+        settings.push_back(new renodx::utils::settings::Setting{
+            .key = row.key,
+            .binding = row.binding,
+            .value_type = row.type,
+            .default_value = row.default_value,
+            .label = row.key,
+            .section = "WRV Volume",
+            .labels = row.labels,
+            .min = row.min,
+            .max = row.max,
+            .is_visible = HiddenWrvCustomRow,
+        });
+      }
+
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = "WrvCustomApply",
+          .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+          .can_reset = false,
+          .label = "WRV Custom Volume",
+          .section = "WRV Volume",
+          .on_draw = [sync_custom_rows]() {
+            const falcom_wrv::WrvCustomEvaluation evaluation =
+                falcom_wrv::EvaluateCustomVolume(falcom_wrv::g_custom_staged);
+            bool changed = false;
+            if (!evaluation.valid) ImGui::BeginDisabled();
+            if (ImGui::Button("Apply Volume")) {
+              if (falcom_wrv::ApplyCustomVolume()) {
+                sync_custom_rows(falcom_wrv::g_custom_applied, "WrvCustomApplied");
+                falcom_wrv::backend::g_backend.failed_tier = 0u;
+                changed = true;
+              }
+            }
+            if (!evaluation.valid) ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::Button("Revert")) {
+              falcom_wrv::g_custom_staged = falcom_wrv::g_custom_applied;
+              sync_custom_rows(falcom_wrv::g_custom_staged, "WrvCustom");
+              falcom_wrv::g_custom_apply_status = "Reverted to the applied volume.";
+              changed = true;
+            }
+            ImGui::TextDisabled("%s", falcom_wrv::g_custom_apply_status.c_str());
+            for (uint32_t cascade = 0u; cascade < evaluation.cascade_count; ++cascade) {
+              ImGui::Text("Cascade %u: %.1f x %.1f x %.1f m", cascade + 1u, evaluation.coverage[0][cascade],
+                          evaluation.coverage[1][cascade], evaluation.coverage[2][cascade]);
+            }
+            ImGui::Text("Total %llu voxels, volume %.1f MB",
+                        static_cast<unsigned long long>(evaluation.total_voxels),
+                        static_cast<double>(evaluation.vram_bytes) / (1024.0 * 1024.0));
+            ImGui::TextDisabled("GI reach %.1f m, lamp reach %.1f m", evaluation.gi_reach_m,
+                                evaluation.lamp_reach_m);
+            if (!evaluation.valid) {
+              ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "Invalid: %s", evaluation.reason.c_str());
+            }
+            return changed;
+          },
+          .is_visible = wrv_custom_visible,
+      });
+    }
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvGiEnabled",
         .binding = &falcom_wrv::g_gi_enabled,

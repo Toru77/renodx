@@ -1,7 +1,7 @@
 // WRV amortized slice relight.
 //
 // One dispatch per cascade per frame covers wrv_pass_state.z z-slices starting at wrv_pass_state.y (Low: 1/4 of the
-// slices each frame; Mid/High: C0 halves, C1..C3 quarters). Every occupied voxel is relit from
+// slices each frame; Mid/High: C0 halves, C1..C3 quarters; Custom: the per-cascade Relight Rate row). Every occupied voxel is relit from
 //   the game's 9-band SH ambient probe, scaled by the scene shadow colour
 // + sun diffuse * coarse voxel shadow ray (toward wrv_sun_dir)
 // + the mandatory persistent world-space lamp ring buffer (game attenuation and spot cone)
@@ -34,8 +34,6 @@ cbuffer cb_scene : register(b0)
   float4 lightProbe_g[9] : packoffset(c37);
 };
 
-static const uint kShadowSteps = 10u;
-static const float kShadowStepVoxels = 2.0f;
 // Mirror of kWrvLampCapacity: a tile can keep at most one entry per lamp in the ring buffer.
 static const uint kWrvTileLampCapacity = 256u;
 
@@ -53,10 +51,12 @@ static const float kWrvSunMinimumTransmittance = 0.05f;
 
 float WrvSunTransmittance(int3 window, uint cascade)
 {
+  // b11 carries the Custom sun-shadow row; the presets keep 10 steps x 2 voxels.
+  const uint shadow_steps = (uint)clamp(wrv_sun_shadow.x, 1.0, 32.0);
+  const float shadow_step_voxels = max(wrv_sun_shadow.y, 0.0);
   float visibility = 1.0;
-  [unroll]
-  for (uint step = 1u; step <= kShadowSteps; ++step) {
-    const int3 offset = (int3)round(wrv_sun_dir.xyz * ((float)step * kShadowStepVoxels));
+  for (uint step = 1u; step <= shadow_steps; ++step) {
+    const int3 offset = (int3)round(wrv_sun_dir.xyz * ((float)step * shadow_step_voxels));
     const int3 probe = window + offset;
     if (!WrvWindowInside(probe)) continue;
     const uint3 stacked = WrvStackedFromWindow(probe, cascade);

@@ -14,7 +14,8 @@
 // cones and bounce see real occupancy and the old 1/4 -> 1/16 colour thinning is gone.
 //
 // Inputs: t0 source face mip 0, b11 WrvClipmap, b12 WrvPass (state.z = active cascade count, state.w = face,
-// clear_min = active cascade indices). Outputs: u0 mip 1, u1 mip 2, u2 bounce (mip-2 addressing).
+// clear_min = active cascade indices 0..3, clear_extent = active cascade indices 4..7). Outputs: u0 mip 1, u1 mip 2,
+// u2 bounce (mip-2 addressing).
 
 #include "wrv_common.hlsli"
 
@@ -81,14 +82,20 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, u
                                max(1u, wrv_grid_dim.z >> 2u));
 
   // A group spans four mip-1 texels along z and every cascade's mip-1 depth is a multiple of four, so the whole group
-  // belongs to one slot. The explicit ternary keeps the slot mapping static, so the shader never needs a dynamic int4
-  // index.
+  // belongs to one slot. Up to eight cascades are packed into clear_min (slots 0..3) and clear_extent (slots 4..7). The
+  // explicit ternary keeps the slot mapping static, so the shader never needs a dynamic int4 index.
   const uint slot = (gid.z * 4u) / mip1_dim.z;
   if (slot >= active_count) return;
-  const uint cascade = slot == 0u ? (uint)wrv_pass_clear_min.x
-      : slot == 1u ? (uint)wrv_pass_clear_min.y
-      : slot == 2u ? (uint)wrv_pass_clear_min.z
-                   : (uint)wrv_pass_clear_min.w;
+  const int4 slots_low = wrv_pass_clear_min;
+  const int4 slots_high = wrv_pass_clear_extent;
+  const uint cascade = slot == 0u ? (uint)slots_low.x
+      : slot == 1u ? (uint)slots_low.y
+      : slot == 2u ? (uint)slots_low.z
+      : slot == 3u ? (uint)slots_low.w
+      : slot == 4u ? (uint)slots_high.x
+      : slot == 5u ? (uint)slots_high.y
+      : slot == 6u ? (uint)slots_high.z
+                   : (uint)slots_high.w;
   if (cascade >= max(1u, wrv_grid_dim.w)) return;
   const uint local_z = dispatch.z - slot * mip1_dim.z;
   const bool mip1_in_bounds = dispatch.x < mip1_dim.x && dispatch.y < mip1_dim.y && local_z < mip1_dim.z;

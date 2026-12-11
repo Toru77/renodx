@@ -57,7 +57,7 @@ cbuffer cb_scene : register(b0)
 cbuffer WrvRadianceParams : register(b13)
 {
   float wrv_radiance_divisor;   // c0: 2 for half internal resolution
-  float wrv_radiance_feedback;  // c1: clamped 1-bounce gain, <= 0.70
+  float wrv_radiance_feedback;  // c1: 1-bounce gain (presets 0.70, Custom 0..1)
   float wrv_radiance_clamp;     // c2: sender radiance upper bound
   float wrv_radiance_profile;   // c3: 0 = Sora 1st, 1 = Sora 2nd, 2 = Kai
 };

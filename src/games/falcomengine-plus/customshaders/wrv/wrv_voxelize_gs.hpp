@@ -3,9 +3,9 @@
 // Runtime-compiled geometry shaders for the WRV voxelizer.
 //
 // The game's VS keeps producing SV_Position in whatever clip space its draw uses; both shaders take that as the only
-// input and fan a triangle out to the WRV clipmap in voxel space. `[instance(4)]` fans out over the four possible
-// cascades (Low has three, and instances past cascade_count return immediately). The light-view variant reads world
-// position through the identity cb_shadow binding, exactly like CubeFanoutGS
+// input and fan a triangle out to the WRV clipmap in voxel space. `[instance(8)]` fans out over the eight possible
+// cascades (presets use three or four, Custom up to eight, and instances past cascade_count return immediately). The
+// light-view variant reads world position through the identity cb_shadow binding, exactly like CubeFanoutGS
 // (extended_shadows_diag.hpp:1009-1033); the camera variant homogeneously unprojects cb_scene.viewProjInv_g without
 // dividing by clip_pos.w, exactly like CubeFanoutCameraGS (extended_shadows_diag.hpp:1042-1074), so walls straddling the
 // near plane stay exact.
@@ -21,17 +21,17 @@ namespace internal {
 inline constexpr const char WRV_VOXELIZE_GS_SOURCE[] = R"hlsl(
 cbuffer WrvClipmap : register(b11)
 {
-  int4 wrv_cascade_origin[4];
-  float4 wrv_cascade_voxel_size[4];
+  int4 wrv_cascade_origin[8];
+  float4 wrv_cascade_voxel_size[8];
   uint4 wrv_grid_dim;
   uint wrv_frame_index;
   uint wrv_lamp_count;
   uint wrv_voxel_octants_mask;
-  uint wrv_frame_state_pad;
+  float wrv_cascade_blend_width;
   float4 wrv_camera_pos;
   uint wrv_internal_depth_w;
   uint wrv_internal_depth_h;
-  uint2 wrv_internal_depth_pad;
+  float2 wrv_sun_shadow;
   float4 wrv_sun_dir;
   float4 wrv_sun_color;
 };
@@ -162,7 +162,7 @@ void EmitCascade(float3 world[3], uint cascade, bool is_shadow, inout TriangleSt
   stream.RestartStrip();
 }
 
-[instance(4)]
+[instance(8)]
 [maxvertexcount(3)]
 void WrvVoxelizeShadowGS(triangle WrvVoxelInput input[3], uint instance : SV_GSInstanceID,
                          inout TriangleStream<WrvVoxelOutput> stream)
@@ -180,7 +180,7 @@ void WrvVoxelizeShadowGS(triangle WrvVoxelInput input[3], uint instance : SV_GSI
   EmitCascade(world, instance, true, stream);
 }
 
-[instance(4)]
+[instance(8)]
 [maxvertexcount(3)]
 void WrvVoxelizeCameraGS(triangle WrvVoxelInput input[3], uint instance : SV_GSInstanceID,
                          inout TriangleStream<WrvVoxelOutput> stream)

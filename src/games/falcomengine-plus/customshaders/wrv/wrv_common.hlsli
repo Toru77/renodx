@@ -28,20 +28,20 @@ struct WrvCachedLamp
 
 cbuffer WrvClipmap : register(b11)
 {
-  int4 wrv_cascade_origin[4];       // c0..c3: integer voxel origin per cascade
-  float4 wrv_cascade_voxel_size[4]; // c4..c7: meters per voxel
-  uint4 wrv_grid_dim;               // c8: xyz cell counts, w cascade_count
-  uint wrv_frame_index;             // c9
+  int4 wrv_cascade_origin[8];       // c0..c7: integer voxel origin per cascade
+  float4 wrv_cascade_voxel_size[8]; // c8..c15: meters per voxel
+  uint4 wrv_grid_dim;               // c16: xyz cell counts, w cascade_count
+  uint wrv_frame_index;             // c17
   uint wrv_lamp_count;
   uint wrv_voxel_octants_mask;
-  uint wrv_frame_state_pad;
-  float4 wrv_camera_pos;            // c10: xyz camera, w bounce_gain
-  uint wrv_internal_depth_w;        // c11
+  float wrv_cascade_blend_width;    // c17.w: cascade blend shell in voxels
+  float4 wrv_camera_pos;            // c18: xyz camera, w bounce_gain
+  uint wrv_internal_depth_w;        // c19
   uint wrv_internal_depth_h;
-  uint2 wrv_internal_depth_pad;
-  float4 wrv_sun_dir;               // c12: xyz direction toward the sun
-  float4 wrv_sun_color;             // c13: rgb sun colour
-  float4 wrv_relight_scale;         // c14: x sun, y lamp, z emissive bounce scale, w shadow fill scale
+  float2 wrv_sun_shadow;            // c19.zw: x steps, y step in voxels
+  float4 wrv_sun_dir;               // c20: xyz direction toward the sun
+  float4 wrv_sun_color;             // c21: rgb sun colour
+  float4 wrv_relight_scale;         // c22: x sun, y lamp, z emissive bounce scale, w shadow fill scale
 };
 
 cbuffer WrvPass : register(b12)
@@ -396,8 +396,10 @@ inline float4 WrvSampleAnisoFaces(float3 world_pos, float3 ray_dir, float cone_d
       clamp(log2(max(cone_diameter / voxel, 1.0)), 0.0, (float)(WRV_ANISO_MIP_COUNT - 1u));
   float4 sample = WrvSampleAnisoCascade(world_pos, cascade, direction, lod, mip_blend, samp);
   // A cone leaving the fine cascade's interior fades into the next coarser one over the outer shell, so an orbit does
-  // not pop where the finest resolving cascade changes.
-  const float blend = min(saturate((4.0 - border_voxels) * 0.5), saturate(linear_clamp));
+  // not pop where the finest resolving cascade changes. The shell width is a Custom setting; 4 voxels keeps today's
+  // (4 - border) * 0.5 ramp exactly.
+  const float blend_width = clamp(wrv_cascade_blend_width, 1.0, 8.0);
+  const float blend = min(saturate((blend_width - border_voxels) * (2.0 / blend_width)), saturate(linear_clamp));
   const uint coarser = cascade + 1u;
   if (blend > 0.0 && coarser < max(1u, wrv_grid_dim.w)) {
     const float coarser_voxel = max(wrv_cascade_voxel_size[coarser].x, 1e-4);
