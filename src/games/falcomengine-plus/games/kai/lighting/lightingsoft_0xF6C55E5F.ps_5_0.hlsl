@@ -903,13 +903,6 @@ void main(
 
       if (er_gi_on && er_is_char) {
         float4 er_ssgi = ssgiTexture.SampleLevel(samLinear_s, v1.zw, 0);
-        if (shader_injection_data.ssgi_mod_enabled >= 0.5) {
-          er_ssgi.xyz = pow(abs(er_ssgi.xyz * max(shader_injection_data.ssgi_color_boost, 0.0)),
-                             max(shader_injection_data.ssgi_pow, 0.01));
-          er_ssgi.w = saturate(er_ssgi.w * max(shader_injection_data.ssgi_alpha_boost, 0.0));
-        } else {
-          er_ssgi = float4(0, 0, 0, 0);
-        }
 
         static const float3 ER_LUMA = float3(0.299, 0.587, 0.114);
         float er_ao = saturate(r4.x);
@@ -1206,10 +1199,6 @@ void main(
   }
   // Kai: optionally suppress Falcom SSGI output (GTVBAO VBGI only)
   if (shader_injection_data.vbgi_kai_gtvbao_only >= 0.5) {
-    r15.xyzw = float4(0, 0, 0, 0);
-  }
-  if (shader_injection_data.ssgi_mod_enabled < 0.5 && shader_injection_data.gtvbao_vbgi_bound < 0.5) {
-    // Zero out only when neither Falcom SSGI nor GTVBAO VBGI is active.
     r15.xyzw = float4(0, 0, 0, 0);
   }
 

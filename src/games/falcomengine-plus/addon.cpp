@@ -199,10 +199,10 @@ ShaderInjectData shader_injection = {
     .cubemap_improvements_enabled = 1.f,
     .cubemap_lighting_mip_boost = 1.5f,
     .floor_cubemap_mip_scale = 4.f,
-    .ssgi_mod_enabled = 1.f,
-    .ssgi_color_boost = 1.f,
-    .ssgi_alpha_boost = 1.f,
-    .ssgi_pow = 1.f,
+    .wrv_kai_ssgi_off = 0.f,
+    .wrv_fill_replace = 0.f,
+    .wrv_char_ambient_replace = 0.f,
+    .wrv_char_ao = 0.f,
     .dof_mode = 1.f,
     .dof_strength = 1.f,
     .dof_radius_scale = 1.33f,
@@ -890,6 +890,7 @@ static float g_vbgi_lights = 1.f;
 static float g_vbgi_sun = 1.f;
 static float g_vbgi_emissive = 1.f;
 static float g_vbgi_multibounce_strength = 0.5f;
+static float g_vbgi_kai_consume_falcom = 0.f;  // user setting; shader_injection sees 0 while the Kai SSGI chain is skipped
 static float g_vbgi_debug_mode = 0.f;
 static float g_vbgi_backface_mode = 1.f;
 static float g_vbgi_far_enabled = 1.f;
@@ -1546,6 +1547,15 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
   uint32_t rcas_layout_version = 0u;
   std::array<reshade::api::descriptor_table, 2> rcas_tables = {};  // [0]=srv t0, [1]=uav u0
   reshade::api::resource_view rcas_last_rtv0 = {};                 // latest bound RTV0 (D3D11 immediate-list assumption; sampled at TAA on_draw)
+  // WRV M2.7a: the Kai SSGI mini-render target, latched from the SSGI-only second lighting pass (0x7B7A8A68) while the
+  // chain is bypassed. Draws that render into it are skipped until the march drops it, so it can never hide scene
+  // geometry. Cleared at 0x43F080DB, at the lighting draw and at present.
+  reshade::api::resource kai_ssgi_mini_target = {};
+  // Size of the march's RTV0, recorded on every 0x43F080DB call. The second lighting pass is bypassed only when its
+  // own target has this size, so the same shader rendering another view (mirror, planar reflection) is left alone.
+  uint32_t kai_ssgi_march_w = 0u;
+  uint32_t kai_ssgi_march_h = 0u;
+  bool kai_ssgi_main_skipped = false;  // 0x43F080DB bypassed this frame: its blurs still have to be cleared and skipped
   reshade::api::resource_view rcas_motion_srv = {};                // game motion buffer (t3) captured from TAA draws (Stage 2)
   uint64_t rcas_motion_res = 0u;
   std::atomic<bool> rcas_motion_live{true};  // destroy-event driven; false = buffer freed since capture
@@ -2393,6 +2403,94 @@ static bool OnBeforeDofGatherDraw(reshade::api::command_list* cmd_list) {
 static void OnDrawnDofGather(reshade::api::command_list* cmd_list);
 static bool OnBeforeTonemapDraw(reshade::api::command_list* cmd_list);
 
+// ----------- Kai Falcom SSGI skip (WRV M2.7a) -----------
+//
+// While WRV Diffuse GI runs and "Kai SSGI" is Off, the game's own screen-space GI chain is bypassed and its targets
+// cleared, so the lighting draw reads zero at t9 and keeps the WRV bounce. The host resolves the decision once per
+// frame in OnPresent; every callback here returns without touching the draw while wrv_kai_ssgi_off is 0.
+//
+// The chain in draw order: 0x7B7A8A68 is a second lighting pass into the SSGI-only mini render, the geometry draws that
+// fill that mini render, 0x43F080DB is the march, and six 0x1281ADA8 blurs/upscales write t9.
+
+// Set at every Kai lighting draw from wrv_gi_bound, the flag that says that draw was handed the GI output. The chain
+// runs before the next lighting draw, so this is the state it reads.
+static bool g_kai_ssgi_gi_live = false;
+
+static void ClearKaiSsgiRenderTarget(reshade::api::command_list* cmd_list) {
+  auto* dev = cmd_list->get_device();
+  auto* d = dev != nullptr ? dev->get_private_data<DeviceData>() : nullptr;
+  if (d == nullptr || d->rcas_last_rtv0.handle == 0u) return;
+  // rcas_last_rtv0 is the view the game bound for this draw, so a typed view of the chain's float resource clears
+  // correctly and a cloned/upgraded view is cleared through whichever view the bind reported.
+  const float clear[4] = {0.f, 0.f, 0.f, 0.f};
+  cmd_list->clear_render_target_view(d->rcas_last_rtv0, clear, 0u, nullptr);
+}
+
+// Latches the SSGI-only mini-render target from its second lighting pass, then bypasses that pass. The pass is the same
+// shader as the march's lighting, so only a target matching the march's recorded size belongs to the SSGI chain.
+static bool OnBeforeKaiSsgiLightingDraw(reshade::api::command_list* cmd_list) {
+  if (shader_injection.wrv_kai_ssgi_off < 0.5f) return true;
+  auto* dev = cmd_list->get_device();
+  auto* d = dev != nullptr ? dev->get_private_data<DeviceData>() : nullptr;
+  if (d == nullptr || d->rcas_last_rtv0.handle == 0u) return true;
+  if (d->kai_ssgi_march_w == 0u || d->kai_ssgi_march_h == 0u) return true;
+  const auto resource = dev->get_resource_from_view(d->rcas_last_rtv0);
+  const auto desc = dev->get_resource_desc(resource);
+  if (desc.texture.width != d->kai_ssgi_march_w || desc.texture.height != d->kai_ssgi_march_h) return true;
+  d->kai_ssgi_mini_target = resource;
+  return false;
+}
+
+// Records the march's RTV0 size, then clears the march output, drops the mini-render latch and arms the blur skip for
+// the rest of the frame.
+static bool OnBeforeKaiSsgiMainDraw(reshade::api::command_list* cmd_list) {
+  auto* dev = cmd_list->get_device();
+  auto* d = dev != nullptr ? dev->get_private_data<DeviceData>() : nullptr;
+  if (d != nullptr) {
+    d->kai_ssgi_march_w = 0u;
+    d->kai_ssgi_march_h = 0u;
+    if (d->rcas_last_rtv0.handle != 0u) {
+      const auto desc = dev->get_resource_desc(dev->get_resource_from_view(d->rcas_last_rtv0));
+      d->kai_ssgi_march_w = desc.texture.width;
+      d->kai_ssgi_march_h = desc.texture.height;
+    }
+  }
+  if (shader_injection.wrv_kai_ssgi_off < 0.5f) return true;
+  ClearKaiSsgiRenderTarget(cmd_list);
+  if (d != nullptr) {
+    d->kai_ssgi_mini_target = {};
+    d->kai_ssgi_main_skipped = true;
+  }
+  return false;
+}
+
+// 0x1281ADA8 is a generic depth-aware blur, so only the calls between a skipped march and the lighting draw are
+// skipped. OnBeforeLightingShaderDraw and OnPresent both drop the arm.
+static bool OnBeforeKaiSsgiBlurDraw(reshade::api::command_list* cmd_list) {
+  auto* dev = cmd_list->get_device();
+  auto* d = dev != nullptr ? dev->get_private_data<DeviceData>() : nullptr;
+  if (d == nullptr || !d->kai_ssgi_main_skipped) return true;
+  ClearKaiSsgiRenderTarget(cmd_list);
+  return false;
+}
+
+// Skips a draw that renders into the SSGI-only mini render: its colour and depth are read by the bypassed march alone.
+static bool SkipKaiSsgiMiniRenderDraw(reshade::api::command_list* cmd_list) {
+  auto* dev = cmd_list->get_device();
+  auto* d = dev != nullptr ? dev->get_private_data<DeviceData>() : nullptr;
+  if (d == nullptr || d->kai_ssgi_mini_target.handle == 0u || d->rcas_last_rtv0.handle == 0u) return false;
+  return dev->get_resource_from_view(d->rcas_last_rtv0) == d->kai_ssgi_mini_target;
+}
+
+static bool OnDrawKaiSsgiMiniRender(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t, uint32_t) {
+  return SkipKaiSsgiMiniRenderDraw(cmd_list);
+}
+
+static bool OnDrawIndexedKaiSsgiMiniRender(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t,
+                                           int32_t, uint32_t) {
+  return SkipKaiSsgiMiniRenderDraw(cmd_list);
+}
+
 // ----------- Custom shaders -----------
 
 renodx::mods::shader::CustomShaders custom_shaders = {
@@ -2842,6 +2940,32 @@ renodx::mods::shader::CustomShaders custom_shaders = {
             .on_drawn = OnDrawnLightingShader,
         },
     },
+    // -- Kai Falcom SSGI skip (WRV M2.7a): the SSGI-only second lighting pass (no embedded shader), the march and the
+    // generic blur sharing 0x1281ADA8. The march replacement carries the zeroing early out; the blur does not, because
+    // the injected constant cannot tell this chain's blurs from other uses of the hash.
+    {
+        0x7B7A8A68u,
+        renodx::mods::shader::CustomShader{
+            .crc32 = 0x7B7A8A68u,
+            .on_draw = OnBeforeKaiSsgiLightingDraw,
+        },
+    },
+    {
+        0x43F080DBu,
+        renodx::mods::shader::CustomShader{
+            .crc32 = 0x43F080DBu,
+            .code = __0x43F080DB,
+            .on_draw = OnBeforeKaiSsgiMainDraw,
+        },
+    },
+    {
+        0x1281ADA8u,
+        renodx::mods::shader::CustomShader{
+            .crc32 = 0x1281ADA8u,
+            .code = __0x1281ADA8,
+            .on_draw = OnBeforeKaiSsgiBlurDraw,
+        },
+    },
     // -- Kai volumetric fog (IS-FAST + Haze AA) --
     CustomShaderEntryCallback(0xBD7DFE49, OnBeforeKaiVolFogDraw),
     // -- Kai character lighting (Env SSS + Character Shadowing) --
@@ -3047,57 +3171,6 @@ renodx::utils::settings::Settings settings = {
     },
 
     // ----------- Kai / Daybreak 2 - Specific Sections -----------
-
-    // -- SSGI (Falcom) --
-    new renodx::utils::settings::Setting{
-        .key = "KaiSSGIEnable",
-        .binding = &shader_injection.ssgi_mod_enabled,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Enable",
-        .section = "SSGI (Falcom)",
-        .labels = {"Off", "On"},
-        .is_visible = []() { return IsKai() && IsAdvancedSettingsMode(); },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "KaiSSGIColorBoost",
-        .binding = &shader_injection.ssgi_color_boost,
-        .default_value = 1.f,
-        .label = "Color Boost",
-        .section = "SSGI (Falcom)",
-        .tooltip = "Scales SSGI RGB contribution before power shaping.",
-        .min = 0.f,
-        .max = 3.f,
-        .format = "%.2f",
-        .is_enabled = []() { return shader_injection.ssgi_mod_enabled >= 0.5f; },
-        .is_visible = []() { return IsKai() && IsAdvancedSettingsMode(); },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "KaiSSGIAlphaBoost",
-        .binding = &shader_injection.ssgi_alpha_boost,
-        .default_value = 1.f,
-        .label = "Alpha Boost",
-        .section = "SSGI (Falcom)",
-        .tooltip = "Scales SSGI alpha before saturate.",
-        .min = 0.f,
-        .max = 3.f,
-        .format = "%.2f",
-        .is_enabled = []() { return shader_injection.ssgi_mod_enabled >= 0.5f; },
-        .is_visible = []() { return IsKai() && IsAdvancedSettingsMode(); },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "KaiSSGIPower",
-        .binding = &shader_injection.ssgi_pow,
-        .default_value = 1.f,
-        .label = "Power",
-        .section = "SSGI (Falcom)",
-        .tooltip = "Applies pow(abs(color), Power) to shape bounce response.",
-        .min = 0.1f,
-        .max = 3.f,
-        .format = "%.2f",
-        .is_enabled = []() { return shader_injection.ssgi_mod_enabled >= 0.5f; },
-        .is_visible = []() { return IsKai() && IsAdvancedSettingsMode(); },
-    },
 
     // -- Depth of Field --
     new renodx::utils::settings::Setting{
@@ -5599,7 +5672,7 @@ renodx::utils::settings::Settings settings = {
     // -- Kai: GTVBAO VBGI Falcom SSGI consumption --
     new renodx::utils::settings::Setting{
         .key = "SSGIKaiConsumeFalcom",
-        .binding = &shader_injection.vbgi_kai_consume_falcom,
+        .binding = &g_vbgi_kai_consume_falcom,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
         .default_value = 0.f,
         .label = "Consume Falcom SSGI (Kai)",
@@ -5619,7 +5692,7 @@ renodx::utils::settings::Settings settings = {
         .min = 0.f,
         .max = 1.0f,
         .format = "%.2f",
-        .is_enabled = []() { return g_vbgi_enabled > 0.5f && shader_injection.vbgi_kai_consume_falcom > 0.5f; },
+        .is_enabled = []() { return g_vbgi_enabled > 0.5f && g_vbgi_kai_consume_falcom > 0.5f; },
         .is_visible = []() { return IsKai() && IsAdvancedSettingsMode(); },
     },
     new renodx::utils::settings::Setting{
@@ -9398,6 +9471,13 @@ static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   auto* d = dev->get_private_data<DeviceData>();
   if (!d) return;
   d->frame_index++;
+  // WRV M2.7a: the Kai SSGI decision is resolved here for the next frame, because that chain runs before the lighting
+  // draw that publishes wrv_gi_bound. g_kai_ssgi_gi_live carries the last lighting draw's answer. No latch may survive
+  // a present.
+  shader_injection.wrv_kai_ssgi_off =
+      (IsKai() && falcom_wrv::g_kai_ssgi < 0.5f && falcom_wrv::GiActive() && g_kai_ssgi_gi_live) ? 1.f : 0.f;
+  d->kai_ssgi_mini_target = {};
+  d->kai_ssgi_main_skipped = false;
   falcom_framegen::census::OnPresent(
       sc, {.log_enabled = shader_injection.custom_shader_logging >= 0.5f,
            .game = (IsKai() ? "kai" : (IsSora2nd() ? "sora2nd" : (IsSora1st() ? "sora1st" : "other"))),
@@ -12567,6 +12647,21 @@ static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
   // WRV binds t51/t53 from this draw hook, so the views the lighting shader reads are bound immediately before it
   // instead of from a draw event some other module may have replayed.
   falcom_wrv::backend::OnLightingDraw(cmd_list);
+  // WRV M2.7a: wrv_gi_bound now holds this draw's state, which is what the next frame's Kai SSGI chain reads. The
+  // chain's latch and skip arm end here too, so a missing pass can never hide scene geometry.
+  if (IsKai()) {
+    g_kai_ssgi_gi_live = shader_injection.wrv_gi_bound > 0.5f;
+    auto* dev = cmd_list->get_device();
+    auto* d = dev != nullptr ? dev->get_private_data<DeviceData>() : nullptr;
+    // Falcom SSGI is the term GTVBGI consumes; with the chain skipped there is nothing to consume. The stored setting
+    // is untouched, only the value this draw sees is forced to 0.
+    shader_injection.vbgi_kai_consume_falcom =
+        (d != nullptr && d->kai_ssgi_main_skipped) ? 0.f : g_vbgi_kai_consume_falcom;
+    if (d != nullptr) {
+      d->kai_ssgi_mini_target = {};
+      d->kai_ssgi_main_skipped = false;
+    }
+  }
   const bool ext_point_shadows_bound = falcom_extended_shadows::OnLightingDraw(cmd_list);
   shader_injection.ext_point_shadow_bound = (ext_point_shadows_bound ? 1.f : 0.f);
   if (ext_point_shadows_bound) {
@@ -17534,6 +17629,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           });
       reshade::register_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
       reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
+      // WRV M2.7a: the Kai SSGI mini-render geometry is skipped from these; on other games the latch is never set.
+      if (IsKai()) {
+        reshade::register_event<reshade::addon_event::draw>(OnDrawKaiSsgiMiniRender);
+        reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexedKaiSsgiMiniRender);
+      }
       reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
           falcom_wrv::backend::OnDrawOrDispatchIndirect);
       // The backend publishes the runtime stats the M0 snapshot copies, so its present hook must run first: ReShade
@@ -17601,6 +17701,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
       reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
+      if (IsKai()) {
+        reshade::unregister_event<reshade::addon_event::draw>(OnDrawKaiSsgiMiniRender);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexedKaiSsgiMiniRender);
+      }
       reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
           falcom_wrv::backend::OnDrawOrDispatchIndirect);
       reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::backend::OnDestroyDevice);
@@ -18825,6 +18929,19 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    "t51. Off releases the GI chain and leaves the game's SH probes, GTVBGI and SSGI untouched.",
         .labels = {"Off", "On"},
         .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvKaiSsgi",
+        .binding = &falcom_wrv::g_kai_ssgi,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "Kai SSGI",
+        .section = "GI",
+        .tooltip = "The game's own screen-space GI. Off skips its passes while Diffuse GI runs, which saves performance "
+                   "and stops it from overwriting the WRV bounce. Has no effect while Diffuse GI is off.",
+        .labels = {"Off", "On"},
+        .is_enabled = wrv_gi_row_enabled,
+        .is_visible = []() { return IsKai(); },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvGiQuality",

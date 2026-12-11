@@ -186,11 +186,12 @@ struct ShaderInjectData {
   float cubemap_improvements_enabled;  // UNUSED (Improved Cubemap removed): kept for b13 layout stability, always init 1
   float cubemap_lighting_mip_boost;    // UNUSED (Improved Cubemap removed): kept for b13 layout stability, always init 1.5
   float floor_cubemap_mip_scale;       // UNUSED (Improved Cubemap removed): kept for b13 layout stability, always init 4
-  // SSGI (Falcom native, not GTVBAO)
-  float ssgi_mod_enabled;              // 0=Off, 1=On
-  float ssgi_color_boost;              // [0..3], default 1 — scales SSGI RGB before power shaping
-  float ssgi_alpha_boost;              // [0..3], default 1 — scales SSGI alpha before saturate
-  float ssgi_pow;                      // [0.1..3], default 1 — pow(abs(color), Power) bounce response
+  // WRV M2.7a-M2.7d feature flags, resolved by the host every frame (0 = feature off: toggle off, WRV off, or wrong
+  // game). These reuse the four slots the removed "SSGI (Falcom)" section owned, so the struct layout is unchanged.
+  float wrv_kai_ssgi_off;         // 0/1: the game's own SSGI chain is bypassed while WRV Diffuse GI runs
+  float wrv_fill_replace;         // M2.7b: share of the game's shadow fill the WRV bounce replaces
+  float wrv_char_ambient_replace; // M2.7c: share of the character probe ambient the WRV bounce replaces
+  float wrv_char_ao;              // M2.7d: 0/1: apply the WRV AO to character pixels
   // Depth of Field
   float dof_mode;                      // 0=Vanilla, 1=Improved
   float dof_strength;                  // [0..2], default 1 — overall blend for improved DOF

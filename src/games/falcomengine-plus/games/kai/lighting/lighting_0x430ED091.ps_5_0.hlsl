@@ -939,13 +939,6 @@ void main(
       if (er_gi_on && er_is_char) {
         // Sample & process SSGI (not yet sampled in early-return path)
         float4 er_ssgi = ssgiTexture.SampleLevel(samLinear_s, v1.zw, 0);
-        if (shader_injection_data.ssgi_mod_enabled >= 0.5) {
-          er_ssgi.xyz = pow(abs(er_ssgi.xyz * max(shader_injection_data.ssgi_color_boost, 0.0)),
-                             max(shader_injection_data.ssgi_pow, 0.01));
-          er_ssgi.w = saturate(er_ssgi.w * max(shader_injection_data.ssgi_alpha_boost, 0.0));
-        } else {
-          er_ssgi = float4(0, 0, 0, 0);
-        }
 
         static const float3 ER_LUMA = float3(0.299, 0.587, 0.114);
         float er_ao = saturate(r4.x);
@@ -1254,7 +1247,6 @@ void main(
   if (shader_injection_data.vbgi_kai_gtvbao_only >= 0.5) {
     r15.xyzw = float4(0, 0, 0, 0);
   }
-  bool ssgi_enabled = shader_injection_data.ssgi_mod_enabled >= 0.5;
   bool shadow_use_jitter = shader_injection_data.shadow_pcss_jitter_enabled >= 0.5;
   float shadow_jitter_amount = saturate(shader_injection_data.shadow_isfast_jitter_amount);
   float shadow_jitter_speed = max(shader_injection_data.shadow_isfast_jitter_speed, 0.0);
@@ -1292,18 +1284,6 @@ void main(
   float pcss_sample_inv = rcp((float)pcss_sample_count);
   float pcss_blocker_radius_scale = rsqrt((float)max(pcss_sample_count_minus_one, 1));
   float pcss_filter_radius_scale = rsqrt((float)pcss_sample_count);
-  float ssgi_color_boost = max(shader_injection_data.ssgi_color_boost, 0.0);
-  float ssgi_alpha_boost = max(shader_injection_data.ssgi_alpha_boost, 0.0);
-  float ssgi_pow = max(shader_injection_data.ssgi_pow, 0.01);
-  if (!ssgi_enabled && shader_injection_data.gtvbao_vbgi_bound < 0.5) {
-    // Zero out only when neither Falcom SSGI nor GTVBAO VBGI is active.
-    r15.xyzw = float4(0, 0, 0, 0);
-  } else if (shader_injection_data.gtvbao_vbgi_bound < 0.5) {
-    // Apply Falcom SSGI tuning only to vanilla SSGI, not GTVBAO VBGI.
-    r15.xyz = r15.xyz * ssgi_color_boost;
-    r15.w = saturate(r15.w * ssgi_alpha_boost);
-    r15.xyz = pow(abs(r15.xyz), ssgi_pow);
-  }
 
   // Save SSGI and character mask for in-shader character GI composite
   float4 chargi_ssgi_saved = r15;

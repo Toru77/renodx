@@ -67,7 +67,6 @@ static const std::unordered_map<std::string_view, std::string_view> kSectionCate
     {"GTVBGI", "Indirect Lighting"},
     {"GTVBGI Temporal Accumulation", "Indirect Lighting"},
     {"GTVBGI Spatial Filter", "Indirect Lighting"},
-    {"SSGI (Falcom)", "Indirect Lighting"},
     {"BRDF Improvement", "Indirect Lighting"},
     {"Dynamic Cubemaps", "Reflections"},
     {"Vanilla SSR Improvements", "Reflections"},
