@@ -225,6 +225,33 @@ struct WrvBackendState {
   uint32_t sky_reset_count = 0u;
   const char* sky_skip_reason = "not run";
 
+  // M3.1 specular reflections: a full-resolution R8G8B8A8 guide, a trace-resolution cone colour + hit distance pair, and
+  // full-resolution temporal history + guide ping-pong pairs. The chain is created on the first lighting draw that needs
+  // it and released with the other consumer chains when WRV Reflections turns off or the screen size changes.
+  ID3D11Texture2D* refl_guide_tex = nullptr;
+  ID3D11ShaderResourceView* refl_guide_srv = nullptr;
+  ID3D11UnorderedAccessView* refl_guide_uav = nullptr;
+  ID3D11Texture2D* refl_cone_tex = nullptr;
+  ID3D11ShaderResourceView* refl_cone_srv = nullptr;
+  ID3D11UnorderedAccessView* refl_cone_uav = nullptr;
+  ID3D11Texture2D* refl_cone_distance_tex = nullptr;
+  ID3D11ShaderResourceView* refl_cone_distance_srv = nullptr;
+  ID3D11UnorderedAccessView* refl_cone_distance_uav = nullptr;
+  std::array<WrvScreenTexture, 2> refl_history = {};
+  std::array<WrvScreenTexture, 2> refl_history_guide = {};
+  uint32_t refl_history_index = 0u;
+  uint32_t refl_w = 0u;
+  uint32_t refl_h = 0u;
+  uint64_t refl_bytes = 0u;
+  DenoiseHistory refl_history_state = {};
+  uint32_t refl_env_face = 0u;
+  uint32_t refl_env_levels = 0u;
+  bool refl_temporal_active = false;
+  bool refl_bound = false;
+  // True when the last lighting draw of the frame bound t52; OnLightingDrawn clears t52_bound after the draw, so the
+  // report cannot read that flag at present.
+  bool refl_bound_frame = false;
+
   // Constant buffers and pipelines.
   ID3D11Buffer* clipmap_cb = nullptr;
   ID3D11Buffer* pass_cb = nullptr;
@@ -271,6 +298,11 @@ struct WrvBackendState {
   ID3D11ComputeShader* gi_sh_eval_cs = nullptr;
   ID3D11ComputeShader* sky_capture_cs = nullptr;
   ID3D11ComputeShader* sky_resolve_cs = nullptr;
+  // M3.1 reflection passes and their b10 constants.
+  ID3D11ComputeShader* refl_guide_cs = nullptr;
+  ID3D11ComputeShader* refl_cone_cs = nullptr;
+  ID3D11ComputeShader* refl_resolve_cs = nullptr;
+  ID3D11Buffer* reflection_cb = nullptr;
   ID3D11RasterizerState* voxel_rasterizer = nullptr;
   ID3D11DepthStencilState* voxel_depth_state = nullptr;
   ID3D11BlendState* voxel_blend_state = nullptr;
@@ -355,6 +387,7 @@ struct WrvBackendState {
 
   bool t53_bound = false;
   bool t51_bound = false;
+  bool t52_bound = false;
   // M2.3: the lighting shader is the only consumer of t51/t53, so the passes run inside its draw. This flag marks the
   // draw that ran them, because the post-draw check must not verify a draw that never bound anything.
   bool lighting_passes_this_draw = false;
@@ -373,6 +406,7 @@ struct WrvBackendState {
     uint64_t frame = 0u;
     bool valid = false;
     bool t51_gi = false;
+    bool t52_spec = false;
     bool t53_debug = false;
     bool t53_ao = false;
     // Which SRV RunAoChain returned: 1 = ao_history[ao_history_index], 2/3 = ao_ping[0]/[1], 4 = ao_output.
@@ -380,6 +414,7 @@ struct WrvBackendState {
     uint32_t ao_history_index = 0u;
     float debug_bound = 0.f;
     float gi_bound = 0.f;
+    float spec_bound = 0.f;
     float ao_bound = 0.f;
     float fill_replace = 0.f;
   };
@@ -450,6 +485,9 @@ struct WrvShaderFlagTargets {
   float* fill_replace = nullptr;
   float* max_reach = nullptr;
   float* ao_foliage_value = nullptr;
+  // M3.1: t52 holds the resolved specular reflection.
+  float* spec_bound = nullptr;
+  float* refl_intensity = nullptr;
 };
 inline WrvShaderFlagTargets g_flag_targets;
 
@@ -460,6 +498,8 @@ struct WrvTemporalInputs {
   reshade::api::resource_view isfast_noise = {};
   uint64_t frame = 0u;
   bool guard = true;
+  // M3.1: Sora 2nd path-traced reflections replace the game cube and the WRV result, so the reflection chain is skipped.
+  bool pt_refl_active = false;
 };
 using WrvTemporalProvider = WrvTemporalInputs (*)(reshade::api::device* device);
 inline WrvTemporalProvider g_temporal_provider = nullptr;
@@ -928,11 +968,36 @@ inline bool EnsureSkyTargets(ID3D11Device* device, ID3D11DeviceContext* context)
   return true;
 }
 
+// M3.1: releases the reflection guide, the cone pair and the full-resolution history and guide ping-pong pairs.
+inline void ReleaseReflectionChain(WrvBackendState& state) {
+  for (auto& slot : state.refl_history) ReleaseWrvScreenTexture(slot);
+  for (auto& slot : state.refl_history_guide) ReleaseWrvScreenTexture(slot);
+  ReleaseCom(state.refl_guide_uav);
+  ReleaseCom(state.refl_guide_srv);
+  ReleaseCom(state.refl_guide_tex);
+  ReleaseCom(state.refl_cone_uav);
+  ReleaseCom(state.refl_cone_srv);
+  ReleaseCom(state.refl_cone_tex);
+  ReleaseCom(state.refl_cone_distance_uav);
+  ReleaseCom(state.refl_cone_distance_srv);
+  ReleaseCom(state.refl_cone_distance_tex);
+  state.refl_history_index = 0u;
+  state.refl_w = 0u;
+  state.refl_h = 0u;
+  state.refl_history_state = {};
+  state.refl_temporal_active = false;
+  state.refl_env_face = 0u;
+  state.refl_env_levels = 0u;
+  state.vram_bytes = state.vram_bytes >= state.refl_bytes ? state.vram_bytes - state.refl_bytes : 0u;
+  state.refl_bytes = 0u;
+}
+
 // Releases the M2 consumer pair: the raw AO cone target and the slim AO and SH chains.
 inline void ReleaseConsumerResources(WrvBackendState& state) {
   ReleaseRawTargets(state);
   ReleaseAoChain(state);
   ReleaseShChain(state);
+  ReleaseReflectionChain(state);
 }
 
 inline void ReleaseScreenResources(WrvBackendState& state) {
@@ -996,6 +1061,10 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.gi_sh_eval_cs);
   ReleaseCom(state.sky_capture_cs);
   ReleaseCom(state.sky_resolve_cs);
+  ReleaseCom(state.refl_guide_cs);
+  ReleaseCom(state.refl_cone_cs);
+  ReleaseCom(state.refl_resolve_cs);
+  ReleaseCom(state.reflection_cb);
   ReleaseCom(state.sky_scene_cb);
   ReleaseCom(state.voxel_rasterizer);
   ReleaseCom(state.voxel_depth_state);
@@ -1053,10 +1122,13 @@ inline void ReleaseAll(WrvBackendState& state) {
   state.failed_tier = 0u;
   state.t53_bound = false;
   state.t51_bound = false;
+  state.t52_bound = false;
+  state.refl_bound_frame = false;
   ClearLightingBindVerdict(state);
   state.max_reach_m = 0.f;
   state.gi_temporal_active = false;
   state.ao_temporal_active = false;
+  state.refl_temporal_active = false;
   state.frame_reissues = 0u;
   state.frame_indirect_reissues = 0u;
   state.frame_oversized_reissues = 0u;
@@ -1205,6 +1277,15 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
         .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
     };
     if (FAILED(device->CreateBuffer(&desc, nullptr, &state.gi_sh_temporal_cb))) return false;
+  }
+  if (state.reflection_cb == nullptr) {
+    const D3D11_BUFFER_DESC desc = {
+        .ByteWidth = static_cast<UINT>(sizeof(WrvReflectionCb)),
+        .Usage = D3D11_USAGE_DYNAMIC,
+        .BindFlags = D3D11_BIND_CONSTANT_BUFFER,
+        .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
+    };
+    if (FAILED(device->CreateBuffer(&desc, nullptr, &state.reflection_cb))) return false;
   }
   if (state.identity_shadow_cb == nullptr) {
     const std::array<float, 20> identity = {
@@ -1532,6 +1613,27 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
       return false;
     }
   }
+  if (state.refl_guide_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_refl_guide, &state.refl_guide_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("refl_guide_cs", result);
+      return false;
+    }
+  }
+  if (state.refl_cone_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_spec_cone, &state.refl_cone_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("refl_cone_cs", result);
+      return false;
+    }
+  }
+  if (state.refl_resolve_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_spec_resolve, &state.refl_resolve_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("refl_resolve_cs", result);
+      return false;
+    }
+  }
   return true;
 }
 
@@ -1756,6 +1858,72 @@ inline bool EnsureRawTargets(ID3D11Device* device, ID3D11DeviceContext* context)
   state.vram_bytes += state.raw_bytes;
   state.ao_history_state = {};
   state.ao_temporal_active = false;
+  return true;
+}
+
+// M3.1 reflection chain. The guide and the temporal history live at the internal depth size; the cone colour and its hit
+// distance live at the trace divisor. A divisor or size change releases the whole chain so history never survives a
+// resolution switch.
+inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* context, uint32_t divisor) {
+  WrvBackendState& state = g_backend;
+  if (state.screen_w == 0u || state.screen_h == 0u) return false;
+  const uint32_t trace_w = std::max(1u, CeilDiv(state.screen_w, std::max(divisor, 1u)));
+  const uint32_t trace_h = std::max(1u, CeilDiv(state.screen_h, std::max(divisor, 1u)));
+  if (state.refl_guide_tex != nullptr && state.refl_w == trace_w && state.refl_h == trace_h) return true;
+  ReleaseReflectionChain(state);
+  const auto fail = [&state]() {
+    RecordInitFailure("reflection_chain", E_FAIL);
+    ReleaseReflectionChain(state);
+    return false;
+  };
+  if (!CreateWrvScreenTexture(device, state.screen_w, state.screen_h, DXGI_FORMAT_R8G8B8A8_UNORM, state.refl_history[0])) {
+    return fail();
+  }
+  // The guide is created as a WrvScreenTexture slot first so the release path stays uniform, then moved into its own
+  // members: it is a separate target from the history pair.
+  WrvBackendState::WrvScreenTexture guide = {};
+  WrvBackendState::WrvScreenTexture cone = {};
+  WrvBackendState::WrvScreenTexture cone_distance = {};
+  if (!CreateWrvScreenTexture(device, state.screen_w, state.screen_h, DXGI_FORMAT_R8G8B8A8_UNORM, guide)
+      || !CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16G16B16A16_FLOAT, cone)
+      || !CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16_FLOAT, cone_distance)) {
+    ReleaseWrvScreenTexture(guide);
+    ReleaseWrvScreenTexture(cone);
+    ReleaseWrvScreenTexture(cone_distance);
+    return fail();
+  }
+  state.refl_guide_tex = guide.texture;
+  state.refl_guide_srv = guide.srv;
+  state.refl_guide_uav = guide.uav;
+  state.refl_cone_tex = cone.texture;
+  state.refl_cone_srv = cone.srv;
+  state.refl_cone_uav = cone.uav;
+  state.refl_cone_distance_tex = cone_distance.texture;
+  state.refl_cone_distance_srv = cone_distance.srv;
+  state.refl_cone_distance_uav = cone_distance.uav;
+  for (uint32_t slot = 0u; slot < 2u; ++slot) {
+    if (!CreateWrvScreenTexture(device, state.screen_w, state.screen_h, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                state.refl_history[slot])
+        || !CreateWrvScreenTexture(device, state.screen_w, state.screen_h, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                   state.refl_history_guide[slot])) {
+      return fail();
+    }
+  }
+  const FLOAT zero[4] = {0.f, 0.f, 0.f, 0.f};
+  context->ClearUnorderedAccessViewFloat(state.refl_guide_uav, zero);
+  context->ClearUnorderedAccessViewFloat(state.refl_cone_uav, zero);
+  context->ClearUnorderedAccessViewFloat(state.refl_cone_distance_uav, zero);
+  for (auto& slot : state.refl_history) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
+  for (auto& slot : state.refl_history_guide) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
+  state.refl_w = trace_w;
+  state.refl_h = trace_h;
+  state.refl_history_index = 0u;
+  state.refl_history_state = {};
+  state.refl_bytes = static_cast<uint64_t>(state.screen_w) * state.screen_h * 4u
+      + static_cast<uint64_t>(trace_w) * trace_h * 8u
+      + static_cast<uint64_t>(trace_w) * trace_h * 2u
+      + static_cast<uint64_t>(state.screen_w) * state.screen_h * 8u * 4u;
+  state.vram_bytes += state.refl_bytes;
   return true;
 }
 
@@ -3103,7 +3271,8 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
 inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& inputs, uint32_t view,
                          ID3D11ShaderResourceView* gi_raw, ID3D11ShaderResourceView* ao_raw,
                          ID3D11ShaderResourceView* gi, ID3D11ShaderResourceView* ao_sky,
-                         ID3D11ShaderResourceView* sky_open) {
+                         ID3D11ShaderResourceView* sky_open, ID3D11ShaderResourceView* refl_guide,
+                         ID3D11ShaderResourceView* refl_cone, ID3D11ShaderResourceView* refl_final) {
   WrvBackendState& state = g_backend;
   if (view == 0u || state.debug_uav == nullptr) return;
   // t7 carries the raw AO for the raymarch view and the trace's sky openness for the Sky Light view; no view reads both.
@@ -3129,6 +3298,8 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
   UploadPassConstants(context, pass);
   context->CSSetShaderResources(0u, 10u, first.data());
   context->CSSetShaderResources(10u, 6u, faces.data());
+  std::array<ID3D11ShaderResourceView*, 3> reflections = {refl_guide, refl_cone, refl_final};
+  context->CSSetShaderResources(16u, 3u, reflections.data());
   BindComputeConstants(context, inputs.scene_cb);
   context->CSSetShader(state.debug_cs, nullptr, 0u);
   context->CSSetUnorderedAccessViews(0u, 1u, &state.debug_uav, nullptr);
@@ -3138,6 +3309,7 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
   context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
   context->CSSetShaderResources(0u, 10u, kNullSrvs);
   context->CSSetShaderResources(10u, 6u, kNullSrvs);
+  context->CSSetShaderResources(16u, 3u, kNullSrvs);
 }
 
 // M2.1: one AO cone dispatch. Quality maps 0 = Low, 1 = Mid, 2 = High: 3/4/6 cones, 8/10/12 steps, tan
@@ -3734,6 +3906,149 @@ inline ID3D11ShaderResourceView* RunAoChain(ID3D11DeviceContext* context, const 
   return final_view;
 }
 
+// M3.1 reflections: guide -> cone -> resolve. Returns the full-resolution history colour the lighting shaders read at
+// t52, or null when nothing could run. The chain is created by the caller on the same draw.
+inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* context, const WrvLightingInputs& inputs,
+                                                     const WrvTemporalInputs& temporal, bool motion_ok,
+                                                     uint32_t divisor) {
+  WrvBackendState& state = g_backend;
+  if (state.refl_guide_cs == nullptr || state.refl_cone_cs == nullptr || state.refl_resolve_cs == nullptr
+      || state.reflection_cb == nullptr || state.refl_guide_tex == nullptr || state.refl_cone_tex == nullptr
+      || state.refl_history[0].texture == nullptr) {
+    return nullptr;
+  }
+
+  // The bound environment cube supplies N and L for the Falcom-matched cone angle; a missing cube disables the env
+  // fallback but the cone still traces the clipmap.
+  state.refl_env_face = 0u;
+  state.refl_env_levels = 0u;
+  if (inputs.env_cube != nullptr) {
+    ID3D11Resource* resource = nullptr;
+    inputs.env_cube->GetResource(&resource);
+    if (resource != nullptr) {
+      D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+      resource->GetType(&dimension);
+      if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+        D3D11_TEXTURE2D_DESC desc = {};
+        static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
+        state.refl_env_face = desc.Width;
+        state.refl_env_levels = desc.MipLevels;
+      }
+      resource->Release();
+    }
+  }
+
+  const uint32_t read = state.refl_history_index;
+  const uint32_t write = read ^ 1u;
+  const bool history_ok = motion_ok && state.refl_history_state.valid
+      && temporal.frame == state.refl_history_state.frame + 1u
+      && state.refl_history_state.width == state.screen_w
+      && state.refl_history_state.height == state.screen_h;
+
+  WrvReflectionCb cb = {};
+  cb.dims[0] = state.refl_w;
+  cb.dims[1] = state.refl_h;
+  cb.dims[2] = state.screen_w;
+  cb.dims[3] = state.screen_h;
+  cb.flags[0] = static_cast<uint32_t>(g_game_profile) - 1u;
+  cb.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
+  cb.flags[2] = std::max(divisor, 1u);
+  cb.flags[3] = history_ok ? 1u : 0u;
+  cb.cone[0] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_max_steps)), 8, 256));
+  cb.cone[1] = std::clamp(g_refl_step_scale, 0.25f, 3.f);
+  cb.cone[2] = std::clamp(g_refl_start_offset, 0.25f, 4.f);
+  cb.cone[3] = std::clamp(g_refl_opacity_cutoff, 0.5f, 1.f);
+  cb.miss[0] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_miss_fallback)), 0, 3));
+  cb.miss[1] = std::clamp(g_refl_miss_strength, 0.f, 2.f);
+  cb.miss[2] = static_cast<float>(state.refl_env_face);
+  cb.miss[3] = static_cast<float>(state.refl_env_levels);
+  cb.denoise[0] = std::clamp(g_refl_temporal_strength, 0.f, 0.99f);
+  cb.denoise[1] = std::clamp(g_refl_temporal_clamp, 0.5f, 3.f);
+  cb.denoise[2] = std::clamp(g_refl_mirror_sharpness, 0.f, 1.f);
+  cb.denoise[3] = std::clamp(g_refl_leak_bias, 0.5f, 3.f);
+  cb.roughness[0] = std::clamp(g_refl_roughness_scale, 0.f, 3.f);
+  cb.roughness[1] = std::clamp(g_refl_roughness_curve, 0.25f, 4.f);
+  cb.roughness[2] = std::clamp(g_refl_mirror_threshold, 0.f, 0.3f);
+  cb.roughness[3] = std::clamp(g_refl_aperture_scale, 0.25f, 3.f);
+  cb.trace[0] = std::clamp(g_refl_min_aperture_degrees, 0.2f, 10.f) * (3.14159265358979323846f / 180.f);
+  cb.trace[1] = std::max(1.f, state.max_reach_m * std::clamp(g_refl_max_distance, 0.05f, 1.f));
+  cb.apply[0] = g_refl_apply_surfaces >= 0.5f ? 1.f : 0.f;
+  cb.apply[1] = g_refl_apply_crystal >= 0.5f ? 1.f : 0.f;
+  cb.apply[2] = g_refl_apply_planar >= 0.5f ? 1.f : 0.f;
+  cb.fallback[0] = std::clamp(g_refl_fallback_start, 0.f, 1.f);
+  cb.fallback[1] = std::clamp(g_refl_fallback_width, 0.01f, 0.5f);
+  D3D11_MAPPED_SUBRESOURCE mapped = {};
+  if (FAILED(context->Map(state.reflection_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return nullptr;
+  std::memcpy(mapped.pData, &cb, sizeof(cb));
+  context->Unmap(state.reflection_cb, 0u);
+
+  BindComputeConstants(context, inputs.scene_cb);
+  ID3D11Buffer* reflection_cb = state.reflection_cb;
+  context->CSSetConstantBuffers(10u, 1u, &reflection_cb);
+
+  // Guide: full resolution, material decode only.
+  {
+    std::array<ID3D11ShaderResourceView*, 5> srvs = {inputs.mrt0, inputs.mrt1, inputs.mrt2, inputs.depth,
+                                                     inputs.deferred};
+    context->CSSetShaderResources(0u, 5u, srvs.data());
+    context->CSSetShader(state.refl_guide_cs, nullptr, 0u);
+    context->CSSetUnorderedAccessViews(0u, 1u, &state.refl_guide_uav, nullptr);
+    PassBegin(context, profiler::WrvGpuRow::REFL_GUIDE);
+    context->Dispatch(CeilDiv(state.screen_w, 8u), CeilDiv(state.screen_h, 8u), 1u);
+    PassEnd(context, profiler::WrvGpuRow::REFL_GUIDE);
+    context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+    context->CSSetShaderResources(0u, 5u, kNullSrvs);
+  }
+
+  // Cone: trace resolution. t3 is the remembered sky (optional), t4 the environment cube (optional).
+  {
+    std::array<ID3D11ShaderResourceView*, 5> srvs = {state.refl_guide_srv, inputs.depth, inputs.mrt0,
+                                                     state.sky_resolved.srv, inputs.env_cube};
+    std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
+                                                      state.face_srv[3], state.face_srv[4], state.face_srv[5]};
+    std::array<ID3D11UnorderedAccessView*, 2> uavs = {state.refl_cone_uav, state.refl_cone_distance_uav};
+    std::array<ID3D11SamplerState*, 2> samplers = {state.face_sampler, state.linear_sampler};
+    context->CSSetShaderResources(0u, 5u, srvs.data());
+    context->CSSetShaderResources(10u, 6u, faces.data());
+    context->CSSetSamplers(0u, 2u, samplers.data());
+    context->CSSetShader(state.refl_cone_cs, nullptr, 0u);
+    context->CSSetUnorderedAccessViews(0u, 2u, uavs.data(), nullptr);
+    PassBegin(context, profiler::WrvGpuRow::REFL_CONE);
+    context->Dispatch(CeilDiv(state.refl_w, 8u), CeilDiv(state.refl_h, 8u), 1u);
+    PassEnd(context, profiler::WrvGpuRow::REFL_CONE);
+    context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
+    context->CSSetSamplers(0u, 2u, kNullSamplers);
+    context->CSSetShaderResources(0u, 5u, kNullSrvs);
+    context->CSSetShaderResources(10u, 6u, kNullSrvs);
+  }
+
+  // Resolve: guided upsample plus the interim temporal filter, writing the history the lighting shaders read next.
+  {
+    ID3D11ShaderResourceView* motion_view = history_ok ? NativeView(temporal.motion) : nullptr;
+    std::array<ID3D11ShaderResourceView*, 8> srvs = {
+        state.refl_guide_srv, state.refl_cone_srv, state.refl_cone_distance_srv, inputs.depth, inputs.mrt0,
+        motion_view, state.refl_history[read].srv, state.refl_history_guide[read].srv};
+    std::array<ID3D11UnorderedAccessView*, 2> uavs = {state.refl_history[write].uav, state.refl_history_guide[write].uav};
+    std::array<ID3D11SamplerState*, 2> samplers = {state.point_sampler, state.linear_sampler};
+    context->CSSetShaderResources(0u, 8u, srvs.data());
+    context->CSSetSamplers(0u, 2u, samplers.data());
+    context->CSSetShader(state.refl_resolve_cs, nullptr, 0u);
+    context->CSSetUnorderedAccessViews(0u, 2u, uavs.data(), nullptr);
+    PassBegin(context, profiler::WrvGpuRow::REFL_RESOLVE);
+    context->Dispatch(CeilDiv(state.screen_w, 8u), CeilDiv(state.screen_h, 8u), 1u);
+    PassEnd(context, profiler::WrvGpuRow::REFL_RESOLVE);
+    context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
+    context->CSSetSamplers(0u, 2u, kNullSamplers);
+    context->CSSetShaderResources(0u, 8u, kNullSrvs);
+  }
+
+  state.refl_history_index = write;
+  state.refl_history_state = {.frame = temporal.frame, .width = state.screen_w, .height = state.screen_h,
+                              .luma_l1 = false, .valid = true};
+  state.refl_temporal_active = history_ok;
+  return state.refl_history[write].srv;
+}
+
 inline bool IsSupportedLightingHash(WrvGameProfile profile, uint32_t hash) {
   switch (profile) {
     case WrvGameProfile::Kai: return hash == 0x430ED091u || hash == 0xF6C55E5Fu;
@@ -3776,6 +4091,14 @@ inline void UnbindGi(ID3D11DeviceContext* context) {
   ID3D11ShaderResourceView* null_view = nullptr;
   context->PSSetShaderResources(51u, 1u, &null_view);
   g_backend.t51_bound = false;
+}
+
+// t52 points into the reflection history pair, which the chain release destroys.
+inline void UnbindSpec(ID3D11DeviceContext* context) {
+  if (context == nullptr || !g_backend.t52_bound) return;
+  ID3D11ShaderResourceView* null_view = nullptr;
+  context->PSSetShaderResources(52u, 1u, &null_view);
+  g_backend.t52_bound = false;
 }
 
 // Debug target owner: only a selected debug view needs the RGBA16F image, so allocating and releasing it here keeps
@@ -3985,14 +4308,18 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     WriteFlag(g_flag_targets.ao_bound, 0.f);
     WriteFlag(g_flag_targets.char_ao, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
+    WriteFlag(g_flag_targets.spec_bound, 0.f);
+    state.refl_bound_frame = false;
     state.temporal_block = 0u;
     UnbindGi(context);
     UnbindDebug(context);
+    UnbindSpec(context);
     return;
   }
   // Drop last frame's consumer bindings before anything (raw targets, chains, resize) can be released this frame.
   UnbindGi(context);
   UnbindDebug(context);
+  UnbindSpec(context);
 
   const uint32_t depth_register = g_lighting_depth_register.load(std::memory_order_relaxed);
   const bool depth_register_valid = depth_register != std::numeric_limits<uint32_t>::max();
@@ -4082,11 +4409,15 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     WriteFlag(g_flag_targets.ao_bound, 0.f);
     WriteFlag(g_flag_targets.char_ao, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
+    WriteFlag(g_flag_targets.spec_bound, 0.f);
+    state.refl_bound_frame = false;
     state.temporal_block = 0u;
     // No chain ran this frame, so the report must not keep last frame's verdict.
     state.gi_temporal_active = false;
     state.ao_temporal_active = false;
+    state.refl_temporal_active = false;
     UnbindDebug(context);
+    UnbindSpec(context);
     release_inputs(inputs);
     return;
   }
@@ -4095,24 +4426,39 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   // and a black debug view reports healthy. EnsureDebugTarget clears the flag once the view returns to Off.
   if (!state.debug_target_failed) state.backend_status = "ok";
 
+  // The temporal provider is the add-on's only view onto RTV4, the loading/resize guards and Sora 2nd's path-traced
+  // reflection state, so it runs before any chain decides whether it needs to run this frame.
+  reshade::api::device* rx_device = cmd_list != nullptr ? cmd_list->get_device() : nullptr;
+  WrvTemporalInputs temporal = {};
+  if (g_temporal_provider != nullptr && rx_device != nullptr) temporal = g_temporal_provider(rx_device);
+  const bool motion_ok = temporal.motion.handle != 0u && !temporal.guard && temporal.frame != 0u;
+  state.temporal_block =
+      temporal.motion.handle == 0u ? 1u : (temporal.guard ? 2u : (temporal.frame == 0u ? 3u : 0u));
+
   SampleLampBuffer(context);
   UploadLampTable(context);
   UploadClipmapConstants(context);
 
   const uint32_t debug_view = RequestedDebugView();
-  reshade::api::device* rx_device = cmd_list != nullptr ? cmd_list->get_device() : nullptr;
   const bool view_gi = debug_view == static_cast<uint32_t>(WrvDebugView::DIFFUSE_GI_RAW)
                        || debug_view == static_cast<uint32_t>(WrvDebugView::DIFFUSE_GI_DENOISED);
   const bool view_ao = debug_view == static_cast<uint32_t>(WrvDebugView::AO_DENOISED)
                        || debug_view == static_cast<uint32_t>(WrvDebugView::SKY_VISIBILITY);
   // M2.8b: the Sky Light view shows the trace's own openness, so it needs the trace even with the GI consumer off.
   const bool view_sky = debug_view == static_cast<uint32_t>(WrvDebugView::SKY_LIGHT);
-  // A debug view forces its chain to run even while the consumer is toggled off, so views 7..11 always have data.
+  // A debug view forces its chain to run even while the consumer is toggled off, so views 7..14 always have data.
   const bool need_gi = GiActive() || view_gi || view_sky;
   const bool need_ao = AoActive() || view_ao;
+  // M3.1: Sora 2nd's path-traced reflection replaces the game's cube and the WRV result, so WRV reflections are neither
+  // dispatched nor bound while it is active.
+  const bool pt_refl_active = g_game_profile == WrvGameProfile::Sora2nd && temporal.pt_refl_active;
+  const bool view_refl = debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_GUIDE)
+      || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_CONE_RAW)
+      || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_FINAL);
+  const bool need_refl = !pt_refl_active && (ReflectionsActive() || view_refl);
   // Every GI row runs the Order-1 SH chain; AO keeps its own slim chain.
   // Toggling a consumer off releases its chain on that lighting draw, so the report drops back to 0 ms and 0 MB. The
-  // t51/t53 bindings were already dropped above; both chains are re-created lazily when the consumer returns.
+  // t51/t52/t53 bindings were already dropped above; the chains are re-created lazily when the consumer returns.
   if (!need_ao) {
     if (state.ao_history[0].texture != nullptr) {
       ReleaseAoChain(state);
@@ -4120,6 +4466,9 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   }
   if (!need_gi) {
     ReleaseShChain(state);
+  }
+  if (!need_refl) {
+    if (state.refl_guide_tex != nullptr) ReleaseReflectionChain(state);
   }
   // M2.8b: turning Sky Lighting off clears the remembered sky on the same draw. The capture itself runs later, at the
   // tonemap, so releasing here cannot race it.
@@ -4158,6 +4507,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   // so leaving these to the `!need_*` case lets a stale true survive a frame where nothing ran.
   state.gi_temporal_active = false;
   state.ao_temporal_active = false;
+  state.refl_temporal_active = false;
   state.isfast_noise_bound = false;
   if (need_ao) {
     ID3D11Device* device = nullptr;
@@ -4174,20 +4524,16 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     ReleaseRawTargets(state);
   }
 
-  // The temporal provider is the add-on's only view onto RTV4 and the loading/resize guards.
-  WrvTemporalInputs temporal = {};
-  if (g_temporal_provider != nullptr && rx_device != nullptr) temporal = g_temporal_provider(rx_device);
-  const bool motion_ok = temporal.motion.handle != 0u && !temporal.guard && temporal.frame != 0u;
-  state.temporal_block =
-      temporal.motion.handle == 0u ? 1u : (temporal.guard ? 2u : (temporal.frame == 0u ? 3u : 0u));
-
   const uint32_t gi_divisor = WrvGiDivisor();
   const uint32_t ao_divisor = WrvAoDivisor();
+  const uint32_t refl_divisor = WrvReflectionDivisor();
 
   bool gi_ready = false;
   bool ao_ready = false;
+  bool refl_ready = false;
   ID3D11ShaderResourceView* gi_view = nullptr;
   ID3D11ShaderResourceView* ao_view = nullptr;
+  ID3D11ShaderResourceView* refl_view = nullptr;
 
   SavedComputeState saved_compute;
   saved_compute.Save(context);
@@ -4239,8 +4585,20 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     }
   }
 
+  if (need_refl) {
+    ID3D11Device* device = nullptr;
+    context->GetDevice(&device);
+    const bool chain_ready = device != nullptr && EnsureReflectionChain(device, context, refl_divisor);
+    if (device != nullptr) device->Release();
+    if (chain_ready) {
+      refl_view = RunReflectionPasses(context, inputs, temporal, motion_ok, refl_divisor);
+      refl_ready = refl_view != nullptr;
+    }
+  }
+
   RunDebugPass(context, inputs, debug_view, gi_raw_view, ao_raw_view, gi_ready ? gi_view : nullptr,
-               ao_ready ? ao_view : nullptr, state.sky_open.srv);
+               ao_ready ? ao_view : nullptr, state.sky_open.srv,
+               state.refl_guide_srv, state.refl_cone_srv, refl_ready ? refl_view : nullptr);
   // Restoring the game's compute bindings also unbinds debug_uav, which the debug texture is about to be bound as t53.
   saved_compute.Restore(context);
 
@@ -4271,6 +4629,9 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   }
   context->PSSetShaderResources(53u, 1u, t53_view != nullptr ? &t53_view : &null_view);
   state.t53_bound = t53_view != nullptr;
+  context->PSSetShaderResources(52u, 1u, refl_ready ? &refl_view : &null_view);
+  state.t52_bound = refl_ready;
+  state.refl_bound_frame = refl_ready;
   // Only a run that reached its final binds may be verified after the draw; every early return above bound nothing.
   state.lighting_passes_this_draw = true;
   // M2.8b: the sky capture at the tonemap requires the depth and colour of a lighting draw from this frame. A gap since
@@ -4295,6 +4656,8 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
           || (g_char_micro_ao >= 0.5f && g_char_micro_ao_strength > 0.f));
   WriteFlag(g_flag_targets.char_ao, (ao_ready && debug_view == 0u && char_ao_active) ? 1.f : 0.f);
   WriteFlag(g_flag_targets.ao_mode, ao_ready ? static_cast<float>(static_cast<uint32_t>(RequestedAoMode())) : 0.f);
+  WriteFlag(g_flag_targets.spec_bound, refl_ready ? 1.f : 0.f);
+  WriteFlag(g_flag_targets.refl_intensity, g_refl_intensity);
   WriteFlag(g_flag_targets.gi_intensity, g_gi_intensity);
   WriteFlag(g_flag_targets.char_gi_strength, g_char_gi_strength);
   WriteFlag(g_flag_targets.char_ambient_replace, (gi_ready && g_char_ambient_replace >= 0.5f)
@@ -4317,12 +4680,14 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
       .frame = state.frame_index,
       .valid = true,
       .t51_gi = gi_ready,
+      .t52_spec = refl_ready,
       .t53_debug = t53_debug,
       .t53_ao = t53_ao,
       .ao_source = ao_source,
       .ao_history_index = state.ao_history_index,
       .debug_bound = (debug_view != 0u && state.debug_srv != nullptr) ? 1.f : 0.f,
       .gi_bound = gi_ready ? 1.f : 0.f,
+      .spec_bound = refl_ready ? 1.f : 0.f,
       .ao_bound = (ao_ready && debug_view == 0u) ? 1.f : 0.f,
       .fill_replace = fill_replace,
   };
@@ -4355,7 +4720,9 @@ inline void OnLightingDraw(reshade::api::command_list* cmd_list) {
   WriteFlag(g_flag_targets.ao_bound, 0.f);
   WriteFlag(g_flag_targets.char_ao, 0.f);
   WriteFlag(g_flag_targets.ao_mode, 0.f);
+  WriteFlag(g_flag_targets.spec_bound, 0.f);
   // No run this frame, so the reflective-surface pass must not replay the previous frame's consumers.
+  state.refl_bound_frame = false;
   state.secondary_lighting.valid = false;
 }
 
@@ -4392,8 +4759,10 @@ inline void OnLightingDrawn(reshade::api::command_list* cmd_list) {
   }
   UnbindGi(context);
   UnbindDebug(context);
+  UnbindSpec(context);
   WriteFlag(g_flag_targets.debug_bound, 0.f);
   WriteFlag(g_flag_targets.gi_bound, 0.f);
+  WriteFlag(g_flag_targets.spec_bound, 0.f);
   WriteFlag(g_flag_targets.fill_replace, 0.f);
   WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
   WriteFlag(g_flag_targets.ao_bound, 0.f);
@@ -4423,17 +4792,24 @@ inline void OnSecondaryLightingDraw(reshade::api::command_list* cmd_list) {
       case 4u: t53_view = state.ao_output.srv; break;
     }
   }
+  ID3D11ShaderResourceView* t52_view = nullptr;
+  if (replay && bind.t52_spec && state.refl_history[state.refl_history_index].texture != nullptr) {
+    t52_view = state.refl_history[state.refl_history_index].srv;
+  }
   if (context != nullptr) {
     ID3D11ShaderResourceView* null_view = nullptr;
     context->PSSetShaderResources(51u, 1u, t51_view != nullptr ? &t51_view : &null_view);
     context->PSSetShaderResources(53u, 1u, t53_view != nullptr ? &t53_view : &null_view);
+    context->PSSetShaderResources(52u, 1u, t52_view != nullptr ? &t52_view : &null_view);
     state.t51_bound = t51_view != nullptr;
     state.t53_bound = t53_view != nullptr;
+    state.t52_bound = t52_view != nullptr;
   }
   WriteFlag(g_flag_targets.gi_bound, t51_view != nullptr ? bind.gi_bound : 0.f);
   WriteFlag(g_flag_targets.fill_replace, t51_view != nullptr ? bind.fill_replace : 0.f);
   WriteFlag(g_flag_targets.debug_bound, (bind.t53_debug && t53_view != nullptr) ? bind.debug_bound : 0.f);
   WriteFlag(g_flag_targets.ao_bound, (bind.t53_ao && t53_view != nullptr) ? bind.ao_bound : 0.f);
+  WriteFlag(g_flag_targets.spec_bound, t52_view != nullptr ? bind.spec_bound : 0.f);
 }
 
 // M2.8b: remembers the sky from the pre-tonemap HDR scene, where the game's own sky has already drawn. The capture and
@@ -4514,16 +4890,19 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   const uint32_t tier = DesiredTier();
   WrvBackendState& state = g_backend;
   if (tier == 0u) {
-    if (state.tier != 0u || state.t53_bound || state.t51_bound) {
-      if (state.t53_bound || state.t51_bound) {
+    if (state.tier != 0u || state.t53_bound || state.t51_bound || state.t52_bound) {
+      if (state.t53_bound || state.t51_bound || state.t52_bound) {
         if (ID3D11DeviceContext* context = GetImmediateContext(cmd_list); context != nullptr) {
           UnbindDebug(context);
           UnbindGi(context);
+          UnbindSpec(context);
         }
       }
       if (state.tier != 0u) ReleaseAll(state);
       state.t53_bound = false;
       state.t51_bound = false;
+      state.t52_bound = false;
+      state.refl_bound_frame = false;
     }
     state.failed_tier = 0u;
     // Returning to Off clears every failure; an unsupported game's reason is re-latched by DesiredTier each draw.
@@ -4539,6 +4918,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     WriteFlag(g_flag_targets.ao_bound, 0.f);
     WriteFlag(g_flag_targets.char_ao, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
+    WriteFlag(g_flag_targets.spec_bound, 0.f);
     return;
   }
   ID3D11DeviceContext* context = GetImmediateContext(cmd_list);
@@ -4553,6 +4933,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   if (state.tier != 0u && state.tier != tier) {
     UnbindDebug(context);
     UnbindGi(context);
+    UnbindSpec(context);
   }
   const bool resources_ready = EnsureWorldResources(device, context, tier);
   if (!resources_ready) {
@@ -4625,6 +5006,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
       && (state.screen_w != render.depth_w || state.screen_h != render.depth_h || state.radiance_tex == nullptr)) {
     UnbindDebug(context);
     UnbindGi(context);
+    UnbindSpec(context);
     CreateScreenResources(device, context, render.depth_w, render.depth_h);
     UploadClipmapConstants(context);
   }
@@ -4846,6 +5228,13 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.sky_captured = state.sky_captured_frame == state.frame_index;
   g_runtime_stats.sky_skip_reason = state.sky_skip_reason;
   g_runtime_stats.sky_resets = state.sky_reset_count;
+  g_runtime_stats.reflections_active = state.refl_guide_tex != nullptr;
+  g_runtime_stats.reflections_bound = state.refl_bound_frame;
+  g_runtime_stats.reflections_temporal_active = state.refl_temporal_active;
+  g_runtime_stats.refl_divisor = WrvReflectionDivisor();
+  g_runtime_stats.refl_env_face = state.refl_env_face;
+  g_runtime_stats.refl_env_levels = state.refl_env_levels;
+  g_runtime_stats.refl_bytes = state.refl_bytes;
   g_runtime_stats.foliage_exclusion = g_ao_exclude_foliage >= 0.5f;
   g_runtime_stats.foliage_pairs = static_cast<uint32_t>(state.foliage_draw_pairs.size());
   g_runtime_stats.foliage_ambiguous = state.foliage_ambiguous_pairs;
@@ -5014,16 +5403,18 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   capture::OnPresent(queue, swapchain, state.recapture_wave_active || state.recapture_pending,
                      internal::g_render.frame);
   if (DesiredTier() == 0u) {
-    if ((state.t53_bound || state.t51_bound) && queue != nullptr) {
+    if ((state.t53_bound || state.t51_bound || state.t52_bound) && queue != nullptr) {
       if (auto* immediate = queue->get_immediate_command_list(); immediate != nullptr) {
         auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(immediate->get_native()));  // NOLINT(performance-no-int-to-ptr)
         if (context != nullptr) {
           UnbindDebug(context);
           UnbindGi(context);
+          UnbindSpec(context);
         }
       }
       state.t53_bound = false;
       state.t51_bound = false;
+      state.t52_bound = false;
     }
     if (state.tier != 0u) ReleaseAll(state);
     state.failed_tier = 0u;
@@ -5035,6 +5426,8 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     WriteFlag(g_flag_targets.ao_bound, 0.f);
     WriteFlag(g_flag_targets.char_ao, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
+    WriteFlag(g_flag_targets.spec_bound, 0.f);
+    state.refl_bound_frame = false;
     read_cpu_rows();
     UpdateSpikeRecorder(state, present_begin);
     profiler_inputs.cpu_us[static_cast<size_t>(profiler::WrvCpuRow::PRESENT_WORK)] = state.spike_last_present_us;
@@ -5052,6 +5445,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   if (context != nullptr) {
     UnbindGi(context);
     UnbindDebug(context);
+    UnbindSpec(context);
   }
   if (context != nullptr && state.tier != 0u) {
     // The lamp poll is timed separately because it is the one present cost the spike recorder must be able to attribute
@@ -5087,6 +5481,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   WriteFlag(g_flag_targets.ao_bound, 0.f);
   WriteFlag(g_flag_targets.char_ao, 0.f);
   WriteFlag(g_flag_targets.ao_mode, 0.f);
+  WriteFlag(g_flag_targets.spec_bound, 0.f);
 }
 
 }  // namespace backend

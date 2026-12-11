@@ -1293,6 +1293,13 @@ inline void PublishSnapshot() {
     census.wrv_sky_captured = g_runtime_stats.sky_captured;
     census.wrv_sky_skip_reason = g_runtime_stats.sky_skip_reason;
     census.wrv_sky_resets = g_runtime_stats.sky_resets;
+    census.wrv_refl_active = g_runtime_stats.reflections_active;
+    census.wrv_refl_bound = g_runtime_stats.reflections_bound;
+    census.wrv_refl_temporal_active = g_runtime_stats.reflections_temporal_active;
+    census.wrv_refl_divisor = g_runtime_stats.refl_divisor;
+    census.wrv_refl_env_face = g_runtime_stats.refl_env_face;
+    census.wrv_refl_env_levels = g_runtime_stats.refl_env_levels;
+    census.wrv_refl_bytes = g_runtime_stats.refl_bytes;
     census.wrv_foliage_exclusion = g_runtime_stats.foliage_exclusion;
     census.wrv_foliage_pairs = g_runtime_stats.foliage_pairs;
     census.wrv_foliage_ambiguous = g_runtime_stats.foliage_ambiguous;
@@ -1836,6 +1843,29 @@ inline void CopyReportToClipboard(const char* game) {
                         census.wrv_sky_skip_reason.c_str(), g_sky_light_strength, g_sky_light_saturation,
                         g_sky_light_replace, g_sky_fallback >= 0.5f ? "on" : "off", g_sky_fallback_strength,
                         g_sky_occlusion, census.wrv_sky_resets);
+    // M3.1 reflections: the environment cube shape the Falcom cone angle is built from, the trace resolution actually
+    // allocated, and the settings the guide, cone and resolve consumed.
+    const char* refl_trace =
+        census.wrv_refl_divisor == 1u ? "full" : (census.wrv_refl_divisor == 2u ? "half" : "quarter");
+    const char* refl_miss = g_refl_miss_fallback < 0.5f ? "sky+env"
+        : (g_refl_miss_fallback < 1.5f ? "env" : (g_refl_miss_fallback < 2.5f ? "sky" : "black"));
+    text += std::format("[wrv_reflections]\n  on={} bound={} temporal={} trace={} env_face={} env_levels={} "
+                        "vram_mb={:.2f}\n"
+                        "  roughness={:.2f}/{:.2f} threshold={:.3f} fallback={:.2f}/{:.2f} apply={}/{}/{} miss={} "
+                        "miss_strength={:.2f} intensity={:.2f}\n"
+                        "  cone_steps={:.0f} step_scale={:.2f} start={:.2f} min_aperture={:.2f}deg aperture={:.2f} "
+                        "max_distance={:.2f}x cutoff={:.2f} leak={:.2f}\n"
+                        "  temporal_strength={:.2f} clamp={:.2f} mirror_sharpness={:.2f}\n",
+                        census.wrv_refl_active ? "on" : "off", census.wrv_refl_bound ? "yes" : "no",
+                        census.wrv_refl_temporal_active ? "yes" : "no", refl_trace, census.wrv_refl_env_face,
+                        census.wrv_refl_env_levels, static_cast<double>(census.wrv_refl_bytes) / (1024.0 * 1024.0),
+                        g_refl_roughness_scale, g_refl_roughness_curve, g_refl_mirror_threshold,
+                        g_refl_fallback_start, g_refl_fallback_width,
+                        g_refl_apply_surfaces >= 0.5f ? 1 : 0, g_refl_apply_crystal >= 0.5f ? 1 : 0,
+                        g_refl_apply_planar >= 0.5f ? 1 : 0, refl_miss, g_refl_miss_strength, g_refl_intensity,
+                        g_refl_max_steps, g_refl_step_scale, g_refl_start_offset, g_refl_min_aperture_degrees,
+                        g_refl_aperture_scale, g_refl_max_distance, g_refl_opacity_cutoff, g_refl_leak_bias,
+                        g_refl_temporal_strength, g_refl_temporal_clamp, g_refl_mirror_sharpness);
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"

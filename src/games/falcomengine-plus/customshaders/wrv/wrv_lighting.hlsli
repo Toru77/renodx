@@ -1,7 +1,6 @@
-// WRV M2 consumer maths shared by Kai's two screen-space lighting passes: the main deferred pass
-// (games/kai/lighting/lighting_0x430ED091) and the reflective-surface pass that relights the pixels the main pass leaves
-// alone (games/kai/lighting/lighting2_0xDC173E86). Both read the add-on's t53 macro AO and t51 diffuse GI.
-// Included after shared.h and the scene cbuffer (shader_injection_data, viewInv_g, resolutionScaling_g).
+// WRV consumer maths shared by the lighting shaders: macro AO and diffuse GI (Kai's two screen-space passes and the Sora
+// passes) and the M3.1 specular reflection replacement (all five). Included after shared.h and the scene cbuffer
+// (shader_injection_data, viewInv_g, resolutionScaling_g, samPoint_s).
 #ifndef WRV_LIGHTING_HLSLI
 #define WRV_LIGHTING_HLSLI
 
@@ -37,6 +36,15 @@ float WrvDiffuseGi(inout float3 ambient, float3 world_pos, float2 pixel, Texture
   const float coverage = saturate(giSample.a);
   ambient = ambient * lerp(1.0, 1.0 - shader_injection_data.wrv_probe_replace * coverage, fade) + gi * fade;
   return 1.0 - saturate(shader_injection_data.wrv_fill_replace * coverage * fade);
+}
+
+// M3.1 specular reflections: replace the value the game's cube/DynCube path produced with the traced result where the
+// guide has coverage, before the game's own post-sample shaping. The bound flag keeps Off bit-identical; the game's own
+// CORTAO specular occlusion and post-sample shaping still run on the game sample the coverage leaves in place.
+float3 WrvSpecularReflection(float3 game_sample, float2 uv, Texture2D<float4> spec_tex) {
+  if (shader_injection_data.wrv_spec_bound < 0.5f) return game_sample;
+  const float4 spec = spec_tex.SampleLevel(samPoint_s, uv, 0);
+  return lerp(game_sample, spec.rgb * shader_injection_data.wrv_refl_intensity, saturate(spec.a));
 }
 
 #endif

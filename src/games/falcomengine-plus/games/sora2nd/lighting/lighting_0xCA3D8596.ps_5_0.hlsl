@@ -205,6 +205,9 @@ Texture2D<float4> wrvDebugTex : register(t53);
 // WRV M2: t51 is the fused diffuse GI (rgba16_float, depth size): .rgb is the GI and .a the share of the hemisphere the
 // GI trace hit. Bound while wrv_gi_bound.
 Texture2D<float4> wrvGiTex : register(t51);
+// WRV M3.1: t52 is the resolved specular reflection (rgb radiance, a coverage). Bound while wrv_spec_bound, except
+// while path-traced reflections are active (pt_refl_override), which replace this site instead.
+Texture2D<float4> wrvSpecTex : register(t52);
 // t47 is the path-traced diffuse GI (rgba16f, depth size; world/pt): rgb irradiance, a = valid. Bound while pt_gi_bound.
 Texture2D<float4> ptGiTexture : register(t47);
 // t42 is the PT world-traced sun visibility for game-lit pixels: rgb = foliage tint, a = RT visibility (negative = unknown).
@@ -219,6 +222,7 @@ Texture2D<float4> ptReflTexture : register(t48);
 #include "../../../customshaders/shadows/shadows_common.hlsli"
 #include "../../../customshaders/shadows/extended_point_shadows.hlsli"
 #include "../../../customshaders/wrv/wrv_character.hlsli"
+#include "../../../customshaders/wrv/wrv_lighting.hlsli"
 // b9 / t41 / t43: Extended Shadows cube shadows for the point-light loops (extended_shadows_diag.hpp OnLightingDraw),
 // bound while ext_point_shadow_bound is set: CubeLightConstants, the merged static + dynamic D16 cube depth array
 // (slice = light slot * 6 + face, dynamic layer offset by the Local Light Budget * 6) and the per-frame t11 record index
@@ -1238,6 +1242,8 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
       dynCubeReflActive = true;
     }
     if (!dynCubeReflResolveActive) {
+      // WRV M3.1: replace the cube/planar sample here; the game's own SSR below still layers on top of it.
+      r21.xyz = WrvSpecularReflection(r21.xyz, v1.xy, wrvSpecTex);
       // ── Existing vanilla/custom SSR eligibility + blend (kept when no new SSR/force path) ──
       r8.z = (int)r1.z & 2;
       bool ssrVanillaElig = (r8.z != 0) && shader_injection_data.pt_refl_override < 0.5f;
@@ -1266,6 +1272,8 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
             dynCubeResolvedA, dynCubeReflSrc, dynCubeUnusedVanillaWA);
         r21.xyz = dynCubeResolvedA;
       }
+      // WRV M3.1: DynCube branch keeps the post-resolve placement; M3.5 owns the DynCube + WRV interaction.
+      r21.xyz = WrvSpecularReflection(r21.xyz, v1.xy, wrvSpecTex);
     }
     if (shader_injection_data.pt_refl_bound > 0.5f && r6.w == 0) {
       const float4 ptRefl = ptReflTexture.SampleLevel(samPoint_s, v1.xy, 0);
@@ -1340,6 +1348,8 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
       dynCubeReflDir = dynCubeSampleFinalB;
       dynCubeReflActive = true;
       if (!dynCubeReflResolveActive) {
+        // WRV M3.1: replace the cube/planar sample here; the game's own SSR below still layers on top of it.
+        r21.xyz = WrvSpecularReflection(r21.xyz, v1.xy, wrvSpecTex);
         // ── Existing vanilla/custom SSR eligibility + blend (site 2, kept when no new SSR/force path) ──
         r5.y = (int)r1.z & 2;
         bool ssrVanillaElig2 = (r5.y != 0) && shader_injection_data.pt_refl_override < 0.5f;
@@ -1367,6 +1377,8 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
             dynCubeResolvedB, dynCubeReflSrc, dynCubeUnusedVanillaWB);
           r21.xyz = dynCubeResolvedB;
         }
+        // WRV M3.1: DynCube branch keeps the post-resolve placement; M3.5 owns the DynCube + WRV interaction.
+        r21.xyz = WrvSpecularReflection(r21.xyz, v1.xy, wrvSpecTex);
       }
       if (shader_injection_data.pt_refl_bound > 0.5f) {
         const float4 ptRefl = ptReflTexture.SampleLevel(samPoint_s, v1.xy, 0);

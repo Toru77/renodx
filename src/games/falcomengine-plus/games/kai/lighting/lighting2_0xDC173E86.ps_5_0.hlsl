@@ -217,6 +217,8 @@ Texture2D<float4> wrvDebugTex : register(t53);
 // WRV M2: t51 is the fused diffuse GI (rgba16_float, depth size): .rgb is the GI and .a the share of the hemisphere the
 // GI trace hit. Bound while wrv_gi_bound.
 Texture2D<float4> wrvGiTex : register(t51);
+// WRV M3.1: t52 is the resolved specular reflection (rgb radiance, a coverage). Bound while wrv_spec_bound.
+Texture2D<float4> wrvSpecTex : register(t52);
 
 #include "../../../shared.h"
 #include "../../../customshaders/wrv/wrv_lighting.hlsli"
@@ -642,6 +644,8 @@ void main(
       r5.y = max((float)envLevels - 1.0, 0.0) * r18.z;
       r19.xyz = texEnvMap_g.SampleLevel(SmplCube_s, r20.xyz, r5.y).xyz;
     }
+    // WRV M3.1: replace the cube/planar sample here; the game's own SSR below still layers on top of it.
+    r19.xyz = WrvSpecularReflection(r19.xyz, v1.xy, wrvSpecTex);
     r20.xyz = -r19.xyz + r15.xyz;
     r20.xyz = r15.www * r20.xyz + r19.xyz;
     r19.xyz = r1.xxx ? r20.xyz : r19.xyz;
@@ -695,6 +699,9 @@ void main(
       r19.xyz = float3(1,-1,-1) * r19.xyz;
       r2.x = max((float)envLevels2 - 1.0, 0.0) * r2.x;
       r19.xyz = texEnvMap_g.SampleLevel(SmplCube_s, r19.xyz, r2.x).xyz;
+      // WRV M3.1: only the reflection tap changes, before the game's SSR blend below; r17 next is the crystal
+      // refraction and keeps the game's cube.
+      r19.xyz = WrvSpecularReflection(r19.xyz, v1.xy, wrvSpecTex);
       r15.xyz = -r19.xyz + r15.xyz;
       r15.xyz = r15.www * r15.xyz + r19.xyz;
       r15.xyz = r1.xxx ? r15.xyz : r19.xyz;

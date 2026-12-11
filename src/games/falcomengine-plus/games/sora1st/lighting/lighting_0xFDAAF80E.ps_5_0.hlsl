@@ -221,11 +221,14 @@ Texture2D<float4> wrvDebugTex : register(t53);
 // WRV M2: t51 is the fused diffuse GI (rgba16_float, depth size): .rgb is the GI and .a the share of the hemisphere the
 // GI trace hit. Bound while wrv_gi_bound.
 Texture2D<float4> wrvGiTex : register(t51);
+// WRV M3.1: t52 is the resolved specular reflection (rgb radiance, a coverage). Bound while wrv_spec_bound.
+Texture2D<float4> wrvSpecTex : register(t52);
 
 #include "../../../shared.h"
 #include "../../../customshaders/shadows/shadows_common.hlsli"
 #include "../../../customshaders/shadows/extended_point_shadows.hlsli"
 #include "../../../customshaders/wrv/wrv_character.hlsli"
+#include "../../../customshaders/wrv/wrv_lighting.hlsli"
 // b9 / t41 / t43: Extended Shadows cube shadows for the point-light loops (extended_shadows_diag.hpp OnLightingDraw),
 // bound while ext_point_shadow_bound is set: CubeLightConstants, the merged static + dynamic D16 cube depth array
 // (slice = light slot * 6 + face, dynamic layer offset by the Local Light Budget * 6) and the per-frame t11 record index
@@ -993,6 +996,8 @@ void main(
       dynCubeReflActive = true;
     }
     if (!dynCubeReflResolveActive) {
+      // WRV M3.1: replace the cube/planar sample here; the game's own SSR below still layers on top of it.
+      r17.xyz = WrvSpecularReflection(r17.xyz, v1.xy, wrvSpecTex);
       // ── Existing vanilla SSR eligibility + blend (kept when no new SSR/force path) ──
       r8.w = (int)r1.z & 2;
       bool ssrVanillaElig = (r8.w != 0);
@@ -1036,6 +1041,8 @@ void main(
             dynCubeResolvedAGame, dynCubeReflSrc, dynCubeUnusedVanillaWAGame);
         r17.xyz = dynCubeResolvedAGame;
       }
+      // WRV M3.1: DynCube branch keeps the post-resolve placement; M3.5 owns the DynCube + WRV interaction.
+      r17.xyz = WrvSpecularReflection(r17.xyz, v1.xy, wrvSpecTex);
     }
     r8.w = cmp(0 < r2.x);
     r11.w = 1 + -abs(r6.z);
@@ -1101,6 +1108,8 @@ void main(
       dynCubeReflDir = dynCubeSampleFinalB;
       dynCubeReflActive = true;
       if (!dynCubeReflResolveActive) {
+        // WRV M3.1: replace the cube/planar sample here; the game's own SSR below still layers on top of it.
+        r17.xyz = WrvSpecularReflection(r17.xyz, v1.xy, wrvSpecTex);
         // ── Existing vanilla SSR eligibility + blend (site 2, kept when no new SSR/force path) ──
         r2.x = (int)r1.z & 2;
         bool ssrVanillaElig2 = (r2.x != 0);
@@ -1142,6 +1151,8 @@ void main(
             dynCubeResolvedBGame, dynCubeReflSrc, dynCubeUnusedVanillaWBGame);
           r17.xyz = dynCubeResolvedBGame;
         }
+        // WRV M3.1: DynCube branch keeps the post-resolve placement; M3.5 owns the DynCube + WRV interaction.
+        r17.xyz = WrvSpecularReflection(r17.xyz, v1.xy, wrvSpecTex);
       }
       // Transmission/refraction tap (game-original): r15 is the refracted direction,
       // not the reflection vector, so it keeps the vanilla cubemap source with the

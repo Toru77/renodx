@@ -2,7 +2,8 @@
 //
 // Renders every debug mode into wrv_debug_tex at the internal render resolution (depth_w x depth_h):
 //   Voxel Albedo, Voxel Normal, Cascade ID, Voxel Radiance, Aniso Mip, Raymarch Volume,
-//   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility, Sky Light.
+//   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility, Sky Light, Reflection Guide, Reflection Cone Raw,
+//   Reflection Final.
 // A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = decaying clipmap) and paints
 // the eight azimuth sectors, so real behind-camera voxel coverage is visible without any CPU readback.
 //
@@ -12,8 +13,8 @@
 // composite over the debug image by design because they draw after t53; kSoraTonemapHash stays untouched.
 //
 // Inputs: t0 tier, t1 normal, t3 depth, t4 screen radiance, t5 octant mask, t6 raw GI, t7 raw AO/sky openness,
-// t8 denoised GI, t9 denoised AO/sky, t10..t15 face radiance, b0 cb_scene, b11 WrvClipmap,
-// b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
+// t8 denoised GI, t9 denoised AO/sky, t10..t15 face radiance, t16 reflection guide, t17 reflection cone,
+// t18 reflection final, b0 cb_scene, b11 WrvClipmap, b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
 
 #include "wrv_common.hlsli"
 
@@ -27,6 +28,9 @@ Texture2D<float4> g_wrv_gi_raw : register(t6);
 Texture2D<float4> g_wrv_debug_aux : register(t7);
 Texture2D<float4> g_wrv_gi : register(t8);
 Texture2D<float4> g_wrv_ao_sky : register(t9);
+Texture2D<float4> g_wrv_refl_guide : register(t16);
+Texture2D<float4> g_wrv_refl_cone : register(t17);
+Texture2D<float4> g_wrv_refl_final : register(t18);
 RWTexture2D<float4> g_wrv_debug : register(u0);
 
 cbuffer cb_scene : register(b0)
@@ -173,6 +177,35 @@ void main(uint2 p : SV_DispatchThreadID)
         value =
             g_wrv_ao_sky.Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0)).ggg;
       }
+    }
+    const float3 debug_color = WrvDebugCondition(value, view);
+    g_wrv_debug[p] = float4(max(debug_color, 0.0), 1.0);
+    return;
+  }
+
+  // M3.1 views 12..14 read the reflection chain directly: the guide, the trace-resolution cone result and the resolved
+  // full-resolution image.
+  if (view >= 12u) {
+    float3 value = 0.0;
+    if (view == 12u) {
+      const float4 guide = g_wrv_refl_guide.Load(int3(p, 0));
+      const uint site = (uint)round(guide.y * 255.0);
+      float3 site_color = float3(0.2, 0.2, 0.2);
+      if (site == 1u) site_color = float3(0.2, 0.5, 1.0);
+      else if (site == 2u) site_color = float3(1.0, 0.3, 0.9);
+      else if (site == 3u) site_color = float3(1.0, 0.8, 0.2);
+      else if (site == 4u) site_color = float3(0.2, 0.9, 0.9);
+      value = site_color * (0.25 + 0.75 * saturate(guide.x)) * saturate(guide.z);
+    } else if (view == 13u) {
+      uint source_w = 0u;
+      uint source_h = 0u;
+      g_wrv_refl_cone.GetDimensions(source_w, source_h);
+      if (source_w != 0u) {
+        value = g_wrv_refl_cone.Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0)).rgb;
+      }
+    } else {
+      const float4 final_value = g_wrv_refl_final.Load(int3(p, 0));
+      value = final_value.rgb * saturate(final_value.a);
     }
     const float3 debug_color = WrvDebugCondition(value, view);
     g_wrv_debug[p] = float4(max(debug_color, 0.0), 1.0);

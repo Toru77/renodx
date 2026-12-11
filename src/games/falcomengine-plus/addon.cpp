@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2026
  * SPDX-License-Identifier: MIT
  */
@@ -17898,6 +17898,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           .fill_replace = &shader_injection.wrv_fill_replace,
           .max_reach = &shader_injection.wrv_max_reach_m,
           .ao_foliage_value = &shader_injection.wrv_ao_foliage_value,
+          .spec_bound = &shader_injection.wrv_spec_bound,
+          .refl_intensity = &shader_injection.wrv_refl_intensity,
       });
       // WRV M2 temporal inputs: the validated RTV4 motion view plus the add-on's loading-wipe and resize guards. The
       // provider runs inside the lighting draw hook, where ListenMotion's decisive inputs (UpdateRtMotion) are valid.
@@ -17919,6 +17921,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                     : reshade::api::resource_view{0u},
                 .frame = dd->frame_index,
                 .guard = dd->dyncube_loadingWipePending || dd->frame_index < dd->resize_guard_until_frame,
+                .pt_refl_active = PtReflectionOverride(),
             };
           });
       reshade::register_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
@@ -19041,6 +19044,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     const auto wrv_char_micro_ao_row_enabled = [wrv_char_ao_row_enabled]() {
       return wrv_char_ao_row_enabled() && falcom_wrv::g_char_micro_ao >= 0.5f;
     };
+    // M3.1: every reflection row except the master switch belongs to WRV Reflections.
+    const auto wrv_refl_row_enabled = []() { return falcom_wrv::g_reflections >= 0.5f; };
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvQuality",
         .binding = &falcom_wrv::g_quality,
@@ -20676,18 +20681,359 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .is_visible = wrv_advanced,
     });
     settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflectionsPlaceholder",
-        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
-        .can_reset = false,
-        .label = "Reflections",
-        .section = "Reflections",
-        .on_draw = []() {
-          ImGui::BeginDisabled();
-          ImGui::TextWrapped("WRV specular reflections arrive in a later milestone.");
-          ImGui::EndDisabled();
-          return false;
-        },
+        .key = "WrvReflections",
+        .binding = &falcom_wrv::g_reflections,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "WRV Reflections",
+        .section = "WRV Reflections",
+        .tooltip = "Replaces the game's environment-cube specular at cube and crystal reflection sites with a specular "
+                   "cone traced through the WRV clipmap, resolved to a full-resolution t52 image. Off leaves every "
+                   "lighting shader bit-identical. Planar mirrors, crystal refraction and characters keep their game "
+                   "samples.",
+        .labels = {"Off", "On"},
         .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflIntensity",
+        .binding = &falcom_wrv::g_refl_intensity,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Reflection Intensity",
+        .section = "WRV Reflections",
+        .tooltip = "Scales the traced reflected light before it replaces the game's cube sample.",
+        .min = 0.f,
+        .max = 2.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflRoughnessScale",
+        .binding = &falcom_wrv::g_refl_roughness_scale,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Roughness Scale",
+        .section = "WRV Reflections",
+        .tooltip = "Multiplies the game's mip fraction. 1.0 is Falcom: the cone blurs exactly like the environment "
+                   "cube. Below 1 is sharper, above 1 blurrier.",
+        .min = 0.f,
+        .max = 3.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflRoughnessCurve",
+        .binding = &falcom_wrv::g_refl_roughness_curve,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Roughness Curve",
+        .section = "WRV Reflections",
+        .tooltip = "Exponent on the mip fraction: above 1 keeps more surfaces near-mirror, below 1 pushes mid-gloss "
+                   "toward rough. 1.0 is Falcom.",
+        .min = 0.25f,
+        .max = 4.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflMirrorThreshold",
+        .binding = &falcom_wrv::g_refl_mirror_threshold,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.f,
+        .label = "Mirror Threshold",
+        .section = "WRV Reflections",
+        .tooltip = "Mip fractions below this become perfect mirrors; the rest of the range is rescaled so no surface "
+                   "takes a brightness step. 0 is Falcom.",
+        .min = 0.f,
+        .max = 0.3f,
+        .format = "%.3f",
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflFallbackStart",
+        .binding = &falcom_wrv::g_refl_fallback_start,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.85f,
+        .label = "Rough Fallback Start",
+        .section = "WRV Reflections",
+        .tooltip = "Above this tuned roughness the WRV result fades back to the game's cube, whose rough blur is "
+                   "already right and cheaper.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflFallbackWidth",
+        .binding = &falcom_wrv::g_refl_fallback_width,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.10f,
+        .label = "Rough Fallback Width",
+        .section = "WRV Reflections",
+        .tooltip = "Width of the fade from the WRV result to the game's cube after Rough Fallback Start.",
+        .min = 0.01f,
+        .max = 0.5f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflApplySurfaces",
+        .binding = &falcom_wrv::g_refl_apply_surfaces,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Apply to Surfaces",
+        .section = "WRV Reflections",
+        .tooltip = "Path A cube sites (material flag 4, not the planar mirror).",
+        .labels = {"Off", "On"},
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflApplyCrystal",
+        .binding = &falcom_wrv::g_refl_apply_crystal,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Apply to Crystal",
+        .section = "WRV Reflections",
+        .tooltip = "Crystal reflection taps (material flag 8 without flag 4). Crystal refraction keeps the game's cube.",
+        .labels = {"Off", "On"},
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflApplyPlanar",
+        .binding = &falcom_wrv::g_refl_apply_planar,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "Override Planar Mirrors",
+        .section = "WRV Reflections",
+        .tooltip = "Lets WRV replace the game's real planar mirror render (material flag 32). Off keeps texMirror_g.",
+        .labels = {"Off", "On"},
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflMissFallback",
+        .binding = &falcom_wrv::g_refl_miss_fallback,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Miss Fallback",
+        .section = "WRV Reflections",
+        .tooltip = "What fills a ray or cone that does not reach full opacity: the remembered sky, the environment cube "
+                   "at the Falcom-matched mip, both blended by sky confidence, or black.",
+        .labels = {"Sky + Env cube", "Env cube only", "Sky only", "Black"},
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflMissStrength",
+        .binding = &falcom_wrv::g_refl_miss_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Miss Fallback Strength",
+        .section = "WRV Reflections",
+        .tooltip = "Brightness of the miss fallback.",
+        .min = 0.f,
+        .max = 2.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflTraceResolution",
+        .binding = &falcom_wrv::g_refl_trace_resolution,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Trace Resolution",
+        .section = "WRV Reflections",
+        .tooltip = "Resolution of the cone trace. The resolve always writes the full internal resolution.",
+        .labels = {"Full", "Half", "Quarter"},
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflConeMaxSteps",
+        .binding = &falcom_wrv::g_refl_max_steps,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 64.f,
+        .label = "Cone Max Steps",
+        .section = "WRV Reflections",
+        .tooltip = "Longer or more accurate cones versus cost.",
+        .min = 8.f,
+        .max = 256.f,
+        .format = "%d",
+        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflConeStepScale",
+        .binding = &falcom_wrv::g_refl_step_scale,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Cone Step Scale",
+        .section = "WRV Reflections",
+        .tooltip = "Step length relative to the cone width. Smaller is more accurate and more leak-proof but slower.",
+        .min = 0.25f,
+        .max = 3.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflConeStartOffset",
+        .binding = &falcom_wrv::g_refl_start_offset,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.5f,
+        .label = "Cone Start Offset",
+        .section = "WRV Reflections",
+        .tooltip = "Cone origin offset along the surface normal, in cascade-0 voxels: self-occlusion versus contact gap.",
+        .min = 0.25f,
+        .max = 4.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflConeMinAperture",
+        .binding = &falcom_wrv::g_refl_min_aperture_degrees,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.5f,
+        .label = "Cone Min Aperture",
+        .section = "WRV Reflections",
+        .tooltip = "Sharpest cone, i.e. how sharp off-screen mirrors get; the clipmap voxel size still limits detail.",
+        .min = 0.2f,
+        .max = 10.f,
+        .format = "%.2f deg",
+        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflConeApertureScale",
+        .binding = &falcom_wrv::g_refl_aperture_scale,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Cone Aperture Scale",
+        .section = "WRV Reflections",
+        .tooltip = "Widens or narrows every cone on top of the Falcom-matched mapping.",
+        .min = 0.25f,
+        .max = 3.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflConeMaxDistance",
+        .binding = &falcom_wrv::g_refl_max_distance,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Cone Max Distance",
+        .section = "WRV Reflections",
+        .tooltip = "Distance after which the cone stops and takes the miss fallback, as a fraction of the guaranteed "
+                   "clipmap reach (never less than 1 m).",
+        .min = 0.05f,
+        .max = 1.f,
+        .format = "%.2f x reach",
+        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflOpacityCutoff",
+        .binding = &falcom_wrv::g_refl_opacity_cutoff,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.95f,
+        .label = "Cone Opacity Cutoff",
+        .section = "WRV Reflections",
+        .tooltip = "Opacity at which a cone counts as a hit and stops marching.",
+        .min = 0.5f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflLeakBias",
+        .binding = &falcom_wrv::g_refl_leak_bias,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Cone Leak Bias",
+        .section = "WRV Reflections",
+        .tooltip = "Opacity boost against thin-wall leaks.",
+        .min = 0.5f,
+        .max = 3.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflTemporalStrength",
+        .binding = &falcom_wrv::g_refl_temporal_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.95f,
+        .label = "Temporal Strength",
+        .section = "WRV Reflections",
+        .tooltip = "History weight of the simple reflection denoiser: higher is smoother and ghosts more.",
+        .min = 0.f,
+        .max = 0.99f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflTemporalClamp",
+        .binding = &falcom_wrv::g_refl_temporal_clamp,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Temporal Clamp",
+        .section = "WRV Reflections",
+        .tooltip = "Neighbourhood clamp width in standard deviations: wider accepts more history and ghosts more.",
+        .min = 0.5f,
+        .max = 3.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflMirrorSharpness",
+        .binding = &falcom_wrv::g_refl_mirror_sharpness,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Mirror Sharpness",
+        .section = "WRV Reflections",
+        .tooltip = "Removes the spatial and temporal filtering as roughness approaches 0, keeping mirrors sharp.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
     });
   }
   falcom_world::Use(fdw_reason, IsSora2nd());

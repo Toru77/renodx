@@ -54,7 +54,10 @@ enum class WrvDebugView : uint8_t {
   AO_DENOISED = 9,
   SKY_VISIBILITY = 10,
   SKY_LIGHT = 11,
-  COUNT = 12,
+  REFLECTION_GUIDE = 12,
+  REFLECTION_CONE_RAW = 13,
+  REFLECTION_FINAL = 14,
+  COUNT = 15,
 };
 
 // M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade. Custom stores up to eight
@@ -152,6 +155,20 @@ struct alignas(16) WrvGiShTemporalCb {
 };
 static_assert(sizeof(WrvGiShTemporalCb) == 64u, "WrvGiShTemporalCb mirrors cbuffer WrvGiShTemporal at b10");
 
+// b10 WrvReflection: the M3.1 guide, cone and resolve. Mirrored by wrv_reflection_common.hlsli.
+struct alignas(16) WrvReflectionCb {
+  uint32_t dims[4];       // x trace_w, y trace_h, z full_w, w full_h
+  uint32_t flags[4];      // x profile, y depth inverted, z trace divisor, w history valid
+  float cone[4];          // x max steps, y step scale, z start offset (voxels), w opacity cutoff
+  float miss[4];          // x miss fallback, y strength, z env cube face texels, w env cube mip count
+  float denoise[4];       // x temporal strength, y clamp sigma, z mirror sharpness, w leak bias
+  float roughness[4];     // x roughness scale, y roughness curve, z mirror threshold, w aperture scale
+  float trace[4];         // x min aperture (radians), y max distance (m)
+  float apply[4];         // x surfaces, y crystal, z planar mirrors, w reserved water
+  float fallback[4];      // x rough fallback start, y rough fallback width
+};
+static_assert(sizeof(WrvReflectionCb) == 144u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
+
 // WrvShCb.flags.x bits. Mirrored by wrv_gi_sh_common.hlsli.
 inline constexpr uint32_t kWrvShFlagLumaL1 = 1u << 0u;
 inline constexpr uint32_t kWrvShFlagDownsampleMask = 0x6u;      // bits 1..2: 0 average, 1 min depth, 2 max depth
@@ -207,6 +224,34 @@ inline float g_sky_light_replace = 0.5f;
 inline float g_sky_fallback = 1.f;
 inline float g_sky_fallback_strength = 1.f;
 inline float g_sky_occlusion = 2.f;
+// M3.1 WRV specular reflections. Defaults are the Falcom-matched mapping (Scale 1, Curve 1, Threshold 0); the cone
+// blurs exactly like the game's environment cube until the user changes them.
+inline float g_reflections = 0.f;
+inline float g_refl_intensity = 1.f;
+inline float g_refl_roughness_scale = 1.f;
+inline float g_refl_roughness_curve = 1.f;
+inline float g_refl_mirror_threshold = 0.f;
+inline float g_refl_fallback_start = 0.85f;
+inline float g_refl_fallback_width = 0.10f;
+inline float g_refl_apply_surfaces = 1.f;
+inline float g_refl_apply_crystal = 1.f;
+inline float g_refl_apply_planar = 0.f;
+// 0 Sky + Env cube, 1 Env cube only, 2 Sky only, 3 Black.
+inline float g_refl_miss_fallback = 0.f;
+inline float g_refl_miss_strength = 1.f;
+// 0 Full, 1 Half, 2 Quarter.
+inline float g_refl_trace_resolution = 1.f;
+inline float g_refl_max_steps = 64.f;
+inline float g_refl_step_scale = 1.f;
+inline float g_refl_start_offset = 1.5f;
+inline float g_refl_min_aperture_degrees = 1.5f;
+inline float g_refl_aperture_scale = 1.f;
+inline float g_refl_max_distance = 1.f;  // fraction of the guaranteed clipmap reach
+inline float g_refl_opacity_cutoff = 0.95f;
+inline float g_refl_leak_bias = 1.f;
+inline float g_refl_temporal_strength = 0.95f;
+inline float g_refl_temporal_clamp = 1.f;
+inline float g_refl_mirror_sharpness = 1.f;
 inline float g_char_gi_strength = 0.75f;
 // M2.7c character ambient replace: the estimated probe-ambient share a character colour loses before the bounce is added,
 // so characters only add the world's bounce and match the world around them. Host-resolved, so off means unchanged.
@@ -386,7 +431,8 @@ inline bool ApplyCustomVolume() {
 
 inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT)> kWrvDebugViewLabels = {
     "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume",
-    "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility", "Sky Light"};
+    "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility", "Sky Light", "Reflection Guide",
+    "Reflection Cone Raw", "Reflection Final"};
 
 inline uint32_t RequestedQualityTier() {
   const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));
@@ -443,6 +489,17 @@ inline bool GiActive() {
 
 inline bool AoActive() {
   return EffectiveTier() != 0u && RequestedAoMode() != WrvAoMode::Off;
+}
+
+// M3.1: the reflection chain is a consumer like GI/AO, so Off allocates nothing and changes no pixel.
+inline bool ReflectionsActive() {
+  return EffectiveTier() != 0u && g_reflections >= 0.5f;
+}
+
+// Trace Resolution row: 0 Full, 1 Half (default), 2 Quarter.
+inline uint32_t WrvReflectionDivisor() {
+  const int index = static_cast<int>(std::lround(std::isfinite(g_refl_trace_resolution) ? g_refl_trace_resolution : 1.f));
+  return 1u << static_cast<uint32_t>(std::clamp(index, 0, 2));
 }
 
 enum class WrvReasonCode : uint8_t {
@@ -550,6 +607,9 @@ enum class WrvGpuRow : uint32_t {
   GI_SH_FINAL,
   SKY_CAPTURE,
   SKY_RESOLVE,
+  REFL_GUIDE,
+  REFL_CONE,
+  REFL_RESOLVE,
   DEBUG_VIEW,
   COPY_SCENE_CB,
   COPY_LAMP_READBACK,
@@ -793,6 +853,15 @@ struct WrvRuntimeStats {
   bool sky_captured = false;
   std::string sky_skip_reason = "not run";
   uint32_t sky_resets = 0u;
+  // M3.1 reflections: whether the guide/cone/resolve chain ran and t52 was bound, its trace divisor, and the environment
+  // cube shape the Falcom cone angle was built from.
+  bool reflections_active = false;
+  bool reflections_bound = false;
+  bool reflections_temporal_active = false;
+  uint32_t refl_divisor = 1u;
+  uint32_t refl_env_face = 0u;
+  uint32_t refl_env_levels = 0u;
+  uint64_t refl_bytes = 0u;
   // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
   bool ao_isfast = false;
   bool gi_sh_isfast = false;
@@ -901,6 +970,14 @@ struct WrvM0Census {
   bool wrv_sky_captured = false;
   std::string wrv_sky_skip_reason = "not run";
   uint32_t wrv_sky_resets = 0u;
+  // M3.1 reflections, published once per present.
+  bool wrv_refl_active = false;
+  bool wrv_refl_bound = false;
+  bool wrv_refl_temporal_active = false;
+  uint32_t wrv_refl_divisor = 1u;
+  uint32_t wrv_refl_env_face = 0u;
+  uint32_t wrv_refl_env_levels = 0u;
+  uint64_t wrv_refl_bytes = 0u;
   // M2.6 foliage caster learning, published once per present.
   uint32_t wrv_foliage_pairs = 0u;
   uint32_t wrv_foliage_ambiguous = 0u;

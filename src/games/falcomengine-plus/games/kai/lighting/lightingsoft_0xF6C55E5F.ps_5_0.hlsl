@@ -245,11 +245,14 @@ Texture2D<float4> wrvDebugTex : register(t53);
 // WRV M2: t51 is the fused diffuse GI (rgba16_float, depth size): .rgb is the GI and .a the share of the hemisphere the
 // GI trace hit. Bound while wrv_gi_bound.
 Texture2D<float4> wrvGiTex : register(t51);
+// WRV M3.1: t52 is the resolved specular reflection (rgb radiance, a coverage). Bound while wrv_spec_bound.
+Texture2D<float4> wrvSpecTex : register(t52);
 
 #include "../../../shared.h"
 #include "../../../customshaders/shadows/shadows_common.hlsli"
 #include "../../../customshaders/shadows/extended_point_shadows.hlsli"
 #include "../../../customshaders/wrv/wrv_character.hlsli"
+#include "../../../customshaders/wrv/wrv_lighting.hlsli"
 // b9 / t41 / t43: Extended Shadows cube shadows for the point-light loops (extended_shadows_diag.hpp OnLightingDraw),
 // bound while ext_point_shadow_bound is set: CubeLightConstants, the merged static + dynamic D16 cube depth array
 // (slice = light slot * 6 + face, dynamic layer offset by the Local Light Budget * 6) and the per-frame t11 record index
@@ -1571,6 +1574,9 @@ void main(
         r20.xyz = kaiResolvedA;
       }
     }
+    // WRV M3.1: replace the cube/planar sample before the game's own post-sample shaping. Planar mirrors only carry
+    // coverage while Override Planar Mirrors is on, so the guide already zeroes them otherwise.
+    r20.xyz = WrvSpecularReflection(r20.xyz, v1.xy, wrvSpecTex);
     r7.w = cmp(0 < r6.x);
     r13.y = 1 + -abs(r7.z);
     r13.y = max(0, r13.y);
@@ -1625,6 +1631,8 @@ void main(
         if (shader_injection_data.cortao_specular_strength != 1.0f) cortaoSoFactor = saturate(lerp(1.0, cortaoSoFactor, shader_injection_data.cortao_specular_strength));  // CORTAO M8
         r16.xyz *= cortaoSoFactor;
       }
+      // WRV M3.1: only the reflection tap changes; r18 below is the crystal refraction and keeps the game's cube.
+      r16.xyz = WrvSpecularReflection(r16.xyz, v1.xy, wrvSpecTex);
       r18.xyz = texEnvMap_g.SampleLevel(SmplCube_s, r18.xyz, r4.y).xyz;
       r4.y = cmp(0 < r14.x);
       r6.x = 1 + -abs(r7.z);

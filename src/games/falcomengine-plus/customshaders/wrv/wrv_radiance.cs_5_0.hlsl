@@ -16,14 +16,6 @@
 #include "../../world/shaders/world_rt_lamps.hlsli"
 #include "wrv_common.hlsli"
 
-// The game's DeferredParam (144 bytes): emissive is head[0].w (byte 12), dynamicLightIntensity is mid.w (byte 76).
-struct WrvDeferredParam
-{
-  float4 head[4];
-  float4 mid;
-  float4 tail[4];
-};
-
 Texture2D<float4> g_color : register(t0);
 Texture2D<uint4> g_mrt0 : register(t1);
 Texture2D<uint4> g_mrt1 : register(t2);

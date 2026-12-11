@@ -15,6 +15,16 @@ static const uint WRV_ANISO_MIP_DIVISOR = 4u;
 // log2(WRV_ANISO_MIP_DIVISOR): the coarse bounce copy is mip 2, so a local voxel shifts by this to reach it.
 static const uint WRV_ANISO_MIP_DIVISOR_LOG = 2u;
 
+// The game's DeferredParam (144 bytes), shared by the sender radiance and the reflection guide. Named fields are the
+// ones those passes read: roughness and flag sit in the last row, emissive in head[0].w and dynamicLightIntensity in
+// mid.w (byte 76).
+struct WrvDeferredParam
+{
+  float4 head[4];
+  float4 mid;
+  float4 tail[4];
+};
+
 // Mirrors WrvCachedLamp in wrv_types.hpp (64 bytes). The lamp is the game's LightParam reduced to what relight needs:
 // pos_radius.xyz/r, color_attenuation.rgb/attenuation, spot_dir_angle.xyz/spot_angle_inv, params.attenuation_angle,
 // params.radius_inv, params.translucency, params.flags (bit 0 = is_spot).

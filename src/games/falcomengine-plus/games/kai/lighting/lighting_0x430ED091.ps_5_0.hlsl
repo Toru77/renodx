@@ -247,6 +247,8 @@ Texture2D<float4> wrvDebugTex : register(t53);
 // WRV M2: t51 is the fused diffuse GI (rgba16_float, depth size): .rgb is the GI and .a the share of the hemisphere the
 // GI trace hit. Bound while wrv_gi_bound.
 Texture2D<float4> wrvGiTex : register(t51);
+// WRV M3.1: t52 is the resolved specular reflection (rgb radiance, a coverage). Bound while wrv_spec_bound.
+Texture2D<float4> wrvSpecTex : register(t52);
 // t40 is the local contact term (customshaders/shadows/contact_local.cs_5_0.hlsl; depth size): x point, z spot share of the lamp
 // light the march blocks. Bound by DeployShadows while cs_contact_local_bound is set.
 Texture2D<float4> csLocalContactTex : register(t40);
@@ -1779,6 +1781,9 @@ void main(
         r20.xyz = kaiResolvedA;
       }
     }
+    // WRV M3.1: replace the cube/planar sample before the game's own post-sample shaping. Planar mirrors only carry
+    // coverage while Override Planar Mirrors is on, so the guide already zeroes them otherwise.
+    r20.xyz = WrvSpecularReflection(r20.xyz, v1.xy, wrvSpecTex);
     r7.w = cmp(0 < r6.x);
     r13.y = 1 + -abs(r7.z);
     r13.y = max(0, r13.y);
@@ -1836,6 +1841,8 @@ void main(
         if (shader_injection_data.cortao_specular_strength != 1.0f) cortaoSoFactor = saturate(lerp(1.0, cortaoSoFactor, shader_injection_data.cortao_specular_strength));  // CORTAO M8
         r16.xyz *= cortaoSoFactor;
       }
+      // WRV M3.1: only the reflection tap changes; r18 below is the crystal refraction and keeps the game's cube.
+      r16.xyz = WrvSpecularReflection(r16.xyz, v1.xy, wrvSpecTex);
       r18.xyz = texEnvMap_g.SampleLevel(SmplCube_s, r18.xyz, r4.y).xyz;
       r4.y = cmp(0 < r14.x);
       r6.x = 1 + -abs(r7.z);
