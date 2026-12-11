@@ -92,7 +92,7 @@ struct alignas(16) WrvClipmapCb {
   uint32_t internal_depth_pad[2]; // c11.zw
   float sun_dir[4];               // c12.xyz = direction toward the sun
   float sun_color[4];             // c13.rgb
-  float relight_scale[4];         // c14: x sun, y lamp, z emissive bounce scale, w unused
+  float relight_scale[4];         // c14: x sun, y lamp, z emissive bounce scale, w shadow fill scale
 };
 static_assert(sizeof(WrvClipmapCb) == 240u, "WrvClipmapCb mirrors cbuffer WrvClipmap at b11");
 
@@ -188,6 +188,11 @@ inline float g_gi_temporal = 1.f;
 inline float g_gi_sh_isfast = 1.f;
 inline float g_gi_intensity = 1.f;
 inline float g_probe_replace = 0.75f;
+// M2.7b shadow fill: the game's flat shadow-side fill that the voxel bounce was missing, and how much of the on-screen
+// fill the GI replaces. All three are host-resolved so WRV off or Shadow Fill off leaves every pixel unchanged.
+inline float g_shadow_fill = 1.f;
+inline float g_shadow_fill_strength = 1.f;
+inline float g_shadow_fill_replace = 0.8f;
 inline float g_char_gi_strength = 0.75f;
 inline float g_gi_cone_aperture_scale = 1.f;
 inline float g_gi_max_distance = 1.f;

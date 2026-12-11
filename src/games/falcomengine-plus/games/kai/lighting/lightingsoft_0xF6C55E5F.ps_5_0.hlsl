@@ -1167,6 +1167,7 @@ void main(
   r12.xyz = r7.w ? r12.xyz : 0;
   r12.xyz = max(float3(0,0,0), r12.xyz);
   r12.xyz = r12.xyz + r11.xyz;
+  float wrvFillKeep = 1.0;
   // WRV M2 diffuse GI: replace part of the SH probe with the world-traced bounce inside the clipmap reach, then fade
   // back to the probe so distant surfaces keep their ambient. Dynamic resolution leaves the probe untouched because the
   // SVGF output is neutral then. Character pixels return above this hook, so they receive their own GI term on the
@@ -1183,6 +1184,7 @@ void main(
       const float wrvReach = max(shader_injection_data.wrv_max_reach_m, 1e-3);
       const float wrvDistNorm = max(length(wrvDeltaXZ) / wrvReach, wrvDeltaY / (wrvReach * 0.43));
       const float wrvFade = 1.0 - smoothstep(0.45, 0.95, wrvDistNorm);
+      wrvFillKeep = 1.0 - saturate(shader_injection_data.wrv_fill_replace * saturate(wrvGiSample.a) * wrvFade);
       const float wrvReplace = shader_injection_data.wrv_probe_replace * saturate(wrvGiSample.a);
       r12.xyz = r12.xyz * lerp(1.0, 1.0 - wrvReplace, wrvFade) + wrvGi * wrvFade;
     }
@@ -1631,6 +1633,7 @@ void main(
   r4.y = ssgiShadowRatio_g * r15.w;
   r13.yzw = sceneShadowColor_g.xyz * r15.xyz + -sceneShadowColor_g.xyz;
   r13.yzw = r4.yyy * r13.yzw + sceneShadowColor_g.xyz;
+  r13.yzw *= wrvFillKeep;
   // CORTAO Occlude Shadow Fill (M6e): the Kai AO tint and weight on the shadow-side fill (r13.yzw = sceneShadowColor_g term)
   // before it joins the sun ramp, so only the shadow side is occluded.
   // CORTAO M8: the fill AO weight, scaled by Shadow Fill AO Strength when it is not 1.

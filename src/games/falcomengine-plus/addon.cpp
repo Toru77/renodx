@@ -17594,6 +17594,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           .ao_strength = &shader_injection.wrv_ao_strength,
           .ao_sky_weight = &shader_injection.wrv_ao_sky_weight,
           .probe_replace = &shader_injection.wrv_probe_replace,
+          .fill_replace = &shader_injection.wrv_fill_replace,
           .max_reach = &shader_injection.wrv_max_reach_m,
           .ao_foliage_value = &shader_injection.wrv_ao_foliage_value,
       });
@@ -18710,6 +18711,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     const auto wrv_visible = []() { return IsKai() || IsSora1st() || IsSora2nd(); };
     const auto wrv_advanced = [wrv_visible]() { return wrv_visible() && IsAdvancedSettingsMode(); };
     const auto wrv_gi_row_enabled = []() { return falcom_wrv::g_gi_enabled >= 0.5f; };
+    const auto wrv_shadow_fill_row_enabled = []() {
+      return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_shadow_fill >= 0.5f;
+    };
     // The SH temporal rows belong to GI Temporal, which is only useful while GI runs.
     const auto wrv_gi_temporal_row_enabled = []() {
       return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_gi_temporal >= 0.5f;
@@ -19006,6 +19010,50 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .max = 1.f,
         .format = "%.2f",
         .is_enabled = wrv_gi_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvShadowFill",
+        .binding = &falcom_wrv::g_shadow_fill,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Shadow Fill",
+        .section = "GI",
+        .tooltip = "The game brightens the shadow side of surfaces with a flat sky fill. WRV stores that fill in the "
+                   "voxel bounce too, so surfaces in shade keep the fill's brightness and gain the bounce instead of "
+                   "turning too dark. Off removes it from the voxels and leaves the game's own fill untouched.",
+        .labels = {"Off", "On"},
+        .is_enabled = wrv_gi_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvShadowFillStrength",
+        .binding = &falcom_wrv::g_shadow_fill_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Shadow Fill Strength",
+        .section = "GI",
+        .tooltip = "Brightness of the shadow fill WRV stores in the voxel bounce. 1 matches the game's fill; lower values "
+                   "darken the bounce in shade, higher values brighten it.",
+        .min = 0.f,
+        .max = 2.f,
+        .format = "%.2f",
+        .is_enabled = wrv_shadow_fill_row_enabled,
+        .is_visible = wrv_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvShadowFillReplace",
+        .binding = &falcom_wrv::g_shadow_fill_replace,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.8f,
+        .label = "Shadow Fill Replace",
+        .section = "GI",
+        .tooltip = "How much of the game's on-screen shadow fill WRV replaces with its own bounce in shade. Scales with "
+                   "Probe Replace and fades out with the GI reach, so fully sunlit pixels never change.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = wrv_shadow_fill_row_enabled,
         .is_visible = wrv_visible,
     });
     settings.push_back(new renodx::utils::settings::Setting{

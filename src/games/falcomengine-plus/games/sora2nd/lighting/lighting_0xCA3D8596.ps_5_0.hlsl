@@ -1073,6 +1073,7 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
   r13.xyz = lightProbe_g[8].xyz * r1.yyy + r13.xyz;
   r8.xyw = cortaoSurfaceN;  // CORTAO M5: restore the surface normal for every non-SH term
   r13.xyz = max(float3(0,0,0), r13.xyz);
+  float wrvFillKeep = 1.0;
   // WRV M2 diffuse GI: replace part of the SH probe with the world-traced bounce inside the clipmap reach, then fade
   // back to the probe so distant surfaces keep their ambient. PT GI keeps precedence, and dynamic resolution leaves the
   // probe untouched because the SVGF output is neutral then. The replaced share is the part of the hemisphere the GI
@@ -1090,6 +1091,7 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
       const float wrvReach = max(shader_injection_data.wrv_max_reach_m, 1e-3);
       const float wrvDistNorm = max(length(wrvDeltaXZ) / wrvReach, wrvDeltaY / (wrvReach * 0.43));
       const float wrvFade = 1.0 - smoothstep(0.45, 0.95, wrvDistNorm);
+      wrvFillKeep = 1.0 - saturate(shader_injection_data.wrv_fill_replace * saturate(wrvGiSample.a) * wrvFade);
       const float wrvReplace = shader_injection_data.wrv_probe_replace * saturate(wrvGiSample.a);
       r13.xyz = r13.xyz * lerp(1.0, 1.0 - wrvReplace, wrvFade) + wrvGi * wrvFade;
     }
@@ -1101,7 +1103,7 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
   r1.y = dot(r14.xyz, r14.xyz);
   r1.y = rsqrt(r1.y);
   r19.xyz = r14.xyz * r1.yyy;
-  r10.xyz = sceneShadowColor_g.xyz + r10.xyz;
+  r10.xyz = sceneShadowColor_g.xyz * wrvFillKeep + r10.xyz;
   r10.xyz = min(float3(1,1,1), r10.xyz);
   if (shader_injection_data.pt_direct_bound > 0.5f && ptGiValid) {
     r10.xyz *= shader_injection_data.pt_sun_fill;

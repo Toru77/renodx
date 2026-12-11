@@ -428,6 +428,7 @@ struct WrvShaderFlagTargets {
   float* ao_strength = nullptr;
   float* ao_sky_weight = nullptr;
   float* probe_replace = nullptr;
+  float* fill_replace = nullptr;
   float* max_reach = nullptr;
   float* ao_foliage_value = nullptr;
 };
@@ -1920,7 +1921,7 @@ inline void UploadClipmapConstants(ID3D11DeviceContext* context) {
   cb.relight_scale[0] = std::clamp(g_sun_bounce_scale, 0.f, 4.f);
   cb.relight_scale[1] = std::clamp(g_lamp_bounce_scale, 0.f, 4.f);
   cb.relight_scale[2] = std::clamp(g_emissive_bounce_scale, 0.f, 4.f);
-  cb.relight_scale[3] = 0.f;
+  cb.relight_scale[3] = g_shadow_fill >= 0.5f ? std::clamp(g_shadow_fill_strength, 0.f, 2.f) : 0.f;
   D3D11_MAPPED_SUBRESOURCE mapped = {};
   if (SUCCEEDED(context->Map(state.clipmap_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
     std::memcpy(mapped.pData, &cb, sizeof(cb));
@@ -3759,6 +3760,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     WriteFlag(g_flag_targets.enabled, 0.f);
     WriteFlag(g_flag_targets.debug_bound, 0.f);
     WriteFlag(g_flag_targets.gi_bound, 0.f);
+    WriteFlag(g_flag_targets.fill_replace, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     state.temporal_block = 0u;
@@ -3850,6 +3852,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     WriteFlag(g_flag_targets.enabled, 0.f);
     WriteFlag(g_flag_targets.debug_bound, 0.f);
     WriteFlag(g_flag_targets.gi_bound, 0.f);
+    WriteFlag(g_flag_targets.fill_replace, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     state.temporal_block = 0u;
@@ -4012,6 +4015,9 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   WriteFlag(g_flag_targets.ao_strength, g_ao_strength);
   WriteFlag(g_flag_targets.ao_sky_weight, g_ao_sky_weight);
   WriteFlag(g_flag_targets.probe_replace, g_probe_replace);
+  WriteFlag(g_flag_targets.fill_replace, (gi_ready && g_shadow_fill >= 0.5f)
+                                             ? std::clamp(g_shadow_fill_replace * g_probe_replace, 0.f, 1.f)
+                                             : 0.f);
   WriteFlag(g_flag_targets.max_reach, state.max_reach_m);
   WriteFlag(g_flag_targets.ao_foliage_value, g_ao_exclude_foliage >= 0.5f ? std::clamp(g_ao_foliage_value, 0.f, 1.f)
                                                                          : 1.f);
@@ -4039,6 +4045,7 @@ inline void OnLightingDraw(reshade::api::command_list* cmd_list) {
   WriteFlag(g_flag_targets.enabled, 0.f);
   WriteFlag(g_flag_targets.debug_bound, 0.f);
   WriteFlag(g_flag_targets.gi_bound, 0.f);
+  WriteFlag(g_flag_targets.fill_replace, 0.f);
   WriteFlag(g_flag_targets.ao_bound, 0.f);
   WriteFlag(g_flag_targets.ao_mode, 0.f);
 }
@@ -4078,6 +4085,7 @@ inline void OnLightingDrawn(reshade::api::command_list* cmd_list) {
   UnbindDebug(context);
   WriteFlag(g_flag_targets.debug_bound, 0.f);
   WriteFlag(g_flag_targets.gi_bound, 0.f);
+  WriteFlag(g_flag_targets.fill_replace, 0.f);
   WriteFlag(g_flag_targets.ao_bound, 0.f);
 }
 
@@ -4105,6 +4113,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     WriteFlag(g_flag_targets.enabled, 0.f);
     WriteFlag(g_flag_targets.debug_bound, 0.f);
     WriteFlag(g_flag_targets.gi_bound, 0.f);
+    WriteFlag(g_flag_targets.fill_replace, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     return;
@@ -4573,6 +4582,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     WriteFlag(g_flag_targets.enabled, 0.f);
     WriteFlag(g_flag_targets.debug_bound, 0.f);
     WriteFlag(g_flag_targets.gi_bound, 0.f);
+    WriteFlag(g_flag_targets.fill_replace, 0.f);
     WriteFlag(g_flag_targets.ao_bound, 0.f);
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     UpdateSpikeRecorder(state, present_begin);
@@ -4630,6 +4640,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   WriteFlag(g_flag_targets.enabled, 0.f);
   WriteFlag(g_flag_targets.debug_bound, 0.f);
   WriteFlag(g_flag_targets.gi_bound, 0.f);
+  WriteFlag(g_flag_targets.fill_replace, 0.f);
   WriteFlag(g_flag_targets.ao_bound, 0.f);
   WriteFlag(g_flag_targets.ao_mode, 0.f);
 }

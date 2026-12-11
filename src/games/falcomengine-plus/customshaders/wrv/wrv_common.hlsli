@@ -41,7 +41,7 @@ cbuffer WrvClipmap : register(b11)
   uint2 wrv_internal_depth_pad;
   float4 wrv_sun_dir;               // c12: xyz direction toward the sun
   float4 wrv_sun_color;             // c13: rgb sun colour
-  float4 wrv_relight_scale;         // c14: x sun, y lamp, z emissive bounce scale, w unused
+  float4 wrv_relight_scale;         // c14: x sun, y lamp, z emissive bounce scale, w shadow fill scale
 };
 
 cbuffer WrvPass : register(b12)

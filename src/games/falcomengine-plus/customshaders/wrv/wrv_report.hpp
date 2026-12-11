@@ -1721,8 +1721,8 @@ inline void CopyReportToClipboard(const char* game) {
                         "ao_detail={:.2f} ao_detail_radius={:.2f}\n"
                         "  gi_res={} ao_res={} gi_temporal={} gi_temporal_active={} ao_temporal_active={} "
                         "foliage_excl={}\n"
-                        "  gi_intensity={:.2f} probe_replace={:.2f} char_gi={:.2f} ao_strength={:.2f} "
-                        "ao_sky_weight={:.2f}\n"
+                        "  gi_intensity={:.2f} probe_replace={:.2f} fill={} fill_strength={:.2f} fill_replace={:.2f} "
+                        "char_gi={:.2f} ao_strength={:.2f} ao_sky_weight={:.2f}\n"
                         "  gi_history={:.2f} gi_hist_len={:.0f} gi_reject={:.2f}/{:.2f}\n"
                         "  ao_svgf_history={:.2f} ao_iterations={:.0f} ao_depth_sigma={:.2f} ao_normal_power={:.0f} "
                         "ao_hist_len={:.0f} ao_reject={:.2f}/{:.2f}\n"
@@ -1742,7 +1742,9 @@ inline void CopyReportToClipboard(const char* game) {
                         g_gi_temporal >= 0.5f ? 1u : 0u,
                         census.wrv_gi_temporal_active ? 1u : 0u,
                         census.wrv_ao_temporal_active ? 1u : 0u, census.wrv_foliage_exclusion ? 1u : 0u,
-                        g_gi_intensity, g_probe_replace, g_char_gi_strength, g_ao_strength, g_ao_sky_weight,
+                        g_gi_intensity, g_probe_replace, g_shadow_fill >= 0.5f ? "on" : "off",
+                        g_shadow_fill_strength, g_shadow_fill_replace, g_char_gi_strength, g_ao_strength,
+                        g_ao_sky_weight,
                         g_gi_svgf_history, g_gi_svgf_history_length, g_gi_svgf_depth_reject, g_gi_svgf_normal_reject,
                         g_ao_svgf_history, g_ao_svgf_iterations, g_ao_denoise_depth_sigma, g_ao_denoise_normal_power,
                         g_ao_denoise_history_length, g_ao_denoise_depth_reject, g_ao_denoise_normal_reject,

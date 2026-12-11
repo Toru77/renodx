@@ -212,6 +212,10 @@ void main(uint2 p : SV_DispatchThreadID)
     emissive_f = (float)((mrt2.y >> 10u) & 31u) / 31.0f;
   }
   sun *= max(wrv_relight_scale.x, 0.0f);
+  // M2.7b: the game's flat shadow-side fill. Not scaled by NdotL, sun visibility or the sun bounce scale; the sun term
+  // above ramps from it, so the two together match the game's lerp(fill, light, visibility).
+  const float3 fill = lightColor_g * min(float3(1.0f, 1.0f, 1.0f), sceneShadowColor_g)
+      * max(wrv_relight_scale.w, 0.0f);
   const WrvDeferredParam mat = g_deferred[min(0x4E1Fu, mat_index)];
   const float e = min(1.0f, mat.head[0].w * emissive_f);
 
@@ -242,7 +246,7 @@ void main(uint2 p : SV_DispatchThreadID)
   lamps *= max(wrv_relight_scale.y, 0.0f);
 
   const float3 bounce = WrvCoarseBounce(P, n);
-  const float3 light = probe + lamps + sun + wrv_radiance_feedback * bounce;
+  const float3 light = probe + lamps + sun + fill + wrv_radiance_feedback * bounce;
   const float emissive_scale = max(wrv_relight_scale.z, 0.0f);
   const float3 lit = light + e * emissive_scale * (1.0f - light);
   // Alpha is the material emissive factor, not coverage: the injector stores it in the voxel's emissive bits.

@@ -158,6 +158,10 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gro
   const float sun_scale = max(wrv_relight_scale.x, 0.0);
   const float3 sun = wrv_sun_color.rgb * (1.0 - min(float3(1.0, 1.0, 1.0), sceneShadowColor_g))
       * (saturate(dot(normal, wrv_sun_dir.xyz)) * sun_visibility) * sun_scale;
+  // M2.7b: the game's flat shadow-side fill. Not scaled by NdotL, sun visibility or the sun bounce scale; the sun term
+  // above ramps from it, so the two together match the game's lerp(fill, light, visibility).
+  const float3 fill = wrv_sun_color.rgb * min(float3(1.0, 1.0, 1.0), sceneShadowColor_g)
+      * max(wrv_relight_scale.w, 0.0);
 
   // Persistent world-space lamp ring buffer: the engine frustum-culls t11 before upload, so lamps behind the camera only
   // exist here. Attenuation, spot cone and translucency mirror the game's own LightParam falloff.
@@ -197,7 +201,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gro
 
   // Emissive is packed into the voxel word, so a lamp-lit sign or glow keeps its own light after relight.
   const float emissive = WrvEmissive(packed_albedo) * max(wrv_relight_scale.z, 0.0);
-  const float3 light = probe + sun + lamps + saturate(wrv_camera_pos.w) * bounce;
+  const float3 light = probe + sun + fill + lamps + saturate(wrv_camera_pos.w) * bounce;
   const float3 lit = light + emissive * (1.0 - light);
   const float3 safe_radiance = WrvClampFp16(albedo * lit);
   [unroll]
