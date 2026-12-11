@@ -1300,6 +1300,8 @@ inline void PublishSnapshot() {
     census.wrv_refl_env_face = g_runtime_stats.refl_env_face;
     census.wrv_refl_env_levels = g_runtime_stats.refl_env_levels;
     census.wrv_refl_bytes = g_runtime_stats.refl_bytes;
+    census.wrv_refl_ssr_active = g_runtime_stats.refl_ssr_active;
+    census.wrv_refl_ray_count = g_runtime_stats.refl_ray_count;
     census.wrv_foliage_exclusion = g_runtime_stats.foliage_exclusion;
     census.wrv_foliage_pairs = g_runtime_stats.foliage_pairs;
     census.wrv_foliage_ambiguous = g_runtime_stats.foliage_ambiguous;
@@ -1849,13 +1851,17 @@ inline void CopyReportToClipboard(const char* game) {
         census.wrv_refl_divisor == 1u ? "full" : (census.wrv_refl_divisor == 2u ? "half" : "quarter");
     const char* refl_miss = g_refl_miss_fallback < 0.5f ? "sky+env"
         : (g_refl_miss_fallback < 1.5f ? "env" : (g_refl_miss_fallback < 2.5f ? "sky" : "black"));
+    const char* refl_ssr_source = g_refl_ssr_colour_source < 0.5f ? "prev" : "radiance";
     text += std::format("[wrv_reflections]\n  on={} bound={} temporal={} trace={} env_face={} env_levels={} "
                         "vram_mb={:.2f}\n"
                         "  roughness={:.2f}/{:.2f} threshold={:.3f} fallback={:.2f}/{:.2f} apply={}/{}/{} miss={} "
                         "miss_strength={:.2f} intensity={:.2f}\n"
                         "  cone_steps={:.0f} step_scale={:.2f} start={:.2f} min_aperture={:.2f}deg aperture={:.2f} "
                         "max_distance={:.2f}x cutoff={:.2f} leak={:.2f}\n"
-                        "  temporal_strength={:.2f} clamp={:.2f} mirror_sharpness={:.2f}\n",
+                        "  temporal_strength={:.2f} clamp={:.2f} mirror_sharpness={:.2f}\n"
+                        "  ssr={} source={} rays={} max_intersections={:.0f} detailed_mip={} thickness={:.2f}"
+                        " max_length={:.0f} rays_per_quad={} roughness={:.2f}/{:.2f} edge={:.2f} "
+                        "grazing={:.2f}-{:.2f} strength={:.2f} variance=inactive(m3.3)\n",
                         census.wrv_refl_active ? "on" : "off", census.wrv_refl_bound ? "yes" : "no",
                         census.wrv_refl_temporal_active ? "yes" : "no", refl_trace, census.wrv_refl_env_face,
                         census.wrv_refl_env_levels, static_cast<double>(census.wrv_refl_bytes) / (1024.0 * 1024.0),
@@ -1865,7 +1871,12 @@ inline void CopyReportToClipboard(const char* game) {
                         g_refl_apply_planar >= 0.5f ? 1 : 0, refl_miss, g_refl_miss_strength, g_refl_intensity,
                         g_refl_max_steps, g_refl_step_scale, g_refl_start_offset, g_refl_min_aperture_degrees,
                         g_refl_aperture_scale, g_refl_max_distance, g_refl_opacity_cutoff, g_refl_leak_bias,
-                        g_refl_temporal_strength, g_refl_temporal_clamp, g_refl_mirror_sharpness);
+                        g_refl_temporal_strength, g_refl_temporal_clamp, g_refl_mirror_sharpness,
+                        census.wrv_refl_ssr_active ? "on" : "off", refl_ssr_source, census.wrv_refl_ray_count,
+                        g_refl_ssr_max_intersections, g_refl_ssr_most_detailed_mip, g_refl_ssr_depth_thickness,
+                        g_refl_ssr_max_ray_length, 1 << static_cast<int>(g_refl_ssr_rays_per_quad),
+                        g_refl_ssr_roughness_cutoff, g_refl_ssr_roughness_fade, g_refl_ssr_edge_fade,
+                        g_refl_ssr_grazing_start, g_refl_ssr_grazing_end, g_refl_ssr_confidence_strength);
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"

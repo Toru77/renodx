@@ -1,4 +1,5 @@
-// WRV M3.1 reflection maths shared by the reflection guide, the specular cone and the resolve.
+// WRV M3.1/M3.2 reflection maths shared by the reflection guide, the specular cone, the screen-space trace and the
+// resolve.
 //
 // The games express gloss as an environment-cube mip fraction r = saturate(roughness * pixel scale). A face of N texels
 // covers 90 degrees, so mip m blurs by (pi/2) * 2^m / N. Mapping r' onto that mip and taking half of it makes the WRV
@@ -20,6 +21,10 @@ cbuffer WrvReflection : register(b10)
   float4 refl_trace;   // x min aperture (radians), y max distance (m)
   float4 refl_apply;   // x surfaces, y crystal, z planar mirrors, w reserved water
   float4 refl_fallback; // x rough fallback start, y rough fallback width
+  uint4 refl_ssr;      // x enable, y colour source (0 previous frame, 1 WRV radiance), z rays per quad, w most detailed mip
+  float4 refl_ssr_fade; // x roughness cutoff, y roughness fade width, z grazing fade start, w grazing fade end
+  float4 refl_ssr_hit; // x edge fade, y confidence strength, z depth thickness (m), w max ray length (m)
+  uint4 refl_ssr_flags; // x max intersections, y hi-z levels, z bit0 scene colour valid bit1 IS-FAST bound, w hi-z stage
 };
 
 static const float WRV_REFLECTION_PI = 3.14159265358979323846;
@@ -52,6 +57,19 @@ float WrvFalcomConeHalfAngle(float tuned_roughness, float face_texels, float mip
 float WrvConeAlphaFromAngle(float half_angle, float reference_half_angle)
 {
   return tan(max(half_angle, 0.0)) / max(tan(max(reference_half_angle, 1e-4)), 1e-4);
+}
+
+// The effective cone half-angle for one guide roughness: the Falcom-matched mip angle scaled by Cone Aperture Scale and
+// floored by Cone Min Aperture. The cone march and the M3.2 screen-space ray both read this one expression, so their
+// blur cannot diverge. `1.0` as the tuned roughness is the widest the game's own cube can blur, i.e. alpha 1.
+float WrvReflectionHalfAngle(float tuned_roughness)
+{
+  return min(
+      max(WrvFalcomConeHalfAngle(tuned_roughness, max(refl_miss.z, 1.0), max(refl_miss.w, 1.0), 0.0,
+                                 WRV_REFLECTION_PI * 0.5)
+              * max(refl_rough.w, 0.01),
+          refl_trace.x),
+      WRV_REFLECTION_PI * 0.5);
 }
 
 #endif  // WRV_REFLECTION_COMMON_HLSLI

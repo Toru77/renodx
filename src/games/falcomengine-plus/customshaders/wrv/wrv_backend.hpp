@@ -169,21 +169,23 @@ struct WrvBackendState {
   // 1/2 resolution with sh_levels mips and bound through explicit per-mip SRVs and UAVs, because D3D11 rejects an SRV
   // and a UAV that overlap one subresource of the same texture. sh_gi_out is the fused full-resolution result: GI in
   // .rgb and the probe coverage in .a.
-  struct WrvShPyramid {
+  // A texture with explicit single-mip SRVs and UAVs for every level, because D3D11 rejects an SRV and a UAV that
+  // overlap one subresource. The SH chains use kWrvShMaxLevels of the slots and the M3.2 depth pyramid uses kWrvHizLevels.
+  struct WrvPyramid {
     ID3D11Texture2D* texture = nullptr;
-    std::array<ID3D11ShaderResourceView*, kWrvShMaxLevels> srv = {};
-    std::array<ID3D11UnorderedAccessView*, kWrvShMaxLevels> uav = {};
+    std::array<ID3D11ShaderResourceView*, kWrvPyramidMaxLevels> srv = {};
+    std::array<ID3D11UnorderedAccessView*, kWrvPyramidMaxLevels> uav = {};
   };
-  WrvShPyramid dn_pyramid = {};
-  std::array<WrvShPyramid, 3> sh_pyramid = {};
+  WrvPyramid dn_pyramid = {};
+  std::array<WrvPyramid, 3> sh_pyramid = {};
   WrvScreenTexture sh_gi_out = {};
   // M2.6 probe coverage: the cosine-weighted share of the hemisphere the GI trace hit, an R16_FLOAT pyramid on the same
   // mips as sh_pyramid plus, while GI Temporal runs, a two-slot trace-size history that reprojects with the SH targets.
-  WrvShPyramid sh_coverage = {};
-  std::array<WrvShPyramid, 2> sh_coverage_history = {};
+  WrvPyramid sh_coverage = {};
+  std::array<WrvPyramid, 2> sh_coverage_history = {};
   // M2.5 SH temporal history: ping-pong SH targets in the active packing plus the guide (distance, history length,
   // octahedral normal). Allocated only while GI Temporal is on and released with the chain.
-  std::array<std::array<WrvShPyramid, 2>, 3> sh_history = {};
+  std::array<std::array<WrvPyramid, 2>, 3> sh_history = {};
   std::array<WrvScreenTexture, 2> sh_history_guide = {};
   uint32_t sh_history_index = 0u;
   bool sh_history_allocated = false;
@@ -252,6 +254,38 @@ struct WrvBackendState {
   // report cannot read that flag at present.
   bool refl_bound_frame = false;
 
+  // M3.2 screen-space trace. The depth pyramid is full resolution with kWrvHizLevels explicit levels; the hit colour,
+  // hit distance and the (screen-space weight, cone hit) debug source all live at the trace size. The ray list, its
+  // append counter and the indirect arguments are one frame of classify output. The scene-colour history is a
+  // full-resolution copy of the lit HDR scene the tonemap draw supplied last frame, in the game's own format.
+  WrvPyramid hiz = {};
+  ID3D11ShaderResourceView* hiz_srv = nullptr;
+  uint32_t hiz_levels = 0u;
+  ID3D11ShaderResourceView* hiz_mip_srv[kWrvHizLevels] = {};
+  WrvScreenTexture ssr_result = {};
+  WrvScreenTexture ssr_distance = {};
+  WrvScreenTexture refl_source = {};
+  ID3D11Buffer* ssr_ray_list = nullptr;
+  ID3D11ShaderResourceView* ssr_ray_list_srv = nullptr;
+  ID3D11UnorderedAccessView* ssr_ray_list_uav = nullptr;
+  ID3D11Buffer* ssr_counter = nullptr;
+  ID3D11ShaderResourceView* ssr_counter_srv = nullptr;
+  ID3D11UnorderedAccessView* ssr_counter_uav = nullptr;
+  ID3D11Buffer* ssr_args = nullptr;
+  ID3D11UnorderedAccessView* ssr_args_uav = nullptr;
+  ID3D11Buffer* ssr_counter_staging = nullptr;
+  bool ssr_counter_pending = false;
+  uint32_t ssr_ray_count = 0u;
+  ID3D11Texture2D* scene_color_tex = nullptr;
+  ID3D11ShaderResourceView* scene_color_srv = nullptr;
+  DXGI_FORMAT scene_color_format = DXGI_FORMAT_UNKNOWN;
+  uint32_t scene_color_w = 0u;
+  uint32_t scene_color_h = 0u;
+  uint64_t scene_color_copied_frame = std::numeric_limits<uint64_t>::max();
+  uint64_t scene_color_bytes = 0u;
+  uint64_t refl_ssr_bytes = 0u;
+  bool refl_ssr_active = false;
+
   // Constant buffers and pipelines.
   ID3D11Buffer* clipmap_cb = nullptr;
   ID3D11Buffer* pass_cb = nullptr;
@@ -302,6 +336,11 @@ struct WrvBackendState {
   ID3D11ComputeShader* refl_guide_cs = nullptr;
   ID3D11ComputeShader* refl_cone_cs = nullptr;
   ID3D11ComputeShader* refl_resolve_cs = nullptr;
+  // M3.2 screen-space trace passes.
+  ID3D11ComputeShader* hiz_cs = nullptr;
+  ID3D11ComputeShader* ssr_classify_cs = nullptr;
+  ID3D11ComputeShader* ssr_args_cs = nullptr;
+  ID3D11ComputeShader* ssr_intersect_cs = nullptr;
   ID3D11Buffer* reflection_cb = nullptr;
   ID3D11RasterizerState* voxel_rasterizer = nullptr;
   ID3D11DepthStencilState* voxel_depth_state = nullptr;
@@ -676,16 +715,15 @@ inline void ReleaseWrvScreenTexture(WrvBackendState::WrvScreenTexture& slot) {
   ReleaseCom(slot.texture);
 }
 
-// One add-on-owned per-mip pyramid texture with an explicit single-mip SRV and UAV for every level. D3D11 rejects an SRV
-// and a UAV that overlap a subresource, so a progressive pass must bind exactly one mip slice of each side.
-inline void ReleaseShPyramid(WrvBackendState::WrvShPyramid& pyramid) {
+// Releases one per-mip pyramid: every level's SRV and UAV, then the texture.
+inline void ReleasePyramid(WrvBackendState::WrvPyramid& pyramid) {
   for (auto*& view : pyramid.uav) ReleaseCom(view);
   for (auto*& view : pyramid.srv) ReleaseCom(view);
   ReleaseCom(pyramid.texture);
 }
 
-inline bool CreateShPyramid(ID3D11Device* device, uint32_t width, uint32_t height, uint32_t mip_levels,
-                            DXGI_FORMAT format, WrvBackendState::WrvShPyramid& pyramid) {
+inline bool CreatePyramid(ID3D11Device* device, uint32_t width, uint32_t height, uint32_t mip_levels,
+                          DXGI_FORMAT format, WrvBackendState::WrvPyramid& pyramid) {
   const D3D11_TEXTURE2D_DESC desc = {
       .Width = std::max(1u, width),
       .Height = std::max(1u, height),
@@ -715,7 +753,7 @@ inline bool CreateShPyramid(ID3D11Device* device, uint32_t width, uint32_t heigh
     if (FAILED(result)) break;
   }
   if (FAILED(result)) {
-    ReleaseShPyramid(pyramid);
+    ReleasePyramid(pyramid);
     return false;
   }
   return true;
@@ -904,12 +942,12 @@ inline void ReleaseShChain(WrvBackendState& state) {
   ReleaseWrvScreenTexture(state.sky_open);
   state.vram_bytes = state.vram_bytes >= state.sky_open_bytes ? state.vram_bytes - state.sky_open_bytes : 0u;
   state.sky_open_bytes = 0u;
-  ReleaseShPyramid(state.dn_pyramid);
-  for (auto& pyramid : state.sh_pyramid) ReleaseShPyramid(pyramid);
-  ReleaseShPyramid(state.sh_coverage);
-  for (auto& pyramid : state.sh_coverage_history) ReleaseShPyramid(pyramid);
+  ReleasePyramid(state.dn_pyramid);
+  for (auto& pyramid : state.sh_pyramid) ReleasePyramid(pyramid);
+  ReleasePyramid(state.sh_coverage);
+  for (auto& pyramid : state.sh_coverage_history) ReleasePyramid(pyramid);
   for (auto& pair : state.sh_history) {
-    for (auto& pyramid : pair) ReleaseShPyramid(pyramid);
+    for (auto& pyramid : pair) ReleasePyramid(pyramid);
   }
   for (auto& guide : state.sh_history_guide) ReleaseWrvScreenTexture(guide);
   ReleaseWrvScreenTexture(state.sh_gi_out);
@@ -968,7 +1006,8 @@ inline bool EnsureSkyTargets(ID3D11Device* device, ID3D11DeviceContext* context)
   return true;
 }
 
-// M3.1: releases the reflection guide, the cone pair and the full-resolution history and guide ping-pong pairs.
+// M3.1/M3.2: releases the reflection guide, the cone pair, the full-resolution history and guide ping-pong pairs, the
+// screen-space chain and the previous-frame scene colour.
 inline void ReleaseReflectionChain(WrvBackendState& state) {
   for (auto& slot : state.refl_history) ReleaseWrvScreenTexture(slot);
   for (auto& slot : state.refl_history_guide) ReleaseWrvScreenTexture(slot);
@@ -990,6 +1029,36 @@ inline void ReleaseReflectionChain(WrvBackendState& state) {
   state.refl_env_levels = 0u;
   state.vram_bytes = state.vram_bytes >= state.refl_bytes ? state.vram_bytes - state.refl_bytes : 0u;
   state.refl_bytes = 0u;
+  // M3.2 screen-space chain: the depth pyramid, the hit pair, the debug source, the ray buffers and the scene history.
+  for (auto*& view : state.hiz_mip_srv) ReleaseCom(view);
+  ReleaseCom(state.hiz_srv);
+  ReleasePyramid(state.hiz);
+  ReleaseWrvScreenTexture(state.ssr_result);
+  ReleaseWrvScreenTexture(state.ssr_distance);
+  ReleaseWrvScreenTexture(state.refl_source);
+  ReleaseCom(state.ssr_ray_list_uav);
+  ReleaseCom(state.ssr_ray_list_srv);
+  ReleaseCom(state.ssr_ray_list);
+  ReleaseCom(state.ssr_counter_srv);
+  ReleaseCom(state.ssr_counter_uav);
+  ReleaseCom(state.ssr_counter);
+  ReleaseCom(state.ssr_args_uav);
+  ReleaseCom(state.ssr_args);
+  ReleaseCom(state.ssr_counter_staging);
+  state.ssr_counter_pending = false;
+  state.ssr_ray_count = 0u;
+  ReleaseCom(state.scene_color_srv);
+  ReleaseCom(state.scene_color_tex);
+  state.vram_bytes = state.vram_bytes >= state.scene_color_bytes ? state.vram_bytes - state.scene_color_bytes : 0u;
+  state.scene_color_bytes = 0u;
+  state.scene_color_format = DXGI_FORMAT_UNKNOWN;
+  state.scene_color_w = 0u;
+  state.scene_color_h = 0u;
+  state.scene_color_copied_frame = std::numeric_limits<uint64_t>::max();
+  state.hiz_levels = 0u;
+  state.refl_ssr_active = false;
+  state.vram_bytes = state.vram_bytes >= state.refl_ssr_bytes ? state.vram_bytes - state.refl_ssr_bytes : 0u;
+  state.refl_ssr_bytes = 0u;
 }
 
 // Releases the M2 consumer pair: the raw AO cone target and the slim AO and SH chains.
@@ -1064,6 +1133,10 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.refl_guide_cs);
   ReleaseCom(state.refl_cone_cs);
   ReleaseCom(state.refl_resolve_cs);
+  ReleaseCom(state.hiz_cs);
+  ReleaseCom(state.ssr_classify_cs);
+  ReleaseCom(state.ssr_args_cs);
+  ReleaseCom(state.ssr_intersect_cs);
   ReleaseCom(state.reflection_cb);
   ReleaseCom(state.sky_scene_cb);
   ReleaseCom(state.voxel_rasterizer);
@@ -1634,6 +1707,34 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
       return false;
     }
   }
+  if (state.hiz_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_hiz, &state.hiz_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("hiz_cs", result);
+      return false;
+    }
+  }
+  if (state.ssr_classify_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_sssr_classify, &state.ssr_classify_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("ssr_classify_cs", result);
+      return false;
+    }
+  }
+  if (state.ssr_args_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_sssr_args, &state.ssr_args_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("ssr_args_cs", result);
+      return false;
+    }
+  }
+  if (state.ssr_intersect_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_sssr_intersect, &state.ssr_intersect_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("ssr_intersect_cs", result);
+      return false;
+    }
+  }
   return true;
 }
 
@@ -1915,6 +2016,94 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
   context->ClearUnorderedAccessViewFloat(state.refl_cone_distance_uav, zero);
   for (auto& slot : state.refl_history) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
   for (auto& slot : state.refl_history_guide) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
+
+  // M3.2 screen-space chain: the hit pair and the debug source at the trace size, the full-resolution depth pyramid with a
+  // whole-chain SRV plus one SRV per level (stage 1 reads level 4), and the typed ray buffers.
+  const auto create_typed_uav = [device](ID3D11Buffer** buffer, ID3D11UnorderedAccessView** uav, uint32_t count,
+                                        bool indirect) {
+    const D3D11_BUFFER_DESC desc = {
+        .ByteWidth = count * 4u,
+        .Usage = D3D11_USAGE_DEFAULT,
+        .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+        .MiscFlags = indirect ? D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS : 0u,
+    };
+    if (FAILED(device->CreateBuffer(&desc, nullptr, buffer))) return false;
+    const D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = {
+        .Format = DXGI_FORMAT_R32_UINT,
+        .ViewDimension = D3D11_UAV_DIMENSION_BUFFER,
+        .Buffer = {.FirstElement = 0u, .NumElements = count},
+    };
+    return SUCCEEDED(device->CreateUnorderedAccessView(*buffer, &uav_desc, uav));
+  };
+  constexpr uint32_t kRayCapacity = 1u << 26u;
+  const uint64_t rays = static_cast<uint64_t>(trace_w) * trace_h;
+  const bool ssr_created =
+      CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16G16B16A16_FLOAT, state.ssr_result)
+      && CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16_FLOAT, state.ssr_distance)
+      && CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16G16_FLOAT, state.refl_source)
+      && rays <= kRayCapacity
+      && create_typed_uav(&state.ssr_ray_list, &state.ssr_ray_list_uav, static_cast<uint32_t>(rays), false)
+      && create_typed_uav(&state.ssr_counter, &state.ssr_counter_uav, 2u, false)
+      && create_typed_uav(&state.ssr_args, &state.ssr_args_uav, 4u, true)
+      && CreatePyramid(device, state.screen_w, state.screen_h, kWrvHizLevels, DXGI_FORMAT_R32_FLOAT, state.hiz);
+  if (ssr_created) {
+    const D3D11_SHADER_RESOURCE_VIEW_DESC list_srv = {
+        .Format = DXGI_FORMAT_R32_UINT,
+        .ViewDimension = D3D11_SRV_DIMENSION_BUFFER,
+        .Buffer = {.FirstElement = 0u, .NumElements = static_cast<UINT>(rays)},
+    };
+    const D3D11_SHADER_RESOURCE_VIEW_DESC counter_srv = {
+        .Format = DXGI_FORMAT_R32_UINT,
+        .ViewDimension = D3D11_SRV_DIMENSION_BUFFER,
+        .Buffer = {.FirstElement = 0u, .NumElements = 2u},
+    };
+    const D3D11_SHADER_RESOURCE_VIEW_DESC hiz_srv = {
+        .Format = DXGI_FORMAT_R32_FLOAT,
+        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+        .Texture2D = {.MostDetailedMip = 0u, .MipLevels = kWrvHizLevels},
+    };
+    const D3D11_BUFFER_DESC staging = {
+        .ByteWidth = 8u,
+        .Usage = D3D11_USAGE_STAGING,
+        .CPUAccessFlags = D3D11_CPU_ACCESS_READ,
+    };
+    if (FAILED(device->CreateShaderResourceView(state.ssr_ray_list, &list_srv, &state.ssr_ray_list_srv))
+        || FAILED(device->CreateShaderResourceView(state.ssr_counter, &counter_srv, &state.ssr_counter_srv))
+        || FAILED(device->CreateShaderResourceView(state.hiz.texture, &hiz_srv, &state.hiz_srv))
+        || FAILED(device->CreateBuffer(&staging, nullptr, &state.ssr_counter_staging))) {
+      return fail();
+    }
+    for (uint32_t level = 0u; level < kWrvHizLevels; ++level) {
+      const D3D11_SHADER_RESOURCE_VIEW_DESC level_srv = {
+          .Format = DXGI_FORMAT_R32_FLOAT,
+          .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+          .Texture2D = {.MostDetailedMip = level, .MipLevels = 1u},
+      };
+      if (FAILED(device->CreateShaderResourceView(state.hiz.texture, &level_srv, &state.hiz_mip_srv[level]))) {
+        return fail();
+      }
+    }
+    state.hiz_levels = kWrvHizLevels;
+  } else {
+    // The screen-space chain is optional: without it the cone still runs, so a partial failure must not kill t52.
+    for (auto*& view : state.hiz_mip_srv) ReleaseCom(view);
+    ReleaseCom(state.hiz_srv);
+    ReleasePyramid(state.hiz);
+    ReleaseWrvScreenTexture(state.ssr_result);
+    ReleaseWrvScreenTexture(state.ssr_distance);
+    ReleaseWrvScreenTexture(state.refl_source);
+    ReleaseCom(state.ssr_ray_list_uav);
+    ReleaseCom(state.ssr_ray_list_srv);
+    ReleaseCom(state.ssr_ray_list);
+    ReleaseCom(state.ssr_counter_srv);
+    ReleaseCom(state.ssr_counter_uav);
+    ReleaseCom(state.ssr_counter);
+    ReleaseCom(state.ssr_args_uav);
+    ReleaseCom(state.ssr_args);
+    ReleaseCom(state.ssr_counter_staging);
+    state.hiz_levels = 0u;
+  }
+
   state.refl_w = trace_w;
   state.refl_h = trace_h;
   state.refl_history_index = 0u;
@@ -1924,6 +2113,13 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
       + static_cast<uint64_t>(trace_w) * trace_h * 2u
       + static_cast<uint64_t>(state.screen_w) * state.screen_h * 8u * 4u;
   state.vram_bytes += state.refl_bytes;
+  state.refl_ssr_bytes = 0u;
+  if (state.hiz_levels > 0u) {
+    // R32_FLOAT pyramid = 4/3 of one full-resolution plane; the trace pair is 8 + 2 + 4 bytes per trace texel.
+    state.refl_ssr_bytes = static_cast<uint64_t>(state.screen_w) * state.screen_h * 4u * 4u / 3u
+        + static_cast<uint64_t>(trace_w) * trace_h * 14u;
+    state.vram_bytes += state.refl_ssr_bytes;
+  }
   return true;
 }
 
@@ -3272,7 +3468,8 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
                          ID3D11ShaderResourceView* gi_raw, ID3D11ShaderResourceView* ao_raw,
                          ID3D11ShaderResourceView* gi, ID3D11ShaderResourceView* ao_sky,
                          ID3D11ShaderResourceView* sky_open, ID3D11ShaderResourceView* refl_guide,
-                         ID3D11ShaderResourceView* refl_cone, ID3D11ShaderResourceView* refl_final) {
+                         ID3D11ShaderResourceView* refl_cone, ID3D11ShaderResourceView* refl_final,
+                         ID3D11ShaderResourceView* refl_source) {
   WrvBackendState& state = g_backend;
   if (view == 0u || state.debug_uav == nullptr) return;
   // t7 carries the raw AO for the raymarch view and the trace's sky openness for the Sky Light view; no view reads both.
@@ -3300,6 +3497,7 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
   context->CSSetShaderResources(10u, 6u, faces.data());
   std::array<ID3D11ShaderResourceView*, 3> reflections = {refl_guide, refl_cone, refl_final};
   context->CSSetShaderResources(16u, 3u, reflections.data());
+  context->CSSetShaderResources(19u, 1u, &refl_source);
   BindComputeConstants(context, inputs.scene_cb);
   context->CSSetShader(state.debug_cs, nullptr, 0u);
   context->CSSetUnorderedAccessViews(0u, 1u, &state.debug_uav, nullptr);
@@ -3310,6 +3508,7 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
   context->CSSetShaderResources(0u, 10u, kNullSrvs);
   context->CSSetShaderResources(10u, 6u, kNullSrvs);
   context->CSSetShaderResources(16u, 3u, kNullSrvs);
+  context->CSSetShaderResources(19u, 1u, kNullSrvs);
 }
 
 // M2.1: one AO cone dispatch. Quality maps 0 = Low, 1 = Mid, 2 = High: 3/4/6 cones, 8/10/12 steps, tan
@@ -3468,13 +3667,13 @@ inline bool EnsureShChain(ID3D11Device* device, uint32_t gi_divisor, bool luma_l
     ReleaseShChain(state);
     return false;
   };
-  if (!CreateShPyramid(device, width, height, levels, DXGI_FORMAT_R16G16B16A16_FLOAT, state.dn_pyramid)
-      || !CreateShPyramid(device, width, height, levels, DXGI_FORMAT_R16G16B16A16_FLOAT, state.sh_pyramid[0])
-      || !CreateShPyramid(device, width, height, levels,
+  if (!CreatePyramid(device, width, height, levels, DXGI_FORMAT_R16G16B16A16_FLOAT, state.dn_pyramid)
+      || !CreatePyramid(device, width, height, levels, DXGI_FORMAT_R16G16B16A16_FLOAT, state.sh_pyramid[0])
+      || !CreatePyramid(device, width, height, levels,
                           luma_l1 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT, state.sh_pyramid[1])) {
     return fail();
   }
-  if (!luma_l1 && !CreateShPyramid(device, width, height, levels, DXGI_FORMAT_R16G16B16A16_FLOAT,
+  if (!luma_l1 && !CreatePyramid(device, width, height, levels, DXGI_FORMAT_R16G16B16A16_FLOAT,
                                    state.sh_pyramid[2])) {
     return fail();
   }
@@ -3482,7 +3681,7 @@ inline bool EnsureShChain(ID3D11Device* device, uint32_t gi_divisor, bool luma_l
     return fail();
   }
   // M2.6 probe coverage rides the same mips as the SH pyramid; the fused output needs its .a for it.
-  if (!CreateShPyramid(device, width, height, levels, DXGI_FORMAT_R16_FLOAT, state.sh_coverage)) {
+  if (!CreatePyramid(device, width, height, levels, DXGI_FORMAT_R16_FLOAT, state.sh_coverage)) {
     return fail();
   }
   // Every mip of the depth-normal pyramid and every mip of the SH pyramid is fully written before it is read, so no
@@ -3497,16 +3696,16 @@ inline bool EnsureShChain(ID3D11Device* device, uint32_t gi_divisor, bool luma_l
   const uint32_t trace_h = std::max(1u, height >> (levels - 1u));
   if (temporal) {
     for (uint32_t slot = 0u; slot < 2u; ++slot) {
-      if (!CreateShPyramid(device, trace_w, trace_h, 1u, DXGI_FORMAT_R16G16B16A16_FLOAT, state.sh_history[0][slot])
-          || !CreateShPyramid(device, trace_w, trace_h, 1u,
+      if (!CreatePyramid(device, trace_w, trace_h, 1u, DXGI_FORMAT_R16G16B16A16_FLOAT, state.sh_history[0][slot])
+          || !CreatePyramid(device, trace_w, trace_h, 1u,
                               luma_l1 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT,
                               state.sh_history[1][slot])
           || (!luma_l1
-              && !CreateShPyramid(device, trace_w, trace_h, 1u, DXGI_FORMAT_R16G16B16A16_FLOAT,
+              && !CreatePyramid(device, trace_w, trace_h, 1u, DXGI_FORMAT_R16G16B16A16_FLOAT,
                                   state.sh_history[2][slot]))
           || !CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16G16B16A16_FLOAT,
                                      state.sh_history_guide[slot])
-          || !CreateShPyramid(device, trace_w, trace_h, 1u, DXGI_FORMAT_R16_FLOAT, state.sh_coverage_history[slot])) {
+          || !CreatePyramid(device, trace_w, trace_h, 1u, DXGI_FORMAT_R16_FLOAT, state.sh_coverage_history[slot])) {
         return fail();
       }
     }
@@ -3945,6 +4144,30 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
       && state.refl_history_state.width == state.screen_w
       && state.refl_history_state.height == state.screen_h;
 
+  // M3.2: the screen-space trace needs its own passes, the depth pyramid and a colour source. The previous-frame source
+  // is only usable while the scene copy belongs to the frame that precedes this one.
+  const uint32_t colour_source =
+      static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_refl_ssr_colour_source)), 0, 1));
+  const bool scene_valid =
+      state.scene_color_srv != nullptr && state.scene_color_copied_frame + 1u == state.frame_index;
+  const bool radiance_valid = state.radiance_srv != nullptr;
+  const bool ray_count_pending = state.ssr_counter_pending;
+  if (ray_count_pending) {
+    D3D11_MAPPED_SUBRESOURCE staging = {};
+    if (SUCCEEDED(context->Map(state.ssr_counter_staging, 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &staging))) {
+      state.ssr_ray_count = static_cast<const uint32_t*>(staging.pData)[1];
+      state.ssr_counter_pending = false;
+      context->Unmap(state.ssr_counter_staging, 0u);
+    }
+  }
+  const bool ssr_ready = g_refl_ssr >= 0.5f
+      && state.hiz_levels > 0u && state.hiz_cs != nullptr && state.hiz_srv != nullptr
+      && state.ssr_classify_cs != nullptr && state.ssr_args_cs != nullptr && state.ssr_intersect_cs != nullptr
+      && state.ssr_result.texture != nullptr && state.ssr_distance.texture != nullptr
+      && state.ssr_ray_list_srv != nullptr && state.ssr_ray_list_uav != nullptr && state.ssr_counter_srv != nullptr
+      && state.ssr_counter_uav != nullptr && state.ssr_args_uav != nullptr
+      && (colour_source == 0u ? (scene_valid && motion_ok) : radiance_valid);
+
   WrvReflectionCb cb = {};
   cb.dims[0] = state.refl_w;
   cb.dims[1] = state.refl_h;
@@ -3977,10 +4200,36 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   cb.apply[2] = g_refl_apply_planar >= 0.5f ? 1.f : 0.f;
   cb.fallback[0] = std::clamp(g_refl_fallback_start, 0.f, 1.f);
   cb.fallback[1] = std::clamp(g_refl_fallback_width, 0.01f, 0.5f);
-  D3D11_MAPPED_SUBRESOURCE mapped = {};
-  if (FAILED(context->Map(state.reflection_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return nullptr;
-  std::memcpy(mapped.pData, &cb, sizeof(cb));
-  context->Unmap(state.reflection_cb, 0u);
+  cb.ssr[0] = ssr_ready ? 1u : 0u;
+  cb.ssr[1] = colour_source;
+  // Rays per Quad is stored as a label index (1, 2 or 4 rays).
+  cb.ssr[2] = 1u << static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_refl_ssr_rays_per_quad)), 0, 2));
+  cb.ssr[3] = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_refl_ssr_most_detailed_mip)), 0, 4));
+  cb.ssr_fade[0] = std::clamp(g_refl_ssr_roughness_cutoff, 0.f, 1.f);
+  cb.ssr_fade[1] = std::clamp(g_refl_ssr_roughness_fade, 0.f, 1.f);
+  cb.ssr_fade[2] = std::clamp(g_refl_ssr_grazing_start, 0.f, 1.f);
+  cb.ssr_fade[3] = std::clamp(g_refl_ssr_grazing_end, 0.f, 1.f);
+  cb.ssr_hit[0] = std::clamp(g_refl_ssr_edge_fade, 0.f, 0.5f);
+  cb.ssr_hit[1] = std::clamp(g_refl_ssr_confidence_strength, 0.f, 2.f);
+  cb.ssr_hit[2] = std::clamp(g_refl_ssr_depth_thickness, 0.01f, 2.f);
+  cb.ssr_hit[3] = std::clamp(g_refl_ssr_max_ray_length, 1.f, 500.f);
+  cb.ssr_flags[0] = static_cast<uint32_t>(
+      std::clamp<int>(static_cast<int>(std::lround(g_refl_ssr_max_intersections)), 8, 256));
+  cb.ssr_flags[1] = state.hiz_levels;
+  // bits 0..7 are the colour-source flags, bits 8..31 the frame index the VNDF noise rotates with.
+  cb.ssr_flags[2] = ((static_cast<uint32_t>(temporal.frame) & 0xFFFFFFu) << 8u)
+      | (colour_source == 0u ? (scene_valid ? 1u : 0u) : 4u)
+      | (temporal.isfast_noise.handle != 0u ? 2u : 0u);
+  cb.ssr_flags[3] = 0u;
+  const auto upload_reflection_cb = [&cb, context, &state](uint32_t hiz_stage) {
+    cb.ssr_flags[3] = hiz_stage;
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (FAILED(context->Map(state.reflection_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return false;
+    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    context->Unmap(state.reflection_cb, 0u);
+    return true;
+  };
+  if (!upload_reflection_cb(0u)) return nullptr;
 
   BindComputeConstants(context, inputs.scene_cb);
   ID3D11Buffer* reflection_cb = state.reflection_cb;
@@ -4000,25 +4249,112 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     context->CSSetShaderResources(0u, 5u, kNullSrvs);
   }
 
-  // Cone: trace resolution. t3 is the remembered sky (optional), t4 the environment cube (optional).
+  // M3.2 screen-space trace: depth pyramid, ray classification, indirect arguments, ray march. The intersect pass reads
+  // the depth pyramid mips the two hi-z dispatches just wrote, so D3D11 orders them; the composite happens in the cone.
+  if (ssr_ready) {
+    std::array<ID3D11UnorderedAccessView*, 6> lower_uavs = {state.hiz.uav[0], state.hiz.uav[1], state.hiz.uav[2],
+                                                            state.hiz.uav[3], state.hiz.uav[4], state.hiz.uav[5]};
+    // Stage 0: the full-resolution depth into levels 0..5, one 32x32 source tile per group.
+    {
+      context->CSSetShaderResources(0u, 1u, &inputs.depth);
+      context->CSSetShader(state.hiz_cs, nullptr, 0u);
+      context->CSSetUnorderedAccessViews(0u, 6u, lower_uavs.data(), nullptr);
+      PassBegin(context, profiler::WrvGpuRow::HIZ);
+      context->Dispatch(CeilDiv(state.screen_w, 32u), CeilDiv(state.screen_h, 32u), 1u);
+      PassEnd(context, profiler::WrvGpuRow::HIZ);
+      context->CSSetUnorderedAccessViews(0u, 6u, kNullUavs, nullptr);
+      context->CSSetShaderResources(0u, 1u, kNullSrvs);
+    }
+    // Stage 1: level 5 into levels 6..9, one 32x32 level-5 tile per group.
+    if (upload_reflection_cb(1u) && state.hiz_mip_srv[5] != nullptr) {
+      std::array<ID3D11UnorderedAccessView*, 6> upper_uavs = {state.hiz.uav[6], state.hiz.uav[7], state.hiz.uav[8],
+                                                              state.hiz.uav[9], nullptr, nullptr};
+      const uint32_t level5_w = std::max(1u, state.screen_w >> 5u);
+      const uint32_t level5_h = std::max(1u, state.screen_h >> 5u);
+      context->CSSetShaderResources(0u, 1u, &state.hiz_mip_srv[5]);
+      context->CSSetShader(state.hiz_cs, nullptr, 0u);
+      context->CSSetUnorderedAccessViews(0u, 6u, upper_uavs.data(), nullptr);
+      PassBegin(context, profiler::WrvGpuRow::HIZ);
+      context->Dispatch(CeilDiv(level5_w, 32u), CeilDiv(level5_h, 32u), 1u);
+      PassEnd(context, profiler::WrvGpuRow::HIZ);
+      context->CSSetUnorderedAccessViews(0u, 6u, kNullUavs, nullptr);
+      context->CSSetShaderResources(0u, 1u, kNullSrvs);
+    }
+
+    // Classify: clears nothing, appends this frame's ray list.
+    {
+      const float clear[4] = {0.f, 0.f, 0.f, 0.f};
+      context->ClearUnorderedAccessViewFloat(state.ssr_result.uav, clear);
+      context->ClearUnorderedAccessViewFloat(state.ssr_distance.uav, clear);
+      uint32_t zero_counter[2] = {0u, 0u};
+      context->UpdateSubresource(state.ssr_counter, 0u, nullptr, zero_counter, 0u, 0u);
+      context->CSSetShaderResources(0u, 1u, &state.refl_guide_srv);
+      context->CSSetShader(state.ssr_classify_cs, nullptr, 0u);
+      std::array<ID3D11UnorderedAccessView*, 2> classify_uavs = {state.ssr_ray_list_uav, state.ssr_counter_uav};
+      context->CSSetUnorderedAccessViews(0u, 2u, classify_uavs.data(), nullptr);
+      PassBegin(context, profiler::WrvGpuRow::SSSR_CLASSIFY);
+      context->Dispatch(CeilDiv(state.refl_w, 8u), CeilDiv(state.refl_h, 8u), 1u);
+      PassEnd(context, profiler::WrvGpuRow::SSSR_CLASSIFY);
+      context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
+      context->CSSetShaderResources(0u, 1u, kNullSrvs);
+    }
+
+    // Indirect arguments, then the march. `ssr_args` is D3D11_DRAW_INDIRECT_ARGS: groups x 1 x 1 x 0.
+    {
+      context->CSSetShader(state.ssr_args_cs, nullptr, 0u);
+      std::array<ID3D11UnorderedAccessView*, 2> args_uavs = {state.ssr_counter_uav, state.ssr_args_uav};
+      context->CSSetUnorderedAccessViews(0u, 2u, args_uavs.data(), nullptr);
+      context->Dispatch(1u, 1u, 1u);
+      context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
+    }
+    {
+      ID3D11ShaderResourceView* colour =
+          colour_source == 0u ? state.scene_color_srv : state.radiance_srv;
+      std::array<ID3D11ShaderResourceView*, 9> srvs = {
+          colour, state.hiz_srv, inputs.mrt0, state.refl_guide_srv, state.ssr_ray_list_srv,
+          NativeView(temporal.motion), inputs.depth, NativeView(temporal.isfast_noise), state.ssr_counter_srv};
+      std::array<ID3D11UnorderedAccessView*, 2> hit_uavs = {state.ssr_result.uav, state.ssr_distance.uav};
+      std::array<ID3D11SamplerState*, 2> samplers = {state.point_sampler, state.linear_sampler};
+      context->CSSetShaderResources(0u, 9u, srvs.data());
+      context->CSSetSamplers(0u, 2u, samplers.data());
+      context->CSSetShader(state.ssr_intersect_cs, nullptr, 0u);
+      context->CSSetUnorderedAccessViews(0u, 2u, hit_uavs.data(), nullptr);
+      PassBegin(context, profiler::WrvGpuRow::SSSR_INTERSECT);
+      context->DispatchIndirect(state.ssr_args, 0u);
+      PassEnd(context, profiler::WrvGpuRow::SSSR_INTERSECT);
+      context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
+      context->CSSetSamplers(0u, 2u, kNullSamplers);
+      context->CSSetShaderResources(0u, 9u, kNullSrvs);
+      // Poll the ray count on a later frame; the copy must not read a bound UAV.
+      context->CopyResource(state.ssr_counter_staging, state.ssr_counter);
+      state.ssr_counter_pending = true;
+    }
+  } else {
+    state.ssr_ray_count = 0u;
+  }
+
+  // Cone: trace resolution. t3 is the remembered sky (optional), t4 the environment cube (optional), t6/t7 the
+  // screen-space hit pair this pass composites over.
   {
-    std::array<ID3D11ShaderResourceView*, 5> srvs = {state.refl_guide_srv, inputs.depth, inputs.mrt0,
-                                                     state.sky_resolved.srv, inputs.env_cube};
+    std::array<ID3D11ShaderResourceView*, 8> srvs = {
+        state.refl_guide_srv, inputs.depth, inputs.mrt0, state.sky_resolved.srv, inputs.env_cube, nullptr,
+        ssr_ready ? state.ssr_result.srv : nullptr, ssr_ready ? state.ssr_distance.srv : nullptr};
     std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                       state.face_srv[3], state.face_srv[4], state.face_srv[5]};
-    std::array<ID3D11UnorderedAccessView*, 2> uavs = {state.refl_cone_uav, state.refl_cone_distance_uav};
+    std::array<ID3D11UnorderedAccessView*, 3> uavs = {state.refl_cone_uav, state.refl_cone_distance_uav,
+                                                      state.refl_source.uav};
     std::array<ID3D11SamplerState*, 2> samplers = {state.face_sampler, state.linear_sampler};
-    context->CSSetShaderResources(0u, 5u, srvs.data());
+    context->CSSetShaderResources(0u, 8u, srvs.data());
     context->CSSetShaderResources(10u, 6u, faces.data());
     context->CSSetSamplers(0u, 2u, samplers.data());
     context->CSSetShader(state.refl_cone_cs, nullptr, 0u);
-    context->CSSetUnorderedAccessViews(0u, 2u, uavs.data(), nullptr);
+    context->CSSetUnorderedAccessViews(0u, 3u, uavs.data(), nullptr);
     PassBegin(context, profiler::WrvGpuRow::REFL_CONE);
     context->Dispatch(CeilDiv(state.refl_w, 8u), CeilDiv(state.refl_h, 8u), 1u);
     PassEnd(context, profiler::WrvGpuRow::REFL_CONE);
-    context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
+    context->CSSetUnorderedAccessViews(0u, 3u, kNullUavs, nullptr);
     context->CSSetSamplers(0u, 2u, kNullSamplers);
-    context->CSSetShaderResources(0u, 5u, kNullSrvs);
+    context->CSSetShaderResources(0u, 8u, kNullSrvs);
     context->CSSetShaderResources(10u, 6u, kNullSrvs);
   }
 
@@ -4046,6 +4382,7 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   state.refl_history_state = {.frame = temporal.frame, .width = state.screen_w, .height = state.screen_h,
                               .luma_l1 = false, .valid = true};
   state.refl_temporal_active = history_ok;
+  state.refl_ssr_active = ssr_ready;
   return state.refl_history[write].srv;
 }
 
@@ -4454,7 +4791,9 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   const bool pt_refl_active = g_game_profile == WrvGameProfile::Sora2nd && temporal.pt_refl_active;
   const bool view_refl = debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_GUIDE)
       || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_CONE_RAW)
-      || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_FINAL);
+      || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_FINAL)
+      || debug_view == static_cast<uint32_t>(WrvDebugView::SSR_CONFIDENCE)
+      || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_SOURCE);
   const bool need_refl = !pt_refl_active && (ReflectionsActive() || view_refl);
   // Every GI row runs the Order-1 SH chain; AO keeps its own slim chain.
   // Toggling a consumer off releases its chain on that lighting draw, so the report drops back to 0 ms and 0 MB. The
@@ -4508,6 +4847,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   state.gi_temporal_active = false;
   state.ao_temporal_active = false;
   state.refl_temporal_active = false;
+  state.refl_ssr_active = false;
   state.isfast_noise_bound = false;
   if (need_ao) {
     ID3D11Device* device = nullptr;
@@ -4598,7 +4938,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
 
   RunDebugPass(context, inputs, debug_view, gi_raw_view, ao_raw_view, gi_ready ? gi_view : nullptr,
                ao_ready ? ao_view : nullptr, state.sky_open.srv,
-               state.refl_guide_srv, state.refl_cone_srv, refl_ready ? refl_view : nullptr);
+               state.refl_guide_srv, state.refl_cone_srv, refl_ready ? refl_view : nullptr, state.refl_source.srv);
   // Restoring the game's compute bindings also unbinds debug_uav, which the debug texture is about to be bound as t53.
   saved_compute.Restore(context);
 
@@ -4656,7 +4996,10 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
           || (g_char_micro_ao >= 0.5f && g_char_micro_ao_strength > 0.f));
   WriteFlag(g_flag_targets.char_ao, (ao_ready && debug_view == 0u && char_ao_active) ? 1.f : 0.f);
   WriteFlag(g_flag_targets.ao_mode, ao_ready ? static_cast<float>(static_cast<uint32_t>(RequestedAoMode())) : 0.f);
-  WriteFlag(g_flag_targets.spec_bound, refl_ready ? 1.f : 0.f);
+  // M3.2: wrv_spec_bound tells the lighting shaders how much of the replacement is in t52: 1 = cone only, 2 = cone plus
+  // WRV screen-space reflections (so the game's own SSR layer must not be added on top), 0 = vanilla.
+  const float spec_bound_value = refl_ready ? (state.refl_ssr_active ? 2.f : 1.f) : 0.f;
+  WriteFlag(g_flag_targets.spec_bound, spec_bound_value);
   WriteFlag(g_flag_targets.refl_intensity, g_refl_intensity);
   WriteFlag(g_flag_targets.gi_intensity, g_gi_intensity);
   WriteFlag(g_flag_targets.char_gi_strength, g_char_gi_strength);
@@ -4687,7 +5030,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
       .ao_history_index = state.ao_history_index,
       .debug_bound = (debug_view != 0u && state.debug_srv != nullptr) ? 1.f : 0.f,
       .gi_bound = gi_ready ? 1.f : 0.f,
-      .spec_bound = refl_ready ? 1.f : 0.f,
+      .spec_bound = spec_bound_value,
       .ao_bound = (ao_ready && debug_view == 0u) ? 1.f : 0.f,
       .fill_replace = fill_replace,
   };
@@ -4810,6 +5153,79 @@ inline void OnSecondaryLightingDraw(reshade::api::command_list* cmd_list) {
   WriteFlag(g_flag_targets.debug_bound, (bind.t53_debug && t53_view != nullptr) ? bind.debug_bound : 0.f);
   WriteFlag(g_flag_targets.ao_bound, (bind.t53_ao && t53_view != nullptr) ? bind.ao_bound : 0.f);
   WriteFlag(g_flag_targets.spec_bound, t52_view != nullptr ? bind.spec_bound : 0.f);
+}
+
+// M3.2: keeps the lit HDR scene for the screen-space trace's "Previous frame" colour source. It runs inside the tonemap
+// draw, where the game's own sky, fog, water and forward objects are already composited, and copies PS t0 into a
+// WRV-owned texture of the same size and format, so a hit samples exactly the colour the game displayed one frame earlier
+// (reprojected through the game's motion vectors). The copy is skipped entirely for the "WRV radiance" source.
+inline void OnSceneColourCapture(reshade::api::command_list* cmd_list) {
+  WrvBackendState& state = g_backend;
+  if (DesiredTier() == 0u || !ReflectionsActive() || g_refl_ssr < 0.5f) return;
+  if (std::lround(g_refl_ssr_colour_source) != 0 || state.refl_guide_tex == nullptr) return;
+  ID3D11DeviceContext* context = cmd_list != nullptr ? GetImmediateContext(cmd_list) : nullptr;
+  if (context == nullptr) return;
+  ID3D11ShaderResourceView* color = nullptr;
+  context->PSGetShaderResources(0u, 1u, &color);
+  if (color == nullptr) return;
+  ID3D11Resource* resource = nullptr;
+  color->GetResource(&resource);
+  color->Release();
+  if (resource == nullptr) return;
+  ID3D11Texture2D* texture = nullptr;
+  D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+  resource->GetType(&dimension);
+  if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+    texture = static_cast<ID3D11Texture2D*>(resource);
+    D3D11_TEXTURE2D_DESC desc = {};
+    texture->GetDesc(&desc);
+    if (desc.Format != state.scene_color_format || desc.Width != state.scene_color_w
+        || desc.Height != state.scene_color_h) {
+      ReleaseCom(state.scene_color_srv);
+      ReleaseCom(state.scene_color_tex);
+      state.vram_bytes = state.vram_bytes >= state.scene_color_bytes ? state.vram_bytes - state.scene_color_bytes : 0u;
+      state.scene_color_bytes = 0u;
+      state.scene_color_format = DXGI_FORMAT_UNKNOWN;
+      state.scene_color_w = 0u;
+      state.scene_color_h = 0u;
+      ID3D11Device* device = nullptr;
+      context->GetDevice(&device);
+      const D3D11_TEXTURE2D_DESC copy = {
+          .Width = desc.Width,
+          .Height = desc.Height,
+          .MipLevels = 1u,
+          .ArraySize = 1u,
+          .Format = desc.Format,
+          .SampleDesc = {.Count = 1u, .Quality = 0u},
+          .Usage = D3D11_USAGE_DEFAULT,
+          .BindFlags = D3D11_BIND_SHADER_RESOURCE,
+      };
+      if (device != nullptr) {
+        if (SUCCEEDED(device->CreateTexture2D(&copy, nullptr, &state.scene_color_tex))
+            && SUCCEEDED(device->CreateShaderResourceView(state.scene_color_tex, nullptr, &state.scene_color_srv))) {
+          state.scene_color_format = desc.Format;
+          state.scene_color_w = desc.Width;
+          state.scene_color_h = desc.Height;
+          state.scene_color_bytes = static_cast<uint64_t>(desc.Width) * desc.Height * 8u;
+          state.vram_bytes += state.scene_color_bytes;
+        } else {
+          ReleaseCom(state.scene_color_srv);
+          ReleaseCom(state.scene_color_tex);
+          state.scene_color_format = DXGI_FORMAT_UNKNOWN;
+          state.scene_color_w = 0u;
+          state.scene_color_h = 0u;
+        }
+        device->Release();
+      }
+    }
+    if (state.scene_color_tex != nullptr) {
+      profiler::Begin(context, profiler::WrvGpuRow::REFL_SCENE_COPY);
+      context->CopyResource(state.scene_color_tex, texture);
+      profiler::End(context, profiler::WrvGpuRow::REFL_SCENE_COPY);
+      state.scene_color_copied_frame = state.frame_index;
+    }
+  }
+  resource->Release();
 }
 
 // M2.8b: remembers the sky from the pre-tonemap HDR scene, where the game's own sky has already drawn. The capture and
@@ -5235,6 +5651,8 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.refl_env_face = state.refl_env_face;
   g_runtime_stats.refl_env_levels = state.refl_env_levels;
   g_runtime_stats.refl_bytes = state.refl_bytes;
+  g_runtime_stats.refl_ssr_active = state.refl_ssr_active;
+  g_runtime_stats.refl_ray_count = state.ssr_ray_count;
   g_runtime_stats.foliage_exclusion = g_ao_exclude_foliage >= 0.5f;
   g_runtime_stats.foliage_pairs = static_cast<uint32_t>(state.foliage_draw_pairs.size());
   g_runtime_stats.foliage_ambiguous = state.foliage_ambiguous_pairs;

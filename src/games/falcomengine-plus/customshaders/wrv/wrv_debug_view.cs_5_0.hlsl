@@ -3,7 +3,7 @@
 // Renders every debug mode into wrv_debug_tex at the internal render resolution (depth_w x depth_h):
 //   Voxel Albedo, Voxel Normal, Cascade ID, Voxel Radiance, Aniso Mip, Raymarch Volume,
 //   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility, Sky Light, Reflection Guide, Reflection Cone Raw,
-//   Reflection Final.
+//   Reflection Final, SSR Confidence, Reflection Source.
 // A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = decaying clipmap) and paints
 // the eight azimuth sectors, so real behind-camera voxel coverage is visible without any CPU readback.
 //
@@ -14,7 +14,8 @@
 //
 // Inputs: t0 tier, t1 normal, t3 depth, t4 screen radiance, t5 octant mask, t6 raw GI, t7 raw AO/sky openness,
 // t8 denoised GI, t9 denoised AO/sky, t10..t15 face radiance, t16 reflection guide, t17 reflection cone,
-// t18 reflection final, b0 cb_scene, b11 WrvClipmap, b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
+// t18 reflection final, t19 reflection source (screen-space weight, cone hit), b0 cb_scene, b11 WrvClipmap,
+// b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
 
 #include "wrv_common.hlsli"
 
@@ -31,6 +32,7 @@ Texture2D<float4> g_wrv_ao_sky : register(t9);
 Texture2D<float4> g_wrv_refl_guide : register(t16);
 Texture2D<float4> g_wrv_refl_cone : register(t17);
 Texture2D<float4> g_wrv_refl_final : register(t18);
+Texture2D<float2> g_wrv_refl_source : register(t19);
 RWTexture2D<float4> g_wrv_debug : register(u0);
 
 cbuffer cb_scene : register(b0)
@@ -82,7 +84,10 @@ float3 WrvDebugCondition(float3 color, uint view)
     case 9u:
     case 10u:
     case 11u:
-      // Display-space data: albedo, normals, the AO/sky pair and the sky openness are already 0..1 multipliers.
+    case 15u:
+    case 16u:
+      // Display-space data: albedo, normals, the AO/sky pair, the sky openness, the SSR weight and the source colours
+      // are already 0..1 values.
       return saturate(color) * kWrvDebugHdrScale;
     case 3u:
       return pow(saturate(color), 2.2) * kWrvDebugHdrScale;
@@ -183,8 +188,8 @@ void main(uint2 p : SV_DispatchThreadID)
     return;
   }
 
-  // M3.1 views 12..14 read the reflection chain directly: the guide, the trace-resolution cone result and the resolved
-  // full-resolution image.
+  // M3.1/M3.2 views 12..16 read the reflection chain directly: the guide, the trace-resolution cone result, the resolved
+  // full-resolution image, the screen-space hand-off weight and the source split.
   if (view >= 12u) {
     float3 value = 0.0;
     if (view == 12u) {
@@ -203,9 +208,23 @@ void main(uint2 p : SV_DispatchThreadID)
       if (source_w != 0u) {
         value = g_wrv_refl_cone.Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0)).rgb;
       }
-    } else {
+    } else if (view == 14u) {
       const float4 final_value = g_wrv_refl_final.Load(int3(p, 0));
       value = final_value.rgb * saturate(final_value.a);
+    } else {
+      uint source_w = 0u;
+      uint source_h = 0u;
+      g_wrv_refl_source.GetDimensions(source_w, source_h);
+      const float2 source =
+          source_w != 0u
+              ? g_wrv_refl_source.Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0))
+              : float2(0.0, 0.0);
+      if (view == 15u) {
+        value = source.xxx;
+      } else if (g_wrv_refl_guide.Load(int3(p, 0)).z > 0.0) {
+        // Reflection Source: red screen-space, green cone, blue sky/env fallback, black vanilla (no guide coverage).
+        value = source.x >= 0.5 ? float3(1.0, 0.0, 0.0) : (source.y > 0.02 ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, 1.0));
+      }
     }
     const float3 debug_color = WrvDebugCondition(value, view);
     g_wrv_debug[p] = float4(max(debug_color, 0.0), 1.0);

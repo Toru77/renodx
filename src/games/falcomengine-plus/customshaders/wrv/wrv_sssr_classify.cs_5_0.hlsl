@@ -1,0 +1,110 @@
+// wrv_sssr_classify.cs_5_0.hlsl - WRV M3.2 screen-space ray list.
+//
+// CS 5.0 port of AMD's FFX_DNSR_Reflections_ClassifyTiles (customshaders/SSR/ShaderLibDX_AMD_SSSR, MIT; see
+// ffx_denoiser_reflections_classify_tiles.h). One thread per trace texel decides whether the pixel needs a ray, packs its
+// coordinates with the quad-neighbour copy flags, and appends the group's rays to the flat ray list. The wave intrinsics
+// are replaced by a 64-lane groupshared prefix sum plus one InterlockedAdd per group; the quad-neighbour `require_copy`
+// flags are re-derived from the neighbours' own guide texels instead of QuadReadAcross, which is the same predicate the
+// wave version reads from its quad.
+//
+// Rays per Quad keeps at most one ray per source pixel and lets that ray fill the rest of its 2x2 quad: 4 keeps every
+// pixel, 2 keeps the diagonal, 1 keeps the upper-left pixel. Mirror pixels never take a copy, and a pixel whose guide
+// coverage is 0 never shoots a ray, so only reflective pixels cost anything.
+//
+// Inputs: t0 reflection guide, b10 WrvReflection. Outputs: u0 ray list, u1 ray counter (x appends, y untouched).
+
+#include "wrv_reflection_common.hlsli"
+
+Texture2D<float4> g_refl_guide : register(t0);
+RWBuffer<uint> g_ray_list : register(u0);
+globallycoherent RWBuffer<uint> g_ray_counter : register(u1);
+
+groupshared uint g_scan[64];
+groupshared uint g_group_base;
+
+static const uint kWrvSsrMaxRaysPerQuad = 4u;
+
+// Mirrors FFX_DNSR_Reflections_IsBaseRay: the pixel that keeps its ray for the chosen Rays per Quad.
+bool WrvSsrIsBaseRay(uint2 id, uint samples_per_quad)
+{
+  switch (samples_per_quad)
+  {
+    case 1u: return ((id.x & 1u) | (id.y & 1u)) == 0u;
+    case 2u: return (id.x & 1u) == (id.y & 1u);
+    default: return true;
+  }
+}
+
+// The quad neighbour's own verdict: it wants the denoiser (glossy, not mirror) and therefore needs this ray's result
+// copied to it. A neighbour at x^1, y^1 or the diagonal is never a base ray, so that is exactly the wave version's
+// require_copy predicate. Rough surfaces are cone-only and never asked for.
+bool WrvSsrNeedsCopy(uint2 coord, uint2 trace_dims)
+{
+  if (any(coord >= trace_dims)) return false;
+  const uint divisor = max(refl_flags.z, 1u);
+  const uint2 full = max(uint2(refl_dims.z, refl_dims.w), uint2(1u, 1u));
+  const uint2 pf = min(coord * divisor + divisor / 2u, full - 1u);
+  const float4 guide = g_refl_guide.Load(int3(pf, 0));
+  return guide.z > 0.0 && guide.x > 0.0 && guide.x < saturate(refl_ssr_fade.x);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
+{
+  const uint2 trace_dims = max(uint2(refl_dims.x, refl_dims.y), uint2(1u, 1u));
+  const uint2 pixel = group.xy * 8u + thread;
+  const uint lane = thread.y * 8u + thread.x;
+  const uint samples_per_quad = clamp(refl_ssr.z, 1u, kWrvSsrMaxRaysPerQuad);
+
+  uint keep = 0u;
+  bool copy_horizontal = false;
+  bool copy_vertical = false;
+  bool copy_diagonal = false;
+  if (all(pixel < trace_dims))
+  {
+    const uint divisor = max(refl_flags.z, 1u);
+    const uint2 full = max(uint2(refl_dims.z, refl_dims.w), uint2(1u, 1u));
+    const uint2 pf = min(pixel * divisor + divisor / 2u, full - 1u);
+    const float4 guide = g_refl_guide.Load(int3(pf, 0));
+    const bool glossy = guide.z > 0.0 && guide.x < saturate(refl_ssr_fade.x);
+    const bool mirror = guide.x <= 0.0;
+    // Mirrors keep their ray at every kept pixel; glossy pixels keep at most one per quad.
+    keep = glossy && (mirror || WrvSsrIsBaseRay(pixel, samples_per_quad)) ? 1u : 0u;
+    if (samples_per_quad < 4u && WrvSsrIsBaseRay(pixel, samples_per_quad))
+    {
+      copy_horizontal = WrvSsrNeedsCopy(uint2(pixel.x ^ 1u, pixel.y), trace_dims);
+      if (samples_per_quad == 1u)
+      {
+        copy_vertical = WrvSsrNeedsCopy(uint2(pixel.x, pixel.y ^ 1u), trace_dims);
+        copy_diagonal = WrvSsrNeedsCopy(uint2(pixel.x ^ 1u, pixel.y ^ 1u), trace_dims);
+      }
+    }
+  }
+
+  g_scan[lane] = keep;
+  g_group_base = 0u;
+  GroupMemoryBarrierWithGroupSync();
+  // Hillis-Steele inclusive scan over the 64 lanes: one barrier on each side of every doubling step.
+  for (uint offset = 1u; offset < 64u; offset <<= 1u)
+  {
+    const uint add = lane >= offset ? g_scan[lane - offset] : 0u;
+    GroupMemoryBarrierWithGroupSync();
+    g_scan[lane] += add;
+    GroupMemoryBarrierWithGroupSync();
+  }
+  const uint local_index = lane == 0u ? 0u : g_scan[lane - 1u];
+  const uint group_rays = g_scan[63];
+  if (lane == 0u && group_rays > 0u)
+  {
+    uint base_index = 0u;
+    InterlockedAdd(g_ray_counter[0], group_rays, base_index);
+    g_group_base = base_index;
+  }
+  GroupMemoryBarrierWithGroupSync();
+  if (keep != 0u)
+  {
+    g_ray_list[g_group_base + local_index] = ((copy_diagonal ? 1u : 0u) << 31)
+        | ((copy_vertical ? 1u : 0u) << 30) | ((copy_horizontal ? 1u : 0u) << 29)
+        | ((pixel.y & 0x3FFFu) << 15) | (pixel.x & 0x7FFFu);
+  }
+}

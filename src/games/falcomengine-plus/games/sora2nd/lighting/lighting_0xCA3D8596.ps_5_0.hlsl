@@ -1242,7 +1242,8 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
       dynCubeReflActive = true;
     }
     if (!dynCubeReflResolveActive) {
-      // WRV M3.1: replace the cube/planar sample here; the game's own SSR below still layers on top of it.
+      // WRV M3.1: replace the cube/planar sample here, then M3.2: WRV's own screen-space trace replaces the game's SSR
+      // layer, so the t24 blend below only contributes where t52 has no coverage.
       r21.xyz = WrvSpecularReflection(r21.xyz, v1.xy, wrvSpecTex);
       // ── Existing vanilla/custom SSR eligibility + blend (kept when no new SSR/force path) ──
       r8.z = (int)r1.z & 2;
@@ -1253,6 +1254,7 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
       } else {
         r22.xyzw = float4(0, 0, 0, 0);   // no SSR contribution on this pixel
       }
+      r22.w = r22.w * WrvGameSsrWeight(v1.xy, wrvSpecTex);
       // Environment-vs-SSR replacement blend (AMD SSSR fallback model):
       // α=0 → cubemap unchanged · α=1 → SSR replaces · intermediate blends.
       r22.xyz = r22.xyz + -r21.xyz;
@@ -1348,7 +1350,8 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
       dynCubeReflDir = dynCubeSampleFinalB;
       dynCubeReflActive = true;
       if (!dynCubeReflResolveActive) {
-        // WRV M3.1: replace the cube/planar sample here; the game's own SSR below still layers on top of it.
+        // WRV M3.1: replace the cube/planar sample here, then M3.2: the t24 blend below only contributes where t52 has no
+        // coverage.
         r21.xyz = WrvSpecularReflection(r21.xyz, v1.xy, wrvSpecTex);
         // ── Existing vanilla/custom SSR eligibility + blend (site 2, kept when no new SSR/force path) ──
         r5.y = (int)r1.z & 2;
@@ -1359,6 +1362,7 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
         } else {
           r23.xyzw = float4(0, 0, 0, 0);
         }
+        r23.w = r23.w * WrvGameSsrWeight(v1.xy, wrvSpecTex);
         // Environment-vs-SSR replacement blend (site 2).
         r23.xyz = r23.xyz + -r21.xyz;
         r21.xyz = r23.www * r23.xyz + r21.xyz;

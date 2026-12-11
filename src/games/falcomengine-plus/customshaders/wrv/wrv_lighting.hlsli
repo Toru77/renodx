@@ -47,4 +47,12 @@ float3 WrvSpecularReflection(float3 game_sample, float2 uv, Texture2D<float4> sp
   return lerp(game_sample, spec.rgb * shader_injection_data.wrv_refl_intensity, saturate(spec.a));
 }
 
+// M3.2: WRV traces its own screen-space reflections, so the game's SSR layer must not be added on top of them. Returns the
+// share of the game's SSR blend that survives at this pixel: 1 while wrv_spec_bound is cone-only (1), and otherwise the
+// part of the pixel t52 does not cover, so a WRV miss still shows the game's SSR.
+float WrvGameSsrWeight(float2 uv, Texture2D<float4> spec_tex) {
+  if (shader_injection_data.wrv_spec_bound < 1.5f) return 1.0f;
+  return 1.0f - saturate(spec_tex.SampleLevel(samPoint_s, uv, 0).a);
+}
+
 #endif

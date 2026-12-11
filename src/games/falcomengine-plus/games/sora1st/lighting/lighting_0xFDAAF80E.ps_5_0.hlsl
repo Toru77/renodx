@@ -996,7 +996,8 @@ void main(
       dynCubeReflActive = true;
     }
     if (!dynCubeReflResolveActive) {
-      // WRV M3.1: replace the cube/planar sample here; the game's own SSR below still layers on top of it.
+      // WRV M3.1: replace the cube/planar sample here, then M3.2: WRV's own screen-space trace replaces the game's SSR
+      // layer, so the t24 blend below only contributes where t52 has no coverage.
       r17.xyz = WrvSpecularReflection(r17.xyz, v1.xy, wrvSpecTex);
       // ── Existing vanilla SSR eligibility + blend (kept when no new SSR/force path) ──
       r8.w = (int)r1.z & 2;
@@ -1007,6 +1008,7 @@ void main(
       } else {
         r18.xyzw = float4(0, 0, 0, 0);   // no SSR contribution on this pixel
       }
+      r18.w = r18.w * WrvGameSsrWeight(v1.xy, wrvSpecTex);
       // Environment-vs-SSR replacement blend (AMD SSSR fallback model):
       // α=0 → cubemap unchanged · α=1 → SSR replaces · intermediate blends.
       r18.xyz = r18.xyz + -r17.xyz;
@@ -1108,7 +1110,8 @@ void main(
       dynCubeReflDir = dynCubeSampleFinalB;
       dynCubeReflActive = true;
       if (!dynCubeReflResolveActive) {
-        // WRV M3.1: replace the cube/planar sample here; the game's own SSR below still layers on top of it.
+        // WRV M3.1: replace the cube/planar sample here, then M3.2: the t24 blend below only contributes where t52 has no
+        // coverage.
         r17.xyz = WrvSpecularReflection(r17.xyz, v1.xy, wrvSpecTex);
         // ── Existing vanilla SSR eligibility + blend (site 2, kept when no new SSR/force path) ──
         r2.x = (int)r1.z & 2;
@@ -1119,6 +1122,7 @@ void main(
         } else {
           r19.xyzw = float4(0, 0, 0, 0);
         }
+        r19.w = r19.w * WrvGameSsrWeight(v1.xy, wrvSpecTex);
         // Environment-vs-SSR replacement blend (site 2).
         r19.xyz = r19.xyz + -r17.xyz;
         r17.xyz = r19.www * r19.xyz + r17.xyz;

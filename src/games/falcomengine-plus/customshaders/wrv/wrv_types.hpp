@@ -57,7 +57,9 @@ enum class WrvDebugView : uint8_t {
   REFLECTION_GUIDE = 12,
   REFLECTION_CONE_RAW = 13,
   REFLECTION_FINAL = 14,
-  COUNT = 15,
+  SSR_CONFIDENCE = 15,
+  REFLECTION_SOURCE = 16,
+  COUNT = 17,
 };
 
 // M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade. Custom stores up to eight
@@ -70,6 +72,12 @@ inline constexpr uint32_t kWrvAnisoMipCount = 3u;
 inline constexpr uint32_t kWrvAnisoMipDivisor = 4u;  // mip 2 is 1/4 along each axis
 // M2.2 SH pyramid depth: log2(16) mips starting at 1/2 resolution (1/2, 1/4, 1/8, 1/16).
 inline constexpr uint32_t kWrvShMaxLevels = 4u;
+// Explicit per-level SRV/UAV slots a WRV pyramid allocates. The SH chain uses kWrvShMaxLevels of them and the M3.2
+// depth pyramid uses kWrvHizLevels, so one texture type and one creation helper serve both.
+inline constexpr uint32_t kWrvPyramidMaxLevels = 10u;
+// M3.2 depth pyramid: full-resolution level 0 plus nine halvings, i.e. 512-texel cells at the coarsest level. The
+// traversal clamps to this count, so a ray never leaves the chain.
+inline constexpr uint32_t kWrvHizLevels = 10u;
 inline constexpr uint32_t kWrvDummyRtvSize = 128u;
 // Persistent world-space lamp cache: capacity, TTL, and the camera-jump thresholds that force a burst refresh or a wipe.
 inline constexpr uint32_t kWrvLampCapacity = 256u;
@@ -155,7 +163,8 @@ struct alignas(16) WrvGiShTemporalCb {
 };
 static_assert(sizeof(WrvGiShTemporalCb) == 64u, "WrvGiShTemporalCb mirrors cbuffer WrvGiShTemporal at b10");
 
-// b10 WrvReflection: the M3.1 guide, cone and resolve. Mirrored by wrv_reflection_common.hlsli.
+// b10 WrvReflection: the M3.1 guide, cone and resolve plus the M3.2 screen-space trace. Mirrored by
+// wrv_reflection_common.hlsli.
 struct alignas(16) WrvReflectionCb {
   uint32_t dims[4];       // x trace_w, y trace_h, z full_w, w full_h
   uint32_t flags[4];      // x profile, y depth inverted, z trace divisor, w history valid
@@ -166,8 +175,12 @@ struct alignas(16) WrvReflectionCb {
   float trace[4];         // x min aperture (radians), y max distance (m)
   float apply[4];         // x surfaces, y crystal, z planar mirrors, w reserved water
   float fallback[4];      // x rough fallback start, y rough fallback width
+  uint32_t ssr[4];        // x enable, y colour source, z rays per quad, w most detailed mip
+  float ssr_fade[4];      // x roughness cutoff, y roughness fade width, z grazing fade start, w grazing fade end
+  float ssr_hit[4];       // x edge fade, y confidence strength, z depth thickness (m), w max ray length (m)
+  uint32_t ssr_flags[4];  // x max intersections, y hi-z levels, z bit0 scene colour valid bit1 IS-FAST bound, w hi-z stage
 };
-static_assert(sizeof(WrvReflectionCb) == 144u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
+static_assert(sizeof(WrvReflectionCb) == 208u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
 
 // WrvShCb.flags.x bits. Mirrored by wrv_gi_sh_common.hlsli.
 inline constexpr uint32_t kWrvShFlagLumaL1 = 1u << 0u;
@@ -252,6 +265,23 @@ inline float g_refl_leak_bias = 1.f;
 inline float g_refl_temporal_strength = 0.95f;
 inline float g_refl_temporal_clamp = 1.f;
 inline float g_refl_mirror_sharpness = 1.f;
+// M3.2 screen-space trace layered over the cone. Defaults are the plan's SSR table; Variance-Guided Rays stays inert
+// (and hidden) until M3.3's DNSR supplies the temporal variance mask.
+inline float g_refl_ssr = 1.f;
+inline float g_refl_ssr_colour_source = 0.f;  // 0 Previous frame, 1 WRV radiance
+inline float g_refl_ssr_max_intersections = 64.f;
+inline float g_refl_ssr_most_detailed_mip = 0.f;
+inline float g_refl_ssr_depth_thickness = 0.15f;
+inline float g_refl_ssr_max_ray_length = 50.f;
+inline float g_refl_ssr_roughness_cutoff = 0.55f;
+inline float g_refl_ssr_roughness_fade = 0.20f;
+inline float g_refl_ssr_rays_per_quad = 1.f;
+inline float g_refl_ssr_variance_guided = 1.f;
+inline float g_refl_ssr_variance_threshold = 0.002f;
+inline float g_refl_ssr_edge_fade = 0.10f;
+inline float g_refl_ssr_grazing_start = 0.65f;
+inline float g_refl_ssr_grazing_end = 0.92f;
+inline float g_refl_ssr_confidence_strength = 1.f;
 inline float g_char_gi_strength = 0.75f;
 // M2.7c character ambient replace: the estimated probe-ambient share a character colour loses before the bounce is added,
 // so characters only add the world's bounce and match the world around them. Host-resolved, so off means unchanged.
@@ -432,7 +462,7 @@ inline bool ApplyCustomVolume() {
 inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT)> kWrvDebugViewLabels = {
     "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume",
     "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility", "Sky Light", "Reflection Guide",
-    "Reflection Cone Raw", "Reflection Final"};
+    "Reflection Cone Raw", "Reflection Final", "SSR Confidence", "Reflection Source"};
 
 inline uint32_t RequestedQualityTier() {
   const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));
@@ -610,8 +640,12 @@ enum class WrvGpuRow : uint32_t {
   REFL_GUIDE,
   REFL_CONE,
   REFL_RESOLVE,
+  HIZ,
+  SSSR_CLASSIFY,
+  SSSR_INTERSECT,
   DEBUG_VIEW,
   COPY_SCENE_CB,
+  REFL_SCENE_COPY,
   COPY_LAMP_READBACK,
   COPY_OCTANT_READBACK,
   GAME_LIGHTING_DRAW,
@@ -862,6 +896,9 @@ struct WrvRuntimeStats {
   uint32_t refl_env_face = 0u;
   uint32_t refl_env_levels = 0u;
   uint64_t refl_bytes = 0u;
+  // M3.2: whether the screen-space trace ran for the last presented frame and how many rays it dispatched.
+  bool refl_ssr_active = false;
+  uint32_t refl_ray_count = 0u;
   // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
   bool ao_isfast = false;
   bool gi_sh_isfast = false;
@@ -978,6 +1015,8 @@ struct WrvM0Census {
   uint32_t wrv_refl_env_face = 0u;
   uint32_t wrv_refl_env_levels = 0u;
   uint64_t wrv_refl_bytes = 0u;
+  bool wrv_refl_ssr_active = false;
+  uint32_t wrv_refl_ray_count = 0u;
   // M2.6 foliage caster learning, published once per present.
   uint32_t wrv_foliage_pairs = 0u;
   uint32_t wrv_foliage_ambiguous = 0u;

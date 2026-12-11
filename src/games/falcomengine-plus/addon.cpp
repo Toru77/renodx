@@ -11932,6 +11932,8 @@ static bool OnBeforeTonemapDraw(reshade::api::command_list* cmd_list) {
     const bool depth_valid = d->captured_depth_live.load() && d->captured_depth_srv.handle != 0u;
     falcom_wrv::backend::OnSkyCapture(cmd_list,
                                       depth_valid ? d->captured_depth_srv : reshade::api::resource_view{});
+    // WRV M3.2: the same pre-tonemap HDR scene is the screen-space trace's previous-frame colour source.
+    falcom_wrv::backend::OnSceneColourCapture(cmd_list);
   }
   // FG M3: records the tonemap target and this frame's depth and motion; they are copied once the tonemap drew.
   if (falcom_framegen::passthrough::g_framegen_mode >= 0.5f) {
@@ -19046,6 +19048,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     };
     // M3.1: every reflection row except the master switch belongs to WRV Reflections.
     const auto wrv_refl_row_enabled = []() { return falcom_wrv::g_reflections >= 0.5f; };
+    // M3.2: the screen-space rows only matter while the trace they tune is on.
+    const auto wrv_ssr_row_enabled = []() {
+      return falcom_wrv::g_reflections >= 0.5f && falcom_wrv::g_refl_ssr >= 0.5f;
+    };
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvQuality",
         .binding = &falcom_wrv::g_quality,
@@ -20988,6 +20994,227 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .format = "%.2f",
         .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
           return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSsr",
+        .binding = &falcom_wrv::g_refl_ssr,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Screen-Space Reflections",
+        .section = "WRV Reflections",
+        .tooltip = "Traces a screen-space ray through the depth pyramid for glossy surfaces and hands the result to the "
+                   "cone composite, so reflections keep contact detail the clipmap cannot resolve. Off is cone-only.",
+        .labels = {"Off", "On"},
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSsrColourSource",
+        .binding = &falcom_wrv::g_refl_ssr_colour_source,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "SSR Colour Source",
+        .section = "WRV Reflections",
+        .tooltip = "Previous frame: the lit HDR scene the tonemap draw showed, reprojected through the game's motion "
+                   "vectors, so hits carry the exact game look including fog and characters. WRV radiance: this frame's "
+                   "half-resolution sender radiance, no lag but approximate and without specular.",
+        .labels = {"Previous frame", "WRV radiance"},
+        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+          return wrv_visible() && wrv_ssr_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSsrMaxIntersections",
+        .binding = &falcom_wrv::g_refl_ssr_max_intersections,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 64.f,
+        .label = "SSR Max Intersections",
+        .section = "WRV Reflections",
+        .tooltip = "Hi-Z steps a screen-space ray may take. More steps reach further at mirror accuracy but cost more.",
+        .min = 8.f,
+        .max = 256.f,
+        .format = "%d",
+        .is_visible = [wrv_visible, wrv_advanced, wrv_ssr_row_enabled]() {
+          return wrv_visible() && wrv_advanced() && wrv_ssr_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSsrMostDetailedMip",
+        .binding = &falcom_wrv::g_refl_ssr_most_detailed_mip,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "SSR Most Detailed Mip",
+        .section = "WRV Reflections",
+        .tooltip = "Highest-detail depth pyramid level a glossy ray starts from. Higher is faster but loses thin detail; "
+                   "mirror pixels always start at level 0.",
+        .min = 0.f,
+        .max = 3.f,
+        .format = "%d",
+        .is_visible = [wrv_visible, wrv_advanced, wrv_ssr_row_enabled]() {
+          return wrv_visible() && wrv_advanced() && wrv_ssr_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSsrDepthThickness",
+        .binding = &falcom_wrv::g_refl_ssr_depth_thickness,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.15f,
+        .label = "SSR Depth Thickness",
+        .section = "WRV Reflections",
+        .tooltip = "Depth difference a screen-space hit may sit behind the surface and still count. Thicker hides gaps, "
+                   "thinner avoids false hits behind objects.",
+        .min = 0.01f,
+        .max = 2.f,
+        .format = "%.2f m",
+        .is_visible = [wrv_visible, wrv_advanced, wrv_ssr_row_enabled]() {
+          return wrv_visible() && wrv_advanced() && wrv_ssr_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSsrMaxRayLength",
+        .binding = &falcom_wrv::g_refl_ssr_max_ray_length,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 50.f,
+        .label = "SSR Max Ray Length",
+        .section = "WRV Reflections",
+        .tooltip = "Longest screen-space ray in metres. Beyond this the hit is discarded and the cone takes over.",
+        .min = 1.f,
+        .max = 500.f,
+        .format = "%.0f m",
+        .is_visible = [wrv_visible, wrv_advanced, wrv_ssr_row_enabled]() {
+          return wrv_visible() && wrv_advanced() && wrv_ssr_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSsrRoughnessCutoff",
+        .binding = &falcom_wrv::g_refl_ssr_roughness_cutoff,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.55f,
+        .label = "SSR Roughness Cutoff",
+        .section = "WRV Reflections",
+        .tooltip = "Tuned roughness above which no screen-space ray is traced; those surfaces are cone-only.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+          return wrv_visible() && wrv_ssr_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSsrRoughnessFade",
+        .binding = &falcom_wrv::g_refl_ssr_roughness_fade,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.20f,
+        .label = "SSR Roughness Fade",
+        .section = "WRV Reflections",
+        .tooltip = "Width of the fade from the screen-space hit to the cone above SSR Roughness Cutoff.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+          return wrv_visible() && wrv_ssr_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSsrRaysPerQuad",
+        .binding = &falcom_wrv::g_refl_ssr_rays_per_quad,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "SSR Rays per Quad",
+        .section = "WRV Reflections",
+        .tooltip = "Rays traced for a glossy 2x2 pixel quad; the rest of the quad reuses that ray's result. Mirror pixels "
+                   "always get one ray each.",
+        .labels = {"1", "2", "4"},
+        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+          return wrv_visible() && wrv_ssr_row_enabled();
+        },
+    });
+    // M3.3 owns the temporal variance mask these two rows tune, so they are hidden until the DNSR port lands.
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSsrVarianceGuided",
+        .binding = &falcom_wrv::g_refl_ssr_variance_guided,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "SSR Variance-Guided Rays",
+        .section = "WRV Reflections",
+        .tooltip = "Extra rays on tiles whose temporal variance is high. Needs the M3.3 denoiser's variance mask.",
+        .labels = {"Off", "On"},
+        .is_visible = HiddenWrvCustomRow,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSsrVarianceThreshold",
+        .binding = &falcom_wrv::g_refl_ssr_variance_threshold,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.002f,
+        .label = "SSR Variance Threshold",
+        .section = "WRV Reflections",
+        .tooltip = "Temporal variance above which Variance-Guided Rays traces the extra ray. Needs the M3.3 denoiser.",
+        .min = 0.f,
+        .max = 0.05f,
+        .format = "%.4f",
+        .is_visible = HiddenWrvCustomRow,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSsrEdgeFade",
+        .binding = &falcom_wrv::g_refl_ssr_edge_fade,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.10f,
+        .label = "SSR Edge Fade",
+        .section = "WRV Reflections",
+        .tooltip = "Width of the fade where a screen-space hit approaches the screen border, in fractions of the screen.",
+        .min = 0.f,
+        .max = 0.5f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+          return wrv_visible() && wrv_ssr_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSsrGrazingStart",
+        .binding = &falcom_wrv::g_refl_ssr_grazing_start,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.65f,
+        .label = "SSR Grazing Fade Start",
+        .section = "WRV Reflections",
+        .tooltip = "N dot V at which the fade for rays heading back toward the camera starts.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+          return wrv_visible() && wrv_ssr_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSsrGrazingEnd",
+        .binding = &falcom_wrv::g_refl_ssr_grazing_end,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.92f,
+        .label = "SSR Grazing Fade End",
+        .section = "WRV Reflections",
+        .tooltip = "N dot V at which the screen-space hit is fully faded out toward the cone.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+          return wrv_visible() && wrv_ssr_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSsrConfidenceStrength",
+        .binding = &falcom_wrv::g_refl_ssr_confidence_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "SSR Confidence Strength",
+        .section = "WRV Reflections",
+        .tooltip = "Biases the hand-off between the screen-space hit and the cone. 0 is cone-only, above 1 trusts weak "
+                   "screen-space hits sooner.",
+        .min = 0.f,
+        .max = 2.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+          return wrv_visible() && wrv_ssr_row_enabled();
         },
     });
     settings.push_back(new renodx::utils::settings::Setting{

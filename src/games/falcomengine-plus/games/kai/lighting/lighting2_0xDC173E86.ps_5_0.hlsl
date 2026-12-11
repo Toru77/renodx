@@ -644,8 +644,10 @@ void main(
       r5.y = max((float)envLevels - 1.0, 0.0) * r18.z;
       r19.xyz = texEnvMap_g.SampleLevel(SmplCube_s, r20.xyz, r5.y).xyz;
     }
-    // WRV M3.1: replace the cube/planar sample here; the game's own SSR below still layers on top of it.
+    // WRV M3.1: replace the cube/planar sample here, then M3.2: WRV's own screen-space trace replaces the game's SSR
+    // layer, so the t24 blend below only contributes where t52 has no coverage.
     r19.xyz = WrvSpecularReflection(r19.xyz, v1.xy, wrvSpecTex);
+    r15.w = r15.w * WrvGameSsrWeight(v1.xy, wrvSpecTex);
     r20.xyz = -r19.xyz + r15.xyz;
     r20.xyz = r15.www * r20.xyz + r19.xyz;
     r19.xyz = r1.xxx ? r20.xyz : r19.xyz;
