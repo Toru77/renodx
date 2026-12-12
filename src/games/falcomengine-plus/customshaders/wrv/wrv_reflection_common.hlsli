@@ -32,6 +32,7 @@ cbuffer WrvReflection : register(b10)
                         // roughness blur
   float4 refl_variance; // x threshold, y variance-guided rays enabled, z previous variance mask valid, w motion bound
   float4 refl_cache;    // x world cache bound, y strength, z tolerance, w hit mode (0 cone, 1 voxel ray)
+  uint4 refl_world_cache; // x entry count, y frame index (compared against each entry's last-write frame)
 };
 
 static const float WRV_REFLECTION_PI = 3.14159265358979323846;
@@ -105,56 +106,6 @@ float WrvReflectionHalfAngle(float tuned_roughness)
 float WrvKarisWeight(float3 radiance)
 {
   return 1.0 / (1.0 + max(dot(max(radiance, 0.0), float3(0.2126, 0.7152, 0.0722)), 0.0));
-}
-
-// Standard D3D TextureCube texel -> direction mapping for the reflection world cache, face order +X, -X, +Y, -Y, +Z, -Z.
-// `uv` is the texel centre in 0..1 on that face. A cube lookup of the returned direction therefore lands on the texel the
-// capture wrote for it, so the cache only needs this forward mapping (TextureCube performs the inverse).
-float3 WrvCubeTexelDirection(uint face, float2 uv)
-{
-  const float u = uv.x * 2.0 - 1.0;
-  const float v = uv.y * 2.0 - 1.0;
-  float3 direction;
-  if (face == 0u) {
-    direction = float3(1.0, -v, -u);
-  } else if (face == 1u) {
-    direction = float3(-1.0, -v, u);
-  } else if (face == 2u) {
-    direction = float3(u, 1.0, v);
-  } else if (face == 3u) {
-    direction = float3(u, -1.0, -v);
-  } else if (face == 4u) {
-    direction = float3(u, -v, 1.0);
-  } else {
-    direction = float3(-u, -v, -1.0);
-  }
-  return normalize(direction);
-}
-
-// The exact inverse of WrvCubeTexelDirection: the major axis selects the face and the same u/v conventions give the face's
-// texel, clamped to `size - 1`. A texel centre reconstructed from its WrvCubeTexelDirection direction lands on that texel
-// again, so the world-cache reprojection moves a cached position to the texel the capture would have written for it. `dir`
-// must be a finite nonzero direction: its largest component is then at least 1/sqrt(3), so no division is unbounded.
-void WrvCubeDirectionToTexel(float3 dir, uint size, out uint face, out uint2 texel)
-{
-  const float3 magnitude = abs(dir);
-  float u = 0.0;
-  float v = 0.0;
-  if (magnitude.x >= magnitude.y && magnitude.x >= magnitude.z) {
-    face = dir.x >= 0.0 ? 0u : 1u;
-    u = -dir.z / dir.x;
-    v = -dir.y / dir.x * sign(dir.x);
-  } else if (magnitude.y >= magnitude.z) {
-    face = dir.y >= 0.0 ? 2u : 3u;
-    u = dir.x / dir.y * sign(dir.y);
-    v = dir.z / dir.y;
-  } else {
-    face = dir.z >= 0.0 ? 4u : 5u;
-    u = dir.x / dir.z;
-    v = -dir.y / dir.z * sign(dir.z);
-  }
-  const uint2 last_texel = size > 0u ? uint2(size - 1u, size - 1u) : uint2(0u, 0u);
-  texel = min((uint2)floor((float2(u, v) * 0.5 + 0.5) * (float)size), last_texel);
 }
 
 #endif  // WRV_REFLECTION_COMMON_HLSLI

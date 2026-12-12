@@ -346,31 +346,14 @@ struct WrvBackendState {
   // M3.6: why the water hook did or did not bind this frame ("none" until it runs, "ok", or the first failure's cause).
   std::string water_reason = "none";
 
-  // M3.13 reflection world cache: two ping-pong six-face sets of a colour cube (RGBA16F, mip chain for footprint blur)
-  // and a position cube (RGBA32F, world xyz + validity/age). The capture reads the last written set as its history and the
-  // cone/water lookups sample it as two TextureCube SRVs; the capture writes them as Texture2DArray mip-0 views.
-  struct WrvReflCacheSet {
-    ID3D11Texture2D* color_tex = nullptr;
-    ID3D11ShaderResourceView* color_cube_srv = nullptr;
-    ID3D11ShaderResourceView* color_array_srv = nullptr;
-    ID3D11UnorderedAccessView* color_uav = nullptr;
-    ID3D11Texture2D* position_tex = nullptr;
-    ID3D11ShaderResourceView* position_cube_srv = nullptr;
-    ID3D11ShaderResourceView* position_array_srv = nullptr;
-    ID3D11UnorderedAccessView* position_uav = nullptr;
-  };
-  std::array<WrvReflCacheSet, 2> refl_cache = {};
-  // M3.18: the reprojection key, one R32_UINT distance-from-camera per texel of a single six-face cube. The reprojection's
-  // key pass fills it and its resolve pass keeps the nearest surface each new texel receives.
-  ID3D11Texture2D* refl_cache_key_tex = nullptr;
-  ID3D11ShaderResourceView* refl_cache_key_srv = nullptr;
-  ID3D11UnorderedAccessView* refl_cache_key_uav = nullptr;
-  uint32_t refl_cache_index = 0u;
-  uint32_t refl_cache_size = 0u;
-  uint32_t refl_cache_mips = 0u;
+  // M3.21 reflection world cache: one structured buffer of uint4 entries (key fingerprint, colour as f16 pairs, last-write
+  // frame) at a world-cell hash the write pass fills every frame and the cone/water lookups read from.
+  ID3D11Buffer* refl_cache_buffer = nullptr;
+  ID3D11ShaderResourceView* refl_cache_srv = nullptr;
+  ID3D11UnorderedAccessView* refl_cache_uav = nullptr;
+  uint32_t refl_cache_entries = 0u;
   uint64_t refl_cache_bytes = 0u;
   uint64_t refl_cache_frame = std::numeric_limits<uint64_t>::max();
-  bool refl_cache_history_ok = false;
   std::string refl_cache_reason = "not run";
 
   // Constant buffers and pipelines.
@@ -443,12 +426,8 @@ struct WrvBackendState {
   ID3D11ComputeShader* dnsr_blur_cs = nullptr;
   // M3.4 water trace.
   ID3D11ComputeShader* water_trace_cs = nullptr;
-  // M3.13 reflection world cache capture. Optional: a failure disables the cache, never WRV.
-  ID3D11ComputeShader* refl_cache_capture_cs = nullptr;
-  // M3.18 world-cache reprojection (key then resolve). Optional: a failure skips the reprojection and the capture runs as
-  // before.
-  ID3D11ComputeShader* refl_cache_reproject_cs = nullptr;
-  ID3D11ComputeShader* refl_cache_reproject_key_cs = nullptr;
+  // M3.21 world-cache write. Optional: a failure disables the cache, never WRV.
+  ID3D11ComputeShader* refl_cache_write_cs = nullptr;
   ID3D11Buffer* reflection_cb = nullptr;
   ID3D11RasterizerState* voxel_rasterizer = nullptr;
   ID3D11DepthStencilState* voxel_depth_state = nullptr;
@@ -1124,28 +1103,15 @@ inline bool EnsureSkyTargets(ID3D11Device* device, ID3D11DeviceContext* context)
   return true;
 }
 
-// M3.13: releases both ping-pong world-cache sets and their footprint accounting.
+// M3.21: releases the world-cache table and its footprint accounting.
 inline void ReleaseReflectionCache(WrvBackendState& state) {
-  for (auto& set : state.refl_cache) {
-    ReleaseCom(set.color_uav);
-    ReleaseCom(set.color_array_srv);
-    ReleaseCom(set.color_cube_srv);
-    ReleaseCom(set.color_tex);
-    ReleaseCom(set.position_uav);
-    ReleaseCom(set.position_array_srv);
-    ReleaseCom(set.position_cube_srv);
-    ReleaseCom(set.position_tex);
-  }
-  ReleaseCom(state.refl_cache_key_uav);
-  ReleaseCom(state.refl_cache_key_srv);
-  ReleaseCom(state.refl_cache_key_tex);
+  ReleaseCom(state.refl_cache_uav);
+  ReleaseCom(state.refl_cache_srv);
+  ReleaseCom(state.refl_cache_buffer);
   state.vram_bytes = state.vram_bytes >= state.refl_cache_bytes ? state.vram_bytes - state.refl_cache_bytes : 0u;
   state.refl_cache_bytes = 0u;
-  state.refl_cache_index = 0u;
-  state.refl_cache_size = 0u;
-  state.refl_cache_mips = 0u;
+  state.refl_cache_entries = 0u;
   state.refl_cache_frame = std::numeric_limits<uint64_t>::max();
-  state.refl_cache_history_ok = false;
 }
 
 // M3.17: releases the per-pixel world-cache debug target and its footprint accounting. Its bytes are kept inside
@@ -1329,9 +1295,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.dnsr_temporal_cs);
   ReleaseCom(state.dnsr_blur_cs);
   ReleaseCom(state.water_trace_cs);
-  ReleaseCom(state.refl_cache_capture_cs);
-  ReleaseCom(state.refl_cache_reproject_cs);
-  ReleaseCom(state.refl_cache_reproject_key_cs);
+  ReleaseCom(state.refl_cache_write_cs);
   ReleaseCom(state.reflection_cb);
   ReleaseSceneCbCopy(state);
   ReleaseCom(state.voxel_rasterizer);
@@ -1980,16 +1944,9 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
       return false;
     }
   }
-  // M3.13 world cache capture: optional, so a failure only turns the cache off.
-  if (state.refl_cache_capture_cs == nullptr) {
-    CreateComputeShader(device, __wrv_refl_cache_capture, &state.refl_cache_capture_cs);
-  }
-  // M3.18 world cache reprojection: optional, so a failure runs the capture without it.
-  if (state.refl_cache_capture_cs != nullptr && state.refl_cache_reproject_cs == nullptr) {
-    CreateComputeShader(device, __wrv_refl_cache_reproject, &state.refl_cache_reproject_cs);
-  }
-  if (state.refl_cache_reproject_cs != nullptr && state.refl_cache_reproject_key_cs == nullptr) {
-    CreateComputeShader(device, __wrv_refl_cache_reproject_key, &state.refl_cache_reproject_key_cs);
+  // M3.21 world-cache write: optional, so a failure only turns the cache off.
+  if (state.refl_cache_write_cs == nullptr) {
+    CreateComputeShader(device, __wrv_wcache_write, &state.refl_cache_write_cs);
   }
   return true;
 }
@@ -2467,144 +2424,47 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
   return true;
 }
 
-// M3.13 world-cache sizes behind World Cache Size 0/1/2.
-inline constexpr std::array<uint32_t, 3> kWrvReflCacheSizes = {256u, 512u, 1024u};
+// M3.21 world-cache entry counts behind World Cache Size 0/1/2: 16, 64 and 128 MB of uint4 entries.
+inline constexpr std::array<uint32_t, 3> kWrvReflCacheEntries = {1u << 20u, 1u << 22u, 1u << 23u};
 
-// M3.13: creates the two ping-pong world-cache sets at the selected cube size, or rebuilds them when the size changed. The
-// colour cube keeps a mip chain (rendered into a TextureCube, generated in place) so a lookup can blur by the cone's
-// footprint; where the format cannot autogenerate mips it stays a single level. The position cube is one level.
+// M3.21: creates the world-cache table at the selected entry count, or rebuilds it when the size changed. A new table is
+// cleared, so every zero key starts empty; a failure only turns the cache off and never latches WRV as failed.
 inline bool EnsureReflectionCache(ID3D11Device* device, ID3D11DeviceContext* context) {
   WrvBackendState& state = g_backend;
-  const uint32_t size = kWrvReflCacheSizes[static_cast<size_t>(
+  const uint32_t entries = kWrvReflCacheEntries[static_cast<size_t>(
       std::clamp<int>(static_cast<int>(std::lround(g_refl_cache_size)), 0, 2))];
-  if (state.refl_cache[0].color_tex != nullptr && state.refl_cache_size == size) return true;
+  if (state.refl_cache_buffer != nullptr && state.refl_cache_entries == entries) return true;
   ReleaseReflectionCache(state);
   if (device == nullptr || context == nullptr) return false;
 
-  UINT format_support = 0u;
-  const bool mip_chain = SUCCEEDED(device->CheckFormatSupport(DXGI_FORMAT_R16G16B16A16_FLOAT, &format_support))
-      && (format_support & D3D11_FORMAT_SUPPORT_RENDER_TARGET) != 0u
-      && (format_support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN) != 0u;
-  uint32_t created_mips = 1u;
-  for (uint32_t slot = 0u; slot < 2u; ++slot) {
-    auto& set = state.refl_cache[slot];
-    const D3D11_TEXTURE2D_DESC color_desc = {
-        .Width = size,
-        .Height = size,
-        .MipLevels = mip_chain ? 0u : 1u,
-        .ArraySize = 6u,
-        .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-        .SampleDesc = {.Count = 1u, .Quality = 0u},
-        .Usage = D3D11_USAGE_DEFAULT,
-        .BindFlags = mip_chain ? static_cast<UINT>(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS
-                                                   | D3D11_BIND_RENDER_TARGET)
-                               : static_cast<UINT>(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS),
-        .MiscFlags = mip_chain ? static_cast<UINT>(D3D11_RESOURCE_MISC_TEXTURECUBE | D3D11_RESOURCE_MISC_GENERATE_MIPS)
-                               : static_cast<UINT>(D3D11_RESOURCE_MISC_TEXTURECUBE),
-    };
-    const D3D11_TEXTURE2D_DESC position_desc = {
-        .Width = size,
-        .Height = size,
-        .MipLevels = 1u,
-        .ArraySize = 6u,
-        .Format = DXGI_FORMAT_R32G32B32A32_FLOAT,
-        .SampleDesc = {.Count = 1u, .Quality = 0u},
-        .Usage = D3D11_USAGE_DEFAULT,
-        .BindFlags = static_cast<UINT>(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS),
-        .MiscFlags = static_cast<UINT>(D3D11_RESOURCE_MISC_TEXTURECUBE),
-    };
-    D3D11_TEXTURE2D_DESC created_desc = {};
-    bool created = SUCCEEDED(device->CreateTexture2D(&color_desc, nullptr, &set.color_tex));
-    if (created) {
-      set.color_tex->GetDesc(&created_desc);
-      created_mips = created_desc.MipLevels;
-      const D3D11_SHADER_RESOURCE_VIEW_DESC cube_srv = {
-          .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-          .ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE,
-          .TextureCube = {.MostDetailedMip = 0u, .MipLevels = created_desc.MipLevels},
-      };
-      const D3D11_SHADER_RESOURCE_VIEW_DESC array_srv = {
-          .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-          .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
-          .Texture2DArray = {.MostDetailedMip = 0u, .MipLevels = 1u, .FirstArraySlice = 0u, .ArraySize = 6u},
-      };
-      const D3D11_UNORDERED_ACCESS_VIEW_DESC color_uav = {
-          .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-          .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY,
-          .Texture2DArray = {.MipSlice = 0u, .FirstArraySlice = 0u, .ArraySize = 6u},
-      };
-      created = SUCCEEDED(device->CreateShaderResourceView(set.color_tex, &cube_srv, &set.color_cube_srv))
-          && SUCCEEDED(device->CreateShaderResourceView(set.color_tex, &array_srv, &set.color_array_srv))
-          && SUCCEEDED(device->CreateUnorderedAccessView(set.color_tex, &color_uav, &set.color_uav));
-    }
-    if (created) {
-      created = SUCCEEDED(device->CreateTexture2D(&position_desc, nullptr, &set.position_tex));
-    }
-    if (created) {
-      const D3D11_SHADER_RESOURCE_VIEW_DESC cube_srv = {
-          .Format = DXGI_FORMAT_R32G32B32A32_FLOAT,
-          .ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE,
-          .TextureCube = {.MostDetailedMip = 0u, .MipLevels = 1u},
-      };
-      const D3D11_SHADER_RESOURCE_VIEW_DESC array_srv = {
-          .Format = DXGI_FORMAT_R32G32B32A32_FLOAT,
-          .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
-          .Texture2DArray = {.MostDetailedMip = 0u, .MipLevels = 1u, .FirstArraySlice = 0u, .ArraySize = 6u},
-      };
-      const D3D11_UNORDERED_ACCESS_VIEW_DESC position_uav = {
-          .Format = DXGI_FORMAT_R32G32B32A32_FLOAT,
-          .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY,
-          .Texture2DArray = {.MipSlice = 0u, .FirstArraySlice = 0u, .ArraySize = 6u},
-      };
-      created = SUCCEEDED(device->CreateShaderResourceView(set.position_tex, &cube_srv, &set.position_cube_srv))
-          && SUCCEEDED(device->CreateShaderResourceView(set.position_tex, &array_srv, &set.position_array_srv))
-          && SUCCEEDED(device->CreateUnorderedAccessView(set.position_tex, &position_uav, &set.position_uav));
-    }
-    if (!created) {
-      // M3.13: the world cache is optional, so a failed set only turns the cache off and never latches WRV as failed; the
-      // capture's reason carries this to the report.
-      state.refl_cache_reason = "create_failed";
-      ReleaseReflectionCache(state);
-      return false;
-    }
-  }
-
-  // M3.18: the reprojection key, cleared to 0xFFFFFFFF before each key pass. It is not a ping-pong pair because the resolve
-  // reads it back within the same frame.
-  const D3D11_TEXTURE2D_DESC key_desc = {
-      .Width = size,
-      .Height = size,
-      .MipLevels = 1u,
-      .ArraySize = 6u,
-      .Format = DXGI_FORMAT_R32_UINT,
-      .SampleDesc = {.Count = 1u, .Quality = 0u},
+  const D3D11_BUFFER_DESC desc = {
+      .ByteWidth = entries * 16u,
       .Usage = D3D11_USAGE_DEFAULT,
       .BindFlags = static_cast<UINT>(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS),
+      .CPUAccessFlags = 0u,
+      .MiscFlags = static_cast<UINT>(D3D11_RESOURCE_MISC_BUFFER_STRUCTURED),
+      .StructureByteStride = 16u,
   };
-  const bool key_created = SUCCEEDED(device->CreateTexture2D(&key_desc, nullptr, &state.refl_cache_key_tex))
-      && SUCCEEDED(device->CreateShaderResourceView(state.refl_cache_key_tex, nullptr, &state.refl_cache_key_srv))
-      && SUCCEEDED(device->CreateUnorderedAccessView(state.refl_cache_key_tex, nullptr, &state.refl_cache_key_uav));
-  if (!key_created) {
+  bool created = SUCCEEDED(device->CreateBuffer(&desc, nullptr, &state.refl_cache_buffer));
+  if (created) {
+    created = SUCCEEDED(device->CreateShaderResourceView(state.refl_cache_buffer, nullptr, &state.refl_cache_srv));
+  }
+  if (created) {
+    created = SUCCEEDED(device->CreateUnorderedAccessView(state.refl_cache_buffer, nullptr, &state.refl_cache_uav));
+  }
+  if (!created) {
+    // The world cache is optional: a failed table only turns the cache off, and the write's reason carries this to the
+    // report.
     state.refl_cache_reason = "create_failed";
     ReleaseReflectionCache(state);
     return false;
   }
-
-  const FLOAT zero[4] = {0.f, 0.f, 0.f, 0.f};
-  for (auto& set : state.refl_cache) {
-    context->ClearUnorderedAccessViewFloat(set.color_uav, zero);
-    context->ClearUnorderedAccessViewFloat(set.position_uav, zero);
-  }
-  const uint64_t color_bytes =
-      static_cast<uint64_t>(size) * size * 6u * 8u * (mip_chain ? 4u : 3u) / 3u;
-  state.refl_cache_size = size;
-  state.refl_cache_mips = created_mips;
-  state.refl_cache_bytes = 2u * (color_bytes + static_cast<uint64_t>(size) * size * 6u * 16u)
-      + static_cast<uint64_t>(size) * size * 6u * 4u;
+  const UINT empty[4] = {0u, 0u, 0u, 0u};
+  context->ClearUnorderedAccessViewUint(state.refl_cache_uav, empty);
+  state.refl_cache_entries = entries;
+  state.refl_cache_bytes = static_cast<uint64_t>(entries) * 16u;
   state.vram_bytes += state.refl_cache_bytes;
-  state.refl_cache_index = 0u;
   state.refl_cache_frame = std::numeric_limits<uint64_t>::max();
-  state.refl_cache_history_ok = false;
   return true;
 }
 
@@ -2804,10 +2664,15 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
     state.octant_readback_epoch = 0u;
     state.octant_clipmap = 0u;
     state.octant_clipmap_reset = true;
-    // Reflection history is view-space, so a teleport must not be blended across it either.
+    // Reflection history is view-space, so a teleport must not be blended across it either. The world cache is empty
+    // again as well: its cell levels follow the camera distance, and a jump of this size would otherwise leave entries
+    // the write pass now addresses at another level.
     state.refl_history_state = {};
     state.dnsr_history_state = {};
-    state.refl_cache_history_ok = false;
+    if (state.refl_cache_uav != nullptr) {
+      const UINT empty[4] = {0u, 0u, 0u, 0u};
+      context->ClearUnorderedAccessViewUint(state.refl_cache_uav, empty);
+    }
   } else if (state.recapture_wave_active) {
     state.clipmap_epoch += 1u;
     // The running wave keeps its epoch; this only asks for the next wave.
@@ -3994,8 +3859,7 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
                          ID3D11ShaderResourceView* sky_open, ID3D11ShaderResourceView* refl_guide,
                          ID3D11ShaderResourceView* refl_cone, ID3D11ShaderResourceView* refl_final,
                          ID3D11ShaderResourceView* refl_source, ID3D11ShaderResourceView* refl_water,
-                         ID3D11ShaderResourceView* refl_cache, ID3D11ShaderResourceView* cache_colour,
-                         ID3D11ShaderResourceView* cache_position) {
+                         ID3D11ShaderResourceView* refl_cache) {
   WrvBackendState& state = g_backend;
   if (view == 0u || state.debug_uav == nullptr) return;
   // t7 carries the raw AO for the raymarch view and the trace's sky openness for the Sky Light view; no view reads both.
@@ -4025,16 +3889,9 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
   context->CSSetShaderResources(16u, 3u, reflections.data());
   context->CSSetShaderResources(19u, 1u, &refl_source);
   context->CSSetShaderResources(20u, 1u, &refl_water);
-  // M3.17: view 18 reads the per-pixel cache lookup, view 19 the cache cubes; each view binds only what it samples.
-  const bool view_cache = view == static_cast<uint32_t>(WrvDebugView::REFLECTION_CACHE);
-  const bool view_panorama = view == static_cast<uint32_t>(WrvDebugView::CACHE_PANORAMA);
-  if (view_cache) {
+  // M3.21: view 18 reads the per-pixel cache lookup, the only view that samples it.
+  if (view == static_cast<uint32_t>(WrvDebugView::REFLECTION_CACHE)) {
     context->CSSetShaderResources(21u, 1u, &refl_cache);
-  }
-  if (view_panorama) {
-    std::array<ID3D11ShaderResourceView*, 2> cache_cubes = {cache_colour, cache_position};
-    context->CSSetShaderResources(22u, 2u, cache_cubes.data());
-    context->CSSetSamplers(0u, 1u, &state.point_sampler);
   }
   BindComputeConstants(context, inputs.scene_cb);
   context->CSSetShader(state.debug_cs, nullptr, 0u);
@@ -4048,12 +3905,8 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
   context->CSSetShaderResources(16u, 3u, kNullSrvs);
   context->CSSetShaderResources(19u, 1u, kNullSrvs);
   context->CSSetShaderResources(20u, 1u, kNullSrvs);
-  if (view_cache) {
+  if (view == static_cast<uint32_t>(WrvDebugView::REFLECTION_CACHE)) {
     context->CSSetShaderResources(21u, 1u, kNullSrvs);
-  }
-  if (view_panorama) {
-    context->CSSetShaderResources(22u, 2u, kNullSrvs);
-    context->CSSetSamplers(0u, 1u, kNullSamplers);
   }
 }
 
@@ -4834,10 +4687,8 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
       && state.ssr_counter_uav != nullptr && state.ssr_args_uav != nullptr
       && (colour_source == 0u ? (scene_valid && motion_ok) : radiance_valid);
 
-  // M3.13: the set the last capture wrote is this frame's read set. A capture happens at the tonemap, after this draw.
-  const bool cache_bound = g_refl_cache >= 0.5f
-      && state.refl_cache[state.refl_cache_index].color_cube_srv != nullptr
-      && state.refl_cache[state.refl_cache_index].position_cube_srv != nullptr;
+  // M3.21: the set the write pass last filled is this frame's read set. The write happens at the tonemap, after this draw.
+  const bool cache_bound = g_refl_cache >= 0.5f && state.refl_cache_srv != nullptr;
 
   WrvReflectionCb cb = {};
   cb.dims[0] = state.refl_w;
@@ -4865,6 +4716,8 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   cb.variance[2] = variance_valid ? 1.f : 0.f;
   cb.variance[3] = motion_ok ? 1.f : 0.f;
   cb.cache[0] = cache_bound ? 1.f : 0.f;
+  cb.world_cache[0] = cache_bound ? state.refl_cache_entries : 0u;
+  cb.world_cache[1] = static_cast<uint32_t>(state.frame_index);
   const auto upload_reflection_cb = [&cb, context, &state](uint32_t hiz_stage) {
     cb.ssr_flags[3] = hiz_stage;
     D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -4986,19 +4839,18 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   }
 
   // Cone: trace resolution. t3 is the remembered sky (optional), t4 the environment cube (optional), t6/t7 the
-  // screen-space hit pair this pass composites over, t8/t9 the world cache cubes.
+  // screen-space hit pair this pass composites over, t8 the world-cache entries.
   {
-    std::array<ID3D11ShaderResourceView*, 10> srvs = {
+    std::array<ID3D11ShaderResourceView*, 9> srvs = {
         state.refl_guide_srv, inputs.depth, inputs.mrt0, state.sky_resolved.srv, inputs.env_cube, nullptr,
         ssr_ready ? state.ssr_result.srv : nullptr, ssr_ready ? state.ssr_distance.srv : nullptr,
-        cache_bound ? state.refl_cache[state.refl_cache_index].color_cube_srv : nullptr,
-        cache_bound ? state.refl_cache[state.refl_cache_index].position_cube_srv : nullptr};
+        cache_bound ? state.refl_cache_srv : nullptr};
     std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                       state.face_srv[3], state.face_srv[4], state.face_srv[5]};
     std::array<ID3D11UnorderedAccessView*, 4> uavs = {state.refl_cone_uav, state.refl_cone_distance_uav,
                                                       state.refl_source.uav, state.refl_cache_debug.uav};
     std::array<ID3D11SamplerState*, 3> samplers = {state.face_sampler, state.linear_sampler, state.point_sampler};
-    context->CSSetShaderResources(0u, 10u, srvs.data());
+    context->CSSetShaderResources(0u, 9u, srvs.data());
     context->CSSetShaderResources(10u, 6u, faces.data());
     context->CSSetSamplers(0u, 3u, samplers.data());
     context->CSSetShader(state.refl_cone_cs, nullptr, 0u);
@@ -5008,7 +4860,7 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     PassEnd(context, profiler::WrvGpuRow::REFL_CONE);
     context->CSSetUnorderedAccessViews(0u, 4u, kNullUavs, nullptr);
     context->CSSetSamplers(0u, 3u, kNullSamplers);
-    context->CSSetShaderResources(0u, 10u, kNullSrvs);
+    context->CSSetShaderResources(0u, 9u, kNullSrvs);
     context->CSSetShaderResources(10u, 6u, kNullSrvs);
   }
 
@@ -5522,8 +5374,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
       || debug_view == static_cast<uint32_t>(WrvDebugView::SSR_CONFIDENCE)
       || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_SOURCE)
       || debug_view == static_cast<uint32_t>(WrvDebugView::WATER_REFLECTION)
-      || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_CACHE)
-      || debug_view == static_cast<uint32_t>(WrvDebugView::CACHE_PANORAMA);
+      || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_CACHE);
   const bool need_refl = !pt_refl_active && (ReflectionsActive() || view_refl);
   // Every GI row runs the Order-1 SH chain; AO keeps its own slim chain.
   // Toggling a consumer off releases its chain on that lighting draw, so the report drops back to 0 ms and 0 MB. The
@@ -5689,9 +5540,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   RunDebugPass(context, inputs, debug_view, gi_raw_view, ao_raw_view, gi_ready ? gi_view : nullptr,
                ao_ready ? ao_view : nullptr, state.sky_open.srv,
                state.refl_guide_srv, state.refl_cone_srv, refl_ready ? refl_view : nullptr, state.refl_source.srv,
-               state.water_refl.srv, state.refl_cache_debug.srv,
-               state.refl_cache[state.refl_cache_index].color_cube_srv,
-               state.refl_cache[state.refl_cache_index].position_cube_srv);
+               state.water_refl.srv, state.refl_cache_debug.srv);
   // Restoring the game's compute bindings also unbinds debug_uav, which the debug texture is about to be bound as t53.
   saved_compute.Restore(context);
 
@@ -6046,10 +5895,8 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
       && state.scene_color_copied_frame + 1u == state.frame_index && motion_ok;
   const bool radiance_valid = colour_source != 0u && state.radiance_srv != nullptr;
   const bool ssr_ready = g_refl_ssr >= 0.5f && state.ssr_intersect_cs != nullptr && (scene_valid || radiance_valid);
-  // M3.13: the same read set the lighting cone uses, written by the last capture.
-  const bool cache_bound = g_refl_cache >= 0.5f
-      && state.refl_cache[state.refl_cache_index].color_cube_srv != nullptr
-      && state.refl_cache[state.refl_cache_index].position_cube_srv != nullptr;
+  // M3.21: the same entry table the lighting cone reads, written by the write pass.
+  const bool cache_bound = g_refl_cache >= 0.5f && state.refl_cache_srv != nullptr;
 
   WrvReflectionCb cb = {};
   // Both dim pairs are the water layer, because the trace dispatches one thread per layer pixel and the pyramid march
@@ -6075,13 +5922,15 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     env_cube = nullptr;
     cb.miss[0] = 2.f;
   }
+  cb.cache[0] = cache_bound ? 1.f : 0.f;
+  cb.world_cache[0] = cache_bound ? state.refl_cache_entries : 0u;
+  cb.world_cache[1] = static_cast<uint32_t>(state.frame_index);
   cb.ssr[0] = ssr_ready ? 1u : 0u;
   cb.ssr_flags[1] = state.hiz_levels;
   cb.ssr_flags[2] |= ((static_cast<uint32_t>(temporal.frame) & 0xFFFFFFu) << 8u)
       | (colour_source == 0u ? (scene_valid ? 1u : 0u) : 4u)
       | (temporal.isfast_noise.handle != 0u ? 2u : 0u);
   cb.ssr_flags[3] = 0u;
-  cb.cache[0] = cache_bound ? 1.f : 0.f;
 
   SavedComputeState saved_compute;
   saved_compute.Save(context);
@@ -6137,7 +5986,7 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   }
 
   // Water trace: t0 depth, t1 mrt0, t2 roughness source, t3 pyramid, t4 scene colour, t5 motion, t7 sky, t8 the cached
-  // environment cube (water's last miss fallback), t9 IS-FAST, t10..t15 face radiance.
+  // environment cube (water's last miss fallback), t9 IS-FAST, t10..t15 face radiance, t16 the world-cache entries.
   {
     std::array<ID3D11ShaderResourceView*, 10> srvs = {
         depth,
@@ -6153,13 +6002,11 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     };
     std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                       state.face_srv[3], state.face_srv[4], state.face_srv[5]};
-    std::array<ID3D11ShaderResourceView*, 2> cache_srvs = {
-        cache_bound ? state.refl_cache[state.refl_cache_index].color_cube_srv : nullptr,
-        cache_bound ? state.refl_cache[state.refl_cache_index].position_cube_srv : nullptr};
+    ID3D11ShaderResourceView* cache_srv = cache_bound ? state.refl_cache_srv : nullptr;
     std::array<ID3D11SamplerState*, 3> samplers = {state.face_sampler, state.linear_sampler, state.point_sampler};
     context->CSSetShaderResources(0u, 10u, srvs.data());
     context->CSSetShaderResources(10u, 6u, faces.data());
-    context->CSSetShaderResources(16u, 2u, cache_srvs.data());
+    context->CSSetShaderResources(16u, 1u, &cache_srv);
     context->CSSetSamplers(0u, 3u, samplers.data());
     context->CSSetShader(state.water_trace_cs, nullptr, 0u);
     context->CSSetUnorderedAccessViews(0u, 1u, &state.water_refl.uav, nullptr);
@@ -6353,19 +6200,17 @@ inline void OnSceneColourCapture(reshade::api::command_list* cmd_list, bool scen
   resource->Release();
 }
 
-// M3.13: captures the reflection world cache from the same pre-tonemap HDR scene the sky and screen-space captures read.
-// The gate only lets the frame's accepted tonemap call, the frame's own lighting draw and its scene-constant copy through,
-// and the capture runs once per frame. The colour cube is generated in place when it has a mip chain.
-// M3.18: with valid history the previous set is first reprojected from its own camera into this frame's cube (key pass, then
-// resolve), so off-screen memory follows the camera instead of staying at the centre it was seen from. The capture then
-// writes into the slot the history came from, so the newest data always ends in `previous`. While a debug view is on the
-// capture does not run at all, so the views see one frozen cache and never WRV's own debug output.
+// M3.21: writes the reflection world cache from the same pre-tonemap HDR scene the sky and screen-space captures read. The
+// gate only lets the frame's accepted tonemap call, the frame's own lighting draw and its scene-constant copy through, and
+// the write runs once per frame. Each pixel's lit colour is inserted at its world cell, so the table holds the scene at
+// fixed world positions instead of a panorama from one viewpoint. While a debug view is on the write does not run at all,
+// so the views see one frozen cache and never WRV's own debug output.
 inline void OnReflectionCacheCapture(reshade::api::command_list* cmd_list, reshade::api::resource_view depth_view,
                                      reshade::api::resource_view mrt0_view, bool scene_accepted) {
   WrvBackendState& state = g_backend;
   if (state.refl_cache_frame == state.frame_index) return;
-  // M3.18: a debug view shows the cache itself or a pass's own output, so the capture freezes while one is on. The cache is
-  // not released: the history stays valid and the lookup keeps sampling the frozen panorama.
+  // A debug view shows the cache itself or a pass's own output, so the write freezes while one is on. The cache is not
+  // released: its entries stay valid and the lookup keeps reading the frozen table.
   if (RequestedDebugView() != 0u) {
     state.refl_cache_reason = "debug_view";
     return;
@@ -6383,7 +6228,7 @@ inline void OnReflectionCacheCapture(reshade::api::command_list* cmd_list, resha
     state.refl_cache_reason = "no_chain";
     return;
   }
-  if (state.refl_cache_capture_cs == nullptr) {
+  if (state.refl_cache_write_cs == nullptr) {
     state.refl_cache_reason = "no_shader";
     return;
   }
@@ -6420,72 +6265,30 @@ inline void OnReflectionCacheCapture(reshade::api::command_list* cmd_list, resha
     return;
   }
 
-  const uint32_t previous = state.refl_cache_index;
   SavedComputeState saved_compute;
   saved_compute.Save(context);
   WrvPassCb pass = {};
   pass.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
   pass.flags[2] = static_cast<uint32_t>(g_game_profile) - 1u;
   pass.trace_state[2] = std::bit_cast<uint32_t>(std::clamp(g_refl_cache_response, 0.05f, 1.f));
-  // Bit 0: mrt0 is available for the character test. Bit 1: the set the capture reads belongs to the same scene, so its
-  // history can be blended; a teleport or a fresh allocation clears it.
-  pass.trace_state[3] = (mrt0 != nullptr ? 1u : 0u) | (state.refl_cache_history_ok ? 2u : 0u);
+  // Bit 0: mrt0 is available for the character test. The frame index the entries are stamped with is b11's, which the
+  // lighting draw uploaded this frame.
+  pass.trace_state[3] = mrt0 != nullptr ? 1u : 0u;
   BindComputeConstants(context, scene_cb);
   UploadPassConstants(context, pass);
 
+  std::array<ID3D11ShaderResourceView*, 3> srvs = {color, depth, mrt0};
   PassBegin(context, profiler::WrvGpuRow::REFL_CACHE);
-  // M3.18: the reprojection moves the history's world positions into this frame's cube before the capture reads them. The key
-  // pass keeps, per new texel, the nearest surface among the old texels that project onto it; the resolve copies those only.
-  uint32_t source = previous;
-  uint32_t target = previous ^ 1u;
-  if (state.refl_cache_history_ok && state.refl_cache_reproject_cs != nullptr
-      && state.refl_cache_reproject_key_cs != nullptr) {
-    const UINT key_clear = 0xFFFFFFFFu;
-    context->ClearUnorderedAccessViewUint(state.refl_cache_key_uav, &key_clear);
-    const FLOAT zero[4] = {0.f, 0.f, 0.f, 0.f};
-    context->ClearUnorderedAccessViewFloat(state.refl_cache[target].color_uav, zero);
-    context->ClearUnorderedAccessViewFloat(state.refl_cache[target].position_uav, zero);
-    std::array<ID3D11ShaderResourceView*, 2> history_srvs = {state.refl_cache[previous].color_array_srv,
-                                                             state.refl_cache[previous].position_array_srv};
-    context->CSSetShaderResources(0u, 2u, history_srvs.data());
-    context->CSSetShader(state.refl_cache_reproject_key_cs, nullptr, 0u);
-    context->CSSetUnorderedAccessViews(0u, 1u, &state.refl_cache_key_uav, nullptr);
-    context->Dispatch(CeilDiv(state.refl_cache_size, 8u), CeilDiv(state.refl_cache_size, 8u), 6u);
-    // D3D11 nulls an SRV of a resource still bound as a UAV, so the key view is released before the resolve reads it.
-    context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
-    ID3D11ShaderResourceView* key_srv = state.refl_cache_key_srv;
-    context->CSSetShaderResources(2u, 1u, &key_srv);
-    std::array<ID3D11UnorderedAccessView*, 2> reproject_uavs = {state.refl_cache[target].color_uav,
-                                                               state.refl_cache[target].position_uav};
-    context->CSSetShader(state.refl_cache_reproject_cs, nullptr, 0u);
-    context->CSSetUnorderedAccessViews(0u, 2u, reproject_uavs.data(), nullptr);
-    context->Dispatch(CeilDiv(state.refl_cache_size, 8u), CeilDiv(state.refl_cache_size, 8u), 6u);
-    // The resolve wrote the set the capture reads next, so its UAVs are released before the capture binds them as SRVs.
-    context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
-    // The reprojected set is this frame's history, so the capture reads it and writes the slot the history came from.
-    source = target;
-    target = previous;
-  }
-  std::array<ID3D11ShaderResourceView*, 5> srvs = {color, depth, mrt0,
-                                                   state.refl_cache[source].color_array_srv,
-                                                   state.refl_cache[source].position_array_srv};
-  std::array<ID3D11UnorderedAccessView*, 2> uavs = {state.refl_cache[target].color_uav,
-                                                    state.refl_cache[target].position_uav};
-  context->CSSetShaderResources(0u, 5u, srvs.data());
-  context->CSSetShader(state.refl_cache_capture_cs, nullptr, 0u);
-  context->CSSetUnorderedAccessViews(0u, 2u, uavs.data(), nullptr);
-  context->Dispatch(CeilDiv(state.refl_cache_size, 8u), CeilDiv(state.refl_cache_size, 8u), 6u);
-  context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
-  if (state.refl_cache_mips > 1u) {
-    context->GenerateMips(state.refl_cache[target].color_cube_srv);
-  }
+  context->CSSetShaderResources(0u, 3u, srvs.data());
+  context->CSSetShader(state.refl_cache_write_cs, nullptr, 0u);
+  context->CSSetUnorderedAccessViews(0u, 1u, &state.refl_cache_uav, nullptr);
+  context->Dispatch(CeilDiv(state.screen_w, 8u), CeilDiv(state.screen_h, 8u), 1u);
+  context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
   PassEnd(context, profiler::WrvGpuRow::REFL_CACHE);
-  context->CSSetShaderResources(0u, 5u, kNullSrvs);
+  context->CSSetShaderResources(0u, 3u, kNullSrvs);
   saved_compute.Restore(context);
   color->Release();
 
-  state.refl_cache_index = target;
-  state.refl_cache_history_ok = true;
   state.refl_cache_frame = state.frame_index;
   state.refl_cache_reason = "ok";
 }
@@ -6942,9 +6745,8 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.reflections_water_bound = state.water_refl_bound;
   g_runtime_stats.refl_water_hook = state.water_hook;
   g_runtime_stats.refl_water_reason = state.water_reason;
-  g_runtime_stats.refl_cache_on = state.refl_cache[0].color_tex != nullptr;
-  g_runtime_stats.refl_cache_size = state.refl_cache_size;
-  g_runtime_stats.refl_cache_mips = state.refl_cache_mips;
+  g_runtime_stats.refl_cache_on = state.refl_cache_buffer != nullptr;
+  g_runtime_stats.refl_cache_entries = state.refl_cache_entries;
   g_runtime_stats.refl_cache_captured = state.refl_cache_frame == state.frame_index;
   g_runtime_stats.refl_cache_reason = state.refl_cache_reason;
   g_runtime_stats.refl_cache_bytes = state.refl_cache_bytes;

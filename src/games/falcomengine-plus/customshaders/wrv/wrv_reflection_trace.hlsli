@@ -10,9 +10,10 @@
 // sampled at the mip that spans the surface cone's footprint at the hit when the ray had no lobe sample (M3.12).
 //
 // The cone is the M3.1 specular cone plus the M3.1 miss fallback: the same march and fallback for surfaces and water, so
-// their blur and misses cannot diverge. M3.13 adds the world cache lookup that recolours a cone hit from the WRV panoramic
-// capture of lit screen pixels when a cached world position matches the hit. M3.20 adds the voxel ray, which returns a
-// sharp hit point instead of integrating a cone and shares the miss fallback with it.
+// their blur and misses cannot diverge. M3.21 adds the world-space hash cache lookup, which recolours a ray or cone hit
+// from the lit colours the write pass stored at their world positions.
+// M3.20 adds the voxel ray, which returns a sharp hit point instead of integrating a cone and shares the miss fallback
+// with it.
 //
 // Requires wrv_common.hlsli (clipmap constants, aniso face sampling) and wrv_reflection_common.hlsli (b10 and the Falcom
 // angle mapping). The scene matrices are parameters because each caller declares its own cb_scene subset.
@@ -21,6 +22,7 @@
 #define WRV_REFLECTION_TRACE_HLSLI
 
 #include "wrv_gi_sh_common.hlsli"  // WrvHemiOctEncode for the miss fallback's remembered sky
+#include "wrv_world_cache.hlsli"
 #include "../taa/taa_reproject.hlsli"
 
 static const float kWrvSsrFloatMax = 3.402823466e+38;
@@ -505,127 +507,75 @@ void WrvTraceReflectionRay(float3 position, float3 normal, float3 dir, float tun
   cone_hit = 1.0;
 }
 
-// M3.13 world cache lookup: the cone decides where the reflected ray hits and hands over a hit point clear of the
-// reflecting surface, and the cached cube of lit screen pixels with world positions supplies the colour there when a
-// cached texel lies within the cone's footprint of the hit. The position cube is point-sampled (texels must not bleed),
-// the colour cube trilinearly at the mip whose texels span `cw`, and the tolerance widens the position match to at least
-// the cascade-0 voxel the cone resolves. `cone_hit` is the cone's own opacity before the miss fallback: a miss has no
-// geometry to colour, and a hit within the tolerance radius of the reflecting point itself is rejected (M3.15). M3.16
-// refines the voxel-precise point along `dir` against those cached positions before the position match. M3.17 takes the
-// roughness-only angle (no Cone Min Aperture floor) for the colour lod and keeps the floored angle for the match, and
-// reports the sampled colour even when the weight is 0, for the Reflection Cache debug view. M3.18 divides the sampled
-// colour by its alpha, which is the colour cube's validity, so the mip chains cannot darken a lookup where never-seen
-// texels join the footprint.
-// Refinement step counts are fixed: the window is only a couple of tolerance widths wide.
-static const uint kWrvReflCacheRefineSteps = 8u;
-static const uint kWrvReflCacheRefineBisections = 4u;
-
-bool WrvReflCacheLookup(float3 origin, float4 hit, float3 dir, float roughness_half_angle, float cone_hit, float3 camera,
-                        TextureCube<float4> colour, TextureCube<float4> position, SamplerState point_sampler,
-                        SamplerState linear_sampler, out float3 radiance, out float weight) {
+// M3.21 world cache lookup: the ray or cone decides where the reflected ray hits and hands over a hit point clear of the
+// reflecting surface, and the world-space hash table of lit screen colours (wrv_world_cache.hlsli) supplies the colour
+// stored at that position. The hit is only voxel-precise, so the search walks the fine cells along `dir` over a window set
+// by the Tolerance setting and lets the first filled cell that is still fresh name the surface point; the 8 cells around
+// that point are then filtered trilinearly, each by its own trilinear weight, and a footprint wider than two fine cells
+// blends that fine sample into the level + 3 sample a rough reflection actually spans. `roughness_half_angle` is the
+// unfloored, roughness-only angle, so Cone Min Aperture cannot blur the cached screen detail, and a hit within two base
+// cells of the reflecting point itself is rejected because it is that point's own surface. `entry_count` and `frame` come
+// from the reflection constants, so an entry the write pass stopped refreshing ages out instead of colouring forever.
+bool WrvWorldCacheLookup(float3 origin, float4 hit, float3 dir, float roughness_half_angle, float3 camera,
+                         StructuredBuffer<uint4> entries, uint entry_count, uint frame, out float3 radiance,
+                         out float weight) {
   radiance = 0.0;
   weight = 0.0;
-  if (refl_cache.x < 0.5 || cone_hit <= 0.0) return false;
+  if (refl_cache.x < 0.5 || entry_count < 2u) return false;
   if (hit.w < 0.5) return false;
   const float hit_distance = length(hit.xyz - origin);
-  if (hit_distance <= 1e-6) return false;
-  const float3 to_hit = hit.xyz - camera;
-  const float length_to_hit = length(to_hit);
-  if (length_to_hit <= 1e-6) return false;
+  // A hit inside two base cells of the reflecting point is that point's own surface, so it cannot colour itself.
+  if (!(hit_distance > 2.0 * kWrvWCacheCell)) return false;
 
-  uint position_size = 0u;
-  uint position_levels = 0u;
-  position.GetDimensions(position_size, position_levels);
-  uint colour_size = 0u;
-  uint colour_levels = 0u;
-  colour.GetDimensions(colour_size, colour_levels);
-  // One cache texel covers 2/L of the field of view at the hit, i.e. this much world space; the cone's own width is the
-  // footprint the colour is blurred by.
-  const float texel_world = length_to_hit * 2.0 / max((float)position_size, 1.0);
-  // The colour lod uses the unfloored angle, so the cache keeps its screen detail. The match keeps the floored width: a
-  // very rough cone's width is too coarse to prove a cache texel belongs to the same surface, so the tolerance's width
-  // term caps at 0.1 of the hit distance as well.
-  const float cone_width = 2.0 * tan(max(roughness_half_angle, 0.0)) * hit_distance;
-  const float matched_half_angle = min(max(roughness_half_angle, refl_trace.x), WRV_REFLECTION_PI * 0.5);
-  const float match_width = 2.0 * tan(max(matched_half_angle, 0.0)) * hit_distance;
-  const float tolerance = max(refl_cache.z, 0.01)
-      * max(max(min(match_width, 0.1 * hit_distance), 2.0 * texel_world),
-            max(wrv_cascade_voxel_size[0].x, 1e-4));
-  // A hit inside the match radius of the reflecting point is that point's own surface, so it cannot colour itself.
-  if (hit_distance < 2.0 * tolerance) return false;
-
-  // March the cache positions along the reflection direction over the tolerance window and bisect the first
-  // front-to-behind crossing, so the direction to the colour cube is not limited by the cone's voxel precision.
-  float3 refined_hit = hit.xyz;
-  {
-    const float window = 2.0 * tolerance;
-    bool prev_in_front = false;
-    float prev_t = -window;
-    float crossing_lo = 0.0;
-    float crossing_hi = 0.0;
-    bool crossing = false;
-    for (uint step = 0u; step < kWrvReflCacheRefineSteps && !crossing; ++step) {
-      const float t = -window + 2.0 * window * (float)step / (float)(kWrvReflCacheRefineSteps - 1u);
-      const float3 sample_pos = hit.xyz + dir * t;
-      const float3 to_sample = sample_pos - camera;
-      const float sample_distance = length(to_sample);
-      const float4 sample_cached = position.SampleLevel(point_sampler, to_sample / max(sample_distance, 1e-6), 0.0);
-      const bool in_front = sample_cached.w > 0.0 && sample_distance < length(sample_cached.xyz - camera);
-      if (in_front) {
-        prev_in_front = true;
-        prev_t = t;
-      } else {
-        // A valid texel farther than the sample means the ray has passed behind the cached surface; invalid texels are
-        // neither and break the in-front run.
-        if (prev_in_front && sample_cached.w > 0.0) {
-          crossing_lo = prev_t;
-          crossing_hi = t;
-          crossing = true;
+  const uint level = WrvWCacheLevel(hit.xyz, camera);
+  const float cell = WrvWCacheCellSize(level);
+  const float window = 1.5 * max(wrv_cascade_voxel_size[0].x, 1e-4) * max(refl_cache.z, 0.25);
+  const uint steps = clamp((uint)ceil(2.0 * window / max(cell, 1e-6)), 1u, 32u);
+  const uint mask = entry_count - 1u;
+  float3 surface = 0.0;
+  bool found = false;
+  [loop]
+  for (uint step = 0u; step < steps && !found; ++step) {
+    const float3 probe = hit.xyz + dir * (-window + 2.0 * window * ((float)step + 0.5) / (float)steps);
+    const uint2 hash = WrvWCacheHash((int3)floor(probe / cell), level);
+    uint slot = hash.x & mask;
+    [loop]
+    for (uint probe_slot = 0u; probe_slot < 8u; ++probe_slot) {
+      const uint4 entry = entries[slot];
+      if (entry.x == hash.y) {
+        // A key that matches but has gone stale is a cell the write pass stopped seeing, so it is not the surface.
+        if (WrvWCacheEntryFresh(entry, frame)) {
+          surface = probe;
+          found = true;
         }
-        prev_in_front = false;
+        break;
       }
-    }
-    if (crossing) {
-      for (uint bisection = 0u; bisection < kWrvReflCacheRefineBisections; ++bisection) {
-        const float mid = 0.5 * (crossing_lo + crossing_hi);
-        const float3 sample_pos = hit.xyz + dir * mid;
-        const float3 to_sample = sample_pos - camera;
-        const float sample_distance = length(to_sample);
-        const float4 sample_cached = position.SampleLevel(point_sampler, to_sample / max(sample_distance, 1e-6), 0.0);
-        if (sample_cached.w > 0.0 && sample_distance < length(sample_cached.xyz - camera)) {
-          crossing_lo = mid;
-        } else {
-          crossing_hi = mid;
-        }
-      }
-      refined_hit = hit.xyz + dir * (0.5 * (crossing_lo + crossing_hi));
+      if (entry.x == 0u) break;
+      slot = (slot + 1u) & mask;
     }
   }
+  if (!found) return false;
 
-  const float3 to_refined = refined_hit - camera;
-  const float refined_distance = length(to_refined);
-  if (refined_distance <= 1e-6) return false;
-  const float3 cube_dir = to_refined / refined_distance;
-  const float refined_texel_world = refined_distance * 2.0 / max((float)position_size, 1.0);
-  const float4 cached = position.SampleLevel(point_sampler, cube_dir, 0.0);
-  const float position_weight =
-      cached.w > 0.0 ? 1.0 - smoothstep(tolerance, 2.0 * tolerance, length(cached.xyz - refined_hit)) : 0.0;
-  weight = saturate(cached.w * 2.0) * position_weight * max(refl_cache.y, 0.0);
-
-  const float lod = clamp(log2(max(cone_width / max(refined_texel_world, 1e-6), 1.0)), 0.0,
-                          (float)max(colour_levels, 1u) - 1.0);
-  const float4 sampled = colour.SampleLevel(linear_sampler, cube_dir, lod);
-  if (!all(isfinite(sampled))) {
-    weight = 0.0;
-    return false;
+  float3 fine_radiance = 0.0;
+  float fine_weight = 0.0;
+  WrvWCacheTrilinear(entries, entry_count, frame, surface, level, fine_radiance, fine_weight);
+  // The cone's footprint at the hit is how much world space the reflection blurs over; past two fine cells that is the
+  // coarse level's job, and three levels of footprint reaches it completely.
+  const float footprint = 2.0 * tan(max(roughness_half_angle, 0.0)) * hit_distance;
+  float3 colour = fine_radiance;
+  float filtered_weight = fine_weight;
+  if (footprint > 2.0 * cell) {
+    float3 coarse_radiance = 0.0;
+    float coarse_weight = 0.0;
+    WrvWCacheTrilinear(entries, entry_count, frame, surface, level + 3u, coarse_radiance, coarse_weight);
+    const float blend = saturate(log2(max(footprint / (2.0 * cell), 1.0)) / 3.0);
+    colour = lerp(fine_radiance, coarse_radiance, blend);
+    filtered_weight = lerp(fine_weight, coarse_weight, blend);
   }
-  // M3.18: alpha is the colour cube's validity, so a mip averages never-seen black texels into its rgb. Dividing the sample
-  // by its alpha recovers the mean of the valid texels that mip covers; below five percent validity there is no colour.
-  if (sampled.a < 0.01) {
-    weight = 0.0;
-    return false;
-  }
-  radiance = max(sampled.rgb / sampled.a, 0.0);
+  // Below ten percent coverage the trilinear neighbourhood is mostly unseen texels, so there is no surface colour.
+  if (filtered_weight < 0.1) return false;
+  radiance = max(colour, 0.0);
+  weight = filtered_weight * max(refl_cache.y, 0.0);
   return weight > 0.0;
 }
 

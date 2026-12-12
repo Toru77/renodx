@@ -13,9 +13,9 @@
 // M3.3 denoiser and the debug views.
 //
 // Inputs: t0 guide, t1 depth, t2 mrt0, t3 resolved sky (optional), t4 environment cube (optional), t6 screen-space result
-// and confidence, t7 screen-space hit distance, t8/t9 the reflection world cache colour/position cubes (optional),
-// t10..t15 face radiance, b0 cb_scene, b10 WrvReflection, b11 WrvClipmap, b12 WrvPass.
-// s0 face sampler, s1 linear clamp, s2 point clamp.
+// and confidence, t7 screen-space hit distance, t8 the world-space hash cache entries (optional), t10..t15 face radiance,
+// b0 cb_scene, b10 WrvReflection, b11 WrvClipmap, b12 WrvPass.
+// s0 face sampler, s1 linear clamp.
 // Outputs: u0 rgb radiance + coverage, u1 hit distance, u2 (screen-space weight, cone occlusion, cache weight) for the
 // debug views, u3 (world-cache lookup radiance, lookup weight) for the Reflection Cache debug view.
 
@@ -33,8 +33,7 @@ Texture2D<float4> g_sky : register(t3);
 TextureCube<float4> g_env_cube : register(t4);
 Texture2D<float4> g_ssr_result : register(t6);
 Texture2D<float> g_ssr_distance : register(t7);
-TextureCube<float4> g_refl_cache_colour : register(t8);
-TextureCube<float4> g_refl_cache_position : register(t9);
+StructuredBuffer<uint4> g_refl_world_cache : register(t8);
 RWTexture2D<float4> g_refl_cone : register(u0);
 RWTexture2D<float> g_refl_cone_distance : register(u1);
 RWTexture2D<float4> g_refl_source : register(u2);
@@ -42,7 +41,6 @@ RWTexture2D<float4> g_refl_cache_debug : register(u3);
 
 SamplerState g_face_sampler : register(s0);
 SamplerState g_sky_sampler : register(s1);
-SamplerState g_point_sampler : register(s2);
 
 cbuffer cb_scene : register(b0)
 {
@@ -158,15 +156,14 @@ void main(uint2 tp : SV_DispatchThreadID)
     }
   }
 
-  // M3.13: the cone still decides where the ray hits; a matching world-cache texel supplies the colour there instead of
-  // the voxel grid, so the SSR -> cone switch keeps screen-detail colour off screen. M3.17: the lookup takes the
-  // roughness-only angle for its colour lod and reports the sampled colour even when it does not match, for the
+  // M3.21: the ray or cone still decides where the reflection hits; the world-space hash cache supplies the lit colour
+  // stored at that world position instead of the voxel grid, so the SSR -> cone switch keeps screen-detail colour off
+  // screen. The lookup takes the roughness-only angle for its footprint, and reports the sampled colour for the
   // Reflection Cache debug view.
   float3 cache_radiance = 0.0;
   float cache_weight = 0.0;
-  if (WrvReflCacheLookup(position, cache_point, reflection_dir, WrvReflectionRoughnessHalfAngle(guide.x), cone_hit,
-                         camera, g_refl_cache_colour, g_refl_cache_position, g_point_sampler, g_sky_sampler,
-                         cache_radiance, cache_weight)) {
+  if (WrvWorldCacheLookup(position, cache_point, reflection_dir, WrvReflectionRoughnessHalfAngle(guide.x), camera,
+                         g_refl_world_cache, refl_world_cache.x, refl_world_cache.y, cache_radiance, cache_weight)) {
     radiance = lerp(radiance, cache_radiance, cache_weight);
   }
 

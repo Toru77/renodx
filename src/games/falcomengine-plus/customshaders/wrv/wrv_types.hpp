@@ -61,8 +61,7 @@ enum class WrvDebugView : uint8_t {
   REFLECTION_SOURCE = 16,
   WATER_REFLECTION = 17,
   REFLECTION_CACHE = 18,
-  CACHE_PANORAMA = 19,
-  COUNT = 20,
+  COUNT = 19,
 };
 
 // M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade. Custom stores up to eight
@@ -123,7 +122,7 @@ struct alignas(16) WrvPassCb {
   int32_t clear_extent[4]; // xyz count of voxels to clear
   uint32_t flags[4];       // x debug_view, y depth_inverted, z mip_level/profile, w plane_size/foliage gate
   uint32_t trace_state[4]; // x trace divisor, y foliage exclusion (0/1), z float bits of the voxel temporal blend weight,
-                           // w reflection cache capture bits 0 mrt0 available / 1 history valid
+                           // w world cache write bit 0 mrt0 available
   float ao_params[4];      // x radius (m), y falloff power, z foliage value, w cone aperture scale
   float micro_params[4];   // x detail strength, y detail radius (m), z detail slices, w detail steps per side
 };
@@ -188,8 +187,9 @@ struct alignas(16) WrvReflectionCb {
                           // roughness blur
   float variance[4];      // x threshold, y variance-guided rays enabled, z previous variance mask valid, w unused
   float cache[4];         // x world cache bound, y strength, z tolerance, w hit mode (0 cone, 1 voxel ray)
+  uint32_t world_cache[4]; // x entry count, y frame index (compared against each entry's last-write frame)
 };
-static_assert(sizeof(WrvReflectionCb) == 256u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
+static_assert(sizeof(WrvReflectionCb) == 272u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
 
 // WrvShCb.flags.x bits. Mirrored by wrv_gi_sh_common.hlsli.
 inline constexpr uint32_t kWrvShFlagLumaL1 = 1u << 0u;
@@ -305,8 +305,8 @@ inline float g_refl_ssr_edge_fade = 0.10f;
 inline float g_refl_ssr_grazing_start = 1.00f;
 inline float g_refl_ssr_grazing_end = 1.00f;
 inline float g_refl_ssr_confidence_strength = 1.f;
-// M3.13 world cache: a camera-centred panoramic capture of the lit scene with world positions, so a cone hit takes its
-// colour from recently seen screen pixels when the cached position matches. Size is a 256/512/1024 index.
+// M3.21 world cache: the world-space hash table of lit screen colours that a ray or cone hit reads at its own position,
+// so a surface seen from anywhere keeps its colour with no reprojection. Size is a 1M/4M/8M entry index.
 inline float g_refl_cache = 1.f;
 inline float g_refl_cache_size = 1.f;
 inline float g_refl_cache_strength = 1.f;
@@ -500,7 +500,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT
     "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume",
     "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility", "Sky Light", "Reflection Guide",
     "Reflection Cone Raw", "Reflection Final", "SSR Confidence", "Reflection Source", "Water Reflection",
-    "Reflection Cache", "Cache Panorama"};
+    "Reflection Cache"};
 
 inline uint32_t RequestedQualityTier() {
   const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));
@@ -971,11 +971,9 @@ struct WrvRuntimeStats {
   bool reflections_water_bound = false;
   std::string refl_water_hook = "none";
   std::string refl_water_reason = "none";
-  // M3.13: the reflection world cache, its cube size/mip count, whether it captured this frame, why it did not and its
-  // footprint.
+  // M3.21: the reflection world cache, its entry count, whether it captured this frame, why it did not and its footprint.
   bool refl_cache_on = false;
-  uint32_t refl_cache_size = 0u;
-  uint32_t refl_cache_mips = 0u;
+  uint32_t refl_cache_entries = 0u;
   bool refl_cache_captured = false;
   std::string refl_cache_reason = "not run";
   uint64_t refl_cache_bytes = 0u;
@@ -1110,10 +1108,9 @@ struct WrvM0Census {
   bool wrv_refl_water_bound = false;
   std::string wrv_refl_water_hook = "none";
   std::string wrv_refl_water_reason = "none";
-  // M3.13 reflection world cache, published once per present.
+  // M3.21 reflection world cache, published once per present.
   bool wrv_refl_cache_on = false;
-  uint32_t wrv_refl_cache_size = 0u;
-  uint32_t wrv_refl_cache_mips = 0u;
+  uint32_t wrv_refl_cache_entries = 0u;
   bool wrv_refl_cache_captured = false;
   std::string wrv_refl_cache_reason = "not run";
   uint64_t wrv_refl_cache_bytes = 0u;

@@ -3,7 +3,7 @@
 // Renders every debug mode into wrv_debug_tex at the internal render resolution (depth_w x depth_h):
 //   Voxel Albedo, Voxel Normal, Cascade ID, Voxel Radiance, Aniso Mip, Raymarch Volume,
 //   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility, Sky Light, Reflection Guide, Reflection Cone Raw,
-//   Reflection Final, SSR Confidence, Reflection Source, Water Reflection, Reflection Cache, Cache Panorama.
+//   Reflection Final, SSR Confidence, Reflection Source, Water Reflection, Reflection Cache.
 // A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = decaying clipmap) and paints
 // the eight azimuth sectors, so real behind-camera voxel coverage is visible without any CPU readback.
 //
@@ -15,9 +15,8 @@
 // Inputs: t0 tier, t1 normal, t3 depth, t4 screen radiance, t5 octant mask, t6 raw GI, t7 raw AO/sky openness,
 // t8 denoised GI, t9 denoised AO/sky, t10..t15 face radiance, t16 reflection guide, t17 reflection cone,
 // t18 reflection final, t19 reflection source (screen-space weight, cone hit, world-cache weight), t20 water reflection,
-// t21 per-pixel world-cache lookup (radiance, weight), t22/t23 the world cache's colour and position cubes,
-// b0 cb_scene, b11 WrvClipmap, b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
-// s0 point sampler for the panorama view.
+// t21 per-pixel world-cache lookup (radiance, weight), b0 cb_scene, b11 WrvClipmap, b12 WrvPass (flags.x = debug view,
+// flags.y = depth inverted).
 
 #include "wrv_common.hlsli"
 
@@ -37,11 +36,7 @@ Texture2D<float4> g_wrv_refl_final : register(t18);
 Texture2D<float4> g_wrv_refl_source : register(t19);
 Texture2D<float4> g_wrv_water : register(t20);
 Texture2D<float4> g_wrv_refl_cache : register(t21);
-TextureCube<float4> g_wrv_cache_colour : register(t22);
-TextureCube<float4> g_wrv_cache_position : register(t23);
 RWTexture2D<float4> g_wrv_debug : register(u0);
-
-SamplerState g_wrv_point_sampler : register(s0);
 
 cbuffer cb_scene : register(b0)
 {
@@ -232,7 +227,7 @@ void main(uint2 p : SV_DispatchThreadID)
       }
     } else if (view == 18u) {
       // Reflection Cache: one world-cache lookup per guide-covered pixel, the colour the lookup sampled and whether it
-      // matched. Magenta marks a covered pixel that took no cached colour (no match, or the cone did not run); black is
+      // matched. Magenta marks a covered pixel that took no cached colour (no match, or the ray did not run); black is
       // outside the guide entirely.
       if (g_wrv_refl_guide.Load(int3(p, 0)).z > 0.0) {
         uint source_w = 0u;
@@ -243,22 +238,6 @@ void main(uint2 p : SV_DispatchThreadID)
                 ? g_wrv_refl_cache.Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0))
                 : float4(0.0, 0.0, 0.0, 0.0);
         value = cache.a > 0.0 ? cache.rgb : float3(1.0, 0.0, 1.0);
-      }
-    } else if (view == 19u) {
-      // Cache Panorama: the cache's own six faces as an equirectangular map, longitude around world Y, so what the
-      // capture holds is visible without a hit. Magenta marks a direction the cache has never seen; a missing cache
-      // leaves the view black.
-      uint cache_size = 0u;
-      uint cache_levels = 0u;
-      g_wrv_cache_position.GetDimensions(cache_size, cache_levels);
-      if (cache_size > 0u) {
-        const float longitude = ((float)p.x + 0.5) / (float)width * 6.283185307179586 - 3.141592653589793;
-        const float latitude = 1.5707963267948966 - ((float)p.y + 0.5) / (float)height * 3.141592653589793;
-        const float3 cache_dir = float3(cos(latitude) * sin(longitude), sin(latitude), cos(latitude) * cos(longitude));
-        const float4 cached = g_wrv_cache_position.SampleLevel(g_wrv_point_sampler, cache_dir, 0.0);
-        value = cached.w > 0.0
-            ? g_wrv_cache_colour.SampleLevel(g_wrv_point_sampler, cache_dir, 0.0).rgb
-            : float3(1.0, 0.0, 1.0);
       }
     } else {
       uint source_w = 0u;

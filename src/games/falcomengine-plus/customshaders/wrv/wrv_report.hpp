@@ -1313,8 +1313,7 @@ inline void PublishSnapshot() {
     census.wrv_refl_water_hook = g_runtime_stats.refl_water_hook;
     census.wrv_refl_water_reason = g_runtime_stats.refl_water_reason;
     census.wrv_refl_cache_on = g_runtime_stats.refl_cache_on;
-    census.wrv_refl_cache_size = g_runtime_stats.refl_cache_size;
-    census.wrv_refl_cache_mips = g_runtime_stats.refl_cache_mips;
+    census.wrv_refl_cache_entries = g_runtime_stats.refl_cache_entries;
     census.wrv_refl_cache_captured = g_runtime_stats.refl_cache_captured;
     census.wrv_refl_cache_reason = g_runtime_stats.refl_cache_reason;
     census.wrv_refl_cache_bytes = g_runtime_stats.refl_cache_bytes;
@@ -1896,7 +1895,7 @@ inline void CopyReportToClipboard(const char* game) {
                         "variance_threshold={:.4f}\n"
                         "  water={} apply={} bound={} hook={} reason={} intensity={:.2f} roughness={} value={:.3f} "
                         "confidence={:.2f}\n"
-                        "  cache={} size={} mips={} captured={} reason={} vram_mb={:.2f}\n",
+                        "  cache={} entries={} captured={} reason={} vram_mb={:.2f}\n",
                         census.wrv_refl_active ? "on" : "off", census.wrv_refl_bound ? "yes" : "no",
                         census.wrv_refl_temporal_active ? "yes" : "no", refl_trace, refl_hit, census.wrv_refl_env_face,
                         census.wrv_refl_env_levels, static_cast<double>(census.wrv_refl_bytes) / (1024.0 * 1024.0),
@@ -1922,9 +1921,8 @@ inline void CopyReportToClipboard(const char* game) {
                         census.wrv_refl_water_bound ? "yes" : "no", census.wrv_refl_water_hook.c_str(),
                         census.wrv_refl_water_reason.c_str(), g_refl_water_intensity, refl_water_roughness,
                         g_refl_water_roughness_value, g_refl_water_confidence,
-                        census.wrv_refl_cache_on ? "on" : "off", census.wrv_refl_cache_size,
-                        census.wrv_refl_cache_mips, census.wrv_refl_cache_captured ? "yes" : "no",
-                        census.wrv_refl_cache_reason.c_str(),
+                        census.wrv_refl_cache_on ? "on" : "off", census.wrv_refl_cache_entries,
+                        census.wrv_refl_cache_captured ? "yes" : "no", census.wrv_refl_cache_reason.c_str(),
                         static_cast<double>(census.wrv_refl_cache_bytes) / (1024.0 * 1024.0));
     // M3.5: what the DynCube auto-skip leaves out while WRV owns both deferred cube classes, and the consumers that keep
     // the cube chain running.
