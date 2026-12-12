@@ -280,6 +280,10 @@ struct WrvBackendState {
   WrvScreenTexture ssr_result = {};
   WrvScreenTexture ssr_distance = {};
   WrvScreenTexture refl_source = {};
+  // M3.17: the per-pixel world-cache lookup (radiance, weight) at the trace size. It exists only while the Reflection
+  // Cache debug view is selected, and its bytes are part of refl_bytes.
+  WrvScreenTexture refl_cache_debug = {};
+  uint64_t refl_cache_debug_bytes = 0u;
   ID3D11Buffer* ssr_ray_list = nullptr;
   ID3D11ShaderResourceView* ssr_ray_list_srv = nullptr;
   ID3D11UnorderedAccessView* ssr_ray_list_uav = nullptr;
@@ -1132,10 +1136,22 @@ inline void ReleaseReflectionCache(WrvBackendState& state) {
   state.refl_cache_history_ok = false;
 }
 
+// M3.17: releases the per-pixel world-cache debug target and its footprint accounting. Its bytes are kept inside
+// refl_bytes, so both are reduced here before the chain subtracts the rest.
+inline void ReleaseReflectionCacheDebug(WrvBackendState& state) {
+  ReleaseWrvScreenTexture(state.refl_cache_debug);
+  state.vram_bytes =
+      state.vram_bytes >= state.refl_cache_debug_bytes ? state.vram_bytes - state.refl_cache_debug_bytes : 0u;
+  state.refl_bytes =
+      state.refl_bytes >= state.refl_cache_debug_bytes ? state.refl_bytes - state.refl_cache_debug_bytes : 0u;
+  state.refl_cache_debug_bytes = 0u;
+}
+
 // M3.1/M3.2: releases the reflection guide, the cone pair, the full-resolution history and guide ping-pong pairs, the
 // screen-space chain and the previous-frame scene colour.
 inline void ReleaseReflectionChain(WrvBackendState& state) {
   ReleaseReflectionCache(state);
+  ReleaseReflectionCacheDebug(state);
   for (auto& slot : state.refl_history) ReleaseWrvScreenTexture(slot);
   for (auto& slot : state.refl_history_guide) ReleaseWrvScreenTexture(slot);
   ReleaseCom(state.refl_guide_uav);
@@ -3934,7 +3950,9 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
                          ID3D11ShaderResourceView* gi, ID3D11ShaderResourceView* ao_sky,
                          ID3D11ShaderResourceView* sky_open, ID3D11ShaderResourceView* refl_guide,
                          ID3D11ShaderResourceView* refl_cone, ID3D11ShaderResourceView* refl_final,
-                         ID3D11ShaderResourceView* refl_source, ID3D11ShaderResourceView* refl_water) {
+                         ID3D11ShaderResourceView* refl_source, ID3D11ShaderResourceView* refl_water,
+                         ID3D11ShaderResourceView* refl_cache, ID3D11ShaderResourceView* cache_colour,
+                         ID3D11ShaderResourceView* cache_position) {
   WrvBackendState& state = g_backend;
   if (view == 0u || state.debug_uav == nullptr) return;
   // t7 carries the raw AO for the raymarch view and the trace's sky openness for the Sky Light view; no view reads both.
@@ -3964,6 +3982,17 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
   context->CSSetShaderResources(16u, 3u, reflections.data());
   context->CSSetShaderResources(19u, 1u, &refl_source);
   context->CSSetShaderResources(20u, 1u, &refl_water);
+  // M3.17: view 18 reads the per-pixel cache lookup, view 19 the cache cubes; each view binds only what it samples.
+  const bool view_cache = view == static_cast<uint32_t>(WrvDebugView::REFLECTION_CACHE);
+  const bool view_panorama = view == static_cast<uint32_t>(WrvDebugView::CACHE_PANORAMA);
+  if (view_cache) {
+    context->CSSetShaderResources(21u, 1u, &refl_cache);
+  }
+  if (view_panorama) {
+    std::array<ID3D11ShaderResourceView*, 2> cache_cubes = {cache_colour, cache_position};
+    context->CSSetShaderResources(22u, 2u, cache_cubes.data());
+    context->CSSetSamplers(0u, 1u, &state.point_sampler);
+  }
   BindComputeConstants(context, inputs.scene_cb);
   context->CSSetShader(state.debug_cs, nullptr, 0u);
   context->CSSetUnorderedAccessViews(0u, 1u, &state.debug_uav, nullptr);
@@ -3976,6 +4005,13 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
   context->CSSetShaderResources(16u, 3u, kNullSrvs);
   context->CSSetShaderResources(19u, 1u, kNullSrvs);
   context->CSSetShaderResources(20u, 1u, kNullSrvs);
+  if (view_cache) {
+    context->CSSetShaderResources(21u, 1u, kNullSrvs);
+  }
+  if (view_panorama) {
+    context->CSSetShaderResources(22u, 2u, kNullSrvs);
+    context->CSSetSamplers(0u, 1u, kNullSamplers);
+  }
 }
 
 // M2.1: one AO cone dispatch. Quality maps 0 = Low, 1 = Mid, 2 = High: 3/4/6 cones, 8/10/12 steps, tan
@@ -4645,6 +4681,26 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   // M3.13: the world cache is owned by the reflection chain; turning it off releases its footprint immediately.
   if (g_refl_cache < 0.5f) ReleaseReflectionCache(state);
 
+  // M3.17: the per-pixel cache debug target exists only while its view is selected, so normal play never pays for it.
+  const bool view_refl_cache = RequestedDebugView() == static_cast<uint32_t>(WrvDebugView::REFLECTION_CACHE);
+  if (!view_refl_cache) {
+    ReleaseReflectionCacheDebug(state);
+  } else if (state.refl_cache_debug.texture == nullptr && state.refl_w != 0u && state.refl_h != 0u) {
+    ID3D11Device* device = nullptr;
+    context->GetDevice(&device);
+    const bool created = device != nullptr
+        && CreateWrvScreenTexture(device, state.refl_w, state.refl_h, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                  state.refl_cache_debug);
+    if (device != nullptr) device->Release();
+    if (created) {
+      const FLOAT zero[4] = {0.f, 0.f, 0.f, 0.f};
+      context->ClearUnorderedAccessViewFloat(state.refl_cache_debug.uav, zero);
+      state.refl_cache_debug_bytes = static_cast<uint64_t>(state.refl_w) * state.refl_h * 8u;
+      state.refl_bytes += state.refl_cache_debug_bytes;
+      state.vram_bytes += state.refl_cache_debug_bytes;
+    }
+  }
+
   // The bound environment cube supplies N and L for the Falcom-matched cone angle; a missing cube disables the env
   // fallback but the cone still traces the clipmap. M3.7 also keeps a referenced copy so a later water SSR draw can use
   // it as water's last miss fallback.
@@ -4895,18 +4951,18 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
         cache_bound ? state.refl_cache[state.refl_cache_index].position_cube_srv : nullptr};
     std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                       state.face_srv[3], state.face_srv[4], state.face_srv[5]};
-    std::array<ID3D11UnorderedAccessView*, 3> uavs = {state.refl_cone_uav, state.refl_cone_distance_uav,
-                                                      state.refl_source.uav};
+    std::array<ID3D11UnorderedAccessView*, 4> uavs = {state.refl_cone_uav, state.refl_cone_distance_uav,
+                                                      state.refl_source.uav, state.refl_cache_debug.uav};
     std::array<ID3D11SamplerState*, 3> samplers = {state.face_sampler, state.linear_sampler, state.point_sampler};
     context->CSSetShaderResources(0u, 10u, srvs.data());
     context->CSSetShaderResources(10u, 6u, faces.data());
     context->CSSetSamplers(0u, 3u, samplers.data());
     context->CSSetShader(state.refl_cone_cs, nullptr, 0u);
-    context->CSSetUnorderedAccessViews(0u, 3u, uavs.data(), nullptr);
+    context->CSSetUnorderedAccessViews(0u, 4u, uavs.data(), nullptr);
     PassBegin(context, profiler::WrvGpuRow::REFL_CONE);
     context->Dispatch(CeilDiv(state.refl_w, 8u), CeilDiv(state.refl_h, 8u), 1u);
     PassEnd(context, profiler::WrvGpuRow::REFL_CONE);
-    context->CSSetUnorderedAccessViews(0u, 3u, kNullUavs, nullptr);
+    context->CSSetUnorderedAccessViews(0u, 4u, kNullUavs, nullptr);
     context->CSSetSamplers(0u, 3u, kNullSamplers);
     context->CSSetShaderResources(0u, 10u, kNullSrvs);
     context->CSSetShaderResources(10u, 6u, kNullSrvs);
@@ -5421,7 +5477,9 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
       || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_FINAL)
       || debug_view == static_cast<uint32_t>(WrvDebugView::SSR_CONFIDENCE)
       || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_SOURCE)
-      || debug_view == static_cast<uint32_t>(WrvDebugView::WATER_REFLECTION);
+      || debug_view == static_cast<uint32_t>(WrvDebugView::WATER_REFLECTION)
+      || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_CACHE)
+      || debug_view == static_cast<uint32_t>(WrvDebugView::CACHE_PANORAMA);
   const bool need_refl = !pt_refl_active && (ReflectionsActive() || view_refl);
   // Every GI row runs the Order-1 SH chain; AO keeps its own slim chain.
   // Toggling a consumer off releases its chain on that lighting draw, so the report drops back to 0 ms and 0 MB. The
@@ -5587,7 +5645,9 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   RunDebugPass(context, inputs, debug_view, gi_raw_view, ao_raw_view, gi_ready ? gi_view : nullptr,
                ao_ready ? ao_view : nullptr, state.sky_open.srv,
                state.refl_guide_srv, state.refl_cone_srv, refl_ready ? refl_view : nullptr, state.refl_source.srv,
-               state.water_refl.srv);
+               state.water_refl.srv, state.refl_cache_debug.srv,
+               state.refl_cache[state.refl_cache_index].color_cube_srv,
+               state.refl_cache[state.refl_cache_index].position_cube_srv);
   // Restoring the game's compute bindings also unbinds debug_uav, which the debug texture is about to be bound as t53.
   saved_compute.Restore(context);
 

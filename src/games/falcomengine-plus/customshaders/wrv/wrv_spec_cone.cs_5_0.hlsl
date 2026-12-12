@@ -17,7 +17,7 @@
 // t10..t15 face radiance, b0 cb_scene, b10 WrvReflection, b11 WrvClipmap, b12 WrvPass.
 // s0 face sampler, s1 linear clamp, s2 point clamp.
 // Outputs: u0 rgb radiance + coverage, u1 hit distance, u2 (screen-space weight, cone occlusion, cache weight) for the
-// debug views.
+// debug views, u3 (world-cache lookup radiance, lookup weight) for the Reflection Cache debug view.
 
 #define WRV_GI_SH_NO_CBUFFER
 #include "../../include/mrt_normal.hlsli"
@@ -38,6 +38,7 @@ TextureCube<float4> g_refl_cache_position : register(t9);
 RWTexture2D<float4> g_refl_cone : register(u0);
 RWTexture2D<float> g_refl_cone_distance : register(u1);
 RWTexture2D<float4> g_refl_source : register(u2);
+RWTexture2D<float4> g_refl_cache_debug : register(u3);
 
 SamplerState g_face_sampler : register(s0);
 SamplerState g_sky_sampler : register(s1);
@@ -67,6 +68,7 @@ void main(uint2 tp : SV_DispatchThreadID)
     g_refl_cone[tp] = float4(0.0, 0.0, 0.0, 0.0);
     g_refl_cone_distance[tp] = 0.0;
     g_refl_source[tp] = float4(0.0, 0.0, 0.0, 0.0);
+    g_refl_cache_debug[tp] = float4(0.0, 0.0, 0.0, 0.0);
     return;
   }
 
@@ -76,6 +78,7 @@ void main(uint2 tp : SV_DispatchThreadID)
     g_refl_cone[tp] = float4(0.0, 0.0, 0.0, 0.0);
     g_refl_cone_distance[tp] = 0.0;
     g_refl_source[tp] = float4(0.0, 0.0, 0.0, 0.0);
+    g_refl_cache_debug[tp] = float4(0.0, 0.0, 0.0, 0.0);
     return;
   }
 
@@ -151,15 +154,15 @@ void main(uint2 tp : SV_DispatchThreadID)
   }
 
   // M3.13: the cone still decides where the ray hits; a matching world-cache texel supplies the colour there instead of
-  // the voxel grid, so the SSR -> cone switch keeps screen-detail colour off screen.
+  // the voxel grid, so the SSR -> cone switch keeps screen-detail colour off screen. M3.17: the lookup takes the
+  // roughness-only angle for its colour lod and reports the sampled colour even when it does not match, for the
+  // Reflection Cache debug view.
+  float3 cache_radiance = 0.0;
   float cache_weight = 0.0;
-  {
-    float3 cache_radiance = 0.0;
-    if (WrvReflCacheLookup(position, cache_point, reflection_dir, WrvReflectionHalfAngle(guide.x), cone_hit, camera,
-                           g_refl_cache_colour, g_refl_cache_position, g_point_sampler, g_sky_sampler, cache_radiance,
-                           cache_weight)) {
-      radiance = lerp(radiance, cache_radiance, cache_weight);
-    }
+  if (WrvReflCacheLookup(position, cache_point, reflection_dir, WrvReflectionRoughnessHalfAngle(guide.x), cone_hit,
+                         camera, g_refl_cache_colour, g_refl_cache_position, g_point_sampler, g_sky_sampler,
+                         cache_radiance, cache_weight)) {
+    radiance = lerp(radiance, cache_radiance, cache_weight);
   }
 
   // M3.2: the screen-space hit replaces the share its weight covers; the rest keeps the cone (with its own fallback). The
@@ -170,4 +173,5 @@ void main(uint2 tp : SV_DispatchThreadID)
   g_refl_cone[tp] = float4(WrvClampFp16(radiance), saturate(max(occlusion, ssr_weight)));
   g_refl_cone_distance[tp] = min(hit_distance, 65000.0);
   g_refl_source[tp] = float4(ssr_weight, cone_hit, cache_weight, 0.0);
+  g_refl_cache_debug[tp] = float4(cache_radiance, cache_weight);
 }

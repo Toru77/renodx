@@ -60,7 +60,9 @@ enum class WrvDebugView : uint8_t {
   SSR_CONFIDENCE = 15,
   REFLECTION_SOURCE = 16,
   WATER_REFLECTION = 17,
-  COUNT = 18,
+  REFLECTION_CACHE = 18,
+  CACHE_PANORAMA = 19,
+  COUNT = 20,
 };
 
 // M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade. Custom stores up to eight
@@ -495,7 +497,8 @@ inline bool ApplyCustomVolume() {
 inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT)> kWrvDebugViewLabels = {
     "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume",
     "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility", "Sky Light", "Reflection Guide",
-    "Reflection Cone Raw", "Reflection Final", "SSR Confidence", "Reflection Source", "Water Reflection"};
+    "Reflection Cone Raw", "Reflection Final", "SSR Confidence", "Reflection Source", "Water Reflection",
+    "Reflection Cache", "Cache Panorama"};
 
 inline uint32_t RequestedQualityTier() {
   const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));

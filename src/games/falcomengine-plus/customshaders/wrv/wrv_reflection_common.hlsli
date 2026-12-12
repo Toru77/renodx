@@ -78,17 +78,25 @@ float WrvConeAlphaFromAngle(float half_angle, float reference_half_angle)
   return tan(max(half_angle, 0.0)) / max(tan(max(reference_half_angle, 1e-4)), 1e-4);
 }
 
-// The effective cone half-angle for one guide roughness: the Falcom-matched mip angle scaled by Cone Aperture Scale and
-// floored by Cone Min Aperture. The cone march and the M3.2 screen-space ray both read this one expression, so their
-// blur cannot diverge. `1.0` as the tuned roughness is the widest the game's own cube can blur, i.e. alpha 1.
-float WrvReflectionHalfAngle(float tuned_roughness)
+// The roughness-only cone half-angle: the Falcom-matched mip angle scaled by Cone Aperture Scale, with no Cone Min
+// Aperture floor. The min aperture exists to hide voxel noise, but the world cache stores screen-detail colour and that
+// floor would blur it by about 6x at 15 m, so the cache's colour lod reads this one.
+float WrvReflectionRoughnessHalfAngle(float tuned_roughness)
 {
   return min(
       max(WrvFalcomConeHalfAngle(tuned_roughness, max(refl_miss.z, 1.0), max(refl_miss.w, 1.0), 0.0,
                                  WRV_REFLECTION_PI * 0.5)
               * max(refl_rough.w, 0.01),
-          refl_trace.x),
+          0.0),
       WRV_REFLECTION_PI * 0.5);
+}
+
+// The effective cone half-angle for one guide roughness: the roughness-only angle floored by Cone Min Aperture. The cone
+// march and the M3.2 screen-space ray both read this one expression, so their blur cannot diverge. `1.0` as the tuned
+// roughness is the widest the game's own cube can blur, i.e. alpha 1.
+float WrvReflectionHalfAngle(float tuned_roughness)
+{
+  return min(max(WrvReflectionRoughnessHalfAngle(tuned_roughness), refl_trace.x), WRV_REFLECTION_PI * 0.5);
 }
 
 // Karis weight: a brightness-weighted tap weight that keeps a single bright texel from dominating a wide filter, which is

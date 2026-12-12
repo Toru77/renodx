@@ -377,12 +377,14 @@ void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir,
 // the colour cube trilinearly at the mip whose texels span `cw`, and the tolerance widens the position match to at least
 // the cascade-0 voxel the cone resolves. `cone_hit` is the cone's own opacity before the miss fallback: a miss has no
 // geometry to colour, and a hit within the tolerance radius of the reflecting point itself is rejected (M3.15). M3.16
-// refines the voxel-precise point along `dir` against those cached positions before the position match.
+// refines the voxel-precise point along `dir` against those cached positions before the position match. M3.17 takes the
+// roughness-only angle (no Cone Min Aperture floor) for the colour lod and keeps the floored angle for the match, and
+// reports the sampled colour even when the weight is 0, for the Reflection Cache debug view.
 // Refinement step counts are fixed: the window is only a couple of tolerance widths wide.
 static const uint kWrvReflCacheRefineSteps = 8u;
 static const uint kWrvReflCacheRefineBisections = 4u;
 
-bool WrvReflCacheLookup(float3 origin, float4 hit, float3 dir, float cone_half_angle, float cone_hit, float3 camera,
+bool WrvReflCacheLookup(float3 origin, float4 hit, float3 dir, float roughness_half_angle, float cone_hit, float3 camera,
                         TextureCube<float4> colour, TextureCube<float4> position, SamplerState point_sampler,
                         SamplerState linear_sampler, out float3 radiance, out float weight) {
   radiance = 0.0;
@@ -404,11 +406,14 @@ bool WrvReflCacheLookup(float3 origin, float4 hit, float3 dir, float cone_half_a
   // One cache texel covers 2/L of the field of view at the hit, i.e. this much world space; the cone's own width is the
   // footprint the colour is blurred by.
   const float texel_world = length_to_hit * 2.0 / max((float)position_size, 1.0);
-  const float cone_width = 2.0 * tan(max(cone_half_angle, 0.0)) * hit_distance;
-  // A very rough cone's width is too coarse to prove a cache texel belongs to the same surface, so the tolerance's width
-  // term caps at 0.1 of the hit distance; the colour lod below keeps the uncapped width.
+  // The colour lod uses the unfloored angle, so the cache keeps its screen detail. The match keeps the floored width: a
+  // very rough cone's width is too coarse to prove a cache texel belongs to the same surface, so the tolerance's width
+  // term caps at 0.1 of the hit distance as well.
+  const float cone_width = 2.0 * tan(max(roughness_half_angle, 0.0)) * hit_distance;
+  const float matched_half_angle = min(max(roughness_half_angle, refl_trace.x), WRV_REFLECTION_PI * 0.5);
+  const float match_width = 2.0 * tan(max(matched_half_angle, 0.0)) * hit_distance;
   const float tolerance = max(refl_cache.z, 0.01)
-      * max(max(min(cone_width, 0.1 * hit_distance), 2.0 * texel_world),
+      * max(max(min(match_width, 0.1 * hit_distance), 2.0 * texel_world),
             max(wrv_cascade_voxel_size[0].x, 1e-4));
   // A hit inside the match radius of the reflecting point is that point's own surface, so it cannot colour itself.
   if (hit_distance < 2.0 * tolerance) return false;
