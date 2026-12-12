@@ -155,7 +155,7 @@ void main(uint2 tp : SV_DispatchThreadID)
   float cache_weight = 0.0;
   {
     float3 cache_radiance = 0.0;
-    if (WrvReflCacheLookup(position, cache_point, WrvReflectionHalfAngle(guide.x), cone_hit, camera,
+    if (WrvReflCacheLookup(position, cache_point, reflection_dir, WrvReflectionHalfAngle(guide.x), cone_hit, camera,
                            g_refl_cache_colour, g_refl_cache_position, g_point_sampler, g_sky_sampler, cache_radiance,
                            cache_weight)) {
       radiance = lerp(radiance, cache_radiance, cache_weight);

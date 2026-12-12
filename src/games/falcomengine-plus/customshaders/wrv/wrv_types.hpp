@@ -730,9 +730,10 @@ struct WrvProfilerCounters {
   double mips_refreshed = 0.0;
 };
 
-inline constexpr uint32_t kWrvProfilerMemoryRows = 8u;
+inline constexpr uint32_t kWrvProfilerMemoryRows = 10u;
 inline constexpr std::array<const char*, kWrvProfilerMemoryRows> kWrvProfilerMemoryLabels = {
-    "Voxel volume", "Aniso mips", "Bounce copy", "AO chain", "SH chain", "Sky targets", "Raw targets", "Total"};
+    "Voxel volume", "Aniso mips", "Bounce copy", "AO chain", "SH chain", "Sky targets", "Raw targets", "Reflections",
+    "Refl cache", "Total"};
 
 struct WrvProfilerRowStat {
   const char* name = "";

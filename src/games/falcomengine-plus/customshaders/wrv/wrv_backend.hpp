@@ -6968,6 +6968,8 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
       megabytes(state.sh_pyramid_bytes),
       megabytes(state.sky_bytes + state.sky_open_bytes),
       megabytes(state.raw_bytes),
+      megabytes(state.refl_bytes + state.refl_ssr_bytes + state.scene_color_bytes + state.water_refl_bytes),
+      megabytes(state.refl_cache_bytes),
       megabytes(state.vram_bytes + state.ao_denoise_bytes),
   };
   profiler_inputs.frame_gpu_ms = internal::g_render.total_ms;

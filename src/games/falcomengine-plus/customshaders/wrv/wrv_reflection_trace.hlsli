@@ -376,8 +376,13 @@ void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir,
 // cached texel lies within the cone's footprint of the hit. The position cube is point-sampled (texels must not bleed),
 // the colour cube trilinearly at the mip whose texels span `cw`, and the tolerance widens the position match to at least
 // the cascade-0 voxel the cone resolves. `cone_hit` is the cone's own opacity before the miss fallback: a miss has no
-// geometry to colour, and a hit within the tolerance radius of the reflecting point itself is rejected (M3.15).
-bool WrvReflCacheLookup(float3 origin, float4 hit, float cone_half_angle, float cone_hit, float3 camera,
+// geometry to colour, and a hit within the tolerance radius of the reflecting point itself is rejected (M3.15). M3.16
+// refines the voxel-precise point along `dir` against those cached positions before the position match.
+// Refinement step counts are fixed: the window is only a couple of tolerance widths wide.
+static const uint kWrvReflCacheRefineSteps = 8u;
+static const uint kWrvReflCacheRefineBisections = 4u;
+
+bool WrvReflCacheLookup(float3 origin, float4 hit, float3 dir, float cone_half_angle, float cone_hit, float3 camera,
                         TextureCube<float4> colour, TextureCube<float4> position, SamplerState point_sampler,
                         SamplerState linear_sampler, out float3 radiance, out float weight) {
   radiance = 0.0;
@@ -389,7 +394,6 @@ bool WrvReflCacheLookup(float3 origin, float4 hit, float cone_half_angle, float 
   const float3 to_hit = hit.xyz - camera;
   const float length_to_hit = length(to_hit);
   if (length_to_hit <= 1e-6) return false;
-  const float3 cube_dir = to_hit / length_to_hit;
 
   uint position_size = 0u;
   uint position_levels = 0u;
@@ -397,7 +401,6 @@ bool WrvReflCacheLookup(float3 origin, float4 hit, float cone_half_angle, float 
   uint colour_size = 0u;
   uint colour_levels = 0u;
   colour.GetDimensions(colour_size, colour_levels);
-  const float4 cached = position.SampleLevel(point_sampler, cube_dir, 0.0);
   // One cache texel covers 2/L of the field of view at the hit, i.e. this much world space; the cone's own width is the
   // footprint the colour is blurred by.
   const float texel_world = length_to_hit * 2.0 / max((float)position_size, 1.0);
@@ -409,11 +412,66 @@ bool WrvReflCacheLookup(float3 origin, float4 hit, float cone_half_angle, float 
             max(wrv_cascade_voxel_size[0].x, 1e-4));
   // A hit inside the match radius of the reflecting point is that point's own surface, so it cannot colour itself.
   if (hit_distance < 2.0 * tolerance) return false;
+
+  // March the cache positions along the reflection direction over the tolerance window and bisect the first
+  // front-to-behind crossing, so the direction to the colour cube is not limited by the cone's voxel precision.
+  float3 refined_hit = hit.xyz;
+  {
+    const float window = 2.0 * tolerance;
+    bool prev_in_front = false;
+    float prev_t = -window;
+    float crossing_lo = 0.0;
+    float crossing_hi = 0.0;
+    bool crossing = false;
+    for (uint step = 0u; step < kWrvReflCacheRefineSteps && !crossing; ++step) {
+      const float t = -window + 2.0 * window * (float)step / (float)(kWrvReflCacheRefineSteps - 1u);
+      const float3 sample_pos = hit.xyz + dir * t;
+      const float3 to_sample = sample_pos - camera;
+      const float sample_distance = length(to_sample);
+      const float4 sample_cached = position.SampleLevel(point_sampler, to_sample / max(sample_distance, 1e-6), 0.0);
+      const bool in_front = sample_cached.w > 0.0 && sample_distance < length(sample_cached.xyz - camera);
+      if (in_front) {
+        prev_in_front = true;
+        prev_t = t;
+      } else {
+        // A valid texel farther than the sample means the ray has passed behind the cached surface; invalid texels are
+        // neither and break the in-front run.
+        if (prev_in_front && sample_cached.w > 0.0) {
+          crossing_lo = prev_t;
+          crossing_hi = t;
+          crossing = true;
+        }
+        prev_in_front = false;
+      }
+    }
+    if (crossing) {
+      for (uint bisection = 0u; bisection < kWrvReflCacheRefineBisections; ++bisection) {
+        const float mid = 0.5 * (crossing_lo + crossing_hi);
+        const float3 sample_pos = hit.xyz + dir * mid;
+        const float3 to_sample = sample_pos - camera;
+        const float sample_distance = length(to_sample);
+        const float4 sample_cached = position.SampleLevel(point_sampler, to_sample / max(sample_distance, 1e-6), 0.0);
+        if (sample_cached.w > 0.0 && sample_distance < length(sample_cached.xyz - camera)) {
+          crossing_lo = mid;
+        } else {
+          crossing_hi = mid;
+        }
+      }
+      refined_hit = hit.xyz + dir * (0.5 * (crossing_lo + crossing_hi));
+    }
+  }
+
+  const float3 to_refined = refined_hit - camera;
+  const float refined_distance = length(to_refined);
+  if (refined_distance <= 1e-6) return false;
+  const float3 cube_dir = to_refined / refined_distance;
+  const float refined_texel_world = refined_distance * 2.0 / max((float)position_size, 1.0);
+  const float4 cached = position.SampleLevel(point_sampler, cube_dir, 0.0);
   const float position_weight =
-      cached.w > 0.0 ? 1.0 - smoothstep(tolerance, 2.0 * tolerance, length(cached.xyz - hit.xyz)) : 0.0;
+      cached.w > 0.0 ? 1.0 - smoothstep(tolerance, 2.0 * tolerance, length(cached.xyz - refined_hit)) : 0.0;
   weight = saturate(cached.w * 2.0) * position_weight * max(refl_cache.y, 0.0);
 
-  const float lod = clamp(log2(max(cone_width / max(texel_world, 1e-6), 1.0)), 0.0,
+  const float lod = clamp(log2(max(cone_width / max(refined_texel_world, 1e-6), 1.0)), 0.0,
                           (float)max(colour_levels, 1u) - 1.0);
   const float3 sampled = colour.SampleLevel(linear_sampler, cube_dir, lod).rgb;
   if (!all(isfinite(sampled))) {

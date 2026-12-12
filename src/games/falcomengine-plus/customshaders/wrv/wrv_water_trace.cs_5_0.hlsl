@@ -179,9 +179,9 @@ void main(uint2 p : SV_DispatchThreadID)
     // lighting cone does.
     float3 cache_radiance = 0.0;
     float cache_weight = 0.0;
-    if (WrvReflCacheLookup(position, cache_point, WrvReflectionHalfAngle(water_roughness), cone_hit, camera,
-                           g_refl_cache_colour, g_refl_cache_position, g_point_sampler, g_linear_sampler, cache_radiance,
-                           cache_weight)) {
+    if (WrvReflCacheLookup(position, cache_point, reflection_dir, WrvReflectionHalfAngle(water_roughness), cone_hit,
+                           camera, g_refl_cache_colour, g_refl_cache_position, g_point_sampler, g_linear_sampler,
+                           cache_radiance, cache_weight)) {
       radiance = lerp(radiance, cache_radiance, cache_weight);
     }
   }
