@@ -24,9 +24,10 @@ THE SOFTWARE.
 //
 // CS 5.0 port of AMD's FFX_DNSR_Reflections_Blur (customshaders/SSR/ShaderLibDX_AMD_SSSR, MIT; see
 // ffx_denoiser_reflections_blur.h and BlurReflections.hlsl). One 8x8 group per screen tile stages a 12x12 region in
-// groupshared memory and applies AMD's 5x5 Gaussian with a roughness edge stop. Mirror Sharpness blends back to the
-// center texel as roughness approaches 0. Non-denoised pixels copy the temporal result so the resolve always reads a
-// complete trace-resolution image. AMD's WaveReadLaneFirst tile-mask read is a groupshared thread-0 broadcast.
+// groupshared memory and applies AMD's 5x5 Gaussian with a roughness edge stop and Karis brightness (firefly rejection).
+// Mirror Sharpness blends back to the center texel as roughness approaches 0. Non-denoised pixels copy the temporal result
+// so the resolve always reads a complete trace-resolution image. AMD's WaveReadLaneFirst tile-mask read is a groupshared
+// thread-0 broadcast.
 //
 // Inputs: t0 temporal result (rgb + coverage), t1 reflection guide, t2 tile mask, b10 WrvReflection.
 // Outputs: u0 blurred rgb + coverage.
@@ -140,7 +141,8 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
       const float gaussian_x = dx == 0 ? 6.0 : (abs(dx) == 1 ? 4.0 : 1.0);
       const float gaussian_y = dy == 0 ? 6.0 : (abs(dy) == 1 ? 4.0 : 1.0);
       const float weight = (gaussian_x * gaussian_y / 256.0)
-          * (1.0 - smoothstep(kBlurRoughnessSigmaMin, kBlurRoughnessSigmaMax, abs(center_roughness - roughness)));
+          * (1.0 - smoothstep(kBlurRoughnessSigmaMin, kBlurRoughnessSigmaMax, abs(center_roughness - roughness)))
+          * WrvKarisWeight(g_radiance[index.x][index.y]);
       sum += weight * g_radiance[index.x][index.y];
       total_weight += weight;
     }

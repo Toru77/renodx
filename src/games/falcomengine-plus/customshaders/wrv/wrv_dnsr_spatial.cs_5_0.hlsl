@@ -25,9 +25,10 @@ THE SOFTWARE.
 // CS 5.0 port of AMD's FFX_DNSR_Reflections_ResolveSpatial (customshaders/SSR/ShaderLibDX_AMD_SSSR, MIT; see
 // ffx_denoiser_reflections_resolve_spatial.h and ResolveSpatial.hlsl). One 8x8 group per screen tile. The 16x16 region
 // around the group is staged in groupshared memory once, then each glossy pixel takes the mirrored Halton sample set and
-// weights every tap by normal agreement and a depth Gaussian. AMD's WaveReadLaneFirst tile-mask read is a groupshared
-// thread-0 broadcast here; the tile mask itself is written by wrv_sssr_classify. Spatial Radius scales the Halton
-// offsets (3 is AMD's exact set), and Mirror Sharpness blends back to the center texel as roughness approaches 0.
+// weights every tap by normal agreement, a depth Gaussian and Karis brightness (firefly rejection). AMD's
+// WaveReadLaneFirst tile-mask read is a groupshared thread-0 broadcast here; the tile mask itself is written by
+// wrv_sssr_classify. Spatial Radius scales the Halton offsets (3 is AMD's exact set), and Mirror Sharpness blends back to
+// the center texel as roughness approaches 0.
 //
 // Inputs: t0 cone result (rgb + coverage), t1 reflection guide, t2 depth, t3 mrt0, t4 tile mask, b10 WrvReflection.
 // Outputs: u0 spatially denoised rgb + coverage.
@@ -115,8 +116,9 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 
   const int mirror = 2 * (int)(thread.x & 1u) - 1;
   const float2 offset_scale = float2(spatial_radius / 3.0, spatial_radius / 3.0);
-  float3 accumulated_radiance = center_radiance;
-  float accumulated_weight = 1.0;
+  const float center_weight = WrvKarisWeight(center_radiance);
+  float3 accumulated_radiance = center_radiance * center_weight;
+  float accumulated_weight = center_weight;
   [unroll]
   for (uint i = 0u; i < 15u; ++i) {
     const int2 offset = (int2)round((float2)kReuseOffsets[i] * offset_scale);
@@ -127,7 +129,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     const float normal_weight = pow(max(dot(center_normal, tap_normal), 0.0), kSpatialNormalSigma);
     const float a = length(tap_depth - center_depth) / kSpatialDepthSigma;
     const float depth_weight = exp(-0.5 * a * a);
-    const float weight = normal_weight * depth_weight;
+    const float weight = normal_weight * depth_weight * WrvKarisWeight(tap_radiance);
     accumulated_weight += weight;
     accumulated_radiance += weight * tap_radiance;
   }

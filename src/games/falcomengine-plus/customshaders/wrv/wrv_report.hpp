@@ -1305,6 +1305,7 @@ inline void PublishSnapshot() {
     census.wrv_refl_water_active = g_runtime_stats.reflections_water_active;
     census.wrv_refl_water_bound = g_runtime_stats.reflections_water_bound;
     census.wrv_refl_water_hook = g_runtime_stats.refl_water_hook;
+    census.wrv_refl_water_reason = g_runtime_stats.refl_water_reason;
     census.wrv_foliage_exclusion = g_runtime_stats.foliage_exclusion;
     census.wrv_foliage_pairs = g_runtime_stats.foliage_pairs;
     census.wrv_foliage_ambiguous = g_runtime_stats.foliage_ambiguous;
@@ -1871,7 +1872,7 @@ inline void CopyReportToClipboard(const char* game) {
                         "grazing={:.2f}-{:.2f} strength={:.2f}\n"
                         "  denoiser={} reprojection={} spatial_radius={} blur={} variance_guided={} "
                         "variance_threshold={:.4f}\n"
-                        "  water={} apply={} bound={} hook={} intensity={:.2f} roughness={} value={:.3f} "
+                        "  water={} apply={} bound={} hook={} reason={} intensity={:.2f} roughness={} value={:.3f} "
                         "confidence={:.2f}\n",
                         census.wrv_refl_active ? "on" : "off", census.wrv_refl_bound ? "yes" : "no",
                         census.wrv_refl_temporal_active ? "yes" : "no", refl_trace, census.wrv_refl_env_face,
@@ -1893,8 +1894,8 @@ inline void CopyReportToClipboard(const char* game) {
                         g_refl_ssr_variance_threshold,
                         census.wrv_refl_water_active ? "on" : "off", g_refl_apply_water >= 0.5f ? 1 : 0,
                         census.wrv_refl_water_bound ? "yes" : "no", census.wrv_refl_water_hook.c_str(),
-                        g_refl_water_intensity, refl_water_roughness, g_refl_water_roughness_value,
-                        g_refl_water_confidence);
+                        census.wrv_refl_water_reason.c_str(), g_refl_water_intensity, refl_water_roughness,
+                        g_refl_water_roughness_value, g_refl_water_confidence);
     // M3.5: what the DynCube auto-skip leaves out while WRV owns both deferred cube classes, and the consumers that keep
     // the cube chain running.
     text += std::format("  dyncube: skipped for {} / still running for {}\n",

@@ -55,10 +55,10 @@ WRV Reflections replace the game's environment-cube specular at Path A cube and 
 
 #### WRV water reflections
 
-At each game's water SSR draw, WRV traces the same screen-space ray and cone from that draw's own depth and normals, with water's mirror, game or custom roughness plus its own intensity and confidence, and the SSR shaders emit the result through the game's reflection/confidence contract instead of their march and temporal lerp. The ray, cone and sky/environment miss fallback are shared with the surface reflections through [`wrv_reflection_trace.hlsli`](customshaders/wrv/wrv_reflection_trace.hlsli), and Sora 2nd's path-traced water keeps precedence.
+At each game's water SSR draw, WRV traces the same screen-space ray and cone from that draw's own depth and normals, with water's mirror, game or custom roughness plus its own intensity and confidence, and the SSR shaders emit the result through the game's reflection/confidence contract instead of their march and temporal lerp. The ray, cone and remembered-sky miss are shared with the surface reflections through [`wrv_reflection_trace.hlsli`](customshaders/wrv/wrv_reflection_trace.hlsli); water never falls back to the game's static environment cube, and Sora 2nd's path-traced water keeps precedence.
 
 **Code:** [`wrv_water_trace.cs_5_0.hlsl`](customshaders/wrv/wrv_water_trace.cs_5_0.hlsl), [`wrv_reflection_trace.hlsli`](customshaders/wrv/wrv_reflection_trace.hlsli), [`wrv_backend.hpp`](customshaders/wrv/wrv_backend.hpp), [Kai SSR](games/kai/SSR/), [Sora 1st SSR](games/sora1st/ssr/), [Sora 2nd SSR](games/sora2nd/ssr/), water hooks and settings in [`addon.cpp`](addon.cpp).
-**Inputs:** the water SSR draw's own layer (Kai SSRultra/ssrhigh t1 depth, t2 mrt0, t3 mrt1; Sora 1st ssr t1/t2/t3; Sora 2nd ssr2 with the ssr1-captured t1 depth and t2 mrt0), the WRV depth pyramid rebuilt from that depth, the previous-frame lit scene or WRV radiance, the motion vectors, the remembered sky and the environment cube as the miss fallback, and the add-on-bound t52 those shaders read for water pixels.
+**Inputs:** the water SSR draw's own layer (Kai SSRultra/ssrhigh t1 depth, t2 mrt0, t3 mrt1; Sora 1st ssr t1/t2/t3; Sora 2nd ssr2 with the ssr1-captured t1 depth and t2 mrt0), the WRV depth pyramid rebuilt from that depth, the previous-frame lit scene or WRV radiance, the motion vectors, the remembered sky as the miss fallback, and the add-on-bound t52 those shaders read for water pixels.
 
 #### Bindless albedo mirrors
 

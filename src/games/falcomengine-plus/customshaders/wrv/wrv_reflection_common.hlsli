@@ -81,4 +81,12 @@ float WrvReflectionHalfAngle(float tuned_roughness)
       WRV_REFLECTION_PI * 0.5);
 }
 
+// Karis weight: a brightness-weighted tap weight that keeps a single bright texel from dominating a wide filter, which is
+// what a noisy trace and a rough surface produce. The DNSR spatial/blur passes and the Simple resolve all use this one
+// expression so their firefly rejection cannot diverge.
+float WrvKarisWeight(float3 radiance)
+{
+  return 1.0 / (1.0 + max(dot(max(radiance, 0.0), float3(0.2126, 0.7152, 0.0722)), 0.0));
+}
+
 #endif  // WRV_REFLECTION_COMMON_HLSLI

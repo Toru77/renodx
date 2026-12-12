@@ -10073,11 +10073,8 @@ static bool OnBeforeSoraSSR2Draw(reshade::api::command_list* cmd_list) {
   // at t52. Sora 2nd's path-traced water keeps precedence, so the trace only runs while PT reflections are off.
   if (!pt_refl && dd->captured_ssr_depth_srv.handle && dd->captured_ssr_depth_live
       && dd->captured_ssr_mrt_srv.handle && dd->captured_ssr_mrt_live) {
-    const reshade::api::resource_view env_cube = dd->dyncube_ggx_valid
-        ? dd->dyncube_ggx_out_cube_srv[dd->dyncube_ggx_active]
-        : dd->dyncube_srv;
     falcom_wrv::backend::OnWaterSsrDraw(cmd_list, dd->captured_ssr_depth_srv, dd->captured_ssr_mrt_srv,
-                                        reshade::api::resource_view{}, env_cube, "sora2nd_ssr2");
+                                        reshade::api::resource_view{}, "sora2nd_ssr2");
   }
   // Vanilla-ISFAST frame slice (exact frame_index % 64 mirror of the custom
   // march; -1 = noise unusable -> the shader falls back to hash behavior).
@@ -10212,12 +10209,9 @@ static bool OnBeforeSora1stSSRDraw(reshade::api::command_list* cmd_list) {
     context->PSGetShaderResources(1u, 1u, &depth);
     context->PSGetShaderResources(2u, 1u, &mrt0);
     context->PSGetShaderResources(3u, 1u, &mrt2);
-    const reshade::api::resource_view env_cube = dd->dyncube_ggx_valid
-        ? dd->dyncube_ggx_out_cube_srv[dd->dyncube_ggx_active]
-        : dd->dyncube_srv;
     g_wrv_water_trace_bound = falcom_wrv::backend::OnWaterSsrDraw(
         cmd_list, falcom_wrv::backend::RxView(depth), falcom_wrv::backend::RxView(mrt0),
-        falcom_wrv::backend::RxView(mrt2), env_cube, "sora1st_ssr");
+        falcom_wrv::backend::RxView(mrt2), "sora1st_ssr");
     if (depth != nullptr) depth->Release();
     if (mrt0 != nullptr) mrt0->Release();
     if (mrt2 != nullptr) mrt2->Release();
@@ -12214,12 +12208,9 @@ static bool OnBeforeKaiSSRDraw(reshade::api::command_list* cmd_list) {
     context->PSGetShaderResources(1u, 1u, &depth);
     context->PSGetShaderResources(2u, 1u, &mrt0);
     context->PSGetShaderResources(3u, 1u, &mrt1);
-    const reshade::api::resource_view env_cube = dd->dyncube_ggx_valid
-        ? dd->dyncube_ggx_out_cube_srv[dd->dyncube_ggx_active]
-        : dd->dyncube_srv;
     g_wrv_water_trace_bound = falcom_wrv::backend::OnWaterSsrDraw(
         cmd_list, falcom_wrv::backend::RxView(depth), falcom_wrv::backend::RxView(mrt0),
-        falcom_wrv::backend::RxView(mrt1), env_cube, "kai_ssr");
+        falcom_wrv::backend::RxView(mrt1), "kai_ssr");
     if (depth != nullptr) depth->Release();
     if (mrt0 != nullptr) mrt0->Release();
     if (mrt1 != nullptr) mrt1->Release();
@@ -21464,8 +21455,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .default_value = 1.f,
       .label = "Water Confidence",
       .section = "WRV Reflections",
-      .tooltip = "Alpha the water trace writes downstream. Below 1 the game's own water march and history keep the "
-                 "rest.",
+      .tooltip = "Alpha the water trace writes downstream. Below 1 the game's own water result keeps the rest.",
       .min = 0.f,
       .max = 1.f,
       .format = "%.2f",

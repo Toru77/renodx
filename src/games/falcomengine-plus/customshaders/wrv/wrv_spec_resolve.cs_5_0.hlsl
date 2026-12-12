@@ -1,12 +1,12 @@
 // wrv_spec_resolve.cs_5_0.hlsl - WRV M3.1/M3.3 reflection resolve.
 //
 // One thread per full-resolution internal pixel. Guided upsamples the trace-resolution result with the surface's depth,
-// normal and guide roughness. Denoiser = Simple keeps the M3.1 interim accumulation: CustomTAA_Reproject moves the
-// previous frame's history, four validated history taps are blended by view distance and normal, and the history is
-// clamped to the current neighbourhood's mean +/- Temporal Clamp sigma. Denoiser = DNSR and Off only upsample here
-// because the M3.3 DNSR chain already filtered at trace resolution; Simple's history weight falls with roughness so
-// mirrors stay short and rough surfaces stay stable, and Mirror Sharpness blends the spatial filter and history out as
-// roughness approaches 0.
+// normal and guide roughness, with Karis brightness weighting on the taps so a firefly cannot survive the average.
+// Denoiser = Simple keeps the M3.1 interim accumulation: CustomTAA_Reproject moves the previous frame's history, four
+// validated history taps are blended by view distance and normal, and the history is clamped to the current
+// neighbourhood's mean +/- Temporal Clamp sigma. Denoiser = DNSR and Off only upsample here because the M3.3 DNSR chain
+// already filtered at trace resolution; Simple's history weight falls with roughness so mirrors stay short and rough
+// surfaces stay stable, and Mirror Sharpness blends the spatial filter and history out as roughness approaches 0.
 //
 // Inputs: t0 guide, t1 trace result (cone, or the DNSR output), t2 cone distance, t3 depth, t4 mrt0, t5 motion, t6
 // history colour, t7 history guide (distance, length, octahedral normal), b0 cb_scene, b10 WrvReflection. s0 point, s1
@@ -114,7 +114,7 @@ void main(uint2 p : SV_DispatchThreadID)
     const float depth_weight = 1.0 / (abs(length(tap_position - camera) - distance_current) + 0.05);
     const float normal_weight = pow(saturate(dot(normal, tap_normal)), 16.0);
     const float roughness_weight = 1.0 / (abs(tap_guide.x - center_guide.x) + 0.05);
-    const float weight = bilinear * depth_weight * normal_weight * roughness_weight;
+    const float weight = bilinear * depth_weight * normal_weight * roughness_weight * WrvKarisWeight(cone.rgb);
     if (weight <= 0.0) continue;
     accum += weight * cone.rgb;
     accum_coverage += weight * saturate(cone.a);

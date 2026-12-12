@@ -925,10 +925,12 @@ struct WrvRuntimeStats {
   // M3.2: whether the screen-space trace ran for the last presented frame and how many rays it dispatched.
   bool refl_ssr_active = false;
   uint32_t refl_ray_count = 0u;
-  // M3.4: whether the water trace ran at a water SSR draw this frame, whether t52 carried it, and which game hook ran it.
+  // M3.4: whether the water trace ran at a water SSR draw this frame, whether t52 carried it, which game hook ran it and
+  // why it did not bind ("none", "ok" or the first failure's cause).
   bool reflections_water_active = false;
   bool reflections_water_bound = false;
   std::string refl_water_hook = "none";
+  std::string refl_water_reason = "none";
   // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
   bool ao_isfast = false;
   bool gi_sh_isfast = false;
@@ -1051,6 +1053,7 @@ struct WrvM0Census {
   bool wrv_refl_water_active = false;
   bool wrv_refl_water_bound = false;
   std::string wrv_refl_water_hook = "none";
+  std::string wrv_refl_water_reason = "none";
   // M2.6 foliage caster learning, published once per present.
   uint32_t wrv_foliage_pairs = 0u;
   uint32_t wrv_foliage_ambiguous = 0u;

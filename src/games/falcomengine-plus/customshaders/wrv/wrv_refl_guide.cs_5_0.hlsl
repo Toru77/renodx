@@ -1,9 +1,10 @@
 // wrv_refl_guide.cs_5_0.hlsl - WRV M3.1 reflection guide.
 //
-// One thread per full-resolution internal pixel. Decodes each game's G-buffer exactly as its lighting shader does and
-// writes R8G8B8A8_UNORM: x = tuned roughness, y = site / 255 (0 none, 1 Path A cube, 2 crystal, 3 planar, 4 water), z =
-// coverage after the Apply-to toggles and the rough fallback fade, w = the game's untouched mip fraction. Every later
-// reflection pass reads only this guide, so the material flags are decoded in one place.
+// One thread per full-resolution internal pixel. Decodes each game's G-buffer exactly as its lighting shader does,
+// including that game's deferred-flag offset, and writes R8G8B8A8_UNORM: x = tuned roughness, y = site / 255 (0 none,
+// 1 Path A cube, 2 crystal, 3 planar, 4 water), z = coverage after the Apply-to toggles and the rough fallback fade, w =
+// the game's untouched mip fraction. Every later reflection pass reads only this guide, so the material flags are
+// decoded in one place.
 //
 // Inputs: t0 mrt0, t1 mrt1, t2 mrt2 (Sora only), t3 depth, t4 deferredParams_g, b10 WrvReflection, b11 WrvClipmap,
 // b12 WrvPass (flags.y = depth inverted). Output: u0 guide.
@@ -54,8 +55,19 @@ void main(uint2 p : SV_DispatchThreadID)
 
   const WrvDeferredParam material = g_deferred[material_index];
   const float roughness = material.tail[0].z;
-  // Flag is a uint at byte 140, so the float4 row is read back by bit pattern.
-  flag = asuint(material.tail[3].w);
+  // The deferred flag is a uint that sits at a different offset inside the material's last row per game, so each is read
+  // back from that float component by bit pattern: byte 140 on Kai, 136 on Sora 2nd, 132 on Sora 1st.
+  switch (refl_flags.x) {
+    case 2u:
+      flag = asuint(material.tail[3].w);
+      break;
+    case 1u:
+      flag = asuint(material.tail[3].z);
+      break;
+    default:
+      flag = asuint(material.tail[3].y);
+      break;
+  }
 
   const float mip_fraction = WrvFalcomMipFraction(roughness, pixel_scale);
   const float tuned_roughness = WrvFalcomTunedRoughness(

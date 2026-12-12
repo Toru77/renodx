@@ -205,6 +205,25 @@ float WrvSsrHandoffWeight(float2 uv, float3 normal, float3 view_dir, float rough
                   * max(refl_ssr_hit.y, 0.0));
 }
 
+// The remembered sky in one direction. The hemi-oct projection covers only the upper hemisphere, so a downward
+// reflection is clamped to the horizon, and confidence is 0 where the capture has not seen that direction yet.
+void WrvSampleRememberedSky(float3 direction, Texture2D<float4> sky, SamplerState sky_sampler, out float3 value,
+                            out float confidence) {
+  value = 0.0;
+  confidence = 0.0;
+  uint sky_w = 0u;
+  uint sky_h = 0u;
+  sky.GetDimensions(sky_w, sky_h);
+  if (sky_w == 0u || sky_h == 0u) return;
+  float3 sky_dir = float3(direction.x, max(direction.y, 0.0), direction.z);
+  const float sky_length = length(sky_dir);
+  sky_dir = sky_length > 1e-6 ? sky_dir / sky_length : float3(0.0, 1.0, 0.0);
+  const float4 sampled = sky.SampleLevel(sky_sampler, saturate(WrvHemiOctEncode(sky_dir) * 0.5 + 0.5), 0.0);
+  if (!all(isfinite(sampled.rgb))) return;
+  value = max(sampled.rgb, 0.0);
+  confidence = saturate(sampled.a);
+}
+
 // M3.1 specular cone plus the M3.1 miss fallback, shared by the surface cone pass and the water trace. The march starts
 // at P + N * Start Offset * C0 voxel, grows the step with the cone width and stops at Max Distance or Opacity Cutoff;
 // the remaining transmittance takes the Miss Fallback (remembered sky, environment cube at the Falcom-matched mip, both
@@ -230,17 +249,22 @@ void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir,
   const uint max_steps = clamp((uint)refl_cone.x, 1u, 256u);
   const float opacity_cutoff = saturate(refl_cone.w);
 
+  // A cone narrower than the voxels it samples reads single voxels, which is the noise the playtest reported. The
+  // footprint therefore never drops below the voxel size of the cascade the previous sample came from (C0 before the
+  // first sample), so a sharp cone widens to the voxel grid it can actually resolve.
+  float footprint_voxel = voxel_c0;
   float travel = max(voxel_c0 * 0.5, 1e-3);
   [loop]
   for (uint step = 0u; step < max_steps; ++step) {
     if (travel > max_distance) break;
-    const float diameter = max(2.0 * travel * tan_half, 1e-3);
+    const float diameter = max(2.0 * travel * tan_half, footprint_voxel);
     uint cascade = 0u;
     bool in_bounds = false;
     const float4 sample = WrvSampleAnisoFaces(origin + reflection_dir * travel, reflection_dir, diameter, 1.0,
                                               face_sampler, cascade, in_bounds);
     if (!in_bounds) break;
     const float voxel_c = max(wrv_cascade_voxel_size[cascade].x, voxel_c0);
+    footprint_voxel = voxel_c;
     const float step_length = max(voxel_c, diameter * 0.75 * step_scale);
     if (sample.a > kWrvConeMinAlpha) {
       const float opacity = saturate(sample.a * leak_bias);
@@ -273,19 +297,7 @@ void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir,
     float3 sky_value = 0.0;
     float sky_confidence = 0.0;
     if (mode == 0u || mode == 2u) {
-      uint sky_w = 0u;
-      uint sky_h = 0u;
-      sky.GetDimensions(sky_w, sky_h);
-      if (sky_w > 0u && sky_h > 0u) {
-        float3 sky_dir = float3(reflection_dir.x, max(reflection_dir.y, 0.0), reflection_dir.z);
-        const float sky_length = length(sky_dir);
-        sky_dir = sky_length > 1e-6 ? sky_dir / sky_length : float3(0.0, 1.0, 0.0);
-        const float4 sampled = sky.SampleLevel(sky_sampler, saturate(WrvHemiOctEncode(sky_dir) * 0.5 + 0.5), 0.0);
-        if (all(isfinite(sampled.rgb))) {
-          sky_value = max(sampled.rgb, 0.0);
-          sky_confidence = saturate(sampled.a);
-        }
-      }
+      WrvSampleRememberedSky(reflection_dir, sky, sky_sampler, sky_value, sky_confidence);
     }
     float3 fallback = 0.0;
     float fallback_weight = 0.0;

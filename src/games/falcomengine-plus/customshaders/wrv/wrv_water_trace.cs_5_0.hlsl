@@ -5,17 +5,19 @@
 // game's own water roughness term, or the custom value), and trace one screen-space VNDF ray through the depth pyramid
 // exactly like the M3.2 lighting pass (shared WrvSsr* helpers), then hand the uncovered part to the shared WRV cone and
 // its miss fallback (WrvTraceSpecularCone). The result is the M3.1 t52 contract at full resolution: rgb = reflected
-// radiance times Water Reflection Intensity, a = coverage times Water Confidence where the reflection is valid.
+// radiance times Water Reflection Intensity, a = Water Confidence (the blend toward the game's composite) for every
+// traced water pixel. The game's static environment cube is never part of a water reflection: the water cb forces the
+// Sky-only miss and leaves t8 unbound.
 //
 // No temporal pass: water is a mirror or nearly so, so the VNDF ray is deterministic and the cone runs at its minimum
 // aperture. The game's own water SSR temporal lerp is skipped for these pixels, and the downstream TAA/upscaler sees the
 // same steady signal Sora 2nd's path-traced water already provides.
 //
 // Inputs: t0 water SSR layer depth, t1 water SSR layer mrt0 (normal + water mask), t2 water roughness source (Kai mrt1,
-// Sora 1st mrt2; unused by Sora 2nd), t3 depth pyramid, t4 scene colour, t5 motion, t7 resolved sky, t8 environment cube,
-// t9 IS-FAST noise, t10..t15 face radiance, b0 cb_scene, b10 WrvReflection (refl_trace.z intensity, refl_trace.w
-// roughness mode, refl_fallback.z custom roughness, refl_apply.w confidence), b11 WrvClipmap, b12 WrvPass.
-// s0 face sampler, s1 linear, s2 point.
+// Sora 1st mrt2; unused by Sora 2nd), t3 depth pyramid, t4 scene colour, t5 motion, t7 resolved sky, t8 unused (the
+// water cb forces the Sky-only miss), t9 IS-FAST noise, t10..t15 face radiance, b0 cb_scene, b10 WrvReflection
+// (refl_trace.z intensity, refl_trace.w roughness mode, refl_fallback.z custom roughness, refl_apply.w confidence),
+// b11 WrvClipmap, b12 WrvPass. s0 face sampler, s1 linear, s2 point.
 // Outputs: u0 rgb radiance + coverage.
 
 #define WRV_GI_SH_NO_CBUFFER
@@ -135,9 +137,21 @@ void main(uint2 p : SV_DispatchThreadID)
   if (ssr_weight < 0.99) {
     WrvTraceSpecularCone(position, normal, reflection_dir, water_roughness, g_face_sampler, g_sky, g_env_cube,
                          g_linear_sampler, radiance, occlusion, hit_distance, cone_hit);
+    // The water cb forces the shared cone's Sky-only miss, and the cone fills the sky in proportion to its confidence.
+    // Where the capture has not seen that direction yet the miss would stay black, so water takes the raw sky value
+    // there instead: the game's cube is not a fallback for water.
+    if ((uint)refl_miss.x == 2u) {
+      float3 sky_value = 0.0;
+      float sky_confidence = 0.0;
+      WrvSampleRememberedSky(reflection_dir, g_sky, g_linear_sampler, sky_value, sky_confidence);
+      if (sky_confidence <= 0.0) {
+        radiance += (1.0 - occlusion) * sky_value * max(refl_miss.y, 0.0);
+      }
+    }
   }
   radiance = lerp(radiance, ssr.rgb, ssr_weight);
 
-  const float coverage = saturate(max(occlusion, ssr_weight)) * saturate(refl_apply.w);
-  g_water_result[p] = float4(WrvClampFp16(radiance * max(refl_trace.z, 0.0)), coverage);
+  // A traced water pixel fully replaces the game's composite, so coverage is Water Confidence alone; below 1 the
+  // downstream consumers keep the rest of the game's composite.
+  g_water_result[p] = float4(WrvClampFp16(radiance * max(refl_trace.z, 0.0)), saturate(refl_apply.w));
 }
