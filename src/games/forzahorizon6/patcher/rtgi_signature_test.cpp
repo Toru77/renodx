@@ -34,11 +34,13 @@ constexpr std::array<std::pair<uint32_t, rtgi_patcher::Role>, rtgi_patcher::ROLE
     {0x596D3E8Fu, rtgi_patcher::Role::TEMPORAL_FILTER_MEDIUM},
     {0x0B33C6D8u, rtgi_patcher::Role::UPSCALE_2X_MEDIUM},
     {0x06829E83u, rtgi_patcher::Role::SSR_CHOSEN_MIP_VERTICAL},
+    {0x7A3FD6D7u, rtgi_patcher::Role::SSR_PREPARE_INPUTS_FULL_RATE},
+    {0xA0A6661Du, rtgi_patcher::Role::SSR_TIDY_CHECKERBOARD},
 }};
 constexpr size_t EXPECTED_CSO_COUNT = 3486u;
 constexpr size_t EXPECTED_HASH_NAMED_CSO_COUNT = 3479u;
 constexpr size_t EXPECTED_LIVE_CSO_COUNT = 7u;
-constexpr size_t EXPECTED_DEBUG_NAME_MATCH_COUNT = 13u;
+constexpr size_t EXPECTED_DEBUG_NAME_MATCH_COUNT = 15u;
 constexpr size_t CONTAINER_PART_COUNT_OFFSET = 28u;
 constexpr size_t CONTAINER_PART_OFFSETS_OFFSET = 32u;
 constexpr size_t PART_DATA_OFFSET = 8u;
