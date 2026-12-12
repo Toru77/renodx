@@ -185,13 +185,13 @@ inline CapturedTexture captured_f0;         // RT6 r32_uint explicit F0 word
 inline CapturedTexture captured_occlusion;  // RT7 r32_uint occlusion / gloss scale
 
 // The game's two persistent material tables, created once at boot as committed
-// buffers with DXGI_FORMAT_UNKNOWN and 4096-element buffer SRVs. They are told
-// apart by exact byte size; five other buffers in the game are 65536 bytes, so
-// the info table is taken as the most recent 65536-byte candidate seen before
-// the data table.
-constexpr uint64_t MATERIAL_INFO_BYTES = 65536;     // 4 uints per material
-constexpr uint64_t MATERIAL_DATA_BYTES = 1884160;   // 115 uints per material row
-constexpr uint64_t MATERIAL_TABLE_ELEMENTS = 4096;  // SRV element count of both
+// byte-address buffers. Their SRVs are not distinctive (filtering on the
+// Nsight-derived 4096-element SRV shape never matched live), so the pair is
+// recognised by its creation sequence instead: an unrelated 233472-byte buffer,
+// then MaterialIDInfo, then MaterialIDMaterialData, created back to back.
+constexpr uint64_t MATERIAL_TABLE_LEAD_BYTES = 233472;  // unrelated table created just before it
+constexpr uint64_t MATERIAL_INFO_BYTES = 65536;         // 4 uints per material
+constexpr uint64_t MATERIAL_DATA_BYTES = 1884160;       // 115 uints per material row
 
 struct CapturedBuffer {
   ID3D12Resource* ref = nullptr;
@@ -200,7 +200,12 @@ struct CapturedBuffer {
 
 inline CapturedBuffer captured_material_info;  // t96 MaterialIDInfo
 inline CapturedBuffer captured_material_data;  // t98 MaterialIDMaterialData
-inline CapturedBuffer pending_material_info;   // newest 65536-byte candidate
+inline CapturedBuffer pending_material_info;   // 65536-byte info candidate awaiting the data table
+
+// Byte size of the most recently created resource, zero for anything that is not
+// a buffer. Only OnInitResource touches it, under capture_mutex like the
+// captures it decides.
+inline uint64_t previous_resource_size = 0;
 
 // Releases the currently held reference. Caller must hold capture_mutex.
 inline void ClearCapture(CapturedTexture& out) {
@@ -238,57 +243,69 @@ inline void ClearBufferCapture(CapturedBuffer& out) {
   out.size = 0;
 }
 
-// Records the game's material tables from their buffer SRVs. The two SRVs are
-// created consecutively at boot (the info view, an unused 233472-byte view, then
-// the data view), so the info table is the most recent 65536-byte candidate seen
-// before the data table arrives. Recorded regardless of `enabled`: both tables
-// exist long before RR can be switched on.
-inline void OnInitResourceView(
-    reshade::api::device* device, reshade::api::resource resource,
-    reshade::api::resource_usage usage_type, const reshade::api::resource_view_desc& desc,
-    reshade::api::resource_view) {
-  if (device == nullptr || resource.handle == 0u) return;
-  if (usage_type != reshade::api::resource_usage::shader_resource) return;
-  if (desc.type != reshade::api::resource_view_type::buffer) return;
-  if (desc.format != reshade::api::format::unknown) return;
-  if (desc.buffer.offset != 0 || desc.buffer.size != MATERIAL_TABLE_ELEMENTS) return;
-  const reshade::api::resource_desc buffer_resource_desc = device->get_resource_desc(resource);
-  if (buffer_resource_desc.type != reshade::api::resource_type::buffer) return;
-  const uint64_t size = buffer_resource_desc.buffer.size;
-  if (size != MATERIAL_INFO_BYTES && size != MATERIAL_DATA_BYTES) return;
+// Records the game's material tables from their creation sequence. The three
+// tables are created back to back at boot, so the info table is the 65536-byte
+// buffer that directly follows the 233472-byte one and the data table is the
+// 1884160-byte buffer that directly follows that candidate. Any other resource
+// in between breaks the sequence and drops the candidate, so a stale buffer can
+// never be paired with a later data table. Recorded regardless of `enabled`:
+// both tables exist long before RR can be switched on.
+inline void OnInitResource(
+    reshade::api::device* device, const reshade::api::resource_desc& desc,
+    const reshade::api::subresource_data* initial_data,
+    reshade::api::resource_usage initial_state, reshade::api::resource resource) {
+  (void)device;
+  (void)initial_data;
+  (void)initial_state;
   auto* native = reinterpret_cast<ID3D12Resource*>(resource.handle);
-  if (native == nullptr) return;
+  const uint64_t size = (desc.type == reshade::api::resource_type::buffer ? desc.buffer.size : 0u);
 
-  // Same ordering reason as StoreCapture: the incoming resource may be one we
-  // already hold, so take the reference before dropping the old one.
-  native->AddRef();
+  uint64_t preceding_size = 0;
   bool paired = false;
+  bool out_of_sequence = false;
   {
     const std::lock_guard lock(capture_mutex);
-    if (size == MATERIAL_INFO_BYTES) {
+    preceding_size = previous_resource_size;
+    previous_resource_size = size;
+
+    // Same ordering reason as StoreCapture: the incoming resource may be one we
+    // already hold, so take the reference before dropping the old one.
+    if (native != nullptr && size == MATERIAL_INFO_BYTES && preceding_size == MATERIAL_TABLE_LEAD_BYTES) {
+      native->AddRef();
       ClearBufferCapture(pending_material_info);
-      pending_material_info.ref = native;
-      pending_material_info.size = size;
-      return;
-    }
-    ClearBufferCapture(captured_material_data);
-    captured_material_data.ref = native;
-    captured_material_data.size = size;
-    const bool have_candidate = pending_material_info.ref != nullptr;
-    ClearBufferCapture(captured_material_info);
-    if (have_candidate) {
+      pending_material_info = {.ref = native, .size = size};
+    } else if (native != nullptr && size == MATERIAL_DATA_BYTES && preceding_size == MATERIAL_INFO_BYTES
+               && pending_material_info.ref != nullptr) {
+      native->AddRef();
+      ClearBufferCapture(captured_material_data);
+      captured_material_data = {.ref = native, .size = size};
+      ClearBufferCapture(captured_material_info);
       captured_material_info = pending_material_info;
       pending_material_info = {};
+      paired = true;
+    } else if (size == MATERIAL_DATA_BYTES) {
+      ClearBufferCapture(captured_material_info);
+      ClearBufferCapture(captured_material_data);
+      ClearBufferCapture(pending_material_info);
+      out_of_sequence = true;
+    } else if (pending_material_info.ref != nullptr) {
+      ClearBufferCapture(pending_material_info);
     }
-    paired = captured_material_info.ref != nullptr;
   }
-  if (DiagGuidesEnabled()) {
-    if (paired) {
-      LogOnce("material:tables", "material tables captured (info 65536 + data 1884160 bytes)");
-    } else {
-      LogOnce("material:nocandidate",
-              "material data table seen without a 65536-byte info candidate");
-    }
+
+  if (!DiagGuidesEnabled()) return;
+  // One line per table size, quoting the resource created before it, so a log
+  // that never reports the pair still shows exactly where the sequence broke.
+  if (size == MATERIAL_TABLE_LEAD_BYTES || size == MATERIAL_INFO_BYTES || size == MATERIAL_DATA_BYTES) {
+    LogOnce("init:size:" + std::to_string(size),
+            "created " + std::to_string(size) + "-byte buffer after " + std::to_string(preceding_size)
+                + " bytes");
+  }
+  if (paired) {
+    LogOnce("material:tables", "material tables captured (info 65536 + data 1884160 bytes)");
+  }
+  if (out_of_sequence) {
+    LogOnce("material:nocandidate", "material data table seen without a 65536-byte info candidate");
   }
 }
 
@@ -1007,13 +1024,13 @@ inline void Use(DWORD fdw_reason) {
   renodx::utils::shader::Use(fdw_reason);
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH:
-      reshade::register_event<reshade::addon_event::init_resource_view>(OnInitResourceView);
+      reshade::register_event<reshade::addon_event::init_resource>(OnInitResource);
       reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
           OnBindRenderTargetsAndDepthStencil);
       reshade::register_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
       break;
     case DLL_PROCESS_DETACH:
-      reshade::unregister_event<reshade::addon_event::init_resource_view>(OnInitResourceView);
+      reshade::unregister_event<reshade::addon_event::init_resource>(OnInitResource);
       reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
           OnBindRenderTargetsAndDepthStencil);
       reshade::unregister_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
@@ -1027,6 +1044,7 @@ inline void Use(DWORD fdw_reason) {
         ClearBufferCapture(captured_material_info);
         ClearBufferCapture(captured_material_data);
         ClearBufferCapture(pending_material_info);
+        previous_resource_size = 0;
       }
       break;
   }
