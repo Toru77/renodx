@@ -9,6 +9,9 @@
  * (rtgi_signature.hpp); discovered hashes receive live, per-device runtime replacements
  * on the bind-time replacement path, so a toggle applies within a frame and the game's
  * pipelines are never modified.
+ *
+ * The same path replaces the game's reflection chosen-mip filter pass when raw reflections
+ * are enabled.
  */
 
 #pragma once
@@ -38,6 +41,7 @@ namespace rtgi_patcher {
 
 inline constexpr uint8_t HIGH_TIER_MASK = 1u << 0u;
 inline constexpr uint8_t MEDIUM_TIER_MASK = 1u << 1u;
+inline constexpr uint8_t RAW_REFLECTION_MASK = 1u << 2u;
 
 struct RoleReplacement {
   std::span<const uint8_t> shader;
@@ -51,19 +55,21 @@ inline constexpr std::array<RoleReplacement, ROLE_COUNT> ROLE_REPLACEMENTS = {{
     {.shader = __fh6_rtgi_resolve, .tier_mask = HIGH_TIER_MASK},
     {.shader = __fh6_rtgi_temporal_filter, .tier_mask = MEDIUM_TIER_MASK},
     {.shader = __fh6_rtgi_upscale2x, .tier_mask = MEDIUM_TIER_MASK},
+    {.shader = __fh6_ssr_chosen_mip_zero, .tier_mask = RAW_REFLECTION_MASK},
 }};
 
 // utils::pipeline never marks replacement pipelines (is_replacement stays false), so this
 // add-on's own replacement and guide compute shaders are excluded by bytecode CRC32.
-static const std::array<uint32_t, 5> OWN_SHADER_HASHES = [] {
-  constexpr std::array<std::span<const uint8_t>, 5> own_shaders = {
+static const std::array<uint32_t, 6> OWN_SHADER_HASHES = [] {
+  constexpr std::array<std::span<const uint8_t>, 6> own_shaders = {
       __fh6_rtgi_spatial_filter_disk,
       __fh6_rtgi_temporal_filter,
       __fh6_rtgi_resolve,
       __fh6_rtgi_upscale2x,
       __fh6_guide_nr,
+      __fh6_ssr_chosen_mip_zero,
   };
-  std::array<uint32_t, 5> hashes = {};
+  std::array<uint32_t, 6> hashes = {};
   std::ranges::transform(own_shaders, hashes.begin(), [](std::span<const uint8_t> shader) {
     return renodx::utils::hash::ComputeCRC32(shader.data(), shader.size());
   });
@@ -103,7 +109,8 @@ static void Reconcile() {
     return true;
   };
   const uint8_t ready_tier_mask = static_cast<uint8_t>(
-      (is_tier_ready(HIGH_TIER_MASK) ? HIGH_TIER_MASK : 0u) | (is_tier_ready(MEDIUM_TIER_MASK) ? MEDIUM_TIER_MASK : 0u));
+      (is_tier_ready(HIGH_TIER_MASK) ? HIGH_TIER_MASK : 0u) | (is_tier_ready(MEDIUM_TIER_MASK) ? MEDIUM_TIER_MASK : 0u)
+      | (is_tier_ready(RAW_REFLECTION_MASK) ? RAW_REFLECTION_MASK : 0u));
   for (size_t role_index = 0u; role_index < ROLE_COUNT; ++role_index) {
     const bool replace_role = state.device != nullptr && (ROLE_REPLACEMENTS[role_index].tier_mask & ready_tier_mask) != 0u;
     for (const uint32_t shader_hash : state.role_shader_hashes[role_index]) {
