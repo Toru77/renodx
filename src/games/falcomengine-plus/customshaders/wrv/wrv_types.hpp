@@ -120,7 +120,7 @@ struct alignas(16) WrvPassCb {
   int32_t clear_min[4];    // xyz camera-window voxel min
   int32_t clear_extent[4]; // xyz count of voxels to clear
   uint32_t flags[4];       // x debug_view, y depth_inverted, z mip_level/profile, w plane_size/foliage gate
-  uint32_t trace_state[4]; // x trace divisor, y foliage exclusion (0/1), z/w unused
+  uint32_t trace_state[4]; // x trace divisor, y foliage exclusion (0/1), z voxel temporal blend weight (float bits), w unused
   float ao_params[4];      // x radius (m), y falloff power, z foliage value, w cone aperture scale
   float micro_params[4];   // x detail strength, y detail radius (m), z detail slices, w detail steps per side
 };
@@ -214,6 +214,8 @@ inline float g_debug_view = 0.f;
 // M2 diffuse GI and macro AO. GI is on by default once a tier runs; AO mode Hybrid Macro keeps CORTAO/GTVBAO intact and
 // only lowers their result where the world is more occluded (never multiplies two AO terms together).
 inline float g_multi_bounce_gain = 0.75f;
+// M3.9: how much of each inject/relight write a voxel face takes. 1.00 is the old direct write and keeps the base shaders.
+inline float g_voxel_blend = 0.25f;
 inline float g_sun_bounce_scale = 1.f;
 inline float g_lamp_bounce_scale = 1.f;
 inline float g_emissive_bounce_scale = 1.f;
@@ -863,6 +865,11 @@ struct WrvRuntimeStats {
   uint64_t wrv_vram_bytes = 0u;
   uint32_t voxel_octants_frame = 0u;
   uint32_t voxel_octants_clipmap = 0u;
+  // M3.9: the voxel temporal blend weight, whether the device has D3D11 typed UAV loads and whether the blend variants
+  // ran for the last presented frame.
+  float voxel_blend = 1.f;
+  bool voxel_blend_typed_load = false;
+  bool voxel_blend_active = false;
   uint64_t static_reissue_direct = 0u;
   uint64_t static_reissue_indirect = 0u;
   uint64_t static_cache_hits = 0u;
@@ -1086,6 +1093,11 @@ struct WrvM0Census {
   uint32_t wrv_temporal_block = 0u;
   uint32_t voxel_octants_frame = 0u;
   uint32_t voxel_octants_clipmap = 0u;
+  // M3.9: the voxel temporal blend weight, whether the device has D3D11 typed UAV loads and whether the blend variants
+  // ran for the last presented frame.
+  float wrv_voxel_blend = 1.f;
+  bool wrv_voxel_blend_typed_load = false;
+  bool wrv_voxel_blend_active = false;
   uint64_t static_reissue_direct = 0u;
   uint64_t static_reissue_indirect = 0u;
   uint64_t static_cache_hits = 0u;

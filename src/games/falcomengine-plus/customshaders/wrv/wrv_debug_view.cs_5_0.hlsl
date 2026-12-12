@@ -144,8 +144,9 @@ void main(uint2 p : SV_DispatchThreadID)
   }
 
   // M2 views 7..10 read the SH trace and the AO chain outputs directly: no voxel selection and no ray march. A missing
-  // target (its effect is off) reads black rather than the clipmap centre.
-  if (view >= kWrvViewGiRaw) {
+  // target (its effect is off) reads black rather than the clipmap centre. The upper bound keeps the M3 reflection views
+  // 12..17 out of this block; without it every one of them fell through to the AO/sky else branch below.
+  if (view >= kWrvViewGiRaw && view < 12u) {
     float3 value = 0.0;
     uint source_w = 0u;
     uint source_h = 0u;

@@ -17,6 +17,10 @@
 // that read the previous frame's tier words; running it afterwards would clobber fresh Tier-3 voxels for one frame
 // every time their slice came around.
 //
+// wrv_relight_blend.cs_5_0.hlsl compiles this file with WRV_VOXEL_BLEND: instead of overwriting a face when its slice
+// comes round, it lerps the new lighting into the texel already in the volume (wrv_trace_state.z carries the weight). The
+// empty-voxel clear stays a direct write, so a voxel that lost its surface does not smear stale reflections.
+//
 // Inputs: t0 tier, t1 normal, t3 cached lamps, t10..t15 previous face radiance, b0 cb_scene, b11 WrvClipmap,
 // b12 WrvPass.
 
@@ -204,10 +208,22 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gro
   const float3 light = probe + sun + fill + lamps + saturate(wrv_camera_pos.w) * bounce;
   const float3 lit = light + emissive * (1.0 - light);
   const float3 safe_radiance = WrvClampFp16(albedo * lit);
+#ifdef WRV_VOXEL_BLEND
+  const float voxel_blend = saturate(asfloat(wrv_trace_state.z));
+#endif
   [unroll]
   for (uint face = 0u; face < 6u; ++face) {
     const float face_opacity = WrvFaceOpacity(face, normal);
-    g_wrv_face_out[face][stacked] =
+    float4 face_value =
         face_opacity > 1e-4 ? float4(safe_radiance, face_opacity) : float4(0.0, 0.0, 0.0, 0.0);
+#ifdef WRV_VOXEL_BLEND
+    // A returning slice used to overwrite the face outright, which a sharp reflection cone saw as a flicker. The blend
+    // variant takes a fraction of this slice's lighting; a texel that holds nothing yet is written directly.
+    const float4 previous_face = g_wrv_face_out[face][stacked];
+    if (previous_face.a > 1e-4f) {
+      face_value = lerp(previous_face, face_value, voxel_blend);
+    }
+#endif
+    g_wrv_face_out[face][stacked] = face_value;
   }
 }

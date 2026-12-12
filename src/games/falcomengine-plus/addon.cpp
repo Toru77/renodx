@@ -19241,6 +19241,21 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .is_visible = wrv_advanced,
   });
   settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvVoxelTemporalBlend",
+      .binding = &falcom_wrv::g_voxel_blend,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.25f,
+      .label = "WRV Voxel Temporal Blend",
+      .section = "General WRV",
+      .tooltip = "How much of this frame's lighting a voxel takes each update; lower is steadier (less reflection and GI "
+                 "flicker) but reacts more slowly to moving lights; 1.00 is the old direct write. Needs D3D11 typed UAV "
+                 "loads; without them the direct write is used.",
+      .min = 0.05f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvSunBounceScale",
       .binding = &falcom_wrv::g_sun_bounce_scale,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,

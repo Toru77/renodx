@@ -1328,6 +1328,9 @@ inline void PublishSnapshot() {
     census.wrv_temporal_block = g_runtime_stats.temporal_block;
     census.voxel_octants_frame = g_runtime_stats.voxel_octants_frame;
     census.voxel_octants_clipmap = g_runtime_stats.voxel_octants_clipmap;
+    census.wrv_voxel_blend = g_runtime_stats.voxel_blend;
+    census.wrv_voxel_blend_typed_load = g_runtime_stats.voxel_blend_typed_load;
+    census.wrv_voxel_blend_active = g_runtime_stats.voxel_blend_active;
     census.static_reissue_direct = g_runtime_stats.static_reissue_direct;
     census.static_reissue_indirect = g_runtime_stats.static_reissue_indirect;
     census.static_cache_hits = g_runtime_stats.static_cache_hits;
@@ -1754,6 +1757,7 @@ inline void CopyReportToClipboard(const char* game) {
                         snapshot.lighting_draws, snapshot.water_ssr_draws, snapshot.shadow_draws, snapshot.gbuffer_draws,
                         snapshot.forward_t17_draws);
     text += std::format("[wrv_m1]\n  status={} implied_mid={} recapture_pending={}\n"
+                        "  voxel_blend={:.2f} typed_load={} variant={}\n"
                         "  internal_res={}x{} vram_mb={:.2f}\n"
                         "  voxel_octants_frame=0x{:02X} voxel_octants_clipmap=0x{:02X}\n"
                         "  static_reissue_direct={} static_reissue_indirect={} static_cache_hits={} "
@@ -1765,6 +1769,8 @@ inline void CopyReportToClipboard(const char* game) {
                         "foliage_skipped_shadow={}\n",
                         census.backend_status, census.tier_implied_by_debug ? 1u : 0u,
                         census.recapture_pending ? 1u : 0u,
+                        census.wrv_voxel_blend, census.wrv_voxel_blend_typed_load ? "yes" : "no",
+                        census.wrv_voxel_blend_active ? "blend" : "direct",
                         census.internal_depth_w, census.internal_depth_h,
                         static_cast<double>(census.wrv_vram_bytes) / (1024.0 * 1024.0), census.voxel_octants_frame,
                         census.voxel_octants_clipmap, census.static_reissue_direct, census.static_reissue_indirect,

@@ -6,10 +6,14 @@
 //   u0 g_wrv_albedo_tier : WrvPackAlbedoTierEmissive(albedo, 3, radiance.a)
 //   u1 g_wrv_normal      : (3 << 24) | encoded normal
 //   u2..u7 g_wrv_faces   : this frame's screen radiance with the surface's per-face coverage
-// Both tier words are plain stores: a Tier-3 voxel is the freshest visible surface, and the half-resolution grid gives
-// exactly one writer per texel. Writing the face coverage here makes a fresh Tier-3 voxel fully opaque on frame 0
-// instead of waiting for relight to reach its slice. The octant mask (u3 of the voxelizer) is deliberately not touched
-// here: it proves off-screen voxel coverage and must not be contaminated by the visible G-buffer.
+// Both tier words are plain stores: a Tier-3 voxel is the freshest visible surface. Writing the face coverage here makes
+// a fresh Tier-3 voxel fully opaque on frame 0 instead of waiting for relight to reach its slice. The octant mask (u3 of
+// the voxelizer) is deliberately not touched here: it proves off-screen voxel coverage and must not be contaminated by
+// the visible G-buffer.
+//
+// wrv_inject_gbuf_blend.cs_5_0.hlsl compiles this file with WRV_VOXEL_BLEND: a voxel covers several radiance texels, so
+// the direct face store is a last-writer-wins race whose winner changes every frame. The blend variant lerps into the
+// texel already in the volume (wrv_trace_state.z carries the weight) for a voxel that was Tier 3 before this write.
 //
 // Dynamic character pixels are excluded. They are lit by the game's toon path with their own ambient and rim terms, so
 // injecting them leaves character-shaped ghosts in the volume after the character moves away.
@@ -75,19 +79,36 @@ void main(uint2 p : SV_DispatchThreadID)
   const uint packed_albedo = WrvPackAlbedoTierEmissive(albedo, 3u, rad_e.a);
   const uint packed_normal = (3u << 24) | WrvPackNormal24(n);
 
+#ifdef WRV_VOXEL_BLEND
+  const float voxel_blend = saturate(asfloat(wrv_trace_state.z));
+#endif
   const uint cascade_count = wrv_grid_dim.w;
   for (uint cascade = 0u; cascade < cascade_count; ++cascade) {
     const int3 window = WrvWindowVoxel(world, cascade);
     if (!WrvWindowInside(window)) continue;
     const uint3 stacked = WrvStackedFromWindow(window, cascade);
+#ifdef WRV_VOXEL_BLEND
+    const uint previous_tier = WrvTier(g_wrv_albedo_tier[stacked]);
+#endif
     g_wrv_albedo_tier[stacked] = packed_albedo;
     g_wrv_normal[stacked] = packed_normal;
     [unroll]
     for (uint face = 0u; face < 6u; ++face) {
       const float face_opacity = WrvFaceOpacity(face, n);
-      g_wrv_faces[face][stacked] = face_opacity > 1e-4
+      float4 face_value = face_opacity > 1e-4
           ? float4(WrvClampFp16(rad_e.rgb), face_opacity)
           : float4(0.0, 0.0, 0.0, 0.0);
+#ifdef WRV_VOXEL_BLEND
+      // Every radiance texel covering this voxel writes the same texel, and which one runs last changes per frame. A
+      // voxel that was already Tier 3 takes a fraction of this write, so the result no longer depends on the winner.
+      if (previous_tier == 3u) {
+        const float4 previous_face = g_wrv_faces[face][stacked];
+        if (previous_face.a > 1e-4f) {
+          face_value = lerp(previous_face, face_value, voxel_blend);
+        }
+      }
+#endif
+      g_wrv_faces[face][stacked] = face_value;
     }
   }
 }

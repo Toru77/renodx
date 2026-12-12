@@ -111,8 +111,9 @@ struct WrvBackendState {
   std::array<ID3D11Texture3D*, kWrvFaceCount> bounce_tex = {};
   std::array<ID3D11ShaderResourceView*, kWrvFaceCount> bounce_srv = {};
   std::array<ID3D11UnorderedAccessView*, kWrvFaceCount> bounce_uav = {};
-  // Aniso mip amortization: cascades whose origin moved this frame (one bit per cascade) plus one rotating far cascade
-  // are refreshed every frame; the rest keep their previous mips. aniso_far_cursor walks 1..cascade_count - 1.
+  // Aniso mip amortization: cascades whose origin moved this frame (one bit per cascade), C0 + C1 and one rotating far
+  // cascade are refreshed every frame; the rest keep their previous mips. aniso_far_cursor walks 1..cascade_count - 2,
+  // which the preset branch maps onto the far cascades 2..n-1.
   uint32_t aniso_dirty_mask = 0u;
   uint32_t aniso_far_cursor = 1u;
   ID3D11Buffer* octant_buffer = nullptr;
@@ -367,6 +368,12 @@ struct WrvBackendState {
   ID3D11ComputeShader* clear_cs = nullptr;
   ID3D11ComputeShader* inject_cs = nullptr;
   ID3D11ComputeShader* relight_cs = nullptr;
+  // M3.9 voxel temporal blend variants of inject and relight. Null when D3D11 typed UAV loads are unavailable or the
+  // variant failed to create; the direct-write pair above stays bound in that case.
+  ID3D11ComputeShader* inject_blend_cs = nullptr;
+  ID3D11ComputeShader* relight_blend_cs = nullptr;
+  bool typed_uav_load = false;
+  bool voxel_blend_active = false;
   ID3D11ComputeShader* aniso_cs = nullptr;
   ID3D11ComputeShader* debug_cs = nullptr;
   ID3D11ComputeShader* diffuse_ao_cs = nullptr;
@@ -1208,6 +1215,8 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.clear_cs);
   ReleaseCom(state.inject_cs);
   ReleaseCom(state.relight_cs);
+  ReleaseCom(state.inject_blend_cs);
+  ReleaseCom(state.relight_blend_cs);
   ReleaseCom(state.aniso_cs);
   ReleaseCom(state.debug_cs);
   ReleaseCom(state.diffuse_ao_cs);
@@ -1688,6 +1697,24 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
     if (FAILED(result)) {
       RecordInitFailure("relight_cs", result);
       return false;
+    }
+  }
+  if (state.inject_cs != nullptr && state.relight_cs != nullptr
+      && (state.inject_blend_cs == nullptr || state.relight_blend_cs == nullptr)) {
+    // M3.9: the blend variants load the RGBA16F face texel through its UAV, which needs D3D11.3 typed UAV loads for
+    // additional formats and the face format's own UAV_TYPED_LOAD support. Both queries run here, at pipeline setup. A
+    // failure leaves the variants null - the direct-write shaders cover that, so WRV never depends on this path.
+    D3D11_FEATURE_DATA_D3D11_OPTIONS2 options2 = {};
+    D3D11_FEATURE_DATA_FORMAT_SUPPORT2 format_support2 = {.InFormat = DXGI_FORMAT_R16G16B16A16_FLOAT};
+    state.typed_uav_load =
+        SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &options2, sizeof(options2)))
+        && options2.TypedUAVLoadAdditionalFormats
+        && SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &format_support2,
+                                                sizeof(format_support2)))
+        && (format_support2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0u;
+    if (state.typed_uav_load) {
+      CreateComputeShader(device, __wrv_inject_gbuf_blend, &state.inject_blend_cs);
+      CreateComputeShader(device, __wrv_relight_blend, &state.relight_blend_cs);
     }
   }
   if (state.aniso_cs == nullptr) {
@@ -3484,6 +3511,12 @@ struct WrvLightingInputs {
 
 inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs& inputs, uint32_t profile) {
   WrvBackendState& state = g_backend;
+  // M3.9: a blend build needs D3D11 typed UAV loads for both variants and a weight below 1.00; the direct-write shaders
+  // stay bound otherwise, so nothing here can disable WRV. b12 carries the weight in wrv_trace_state.z.
+  const bool voxel_blend = state.typed_uav_load && state.inject_blend_cs != nullptr
+      && state.relight_blend_cs != nullptr && g_voxel_blend < 1.f;
+  state.voxel_blend_active = voxel_blend;
+  const uint32_t voxel_blend_bits = std::bit_cast<uint32_t>((voxel_blend ? g_voxel_blend : 1.f));
 
   // Radiance.
   {
@@ -3536,7 +3569,8 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
     context->CSSetShaderResources(10u, 6u, faces.data());
     // b0 carries the SH ambient probe and the scene shadow colour the sun term is scaled by.
     BindComputeConstants(context, inputs.scene_cb);
-    context->CSSetShader(state.relight_cs, nullptr, 0u);
+    ID3D11ComputeShader* relight_cs = (voxel_blend ? state.relight_blend_cs : state.relight_cs);
+    context->CSSetShader(relight_cs, nullptr, 0u);
     context->CSSetUnorderedAccessViews(0u, 6u, uavs.data(), nullptr);
     for (uint32_t cascade = 0u; cascade < state.cascade_count; ++cascade) {
       const uint32_t divisor = state.tier == static_cast<uint32_t>(WrvTier::Custom)
@@ -3549,6 +3583,7 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
       pass.state[0] = cascade;
       pass.state[1] = start;
       pass.state[2] = count;
+      pass.trace_state[2] = voxel_blend_bits;
       UploadPassConstants(context, pass);
       PassBegin(context, static_cast<profiler::WrvGpuRow>(static_cast<uint32_t>(profiler::WrvGpuRow::RELIGHT_C0)
                                                           + cascade));
@@ -3576,10 +3611,12 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
     pass.flags[2] = profile;
     // Tier-3 foliage voxels are skipped while WRV Foliage Exclusion is on, so AO and bounce never read a stale leaf.
     pass.flags[3] = g_ao_exclude_foliage >= 0.5f ? 1u : 0u;
+    pass.trace_state[2] = voxel_blend_bits;
     UploadPassConstants(context, pass);
     context->CSSetShaderResources(0u, 4u, srvs.data());
     BindComputeConstants(context, inputs.scene_cb);
-    context->CSSetShader(state.inject_cs, nullptr, 0u);
+    ID3D11ComputeShader* inject_cs = (voxel_blend ? state.inject_blend_cs : state.inject_cs);
+    context->CSSetShader(inject_cs, nullptr, 0u);
     context->CSSetUnorderedAccessViews(0u, 8u, uavs.data(), nullptr);
     context->Dispatch(CeilDiv(state.radiance_w, 8u), CeilDiv(state.radiance_h, 8u), 1u);
     context->CSSetUnorderedAccessViews(0u, 8u, kNullUavs, nullptr);
@@ -3588,10 +3625,11 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
   }
 
   // Aniso mips: one dispatch per face builds that face's mips 1 and 2 and writes mip 2 straight into the bounce texture.
-  // Cascade 0 plus one rotating far cascade are always refreshed; a cascade whose origin stepped this frame is added
-  // through aniso_dirty_mask. The active set is packed into clear_min and state.z so the shader maps its dispatch slot
-  // back to a real cascade without dynamic indexing. A dispatch reads only its own face's mip 0 (one SRV), so the
-  // working set is one face instead of six, and mip 2 no longer needs a CopySubresourceRegion.
+  // Cascade 0 and cascade 1 (when present) are always refreshed and one rotating far cascade over 2..n-1 is added; a
+  // cascade whose origin stepped this frame is added through aniso_dirty_mask. The active set is packed into clear_min and
+  // state.z so the shader maps its dispatch slot back to a real cascade without dynamic indexing. A dispatch reads only its
+  // own face's mip 0 (one SRV), so the working set is one face instead of six, and mip 2 no longer needs a
+  // CopySubresourceRegion.
   {
     context->CSSetShader(state.aniso_cs, nullptr, 0u);
     const uint32_t all_mask = (1u << state.cascade_count) - 1u;
@@ -3617,12 +3655,17 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
         }
       }
     } else {
+      // Presets refresh the near cascades every frame - C0 and C1 when present - because a sharp reflection cone samples
+      // them, and rotate one far cascade over 2..n-1 so the far end still catches up.
       active_mask |= 1u;
       if (state.cascade_count > 1u) {
-        const uint32_t far_cascade =
-            1u + ((state.aniso_far_cursor - 1u) % (state.cascade_count - 1u));
-        active_mask |= 1u << far_cascade;
-        state.aniso_far_cursor = (state.aniso_far_cursor % (state.cascade_count - 1u)) + 1u;
+        active_mask |= 1u << 1u;
+      }
+      if (state.cascade_count > 2u) {
+        const uint32_t far_count = state.cascade_count - 2u;
+        const uint32_t far_index = (state.aniso_far_cursor - 1u) % far_count;
+        active_mask |= 1u << (2u + far_index);
+        state.aniso_far_cursor = ((far_index + 1u) % far_count) + 1u;
       }
     }
     state.aniso_dirty_mask = 0u;
@@ -6388,6 +6431,9 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.lamp_check = state.lamp_check;
   g_runtime_stats.voxel_octants_frame = state.octant_frame;
   g_runtime_stats.voxel_octants_clipmap = state.octant_clipmap;
+  g_runtime_stats.voxel_blend = g_voxel_blend;
+  g_runtime_stats.voxel_blend_typed_load = state.typed_uav_load;
+  g_runtime_stats.voxel_blend_active = state.voxel_blend_active;
   g_runtime_stats.static_reissue_direct = state.total_reissue_direct;
   g_runtime_stats.static_reissue_indirect = state.total_reissue_indirect;
   g_runtime_stats.static_cache_hits = state.total_cache_hits;
