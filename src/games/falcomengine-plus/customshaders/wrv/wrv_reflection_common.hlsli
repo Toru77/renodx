@@ -28,7 +28,8 @@ cbuffer WrvReflection : register(b10)
   float4 refl_ssr_fade; // x roughness cutoff, y roughness fade width, z grazing fade start, w grazing fade end
   float4 refl_ssr_hit; // x edge fade, y confidence strength, z depth thickness (m), w max ray length (m)
   uint4 refl_ssr_flags; // x max intersections, y hi-z levels, z bits 0 valid/1 IS-FAST/3 random ray, w hi-z stage
-  float4 refl_denoiser; // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w blur pass
+  float4 refl_denoiser; // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w SSR
+                        // roughness blur
   float4 refl_variance; // x threshold, y variance-guided rays enabled, z previous variance mask valid, w motion bound
 };
 

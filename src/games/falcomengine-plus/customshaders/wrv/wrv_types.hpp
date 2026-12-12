@@ -181,7 +181,8 @@ struct alignas(16) WrvReflectionCb {
   float ssr_fade[4];      // x roughness cutoff, y roughness fade width, z grazing fade start, w grazing fade end
   float ssr_hit[4];       // x edge fade, y confidence strength, z depth thickness (m), w max ray length (m)
   uint32_t ssr_flags[4];  // x max intersections, y hi-z levels, z bits 0 valid/1 IS-FAST/3 random ray, w hi-z stage
-  float denoiser[4];      // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w blur pass
+  float denoiser[4];      // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w SSR
+                          // roughness blur
   float variance[4];      // x threshold, y variance-guided rays enabled, z previous variance mask valid, w unused
 };
 static_assert(sizeof(WrvReflectionCb) == 240u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
@@ -290,6 +291,8 @@ inline float g_refl_ssr_roughness_fade = 0.20f;
 inline float g_refl_ssr_rays_per_quad = 2.f;
 // M3.10: 0 Mirror traces the exact reflection every frame, 1 Random samples the roughness lobe.
 inline float g_refl_ssr_ray_mode = 0.f;
+// M3.12: Mirror rays apply the surface roughness as the scene-copy mip their hit is fetched from; 1 matches the cone's blur.
+inline float g_refl_ssr_roughness_blur = 1.f;
 inline float g_refl_ssr_variance_guided = 1.f;
 inline float g_refl_ssr_variance_threshold = 0.002f;
 inline float g_refl_ssr_edge_fade = 0.10f;
@@ -938,12 +941,14 @@ struct WrvRuntimeStats {
   // M3.2: whether the screen-space trace ran for the last presented frame and how many rays it dispatched.
   bool refl_ssr_active = false;
   uint32_t refl_ray_count = 0u;
-  // M3.8: every tonemap draw's PS t0 in the last presented frame and which call the shared scene gate accepted.
+  // M3.8: every tonemap draw's PS t0 in the last presented frame and which call the shared scene gate accepted. M3.12:
+  // and the mip count of the scene copy the SSR hit reads.
   uint32_t scene_call_count = 0u;
   std::array<uint32_t, 4> scene_call_width = {};
   std::array<uint32_t, 4> scene_call_height = {};
   std::array<uint32_t, 4> scene_call_format = {};
   std::array<bool, 4> scene_call_accepted = {};
+  uint32_t scene_copy_mips = 0u;
   // M3.4: whether the water trace ran at a water SSR draw this frame, whether t52 carried it, which game hook ran it and
   // why it did not bind ("none", "ok" or the first failure's cause).
   bool reflections_water_active = false;
@@ -1068,12 +1073,14 @@ struct WrvM0Census {
   uint64_t wrv_refl_bytes = 0u;
   bool wrv_refl_ssr_active = false;
   uint32_t wrv_refl_ray_count = 0u;
-  // M3.8: every tonemap draw's PS t0 in the last presented frame and which call the shared scene gate accepted.
+  // M3.8: every tonemap draw's PS t0 in the last presented frame and which call the shared scene gate accepted. M3.12:
+  // and the mip count of the scene copy the SSR hit reads.
   uint32_t wrv_scene_call_count = 0u;
   std::array<uint32_t, 4> wrv_scene_call_width = {};
   std::array<uint32_t, 4> wrv_scene_call_height = {};
   std::array<uint32_t, 4> wrv_scene_call_format = {};
   std::array<bool, 4> wrv_scene_call_accepted = {};
+  uint32_t wrv_scene_copy_mips = 0u;
   // M3.4 water reflections, published once per present.
   bool wrv_refl_water_active = false;
   bool wrv_refl_water_bound = false;

@@ -7,7 +7,7 @@
 // trace marches the same cone.
 //
 // M3.2 hand-off: the screen-space trace ran first and wrote a hit confidence per trace texel. This pass resolves that
-// confidence and radiance over the 3x3 trace neighbourhood, then turns the result into the hand-off weight (resolved
+// confidence and radiance over the 5x5 trace neighbourhood, then turns the result into the hand-off weight (resolved
 // coverage x roughness fade x grazing fade x edge fade x Confidence Strength) and takes the screen-space radiance where it
 // is confident, tracing the cone only where the weight is below 0.99. The hit distance and the weight are kept for the
 // M3.3 denoiser and the debug views.
@@ -81,24 +81,29 @@ void main(uint2 tp : SV_DispatchThreadID)
   const float3 view_dir = normalize(position - camera);
   const float3 reflection_dir = reflect(view_dir, normal);
 
-  // M3.8: resolve the screen-space result over the 3x3 trace neighbourhood before the hand-off, so the weight blends a
-  // smooth coverage instead of one ray's hit or miss. A neighbour's weight is its SSR confidence times a normal match and
-  // a relative view-depth match (rejected beyond 5%); the coverage is the weighted sum over the confidence-free weights.
+  // M3.8: resolve the screen-space result over the trace neighbourhood before the hand-off, so the weight blends a smooth
+  // coverage instead of one ray's hit or miss. M3.12 widens it to 5x5 with a Gaussian spatial weight, so a confident patch
+  // of screen-space hits fades out over more texels and its edges stop showing. A neighbour's weight is its SSR confidence
+  // times a normal match, a relative view-depth match (rejected beyond 5%) and that spatial weight; the coverage is the
+  // weighted sum over the confidence-free weights.
   float4 ssr = float4(0.0, 0.0, 0.0, 0.0);
   float ssr_distance = 0.0;
   float ssr_weight = 0.0;
   if (refl_ssr.x != 0u) {
     const uint2 full_dims = max(uint2(full_w, full_h), uint2(1u, 1u));
     const float centre_view_depth = -WrvSsrScreenToView(float3(uv, depth), projInv_g).z;
+    const float gaussian_sigma = 1.5;
     float3 ssr_sum = 0.0;
     float weight_sum = 0.0;
     float geometry_sum = 0.0;
     float best_weight = 0.0;
     float best_distance = 0.0;
     [unroll]
-    for (int dy = -1; dy <= 1; ++dy) {
+    for (int dy = -2; dy <= 2; ++dy) {
       [unroll]
-      for (int dx = -1; dx <= 1; ++dx) {
+      for (int dx = -2; dx <= 2; ++dx) {
+        const float2 offset = float2(dx, dy);
+        const float spatial_weight = exp(-dot(offset, offset) / (2.0 * gaussian_sigma * gaussian_sigma));
         const uint2 coord = (uint2)clamp(int2(tp) + int2(dx, dy), int2(0, 0), int2(trace_w, trace_h) - 1);
         const uint2 neighbour_pf = min(coord * divisor + divisor / 2u, full_dims - 1u);
         const float4 neighbour_result = g_ssr_result.Load(int3(coord, 0));
@@ -109,7 +114,7 @@ void main(uint2 tp : SV_DispatchThreadID)
         const float relative_depth = abs(-neighbour_view.z - centre_view_depth) / max(centre_view_depth, 1e-4);
         const float depth_weight = saturate(1.0 - relative_depth / 0.05);
         const float normal_weight = pow(saturate(dot(normal, neighbour_normal)), 16.0);
-        const float geometry_weight = depth_weight * normal_weight;
+        const float geometry_weight = depth_weight * normal_weight * spatial_weight;
         const float weight = saturate(neighbour_result.a) * geometry_weight;
         ssr_sum += neighbour_result.rgb * weight;
         weight_sum += weight;

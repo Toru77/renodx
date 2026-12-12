@@ -6,7 +6,8 @@
 // whose alpha comes from the same Falcom half-angle the cone march reads (wrv_reflection_common.hlsli), then walked
 // through the two-pass depth pyramid (wrv_hiz) in screen UV space with AMD's hierarchical advance. The hit is validated
 // against the hit pixel's own depth and normal plus a confidence from SSR Depth Thickness, and its colour is the lit HDR
-// scene reprojected through the game's motion vectors (CustomTAA_Reproject) or the half-resolution WRV sender radiance.
+// scene reprojected through the game's motion vectors (CustomTAA_Reproject) or the half-resolution WRV sender radiance,
+// sampled at the mip that spans the surface cone's footprint at the hit when the ray had no lobe sample (M3.12).
 //
 // The cone is the M3.1 specular cone plus the M3.1 miss fallback: the same march and fallback for surfaces and water, so
 // their blur and misses cannot diverge.
@@ -136,11 +137,13 @@ float3 WrvSsrHierarchicalRaymarch(Texture2D<float> hiz, float3 origin, float3 di
 }
 
 // AMD's FFX_SSSR_ValidateHit (frustum, self-hit, background, backface, thickness) and the hit's colour fetch. A miss
-// writes zero confidence so the cone takes over there.
+// writes zero confidence so the cone takes over there. M3.12: a non-zero `cone_half_angle` (a Mirror ray with roughness)
+// fetches the colour from the scene-copy mip whose texels span that cone's footprint at the hit, so the screen-space
+// reflection blurs by the surface's roughness instead of staying razor sharp.
 WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<float4> scene,
                          Texture2D<float4> depth, Texture2D<float4> motion, SamplerState point_sampler,
                          SamplerState linear_sampler, float3 screen_origin, float2 uv, float3 hit, uint2 full,
-                         uint2 mrt_dims, float4x4 proj_inv, float4x4 view_proj_inv) {
+                         uint2 mrt_dims, float4x4 proj_inv, float4x4 view_proj_inv, float cone_half_angle) {
   WrvSsrHit result;
   result.radiance = 0.0;
   result.confidence = 0.0;
@@ -158,10 +161,10 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
   const float world_length = length(world_ray);
   const float3 hit_normal = DecodeFalcomMrtNormalAsGame(mrt0.Load(int3(mrt_texel, 0)).xy);
   const bool back_face = dot(hit_normal, world_ray) > 0.0;
+  const float3 view_hit = WrvSsrScreenToView(hit, proj_inv);
   float confidence = 0.0;
   if (!self_hit && !hit_sky && !back_face && world_length <= max(refl_ssr_hit.w, 1.0)) {
     const float3 view_surface = WrvSsrScreenToView(float3(hit.xy, surface_z), proj_inv);
-    const float3 view_hit = WrvSsrScreenToView(hit, proj_inv);
     const float thickness_distance = length(view_surface - view_hit);
     confidence = 1.0 - smoothstep(0.0, max(refl_ssr_hit.z, 0.01), thickness_distance);
     confidence *= confidence;
@@ -169,9 +172,23 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
 
   float3 radiance = 0.0;
   if (confidence > 0.0) {
+    // M3.12 screen-space cone sampling: the cone's footprint at the hit (world span over the view frustum's size there)
+    // picks the scene-copy mip. The radiance texture has a single level, so it stays on 0 there.
+    float lod = 0.0;
+    if (cone_half_angle > 0.0) {
+      const float3 view_top = WrvSsrScreenToView(float3(0.5, 0.0, hit.z), proj_inv);
+      const float tan_half_fov = abs(view_top.y / view_top.z);
+      uint scene_w = 0u;
+      uint scene_h = 0u;
+      uint scene_levels = 0u;
+      scene.GetDimensions(0, scene_w, scene_h, scene_levels);
+      const float footprint_px =
+          (2.0 * tan(cone_half_angle) * world_length) / (2.0 * tan_half_fov * abs(view_hit.z)) * (float)scene_h;
+      lod = clamp(log2(max(footprint_px, 1.0)) * max(refl_denoiser.w, 0.0), 0.0, (float)max(scene_levels, 1u) - 1.0);
+    }
     if ((refl_ssr_flags.z & 4u) != 0u) {
       // WRV radiance: the current frame's half-resolution sender radiance, no history.
-      radiance = max(scene.SampleLevel(linear_sampler, hit.xy, 0).rgb, 0.0);
+      radiance = max(scene.SampleLevel(linear_sampler, hit.xy, lod).rgb, 0.0);
     } else {
       // Previous frame: reproject the hit through the game's motion vectors, exactly as the GI temporal pass does. Motion
       // vectors are in the motion texture's own texels, which is the full screen while a water layer can be smaller, so
@@ -187,7 +204,7 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
       const float2 history_uv = CustomTAA_Reproject(hit.xy, depth, point_sampler, motion, linear_sampler,
                                                     motion_texel_size, float2(1.0, 1.0), motion_pixels, depth_spread);
       if (all(history_uv >= 0.0) && all(history_uv <= 1.0)) {
-        radiance = max(scene.SampleLevel(linear_sampler, history_uv, 0).rgb, 0.0);
+        radiance = max(scene.SampleLevel(linear_sampler, history_uv, lod).rgb, 0.0);
       } else {
         confidence = 0.0;
       }

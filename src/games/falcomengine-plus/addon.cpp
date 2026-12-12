@@ -21229,6 +21229,23 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
         return wrv_visible() && wrv_ssr_row_enabled();
       },
   });
+  // M3.12: Mirror rays blur by reading the hit colour from a mip of the scene copy instead of jittering the lobe.
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrRoughnessBlur",
+      .binding = &falcom_wrv::g_refl_ssr_roughness_blur,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.00f,
+      .label = "SSR Roughness Blur",
+      .section = "WRV Reflections",
+      .tooltip = "Mirror rays only. Blurs the screen-space reflection by the surface roughness and hit distance; "
+                 "0 = sharp mirror, 1 = matches the cone's blur.",
+      .min = 0.f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_ssr_row_enabled();
+      },
+  });
   settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflSsrRaysPerQuad",
       .binding = &falcom_wrv::g_refl_ssr_rays_per_quad,

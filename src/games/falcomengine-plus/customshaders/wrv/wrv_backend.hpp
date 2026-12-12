@@ -296,6 +296,7 @@ struct WrvBackendState {
   DXGI_FORMAT scene_color_format = DXGI_FORMAT_UNKNOWN;
   uint32_t scene_color_w = 0u;
   uint32_t scene_color_h = 0u;
+  uint32_t scene_color_mips = 0u;
   uint64_t scene_color_copied_frame = std::numeric_limits<uint64_t>::max();
   uint64_t scene_color_bytes = 0u;
   // M3.8: every tonemap draw's PS t0 this frame, so the gate both captures share can pick the real scene, and the report
@@ -1144,6 +1145,7 @@ inline void ReleaseReflectionChain(WrvBackendState& state) {
   state.scene_color_format = DXGI_FORMAT_UNKNOWN;
   state.scene_color_w = 0u;
   state.scene_color_h = 0u;
+  state.scene_color_mips = 0u;
   state.scene_color_copied_frame = std::numeric_limits<uint64_t>::max();
   state.hiz_levels = 0u;
   state.refl_ssr_active = false;
@@ -4449,7 +4451,7 @@ inline void FillReflectionSettings(WrvReflectionCb& cb) {
   cb.ssr_flags[2] = std::lround(g_refl_ssr_ray_mode) >= 1 ? 8u : 0u;
   cb.denoiser[1] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_spatial_radius)), 0, 3));
   cb.denoiser[2] = g_refl_hit_reprojection >= 0.5f ? 1.f : 0.f;
-  cb.denoiser[3] = g_refl_blur_pass >= 0.5f ? 1.f : 0.f;
+  cb.denoiser[3] = std::clamp(g_refl_ssr_roughness_blur, 0.f, 2.f);
   cb.variance[0] = std::clamp(g_refl_ssr_variance_threshold, 0.f, 0.05f);
   cb.variance[1] = g_refl_ssr_variance_guided >= 0.5f ? 1.f : 0.f;
 }
@@ -5956,8 +5958,9 @@ inline bool GateTonemapSceneCall(reshade::api::command_list* cmd_list) {
 // M3.2: keeps the lit HDR scene for the screen-space trace's "Previous frame" colour source. It runs inside the tonemap
 // draw, where the game's own sky, fog, water and forward objects are already composited, and copies PS t0 into a
 // WRV-owned texture of the same size and format, so a hit samples exactly the colour the game displayed one frame earlier
-// (reprojected through the game's motion vectors). The copy is skipped entirely for the "WRV radiance" source and for a
-// call the scene gate rejected.
+// (reprojected through the game's motion vectors). M3.12 gives that copy a mip chain where the format supports it, so a
+// Mirror ray's hit can sample the footprint of its surface's cone. The copy is skipped entirely for the "WRV radiance"
+// source and for a call the scene gate rejected.
 inline void OnSceneColourCapture(reshade::api::command_list* cmd_list, bool scene_accepted) {
   WrvBackendState& state = g_backend;
   if (DesiredTier() == 0u || !ReflectionsActive() || g_refl_ssr < 0.5f) return;
@@ -5988,25 +5991,41 @@ inline void OnSceneColourCapture(reshade::api::command_list* cmd_list, bool scen
       state.scene_color_format = DXGI_FORMAT_UNKNOWN;
       state.scene_color_w = 0u;
       state.scene_color_h = 0u;
+      state.scene_color_mips = 0u;
       ID3D11Device* device = nullptr;
       context->GetDevice(&device);
+      // A mip chain lets WrvSsrTraceHit sample the scene at the footprint of the surface's cone, so a Mirror ray still
+      // blurs by roughness. GenerateMips needs a render-target format that supports mip autogen; anything else keeps the
+      // single-mip SRV copy.
+      UINT format_support = 0u;
+      const bool mip_chain = device != nullptr && SUCCEEDED(device->CheckFormatSupport(desc.Format, &format_support))
+          && (format_support & D3D11_FORMAT_SUPPORT_RENDER_TARGET) != 0u
+          && (format_support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN) != 0u;
       const D3D11_TEXTURE2D_DESC copy = {
           .Width = desc.Width,
           .Height = desc.Height,
-          .MipLevels = 1u,
+          .MipLevels = mip_chain ? 0u : 1u,
           .ArraySize = 1u,
           .Format = desc.Format,
           .SampleDesc = {.Count = 1u, .Quality = 0u},
           .Usage = D3D11_USAGE_DEFAULT,
-          .BindFlags = D3D11_BIND_SHADER_RESOURCE,
+          .BindFlags = mip_chain ? static_cast<UINT>(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET)
+                                 : static_cast<UINT>(D3D11_BIND_SHADER_RESOURCE),
+          .MiscFlags = mip_chain ? static_cast<UINT>(D3D11_RESOURCE_MISC_GENERATE_MIPS) : 0u,
       };
       if (device != nullptr) {
         if (SUCCEEDED(device->CreateTexture2D(&copy, nullptr, &state.scene_color_tex))
             && SUCCEEDED(device->CreateShaderResourceView(state.scene_color_tex, nullptr, &state.scene_color_srv))) {
+          D3D11_TEXTURE2D_DESC created = {};
+          state.scene_color_tex->GetDesc(&created);
           state.scene_color_format = desc.Format;
           state.scene_color_w = desc.Width;
           state.scene_color_h = desc.Height;
+          state.scene_color_mips = created.MipLevels;
           state.scene_color_bytes = static_cast<uint64_t>(desc.Width) * desc.Height * 8u;
+          if (created.MipLevels > 1u) {
+            state.scene_color_bytes = state.scene_color_bytes * 4u / 3u;
+          }
           state.vram_bytes += state.scene_color_bytes;
         } else {
           ReleaseCom(state.scene_color_srv);
@@ -6014,13 +6033,18 @@ inline void OnSceneColourCapture(reshade::api::command_list* cmd_list, bool scen
           state.scene_color_format = DXGI_FORMAT_UNKNOWN;
           state.scene_color_w = 0u;
           state.scene_color_h = 0u;
+          state.scene_color_mips = 0u;
         }
         device->Release();
       }
     }
     if (state.scene_color_tex != nullptr) {
       profiler::Begin(context, profiler::WrvGpuRow::REFL_SCENE_COPY);
-      context->CopyResource(state.scene_color_tex, texture);
+      // CopySubresourceRegion because CopyResource needs matching mip counts; the chain is generated in place.
+      context->CopySubresourceRegion(state.scene_color_tex, 0u, 0u, 0u, 0u, texture, 0u, nullptr);
+      if (state.scene_color_mips > 1u) {
+        context->GenerateMips(state.scene_color_srv);
+      }
       profiler::End(context, profiler::WrvGpuRow::REFL_SCENE_COPY);
       state.scene_color_copied_frame = state.frame_index;
     }
@@ -6468,6 +6492,7 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.refl_ray_count = state.ssr_ray_count;
   const bool scene_calls_current = state.scene_call_frame == state.frame_index;
   g_runtime_stats.scene_call_count = scene_calls_current ? state.scene_call_count : 0u;
+  g_runtime_stats.scene_copy_mips = state.scene_color_mips;
   for (uint32_t index = 0u; index < g_runtime_stats.scene_call_width.size(); ++index) {
     const bool valid = scene_calls_current && index < state.scene_call_count;
     g_runtime_stats.scene_call_width[index] = valid ? state.scene_call_w[index] : 0u;

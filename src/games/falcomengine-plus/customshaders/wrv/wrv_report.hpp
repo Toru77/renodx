@@ -1307,6 +1307,7 @@ inline void PublishSnapshot() {
     census.wrv_scene_call_height = g_runtime_stats.scene_call_height;
     census.wrv_scene_call_format = g_runtime_stats.scene_call_format;
     census.wrv_scene_call_accepted = g_runtime_stats.scene_call_accepted;
+    census.wrv_scene_copy_mips = g_runtime_stats.scene_copy_mips;
     census.wrv_refl_water_active = g_runtime_stats.reflections_water_active;
     census.wrv_refl_water_bound = g_runtime_stats.reflections_water_bound;
     census.wrv_refl_water_hook = g_runtime_stats.refl_water_hook;
@@ -1883,7 +1884,7 @@ inline void CopyReportToClipboard(const char* game) {
                         "  temporal_strength={:.2f} clamp={:.2f} mirror_sharpness={:.2f}\n"
                         "  ssr={} source={} ray={} rays={} max_intersections={:.0f} detailed_mip={} thickness={:.2f}"
                         " max_length={:.0f} rays_per_quad={} roughness={:.2f}/{:.2f} edge={:.2f} "
-                        "grazing={:.2f}-{:.2f} strength={:.2f}\n"
+                        "grazing={:.2f}-{:.2f} strength={:.2f} blur={:.2f}\n"
                         "  denoiser={} reprojection={} spatial_radius={} blur={} variance_guided={} "
                         "variance_threshold={:.4f}\n"
                         "  water={} apply={} bound={} hook={} reason={} intensity={:.2f} roughness={} value={:.3f} "
@@ -1905,6 +1906,7 @@ inline void CopyReportToClipboard(const char* game) {
                         g_refl_ssr_max_ray_length, 1 << static_cast<int>(g_refl_ssr_rays_per_quad),
                         g_refl_ssr_roughness_cutoff, g_refl_ssr_roughness_fade, g_refl_ssr_edge_fade,
                         g_refl_ssr_grazing_start, g_refl_ssr_grazing_end, g_refl_ssr_confidence_strength,
+                        g_refl_ssr_roughness_blur,
                         refl_denoiser, g_refl_hit_reprojection >= 0.5f ? "hit" : "motion", refl_spatial_radius,
                         g_refl_blur_pass >= 0.5f ? "on" : "off", g_refl_ssr_variance_guided >= 0.5f ? "on" : "off",
                         g_refl_ssr_variance_threshold,
@@ -1924,8 +1926,8 @@ inline void CopyReportToClipboard(const char* game) {
                                 census.wrv_scene_call_height[index], census.wrv_scene_call_format[index],
                                 census.wrv_scene_call_accepted[index] ? "accepted" : "skipped");
     }
-    text += std::format("  scene_copy calls={} t0={}\n", census.wrv_scene_call_count,
-                        scene_copy.empty() ? "none" : scene_copy.c_str());
+    text += std::format("  scene_copy calls={} t0={} mips={}\n", census.wrv_scene_call_count,
+                        scene_copy.empty() ? "none" : scene_copy.c_str(), census.wrv_scene_copy_mips);
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"

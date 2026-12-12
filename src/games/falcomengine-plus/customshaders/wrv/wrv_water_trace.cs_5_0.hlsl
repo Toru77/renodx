@@ -12,10 +12,11 @@
 // environment cube the lighting draw cached; the cube is never ahead of the sky.
 //
 // SSR Ray Mirror (the default) uses the exact reflection of the view direction about the normal for every water pixel,
-// and a zero water roughness is always a mirror whatever that setting says; Random samples the roughness lobe with the
-// VNDF. No temporal pass: water is a mirror or nearly so, so the mirror ray is deterministic and the cone runs at its
-// minimum aperture. The game's own water SSR temporal lerp is skipped for these pixels, and the downstream TAA/upscaler
-// sees the same steady signal Sora 2nd's path-traced water already provides.
+// and a zero water roughness is always a mirror whatever that setting says; a non-zero roughness then blurs the hit
+// through the scene copy's mip chain (SSR Roughness Blur). Random samples the roughness lobe with the VNDF. No temporal
+// pass: water is a mirror or nearly so, so the mirror ray is deterministic and the cone runs at its minimum aperture. The
+// game's own water SSR temporal lerp is skipped for these pixels, and the downstream TAA/upscaler sees the same steady
+// signal Sora 2nd's path-traced water already provides.
 //
 // Inputs: t0 water SSR layer depth, t1 water SSR layer mrt0 (normal + water mask), t2 water roughness source (Kai mrt1,
 // Sora 1st mrt2; unused by Sora 2nd), t3 depth pyramid, t4 scene colour, t5 motion, t7 resolved sky, t8 the lighting
@@ -134,9 +135,11 @@ void main(uint2 p : SV_DispatchThreadID)
     const uint2 full = uint2(full_w, full_h);
     const float3 hit = WrvSsrHierarchicalRaymarch(g_hiz, screen_origin, screen_direction, mirror_ray, full,
                                                  most_detailed_mip, max_intersections);
+    // M3.12: a Mirror ray has no lobe sample, so its water roughness becomes the cone footprint the hit is fetched with.
+    const float cone_half_angle = (mirror_ray && water_roughness > 0.0) ? WrvReflectionHalfAngle(water_roughness) : 0.0;
     const WrvSsrHit trace = WrvSsrTraceHit(g_hiz, g_water_mrt0, g_scene, g_water_depth, g_motion, g_point_sampler,
                                            g_linear_sampler, screen_origin, uv, hit, full, mrt_dims, projInv_g,
-                                           viewProjInv_g);
+                                           viewProjInv_g, cone_half_angle);
     // M3.7: the pyramid contains the water surface itself, so a hit on another water pixel returns last frame's water
     // colour instead of a reflection. The path tracer treats that hit as a miss (PtWaterSelfHit), and water follows it so
     // the cone and the miss fallback take the pixel.

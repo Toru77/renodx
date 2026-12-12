@@ -3,8 +3,9 @@
 // One thread per ray from the classify pass's list. The ray direction is a GGX VNDF sample whose alpha comes from the same
 // Falcom half-angle the cone march reads (wrv_reflection_common.hlsli), so the screen-space lobe and the cone describe the
 // same blur; SSR Ray Mirror (the default) traces the exact reflection of the view direction about the normal for every
-// pixel instead, which is stable without temporal samples, and SSR Ray Random samples the lobe with the VNDF. The march,
-// hit validation and colour fetch are the shared WrvSsr* helpers in wrv_reflection_trace.hlsli: the same code the M3.4
+// pixel instead, which is stable without temporal samples, and applies the surface roughness to the hit as the scene-copy
+// mip it is fetched from (SSR Roughness Blur), while SSR Ray Random samples the lobe with the VNDF. The march, hit
+// validation and colour fetch are the shared WrvSsr* helpers in wrv_reflection_trace.hlsli: the same code the M3.4
 // water trace calls.
 //
 // Colour source: "Previous frame" samples the lit HDR scene the add-on copied at the tonemap, reprojected through the
@@ -117,8 +118,10 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
   const uint max_intersections = clamp(refl_ssr_flags.x, 8u, 256u);
   const float3 hit = WrvSsrHierarchicalRaymarch(g_hiz, screen_origin, screen_direction, mirror_ray, full,
                                                most_detailed_mip, max_intersections);
+  // M3.12: a Mirror ray has no lobe sample, so its roughness becomes the cone footprint the hit's colour is fetched with.
+  const float cone_half_angle = (mirror_ray && guide.x > 0.0) ? WrvReflectionHalfAngle(guide.x) : 0.0;
   const WrvSsrHit trace = WrvSsrTraceHit(g_hiz, g_mrt0, g_scene, g_depth, g_motion, g_point_sampler, g_linear_sampler,
-                                         screen_origin, uv, hit, full, full, projInv_g, viewProjInv_g);
+                                         screen_origin, uv, hit, full, full, projInv_g, viewProjInv_g, cone_half_angle);
   WrvSsrStore(coords, trace_dims, trace.radiance, trace.confidence, trace.distance);
   // Rays per Quad < 4 fills the rest of the quad with this ray, so the resolve sees no holes at trace resolution.
   if ((packed & (1u << 29u)) != 0u)
