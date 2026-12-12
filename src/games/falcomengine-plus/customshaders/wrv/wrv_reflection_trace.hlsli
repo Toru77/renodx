@@ -379,7 +379,9 @@ void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir,
 // geometry to colour, and a hit within the tolerance radius of the reflecting point itself is rejected (M3.15). M3.16
 // refines the voxel-precise point along `dir` against those cached positions before the position match. M3.17 takes the
 // roughness-only angle (no Cone Min Aperture floor) for the colour lod and keeps the floored angle for the match, and
-// reports the sampled colour even when the weight is 0, for the Reflection Cache debug view.
+// reports the sampled colour even when the weight is 0, for the Reflection Cache debug view. M3.18 divides the sampled
+// colour by its alpha, which is the colour cube's validity, so the mip chains cannot darken a lookup where never-seen
+// texels join the footprint.
 // Refinement step counts are fixed: the window is only a couple of tolerance widths wide.
 static const uint kWrvReflCacheRefineSteps = 8u;
 static const uint kWrvReflCacheRefineBisections = 4u;
@@ -478,12 +480,18 @@ bool WrvReflCacheLookup(float3 origin, float4 hit, float3 dir, float roughness_h
 
   const float lod = clamp(log2(max(cone_width / max(refined_texel_world, 1e-6), 1.0)), 0.0,
                           (float)max(colour_levels, 1u) - 1.0);
-  const float3 sampled = colour.SampleLevel(linear_sampler, cube_dir, lod).rgb;
+  const float4 sampled = colour.SampleLevel(linear_sampler, cube_dir, lod);
   if (!all(isfinite(sampled))) {
     weight = 0.0;
     return false;
   }
-  radiance = max(sampled, 0.0);
+  // M3.18: alpha is the colour cube's validity, so a mip averages never-seen black texels into its rgb. Dividing the sample
+  // by its alpha recovers the mean of the valid texels that mip covers; below five percent validity there is no colour.
+  if (sampled.a < 0.01) {
+    weight = 0.0;
+    return false;
+  }
+  radiance = max(sampled.rgb / sampled.a, 0.0);
   return weight > 0.0;
 }
 

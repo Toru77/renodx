@@ -10,7 +10,8 @@
 // t4 previous position (Texture2DArray), b0 cb_scene (viewInv_g c4, viewProj_g c16, viewProjInv_g c20), b12 WrvPass
 // (flags.y = depth inverted, flags.z = profile: 0 Sora 1st, 1 Sora 2nd, 2 Kai; trace_state.z = response float bits,
 // trace_state.w bit 0 = mrt0 available, bit 1 = history valid).
-// Outputs: u0 colour (rgb radiance, a = 1 valid), u1 position (xyz world, w validity/age).
+// Outputs: u0 colour (rgb radiance, a = 1 valid), u1 position (xyz world, w validity/age). Every path keeps the colour rgb
+// at 0 wherever its alpha is 0, because a lookup divides a sampled mip's rgb by its alpha's mean.
 
 #include "wrv_common.hlsli"
 #include "wrv_reflection_common.hlsli"

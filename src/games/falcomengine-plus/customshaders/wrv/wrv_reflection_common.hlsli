@@ -131,4 +131,30 @@ float3 WrvCubeTexelDirection(uint face, float2 uv)
   return normalize(direction);
 }
 
+// The exact inverse of WrvCubeTexelDirection: the major axis selects the face and the same u/v conventions give the face's
+// texel, clamped to `size - 1`. A texel centre reconstructed from its WrvCubeTexelDirection direction lands on that texel
+// again, so the world-cache reprojection moves a cached position to the texel the capture would have written for it. `dir`
+// must be a finite nonzero direction: its largest component is then at least 1/sqrt(3), so no division is unbounded.
+void WrvCubeDirectionToTexel(float3 dir, uint size, out uint face, out uint2 texel)
+{
+  const float3 magnitude = abs(dir);
+  float u = 0.0;
+  float v = 0.0;
+  if (magnitude.x >= magnitude.y && magnitude.x >= magnitude.z) {
+    face = dir.x >= 0.0 ? 0u : 1u;
+    u = -dir.z / dir.x;
+    v = -dir.y / dir.x * sign(dir.x);
+  } else if (magnitude.y >= magnitude.z) {
+    face = dir.y >= 0.0 ? 2u : 3u;
+    u = dir.x / dir.y * sign(dir.y);
+    v = dir.z / dir.y;
+  } else {
+    face = dir.z >= 0.0 ? 4u : 5u;
+    u = dir.x / dir.z;
+    v = -dir.y / dir.z * sign(dir.z);
+  }
+  const uint2 last_texel = size > 0u ? uint2(size - 1u, size - 1u) : uint2(0u, 0u);
+  texel = min((uint2)floor((float2(u, v) * 0.5 + 0.5) * (float)size), last_texel);
+}
+
 #endif  // WRV_REFLECTION_COMMON_HLSLI
