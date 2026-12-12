@@ -243,7 +243,8 @@ inline bool EnsureSlotQueries(FrameSlot& slot, ID3D11Device* device) {
 }
 
 inline void ClearStats() {
-  g_window = {};
+  // Reset element by element: `g_window = {}` builds the whole 523 KB array as a temporary on the stack and overflows it.
+  for (FrameRecord& record : g_window) record = {};
   g_window_next = 0u;
   g_window_count = 0u;
   g_frames_sampled = 0u;
