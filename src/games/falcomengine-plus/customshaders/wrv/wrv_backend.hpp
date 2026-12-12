@@ -253,6 +253,9 @@ struct WrvBackendState {
   DenoiseHistory refl_history_state = {};
   uint32_t refl_env_face = 0u;
   uint32_t refl_env_levels = 0u;
+  // M3.7: the environment cube the lighting draw bound, referenced so a later water SSR draw can sample it as water's last
+  // miss fallback. Replaced when the game binds another cube and released with the chain.
+  ID3D11ShaderResourceView* refl_env_cube_srv = nullptr;
   bool refl_temporal_active = false;
   bool refl_bound = false;
   // True when the last lighting draw of the frame bound t52; OnLightingDrawn clears t52_bound after the draw, so the
@@ -309,9 +312,13 @@ struct WrvBackendState {
   uint32_t refl_denoiser_mode = 0u;
   bool dnsr_ready = false;
 
-  // M3.4 water reflections: the full-resolution t52 image a water SSR draw reads for its water pixels, written at that
-  // draw's on_draw from the draw's own depth/mrt. It is owned by the reflection chain and released with it.
+  // M3.4/M3.7 water reflections: the t52 image a water SSR draw reads for its water pixels, written at that draw's on_draw
+  // from the draw's own depth/mrt at that layer's resolution (Kai's water layer is smaller than the screen). It is owned
+  // by the reflection chain and released with it, and recreated when the layer size changes.
   WrvScreenTexture water_refl = {};
+  uint32_t water_w = 0u;
+  uint32_t water_h = 0u;
+  uint64_t water_refl_bytes = 0u;
   bool water_refl_active = false;
   bool water_refl_bound = false;
   std::string water_hook = "none";
@@ -1098,10 +1105,15 @@ inline void ReleaseReflectionChain(WrvBackendState& state) {
   ReleaseCom(state.scene_color_srv);
   ReleaseCom(state.scene_color_tex);
   ReleaseWrvScreenTexture(state.water_refl);
+  state.water_w = 0u;
+  state.water_h = 0u;
   state.water_refl_active = false;
   state.water_refl_bound = false;
   state.water_hook = "none";
   state.water_reason = "none";
+  state.vram_bytes = state.vram_bytes >= state.water_refl_bytes ? state.vram_bytes - state.water_refl_bytes : 0u;
+  state.water_refl_bytes = 0u;
+  ReleaseCom(state.refl_env_cube_srv);
   state.vram_bytes = state.vram_bytes >= state.scene_color_bytes ? state.vram_bytes - state.scene_color_bytes : 0u;
   state.scene_color_bytes = 0u;
   state.scene_color_format = DXGI_FORMAT_UNKNOWN;
@@ -2118,17 +2130,6 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
   context->ClearUnorderedAccessViewFloat(state.refl_cone_distance_uav, zero);
   for (auto& slot : state.refl_history) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
   for (auto& slot : state.refl_history_guide) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
-  // M3.4 water target: full resolution because a water SSR draw consumes it per pixel. It is optional like the
-  // screen-space chain: without it the water hook binds nothing and the game's own march runs.
-  WrvBackendState::WrvScreenTexture water = {};
-  const bool water_created =
-      CreateWrvScreenTexture(device, state.screen_w, state.screen_h, DXGI_FORMAT_R16G16B16A16_FLOAT, water);
-  if (water_created) {
-    state.water_refl = water;
-    context->ClearUnorderedAccessViewFloat(state.water_refl.uav, zero);
-  } else {
-    ReleaseWrvScreenTexture(water);
-  }
 
   // M3.2 screen-space chain: the hit pair and the debug source at the trace size, the full-resolution depth pyramid with a
   // whole-chain SRV plus one SRV per level (stage 1 reads level 4), and the typed ray buffers.
@@ -2300,8 +2301,7 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
   state.refl_bytes = static_cast<uint64_t>(state.screen_w) * state.screen_h * 4u
       + static_cast<uint64_t>(trace_w) * trace_h * 8u
       + static_cast<uint64_t>(trace_w) * trace_h * 2u
-      + static_cast<uint64_t>(state.screen_w) * state.screen_h * 8u * 4u
-      + (state.water_refl.texture != nullptr ? static_cast<uint64_t>(state.screen_w) * state.screen_h * 8u : 0u);
+      + static_cast<uint64_t>(state.screen_w) * state.screen_h * 8u * 4u;
   state.vram_bytes += state.refl_bytes;
   state.refl_ssr_bytes = dnsr_bytes;
   if (state.hiz_levels > 0u) {
@@ -2323,29 +2323,29 @@ inline void ConfigureTier(uint32_t tier, WrvBackendState& state, const WrvCustom
       state.voxel_size[cascade] = custom.voxel_size[cascade];
     }
   } else if (tier == static_cast<uint32_t>(WrvTier::High)) {
-    state.cascade_count = 4u;
+    state.cascade_count = 8u;
     state.grid[0] = 128u;
     state.grid[1] = 64u;
     state.grid[2] = 128u;
-    const std::array<float, 4> voxel = {0.20f, 0.40f, 0.80f, 1.60f};
+    const std::array<float, 8> voxel = {0.1875f, 0.375f, 0.75f, 1.50f, 3.00f, 6.00f, 12.00f, 24.00f};
     for (uint32_t cascade = 0u; cascade < kMaxWrvCascades; ++cascade) {
       state.voxel_size[cascade] = voxel[cascade];
     }
   } else if (tier == static_cast<uint32_t>(WrvTier::Mid)) {
-    state.cascade_count = 4u;
+    state.cascade_count = 7u;
     state.grid[0] = 64u;
     state.grid[1] = 32u;
     state.grid[2] = 64u;
-    const std::array<float, 4> voxel = {0.25f, 0.50f, 1.00f, 2.00f};
+    const std::array<float, 7> voxel = {0.28125f, 0.5625f, 1.125f, 2.25f, 4.50f, 9.00f, 18.00f};
     for (uint32_t cascade = 0u; cascade < kMaxWrvCascades; ++cascade) {
-      state.voxel_size[cascade] = voxel[cascade];
+      state.voxel_size[cascade] = cascade < voxel.size() ? voxel[cascade] : voxel.back();
     }
   } else {
-    state.cascade_count = 3u;
+    state.cascade_count = 6u;
     state.grid[0] = 64u;
     state.grid[1] = 32u;
     state.grid[2] = 64u;
-    const std::array<float, 3> voxel = {0.30f, 0.60f, 1.20f};
+    const std::array<float, 6> voxel = {0.375f, 0.75f, 1.50f, 3.00f, 6.00f, 12.00f};
     for (uint32_t cascade = 0u; cascade < kMaxWrvCascades; ++cascade) {
       state.voxel_size[cascade] = cascade < voxel.size() ? voxel[cascade] : voxel.back();
     }
@@ -3351,8 +3351,8 @@ inline void PollLampReadback(ID3D11DeviceContext* context) {
   }
   // A lamp leaves when it has not been seen for the 30 s TTL, or when it is far enough away that its own radius cannot
   // reach the largest cascade. That limit is the largest cascade's half-diagonal at the active tier, grid * 0.5 *
-  // voxel_size[last]: 57.6 m Low, 96 m Mid, 153.6 m High. A fixed 96 m would evict every High-tier lamp between 96 and
-  // 154 m that still lights the far cascade. A lamp sampled by this very poll is never evicted, so the reach test can
+  // voxel_size[last]: about 575 m Low, 863 m Mid, 2303 m High with the M3.7 volumes. A fixed distance would evict every
+  // lamp that still lights the far cascade. A lamp sampled by this very poll is never evicted, so the reach test can
   // no longer insert and erase it in the same pass and flicker it every sample.
   const float grid_x = static_cast<float>(state.grid[0]);
   const float grid_y = static_cast<float>(state.grid[1]);
@@ -4328,6 +4328,7 @@ inline void FillReflectionSettings(WrvReflectionCb& cb) {
   cb.fallback[0] = std::clamp(g_refl_fallback_start, 0.f, 1.f);
   cb.fallback[1] = std::clamp(g_refl_fallback_width, 0.01f, 0.5f);
   cb.fallback[2] = std::clamp(g_refl_water_roughness_value, 0.f, 0.3f);
+  cb.fallback[3] = std::clamp(g_refl_cone_growth, 0.f, 0.3f);
   cb.ssr[1] =
       static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_refl_ssr_colour_source)), 0, 1));
   cb.ssr[2] = 1u
@@ -4364,9 +4365,15 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   }
 
   // The bound environment cube supplies N and L for the Falcom-matched cone angle; a missing cube disables the env
-  // fallback but the cone still traces the clipmap.
+  // fallback but the cone still traces the clipmap. M3.7 also keeps a referenced copy so a later water SSR draw can use
+  // it as water's last miss fallback.
   state.refl_env_face = 0u;
   state.refl_env_levels = 0u;
+  if (inputs.env_cube != state.refl_env_cube_srv) {
+    if (inputs.env_cube != nullptr) inputs.env_cube->AddRef();
+    if (state.refl_env_cube_srv != nullptr) state.refl_env_cube_srv->Release();
+    state.refl_env_cube_srv = inputs.env_cube;
+  }
   if (inputs.env_cube != nullptr) {
     ID3D11Resource* resource = nullptr;
     inputs.env_cube->GetResource(&resource);
@@ -4635,10 +4642,10 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
       context->CSSetShaderResources(0u, 5u, kNullSrvs);
     }
     {
-      std::array<ID3D11ShaderResourceView*, 9> srvs = {
+      std::array<ID3D11ShaderResourceView*, 10> srvs = {
           state.dnsr_spatial.srv, state.refl_guide_srv, inputs.depth, inputs.mrt0, state.refl_cone_distance_srv,
           state.dnsr_history[dnsr_read].srv, state.dnsr_guide[dnsr_read].srv,
-          motion_ok ? NativeView(temporal.motion) : nullptr, state.dnsr_tile_mask_srv};
+          motion_ok ? NativeView(temporal.motion) : nullptr, state.dnsr_tile_mask_srv, state.refl_source.srv};
       std::array<ID3D11UnorderedAccessView*, 3> uavs = {
           state.dnsr_temporal.uav, state.dnsr_variance_uav[dnsr_write], state.dnsr_guide[dnsr_write].uav};
       std::array<ID3D11SamplerState*, 2> samplers = {state.point_sampler, state.linear_sampler};
@@ -4647,7 +4654,7 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
       std::array<ID3D11Buffer*, 1> prev_scene_cb = {
           hit_reprojection ? state.sky_scene_cb[prev_scene_cb_slot] : nullptr};
       context->CSSetConstantBuffers(1u, 1u, prev_scene_cb.data());
-      context->CSSetShaderResources(0u, 9u, srvs.data());
+      context->CSSetShaderResources(0u, 10u, srvs.data());
       context->CSSetSamplers(0u, 2u, samplers.data());
       context->CSSetShader(state.dnsr_temporal_cs, nullptr, 0u);
       context->CSSetUnorderedAccessViews(0u, 3u, uavs.data(), nullptr);
@@ -4656,7 +4663,7 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
       PassEnd(context, profiler::WrvGpuRow::DNSR_TEMPORAL);
       context->CSSetUnorderedAccessViews(0u, 3u, kNullUavs, nullptr);
       context->CSSetSamplers(0u, 2u, kNullSamplers);
-      context->CSSetShaderResources(0u, 9u, kNullSrvs);
+      context->CSSetShaderResources(0u, 10u, kNullSrvs);
       context->CSSetConstantBuffers(1u, 1u, kNullCbs);
     }
     if (blur_pass) {
@@ -5519,13 +5526,14 @@ inline bool WaterTraceReady() {
     SetWaterReason(state, "disabled");
     return false;
   }
-  if (state.water_trace_cs == nullptr || state.water_refl.srv == nullptr || state.reflection_cb == nullptr
-      || state.hiz_levels == 0u || state.hiz_srv == nullptr || state.water_refl.texture == nullptr) {
+  if (state.water_trace_cs == nullptr || state.reflection_cb == nullptr || state.hiz_levels == 0u
+      || state.hiz_srv == nullptr) {
     SetWaterReason(state, "chain_missing");
     return false;
   }
-  // The chain (pyramid and water target) is rebuilt at the lighting draw, which runs after this draw. A size or trace
-  // resolution change therefore skips the water trace until that rebuild instead of pairing a new depth with an old chain.
+  // The shared pyramid is rebuilt at the lighting draw, which runs after this draw. A trace-size or trace-resolution
+  // change therefore skips the water trace until that rebuild instead of pairing a new depth with an old chain. The water
+  // target itself follows the water layer and is created on the first water draw of a new layer size.
   const uint32_t divisor = std::max(1u, WrvReflectionDivisor());
   const uint32_t want_w = std::max(1u, CeilDiv(state.screen_w, divisor));
   const uint32_t want_h = std::max(1u, CeilDiv(state.screen_h, divisor));
@@ -5538,9 +5546,10 @@ inline bool WaterTraceReady() {
 }
 
 // M3.4 water reflections. Runs at a game water SSR draw's on_draw with that draw's own depth and mrt layer, builds the
-// depth pyramid from that depth, dispatches wrv_water_trace at full resolution and binds the result at t52 for the draw.
-// `hook` names the game entry point in the report. The caller's on_drawn clears the binding (OnWaterSsrDrawn). The game's
-// environment cube is never part of a water reflection: the water cb forces the Sky-only miss and t8 stays unbound.
+// depth pyramid from that depth, dispatches wrv_water_trace at the layer's own resolution and binds the result at t52 for
+// the draw. `hook` names the game entry point in the report. The caller's on_drawn clears the binding (OnWaterSsrDrawn).
+// Water's miss order is SSR, then the cone, then the remembered sky, then the environment cube the lighting chain cached,
+// so the cube is only ever the last fallback.
 inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::resource_view depth_view,
                            reshade::api::resource_view mrt0_view, reshade::api::resource_view mrt1_view,
                            const char* hook) {
@@ -5559,8 +5568,8 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     SetWaterReason(state, "no_depth_or_mrt0");
     return false;
   }
-  // The pyramid and the reconstruction are built at the internal depth size, so the water layer must match it. A mismatch
-  // skips the trace instead of sampling another size's depth.
+  // M3.4/M3.7: the pyramid, the reconstruction and the result are built at the water layer's own size (Kai's layer is
+  // half the screen), so a layer larger than the screen is the only mismatch that skips the trace.
   ID3D11Resource* depth_resource = nullptr;
   depth->GetResource(&depth_resource);
   if (depth_resource == nullptr) {
@@ -5578,10 +5587,37 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     SetWaterReason(state, "depth_not_tex2d");
     return false;
   }
-  if (depth_desc.Width != state.screen_w || depth_desc.Height != state.screen_h) {
-    SetWaterReason(state, std::format("depth_size {}x{} want={}x{}", depth_desc.Width, depth_desc.Height,
+  if (depth_desc.Width == 0u || depth_desc.Height == 0u || depth_desc.Width > state.screen_w
+      || depth_desc.Height > state.screen_h) {
+    SetWaterReason(state, std::format("depth_size {}x{} max={}x{}", depth_desc.Width, depth_desc.Height,
                                       state.screen_w, state.screen_h));
     return false;
+  }
+  // The water target follows the layer so the trace writes one texel per water pixel and the SSR shaders' UV sample lands
+  // on it. Recreated when the layer size changes and released with the rest of the chain.
+  if (state.water_refl.texture == nullptr || state.water_w != depth_desc.Width || state.water_h != depth_desc.Height) {
+    ID3D11Device* device = nullptr;
+    context->GetDevice(&device);
+    WrvBackendState::WrvScreenTexture water = {};
+    const bool water_created = device != nullptr
+        && CreateWrvScreenTexture(device, depth_desc.Width, depth_desc.Height, DXGI_FORMAT_R16G16B16A16_FLOAT, water);
+    if (device != nullptr) {
+      device->Release();
+    }
+    if (!water_created) {
+      ReleaseWrvScreenTexture(water);
+      SetWaterReason(state, "water_target");
+      return false;
+    }
+    ReleaseWrvScreenTexture(state.water_refl);
+    state.vram_bytes = state.vram_bytes >= state.water_refl_bytes ? state.vram_bytes - state.water_refl_bytes : 0u;
+    state.water_refl = water;
+    state.water_w = depth_desc.Width;
+    state.water_h = depth_desc.Height;
+    state.water_refl_bytes = static_cast<uint64_t>(depth_desc.Width) * depth_desc.Height * 8u;
+    state.vram_bytes += state.water_refl_bytes;
+    const FLOAT zero[4] = {0.f, 0.f, 0.f, 0.f};
+    context->ClearUnorderedAccessViewFloat(state.water_refl.uav, zero);
   }
   // The SSR draw's own scene constants: view/proj/projInv/viewProjInv end at c23.
   ID3D11Buffer* scene_cb = nullptr;
@@ -5611,22 +5647,29 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   const bool ssr_ready = g_refl_ssr >= 0.5f && state.ssr_intersect_cs != nullptr && (scene_valid || radiance_valid);
 
   WrvReflectionCb cb = {};
-  cb.dims[0] = state.screen_w;
-  cb.dims[1] = state.screen_h;
-  cb.dims[2] = state.screen_w;
-  cb.dims[3] = state.screen_h;
+  // Both dim pairs are the water layer, because the trace dispatches one thread per layer pixel and the pyramid march
+  // derives every mip size from these (never from the shared pyramid texture's own size).
+  cb.dims[0] = depth_desc.Width;
+  cb.dims[1] = depth_desc.Height;
+  cb.dims[2] = depth_desc.Width;
+  cb.dims[3] = depth_desc.Height;
   cb.flags[0] = static_cast<uint32_t>(g_game_profile) - 1u;
   cb.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
-  // Water traces every pixel at full resolution and keeps no history, so the divisor is 1 and history is invalid.
+  // The water trace runs at the layer size and keeps no history, so the divisor is 1 and history is invalid.
   cb.flags[2] = 1u;
   cb.flags[3] = 0u;
   FillReflectionSettings(cb);
-  // Water never samples the game's cube: the miss is Sky-only and t8 is unbound. The cube's face size and mip count stay
-  // the lighting draw's because WrvReflectionHalfAngle derives the Falcom-matched cone and VNDF angle from them. They are
-  // metadata here, never a bound cube.
-  cb.miss[0] = 2.f;
+  // M3.7 miss order: SSR, then the cone, then the remembered sky where it was captured, then the lighting draw's
+  // environment cube. The user's Miss Fallback therefore stays as set while a cube is cached; without one the cb is
+  // Sky-only and the shader tops a miss up with the raw sky. Face size and mip count always describe the lighting draw's
+  // cube, because WrvReflectionHalfAngle derives the Falcom-matched cone and VNDF angle from them.
   cb.miss[2] = static_cast<float>(state.refl_env_face);
   cb.miss[3] = static_cast<float>(state.refl_env_levels);
+  ID3D11ShaderResourceView* env_cube = state.refl_env_cube_srv;
+  if (env_cube == nullptr || state.refl_env_face == 0u || state.refl_env_levels == 0u) {
+    env_cube = nullptr;
+    cb.miss[0] = 2.f;
+  }
   cb.ssr[0] = ssr_ready ? 1u : 0u;
   cb.ssr_flags[1] = state.hiz_levels;
   cb.ssr_flags[2] = ((static_cast<uint32_t>(temporal.frame) & 0xFFFFFFu) << 8u)
@@ -5659,22 +5702,23 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   }
 
   PassBegin(context, profiler::WrvGpuRow::WATER_TRACE);
-  // Depth pyramid from the water layer depth: stage 0 levels 0..5, stage 1 level 5 into levels 6..9.
+  // Depth pyramid from the water layer depth, filling the shared pyramid's top-left layer-sized region: stage 0 levels
+  // 0..5, stage 1 level 5 into levels 6..9. wrv_hiz derives every level size from refl_dims, which is the layer here.
   {
     std::array<ID3D11UnorderedAccessView*, 6> lower_uavs = {state.hiz.uav[0], state.hiz.uav[1], state.hiz.uav[2],
                                                             state.hiz.uav[3], state.hiz.uav[4], state.hiz.uav[5]};
     context->CSSetShaderResources(0u, 1u, &depth);
     context->CSSetShader(state.hiz_cs, nullptr, 0u);
     context->CSSetUnorderedAccessViews(0u, 6u, lower_uavs.data(), nullptr);
-    context->Dispatch(CeilDiv(state.screen_w, 32u), CeilDiv(state.screen_h, 32u), 1u);
+    context->Dispatch(CeilDiv(depth_desc.Width, 32u), CeilDiv(depth_desc.Height, 32u), 1u);
     context->CSSetUnorderedAccessViews(0u, 6u, kNullUavs, nullptr);
     context->CSSetShaderResources(0u, 1u, kNullSrvs);
   }
   if (upload_reflection_cb(1u) && state.hiz_mip_srv[5] != nullptr) {
     std::array<ID3D11UnorderedAccessView*, 6> upper_uavs = {state.hiz.uav[6], state.hiz.uav[7], state.hiz.uav[8],
                                                             state.hiz.uav[9], nullptr, nullptr};
-    const uint32_t level5_w = std::max(1u, state.screen_w >> 5u);
-    const uint32_t level5_h = std::max(1u, state.screen_h >> 5u);
+    const uint32_t level5_w = std::max(1u, depth_desc.Width >> 5u);
+    const uint32_t level5_h = std::max(1u, depth_desc.Height >> 5u);
     context->CSSetShaderResources(0u, 1u, &state.hiz_mip_srv[5]);
     context->CSSetShader(state.hiz_cs, nullptr, 0u);
     context->CSSetUnorderedAccessViews(0u, 6u, upper_uavs.data(), nullptr);
@@ -5683,8 +5727,8 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     context->CSSetShaderResources(0u, 1u, kNullSrvs);
   }
 
-  // Water trace: t0 depth, t1 mrt0, t2 roughness source, t3 pyramid, t4 scene colour, t5 motion, t7 sky, t8 unbound (the
-  // Sky-only miss never samples a cube), t9 IS-FAST, t10..t15 face radiance.
+  // Water trace: t0 depth, t1 mrt0, t2 roughness source, t3 pyramid, t4 scene colour, t5 motion, t7 sky, t8 the cached
+  // environment cube (water's last miss fallback), t9 IS-FAST, t10..t15 face radiance.
   {
     std::array<ID3D11ShaderResourceView*, 10> srvs = {
         depth,
@@ -5695,7 +5739,7 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
         motion_ok ? NativeView(temporal.motion) : nullptr,
         nullptr,
         state.sky_resolved.srv,
-        nullptr,
+        env_cube,
         NativeView(temporal.isfast_noise),
     };
     std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
@@ -5706,7 +5750,7 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     context->CSSetSamplers(0u, 3u, samplers.data());
     context->CSSetShader(state.water_trace_cs, nullptr, 0u);
     context->CSSetUnorderedAccessViews(0u, 1u, &state.water_refl.uav, nullptr);
-    context->Dispatch(CeilDiv(state.screen_w, 8u), CeilDiv(state.screen_h, 8u), 1u);
+    context->Dispatch(CeilDiv(depth_desc.Width, 8u), CeilDiv(depth_desc.Height, 8u), 1u);
     context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
     context->CSSetShaderResources(0u, 10u, kNullSrvs);
     context->CSSetShaderResources(10u, 6u, kNullSrvs);

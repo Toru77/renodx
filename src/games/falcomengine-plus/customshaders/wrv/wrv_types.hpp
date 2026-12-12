@@ -176,7 +176,7 @@ struct alignas(16) WrvReflectionCb {
   float roughness[4];     // x roughness scale, y roughness curve, z mirror threshold, w aperture scale
   float trace[4];         // x min aperture (radians), y max distance (m), z water intensity, w water roughness mode
   float apply[4];         // x surfaces, y crystal, z planar mirrors, w water confidence
-  float fallback[4];      // x rough fallback start, y rough fallback width, z water custom roughness
+  float fallback[4];      // x rough fallback start, y rough fallback width, z water custom roughness, w cone step growth
   uint32_t ssr[4];        // x enable, y colour source, z rays per quad, w most detailed mip
   float ssr_fade[4];      // x roughness cutoff, y roughness fade width, z grazing fade start, w grazing fade end
   float ssr_hit[4];       // x edge fade, y confidence strength, z depth thickness (m), w max ray length (m)
@@ -264,6 +264,8 @@ inline float g_refl_start_offset = 1.5f;
 inline float g_refl_min_aperture_degrees = 1.5f;
 inline float g_refl_aperture_scale = 1.f;
 inline float g_refl_max_distance = 1.f;  // fraction of the guaranteed clipmap reach
+// M3.7: how fast the cone footprint and step grow with distance, so a long cone reaches the far cascades in few steps.
+inline float g_refl_cone_growth = 0.10f;
 inline float g_refl_opacity_cutoff = 0.95f;
 inline float g_refl_leak_bias = 1.f;
 inline float g_refl_temporal_strength = 0.95f;
@@ -355,8 +357,8 @@ struct WrvCustomVolume {
   float grid_x = 64.f;
   float grid_y = 32.f;
   float grid_z = 64.f;
-  // Cascades 0..3 seed Mid. Cascades 4..7 continue the doubling as far as the 8 m range allows so an eight-cascade apply
-  // is valid without editing every row first.
+  // Cascades 0..3 seed Mid. Cascades 4..7 continue the doubling so an eight-cascade apply is valid without editing every
+  // row first.
   std::array<float, kMaxWrvCascades> voxel_size = {0.25f, 0.50f, 1.00f, 2.00f, 3.00f, 4.00f, 6.00f, 8.00f};
   // 0 every frame, 1 1/2, 2 1/4, 3 1/8; cascade 0 halves and the rest quarter, like Mid/High.
   std::array<float, kMaxWrvCascades> relight_rate = {1.f, 2.f, 2.f, 2.f, 2.f, 2.f, 2.f, 2.f};
@@ -409,7 +411,7 @@ inline WrvCustomEvaluation EvaluateCustomVolume(const WrvCustomVolume& volume) {
   evaluation.grid[1] = snap16(volume.grid_y, 16, 128);
   evaluation.grid[2] = snap16(volume.grid_z, 16, 256);
   for (uint32_t cascade = 0u; cascade < kMaxWrvCascades; ++cascade) {
-    evaluation.voxel_size[cascade] = std::clamp(volume.voxel_size[cascade], 0.05f, 8.0f);
+    evaluation.voxel_size[cascade] = std::clamp(volume.voxel_size[cascade], 0.05f, 32.0f);
   }
   for (uint32_t cascade = 0u; cascade < evaluation.cascade_count; ++cascade) {
     for (uint32_t axis = 0u; axis < 3u; ++axis) {

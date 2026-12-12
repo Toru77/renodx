@@ -1864,8 +1864,8 @@ inline void CopyReportToClipboard(const char* game) {
                         "vram_mb={:.2f}\n"
                         "  roughness={:.2f}/{:.2f} threshold={:.3f} fallback={:.2f}/{:.2f} apply={}/{}/{} miss={} "
                         "miss_strength={:.2f} intensity={:.2f}\n"
-                        "  cone_steps={:.0f} step_scale={:.2f} start={:.2f} min_aperture={:.2f}deg aperture={:.2f} "
-                        "max_distance={:.2f}x cutoff={:.2f} leak={:.2f}\n"
+                        "  cone_steps={:.0f} step_scale={:.2f} growth={:.2f} start={:.2f} min_aperture={:.2f}deg "
+                        "aperture={:.2f} max_distance={:.2f}x cutoff={:.2f} leak={:.2f}\n"
                         "  temporal_strength={:.2f} clamp={:.2f} mirror_sharpness={:.2f}\n"
                         "  ssr={} source={} rays={} max_intersections={:.0f} detailed_mip={} thickness={:.2f}"
                         " max_length={:.0f} rays_per_quad={} roughness={:.2f}/{:.2f} edge={:.2f} "
@@ -1881,8 +1881,9 @@ inline void CopyReportToClipboard(const char* game) {
                         g_refl_fallback_start, g_refl_fallback_width,
                         g_refl_apply_surfaces >= 0.5f ? 1 : 0, g_refl_apply_crystal >= 0.5f ? 1 : 0,
                         g_refl_apply_planar >= 0.5f ? 1 : 0, refl_miss, g_refl_miss_strength, g_refl_intensity,
-                        g_refl_max_steps, g_refl_step_scale, g_refl_start_offset, g_refl_min_aperture_degrees,
-                        g_refl_aperture_scale, g_refl_max_distance, g_refl_opacity_cutoff, g_refl_leak_bias,
+                        g_refl_max_steps, g_refl_step_scale, g_refl_cone_growth, g_refl_start_offset,
+                        g_refl_min_aperture_degrees, g_refl_aperture_scale, g_refl_max_distance,
+                        g_refl_opacity_cutoff, g_refl_leak_bias,
                         g_refl_temporal_strength, g_refl_temporal_clamp, g_refl_mirror_sharpness,
                         census.wrv_refl_ssr_active ? "on" : "off", refl_ssr_source, census.wrv_refl_ray_count,
                         g_refl_ssr_max_intersections, g_refl_ssr_most_detailed_mip, g_refl_ssr_depth_thickness,

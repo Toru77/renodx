@@ -171,11 +171,19 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
       // WRV radiance: the current frame's half-resolution sender radiance, no history.
       radiance = max(scene.SampleLevel(linear_sampler, hit.xy, 0).rgb, 0.0);
     } else {
-      // Previous frame: reproject the hit through the game's motion vectors, exactly as the GI temporal pass does.
+      // Previous frame: reproject the hit through the game's motion vectors, exactly as the GI temporal pass does. Motion
+      // vectors are in the motion texture's own texels, which is the full screen while a water layer can be smaller, so
+      // the motion offset is converted with its size rather than with `full` (the two agree for every lighting draw).
+      uint motion_w = 0u;
+      uint motion_h = 0u;
+      motion.GetDimensions(motion_w, motion_h);
+      const float2 motion_texel_size = (motion_w != 0u && motion_h != 0u)
+          ? 1.0 / float2(motion_w, motion_h)
+          : 1.0 / float2(full);
       float motion_pixels = 0.0;
       float depth_spread = 0.0;
       const float2 history_uv = CustomTAA_Reproject(hit.xy, depth, point_sampler, motion, linear_sampler,
-                                                    1.0 / float2(full), float2(1.0, 1.0), motion_pixels, depth_spread);
+                                                    motion_texel_size, float2(1.0, 1.0), motion_pixels, depth_spread);
       if (all(history_uv >= 0.0) && all(history_uv <= 1.0)) {
         radiance = max(scene.SampleLevel(linear_sampler, history_uv, 0).rgb, 0.0);
       } else {
@@ -225,9 +233,9 @@ void WrvSampleRememberedSky(float3 direction, Texture2D<float4> sky, SamplerStat
 }
 
 // M3.1 specular cone plus the M3.1 miss fallback, shared by the surface cone pass and the water trace. The march starts
-// at P + N * Start Offset * C0 voxel, grows the step with the cone width and stops at Max Distance or Opacity Cutoff;
-// the remaining transmittance takes the Miss Fallback (remembered sky, environment cube at the Falcom-matched mip, both
-// blended by sky confidence, or black).
+// at P + N * Start Offset * C0 voxel, grows the footprint and step with the cone width and the travelled distance, and
+// stops at Max Distance or Opacity Cutoff; the remaining transmittance takes the Miss Fallback (remembered sky,
+// environment cube at the Falcom-matched mip, both blended by sky confidence, or black).
 void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir, float tuned_roughness,
                           SamplerState face_sampler, Texture2D<float4> sky, TextureCube<float4> env_cube,
                           SamplerState sky_sampler, out float3 radiance, out float occlusion, out float hit_distance,
@@ -245,31 +253,33 @@ void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir,
   const float tan_half = max(tan(max(half_angle, 1e-4)), 1e-4);
   const float max_distance = max(refl_trace.y, 1e-3);
   const float step_scale = max(refl_cone.y, 0.01);
+  const float growth = max(refl_fallback.w, 0.0);
   const float leak_bias = max(refl_denoise.w, 0.0);
   const uint max_steps = clamp((uint)refl_cone.x, 1u, 256u);
   const float opacity_cutoff = saturate(refl_cone.w);
 
   // A cone narrower than the voxels it samples reads single voxels, which is the noise the playtest reported. The
   // footprint therefore never drops below the voxel size of the cascade the previous sample came from (C0 before the
-  // first sample), so a sharp cone widens to the voxel grid it can actually resolve.
+  // first sample), so a sharp cone widens to the voxel grid it can actually resolve. Cone Step Growth widens it further
+  // with distance, which lets a long cone reach the far cascades in the same step budget.
   float footprint_voxel = voxel_c0;
   float travel = max(voxel_c0 * 0.5, 1e-3);
   [loop]
   for (uint step = 0u; step < max_steps; ++step) {
     if (travel > max_distance) break;
-    const float diameter = max(2.0 * travel * tan_half, footprint_voxel);
+    const float footprint = max(max(2.0 * travel * tan_half, travel * growth), footprint_voxel);
     uint cascade = 0u;
     bool in_bounds = false;
-    const float4 sample = WrvSampleAnisoFaces(origin + reflection_dir * travel, reflection_dir, diameter, 1.0,
+    const float4 sample = WrvSampleAnisoFaces(origin + reflection_dir * travel, reflection_dir, footprint, 1.0,
                                               face_sampler, cascade, in_bounds);
     if (!in_bounds) break;
     const float voxel_c = max(wrv_cascade_voxel_size[cascade].x, voxel_c0);
     footprint_voxel = voxel_c;
-    const float step_length = max(voxel_c, diameter * 0.75 * step_scale);
+    const float step_length = max(voxel_c, footprint * 0.75 * step_scale);
     if (sample.a > kWrvConeMinAlpha) {
       const float opacity = saturate(sample.a * leak_bias);
       const float step_alpha =
-          1.0 - pow(max(1.0 - opacity, kWrvConeMinAlpha), step_length / max(diameter, voxel_c));
+          1.0 - pow(max(1.0 - opacity, kWrvConeMinAlpha), step_length / max(footprint, voxel_c));
       if (hit_distance <= 0.0) hit_distance = travel;
       radiance += (1.0 - occlusion) * step_alpha * sample.rgb;
       occlusion += (1.0 - occlusion) * step_alpha;

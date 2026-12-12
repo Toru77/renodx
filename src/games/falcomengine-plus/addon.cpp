@@ -19106,11 +19106,11 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .label = "WRV Quality",
       .section = "General WRV",
       .tooltip = "Builds the shared world-space radiance volume. Off (default) allocates nothing and changes no "
-                 "pixel, except that a WRV Debug View implies Mid while it is selected. Low: 3 cascades at "
-                 "0.30/0.60/1.20 m. Mid: 4 cascades at 0.25/0.50/1.00/2.00 m. High: 4 larger cascades at "
-                 "0.20/0.40/0.80/1.60 m. Custom uses the WRV Volume rows: 1..8 cascades on one shared grid with "
-                 "per-cascade voxel size, relight rate and mip refresh, applied as one volume rebuild. GI/AO trace "
-                 "each at their own Resolution row; screen-space passes size from the internal depth, never the "
+                 "pixel, except that a WRV Debug View implies Mid while it is selected. Low: 6 cascades at "
+                 "0.375/0.75/1.5/3/6/12 m. Mid: 7 cascades at 0.28/0.56/1.13/2.25/4.5/9/18 m. High: 8 cascades at "
+                 "0.19/0.38/0.75/1.5/3/6/12/24 m. Custom uses the WRV Volume rows: 1..8 cascades on one shared grid "
+                 "with per-cascade voxel size, relight rate and mip refresh, applied as one volume rebuild. GI/AO "
+                 "trace each at their own Resolution row; screen-space passes size from the internal depth, never the "
                  "swapchain.",
       .labels = {"Off", "Low", "Mid", "High", "Custom"},
       .is_visible = wrv_visible,
@@ -19539,7 +19539,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
           .tooltip = "Voxel edge in metres. Coverage is the shared grid times this value, so every cascade must be "
                      "larger than the previous one on every axis.",
           .min = 0.05f,
-          .max = 8.f,
+          .max = 32.f,
           .format = "%.2f",
           .is_visible = cascade_row_visible(cascade),
       });
@@ -19772,7 +19772,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
     for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
       applied_rows.push_back({std::format("WrvCustomAppliedVoxelSize{}", cascade),
                               &falcom_wrv::g_custom_applied.voxel_size[cascade],
-                              custom_defaults.voxel_size[cascade], 0.05f, 8.f,
+                              custom_defaults.voxel_size[cascade], 0.05f, 32.f,
                               renodx::utils::settings::SettingValueType::FLOAT});
       applied_rows.push_back({std::format("WrvCustomAppliedRelightRate{}", cascade),
                               &falcom_wrv::g_custom_applied.relight_rate[cascade],
@@ -20964,6 +20964,22 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .tooltip = "Step length relative to the cone width. Smaller is more accurate and more leak-proof but slower.",
       .min = 0.25f,
       .max = 3.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflConeGrowth",
+      .binding = &falcom_wrv::g_refl_cone_growth,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.10f,
+      .label = "Cone Step Growth",
+      .section = "WRV Reflections",
+      .tooltip = "How fast the cone's footprint and step grow with distance. Higher reaches further with fewer steps but "
+                 "samples coarser far away.",
+      .min = 0.f,
+      .max = 0.30f,
       .format = "%.2f",
       .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
         return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();

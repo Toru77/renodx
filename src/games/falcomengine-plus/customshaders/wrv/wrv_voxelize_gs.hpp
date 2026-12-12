@@ -4,7 +4,7 @@
 //
 // The game's VS keeps producing SV_Position in whatever clip space its draw uses; both shaders take that as the only
 // input and fan a triangle out to the WRV clipmap in voxel space. `[instance(8)]` fans out over the eight possible
-// cascades (presets use three or four, Custom up to eight, and instances past cascade_count return immediately). The
+// cascades (presets use six to eight, Custom one to eight, and instances past cascade_count return immediately). The
 // light-view variant reads world position through the identity cb_shadow binding, exactly like CubeFanoutGS
 // (extended_shadows_diag.hpp:1009-1033); the camera variant homogeneously unprojects cb_scene.viewProjInv_g without
 // dividing by clip_pos.w, exactly like CubeFanoutCameraGS (extended_shadows_diag.hpp:1042-1074), so walls straddling the

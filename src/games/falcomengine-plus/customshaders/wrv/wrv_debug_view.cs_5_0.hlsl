@@ -213,8 +213,15 @@ void main(uint2 p : SV_DispatchThreadID)
       const float4 final_value = g_wrv_refl_final.Load(int3(p, 0));
       value = final_value.rgb * saturate(final_value.a);
     } else if (view == 17u) {
-      const float4 water_value = g_wrv_water.Load(int3(p, 0));
-      value = water_value.rgb * saturate(water_value.a);
+      // The water target follows the water SSR layer, which can be smaller than the screen, so the texel is rescaled.
+      uint source_w = 0u;
+      uint source_h = 0u;
+      g_wrv_water.GetDimensions(source_w, source_h);
+      if (source_w != 0u) {
+        const float4 water_value =
+            g_wrv_water.Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0));
+        value = water_value.rgb * saturate(water_value.a);
+      }
     } else {
       uint source_w = 0u;
       uint source_h = 0u;

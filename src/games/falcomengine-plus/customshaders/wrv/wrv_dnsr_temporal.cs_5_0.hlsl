@@ -28,15 +28,16 @@ THE SOFTWARE.
 // is projected through the previous frame's view-projection. When that is unavailable the existing CustomTAA_Reproject
 // motion-vector path is used instead. The reprojected history is clamped to the 3x3 spatial neighbourhood, weighted by
 // normal, roughness and roughness accumulation, and mixed by Temporal Strength. Temporal Clamp sets the neighbourhood
-// sigma and Mirror Sharpness removes the history as roughness approaches 0.
+// sigma and Mirror Sharpness removes a screen-space mirror's history at roughness 0; a cone-sourced pixel (M3.7, the
+// cone pass's hand-off weight) accumulates at every roughness.
 //
 // AMD's WaveReadLaneFirst tile-mask read is a groupshared thread-0 broadcast. The temporal variance mask is the same
 // per-pixel bitfield AMD writes, combined with InterlockedOr in groupshared memory and stored for the next frame's
 // classify pass (variance-guided extra rays).
 //
 // Inputs: t0 spatial result (rgb + coverage), t1 guide, t2 depth, t3 mrt0, t4 cone hit distance, t5 history radiance,
-// t6 history guide (oct normal, roughness), t7 motion, t8 tile mask, b0 cb_scene view transforms, b1 the previous
-// frame's cb_scene, b10 WrvReflection.
+// t6 history guide (oct normal, roughness), t7 motion, t8 tile mask, t9 the cone pass's (screen-space weight, cone
+// occlusion), b0 cb_scene view transforms, b1 the previous frame's cb_scene, b10 WrvReflection.
 // Outputs: u0 temporally denoised rgb + coverage, u1 temporal variance mask, u2 current history guide.
 
 #define WRV_GI_SH_NO_CBUFFER
@@ -55,6 +56,7 @@ Texture2D<float4> g_history : register(t5);
 Texture2D<float4> g_history_guide : register(t6);
 Texture2D<float4> g_motion : register(t7);
 Buffer<uint> g_tile_meta : register(t8);
+Texture2D<float2> g_refl_source : register(t9);
 RWTexture2D<float4> g_dnsr_temporal : register(u0);
 RWBuffer<uint> g_variance : register(u1);
 RWTexture2D<float4> g_guide_out : register(u2);
@@ -116,7 +118,10 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     const float roughness = guide.x;
     const float4 spatial = g_dnsr_spatial.Load(int3(pixel, 0));
     const float ray_length = g_refl_distance.Load(int3(pixel, 0));
-    const bool denoise = !sky && guide.z > 0.0 && roughness > 0.0;
+    // M3.7: the cone pass's screen-space hand-off weight says where this pixel's result came from. Below 0.99 the cone
+    // supplied at least part of it, so a mirror there is a traced reflection and accumulates like any other covered pixel.
+    const bool cone_sourced = g_refl_source.Load(int3(pixel, 0)).x < 0.99;
+    const bool denoise = !sky && guide.z > 0.0 && (cone_sourced || roughness > 0.0);
 
     float3 result = spatial.rgb;
     if (denoise) {
@@ -177,11 +182,13 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
           const float4 history_guide = g_history_guide.Load(int3(history_texel, 0));
           const float3 history_normal = WrvOctDecode(history_guide.xy);
           const float history_roughness = history_guide.z;
-          const float filter = lerp(1.0, saturate(roughness), saturate(refl_denoise.z));
+          // Mirror Sharpness keeps a screen-space mirror's history out at roughness 0; a cone-sourced pixel keeps it, so
+          // it accumulates at full weight whatever its roughness.
+          const float filter = lerp(1.0, saturate(roughness), cone_sourced ? 0.0 : saturate(refl_denoise.z));
           const float normal_weight = pow(max(dot(normal, history_normal), 0.0), kHistoryNormalSigma);
           const float roughness_weight = 1.0
               - smoothstep(kHistoryRoughnessSigmaMin, kHistoryRoughnessSigmaMax, abs(roughness - history_roughness));
-          const float accumulate = smoothstep(0.0, 0.00001, roughness);
+          const float accumulate = cone_sourced ? 1.0 : smoothstep(0.0, 0.00001, roughness);
           const float accumulation =
               saturate(refl_denoise.x) * normal_weight * roughness_weight * accumulate * filter;
           result = lerp(spatial.rgb, history, accumulation);
