@@ -1880,8 +1880,9 @@ inline void CopyReportToClipboard(const char* game) {
     const char* refl_denoiser = g_refl_denoiser < 0.5f ? "simple" : (g_refl_denoiser < 1.5f ? "dnsr" : "off");
     const char* refl_water_roughness =
         g_refl_water_roughness < 0.5f ? "mirror" : (g_refl_water_roughness < 1.5f ? "game" : "custom");
+    const char* refl_hit = g_refl_hit_mode < 0.5f ? "cone" : "ray";
     const int refl_spatial_radius = std::clamp<int>(static_cast<int>(std::lround(g_refl_spatial_radius)), 0, 3);
-    text += std::format("[wrv_reflections]\n  on={} bound={} temporal={} trace={} env_face={} env_levels={} "
+    text += std::format("[wrv_reflections]\n  on={} bound={} temporal={} trace={} hit={} env_face={} env_levels={} "
                         "vram_mb={:.2f}\n"
                         "  roughness={:.2f}/{:.2f} threshold={:.3f} fallback={:.2f}/{:.2f} apply={}/{}/{} miss={} "
                         "miss_strength={:.2f} intensity={:.2f}\n"
@@ -1897,7 +1898,7 @@ inline void CopyReportToClipboard(const char* game) {
                         "confidence={:.2f}\n"
                         "  cache={} size={} mips={} captured={} reason={} vram_mb={:.2f}\n",
                         census.wrv_refl_active ? "on" : "off", census.wrv_refl_bound ? "yes" : "no",
-                        census.wrv_refl_temporal_active ? "yes" : "no", refl_trace, census.wrv_refl_env_face,
+                        census.wrv_refl_temporal_active ? "yes" : "no", refl_trace, refl_hit, census.wrv_refl_env_face,
                         census.wrv_refl_env_levels, static_cast<double>(census.wrv_refl_bytes) / (1024.0 * 1024.0),
                         g_refl_roughness_scale, g_refl_roughness_curve, g_refl_mirror_threshold,
                         g_refl_fallback_start, g_refl_fallback_width,

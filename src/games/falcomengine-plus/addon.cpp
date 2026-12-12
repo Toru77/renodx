@@ -20963,6 +20963,20 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       },
   });
   settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflHit",
+      .binding = &falcom_wrv::g_refl_hit_mode,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Reflection Hit",
+      .section = "WRV Reflections",
+      .tooltip = "What finds the reflection's hit: Voxel Ray marches for one sharp hit point in the clipmap, Cone "
+                 "integrates the old Falcom-matched cone.",
+      .labels = {"Cone", "Voxel Ray"},
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflConeMaxSteps",
       .binding = &falcom_wrv::g_refl_max_steps,
       .value_type = renodx::utils::settings::SettingValueType::INTEGER,

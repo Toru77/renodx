@@ -31,7 +31,7 @@ cbuffer WrvReflection : register(b10)
   float4 refl_denoiser; // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w SSR
                         // roughness blur
   float4 refl_variance; // x threshold, y variance-guided rays enabled, z previous variance mask valid, w motion bound
-  float4 refl_cache;    // x world cache bound, y strength, z tolerance, w unused
+  float4 refl_cache;    // x world cache bound, y strength, z tolerance, w hit mode (0 cone, 1 voxel ray)
 };
 
 static const float WRV_REFLECTION_PI = 3.14159265358979323846;

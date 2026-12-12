@@ -149,8 +149,13 @@ void main(uint2 tp : SV_DispatchThreadID)
   // never left that surface.
   float4 cache_point = 0.0;
   if (ssr_weight < 0.99) {
-    WrvTraceSpecularCone(position, normal, reflection_dir, guide.x, g_face_sampler, g_sky, g_env_cube, g_sky_sampler,
-                         radiance, occlusion, hit_distance, cone_hit, cache_point);
+    if (refl_cache.w >= 0.5) {
+      WrvTraceReflectionRay(position, normal, reflection_dir, guide.x, g_face_sampler, g_sky, g_env_cube,
+                            g_sky_sampler, radiance, occlusion, hit_distance, cone_hit, cache_point);
+    } else {
+      WrvTraceSpecularCone(position, normal, reflection_dir, guide.x, g_face_sampler, g_sky, g_env_cube,
+                           g_sky_sampler, radiance, occlusion, hit_distance, cone_hit, cache_point);
+    }
   }
 
   // M3.13: the cone still decides where the ray hits; a matching world-cache texel supplies the colour there instead of

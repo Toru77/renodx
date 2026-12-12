@@ -187,7 +187,7 @@ struct alignas(16) WrvReflectionCb {
   float denoiser[4];      // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w SSR
                           // roughness blur
   float variance[4];      // x threshold, y variance-guided rays enabled, z previous variance mask valid, w unused
-  float cache[4];         // x world cache bound, y strength, z tolerance, w unused
+  float cache[4];         // x world cache bound, y strength, z tolerance, w hit mode (0 cone, 1 voxel ray)
 };
 static_assert(sizeof(WrvReflectionCb) == 256u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
 
@@ -265,6 +265,8 @@ inline float g_refl_miss_fallback = 0.f;
 inline float g_refl_miss_strength = 1.f;
 // 0 Full, 1 Half, 2 Quarter.
 inline float g_refl_trace_resolution = 1.f;
+// M3.20 reflection hit: 0 integrates the M3.1 cone, 1 marches for a sharp hit point instead (default).
+inline float g_refl_hit_mode = 1.f;
 inline float g_refl_max_steps = 64.f;
 inline float g_refl_step_scale = 1.f;
 inline float g_refl_start_offset = 1.5f;

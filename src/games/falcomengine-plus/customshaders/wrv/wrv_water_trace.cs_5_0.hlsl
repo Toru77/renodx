@@ -162,8 +162,13 @@ void main(uint2 p : SV_DispatchThreadID)
   float cone_hit = 0.0;
   float4 cache_point = 0.0;
   if (ssr_weight < 0.99) {
-    WrvTraceSpecularCone(position, normal, reflection_dir, water_roughness, g_face_sampler, g_sky, g_env_cube,
-                         g_linear_sampler, radiance, occlusion, hit_distance, cone_hit, cache_point);
+    if (refl_cache.w >= 0.5) {
+      WrvTraceReflectionRay(position, normal, reflection_dir, water_roughness, g_face_sampler, g_sky, g_env_cube,
+                            g_linear_sampler, radiance, occlusion, hit_distance, cone_hit, cache_point);
+    } else {
+      WrvTraceSpecularCone(position, normal, reflection_dir, water_roughness, g_face_sampler, g_sky, g_env_cube,
+                           g_linear_sampler, radiance, occlusion, hit_distance, cone_hit, cache_point);
+    }
     // With no environment cube cached yet the cb is Sky-only, and the cone fills the sky in proportion to its
     // confidence. Where the capture has not seen that direction the miss would stay black, so water takes the raw sky
     // value there instead.

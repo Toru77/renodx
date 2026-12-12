@@ -11,7 +11,8 @@
 //
 // The cone is the M3.1 specular cone plus the M3.1 miss fallback: the same march and fallback for surfaces and water, so
 // their blur and misses cannot diverge. M3.13 adds the world cache lookup that recolours a cone hit from the WRV panoramic
-// capture of lit screen pixels when a cached world position matches the hit.
+// capture of lit screen pixels when a cached world position matches the hit. M3.20 adds the voxel ray, which returns a
+// sharp hit point instead of integrating a cone and shares the miss fallback with it.
 //
 // Requires wrv_common.hlsli (clipmap constants, aniso face sampling) and wrv_reflection_common.hlsli (b10 and the Falcom
 // angle mapping). The scene matrices are parameters because each caller declares its own cb_scene subset.
@@ -252,6 +253,52 @@ void WrvSampleRememberedSky(float3 direction, Texture2D<float4> sky, SamplerStat
   confidence = saturate(sampled.a);
 }
 
+// M3.1 miss fallback, shared by the cone and the M3.20 voxel ray so their misses cannot diverge: the remaining
+// transmittance takes the mode's fallback. Mode 0 Sky + Env cube, 1 Env cube only, 2 Sky only, 3 Black.
+void WrvReflectionMissFallback(float3 direction, float tuned_roughness, Texture2D<float4> sky,
+                               TextureCube<float4> env_cube, SamplerState sky_sampler, inout float3 radiance,
+                               inout float occlusion) {
+  const uint mode = (uint)refl_miss.x;
+  const float miss_strength = max(refl_miss.y, 0.0);
+  const float remain = 1.0 - occlusion;
+  if (remain <= 1e-3 || mode == 3u) return;
+  const float env_levels = max(refl_miss.w, 1.0);
+  float3 env = 0.0;
+  float env_weight = 0.0;
+  if ((mode == 0u || mode == 1u) && refl_miss.z > 0.0 && refl_miss.w > 0.0) {
+    const float env_mip = saturate(tuned_roughness) * max(env_levels - 1.0, 0.0);
+    const float3 sampled = env_cube.SampleLevel(sky_sampler, float3(1.0, -1.0, -1.0) * direction, env_mip).rgb;
+    if (all(isfinite(sampled))) {
+      env = max(sampled, 0.0);
+      env_weight = 1.0;
+    }
+  }
+  float3 sky_value = 0.0;
+  float sky_confidence = 0.0;
+  if (mode == 0u || mode == 2u) {
+    WrvSampleRememberedSky(direction, sky, sky_sampler, sky_value, sky_confidence);
+  }
+  float3 fallback = 0.0;
+  float fallback_weight = 0.0;
+  if (mode == 0u) {
+    if (env_weight > 0.0) {
+      fallback = lerp(env, sky_value, sky_confidence);
+      fallback_weight = 1.0;
+    } else if (sky_confidence > 0.0) {
+      fallback = sky_value * sky_confidence;
+      fallback_weight = 1.0;
+    }
+  } else if (mode == 1u) {
+    fallback = env;
+    fallback_weight = env_weight;
+  } else {
+    fallback = sky_value * sky_confidence;
+    fallback_weight = sky_confidence > 0.0 ? 1.0 : 0.0;
+  }
+  radiance += remain * fallback * miss_strength;
+  occlusion = saturate(occlusion + remain * fallback_weight * saturate(miss_strength));
+}
+
 // M3.1 specular cone plus the M3.1 miss fallback, shared by the surface cone pass and the water trace. The march starts
 // at P + N * Start Offset * C0 voxel, grows the footprint and step with the cone width and the travelled distance, and
 // stops at Max Distance or Opacity Cutoff; the remaining transmittance takes the Miss Fallback (remembered sky,
@@ -270,8 +317,6 @@ void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir,
 
   const float voxel_c0 = max(wrv_cascade_voxel_size[0].x, 1e-4);
   const float3 origin = position + normal * (max(refl_cone.z, 0.0) * voxel_c0);
-  const float env_face = max(refl_miss.z, 1.0);
-  const float env_levels = max(refl_miss.w, 1.0);
   const float half_angle = WrvReflectionHalfAngle(tuned_roughness);
   const float tan_half = max(tan(max(half_angle, 1e-4)), 1e-4);
   const float max_distance = max(refl_trace.y, 1e-3);
@@ -329,46 +374,102 @@ void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir,
   if (cache_distance <= 0.0 && cache_weight_sum > 1e-6) cache_distance = cache_travel_sum / cache_weight_sum;
   if (cache_distance > 0.0) cache_point = float4(origin + reflection_dir * cache_distance, 1.0);
 
-  // Miss fallback: fill the remaining transmittance. The mode is 0 Sky + Env cube, 1 Env cube only, 2 Sky only, 3 Black.
-  const uint mode = (uint)refl_miss.x;
-  const float miss_strength = max(refl_miss.y, 0.0);
-  const float remain = 1.0 - occlusion;
-  if (remain > 1e-3 && mode != 3u) {
-    float3 env = 0.0;
-    float env_weight = 0.0;
-    if ((mode == 0u || mode == 1u) && refl_miss.z > 0.0 && refl_miss.w > 0.0) {
-      const float env_mip = saturate(tuned_roughness) * max(env_levels - 1.0, 0.0);
-      const float3 sampled = env_cube.SampleLevel(sky_sampler, float3(1.0, -1.0, -1.0) * reflection_dir, env_mip).rgb;
-      if (all(isfinite(sampled))) {
-        env = max(sampled, 0.0);
-        env_weight = 1.0;
-      }
-    }
-    float3 sky_value = 0.0;
-    float sky_confidence = 0.0;
-    if (mode == 0u || mode == 2u) {
-      WrvSampleRememberedSky(reflection_dir, sky, sky_sampler, sky_value, sky_confidence);
-    }
-    float3 fallback = 0.0;
-    float fallback_weight = 0.0;
-    if (mode == 0u) {
-      if (env_weight > 0.0) {
-        fallback = lerp(env, sky_value, sky_confidence);
-        fallback_weight = 1.0;
-      } else if (sky_confidence > 0.0) {
-        fallback = sky_value * sky_confidence;
-        fallback_weight = 1.0;
-      }
-    } else if (mode == 1u) {
-      fallback = env;
-      fallback_weight = env_weight;
+  WrvReflectionMissFallback(reflection_dir, tuned_roughness, sky, env_cube, sky_sampler, radiance, occlusion);
+}
+
+// M3.20 voxel ray: the reflection's hit point only. The march walks the finest cascade containing each sample, skips
+// empty space on a coarse mip and descends to mip 0 where the volume is occupied, so a hit is a mip-0 sample at half
+// coverage that is clear of the reflecting surface, bisected to the crossing. The colour is the voxel face there,
+// blurred only by the roughness footprint, and it does not integrate anything: reflections stay as sharp as the grid
+// allows and the world cache or the miss fallback supplies the rest.
+static const uint kWrvReflRaySteps = 128u;
+static const uint kWrvReflRayBisections = 4u;
+static const float kWrvReflRayEmpty = 0.02;
+static const float kWrvReflRayHit = 0.5;
+
+void WrvTraceReflectionRay(float3 position, float3 normal, float3 dir, float tuned_roughness,
+                           SamplerState face_sampler, Texture2D<float4> sky, TextureCube<float4> env_cube,
+                           SamplerState sky_sampler, out float3 radiance, out float occlusion, out float hit_distance,
+                           out float cone_hit, out float4 cache_point) {
+  radiance = 0.0;
+  occlusion = 0.0;
+  hit_distance = 0.0;
+  cone_hit = 0.0;
+  cache_point = 0.0;
+
+  const float voxel_c0 = max(wrv_cascade_voxel_size[0].x, 1e-4);
+  const float3 origin = position + normal * (max(refl_cone.z, 0.0) * voxel_c0);
+  const float max_distance = max(refl_trace.y, 1e-3);
+  const float tan_half = max(tan(WrvReflectionRoughnessHalfAngle(tuned_roughness)), 1e-4);
+
+  float travel = max(0.5 * voxel_c0, 1e-3);
+  float previous_travel = travel;
+  uint mip = 2u;
+  bool hit = false;
+  float hit_voxel = voxel_c0;
+  [loop]
+  for (uint step = 0u; step < kWrvReflRaySteps; ++step) {
+    if (travel > max_distance) break;
+    const float3 pos = origin + dir * travel;
+    uint cascade = 0u;
+    int3 window = int3(0, 0, 0);
+    if (!WrvSelectCascade(pos, cascade, window)) break;
+    const float voxel = max(wrv_cascade_voxel_size[cascade].x, 1e-4);
+    const float coverage = WrvSampleAnisoCascade(pos, cascade, dir, (float)mip, 0.0, face_sampler).a;
+    if (coverage < kWrvReflRayEmpty) {
+      // Nothing in the coarse texel: skip its span and coarsen so the ray covers the empty space in few steps.
+      previous_travel = travel;
+      travel += 0.5 * voxel * (float)(1u << mip);
+      mip = min(mip + 1u, 3u);
+    } else if (mip > 0u) {
+      // Something in the coarse texel: refine without advancing, so the ray cannot step over it.
+      mip -= 1u;
+    } else if (coverage >= kWrvReflRayHit
+        && (dot(pos - position, normal) >= voxel || travel >= 3.0 * voxel)) {
+      hit = true;
+      hit_voxel = voxel;
+      break;
     } else {
-      fallback = sky_value * sky_confidence;
-      fallback_weight = sky_confidence > 0.0 ? 1.0 : 0.0;
+      // Occupied at mip 0 but short of a hit, or still on the reflecting surface: advance half a voxel.
+      previous_travel = travel;
+      travel += 0.5 * voxel;
     }
-    radiance += remain * fallback * miss_strength;
-    occlusion = saturate(occlusion + remain * fallback_weight * saturate(miss_strength));
   }
+
+  if (!hit) {
+    WrvReflectionMissFallback(dir, tuned_roughness, sky, env_cube, sky_sampler, radiance, occlusion);
+    return;
+  }
+
+  // The crossing into occupied space lies between the last advance and the mip-0 hit; bisect it so the hit point and
+  // its cache position do not snap to a step that skipped half a texel.
+  float crossing_lo = previous_travel;
+  float crossing_hi = travel;
+  [unroll]
+  for (uint bisection = 0u; bisection < kWrvReflRayBisections; ++bisection) {
+    const float mid = 0.5 * (crossing_lo + crossing_hi);
+    const float3 pos = origin + dir * mid;
+    uint cascade = 0u;
+    int3 window = int3(0, 0, 0);
+    const float coverage = WrvSelectCascade(pos, cascade, window)
+        ? WrvSampleAnisoCascade(pos, cascade, dir, 0.0, 0.0, face_sampler).a
+        : 0.0;
+    if (coverage >= kWrvReflRayHit) {
+      crossing_hi = mid;
+    } else {
+      crossing_lo = mid;
+    }
+  }
+
+  const float3 hit_pos = origin + dir * crossing_hi;
+  const float footprint = max(2.0 * tan_half * crossing_hi, hit_voxel);
+  uint hit_cascade = 0u;
+  bool hit_in_bounds = false;
+  radiance = WrvSampleAnisoFaces(hit_pos, dir, footprint, 1.0, face_sampler, hit_cascade, hit_in_bounds).rgb;
+  hit_distance = crossing_hi;
+  cache_point = float4(hit_pos, 1.0);
+  occlusion = 1.0;
+  cone_hit = 1.0;
 }
 
 // M3.13 world cache lookup: the cone decides where the reflected ray hits and hands over a hit point clear of the

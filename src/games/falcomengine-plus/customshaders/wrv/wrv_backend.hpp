@@ -4707,6 +4707,7 @@ inline void FillReflectionSettings(WrvReflectionCb& cb) {
   cb.cache[0] = g_refl_cache >= 0.5f ? 1.f : 0.f;
   cb.cache[1] = std::clamp(g_refl_cache_strength, 0.f, 1.f);
   cb.cache[2] = std::clamp(g_refl_cache_tolerance, 0.25f, 4.f);
+  cb.cache[3] = g_refl_hit_mode >= 0.5f ? 1.f : 0.f;
 }
 
 // M3.1 reflections: guide -> cone -> resolve. Returns the full-resolution history colour the lighting shaders read at
