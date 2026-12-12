@@ -379,8 +379,11 @@ bool WrvReflCacheLookup(float3 origin, float3 dir, float hit_distance, float con
   // footprint the colour is blurred by.
   const float texel_world = length_to_hit * 2.0 / max((float)position_size, 1.0);
   const float cone_width = 2.0 * tan(max(cone_half_angle, 0.0)) * hit_distance;
+  // A very rough cone's width is too coarse to prove a cache texel belongs to the same surface, so the tolerance's width
+  // term caps at 0.1 of the hit distance; the colour lod below keeps the uncapped width.
   const float tolerance = max(refl_cache.z, 0.01)
-      * max(max(cone_width, 2.0 * texel_world), max(wrv_cascade_voxel_size[0].x, 1e-4));
+      * max(max(min(cone_width, 0.1 * hit_distance), 2.0 * texel_world),
+            max(wrv_cascade_voxel_size[0].x, 1e-4));
   const float position_weight =
       cached.w > 0.0 ? 1.0 - smoothstep(tolerance, 2.0 * tolerance, length(cached.xyz - hit)) : 0.0;
   weight = saturate(cached.w * 2.0) * position_weight * max(refl_cache.y, 0.0);

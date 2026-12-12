@@ -15,6 +15,9 @@
 #include "wrv_common.hlsli"
 #include "wrv_reflection_common.hlsli"
 
+// Safety cap so two mirror-like surfaces cannot build up through the cache's memory.
+static const float kWrvReflCacheMaxValue = 64.0;
+
 Texture2D<float4> g_color : register(t0);
 Texture2D<float> g_depth : register(t1);
 Texture2D<uint4> g_mrt0 : register(t2);
@@ -84,6 +87,7 @@ void main(uint3 tid : SV_DispatchThreadID)
       world = world_h.xyz / max(world_h.w, 1e-6);
       const uint2 color_px = min((uint2)(uv * float2(color_w, color_h)), uint2(color_w, color_h) - 1u);
       colour = g_color.Load(int3(color_px, 0)).rgb;
+      colour *= min(1.0, kWrvReflCacheMaxValue / max(max(colour.r, max(colour.g, colour.b)), 1e-6));
       sampled = all(isfinite(world)) && all(isfinite(colour));
     }
   }

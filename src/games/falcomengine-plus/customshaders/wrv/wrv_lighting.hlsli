@@ -47,6 +47,15 @@ float3 WrvSpecularReflection(float3 game_sample, float2 uv, Texture2D<float4> sp
   return lerp(game_sample, spec.rgb * shader_injection_data.wrv_refl_intensity, saturate(spec.a));
 }
 
+// M3.14: the game scales every reflection sample by lerp(L^p, 1, k) with p = 10 - 9 * gloss, which was built for SDR
+// environment cubes where L <= 1. WRV reflections are HDR (SSR and the M3.13 world cache carry scene colour), so L is
+// clamped at 1 while they are bound; otherwise the weight runs away and breaks the game's auto exposure. With WRV
+// unbound the dot is returned unchanged, keeping vanilla and DynCube-only paths bit-identical.
+float WrvGameReflectionLuminance(float3 reflection) {
+  const float luminance = dot(reflection, float3(0.298999995, 0.587000012, 0.114));
+  return shader_injection_data.wrv_spec_bound >= 0.5f ? min(luminance, 1.0) : luminance;
+}
+
 // M3.2: WRV traces its own screen-space reflections, so the game's SSR layer must not be added on top of them. Returns the
 // share of the game's SSR blend that survives at this pixel: 1 while wrv_spec_bound is cone-only (1), and otherwise the
 // part of the pixel t52 does not cover, so a WRV miss still shows the game's SSR.

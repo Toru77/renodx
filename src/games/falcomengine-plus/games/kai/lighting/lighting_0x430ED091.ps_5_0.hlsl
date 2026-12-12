@@ -1794,7 +1794,7 @@ void main(
     r7.w = r16.x * r6.x;
     r21.xyz = r0.xyz * r20.xyz + -r0.xyz;
     r21.xyz = r7.www * r21.xyz + r0.xyz;
-    r7.w = dot(r20.xyz, float3(0.298999995,0.587000012,0.114));
+    r7.w = WrvGameReflectionLuminance(r20.xyz);
     r13.y = r16.y * -9 + 10;
     r7.w = log2(r7.w);
     r7.w = r13.y * r7.w;
