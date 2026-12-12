@@ -11,16 +11,20 @@
 // target identified yet).
 //
 // Root signature (created in guides.hpp), 6 root parameters:
-//   b0: 16 root constants: uint4 p + float4 m0/m1/m2
+//   b0: 20 root constants: uint4 p + float4 m0/m1/m2/v
 //       p.x = width, p.y = height
 //       p.z = flags:
 //             bit0 = transform normals world->view with m0..m2
 //             bit1 = roughness from material bits (else constant)
 //             bit2 = material field select (0 = .y 7-bit field, 1 = .z)
-//             bit3 = reserved
+//             bit3 = roughness = 1 - gloss from the packed normal word's low byte
+//                    (overrides bit1)
 //             bit4 = invert (roughness = 1 - field/127)
+//             bit5 = environment-BRDF specular albedo from the view ray
 //       p.w = constant roughness in milliunits (p.w / 1000)
 //   m0..m2 = world->view matrix rows (Streamline matrix helper convention)
+//   v.x = tan(fovY / 2) * aspect, v.y = signed tan(fovY / 2); both zero means the
+//         camera is unknown and bit5 falls back to V = view forward
 //   t0: root SRV = packed normal bits (r32_uint G-buffer target)
 //   t1: root SRV = material bits (r8g8b8a8_uint G-buffer target)
 //   t2: root SRV = albedo (r8g8b8a8_srgb G-buffer target, linearized on read)
@@ -41,6 +45,7 @@ cbuffer Params : register(b0)
     float4 m0;
     float4 m1;
     float4 m2;
+    float4 v;
 };
 
 [numthreads(8, 8, 1)]
@@ -69,7 +74,13 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     float roughness;
-    if ((p.z & 2u) != 0u)
+    if ((p.z & 8u) != 0u)
+    {
+        // The game's reflection gloss is the low byte of the packed normal word
+        // (lobe alpha = (1 - gloss)^2); DLSS-RR wants linear roughness.
+        roughness = 1.0f - float(packed & 255u) * (1.0f / 255.0f);
+    }
+    else if ((p.z & 2u) != 0u)
     {
         // Candidate 7-bit gloss/spec term from the material target (live
         // verified: exact field and inversion are picked interactively).
@@ -92,9 +103,32 @@ void main(uint3 id : SV_DispatchThreadID)
     const float3 albedo = saturate(g_albedo.Load(int3(int2(id.xy), 0)).rgb);
     g_albedo_out[id.xy] = float4(albedo, 1.0f);
 
-    // Approximate specular albedo from the linearized sRGB albedo: dielectric
-    // floor plus a squared-albedo term (the game's own F0 estimate used the
-    // same albedo^2 shape against a 0.04 base).
-    const float3 specular = saturate(0.04f + albedo * albedo * 0.5f);
+    // Specular albedo. Default: dielectric floor plus a squared-albedo term (the
+    // game's own F0 estimate used the same albedo^2 shape against a 0.04 base).
+    // With bit5: DLSS-RR wants the environment-BRDF pre-integrated reflectance,
+    // which depends on roughness and n dot v, so evaluate Karis' analytic fit.
+    float3 specular;
+    if ((p.z & 32u) != 0u)
+    {
+        const float2 ndc = float2(
+            2.0f * (float(id.x) + 0.5f) / float(p.x) - 1.0f,
+            1.0f - 2.0f * (float(id.y) + 0.5f) / float(p.y));
+        const float3 dir = (v.x != 0.0f)
+                               ? normalize(float3(ndc.x * v.x, ndc.y * v.y, 1.0f))
+                               : float3(0.0f, 0.0f, 1.0f);
+        // abs() makes n dot v independent of the view-space forward sign convention.
+        const float n_dot_v = max(abs(dot(n, dir)), 1e-4f);
+        const float3 f0 = saturate(0.04f + albedo * albedo * 0.5f);
+        const float4 c0 = float4(-1.0f, -0.0275f, -0.572f, 0.022f);
+        const float4 c1 = float4(1.0f, 0.0425f, 1.04f, -0.04f);
+        const float4 r = roughness * c0 + c1;
+        const float a004 = min(r.x * r.x, exp2(-9.28f * n_dot_v)) * r.x + r.y;
+        const float2 ab = float2(-1.04f, 1.04f) * a004 + r.zw;
+        specular = saturate(f0 * ab.x + ab.y);
+    }
+    else
+    {
+        specular = saturate(0.04f + albedo * albedo * 0.5f);
+    }
     g_spec[id.xy] = float4(specular, 1.0f);
 }

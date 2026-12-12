@@ -57,6 +57,10 @@ namespace guides {
 // the mod's single RR switch.
 inline std::atomic<bool> enabled = false;
 
+// Driven by the overlay's "Accurate reflection guides" switch: feed RR the
+// game's real reflection gloss and a view-dependent specular albedo.
+inline std::atomic<bool> accurate_reflections{false};
+
 // ---------------------------------------------------------------------------
 // diagnostic logging
 //
@@ -498,7 +502,7 @@ inline bool EnsureGuidePipeline(ID3D12Device* device) {
   params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   params[0].Constants.ShaderRegister = 0;
   params[0].Constants.RegisterSpace = 0;
-  params[0].Constants.Num32BitValues = 16;
+  params[0].Constants.Num32BitValues = 20;
   params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
   params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   params[1].DescriptorTable.NumDescriptorRanges = 2;
@@ -583,7 +587,8 @@ inline D3D12_RESOURCE_BARRIER TransitionBarrier(
 // resources, or a not-ready result so placeholders stay in charge.
 inline ReadyGuides PrepareEvaluate(
     ID3D12Device* device, ID3D12GraphicsCommandList* cmd_list, uint32_t width,
-    uint32_t height, const float world_to_view_rows[3][4]) {
+    uint32_t height, const float world_to_view_rows[3][4],
+    const float view_ray_scale[2]) {
   ReadyGuides ready{};
   const bool diag = DiagGuidesEnabled();
   // Serialise against the capture callback: it mutates the three captured
@@ -629,10 +634,15 @@ inline ReadyGuides PrepareEvaluate(
 
   // Fixed guide configuration: view-space normals (bit0) and material.z as the
   // roughness field (bits1+2), with roughness = 1 - field/127 (bit4; the writer
-  // fields are gloss-like).
+  // fields are gloss-like). Accurate reflections instead take the gloss from the
+  // packed normal byte (bit3) and the environment-BRDF specular albedo (bit5).
   uint32_t flags = 1u;
-  if (material != 0) flags |= 2u | 4u;
-  flags |= 16u;
+  if (accurate_reflections.load()) {
+    flags |= 8u | 32u;
+  } else {
+    if (material != 0) flags |= 2u | 4u;
+    flags |= 16u;
+  }
 
   const D3D12_RESOURCE_STATES srv_state = static_cast<D3D12_RESOURCE_STATES>(
       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
@@ -694,6 +704,8 @@ inline ReadyGuides PrepareEvaluate(
   };
   cmd_list->SetComputeRoot32BitConstants(0, 4, params, 0);
   cmd_list->SetComputeRoot32BitConstants(0, 12, world_to_view_rows, 4);
+  const float ray_scale[4] = {view_ray_scale[0], view_ray_scale[1], 0.f, 0.f};
+  cmd_list->SetComputeRoot32BitConstants(0, 4, ray_scale, 16);
   ID3D12DescriptorHeap* heaps[1] = {guide_pass.heap};
   cmd_list->SetDescriptorHeaps(1, heaps);
   D3D12_GPU_DESCRIPTOR_HANDLE table =

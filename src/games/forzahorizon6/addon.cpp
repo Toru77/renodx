@@ -87,6 +87,7 @@ std::atomic<reshade::api::device*> rr_device = nullptr;
 float rr_enable_setting = 0.f;
 float rr_preset_setting = 2.f;
 float rr_debug_log_setting = 0.f;
+float rr_accurate_reflection_guides_setting = 0.f;
 float rr_responsivity_setting = 0.f;
 float rr_responsivity_auto_setting = 0.f;
 
@@ -862,6 +863,17 @@ renodx::utils::settings::Settings settings = {
       .is_visible = &IsNvidiaRrVisible,
     },
     new renodx::utils::settings::Setting{
+      .key = "RrAccurateReflectionGuides",
+      .binding = &rr_accurate_reflection_guides_setting,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .label = "Accurate reflection guides",
+      .section = "DLSS Ray Reconstruction",
+      .tooltip = "Feeds Ray Reconstruction the game's real reflection gloss (from the packed normal G-buffer) and a view-dependent specular albedo instead of approximations. Toggle to compare reflection sharpness.",
+      .on_change_value = [](float, float value) { guides::accurate_reflections.store(value != 0.f); },
+      .is_visible = &IsNvidiaRrVisible,
+    },
+    new renodx::utils::settings::Setting{
       .key = "RrHighGiNotice",
       .value_type = renodx::utils::settings::SettingValueType::TEXT,
       .label = "Ray Traced Global Illumination at Medium or High enables the raw-signal denoiser bypasses.",
@@ -1248,6 +1260,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
   if (fdw_reason == DLL_PROCESS_ATTACH) {
     guides::SetDiagnostics(rr_debug_log_setting != 0.f);
+    guides::accurate_reflections.store(rr_accurate_reflection_guides_setting != 0.f);
     const int preset_index = std::clamp(static_cast<int>(rr_preset_setting), 0, 2);
     sl_rr::SetRrPreset(kRrPresetValues[preset_index]);
     ApplyRrState();

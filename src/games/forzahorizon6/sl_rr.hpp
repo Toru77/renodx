@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <numbers>
 #include <string>
 #include <vector>
 
@@ -832,10 +833,28 @@ inline sl::Result HookedSlEvaluateFeature(
       world_to_view_rows[row][2] = world_to_view[row].z;
       world_to_view_rows[row][3] = world_to_view[row].w;
     }
+    // View-space ray scale for the specular-albedo guide: tan(fovY/2) per axis.
+    // Both zero tells the shader the camera is unknown.
+    float view_ray_scale[2] = {};
+    if (std::isfinite(constants.cameraFOV) && constants.cameraFOV > 0.f
+        && constants.cameraFOV < std::numbers::pi_v<float>
+        && std::isfinite(constants.cameraAspectRatio)
+        && constants.cameraAspectRatio > 0.f) {
+      float tan_half_fov_y = std::tan(constants.cameraFOV * 0.5f);
+      const float tan_half_fov_x = tan_half_fov_y * constants.cameraAspectRatio;
+      // view_to_world[1] already holds the derived view-space up, cross(fwd, right).
+      // A zero cameraUp gives a zero dot and never flips.
+      const float up_dot = view_to_world[1].x * constants.cameraUp.x
+                           + view_to_world[1].y * constants.cameraUp.y
+                           + view_to_world[1].z * constants.cameraUp.z;
+      if (up_dot < 0.f) tan_half_fov_y = -tan_half_fov_y;
+      view_ray_scale[0] = tan_half_fov_x;
+      view_ray_scale[1] = tan_half_fov_y;
+    }
     const guides::ReadyGuides real_guides = guides::PrepareEvaluate(
         reinterpret_cast<ID3D12Device*>(device),
         reinterpret_cast<ID3D12GraphicsCommandList*>(cmd), input_width,
-        input_height, world_to_view_rows);
+        input_height, world_to_view_rows, view_ray_scale);
 
     sl::ViewportHandle viewport(0u);
     if (inputs != nullptr) {
