@@ -1,17 +1,24 @@
 #pragma once
 
-// Runtime-compiled geometry shaders for the WRV voxelizer.
+// Runtime-compiled geometry shaders for the WRV voxelizer and the M3.22 reflection probe.
 //
-// The game's VS keeps producing SV_Position in whatever clip space its draw uses; both shaders take that as the only
-// input and fan a triangle out to the WRV clipmap in voxel space. `[instance(8)]` fans out over the eight possible
-// cascades (presets use six to eight, Custom one to eight, and instances past cascade_count return immediately). The
-// light-view variant reads world position through the identity cb_shadow binding, exactly like CubeFanoutGS
-// (extended_shadows_diag.hpp:1009-1033); the camera variant homogeneously unprojects cb_scene.viewProjInv_g without
-// dividing by clip_pos.w, exactly like CubeFanoutCameraGS (extended_shadows_diag.hpp:1042-1074), so walls straddling the
-// near plane stay exact.
+// The game's VS keeps producing SV_Position in whatever clip space its draw uses; every shader here takes that as the only
+// input and derives the world triangle from it. The light-view variant reads world position through the identity
+// cb_shadow binding, exactly like CubeFanoutGS (extended_shadows_diag.hpp:1009-1033); the camera variant homogeneously
+// unprojects cb_scene.viewProjInv_g without dividing by clip_pos.w, exactly like CubeFanoutCameraGS
+// (extended_shadows_diag.hpp:1042-1074), so walls straddling the near plane stay exact. Both derivations are shared by the
+// voxel GS entry points and the probe GS entry points.
 //
-// The b11 WrvClipmap layout is duplicated from wrv_common.hlsli because D3DCompile runs on these strings with no include
-// path; keep them identical. Only the fields the projection needs are read here.
+// The voxelizer fans a triangle out to the WRV clipmap in voxel space: `[instance(8)]` covers the eight possible cascades
+// (presets use six to eight, Custom one to eight, and instances past cascade_count return immediately).
+//
+// The probe entry points (`[instance(6)]`, one instance per cube face) transform the world triangle into the target probe's
+// face basis and emit a perspective clip position whose w is the distance along the face axis. Hardware clipping then
+// rejects the part behind the face and clips the sides, so the face texel grid is exactly the direction that points at it.
+//
+// The b11 WrvClipmap and b9 WrvProbe layouts are duplicated from wrv_common.hlsli and wrv_types.hpp because D3DCompile
+// runs on these strings with no include path; keep them identical. The probe face basis is duplicated from
+// wrv_reflection_probe.hlsli for the same reason.
 
 #include <cstddef>
 
@@ -41,6 +48,13 @@ cbuffer WrvCameraScene : register(b2)
   float4x4 wrv_view_proj_inv : packoffset(c20);
 };
 
+cbuffer WrvProbe : register(b9)
+{
+  float4 wrv_probe_front_centre;
+  float4 wrv_probe_back_centre;
+  float4 wrv_probe_params;
+};
+
 struct WrvVoxelInput
 {
   float4 position : SV_Position;
@@ -52,6 +66,32 @@ struct WrvVoxelOutput
   nointerpolation float4 plane : TEXCOORD0;
   nointerpolation float4 world : TEXCOORD1;  // xyz triangle centroid, w = 1 for a shadow caster
 };
+
+// Shadow draw: SV_Position already is world position through the identity cb_shadow, so the corners are divided by w.
+bool WrvShadowWorldTriangle(float4 clip[3], inout float3 world[3])
+{
+  [unroll]
+  for (uint corner = 0u; corner < 3u; ++corner)
+  {
+    if (abs(clip[corner].w) <= 1e-4) return false;
+    world[corner] = clip[corner].xyz / clip[corner].w;
+  }
+  return true;
+}
+
+// Camera draw: homogeneous unprojection, no division by clip_pos.w (a wall straddling the near plane stays exact).
+bool WrvCameraWorldTriangle(float4 clip[3], inout float3 world[3])
+{
+  [unroll]
+  for (uint corner = 0u; corner < 3u; ++corner)
+  {
+    if (!all(isfinite(clip[corner]))) return false;
+    const float4 world_h = mul(clip[corner], wrv_view_proj_inv);
+    if (!all(isfinite(world_h)) || abs(world_h.w) <= 1e-4) return false;
+    world[corner] = world_h.xyz / world_h.w;
+  }
+  return true;
+}
 
 // Projects one world-space triangle into cascade `cascade`. Returns without emitting when the triangle is degenerate,
 // faces a different dominant axis slice, or lies wholly outside the plane after the half-texel bloat. `is_shadow` rides
@@ -167,16 +207,9 @@ void EmitCascade(float3 world[3], uint cascade, bool is_shadow, inout TriangleSt
 void WrvVoxelizeShadowGS(triangle WrvVoxelInput input[3], uint instance : SV_GSInstanceID,
                          inout TriangleStream<WrvVoxelOutput> stream)
 {
-  float3 world[3];
-  [unroll]
-  for (uint corner = 0u; corner < 3u; ++corner)
-  {
-    if (abs(input[corner].position.w) <= 1e-4)
-    {
-      return;
-    }
-    world[corner] = input[corner].position.xyz / input[corner].position.w;
-  }
+  float4 clip[3] = {input[0].position, input[1].position, input[2].position};
+  float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)};
+  if (!WrvShadowWorldTriangle(clip, world)) return;
   EmitCascade(world, instance, true, stream);
 }
 
@@ -186,23 +219,106 @@ void WrvVoxelizeCameraGS(triangle WrvVoxelInput input[3], uint instance : SV_GSI
                          inout TriangleStream<WrvVoxelOutput> stream)
 {
   // Unconditionally initialized: fxc rejects a partially written array before the early returns above.
+  float4 clip[3] = {input[0].position, input[1].position, input[2].position};
   float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)};
+  if (!WrvCameraWorldTriangle(clip, world)) return;
+  EmitCascade(world, instance, false, stream);
+}
+
+struct WrvProbeOutput
+{
+  float4 position : SV_Position;
+  nointerpolation uint face : TEXCOORD0;
+  float3 world : TEXCOORD1;
+  float3 normal : TEXCOORD2;
+};
+
+// Probe cube face basis, identical to wrv_reflection_probe.hlsli: forward is the face axis, u grows to the right and v
+// grows downward in that face's texels.
+static const float3 kWrvProbeFaceForward[6] = {
+    float3(1.0, 0.0, 0.0), float3(-1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0),
+    float3(0.0, -1.0, 0.0), float3(0.0, 0.0, 1.0), float3(0.0, 0.0, -1.0)};
+static const float3 kWrvProbeFaceU[6] = {
+    float3(0.0, 0.0, -1.0), float3(0.0, 0.0, 1.0), float3(1.0, 0.0, 0.0),
+    float3(1.0, 0.0, 0.0), float3(1.0, 0.0, 0.0), float3(-1.0, 0.0, 0.0)};
+static const float3 kWrvProbeFaceV[6] = {
+    float3(0.0, -1.0, 0.0), float3(0.0, -1.0, 0.0), float3(0.0, 0.0, 1.0),
+    float3(0.0, 0.0, -1.0), float3(0.0, -1.0, 0.0), float3(0.0, -1.0, 0.0)};
+
+// Projects one world-space triangle onto probe face `face`. Everything past the capture range is skipped, as is a triangle
+// wholly outside one face plane, so the replay never rasterizes geometry the face cannot hold.
+void EmitProbeFace(float3 world[3], uint face, inout TriangleStream<WrvProbeOutput> stream)
+{
+  if (face >= 6u) return;
+  const float4 centre = wrv_probe_params.z >= 0.5 ? wrv_probe_back_centre : wrv_probe_front_centre;
+  const float range = wrv_probe_params.x;
+  // A triangle whose corners all lie far away can still pass within range of the centre, so the cull measures the distance
+  // to its bounding box instead of to its corners.
+  const float3 box_min = min(min(world[0], world[1]), world[2]);
+  const float3 box_max = max(max(world[0], world[1]), world[2]);
+  const float3 to_box = max(box_min - centre.xyz, 0.0) + max(centre.xyz - box_max, 0.0);
+  if (dot(to_box, to_box) > range * range) return;
+
+  float3 normal = cross(world[1] - world[0], world[2] - world[0]);
+  if (dot(normal, normal) < 1e-12) return;
+  normal = normalize(normal);
+  // The stored normal always faces the probe centre so a reader can shade it against its own view direction.
+  if (dot(normal, centre.xyz - (world[0] + world[1] + world[2]) * (1.0 / 3.0)) < 0.0)
+  {
+    normal = -normal;
+  }
+
+  float4 clip[3];
   [unroll]
   for (uint corner = 0u; corner < 3u; ++corner)
   {
-    const float4 clip_pos = input[corner].position;
-    if (!all(isfinite(clip_pos)))
-    {
-      return;
-    }
-    const float4 world_h = mul(clip_pos, wrv_view_proj_inv);
-    if (!all(isfinite(world_h)) || abs(world_h.w) <= 1e-4)
-    {
-      return;
-    }
-    world[corner] = world_h.xyz / world_h.w;
+    const float3 offset = world[corner] - centre.xyz;
+    const float depth = dot(offset, kWrvProbeFaceForward[face]);
+    clip[corner] = float4(dot(offset, kWrvProbeFaceU[face]), -dot(offset, kWrvProbeFaceV[face]), 0.5 * depth, depth);
   }
-  EmitCascade(world, instance, false, stream);
+  if (clip[0].w <= 0.0 && clip[1].w <= 0.0 && clip[2].w <= 0.0) return;
+  // Homogeneous side planes: all three corners outside one of them means the whole face of the triangle is clipped away.
+  if ((clip[0].x > clip[0].w && clip[1].x > clip[1].w && clip[2].x > clip[2].w)
+      || (-clip[0].x > clip[0].w && -clip[1].x > clip[1].w && -clip[2].x > clip[2].w)
+      || (clip[0].y > clip[0].w && clip[1].y > clip[1].w && clip[2].y > clip[2].w)
+      || (-clip[0].y > clip[0].w && -clip[1].y > clip[1].w && -clip[2].y > clip[2].w))
+  {
+    return;
+  }
+
+  WrvProbeOutput output;
+  output.face = face;
+  output.normal = normal;
+  [unroll]
+  for (uint emit_corner = 0u; emit_corner < 3u; ++emit_corner)
+  {
+    output.position = clip[emit_corner];
+    output.world = world[emit_corner];
+    stream.Append(output);
+  }
+  stream.RestartStrip();
+}
+
+[instance(6)]
+[maxvertexcount(3)]
+void WrvProbeShadowGS(triangle WrvVoxelInput input[3], uint instance : SV_GSInstanceID,
+                      inout TriangleStream<WrvProbeOutput> stream)
+{
+  float4 clip[3] = {input[0].position, input[1].position, input[2].position};
+  float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)};
+  if (!WrvShadowWorldTriangle(clip, world)) return;
+  EmitProbeFace(world, instance, stream);
+}
+
+[instance(6)]
+[maxvertexcount(3)]
+void WrvProbeCameraGS(triangle WrvVoxelInput input[3], uint instance : SV_GSInstanceID,
+                      inout TriangleStream<WrvProbeOutput> stream)
+{
+  float4 clip[3] = {input[0].position, input[1].position, input[2].position};
+  float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)};
+  if (!WrvCameraWorldTriangle(clip, world)) return;
+  EmitProbeFace(world, instance, stream);
 }
 )hlsl";
 

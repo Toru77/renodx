@@ -76,6 +76,11 @@ inline constexpr uint64_t kIndirectTriangleEstimate = 6000u;
 inline constexpr size_t kMaxCapturedEpochEntries = 8192u;
 // M2.6 foliage caster learning: both the foliage and the solid draw-identity sets clear on overflow instead of growing.
 inline constexpr size_t kMaxFoliagePairEntries = 8192u;
+// M3.22 reflection probe fill: fixed per-frame triangle and indirect caps (the probe has no Custom tier to tune them) and
+// the frame cap that ends a fill the capture can never make quiet.
+inline constexpr uint64_t kProbeTrianglesPerFrame = 300000u;
+inline constexpr uint32_t kProbeIndirectPerFrame = 16u;
+inline constexpr uint64_t kProbeFillMaxFrames = 90u;
 
 struct WrvBackendState {
   uint32_t tier = 0u;
@@ -355,6 +360,42 @@ struct WrvBackendState {
   uint64_t refl_cache_bytes = 0u;
   uint64_t refl_cache_frame = std::numeric_limits<uint64_t>::max();
   std::string refl_cache_reason = "not run";
+
+  // M3.22 reflection probe: two six-face R32_UINT depth cubes (front = the valid one, back = the fill target) captured by
+  // replaying the voxelizer's static draws through a probe geometry/pixel shader pair, plus the R8_UNORM dummy render
+  // target their viewport needs. front/back swap when a fill completes, so a probe is never read while it is being built.
+  std::array<ID3D11Texture2D*, 2> probe_tex = {};
+  std::array<ID3D11ShaderResourceView*, 2> probe_srv = {};
+  std::array<ID3D11UnorderedAccessView*, 2> probe_uav = {};
+  ID3D11Texture2D* probe_dummy_tex = nullptr;
+  ID3D11RenderTargetView* probe_dummy_rtv = nullptr;
+  ID3D11Buffer* probe_cb = nullptr;
+  ID3D11GeometryShader* probe_shadow_gs = nullptr;
+  ID3D11GeometryShader* probe_camera_gs = nullptr;
+  ID3D11PixelShader* probe_ps = nullptr;
+  ID3D11ComputeShader* probe_seed_cs = nullptr;
+  uint32_t probe_resolution = 0u;
+  float probe_range = 0.f;
+  std::array<float, 3> probe_front_centre = {};
+  std::array<float, 3> probe_back_centre = {};
+  bool probe_front_valid = false;
+  bool probe_fill_active = false;
+  uint64_t probe_fill_start_frame = 0u;
+  uint32_t probe_generation = 0u;
+  uint32_t probe_front_generation = 0u;
+  uint32_t probe_back_generation = 0u;
+  uint32_t probe_swaps = 0u;
+  uint32_t probe_target = 0u;
+  uint64_t probe_bytes = 0u;
+  std::string probe_reason = "off";
+  // Key -> generation of the probe it was replayed into. A draw whose key already holds the current target's generation is
+  // skipped, so a fill visits each caster once even when the game draws it every frame.
+  std::unordered_map<uint64_t, uint32_t> probe_captured_generation = {};
+  uint32_t probe_frame_captures = 0u;
+  uint32_t probe_frame_deferred = 0u;
+  uint32_t probe_frame_indirect = 0u;
+  uint64_t probe_frame_triangles = 0u;
+  uint64_t probe_total_captures = 0u;
 
   // Constant buffers and pipelines.
   ID3D11Buffer* clipmap_cb = nullptr;
@@ -1114,6 +1155,26 @@ inline void ReleaseReflectionCache(WrvBackendState& state) {
   state.refl_cache_frame = std::numeric_limits<uint64_t>::max();
 }
 
+// M3.22: releases both reflection probes, their dummy render target and the per-key capture record. The probe shaders and
+// its constant buffer are part of the shared pipeline and are released with every other WRV pipeline object.
+inline void ReleaseReflectionProbe(WrvBackendState& state) {
+  for (uint32_t probe = 0u; probe < 2u; ++probe) {
+    ReleaseCom(state.probe_uav[probe]);
+    ReleaseCom(state.probe_srv[probe]);
+    ReleaseCom(state.probe_tex[probe]);
+  }
+  ReleaseCom(state.probe_dummy_rtv);
+  ReleaseCom(state.probe_dummy_tex);
+  state.vram_bytes = state.vram_bytes >= state.probe_bytes ? state.vram_bytes - state.probe_bytes : 0u;
+  state.probe_bytes = 0u;
+  state.probe_resolution = 0u;
+  state.probe_range = 0.f;
+  state.probe_front_valid = false;
+  state.probe_fill_active = false;
+  state.probe_target = 0u;
+  state.probe_captured_generation.clear();
+}
+
 // M3.17: releases the per-pixel world-cache debug target and its footprint accounting. Its bytes are kept inside
 // refl_bytes, so both are reduced here before the chain subtracts the rest.
 inline void ReleaseReflectionCacheDebug(WrvBackendState& state) {
@@ -1296,7 +1357,13 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.dnsr_blur_cs);
   ReleaseCom(state.water_trace_cs);
   ReleaseCom(state.refl_cache_write_cs);
+  ReleaseCom(state.probe_seed_cs);
+  ReleaseCom(state.probe_ps);
+  ReleaseCom(state.probe_shadow_gs);
+  ReleaseCom(state.probe_camera_gs);
   ReleaseCom(state.reflection_cb);
+  ReleaseCom(state.probe_cb);
+  ReleaseReflectionProbe(state);
   ReleaseSceneCbCopy(state);
   ReleaseCom(state.voxel_rasterizer);
   ReleaseCom(state.voxel_depth_state);
@@ -1519,6 +1586,15 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
     };
     if (FAILED(device->CreateBuffer(&desc, nullptr, &state.reflection_cb))) return false;
   }
+  if (state.probe_cb == nullptr) {
+    const D3D11_BUFFER_DESC desc = {
+        .ByteWidth = static_cast<UINT>(sizeof(WrvProbeCb)),
+        .Usage = D3D11_USAGE_DYNAMIC,
+        .BindFlags = D3D11_BIND_CONSTANT_BUFFER,
+        .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
+    };
+    if (FAILED(device->CreateBuffer(&desc, nullptr, &state.probe_cb))) return false;
+  }
   if (state.identity_shadow_cb == nullptr) {
     const std::array<float, 20> identity = {
         1.f, 0.f, 0.f, 0.f,
@@ -1725,6 +1801,20 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
       RecordInitFailure("voxelize_ps", result);
       return false;
     }
+  }
+  // M3.22 reflection probe. A failure here must not disable WRV: the probe only feeds its own debug views, so every step
+  // that fails leaves the object null and the lifecycle reports why it is not running.
+  if (state.probe_shadow_gs == nullptr) {
+    CompileGeometryShader(device, "WrvProbeShadowGS", &state.probe_shadow_gs);
+  }
+  if (state.probe_camera_gs == nullptr) {
+    CompileGeometryShader(device, "WrvProbeCameraGS", &state.probe_camera_gs);
+  }
+  if (state.probe_ps == nullptr) {
+    CreatePixelShader(device, __wrv_probe_capture, &state.probe_ps);
+  }
+  if (state.probe_seed_cs == nullptr) {
+    CreateComputeShader(device, __wrv_probe_seed, &state.probe_seed_cs);
   }
   if (state.radiance_cs == nullptr) {
     const HRESULT result = CreateComputeShader(device, __wrv_radiance, &state.radiance_cs);
@@ -2669,6 +2759,13 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
     // the write pass now addresses at another level.
     state.refl_history_state = {};
     state.dnsr_history_state = {};
+    // The probe cubes are anchored to the camera the teleport left behind, so both are dropped and the next frame starts a
+    // fresh fill from the new position.
+    if (state.probe_tex[0] != nullptr) {
+      state.probe_front_valid = false;
+      state.probe_fill_active = false;
+      state.probe_captured_generation.clear();
+    }
     if (state.refl_cache_uav != nullptr) {
       const UINT empty[4] = {0u, 0u, 0u, 0u};
       context->ClearUnorderedAccessViewUint(state.refl_cache_uav, empty);
@@ -2869,8 +2966,37 @@ inline void ClearFrameOctantMask(ID3D11DeviceContext* context) {
   }
 }
 
-inline void IssueVoxelizerDraw(ID3D11DeviceContext* context, const internal::DrawCall& call, bool shadow,
-                               int32_t shadow_cb_slot, ID3D11Buffer* scene_cb) {
+// The pipeline a static-draw replay installs around the game's own vertex shader and input assembly. The voxelizer fans a
+// triangle out to the clipmap and the reflection probe projects it onto a cube face, so everything that differs between
+// them is named here: the geometry and pixel shaders, the UAV list (bound from u1), the dummy render target, the
+// rasterizer/depth/blend states, the viewport/scissor extent and the constant buffer bound to both programmable stages.
+struct WrvReplayDraw {
+  ID3D11GeometryShader* geometry_shader = nullptr;
+  ID3D11PixelShader* pixel_shader = nullptr;
+  ID3D11RenderTargetView* render_target = nullptr;
+  std::array<ID3D11UnorderedAccessView*, 3> uavs = {};
+  uint32_t uav_count = 0u;
+  ID3D11RasterizerState* rasterizer = nullptr;
+  ID3D11DepthStencilState* depth_state = nullptr;
+  ID3D11BlendState* blend_state = nullptr;
+  ID3D11Buffer* constants = nullptr;
+  uint32_t constants_slot = 0u;
+  uint32_t size = 0u;
+};
+
+// Only a direct draw has a CPU-side primitive count; an indirect draw is charged to its own draw cap instead.
+inline uint64_t StaticDrawTriangles(ID3D11DeviceContext* context, const internal::DrawCall& call) {
+  if (call.indirect) return 0u;
+  D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+  context->IAGetPrimitiveTopology(&topology);
+  const uint64_t primitives = topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+      ? static_cast<uint64_t>(call.count) / 3u
+      : (call.count >= 3u ? static_cast<uint64_t>(call.count) - 2u : 0u);
+  return primitives * call.instance_count;
+}
+
+inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawCall& call, bool shadow,
+                             int32_t shadow_cb_slot, ID3D11Buffer* scene_cb, const WrvReplayDraw& draw) {
   WrvBackendState& state = g_backend;
 
   std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> saved_rtvs = {};
@@ -2888,16 +3014,17 @@ inline void IssueVoxelizerDraw(ID3D11DeviceContext* context, const internal::Dra
   std::array<UINT, 14> saved_gs_count = {};
   ID3D11GeometryShader* saved_gs = nullptr;
   ID3D11PixelShader* saved_ps = nullptr;
-  ID3D11Buffer* saved_ps_cb11 = nullptr;
-  UINT saved_ps_cb11_first = 0u;
-  UINT saved_ps_cb11_count = 0u;
+  ID3D11Buffer* saved_ps_constant = nullptr;
+  UINT saved_ps_constant_first = 0u;
+  UINT saved_ps_constant_count = 0u;
   ID3D11DeviceContext1* context1 = nullptr;
   if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&context1)))) {
     context1->GSGetConstantBuffers1(0u, 14u, saved_gs_cb.data(), saved_gs_first.data(), saved_gs_count.data());
-    context1->PSGetConstantBuffers1(11u, 1u, &saved_ps_cb11, &saved_ps_cb11_first, &saved_ps_cb11_count);
+    context1->PSGetConstantBuffers1(draw.constants_slot, 1u, &saved_ps_constant, &saved_ps_constant_first,
+                                    &saved_ps_constant_count);
   } else {
     context->GSGetConstantBuffers(0u, 14u, saved_gs_cb.data());
-    context->PSGetConstantBuffers(11u, 1u, &saved_ps_cb11);
+    context->PSGetConstantBuffers(draw.constants_slot, 1u, &saved_ps_constant);
   }
   context->GSGetShader(&saved_gs, nullptr, nullptr);
   context->PSGetShader(&saved_ps, nullptr, nullptr);
@@ -2932,34 +3059,35 @@ inline void IssueVoxelizerDraw(ID3D11DeviceContext* context, const internal::Dra
   const D3D11_VIEWPORT voxel_viewport = {
       .TopLeftX = 0.f,
       .TopLeftY = 0.f,
-      .Width = static_cast<float>(std::max(state.grid[0], state.grid[2])),
-      .Height = static_cast<float>(std::max(state.grid[0], state.grid[2])),
+      .Width = static_cast<float>(draw.size),
+      .Height = static_cast<float>(draw.size),
       .MinDepth = 0.f,
       .MaxDepth = 1.f,
   };
   const D3D11_RECT voxel_scissor = {.left = 0,
                                     .top = 0,
-                                    .right = static_cast<LONG>(std::max(state.grid[0], state.grid[2])),
-                                    .bottom = static_cast<LONG>(std::max(state.grid[0], state.grid[2]))};
-  context->GSSetShader(shadow ? state.voxelize_shadow_gs : state.voxelize_camera_gs, nullptr, 0u);
-  context->PSSetShader(state.voxelize_ps, nullptr, 0u);
-  ID3D11Buffer* clipmap_cb = state.clipmap_cb;
-  context->GSSetConstantBuffers(11u, 1u, &clipmap_cb);
-  context->PSSetConstantBuffers(11u, 1u, &clipmap_cb);
+                                    .right = static_cast<LONG>(draw.size),
+                                    .bottom = static_cast<LONG>(draw.size)};
+  context->GSSetShader(draw.geometry_shader, nullptr, 0u);
+  context->PSSetShader(draw.pixel_shader, nullptr, 0u);
+  if (draw.constants != nullptr) {
+    context->GSSetConstantBuffers(draw.constants_slot, 1u, &draw.constants);
+    context->PSSetConstantBuffers(draw.constants_slot, 1u, &draw.constants);
+  }
   if (!shadow && scene_cb != nullptr) {
     context->GSSetConstantBuffers(2u, 1u, &scene_cb);
   }
   if (shadow && shadow_slot >= 0) {
     context->VSSetConstantBuffers(static_cast<UINT>(shadow_slot), 1u, &state.identity_shadow_cb);
   }
-  context->OMSetRenderTargetsAndUnorderedAccessViews(
-      1u, &state.dummy_rtv, nullptr, 1u, 3u,
-      std::array<ID3D11UnorderedAccessView*, 3>{state.albedo_uav, state.normal_uav, state.octant_raw_uav}.data(), nullptr);
+  // The draw's UAVs are declared at u1.., so the start slot follows the single dummy render target.
+  context->OMSetRenderTargetsAndUnorderedAccessViews(1u, &draw.render_target, nullptr, 1u, draw.uav_count,
+                                                     draw.uavs.data(), nullptr);
   context->RSSetViewports(1u, &voxel_viewport);
   context->RSSetScissorRects(1u, &voxel_scissor);
-  context->RSSetState(state.voxel_rasterizer);
-  context->OMSetDepthStencilState(state.voxel_depth_state, 0u);
-  context->OMSetBlendState(state.voxel_blend_state, nullptr, 0xFFFFFFFFu);
+  context->RSSetState(draw.rasterizer);
+  context->OMSetDepthStencilState(draw.depth_state, 0u);
+  context->OMSetBlendState(draw.blend_state, nullptr, 0xFFFFFFFFu);
 
   if (call.indirect) {
     if (call.indexed) {
@@ -2992,10 +3120,11 @@ inline void IssueVoxelizerDraw(ID3D11DeviceContext* context, const internal::Dra
   context->GSSetShader(saved_gs, nullptr, 0u);
   if (context1 != nullptr) {
     context1->GSSetConstantBuffers1(0u, 14u, saved_gs_cb.data(), saved_gs_first.data(), saved_gs_count.data());
-    if (saved_ps_cb11 == nullptr || (saved_ps_cb11_first == 0u && saved_ps_cb11_count == 4096u)) {
-      context->PSSetConstantBuffers(11u, 1u, &saved_ps_cb11);
+    if (saved_ps_constant == nullptr || (saved_ps_constant_first == 0u && saved_ps_constant_count == 4096u)) {
+      context->PSSetConstantBuffers(draw.constants_slot, 1u, &saved_ps_constant);
     } else {
-      context1->PSSetConstantBuffers1(11u, 1u, &saved_ps_cb11, &saved_ps_cb11_first, &saved_ps_cb11_count);
+      context1->PSSetConstantBuffers1(draw.constants_slot, 1u, &saved_ps_constant, &saved_ps_constant_first,
+                                      &saved_ps_constant_count);
     }
     if (shadow && shadow_slot >= 0) {
       if (saved_shadow_cb == nullptr || (saved_shadow_first == 0u && saved_shadow_count == 4096u)) {
@@ -3008,13 +3137,13 @@ inline void IssueVoxelizerDraw(ID3D11DeviceContext* context, const internal::Dra
     context1->Release();
   } else {
     context->GSSetConstantBuffers(0u, 14u, saved_gs_cb.data());
-    context->PSSetConstantBuffers(11u, 1u, &saved_ps_cb11);
+    context->PSSetConstantBuffers(draw.constants_slot, 1u, &saved_ps_constant);
     if (shadow && shadow_slot >= 0) {
       context->VSSetConstantBuffers(static_cast<UINT>(shadow_slot), 1u, &saved_shadow_cb);
     }
   }
   if (saved_shadow_cb != nullptr) saved_shadow_cb->Release();
-  if (saved_ps_cb11 != nullptr) saved_ps_cb11->Release();
+  if (saved_ps_constant != nullptr) saved_ps_constant->Release();
   for (auto* buffer : saved_gs_cb) {
     if (buffer != nullptr) buffer->Release();
   }
@@ -3893,6 +4022,14 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
   if (view == static_cast<uint32_t>(WrvDebugView::REFLECTION_CACHE)) {
     context->CSSetShaderResources(21u, 1u, &refl_cache);
   }
+  // M3.22: views 19..20 read the front probe and its constants. With no valid front probe the shader paints magenta and
+  // never loads the texture, so a null t22 is harmless.
+  const bool view_probe = view == static_cast<uint32_t>(WrvDebugView::PROBE_COVERAGE)
+      || view == static_cast<uint32_t>(WrvDebugView::PROBE_PANORAMA);
+  if (view_probe) {
+    context->CSSetConstantBuffers(9u, 1u, &state.probe_cb);
+    context->CSSetShaderResources(22u, 1u, &state.probe_srv[0]);
+  }
   BindComputeConstants(context, inputs.scene_cb);
   context->CSSetShader(state.debug_cs, nullptr, 0u);
   context->CSSetUnorderedAccessViews(0u, 1u, &state.debug_uav, nullptr);
@@ -3907,6 +4044,9 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
   context->CSSetShaderResources(20u, 1u, kNullSrvs);
   if (view == static_cast<uint32_t>(WrvDebugView::REFLECTION_CACHE)) {
     context->CSSetShaderResources(21u, 1u, kNullSrvs);
+  }
+  if (view_probe) {
+    context->CSSetShaderResources(22u, 1u, kNullSrvs);
   }
 }
 
@@ -5100,6 +5240,258 @@ inline bool AdmitVoxelizerDraw(ID3D11DeviceContext* context) {
   return class_instance_count == 0u;
 }
 
+// ---------------------------------------------------------------- reflection probe
+
+// M3.22: the probe is a consumer of the reflection tab, not of the reflection chain. M3.22 only shows it through its debug
+// views, so it may never hold WRV on and every failure below is reported as the probe's own reason instead.
+inline float ReflectionProbeRange() {
+  return std::clamp(std::isfinite(g_refl_probe_range) ? g_refl_probe_range : 48.f, 16.f, 128.f);
+}
+
+// Both probes and the dummy render target the replay rasterizes into. A shape change releases and rebuilds them, which the
+// lifecycle turns into a fresh fill.
+inline bool EnsureReflectionProbe(ID3D11Device* device) {
+  WrvBackendState& state = g_backend;
+  const uint32_t resolution = WrvProbeResolution();
+  if (state.probe_tex[0] != nullptr && state.probe_resolution == resolution) return true;
+  ReleaseReflectionProbe(state);
+  const D3D11_TEXTURE2D_DESC probe_desc = {
+      .Width = resolution,
+      .Height = resolution,
+      .MipLevels = 1u,
+      .ArraySize = kWrvFaceCount,
+      .Format = DXGI_FORMAT_R32_UINT,
+      .SampleDesc = {.Count = 1u, .Quality = 0u},
+      .Usage = D3D11_USAGE_DEFAULT,
+      .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+  };
+  for (uint32_t probe = 0u; probe < 2u; ++probe) {
+    HRESULT result = device->CreateTexture2D(&probe_desc, nullptr, &state.probe_tex[probe]);
+    if (SUCCEEDED(result)) {
+      result = device->CreateShaderResourceView(state.probe_tex[probe], nullptr, &state.probe_srv[probe]);
+    }
+    if (SUCCEEDED(result)) {
+      result = device->CreateUnorderedAccessView(state.probe_tex[probe], nullptr, &state.probe_uav[probe]);
+    }
+    if (FAILED(result)) {
+      state.probe_reason = std::format("create_failed:hr=0x{:08X}", static_cast<uint32_t>(result));
+      g_log_ring.Push(state.frame_index, "wrv", std::format("reflection probe {}", state.probe_reason));
+      ReleaseReflectionProbe(state);
+      return false;
+    }
+  }
+  const D3D11_TEXTURE2D_DESC dummy_desc = {
+      .Width = resolution,
+      .Height = resolution,
+      .MipLevels = 1u,
+      .ArraySize = 1u,
+      .Format = DXGI_FORMAT_R8_UNORM,
+      .SampleDesc = {.Count = 1u, .Quality = 0u},
+      .Usage = D3D11_USAGE_DEFAULT,
+      .BindFlags = D3D11_BIND_RENDER_TARGET,
+  };
+  HRESULT result = device->CreateTexture2D(&dummy_desc, nullptr, &state.probe_dummy_tex);
+  if (SUCCEEDED(result)) {
+    result = device->CreateRenderTargetView(state.probe_dummy_tex, nullptr, &state.probe_dummy_rtv);
+  }
+  if (FAILED(result)) {
+    state.probe_reason = std::format("create_failed:hr=0x{:08X}", static_cast<uint32_t>(result));
+    g_log_ring.Push(state.frame_index, "wrv", std::format("reflection probe {}", state.probe_reason));
+    ReleaseReflectionProbe(state);
+    return false;
+  }
+  state.probe_resolution = resolution;
+  state.probe_range = ReflectionProbeRange();
+  // Both six-face cubes plus the dummy target the replay needs; the resolution labels quote the cubes alone.
+  state.probe_bytes = static_cast<uint64_t>(resolution) * resolution * 13u * 4u;
+  state.vram_bytes += state.probe_bytes;
+  return true;
+}
+
+// One static caster replayed into the probe the frame is targeting. Admission and the key are the voxelizer's, so a draw
+// the clipmap accepted is the draw the probe accepts; M2.6's AO foliage exclusion is not applied, because it exists to keep
+// leaves out of the AO volume the probe does not feed.
+inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawCall& call, const WrvIaBuffers& ia,
+                             const internal::VertexShaderInfo& vertex, bool shadow) {
+  WrvBackendState& state = g_backend;
+  if (state.probe_tex[0] == nullptr || state.probe_ps == nullptr || state.probe_cb == nullptr) return;
+  if (vertex.vs_class != falcom_world::contract::VsClass::Rigid) return;
+  if (shadow && (!vertex.shadow_world_compatible || vertex.shadow_cb_slot < 0)) return;
+  if (!(call.indirect == false || call.indirect_draw_count == 1u)) return;
+
+  const uint32_t source_tag = shadow ? 0u : 1u;
+  const uint64_t key = ComputeStaticKey(context, call, ia, vertex.hash, source_tag);
+  const uint32_t target_generation = state.probe_fill_active ? state.probe_back_generation : state.probe_front_generation;
+  const auto captured = state.probe_captured_generation.find(key);
+  if (captured != state.probe_captured_generation.end() && captured->second == target_generation) return;
+
+  const uint32_t draw_cap = static_cast<uint32_t>(std::clamp(std::lround(
+      std::isfinite(g_refl_probe_budget) ? g_refl_probe_budget : 48.f), 8L, 256L));
+  const uint64_t triangles = StaticDrawTriangles(context, call);
+  if (state.probe_frame_captures >= draw_cap) {
+    state.probe_frame_deferred += 1u;
+    return;
+  }
+  if (call.indirect && state.probe_frame_indirect >= kProbeIndirectPerFrame) {
+    state.probe_frame_deferred += 1u;
+    return;
+  }
+  // One oversized single draw per frame, exactly like the voxelizer's wave, so one huge mesh cannot starve the fill.
+  if (!call.indirect && state.probe_frame_triangles + triangles > kProbeTrianglesPerFrame
+      && state.probe_frame_captures != 0u)
+  {
+    state.probe_frame_deferred += 1u;
+    return;
+  }
+  if (!AdmitVoxelizerDraw(context)) return;
+
+  ID3D11Buffer* scene_cb = nullptr;
+  if (!shadow && vertex.scene_cb_slot >= 0) {
+    context->VSGetConstantBuffers(static_cast<UINT>(vertex.scene_cb_slot), 1u, &scene_cb);
+    if (scene_cb == nullptr) return;
+  }
+
+  const uint32_t target = state.probe_fill_active ? 1u : 0u;
+  PassBegin(context, profiler::WrvGpuRow::REFL_PROBE_CAPTURE);
+  const WrvReplayDraw probe_draw = {
+      .geometry_shader = shadow ? state.probe_shadow_gs : state.probe_camera_gs,
+      .pixel_shader = state.probe_ps,
+      .render_target = state.probe_dummy_rtv,
+      .uavs = {state.probe_uav[target], nullptr, nullptr},
+      .uav_count = 1u,
+      .rasterizer = state.voxel_rasterizer,
+      .depth_state = state.voxel_depth_state,
+      .blend_state = state.voxel_blend_state,
+      .constants = state.probe_cb,
+      .constants_slot = 9u,
+      .size = state.probe_resolution,
+  };
+  ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, probe_draw);
+  PassEnd(context, profiler::WrvGpuRow::REFL_PROBE_CAPTURE);
+  if (scene_cb != nullptr) scene_cb->Release();
+
+  if (state.probe_captured_generation.size() >= kMaxCapturedEpochEntries) state.probe_captured_generation.clear();
+  state.probe_captured_generation.insert_or_assign(key, target_generation);
+  state.probe_frame_captures += 1u;
+  state.probe_total_captures += 1u;
+  state.probe_frame_triangles = std::min(state.probe_frame_triangles + triangles, kProbeTrianglesPerFrame);
+  if (call.indirect) state.probe_frame_indirect += 1u;
+}
+
+// Frame-start lifecycle: release when the probe is off, rebuild on a shape change, finish and swap a quiet fill, start a
+// fill when there is no valid front probe or the camera left its re-anchor distance, then publish the constants the GS, PS
+// and seed pass read.
+inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* context, const float camera_pos[3]) {
+  WrvBackendState& state = g_backend;
+  // The seed pass and every later capture and debug reader read the same published values, so they share one fill-and-upload
+  // path: once before the seed, and once after the lifecycle settles the probe state.
+  const auto upload_constants = [&]() {
+    WrvProbeCb cb = {};
+    for (uint32_t axis = 0u; axis < 3u; ++axis) {
+      cb.front_centre[axis] = state.probe_front_valid ? state.probe_front_centre[axis] : camera_pos[axis];
+      cb.back_centre[axis] = state.probe_fill_active ? state.probe_back_centre[axis] : state.probe_front_centre[axis];
+    }
+    cb.front_centre[3] = state.probe_front_valid ? 1.f : 0.f;
+    // The back probe is valid only while it holds the fill being built; once it swaps in, the front carries the result.
+    cb.back_centre[3] = state.probe_fill_active ? 1.f : 0.f;
+    cb.params[0] = state.probe_range;
+    cb.params[1] = static_cast<float>(state.probe_resolution);
+    cb.params[2] = static_cast<float>(state.probe_target);
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (state.probe_cb != nullptr
+        && SUCCEEDED(context->Map(state.probe_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+      std::memcpy(mapped.pData, &cb, sizeof(cb));
+      context->Unmap(state.probe_cb, 0u);
+    }
+  };
+  const bool wanted = ReflectionsActive() && g_refl_probe >= 0.5f;
+  const bool ready = state.probe_ps != nullptr && state.probe_shadow_gs != nullptr && state.probe_camera_gs != nullptr
+      && state.probe_seed_cs != nullptr && state.probe_cb != nullptr;
+  if (!wanted || !ready) {
+    // Turning the probe off, or losing one of its shaders, releases the cubes. The invalid constants published below make
+    // both debug views paint magenta instead of sampling a released texture.
+    if (state.probe_tex[0] != nullptr) ReleaseReflectionProbe(state);
+    state.probe_reason = wanted ? "no_shader" : "off";
+  } else {
+    const bool shape_change = state.probe_tex[0] != nullptr
+        && (state.probe_resolution != WrvProbeResolution() || state.probe_range != ReflectionProbeRange());
+    if (shape_change) ReleaseReflectionProbe(state);
+    if (EnsureReflectionProbe(device)) {
+      const auto start_fill = [&]() {
+        state.probe_generation += 1u;
+        state.probe_back_generation = state.probe_generation;
+        state.probe_fill_active = true;
+        state.probe_fill_start_frame = state.frame_index;
+        state.probe_target = 1u;
+        for (uint32_t axis = 0u; axis < 3u; ++axis) state.probe_back_centre[axis] = camera_pos[axis];
+        state.probe_captured_generation.clear();
+        const UINT empty[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+        context->ClearUnorderedAccessViewUint(state.probe_uav[1], empty);
+        // The previous front already holds the scene around the old centre: every texel that resolves a world point inside
+        // the new cube is re-projected and stored with its normal, so the seed keeps what the old centre already saw and
+        // only the surfaces it could not see are left for the capture.
+        if (state.probe_front_valid) {
+          // The seed re-encodes against the new back centre, so the constants must describe this fill before it runs.
+          upload_constants();
+          // The seed runs in the middle of the game's draw stream, so its compute bindings are saved and restored like
+          // every other WRV dispatch instead of being left behind for the game's own compute pass.
+          SavedComputeState saved_compute;
+          saved_compute.Save(context);
+          ID3D11Buffer* probe_cb = state.probe_cb;
+          context->CSSetConstantBuffers(9u, 1u, &probe_cb);
+          context->CSSetShaderResources(0u, 1u, &state.probe_srv[0]);
+          context->CSSetShader(state.probe_seed_cs, nullptr, 0u);
+          context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_uav[1], nullptr);
+          PassBegin(context, profiler::WrvGpuRow::REFL_PROBE_SEED);
+          context->Dispatch(CeilDiv(state.probe_resolution, 8u), CeilDiv(state.probe_resolution, 8u), kWrvFaceCount);
+          PassEnd(context, profiler::WrvGpuRow::REFL_PROBE_SEED);
+          saved_compute.Restore(context);
+        }
+      };
+
+      // A fill is done once a whole frame of it captured nothing new and deferred nothing, or once it ran the frame cap: a
+      // key that changes every frame (constant-buffer or indirect argument offsets) would otherwise keep it running.
+      if (state.probe_fill_active) {
+        const uint64_t fill_frames = state.frame_index >= state.probe_fill_start_frame
+            ? state.frame_index - state.probe_fill_start_frame
+            : 0u;
+        const bool quiet = state.probe_frame_captures == 0u && state.probe_frame_deferred == 0u;
+        if ((fill_frames >= 2u && quiet) || fill_frames >= kProbeFillMaxFrames) {
+          std::swap(state.probe_tex[0], state.probe_tex[1]);
+          std::swap(state.probe_srv[0], state.probe_srv[1]);
+          std::swap(state.probe_uav[0], state.probe_uav[1]);
+          std::swap(state.probe_front_centre, state.probe_back_centre);
+          state.probe_front_generation = state.probe_back_generation;
+          state.probe_front_valid = true;
+          state.probe_fill_active = false;
+          state.probe_target = 0u;
+          state.probe_swaps += 1u;
+        }
+      }
+      state.probe_frame_captures = 0u;
+      state.probe_frame_deferred = 0u;
+      state.probe_frame_indirect = 0u;
+      state.probe_frame_triangles = 0u;
+
+      if (!state.probe_fill_active) {
+        bool start = !state.probe_front_valid;
+        if (!start) {
+          const float dx = camera_pos[0] - state.probe_front_centre[0];
+          const float dy = camera_pos[1] - state.probe_front_centre[1];
+          const float dz = camera_pos[2] - state.probe_front_centre[2];
+          const float reanchor =
+              std::clamp(std::isfinite(g_refl_probe_reanchor) ? g_refl_probe_reanchor : 2.f, 0.5f, 8.f);
+          start = std::sqrt(dx * dx + dy * dy + dz * dz) > reanchor;
+        }
+        if (start) start_fill();
+      }
+      state.probe_reason = state.probe_fill_active ? "filling" : (state.probe_front_valid ? "ok" : "empty");
+    }
+  }
+
+  upload_constants();
+}
+
 inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::DrawCall& call, const WrvIaBuffers& ia,
                               const internal::VertexShaderInfo& vertex, bool shadow) {
   WrvBackendState& state = g_backend;
@@ -5127,18 +5519,7 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
   }
 
   // Only a direct draw has a CPU-side primitive count; an indirect draw is charged to its own draw cap instead.
-  uint64_t triangles = 0u;
-  if (!call.indirect) {
-    const D3D11_PRIMITIVE_TOPOLOGY topology = [context]() {
-      D3D11_PRIMITIVE_TOPOLOGY value = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-      context->IAGetPrimitiveTopology(&value);
-      return value;
-    }();
-    const uint64_t primitives = topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
-        ? static_cast<uint64_t>(call.count) / 3u
-        : (call.count >= 3u ? static_cast<uint64_t>(call.count) - 2u : 0u);
-    triangles = primitives * call.instance_count;
-  }
+  const uint64_t triangles = StaticDrawTriangles(context, call);
   const bool burst = state.recapture_wave_active && state.recapture_burst;
   const bool custom = state.tier == static_cast<uint32_t>(WrvTier::Custom);
   const uint32_t draw_cap = custom
@@ -5188,7 +5569,20 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
   const profiler::WrvGpuRow voxelize_row =
       (shadow ? profiler::WrvGpuRow::VOXELIZE_SHADOW : profiler::WrvGpuRow::VOXELIZE_CAMERA);
   PassBegin(context, voxelize_row);
-  IssueVoxelizerDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb);
+  const WrvReplayDraw voxelize_draw = {
+      .geometry_shader = shadow ? state.voxelize_shadow_gs : state.voxelize_camera_gs,
+      .pixel_shader = state.voxelize_ps,
+      .render_target = state.dummy_rtv,
+      .uavs = {state.albedo_uav, state.normal_uav, state.octant_raw_uav},
+      .uav_count = 3u,
+      .rasterizer = state.voxel_rasterizer,
+      .depth_state = state.voxel_depth_state,
+      .blend_state = state.voxel_blend_state,
+      .constants = state.clipmap_cb,
+      .constants_slot = 11u,
+      .size = std::max(state.grid[0], state.grid[2]),
+  };
+  ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, voxelize_draw);
   PassEnd(context, voxelize_row);
   if (scene_cb != nullptr) scene_cb->Release();
 
@@ -6495,6 +6889,9 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     ClearFrameOctantMask(context);
     UpdateClipmapOrigins(context, render.camera_pos);
     UploadClipmapConstants(context);
+    // M3.22: the probe's fill state machine runs after the clipmap has settled its origins, because the camera position and a
+    // teleport invalidation both come from that update.
+    UpdateReflectionProbe(device, context, render.camera_pos);
   }
   if (render.depth_w != 0u && render.depth_h != 0u
       && (state.screen_w != render.depth_w || state.screen_h != render.depth_h || state.radiance_tex == nullptr)) {
@@ -6615,6 +7012,10 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   }
   if (capture) {
     CaptureStaticDraw(context, call, ia, vertex, shadow);
+  }
+  // M3.22: the probe takes the same admissible draws but not the AO foliage exclusion, which only protects the voxel volume.
+  if (capturable) {
+    CaptureProbeDraw(context, call, ia, vertex, shadow);
   }
 
   for (auto* rtv : rtvs) {
@@ -6750,6 +7151,25 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.refl_cache_captured = state.refl_cache_frame == state.frame_index;
   g_runtime_stats.refl_cache_reason = state.refl_cache_reason;
   g_runtime_stats.refl_cache_bytes = state.refl_cache_bytes;
+  const uint64_t probe_fill_frames =
+      (state.probe_fill_active && state.frame_index >= state.probe_fill_start_frame)
+          ? state.frame_index - state.probe_fill_start_frame
+          : 0u;
+  g_runtime_stats.refl_probe_active = state.probe_tex[0] != nullptr;
+  g_runtime_stats.refl_probe_reason = state.probe_reason;
+  g_runtime_stats.refl_probe_resolution = state.probe_resolution;
+  g_runtime_stats.refl_probe_range = state.probe_range;
+  g_runtime_stats.refl_probe_centre = state.probe_front_centre;
+  g_runtime_stats.refl_probe_state =
+      state.probe_fill_active ? "filling" : (state.probe_front_valid ? "ready" : "empty");
+  g_runtime_stats.refl_probe_generation = state.probe_generation;
+  g_runtime_stats.refl_probe_fill_frames = static_cast<uint32_t>(probe_fill_frames);
+  g_runtime_stats.refl_probe_frame_captures = state.probe_frame_captures;
+  g_runtime_stats.refl_probe_frame_deferred = state.probe_frame_deferred;
+  g_runtime_stats.refl_probe_frame_triangles = state.probe_frame_triangles;
+  g_runtime_stats.refl_probe_total_captures = state.probe_total_captures;
+  g_runtime_stats.refl_probe_swaps = state.probe_swaps;
+  g_runtime_stats.refl_probe_bytes = state.probe_bytes;
   g_runtime_stats.foliage_exclusion = g_ao_exclude_foliage >= 0.5f;
   g_runtime_stats.foliage_pairs = static_cast<uint32_t>(state.foliage_draw_pairs.size());
   g_runtime_stats.foliage_ambiguous = state.foliage_ambiguous_pairs;
@@ -6917,6 +7337,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
       megabytes(state.raw_bytes),
       megabytes(state.refl_bytes + state.refl_ssr_bytes + state.scene_color_bytes + state.water_refl_bytes),
       megabytes(state.refl_cache_bytes),
+      megabytes(state.probe_bytes),
       megabytes(state.vram_bytes + state.ao_denoise_bytes),
   };
   profiler_inputs.frame_gpu_ms = internal::g_render.total_ms;

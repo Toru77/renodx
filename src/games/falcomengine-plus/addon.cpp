@@ -19103,6 +19103,10 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   const auto wrv_water_row_enabled = []() {
     return falcom_wrv::g_reflections >= 0.5f && falcom_wrv::g_refl_apply_water >= 0.5f;
   };
+  // M3.22: the probe's own rows belong to the Reflection Probe switch.
+  const auto wrv_refl_probe_row_enabled = []() {
+    return falcom_wrv::g_reflections >= 0.5f && falcom_wrv::g_refl_probe >= 0.5f;
+  };
   const auto wrv_water_custom_row_enabled = [wrv_water_row_enabled]() {
     return wrv_water_row_enabled() && falcom_wrv::g_refl_water_roughness >= 1.5f;
   };
@@ -21444,6 +21448,81 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .format = "%.2f",
       .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
         return wrv_visible() && wrv_ssr_row_enabled();
+      },
+  });
+  // M3.22: the reflection probe. It captures the static scene around the camera for off-screen reflections; M3.22 only
+  // shows it through the two probe debug views.
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbe",
+      .binding = &falcom_wrv::g_refl_probe,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Reflection Probe",
+      .section = "WRV Reflections",
+      .tooltip = "Captures the static scene around the camera into a six-face depth cube by replaying the game's static "
+                 "draws. In this version only the Probe Coverage and Probe Panorama debug views read it.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeResolution",
+      .binding = &falcom_wrv::g_refl_probe_resolution,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Probe Resolution",
+      .section = "WRV Reflections",
+      .tooltip = "Texels per cube face. Memory counts both probes; a resolution change rebuilds them and starts a fresh "
+                 "fill.",
+      .labels = {"256 (3 MB)", "512 (12 MB)", "1024 (48 MB)"},
+      .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeRange",
+      .binding = &falcom_wrv::g_refl_probe_range,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 48.f,
+      .label = "Probe Range",
+      .section = "WRV Reflections",
+      .tooltip = "Radius of the probe cube in meters. Geometry past it is not captured.",
+      .min = 16.f,
+      .max = 128.f,
+      .format = "%.0f m",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeReanchor",
+      .binding = &falcom_wrv::g_refl_probe_reanchor,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 2.f,
+      .label = "Probe Re-anchor Distance",
+      .section = "WRV Reflections",
+      .tooltip = "How far the camera may travel from the front probe's centre before a new cube is filled.",
+      .min = 0.5f,
+      .max = 8.f,
+      .format = "%.1f m",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeBudget",
+      .binding = &falcom_wrv::g_refl_probe_budget,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 48.f,
+      .label = "Probe Capture Budget",
+      .section = "WRV Reflections",
+      .tooltip = "Static draws replayed into the probe per frame while a fill runs.",
+      .min = 8.f,
+      .max = 256.f,
+      .format = "%.0f",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
       },
   });
   settings.push_back(new renodx::utils::settings::Setting{

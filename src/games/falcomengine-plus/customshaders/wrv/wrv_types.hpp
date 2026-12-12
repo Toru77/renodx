@@ -61,7 +61,9 @@ enum class WrvDebugView : uint8_t {
   REFLECTION_SOURCE = 16,
   WATER_REFLECTION = 17,
   REFLECTION_CACHE = 18,
-  COUNT = 19,
+  PROBE_COVERAGE = 19,
+  PROBE_PANORAMA = 20,
+  COUNT = 21,
 };
 
 // M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade. Custom stores up to eight
@@ -191,6 +193,17 @@ struct alignas(16) WrvReflectionCb {
 };
 static_assert(sizeof(WrvReflectionCb) == 272u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
 
+// b9 WrvProbe: the M3.22 reflection probe capture. front/back carry each cube's centre and, in w, whether that probe holds
+// usable data (a completed front, or the back fill in progress). params carries the capture range in meters, the face
+// resolution and the probe the capture writes to (0 front, 1 back). Mirrored by wrv_reflection_probe.hlsli and by the
+// runtime GS source string.
+struct alignas(16) WrvProbeCb {
+  float front_centre[4];  // xyz, w = 1 when the front probe is valid
+  float back_centre[4];   // xyz, w = 1 while the back probe holds a fill
+  float params[4];        // x range (m), y resolution (texels), z target probe (0 front, 1 back), w unused
+};
+static_assert(sizeof(WrvProbeCb) == 48u, "WrvProbeCb mirrors cbuffer WrvProbe at b9");
+
 // WrvShCb.flags.x bits. Mirrored by wrv_gi_sh_common.hlsli.
 inline constexpr uint32_t kWrvShFlagLumaL1 = 1u << 0u;
 inline constexpr uint32_t kWrvShFlagDownsampleMask = 0x6u;      // bits 1..2: 0 average, 1 min depth, 2 max depth
@@ -319,6 +332,14 @@ inline float g_refl_water_intensity = 1.f;
 inline float g_refl_water_roughness = 1.f;  // 0 Mirror, 1 Game, 2 Custom
 inline float g_refl_water_roughness_value = 0.1f;
 inline float g_refl_water_confidence = 1.f;
+// M3.22 reflection probe: a camera-anchored depth cube of the static scene, captured by replaying the game's draws through
+// the voxelizer's geometry shader. Range is the cube's radius in meters; reanchor is how far the camera may travel from the
+// front probe's centre before a new cube is filled. Resolution is a 256/512/1024 texel index.
+inline float g_refl_probe = 1.f;
+inline float g_refl_probe_resolution = 1.f;
+inline float g_refl_probe_range = 48.f;
+inline float g_refl_probe_reanchor = 2.f;
+inline float g_refl_probe_budget = 48.f;
 inline float g_char_gi_strength = 0.75f;
 // M2.7c character ambient replace: the estimated probe-ambient share a character colour loses before the bounce is added,
 // so characters only add the world's bounce and match the world around them. Host-resolved, so off means unchanged.
@@ -500,7 +521,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT
     "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume",
     "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility", "Sky Light", "Reflection Guide",
     "Reflection Cone Raw", "Reflection Final", "SSR Confidence", "Reflection Source", "Water Reflection",
-    "Reflection Cache"};
+    "Reflection Cache", "Probe Coverage", "Probe Panorama"};
 
 inline uint32_t RequestedQualityTier() {
   const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));
@@ -575,6 +596,12 @@ inline bool DynCubeSitesOwned() {
 inline uint32_t WrvReflectionDivisor() {
   const int index = static_cast<int>(std::lround(std::isfinite(g_refl_trace_resolution) ? g_refl_trace_resolution : 1.f));
   return 1u << static_cast<uint32_t>(std::clamp(index, 0, 2));
+}
+
+// Reflection Probe Resolution row: 0 = 256, 1 = 512, 2 = 1024 texels per face.
+inline uint32_t WrvProbeResolution() {
+  const int index = static_cast<int>(std::lround(std::isfinite(g_refl_probe_resolution) ? g_refl_probe_resolution : 1.f));
+  return 256u << static_cast<uint32_t>(std::clamp(index, 0, 2));
 }
 
 enum class WrvReasonCode : uint8_t {
@@ -698,6 +725,8 @@ enum class WrvGpuRow : uint32_t {
   COPY_OCTANT_READBACK,
   WATER_TRACE,
   REFL_CACHE,
+  REFL_PROBE_CAPTURE,
+  REFL_PROBE_SEED,
   GAME_LIGHTING_DRAW,
   KAI_REFLECTIVE_DRAW,
   COUNT,
@@ -735,10 +764,10 @@ struct WrvProfilerCounters {
   double mips_refreshed = 0.0;
 };
 
-inline constexpr uint32_t kWrvProfilerMemoryRows = 10u;
+inline constexpr uint32_t kWrvProfilerMemoryRows = 11u;
 inline constexpr std::array<const char*, kWrvProfilerMemoryRows> kWrvProfilerMemoryLabels = {
     "Voxel volume", "Aniso mips", "Bounce copy", "AO chain", "SH chain", "Sky targets", "Raw targets", "Reflections",
-    "Refl cache", "Total"};
+    "Refl cache", "Refl probe", "Total"};
 
 struct WrvProfilerRowStat {
   const char* name = "";
@@ -977,6 +1006,22 @@ struct WrvRuntimeStats {
   bool refl_cache_captured = false;
   std::string refl_cache_reason = "not run";
   uint64_t refl_cache_bytes = 0u;
+  // M3.22 reflection probe: whether it runs and why not, its shape, front centre and fill state, its frame and cumulative
+  // capture counters and its footprint.
+  bool refl_probe_active = false;
+  std::string refl_probe_reason = "off";
+  uint32_t refl_probe_resolution = 0u;
+  float refl_probe_range = 0.f;
+  std::array<float, 3> refl_probe_centre = {};
+  std::string refl_probe_state = "empty";
+  uint32_t refl_probe_generation = 0u;
+  uint32_t refl_probe_fill_frames = 0u;
+  uint32_t refl_probe_frame_captures = 0u;
+  uint32_t refl_probe_frame_deferred = 0u;
+  uint64_t refl_probe_frame_triangles = 0u;
+  uint64_t refl_probe_total_captures = 0u;
+  uint32_t refl_probe_swaps = 0u;
+  uint64_t refl_probe_bytes = 0u;
   // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
   bool ao_isfast = false;
   bool gi_sh_isfast = false;
@@ -1114,6 +1159,21 @@ struct WrvM0Census {
   bool wrv_refl_cache_captured = false;
   std::string wrv_refl_cache_reason = "not run";
   uint64_t wrv_refl_cache_bytes = 0u;
+  // M3.22 reflection probe, published once per present.
+  bool wrv_refl_probe_active = false;
+  std::string wrv_refl_probe_reason = "off";
+  uint32_t wrv_refl_probe_resolution = 0u;
+  float wrv_refl_probe_range = 0.f;
+  std::array<float, 3> wrv_refl_probe_centre = {};
+  std::string wrv_refl_probe_state = "empty";
+  uint32_t wrv_refl_probe_generation = 0u;
+  uint32_t wrv_refl_probe_fill_frames = 0u;
+  uint32_t wrv_refl_probe_frame_captures = 0u;
+  uint32_t wrv_refl_probe_frame_deferred = 0u;
+  uint64_t wrv_refl_probe_frame_triangles = 0u;
+  uint64_t wrv_refl_probe_total_captures = 0u;
+  uint32_t wrv_refl_probe_swaps = 0u;
+  uint64_t wrv_refl_probe_bytes = 0u;
   // M2.6 foliage caster learning, published once per present.
   uint32_t wrv_foliage_pairs = 0u;
   uint32_t wrv_foliage_ambiguous = 0u;

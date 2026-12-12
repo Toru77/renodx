@@ -3,7 +3,8 @@
 // Renders every debug mode into wrv_debug_tex at the internal render resolution (depth_w x depth_h):
 //   Voxel Albedo, Voxel Normal, Cascade ID, Voxel Radiance, Aniso Mip, Raymarch Volume,
 //   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility, Sky Light, Reflection Guide, Reflection Cone Raw,
-//   Reflection Final, SSR Confidence, Reflection Source, Water Reflection, Reflection Cache.
+//   Reflection Final, SSR Confidence, Reflection Source, Water Reflection, Reflection Cache, Probe Coverage,
+//   Probe Panorama.
 // A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = decaying clipmap) and paints
 // the eight azimuth sectors, so real behind-camera voxel coverage is visible without any CPU readback.
 //
@@ -15,10 +16,11 @@
 // Inputs: t0 tier, t1 normal, t3 depth, t4 screen radiance, t5 octant mask, t6 raw GI, t7 raw AO/sky openness,
 // t8 denoised GI, t9 denoised AO/sky, t10..t15 face radiance, t16 reflection guide, t17 reflection cone,
 // t18 reflection final, t19 reflection source (screen-space weight, cone hit, world-cache weight), t20 water reflection,
-// t21 per-pixel world-cache lookup (radiance, weight), b0 cb_scene, b11 WrvClipmap, b12 WrvPass (flags.x = debug view,
-// flags.y = depth inverted).
+// t21 per-pixel world-cache lookup (radiance, weight), t22 the front reflection probe, b0 cb_scene, b9 WrvProbe (probe
+// views only), b11 WrvClipmap, b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
 
 #include "wrv_common.hlsli"
+#include "wrv_reflection_probe.hlsli"
 
 Texture3D<uint> g_wrv_albedo_tier : register(t0);
 Texture3D<uint> g_wrv_normal : register(t1);
@@ -36,11 +38,19 @@ Texture2D<float4> g_wrv_refl_final : register(t18);
 Texture2D<float4> g_wrv_refl_source : register(t19);
 Texture2D<float4> g_wrv_water : register(t20);
 Texture2D<float4> g_wrv_refl_cache : register(t21);
+Texture2DArray<uint> g_wrv_probe_front : register(t22);
 RWTexture2D<float4> g_wrv_debug : register(u0);
 
 cbuffer cb_scene : register(b0)
 {
   float4x4 viewProjInv_g : packoffset(c20);
+};
+
+cbuffer WrvProbe : register(b9)
+{
+  float4 wrv_probe_front_centre;  // xyz cube centre, w = 1 when the front probe is valid
+  float4 wrv_probe_back_centre;   // xyz cube centre, w = 1 when the back probe is valid
+  float4 wrv_probe_params;        // x range (m), y resolution, z target probe (0 front, 1 back)
 };
 
 static const int kCompassSize = 96;
@@ -89,6 +99,8 @@ float3 WrvDebugCondition(float3 color, uint view)
     case 11u:
     case 15u:
     case 16u:
+    case 19u:
+    case 20u:
       // Display-space data: albedo, normals, the AO/sky pair, the sky openness, the SSR weight and the source colours
       // are already 0..1 values.
       return saturate(color) * kWrvDebugHdrScale;
@@ -194,7 +206,7 @@ void main(uint2 p : SV_DispatchThreadID)
 
   // M3.1/M3.2 views 12..16 read the reflection chain directly: the guide, the trace-resolution cone result, the resolved
   // full-resolution image, the screen-space hand-off weight and the source split.
-  if (view >= 12u) {
+  if (view >= 12u && view < 19u) {
     float3 value = 0.0;
     if (view == 12u) {
       const float4 guide = g_wrv_refl_guide.Load(int3(p, 0));
@@ -273,6 +285,59 @@ void main(uint2 p : SV_DispatchThreadID)
   const float3 ray_point = ray_valid ? ray_h.xyz / ray_h.w : wrv_camera_pos.xyz;
   const float3 view_dir = ray_valid ? normalize(ray_point - wrv_camera_pos.xyz) : float3(0.0, 0.0, -1.0);
   const float3 world = sky ? (wrv_camera_pos.xyz + view_dir) : ray_point;
+
+  // M3.22 views 19..20 read the front reflection probe: Coverage compares each pixel's own world point against it, and
+  // Panorama shows the whole cube as an equirectangular image in world axes. With no valid front probe both are magenta.
+  if (view >= 19u) {
+    const uint resolution = (uint)round(wrv_probe_params.y);
+    const float range = wrv_probe_params.x;
+    float3 probe_color = float3(1.0, 0.0, 1.0);
+    if (wrv_probe_front_centre.w >= 0.5 && resolution != 0u) {
+      if (view == 19u) {
+        if (sky) {
+          probe_color = 0.0;
+        } else {
+          const float3 offset = world - wrv_probe_front_centre.xyz;
+          const float pixel_distance = length(offset);
+          uint face = 0u;
+          uint2 texel = uint2(0u, 0u);
+          WrvProbeTexelFromDirection(offset, resolution, face, texel);
+          const uint word = g_wrv_probe_front.Load(int4((int2)texel, (int)face, 0));
+          probe_color = float3(0.0, 0.15, 1.0);
+          if (pixel_distance <= range && word != kWrvProbeEmpty) {
+            const float probe_distance = WrvProbeDistance(word, range);
+            const float tolerance = max(0.05, probe_distance * 0.01);
+            if (abs(probe_distance - pixel_distance) <= tolerance) {
+              // Green, shaded by how squarely the captured surface faces the probe centre.
+              const float facing = saturate(dot(WrvProbeDecodeNormal(word), -offset / max(pixel_distance, 1e-4)));
+              probe_color = float3(0.15, 1.0, 0.15) * (0.35 + 0.65 * facing);
+            } else if (probe_distance < pixel_distance) {
+              probe_color = float3(1.0, 0.15, 0.1);
+            } else {
+              probe_color = float3(1.0, 0.85, 0.1);
+            }
+          }
+        }
+      } else {
+        const float2 uv = (float2(p) + 0.5) / float2((float)width, (float)height);
+        const float azimuth = (uv.x * 2.0 - 1.0) * 3.14159265358979323846;
+        const float elevation = (0.5 - uv.y) * 3.14159265358979323846;
+        const float cos_elevation = cos(elevation);
+        const float3 direction = float3(sin(azimuth) * cos_elevation, sin(elevation), cos(azimuth) * cos_elevation);
+        uint face = 0u;
+        uint2 texel = uint2(0u, 0u);
+        WrvProbeTexelFromDirection(direction, resolution, face, texel);
+        const uint word = g_wrv_probe_front.Load(int4((int2)texel, (int)face, 0));
+        if (word != kWrvProbeEmpty) {
+          probe_color = (WrvProbeDecodeNormal(word) * 0.5 + 0.5)
+              * (1.0 - 0.7 * saturate(WrvProbeDistance(word, range) / max(range, 1e-4)));
+        }
+      }
+    }
+    const float3 probe_debug = WrvDebugCondition(probe_color, view);
+    g_wrv_debug[p] = float4(max(probe_debug, 0.0), 1.0);
+    return;
+  }
 
   uint cascade = 0u;
   int3 window = int3(0, 0, 0);
