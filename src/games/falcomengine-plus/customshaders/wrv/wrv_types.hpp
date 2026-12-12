@@ -113,8 +113,8 @@ static_assert(sizeof(WrvClipmapCb) == 368u, "WrvClipmapCb mirrors cbuffer WrvCli
 
 // b12 WrvPass, shared by every compute pass. The first four rows are the generic pass selectors; the tail carries the
 // AO cone-pass tuning and is unused by the other passes. Per-pass meaning of flags: mips uses flags.z as the mip level
-// and flags.w as the plane size, inject uses flags.z as the profile index and flags.w as the foliage-exclusion gate,
-// the cone pass uses flags.y for depth polarity through wrv_trace_state.
+// and flags.w as the plane size, inject uses flags.z as the profile index, flags.w as the foliage-exclusion gate and
+// flags.x as the inject-key test gate, the cone pass uses flags.y for depth polarity through wrv_trace_state.
 struct alignas(16) WrvPassCb {
   uint32_t state[4];       // x cascade, y slice_start, z slice_count, w face
   int32_t clear_min[4];    // xyz camera-window voxel min
@@ -180,7 +180,7 @@ struct alignas(16) WrvReflectionCb {
   uint32_t ssr[4];        // x enable, y colour source, z rays per quad, w most detailed mip
   float ssr_fade[4];      // x roughness cutoff, y roughness fade width, z grazing fade start, w grazing fade end
   float ssr_hit[4];       // x edge fade, y confidence strength, z depth thickness (m), w max ray length (m)
-  uint32_t ssr_flags[4];  // x max intersections, y hi-z levels, z bit0 scene colour valid bit1 IS-FAST bound, w hi-z stage
+  uint32_t ssr_flags[4];  // x max intersections, y hi-z levels, z bits 0 valid/1 IS-FAST/3 random ray, w hi-z stage
   float denoiser[4];      // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w blur pass
   float variance[4];      // x threshold, y variance-guided rays enabled, z previous variance mask valid, w unused
 };
@@ -215,7 +215,7 @@ inline float g_debug_view = 0.f;
 // only lowers their result where the world is more occluded (never multiplies two AO terms together).
 inline float g_multi_bounce_gain = 0.75f;
 // M3.9: how much of each inject/relight write a voxel face takes. 1.00 is the old direct write and keeps the base shaders.
-inline float g_voxel_blend = 0.25f;
+inline float g_voxel_blend = 0.5f;
 inline float g_sun_bounce_scale = 1.f;
 inline float g_lamp_bounce_scale = 1.f;
 inline float g_emissive_bounce_scale = 1.f;
@@ -288,6 +288,8 @@ inline float g_refl_ssr_max_ray_length = 50.f;
 inline float g_refl_ssr_roughness_cutoff = 0.55f;
 inline float g_refl_ssr_roughness_fade = 0.20f;
 inline float g_refl_ssr_rays_per_quad = 2.f;
+// M3.10: 0 Mirror traces the exact reflection every frame, 1 Random samples the roughness lobe.
+inline float g_refl_ssr_ray_mode = 0.f;
 inline float g_refl_ssr_variance_guided = 1.f;
 inline float g_refl_ssr_variance_threshold = 0.002f;
 inline float g_refl_ssr_edge_fade = 0.10f;
@@ -870,6 +872,8 @@ struct WrvRuntimeStats {
   float voxel_blend = 1.f;
   bool voxel_blend_typed_load = false;
   bool voxel_blend_active = false;
+  // M3.10: the deterministic inject key pass and its R32 volume are available, so inject tests the key.
+  bool inject_key = false;
   uint64_t static_reissue_direct = 0u;
   uint64_t static_reissue_indirect = 0u;
   uint64_t static_cache_hits = 0u;
@@ -1098,6 +1102,7 @@ struct WrvM0Census {
   float wrv_voxel_blend = 1.f;
   bool wrv_voxel_blend_typed_load = false;
   bool wrv_voxel_blend_active = false;
+  bool wrv_inject_key = false;
   uint64_t static_reissue_direct = 0u;
   uint64_t static_reissue_indirect = 0u;
   uint64_t static_cache_hits = 0u;

@@ -27,7 +27,7 @@ cbuffer WrvReflection : register(b10)
   uint4 refl_ssr;      // x enable, y colour source (0 previous frame, 1 WRV radiance), z rays per quad, w most detailed mip
   float4 refl_ssr_fade; // x roughness cutoff, y roughness fade width, z grazing fade start, w grazing fade end
   float4 refl_ssr_hit; // x edge fade, y confidence strength, z depth thickness (m), w max ray length (m)
-  uint4 refl_ssr_flags; // x max intersections, y hi-z levels, z bit0 scene colour valid bit1 IS-FAST bound, w hi-z stage
+  uint4 refl_ssr_flags; // x max intersections, y hi-z levels, z bits 0 valid/1 IS-FAST/3 random ray, w hi-z stage
   float4 refl_denoiser; // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w blur pass
   float4 refl_variance; // x threshold, y variance-guided rays enabled, z previous variance mask valid, w motion bound
 };

@@ -102,6 +102,12 @@ struct WrvBackendState {
   ID3D11Texture3D* normal_tex = nullptr;
   ID3D11ShaderResourceView* normal_srv = nullptr;
   ID3D11UnorderedAccessView* normal_uav = nullptr;
+  // M3.10: one R32 word per stacked voxel holding the winning inject key. The key pass fills it every frame, and the
+  // inject pass writes a voxel only where the stored key is its own. Optional: without it the inject pass runs with the
+  // key test disabled.
+  ID3D11Texture3D* inject_key_tex = nullptr;
+  ID3D11ShaderResourceView* inject_key_srv = nullptr;
+  ID3D11UnorderedAccessView* inject_key_uav = nullptr;
   std::array<ID3D11Texture3D*, kWrvFaceCount> face_tex = {};
   std::array<ID3D11ShaderResourceView*, kWrvFaceCount> face_srv = {};
   std::array<std::array<ID3D11UnorderedAccessView*, kWrvAnisoMipCount>, kWrvFaceCount> face_mip_uav = {};
@@ -305,10 +311,10 @@ struct WrvBackendState {
   bool refl_ssr_active = false;
 
   // M3.3 AMD reflection denoiser (DNSR). Every target is at the trace resolution; the full-resolution history pair above
-  // remains the t52 output. history/guide ping-pong the temporal result and its octahedral normal + roughness, spatial
-  // doubles as the blur output, and the tile mask / variance masks are one word per 8x8 tile.
+  // remains the t52 output. The temporal pass writes the history pair's write slot (M3.10), so that pair is AMD's
+  // pre-blur temporal result and the next frame's temporal pass reads it back; spatial doubles as the blur output, and the
+  // tile mask / variance masks are one word per 8x8 tile.
   WrvScreenTexture dnsr_spatial = {};
-  WrvScreenTexture dnsr_temporal = {};
   std::array<WrvScreenTexture, 2> dnsr_history = {};
   std::array<WrvScreenTexture, 2> dnsr_guide = {};
   ID3D11Buffer* dnsr_tile_mask = nullptr;
@@ -367,6 +373,9 @@ struct WrvBackendState {
   ID3D11ComputeShader* radiance_cs = nullptr;
   ID3D11ComputeShader* clear_cs = nullptr;
   ID3D11ComputeShader* inject_cs = nullptr;
+  // M3.10 deterministic inject: the key pass runs before inject. Null when it failed to create; inject then runs with the
+  // key test disabled.
+  ID3D11ComputeShader* inject_key_cs = nullptr;
   ID3D11ComputeShader* relight_cs = nullptr;
   // M3.9 voxel temporal blend variants of inject and relight. Null when D3D11 typed UAV loads are unavailable or the
   // variant failed to create; the direct-write pair above stays bound in that case.
@@ -1140,7 +1149,6 @@ inline void ReleaseReflectionChain(WrvBackendState& state) {
   state.refl_ssr_active = false;
   // M3.3 denoiser targets and tile/variance masks.
   ReleaseWrvScreenTexture(state.dnsr_spatial);
-  ReleaseWrvScreenTexture(state.dnsr_temporal);
   for (auto& slot : state.dnsr_history) ReleaseWrvScreenTexture(slot);
   for (auto& slot : state.dnsr_guide) ReleaseWrvScreenTexture(slot);
   ReleaseCom(state.dnsr_tile_mask_uav);
@@ -1200,6 +1208,9 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.normal_uav);
   ReleaseCom(state.normal_srv);
   ReleaseCom(state.normal_tex);
+  ReleaseCom(state.inject_key_uav);
+  ReleaseCom(state.inject_key_srv);
+  ReleaseCom(state.inject_key_tex);
   ReleaseCom(state.octant_raw_uav);
   for (auto& uav : state.octant_clear_uav) ReleaseCom(uav);
   ReleaseCom(state.octant_srv);
@@ -1214,6 +1225,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.radiance_cs);
   ReleaseCom(state.clear_cs);
   ReleaseCom(state.inject_cs);
+  ReleaseCom(state.inject_key_cs);
   ReleaseCom(state.relight_cs);
   ReleaseCom(state.inject_blend_cs);
   ReleaseCom(state.relight_blend_cs);
@@ -1699,6 +1711,10 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
       return false;
     }
   }
+  if (state.inject_cs != nullptr && state.inject_key_cs == nullptr) {
+    // M3.10: optional. A failure leaves it null and the inject pass runs with the key test disabled, never WRV off.
+    CreateComputeShader(device, __wrv_inject_key, &state.inject_key_cs);
+  }
   if (state.inject_cs != nullptr && state.relight_cs != nullptr
       && (state.inject_blend_cs == nullptr || state.relight_blend_cs == nullptr)) {
     // M3.9: the blend variants load the RGBA16F face texel through its UAV, which needs D3D11.3 typed UAV loads for
@@ -1916,6 +1932,16 @@ inline bool CreateWorldResources(ID3D11Device* device, WrvBackendState& state) {
     RecordInitFailure("tier_views", E_FAIL);
     return false;
   }
+  state.inject_key_tex = CreateTexture3D(device, DXGI_FORMAT_R32_UINT, width, height, depth, 1u,
+                                        D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &result);
+  if (state.inject_key_tex != nullptr
+      && (FAILED(device->CreateShaderResourceView(state.inject_key_tex, nullptr, &state.inject_key_srv))
+          || FAILED(device->CreateUnorderedAccessView(state.inject_key_tex, nullptr, &state.inject_key_uav)))) {
+    // M3.10: the key volume is optional; dropping it here keeps the inject pass on its old no-key path.
+    ReleaseCom(state.inject_key_uav);
+    ReleaseCom(state.inject_key_srv);
+    ReleaseCom(state.inject_key_tex);
+  }
 
   for (uint32_t face = 0u; face < kWrvFaceCount; ++face) {
     // RGBA16F guarantees typed UAV stores at FL11.0, so the face carries un-premultiplied radiance in .rgb and the
@@ -1991,7 +2017,9 @@ inline bool CreateWorldResources(ID3D11Device* device, WrvBackendState& state) {
     }
   }
 
+  // Albedo, normal and the M3.10 inject key are one R32 word per stacked voxel each; the key is skipped when it failed.
   state.vram_bytes = Bytes3D(width, height, depth, 1u, 4u) * 2u
+      + (state.inject_key_tex != nullptr ? Bytes3D(width, height, depth, 1u, 4u) : 0u)
       + Bytes3D(width, height, depth, kWrvAnisoMipCount, 8u) * kWrvFaceCount
       + Bytes3D(bounce_width, bounce_height, bounce_depth, 1u, 8u) * kWrvFaceCount
       + kWrvDummyRtvSize * kWrvDummyRtvSize;
@@ -2283,7 +2311,6 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
   bool dnsr_created =
       dnsr_tiles > 0u && dnsr_tiles * 2u <= 0xFFFFFFFFu
       && CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16G16B16A16_FLOAT, state.dnsr_spatial)
-      && CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16G16B16A16_FLOAT, state.dnsr_temporal)
       && create_typed_srv_uav(static_cast<uint32_t>(dnsr_tiles), &state.dnsr_tile_mask, &state.dnsr_tile_mask_srv,
                               &state.dnsr_tile_mask_uav)
       && create_typed_srv_uav(static_cast<uint32_t>(dnsr_tiles * 2u), &state.dnsr_variance[0],
@@ -2303,19 +2330,17 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
   uint64_t dnsr_bytes = 0u;
   if (dnsr_created) {
     context->ClearUnorderedAccessViewFloat(state.dnsr_spatial.uav, zero);
-    context->ClearUnorderedAccessViewFloat(state.dnsr_temporal.uav, zero);
     for (auto& slot : state.dnsr_history) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
     for (auto& slot : state.dnsr_guide) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
     const UINT zero_uint[4] = {0u, 0u, 0u, 0u};
     context->ClearUnorderedAccessViewUint(state.dnsr_tile_mask_uav, zero_uint);
     context->ClearUnorderedAccessViewUint(state.dnsr_variance_uav[0], zero_uint);
     context->ClearUnorderedAccessViewUint(state.dnsr_variance_uav[1], zero_uint);
-    dnsr_bytes = static_cast<uint64_t>(trace_w) * trace_h * 8u * 6u + dnsr_tiles * 4u + dnsr_tiles * 2u * 4u * 2u;
+    dnsr_bytes = static_cast<uint64_t>(trace_w) * trace_h * 8u * 5u + dnsr_tiles * 4u + dnsr_tiles * 2u * 4u * 2u;
     state.dnsr_history_index = 0u;
     state.dnsr_history_state = {};
   } else {
     ReleaseWrvScreenTexture(state.dnsr_spatial);
-    ReleaseWrvScreenTexture(state.dnsr_temporal);
     for (auto& slot : state.dnsr_history) ReleaseWrvScreenTexture(slot);
     for (auto& slot : state.dnsr_guide) ReleaseWrvScreenTexture(slot);
     ReleaseCom(state.dnsr_tile_mask_uav);
@@ -3602,25 +3627,44 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
   // the dispatch is sized from radiance_w/h and c3 of WrvPass tells it which executable's material flags to test.
   {
     PassBegin(context, profiler::WrvGpuRow::INJECT_GBUFFER);
-    std::array<ID3D11ShaderResourceView*, 4> srvs = {inputs.depth, inputs.mrt0, inputs.color, state.radiance_srv};
+    // M3.10: the key pass first elects one radiance texel per Tier-3 voxel, so inject's face writes no longer depend on
+    // which covering texel ran last. Without the pass or its volume the flag stays 0 and t4 is unbound.
+    const bool inject_key =
+        state.inject_key_cs != nullptr && state.inject_key_srv != nullptr && state.inject_key_uav != nullptr;
     std::array<ID3D11UnorderedAccessView*, 8> uavs = {
         state.albedo_uav, state.normal_uav, state.face_mip_uav[0][0], state.face_mip_uav[1][0],
         state.face_mip_uav[2][0], state.face_mip_uav[3][0], state.face_mip_uav[4][0], state.face_mip_uav[5][0]};
     WrvPassCb pass = {};
+    pass.flags[0] = inject_key ? 1u : 0u;
     pass.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
     pass.flags[2] = profile;
     // Tier-3 foliage voxels are skipped while WRV Foliage Exclusion is on, so AO and bounce never read a stale leaf.
     pass.flags[3] = g_ao_exclude_foliage >= 0.5f ? 1u : 0u;
     pass.trace_state[2] = voxel_blend_bits;
     UploadPassConstants(context, pass);
-    context->CSSetShaderResources(0u, 4u, srvs.data());
+    if (inject_key) {
+      const UINT key_clear[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+      context->ClearUnorderedAccessViewUint(state.inject_key_uav, key_clear);
+      std::array<ID3D11ShaderResourceView*, 4> key_srvs = {
+          inputs.depth, inputs.mrt0, inputs.color, state.radiance_srv};
+      context->CSSetShaderResources(0u, 4u, key_srvs.data());
+      BindComputeConstants(context, inputs.scene_cb);
+      context->CSSetShader(state.inject_key_cs, nullptr, 0u);
+      context->CSSetUnorderedAccessViews(0u, 1u, &state.inject_key_uav, nullptr);
+      context->Dispatch(CeilDiv(state.radiance_w, 8u), CeilDiv(state.radiance_h, 8u), 1u);
+      context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+      context->CSSetShaderResources(0u, 4u, kNullSrvs);
+    }
+    std::array<ID3D11ShaderResourceView*, 5> inject_srvs = {
+        inputs.depth, inputs.mrt0, inputs.color, state.radiance_srv, inject_key ? state.inject_key_srv : nullptr};
+    context->CSSetShaderResources(0u, 5u, inject_srvs.data());
     BindComputeConstants(context, inputs.scene_cb);
     ID3D11ComputeShader* inject_cs = (voxel_blend ? state.inject_blend_cs : state.inject_cs);
     context->CSSetShader(inject_cs, nullptr, 0u);
     context->CSSetUnorderedAccessViews(0u, 8u, uavs.data(), nullptr);
     context->Dispatch(CeilDiv(state.radiance_w, 8u), CeilDiv(state.radiance_h, 8u), 1u);
     context->CSSetUnorderedAccessViews(0u, 8u, kNullUavs, nullptr);
-    context->CSSetShaderResources(0u, 4u, kNullSrvs);
+    context->CSSetShaderResources(0u, 5u, kNullSrvs);
     PassEnd(context, profiler::WrvGpuRow::INJECT_GBUFFER);
   }
 
@@ -4397,6 +4441,9 @@ inline void FillReflectionSettings(WrvReflectionCb& cb) {
   cb.ssr_hit[3] = std::clamp(g_refl_ssr_max_ray_length, 1.f, 500.f);
   cb.ssr_flags[0] =
       static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_refl_ssr_max_intersections)), 8, 256));
+  // M3.10 SSR Ray: Mirror (0) traces the exact reflection, Random (1) samples the roughness lobe. It is the only
+  // settings-derived bit of ssr_flags.z, so both callers OR their frame bits onto it.
+  cb.ssr_flags[2] = std::lround(g_refl_ssr_ray_mode) >= 1 ? 8u : 0u;
   cb.denoiser[1] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_spatial_radius)), 0, 3));
   cb.denoiser[2] = g_refl_hit_reprojection >= 0.5f ? 1.f : 0.f;
   cb.denoiser[3] = g_refl_blur_pass >= 0.5f ? 1.f : 0.f;
@@ -4519,8 +4566,9 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   cb.miss[3] = static_cast<float>(state.refl_env_levels);
   cb.ssr[0] = ssr_ready ? 1u : 0u;
   cb.ssr_flags[1] = state.hiz_levels;
-  // bits 0..7 are the colour-source flags, bits 8..31 the frame index the VNDF noise rotates with.
-  cb.ssr_flags[2] = ((static_cast<uint32_t>(temporal.frame) & 0xFFFFFFu) << 8u)
+  // bits 0..7 are the colour-source flags (bit 3 = SSR Ray Random, pre-set by FillReflectionSettings), bits 8..31 the
+  // frame index the VNDF noise rotates with.
+  cb.ssr_flags[2] |= ((static_cast<uint32_t>(temporal.frame) & 0xFFFFFFu) << 8u)
       | (colour_source == 0u ? (scene_valid ? 1u : 0u) : 4u)
       | (temporal.isfast_noise.handle != 0u ? 2u : 0u);
   cb.ssr_flags[3] = 0u;
@@ -4672,7 +4720,9 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   }
 
   // M3.3 AMD reflection denoiser: spatial -> temporal -> optional blur, all at trace resolution where AMD runs them.
-  // The resolve then only upsamples; Simple keeps the M3.1 post-upsample temporal filter.
+  // The resolve then only upsamples; Simple keeps the M3.1 post-upsample temporal filter. M3.10: the temporal pass writes
+  // the history write slot itself (AMD's layout), so that raw result is what the next frame's temporal pass reads, and the
+  // blur consumes it from the same slot instead of a separate target.
   ID3D11ShaderResourceView* trace_result = state.refl_cone_srv;
   const bool dnsr_active = effective_mode == 1u && state.dnsr_ready;
   const uint32_t dnsr_read = state.dnsr_history_index;
@@ -4699,7 +4749,7 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
           state.dnsr_history[dnsr_read].srv, state.dnsr_guide[dnsr_read].srv,
           motion_ok ? NativeView(temporal.motion) : nullptr, state.dnsr_tile_mask_srv, state.refl_source.srv};
       std::array<ID3D11UnorderedAccessView*, 3> uavs = {
-          state.dnsr_temporal.uav, state.dnsr_variance_uav[dnsr_write], state.dnsr_guide[dnsr_write].uav};
+          state.dnsr_history[dnsr_write].uav, state.dnsr_variance_uav[dnsr_write], state.dnsr_guide[dnsr_write].uav};
       std::array<ID3D11SamplerState*, 2> samplers = {state.point_sampler, state.linear_sampler};
       // b1 carries the previous frame's scene constants so the shader reads their viewProj_g at the same c16 the game's
       // cb_scene uses at b0.
@@ -4719,7 +4769,7 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
       context->CSSetConstantBuffers(1u, 1u, kNullCbs);
     }
     if (blur_pass) {
-      std::array<ID3D11ShaderResourceView*, 3> srvs = {state.dnsr_temporal.srv, state.refl_guide_srv,
+      std::array<ID3D11ShaderResourceView*, 3> srvs = {state.dnsr_history[dnsr_write].srv, state.refl_guide_srv,
                                                        state.dnsr_tile_mask_srv};
       context->CSSetShaderResources(0u, 3u, srvs.data());
       context->CSSetShader(state.dnsr_blur_cs, nullptr, 0u);
@@ -4730,7 +4780,7 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
       context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
       context->CSSetShaderResources(0u, 3u, kNullSrvs);
     }
-    trace_result = blur_pass ? state.dnsr_spatial.srv : state.dnsr_temporal.srv;
+    trace_result = blur_pass ? state.dnsr_spatial.srv : state.dnsr_history[dnsr_write].srv;
   }
 
   // Resolve: guided upsample, plus the M3.1 temporal filter in Simple mode, writing the history the lighting shaders read.
@@ -5724,7 +5774,7 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   }
   cb.ssr[0] = ssr_ready ? 1u : 0u;
   cb.ssr_flags[1] = state.hiz_levels;
-  cb.ssr_flags[2] = ((static_cast<uint32_t>(temporal.frame) & 0xFFFFFFu) << 8u)
+  cb.ssr_flags[2] |= ((static_cast<uint32_t>(temporal.frame) & 0xFFFFFFu) << 8u)
       | (colour_source == 0u ? (scene_valid ? 1u : 0u) : 4u)
       | (temporal.isfast_noise.handle != 0u ? 2u : 0u);
   cb.ssr_flags[3] = 0u;
@@ -6434,6 +6484,8 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.voxel_blend = g_voxel_blend;
   g_runtime_stats.voxel_blend_typed_load = state.typed_uav_load;
   g_runtime_stats.voxel_blend_active = state.voxel_blend_active;
+  g_runtime_stats.inject_key =
+      state.inject_key_cs != nullptr && state.inject_key_srv != nullptr && state.inject_key_uav != nullptr;
   g_runtime_stats.static_reissue_direct = state.total_reissue_direct;
   g_runtime_stats.static_reissue_indirect = state.total_reissue_indirect;
   g_runtime_stats.static_cache_hits = state.total_cache_hits;

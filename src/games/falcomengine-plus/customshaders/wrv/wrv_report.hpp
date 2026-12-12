@@ -1331,6 +1331,7 @@ inline void PublishSnapshot() {
     census.wrv_voxel_blend = g_runtime_stats.voxel_blend;
     census.wrv_voxel_blend_typed_load = g_runtime_stats.voxel_blend_typed_load;
     census.wrv_voxel_blend_active = g_runtime_stats.voxel_blend_active;
+    census.wrv_inject_key = g_runtime_stats.inject_key;
     census.static_reissue_direct = g_runtime_stats.static_reissue_direct;
     census.static_reissue_indirect = g_runtime_stats.static_reissue_indirect;
     census.static_cache_hits = g_runtime_stats.static_cache_hits;
@@ -1757,7 +1758,7 @@ inline void CopyReportToClipboard(const char* game) {
                         snapshot.lighting_draws, snapshot.water_ssr_draws, snapshot.shadow_draws, snapshot.gbuffer_draws,
                         snapshot.forward_t17_draws);
     text += std::format("[wrv_m1]\n  status={} implied_mid={} recapture_pending={}\n"
-                        "  voxel_blend={:.2f} typed_load={} variant={}\n"
+                        "  voxel_blend={:.2f} typed_load={} variant={} inject_key={}\n"
                         "  internal_res={}x{} vram_mb={:.2f}\n"
                         "  voxel_octants_frame=0x{:02X} voxel_octants_clipmap=0x{:02X}\n"
                         "  static_reissue_direct={} static_reissue_indirect={} static_cache_hits={} "
@@ -1771,6 +1772,7 @@ inline void CopyReportToClipboard(const char* game) {
                         census.recapture_pending ? 1u : 0u,
                         census.wrv_voxel_blend, census.wrv_voxel_blend_typed_load ? "yes" : "no",
                         census.wrv_voxel_blend_active ? "blend" : "direct",
+                        census.wrv_inject_key ? "yes" : "no",
                         census.internal_depth_w, census.internal_depth_h,
                         static_cast<double>(census.wrv_vram_bytes) / (1024.0 * 1024.0), census.voxel_octants_frame,
                         census.voxel_octants_clipmap, census.static_reissue_direct, census.static_reissue_indirect,
@@ -1867,6 +1869,7 @@ inline void CopyReportToClipboard(const char* game) {
     const char* refl_miss = g_refl_miss_fallback < 0.5f ? "sky+env"
         : (g_refl_miss_fallback < 1.5f ? "env" : (g_refl_miss_fallback < 2.5f ? "sky" : "black"));
     const char* refl_ssr_source = g_refl_ssr_colour_source < 0.5f ? "prev" : "radiance";
+    const char* refl_ssr_ray = g_refl_ssr_ray_mode < 0.5f ? "mirror" : "random";
     const char* refl_denoiser = g_refl_denoiser < 0.5f ? "simple" : (g_refl_denoiser < 1.5f ? "dnsr" : "off");
     const char* refl_water_roughness =
         g_refl_water_roughness < 0.5f ? "mirror" : (g_refl_water_roughness < 1.5f ? "game" : "custom");
@@ -1878,7 +1881,7 @@ inline void CopyReportToClipboard(const char* game) {
                         "  cone_steps={:.0f} step_scale={:.2f} growth={:.2f} start={:.2f} min_aperture={:.2f}deg "
                         "aperture={:.2f} max_distance={:.2f}x cutoff={:.2f} leak={:.2f}\n"
                         "  temporal_strength={:.2f} clamp={:.2f} mirror_sharpness={:.2f}\n"
-                        "  ssr={} source={} rays={} max_intersections={:.0f} detailed_mip={} thickness={:.2f}"
+                        "  ssr={} source={} ray={} rays={} max_intersections={:.0f} detailed_mip={} thickness={:.2f}"
                         " max_length={:.0f} rays_per_quad={} roughness={:.2f}/{:.2f} edge={:.2f} "
                         "grazing={:.2f}-{:.2f} strength={:.2f}\n"
                         "  denoiser={} reprojection={} spatial_radius={} blur={} variance_guided={} "
@@ -1896,7 +1899,8 @@ inline void CopyReportToClipboard(const char* game) {
                         g_refl_min_aperture_degrees, g_refl_aperture_scale, g_refl_max_distance,
                         g_refl_opacity_cutoff, g_refl_leak_bias,
                         g_refl_temporal_strength, g_refl_temporal_clamp, g_refl_mirror_sharpness,
-                        census.wrv_refl_ssr_active ? "on" : "off", refl_ssr_source, census.wrv_refl_ray_count,
+                        census.wrv_refl_ssr_active ? "on" : "off", refl_ssr_source, refl_ssr_ray,
+                        census.wrv_refl_ray_count,
                         g_refl_ssr_max_intersections, g_refl_ssr_most_detailed_mip, g_refl_ssr_depth_thickness,
                         g_refl_ssr_max_ray_length, 1 << static_cast<int>(g_refl_ssr_rays_per_quad),
                         g_refl_ssr_roughness_cutoff, g_refl_ssr_roughness_fade, g_refl_ssr_edge_fade,

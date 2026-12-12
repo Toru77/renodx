@@ -19244,7 +19244,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .key = "WrvVoxelTemporalBlend",
       .binding = &falcom_wrv::g_voxel_blend,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 0.25f,
+      .default_value = 0.5f,
       .label = "WRV Voxel Temporal Blend",
       .section = "General WRV",
       .tooltip = "How much of this frame's lighting a voxel takes each update; lower is steadier (less reflection and GI "
@@ -21211,6 +21211,20 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .min = 0.f,
       .max = 1.f,
       .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_ssr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrRayMode",
+      .binding = &falcom_wrv::g_refl_ssr_ray_mode,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "SSR Ray",
+      .section = "WRV Reflections",
+      .tooltip = "Mirror traces the exact reflection every frame (stable; roughness blur comes from the denoiser's "
+                 "spatial and blur passes). Random samples the roughness lobe and needs Temporal Strength to average it.",
+      .labels = {"Mirror", "Random"},
       .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
         return wrv_visible() && wrv_ssr_row_enabled();
       },

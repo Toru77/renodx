@@ -29,8 +29,9 @@ THE SOFTWARE.
 // motion-vector path is used instead. The reprojected history is sampled bilinearly, clamped to the weighted mean and
 // standard deviation of a 5x5 Gaussian neighbourhood (sigma 1.5 texels), weighted by normal, roughness and roughness
 // accumulation, and mixed by Temporal Strength. Temporal Clamp is a multiple of AMD's 2.2-sigma clamp width and Mirror
-// Sharpness removes a screen-space mirror's history at roughness 0; a cone-sourced pixel (M3.7, the cone pass's hand-off
-// weight) accumulates at every roughness.
+// Sharpness removes a screen-space mirror's history at roughness 0 in SSR Ray Mirror mode; a cone-sourced pixel (M3.7,
+// the cone pass's hand-off weight) accumulates at every roughness, and with SSR Ray Random (M3.10) every SSR-sourced pixel
+// keeps its history because the ray itself is a random lobe sample that only the temporal average resolves.
 //
 // AMD's WaveReadLaneFirst tile-mask read is a groupshared thread-0 broadcast. The temporal variance mask is the same
 // per-pixel bitfield AMD writes, combined with InterlockedOr in groupshared memory and stored for the next frame's
@@ -39,7 +40,8 @@ THE SOFTWARE.
 // Inputs: t0 spatial result (rgb + coverage), t1 guide, t2 depth, t3 mrt0, t4 cone hit distance, t5 history radiance,
 // t6 history guide (oct normal, roughness), t7 motion, t8 tile mask, t9 the cone pass's (screen-space weight, cone
 // occlusion), b0 cb_scene view transforms, b1 the previous frame's cb_scene, b10 WrvReflection.
-// Outputs: u0 temporally denoised rgb + coverage, u1 temporal variance mask, u2 current history guide.
+// Outputs: u0 the temporally denoised rgb + coverage in the DNSR history pair's write slot (M3.10: this is next frame's
+// history and the blur's input), u1 temporal variance mask, u2 current history guide.
 
 #define WRV_GI_SH_NO_CBUFFER
 #include "../../include/mrt_normal.hlsli"
@@ -122,6 +124,9 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     // M3.7: the cone pass's screen-space hand-off weight says where this pixel's result came from. Below 0.99 the cone
     // supplied at least part of it, so a mirror there is a traced reflection and accumulates like any other covered pixel.
     const bool cone_sourced = g_refl_source.Load(int3(pixel, 0)).x < 0.99;
+    // M3.10: with SSR Ray Random the SSR ray is a roughness-lobe sample, so its history must stay whatever Mirror
+    // Sharpness says; only the temporal average resolves it.
+    const bool random_ray = (refl_ssr_flags.z & 8u) != 0u;
     const bool denoise = !sky && guide.z > 0.0 && (cone_sourced || roughness > 0.0);
 
     float3 result = spatial.rgb;
@@ -192,9 +197,12 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
           const float4 history_guide = g_history_guide.Load(int3(history_texel, 0));
           const float3 history_normal = WrvOctDecode(history_guide.xy);
           const float history_roughness = history_guide.z;
-          // Mirror Sharpness keeps a screen-space mirror's history out at roughness 0; a cone-sourced pixel keeps it, so
-          // it accumulates at full weight whatever its roughness.
-          const float filter = lerp(1.0, saturate(roughness), cone_sourced ? 0.0 : saturate(refl_denoise.z));
+          // Mirror Sharpness keeps a screen-space mirror's history out at roughness 0 in SSR Ray Mirror mode. A
+          // cone-sourced pixel is a traced reflection and a Random-mode SSR pixel is a lobe sample, so both keep full
+          // history whatever their roughness.
+          const float filter = (cone_sourced || random_ray)
+              ? 1.0
+              : lerp(1.0, saturate(roughness), saturate(refl_denoise.z));
           const float normal_weight = pow(max(dot(normal, history_normal), 0.0), kHistoryNormalSigma);
           const float roughness_weight = 1.0
               - smoothstep(kHistoryRoughnessSigmaMin, kHistoryRoughnessSigmaMax, abs(roughness - history_roughness));

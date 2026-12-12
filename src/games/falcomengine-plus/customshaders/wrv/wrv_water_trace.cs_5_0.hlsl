@@ -2,8 +2,8 @@
 //
 // One thread per pixel of a game water SSR draw's own depth/mrt layer, which Kai renders smaller than the screen. Water
 // pixels (the game's own mask) reconstruct position and normal from that layer, derive their roughness from the Water
-// Roughness setting (Mirror, the game's own water roughness term, or the custom value), and trace one screen-space VNDF
-// ray through the depth pyramid exactly like the M3.2 lighting pass (shared WrvSsr* helpers), then hand the uncovered part
+// Roughness setting (Mirror, the game's own water roughness term, or the custom value), and trace one screen-space ray
+// through the depth pyramid exactly like the M3.2 lighting pass (shared WrvSsr* helpers), then hand the uncovered part
 // to the shared WRV cone and its miss fallback (WrvTraceSpecularCone). The result is the M3.1 t52 contract at the layer's
 // resolution: rgb = reflected radiance times Water Reflection Intensity, a = Water Confidence (the blend toward the game's
 // composite) for every traced water pixel. A screen-space hit on another water pixel counts as a miss (the path tracer's
@@ -11,15 +11,17 @@
 // colour. Water misses take the cone, then the remembered sky where the capture covers that direction, then the
 // environment cube the lighting draw cached; the cube is never ahead of the sky.
 //
-// No temporal pass: water is a mirror or nearly so, so the VNDF ray is deterministic and the cone runs at its minimum
-// aperture. The game's own water SSR temporal lerp is skipped for these pixels, and the downstream TAA/upscaler sees the
-// same steady signal Sora 2nd's path-traced water already provides.
+// SSR Ray Mirror (the default) uses the exact reflection of the view direction about the normal for every water pixel,
+// and a zero water roughness is always a mirror whatever that setting says; Random samples the roughness lobe with the
+// VNDF. No temporal pass: water is a mirror or nearly so, so the mirror ray is deterministic and the cone runs at its
+// minimum aperture. The game's own water SSR temporal lerp is skipped for these pixels, and the downstream TAA/upscaler
+// sees the same steady signal Sora 2nd's path-traced water already provides.
 //
 // Inputs: t0 water SSR layer depth, t1 water SSR layer mrt0 (normal + water mask), t2 water roughness source (Kai mrt1,
 // Sora 1st mrt2; unused by Sora 2nd), t3 depth pyramid, t4 scene colour, t5 motion, t7 resolved sky, t8 the lighting
 // draw's environment cube (optional, last miss fallback), t9 IS-FAST noise, t10..t15 face radiance, b0 cb_scene, b10
 // WrvReflection (refl_trace.z intensity, refl_trace.w roughness mode, refl_fallback.z custom roughness, refl_apply.w
-// confidence), b11 WrvClipmap, b12 WrvPass. s0 face sampler, s1 linear, s2 point.
+// confidence, refl_ssr_flags.z bit3 ray mode random), b11 WrvClipmap, b12 WrvPass. s0 face sampler, s1 linear, s2 point.
 // Outputs: u0 rgb radiance + coverage.
 
 #define WRV_GI_SH_NO_CBUFFER
@@ -98,14 +100,20 @@ void main(uint2 p : SV_DispatchThreadID)
   const float3 view_dir = normalize(position - camera);
   const float3 reflection_dir = reflect(view_dir, normal);
 
+  // SSR Ray Mirror (the default) traces the exact reflection every frame; SSR Ray Random samples the water's roughness
+  // lobe and needs the temporal average the opposite setting provides. A mirror depends on neither, so it never jitters.
+  const bool is_mirror = water_roughness <= 0.0;
+  const bool mirror_ray = is_mirror || (refl_ssr_flags.z & 8u) == 0u;
   const uint frame = refl_ssr_flags.z >> 8u;
-  float2 random;
-  if ((refl_ssr_flags.z & 2u) != 0u) {
-    const float2 noise = g_isfast_noise.Load(int4(int2(p & 127u), int(frame) & 31, 0)).rg;
-    const float rotation = (float)(frame & 255u);
-    random = float2(frac(noise.x + rotation * kWrvSsrGoldenRatio), frac(noise.y + rotation * 2.41421356237));
-  } else {
-    random = frac(float2(0.7548776662, 0.5698402910) * float2(p) + (float)frame * 0.5);
+  float2 random = 0.0;
+  if (!mirror_ray) {
+    if ((refl_ssr_flags.z & 2u) != 0u) {
+      const float2 noise = g_isfast_noise.Load(int4(int2(p & 127u), int(frame) & 31, 0)).rg;
+      const float rotation = (float)(frame & 255u);
+      random = float2(frac(noise.x + rotation * kWrvSsrGoldenRatio), frac(noise.y + rotation * 2.41421356237));
+    } else {
+      random = frac(float2(0.7548776662, 0.5698402910) * float2(p) + (float)frame * 0.5);
+    }
   }
 
   float4 ssr = float4(0.0, 0.0, 0.0, 0.0);
@@ -113,18 +121,18 @@ void main(uint2 p : SV_DispatchThreadID)
   if (refl_ssr.x != 0u) {
     const float alpha = saturate(WrvConeAlphaFromAngle(WrvReflectionHalfAngle(water_roughness),
                                                       WrvReflectionHalfAngle(1.0)));
-    const bool is_mirror = water_roughness <= 0.0;
     const float3 screen_origin = float3(uv, depth);
     const float3 view_position = WrvSsrScreenToView(screen_origin, projInv_g);
     const float3 view_normal = mul(float4(normal, 0.0), view_g).xyz;
     const float3 view_direction = normalize(view_position);
-    const float3 view_reflection =
-        WrvSsrSampleReflectionVector(view_direction, normalize(view_normal), alpha, random);
+    const float3 view_reflection = mirror_ray
+        ? reflect(view_direction, normalize(view_normal))
+        : WrvSsrSampleReflectionVector(view_direction, normalize(view_normal), alpha, random);
     const float3 screen_direction = WrvSsrProjectDirection(view_position, view_reflection, screen_origin, proj_g);
-    const uint most_detailed_mip = is_mirror ? 0u : min(refl_ssr.w, 4u);
+    const uint most_detailed_mip = mirror_ray ? 0u : min(refl_ssr.w, 4u);
     const uint max_intersections = clamp(refl_ssr_flags.x, 8u, 256u);
     const uint2 full = uint2(full_w, full_h);
-    const float3 hit = WrvSsrHierarchicalRaymarch(g_hiz, screen_origin, screen_direction, is_mirror, full,
+    const float3 hit = WrvSsrHierarchicalRaymarch(g_hiz, screen_origin, screen_direction, mirror_ray, full,
                                                  most_detailed_mip, max_intersections);
     const WrvSsrHit trace = WrvSsrTraceHit(g_hiz, g_water_mrt0, g_scene, g_water_depth, g_motion, g_point_sampler,
                                            g_linear_sampler, screen_origin, uv, hit, full, mrt_dims, projInv_g,

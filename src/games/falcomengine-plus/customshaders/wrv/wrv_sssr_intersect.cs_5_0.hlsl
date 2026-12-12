@@ -2,8 +2,10 @@
 //
 // One thread per ray from the classify pass's list. The ray direction is a GGX VNDF sample whose alpha comes from the same
 // Falcom half-angle the cone march reads (wrv_reflection_common.hlsli), so the screen-space lobe and the cone describe the
-// same blur; a mirror pixel reflects the view direction about the normal exactly. The march, hit validation and colour
-// fetch are the shared WrvSsr* helpers in wrv_reflection_trace.hlsli: the same code the M3.4 water trace calls.
+// same blur; SSR Ray Mirror (the default) traces the exact reflection of the view direction about the normal for every
+// pixel instead, which is stable without temporal samples, and SSR Ray Random samples the lobe with the VNDF. The march,
+// hit validation and colour fetch are the shared WrvSsr* helpers in wrv_reflection_trace.hlsli: the same code the M3.4
+// water trace calls.
 //
 // Colour source: "Previous frame" samples the lit HDR scene the add-on copied at the tonemap, reprojected through the
 // game's motion vectors with CustomTAA_Reproject (the helper the GI temporal pass already uses), so hits carry the exact
@@ -15,7 +17,7 @@
 //
 // Inputs: t0 scene colour, t1 depth pyramid, t2 mrt0, t3 reflection guide, t4 ray list, t5 motion, t7 IS-FAST noise,
 // t8 ray counter, b0 cb_scene, b10 WrvReflection (refl_ssr_flags.z bit0 previous-frame colour valid, bit1 IS-FAST bound,
-// bits 8..31 frame). s0 point, s1 linear.
+// bit3 ray mode random, bits 8..31 frame). s0 point, s1 linear.
 // Outputs: u0 rgb radiance + hit confidence, u1 world hit distance.
 
 #define WRV_GI_SH_NO_CBUFFER
@@ -79,13 +81,14 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     return;
   }
 
-  // One VNDF sample of the same lobe the cone uses; alpha 1 is the widest the game's cube blurs. A mirror takes the exact
-  // reflection of the view direction about the normal instead, as the game's water and the path-traced water do, so it
-  // never jitters.
+  // One VNDF sample of the same lobe the cone uses; alpha 1 is the widest the game's cube blurs. With SSR Ray Mirror (the
+  // default) every pixel takes the exact reflection of the view direction about the normal instead, as the game's water
+  // and the path-traced water do, so it never jitters; SSR Ray Random samples the lobe and needs Temporal Strength.
   const bool is_mirror = guide.x <= 0.0;
+  const bool mirror_ray = is_mirror || (refl_ssr_flags.z & 8u) == 0u;
   const float alpha = saturate(WrvConeAlphaFromAngle(WrvReflectionHalfAngle(guide.x), WrvReflectionHalfAngle(1.0)));
   float2 random = 0.0;
-  if (!is_mirror)
+  if (!mirror_ray)
   {
     if ((refl_ssr_flags.z & 2u) != 0u)
     {
@@ -105,14 +108,14 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
   const float3 world_normal = DecodeFalcomMrtNormalAsGame(g_mrt0.Load(int3(pf, 0)).xy);
   const float3 view_normal = normalize(mul(float4(world_normal, 0.0), view_g).xyz);
   const float3 view_direction = normalize(view_position);
-  const float3 view_reflection = is_mirror
+  const float3 view_reflection = mirror_ray
       ? reflect(view_direction, view_normal)
       : WrvSsrSampleReflectionVector(view_direction, view_normal, alpha, random);
   const float3 screen_direction = WrvSsrProjectDirection(view_position, view_reflection, screen_origin, proj_g);
 
-  const uint most_detailed_mip = is_mirror ? 0u : min(refl_ssr.w, 4u);
+  const uint most_detailed_mip = mirror_ray ? 0u : min(refl_ssr.w, 4u);
   const uint max_intersections = clamp(refl_ssr_flags.x, 8u, 256u);
-  const float3 hit = WrvSsrHierarchicalRaymarch(g_hiz, screen_origin, screen_direction, is_mirror, full,
+  const float3 hit = WrvSsrHierarchicalRaymarch(g_hiz, screen_origin, screen_direction, mirror_ray, full,
                                                most_detailed_mip, max_intersections);
   const WrvSsrHit trace = WrvSsrTraceHit(g_hiz, g_mrt0, g_scene, g_depth, g_motion, g_point_sampler, g_linear_sampler,
                                          screen_origin, uv, hit, full, full, projInv_g, viewProjInv_g);

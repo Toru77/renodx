@@ -11,15 +11,20 @@
 // the voxelizer) is deliberately not touched here: it proves off-screen voxel coverage and must not be contaminated by
 // the visible G-buffer.
 //
-// wrv_inject_gbuf_blend.cs_5_0.hlsl compiles this file with WRV_VOXEL_BLEND: a voxel covers several radiance texels, so
-// the direct face store is a last-writer-wins race whose winner changes every frame. The blend variant lerps into the
-// texel already in the volume (wrv_trace_state.z carries the weight) for a voxel that was Tier 3 before this write.
+// M3.10: a voxel covers many radiance texels, so without a winner every visible voxel is a last-writer-wins race whose
+// writer, radiance, normal and face coverage change every frame. wrv_inject_key.cs_5_0.hlsl runs first (WRV_INJECT_KEY)
+// and InterlockedMins one key per covered voxel; this pass then writes a voxel only where the stored key is its own, so
+// exactly one near-centre texel owns it. wrv_pass_flags.x is that key test's gate: when the key pass or its volume is
+// unavailable the flag is 0, the voxels are not read and inject keeps working.
+//
+// wrv_inject_gbuf_blend.cs_5_0.hlsl compiles this file with WRV_VOXEL_BLEND: the direct face store lerps into the texel
+// already in the volume (wrv_trace_state.z carries the weight) for a voxel that was Tier 3 before this write.
 //
 // Dynamic character pixels are excluded. They are lit by the game's toon path with their own ambient and rim terms, so
 // injecting them leaves character-shaped ghosts in the volume after the character moves away.
 //
-// Inputs: t0 depth, t1 mrt0, t2 colorTexture, t3 g_wrv_radiance, b0 cb_scene, b11 WrvClipmap, b12 WrvPass
-// (flags.y = depth inverted, flags.z = profile: 0 Sora 1st, 1 Sora 2nd, 2 Kai).
+// Inputs: t0 depth, t1 mrt0, t2 colorTexture, t3 g_wrv_radiance, t4 the inject key volume, b0 cb_scene, b11 WrvClipmap,
+// b12 WrvPass (flags.x inject key gate, flags.y = depth inverted, flags.z = profile: 0 Sora 1st, 1 Sora 2nd, 2 Kai).
 
 #include "../../include/mrt_normal.hlsli"
 #include "wrv_common.hlsli"
@@ -29,14 +34,31 @@ Texture2D<uint4> g_mrt0 : register(t1);
 Texture2D<float4> g_color : register(t2);
 Texture2D<float4> g_wrv_radiance : register(t3);
 
+#ifdef WRV_INJECT_KEY
+// The key pass has no radiance writer: u0 is the R32_UINT key volume it builds, so u1..u7 are not declared.
+RWTexture3D<uint> g_inject_key : register(u0);
+#else
 RWTexture3D<uint> g_wrv_albedo_tier : register(u0);
 RWTexture3D<uint> g_wrv_normal : register(u1);
 RWTexture3D<float4> g_wrv_faces[6] : register(u2);
+Texture3D<uint> g_inject_key : register(t4);
+#endif
 
 cbuffer cb_scene : register(b0)
 {
   float4x4 viewProjInv_g : packoffset(c20);
 };
+
+// M3.10: picks the winner among the radiance texels covering one cascade's voxel. `d` is this texel's distance from the
+// voxel centre in voxel units, so the smallest key is the texel nearest the centre; the texel index breaks ties, which
+// makes the winner deterministic for a given camera and surface.
+uint WrvInjectKey(float3 world, uint cascade, uint2 p)
+{
+  const float3 voxel_size = wrv_cascade_voxel_size[cascade].xyz;
+  const float3 centre = (floor(world / voxel_size) + 0.5) * voxel_size;
+  const float d = saturate(length((world - centre) / voxel_size) / 0.8660254);
+  return ((uint)(d * 1048575.0) << 12) | ((p.x * 7u + p.y * 13u) & 0xFFFu);
+}
 
 [numthreads(8, 8, 1)]
 void main(uint2 p : SV_DispatchThreadID)
@@ -87,6 +109,12 @@ void main(uint2 p : SV_DispatchThreadID)
     const int3 window = WrvWindowVoxel(world, cascade);
     if (!WrvWindowInside(window)) continue;
     const uint3 stacked = WrvStackedFromWindow(window, cascade);
+    const uint key = WrvInjectKey(world, cascade, p);
+#ifdef WRV_INJECT_KEY
+    InterlockedMin(g_inject_key[stacked], key);
+#else
+    // Only the texel whose key won this voxel writes it, so the face value no longer depends on the last writer.
+    if (wrv_pass_flags.x != 0u && g_inject_key[stacked] != key) continue;
 #ifdef WRV_VOXEL_BLEND
     const uint previous_tier = WrvTier(g_wrv_albedo_tier[stacked]);
 #endif
@@ -99,8 +127,7 @@ void main(uint2 p : SV_DispatchThreadID)
           ? float4(WrvClampFp16(rad_e.rgb), face_opacity)
           : float4(0.0, 0.0, 0.0, 0.0);
 #ifdef WRV_VOXEL_BLEND
-      // Every radiance texel covering this voxel writes the same texel, and which one runs last changes per frame. A
-      // voxel that was already Tier 3 takes a fraction of this write, so the result no longer depends on the winner.
+      // A voxel that was already Tier 3 takes a fraction of this write, so a changing winner cannot pop the volume.
       if (previous_tier == 3u) {
         const float4 previous_face = g_wrv_faces[face][stacked];
         if (previous_face.a > 1e-4f) {
@@ -110,5 +137,6 @@ void main(uint2 p : SV_DispatchThreadID)
 #endif
       g_wrv_faces[face][stacked] = face_value;
     }
+#endif
   }
 }
