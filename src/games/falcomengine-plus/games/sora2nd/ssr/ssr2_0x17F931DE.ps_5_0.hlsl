@@ -88,6 +88,7 @@ TextureCube<float4> texEnvMap_g : register(t17);
 TextureCube<float4> dynCubeHistPosTex : register(t29);
 TextureCube<float4> dynCubeVanillaTex : register(t30);
 Texture2D<float4> ptReflTexture : register(t48);  // world/pt M4 traced reflection, bound while pt_refl_bound
+Texture2D<float4> wrvWaterTex : register(t52);  // WRV M3.4 water reflection, bound while wrv_water_bound
 
 #include "../../../shared.h"
 #include "../../../customshaders/dyncube/dyncube_sample.hlsli"
@@ -135,6 +136,16 @@ void main(
       if (ptRefl.a > 0.0) o0 = float4(min(ptRefl.rgb, 65472.0), 1.0);
     }
     return;
+  }
+  // WRV M3.4: the water trace ran ahead of this composite from the ssr1 layer and is bound at t52. Water pixels with
+  // coverage take it instead of the DynCube composite, so they skip the vanilla march's input and the temporal lerp; PT
+  // reflections above keep precedence, and an unbound t52 leaves this shader bit-identical.
+  if (shader_injection_data.wrv_water_bound > 0.5f) {
+    const float4 wrvWater = wrvWaterTex.SampleLevel(samPoint_s, v1.xy, 0);
+    if ((((int)mrtRaw.w) & 2) != 0 && wrvWater.a > 0.0) {
+      o0 = float4(min(wrvWater.rgb, 65472.0), wrvWater.a);
+      return;
+    }
   }
   // Composite debug views (water-SSR observability — the lighting-local debug
   // views never execute on forward water pixels, so the composite carries its own).

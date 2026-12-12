@@ -21,9 +21,9 @@ cbuffer WrvReflection : register(b10)
   float4 refl_miss;    // x miss fallback, y strength, z env cube face texels, w env cube mip count
   float4 refl_denoise; // x temporal strength, y clamp sigma, z mirror sharpness, w leak bias
   float4 refl_rough;   // x roughness scale, y roughness curve, z mirror threshold, w aperture scale
-  float4 refl_trace;   // x min aperture (radians), y max distance (m)
-  float4 refl_apply;   // x surfaces, y crystal, z planar mirrors, w reserved water
-  float4 refl_fallback; // x rough fallback start, y rough fallback width
+  float4 refl_trace;   // x min aperture (radians), y max distance (m), z water intensity, w water roughness mode
+  float4 refl_apply;   // x surfaces, y crystal, z planar mirrors, w water confidence
+  float4 refl_fallback; // x rough fallback start, y rough fallback width, z water custom roughness
   uint4 refl_ssr;      // x enable, y colour source (0 previous frame, 1 WRV radiance), z rays per quad, w most detailed mip
   float4 refl_ssr_fade; // x roughness cutoff, y roughness fade width, z grazing fade start, w grazing fade end
   float4 refl_ssr_hit; // x edge fade, y confidence strength, z depth thickness (m), w max ray length (m)

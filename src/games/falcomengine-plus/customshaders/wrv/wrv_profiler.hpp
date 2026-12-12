@@ -116,6 +116,7 @@ inline constexpr std::array<const char*, kWrvGpuRowCount> kWrvGpuRowLabels = {
     "Scene colour copy",
     "Copy lamp readback",
     "Copy octant readback",
+    "Water trace",
     "Game lighting draw",
     "Kai reflective draw",
 };
@@ -529,7 +530,9 @@ inline void BuildSnapshot() {
 
   double wrv_compute_ms = 0.0;
   for (uint32_t row = 0u; row < kWrvGpuComputeRows; ++row) wrv_compute_ms += gpu_avg[row];
-  const double consumers_ms = gpu_avg[static_cast<uint32_t>(WrvGpuRow::GAME_LIGHTING_DRAW)]
+  const double consumers_ms =
+      gpu_avg[static_cast<uint32_t>(WrvGpuRow::WATER_TRACE)]
+      + gpu_avg[static_cast<uint32_t>(WrvGpuRow::GAME_LIGHTING_DRAW)]
       + gpu_avg[static_cast<uint32_t>(WrvGpuRow::KAI_REFLECTIVE_DRAW)];
   snapshot.wrv_compute_ms = wrv_compute_ms;
   snapshot.wrv_with_consumers_ms = wrv_compute_ms + consumers_ms;

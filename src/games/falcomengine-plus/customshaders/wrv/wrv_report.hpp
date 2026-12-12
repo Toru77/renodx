@@ -1302,6 +1302,9 @@ inline void PublishSnapshot() {
     census.wrv_refl_bytes = g_runtime_stats.refl_bytes;
     census.wrv_refl_ssr_active = g_runtime_stats.refl_ssr_active;
     census.wrv_refl_ray_count = g_runtime_stats.refl_ray_count;
+    census.wrv_refl_water_active = g_runtime_stats.reflections_water_active;
+    census.wrv_refl_water_bound = g_runtime_stats.reflections_water_bound;
+    census.wrv_refl_water_hook = g_runtime_stats.refl_water_hook;
     census.wrv_foliage_exclusion = g_runtime_stats.foliage_exclusion;
     census.wrv_foliage_pairs = g_runtime_stats.foliage_pairs;
     census.wrv_foliage_ambiguous = g_runtime_stats.foliage_ambiguous;
@@ -1853,6 +1856,8 @@ inline void CopyReportToClipboard(const char* game) {
         : (g_refl_miss_fallback < 1.5f ? "env" : (g_refl_miss_fallback < 2.5f ? "sky" : "black"));
     const char* refl_ssr_source = g_refl_ssr_colour_source < 0.5f ? "prev" : "radiance";
     const char* refl_denoiser = g_refl_denoiser < 0.5f ? "simple" : (g_refl_denoiser < 1.5f ? "dnsr" : "off");
+    const char* refl_water_roughness =
+        g_refl_water_roughness < 0.5f ? "mirror" : (g_refl_water_roughness < 1.5f ? "game" : "custom");
     const int refl_spatial_radius = std::clamp<int>(static_cast<int>(std::lround(g_refl_spatial_radius)), 0, 3);
     text += std::format("[wrv_reflections]\n  on={} bound={} temporal={} trace={} env_face={} env_levels={} "
                         "vram_mb={:.2f}\n"
@@ -1865,7 +1870,9 @@ inline void CopyReportToClipboard(const char* game) {
                         " max_length={:.0f} rays_per_quad={} roughness={:.2f}/{:.2f} edge={:.2f} "
                         "grazing={:.2f}-{:.2f} strength={:.2f}\n"
                         "  denoiser={} reprojection={} spatial_radius={} blur={} variance_guided={} "
-                        "variance_threshold={:.4f}\n",
+                        "variance_threshold={:.4f}\n"
+                        "  water={} apply={} bound={} hook={} intensity={:.2f} roughness={} value={:.3f} "
+                        "confidence={:.2f}\n",
                         census.wrv_refl_active ? "on" : "off", census.wrv_refl_bound ? "yes" : "no",
                         census.wrv_refl_temporal_active ? "yes" : "no", refl_trace, census.wrv_refl_env_face,
                         census.wrv_refl_env_levels, static_cast<double>(census.wrv_refl_bytes) / (1024.0 * 1024.0),
@@ -1883,7 +1890,11 @@ inline void CopyReportToClipboard(const char* game) {
                         g_refl_ssr_grazing_start, g_refl_ssr_grazing_end, g_refl_ssr_confidence_strength,
                         refl_denoiser, g_refl_hit_reprojection >= 0.5f ? "hit" : "motion", refl_spatial_radius,
                         g_refl_blur_pass >= 0.5f ? "on" : "off", g_refl_ssr_variance_guided >= 0.5f ? "on" : "off",
-                        g_refl_ssr_variance_threshold);
+                        g_refl_ssr_variance_threshold,
+                        census.wrv_refl_water_active ? "on" : "off", g_refl_apply_water >= 0.5f ? 1 : 0,
+                        census.wrv_refl_water_bound ? "yes" : "no", census.wrv_refl_water_hook.c_str(),
+                        g_refl_water_intensity, refl_water_roughness, g_refl_water_roughness_value,
+                        g_refl_water_confidence);
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"

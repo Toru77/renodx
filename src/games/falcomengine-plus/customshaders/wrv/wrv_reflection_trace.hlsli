@@ -1,0 +1,312 @@
+// wrv_reflection_trace.hlsli - WRV M3.2/M3.4 screen-space ray and specular cone shared by the lighting reflection chain
+// (wrv_sssr_intersect, wrv_spec_cone) and the water trace (wrv_water_trace).
+//
+// The screen-space march is a CS 5.0 port of AMD's Intersect (customshaders/SSR/ShaderLibDX_AMD_SSSR, MIT; see
+// Intersect.hlsl, ffx_sssr.h and Common.hlsl for CreateTBN/SampleGGXVNDF/ProjectDirection). The ray is a GGX VNDF sample
+// whose alpha comes from the same Falcom half-angle the cone march reads (wrv_reflection_common.hlsli), then walked
+// through the two-pass depth pyramid (wrv_hiz) in screen UV space with AMD's hierarchical advance. The hit is validated
+// against the hit pixel's own depth and normal plus a confidence from SSR Depth Thickness, and its colour is the lit HDR
+// scene reprojected through the game's motion vectors (CustomTAA_Reproject) or the half-resolution WRV sender radiance.
+//
+// The cone is the M3.1 specular cone plus the M3.1 miss fallback: the same march and fallback for surfaces and water, so
+// their blur and misses cannot diverge.
+//
+// Requires wrv_common.hlsli (clipmap constants, aniso face sampling) and wrv_reflection_common.hlsli (b10 and the Falcom
+// angle mapping). The scene matrices are parameters because each caller declares its own cb_scene subset.
+
+#ifndef WRV_REFLECTION_TRACE_HLSLI
+#define WRV_REFLECTION_TRACE_HLSLI
+
+#include "wrv_gi_sh_common.hlsli"  // WrvHemiOctEncode for the miss fallback's remembered sky
+#include "../taa/taa_reproject.hlsli"
+
+static const float kWrvSsrFloatMax = 3.402823466e+38;
+static const float kWrvSsrGoldenRatio = 1.61803398875;
+static const float kWrvConeMinAlpha = 1e-4;
+
+struct WrvSsrHit {
+  float3 radiance;
+  float confidence;
+  float distance;
+};
+
+float WrvSsrLoadDepth(Texture2D<float> hiz, uint2 full, float2 position, uint mip) {
+  const uint2 dims = max(uint2(1u, 1u), uint2(full.x >> mip, full.y >> mip));
+  return hiz.Load(int3(min((uint2)max(position, 0.0), dims - 1u), mip));
+}
+
+float3 WrvSsrScreenToView(float3 screen_space, float4x4 proj_inv) {
+  const float4 view_h = mul(float4(screen_space.x * 2.0 - 1.0, 1.0 - screen_space.y * 2.0, screen_space.z, 1.0),
+                            proj_inv);
+  return view_h.xyz / max(view_h.w, 1e-6);
+}
+
+float3 WrvSsrScreenToWorld(float3 screen_space, float4x4 view_proj_inv) {
+  const float4 world_h = mul(float4(screen_space.x * 2.0 - 1.0, 1.0 - screen_space.y * 2.0, screen_space.z, 1.0),
+                             view_proj_inv);
+  return world_h.xyz / max(world_h.w, 1e-6);
+}
+
+// AMD's ProjectPosition/ProjectDirection: origin and direction in the same space, mat must reach clip space.
+float3 WrvSsrProjectDirection(float3 origin, float3 direction, float3 screen_origin, float4x4 proj) {
+  float4 projected = mul(float4(origin + direction, 1.0), proj);
+  projected.xyz /= projected.w;
+  projected.xy = 0.5 * projected.xy + 0.5;
+  projected.y = 1.0 - projected.y;
+  return projected.xyz - screen_origin;
+}
+
+// http://jcgt.org/published/0007/04/01/paper.pdf by Eric Heitz; AMD's SampleGGXVNDF transcription.
+float3 WrvSsrSampleGgxVndf(float3 ve, float alpha_x, float alpha_y, float u1, float u2) {
+  const float3 vh = normalize(float3(alpha_x * ve.x, alpha_y * ve.y, ve.z));
+  const float lensq = vh.x * vh.x + vh.y * vh.y;
+  const float3 t1 = lensq > 0.0 ? float3(-vh.y, vh.x, 0.0) * rsqrt(lensq) : float3(1.0, 0.0, 0.0);
+  const float3 t2 = cross(vh, t1);
+  const float r = sqrt(u1);
+  const float phi = 6.283185307179586 * u2;
+  const float p1 = r * cos(phi);
+  float p2 = r * sin(phi);
+  const float s = 0.5 * (1.0 + vh.z);
+  p2 = (1.0 - s) * sqrt(max(1.0 - p1 * p1, 0.0)) + s * p2;
+  const float3 nh = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * vh;
+  return normalize(float3(alpha_x * nh.x, alpha_y * nh.y, max(0.0, nh.z)));
+}
+
+// AMD's SampleReflectionVector: the GGX lobe around `normal` in a TBN built from it, returning the reflected view ray.
+float3 WrvSsrSampleReflectionVector(float3 view_direction, float3 normal, float alpha, float2 random) {
+  const float3 up = abs(normal.z) > 0.0
+      ? float3(0.0, -normal.z, normal.y) * rsqrt(max(normal.y * normal.y + normal.z * normal.z, 1e-12))
+      : float3(normal.y, -normal.x, 0.0) * rsqrt(max(normal.x * normal.x + normal.y * normal.y, 1e-12));
+  const float3 tangent = up;
+  const float3 bitangent = cross(normal, up);
+  const float3 view_tbn = float3(dot(-view_direction, tangent), dot(-view_direction, bitangent),
+                                 dot(-view_direction, normal));
+  const float3 sampled = WrvSsrSampleGgxVndf(view_tbn, alpha, alpha, random.x, random.y);
+  const float3 reflected_tbn = reflect(-view_tbn, sampled);
+  return tangent * reflected_tbn.x + bitangent * reflected_tbn.y + normal * reflected_tbn.z;
+}
+
+// AMD's FFX_SSSR_HierarchicalRaymarch with the depth direction taken from the game.
+float3 WrvSsrHierarchicalRaymarch(Texture2D<float> hiz, float3 origin, float3 direction, bool is_mirror, uint2 full,
+                                  uint most_detailed_mip, uint max_intersections) {
+  const bool inverted = refl_flags.y != 0u;
+  const float3 inv_direction = direction != 0.0 ? 1.0 / direction : kWrvSsrFloatMax;
+  const float2 screen_size = float2(full);
+
+  uint current_mip = most_detailed_mip;
+  float2 mip_resolution = screen_size * exp2(-(float)current_mip);
+  // Overshoot into the next texel so a ray never stalls exactly on a boundary.
+  float2 uv_offset = 0.005 * exp2((float)most_detailed_mip) / screen_size;
+  uv_offset = direction.xy < 0.0 ? -uv_offset : uv_offset;
+  const float2 floor_offset = direction.xy < 0.0 ? 0.0 : 1.0;
+
+  // Initial advance: intersect the ray with the half box pointing away from its origin.
+  const float2 mip_position = mip_resolution * origin.xy;
+  const float2 xy_plane = (floor(mip_position) + floor_offset) / mip_resolution + uv_offset;
+  const float2 initial_t = (xy_plane - origin.xy) * inv_direction.xy;
+  float current_t = min(initial_t.x, initial_t.y);
+  float3 position = origin + current_t * direction;
+
+  [loop]
+  for (uint step = 0u; step < max_intersections && current_mip >= most_detailed_mip; ++step) {
+    const float2 cell = mip_resolution * position.xy;
+    const float surface_z = WrvSsrLoadDepth(hiz, full, cell, current_mip);
+    const float2 boundary_xy = (floor(cell) + floor_offset) / mip_resolution + uv_offset;
+    float3 boundary_t = (float3(boundary_xy, surface_z) - origin) * inv_direction;
+    // Ignore the cell's z plane when the ray leaves the depth range through it.
+    boundary_t.z = inverted ? (direction.z < 0.0 ? boundary_t.z : kWrvSsrFloatMax)
+                            : (direction.z > 0.0 ? boundary_t.z : kWrvSsrFloatMax);
+    const float t_min = min(min(boundary_t.x, boundary_t.y), boundary_t.z);
+    const bool above_surface = inverted ? (surface_z < position.z) : (surface_z > position.z);
+    const bool skipped_tile = t_min != boundary_t.z && above_surface;
+    if (above_surface) current_t = t_min;
+    position = origin + current_t * direction;
+    if (skipped_tile) {
+      ++current_mip;
+      mip_resolution *= 0.5;
+    } else {
+      if (current_mip == 0u) break;
+      --current_mip;
+      mip_resolution *= 2.0;
+    }
+  }
+  return position;
+}
+
+// AMD's FFX_SSSR_ValidateHit (frustum, self-hit, background, backface, thickness) and the hit's colour fetch. A miss
+// writes zero confidence so the cone takes over there.
+WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<float4> scene,
+                         Texture2D<float4> depth, Texture2D<float4> motion, SamplerState point_sampler,
+                         SamplerState linear_sampler, float3 screen_origin, float2 uv, float3 hit, uint2 full,
+                         uint2 mrt_dims, float4x4 proj_inv, float4x4 view_proj_inv) {
+  WrvSsrHit result;
+  result.radiance = 0.0;
+  result.confidence = 0.0;
+  result.distance = 0.0;
+  if (!all(hit.xy >= 0.0) || !all(hit.xy <= 1.0)) return result;
+
+  const bool self_hit = all(abs(hit.xy - uv) < 2.0 / float2(full));
+  const uint2 hit_texel = min((uint2)(float2(full) * hit.xy), full - 1u);
+  const uint2 mrt_texel = min((uint2)(float2(mrt_dims) * hit.xy), max(mrt_dims, uint2(1u, 1u)) - 1u);
+  const float surface_z = hiz.Load(int3(hit_texel, 0));
+  const bool hit_sky = (refl_flags.y != 0u) ? (surface_z <= 0.0) : (surface_z >= 1.0);
+  const float3 world_origin = WrvSsrScreenToWorld(screen_origin, view_proj_inv);
+  const float3 world_hit = WrvSsrScreenToWorld(hit, view_proj_inv);
+  const float3 world_ray = world_hit - world_origin;
+  const float world_length = length(world_ray);
+  const float3 hit_normal = DecodeFalcomMrtNormalAsGame(mrt0.Load(int3(mrt_texel, 0)).xy);
+  const bool back_face = dot(hit_normal, world_ray) > 0.0;
+  float confidence = 0.0;
+  if (!self_hit && !hit_sky && !back_face && world_length <= max(refl_ssr_hit.w, 1.0)) {
+    const float3 view_surface = WrvSsrScreenToView(float3(hit.xy, surface_z), proj_inv);
+    const float3 view_hit = WrvSsrScreenToView(hit, proj_inv);
+    const float thickness_distance = length(view_surface - view_hit);
+    confidence = 1.0 - smoothstep(0.0, max(refl_ssr_hit.z, 0.01), thickness_distance);
+    confidence *= confidence;
+  }
+
+  float3 radiance = 0.0;
+  if (confidence > 0.0) {
+    if ((refl_ssr_flags.z & 4u) != 0u) {
+      // WRV radiance: the current frame's half-resolution sender radiance, no history.
+      radiance = max(scene.SampleLevel(linear_sampler, hit.xy, 0).rgb, 0.0);
+    } else {
+      // Previous frame: reproject the hit through the game's motion vectors, exactly as the GI temporal pass does.
+      float motion_pixels = 0.0;
+      float depth_spread = 0.0;
+      const float2 history_uv = CustomTAA_Reproject(hit.xy, depth, point_sampler, motion, linear_sampler,
+                                                    1.0 / float2(full), float2(1.0, 1.0), motion_pixels, depth_spread);
+      if (all(history_uv >= 0.0) && all(history_uv <= 1.0)) {
+        radiance = max(scene.SampleLevel(linear_sampler, history_uv, 0).rgb, 0.0);
+      } else {
+        confidence = 0.0;
+      }
+    }
+  }
+
+  result.radiance = radiance;
+  result.confidence = confidence;
+  result.distance = confidence > 0.0 ? world_length : 0.0;
+  return result;
+}
+
+// M3.2 hand-off weight: the screen-space hit confidence faded out as the surface gets rough, as it turns to face the
+// camera and toward the screen border, then scaled by Confidence Strength. 1 means the screen-space hit fully replaces
+// this texel's cone.
+float WrvSsrHandoffWeight(float2 uv, float3 normal, float3 view_dir, float roughness, float confidence) {
+  const float grazing = 1.0 - smoothstep(refl_ssr_fade.z, max(refl_ssr_fade.w, refl_ssr_fade.z + 1e-3),
+                                         saturate(dot(normal, -view_dir)));
+  const float roughness_fade =
+      1.0 - smoothstep(refl_ssr_fade.x, refl_ssr_fade.x + max(refl_ssr_fade.y, 1e-3), roughness);
+  const float2 border_width =
+      max(refl_ssr_hit.x * float2((float)refl_dims.w / (float)max(refl_dims.z, 1u), 1.0), 1e-5);
+  const float2 border = smoothstep(0.0, border_width, uv) * (1.0 - smoothstep(1.0 - border_width, 1.0, uv));
+  return saturate(saturate(confidence) * roughness_fade * grazing * border.x * border.y
+                  * max(refl_ssr_hit.y, 0.0));
+}
+
+// M3.1 specular cone plus the M3.1 miss fallback, shared by the surface cone pass and the water trace. The march starts
+// at P + N * Start Offset * C0 voxel, grows the step with the cone width and stops at Max Distance or Opacity Cutoff;
+// the remaining transmittance takes the Miss Fallback (remembered sky, environment cube at the Falcom-matched mip, both
+// blended by sky confidence, or black).
+void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir, float tuned_roughness,
+                          SamplerState face_sampler, Texture2D<float4> sky, TextureCube<float4> env_cube,
+                          SamplerState sky_sampler, out float3 radiance, out float occlusion, out float hit_distance,
+                          out float cone_hit) {
+  radiance = 0.0;
+  occlusion = 0.0;
+  hit_distance = 0.0;
+  cone_hit = 0.0;
+
+  const float voxel_c0 = max(wrv_cascade_voxel_size[0].x, 1e-4);
+  const float3 origin = position + normal * (max(refl_cone.z, 0.0) * voxel_c0);
+  const float env_face = max(refl_miss.z, 1.0);
+  const float env_levels = max(refl_miss.w, 1.0);
+  const float half_angle = WrvReflectionHalfAngle(tuned_roughness);
+  const float tan_half = max(tan(max(half_angle, 1e-4)), 1e-4);
+  const float max_distance = max(refl_trace.y, 1e-3);
+  const float step_scale = max(refl_cone.y, 0.01);
+  const float leak_bias = max(refl_denoise.w, 0.0);
+  const uint max_steps = clamp((uint)refl_cone.x, 1u, 256u);
+  const float opacity_cutoff = saturate(refl_cone.w);
+
+  float travel = max(voxel_c0 * 0.5, 1e-3);
+  [loop]
+  for (uint step = 0u; step < max_steps; ++step) {
+    if (travel > max_distance) break;
+    const float diameter = max(2.0 * travel * tan_half, 1e-3);
+    uint cascade = 0u;
+    bool in_bounds = false;
+    const float4 sample = WrvSampleAnisoFaces(origin + reflection_dir * travel, reflection_dir, diameter, 1.0,
+                                              face_sampler, cascade, in_bounds);
+    if (!in_bounds) break;
+    const float voxel_c = max(wrv_cascade_voxel_size[cascade].x, voxel_c0);
+    const float step_length = max(voxel_c, diameter * 0.75 * step_scale);
+    if (sample.a > kWrvConeMinAlpha) {
+      const float opacity = saturate(sample.a * leak_bias);
+      const float step_alpha =
+          1.0 - pow(max(1.0 - opacity, kWrvConeMinAlpha), step_length / max(diameter, voxel_c));
+      if (hit_distance <= 0.0) hit_distance = travel;
+      radiance += (1.0 - occlusion) * step_alpha * sample.rgb;
+      occlusion += (1.0 - occlusion) * step_alpha;
+    }
+    if (occlusion >= opacity_cutoff) break;
+    travel += step_length;
+  }
+  cone_hit = occlusion;
+
+  // Miss fallback: fill the remaining transmittance. The mode is 0 Sky + Env cube, 1 Env cube only, 2 Sky only, 3 Black.
+  const uint mode = (uint)refl_miss.x;
+  const float miss_strength = max(refl_miss.y, 0.0);
+  const float remain = 1.0 - occlusion;
+  if (remain > 1e-3 && mode != 3u) {
+    float3 env = 0.0;
+    float env_weight = 0.0;
+    if ((mode == 0u || mode == 1u) && refl_miss.z > 0.0 && refl_miss.w > 0.0) {
+      const float env_mip = saturate(tuned_roughness) * max(env_levels - 1.0, 0.0);
+      const float3 sampled = env_cube.SampleLevel(sky_sampler, float3(1.0, -1.0, -1.0) * reflection_dir, env_mip).rgb;
+      if (all(isfinite(sampled))) {
+        env = max(sampled, 0.0);
+        env_weight = 1.0;
+      }
+    }
+    float3 sky_value = 0.0;
+    float sky_confidence = 0.0;
+    if (mode == 0u || mode == 2u) {
+      uint sky_w = 0u;
+      uint sky_h = 0u;
+      sky.GetDimensions(sky_w, sky_h);
+      if (sky_w > 0u && sky_h > 0u) {
+        float3 sky_dir = float3(reflection_dir.x, max(reflection_dir.y, 0.0), reflection_dir.z);
+        const float sky_length = length(sky_dir);
+        sky_dir = sky_length > 1e-6 ? sky_dir / sky_length : float3(0.0, 1.0, 0.0);
+        const float4 sampled = sky.SampleLevel(sky_sampler, saturate(WrvHemiOctEncode(sky_dir) * 0.5 + 0.5), 0.0);
+        if (all(isfinite(sampled.rgb))) {
+          sky_value = max(sampled.rgb, 0.0);
+          sky_confidence = saturate(sampled.a);
+        }
+      }
+    }
+    float3 fallback = 0.0;
+    float fallback_weight = 0.0;
+    if (mode == 0u) {
+      if (env_weight > 0.0) {
+        fallback = lerp(env, sky_value, sky_confidence);
+        fallback_weight = 1.0;
+      } else if (sky_confidence > 0.0) {
+        fallback = sky_value * sky_confidence;
+        fallback_weight = 1.0;
+      }
+    } else if (mode == 1u) {
+      fallback = env;
+      fallback_weight = env_weight;
+    } else {
+      fallback = sky_value * sky_confidence;
+      fallback_weight = sky_confidence > 0.0 ? 1.0 : 0.0;
+    }
+    radiance += remain * fallback * miss_strength;
+    occlusion = saturate(occlusion + remain * fallback_weight * saturate(miss_strength));
+  }
+}
+
+#endif  // WRV_REFLECTION_TRACE_HLSLI

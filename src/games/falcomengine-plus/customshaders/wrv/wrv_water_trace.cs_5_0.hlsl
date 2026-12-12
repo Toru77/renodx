@@ -1,0 +1,143 @@
+// wrv_water_trace.cs_5_0.hlsl - WRV M3.4 water reflections.
+//
+// One thread per full-resolution pixel of a game water SSR draw's own depth/mrt layer. Water pixels (the game's own mask)
+// reconstruct position and normal from that layer, derive their roughness from the Water Roughness setting (Mirror, the
+// game's own water roughness term, or the custom value), and trace one screen-space VNDF ray through the depth pyramid
+// exactly like the M3.2 lighting pass (shared WrvSsr* helpers), then hand the uncovered part to the shared WRV cone and
+// its miss fallback (WrvTraceSpecularCone). The result is the M3.1 t52 contract at full resolution: rgb = reflected
+// radiance times Water Reflection Intensity, a = coverage times Water Confidence where the reflection is valid.
+//
+// No temporal pass: water is a mirror or nearly so, so the VNDF ray is deterministic and the cone runs at its minimum
+// aperture. The game's own water SSR temporal lerp is skipped for these pixels, and the downstream TAA/upscaler sees the
+// same steady signal Sora 2nd's path-traced water already provides.
+//
+// Inputs: t0 water SSR layer depth, t1 water SSR layer mrt0 (normal + water mask), t2 water roughness source (Kai mrt1,
+// Sora 1st mrt2; unused by Sora 2nd), t3 depth pyramid, t4 scene colour, t5 motion, t7 resolved sky, t8 environment cube,
+// t9 IS-FAST noise, t10..t15 face radiance, b0 cb_scene, b10 WrvReflection (refl_trace.z intensity, refl_trace.w
+// roughness mode, refl_fallback.z custom roughness, refl_apply.w confidence), b11 WrvClipmap, b12 WrvPass.
+// s0 face sampler, s1 linear, s2 point.
+// Outputs: u0 rgb radiance + coverage.
+
+#define WRV_GI_SH_NO_CBUFFER
+#include "../../include/mrt_normal.hlsli"
+#include "wrv_common.hlsli"
+#include "wrv_gi_sh_common.hlsli"
+#include "wrv_reflection_common.hlsli"
+#include "wrv_reflection_trace.hlsli"
+
+Texture2D<float4> g_water_depth : register(t0);
+Texture2D<uint4> g_water_mrt0 : register(t1);
+Texture2D<uint4> g_water_mrt1 : register(t2);
+Texture2D<float> g_hiz : register(t3);
+Texture2D<float4> g_scene : register(t4);
+Texture2D<float4> g_motion : register(t5);
+Texture2D<float4> g_sky : register(t7);
+TextureCube<float4> g_env_cube : register(t8);
+Texture3D<float2> g_isfast_noise : register(t9);
+RWTexture2D<float4> g_water_result : register(u0);
+
+SamplerState g_face_sampler : register(s0);
+SamplerState g_linear_sampler : register(s1);
+SamplerState g_point_sampler : register(s2);
+
+cbuffer cb_scene : register(b0)
+{
+  float4x4 view_g : packoffset(c0);
+  float4x4 viewInv_g : packoffset(c4);
+  float4x4 proj_g : packoffset(c8);
+  float4x4 projInv_g : packoffset(c12);
+  float4x4 viewProjInv_g : packoffset(c20);
+};
+
+[numthreads(8, 8, 1)]
+void main(uint2 p : SV_DispatchThreadID)
+{
+  const uint full_w = refl_dims.z;
+  const uint full_h = refl_dims.w;
+  if (full_w == 0u || full_h == 0u || p.x >= full_w || p.y >= full_h) return;
+  g_water_result[p] = float4(0.0, 0.0, 0.0, 0.0);
+
+  const float2 uv = (float2(p) + 0.5) / float2(full_w, full_h);
+  uint2 mrt_dims = uint2(0u, 0u);
+  g_water_mrt0.GetDimensions(mrt_dims.x, mrt_dims.y);
+  mrt_dims = max(mrt_dims, uint2(1u, 1u));
+  const uint2 mrt_px = min((uint2)(uv * float2(mrt_dims)), mrt_dims - 1u);
+  const uint4 mrt0 = g_water_mrt0.Load(int3(mrt_px, 0));
+  // Kai keeps the water bit in mrt0.z (bits 8..), both Sora games in mrt0.w; the vanilla SSR decode is verbatim.
+  const bool is_water = refl_flags.x > 1.5 ? (((mrt0.z >> 8u) & 2u) != 0u) : ((mrt0.w & 2u) != 0u);
+  if (!is_water) return;
+
+  const float depth = g_water_depth.Load(int3(p, 0)).x;
+  const bool is_sky = (refl_flags.y != 0u) ? (depth <= 0.0f) : (depth >= 1.0f);
+  if (is_sky) return;
+
+  // Water Roughness: 0 Mirror, 1 the game's own term, 2 the custom slider.
+  const uint roughness_mode = (uint)refl_trace.w;
+  float water_roughness = 0.0;
+  if (roughness_mode == 2u) {
+    water_roughness = saturate(refl_fallback.z);
+  } else if (roughness_mode == 1u && (refl_flags.x < 0.5 || refl_flags.x > 1.5)) {
+    uint2 mrt1_dims = uint2(0u, 0u);
+    g_water_mrt1.GetDimensions(mrt1_dims.x, mrt1_dims.y);
+    mrt1_dims = max(mrt1_dims, uint2(1u, 1u));
+    const uint4 mrt1 = g_water_mrt1.Load(int3(min((uint2)(uv * float2(mrt1_dims)), mrt1_dims - 1u), 0));
+    // Kai packs the 16-bit water roughness in mrt1.x, Sora 1st in mrt2.y; Sora 2nd's water is a mirror.
+    const uint raw = refl_flags.x < 0.5 ? mrt1.y : mrt1.x;
+    water_roughness = saturate((float)raw * (1.0 / 65535.0));
+  }
+
+  const float4 world_h = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0), viewProjInv_g);
+  const float3 position = world_h.xyz / max(world_h.w, 1e-6);
+  const float3 normal = DecodeFalcomMrtNormalAsGame(mrt0.xy);
+  const float3 camera = float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32);
+  const float3 view_dir = normalize(position - camera);
+  const float3 reflection_dir = reflect(view_dir, normal);
+
+  const uint frame = refl_ssr_flags.z >> 8u;
+  float2 random;
+  if ((refl_ssr_flags.z & 2u) != 0u) {
+    const float2 noise = g_isfast_noise.Load(int4(int2(p & 127u), int(frame) & 31, 0)).rg;
+    const float rotation = (float)(frame & 255u);
+    random = float2(frac(noise.x + rotation * kWrvSsrGoldenRatio), frac(noise.y + rotation * 2.41421356237));
+  } else {
+    random = frac(float2(0.7548776662, 0.5698402910) * float2(p) + (float)frame * 0.5);
+  }
+
+  float4 ssr = float4(0.0, 0.0, 0.0, 0.0);
+  float ssr_weight = 0.0;
+  if (refl_ssr.x != 0u) {
+    const float alpha = saturate(WrvConeAlphaFromAngle(WrvReflectionHalfAngle(water_roughness),
+                                                      WrvReflectionHalfAngle(1.0)));
+    const bool is_mirror = water_roughness <= 0.0;
+    const float3 screen_origin = float3(uv, depth);
+    const float3 view_position = WrvSsrScreenToView(screen_origin, projInv_g);
+    const float3 view_normal = mul(float4(normal, 0.0), view_g).xyz;
+    const float3 view_direction = normalize(view_position);
+    const float3 view_reflection =
+        WrvSsrSampleReflectionVector(view_direction, normalize(view_normal), alpha, random);
+    const float3 screen_direction = WrvSsrProjectDirection(view_position, view_reflection, screen_origin, proj_g);
+    const uint most_detailed_mip = is_mirror ? 0u : min(refl_ssr.w, 4u);
+    const uint max_intersections = clamp(refl_ssr_flags.x, 8u, 256u);
+    const uint2 full = uint2(full_w, full_h);
+    const float3 hit = WrvSsrHierarchicalRaymarch(g_hiz, screen_origin, screen_direction, is_mirror, full,
+                                                 most_detailed_mip, max_intersections);
+    const WrvSsrHit trace = WrvSsrTraceHit(g_hiz, g_water_mrt0, g_scene, g_water_depth, g_motion, g_point_sampler,
+                                           g_linear_sampler, screen_origin, uv, hit, full, mrt_dims, projInv_g,
+                                           viewProjInv_g);
+    ssr = float4(trace.radiance, trace.confidence);
+    ssr_weight = WrvSsrHandoffWeight(uv, normal, view_dir, water_roughness, trace.confidence);
+  }
+
+  float3 radiance = 0.0;
+  float occlusion = 0.0;
+  float hit_distance = 0.0;
+  float cone_hit = 0.0;
+  if (ssr_weight < 0.99) {
+    WrvTraceSpecularCone(position, normal, reflection_dir, water_roughness, g_face_sampler, g_sky, g_env_cube,
+                         g_linear_sampler, radiance, occlusion, hit_distance, cone_hit);
+  }
+  radiance = lerp(radiance, ssr.rgb, ssr_weight);
+
+  const float coverage = saturate(max(occlusion, ssr_weight)) * saturate(refl_apply.w);
+  g_water_result[p] = float4(WrvClampFp16(radiance * max(refl_trace.z, 0.0)), coverage);
+}

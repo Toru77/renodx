@@ -59,7 +59,8 @@ enum class WrvDebugView : uint8_t {
   REFLECTION_FINAL = 14,
   SSR_CONFIDENCE = 15,
   REFLECTION_SOURCE = 16,
-  COUNT = 17,
+  WATER_REFLECTION = 17,
+  COUNT = 18,
 };
 
 // M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade. Custom stores up to eight
@@ -173,9 +174,9 @@ struct alignas(16) WrvReflectionCb {
   float miss[4];          // x miss fallback, y strength, z env cube face texels, w env cube mip count
   float denoise[4];       // x temporal strength, y clamp sigma, z mirror sharpness, w leak bias
   float roughness[4];     // x roughness scale, y roughness curve, z mirror threshold, w aperture scale
-  float trace[4];         // x min aperture (radians), y max distance (m)
-  float apply[4];         // x surfaces, y crystal, z planar mirrors, w reserved water
-  float fallback[4];      // x rough fallback start, y rough fallback width
+  float trace[4];         // x min aperture (radians), y max distance (m), z water intensity, w water roughness mode
+  float apply[4];         // x surfaces, y crystal, z planar mirrors, w water confidence
+  float fallback[4];      // x rough fallback start, y rough fallback width, z water custom roughness
   uint32_t ssr[4];        // x enable, y colour source, z rays per quad, w most detailed mip
   float ssr_fade[4];      // x roughness cutoff, y roughness fade width, z grazing fade start, w grazing fade end
   float ssr_hit[4];       // x edge fade, y confidence strength, z depth thickness (m), w max ray length (m)
@@ -289,6 +290,13 @@ inline float g_refl_ssr_edge_fade = 0.10f;
 inline float g_refl_ssr_grazing_start = 0.65f;
 inline float g_refl_ssr_grazing_end = 0.92f;
 inline float g_refl_ssr_confidence_strength = 1.f;
+// M3.4 water reflections: the water SSR draws run the same trace with their own layer's depth/normals. Mirror forces a
+// perfect mirror, Game takes the game's own water roughness term, Custom uses the slider.
+inline float g_refl_apply_water = 1.f;
+inline float g_refl_water_intensity = 1.f;
+inline float g_refl_water_roughness = 1.f;  // 0 Mirror, 1 Game, 2 Custom
+inline float g_refl_water_roughness_value = 0.1f;
+inline float g_refl_water_confidence = 1.f;
 inline float g_char_gi_strength = 0.75f;
 // M2.7c character ambient replace: the estimated probe-ambient share a character colour loses before the bounce is added,
 // so characters only add the world's bounce and match the world around them. Host-resolved, so off means unchanged.
@@ -469,7 +477,7 @@ inline bool ApplyCustomVolume() {
 inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT)> kWrvDebugViewLabels = {
     "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume",
     "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility", "Sky Light", "Reflection Guide",
-    "Reflection Cone Raw", "Reflection Final", "SSR Confidence", "Reflection Source"};
+    "Reflection Cone Raw", "Reflection Final", "SSR Confidence", "Reflection Source", "Water Reflection"};
 
 inline uint32_t RequestedQualityTier() {
   const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));
@@ -658,6 +666,7 @@ enum class WrvGpuRow : uint32_t {
   REFL_SCENE_COPY,
   COPY_LAMP_READBACK,
   COPY_OCTANT_READBACK,
+  WATER_TRACE,
   GAME_LIGHTING_DRAW,
   KAI_REFLECTIVE_DRAW,
   COUNT,
@@ -909,6 +918,10 @@ struct WrvRuntimeStats {
   // M3.2: whether the screen-space trace ran for the last presented frame and how many rays it dispatched.
   bool refl_ssr_active = false;
   uint32_t refl_ray_count = 0u;
+  // M3.4: whether the water trace ran at a water SSR draw this frame, whether t52 carried it, and which game hook ran it.
+  bool reflections_water_active = false;
+  bool reflections_water_bound = false;
+  std::string refl_water_hook = "none";
   // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
   bool ao_isfast = false;
   bool gi_sh_isfast = false;
@@ -1027,6 +1040,10 @@ struct WrvM0Census {
   uint64_t wrv_refl_bytes = 0u;
   bool wrv_refl_ssr_active = false;
   uint32_t wrv_refl_ray_count = 0u;
+  // M3.4 water reflections, published once per present.
+  bool wrv_refl_water_active = false;
+  bool wrv_refl_water_bound = false;
+  std::string wrv_refl_water_hook = "none";
   // M2.6 foliage caster learning, published once per present.
   uint32_t wrv_foliage_pairs = 0u;
   uint32_t wrv_foliage_ambiguous = 0u;

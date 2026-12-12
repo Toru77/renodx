@@ -83,6 +83,7 @@ TextureCube<float4> texEnvMap_g : register(t17);
 TextureCube<float4> dynCubeHistPosTex : register(t29);
 TextureCube<float4> dynCubeVanillaTex : register(t30);
 Texture3D<float2> dynCubeIsfastNoiseTex : register(t5);  // IS-FAST volume (128x128x32 RG8), pushed when usable
+Texture2D<float4> wrvWaterTex : register(t52);  // WRV M3.4 water reflection, bound while wrv_water_bound
 
 #include "../../../shared.h"
 #include "../../../customshaders/dyncube/dyncube_sample.hlsli"
@@ -130,6 +131,16 @@ void main(
     o0.w = 0;
     return;
   }
+  // WRV M3.4: the water trace ran ahead of this draw and is bound at t52. A water pixel with coverage writes the WRV
+  // reflection/confidence pair and skips the vanilla march and temporal lerp; without the binding this block is dead, so
+  // the shader stays bit-identical.
+  if (shader_injection_data.wrv_water_bound > 0.5f) {
+    const float4 wrvWater = wrvWaterTex.SampleLevel(samPoint_s, v1.xy, 0);
+    if (wrvWater.a > 0.0) {
+      o0 = float4(min(wrvWater.rgb, 65472.0), wrvWater.a);
+      return;
+    }
+  }
   mrtTexture2.GetDimensions(0, fDest.x, fDest.y, fDest.z);
   r0.zw = fDest.xy;
   r0.zw = v1.xy * r0.zw;
@@ -145,9 +156,12 @@ void main(
   float s1Rough01 = saturate(0.0152590219 * (float)(uint)s1RoughRaw / 1000.0);
   // Inline-march gate: the Game SSR toggle runs the vanilla march; off skips
   // the march math (resolve degrades to dynamic/vanilla, temporal hard-replaces).
-  bool s1MarchActive = shader_injection_data.dynCube_enabled > 0.5f
-      && shader_injection_data.dynCube_force_vanilla < 0.5f
-      && shader_injection_data.dynCube_game_ssr > 0.5f;
+  // WRV M3.4: with the water trace bound this file also runs while the DynCube paths are off, so the vanilla march must
+  // still produce the non-water and uncovered-water pixels. wrv_water_bound = 0 leaves the gate unchanged.
+  bool s1MarchActive = shader_injection_data.wrv_water_bound > 0.5f
+      || (shader_injection_data.dynCube_enabled > 0.5f
+          && shader_injection_data.dynCube_force_vanilla < 0.5f
+          && shader_injection_data.dynCube_game_ssr > 0.5f);
   if (s1MarchActive) {
     r3.x = dot(r2.xyzw, projInv_g._m00_m10_m20_m30);
     r3.y = dot(r2.xyzw, projInv_g._m01_m11_m21_m31);

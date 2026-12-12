@@ -3,7 +3,7 @@
 // Renders every debug mode into wrv_debug_tex at the internal render resolution (depth_w x depth_h):
 //   Voxel Albedo, Voxel Normal, Cascade ID, Voxel Radiance, Aniso Mip, Raymarch Volume,
 //   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility, Sky Light, Reflection Guide, Reflection Cone Raw,
-//   Reflection Final, SSR Confidence, Reflection Source.
+//   Reflection Final, SSR Confidence, Reflection Source, Water Reflection.
 // A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = decaying clipmap) and paints
 // the eight azimuth sectors, so real behind-camera voxel coverage is visible without any CPU readback.
 //
@@ -14,8 +14,8 @@
 //
 // Inputs: t0 tier, t1 normal, t3 depth, t4 screen radiance, t5 octant mask, t6 raw GI, t7 raw AO/sky openness,
 // t8 denoised GI, t9 denoised AO/sky, t10..t15 face radiance, t16 reflection guide, t17 reflection cone,
-// t18 reflection final, t19 reflection source (screen-space weight, cone hit), b0 cb_scene, b11 WrvClipmap,
-// b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
+// t18 reflection final, t19 reflection source (screen-space weight, cone hit), t20 water reflection,
+// b0 cb_scene, b11 WrvClipmap, b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
 
 #include "wrv_common.hlsli"
 
@@ -33,6 +33,7 @@ Texture2D<float4> g_wrv_refl_guide : register(t16);
 Texture2D<float4> g_wrv_refl_cone : register(t17);
 Texture2D<float4> g_wrv_refl_final : register(t18);
 Texture2D<float2> g_wrv_refl_source : register(t19);
+Texture2D<float4> g_wrv_water : register(t20);
 RWTexture2D<float4> g_wrv_debug : register(u0);
 
 cbuffer cb_scene : register(b0)
@@ -211,6 +212,9 @@ void main(uint2 p : SV_DispatchThreadID)
     } else if (view == 14u) {
       const float4 final_value = g_wrv_refl_final.Load(int3(p, 0));
       value = final_value.rgb * saturate(final_value.a);
+    } else if (view == 17u) {
+      const float4 water_value = g_wrv_water.Load(int3(p, 0));
+      value = water_value.rgb * saturate(water_value.a);
     } else {
       uint source_w = 0u;
       uint source_h = 0u;

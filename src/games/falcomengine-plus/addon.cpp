@@ -1874,6 +1874,8 @@ static bool OnBeforeSoraSSR2Draw(reshade::api::command_list* cmd_list);
 static bool OnReplaceSoraSSR2Draw(reshade::api::command_list* cmd_list);
 static bool OnBeforeSora1stSSRDraw(reshade::api::command_list* cmd_list);
 static bool OnReplaceSora1stSSRDraw(reshade::api::command_list* cmd_list);
+// M3.4: the water trace's t52 binding is dropped after the water SSR draw that consumed it.
+static void OnDrawnWaterSsr(reshade::api::command_list* cmd_list);
 // -- RCAS post-TAA sharpening � forward decls --
 static void CreateRCASResources(reshade::api::device* dev, DeviceData* d,
                                 uint32_t w, uint32_t h, reshade::api::format fmt);
@@ -2563,6 +2565,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
             .code = __0x17F931DE,
             .on_replace = OnReplaceSoraSSR2Draw,
             .on_draw = OnBeforeSoraSSR2Draw,
+            .on_drawn = OnDrawnWaterSsr,
         },
     },
     // -- Sora 1st SSR (fused march + temporal, replacement-gated) --
@@ -2576,6 +2579,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
             .code = __0x8B35370A,
             .on_replace = OnReplaceSora1stSSRDraw,
             .on_draw = OnBeforeSora1stSSRDraw,
+            .on_drawn = OnDrawnWaterSsr,
         },
     },
     // -- Custom TAA (Sora 1st/2nd; vanilla baseline, custom when enabled) --
@@ -2616,6 +2620,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
             .code = __0xA1668427,
             .on_replace = OnReplaceKaiSSRDraw,
             .on_draw = OnBeforeKaiSSRDraw,
+            .on_drawn = OnDrawnWaterSsr,
         },
     },
     {
@@ -2625,6 +2630,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
             .code = __0x209125C1,
             .on_replace = OnReplaceKaiSSRDraw,
             .on_draw = OnBeforeKaiSSRDraw,
+            .on_drawn = OnDrawnWaterSsr,
         },
     },
     CustomShaderEntryCallback(0x485E0022, OnBeforeSsaoShaderDraw),
@@ -9919,6 +9925,19 @@ static bool SoraSSRReplaceActive(reshade::api::command_list* cmd_list) {
   return true;
 }
 
+// M3.4: WRV water reflections live in the replacement tree files, so those files must execute when WRV water is on even
+// with SSR Replacement and the Vanilla SSR Improvements off. The files keep their non-water pixels on the vanilla path
+// (the water branch only fires while wrv_water_bound is set), and this is false whenever the trace cannot bind, which
+// keeps the game's bytecode. With WRV water off these gates are unchanged.
+static bool WrvWaterReplaceActive() {
+  return falcom_wrv::backend::WaterTraceReady();
+}
+
+// M3.4: set by a water SSR draw's on_draw when the trace actually bound t52. The matching on_replace reads it so a draw
+// whose trace failed (mismatched layer, missing constants) keeps the game's bytecode instead of a file whose march gate
+// expects the binding.
+static bool g_wrv_water_trace_bound = false;
+
 // ssr1: run the vanilla march, except skip it when replacement is on and Game SSR
 // is off (nothing consumes the march output then; the composite resolves
 // dynamic/vanilla only). No pushes needed: vanilla uses only game bindings.
@@ -9980,7 +9999,8 @@ static bool OnBeforeSoraSSR2Draw(reshade::api::command_list* cmd_list) {
     }
     if (water_stale) falcom_world::rt12::SetPtWaterOff("off");
   }
-  if (!pt_refl && !SoraSSRReplaceActive(cmd_list) && !SoraSSRVanillaActive(cmd_list)) return true;
+  if (!pt_refl && !SoraSSRReplaceActive(cmd_list) && !SoraSSRVanillaActive(cmd_list)
+      && !WrvWaterReplaceActive()) return true;
   auto* dev = cmd_list->get_device();
   if (!dev) return true;
   auto* dd = dev->get_private_data<DeviceData>();
@@ -10045,6 +10065,16 @@ static bool OnBeforeSoraSSR2Draw(reshade::api::command_list* cmd_list) {
     shader_injection.pt_refl_override = 1.f;
     shader_injection.pt_refl_bound = fresh ? 1.f : 0.f;
   }
+  // M3.4: WRV water reflections run ahead of this composite from the ssr1-captured depth/mrt layer and bind their result
+  // at t52. Sora 2nd's path-traced water keeps precedence, so the trace only runs while PT reflections are off.
+  if (!pt_refl && dd->captured_ssr_depth_srv.handle && dd->captured_ssr_depth_live
+      && dd->captured_ssr_mrt_srv.handle && dd->captured_ssr_mrt_live) {
+    const reshade::api::resource_view env_cube = dd->dyncube_ggx_valid
+        ? dd->dyncube_ggx_out_cube_srv[dd->dyncube_ggx_active]
+        : dd->dyncube_srv;
+    falcom_wrv::backend::OnWaterSsrDraw(cmd_list, dd->captured_ssr_depth_srv, dd->captured_ssr_mrt_srv,
+                                        reshade::api::resource_view{}, env_cube, "sora2nd_ssr2");
+  }
   // Vanilla-ISFAST frame slice (exact frame_index % 64 mirror of the custom
   // march; -1 = noise unusable -> the shader falls back to hash behavior).
   // IS-FAST noise volume (t5) only when usable; the shader gates sampling on it.
@@ -10066,7 +10096,12 @@ static bool OnBeforeSoraSSR2Draw(reshade::api::command_list* cmd_list) {
 // Serves the tree file for the replacement composite and for vanilla temporal
 // improvements alike; the file selects its path in-shader.
 static bool OnReplaceSoraSSR2Draw(reshade::api::command_list* cmd_list) {
-  return PtReflectionOverride() || SoraSSRReplaceActive(cmd_list) || SoraSSRVanillaActive(cmd_list);
+  return PtReflectionOverride() || SoraSSRReplaceActive(cmd_list) || SoraSSRVanillaActive(cmd_list)
+      || WrvWaterReplaceActive();
+}
+
+static void OnDrawnWaterSsr(reshade::api::command_list* cmd_list) {
+  falcom_wrv::backend::OnWaterSsrDrawn(cmd_list);
 }
 
 // -- Sora1st SSR Replacement (fused march + temporal composite) --
@@ -10120,7 +10155,9 @@ static bool Sora1stSSRVanillaActive(reshade::api::command_list* cmd_list) {
 // inline vanilla march, never t31. Pushes when the composite serves or vanilla
 // improvements are active; otherwise vanilla draws untouched.
 static bool OnBeforeSora1stSSRDraw(reshade::api::command_list* cmd_list) {
-  if (!Sora1stSSRReplaceActive(cmd_list) && !Sora1stSSRVanillaActive(cmd_list)) return true;
+  g_wrv_water_trace_bound = false;
+  if (!Sora1stSSRReplaceActive(cmd_list) && !Sora1stSSRVanillaActive(cmd_list)
+      && !WrvWaterReplaceActive()) return true;
   auto* dev = cmd_list->get_device();
   if (!dev) return true;
   auto* dd = dev->get_private_data<DeviceData>();
@@ -10162,6 +10199,25 @@ static bool OnBeforeSora1stSSRDraw(reshade::api::command_list* cmd_list) {
               {}, 5u, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &dd->isfast_noise_srv});
     }
   }
+  // M3.4: the WRV water trace runs ahead of this draw from the draw's own t1 depth / t2 mrt0 / t3 mrt2 and binds its
+  // full-resolution result at t52 for the shader's water branch.
+  if (ID3D11DeviceContext* context = falcom_wrv::backend::GetImmediateContext(cmd_list); context != nullptr) {
+    ID3D11ShaderResourceView* depth = nullptr;
+    ID3D11ShaderResourceView* mrt0 = nullptr;
+    ID3D11ShaderResourceView* mrt2 = nullptr;
+    context->PSGetShaderResources(1u, 1u, &depth);
+    context->PSGetShaderResources(2u, 1u, &mrt0);
+    context->PSGetShaderResources(3u, 1u, &mrt2);
+    const reshade::api::resource_view env_cube = dd->dyncube_ggx_valid
+        ? dd->dyncube_ggx_out_cube_srv[dd->dyncube_ggx_active]
+        : dd->dyncube_srv;
+    g_wrv_water_trace_bound = falcom_wrv::backend::OnWaterSsrDraw(
+        cmd_list, falcom_wrv::backend::RxView(depth), falcom_wrv::backend::RxView(mrt0),
+        falcom_wrv::backend::RxView(mrt2), env_cube, "sora1st_ssr");
+    if (depth != nullptr) depth->Release();
+    if (mrt0 != nullptr) mrt0->Release();
+    if (mrt2 != nullptr) mrt2->Release();
+  }
   return true;
 }
 
@@ -10169,7 +10225,8 @@ static bool OnBeforeSora1stSSRDraw(reshade::api::command_list* cmd_list) {
 // Serves the tree file for the replacement composite and for vanilla temporal
 // improvements alike; the file selects its path in-shader.
 static bool OnReplaceSora1stSSRDraw(reshade::api::command_list* cmd_list) {
-  return Sora1stSSRReplaceActive(cmd_list) || Sora1stSSRVanillaActive(cmd_list);
+  return Sora1stSSRReplaceActive(cmd_list) || Sora1stSSRVanillaActive(cmd_list)
+      || (WrvWaterReplaceActive() && g_wrv_water_trace_bound);
 }
 
 // -- Custom TAA gate (Sora 1st/2nd) --
@@ -12101,7 +12158,8 @@ static bool KaiSSRVanillaActive(reshade::api::command_list* cmd_list) {
 // the inline vanilla march, never t31. Pushes when the composite serves or
 // vanilla improvements are active; otherwise vanilla draws untouched.
 static bool OnBeforeKaiSSRDraw(reshade::api::command_list* cmd_list) {
-  if (!KaiSSRReplaceActive(cmd_list) && !KaiSSRVanillaActive(cmd_list)) return true;
+  g_wrv_water_trace_bound = false;
+  if (!KaiSSRReplaceActive(cmd_list) && !KaiSSRVanillaActive(cmd_list) && !WrvWaterReplaceActive()) return true;
   auto* dev = cmd_list->get_device();
   if (!dev) return true;
   auto* dd = dev->get_private_data<DeviceData>();
@@ -12143,6 +12201,25 @@ static bool OnBeforeKaiSSRDraw(reshade::api::command_list* cmd_list) {
               {}, 5u, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &dd->isfast_noise_srv});
     }
   }
+  // M3.4: the WRV water trace runs ahead of this draw from the draw's own t1 depth / t2 mrt0 / t3 mrt1 and binds its
+  // full-resolution result at t52 for the shader's water branch.
+  if (ID3D11DeviceContext* context = falcom_wrv::backend::GetImmediateContext(cmd_list); context != nullptr) {
+    ID3D11ShaderResourceView* depth = nullptr;
+    ID3D11ShaderResourceView* mrt0 = nullptr;
+    ID3D11ShaderResourceView* mrt1 = nullptr;
+    context->PSGetShaderResources(1u, 1u, &depth);
+    context->PSGetShaderResources(2u, 1u, &mrt0);
+    context->PSGetShaderResources(3u, 1u, &mrt1);
+    const reshade::api::resource_view env_cube = dd->dyncube_ggx_valid
+        ? dd->dyncube_ggx_out_cube_srv[dd->dyncube_ggx_active]
+        : dd->dyncube_srv;
+    g_wrv_water_trace_bound = falcom_wrv::backend::OnWaterSsrDraw(
+        cmd_list, falcom_wrv::backend::RxView(depth), falcom_wrv::backend::RxView(mrt0),
+        falcom_wrv::backend::RxView(mrt1), env_cube, "kai_ssr");
+    if (depth != nullptr) depth->Release();
+    if (mrt0 != nullptr) mrt0->Release();
+    if (mrt1 != nullptr) mrt1->Release();
+  }
   return true;
 }
 
@@ -12150,7 +12227,8 @@ static bool OnBeforeKaiSSRDraw(reshade::api::command_list* cmd_list) {
 // Serves the tree files for the replacement composite and for vanilla temporal
 // improvements alike; the files select their path in-shader.
 static bool OnReplaceKaiSSRDraw(reshade::api::command_list* cmd_list) {
-  return KaiSSRReplaceActive(cmd_list) || KaiSSRVanillaActive(cmd_list);
+  return KaiSSRReplaceActive(cmd_list) || KaiSSRVanillaActive(cmd_list)
+      || (WrvWaterReplaceActive() && g_wrv_water_trace_bound);
 }
 
 // Motion for the inline ray-traced temporal passes (GTVBAO/VBGI): with Temporal on, ensures the RTV4 owned SRV and checks
@@ -17902,6 +17980,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           .ao_foliage_value = &shader_injection.wrv_ao_foliage_value,
           .spec_bound = &shader_injection.wrv_spec_bound,
           .refl_intensity = &shader_injection.wrv_refl_intensity,
+          .water_bound = &shader_injection.wrv_water_bound,
       });
       // WRV M2 temporal inputs: the validated RTV4 motion view plus the add-on's loading-wipe and resize guards. The
       // provider runs inside the lighting draw hook, where ListenMotion's decisive inputs (UpdateRtMotion) are valid.
@@ -19056,6 +19135,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     const auto wrv_dnsr_row_enabled = []() {
       return falcom_wrv::g_reflections >= 0.5f && falcom_wrv::g_refl_denoiser >= 0.5f
           && falcom_wrv::g_refl_denoiser < 1.5f;
+    };
+    // M3.4: the water rows belong to WRV Reflections with Apply to Water on; the slider only to the Custom mode.
+    const auto wrv_water_row_enabled = []() {
+      return falcom_wrv::g_reflections >= 0.5f && falcom_wrv::g_refl_apply_water >= 0.5f;
+    };
+    const auto wrv_water_custom_row_enabled = [wrv_water_row_enabled]() {
+      return wrv_water_row_enabled() && falcom_wrv::g_refl_water_roughness >= 1.5f;
     };
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvQuality",
@@ -21328,6 +21414,81 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .labels = {"Off", "On"},
         .is_visible = [wrv_visible, wrv_dnsr_row_enabled]() {
           return wrv_visible() && wrv_dnsr_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflApplyWater",
+        .binding = &falcom_wrv::g_refl_apply_water,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Apply to Water",
+        .section = "WRV Reflections",
+        .tooltip = "Replaces the game's water SSR march and temporal lerp on water pixels with the WRV trace, using that "
+                   "draw's own depth and normals. Off leaves the water SSR shaders bit-identical.",
+        .labels = {"Off", "On"},
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflWaterIntensity",
+        .binding = &falcom_wrv::g_refl_water_intensity,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Water Reflection Intensity",
+        .section = "WRV Reflections",
+        .tooltip = "Scales the traced reflected light the water SSR shaders emit for water pixels.",
+        .min = 0.f,
+        .max = 2.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_water_row_enabled]() {
+          return wrv_visible() && wrv_water_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflWaterRoughness",
+        .binding = &falcom_wrv::g_refl_water_roughness,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Water Roughness",
+        .section = "WRV Reflections",
+        .tooltip = "Mirror forces a perfect mirror. Game uses the game's own water roughness term from the march's "
+                   "material buffer (Sora 2nd water is already a mirror). Custom uses the slider below.",
+        .labels = {"Mirror", "Game", "Custom"},
+        .is_visible = [wrv_visible, wrv_water_row_enabled]() {
+          return wrv_visible() && wrv_water_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflWaterRoughnessValue",
+        .binding = &falcom_wrv::g_refl_water_roughness_value,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 0.1f,
+        .label = "Water Roughness Value",
+        .section = "WRV Reflections",
+        .tooltip = "Water roughness used by the Custom mode. 0 is a mirror; the range stays narrow because water is "
+                   "smooth.",
+        .min = 0.f,
+        .max = 0.3f,
+        .format = "%.3f",
+        .is_visible = [wrv_visible, wrv_water_custom_row_enabled]() {
+          return wrv_visible() && wrv_water_custom_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflWaterConfidence",
+        .binding = &falcom_wrv::g_refl_water_confidence,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Water Confidence",
+        .section = "WRV Reflections",
+        .tooltip = "Alpha the water trace writes downstream. Below 1 the game's own water march and history keep the "
+                   "rest.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_visible = [wrv_visible, wrv_water_row_enabled]() {
+          return wrv_visible() && wrv_water_row_enabled();
         },
     });
   }
