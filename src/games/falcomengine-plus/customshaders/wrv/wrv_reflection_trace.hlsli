@@ -382,6 +382,11 @@ void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir,
 // coverage that is clear of the reflecting surface, bisected to the crossing. The colour is the voxel face there,
 // blurred only by the roughness footprint, and it does not integrate anything: reflections stay as sharp as the grid
 // allows and the world cache or the miss fallback supplies the rest.
+// M3.20b: every advance skips to the far boundary of the current texel at the current mip (the volume is world
+// anchored, so texel boundaries are multiples of the texel size) instead of a fraction of a texel, and partial mip-0
+// coverage is treated as empty rather than crawled through. When the step budget runs out without a hit, the specular
+// cone above takes over with the same start, extent, miss fallback and outputs, so an exhausted ray cannot leave a
+// black hole; only the Max Distance and outside-every-cascade ends remain misses.
 static const uint kWrvReflRaySteps = 128u;
 static const uint kWrvReflRayBisections = 4u;
 static const float kWrvReflRayEmpty = 0.02;
@@ -406,43 +411,71 @@ void WrvTraceReflectionRay(float3 position, float3 normal, float3 dir, float tun
   float previous_travel = travel;
   uint mip = 2u;
   bool hit = false;
+  bool ran_out_of_steps = true;
   float hit_voxel = voxel_c0;
   [loop]
   for (uint step = 0u; step < kWrvReflRaySteps; ++step) {
-    if (travel > max_distance) break;
+    if (travel > max_distance) {
+      ran_out_of_steps = false;
+      break;
+    }
     const float3 pos = origin + dir * travel;
     uint cascade = 0u;
     int3 window = int3(0, 0, 0);
-    if (!WrvSelectCascade(pos, cascade, window)) break;
+    if (!WrvSelectCascade(pos, cascade, window)) {
+      ran_out_of_steps = false;
+      break;
+    }
     const float voxel = max(wrv_cascade_voxel_size[cascade].x, 1e-4);
     const float coverage = WrvSampleAnisoCascade(pos, cascade, dir, (float)mip, 0.0, face_sampler).a;
-    if (coverage < kWrvReflRayEmpty) {
-      // Nothing in the coarse texel: skip its span and coarsen so the ray covers the empty space in few steps.
+    // Distance to the far boundary of the current texel at this mip, per axis, then the nearest crossing. The stored
+    // volume is world anchored modulo the grid, so a texel of size s spans multiples of s in world space.
+    const float texel = voxel * (float)(1u << mip);
+    const float3 texel_t =
+        ((floor(pos / texel) + (dir > 0.0 ? 1.0 : 0.0)) * texel - pos) / dir;
+    float texel_exit = kWrvSsrFloatMax;
+    if (abs(dir.x) > 1e-6) texel_exit = min(texel_exit, texel_t.x);
+    if (abs(dir.y) > 1e-6) texel_exit = min(texel_exit, texel_t.y);
+    if (abs(dir.z) > 1e-6) texel_exit = min(texel_exit, texel_t.z);
+    texel_exit = max(texel_exit + 0.01 * voxel, 0.25 * voxel);
+    if (mip > 0u && coverage < kWrvReflRayEmpty) {
+      // Nothing in this texel: skip it and coarsen so the ray covers the empty space in few steps.
       previous_travel = travel;
-      travel += 0.5 * voxel * (float)(1u << mip);
+      travel += texel_exit;
       mip = min(mip + 1u, 3u);
     } else if (mip > 0u) {
-      // Something in the coarse texel: refine without advancing, so the ray cannot step over it.
+      // Something in this texel: refine without advancing, so the ray cannot step over it.
       mip -= 1u;
     } else if (coverage >= kWrvReflRayHit
         && (dot(pos - position, normal) >= voxel || travel >= 3.0 * voxel)) {
       hit = true;
       hit_voxel = voxel;
       break;
-    } else {
-      // Occupied at mip 0 but short of a hit, or still on the reflecting surface: advance half a voxel.
+    } else if (coverage >= kWrvReflRayHit) {
+      // Occupied at mip 0 but still on the reflecting surface: step a full voxel and test again.
       previous_travel = travel;
-      travel += 0.5 * voxel;
+      travel += voxel;
+    } else {
+      // Partial coverage at mip 0 is a surface edge, not a hit: skip the texel and back off to mip 1.
+      previous_travel = travel;
+      travel += texel_exit;
+      mip = 1u;
     }
   }
 
   if (!hit) {
+    if (ran_out_of_steps) {
+      // Out of steps is not a miss: the cone shares this start, extent and fallback, so it finishes the ray's job.
+      WrvTraceSpecularCone(position, normal, dir, tuned_roughness, face_sampler, sky, env_cube, sky_sampler, radiance,
+                           occlusion, hit_distance, cone_hit, cache_point);
+      return;
+    }
     WrvReflectionMissFallback(dir, tuned_roughness, sky, env_cube, sky_sampler, radiance, occlusion);
     return;
   }
 
   // The crossing into occupied space lies between the last advance and the mip-0 hit; bisect it so the hit point and
-  // its cache position do not snap to a step that skipped half a texel.
+  // its cache position do not snap to a coarse step.
   float crossing_lo = previous_travel;
   float crossing_hi = travel;
   [unroll]
