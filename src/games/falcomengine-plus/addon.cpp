@@ -717,6 +717,9 @@ static float g_mb_cs_dispatch_fix = 0.f;
 static float g_capture_perf_log = 0.f;
 static float g_dyncube_gpu_timing = 0.f;  // Dynamic Cubemaps > GPU Timing Log (1/sec): per-step GPU ms in the [DynCube] line
 static float g_dyncube_cs_dispatch_fix = 2.f;
+// WRV M3.5: the stored Dynamic Cubemaps switch, carried across a WRV-owned lighting draw that forces its own draws to the
+// vanilla cube path. The draw hook saves it, the drawn hook restores it.
+static float g_dyncube_enabled_saved = 0.f;
 
 // -- Motion blur quality preset ------------------------------------------------
 // Replaces the raw Max Samples slider. The slider's useful range was narrow, the
@@ -8844,11 +8847,12 @@ static void OnPushDescriptorsCapture(
     // fallback layer (t30). From ANY pixel-shader t17 bind (lighting, glass, ...),
     // refreshed on every bind so game reallocations/resizes can never leave a stale
     // handle and the pre-first-capture window collapses to ~zero. Strict criterion
-    // via IsVanillaEnvCubeView (also self-excludes our own pushes). Only when
-    // Dynamic Cubemaps is enabled (no work when off). Supported games only
-    // (Kai, Sora 1st, Sora 2nd).
+    // via IsVanillaEnvCubeView (also self-excludes our own pushes). Not gated on the
+    // enabled switch: WRV-owned lighting draws read the DynCube path as off (M3.5),
+    // and the fallback must still track the game cube they sample. Tracking the view
+    // is a handle store, no GPU work. Supported games only (Kai, Sora 1st, Sora 2nd).
     if (update.binding == 17u && update.count >= 1
-        && views[0].handle != 0u && shader_injection.dynCube_enabled > 0.5f
+        && views[0].handle != 0u
         && IsDynCubeT17Game()
         && (static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::shader_stage::pixel))
         && is_vanilla_env_view()) {
@@ -12702,17 +12706,27 @@ static void RunRrGuidesInline(reshade::api::command_list* cmd_list) {
 // chains stay releasable between draws.
 static bool OnBeforeSecondaryLightingShaderDraw(reshade::api::command_list* cmd_list) {
   falcom_wrv::backend::OnSecondaryLightingDraw(cmd_list);
+  // WRV M3.5: the reflective pass resamples t17 directly, so it must read the same vanilla cube as the main pass whose
+  // pixels it finishes. The stored switch comes back in OnDrawnSecondaryLightingShader.
+  g_dyncube_enabled_saved = shader_injection.dynCube_enabled;
+  if (IsDynCubeT17Game() && shader_injection.dynCube_debug < 0.5f && falcom_wrv::DynCubeSitesOwned()
+      && shader_injection.wrv_spec_bound > 0.5f) {
+    shader_injection.dynCube_enabled = 0.f;
+  }
   falcom_wrv::backend::BeginConsumerDraw(cmd_list, falcom_wrv::profiler::WrvGpuRow::KAI_REFLECTIVE_DRAW);
   return true;
 }
 
 static void OnDrawnSecondaryLightingShader(reshade::api::command_list* cmd_list) {
+  shader_injection.dynCube_enabled = g_dyncube_enabled_saved;
   falcom_wrv::backend::EndConsumerDraw(cmd_list, falcom_wrv::profiler::WrvGpuRow::KAI_REFLECTIVE_DRAW);
   falcom_wrv::backend::OnLightingDrawn(cmd_list);
 }
 
 // Records the lighting draw in the RTXDI diagnostics.
 static void OnDrawnLightingShader(reshade::api::command_list* cmd_list) {
+  // WRV M3.5: the WRV-owned draw read the DynCube path as off; put the stored switch back for every other draw.
+  shader_injection.dynCube_enabled = g_dyncube_enabled_saved;
   falcom_wrv::backend::EndConsumerDraw(cmd_list, falcom_wrv::profiler::WrvGpuRow::GAME_LIGHTING_DRAW);
   // WRV verifies what this draw could read and drops t51/t53 before its chains can be released.
   falcom_wrv::backend::OnLightingDrawn(cmd_list);
@@ -12759,6 +12773,9 @@ static void OnDrawnLightingShader(reshade::api::command_list* cmd_list) {
 }
 
 static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
+  // WRV M3.5: the Dynamic Cubemaps switch is saved here and restored in OnDrawnLightingShader, so a WRV-owned draw can
+  // read the DynCube path as off without touching the stored setting or any other draw.
+  g_dyncube_enabled_saved = shader_injection.dynCube_enabled;
   // WRV binds t51/t53 from this draw hook, so the views the lighting shader reads are bound immediately before it
   // instead of from a draw event some other module may have replayed.
   falcom_wrv::backend::OnLightingDraw(cmd_list);
@@ -13103,6 +13120,12 @@ static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
     // Force Vanilla OFF: allow dynamic cubemap to override t17
     // Force Vanilla ON: keep vanilla game cubemap for t17 (A/B test), but still run capture/history/inference in background
     bool overrideT17 = (dbg != 4) && !forceVanilla;
+    // M3.5: WRV owns both deferred cube classes and replaced this draw's reflection (t52 bound), so the lighting shaders
+    // must take their vanilla cube branch. Then nothing samples the DynCube SSR image and the DynCube flags read as off
+    // for this draw. A selected DynCube debug view is a consumer of the cube path, so it keeps the path alive.
+    const bool wrv_owns_dyncube_sites =
+        IsDynCubeT17Game() && shader_injection.dynCube_debug < 0.5f && falcom_wrv::DynCubeSitesOwned()
+        && shader_injection.wrv_spec_bound > 0.5f;
     // Ensure resources: size from setting.
     // First activation creates immediately; a SIZE CHANGE defers the destroy+create to
     // OnPresent (frame boundary) so the old set is released when the GPU is idle
@@ -13192,8 +13215,10 @@ static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
         }
       }
 
-      // SSR runs every frame, independent of the Dynamic Cubemap update interval.
-      if (shader_injection.dynCube_ssr_enabled > 0.5f) {
+      // SSR runs every frame, independent of the Dynamic Cubemap update interval, except while WRV owns both deferred
+      // cube classes: the lighting draws then read the vanilla branch, so nothing samples the DynCube SSR image. The cube
+      // itself keeps running for the forward t17 consumers, which WRV does not replace until M4.
+      if (shader_injection.dynCube_ssr_enabled > 0.5f && !wrv_owns_dyncube_sites) {
         (void)RunDynCubeSSR(cmd_list, dd);
       }
 
@@ -13417,6 +13442,12 @@ static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
         cmd_list->push_descriptors(reshade::api::shader_stage::pixel, reshade::api::pipeline_layout{0}, 0,
                                    reshade::api::descriptor_table_update{{}, kDynCubeRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &t17srv});
       }
+    }
+    // M3.5: this draw reads the DynCube path as off, so the lighting shaders take the vanilla cube branch where M3.1-M3.3
+    // placed the WRV call. Only the per-draw injection value changes: OnDrawnLightingShader restores the saved switch, so
+    // the stored setting, the capture chain and every forward t17 draw keep the dynamic cube.
+    if (wrv_owns_dyncube_sites) {
+      shader_injection.dynCube_enabled = 0.f;
     }
   } else if (dyncube_active) {
     CSLog("dyncube", "scheduler skipped during resize guard");
@@ -20920,6 +20951,24 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .section = "WRV Reflections",
         .tooltip = "Lets WRV replace the game's real planar mirror render (material flag 32). Off keeps texMirror_g.",
         .labels = {"Off", "On"},
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflDynCubeSkip",
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .can_reset = false,
+        .label = "DynCube",
+        .section = "WRV Reflections",
+        .on_draw = []() {
+          const bool skipped = falcom_wrv::DynCubeSitesOwned() && shader_injection.dynCube_debug < 0.5f;
+          ImGui::TextWrapped("DynCube: skipped for %s / still running for %s",
+                             skipped ? "the Path A cube and crystal sites (their DynCube flags and the DynCube SSR pass)"
+                                     : "nothing",
+                             "forward t17 glass and characters, the capture/filter chain and the water SSR composite");
+          return false;
+        },
         .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
           return wrv_visible() && wrv_refl_row_enabled();
         },

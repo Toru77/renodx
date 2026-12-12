@@ -541,6 +541,13 @@ inline bool ReflectionsActive() {
   return EffectiveTier() != 0u && g_reflections >= 0.5f;
 }
 
+// M3.5: WRV owns every deferred cube class only while both Apply-to toggles are on. Then the lighting shaders read the
+// game's vanilla cube branch and nothing samples the DynCube SSR image, so the host can leave that chain out. The cube
+// itself keeps running for the forward t17 consumers (glass, characters), which WRV does not replace.
+inline bool DynCubeSitesOwned() {
+  return ReflectionsActive() && g_refl_apply_surfaces >= 0.5f && g_refl_apply_crystal >= 0.5f;
+}
+
 // Trace Resolution row: 0 Full, 1 Half (default), 2 Quarter.
 inline uint32_t WrvReflectionDivisor() {
   const int index = static_cast<int>(std::lround(std::isfinite(g_refl_trace_resolution) ? g_refl_trace_resolution : 1.f));

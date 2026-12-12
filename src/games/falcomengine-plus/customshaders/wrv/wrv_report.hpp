@@ -1895,6 +1895,11 @@ inline void CopyReportToClipboard(const char* game) {
                         census.wrv_refl_water_bound ? "yes" : "no", census.wrv_refl_water_hook.c_str(),
                         g_refl_water_intensity, refl_water_roughness, g_refl_water_roughness_value,
                         g_refl_water_confidence);
+    // M3.5: what the DynCube auto-skip leaves out while WRV owns both deferred cube classes, and the consumers that keep
+    // the cube chain running.
+    text += std::format("  dyncube: skipped for {} / still running for {}\n",
+                        DynCubeSitesOwned() ? "surfaces+crystal (DynCube flags and SSR pass)" : "nothing",
+                        "forward t17, capture/filter, water composite");
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"
