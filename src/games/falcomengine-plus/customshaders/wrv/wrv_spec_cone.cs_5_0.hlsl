@@ -142,9 +142,12 @@ void main(uint2 tp : SV_DispatchThreadID)
   float hit_distance = 0.0;
   // The cone's own opacity before the miss fallback: the debug view's cone-versus-fallback split.
   float cone_hit = 0.0;
+  // M3.15: the cone's own hit point clear of the reflecting surface, with w = 1 when it exists and 0 when the cone
+  // never left that surface.
+  float4 cache_point = 0.0;
   if (ssr_weight < 0.99) {
     WrvTraceSpecularCone(position, normal, reflection_dir, guide.x, g_face_sampler, g_sky, g_env_cube, g_sky_sampler,
-                         radiance, occlusion, hit_distance, cone_hit);
+                         radiance, occlusion, hit_distance, cone_hit, cache_point);
   }
 
   // M3.13: the cone still decides where the ray hits; a matching world-cache texel supplies the colour there instead of
@@ -152,7 +155,7 @@ void main(uint2 tp : SV_DispatchThreadID)
   float cache_weight = 0.0;
   {
     float3 cache_radiance = 0.0;
-    if (WrvReflCacheLookup(position, reflection_dir, hit_distance, WrvReflectionHalfAngle(guide.x), cone_hit, camera,
+    if (WrvReflCacheLookup(position, cache_point, WrvReflectionHalfAngle(guide.x), cone_hit, camera,
                            g_refl_cache_colour, g_refl_cache_position, g_point_sampler, g_sky_sampler, cache_radiance,
                            cache_weight)) {
       radiance = lerp(radiance, cache_radiance, cache_weight);

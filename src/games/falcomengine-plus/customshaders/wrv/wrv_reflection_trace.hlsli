@@ -255,15 +255,18 @@ void WrvSampleRememberedSky(float3 direction, Texture2D<float4> sky, SamplerStat
 // M3.1 specular cone plus the M3.1 miss fallback, shared by the surface cone pass and the water trace. The march starts
 // at P + N * Start Offset * C0 voxel, grows the footprint and step with the cone width and the travelled distance, and
 // stops at Max Distance or Opacity Cutoff; the remaining transmittance takes the Miss Fallback (remembered sky,
-// environment cube at the Falcom-matched mip, both blended by sky confidence, or black).
+// environment cube at the Falcom-matched mip, both blended by sky confidence, or black). `cache_point` is where the cone
+// first reached half coverage clear of the starting surface, with `w = 1` when a sample qualified and `w = 0` when none
+// did, so the world cache never matches the reflecting surface itself.
 void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir, float tuned_roughness,
                           SamplerState face_sampler, Texture2D<float4> sky, TextureCube<float4> env_cube,
                           SamplerState sky_sampler, out float3 radiance, out float occlusion, out float hit_distance,
-                          out float cone_hit) {
+                          out float cone_hit, out float4 cache_point) {
   radiance = 0.0;
   occlusion = 0.0;
   hit_distance = 0.0;
   cone_hit = 0.0;
+  cache_point = 0.0;
 
   const float voxel_c0 = max(wrv_cascade_voxel_size[0].x, 1e-4);
   const float3 origin = position + normal * (max(refl_cone.z, 0.0) * voxel_c0);
@@ -278,6 +281,13 @@ void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir,
   const uint max_steps = clamp((uint)refl_cone.x, 1u, 256u);
   const float opacity_cutoff = saturate(refl_cone.w);
 
+  // M3.15: `hit_distance` is set by the first touch, which is usually the reflecting surface a voxel or two away. The
+  // world cache needs a point beyond it, so it accumulates its own occlusion from samples clear of the start.
+  float cache_occlusion = 0.0;
+  float cache_distance = 0.0;
+  float cache_travel_sum = 0.0;
+  float cache_weight_sum = 0.0;
+
   // A cone narrower than the voxels it samples reads single voxels, which is the noise the playtest reported. The
   // footprint therefore never drops below the voxel size of the cascade the previous sample came from (C0 before the
   // first sample), so a sharp cone widens to the voxel grid it can actually resolve. Cone Step Growth widens it further
@@ -290,8 +300,9 @@ void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir,
     const float footprint = max(max(2.0 * travel * tan_half, travel * growth), footprint_voxel);
     uint cascade = 0u;
     bool in_bounds = false;
-    const float4 sample = WrvSampleAnisoFaces(origin + reflection_dir * travel, reflection_dir, footprint, 1.0,
-                                              face_sampler, cascade, in_bounds);
+    const float3 sample_pos = origin + reflection_dir * travel;
+    const float4 sample = WrvSampleAnisoFaces(sample_pos, reflection_dir, footprint, 1.0, face_sampler, cascade,
+                                              in_bounds);
     if (!in_bounds) break;
     const float voxel_c = max(wrv_cascade_voxel_size[cascade].x, voxel_c0);
     footprint_voxel = voxel_c;
@@ -303,11 +314,20 @@ void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir,
       if (hit_distance <= 0.0) hit_distance = travel;
       radiance += (1.0 - occlusion) * step_alpha * sample.rgb;
       occlusion += (1.0 - occlusion) * step_alpha;
+      if (dot(sample_pos - position, normal) >= 1.5 * footprint) {
+        const float cache_step_weight = (1.0 - cache_occlusion) * step_alpha;
+        cache_travel_sum += cache_step_weight * travel;
+        cache_weight_sum += cache_step_weight;
+        cache_occlusion += (1.0 - cache_occlusion) * step_alpha;
+        if (cache_distance <= 0.0 && cache_occlusion >= 0.5) cache_distance = travel;
+      }
     }
     if (occlusion >= opacity_cutoff) break;
     travel += step_length;
   }
   cone_hit = occlusion;
+  if (cache_distance <= 0.0 && cache_weight_sum > 1e-6) cache_distance = cache_travel_sum / cache_weight_sum;
+  if (cache_distance > 0.0) cache_point = float4(origin + reflection_dir * cache_distance, 1.0);
 
   // Miss fallback: fill the remaining transmittance. The mode is 0 Sky + Env cube, 1 Env cube only, 2 Sky only, 3 Black.
   const uint mode = (uint)refl_miss.x;
@@ -351,19 +371,22 @@ void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir,
   }
 }
 
-// M3.13 world cache lookup: the cone decides where the reflected ray hits, and the cached cube of lit screen pixels with
-// world positions supplies the colour there when a cached texel lies within the cone's footprint of the hit. The position
-// cube is point-sampled (texels must not bleed), the colour cube trilinearly at the mip whose texels span `cw`, and the
-// tolerance widens the position match to at least the cascade-0 voxel the cone resolves. `cone_hit` is the cone's own
-// opacity before the miss fallback: a miss has no geometry to colour.
-bool WrvReflCacheLookup(float3 origin, float3 dir, float hit_distance, float cone_half_angle, float cone_hit,
-                        float3 camera, TextureCube<float4> colour, TextureCube<float4> position,
-                        SamplerState point_sampler, SamplerState linear_sampler, out float3 radiance, out float weight) {
+// M3.13 world cache lookup: the cone decides where the reflected ray hits and hands over a hit point clear of the
+// reflecting surface, and the cached cube of lit screen pixels with world positions supplies the colour there when a
+// cached texel lies within the cone's footprint of the hit. The position cube is point-sampled (texels must not bleed),
+// the colour cube trilinearly at the mip whose texels span `cw`, and the tolerance widens the position match to at least
+// the cascade-0 voxel the cone resolves. `cone_hit` is the cone's own opacity before the miss fallback: a miss has no
+// geometry to colour, and a hit within the tolerance radius of the reflecting point itself is rejected (M3.15).
+bool WrvReflCacheLookup(float3 origin, float4 hit, float cone_half_angle, float cone_hit, float3 camera,
+                        TextureCube<float4> colour, TextureCube<float4> position, SamplerState point_sampler,
+                        SamplerState linear_sampler, out float3 radiance, out float weight) {
   radiance = 0.0;
   weight = 0.0;
-  if (refl_cache.x < 0.5 || hit_distance <= 0.0 || cone_hit <= 0.0) return false;
-  const float3 hit = origin + dir * hit_distance;
-  const float3 to_hit = hit - camera;
+  if (refl_cache.x < 0.5 || cone_hit <= 0.0) return false;
+  if (hit.w < 0.5) return false;
+  const float hit_distance = length(hit.xyz - origin);
+  if (hit_distance <= 1e-6) return false;
+  const float3 to_hit = hit.xyz - camera;
   const float length_to_hit = length(to_hit);
   if (length_to_hit <= 1e-6) return false;
   const float3 cube_dir = to_hit / length_to_hit;
@@ -384,8 +407,10 @@ bool WrvReflCacheLookup(float3 origin, float3 dir, float hit_distance, float con
   const float tolerance = max(refl_cache.z, 0.01)
       * max(max(min(cone_width, 0.1 * hit_distance), 2.0 * texel_world),
             max(wrv_cascade_voxel_size[0].x, 1e-4));
+  // A hit inside the match radius of the reflecting point is that point's own surface, so it cannot colour itself.
+  if (hit_distance < 2.0 * tolerance) return false;
   const float position_weight =
-      cached.w > 0.0 ? 1.0 - smoothstep(tolerance, 2.0 * tolerance, length(cached.xyz - hit)) : 0.0;
+      cached.w > 0.0 ? 1.0 - smoothstep(tolerance, 2.0 * tolerance, length(cached.xyz - hit.xyz)) : 0.0;
   weight = saturate(cached.w * 2.0) * position_weight * max(refl_cache.y, 0.0);
 
   const float lod = clamp(log2(max(cone_width / max(texel_world, 1e-6), 1.0)), 0.0,

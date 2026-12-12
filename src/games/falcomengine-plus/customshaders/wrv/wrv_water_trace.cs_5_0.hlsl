@@ -160,9 +160,10 @@ void main(uint2 p : SV_DispatchThreadID)
   float occlusion = 0.0;
   float hit_distance = 0.0;
   float cone_hit = 0.0;
+  float4 cache_point = 0.0;
   if (ssr_weight < 0.99) {
     WrvTraceSpecularCone(position, normal, reflection_dir, water_roughness, g_face_sampler, g_sky, g_env_cube,
-                         g_linear_sampler, radiance, occlusion, hit_distance, cone_hit);
+                         g_linear_sampler, radiance, occlusion, hit_distance, cone_hit, cache_point);
     // With no environment cube cached yet the cb is Sky-only, and the cone fills the sky in proportion to its
     // confidence. Where the capture has not seen that direction the miss would stay black, so water takes the raw sky
     // value there instead.
@@ -178,7 +179,7 @@ void main(uint2 p : SV_DispatchThreadID)
     // lighting cone does.
     float3 cache_radiance = 0.0;
     float cache_weight = 0.0;
-    if (WrvReflCacheLookup(position, reflection_dir, hit_distance, WrvReflectionHalfAngle(water_roughness), cone_hit, camera,
+    if (WrvReflCacheLookup(position, cache_point, WrvReflectionHalfAngle(water_roughness), cone_hit, camera,
                            g_refl_cache_colour, g_refl_cache_position, g_point_sampler, g_linear_sampler, cache_radiance,
                            cache_weight)) {
       radiance = lerp(radiance, cache_radiance, cache_weight);
