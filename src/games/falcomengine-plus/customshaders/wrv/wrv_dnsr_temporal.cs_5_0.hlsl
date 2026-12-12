@@ -26,10 +26,11 @@ THE SOFTWARE.
 // ffx_denoiser_reflections_resolve_temporal.h and ResolveTemporal.hlsl). History is reprojected with the hit-distance
 // parallax method: the reflecting surface is extended along the camera ray by the cone's ray length and that fake hit
 // is projected through the previous frame's view-projection. When that is unavailable the existing CustomTAA_Reproject
-// motion-vector path is used instead. The reprojected history is clamped to the 3x3 spatial neighbourhood, weighted by
-// normal, roughness and roughness accumulation, and mixed by Temporal Strength. Temporal Clamp sets the neighbourhood
-// sigma and Mirror Sharpness removes a screen-space mirror's history at roughness 0; a cone-sourced pixel (M3.7, the
-// cone pass's hand-off weight) accumulates at every roughness.
+// motion-vector path is used instead. The reprojected history is sampled bilinearly, clamped to the weighted mean and
+// standard deviation of a 5x5 Gaussian neighbourhood (sigma 1.5 texels), weighted by normal, roughness and roughness
+// accumulation, and mixed by Temporal Strength. Temporal Clamp is a multiple of AMD's 2.2-sigma clamp width and Mirror
+// Sharpness removes a screen-space mirror's history at roughness 0; a cone-sourced pixel (M3.7, the cone pass's hand-off
+// weight) accumulates at every roughness.
 //
 // AMD's WaveReadLaneFirst tile-mask read is a groupshared thread-0 broadcast. The temporal variance mask is the same
 // per-pixel bitfield AMD writes, combined with InterlockedOr in groupshared memory and stored for the next frame's
@@ -150,28 +151,37 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
       }
 
       if (refl_flags.w != 0u && all(history_uv > 0.0) && all(history_uv < 1.0)) {
-        // Neighbourhood AABB from the spatially denoised result; Temporal Clamp scales AMD's 2.2 sigma.
+        // Neighbourhood mean and standard deviation from a 5x5 Gaussian of the spatially denoised result. Temporal Clamp
+        // is a multiple of AMD's 2.2-sigma clamp width.
+        const float gaussian_sigma = 1.5;
+        float weight_sum = 0.0;
         float3 color_sum = 0.0;
         float3 color_sum_squared = 0.0;
         [unroll]
-        for (int dy = -1; dy <= 1; ++dy) {
+        for (int dy = -2; dy <= 2; ++dy) {
           [unroll]
-          for (int dx = -1; dx <= 1; ++dx) {
+          for (int dx = -2; dx <= 2; ++dx) {
+            const float2 offset = float2(dx, dy);
+            const float weight = exp(-dot(offset, offset) / (2.0 * gaussian_sigma * gaussian_sigma));
             const int2 coord = clamp(int2(pixel) + int2(dx, dy), int2(0, 0), int2(trace_dims) - 1);
             const float3 value = g_dnsr_spatial.Load(int3(coord, 0)).rgb;
-            color_sum += value;
-            color_sum_squared += value * value;
+            weight_sum += weight;
+            color_sum += value * weight;
+            color_sum_squared += value * value * weight;
           }
         }
-        const float3 color_std = sqrt(max((color_sum_squared - color_sum * color_sum / 9.0) / 8.0, 0.0));
-        const float clamp_width = max(refl_denoise.y, 0.1);
-        const float3 radiance_min = spatial.rgb - color_std * clamp_width;
-        const float3 radiance_max = spatial.rgb + color_std * clamp_width;
+        const float3 color_mean = color_sum / weight_sum;
+        const float3 color_std =
+            sqrt(max(color_sum_squared / weight_sum - color_mean * color_mean, 0.0));
+        const float clamp_width = 2.2 * max(refl_denoise.y, 0.1);
+        const float3 radiance_min = color_mean - color_std * clamp_width;
+        const float3 radiance_max = color_mean + color_std * clamp_width;
 
+        // History radiance is sampled bilinearly at the reprojected uv; the guide below stays a nearest load.
         const int2 history_texel = clamp((int2)(history_uv * float2(trace_dims)), int2(0, 0), int2(trace_dims) - 1);
-        const float3 history_raw = g_history.Load(int3(history_texel, 0)).rgb;
-        // AMD's ClipAABB: clip toward the neighbourhood box, never past its center.
-        const float3 aabb_center = 0.5 * (radiance_max + radiance_min);
+        const float3 history_raw = g_history.SampleLevel(g_linear_sampler, history_uv, 0.0).rgb;
+        // AMD's ClipAABB: clip toward the neighbourhood box, never past its mean.
+        const float3 aabb_center = color_mean;
         const float3 aabb_extent = 0.5 * (radiance_max - radiance_min) + 0.001;
         const float3 aabb_offset = history_raw - aabb_center;
         const float3 aabb_normalized = abs(aabb_offset / aabb_extent);

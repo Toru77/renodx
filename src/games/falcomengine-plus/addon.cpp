@@ -11985,10 +11985,13 @@ static bool OnBeforeTonemapDraw(reshade::api::command_list* cmd_list) {
   // sky in its own pass, so the lighting draw's colour is not a reliable source; here the HDR scene is complete.
   {
     const bool depth_valid = d->captured_depth_live.load() && d->captured_depth_srv.handle != 0u;
+    // M3.8: the tonemap hash draws twice a frame; one gate decides which call is the real scene for both captures.
+    const bool scene_accepted = falcom_wrv::backend::GateTonemapSceneCall(cmd_list);
     falcom_wrv::backend::OnSkyCapture(cmd_list,
-                                      depth_valid ? d->captured_depth_srv : reshade::api::resource_view{});
+                                      depth_valid ? d->captured_depth_srv : reshade::api::resource_view{},
+                                      scene_accepted);
     // WRV M3.2: the same pre-tonemap HDR scene is the screen-space trace's previous-frame colour source.
-    falcom_wrv::backend::OnSceneColourCapture(cmd_list);
+    falcom_wrv::backend::OnSceneColourCapture(cmd_list, scene_accepted);
   }
   // FG M3: records the tonemap target and this frame's depth and motion; they are copied once the tonemap drew.
   if (falcom_framegen::passthrough::g_framegen_mode >= 0.5f) {
@@ -21201,7 +21204,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .key = "WrvReflSsrRaysPerQuad",
       .binding = &falcom_wrv::g_refl_ssr_rays_per_quad,
       .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-      .default_value = 0.f,
+      .default_value = 2.f,
       .label = "SSR Rays per Quad",
       .section = "WRV Reflections",
       .tooltip = "Rays traced for a glossy 2x2 pixel quad; the rest of the quad reuses that ray's result. Mirror pixels "
@@ -21325,7 +21328,8 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .default_value = 1.f,
       .label = "Temporal Clamp",
       .section = "WRV Reflections",
-      .tooltip = "Neighbourhood clamp width in standard deviations: wider accepts more history and ghosts more.",
+      .tooltip = "History clamp width in standard deviations of a 5x5 Gaussian neighbourhood: 1.0 is AMD's 2.2-sigma "
+                 "clamp; wider accepts more history and ghosts more.",
       .min = 0.5f,
       .max = 3.f,
       .format = "%.2f",

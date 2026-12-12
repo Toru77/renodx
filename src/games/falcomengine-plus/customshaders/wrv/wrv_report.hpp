@@ -1302,6 +1302,11 @@ inline void PublishSnapshot() {
     census.wrv_refl_bytes = g_runtime_stats.refl_bytes;
     census.wrv_refl_ssr_active = g_runtime_stats.refl_ssr_active;
     census.wrv_refl_ray_count = g_runtime_stats.refl_ray_count;
+    census.wrv_scene_call_count = g_runtime_stats.scene_call_count;
+    census.wrv_scene_call_width = g_runtime_stats.scene_call_width;
+    census.wrv_scene_call_height = g_runtime_stats.scene_call_height;
+    census.wrv_scene_call_format = g_runtime_stats.scene_call_format;
+    census.wrv_scene_call_accepted = g_runtime_stats.scene_call_accepted;
     census.wrv_refl_water_active = g_runtime_stats.reflections_water_active;
     census.wrv_refl_water_bound = g_runtime_stats.reflections_water_bound;
     census.wrv_refl_water_hook = g_runtime_stats.refl_water_hook;
@@ -1902,6 +1907,15 @@ inline void CopyReportToClipboard(const char* game) {
     text += std::format("  dyncube: skipped for {} / still running for {}\n",
                         DynCubeSitesOwned() ? "surfaces+crystal (DynCube flags and SSR pass)" : "nothing",
                         "forward t17, capture/filter, water composite");
+    // M3.8: every tonemap draw's t0 in the last presented frame and which call the shared scene gate accepted.
+    std::string scene_copy;
+    for (uint32_t index = 0u; index < census.wrv_scene_call_count; ++index) {
+      scene_copy += std::format("{}{}x{}/{}/{}", index == 0u ? "" : ",", census.wrv_scene_call_width[index],
+                                census.wrv_scene_call_height[index], census.wrv_scene_call_format[index],
+                                census.wrv_scene_call_accepted[index] ? "accepted" : "skipped");
+    }
+    text += std::format("  scene_copy calls={} t0={}\n", census.wrv_scene_call_count,
+                        scene_copy.empty() ? "none" : scene_copy.c_str());
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"

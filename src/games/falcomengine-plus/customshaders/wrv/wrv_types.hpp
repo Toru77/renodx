@@ -285,7 +285,7 @@ inline float g_refl_ssr_depth_thickness = 0.15f;
 inline float g_refl_ssr_max_ray_length = 50.f;
 inline float g_refl_ssr_roughness_cutoff = 0.55f;
 inline float g_refl_ssr_roughness_fade = 0.20f;
-inline float g_refl_ssr_rays_per_quad = 1.f;
+inline float g_refl_ssr_rays_per_quad = 2.f;
 inline float g_refl_ssr_variance_guided = 1.f;
 inline float g_refl_ssr_variance_threshold = 0.002f;
 inline float g_refl_ssr_edge_fade = 0.10f;
@@ -927,6 +927,12 @@ struct WrvRuntimeStats {
   // M3.2: whether the screen-space trace ran for the last presented frame and how many rays it dispatched.
   bool refl_ssr_active = false;
   uint32_t refl_ray_count = 0u;
+  // M3.8: every tonemap draw's PS t0 in the last presented frame and which call the shared scene gate accepted.
+  uint32_t scene_call_count = 0u;
+  std::array<uint32_t, 4> scene_call_width = {};
+  std::array<uint32_t, 4> scene_call_height = {};
+  std::array<uint32_t, 4> scene_call_format = {};
+  std::array<bool, 4> scene_call_accepted = {};
   // M3.4: whether the water trace ran at a water SSR draw this frame, whether t52 carried it, which game hook ran it and
   // why it did not bind ("none", "ok" or the first failure's cause).
   bool reflections_water_active = false;
@@ -1051,6 +1057,12 @@ struct WrvM0Census {
   uint64_t wrv_refl_bytes = 0u;
   bool wrv_refl_ssr_active = false;
   uint32_t wrv_refl_ray_count = 0u;
+  // M3.8: every tonemap draw's PS t0 in the last presented frame and which call the shared scene gate accepted.
+  uint32_t wrv_scene_call_count = 0u;
+  std::array<uint32_t, 4> wrv_scene_call_width = {};
+  std::array<uint32_t, 4> wrv_scene_call_height = {};
+  std::array<uint32_t, 4> wrv_scene_call_format = {};
+  std::array<bool, 4> wrv_scene_call_accepted = {};
   // M3.4 water reflections, published once per present.
   bool wrv_refl_water_active = false;
   bool wrv_refl_water_bound = false;

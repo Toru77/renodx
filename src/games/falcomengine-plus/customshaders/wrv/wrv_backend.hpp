@@ -291,6 +291,15 @@ struct WrvBackendState {
   uint32_t scene_color_h = 0u;
   uint64_t scene_color_copied_frame = std::numeric_limits<uint64_t>::max();
   uint64_t scene_color_bytes = 0u;
+  // M3.8: every tonemap draw's PS t0 this frame, so the gate both captures share can pick the real scene, and the report
+  // can name the call it skipped. The resource pointer is only compared inside the frame that recorded it.
+  std::array<uint32_t, 4> scene_call_w = {};
+  std::array<uint32_t, 4> scene_call_h = {};
+  std::array<uint32_t, 4> scene_call_format = {};
+  std::array<bool, 4> scene_call_accepted = {};
+  uint32_t scene_call_count = 0u;
+  uint64_t scene_call_frame = std::numeric_limits<uint64_t>::max();
+  std::array<ID3D11Resource*, 4> scene_call_resource = {};
   uint64_t refl_ssr_bytes = 0u;
   bool refl_ssr_active = false;
 
@@ -5781,14 +5790,77 @@ inline void OnWaterSsrDrawn(reshade::api::command_list* cmd_list) {
   WriteFlag(g_flag_targets.water_bound, 0.f);
 }
 
+// M3.8: both pre-tonemap captures ask this gate about the draw's PS t0. The tonemap hash draws twice in a frame in every
+// game and only one call carries the real scene, so the gate records up to four calls and accepts a Texture2D at least as
+// large as the internal depth whose resource no accepted call used yet and whose area is strictly larger than an earlier
+// accepted call's. The first qualifying call is accepted; a later strictly larger one replaces it.
+inline bool GateTonemapSceneCall(reshade::api::command_list* cmd_list) {
+  WrvBackendState& state = g_backend;
+  if (DesiredTier() == 0u) return false;
+  if (state.scene_call_frame != state.frame_index) {
+    state.scene_call_frame = state.frame_index;
+    state.scene_call_count = 0u;
+    state.scene_call_accepted = {};
+    state.scene_call_resource = {};
+  }
+  if (state.scene_call_count >= state.scene_call_w.size()) return false;
+  ID3D11DeviceContext* context = cmd_list != nullptr ? GetImmediateContext(cmd_list) : nullptr;
+  if (context == nullptr) return false;
+  ID3D11ShaderResourceView* color = nullptr;
+  context->PSGetShaderResources(0u, 1u, &color);
+  if (color == nullptr) return false;
+  ID3D11Resource* resource = nullptr;
+  color->GetResource(&resource);
+  color->Release();
+  const uint32_t index = state.scene_call_count;
+  ++state.scene_call_count;
+  state.scene_call_w[index] = 0u;
+  state.scene_call_h[index] = 0u;
+  state.scene_call_format[index] = 0u;
+  state.scene_call_accepted[index] = false;
+  state.scene_call_resource[index] = resource;
+  if (resource == nullptr) return false;
+  D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+  resource->GetType(&dimension);
+  if (dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+    resource->Release();
+    return false;
+  }
+  auto* texture = static_cast<ID3D11Texture2D*>(resource);
+  D3D11_TEXTURE2D_DESC desc = {};
+  texture->GetDesc(&desc);
+  state.scene_call_w[index] = desc.Width;
+  state.scene_call_h[index] = desc.Height;
+  state.scene_call_format[index] = static_cast<uint32_t>(desc.Format);
+  int32_t accepted = -1;
+  for (uint32_t candidate = 0u; candidate < state.scene_call_count; ++candidate) {
+    if (state.scene_call_accepted[candidate]) accepted = static_cast<int32_t>(candidate);
+  }
+  const bool large_enough = desc.Width >= state.screen_w && desc.Height >= state.screen_h;
+  const bool new_resource = accepted < 0 || resource != state.scene_call_resource[accepted];
+  const bool strictly_larger = accepted < 0
+      || static_cast<uint64_t>(desc.Width) * desc.Height
+             > static_cast<uint64_t>(state.scene_call_w[accepted]) * state.scene_call_h[accepted];
+  if (!large_enough || !new_resource || !strictly_larger) {
+    resource->Release();
+    return false;
+  }
+  if (accepted >= 0) state.scene_call_accepted[accepted] = false;
+  state.scene_call_accepted[index] = true;
+  resource->Release();
+  return true;
+}
+
 // M3.2: keeps the lit HDR scene for the screen-space trace's "Previous frame" colour source. It runs inside the tonemap
 // draw, where the game's own sky, fog, water and forward objects are already composited, and copies PS t0 into a
 // WRV-owned texture of the same size and format, so a hit samples exactly the colour the game displayed one frame earlier
-// (reprojected through the game's motion vectors). The copy is skipped entirely for the "WRV radiance" source.
-inline void OnSceneColourCapture(reshade::api::command_list* cmd_list) {
+// (reprojected through the game's motion vectors). The copy is skipped entirely for the "WRV radiance" source and for a
+// call the scene gate rejected.
+inline void OnSceneColourCapture(reshade::api::command_list* cmd_list, bool scene_accepted) {
   WrvBackendState& state = g_backend;
   if (DesiredTier() == 0u || !ReflectionsActive() || g_refl_ssr < 0.5f) return;
   if (std::lround(g_refl_ssr_colour_source) != 0 || state.refl_guide_tex == nullptr) return;
+  if (!scene_accepted) return;
   ID3D11DeviceContext* context = cmd_list != nullptr ? GetImmediateContext(cmd_list) : nullptr;
   if (context == nullptr) return;
   ID3D11ShaderResourceView* color = nullptr;
@@ -5859,11 +5931,16 @@ inline void OnSceneColourCapture(reshade::api::command_list* cmd_list) {
 // `depth_view` is the add-on's captured lighting depth and must belong to this frame, and the scene constants are the copy
 // RunLightingPasses made on the same frame; a missing or stale one skips the capture rather than teaching the trace an old
 // sky.
-inline void OnSkyCapture(reshade::api::command_list* cmd_list, reshade::api::resource_view depth_view) {
+inline void OnSkyCapture(reshade::api::command_list* cmd_list, reshade::api::resource_view depth_view,
+                         bool scene_accepted) {
   WrvBackendState& state = g_backend;
   const SpikeScope sky_scope(&state.spike_frame.sky_capture_us, profiler::Measuring());
   state.sky_skip_reason = "off";
   if (DesiredTier() == 0u || !GiActive() || g_sky_light < 0.5f) return;
+  if (!scene_accepted) {
+    state.sky_skip_reason = "scene_skipped";
+    return;
+  }
   if (state.sky_capture[0].texture == nullptr || state.sky_resolved.texture == nullptr
       || state.sky_capture_cs == nullptr || state.sky_resolve_cs == nullptr) {
     state.sky_skip_reason = "no_resources";
@@ -6287,6 +6364,15 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.refl_bytes = state.refl_bytes;
   g_runtime_stats.refl_ssr_active = state.refl_ssr_active;
   g_runtime_stats.refl_ray_count = state.ssr_ray_count;
+  const bool scene_calls_current = state.scene_call_frame == state.frame_index;
+  g_runtime_stats.scene_call_count = scene_calls_current ? state.scene_call_count : 0u;
+  for (uint32_t index = 0u; index < g_runtime_stats.scene_call_width.size(); ++index) {
+    const bool valid = scene_calls_current && index < state.scene_call_count;
+    g_runtime_stats.scene_call_width[index] = valid ? state.scene_call_w[index] : 0u;
+    g_runtime_stats.scene_call_height[index] = valid ? state.scene_call_h[index] : 0u;
+    g_runtime_stats.scene_call_format[index] = valid ? state.scene_call_format[index] : 0u;
+    g_runtime_stats.scene_call_accepted[index] = valid && state.scene_call_accepted[index];
+  }
   g_runtime_stats.reflections_water_active = state.water_refl_active;
   g_runtime_stats.reflections_water_bound = state.water_refl_bound;
   g_runtime_stats.refl_water_hook = state.water_hook;

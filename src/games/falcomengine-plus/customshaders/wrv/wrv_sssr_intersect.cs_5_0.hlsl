@@ -2,8 +2,8 @@
 //
 // One thread per ray from the classify pass's list. The ray direction is a GGX VNDF sample whose alpha comes from the same
 // Falcom half-angle the cone march reads (wrv_reflection_common.hlsli), so the screen-space lobe and the cone describe the
-// same blur. The march, hit validation and colour fetch are the shared WrvSsr* helpers in wrv_reflection_trace.hlsli: the
-// same code the M3.4 water trace calls.
+// same blur; a mirror pixel reflects the view direction about the normal exactly. The march, hit validation and colour
+// fetch are the shared WrvSsr* helpers in wrv_reflection_trace.hlsli: the same code the M3.4 water trace calls.
 //
 // Colour source: "Previous frame" samples the lit HDR scene the add-on copied at the tonemap, reprojected through the
 // game's motion vectors with CustomTAA_Reproject (the helper the GI temporal pass already uses), so hits carry the exact
@@ -79,28 +79,35 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     return;
   }
 
-  // One VNDF sample of the same lobe the cone uses; alpha 1 is the widest the game's cube blurs.
-  const float alpha = saturate(WrvConeAlphaFromAngle(WrvReflectionHalfAngle(guide.x), WrvReflectionHalfAngle(1.0)));
+  // One VNDF sample of the same lobe the cone uses; alpha 1 is the widest the game's cube blurs. A mirror takes the exact
+  // reflection of the view direction about the normal instead, as the game's water and the path-traced water do, so it
+  // never jitters.
   const bool is_mirror = guide.x <= 0.0;
-  float2 random;
-  if ((refl_ssr_flags.z & 2u) != 0u)
+  const float alpha = saturate(WrvConeAlphaFromAngle(WrvReflectionHalfAngle(guide.x), WrvReflectionHalfAngle(1.0)));
+  float2 random = 0.0;
+  if (!is_mirror)
   {
-    const uint frame = refl_ssr_flags.z >> 8u;
-    const float2 noise = g_isfast_noise.Load(int4(int2(coords & 127u), int(frame) & 31, 0)).rg;
-    const float rotation = (float)(frame & 255u);
-    random = float2(frac(noise.x + rotation * kWrvSsrGoldenRatio), frac(noise.y + rotation * 2.41421356237));
-  }
-  else
-  {
-    random = frac(float2(0.7548776662, 0.5698402910) * float2(coords) + (float)(refl_ssr_flags.z >> 8u) * 0.5);
+    if ((refl_ssr_flags.z & 2u) != 0u)
+    {
+      const uint frame = refl_ssr_flags.z >> 8u;
+      const float2 noise = g_isfast_noise.Load(int4(int2(coords & 127u), int(frame) & 31, 0)).rg;
+      const float rotation = (float)(frame & 255u);
+      random = float2(frac(noise.x + rotation * kWrvSsrGoldenRatio), frac(noise.y + rotation * 2.41421356237));
+    }
+    else
+    {
+      random = frac(float2(0.7548776662, 0.5698402910) * float2(coords) + (float)(refl_ssr_flags.z >> 8u) * 0.5);
+    }
   }
 
   const float3 screen_origin = float3(uv, depth);
   const float3 view_position = WrvSsrScreenToView(screen_origin, projInv_g);
   const float3 world_normal = DecodeFalcomMrtNormalAsGame(g_mrt0.Load(int3(pf, 0)).xy);
-  const float3 view_normal = mul(float4(world_normal, 0.0), view_g).xyz;
+  const float3 view_normal = normalize(mul(float4(world_normal, 0.0), view_g).xyz);
   const float3 view_direction = normalize(view_position);
-  const float3 view_reflection = WrvSsrSampleReflectionVector(view_direction, normalize(view_normal), alpha, random);
+  const float3 view_reflection = is_mirror
+      ? reflect(view_direction, view_normal)
+      : WrvSsrSampleReflectionVector(view_direction, view_normal, alpha, random);
   const float3 screen_direction = WrvSsrProjectDirection(view_position, view_reflection, screen_origin, proj_g);
 
   const uint most_detailed_mip = is_mirror ? 0u : min(refl_ssr.w, 4u);
