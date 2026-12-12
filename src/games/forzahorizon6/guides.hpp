@@ -178,6 +178,20 @@ struct CapturedTexture {
 // this they race on the handles and on the descriptor-group bookkeeping.
 inline std::mutex capture_mutex;
 
+// PrepareEvaluate creates its own D3D12 resources through ReShade's proxy
+// device, and ReShade fires `init_resource` synchronously on the calling thread,
+// i.e. while capture_mutex is held. OnInitResource would then take the same
+// mutex and MSVC's std::mutex throws resource_deadlock_would_occur. Set for the
+// whole duration of PrepareEvaluate so a re-entrant OnInitResource returns
+// immediately: resources this module creates must never be recorded, or they
+// would break the game's material-table creation sequence.
+inline thread_local bool inside_guide_pass = false;
+
+struct GuidePassScope {
+  GuidePassScope() { inside_guide_pass = true; }
+  ~GuidePassScope() { inside_guide_pass = false; }
+};
+
 inline CapturedTexture captured_albedo;    // RT4 r8g8b8a8_srgb
 inline CapturedTexture captured_material;  // RT2 r8g8b8a8_uint
 inline CapturedTexture captured_normal;    // RT3 r32_uint
@@ -254,6 +268,9 @@ inline void OnInitResource(
     reshade::api::device* device, const reshade::api::resource_desc& desc,
     const reshade::api::subresource_data* initial_data,
     reshade::api::resource_usage initial_state, reshade::api::resource resource) {
+  // ReShade reports our own resource creation from inside PrepareEvaluate, which
+  // holds capture_mutex; returning before any lock keeps that re-entrancy safe.
+  if (inside_guide_pass) return;
   (void)device;
   (void)initial_data;
   (void)initial_state;
@@ -733,6 +750,9 @@ inline ReadyGuides PrepareEvaluate(
     const float view_ray_scale[2], ID3D12Resource* depth, uint32_t depth_state) {
   ReadyGuides ready{};
   const bool diag = DiagGuidesEnabled();
+  // Marked before the lock so the init_resource events fired by the resource
+  // creation below cannot re-enter OnInitResource and relock capture_mutex.
+  const GuidePassScope guide_pass_scope;
   // Serialise against the capture callback: it mutates the captured targets and
   // this reads them to build descriptors and dispatch work.
   const std::lock_guard capture_lock(capture_mutex);
