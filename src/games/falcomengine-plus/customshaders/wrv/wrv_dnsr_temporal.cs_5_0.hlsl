@@ -61,7 +61,7 @@ Texture2D<float4> g_history : register(t5);
 Texture2D<float4> g_history_guide : register(t6);
 Texture2D<float4> g_motion : register(t7);
 Buffer<uint> g_tile_meta : register(t8);
-Texture2D<float2> g_refl_source : register(t9);
+Texture2D<float4> g_refl_source : register(t9);
 RWTexture2D<float4> g_dnsr_temporal : register(u0);
 RWBuffer<uint> g_variance : register(u1);
 RWTexture2D<float4> g_guide_out : register(u2);

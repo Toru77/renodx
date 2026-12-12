@@ -14,7 +14,7 @@
 //
 // Inputs: t0 tier, t1 normal, t3 depth, t4 screen radiance, t5 octant mask, t6 raw GI, t7 raw AO/sky openness,
 // t8 denoised GI, t9 denoised AO/sky, t10..t15 face radiance, t16 reflection guide, t17 reflection cone,
-// t18 reflection final, t19 reflection source (screen-space weight, cone hit), t20 water reflection,
+// t18 reflection final, t19 reflection source (screen-space weight, cone hit, world-cache weight), t20 water reflection,
 // b0 cb_scene, b11 WrvClipmap, b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
 
 #include "wrv_common.hlsli"
@@ -32,7 +32,7 @@ Texture2D<float4> g_wrv_ao_sky : register(t9);
 Texture2D<float4> g_wrv_refl_guide : register(t16);
 Texture2D<float4> g_wrv_refl_cone : register(t17);
 Texture2D<float4> g_wrv_refl_final : register(t18);
-Texture2D<float2> g_wrv_refl_source : register(t19);
+Texture2D<float4> g_wrv_refl_source : register(t19);
 Texture2D<float4> g_wrv_water : register(t20);
 RWTexture2D<float4> g_wrv_debug : register(u0);
 
@@ -227,15 +227,16 @@ void main(uint2 p : SV_DispatchThreadID)
       uint source_w = 0u;
       uint source_h = 0u;
       g_wrv_refl_source.GetDimensions(source_w, source_h);
-      const float2 source =
+      const float4 source =
           source_w != 0u
               ? g_wrv_refl_source.Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0))
-              : float2(0.0, 0.0);
+              : float4(0.0, 0.0, 0.0, 0.0);
       if (view == 15u) {
         value = source.xxx;
       } else if (g_wrv_refl_guide.Load(int3(p, 0)).z > 0.0) {
-        // Reflection Source: red screen-space, green cone, blue sky/env fallback, black vanilla (no guide coverage).
-        value = source.x >= 0.5 ? float3(1.0, 0.0, 0.0) : (source.y > 0.02 ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, 1.0));
+        // Reflection Source: red screen-space, green cone, blue world cache (whose weight is how much of that cone hit
+        // took the cached colour), black vanilla (no guide coverage).
+        value = float3(source.x >= 0.5 ? 1.0 : 0.0, source.y > 0.02 ? 1.0 : 0.0, saturate(source.z));
       }
     }
     const float3 debug_color = WrvDebugCondition(value, view);

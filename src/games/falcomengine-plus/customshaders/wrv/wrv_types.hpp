@@ -120,7 +120,8 @@ struct alignas(16) WrvPassCb {
   int32_t clear_min[4];    // xyz camera-window voxel min
   int32_t clear_extent[4]; // xyz count of voxels to clear
   uint32_t flags[4];       // x debug_view, y depth_inverted, z mip_level/profile, w plane_size/foliage gate
-  uint32_t trace_state[4]; // x trace divisor, y foliage exclusion (0/1), z voxel temporal blend weight (float bits), w unused
+  uint32_t trace_state[4]; // x trace divisor, y foliage exclusion (0/1), z float bits of the voxel temporal blend weight,
+                           // w reflection cache capture bits 0 mrt0 available / 1 history valid
   float ao_params[4];      // x radius (m), y falloff power, z foliage value, w cone aperture scale
   float micro_params[4];   // x detail strength, y detail radius (m), z detail slices, w detail steps per side
 };
@@ -184,8 +185,9 @@ struct alignas(16) WrvReflectionCb {
   float denoiser[4];      // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w SSR
                           // roughness blur
   float variance[4];      // x threshold, y variance-guided rays enabled, z previous variance mask valid, w unused
+  float cache[4];         // x world cache bound, y strength, z tolerance, w unused
 };
-static_assert(sizeof(WrvReflectionCb) == 240u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
+static_assert(sizeof(WrvReflectionCb) == 256u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
 
 // WrvShCb.flags.x bits. Mirrored by wrv_gi_sh_common.hlsli.
 inline constexpr uint32_t kWrvShFlagLumaL1 = 1u << 0u;
@@ -299,6 +301,13 @@ inline float g_refl_ssr_edge_fade = 0.10f;
 inline float g_refl_ssr_grazing_start = 1.00f;
 inline float g_refl_ssr_grazing_end = 1.00f;
 inline float g_refl_ssr_confidence_strength = 1.f;
+// M3.13 world cache: a camera-centred panoramic capture of the lit scene with world positions, so a cone hit takes its
+// colour from recently seen screen pixels when the cached position matches. Size is a 256/512/1024 index.
+inline float g_refl_cache = 1.f;
+inline float g_refl_cache_size = 1.f;
+inline float g_refl_cache_strength = 1.f;
+inline float g_refl_cache_tolerance = 1.f;
+inline float g_refl_cache_response = 0.5f;
 // M3.4 water reflections: the water SSR draws run the same trace with their own layer's depth/normals. Mirror forces a
 // perfect mirror, Game takes the game's own water roughness term, Custom uses the slider.
 inline float g_refl_apply_water = 1.f;
@@ -683,6 +692,7 @@ enum class WrvGpuRow : uint32_t {
   COPY_LAMP_READBACK,
   COPY_OCTANT_READBACK,
   WATER_TRACE,
+  REFL_CACHE,
   GAME_LIGHTING_DRAW,
   KAI_REFLECTIVE_DRAW,
   COUNT,
@@ -955,6 +965,14 @@ struct WrvRuntimeStats {
   bool reflections_water_bound = false;
   std::string refl_water_hook = "none";
   std::string refl_water_reason = "none";
+  // M3.13: the reflection world cache, its cube size/mip count, whether it captured this frame, why it did not and its
+  // footprint.
+  bool refl_cache_on = false;
+  uint32_t refl_cache_size = 0u;
+  uint32_t refl_cache_mips = 0u;
+  bool refl_cache_captured = false;
+  std::string refl_cache_reason = "not run";
+  uint64_t refl_cache_bytes = 0u;
   // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
   bool ao_isfast = false;
   bool gi_sh_isfast = false;
@@ -1086,6 +1104,13 @@ struct WrvM0Census {
   bool wrv_refl_water_bound = false;
   std::string wrv_refl_water_hook = "none";
   std::string wrv_refl_water_reason = "none";
+  // M3.13 reflection world cache, published once per present.
+  bool wrv_refl_cache_on = false;
+  uint32_t wrv_refl_cache_size = 0u;
+  uint32_t wrv_refl_cache_mips = 0u;
+  bool wrv_refl_cache_captured = false;
+  std::string wrv_refl_cache_reason = "not run";
+  uint64_t wrv_refl_cache_bytes = 0u;
   // M2.6 foliage caster learning, published once per present.
   uint32_t wrv_foliage_pairs = 0u;
   uint32_t wrv_foliage_ambiguous = 0u;

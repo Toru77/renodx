@@ -10,7 +10,8 @@
 // sampled at the mip that spans the surface cone's footprint at the hit when the ray had no lobe sample (M3.12).
 //
 // The cone is the M3.1 specular cone plus the M3.1 miss fallback: the same march and fallback for surfaces and water, so
-// their blur and misses cannot diverge.
+// their blur and misses cannot diverge. M3.13 adds the world cache lookup that recolours a cone hit from the WRV panoramic
+// capture of lit screen pixels when a cached world position matches the hit.
 //
 // Requires wrv_common.hlsli (clipmap constants, aniso face sampling) and wrv_reflection_common.hlsli (b10 and the Falcom
 // angle mapping). The scene matrices are parameters because each caller declares its own cb_scene subset.
@@ -348,6 +349,51 @@ void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir,
     radiance += remain * fallback * miss_strength;
     occlusion = saturate(occlusion + remain * fallback_weight * saturate(miss_strength));
   }
+}
+
+// M3.13 world cache lookup: the cone decides where the reflected ray hits, and the cached cube of lit screen pixels with
+// world positions supplies the colour there when a cached texel lies within the cone's footprint of the hit. The position
+// cube is point-sampled (texels must not bleed), the colour cube trilinearly at the mip whose texels span `cw`, and the
+// tolerance widens the position match to at least the cascade-0 voxel the cone resolves. `cone_hit` is the cone's own
+// opacity before the miss fallback: a miss has no geometry to colour.
+bool WrvReflCacheLookup(float3 origin, float3 dir, float hit_distance, float cone_half_angle, float cone_hit,
+                        float3 camera, TextureCube<float4> colour, TextureCube<float4> position,
+                        SamplerState point_sampler, SamplerState linear_sampler, out float3 radiance, out float weight) {
+  radiance = 0.0;
+  weight = 0.0;
+  if (refl_cache.x < 0.5 || hit_distance <= 0.0 || cone_hit <= 0.0) return false;
+  const float3 hit = origin + dir * hit_distance;
+  const float3 to_hit = hit - camera;
+  const float length_to_hit = length(to_hit);
+  if (length_to_hit <= 1e-6) return false;
+  const float3 cube_dir = to_hit / length_to_hit;
+
+  uint position_size = 0u;
+  uint position_levels = 0u;
+  position.GetDimensions(position_size, position_levels);
+  uint colour_size = 0u;
+  uint colour_levels = 0u;
+  colour.GetDimensions(colour_size, colour_levels);
+  const float4 cached = position.SampleLevel(point_sampler, cube_dir, 0.0);
+  // One cache texel covers 2/L of the field of view at the hit, i.e. this much world space; the cone's own width is the
+  // footprint the colour is blurred by.
+  const float texel_world = length_to_hit * 2.0 / max((float)position_size, 1.0);
+  const float cone_width = 2.0 * tan(max(cone_half_angle, 0.0)) * hit_distance;
+  const float tolerance = max(refl_cache.z, 0.01)
+      * max(max(cone_width, 2.0 * texel_world), max(wrv_cascade_voxel_size[0].x, 1e-4));
+  const float position_weight =
+      cached.w > 0.0 ? 1.0 - smoothstep(tolerance, 2.0 * tolerance, length(cached.xyz - hit)) : 0.0;
+  weight = saturate(cached.w * 2.0) * position_weight * max(refl_cache.y, 0.0);
+
+  const float lod = clamp(log2(max(cone_width / max(texel_world, 1e-6), 1.0)), 0.0,
+                          (float)max(colour_levels, 1u) - 1.0);
+  const float3 sampled = colour.SampleLevel(linear_sampler, cube_dir, lod).rgb;
+  if (!all(isfinite(sampled))) {
+    weight = 0.0;
+    return false;
+  }
+  radiance = max(sampled, 0.0);
+  return weight > 0.0;
 }
 
 #endif  // WRV_REFLECTION_TRACE_HLSLI

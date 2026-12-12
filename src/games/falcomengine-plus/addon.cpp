@@ -11992,6 +11992,11 @@ static bool OnBeforeTonemapDraw(reshade::api::command_list* cmd_list) {
                                       scene_accepted);
     // WRV M3.2: the same pre-tonemap HDR scene is the screen-space trace's previous-frame colour source.
     falcom_wrv::backend::OnSceneColourCapture(cmd_list, scene_accepted);
+    // WRV M3.13: the same scene feeds the reflection world cache; captured_mrt_normal_srv is the lighting t1 = mrt0.
+    const bool mrt0_valid = d->captured_mrt_live.load() && d->captured_mrt_normal_srv.handle != 0u;
+    falcom_wrv::backend::OnReflectionCacheCapture(
+        cmd_list, depth_valid ? d->captured_depth_srv : reshade::api::resource_view{},
+        mrt0_valid ? d->captured_mrt_normal_srv : reshade::api::resource_view{}, scene_accepted);
   }
   // FG M3: records the tonemap target and this frame's depth and motion; they are copied once the tonemap drew.
   if (falcom_framegen::passthrough::g_framegen_mode >= 0.5f) {
@@ -21089,6 +21094,73 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .tooltip = "Opacity boost against thin-wall leaks.",
       .min = 0.5f,
       .max = 3.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflCache",
+      .binding = &falcom_wrv::g_refl_cache,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "World Cache",
+      .section = "WRV Reflections",
+      .tooltip = "Reflections the cone finds take their colour from recently seen screen pixels when they match, for "
+                 "SSR-like detail off screen.",
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflCacheSize",
+      .binding = &falcom_wrv::g_refl_cache_size,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "World Cache Size",
+      .section = "WRV Reflections",
+      .labels = {"256", "512", "1024"},
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflCacheStrength",
+      .binding = &falcom_wrv::g_refl_cache_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "World Cache Strength",
+      .section = "WRV Reflections",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflCacheTolerance",
+      .binding = &falcom_wrv::g_refl_cache_tolerance,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "World Cache Tolerance",
+      .section = "WRV Reflections",
+      .min = 0.25f,
+      .max = 4.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflCacheResponse",
+      .binding = &falcom_wrv::g_refl_cache_response,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.5f,
+      .label = "World Cache Response",
+      .section = "WRV Reflections",
+      .min = 0.05f,
+      .max = 1.f,
       .format = "%.2f",
       .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
         return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();

@@ -61,6 +61,7 @@ cbuffer WrvPass : register(b12)
   int4 wrv_pass_clear_extent; // xyz voxels to clear
   uint4 wrv_pass_flags;       // x debug_view/key gate, y depth_inverted, z mip_level/profile, w plane_size/foliage gate
   uint4 wrv_trace_state;      // cone pass: x trace divisor, y foliage exclusion (0/1); inject/relight blend: z weight
+                              // (float bits); reflection cache: z response (float bits), w bits 0 mrt0 / 1 history
   float4 wrv_ao_params;       // cone pass: x radius (m), y falloff power, z foliage value, w cone aperture scale
   float4 wrv_micro_params;    // cone pass: x detail strength, y detail radius (m), z detail slices, w steps per side
 };

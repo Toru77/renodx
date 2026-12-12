@@ -20,9 +20,10 @@
 //
 // Inputs: t0 water SSR layer depth, t1 water SSR layer mrt0 (normal + water mask), t2 water roughness source (Kai mrt1,
 // Sora 1st mrt2; unused by Sora 2nd), t3 depth pyramid, t4 scene colour, t5 motion, t7 resolved sky, t8 the lighting
-// draw's environment cube (optional, last miss fallback), t9 IS-FAST noise, t10..t15 face radiance, b0 cb_scene, b10
-// WrvReflection (refl_trace.z intensity, refl_trace.w roughness mode, refl_fallback.z custom roughness, refl_apply.w
-// confidence, refl_ssr_flags.z bit3 ray mode random), b11 WrvClipmap, b12 WrvPass. s0 face sampler, s1 linear, s2 point.
+// draw's environment cube (optional, last miss fallback), t9 IS-FAST noise, t10..t15 face radiance, t16/t17 the reflection
+// world cache colour/position cubes (optional), b0 cb_scene, b10 WrvReflection (refl_trace.z intensity, refl_trace.w
+// roughness mode, refl_fallback.z custom roughness, refl_apply.w confidence, refl_ssr_flags.z bit3 ray mode random),
+// b11 WrvClipmap, b12 WrvPass. s0 face sampler, s1 linear, s2 point.
 // Outputs: u0 rgb radiance + coverage.
 
 #define WRV_GI_SH_NO_CBUFFER
@@ -41,6 +42,8 @@ Texture2D<float4> g_motion : register(t5);
 Texture2D<float4> g_sky : register(t7);
 TextureCube<float4> g_env_cube : register(t8);
 Texture3D<float2> g_isfast_noise : register(t9);
+TextureCube<float4> g_refl_cache_colour : register(t16);
+TextureCube<float4> g_refl_cache_position : register(t17);
 RWTexture2D<float4> g_water_result : register(u0);
 
 SamplerState g_face_sampler : register(s0);
@@ -170,6 +173,15 @@ void main(uint2 p : SV_DispatchThreadID)
       if (sky_confidence <= 0.0) {
         radiance += (1.0 - occlusion) * sky_value * max(refl_miss.y, 0.0);
       }
+    }
+    // M3.13: a cone hit takes the world cache's screen-detail colour where its cached position matches, exactly as the
+    // lighting cone does.
+    float3 cache_radiance = 0.0;
+    float cache_weight = 0.0;
+    if (WrvReflCacheLookup(position, reflection_dir, hit_distance, WrvReflectionHalfAngle(water_roughness), cone_hit, camera,
+                           g_refl_cache_colour, g_refl_cache_position, g_point_sampler, g_linear_sampler, cache_radiance,
+                           cache_weight)) {
+      radiance = lerp(radiance, cache_radiance, cache_weight);
     }
   }
   radiance = lerp(radiance, ssr.rgb, ssr_weight);

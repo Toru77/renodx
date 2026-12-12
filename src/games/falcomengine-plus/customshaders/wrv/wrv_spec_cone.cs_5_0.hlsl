@@ -13,9 +13,11 @@
 // M3.3 denoiser and the debug views.
 //
 // Inputs: t0 guide, t1 depth, t2 mrt0, t3 resolved sky (optional), t4 environment cube (optional), t6 screen-space result
-// and confidence, t7 screen-space hit distance, t10..t15 face radiance, b0 cb_scene, b10 WrvReflection, b11 WrvClipmap,
-// b12 WrvPass. s0 face sampler, s1 linear clamp.
-// Outputs: u0 rgb radiance + coverage, u1 hit distance, u2 (screen-space weight, cone occlusion) for the debug views.
+// and confidence, t7 screen-space hit distance, t8/t9 the reflection world cache colour/position cubes (optional),
+// t10..t15 face radiance, b0 cb_scene, b10 WrvReflection, b11 WrvClipmap, b12 WrvPass.
+// s0 face sampler, s1 linear clamp, s2 point clamp.
+// Outputs: u0 rgb radiance + coverage, u1 hit distance, u2 (screen-space weight, cone occlusion, cache weight) for the
+// debug views.
 
 #define WRV_GI_SH_NO_CBUFFER
 #include "../../include/mrt_normal.hlsli"
@@ -31,12 +33,15 @@ Texture2D<float4> g_sky : register(t3);
 TextureCube<float4> g_env_cube : register(t4);
 Texture2D<float4> g_ssr_result : register(t6);
 Texture2D<float> g_ssr_distance : register(t7);
+TextureCube<float4> g_refl_cache_colour : register(t8);
+TextureCube<float4> g_refl_cache_position : register(t9);
 RWTexture2D<float4> g_refl_cone : register(u0);
 RWTexture2D<float> g_refl_cone_distance : register(u1);
-RWTexture2D<float2> g_refl_source : register(u2);
+RWTexture2D<float4> g_refl_source : register(u2);
 
 SamplerState g_face_sampler : register(s0);
 SamplerState g_sky_sampler : register(s1);
+SamplerState g_point_sampler : register(s2);
 
 cbuffer cb_scene : register(b0)
 {
@@ -61,7 +66,7 @@ void main(uint2 tp : SV_DispatchThreadID)
   if (guide.z <= 0.0) {
     g_refl_cone[tp] = float4(0.0, 0.0, 0.0, 0.0);
     g_refl_cone_distance[tp] = 0.0;
-    g_refl_source[tp] = float2(0.0, 0.0);
+    g_refl_source[tp] = float4(0.0, 0.0, 0.0, 0.0);
     return;
   }
 
@@ -70,7 +75,7 @@ void main(uint2 tp : SV_DispatchThreadID)
   if (is_sky) {
     g_refl_cone[tp] = float4(0.0, 0.0, 0.0, 0.0);
     g_refl_cone_distance[tp] = 0.0;
-    g_refl_source[tp] = float2(0.0, 0.0);
+    g_refl_source[tp] = float4(0.0, 0.0, 0.0, 0.0);
     return;
   }
 
@@ -142,6 +147,18 @@ void main(uint2 tp : SV_DispatchThreadID)
                          radiance, occlusion, hit_distance, cone_hit);
   }
 
+  // M3.13: the cone still decides where the ray hits; a matching world-cache texel supplies the colour there instead of
+  // the voxel grid, so the SSR -> cone switch keeps screen-detail colour off screen.
+  float cache_weight = 0.0;
+  {
+    float3 cache_radiance = 0.0;
+    if (WrvReflCacheLookup(position, reflection_dir, hit_distance, WrvReflectionHalfAngle(guide.x), cone_hit, camera,
+                           g_refl_cache_colour, g_refl_cache_position, g_point_sampler, g_sky_sampler, cache_radiance,
+                           cache_weight)) {
+      radiance = lerp(radiance, cache_radiance, cache_weight);
+    }
+  }
+
   // M3.2: the screen-space hit replaces the share its weight covers; the rest keeps the cone (with its own fallback). The
   // resolve's coverage, and so t52.a, is whichever of the two actually supplied the reflection.
   radiance = lerp(radiance, ssr.rgb, ssr_weight);
@@ -149,5 +166,5 @@ void main(uint2 tp : SV_DispatchThreadID)
 
   g_refl_cone[tp] = float4(WrvClampFp16(radiance), saturate(max(occlusion, ssr_weight)));
   g_refl_cone_distance[tp] = min(hit_distance, 65000.0);
-  g_refl_source[tp] = float2(ssr_weight, cone_hit);
+  g_refl_source[tp] = float4(ssr_weight, cone_hit, cache_weight, 0.0);
 }

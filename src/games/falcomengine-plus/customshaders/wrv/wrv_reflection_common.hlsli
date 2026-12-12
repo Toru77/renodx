@@ -31,6 +31,7 @@ cbuffer WrvReflection : register(b10)
   float4 refl_denoiser; // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w SSR
                         // roughness blur
   float4 refl_variance; // x threshold, y variance-guided rays enabled, z previous variance mask valid, w motion bound
+  float4 refl_cache;    // x world cache bound, y strength, z tolerance, w unused
 };
 
 static const float WRV_REFLECTION_PI = 3.14159265358979323846;
@@ -96,6 +97,30 @@ float WrvReflectionHalfAngle(float tuned_roughness)
 float WrvKarisWeight(float3 radiance)
 {
   return 1.0 / (1.0 + max(dot(max(radiance, 0.0), float3(0.2126, 0.7152, 0.0722)), 0.0));
+}
+
+// Standard D3D TextureCube texel -> direction mapping for the reflection world cache, face order +X, -X, +Y, -Y, +Z, -Z.
+// `uv` is the texel centre in 0..1 on that face. A cube lookup of the returned direction therefore lands on the texel the
+// capture wrote for it, so the cache only needs this forward mapping (TextureCube performs the inverse).
+float3 WrvCubeTexelDirection(uint face, float2 uv)
+{
+  const float u = uv.x * 2.0 - 1.0;
+  const float v = uv.y * 2.0 - 1.0;
+  float3 direction;
+  if (face == 0u) {
+    direction = float3(1.0, -v, -u);
+  } else if (face == 1u) {
+    direction = float3(-1.0, -v, u);
+  } else if (face == 2u) {
+    direction = float3(u, 1.0, v);
+  } else if (face == 3u) {
+    direction = float3(u, -1.0, -v);
+  } else if (face == 4u) {
+    direction = float3(u, -v, 1.0);
+  } else {
+    direction = float3(-u, -v, -1.0);
+  }
+  return normalize(direction);
 }
 
 #endif  // WRV_REFLECTION_COMMON_HLSLI
