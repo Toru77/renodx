@@ -90,7 +90,6 @@ float rr_debug_log_setting = 0.f;
 float rr_accurate_reflection_guides_setting = 0.f;
 float rr_responsivity_setting = 0.f;
 float rr_responsivity_auto_setting = 0.f;
-float rr_raw_reflections_setting = 0.f;
 float rr_improved_rt_setting = 0.f;
 
 constexpr uint32_t kRrPresetValues[3] = {
@@ -153,7 +152,6 @@ void ApplyRrState() {
     std::unique_lock lock(rtgi_patcher::state.mutex);
     rtgi_patcher::state.enabled_tier_mask = static_cast<uint8_t>(
         (bypass_high ? rtgi_patcher::HIGH_TIER_MASK : 0u) | (bypass_medium ? rtgi_patcher::MEDIUM_TIER_MASK : 0u)
-        | (active && rr_raw_reflections_setting != 0.f ? rtgi_patcher::RAW_REFLECTION_MASK : 0u)
         | (rr_improved_rt_setting != 0.f ? rtgi_patcher::IMPROVED_RT_MASK : 0u));
   }
   rtgi_patcher::Reconcile();
@@ -878,17 +876,6 @@ renodx::utils::settings::Settings settings = {
       .is_visible = &IsNvidiaRrVisible,
     },
     new renodx::utils::settings::Setting{
-      .key = "RrRawReflections",
-      .binding = &rr_raw_reflections_setting,
-      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-      .default_value = 0.f,
-      .label = "Unfiltered RT reflections",
-      .section = "DLSS Ray Reconstruction",
-      .tooltip = "Skips the game's reflection blur so Ray Reconstruction denoises the raw traced reflections. Toggle to compare sharpness.",
-      .on_change_value = [](float, float) { ApplyRrState(); },
-      .is_visible = &IsNvidiaRrVisible,
-    },
-    new renodx::utils::settings::Setting{
       .key = "RrImprovedRayTracing",
       .binding = &rr_improved_rt_setting,
       .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
@@ -1176,7 +1163,6 @@ void OnBindPipeline(
             break;
           case rtgi_patcher::Role::SPATIAL_FILTER_DISK:
           case rtgi_patcher::Role::UPSCALE_2X_MEDIUM:
-          case rtgi_patcher::Role::SSR_CHOSEN_MIP_VERTICAL:
           case rtgi_patcher::Role::SSR_PREPARE_INPUTS_FULL_RATE:
           case rtgi_patcher::Role::SSR_TIDY_CHECKERBOARD:
             break;

@@ -27,11 +27,10 @@ enum class Role : uint8_t {
   RESOLVE_HIGH,
   TEMPORAL_FILTER_MEDIUM,
   UPSCALE_2X_MEDIUM,
-  SSR_CHOSEN_MIP_VERTICAL,
   SSR_PREPARE_INPUTS_FULL_RATE,
   SSR_TIDY_CHECKERBOARD,
 };
-inline constexpr size_t ROLE_COUNT = 8u;
+inline constexpr size_t ROLE_COUNT = 7u;
 
 enum class MatchKind : uint8_t {
   NONE,
@@ -72,7 +71,6 @@ inline constexpr size_t PSV_RUNTIME_INFO_NUM_THREADS_OFFSET = 36u;
 inline constexpr size_t PSV_RUNTIME_INFO_2_SIZE = 48u;
 inline constexpr size_t PSV_RESOURCE_BIND_INFO_0_SIZE = 16u;
 inline constexpr uint32_t PSV_SHADER_KIND_COMPUTE = 5u;
-inline constexpr uint32_t PSV_RESOURCE_SAMPLER = 1u;
 inline constexpr uint32_t PSV_RESOURCE_CBV = 2u;
 inline constexpr uint32_t PSV_RESOURCE_SRV_TYPED = 3u;
 inline constexpr uint32_t PSV_RESOURCE_SRV_STRUCTURED = 5u;
@@ -130,14 +128,6 @@ inline constexpr std::array<ResourceBinding, 7> UPSCALE_2X_RESOURCES = {{
     {.res_type = PSV_RESOURCE_UAV_TYPED, .space = RTGI_REGISTER_SPACE, .lower_bound = 0u, .upper_bound = 0u},
 }};
 
-inline constexpr std::array<ResourceBinding, 5> SSR_CHOSEN_MIP_VERTICAL_RESOURCES = {{
-    {.res_type = PSV_RESOURCE_CBV, .space = 0u, .lower_bound = 3u, .upper_bound = 3u},
-    {.res_type = PSV_RESOURCE_CBV, .space = 0u, .lower_bound = 4u, .upper_bound = 4u},
-    {.res_type = PSV_RESOURCE_SAMPLER, .space = 0u, .lower_bound = 0u, .upper_bound = 0u},
-    {.res_type = PSV_RESOURCE_SRV_TYPED, .space = 0u, .lower_bound = 0u, .upper_bound = 0u},
-    {.res_type = PSV_RESOURCE_UAV_TYPED, .space = 0u, .lower_bound = 0u, .upper_bound = 0u},
-}};
-
 inline constexpr std::array<ResourceBinding, 12> SSR_PREPARE_INPUTS_RESOURCES = {{
     {.res_type = PSV_RESOURCE_CBV, .space = 0u, .lower_bound = 3u, .upper_bound = 3u},
     {.res_type = PSV_RESOURCE_SRV_TYPED, .space = 40u, .lower_bound = 0u, .upper_bound = UINT32_MAX},
@@ -191,13 +181,6 @@ inline constexpr std::array<Target, ROLE_COUNT> TARGETS = {{
         .pdb_name = "RTGI_Upscale2x.cshader.pdb",
         .num_threads = {16u, 8u, 1u},
         .resources = UPSCALE_2X_RESOURCES,
-    },
-    {
-        .role = Role::SSR_CHOSEN_MIP_VERTICAL,
-        .pdb_name = "SSR_FullScreen_FilterRoughChosenMip_Vertical.cshader.pdb",
-        .num_threads = {8u, 8u, 1u},
-        .resources = SSR_CHOSEN_MIP_VERTICAL_RESOURCES,
-        .psv0_fallback = false,
     },
     {
         .role = Role::SSR_PREPARE_INPUTS_FULL_RATE,
