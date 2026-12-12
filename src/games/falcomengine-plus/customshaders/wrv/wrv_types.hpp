@@ -281,7 +281,7 @@ inline float g_refl_blur_pass = 1.f;
 // M3.2 screen-space trace layered over the cone. Defaults are the plan's SSR table.
 inline float g_refl_ssr = 1.f;
 inline float g_refl_ssr_colour_source = 0.f;  // 0 Previous frame, 1 WRV radiance
-inline float g_refl_ssr_max_intersections = 64.f;
+inline float g_refl_ssr_max_intersections = 128.f;
 inline float g_refl_ssr_most_detailed_mip = 0.f;
 inline float g_refl_ssr_depth_thickness = 0.15f;
 inline float g_refl_ssr_max_ray_length = 50.f;
@@ -293,8 +293,8 @@ inline float g_refl_ssr_ray_mode = 0.f;
 inline float g_refl_ssr_variance_guided = 1.f;
 inline float g_refl_ssr_variance_threshold = 0.002f;
 inline float g_refl_ssr_edge_fade = 0.10f;
-inline float g_refl_ssr_grazing_start = 0.65f;
-inline float g_refl_ssr_grazing_end = 0.92f;
+inline float g_refl_ssr_grazing_start = 1.00f;
+inline float g_refl_ssr_grazing_end = 1.00f;
 inline float g_refl_ssr_confidence_strength = 1.f;
 // M3.4 water reflections: the water SSR draws run the same trace with their own layer's depth/normals. Mirror forces a
 // perfect mirror, Game takes the game's own water roughness term, Custom uses the slider.

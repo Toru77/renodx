@@ -2195,8 +2195,11 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
   for (auto& slot : state.refl_history) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
   for (auto& slot : state.refl_history_guide) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
 
-  // M3.2 screen-space chain: the hit pair and the debug source at the trace size, the full-resolution depth pyramid with a
-  // whole-chain SRV plus one SRV per level (stage 1 reads level 4), and the typed ray buffers.
+  // M3.2 screen-space chain: the hit pair and the debug source at the trace size, the screen-rounded depth pyramid with a
+  // whole-chain SRV plus one SRV per level (stage 1 reads level 4), and the typed ray buffers. The pyramid is padded to
+  // whole 512-texel blocks per axis so every level halves exactly; the padding holds the reduction identity (far).
+  const uint32_t hiz_w = CeilDiv(state.screen_w, 512u) * 512u;
+  const uint32_t hiz_h = CeilDiv(state.screen_h, 512u) * 512u;
   const auto create_typed_uav = [device](ID3D11Buffer** buffer, ID3D11UnorderedAccessView** uav, uint32_t count,
                                         bool indirect) {
     const D3D11_BUFFER_DESC desc = {
@@ -2223,7 +2226,7 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
       && create_typed_uav(&state.ssr_ray_list, &state.ssr_ray_list_uav, static_cast<uint32_t>(rays), false)
       && create_typed_uav(&state.ssr_counter, &state.ssr_counter_uav, 2u, false)
       && create_typed_uav(&state.ssr_args, &state.ssr_args_uav, 4u, true)
-      && CreatePyramid(device, state.screen_w, state.screen_h, kWrvHizLevels, DXGI_FORMAT_R32_FLOAT, state.hiz);
+      && CreatePyramid(device, hiz_w, hiz_h, kWrvHizLevels, DXGI_FORMAT_R32_FLOAT, state.hiz);
   if (ssr_created) {
     const D3D11_SHADER_RESOURCE_VIEW_DESC list_srv = {
         .Format = DXGI_FORMAT_R32_UINT,
@@ -2366,8 +2369,8 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
   state.vram_bytes += state.refl_bytes;
   state.refl_ssr_bytes = dnsr_bytes;
   if (state.hiz_levels > 0u) {
-    // R32_FLOAT pyramid = 4/3 of one full-resolution plane; the trace pair is 8 + 2 + 4 bytes per trace texel.
-    state.refl_ssr_bytes += static_cast<uint64_t>(state.screen_w) * state.screen_h * 4u * 4u / 3u
+    // R32_FLOAT pyramid = 4/3 of one padded screen plane; the trace pair is 8 + 2 + 4 bytes per trace texel.
+    state.refl_ssr_bytes += static_cast<uint64_t>(hiz_w) * hiz_h * 4u * 4u / 3u
         + static_cast<uint64_t>(trace_w) * trace_h * 14u;
   }
   state.vram_bytes += state.refl_ssr_bytes;
@@ -4610,13 +4613,16 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   if (ssr_ready) {
     std::array<ID3D11UnorderedAccessView*, 6> lower_uavs = {state.hiz.uav[0], state.hiz.uav[1], state.hiz.uav[2],
                                                             state.hiz.uav[3], state.hiz.uav[4], state.hiz.uav[5]};
-    // Stage 0: the full-resolution depth into levels 0..5, one 32x32 source tile per group.
+    // Stage 0: the full-resolution depth into levels 0..5, one 32x32 source tile per group. The pyramid is padded, so the
+    // dispatch and every level extent come from the padded size while the depth reads stop at the real screen.
+    const uint32_t hiz_w = CeilDiv(state.screen_w, 512u) * 512u;
+    const uint32_t hiz_h = CeilDiv(state.screen_h, 512u) * 512u;
     {
       context->CSSetShaderResources(0u, 1u, &inputs.depth);
       context->CSSetShader(state.hiz_cs, nullptr, 0u);
       context->CSSetUnorderedAccessViews(0u, 6u, lower_uavs.data(), nullptr);
       PassBegin(context, profiler::WrvGpuRow::HIZ);
-      context->Dispatch(CeilDiv(state.screen_w, 32u), CeilDiv(state.screen_h, 32u), 1u);
+      context->Dispatch(CeilDiv(hiz_w, 32u), CeilDiv(hiz_h, 32u), 1u);
       PassEnd(context, profiler::WrvGpuRow::HIZ);
       context->CSSetUnorderedAccessViews(0u, 6u, kNullUavs, nullptr);
       context->CSSetShaderResources(0u, 1u, kNullSrvs);
@@ -4625,8 +4631,8 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     if (upload_reflection_cb(1u) && state.hiz_mip_srv[5] != nullptr) {
       std::array<ID3D11UnorderedAccessView*, 6> upper_uavs = {state.hiz.uav[6], state.hiz.uav[7], state.hiz.uav[8],
                                                               state.hiz.uav[9], nullptr, nullptr};
-      const uint32_t level5_w = std::max(1u, state.screen_w >> 5u);
-      const uint32_t level5_h = std::max(1u, state.screen_h >> 5u);
+      const uint32_t level5_w = std::max(1u, hiz_w >> 5u);
+      const uint32_t level5_h = std::max(1u, hiz_h >> 5u);
       context->CSSetShaderResources(0u, 1u, &state.hiz_mip_srv[5]);
       context->CSSetShader(state.hiz_cs, nullptr, 0u);
       context->CSSetUnorderedAccessViews(0u, 6u, upper_uavs.data(), nullptr);
@@ -5805,22 +5811,25 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
 
   PassBegin(context, profiler::WrvGpuRow::WATER_TRACE);
   // Depth pyramid from the water layer depth, filling the shared pyramid's top-left layer-sized region: stage 0 levels
-  // 0..5, stage 1 level 5 into levels 6..9. wrv_hiz derives every level size from refl_dims, which is the layer here.
+  // 0..5, stage 1 level 5 into levels 6..9. wrv_hiz derives every level size from refl_dims, which is the layer here, so
+  // the dispatch and the layer's extents are the padded layer size while the depth reads stop at the layer itself.
+  const uint32_t hiz_w = CeilDiv(depth_desc.Width, 512u) * 512u;
+  const uint32_t hiz_h = CeilDiv(depth_desc.Height, 512u) * 512u;
   {
     std::array<ID3D11UnorderedAccessView*, 6> lower_uavs = {state.hiz.uav[0], state.hiz.uav[1], state.hiz.uav[2],
                                                             state.hiz.uav[3], state.hiz.uav[4], state.hiz.uav[5]};
     context->CSSetShaderResources(0u, 1u, &depth);
     context->CSSetShader(state.hiz_cs, nullptr, 0u);
     context->CSSetUnorderedAccessViews(0u, 6u, lower_uavs.data(), nullptr);
-    context->Dispatch(CeilDiv(depth_desc.Width, 32u), CeilDiv(depth_desc.Height, 32u), 1u);
+    context->Dispatch(CeilDiv(hiz_w, 32u), CeilDiv(hiz_h, 32u), 1u);
     context->CSSetUnorderedAccessViews(0u, 6u, kNullUavs, nullptr);
     context->CSSetShaderResources(0u, 1u, kNullSrvs);
   }
   if (upload_reflection_cb(1u) && state.hiz_mip_srv[5] != nullptr) {
     std::array<ID3D11UnorderedAccessView*, 6> upper_uavs = {state.hiz.uav[6], state.hiz.uav[7], state.hiz.uav[8],
                                                             state.hiz.uav[9], nullptr, nullptr};
-    const uint32_t level5_w = std::max(1u, depth_desc.Width >> 5u);
-    const uint32_t level5_h = std::max(1u, depth_desc.Height >> 5u);
+    const uint32_t level5_w = std::max(1u, hiz_w >> 5u);
+    const uint32_t level5_h = std::max(1u, hiz_h >> 5u);
     context->CSSetShaderResources(0u, 1u, &state.hiz_mip_srv[5]);
     context->CSSetShader(state.hiz_cs, nullptr, 0u);
     context->CSSetUnorderedAccessViews(0u, 6u, upper_uavs.data(), nullptr);

@@ -34,6 +34,14 @@ cbuffer WrvReflection : register(b10)
 
 static const float WRV_REFLECTION_PI = 3.14159265358979323846;
 
+// The screen-space depth pyramid is padded to whole 512-texel blocks per axis, so level 9 (512 source texels) is an exact
+// halving and no odd edge row or column falls off a coarse level. The padding holds the reduction identity, which reads
+// as far.
+uint2 WrvHizDims(uint2 full)
+{
+  return ((full + 511u) / 512u) * 512u;
+}
+
 static const uint WRV_REFLECTION_DENOISER_SIMPLE = 0u;
 static const uint WRV_REFLECTION_DENOISER_DNSR = 1u;
 static const uint WRV_REFLECTION_DENOISER_OFF = 2u;

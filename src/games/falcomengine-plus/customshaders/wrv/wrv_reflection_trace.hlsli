@@ -30,8 +30,10 @@ struct WrvSsrHit {
   float distance;
 };
 
+// The pyramid is allocated at WrvHizDims(full), so coarse levels are indexed by their padded size while the uv space the
+// march maps cells in stays the real screen: texel i of level m covers source texels i * 2^m in both layouts.
 float WrvSsrLoadDepth(Texture2D<float> hiz, uint2 full, float2 position, uint mip) {
-  const uint2 dims = max(uint2(1u, 1u), uint2(full.x >> mip, full.y >> mip));
+  const uint2 dims = max(uint2(1u, 1u), WrvHizDims(full) >> mip);
   return hiz.Load(int3(min((uint2)max(position, 0.0), dims - 1u), mip));
 }
 

@@ -23,11 +23,13 @@ THE SOFTWARE.
 // wrv_dnsr_temporal.cs_5_0.hlsl - WRV M3.3 reflection denoiser, temporal resolve.
 //
 // CS 5.0 port of AMD's FFX_DNSR_Reflections_ResolveTemporal (customshaders/SSR/ShaderLibDX_AMD_SSSR, MIT; see
-// ffx_denoiser_reflections_resolve_temporal.h and ResolveTemporal.hlsl). History is reprojected with the hit-distance
-// parallax method: the reflecting surface is extended along the camera ray by the cone's ray length and that fake hit
-// is projected through the previous frame's view-projection. When that is unavailable the existing CustomTAA_Reproject
-// motion-vector path is used instead. The reprojected history is sampled bilinearly, clamped to the weighted mean and
-// standard deviation of a 5x5 Gaussian neighbourhood (sigma 1.5 texels), weighted by normal, roughness and roughness
+// ffx_denoiser_reflections_resolve_temporal.h and ResolveTemporal.hlsl). History reprojection follows AMD's rule: a
+// mirror (guide roughness below 0.05) uses the hit-distance parallax method, where the reflecting surface is extended
+// along the camera ray by the cone's ray length and that fake hit is projected through the previous frame's
+// view-projection, and every rough pixel uses the existing CustomTAA_Reproject motion-vector path instead; when the
+// motion path is unavailable a rough pixel may still use the hit path. The reprojected history is sampled bilinearly,
+// clamped to the weighted mean and standard deviation of a 5x5 Gaussian neighbourhood (sigma 1.5 texels), weighted by
+// normal, roughness and roughness
 // accumulation, and mixed by Temporal Strength. Temporal Clamp is a multiple of AMD's 2.2-sigma clamp width and Mirror
 // Sharpness removes a screen-space mirror's history at roughness 0 in SSR Ray Mirror mode; a cone-sourced pixel (M3.7,
 // the cone pass's hand-off weight) accumulates at every roughness, and with SSR Ray Random (M3.10) every SSR-sourced pixel
@@ -134,9 +136,11 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
       const float2 uv = (float2(pixel) + 0.5) / float2(trace_dims);
       float2 history_uv = float2(-1.0, -1.0);
 
-      // Hit-distance parallax reprojection: the reflecting surface is extended along the camera ray by the traced ray
-      // length, then projected through the previous frame's view-projection.
-      if (refl_denoiser.z >= 0.5 && ray_length > 0.0 && refl_flags.w != 0u) {
+      // AMD's reprojection rule: hit-distance parallax for a mirror (roughness below 0.05, where the hit distance is the
+      // reflected point the surface should follow) and the motion-vector path for everything else, since a rough hit has
+      // no single originating point on the surface. When the motion path is unavailable a rough pixel keeps the hit path.
+      if (refl_denoiser.z >= 0.5 && ray_length > 0.0 && refl_flags.w != 0u
+          && (roughness < 0.05 || refl_variance.w < 0.5)) {
         const float4 world_h = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0), viewProjInv_g);
         const float3 position = world_h.xyz / max(world_h.w, 1e-6);
         const float3 camera = float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32);

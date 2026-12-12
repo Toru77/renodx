@@ -6,11 +6,15 @@
 // Out-of-range taps use that convention's identity (0 for max, 1 for min) so a border cell is never darkened or brightened
 // by a texel outside the view.
 //
+// The pyramid is allocated at WrvHizDims(full), the screen rounded up to whole 512-texel blocks, so every level is an
+// exact halving and no odd edge row or column is dropped. The padding holds the identity, which reads as far.
+//
 // Two dispatches, both at most six UAVs, each group covering one 32x32 tile of its source:
 //   stage 0 (refl_ssr_flags.w = 0): the full-resolution depth -> levels 0..5 at u0..u5.
 //   stage 1 (refl_ssr_flags.w = 1): level 5 -> levels 6..9 at u0..u3 (u4/u5 unbound and never written).
 // Each stage halves its tile in groupshared memory, so every level is a 2x2 reduction of the level above it and no level
-// reads a subresource another thread of the same dispatch writes. The tile size is a compile-time constant, which keeps
+// reads a subresource another thread of the same dispatch writes. Every thread reduces a 2x2 block of outputs, so the 8x8
+// group covers the whole halved tile instead of one quarter of it. The tile size is a compile-time constant, which keeps
 // the group barriers in flow the compiler can prove uniform.
 //
 // Inputs: t0 depth (stage 0) or the level-5 SRV (stage 1), b10 WrvReflection (refl_dims full size, refl_flags.y depth
@@ -38,13 +42,14 @@ void main(uint3 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
   const uint stage = refl_ssr_flags.w;
   const uint levels = max(refl_ssr_flags.y, 1u);
   const uint2 full = max(uint2(refl_dims.z, refl_dims.w), uint2(1u, 1u));
-  // stage 0 reads the full-resolution depth, stage 1 reads level 5, whose extent is a thirty-second of the screen.
-  const uint2 source_dims = stage == 0u ? full : max(uint2(1u, 1u), uint2(full.x >> 5u, full.y >> 5u));
+  const uint2 padded = WrvHizDims(full);
+  // stage 0 reads the full-resolution depth, stage 1 reads level 5, whose extent is a thirty-second of the padded screen.
+  const uint2 source_dims = stage == 0u ? full : max(uint2(1u, 1u), padded >> 5u);
   const uint2 origin = group.xy * kWrvHizGroupTile;
   const float identity = refl_flags.y != 0u ? 0.0 : 1.0;
 
   // Load the tile. Every read is clamped to the source, so a group over the right/bottom edge duplicates its last texel
-  // instead of dropping it. Level 0 is the depth copy; every other level comes from the reductions below.
+  // instead of dropping it. Level 0 is the padded depth copy; every other level comes from the reductions below.
   for (uint dy = 0u; dy < kWrvHizGroupStep; ++dy)
   {
     for (uint dx = 0u; dx < kWrvHizGroupStep; ++dx)
@@ -53,7 +58,7 @@ void main(uint3 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
       const uint2 p = origin + local;
       const float value = all(p < source_dims) ? g_hiz_source.Load(int3(p, 0)) : identity;
       g_tile[local.x][local.y] = value;
-      if (stage == 0u && all(p < full)) g_hiz_level0[p] = value;
+      if (stage == 0u && all(p < padded)) g_hiz_level0[p] = value;
     }
   }
   GroupMemoryBarrierWithGroupSync();
@@ -63,48 +68,75 @@ void main(uint3 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
   for (uint level = 0u; level < kWrvHizStageLevels; ++level)
   {
     const uint next = size >> 1u;
-    const bool active = thread.x < next && thread.y < next;
     const uint mip = stage == 0u ? level + 1u : level + 6u;
-    float reduced = identity;
-    if (active)
+    const uint2 target_dims = max(uint2(1u, 1u), padded >> mip);
+    // Each thread reduces a 2x2 block of outputs, so the 8x8 group covers every cell of the halved tile rather than one
+    // quarter of it. All four values are read before the barrier that lets the halved tile overwrite its source.
+    float reduced[2][2];
+    [unroll]
+    for (uint ry = 0u; ry < 2u; ++ry)
     {
-      const float a = g_tile[thread.x * 2u][thread.y * 2u];
-      const float b = g_tile[thread.x * 2u + 1u][thread.y * 2u];
-      const float c = g_tile[thread.x * 2u][thread.y * 2u + 1u];
-      const float d = g_tile[thread.x * 2u + 1u][thread.y * 2u + 1u];
-      reduced = refl_flags.y != 0u ? max(max(a, b), max(c, d)) : min(min(a, b), min(c, d));
+      [unroll]
+      for (uint rx = 0u; rx < 2u; ++rx)
+      {
+        const uint2 output_xy = uint2(thread.x + rx * 8u, thread.y + ry * 8u);
+        reduced[rx][ry] = identity;
+        if (all(output_xy < next))
+        {
+          const float a = g_tile[output_xy.x * 2u][output_xy.y * 2u];
+          const float b = g_tile[output_xy.x * 2u + 1u][output_xy.y * 2u];
+          const float c = g_tile[output_xy.x * 2u][output_xy.y * 2u + 1u];
+          const float d = g_tile[output_xy.x * 2u + 1u][output_xy.y * 2u + 1u];
+          reduced[rx][ry] = refl_flags.y != 0u ? max(max(a, b), max(c, d)) : min(min(a, b), min(c, d));
+        }
+      }
     }
-    // Read every source texel before any output overwrites the halved tile, then publish for the next iteration. Both
-    // barriers stay in straight-line flow so the compiler can prove every thread reaches them.
+    // Publish the halved tile for the next iteration. Both barriers stay in straight-line flow so the compiler can prove
+    // every thread reaches them.
     GroupMemoryBarrierWithGroupSync();
-    if (active) g_tile[thread.x][thread.y] = reduced;
+    [unroll]
+    for (uint sy = 0u; sy < 2u; ++sy)
+    {
+      [unroll]
+      for (uint sx = 0u; sx < 2u; ++sx)
+      {
+        const uint2 output_xy = uint2(thread.x + sx * 8u, thread.y + sy * 8u);
+        if (all(output_xy < next)) g_tile[output_xy.x][output_xy.y] = reduced[sx][sy];
+      }
+    }
     GroupMemoryBarrierWithGroupSync();
     size = next;
-    if (active && mip < levels)
+    if (mip < levels)
     {
-      const uint2 target = origin / (1u << (level + 1u)) + uint2(thread.x, thread.y);
-      const uint2 target_dims = max(uint2(1u, 1u), uint2(full.x >> mip, full.y >> mip));
-      if (all(target < target_dims))
+      [unroll]
+      for (uint wy = 0u; wy < 2u; ++wy)
       {
-        if (stage == 0u)
+        [unroll]
+        for (uint wx = 0u; wx < 2u; ++wx)
         {
-          switch (level)
+          const uint2 output_xy = uint2(thread.x + wx * 8u, thread.y + wy * 8u);
+          const uint2 target = origin / (1u << (level + 1u)) + output_xy;
+          if (!all(output_xy < next) || !all(target < target_dims)) continue;
+          if (stage == 0u)
           {
-            case 0u: g_hiz_level1[target] = reduced; break;
-            case 1u: g_hiz_level2[target] = reduced; break;
-            case 2u: g_hiz_level3[target] = reduced; break;
-            case 3u: g_hiz_level4[target] = reduced; break;
-            default: g_hiz_level5[target] = reduced; break;
+            switch (level)
+            {
+              case 0u: g_hiz_level1[target] = reduced[wx][wy]; break;
+              case 1u: g_hiz_level2[target] = reduced[wx][wy]; break;
+              case 2u: g_hiz_level3[target] = reduced[wx][wy]; break;
+              case 3u: g_hiz_level4[target] = reduced[wx][wy]; break;
+              default: g_hiz_level5[target] = reduced[wx][wy]; break;
+            }
           }
-        }
-        else
-        {
-          switch (level)
+          else
           {
-            case 0u: g_hiz_level0[target] = reduced; break;
-            case 1u: g_hiz_level1[target] = reduced; break;
-            case 2u: g_hiz_level2[target] = reduced; break;
-            default: g_hiz_level3[target] = reduced; break;
+            switch (level)
+            {
+              case 0u: g_hiz_level0[target] = reduced[wx][wy]; break;
+              case 1u: g_hiz_level1[target] = reduced[wx][wy]; break;
+              case 2u: g_hiz_level2[target] = reduced[wx][wy]; break;
+              default: g_hiz_level3[target] = reduced[wx][wy]; break;
+            }
           }
         }
       }
