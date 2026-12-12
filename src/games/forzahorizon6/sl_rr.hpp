@@ -218,6 +218,12 @@ inline bool constants_seen = false;
 inline void* d3d_device = nullptr;
 inline uint32_t scaling_input_width = 0;
 inline uint32_t scaling_input_height = 0;
+// The game's depth tag. The resource is AddRef'd for as long as it is held and
+// only ever swapped under state_mutex, so the evaluate hook can borrow it while
+// the tag mutex is taken. UINT32_MAX is Streamline's "state not provided" and
+// cannot be used as a barrier state.
+inline ID3D12Resource* depth_tag_resource = nullptr;
+inline uint32_t depth_tag_state = UINT32_MAX;
 
 // ---------------------------------------------------------------------------
 // DLSS-RR load + feature functions
@@ -486,6 +492,28 @@ inline void CaptureScalingInput(const sl::ResourceTag* tags, uint32_t num_tags) 
   }
 }
 
+// Must be called with state_mutex held. The tag resource is held by reference
+// only while it is the current depth tag, matching the borrowed-device pattern
+// used by HookedSlSetD3DDevice.
+inline void CaptureDepthTag(const sl::ResourceTag* tags, uint32_t num_tags) {
+  if (tags == nullptr) return;
+  for (uint32_t i = 0; i < num_tags; ++i) {
+    if (tags[i].type != sl::kBufferTypeDepth) continue;
+    const sl::Resource* tagged = tags[i].resource;
+    if (tagged == nullptr) return;
+    auto* native = reinterpret_cast<ID3D12Resource*>(tagged->native);
+    if (native != depth_tag_resource) {
+      // Take the new reference before dropping the old one: the tag can name the
+      // resource we already hold.
+      if (native != nullptr) native->AddRef();
+      if (depth_tag_resource != nullptr) depth_tag_resource->Release();
+      depth_tag_resource = native;
+    }
+    depth_tag_state = tagged->state;
+    return;
+  }
+}
+
 // Streamline's logger never writes to ReShade's log: its three sinks are a
 // console (only if one is active), OutputDebugStringA (only when no callback is
 // set), and a file (only when pathToLogsAndData is set). See
@@ -648,6 +676,7 @@ inline sl::Result HookedSlSetTag(
   LogGameTags("slSetTag", tags, num_tags);
   const std::lock_guard lock(state_mutex);
   CaptureScalingInput(tags, num_tags);
+  CaptureDepthTag(tags, num_tags);
   return result;
 }
 
@@ -659,6 +688,7 @@ inline sl::Result HookedSlSetTagForFrame(
   LogGameTags("slSetTagForFrame", tags, num_tags);
   const std::lock_guard lock(state_mutex);
   CaptureScalingInput(tags, num_tags);
+  CaptureDepthTag(tags, num_tags);
   return result;
 }
 
@@ -784,6 +814,8 @@ inline sl::Result HookedSlEvaluateFeature(
     void* device = nullptr;
     uint32_t input_width = 0;
     uint32_t input_height = 0;
+    ID3D12Resource* depth = nullptr;
+    uint32_t depth_state = UINT32_MAX;
     {
       const std::lock_guard lock(state_mutex);
       captured = dlss_options;
@@ -792,6 +824,10 @@ inline sl::Result HookedSlEvaluateFeature(
       device = d3d_device;
       input_width = scaling_input_width;
       input_height = scaling_input_height;
+      // Borrowed: depth_tag_resource keeps its own reference until a later tag
+      // replaces it, and the guide pass runs before this evaluate returns.
+      depth = depth_tag_resource;
+      depth_state = depth_tag_state;
     }
 
     if (real_dlssd_set_options == nullptr) {
@@ -854,7 +890,7 @@ inline sl::Result HookedSlEvaluateFeature(
     const guides::ReadyGuides real_guides = guides::PrepareEvaluate(
         reinterpret_cast<ID3D12Device*>(device),
         reinterpret_cast<ID3D12GraphicsCommandList*>(cmd), input_width,
-        input_height, world_to_view_rows, view_ray_scale);
+        input_height, world_to_view_rows, view_ray_scale, depth, depth_state);
 
     sl::ViewportHandle viewport(0u);
     if (inputs != nullptr) {
@@ -1307,6 +1343,14 @@ inline void UninstallHooks() {
       if (had_loader) loader_hooks_installed.store(false);
       if (had_streamline) armed.store(false);
     }
+  }
+  {
+    const std::lock_guard lock(state_mutex);
+    if (depth_tag_resource != nullptr) {
+      depth_tag_resource->Release();
+      depth_tag_resource = nullptr;
+    }
+    depth_tag_state = UINT32_MAX;
   }
 }
 

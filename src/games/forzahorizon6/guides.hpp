@@ -13,8 +13,18 @@
  *     before the RR evaluate.
  *   - Albedo: linearized copy written by the same pass (DLSS-RR requires
  *     linear albedo; the captured G-buffer target is sRGB and unsupported).
- *   - SpecularAlbedo: generated in the same pass from albedo (approximation;
- *     no first-class specular target has been confirmed live yet).
+ *   - SpecularAlbedo: generated in the same pass from albedo (approximation)
+ *     unless the game-accurate path below is available.
+ *
+ * With "Accurate reflection guides" on, the same pass also decodes the game's
+ * own material tables and the remaining G-buffer words to reproduce the
+ * composite's reflection weight and diffuse albedo exactly:
+ *   RT6 r32_uint      = explicit F0 word
+ *   RT7 r32_uint      = occlusion / gloss-scale word
+ *   MaterialIDInfo    = 65536-byte table, 4 uints per material
+ *   MaterialIDMaterialData = 1884160-byte table, 115 uints per material row
+ * Each of those is optional: any missing input drops the affected pixels back
+ * to the approximation above.
  *
  * Capture is keyed on the live render-target FORMAT SIGNATURE, not on shader
  * hashes — the writer shaders are recompiled per game build/quality tier and
@@ -171,6 +181,26 @@ inline std::mutex capture_mutex;
 inline CapturedTexture captured_albedo;    // RT4 r8g8b8a8_srgb
 inline CapturedTexture captured_material;  // RT2 r8g8b8a8_uint
 inline CapturedTexture captured_normal;    // RT3 r32_uint
+inline CapturedTexture captured_f0;         // RT6 r32_uint explicit F0 word
+inline CapturedTexture captured_occlusion;  // RT7 r32_uint occlusion / gloss scale
+
+// The game's two persistent material tables, created once at boot as committed
+// buffers with DXGI_FORMAT_UNKNOWN and 4096-element buffer SRVs. They are told
+// apart by exact byte size; five other buffers in the game are 65536 bytes, so
+// the info table is taken as the most recent 65536-byte candidate seen before
+// the data table.
+constexpr uint64_t MATERIAL_INFO_BYTES = 65536;     // 4 uints per material
+constexpr uint64_t MATERIAL_DATA_BYTES = 1884160;   // 115 uints per material row
+constexpr uint64_t MATERIAL_TABLE_ELEMENTS = 4096;  // SRV element count of both
+
+struct CapturedBuffer {
+  ID3D12Resource* ref = nullptr;
+  uint64_t size = 0;
+};
+
+inline CapturedBuffer captured_material_info;  // t96 MaterialIDInfo
+inline CapturedBuffer captured_material_data;  // t98 MaterialIDMaterialData
+inline CapturedBuffer pending_material_info;   // newest 65536-byte candidate
 
 // Releases the currently held reference. Caller must hold capture_mutex.
 inline void ClearCapture(CapturedTexture& out) {
@@ -197,6 +227,69 @@ inline void StoreCapture(reshade::api::resource resource, CapturedTexture& out) 
   out.format = static_cast<uint32_t>(native_desc.Format);
   out.width = static_cast<uint32_t>(native_desc.Width);
   out.height = static_cast<uint32_t>(native_desc.Height);
+}
+
+// Same contract as ClearCapture, for the material tables.
+inline void ClearBufferCapture(CapturedBuffer& out) {
+  if (out.ref != nullptr) {
+    out.ref->Release();
+    out.ref = nullptr;
+  }
+  out.size = 0;
+}
+
+// Records the game's material tables from their buffer SRVs. The two SRVs are
+// created consecutively at boot (the info view, an unused 233472-byte view, then
+// the data view), so the info table is the most recent 65536-byte candidate seen
+// before the data table arrives. Recorded regardless of `enabled`: both tables
+// exist long before RR can be switched on.
+inline void OnInitResourceView(
+    reshade::api::device* device, reshade::api::resource resource,
+    reshade::api::resource_usage usage_type, const reshade::api::resource_view_desc& desc,
+    reshade::api::resource_view) {
+  if (device == nullptr || resource.handle == 0u) return;
+  if (usage_type != reshade::api::resource_usage::shader_resource) return;
+  if (desc.type != reshade::api::resource_view_type::buffer) return;
+  if (desc.format != reshade::api::format::unknown) return;
+  if (desc.buffer.offset != 0 || desc.buffer.size != MATERIAL_TABLE_ELEMENTS) return;
+  const reshade::api::resource_desc buffer_resource_desc = device->get_resource_desc(resource);
+  if (buffer_resource_desc.type != reshade::api::resource_type::buffer) return;
+  const uint64_t size = buffer_resource_desc.buffer.size;
+  if (size != MATERIAL_INFO_BYTES && size != MATERIAL_DATA_BYTES) return;
+  auto* native = reinterpret_cast<ID3D12Resource*>(resource.handle);
+  if (native == nullptr) return;
+
+  // Same ordering reason as StoreCapture: the incoming resource may be one we
+  // already hold, so take the reference before dropping the old one.
+  native->AddRef();
+  bool paired = false;
+  {
+    const std::lock_guard lock(capture_mutex);
+    if (size == MATERIAL_INFO_BYTES) {
+      ClearBufferCapture(pending_material_info);
+      pending_material_info.ref = native;
+      pending_material_info.size = size;
+      return;
+    }
+    ClearBufferCapture(captured_material_data);
+    captured_material_data.ref = native;
+    captured_material_data.size = size;
+    const bool have_candidate = pending_material_info.ref != nullptr;
+    ClearBufferCapture(captured_material_info);
+    if (have_candidate) {
+      captured_material_info = pending_material_info;
+      pending_material_info = {};
+    }
+    paired = captured_material_info.ref != nullptr;
+  }
+  if (DiagGuidesEnabled()) {
+    if (paired) {
+      LogOnce("material:tables", "material tables captured (info 65536 + data 1884160 bytes)");
+    } else {
+      LogOnce("material:nocandidate",
+              "material data table seen without a 65536-byte info candidate");
+    }
+  }
 }
 
 // Capture the live G-buffer from a bound render-target list, identified by
@@ -290,6 +383,29 @@ inline void CaptureFromViews(
     return;
   }
 
+  // The explicit-F0 and occlusion words ride in the same bind. They only feed
+  // the accurate-reflection path, so a missing or unexpected pair clears them
+  // without rejecting the albedo/material/normal capture above.
+  const reshade::api::resource f0 = resolve(6);
+  const reshade::api::resource occlusion = resolve(7);
+  bool extra_ok = f0.handle != 0u && occlusion.handle != 0u;
+  if (extra_ok) {
+    const reshade::api::resource_desc f0_desc = device->get_resource_desc(f0);
+    const reshade::api::resource_desc occlusion_desc = device->get_resource_desc(occlusion);
+    extra_ok = f0_desc.type == reshade::api::resource_type::texture_2d
+               && occlusion_desc.type == reshade::api::resource_type::texture_2d
+               && f0_desc.texture.format == reshade::api::format::r32_uint
+               && occlusion_desc.texture.format == reshade::api::format::r32_uint
+               && f0_desc.texture.width == albedo_desc.texture.width
+               && f0_desc.texture.height == albedo_desc.texture.height
+               && occlusion_desc.texture.width == albedo_desc.texture.width
+               && occlusion_desc.texture.height == albedo_desc.texture.height;
+  }
+  if (diag && !extra_ok) {
+    LogOnce("capture:extra",
+            "F0/occlusion targets are not the expected r32_uint pair at the G-buffer size");
+  }
+
   // Throttled rather than once-per-distinct-size: the capture fires on every
   // recording thread every frame, so a plain LogEvent buried the log. Keyed on
   // dimensions so a resolution change is still reported on its own line.
@@ -303,6 +419,13 @@ inline void CaptureFromViews(
     StoreCapture(albedo, captured_albedo);
     StoreCapture(material, captured_material);
     StoreCapture(normal, captured_normal);
+    if (extra_ok) {
+      StoreCapture(f0, captured_f0);
+      StoreCapture(occlusion, captured_occlusion);
+    } else {
+      ClearCapture(captured_f0);
+      ClearCapture(captured_occlusion);
+    }
   }
 }
 
@@ -338,10 +461,10 @@ struct GuidePass {
   uint32_t height = 0;
   ID3D12RootSignature* root_signature = nullptr;
   ID3D12PipelineState* pso = nullptr;
-  // Typed texture access is not allowed through root descriptors, so all six
-  // bindings live in a shader-visible descriptor heap (validated offline on
-  // WARP: only descriptor tables satisfy these resource declarations). The six
-  // descriptors are rewritten every evaluate from the currently captured
+  // Typed texture access is not allowed through root descriptors, so every
+  // binding lives in a shader-visible descriptor heap (validated offline on
+  // WARP: only descriptor tables satisfy these resource declarations). The
+  // eleven descriptors are rewritten every evaluate from the currently captured
   // handles; a cached per-set table would outlive the G-buffer it points at.
   ID3D12DescriptorHeap* heap = nullptr;
   UINT heap_increment = 0;
@@ -456,7 +579,7 @@ inline bool EnsureGuideTextures(ID3D12Device* device, uint32_t width, uint32_t h
   if (guide_pass.heap == nullptr) {
     D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
     heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    heap_desc.NumDescriptors = 64;  // 10 groups of 6 descriptors
+    heap_desc.NumDescriptors = 64;  // 8 source SRVs + 3 UAVs per evaluate
     heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     const HRESULT heap_hr = device->CreateDescriptorHeap(
         &heap_desc, IID_PPV_ARGS(&guide_pass.heap));
@@ -488,7 +611,7 @@ inline bool EnsureGuidePipeline(ID3D12Device* device) {
 
   D3D12_DESCRIPTOR_RANGE ranges[2] = {};
   ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-  ranges[0].NumDescriptors = 3;  // t0..t2
+  ranges[0].NumDescriptors = 8;  // t0..t7
   ranges[0].BaseShaderRegister = 0;
   ranges[0].RegisterSpace = 0;
   ranges[0].OffsetInDescriptorsFromTableStart = 0;
@@ -496,7 +619,7 @@ inline bool EnsureGuidePipeline(ID3D12Device* device) {
   ranges[1].NumDescriptors = 3;  // u0..u2
   ranges[1].BaseShaderRegister = 0;
   ranges[1].RegisterSpace = 0;
-  ranges[1].OffsetInDescriptorsFromTableStart = 3;
+  ranges[1].OffsetInDescriptorsFromTableStart = 8;
 
   D3D12_ROOT_PARAMETER params[2] = {};
   params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -584,15 +707,17 @@ inline D3D12_RESOURCE_BARRIER TransitionBarrier(
 
 // Called from the evaluate hook before the guide tags are built. Dispatches
 // the guide pass on the game's command list and returns the live guide
-// resources, or a not-ready result so placeholders stay in charge.
+// resources, or a not-ready result so placeholders stay in charge. `depth` is
+// the game's depth tag resource (nullptr when tag capture has not happened) and
+// `depth_state` is the state the game tagged it with.
 inline ReadyGuides PrepareEvaluate(
     ID3D12Device* device, ID3D12GraphicsCommandList* cmd_list, uint32_t width,
     uint32_t height, const float world_to_view_rows[3][4],
-    const float view_ray_scale[2]) {
+    const float view_ray_scale[2], ID3D12Resource* depth, uint32_t depth_state) {
   ReadyGuides ready{};
   const bool diag = DiagGuidesEnabled();
-  // Serialise against the capture callback: it mutates the three captured
-  // textures and this reads them to build descriptors and dispatch work.
+  // Serialise against the capture callback: it mutates the captured targets and
+  // this reads them to build descriptors and dispatch work.
   const std::lock_guard capture_lock(capture_mutex);
   if (!enabled.load()) {
     if (diag) LogOnce("prepare:disabled", "evaluate reached but guides are disabled");
@@ -631,14 +756,64 @@ inline ReadyGuides PrepareEvaluate(
   auto* gbuffer_albedo = reinterpret_cast<ID3D12Resource*>(albedo);
   auto* gbuffer_material = reinterpret_cast<ID3D12Resource*>(material);
   auto* gbuffer_normal = reinterpret_cast<ID3D12Resource*>(normal);
+  ID3D12Resource* gbuffer_f0 = captured_f0.ref;
+  ID3D12Resource* gbuffer_occlusion = captured_occlusion.ref;
+  ID3D12Resource* material_info = captured_material_info.ref;
+  const uint64_t material_info_size = captured_material_info.size;
+  ID3D12Resource* material_data = captured_material_data.ref;
+  const uint64_t material_data_size = captured_material_data.size;
+
+  // The stencil plane carries the game's per-pixel material class flag that the
+  // composite uses to keep clear-coat/car-paint on its dedicated branch. It is
+  // only needed by the accurate-reflection path, so it is not bound or
+  // transitioned otherwise. Streamline leaves `state` at UINT_MAX when the game
+  // tagged none, and that cannot be a barrier state, so that case binds a null
+  // stencil and keeps the approximation.
+  const bool accurate = accurate_reflections.load();
+  ID3D12Resource* stencil_resource = nullptr;
+  if (accurate && depth != nullptr && depth_state != UINT32_MAX) {
+    const D3D12_RESOURCE_DESC depth_desc = depth->GetDesc();
+    const bool stencil_format = depth_desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS
+                                || depth_desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    if (stencil_format && depth_desc.Width == captured_albedo.width
+        && depth_desc.Height == captured_albedo.height) {
+      stencil_resource = depth;
+    }
+  }
 
   // Fixed guide configuration: view-space normals (bit0) and material.z as the
   // roughness field (bits1+2), with roughness = 1 - field/127 (bit4; the writer
   // fields are gloss-like). Accurate reflections instead take the gloss from the
-  // packed normal byte (bit3) and the environment-BRDF specular albedo (bit5).
+  // packed normal byte (bit3) and the environment-BRDF specular albedo (bit5),
+  // and the game's own reflection weight (bit6) plus stencil class flag (bit7)
+  // when every input is present.
   uint32_t flags = 1u;
-  if (accurate_reflections.load()) {
+  if (accurate) {
     flags |= 8u | 32u;
+    if (material != 0 && gbuffer_f0 != nullptr && gbuffer_occlusion != nullptr
+        && material_info != nullptr && material_data != nullptr) {
+      flags |= 64u;
+    }
+    if (stencil_resource != nullptr) {
+      flags |= 128u;
+    }
+    if (diag) {
+      std::string missing;
+      const auto note_missing = [&](const char* name, bool present) {
+        if (present) return;
+        if (!missing.empty()) missing += ", ";
+        missing += name;
+      };
+      note_missing("material bits", material != 0);
+      note_missing("F0 word", gbuffer_f0 != nullptr);
+      note_missing("occlusion word", gbuffer_occlusion != nullptr);
+      note_missing("material info", material_info != nullptr);
+      note_missing("material data", material_data != nullptr);
+      note_missing("stencil", stencil_resource != nullptr);
+      if (!missing.empty()) {
+        LogOnce("prepare:missing", "game-accurate specular inputs missing: " + missing);
+      }
+    }
   } else {
     if (material != 0) flags |= 2u | 4u;
     flags |= 16u;
@@ -648,7 +823,24 @@ inline ReadyGuides PrepareEvaluate(
       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
       | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-  D3D12_RESOURCE_BARRIER barriers[3] = {};
+  // The tagged depth state is used as is when it already allows a non-pixel SRV
+  // read; otherwise the depth resource is transitioned for the dispatch and put
+  // back to the tagged state afterwards.
+  D3D12_RESOURCE_STATES tagged_depth_state = D3D12_RESOURCE_STATE_COMMON;
+  bool restore_depth_state = false;
+  D3D12_RESOURCE_STATES depth_srv_state = D3D12_RESOURCE_STATE_COMMON;
+  if (stencil_resource != nullptr) {
+    tagged_depth_state = static_cast<D3D12_RESOURCE_STATES>(depth_state);
+    depth_srv_state = tagged_depth_state;
+    if ((tagged_depth_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0) {
+      restore_depth_state = true;
+      depth_srv_state = static_cast<D3D12_RESOURCE_STATES>(
+          D3D12_RESOURCE_STATE_DEPTH_READ
+          | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+  }
+
+  D3D12_RESOURCE_BARRIER barriers[4] = {};
   uint32_t barrier_count = 0;
   if (guide_pass.normal_roughness_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
     barriers[barrier_count++] = TransitionBarrier(
@@ -665,11 +857,18 @@ inline ReadyGuides PrepareEvaluate(
         guide_pass.albedo_linear, guide_pass.albedo_linear_state,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   }
+  if (restore_depth_state) {
+    barriers[barrier_count++] =
+        TransitionBarrier(stencil_resource, tagged_depth_state, depth_srv_state);
+  }
   cmd_list->ResourceBarrier(barrier_count, barriers);
 
-  // Descriptor slots 0..5: (normal, material, albedo, NR, spec, albedo_linear).
-  // Rewritten every evaluate from the live captured handles; captured resources
-  // are kept referenced by ClearCapture/StoreCapture, so these stay valid.
+  // Descriptor slots 0..10: (normal, material, albedo, F0, occlusion, stencil,
+  // material info, material data) then (NR, spec, albedo_linear). Rewritten
+  // every evaluate from the live captured handles; captured resources are kept
+  // referenced by StoreCapture, so these stay valid. Every source slot is always
+  // written, so a missing input binds a null descriptor of the shape the shader
+  // declares instead of a stale descriptor from an earlier frame.
   {
     const D3D12_CPU_DESCRIPTOR_HANDLE heap_base =
         guide_pass.heap->GetCPUDescriptorHandleForHeapStart();
@@ -678,23 +877,75 @@ inline ReadyGuides PrepareEvaluate(
       handle.ptr += static_cast<SIZE_T>(guide_pass.heap_increment) * index;
       return handle;
     };
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC texture_srv{};
+    texture_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    texture_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    texture_srv.Texture2D.MipLevels = 1;
+
     device->CreateShaderResourceView(gbuffer_normal, nullptr, slot(0));
     if (material != 0) {
       device->CreateShaderResourceView(gbuffer_material, nullptr, slot(1));
+    } else {
+      texture_srv.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+      device->CreateShaderResourceView(nullptr, &texture_srv, slot(1));
     }
     device->CreateShaderResourceView(gbuffer_albedo, nullptr, slot(2));
+
+    texture_srv.Format = DXGI_FORMAT_R32_UINT;
+    if (gbuffer_f0 != nullptr) {
+      device->CreateShaderResourceView(gbuffer_f0, nullptr, slot(3));
+    } else {
+      device->CreateShaderResourceView(nullptr, &texture_srv, slot(3));
+    }
+    if (gbuffer_occlusion != nullptr) {
+      device->CreateShaderResourceView(gbuffer_occlusion, nullptr, slot(4));
+    } else {
+      device->CreateShaderResourceView(nullptr, &texture_srv, slot(4));
+    }
+
+    // The stencil plane of a D32_FLOAT_S8X24 depth target is a typeless-X32 SRV
+    // with PlaneSlice 1; the shader reads the stencil byte from .y.
+    texture_srv.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    texture_srv.Texture2D.PlaneSlice = 1;
+    if (stencil_resource != nullptr) {
+      device->CreateShaderResourceView(stencil_resource, &texture_srv, slot(5));
+    } else {
+      device->CreateShaderResourceView(nullptr, &texture_srv, slot(5));
+    }
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC buffer_srv{};
+    buffer_srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    buffer_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    buffer_srv.Format = DXGI_FORMAT_R32_TYPELESS;
+    buffer_srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    if (material_info != nullptr) {
+      buffer_srv.Buffer.NumElements = static_cast<UINT>(material_info_size / 4);
+      device->CreateShaderResourceView(material_info, &buffer_srv, slot(6));
+    } else {
+      buffer_srv.Buffer.NumElements = 1;
+      device->CreateShaderResourceView(nullptr, &buffer_srv, slot(6));
+    }
+    if (material_data != nullptr) {
+      buffer_srv.Buffer.NumElements = static_cast<UINT>(material_data_size / 4);
+      device->CreateShaderResourceView(material_data, &buffer_srv, slot(7));
+    } else {
+      buffer_srv.Buffer.NumElements = 1;
+      device->CreateShaderResourceView(nullptr, &buffer_srv, slot(7));
+    }
+
     D3D12_UNORDERED_ACCESS_VIEW_DESC nr_uav{};
     nr_uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     nr_uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    device->CreateUnorderedAccessView(guide_pass.normal_roughness, nullptr, &nr_uav, slot(3));
+    device->CreateUnorderedAccessView(guide_pass.normal_roughness, nullptr, &nr_uav, slot(8));
     D3D12_UNORDERED_ACCESS_VIEW_DESC spec_uav{};
     spec_uav.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     spec_uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    device->CreateUnorderedAccessView(guide_pass.specular, nullptr, &spec_uav, slot(4));
+    device->CreateUnorderedAccessView(guide_pass.specular, nullptr, &spec_uav, slot(9));
     D3D12_UNORDERED_ACCESS_VIEW_DESC alb_uav{};
     alb_uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     alb_uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    device->CreateUnorderedAccessView(guide_pass.albedo_linear, nullptr, &alb_uav, slot(5));
+    device->CreateUnorderedAccessView(guide_pass.albedo_linear, nullptr, &alb_uav, slot(10));
   }
 
   cmd_list->SetComputeRootSignature(guide_pass.root_signature);
@@ -719,20 +970,25 @@ inline ReadyGuides PrepareEvaluate(
   }
   cmd_list->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
 
-  D3D12_RESOURCE_BARRIER after[6] = {};
-  after[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  after[0].UAV.pResource = guide_pass.normal_roughness;
-  after[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  after[1].UAV.pResource = guide_pass.specular;
-  after[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  after[2].UAV.pResource = guide_pass.albedo_linear;
-  after[3] = TransitionBarrier(
+  D3D12_RESOURCE_BARRIER after[7] = {};
+  uint32_t after_count = 0;
+  after[after_count].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  after[after_count++].UAV.pResource = guide_pass.normal_roughness;
+  after[after_count].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  after[after_count++].UAV.pResource = guide_pass.specular;
+  after[after_count].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  after[after_count++].UAV.pResource = guide_pass.albedo_linear;
+  after[after_count++] = TransitionBarrier(
       guide_pass.normal_roughness, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, srv_state);
-  after[4] = TransitionBarrier(
+  after[after_count++] = TransitionBarrier(
       guide_pass.specular, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, srv_state);
-  after[5] = TransitionBarrier(
+  after[after_count++] = TransitionBarrier(
       guide_pass.albedo_linear, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, srv_state);
-  cmd_list->ResourceBarrier(6, after);
+  if (restore_depth_state) {
+    after[after_count++] =
+        TransitionBarrier(stencil_resource, depth_srv_state, tagged_depth_state);
+  }
+  cmd_list->ResourceBarrier(after_count, after);
   guide_pass.normal_roughness_state = srv_state;
   guide_pass.specular_state = srv_state;
   guide_pass.albedo_linear_state = srv_state;
@@ -751,11 +1007,13 @@ inline void Use(DWORD fdw_reason) {
   renodx::utils::shader::Use(fdw_reason);
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH:
+      reshade::register_event<reshade::addon_event::init_resource_view>(OnInitResourceView);
       reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
           OnBindRenderTargetsAndDepthStencil);
       reshade::register_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
       break;
     case DLL_PROCESS_DETACH:
+      reshade::unregister_event<reshade::addon_event::init_resource_view>(OnInitResourceView);
       reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
           OnBindRenderTargetsAndDepthStencil);
       reshade::unregister_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
@@ -764,6 +1022,11 @@ inline void Use(DWORD fdw_reason) {
         ClearCapture(captured_albedo);
         ClearCapture(captured_material);
         ClearCapture(captured_normal);
+        ClearCapture(captured_f0);
+        ClearCapture(captured_occlusion);
+        ClearBufferCapture(captured_material_info);
+        ClearBufferCapture(captured_material_data);
+        ClearBufferCapture(pending_material_info);
       }
       break;
   }
