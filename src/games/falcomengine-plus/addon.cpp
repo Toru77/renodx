@@ -17926,3647 +17926,3648 @@ extern "C" __declspec(dllexport) constexpr const char* NAME = "Falcom Engine+";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION =
     "Falcom Engine+ made by Toru. It supports Beyond the Horizon and Sora 1st at the moment.";
 
+// DllMain runs on every thread attach, including driver threads with 64 KB stacks, so its own frame must stay
+// small: the large attach and detach bodies stay out of line and only run on the loader thread.
+static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
+  if (!reshade::register_addon(h_module)) return FALSE;
+  reshade::get_config_value(nullptr, renodx::utils::settings::global_name.c_str(), "FrameworkCompatibility", falcom_framework_compat::isolate_pipeline_layout);
+  reshade::log::message(reshade::log::level::info,
+                        falcom_framework_compat::isolate_pipeline_layout
+                            ? "[Falcom Engine+] Framework compatibility enabled for this session."
+                            : "[Falcom Engine+] Framework compatibility disabled for this session.");
+  renodx::utils::settings::use_presets = false;
+  renodx::mods::shader::force_pipeline_cloning = true;
+  renodx::mods::shader::allow_multiple_push_constants = true;
+  renodx::mods::shader::expected_constant_buffer_index = 13;
+  renodx::mods::shader::expected_constant_buffer_space = 0;
+  renodx::utils::state::use_snapshot = true;
+  reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
+  reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
+  reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
+  reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+  reshade::register_event<reshade::addon_event::present>(falcom_framegen::passthrough::OnGameFramePresent);
+  reshade::register_event<reshade::addon_event::present>(OnPresent);
+  reshade::register_event<reshade::addon_event::reshade_present>(falcom_framegen::passthrough::OnReShadePresent);
+  reshade::register_event<reshade::addon_event::reshade_open_overlay>(falcom_framegen::passthrough::OnReShadeOpenOverlay);
+  reshade::register_event<reshade::addon_event::map_buffer_region>(OnKaiHeroMapBuffer);
+  reshade::register_event<reshade::addon_event::unmap_buffer_region>(OnKaiHeroUnmapBuffer);
+  reshade::register_event<reshade::addon_event::bind_descriptor_tables>(OnBindDescriptorTables);
+  reshade::register_event<reshade::addon_event::push_descriptors>(OnPushDescriptorsCapture);
+  reshade::register_event<reshade::addon_event::reset_command_list>(ResetRtxdiSceneBinding);
+  reshade::register_event<reshade::addon_event::destroy_command_list>(ResetRtxdiSceneBinding);
+  reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargetsRCAS);
+  reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
+  reshade::register_event<reshade::addon_event::destroy_resource_view>(OnDestroyResourceView);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipelineCapture);
+  reshade::register_event<reshade::addon_event::draw>(falcom_framegen::census::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
+  reshade::register_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
+  reshade::register_event<reshade::addon_event::draw>(falcom_extended_shadows::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_extended_shadows::OnDrawIndexed);
+  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_extended_shadows::OnDrawOrDispatchIndirect);
+  reshade::register_event<reshade::addon_event::present>(falcom_extended_shadows::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_extended_shadows::OnDestroyPipeline);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_extended_shadows::OnDestroyDevice);
+  // WRV M0: the census reads the lighting depth SRV at the game-specific register (t4 Sora, t3 Kai).
+  falcom_wrv::SetLightingDepthRegister(IsKai() ? kLightingDepthRegisterKai : kLightingDepthRegister);
+  reshade::register_event<reshade::addon_event::draw>(falcom_wrv::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
+  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_wrv::OnDrawOrDispatchIndirect);
+  reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
+  // WRV M1 runs on Kai, Sora 2nd and Sora 1st: the backend owns every WRV GPU resource, selects the executable's
+  // G-buffer decode by profile, and releases all of it when Quality is Off.
+  falcom_wrv::backend::SetGameProfile(
+      (IsKai() ? falcom_wrv::WrvGameProfile::Kai
+               : (IsSora2nd() ? falcom_wrv::WrvGameProfile::Sora2nd
+                              : (IsSora1st() ? falcom_wrv::WrvGameProfile::Sora1st
+                                             : falcom_wrv::WrvGameProfile::Unsupported))));
+  // M2.6 foliage exclusion: the entries that mark a draw as foliage also decide which casters the voxelizer skips, so
+  // the WRV set is derived from this list instead of a second copy of the hashes.
+  {
+    std::unordered_set<uint32_t> foliage_pixel_shaders;
+    for (const auto& [crc32, shader] : custom_shaders) {
+      const auto* on_draw = shader.on_draw.target<bool (*)(reshade::api::command_list*)>();
+      if (on_draw != nullptr && *on_draw == &OnBeforeFoliageDraw) foliage_pixel_shaders.insert(crc32);
+    }
+    falcom_wrv::backend::SetFoliagePixelShaders(foliage_pixel_shaders);
+  }
+  falcom_wrv::backend::SetShaderFlagTargets({
+      .enabled = &shader_injection.wrv_enabled,
+      .debug_view = &shader_injection.wrv_debug_view,
+      .debug_bound = &shader_injection.wrv_debug_bound,
+      .gi_bound = &shader_injection.wrv_gi_bound,
+      .ao_bound = &shader_injection.wrv_ao_bound,
+      .ao_mode = &shader_injection.wrv_ao_mode,
+      .gi_intensity = &shader_injection.wrv_gi_intensity,
+      .char_gi_strength = &shader_injection.wrv_char_gi_strength,
+      .char_ambient_replace = &shader_injection.wrv_char_ambient_replace,
+      .char_ao = &shader_injection.wrv_char_ao,
+      .ao_strength = &shader_injection.wrv_ao_strength,
+      .ao_sky_weight = &shader_injection.wrv_ao_sky_weight,
+      .probe_replace = &shader_injection.wrv_probe_replace,
+      .fill_replace = &shader_injection.wrv_fill_replace,
+      .max_reach = &shader_injection.wrv_max_reach_m,
+      .ao_foliage_value = &shader_injection.wrv_ao_foliage_value,
+      .spec_bound = &shader_injection.wrv_spec_bound,
+      .refl_intensity = &shader_injection.wrv_refl_intensity,
+      .water_bound = &shader_injection.wrv_water_bound,
+  });
+  // WRV M2 temporal inputs: the validated RTV4 motion view plus the add-on's loading-wipe and resize guards. The
+  // provider runs inside the lighting draw hook, where ListenMotion's decisive inputs (UpdateRtMotion) are valid.
+  falcom_wrv::backend::SetTemporalInputProvider(
+      [](reshade::api::device* device) -> falcom_wrv::backend::WrvTemporalInputs {
+        auto* dd = device != nullptr ? device->get_private_data<DeviceData>() : nullptr;
+        if (dd == nullptr) return {};
+        const bool motion_ok = UpdateRtMotion(device, dd, true);
+        // WRV's own IS-FAST toggles load the shared volume independently of the global IS-FAST master toggle.
+        const bool isfast_wanted =
+            (falcom_wrv::AoActive() && falcom_wrv::g_ao_isfast >= 0.5f)
+            || (falcom_wrv::GiActive() && falcom_wrv::g_gi_temporal >= 0.5f
+                && falcom_wrv::g_gi_sh_isfast >= 0.5f);
+        if (isfast_wanted) LoadISFASTNoiseTexture(device, dd);
+        return {
+            .motion = motion_ok ? dd->mb_rtv4_owned_srv : reshade::api::resource_view{0u},
+            .isfast_noise = (isfast_wanted && dd->isfast_noise_srv.handle != 0u)
+                ? dd->isfast_noise_srv
+                : reshade::api::resource_view{0u},
+            .frame = dd->frame_index,
+            .guard = dd->dyncube_loadingWipePending || dd->frame_index < dd->resize_guard_until_frame,
+            .pt_refl_active = PtReflectionOverride(),
+        };
+      });
+  reshade::register_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
+  // WRV M2.7a: the Kai SSGI mini-render geometry is skipped from these; on other games the latch is never set.
+  if (IsKai()) {
+    reshade::register_event<reshade::addon_event::draw>(OnDrawKaiSsgiMiniRender);
+    reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexedKaiSsgiMiniRender);
+  }
+  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_wrv::backend::OnDrawOrDispatchIndirect);
+  // The backend publishes the runtime stats the M0 snapshot copies, so its present hook must run first: ReShade
+  // dispatches present subscribers in registration order.
+  reshade::register_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
+  reshade::register_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::backend::OnDestroyDevice);
+  // M2.10: the WRV Profiler window draws on the GUI layer so it stays visible with the ReShade menu closed.
+  reshade::register_event<reshade::addon_event::reshade_overlay>(OnWrvProfilerOverlay);
+  // HUD shaders: the companion's "hud" entries (games/falcomengine/addon.cpp).
+  if (IsKai()) {
+    falcom_framegen::camera::g_state.prev_view_proj_register = 85;
+    falcom_framegen::inputs::g_hud_pixel_shaders = {0x8C8333BFu, 0xB3719CBFu, 0x2E4EC8C5u};
+  } else if (IsSora2nd()) {
+    falcom_framegen::camera::g_state.prev_view_proj_register = 75;
+    falcom_framegen::inputs::g_hud_pixel_shaders = {0x31FE6C05u, 0xDCC360B5u, 0u};
+  } else if (IsSora1st()) {
+    falcom_framegen::camera::g_state.prev_view_proj_register = 74;
+    falcom_framegen::inputs::g_hud_pixel_shaders = {0x31FE6C05u, 0xDCC360B5u, 0u};
+  }
+  reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
+  reshade::register_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
+  reshade::register_event<reshade::addon_event::update_buffer_region>(falcom_framegen::camera::OnUpdateBufferRegion);
+  falcom_world::AddSvgfRows(&settings, IsAdvancedSettingsMode, IsAdvancedSettingsMode, {.prefix = "Gtvbao", .temporal_section = "GTVBAO Temporal Accumulation", .temporal_enabled_tooltip = "Reprojects the previous frame's GTVBAO AO with the game motion (RTV4 target) and blends it in after validation (SVGF). Runs on Sora 1st, Sora 2nd and Kai only; off while Deferred Dispatch is On. Resets on camera cuts, frame gaps and parameter changes.", .temporal_enabled = &g_gtvbao_temporal_enabled, .full_res_denoise = &g_gtvbao_full_res_denoise, .history_weight = &g_gtvbao_history_weight, .depth_rejection = &g_gtvbao_depth_rejection, .normal_rejection = &g_gtvbao_normal_rejection, .spatial_section = "GTVBAO Spatial Filter", .spatial_enabled_tooltip = "Denoises the GTVBAO AO with the SVGF a-trous filter (depth, normal and AO edge stops). Off = no filter.", .spatial_enabled = &g_gtvbao_svgf_spatial_enabled, .iterations = &g_gtvbao_svgf_iterations, .luminance_edge_stop = &g_gtvbao_svgf_luminance_edge_stop, .depth_sigma = &g_gtvbao_svgf_depth_sigma, .normal_power = &g_gtvbao_svgf_normal_power, .half_res_iterations = &g_gtvbao_svgf_half_res_iterations, .history_length = &g_gtvbao_svgf_history_length, .radius_scale = &g_gtvbao_svgf_radius_scale, .half_res_radius_scale = &g_gtvbao_svgf_half_res_radius_scale, .default_temporal_enabled = 0.f, .default_full_res_denoise = 0.f, .default_history_weight = 0.8f, .default_history_length = 128.f, .default_depth_rejection = 0.200f, .default_normal_rejection = 0.f, .default_spatial_enabled = 1.f, .default_iterations = 1.f, .default_half_res_iterations = 1.f, .default_luminance_edge_stop = 16.f, .default_depth_sigma = 0.10f});
+  falcom_world::AddSvgfRows(&settings, []() { return CortaoSelected() && IsAdvancedSettingsMode(); }, IsAdvancedSettingsMode,
+      {.prefix = "Cortao", .temporal_section = "CORTAO Temporal Accumulation",
+       .temporal_enabled_tooltip = "Reprojects the previous frame's CORTAO AO with the game motion (RTV4 target) and blends it in after depth and normal validation (SVGF reprojection only). CORTAO relies on external temporal filtering (README \"Filtering\"). Needs Temporal Noise On to converge. Off while Deferred Dispatch is On or DLSS Ray Reconstruction owns denoising. Resets on camera cuts, frame gaps, resizes and parameter changes.",
+       .temporal_enabled = &g_cortao_temporal_enabled, .full_res_denoise = nullptr,
+       .history_weight = &g_cortao_history_weight, .depth_rejection = &g_cortao_depth_rejection,
+       .normal_rejection = &g_cortao_normal_rejection, .spatial_section = nullptr, .spatial_enabled_tooltip = nullptr,
+       .spatial_enabled = nullptr, .iterations = nullptr, .luminance_edge_stop = nullptr,
+       .history_length = &g_cortao_history_length,
+       .default_temporal_enabled = 0.f, .default_history_weight = 0.8f, .default_history_length = 128.f,
+       .default_depth_rejection = 0.2f, .default_normal_rejection = 0.f});
+  falcom_world::AddSvgfRows(&settings, []() { return VbgiRowVisible(); }, IsAdvancedSettingsMode, {.prefix = "Vbgi", .temporal_section = "GTVBGI Temporal Accumulation", .temporal_enabled_tooltip = "Reprojects the previous frame's GTVBGI with the game motion and blends it in after validation. Runs only with inline dispatch.", .temporal_enabled = &g_vbgi_temporal_enabled, .full_res_denoise = &g_vbgi_full_res_denoise, .temporal_far_only = &g_vbgi_temporal_far_only, .history_weight = &g_vbgi_history_weight, .depth_rejection = &g_vbgi_depth_rejection, .normal_rejection = &g_vbgi_normal_rejection, .spatial_section = "GTVBGI Spatial Filter", .spatial_enabled_tooltip = "Denoises the final GTVBGI output with edge-aware weights (depth plane and normal). Off = no filter.", .spatial_enabled = &g_vbgi_spatial_enabled, .iterations = &g_vbgi_svgf_iterations, .luminance_edge_stop = &g_vbgi_svgf_luminance_edge_stop, .depth_sigma = &g_vbgi_svgf_depth_sigma, .normal_power = &g_vbgi_svgf_normal_power, .history_length = &g_vbgi_svgf_history_length, .radius_scale = &g_vbgi_svgf_radius_scale, .default_temporal_enabled = 1.f, .default_temporal_far_only = 1.f, .default_history_weight = 0.99f, .default_history_length = 128.f, .default_depth_rejection = 0.2f, .default_normal_rejection = 0.f, .default_spatial_enabled = 1.f, .default_iterations = 5.f, .default_luminance_edge_stop = 16.f, .default_depth_sigma = 8.f, .default_normal_power = 128.f, .default_radius_scale = 4.f});
+  falcom_world::AddSettings(&settings, IsSora2nd(), IsAdvancedSettingsMode);
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenPresenter",
+      .binding = &falcom_framegen::passthrough::g_framegen_mode,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "Frame generation",
+      .section = "Frame Generation",
+      .tooltip = "Off = the game presents as usual. Presenter only = the final frame is presented through the add-on's own "
+                 "D3D12 swapchain without generated frames (test). DLSS Frame Generation = NVIDIA DLSS-G through Streamline "
+                 "(RTX 40/50). FSR Frame Generation = AMD FidelityFX frame generation (any DX12 GPU). Either falls back to "
+                 "the presenter when unavailable; required files are listed below. SDR and HDR10 only.",
+      .labels = {"Off", "Presenter only (test)", "DLSS Frame Generation", "FSR Frame Generation"},
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenDlssgMultiplier",
+      .binding = &falcom_framegen::passthrough::g_dlssg_multiplier,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "DLSS-G multiplier",
+      .section = "Frame Generation",
+      .tooltip = "Generated frames per rendered frame, clamped to what Streamline reports for this GPU. RTX 50: native. "
+                 "RTX 40: up to 6x and Dynamic through the in-memory unlock (2x if it cannot apply; see the status). "
+                 "Dynamic: DLSS Multi Frame Generation's dynamic mode where supported, otherwise the highest multiplier.",
+      .labels = {"2x", "3x", "4x", "5x", "6x", "Dynamic"},
+      .is_visible = []() { return falcom_framegen::passthrough::DlssgRequested(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenDlssgDynamicTarget",
+      .binding = &falcom_framegen::passthrough::g_dlssg_dynamic_target,
+      .default_value = 0.f,
+      .label = "Dynamic MFG target FPS",
+      .section = "Frame Generation",
+      .tooltip = "Output frame rate Dynamic MFG aims for. 0 = the display's refresh rate.",
+      .max = 360.f,
+      .format = "%.0f",
+      .is_visible = []() {
+        return falcom_framegen::passthrough::DlssgRequested() && falcom_framegen::passthrough::g_dlssg_multiplier >= 4.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenRequiredFiles",
+      .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "Required files",
+      .section = "Frame Generation",
+      .on_draw = []() {
+        static const std::string dlss_files = [] {
+          std::string files = falcom_framegen::ToUtf8(falcom_framegen::STREAMLINE_INTERPOSER_FILE);
+          for (const wchar_t* plugin : falcom_framegen::STREAMLINE_PLUGIN_FILES) {
+            files += ", " + falcom_framegen::ToUtf8(plugin);
+          }
+          return files;
+        }();
+        static const std::string fsr_files = [] {
+          std::string files = falcom_framegen::ToUtf8(falcom_framegen::FFX_LOADER_FILE);
+          for (const wchar_t* provider : falcom_framegen::FFX_PROVIDER_FILES) {
+            files += ", " + falcom_framegen::ToUtf8(provider);
+          }
+          return files;
+        }();
+        ImGui::TextWrapped(
+            "Place these next to renodx-falcomengine-plus.addon64 (normally the game's .exe folder):");
+        if (falcom_framegen::passthrough::GpuAllowsDlssg()) {
+          ImGui::TextWrapped("DLSS Frame Generation: %s", dlss_files.c_str());
+        }
+        ImGui::TextWrapped(
+            "FSR Frame Generation: %s (FidelityFX SDK 2.4.0; serves FSR 3.1.6 and FSR 4)", fsr_files.c_str());
+        return false;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenPresenterVsync",
+      .binding = &falcom_framegen::passthrough::g_presenter_vsync,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .label = "Presenter VSync",
+      .section = "Frame Generation",
+      .tooltip = "On = the presenter waits for vertical blank (no tearing). Off = it presents immediately with tearing "
+                 "when the display allows it.",
+      .labels = {"Off", "On"},
+      .is_visible = []() {
+        return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 0.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenPresenterView",
+      .binding = &falcom_framegen::passthrough::g_presenter_view,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "Presenter view",
+      .section = "Frame Generation",
+      .tooltip = "Debug. Frame = the final frame (use this for play). HUD-less = the game's final pass replayed on the scene "
+                 "before the UI, also while frame generation runs: the UI and ReShade effects are missing by design, "
+                 "colors and brightness must match Frame. Frames whose final pass could not be replayed show Frame. It "
+                 "shows only while the ReShade overlay is closed, so opening the overlay always brings back the frame and "
+                 "this menu. Difference = |frame - HUD-less| x8: only the UI may light up; any lit world pixel is treated "
+                 "as UI by frame generation (a ghosting source).",
+      .labels = {"Frame", "HUD-less", "Difference"},
+      .is_visible = []() {
+        return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 0.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenMotionDirection",
+      .binding = &falcom_framegen::passthrough::g_motion_reversed,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "Motion vector direction",
+      .section = "Frame Generation",
+      .tooltip = "Debug. The direction of the game's motion vectors handed to DLSS-G and FSR FG. Pan the camera with frame "
+                 "generation on: the wrong direction smears and ghosts the whole picture, the right one is clean.",
+      .labels = {"Game", "Reversed"},
+      .is_visible = []() {
+        return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 1.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenMotionJitter",
+      .binding = &falcom_framegen::passthrough::g_motion_jittered,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Motion vector jitter",
+      .section = "Frame Generation",
+      .tooltip = "Debug. Whether the game's motion vectors include the camera jitter. Pan slowly with frame generation on: "
+                 "the wrong value shimmers and ghosts moving edges. FSR applies a change after switching the frame generation "
+                 "mode.",
+      .labels = {"Unjittered", "Jittered"},
+      .is_visible = []() {
+        return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 1.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenDlssgUiRecomposition",
+      .binding = &falcom_framegen::passthrough::g_dlssg_ui_recomposition,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "DLSS-G UI recomposition",
+      .section = "Frame Generation",
+      .tooltip = "On = DLSS-G interpolates the scene without the UI and lays this frame's UI over generated frames (as FSR "
+                 "FG does): no UI ghosting. Costs one full-screen pass. Off = DLSS-G gets the HUD-less image only.",
+      .labels = {"Off", "On"},
+      .is_visible = []() {
+        return IsAdvancedSettingsMode() && falcom_framegen::passthrough::DlssgRequested();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenSkipGamePresent",
+      .binding = &falcom_framegen::passthrough::g_skip_game_present,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Skip hidden game present",
+      .section = "Frame Generation",
+      .tooltip = "On = while the presenter shows the frame, the game's own swapchain (hidden behind it) does not present, "
+                 "so only one swapchain presents: overlays like RivaTuner see the presenter only, and nothing hidden is "
+                 "composed. Off = the game presents as before (troubleshooting).",
+      .labels = {"Off", "On"},
+      .is_visible = []() {
+        return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 0.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenSlotWait",
+      .binding = &falcom_framegen::passthrough::g_slot_wait_gpu,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "Shared frame sync",
+      .section = "Frame Generation",
+      .tooltip = "CPU = the game's thread waits for the presenter before reusing a shared frame, and the game's GPU queue "
+                 "never waits on the presenter (default). GPU = the game's GPU queue waits instead (M12 behaviour), for "
+                 "comparison.",
+      .labels = {"CPU", "GPU"},
+      .is_visible = []() {
+        return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 0.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenFsrAsync",
+      .binding = &falcom_framegen::passthrough::g_fsr_async,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "FSR FG async compute",
+      .section = "Frame Generation",
+      .tooltip = "Experimental. On = FSR frame generation runs on async compute where the driver allows it. Measure the "
+                 "frame rate with both; keep Off if it does not help or shows artifacts.",
+      .labels = {"Off", "On"},
+      .is_visible = []() {
+        return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 2.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenHudlessInput",
+      .binding = &falcom_framegen::passthrough::g_hudless_input,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "HUD-less input",
+      .section = "Frame Generation",
+      .tooltip = "Debug. On = frame generation gets the HUD-less image (much less UI ghosting; costs a copy and a "
+                 "full-screen pass, plus the backend's UI handling). Off = no HUD-less input, to measure that cost.",
+      .labels = {"Off", "On"},
+      .is_visible = []() {
+        return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 1.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenHudlessDirect",
+      .binding = &falcom_framegen::passthrough::g_hudless_direct,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "HUD-less capture",
+      .section = "Frame Generation",
+      .tooltip = "Direct = the game's final pass is replayed before the HUD is drawn (no full-screen scene copy, faster). "
+                 "Copy = the scene is copied before the HUD and the final pass replayed at present (previous method). "
+                 "Compare with Presenter view = Difference: only the UI may light up in both.",
+      .labels = {"Copy", "Direct"},
+      .is_visible = []() {
+        return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 1.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenDebugLog",
+      .binding = &falcom_framegen::passthrough::g_framegen_debug,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .label = "Frame generation debug log",
+      .section = "Frame Generation",
+      .tooltip = "Records the last frame's draw trace and periodic summaries for the report, and shows Copy report, which "
+                 "copies everything (settings, status, draw trace, camera, DLSS-G, FSR FG, recent log) to the clipboard.",
+      .labels = {"Off", "On"},
+      .is_visible = []() { return IsAdvancedSettingsMode(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenCopyReport",
+      .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "Frame generation report",
+      .section = "Frame Generation",
+      .on_draw = []() {
+        if (ImGui::Button("Copy report")) {
+          falcom_framegen::report::CopyReportToClipboard(
+              (IsKai() ? "kai" : (IsSora2nd() ? "sora2nd" : (IsSora1st() ? "sora1st" : "other"))));
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("Copies the full frame generation report to the clipboard.");
+        return false;
+      },
+      .is_visible = []() {
+        return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_debug >= 0.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "FrameGenStatus",
+      .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "Frame generation status",
+      .section = "Frame Generation",
+      .on_draw = []() {
+        auto& state = falcom_framegen::passthrough::g_state;
+        const falcom_framegen::passthrough::Status status = [&state]() {
+          const std::shared_lock lock(state.mutex);
+          return state.status;
+        }();
+        ImGui::Text("Game frame: %.2f ms (GPU: game %.2f ms, between frames %.2f ms)", status.game_frame_ms,
+                    status.game_gpu_ms, status.game_between_ms);
+        if (!IsAdvancedSettingsMode()) return false;
+        ImGui::Text("Presenter: %s", falcom_framegen::passthrough::ReasonName(status.reason));
+        ImGui::Text("Swapchain: %ux%u, format %u, color space %u", status.width, status.height,
+                    static_cast<uint32_t>(status.format), static_cast<uint32_t>(status.color_space));
+        ImGui::Text("Frames presented: %llu", static_cast<unsigned long long>(status.presented_frames));
+        ImGui::Text("Frame rate: %.1f real, %.1f output (presenter CPU %.2f ms/frame, slot wait %.2f ms)", status.real_fps,
+                    status.output_fps, status.present_cpu_ms, status.slot_wait_ms);
+        ImGui::Text("GPU (add-on): inputs %.2f, HUD-less %.2f, present work %.2f, presenter copy %.2f ms; presentation: %s "
+                    "(media 0x%08X / 0x%08X, stats 0x%08X)",
+                    status.gpu_span_ms[0], status.gpu_span_ms[1], status.gpu_span_ms[2], status.gpu_presenter_copy_ms,
+                    falcom_framegen::passthrough::CompositionModeName(status.composition_mode), status.media_query_hr,
+                    status.media_statistics_hr, status.frame_statistics_hr);
+        if (status.last_hr != 0u) {
+          ImGui::Text("Last failure: 0x%08X %s", status.last_hr, status.failure.c_str());
+        }
+        ImGui::Text("HUD-less replays: %llu, frames without final draw: %llu, frames without tonemap: %llu",
+                    static_cast<unsigned long long>(status.hudless_replays),
+                    static_cast<unsigned long long>(status.frames_without_final_draw),
+                    static_cast<unsigned long long>(status.frames_without_tonemap));
+        ImGui::Text("HUD-less replay: %s%s%s", status.replay_detail.c_str(),
+                    (status.last_replay_failure.empty() ? "" : ", last failure: "), status.last_replay_failure.c_str());
+        if (falcom_framegen::passthrough::g_presenter_view >= 0.5f) {
+          const char* const shown =
+              (status.difference_presented ? "Difference"
+                                           : (status.hudless_presented ? "HUD-less"
+                                                                       : "Frame (needs this frame's HUD-less image and a closed overlay)"));
+          ImGui::Text("Presenter view: %s", shown);
+        }
+        if (!status.compute_failure.empty()) {
+          ImGui::Text("Difference / UI layer failure: %s", status.compute_failure.c_str());
+        }
+        ImGui::Text("Depth: %ux%u format %u, motion: %ux%u format %u", status.depth_width, status.depth_height,
+                    static_cast<uint32_t>(status.depth_format), status.motion_width, status.motion_height,
+                    static_cast<uint32_t>(status.motion_format));
+        if (status.inputs_hr != 0u) {
+          ImGui::Text("Inputs failure: 0x%08X %s", status.inputs_hr, status.inputs_failure.c_str());
+        }
+        falcom_framegen::camera::Constants camera_constants;
+        uint64_t camera_promotions = 0u;
+        uint64_t camera_rejected = 0u;
+        uint64_t camera_lighting_binds = 0u;
+        const char* camera_reason = "";
+        {
+          const std::shared_lock camera_lock(falcom_framegen::camera::g_state.mutex);
+          camera_constants = falcom_framegen::camera::g_state.current;
+          camera_promotions = falcom_framegen::camera::g_state.promotions;
+          camera_rejected = falcom_framegen::camera::g_state.rejected;
+          camera_lighting_binds = falcom_framegen::camera::g_state.lighting_binds;
+          camera_reason = falcom_framegen::camera::g_state.last_reason;
+        }
+        ImGui::Text("Camera: near %.3f, far %.1f, fov %.1f deg, depth %s, jitter %.5f %.5f (promoted %llu, rejected %llu)",
+                    camera_constants.near_plane, camera_constants.far_plane, camera_constants.fov_y * 57.29578f,
+                    (camera_constants.depth_inverted ? "inverted" : "standard"), camera_constants.jitter_x_clip,
+                    camera_constants.jitter_y_clip, static_cast<unsigned long long>(camera_promotions),
+                    static_cast<unsigned long long>(camera_rejected));
+        ImGui::Text("Camera tracking: lighting binds %llu, last: %s", static_cast<unsigned long long>(camera_lighting_binds),
+                    camera_reason);
+        ImGui::Text("Depth source format: %u", static_cast<uint32_t>(status.depth_source_format));
+        ImGui::Text("DLSS-G: %s, last present %u frame(s), generated presents %llu, max generated %u, dynamic %s",
+                    falcom_framegen::passthrough::DlssgReasonName(status.dlssg_reason), status.dlssg_last_presented,
+                    static_cast<unsigned long long>(status.dlssg_generated_presents), status.dlssg_frames_max,
+                    (status.dlssg_dynamic_supported ? "yes" : "no"));
+        ImGui::Text("DLSS-G MFG: GPU architecture 0x%X, plug-in cap %s (max %u), provider %s %s, midpoint %s%s%s",
+                    status.mfg_architecture, falcom_framegen::mfg::PatchStateName(status.mfg_plugin),
+                    status.mfg_plugin_maximum + 1u, falcom_framegen::mfg::PatchStateName(status.mfg_provider),
+                    status.mfg_provider_version.c_str(), falcom_framegen::mfg::PatchStateName(status.mfg_midpoint),
+                    (status.mfg_hold.empty() ? "" : ", held at 2x: "), status.mfg_hold.c_str());
+        if (!status.mfg_midpoint_detail.empty()) {
+          ImGui::Text("DLSS-G midpoint fix: %s", status.mfg_midpoint_detail.c_str());
+        }
+        if (!status.dlssg_failure.empty() || status.dlssg_status_bits != 0u) {
+          ImGui::Text("DLSS-G failure: %s (result %d, status 0x%X)", status.dlssg_failure.c_str(), status.dlssg_last_result,
+                      status.dlssg_status_bits);
+        }
+        ImGui::Text("DLSS-G UI recomposition: %s",
+                    (status.ui_recomposition_applied
+                         ? (status.ui_tagged ? "on (tagged)" : "on (no UI layer this frame)")
+                         : "off"));
+        ImGui::Text("FSR FG: %s, dispatched %llu, failed %llu (first %u), configure %u, prepare %u",
+                    falcom_framegen::passthrough::FsrfgReasonName(status.fsrfg_reason),
+                    static_cast<unsigned long long>(status.fsrfg_dispatched), static_cast<unsigned long long>(status.fsrfg_failed),
+                    status.fsrfg_first_failure, status.fsrfg_configure_result, status.fsrfg_prepare_result);
+        if (!status.fsrfg_failure.empty()) {
+          ImGui::Text("FSR FG failure: %s", status.fsrfg_failure.c_str());
+        }
+        if (!status.fsrfg_swapchain_provider.empty() || !status.fsrfg_fg_provider.empty()) {
+          ImGui::Text("FSR FG providers: swapchain %s, frame generation %s",
+                      (status.fsrfg_swapchain_provider.empty() ? "?" : status.fsrfg_swapchain_provider.c_str()),
+                      (status.fsrfg_fg_provider.empty() ? "?" : status.fsrfg_fg_provider.c_str()));
+        }
+        if (!status.fsrfg_swapchain_versions.empty() || !status.fsrfg_fg_versions.empty()) {
+          ImGui::Text("FSR FG available: swapchain %s, frame generation %s",
+                      (status.fsrfg_swapchain_versions.empty() ? "?" : status.fsrfg_swapchain_versions.c_str()),
+                      (status.fsrfg_fg_versions.empty() ? "?" : status.fsrfg_fg_versions.c_str()));
+        }
+        return false;
+      },
+  });
+  // Extended Shadows: M0 feasibility diagnostics and M1 cube shadow maps.
+  falcom_extended_shadows::g_cube_supported = IsSora1st() || IsSora2nd() || IsKai();
+  const auto extended_shadows_visible = []() { return IsSora1st() || IsSora2nd() || IsKai(); };
+  const auto extended_shadows_apply_visible = []() { return falcom_extended_shadows::g_cube_supported; };
+  const auto extended_shadows_char_visible = []() { return IsSora1st() || IsSora2nd() || IsKai(); };
+  const auto extended_shadows_diagnostics_on = []() { return falcom_extended_shadows::g_diag_enabled >= 0.5f; };
+  const auto extended_shadows_probe_on = []() {
+    return falcom_extended_shadows::g_diag_enabled >= 0.5f && falcom_extended_shadows::g_probe_enabled >= 0.5f;
+  };
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowDiagEnabled",
+      .binding = &falcom_extended_shadows::g_diag_enabled,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .label = "Enable Diagnostics",
+      .section = "Extended Shadows",
+      .tooltip = "Measurement only. Groups the shadow-map draws by depth target, counts the G-buffer pass, reads the lamp "
+                 "buffers back without stalls and times the shadow passes. Off = no per-frame work, queries or readbacks.",
+      .labels = {"Off", "On"},
+      .is_visible = extended_shadows_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowProbeEnabled",
+      .binding = &falcom_extended_shadows::g_probe_enabled,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .label = "Fan-out GS Timing Probe",
+      .section = "Extended Shadows",
+      .tooltip = "On odd frames, re-issues every light-view shadow draw with a cull-all geometry shader built from its own "
+                 "vertex shader (nothing is rasterized). Even frames are the baseline; the GPU time difference is the cost.",
+      .labels = {"Off", "On"},
+      .is_enabled = extended_shadows_diagnostics_on,
+      .is_visible = extended_shadows_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowProbeFanout",
+      .binding = &falcom_extended_shadows::g_probe_fanout,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Probe Fan-out",
+      .section = "Extended Shadows",
+      .tooltip = "How many times each light-view draw is re-issued by the probe (6 = one cube map's faces).",
+      .min = 1.f,
+      .max = 6.f,
+      .format = "%d",
+      .is_enabled = extended_shadows_probe_on,
+      .is_visible = extended_shadows_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowProbeGroupLimit",
+      .binding = &falcom_extended_shadows::g_probe_group_limit,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "Probe Group Limit",
+      .section = "Extended Shadows",
+      .tooltip = "Probe only shadow groups #0 to #N-1 in their order of first use this frame. 0 = all groups.",
+      .min = 0.f,
+      .max = 16.f,
+      .format = "%d",
+      .is_enabled = extended_shadows_probe_on,
+      .is_visible = extended_shadows_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowSceneTag",
+      .binding = &falcom_extended_shadows::g_scene_tag,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "Scene Tag",
+      .section = "Extended Shadows",
+      .tooltip = "Written into the copied snapshot so interior and exterior readings can be told apart.",
+      .labels = std::vector<std::string>(falcom_extended_shadows::SCENE_TAG_NAMES.begin(),
+                                         falcom_extended_shadows::SCENE_TAG_NAMES.end()),
+      .is_visible = extended_shadows_visible,
+  });
+  // Extended Shadows M1: point-light cube shadow maps (independent of Enable Diagnostics).
+  const auto extended_shadows_cube_on = []() { return falcom_extended_shadows::g_cube_enabled >= 0.5f; };
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCubeEnabled",
+      .binding = &falcom_extended_shadows::g_cube_enabled,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Cube Shadow Maps",
+      .section = "Extended Shadows",
+      .tooltip = "Renders depth cube maps for up to Local Light Budget nearby point lights from the game's own shadow-caster draws (re-drawn "
+                 "once through a geometry shader). Point Light Shadows below applies them to the lighting. Off = "
+                 "no work.",
+      .labels = {"Off", "On"},
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCubeResolution",
+      .binding = &falcom_extended_shadows::g_cube_resolution,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Cube Resolution",
+      .section = "Extended Shadows",
+      .tooltip = "Texels per cube face edge. Higher = sharper shadows and more video memory (two layers of six faces per "
+                 "light; the Telemetry panel shows the size in use and the total). Above 32 lights (Local Light Budget) the "
+                 "cube maps are built at no more than 512. A change rebuilds the cube maps once it has held for half a "
+                 "second; shadows refill as the game redraws its shadow maps.",
+      .labels = {"256", "512", "1024"},
+      .is_enabled = extended_shadows_cube_on,
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCubeLightBudget",
+      .binding = &falcom_extended_shadows::g_cube_light_budget,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 64.f,
+      .label = "Local Light Budget",
+      .section = "Extended Shadows",
+      .tooltip = "How many nearby point lights get a cube shadow map at once. Each light adds geometry-shader work to every "
+                 "re-drawn shadow caster and video memory (16 lights: 96 MiB at 512, 384 MiB at 1024; 32 lights: twice "
+                 "that). Above 32 lights Cube Resolution is capped at 512 (64 lights: 384 MiB), and a caster drawn into "
+                 "more than 32 lights is re-drawn a second time. A new light takes a free map, or the map of the light "
+                 "farthest beyond "
+                 "its radius (in view or not) when it is at least 5 units nearer; lights out of view keep their maps until "
+                 "then, and a moving light's map is freed soon after it leaves. A change rebuilds the cube maps once it has "
+                 "held for half a second.",
+      .min = 1.f,
+      .max = static_cast<float>(falcom_extended_shadows::MAX_CUBE_LIGHTS),
+      .format = "%d",
+      .is_enabled = extended_shadows_cube_on,
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCubeLightClearance",
+      .binding = &falcom_extended_shadows::g_cube_light_clearance,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.35f,
+      .label = "Light Clearance",
+      .section = "Extended Shadows",
+      .tooltip = "Clearance distance in world units around each light: casters inside the near-plane clearance cube are clipped "
+                 "in hardware and surfaces inside the clearance sphere stay lit, so the lamp's own bulb, glass and housing do "
+                 "not shadow its light. A change rebuilds the cube maps once it has held for half a second.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = extended_shadows_cube_on,
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCubeStaticReissue",
+      .binding = &falcom_extended_shadows::g_cube_static_reissue,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Static Caster Refresh",
+      .section = "Extended Shadows",
+      .tooltip = "How the game's static shadow maps feed each light's static cube faces. Capture Once: each draw is captured "
+                 "into a visible slot once and never re-captured. Auto (Per-Draw Cache): per-draw cache + per-frame "
+                 "amortization budget + coarse camera-pose refresh for indirect G-buffer chunks (0 static draws on steady "
+                 "frames). Every Frame: every frame they are drawn. Takes effect at once; casters already captured stay.",
+      .labels = std::vector<std::string>(falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.begin(),
+                                         falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.end()),
+      .is_enabled = extended_shadows_cube_on,
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCubeGBufferStatic",
+      .binding = &falcom_extended_shadows::g_cube_gbuffer_static,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Capture G-Buffer Static Casters",
+      .section = "Extended Shadows",
+      .tooltip = "Also captures opaque rigid environment walls, floors and props from the camera G-buffer pass (direct and "
+                 "indirect draws) into the static cube layer, fixing point-light leaks through interior geometry omitted "
+                 "from the game's shadow passes. Cached per draw and amortized across frames (zero steady-state cost).",
+      .labels = {"Off", "On"},
+      .is_enabled = extended_shadows_cube_on,
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowLightReadback",
+      .binding = &falcom_extended_shadows::g_light_readback,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 3.f,
+      .label = "Light Readback",
+      .section = "Extended Shadows",
+      .tooltip = "How often the game's lamp list is copied back to pick the cube lights (and for the diagnostics). More "
+                 "often = a lamp that comes into view gets its cube map sooner, for a little more copying and CPU sorting. "
+                 "Takes effect at once.",
+      .labels = std::vector<std::string>(falcom_extended_shadows::LIGHT_READBACK_NAMES.begin(),
+                                         falcom_extended_shadows::LIGHT_READBACK_NAMES.end()),
+      .is_visible = extended_shadows_visible,
+  });
+  const auto extended_shadows_apply_on = [extended_shadows_cube_on]() {
+    return extended_shadows_cube_on() && falcom_extended_shadows::g_cube_apply_enabled >= 0.5f;
+  };
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowPointShadows",
+      .binding = &falcom_extended_shadows::g_cube_apply_enabled,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Point Light Shadows",
+      .section = "Extended Shadows",
+      .tooltip = "Applies the cube shadow maps to the point lights they were rendered for, in the lighting pass (environment "
+                 "surfaces; characters through Character Point Shadows). Off = vanilla lighting; the "
+                 "cube maps keep updating, so turning it back on is instant.",
+      .labels = {"Off", "On"},
+      .is_enabled = extended_shadows_cube_on,
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowPointStrength",
+      .binding = &shader_injection.ext_point_shadow_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Shadow Strength",
+      .section = "Extended Shadows",
+      .tooltip = "How much of a point light the cube shadow removes. 0 = no shadow, 1 = full shadow.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = extended_shadows_apply_on,
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowPointSoftMode",
+      .binding = &shader_injection.ext_point_shadow_soft_mode,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Softness Mode",
+      .section = "Extended Shadows",
+      .tooltip = "Contact Hardening (PCSS-lite): shadows are sharp where a caster meets the surface and widen with distance "
+                 "from it, from Light Size. Fixed Radius: the same blur width everywhere, from Blur Radius.",
+      .labels = {"Fixed Radius", "Contact Hardening"},
+      .is_enabled = extended_shadows_apply_on,
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowPointLightSize",
+      .binding = &shader_injection.ext_point_shadow_light_size,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.2f,
+      .label = "Light Size",
+      .section = "Extended Shadows",
+      .tooltip = "Radius of the light in world units (Contact Hardening). Larger = softer shadows away from their casters. "
+                 "0 = hard edges.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = [extended_shadows_apply_on]() {
+        return extended_shadows_apply_on() && shader_injection.ext_point_shadow_soft_mode >= 0.5f;
+      },
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowPointContactFix",
+      .binding = &shader_injection.ext_point_shadow_contact_fix,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 2.f,
+      .label = "Contact Hardening Fix",
+      .section = "Extended Shadows",
+      .tooltip = "Against blocky texel squares in Contact Hardening shadows, on surfaces and characters. Bias Floor: every "
+                 "tap gets at least the depth bias of a tap Blur Radius from the centre, so surfaces stop shadowing "
+                 "themselves at grazing angles while contacts stay sharp. Radius Floor: shadows are never blurred less than "
+                 "Blur Radius (smooth, weaker contact hardening). Both also measure blocker distances along each tap's own "
+                 "ray. Off: the unfixed filter, for comparison.",
+      .labels = {"Off", "Bias Floor (Sharp)", "Radius Floor (Smooth)"},
+      .is_enabled = [extended_shadows_apply_on]() {
+        return extended_shadows_apply_on() && shader_injection.ext_point_shadow_soft_mode >= 0.5f;
+      },
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowPointBlurRadius",
+      .binding = &shader_injection.ext_point_shadow_blur_radius,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.f,
+      .label = "Blur Radius",
+      .section = "Extended Shadows",
+      .tooltip = "Blur radius at the shadowed surface in world units (Fixed Radius; with Contact Hardening, the floor that "
+                 "Contact Hardening Fix applies). 0 = hard edges.",
+      .min = 0.f,
+      .max = 0.5f,
+      .format = "%.3f",
+      .is_enabled = [extended_shadows_apply_on]() {
+        return extended_shadows_apply_on()
+               && (shader_injection.ext_point_shadow_soft_mode < 0.5f || shader_injection.ext_point_shadow_contact_fix >= 0.5f);
+      },
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowPointSamples",
+      .binding = &shader_injection.ext_point_shadow_sample_count,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 12.f,
+      .label = "Shadow Samples",
+      .section = "Extended Shadows",
+      .tooltip = "Filter taps per light and pixel; Contact Hardening's blocker search adds half as many (at least 4). Taps "
+                 "are turned per pixel by IS-FAST blue noise while IS-FAST Noise is on. Higher = smoother and slower.",
+      .min = 4.f,
+      .max = 32.f,
+      .format = "%d",
+      .is_enabled = extended_shadows_apply_on,
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowPointCrossFace",
+      .binding = &shader_injection.ext_point_shadow_cross_face,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Cross-Face Filtering",
+      .section = "Extended Shadows",
+      .tooltip = "On: filter taps near a cube face edge continue onto the neighbouring face, so soft shadows stay smooth "
+                 "across the face seams. Off: taps are held on the receiver's face (the M2 filter).",
+      .labels = {"Off", "On"},
+      .is_enabled = extended_shadows_apply_on,
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowPointBias",
+      .binding = &shader_injection.ext_point_shadow_bias,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Shadow Bias",
+      .section = "Extended Shadows",
+      .tooltip = "Normal offset and depth bias in cube texels at the receiver; wider filter taps add depth bias with their "
+                 "distance from the centre. Raise it if lit surfaces show stripes or speckles; lower it if shadows detach "
+                 "from the objects casting them.",
+      .min = 0.f,
+      .max = 4.f,
+      .format = "%.2f",
+      .is_enabled = extended_shadows_apply_on,
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowPointFadeStart",
+      .binding = &shader_injection.ext_point_shadow_fade_start,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 100.f,
+      .label = "Point Shadow Full-Strength Distance",
+      .section = "Extended Shadows",
+      .tooltip = "Point-light shadows (on surfaces and characters) are at full strength up to this distance from the "
+                 "camera, in world units, then start to fade out toward Point Shadow Cut-Off Distance. Measured straight "
+                 "from the camera, so turning the camera changes nothing.",
+      .min = 0.f,
+      .max = 100.f,
+      .format = "%.1f",
+      .is_enabled = extended_shadows_apply_on,
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowPointFadeEnd",
+      .binding = &shader_injection.ext_point_shadow_fade_end,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 100.f,
+      .label = "Point Shadow Cut-Off Distance",
+      .section = "Extended Shadows",
+      .tooltip = "Beyond this distance from the camera, in world units, there are no point-light shadows. Between "
+                 "Full-Strength Distance and this distance they fade smoothly; at or below Full-Strength Distance they "
+                 "stop sharply at Full-Strength Distance. Raise both to keep shadows farther away, at some GPU cost.",
+      .min = 0.f,
+      .max = 100.f,
+      .format = "%.1f",
+      .is_enabled = extended_shadows_apply_on,
+      .is_visible = extended_shadows_apply_visible,
+  });
+  const auto extended_shadows_character_on = [extended_shadows_apply_on]() {
+    return extended_shadows_apply_on() && shader_injection.ext_char_point_shadow >= 0.5f;
+  };
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCharPointShadows",
+      .binding = &shader_injection.ext_char_point_shadow,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Character Point Shadows",
+      .section = "Extended Shadows",
+      .tooltip = "Applies the cube shadows to characters. The game lights them in their own pass with every point light at "
+                 "full strength; the lighting pass recomputes that lamp light and darkens the character by the share the "
+                 "cube shadows remove. Off automatically where path-traced direct lighting replaces the game's lamps.",
+      .labels = {"Off", "On"},
+      .is_enabled = extended_shadows_apply_on,
+      .is_visible = extended_shadows_char_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCharDynamicMode",
+      .binding = &falcom_extended_shadows::g_cube_char_dynamic_mode,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Character Dynamic Shadows",
+      .section = "Extended Shadows",
+      .tooltip = "Which cube layers cast point-light shadows onto characters (environment surfaces always receive full "
+                 "dynamic shadows from characters). Environment Only (default): static world geometry only — zero facial "
+                 "self-shadow bruises and half the character shadow fetches. Other Characters Only: adds dynamic casters "
+                 "with a 0.45 m dynamic self-clearance so nearby characters cast shadows without own hair/limb bruising. "
+                 "Full Self-Shadow: samples both layers at Character Self-Shadow Clearance. Takes effect immediately.",
+      .labels = std::vector<std::string>(falcom_extended_shadows::CUBE_CHAR_DYNAMIC_MODE_NAMES.begin(),
+                                         falcom_extended_shadows::CUBE_CHAR_DYNAMIC_MODE_NAMES.end()),
+      .is_enabled = extended_shadows_character_on,
+      .is_visible = extended_shadows_char_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCharStrength",
+      .binding = &shader_injection.ext_char_point_shadow_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Character Strength",
+      .section = "Extended Shadows",
+      .tooltip = "How much of a point light the cube shadow removes from characters. The ratio also dims the character's "
+                 "rim, ambient and glow. 0 = no shadow.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = extended_shadows_character_on,
+      .is_visible = extended_shadows_char_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCharLightSize",
+      .binding = &shader_injection.ext_char_point_shadow_light_size,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.1f,
+      .label = "Character Light Size",
+      .section = "Extended Shadows",
+      .tooltip = "Light radius in world units for shadows on characters (Contact Hardening). 0 = hard edges.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = [extended_shadows_character_on]() {
+        return extended_shadows_character_on() && shader_injection.ext_point_shadow_soft_mode >= 0.5f;
+      },
+      .is_visible = extended_shadows_char_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCharBlurRadius",
+      .binding = &shader_injection.ext_char_point_shadow_blur_radius,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.015f,
+      .label = "Character Blur Radius",
+      .section = "Extended Shadows",
+      .tooltip = "Blur radius in world units for shadows on characters (Fixed Radius; with Contact Hardening, the floor "
+                 "that Contact Hardening Fix applies). 0 = hard edges.",
+      .min = 0.f,
+      .max = 0.5f,
+      .format = "%.3f",
+      .is_enabled = [extended_shadows_character_on]() {
+        return extended_shadows_character_on()
+               && (shader_injection.ext_point_shadow_soft_mode < 0.5f || shader_injection.ext_point_shadow_contact_fix >= 0.5f);
+      },
+      .is_visible = extended_shadows_char_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCharBias",
+      .binding = &shader_injection.ext_char_point_shadow_bias,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.5f,
+      .label = "Character Bias",
+      .section = "Extended Shadows",
+      .tooltip = "Normal offset and depth bias in cube texels for shadows on characters. Raise it if faces or clothes show "
+                 "speckles or stripes; lower it if shadows detach from their casters.",
+      .min = 0.f,
+      .max = 4.f,
+      .format = "%.2f",
+      .is_enabled = extended_shadows_character_on,
+      .is_visible = extended_shadows_char_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCharSelfClearance",
+      .binding = &shader_injection.ext_char_point_shadow_self_clearance,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.f,
+      .label = "Character Self-Shadow Clearance",
+      .section = "Extended Shadows",
+      .tooltip = "Distance in world units in front of a character surface where nothing casts a point-light shadow on it. "
+                 "Raise it if close limb self-shadowing looks too strong; lower it if shadows between nearby body parts "
+                 "(such as a sleeve on a wrist) disappear. 0 = off (default).",
+      .min = 0.f,
+      .max = 0.5f,
+      .format = "%.3f",
+      .is_enabled = extended_shadows_character_on,
+      .is_visible = extended_shadows_char_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCharTerminatorFade",
+      .binding = &shader_injection.ext_char_point_shadow_terminator_fade,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.f,
+      .label = "Character Form Shading",
+      .section = "Extended Shadows",
+      .tooltip = "Smoothly shades a character's surface into shadow as its normal turns away from a point light (N.L from this "
+                 "value down to 0), using the G-buffer normal while keeping cube self-shadowing on geometric normals. Also "
+                 "skips cube shadow reads on the back hemisphere. 0 = off (default, preserves vanilla omnidirectional "
+                 "character lighting outside cast shadows).",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = extended_shadows_character_on,
+      .is_visible = extended_shadows_char_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCharCelSoftness",
+      .binding = &shader_injection.ext_char_point_shadow_cel_softness,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Character Cel Softness",
+      .section = "Extended Shadows",
+      .tooltip = "Width of the shadow edge on characters, as a share of the filtered shadow. Low = crisp cel-shaded shadow "
+                 "shapes; 1 = the filter's own soft edge (off).",
+      .min = 0.05f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = extended_shadows_character_on,
+      .is_visible = extended_shadows_char_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCharCelThreshold",
+      .binding = &shader_injection.ext_char_point_shadow_cel_threshold,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.5f,
+      .label = "Character Cel Threshold",
+      .section = "Extended Shadows",
+      .tooltip = "Where the crisp shadow edge on characters sits within the soft one. Higher = larger shadows, lower = "
+                 "smaller shadows.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = [extended_shadows_character_on]() {
+        return extended_shadows_character_on() && shader_injection.ext_char_point_shadow_cel_softness < 1.f;
+      },
+      .is_visible = extended_shadows_char_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCharWarmth",
+      .binding = &shader_injection.ext_char_point_shadow_warmth,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.35f,
+      .label = "Character Shadow Warmth",
+      .section = "Extended Shadows",
+      .tooltip = "Tints character pixels that point-light shadows darken slightly warmer, more so the darker the shadow, "
+                 "so shadowed skin stays rich instead of turning grey. Never brightens. 0 = neutral.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = extended_shadows_character_on,
+      .is_visible = extended_shadows_char_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCharKaiLampShare",
+      .binding = &shader_injection.ext_char_point_shadow_kai_lamp_share,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .label = "Character Lamp Shadow Over Sun",
+      .section = "Extended Shadows",
+      .tooltip = "Kai lights characters with the stronger of the sun and the lamps, so a lamp's shadow only shows where the "
+                 "lamps are brighter than the sun. On: each lamp removes its share of sun plus lamps, so close lamps cast "
+                 "shadows in daylight while faint ones barely do. Never lighter than Off.",
+      .labels = {"Off", "On"},
+      .is_enabled = extended_shadows_character_on,
+      .is_visible = []() { return IsKai(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowPointDebug",
+      .binding = &shader_injection.ext_point_shadow_debug,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "Point Shadow Debug View",
+      .section = "Extended Shadows",
+      .tooltip = "Shadow Mask: white = lit, black = shadowed by a cube light, navy = no cube light reaches the surface (or "
+                 "nothing is bound). On characters Shadow Mask shows the effective post-mix character shadow factor. Light "
+                 "Slots: red, green, blue, yellow, magenta, cyan, orange, white = slots 0-7 reach the surface, repeating for "
+                 "slots 8-15, 16-23 and 24-31 (mixed where several do). Character pixels show the "
+                 "same colours for Character Point Shadows (navy "
+                 "where it does not apply).",
+      .labels = {"Off", "Shadow Mask", "Light Slots"},
+      .is_enabled = extended_shadows_apply_on,
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCubeGpuTiming",
+      .binding = &falcom_extended_shadows::g_cube_gpu_timing_enabled,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .label = "Cube GPU Timing",
+      .section = "Extended Shadows",
+      .tooltip = "Samples one frame in 8 with whole-frame and shadow-pass GPU timestamps (no per-draw queries), kept "
+                 "separately for Cube Shadow Maps on and off. For clean numbers keep Enable Diagnostics off.",
+      .labels = {"Off", "On"},
+      .is_visible = extended_shadows_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCubePreview",
+      .binding = &falcom_extended_shadows::g_cube_preview_enabled,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .label = "Cube Debug Preview",
+      .section = "Extended Shadows",
+      .tooltip = "Shows the six depth faces of one light slot in the Telemetry panel (near casters white, empty faces navy).",
+      .labels = {"Off", "On"},
+      .is_enabled = extended_shadows_cube_on,
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowCubePreviewSlot",
+      .binding = &falcom_extended_shadows::g_cube_preview_slot,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "Preview Light Slot",
+      .section = "Extended Shadows",
+      .tooltip = "Which of the selected lights the preview shows (see the [Cube] slot lines).",
+      .min = 0.f,
+      .max = static_cast<float>(falcom_extended_shadows::MAX_CUBE_LIGHTS - 1u),
+      .format = "%d",
+      .is_enabled = [extended_shadows_cube_on]() {
+        return extended_shadows_cube_on() && falcom_extended_shadows::g_cube_preview_enabled >= 0.5f;
+      },
+      .is_visible = extended_shadows_apply_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "ExtShadowTelemetry",
+      .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "Telemetry",
+      .section = "Extended Shadows",
+      .on_draw = falcom_extended_shadows::DrawTelemetryPanel,
+      .is_visible = extended_shadows_visible,
+  });
+  // WRV M0-M2: the dedicated diagnostics tab, split into General WRV / GI / AO / Reflections. The toggle only feeds
+  // the in-memory ring and the passive observers; the report is never written to reshade.log.
+  const auto wrv_visible = []() { return IsKai() || IsSora1st() || IsSora2nd(); };
+  const auto wrv_advanced = [wrv_visible]() { return wrv_visible() && IsAdvancedSettingsMode(); };
+  const auto wrv_gi_row_enabled = []() { return falcom_wrv::g_gi_enabled >= 0.5f; };
+  const auto wrv_shadow_fill_row_enabled = []() {
+    return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_shadow_fill >= 0.5f;
+  };
+  const auto wrv_sky_row_enabled = []() {
+    return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_sky_light >= 0.5f;
+  };
+  const auto wrv_sky_fallback_row_enabled = [wrv_sky_row_enabled]() {
+    return wrv_sky_row_enabled() && falcom_wrv::g_sky_fallback >= 0.5f;
+  };
+  const auto wrv_char_ambient_row_enabled = []() {
+    return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_char_ambient_replace >= 0.5f;
+  };
+  // The SH temporal rows belong to GI Temporal, which is only useful while GI runs.
+  const auto wrv_gi_temporal_row_enabled = []() {
+    return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_gi_temporal >= 0.5f;
+  };
+  const auto wrv_ao_row_enabled = []() { return falcom_wrv::RequestedAoMode() != falcom_wrv::WrvAoMode::Off; };
+  const auto wrv_char_ao_row_enabled = [wrv_ao_row_enabled]() {
+    return wrv_ao_row_enabled() && falcom_wrv::g_char_ao >= 0.5f;
+  };
+  const auto wrv_char_macro_ao_row_enabled = [wrv_char_ao_row_enabled]() {
+    return wrv_char_ao_row_enabled() && falcom_wrv::g_char_macro_ao >= 0.5f;
+  };
+  const auto wrv_char_micro_ao_row_enabled = [wrv_char_ao_row_enabled]() {
+    return wrv_char_ao_row_enabled() && falcom_wrv::g_char_micro_ao >= 0.5f;
+  };
+  // M3.1: every reflection row except the master switch belongs to WRV Reflections.
+  const auto wrv_refl_row_enabled = []() { return falcom_wrv::g_reflections >= 0.5f; };
+  // M3.2: the screen-space rows only matter while the trace they tune is on.
+  const auto wrv_ssr_row_enabled = []() {
+    return falcom_wrv::g_reflections >= 0.5f && falcom_wrv::g_refl_ssr >= 0.5f;
+  };
+  // M3.3: the DNSR-only rows are hidden while Simple or Off is selected.
+  const auto wrv_dnsr_row_enabled = []() {
+    return falcom_wrv::g_reflections >= 0.5f && falcom_wrv::g_refl_denoiser >= 0.5f
+        && falcom_wrv::g_refl_denoiser < 1.5f;
+  };
+  // M3.4: the water rows belong to WRV Reflections with Apply to Water on; the slider only to the Custom mode.
+  const auto wrv_water_row_enabled = []() {
+    return falcom_wrv::g_reflections >= 0.5f && falcom_wrv::g_refl_apply_water >= 0.5f;
+  };
+  const auto wrv_water_custom_row_enabled = [wrv_water_row_enabled]() {
+    return wrv_water_row_enabled() && falcom_wrv::g_refl_water_roughness >= 1.5f;
+  };
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvQuality",
+      .binding = &falcom_wrv::g_quality,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "WRV Quality",
+      .section = "General WRV",
+      .tooltip = "Builds the shared world-space radiance volume. Off (default) allocates nothing and changes no "
+                 "pixel, except that a WRV Debug View implies Mid while it is selected. Low: 3 cascades at "
+                 "0.30/0.60/1.20 m. Mid: 4 cascades at 0.25/0.50/1.00/2.00 m. High: 4 larger cascades at "
+                 "0.20/0.40/0.80/1.60 m. Custom uses the WRV Volume rows: 1..8 cascades on one shared grid with "
+                 "per-cascade voxel size, relight rate and mip refresh, applied as one volume rebuild. GI/AO trace "
+                 "each at their own Resolution row; screen-space passes size from the internal depth, never the "
+                 "swapchain.",
+      .labels = {"Off", "Low", "Mid", "High", "Custom"},
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvDebugLog",
+      .binding = &falcom_wrv::g_debug_log_enabled,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .label = "WRV Debug Log",
+      .section = "General WRV",
+      .tooltip = "Passive M0 observation only: counts the game's shadow, G-buffer, lighting, water SSR and forward t17 "
+                 "draws, samples depth polarity, the t11 lamp buffer and the Kai t9 SSGI producer, and keeps the last "
+                 "256 lines in memory. It never writes to reshade.log and changes no rendered pixel.",
+      .labels = {"Off", "On"},
+      .on_change = []() { falcom_wrv::SyncDebugLog(); },
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvProfiler",
+      .binding = &falcom_wrv::profiler::g_profiler_enabled,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .label = "WRV Profiler",
+      .section = "WRV Profiler",
+      .tooltip = "Shows a live WRV Profiler window (visible with the ReShade menu closed) with one row per GPU pass, "
+                 "per-cascade relight, per-face mip build, AO/GI sub-pass, sky, debug and copy, plus CPU scope time, "
+                 "counters and VRAM. Measuring is on while this or WRV Debug Log is on; with both off no query is "
+                 "created or issued. The window adds a little GPU overhead while it runs.",
+      .labels = {"Off", "On"},
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvProfilerWindow",
+      .binding = &falcom_wrv::profiler::g_profiler_window,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 120.f,
+      .label = "Averaging window",
+      .section = "WRV Profiler",
+      .tooltip = "Frames in the profiler's average, minimum and maximum columns.",
+      .min = 10.f,
+      .max = 600.f,
+      .format = "%d frames",
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::profiler::ProfilerOn(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvProfilerCpu",
+      .binding = &falcom_wrv::profiler::g_profiler_cpu,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "CPU rows",
+      .section = "WRV Profiler",
+      .tooltip = "Shows the CPU section (draw observation, reissue, lighting setup, sky capture, clipmap origin, "
+                 "constant uploads, lamp poll, present work).",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::profiler::ProfilerOn(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvProfilerCounters",
+      .binding = &falcom_wrv::profiler::g_profiler_counters,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Counter rows",
+      .section = "WRV Profiler",
+      .tooltip = "Shows the per-frame counter section (observed draws, reissues, triangles, wave, origin steps, "
+                 "relight slices, lamps, octants, mips).",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::profiler::ProfilerOn(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvProfilerMemory",
+      .binding = &falcom_wrv::profiler::g_profiler_memory,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Memory rows",
+      .section = "WRV Profiler",
+      .tooltip = "Shows the static VRAM section (voxel volume, aniso mips, bounce copy, AO chain, SH chain, sky, "
+                 "raw targets, total).",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::profiler::ProfilerOn(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvProfilerOpacity",
+      .binding = &falcom_wrv::profiler::g_profiler_opacity,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.85f,
+      .label = "Window opacity",
+      .section = "WRV Profiler",
+      .tooltip = "Background opacity of the floating WRV Profiler window.",
+      .min = 0.2f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::profiler::ProfilerOn(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvDebugView",
+      .binding = &falcom_wrv::g_debug_view,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "WRV Debug View",
+      .section = "General WRV",
+      .tooltip = "Replaces the lighting output with a WRV debug image on Kai, Sora 1st and Sora 2nd. Selecting a view "
+                 "while WRV Quality is Off temporarily activates Mid and allocates the volume; returning the view to "
+                 "Off with Quality still Off releases all of it. Diffuse GI Raw, Diffuse GI, AO Denoised and Sky "
+                 "Visibility force the Order-1 SH chain and the AO chain to run even while GI or AO is toggled off. The "
+                 "top-left compass paints this frame's voxelizer octant coverage (green) and the decaying clipmap "
+                 "coverage (blue). Debug views replace lighting at t53, so Sora's forward clouds, water and glass "
+                 "composite over them by design.",
+      .labels = std::vector<std::string>(falcom_wrv::kWrvDebugViewLabels.begin(),
+                                        falcom_wrv::kWrvDebugViewLabels.end()),
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvMultiBounceGain",
+      .binding = &falcom_wrv::g_multi_bounce_gain,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.75f,
+      .label = "WRV Multi-Bounce Gain",
+      .section = "General WRV",
+      .tooltip = "How much of the previous frame's coarse WRV radiance re-enters the relight as one bounce. The "
+                 "shader saturates it, so values above 1 behave like 1.",
+      .min = 0.f,
+      .max = 1.5f,
+      .format = "%.2f",
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvSunBounceScale",
+      .binding = &falcom_wrv::g_sun_bounce_scale,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Sun Bounce Scale",
+      .section = "General WRV",
+      .tooltip = "Scales the sun term the relight and the sender radiance store into the volume. 1 keeps the game's "
+                 "sun colour as-is.",
+      .min = 0.f,
+      .max = 4.f,
+      .format = "%.2f",
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvLampBounceScale",
+      .binding = &falcom_wrv::g_lamp_bounce_scale,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Lamp Bounce Scale",
+      .section = "General WRV",
+      .tooltip = "Scales the lamp term the relight and the sender radiance store into the volume, so a room's bounce "
+                 "can be balanced against the outdoor sun without touching the game's lights.",
+      .min = 0.f,
+      .max = 4.f,
+      .format = "%.2f",
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvEmissiveBounceScale",
+      .binding = &falcom_wrv::g_emissive_bounce_scale,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Emissive Bounce Scale",
+      .section = "General WRV",
+      .tooltip = "Scales how strongly material emissive (signs, windows, glows) enters the voxel radiance.",
+      .min = 0.f,
+      .max = 4.f,
+      .format = "%.2f",
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvConeNormalBias",
+      .binding = &falcom_wrv::g_cone_normal_bias,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Cone Normal Bias",
+      .section = "General WRV",
+      .tooltip = "Cone origin offset along the surface normal, in cascade-0 voxels. Too low self-occludes the surface, "
+                 "too high detaches contact shadows.",
+      .min = 0.f,
+      .max = 4.f,
+      .format = "%.2f",
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvCopyReport",
+      .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "WRV report",
+      .section = "General WRV",
+      .on_draw = []() {
+        if (ImGui::Button("Copy report")) {
+          falcom_wrv::CopyReportToClipboard(
+              (IsKai() ? "kai" : (IsSora2nd() ? "sora2nd" : (IsSora1st() ? "sora1st" : "other"))));
+        }
+        uint64_t draws = 0u;
+        float total_ms = 0.f;
+        std::string backend_status;
+        {
+          falcom_wrv::WrvProfilerSnapshot profiler_snapshot;
+          falcom_wrv::profiler::CopySnapshot(&profiler_snapshot);
+          total_ms = static_cast<float>(profiler_snapshot.wrv_with_consumers_ms);
+        }
+        {
+          const std::shared_lock lock(falcom_wrv::g_wrv_snapshot.mutex);
+          draws = falcom_wrv::g_wrv_snapshot.draws_observed;
+          backend_status = falcom_wrv::g_wrv_snapshot.census.backend_status;
+        }
+        const uint64_t copied_tick = falcom_wrv::g_copy_feedback_tick.load(std::memory_order_relaxed);
+        ImGui::SameLine();
+        if (copied_tick != 0u && GetTickCount64() - copied_tick < falcom_wrv::COPY_FEEDBACK_MS) {
+          ImGui::Text("Copied (%u chars)", falcom_wrv::g_copy_feedback_chars.load(std::memory_order_relaxed));
+        } else {
+          ImGui::TextDisabled("Observed %llu draws, WRV %.2f ms.",
+                              static_cast<unsigned long long>(draws), total_ms);
+        }
+        // Anything other than the healthy states means WRV is not running as requested; say so instead of failing
+        // silently behind an Off-looking panel.
+        if (backend_status != "ok" && backend_status != "off") {
+          ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "WRV backend: %s", backend_status.c_str());
+        }
+        return false;
+      },
+      .is_visible = [wrv_visible]() {
+        return wrv_visible()
+            && (falcom_wrv::g_debug_log_enabled >= 0.5f || falcom_wrv::EffectiveTier() != 0u);
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvCaptureDebugViews",
+      .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "WRV debug views",
+      .section = "General WRV",
+      .on_draw = []() {
+        const falcom_wrv::capture::CaptureStatus status = falcom_wrv::capture::GetStatus();
+        if (falcom_wrv::capture::IsBusy(status.phase)) ImGui::BeginDisabled();
+        if (ImGui::Button("Capture debug views")) falcom_wrv::capture::RequestCapture();
+        if (falcom_wrv::capture::IsBusy(status.phase)) ImGui::EndDisabled();
+        switch (status.phase) {
+          case falcom_wrv::capture::Phase::Settle:
+          case falcom_wrv::capture::Phase::Warmup:
+          case falcom_wrv::capture::Phase::WaitReadback:
+            ImGui::Text("Capturing view %u of %u (%s)...", status.view_index + 1u, status.view_total,
+                        status.label.c_str());
+            break;
+          case falcom_wrv::capture::Phase::DrainingWorker:
+            ImGui::Text("Writing PNGs to %s...", status.output_directory.c_str());
+            break;
+          case falcom_wrv::capture::Phase::Done:
+            ImGui::Text("Saved %u PNGs to %s", status.saved_count, status.output_directory.c_str());
+            break;
+          case falcom_wrv::capture::Phase::Failed:
+            ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "Capture failed: %s", status.error.c_str());
+            ImGui::TextDisabled("enqueued=%u saved=%u failed=%u", status.enqueued_count, status.saved_count,
+                                status.failed_count);
+            break;
+          case falcom_wrv::capture::Phase::Idle:
+            ImGui::TextDisabled("%u 8-bit PNGs; Off plus the %u debug views.",
+                                static_cast<unsigned>(falcom_wrv::WrvDebugView::COUNT),
+                                static_cast<unsigned>(falcom_wrv::WrvDebugView::COUNT) - 1u);
+            break;
+        }
+        return false;
+      },
+      .is_visible = wrv_visible,
+  });
+  // M2.9a: the active shape summary is read-only and shown for any running tier; the editable Custom rows only appear
+  // while WRV Quality is Custom, and only Apply changes the applied copy the backend allocates from.
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvActiveVolume",
+      .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "Active Volume",
+      .section = "General WRV",
+      .on_draw = []() {
+        uint32_t cascade_count = 0u;
+        uint32_t grid[3] = {};
+        std::array<float, falcom_wrv::kMaxWrvCascades> voxel_size = {};
+        float max_reach_m = 0.f;
+        float lamp_reach_m = 0.f;
+        uint64_t volume_bytes = 0u;
+        {
+          const std::shared_lock lock(falcom_wrv::g_runtime_stats.mutex);
+          cascade_count = falcom_wrv::g_runtime_stats.cascade_count;
+          for (uint32_t axis = 0u; axis < 3u; ++axis) {
+            grid[axis] = falcom_wrv::g_runtime_stats.grid[axis];
+          }
+          voxel_size = falcom_wrv::g_runtime_stats.voxel_size;
+          max_reach_m = falcom_wrv::g_runtime_stats.max_reach_m;
+          lamp_reach_m = falcom_wrv::g_runtime_stats.lamp_reach_m;
+          volume_bytes = falcom_wrv::g_runtime_stats.volume_bytes;
+        }
+        if (cascade_count == 0u) {
+          ImGui::TextDisabled("No volume allocated.");
+          return false;
+        }
+        std::string voxels;
+        std::string coverage;
+        for (uint32_t cascade = 0u; cascade < cascade_count; ++cascade) {
+          if (cascade != 0u) {
+            voxels += '/';
+            coverage += '/';
+          }
+          voxels += std::format("{:.2f}", voxel_size[cascade]);
+          coverage += std::format("{:.1f}x{:.1f}x{:.1f}", grid[0] * voxel_size[cascade],
+                                  grid[1] * voxel_size[cascade], grid[2] * voxel_size[cascade]);
+        }
+        ImGui::Text("Active: %u cascades, %ux%ux%u voxels, %s m", cascade_count, grid[0], grid[1], grid[2],
+                    voxels.c_str());
+        ImGui::TextDisabled("%s m coverage, GI reach %.1f m, lamp reach %.1f m, volume %.1f MB", coverage.c_str(),
+                            max_reach_m, lamp_reach_m,
+                            static_cast<double>(volume_bytes) / (1024.0 * 1024.0));
+        return false;
+      },
+      .is_visible = [wrv_visible]() {
+        return wrv_visible()
+            && (falcom_wrv::g_debug_log_enabled >= 0.5f || falcom_wrv::EffectiveTier() != 0u);
+      },
+  });
+  {
+    const auto wrv_custom_visible = [wrv_visible]() {
+      return wrv_visible()
+          && falcom_wrv::RequestedQualityTier() == static_cast<uint32_t>(falcom_wrv::WrvTier::Custom);
+    };
+    const falcom_wrv::WrvCustomVolume custom_defaults = {};
+    // Copy every editable row into the settings objects for the visible staged keys or the hidden applied keys. Apply
+    // and Revert both use it so either action can never update only part of a row.
+    const auto sync_custom_rows = [](const falcom_wrv::WrvCustomVolume& volume, const char* prefix) {
+      renodx::utils::settings::UpdateSetting(std::format("{}CascadeCount", prefix), volume.cascade_count);
+      renodx::utils::settings::UpdateSetting(std::format("{}GridX", prefix), volume.grid_x);
+      renodx::utils::settings::UpdateSetting(std::format("{}GridY", prefix), volume.grid_y);
+      renodx::utils::settings::UpdateSetting(std::format("{}GridZ", prefix), volume.grid_z);
+      for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
+        renodx::utils::settings::UpdateSetting(std::format("{}VoxelSize{}", prefix, cascade),
+                                               volume.voxel_size[cascade]);
+        renodx::utils::settings::UpdateSetting(std::format("{}RelightRate{}", prefix, cascade),
+                                               volume.relight_rate[cascade]);
+        renodx::utils::settings::UpdateSetting(std::format("{}MipRefresh{}", prefix, cascade),
+                                               volume.mip_refresh[cascade]);
+      }
+      renodx::utils::settings::UpdateSetting(std::format("{}RecenterThreshold", prefix), volume.recenter_threshold);
+      renodx::utils::settings::UpdateSetting(std::format("{}BlendWidth", prefix), volume.blend_width);
+      renodx::utils::settings::UpdateSetting(std::format("{}TeleportMeters", prefix), volume.teleport_meters);
+      renodx::utils::settings::UpdateSetting(std::format("{}SteadyDraws", prefix), volume.steady_draws);
+      renodx::utils::settings::UpdateSetting(std::format("{}SteadyIndirect", prefix), volume.steady_indirect);
+      renodx::utils::settings::UpdateSetting(std::format("{}SteadyTriangles", prefix), volume.steady_triangles);
+      renodx::utils::settings::UpdateSetting(std::format("{}BurstDraws", prefix), volume.burst_draws);
+      renodx::utils::settings::UpdateSetting(std::format("{}BurstIndirect", prefix), volume.burst_indirect);
+      renodx::utils::settings::UpdateSetting(std::format("{}BurstTriangles", prefix), volume.burst_triangles);
+      renodx::utils::settings::UpdateSetting(std::format("{}WaveFrames", prefix), volume.wave_frames);
+      renodx::utils::settings::UpdateSetting(std::format("{}SunShadowSteps", prefix), volume.sun_shadow_steps);
+      renodx::utils::settings::UpdateSetting(std::format("{}SunShadowStepVoxels", prefix),
+                                             volume.sun_shadow_step_voxels);
+      renodx::utils::settings::UpdateSetting(std::format("{}BounceGain", prefix), volume.bounce_gain);
+    };
+    const auto grid_snap = [](float value) { return std::round(value / 16.f) * 16.f; };
+    const auto cascade_row_visible = [wrv_custom_visible](uint32_t cascade) {
+      return [wrv_custom_visible, cascade]() {
+        return wrv_custom_visible()
+            && static_cast<uint32_t>(std::lround(falcom_wrv::g_custom_staged.cascade_count)) > cascade;
+      };
+    };
+
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomCascadeCount",
+        .binding = &falcom_wrv::g_custom_staged.cascade_count,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = custom_defaults.cascade_count,
+        .label = "Cascade Count",
+        .section = "WRV Volume",
+        .tooltip = "Cascades in the Custom volume. Presets keep three (Low) or four (Mid/High); Custom supports 1..8.",
+        .min = 1.f,
+        .max = static_cast<float>(falcom_wrv::kMaxWrvCascades),
+        .format = "%d",
+        .is_visible = wrv_custom_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomGridX",
+        .binding = &falcom_wrv::g_custom_staged.grid_x,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = custom_defaults.grid_x,
+        .label = "Grid Width (X)",
+        .section = "WRV Volume",
+        .tooltip = "Voxels along X, shared by every cascade. Snaps to multiples of 16.",
+        .min = 16.f,
+        .max = 256.f,
+        .format = "%d",
+        .parse = grid_snap,
+        .is_visible = wrv_custom_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomGridY",
+        .binding = &falcom_wrv::g_custom_staged.grid_y,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = custom_defaults.grid_y,
+        .label = "Grid Height (Y)",
+        .section = "WRV Volume",
+        .tooltip = "Voxels along Y, shared by every cascade. Snaps to multiples of 16.",
+        .min = 16.f,
+        .max = 128.f,
+        .format = "%d",
+        .parse = grid_snap,
+        .is_visible = wrv_custom_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomGridZ",
+        .binding = &falcom_wrv::g_custom_staged.grid_z,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = custom_defaults.grid_z,
+        .label = "Grid Depth (Z)",
+        .section = "WRV Volume",
+        .tooltip = "Voxels along Z per cascade, shared by every cascade. Snaps to multiples of 16; Grid Depth x "
+                   "Cascade Count must stay within the 2048-slice 3D texture limit.",
+        .min = 16.f,
+        .max = 256.f,
+        .format = "%d",
+        .parse = grid_snap,
+        .is_visible = wrv_custom_visible,
+    });
+    for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = std::format("WrvCustomVoxelSize{}", cascade),
+          .binding = &falcom_wrv::g_custom_staged.voxel_size[cascade],
+          .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+          .default_value = custom_defaults.voxel_size[cascade],
+          .label = std::format("Cascade {} Voxel Size", cascade + 1u),
+          .section = "WRV Volume",
+          .tooltip = "Voxel edge in metres. Coverage is the shared grid times this value, so every cascade must be "
+                     "larger than the previous one on every axis.",
+          .min = 0.05f,
+          .max = 8.f,
+          .format = "%.2f",
+          .is_visible = cascade_row_visible(cascade),
+      });
+    }
+    for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = std::format("WrvCustomRelightRate{}", cascade),
+          .binding = &falcom_wrv::g_custom_staged.relight_rate[cascade],
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.relight_rate[cascade],
+          .label = std::format("Cascade {} Relight Rate", cascade + 1u),
+          .section = "WRV Volume",
+          .tooltip = "Share of the cascade's slices relit per frame.",
+          .labels = {"Every frame", "1/2", "1/4", "1/8"},
+          .is_visible = cascade_row_visible(cascade),
+      });
+    }
+    for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = std::format("WrvCustomMipRefresh{}", cascade),
+          .binding = &falcom_wrv::g_custom_staged.mip_refresh[cascade],
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = custom_defaults.mip_refresh[cascade],
+          .label = std::format("Cascade {} Mip Refresh", cascade + 1u),
+          .section = "WRV Volume",
+          .tooltip = "Every frame rebuilds this cascade's anisotropic mips each frame; Round-robin shares one far "
+                     "cascade refresh per frame.",
+          .labels = {"Every frame", "Round-robin"},
+          .is_visible = cascade_row_visible(cascade),
+      });
+    }
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomRecenterThreshold",
+        .binding = &falcom_wrv::g_custom_staged.recenter_threshold,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = custom_defaults.recenter_threshold,
+        .label = "Recenter Threshold",
+        .section = "WRV Volume",
+        .tooltip = "Voxels the window may drift ahead before it recenters; the -2 voxel trailing side stays fixed, "
+                   "like today's -2..5 band.",
+        .min = 2.f,
+        .max = 16.f,
+        .format = "%d",
+        .is_visible = wrv_custom_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomBlendWidth",
+        .binding = &falcom_wrv::g_custom_staged.blend_width,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = custom_defaults.blend_width,
+        .label = "Cascade Blend Width",
+        .section = "WRV Volume",
+        .tooltip = "Outer shell in voxels over which a cone fades into the next coarser cascade. 4 keeps today's "
+                   "2..4 voxel ramp.",
+        .min = 1.f,
+        .max = 8.f,
+        .format = "%d",
+        .is_visible = wrv_custom_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomTeleportMeters",
+        .binding = &falcom_wrv::g_custom_staged.teleport_meters,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = custom_defaults.teleport_meters,
+        .label = "Teleport Distance (m)",
+        .section = "WRV Volume",
+        .tooltip = "Camera jump that wipes the clipmap and the lamp cache and restarts static capture as a burst. "
+                   "12 m is today's value.",
+        .min = 4.f,
+        .max = 64.f,
+        .format = "%d",
+        .is_visible = wrv_custom_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomSteadyDraws",
+        .binding = &falcom_wrv::g_custom_staged.steady_draws,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = custom_defaults.steady_draws,
+        .label = "Steady Draws per Frame",
+        .section = "WRV Volume",
+        .tooltip = "Static voxelizer reissues a steady capture wave may issue per frame.",
+        .min = 1.f,
+        .max = 256.f,
+        .format = "%d",
+        .is_visible = wrv_custom_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomSteadyIndirect",
+        .binding = &falcom_wrv::g_custom_staged.steady_indirect,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = custom_defaults.steady_indirect,
+        .label = "Steady Indirect Draws",
+        .section = "WRV Volume",
+        .tooltip = "Indirect reissues a steady wave may issue per frame, counted separately from direct draws.",
+        .min = 1.f,
+        .max = 256.f,
+        .format = "%d",
+        .is_visible = wrv_custom_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomSteadyTriangles",
+        .binding = &falcom_wrv::g_custom_staged.steady_triangles,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = custom_defaults.steady_triangles,
+        .label = "Steady Triangles per Frame",
+        .section = "WRV Volume",
+        .tooltip = "Direct triangles a steady wave may issue per frame. One oversized single draw is still allowed.",
+        .min = 1000.f,
+        .max = 5000000.f,
+        .format = "%d",
+        .is_visible = wrv_custom_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomBurstDraws",
+        .binding = &falcom_wrv::g_custom_staged.burst_draws,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = custom_defaults.burst_draws,
+        .label = "Burst Draws per Frame",
+        .section = "WRV Volume",
+        .tooltip = "Static reissues a burst wave (first activation or a teleport) may issue per frame.",
+        .min = 1.f,
+        .max = 512.f,
+        .format = "%d",
+        .is_visible = wrv_custom_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomBurstIndirect",
+        .binding = &falcom_wrv::g_custom_staged.burst_indirect,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = custom_defaults.burst_indirect,
+        .label = "Burst Indirect Draws",
+        .section = "WRV Volume",
+        .tooltip = "Indirect reissues a burst wave may issue per frame.",
+        .min = 1.f,
+        .max = 512.f,
+        .format = "%d",
+        .is_visible = wrv_custom_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomBurstTriangles",
+        .binding = &falcom_wrv::g_custom_staged.burst_triangles,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = custom_defaults.burst_triangles,
+        .label = "Burst Triangles per Frame",
+        .section = "WRV Volume",
+        .tooltip = "Direct triangles a burst wave may issue per frame. One oversized single draw is still allowed.",
+        .min = 1000.f,
+        .max = 10000000.f,
+        .format = "%d",
+        .is_visible = wrv_custom_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomWaveFrames",
+        .binding = &falcom_wrv::g_custom_staged.wave_frames,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = custom_defaults.wave_frames,
+        .label = "Capture Wave Cap (frames)",
+        .section = "WRV Volume",
+        .tooltip = "Frames a capture wave that still has queued work may run before the epoch is ended anyway.",
+        .min = 1.f,
+        .max = 600.f,
+        .format = "%d",
+        .is_visible = wrv_custom_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomSunShadowSteps",
+        .binding = &falcom_wrv::g_custom_staged.sun_shadow_steps,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = custom_defaults.sun_shadow_steps,
+        .label = "Sun Shadow Steps",
+        .section = "WRV Volume",
+        .tooltip = "Voxel probe steps along the sun direction used by relight. 10 is today's value.",
+        .min = 1.f,
+        .max = 32.f,
+        .format = "%d",
+        .is_visible = wrv_custom_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomSunShadowStepVoxels",
+        .binding = &falcom_wrv::g_custom_staged.sun_shadow_step_voxels,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = custom_defaults.sun_shadow_step_voxels,
+        .label = "Sun Shadow Step (voxels)",
+        .section = "WRV Volume",
+        .tooltip = "Spacing between sun shadow probes in voxels. 2 is today's value.",
+        .min = 0.5f,
+        .max = 8.f,
+        .format = "%.2f",
+        .is_visible = wrv_custom_visible,
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomBounceGain",
+        .binding = &falcom_wrv::g_custom_staged.bounce_gain,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = custom_defaults.bounce_gain,
+        .label = "Bounce Gain",
+        .section = "WRV Volume",
+        .tooltip = "Gain of the sender radiance's one-bounce feedback. 0.70 is today's value.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_visible = wrv_custom_visible,
+    });
+
+    // Hidden applied rows: they persist the shape the backend actually allocated, so a restart rebuilds the same
+    // volume without pressing Apply even when the staged rows were edited afterwards.
+    struct WrvAppliedRow {
+      std::string key;
+      float* binding = nullptr;
+      float default_value = 0.f;
+      float min = 0.f;
+      float max = 1.f;
+      renodx::utils::settings::SettingValueType type = renodx::utils::settings::SettingValueType::FLOAT;
+      std::vector<std::string> labels = {};
+    };
+    std::vector<WrvAppliedRow> applied_rows;
+    applied_rows.push_back({"WrvCustomAppliedCascadeCount", &falcom_wrv::g_custom_applied.cascade_count,
+                            custom_defaults.cascade_count, 1.f,
+                            static_cast<float>(falcom_wrv::kMaxWrvCascades),
+                            renodx::utils::settings::SettingValueType::INTEGER});
+    applied_rows.push_back({"WrvCustomAppliedGridX", &falcom_wrv::g_custom_applied.grid_x,
+                            custom_defaults.grid_x, 16.f, 256.f,
+                            renodx::utils::settings::SettingValueType::INTEGER});
+    applied_rows.push_back({"WrvCustomAppliedGridY", &falcom_wrv::g_custom_applied.grid_y,
+                            custom_defaults.grid_y, 16.f, 128.f,
+                            renodx::utils::settings::SettingValueType::INTEGER});
+    applied_rows.push_back({"WrvCustomAppliedGridZ", &falcom_wrv::g_custom_applied.grid_z,
+                            custom_defaults.grid_z, 16.f, 256.f,
+                            renodx::utils::settings::SettingValueType::INTEGER});
+    for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
+      applied_rows.push_back({std::format("WrvCustomAppliedVoxelSize{}", cascade),
+                              &falcom_wrv::g_custom_applied.voxel_size[cascade],
+                              custom_defaults.voxel_size[cascade], 0.05f, 8.f,
+                              renodx::utils::settings::SettingValueType::FLOAT});
+      applied_rows.push_back({std::format("WrvCustomAppliedRelightRate{}", cascade),
+                              &falcom_wrv::g_custom_applied.relight_rate[cascade],
+                              custom_defaults.relight_rate[cascade], 0.f, 3.f,
+                              renodx::utils::settings::SettingValueType::INTEGER,
+                              {"Every frame", "1/2", "1/4", "1/8"}});
+      applied_rows.push_back({std::format("WrvCustomAppliedMipRefresh{}", cascade),
+                              &falcom_wrv::g_custom_applied.mip_refresh[cascade],
+                              custom_defaults.mip_refresh[cascade], 0.f, 1.f,
+                              renodx::utils::settings::SettingValueType::INTEGER,
+                              {"Every frame", "Round-robin"}});
+    }
+    applied_rows.push_back({"WrvCustomAppliedRecenterThreshold", &falcom_wrv::g_custom_applied.recenter_threshold,
+                            custom_defaults.recenter_threshold, 2.f, 16.f,
+                            renodx::utils::settings::SettingValueType::INTEGER});
+    applied_rows.push_back({"WrvCustomAppliedBlendWidth", &falcom_wrv::g_custom_applied.blend_width,
+                            custom_defaults.blend_width, 1.f, 8.f,
+                            renodx::utils::settings::SettingValueType::INTEGER});
+    applied_rows.push_back({"WrvCustomAppliedTeleportMeters", &falcom_wrv::g_custom_applied.teleport_meters,
+                            custom_defaults.teleport_meters, 4.f, 64.f,
+                            renodx::utils::settings::SettingValueType::INTEGER});
+    applied_rows.push_back({"WrvCustomAppliedSteadyDraws", &falcom_wrv::g_custom_applied.steady_draws,
+                            custom_defaults.steady_draws, 1.f, 256.f,
+                            renodx::utils::settings::SettingValueType::INTEGER});
+    applied_rows.push_back({"WrvCustomAppliedSteadyIndirect", &falcom_wrv::g_custom_applied.steady_indirect,
+                            custom_defaults.steady_indirect, 1.f, 256.f,
+                            renodx::utils::settings::SettingValueType::INTEGER});
+    applied_rows.push_back({"WrvCustomAppliedSteadyTriangles", &falcom_wrv::g_custom_applied.steady_triangles,
+                            custom_defaults.steady_triangles, 1000.f, 5000000.f,
+                            renodx::utils::settings::SettingValueType::INTEGER});
+    applied_rows.push_back({"WrvCustomAppliedBurstDraws", &falcom_wrv::g_custom_applied.burst_draws,
+                            custom_defaults.burst_draws, 1.f, 512.f,
+                            renodx::utils::settings::SettingValueType::INTEGER});
+    applied_rows.push_back({"WrvCustomAppliedBurstIndirect", &falcom_wrv::g_custom_applied.burst_indirect,
+                            custom_defaults.burst_indirect, 1.f, 512.f,
+                            renodx::utils::settings::SettingValueType::INTEGER});
+    applied_rows.push_back({"WrvCustomAppliedBurstTriangles", &falcom_wrv::g_custom_applied.burst_triangles,
+                            custom_defaults.burst_triangles, 1000.f, 10000000.f,
+                            renodx::utils::settings::SettingValueType::INTEGER});
+    applied_rows.push_back({"WrvCustomAppliedWaveFrames", &falcom_wrv::g_custom_applied.wave_frames,
+                            custom_defaults.wave_frames, 1.f, 600.f,
+                            renodx::utils::settings::SettingValueType::INTEGER});
+    applied_rows.push_back({"WrvCustomAppliedSunShadowSteps", &falcom_wrv::g_custom_applied.sun_shadow_steps,
+                            custom_defaults.sun_shadow_steps, 1.f, 32.f,
+                            renodx::utils::settings::SettingValueType::INTEGER});
+    applied_rows.push_back({"WrvCustomAppliedSunShadowStepVoxels",
+                            &falcom_wrv::g_custom_applied.sun_shadow_step_voxels,
+                            custom_defaults.sun_shadow_step_voxels, 0.5f, 8.f,
+                            renodx::utils::settings::SettingValueType::FLOAT});
+    applied_rows.push_back({"WrvCustomAppliedBounceGain", &falcom_wrv::g_custom_applied.bounce_gain,
+                            custom_defaults.bounce_gain, 0.f, 1.f,
+                            renodx::utils::settings::SettingValueType::FLOAT});
+    for (const WrvAppliedRow& row : applied_rows) {
+      settings.push_back(new renodx::utils::settings::Setting{
+          .key = row.key,
+          .binding = row.binding,
+          .value_type = row.type,
+          .default_value = row.default_value,
+          .label = row.key,
+          .section = "WRV Volume",
+          .labels = row.labels,
+          .min = row.min,
+          .max = row.max,
+          .is_visible = HiddenWrvCustomRow,
+      });
+    }
+
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvCustomApply",
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .can_reset = false,
+        .label = "WRV Custom Volume",
+        .section = "WRV Volume",
+        .on_draw = [sync_custom_rows]() {
+          const falcom_wrv::WrvCustomEvaluation evaluation =
+              falcom_wrv::EvaluateCustomVolume(falcom_wrv::g_custom_staged);
+          bool changed = false;
+          if (!evaluation.valid) ImGui::BeginDisabled();
+          if (ImGui::Button("Apply Volume")) {
+            if (falcom_wrv::ApplyCustomVolume()) {
+              sync_custom_rows(falcom_wrv::g_custom_applied, "WrvCustomApplied");
+              falcom_wrv::backend::g_backend.failed_tier = 0u;
+              changed = true;
+            }
+          }
+          if (!evaluation.valid) ImGui::EndDisabled();
+          ImGui::SameLine();
+          if (ImGui::Button("Revert")) {
+            falcom_wrv::g_custom_staged = falcom_wrv::g_custom_applied;
+            sync_custom_rows(falcom_wrv::g_custom_staged, "WrvCustom");
+            falcom_wrv::g_custom_apply_status = "Reverted to the applied volume.";
+            changed = true;
+          }
+          ImGui::TextDisabled("%s", falcom_wrv::g_custom_apply_status.c_str());
+          for (uint32_t cascade = 0u; cascade < evaluation.cascade_count; ++cascade) {
+            ImGui::Text("Cascade %u: %.1f x %.1f x %.1f m", cascade + 1u, evaluation.coverage[0][cascade],
+                        evaluation.coverage[1][cascade], evaluation.coverage[2][cascade]);
+          }
+          ImGui::Text("Total %llu voxels, volume %.1f MB",
+                      static_cast<unsigned long long>(evaluation.total_voxels),
+                      static_cast<double>(evaluation.vram_bytes) / (1024.0 * 1024.0));
+          ImGui::TextDisabled("GI reach %.1f m, lamp reach %.1f m", evaluation.gi_reach_m,
+                              evaluation.lamp_reach_m);
+          if (!evaluation.valid) {
+            ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "Invalid: %s", evaluation.reason.c_str());
+          }
+          return changed;
+        },
+        .is_visible = wrv_custom_visible,
+    });
+  }
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiEnabled",
+      .binding = &falcom_wrv::g_gi_enabled,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Diffuse GI",
+      .section = "GI",
+      .tooltip = "Adds the world-traced diffuse GI from the Order-1 SH chain, reprojected by GI Temporal and bound at "
+                 "t51. Off releases the GI chain and leaves the game's SH probes, GTVBGI and SSGI untouched.",
+      .labels = {"Off", "On"},
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvKaiSsgi",
+      .binding = &falcom_wrv::g_kai_ssgi,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Kai SSGI",
+      .section = "GI",
+      .tooltip = "The game's own screen-space GI. Off skips its passes, which saves performance and stops it from "
+                 "overwriting the WRV bounce. Works with WRV on or off.",
+      .labels = {"Off", "On"},
+      .is_visible = []() { return IsKai(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiQuality",
+      .binding = &falcom_wrv::g_gi_quality,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 2.f,
+      .label = "GI Quality",
+      .section = "GI",
+      .tooltip = "Cone set for the Order-1 SH GI trace: Low 6 cones / 12 steps, Mid 8 / 16, High 12 / 20. Each step "
+                 "also lowers the cone aperture, so higher tiers resolve tighter contact detail at a higher GPU cost.",
+      .labels = {"Low", "Mid", "High"},
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiShResolution",
+      .binding = &falcom_wrv::g_gi_sh_resolution,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 2.f,
+      .label = "GI Resolution",
+      .section = "GI",
+      .tooltip = "Trace and reconstruction resolution of the Order-1 spherical-harmonics GI pyramid. The packed "
+                 "depth+normal pyramid, the SH cone trace and the progressive depth-normal-aware upsample all scale "
+                 "with it; the fused evaluation against the full-resolution normal stays at full resolution. 1/8 is "
+                 "the default. 1/2 costs about 16x the trace pixels and 4x the GI VRAM of 1/8, so use it only when "
+                 "the eighth-res reconstruction is visibly limiting a capture.",
+      .labels = {"1/2 (Slow)", "1/4", "1/8", "1/16"},
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiTemporal",
+      .binding = &falcom_wrv::g_gi_temporal,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "GI Temporal",
+      .section = "GI",
+      .tooltip = "Reprojects the Order-1 SH trace through the game's motion vectors and accumulates it before the "
+                 "upsample. Needs a valid motion field; during loading wipes and resizes it restarts from the current "
+                 "frame instead of reprojecting.",
+      .labels = {"Off", "On"},
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiIntensity",
+      .binding = &falcom_wrv::g_gi_intensity,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "GI Intensity",
+      .section = "GI",
+      .tooltip = "Scales the WRV diffuse GI added to the SH-probe ambient.",
+      .min = 0.f,
+      .max = 2.5f,
+      .format = "%.2f",
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvProbeReplace",
+      .binding = &falcom_wrv::g_probe_replace,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.75f,
+      .label = "Probe Replace",
+      .section = "GI",
+      .tooltip = "How much of the game's SH-probe ambient WRV GI replaces inside the clipmap reach, scaled by the "
+                 "share of the hemisphere the GI trace actually hit. That share follows what the world trace sees, "
+                 "independent of the AO settings. The replacement fades out horizontally toward the clipmap edge so "
+                 "distant surfaces keep their probes with no seam.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvShadowFill",
+      .binding = &falcom_wrv::g_shadow_fill,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Shadow Fill",
+      .section = "GI",
+      .tooltip = "The game brightens the shadow side of surfaces with a flat sky fill. WRV stores that fill in the "
+                 "voxel bounce too, so surfaces in shade keep the fill's brightness and gain the bounce instead of "
+                 "turning too dark. Off removes it from the voxels and leaves the game's own fill untouched.",
+      .labels = {"Off", "On"},
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvShadowFillStrength",
+      .binding = &falcom_wrv::g_shadow_fill_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Shadow Fill Strength",
+      .section = "GI",
+      .tooltip = "Brightness of the shadow fill WRV stores in the voxel bounce. 1 matches the game's fill; lower values "
+                 "darken the bounce in shade, higher values brighten it.",
+      .min = 0.f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_enabled = wrv_shadow_fill_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvShadowFillReplace",
+      .binding = &falcom_wrv::g_shadow_fill_replace,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.8f,
+      .label = "Shadow Fill Replace",
+      .section = "GI",
+      .tooltip = "How much of the game's on-screen shadow fill WRV replaces with its own bounce in shade. Scales with "
+                 "Probe Replace and fades out with the GI reach, so fully sunlit pixels never change.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = wrv_shadow_fill_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvSkyLight",
+      .binding = &falcom_wrv::g_sky_light,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Sky Lighting",
+      .section = "GI",
+      .tooltip = "Cones that leave the clipmap looking up add the sky remembered from the screen, so open surfaces "
+                 "receive sky light by direction and keep it when the sky is out of view. Voxel geometry blocks it.",
+      .labels = {"Off", "On"},
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvSkyLightStrength",
+      .binding = &falcom_wrv::g_sky_light_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Sky Strength",
+      .section = "GI",
+      .tooltip = "Scales the sky colour the trace adds to open cones.",
+      .min = 0.f,
+      .max = 4.f,
+      .format = "%.2f",
+      .is_enabled = wrv_sky_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvSkyLightSaturation",
+      .binding = &falcom_wrv::g_sky_light_saturation,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Sky Saturation",
+      .section = "GI",
+      .tooltip = "Saturation of the sky colour added to the GI. 1 keeps the captured sky as it is.",
+      .min = 0.f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_enabled = wrv_sky_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvSkyLightReplace",
+      .binding = &falcom_wrv::g_sky_light_replace,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.5f,
+      .label = "Sky Replace",
+      .section = "GI",
+      .tooltip = "How much of the game's flat ambient the sky light replaces, so light is not added twice. Scales with "
+                 "Probe Replace.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = wrv_sky_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvSkyFallback",
+      .binding = &falcom_wrv::g_sky_fallback,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Sky Fallback",
+      .section = "GI",
+      .tooltip = "Uses the game's environment cube where the remembered sky has no confidence yet, so sheltered views "
+                 "still receive some sky light instead of none.",
+      .labels = {"Off", "On"},
+      .is_enabled = wrv_sky_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvSkyFallbackStrength",
+      .binding = &falcom_wrv::g_sky_fallback_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Sky Fallback Strength",
+      .section = "GI",
+      .tooltip = "Scales the environment cube's contribution while the captured sky takes over.",
+      .min = 0.f,
+      .max = 4.f,
+      .format = "%.2f",
+      .is_enabled = wrv_sky_fallback_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvSkyOcclusion",
+      .binding = &falcom_wrv::g_sky_occlusion,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 2.f,
+      .label = "Sky Occlusion",
+      .section = "GI",
+      .tooltip = "How strongly walls and ceilings block sky light. Raise it if rooms glow.",
+      .min = 1.f,
+      .max = 8.f,
+      .format = "%.2f",
+      .is_enabled = wrv_sky_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvCharGiStrength",
+      .binding = &falcom_wrv::g_char_gi_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.75f,
+      .label = "Character GI",
+      .section = "GI",
+      .tooltip = "Scale of the WRV bounce added to forward-lit characters, multiplied by their albedo and the fog "
+                 "transmittance.",
+      .min = 0.f,
+      .max = 1.5f,
+      .format = "%.2f",
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvCharAmbientReplace",
+      .binding = &falcom_wrv::g_char_ambient_replace,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Character Ambient Replace",
+      .section = "GI",
+      .tooltip = "Characters already carry their full ambient when the WRV bounce is added, so in shade they end up "
+                 "brighter than the world. On removes the estimated share of that ambient first; Off adds the bounce "
+                 "on top of the untouched character colour.",
+      .labels = {"Off", "On"},
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvCharAmbientReplaceStrength",
+      .binding = &falcom_wrv::g_char_ambient_replace_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.6f,
+      .label = "Character Ambient Replace Strength",
+      .section = "GI",
+      .tooltip = "How much of the estimated character ambient the WRV bounce replaces, scaled by how much of the "
+                 "bounce actually reaches the character.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = wrv_char_ambient_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiConeApertureScale",
+      .binding = &falcom_wrv::g_gi_cone_aperture_scale,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "GI Cone Aperture",
+      .section = "GI",
+      .tooltip = "Multiplies the GI quality tier's cone aperture. Below 1 tightens sharp contact detail but needs more "
+                 "steps to converge; above 1 smooths the bounce.",
+      .min = 0.25f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiMaxDistance",
+      .binding = &falcom_wrv::g_gi_max_distance,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "GI Max Distance",
+      .section = "GI",
+      .tooltip = "Scales how far a GI cone may march, as a fraction of the clipmap's guaranteed horizontal reach. "
+                 "Lower values trade distant bounce for GPU time.",
+      .min = 0.1f,
+      .max = 4.f,
+      .format = "%.2f",
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiShPacking",
+      .binding = &falcom_wrv::g_gi_sh_packing,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "GI SH Packing",
+      .section = "GI",
+      .tooltip = "Render-target layout of the Order-1 SH chain. Color L1 keeps a full RGB colour for each directional "
+                 "coefficient in three RGBA16F targets. Luma L1 keeps full RGB only for the isotropic term and stores "
+                 "the three directional coefficients as luminance in one RGBA16F plus one RG16F target, which is "
+                 "cheaper but collapses opposing coloured bounces into one hue.",
+      .labels = {"Color L1 (3 RT)", "Luma L1 (2 RT)"},
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiDownsampleMode",
+      .binding = &falcom_wrv::g_gi_downsample_mode,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "GI Depth Downsample",
+      .section = "GI",
+      .tooltip = "How each 2x2 depth+normal block is collapsed for the SH trace resolution. Average 2x2 is the "
+                 "article's recommendation: it averages every valid tap, which is what suppresses the flicker of "
+                 "skipping 63 of 64 pixels. Min Depth and Max Depth copy the closest or farthest tap with its exact "
+                 "normal, tightening thin foreground halos but losing that averaging stability.",
+      .labels = {"Average 2x2", "Min Depth", "Max Depth"},
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiUpscaleNormalPower",
+      .binding = &falcom_wrv::g_gi_upscale_normal_power,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 10.f,
+      .label = "GI Upscale Normal Power",
+      .section = "GI",
+      .tooltip = "Exponent of the normal term in the SH upsample edge stop. 10.0 is the article's standard value; "
+                 "4.0 selects its faster four-multiply path, which softens normal creases slightly.",
+      .min = 1.f,
+      .max = 32.f,
+      .format = "%.1f",
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiUpscaleDepthEpsilon",
+      .binding = &falcom_wrv::g_gi_upscale_depth_epsilon,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.0001f,
+      .label = "GI Upscale Depth Epsilon",
+      .section = "GI",
+      .tooltip = "Depth-stop epsilon of the SH upsample, in units of the 256 m linear-depth normalisation. 0.00010 is "
+                 "the article's 1e-4, i.e. 2.56 cm; raising it softens the stop until a foreground silhouette bleeds "
+                 "into the background.",
+      .min = 0.00001f,
+      .max = 0.05f,
+      .format = "%.5f",
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiShDeringing",
+      .binding = &falcom_wrv::g_gi_sh_deringing,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "GI SH Deringing",
+      .section = "GI",
+      .tooltip = "Strength of the Sloan non-negative clamp on the Order-1 directional lobes. 1.00 caps every lobe at "
+                 "L0 / sqrt(3) and removes the dark ringing a strong coloured bounce can produce; 0.00 keeps the raw "
+                 "coefficients for comparison.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiShCalibration",
+      .binding = &falcom_wrv::g_gi_sh_calibration,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "GI SH Irradiance Conv",
+      .section = "GI",
+      .tooltip = "Irradiance applies the Lambertian cosine convolution (A1 = 2/3) to the directional coefficients, "
+                 "which reproduces GI Intensity = 1.0 from the hemisphere path exactly. Paper Raw keeps the article's "
+                 "unconvolved coefficients (A1 = 1), which reads brighter with stronger directional contrast; with "
+                 "Deringing at 1.00 the widest lobes clamp back toward the irradiance result.",
+      .labels = {"Irradiance (Cos A1=2/3)", "Paper Raw (No Conv)"},
+      .is_enabled = wrv_gi_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiSvgfHistory",
+      .binding = &falcom_wrv::g_gi_svgf_history,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.94f,
+      .label = "GI History Weight",
+      .section = "GI",
+      .tooltip = "Temporal weight of the SH history. Lower reacts faster and is noisier; the reprojector still "
+                 "raises the weight toward the history length while the accumulation warms up.",
+      .min = 0.f,
+      .max = 0.98f,
+      .format = "%.2f",
+      .is_enabled = wrv_gi_temporal_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiSvgfHistoryLength",
+      .binding = &falcom_wrv::g_gi_svgf_history_length,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 64.f,
+      .label = "GI History Length",
+      .section = "GI",
+      .tooltip = "Maximum accumulated SH history length the reprojector trusts before it stops raising the temporal "
+                 "weight.",
+      .min = 4.f,
+      .max = 128.f,
+      .format = "%.0f",
+      .is_enabled = wrv_gi_temporal_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiShIsFast",
+      .binding = &falcom_wrv::g_gi_sh_isfast,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "GI IS-FAST Noise",
+      .section = "GI",
+      .tooltip = "Rotates each SH cone set with the shared IS-FAST noise volume while GI Temporal is reprojecting, so "
+                 "the temporal accumulation averages a different sampling pattern every frame. Without a usable "
+                 "noise texture or motion it keeps the fixed deterministic cone directions.",
+      .labels = {"Off", "On"},
+      .is_enabled = wrv_gi_temporal_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiSvgfDepthReject",
+      .binding = &falcom_wrv::g_gi_svgf_depth_reject,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.2f,
+      .label = "GI Depth Reject",
+      .section = "GI",
+      .tooltip = "Relative view-distance tolerance of a reprojected SH history tap. Taps further than this lose their "
+                 "history and reset to the current frame.",
+      .min = 0.f,
+      .max = 4.f,
+      .format = "%.2f",
+      .is_enabled = wrv_gi_temporal_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvGiSvgfNormalReject",
+      .binding = &falcom_wrv::g_gi_svgf_normal_reject,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = -1.f,
+      .label = "GI Normal Reject",
+      .section = "GI",
+      .tooltip = "Cosine threshold a reprojected SH history tap must meet against the current normal. 0 accepts every "
+                 "orientation; values near 1 reject all but nearly identical normals.",
+      .min = -1.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = wrv_gi_temporal_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoMode",
+      .binding = &falcom_wrv::g_ao_mode,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = static_cast<float>(falcom_wrv::WrvAoMode::Unified),
+      .label = "Macro AO",
+      .section = "AO",
+      .tooltip = "How the world-traced macro AO combines with the game's AO. Off leaves CORTAO/GTVBAO untouched. "
+                 "Hybrid Macro only lowers the existing AO where the world is more occluded (min, never a second "
+                 "multiply). Unified replaces the deferred AO with the WRV term.",
+      .labels = {"Off", "Hybrid Macro", "Unified"},
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoQuality",
+      .binding = &falcom_wrv::g_ao_quality,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 2.f,
+      .label = "AO Quality",
+      .section = "AO",
+      .tooltip = "Cone set for the AO trace: Low 3 cones / 8 steps, Mid 4 / 10, High 6 / 12. Higher tiers resolve "
+                 "tighter occlusion at a higher GPU cost.",
+      .labels = {"Low", "Mid", "High"},
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoIsFast",
+      .binding = &falcom_wrv::g_ao_isfast,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "AO IS-FAST Noise",
+      .section = "AO",
+      .tooltip = "Uses the shared IS-FAST noise volume to rotate the AO cone basis and its per-cone step seed. Off "
+                 "restores the interleaved-gradient sequence. Without a usable noise texture AO keeps the IGN "
+                 "sequence.",
+      .labels = {"Off", "On"},
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoResolution",
+      .binding = &falcom_wrv::g_ao_resolution,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "AO Resolution",
+      .section = "AO",
+      .tooltip = "Trace resolution of macro AO. 1/2 (Half) reconstructs with a 9-tap bilateral upsample; Full traces "
+                 "every pixel and skips the upsample and its VRAM.",
+      .labels = {"1/2 (Half)", "Full"},
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoStrength",
+      .binding = &falcom_wrv::g_ao_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "AO Strength",
+      .section = "AO",
+      .tooltip = "Exponent applied to the WRV macro AO before it composes with the game's AO.",
+      .min = 0.f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoRadius",
+      .binding = &falcom_wrv::g_ao_radius,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "AO Radius",
+      .section = "AO",
+      .tooltip = "Macro occlusion radius in meters. Short rays read contact detail, long rays read room-scale "
+                 "grounding.",
+      .min = 0.5f,
+      .max = 12.f,
+      .format = "%.2f",
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoDetail",
+      .binding = &falcom_wrv::g_ao_detail,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.5f,
+      .label = "Detail AO",
+      .section = "AO",
+      .tooltip = "Adds short-range screen-space contact shading the voxels are too coarse to show. 0 turns the term "
+                 "off and skips its cost entirely.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoDetailRadius",
+      .binding = &falcom_wrv::g_ao_detail_radius,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Detail AO Radius",
+      .section = "AO",
+      .tooltip = "Reach of the detail AO term in meters. Short reaches read creases and contact only.",
+      .min = 0.1f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = [wrv_ao_row_enabled]() {
+        return wrv_ao_row_enabled()
+               && (falcom_wrv::g_ao_detail > 0.f
+                   || (falcom_wrv::g_char_ao >= 0.5f && falcom_wrv::g_char_micro_ao >= 0.5f));
+      },
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvCharAo",
+      .binding = &falcom_wrv::g_char_ao,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Character AO",
+      .section = "AO",
+      .tooltip = "Lets the world voxels shade characters. Off keeps only the game's own character AO.",
+      .labels = {"Off", "On"},
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvCharMacroAo",
+      .binding = &falcom_wrv::g_char_macro_ao,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Character Macro AO",
+      .section = "AO",
+      .tooltip = "Large-scale shading from the voxels on characters: contact with walls, floors and ceilings.",
+      .labels = {"Off", "On"},
+      .is_enabled = wrv_char_ao_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvCharMacroAoStrength",
+      .binding = &falcom_wrv::g_char_macro_ao_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.5f,
+      .label = "Character Macro AO Strength",
+      .section = "AO",
+      .tooltip = "How much of the large-scale shading reaches the character colour.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = wrv_char_macro_ao_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvCharMicroAo",
+      .binding = &falcom_wrv::g_char_micro_ao,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Character Micro AO",
+      .section = "AO",
+      .tooltip = "Short-range contact shading on characters: creases where the body meets itself or the ground.",
+      .labels = {"Off", "On"},
+      .is_enabled = wrv_char_ao_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvCharMicroAoStrength",
+      .binding = &falcom_wrv::g_char_micro_ao_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.5f,
+      .label = "Character Micro AO Strength",
+      .section = "AO",
+      .tooltip = "How much of the short-range contact shading reaches the character colour.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = wrv_char_micro_ao_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoExcludeFoliage",
+      .binding = &falcom_wrv::g_ao_exclude_foliage,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Foliage Exclusion",
+      .section = "AO",
+      .tooltip = "Keeps alpha-tested foliage out of world AO and out of the voxel volume: foliage neither receives "
+                 "nor casts world AO and casts no bounce, but still receives GI bounce. Marked leaf texels and "
+                 "foliage meshes are not injected and keep no world occlusion, which removes dark haloing and "
+                 "wind shimmer on and behind leaves.",
+      .labels = {"Off", "On"},
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoFoliageValue",
+      .binding = &falcom_wrv::g_ao_foliage_value,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.f,
+      .label = "Foliage AO Value",
+      .section = "AO",
+      .tooltip = "How much world AO a marked foliage pixel keeps while Foliage Exclusion is on. 0 disables it "
+                 "entirely, 1 restores the unexcluded result.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = [wrv_ao_row_enabled]() {
+        return wrv_ao_row_enabled() && falcom_wrv::g_ao_exclude_foliage >= 0.5f;
+      },
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoSkyWeight",
+      .binding = &falcom_wrv::g_ao_sky_weight,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.20f,
+      .label = "AO Sky Weight",
+      .section = "AO",
+      .tooltip = "How much sky visibility scales the macro AO. Zero keeps the AO purely geometric.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoFalloffPower",
+      .binding = &falcom_wrv::g_ao_falloff_power,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 2.f,
+      .label = "AO Falloff Power",
+      .section = "AO",
+      .tooltip = "Exponent of the distance falloff inside the AO radius. Higher values concentrate occlusion near the "
+                 "contact point.",
+      .min = 0.f,
+      .max = 8.f,
+      .format = "%.2f",
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoConeApertureScale",
+      .binding = &falcom_wrv::g_ao_cone_aperture_scale,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "AO Cone Aperture",
+      .section = "AO",
+      .tooltip = "Multiplies the AO quality tier's cone aperture. Below 1 tightens contact detail, above 1 smooths the "
+                 "occlusion.",
+      .min = 0.25f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoDenoiseSpatialEnabled",
+      .binding = &falcom_wrv::g_ao_denoise_spatial_enabled,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "AO Spatial Filter",
+      .section = "AO",
+      .tooltip = "Enables the slim 3x3 cross-bilateral a-trous filter on the AO history. Off keeps temporal "
+                 "accumulation running, so AO stays stable but noisier.",
+      .labels = {"Off", "On"},
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoSvgfHistory",
+      .binding = &falcom_wrv::g_ao_svgf_history,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.90f,
+      .label = "AO History Weight",
+      .section = "AO",
+      .tooltip = "Temporal history weight of the AO reprojector. Lower reacts faster and is noisier.",
+      .min = 0.f,
+      .max = 0.98f,
+      .format = "%.2f",
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoSvgfIterations",
+      .binding = &falcom_wrv::g_ao_svgf_iterations,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "AO Iterations",
+      .section = "AO",
+      .tooltip = "A-trous iterations of the AO spatial filter (steps 1, 2, 4, 8). Off keeps temporal accumulation "
+                 "only.",
+      .labels = {"Off", "1", "2", "3", "4"},
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoDenoiseDepthSigma",
+      .binding = &falcom_wrv::g_ao_denoise_depth_sigma,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 3.f,
+      .label = "AO Depth Sigma",
+      .section = "AO",
+      .tooltip = "Depth tolerance of the AO spatial filter, as a percentage of view distance. Larger values filter "
+                 "across more depth variation.",
+      .min = 0.05f,
+      .max = 32.f,
+      .format = "%.2f",
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoDenoiseNormalPower",
+      .binding = &falcom_wrv::g_ao_denoise_normal_power,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 16.f,
+      .label = "AO Normal Power",
+      .section = "AO",
+      .tooltip = "Exponent of the normal term in the AO spatial and upsample edge stops. Higher values keep normals "
+                 "sharper.",
+      .min = 0.f,
+      .max = 256.f,
+      .format = "%.0f",
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoDenoiseHistoryLength",
+      .binding = &falcom_wrv::g_ao_denoise_history_length,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 32.f,
+      .label = "AO History Length",
+      .section = "AO",
+      .tooltip = "Maximum accumulated AO history length before the temporal weight stops rising.",
+      .min = 4.f,
+      .max = 128.f,
+      .format = "%.0f",
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoDenoiseDepthReject",
+      .binding = &falcom_wrv::g_ao_denoise_depth_reject,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.15f,
+      .label = "AO Depth Reject",
+      .section = "AO",
+      .tooltip = "Relative view-distance tolerance of a reprojected AO history tap. Taps further than this restart "
+                 "from the current frame.",
+      .min = 0.f,
+      .max = 4.f,
+      .format = "%.2f",
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvAoDenoiseNormalReject",
+      .binding = &falcom_wrv::g_ao_denoise_normal_reject,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = -1.f,
+      .label = "AO Normal Reject",
+      .section = "AO",
+      .tooltip = "Cosine threshold a reprojected AO history tap must meet against the current normal. 0 accepts every "
+                 "orientation; values near 1 reject all but nearly identical normals.",
+      .min = -1.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_enabled = wrv_ao_row_enabled,
+      .is_visible = wrv_advanced,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflections",
+      .binding = &falcom_wrv::g_reflections,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .label = "WRV Reflections",
+      .section = "WRV Reflections",
+      .tooltip = "Replaces the game's environment-cube specular at cube and crystal reflection sites with a specular "
+                 "cone traced through the WRV clipmap, resolved to a full-resolution t52 image. Off leaves every "
+                 "lighting shader bit-identical. Planar mirrors, crystal refraction and characters keep their game "
+                 "samples.",
+      .labels = {"Off", "On"},
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflIntensity",
+      .binding = &falcom_wrv::g_refl_intensity,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Reflection Intensity",
+      .section = "WRV Reflections",
+      .tooltip = "Scales the traced reflected light before it replaces the game's cube sample.",
+      .min = 0.f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflRoughnessScale",
+      .binding = &falcom_wrv::g_refl_roughness_scale,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Roughness Scale",
+      .section = "WRV Reflections",
+      .tooltip = "Multiplies the game's mip fraction. 1.0 is Falcom: the cone blurs exactly like the environment "
+                 "cube. Below 1 is sharper, above 1 blurrier.",
+      .min = 0.f,
+      .max = 3.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflRoughnessCurve",
+      .binding = &falcom_wrv::g_refl_roughness_curve,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Roughness Curve",
+      .section = "WRV Reflections",
+      .tooltip = "Exponent on the mip fraction: above 1 keeps more surfaces near-mirror, below 1 pushes mid-gloss "
+                 "toward rough. 1.0 is Falcom.",
+      .min = 0.25f,
+      .max = 4.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflMirrorThreshold",
+      .binding = &falcom_wrv::g_refl_mirror_threshold,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.f,
+      .label = "Mirror Threshold",
+      .section = "WRV Reflections",
+      .tooltip = "Mip fractions below this become perfect mirrors; the rest of the range is rescaled so no surface "
+                 "takes a brightness step. 0 is Falcom.",
+      .min = 0.f,
+      .max = 0.3f,
+      .format = "%.3f",
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflFallbackStart",
+      .binding = &falcom_wrv::g_refl_fallback_start,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.85f,
+      .label = "Rough Fallback Start",
+      .section = "WRV Reflections",
+      .tooltip = "Above this tuned roughness the WRV result fades back to the game's cube, whose rough blur is "
+                 "already right and cheaper.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflFallbackWidth",
+      .binding = &falcom_wrv::g_refl_fallback_width,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.10f,
+      .label = "Rough Fallback Width",
+      .section = "WRV Reflections",
+      .tooltip = "Width of the fade from the WRV result to the game's cube after Rough Fallback Start.",
+      .min = 0.01f,
+      .max = 0.5f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflApplySurfaces",
+      .binding = &falcom_wrv::g_refl_apply_surfaces,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Apply to Surfaces",
+      .section = "WRV Reflections",
+      .tooltip = "Path A cube sites (material flag 4, not the planar mirror).",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflApplyCrystal",
+      .binding = &falcom_wrv::g_refl_apply_crystal,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Apply to Crystal",
+      .section = "WRV Reflections",
+      .tooltip = "Crystal reflection taps (material flag 8 without flag 4). Crystal refraction keeps the game's cube.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflApplyPlanar",
+      .binding = &falcom_wrv::g_refl_apply_planar,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .label = "Override Planar Mirrors",
+      .section = "WRV Reflections",
+      .tooltip = "Lets WRV replace the game's real planar mirror render (material flag 32). Off keeps texMirror_g.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflDynCubeSkip",
+      .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "DynCube",
+      .section = "WRV Reflections",
+      .on_draw = []() {
+        const bool skipped = falcom_wrv::DynCubeSitesOwned() && shader_injection.dynCube_debug < 0.5f;
+        ImGui::TextWrapped("DynCube: skipped for %s / still running for %s",
+                           skipped ? "the Path A cube and crystal sites (their DynCube flags and the DynCube SSR pass)"
+                                   : "nothing",
+                           "forward t17 glass and characters, the capture/filter chain and the water SSR composite");
+        return false;
+      },
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflMissFallback",
+      .binding = &falcom_wrv::g_refl_miss_fallback,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "Miss Fallback",
+      .section = "WRV Reflections",
+      .tooltip = "What fills a ray or cone that does not reach full opacity: the remembered sky, the environment cube "
+                 "at the Falcom-matched mip, both blended by sky confidence, or black.",
+      .labels = {"Sky + Env cube", "Env cube only", "Sky only", "Black"},
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflMissStrength",
+      .binding = &falcom_wrv::g_refl_miss_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Miss Fallback Strength",
+      .section = "WRV Reflections",
+      .tooltip = "Brightness of the miss fallback.",
+      .min = 0.f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflTraceResolution",
+      .binding = &falcom_wrv::g_refl_trace_resolution,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Trace Resolution",
+      .section = "WRV Reflections",
+      .tooltip = "Resolution of the cone trace. The resolve always writes the full internal resolution.",
+      .labels = {"Full", "Half", "Quarter"},
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflConeMaxSteps",
+      .binding = &falcom_wrv::g_refl_max_steps,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 64.f,
+      .label = "Cone Max Steps",
+      .section = "WRV Reflections",
+      .tooltip = "Longer or more accurate cones versus cost.",
+      .min = 8.f,
+      .max = 256.f,
+      .format = "%d",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflConeStepScale",
+      .binding = &falcom_wrv::g_refl_step_scale,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Cone Step Scale",
+      .section = "WRV Reflections",
+      .tooltip = "Step length relative to the cone width. Smaller is more accurate and more leak-proof but slower.",
+      .min = 0.25f,
+      .max = 3.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflConeStartOffset",
+      .binding = &falcom_wrv::g_refl_start_offset,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.5f,
+      .label = "Cone Start Offset",
+      .section = "WRV Reflections",
+      .tooltip = "Cone origin offset along the surface normal, in cascade-0 voxels: self-occlusion versus contact gap.",
+      .min = 0.25f,
+      .max = 4.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflConeMinAperture",
+      .binding = &falcom_wrv::g_refl_min_aperture_degrees,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.5f,
+      .label = "Cone Min Aperture",
+      .section = "WRV Reflections",
+      .tooltip = "Sharpest cone, i.e. how sharp off-screen mirrors get; the clipmap voxel size still limits detail.",
+      .min = 0.2f,
+      .max = 10.f,
+      .format = "%.2f deg",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflConeApertureScale",
+      .binding = &falcom_wrv::g_refl_aperture_scale,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Cone Aperture Scale",
+      .section = "WRV Reflections",
+      .tooltip = "Widens or narrows every cone on top of the Falcom-matched mapping.",
+      .min = 0.25f,
+      .max = 3.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflConeMaxDistance",
+      .binding = &falcom_wrv::g_refl_max_distance,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Cone Max Distance",
+      .section = "WRV Reflections",
+      .tooltip = "Distance after which the cone stops and takes the miss fallback, as a fraction of the guaranteed "
+                 "clipmap reach (never less than 1 m).",
+      .min = 0.05f,
+      .max = 1.f,
+      .format = "%.2f x reach",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflOpacityCutoff",
+      .binding = &falcom_wrv::g_refl_opacity_cutoff,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.95f,
+      .label = "Cone Opacity Cutoff",
+      .section = "WRV Reflections",
+      .tooltip = "Opacity at which a cone counts as a hit and stops marching.",
+      .min = 0.5f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflLeakBias",
+      .binding = &falcom_wrv::g_refl_leak_bias,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Cone Leak Bias",
+      .section = "WRV Reflections",
+      .tooltip = "Opacity boost against thin-wall leaks.",
+      .min = 0.5f,
+      .max = 3.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsr",
+      .binding = &falcom_wrv::g_refl_ssr,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Screen-Space Reflections",
+      .section = "WRV Reflections",
+      .tooltip = "Traces a screen-space ray through the depth pyramid for glossy surfaces and hands the result to the "
+                 "cone composite, so reflections keep contact detail the clipmap cannot resolve. Off is cone-only.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrColourSource",
+      .binding = &falcom_wrv::g_refl_ssr_colour_source,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "SSR Colour Source",
+      .section = "WRV Reflections",
+      .tooltip = "Previous frame: the lit HDR scene the tonemap draw showed, reprojected through the game's motion "
+                 "vectors, so hits carry the exact game look including fog and characters. WRV radiance: this frame's "
+                 "half-resolution sender radiance, no lag but approximate and without specular.",
+      .labels = {"Previous frame", "WRV radiance"},
+      .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_ssr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrMaxIntersections",
+      .binding = &falcom_wrv::g_refl_ssr_max_intersections,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 64.f,
+      .label = "SSR Max Intersections",
+      .section = "WRV Reflections",
+      .tooltip = "Hi-Z steps a screen-space ray may take. More steps reach further at mirror accuracy but cost more.",
+      .min = 8.f,
+      .max = 256.f,
+      .format = "%d",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_ssr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrMostDetailedMip",
+      .binding = &falcom_wrv::g_refl_ssr_most_detailed_mip,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "SSR Most Detailed Mip",
+      .section = "WRV Reflections",
+      .tooltip = "Highest-detail depth pyramid level a glossy ray starts from. Higher is faster but loses thin detail; "
+                 "mirror pixels always start at level 0.",
+      .min = 0.f,
+      .max = 3.f,
+      .format = "%d",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_ssr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrDepthThickness",
+      .binding = &falcom_wrv::g_refl_ssr_depth_thickness,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.15f,
+      .label = "SSR Depth Thickness",
+      .section = "WRV Reflections",
+      .tooltip = "Depth difference a screen-space hit may sit behind the surface and still count. Thicker hides gaps, "
+                 "thinner avoids false hits behind objects.",
+      .min = 0.01f,
+      .max = 2.f,
+      .format = "%.2f m",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_ssr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrMaxRayLength",
+      .binding = &falcom_wrv::g_refl_ssr_max_ray_length,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 50.f,
+      .label = "SSR Max Ray Length",
+      .section = "WRV Reflections",
+      .tooltip = "Longest screen-space ray in metres. Beyond this the hit is discarded and the cone takes over.",
+      .min = 1.f,
+      .max = 500.f,
+      .format = "%.0f m",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_ssr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrRoughnessCutoff",
+      .binding = &falcom_wrv::g_refl_ssr_roughness_cutoff,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.55f,
+      .label = "SSR Roughness Cutoff",
+      .section = "WRV Reflections",
+      .tooltip = "Tuned roughness above which no screen-space ray is traced; those surfaces are cone-only.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_ssr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrRoughnessFade",
+      .binding = &falcom_wrv::g_refl_ssr_roughness_fade,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.20f,
+      .label = "SSR Roughness Fade",
+      .section = "WRV Reflections",
+      .tooltip = "Width of the fade from the screen-space hit to the cone above SSR Roughness Cutoff.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_ssr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrRaysPerQuad",
+      .binding = &falcom_wrv::g_refl_ssr_rays_per_quad,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "SSR Rays per Quad",
+      .section = "WRV Reflections",
+      .tooltip = "Rays traced for a glossy 2x2 pixel quad; the rest of the quad reuses that ray's result. Mirror pixels "
+                 "always get one ray each.",
+      .labels = {"1", "2", "4"},
+      .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_ssr_row_enabled();
+      },
+  });
+  // M3.3: the temporal variance mask written by the DNSR temporal resolve drives the extra rays here.
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrVarianceGuided",
+      .binding = &falcom_wrv::g_refl_ssr_variance_guided,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "SSR Variance-Guided Rays",
+      .section = "WRV Reflections",
+      .tooltip = "Lets a pixel whose tile had high temporal variance last frame shoot its own ray instead of taking a "
+                 "copied one. Needs Denoiser = DNSR.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_ssr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrVarianceThreshold",
+      .binding = &falcom_wrv::g_refl_ssr_variance_threshold,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.002f,
+      .label = "SSR Variance Threshold",
+      .section = "WRV Reflections",
+      .tooltip = "Luminance change between the history and the resolved sample above which the pixel is marked noisy "
+                 "for next frame's variance-guided rays.",
+      .min = 0.f,
+      .max = 0.05f,
+      .format = "%.4f",
+      .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_ssr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrEdgeFade",
+      .binding = &falcom_wrv::g_refl_ssr_edge_fade,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.10f,
+      .label = "SSR Edge Fade",
+      .section = "WRV Reflections",
+      .tooltip = "Width of the fade where a screen-space hit approaches the screen border, in fractions of the screen.",
+      .min = 0.f,
+      .max = 0.5f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_ssr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrGrazingStart",
+      .binding = &falcom_wrv::g_refl_ssr_grazing_start,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.65f,
+      .label = "SSR Grazing Fade Start",
+      .section = "WRV Reflections",
+      .tooltip = "N dot V at which the fade for rays heading back toward the camera starts.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_ssr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrGrazingEnd",
+      .binding = &falcom_wrv::g_refl_ssr_grazing_end,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.92f,
+      .label = "SSR Grazing Fade End",
+      .section = "WRV Reflections",
+      .tooltip = "N dot V at which the screen-space hit is fully faded out toward the cone.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_ssr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrConfidenceStrength",
+      .binding = &falcom_wrv::g_refl_ssr_confidence_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "SSR Confidence Strength",
+      .section = "WRV Reflections",
+      .tooltip = "Biases the hand-off between the screen-space hit and the cone. 0 is cone-only, above 1 trusts weak "
+                 "screen-space hits sooner.",
+      .min = 0.f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_ssr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflTemporalStrength",
+      .binding = &falcom_wrv::g_refl_temporal_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.95f,
+      .label = "Temporal Strength",
+      .section = "WRV Reflections",
+      .tooltip = "History weight of the reflection denoiser: higher is smoother and ghosts more.",
+      .min = 0.f,
+      .max = 0.99f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflTemporalClamp",
+      .binding = &falcom_wrv::g_refl_temporal_clamp,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Temporal Clamp",
+      .section = "WRV Reflections",
+      .tooltip = "Neighbourhood clamp width in standard deviations: wider accepts more history and ghosts more.",
+      .min = 0.5f,
+      .max = 3.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflMirrorSharpness",
+      .binding = &falcom_wrv::g_refl_mirror_sharpness,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Mirror Sharpness",
+      .section = "WRV Reflections",
+      .tooltip = "Removes the spatial and temporal filtering as roughness approaches 0, keeping mirrors sharp.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflDenoiser",
+      .binding = &falcom_wrv::g_refl_denoiser,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Denoiser",
+      .section = "WRV Reflections",
+      .tooltip = "DNSR runs the AMD reflection denoiser (spatial, temporal, blur) at trace resolution before the guided "
+                 "upsample. Simple keeps the earlier upsample-then-temporal filter. Off composites the raw trace "
+                 "straight to the upsample.",
+      .labels = {"Simple", "DNSR", "Off"},
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflHitReprojection",
+      .binding = &falcom_wrv::g_refl_hit_reprojection,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Hit-Distance Reprojection",
+      .section = "WRV Reflections",
+      .tooltip = "Reprojects DNSR history with the traced ray length and the previous frame's view-projection, so "
+                 "reflections on and off the screen stay parallax-correct. Off uses the game's motion vectors.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible, wrv_dnsr_row_enabled]() {
+        return wrv_visible() && wrv_dnsr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSpatialRadius",
+      .binding = &falcom_wrv::g_refl_spatial_radius,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Spatial Radius",
+      .section = "WRV Reflections",
+      .tooltip = "DNSR spatial resolve radius: 0 copies the center texel, 3 is AMD's full 15-tap Halton set.",
+      .min = 0.f,
+      .max = 3.f,
+      .format = "%d",
+      .is_visible = [wrv_visible, wrv_dnsr_row_enabled]() {
+        return wrv_visible() && wrv_dnsr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflBlurPass",
+      .binding = &falcom_wrv::g_refl_blur_pass,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Blur Pass",
+      .section = "WRV Reflections",
+      .tooltip = "Final DNSR 5x5 roughness-aware blur. Off resolves the temporally denoised result directly.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible, wrv_dnsr_row_enabled]() {
+        return wrv_visible() && wrv_dnsr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflApplyWater",
+      .binding = &falcom_wrv::g_refl_apply_water,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Apply to Water",
+      .section = "WRV Reflections",
+      .tooltip = "Replaces the game's water SSR march and temporal lerp on water pixels with the WRV trace, using that "
+                 "draw's own depth and normals. Off leaves the water SSR shaders bit-identical.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+        return wrv_visible() && wrv_refl_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflWaterIntensity",
+      .binding = &falcom_wrv::g_refl_water_intensity,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Water Reflection Intensity",
+      .section = "WRV Reflections",
+      .tooltip = "Scales the traced reflected light the water SSR shaders emit for water pixels.",
+      .min = 0.f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_water_row_enabled]() {
+        return wrv_visible() && wrv_water_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflWaterRoughness",
+      .binding = &falcom_wrv::g_refl_water_roughness,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Water Roughness",
+      .section = "WRV Reflections",
+      .tooltip = "Mirror forces a perfect mirror. Game uses the game's own water roughness term from the march's "
+                 "material buffer (Sora 2nd water is already a mirror). Custom uses the slider below.",
+      .labels = {"Mirror", "Game", "Custom"},
+      .is_visible = [wrv_visible, wrv_water_row_enabled]() {
+        return wrv_visible() && wrv_water_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflWaterRoughnessValue",
+      .binding = &falcom_wrv::g_refl_water_roughness_value,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.1f,
+      .label = "Water Roughness Value",
+      .section = "WRV Reflections",
+      .tooltip = "Water roughness used by the Custom mode. 0 is a mirror; the range stays narrow because water is "
+                 "smooth.",
+      .min = 0.f,
+      .max = 0.3f,
+      .format = "%.3f",
+      .is_visible = [wrv_visible, wrv_water_custom_row_enabled]() {
+        return wrv_visible() && wrv_water_custom_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflWaterConfidence",
+      .binding = &falcom_wrv::g_refl_water_confidence,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Water Confidence",
+      .section = "WRV Reflections",
+      .tooltip = "Alpha the water trace writes downstream. Below 1 the game's own water march and history keep the "
+                 "rest.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_water_row_enabled]() {
+        return wrv_visible() && wrv_water_row_enabled();
+      },
+  });
+  falcom_world::Use(DLL_PROCESS_ATTACH, IsSora2nd());
+  falcom_ui::Use(DLL_PROCESS_ATTACH, &settings);
+  falcom_world::bvh::SyncBvhSettings();
+  renodx::mods::shader::Use(DLL_PROCESS_ATTACH, custom_shaders, &shader_injection);
+  renodx::utils::pipeline::RegisterOnInitCallback(OnInitPipelineCapture);
+  renodx::utils::pipeline::RegisterOnInitCallback(falcom_extended_shadows::OnInitPipeline);
+  // WRV M0: classify vertex/pixel shaders once at creation so the draw census is a table lookup.
+  renodx::utils::pipeline::RegisterOnInitCallback(falcom_wrv::OnInitPipeline);
+  // A74 M1.6: utils::pipeline only accepts callbacks once mods::shader::Use has attached it.
+  if (falcom_world::g_state.supported && (falcom_world::HookOffMask() & 128u) == 0u) {
+    renodx::utils::pipeline::RegisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
+    renodx::utils::command_action::RegisterCallback(
+        falcom_world::rt12::ForwardEnvDrawCallback{},
+        {.shader_hash = 0u,
+         .command_types = renodx::utils::command_action::COMMAND_TYPE_DRAW | renodx::utils::command_action::COMMAND_TYPE_DRAW_INDEXED});
+  }
+  return TRUE;
+}
+
+static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_reserved) {
+  // Process termination tears the device down with us: restoring here would make COM/DXGI calls into a dying device.
+  if (lpv_reserved == nullptr) falcom_frame_queue::Restore();
+  s_watchdogStop.store(true);
+  if (s_watchdogThread.joinable()) s_watchdogThread.join();
+  reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
+  reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
+  reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_framegen::passthrough::OnGameFramePresent);
+  reshade::unregister_event<reshade::addon_event::present>(OnPresent);
+  reshade::unregister_event<reshade::addon_event::reshade_present>(falcom_framegen::passthrough::OnReShadePresent);
+  reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(falcom_framegen::passthrough::OnReShadeOpenOverlay);
+  reshade::unregister_event<reshade::addon_event::map_buffer_region>(OnKaiHeroMapBuffer);
+  reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(OnKaiHeroUnmapBuffer);
+  reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(OnBindDescriptorTables);
+  reshade::unregister_event<reshade::addon_event::push_descriptors>(OnPushDescriptorsCapture);
+  reshade::unregister_event<reshade::addon_event::reset_command_list>(ResetRtxdiSceneBinding);
+  reshade::unregister_event<reshade::addon_event::destroy_command_list>(ResetRtxdiSceneBinding);
+  reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargetsRCAS);
+  reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
+  reshade::unregister_event<reshade::addon_event::destroy_resource_view>(OnDestroyResourceView);
+  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipelineCapture);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_framegen::census::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_extended_shadows::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_extended_shadows::OnDrawIndexed);
+  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_extended_shadows::OnDrawOrDispatchIndirect);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_extended_shadows::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_extended_shadows::OnDestroyPipeline);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_extended_shadows::OnDestroyDevice);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
+  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_wrv::OnDrawOrDispatchIndirect);
+  reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
+  if (IsKai()) {
+    reshade::unregister_event<reshade::addon_event::draw>(OnDrawKaiSsgiMiniRender);
+    reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexedKaiSsgiMiniRender);
+  }
+  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_wrv::backend::OnDrawOrDispatchIndirect);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::backend::OnDestroyDevice);
+  reshade::unregister_event<reshade::addon_event::reshade_overlay>(OnWrvProfilerOverlay);
+  // WRV M1.2: the loader lock is held here, so this only stops the capture worker and never joins one that is
+  // mid-WIC or mid-filesystem. The destroy_device handler is unregistered just above, so on this path it cannot
+  // run: a detached worker finishes its queue and exits on its own.
+  falcom_wrv::capture::OnDetach();
+  reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
+  reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
+  reshade::unregister_event<reshade::addon_event::update_buffer_region>(falcom_framegen::camera::OnUpdateBufferRegion);
+  reshade::unregister_addon(h_module);
+  falcom_world::Use(DLL_PROCESS_DETACH, IsSora2nd());
+  falcom_ui::Use(DLL_PROCESS_DETACH, &settings);
+  renodx::utils::pipeline::UnregisterOnInitCallback(OnInitPipelineCapture);
+  renodx::utils::pipeline::UnregisterOnInitCallback(falcom_extended_shadows::OnInitPipeline);
+  renodx::utils::pipeline::UnregisterOnInitCallback(falcom_wrv::OnInitPipeline);
+  renodx::utils::pipeline::UnregisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
+  renodx::utils::command_action::Unregister(falcom_world::rt12::ForwardEnvDrawCallback{});
+  renodx::mods::shader::Use(DLL_PROCESS_DETACH, custom_shaders, &shader_injection);
+}
+
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH:
-      if (!reshade::register_addon(h_module)) return FALSE;
-      reshade::get_config_value(nullptr, renodx::utils::settings::global_name.c_str(), "FrameworkCompatibility", falcom_framework_compat::isolate_pipeline_layout);
-      reshade::log::message(reshade::log::level::info,
-                            falcom_framework_compat::isolate_pipeline_layout
-                                ? "[Falcom Engine+] Framework compatibility enabled for this session."
-                                : "[Falcom Engine+] Framework compatibility disabled for this session.");
-      renodx::utils::settings::use_presets = false;
-      renodx::mods::shader::force_pipeline_cloning = true;
-      renodx::mods::shader::allow_multiple_push_constants = true;
-      renodx::mods::shader::expected_constant_buffer_index = 13;
-      renodx::mods::shader::expected_constant_buffer_space = 0;
-      renodx::utils::state::use_snapshot = true;
-      reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
-      reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
-      reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
-      reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
-      reshade::register_event<reshade::addon_event::present>(falcom_framegen::passthrough::OnGameFramePresent);
-      reshade::register_event<reshade::addon_event::present>(OnPresent);
-      reshade::register_event<reshade::addon_event::reshade_present>(falcom_framegen::passthrough::OnReShadePresent);
-      reshade::register_event<reshade::addon_event::reshade_open_overlay>(falcom_framegen::passthrough::OnReShadeOpenOverlay);
-      reshade::register_event<reshade::addon_event::map_buffer_region>(OnKaiHeroMapBuffer);
-      reshade::register_event<reshade::addon_event::unmap_buffer_region>(OnKaiHeroUnmapBuffer);
-      reshade::register_event<reshade::addon_event::bind_descriptor_tables>(OnBindDescriptorTables);
-      reshade::register_event<reshade::addon_event::push_descriptors>(OnPushDescriptorsCapture);
-      reshade::register_event<reshade::addon_event::reset_command_list>(ResetRtxdiSceneBinding);
-      reshade::register_event<reshade::addon_event::destroy_command_list>(ResetRtxdiSceneBinding);
-      reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargetsRCAS);
-      reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
-      reshade::register_event<reshade::addon_event::destroy_resource_view>(OnDestroyResourceView);
-      reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipelineCapture);
-      reshade::register_event<reshade::addon_event::draw>(falcom_framegen::census::OnDraw);
-      reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
-      reshade::register_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
-      reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
-      reshade::register_event<reshade::addon_event::draw>(falcom_extended_shadows::OnDraw);
-      reshade::register_event<reshade::addon_event::draw_indexed>(falcom_extended_shadows::OnDrawIndexed);
-      reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_extended_shadows::OnDrawOrDispatchIndirect);
-      reshade::register_event<reshade::addon_event::present>(falcom_extended_shadows::OnPresent);
-      reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_extended_shadows::OnDestroyPipeline);
-      reshade::register_event<reshade::addon_event::destroy_device>(falcom_extended_shadows::OnDestroyDevice);
-      // WRV M0: the census reads the lighting depth SRV at the game-specific register (t4 Sora, t3 Kai).
-      falcom_wrv::SetLightingDepthRegister(IsKai() ? kLightingDepthRegisterKai : kLightingDepthRegister);
-      reshade::register_event<reshade::addon_event::draw>(falcom_wrv::OnDraw);
-      reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
-      reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_wrv::OnDrawOrDispatchIndirect);
-      reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
-      // WRV M1 runs on Kai, Sora 2nd and Sora 1st: the backend owns every WRV GPU resource, selects the executable's
-      // G-buffer decode by profile, and releases all of it when Quality is Off.
-      falcom_wrv::backend::SetGameProfile(
-          (IsKai() ? falcom_wrv::WrvGameProfile::Kai
-                   : (IsSora2nd() ? falcom_wrv::WrvGameProfile::Sora2nd
-                                  : (IsSora1st() ? falcom_wrv::WrvGameProfile::Sora1st
-                                                 : falcom_wrv::WrvGameProfile::Unsupported))));
-      // M2.6 foliage exclusion: the entries that mark a draw as foliage also decide which casters the voxelizer skips, so
-      // the WRV set is derived from this list instead of a second copy of the hashes.
-      {
-        std::unordered_set<uint32_t> foliage_pixel_shaders;
-        for (const auto& [crc32, shader] : custom_shaders) {
-          const auto* on_draw = shader.on_draw.target<bool (*)(reshade::api::command_list*)>();
-          if (on_draw != nullptr && *on_draw == &OnBeforeFoliageDraw) foliage_pixel_shaders.insert(crc32);
-        }
-        falcom_wrv::backend::SetFoliagePixelShaders(foliage_pixel_shaders);
-      }
-      falcom_wrv::backend::SetShaderFlagTargets({
-          .enabled = &shader_injection.wrv_enabled,
-          .debug_view = &shader_injection.wrv_debug_view,
-          .debug_bound = &shader_injection.wrv_debug_bound,
-          .gi_bound = &shader_injection.wrv_gi_bound,
-          .ao_bound = &shader_injection.wrv_ao_bound,
-          .ao_mode = &shader_injection.wrv_ao_mode,
-          .gi_intensity = &shader_injection.wrv_gi_intensity,
-          .char_gi_strength = &shader_injection.wrv_char_gi_strength,
-          .char_ambient_replace = &shader_injection.wrv_char_ambient_replace,
-          .char_ao = &shader_injection.wrv_char_ao,
-          .ao_strength = &shader_injection.wrv_ao_strength,
-          .ao_sky_weight = &shader_injection.wrv_ao_sky_weight,
-          .probe_replace = &shader_injection.wrv_probe_replace,
-          .fill_replace = &shader_injection.wrv_fill_replace,
-          .max_reach = &shader_injection.wrv_max_reach_m,
-          .ao_foliage_value = &shader_injection.wrv_ao_foliage_value,
-          .spec_bound = &shader_injection.wrv_spec_bound,
-          .refl_intensity = &shader_injection.wrv_refl_intensity,
-          .water_bound = &shader_injection.wrv_water_bound,
-      });
-      // WRV M2 temporal inputs: the validated RTV4 motion view plus the add-on's loading-wipe and resize guards. The
-      // provider runs inside the lighting draw hook, where ListenMotion's decisive inputs (UpdateRtMotion) are valid.
-      falcom_wrv::backend::SetTemporalInputProvider(
-          [](reshade::api::device* device) -> falcom_wrv::backend::WrvTemporalInputs {
-            auto* dd = device != nullptr ? device->get_private_data<DeviceData>() : nullptr;
-            if (dd == nullptr) return {};
-            const bool motion_ok = UpdateRtMotion(device, dd, true);
-            // WRV's own IS-FAST toggles load the shared volume independently of the global IS-FAST master toggle.
-            const bool isfast_wanted =
-                (falcom_wrv::AoActive() && falcom_wrv::g_ao_isfast >= 0.5f)
-                || (falcom_wrv::GiActive() && falcom_wrv::g_gi_temporal >= 0.5f
-                    && falcom_wrv::g_gi_sh_isfast >= 0.5f);
-            if (isfast_wanted) LoadISFASTNoiseTexture(device, dd);
-            return {
-                .motion = motion_ok ? dd->mb_rtv4_owned_srv : reshade::api::resource_view{0u},
-                .isfast_noise = (isfast_wanted && dd->isfast_noise_srv.handle != 0u)
-                    ? dd->isfast_noise_srv
-                    : reshade::api::resource_view{0u},
-                .frame = dd->frame_index,
-                .guard = dd->dyncube_loadingWipePending || dd->frame_index < dd->resize_guard_until_frame,
-                .pt_refl_active = PtReflectionOverride(),
-            };
-          });
-      reshade::register_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
-      reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
-      // WRV M2.7a: the Kai SSGI mini-render geometry is skipped from these; on other games the latch is never set.
-      if (IsKai()) {
-        reshade::register_event<reshade::addon_event::draw>(OnDrawKaiSsgiMiniRender);
-        reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexedKaiSsgiMiniRender);
-      }
-      reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
-          falcom_wrv::backend::OnDrawOrDispatchIndirect);
-      // The backend publishes the runtime stats the M0 snapshot copies, so its present hook must run first: ReShade
-      // dispatches present subscribers in registration order.
-      reshade::register_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
-      reshade::register_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
-      reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
-      reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
-      reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::backend::OnDestroyDevice);
-      // M2.10: the WRV Profiler window draws on the GUI layer so it stays visible with the ReShade menu closed.
-      reshade::register_event<reshade::addon_event::reshade_overlay>(OnWrvProfilerOverlay);
-      // HUD shaders: the companion's "hud" entries (games/falcomengine/addon.cpp).
-      if (IsKai()) {
-        falcom_framegen::camera::g_state.prev_view_proj_register = 85;
-        falcom_framegen::inputs::g_hud_pixel_shaders = {0x8C8333BFu, 0xB3719CBFu, 0x2E4EC8C5u};
-      } else if (IsSora2nd()) {
-        falcom_framegen::camera::g_state.prev_view_proj_register = 75;
-        falcom_framegen::inputs::g_hud_pixel_shaders = {0x31FE6C05u, 0xDCC360B5u, 0u};
-      } else if (IsSora1st()) {
-        falcom_framegen::camera::g_state.prev_view_proj_register = 74;
-        falcom_framegen::inputs::g_hud_pixel_shaders = {0x31FE6C05u, 0xDCC360B5u, 0u};
-      }
-      reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
-      reshade::register_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
-      reshade::register_event<reshade::addon_event::update_buffer_region>(falcom_framegen::camera::OnUpdateBufferRegion);
-      break;
+      return OnProcessAttach(h_module);
     case DLL_PROCESS_DETACH:
-      // Process termination tears the device down with us: restoring here would make COM/DXGI calls into a dying device.
-      if (lpv_reserved == nullptr) falcom_frame_queue::Restore();
-      s_watchdogStop.store(true);
-      if (s_watchdogThread.joinable()) s_watchdogThread.join();
-      reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
-      reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
-      reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
-      reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
-      reshade::unregister_event<reshade::addon_event::present>(falcom_framegen::passthrough::OnGameFramePresent);
-      reshade::unregister_event<reshade::addon_event::present>(OnPresent);
-      reshade::unregister_event<reshade::addon_event::reshade_present>(falcom_framegen::passthrough::OnReShadePresent);
-      reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(falcom_framegen::passthrough::OnReShadeOpenOverlay);
-      reshade::unregister_event<reshade::addon_event::map_buffer_region>(OnKaiHeroMapBuffer);
-      reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(OnKaiHeroUnmapBuffer);
-      reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(OnBindDescriptorTables);
-      reshade::unregister_event<reshade::addon_event::push_descriptors>(OnPushDescriptorsCapture);
-      reshade::unregister_event<reshade::addon_event::reset_command_list>(ResetRtxdiSceneBinding);
-      reshade::unregister_event<reshade::addon_event::destroy_command_list>(ResetRtxdiSceneBinding);
-      reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargetsRCAS);
-      reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
-      reshade::unregister_event<reshade::addon_event::destroy_resource_view>(OnDestroyResourceView);
-      reshade::unregister_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipelineCapture);
-      reshade::unregister_event<reshade::addon_event::draw>(falcom_framegen::census::OnDraw);
-      reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
-      reshade::unregister_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
-      reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
-      reshade::unregister_event<reshade::addon_event::draw>(falcom_extended_shadows::OnDraw);
-      reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_extended_shadows::OnDrawIndexed);
-      reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_extended_shadows::OnDrawOrDispatchIndirect);
-      reshade::unregister_event<reshade::addon_event::present>(falcom_extended_shadows::OnPresent);
-      reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_extended_shadows::OnDestroyPipeline);
-      reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_extended_shadows::OnDestroyDevice);
-      reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::OnDraw);
-      reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
-      reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_wrv::OnDrawOrDispatchIndirect);
-      reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
-      reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
-      reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
-      reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
-      reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
-      reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
-      reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
-      if (IsKai()) {
-        reshade::unregister_event<reshade::addon_event::draw>(OnDrawKaiSsgiMiniRender);
-        reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexedKaiSsgiMiniRender);
-      }
-      reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
-          falcom_wrv::backend::OnDrawOrDispatchIndirect);
-      reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::backend::OnDestroyDevice);
-      reshade::unregister_event<reshade::addon_event::reshade_overlay>(OnWrvProfilerOverlay);
-      // WRV M1.2: the loader lock is held here, so this only stops the capture worker and never joins one that is
-      // mid-WIC or mid-filesystem. The destroy_device handler is unregistered just above, so on this path it cannot
-      // run: a detached worker finishes its queue and exits on its own.
-      falcom_wrv::capture::OnDetach();
-      reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
-      reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
-      reshade::unregister_event<reshade::addon_event::update_buffer_region>(falcom_framegen::camera::OnUpdateBufferRegion);
-      reshade::unregister_addon(h_module);
+      OnProcessDetach(h_module, lpv_reserved);
       break;
-  }
-  if (fdw_reason == DLL_PROCESS_ATTACH) {
-    falcom_world::AddSvgfRows(&settings, IsAdvancedSettingsMode, IsAdvancedSettingsMode, {.prefix = "Gtvbao", .temporal_section = "GTVBAO Temporal Accumulation", .temporal_enabled_tooltip = "Reprojects the previous frame's GTVBAO AO with the game motion (RTV4 target) and blends it in after validation (SVGF). Runs on Sora 1st, Sora 2nd and Kai only; off while Deferred Dispatch is On. Resets on camera cuts, frame gaps and parameter changes.", .temporal_enabled = &g_gtvbao_temporal_enabled, .full_res_denoise = &g_gtvbao_full_res_denoise, .history_weight = &g_gtvbao_history_weight, .depth_rejection = &g_gtvbao_depth_rejection, .normal_rejection = &g_gtvbao_normal_rejection, .spatial_section = "GTVBAO Spatial Filter", .spatial_enabled_tooltip = "Denoises the GTVBAO AO with the SVGF a-trous filter (depth, normal and AO edge stops). Off = no filter.", .spatial_enabled = &g_gtvbao_svgf_spatial_enabled, .iterations = &g_gtvbao_svgf_iterations, .luminance_edge_stop = &g_gtvbao_svgf_luminance_edge_stop, .depth_sigma = &g_gtvbao_svgf_depth_sigma, .normal_power = &g_gtvbao_svgf_normal_power, .half_res_iterations = &g_gtvbao_svgf_half_res_iterations, .history_length = &g_gtvbao_svgf_history_length, .radius_scale = &g_gtvbao_svgf_radius_scale, .half_res_radius_scale = &g_gtvbao_svgf_half_res_radius_scale, .default_temporal_enabled = 0.f, .default_full_res_denoise = 0.f, .default_history_weight = 0.8f, .default_history_length = 128.f, .default_depth_rejection = 0.200f, .default_normal_rejection = 0.f, .default_spatial_enabled = 1.f, .default_iterations = 1.f, .default_half_res_iterations = 1.f, .default_luminance_edge_stop = 16.f, .default_depth_sigma = 0.10f});
-    falcom_world::AddSvgfRows(&settings, []() { return CortaoSelected() && IsAdvancedSettingsMode(); }, IsAdvancedSettingsMode,
-        {.prefix = "Cortao", .temporal_section = "CORTAO Temporal Accumulation",
-         .temporal_enabled_tooltip = "Reprojects the previous frame's CORTAO AO with the game motion (RTV4 target) and blends it in after depth and normal validation (SVGF reprojection only). CORTAO relies on external temporal filtering (README \"Filtering\"). Needs Temporal Noise On to converge. Off while Deferred Dispatch is On or DLSS Ray Reconstruction owns denoising. Resets on camera cuts, frame gaps, resizes and parameter changes.",
-         .temporal_enabled = &g_cortao_temporal_enabled, .full_res_denoise = nullptr,
-         .history_weight = &g_cortao_history_weight, .depth_rejection = &g_cortao_depth_rejection,
-         .normal_rejection = &g_cortao_normal_rejection, .spatial_section = nullptr, .spatial_enabled_tooltip = nullptr,
-         .spatial_enabled = nullptr, .iterations = nullptr, .luminance_edge_stop = nullptr,
-         .history_length = &g_cortao_history_length,
-         .default_temporal_enabled = 0.f, .default_history_weight = 0.8f, .default_history_length = 128.f,
-         .default_depth_rejection = 0.2f, .default_normal_rejection = 0.f});
-    falcom_world::AddSvgfRows(&settings, []() { return VbgiRowVisible(); }, IsAdvancedSettingsMode, {.prefix = "Vbgi", .temporal_section = "GTVBGI Temporal Accumulation", .temporal_enabled_tooltip = "Reprojects the previous frame's GTVBGI with the game motion and blends it in after validation. Runs only with inline dispatch.", .temporal_enabled = &g_vbgi_temporal_enabled, .full_res_denoise = &g_vbgi_full_res_denoise, .temporal_far_only = &g_vbgi_temporal_far_only, .history_weight = &g_vbgi_history_weight, .depth_rejection = &g_vbgi_depth_rejection, .normal_rejection = &g_vbgi_normal_rejection, .spatial_section = "GTVBGI Spatial Filter", .spatial_enabled_tooltip = "Denoises the final GTVBGI output with edge-aware weights (depth plane and normal). Off = no filter.", .spatial_enabled = &g_vbgi_spatial_enabled, .iterations = &g_vbgi_svgf_iterations, .luminance_edge_stop = &g_vbgi_svgf_luminance_edge_stop, .depth_sigma = &g_vbgi_svgf_depth_sigma, .normal_power = &g_vbgi_svgf_normal_power, .history_length = &g_vbgi_svgf_history_length, .radius_scale = &g_vbgi_svgf_radius_scale, .default_temporal_enabled = 1.f, .default_temporal_far_only = 1.f, .default_history_weight = 0.99f, .default_history_length = 128.f, .default_depth_rejection = 0.2f, .default_normal_rejection = 0.f, .default_spatial_enabled = 1.f, .default_iterations = 5.f, .default_luminance_edge_stop = 16.f, .default_depth_sigma = 8.f, .default_normal_power = 128.f, .default_radius_scale = 4.f});
-    falcom_world::AddSettings(&settings, IsSora2nd(), IsAdvancedSettingsMode);
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenPresenter",
-        .binding = &falcom_framegen::passthrough::g_framegen_mode,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Frame generation",
-        .section = "Frame Generation",
-        .tooltip = "Off = the game presents as usual. Presenter only = the final frame is presented through the add-on's own "
-                   "D3D12 swapchain without generated frames (test). DLSS Frame Generation = NVIDIA DLSS-G through Streamline "
-                   "(RTX 40/50). FSR Frame Generation = AMD FidelityFX frame generation (any DX12 GPU). Either falls back to "
-                   "the presenter when unavailable; required files are listed below. SDR and HDR10 only.",
-        .labels = {"Off", "Presenter only (test)", "DLSS Frame Generation", "FSR Frame Generation"},
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenDlssgMultiplier",
-        .binding = &falcom_framegen::passthrough::g_dlssg_multiplier,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "DLSS-G multiplier",
-        .section = "Frame Generation",
-        .tooltip = "Generated frames per rendered frame, clamped to what Streamline reports for this GPU. RTX 50: native. "
-                   "RTX 40: up to 6x and Dynamic through the in-memory unlock (2x if it cannot apply; see the status). "
-                   "Dynamic: DLSS Multi Frame Generation's dynamic mode where supported, otherwise the highest multiplier.",
-        .labels = {"2x", "3x", "4x", "5x", "6x", "Dynamic"},
-        .is_visible = []() { return falcom_framegen::passthrough::DlssgRequested(); },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenDlssgDynamicTarget",
-        .binding = &falcom_framegen::passthrough::g_dlssg_dynamic_target,
-        .default_value = 0.f,
-        .label = "Dynamic MFG target FPS",
-        .section = "Frame Generation",
-        .tooltip = "Output frame rate Dynamic MFG aims for. 0 = the display's refresh rate.",
-        .max = 360.f,
-        .format = "%.0f",
-        .is_visible = []() {
-          return falcom_framegen::passthrough::DlssgRequested() && falcom_framegen::passthrough::g_dlssg_multiplier >= 4.5f;
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenRequiredFiles",
-        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
-        .can_reset = false,
-        .label = "Required files",
-        .section = "Frame Generation",
-        .on_draw = []() {
-          static const std::string dlss_files = [] {
-            std::string files = falcom_framegen::ToUtf8(falcom_framegen::STREAMLINE_INTERPOSER_FILE);
-            for (const wchar_t* plugin : falcom_framegen::STREAMLINE_PLUGIN_FILES) {
-              files += ", " + falcom_framegen::ToUtf8(plugin);
-            }
-            return files;
-          }();
-          static const std::string fsr_files = [] {
-            std::string files = falcom_framegen::ToUtf8(falcom_framegen::FFX_LOADER_FILE);
-            for (const wchar_t* provider : falcom_framegen::FFX_PROVIDER_FILES) {
-              files += ", " + falcom_framegen::ToUtf8(provider);
-            }
-            return files;
-          }();
-          ImGui::TextWrapped(
-              "Place these next to renodx-falcomengine-plus.addon64 (normally the game's .exe folder):");
-          if (falcom_framegen::passthrough::GpuAllowsDlssg()) {
-            ImGui::TextWrapped("DLSS Frame Generation: %s", dlss_files.c_str());
-          }
-          ImGui::TextWrapped(
-              "FSR Frame Generation: %s (FidelityFX SDK 2.4.0; serves FSR 3.1.6 and FSR 4)", fsr_files.c_str());
-          return false;
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenPresenterVsync",
-        .binding = &falcom_framegen::passthrough::g_presenter_vsync,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "Presenter VSync",
-        .section = "Frame Generation",
-        .tooltip = "On = the presenter waits for vertical blank (no tearing). Off = it presents immediately with tearing "
-                   "when the display allows it.",
-        .labels = {"Off", "On"},
-        .is_visible = []() {
-          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 0.5f;
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenPresenterView",
-        .binding = &falcom_framegen::passthrough::g_presenter_view,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Presenter view",
-        .section = "Frame Generation",
-        .tooltip = "Debug. Frame = the final frame (use this for play). HUD-less = the game's final pass replayed on the scene "
-                   "before the UI, also while frame generation runs: the UI and ReShade effects are missing by design, "
-                   "colors and brightness must match Frame. Frames whose final pass could not be replayed show Frame. It "
-                   "shows only while the ReShade overlay is closed, so opening the overlay always brings back the frame and "
-                   "this menu. Difference = |frame - HUD-less| x8: only the UI may light up; any lit world pixel is treated "
-                   "as UI by frame generation (a ghosting source).",
-        .labels = {"Frame", "HUD-less", "Difference"},
-        .is_visible = []() {
-          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 0.5f;
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenMotionDirection",
-        .binding = &falcom_framegen::passthrough::g_motion_reversed,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Motion vector direction",
-        .section = "Frame Generation",
-        .tooltip = "Debug. The direction of the game's motion vectors handed to DLSS-G and FSR FG. Pan the camera with frame "
-                   "generation on: the wrong direction smears and ghosts the whole picture, the right one is clean.",
-        .labels = {"Game", "Reversed"},
-        .is_visible = []() {
-          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 1.5f;
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenMotionJitter",
-        .binding = &falcom_framegen::passthrough::g_motion_jittered,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "Motion vector jitter",
-        .section = "Frame Generation",
-        .tooltip = "Debug. Whether the game's motion vectors include the camera jitter. Pan slowly with frame generation on: "
-                   "the wrong value shimmers and ghosts moving edges. FSR applies a change after switching the frame generation "
-                   "mode.",
-        .labels = {"Unjittered", "Jittered"},
-        .is_visible = []() {
-          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 1.5f;
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenDlssgUiRecomposition",
-        .binding = &falcom_framegen::passthrough::g_dlssg_ui_recomposition,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "DLSS-G UI recomposition",
-        .section = "Frame Generation",
-        .tooltip = "On = DLSS-G interpolates the scene without the UI and lays this frame's UI over generated frames (as FSR "
-                   "FG does): no UI ghosting. Costs one full-screen pass. Off = DLSS-G gets the HUD-less image only.",
-        .labels = {"Off", "On"},
-        .is_visible = []() {
-          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::DlssgRequested();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenSkipGamePresent",
-        .binding = &falcom_framegen::passthrough::g_skip_game_present,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "Skip hidden game present",
-        .section = "Frame Generation",
-        .tooltip = "On = while the presenter shows the frame, the game's own swapchain (hidden behind it) does not present, "
-                   "so only one swapchain presents: overlays like RivaTuner see the presenter only, and nothing hidden is "
-                   "composed. Off = the game presents as before (troubleshooting).",
-        .labels = {"Off", "On"},
-        .is_visible = []() {
-          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 0.5f;
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenSlotWait",
-        .binding = &falcom_framegen::passthrough::g_slot_wait_gpu,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Shared frame sync",
-        .section = "Frame Generation",
-        .tooltip = "CPU = the game's thread waits for the presenter before reusing a shared frame, and the game's GPU queue "
-                   "never waits on the presenter (default). GPU = the game's GPU queue waits instead (M12 behaviour), for "
-                   "comparison.",
-        .labels = {"CPU", "GPU"},
-        .is_visible = []() {
-          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 0.5f;
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenFsrAsync",
-        .binding = &falcom_framegen::passthrough::g_fsr_async,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "FSR FG async compute",
-        .section = "Frame Generation",
-        .tooltip = "Experimental. On = FSR frame generation runs on async compute where the driver allows it. Measure the "
-                   "frame rate with both; keep Off if it does not help or shows artifacts.",
-        .labels = {"Off", "On"},
-        .is_visible = []() {
-          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 2.5f;
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenHudlessInput",
-        .binding = &falcom_framegen::passthrough::g_hudless_input,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "HUD-less input",
-        .section = "Frame Generation",
-        .tooltip = "Debug. On = frame generation gets the HUD-less image (much less UI ghosting; costs a copy and a "
-                   "full-screen pass, plus the backend's UI handling). Off = no HUD-less input, to measure that cost.",
-        .labels = {"Off", "On"},
-        .is_visible = []() {
-          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 1.5f;
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenHudlessDirect",
-        .binding = &falcom_framegen::passthrough::g_hudless_direct,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "HUD-less capture",
-        .section = "Frame Generation",
-        .tooltip = "Direct = the game's final pass is replayed before the HUD is drawn (no full-screen scene copy, faster). "
-                   "Copy = the scene is copied before the HUD and the final pass replayed at present (previous method). "
-                   "Compare with Presenter view = Difference: only the UI may light up in both.",
-        .labels = {"Copy", "Direct"},
-        .is_visible = []() {
-          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_mode >= 1.5f;
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenDebugLog",
-        .binding = &falcom_framegen::passthrough::g_framegen_debug,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "Frame generation debug log",
-        .section = "Frame Generation",
-        .tooltip = "Records the last frame's draw trace and periodic summaries for the report, and shows Copy report, which "
-                   "copies everything (settings, status, draw trace, camera, DLSS-G, FSR FG, recent log) to the clipboard.",
-        .labels = {"Off", "On"},
-        .is_visible = []() { return IsAdvancedSettingsMode(); },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenCopyReport",
-        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
-        .can_reset = false,
-        .label = "Frame generation report",
-        .section = "Frame Generation",
-        .on_draw = []() {
-          if (ImGui::Button("Copy report")) {
-            falcom_framegen::report::CopyReportToClipboard(
-                (IsKai() ? "kai" : (IsSora2nd() ? "sora2nd" : (IsSora1st() ? "sora1st" : "other"))));
-          }
-          ImGui::SameLine();
-          ImGui::TextDisabled("Copies the full frame generation report to the clipboard.");
-          return false;
-        },
-        .is_visible = []() {
-          return IsAdvancedSettingsMode() && falcom_framegen::passthrough::g_framegen_debug >= 0.5f;
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "FrameGenStatus",
-        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
-        .can_reset = false,
-        .label = "Frame generation status",
-        .section = "Frame Generation",
-        .on_draw = []() {
-          auto& state = falcom_framegen::passthrough::g_state;
-          const falcom_framegen::passthrough::Status status = [&state]() {
-            const std::shared_lock lock(state.mutex);
-            return state.status;
-          }();
-          ImGui::Text("Game frame: %.2f ms (GPU: game %.2f ms, between frames %.2f ms)", status.game_frame_ms,
-                      status.game_gpu_ms, status.game_between_ms);
-          if (!IsAdvancedSettingsMode()) return false;
-          ImGui::Text("Presenter: %s", falcom_framegen::passthrough::ReasonName(status.reason));
-          ImGui::Text("Swapchain: %ux%u, format %u, color space %u", status.width, status.height,
-                      static_cast<uint32_t>(status.format), static_cast<uint32_t>(status.color_space));
-          ImGui::Text("Frames presented: %llu", static_cast<unsigned long long>(status.presented_frames));
-          ImGui::Text("Frame rate: %.1f real, %.1f output (presenter CPU %.2f ms/frame, slot wait %.2f ms)", status.real_fps,
-                      status.output_fps, status.present_cpu_ms, status.slot_wait_ms);
-          ImGui::Text("GPU (add-on): inputs %.2f, HUD-less %.2f, present work %.2f, presenter copy %.2f ms; presentation: %s "
-                      "(media 0x%08X / 0x%08X, stats 0x%08X)",
-                      status.gpu_span_ms[0], status.gpu_span_ms[1], status.gpu_span_ms[2], status.gpu_presenter_copy_ms,
-                      falcom_framegen::passthrough::CompositionModeName(status.composition_mode), status.media_query_hr,
-                      status.media_statistics_hr, status.frame_statistics_hr);
-          if (status.last_hr != 0u) {
-            ImGui::Text("Last failure: 0x%08X %s", status.last_hr, status.failure.c_str());
-          }
-          ImGui::Text("HUD-less replays: %llu, frames without final draw: %llu, frames without tonemap: %llu",
-                      static_cast<unsigned long long>(status.hudless_replays),
-                      static_cast<unsigned long long>(status.frames_without_final_draw),
-                      static_cast<unsigned long long>(status.frames_without_tonemap));
-          ImGui::Text("HUD-less replay: %s%s%s", status.replay_detail.c_str(),
-                      (status.last_replay_failure.empty() ? "" : ", last failure: "), status.last_replay_failure.c_str());
-          if (falcom_framegen::passthrough::g_presenter_view >= 0.5f) {
-            const char* const shown =
-                (status.difference_presented ? "Difference"
-                                             : (status.hudless_presented ? "HUD-less"
-                                                                         : "Frame (needs this frame's HUD-less image and a closed overlay)"));
-            ImGui::Text("Presenter view: %s", shown);
-          }
-          if (!status.compute_failure.empty()) {
-            ImGui::Text("Difference / UI layer failure: %s", status.compute_failure.c_str());
-          }
-          ImGui::Text("Depth: %ux%u format %u, motion: %ux%u format %u", status.depth_width, status.depth_height,
-                      static_cast<uint32_t>(status.depth_format), status.motion_width, status.motion_height,
-                      static_cast<uint32_t>(status.motion_format));
-          if (status.inputs_hr != 0u) {
-            ImGui::Text("Inputs failure: 0x%08X %s", status.inputs_hr, status.inputs_failure.c_str());
-          }
-          falcom_framegen::camera::Constants camera_constants;
-          uint64_t camera_promotions = 0u;
-          uint64_t camera_rejected = 0u;
-          uint64_t camera_lighting_binds = 0u;
-          const char* camera_reason = "";
-          {
-            const std::shared_lock camera_lock(falcom_framegen::camera::g_state.mutex);
-            camera_constants = falcom_framegen::camera::g_state.current;
-            camera_promotions = falcom_framegen::camera::g_state.promotions;
-            camera_rejected = falcom_framegen::camera::g_state.rejected;
-            camera_lighting_binds = falcom_framegen::camera::g_state.lighting_binds;
-            camera_reason = falcom_framegen::camera::g_state.last_reason;
-          }
-          ImGui::Text("Camera: near %.3f, far %.1f, fov %.1f deg, depth %s, jitter %.5f %.5f (promoted %llu, rejected %llu)",
-                      camera_constants.near_plane, camera_constants.far_plane, camera_constants.fov_y * 57.29578f,
-                      (camera_constants.depth_inverted ? "inverted" : "standard"), camera_constants.jitter_x_clip,
-                      camera_constants.jitter_y_clip, static_cast<unsigned long long>(camera_promotions),
-                      static_cast<unsigned long long>(camera_rejected));
-          ImGui::Text("Camera tracking: lighting binds %llu, last: %s", static_cast<unsigned long long>(camera_lighting_binds),
-                      camera_reason);
-          ImGui::Text("Depth source format: %u", static_cast<uint32_t>(status.depth_source_format));
-          ImGui::Text("DLSS-G: %s, last present %u frame(s), generated presents %llu, max generated %u, dynamic %s",
-                      falcom_framegen::passthrough::DlssgReasonName(status.dlssg_reason), status.dlssg_last_presented,
-                      static_cast<unsigned long long>(status.dlssg_generated_presents), status.dlssg_frames_max,
-                      (status.dlssg_dynamic_supported ? "yes" : "no"));
-          ImGui::Text("DLSS-G MFG: GPU architecture 0x%X, plug-in cap %s (max %u), provider %s %s, midpoint %s%s%s",
-                      status.mfg_architecture, falcom_framegen::mfg::PatchStateName(status.mfg_plugin),
-                      status.mfg_plugin_maximum + 1u, falcom_framegen::mfg::PatchStateName(status.mfg_provider),
-                      status.mfg_provider_version.c_str(), falcom_framegen::mfg::PatchStateName(status.mfg_midpoint),
-                      (status.mfg_hold.empty() ? "" : ", held at 2x: "), status.mfg_hold.c_str());
-          if (!status.mfg_midpoint_detail.empty()) {
-            ImGui::Text("DLSS-G midpoint fix: %s", status.mfg_midpoint_detail.c_str());
-          }
-          if (!status.dlssg_failure.empty() || status.dlssg_status_bits != 0u) {
-            ImGui::Text("DLSS-G failure: %s (result %d, status 0x%X)", status.dlssg_failure.c_str(), status.dlssg_last_result,
-                        status.dlssg_status_bits);
-          }
-          ImGui::Text("DLSS-G UI recomposition: %s",
-                      (status.ui_recomposition_applied
-                           ? (status.ui_tagged ? "on (tagged)" : "on (no UI layer this frame)")
-                           : "off"));
-          ImGui::Text("FSR FG: %s, dispatched %llu, failed %llu (first %u), configure %u, prepare %u",
-                      falcom_framegen::passthrough::FsrfgReasonName(status.fsrfg_reason),
-                      static_cast<unsigned long long>(status.fsrfg_dispatched), static_cast<unsigned long long>(status.fsrfg_failed),
-                      status.fsrfg_first_failure, status.fsrfg_configure_result, status.fsrfg_prepare_result);
-          if (!status.fsrfg_failure.empty()) {
-            ImGui::Text("FSR FG failure: %s", status.fsrfg_failure.c_str());
-          }
-          if (!status.fsrfg_swapchain_provider.empty() || !status.fsrfg_fg_provider.empty()) {
-            ImGui::Text("FSR FG providers: swapchain %s, frame generation %s",
-                        (status.fsrfg_swapchain_provider.empty() ? "?" : status.fsrfg_swapchain_provider.c_str()),
-                        (status.fsrfg_fg_provider.empty() ? "?" : status.fsrfg_fg_provider.c_str()));
-          }
-          if (!status.fsrfg_swapchain_versions.empty() || !status.fsrfg_fg_versions.empty()) {
-            ImGui::Text("FSR FG available: swapchain %s, frame generation %s",
-                        (status.fsrfg_swapchain_versions.empty() ? "?" : status.fsrfg_swapchain_versions.c_str()),
-                        (status.fsrfg_fg_versions.empty() ? "?" : status.fsrfg_fg_versions.c_str()));
-          }
-          return false;
-        },
-    });
-  }
-  if (fdw_reason == DLL_PROCESS_ATTACH) {
-    // Extended Shadows: M0 feasibility diagnostics and M1 cube shadow maps.
-    falcom_extended_shadows::g_cube_supported = IsSora1st() || IsSora2nd() || IsKai();
-    const auto extended_shadows_visible = []() { return IsSora1st() || IsSora2nd() || IsKai(); };
-    const auto extended_shadows_apply_visible = []() { return falcom_extended_shadows::g_cube_supported; };
-    const auto extended_shadows_char_visible = []() { return IsSora1st() || IsSora2nd() || IsKai(); };
-    const auto extended_shadows_diagnostics_on = []() { return falcom_extended_shadows::g_diag_enabled >= 0.5f; };
-    const auto extended_shadows_probe_on = []() {
-      return falcom_extended_shadows::g_diag_enabled >= 0.5f && falcom_extended_shadows::g_probe_enabled >= 0.5f;
-    };
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowDiagEnabled",
-        .binding = &falcom_extended_shadows::g_diag_enabled,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "Enable Diagnostics",
-        .section = "Extended Shadows",
-        .tooltip = "Measurement only. Groups the shadow-map draws by depth target, counts the G-buffer pass, reads the lamp "
-                   "buffers back without stalls and times the shadow passes. Off = no per-frame work, queries or readbacks.",
-        .labels = {"Off", "On"},
-        .is_visible = extended_shadows_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowProbeEnabled",
-        .binding = &falcom_extended_shadows::g_probe_enabled,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "Fan-out GS Timing Probe",
-        .section = "Extended Shadows",
-        .tooltip = "On odd frames, re-issues every light-view shadow draw with a cull-all geometry shader built from its own "
-                   "vertex shader (nothing is rasterized). Even frames are the baseline; the GPU time difference is the cost.",
-        .labels = {"Off", "On"},
-        .is_enabled = extended_shadows_diagnostics_on,
-        .is_visible = extended_shadows_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowProbeFanout",
-        .binding = &falcom_extended_shadows::g_probe_fanout,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "Probe Fan-out",
-        .section = "Extended Shadows",
-        .tooltip = "How many times each light-view draw is re-issued by the probe (6 = one cube map's faces).",
-        .min = 1.f,
-        .max = 6.f,
-        .format = "%d",
-        .is_enabled = extended_shadows_probe_on,
-        .is_visible = extended_shadows_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowProbeGroupLimit",
-        .binding = &falcom_extended_shadows::g_probe_group_limit,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Probe Group Limit",
-        .section = "Extended Shadows",
-        .tooltip = "Probe only shadow groups #0 to #N-1 in their order of first use this frame. 0 = all groups.",
-        .min = 0.f,
-        .max = 16.f,
-        .format = "%d",
-        .is_enabled = extended_shadows_probe_on,
-        .is_visible = extended_shadows_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowSceneTag",
-        .binding = &falcom_extended_shadows::g_scene_tag,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Scene Tag",
-        .section = "Extended Shadows",
-        .tooltip = "Written into the copied snapshot so interior and exterior readings can be told apart.",
-        .labels = std::vector<std::string>(falcom_extended_shadows::SCENE_TAG_NAMES.begin(),
-                                           falcom_extended_shadows::SCENE_TAG_NAMES.end()),
-        .is_visible = extended_shadows_visible,
-    });
-    // Extended Shadows M1: point-light cube shadow maps (independent of Enable Diagnostics).
-    const auto extended_shadows_cube_on = []() { return falcom_extended_shadows::g_cube_enabled >= 0.5f; };
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCubeEnabled",
-        .binding = &falcom_extended_shadows::g_cube_enabled,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Cube Shadow Maps",
-        .section = "Extended Shadows",
-        .tooltip = "Renders depth cube maps for up to Local Light Budget nearby point lights from the game's own shadow-caster draws (re-drawn "
-                   "once through a geometry shader). Point Light Shadows below applies them to the lighting. Off = "
-                   "no work.",
-        .labels = {"Off", "On"},
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCubeResolution",
-        .binding = &falcom_extended_shadows::g_cube_resolution,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "Cube Resolution",
-        .section = "Extended Shadows",
-        .tooltip = "Texels per cube face edge. Higher = sharper shadows and more video memory (two layers of six faces per "
-                   "light; the Telemetry panel shows the size in use and the total). Above 32 lights (Local Light Budget) the "
-                   "cube maps are built at no more than 512. A change rebuilds the cube maps once it has held for half a "
-                   "second; shadows refill as the game redraws its shadow maps.",
-        .labels = {"256", "512", "1024"},
-        .is_enabled = extended_shadows_cube_on,
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCubeLightBudget",
-        .binding = &falcom_extended_shadows::g_cube_light_budget,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 64.f,
-        .label = "Local Light Budget",
-        .section = "Extended Shadows",
-        .tooltip = "How many nearby point lights get a cube shadow map at once. Each light adds geometry-shader work to every "
-                   "re-drawn shadow caster and video memory (16 lights: 96 MiB at 512, 384 MiB at 1024; 32 lights: twice "
-                   "that). Above 32 lights Cube Resolution is capped at 512 (64 lights: 384 MiB), and a caster drawn into "
-                   "more than 32 lights is re-drawn a second time. A new light takes a free map, or the map of the light "
-                   "farthest beyond "
-                   "its radius (in view or not) when it is at least 5 units nearer; lights out of view keep their maps until "
-                   "then, and a moving light's map is freed soon after it leaves. A change rebuilds the cube maps once it has "
-                   "held for half a second.",
-        .min = 1.f,
-        .max = static_cast<float>(falcom_extended_shadows::MAX_CUBE_LIGHTS),
-        .format = "%d",
-        .is_enabled = extended_shadows_cube_on,
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCubeLightClearance",
-        .binding = &falcom_extended_shadows::g_cube_light_clearance,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.35f,
-        .label = "Light Clearance",
-        .section = "Extended Shadows",
-        .tooltip = "Clearance distance in world units around each light: casters inside the near-plane clearance cube are clipped "
-                   "in hardware and surfaces inside the clearance sphere stay lit, so the lamp's own bulb, glass and housing do "
-                   "not shadow its light. A change rebuilds the cube maps once it has held for half a second.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = extended_shadows_cube_on,
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCubeStaticReissue",
-        .binding = &falcom_extended_shadows::g_cube_static_reissue,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "Static Caster Refresh",
-        .section = "Extended Shadows",
-        .tooltip = "How the game's static shadow maps feed each light's static cube faces. Capture Once: each draw is captured "
-                   "into a visible slot once and never re-captured. Auto (Per-Draw Cache): per-draw cache + per-frame "
-                   "amortization budget + coarse camera-pose refresh for indirect G-buffer chunks (0 static draws on steady "
-                   "frames). Every Frame: every frame they are drawn. Takes effect at once; casters already captured stay.",
-        .labels = std::vector<std::string>(falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.begin(),
-                                           falcom_extended_shadows::CUBE_STATIC_REISSUE_NAMES.end()),
-        .is_enabled = extended_shadows_cube_on,
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCubeGBufferStatic",
-        .binding = &falcom_extended_shadows::g_cube_gbuffer_static,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Capture G-Buffer Static Casters",
-        .section = "Extended Shadows",
-        .tooltip = "Also captures opaque rigid environment walls, floors and props from the camera G-buffer pass (direct and "
-                   "indirect draws) into the static cube layer, fixing point-light leaks through interior geometry omitted "
-                   "from the game's shadow passes. Cached per draw and amortized across frames (zero steady-state cost).",
-        .labels = {"Off", "On"},
-        .is_enabled = extended_shadows_cube_on,
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowLightReadback",
-        .binding = &falcom_extended_shadows::g_light_readback,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 3.f,
-        .label = "Light Readback",
-        .section = "Extended Shadows",
-        .tooltip = "How often the game's lamp list is copied back to pick the cube lights (and for the diagnostics). More "
-                   "often = a lamp that comes into view gets its cube map sooner, for a little more copying and CPU sorting. "
-                   "Takes effect at once.",
-        .labels = std::vector<std::string>(falcom_extended_shadows::LIGHT_READBACK_NAMES.begin(),
-                                           falcom_extended_shadows::LIGHT_READBACK_NAMES.end()),
-        .is_visible = extended_shadows_visible,
-    });
-    const auto extended_shadows_apply_on = [extended_shadows_cube_on]() {
-      return extended_shadows_cube_on() && falcom_extended_shadows::g_cube_apply_enabled >= 0.5f;
-    };
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowPointShadows",
-        .binding = &falcom_extended_shadows::g_cube_apply_enabled,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Point Light Shadows",
-        .section = "Extended Shadows",
-        .tooltip = "Applies the cube shadow maps to the point lights they were rendered for, in the lighting pass (environment "
-                   "surfaces; characters through Character Point Shadows). Off = vanilla lighting; the "
-                   "cube maps keep updating, so turning it back on is instant.",
-        .labels = {"Off", "On"},
-        .is_enabled = extended_shadows_cube_on,
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowPointStrength",
-        .binding = &shader_injection.ext_point_shadow_strength,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Shadow Strength",
-        .section = "Extended Shadows",
-        .tooltip = "How much of a point light the cube shadow removes. 0 = no shadow, 1 = full shadow.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = extended_shadows_apply_on,
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowPointSoftMode",
-        .binding = &shader_injection.ext_point_shadow_soft_mode,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "Softness Mode",
-        .section = "Extended Shadows",
-        .tooltip = "Contact Hardening (PCSS-lite): shadows are sharp where a caster meets the surface and widen with distance "
-                   "from it, from Light Size. Fixed Radius: the same blur width everywhere, from Blur Radius.",
-        .labels = {"Fixed Radius", "Contact Hardening"},
-        .is_enabled = extended_shadows_apply_on,
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowPointLightSize",
-        .binding = &shader_injection.ext_point_shadow_light_size,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.2f,
-        .label = "Light Size",
-        .section = "Extended Shadows",
-        .tooltip = "Radius of the light in world units (Contact Hardening). Larger = softer shadows away from their casters. "
-                   "0 = hard edges.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = [extended_shadows_apply_on]() {
-          return extended_shadows_apply_on() && shader_injection.ext_point_shadow_soft_mode >= 0.5f;
-        },
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowPointContactFix",
-        .binding = &shader_injection.ext_point_shadow_contact_fix,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 2.f,
-        .label = "Contact Hardening Fix",
-        .section = "Extended Shadows",
-        .tooltip = "Against blocky texel squares in Contact Hardening shadows, on surfaces and characters. Bias Floor: every "
-                   "tap gets at least the depth bias of a tap Blur Radius from the centre, so surfaces stop shadowing "
-                   "themselves at grazing angles while contacts stay sharp. Radius Floor: shadows are never blurred less than "
-                   "Blur Radius (smooth, weaker contact hardening). Both also measure blocker distances along each tap's own "
-                   "ray. Off: the unfixed filter, for comparison.",
-        .labels = {"Off", "Bias Floor (Sharp)", "Radius Floor (Smooth)"},
-        .is_enabled = [extended_shadows_apply_on]() {
-          return extended_shadows_apply_on() && shader_injection.ext_point_shadow_soft_mode >= 0.5f;
-        },
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowPointBlurRadius",
-        .binding = &shader_injection.ext_point_shadow_blur_radius,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.f,
-        .label = "Blur Radius",
-        .section = "Extended Shadows",
-        .tooltip = "Blur radius at the shadowed surface in world units (Fixed Radius; with Contact Hardening, the floor that "
-                   "Contact Hardening Fix applies). 0 = hard edges.",
-        .min = 0.f,
-        .max = 0.5f,
-        .format = "%.3f",
-        .is_enabled = [extended_shadows_apply_on]() {
-          return extended_shadows_apply_on()
-                 && (shader_injection.ext_point_shadow_soft_mode < 0.5f || shader_injection.ext_point_shadow_contact_fix >= 0.5f);
-        },
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowPointSamples",
-        .binding = &shader_injection.ext_point_shadow_sample_count,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 12.f,
-        .label = "Shadow Samples",
-        .section = "Extended Shadows",
-        .tooltip = "Filter taps per light and pixel; Contact Hardening's blocker search adds half as many (at least 4). Taps "
-                   "are turned per pixel by IS-FAST blue noise while IS-FAST Noise is on. Higher = smoother and slower.",
-        .min = 4.f,
-        .max = 32.f,
-        .format = "%d",
-        .is_enabled = extended_shadows_apply_on,
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowPointCrossFace",
-        .binding = &shader_injection.ext_point_shadow_cross_face,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Cross-Face Filtering",
-        .section = "Extended Shadows",
-        .tooltip = "On: filter taps near a cube face edge continue onto the neighbouring face, so soft shadows stay smooth "
-                   "across the face seams. Off: taps are held on the receiver's face (the M2 filter).",
-        .labels = {"Off", "On"},
-        .is_enabled = extended_shadows_apply_on,
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowPointBias",
-        .binding = &shader_injection.ext_point_shadow_bias,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Shadow Bias",
-        .section = "Extended Shadows",
-        .tooltip = "Normal offset and depth bias in cube texels at the receiver; wider filter taps add depth bias with their "
-                   "distance from the centre. Raise it if lit surfaces show stripes or speckles; lower it if shadows detach "
-                   "from the objects casting them.",
-        .min = 0.f,
-        .max = 4.f,
-        .format = "%.2f",
-        .is_enabled = extended_shadows_apply_on,
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowPointFadeStart",
-        .binding = &shader_injection.ext_point_shadow_fade_start,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 100.f,
-        .label = "Point Shadow Full-Strength Distance",
-        .section = "Extended Shadows",
-        .tooltip = "Point-light shadows (on surfaces and characters) are at full strength up to this distance from the "
-                   "camera, in world units, then start to fade out toward Point Shadow Cut-Off Distance. Measured straight "
-                   "from the camera, so turning the camera changes nothing.",
-        .min = 0.f,
-        .max = 100.f,
-        .format = "%.1f",
-        .is_enabled = extended_shadows_apply_on,
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowPointFadeEnd",
-        .binding = &shader_injection.ext_point_shadow_fade_end,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 100.f,
-        .label = "Point Shadow Cut-Off Distance",
-        .section = "Extended Shadows",
-        .tooltip = "Beyond this distance from the camera, in world units, there are no point-light shadows. Between "
-                   "Full-Strength Distance and this distance they fade smoothly; at or below Full-Strength Distance they "
-                   "stop sharply at Full-Strength Distance. Raise both to keep shadows farther away, at some GPU cost.",
-        .min = 0.f,
-        .max = 100.f,
-        .format = "%.1f",
-        .is_enabled = extended_shadows_apply_on,
-        .is_visible = extended_shadows_apply_visible,
-    });
-    const auto extended_shadows_character_on = [extended_shadows_apply_on]() {
-      return extended_shadows_apply_on() && shader_injection.ext_char_point_shadow >= 0.5f;
-    };
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCharPointShadows",
-        .binding = &shader_injection.ext_char_point_shadow,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Character Point Shadows",
-        .section = "Extended Shadows",
-        .tooltip = "Applies the cube shadows to characters. The game lights them in their own pass with every point light at "
-                   "full strength; the lighting pass recomputes that lamp light and darkens the character by the share the "
-                   "cube shadows remove. Off automatically where path-traced direct lighting replaces the game's lamps.",
-        .labels = {"Off", "On"},
-        .is_enabled = extended_shadows_apply_on,
-        .is_visible = extended_shadows_char_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCharDynamicMode",
-        .binding = &falcom_extended_shadows::g_cube_char_dynamic_mode,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "Character Dynamic Shadows",
-        .section = "Extended Shadows",
-        .tooltip = "Which cube layers cast point-light shadows onto characters (environment surfaces always receive full "
-                   "dynamic shadows from characters). Environment Only (default): static world geometry only — zero facial "
-                   "self-shadow bruises and half the character shadow fetches. Other Characters Only: adds dynamic casters "
-                   "with a 0.45 m dynamic self-clearance so nearby characters cast shadows without own hair/limb bruising. "
-                   "Full Self-Shadow: samples both layers at Character Self-Shadow Clearance. Takes effect immediately.",
-        .labels = std::vector<std::string>(falcom_extended_shadows::CUBE_CHAR_DYNAMIC_MODE_NAMES.begin(),
-                                           falcom_extended_shadows::CUBE_CHAR_DYNAMIC_MODE_NAMES.end()),
-        .is_enabled = extended_shadows_character_on,
-        .is_visible = extended_shadows_char_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCharStrength",
-        .binding = &shader_injection.ext_char_point_shadow_strength,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Character Strength",
-        .section = "Extended Shadows",
-        .tooltip = "How much of a point light the cube shadow removes from characters. The ratio also dims the character's "
-                   "rim, ambient and glow. 0 = no shadow.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = extended_shadows_character_on,
-        .is_visible = extended_shadows_char_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCharLightSize",
-        .binding = &shader_injection.ext_char_point_shadow_light_size,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.1f,
-        .label = "Character Light Size",
-        .section = "Extended Shadows",
-        .tooltip = "Light radius in world units for shadows on characters (Contact Hardening). 0 = hard edges.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = [extended_shadows_character_on]() {
-          return extended_shadows_character_on() && shader_injection.ext_point_shadow_soft_mode >= 0.5f;
-        },
-        .is_visible = extended_shadows_char_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCharBlurRadius",
-        .binding = &shader_injection.ext_char_point_shadow_blur_radius,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.015f,
-        .label = "Character Blur Radius",
-        .section = "Extended Shadows",
-        .tooltip = "Blur radius in world units for shadows on characters (Fixed Radius; with Contact Hardening, the floor "
-                   "that Contact Hardening Fix applies). 0 = hard edges.",
-        .min = 0.f,
-        .max = 0.5f,
-        .format = "%.3f",
-        .is_enabled = [extended_shadows_character_on]() {
-          return extended_shadows_character_on()
-                 && (shader_injection.ext_point_shadow_soft_mode < 0.5f || shader_injection.ext_point_shadow_contact_fix >= 0.5f);
-        },
-        .is_visible = extended_shadows_char_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCharBias",
-        .binding = &shader_injection.ext_char_point_shadow_bias,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.5f,
-        .label = "Character Bias",
-        .section = "Extended Shadows",
-        .tooltip = "Normal offset and depth bias in cube texels for shadows on characters. Raise it if faces or clothes show "
-                   "speckles or stripes; lower it if shadows detach from their casters.",
-        .min = 0.f,
-        .max = 4.f,
-        .format = "%.2f",
-        .is_enabled = extended_shadows_character_on,
-        .is_visible = extended_shadows_char_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCharSelfClearance",
-        .binding = &shader_injection.ext_char_point_shadow_self_clearance,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.f,
-        .label = "Character Self-Shadow Clearance",
-        .section = "Extended Shadows",
-        .tooltip = "Distance in world units in front of a character surface where nothing casts a point-light shadow on it. "
-                   "Raise it if close limb self-shadowing looks too strong; lower it if shadows between nearby body parts "
-                   "(such as a sleeve on a wrist) disappear. 0 = off (default).",
-        .min = 0.f,
-        .max = 0.5f,
-        .format = "%.3f",
-        .is_enabled = extended_shadows_character_on,
-        .is_visible = extended_shadows_char_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCharTerminatorFade",
-        .binding = &shader_injection.ext_char_point_shadow_terminator_fade,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.f,
-        .label = "Character Form Shading",
-        .section = "Extended Shadows",
-        .tooltip = "Smoothly shades a character's surface into shadow as its normal turns away from a point light (N.L from this "
-                   "value down to 0), using the G-buffer normal while keeping cube self-shadowing on geometric normals. Also "
-                   "skips cube shadow reads on the back hemisphere. 0 = off (default, preserves vanilla omnidirectional "
-                   "character lighting outside cast shadows).",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = extended_shadows_character_on,
-        .is_visible = extended_shadows_char_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCharCelSoftness",
-        .binding = &shader_injection.ext_char_point_shadow_cel_softness,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Character Cel Softness",
-        .section = "Extended Shadows",
-        .tooltip = "Width of the shadow edge on characters, as a share of the filtered shadow. Low = crisp cel-shaded shadow "
-                   "shapes; 1 = the filter's own soft edge (off).",
-        .min = 0.05f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = extended_shadows_character_on,
-        .is_visible = extended_shadows_char_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCharCelThreshold",
-        .binding = &shader_injection.ext_char_point_shadow_cel_threshold,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.5f,
-        .label = "Character Cel Threshold",
-        .section = "Extended Shadows",
-        .tooltip = "Where the crisp shadow edge on characters sits within the soft one. Higher = larger shadows, lower = "
-                   "smaller shadows.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = [extended_shadows_character_on]() {
-          return extended_shadows_character_on() && shader_injection.ext_char_point_shadow_cel_softness < 1.f;
-        },
-        .is_visible = extended_shadows_char_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCharWarmth",
-        .binding = &shader_injection.ext_char_point_shadow_warmth,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.35f,
-        .label = "Character Shadow Warmth",
-        .section = "Extended Shadows",
-        .tooltip = "Tints character pixels that point-light shadows darken slightly warmer, more so the darker the shadow, "
-                   "so shadowed skin stays rich instead of turning grey. Never brightens. 0 = neutral.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = extended_shadows_character_on,
-        .is_visible = extended_shadows_char_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCharKaiLampShare",
-        .binding = &shader_injection.ext_char_point_shadow_kai_lamp_share,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "Character Lamp Shadow Over Sun",
-        .section = "Extended Shadows",
-        .tooltip = "Kai lights characters with the stronger of the sun and the lamps, so a lamp's shadow only shows where the "
-                   "lamps are brighter than the sun. On: each lamp removes its share of sun plus lamps, so close lamps cast "
-                   "shadows in daylight while faint ones barely do. Never lighter than Off.",
-        .labels = {"Off", "On"},
-        .is_enabled = extended_shadows_character_on,
-        .is_visible = []() { return IsKai(); },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowPointDebug",
-        .binding = &shader_injection.ext_point_shadow_debug,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Point Shadow Debug View",
-        .section = "Extended Shadows",
-        .tooltip = "Shadow Mask: white = lit, black = shadowed by a cube light, navy = no cube light reaches the surface (or "
-                   "nothing is bound). On characters Shadow Mask shows the effective post-mix character shadow factor. Light "
-                   "Slots: red, green, blue, yellow, magenta, cyan, orange, white = slots 0-7 reach the surface, repeating for "
-                   "slots 8-15, 16-23 and 24-31 (mixed where several do). Character pixels show the "
-                   "same colours for Character Point Shadows (navy "
-                   "where it does not apply).",
-        .labels = {"Off", "Shadow Mask", "Light Slots"},
-        .is_enabled = extended_shadows_apply_on,
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCubeGpuTiming",
-        .binding = &falcom_extended_shadows::g_cube_gpu_timing_enabled,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "Cube GPU Timing",
-        .section = "Extended Shadows",
-        .tooltip = "Samples one frame in 8 with whole-frame and shadow-pass GPU timestamps (no per-draw queries), kept "
-                   "separately for Cube Shadow Maps on and off. For clean numbers keep Enable Diagnostics off.",
-        .labels = {"Off", "On"},
-        .is_visible = extended_shadows_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCubePreview",
-        .binding = &falcom_extended_shadows::g_cube_preview_enabled,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "Cube Debug Preview",
-        .section = "Extended Shadows",
-        .tooltip = "Shows the six depth faces of one light slot in the Telemetry panel (near casters white, empty faces navy).",
-        .labels = {"Off", "On"},
-        .is_enabled = extended_shadows_cube_on,
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowCubePreviewSlot",
-        .binding = &falcom_extended_shadows::g_cube_preview_slot,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Preview Light Slot",
-        .section = "Extended Shadows",
-        .tooltip = "Which of the selected lights the preview shows (see the [Cube] slot lines).",
-        .min = 0.f,
-        .max = static_cast<float>(falcom_extended_shadows::MAX_CUBE_LIGHTS - 1u),
-        .format = "%d",
-        .is_enabled = [extended_shadows_cube_on]() {
-          return extended_shadows_cube_on() && falcom_extended_shadows::g_cube_preview_enabled >= 0.5f;
-        },
-        .is_visible = extended_shadows_apply_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "ExtShadowTelemetry",
-        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
-        .can_reset = false,
-        .label = "Telemetry",
-        .section = "Extended Shadows",
-        .on_draw = falcom_extended_shadows::DrawTelemetryPanel,
-        .is_visible = extended_shadows_visible,
-    });
-  }
-  if (fdw_reason == DLL_PROCESS_ATTACH) {
-    // WRV M0-M2: the dedicated diagnostics tab, split into General WRV / GI / AO / Reflections. The toggle only feeds
-    // the in-memory ring and the passive observers; the report is never written to reshade.log.
-    const auto wrv_visible = []() { return IsKai() || IsSora1st() || IsSora2nd(); };
-    const auto wrv_advanced = [wrv_visible]() { return wrv_visible() && IsAdvancedSettingsMode(); };
-    const auto wrv_gi_row_enabled = []() { return falcom_wrv::g_gi_enabled >= 0.5f; };
-    const auto wrv_shadow_fill_row_enabled = []() {
-      return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_shadow_fill >= 0.5f;
-    };
-    const auto wrv_sky_row_enabled = []() {
-      return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_sky_light >= 0.5f;
-    };
-    const auto wrv_sky_fallback_row_enabled = [wrv_sky_row_enabled]() {
-      return wrv_sky_row_enabled() && falcom_wrv::g_sky_fallback >= 0.5f;
-    };
-    const auto wrv_char_ambient_row_enabled = []() {
-      return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_char_ambient_replace >= 0.5f;
-    };
-    // The SH temporal rows belong to GI Temporal, which is only useful while GI runs.
-    const auto wrv_gi_temporal_row_enabled = []() {
-      return falcom_wrv::g_gi_enabled >= 0.5f && falcom_wrv::g_gi_temporal >= 0.5f;
-    };
-    const auto wrv_ao_row_enabled = []() { return falcom_wrv::RequestedAoMode() != falcom_wrv::WrvAoMode::Off; };
-    const auto wrv_char_ao_row_enabled = [wrv_ao_row_enabled]() {
-      return wrv_ao_row_enabled() && falcom_wrv::g_char_ao >= 0.5f;
-    };
-    const auto wrv_char_macro_ao_row_enabled = [wrv_char_ao_row_enabled]() {
-      return wrv_char_ao_row_enabled() && falcom_wrv::g_char_macro_ao >= 0.5f;
-    };
-    const auto wrv_char_micro_ao_row_enabled = [wrv_char_ao_row_enabled]() {
-      return wrv_char_ao_row_enabled() && falcom_wrv::g_char_micro_ao >= 0.5f;
-    };
-    // M3.1: every reflection row except the master switch belongs to WRV Reflections.
-    const auto wrv_refl_row_enabled = []() { return falcom_wrv::g_reflections >= 0.5f; };
-    // M3.2: the screen-space rows only matter while the trace they tune is on.
-    const auto wrv_ssr_row_enabled = []() {
-      return falcom_wrv::g_reflections >= 0.5f && falcom_wrv::g_refl_ssr >= 0.5f;
-    };
-    // M3.3: the DNSR-only rows are hidden while Simple or Off is selected.
-    const auto wrv_dnsr_row_enabled = []() {
-      return falcom_wrv::g_reflections >= 0.5f && falcom_wrv::g_refl_denoiser >= 0.5f
-          && falcom_wrv::g_refl_denoiser < 1.5f;
-    };
-    // M3.4: the water rows belong to WRV Reflections with Apply to Water on; the slider only to the Custom mode.
-    const auto wrv_water_row_enabled = []() {
-      return falcom_wrv::g_reflections >= 0.5f && falcom_wrv::g_refl_apply_water >= 0.5f;
-    };
-    const auto wrv_water_custom_row_enabled = [wrv_water_row_enabled]() {
-      return wrv_water_row_enabled() && falcom_wrv::g_refl_water_roughness >= 1.5f;
-    };
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvQuality",
-        .binding = &falcom_wrv::g_quality,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "WRV Quality",
-        .section = "General WRV",
-        .tooltip = "Builds the shared world-space radiance volume. Off (default) allocates nothing and changes no "
-                   "pixel, except that a WRV Debug View implies Mid while it is selected. Low: 3 cascades at "
-                   "0.30/0.60/1.20 m. Mid: 4 cascades at 0.25/0.50/1.00/2.00 m. High: 4 larger cascades at "
-                   "0.20/0.40/0.80/1.60 m. Custom uses the WRV Volume rows: 1..8 cascades on one shared grid with "
-                   "per-cascade voxel size, relight rate and mip refresh, applied as one volume rebuild. GI/AO trace "
-                   "each at their own Resolution row; screen-space passes size from the internal depth, never the "
-                   "swapchain.",
-        .labels = {"Off", "Low", "Mid", "High", "Custom"},
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvDebugLog",
-        .binding = &falcom_wrv::g_debug_log_enabled,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "WRV Debug Log",
-        .section = "General WRV",
-        .tooltip = "Passive M0 observation only: counts the game's shadow, G-buffer, lighting, water SSR and forward t17 "
-                   "draws, samples depth polarity, the t11 lamp buffer and the Kai t9 SSGI producer, and keeps the last "
-                   "256 lines in memory. It never writes to reshade.log and changes no rendered pixel.",
-        .labels = {"Off", "On"},
-        .on_change = []() { falcom_wrv::SyncDebugLog(); },
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvProfiler",
-        .binding = &falcom_wrv::profiler::g_profiler_enabled,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "WRV Profiler",
-        .section = "WRV Profiler",
-        .tooltip = "Shows a live WRV Profiler window (visible with the ReShade menu closed) with one row per GPU pass, "
-                   "per-cascade relight, per-face mip build, AO/GI sub-pass, sky, debug and copy, plus CPU scope time, "
-                   "counters and VRAM. Measuring is on while this or WRV Debug Log is on; with both off no query is "
-                   "created or issued. The window adds a little GPU overhead while it runs.",
-        .labels = {"Off", "On"},
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvProfilerWindow",
-        .binding = &falcom_wrv::profiler::g_profiler_window,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 120.f,
-        .label = "Averaging window",
-        .section = "WRV Profiler",
-        .tooltip = "Frames in the profiler's average, minimum and maximum columns.",
-        .min = 10.f,
-        .max = 600.f,
-        .format = "%d frames",
-        .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::profiler::ProfilerOn(); },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvProfilerCpu",
-        .binding = &falcom_wrv::profiler::g_profiler_cpu,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "CPU rows",
-        .section = "WRV Profiler",
-        .tooltip = "Shows the CPU section (draw observation, reissue, lighting setup, sky capture, clipmap origin, "
-                   "constant uploads, lamp poll, present work).",
-        .labels = {"Off", "On"},
-        .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::profiler::ProfilerOn(); },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvProfilerCounters",
-        .binding = &falcom_wrv::profiler::g_profiler_counters,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Counter rows",
-        .section = "WRV Profiler",
-        .tooltip = "Shows the per-frame counter section (observed draws, reissues, triangles, wave, origin steps, "
-                   "relight slices, lamps, octants, mips).",
-        .labels = {"Off", "On"},
-        .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::profiler::ProfilerOn(); },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvProfilerMemory",
-        .binding = &falcom_wrv::profiler::g_profiler_memory,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Memory rows",
-        .section = "WRV Profiler",
-        .tooltip = "Shows the static VRAM section (voxel volume, aniso mips, bounce copy, AO chain, SH chain, sky, "
-                   "raw targets, total).",
-        .labels = {"Off", "On"},
-        .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::profiler::ProfilerOn(); },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvProfilerOpacity",
-        .binding = &falcom_wrv::profiler::g_profiler_opacity,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.85f,
-        .label = "Window opacity",
-        .section = "WRV Profiler",
-        .tooltip = "Background opacity of the floating WRV Profiler window.",
-        .min = 0.2f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::profiler::ProfilerOn(); },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvDebugView",
-        .binding = &falcom_wrv::g_debug_view,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "WRV Debug View",
-        .section = "General WRV",
-        .tooltip = "Replaces the lighting output with a WRV debug image on Kai, Sora 1st and Sora 2nd. Selecting a view "
-                   "while WRV Quality is Off temporarily activates Mid and allocates the volume; returning the view to "
-                   "Off with Quality still Off releases all of it. Diffuse GI Raw, Diffuse GI, AO Denoised and Sky "
-                   "Visibility force the Order-1 SH chain and the AO chain to run even while GI or AO is toggled off. The "
-                   "top-left compass paints this frame's voxelizer octant coverage (green) and the decaying clipmap "
-                   "coverage (blue). Debug views replace lighting at t53, so Sora's forward clouds, water and glass "
-                   "composite over them by design.",
-        .labels = std::vector<std::string>(falcom_wrv::kWrvDebugViewLabels.begin(),
-                                          falcom_wrv::kWrvDebugViewLabels.end()),
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvMultiBounceGain",
-        .binding = &falcom_wrv::g_multi_bounce_gain,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.75f,
-        .label = "WRV Multi-Bounce Gain",
-        .section = "General WRV",
-        .tooltip = "How much of the previous frame's coarse WRV radiance re-enters the relight as one bounce. The "
-                   "shader saturates it, so values above 1 behave like 1.",
-        .min = 0.f,
-        .max = 1.5f,
-        .format = "%.2f",
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvSunBounceScale",
-        .binding = &falcom_wrv::g_sun_bounce_scale,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Sun Bounce Scale",
-        .section = "General WRV",
-        .tooltip = "Scales the sun term the relight and the sender radiance store into the volume. 1 keeps the game's "
-                   "sun colour as-is.",
-        .min = 0.f,
-        .max = 4.f,
-        .format = "%.2f",
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvLampBounceScale",
-        .binding = &falcom_wrv::g_lamp_bounce_scale,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Lamp Bounce Scale",
-        .section = "General WRV",
-        .tooltip = "Scales the lamp term the relight and the sender radiance store into the volume, so a room's bounce "
-                   "can be balanced against the outdoor sun without touching the game's lights.",
-        .min = 0.f,
-        .max = 4.f,
-        .format = "%.2f",
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvEmissiveBounceScale",
-        .binding = &falcom_wrv::g_emissive_bounce_scale,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Emissive Bounce Scale",
-        .section = "General WRV",
-        .tooltip = "Scales how strongly material emissive (signs, windows, glows) enters the voxel radiance.",
-        .min = 0.f,
-        .max = 4.f,
-        .format = "%.2f",
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvConeNormalBias",
-        .binding = &falcom_wrv::g_cone_normal_bias,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Cone Normal Bias",
-        .section = "General WRV",
-        .tooltip = "Cone origin offset along the surface normal, in cascade-0 voxels. Too low self-occludes the surface, "
-                   "too high detaches contact shadows.",
-        .min = 0.f,
-        .max = 4.f,
-        .format = "%.2f",
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvCopyReport",
-        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
-        .can_reset = false,
-        .label = "WRV report",
-        .section = "General WRV",
-        .on_draw = []() {
-          if (ImGui::Button("Copy report")) {
-            falcom_wrv::CopyReportToClipboard(
-                (IsKai() ? "kai" : (IsSora2nd() ? "sora2nd" : (IsSora1st() ? "sora1st" : "other"))));
-          }
-          uint64_t draws = 0u;
-          float total_ms = 0.f;
-          std::string backend_status;
-          {
-            falcom_wrv::WrvProfilerSnapshot profiler_snapshot;
-            falcom_wrv::profiler::CopySnapshot(&profiler_snapshot);
-            total_ms = static_cast<float>(profiler_snapshot.wrv_with_consumers_ms);
-          }
-          {
-            const std::shared_lock lock(falcom_wrv::g_wrv_snapshot.mutex);
-            draws = falcom_wrv::g_wrv_snapshot.draws_observed;
-            backend_status = falcom_wrv::g_wrv_snapshot.census.backend_status;
-          }
-          const uint64_t copied_tick = falcom_wrv::g_copy_feedback_tick.load(std::memory_order_relaxed);
-          ImGui::SameLine();
-          if (copied_tick != 0u && GetTickCount64() - copied_tick < falcom_wrv::COPY_FEEDBACK_MS) {
-            ImGui::Text("Copied (%u chars)", falcom_wrv::g_copy_feedback_chars.load(std::memory_order_relaxed));
-          } else {
-            ImGui::TextDisabled("Observed %llu draws, WRV %.2f ms.",
-                                static_cast<unsigned long long>(draws), total_ms);
-          }
-          // Anything other than the healthy states means WRV is not running as requested; say so instead of failing
-          // silently behind an Off-looking panel.
-          if (backend_status != "ok" && backend_status != "off") {
-            ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "WRV backend: %s", backend_status.c_str());
-          }
-          return false;
-        },
-        .is_visible = [wrv_visible]() {
-          return wrv_visible()
-              && (falcom_wrv::g_debug_log_enabled >= 0.5f || falcom_wrv::EffectiveTier() != 0u);
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvCaptureDebugViews",
-        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
-        .can_reset = false,
-        .label = "WRV debug views",
-        .section = "General WRV",
-        .on_draw = []() {
-          const falcom_wrv::capture::CaptureStatus status = falcom_wrv::capture::GetStatus();
-          if (falcom_wrv::capture::IsBusy(status.phase)) ImGui::BeginDisabled();
-          if (ImGui::Button("Capture debug views")) falcom_wrv::capture::RequestCapture();
-          if (falcom_wrv::capture::IsBusy(status.phase)) ImGui::EndDisabled();
-          switch (status.phase) {
-            case falcom_wrv::capture::Phase::Settle:
-            case falcom_wrv::capture::Phase::Warmup:
-            case falcom_wrv::capture::Phase::WaitReadback:
-              ImGui::Text("Capturing view %u of %u (%s)...", status.view_index + 1u, status.view_total,
-                          status.label.c_str());
-              break;
-            case falcom_wrv::capture::Phase::DrainingWorker:
-              ImGui::Text("Writing PNGs to %s...", status.output_directory.c_str());
-              break;
-            case falcom_wrv::capture::Phase::Done:
-              ImGui::Text("Saved %u PNGs to %s", status.saved_count, status.output_directory.c_str());
-              break;
-            case falcom_wrv::capture::Phase::Failed:
-              ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "Capture failed: %s", status.error.c_str());
-              ImGui::TextDisabled("enqueued=%u saved=%u failed=%u", status.enqueued_count, status.saved_count,
-                                  status.failed_count);
-              break;
-            case falcom_wrv::capture::Phase::Idle:
-              ImGui::TextDisabled("%u 8-bit PNGs; Off plus the %u debug views.",
-                                  static_cast<unsigned>(falcom_wrv::WrvDebugView::COUNT),
-                                  static_cast<unsigned>(falcom_wrv::WrvDebugView::COUNT) - 1u);
-              break;
-          }
-          return false;
-        },
-        .is_visible = wrv_visible,
-    });
-    // M2.9a: the active shape summary is read-only and shown for any running tier; the editable Custom rows only appear
-    // while WRV Quality is Custom, and only Apply changes the applied copy the backend allocates from.
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvActiveVolume",
-        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
-        .can_reset = false,
-        .label = "Active Volume",
-        .section = "General WRV",
-        .on_draw = []() {
-          uint32_t cascade_count = 0u;
-          uint32_t grid[3] = {};
-          std::array<float, falcom_wrv::kMaxWrvCascades> voxel_size = {};
-          float max_reach_m = 0.f;
-          float lamp_reach_m = 0.f;
-          uint64_t volume_bytes = 0u;
-          {
-            const std::shared_lock lock(falcom_wrv::g_runtime_stats.mutex);
-            cascade_count = falcom_wrv::g_runtime_stats.cascade_count;
-            for (uint32_t axis = 0u; axis < 3u; ++axis) {
-              grid[axis] = falcom_wrv::g_runtime_stats.grid[axis];
-            }
-            voxel_size = falcom_wrv::g_runtime_stats.voxel_size;
-            max_reach_m = falcom_wrv::g_runtime_stats.max_reach_m;
-            lamp_reach_m = falcom_wrv::g_runtime_stats.lamp_reach_m;
-            volume_bytes = falcom_wrv::g_runtime_stats.volume_bytes;
-          }
-          if (cascade_count == 0u) {
-            ImGui::TextDisabled("No volume allocated.");
-            return false;
-          }
-          std::string voxels;
-          std::string coverage;
-          for (uint32_t cascade = 0u; cascade < cascade_count; ++cascade) {
-            if (cascade != 0u) {
-              voxels += '/';
-              coverage += '/';
-            }
-            voxels += std::format("{:.2f}", voxel_size[cascade]);
-            coverage += std::format("{:.1f}x{:.1f}x{:.1f}", grid[0] * voxel_size[cascade],
-                                    grid[1] * voxel_size[cascade], grid[2] * voxel_size[cascade]);
-          }
-          ImGui::Text("Active: %u cascades, %ux%ux%u voxels, %s m", cascade_count, grid[0], grid[1], grid[2],
-                      voxels.c_str());
-          ImGui::TextDisabled("%s m coverage, GI reach %.1f m, lamp reach %.1f m, volume %.1f MB", coverage.c_str(),
-                              max_reach_m, lamp_reach_m,
-                              static_cast<double>(volume_bytes) / (1024.0 * 1024.0));
-          return false;
-        },
-        .is_visible = [wrv_visible]() {
-          return wrv_visible()
-              && (falcom_wrv::g_debug_log_enabled >= 0.5f || falcom_wrv::EffectiveTier() != 0u);
-        },
-    });
-    {
-      const auto wrv_custom_visible = [wrv_visible]() {
-        return wrv_visible()
-            && falcom_wrv::RequestedQualityTier() == static_cast<uint32_t>(falcom_wrv::WrvTier::Custom);
-      };
-      const falcom_wrv::WrvCustomVolume custom_defaults = {};
-      // Copy every editable row into the settings objects for the visible staged keys or the hidden applied keys. Apply
-      // and Revert both use it so either action can never update only part of a row.
-      const auto sync_custom_rows = [](const falcom_wrv::WrvCustomVolume& volume, const char* prefix) {
-        renodx::utils::settings::UpdateSetting(std::format("{}CascadeCount", prefix), volume.cascade_count);
-        renodx::utils::settings::UpdateSetting(std::format("{}GridX", prefix), volume.grid_x);
-        renodx::utils::settings::UpdateSetting(std::format("{}GridY", prefix), volume.grid_y);
-        renodx::utils::settings::UpdateSetting(std::format("{}GridZ", prefix), volume.grid_z);
-        for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
-          renodx::utils::settings::UpdateSetting(std::format("{}VoxelSize{}", prefix, cascade),
-                                                 volume.voxel_size[cascade]);
-          renodx::utils::settings::UpdateSetting(std::format("{}RelightRate{}", prefix, cascade),
-                                                 volume.relight_rate[cascade]);
-          renodx::utils::settings::UpdateSetting(std::format("{}MipRefresh{}", prefix, cascade),
-                                                 volume.mip_refresh[cascade]);
-        }
-        renodx::utils::settings::UpdateSetting(std::format("{}RecenterThreshold", prefix), volume.recenter_threshold);
-        renodx::utils::settings::UpdateSetting(std::format("{}BlendWidth", prefix), volume.blend_width);
-        renodx::utils::settings::UpdateSetting(std::format("{}TeleportMeters", prefix), volume.teleport_meters);
-        renodx::utils::settings::UpdateSetting(std::format("{}SteadyDraws", prefix), volume.steady_draws);
-        renodx::utils::settings::UpdateSetting(std::format("{}SteadyIndirect", prefix), volume.steady_indirect);
-        renodx::utils::settings::UpdateSetting(std::format("{}SteadyTriangles", prefix), volume.steady_triangles);
-        renodx::utils::settings::UpdateSetting(std::format("{}BurstDraws", prefix), volume.burst_draws);
-        renodx::utils::settings::UpdateSetting(std::format("{}BurstIndirect", prefix), volume.burst_indirect);
-        renodx::utils::settings::UpdateSetting(std::format("{}BurstTriangles", prefix), volume.burst_triangles);
-        renodx::utils::settings::UpdateSetting(std::format("{}WaveFrames", prefix), volume.wave_frames);
-        renodx::utils::settings::UpdateSetting(std::format("{}SunShadowSteps", prefix), volume.sun_shadow_steps);
-        renodx::utils::settings::UpdateSetting(std::format("{}SunShadowStepVoxels", prefix),
-                                               volume.sun_shadow_step_voxels);
-        renodx::utils::settings::UpdateSetting(std::format("{}BounceGain", prefix), volume.bounce_gain);
-      };
-      const auto grid_snap = [](float value) { return std::round(value / 16.f) * 16.f; };
-      const auto cascade_row_visible = [wrv_custom_visible](uint32_t cascade) {
-        return [wrv_custom_visible, cascade]() {
-          return wrv_custom_visible()
-              && static_cast<uint32_t>(std::lround(falcom_wrv::g_custom_staged.cascade_count)) > cascade;
-        };
-      };
-
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomCascadeCount",
-          .binding = &falcom_wrv::g_custom_staged.cascade_count,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-          .default_value = custom_defaults.cascade_count,
-          .label = "Cascade Count",
-          .section = "WRV Volume",
-          .tooltip = "Cascades in the Custom volume. Presets keep three (Low) or four (Mid/High); Custom supports 1..8.",
-          .min = 1.f,
-          .max = static_cast<float>(falcom_wrv::kMaxWrvCascades),
-          .format = "%d",
-          .is_visible = wrv_custom_visible,
-      });
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomGridX",
-          .binding = &falcom_wrv::g_custom_staged.grid_x,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-          .default_value = custom_defaults.grid_x,
-          .label = "Grid Width (X)",
-          .section = "WRV Volume",
-          .tooltip = "Voxels along X, shared by every cascade. Snaps to multiples of 16.",
-          .min = 16.f,
-          .max = 256.f,
-          .format = "%d",
-          .parse = grid_snap,
-          .is_visible = wrv_custom_visible,
-      });
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomGridY",
-          .binding = &falcom_wrv::g_custom_staged.grid_y,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-          .default_value = custom_defaults.grid_y,
-          .label = "Grid Height (Y)",
-          .section = "WRV Volume",
-          .tooltip = "Voxels along Y, shared by every cascade. Snaps to multiples of 16.",
-          .min = 16.f,
-          .max = 128.f,
-          .format = "%d",
-          .parse = grid_snap,
-          .is_visible = wrv_custom_visible,
-      });
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomGridZ",
-          .binding = &falcom_wrv::g_custom_staged.grid_z,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-          .default_value = custom_defaults.grid_z,
-          .label = "Grid Depth (Z)",
-          .section = "WRV Volume",
-          .tooltip = "Voxels along Z per cascade, shared by every cascade. Snaps to multiples of 16; Grid Depth x "
-                     "Cascade Count must stay within the 2048-slice 3D texture limit.",
-          .min = 16.f,
-          .max = 256.f,
-          .format = "%d",
-          .parse = grid_snap,
-          .is_visible = wrv_custom_visible,
-      });
-      for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
-        settings.push_back(new renodx::utils::settings::Setting{
-            .key = std::format("WrvCustomVoxelSize{}", cascade),
-            .binding = &falcom_wrv::g_custom_staged.voxel_size[cascade],
-            .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-            .default_value = custom_defaults.voxel_size[cascade],
-            .label = std::format("Cascade {} Voxel Size", cascade + 1u),
-            .section = "WRV Volume",
-            .tooltip = "Voxel edge in metres. Coverage is the shared grid times this value, so every cascade must be "
-                       "larger than the previous one on every axis.",
-            .min = 0.05f,
-            .max = 8.f,
-            .format = "%.2f",
-            .is_visible = cascade_row_visible(cascade),
-        });
-      }
-      for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
-        settings.push_back(new renodx::utils::settings::Setting{
-            .key = std::format("WrvCustomRelightRate{}", cascade),
-            .binding = &falcom_wrv::g_custom_staged.relight_rate[cascade],
-            .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-            .default_value = custom_defaults.relight_rate[cascade],
-            .label = std::format("Cascade {} Relight Rate", cascade + 1u),
-            .section = "WRV Volume",
-            .tooltip = "Share of the cascade's slices relit per frame.",
-            .labels = {"Every frame", "1/2", "1/4", "1/8"},
-            .is_visible = cascade_row_visible(cascade),
-        });
-      }
-      for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
-        settings.push_back(new renodx::utils::settings::Setting{
-            .key = std::format("WrvCustomMipRefresh{}", cascade),
-            .binding = &falcom_wrv::g_custom_staged.mip_refresh[cascade],
-            .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-            .default_value = custom_defaults.mip_refresh[cascade],
-            .label = std::format("Cascade {} Mip Refresh", cascade + 1u),
-            .section = "WRV Volume",
-            .tooltip = "Every frame rebuilds this cascade's anisotropic mips each frame; Round-robin shares one far "
-                       "cascade refresh per frame.",
-            .labels = {"Every frame", "Round-robin"},
-            .is_visible = cascade_row_visible(cascade),
-        });
-      }
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomRecenterThreshold",
-          .binding = &falcom_wrv::g_custom_staged.recenter_threshold,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-          .default_value = custom_defaults.recenter_threshold,
-          .label = "Recenter Threshold",
-          .section = "WRV Volume",
-          .tooltip = "Voxels the window may drift ahead before it recenters; the -2 voxel trailing side stays fixed, "
-                     "like today's -2..5 band.",
-          .min = 2.f,
-          .max = 16.f,
-          .format = "%d",
-          .is_visible = wrv_custom_visible,
-      });
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomBlendWidth",
-          .binding = &falcom_wrv::g_custom_staged.blend_width,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-          .default_value = custom_defaults.blend_width,
-          .label = "Cascade Blend Width",
-          .section = "WRV Volume",
-          .tooltip = "Outer shell in voxels over which a cone fades into the next coarser cascade. 4 keeps today's "
-                     "2..4 voxel ramp.",
-          .min = 1.f,
-          .max = 8.f,
-          .format = "%d",
-          .is_visible = wrv_custom_visible,
-      });
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomTeleportMeters",
-          .binding = &falcom_wrv::g_custom_staged.teleport_meters,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-          .default_value = custom_defaults.teleport_meters,
-          .label = "Teleport Distance (m)",
-          .section = "WRV Volume",
-          .tooltip = "Camera jump that wipes the clipmap and the lamp cache and restarts static capture as a burst. "
-                     "12 m is today's value.",
-          .min = 4.f,
-          .max = 64.f,
-          .format = "%d",
-          .is_visible = wrv_custom_visible,
-      });
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomSteadyDraws",
-          .binding = &falcom_wrv::g_custom_staged.steady_draws,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-          .default_value = custom_defaults.steady_draws,
-          .label = "Steady Draws per Frame",
-          .section = "WRV Volume",
-          .tooltip = "Static voxelizer reissues a steady capture wave may issue per frame.",
-          .min = 1.f,
-          .max = 256.f,
-          .format = "%d",
-          .is_visible = wrv_custom_visible,
-      });
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomSteadyIndirect",
-          .binding = &falcom_wrv::g_custom_staged.steady_indirect,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-          .default_value = custom_defaults.steady_indirect,
-          .label = "Steady Indirect Draws",
-          .section = "WRV Volume",
-          .tooltip = "Indirect reissues a steady wave may issue per frame, counted separately from direct draws.",
-          .min = 1.f,
-          .max = 256.f,
-          .format = "%d",
-          .is_visible = wrv_custom_visible,
-      });
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomSteadyTriangles",
-          .binding = &falcom_wrv::g_custom_staged.steady_triangles,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-          .default_value = custom_defaults.steady_triangles,
-          .label = "Steady Triangles per Frame",
-          .section = "WRV Volume",
-          .tooltip = "Direct triangles a steady wave may issue per frame. One oversized single draw is still allowed.",
-          .min = 1000.f,
-          .max = 5000000.f,
-          .format = "%d",
-          .is_visible = wrv_custom_visible,
-      });
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomBurstDraws",
-          .binding = &falcom_wrv::g_custom_staged.burst_draws,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-          .default_value = custom_defaults.burst_draws,
-          .label = "Burst Draws per Frame",
-          .section = "WRV Volume",
-          .tooltip = "Static reissues a burst wave (first activation or a teleport) may issue per frame.",
-          .min = 1.f,
-          .max = 512.f,
-          .format = "%d",
-          .is_visible = wrv_custom_visible,
-      });
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomBurstIndirect",
-          .binding = &falcom_wrv::g_custom_staged.burst_indirect,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-          .default_value = custom_defaults.burst_indirect,
-          .label = "Burst Indirect Draws",
-          .section = "WRV Volume",
-          .tooltip = "Indirect reissues a burst wave may issue per frame.",
-          .min = 1.f,
-          .max = 512.f,
-          .format = "%d",
-          .is_visible = wrv_custom_visible,
-      });
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomBurstTriangles",
-          .binding = &falcom_wrv::g_custom_staged.burst_triangles,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-          .default_value = custom_defaults.burst_triangles,
-          .label = "Burst Triangles per Frame",
-          .section = "WRV Volume",
-          .tooltip = "Direct triangles a burst wave may issue per frame. One oversized single draw is still allowed.",
-          .min = 1000.f,
-          .max = 10000000.f,
-          .format = "%d",
-          .is_visible = wrv_custom_visible,
-      });
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomWaveFrames",
-          .binding = &falcom_wrv::g_custom_staged.wave_frames,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-          .default_value = custom_defaults.wave_frames,
-          .label = "Capture Wave Cap (frames)",
-          .section = "WRV Volume",
-          .tooltip = "Frames a capture wave that still has queued work may run before the epoch is ended anyway.",
-          .min = 1.f,
-          .max = 600.f,
-          .format = "%d",
-          .is_visible = wrv_custom_visible,
-      });
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomSunShadowSteps",
-          .binding = &falcom_wrv::g_custom_staged.sun_shadow_steps,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-          .default_value = custom_defaults.sun_shadow_steps,
-          .label = "Sun Shadow Steps",
-          .section = "WRV Volume",
-          .tooltip = "Voxel probe steps along the sun direction used by relight. 10 is today's value.",
-          .min = 1.f,
-          .max = 32.f,
-          .format = "%d",
-          .is_visible = wrv_custom_visible,
-      });
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomSunShadowStepVoxels",
-          .binding = &falcom_wrv::g_custom_staged.sun_shadow_step_voxels,
-          .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-          .default_value = custom_defaults.sun_shadow_step_voxels,
-          .label = "Sun Shadow Step (voxels)",
-          .section = "WRV Volume",
-          .tooltip = "Spacing between sun shadow probes in voxels. 2 is today's value.",
-          .min = 0.5f,
-          .max = 8.f,
-          .format = "%.2f",
-          .is_visible = wrv_custom_visible,
-      });
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomBounceGain",
-          .binding = &falcom_wrv::g_custom_staged.bounce_gain,
-          .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-          .default_value = custom_defaults.bounce_gain,
-          .label = "Bounce Gain",
-          .section = "WRV Volume",
-          .tooltip = "Gain of the sender radiance's one-bounce feedback. 0.70 is today's value.",
-          .min = 0.f,
-          .max = 1.f,
-          .format = "%.2f",
-          .is_visible = wrv_custom_visible,
-      });
-
-      // Hidden applied rows: they persist the shape the backend actually allocated, so a restart rebuilds the same
-      // volume without pressing Apply even when the staged rows were edited afterwards.
-      struct WrvAppliedRow {
-        std::string key;
-        float* binding = nullptr;
-        float default_value = 0.f;
-        float min = 0.f;
-        float max = 1.f;
-        renodx::utils::settings::SettingValueType type = renodx::utils::settings::SettingValueType::FLOAT;
-        std::vector<std::string> labels = {};
-      };
-      std::vector<WrvAppliedRow> applied_rows;
-      applied_rows.push_back({"WrvCustomAppliedCascadeCount", &falcom_wrv::g_custom_applied.cascade_count,
-                              custom_defaults.cascade_count, 1.f,
-                              static_cast<float>(falcom_wrv::kMaxWrvCascades),
-                              renodx::utils::settings::SettingValueType::INTEGER});
-      applied_rows.push_back({"WrvCustomAppliedGridX", &falcom_wrv::g_custom_applied.grid_x,
-                              custom_defaults.grid_x, 16.f, 256.f,
-                              renodx::utils::settings::SettingValueType::INTEGER});
-      applied_rows.push_back({"WrvCustomAppliedGridY", &falcom_wrv::g_custom_applied.grid_y,
-                              custom_defaults.grid_y, 16.f, 128.f,
-                              renodx::utils::settings::SettingValueType::INTEGER});
-      applied_rows.push_back({"WrvCustomAppliedGridZ", &falcom_wrv::g_custom_applied.grid_z,
-                              custom_defaults.grid_z, 16.f, 256.f,
-                              renodx::utils::settings::SettingValueType::INTEGER});
-      for (uint32_t cascade = 0u; cascade < falcom_wrv::kMaxWrvCascades; ++cascade) {
-        applied_rows.push_back({std::format("WrvCustomAppliedVoxelSize{}", cascade),
-                                &falcom_wrv::g_custom_applied.voxel_size[cascade],
-                                custom_defaults.voxel_size[cascade], 0.05f, 8.f,
-                                renodx::utils::settings::SettingValueType::FLOAT});
-        applied_rows.push_back({std::format("WrvCustomAppliedRelightRate{}", cascade),
-                                &falcom_wrv::g_custom_applied.relight_rate[cascade],
-                                custom_defaults.relight_rate[cascade], 0.f, 3.f,
-                                renodx::utils::settings::SettingValueType::INTEGER,
-                                {"Every frame", "1/2", "1/4", "1/8"}});
-        applied_rows.push_back({std::format("WrvCustomAppliedMipRefresh{}", cascade),
-                                &falcom_wrv::g_custom_applied.mip_refresh[cascade],
-                                custom_defaults.mip_refresh[cascade], 0.f, 1.f,
-                                renodx::utils::settings::SettingValueType::INTEGER,
-                                {"Every frame", "Round-robin"}});
-      }
-      applied_rows.push_back({"WrvCustomAppliedRecenterThreshold", &falcom_wrv::g_custom_applied.recenter_threshold,
-                              custom_defaults.recenter_threshold, 2.f, 16.f,
-                              renodx::utils::settings::SettingValueType::INTEGER});
-      applied_rows.push_back({"WrvCustomAppliedBlendWidth", &falcom_wrv::g_custom_applied.blend_width,
-                              custom_defaults.blend_width, 1.f, 8.f,
-                              renodx::utils::settings::SettingValueType::INTEGER});
-      applied_rows.push_back({"WrvCustomAppliedTeleportMeters", &falcom_wrv::g_custom_applied.teleport_meters,
-                              custom_defaults.teleport_meters, 4.f, 64.f,
-                              renodx::utils::settings::SettingValueType::INTEGER});
-      applied_rows.push_back({"WrvCustomAppliedSteadyDraws", &falcom_wrv::g_custom_applied.steady_draws,
-                              custom_defaults.steady_draws, 1.f, 256.f,
-                              renodx::utils::settings::SettingValueType::INTEGER});
-      applied_rows.push_back({"WrvCustomAppliedSteadyIndirect", &falcom_wrv::g_custom_applied.steady_indirect,
-                              custom_defaults.steady_indirect, 1.f, 256.f,
-                              renodx::utils::settings::SettingValueType::INTEGER});
-      applied_rows.push_back({"WrvCustomAppliedSteadyTriangles", &falcom_wrv::g_custom_applied.steady_triangles,
-                              custom_defaults.steady_triangles, 1000.f, 5000000.f,
-                              renodx::utils::settings::SettingValueType::INTEGER});
-      applied_rows.push_back({"WrvCustomAppliedBurstDraws", &falcom_wrv::g_custom_applied.burst_draws,
-                              custom_defaults.burst_draws, 1.f, 512.f,
-                              renodx::utils::settings::SettingValueType::INTEGER});
-      applied_rows.push_back({"WrvCustomAppliedBurstIndirect", &falcom_wrv::g_custom_applied.burst_indirect,
-                              custom_defaults.burst_indirect, 1.f, 512.f,
-                              renodx::utils::settings::SettingValueType::INTEGER});
-      applied_rows.push_back({"WrvCustomAppliedBurstTriangles", &falcom_wrv::g_custom_applied.burst_triangles,
-                              custom_defaults.burst_triangles, 1000.f, 10000000.f,
-                              renodx::utils::settings::SettingValueType::INTEGER});
-      applied_rows.push_back({"WrvCustomAppliedWaveFrames", &falcom_wrv::g_custom_applied.wave_frames,
-                              custom_defaults.wave_frames, 1.f, 600.f,
-                              renodx::utils::settings::SettingValueType::INTEGER});
-      applied_rows.push_back({"WrvCustomAppliedSunShadowSteps", &falcom_wrv::g_custom_applied.sun_shadow_steps,
-                              custom_defaults.sun_shadow_steps, 1.f, 32.f,
-                              renodx::utils::settings::SettingValueType::INTEGER});
-      applied_rows.push_back({"WrvCustomAppliedSunShadowStepVoxels",
-                              &falcom_wrv::g_custom_applied.sun_shadow_step_voxels,
-                              custom_defaults.sun_shadow_step_voxels, 0.5f, 8.f,
-                              renodx::utils::settings::SettingValueType::FLOAT});
-      applied_rows.push_back({"WrvCustomAppliedBounceGain", &falcom_wrv::g_custom_applied.bounce_gain,
-                              custom_defaults.bounce_gain, 0.f, 1.f,
-                              renodx::utils::settings::SettingValueType::FLOAT});
-      for (const WrvAppliedRow& row : applied_rows) {
-        settings.push_back(new renodx::utils::settings::Setting{
-            .key = row.key,
-            .binding = row.binding,
-            .value_type = row.type,
-            .default_value = row.default_value,
-            .label = row.key,
-            .section = "WRV Volume",
-            .labels = row.labels,
-            .min = row.min,
-            .max = row.max,
-            .is_visible = HiddenWrvCustomRow,
-        });
-      }
-
-      settings.push_back(new renodx::utils::settings::Setting{
-          .key = "WrvCustomApply",
-          .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
-          .can_reset = false,
-          .label = "WRV Custom Volume",
-          .section = "WRV Volume",
-          .on_draw = [sync_custom_rows]() {
-            const falcom_wrv::WrvCustomEvaluation evaluation =
-                falcom_wrv::EvaluateCustomVolume(falcom_wrv::g_custom_staged);
-            bool changed = false;
-            if (!evaluation.valid) ImGui::BeginDisabled();
-            if (ImGui::Button("Apply Volume")) {
-              if (falcom_wrv::ApplyCustomVolume()) {
-                sync_custom_rows(falcom_wrv::g_custom_applied, "WrvCustomApplied");
-                falcom_wrv::backend::g_backend.failed_tier = 0u;
-                changed = true;
-              }
-            }
-            if (!evaluation.valid) ImGui::EndDisabled();
-            ImGui::SameLine();
-            if (ImGui::Button("Revert")) {
-              falcom_wrv::g_custom_staged = falcom_wrv::g_custom_applied;
-              sync_custom_rows(falcom_wrv::g_custom_staged, "WrvCustom");
-              falcom_wrv::g_custom_apply_status = "Reverted to the applied volume.";
-              changed = true;
-            }
-            ImGui::TextDisabled("%s", falcom_wrv::g_custom_apply_status.c_str());
-            for (uint32_t cascade = 0u; cascade < evaluation.cascade_count; ++cascade) {
-              ImGui::Text("Cascade %u: %.1f x %.1f x %.1f m", cascade + 1u, evaluation.coverage[0][cascade],
-                          evaluation.coverage[1][cascade], evaluation.coverage[2][cascade]);
-            }
-            ImGui::Text("Total %llu voxels, volume %.1f MB",
-                        static_cast<unsigned long long>(evaluation.total_voxels),
-                        static_cast<double>(evaluation.vram_bytes) / (1024.0 * 1024.0));
-            ImGui::TextDisabled("GI reach %.1f m, lamp reach %.1f m", evaluation.gi_reach_m,
-                                evaluation.lamp_reach_m);
-            if (!evaluation.valid) {
-              ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "Invalid: %s", evaluation.reason.c_str());
-            }
-            return changed;
-          },
-          .is_visible = wrv_custom_visible,
-      });
-    }
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiEnabled",
-        .binding = &falcom_wrv::g_gi_enabled,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Diffuse GI",
-        .section = "GI",
-        .tooltip = "Adds the world-traced diffuse GI from the Order-1 SH chain, reprojected by GI Temporal and bound at "
-                   "t51. Off releases the GI chain and leaves the game's SH probes, GTVBGI and SSGI untouched.",
-        .labels = {"Off", "On"},
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvKaiSsgi",
-        .binding = &falcom_wrv::g_kai_ssgi,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Kai SSGI",
-        .section = "GI",
-        .tooltip = "The game's own screen-space GI. Off skips its passes, which saves performance and stops it from "
-                   "overwriting the WRV bounce. Works with WRV on or off.",
-        .labels = {"Off", "On"},
-        .is_visible = []() { return IsKai(); },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiQuality",
-        .binding = &falcom_wrv::g_gi_quality,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 2.f,
-        .label = "GI Quality",
-        .section = "GI",
-        .tooltip = "Cone set for the Order-1 SH GI trace: Low 6 cones / 12 steps, Mid 8 / 16, High 12 / 20. Each step "
-                   "also lowers the cone aperture, so higher tiers resolve tighter contact detail at a higher GPU cost.",
-        .labels = {"Low", "Mid", "High"},
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiShResolution",
-        .binding = &falcom_wrv::g_gi_sh_resolution,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 2.f,
-        .label = "GI Resolution",
-        .section = "GI",
-        .tooltip = "Trace and reconstruction resolution of the Order-1 spherical-harmonics GI pyramid. The packed "
-                   "depth+normal pyramid, the SH cone trace and the progressive depth-normal-aware upsample all scale "
-                   "with it; the fused evaluation against the full-resolution normal stays at full resolution. 1/8 is "
-                   "the default. 1/2 costs about 16x the trace pixels and 4x the GI VRAM of 1/8, so use it only when "
-                   "the eighth-res reconstruction is visibly limiting a capture.",
-        .labels = {"1/2 (Slow)", "1/4", "1/8", "1/16"},
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiTemporal",
-        .binding = &falcom_wrv::g_gi_temporal,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "GI Temporal",
-        .section = "GI",
-        .tooltip = "Reprojects the Order-1 SH trace through the game's motion vectors and accumulates it before the "
-                   "upsample. Needs a valid motion field; during loading wipes and resizes it restarts from the current "
-                   "frame instead of reprojecting.",
-        .labels = {"Off", "On"},
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiIntensity",
-        .binding = &falcom_wrv::g_gi_intensity,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "GI Intensity",
-        .section = "GI",
-        .tooltip = "Scales the WRV diffuse GI added to the SH-probe ambient.",
-        .min = 0.f,
-        .max = 2.5f,
-        .format = "%.2f",
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvProbeReplace",
-        .binding = &falcom_wrv::g_probe_replace,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.75f,
-        .label = "Probe Replace",
-        .section = "GI",
-        .tooltip = "How much of the game's SH-probe ambient WRV GI replaces inside the clipmap reach, scaled by the "
-                   "share of the hemisphere the GI trace actually hit. That share follows what the world trace sees, "
-                   "independent of the AO settings. The replacement fades out horizontally toward the clipmap edge so "
-                   "distant surfaces keep their probes with no seam.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvShadowFill",
-        .binding = &falcom_wrv::g_shadow_fill,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Shadow Fill",
-        .section = "GI",
-        .tooltip = "The game brightens the shadow side of surfaces with a flat sky fill. WRV stores that fill in the "
-                   "voxel bounce too, so surfaces in shade keep the fill's brightness and gain the bounce instead of "
-                   "turning too dark. Off removes it from the voxels and leaves the game's own fill untouched.",
-        .labels = {"Off", "On"},
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvShadowFillStrength",
-        .binding = &falcom_wrv::g_shadow_fill_strength,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Shadow Fill Strength",
-        .section = "GI",
-        .tooltip = "Brightness of the shadow fill WRV stores in the voxel bounce. 1 matches the game's fill; lower values "
-                   "darken the bounce in shade, higher values brighten it.",
-        .min = 0.f,
-        .max = 2.f,
-        .format = "%.2f",
-        .is_enabled = wrv_shadow_fill_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvShadowFillReplace",
-        .binding = &falcom_wrv::g_shadow_fill_replace,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.8f,
-        .label = "Shadow Fill Replace",
-        .section = "GI",
-        .tooltip = "How much of the game's on-screen shadow fill WRV replaces with its own bounce in shade. Scales with "
-                   "Probe Replace and fades out with the GI reach, so fully sunlit pixels never change.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = wrv_shadow_fill_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvSkyLight",
-        .binding = &falcom_wrv::g_sky_light,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Sky Lighting",
-        .section = "GI",
-        .tooltip = "Cones that leave the clipmap looking up add the sky remembered from the screen, so open surfaces "
-                   "receive sky light by direction and keep it when the sky is out of view. Voxel geometry blocks it.",
-        .labels = {"Off", "On"},
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvSkyLightStrength",
-        .binding = &falcom_wrv::g_sky_light_strength,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Sky Strength",
-        .section = "GI",
-        .tooltip = "Scales the sky colour the trace adds to open cones.",
-        .min = 0.f,
-        .max = 4.f,
-        .format = "%.2f",
-        .is_enabled = wrv_sky_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvSkyLightSaturation",
-        .binding = &falcom_wrv::g_sky_light_saturation,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Sky Saturation",
-        .section = "GI",
-        .tooltip = "Saturation of the sky colour added to the GI. 1 keeps the captured sky as it is.",
-        .min = 0.f,
-        .max = 2.f,
-        .format = "%.2f",
-        .is_enabled = wrv_sky_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvSkyLightReplace",
-        .binding = &falcom_wrv::g_sky_light_replace,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.5f,
-        .label = "Sky Replace",
-        .section = "GI",
-        .tooltip = "How much of the game's flat ambient the sky light replaces, so light is not added twice. Scales with "
-                   "Probe Replace.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = wrv_sky_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvSkyFallback",
-        .binding = &falcom_wrv::g_sky_fallback,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Sky Fallback",
-        .section = "GI",
-        .tooltip = "Uses the game's environment cube where the remembered sky has no confidence yet, so sheltered views "
-                   "still receive some sky light instead of none.",
-        .labels = {"Off", "On"},
-        .is_enabled = wrv_sky_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvSkyFallbackStrength",
-        .binding = &falcom_wrv::g_sky_fallback_strength,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Sky Fallback Strength",
-        .section = "GI",
-        .tooltip = "Scales the environment cube's contribution while the captured sky takes over.",
-        .min = 0.f,
-        .max = 4.f,
-        .format = "%.2f",
-        .is_enabled = wrv_sky_fallback_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvSkyOcclusion",
-        .binding = &falcom_wrv::g_sky_occlusion,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 2.f,
-        .label = "Sky Occlusion",
-        .section = "GI",
-        .tooltip = "How strongly walls and ceilings block sky light. Raise it if rooms glow.",
-        .min = 1.f,
-        .max = 8.f,
-        .format = "%.2f",
-        .is_enabled = wrv_sky_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvCharGiStrength",
-        .binding = &falcom_wrv::g_char_gi_strength,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.75f,
-        .label = "Character GI",
-        .section = "GI",
-        .tooltip = "Scale of the WRV bounce added to forward-lit characters, multiplied by their albedo and the fog "
-                   "transmittance.",
-        .min = 0.f,
-        .max = 1.5f,
-        .format = "%.2f",
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvCharAmbientReplace",
-        .binding = &falcom_wrv::g_char_ambient_replace,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Character Ambient Replace",
-        .section = "GI",
-        .tooltip = "Characters already carry their full ambient when the WRV bounce is added, so in shade they end up "
-                   "brighter than the world. On removes the estimated share of that ambient first; Off adds the bounce "
-                   "on top of the untouched character colour.",
-        .labels = {"Off", "On"},
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvCharAmbientReplaceStrength",
-        .binding = &falcom_wrv::g_char_ambient_replace_strength,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.6f,
-        .label = "Character Ambient Replace Strength",
-        .section = "GI",
-        .tooltip = "How much of the estimated character ambient the WRV bounce replaces, scaled by how much of the "
-                   "bounce actually reaches the character.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = wrv_char_ambient_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiConeApertureScale",
-        .binding = &falcom_wrv::g_gi_cone_aperture_scale,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "GI Cone Aperture",
-        .section = "GI",
-        .tooltip = "Multiplies the GI quality tier's cone aperture. Below 1 tightens sharp contact detail but needs more "
-                   "steps to converge; above 1 smooths the bounce.",
-        .min = 0.25f,
-        .max = 2.f,
-        .format = "%.2f",
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiMaxDistance",
-        .binding = &falcom_wrv::g_gi_max_distance,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "GI Max Distance",
-        .section = "GI",
-        .tooltip = "Scales how far a GI cone may march, as a fraction of the clipmap's guaranteed horizontal reach. "
-                   "Lower values trade distant bounce for GPU time.",
-        .min = 0.1f,
-        .max = 4.f,
-        .format = "%.2f",
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiShPacking",
-        .binding = &falcom_wrv::g_gi_sh_packing,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "GI SH Packing",
-        .section = "GI",
-        .tooltip = "Render-target layout of the Order-1 SH chain. Color L1 keeps a full RGB colour for each directional "
-                   "coefficient in three RGBA16F targets. Luma L1 keeps full RGB only for the isotropic term and stores "
-                   "the three directional coefficients as luminance in one RGBA16F plus one RG16F target, which is "
-                   "cheaper but collapses opposing coloured bounces into one hue.",
-        .labels = {"Color L1 (3 RT)", "Luma L1 (2 RT)"},
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiDownsampleMode",
-        .binding = &falcom_wrv::g_gi_downsample_mode,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "GI Depth Downsample",
-        .section = "GI",
-        .tooltip = "How each 2x2 depth+normal block is collapsed for the SH trace resolution. Average 2x2 is the "
-                   "article's recommendation: it averages every valid tap, which is what suppresses the flicker of "
-                   "skipping 63 of 64 pixels. Min Depth and Max Depth copy the closest or farthest tap with its exact "
-                   "normal, tightening thin foreground halos but losing that averaging stability.",
-        .labels = {"Average 2x2", "Min Depth", "Max Depth"},
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiUpscaleNormalPower",
-        .binding = &falcom_wrv::g_gi_upscale_normal_power,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 10.f,
-        .label = "GI Upscale Normal Power",
-        .section = "GI",
-        .tooltip = "Exponent of the normal term in the SH upsample edge stop. 10.0 is the article's standard value; "
-                   "4.0 selects its faster four-multiply path, which softens normal creases slightly.",
-        .min = 1.f,
-        .max = 32.f,
-        .format = "%.1f",
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiUpscaleDepthEpsilon",
-        .binding = &falcom_wrv::g_gi_upscale_depth_epsilon,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.0001f,
-        .label = "GI Upscale Depth Epsilon",
-        .section = "GI",
-        .tooltip = "Depth-stop epsilon of the SH upsample, in units of the 256 m linear-depth normalisation. 0.00010 is "
-                   "the article's 1e-4, i.e. 2.56 cm; raising it softens the stop until a foreground silhouette bleeds "
-                   "into the background.",
-        .min = 0.00001f,
-        .max = 0.05f,
-        .format = "%.5f",
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiShDeringing",
-        .binding = &falcom_wrv::g_gi_sh_deringing,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "GI SH Deringing",
-        .section = "GI",
-        .tooltip = "Strength of the Sloan non-negative clamp on the Order-1 directional lobes. 1.00 caps every lobe at "
-                   "L0 / sqrt(3) and removes the dark ringing a strong coloured bounce can produce; 0.00 keeps the raw "
-                   "coefficients for comparison.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiShCalibration",
-        .binding = &falcom_wrv::g_gi_sh_calibration,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "GI SH Irradiance Conv",
-        .section = "GI",
-        .tooltip = "Irradiance applies the Lambertian cosine convolution (A1 = 2/3) to the directional coefficients, "
-                   "which reproduces GI Intensity = 1.0 from the hemisphere path exactly. Paper Raw keeps the article's "
-                   "unconvolved coefficients (A1 = 1), which reads brighter with stronger directional contrast; with "
-                   "Deringing at 1.00 the widest lobes clamp back toward the irradiance result.",
-        .labels = {"Irradiance (Cos A1=2/3)", "Paper Raw (No Conv)"},
-        .is_enabled = wrv_gi_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiSvgfHistory",
-        .binding = &falcom_wrv::g_gi_svgf_history,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.94f,
-        .label = "GI History Weight",
-        .section = "GI",
-        .tooltip = "Temporal weight of the SH history. Lower reacts faster and is noisier; the reprojector still "
-                   "raises the weight toward the history length while the accumulation warms up.",
-        .min = 0.f,
-        .max = 0.98f,
-        .format = "%.2f",
-        .is_enabled = wrv_gi_temporal_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiSvgfHistoryLength",
-        .binding = &falcom_wrv::g_gi_svgf_history_length,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 64.f,
-        .label = "GI History Length",
-        .section = "GI",
-        .tooltip = "Maximum accumulated SH history length the reprojector trusts before it stops raising the temporal "
-                   "weight.",
-        .min = 4.f,
-        .max = 128.f,
-        .format = "%.0f",
-        .is_enabled = wrv_gi_temporal_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiShIsFast",
-        .binding = &falcom_wrv::g_gi_sh_isfast,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "GI IS-FAST Noise",
-        .section = "GI",
-        .tooltip = "Rotates each SH cone set with the shared IS-FAST noise volume while GI Temporal is reprojecting, so "
-                   "the temporal accumulation averages a different sampling pattern every frame. Without a usable "
-                   "noise texture or motion it keeps the fixed deterministic cone directions.",
-        .labels = {"Off", "On"},
-        .is_enabled = wrv_gi_temporal_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiSvgfDepthReject",
-        .binding = &falcom_wrv::g_gi_svgf_depth_reject,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.2f,
-        .label = "GI Depth Reject",
-        .section = "GI",
-        .tooltip = "Relative view-distance tolerance of a reprojected SH history tap. Taps further than this lose their "
-                   "history and reset to the current frame.",
-        .min = 0.f,
-        .max = 4.f,
-        .format = "%.2f",
-        .is_enabled = wrv_gi_temporal_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvGiSvgfNormalReject",
-        .binding = &falcom_wrv::g_gi_svgf_normal_reject,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = -1.f,
-        .label = "GI Normal Reject",
-        .section = "GI",
-        .tooltip = "Cosine threshold a reprojected SH history tap must meet against the current normal. 0 accepts every "
-                   "orientation; values near 1 reject all but nearly identical normals.",
-        .min = -1.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = wrv_gi_temporal_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoMode",
-        .binding = &falcom_wrv::g_ao_mode,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = static_cast<float>(falcom_wrv::WrvAoMode::Unified),
-        .label = "Macro AO",
-        .section = "AO",
-        .tooltip = "How the world-traced macro AO combines with the game's AO. Off leaves CORTAO/GTVBAO untouched. "
-                   "Hybrid Macro only lowers the existing AO where the world is more occluded (min, never a second "
-                   "multiply). Unified replaces the deferred AO with the WRV term.",
-        .labels = {"Off", "Hybrid Macro", "Unified"},
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoQuality",
-        .binding = &falcom_wrv::g_ao_quality,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 2.f,
-        .label = "AO Quality",
-        .section = "AO",
-        .tooltip = "Cone set for the AO trace: Low 3 cones / 8 steps, Mid 4 / 10, High 6 / 12. Higher tiers resolve "
-                   "tighter occlusion at a higher GPU cost.",
-        .labels = {"Low", "Mid", "High"},
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoIsFast",
-        .binding = &falcom_wrv::g_ao_isfast,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "AO IS-FAST Noise",
-        .section = "AO",
-        .tooltip = "Uses the shared IS-FAST noise volume to rotate the AO cone basis and its per-cone step seed. Off "
-                   "restores the interleaved-gradient sequence. Without a usable noise texture AO keeps the IGN "
-                   "sequence.",
-        .labels = {"Off", "On"},
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoResolution",
-        .binding = &falcom_wrv::g_ao_resolution,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "AO Resolution",
-        .section = "AO",
-        .tooltip = "Trace resolution of macro AO. 1/2 (Half) reconstructs with a 9-tap bilateral upsample; Full traces "
-                   "every pixel and skips the upsample and its VRAM.",
-        .labels = {"1/2 (Half)", "Full"},
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoStrength",
-        .binding = &falcom_wrv::g_ao_strength,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "AO Strength",
-        .section = "AO",
-        .tooltip = "Exponent applied to the WRV macro AO before it composes with the game's AO.",
-        .min = 0.f,
-        .max = 2.f,
-        .format = "%.2f",
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoRadius",
-        .binding = &falcom_wrv::g_ao_radius,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "AO Radius",
-        .section = "AO",
-        .tooltip = "Macro occlusion radius in meters. Short rays read contact detail, long rays read room-scale "
-                   "grounding.",
-        .min = 0.5f,
-        .max = 12.f,
-        .format = "%.2f",
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoDetail",
-        .binding = &falcom_wrv::g_ao_detail,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.5f,
-        .label = "Detail AO",
-        .section = "AO",
-        .tooltip = "Adds short-range screen-space contact shading the voxels are too coarse to show. 0 turns the term "
-                   "off and skips its cost entirely.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoDetailRadius",
-        .binding = &falcom_wrv::g_ao_detail_radius,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Detail AO Radius",
-        .section = "AO",
-        .tooltip = "Reach of the detail AO term in meters. Short reaches read creases and contact only.",
-        .min = 0.1f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = [wrv_ao_row_enabled]() {
-          return wrv_ao_row_enabled()
-                 && (falcom_wrv::g_ao_detail > 0.f
-                     || (falcom_wrv::g_char_ao >= 0.5f && falcom_wrv::g_char_micro_ao >= 0.5f));
-        },
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvCharAo",
-        .binding = &falcom_wrv::g_char_ao,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Character AO",
-        .section = "AO",
-        .tooltip = "Lets the world voxels shade characters. Off keeps only the game's own character AO.",
-        .labels = {"Off", "On"},
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvCharMacroAo",
-        .binding = &falcom_wrv::g_char_macro_ao,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Character Macro AO",
-        .section = "AO",
-        .tooltip = "Large-scale shading from the voxels on characters: contact with walls, floors and ceilings.",
-        .labels = {"Off", "On"},
-        .is_enabled = wrv_char_ao_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvCharMacroAoStrength",
-        .binding = &falcom_wrv::g_char_macro_ao_strength,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.5f,
-        .label = "Character Macro AO Strength",
-        .section = "AO",
-        .tooltip = "How much of the large-scale shading reaches the character colour.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = wrv_char_macro_ao_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvCharMicroAo",
-        .binding = &falcom_wrv::g_char_micro_ao,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Character Micro AO",
-        .section = "AO",
-        .tooltip = "Short-range contact shading on characters: creases where the body meets itself or the ground.",
-        .labels = {"Off", "On"},
-        .is_enabled = wrv_char_ao_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvCharMicroAoStrength",
-        .binding = &falcom_wrv::g_char_micro_ao_strength,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.5f,
-        .label = "Character Micro AO Strength",
-        .section = "AO",
-        .tooltip = "How much of the short-range contact shading reaches the character colour.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = wrv_char_micro_ao_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoExcludeFoliage",
-        .binding = &falcom_wrv::g_ao_exclude_foliage,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Foliage Exclusion",
-        .section = "AO",
-        .tooltip = "Keeps alpha-tested foliage out of world AO and out of the voxel volume: foliage neither receives "
-                   "nor casts world AO and casts no bounce, but still receives GI bounce. Marked leaf texels and "
-                   "foliage meshes are not injected and keep no world occlusion, which removes dark haloing and "
-                   "wind shimmer on and behind leaves.",
-        .labels = {"Off", "On"},
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoFoliageValue",
-        .binding = &falcom_wrv::g_ao_foliage_value,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.f,
-        .label = "Foliage AO Value",
-        .section = "AO",
-        .tooltip = "How much world AO a marked foliage pixel keeps while Foliage Exclusion is on. 0 disables it "
-                   "entirely, 1 restores the unexcluded result.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = [wrv_ao_row_enabled]() {
-          return wrv_ao_row_enabled() && falcom_wrv::g_ao_exclude_foliage >= 0.5f;
-        },
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoSkyWeight",
-        .binding = &falcom_wrv::g_ao_sky_weight,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.20f,
-        .label = "AO Sky Weight",
-        .section = "AO",
-        .tooltip = "How much sky visibility scales the macro AO. Zero keeps the AO purely geometric.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoFalloffPower",
-        .binding = &falcom_wrv::g_ao_falloff_power,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 2.f,
-        .label = "AO Falloff Power",
-        .section = "AO",
-        .tooltip = "Exponent of the distance falloff inside the AO radius. Higher values concentrate occlusion near the "
-                   "contact point.",
-        .min = 0.f,
-        .max = 8.f,
-        .format = "%.2f",
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoConeApertureScale",
-        .binding = &falcom_wrv::g_ao_cone_aperture_scale,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "AO Cone Aperture",
-        .section = "AO",
-        .tooltip = "Multiplies the AO quality tier's cone aperture. Below 1 tightens contact detail, above 1 smooths the "
-                   "occlusion.",
-        .min = 0.25f,
-        .max = 2.f,
-        .format = "%.2f",
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoDenoiseSpatialEnabled",
-        .binding = &falcom_wrv::g_ao_denoise_spatial_enabled,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "AO Spatial Filter",
-        .section = "AO",
-        .tooltip = "Enables the slim 3x3 cross-bilateral a-trous filter on the AO history. Off keeps temporal "
-                   "accumulation running, so AO stays stable but noisier.",
-        .labels = {"Off", "On"},
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoSvgfHistory",
-        .binding = &falcom_wrv::g_ao_svgf_history,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.90f,
-        .label = "AO History Weight",
-        .section = "AO",
-        .tooltip = "Temporal history weight of the AO reprojector. Lower reacts faster and is noisier.",
-        .min = 0.f,
-        .max = 0.98f,
-        .format = "%.2f",
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoSvgfIterations",
-        .binding = &falcom_wrv::g_ao_svgf_iterations,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "AO Iterations",
-        .section = "AO",
-        .tooltip = "A-trous iterations of the AO spatial filter (steps 1, 2, 4, 8). Off keeps temporal accumulation "
-                   "only.",
-        .labels = {"Off", "1", "2", "3", "4"},
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoDenoiseDepthSigma",
-        .binding = &falcom_wrv::g_ao_denoise_depth_sigma,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 3.f,
-        .label = "AO Depth Sigma",
-        .section = "AO",
-        .tooltip = "Depth tolerance of the AO spatial filter, as a percentage of view distance. Larger values filter "
-                   "across more depth variation.",
-        .min = 0.05f,
-        .max = 32.f,
-        .format = "%.2f",
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoDenoiseNormalPower",
-        .binding = &falcom_wrv::g_ao_denoise_normal_power,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 16.f,
-        .label = "AO Normal Power",
-        .section = "AO",
-        .tooltip = "Exponent of the normal term in the AO spatial and upsample edge stops. Higher values keep normals "
-                   "sharper.",
-        .min = 0.f,
-        .max = 256.f,
-        .format = "%.0f",
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoDenoiseHistoryLength",
-        .binding = &falcom_wrv::g_ao_denoise_history_length,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 32.f,
-        .label = "AO History Length",
-        .section = "AO",
-        .tooltip = "Maximum accumulated AO history length before the temporal weight stops rising.",
-        .min = 4.f,
-        .max = 128.f,
-        .format = "%.0f",
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoDenoiseDepthReject",
-        .binding = &falcom_wrv::g_ao_denoise_depth_reject,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.15f,
-        .label = "AO Depth Reject",
-        .section = "AO",
-        .tooltip = "Relative view-distance tolerance of a reprojected AO history tap. Taps further than this restart "
-                   "from the current frame.",
-        .min = 0.f,
-        .max = 4.f,
-        .format = "%.2f",
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvAoDenoiseNormalReject",
-        .binding = &falcom_wrv::g_ao_denoise_normal_reject,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = -1.f,
-        .label = "AO Normal Reject",
-        .section = "AO",
-        .tooltip = "Cosine threshold a reprojected AO history tap must meet against the current normal. 0 accepts every "
-                   "orientation; values near 1 reject all but nearly identical normals.",
-        .min = -1.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = wrv_ao_row_enabled,
-        .is_visible = wrv_advanced,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflections",
-        .binding = &falcom_wrv::g_reflections,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "WRV Reflections",
-        .section = "WRV Reflections",
-        .tooltip = "Replaces the game's environment-cube specular at cube and crystal reflection sites with a specular "
-                   "cone traced through the WRV clipmap, resolved to a full-resolution t52 image. Off leaves every "
-                   "lighting shader bit-identical. Planar mirrors, crystal refraction and characters keep their game "
-                   "samples.",
-        .labels = {"Off", "On"},
-        .is_visible = wrv_visible,
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflIntensity",
-        .binding = &falcom_wrv::g_refl_intensity,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Reflection Intensity",
-        .section = "WRV Reflections",
-        .tooltip = "Scales the traced reflected light before it replaces the game's cube sample.",
-        .min = 0.f,
-        .max = 2.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflRoughnessScale",
-        .binding = &falcom_wrv::g_refl_roughness_scale,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Roughness Scale",
-        .section = "WRV Reflections",
-        .tooltip = "Multiplies the game's mip fraction. 1.0 is Falcom: the cone blurs exactly like the environment "
-                   "cube. Below 1 is sharper, above 1 blurrier.",
-        .min = 0.f,
-        .max = 3.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflRoughnessCurve",
-        .binding = &falcom_wrv::g_refl_roughness_curve,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Roughness Curve",
-        .section = "WRV Reflections",
-        .tooltip = "Exponent on the mip fraction: above 1 keeps more surfaces near-mirror, below 1 pushes mid-gloss "
-                   "toward rough. 1.0 is Falcom.",
-        .min = 0.25f,
-        .max = 4.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflMirrorThreshold",
-        .binding = &falcom_wrv::g_refl_mirror_threshold,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.f,
-        .label = "Mirror Threshold",
-        .section = "WRV Reflections",
-        .tooltip = "Mip fractions below this become perfect mirrors; the rest of the range is rescaled so no surface "
-                   "takes a brightness step. 0 is Falcom.",
-        .min = 0.f,
-        .max = 0.3f,
-        .format = "%.3f",
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflFallbackStart",
-        .binding = &falcom_wrv::g_refl_fallback_start,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.85f,
-        .label = "Rough Fallback Start",
-        .section = "WRV Reflections",
-        .tooltip = "Above this tuned roughness the WRV result fades back to the game's cube, whose rough blur is "
-                   "already right and cheaper.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflFallbackWidth",
-        .binding = &falcom_wrv::g_refl_fallback_width,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.10f,
-        .label = "Rough Fallback Width",
-        .section = "WRV Reflections",
-        .tooltip = "Width of the fade from the WRV result to the game's cube after Rough Fallback Start.",
-        .min = 0.01f,
-        .max = 0.5f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflApplySurfaces",
-        .binding = &falcom_wrv::g_refl_apply_surfaces,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Apply to Surfaces",
-        .section = "WRV Reflections",
-        .tooltip = "Path A cube sites (material flag 4, not the planar mirror).",
-        .labels = {"Off", "On"},
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflApplyCrystal",
-        .binding = &falcom_wrv::g_refl_apply_crystal,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Apply to Crystal",
-        .section = "WRV Reflections",
-        .tooltip = "Crystal reflection taps (material flag 8 without flag 4). Crystal refraction keeps the game's cube.",
-        .labels = {"Off", "On"},
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflApplyPlanar",
-        .binding = &falcom_wrv::g_refl_apply_planar,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "Override Planar Mirrors",
-        .section = "WRV Reflections",
-        .tooltip = "Lets WRV replace the game's real planar mirror render (material flag 32). Off keeps texMirror_g.",
-        .labels = {"Off", "On"},
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflDynCubeSkip",
-        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
-        .can_reset = false,
-        .label = "DynCube",
-        .section = "WRV Reflections",
-        .on_draw = []() {
-          const bool skipped = falcom_wrv::DynCubeSitesOwned() && shader_injection.dynCube_debug < 0.5f;
-          ImGui::TextWrapped("DynCube: skipped for %s / still running for %s",
-                             skipped ? "the Path A cube and crystal sites (their DynCube flags and the DynCube SSR pass)"
-                                     : "nothing",
-                             "forward t17 glass and characters, the capture/filter chain and the water SSR composite");
-          return false;
-        },
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflMissFallback",
-        .binding = &falcom_wrv::g_refl_miss_fallback,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Miss Fallback",
-        .section = "WRV Reflections",
-        .tooltip = "What fills a ray or cone that does not reach full opacity: the remembered sky, the environment cube "
-                   "at the Falcom-matched mip, both blended by sky confidence, or black.",
-        .labels = {"Sky + Env cube", "Env cube only", "Sky only", "Black"},
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflMissStrength",
-        .binding = &falcom_wrv::g_refl_miss_strength,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Miss Fallback Strength",
-        .section = "WRV Reflections",
-        .tooltip = "Brightness of the miss fallback.",
-        .min = 0.f,
-        .max = 2.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflTraceResolution",
-        .binding = &falcom_wrv::g_refl_trace_resolution,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "Trace Resolution",
-        .section = "WRV Reflections",
-        .tooltip = "Resolution of the cone trace. The resolve always writes the full internal resolution.",
-        .labels = {"Full", "Half", "Quarter"},
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflConeMaxSteps",
-        .binding = &falcom_wrv::g_refl_max_steps,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 64.f,
-        .label = "Cone Max Steps",
-        .section = "WRV Reflections",
-        .tooltip = "Longer or more accurate cones versus cost.",
-        .min = 8.f,
-        .max = 256.f,
-        .format = "%d",
-        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflConeStepScale",
-        .binding = &falcom_wrv::g_refl_step_scale,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Cone Step Scale",
-        .section = "WRV Reflections",
-        .tooltip = "Step length relative to the cone width. Smaller is more accurate and more leak-proof but slower.",
-        .min = 0.25f,
-        .max = 3.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflConeStartOffset",
-        .binding = &falcom_wrv::g_refl_start_offset,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.5f,
-        .label = "Cone Start Offset",
-        .section = "WRV Reflections",
-        .tooltip = "Cone origin offset along the surface normal, in cascade-0 voxels: self-occlusion versus contact gap.",
-        .min = 0.25f,
-        .max = 4.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflConeMinAperture",
-        .binding = &falcom_wrv::g_refl_min_aperture_degrees,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.5f,
-        .label = "Cone Min Aperture",
-        .section = "WRV Reflections",
-        .tooltip = "Sharpest cone, i.e. how sharp off-screen mirrors get; the clipmap voxel size still limits detail.",
-        .min = 0.2f,
-        .max = 10.f,
-        .format = "%.2f deg",
-        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflConeApertureScale",
-        .binding = &falcom_wrv::g_refl_aperture_scale,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Cone Aperture Scale",
-        .section = "WRV Reflections",
-        .tooltip = "Widens or narrows every cone on top of the Falcom-matched mapping.",
-        .min = 0.25f,
-        .max = 3.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflConeMaxDistance",
-        .binding = &falcom_wrv::g_refl_max_distance,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Cone Max Distance",
-        .section = "WRV Reflections",
-        .tooltip = "Distance after which the cone stops and takes the miss fallback, as a fraction of the guaranteed "
-                   "clipmap reach (never less than 1 m).",
-        .min = 0.05f,
-        .max = 1.f,
-        .format = "%.2f x reach",
-        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflOpacityCutoff",
-        .binding = &falcom_wrv::g_refl_opacity_cutoff,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.95f,
-        .label = "Cone Opacity Cutoff",
-        .section = "WRV Reflections",
-        .tooltip = "Opacity at which a cone counts as a hit and stops marching.",
-        .min = 0.5f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflLeakBias",
-        .binding = &falcom_wrv::g_refl_leak_bias,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Cone Leak Bias",
-        .section = "WRV Reflections",
-        .tooltip = "Opacity boost against thin-wall leaks.",
-        .min = 0.5f,
-        .max = 3.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSsr",
-        .binding = &falcom_wrv::g_refl_ssr,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Screen-Space Reflections",
-        .section = "WRV Reflections",
-        .tooltip = "Traces a screen-space ray through the depth pyramid for glossy surfaces and hands the result to the "
-                   "cone composite, so reflections keep contact detail the clipmap cannot resolve. Off is cone-only.",
-        .labels = {"Off", "On"},
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSsrColourSource",
-        .binding = &falcom_wrv::g_refl_ssr_colour_source,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "SSR Colour Source",
-        .section = "WRV Reflections",
-        .tooltip = "Previous frame: the lit HDR scene the tonemap draw showed, reprojected through the game's motion "
-                   "vectors, so hits carry the exact game look including fog and characters. WRV radiance: this frame's "
-                   "half-resolution sender radiance, no lag but approximate and without specular.",
-        .labels = {"Previous frame", "WRV radiance"},
-        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
-          return wrv_visible() && wrv_ssr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSsrMaxIntersections",
-        .binding = &falcom_wrv::g_refl_ssr_max_intersections,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 64.f,
-        .label = "SSR Max Intersections",
-        .section = "WRV Reflections",
-        .tooltip = "Hi-Z steps a screen-space ray may take. More steps reach further at mirror accuracy but cost more.",
-        .min = 8.f,
-        .max = 256.f,
-        .format = "%d",
-        .is_visible = [wrv_visible, wrv_advanced, wrv_ssr_row_enabled]() {
-          return wrv_visible() && wrv_advanced() && wrv_ssr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSsrMostDetailedMip",
-        .binding = &falcom_wrv::g_refl_ssr_most_detailed_mip,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "SSR Most Detailed Mip",
-        .section = "WRV Reflections",
-        .tooltip = "Highest-detail depth pyramid level a glossy ray starts from. Higher is faster but loses thin detail; "
-                   "mirror pixels always start at level 0.",
-        .min = 0.f,
-        .max = 3.f,
-        .format = "%d",
-        .is_visible = [wrv_visible, wrv_advanced, wrv_ssr_row_enabled]() {
-          return wrv_visible() && wrv_advanced() && wrv_ssr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSsrDepthThickness",
-        .binding = &falcom_wrv::g_refl_ssr_depth_thickness,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.15f,
-        .label = "SSR Depth Thickness",
-        .section = "WRV Reflections",
-        .tooltip = "Depth difference a screen-space hit may sit behind the surface and still count. Thicker hides gaps, "
-                   "thinner avoids false hits behind objects.",
-        .min = 0.01f,
-        .max = 2.f,
-        .format = "%.2f m",
-        .is_visible = [wrv_visible, wrv_advanced, wrv_ssr_row_enabled]() {
-          return wrv_visible() && wrv_advanced() && wrv_ssr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSsrMaxRayLength",
-        .binding = &falcom_wrv::g_refl_ssr_max_ray_length,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 50.f,
-        .label = "SSR Max Ray Length",
-        .section = "WRV Reflections",
-        .tooltip = "Longest screen-space ray in metres. Beyond this the hit is discarded and the cone takes over.",
-        .min = 1.f,
-        .max = 500.f,
-        .format = "%.0f m",
-        .is_visible = [wrv_visible, wrv_advanced, wrv_ssr_row_enabled]() {
-          return wrv_visible() && wrv_advanced() && wrv_ssr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSsrRoughnessCutoff",
-        .binding = &falcom_wrv::g_refl_ssr_roughness_cutoff,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.55f,
-        .label = "SSR Roughness Cutoff",
-        .section = "WRV Reflections",
-        .tooltip = "Tuned roughness above which no screen-space ray is traced; those surfaces are cone-only.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
-          return wrv_visible() && wrv_ssr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSsrRoughnessFade",
-        .binding = &falcom_wrv::g_refl_ssr_roughness_fade,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.20f,
-        .label = "SSR Roughness Fade",
-        .section = "WRV Reflections",
-        .tooltip = "Width of the fade from the screen-space hit to the cone above SSR Roughness Cutoff.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
-          return wrv_visible() && wrv_ssr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSsrRaysPerQuad",
-        .binding = &falcom_wrv::g_refl_ssr_rays_per_quad,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "SSR Rays per Quad",
-        .section = "WRV Reflections",
-        .tooltip = "Rays traced for a glossy 2x2 pixel quad; the rest of the quad reuses that ray's result. Mirror pixels "
-                   "always get one ray each.",
-        .labels = {"1", "2", "4"},
-        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
-          return wrv_visible() && wrv_ssr_row_enabled();
-        },
-    });
-    // M3.3: the temporal variance mask written by the DNSR temporal resolve drives the extra rays here.
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSsrVarianceGuided",
-        .binding = &falcom_wrv::g_refl_ssr_variance_guided,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "SSR Variance-Guided Rays",
-        .section = "WRV Reflections",
-        .tooltip = "Lets a pixel whose tile had high temporal variance last frame shoot its own ray instead of taking a "
-                   "copied one. Needs Denoiser = DNSR.",
-        .labels = {"Off", "On"},
-        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
-          return wrv_visible() && wrv_ssr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSsrVarianceThreshold",
-        .binding = &falcom_wrv::g_refl_ssr_variance_threshold,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.002f,
-        .label = "SSR Variance Threshold",
-        .section = "WRV Reflections",
-        .tooltip = "Luminance change between the history and the resolved sample above which the pixel is marked noisy "
-                   "for next frame's variance-guided rays.",
-        .min = 0.f,
-        .max = 0.05f,
-        .format = "%.4f",
-        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
-          return wrv_visible() && wrv_ssr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSsrEdgeFade",
-        .binding = &falcom_wrv::g_refl_ssr_edge_fade,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.10f,
-        .label = "SSR Edge Fade",
-        .section = "WRV Reflections",
-        .tooltip = "Width of the fade where a screen-space hit approaches the screen border, in fractions of the screen.",
-        .min = 0.f,
-        .max = 0.5f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
-          return wrv_visible() && wrv_ssr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSsrGrazingStart",
-        .binding = &falcom_wrv::g_refl_ssr_grazing_start,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.65f,
-        .label = "SSR Grazing Fade Start",
-        .section = "WRV Reflections",
-        .tooltip = "N dot V at which the fade for rays heading back toward the camera starts.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
-          return wrv_visible() && wrv_ssr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSsrGrazingEnd",
-        .binding = &falcom_wrv::g_refl_ssr_grazing_end,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.92f,
-        .label = "SSR Grazing Fade End",
-        .section = "WRV Reflections",
-        .tooltip = "N dot V at which the screen-space hit is fully faded out toward the cone.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
-          return wrv_visible() && wrv_ssr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSsrConfidenceStrength",
-        .binding = &falcom_wrv::g_refl_ssr_confidence_strength,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "SSR Confidence Strength",
-        .section = "WRV Reflections",
-        .tooltip = "Biases the hand-off between the screen-space hit and the cone. 0 is cone-only, above 1 trusts weak "
-                   "screen-space hits sooner.",
-        .min = 0.f,
-        .max = 2.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
-          return wrv_visible() && wrv_ssr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflTemporalStrength",
-        .binding = &falcom_wrv::g_refl_temporal_strength,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.95f,
-        .label = "Temporal Strength",
-        .section = "WRV Reflections",
-        .tooltip = "History weight of the reflection denoiser: higher is smoother and ghosts more.",
-        .min = 0.f,
-        .max = 0.99f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflTemporalClamp",
-        .binding = &falcom_wrv::g_refl_temporal_clamp,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Temporal Clamp",
-        .section = "WRV Reflections",
-        .tooltip = "Neighbourhood clamp width in standard deviations: wider accepts more history and ghosts more.",
-        .min = 0.5f,
-        .max = 3.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflMirrorSharpness",
-        .binding = &falcom_wrv::g_refl_mirror_sharpness,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Mirror Sharpness",
-        .section = "WRV Reflections",
-        .tooltip = "Removes the spatial and temporal filtering as roughness approaches 0, keeping mirrors sharp.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflDenoiser",
-        .binding = &falcom_wrv::g_refl_denoiser,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "Denoiser",
-        .section = "WRV Reflections",
-        .tooltip = "DNSR runs the AMD reflection denoiser (spatial, temporal, blur) at trace resolution before the guided "
-                   "upsample. Simple keeps the earlier upsample-then-temporal filter. Off composites the raw trace "
-                   "straight to the upsample.",
-        .labels = {"Simple", "DNSR", "Off"},
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflHitReprojection",
-        .binding = &falcom_wrv::g_refl_hit_reprojection,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Hit-Distance Reprojection",
-        .section = "WRV Reflections",
-        .tooltip = "Reprojects DNSR history with the traced ray length and the previous frame's view-projection, so "
-                   "reflections on and off the screen stay parallax-correct. Off uses the game's motion vectors.",
-        .labels = {"Off", "On"},
-        .is_visible = [wrv_visible, wrv_dnsr_row_enabled]() {
-          return wrv_visible() && wrv_dnsr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflSpatialRadius",
-        .binding = &falcom_wrv::g_refl_spatial_radius,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "Spatial Radius",
-        .section = "WRV Reflections",
-        .tooltip = "DNSR spatial resolve radius: 0 copies the center texel, 3 is AMD's full 15-tap Halton set.",
-        .min = 0.f,
-        .max = 3.f,
-        .format = "%d",
-        .is_visible = [wrv_visible, wrv_dnsr_row_enabled]() {
-          return wrv_visible() && wrv_dnsr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflBlurPass",
-        .binding = &falcom_wrv::g_refl_blur_pass,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Blur Pass",
-        .section = "WRV Reflections",
-        .tooltip = "Final DNSR 5x5 roughness-aware blur. Off resolves the temporally denoised result directly.",
-        .labels = {"Off", "On"},
-        .is_visible = [wrv_visible, wrv_dnsr_row_enabled]() {
-          return wrv_visible() && wrv_dnsr_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflApplyWater",
-        .binding = &falcom_wrv::g_refl_apply_water,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Apply to Water",
-        .section = "WRV Reflections",
-        .tooltip = "Replaces the game's water SSR march and temporal lerp on water pixels with the WRV trace, using that "
-                   "draw's own depth and normals. Off leaves the water SSR shaders bit-identical.",
-        .labels = {"Off", "On"},
-        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-          return wrv_visible() && wrv_refl_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflWaterIntensity",
-        .binding = &falcom_wrv::g_refl_water_intensity,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Water Reflection Intensity",
-        .section = "WRV Reflections",
-        .tooltip = "Scales the traced reflected light the water SSR shaders emit for water pixels.",
-        .min = 0.f,
-        .max = 2.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_water_row_enabled]() {
-          return wrv_visible() && wrv_water_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflWaterRoughness",
-        .binding = &falcom_wrv::g_refl_water_roughness,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "Water Roughness",
-        .section = "WRV Reflections",
-        .tooltip = "Mirror forces a perfect mirror. Game uses the game's own water roughness term from the march's "
-                   "material buffer (Sora 2nd water is already a mirror). Custom uses the slider below.",
-        .labels = {"Mirror", "Game", "Custom"},
-        .is_visible = [wrv_visible, wrv_water_row_enabled]() {
-          return wrv_visible() && wrv_water_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflWaterRoughnessValue",
-        .binding = &falcom_wrv::g_refl_water_roughness_value,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 0.1f,
-        .label = "Water Roughness Value",
-        .section = "WRV Reflections",
-        .tooltip = "Water roughness used by the Custom mode. 0 is a mirror; the range stays narrow because water is "
-                   "smooth.",
-        .min = 0.f,
-        .max = 0.3f,
-        .format = "%.3f",
-        .is_visible = [wrv_visible, wrv_water_custom_row_enabled]() {
-          return wrv_visible() && wrv_water_custom_row_enabled();
-        },
-    });
-    settings.push_back(new renodx::utils::settings::Setting{
-        .key = "WrvReflWaterConfidence",
-        .binding = &falcom_wrv::g_refl_water_confidence,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Water Confidence",
-        .section = "WRV Reflections",
-        .tooltip = "Alpha the water trace writes downstream. Below 1 the game's own water march and history keep the "
-                   "rest.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_visible = [wrv_visible, wrv_water_row_enabled]() {
-          return wrv_visible() && wrv_water_row_enabled();
-        },
-    });
-  }
-  falcom_world::Use(fdw_reason, IsSora2nd());
-  falcom_ui::Use(fdw_reason, &settings);
-  if (fdw_reason == DLL_PROCESS_ATTACH) {
-    falcom_world::bvh::SyncBvhSettings();
-  }
-  if (fdw_reason == DLL_PROCESS_DETACH) {
-    renodx::utils::pipeline::UnregisterOnInitCallback(OnInitPipelineCapture);
-    renodx::utils::pipeline::UnregisterOnInitCallback(falcom_extended_shadows::OnInitPipeline);
-    renodx::utils::pipeline::UnregisterOnInitCallback(falcom_wrv::OnInitPipeline);
-    renodx::utils::pipeline::UnregisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
-    renodx::utils::command_action::Unregister(falcom_world::rt12::ForwardEnvDrawCallback{});
-  }
-  renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
-  if (fdw_reason == DLL_PROCESS_ATTACH) {
-    renodx::utils::pipeline::RegisterOnInitCallback(OnInitPipelineCapture);
-    renodx::utils::pipeline::RegisterOnInitCallback(falcom_extended_shadows::OnInitPipeline);
-    // WRV M0: classify vertex/pixel shaders once at creation so the draw census is a table lookup.
-    renodx::utils::pipeline::RegisterOnInitCallback(falcom_wrv::OnInitPipeline);
-    // A74 M1.6: utils::pipeline only accepts callbacks once mods::shader::Use has attached it.
-    if (falcom_world::g_state.supported && (falcom_world::HookOffMask() & 128u) == 0u) {
-      renodx::utils::pipeline::RegisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
-      renodx::utils::command_action::RegisterCallback(
-          falcom_world::rt12::ForwardEnvDrawCallback{},
-          {.shader_hash = 0u,
-           .command_types = renodx::utils::command_action::COMMAND_TYPE_DRAW | renodx::utils::command_action::COMMAND_TYPE_DRAW_INDEXED});
-    }
   }
   return TRUE;
 }
