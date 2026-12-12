@@ -33,11 +33,13 @@ constexpr std::array<std::pair<uint32_t, rtgi_patcher::Role>, rtgi_patcher::ROLE
     {0x14FA42ABu, rtgi_patcher::Role::RESOLVE_HIGH},
     {0x596D3E8Fu, rtgi_patcher::Role::TEMPORAL_FILTER_MEDIUM},
     {0x0B33C6D8u, rtgi_patcher::Role::UPSCALE_2X_MEDIUM},
+    {0x7A3FD6D7u, rtgi_patcher::Role::SSR_PREPARE_INPUTS_FULL_RES},
+    {0xA0A6661Du, rtgi_patcher::Role::SSR_TIDY_CHECKERBOARD},
 }};
 constexpr size_t EXPECTED_CSO_COUNT = 3486u;
 constexpr size_t EXPECTED_HASH_NAMED_CSO_COUNT = 3479u;
 constexpr size_t EXPECTED_LIVE_CSO_COUNT = 7u;
-constexpr size_t EXPECTED_DEBUG_NAME_MATCH_COUNT = 12u;
+constexpr size_t EXPECTED_DEBUG_NAME_MATCH_COUNT = 14u;
 constexpr size_t CONTAINER_PART_COUNT_OFFSET = 28u;
 constexpr size_t CONTAINER_PART_OFFSETS_OFFSET = 32u;
 constexpr size_t PART_DATA_OFFSET = 8u;
@@ -124,8 +126,13 @@ int main(int argc, char** argv) {
                              || expected_role == rtgi_patcher::Role::TEMPORAL_FILTER_MEDIUM);
     if (shares_abi) {
       if (stripped_classification.kind != rtgi_patcher::MatchKind::PSV0_AMBIGUOUS) fail(file_name, "stripped temporal filter not ambiguous");
-    } else if (stripped_classification.kind != rtgi_patcher::MatchKind::PSV0 || stripped_classification.role != expected_role) {
-      fail(file_name, "stripped target not matched by PSV0 fallback");
+    } else if (rtgi_patcher::TARGETS[static_cast<size_t>(expected_role)].psv0_fallback) {
+      if (stripped_classification.kind != rtgi_patcher::MatchKind::PSV0
+          || stripped_classification.role != expected_role) {
+        fail(file_name, "stripped target not matched by PSV0 fallback");
+      }
+    } else if (stripped_classification.kind != rtgi_patcher::MatchKind::NONE) {
+      fail(file_name, "stripped target matched without a PSV0 fallback");
     }
 
     for (const bool perturb_first_resource : {false, true}) {
