@@ -163,8 +163,9 @@ struct alignas(16) WrvGiShTemporalCb {
 };
 static_assert(sizeof(WrvGiShTemporalCb) == 64u, "WrvGiShTemporalCb mirrors cbuffer WrvGiShTemporal at b10");
 
-// b10 WrvReflection: the M3.1 guide, cone and resolve plus the M3.2 screen-space trace. Mirrored by
-// wrv_reflection_common.hlsli.
+// b10 WrvReflection: the M3.1 guide, cone and resolve, the M3.2 screen-space trace and the M3.3 denoiser. Mirrored by
+// wrv_reflection_common.hlsli. The previous view-projection is not part of this block: the DNSR temporal pass reads it
+// from b1, the WRV copy of the previous frame's cb_scene.
 struct alignas(16) WrvReflectionCb {
   uint32_t dims[4];       // x trace_w, y trace_h, z full_w, w full_h
   uint32_t flags[4];      // x profile, y depth inverted, z trace divisor, w history valid
@@ -179,8 +180,10 @@ struct alignas(16) WrvReflectionCb {
   float ssr_fade[4];      // x roughness cutoff, y roughness fade width, z grazing fade start, w grazing fade end
   float ssr_hit[4];       // x edge fade, y confidence strength, z depth thickness (m), w max ray length (m)
   uint32_t ssr_flags[4];  // x max intersections, y hi-z levels, z bit0 scene colour valid bit1 IS-FAST bound, w hi-z stage
+  float denoiser[4];      // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w blur pass
+  float variance[4];      // x threshold, y variance-guided rays enabled, z previous variance mask valid, w unused
 };
-static_assert(sizeof(WrvReflectionCb) == 208u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
+static_assert(sizeof(WrvReflectionCb) == 240u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
 
 // WrvShCb.flags.x bits. Mirrored by wrv_gi_sh_common.hlsli.
 inline constexpr uint32_t kWrvShFlagLumaL1 = 1u << 0u;
@@ -265,8 +268,12 @@ inline float g_refl_leak_bias = 1.f;
 inline float g_refl_temporal_strength = 0.95f;
 inline float g_refl_temporal_clamp = 1.f;
 inline float g_refl_mirror_sharpness = 1.f;
-// M3.2 screen-space trace layered over the cone. Defaults are the plan's SSR table; Variance-Guided Rays stays inert
-// (and hidden) until M3.3's DNSR supplies the temporal variance mask.
+// M3.3 AMD reflection denoiser (DNSR). 0 Simple, 1 DNSR, 2 Off.
+inline float g_refl_denoiser = 1.f;
+inline float g_refl_hit_reprojection = 1.f;
+inline float g_refl_spatial_radius = 1.f;
+inline float g_refl_blur_pass = 1.f;
+// M3.2 screen-space trace layered over the cone. Defaults are the plan's SSR table.
 inline float g_refl_ssr = 1.f;
 inline float g_refl_ssr_colour_source = 0.f;  // 0 Previous frame, 1 WRV radiance
 inline float g_refl_ssr_max_intersections = 64.f;
@@ -643,6 +650,9 @@ enum class WrvGpuRow : uint32_t {
   HIZ,
   SSSR_CLASSIFY,
   SSSR_INTERSECT,
+  DNSR_SPATIAL,
+  DNSR_TEMPORAL,
+  DNSR_BLUR,
   DEBUG_VIEW,
   COPY_SCENE_CB,
   REFL_SCENE_COPY,

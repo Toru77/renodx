@@ -1,14 +1,16 @@
-// wrv_spec_resolve.cs_5_0.hlsl - WRV M3.1 reflection resolve and interim denoiser.
+// wrv_spec_resolve.cs_5_0.hlsl - WRV M3.1/M3.3 reflection resolve.
 //
-// One thread per full-resolution internal pixel. Guided upsamples the trace-resolution cone result with the surface's
-// depth, normal and guide roughness, then accumulates it temporally: CustomTAA_Reproject moves the previous frame's
-// history, four validated history taps are blended by view distance and normal, and the history is clamped to the
-// current neighbourhood's mean +/- Temporal Clamp sigma. History weight falls with roughness so mirrors stay short and
-// rough surfaces stay stable; Mirror Sharpness blends the spatial filter and history out as roughness approaches 0.
+// One thread per full-resolution internal pixel. Guided upsamples the trace-resolution result with the surface's depth,
+// normal and guide roughness. Denoiser = Simple keeps the M3.1 interim accumulation: CustomTAA_Reproject moves the
+// previous frame's history, four validated history taps are blended by view distance and normal, and the history is
+// clamped to the current neighbourhood's mean +/- Temporal Clamp sigma. Denoiser = DNSR and Off only upsample here
+// because the M3.3 DNSR chain already filtered at trace resolution; Simple's history weight falls with roughness so
+// mirrors stay short and rough surfaces stay stable, and Mirror Sharpness blends the spatial filter and history out as
+// roughness approaches 0.
 //
-// Inputs: t0 guide, t1 cone colour, t2 cone distance, t3 depth, t4 mrt0, t5 motion, t6 history colour, t7 history
-// guide (distance, length, octahedral normal), b0 cb_scene, b10 WrvReflection. s0 point, s1 linear.
-// Outputs: u0 history colour (rgb radiance, a coverage), u1 history guide.
+// Inputs: t0 guide, t1 trace result (cone, or the DNSR output), t2 cone distance, t3 depth, t4 mrt0, t5 motion, t6
+// history colour, t7 history guide (distance, length, octahedral normal), b0 cb_scene, b10 WrvReflection. s0 point, s1
+// linear. Outputs: u0 history colour (rgb radiance, a coverage), u1 history guide.
 
 #define WRV_GI_SH_NO_CBUFFER
 #include "../../include/mrt_normal.hlsli"
@@ -127,10 +129,15 @@ void main(uint2 p : SV_DispatchThreadID)
 
   float3 current = weight_sum > 1e-6 ? accum / weight_sum : nearest;
   float current_coverage = weight_sum > 1e-6 ? accum_coverage / weight_sum : nearest_coverage;
+  const uint denoiser = (uint)clamp(refl_denoiser.x, 0.0, 2.0);
+  const bool simple = denoiser == WRV_REFLECTION_DENOISER_SIMPLE;
   // Mirror Sharpness removes the spatial filter as roughness approaches 0; with one trace texel per pixel the nearest
-  // tap already is the whole result.
-  const float filter = lerp(1.0, saturate(center_guide.x), saturate(refl_denoise.z));
-  current = lerp(nearest, current, filter);
+  // tap already is the whole result. DNSR and Off have already filtered (or chosen not to) at trace resolution.
+  float filter = 1.0;
+  if (simple) {
+    filter = lerp(1.0, saturate(center_guide.x), saturate(refl_denoise.z));
+    current = lerp(nearest, current, filter);
+  }
   if (weight_sum <= 1e-6) {
     neighborhood_mean = nearest;
     neighborhood_lo = nearest;
@@ -143,7 +150,7 @@ void main(uint2 p : SV_DispatchThreadID)
   float3 result = current;
   float result_coverage = current_coverage;
   float history_length = 1.0;
-  if (refl_flags.w != 0u) {
+  if (simple && refl_flags.w != 0u) {
     float motion_px = 0.0;
     float depth_spread = 0.0;
     const float2 history_uv = CustomTAA_Reproject(
@@ -195,5 +202,5 @@ void main(uint2 p : SV_DispatchThreadID)
     history_length = 0.0;
   }
   g_history_out[p] = float4(WrvClampFp16(result), saturate(result_coverage));
-  g_history_guide_out[p] = float4(distance_current, history_length, WrvOctEncode(normal));
+  g_history_guide_out[p] = simple ? float4(distance_current, history_length, WrvOctEncode(normal)) : float4(0.0, 0.0, 0.0, 0.0);
 }

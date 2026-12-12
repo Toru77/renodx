@@ -1,11 +1,14 @@
-// WRV M3.1/M3.2 reflection maths shared by the reflection guide, the specular cone, the screen-space trace and the
-// resolve.
+// WRV M3.1/M3.2/M3.3 reflection maths shared by the reflection guide, the specular cone, the screen-space trace, the
+// denoiser and the resolve.
 //
 // The games express gloss as an environment-cube mip fraction r = saturate(roughness * pixel scale). A face of N texels
 // covers 90 degrees, so mip m blurs by (pi/2) * 2^m / N. Mapping r' onto that mip and taking half of it makes the WRV
 // cone blur equal the game's cube blur at Roughness Scale 1, Curve 1 and Mirror Threshold 0.
 //
 // CPU mirror of the cbuffer: WrvReflectionCb in wrv_types.hpp. Keep every row in lockstep.
+//
+// The previous frame's view-projection is not part of this block: wrv_dnsr_temporal binds the WRV copy of the previous
+// frame's cb_scene at b1 and reads its viewProj_g at c16.
 
 #ifndef WRV_REFLECTION_COMMON_HLSLI
 #define WRV_REFLECTION_COMMON_HLSLI
@@ -25,9 +28,15 @@ cbuffer WrvReflection : register(b10)
   float4 refl_ssr_fade; // x roughness cutoff, y roughness fade width, z grazing fade start, w grazing fade end
   float4 refl_ssr_hit; // x edge fade, y confidence strength, z depth thickness (m), w max ray length (m)
   uint4 refl_ssr_flags; // x max intersections, y hi-z levels, z bit0 scene colour valid bit1 IS-FAST bound, w hi-z stage
+  float4 refl_denoiser; // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w blur pass
+  float4 refl_variance; // x threshold, y variance-guided rays enabled, z previous variance mask valid, w motion bound
 };
 
 static const float WRV_REFLECTION_PI = 3.14159265358979323846;
+
+static const uint WRV_REFLECTION_DENOISER_SIMPLE = 0u;
+static const uint WRV_REFLECTION_DENOISER_DNSR = 1u;
+static const uint WRV_REFLECTION_DENOISER_OFF = 2u;
 
 // The game's own mip fraction: material roughness times the G-buffer's per-pixel roughness scale.
 float WrvFalcomMipFraction(float roughness, float pixel_scale)

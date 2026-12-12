@@ -19052,6 +19052,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     const auto wrv_ssr_row_enabled = []() {
       return falcom_wrv::g_reflections >= 0.5f && falcom_wrv::g_refl_ssr >= 0.5f;
     };
+    // M3.3: the DNSR-only rows are hidden while Simple or Off is selected.
+    const auto wrv_dnsr_row_enabled = []() {
+      return falcom_wrv::g_reflections >= 0.5f && falcom_wrv::g_refl_denoiser >= 0.5f
+          && falcom_wrv::g_refl_denoiser < 1.5f;
+    };
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvQuality",
         .binding = &falcom_wrv::g_quality,
@@ -21131,7 +21136,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           return wrv_visible() && wrv_ssr_row_enabled();
         },
     });
-    // M3.3 owns the temporal variance mask these two rows tune, so they are hidden until the DNSR port lands.
+    // M3.3: the temporal variance mask written by the DNSR temporal resolve drives the extra rays here.
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvReflSsrVarianceGuided",
         .binding = &falcom_wrv::g_refl_ssr_variance_guided,
@@ -21139,9 +21144,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 1.f,
         .label = "SSR Variance-Guided Rays",
         .section = "WRV Reflections",
-        .tooltip = "Extra rays on tiles whose temporal variance is high. Needs the M3.3 denoiser's variance mask.",
+        .tooltip = "Lets a pixel whose tile had high temporal variance last frame shoot its own ray instead of taking a "
+                   "copied one. Needs Denoiser = DNSR.",
         .labels = {"Off", "On"},
-        .is_visible = HiddenWrvCustomRow,
+        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+          return wrv_visible() && wrv_ssr_row_enabled();
+        },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvReflSsrVarianceThreshold",
@@ -21150,11 +21158,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 0.002f,
         .label = "SSR Variance Threshold",
         .section = "WRV Reflections",
-        .tooltip = "Temporal variance above which Variance-Guided Rays traces the extra ray. Needs the M3.3 denoiser.",
+        .tooltip = "Luminance change between the history and the resolved sample above which the pixel is marked noisy "
+                   "for next frame's variance-guided rays.",
         .min = 0.f,
         .max = 0.05f,
         .format = "%.4f",
-        .is_visible = HiddenWrvCustomRow,
+        .is_visible = [wrv_visible, wrv_ssr_row_enabled]() {
+          return wrv_visible() && wrv_ssr_row_enabled();
+        },
     });
     settings.push_back(new renodx::utils::settings::Setting{
         .key = "WrvReflSsrEdgeFade",
@@ -21224,7 +21235,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .default_value = 0.95f,
         .label = "Temporal Strength",
         .section = "WRV Reflections",
-        .tooltip = "History weight of the simple reflection denoiser: higher is smoother and ghosts more.",
+        .tooltip = "History weight of the reflection denoiser: higher is smoother and ghosts more.",
         .min = 0.f,
         .max = 0.99f,
         .format = "%.2f",
@@ -21260,6 +21271,63 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .format = "%.2f",
         .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
           return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflDenoiser",
+        .binding = &falcom_wrv::g_refl_denoiser,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Denoiser",
+        .section = "WRV Reflections",
+        .tooltip = "DNSR runs the AMD reflection denoiser (spatial, temporal, blur) at trace resolution before the guided "
+                   "upsample. Simple keeps the earlier upsample-then-temporal filter. Off composites the raw trace "
+                   "straight to the upsample.",
+        .labels = {"Simple", "DNSR", "Off"},
+        .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
+          return wrv_visible() && wrv_refl_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflHitReprojection",
+        .binding = &falcom_wrv::g_refl_hit_reprojection,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Hit-Distance Reprojection",
+        .section = "WRV Reflections",
+        .tooltip = "Reprojects DNSR history with the traced ray length and the previous frame's view-projection, so "
+                   "reflections on and off the screen stay parallax-correct. Off uses the game's motion vectors.",
+        .labels = {"Off", "On"},
+        .is_visible = [wrv_visible, wrv_dnsr_row_enabled]() {
+          return wrv_visible() && wrv_dnsr_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflSpatialRadius",
+        .binding = &falcom_wrv::g_refl_spatial_radius,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Spatial Radius",
+        .section = "WRV Reflections",
+        .tooltip = "DNSR spatial resolve radius: 0 copies the center texel, 3 is AMD's full 15-tap Halton set.",
+        .min = 0.f,
+        .max = 3.f,
+        .format = "%d",
+        .is_visible = [wrv_visible, wrv_dnsr_row_enabled]() {
+          return wrv_visible() && wrv_dnsr_row_enabled();
+        },
+    });
+    settings.push_back(new renodx::utils::settings::Setting{
+        .key = "WrvReflBlurPass",
+        .binding = &falcom_wrv::g_refl_blur_pass,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Blur Pass",
+        .section = "WRV Reflections",
+        .tooltip = "Final DNSR 5x5 roughness-aware blur. Off resolves the temporally denoised result directly.",
+        .labels = {"Off", "On"},
+        .is_visible = [wrv_visible, wrv_dnsr_row_enabled]() {
+          return wrv_visible() && wrv_dnsr_row_enabled();
         },
     });
   }

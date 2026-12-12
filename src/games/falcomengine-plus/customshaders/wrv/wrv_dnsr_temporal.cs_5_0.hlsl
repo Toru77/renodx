@@ -1,0 +1,218 @@
+/**********************************************************************
+Copyright (c) 2020 Advanced Micro Devices, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+********************************************************************/
+
+// wrv_dnsr_temporal.cs_5_0.hlsl - WRV M3.3 reflection denoiser, temporal resolve.
+//
+// CS 5.0 port of AMD's FFX_DNSR_Reflections_ResolveTemporal (customshaders/SSR/ShaderLibDX_AMD_SSSR, MIT; see
+// ffx_denoiser_reflections_resolve_temporal.h and ResolveTemporal.hlsl). History is reprojected with the hit-distance
+// parallax method: the reflecting surface is extended along the camera ray by the cone's ray length and that fake hit
+// is projected through the previous frame's view-projection. When that is unavailable the existing CustomTAA_Reproject
+// motion-vector path is used instead. The reprojected history is clamped to the 3x3 spatial neighbourhood, weighted by
+// normal, roughness and roughness accumulation, and mixed by Temporal Strength. Temporal Clamp sets the neighbourhood
+// sigma and Mirror Sharpness removes the history as roughness approaches 0.
+//
+// AMD's WaveReadLaneFirst tile-mask read is a groupshared thread-0 broadcast. The temporal variance mask is the same
+// per-pixel bitfield AMD writes, combined with InterlockedOr in groupshared memory and stored for the next frame's
+// classify pass (variance-guided extra rays).
+//
+// Inputs: t0 spatial result (rgb + coverage), t1 guide, t2 depth, t3 mrt0, t4 cone hit distance, t5 history radiance,
+// t6 history guide (oct normal, roughness), t7 motion, t8 tile mask, b0 cb_scene view transforms, b1 the previous
+// frame's cb_scene, b10 WrvReflection.
+// Outputs: u0 temporally denoised rgb + coverage, u1 temporal variance mask, u2 current history guide.
+
+#define WRV_GI_SH_NO_CBUFFER
+#include "../../include/mrt_normal.hlsli"
+#include "../taa/taa_reproject.hlsli"
+#include "wrv_common.hlsli"
+#include "wrv_gi_sh_common.hlsli"
+#include "wrv_reflection_common.hlsli"
+
+Texture2D<float4> g_dnsr_spatial : register(t0);
+Texture2D<float4> g_refl_guide : register(t1);
+Texture2D<float4> g_depth : register(t2);
+Texture2D<uint4> g_mrt0 : register(t3);
+Texture2D<float> g_refl_distance : register(t4);
+Texture2D<float4> g_history : register(t5);
+Texture2D<float4> g_history_guide : register(t6);
+Texture2D<float4> g_motion : register(t7);
+Buffer<uint> g_tile_meta : register(t8);
+RWTexture2D<float4> g_dnsr_temporal : register(u0);
+RWBuffer<uint> g_variance : register(u1);
+RWTexture2D<float4> g_guide_out : register(u2);
+
+SamplerState g_point_sampler : register(s0);
+SamplerState g_linear_sampler : register(s1);
+
+cbuffer cb_scene : register(b0)
+{
+  float4x4 viewInv_g : packoffset(c4);
+  float4x4 viewProjInv_g : packoffset(c20);
+};
+
+// The previous frame's cb_scene, copied on the GPU by the lighting draw. Same layout as b0, so viewProj_g sits at the
+// same c16 and the world -> clip transform needs no extra packing.
+cbuffer cb_scene_prev : register(b1)
+{
+  float4x4 viewProj_prev_g : packoffset(c16);
+};
+
+groupshared uint g_tile_mask;
+groupshared uint g_temporal_variance[2];
+
+static const float kHistoryNormalSigma = 8.0;
+static const float kHistoryRoughnessSigmaMin = 0.001;
+static const float kHistoryRoughnessSigmaMax = 0.01;
+
+float Luminance(float3 color)
+{
+  return max(dot(color, float3(0.299, 0.587, 0.114)), 0.00001);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+  const uint2 trace_dims = max(uint2(refl_dims.x, refl_dims.y), uint2(1u, 1u));
+  const uint2 full = max(uint2(refl_dims.z, refl_dims.w), uint2(1u, 1u));
+  const uint divisor = max(refl_flags.z, 1u);
+  const uint tiles_x = (trace_dims.x + 7u) >> 3u;
+  const uint tile_index = group.y * tiles_x + group.x;
+  const uint2 pixel = group.xy * 8u + thread.xy;
+  const uint lane = thread.y * 8u + thread.x;
+
+  if (lane == 0u) {
+    g_tile_mask = g_tile_meta[tile_index];
+    g_temporal_variance[0] = 0u;
+    g_temporal_variance[1] = 0u;
+  }
+  GroupMemoryBarrierWithGroupSync();
+  const bool tile_denoiser = g_tile_mask != 0u;
+
+  bool has_temporal_variance = false;
+  if (all(pixel < trace_dims) && tile_denoiser) {
+    const uint2 pf = min(pixel * divisor + divisor / 2u, full - 1u);
+    const float4 guide = g_refl_guide.Load(int3(pf, 0));
+    const float depth = g_depth.Load(int3(pf, 0)).x;
+    const bool sky = (refl_flags.y != 0u) ? (depth <= 0.0f) : (depth >= 1.0f);
+    const float3 normal = DecodeFalcomMrtNormalAsGame(g_mrt0.Load(int3(pf, 0)).xy);
+    const float roughness = guide.x;
+    const float4 spatial = g_dnsr_spatial.Load(int3(pixel, 0));
+    const float ray_length = g_refl_distance.Load(int3(pixel, 0));
+    const bool denoise = !sky && guide.z > 0.0 && roughness > 0.0;
+
+    float3 result = spatial.rgb;
+    if (denoise) {
+      const float2 uv = (float2(pixel) + 0.5) / float2(trace_dims);
+      float2 history_uv = float2(-1.0, -1.0);
+
+      // Hit-distance parallax reprojection: the reflecting surface is extended along the camera ray by the traced ray
+      // length, then projected through the previous frame's view-projection.
+      if (refl_denoiser.z >= 0.5 && ray_length > 0.0 && refl_flags.w != 0u) {
+        const float4 world_h = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0), viewProjInv_g);
+        const float3 position = world_h.xyz / max(world_h.w, 1e-6);
+        const float3 camera = float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32);
+        const float3 hit_world = position + normalize(position - camera) * ray_length;
+        const float4 previous_clip = mul(float4(hit_world, 1.0), viewProj_prev_g);
+        if (previous_clip.w > 1e-6) {
+          history_uv = float2(previous_clip.x, -previous_clip.y) / previous_clip.w * 0.5 + 0.5;
+        }
+      }
+
+      // Motion-vector fallback through the helper the GI temporal pass already uses.
+      if ((any(history_uv < 0.0) || any(history_uv > 1.0)) && refl_variance.w >= 0.5) {
+        float motion_pixels = 0.0;
+        float depth_spread = 0.0;
+        history_uv = CustomTAA_Reproject(uv, g_depth, g_point_sampler, g_motion, g_linear_sampler,
+                                         float2(1.0, 1.0) / float2(full), float2(1.0, 1.0), motion_pixels, depth_spread);
+      }
+
+      if (refl_flags.w != 0u && all(history_uv > 0.0) && all(history_uv < 1.0)) {
+        // Neighbourhood AABB from the spatially denoised result; Temporal Clamp scales AMD's 2.2 sigma.
+        float3 color_sum = 0.0;
+        float3 color_sum_squared = 0.0;
+        [unroll]
+        for (int dy = -1; dy <= 1; ++dy) {
+          [unroll]
+          for (int dx = -1; dx <= 1; ++dx) {
+            const int2 coord = clamp(int2(pixel) + int2(dx, dy), int2(0, 0), int2(trace_dims) - 1);
+            const float3 value = g_dnsr_spatial.Load(int3(coord, 0)).rgb;
+            color_sum += value;
+            color_sum_squared += value * value;
+          }
+        }
+        const float3 color_std = sqrt(max((color_sum_squared - color_sum * color_sum / 9.0) / 8.0, 0.0));
+        const float clamp_width = max(refl_denoise.y, 0.1);
+        const float3 radiance_min = spatial.rgb - color_std * clamp_width;
+        const float3 radiance_max = spatial.rgb + color_std * clamp_width;
+
+        const int2 history_texel = clamp((int2)(history_uv * float2(trace_dims)), int2(0, 0), int2(trace_dims) - 1);
+        const float3 history_raw = g_history.Load(int3(history_texel, 0)).rgb;
+        // AMD's ClipAABB: clip toward the neighbourhood box, never past its center.
+        const float3 aabb_center = 0.5 * (radiance_max + radiance_min);
+        const float3 aabb_extent = 0.5 * (radiance_max - radiance_min) + 0.001;
+        const float3 aabb_offset = history_raw - aabb_center;
+        const float3 aabb_normalized = abs(aabb_offset / aabb_extent);
+        const float aabb_max_unit = max(max(aabb_normalized.x, aabb_normalized.y), aabb_normalized.z);
+        const float3 history = aabb_max_unit > 1.0 ? aabb_center + aabb_offset / aabb_max_unit : history_raw;
+        const bool history_finite = all(isfinite(history));
+        if (history_finite) {
+          const float4 history_guide = g_history_guide.Load(int3(history_texel, 0));
+          const float3 history_normal = WrvOctDecode(history_guide.xy);
+          const float history_roughness = history_guide.z;
+          const float filter = lerp(1.0, saturate(roughness), saturate(refl_denoise.z));
+          const float normal_weight = pow(max(dot(normal, history_normal), 0.0), kHistoryNormalSigma);
+          const float roughness_weight = 1.0
+              - smoothstep(kHistoryRoughnessSigmaMin, kHistoryRoughnessSigmaMax, abs(roughness - history_roughness));
+          const float accumulate = smoothstep(0.0, 0.00001, roughness);
+          const float accumulation =
+              saturate(refl_denoise.x) * normal_weight * roughness_weight * accumulate * filter;
+          result = lerp(spatial.rgb, history, accumulation);
+          has_temporal_variance =
+              abs(Luminance(history_raw) - Luminance(result)) / max(max(Luminance(history_raw), Luminance(result)), 0.00001)
+              > max(refl_variance.x, 0.0);
+        }
+      }
+    }
+
+    if (!all(isfinite(result))) result = 0.0;
+    g_dnsr_temporal[pixel] = float4(WrvClampFp16(result), saturate(spatial.a));
+    g_guide_out[pixel] = float4(WrvOctEncode(normal), roughness, 1.0);
+  } else if (all(pixel < trace_dims)) {
+    const uint2 pf = min(pixel * divisor + divisor / 2u, full - 1u);
+    const float3 normal = DecodeFalcomMrtNormalAsGame(g_mrt0.Load(int3(pf, 0)).xy);
+    const float roughness = g_refl_guide.Load(int3(pf, 0)).x;
+    const float4 spatial = g_dnsr_spatial.Load(int3(pixel, 0));
+    g_dnsr_temporal[pixel] = float4(WrvClampFp16(spatial.rgb), saturate(spatial.a));
+    g_guide_out[pixel] = float4(WrvOctEncode(normal), roughness, 1.0);
+  }
+
+  if (has_temporal_variance
+      && all(pixel < trace_dims)) {
+    const uint bit = 1u << (((pixel.y & 3u) << 3u) | (pixel.x & 7u));
+    InterlockedOr(g_temporal_variance[(pixel.y & 7u) >> 2u], bit);
+  }
+  GroupMemoryBarrierWithGroupSync();
+  if (lane == 0u) {
+    const uint base = 2u * (group.y * tiles_x + group.x);
+    g_variance[base + 0u] = g_temporal_variance[0];
+    g_variance[base + 1u] = g_temporal_variance[1];
+  }
+}

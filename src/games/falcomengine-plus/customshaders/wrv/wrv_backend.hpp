@@ -220,8 +220,13 @@ struct WrvBackendState {
   uint64_t sky_last_lighting_frame = std::numeric_limits<uint64_t>::max();
   uint64_t sky_captured_frame = std::numeric_limits<uint64_t>::max();
   // M2.8b: the lighting draw's scene constants copied for the tonemap capture. The game may rewrite its own buffer between
-  // the two draws, so the copy is the only source the capture trusts.
-  ID3D11Buffer* sky_scene_cb = nullptr;
+  // the two draws, so the copy is the only source the capture trusts. M3.3 also keeps the frame before the current one in
+  // the other slot on the GPU, so the DNSR temporal pass reads the previous view-projection without a CPU readback. Each
+  // slot records the frame it was last copied in; a ByteWidth change recreates both slots and drops the tags.
+  std::array<ID3D11Buffer*, 2> sky_scene_cb = {};
+  std::array<uint64_t, 2> sky_scene_cb_frame = {std::numeric_limits<uint64_t>::max(),
+                                                std::numeric_limits<uint64_t>::max()};
+  uint32_t sky_scene_cb_index = 0u;
   uint32_t sky_scene_cb_bytes = 0u;
   uint64_t sky_scene_copied_frame = std::numeric_limits<uint64_t>::max();
   uint32_t sky_reset_count = 0u;
@@ -286,6 +291,24 @@ struct WrvBackendState {
   uint64_t refl_ssr_bytes = 0u;
   bool refl_ssr_active = false;
 
+  // M3.3 AMD reflection denoiser (DNSR). Every target is at the trace resolution; the full-resolution history pair above
+  // remains the t52 output. history/guide ping-pong the temporal result and its octahedral normal + roughness, spatial
+  // doubles as the blur output, and the tile mask / variance masks are one word per 8x8 tile.
+  WrvScreenTexture dnsr_spatial = {};
+  WrvScreenTexture dnsr_temporal = {};
+  std::array<WrvScreenTexture, 2> dnsr_history = {};
+  std::array<WrvScreenTexture, 2> dnsr_guide = {};
+  ID3D11Buffer* dnsr_tile_mask = nullptr;
+  ID3D11ShaderResourceView* dnsr_tile_mask_srv = nullptr;
+  ID3D11UnorderedAccessView* dnsr_tile_mask_uav = nullptr;
+  std::array<ID3D11Buffer*, 2> dnsr_variance = {};
+  std::array<ID3D11ShaderResourceView*, 2> dnsr_variance_srv = {};
+  std::array<ID3D11UnorderedAccessView*, 2> dnsr_variance_uav = {};
+  uint32_t dnsr_history_index = 0u;
+  DenoiseHistory dnsr_history_state = {};
+  uint32_t refl_denoiser_mode = 0u;
+  bool dnsr_ready = false;
+
   // Constant buffers and pipelines.
   ID3D11Buffer* clipmap_cb = nullptr;
   ID3D11Buffer* pass_cb = nullptr;
@@ -341,6 +364,10 @@ struct WrvBackendState {
   ID3D11ComputeShader* ssr_classify_cs = nullptr;
   ID3D11ComputeShader* ssr_args_cs = nullptr;
   ID3D11ComputeShader* ssr_intersect_cs = nullptr;
+  // M3.3 reflection denoiser passes.
+  ID3D11ComputeShader* dnsr_spatial_cs = nullptr;
+  ID3D11ComputeShader* dnsr_temporal_cs = nullptr;
+  ID3D11ComputeShader* dnsr_blur_cs = nullptr;
   ID3D11Buffer* reflection_cb = nullptr;
   ID3D11RasterizerState* voxel_rasterizer = nullptr;
   ID3D11DepthStencilState* voxel_depth_state = nullptr;
@@ -924,7 +951,9 @@ inline void ReleaseSkyTargets(WrvBackendState& state) {
   const bool had_targets = state.sky_capture[0].texture != nullptr || state.sky_resolved.texture != nullptr;
   for (auto& slot : state.sky_capture) ReleaseWrvScreenTexture(slot);
   ReleaseWrvScreenTexture(state.sky_resolved);
-  ReleaseCom(state.sky_scene_cb);
+  for (auto*& slot : state.sky_scene_cb) ReleaseCom(slot);
+  state.sky_scene_cb_index = 0u;
+  state.sky_scene_cb_frame.fill(std::numeric_limits<uint64_t>::max());
   state.sky_scene_cb_bytes = 0u;
   state.sky_scene_copied_frame = std::numeric_limits<uint64_t>::max();
   state.vram_bytes = state.vram_bytes >= state.sky_bytes ? state.vram_bytes - state.sky_bytes : 0u;
@@ -1057,6 +1086,23 @@ inline void ReleaseReflectionChain(WrvBackendState& state) {
   state.scene_color_copied_frame = std::numeric_limits<uint64_t>::max();
   state.hiz_levels = 0u;
   state.refl_ssr_active = false;
+  // M3.3 denoiser targets and tile/variance masks.
+  ReleaseWrvScreenTexture(state.dnsr_spatial);
+  ReleaseWrvScreenTexture(state.dnsr_temporal);
+  for (auto& slot : state.dnsr_history) ReleaseWrvScreenTexture(slot);
+  for (auto& slot : state.dnsr_guide) ReleaseWrvScreenTexture(slot);
+  ReleaseCom(state.dnsr_tile_mask_uav);
+  ReleaseCom(state.dnsr_tile_mask_srv);
+  ReleaseCom(state.dnsr_tile_mask);
+  for (uint32_t slot = 0u; slot < 2u; ++slot) {
+    ReleaseCom(state.dnsr_variance_uav[slot]);
+    ReleaseCom(state.dnsr_variance_srv[slot]);
+    ReleaseCom(state.dnsr_variance[slot]);
+  }
+  state.dnsr_history_index = 0u;
+  state.dnsr_history_state = {};
+  state.refl_denoiser_mode = 0u;
+  state.dnsr_ready = false;
   state.vram_bytes = state.vram_bytes >= state.refl_ssr_bytes ? state.vram_bytes - state.refl_ssr_bytes : 0u;
   state.refl_ssr_bytes = 0u;
 }
@@ -1137,8 +1183,11 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.ssr_classify_cs);
   ReleaseCom(state.ssr_args_cs);
   ReleaseCom(state.ssr_intersect_cs);
+  ReleaseCom(state.dnsr_spatial_cs);
+  ReleaseCom(state.dnsr_temporal_cs);
+  ReleaseCom(state.dnsr_blur_cs);
   ReleaseCom(state.reflection_cb);
-  ReleaseCom(state.sky_scene_cb);
+  for (auto*& slot : state.sky_scene_cb) ReleaseCom(slot);
   ReleaseCom(state.voxel_rasterizer);
   ReleaseCom(state.voxel_depth_state);
   ReleaseCom(state.voxel_blend_state);
@@ -1735,6 +1784,27 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
       return false;
     }
   }
+  if (state.dnsr_spatial_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_dnsr_spatial, &state.dnsr_spatial_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("dnsr_spatial_cs", result);
+      return false;
+    }
+  }
+  if (state.dnsr_temporal_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_dnsr_temporal, &state.dnsr_temporal_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("dnsr_temporal_cs", result);
+      return false;
+    }
+  }
+  if (state.dnsr_blur_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_dnsr_blur, &state.dnsr_blur_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("dnsr_blur_cs", result);
+      return false;
+    }
+  }
   return true;
 }
 
@@ -2104,22 +2174,98 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
     state.hiz_levels = 0u;
   }
 
+  // M3.3 denoiser chain. It is optional like the screen-space chain: a failure leaves Simple selected instead of killing
+  // t52. Six trace-resolution RGBA16F targets, one tile mask and two temporal variance masks.
+  const uint32_t dnsr_tiles_x = CeilDiv(trace_w, 8u);
+  const uint32_t dnsr_tiles_y = CeilDiv(trace_h, 8u);
+  const uint64_t dnsr_tiles = static_cast<uint64_t>(dnsr_tiles_x) * dnsr_tiles_y;
+  const auto create_typed_srv_uav = [device](uint32_t count, ID3D11Buffer** buffer, ID3D11ShaderResourceView** srv,
+                                             ID3D11UnorderedAccessView** uav) {
+    const D3D11_BUFFER_DESC desc = {
+        .ByteWidth = count * 4u,
+        .Usage = D3D11_USAGE_DEFAULT,
+        .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+    };
+    if (FAILED(device->CreateBuffer(&desc, nullptr, buffer))) return false;
+    const D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {
+        .Format = DXGI_FORMAT_R32_UINT,
+        .ViewDimension = D3D11_SRV_DIMENSION_BUFFER,
+        .Buffer = {.FirstElement = 0u, .NumElements = count},
+    };
+    const D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = {
+        .Format = DXGI_FORMAT_R32_UINT,
+        .ViewDimension = D3D11_UAV_DIMENSION_BUFFER,
+        .Buffer = {.FirstElement = 0u, .NumElements = count},
+    };
+    return SUCCEEDED(device->CreateShaderResourceView(*buffer, &srv_desc, srv))
+        && SUCCEEDED(device->CreateUnorderedAccessView(*buffer, &uav_desc, uav));
+  };
+  bool dnsr_created =
+      dnsr_tiles > 0u && dnsr_tiles * 2u <= 0xFFFFFFFFu
+      && CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16G16B16A16_FLOAT, state.dnsr_spatial)
+      && CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16G16B16A16_FLOAT, state.dnsr_temporal)
+      && create_typed_srv_uav(static_cast<uint32_t>(dnsr_tiles), &state.dnsr_tile_mask, &state.dnsr_tile_mask_srv,
+                              &state.dnsr_tile_mask_uav)
+      && create_typed_srv_uav(static_cast<uint32_t>(dnsr_tiles * 2u), &state.dnsr_variance[0],
+                              &state.dnsr_variance_srv[0], &state.dnsr_variance_uav[0])
+      && create_typed_srv_uav(static_cast<uint32_t>(dnsr_tiles * 2u), &state.dnsr_variance[1],
+                              &state.dnsr_variance_srv[1], &state.dnsr_variance_uav[1]);
+  if (dnsr_created) {
+    for (uint32_t slot = 0u; slot < 2u; ++slot) {
+      if (!CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16G16B16A16_FLOAT, state.dnsr_history[slot])
+          || !CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                     state.dnsr_guide[slot])) {
+        dnsr_created = false;
+        break;
+      }
+    }
+  }
+  uint64_t dnsr_bytes = 0u;
+  if (dnsr_created) {
+    context->ClearUnorderedAccessViewFloat(state.dnsr_spatial.uav, zero);
+    context->ClearUnorderedAccessViewFloat(state.dnsr_temporal.uav, zero);
+    for (auto& slot : state.dnsr_history) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
+    for (auto& slot : state.dnsr_guide) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
+    const UINT zero_uint[4] = {0u, 0u, 0u, 0u};
+    context->ClearUnorderedAccessViewUint(state.dnsr_tile_mask_uav, zero_uint);
+    context->ClearUnorderedAccessViewUint(state.dnsr_variance_uav[0], zero_uint);
+    context->ClearUnorderedAccessViewUint(state.dnsr_variance_uav[1], zero_uint);
+    dnsr_bytes = static_cast<uint64_t>(trace_w) * trace_h * 8u * 6u + dnsr_tiles * 4u + dnsr_tiles * 2u * 4u * 2u;
+    state.dnsr_history_index = 0u;
+    state.dnsr_history_state = {};
+  } else {
+    ReleaseWrvScreenTexture(state.dnsr_spatial);
+    ReleaseWrvScreenTexture(state.dnsr_temporal);
+    for (auto& slot : state.dnsr_history) ReleaseWrvScreenTexture(slot);
+    for (auto& slot : state.dnsr_guide) ReleaseWrvScreenTexture(slot);
+    ReleaseCom(state.dnsr_tile_mask_uav);
+    ReleaseCom(state.dnsr_tile_mask_srv);
+    ReleaseCom(state.dnsr_tile_mask);
+    for (uint32_t slot = 0u; slot < 2u; ++slot) {
+      ReleaseCom(state.dnsr_variance_uav[slot]);
+      ReleaseCom(state.dnsr_variance_srv[slot]);
+      ReleaseCom(state.dnsr_variance[slot]);
+    }
+  }
+  state.dnsr_ready = dnsr_created;
+
   state.refl_w = trace_w;
   state.refl_h = trace_h;
   state.refl_history_index = 0u;
   state.refl_history_state = {};
+  state.refl_denoiser_mode = 0u;
   state.refl_bytes = static_cast<uint64_t>(state.screen_w) * state.screen_h * 4u
       + static_cast<uint64_t>(trace_w) * trace_h * 8u
       + static_cast<uint64_t>(trace_w) * trace_h * 2u
       + static_cast<uint64_t>(state.screen_w) * state.screen_h * 8u * 4u;
   state.vram_bytes += state.refl_bytes;
-  state.refl_ssr_bytes = 0u;
+  state.refl_ssr_bytes = dnsr_bytes;
   if (state.hiz_levels > 0u) {
     // R32_FLOAT pyramid = 4/3 of one full-resolution plane; the trace pair is 8 + 2 + 4 bytes per trace texel.
-    state.refl_ssr_bytes = static_cast<uint64_t>(state.screen_w) * state.screen_h * 4u * 4u / 3u
+    state.refl_ssr_bytes += static_cast<uint64_t>(state.screen_w) * state.screen_h * 4u * 4u / 3u
         + static_cast<uint64_t>(trace_w) * trace_h * 14u;
-    state.vram_bytes += state.refl_ssr_bytes;
   }
+  state.vram_bytes += state.refl_ssr_bytes;
   return true;
 }
 
@@ -2319,6 +2465,9 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
     state.octant_readback_epoch = 0u;
     state.octant_clipmap = 0u;
     state.octant_clipmap_reset = true;
+    // Reflection history is view-space, so a teleport must not be blended across it either.
+    state.refl_history_state = {};
+    state.dnsr_history_state = {};
   } else if (state.recapture_wave_active) {
     state.clipmap_epoch += 1u;
     // The running wave keeps its epoch; this only asks for the next wave.
@@ -4144,6 +4293,38 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
       && state.refl_history_state.width == state.screen_w
       && state.refl_history_state.height == state.screen_h;
 
+  // M3.3 denoiser selection. DNSR falls back to Simple when its chain could not be created; Off skips all filtering.
+  const bool classify_ready = state.ssr_classify_cs != nullptr && state.ssr_ray_list_uav != nullptr
+      && state.ssr_counter_uav != nullptr;
+  const uint32_t requested_denoiser =
+      static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_refl_denoiser)), 0, 2));
+  const uint32_t effective_mode = (requested_denoiser == 1u && state.dnsr_ready && classify_ready)
+      ? 1u
+      : (requested_denoiser == 2u ? 2u : 0u);
+  if (state.refl_denoiser_mode != effective_mode) {
+    state.refl_history_state = {};
+    state.dnsr_history_state = {};
+    state.refl_denoiser_mode = effective_mode;
+  }
+
+  // The previous scene-constant copy already lives on the GPU, so hit-distance reprojection is valid whenever that copy
+  // was taken on the frame the DNSR history belongs to and is large enough to hold the c16 view-projection.
+  const uint32_t prev_scene_cb_slot = state.sky_scene_cb_index ^ 1u;
+  const bool prev_view_proj_valid = state.sky_scene_cb[prev_scene_cb_slot] != nullptr
+      && state.sky_scene_cb_frame[prev_scene_cb_slot] != std::numeric_limits<uint64_t>::max()
+      && state.sky_scene_cb_frame[prev_scene_cb_slot] + 1u == state.frame_index
+      && state.sky_scene_cb_bytes
+          >= falcom_world::contract::kSceneViewProjOffset + falcom_world::contract::kSceneViewProjBytes;
+  const bool hit_reprojection = g_refl_hit_reprojection >= 0.5f && prev_view_proj_valid;
+  const bool dnsr_state_valid = state.dnsr_history_state.valid
+      && temporal.frame == state.dnsr_history_state.frame + 1u
+      && state.dnsr_history_state.width == state.refl_w
+      && state.dnsr_history_state.height == state.refl_h;
+  const bool dnsr_history_ok = dnsr_state_valid && (hit_reprojection || motion_ok);
+  const bool variance_valid = dnsr_state_valid;
+  const bool variance_guided = effective_mode == 1u && g_refl_ssr_variance_guided >= 0.5f;
+  const bool dnsr_requested = effective_mode == 1u && state.dnsr_ready;
+
   // M3.2: the screen-space trace needs its own passes, the depth pyramid and a colour source. The previous-frame source
   // is only usable while the scene copy belongs to the frame that precedes this one.
   const uint32_t colour_source =
@@ -4176,7 +4357,7 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   cb.flags[0] = static_cast<uint32_t>(g_game_profile) - 1u;
   cb.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
   cb.flags[2] = std::max(divisor, 1u);
-  cb.flags[3] = history_ok ? 1u : 0u;
+  cb.flags[3] = ((effective_mode == 0u ? history_ok : (effective_mode == 1u ? dnsr_history_ok : false)) ? 1u : 0u);
   cb.cone[0] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_max_steps)), 8, 256));
   cb.cone[1] = std::clamp(g_refl_step_scale, 0.25f, 3.f);
   cb.cone[2] = std::clamp(g_refl_start_offset, 0.25f, 4.f);
@@ -4221,6 +4402,15 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
       | (colour_source == 0u ? (scene_valid ? 1u : 0u) : 4u)
       | (temporal.isfast_noise.handle != 0u ? 2u : 0u);
   cb.ssr_flags[3] = 0u;
+  cb.denoiser[0] = static_cast<float>(effective_mode);
+  cb.denoiser[1] = static_cast<float>(
+      std::clamp<int>(static_cast<int>(std::lround(g_refl_spatial_radius)), 0, 3));
+  cb.denoiser[2] = hit_reprojection ? 1.f : 0.f;
+  cb.denoiser[3] = g_refl_blur_pass >= 0.5f ? 1.f : 0.f;
+  cb.variance[0] = std::clamp(g_refl_ssr_variance_threshold, 0.f, 0.05f);
+  cb.variance[1] = variance_guided ? 1.f : 0.f;
+  cb.variance[2] = variance_valid ? 1.f : 0.f;
+  cb.variance[3] = motion_ok ? 1.f : 0.f;
   const auto upload_reflection_cb = [&cb, context, &state](uint32_t hiz_stage) {
     cb.ssr_flags[3] = hiz_stage;
     D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -4280,25 +4470,30 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
       context->CSSetUnorderedAccessViews(0u, 6u, kNullUavs, nullptr);
       context->CSSetShaderResources(0u, 1u, kNullSrvs);
     }
+  }
 
-    // Classify: clears nothing, appends this frame's ray list.
-    {
-      const float clear[4] = {0.f, 0.f, 0.f, 0.f};
-      context->ClearUnorderedAccessViewFloat(state.ssr_result.uav, clear);
-      context->ClearUnorderedAccessViewFloat(state.ssr_distance.uav, clear);
-      uint32_t zero_counter[2] = {0u, 0u};
-      context->UpdateSubresource(state.ssr_counter, 0u, nullptr, zero_counter, 0u, 0u);
-      context->CSSetShaderResources(0u, 1u, &state.refl_guide_srv);
-      context->CSSetShader(state.ssr_classify_cs, nullptr, 0u);
-      std::array<ID3D11UnorderedAccessView*, 2> classify_uavs = {state.ssr_ray_list_uav, state.ssr_counter_uav};
-      context->CSSetUnorderedAccessViews(0u, 2u, classify_uavs.data(), nullptr);
-      PassBegin(context, profiler::WrvGpuRow::SSSR_CLASSIFY);
-      context->Dispatch(CeilDiv(state.refl_w, 8u), CeilDiv(state.refl_h, 8u), 1u);
-      PassEnd(context, profiler::WrvGpuRow::SSSR_CLASSIFY);
-      context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
-      context->CSSetShaderResources(0u, 1u, kNullSrvs);
-    }
+  // Classify also runs for the DNSR tile mask when the screen-space march is off; its ray list is then unused.
+  if (ssr_ready || dnsr_requested) {
+    const float clear[4] = {0.f, 0.f, 0.f, 0.f};
+    context->ClearUnorderedAccessViewFloat(state.ssr_result.uav, clear);
+    context->ClearUnorderedAccessViewFloat(state.ssr_distance.uav, clear);
+    uint32_t zero_counter[2] = {0u, 0u};
+    context->UpdateSubresource(state.ssr_counter, 0u, nullptr, zero_counter, 0u, 0u);
+    std::array<ID3D11ShaderResourceView*, 2> classify_srvs = {
+        state.refl_guide_srv, variance_guided ? state.dnsr_variance_srv[state.dnsr_history_index] : nullptr};
+    context->CSSetShaderResources(0u, 2u, classify_srvs.data());
+    context->CSSetShader(state.ssr_classify_cs, nullptr, 0u);
+    std::array<ID3D11UnorderedAccessView*, 3> classify_uavs = {
+        state.ssr_ray_list_uav, state.ssr_counter_uav, state.dnsr_tile_mask_uav};
+    context->CSSetUnorderedAccessViews(0u, 3u, classify_uavs.data(), nullptr);
+    PassBegin(context, profiler::WrvGpuRow::SSSR_CLASSIFY);
+    context->Dispatch(CeilDiv(state.refl_w, 8u), CeilDiv(state.refl_h, 8u), 1u);
+    PassEnd(context, profiler::WrvGpuRow::SSSR_CLASSIFY);
+    context->CSSetUnorderedAccessViews(0u, 3u, kNullUavs, nullptr);
+    context->CSSetShaderResources(0u, 2u, kNullSrvs);
+  }
 
+  if (ssr_ready) {
     // Indirect arguments, then the march. `ssr_args` is D3D11_DRAW_INDIRECT_ARGS: groups x 1 x 1 x 0.
     {
       context->CSSetShader(state.ssr_args_cs, nullptr, 0u);
@@ -4358,12 +4553,76 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     context->CSSetShaderResources(10u, 6u, kNullSrvs);
   }
 
-  // Resolve: guided upsample plus the interim temporal filter, writing the history the lighting shaders read next.
+  // M3.3 AMD reflection denoiser: spatial -> temporal -> optional blur, all at trace resolution where AMD runs them.
+  // The resolve then only upsamples; Simple keeps the M3.1 post-upsample temporal filter.
+  ID3D11ShaderResourceView* trace_result = state.refl_cone_srv;
+  const bool dnsr_active = effective_mode == 1u && state.dnsr_ready;
+  const uint32_t dnsr_read = state.dnsr_history_index;
+  const uint32_t dnsr_write = dnsr_read ^ 1u;
+  const bool blur_pass = g_refl_blur_pass >= 0.5f;
+  if (dnsr_active) {
+    const uint32_t trace_groups_x = CeilDiv(state.refl_w, 8u);
+    const uint32_t trace_groups_y = CeilDiv(state.refl_h, 8u);
+    {
+      std::array<ID3D11ShaderResourceView*, 5> srvs = {state.refl_cone_srv, state.refl_guide_srv, inputs.depth,
+                                                       inputs.mrt0, state.dnsr_tile_mask_srv};
+      context->CSSetShaderResources(0u, 5u, srvs.data());
+      context->CSSetShader(state.dnsr_spatial_cs, nullptr, 0u);
+      context->CSSetUnorderedAccessViews(0u, 1u, &state.dnsr_spatial.uav, nullptr);
+      PassBegin(context, profiler::WrvGpuRow::DNSR_SPATIAL);
+      context->Dispatch(trace_groups_x, trace_groups_y, 1u);
+      PassEnd(context, profiler::WrvGpuRow::DNSR_SPATIAL);
+      context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+      context->CSSetShaderResources(0u, 5u, kNullSrvs);
+    }
+    {
+      std::array<ID3D11ShaderResourceView*, 9> srvs = {
+          state.dnsr_spatial.srv, state.refl_guide_srv, inputs.depth, inputs.mrt0, state.refl_cone_distance_srv,
+          state.dnsr_history[dnsr_read].srv, state.dnsr_guide[dnsr_read].srv,
+          motion_ok ? NativeView(temporal.motion) : nullptr, state.dnsr_tile_mask_srv};
+      std::array<ID3D11UnorderedAccessView*, 3> uavs = {
+          state.dnsr_temporal.uav, state.dnsr_variance_uav[dnsr_write], state.dnsr_guide[dnsr_write].uav};
+      std::array<ID3D11SamplerState*, 2> samplers = {state.point_sampler, state.linear_sampler};
+      // b1 carries the previous frame's scene constants so the shader reads their viewProj_g at the same c16 the game's
+      // cb_scene uses at b0.
+      std::array<ID3D11Buffer*, 1> prev_scene_cb = {
+          hit_reprojection ? state.sky_scene_cb[prev_scene_cb_slot] : nullptr};
+      context->CSSetConstantBuffers(1u, 1u, prev_scene_cb.data());
+      context->CSSetShaderResources(0u, 9u, srvs.data());
+      context->CSSetSamplers(0u, 2u, samplers.data());
+      context->CSSetShader(state.dnsr_temporal_cs, nullptr, 0u);
+      context->CSSetUnorderedAccessViews(0u, 3u, uavs.data(), nullptr);
+      PassBegin(context, profiler::WrvGpuRow::DNSR_TEMPORAL);
+      context->Dispatch(trace_groups_x, trace_groups_y, 1u);
+      PassEnd(context, profiler::WrvGpuRow::DNSR_TEMPORAL);
+      context->CSSetUnorderedAccessViews(0u, 3u, kNullUavs, nullptr);
+      context->CSSetSamplers(0u, 2u, kNullSamplers);
+      context->CSSetShaderResources(0u, 9u, kNullSrvs);
+      context->CSSetConstantBuffers(1u, 1u, kNullCbs);
+    }
+    if (blur_pass) {
+      std::array<ID3D11ShaderResourceView*, 3> srvs = {state.dnsr_temporal.srv, state.refl_guide_srv,
+                                                       state.dnsr_tile_mask_srv};
+      context->CSSetShaderResources(0u, 3u, srvs.data());
+      context->CSSetShader(state.dnsr_blur_cs, nullptr, 0u);
+      context->CSSetUnorderedAccessViews(0u, 1u, &state.dnsr_spatial.uav, nullptr);
+      PassBegin(context, profiler::WrvGpuRow::DNSR_BLUR);
+      context->Dispatch(trace_groups_x, trace_groups_y, 1u);
+      PassEnd(context, profiler::WrvGpuRow::DNSR_BLUR);
+      context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+      context->CSSetShaderResources(0u, 3u, kNullSrvs);
+    }
+    trace_result = blur_pass ? state.dnsr_spatial.srv : state.dnsr_temporal.srv;
+  }
+
+  // Resolve: guided upsample, plus the M3.1 temporal filter in Simple mode, writing the history the lighting shaders read.
   {
-    ID3D11ShaderResourceView* motion_view = history_ok ? NativeView(temporal.motion) : nullptr;
+    const bool simple_mode = effective_mode == 0u;
+    ID3D11ShaderResourceView* motion_view = simple_mode && history_ok ? NativeView(temporal.motion) : nullptr;
     std::array<ID3D11ShaderResourceView*, 8> srvs = {
-        state.refl_guide_srv, state.refl_cone_srv, state.refl_cone_distance_srv, inputs.depth, inputs.mrt0,
-        motion_view, state.refl_history[read].srv, state.refl_history_guide[read].srv};
+        state.refl_guide_srv, trace_result, state.refl_cone_distance_srv, inputs.depth, inputs.mrt0,
+        motion_view, simple_mode ? state.refl_history[read].srv : nullptr,
+        simple_mode ? state.refl_history_guide[read].srv : nullptr};
     std::array<ID3D11UnorderedAccessView*, 2> uavs = {state.refl_history[write].uav, state.refl_history_guide[write].uav};
     std::array<ID3D11SamplerState*, 2> samplers = {state.point_sampler, state.linear_sampler};
     context->CSSetShaderResources(0u, 8u, srvs.data());
@@ -4381,7 +4640,12 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   state.refl_history_index = write;
   state.refl_history_state = {.frame = temporal.frame, .width = state.screen_w, .height = state.screen_h,
                               .luma_l1 = false, .valid = true};
-  state.refl_temporal_active = history_ok;
+  if (dnsr_active) {
+    state.dnsr_history_index = dnsr_write;
+    state.dnsr_history_state = {.frame = temporal.frame, .width = state.refl_w, .height = state.refl_h,
+                                .luma_l1 = false, .valid = true};
+  }
+  state.refl_temporal_active = effective_mode == 0u ? history_ok : (dnsr_active && dnsr_history_ok);
   state.refl_ssr_active = ssr_ready;
   return state.refl_history[write].srv;
 }
@@ -4813,30 +5077,43 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   // tonemap, so releasing here cannot race it.
   if (g_sky_light < 0.5f) ReleaseSkyTargets(state);
   // M2.8b: keep this lighting draw's scene constants for the tonemap capture. The game may rewrite its own buffer before
-  // the tonemap draws, and only some capture paths publish a CBV, so the capture reads this WRV-owned copy instead.
+  // the tonemap draws, and only some capture paths publish a CBV, so the capture reads this WRV-owned copy instead. M3.3
+  // ping-pongs two copies and swaps before this frame's write, so the other slot always holds the previous frame's
+  // constants for the DNSR temporal pass's hit-distance reprojection.
   if (GiActive() && g_sky_light >= 0.5f) {
     D3D11_BUFFER_DESC scene_desc = {};
     inputs.scene_cb->GetDesc(&scene_desc);
     ID3D11Device* device = nullptr;
     context->GetDevice(&device);
     if (device != nullptr && state.sky_scene_cb_bytes != scene_desc.ByteWidth) {
-      ReleaseCom(state.sky_scene_cb);
+      for (auto*& slot : state.sky_scene_cb) ReleaseCom(slot);
+      state.sky_scene_cb_frame.fill(std::numeric_limits<uint64_t>::max());
+      state.sky_scene_copied_frame = std::numeric_limits<uint64_t>::max();
       const D3D11_BUFFER_DESC desc = {
           .ByteWidth = scene_desc.ByteWidth,
           .Usage = D3D11_USAGE_DEFAULT,
           .BindFlags = D3D11_BIND_CONSTANT_BUFFER,
       };
-      if (SUCCEEDED(device->CreateBuffer(&desc, nullptr, &state.sky_scene_cb))) {
+      const bool created = SUCCEEDED(device->CreateBuffer(&desc, nullptr, &state.sky_scene_cb[0]))
+          && SUCCEEDED(device->CreateBuffer(&desc, nullptr, &state.sky_scene_cb[1]));
+      if (created) {
         state.sky_scene_cb_bytes = scene_desc.ByteWidth;
       } else {
+        for (auto*& slot : state.sky_scene_cb) ReleaseCom(slot);
         state.sky_scene_cb_bytes = 0u;
       }
     }
     if (device != nullptr) device->Release();
-    if (state.sky_scene_cb != nullptr && state.sky_scene_cb_bytes == scene_desc.ByteWidth) {
+    if (state.sky_scene_cb_bytes == scene_desc.ByteWidth && state.sky_scene_cb[0] != nullptr
+        && state.sky_scene_cb[1] != nullptr) {
+      if (state.sky_scene_copied_frame != state.frame_index) {
+        state.sky_scene_cb_index ^= 1u;
+      }
+      ID3D11Buffer* scene_copy = state.sky_scene_cb[state.sky_scene_cb_index];
       profiler::Begin(context, profiler::WrvGpuRow::COPY_SCENE_CB);
-      context->CopyResource(state.sky_scene_cb, inputs.scene_cb);
+      context->CopyResource(scene_copy, inputs.scene_cb);
       profiler::End(context, profiler::WrvGpuRow::COPY_SCENE_CB);
+      state.sky_scene_cb_frame[state.sky_scene_cb_index] = state.frame_index;
       state.sky_scene_copied_frame = state.frame_index;
     } else {
       state.sky_scene_copied_frame = std::numeric_limits<uint64_t>::max();
@@ -5256,7 +5533,9 @@ inline void OnSkyCapture(reshade::api::command_list* cmd_list, reshade::api::res
   ID3D11ShaderResourceView* color = nullptr;
   context->PSGetShaderResources(0u, 1u, &color);
   ID3D11ShaderResourceView* depth = NativeView(depth_view);
-  ID3D11Buffer* scene_cb = (state.sky_scene_copied_frame == state.frame_index ? state.sky_scene_cb : nullptr);
+  ID3D11Buffer* scene_cb = (state.sky_scene_copied_frame == state.frame_index
+                                ? state.sky_scene_cb[state.sky_scene_cb_index]
+                                : nullptr);
   if (color == nullptr || depth == nullptr || scene_cb == nullptr) {
     if (color != nullptr) color->Release();
     state.sky_skip_reason = color == nullptr ? "no_color" : (depth == nullptr ? "no_depth" : "no_scene_cb");

@@ -66,6 +66,8 @@ inline constexpr uint32_t kColorOffset = 96u;    // InstanceParam.color: w = opa
 inline constexpr uint32_t kParamOffset = 128u;   // InstanceParam.param: x near-fade start, y near-fade 1/range, z dither flip
 inline constexpr uint32_t kSceneNearFadeFloorOffset = 412u;  // cb_scene.disableMapObjNearFade_g (c25.w)
 inline constexpr uint32_t kSceneMapColorOffset = 752u;       // cb_scene.mapColor_g (c47), w = map alpha
+inline constexpr uint32_t kSceneViewProjOffset = 256u;       // cb_scene.viewProj_g (c16), world -> clip
+inline constexpr uint32_t kSceneViewProjBytes = 64u;         // the four rows c16..c19
 inline constexpr uint32_t kAlphaTexSlot = 0u;              // alpha-tested PS: Texture2D Tex0 (t0)
 inline constexpr uint32_t kAlphaMaterialSlot = 5u;          // alpha-tested PS: cb_local (b5)
 inline constexpr uint32_t kAlphaUvScrollOffset = 0u;         // cb_local.uvScroll0_g (c0)

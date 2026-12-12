@@ -1852,6 +1852,8 @@ inline void CopyReportToClipboard(const char* game) {
     const char* refl_miss = g_refl_miss_fallback < 0.5f ? "sky+env"
         : (g_refl_miss_fallback < 1.5f ? "env" : (g_refl_miss_fallback < 2.5f ? "sky" : "black"));
     const char* refl_ssr_source = g_refl_ssr_colour_source < 0.5f ? "prev" : "radiance";
+    const char* refl_denoiser = g_refl_denoiser < 0.5f ? "simple" : (g_refl_denoiser < 1.5f ? "dnsr" : "off");
+    const int refl_spatial_radius = std::clamp<int>(static_cast<int>(std::lround(g_refl_spatial_radius)), 0, 3);
     text += std::format("[wrv_reflections]\n  on={} bound={} temporal={} trace={} env_face={} env_levels={} "
                         "vram_mb={:.2f}\n"
                         "  roughness={:.2f}/{:.2f} threshold={:.3f} fallback={:.2f}/{:.2f} apply={}/{}/{} miss={} "
@@ -1861,7 +1863,9 @@ inline void CopyReportToClipboard(const char* game) {
                         "  temporal_strength={:.2f} clamp={:.2f} mirror_sharpness={:.2f}\n"
                         "  ssr={} source={} rays={} max_intersections={:.0f} detailed_mip={} thickness={:.2f}"
                         " max_length={:.0f} rays_per_quad={} roughness={:.2f}/{:.2f} edge={:.2f} "
-                        "grazing={:.2f}-{:.2f} strength={:.2f} variance=inactive(m3.3)\n",
+                        "grazing={:.2f}-{:.2f} strength={:.2f}\n"
+                        "  denoiser={} reprojection={} spatial_radius={} blur={} variance_guided={} "
+                        "variance_threshold={:.4f}\n",
                         census.wrv_refl_active ? "on" : "off", census.wrv_refl_bound ? "yes" : "no",
                         census.wrv_refl_temporal_active ? "yes" : "no", refl_trace, census.wrv_refl_env_face,
                         census.wrv_refl_env_levels, static_cast<double>(census.wrv_refl_bytes) / (1024.0 * 1024.0),
@@ -1876,7 +1880,10 @@ inline void CopyReportToClipboard(const char* game) {
                         g_refl_ssr_max_intersections, g_refl_ssr_most_detailed_mip, g_refl_ssr_depth_thickness,
                         g_refl_ssr_max_ray_length, 1 << static_cast<int>(g_refl_ssr_rays_per_quad),
                         g_refl_ssr_roughness_cutoff, g_refl_ssr_roughness_fade, g_refl_ssr_edge_fade,
-                        g_refl_ssr_grazing_start, g_refl_ssr_grazing_end, g_refl_ssr_confidence_strength);
+                        g_refl_ssr_grazing_start, g_refl_ssr_grazing_end, g_refl_ssr_confidence_strength,
+                        refl_denoiser, g_refl_hit_reprojection >= 0.5f ? "hit" : "motion", refl_spatial_radius,
+                        g_refl_blur_pass >= 0.5f ? "on" : "off", g_refl_ssr_variance_guided >= 0.5f ? "on" : "off",
+                        g_refl_ssr_variance_threshold);
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"
