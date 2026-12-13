@@ -1,4 +1,4 @@
-// wrv_reflection_probe.hlsli - WRV M3.22 reflection probe addressing and encoding, M3.23 probe trace.
+// wrv_reflection_probe.hlsli - WRV M3.22 reflection probe addressing and encoding, M3.23 probe trace, M3.23b probe colour.
 //
 // One probe is a six-face cube of R32_UINT texels around the camera. A texel holds
 // (quantized distance << 12) | octahedral normal (6 + 6 bits): the distance is the radial distance from the probe centre
@@ -10,8 +10,10 @@
 // runs on that string with no include path. Keep the two identical.
 //
 // M3.23 traces it: WrvTraceProbe marches the front cube from a reflecting surface like a screen-space trace, so a reflection
-// hit is the captured surface position on or off screen instead of a voxel-precise guess. The b9 WrvProbe block lives here
-// because the capture, the seed, the debug views and the trace all read the same rows.
+// hit is the captured surface position on or off screen instead of a voxel-precise guess. M3.23b gives every probe a colour
+// cube of the same shape that holds the lit screen colour of the surface in each texel, so a hit reads the exact colour the
+// surface showed rather than a world-cache cell's estimate. The b9 WrvProbe block lives here because the capture, the seed,
+// the colour passes, the debug views and the trace all read the same rows.
 
 #ifndef WRV_REFLECTION_PROBE_HLSLI
 #define WRV_REFLECTION_PROBE_HLSLI
@@ -23,7 +25,7 @@ cbuffer WrvProbe : register(b9)
   float4 wrv_probe_front_centre;  // xyz cube centre, w = 1 when the front probe is valid
   float4 wrv_probe_back_centre;   // xyz cube centre, w = 1 while the back probe holds a fill
   float4 wrv_probe_params;        // x range (m), y resolution (texels), z target probe (0 front, 1 back), w unused
-  float4 wrv_probe_trace;         // x trace steps, y base thickness (m), z texel angle (radians), w unused
+  float4 wrv_probe_trace;         // x trace steps, y base thickness (m), z texel angle (radians), w 1 = probe colour on
 };
 
 static const uint kWrvProbeEmpty = 0xFFFFFFFFu;
@@ -89,9 +91,9 @@ uint WrvProbePack(float distance, float range, float3 normal)
       | (octahedral.x << 6u) | octahedral.y;
 }
 
-// Face and texel a direction from the probe centre selects. The major axis picks the face and the two other components are
-// divided by it, so the face texel is a plain perspective footprint of the direction.
-void WrvProbeTexelFromDirection(float3 direction, uint resolution, out uint face, out uint2 texel)
+// Face and the face's plane coordinates in [-1, 1], u to the right and v down. The major axis picks the face and the two
+// other components are divided by it, so the plane is a plain perspective footprint of the direction.
+void WrvProbePlaneFromDirection(float3 direction, out uint face, out float2 plane)
 {
   const float3 magnitude = abs(direction);
   if (magnitude.x >= magnitude.y && magnitude.x >= magnitude.z) {
@@ -102,7 +104,15 @@ void WrvProbeTexelFromDirection(float3 direction, uint resolution, out uint face
     face = direction.z >= 0.0 ? 4u : 5u;
   }
   const float inverse = 1.0 / max(dot(direction, kWrvProbeFaceForward[face]), 1e-6);
-  const float2 plane = float2(dot(direction, kWrvProbeFaceU[face]), dot(direction, kWrvProbeFaceV[face])) * inverse;
+  plane = float2(dot(direction, kWrvProbeFaceU[face]), dot(direction, kWrvProbeFaceV[face])) * inverse;
+}
+
+// Face and texel a direction from the probe centre selects. This is the integer address the capture writes and the trace
+// and gathers read; WrvProbeColour keeps the continuous coordinate the same plane mapping yields.
+void WrvProbeTexelFromDirection(float3 direction, uint resolution, out uint face, out uint2 texel)
+{
+  float2 plane = 0.0;
+  WrvProbePlaneFromDirection(direction, face, plane);
   const int2 pixel = (int2)floor((plane * 0.5 + 0.5) * (float)resolution);
   texel = (uint2)clamp(pixel, int2(0, 0), int2((int)resolution - 1, (int)resolution - 1));
 }
@@ -114,12 +124,19 @@ float3 WrvProbeDirectionFromTexel(uint face, uint2 texel, uint resolution)
   return normalize(kWrvProbeFaceForward[face] + plane.x * kWrvProbeFaceU[face] + plane.y * kWrvProbeFaceV[face]);
 }
 
+// Shell around a captured surface at `distance`: the base thickness plus the texel footprint over the incidence angle,
+// floored at 0.15 so a texel seen at a grazing angle cannot grow it without bound. The trace, the screen-to-colour write and
+// the colour lookup all compare a point against a captured surface with this, so they agree about where that surface is.
+float WrvProbeThickness(float distance, float incidence)
+{
+  return max(wrv_probe_trace.y, 0.0) + distance * max(wrv_probe_trace.z, 1e-6) / max(incidence, 0.15);
+}
+
 // One probe-space sample for a world point: `surface` is the distance the nearest captured surface sits at in that texel's
 // direction, `delta` the point's distance minus it (negative in front of the surface) and `thickness` the shell around the
-// surface. The shell is the base thickness plus the texel footprint over the incidence angle, floored at 0.15 so a texel
-// seen at a grazing angle cannot grow it without bound; `empty` marks a texel the capture never reached.
-void WrvProbeSample(float3 world, float3 centre, uint resolution, float range, float base_thickness, float texel_angle,
-                    Texture2DArray<uint> probe, out bool empty, out float surface, out float delta, out float thickness)
+// surface. `empty` marks a texel the capture never reached.
+void WrvProbeSample(float3 world, float3 centre, uint resolution, float range, Texture2DArray<uint> probe, out bool empty,
+                    out float surface, out float delta, out float thickness)
 {
   surface = 0.0;
   delta = 0.0;
@@ -135,7 +152,54 @@ void WrvProbeSample(float3 world, float3 centre, uint resolution, float range, f
   surface = WrvProbeDistance(word, range);
   delta = point_distance - surface;
   const float incidence = abs(dot(WrvProbeDecodeNormal(word), offset / max(point_distance, 1e-4)));
-  thickness = base_thickness + point_distance * texel_angle / max(incidence, 0.15);
+  thickness = WrvProbeThickness(point_distance, incidence);
+}
+
+// M3.23b: bilinear colour a probe hit reads from the colour cube that matches the depth cube it hit. The hit's direction
+// gives the face and the continuous texel coordinate exactly as the capture and trace address that face; each of the four
+// neighbouring texels contributes its bilinear weight only when it holds a surface at the hit's distance (within that
+// texel's own shell) and the screen pass has seen it. `weight` is the summed bilinear weight, so a hit between unseen
+// texels reports nothing and the caller keeps whatever it had.
+bool WrvProbeColour(float3 hit, Texture2DArray<uint> depth, Texture2DArray<float4> colour, out float3 value, out float weight)
+{
+  value = 0.0;
+  weight = 0.0;
+  const uint resolution = (uint)round(wrv_probe_params.y);
+  if (wrv_probe_front_centre.w < 0.5 || resolution == 0u) return false;
+  const float3 centre = wrv_probe_front_centre.xyz;
+  const float range = max(wrv_probe_params.x, 1e-3);
+  const float3 offset = hit - centre;
+  const float hit_distance = length(offset);
+  uint face = 0u;
+  float2 plane = 0.0;
+  WrvProbePlaneFromDirection(offset, face, plane);
+  // A texel centre sits at its integer index + 0.5, so this continuous coordinate is the address the integer lookup floors
+  // to, and the fraction is how far the hit lies toward the next texel.
+  const float2 coord = (plane * 0.5 + 0.5) * (float)resolution - 0.5;
+  const int2 base = (int2)floor(coord);
+  const float2 fraction = coord - (float2)base;
+  float3 sum = 0.0;
+  float weight_sum = 0.0;
+  [unroll]
+  for (uint corner = 0u; corner < 4u; ++corner) {
+    const int2 neighbour = int2((int)(corner & 1u), (int)(corner >> 1u));
+    const float2 axis_weight = lerp(1.0 - fraction, fraction, (float2)neighbour);
+    const float bilinear = axis_weight.x * axis_weight.y;
+    if (bilinear <= 0.0) continue;
+    const int2 texel = clamp(base + neighbour, int2(0, 0), int2((int)resolution - 1, (int)resolution - 1));
+    const uint word = depth.Load(int4(texel, (int)face, 0));
+    if (word == kWrvProbeEmpty) continue;
+    const float4 stored = colour.Load(int4(texel, (int)face, 0));
+    if (stored.a <= 0.0) continue;
+    const float incidence = abs(dot(WrvProbeDecodeNormal(word), offset / max(hit_distance, 1e-4)));
+    if (abs(hit_distance - WrvProbeDistance(word, range)) > WrvProbeThickness(hit_distance, incidence)) continue;
+    sum += stored.rgb * bilinear;
+    weight_sum += bilinear;
+  }
+  if (weight_sum <= 0.0) return false;
+  value = sum / weight_sum;
+  weight = weight_sum;
+  return true;
 }
 
 static const uint kWrvProbeTraceBisections = 6u;
@@ -152,7 +216,6 @@ uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DAr
   if (wrv_probe_front_centre.w < 0.5 || resolution == 0u) return 0u;
   const float3 centre = wrv_probe_front_centre.xyz;
   const float range = max(wrv_probe_params.x, 1e-3);
-  const float base_thickness = max(wrv_probe_trace.y, 0.0);
   const float texel_angle = max(wrv_probe_trace.z, 1e-6);
   const uint steps = clamp((uint)round(wrv_probe_trace.x), 1u, 256u);
 
@@ -179,8 +242,7 @@ uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DAr
     float surface = 0.0;
     float delta = 0.0;
     float thickness = 0.0;
-    WrvProbeSample(sample_point, centre, resolution, range, base_thickness, texel_angle, probe, empty, surface, delta,
-                   thickness);
+    WrvProbeSample(sample_point, centre, resolution, range, probe, empty, surface, delta, thickness);
     if (empty || delta < -thickness) {
       armed = true;
       continue;
@@ -197,8 +259,8 @@ uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DAr
       float mid_surface = 0.0;
       float mid_delta = 0.0;
       float mid_thickness = 0.0;
-      WrvProbeSample(origin + direction * mid, centre, resolution, range, base_thickness, texel_angle, probe, mid_empty,
-                     mid_surface, mid_delta, mid_thickness);
+      WrvProbeSample(origin + direction * mid, centre, resolution, range, probe, mid_empty, mid_surface, mid_delta,
+                     mid_thickness);
       if (!mid_empty && mid_delta > 0.0) {
         hi = mid;
       } else {
@@ -210,8 +272,8 @@ uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DAr
     float crossing_surface = 0.0;
     float crossing_delta = 0.0;
     float crossing_thickness = 0.0;
-    WrvProbeSample(crossing, centre, resolution, range, base_thickness, texel_angle, probe, crossing_empty,
-                   crossing_surface, crossing_delta, crossing_thickness);
+    WrvProbeSample(crossing, centre, resolution, range, probe, crossing_empty, crossing_surface, crossing_delta,
+                   crossing_thickness);
     if (!crossing_empty && abs(crossing_delta) <= crossing_thickness) {
       hit = crossing;
       march_distance = hi;

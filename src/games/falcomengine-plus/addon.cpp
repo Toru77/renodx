@@ -11997,6 +11997,10 @@ static bool OnBeforeTonemapDraw(reshade::api::command_list* cmd_list) {
     falcom_wrv::backend::OnReflectionCacheCapture(
         cmd_list, depth_valid ? d->captured_depth_srv : reshade::api::resource_view{},
         mrt0_valid ? d->captured_mrt_normal_srv : reshade::api::resource_view{}, scene_accepted);
+    // WRV M3.23b: the same scene colours the front probe's surface texels, on its own gate so it runs without the cache.
+    falcom_wrv::backend::OnProbeColourCapture(
+        cmd_list, depth_valid ? d->captured_depth_srv : reshade::api::resource_view{},
+        mrt0_valid ? d->captured_mrt_normal_srv : reshade::api::resource_view{}, scene_accepted);
   }
   // FG M3: records the tonemap target and this frame's depth and motion; they are copied once the tonemap drew.
   if (falcom_framegen::passthrough::g_framegen_mode >= 0.5f) {
@@ -21469,6 +21473,20 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       },
   });
   settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeColour",
+      .binding = &falcom_wrv::g_refl_probe_colour,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Probe Colour",
+      .section = "WRV Reflections",
+      .tooltip = "Stores the screen's lit colour on the probe's surfaces, so off-screen reflections keep the detail that "
+                 "surface showed instead of the world cache's coarser estimate. Off falls back to the world cache.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflProbeResolution",
       .binding = &falcom_wrv::g_refl_probe_resolution,
       .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -21477,7 +21495,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .section = "WRV Reflections",
       .tooltip = "Texels per cube face. Memory counts both probes; a resolution change rebuilds them and starts a fresh "
                  "fill.",
-      .labels = {"256 (3 MB)", "512 (12 MB)", "1024 (48 MB)"},
+      .labels = {"256 (9 MB)", "512 (36 MB)", "1024 (144 MB)"},
       .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
         return wrv_visible() && wrv_refl_probe_row_enabled();
       },
@@ -21538,7 +21556,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
                  "thinner geometry at more cost, and fewer are coarser and cheaper.",
       .min = 16.f,
       .max = 128.f,
-      .format = "%.0f",
+      .format = "%d",
       .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
         return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
       },

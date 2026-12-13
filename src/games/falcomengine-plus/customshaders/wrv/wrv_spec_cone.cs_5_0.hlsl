@@ -12,15 +12,17 @@
 // is confident, tracing the cone only where the weight is below 0.99. The hit distance and the weight are kept for the
 // M3.3 denoiser and the debug views.
 //
-// Inputs: t0 guide, t1 depth, t2 mrt0, t3 resolved sky (optional), t4 environment cube (optional), t6 screen-space result
-// and confidence, t7 screen-space hit distance, t8 the world-space hash cache entries (optional), t9 the front reflection
-// probe (optional), t10..t15 face radiance, b0 cb_scene, b9 WrvProbe, b10 WrvReflection, b11 WrvClipmap, b12 WrvPass.
-// s0 face sampler, s1 linear clamp.
+// Inputs: t0 guide, t1 depth, t2 mrt0, t3 resolved sky (optional), t4 environment cube (optional), t5 front probe colour,
+// t6 screen-space result and confidence, t7 screen-space hit distance, t8 the world-space hash cache entries (optional),
+// t9 the front reflection probe (optional), t10..t15 face radiance, b0 cb_scene, b9 WrvProbe, b10 WrvReflection,
+// b11 WrvClipmap, b12 WrvPass. s0 face sampler, s1 linear clamp.
 // Outputs: u0 rgb radiance + coverage, u1 hit distance, u2 (screen-space weight, cone occlusion, cache weight, probe result
-// code / 3) for the debug views, u3 (world-cache lookup radiance, lookup weight) for the Reflection Cache debug view.
+// code / 6) for the debug views, u3 (world-cache lookup radiance, lookup weight) for the Reflection Cache debug view.
 //
 // M3.23: Reflection Hit = Probe marches the front probe for an exact surface position, on or off screen, and takes the
 // world cache's colour there with the voxel radiance as fill; it falls back to the voxel ray while no probe is ready.
+// M3.23b: at that hit the probe's colour cube holds the exact lit screen colour of the surface, which replaces the world
+// cache's estimate where the screen has seen it.
 
 #define WRV_GI_SH_NO_CBUFFER
 #include "../../include/mrt_normal.hlsli"
@@ -35,6 +37,7 @@ Texture2D<float> g_depth : register(t1);
 Texture2D<uint4> g_mrt0 : register(t2);
 Texture2D<float4> g_sky : register(t3);
 TextureCube<float4> g_env_cube : register(t4);
+Texture2DArray<float4> g_probe_colour : register(t5);
 Texture2D<float4> g_ssr_result : register(t6);
 Texture2D<float> g_ssr_distance : register(t7);
 StructuredBuffer<uint4> g_refl_world_cache : register(t8);
@@ -151,16 +154,16 @@ void main(uint2 tp : SV_DispatchThreadID)
   // M3.15: the cone's own hit point clear of the reflecting surface, with w = 1 when it exists and 0 when the cone
   // never left that surface.
   float4 cache_point = 0.0;
-  // M3.23: 0 when probe mode did not run the probe, else the probe result code / 3 for the Probe Trace debug view.
-  float probe_code = 0.0;
+  // M3.23/M3.23b: the probe's own result (0 unavailable, 1 miss, 2 thick hit, 3 hit) and the position it hit, so the
+  // colour lookup runs on the same point after the world-cache lerp below.
+  uint probe_result = 0u;
+  float3 probe_hit = 0.0;
   if (ssr_weight < 0.99) {
     const uint hit_mode = (uint)round(refl_cache.w);
     if (hit_mode == 2u) {
-      float3 probe_hit = 0.0;
       float probe_distance = 0.0;
-      const uint result = WrvTraceProbe(position, normal, reflection_dir, g_probe_front, probe_hit, probe_distance);
-      probe_code = (float)result / 3.0;
-      if (result >= 2u) {
+      probe_result = WrvTraceProbe(position, normal, reflection_dir, g_probe_front, probe_hit, probe_distance);
+      if (probe_result >= 2u) {
         // Hit or thick hit: the exact position names the surface, so the voxel face there is only the fill the world cache
         // refines below, and the march distance is the hit distance the denoiser reprojects with.
         uint cascade = 0u;
@@ -172,7 +175,7 @@ void main(uint2 tp : SV_DispatchThreadID)
         hit_distance = probe_distance;
         cone_hit = 1.0;
         cache_point = float4(probe_hit, 1.0);
-      } else if (result == 1u) {
+      } else if (probe_result == 1u) {
         WrvReflectionMissFallback(reflection_dir, guide.x, g_sky, g_env_cube, g_sky_sampler, radiance, occlusion);
       } else {
         // No valid front probe yet: the voxel ray keeps reflections alive until one is ready.
@@ -199,10 +202,33 @@ void main(uint2 tp : SV_DispatchThreadID)
     radiance = lerp(radiance, cache_radiance, cache_weight);
   }
 
+  // M3.23b: at a probe hit the probe's colour cube holds the exact screen colour of the surface the trace hit, so it
+  // replaces the world cache's cell-coloured estimate wherever the screen has seen that surface. It runs on this pass's
+  // single cache-point lookup, never twice.
+  float probe_colour_weight = 0.0;
+  if (probe_result >= 2u && wrv_probe_trace.w >= 0.5f) {
+    float3 probe_colour = 0.0;
+    if (WrvProbeColour(probe_hit, g_probe_front, g_probe_colour, probe_colour, probe_colour_weight)) {
+      radiance = lerp(radiance, probe_colour, saturate(probe_colour_weight));
+    }
+  }
+
   // M3.2: the screen-space hit replaces the share its weight covers; the rest keeps the cone (with its own fallback). The
   // resolve's coverage, and so t52.a, is whichever of the two actually supplied the reflection.
   radiance = lerp(radiance, ssr.rgb, ssr_weight);
   if (ssr_weight > 0.5) hit_distance = ssr_distance;
+
+  // M3.23b: 0 when probe mode did not run the probe, else the colour-aware result / 6: 1 miss, 2 thick hit, 3 hit coloured
+  // by the voxel fill, 4 by the world cache, 5 by the probe colour (which wins when it covers at least half the hit).
+  float probe_code = 0.0;
+  if (probe_result == 2u) {
+    probe_code = 2.0 / 6.0;
+  } else if (probe_result == 1u) {
+    probe_code = 1.0 / 6.0;
+  } else if (probe_result == 3u) {
+    const uint colour_code = probe_colour_weight >= 0.5 ? 5u : (cache_weight >= 0.5 ? 4u : 3u);
+    probe_code = (float)colour_code / 6.0;
+  }
 
   g_refl_cone[tp] = float4(WrvClampFp16(radiance), saturate(max(occlusion, ssr_weight)));
   g_refl_cone_distance[tp] = min(hit_distance, 65000.0);

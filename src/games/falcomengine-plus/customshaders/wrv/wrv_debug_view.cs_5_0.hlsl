@@ -4,7 +4,7 @@
 //   Voxel Albedo, Voxel Normal, Cascade ID, Voxel Radiance, Aniso Mip, Raymarch Volume,
 //   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility, Sky Light, Reflection Guide, Reflection Cone Raw,
 //   Reflection Final, SSR Confidence, Reflection Source, Water Reflection, Reflection Cache, Probe Coverage,
-//   Probe Panorama, Probe Trace.
+//   Probe Panorama, Probe Trace, Probe Colour.
 // A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = decaying clipmap) and paints
 // the eight azimuth sectors, so real behind-camera voxel coverage is visible without any CPU readback.
 //
@@ -16,8 +16,9 @@
 // Inputs: t0 tier, t1 normal, t3 depth, t4 screen radiance, t5 octant mask, t6 raw GI, t7 raw AO/sky openness,
 // t8 denoised GI, t9 denoised AO/sky, t10..t15 face radiance, t16 reflection guide, t17 reflection cone,
 // t18 reflection final, t19 reflection source (screen-space weight, cone hit, world-cache weight, probe result code),
-// t20 water reflection, t21 per-pixel world-cache lookup (radiance, weight), t22 the front reflection probe, b0 cb_scene,
-// b9 WrvProbe (probe views only), b11 WrvClipmap, b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
+// t20 water reflection, t21 per-pixel world-cache lookup (radiance, weight), t22 the front reflection probe depth,
+// t23 the front reflection probe colour, b0 cb_scene, b9 WrvProbe (probe views only), b11 WrvClipmap,
+// b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
 
 #include "wrv_common.hlsli"
 #include "wrv_reflection_probe.hlsli"
@@ -39,6 +40,7 @@ Texture2D<float4> g_wrv_refl_source : register(t19);
 Texture2D<float4> g_wrv_water : register(t20);
 Texture2D<float4> g_wrv_refl_cache : register(t21);
 Texture2DArray<uint> g_wrv_probe_front : register(t22);
+Texture2DArray<float4> g_wrv_probe_colour : register(t23);
 RWTexture2D<float4> g_wrv_debug : register(u0);
 
 cbuffer cb_scene : register(b0)
@@ -97,6 +99,7 @@ float3 WrvDebugCondition(float3 color, uint view)
     case 19u:
     case 20u:
     case 21u:
+    case 22u:
       // Display-space data: albedo, normals, the AO/sky pair, the sky openness, the SSR weight, the source colours and
       // the probe views are already 0..1 values.
       return saturate(color) * kWrvDebugHdrScale;
@@ -107,6 +110,15 @@ float3 WrvDebugCondition(float3 color, uint view)
       return color * (1.0 / (1.0 + max(peak, 0.0) * 0.5));
     }
   }
+}
+
+// Equirectangular direction in world axes for one panorama pixel: u runs a full turn around +Y and v from +Y down to -Y.
+float3 WrvProbePanoramaDirection(float2 uv)
+{
+  const float azimuth = (uv.x * 2.0 - 1.0) * 3.14159265358979323846;
+  const float elevation = (0.5 - uv.y) * 3.14159265358979323846;
+  const float cos_elevation = cos(elevation);
+  return float3(sin(azimuth) * cos_elevation, sin(elevation), cos(azimuth) * cos_elevation);
 }
 
 // Screen pixel to the source texel of a target that is smaller than the internal depth size. The mapping is exact and
@@ -268,9 +280,9 @@ void main(uint2 p : SV_DispatchThreadID)
     return;
   }
 
-  // M3.23 view 21 reads the same source split: SSR-covered pixels are grey, and the rest is coloured by the probe result
-  // code stored in its w, with green or orange splitting a probe hit by whether the world cache or the voxel fill carried
-  // it. Outside the guide stays black, as in the source view.
+  // M3.23 view 21 reads the same source split: SSR-covered pixels are grey, and the rest is coloured by the probe's
+  // colour-aware result code stored in its w. M3.23b: 5 probe colour, 4 world cache, 3 voxel fill, 2 thick hit, 1 miss,
+  // 0 unavailable. Outside the guide stays black, as in the source view.
   if (view == 21u) {
     uint source_w = 0u;
     uint source_h = 0u;
@@ -281,11 +293,15 @@ void main(uint2 p : SV_DispatchThreadID)
             : float4(0.0, 0.0, 0.0, 0.0);
     float3 value = 0.0;
     if (g_wrv_refl_guide.Load(int3(p, 0)).z > 0.0) {
-      const uint code = (uint)round(source.w * 3.0);
+      const uint code = (uint)round(source.w * 6.0);
       if (source.x >= 0.5) {
         value = 0.5;
+      } else if (code == 5u) {
+        value = float3(0.15, 1.0, 0.15);
+      } else if (code == 4u) {
+        value = float3(0.1, 0.9, 1.0);
       } else if (code == 3u) {
-        value = source.z >= 0.5 ? float3(0.15, 1.0, 0.15) : float3(1.0, 0.55, 0.1);
+        value = float3(1.0, 0.55, 0.1);
       } else if (code == 2u) {
         value = float3(1.0, 1.0, 0.15);
       } else if (code == 1u) {
@@ -314,9 +330,10 @@ void main(uint2 p : SV_DispatchThreadID)
   const float3 world = sky ? (wrv_camera_pos.xyz + view_dir) : ray_point;
 
   // M3.22 views 19..20 read the front reflection probe: Coverage compares each pixel's own world point against it, and
-  // Panorama shows the whole cube as an equirectangular image in world axes. With no valid front probe both are magenta.
-  // The upper bound keeps view 21 out of this block, which has already painted its own result above.
-  if (view >= 19u && view < 21u) {
+  // Panorama shows the whole cube as an equirectangular image in world axes. M3.23b view 22 is the same panorama showing
+  // the colour cube where the screen has seen a texel. With no valid front probe all three are magenta. The upper bound
+  // keeps view 21 out of this block, which has already painted its own result above.
+  if (view >= 19u && view < 23u) {
     const uint resolution = (uint)round(wrv_probe_params.y);
     const float range = wrv_probe_params.x;
     float3 probe_color = float3(1.0, 0.0, 1.0);
@@ -348,17 +365,24 @@ void main(uint2 p : SV_DispatchThreadID)
         }
       } else {
         const float2 uv = (float2(p) + 0.5) / float2((float)width, (float)height);
-        const float azimuth = (uv.x * 2.0 - 1.0) * 3.14159265358979323846;
-        const float elevation = (0.5 - uv.y) * 3.14159265358979323846;
-        const float cos_elevation = cos(elevation);
-        const float3 direction = float3(sin(azimuth) * cos_elevation, sin(elevation), cos(azimuth) * cos_elevation);
         uint face = 0u;
         uint2 texel = uint2(0u, 0u);
-        WrvProbeTexelFromDirection(direction, resolution, face, texel);
+        WrvProbeTexelFromDirection(WrvProbePanoramaDirection(uv), resolution, face, texel);
         const uint word = g_wrv_probe_front.Load(int4((int2)texel, (int)face, 0));
+        // View 20's texel: the captured normal shaded by distance. View 22 shows that at a quarter brightness where the
+        // colour cube holds geometry the screen never wrote, and the stored colour wherever it has.
+        float3 depth_color = 0.0;
         if (word != kWrvProbeEmpty) {
-          probe_color = (WrvProbeDecodeNormal(word) * 0.5 + 0.5)
+          depth_color = (WrvProbeDecodeNormal(word) * 0.5 + 0.5)
               * (1.0 - 0.7 * saturate(WrvProbeDistance(word, range) / max(range, 1e-4)));
+        }
+        if (view == 20u) {
+          if (word != kWrvProbeEmpty) {
+            probe_color = depth_color;
+          }
+        } else if (word != kWrvProbeEmpty) {
+          const float4 stored = g_wrv_probe_colour.Load(int4((int2)texel, (int)face, 0));
+          probe_color = stored.a > 0.0 ? stored.rgb : depth_color * 0.25;
         }
       }
     }

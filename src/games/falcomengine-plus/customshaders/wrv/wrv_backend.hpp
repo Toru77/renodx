@@ -367,6 +367,11 @@ struct WrvBackendState {
   std::array<ID3D11Texture2D*, 2> probe_tex = {};
   std::array<ID3D11ShaderResourceView*, 2> probe_srv = {};
   std::array<ID3D11UnorderedAccessView*, 2> probe_uav = {};
+  // M3.23b: the lit screen colour of each probe texel's surface, written from the tonemap scene and carried across a fill's
+  // swap. Index matches the depth cubes and swaps with them; alpha is 1 once the screen has written that texel.
+  std::array<ID3D11Texture2D*, 2> probe_colour_tex = {};
+  std::array<ID3D11ShaderResourceView*, 2> probe_colour_srv = {};
+  std::array<ID3D11UnorderedAccessView*, 2> probe_colour_uav = {};
   ID3D11Texture2D* probe_dummy_tex = nullptr;
   ID3D11RenderTargetView* probe_dummy_rtv = nullptr;
   ID3D11Buffer* probe_cb = nullptr;
@@ -374,6 +379,8 @@ struct WrvBackendState {
   ID3D11GeometryShader* probe_camera_gs = nullptr;
   ID3D11PixelShader* probe_ps = nullptr;
   ID3D11ComputeShader* probe_seed_cs = nullptr;
+  ID3D11ComputeShader* probe_colour_cs = nullptr;
+  ID3D11ComputeShader* probe_colour_gather_cs = nullptr;
   uint32_t probe_resolution = 0u;
   float probe_range = 0.f;
   std::array<float, 3> probe_front_centre = {};
@@ -388,6 +395,10 @@ struct WrvBackendState {
   uint32_t probe_target = 0u;
   uint64_t probe_bytes = 0u;
   std::string probe_reason = "off";
+  // M3.23b: the screen-to-probe colour write ran this frame and why it did or did not ("off", "no_probe", "no_shader",
+  // "ok", or the shared scene gate's cause).
+  uint64_t probe_colour_frame = std::numeric_limits<uint64_t>::max();
+  std::string probe_colour_reason = "off";
   // Key -> generation of the probe it was replayed into. A draw whose key already holds the current target's generation is
   // skipped, so a fill visits each caster once even when the game draws it every frame.
   std::unordered_map<uint64_t, uint32_t> probe_captured_generation = {};
@@ -1159,6 +1170,9 @@ inline void ReleaseReflectionCache(WrvBackendState& state) {
 // its constant buffer are part of the shared pipeline and are released with every other WRV pipeline object.
 inline void ReleaseReflectionProbe(WrvBackendState& state) {
   for (uint32_t probe = 0u; probe < 2u; ++probe) {
+    ReleaseCom(state.probe_colour_uav[probe]);
+    ReleaseCom(state.probe_colour_srv[probe]);
+    ReleaseCom(state.probe_colour_tex[probe]);
     ReleaseCom(state.probe_uav[probe]);
     ReleaseCom(state.probe_srv[probe]);
     ReleaseCom(state.probe_tex[probe]);
@@ -1172,6 +1186,7 @@ inline void ReleaseReflectionProbe(WrvBackendState& state) {
   state.probe_front_valid = false;
   state.probe_fill_active = false;
   state.probe_target = 0u;
+  state.probe_colour_frame = std::numeric_limits<uint64_t>::max();
   state.probe_captured_generation.clear();
 }
 
@@ -1358,6 +1373,8 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.water_trace_cs);
   ReleaseCom(state.refl_cache_write_cs);
   ReleaseCom(state.probe_seed_cs);
+  ReleaseCom(state.probe_colour_cs);
+  ReleaseCom(state.probe_colour_gather_cs);
   ReleaseCom(state.probe_ps);
   ReleaseCom(state.probe_shadow_gs);
   ReleaseCom(state.probe_camera_gs);
@@ -1816,6 +1833,13 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
   if (state.probe_seed_cs == nullptr) {
     CreateComputeShader(device, __wrv_probe_seed, &state.probe_seed_cs);
   }
+  // M3.23b probe colour: optional in the same way, so a failure leaves the colour cubes unused instead of disabling WRV.
+  if (state.probe_colour_cs == nullptr) {
+    CreateComputeShader(device, __wrv_probe_colour, &state.probe_colour_cs);
+  }
+  if (state.probe_colour_gather_cs == nullptr) {
+    CreateComputeShader(device, __wrv_probe_colour_gather, &state.probe_colour_gather_cs);
+  }
   if (state.radiance_cs == nullptr) {
     const HRESULT result = CreateComputeShader(device, __wrv_radiance, &state.radiance_cs);
     if (FAILED(result)) {
@@ -1848,11 +1872,10 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
     // M3.10: optional. A failure leaves it null and the inject pass runs with the key test disabled, never WRV off.
     CreateComputeShader(device, __wrv_inject_key, &state.inject_key_cs);
   }
-  if (state.inject_cs != nullptr && state.relight_cs != nullptr
-      && (state.inject_blend_cs == nullptr || state.relight_blend_cs == nullptr)) {
-    // M3.9: the blend variants load the RGBA16F face texel through its UAV, which needs D3D11.3 typed UAV loads for
-    // additional formats and the face format's own UAV_TYPED_LOAD support. Both queries run here, at pipeline setup. A
-    // failure leaves the variants null - the direct-write shaders cover that, so WRV never depends on this path.
+  // M3.9/M3.23b: loading an RGBA16F texel through its UAV needs D3D11.1 typed UAV loads for additional formats and the
+  // format's own UAV_TYPED_LOAD support. One query serves the voxel blend variants and the probe colour pass; a failure
+  // leaves both on their load-free fallback, so WRV never depends on it.
+  {
     D3D11_FEATURE_DATA_D3D11_OPTIONS2 options2 = {};
     D3D11_FEATURE_DATA_FORMAT_SUPPORT2 format_support2 = {.InFormat = DXGI_FORMAT_R16G16B16A16_FLOAT};
     state.typed_uav_load =
@@ -1861,10 +1884,11 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
         && SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &format_support2,
                                                 sizeof(format_support2)))
         && (format_support2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0u;
-    if (state.typed_uav_load) {
-      CreateComputeShader(device, __wrv_inject_gbuf_blend, &state.inject_blend_cs);
-      CreateComputeShader(device, __wrv_relight_blend, &state.relight_blend_cs);
-    }
+  }
+  if (state.inject_cs != nullptr && state.relight_cs != nullptr && state.typed_uav_load
+      && (state.inject_blend_cs == nullptr || state.relight_blend_cs == nullptr)) {
+    CreateComputeShader(device, __wrv_inject_gbuf_blend, &state.inject_blend_cs);
+    CreateComputeShader(device, __wrv_relight_blend, &state.relight_blend_cs);
   }
   if (state.aniso_cs == nullptr) {
     const HRESULT result = CreateComputeShader(device, __wrv_aniso_mips, &state.aniso_cs);
@@ -4023,12 +4047,18 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
     context->CSSetShaderResources(21u, 1u, &refl_cache);
   }
   // M3.22: views 19..20 read the front probe and its constants. With no valid front probe the shader paints magenta and
-  // never loads the texture, so a null t22 is harmless.
+  // never loads the texture, so a null t22 is harmless. M3.23b: view 22 adds the probe's colour cube at t23 on top of the
+  // same panorama.
   const bool view_probe = view == static_cast<uint32_t>(WrvDebugView::PROBE_COVERAGE)
-      || view == static_cast<uint32_t>(WrvDebugView::PROBE_PANORAMA);
+      || view == static_cast<uint32_t>(WrvDebugView::PROBE_PANORAMA)
+      || view == static_cast<uint32_t>(WrvDebugView::PROBE_COLOUR);
+  const bool view_probe_colour = view == static_cast<uint32_t>(WrvDebugView::PROBE_COLOUR);
   if (view_probe) {
     context->CSSetConstantBuffers(9u, 1u, &state.probe_cb);
     context->CSSetShaderResources(22u, 1u, &state.probe_srv[0]);
+  }
+  if (view_probe_colour) {
+    context->CSSetShaderResources(23u, 1u, &state.probe_colour_srv[0]);
   }
   BindComputeConstants(context, inputs.scene_cb);
   context->CSSetShader(state.debug_cs, nullptr, 0u);
@@ -4047,6 +4077,9 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
   }
   if (view_probe) {
     context->CSSetShaderResources(22u, 1u, kNullSrvs);
+  }
+  if (view_probe_colour) {
+    context->CSSetShaderResources(23u, 1u, kNullSrvs);
   }
 }
 
@@ -4978,14 +5011,16 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     state.ssr_ray_count = 0u;
   }
 
-  // Cone: trace resolution. t3 is the remembered sky (optional), t4 the environment cube (optional), t6/t7 the
-  // screen-space hit pair this pass composites over, t8 the world-cache entries, t9 the M3.23 front probe the probe hit
-  // mode traces (optional). b9 carries that probe's constants; a null buffer reads zero, which selects "unavailable".
+  // Cone: trace resolution. t3 is the remembered sky (optional), t4 the environment cube (optional), t5 the M3.23b front
+  // probe colour (optional), t6/t7 the screen-space hit pair this pass composites over, t8 the world-cache entries, t9 the
+  // M3.23 front probe the probe hit mode traces (optional). b9 carries that probe's constants; a null buffer reads zero,
+  // which selects "unavailable".
   {
     std::array<ID3D11ShaderResourceView*, 10> srvs = {
-        state.refl_guide_srv, inputs.depth, inputs.mrt0, state.sky_resolved.srv, inputs.env_cube, nullptr,
-        ssr_ready ? state.ssr_result.srv : nullptr, ssr_ready ? state.ssr_distance.srv : nullptr,
-        cache_bound ? state.refl_cache_srv : nullptr, state.probe_srv[0]};
+        state.refl_guide_srv, inputs.depth, inputs.mrt0, state.sky_resolved.srv, inputs.env_cube,
+        state.probe_colour_srv[0], ssr_ready ? state.ssr_result.srv : nullptr,
+        ssr_ready ? state.ssr_distance.srv : nullptr, cache_bound ? state.refl_cache_srv : nullptr,
+        state.probe_srv[0]};
     std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                       state.face_srv[3], state.face_srv[4], state.face_srv[5]};
     std::array<ID3D11UnorderedAccessView*, 4> uavs = {state.refl_cone_uav, state.refl_cone_distance_uav,
@@ -5252,9 +5287,9 @@ inline float ReflectionProbeRange() {
   return std::clamp(std::isfinite(g_refl_probe_range) ? g_refl_probe_range : 64.f, 16.f, 128.f);
 }
 
-// Both probes and the dummy render target the replay rasterizes into. A shape change releases and rebuilds them, which the
-// lifecycle turns into a fresh fill.
-inline bool EnsureReflectionProbe(ID3D11Device* device) {
+// Both probes, the colour cube that matches each of them and the dummy render target the replay rasterizes into. A shape
+// change releases and rebuilds them, which the lifecycle turns into a fresh fill.
+inline bool EnsureReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* context) {
   WrvBackendState& state = g_backend;
   const uint32_t resolution = WrvProbeResolution();
   if (state.probe_tex[0] != nullptr && state.probe_resolution == resolution) return true;
@@ -5269,6 +5304,17 @@ inline bool EnsureReflectionProbe(ID3D11Device* device) {
       .Usage = D3D11_USAGE_DEFAULT,
       .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
   };
+  // M3.23b: one RGBA16F texel per depth texel holds the lit screen colour of that texel's surface.
+  const D3D11_TEXTURE2D_DESC colour_desc = {
+      .Width = resolution,
+      .Height = resolution,
+      .MipLevels = 1u,
+      .ArraySize = kWrvFaceCount,
+      .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+      .SampleDesc = {.Count = 1u, .Quality = 0u},
+      .Usage = D3D11_USAGE_DEFAULT,
+      .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+  };
   for (uint32_t probe = 0u; probe < 2u; ++probe) {
     HRESULT result = device->CreateTexture2D(&probe_desc, nullptr, &state.probe_tex[probe]);
     if (SUCCEEDED(result)) {
@@ -5277,11 +5323,27 @@ inline bool EnsureReflectionProbe(ID3D11Device* device) {
     if (SUCCEEDED(result)) {
       result = device->CreateUnorderedAccessView(state.probe_tex[probe], nullptr, &state.probe_uav[probe]);
     }
+    if (SUCCEEDED(result)) {
+      result = device->CreateTexture2D(&colour_desc, nullptr, &state.probe_colour_tex[probe]);
+    }
+    if (SUCCEEDED(result)) {
+      result = device->CreateShaderResourceView(state.probe_colour_tex[probe], nullptr, &state.probe_colour_srv[probe]);
+    }
+    if (SUCCEEDED(result)) {
+      result = device->CreateUnorderedAccessView(state.probe_colour_tex[probe], nullptr, &state.probe_colour_uav[probe]);
+    }
     if (FAILED(result)) {
       state.probe_reason = std::format("create_failed:hr=0x{:08X}", static_cast<uint32_t>(result));
       g_log_ring.Push(state.frame_index, "wrv", std::format("reflection probe {}", state.probe_reason));
       ReleaseReflectionProbe(state);
       return false;
+    }
+  }
+  // A colour cube the screen has not written yet reads as "never seen", never as a stale black surface.
+  const FLOAT no_colour[4] = {0.f, 0.f, 0.f, 0.f};
+  if (context != nullptr) {
+    for (uint32_t probe = 0u; probe < 2u; ++probe) {
+      context->ClearUnorderedAccessViewFloat(state.probe_colour_uav[probe], no_colour);
     }
   }
   const D3D11_TEXTURE2D_DESC dummy_desc = {
@@ -5306,8 +5368,10 @@ inline bool EnsureReflectionProbe(ID3D11Device* device) {
   }
   state.probe_resolution = resolution;
   state.probe_range = ReflectionProbeRange();
-  // Both six-face cubes plus the dummy target the replay needs; the resolution labels quote the cubes alone.
-  state.probe_bytes = static_cast<uint64_t>(resolution) * resolution * 13u * 4u;
+  // Both six-face depth cubes, both colour cubes and the dummy target the replay needs; the resolution labels quote the
+  // cubes alone (2 x 6 texels x 4 B depth + 2 x 6 x 8 B colour + one 4 B dummy step).
+  state.probe_bytes =
+      static_cast<uint64_t>(resolution) * resolution * (13u * 4u + kWrvFaceCount * 2u * 8u);
   state.vram_bytes += state.probe_bytes;
   return true;
 }
@@ -5408,6 +5472,8 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
     cb.trace[2] = state.probe_resolution != 0u
         ? (3.14159265358979323846f * 0.5f) / static_cast<float>(state.probe_resolution)
         : 0.f;
+    // M3.23b: 1 while Probe Colour fills the colour cube, so the cone pass knows a hit may read it.
+    cb.trace[3] = g_refl_probe_colour >= 0.5f ? 1.f : 0.f;
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (state.probe_cb != nullptr
         && SUCCEEDED(context->Map(state.probe_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
@@ -5427,7 +5493,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
     const bool shape_change = state.probe_tex[0] != nullptr
         && (state.probe_resolution != WrvProbeResolution() || state.probe_range != ReflectionProbeRange());
     if (shape_change) ReleaseReflectionProbe(state);
-    if (EnsureReflectionProbe(device)) {
+    if (EnsureReflectionProbe(device, context)) {
       const auto start_fill = [&]() {
         state.probe_generation += 1u;
         state.probe_back_generation = state.probe_generation;
@@ -5468,9 +5534,33 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
             : 0u;
         const bool quiet = state.probe_frame_captures == 0u && state.probe_frame_deferred == 0u;
         if ((fill_frames >= 2u && quiet) || fill_frames >= kProbeFillMaxFrames) {
+          // M3.23b: the fill's colour cube has only what its own screen writes reached, so before the pair swaps the old
+          // front's colour is gathered into it wherever both describe the same surface. The constants must describe the
+          // old front centre and the fill's back centre, which is what the probe state still holds here.
+          if (state.probe_colour_gather_cs != nullptr && state.probe_colour_tex[1] != nullptr && state.probe_cb != nullptr) {
+            upload_constants();
+            SavedComputeState saved_compute;
+            saved_compute.Save(context);
+            std::array<ID3D11ShaderResourceView*, 3> gather_srvs = {state.probe_srv[0], state.probe_colour_srv[0],
+                                                                    state.probe_srv[1]};
+            ID3D11Buffer* probe_cb = state.probe_cb;
+            context->CSSetConstantBuffers(9u, 1u, &probe_cb);
+            context->CSSetShaderResources(0u, 3u, gather_srvs.data());
+            context->CSSetShader(state.probe_colour_gather_cs, nullptr, 0u);
+            context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[1], nullptr);
+            PassBegin(context, profiler::WrvGpuRow::REFL_PROBE_GATHER);
+            context->Dispatch(CeilDiv(state.probe_resolution, 8u), CeilDiv(state.probe_resolution, 8u), kWrvFaceCount);
+            PassEnd(context, profiler::WrvGpuRow::REFL_PROBE_GATHER);
+            context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+            context->CSSetShaderResources(0u, 3u, kNullSrvs);
+            saved_compute.Restore(context);
+          }
           std::swap(state.probe_tex[0], state.probe_tex[1]);
           std::swap(state.probe_srv[0], state.probe_srv[1]);
           std::swap(state.probe_uav[0], state.probe_uav[1]);
+          std::swap(state.probe_colour_tex[0], state.probe_colour_tex[1]);
+          std::swap(state.probe_colour_srv[0], state.probe_colour_srv[1]);
+          std::swap(state.probe_colour_uav[0], state.probe_colour_uav[1]);
           std::swap(state.probe_front_centre, state.probe_back_centre);
           state.probe_front_generation = state.probe_back_generation;
           state.probe_front_valid = true;
@@ -6605,6 +6695,67 @@ inline void OnSceneColourCapture(reshade::api::command_list* cmd_list, bool scen
   resource->Release();
 }
 
+// One screen-derived reflection writer's inputs: this frame's accepted tonemap colour, the lighting depth and mrt0, the
+// lighting draw's scene-constant copy and the pass constants both writers upload. The world-cache write and the probe
+// colour write read the same frame of the same scene, so both acquire them here and only their own gate and target differ.
+struct WrvTonemapWriteInputs {
+  ID3D11DeviceContext* context = nullptr;
+  ID3D11ShaderResourceView* color = nullptr;
+  ID3D11ShaderResourceView* depth = nullptr;
+  ID3D11ShaderResourceView* mrt0 = nullptr;
+  ID3D11Buffer* scene_cb = nullptr;
+  WrvPassCb pass = {};
+  bool ok = false;
+  const char* reason = "off";
+
+  void Release() {
+    if (color != nullptr) color->Release();
+    color = nullptr;
+  }
+};
+
+// The shared half of both writers' gates: the frame's accepted tonemap call, the frame's own lighting draw with its
+// scene-constant copy, and the colour, depth and mrt0 views they write from.
+inline WrvTonemapWriteInputs AcquireTonemapWriteInputs(reshade::api::command_list* cmd_list,
+                                                       reshade::api::resource_view depth_view,
+                                                       reshade::api::resource_view mrt0_view, bool scene_accepted) {
+  WrvBackendState& state = g_backend;
+  WrvTonemapWriteInputs inputs = {};
+  if (!scene_accepted) {
+    inputs.reason = "scene_skipped";
+    return inputs;
+  }
+  if (state.sky_last_lighting_frame != state.frame_index) {
+    inputs.reason = "stale_lighting";
+    return inputs;
+  }
+  inputs.context = cmd_list != nullptr ? GetImmediateContext(cmd_list) : nullptr;
+  if (inputs.context == nullptr) {
+    inputs.reason = "no_context";
+    return inputs;
+  }
+  inputs.context->PSGetShaderResources(0u, 1u, &inputs.color);
+  inputs.depth = NativeView(depth_view);
+  inputs.mrt0 = NativeView(mrt0_view);
+  inputs.scene_cb = state.sky_scene_copied_frame == state.frame_index
+      ? state.sky_scene_cb[state.sky_scene_cb_index]
+      : nullptr;
+  if (inputs.color == nullptr || inputs.depth == nullptr || inputs.scene_cb == nullptr) {
+    inputs.reason = inputs.color == nullptr ? "no_color" : (inputs.depth == nullptr ? "no_depth" : "no_scene_cb");
+    inputs.Release();
+    return inputs;
+  }
+  inputs.pass.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
+  inputs.pass.flags[2] = static_cast<uint32_t>(g_game_profile) - 1u;
+  inputs.pass.trace_state[2] = std::bit_cast<uint32_t>(std::clamp(g_refl_cache_response, 0.05f, 1.f));
+  // Bit 0: mrt0 is available for the character test. The frame index the entries are stamped with is b11's, which the
+  // lighting draw uploaded this frame.
+  inputs.pass.trace_state[3] = inputs.mrt0 != nullptr ? 1u : 0u;
+  inputs.reason = "ok";
+  inputs.ok = true;
+  return inputs;
+}
+
 // M3.21: writes the reflection world cache from the same pre-tonemap HDR scene the sky and screen-space captures read. The
 // gate only lets the frame's accepted tonemap call, the frame's own lighting draw and its scene-constant copy through, and
 // the write runs once per frame. Each pixel's lit colour is inserted at its world cell, so the table holds the scene at
@@ -6625,10 +6776,6 @@ inline void OnReflectionCacheCapture(reshade::api::command_list* cmd_list, resha
     ReleaseReflectionCache(state);
     return;
   }
-  if (!scene_accepted) {
-    state.refl_cache_reason = "scene_skipped";
-    return;
-  }
   if (state.refl_guide_tex == nullptr) {
     state.refl_cache_reason = "no_chain";
     return;
@@ -6637,65 +6784,103 @@ inline void OnReflectionCacheCapture(reshade::api::command_list* cmd_list, resha
     state.refl_cache_reason = "no_shader";
     return;
   }
-  if (state.sky_last_lighting_frame != state.frame_index) {
-    state.refl_cache_reason = "stale_lighting";
-    return;
-  }
-  ID3D11DeviceContext* context = cmd_list != nullptr ? GetImmediateContext(cmd_list) : nullptr;
-  if (context == nullptr) {
-    state.refl_cache_reason = "no_context";
-    return;
-  }
-  ID3D11ShaderResourceView* color = nullptr;
-  context->PSGetShaderResources(0u, 1u, &color);
-  ID3D11ShaderResourceView* depth = NativeView(depth_view);
-  ID3D11ShaderResourceView* mrt0 = NativeView(mrt0_view);
-  ID3D11Buffer* scene_cb = (state.sky_scene_copied_frame == state.frame_index
-                                ? state.sky_scene_cb[state.sky_scene_cb_index]
-                                : nullptr);
-  if (color == nullptr || depth == nullptr || scene_cb == nullptr) {
-    if (color != nullptr) color->Release();
-    state.refl_cache_reason = color == nullptr ? "no_color" : (depth == nullptr ? "no_depth" : "no_scene_cb");
+  WrvTonemapWriteInputs inputs = AcquireTonemapWriteInputs(cmd_list, depth_view, mrt0_view, scene_accepted);
+  if (!inputs.ok) {
+    state.refl_cache_reason = inputs.reason;
     return;
   }
 
   ID3D11Device* device = nullptr;
-  context->GetDevice(&device);
+  inputs.context->GetDevice(&device);
   // The default reason for a cache that did not materialise; a creation failure inside overwrites it with its own.
   state.refl_cache_reason = "no_cache";
-  const bool cache_ready = EnsureReflectionCache(device, context);
+  const bool cache_ready = EnsureReflectionCache(device, inputs.context);
   if (device != nullptr) device->Release();
   if (!cache_ready) {
-    color->Release();
+    inputs.Release();
     return;
   }
 
   SavedComputeState saved_compute;
-  saved_compute.Save(context);
-  WrvPassCb pass = {};
-  pass.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
-  pass.flags[2] = static_cast<uint32_t>(g_game_profile) - 1u;
-  pass.trace_state[2] = std::bit_cast<uint32_t>(std::clamp(g_refl_cache_response, 0.05f, 1.f));
-  // Bit 0: mrt0 is available for the character test. The frame index the entries are stamped with is b11's, which the
-  // lighting draw uploaded this frame.
-  pass.trace_state[3] = mrt0 != nullptr ? 1u : 0u;
-  BindComputeConstants(context, scene_cb);
-  UploadPassConstants(context, pass);
+  saved_compute.Save(inputs.context);
+  BindComputeConstants(inputs.context, inputs.scene_cb);
+  UploadPassConstants(inputs.context, inputs.pass);
 
-  std::array<ID3D11ShaderResourceView*, 3> srvs = {color, depth, mrt0};
-  PassBegin(context, profiler::WrvGpuRow::REFL_CACHE);
-  context->CSSetShaderResources(0u, 3u, srvs.data());
-  context->CSSetShader(state.refl_cache_write_cs, nullptr, 0u);
-  context->CSSetUnorderedAccessViews(0u, 1u, &state.refl_cache_uav, nullptr);
-  context->Dispatch(CeilDiv(state.screen_w, 8u), CeilDiv(state.screen_h, 8u), 1u);
-  context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
-  PassEnd(context, profiler::WrvGpuRow::REFL_CACHE);
-  context->CSSetShaderResources(0u, 3u, kNullSrvs);
-  saved_compute.Restore(context);
-  color->Release();
+  std::array<ID3D11ShaderResourceView*, 3> srvs = {inputs.color, inputs.depth, inputs.mrt0};
+  PassBegin(inputs.context, profiler::WrvGpuRow::REFL_CACHE);
+  inputs.context->CSSetShaderResources(0u, 3u, srvs.data());
+  inputs.context->CSSetShader(state.refl_cache_write_cs, nullptr, 0u);
+  inputs.context->CSSetUnorderedAccessViews(0u, 1u, &state.refl_cache_uav, nullptr);
+  inputs.context->Dispatch(CeilDiv(state.screen_w, 8u), CeilDiv(state.screen_h, 8u), 1u);
+  inputs.context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+  PassEnd(inputs.context, profiler::WrvGpuRow::REFL_CACHE);
+  inputs.context->CSSetShaderResources(0u, 3u, kNullSrvs);
+  saved_compute.Restore(inputs.context);
+  inputs.Release();
 
   state.refl_cache_frame = state.frame_index;
   state.refl_cache_reason = "ok";
+}
+
+// M3.23b: fills the front probe's colour cube from the screen so a probe reflection hit reads the exact lit colour of the
+// surface it hit instead of the world cache's cell-coloured estimate. It runs at the same tonemap draw and through the same
+// acquire as the world-cache write, but on its own gate, because it must keep running while the world cache is off.
+// Like the world cache it freezes while a debug view is on, so the cube never holds WRV's own debug colours.
+inline void OnProbeColourCapture(reshade::api::command_list* cmd_list, reshade::api::resource_view depth_view,
+                                 reshade::api::resource_view mrt0_view, bool scene_accepted) {
+  WrvBackendState& state = g_backend;
+  if (state.probe_colour_frame == state.frame_index) return;
+  if (RequestedDebugView() != 0u) {
+    state.probe_colour_reason = "debug_view";
+    return;
+  }
+  state.probe_colour_reason = "off";
+  if (DesiredTier() == 0u || !ReflectionsActive() || g_refl_probe < 0.5f || g_refl_probe_colour < 0.5f) return;
+  if (!state.probe_front_valid || state.probe_srv[0] == nullptr || state.probe_colour_srv[0] == nullptr
+      || state.probe_colour_uav[0] == nullptr || state.probe_cb == nullptr) {
+    state.probe_colour_reason = "no_probe";
+    return;
+  }
+  if (state.probe_colour_cs == nullptr) {
+    state.probe_colour_reason = "no_shader";
+    return;
+  }
+  // The pass loads the texel it replaces through the UAV to blend toward the new colour, and that load is only defined with
+  // typed RGBA16F UAV loads, so the pass does not run without them and the cube stays unseen (the world cache covers it).
+  if (!state.typed_uav_load) {
+    state.probe_colour_reason = "no_typed_load";
+    return;
+  }
+  WrvTonemapWriteInputs inputs = AcquireTonemapWriteInputs(cmd_list, depth_view, mrt0_view, scene_accepted);
+  if (!inputs.ok) {
+    state.probe_colour_reason = inputs.reason;
+    return;
+  }
+
+  SavedComputeState saved_compute;
+  saved_compute.Save(inputs.context);
+  BindComputeConstants(inputs.context, inputs.scene_cb);
+  UploadPassConstants(inputs.context, inputs.pass);
+  std::array<ID3D11ShaderResourceView*, 4> srvs = {inputs.color, inputs.depth, inputs.mrt0, state.probe_srv[0]};
+  std::array<ID3D11SamplerState*, 1> samplers = {state.linear_sampler};
+  ID3D11Buffer* probe_cb = state.probe_cb;
+  inputs.context->CSSetConstantBuffers(9u, 1u, &probe_cb);
+  inputs.context->CSSetShaderResources(0u, 4u, srvs.data());
+  inputs.context->CSSetSamplers(0u, 1u, samplers.data());
+  inputs.context->CSSetShader(state.probe_colour_cs, nullptr, 0u);
+  inputs.context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[0], nullptr);
+  PassBegin(inputs.context, profiler::WrvGpuRow::REFL_PROBE_COLOUR);
+  inputs.context->Dispatch(CeilDiv(state.probe_resolution, 8u), CeilDiv(state.probe_resolution, 8u), kWrvFaceCount);
+  PassEnd(inputs.context, profiler::WrvGpuRow::REFL_PROBE_COLOUR);
+  inputs.context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+  inputs.context->CSSetShaderResources(0u, 4u, kNullSrvs);
+  inputs.context->CSSetSamplers(0u, 1u, kNullSamplers);
+  inputs.context->CSSetConstantBuffers(9u, 1u, kNullCbs);
+  saved_compute.Restore(inputs.context);
+  inputs.Release();
+
+  state.probe_colour_frame = state.frame_index;
+  state.probe_colour_reason = "ok";
 }
 
 // M2.8b: remembers the sky from the pre-tonemap HDR scene, where the game's own sky has already drawn. The capture and
@@ -7181,6 +7366,8 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.refl_probe_total_captures = state.probe_total_captures;
   g_runtime_stats.refl_probe_swaps = state.probe_swaps;
   g_runtime_stats.refl_probe_bytes = state.probe_bytes;
+  g_runtime_stats.refl_probe_colour = state.probe_colour_tex[0] != nullptr;
+  g_runtime_stats.refl_probe_colour_reason = state.probe_colour_reason;
   g_runtime_stats.foliage_exclusion = g_ao_exclude_foliage >= 0.5f;
   g_runtime_stats.foliage_pairs = static_cast<uint32_t>(state.foliage_draw_pairs.size());
   g_runtime_stats.foliage_ambiguous = state.foliage_ambiguous_pairs;

@@ -64,7 +64,8 @@ enum class WrvDebugView : uint8_t {
   PROBE_COVERAGE = 19,
   PROBE_PANORAMA = 20,
   PROBE_TRACE = 21,
-  COUNT = 22,
+  PROBE_COLOUR = 22,
+  COUNT = 23,
 };
 
 // M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade. Custom stores up to eight
@@ -197,13 +198,14 @@ static_assert(sizeof(WrvReflectionCb) == 272u, "WrvReflectionCb mirrors cbuffer 
 // b9 WrvProbe: the M3.22 reflection probe capture and the M3.23 probe trace. front/back carry each cube's centre and, in
 // w, whether that probe holds usable data (a completed front, or the back fill in progress). params carries the capture
 // range in meters, the face resolution and the probe the capture writes to (0 front, 1 back); trace carries the probe
-// trace's step count and base thickness plus the texel angle one face texel covers, which the trace adds to the thickness.
+// trace's step count and base thickness plus the texel angle one face texel covers, which the trace adds to the thickness,
+// and whether the probe colour cube holds usable colour (M3.23b).
 // Mirrored by wrv_reflection_probe.hlsli and by the runtime GS source string.
 struct alignas(16) WrvProbeCb {
   float front_centre[4];  // xyz, w = 1 when the front probe is valid
   float back_centre[4];   // xyz, w = 1 while the back probe holds a fill
   float params[4];        // x range (m), y resolution (texels), z target probe (0 front, 1 back), w unused
-  float trace[4];         // x trace steps, y base thickness (m), z texel angle (radians), w unused
+  float trace[4];         // x trace steps, y base thickness (m), z texel angle (radians), w 1 = probe colour on
 };
 static_assert(sizeof(WrvProbeCb) == 64u, "WrvProbeCb mirrors cbuffer WrvProbe at b9");
 
@@ -347,6 +349,7 @@ inline float g_refl_probe_reanchor = 2.f;
 inline float g_refl_probe_budget = 48.f;
 inline float g_refl_probe_steps = 48.f;
 inline float g_refl_probe_thickness = 0.10f;
+inline float g_refl_probe_colour = 1.f;
 inline float g_char_gi_strength = 0.75f;
 // M2.7c character ambient replace: the estimated probe-ambient share a character colour loses before the bounce is added,
 // so characters only add the world's bounce and match the world around them. Host-resolved, so off means unchanged.
@@ -528,7 +531,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT
     "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume",
     "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility", "Sky Light", "Reflection Guide",
     "Reflection Cone Raw", "Reflection Final", "SSR Confidence", "Reflection Source", "Water Reflection",
-    "Reflection Cache", "Probe Coverage", "Probe Panorama", "Probe Trace"};
+    "Reflection Cache", "Probe Coverage", "Probe Panorama", "Probe Trace", "Probe Colour"};
 
 inline uint32_t RequestedQualityTier() {
   const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));
@@ -734,6 +737,8 @@ enum class WrvGpuRow : uint32_t {
   REFL_CACHE,
   REFL_PROBE_CAPTURE,
   REFL_PROBE_SEED,
+  REFL_PROBE_COLOUR,
+  REFL_PROBE_GATHER,
   GAME_LIGHTING_DRAW,
   KAI_REFLECTIVE_DRAW,
   COUNT,
@@ -1029,6 +1034,9 @@ struct WrvRuntimeStats {
   uint64_t refl_probe_total_captures = 0u;
   uint32_t refl_probe_swaps = 0u;
   uint64_t refl_probe_bytes = 0u;
+  // M3.23b: whether the probe's colour cube exists and why the screen-to-probe write did or did not run this frame.
+  bool refl_probe_colour = false;
+  std::string refl_probe_colour_reason = "off";
   // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
   bool ao_isfast = false;
   bool gi_sh_isfast = false;
@@ -1181,6 +1189,9 @@ struct WrvM0Census {
   uint64_t wrv_refl_probe_total_captures = 0u;
   uint32_t wrv_refl_probe_swaps = 0u;
   uint64_t wrv_refl_probe_bytes = 0u;
+  // M3.23b: whether the probe's colour cube exists and why the screen-to-probe write did or did not run this frame.
+  bool wrv_refl_probe_colour = false;
+  std::string wrv_refl_probe_colour_reason = "off";
   // M2.6 foliage caster learning, published once per present.
   uint32_t wrv_foliage_pairs = 0u;
   uint32_t wrv_foliage_ambiguous = 0u;
