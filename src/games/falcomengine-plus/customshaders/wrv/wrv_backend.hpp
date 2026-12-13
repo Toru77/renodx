@@ -246,18 +246,18 @@ struct WrvBackendState {
   uint32_t sky_reset_count = 0u;
   const char* sky_skip_reason = "not run";
 
-  // M3.1 specular reflections: a full-resolution R8G8B8A8 guide, a trace-resolution cone colour + hit distance pair, and
+  // M3.1 specular reflections: a full-resolution R8G8B8A8 guide, a trace-resolution trace colour + hit distance pair, and
   // full-resolution temporal history + guide ping-pong pairs. The chain is created on the first lighting draw that needs
   // it and released with the other consumer chains when WRV Reflections turns off or the screen size changes.
   ID3D11Texture2D* refl_guide_tex = nullptr;
   ID3D11ShaderResourceView* refl_guide_srv = nullptr;
   ID3D11UnorderedAccessView* refl_guide_uav = nullptr;
-  ID3D11Texture2D* refl_cone_tex = nullptr;
-  ID3D11ShaderResourceView* refl_cone_srv = nullptr;
-  ID3D11UnorderedAccessView* refl_cone_uav = nullptr;
-  ID3D11Texture2D* refl_cone_distance_tex = nullptr;
-  ID3D11ShaderResourceView* refl_cone_distance_srv = nullptr;
-  ID3D11UnorderedAccessView* refl_cone_distance_uav = nullptr;
+  ID3D11Texture2D* refl_trace_tex = nullptr;
+  ID3D11ShaderResourceView* refl_trace_srv = nullptr;
+  ID3D11UnorderedAccessView* refl_trace_uav = nullptr;
+  ID3D11Texture2D* refl_trace_distance_tex = nullptr;
+  ID3D11ShaderResourceView* refl_trace_distance_srv = nullptr;
+  ID3D11UnorderedAccessView* refl_trace_distance_uav = nullptr;
   std::array<WrvScreenTexture, 2> refl_history = {};
   std::array<WrvScreenTexture, 2> refl_history_guide = {};
   uint32_t refl_history_index = 0u;
@@ -277,7 +277,7 @@ struct WrvBackendState {
   bool refl_bound_frame = false;
 
   // M3.2 screen-space trace. The depth pyramid is full resolution with kWrvHizLevels explicit levels; the hit colour,
-  // hit distance and the (screen-space weight, cone hit) debug source all live at the trace size. The ray list, its
+  // hit distance and the (screen-space weight, probe hit) debug source all live at the trace size. The ray list, its
   // append counter and the indirect arguments are one frame of classify output. The scene-colour history is a
   // full-resolution copy of the lit HDR scene the tonemap draw supplied last frame, in the game's own format.
   WrvPyramid hiz = {};
@@ -354,7 +354,7 @@ struct WrvBackendState {
   std::string water_reason = "none";
 
   // M3.21 reflection world cache: one structured buffer of uint4 entries (key fingerprint, colour as f16 pairs, last-write
-  // frame) at a world-cell hash the write pass fills every frame and the cone/water lookups read from.
+  // frame) at a world-cell hash the write pass fills every frame and the reflection/water lookups read from.
   ID3D11Buffer* refl_cache_buffer = nullptr;
   ID3D11ShaderResourceView* refl_cache_srv = nullptr;
   ID3D11UnorderedAccessView* refl_cache_uav = nullptr;
@@ -473,7 +473,7 @@ struct WrvBackendState {
   ID3D11ComputeShader* sky_resolve_cs = nullptr;
   // M3.1 reflection passes and their b10 constants.
   ID3D11ComputeShader* refl_guide_cs = nullptr;
-  ID3D11ComputeShader* refl_cone_cs = nullptr;
+  ID3D11ComputeShader* refl_trace_cs = nullptr;
   ID3D11ComputeShader* refl_resolve_cs = nullptr;
   // M3.2 screen-space trace passes.
   ID3D11ComputeShader* hiz_cs = nullptr;
@@ -1214,7 +1214,7 @@ inline void ReleaseReflectionCacheDebug(WrvBackendState& state) {
   state.refl_cache_debug_bytes = 0u;
 }
 
-// M3.1/M3.2: releases the reflection guide, the cone pair, the full-resolution history and guide ping-pong pairs, the
+// M3.1/M3.2: releases the reflection guide, the trace pair, the full-resolution history and guide ping-pong pairs, the
 // screen-space chain and the previous-frame scene colour.
 inline void ReleaseReflectionChain(WrvBackendState& state) {
   ReleaseReflectionCache(state);
@@ -1224,12 +1224,12 @@ inline void ReleaseReflectionChain(WrvBackendState& state) {
   ReleaseCom(state.refl_guide_uav);
   ReleaseCom(state.refl_guide_srv);
   ReleaseCom(state.refl_guide_tex);
-  ReleaseCom(state.refl_cone_uav);
-  ReleaseCom(state.refl_cone_srv);
-  ReleaseCom(state.refl_cone_tex);
-  ReleaseCom(state.refl_cone_distance_uav);
-  ReleaseCom(state.refl_cone_distance_srv);
-  ReleaseCom(state.refl_cone_distance_tex);
+  ReleaseCom(state.refl_trace_uav);
+  ReleaseCom(state.refl_trace_srv);
+  ReleaseCom(state.refl_trace_tex);
+  ReleaseCom(state.refl_trace_distance_uav);
+  ReleaseCom(state.refl_trace_distance_srv);
+  ReleaseCom(state.refl_trace_distance_tex);
   state.refl_history_index = 0u;
   state.refl_w = 0u;
   state.refl_h = 0u;
@@ -1374,7 +1374,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.sky_capture_cs);
   ReleaseCom(state.sky_resolve_cs);
   ReleaseCom(state.refl_guide_cs);
-  ReleaseCom(state.refl_cone_cs);
+  ReleaseCom(state.refl_trace_cs);
   ReleaseCom(state.refl_resolve_cs);
   ReleaseCom(state.hiz_cs);
   ReleaseCom(state.ssr_classify_cs);
@@ -2007,10 +2007,10 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
       return false;
     }
   }
-  if (state.refl_cone_cs == nullptr) {
-    const HRESULT result = CreateComputeShader(device, __wrv_spec_cone, &state.refl_cone_cs);
+  if (state.refl_trace_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_refl_trace, &state.refl_trace_cs);
     if (FAILED(result)) {
-      RecordInitFailure("refl_cone_cs", result);
+      RecordInitFailure("refl_trace_cs", result);
       return false;
     }
   }
@@ -2320,7 +2320,7 @@ inline bool EnsureRawTargets(ID3D11Device* device, ID3D11DeviceContext* context)
   return true;
 }
 
-// M3.1 reflection chain. The guide and the temporal history live at the internal depth size; the cone colour and its hit
+// M3.1 reflection chain. The guide and the temporal history live at the internal depth size; the trace colour and its hit
 // distance live at the trace divisor. A divisor or size change releases the whole chain so history never survives a
 // resolution switch.
 inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* context, uint32_t divisor) {
@@ -2341,25 +2341,25 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
   // The guide is created as a WrvScreenTexture slot first so the release path stays uniform, then moved into its own
   // members: it is a separate target from the history pair.
   WrvBackendState::WrvScreenTexture guide = {};
-  WrvBackendState::WrvScreenTexture cone = {};
-  WrvBackendState::WrvScreenTexture cone_distance = {};
+  WrvBackendState::WrvScreenTexture trace = {};
+  WrvBackendState::WrvScreenTexture trace_distance = {};
   if (!CreateWrvScreenTexture(device, state.screen_w, state.screen_h, DXGI_FORMAT_R8G8B8A8_UNORM, guide)
-      || !CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16G16B16A16_FLOAT, cone)
-      || !CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16_FLOAT, cone_distance)) {
+      || !CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16G16B16A16_FLOAT, trace)
+      || !CreateWrvScreenTexture(device, trace_w, trace_h, DXGI_FORMAT_R16_FLOAT, trace_distance)) {
     ReleaseWrvScreenTexture(guide);
-    ReleaseWrvScreenTexture(cone);
-    ReleaseWrvScreenTexture(cone_distance);
+    ReleaseWrvScreenTexture(trace);
+    ReleaseWrvScreenTexture(trace_distance);
     return fail();
   }
   state.refl_guide_tex = guide.texture;
   state.refl_guide_srv = guide.srv;
   state.refl_guide_uav = guide.uav;
-  state.refl_cone_tex = cone.texture;
-  state.refl_cone_srv = cone.srv;
-  state.refl_cone_uav = cone.uav;
-  state.refl_cone_distance_tex = cone_distance.texture;
-  state.refl_cone_distance_srv = cone_distance.srv;
-  state.refl_cone_distance_uav = cone_distance.uav;
+  state.refl_trace_tex = trace.texture;
+  state.refl_trace_srv = trace.srv;
+  state.refl_trace_uav = trace.uav;
+  state.refl_trace_distance_tex = trace_distance.texture;
+  state.refl_trace_distance_srv = trace_distance.srv;
+  state.refl_trace_distance_uav = trace_distance.uav;
   for (uint32_t slot = 0u; slot < 2u; ++slot) {
     if (!CreateWrvScreenTexture(device, state.screen_w, state.screen_h, DXGI_FORMAT_R16G16B16A16_FLOAT,
                                 state.refl_history[slot])
@@ -2370,8 +2370,8 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
   }
   const FLOAT zero[4] = {0.f, 0.f, 0.f, 0.f};
   context->ClearUnorderedAccessViewFloat(state.refl_guide_uav, zero);
-  context->ClearUnorderedAccessViewFloat(state.refl_cone_uav, zero);
-  context->ClearUnorderedAccessViewFloat(state.refl_cone_distance_uav, zero);
+  context->ClearUnorderedAccessViewFloat(state.refl_trace_uav, zero);
+  context->ClearUnorderedAccessViewFloat(state.refl_trace_distance_uav, zero);
   for (auto& slot : state.refl_history) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
   for (auto& slot : state.refl_history_guide) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
 
@@ -2446,7 +2446,7 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
     }
     state.hiz_levels = kWrvHizLevels;
   } else {
-    // The screen-space chain is optional: without it the cone still runs, so a partial failure must not kill t52.
+    // The screen-space chain is optional: without it the probe trace still runs, so a partial failure must not kill t52.
     for (auto*& view : state.hiz_mip_srv) ReleaseCom(view);
     ReleaseCom(state.hiz_srv);
     ReleasePyramid(state.hiz);
@@ -3971,7 +3971,7 @@ inline void RunVoxelPasses(ID3D11DeviceContext* context, const WrvLightingInputs
         }
       }
     } else {
-      // Presets refresh the near cascades every frame - C0 and C1 when present - because a sharp reflection cone samples
+      // Presets refresh the near cascades every frame - C0 and C1 when present - because a sharp reflection samples
       // them, and rotate one far cascade over 2..n-1 so the far end still catches up.
       active_mask |= 1u;
       if (state.cascade_count > 1u) {
@@ -4029,7 +4029,7 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
                          ID3D11ShaderResourceView* gi_raw, ID3D11ShaderResourceView* ao_raw,
                          ID3D11ShaderResourceView* gi, ID3D11ShaderResourceView* ao_sky,
                          ID3D11ShaderResourceView* sky_open, ID3D11ShaderResourceView* refl_guide,
-                         ID3D11ShaderResourceView* refl_cone, ID3D11ShaderResourceView* refl_final,
+                         ID3D11ShaderResourceView* refl_trace, ID3D11ShaderResourceView* refl_final,
                          ID3D11ShaderResourceView* refl_source, ID3D11ShaderResourceView* refl_water,
                          ID3D11ShaderResourceView* refl_cache) {
   WrvBackendState& state = g_backend;
@@ -4057,7 +4057,7 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
   UploadPassConstants(context, pass);
   context->CSSetShaderResources(0u, 10u, first.data());
   context->CSSetShaderResources(10u, 6u, faces.data());
-  std::array<ID3D11ShaderResourceView*, 3> reflections = {refl_guide, refl_cone, refl_final};
+  std::array<ID3D11ShaderResourceView*, 3> reflections = {refl_guide, refl_trace, refl_final};
   context->CSSetShaderResources(16u, 3u, reflections.data());
   context->CSSetShaderResources(19u, 1u, &refl_source);
   context->CSSetShaderResources(20u, 1u, &refl_water);
@@ -4699,22 +4699,14 @@ inline ID3D11ShaderResourceView* RunAoChain(ID3D11DeviceContext* context, const 
 // Fills the settings-derived b10 rows shared by the lighting reflection chain and the M3.4 water trace. Frame state (dims,
 // history validity, SSR availability, denoiser mode, the previous variance mask) stays with each caller.
 inline void FillReflectionSettings(WrvReflectionCb& cb) {
-  cb.cone[0] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_max_steps)), 8, 256));
-  cb.cone[1] = std::clamp(g_refl_step_scale, 0.25f, 3.f);
-  cb.cone[2] = std::clamp(g_refl_start_offset, 0.25f, 4.f);
-  cb.cone[3] = std::clamp(g_refl_opacity_cutoff, 0.5f, 1.f);
   cb.miss[0] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_miss_fallback)), 0, 3));
   cb.miss[1] = std::clamp(g_refl_miss_strength, 0.f, 2.f);
   cb.denoise[0] = std::clamp(g_refl_temporal_strength, 0.f, 0.99f);
   cb.denoise[1] = std::clamp(g_refl_temporal_clamp, 0.5f, 3.f);
   cb.denoise[2] = std::clamp(g_refl_mirror_sharpness, 0.f, 1.f);
-  cb.denoise[3] = std::clamp(g_refl_leak_bias, 0.5f, 3.f);
   cb.roughness[0] = std::clamp(g_refl_roughness_scale, 0.f, 3.f);
   cb.roughness[1] = std::clamp(g_refl_roughness_curve, 0.25f, 4.f);
   cb.roughness[2] = std::clamp(g_refl_mirror_threshold, 0.f, 0.3f);
-  cb.roughness[3] = std::clamp(g_refl_aperture_scale, 0.25f, 3.f);
-  cb.trace[0] = std::clamp(g_refl_min_aperture_degrees, 0.2f, 10.f) * (3.14159265358979323846f / 180.f);
-  cb.trace[1] = std::max(1.f, g_backend.max_reach_m * std::clamp(g_refl_max_distance, 0.05f, 1.f));
   cb.trace[2] = std::clamp(g_refl_water_intensity, 0.f, 2.f);
   cb.trace[3] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_water_roughness)), 0, 2));
   cb.apply[0] = g_refl_apply_surfaces >= 0.5f ? 1.f : 0.f;
@@ -4724,7 +4716,6 @@ inline void FillReflectionSettings(WrvReflectionCb& cb) {
   cb.fallback[0] = std::clamp(g_refl_fallback_start, 0.f, 1.f);
   cb.fallback[1] = std::clamp(g_refl_fallback_width, 0.01f, 0.5f);
   cb.fallback[2] = std::clamp(g_refl_water_roughness_value, 0.f, 0.3f);
-  cb.fallback[3] = std::clamp(g_refl_cone_growth, 0.f, 0.3f);
   cb.ssr[1] =
       static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_refl_ssr_colour_source)), 0, 1));
   cb.ssr[2] = 1u
@@ -4752,17 +4743,16 @@ inline void FillReflectionSettings(WrvReflectionCb& cb) {
   cb.cache[0] = g_refl_cache >= 0.5f ? 1.f : 0.f;
   cb.cache[1] = std::clamp(g_refl_cache_strength, 0.f, 1.f);
   cb.cache[2] = std::clamp(g_refl_cache_tolerance, 0.25f, 4.f);
-  cb.cache[3] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_hit_mode)), 0, 2));
 }
 
-// M3.1 reflections: guide -> cone -> resolve. Returns the full-resolution history colour the lighting shaders read at
+// M3.1 reflections: guide -> trace -> resolve. Returns the full-resolution history colour the lighting shaders read at
 // t52, or null when nothing could run. The chain is created by the caller on the same draw.
 inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* context, const WrvLightingInputs& inputs,
                                                      const WrvTemporalInputs& temporal, bool motion_ok,
                                                      uint32_t divisor) {
   WrvBackendState& state = g_backend;
-  if (state.refl_guide_cs == nullptr || state.refl_cone_cs == nullptr || state.refl_resolve_cs == nullptr
-      || state.reflection_cb == nullptr || state.refl_guide_tex == nullptr || state.refl_cone_tex == nullptr
+  if (state.refl_guide_cs == nullptr || state.refl_trace_cs == nullptr || state.refl_resolve_cs == nullptr
+      || state.reflection_cb == nullptr || state.refl_guide_tex == nullptr || state.refl_trace_tex == nullptr
       || state.refl_history[0].texture == nullptr) {
     return nullptr;
   }
@@ -4790,9 +4780,9 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     }
   }
 
-  // The bound environment cube supplies N and L for the Falcom-matched cone angle; a missing cube disables the env
-  // fallback but the cone still traces the clipmap. M3.7 also keeps a referenced copy so a later water SSR draw can use
-  // it as water's last miss fallback.
+  // The bound environment cube supplies the Falcom-matched angle's face size and mip count and its own miss fallback; a
+  // missing cube disables that fallback but the probe trace still runs. M3.7 also keeps a referenced copy so a later water
+  // SSR draw can use it as water's last miss fallback.
   state.refl_env_face = 0u;
   state.refl_env_levels = 0u;
   if (inputs.env_cube != state.refl_env_cube_srv) {
@@ -4939,7 +4929,7 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   }
 
   // M3.2 screen-space trace: depth pyramid, ray classification, indirect arguments, ray march. The intersect pass reads
-  // the depth pyramid mips the two hi-z dispatches just wrote, so D3D11 orders them; the composite happens in the cone.
+  // the depth pyramid mips the two hi-z dispatches just wrote, so D3D11 orders them; the composite happens in the trace.
   if (ssr_ready) {
     std::array<ID3D11UnorderedAccessView*, 6> lower_uavs = {state.hiz.uav[0], state.hiz.uav[1], state.hiz.uav[2],
                                                             state.hiz.uav[3], state.hiz.uav[4], state.hiz.uav[5]};
@@ -5030,10 +5020,10 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     state.ssr_ray_count = 0u;
   }
 
-  // Cone: trace resolution. t3 is the remembered sky (optional), t4 the environment cube (optional), t5 the M3.23b front
-  // probe colour (optional), t6/t7 the screen-space hit pair this pass composites over, t8 the world-cache entries, t9 the
-  // M3.23 front probe the probe hit mode traces (optional). b9 carries that probe's constants; a null buffer reads zero,
-  // which selects "unavailable".
+  // Probe trace: trace resolution. t3 is the remembered sky (optional), t4 the environment cube (optional), t5 the M3.23b
+  // front probe colour (optional), t6/t7 the screen-space hit pair this pass composites over, t8 the world-cache entries,
+  // t9 the M3.23 front probe the probe trace marches (optional). b9 carries that probe's constants; a null buffer reads
+  // zero, which selects "unavailable" and sends the texel to the miss fallback.
   {
     std::array<ID3D11ShaderResourceView*, 10> srvs = {
         state.refl_guide_srv, inputs.depth, inputs.mrt0, state.sky_resolved.srv, inputs.env_cube,
@@ -5042,7 +5032,7 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
         state.probe_srv[0]};
     std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                       state.face_srv[3], state.face_srv[4], state.face_srv[5]};
-    std::array<ID3D11UnorderedAccessView*, 4> uavs = {state.refl_cone_uav, state.refl_cone_distance_uav,
+    std::array<ID3D11UnorderedAccessView*, 4> uavs = {state.refl_trace_uav, state.refl_trace_distance_uav,
                                                       state.refl_source.uav, state.refl_cache_debug.uav};
     std::array<ID3D11SamplerState*, 3> samplers = {state.face_sampler, state.linear_sampler, state.point_sampler};
     std::array<ID3D11Buffer*, 1> probe_cb = {state.probe_cb};
@@ -5050,11 +5040,11 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     context->CSSetShaderResources(0u, 10u, srvs.data());
     context->CSSetShaderResources(10u, 6u, faces.data());
     context->CSSetSamplers(0u, 3u, samplers.data());
-    context->CSSetShader(state.refl_cone_cs, nullptr, 0u);
+    context->CSSetShader(state.refl_trace_cs, nullptr, 0u);
     context->CSSetUnorderedAccessViews(0u, 4u, uavs.data(), nullptr);
-    PassBegin(context, profiler::WrvGpuRow::REFL_CONE);
+    PassBegin(context, profiler::WrvGpuRow::REFL_TRACE);
     context->Dispatch(CeilDiv(state.refl_w, 8u), CeilDiv(state.refl_h, 8u), 1u);
-    PassEnd(context, profiler::WrvGpuRow::REFL_CONE);
+    PassEnd(context, profiler::WrvGpuRow::REFL_TRACE);
     context->CSSetUnorderedAccessViews(0u, 4u, kNullUavs, nullptr);
     context->CSSetSamplers(0u, 3u, kNullSamplers);
     context->CSSetConstantBuffers(9u, 1u, kNullCbs);
@@ -5066,7 +5056,7 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   // The resolve then only upsamples; Simple keeps the M3.1 post-upsample temporal filter. M3.10: the temporal pass writes
   // the history write slot itself (AMD's layout), so that raw result is what the next frame's temporal pass reads, and the
   // blur consumes it from the same slot instead of a separate target.
-  ID3D11ShaderResourceView* trace_result = state.refl_cone_srv;
+  ID3D11ShaderResourceView* trace_result = state.refl_trace_srv;
   const bool dnsr_active = effective_mode == 1u && state.dnsr_ready;
   const uint32_t dnsr_read = state.dnsr_history_index;
   const uint32_t dnsr_write = dnsr_read ^ 1u;
@@ -5075,7 +5065,7 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     const uint32_t trace_groups_x = CeilDiv(state.refl_w, 8u);
     const uint32_t trace_groups_y = CeilDiv(state.refl_h, 8u);
     {
-      std::array<ID3D11ShaderResourceView*, 5> srvs = {state.refl_cone_srv, state.refl_guide_srv, inputs.depth,
+      std::array<ID3D11ShaderResourceView*, 5> srvs = {state.refl_trace_srv, state.refl_guide_srv, inputs.depth,
                                                        inputs.mrt0, state.dnsr_tile_mask_srv};
       context->CSSetShaderResources(0u, 5u, srvs.data());
       context->CSSetShader(state.dnsr_spatial_cs, nullptr, 0u);
@@ -5088,7 +5078,7 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     }
     {
       std::array<ID3D11ShaderResourceView*, 10> srvs = {
-          state.dnsr_spatial.srv, state.refl_guide_srv, inputs.depth, inputs.mrt0, state.refl_cone_distance_srv,
+          state.dnsr_spatial.srv, state.refl_guide_srv, inputs.depth, inputs.mrt0, state.refl_trace_distance_srv,
           state.dnsr_history[dnsr_read].srv, state.dnsr_guide[dnsr_read].srv,
           motion_ok ? NativeView(temporal.motion) : nullptr, state.dnsr_tile_mask_srv, state.refl_source.srv};
       std::array<ID3D11UnorderedAccessView*, 3> uavs = {
@@ -5131,7 +5121,7 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     const bool simple_mode = effective_mode == 0u;
     ID3D11ShaderResourceView* motion_view = simple_mode && history_ok ? NativeView(temporal.motion) : nullptr;
     std::array<ID3D11ShaderResourceView*, 8> srvs = {
-        state.refl_guide_srv, trace_result, state.refl_cone_distance_srv, inputs.depth, inputs.mrt0,
+        state.refl_guide_srv, trace_result, state.refl_trace_distance_srv, inputs.depth, inputs.mrt0,
         motion_view, simple_mode ? state.refl_history[read].srv : nullptr,
         simple_mode ? state.refl_history_guide[read].srv : nullptr};
     std::array<ID3D11UnorderedAccessView*, 2> uavs = {state.refl_history[write].uav, state.refl_history_guide[write].uav};
@@ -5300,8 +5290,8 @@ inline bool AdmitVoxelizerDraw(ID3D11DeviceContext* context) {
 
 // ---------------------------------------------------------------- reflection probe
 
-// M3.22: the probe is a consumer of the reflection tab, not of the reflection chain. M3.23 traces it for reflection hits
-// when Reflection Hit is Probe, and every failure below is reported as the probe's own reason instead.
+// M3.22: the probe is a consumer of the reflection tab, not of the reflection chain. M3.23 traces it for every reflection
+// hit, and every failure below is reported as the probe's own reason instead.
 inline float ReflectionProbeRange() {
   return std::clamp(std::isfinite(g_refl_probe_range) ? g_refl_probe_range : 64.f, 16.f, 128.f);
 }
@@ -5553,7 +5543,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
     cb.trace[2] = state.probe_resolution != 0u
         ? (3.14159265358979323846f * 0.5f) / static_cast<float>(state.probe_resolution)
         : 0.f;
-    // M3.23b: 1 while Probe Colour fills the colour cube, so the cone pass knows a hit may read it. M3.24a: w scales the
+    // M3.23b: 1 while Probe Colour fills the colour cube, so the trace pass knows a hit may read it. M3.24a: w scales the
     // colour lookup's mip LOD by the surface roughness.
     cb.trace[3] = g_refl_probe_colour >= 0.5f ? 1.f : 0.f;
     cb.params[3] = std::clamp(g_refl_probe_blur, 0.f, 2.f);
@@ -5952,7 +5942,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   // dispatched nor bound while it is active.
   const bool pt_refl_active = g_game_profile == WrvGameProfile::Sora2nd && temporal.pt_refl_active;
   const bool view_refl = debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_GUIDE)
-      || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_CONE_RAW)
+      || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_TRACE_RAW)
       || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_FINAL)
       || debug_view == static_cast<uint32_t>(WrvDebugView::SSR_CONFIDENCE)
       || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_SOURCE)
@@ -6122,7 +6112,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
 
   RunDebugPass(context, inputs, debug_view, gi_raw_view, ao_raw_view, gi_ready ? gi_view : nullptr,
                ao_ready ? ao_view : nullptr, state.sky_open.srv,
-               state.refl_guide_srv, state.refl_cone_srv, refl_ready ? refl_view : nullptr, state.refl_source.srv,
+               state.refl_guide_srv, state.refl_trace_srv, refl_ready ? refl_view : nullptr, state.refl_source.srv,
                state.water_refl.srv, state.refl_cache_debug.srv);
   // Restoring the game's compute bindings also unbinds debug_uav, which the debug texture is about to be bound as t53.
   saved_compute.Restore(context);
@@ -6181,8 +6171,8 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
           || (g_char_micro_ao >= 0.5f && g_char_micro_ao_strength > 0.f));
   WriteFlag(g_flag_targets.char_ao, (ao_ready && debug_view == 0u && char_ao_active) ? 1.f : 0.f);
   WriteFlag(g_flag_targets.ao_mode, ao_ready ? static_cast<float>(static_cast<uint32_t>(RequestedAoMode())) : 0.f);
-  // M3.2: wrv_spec_bound tells the lighting shaders how much of the replacement is in t52: 1 = cone only, 2 = cone plus
-  // WRV screen-space reflections (so the game's own SSR layer must not be added on top), 0 = vanilla.
+  // M3.2: wrv_spec_bound tells the lighting shaders how much of the replacement is in t52: 1 = probe trace only, 2 = probe
+  // trace plus WRV screen-space reflections (so the game's own SSR layer must not be added on top), 0 = vanilla.
   const float spec_bound_value = refl_ready ? (state.refl_ssr_active ? 2.f : 1.f) : 0.f;
   WriteFlag(g_flag_targets.spec_bound, spec_bound_value);
   WriteFlag(g_flag_targets.refl_intensity, g_refl_intensity);
@@ -6381,8 +6371,8 @@ inline bool WaterTraceReady() {
 // M3.4 water reflections. Runs at a game water SSR draw's on_draw with that draw's own depth and mrt layer, builds the
 // depth pyramid from that depth, dispatches wrv_water_trace at the layer's own resolution and binds the result at t52 for
 // the draw. `hook` names the game entry point in the report. The caller's on_drawn clears the binding (OnWaterSsrDrawn).
-// Water's miss order is SSR, then the cone, then the remembered sky, then the environment cube the lighting chain cached,
-// so the cube is only ever the last fallback.
+// Water's miss order is SSR, then the probe trace, then the remembered sky, then the environment cube the lighting chain
+// cached, so the cube is only ever the last fallback.
 inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::resource_view depth_view,
                            reshade::api::resource_view mrt0_view, reshade::api::resource_view mrt1_view,
                            const char* hook) {
@@ -6478,7 +6468,7 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
       && state.scene_color_copied_frame + 1u == state.frame_index && motion_ok;
   const bool radiance_valid = colour_source != 0u && state.radiance_srv != nullptr;
   const bool ssr_ready = g_refl_ssr >= 0.5f && state.ssr_intersect_cs != nullptr && (scene_valid || radiance_valid);
-  // M3.21: the same entry table the lighting cone reads, written by the write pass.
+  // M3.21: the same entry table the lighting trace reads, written by the write pass.
   const bool cache_bound = g_refl_cache >= 0.5f && state.refl_cache_srv != nullptr;
 
   WrvReflectionCb cb = {};
@@ -6494,10 +6484,10 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   cb.flags[2] = 1u;
   cb.flags[3] = 0u;
   FillReflectionSettings(cb);
-  // M3.7 miss order: SSR, then the cone, then the remembered sky where it was captured, then the lighting draw's
+  // M3.7 miss order: SSR, then the probe trace, then the remembered sky where it was captured, then the lighting draw's
   // environment cube. The user's Miss Fallback therefore stays as set while a cube is cached; without one the cb is
   // Sky-only and the shader tops a miss up with the raw sky. Face size and mip count always describe the lighting draw's
-  // cube, because WrvReflectionHalfAngle derives the Falcom-matched cone and VNDF angle from them.
+  // cube, because WrvReflectionHalfAngle derives the Falcom-matched angle and the VNDF alpha from them.
   cb.miss[2] = static_cast<float>(state.refl_env_face);
   cb.miss[3] = static_cast<float>(state.refl_env_levels);
   ID3D11ShaderResourceView* env_cube = state.refl_env_cube_srv;
@@ -6569,7 +6559,9 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   }
 
   // Water trace: t0 depth, t1 mrt0, t2 roughness source, t3 pyramid, t4 scene colour, t5 motion, t7 sky, t8 the cached
-  // environment cube (water's last miss fallback), t9 IS-FAST, t10..t15 face radiance, t16 the world-cache entries.
+  // environment cube (water's last miss fallback), t9 IS-FAST, t10..t15 face radiance, t16 the world-cache entries,
+  // t17/t18 the front reflection probe's depth and colour cubes the shared probe trace marches. b9 carries that probe's
+  // constants; a null buffer reads zero, which selects "unavailable" and sends the texel to the miss fallback.
   {
     std::array<ID3D11ShaderResourceView*, 10> srvs = {
         depth,
@@ -6585,11 +6577,15 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     };
     std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                       state.face_srv[3], state.face_srv[4], state.face_srv[5]};
-    ID3D11ShaderResourceView* cache_srv = cache_bound ? state.refl_cache_srv : nullptr;
+    // t16 world cache (optional), then the M3.24b probe pair every reflection now needs.
+    std::array<ID3D11ShaderResourceView*, 3> refl_tail = {
+        cache_bound ? state.refl_cache_srv : nullptr, state.probe_srv[0], state.probe_colour_srv[0]};
     std::array<ID3D11SamplerState*, 3> samplers = {state.face_sampler, state.linear_sampler, state.point_sampler};
+    std::array<ID3D11Buffer*, 1> probe_cb = {state.probe_cb};
+    context->CSSetConstantBuffers(9u, 1u, probe_cb.data());
     context->CSSetShaderResources(0u, 10u, srvs.data());
     context->CSSetShaderResources(10u, 6u, faces.data());
-    context->CSSetShaderResources(16u, 1u, &cache_srv);
+    context->CSSetShaderResources(16u, 3u, refl_tail.data());
     context->CSSetSamplers(0u, 3u, samplers.data());
     context->CSSetShader(state.water_trace_cs, nullptr, 0u);
     context->CSSetUnorderedAccessViews(0u, 1u, &state.water_refl.uav, nullptr);
@@ -6597,7 +6593,8 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
     context->CSSetShaderResources(0u, 10u, kNullSrvs);
     context->CSSetShaderResources(10u, 6u, kNullSrvs);
-    context->CSSetShaderResources(16u, 2u, kNullSrvs);
+    context->CSSetShaderResources(16u, 3u, kNullSrvs);
+    context->CSSetConstantBuffers(9u, 1u, kNullCbs);
     std::array<ID3D11SamplerState*, 3> null_samplers = {nullptr, nullptr, nullptr};
     context->CSSetSamplers(0u, 3u, null_samplers.data());
   }
@@ -6690,7 +6687,7 @@ inline bool GateTonemapSceneCall(reshade::api::command_list* cmd_list) {
 // draw, where the game's own sky, fog, water and forward objects are already composited, and copies PS t0 into a
 // WRV-owned texture of the same size and format, so a hit samples exactly the colour the game displayed one frame earlier
 // (reprojected through the game's motion vectors). M3.12 gives that copy a mip chain where the format supports it, so a
-// Mirror ray's hit can sample the footprint of its surface's cone. The copy is skipped entirely for the "WRV radiance"
+// Mirror ray's hit can sample the footprint of its surface. The copy is skipped entirely for the "WRV radiance"
 // source and for a call the scene gate rejected.
 inline void OnSceneColourCapture(reshade::api::command_list* cmd_list, bool scene_accepted) {
   WrvBackendState& state = g_backend;
@@ -6725,7 +6722,7 @@ inline void OnSceneColourCapture(reshade::api::command_list* cmd_list, bool scen
       state.scene_color_mips = 0u;
       ID3D11Device* device = nullptr;
       context->GetDevice(&device);
-      // A mip chain lets WrvSsrTraceHit sample the scene at the footprint of the surface's cone, so a Mirror ray still
+      // A mip chain lets WrvSsrTraceHit sample the scene at the footprint of the surface, so a Mirror ray still
       // blurs by roughness. GenerateMips needs a render-target format that supports mip autogen; anything else keeps the
       // single-mip SRV copy.
       UINT format_support = 0u;

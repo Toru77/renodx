@@ -217,7 +217,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gro
     float4 face_value =
         face_opacity > 1e-4 ? float4(safe_radiance, face_opacity) : float4(0.0, 0.0, 0.0, 0.0);
 #ifdef WRV_VOXEL_BLEND
-    // A returning slice used to overwrite the face outright, which a sharp reflection cone saw as a flicker. The blend
+    // A returning slice used to overwrite the face outright, which a sharp reflection saw as a flicker. The blend
     // variant takes a fraction of this slice's lighting; a texel that holds nothing yet is written directly.
     const float4 previous_face = g_wrv_face_out[face][stacked];
     if (previous_face.a > 1e-4f) {

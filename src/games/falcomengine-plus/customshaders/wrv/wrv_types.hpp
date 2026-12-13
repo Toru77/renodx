@@ -55,7 +55,7 @@ enum class WrvDebugView : uint8_t {
   SKY_VISIBILITY = 10,
   SKY_LIGHT = 11,
   REFLECTION_GUIDE = 12,
-  REFLECTION_CONE_RAW = 13,
+  REFLECTION_TRACE_RAW = 13,
   REFLECTION_FINAL = 14,
   SSR_CONFIDENCE = 15,
   REFLECTION_SOURCE = 16,
@@ -138,7 +138,7 @@ struct alignas(16) WrvConeCb {
   float lists[4];     // x AO cone count, y AO max steps, z normal bias (voxels), w game profile index
   uint32_t flags[4];  // x depth_inverted, y AO IS-FAST noise (0/1), z write_ao, w frame_index
 };
-static_assert(sizeof(WrvConeCb) == 48u, "WrvConeCb mirrors cbuffer WrvCone at b10");
+static_assert(sizeof(WrvConeCb) == 48u, "WrvConeCb mirrors the AO cbuffer WrvCone at b10");
 
 // b10 WrvAoDenoise: the slim WRV AO chain (wrv_ao_denoise.cs_5_0.hlsl, wrv_ao_filter.cs_5_0.hlsl). Four 16-byte rows.
 struct alignas(16) WrvAoDenoiseCb {
@@ -170,19 +170,18 @@ struct alignas(16) WrvGiShTemporalCb {
 };
 static_assert(sizeof(WrvGiShTemporalCb) == 64u, "WrvGiShTemporalCb mirrors cbuffer WrvGiShTemporal at b10");
 
-// b10 WrvReflection: the M3.1 guide, cone and resolve, the M3.2 screen-space trace and the M3.3 denoiser. Mirrored by
-// wrv_reflection_common.hlsli. The previous view-projection is not part of this block: the DNSR temporal pass reads it
-// from b1, the WRV copy of the previous frame's cb_scene.
+// b10 WrvReflection: the M3.1 guide and resolve, the M3.2 screen-space trace, the M3.24 probe trace and the M3.3
+// denoiser. Mirrored by wrv_reflection_common.hlsli. The previous view-projection is not part of this block: the DNSR
+// temporal pass reads it from b1, the WRV copy of the previous frame's cb_scene.
 struct alignas(16) WrvReflectionCb {
   uint32_t dims[4];       // x trace_w, y trace_h, z full_w, w full_h
   uint32_t flags[4];      // x profile, y depth inverted, z trace divisor, w history valid
-  float cone[4];          // x max steps, y step scale, z start offset (voxels), w opacity cutoff
   float miss[4];          // x miss fallback, y strength, z env cube face texels, w env cube mip count
-  float denoise[4];       // x temporal strength, y clamp sigma, z mirror sharpness, w leak bias
-  float roughness[4];     // x roughness scale, y roughness curve, z mirror threshold, w aperture scale
-  float trace[4];         // x min aperture (radians), y max distance (m), z water intensity, w water roughness mode
+  float denoise[4];       // x temporal strength, y clamp sigma, z mirror sharpness, w unused
+  float roughness[4];     // x roughness scale, y roughness curve, z mirror threshold, w unused
+  float trace[4];         // x/y unused, z water intensity, w water roughness mode
   float apply[4];         // x surfaces, y crystal, z planar mirrors, w water confidence
-  float fallback[4];      // x rough fallback start, y rough fallback width, z water custom roughness, w cone step growth
+  float fallback[4];      // x rough fallback start, y rough fallback width, z water custom roughness, w unused
   uint32_t ssr[4];        // x enable, y colour source, z rays per quad, w most detailed mip
   float ssr_fade[4];      // x roughness cutoff, y roughness fade width, z grazing fade start, w grazing fade end
   float ssr_hit[4];       // x edge fade, y confidence strength, z depth thickness (m), w max ray length (m)
@@ -190,10 +189,10 @@ struct alignas(16) WrvReflectionCb {
   float denoiser[4];      // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w SSR
                           // roughness blur
   float variance[4];      // x threshold, y variance-guided rays enabled, z previous variance mask valid, w unused
-  float cache[4];         // x world cache bound, y strength, z tolerance, w hit mode (0 cone, 1 voxel ray, 2 probe)
+  float cache[4];         // x world cache bound, y strength, z tolerance, w unused
   uint32_t world_cache[4]; // x entry count, y frame index (compared against each entry's last-write frame)
 };
-static_assert(sizeof(WrvReflectionCb) == 272u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
+static_assert(sizeof(WrvReflectionCb) == 256u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
 
 // b9 WrvProbe: the M3.22 reflection probe capture and the M3.23 probe trace. front/back carry each cube's centre and, in
 // w, whether that probe holds usable data (a completed front, or the back fill in progress). params carries the capture
@@ -268,7 +267,7 @@ inline float g_sky_light_replace = 0.5f;
 inline float g_sky_fallback = 1.f;
 inline float g_sky_fallback_strength = 1.f;
 inline float g_sky_occlusion = 2.f;
-// M3.1 WRV specular reflections. Defaults are the Falcom-matched mapping (Scale 1, Curve 1, Threshold 0); the cone
+// M3.1 WRV specular reflections. Defaults are the Falcom-matched mapping (Scale 1, Curve 1, Threshold 0); the reflection
 // blurs exactly like the game's environment cube until the user changes them.
 inline float g_reflections = 0.f;
 inline float g_refl_intensity = 1.f;
@@ -285,19 +284,6 @@ inline float g_refl_miss_fallback = 0.f;
 inline float g_refl_miss_strength = 1.f;
 // 0 Full, 1 Half, 2 Quarter.
 inline float g_refl_trace_resolution = 1.f;
-// M3.20 reflection hit: 0 integrates the M3.1 cone, 1 marches the clipmap for a sharp hit point, 2 marches the M3.22
-// reflection probe for an exact surface position (default) and falls back to 1 while no probe is ready.
-inline float g_refl_hit_mode = 2.f;
-inline float g_refl_max_steps = 64.f;
-inline float g_refl_step_scale = 1.f;
-inline float g_refl_start_offset = 1.5f;
-inline float g_refl_min_aperture_degrees = 1.5f;
-inline float g_refl_aperture_scale = 1.f;
-inline float g_refl_max_distance = 1.f;  // fraction of the guaranteed clipmap reach
-// M3.7: how fast the cone footprint and step grow with distance, so a long cone reaches the far cascades in few steps.
-inline float g_refl_cone_growth = 0.10f;
-inline float g_refl_opacity_cutoff = 0.95f;
-inline float g_refl_leak_bias = 1.f;
 inline float g_refl_temporal_strength = 0.95f;
 inline float g_refl_temporal_clamp = 1.f;
 inline float g_refl_mirror_sharpness = 1.f;
@@ -306,7 +292,7 @@ inline float g_refl_denoiser = 1.f;
 inline float g_refl_hit_reprojection = 1.f;
 inline float g_refl_spatial_radius = 1.f;
 inline float g_refl_blur_pass = 1.f;
-// M3.2 screen-space trace layered over the cone. Defaults are the plan's SSR table.
+// M3.2 screen-space trace layered over the probe trace. Defaults are the plan's SSR table.
 inline float g_refl_ssr = 1.f;
 inline float g_refl_ssr_colour_source = 0.f;  // 0 Previous frame, 1 WRV radiance
 inline float g_refl_ssr_max_intersections = 128.f;
@@ -318,7 +304,8 @@ inline float g_refl_ssr_roughness_fade = 0.20f;
 inline float g_refl_ssr_rays_per_quad = 2.f;
 // M3.10: 0 Mirror traces the exact reflection every frame, 1 Random samples the roughness lobe.
 inline float g_refl_ssr_ray_mode = 0.f;
-// M3.12: Mirror rays apply the surface roughness as the scene-copy mip their hit is fetched from; 1 matches the cone's blur.
+// M3.12: Mirror rays apply the surface roughness as the scene-copy mip their hit is fetched from; 1 matches the probe at
+// equal Probe Roughness Blur.
 inline float g_refl_ssr_roughness_blur = 1.f;
 inline float g_refl_ssr_variance_guided = 1.f;
 inline float g_refl_ssr_variance_threshold = 0.002f;
@@ -326,7 +313,7 @@ inline float g_refl_ssr_edge_fade = 0.10f;
 inline float g_refl_ssr_grazing_start = 1.00f;
 inline float g_refl_ssr_grazing_end = 1.00f;
 inline float g_refl_ssr_confidence_strength = 1.f;
-// M3.21 world cache: the world-space hash table of lit screen colours that a ray or cone hit reads at its own position,
+// M3.21 world cache: the world-space hash table of lit screen colours that the reflection takes at its own hit position,
 // so a surface seen from anywhere keeps its colour with no reprojection. Size is a 1M/4M/8M entry index.
 inline float g_refl_cache = 1.f;
 inline float g_refl_cache_size = 1.f;
@@ -353,7 +340,7 @@ inline float g_refl_probe_steps = 48.f;
 inline float g_refl_probe_thickness = 0.10f;
 inline float g_refl_probe_colour = 1.f;
 // M3.24a: how far a probe-coloured reflection blurs by the surface roughness and hit distance, as SSR Roughness Blur does
-// for a screen-space hit. 0 keeps the colour cube's sharpest mip; 1 matches the cone's blur.
+// for a screen-space hit. 0 keeps the colour cube's sharpest mip; 1 matches SSR Roughness Blur at equal values.
 inline float g_refl_probe_blur = 1.f;
 inline float g_char_gi_strength = 0.75f;
 // M2.7c character ambient replace: the estimated probe-ambient share a character colour loses before the bounce is added,
@@ -535,7 +522,7 @@ inline bool ApplyCustomVolume() {
 inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT)> kWrvDebugViewLabels = {
     "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume",
     "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility", "Sky Light", "Reflection Guide",
-    "Reflection Cone Raw", "Reflection Final", "SSR Confidence", "Reflection Source", "Water Reflection",
+    "Reflection Trace Raw", "Reflection Final", "SSR Confidence", "Reflection Source", "Water Reflection",
     "Reflection Cache", "Probe Coverage", "Probe Panorama", "Probe Trace", "Probe Colour"};
 
 inline uint32_t RequestedQualityTier() {
@@ -725,7 +712,7 @@ enum class WrvGpuRow : uint32_t {
   SKY_CAPTURE,
   SKY_RESOLVE,
   REFL_GUIDE,
-  REFL_CONE,
+  REFL_TRACE,
   REFL_RESOLVE,
   HIZ,
   SSSR_CLASSIFY,
@@ -992,8 +979,8 @@ struct WrvRuntimeStats {
   bool sky_captured = false;
   std::string sky_skip_reason = "not run";
   uint32_t sky_resets = 0u;
-  // M3.1 reflections: whether the guide/cone/resolve chain ran and t52 was bound, its trace divisor, and the environment
-  // cube shape the Falcom cone angle was built from.
+  // M3.1 reflections: whether the guide/trace/resolve chain ran and t52 was bound, its trace divisor, and the environment
+  // cube shape the Falcom half-angle was built from.
   bool reflections_active = false;
   bool reflections_bound = false;
   bool reflections_temporal_active = false;

@@ -1,19 +1,18 @@
-// wrv_reflection_trace.hlsli - WRV M3.2/M3.4 screen-space ray and specular cone shared by the lighting reflection chain
-// (wrv_sssr_intersect, wrv_spec_cone) and the water trace (wrv_water_trace).
+// wrv_reflection_trace.hlsli - WRV M3.2/M3.4/M3.24 screen-space ray and probe reflection shared by the lighting reflection
+// chain (wrv_sssr_intersect, wrv_refl_trace) and the water trace (wrv_water_trace).
 //
 // The screen-space march is a CS 5.0 port of AMD's Intersect (customshaders/SSR/ShaderLibDX_AMD_SSSR, MIT; see
 // Intersect.hlsl, ffx_sssr.h and Common.hlsl for CreateTBN/SampleGGXVNDF/ProjectDirection). The ray is a GGX VNDF sample
-// whose alpha comes from the same Falcom half-angle the cone march reads (wrv_reflection_common.hlsli), then walked
+// whose alpha comes from the same Falcom half-angle the probe footprint reads (wrv_reflection_common.hlsli), then walked
 // through the two-pass depth pyramid (wrv_hiz) in screen UV space with AMD's hierarchical advance. The hit is validated
 // against the hit pixel's own depth and normal plus a confidence from SSR Depth Thickness, and its colour is the lit HDR
 // scene reprojected through the game's motion vectors (CustomTAA_Reproject) or the half-resolution WRV sender radiance,
-// sampled at the mip that spans the surface cone's footprint at the hit when the ray had no lobe sample (M3.12).
+// sampled at the mip that spans the surface footprint at the hit when the ray had no lobe sample (M3.12).
 //
-// The cone is the M3.1 specular cone plus the M3.1 miss fallback: the same march and fallback for surfaces and water, so
-// their blur and misses cannot diverge. M3.21 adds the world-space hash cache lookup, which recolours a ray or cone hit
-// from the lit colours the write pass stored at their world positions.
-// M3.20 adds the voxel ray, which returns a sharp hit point instead of integrating a cone and shares the miss fallback
-// with it.
+// M3.24b makes the reflection probe the only hit path, shared by surfaces and water so their blur and misses cannot
+// diverge: WrvTraceReflection marches the front probe for the exact surface position on or off screen, fills a hit from
+// the voxel face there, then recolours it from the world-space hash cache (M3.21) and the probe's colour cube (M3.23b,
+// blurred by M3.24a's mip chain). A miss or an unavailable probe takes the miss fallback.
 //
 // Requires wrv_common.hlsli (clipmap constants, aniso face sampling) and wrv_reflection_common.hlsli (b10 and the Falcom
 // angle mapping). The scene matrices are parameters because each caller declares its own cb_scene subset.
@@ -22,12 +21,12 @@
 #define WRV_REFLECTION_TRACE_HLSLI
 
 #include "wrv_gi_sh_common.hlsli"  // WrvHemiOctEncode for the miss fallback's remembered sky
+#include "wrv_reflection_probe.hlsli"
 #include "wrv_world_cache.hlsli"
 #include "../taa/taa_reproject.hlsli"
 
 static const float kWrvSsrFloatMax = 3.402823466e+38;
 static const float kWrvSsrGoldenRatio = 1.61803398875;
-static const float kWrvConeMinAlpha = 1e-4;
 
 struct WrvSsrHit {
   float3 radiance;
@@ -141,13 +140,13 @@ float3 WrvSsrHierarchicalRaymarch(Texture2D<float> hiz, float3 origin, float3 di
 }
 
 // AMD's FFX_SSSR_ValidateHit (frustum, self-hit, background, backface, thickness) and the hit's colour fetch. A miss
-// writes zero confidence so the cone takes over there. M3.12: a non-zero `cone_half_angle` (a Mirror ray with roughness)
-// fetches the colour from the scene-copy mip whose texels span that cone's footprint at the hit, so the screen-space
+// writes zero confidence so the probe trace takes over there. M3.12: a non-zero `footprint_half_angle` (a Mirror ray with
+// roughness) fetches the colour from the scene-copy mip whose texels span that footprint at the hit, so the screen-space
 // reflection blurs by the surface's roughness instead of staying razor sharp.
 WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<float4> scene,
                          Texture2D<float4> depth, Texture2D<float4> motion, SamplerState point_sampler,
                          SamplerState linear_sampler, float3 screen_origin, float2 uv, float3 hit, uint2 full,
-                         uint2 mrt_dims, float4x4 proj_inv, float4x4 view_proj_inv, float cone_half_angle) {
+                         uint2 mrt_dims, float4x4 proj_inv, float4x4 view_proj_inv, float footprint_half_angle) {
   WrvSsrHit result;
   result.radiance = 0.0;
   result.confidence = 0.0;
@@ -176,10 +175,10 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
 
   float3 radiance = 0.0;
   if (confidence > 0.0) {
-    // M3.12 screen-space cone sampling: the cone's footprint at the hit (world span over the view frustum's size there)
+    // M3.12 screen-space footprint sampling: the footprint at the hit (world span over the view frustum's size there)
     // picks the scene-copy mip. The radiance texture has a single level, so it stays on 0 there.
     float lod = 0.0;
-    if (cone_half_angle > 0.0) {
+    if (footprint_half_angle > 0.0) {
       const float3 view_top = WrvSsrScreenToView(float3(0.5, 0.0, hit.z), proj_inv);
       const float tan_half_fov = abs(view_top.y / view_top.z);
       uint scene_w = 0u;
@@ -187,7 +186,7 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
       uint scene_levels = 0u;
       scene.GetDimensions(0, scene_w, scene_h, scene_levels);
       const float footprint_px =
-          (2.0 * tan(cone_half_angle) * world_length) / (2.0 * tan_half_fov * abs(view_hit.z)) * (float)scene_h;
+          (2.0 * tan(footprint_half_angle) * world_length) / (2.0 * tan_half_fov * abs(view_hit.z)) * (float)scene_h;
       lod = clamp(log2(max(footprint_px, 1.0)) * max(refl_denoiser.w, 0.0), 0.0, (float)max(scene_levels, 1u) - 1.0);
     }
     if ((refl_ssr_flags.z & 4u) != 0u) {
@@ -223,7 +222,7 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
 
 // M3.2 hand-off weight: the screen-space hit confidence faded out as the surface gets rough, as it turns to face the
 // camera and toward the screen border, then scaled by Confidence Strength. 1 means the screen-space hit fully replaces
-// this texel's cone.
+// this texel's probe trace.
 float WrvSsrHandoffWeight(float2 uv, float3 normal, float3 view_dir, float roughness, float confidence) {
   const float grazing = 1.0 - smoothstep(refl_ssr_fade.z, max(refl_ssr_fade.w, refl_ssr_fade.z + 1e-3),
                                          saturate(dot(normal, -view_dir)));
@@ -255,8 +254,8 @@ void WrvSampleRememberedSky(float3 direction, Texture2D<float4> sky, SamplerStat
   confidence = saturate(sampled.a);
 }
 
-// M3.1 miss fallback, shared by the cone and the M3.20 voxel ray so their misses cannot diverge: the remaining
-// transmittance takes the mode's fallback. Mode 0 Sky + Env cube, 1 Env cube only, 2 Sky only, 3 Black.
+// M3.1 miss fallback, shared by surfaces and water so their misses cannot diverge: the remaining transmittance takes the
+// mode's fallback. Mode 0 Sky + Env cube, 1 Env cube only, 2 Sky only, 3 Black.
 void WrvReflectionMissFallback(float3 direction, float tuned_roughness, Texture2D<float4> sky,
                                TextureCube<float4> env_cube, SamplerState sky_sampler, inout float3 radiance,
                                inout float occlusion) {
@@ -301,219 +300,13 @@ void WrvReflectionMissFallback(float3 direction, float tuned_roughness, Texture2
   occlusion = saturate(occlusion + remain * fallback_weight * saturate(miss_strength));
 }
 
-// M3.1 specular cone plus the M3.1 miss fallback, shared by the surface cone pass and the water trace. The march starts
-// at P + N * Start Offset * C0 voxel, grows the footprint and step with the cone width and the travelled distance, and
-// stops at Max Distance or Opacity Cutoff; the remaining transmittance takes the Miss Fallback (remembered sky,
-// environment cube at the Falcom-matched mip, both blended by sky confidence, or black). `cache_point` is where the cone
-// first reached half coverage clear of the starting surface, with `w = 1` when a sample qualified and `w = 0` when none
-// did, so the world cache never matches the reflecting surface itself.
-void WrvTraceSpecularCone(float3 position, float3 normal, float3 reflection_dir, float tuned_roughness,
-                          SamplerState face_sampler, Texture2D<float4> sky, TextureCube<float4> env_cube,
-                          SamplerState sky_sampler, out float3 radiance, out float occlusion, out float hit_distance,
-                          out float cone_hit, out float4 cache_point) {
-  radiance = 0.0;
-  occlusion = 0.0;
-  hit_distance = 0.0;
-  cone_hit = 0.0;
-  cache_point = 0.0;
-
-  const float voxel_c0 = max(wrv_cascade_voxel_size[0].x, 1e-4);
-  const float3 origin = position + normal * (max(refl_cone.z, 0.0) * voxel_c0);
-  const float half_angle = WrvReflectionHalfAngle(tuned_roughness);
-  const float tan_half = max(tan(max(half_angle, 1e-4)), 1e-4);
-  const float max_distance = max(refl_trace.y, 1e-3);
-  const float step_scale = max(refl_cone.y, 0.01);
-  const float growth = max(refl_fallback.w, 0.0);
-  const float leak_bias = max(refl_denoise.w, 0.0);
-  const uint max_steps = clamp((uint)refl_cone.x, 1u, 256u);
-  const float opacity_cutoff = saturate(refl_cone.w);
-
-  // M3.15: `hit_distance` is set by the first touch, which is usually the reflecting surface a voxel or two away. The
-  // world cache needs a point beyond it, so it accumulates its own occlusion from samples clear of the start.
-  float cache_occlusion = 0.0;
-  float cache_distance = 0.0;
-  float cache_travel_sum = 0.0;
-  float cache_weight_sum = 0.0;
-
-  // A cone narrower than the voxels it samples reads single voxels, which is the noise the playtest reported. The
-  // footprint therefore never drops below the voxel size of the cascade the previous sample came from (C0 before the
-  // first sample), so a sharp cone widens to the voxel grid it can actually resolve. Cone Step Growth widens it further
-  // with distance, which lets a long cone reach the far cascades in the same step budget.
-  float footprint_voxel = voxel_c0;
-  float travel = max(voxel_c0 * 0.5, 1e-3);
-  [loop]
-  for (uint step = 0u; step < max_steps; ++step) {
-    if (travel > max_distance) break;
-    const float footprint = max(max(2.0 * travel * tan_half, travel * growth), footprint_voxel);
-    uint cascade = 0u;
-    bool in_bounds = false;
-    const float3 sample_pos = origin + reflection_dir * travel;
-    const float4 sample = WrvSampleAnisoFaces(sample_pos, reflection_dir, footprint, 1.0, face_sampler, cascade,
-                                              in_bounds);
-    if (!in_bounds) break;
-    const float voxel_c = max(wrv_cascade_voxel_size[cascade].x, voxel_c0);
-    footprint_voxel = voxel_c;
-    const float step_length = max(voxel_c, footprint * 0.75 * step_scale);
-    if (sample.a > kWrvConeMinAlpha) {
-      const float opacity = saturate(sample.a * leak_bias);
-      const float step_alpha =
-          1.0 - pow(max(1.0 - opacity, kWrvConeMinAlpha), step_length / max(footprint, voxel_c));
-      if (hit_distance <= 0.0) hit_distance = travel;
-      radiance += (1.0 - occlusion) * step_alpha * sample.rgb;
-      occlusion += (1.0 - occlusion) * step_alpha;
-      if (dot(sample_pos - position, normal) >= 1.5 * footprint) {
-        const float cache_step_weight = (1.0 - cache_occlusion) * step_alpha;
-        cache_travel_sum += cache_step_weight * travel;
-        cache_weight_sum += cache_step_weight;
-        cache_occlusion += (1.0 - cache_occlusion) * step_alpha;
-        if (cache_distance <= 0.0 && cache_occlusion >= 0.5) cache_distance = travel;
-      }
-    }
-    if (occlusion >= opacity_cutoff) break;
-    travel += step_length;
-  }
-  cone_hit = occlusion;
-  if (cache_distance <= 0.0 && cache_weight_sum > 1e-6) cache_distance = cache_travel_sum / cache_weight_sum;
-  if (cache_distance > 0.0) cache_point = float4(origin + reflection_dir * cache_distance, 1.0);
-
-  WrvReflectionMissFallback(reflection_dir, tuned_roughness, sky, env_cube, sky_sampler, radiance, occlusion);
-}
-
-// M3.20 voxel ray: the reflection's hit point only. The march walks the finest cascade containing each sample, skips
-// empty space on a coarse mip and descends to mip 0 where the volume is occupied, so a hit is a mip-0 sample at half
-// coverage that is clear of the reflecting surface, bisected to the crossing. The colour is the voxel face there,
-// blurred only by the roughness footprint, and it does not integrate anything: reflections stay as sharp as the grid
-// allows and the world cache or the miss fallback supplies the rest.
-// M3.20b: every advance skips to the far boundary of the current texel at the current mip (the volume is world
-// anchored, so texel boundaries are multiples of the texel size) instead of a fraction of a texel, and partial mip-0
-// coverage is treated as empty rather than crawled through. When the step budget runs out without a hit, the specular
-// cone above takes over with the same start, extent, miss fallback and outputs, so an exhausted ray cannot leave a
-// black hole; only the Max Distance and outside-every-cascade ends remain misses.
-static const uint kWrvReflRaySteps = 128u;
-static const uint kWrvReflRayBisections = 4u;
-static const float kWrvReflRayEmpty = 0.02;
-static const float kWrvReflRayHit = 0.5;
-
-void WrvTraceReflectionRay(float3 position, float3 normal, float3 dir, float tuned_roughness,
-                           SamplerState face_sampler, Texture2D<float4> sky, TextureCube<float4> env_cube,
-                           SamplerState sky_sampler, out float3 radiance, out float occlusion, out float hit_distance,
-                           out float cone_hit, out float4 cache_point) {
-  radiance = 0.0;
-  occlusion = 0.0;
-  hit_distance = 0.0;
-  cone_hit = 0.0;
-  cache_point = 0.0;
-
-  const float voxel_c0 = max(wrv_cascade_voxel_size[0].x, 1e-4);
-  const float3 origin = position + normal * (max(refl_cone.z, 0.0) * voxel_c0);
-  const float max_distance = max(refl_trace.y, 1e-3);
-  const float tan_half = max(tan(WrvReflectionRoughnessHalfAngle(tuned_roughness)), 1e-4);
-
-  float travel = max(0.5 * voxel_c0, 1e-3);
-  float previous_travel = travel;
-  uint mip = 2u;
-  bool hit = false;
-  bool ran_out_of_steps = true;
-  float hit_voxel = voxel_c0;
-  [loop]
-  for (uint step = 0u; step < kWrvReflRaySteps; ++step) {
-    if (travel > max_distance) {
-      ran_out_of_steps = false;
-      break;
-    }
-    const float3 pos = origin + dir * travel;
-    uint cascade = 0u;
-    int3 window = int3(0, 0, 0);
-    if (!WrvSelectCascade(pos, cascade, window)) {
-      ran_out_of_steps = false;
-      break;
-    }
-    const float voxel = max(wrv_cascade_voxel_size[cascade].x, 1e-4);
-    const float coverage = WrvSampleAnisoCascade(pos, cascade, dir, (float)mip, 0.0, face_sampler).a;
-    // Distance to the far boundary of the current texel at this mip, per axis, then the nearest crossing. The stored
-    // volume is world anchored modulo the grid, so a texel of size s spans multiples of s in world space.
-    const float texel = voxel * (float)(1u << mip);
-    const float3 texel_t =
-        ((floor(pos / texel) + (dir > 0.0 ? 1.0 : 0.0)) * texel - pos) / dir;
-    float texel_exit = kWrvSsrFloatMax;
-    if (abs(dir.x) > 1e-6) texel_exit = min(texel_exit, texel_t.x);
-    if (abs(dir.y) > 1e-6) texel_exit = min(texel_exit, texel_t.y);
-    if (abs(dir.z) > 1e-6) texel_exit = min(texel_exit, texel_t.z);
-    texel_exit = max(texel_exit + 0.01 * voxel, 0.25 * voxel);
-    if (mip > 0u && coverage < kWrvReflRayEmpty) {
-      // Nothing in this texel: skip it and coarsen so the ray covers the empty space in few steps.
-      previous_travel = travel;
-      travel += texel_exit;
-      mip = min(mip + 1u, 3u);
-    } else if (mip > 0u) {
-      // Something in this texel: refine without advancing, so the ray cannot step over it.
-      mip -= 1u;
-    } else if (coverage >= kWrvReflRayHit
-        && (dot(pos - position, normal) >= voxel || travel >= 3.0 * voxel)) {
-      hit = true;
-      hit_voxel = voxel;
-      break;
-    } else if (coverage >= kWrvReflRayHit) {
-      // Occupied at mip 0 but still on the reflecting surface: step a full voxel and test again.
-      previous_travel = travel;
-      travel += voxel;
-    } else {
-      // Partial coverage at mip 0 is a surface edge, not a hit: skip the texel and back off to mip 1.
-      previous_travel = travel;
-      travel += texel_exit;
-      mip = 1u;
-    }
-  }
-
-  if (!hit) {
-    if (ran_out_of_steps) {
-      // Out of steps is not a miss: the cone shares this start, extent and fallback, so it finishes the ray's job.
-      WrvTraceSpecularCone(position, normal, dir, tuned_roughness, face_sampler, sky, env_cube, sky_sampler, radiance,
-                           occlusion, hit_distance, cone_hit, cache_point);
-      return;
-    }
-    WrvReflectionMissFallback(dir, tuned_roughness, sky, env_cube, sky_sampler, radiance, occlusion);
-    return;
-  }
-
-  // The crossing into occupied space lies between the last advance and the mip-0 hit; bisect it so the hit point and
-  // its cache position do not snap to a coarse step.
-  float crossing_lo = previous_travel;
-  float crossing_hi = travel;
-  [unroll]
-  for (uint bisection = 0u; bisection < kWrvReflRayBisections; ++bisection) {
-    const float mid = 0.5 * (crossing_lo + crossing_hi);
-    const float3 pos = origin + dir * mid;
-    uint cascade = 0u;
-    int3 window = int3(0, 0, 0);
-    const float coverage = WrvSelectCascade(pos, cascade, window)
-        ? WrvSampleAnisoCascade(pos, cascade, dir, 0.0, 0.0, face_sampler).a
-        : 0.0;
-    if (coverage >= kWrvReflRayHit) {
-      crossing_hi = mid;
-    } else {
-      crossing_lo = mid;
-    }
-  }
-
-  const float3 hit_pos = origin + dir * crossing_hi;
-  const float footprint = max(2.0 * tan_half * crossing_hi, hit_voxel);
-  uint hit_cascade = 0u;
-  bool hit_in_bounds = false;
-  radiance = WrvSampleAnisoFaces(hit_pos, dir, footprint, 1.0, face_sampler, hit_cascade, hit_in_bounds).rgb;
-  hit_distance = crossing_hi;
-  cache_point = float4(hit_pos, 1.0);
-  occlusion = 1.0;
-  cone_hit = 1.0;
-}
-
-// M3.21 world cache lookup: the ray or cone decides where the reflected ray hits and hands over a hit point clear of the
-// reflecting surface, and the world-space hash table of lit screen colours (wrv_world_cache.hlsli) supplies the colour
+// M3.21 world cache lookup: the reflection probe decides where the reflected ray hits and hands over a hit point clear of
+// the reflecting surface, and the world-space hash table of lit screen colours (wrv_world_cache.hlsli) supplies the colour
 // stored at that position. The hit is only voxel-precise, so the search walks the fine cells along `dir` over a window set
 // by the Tolerance setting and lets the first filled cell that is still fresh name the surface point; the 8 cells around
 // that point are then filtered trilinearly, each by its own trilinear weight, and a footprint wider than two fine cells
 // blends that fine sample into the level + 3 sample a rough reflection actually spans. `roughness_half_angle` is the
-// unfloored, roughness-only angle, so Cone Min Aperture cannot blur the cached screen detail, and a hit within two base
+// unfloored, roughness-only angle, so the minimum aperture cannot blur the cached screen detail, and a hit within two base
 // cells of the reflecting point itself is rejected because it is that point's own surface. `entry_count` and `frame` come
 // from the reflection constants, so an entry the write pass stopped refreshing ages out instead of colouring forever.
 bool WrvWorldCacheLookup(float3 origin, float4 hit, float3 dir, float roughness_half_angle, float3 camera,
@@ -559,8 +352,8 @@ bool WrvWorldCacheLookup(float3 origin, float4 hit, float3 dir, float roughness_
   float3 fine_radiance = 0.0;
   float fine_weight = 0.0;
   WrvWCacheTrilinear(entries, entry_count, frame, surface, level, fine_radiance, fine_weight);
-  // The cone's footprint at the hit is how much world space the reflection blurs over; past two fine cells that is the
-  // coarse level's job, and three levels of footprint reaches it completely.
+  // The reflection's footprint at the hit is how much world space it blurs over; past two fine cells that is the coarse
+  // level's job, and three levels of footprint reaches it completely.
   const float footprint = 2.0 * tan(max(roughness_half_angle, 0.0)) * hit_distance;
   float3 colour = fine_radiance;
   float filtered_weight = fine_weight;
@@ -577,6 +370,94 @@ bool WrvWorldCacheLookup(float3 origin, float4 hit, float3 dir, float roughness_
   radiance = max(colour, 0.0);
   weight = filtered_weight * max(refl_cache.y, 0.0);
   return weight > 0.0;
+}
+
+// The reflection trace's outputs, so the surface pass can keep writing the same debug views: `hit` is 1 at a hit or thick
+// hit, `probe_result` is WrvTraceProbe's code (0 unavailable, 1 miss, 2 thick hit, 3 hit), and the cache and probe colour
+// fields describe which of the two colour sources coloured the hit.
+struct WrvReflectionResult {
+  float3 radiance;
+  float occlusion;
+  float hit_distance;
+  float hit;
+  uint probe_result;
+  float3 cache_radiance;
+  float cache_weight;
+  float probe_colour_weight;
+};
+
+// M3.24b probe reflection, the only hit path for surfaces and water: WrvTraceProbe marches the front probe for the exact
+// surface position on or off screen, so a hit or thick hit takes the voxel face there as its fill (occlusion 1, the march
+// distance as the hit distance, the hit point as the cache point) and a miss or an unavailable probe takes the M3.1 miss
+// fallback. The world-space cache then recolours the hit position, and M3.24a's probe colour cube replaces that estimate
+// with the screen's own colour at the mip the surface's roughness footprint spans. Both callers read this one expression,
+// so the surface and water blur cannot diverge.
+WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 reflection_dir, float tuned_roughness,
+                                       float3 camera, SamplerState face_sampler,
+                                       Texture2DArray<uint> probe_front, Texture2DArray<float4> probe_colour,
+                                       Texture2D<float4> sky, TextureCube<float4> env_cube,
+                                       SamplerState sky_sampler, StructuredBuffer<uint4> cache_entries) {
+  WrvReflectionResult result;
+  result.radiance = 0.0;
+  result.occlusion = 0.0;
+  result.hit_distance = 0.0;
+  result.hit = 0.0;
+  result.probe_result = 0u;
+  result.cache_radiance = 0.0;
+  result.cache_weight = 0.0;
+  result.probe_colour_weight = 0.0;
+
+  float3 probe_hit = 0.0;
+  float probe_distance = 0.0;
+  result.probe_result = WrvTraceProbe(position, normal, reflection_dir, probe_front, probe_hit, probe_distance);
+  if (result.probe_result >= 2u) {
+    // Hit or thick hit: the exact position names the surface, so the voxel face there is only the fill the world cache
+    // and the probe colour refine below, and the march distance is the hit distance the denoiser reprojects with.
+    uint cascade = 0u;
+    bool in_bounds = false;
+    const float footprint =
+        max(wrv_cascade_voxel_size[0].x, 2.0 * tan(WrvReflectionRoughnessHalfAngle(tuned_roughness)) * probe_distance);
+    result.radiance = WrvSampleAnisoFaces(probe_hit, reflection_dir, footprint, 1.0, face_sampler, cascade,
+                                          in_bounds).rgb;
+    result.occlusion = 1.0;
+    result.hit_distance = probe_distance;
+    result.hit = 1.0;
+  } else {
+    WrvReflectionMissFallback(reflection_dir, tuned_roughness, sky, env_cube, sky_sampler, result.radiance,
+                              result.occlusion);
+  }
+
+  // M3.21: the probe still decides where the reflection hits; the world-space hash cache supplies the lit colour stored
+  // at that world position instead of the voxel grid. The lookup takes the roughness-only angle for its footprint.
+  const float4 cache_point = result.hit > 0.0 ? float4(probe_hit, 1.0) : 0.0;
+  if (WrvWorldCacheLookup(position, cache_point, reflection_dir, WrvReflectionRoughnessHalfAngle(tuned_roughness),
+                          camera, cache_entries, refl_world_cache.x, refl_world_cache.y, result.cache_radiance,
+                          result.cache_weight)) {
+    result.radiance = lerp(result.radiance, result.cache_radiance, result.cache_weight);
+  }
+
+  // M3.23b: at a probe hit the probe's colour cube holds the exact screen colour of the surface the trace hit, so it
+  // replaces the world cache's cell-coloured estimate wherever the screen has seen that surface. M3.24a: the cube's mip
+  // chain is read at the LOD the surface's roughness footprint spans over the probe march distance, the same footprint a
+  // Mirror SSR ray takes from the scene copy, so the SSR -> probe switch keeps its blur.
+  if (result.probe_result >= 2u && wrv_probe_trace.w >= 0.5f) {
+    const float half_angle = tuned_roughness > 0.0 ? WrvReflectionHalfAngle(tuned_roughness) : 0.0;
+    const float footprint_texels = 2.0 * tan(half_angle) * result.hit_distance
+        / max(length(probe_hit - wrv_probe_front_centre.xyz) * wrv_probe_trace.z, 1e-6);
+    uint colour_w = 0u;
+    uint colour_h = 0u;
+    uint colour_faces = 0u;
+    uint colour_levels = 1u;
+    probe_colour.GetDimensions(0u, colour_w, colour_h, colour_faces, colour_levels);
+    const float lod = clamp(log2(max(footprint_texels, 1.0)) * max(wrv_probe_params.w, 0.0), 0.0,
+                            (float)max(colour_levels, 1u) - 1.0);
+    float3 probe_value = 0.0;
+    if (WrvProbeColour(probe_hit, probe_front, probe_colour, sky_sampler, lod, probe_value,
+                       result.probe_colour_weight)) {
+      result.radiance = lerp(result.radiance, probe_value, saturate(result.probe_colour_weight));
+    }
+  }
+  return result;
 }
 
 #endif  // WRV_REFLECTION_TRACE_HLSLI

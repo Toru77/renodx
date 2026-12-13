@@ -8,9 +8,9 @@
 // already filtered at trace resolution; Simple's history weight falls with roughness so mirrors stay short and rough
 // surfaces stay stable, and Mirror Sharpness blends the spatial filter and history out as roughness approaches 0.
 //
-// Inputs: t0 guide, t1 trace result (cone, or the DNSR output), t2 cone distance, t3 depth, t4 mrt0, t5 motion, t6
-// history colour, t7 history guide (distance, length, octahedral normal), b0 cb_scene, b10 WrvReflection. s0 point, s1
-// linear. Outputs: u0 history colour (rgb radiance, a coverage), u1 history guide.
+// Inputs: t0 guide, t1 trace result (the probe trace, or the DNSR output), t2 trace distance, t3 depth, t4 mrt0, t5
+// motion, t6 history colour, t7 history guide (distance, length, octahedral normal), b0 cb_scene, b10 WrvReflection. s0
+// point, s1 linear. Outputs: u0 history colour (rgb radiance, a coverage), u1 history guide.
 
 #define WRV_GI_SH_NO_CBUFFER
 #include "../../include/mrt_normal.hlsli"
@@ -21,8 +21,8 @@
 #include "wrv_reflection_common.hlsli"
 
 Texture2D<float4> g_refl_guide : register(t0);
-Texture2D<float4> g_refl_cone : register(t1);
-Texture2D<float> g_refl_cone_distance : register(t2);
+Texture2D<float4> g_refl_trace : register(t1);
+Texture2D<float> g_refl_trace_distance : register(t2);
 Texture2D<float4> g_depth : register(t3);
 Texture2D<uint4> g_mrt0 : register(t4);
 Texture2D<float4> g_motion : register(t5);
@@ -97,10 +97,10 @@ void main(uint2 p : SV_DispatchThreadID)
     const int2 q = clamp(base + int2(tap & 1, tap >> 1), int2(0, 0), trace_max);
     const float bilinear = ((tap & 1) != 0 ? fraction.x : (1.0 - fraction.x))
         * ((tap >> 1) != 0 ? fraction.y : (1.0 - fraction.y));
-    const float4 cone = g_refl_cone.Load(int3(q, 0));
+    const float4 trace = g_refl_trace.Load(int3(q, 0));
     if (tap == 0) {
-      nearest = cone.rgb;
-      nearest_coverage = saturate(cone.a);
+      nearest = trace.rgb;
+      nearest_coverage = saturate(trace.a);
     }
     if (bilinear <= 0.0) continue;
     const uint2 tap_pixel = min(uint2(q) * divisor + divisor / 2u, uint2(full_w, full_h) - 1u);
@@ -114,17 +114,17 @@ void main(uint2 p : SV_DispatchThreadID)
     const float depth_weight = 1.0 / (abs(length(tap_position - camera) - distance_current) + 0.05);
     const float normal_weight = pow(saturate(dot(normal, tap_normal)), 16.0);
     const float roughness_weight = 1.0 / (abs(tap_guide.x - center_guide.x) + 0.05);
-    const float weight = bilinear * depth_weight * normal_weight * roughness_weight * WrvKarisWeight(cone.rgb);
+    const float weight = bilinear * depth_weight * normal_weight * roughness_weight * WrvKarisWeight(trace.rgb);
     if (weight <= 0.0) continue;
-    accum += weight * cone.rgb;
-    accum_coverage += weight * saturate(cone.a);
+    accum += weight * trace.rgb;
+    accum_coverage += weight * saturate(trace.a);
     weight_sum += weight;
     neighborhood_weight += weight;
-    const float3 delta = cone.rgb - neighborhood_mean;
+    const float3 delta = trace.rgb - neighborhood_mean;
     neighborhood_mean += weight * delta / neighborhood_weight;
-    neighborhood_m2 += weight * delta * (cone.rgb - neighborhood_mean);
-    neighborhood_lo = min(neighborhood_lo, cone.rgb);
-    neighborhood_hi = max(neighborhood_hi, cone.rgb);
+    neighborhood_m2 += weight * delta * (trace.rgb - neighborhood_mean);
+    neighborhood_lo = min(neighborhood_lo, trace.rgb);
+    neighborhood_hi = max(neighborhood_hi, trace.rgb);
   }
 
   float3 current = weight_sum > 1e-6 ? accum / weight_sum : nearest;

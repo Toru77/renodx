@@ -1,9 +1,9 @@
-// WRV M3.1/M3.2/M3.3 reflection maths shared by the reflection guide, the specular cone, the screen-space trace, the
+// WRV M3.1/M3.2/M3.3 reflection maths shared by the reflection guide, the probe trace, the screen-space trace, the
 // denoiser and the resolve.
 //
 // The games express gloss as an environment-cube mip fraction r = saturate(roughness * pixel scale). A face of N texels
 // covers 90 degrees, so mip m blurs by (pi/2) * 2^m / N. Mapping r' onto that mip and taking half of it makes the WRV
-// cone blur equal the game's cube blur at Roughness Scale 1, Curve 1 and Mirror Threshold 0.
+// blur equal the game's cube blur at Roughness Scale 1, Curve 1 and Mirror Threshold 0.
 //
 // CPU mirror of the cbuffer: WrvReflectionCb in wrv_types.hpp. Keep every row in lockstep.
 //
@@ -17,13 +17,12 @@ cbuffer WrvReflection : register(b10)
 {
   uint4 refl_dims;     // x trace_w, y trace_h, z full_w, w full_h
   uint4 refl_flags;    // x profile, y depth inverted, z trace divisor, w history valid
-  float4 refl_cone;    // x max steps, y step scale, z start offset (voxels), w opacity cutoff
   float4 refl_miss;    // x miss fallback, y strength, z env cube face texels, w env cube mip count
-  float4 refl_denoise; // x temporal strength, y clamp sigma, z mirror sharpness, w leak bias
-  float4 refl_rough;   // x roughness scale, y roughness curve, z mirror threshold, w aperture scale
-  float4 refl_trace;   // x min aperture (radians), y max distance (m), z water intensity, w water roughness mode
+  float4 refl_denoise; // x temporal strength, y clamp sigma, z mirror sharpness, w unused
+  float4 refl_rough;   // x roughness scale, y roughness curve, z mirror threshold, w unused
+  float4 refl_trace;   // x/y unused, z water intensity, w water roughness mode
   float4 refl_apply;   // x surfaces, y crystal, z planar mirrors, w water confidence
-  float4 refl_fallback; // x rough fallback start, y rough fallback width, z water custom roughness, w cone step growth
+  float4 refl_fallback; // x rough fallback start, y rough fallback width, z water custom roughness, w unused
   uint4 refl_ssr;      // x enable, y colour source (0 previous frame, 1 WRV radiance), z rays per quad, w most detailed mip
   float4 refl_ssr_fade; // x roughness cutoff, y roughness fade width, z grazing fade start, w grazing fade end
   float4 refl_ssr_hit; // x edge fade, y confidence strength, z depth thickness (m), w max ray length (m)
@@ -31,7 +30,7 @@ cbuffer WrvReflection : register(b10)
   float4 refl_denoiser; // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w SSR
                         // roughness blur
   float4 refl_variance; // x threshold, y variance-guided rays enabled, z previous variance mask valid, w motion bound
-  float4 refl_cache;    // x world cache bound, y strength, z tolerance, w hit mode (0 cone, 1 voxel ray)
+  float4 refl_cache;    // x world cache bound, y strength, z tolerance, w unused
   uint4 refl_world_cache; // x entry count, y frame index (compared against each entry's last-write frame)
 };
 
@@ -63,41 +62,46 @@ float WrvFalcomTunedRoughness(float mip_fraction, float roughness_scale, float r
   return cut < 1.0 ? saturate((shaped - cut) / (1.0 - cut)) : 0.0;
 }
 
-// Falcom-matched cone half-angle: half a mip-texel footprint at the mip the game would sample.
-float WrvFalcomConeHalfAngle(float tuned_roughness, float face_texels, float mip_count, float min_angle,
-                             float max_angle)
+// Falcom-matched reflection half-angle: half a mip-texel footprint at the mip the game would sample.
+float WrvFalcomHalfAngle(float tuned_roughness, float face_texels, float mip_count, float min_angle,
+                         float max_angle)
 {
   const float mip = saturate(tuned_roughness) * max(mip_count - 1.0, 0.0);
   const float texel_angle = 0.5 * WRV_REFLECTION_PI * 0.5 * exp2(mip) / max(face_texels, 1.0);
   return clamp(texel_angle, min_angle, max_angle);
 }
 
-// GGX alpha for the SSSR sampler so a screen-space ray and the cone describe the same lobe; theta_ref is the angle the
-// 1.0 alpha reference corresponds to. Shared with M3.2 so cone and SSR can never disagree.
-float WrvConeAlphaFromAngle(float half_angle, float reference_half_angle)
+// GGX alpha for the SSSR sampler so a screen-space ray and the reflection's footprint describe the same lobe;
+// theta_ref is the angle the 1.0 alpha reference corresponds to. Shared with M3.2 so the ray and the footprint angle can
+// never disagree.
+float WrvReflectionAlphaFromAngle(float half_angle, float reference_half_angle)
 {
   return tan(max(half_angle, 0.0)) / max(tan(max(reference_half_angle, 1e-4)), 1e-4);
 }
 
-// The roughness-only cone half-angle: the Falcom-matched mip angle scaled by Cone Aperture Scale, with no Cone Min
-// Aperture floor. The min aperture exists to hide voxel noise, but the world cache stores screen-detail colour and that
-// floor would blur it by about 6x at 15 m, so the cache's colour lod reads this one.
+// The roughness-only half-angle: the Falcom-matched mip angle with no minimum-aperture floor. The floor exists to hide
+// voxel noise, but the world cache stores screen-detail colour and that floor would blur it by about 6x at 15 m, so the
+// cache's colour lod reads this one.
 float WrvReflectionRoughnessHalfAngle(float tuned_roughness)
 {
   return min(
-      max(WrvFalcomConeHalfAngle(tuned_roughness, max(refl_miss.z, 1.0), max(refl_miss.w, 1.0), 0.0,
-                                 WRV_REFLECTION_PI * 0.5)
-              * max(refl_rough.w, 0.01),
+      max(WrvFalcomHalfAngle(tuned_roughness, max(refl_miss.z, 1.0), max(refl_miss.w, 1.0), 0.0,
+                             WRV_REFLECTION_PI * 0.5),
           0.0),
       WRV_REFLECTION_PI * 0.5);
 }
 
-// The effective cone half-angle for one guide roughness: the roughness-only angle floored by Cone Min Aperture. The cone
-// march and the M3.2 screen-space ray both read this one expression, so their blur cannot diverge. `1.0` as the tuned
-// roughness is the widest the game's own cube can blur, i.e. alpha 1.
+// The former Cone Min Aperture default (1.5 degrees in radians), now the fixed floor of the effective half-angle, so the
+// SSR ray's blur stays exactly what the default setting produced.
+static const float kWrvReflectionMinHalfAngle = 1.5 * WRV_REFLECTION_PI / 180.0;
+
+// The effective half-angle for one guide roughness: the roughness-only angle floored by the former Cone Min Aperture
+// default. The screen-space ray's alpha and the probe hit's footprint both read this one expression, so their blur cannot
+// diverge. `1.0` as the tuned roughness is the widest the game's own cube can blur, i.e. alpha 1.
 float WrvReflectionHalfAngle(float tuned_roughness)
 {
-  return min(max(WrvReflectionRoughnessHalfAngle(tuned_roughness), refl_trace.x), WRV_REFLECTION_PI * 0.5);
+  return min(max(WrvReflectionRoughnessHalfAngle(tuned_roughness), kWrvReflectionMinHalfAngle),
+             WRV_REFLECTION_PI * 0.5);
 }
 
 // Karis weight: a brightness-weighted tap weight that keeps a single bright texel from dominating a wide filter, which is

@@ -1884,8 +1884,8 @@ inline void CopyReportToClipboard(const char* game) {
                         census.wrv_sky_skip_reason.c_str(), g_sky_light_strength, g_sky_light_saturation,
                         g_sky_light_replace, g_sky_fallback >= 0.5f ? "on" : "off", g_sky_fallback_strength,
                         g_sky_occlusion, census.wrv_sky_resets);
-    // M3.1 reflections: the environment cube shape the Falcom cone angle is built from, the trace resolution actually
-    // allocated, and the settings the guide, cone and resolve consumed.
+    // M3.1 reflections: the environment cube shape the Falcom angle is built from, the trace resolution actually
+    // allocated, and the settings the guide, trace and resolve consumed.
     const char* refl_trace =
         census.wrv_refl_divisor == 1u ? "full" : (census.wrv_refl_divisor == 2u ? "half" : "quarter");
     const char* refl_miss = g_refl_miss_fallback < 0.5f ? "sky+env"
@@ -1895,14 +1895,11 @@ inline void CopyReportToClipboard(const char* game) {
     const char* refl_denoiser = g_refl_denoiser < 0.5f ? "simple" : (g_refl_denoiser < 1.5f ? "dnsr" : "off");
     const char* refl_water_roughness =
         g_refl_water_roughness < 0.5f ? "mirror" : (g_refl_water_roughness < 1.5f ? "game" : "custom");
-    const char* refl_hit = g_refl_hit_mode < 0.5f ? "cone" : (g_refl_hit_mode < 1.5f ? "ray" : "probe");
     const int refl_spatial_radius = std::clamp<int>(static_cast<int>(std::lround(g_refl_spatial_radius)), 0, 3);
-    text += std::format("[wrv_reflections]\n  on={} bound={} temporal={} trace={} hit={} env_face={} env_levels={} "
+    text += std::format("[wrv_reflections]\n  on={} bound={} temporal={} trace={} env_face={} env_levels={} "
                         "vram_mb={:.2f}\n"
                         "  roughness={:.2f}/{:.2f} threshold={:.3f} fallback={:.2f}/{:.2f} apply={}/{}/{} miss={} "
                         "miss_strength={:.2f} intensity={:.2f}\n"
-                        "  cone_steps={:.0f} step_scale={:.2f} growth={:.2f} start={:.2f} min_aperture={:.2f}deg "
-                        "aperture={:.2f} max_distance={:.2f}x cutoff={:.2f} leak={:.2f}\n"
                         "  temporal_strength={:.2f} clamp={:.2f} mirror_sharpness={:.2f}\n"
                         "  ssr={} source={} ray={} rays={} max_intersections={:.0f} detailed_mip={} thickness={:.2f}"
                         " max_length={:.0f} rays_per_quad={} roughness={:.2f}/{:.2f} edge={:.2f} "
@@ -1913,15 +1910,12 @@ inline void CopyReportToClipboard(const char* game) {
                         "confidence={:.2f}\n"
                         "  cache={} entries={} captured={} reason={} vram_mb={:.2f}\n",
                         census.wrv_refl_active ? "on" : "off", census.wrv_refl_bound ? "yes" : "no",
-                        census.wrv_refl_temporal_active ? "yes" : "no", refl_trace, refl_hit, census.wrv_refl_env_face,
+                        census.wrv_refl_temporal_active ? "yes" : "no", refl_trace, census.wrv_refl_env_face,
                         census.wrv_refl_env_levels, static_cast<double>(census.wrv_refl_bytes) / (1024.0 * 1024.0),
                         g_refl_roughness_scale, g_refl_roughness_curve, g_refl_mirror_threshold,
                         g_refl_fallback_start, g_refl_fallback_width,
                         g_refl_apply_surfaces >= 0.5f ? 1 : 0, g_refl_apply_crystal >= 0.5f ? 1 : 0,
                         g_refl_apply_planar >= 0.5f ? 1 : 0, refl_miss, g_refl_miss_strength, g_refl_intensity,
-                        g_refl_max_steps, g_refl_step_scale, g_refl_cone_growth, g_refl_start_offset,
-                        g_refl_min_aperture_degrees, g_refl_aperture_scale, g_refl_max_distance,
-                        g_refl_opacity_cutoff, g_refl_leak_bias,
                         g_refl_temporal_strength, g_refl_temporal_clamp, g_refl_mirror_sharpness,
                         census.wrv_refl_ssr_active ? "on" : "off", refl_ssr_source, refl_ssr_ray,
                         census.wrv_refl_ray_count,

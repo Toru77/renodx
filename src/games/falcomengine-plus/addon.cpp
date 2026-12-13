@@ -20771,9 +20771,9 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .label = "WRV Reflections",
       .section = "WRV Reflections",
       .tooltip = "Replaces the game's environment-cube specular at cube and crystal reflection sites with a specular "
-                 "cone traced through the WRV clipmap, resolved to a full-resolution t52 image. Off leaves every "
-                 "lighting shader bit-identical. Planar mirrors, crystal refraction and characters keep their game "
-                 "samples.",
+                 "reflection traced through the camera-anchored reflection probe, resolved to a full-resolution t52 "
+                 "image. Off leaves every lighting shader bit-identical. Planar mirrors, crystal refraction and "
+                 "characters keep their game samples.",
       .labels = {"Off", "On"},
       .is_visible = wrv_visible,
   });
@@ -20799,7 +20799,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .default_value = 1.f,
       .label = "Roughness Scale",
       .section = "WRV Reflections",
-      .tooltip = "Multiplies the game's mip fraction. 1.0 is Falcom: the cone blurs exactly like the environment "
+      .tooltip = "Multiplies the game's mip fraction. 1.0 is Falcom: the reflection blurs exactly like the environment "
                  "cube. Below 1 is sharper, above 1 blurrier.",
       .min = 0.f,
       .max = 3.f,
@@ -20935,7 +20935,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .default_value = 0.f,
       .label = "Miss Fallback",
       .section = "WRV Reflections",
-      .tooltip = "What fills a ray or cone that does not reach full opacity: the remembered sky, the environment cube "
+      .tooltip = "What fills a reflection the probe misses or cannot trace yet: the remembered sky, the environment cube "
                  "at the Falcom-matched mip, both blended by sky confidence, or black.",
       .labels = {"Sky + Env cube", "Env cube only", "Sky only", "Black"},
       .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
@@ -20964,162 +20964,10 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .default_value = 1.f,
       .label = "Trace Resolution",
       .section = "WRV Reflections",
-      .tooltip = "Resolution of the cone trace. The resolve always writes the full internal resolution.",
+      .tooltip = "Resolution of the reflection trace. The resolve always writes the full internal resolution.",
       .labels = {"Full", "Half", "Quarter"},
       .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
         return wrv_visible() && wrv_refl_row_enabled();
-      },
-  });
-  settings.push_back(new renodx::utils::settings::Setting{
-      .key = "WrvReflHit",
-      .binding = &falcom_wrv::g_refl_hit_mode,
-      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-      .default_value = 2.f,
-      .label = "Reflection Hit",
-      .section = "WRV Reflections",
-      .tooltip = "What finds the reflection's hit: Probe marches the reflection probe for an exact hit and falls back to "
-                 "Voxel Ray while no probe is ready, Voxel Ray marches for one sharp hit point in the clipmap, Cone "
-                 "integrates the old Falcom-matched cone.",
-      .labels = {"Cone", "Voxel Ray", "Probe"},
-      .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
-        return wrv_visible() && wrv_refl_row_enabled();
-      },
-  });
-  settings.push_back(new renodx::utils::settings::Setting{
-      .key = "WrvReflConeMaxSteps",
-      .binding = &falcom_wrv::g_refl_max_steps,
-      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-      .default_value = 64.f,
-      .label = "Cone Max Steps",
-      .section = "WRV Reflections",
-      .tooltip = "Longer or more accurate cones versus cost.",
-      .min = 8.f,
-      .max = 256.f,
-      .format = "%d",
-      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-      },
-  });
-  settings.push_back(new renodx::utils::settings::Setting{
-      .key = "WrvReflConeStepScale",
-      .binding = &falcom_wrv::g_refl_step_scale,
-      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 1.f,
-      .label = "Cone Step Scale",
-      .section = "WRV Reflections",
-      .tooltip = "Step length relative to the cone width. Smaller is more accurate and more leak-proof but slower.",
-      .min = 0.25f,
-      .max = 3.f,
-      .format = "%.2f",
-      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-      },
-  });
-  settings.push_back(new renodx::utils::settings::Setting{
-      .key = "WrvReflConeGrowth",
-      .binding = &falcom_wrv::g_refl_cone_growth,
-      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 0.10f,
-      .label = "Cone Step Growth",
-      .section = "WRV Reflections",
-      .tooltip = "How fast the cone's footprint and step grow with distance. Higher reaches further with fewer steps but "
-                 "samples coarser far away.",
-      .min = 0.f,
-      .max = 0.30f,
-      .format = "%.2f",
-      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-      },
-  });
-  settings.push_back(new renodx::utils::settings::Setting{
-      .key = "WrvReflConeStartOffset",
-      .binding = &falcom_wrv::g_refl_start_offset,
-      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 1.5f,
-      .label = "Cone Start Offset",
-      .section = "WRV Reflections",
-      .tooltip = "Cone origin offset along the surface normal, in cascade-0 voxels: self-occlusion versus contact gap.",
-      .min = 0.25f,
-      .max = 4.f,
-      .format = "%.2f",
-      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-      },
-  });
-  settings.push_back(new renodx::utils::settings::Setting{
-      .key = "WrvReflConeMinAperture",
-      .binding = &falcom_wrv::g_refl_min_aperture_degrees,
-      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 1.5f,
-      .label = "Cone Min Aperture",
-      .section = "WRV Reflections",
-      .tooltip = "Sharpest cone, i.e. how sharp off-screen mirrors get; the clipmap voxel size still limits detail.",
-      .min = 0.2f,
-      .max = 10.f,
-      .format = "%.2f deg",
-      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-      },
-  });
-  settings.push_back(new renodx::utils::settings::Setting{
-      .key = "WrvReflConeApertureScale",
-      .binding = &falcom_wrv::g_refl_aperture_scale,
-      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 1.f,
-      .label = "Cone Aperture Scale",
-      .section = "WRV Reflections",
-      .tooltip = "Widens or narrows every cone on top of the Falcom-matched mapping.",
-      .min = 0.25f,
-      .max = 3.f,
-      .format = "%.2f",
-      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-      },
-  });
-  settings.push_back(new renodx::utils::settings::Setting{
-      .key = "WrvReflConeMaxDistance",
-      .binding = &falcom_wrv::g_refl_max_distance,
-      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 1.f,
-      .label = "Cone Max Distance",
-      .section = "WRV Reflections",
-      .tooltip = "Distance after which the cone stops and takes the miss fallback, as a fraction of the guaranteed "
-                 "clipmap reach (never less than 1 m).",
-      .min = 0.05f,
-      .max = 1.f,
-      .format = "%.2f x reach",
-      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-      },
-  });
-  settings.push_back(new renodx::utils::settings::Setting{
-      .key = "WrvReflOpacityCutoff",
-      .binding = &falcom_wrv::g_refl_opacity_cutoff,
-      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 0.95f,
-      .label = "Cone Opacity Cutoff",
-      .section = "WRV Reflections",
-      .tooltip = "Opacity at which a cone counts as a hit and stops marching.",
-      .min = 0.5f,
-      .max = 1.f,
-      .format = "%.2f",
-      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
-      },
-  });
-  settings.push_back(new renodx::utils::settings::Setting{
-      .key = "WrvReflLeakBias",
-      .binding = &falcom_wrv::g_refl_leak_bias,
-      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 1.f,
-      .label = "Cone Leak Bias",
-      .section = "WRV Reflections",
-      .tooltip = "Opacity boost against thin-wall leaks.",
-      .min = 0.5f,
-      .max = 3.f,
-      .format = "%.2f",
-      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_row_enabled]() {
-        return wrv_visible() && wrv_advanced() && wrv_refl_row_enabled();
       },
   });
   settings.push_back(new renodx::utils::settings::Setting{
@@ -21129,7 +20977,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .default_value = 1.f,
       .label = "World Cache",
       .section = "WRV Reflections",
-      .tooltip = "Reflections the ray or cone finds take their colour from a world-space table of lit screen colours, for "
+      .tooltip = "Reflections the probe finds take their colour from a world-space table of lit screen colours, for "
                  "SSR-like detail off screen. The table keeps a surface's colour at its world position, so it needs no "
                  "reprojection when the camera moves.",
       .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
@@ -21202,7 +21050,8 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .label = "Screen-Space Reflections",
       .section = "WRV Reflections",
       .tooltip = "Traces a screen-space ray through the depth pyramid for glossy surfaces and hands the result to the "
-                 "cone composite, so reflections keep contact detail the clipmap cannot resolve. Off is cone-only.",
+                 "probe trace composite, so reflections keep contact detail the probe cannot resolve. Off leaves every "
+                 "reflection to the probe trace.",
       .labels = {"Off", "On"},
       .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
         return wrv_visible() && wrv_refl_row_enabled();
@@ -21277,7 +21126,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .default_value = 50.f,
       .label = "SSR Max Ray Length",
       .section = "WRV Reflections",
-      .tooltip = "Longest screen-space ray in metres. Beyond this the hit is discarded and the cone takes over.",
+      .tooltip = "Longest screen-space ray in metres. Beyond this the hit is discarded and the probe trace takes over.",
       .min = 1.f,
       .max = 500.f,
       .format = "%.0f m",
@@ -21292,7 +21141,8 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .default_value = 0.55f,
       .label = "SSR Roughness Cutoff",
       .section = "WRV Reflections",
-      .tooltip = "Tuned roughness above which no screen-space ray is traced; those surfaces are cone-only.",
+      .tooltip = "Tuned roughness above which no screen-space ray is traced; those surfaces are left to the probe "
+                 "trace.",
       .min = 0.f,
       .max = 1.f,
       .format = "%.2f",
@@ -21307,7 +21157,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .default_value = 0.20f,
       .label = "SSR Roughness Fade",
       .section = "WRV Reflections",
-      .tooltip = "Width of the fade from the screen-space hit to the cone above SSR Roughness Cutoff.",
+      .tooltip = "Width of the fade from the screen-space hit to the probe trace above SSR Roughness Cutoff.",
       .min = 0.f,
       .max = 1.f,
       .format = "%.2f",
@@ -21338,7 +21188,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .label = "SSR Roughness Blur",
       .section = "WRV Reflections",
       .tooltip = "Mirror rays only. Blurs the screen-space reflection by the surface roughness and hit distance; "
-                 "0 = sharp mirror, 1 = matches the cone's blur.",
+                 "0 = sharp mirror, 1 = matches the probe at equal Probe Roughness Blur.",
       .min = 0.f,
       .max = 2.f,
       .format = "%.2f",
@@ -21414,7 +21264,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .label = "SSR Grazing Fade Start",
       .section = "WRV Reflections",
       .tooltip = "N dot V at which the fade on surfaces facing the camera starts. It fades the screen-space hit out "
-                 "toward the cone where the surface points at the viewer, which removes SSR under characters; 1.00 "
+                 "toward the probe trace where the surface points at the viewer, which removes SSR under characters; 1.00 "
                  "leaves the fade off (AMD's behaviour).",
       .min = 0.f,
       .max = 1.f,
@@ -21430,7 +21280,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .default_value = 1.00f,
       .label = "SSR Grazing Fade End",
       .section = "WRV Reflections",
-      .tooltip = "N dot V at which the screen-space hit is fully faded out toward the cone on surfaces facing the "
+      .tooltip = "N dot V at which the screen-space hit is fully faded out toward the probe trace on surfaces facing the "
                  "camera; 1.00 leaves the fade off.",
       .min = 0.f,
       .max = 1.f,
@@ -21446,8 +21296,8 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .default_value = 1.f,
       .label = "SSR Confidence Strength",
       .section = "WRV Reflections",
-      .tooltip = "Biases the hand-off between the screen-space hit and the cone. 0 is cone-only, above 1 trusts weak "
-                 "screen-space hits sooner.",
+      .tooltip = "Biases the hand-off between the screen-space hit and the probe trace. 0 leaves every reflection to the "
+                 "probe trace, above 1 trusts weak screen-space hits sooner.",
       .min = 0.f,
       .max = 2.f,
       .format = "%.2f",
@@ -21456,7 +21306,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       },
   });
   // M3.22: the reflection probe. It captures the static scene around the camera for off-screen reflections; M3.23 traces it
-  // when Reflection Hit is Probe.
+  // for every reflection hit.
   settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflProbe",
       .binding = &falcom_wrv::g_refl_probe,
@@ -21465,8 +21315,8 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .label = "Reflection Probe",
       .section = "WRV Reflections",
       .tooltip = "Captures the static scene around the camera into a six-face depth cube by replaying the game's static "
-                 "draws. It feeds reflections while Reflection Hit is Probe, and the Probe Coverage, Probe Panorama and "
-                 "Probe Trace debug views show it.",
+                 "draws. It is the only reflection hit path: off means screen-space reflections plus the miss fallback, "
+                 "and the Probe Coverage, Probe Panorama and Probe Trace debug views show the cube.",
       .labels = {"Off", "On"},
       .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
         return wrv_visible() && wrv_refl_row_enabled();

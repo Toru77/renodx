@@ -3,27 +3,28 @@
 // One thread per pixel of a game water SSR draw's own depth/mrt layer, which Kai renders smaller than the screen. Water
 // pixels (the game's own mask) reconstruct position and normal from that layer, derive their roughness from the Water
 // Roughness setting (Mirror, the game's own water roughness term, or the custom value), and trace one screen-space ray
-// through the depth pyramid exactly like the M3.2 lighting pass (shared WrvSsr* helpers), then hand the uncovered part
-// to the shared WRV cone and its miss fallback (WrvTraceSpecularCone). The result is the M3.1 t52 contract at the layer's
-// resolution: rgb = reflected radiance times Water Reflection Intensity, a = Water Confidence (the blend toward the game's
-// composite) for every traced water pixel. A screen-space hit on another water pixel counts as a miss (the path tracer's
-// PtWaterSelfHit rule): the pyramid is built from the water surface's own depth, so such a hit returns last frame's water
-// colour. Water misses take the cone, then the remembered sky where the capture covers that direction, then the
-// environment cube the lighting draw cached; the cube is never ahead of the sky.
+// through the depth pyramid exactly like the M3.2 lighting pass (shared WrvSsr* helpers), then hand the uncovered part to
+// the shared probe reflection and its miss fallback (WrvTraceReflection). The result is the M3.1 t52 contract at the
+// layer's resolution: rgb = reflected radiance times Water Reflection Intensity, a = Water Confidence (the blend toward
+// the game's composite) for every traced water pixel. A screen-space hit on another water pixel counts as a miss (the path
+// tracer's PtWaterSelfHit rule): the pyramid is built from the water surface's own depth, so such a hit returns last
+// frame's water colour. Water misses take the probe trace, then the remembered sky where the capture covers that
+// direction, then the environment cube the lighting draw cached; the cube is never ahead of the sky.
 //
 // SSR Ray Mirror (the default) uses the exact reflection of the view direction about the normal for every water pixel,
 // and a zero water roughness is always a mirror whatever that setting says; a non-zero roughness then blurs the hit
 // through the scene copy's mip chain (SSR Roughness Blur). Random samples the roughness lobe with the VNDF. No temporal
-// pass: water is a mirror or nearly so, so the mirror ray is deterministic and the cone runs at its minimum aperture. The
+// pass: water is a mirror or nearly so, so the mirror ray is deterministic and the probe trace supplies the rest. The
 // game's own water SSR temporal lerp is skipped for these pixels, and the downstream TAA/upscaler sees the same steady
 // signal Sora 2nd's path-traced water already provides.
 //
 // Inputs: t0 water SSR layer depth, t1 water SSR layer mrt0 (normal + water mask), t2 water roughness source (Kai mrt1,
 // Sora 1st mrt2; unused by Sora 2nd), t3 depth pyramid, t4 scene colour, t5 motion, t7 resolved sky, t8 the lighting
 // draw's environment cube (optional, last miss fallback), t9 IS-FAST noise, t10..t15 face radiance, t16 the world-space
-// hash cache entries (optional), b0 cb_scene, b10 WrvReflection (refl_trace.z intensity, refl_trace.w roughness mode,
-// refl_fallback.z custom roughness, refl_apply.w confidence, refl_ssr_flags.z bit3 ray mode random), b11 WrvClipmap,
-// b12 WrvPass. s0 face sampler, s1 linear, s2 point.
+// hash cache entries (optional), t17 the front reflection probe's depth cube, t18 its colour cube, b0 cb_scene,
+// b9 WrvProbe, b10 WrvReflection (refl_trace.z intensity, refl_trace.w roughness mode, refl_fallback.z custom roughness,
+// refl_apply.w confidence, refl_ssr_flags.z bit3 ray mode random), b11 WrvClipmap, b12 WrvPass. s0 face sampler, s1 linear,
+// s2 point.
 // Outputs: u0 rgb radiance + coverage.
 
 #define WRV_GI_SH_NO_CBUFFER
@@ -43,6 +44,8 @@ Texture2D<float4> g_sky : register(t7);
 TextureCube<float4> g_env_cube : register(t8);
 Texture3D<float2> g_isfast_noise : register(t9);
 StructuredBuffer<uint4> g_refl_world_cache : register(t16);
+Texture2DArray<uint> g_probe_front : register(t17);
+Texture2DArray<float4> g_probe_colour : register(t18);
 RWTexture2D<float4> g_water_result : register(u0);
 
 SamplerState g_face_sampler : register(s0);
@@ -122,8 +125,8 @@ void main(uint2 p : SV_DispatchThreadID)
   float4 ssr = float4(0.0, 0.0, 0.0, 0.0);
   float ssr_weight = 0.0;
   if (refl_ssr.x != 0u) {
-    const float alpha = saturate(WrvConeAlphaFromAngle(WrvReflectionHalfAngle(water_roughness),
-                                                      WrvReflectionHalfAngle(1.0)));
+    const float alpha = saturate(WrvReflectionAlphaFromAngle(WrvReflectionHalfAngle(water_roughness),
+                                                             WrvReflectionHalfAngle(1.0)));
     const float3 screen_origin = float3(uv, depth);
     const float3 view_position = WrvSsrScreenToView(screen_origin, projInv_g);
     const float3 view_normal = mul(float4(normal, 0.0), view_g).xyz;
@@ -137,14 +140,15 @@ void main(uint2 p : SV_DispatchThreadID)
     const uint2 full = uint2(full_w, full_h);
     const float3 hit = WrvSsrHierarchicalRaymarch(g_hiz, screen_origin, screen_direction, mirror_ray, full,
                                                  most_detailed_mip, max_intersections);
-    // M3.12: a Mirror ray has no lobe sample, so its water roughness becomes the cone footprint the hit is fetched with.
-    const float cone_half_angle = (mirror_ray && water_roughness > 0.0) ? WrvReflectionHalfAngle(water_roughness) : 0.0;
+    // M3.12: a Mirror ray has no lobe sample, so its water roughness becomes the footprint the hit is fetched with.
+    const float footprint_half_angle =
+        (mirror_ray && water_roughness > 0.0) ? WrvReflectionHalfAngle(water_roughness) : 0.0;
     const WrvSsrHit trace = WrvSsrTraceHit(g_hiz, g_water_mrt0, g_scene, g_water_depth, g_motion, g_point_sampler,
                                            g_linear_sampler, screen_origin, uv, hit, full, mrt_dims, projInv_g,
-                                           viewProjInv_g, cone_half_angle);
+                                           viewProjInv_g, footprint_half_angle);
     // M3.7: the pyramid contains the water surface itself, so a hit on another water pixel returns last frame's water
     // colour instead of a reflection. The path tracer treats that hit as a miss (PtWaterSelfHit), and water follows it so
-    // the cone and the miss fallback take the pixel.
+    // the probe trace and the miss fallback take the pixel.
     float hit_confidence = trace.confidence;
     if (hit_confidence > 0.0) {
       const uint4 hit_mrt0 = g_water_mrt0.Load(int3(min((uint2)(hit.xy * float2(mrt_dims)), mrt_dims - 1u), 0));
@@ -156,37 +160,23 @@ void main(uint2 p : SV_DispatchThreadID)
   }
 
   float3 radiance = 0.0;
-  float occlusion = 0.0;
-  float hit_distance = 0.0;
-  float cone_hit = 0.0;
-  float4 cache_point = 0.0;
   if (ssr_weight < 0.99) {
-    if (refl_cache.w >= 0.5) {
-      WrvTraceReflectionRay(position, normal, reflection_dir, water_roughness, g_face_sampler, g_sky, g_env_cube,
-                            g_linear_sampler, radiance, occlusion, hit_distance, cone_hit, cache_point);
-    } else {
-      WrvTraceSpecularCone(position, normal, reflection_dir, water_roughness, g_face_sampler, g_sky, g_env_cube,
-                           g_linear_sampler, radiance, occlusion, hit_distance, cone_hit, cache_point);
-    }
-    // With no environment cube cached yet the cb is Sky-only, and the cone fills the sky in proportion to its
-    // confidence. Where the capture has not seen that direction the miss would stay black, so water takes the raw sky
-    // value there instead.
+    // M3.24b: the same probe trace the surface pass runs, with water's own roughness and reflection direction. It applies
+    // the world-cache colour itself, so this pass never repeats the lookup.
+    const WrvReflectionResult reflection =
+        WrvTraceReflection(position, normal, reflection_dir, water_roughness, camera, g_face_sampler, g_probe_front,
+                           g_probe_colour, g_sky, g_env_cube, g_linear_sampler, g_refl_world_cache);
+    radiance = reflection.radiance;
+    // With no environment cube cached yet the cb is Sky-only, and the trace fills the sky in proportion to its confidence.
+    // Where the capture has not seen that direction the miss would stay black, so water takes the raw sky value there
+    // instead.
     if ((uint)refl_miss.x == 2u) {
       float3 sky_value = 0.0;
       float sky_confidence = 0.0;
       WrvSampleRememberedSky(reflection_dir, g_sky, g_linear_sampler, sky_value, sky_confidence);
       if (sky_confidence <= 0.0) {
-        radiance += (1.0 - occlusion) * sky_value * max(refl_miss.y, 0.0);
+        radiance += (1.0 - reflection.occlusion) * sky_value * max(refl_miss.y, 0.0);
       }
-    }
-    // M3.21: a ray or cone hit takes the world-space cache's screen-detail colour where one was stored at its world
-    // position, exactly as the lighting cone does.
-    float3 cache_radiance = 0.0;
-    float cache_weight = 0.0;
-    if (WrvWorldCacheLookup(position, cache_point, reflection_dir, WrvReflectionRoughnessHalfAngle(water_roughness),
-                           camera, g_refl_world_cache, refl_world_cache.x, refl_world_cache.y, cache_radiance,
-                           cache_weight)) {
-      radiance = lerp(radiance, cache_radiance, cache_weight);
     }
   }
   radiance = lerp(radiance, ssr.rgb, ssr_weight);

@@ -2,7 +2,7 @@
 //
 // Renders every debug mode into wrv_debug_tex at the internal render resolution (depth_w x depth_h):
 //   Voxel Albedo, Voxel Normal, Cascade ID, Voxel Radiance, Aniso Mip, Raymarch Volume,
-//   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility, Sky Light, Reflection Guide, Reflection Cone Raw,
+//   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility, Sky Light, Reflection Guide, Reflection Trace Raw,
 //   Reflection Final, SSR Confidence, Reflection Source, Water Reflection, Reflection Cache, Probe Coverage,
 //   Probe Panorama, Probe Trace, Probe Colour.
 // A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = decaying clipmap) and paints
@@ -14,8 +14,8 @@
 // composite over the debug image by design because they draw after t53; kSoraTonemapHash stays untouched.
 //
 // Inputs: t0 tier, t1 normal, t3 depth, t4 screen radiance, t5 octant mask, t6 raw GI, t7 raw AO/sky openness,
-// t8 denoised GI, t9 denoised AO/sky, t10..t15 face radiance, t16 reflection guide, t17 reflection cone,
-// t18 reflection final, t19 reflection source (screen-space weight, cone hit, world-cache weight, probe result code),
+// t8 denoised GI, t9 denoised AO/sky, t10..t15 face radiance, t16 reflection guide, t17 reflection trace,
+// t18 reflection final, t19 reflection source (screen-space weight, probe hit, world-cache weight, probe result code),
 // t20 water reflection, t21 per-pixel world-cache lookup (radiance, weight), t22 the front reflection probe depth,
 // t23 the front reflection probe colour, b0 cb_scene, b9 WrvProbe (probe views only), b11 WrvClipmap,
 // b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
@@ -34,7 +34,7 @@ Texture2D<float4> g_wrv_debug_aux : register(t7);
 Texture2D<float4> g_wrv_gi : register(t8);
 Texture2D<float4> g_wrv_ao_sky : register(t9);
 Texture2D<float4> g_wrv_refl_guide : register(t16);
-Texture2D<float4> g_wrv_refl_cone : register(t17);
+Texture2D<float4> g_wrv_refl_trace : register(t17);
 Texture2D<float4> g_wrv_refl_final : register(t18);
 Texture2D<float4> g_wrv_refl_source : register(t19);
 Texture2D<float4> g_wrv_water : register(t20);
@@ -212,7 +212,7 @@ void main(uint2 p : SV_DispatchThreadID)
     return;
   }
 
-  // M3.1/M3.2 views 12..16 read the reflection chain directly: the guide, the trace-resolution cone result, the resolved
+  // M3.1/M3.2 views 12..16 read the reflection chain directly: the guide, the trace-resolution trace result, the resolved
   // full-resolution image, the screen-space hand-off weight and the source split.
   if (view >= 12u && view < 19u) {
     float3 value = 0.0;
@@ -228,9 +228,9 @@ void main(uint2 p : SV_DispatchThreadID)
     } else if (view == 13u) {
       uint source_w = 0u;
       uint source_h = 0u;
-      g_wrv_refl_cone.GetDimensions(source_w, source_h);
+      g_wrv_refl_trace.GetDimensions(source_w, source_h);
       if (source_w != 0u) {
-        value = g_wrv_refl_cone.Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0)).rgb;
+        value = g_wrv_refl_trace.Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0)).rgb;
       }
     } else if (view == 14u) {
       const float4 final_value = g_wrv_refl_final.Load(int3(p, 0));
@@ -270,7 +270,7 @@ void main(uint2 p : SV_DispatchThreadID)
       if (view == 15u) {
         value = source.xxx;
       } else if (g_wrv_refl_guide.Load(int3(p, 0)).z > 0.0) {
-        // Reflection Source: red screen-space, green cone, blue world cache (whose weight is how much of that cone hit
+        // Reflection Source: red screen-space, green probe hit, blue world cache (whose weight is how much of that hit
         // took the cached colour), black vanilla (no guide coverage).
         value = float3(source.x >= 0.5 ? 1.0 : 0.0, source.y > 0.02 ? 1.0 : 0.0, saturate(source.z));
       }

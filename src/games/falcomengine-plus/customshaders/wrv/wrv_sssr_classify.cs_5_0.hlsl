@@ -9,7 +9,7 @@
 // M3.3: the tile metadata mask AMD's denoiser reads is written here (u2), and Variance-Guided Rays reads the previous
 // frame's temporal variance mask (t1) so a pixel that would only have received a copied ray shoots its own when its
 // tile was noisy. The variance mask is written by wrv_dnsr_temporal; both flags come from WrvReflection. M3.7: the tile
-// mask marks every pixel the guide covers, not only the glossy SSR ones, so mirrors and cone-only pixels are denoised too.
+// mask marks every pixel the guide covers, not only the glossy SSR ones, so mirrors and probe-only pixels are denoised too.
 //
 // Rays per Quad keeps at most one ray per source pixel and lets that ray fill the rest of its 2x2 quad: 4 keeps every
 // pixel, 2 keeps the diagonal, 1 keeps the upper-left pixel. Mirror pixels never take a copy, and a pixel whose guide

@@ -30,7 +30,7 @@ THE SOFTWARE.
 // wrv_sssr_classify. Spatial Radius scales the Halton offsets (3 is AMD's exact set), and Mirror Sharpness blends back to
 // the center texel as roughness approaches 0.
 //
-// Inputs: t0 cone result (rgb + coverage), t1 reflection guide, t2 depth, t3 mrt0, t4 tile mask, b10 WrvReflection.
+// Inputs: t0 trace result (rgb + coverage), t1 reflection guide, t2 depth, t3 mrt0, t4 tile mask, b10 WrvReflection.
 // Outputs: u0 spatially denoised rgb + coverage.
 
 #define WRV_GI_SH_NO_CBUFFER
@@ -38,7 +38,7 @@ THE SOFTWARE.
 #include "wrv_common.hlsli"
 #include "wrv_reflection_common.hlsli"
 
-Texture2D<float4> g_refl_cone : register(t0);
+Texture2D<float4> g_refl_trace : register(t0);
 Texture2D<float4> g_refl_guide : register(t1);
 Texture2D<float4> g_depth : register(t2);
 Texture2D<uint4> g_mrt0 : register(t3);
@@ -74,7 +74,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
   GroupMemoryBarrierWithGroupSync();
   if (g_tile_mask == 0u) {
     const uint2 pixel = group.xy * 8u + thread.xy;
-    if (all(pixel < trace_dims)) g_dnsr_spatial[pixel] = g_refl_cone.Load(int3(pixel, 0));
+    if (all(pixel < trace_dims)) g_dnsr_spatial[pixel] = g_refl_trace.Load(int3(pixel, 0));
     return;
   }
 
@@ -87,10 +87,10 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     const int2 smem = int2(thread.xy) + offset;
     const int2 coord = clamp(region + int2(thread.xy) + offset, int2(0, 0), int2(trace_dims) - 1);
     const uint2 pf = min(uint2(coord) * divisor + divisor / 2u, full - 1u);
-    const float4 cone = g_refl_cone.Load(int3(coord, 0));
+    const float4 trace = g_refl_trace.Load(int3(coord, 0));
     const uint4 mrt0 = g_mrt0.Load(int3(pf, 0));
-    g_radiance[smem.x][smem.y] = cone.rgb;
-    g_coverage[smem.x][smem.y] = cone.a;
+    g_radiance[smem.x][smem.y] = trace.rgb;
+    g_coverage[smem.x][smem.y] = trace.a;
     g_normal[smem.x][smem.y] = DecodeFalcomMrtNormalAsGame(mrt0.xy);
     g_depth_smem[smem.x][smem.y] = g_depth.Load(int3(pf, 0)).x;
     g_roughness[smem.x][smem.y] = g_refl_guide.Load(int3(pf, 0)).x;
@@ -107,7 +107,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
   const float3 center_normal = g_normal[center.x][center.y];
   const float center_depth = g_depth_smem[center.x][center.y];
 
-  // Mirrors, non-reflective texels and Spatial Radius 0 copy the cone texel untouched.
+  // Mirrors, non-reflective texels and Spatial Radius 0 copy the trace texel untouched.
   const float spatial_radius = clamp(refl_denoiser.y, 0.0, 3.0);
   if (center_roughness <= 0.0 || center_coverage <= 0.0 || spatial_radius < 0.5) {
     g_dnsr_spatial[pixel] = float4(WrvClampFp16(center_radiance), saturate(center_coverage));
