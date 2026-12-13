@@ -23,8 +23,9 @@
 // draw's environment cube (optional, last miss fallback), t9 IS-FAST noise, t16 the world-space hash cache entries
 // (optional), t17 the front reflection probe's depth cube, t18 its colour cube, b0 cb_scene, b9 WrvProbe, b10 WrvReflection
 // (refl_trace.z intensity, refl_trace.w roughness mode, refl_fallback.z custom roughness, refl_apply.w confidence,
-// refl_ssr_flags.z bit3 ray mode random), b11 WrvClipmap, b12 WrvPass. s1 linear, s2 point.
-// Outputs: u0 rgb radiance + coverage.
+// refl_ssr_flags.z bit3 ray mode random), b11 WrvClipmap, b12 WrvPass (flags.x = the selected debug view, which the
+// Water Source view reads). s1 linear, s2 point.
+// Outputs: u0 rgb radiance + coverage, or the Water Source source colour with alpha 1.
 
 #define WRV_GI_SH_NO_CBUFFER
 #include "../../include/mrt_normal.hlsli"
@@ -49,6 +50,9 @@ RWTexture2D<float4> g_water_result : register(u0);
 
 SamplerState g_linear_sampler : register(s1);
 SamplerState g_point_sampler : register(s2);
+
+// M3.24e: the Water Source debug view index, matching WrvDebugView. b12 flags.x carries the selected view.
+static const uint kWrvViewWaterSource = 23u;
 
 cbuffer cb_scene : register(b0)
 {
@@ -158,12 +162,17 @@ void main(uint2 p : SV_DispatchThreadID)
   }
 
   float3 radiance = 0.0;
+  // M3.24e: the Water Source view paints which source this pixel's reflection took, so the game's later water composite
+  // (which overdraws every other debug view on water) shows it. The probe trace runs as normal to supply the code.
+  uint source_code = 0u;
   if (ssr_weight < 0.99) {
     // M3.24b: the same probe trace the surface pass runs, with water's own roughness and reflection direction. It applies
     // the world-cache colour itself, so this pass never repeats the lookup.
     const WrvReflectionResult reflection =
         WrvTraceReflection(position, normal, reflection_dir, water_roughness, camera, g_probe_front, g_probe_colour,
                            g_sky, g_env_cube, g_linear_sampler, g_refl_world_cache);
+    source_code = WrvReflectionSourceCode(reflection.probe_result, reflection.fill_source, reflection.cache_weight,
+                                         reflection.probe_colour_weight);
     radiance = reflection.radiance;
     // With no environment cube cached yet the cb is Sky-only, and the trace fills the sky in proportion to its confidence.
     // Where the capture has not seen that direction the miss would stay black, so water takes the raw sky value there
@@ -178,6 +187,13 @@ void main(uint2 p : SV_DispatchThreadID)
     }
   }
   radiance = lerp(radiance, ssr.rgb, ssr_weight);
+
+  if (wrv_pass_flags.x == kWrvViewWaterSource) {
+    const float3 source_colour =
+        ssr_weight >= 0.5 ? float3(0.5, 0.5, 0.5) : WrvReflectionSourceColour(source_code);
+    g_water_result[p] = float4(source_colour, 1.0);
+    return;
+  }
 
   // A traced water pixel fully replaces the game's composite, so coverage is Water Confidence alone; below 1 the
   // downstream consumers keep the rest of the game's composite.

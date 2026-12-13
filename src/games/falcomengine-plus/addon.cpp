@@ -21128,7 +21128,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .section = "WRV Reflections",
       .tooltip = "Longest screen-space ray in metres. Beyond this the hit is discarded and the probe trace takes over.",
       .min = 1.f,
-      .max = 500.f,
+      .max = 5000.f,
       .format = "%.0f m",
       .is_visible = [wrv_visible, wrv_advanced, wrv_ssr_row_enabled]() {
         return wrv_visible() && wrv_advanced() && wrv_ssr_row_enabled();
@@ -21374,9 +21374,10 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .default_value = 64.f,
       .label = "Probe Range",
       .section = "WRV Reflections",
-      .tooltip = "Radius of the probe cube in meters. Geometry past it is not captured.",
+      .tooltip = "Radius of the probe cube in meters. Geometry past it is not captured. A larger range costs more "
+                 "capture work per re-centre; raise Probe Trace Steps to keep near detail.",
       .min = 16.f,
-      .max = 128.f,
+      .max = 1024.f,
       .format = "%.0f m",
       .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
         return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
@@ -21422,7 +21423,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .tooltip = "March steps of the probe trace. Every count spans the whole probe, so more steps are finer and catch "
                  "thinner geometry at more cost, and fewer are coarser and cheaper.",
       .min = 16.f,
-      .max = 128.f,
+      .max = 256.f,
       .format = "%d",
       .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
         return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();

@@ -5,6 +5,8 @@
 //   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility, Sky Light, Reflection Guide, Reflection Trace Raw,
 //   Reflection Final, SSR Confidence, Reflection Source, Water Reflection, Reflection Cache, Probe Coverage,
 //   Probe Panorama, Probe Trace, Probe Colour.
+// M3.24e Water Source is not rendered here: the water trace paints it into its own output, inside the water pixels the
+// game's composite covers.
 // A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = decaying clipmap) and paints
 // the eight azimuth sectors, so real behind-camera voxel coverage is visible without any CPU readback.
 //
@@ -21,6 +23,7 @@
 // b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
 
 #include "wrv_common.hlsli"
+#include "wrv_reflection_common.hlsli"
 #include "wrv_reflection_probe.hlsli"
 
 Texture3D<uint> g_wrv_albedo_tier : register(t0);
@@ -281,8 +284,8 @@ void main(uint2 p : SV_DispatchThreadID)
   }
 
   // M3.23 view 21 reads the same source split: SSR-covered pixels are grey, and the rest is coloured by the probe's
-  // colour-aware result code stored in its w. M3.23b: 5 probe colour, 4 world cache, 3 the colour cube's mip fill (M3.24c,
-  // purple), 6 the miss fallback at a hit (orange), 2 thick hit, 1 miss, 0 unavailable. Outside the guide stays black, as
+  // colour-aware result code stored in its w. M3.24e: the code and its palette come from the shared mapping in
+  // wrv_reflection_common.hlsli, which the water trace's Water Source view paints too. Outside the guide stays black, as
   // in the source view.
   if (view == 21u) {
     uint source_w = 0u;
@@ -294,24 +297,7 @@ void main(uint2 p : SV_DispatchThreadID)
             : float4(0.0, 0.0, 0.0, 0.0);
     float3 value = 0.0;
     if (g_wrv_refl_guide.Load(int3(p, 0)).z > 0.0) {
-      const uint code = (uint)round(source.w * 6.0);
-      if (source.x >= 0.5) {
-        value = 0.5;
-      } else if (code == 5u) {
-        value = float3(0.15, 1.0, 0.15);
-      } else if (code == 4u) {
-        value = float3(0.1, 0.9, 1.0);
-      } else if (code == 3u) {
-        value = float3(0.7, 0.3, 1.0);
-      } else if (code == 6u) {
-        value = float3(1.0, 0.55, 0.1);
-      } else if (code == 2u) {
-        value = float3(1.0, 1.0, 0.15);
-      } else if (code == 1u) {
-        value = float3(0.2, 0.4, 1.0);
-      } else {
-        value = float3(1.0, 0.15, 0.1);
-      }
+      value = source.x >= 0.5 ? float3(0.5, 0.5, 0.5) : WrvReflectionSourceColour((uint)round(source.w * 6.0));
     }
     const float3 debug_color = WrvDebugCondition(value, view);
     g_wrv_debug[p] = float4(max(debug_color, 0.0), 1.0);

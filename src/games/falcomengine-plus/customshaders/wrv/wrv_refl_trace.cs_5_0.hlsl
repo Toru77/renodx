@@ -165,20 +165,11 @@ void main(uint2 tp : SV_DispatchThreadID)
     hit = reflection.hit;
     cache_radiance = reflection.cache_radiance;
     cache_weight = reflection.cache_weight;
-    // M3.23b/M3.24c: 0 when the trace did not run the probe, else the colour-aware result / 6: 1 miss, 3 the colour cube's
-    // mip fill, 4 the world cache, 5 the exact probe colour (which wins when it covers at least half the hit), 6 the miss
-    // fallback at a hit.
-    if (reflection.probe_result == 1u) {
-      probe_code = 1.0 / 6.0;
-    } else if (reflection.probe_result >= 2u) {
-      uint colour_code = reflection.fill_source == 2u ? 6u : 3u;
-      if (reflection.probe_colour_weight >= 0.5) {
-        colour_code = 5u;
-      } else if (cache_weight >= 0.5) {
-        colour_code = 4u;
-      }
-      probe_code = (float)colour_code / 6.0;
-    }
+    // M3.23b/M3.24c/M3.24e: 0 when the trace did not run the probe, else the shared colour-aware result / 6. It is the
+    // same mapping the Water Source view paints, so the two views cannot disagree.
+    probe_code = (float)WrvReflectionSourceCode(reflection.probe_result, reflection.fill_source,
+                                                reflection.cache_weight, reflection.probe_colour_weight)
+        / 6.0;
   }
 
   // M3.2: the screen-space hit replaces the share its weight covers; the rest keeps the probe trace (with its own

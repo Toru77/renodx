@@ -4734,7 +4734,7 @@ inline void FillReflectionSettings(WrvReflectionCb& cb) {
   cb.ssr_hit[0] = std::clamp(g_refl_ssr_edge_fade, 0.f, 0.5f);
   cb.ssr_hit[1] = std::clamp(g_refl_ssr_confidence_strength, 0.f, 2.f);
   cb.ssr_hit[2] = std::clamp(g_refl_ssr_depth_thickness, 0.01f, 2.f);
-  cb.ssr_hit[3] = std::clamp(g_refl_ssr_max_ray_length, 1.f, 500.f);
+  cb.ssr_hit[3] = std::clamp(g_refl_ssr_max_ray_length, 1.f, 5000.f);
   cb.ssr_flags[0] =
       static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_refl_ssr_max_intersections)), 8, 256));
   // M3.10 SSR Ray: Mirror (0) traces the exact reflection, Random (1) samples the roughness lobe. It is the only
@@ -5302,7 +5302,7 @@ inline bool AdmitVoxelizerDraw(ID3D11DeviceContext* context) {
 // M3.22: the probe is a consumer of the reflection tab, not of the reflection chain. M3.23 traces it for every reflection
 // hit, and every failure below is reported as the probe's own reason instead.
 inline float ReflectionProbeRange() {
-  return std::clamp(std::isfinite(g_refl_probe_range) ? g_refl_probe_range : 64.f, 16.f, 128.f);
+  return std::clamp(std::isfinite(g_refl_probe_range) ? g_refl_probe_range : 64.f, 16.f, 1024.f);
 }
 
 // Both probes, the colour cube that matches each of them and the dummy render target the replay rasterizes into. A shape
@@ -5547,7 +5547,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
     cb.params[2] = static_cast<float>(state.probe_target);
     // M3.23: the trace's own row. The texel angle is one face texel's footprint at unit distance, so the trace can turn a
     // sample's distance into a thickness that covers the texel it actually landed in.
-    cb.trace[0] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_probe_steps)), 16, 128));
+    cb.trace[0] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_probe_steps)), 16, 256));
     cb.trace[1] = std::clamp(g_refl_probe_thickness, 0.02f, 1.f);
     cb.trace[2] = state.probe_resolution != 0u
         ? (3.14159265358979323846f * 0.5f) / static_cast<float>(state.probe_resolution)
@@ -5939,6 +5939,10 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   UploadClipmapConstants(context);
 
   const uint32_t debug_view = RequestedDebugView();
+  // M3.24e: Water Source only repaints the water trace's own output, so the lighting output stays untouched for it: the
+  // full-screen debug pass and the t53 debug binding and flags all stay off, exactly as with view 0.
+  const bool screen_debug_view =
+      debug_view != 0u && debug_view != static_cast<uint32_t>(WrvDebugView::WATER_SOURCE);
   const bool view_gi = debug_view == static_cast<uint32_t>(WrvDebugView::DIFFUSE_GI_RAW)
                        || debug_view == static_cast<uint32_t>(WrvDebugView::DIFFUSE_GI_DENOISED);
   const bool view_ao = debug_view == static_cast<uint32_t>(WrvDebugView::AO_DENOISED)
@@ -6120,8 +6124,8 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     }
   }
 
-  RunDebugPass(context, inputs, debug_view, gi_raw_view, ao_raw_view, gi_ready ? gi_view : nullptr,
-               ao_ready ? ao_view : nullptr, state.sky_open.srv,
+  RunDebugPass(context, inputs, screen_debug_view ? debug_view : 0u, gi_raw_view, ao_raw_view,
+               gi_ready ? gi_view : nullptr, ao_ready ? ao_view : nullptr, state.sky_open.srv,
                state.refl_guide_srv, state.refl_trace_srv, refl_ready ? refl_view : nullptr, state.refl_source.srv,
                state.water_refl.srv, state.refl_cache_debug.srv);
   // Restoring the game's compute bindings also unbinds debug_uav, which the debug texture is about to be bound as t53.
@@ -6131,7 +6135,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   context->PSSetShaderResources(51u, 1u, gi_ready ? &gi_view : &null_view);
   state.t51_bound = gi_ready;
   // t53 multiplex: the debug view wins, then the denoised AO + sky pair, then null.
-  const bool t53_debug = debug_view != 0u && state.debug_srv != nullptr;
+  const bool t53_debug = screen_debug_view && state.debug_srv != nullptr;
   ID3D11ShaderResourceView* t53_view = nullptr;
   if (t53_debug) {
     t53_view = state.debug_srv;
@@ -6170,16 +6174,16 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
 
   WriteFlag(g_flag_targets.enabled, 1.f);
   WriteFlag(g_flag_targets.debug_view, static_cast<float>(debug_view));
-  WriteFlag(g_flag_targets.debug_bound, (debug_view != 0u && state.debug_srv != nullptr) ? 1.f : 0.f);
+  WriteFlag(g_flag_targets.debug_bound, (screen_debug_view && state.debug_srv != nullptr) ? 1.f : 0.f);
   WriteFlag(g_flag_targets.gi_bound, gi_ready ? 1.f : 0.f);
-  WriteFlag(g_flag_targets.ao_bound, (ao_ready && debug_view == 0u) ? 1.f : 0.f);
+  WriteFlag(g_flag_targets.ao_bound, (ao_ready && !screen_debug_view) ? 1.f : 0.f);
   // M2.7d: characters take the t53 term only while Character AO is on with at least one of its two amounts. Both are
   // resolved into the AO pass above, so a zero strength writes a neutral raw target and must not be applied.
   const bool char_ao_active =
       g_char_ao >= 0.5f
       && ((g_char_macro_ao >= 0.5f && g_char_macro_ao_strength > 0.f)
           || (g_char_micro_ao >= 0.5f && g_char_micro_ao_strength > 0.f));
-  WriteFlag(g_flag_targets.char_ao, (ao_ready && debug_view == 0u && char_ao_active) ? 1.f : 0.f);
+  WriteFlag(g_flag_targets.char_ao, (ao_ready && !screen_debug_view && char_ao_active) ? 1.f : 0.f);
   WriteFlag(g_flag_targets.ao_mode, ao_ready ? static_cast<float>(static_cast<uint32_t>(RequestedAoMode())) : 0.f);
   // M3.2: wrv_spec_bound tells the lighting shaders how much of the replacement is in t52: 1 = probe trace only, 2 = probe
   // trace plus WRV screen-space reflections (so the game's own SSR layer must not be added on top), 0 = vanilla.
@@ -6213,10 +6217,10 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
       .t53_ao = t53_ao,
       .ao_source = ao_source,
       .ao_history_index = state.ao_history_index,
-      .debug_bound = (debug_view != 0u && state.debug_srv != nullptr) ? 1.f : 0.f,
+      .debug_bound = (screen_debug_view && state.debug_srv != nullptr) ? 1.f : 0.f,
       .gi_bound = gi_ready ? 1.f : 0.f,
       .spec_bound = spec_bound_value,
-      .ao_bound = (ao_ready && debug_view == 0u) ? 1.f : 0.f,
+      .ao_bound = (ao_ready && !screen_debug_view) ? 1.f : 0.f,
       .fill_replace = fill_replace,
   };
 
@@ -6520,6 +6524,8 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   UploadClipmapConstants(context);
   WrvPassCb pass = {};
   pass.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
+  // M3.24e: the water trace reads the selected debug view from b12 to paint Water Source; no other view changes its output.
+  pass.flags[0] = RequestedDebugView();
   UploadPassConstants(context, pass);
   BindComputeConstants(context, scene_cb);
   ID3D11Buffer* reflection_cb = state.reflection_cb;

@@ -65,7 +65,9 @@ enum class WrvDebugView : uint8_t {
   PROBE_PANORAMA = 20,
   PROBE_TRACE = 21,
   PROBE_COLOUR = 22,
-  COUNT = 23,
+  // M3.24e: painted by the water trace into its own output, so the game's later water composite shows it.
+  WATER_SOURCE = 23,
+  COUNT = 24,
 };
 
 // M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade. Custom stores up to eight
@@ -523,7 +525,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT
     "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume",
     "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility", "Sky Light", "Reflection Guide",
     "Reflection Trace Raw", "Reflection Final", "SSR Confidence", "Reflection Source", "Water Reflection",
-    "Reflection Cache", "Probe Coverage", "Probe Panorama", "Probe Trace", "Probe Colour"};
+    "Reflection Cache", "Probe Coverage", "Probe Panorama", "Probe Trace", "Probe Colour", "Water Source"};
 
 inline uint32_t RequestedQualityTier() {
   const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));

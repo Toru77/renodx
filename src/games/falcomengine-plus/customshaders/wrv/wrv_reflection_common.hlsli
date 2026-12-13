@@ -113,4 +113,33 @@ float WrvKarisWeight(float3 radiance)
   return 1.0 / (1.0 + max(dot(max(radiance, 0.0), float3(0.2126, 0.7152, 0.0722)), 0.0));
 }
 
+// M3.24e: the reflection source code shared by the surface trace, the water trace and the Probe Trace / Water Source
+// views. 0 unavailable, 1 miss, 2 thick hit; at an exact hit 5 probe colour, 4 world cache, 3 the colour cube's mip fill,
+// 6 the miss fallback. One mapping here keeps the water view and the Probe Trace view from disagreeing.
+uint WrvReflectionSourceCode(uint probe_result, uint fill_source, float cache_weight, float probe_colour_weight)
+{
+  if (probe_result < 2u) return probe_result;
+  if (probe_result == 2u) return 2u;
+  if (probe_colour_weight >= 0.5) return 5u;
+  if (cache_weight >= 0.5) return 4u;
+  if (fill_source == 1u) return 3u;
+  return 6u;
+}
+
+// The Probe Trace / Water Source palette for one source code: green probe colour, cyan world cache, purple mip fill,
+// orange miss fallback at a hit, yellow thick hit, blue miss, red unavailable.
+float3 WrvReflectionSourceColour(uint code)
+{
+  switch (code)
+  {
+    case 5u: return float3(0.15, 1.0, 0.15);
+    case 4u: return float3(0.1, 0.9, 1.0);
+    case 3u: return float3(0.7, 0.3, 1.0);
+    case 6u: return float3(1.0, 0.55, 0.1);
+    case 2u: return float3(1.0, 1.0, 0.15);
+    case 1u: return float3(0.2, 0.4, 1.0);
+    default: return float3(1.0, 0.15, 0.1);
+  }
+}
+
 #endif  // WRV_REFLECTION_COMMON_HLSLI
