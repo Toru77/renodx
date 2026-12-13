@@ -1,9 +1,12 @@
 // wrv_reflection_probe.hlsli - WRV M3.22 reflection probe addressing and encoding, M3.23 probe trace, M3.23b probe colour.
 //
 // One probe is a six-face cube of R32_UINT texels around the camera. A texel holds
-// (quantized distance << 12) | octahedral normal (6 + 6 bits): the distance is the radial distance from the probe centre
-// quantized over [0, range], the normal is the captured triangle's geometric normal facing the centre. 0xFFFFFFFF is empty,
-// and a writer clamps its 20-bit distance one step below the top so a captured surface can never read as empty.
+// (seed flag << 31) | (quantized distance << 12) | octahedral normal (6 + 6 bits): the distance is the radial distance
+// from the probe centre quantized over [0, range], the normal is the captured triangle's geometric normal facing the
+// centre. 0xFFFFFFFF is empty, and a writer clamps its 19-bit distance one step below the top so a captured surface can
+// never read as empty. M3.23c seeds a fill from the previous probe: a seed word sets the top bit, so it sorts above every
+// captured word and an InterlockedMin capture always replaces a seed in its texel, while seeds still order by distance
+// among themselves. Decoders mask that bit off before shifting the distance out.
 //
 // Face order and basis are the standard D3D cube addressing (+X, -X, +Y, -Y, +Z, -Z): u runs left to right and v runs top
 // to bottom in the face texel. The runtime GS in wrv_voxelize_gs.hpp carries its own copy of this basis because D3DCompile
@@ -30,10 +33,11 @@ cbuffer WrvProbe : register(b9)
 
 static const uint kWrvProbeEmpty = 0xFFFFFFFFu;
 static const uint kWrvProbeFaceCount = 6u;
-// 20 distance bits above 12 normal bits (6 octahedral u, 6 octahedral v).
+// 19 distance bits above 12 normal bits (6 octahedral u, 6 octahedral v), plus the seed flag in the top bit.
 static const uint kWrvProbeNormalBits = 12u;
 static const uint kWrvProbeNormalMask = (1u << kWrvProbeNormalBits) - 1u;
-static const uint kWrvProbeDistanceMax = (1u << (32u - kWrvProbeNormalBits)) - 1u;
+static const uint kWrvProbeDistanceMax = (1u << 19u) - 1u;
+static const uint kWrvProbeSeedFlag = 1u << 31u;
 
 // Cube face basis: forward[f] is the face axis, u[f] grows to the right and v[f] grows downward in that face's texels.
 static const float3 kWrvProbeFaceForward[6] = {
@@ -71,7 +75,7 @@ float3 WrvProbeDecodeNormal(uint packed)
   return normalize(direction);
 }
 
-// Radial distance to the 20 stored bits. The top value stays reserved for the empty sentinel, so a captured surface at the
+// Radial distance to the 19 stored bits. The top value stays reserved for the empty sentinel, so a captured surface at the
 // very edge of the range quantizes one step short of it.
 uint WrvProbeQuantizeDistance(float distance, float range)
 {
@@ -81,7 +85,7 @@ uint WrvProbeQuantizeDistance(float distance, float range)
 
 float WrvProbeDistance(uint word, float range)
 {
-  return (float)(word >> kWrvProbeNormalBits) * (range / (float)kWrvProbeDistanceMax);
+  return (float)((word & ~kWrvProbeSeedFlag) >> kWrvProbeNormalBits) * (range / (float)kWrvProbeDistanceMax);
 }
 
 uint WrvProbePack(float distance, float range, float3 normal)

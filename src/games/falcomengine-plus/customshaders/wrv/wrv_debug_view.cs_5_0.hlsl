@@ -329,10 +329,11 @@ void main(uint2 p : SV_DispatchThreadID)
   const float3 view_dir = ray_valid ? normalize(ray_point - wrv_camera_pos.xyz) : float3(0.0, 0.0, -1.0);
   const float3 world = sky ? (wrv_camera_pos.xyz + view_dir) : ray_point;
 
-  // M3.22 views 19..20 read the front reflection probe: Coverage compares each pixel's own world point against it, and
-  // Panorama shows the whole cube as an equirectangular image in world axes. M3.23b view 22 is the same panorama showing
-  // the colour cube where the screen has seen a texel. With no valid front probe all three are magenta. The upper bound
-  // keeps view 21 out of this block, which has already painted its own result above.
+  // M3.22 views 19..20 read the front reflection probe: Coverage compares each pixel's own world point against it,
+  // green for a captured match and teal for a texel a seed wrote, both shaded by facing, and Panorama shows the whole cube
+  // as an equirectangular image in world axes. M3.23b view 22 is the same panorama showing the colour cube where the
+  // screen has seen a texel. With no valid front probe all three are magenta. The upper bound keeps view 21 out of this
+  // block, which has already painted its own result above.
   if (view >= 19u && view < 23u) {
     const uint resolution = (uint)round(wrv_probe_params.y);
     const float range = wrv_probe_params.x;
@@ -353,9 +354,12 @@ void main(uint2 p : SV_DispatchThreadID)
             const float probe_distance = WrvProbeDistance(word, range);
             const float tolerance = max(0.05, probe_distance * 0.01);
             if (abs(probe_distance - pixel_distance) <= tolerance) {
-              // Green, shaded by how squarely the captured surface faces the probe centre.
+              // Green, shaded by how squarely the captured surface faces the probe centre. A texel a seed wrote rather
+              // than a capture is teal, with the same shade, so seeded and captured surfaces are told apart.
               const float facing = saturate(dot(WrvProbeDecodeNormal(word), -offset / max(pixel_distance, 1e-4)));
-              probe_color = float3(0.15, 1.0, 0.15) * (0.35 + 0.65 * facing);
+              const float3 matching_color =
+                  (word & kWrvProbeSeedFlag) != 0u ? float3(0.1, 0.8, 0.8) : float3(0.15, 1.0, 0.15);
+              probe_color = matching_color * (0.35 + 0.65 * facing);
             } else if (probe_distance < pixel_distance) {
               probe_color = float3(1.0, 0.15, 0.1);
             } else {
