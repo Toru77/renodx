@@ -10,10 +10,10 @@
 // sampled at the mip that spans the surface footprint at the hit when the ray had no lobe sample (M3.12).
 //
 // M3.24b makes the reflection probe the only hit path, shared by surfaces and water so their blur and misses cannot
-// diverge: WrvTraceReflection marches the front probe for the exact surface position on or off screen, fills a hit from
-// the probe colour cube's mip chain where the screen has seen the surfaces around it (M3.24c) and from the miss fallback
-// where it has not, then recolours it from the world-space hash cache (M3.21) and the probe's colour cube (M3.23b,
-// blurred by M3.24a's mip chain). A miss or an unavailable probe takes the miss fallback.
+// diverge: WrvTraceReflection marches the front probe for the exact surface position on or off screen, fills an exact hit
+// from the probe colour cube's mip chain where the screen has seen the surfaces around it (M3.24c) and from the miss
+// fallback where it has not, then recolours it from the world-space hash cache (M3.21) and the probe's colour cube
+// (M3.23b, blurred by M3.24a's mip chain). A miss, an unavailable probe or a thick hit takes the miss fallback.
 //
 // Requires wrv_common.hlsli (the clipmap constants the world-cache lookup reads) and wrv_reflection_common.hlsli (b10 and
 // the Falcom angle mapping). The scene matrices are parameters because each caller declares its own cb_scene subset.
@@ -373,10 +373,11 @@ bool WrvWorldCacheLookup(float3 origin, float4 hit, float3 dir, float roughness_
   return weight > 0.0;
 }
 
-// The reflection trace's outputs, so the surface pass can keep writing the same debug views: `hit` is 1 at a hit or thick
-// hit, `probe_result` is WrvTraceProbe's code (0 unavailable, 1 miss, 2 thick hit, 3 hit), `fill_source` is where the hit's
-// colour came from before the cache and probe colour lookups (0 none or miss, 1 the colour cube's mip fill, 2 the miss
-// fallback), and the cache and probe colour fields describe which of the two later lookups coloured the hit.
+// The reflection trace's outputs, so the surface pass can keep writing the same debug views: `hit` is 1 only at an exact
+// hit and 0 at a thick hit or a miss, `probe_result` is WrvTraceProbe's code (0 unavailable, 1 miss, 2 thick hit, 3 hit),
+// `fill_source` is where the hit's colour came from before the cache and probe colour lookups (0 none or miss, 1 the
+// colour cube's mip fill, 2 the miss fallback), and the cache and probe colour fields describe which of the two later
+// lookups coloured the hit.
 struct WrvReflectionResult {
   float3 radiance;
   float occlusion;
@@ -390,10 +391,12 @@ struct WrvReflectionResult {
 };
 
 // M3.24b probe reflection, the only hit path for surfaces and water: WrvTraceProbe marches the front probe for the exact
-// surface position on or off screen, so a hit or thick hit is filled from the probe colour cube's mip chain at the LOD its
-// roughness footprint spans (M3.24c), or from the M3.1 miss fallback where no level of that chain has coverage, and a miss
-// or an unavailable probe takes the fallback outright. The world-space cache then recolours the hit position, and M3.23b's
-// probe colour lookup replaces that estimate with the screen's own colour at the same LOD. Both callers read this one
+// surface position on or off screen, so an exact hit is filled from the probe colour cube's mip chain at the LOD its
+// roughness footprint spans (M3.24c), or from the M3.1 miss fallback where no level of that chain has coverage. A thick
+// hit takes the miss path too (M3.24f): the probe could not see that space, so the candidate is the surface of an occluder
+// between the probe and the ray, and colouring it would paint that occluder's silhouette onto the reflection. A miss or an
+// unavailable probe takes the fallback as well. The world-space cache then recolours the hit position, and M3.23b's probe
+// colour lookup replaces that estimate with the screen's own colour at the same LOD. Both callers read this one
 // expression, so the surface and water blur cannot diverge.
 WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 reflection_dir, float tuned_roughness,
                                        float3 camera, Texture2DArray<uint> probe_front,
@@ -415,10 +418,10 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
   float probe_distance = 0.0;
   float probe_lod = 0.0;
   result.probe_result = WrvTraceProbe(position, normal, reflection_dir, probe_front, probe_hit, probe_distance);
-  if (result.probe_result >= 2u) {
-    // Hit or thick hit: the exact position names the surface, the march distance is the hit distance the denoiser
-    // reprojects with, and the colour is the probe's colour at the footprint this surface's roughness spans. That LOD is
-    // the same one the exact probe colour lookup below takes, so it is computed once here.
+  if (result.probe_result == 3u) {
+    // Exact hit: the exact position names the surface, the march distance is the hit distance the denoiser reprojects
+    // with, and the colour is the probe's colour at the footprint this surface's roughness spans. That LOD is the same one
+    // the exact probe colour lookup below takes, so it is computed once here.
     const bool probe_colour_on = wrv_probe_trace.w >= 0.5f;
     if (probe_colour_on) {
       const float half_angle = tuned_roughness > 0.0 ? WrvReflectionHalfAngle(tuned_roughness) : 0.0;
@@ -445,6 +448,8 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
       result.fill_source = 2u;
     }
   } else {
+    // Miss, thick hit or unavailable probe: a thick hit means the probe cannot see that space, so its candidate surface
+    // is an occluder's and the reflection shows no hit, no hit distance and no hit point to recolour.
     WrvReflectionMissFallback(reflection_dir, tuned_roughness, sky, env_cube, sky_sampler, result.radiance,
                               result.occlusion);
   }
@@ -458,11 +463,11 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
     result.radiance = lerp(result.radiance, result.cache_radiance, result.cache_weight);
   }
 
-  // M3.23b: at a probe hit the probe's colour cube holds the exact screen colour of the surface the trace hit, so it
+  // M3.23b: at an exact probe hit the probe's colour cube holds the exact screen colour of the surface the trace hit, so it
   // replaces the world cache's cell-coloured estimate wherever the screen has seen that surface. M3.24a: the cube's mip
   // chain is read at the LOD the surface's roughness footprint spans over the probe march distance, the same footprint a
   // Mirror SSR ray takes from the scene copy, so the SSR -> probe switch keeps its blur.
-  if (result.probe_result >= 2u && wrv_probe_trace.w >= 0.5f) {
+  if (result.probe_result == 3u && wrv_probe_trace.w >= 0.5f) {
     float3 probe_value = 0.0;
     if (WrvProbeColour(probe_hit, probe_front, probe_colour, sky_sampler, probe_lod, probe_value,
                        result.probe_colour_weight)) {
