@@ -81,6 +81,8 @@ inline constexpr size_t kMaxFoliagePairEntries = 8192u;
 inline constexpr uint64_t kProbeTrianglesPerFrame = 300000u;
 inline constexpr uint32_t kProbeIndirectPerFrame = 16u;
 inline constexpr uint64_t kProbeFillMaxFrames = 90u;
+// M3.24a: a 1024-texel probe face has 11 mip levels, so the per-level colour views are sized for the largest probe.
+inline constexpr uint32_t kProbeColourMipLevels = 11u;
 
 struct WrvBackendState {
   uint32_t tier = 0u;
@@ -369,9 +371,14 @@ struct WrvBackendState {
   std::array<ID3D11UnorderedAccessView*, 2> probe_uav = {};
   // M3.23b: the lit screen colour of each probe texel's surface, written from the tonemap scene and carried across a fill's
   // swap. Index matches the depth cubes and swaps with them; alpha is 1 once the screen has written that texel.
+  // M3.24a: the cube carries a full mip chain rebuilt from mip 0 after every write, so a roughness LOD samples a 2x2 box
+  // average of the premultiplied colour. The plain SRV/UAV cover all mips and mip 0; the per-level views rebuild the chain.
   std::array<ID3D11Texture2D*, 2> probe_colour_tex = {};
   std::array<ID3D11ShaderResourceView*, 2> probe_colour_srv = {};
   std::array<ID3D11UnorderedAccessView*, 2> probe_colour_uav = {};
+  std::array<std::array<ID3D11ShaderResourceView*, kProbeColourMipLevels>, 2> probe_colour_mip_srv = {};
+  std::array<std::array<ID3D11UnorderedAccessView*, kProbeColourMipLevels>, 2> probe_colour_mip_uav = {};
+  uint32_t probe_colour_mips = 0u;
   ID3D11Texture2D* probe_dummy_tex = nullptr;
   ID3D11RenderTargetView* probe_dummy_rtv = nullptr;
   ID3D11Buffer* probe_cb = nullptr;
@@ -381,6 +388,7 @@ struct WrvBackendState {
   ID3D11ComputeShader* probe_seed_cs = nullptr;
   ID3D11ComputeShader* probe_colour_cs = nullptr;
   ID3D11ComputeShader* probe_colour_gather_cs = nullptr;
+  ID3D11ComputeShader* probe_colour_mips_cs = nullptr;
   uint32_t probe_resolution = 0u;
   float probe_range = 0.f;
   std::array<float, 3> probe_front_centre = {};
@@ -1170,6 +1178,10 @@ inline void ReleaseReflectionCache(WrvBackendState& state) {
 // its constant buffer are part of the shared pipeline and are released with every other WRV pipeline object.
 inline void ReleaseReflectionProbe(WrvBackendState& state) {
   for (uint32_t probe = 0u; probe < 2u; ++probe) {
+    for (uint32_t mip = 0u; mip < kProbeColourMipLevels; ++mip) {
+      ReleaseCom(state.probe_colour_mip_uav[probe][mip]);
+      ReleaseCom(state.probe_colour_mip_srv[probe][mip]);
+    }
     ReleaseCom(state.probe_colour_uav[probe]);
     ReleaseCom(state.probe_colour_srv[probe]);
     ReleaseCom(state.probe_colour_tex[probe]);
@@ -1182,6 +1194,7 @@ inline void ReleaseReflectionProbe(WrvBackendState& state) {
   state.vram_bytes = state.vram_bytes >= state.probe_bytes ? state.vram_bytes - state.probe_bytes : 0u;
   state.probe_bytes = 0u;
   state.probe_resolution = 0u;
+  state.probe_colour_mips = 0u;
   state.probe_range = 0.f;
   state.probe_front_valid = false;
   state.probe_fill_active = false;
@@ -1375,6 +1388,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.probe_seed_cs);
   ReleaseCom(state.probe_colour_cs);
   ReleaseCom(state.probe_colour_gather_cs);
+  ReleaseCom(state.probe_colour_mips_cs);
   ReleaseCom(state.probe_ps);
   ReleaseCom(state.probe_shadow_gs);
   ReleaseCom(state.probe_camera_gs);
@@ -1839,6 +1853,11 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
   }
   if (state.probe_colour_gather_cs == nullptr) {
     CreateComputeShader(device, __wrv_probe_colour_gather, &state.probe_colour_gather_cs);
+  }
+  // M3.24a: the chain rebuild is optional in the same way; a failure leaves the cube's coarser mips empty, so a rough
+  // lookup keeps its mip-0 value.
+  if (state.probe_colour_mips_cs == nullptr) {
+    CreateComputeShader(device, __wrv_probe_colour_mips, &state.probe_colour_mips_cs);
   }
   if (state.radiance_cs == nullptr) {
     const HRESULT result = CreateComputeShader(device, __wrv_radiance, &state.radiance_cs);
@@ -5304,11 +5323,15 @@ inline bool EnsureReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
       .Usage = D3D11_USAGE_DEFAULT,
       .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
   };
-  // M3.23b: one RGBA16F texel per depth texel holds the lit screen colour of that texel's surface.
+  // M3.23b: one RGBA16F texel per depth texel holds the lit screen colour of that texel's surface. M3.24a gives the cube
+  // its full mip chain, so a roughness footprint reads a 2x2 box average of the premultiplied colour.
+  uint32_t colour_mips = 1u;
+  while ((resolution >> colour_mips) != 0u) colour_mips += 1u;
+  if (colour_mips > kProbeColourMipLevels) colour_mips = kProbeColourMipLevels;
   const D3D11_TEXTURE2D_DESC colour_desc = {
       .Width = resolution,
       .Height = resolution,
-      .MipLevels = 1u,
+      .MipLevels = colour_mips,
       .ArraySize = kWrvFaceCount,
       .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
       .SampleDesc = {.Count = 1u, .Quality = 0u},
@@ -5329,8 +5352,35 @@ inline bool EnsureReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
     if (SUCCEEDED(result)) {
       result = device->CreateShaderResourceView(state.probe_colour_tex[probe], nullptr, &state.probe_colour_srv[probe]);
     }
+    // The colour write and the gather keep writing mip 0 through this view; the per-level views below belong to the chain
+    // rebuild.
+    const D3D11_UNORDERED_ACCESS_VIEW_DESC colour_uav_desc = {
+        .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+        .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY,
+        .Texture2DArray = {.MipSlice = 0u, .FirstArraySlice = 0u, .ArraySize = kWrvFaceCount},
+    };
     if (SUCCEEDED(result)) {
-      result = device->CreateUnorderedAccessView(state.probe_colour_tex[probe], nullptr, &state.probe_colour_uav[probe]);
+      result = device->CreateUnorderedAccessView(state.probe_colour_tex[probe], &colour_uav_desc,
+                                                 &state.probe_colour_uav[probe]);
+    }
+    for (uint32_t mip = 0u; SUCCEEDED(result) && mip < colour_mips; ++mip) {
+      const D3D11_SHADER_RESOURCE_VIEW_DESC mip_srv_desc = {
+          .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+          .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
+          .Texture2DArray = {.MostDetailedMip = mip, .MipLevels = 1u, .FirstArraySlice = 0u,
+                             .ArraySize = kWrvFaceCount},
+      };
+      const D3D11_UNORDERED_ACCESS_VIEW_DESC mip_uav_desc = {
+          .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+          .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY,
+          .Texture2DArray = {.MipSlice = mip, .FirstArraySlice = 0u, .ArraySize = kWrvFaceCount},
+      };
+      result = device->CreateShaderResourceView(state.probe_colour_tex[probe], &mip_srv_desc,
+                                                &state.probe_colour_mip_srv[probe][mip]);
+      if (SUCCEEDED(result)) {
+        result = device->CreateUnorderedAccessView(state.probe_colour_tex[probe], &mip_uav_desc,
+                                                   &state.probe_colour_mip_uav[probe][mip]);
+      }
     }
     if (FAILED(result)) {
       state.probe_reason = std::format("create_failed:hr=0x{:08X}", static_cast<uint32_t>(result));
@@ -5339,11 +5389,14 @@ inline bool EnsureReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
       return false;
     }
   }
-  // A colour cube the screen has not written yet reads as "never seen", never as a stale black surface.
+  // A colour cube the screen has not written yet reads as "never seen", never as a stale black surface, on every level so a
+  // roughness LOD cannot read an uncleared mip.
   const FLOAT no_colour[4] = {0.f, 0.f, 0.f, 0.f};
   if (context != nullptr) {
     for (uint32_t probe = 0u; probe < 2u; ++probe) {
-      context->ClearUnorderedAccessViewFloat(state.probe_colour_uav[probe], no_colour);
+      for (uint32_t mip = 0u; mip < colour_mips; ++mip) {
+        context->ClearUnorderedAccessViewFloat(state.probe_colour_mip_uav[probe][mip], no_colour);
+      }
     }
   }
   const D3D11_TEXTURE2D_DESC dummy_desc = {
@@ -5367,13 +5420,41 @@ inline bool EnsureReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
     return false;
   }
   state.probe_resolution = resolution;
+  state.probe_colour_mips = colour_mips;
   state.probe_range = ReflectionProbeRange();
-  // Both six-face depth cubes, both colour cubes and the dummy target the replay needs; the resolution labels quote the
-  // cubes alone (2 x 6 texels x 4 B depth + 2 x 6 x 8 B colour + one 4 B dummy step).
-  state.probe_bytes =
-      static_cast<uint64_t>(resolution) * resolution * (13u * 4u + kWrvFaceCount * 2u * 8u);
+  // Both six-face depth cubes, both colour cubes with their mip chains and the dummy target the replay needs; the
+  // resolution labels quote the cubes alone (2 x 6 texels x 4 B depth + 2 x 6 x 8 B colour summed over the levels + one 4 B
+  // dummy step).
+  uint64_t colour_texels = 0u;
+  for (uint32_t mip = 0u; mip < colour_mips; ++mip) {
+    const uint64_t side = std::max(resolution >> mip, 1u);
+    colour_texels += side * side;
+  }
+  state.probe_bytes = static_cast<uint64_t>(resolution) * resolution * (13u * 4u)
+      + colour_texels * kWrvFaceCount * 2u * 8u;
   state.vram_bytes += state.probe_bytes;
   return true;
+}
+
+// M3.24a: rebuilds one probe's colour mip chain from mip 0, one level at a time, after every write to mip 0. Every coarser
+// level is the plain 2x2 box average of the level above, so the chain stays premultiplied and the lookup's roughness LOD
+// samples the coverage-weighted colour. The pair unbinds between levels, so no level is read while another is written.
+inline void DispatchProbeColourMips(ID3D11DeviceContext* context, uint32_t probe) {
+  WrvBackendState& state = g_backend;
+  if (context == nullptr || state.probe_colour_mips_cs == nullptr || state.probe_colour_tex[probe] == nullptr) return;
+  context->CSSetShader(state.probe_colour_mips_cs, nullptr, 0u);
+  PassBegin(context, profiler::WrvGpuRow::REFL_PROBE_MIPS);
+  for (uint32_t mip = 1u; mip < state.probe_colour_mips; ++mip) {
+    ID3D11ShaderResourceView* source = state.probe_colour_mip_srv[probe][mip - 1u];
+    ID3D11UnorderedAccessView* target = state.probe_colour_mip_uav[probe][mip];
+    const uint32_t side = std::max(state.probe_resolution >> mip, 1u);
+    context->CSSetShaderResources(0u, 1u, &source);
+    context->CSSetUnorderedAccessViews(0u, 1u, &target, nullptr);
+    context->Dispatch(CeilDiv(side, 8u), CeilDiv(side, 8u), kWrvFaceCount);
+    context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+    context->CSSetShaderResources(0u, 1u, kNullSrvs);
+  }
+  PassEnd(context, profiler::WrvGpuRow::REFL_PROBE_MIPS);
 }
 
 // One static caster replayed into the probe the frame is targeting. Admission and the key are the voxelizer's, so a draw
@@ -5472,8 +5553,10 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
     cb.trace[2] = state.probe_resolution != 0u
         ? (3.14159265358979323846f * 0.5f) / static_cast<float>(state.probe_resolution)
         : 0.f;
-    // M3.23b: 1 while Probe Colour fills the colour cube, so the cone pass knows a hit may read it.
+    // M3.23b: 1 while Probe Colour fills the colour cube, so the cone pass knows a hit may read it. M3.24a: w scales the
+    // colour lookup's mip LOD by the surface roughness.
     cb.trace[3] = g_refl_probe_colour >= 0.5f ? 1.f : 0.f;
+    cb.params[3] = std::clamp(g_refl_probe_blur, 0.f, 2.f);
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (state.probe_cb != nullptr
         && SUCCEEDED(context->Map(state.probe_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
@@ -5553,6 +5636,9 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
             PassEnd(context, profiler::WrvGpuRow::REFL_PROBE_GATHER);
             context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
             context->CSSetShaderResources(0u, 3u, kNullSrvs);
+            // M3.24a: the gather wrote mip 0 of the cube that becomes the front, so its chain is rebuilt here before the
+            // pair swaps and the new front is usable at every LOD.
+            DispatchProbeColourMips(context, 1u);
             saved_compute.Restore(context);
           }
           std::swap(state.probe_tex[0], state.probe_tex[1]);
@@ -5561,6 +5647,8 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
           std::swap(state.probe_colour_tex[0], state.probe_colour_tex[1]);
           std::swap(state.probe_colour_srv[0], state.probe_colour_srv[1]);
           std::swap(state.probe_colour_uav[0], state.probe_colour_uav[1]);
+          std::swap(state.probe_colour_mip_srv[0], state.probe_colour_mip_srv[1]);
+          std::swap(state.probe_colour_mip_uav[0], state.probe_colour_mip_uav[1]);
           std::swap(state.probe_front_centre, state.probe_back_centre);
           state.probe_front_generation = state.probe_back_generation;
           state.probe_front_valid = true;
@@ -6876,6 +6964,8 @@ inline void OnProbeColourCapture(reshade::api::command_list* cmd_list, reshade::
   inputs.context->CSSetShaderResources(0u, 4u, kNullSrvs);
   inputs.context->CSSetSamplers(0u, 1u, kNullSamplers);
   inputs.context->CSSetConstantBuffers(9u, 1u, kNullCbs);
+  // M3.24a: the write touched mip 0 only, so the front cube's chain is rebuilt from it before anything reads a LOD.
+  DispatchProbeColourMips(inputs.context, 0u);
   saved_compute.Restore(inputs.context);
   inputs.Release();
 

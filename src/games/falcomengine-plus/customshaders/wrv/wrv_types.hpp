@@ -197,14 +197,16 @@ static_assert(sizeof(WrvReflectionCb) == 272u, "WrvReflectionCb mirrors cbuffer 
 
 // b9 WrvProbe: the M3.22 reflection probe capture and the M3.23 probe trace. front/back carry each cube's centre and, in
 // w, whether that probe holds usable data (a completed front, or the back fill in progress). params carries the capture
-// range in meters, the face resolution and the probe the capture writes to (0 front, 1 back); trace carries the probe
-// trace's step count and base thickness plus the texel angle one face texel covers, which the trace adds to the thickness,
-// and whether the probe colour cube holds usable colour (M3.23b).
+// range in meters, the face resolution, the probe the capture writes to (0 front, 1 back) and the probe roughness blur
+// that scales the colour lookup's mip LOD; trace carries the probe trace's step count and base thickness plus the texel
+// angle one face texel covers, which the trace adds to the thickness, and whether the probe colour cube holds usable colour
+// (M3.23b).
 // Mirrored by wrv_reflection_probe.hlsli and by the runtime GS source string.
 struct alignas(16) WrvProbeCb {
   float front_centre[4];  // xyz, w = 1 when the front probe is valid
   float back_centre[4];   // xyz, w = 1 while the back probe holds a fill
-  float params[4];        // x range (m), y resolution (texels), z target probe (0 front, 1 back), w unused
+  float params[4];        // x range (m), y resolution (texels), z target probe (0 front, 1 back), w probe roughness
+                          // blur (mip LOD scale)
   float trace[4];         // x trace steps, y base thickness (m), z texel angle (radians), w 1 = probe colour on
 };
 static_assert(sizeof(WrvProbeCb) == 64u, "WrvProbeCb mirrors cbuffer WrvProbe at b9");
@@ -350,6 +352,9 @@ inline float g_refl_probe_budget = 48.f;
 inline float g_refl_probe_steps = 48.f;
 inline float g_refl_probe_thickness = 0.10f;
 inline float g_refl_probe_colour = 1.f;
+// M3.24a: how far a probe-coloured reflection blurs by the surface roughness and hit distance, as SSR Roughness Blur does
+// for a screen-space hit. 0 keeps the colour cube's sharpest mip; 1 matches the cone's blur.
+inline float g_refl_probe_blur = 1.f;
 inline float g_char_gi_strength = 0.75f;
 // M2.7c character ambient replace: the estimated probe-ambient share a character colour loses before the bounce is added,
 // so characters only add the world's bounce and match the world around them. Host-resolved, so off means unchanged.
@@ -739,6 +744,7 @@ enum class WrvGpuRow : uint32_t {
   REFL_PROBE_SEED,
   REFL_PROBE_COLOUR,
   REFL_PROBE_GATHER,
+  REFL_PROBE_MIPS,
   GAME_LIGHTING_DRAW,
   KAI_REFLECTIVE_DRAW,
   COUNT,

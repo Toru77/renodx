@@ -22,7 +22,7 @@
 // M3.23: Reflection Hit = Probe marches the front probe for an exact surface position, on or off screen, and takes the
 // world cache's colour there with the voxel radiance as fill; it falls back to the voxel ray while no probe is ready.
 // M3.23b: at that hit the probe's colour cube holds the exact lit screen colour of the surface, which replaces the world
-// cache's estimate where the screen has seen it.
+// cache's estimate where the screen has seen it, read at the mip chain level the surface's roughness footprint spans.
 
 #define WRV_GI_SH_NO_CBUFFER
 #include "../../include/mrt_normal.hlsli"
@@ -204,11 +204,24 @@ void main(uint2 tp : SV_DispatchThreadID)
 
   // M3.23b: at a probe hit the probe's colour cube holds the exact screen colour of the surface the trace hit, so it
   // replaces the world cache's cell-coloured estimate wherever the screen has seen that surface. It runs on this pass's
-  // single cache-point lookup, never twice.
+  // single cache-point lookup, never twice. M3.24a: the cube's mip chain is read at the LOD the surface's roughness
+  // footprint spans over the probe march distance (hit_distance for these results), the same footprint a Mirror SSR ray
+  // takes from the scene copy, so the SSR -> probe switch keeps its blur.
   float probe_colour_weight = 0.0;
   if (probe_result >= 2u && wrv_probe_trace.w >= 0.5f) {
+    const float half_angle = guide.x > 0.0 ? WrvReflectionHalfAngle(guide.x) : 0.0;
+    const float footprint_texels = 2.0 * tan(half_angle) * hit_distance
+        / max(length(probe_hit - wrv_probe_front_centre.xyz) * wrv_probe_trace.z, 1e-6);
+    uint colour_w = 0u;
+    uint colour_h = 0u;
+    uint colour_faces = 0u;
+    uint colour_levels = 1u;
+    g_probe_colour.GetDimensions(0u, colour_w, colour_h, colour_faces, colour_levels);
+    const float lod = clamp(log2(max(footprint_texels, 1.0)) * max(wrv_probe_params.w, 0.0), 0.0,
+                            (float)max(colour_levels, 1u) - 1.0);
     float3 probe_colour = 0.0;
-    if (WrvProbeColour(probe_hit, g_probe_front, g_probe_colour, probe_colour, probe_colour_weight)) {
+    if (WrvProbeColour(probe_hit, g_probe_front, g_probe_colour, g_sky_sampler, lod, probe_colour,
+                       probe_colour_weight)) {
       radiance = lerp(radiance, probe_colour, saturate(probe_colour_weight));
     }
   }

@@ -15,8 +15,11 @@
 // M3.23 traces it: WrvTraceProbe marches the front cube from a reflecting surface like a screen-space trace, so a reflection
 // hit is the captured surface position on or off screen instead of a voxel-precise guess. M3.23b gives every probe a colour
 // cube of the same shape that holds the lit screen colour of the surface in each texel, so a hit reads the exact colour the
-// surface showed rather than a world-cache cell's estimate. The b9 WrvProbe block lives here because the capture, the seed,
-// the colour passes, the debug views and the trace all read the same rows.
+// surface showed rather than a world-cache cell's estimate. M3.24a gives that cube a mip chain: every coarser level is the
+// plain 2x2 box average of the level above, so the chain stays premultiplied (rgb 0 and alpha 0 where the screen never saw
+// the texel, alpha 1 where it did) and a lookup divides by alpha to recover the coverage-weighted colour a roughness
+// footprint covers. The b9 WrvProbe block lives here because the capture, the seed, the colour passes, the debug views and
+// the trace all read the same rows.
 
 #ifndef WRV_REFLECTION_PROBE_HLSLI
 #define WRV_REFLECTION_PROBE_HLSLI
@@ -27,7 +30,8 @@ cbuffer WrvProbe : register(b9)
 {
   float4 wrv_probe_front_centre;  // xyz cube centre, w = 1 when the front probe is valid
   float4 wrv_probe_back_centre;   // xyz cube centre, w = 1 while the back probe holds a fill
-  float4 wrv_probe_params;        // x range (m), y resolution (texels), z target probe (0 front, 1 back), w unused
+  float4 wrv_probe_params;        // x range (m), y resolution (texels), z target probe (0 front, 1 back), w probe
+                                  // roughness blur (mip LOD scale)
   float4 wrv_probe_trace;         // x trace steps, y base thickness (m), z texel angle (radians), w 1 = probe colour on
 };
 
@@ -164,7 +168,11 @@ void WrvProbeSample(float3 world, float3 centre, uint resolution, float range, T
 // neighbouring texels contributes its bilinear weight only when it holds a surface at the hit's distance (within that
 // texel's own shell) and the screen pass has seen it. `weight` is the summed bilinear weight, so a hit between unseen
 // texels reports nothing and the caller keeps whatever it had.
-bool WrvProbeColour(float3 hit, Texture2DArray<uint> depth, Texture2DArray<float4> colour, out float3 value, out float weight)
+// M3.24a: a positive `lod` then samples the colour cube's mip chain at the hit's own plane coordinate and divides by the
+// stored alpha, which is the coverage-weighted colour of the roughness footprint SSR would blur to. A coarse texel nothing
+// has covered keeps the mip-0 value, so an unseen region never reads as black.
+bool WrvProbeColour(float3 hit, Texture2DArray<uint> depth, Texture2DArray<float4> colour, SamplerState colour_sampler,
+                    float lod, out float3 value, out float weight)
 {
   value = 0.0;
   weight = 0.0;
@@ -203,6 +211,10 @@ bool WrvProbeColour(float3 hit, Texture2DArray<uint> depth, Texture2DArray<float
   if (weight_sum <= 0.0) return false;
   value = sum / weight_sum;
   weight = weight_sum;
+  if (lod > 0.0) {
+    const float4 filtered = colour.SampleLevel(colour_sampler, float3(plane * 0.5 + 0.5, (float)face), lod);
+    if (filtered.a > 1e-4) value = filtered.rgb / filtered.a;
+  }
   return true;
 }
 

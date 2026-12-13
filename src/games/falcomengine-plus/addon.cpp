@@ -21487,6 +21487,22 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       },
   });
   settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeBlur",
+      .binding = &falcom_wrv::g_refl_probe_blur,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Probe Roughness Blur",
+      .section = "WRV Reflections",
+      .tooltip = "Blurs probe-coloured reflections by surface roughness and hit distance exactly as SSR Roughness Blur "
+                 "does for screen-space hits, so equal values match at the SSR to probe switch. 0 keeps them sharp.",
+      .min = 0.f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflProbeResolution",
       .binding = &falcom_wrv::g_refl_probe_resolution,
       .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -21495,7 +21511,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .section = "WRV Reflections",
       .tooltip = "Texels per cube face. Memory counts both probes; a resolution change rebuilds them and starts a fresh "
                  "fill.",
-      .labels = {"256 (9 MB)", "512 (36 MB)", "1024 (144 MB)"},
+      .labels = {"256 (11 MB)", "512 (45 MB)", "1024 (180 MB)"},
       .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
         return wrv_visible() && wrv_refl_probe_row_enabled();
       },
