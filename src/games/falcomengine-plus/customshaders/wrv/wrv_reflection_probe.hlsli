@@ -18,8 +18,9 @@
 // surface showed rather than a world-cache cell's estimate. M3.24a gives that cube a mip chain: every coarser level is the
 // plain 2x2 box average of the level above, so the chain stays premultiplied (rgb 0 and alpha 0 where the screen never saw
 // the texel, alpha 1 where it did) and a lookup divides by alpha to recover the coverage-weighted colour a roughness
-// footprint covers. The b9 WrvProbe block lives here because the capture, the seed, the colour passes, the debug views and
-// the trace all read the same rows.
+// footprint covers. M3.24c reads that chain upward from a hit's footprint level where the hit's own texels carry no colour,
+// so an unseen hit takes the blurred colour of the surfaces around it instead of WRV's voxel radiance. The b9 WrvProbe
+// block lives here because the capture, the seed, the colour passes, the debug views and the trace all read the same rows.
 
 #ifndef WRV_REFLECTION_PROBE_HLSLI
 #define WRV_REFLECTION_PROBE_HLSLI
@@ -216,6 +217,36 @@ bool WrvProbeColour(float3 hit, Texture2DArray<uint> depth, Texture2DArray<float
     if (filtered.a > 1e-4) value = filtered.rgb / filtered.a;
   }
   return true;
+}
+
+// M3.24c: the fill for a probe hit whose surface the colour cube has not seen. It walks the mip chain from the hit's
+// footprint level upward and returns the first level with coverage, so an unseen hit takes the blurred colour of the
+// nearby surfaces the screen has seen and its brightness comes from the screen instead of WRV's own voxel lighting.
+// Every level is the premultiplied box average of the one above, so the stored alpha is the covered share and dividing by
+// it recovers that coverage-weighted colour. Returns false when no level holds any coverage.
+bool WrvProbeColourFill(float3 hit, Texture2DArray<float4> colour, SamplerState colour_sampler, float start_lod,
+                        out float3 value)
+{
+  value = 0.0;
+  const uint resolution = (uint)round(wrv_probe_params.y);
+  if (wrv_probe_front_centre.w < 0.5 || resolution == 0u) return false;
+  uint face = 0u;
+  float2 plane = 0.0;
+  WrvProbePlaneFromDirection(hit - wrv_probe_front_centre.xyz, face, plane);
+  uint colour_w = 0u;
+  uint colour_h = 0u;
+  uint colour_faces = 0u;
+  uint colour_levels = 1u;
+  colour.GetDimensions(0u, colour_w, colour_h, colour_faces, colour_levels);
+  [loop]
+  for (uint level = max((uint)ceil(start_lod), 1u); level < colour_levels; ++level) {
+    const float4 sampled = colour.SampleLevel(colour_sampler, float3(plane * 0.5 + 0.5, (float)face), (float)level);
+    if (sampled.a > 0.01) {
+      value = sampled.rgb / sampled.a;
+      return true;
+    }
+  }
+  return false;
 }
 
 static const uint kWrvProbeTraceBisections = 6u;

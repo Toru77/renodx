@@ -20,11 +20,10 @@
 //
 // Inputs: t0 water SSR layer depth, t1 water SSR layer mrt0 (normal + water mask), t2 water roughness source (Kai mrt1,
 // Sora 1st mrt2; unused by Sora 2nd), t3 depth pyramid, t4 scene colour, t5 motion, t7 resolved sky, t8 the lighting
-// draw's environment cube (optional, last miss fallback), t9 IS-FAST noise, t10..t15 face radiance, t16 the world-space
-// hash cache entries (optional), t17 the front reflection probe's depth cube, t18 its colour cube, b0 cb_scene,
-// b9 WrvProbe, b10 WrvReflection (refl_trace.z intensity, refl_trace.w roughness mode, refl_fallback.z custom roughness,
-// refl_apply.w confidence, refl_ssr_flags.z bit3 ray mode random), b11 WrvClipmap, b12 WrvPass. s0 face sampler, s1 linear,
-// s2 point.
+// draw's environment cube (optional, last miss fallback), t9 IS-FAST noise, t16 the world-space hash cache entries
+// (optional), t17 the front reflection probe's depth cube, t18 its colour cube, b0 cb_scene, b9 WrvProbe, b10 WrvReflection
+// (refl_trace.z intensity, refl_trace.w roughness mode, refl_fallback.z custom roughness, refl_apply.w confidence,
+// refl_ssr_flags.z bit3 ray mode random), b11 WrvClipmap, b12 WrvPass. s1 linear, s2 point.
 // Outputs: u0 rgb radiance + coverage.
 
 #define WRV_GI_SH_NO_CBUFFER
@@ -48,7 +47,6 @@ Texture2DArray<uint> g_probe_front : register(t17);
 Texture2DArray<float4> g_probe_colour : register(t18);
 RWTexture2D<float4> g_water_result : register(u0);
 
-SamplerState g_face_sampler : register(s0);
 SamplerState g_linear_sampler : register(s1);
 SamplerState g_point_sampler : register(s2);
 
@@ -164,8 +162,8 @@ void main(uint2 p : SV_DispatchThreadID)
     // M3.24b: the same probe trace the surface pass runs, with water's own roughness and reflection direction. It applies
     // the world-cache colour itself, so this pass never repeats the lookup.
     const WrvReflectionResult reflection =
-        WrvTraceReflection(position, normal, reflection_dir, water_roughness, camera, g_face_sampler, g_probe_front,
-                           g_probe_colour, g_sky, g_env_cube, g_linear_sampler, g_refl_world_cache);
+        WrvTraceReflection(position, normal, reflection_dir, water_roughness, camera, g_probe_front, g_probe_colour,
+                           g_sky, g_env_cube, g_linear_sampler, g_refl_world_cache);
     radiance = reflection.radiance;
     // With no environment cube cached yet the cb is Sky-only, and the trace fills the sky in proportion to its confidence.
     // Where the capture has not seen that direction the miss would stay black, so water takes the raw sky value there

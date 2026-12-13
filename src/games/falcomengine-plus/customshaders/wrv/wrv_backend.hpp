@@ -5030,15 +5030,12 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
         state.probe_colour_srv[0], ssr_ready ? state.ssr_result.srv : nullptr,
         ssr_ready ? state.ssr_distance.srv : nullptr, cache_bound ? state.refl_cache_srv : nullptr,
         state.probe_srv[0]};
-    std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
-                                                      state.face_srv[3], state.face_srv[4], state.face_srv[5]};
     std::array<ID3D11UnorderedAccessView*, 4> uavs = {state.refl_trace_uav, state.refl_trace_distance_uav,
                                                       state.refl_source.uav, state.refl_cache_debug.uav};
-    std::array<ID3D11SamplerState*, 3> samplers = {state.face_sampler, state.linear_sampler, state.point_sampler};
+    std::array<ID3D11SamplerState*, 3> samplers = {nullptr, state.linear_sampler, state.point_sampler};
     std::array<ID3D11Buffer*, 1> probe_cb = {state.probe_cb};
     context->CSSetConstantBuffers(9u, 1u, probe_cb.data());
     context->CSSetShaderResources(0u, 10u, srvs.data());
-    context->CSSetShaderResources(10u, 6u, faces.data());
     context->CSSetSamplers(0u, 3u, samplers.data());
     context->CSSetShader(state.refl_trace_cs, nullptr, 0u);
     context->CSSetUnorderedAccessViews(0u, 4u, uavs.data(), nullptr);
@@ -5049,7 +5046,6 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     context->CSSetSamplers(0u, 3u, kNullSamplers);
     context->CSSetConstantBuffers(9u, 1u, kNullCbs);
     context->CSSetShaderResources(0u, 10u, kNullSrvs);
-    context->CSSetShaderResources(10u, 6u, kNullSrvs);
   }
 
   // M3.3 AMD reflection denoiser: spatial -> temporal -> optional blur, all at trace resolution where AMD runs them.
@@ -6559,9 +6555,9 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   }
 
   // Water trace: t0 depth, t1 mrt0, t2 roughness source, t3 pyramid, t4 scene colour, t5 motion, t7 sky, t8 the cached
-  // environment cube (water's last miss fallback), t9 IS-FAST, t10..t15 face radiance, t16 the world-cache entries,
-  // t17/t18 the front reflection probe's depth and colour cubes the shared probe trace marches. b9 carries that probe's
-  // constants; a null buffer reads zero, which selects "unavailable" and sends the texel to the miss fallback.
+  // environment cube (water's last miss fallback), t9 IS-FAST, t16 the world-cache entries, t17/t18 the front reflection
+  // probe's depth and colour cubes the shared probe trace marches. b9 carries that probe's constants; a null buffer reads
+  // zero, which selects "unavailable" and sends the texel to the miss fallback.
   {
     std::array<ID3D11ShaderResourceView*, 10> srvs = {
         depth,
@@ -6575,16 +6571,13 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
         env_cube,
         NativeView(temporal.isfast_noise),
     };
-    std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
-                                                      state.face_srv[3], state.face_srv[4], state.face_srv[5]};
     // t16 world cache (optional), then the M3.24b probe pair every reflection now needs.
     std::array<ID3D11ShaderResourceView*, 3> refl_tail = {
         cache_bound ? state.refl_cache_srv : nullptr, state.probe_srv[0], state.probe_colour_srv[0]};
-    std::array<ID3D11SamplerState*, 3> samplers = {state.face_sampler, state.linear_sampler, state.point_sampler};
+    std::array<ID3D11SamplerState*, 3> samplers = {nullptr, state.linear_sampler, state.point_sampler};
     std::array<ID3D11Buffer*, 1> probe_cb = {state.probe_cb};
     context->CSSetConstantBuffers(9u, 1u, probe_cb.data());
     context->CSSetShaderResources(0u, 10u, srvs.data());
-    context->CSSetShaderResources(10u, 6u, faces.data());
     context->CSSetShaderResources(16u, 3u, refl_tail.data());
     context->CSSetSamplers(0u, 3u, samplers.data());
     context->CSSetShader(state.water_trace_cs, nullptr, 0u);
@@ -6592,7 +6585,6 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     context->Dispatch(CeilDiv(depth_desc.Width, 8u), CeilDiv(depth_desc.Height, 8u), 1u);
     context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
     context->CSSetShaderResources(0u, 10u, kNullSrvs);
-    context->CSSetShaderResources(10u, 6u, kNullSrvs);
     context->CSSetShaderResources(16u, 3u, kNullSrvs);
     context->CSSetConstantBuffers(9u, 1u, kNullCbs);
     std::array<ID3D11SamplerState*, 3> null_samplers = {nullptr, nullptr, nullptr};

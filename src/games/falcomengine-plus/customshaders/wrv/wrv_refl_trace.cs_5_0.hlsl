@@ -13,15 +13,17 @@
 //
 // Inputs: t0 guide, t1 depth, t2 mrt0, t3 resolved sky (optional), t4 environment cube (optional), t5 front probe colour,
 // t6 screen-space result and confidence, t7 screen-space hit distance, t8 the world-space hash cache entries (optional),
-// t9 the front reflection probe (optional), t10..t15 face radiance, b0 cb_scene, b9 WrvProbe, b10 WrvReflection,
-// b11 WrvClipmap, b12 WrvPass. s0 face sampler, s1 linear clamp.
+// t9 the front reflection probe (optional), b0 cb_scene, b9 WrvProbe, b10 WrvReflection, b11 WrvClipmap, b12 WrvPass.
+// s1 linear clamp.
 // Outputs: u0 rgb radiance + coverage, u1 hit distance, u2 (screen-space weight, probe hit, cache weight, probe result
 // code / 6) for the debug views, u3 (world-cache lookup radiance, lookup weight) for the Reflection Cache debug view.
 //
 // M3.23: the probe marches the front probe for an exact surface position, on or off screen, and takes the world cache's
-// colour there with the voxel radiance as fill; with no valid front probe the trace takes the miss fallback instead.
+// colour there; with no valid front probe the trace takes the miss fallback instead.
 // M3.23b: at that hit the probe's colour cube holds the exact lit screen colour of the surface, which replaces the world
 // cache's estimate where the screen has seen it, read at the mip chain level the surface's roughness footprint spans.
+// M3.24c: where the hit's own texels have no colour, its fill is that same mip chain read upward instead of the voxel
+// radiance, so its brightness comes from the screen; only a region no level has seen falls back to the sky or env cube.
 
 #define WRV_GI_SH_NO_CBUFFER
 #include "../../include/mrt_normal.hlsli"
@@ -45,7 +47,6 @@ RWTexture2D<float> g_refl_trace_distance : register(u1);
 RWTexture2D<float4> g_refl_source : register(u2);
 RWTexture2D<float4> g_refl_cache_debug : register(u3);
 
-SamplerState g_face_sampler : register(s0);
 SamplerState g_sky_sampler : register(s1);
 
 cbuffer cb_scene : register(b0)
@@ -156,22 +157,26 @@ void main(uint2 tp : SV_DispatchThreadID)
     // M3.24b: the probe is the only hit path, shared with water; it also runs the world-cache lookup and the probe colour
     // lerp, so this pass reads those two results instead of repeating them.
     const WrvReflectionResult reflection =
-        WrvTraceReflection(position, normal, reflection_dir, guide.x, camera, g_face_sampler, g_probe_front,
-                           g_probe_colour, g_sky, g_env_cube, g_sky_sampler, g_refl_world_cache);
+        WrvTraceReflection(position, normal, reflection_dir, guide.x, camera, g_probe_front, g_probe_colour, g_sky,
+                           g_env_cube, g_sky_sampler, g_refl_world_cache);
     radiance = reflection.radiance;
     occlusion = reflection.occlusion;
     hit_distance = reflection.hit_distance;
     hit = reflection.hit;
     cache_radiance = reflection.cache_radiance;
     cache_weight = reflection.cache_weight;
-    // M3.23b: 0 when the trace did not run the probe, else the colour-aware result / 6: 1 miss, 2 thick hit, 3 hit coloured
-    // by the voxel fill, 4 by the world cache, 5 by the probe colour (which wins when it covers at least half the hit).
-    if (reflection.probe_result == 2u) {
-      probe_code = 2.0 / 6.0;
-    } else if (reflection.probe_result == 1u) {
+    // M3.23b/M3.24c: 0 when the trace did not run the probe, else the colour-aware result / 6: 1 miss, 3 the colour cube's
+    // mip fill, 4 the world cache, 5 the exact probe colour (which wins when it covers at least half the hit), 6 the miss
+    // fallback at a hit.
+    if (reflection.probe_result == 1u) {
       probe_code = 1.0 / 6.0;
-    } else if (reflection.probe_result == 3u) {
-      const uint colour_code = reflection.probe_colour_weight >= 0.5 ? 5u : (cache_weight >= 0.5 ? 4u : 3u);
+    } else if (reflection.probe_result >= 2u) {
+      uint colour_code = reflection.fill_source == 2u ? 6u : 3u;
+      if (reflection.probe_colour_weight >= 0.5) {
+        colour_code = 5u;
+      } else if (cache_weight >= 0.5) {
+        colour_code = 4u;
+      }
       probe_code = (float)colour_code / 6.0;
     }
   }

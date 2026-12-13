@@ -11,11 +11,12 @@
 //
 // M3.24b makes the reflection probe the only hit path, shared by surfaces and water so their blur and misses cannot
 // diverge: WrvTraceReflection marches the front probe for the exact surface position on or off screen, fills a hit from
-// the voxel face there, then recolours it from the world-space hash cache (M3.21) and the probe's colour cube (M3.23b,
+// the probe colour cube's mip chain where the screen has seen the surfaces around it (M3.24c) and from the miss fallback
+// where it has not, then recolours it from the world-space hash cache (M3.21) and the probe's colour cube (M3.23b,
 // blurred by M3.24a's mip chain). A miss or an unavailable probe takes the miss fallback.
 //
-// Requires wrv_common.hlsli (clipmap constants, aniso face sampling) and wrv_reflection_common.hlsli (b10 and the Falcom
-// angle mapping). The scene matrices are parameters because each caller declares its own cb_scene subset.
+// Requires wrv_common.hlsli (the clipmap constants the world-cache lookup reads) and wrv_reflection_common.hlsli (b10 and
+// the Falcom angle mapping). The scene matrices are parameters because each caller declares its own cb_scene subset.
 
 #ifndef WRV_REFLECTION_TRACE_HLSLI
 #define WRV_REFLECTION_TRACE_HLSLI
@@ -373,55 +374,76 @@ bool WrvWorldCacheLookup(float3 origin, float4 hit, float3 dir, float roughness_
 }
 
 // The reflection trace's outputs, so the surface pass can keep writing the same debug views: `hit` is 1 at a hit or thick
-// hit, `probe_result` is WrvTraceProbe's code (0 unavailable, 1 miss, 2 thick hit, 3 hit), and the cache and probe colour
-// fields describe which of the two colour sources coloured the hit.
+// hit, `probe_result` is WrvTraceProbe's code (0 unavailable, 1 miss, 2 thick hit, 3 hit), `fill_source` is where the hit's
+// colour came from before the cache and probe colour lookups (0 none or miss, 1 the colour cube's mip fill, 2 the miss
+// fallback), and the cache and probe colour fields describe which of the two later lookups coloured the hit.
 struct WrvReflectionResult {
   float3 radiance;
   float occlusion;
   float hit_distance;
   float hit;
   uint probe_result;
+  uint fill_source;
   float3 cache_radiance;
   float cache_weight;
   float probe_colour_weight;
 };
 
 // M3.24b probe reflection, the only hit path for surfaces and water: WrvTraceProbe marches the front probe for the exact
-// surface position on or off screen, so a hit or thick hit takes the voxel face there as its fill (occlusion 1, the march
-// distance as the hit distance, the hit point as the cache point) and a miss or an unavailable probe takes the M3.1 miss
-// fallback. The world-space cache then recolours the hit position, and M3.24a's probe colour cube replaces that estimate
-// with the screen's own colour at the mip the surface's roughness footprint spans. Both callers read this one expression,
-// so the surface and water blur cannot diverge.
+// surface position on or off screen, so a hit or thick hit is filled from the probe colour cube's mip chain at the LOD its
+// roughness footprint spans (M3.24c), or from the M3.1 miss fallback where no level of that chain has coverage, and a miss
+// or an unavailable probe takes the fallback outright. The world-space cache then recolours the hit position, and M3.23b's
+// probe colour lookup replaces that estimate with the screen's own colour at the same LOD. Both callers read this one
+// expression, so the surface and water blur cannot diverge.
 WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 reflection_dir, float tuned_roughness,
-                                       float3 camera, SamplerState face_sampler,
-                                       Texture2DArray<uint> probe_front, Texture2DArray<float4> probe_colour,
-                                       Texture2D<float4> sky, TextureCube<float4> env_cube,
-                                       SamplerState sky_sampler, StructuredBuffer<uint4> cache_entries) {
+                                       float3 camera, Texture2DArray<uint> probe_front,
+                                       Texture2DArray<float4> probe_colour, Texture2D<float4> sky,
+                                       TextureCube<float4> env_cube, SamplerState sky_sampler,
+                                       StructuredBuffer<uint4> cache_entries) {
   WrvReflectionResult result;
   result.radiance = 0.0;
   result.occlusion = 0.0;
   result.hit_distance = 0.0;
   result.hit = 0.0;
   result.probe_result = 0u;
+  result.fill_source = 0u;
   result.cache_radiance = 0.0;
   result.cache_weight = 0.0;
   result.probe_colour_weight = 0.0;
 
   float3 probe_hit = 0.0;
   float probe_distance = 0.0;
+  float probe_lod = 0.0;
   result.probe_result = WrvTraceProbe(position, normal, reflection_dir, probe_front, probe_hit, probe_distance);
   if (result.probe_result >= 2u) {
-    // Hit or thick hit: the exact position names the surface, so the voxel face there is only the fill the world cache
-    // and the probe colour refine below, and the march distance is the hit distance the denoiser reprojects with.
-    uint cascade = 0u;
-    bool in_bounds = false;
-    const float footprint =
-        max(wrv_cascade_voxel_size[0].x, 2.0 * tan(WrvReflectionRoughnessHalfAngle(tuned_roughness)) * probe_distance);
-    result.radiance = WrvSampleAnisoFaces(probe_hit, reflection_dir, footprint, 1.0, face_sampler, cascade,
-                                          in_bounds).rgb;
-    result.occlusion = 1.0;
+    // Hit or thick hit: the exact position names the surface, the march distance is the hit distance the denoiser
+    // reprojects with, and the colour is the probe's colour at the footprint this surface's roughness spans. That LOD is
+    // the same one the exact probe colour lookup below takes, so it is computed once here.
+    const bool probe_colour_on = wrv_probe_trace.w >= 0.5f;
+    if (probe_colour_on) {
+      const float half_angle = tuned_roughness > 0.0 ? WrvReflectionHalfAngle(tuned_roughness) : 0.0;
+      const float footprint_texels = 2.0 * tan(half_angle) * probe_distance
+          / max(length(probe_hit - wrv_probe_front_centre.xyz) * wrv_probe_trace.z, 1e-6);
+      uint colour_w = 0u;
+      uint colour_h = 0u;
+      uint colour_faces = 0u;
+      uint colour_levels = 1u;
+      probe_colour.GetDimensions(0u, colour_w, colour_h, colour_faces, colour_levels);
+      probe_lod = clamp(log2(max(footprint_texels, 1.0)) * max(wrv_probe_params.w, 0.0), 0.0,
+                        (float)max(colour_levels, 1u) - 1.0);
+    }
     result.hit_distance = probe_distance;
     result.hit = 1.0;
+    float3 fill = 0.0;
+    if (probe_colour_on && WrvProbeColourFill(probe_hit, probe_colour, sky_sampler, probe_lod, fill)) {
+      result.radiance = fill;
+      result.occlusion = 1.0;
+      result.fill_source = 1u;
+    } else {
+      WrvReflectionMissFallback(reflection_dir, tuned_roughness, sky, env_cube, sky_sampler, result.radiance,
+                                result.occlusion);
+      result.fill_source = 2u;
+    }
   } else {
     WrvReflectionMissFallback(reflection_dir, tuned_roughness, sky, env_cube, sky_sampler, result.radiance,
                               result.occlusion);
@@ -441,18 +463,8 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
   // chain is read at the LOD the surface's roughness footprint spans over the probe march distance, the same footprint a
   // Mirror SSR ray takes from the scene copy, so the SSR -> probe switch keeps its blur.
   if (result.probe_result >= 2u && wrv_probe_trace.w >= 0.5f) {
-    const float half_angle = tuned_roughness > 0.0 ? WrvReflectionHalfAngle(tuned_roughness) : 0.0;
-    const float footprint_texels = 2.0 * tan(half_angle) * result.hit_distance
-        / max(length(probe_hit - wrv_probe_front_centre.xyz) * wrv_probe_trace.z, 1e-6);
-    uint colour_w = 0u;
-    uint colour_h = 0u;
-    uint colour_faces = 0u;
-    uint colour_levels = 1u;
-    probe_colour.GetDimensions(0u, colour_w, colour_h, colour_faces, colour_levels);
-    const float lod = clamp(log2(max(footprint_texels, 1.0)) * max(wrv_probe_params.w, 0.0), 0.0,
-                            (float)max(colour_levels, 1u) - 1.0);
     float3 probe_value = 0.0;
-    if (WrvProbeColour(probe_hit, probe_front, probe_colour, sky_sampler, lod, probe_value,
+    if (WrvProbeColour(probe_hit, probe_front, probe_colour, sky_sampler, probe_lod, probe_value,
                        result.probe_colour_weight)) {
       result.radiance = lerp(result.radiance, probe_value, saturate(result.probe_colour_weight));
     }

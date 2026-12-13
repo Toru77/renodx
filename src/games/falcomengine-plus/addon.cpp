@@ -21316,7 +21316,8 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .section = "WRV Reflections",
       .tooltip = "Captures the static scene around the camera into a six-face depth cube by replaying the game's static "
                  "draws. It is the only reflection hit path: off means screen-space reflections plus the miss fallback, "
-                 "and the Probe Coverage, Probe Panorama and Probe Trace debug views show the cube.",
+                 "and the Probe Coverage, Probe Panorama and Probe Trace debug views show the cube and where each hit "
+                 "took its colour.",
       .labels = {"Off", "On"},
       .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
         return wrv_visible() && wrv_refl_row_enabled();

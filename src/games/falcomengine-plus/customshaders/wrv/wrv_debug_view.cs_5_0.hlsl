@@ -281,8 +281,9 @@ void main(uint2 p : SV_DispatchThreadID)
   }
 
   // M3.23 view 21 reads the same source split: SSR-covered pixels are grey, and the rest is coloured by the probe's
-  // colour-aware result code stored in its w. M3.23b: 5 probe colour, 4 world cache, 3 voxel fill, 2 thick hit, 1 miss,
-  // 0 unavailable. Outside the guide stays black, as in the source view.
+  // colour-aware result code stored in its w. M3.23b: 5 probe colour, 4 world cache, 3 the colour cube's mip fill (M3.24c,
+  // purple), 6 the miss fallback at a hit (orange), 2 thick hit, 1 miss, 0 unavailable. Outside the guide stays black, as
+  // in the source view.
   if (view == 21u) {
     uint source_w = 0u;
     uint source_h = 0u;
@@ -301,6 +302,8 @@ void main(uint2 p : SV_DispatchThreadID)
       } else if (code == 4u) {
         value = float3(0.1, 0.9, 1.0);
       } else if (code == 3u) {
+        value = float3(0.7, 0.3, 1.0);
+      } else if (code == 6u) {
         value = float3(1.0, 0.55, 0.1);
       } else if (code == 2u) {
         value = float3(1.0, 1.0, 0.15);
