@@ -13,11 +13,14 @@
 // M3.3 denoiser and the debug views.
 //
 // Inputs: t0 guide, t1 depth, t2 mrt0, t3 resolved sky (optional), t4 environment cube (optional), t6 screen-space result
-// and confidence, t7 screen-space hit distance, t8 the world-space hash cache entries (optional), t10..t15 face radiance,
-// b0 cb_scene, b10 WrvReflection, b11 WrvClipmap, b12 WrvPass.
+// and confidence, t7 screen-space hit distance, t8 the world-space hash cache entries (optional), t9 the front reflection
+// probe (optional), t10..t15 face radiance, b0 cb_scene, b9 WrvProbe, b10 WrvReflection, b11 WrvClipmap, b12 WrvPass.
 // s0 face sampler, s1 linear clamp.
-// Outputs: u0 rgb radiance + coverage, u1 hit distance, u2 (screen-space weight, cone occlusion, cache weight) for the
-// debug views, u3 (world-cache lookup radiance, lookup weight) for the Reflection Cache debug view.
+// Outputs: u0 rgb radiance + coverage, u1 hit distance, u2 (screen-space weight, cone occlusion, cache weight, probe result
+// code / 3) for the debug views, u3 (world-cache lookup radiance, lookup weight) for the Reflection Cache debug view.
+//
+// M3.23: Reflection Hit = Probe marches the front probe for an exact surface position, on or off screen, and takes the
+// world cache's colour there with the voxel radiance as fill; it falls back to the voxel ray while no probe is ready.
 
 #define WRV_GI_SH_NO_CBUFFER
 #include "../../include/mrt_normal.hlsli"
@@ -25,6 +28,7 @@
 #include "wrv_gi_sh_common.hlsli"
 #include "wrv_reflection_common.hlsli"
 #include "wrv_reflection_trace.hlsli"
+#include "wrv_reflection_probe.hlsli"
 
 Texture2D<float4> g_refl_guide : register(t0);
 Texture2D<float> g_depth : register(t1);
@@ -34,6 +38,7 @@ TextureCube<float4> g_env_cube : register(t4);
 Texture2D<float4> g_ssr_result : register(t6);
 Texture2D<float> g_ssr_distance : register(t7);
 StructuredBuffer<uint4> g_refl_world_cache : register(t8);
+Texture2DArray<uint> g_probe_front : register(t9);
 RWTexture2D<float4> g_refl_cone : register(u0);
 RWTexture2D<float> g_refl_cone_distance : register(u1);
 RWTexture2D<float4> g_refl_source : register(u2);
@@ -146,8 +151,35 @@ void main(uint2 tp : SV_DispatchThreadID)
   // M3.15: the cone's own hit point clear of the reflecting surface, with w = 1 when it exists and 0 when the cone
   // never left that surface.
   float4 cache_point = 0.0;
+  // M3.23: 0 when probe mode did not run the probe, else the probe result code / 3 for the Probe Trace debug view.
+  float probe_code = 0.0;
   if (ssr_weight < 0.99) {
-    if (refl_cache.w >= 0.5) {
+    const uint hit_mode = (uint)round(refl_cache.w);
+    if (hit_mode == 2u) {
+      float3 probe_hit = 0.0;
+      float probe_distance = 0.0;
+      const uint result = WrvTraceProbe(position, normal, reflection_dir, g_probe_front, probe_hit, probe_distance);
+      probe_code = (float)result / 3.0;
+      if (result >= 2u) {
+        // Hit or thick hit: the exact position names the surface, so the voxel face there is only the fill the world cache
+        // refines below, and the march distance is the hit distance the denoiser reprojects with.
+        uint cascade = 0u;
+        bool in_bounds = false;
+        const float footprint = max(wrv_cascade_voxel_size[0].x,
+                                    2.0 * tan(WrvReflectionRoughnessHalfAngle(guide.x)) * probe_distance);
+        radiance = WrvSampleAnisoFaces(probe_hit, reflection_dir, footprint, 1.0, g_face_sampler, cascade, in_bounds).rgb;
+        occlusion = 1.0;
+        hit_distance = probe_distance;
+        cone_hit = 1.0;
+        cache_point = float4(probe_hit, 1.0);
+      } else if (result == 1u) {
+        WrvReflectionMissFallback(reflection_dir, guide.x, g_sky, g_env_cube, g_sky_sampler, radiance, occlusion);
+      } else {
+        // No valid front probe yet: the voxel ray keeps reflections alive until one is ready.
+        WrvTraceReflectionRay(position, normal, reflection_dir, guide.x, g_face_sampler, g_sky, g_env_cube,
+                              g_sky_sampler, radiance, occlusion, hit_distance, cone_hit, cache_point);
+      }
+    } else if (hit_mode == 1u) {
       WrvTraceReflectionRay(position, normal, reflection_dir, guide.x, g_face_sampler, g_sky, g_env_cube,
                             g_sky_sampler, radiance, occlusion, hit_distance, cone_hit, cache_point);
     } else {
@@ -159,7 +191,7 @@ void main(uint2 tp : SV_DispatchThreadID)
   // M3.21: the ray or cone still decides where the reflection hits; the world-space hash cache supplies the lit colour
   // stored at that world position instead of the voxel grid, so the SSR -> cone switch keeps screen-detail colour off
   // screen. The lookup takes the roughness-only angle for its footprint, and reports the sampled colour for the
-  // Reflection Cache debug view.
+  // Reflection Cache debug view. M3.23's probe hit only supplies the position, so it runs this same lookup once.
   float3 cache_radiance = 0.0;
   float cache_weight = 0.0;
   if (WrvWorldCacheLookup(position, cache_point, reflection_dir, WrvReflectionRoughnessHalfAngle(guide.x), camera,
@@ -174,6 +206,6 @@ void main(uint2 tp : SV_DispatchThreadID)
 
   g_refl_cone[tp] = float4(WrvClampFp16(radiance), saturate(max(occlusion, ssr_weight)));
   g_refl_cone_distance[tp] = min(hit_distance, 65000.0);
-  g_refl_source[tp] = float4(ssr_weight, cone_hit, cache_weight, 0.0);
+  g_refl_source[tp] = float4(ssr_weight, cone_hit, cache_weight, probe_code);
   g_refl_cache_debug[tp] = float4(cache_radiance, cache_weight);
 }

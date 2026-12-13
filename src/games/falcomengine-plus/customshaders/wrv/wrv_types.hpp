@@ -63,7 +63,8 @@ enum class WrvDebugView : uint8_t {
   REFLECTION_CACHE = 18,
   PROBE_COVERAGE = 19,
   PROBE_PANORAMA = 20,
-  COUNT = 21,
+  PROBE_TRACE = 21,
+  COUNT = 22,
 };
 
 // M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade. Custom stores up to eight
@@ -188,21 +189,23 @@ struct alignas(16) WrvReflectionCb {
   float denoiser[4];      // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w SSR
                           // roughness blur
   float variance[4];      // x threshold, y variance-guided rays enabled, z previous variance mask valid, w unused
-  float cache[4];         // x world cache bound, y strength, z tolerance, w hit mode (0 cone, 1 voxel ray)
+  float cache[4];         // x world cache bound, y strength, z tolerance, w hit mode (0 cone, 1 voxel ray, 2 probe)
   uint32_t world_cache[4]; // x entry count, y frame index (compared against each entry's last-write frame)
 };
 static_assert(sizeof(WrvReflectionCb) == 272u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
 
-// b9 WrvProbe: the M3.22 reflection probe capture. front/back carry each cube's centre and, in w, whether that probe holds
-// usable data (a completed front, or the back fill in progress). params carries the capture range in meters, the face
-// resolution and the probe the capture writes to (0 front, 1 back). Mirrored by wrv_reflection_probe.hlsli and by the
-// runtime GS source string.
+// b9 WrvProbe: the M3.22 reflection probe capture and the M3.23 probe trace. front/back carry each cube's centre and, in
+// w, whether that probe holds usable data (a completed front, or the back fill in progress). params carries the capture
+// range in meters, the face resolution and the probe the capture writes to (0 front, 1 back); trace carries the probe
+// trace's step count and base thickness plus the texel angle one face texel covers, which the trace adds to the thickness.
+// Mirrored by wrv_reflection_probe.hlsli and by the runtime GS source string.
 struct alignas(16) WrvProbeCb {
   float front_centre[4];  // xyz, w = 1 when the front probe is valid
   float back_centre[4];   // xyz, w = 1 while the back probe holds a fill
   float params[4];        // x range (m), y resolution (texels), z target probe (0 front, 1 back), w unused
+  float trace[4];         // x trace steps, y base thickness (m), z texel angle (radians), w unused
 };
-static_assert(sizeof(WrvProbeCb) == 48u, "WrvProbeCb mirrors cbuffer WrvProbe at b9");
+static_assert(sizeof(WrvProbeCb) == 64u, "WrvProbeCb mirrors cbuffer WrvProbe at b9");
 
 // WrvShCb.flags.x bits. Mirrored by wrv_gi_sh_common.hlsli.
 inline constexpr uint32_t kWrvShFlagLumaL1 = 1u << 0u;
@@ -278,8 +281,9 @@ inline float g_refl_miss_fallback = 0.f;
 inline float g_refl_miss_strength = 1.f;
 // 0 Full, 1 Half, 2 Quarter.
 inline float g_refl_trace_resolution = 1.f;
-// M3.20 reflection hit: 0 integrates the M3.1 cone, 1 marches for a sharp hit point instead (default).
-inline float g_refl_hit_mode = 1.f;
+// M3.20 reflection hit: 0 integrates the M3.1 cone, 1 marches the clipmap for a sharp hit point, 2 marches the M3.22
+// reflection probe for an exact surface position (default) and falls back to 1 while no probe is ready.
+inline float g_refl_hit_mode = 2.f;
 inline float g_refl_max_steps = 64.f;
 inline float g_refl_step_scale = 1.f;
 inline float g_refl_start_offset = 1.5f;
@@ -334,12 +338,15 @@ inline float g_refl_water_roughness_value = 0.1f;
 inline float g_refl_water_confidence = 1.f;
 // M3.22 reflection probe: a camera-anchored depth cube of the static scene, captured by replaying the game's draws through
 // the voxelizer's geometry shader. Range is the cube's radius in meters; reanchor is how far the camera may travel from the
-// front probe's centre before a new cube is filled. Resolution is a 256/512/1024 texel index.
+// front probe's centre before a new cube is filled. Resolution is a 256/512/1024 texel index. M3.23 traces it for
+// reflection hits: steps is the march length and thickness the base shell around each captured surface.
 inline float g_refl_probe = 1.f;
 inline float g_refl_probe_resolution = 1.f;
-inline float g_refl_probe_range = 48.f;
+inline float g_refl_probe_range = 64.f;
 inline float g_refl_probe_reanchor = 2.f;
 inline float g_refl_probe_budget = 48.f;
+inline float g_refl_probe_steps = 48.f;
+inline float g_refl_probe_thickness = 0.10f;
 inline float g_char_gi_strength = 0.75f;
 // M2.7c character ambient replace: the estimated probe-ambient share a character colour loses before the bounce is added,
 // so characters only add the world's bounce and match the world around them. Host-resolved, so off means unchanged.
@@ -521,7 +528,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT
     "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume",
     "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility", "Sky Light", "Reflection Guide",
     "Reflection Cone Raw", "Reflection Final", "SSR Confidence", "Reflection Source", "Water Reflection",
-    "Reflection Cache", "Probe Coverage", "Probe Panorama"};
+    "Reflection Cache", "Probe Coverage", "Probe Panorama", "Probe Trace"};
 
 inline uint32_t RequestedQualityTier() {
   const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));

@@ -4,7 +4,7 @@
 //   Voxel Albedo, Voxel Normal, Cascade ID, Voxel Radiance, Aniso Mip, Raymarch Volume,
 //   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility, Sky Light, Reflection Guide, Reflection Cone Raw,
 //   Reflection Final, SSR Confidence, Reflection Source, Water Reflection, Reflection Cache, Probe Coverage,
-//   Probe Panorama.
+//   Probe Panorama, Probe Trace.
 // A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = decaying clipmap) and paints
 // the eight azimuth sectors, so real behind-camera voxel coverage is visible without any CPU readback.
 //
@@ -15,9 +15,9 @@
 //
 // Inputs: t0 tier, t1 normal, t3 depth, t4 screen radiance, t5 octant mask, t6 raw GI, t7 raw AO/sky openness,
 // t8 denoised GI, t9 denoised AO/sky, t10..t15 face radiance, t16 reflection guide, t17 reflection cone,
-// t18 reflection final, t19 reflection source (screen-space weight, cone hit, world-cache weight), t20 water reflection,
-// t21 per-pixel world-cache lookup (radiance, weight), t22 the front reflection probe, b0 cb_scene, b9 WrvProbe (probe
-// views only), b11 WrvClipmap, b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
+// t18 reflection final, t19 reflection source (screen-space weight, cone hit, world-cache weight, probe result code),
+// t20 water reflection, t21 per-pixel world-cache lookup (radiance, weight), t22 the front reflection probe, b0 cb_scene,
+// b9 WrvProbe (probe views only), b11 WrvClipmap, b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
 
 #include "wrv_common.hlsli"
 #include "wrv_reflection_probe.hlsli"
@@ -46,12 +46,7 @@ cbuffer cb_scene : register(b0)
   float4x4 viewProjInv_g : packoffset(c20);
 };
 
-cbuffer WrvProbe : register(b9)
-{
-  float4 wrv_probe_front_centre;  // xyz cube centre, w = 1 when the front probe is valid
-  float4 wrv_probe_back_centre;   // xyz cube centre, w = 1 when the back probe is valid
-  float4 wrv_probe_params;        // x range (m), y resolution, z target probe (0 front, 1 back)
-};
+// b9 WrvProbe is declared by wrv_reflection_probe.hlsli (included above).
 
 static const int kCompassSize = 96;
 static const int kCompassCenter = 48;
@@ -101,8 +96,9 @@ float3 WrvDebugCondition(float3 color, uint view)
     case 16u:
     case 19u:
     case 20u:
-      // Display-space data: albedo, normals, the AO/sky pair, the sky openness, the SSR weight and the source colours
-      // are already 0..1 values.
+    case 21u:
+      // Display-space data: albedo, normals, the AO/sky pair, the sky openness, the SSR weight, the source colours and
+      // the probe views are already 0..1 values.
       return saturate(color) * kWrvDebugHdrScale;
     case 3u:
       return pow(saturate(color), 2.2) * kWrvDebugHdrScale;
@@ -272,6 +268,37 @@ void main(uint2 p : SV_DispatchThreadID)
     return;
   }
 
+  // M3.23 view 21 reads the same source split: SSR-covered pixels are grey, and the rest is coloured by the probe result
+  // code stored in its w, with green or orange splitting a probe hit by whether the world cache or the voxel fill carried
+  // it. Outside the guide stays black, as in the source view.
+  if (view == 21u) {
+    uint source_w = 0u;
+    uint source_h = 0u;
+    g_wrv_refl_source.GetDimensions(source_w, source_h);
+    const float4 source =
+        source_w != 0u
+            ? g_wrv_refl_source.Load(int3(WrvDebugSourceTexel(p, uint2(width, height), uint2(source_w, source_h)), 0))
+            : float4(0.0, 0.0, 0.0, 0.0);
+    float3 value = 0.0;
+    if (g_wrv_refl_guide.Load(int3(p, 0)).z > 0.0) {
+      const uint code = (uint)round(source.w * 3.0);
+      if (source.x >= 0.5) {
+        value = 0.5;
+      } else if (code == 3u) {
+        value = source.z >= 0.5 ? float3(0.15, 1.0, 0.15) : float3(1.0, 0.55, 0.1);
+      } else if (code == 2u) {
+        value = float3(1.0, 1.0, 0.15);
+      } else if (code == 1u) {
+        value = float3(0.2, 0.4, 1.0);
+      } else {
+        value = float3(1.0, 0.15, 0.1);
+      }
+    }
+    const float3 debug_color = WrvDebugCondition(value, view);
+    g_wrv_debug[p] = float4(max(debug_color, 0.0), 1.0);
+    return;
+  }
+
   const float depth = g_depth.Load(int3(p, 0)).x;
   const bool sky = (wrv_pass_flags.y != 0u) ? (depth <= 0.0f) : (depth >= 1.0f);
   const float2 ndc = float2((float)p.x * 2.0 / (float)width - 1.0, 1.0 - (float)p.y * 2.0 / (float)height);
@@ -288,7 +315,8 @@ void main(uint2 p : SV_DispatchThreadID)
 
   // M3.22 views 19..20 read the front reflection probe: Coverage compares each pixel's own world point against it, and
   // Panorama shows the whole cube as an equirectangular image in world axes. With no valid front probe both are magenta.
-  if (view >= 19u) {
+  // The upper bound keeps view 21 out of this block, which has already painted its own result above.
+  if (view >= 19u && view < 21u) {
     const uint resolution = (uint)round(wrv_probe_params.y);
     const float range = wrv_probe_params.x;
     float3 probe_color = float3(1.0, 0.0, 1.0);

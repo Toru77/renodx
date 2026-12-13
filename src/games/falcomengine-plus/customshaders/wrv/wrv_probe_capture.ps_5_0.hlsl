@@ -8,18 +8,13 @@
 //
 // Inputs: the GS attributes (face, world position, normal), u0 the target probe's six faces, b9 WrvProbe (range, resolution
 // and the target probe the GS/PS write to).
+//
+// The b9 block is declared by wrv_reflection_probe.hlsli.
 
 #include "wrv_reflection_probe.hlsli"
 
 // The UAV sits at u1: a pixel shader's u0 shares the register namespace with its render-target output.
 RWTexture2DArray<uint> g_wrv_probe : register(u1);
-
-cbuffer WrvProbe : register(b9)
-{
-  float4 wrv_probe_front_centre;  // xyz cube centre, w = 1 when the front probe is valid
-  float4 wrv_probe_back_centre;   // xyz cube centre, w = 1 when the back probe is valid
-  float4 wrv_probe_params;        // x range (m), y resolution, z target probe (0 front, 1 back)
-};
 
 struct WrvProbeOutput
 {

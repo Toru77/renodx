@@ -8,18 +8,13 @@
 //
 // Inputs: t0 the front probe (six faces, 0xFFFFFFFF empty), b9 WrvProbe (both centres, range, resolution).
 // Outputs: u0 the back probe, written with InterlockedMin.
+//
+// The b9 block is declared by wrv_reflection_probe.hlsli.
 
 #include "wrv_reflection_probe.hlsli"
 
 Texture2DArray<uint> g_wrv_probe_front : register(t0);
 RWTexture2DArray<uint> g_wrv_probe_back : register(u0);
-
-cbuffer WrvProbe : register(b9)
-{
-  float4 wrv_probe_front_centre;  // xyz cube centre, w = 1 when the front probe is valid
-  float4 wrv_probe_back_centre;   // xyz cube centre, w = 1 when the back probe is valid
-  float4 wrv_probe_params;        // x range (m), y resolution, z target probe (0 front, 1 back)
-};
 
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID)

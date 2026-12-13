@@ -4700,7 +4700,7 @@ inline void FillReflectionSettings(WrvReflectionCb& cb) {
   cb.cache[0] = g_refl_cache >= 0.5f ? 1.f : 0.f;
   cb.cache[1] = std::clamp(g_refl_cache_strength, 0.f, 1.f);
   cb.cache[2] = std::clamp(g_refl_cache_tolerance, 0.25f, 4.f);
-  cb.cache[3] = g_refl_hit_mode >= 0.5f ? 1.f : 0.f;
+  cb.cache[3] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_hit_mode)), 0, 2));
 }
 
 // M3.1 reflections: guide -> cone -> resolve. Returns the full-resolution history colour the lighting shaders read at
@@ -4979,18 +4979,21 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   }
 
   // Cone: trace resolution. t3 is the remembered sky (optional), t4 the environment cube (optional), t6/t7 the
-  // screen-space hit pair this pass composites over, t8 the world-cache entries.
+  // screen-space hit pair this pass composites over, t8 the world-cache entries, t9 the M3.23 front probe the probe hit
+  // mode traces (optional). b9 carries that probe's constants; a null buffer reads zero, which selects "unavailable".
   {
-    std::array<ID3D11ShaderResourceView*, 9> srvs = {
+    std::array<ID3D11ShaderResourceView*, 10> srvs = {
         state.refl_guide_srv, inputs.depth, inputs.mrt0, state.sky_resolved.srv, inputs.env_cube, nullptr,
         ssr_ready ? state.ssr_result.srv : nullptr, ssr_ready ? state.ssr_distance.srv : nullptr,
-        cache_bound ? state.refl_cache_srv : nullptr};
+        cache_bound ? state.refl_cache_srv : nullptr, state.probe_srv[0]};
     std::array<ID3D11ShaderResourceView*, 6> faces = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                       state.face_srv[3], state.face_srv[4], state.face_srv[5]};
     std::array<ID3D11UnorderedAccessView*, 4> uavs = {state.refl_cone_uav, state.refl_cone_distance_uav,
                                                       state.refl_source.uav, state.refl_cache_debug.uav};
     std::array<ID3D11SamplerState*, 3> samplers = {state.face_sampler, state.linear_sampler, state.point_sampler};
-    context->CSSetShaderResources(0u, 9u, srvs.data());
+    std::array<ID3D11Buffer*, 1> probe_cb = {state.probe_cb};
+    context->CSSetConstantBuffers(9u, 1u, probe_cb.data());
+    context->CSSetShaderResources(0u, 10u, srvs.data());
     context->CSSetShaderResources(10u, 6u, faces.data());
     context->CSSetSamplers(0u, 3u, samplers.data());
     context->CSSetShader(state.refl_cone_cs, nullptr, 0u);
@@ -5000,7 +5003,8 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     PassEnd(context, profiler::WrvGpuRow::REFL_CONE);
     context->CSSetUnorderedAccessViews(0u, 4u, kNullUavs, nullptr);
     context->CSSetSamplers(0u, 3u, kNullSamplers);
-    context->CSSetShaderResources(0u, 9u, kNullSrvs);
+    context->CSSetConstantBuffers(9u, 1u, kNullCbs);
+    context->CSSetShaderResources(0u, 10u, kNullSrvs);
     context->CSSetShaderResources(10u, 6u, kNullSrvs);
   }
 
@@ -5242,10 +5246,10 @@ inline bool AdmitVoxelizerDraw(ID3D11DeviceContext* context) {
 
 // ---------------------------------------------------------------- reflection probe
 
-// M3.22: the probe is a consumer of the reflection tab, not of the reflection chain. M3.22 only shows it through its debug
-// views, so it may never hold WRV on and every failure below is reported as the probe's own reason instead.
+// M3.22: the probe is a consumer of the reflection tab, not of the reflection chain. M3.23 traces it for reflection hits
+// when Reflection Hit is Probe, and every failure below is reported as the probe's own reason instead.
 inline float ReflectionProbeRange() {
-  return std::clamp(std::isfinite(g_refl_probe_range) ? g_refl_probe_range : 48.f, 16.f, 128.f);
+  return std::clamp(std::isfinite(g_refl_probe_range) ? g_refl_probe_range : 64.f, 16.f, 128.f);
 }
 
 // Both probes and the dummy render target the replay rasterizes into. A shape change releases and rebuilds them, which the
@@ -5397,6 +5401,13 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
     cb.params[0] = state.probe_range;
     cb.params[1] = static_cast<float>(state.probe_resolution);
     cb.params[2] = static_cast<float>(state.probe_target);
+    // M3.23: the trace's own row. The texel angle is one face texel's footprint at unit distance, so the trace can turn a
+    // sample's distance into a thickness that covers the texel it actually landed in.
+    cb.trace[0] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_probe_steps)), 16, 128));
+    cb.trace[1] = std::clamp(g_refl_probe_thickness, 0.02f, 1.f);
+    cb.trace[2] = state.probe_resolution != 0u
+        ? (3.14159265358979323846f * 0.5f) / static_cast<float>(state.probe_resolution)
+        : 0.f;
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (state.probe_cb != nullptr
         && SUCCEEDED(context->Map(state.probe_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {

@@ -20970,12 +20970,13 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .key = "WrvReflHit",
       .binding = &falcom_wrv::g_refl_hit_mode,
       .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-      .default_value = 1.f,
+      .default_value = 2.f,
       .label = "Reflection Hit",
       .section = "WRV Reflections",
-      .tooltip = "What finds the reflection's hit: Voxel Ray marches for one sharp hit point in the clipmap, Cone "
+      .tooltip = "What finds the reflection's hit: Probe marches the reflection probe for an exact hit and falls back to "
+                 "Voxel Ray while no probe is ready, Voxel Ray marches for one sharp hit point in the clipmap, Cone "
                  "integrates the old Falcom-matched cone.",
-      .labels = {"Cone", "Voxel Ray"},
+      .labels = {"Cone", "Voxel Ray", "Probe"},
       .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
         return wrv_visible() && wrv_refl_row_enabled();
       },
@@ -21450,8 +21451,8 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
         return wrv_visible() && wrv_ssr_row_enabled();
       },
   });
-  // M3.22: the reflection probe. It captures the static scene around the camera for off-screen reflections; M3.22 only
-  // shows it through the two probe debug views.
+  // M3.22: the reflection probe. It captures the static scene around the camera for off-screen reflections; M3.23 traces it
+  // when Reflection Hit is Probe.
   settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflProbe",
       .binding = &falcom_wrv::g_refl_probe,
@@ -21460,7 +21461,8 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .label = "Reflection Probe",
       .section = "WRV Reflections",
       .tooltip = "Captures the static scene around the camera into a six-face depth cube by replaying the game's static "
-                 "draws. In this version only the Probe Coverage and Probe Panorama debug views read it.",
+                 "draws. It feeds reflections while Reflection Hit is Probe, and the Probe Coverage, Probe Panorama and "
+                 "Probe Trace debug views show it.",
       .labels = {"Off", "On"},
       .is_visible = [wrv_visible, wrv_refl_row_enabled]() {
         return wrv_visible() && wrv_refl_row_enabled();
@@ -21484,7 +21486,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .key = "WrvReflProbeRange",
       .binding = &falcom_wrv::g_refl_probe_range,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 48.f,
+      .default_value = 64.f,
       .label = "Probe Range",
       .section = "WRV Reflections",
       .tooltip = "Radius of the probe cube in meters. Geometry past it is not captured.",
@@ -21521,6 +21523,38 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .min = 8.f,
       .max = 256.f,
       .format = "%.0f",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeSteps",
+      .binding = &falcom_wrv::g_refl_probe_steps,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 48.f,
+      .label = "Probe Trace Steps",
+      .section = "WRV Reflections",
+      .tooltip = "March steps of the probe trace. Every count spans the whole probe, so more steps are finer and catch "
+                 "thinner geometry at more cost, and fewer are coarser and cheaper.",
+      .min = 16.f,
+      .max = 128.f,
+      .format = "%.0f",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeThickness",
+      .binding = &falcom_wrv::g_refl_probe_thickness,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.10f,
+      .label = "Probe Thickness",
+      .section = "WRV Reflections",
+      .tooltip = "Base thickness of the surface the probe trace marches against; the trace adds the texel footprint for "
+                 "slanted surfaces.",
+      .min = 0.02f,
+      .max = 1.f,
+      .format = "%.2f m",
       .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
         return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
       },
