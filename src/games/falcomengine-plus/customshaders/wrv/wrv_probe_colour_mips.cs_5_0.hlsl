@@ -1,9 +1,10 @@
 // wrv_probe_colour_mips.cs_5_0.hlsl - WRV M3.24a probe colour mip chain.
 //
 // One thread per destination texel of one mip, for all six faces. The probe colour cube stores premultiplied colour: rgb 0
-// and alpha 0 where the screen never saw the texel, alpha 1 where it did. A plain 2x2 box average of the level above
-// therefore keeps the chain premultiplied, and the lookup's division by alpha at a positive LOD is the coverage-weighted
-// colour of that footprint, which is what makes a rough probe reflection blur like the screen-space hit it replaces.
+// and alpha 0 where the screen never saw the texel, and rgb colour * alpha with alpha the coverage confidence the screen
+// pass ramps up over a few frames once it sees one (M3.24d). A plain 2x2 box average of the level above therefore keeps the
+// chain premultiplied, and the lookup's division by alpha at a positive LOD is the coverage-weighted colour of that
+// footprint, which is what makes a rough probe reflection blur like the screen-space hit it replaces.
 //
 // Inputs: t0 the source mip's SRV. Outputs: u0 the destination mip's UAV. Both sizes come from GetDimensions, so the pass
 // needs no constants and the backend only rebinds the pair between levels.

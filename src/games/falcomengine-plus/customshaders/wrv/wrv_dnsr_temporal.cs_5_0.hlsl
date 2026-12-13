@@ -33,7 +33,9 @@ THE SOFTWARE.
 // accumulation, and mixed by Temporal Strength. Temporal Clamp is a multiple of AMD's 2.2-sigma clamp width and Mirror
 // Sharpness removes a screen-space mirror's history at roughness 0 in SSR Ray Mirror mode; a probe-sourced pixel (M3.7,
 // the trace pass's hand-off weight) accumulates at every roughness, and with SSR Ray Random (M3.10) every SSR-sourced pixel
-// keeps its history because the ray itself is a random lobe sample that only the temporal average resolves.
+// keeps its history because the ray itself is a random lobe sample that only the temporal average resolves. M3.24d: on the
+// frames after a probe swap a probe-traced pixel takes its reprojected history unclamped and blends from it at the temporal
+// rate, so the old probe dissolves into the new one instead of being clamped away in the swap frame.
 //
 // AMD's WaveReadLaneFirst tile-mask read is a groupshared thread-0 broadcast. The temporal variance mask is the same
 // per-pixel bitfield AMD writes, combined with InterlockedOr in groupshared memory and stored for the next frame's
@@ -196,7 +198,12 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         const float3 aabb_offset = history_raw - aabb_center;
         const float3 aabb_normalized = abs(aabb_offset / aabb_extent);
         const float aabb_max_unit = max(max(aabb_normalized.x, aabb_normalized.y), aabb_normalized.z);
-        const float3 history = aabb_max_unit > 1.0 ? aabb_center + aabb_offset / aabb_max_unit : history_raw;
+        const float3 history_clamped =
+            aabb_max_unit > 1.0 ? aabb_center + aabb_offset / aabb_max_unit : history_raw;
+        // During a probe swap the old probe's reflection dissolves into the new one at the temporal rate instead of being
+        // clamped away, which would change every probe-traced reflection in one frame.
+        const float swap_transition = trace_sourced ? saturate(refl_denoise.w) : 0.0;
+        const float3 history = lerp(history_clamped, history_raw, swap_transition);
         const bool history_finite = all(isfinite(history));
         if (history_finite) {
           const float4 history_guide = g_history_guide.Load(int3(history_texel, 0));

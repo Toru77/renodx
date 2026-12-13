@@ -377,7 +377,8 @@ void main(uint2 p : SV_DispatchThreadID)
         WrvProbeTexelFromDirection(WrvProbePanoramaDirection(uv), resolution, face, texel);
         const uint word = g_wrv_probe_front.Load(int4((int2)texel, (int)face, 0));
         // View 20's texel: the captured normal shaded by distance. View 22 shows that at a quarter brightness where the
-        // colour cube holds geometry the screen never wrote, and the stored colour wherever it has.
+        // colour cube holds geometry the screen never wrote, and the stored colour wherever it has. M3.24d: the stored
+        // colour is premultiplied and its alpha is the coverage confidence, so the view un-premultiplies it.
         float3 depth_color = 0.0;
         if (word != kWrvProbeEmpty) {
           depth_color = (WrvProbeDecodeNormal(word) * 0.5 + 0.5)
@@ -389,7 +390,7 @@ void main(uint2 p : SV_DispatchThreadID)
           }
         } else if (word != kWrvProbeEmpty) {
           const float4 stored = g_wrv_probe_colour.Load(int4((int2)texel, (int)face, 0));
-          probe_color = stored.a > 0.0 ? stored.rgb : depth_color * 0.25;
+          probe_color = stored.a > 0.0 ? stored.rgb / stored.a : depth_color * 0.25;
         }
       }
     }

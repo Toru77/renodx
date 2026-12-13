@@ -83,6 +83,9 @@ inline constexpr uint32_t kProbeIndirectPerFrame = 16u;
 inline constexpr uint64_t kProbeFillMaxFrames = 90u;
 // M3.24a: a 1024-texel probe face has 11 mip levels, so the per-level colour views are sized for the largest probe.
 inline constexpr uint32_t kProbeColourMipLevels = 11u;
+// M3.24d: how long a probe swap cross-fades in the reflection denoiser (about a quarter second at 60 fps), so every probe
+// reflection does not change in the one frame the front cube is replaced.
+inline constexpr uint64_t kProbeSwapFadeFrames = 16u;
 
 struct WrvBackendState {
   uint32_t tier = 0u;
@@ -400,6 +403,8 @@ struct WrvBackendState {
   uint32_t probe_front_generation = 0u;
   uint32_t probe_back_generation = 0u;
   uint32_t probe_swaps = 0u;
+  // M3.24d: the frame the last swap happened on (max until one does), which the reflection denoiser fades the swap over.
+  uint64_t probe_swap_frame = std::numeric_limits<uint64_t>::max();
   uint32_t probe_target = 0u;
   uint64_t probe_bytes = 0u;
   std::string probe_reason = "off";
@@ -4882,6 +4887,14 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   cb.flags[2] = std::max(divisor, 1u);
   cb.flags[3] = ((effective_mode == 0u ? history_ok : (effective_mode == 1u ? dnsr_history_ok : false)) ? 1u : 0u);
   FillReflectionSettings(cb);
+  // M3.24d: a probe swap replaces the front cube in one frame, so the DNSR temporal pass dissolves the probe-traced
+  // history over kProbeSwapFadeFrames instead of letting its neighbourhood clamp cut it off. The Simple denoiser and the
+  // history-less water trace read 0.
+  cb.denoise[3] = 0.f;
+  if (g_refl_probe >= 0.5f && state.probe_front_valid && state.frame_index >= state.probe_swap_frame) {
+    const uint64_t frames_since_swap = std::min(state.frame_index - state.probe_swap_frame, kProbeSwapFadeFrames);
+    cb.denoise[3] = 1.f - static_cast<float>(frames_since_swap) / static_cast<float>(kProbeSwapFadeFrames);
+  }
   cb.miss[2] = static_cast<float>(state.refl_env_face);
   cb.miss[3] = static_cast<float>(state.refl_env_levels);
   cb.ssr[0] = ssr_ready ? 1u : 0u;
@@ -5641,6 +5654,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
           state.probe_fill_active = false;
           state.probe_target = 0u;
           state.probe_swaps += 1u;
+          state.probe_swap_frame = state.frame_index;
         }
       }
       state.probe_frame_captures = 0u;

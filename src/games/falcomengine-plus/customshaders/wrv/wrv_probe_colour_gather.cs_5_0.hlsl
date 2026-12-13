@@ -7,7 +7,8 @@
 //
 // Inputs: t0 the front (old) probe depth, t1 the front (old) probe colour, t2 the back probe depth, b9 WrvProbe (the old
 // front centre and the fill's back centre).
-// Outputs: u0 the back probe colour cube.
+// Outputs: u0 the back probe colour cube (the old front's premultiplied colour and its coverage confidence, carried over
+// unchanged).
 //
 // The b9 block is declared by wrv_reflection_probe.hlsli.
 
@@ -45,5 +46,5 @@ void main(uint3 tid : SV_DispatchThreadID)
   const float front_distance = length(offset);
   const float incidence = abs(dot(WrvProbeDecodeNormal(front_word), offset / max(front_distance, 1e-4)));
   if (abs(front_distance - WrvProbeDistance(front_word, range)) > WrvProbeThickness(front_distance, incidence)) return;
-  g_probe_back_colour[address] = float4(stored.rgb, 1.0);
+  g_probe_back_colour[address] = stored;
 }

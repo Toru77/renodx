@@ -18,7 +18,8 @@ cbuffer WrvReflection : register(b10)
   uint4 refl_dims;     // x trace_w, y trace_h, z full_w, w full_h
   uint4 refl_flags;    // x profile, y depth inverted, z trace divisor, w history valid
   float4 refl_miss;    // x miss fallback, y strength, z env cube face texels, w env cube mip count
-  float4 refl_denoise; // x temporal strength, y clamp sigma, z mirror sharpness, w unused
+  float4 refl_denoise; // x temporal strength, y clamp sigma, z mirror sharpness, w probe swap transition (1 on a swap,
+                       // fading to 0 over the fade frames)
   float4 refl_rough;   // x roughness scale, y roughness curve, z mirror threshold, w unused
   float4 refl_trace;   // x/y unused, z water intensity, w water roughness mode
   float4 refl_apply;   // x surfaces, y crystal, z planar mirrors, w water confidence

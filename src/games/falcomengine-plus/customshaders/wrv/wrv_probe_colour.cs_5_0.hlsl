@@ -3,13 +3,15 @@
 // One thread per front probe texel. A texel holds the nearest captured surface in its direction, so the colour that surface
 // shows on screen is the colour a reflection hit at that texel should read. The texel decodes to its world point, the point
 // is projected with this frame's camera and, where the pixel it lands on is the same surface, that pixel's lit HDR colour is
-// stored in the colour cube. A texel the camera cannot see this frame keeps what it had; alpha marks a texel the screen has
-// written at least once, so the lookup only trusts colour that came from a real surface.
+// stored in the colour cube. A texel the camera cannot see this frame keeps what it had. The cube stores premultiplied
+// colour: alpha is a coverage confidence that ramps in over a few frames the first time the screen sees a texel (M3.24d), so
+// a lookup divides by it and a newly seen texel fades in instead of jumping from the coarse fill to the exact colour.
 //
 // Inputs: t0 the tonemap's HDR colour, t1 the captured lighting depth, t2 mrt0, t3 the front probe depth, b0 cb_scene
 // (viewInv_g c4, viewProj_g c16, viewProjInv_g c20), b9 WrvProbe, b12 WrvPass (flags.y depth inverted, flags.z profile,
 // trace_state.z response float bits, trace_state.w bit 0 mrt0 available). s0 linear clamp.
-// Outputs: u0 the front probe colour cube (rgb lit colour, a 1 once the screen has seen it).
+// Outputs: u0 the front probe colour cube (premultiplied lit colour, a coverage confidence that ramps in over a few
+// frames).
 //
 // The b9 block is declared by wrv_reflection_probe.hlsli.
 //
@@ -28,6 +30,9 @@ Texture2DArray<uint> g_probe_depth : register(t3);
 RWTexture2DArray<float4> g_probe_colour : register(u0);
 
 SamplerState g_linear_sampler : register(s0);
+
+// M3.24d: coverage confidence a texel gains per frame it is seen, so a first-seen texel reaches full alpha in four frames.
+static const float kWrvProbeColourFadeIn = 0.25;
 
 cbuffer cb_scene : register(b0)
 {
@@ -86,8 +91,13 @@ void main(uint3 tid : SV_DispatchThreadID)
   colour *= min(1.0, kWrvReflCacheMaxValue / max(max(colour.r, max(colour.g, colour.b)), 1e-6));
   if (!all(isfinite(colour))) return;
 
-  // A texel seen again blends toward the new colour, as the world-cache entries do; one never seen takes it outright.
+  // A texel seen again blends toward the new colour, as the world-cache entries do; one never seen takes it outright. The
+  // stored colour is premultiplied, so the blend happens on the unpremultiplied colour. M3.24d: alpha is a coverage
+  // confidence that ramps in over about four frames instead of jumping to 1, so the lookup's division by alpha fades the
+  // exact colour in over the coarse mip fill.
   const float4 stored = g_probe_colour.Load(int3((int2)tid.xy, (int)tid.z));
   const float response = clamp(asfloat(wrv_trace_state.z), 0.05, 1.0);
-  g_probe_colour[uint3(tid.xy, tid.z)] = float4(stored.a > 0.0 ? lerp(stored.rgb, colour, response) : colour, 1.0);
+  const float3 blend = stored.a > 0.0 ? lerp(stored.rgb / stored.a, colour, response) : colour;
+  const float alpha = min(stored.a + kWrvProbeColourFadeIn, 1.0);
+  g_probe_colour[uint3(tid.xy, tid.z)] = float4(blend * alpha, alpha);
 }

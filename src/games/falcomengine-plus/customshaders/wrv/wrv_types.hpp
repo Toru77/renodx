@@ -177,7 +177,7 @@ struct alignas(16) WrvReflectionCb {
   uint32_t dims[4];       // x trace_w, y trace_h, z full_w, w full_h
   uint32_t flags[4];      // x profile, y depth inverted, z trace divisor, w history valid
   float miss[4];          // x miss fallback, y strength, z env cube face texels, w env cube mip count
-  float denoise[4];       // x temporal strength, y clamp sigma, z mirror sharpness, w unused
+  float denoise[4];       // x temporal strength, y clamp sigma, z mirror sharpness, w probe swap transition
   float roughness[4];     // x roughness scale, y roughness curve, z mirror threshold, w unused
   float trace[4];         // x/y unused, z water intensity, w water roughness mode
   float apply[4];         // x surfaces, y crystal, z planar mirrors, w water confidence
