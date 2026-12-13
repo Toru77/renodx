@@ -343,6 +343,13 @@ struct WrvBackendState {
   uint32_t refl_denoiser_mode = 0u;
   bool dnsr_ready = false;
 
+  // M3.24g probe thick-hit hole fill. A premultiplied coverage pyramid at the trace size: level 0 holds each texel's
+  // contributor weight and colour, the coarser levels box-average that pair, and the apply pass reads the finest level
+  // whose tap at a hole carries coverage. The whole-resource SRV lets one binding sample every level.
+  WrvPyramid refl_fill = {};
+  ID3D11ShaderResourceView* refl_fill_srv = nullptr;
+  uint32_t refl_fill_levels = 0u;
+
   // M3.4/M3.7 water reflections: the t52 image a water SSR draw reads for its water pixels, written at that draw's on_draw
   // from the draw's own depth/mrt at that layer's resolution (Kai's water layer is smaller than the screen). It is owned
   // by the reflection chain and released with it, and recreated when the layer size changes.
@@ -491,6 +498,11 @@ struct WrvBackendState {
   ID3D11ComputeShader* dnsr_blur_cs = nullptr;
   // M3.4 water trace.
   ID3D11ComputeShader* water_trace_cs = nullptr;
+  // M3.24g probe thick-hit hole fill. The apply pass loads and rewrites the RGBA16F trace through its UAV, so it is only
+  // created when typed UAV loads are available; the seed and mip passes never need them.
+  ID3D11ComputeShader* refl_fill_seed_cs = nullptr;
+  ID3D11ComputeShader* refl_fill_mips_cs = nullptr;
+  ID3D11ComputeShader* refl_fill_apply_cs = nullptr;
   // M3.21 world-cache write. Optional: a failure disables the cache, never WRV.
   ID3D11ComputeShader* refl_cache_write_cs = nullptr;
   ID3D11Buffer* reflection_cb = nullptr;
@@ -1285,6 +1297,10 @@ inline void ReleaseReflectionChain(WrvBackendState& state) {
   state.refl_ssr_active = false;
   // M3.3 denoiser targets and tile/variance masks.
   ReleaseWrvScreenTexture(state.dnsr_spatial);
+  // M3.24g hole fill pyramid; its bytes are part of refl_bytes, which the chain subtracted above.
+  ReleasePyramid(state.refl_fill);
+  ReleaseCom(state.refl_fill_srv);
+  state.refl_fill_levels = 0u;
   for (auto& slot : state.dnsr_history) ReleaseWrvScreenTexture(slot);
   for (auto& slot : state.dnsr_guide) ReleaseWrvScreenTexture(slot);
   ReleaseCom(state.dnsr_tile_mask_uav);
@@ -1388,6 +1404,9 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.dnsr_spatial_cs);
   ReleaseCom(state.dnsr_temporal_cs);
   ReleaseCom(state.dnsr_blur_cs);
+  ReleaseCom(state.refl_fill_seed_cs);
+  ReleaseCom(state.refl_fill_mips_cs);
+  ReleaseCom(state.refl_fill_apply_cs);
   ReleaseCom(state.water_trace_cs);
   ReleaseCom(state.refl_cache_write_cs);
   ReleaseCom(state.probe_seed_cs);
@@ -2026,6 +2045,25 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
       return false;
     }
   }
+  // M3.24g probe thick-hit hole fill. The seed and mip passes are required with the trace; the apply pass loads the trace
+  // through its RGBA16F UAV, so it stays optional and a missing capability only leaves the holes on the Miss Fallback.
+  if (state.refl_fill_seed_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_refl_fill_seed, &state.refl_fill_seed_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("refl_fill_seed_cs", result);
+      return false;
+    }
+  }
+  if (state.refl_fill_mips_cs == nullptr) {
+    const HRESULT result = CreateComputeShader(device, __wrv_refl_fill_mips, &state.refl_fill_mips_cs);
+    if (FAILED(result)) {
+      RecordInitFailure("refl_fill_mips_cs", result);
+      return false;
+    }
+  }
+  if (state.typed_uav_load && state.refl_fill_apply_cs == nullptr) {
+    CreateComputeShader(device, __wrv_refl_fill_apply, &state.refl_fill_apply_cs);
+  }
   if (state.hiz_cs == nullptr) {
     const HRESULT result = CreateComputeShader(device, __wrv_hiz, &state.hiz_cs);
     if (FAILED(result)) {
@@ -2542,6 +2580,20 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
   }
   state.dnsr_ready = dnsr_created;
 
+  // M3.24g: the probe thick-hit hole fill's premultiplied coverage pyramid, at the trace size with a full mip chain. The
+  // level count stops at the shared pyramid slot count, which still reaches a footprint wider than the screen at every trace
+  // size. A failure leaves the pyramid null and the fill simply does not run; reflections keep their other passes.
+  const uint32_t fill_levels =
+      std::clamp(1u + std::bit_width(std::max(trace_w, trace_h) - 1u), 1u, kWrvPyramidMaxLevels);
+  bool fill_created = CreatePyramid(device, trace_w, trace_h, fill_levels, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                    state.refl_fill)
+      && SUCCEEDED(device->CreateShaderResourceView(state.refl_fill.texture, nullptr, &state.refl_fill_srv));
+  if (!fill_created) {
+    ReleasePyramid(state.refl_fill);
+    ReleaseCom(state.refl_fill_srv);
+  }
+  state.refl_fill_levels = fill_created ? fill_levels : 0u;
+
   state.refl_w = trace_w;
   state.refl_h = trace_h;
   state.refl_history_index = 0u;
@@ -2551,6 +2603,10 @@ inline bool EnsureReflectionChain(ID3D11Device* device, ID3D11DeviceContext* con
       + static_cast<uint64_t>(trace_w) * trace_h * 8u
       + static_cast<uint64_t>(trace_w) * trace_h * 2u
       + static_cast<uint64_t>(state.screen_w) * state.screen_h * 8u * 4u;
+  if (fill_created) {
+    // RGBA16F premultiplied pyramid = 4/3 of one trace plane, like the Hi-Z pyramid above.
+    state.refl_bytes += static_cast<uint64_t>(trace_w) * trace_h * 8u * 4u / 3u;
+  }
   state.vram_bytes += state.refl_bytes;
   state.refl_ssr_bytes = dnsr_bytes;
   if (state.hiz_levels > 0u) {
@@ -5059,6 +5115,54 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     context->CSSetSamplers(0u, 3u, kNullSamplers);
     context->CSSetConstantBuffers(9u, 1u, kNullCbs);
     context->CSSetShaderResources(0u, 10u, kNullSrvs);
+  }
+
+  // M3.24g probe thick-hit hole fill: a thick hit means the probe cannot see that space, so its Miss Fallback is unrelated
+  // to the pixels around it and shows as a patch with a hard edge. The seed writes each trace texel's contributor weight
+  // (covered and not from a thick hit) with its premultiplied colour into level 0, the mip pass box-averages that pair, and
+  // the apply pass blends each hole toward the finest level that carries coverage around it. It runs before every denoiser,
+  // so the fill is filtered like the rest of the trace, and the hit flag, distance and debug source stay untouched.
+  if (state.refl_fill.texture != nullptr && state.refl_fill_srv != nullptr && state.refl_fill_seed_cs != nullptr
+      && state.refl_fill_mips_cs != nullptr && state.refl_fill_apply_cs != nullptr && g_refl_probe >= 0.5f
+      && g_refl_probe_hole_fill >= 0.5f) {
+    const uint32_t fill_groups_x = CeilDiv(state.refl_w, 8u);
+    const uint32_t fill_groups_y = CeilDiv(state.refl_h, 8u);
+    PassBegin(context, profiler::WrvGpuRow::REFL_HOLE_FILL);
+    {
+      std::array<ID3D11ShaderResourceView*, 4> srvs = {state.refl_guide_srv, inputs.depth, state.refl_trace_srv,
+                                                       state.refl_source.srv};
+      context->CSSetShaderResources(0u, 4u, srvs.data());
+      context->CSSetShader(state.refl_fill_seed_cs, nullptr, 0u);
+      context->CSSetUnorderedAccessViews(0u, 1u, &state.refl_fill.uav[0], nullptr);
+      context->Dispatch(fill_groups_x, fill_groups_y, 1u);
+      context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+      context->CSSetShaderResources(0u, 4u, kNullSrvs);
+    }
+    context->CSSetShader(state.refl_fill_mips_cs, nullptr, 0u);
+    for (uint32_t mip = 1u; mip < state.refl_fill_levels; ++mip) {
+      ID3D11ShaderResourceView* source = state.refl_fill.srv[mip - 1u];
+      ID3D11UnorderedAccessView* target = state.refl_fill.uav[mip];
+      const uint32_t mip_w = std::max(state.refl_w >> mip, 1u);
+      const uint32_t mip_h = std::max(state.refl_h >> mip, 1u);
+      context->CSSetShaderResources(0u, 1u, &source);
+      context->CSSetUnorderedAccessViews(0u, 1u, &target, nullptr);
+      context->Dispatch(CeilDiv(mip_w, 8u), CeilDiv(mip_h, 8u), 1u);
+      context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+      context->CSSetShaderResources(0u, 1u, kNullSrvs);
+    }
+    {
+      std::array<ID3D11ShaderResourceView*, 2> srvs = {state.refl_fill_srv, state.refl_source.srv};
+      ID3D11SamplerState* linear_sampler = state.linear_sampler;
+      context->CSSetShaderResources(0u, 2u, srvs.data());
+      context->CSSetSamplers(1u, 1u, &linear_sampler);
+      context->CSSetShader(state.refl_fill_apply_cs, nullptr, 0u);
+      context->CSSetUnorderedAccessViews(0u, 1u, &state.refl_trace_uav, nullptr);
+      context->Dispatch(fill_groups_x, fill_groups_y, 1u);
+      context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+      context->CSSetSamplers(1u, 1u, kNullSamplers);
+      context->CSSetShaderResources(0u, 2u, kNullSrvs);
+    }
+    PassEnd(context, profiler::WrvGpuRow::REFL_HOLE_FILL);
   }
 
   // M3.3 AMD reflection denoiser: spatial -> temporal -> optional blur, all at trace resolution where AMD runs them.

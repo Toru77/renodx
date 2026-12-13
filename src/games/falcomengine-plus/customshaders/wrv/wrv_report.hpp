@@ -1936,10 +1936,10 @@ inline void CopyReportToClipboard(const char* game) {
                         static_cast<double>(census.wrv_refl_cache_bytes) / (1024.0 * 1024.0));
     // M3.22: the reflection probe's shape, front centre and fill state, with the capture counters of the last frame.
     // M3.23 adds the trace's step count and base thickness; M3.23b the colour cube and its write; M3.24a the probe colour
-    // mip chain's blur scale.
+    // mip chain's blur scale; M3.24g the thick-hit hole fill.
     text += std::format("  probe={} reason={} res={} range={:.1f} centre=({:.2f},{:.2f},{:.2f}) state={} gen={} "
                         "fill_frames={} frame_captures={} frame_deferred={} frame_tris={} total_captures={} swaps={} "
-                        "steps={:.0f} thickness={:.2f} colour={} colour_reason={} blur={:.2f} vram_mb={:.2f}\n",
+                        "steps={:.0f} thickness={:.2f} colour={} colour_reason={} blur={:.2f} hole_fill={} vram_mb={:.2f}\n",
                         census.wrv_refl_probe_active ? "on" : "off", census.wrv_refl_probe_reason.c_str(),
                         census.wrv_refl_probe_resolution, census.wrv_refl_probe_range,
                         census.wrv_refl_probe_centre[0], census.wrv_refl_probe_centre[1],
@@ -1949,7 +1949,8 @@ inline void CopyReportToClipboard(const char* game) {
                         census.wrv_refl_probe_frame_triangles, census.wrv_refl_probe_total_captures,
                         census.wrv_refl_probe_swaps, g_refl_probe_steps, g_refl_probe_thickness,
                         census.wrv_refl_probe_colour ? "on" : "off", census.wrv_refl_probe_colour_reason.c_str(),
-                        g_refl_probe_blur, static_cast<double>(census.wrv_refl_probe_bytes) / (1024.0 * 1024.0));
+                        g_refl_probe_blur, g_refl_probe_hole_fill >= 0.5f ? "on" : "off",
+                        static_cast<double>(census.wrv_refl_probe_bytes) / (1024.0 * 1024.0));
     // M3.5: what the DynCube auto-skip leaves out while WRV owns both deferred cube classes, and the consumers that keep
     // the cube chain running.
     text += std::format("  dyncube: skipped for {} / still running for {}\n",

@@ -21446,6 +21446,21 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       },
   });
   settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeHoleFill",
+      .binding = &falcom_wrv::g_refl_probe_hole_fill,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Probe Hole Fill",
+      .section = "WRV Reflections",
+      .tooltip = "Thick probe hits (space the probe cannot see) are filled from the surrounding reflection instead of the "
+                 "Miss Fallback, so the spot takes the colour of the surfaces around it rather than the sky or the "
+                 "environment cube. Off restores the Miss Fallback.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflTemporalStrength",
       .binding = &falcom_wrv::g_refl_temporal_strength,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,

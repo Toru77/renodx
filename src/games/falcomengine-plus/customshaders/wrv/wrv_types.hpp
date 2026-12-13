@@ -344,6 +344,9 @@ inline float g_refl_probe_colour = 1.f;
 // M3.24a: how far a probe-coloured reflection blurs by the surface roughness and hit distance, as SSR Roughness Blur does
 // for a screen-space hit. 0 keeps the colour cube's sharpest mip; 1 matches SSR Roughness Blur at equal values.
 inline float g_refl_probe_blur = 1.f;
+// M3.24g: fills a thick probe hit (space the probe cannot see) from the reflection texels around it through a pull-push
+// pyramid instead of the Miss Fallback. Off restores the fallback.
+inline float g_refl_probe_hole_fill = 1.f;
 inline float g_char_gi_strength = 0.75f;
 // M2.7c character ambient replace: the estimated probe-ambient share a character colour loses before the bounce is added,
 // so characters only add the world's bounce and match the world around them. Host-resolved, so off means unchanged.
@@ -734,6 +737,7 @@ enum class WrvGpuRow : uint32_t {
   REFL_PROBE_COLOUR,
   REFL_PROBE_GATHER,
   REFL_PROBE_MIPS,
+  REFL_HOLE_FILL,
   GAME_LIGHTING_DRAW,
   KAI_REFLECTIVE_DRAW,
   COUNT,
