@@ -21,13 +21,14 @@
 // already provides.
 //
 // Inputs: t0 water SSR layer depth, t1 water SSR layer mrt0 (normal + water mask), t2 water roughness source (Kai mrt1,
-// Sora 1st mrt2; unused by Sora 2nd), t3 depth pyramid, t4 scene colour, t5 motion, t7 resolved sky, t8 the lighting
-// draw's environment cube (optional, last miss fallback), t9 IS-FAST noise, t16 the world-space hash cache entries
-// (optional), t17 the front reflection probe's depth cube, t18 its colour cube, b0 cb_scene, b9 WrvProbe, b10 WrvReflection
-// (refl_trace.x occluded hits mode, refl_trace.y water occluded fill mode 0/1/2, refl_trace.z intensity, refl_trace.w
-// roughness mode, refl_fallback.z custom roughness, refl_apply.w confidence, refl_ssr_flags.z bit3 ray mode random),
-// b11 WrvClipmap, b12 WrvPass (flags.x = the selected debug view, which the Water Source and Water SSR Reject views
-// read). s1 linear, s2 point.
+// Sora 1st mrt2; unused by Sora 2nd), t3 depth pyramid, t4 scene colour (or Kai's own water SSR colour texture, M3.24n),
+// t5 motion, t7 resolved sky, t8 the lighting draw's environment cube (optional, last miss fallback), t9 IS-FAST noise,
+// t16 the world-space hash cache entries (optional), t17 the front reflection probe's depth cube, t18 its colour cube,
+// b0 cb_scene, b9 WrvProbe, b10 WrvReflection (refl_trace.x occluded hits mode, refl_trace.y water occluded fill mode
+// 0/1/2, refl_trace.z intensity, refl_trace.w roughness mode, refl_fallback.z custom roughness, refl_apply.w confidence,
+// refl_ssr_flags.z bit1 IS-FAST/bits 2 current frame/bit 3 ray mode random/bit 4 water edge fade), b11 WrvClipmap, b12
+// WrvPass (flags.x = the selected debug view, which the Water Source and Water SSR Reject views read). s1 linear, s2
+// point.
 // Outputs: u0 rgb radiance + coverage, or the Water Source / Water SSR Reject debug colour with alpha 1; u1 water source
 // (M3.24h/M3.24m, RGBA8: x = ssr_weight, y = covered, z = hole, w = probe_code / 6) for the water hole fill, zero where
 // u0 is zero or debug.
@@ -90,6 +91,7 @@ cbuffer cb_scene : register(b0)
   float4x4 proj_g : packoffset(c8);
   float4x4 projInv_g : packoffset(c12);
   float4x4 viewProjInv_g : packoffset(c20);
+  float2 resolutionScaling_g : packoffset(c49);
 };
 
 [numthreads(8, 8, 1)]
@@ -189,9 +191,13 @@ void main(uint2 p : SV_DispatchThreadID)
     // M3.12: a Mirror ray has no lobe sample, so its water roughness becomes the footprint the hit is fetched with.
     const float footprint_half_angle =
         (mirror_ray && water_roughness > 0.0) ? WrvReflectionHalfAngle(water_roughness) : 0.0;
+    // M3.24n: the game's SSR samples its colour texture at resolutionScaling_g * hit uv; Kai applies the same scale to
+    // the water SSR colour texture (1 in Kai here), while surfaces and Sora keep the unscaled sample.
+    const float2 colour_uv_scale = kai ? resolutionScaling_g : float2(1.0, 1.0);
     WrvSsrHit trace = WrvSsrTraceHit(g_hiz, g_water_mrt0, g_scene, g_water_depth, g_motion, g_point_sampler,
                                      g_linear_sampler, screen_origin, uv, hit, screen_direction, full, mrt_dims,
-                                     projInv_g, viewProjInv_g, footprint_half_angle, exhausted, fill_mode == 2u);
+                                     projInv_g, viewProjInv_g, footprint_half_angle, exhausted, fill_mode == 2u,
+                                     colour_uv_scale);
     trace.continued = continued && trace.reject == 0u;
     // M3.7: the pyramid contains the water surface itself, so a hit on another water pixel returns last frame's water
     // colour instead of a reflection. The path tracer treats that hit as a miss (PtWaterSelfHit), and water follows it so
@@ -210,6 +216,11 @@ void main(uint2 p : SV_DispatchThreadID)
         ssr_continued = false;
         ssr_occluded = false;
       }
+    }
+    // M3.24n: fade water hits toward the screen edge with the game's SSR formula so the game's own rippled water shows
+    // through there.
+    if ((refl_ssr_flags.z & 16u) != 0u && hit_confidence > 0.0) {
+      hit_confidence *= saturate(1.0 - pow(2.0 * length(hit.xy - 0.5), 3.0));
     }
     ssr = float4(trace.radiance, hit_confidence);
     ssr_weight = WrvSsrHandoffWeight(uv, normal, view_dir, water_roughness, hit_confidence);

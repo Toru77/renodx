@@ -67,7 +67,7 @@
 
 namespace {
 
-static_assert(sizeof(ShaderInjectData) == 1864u);
+static_assert(sizeof(ShaderInjectData) == 1868u);
 static_assert(alignof(ShaderInjectData) == alignof(float));
 static_assert(offsetof(ShaderInjectData, cs_contact_local_light_clearance) == 80u);
 
@@ -540,6 +540,7 @@ ShaderInjectData shader_injection = {
     .wrv_ao_sky_weight = 0.35f,
     .wrv_max_reach_m = 0.f,
     .wrv_ao_foliage_value = 1.f,
+    .wrv_water_ripple = 0.f,
     // ShaderInjectData is pushed by sizeof, so a new float only needs to be appended here.
 };
 
@@ -10074,7 +10075,7 @@ static bool OnBeforeSoraSSR2Draw(reshade::api::command_list* cmd_list) {
   if (!pt_refl && dd->captured_ssr_depth_srv.handle && dd->captured_ssr_depth_live
       && dd->captured_ssr_mrt_srv.handle && dd->captured_ssr_mrt_live) {
     falcom_wrv::backend::OnWaterSsrDraw(cmd_list, dd->captured_ssr_depth_srv, dd->captured_ssr_mrt_srv,
-                                        reshade::api::resource_view{}, "sora2nd_ssr2");
+                                        reshade::api::resource_view{}, reshade::api::resource_view{}, "sora2nd_ssr2");
   }
   // Vanilla-ISFAST frame slice (exact frame_index % 64 mirror of the custom
   // march; -1 = noise unusable -> the shader falls back to hash behavior).
@@ -10211,7 +10212,7 @@ static bool OnBeforeSora1stSSRDraw(reshade::api::command_list* cmd_list) {
     context->PSGetShaderResources(3u, 1u, &mrt2);
     g_wrv_water_trace_bound = falcom_wrv::backend::OnWaterSsrDraw(
         cmd_list, falcom_wrv::backend::RxView(depth), falcom_wrv::backend::RxView(mrt0),
-        falcom_wrv::backend::RxView(mrt2), "sora1st_ssr");
+        falcom_wrv::backend::RxView(mrt2), reshade::api::resource_view{}, "sora1st_ssr");
     if (depth != nullptr) depth->Release();
     if (mrt0 != nullptr) mrt0->Release();
     if (mrt2 != nullptr) mrt2->Release();
@@ -12169,6 +12170,7 @@ static bool KaiSSRVanillaActive(reshade::api::command_list* cmd_list) {
 // vanilla improvements are active; otherwise vanilla draws untouched.
 static bool OnBeforeKaiSSRDraw(reshade::api::command_list* cmd_list) {
   g_wrv_water_trace_bound = false;
+  shader_injection.wrv_water_ripple = 0.f;
   if (!KaiSSRReplaceActive(cmd_list) && !KaiSSRVanillaActive(cmd_list) && !WrvWaterReplaceActive()) return true;
   auto* dev = cmd_list->get_device();
   if (!dev) return true;
@@ -12214,15 +12216,20 @@ static bool OnBeforeKaiSSRDraw(reshade::api::command_list* cmd_list) {
   // M3.4: the WRV water trace runs ahead of this draw from the draw's own t1 depth / t2 mrt0 / t3 mrt1 and binds its
   // full-resolution result at t52 for the shader's water branch.
   if (ID3D11DeviceContext* context = falcom_wrv::backend::GetImmediateContext(cmd_list); context != nullptr) {
+    ID3D11ShaderResourceView* game_colour = nullptr;
     ID3D11ShaderResourceView* depth = nullptr;
     ID3D11ShaderResourceView* mrt0 = nullptr;
     ID3D11ShaderResourceView* mrt1 = nullptr;
+    context->PSGetShaderResources(0u, 1u, &game_colour);
     context->PSGetShaderResources(1u, 1u, &depth);
     context->PSGetShaderResources(2u, 1u, &mrt0);
     context->PSGetShaderResources(3u, 1u, &mrt1);
     g_wrv_water_trace_bound = falcom_wrv::backend::OnWaterSsrDraw(
         cmd_list, falcom_wrv::backend::RxView(depth), falcom_wrv::backend::RxView(mrt0),
-        falcom_wrv::backend::RxView(mrt1), "kai_ssr");
+        falcom_wrv::backend::RxView(mrt1), falcom_wrv::backend::RxView(game_colour), "kai_ssr");
+    shader_injection.wrv_water_ripple =
+        g_wrv_water_trace_bound ? falcom_wrv::g_refl_water_ripple : 0.f;
+    if (game_colour != nullptr) game_colour->Release();
     if (depth != nullptr) depth->Release();
     if (mrt0 != nullptr) mrt0->Release();
     if (mrt1 != nullptr) mrt1->Release();
@@ -18015,6 +18022,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .spec_bound = &shader_injection.wrv_spec_bound,
       .refl_intensity = &shader_injection.wrv_refl_intensity,
       .water_bound = &shader_injection.wrv_water_bound,
+      .water_ripple = &shader_injection.wrv_water_ripple,
   });
   // WRV M2 temporal inputs: the validated RTV4 motion view plus the add-on's loading-wipe and resize guards. The
   // provider runs inside the lighting draw hook, where ListenMotion's decisive inputs (UpdateRtMotion) are valid.
@@ -21663,6 +21671,49 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .min = 0.f,
       .max = 1.f,
       .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_water_row_enabled]() {
+        return wrv_visible() && wrv_water_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflWaterColourSource",
+      .binding = &falcom_wrv::g_refl_water_colour_source,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Water Colour Source",
+      .section = "WRV Reflections",
+      .tooltip = "Where water SSR hits take their colour: the previous frame's final scene, or the game's own SSR colour "
+                 "texture (current frame, before water and haze, like the game's SSR).",
+      .labels = {"Scene Copy", "Game SSR Colour"},
+      .is_visible = [wrv_visible, wrv_water_row_enabled]() {
+        return wrv_visible() && wrv_water_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflWaterEdgeFade",
+      .binding = &falcom_wrv::g_refl_water_edge_fade,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Water Edge Fade",
+      .section = "WRV Reflections",
+      .tooltip = "Kai only. Fades water SSR hits toward the screen edge like the game's SSR, so the game's rippled "
+                 "water shows through there.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible, wrv_water_row_enabled]() {
+        return wrv_visible() && wrv_water_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflWaterRipple",
+      .binding = &falcom_wrv::g_refl_water_ripple,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.03f,
+      .label = "Water Ripple",
+      .section = "WRV Reflections",
+      .tooltip = "How far the water's waves shift the WRV water reflection; 0 keeps it a flat mirror.",
+      .min = 0.f,
+      .max = 0.1f,
+      .format = "%.3f",
       .is_visible = [wrv_visible, wrv_water_row_enabled]() {
         return wrv_visible() && wrv_water_row_enabled();
       },

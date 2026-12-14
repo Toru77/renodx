@@ -622,7 +622,18 @@ void main(
   r6.w = cmp((int)r18.z != 0);
   r4.z = r4.z ? r6.w : 0;
   if (r4.z != 0) {
-    r15.xy = resolutionScaling_g.xy * v1.zw;
+    // M3.24n: distort the t24 water mix by the full-resolution water normal's tilt in view space, clamped before
+    // resolutionScaling_g. With water ripple 0 the sample is bit-identical to the vanilla uv.
+    float2 wrvWaterUv = v1.zw;
+    const float wrvWaterRipple = shader_injection_data.wrv_water_ripple;
+    if (wrvWaterRipple > 0.0) {
+      const float3 wrvWaterNormal = r4.xyw;
+      const float3 wrvWaterTilt =
+          wrvWaterNormal - float3(0.0, 1.0, 0.0) * dot(wrvWaterNormal, float3(0.0, 1.0, 0.0));
+      const float2 wrvViewTilt = mul(wrvWaterTilt, (float3x3)view_g).xy;
+      wrvWaterUv = saturate(wrvWaterUv + float2(wrvViewTilt.x, -wrvViewTilt.y) * wrvWaterRipple);
+    }
+    r15.xy = resolutionScaling_g.xy * wrvWaterUv;
     r15.xyzw = texSSRMap_g.SampleLevel(SmplLinearClamp_s, r15.xy, 0).xyzw;
   } else {
     r15.xyzw = float4(0,0,0,0);

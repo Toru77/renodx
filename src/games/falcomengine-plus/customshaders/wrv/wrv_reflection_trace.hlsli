@@ -232,11 +232,13 @@ float3 WrvSsrMarch(Texture2D<float> hiz, float3 origin, float3 direction, bool i
 // the scene-copy mip whose texels span that footprint at the hit, so the screen-space reflection blurs by the surface's
 // roughness instead of staying razor sharp. M3.24m: `accept_occluded` (water Game Style) accepts a converged thickness
 // reject (code 6, after Continue) with full confidence like the game's own SSR; code 7 (out of steps) stays rejected.
+// M3.24n: `colour_uv_scale` maps the current-frame colour sample the way the game's SSR samples its own colour texture
+// (Kai water passes resolutionScaling_g there; surfaces pass 1, which keeps the sample unchanged).
 WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<float4> scene,
                          Texture2D<float4> depth, Texture2D<float4> motion, SamplerState point_sampler,
                          SamplerState linear_sampler, float3 screen_origin, float2 uv, float3 hit, float3 direction,
                          uint2 full, uint2 mrt_dims, float4x4 proj_inv, float4x4 view_proj_inv,
-                         float footprint_half_angle, bool exhausted, bool accept_occluded) {
+                         float footprint_half_angle, bool exhausted, bool accept_occluded, float2 colour_uv_scale) {
   WrvSsrHit result;
   result.radiance = 0.0;
   result.confidence = 0.0;
@@ -302,8 +304,8 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
       lod = clamp(log2(max(footprint_px, 1.0)) * max(refl_denoiser.w, 0.0), 0.0, (float)max(scene_levels, 1u) - 1.0);
     }
     if ((refl_ssr_flags.z & 4u) != 0u) {
-      // WRV radiance: the current frame's half-resolution sender radiance, no history.
-      radiance = max(scene.SampleLevel(linear_sampler, hit.xy, lod).rgb, 0.0);
+      // Current frame, no history: WRV radiance or the game's own SSR colour texture (M3.24n).
+      radiance = max(scene.SampleLevel(linear_sampler, hit.xy * colour_uv_scale, lod).rgb, 0.0);
     } else {
       // Previous frame: reproject the hit through the game's motion vectors, exactly as the GI temporal pass does. Motion
       // vectors are in the motion texture's own texels, which is the full screen while a water layer can be smaller, so

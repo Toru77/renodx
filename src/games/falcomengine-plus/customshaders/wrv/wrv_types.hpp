@@ -191,7 +191,8 @@ struct alignas(16) WrvReflectionCb {
   uint32_t ssr[4];        // x enable, y colour source, z rays per quad, w most detailed mip
   float ssr_fade[4];      // x roughness cutoff, y roughness fade width, z grazing fade start, w grazing fade end
   float ssr_hit[4];       // x edge fade, y confidence strength, z depth thickness (m), w max ray length (m)
-  uint32_t ssr_flags[4];  // x max intersections, y hi-z levels, z bits 0 valid/1 IS-FAST/3 random ray, w hi-z stage
+  uint32_t ssr_flags[4];  // x max intersections, y hi-z levels, z bits 0 valid/1 IS-FAST/2 current frame/3 random ray/
+                          // 4 Kai water edge fade, bits 8..31 frame, w hi-z stage
   float denoiser[4];      // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w SSR
                           // roughness blur
   float variance[4];      // x threshold, y variance-guided rays enabled, z previous variance mask valid, w unused
@@ -340,6 +341,12 @@ inline float g_refl_water_confidence = 1.f;
 // reflection (1 Neighbour Fill), or accepts occluded hits and blends temporally like the game's SSR (2 Game Style).
 inline float g_refl_water_occluded_fill = 1.f;
 inline float g_refl_water_temporal = 0.85f;
+// M3.24n Kai water mix: 0 Scene Copy, 1 the game's own SSR colour texture (current frame, before water and haze); edge
+// fade fades water hits toward the screen edge like the game's SSR; ripple shifts the game's t24 water mix by the water
+// normal's tilt.
+inline float g_refl_water_colour_source = 1.f;
+inline float g_refl_water_edge_fade = 1.f;
+inline float g_refl_water_ripple = 0.03f;
 // M3.22 reflection probe: a camera-anchored depth cube of the static scene, captured by replaying the game's draws through
 // the voxelizer's geometry shader. Range is the cube's radius in meters; reanchor is how far the camera may travel from the
 // front probe's centre before a new cube is filled. Resolution is a 256/512/1024 texel index. M3.23 traces it for

@@ -732,6 +732,8 @@ struct WrvShaderFlagTargets {
   float* refl_intensity = nullptr;
   // M3.4: t52 carries the water trace at a water SSR draw.
   float* water_bound = nullptr;
+  // M3.24n: Kai water ripple distortion for the game's t24 water mix, valid until lighting2 and reset per frame.
+  float* water_ripple = nullptr;
 };
 inline WrvShaderFlagTargets g_flag_targets;
 
@@ -5075,8 +5077,8 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   cb.miss[3] = static_cast<float>(state.refl_env_levels);
   cb.ssr[0] = ssr_ready ? 1u : 0u;
   cb.ssr_flags[1] = state.hiz_levels;
-  // bits 0..7 are the colour-source flags (bit 3 = SSR Ray Random, pre-set by FillReflectionSettings), bits 8..31 the
-  // frame index the VNDF noise rotates with.
+  // bits 0..7 are the colour-source flags (bit 0 previous-frame valid, bit 1 IS-FAST, bit 2 current frame, bit 3 SSR Ray
+  // Random pre-set by FillReflectionSettings), bits 8..31 the frame index the VNDF noise rotates with.
   cb.ssr_flags[2] |= ((static_cast<uint32_t>(temporal.frame) & 0xFFFFFFu) << 8u)
       | (colour_source == 0u ? (scene_valid ? 1u : 0u) : 4u)
       | (temporal.isfast_noise.handle != 0u ? 2u : 0u);
@@ -6668,10 +6670,11 @@ inline bool WaterTraceReady() {
 // depth pyramid from that depth, dispatches wrv_water_trace at the layer's own resolution and binds the result at t52 for
 // the draw. `hook` names the game entry point in the report. The caller's on_drawn clears the binding (OnWaterSsrDrawn).
 // Water's miss order is SSR, then the probe trace, then the remembered sky, then the environment cube the lighting chain
-// cached, so the cube is only ever the last fallback.
+// cached, so the cube is only ever the last fallback. M3.24n: `game_colour_view` is the water SSR draw's own scene colour
+// (Kai); when bound and selected by Water Colour Source it replaces the scene copy/radiance for current-frame hits.
 inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::resource_view depth_view,
                            reshade::api::resource_view mrt0_view, reshade::api::resource_view mrt1_view,
-                           const char* hook) {
+                           reshade::api::resource_view game_colour_view, const char* hook) {
   WrvBackendState& state = g_backend;
   WriteFlag(g_flag_targets.water_bound, 0.f);
   state.water_refl_active = false;
@@ -6813,10 +6816,19 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
 
   const uint32_t colour_source =
       static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_refl_ssr_colour_source)), 0, 1));
+  // M3.24n: Kai passes its water SSR draw's t0 (the game's pre-water scene colour) so water hits can take that current-frame
+  // colour instead of the previous-frame scene copy, like the game's own SSR. Sora passes null and keeps the old path.
+  const uint32_t water_colour_source =
+      static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_refl_water_colour_source)), 0, 1));
+  ID3D11ShaderResourceView* game_colour = NativeView(game_colour_view);
+  const bool use_game_colour = game_colour != nullptr && water_colour_source == 1u;
   const bool scene_valid = colour_source == 0u && state.scene_color_srv != nullptr
       && state.scene_color_copied_frame + 1u == state.frame_index && motion_ok;
   const bool radiance_valid = colour_source != 0u && state.radiance_srv != nullptr;
-  const bool ssr_ready = g_refl_ssr >= 0.5f && state.ssr_intersect_cs != nullptr && (scene_valid || radiance_valid);
+  const bool ssr_ready = g_refl_ssr >= 0.5f && state.ssr_intersect_cs != nullptr
+      && (use_game_colour || scene_valid || radiance_valid);
+  // M3.24n: Kai only, matching the game's water SSR edge fade; Sora paths stay unchanged.
+  const bool water_edge_fade = g_game_profile == WrvGameProfile::Kai && g_refl_water_edge_fade >= 0.5f;
   // M3.21: the same entry table the lighting trace reads, written by the write pass.
   const bool cache_bound = g_refl_cache >= 0.5f && state.refl_cache_srv != nullptr;
 
@@ -6851,8 +6863,9 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   cb.ssr[0] = ssr_ready ? 1u : 0u;
   cb.ssr_flags[1] = state.hiz_levels;
   cb.ssr_flags[2] |= ((static_cast<uint32_t>(temporal.frame) & 0xFFFFFFu) << 8u)
-      | (colour_source == 0u ? (scene_valid ? 1u : 0u) : 4u)
-      | (temporal.isfast_noise.handle != 0u ? 2u : 0u);
+      | (use_game_colour || colour_source != 0u ? 4u : (scene_valid ? 1u : 0u))
+      | (temporal.isfast_noise.handle != 0u ? 2u : 0u)
+      | (water_edge_fade ? 16u : 0u);
   cb.ssr_flags[3] = 0u;
 
   SavedComputeState saved_compute;
@@ -6920,7 +6933,7 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
         mrt0,
         NativeView(mrt1_view),
         state.hiz_srv,
-        colour_source == 0u ? state.scene_color_srv : state.radiance_srv,
+        use_game_colour ? game_colour : (colour_source == 0u ? state.scene_color_srv : state.radiance_srv),
         motion_ok ? NativeView(temporal.motion) : nullptr,
         nullptr,
         state.sky_resolved.srv,
@@ -7547,6 +7560,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     WriteFlag(g_flag_targets.spec_bound, 0.f);
     WriteFlag(g_flag_targets.water_bound, 0.f);
+    WriteFlag(g_flag_targets.water_ripple, 0.f);
     return;
   }
   ID3D11DeviceContext* context = GetImmediateContext(cmd_list);
@@ -7598,6 +7612,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     state.water_temporal_history_valid = false;
     state.water_hook = "none";
     state.water_reason = "none";
+    WriteFlag(g_flag_targets.water_ripple, 0.f);
     // A wave is done once a whole frame admitted no uncaptured draw, or once a wave that still has queued work outlives
     // the wave cap: a key whose constant-buffer or indirect argument offsets change every frame misses every
     // frame, so the clean-frame test alone would never let it end and the epoch would stall. A wave requested while one
@@ -8165,6 +8180,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     WriteFlag(g_flag_targets.spec_bound, 0.f);
     WriteFlag(g_flag_targets.water_bound, 0.f);
+    WriteFlag(g_flag_targets.water_ripple, 0.f);
     state.refl_bound_frame = false;
     read_cpu_rows();
     UpdateSpikeRecorder(state, present_begin);
@@ -8221,6 +8237,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   WriteFlag(g_flag_targets.ao_mode, 0.f);
   WriteFlag(g_flag_targets.spec_bound, 0.f);
   WriteFlag(g_flag_targets.water_bound, 0.f);
+  WriteFlag(g_flag_targets.water_ripple, 0.f);
 }
 
 }  // namespace backend
