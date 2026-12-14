@@ -1333,6 +1333,10 @@ inline void PublishSnapshot() {
     census.wrv_refl_probe_bytes = g_runtime_stats.refl_probe_bytes;
     census.wrv_refl_probe_colour = g_runtime_stats.refl_probe_colour;
     census.wrv_refl_probe_colour_reason = g_runtime_stats.refl_probe_colour_reason;
+    census.wrv_refl_probe_floor_y = g_runtime_stats.refl_probe_floor_y;
+    census.wrv_refl_probe_floor_valid = g_runtime_stats.refl_probe_floor_valid;
+    census.wrv_refl_probe_floor_surface_count = g_runtime_stats.refl_probe_floor_surface_count;
+    census.wrv_refl_probe_floor_water_count = g_runtime_stats.refl_probe_floor_water_count;
     census.wrv_foliage_exclusion = g_runtime_stats.foliage_exclusion;
     census.wrv_foliage_pairs = g_runtime_stats.foliage_pairs;
     census.wrv_foliage_ambiguous = g_runtime_stats.foliage_ambiguous;
@@ -1936,10 +1940,14 @@ inline void CopyReportToClipboard(const char* game) {
                         static_cast<double>(census.wrv_refl_cache_bytes) / (1024.0 * 1024.0));
     // M3.22: the reflection probe's shape, front centre and fill state, with the capture counters of the last frame.
     // M3.23 adds the trace's step count and base thickness; M3.23b the colour cube and its write; M3.24a the probe colour
-    // mip chain's blur scale; M3.24g the thick-hit hole fill.
+    // mip chain's blur scale; M3.24g the thick-hit hole fill; M3.24h the anchor height and measured reflecting floor.
+    const std::string probe_floor = census.wrv_refl_probe_floor_valid
+        ? std::format("{:.2f}", census.wrv_refl_probe_floor_y)
+        : std::string("none");
     text += std::format("  probe={} reason={} res={} range={:.1f} centre=({:.2f},{:.2f},{:.2f}) state={} gen={} "
                         "fill_frames={} frame_captures={} frame_deferred={} frame_tris={} total_captures={} swaps={} "
-                        "steps={:.0f} thickness={:.2f} colour={} colour_reason={} blur={:.2f} hole_fill={} vram_mb={:.2f}\n",
+                        "steps={:.0f} thickness={:.2f} colour={} colour_reason={} blur={:.2f} hole_fill={} height={:.2f} "
+                        "floor={} floor_slots={}/{} vram_mb={:.2f}\n",
                         census.wrv_refl_probe_active ? "on" : "off", census.wrv_refl_probe_reason.c_str(),
                         census.wrv_refl_probe_resolution, census.wrv_refl_probe_range,
                         census.wrv_refl_probe_centre[0], census.wrv_refl_probe_centre[1],
@@ -1949,7 +1957,8 @@ inline void CopyReportToClipboard(const char* game) {
                         census.wrv_refl_probe_frame_triangles, census.wrv_refl_probe_total_captures,
                         census.wrv_refl_probe_swaps, g_refl_probe_steps, g_refl_probe_thickness,
                         census.wrv_refl_probe_colour ? "on" : "off", census.wrv_refl_probe_colour_reason.c_str(),
-                        g_refl_probe_blur, g_refl_probe_hole_fill >= 0.5f ? "on" : "off",
+                        g_refl_probe_blur, g_refl_probe_hole_fill >= 0.5f ? "on" : "off", g_refl_probe_height,
+                        probe_floor, census.wrv_refl_probe_floor_surface_count, census.wrv_refl_probe_floor_water_count,
                         static_cast<double>(census.wrv_refl_probe_bytes) / (1024.0 * 1024.0));
     // M3.5: what the DynCube auto-skip leaves out while WRV owns both deferred cube classes, and the consumers that keep
     // the cube chain running.

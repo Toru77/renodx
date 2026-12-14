@@ -124,6 +124,8 @@ inline constexpr std::array<const char*, kWrvGpuRowCount> kWrvGpuRowLabels = {
     "Refl probe gather",
     "Refl probe mips",
     "Refl hole fill",
+    "Refl probe floor",
+    "Water hole fill",
     "Game lighting draw",
     "Kai reflective draw",
 };

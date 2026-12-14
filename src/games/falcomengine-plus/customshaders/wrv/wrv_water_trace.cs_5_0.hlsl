@@ -25,7 +25,8 @@
 // (refl_trace.z intensity, refl_trace.w roughness mode, refl_fallback.z custom roughness, refl_apply.w confidence,
 // refl_ssr_flags.z bit3 ray mode random), b11 WrvClipmap, b12 WrvPass (flags.x = the selected debug view, which the
 // Water Source view reads). s1 linear, s2 point.
-// Outputs: u0 rgb radiance + coverage, or the Water Source source colour with alpha 1.
+// Outputs: u0 rgb radiance + coverage, or the Water Source source colour with alpha 1; u1 water source (M3.24h, RGBA8:
+// x = ssr_weight, y = covered, z = 0, w = probe_code / 6) for the water hole fill, zero where u0 is zero or debug.
 
 #define WRV_GI_SH_NO_CBUFFER
 #include "../../include/mrt_normal.hlsli"
@@ -47,6 +48,7 @@ StructuredBuffer<uint4> g_refl_world_cache : register(t16);
 Texture2DArray<uint> g_probe_front : register(t17);
 Texture2DArray<float4> g_probe_colour : register(t18);
 RWTexture2D<float4> g_water_result : register(u0);
+RWTexture2D<float4> g_water_source : register(u1);
 
 SamplerState g_linear_sampler : register(s1);
 SamplerState g_point_sampler : register(s2);
@@ -70,6 +72,7 @@ void main(uint2 p : SV_DispatchThreadID)
   const uint full_h = refl_dims.w;
   if (full_w == 0u || full_h == 0u || p.x >= full_w || p.y >= full_h) return;
   g_water_result[p] = float4(0.0, 0.0, 0.0, 0.0);
+  g_water_source[p] = float4(0.0, 0.0, 0.0, 0.0);
 
   const float2 uv = (float2(p) + 0.5) / float2(full_w, full_h);
   uint2 mrt_dims = uint2(0u, 0u);
@@ -191,10 +194,14 @@ void main(uint2 p : SV_DispatchThreadID)
   if (wrv_pass_flags.x == kWrvViewWaterSource) {
     const float3 source_colour =
         ssr_weight >= 0.5 ? float3(0.5, 0.5, 0.5) : WrvReflectionSourceColour(source_code);
+    g_water_source[p] = float4(0.0, 0.0, 0.0, 0.0);
     g_water_result[p] = float4(source_colour, 1.0);
     return;
   }
 
+  // M3.24h: layout matches refl_source where the water hole fill reads it; covered is 1 on every traced water pixel that
+  // is not sky. The trace result itself is unchanged.
+  g_water_source[p] = float4(ssr_weight, 1.0, 0.0, (float)source_code / 6.0);
   // A traced water pixel fully replaces the game's composite, so coverage is Water Confidence alone; below 1 the
   // downstream consumers keep the rest of the game's composite.
   g_water_result[p] = float4(WrvClampFp16(radiance * max(refl_trace.z, 0.0)), saturate(refl_apply.w));

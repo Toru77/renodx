@@ -21461,6 +21461,22 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       },
   });
   settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeHeight",
+      .binding = &falcom_wrv::g_refl_probe_height,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Probe Height",
+      .section = "WRV Reflections",
+      .tooltip = "The probe sits this many metres above the reflecting floor or water under the camera, so it sees what "
+                 "low reflection rays hit (under awnings and overhangs). 0 keeps the probe at camera height.",
+      .min = 0.f,
+      .max = 4.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflTemporalStrength",
       .binding = &falcom_wrv::g_refl_temporal_strength,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,

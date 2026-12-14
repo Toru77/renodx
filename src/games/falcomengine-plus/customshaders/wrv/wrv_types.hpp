@@ -123,13 +123,13 @@ static_assert(sizeof(WrvClipmapCb) == 368u, "WrvClipmapCb mirrors cbuffer WrvCli
 // and flags.w as the plane size, inject uses flags.z as the profile index, flags.w as the foliage-exclusion gate and
 // flags.x as the inject-key test gate, the cone pass uses flags.y for depth polarity through wrv_trace_state.
 struct alignas(16) WrvPassCb {
-  uint32_t state[4];       // x cascade, y slice_start, z slice_count, w face
+  uint32_t state[4];       // x cascade, y slice_start, z slice_count, w face; floor probe: x mode, y floor slot
   int32_t clear_min[4];    // xyz camera-window voxel min
   int32_t clear_extent[4]; // xyz count of voxels to clear
   uint32_t flags[4];       // x debug_view, y depth_inverted, z mip_level/profile, w plane_size/foliage gate
   uint32_t trace_state[4]; // x trace divisor, y foliage exclusion (0/1), z float bits of the voxel temporal blend weight,
                            // w world cache write bit 0 mrt0 available
-  float ao_params[4];      // x radius (m), y falloff power, z foliage value, w cone aperture scale
+  float ao_params[4];      // x radius (m), y falloff power, z foliage value, w cone aperture scale; floor probe: camera xyz
   float micro_params[4];   // x detail strength, y detail radius (m), z detail slices, w detail steps per side
 };
 static_assert(sizeof(WrvPassCb) == 112u, "WrvPassCb mirrors cbuffer WrvPass at b12");
@@ -347,6 +347,9 @@ inline float g_refl_probe_blur = 1.f;
 // M3.24g: fills a thick probe hit (space the probe cannot see) from the reflection texels around it through a pull-push
 // pyramid instead of the Miss Fallback. Off restores the fallback.
 inline float g_refl_probe_hole_fill = 1.f;
+// M3.24h: how many metres above the measured reflecting floor or water under the camera the probe centre sits; 0 keeps
+// it at camera height. Positive values are clamped to at least 0.25 m so the probe never sinks to the floor.
+inline float g_refl_probe_height = 1.f;
 inline float g_char_gi_strength = 0.75f;
 // M2.7c character ambient replace: the estimated probe-ambient share a character colour loses before the bounce is added,
 // so characters only add the world's bounce and match the world around them. Host-resolved, so off means unchanged.
@@ -738,6 +741,8 @@ enum class WrvGpuRow : uint32_t {
   REFL_PROBE_GATHER,
   REFL_PROBE_MIPS,
   REFL_HOLE_FILL,
+  REFL_PROBE_FLOOR,
+  WATER_HOLE_FILL,
   GAME_LIGHTING_DRAW,
   KAI_REFLECTIVE_DRAW,
   COUNT,
@@ -1036,6 +1041,11 @@ struct WrvRuntimeStats {
   // M3.23b: whether the probe's colour cube exists and why the screen-to-probe write did or did not run this frame.
   bool refl_probe_colour = false;
   std::string refl_probe_colour_reason = "off";
+  // M3.24h: the measured reflecting floor height the probe anchors above and the last readback's contributing counts.
+  float refl_probe_floor_y = 0.f;
+  bool refl_probe_floor_valid = false;
+  uint32_t refl_probe_floor_surface_count = 0u;
+  uint32_t refl_probe_floor_water_count = 0u;
   // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
   bool ao_isfast = false;
   bool gi_sh_isfast = false;
@@ -1191,6 +1201,11 @@ struct WrvM0Census {
   // M3.23b: whether the probe's colour cube exists and why the screen-to-probe write did or did not run this frame.
   bool wrv_refl_probe_colour = false;
   std::string wrv_refl_probe_colour_reason = "off";
+  // M3.24h: the measured reflecting floor height the probe anchors above and the last readback's contributing counts.
+  float wrv_refl_probe_floor_y = 0.f;
+  bool wrv_refl_probe_floor_valid = false;
+  uint32_t wrv_refl_probe_floor_surface_count = 0u;
+  uint32_t wrv_refl_probe_floor_water_count = 0u;
   // M2.6 foliage caster learning, published once per present.
   uint32_t wrv_foliage_pairs = 0u;
   uint32_t wrv_foliage_ambiguous = 0u;

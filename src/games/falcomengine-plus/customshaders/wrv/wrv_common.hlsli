@@ -56,13 +56,14 @@ cbuffer WrvClipmap : register(b11)
 
 cbuffer WrvPass : register(b12)
 {
-  uint4 wrv_pass_state;       // x cascade, y slice_start, z slice_count, w face
+  uint4 wrv_pass_state;       // x cascade, y slice_start, z slice_count, w face; floor probe: x mode, y floor slot
   int4 wrv_pass_clear_min;    // xyz unwrapped local voxel min
   int4 wrv_pass_clear_extent; // xyz voxels to clear
   uint4 wrv_pass_flags;       // x debug_view/key gate, y depth_inverted, z mip_level/profile, w plane_size/foliage gate
   uint4 wrv_trace_state;      // cone pass: x trace divisor, y foliage exclusion (0/1); inject/relight blend: z weight
                               // (float bits); world cache write: z response (float bits), w bit 0 mrt0 available
-  float4 wrv_ao_params;       // cone pass: x radius (m), y falloff power, z foliage value, w cone aperture scale
+  float4 wrv_ao_params;       // cone pass: x radius (m), y falloff power, z foliage value, w cone aperture scale;
+                              // floor probe: xyz camera position
   float4 wrv_micro_params;    // cone pass: x detail strength, y detail radius (m), z detail slices, w steps per side
 };
 

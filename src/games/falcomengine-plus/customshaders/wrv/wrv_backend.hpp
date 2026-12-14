@@ -354,6 +354,12 @@ struct WrvBackendState {
   // from the draw's own depth/mrt at that layer's resolution (Kai's water layer is smaller than the screen). It is owned
   // by the reflection chain and released with it, and recreated when the layer size changes.
   WrvScreenTexture water_refl = {};
+  // M3.24h water hole fill: the water-source side channel and the premultiplied coverage pyramid at the water layer size,
+  // created and released with water_refl and counted in water_refl_bytes.
+  WrvScreenTexture water_source = {};
+  WrvPyramid water_fill = {};
+  ID3D11ShaderResourceView* water_fill_srv = nullptr;
+  uint32_t water_fill_levels = 0u;
   uint32_t water_w = 0u;
   uint32_t water_h = 0u;
   uint64_t water_refl_bytes = 0u;
@@ -399,6 +405,8 @@ struct WrvBackendState {
   ID3D11ComputeShader* probe_colour_cs = nullptr;
   ID3D11ComputeShader* probe_colour_gather_cs = nullptr;
   ID3D11ComputeShader* probe_colour_mips_cs = nullptr;
+  // M3.24h reflecting-floor height probe: optional like the other probe shaders.
+  ID3D11ComputeShader* probe_floor_cs = nullptr;
   uint32_t probe_resolution = 0u;
   float probe_range = 0.f;
   std::array<float, 3> probe_front_centre = {};
@@ -427,6 +435,16 @@ struct WrvBackendState {
   uint32_t probe_frame_indirect = 0u;
   uint64_t probe_frame_triangles = 0u;
   uint64_t probe_total_captures = 0u;
+  // M3.24h reflecting-floor height probe: a two-element RWBuffer<float4> (slot 0 surfaces, slot 1 water), its UAV and the
+  // readback staging. The CPU keeps the measured floor height and validity the probe centre anchors above.
+  ID3D11Buffer* probe_floor = nullptr;
+  ID3D11UnorderedAccessView* probe_floor_uav = nullptr;
+  ID3D11Buffer* probe_floor_staging = nullptr;
+  bool probe_floor_pending = false;
+  float probe_floor_y = 0.f;
+  bool probe_floor_valid = false;
+  uint32_t probe_floor_surface_count = 0u;
+  uint32_t probe_floor_water_count = 0u;
 
   // Constant buffers and pipelines.
   ID3D11Buffer* clipmap_cb = nullptr;
@@ -498,6 +516,10 @@ struct WrvBackendState {
   ID3D11ComputeShader* dnsr_blur_cs = nullptr;
   // M3.4 water trace.
   ID3D11ComputeShader* water_trace_cs = nullptr;
+  // M3.24h water probe thick-hit hole fill. The apply pass loads and rewrites the RGBA16F water result through its UAV,
+  // so it is only created when typed UAV loads are available.
+  ID3D11ComputeShader* water_fill_seed_cs = nullptr;
+  ID3D11ComputeShader* water_fill_apply_cs = nullptr;
   // M3.24g probe thick-hit hole fill. The apply pass loads and rewrites the RGBA16F trace through its UAV, so it is only
   // created when typed UAV loads are available; the seed and mip passes never need them.
   ID3D11ComputeShader* refl_fill_seed_cs = nullptr;
@@ -1208,6 +1230,14 @@ inline void ReleaseReflectionProbe(WrvBackendState& state) {
   }
   ReleaseCom(state.probe_dummy_rtv);
   ReleaseCom(state.probe_dummy_tex);
+  ReleaseCom(state.probe_floor_uav);
+  ReleaseCom(state.probe_floor_staging);
+  ReleaseCom(state.probe_floor);
+  state.probe_floor_pending = false;
+  state.probe_floor_y = 0.f;
+  state.probe_floor_valid = false;
+  state.probe_floor_surface_count = 0u;
+  state.probe_floor_water_count = 0u;
   state.vram_bytes = state.vram_bytes >= state.probe_bytes ? state.vram_bytes - state.probe_bytes : 0u;
   state.probe_bytes = 0u;
   state.probe_resolution = 0u;
@@ -1277,6 +1307,10 @@ inline void ReleaseReflectionChain(WrvBackendState& state) {
   ReleaseCom(state.scene_color_srv);
   ReleaseCom(state.scene_color_tex);
   ReleaseWrvScreenTexture(state.water_refl);
+  ReleaseWrvScreenTexture(state.water_source);
+  ReleasePyramid(state.water_fill);
+  ReleaseCom(state.water_fill_srv);
+  state.water_fill_levels = 0u;
   state.water_w = 0u;
   state.water_h = 0u;
   state.water_refl_active = false;
@@ -1408,11 +1442,14 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.refl_fill_mips_cs);
   ReleaseCom(state.refl_fill_apply_cs);
   ReleaseCom(state.water_trace_cs);
+  ReleaseCom(state.water_fill_seed_cs);
+  ReleaseCom(state.water_fill_apply_cs);
   ReleaseCom(state.refl_cache_write_cs);
   ReleaseCom(state.probe_seed_cs);
   ReleaseCom(state.probe_colour_cs);
   ReleaseCom(state.probe_colour_gather_cs);
   ReleaseCom(state.probe_colour_mips_cs);
+  ReleaseCom(state.probe_floor_cs);
   ReleaseCom(state.probe_ps);
   ReleaseCom(state.probe_shadow_gs);
   ReleaseCom(state.probe_camera_gs);
@@ -1883,6 +1920,10 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
   if (state.probe_colour_mips_cs == nullptr) {
     CreateComputeShader(device, __wrv_probe_colour_mips, &state.probe_colour_mips_cs);
   }
+  // M3.24h floor probe: optional in the same way, so a failure leaves the probe at camera height.
+  if (state.probe_floor_cs == nullptr) {
+    CreateComputeShader(device, __wrv_probe_floor, &state.probe_floor_cs);
+  }
   if (state.radiance_cs == nullptr) {
     const HRESULT result = CreateComputeShader(device, __wrv_radiance, &state.radiance_cs);
     if (FAILED(result)) {
@@ -2119,6 +2160,14 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
       RecordInitFailure("water_trace_cs", result);
       return false;
     }
+  }
+  // M3.24h water hole fill: optional like the surface fill, so a failure only leaves water on the Miss Fallback. The
+  // apply pass loads the RGBA16F water result through its UAV, so it needs typed UAV loads.
+  if (state.water_fill_seed_cs == nullptr) {
+    CreateComputeShader(device, __wrv_water_fill_seed, &state.water_fill_seed_cs);
+  }
+  if (state.typed_uav_load && state.water_fill_apply_cs == nullptr) {
+    CreateComputeShader(device, __wrv_water_fill_apply, &state.water_fill_apply_cs);
   }
   // M3.21 world-cache write: optional, so a failure only turns the cache off.
   if (state.refl_cache_write_cs == nullptr) {
@@ -2870,6 +2919,11 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
       state.probe_fill_active = false;
       state.probe_captured_generation.clear();
     }
+    state.probe_floor_pending = false;
+    state.probe_floor_y = 0.f;
+    state.probe_floor_valid = false;
+    state.probe_floor_surface_count = 0u;
+    state.probe_floor_water_count = 0u;
     if (state.refl_cache_uav != nullptr) {
       const UINT empty[4] = {0u, 0u, 0u, 0u};
       context->ClearUnorderedAccessViewUint(state.refl_cache_uav, empty);
@@ -4806,6 +4860,40 @@ inline void FillReflectionSettings(WrvReflectionCb& cb) {
   cb.cache[2] = std::clamp(g_refl_cache_tolerance, 0.25f, 4.f);
 }
 
+// M3.24h: clamp the Probe Height setting. 0 disables the height anchor and keeps the probe at camera height.
+inline float ReflectionProbeHeight() {
+  return std::clamp(std::isfinite(g_refl_probe_height) ? g_refl_probe_height : 1.f, 0.f, 4.f);
+}
+
+// M3.24h: one 32x18 group samples the reflecting floor for the surface or water input and writes its slot of the floor
+// buffer. The mode, slot, profile, depth polarity and camera travel in b12 WrvPass (state.x/y, flags.y/z, ao_params.xyz),
+// so the shader needs no constant buffer of its own.
+inline void DispatchProbeFloor(ID3D11DeviceContext* context, uint32_t mode, uint32_t slot,
+                               ID3D11ShaderResourceView* guide, ID3D11ShaderResourceView* depth,
+                               ID3D11ShaderResourceView* mrt0, const float camera_pos[3]) {
+  WrvBackendState& state = g_backend;
+  if (context == nullptr || state.probe_floor_cs == nullptr || state.probe_floor_uav == nullptr || depth == nullptr
+      || mrt0 == nullptr) {
+    return;
+  }
+  WrvPassCb pass = {};
+  pass.state[0] = mode;
+  pass.state[1] = slot;
+  pass.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
+  pass.flags[2] = static_cast<uint32_t>(g_game_profile) - 1u;
+  for (uint32_t axis = 0u; axis < 3u; ++axis) pass.ao_params[axis] = camera_pos[axis];
+  UploadPassConstants(context, pass);
+  std::array<ID3D11ShaderResourceView*, 3> srvs = {guide, depth, mrt0};
+  context->CSSetShaderResources(0u, 3u, srvs.data());
+  context->CSSetShader(state.probe_floor_cs, nullptr, 0u);
+  context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_floor_uav, nullptr);
+  PassBegin(context, profiler::WrvGpuRow::REFL_PROBE_FLOOR);
+  context->Dispatch(1u, 1u, 1u);
+  PassEnd(context, profiler::WrvGpuRow::REFL_PROBE_FLOOR);
+  context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+  context->CSSetShaderResources(0u, 3u, kNullSrvs);
+}
+
 // M3.1 reflections: guide -> trace -> resolve. Returns the full-resolution history colour the lighting shaders read at
 // t52, or null when nothing could run. The chain is created by the caller on the same draw.
 inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* context, const WrvLightingInputs& inputs,
@@ -5165,6 +5253,14 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     PassEnd(context, profiler::WrvGpuRow::REFL_HOLE_FILL);
   }
 
+  // M3.24h reflecting-floor height probe, surface input: samples the guide, depth and mrt0 at a 32x18 grid so the next
+  // frame can anchor the reflection probe near the floor the low reflection rays leave from.
+  if (g_refl_probe >= 0.5f && ReflectionProbeHeight() > 0.f && state.probe_floor_cs != nullptr
+      && state.probe_floor_uav != nullptr && state.probe_floor_staging != nullptr) {
+    DispatchProbeFloor(context, 0u, 0u, state.refl_guide_srv, inputs.depth, inputs.mrt0,
+                       internal::g_render.camera_pos);
+  }
+
   // M3.3 AMD reflection denoiser: spatial -> temporal -> optional blur, all at trace resolution where AMD runs them.
   // The resolve then only upsamples; Simple keeps the M3.1 post-upsample temporal filter. M3.10: the temporal pass writes
   // the history write slot itself (AMD's layout), so that raw result is what the next frame's temporal pass reads, and the
@@ -5516,25 +5612,55 @@ inline bool EnsureReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
   if (SUCCEEDED(result)) {
     result = device->CreateRenderTargetView(state.probe_dummy_tex, nullptr, &state.probe_dummy_rtv);
   }
+  // M3.24h reflecting-floor height probe: a two-element float4 buffer, its UAV and the CPU readback staging. Both slots
+  // start at zero so a frame with no surface or water pass reports count 0.
+  if (SUCCEEDED(result)) {
+    const D3D11_BUFFER_DESC floor_desc = {
+        .ByteWidth = 2u * 4u * sizeof(float),
+        .Usage = D3D11_USAGE_DEFAULT,
+        .BindFlags = D3D11_BIND_UNORDERED_ACCESS,
+    };
+    result = device->CreateBuffer(&floor_desc, nullptr, &state.probe_floor);
+  }
+  if (SUCCEEDED(result)) {
+    const D3D11_UNORDERED_ACCESS_VIEW_DESC floor_uav_desc = {
+        .Format = DXGI_FORMAT_R32G32B32A32_FLOAT,
+        .ViewDimension = D3D11_UAV_DIMENSION_BUFFER,
+        .Buffer = {.FirstElement = 0u, .NumElements = 2u},
+    };
+    result = device->CreateUnorderedAccessView(state.probe_floor, &floor_uav_desc, &state.probe_floor_uav);
+  }
+  if (SUCCEEDED(result)) {
+    const D3D11_BUFFER_DESC floor_staging = {
+        .ByteWidth = 2u * 4u * sizeof(float),
+        .Usage = D3D11_USAGE_STAGING,
+        .CPUAccessFlags = D3D11_CPU_ACCESS_READ,
+    };
+    result = device->CreateBuffer(&floor_staging, nullptr, &state.probe_floor_staging);
+  }
   if (FAILED(result)) {
     state.probe_reason = std::format("create_failed:hr=0x{:08X}", static_cast<uint32_t>(result));
     g_log_ring.Push(state.frame_index, "wrv", std::format("reflection probe {}", state.probe_reason));
     ReleaseReflectionProbe(state);
     return false;
   }
+  if (context != nullptr) {
+    context->ClearUnorderedAccessViewFloat(state.probe_floor_uav, no_colour);
+  }
+  state.probe_floor_pending = false;
   state.probe_resolution = resolution;
   state.probe_colour_mips = colour_mips;
   state.probe_range = ReflectionProbeRange();
-  // Both six-face depth cubes, both colour cubes with their mip chains and the dummy target the replay needs; the
-  // resolution labels quote the cubes alone (2 x 6 texels x 4 B depth + 2 x 6 x 8 B colour summed over the levels + one 4 B
-  // dummy step).
+  // Both six-face depth cubes, both colour cubes with their mip chains, the dummy target the replay needs and the two
+  // 32-byte floor buffers; the resolution labels quote the cubes alone (2 x 6 texels x 4 B depth + 2 x 6 x 8 B colour
+  // summed over the levels + one 4 B dummy step).
   uint64_t colour_texels = 0u;
   for (uint32_t mip = 0u; mip < colour_mips; ++mip) {
     const uint64_t side = std::max(resolution >> mip, 1u);
     colour_texels += side * side;
   }
   state.probe_bytes = static_cast<uint64_t>(resolution) * resolution * (13u * 4u)
-      + colour_texels * kWrvFaceCount * 2u * 8u;
+      + colour_texels * kWrvFaceCount * 2u * 8u + 64u;
   state.vram_bytes += state.probe_bytes;
   return true;
 }
@@ -5635,12 +5761,21 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
 // and seed pass read.
 inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* context, const float camera_pos[3]) {
   WrvBackendState& state = g_backend;
+  // M3.24h: the probe sits near the reflecting floor or water under the camera so it sees what low reflection rays hit.
+  // Positive heights are clamped to at least 0.25 m and the centre never goes lower than floor + 0.25 m.
+  float desired_centre[3] = {camera_pos[0], camera_pos[1], camera_pos[2]};
+  const float probe_height = ReflectionProbeHeight();
+  if (probe_height > 0.f && state.probe_floor_valid) {
+    const float height = std::max(probe_height, 0.25f);
+    desired_centre[1] =
+        std::max(std::min(camera_pos[1], state.probe_floor_y + height), state.probe_floor_y + 0.25f);
+  }
   // The seed pass and every later capture and debug reader read the same published values, so they share one fill-and-upload
   // path: once before the seed, and once after the lifecycle settles the probe state.
   const auto upload_constants = [&]() {
     WrvProbeCb cb = {};
     for (uint32_t axis = 0u; axis < 3u; ++axis) {
-      cb.front_centre[axis] = state.probe_front_valid ? state.probe_front_centre[axis] : camera_pos[axis];
+      cb.front_centre[axis] = state.probe_front_valid ? state.probe_front_centre[axis] : desired_centre[axis];
       cb.back_centre[axis] = state.probe_fill_active ? state.probe_back_centre[axis] : state.probe_front_centre[axis];
     }
     cb.front_centre[3] = state.probe_front_valid ? 1.f : 0.f;
@@ -5678,7 +5813,10 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
   } else {
     const bool shape_change = state.probe_tex[0] != nullptr
         && (state.probe_resolution != WrvProbeResolution() || state.probe_range != ReflectionProbeRange());
-    if (shape_change) ReleaseReflectionProbe(state);
+    if (shape_change) {
+      ReleaseReflectionProbe(state);
+      for (uint32_t axis = 0u; axis < 3u; ++axis) desired_centre[axis] = camera_pos[axis];
+    }
     if (EnsureReflectionProbe(device, context)) {
       const auto start_fill = [&]() {
         state.probe_generation += 1u;
@@ -5686,7 +5824,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         state.probe_fill_active = true;
         state.probe_fill_start_frame = state.frame_index;
         state.probe_target = 1u;
-        for (uint32_t axis = 0u; axis < 3u; ++axis) state.probe_back_centre[axis] = camera_pos[axis];
+        for (uint32_t axis = 0u; axis < 3u; ++axis) state.probe_back_centre[axis] = desired_centre[axis];
         state.probe_captured_generation.clear();
         const UINT empty[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
         context->ClearUnorderedAccessViewUint(state.probe_uav[1], empty);
@@ -5769,9 +5907,9 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
       if (!state.probe_fill_active) {
         bool start = !state.probe_front_valid;
         if (!start) {
-          const float dx = camera_pos[0] - state.probe_front_centre[0];
-          const float dy = camera_pos[1] - state.probe_front_centre[1];
-          const float dz = camera_pos[2] - state.probe_front_centre[2];
+          const float dx = desired_centre[0] - state.probe_front_centre[0];
+          const float dy = desired_centre[1] - state.probe_front_centre[1];
+          const float dz = desired_centre[2] - state.probe_front_centre[2];
           const float reanchor =
               std::clamp(std::isfinite(g_refl_probe_reanchor) ? g_refl_probe_reanchor : 2.f, 0.5f, 8.f);
           start = std::sqrt(dx * dx + dy * dy + dz * dz) > reanchor;
@@ -6540,25 +6678,54 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     ID3D11Device* device = nullptr;
     context->GetDevice(&device);
     WrvBackendState::WrvScreenTexture water = {};
+    WrvBackendState::WrvScreenTexture source = {};
+    WrvBackendState::WrvPyramid fill = {};
+    ID3D11ShaderResourceView* fill_srv = nullptr;
+    const uint32_t fill_levels =
+        std::clamp(1u + std::bit_width(std::max(depth_desc.Width, depth_desc.Height) - 1u), 1u, kWrvPyramidMaxLevels);
     const bool water_created = device != nullptr
-        && CreateWrvScreenTexture(device, depth_desc.Width, depth_desc.Height, DXGI_FORMAT_R16G16B16A16_FLOAT, water);
+        && CreateWrvScreenTexture(device, depth_desc.Width, depth_desc.Height, DXGI_FORMAT_R16G16B16A16_FLOAT, water)
+        && CreateWrvScreenTexture(device, depth_desc.Width, depth_desc.Height, DXGI_FORMAT_R8G8B8A8_UNORM, source);
+    // The fill pyramid is optional like the surface one: its failure leaves water on the Miss Fallback but keeps the trace.
+    bool fill_created = water_created
+        && CreatePyramid(device, depth_desc.Width, depth_desc.Height, fill_levels, DXGI_FORMAT_R16G16B16A16_FLOAT, fill)
+        && SUCCEEDED(device->CreateShaderResourceView(fill.texture, nullptr, &fill_srv));
     if (device != nullptr) {
       device->Release();
     }
     if (!water_created) {
       ReleaseWrvScreenTexture(water);
+      ReleaseWrvScreenTexture(source);
+      ReleasePyramid(fill);
+      ReleaseCom(fill_srv);
       SetWaterReason(state, "water_target");
       return false;
     }
+    if (!fill_created) {
+      ReleasePyramid(fill);
+      ReleaseCom(fill_srv);
+    }
     ReleaseWrvScreenTexture(state.water_refl);
+    ReleaseWrvScreenTexture(state.water_source);
+    ReleasePyramid(state.water_fill);
+    ReleaseCom(state.water_fill_srv);
     state.vram_bytes = state.vram_bytes >= state.water_refl_bytes ? state.vram_bytes - state.water_refl_bytes : 0u;
     state.water_refl = water;
+    state.water_source = source;
+    state.water_fill = fill;
+    state.water_fill_srv = fill_srv;
+    state.water_fill_levels = fill_created ? fill_levels : 0u;
     state.water_w = depth_desc.Width;
     state.water_h = depth_desc.Height;
-    state.water_refl_bytes = static_cast<uint64_t>(depth_desc.Width) * depth_desc.Height * 8u;
+    state.water_refl_bytes = static_cast<uint64_t>(depth_desc.Width) * depth_desc.Height * 8u
+        + static_cast<uint64_t>(depth_desc.Width) * depth_desc.Height * 4u;
+    if (fill_created) {
+      state.water_refl_bytes += static_cast<uint64_t>(depth_desc.Width) * depth_desc.Height * 8u * 4u / 3u;
+    }
     state.vram_bytes += state.water_refl_bytes;
     const FLOAT zero[4] = {0.f, 0.f, 0.f, 0.f};
     context->ClearUnorderedAccessViewFloat(state.water_refl.uav, zero);
+    context->ClearUnorderedAccessViewFloat(state.water_source.uav, zero);
   }
   // The SSR draw's own scene constants: view/proj/projInv/viewProjInv end at c23.
   ID3D11Buffer* scene_cb = nullptr;
@@ -6705,9 +6872,10 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     context->CSSetShaderResources(16u, 3u, refl_tail.data());
     context->CSSetSamplers(0u, 3u, samplers.data());
     context->CSSetShader(state.water_trace_cs, nullptr, 0u);
-    context->CSSetUnorderedAccessViews(0u, 1u, &state.water_refl.uav, nullptr);
+    std::array<ID3D11UnorderedAccessView*, 2> water_uavs = {state.water_refl.uav, state.water_source.uav};
+    context->CSSetUnorderedAccessViews(0u, 2u, water_uavs.data(), nullptr);
     context->Dispatch(CeilDiv(depth_desc.Width, 8u), CeilDiv(depth_desc.Height, 8u), 1u);
-    context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+    context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
     context->CSSetShaderResources(0u, 10u, kNullSrvs);
     context->CSSetShaderResources(16u, 3u, kNullSrvs);
     context->CSSetConstantBuffers(9u, 1u, kNullCbs);
@@ -6715,6 +6883,59 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     context->CSSetSamplers(0u, 3u, null_samplers.data());
   }
   PassEnd(context, profiler::WrvGpuRow::WATER_TRACE);
+
+  // M3.24h reflecting-floor height probe, water input: uses this draw's own layer depth and mrt0 and the scene constants
+  // already bound at b0, so the next frame's probe centre can sit above the water surface.
+  if (g_refl_probe >= 0.5f && ReflectionProbeHeight() > 0.f && state.probe_floor_cs != nullptr
+      && state.probe_floor_uav != nullptr && state.probe_floor_staging != nullptr) {
+    DispatchProbeFloor(context, 1u, 1u, nullptr, depth, mrt0, internal::g_render.camera_pos);
+  }
+
+  // M3.24h water probe thick-hit hole fill: the same pull-push fill the surface trace runs, at the water layer's own size,
+  // using the shared mip pass on a private pyramid. It is skipped for the Water Source view so debug colours are not
+  // blended, and leaves every water alpha (Water Confidence) untouched.
+  if (state.water_fill.texture != nullptr && state.water_fill_srv != nullptr && state.water_fill_levels > 0u
+      && state.water_source.texture != nullptr && state.water_fill_seed_cs != nullptr
+      && state.refl_fill_mips_cs != nullptr && state.water_fill_apply_cs != nullptr && g_refl_probe >= 0.5f
+      && g_refl_probe_hole_fill >= 0.5f
+      && RequestedDebugView() != static_cast<uint32_t>(WrvDebugView::WATER_SOURCE)) {
+    const uint32_t fill_groups_x = CeilDiv(depth_desc.Width, 8u);
+    const uint32_t fill_groups_y = CeilDiv(depth_desc.Height, 8u);
+    PassBegin(context, profiler::WrvGpuRow::WATER_HOLE_FILL);
+    {
+      std::array<ID3D11ShaderResourceView*, 2> srvs = {state.water_refl.srv, state.water_source.srv};
+      context->CSSetShaderResources(0u, 2u, srvs.data());
+      context->CSSetShader(state.water_fill_seed_cs, nullptr, 0u);
+      context->CSSetUnorderedAccessViews(0u, 1u, &state.water_fill.uav[0], nullptr);
+      context->Dispatch(fill_groups_x, fill_groups_y, 1u);
+      context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+      context->CSSetShaderResources(0u, 2u, kNullSrvs);
+    }
+    context->CSSetShader(state.refl_fill_mips_cs, nullptr, 0u);
+    for (uint32_t mip = 1u; mip < state.water_fill_levels; ++mip) {
+      ID3D11ShaderResourceView* source = state.water_fill.srv[mip - 1u];
+      ID3D11UnorderedAccessView* target = state.water_fill.uav[mip];
+      const uint32_t mip_w = std::max(depth_desc.Width >> mip, 1u);
+      const uint32_t mip_h = std::max(depth_desc.Height >> mip, 1u);
+      context->CSSetShaderResources(0u, 1u, &source);
+      context->CSSetUnorderedAccessViews(0u, 1u, &target, nullptr);
+      context->Dispatch(CeilDiv(mip_w, 8u), CeilDiv(mip_h, 8u), 1u);
+      context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+      context->CSSetShaderResources(0u, 1u, kNullSrvs);
+    }
+    {
+      std::array<ID3D11ShaderResourceView*, 2> srvs = {state.water_fill_srv, state.water_source.srv};
+      context->CSSetShaderResources(0u, 2u, srvs.data());
+      context->CSSetSamplers(1u, 1u, &state.linear_sampler);
+      context->CSSetShader(state.water_fill_apply_cs, nullptr, 0u);
+      context->CSSetUnorderedAccessViews(0u, 1u, &state.water_refl.uav, nullptr);
+      context->Dispatch(fill_groups_x, fill_groups_y, 1u);
+      context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+      context->CSSetSamplers(1u, 1u, kNullSamplers);
+      context->CSSetShaderResources(0u, 2u, kNullSrvs);
+    }
+    PassEnd(context, profiler::WrvGpuRow::WATER_HOLE_FILL);
+  }
   saved_compute.Restore(context);
   scene_cb->Release();
 
@@ -7285,6 +7506,47 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     state.world_foliage_exclusion = exclusion;
     state.world_foliage_exclusion_valid = true;
     state.frame_uncaptured_seen = 0u;
+    // M3.24h: clear the floor slots and consume the previous frame's readback before the probe centre is chosen, so a new
+    // floor height reaches this frame's re-anchor test. It runs before the clipmap origin update, whose teleport reset drops
+    // the probe cubes and the measured floor after this readback. A valid readback updates the measured floor to the highest
+    // valid slot mean (water versus surface, count at least 8), so a sea bed under a harbour cannot pull the probe below the
+    // water surface.
+    if (state.probe_floor != nullptr && state.probe_floor_uav != nullptr && state.probe_floor_staging != nullptr) {
+      if (state.probe_floor_pending) {
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (SUCCEEDED(context->Map(state.probe_floor_staging, 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT,
+                                   &mapped))) {
+          const float* slots = static_cast<const float*>(mapped.pData);
+          const uint32_t surface_count = static_cast<uint32_t>(std::max(0.f, std::round(slots[2])));
+          const uint32_t water_count = static_cast<uint32_t>(std::max(0.f, std::round(slots[6])));
+          float measured = 0.f;
+          bool measured_valid = false;
+          if (surface_count >= 8u && slots[1] > 0.f) {
+            measured = slots[0] / slots[1];
+            measured_valid = true;
+          }
+          if (water_count >= 8u && slots[5] > 0.f) {
+            const float water = slots[4] / slots[5];
+            measured = measured_valid ? std::max(measured, water) : water;
+            measured_valid = true;
+          }
+          if (measured_valid) {
+            state.probe_floor_y = measured;
+            state.probe_floor_valid = true;
+          }
+          state.probe_floor_surface_count = surface_count;
+          state.probe_floor_water_count = water_count;
+          context->Unmap(state.probe_floor_staging, 0u);
+          state.probe_floor_pending = false;
+        }
+      }
+      if (!state.probe_floor_pending) {
+        context->CopyResource(state.probe_floor_staging, state.probe_floor);
+        state.probe_floor_pending = true;
+      }
+      const FLOAT zero[4] = {0.f, 0.f, 0.f, 0.f};
+      context->ClearUnorderedAccessViewFloat(state.probe_floor_uav, zero);
+    }
     ClearFrameOctantMask(context);
     UpdateClipmapOrigins(context, render.camera_pos);
     UploadClipmapConstants(context);
@@ -7571,6 +7833,10 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.refl_probe_bytes = state.probe_bytes;
   g_runtime_stats.refl_probe_colour = state.probe_colour_tex[0] != nullptr;
   g_runtime_stats.refl_probe_colour_reason = state.probe_colour_reason;
+  g_runtime_stats.refl_probe_floor_y = state.probe_floor_y;
+  g_runtime_stats.refl_probe_floor_valid = state.probe_floor_valid;
+  g_runtime_stats.refl_probe_floor_surface_count = state.probe_floor_surface_count;
+  g_runtime_stats.refl_probe_floor_water_count = state.probe_floor_water_count;
   g_runtime_stats.foliage_exclusion = g_ao_exclude_foliage >= 0.5f;
   g_runtime_stats.foliage_pairs = static_cast<uint32_t>(state.foliage_draw_pairs.size());
   g_runtime_stats.foliage_ambiguous = state.foliage_ambiguous_pairs;

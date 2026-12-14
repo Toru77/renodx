@@ -9,6 +9,8 @@
 //
 // Inputs: t0 the whole fill pyramid, t1 refl source, s1 linear clamp. Outputs: u0 the trace, written in place.
 
+#include "wrv_refl_fill.hlsli"
+
 Texture2D<float4> g_fill : register(t0);
 Texture2D<float4> g_refl_source : register(t1);
 RWTexture2D<float4> g_refl_trace : register(u0);
@@ -29,16 +31,9 @@ void main(uint2 tp : SV_DispatchThreadID)
   const float hole = (probe_code == 2u) ? saturate(1.0 - ssr_weight) : 0.0;
   if (hole <= 0.0) return;
 
-  uint fill_w = 0u;
-  uint fill_h = 0u;
-  uint fill_levels = 0u;
-  g_fill.GetDimensions(0u, fill_w, fill_h, fill_levels);
   const float2 uv = (float2(tp) + 0.5) / float2(trace_w, trace_h);
-  for (uint level = 1u; level < fill_levels; ++level) {
-    const float4 tap = g_fill.SampleLevel(g_linear_sampler, uv, (float)level);
-    if (tap.a <= 0.01) continue;
-    const float4 trace = g_refl_trace[tp];
-    g_refl_trace[tp] = float4(lerp(trace.rgb, tap.rgb / tap.a, hole), lerp(trace.a, 1.0, hole));
-    return;
-  }
+  float3 fill = 0.0;
+  if (!WrvFillTap(g_fill, g_linear_sampler, uv, fill)) return;
+  const float4 trace = g_refl_trace[tp];
+  g_refl_trace[tp] = float4(lerp(trace.rgb, fill, hole), lerp(trace.a, 1.0, hole));
 }
