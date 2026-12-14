@@ -183,10 +183,11 @@ struct alignas(16) WrvReflectionCb {
   float miss[4];          // x miss fallback, y strength, z env cube face texels, w env cube mip count
   float denoise[4];       // x temporal strength, y clamp sigma, z mirror sharpness, w probe swap transition
   float roughness[4];     // x roughness scale, y roughness curve, z mirror threshold, w unused
-  float trace[4];         // x SSR occluded hits (0 reject, 1 continue), y unused, z water intensity,
-                          // w water roughness mode
+  float trace[4];         // x SSR occluded hits (0 reject, 1 continue), y water occluded fill (0 off, 1 neighbour,
+                          // 2 game style), z water intensity, w water roughness mode
   float apply[4];         // x surfaces, y crystal, z planar mirrors, w water confidence
-  float fallback[4];      // x rough fallback start, y rough fallback width, z water custom roughness, w unused
+  float fallback[4];      // x rough fallback start, y rough fallback width, z water custom roughness, w water temporal
+                          // strength
   uint32_t ssr[4];        // x enable, y colour source, z rays per quad, w most detailed mip
   float ssr_fade[4];      // x roughness cutoff, y roughness fade width, z grazing fade start, w grazing fade end
   float ssr_hit[4];       // x edge fade, y confidence strength, z depth thickness (m), w max ray length (m)
@@ -335,6 +336,10 @@ inline float g_refl_water_intensity = 1.f;
 inline float g_refl_water_roughness = 1.f;  // 0 Mirror, 1 Game, 2 Custom
 inline float g_refl_water_roughness_value = 0.1f;
 inline float g_refl_water_confidence = 1.f;
+// M3.24m: what is left after SSR and the probe either stays the game's water (0 Off), is filled from the surrounding
+// reflection (1 Neighbour Fill), or accepts occluded hits and blends temporally like the game's SSR (2 Game Style).
+inline float g_refl_water_occluded_fill = 1.f;
+inline float g_refl_water_temporal = 0.85f;
 // M3.22 reflection probe: a camera-anchored depth cube of the static scene, captured by replaying the game's draws through
 // the voxelizer's geometry shader. Range is the cube's radius in meters; reanchor is how far the camera may travel from the
 // front probe's centre before a new cube is filled. Resolution is a 256/512/1024 texel index. M3.23 traces it for
@@ -750,6 +755,7 @@ enum class WrvGpuRow : uint32_t {
   REFL_HOLE_FILL,
   REFL_PROBE_FLOOR,
   WATER_HOLE_FILL,
+  WATER_TEMPORAL,
   GAME_LIGHTING_DRAW,
   KAI_REFLECTIVE_DRAW,
   COUNT,
@@ -1021,6 +1027,7 @@ struct WrvRuntimeStats {
   // why it did not bind ("none", "ok" or the first failure's cause).
   bool reflections_water_active = false;
   bool reflections_water_bound = false;
+  bool refl_water_history_valid = false;
   std::string refl_water_hook = "none";
   std::string refl_water_reason = "none";
   // M3.21: the reflection world cache, its entry count, whether it captured this frame, why it did not and its footprint.
@@ -1182,6 +1189,7 @@ struct WrvM0Census {
   // M3.4 water reflections, published once per present.
   bool wrv_refl_water_active = false;
   bool wrv_refl_water_bound = false;
+  bool wrv_refl_water_history_valid = false;
   std::string wrv_refl_water_hook = "none";
   std::string wrv_refl_water_reason = "none";
   // M3.21 reflection world cache, published once per present.

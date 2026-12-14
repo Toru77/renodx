@@ -1310,6 +1310,7 @@ inline void PublishSnapshot() {
     census.wrv_scene_copy_mips = g_runtime_stats.scene_copy_mips;
     census.wrv_refl_water_active = g_runtime_stats.reflections_water_active;
     census.wrv_refl_water_bound = g_runtime_stats.reflections_water_bound;
+    census.wrv_refl_water_history_valid = g_runtime_stats.refl_water_history_valid;
     census.wrv_refl_water_hook = g_runtime_stats.refl_water_hook;
     census.wrv_refl_water_reason = g_runtime_stats.refl_water_reason;
     census.wrv_refl_cache_on = g_runtime_stats.refl_cache_on;
@@ -1900,6 +1901,8 @@ inline void CopyReportToClipboard(const char* game) {
     const char* refl_denoiser = g_refl_denoiser < 0.5f ? "simple" : (g_refl_denoiser < 1.5f ? "dnsr" : "off");
     const char* refl_water_roughness =
         g_refl_water_roughness < 0.5f ? "mirror" : (g_refl_water_roughness < 1.5f ? "game" : "custom");
+    const char* refl_water_occluded_fill = g_refl_water_occluded_fill < 0.5f ? "off"
+        : (g_refl_water_occluded_fill < 1.5f ? "neighbour" : "game");
     const int refl_spatial_radius = std::clamp<int>(static_cast<int>(std::lround(g_refl_spatial_radius)), 0, 3);
     text += std::format("[wrv_reflections]\n  on={} bound={} temporal={} trace={} env_face={} env_levels={} "
                         "vram_mb={:.2f}\n"
@@ -1913,7 +1916,7 @@ inline void CopyReportToClipboard(const char* game) {
                         "  denoiser={} reprojection={} spatial_radius={} blur={} variance_guided={} "
                         "variance_threshold={:.4f}\n"
                         "  water={} apply={} bound={} hook={} reason={} intensity={:.2f} roughness={} value={:.3f} "
-                        "confidence={:.2f}\n"
+                        "confidence={:.2f} occluded_fill={} temporal={:.2f} history={}\n"
                         "  cache={} entries={} captured={} reason={} vram_mb={:.2f}\n",
                         census.wrv_refl_active ? "on" : "off", census.wrv_refl_bound ? "yes" : "no",
                         census.wrv_refl_temporal_active ? "yes" : "no", refl_trace, census.wrv_refl_env_face,
@@ -1937,7 +1940,8 @@ inline void CopyReportToClipboard(const char* game) {
                         census.wrv_refl_water_active ? "on" : "off", g_refl_apply_water >= 0.5f ? 1 : 0,
                         census.wrv_refl_water_bound ? "yes" : "no", census.wrv_refl_water_hook.c_str(),
                         census.wrv_refl_water_reason.c_str(), g_refl_water_intensity, refl_water_roughness,
-                        g_refl_water_roughness_value, g_refl_water_confidence,
+                        g_refl_water_roughness_value, g_refl_water_confidence, refl_water_occluded_fill,
+                        g_refl_water_temporal, census.wrv_refl_water_history_valid ? "valid" : "reset",
                         census.wrv_refl_cache_on ? "on" : "off", census.wrv_refl_cache_entries,
                         census.wrv_refl_cache_captured ? "yes" : "no", census.wrv_refl_cache_reason.c_str(),
                         static_cast<double>(census.wrv_refl_cache_bytes) / (1024.0 * 1024.0));

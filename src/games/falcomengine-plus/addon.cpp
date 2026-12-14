@@ -21667,6 +21667,36 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
         return wrv_visible() && wrv_water_row_enabled();
       },
   });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflWaterOccludedFill",
+      .binding = &falcom_wrv::g_refl_water_occluded_fill,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Water Occluded Fill",
+      .section = "WRV Reflections",
+      .tooltip = "What is left after SSR and the probe either stays the game's water (Off), is filled from the surrounding "
+                 "reflection (Neighbour Fill), or takes the colour of the object in front with a temporal blend, like "
+                 "the game's SSR (Game Style).",
+      .labels = {"Off", "Neighbour Fill", "Game Style"},
+      .is_visible = [wrv_visible, wrv_water_row_enabled]() {
+        return wrv_visible() && wrv_water_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflWaterTemporal",
+      .binding = &falcom_wrv::g_refl_water_temporal,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.85f,
+      .label = "Water Temporal",
+      .section = "WRV Reflections",
+      .tooltip = "How much of last frame's water reflection is kept; higher is smoother but ghosts more.",
+      .min = 0.f,
+      .max = 0.95f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_water_row_enabled]() {
+        return wrv_visible() && wrv_water_row_enabled() && falcom_wrv::g_refl_water_occluded_fill >= 1.5f;
+      },
+  });
   falcom_world::Use(DLL_PROCESS_ATTACH, IsSora2nd());
   falcom_ui::Use(DLL_PROCESS_ATTACH, &settings);
   falcom_world::bvh::SyncBvhSettings();

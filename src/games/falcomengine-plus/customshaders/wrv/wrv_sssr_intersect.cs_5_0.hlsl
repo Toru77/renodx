@@ -126,7 +126,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
   const float footprint_half_angle = (mirror_ray && guide.x > 0.0) ? WrvReflectionHalfAngle(guide.x) : 0.0;
   WrvSsrHit trace = WrvSsrTraceHit(g_hiz, g_mrt0, g_scene, g_depth, g_motion, g_point_sampler, g_linear_sampler,
                                    screen_origin, uv, hit, screen_direction, full, full, projInv_g, viewProjInv_g,
-                                   footprint_half_angle, exhausted);
+                                   footprint_half_angle, exhausted, false);
   trace.continued = continued && trace.reject == 0u;
   WrvSsrStore(coords, trace_dims, trace.radiance, trace.confidence, trace.distance);
   // Rays per Quad < 4 fills the rest of the quad with this ray, so the resolve sees no holes at trace resolution.

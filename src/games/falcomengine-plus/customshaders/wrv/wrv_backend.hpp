@@ -360,6 +360,21 @@ struct WrvBackendState {
   WrvPyramid water_fill = {};
   ID3D11ShaderResourceView* water_fill_srv = nullptr;
   uint32_t water_fill_levels = 0u;
+  // M3.24m Game Style water temporal pass: two ping-pong rgba16f outputs and two R32F linear-depth textures at the
+  // water layer size, created and released with water_refl and counted in water_refl_bytes. The SSR shaders read the
+  // output slot the temporal pass wrote this frame; modes 0/1 keep reading water_refl.
+  struct WaterTemporalState {
+    uint64_t frame = std::numeric_limits<uint64_t>::max();
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint32_t debug_view = 0u;
+    bool valid = false;
+  };
+  std::array<WrvScreenTexture, 2> water_temporal = {};
+  std::array<WrvScreenTexture, 2> water_linear_depth = {};
+  uint32_t water_temporal_index = 0u;
+  WaterTemporalState water_temporal_state = {};
+  bool water_temporal_history_valid = false;
   uint32_t water_w = 0u;
   uint32_t water_h = 0u;
   uint64_t water_refl_bytes = 0u;
@@ -520,6 +535,8 @@ struct WrvBackendState {
   // so it is only created when typed UAV loads are available.
   ID3D11ComputeShader* water_fill_seed_cs = nullptr;
   ID3D11ComputeShader* water_fill_apply_cs = nullptr;
+  // M3.24m water Game Style temporal blend; optional like the hole fill, so a failure only skips the temporal blend.
+  ID3D11ComputeShader* water_temporal_cs = nullptr;
   // M3.24g probe thick-hit hole fill. The apply pass loads and rewrites the RGBA16F trace through its UAV, so it is only
   // created when typed UAV loads are available; the seed and mip passes never need them.
   ID3D11ComputeShader* refl_fill_seed_cs = nullptr;
@@ -1308,6 +1325,11 @@ inline void ReleaseReflectionChain(WrvBackendState& state) {
   ReleaseCom(state.scene_color_tex);
   ReleaseWrvScreenTexture(state.water_refl);
   ReleaseWrvScreenTexture(state.water_source);
+  for (auto& slot : state.water_temporal) ReleaseWrvScreenTexture(slot);
+  for (auto& slot : state.water_linear_depth) ReleaseWrvScreenTexture(slot);
+  state.water_temporal_index = 0u;
+  state.water_temporal_state = {};
+  state.water_temporal_history_valid = false;
   ReleasePyramid(state.water_fill);
   ReleaseCom(state.water_fill_srv);
   state.water_fill_levels = 0u;
@@ -1444,6 +1466,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.water_trace_cs);
   ReleaseCom(state.water_fill_seed_cs);
   ReleaseCom(state.water_fill_apply_cs);
+  ReleaseCom(state.water_temporal_cs);
   ReleaseCom(state.refl_cache_write_cs);
   ReleaseCom(state.probe_seed_cs);
   ReleaseCom(state.probe_colour_cs);
@@ -2168,6 +2191,10 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
   }
   if (state.typed_uav_load && state.water_fill_apply_cs == nullptr) {
     CreateComputeShader(device, __wrv_water_fill_apply, &state.water_fill_apply_cs);
+  }
+  // M3.24m water Game Style temporal blend: optional like the hole fill, so a failure only skips the temporal blend.
+  if (state.water_temporal_cs == nullptr) {
+    CreateComputeShader(device, __wrv_water_temporal, &state.water_temporal_cs);
   }
   // M3.21 world-cache write: optional, so a failure only turns the cache off.
   if (state.refl_cache_write_cs == nullptr) {
@@ -4823,6 +4850,8 @@ inline void FillReflectionSettings(WrvReflectionCb& cb) {
   cb.roughness[1] = std::clamp(g_refl_roughness_curve, 0.25f, 4.f);
   cb.roughness[2] = std::clamp(g_refl_mirror_threshold, 0.f, 0.3f);
   cb.trace[0] = std::lround(g_refl_ssr_occluded_hits) >= 1 ? 1.f : 0.f;
+  cb.trace[1] = static_cast<float>(
+      std::clamp<int>(static_cast<int>(std::lround(g_refl_water_occluded_fill)), 0, 2));
   cb.trace[2] = std::clamp(g_refl_water_intensity, 0.f, 2.f);
   cb.trace[3] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_water_roughness)), 0, 2));
   cb.apply[0] = g_refl_apply_surfaces >= 0.5f ? 1.f : 0.f;
@@ -4832,6 +4861,7 @@ inline void FillReflectionSettings(WrvReflectionCb& cb) {
   cb.fallback[0] = std::clamp(g_refl_fallback_start, 0.f, 1.f);
   cb.fallback[1] = std::clamp(g_refl_fallback_width, 0.01f, 0.5f);
   cb.fallback[2] = std::clamp(g_refl_water_roughness_value, 0.f, 0.3f);
+  cb.fallback[3] = std::clamp(g_refl_water_temporal, 0.f, 0.95f);
   cb.ssr[1] =
       static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_refl_ssr_colour_source)), 0, 1));
   cb.ssr[2] = 1u
@@ -6689,13 +6719,21 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     context->GetDevice(&device);
     WrvBackendState::WrvScreenTexture water = {};
     WrvBackendState::WrvScreenTexture source = {};
+    std::array<WrvBackendState::WrvScreenTexture, 2> temporal = {};
+    std::array<WrvBackendState::WrvScreenTexture, 2> linear_depth = {};
     WrvBackendState::WrvPyramid fill = {};
     ID3D11ShaderResourceView* fill_srv = nullptr;
     const uint32_t fill_levels =
         std::clamp(1u + std::bit_width(std::max(depth_desc.Width, depth_desc.Height) - 1u), 1u, kWrvPyramidMaxLevels);
     const bool water_created = device != nullptr
         && CreateWrvScreenTexture(device, depth_desc.Width, depth_desc.Height, DXGI_FORMAT_R16G16B16A16_FLOAT, water)
-        && CreateWrvScreenTexture(device, depth_desc.Width, depth_desc.Height, DXGI_FORMAT_R8G8B8A8_UNORM, source);
+        && CreateWrvScreenTexture(device, depth_desc.Width, depth_desc.Height, DXGI_FORMAT_R8G8B8A8_UNORM, source)
+        && CreateWrvScreenTexture(device, depth_desc.Width, depth_desc.Height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                  temporal[0])
+        && CreateWrvScreenTexture(device, depth_desc.Width, depth_desc.Height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                  temporal[1])
+        && CreateWrvScreenTexture(device, depth_desc.Width, depth_desc.Height, DXGI_FORMAT_R32_FLOAT, linear_depth[0])
+        && CreateWrvScreenTexture(device, depth_desc.Width, depth_desc.Height, DXGI_FORMAT_R32_FLOAT, linear_depth[1]);
     // The fill pyramid is optional like the surface one: its failure leaves water on the Miss Fallback but keeps the trace.
     bool fill_created = water_created
         && CreatePyramid(device, depth_desc.Width, depth_desc.Height, fill_levels, DXGI_FORMAT_R16G16B16A16_FLOAT, fill)
@@ -6706,6 +6744,8 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     if (!water_created) {
       ReleaseWrvScreenTexture(water);
       ReleaseWrvScreenTexture(source);
+      for (auto& slot : temporal) ReleaseWrvScreenTexture(slot);
+      for (auto& slot : linear_depth) ReleaseWrvScreenTexture(slot);
       ReleasePyramid(fill);
       ReleaseCom(fill_srv);
       SetWaterReason(state, "water_target");
@@ -6717,18 +6757,25 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     }
     ReleaseWrvScreenTexture(state.water_refl);
     ReleaseWrvScreenTexture(state.water_source);
+    for (auto& slot : state.water_temporal) ReleaseWrvScreenTexture(slot);
+    for (auto& slot : state.water_linear_depth) ReleaseWrvScreenTexture(slot);
+    state.water_temporal_index = 0u;
+    state.water_temporal_state = {};
+    state.water_temporal_history_valid = false;
     ReleasePyramid(state.water_fill);
     ReleaseCom(state.water_fill_srv);
     state.vram_bytes = state.vram_bytes >= state.water_refl_bytes ? state.vram_bytes - state.water_refl_bytes : 0u;
     state.water_refl = water;
     state.water_source = source;
+    state.water_temporal = temporal;
+    state.water_linear_depth = linear_depth;
     state.water_fill = fill;
     state.water_fill_srv = fill_srv;
     state.water_fill_levels = fill_created ? fill_levels : 0u;
     state.water_w = depth_desc.Width;
     state.water_h = depth_desc.Height;
-    state.water_refl_bytes = static_cast<uint64_t>(depth_desc.Width) * depth_desc.Height * 8u
-        + static_cast<uint64_t>(depth_desc.Width) * depth_desc.Height * 4u;
+    // water_refl (8) + water_source (4) + the two temporal outputs (16) + the two linear-depth textures (8) per texel.
+    state.water_refl_bytes = static_cast<uint64_t>(depth_desc.Width) * depth_desc.Height * (8u + 4u + 16u + 8u);
     if (fill_created) {
       state.water_refl_bytes += static_cast<uint64_t>(depth_desc.Width) * depth_desc.Height * 8u * 4u / 3u;
     }
@@ -6736,6 +6783,8 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     const FLOAT zero[4] = {0.f, 0.f, 0.f, 0.f};
     context->ClearUnorderedAccessViewFloat(state.water_refl.uav, zero);
     context->ClearUnorderedAccessViewFloat(state.water_source.uav, zero);
+    for (const auto& slot : state.water_temporal) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
+    for (const auto& slot : state.water_linear_depth) context->ClearUnorderedAccessViewFloat(slot.uav, zero);
   }
   // The SSR draw's own scene constants: view/proj/projInv/viewProjInv end at c23.
   ID3D11Buffer* scene_cb = nullptr;
@@ -6756,6 +6805,11 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   reshade::api::device* rx_device = cmd_list->get_device();
   if (g_temporal_provider != nullptr && rx_device != nullptr) temporal = g_temporal_provider(rx_device);
   const bool motion_ok = temporal.motion.handle != 0u && !temporal.guard && temporal.frame != 0u;
+  const uint32_t debug_view = RequestedDebugView();
+  const bool fill_debug_view = debug_view == static_cast<uint32_t>(WrvDebugView::WATER_SOURCE)
+      || debug_view == static_cast<uint32_t>(WrvDebugView::WATER_SSR_REJECT);
+  const uint32_t fill_mode = static_cast<uint32_t>(
+      std::clamp<int>(static_cast<int>(std::lround(g_refl_water_occluded_fill)), 0, 2));
 
   const uint32_t colour_source =
       static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_refl_ssr_colour_source)), 0, 1));
@@ -6775,7 +6829,8 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   cb.dims[3] = depth_desc.Height;
   cb.flags[0] = static_cast<uint32_t>(g_game_profile) - 1u;
   cb.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
-  // The water trace runs at the layer size and keeps no history, so the divisor is 1 and history is invalid.
+  // The water trace runs at the layer size and keeps no history, so the divisor is 1 and its history flag is clear; the
+  // M3.24m temporal pass uploads the same cb with that flag set when its previous draw is valid.
   cb.flags[2] = 1u;
   cb.flags[3] = 0u;
   FillReflectionSettings(cb);
@@ -6806,7 +6861,7 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   WrvPassCb pass = {};
   pass.flags[1] = internal::g_render.depth_inverted ? 1u : 0u;
   // M3.24e: the water trace reads the selected debug view from b12 to paint Water Source; no other view changes its output.
-  pass.flags[0] = RequestedDebugView();
+  pass.flags[0] = debug_view;
   UploadPassConstants(context, pass);
   BindComputeConstants(context, scene_cb);
   ID3D11Buffer* reflection_cb = state.reflection_cb;
@@ -6901,15 +6956,15 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     DispatchProbeFloor(context, 1u, 1u, nullptr, depth, mrt0, internal::g_render.camera_pos);
   }
 
-  // M3.24h water probe thick-hit hole fill: the same pull-push fill the surface trace runs, at the water layer's own size,
-  // using the shared mip pass on a private pyramid. It is skipped for the Water Source and Water SSR Reject views so
-  // debug colours are not blended, and leaves every water alpha (Water Confidence) untouched.
+  // M3.24h/M3.24m water hole fill: the same pull-push fill the surface trace runs, at the water layer's own size, using the
+  // shared mip pass on a private pyramid. It runs for a probe thick hit while the probe and Probe Hole Fill are on, or in
+  // Neighbour Fill (mode 1) with the probe off too; it is skipped for the Water Source and Water SSR Reject views so debug
+  // colours are not blended. b10 still holds the reflection cb uploaded for the trace, which the apply pass reads for its
+  // mode and confidence.
   if (state.water_fill.texture != nullptr && state.water_fill_srv != nullptr && state.water_fill_levels > 0u
       && state.water_source.texture != nullptr && state.water_fill_seed_cs != nullptr
-      && state.refl_fill_mips_cs != nullptr && state.water_fill_apply_cs != nullptr && g_refl_probe >= 0.5f
-      && g_refl_probe_hole_fill >= 0.5f
-      && RequestedDebugView() != static_cast<uint32_t>(WrvDebugView::WATER_SOURCE)
-      && RequestedDebugView() != static_cast<uint32_t>(WrvDebugView::WATER_SSR_REJECT)) {
+      && state.refl_fill_mips_cs != nullptr && state.water_fill_apply_cs != nullptr
+      && ((g_refl_probe >= 0.5f && g_refl_probe_hole_fill >= 0.5f) || fill_mode == 1u) && !fill_debug_view) {
     const uint32_t fill_groups_x = CeilDiv(depth_desc.Width, 8u);
     const uint32_t fill_groups_y = CeilDiv(depth_desc.Height, 8u);
     PassBegin(context, profiler::WrvGpuRow::WATER_HOLE_FILL);
@@ -6947,10 +7002,69 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     }
     PassEnd(context, profiler::WrvGpuRow::WATER_HOLE_FILL);
   }
+
+  // M3.24m Game Style water temporal pass: reprojects the previous water output and clamps it to the current 3x3
+  // neighbourhood, writing the ping-pong output and this frame's linear depth. Skipped for the Water Source and Water SSR
+  // Reject views and modes 0/1; any skipped or changed frame, size, mode or debug view resets the history.
+  bool water_temporal_ran = false;
+  const bool water_temporal_ready = fill_mode == 2u && !fill_debug_view
+      && state.water_temporal_cs != nullptr && state.water_source.texture != nullptr
+      && state.water_temporal[0].texture != nullptr && state.water_temporal[1].texture != nullptr
+      && state.water_linear_depth[0].texture != nullptr && state.water_linear_depth[1].texture != nullptr;
+  if (!water_temporal_ready) {
+    state.water_temporal_state = {};
+    state.water_temporal_history_valid = false;
+  } else {
+    const bool history_valid = motion_ok && state.water_temporal_state.valid
+        && temporal.frame == state.water_temporal_state.frame + 1u
+        && state.water_temporal_state.width == depth_desc.Width
+        && state.water_temporal_state.height == depth_desc.Height
+        && state.water_temporal_state.debug_view == debug_view;
+    const uint32_t history_index = state.water_temporal_index;
+    const uint32_t write_index = history_index ^ 1u;
+    cb.flags[3] = history_valid ? 1u : 0u;
+    if (upload_reflection_cb(0u)) {
+      std::array<ID3D11ShaderResourceView*, 6> srvs = {
+          state.water_refl.srv,
+          state.water_temporal[history_index].srv,
+          depth,
+          state.water_linear_depth[history_index].srv,
+          motion_ok ? NativeView(temporal.motion) : nullptr,
+          state.water_source.srv,
+      };
+      std::array<ID3D11UnorderedAccessView*, 2> uavs = {
+          state.water_temporal[write_index].uav, state.water_linear_depth[write_index].uav};
+      std::array<ID3D11SamplerState*, 2> samplers = {state.point_sampler, state.linear_sampler};
+      context->CSSetShaderResources(0u, 6u, srvs.data());
+      context->CSSetSamplers(0u, 2u, samplers.data());
+      context->CSSetShader(state.water_temporal_cs, nullptr, 0u);
+      context->CSSetUnorderedAccessViews(0u, 2u, uavs.data(), nullptr);
+      PassBegin(context, profiler::WrvGpuRow::WATER_TEMPORAL);
+      context->Dispatch(CeilDiv(depth_desc.Width, 8u), CeilDiv(depth_desc.Height, 8u), 1u);
+      PassEnd(context, profiler::WrvGpuRow::WATER_TEMPORAL);
+      context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
+      context->CSSetSamplers(0u, 2u, kNullSamplers);
+      context->CSSetShaderResources(0u, 6u, kNullSrvs);
+      state.water_temporal_index = write_index;
+      state.water_temporal_state = {
+          .frame = temporal.frame,
+          .width = depth_desc.Width,
+          .height = depth_desc.Height,
+          .debug_view = debug_view,
+          .valid = true,
+      };
+      state.water_temporal_history_valid = history_valid;
+      water_temporal_ran = true;
+    } else {
+      state.water_temporal_state = {};
+      state.water_temporal_history_valid = false;
+    }
+  }
   saved_compute.Restore(context);
   scene_cb->Release();
 
-  ID3D11ShaderResourceView* water_view = state.water_refl.srv;
+  ID3D11ShaderResourceView* water_view =
+      water_temporal_ran ? state.water_temporal[state.water_temporal_index].srv : state.water_refl.srv;
   context->PSSetShaderResources(52u, 1u, &water_view);
   state.t52_bound = true;
   state.water_refl_bound = true;
@@ -7481,6 +7595,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     // M3.4: the water trace's verdict is per frame, so a frame without a water SSR draw cannot report the last one.
     state.water_refl_active = false;
     state.water_refl_bound = false;
+    state.water_temporal_history_valid = false;
     state.water_hook = "none";
     state.water_reason = "none";
     // A wave is done once a whole frame admitted no uncaptured draw, or once a wave that still has queued work outlives
@@ -7816,6 +7931,7 @@ inline void PublishRuntimeStats() {
   }
   g_runtime_stats.reflections_water_active = state.water_refl_active;
   g_runtime_stats.reflections_water_bound = state.water_refl_bound;
+  g_runtime_stats.refl_water_history_valid = state.water_temporal_history_valid;
   g_runtime_stats.refl_water_hook = state.water_hook;
   g_runtime_stats.refl_water_reason = state.water_reason;
   g_runtime_stats.refl_cache_on = state.refl_cache_buffer != nullptr;

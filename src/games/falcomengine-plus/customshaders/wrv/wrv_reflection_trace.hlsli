@@ -41,6 +41,7 @@ struct WrvSsrHit {
                         // 6/7 thickness converged/out of steps, 8 history reprojection off-screen; 9 is added by water
   float miss_distance;  // M3.24l: thickness distance of a thickness reject (6/7), 0 otherwise
   bool continued;       // M3.24l: the accepted hit was found after at least one Continue restart
+  bool occluded_hit;    // M3.24m: Game Style accepted a converged thickness reject (code 6) like the game's SSR
 };
 
 // The pyramid is allocated at WrvHizDims(full), so coarse levels are indexed by their padded size while the uv space the
@@ -229,12 +230,13 @@ float3 WrvSsrMarch(Texture2D<float> hiz, float3 origin, float3 direction, bool i
 // test allows both SSR Depth Thickness and 1.5 mip-0 texel steps of the ray, and the back-face test tolerates sideways
 // silhouette normals. M3.12: a non-zero `footprint_half_angle` (a Mirror ray with roughness) fetches the colour from
 // the scene-copy mip whose texels span that footprint at the hit, so the screen-space reflection blurs by the surface's
-// roughness instead of staying razor sharp.
+// roughness instead of staying razor sharp. M3.24m: `accept_occluded` (water Game Style) accepts a converged thickness
+// reject (code 6, after Continue) with full confidence like the game's own SSR; code 7 (out of steps) stays rejected.
 WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<float4> scene,
                          Texture2D<float4> depth, Texture2D<float4> motion, SamplerState point_sampler,
                          SamplerState linear_sampler, float3 screen_origin, float2 uv, float3 hit, float3 direction,
                          uint2 full, uint2 mrt_dims, float4x4 proj_inv, float4x4 view_proj_inv,
-                         float footprint_half_angle, bool exhausted) {
+                         float footprint_half_angle, bool exhausted, bool accept_occluded) {
   WrvSsrHit result;
   result.radiance = 0.0;
   result.confidence = 0.0;
@@ -242,6 +244,7 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
   result.reject = 0u;
   result.miss_distance = 0.0;
   result.continued = false;
+  result.occluded_hit = false;
   if (!all(hit.xy >= 0.0) || !all(hit.xy <= 1.0)) {
     result.reject = 1u;
     return result;
@@ -273,6 +276,9 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
     thickness_confidence *= thickness_confidence;
     if (thickness_confidence > 0.0) {
       confidence = thickness_confidence;
+    } else if (!exhausted && accept_occluded) {
+      confidence = 1.0;
+      result.occluded_hit = true;
     } else {
       reject = exhausted ? 7u : 6u;
       result.miss_distance = thickness_distance;
@@ -317,6 +323,7 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
       } else {
         confidence = 0.0;
         reject = 8u;
+        result.occluded_hit = false;
       }
     }
   }

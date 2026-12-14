@@ -14,21 +14,23 @@
 //
 // SSR Ray Mirror (the default) uses the exact reflection of the view direction about the normal for every water pixel,
 // and a zero water roughness is always a mirror whatever that setting says; a non-zero roughness then blurs the hit
-// through the scene copy's mip chain (SSR Roughness Blur). Random samples the roughness lobe with the VNDF. No temporal
-// pass: water is a mirror or nearly so, so the mirror ray is deterministic and the probe trace supplies the rest. The
-// game's own water SSR temporal lerp is skipped for these pixels, and the downstream TAA/upscaler sees the same steady
-// signal Sora 2nd's path-traced water already provides.
+// through the scene copy's mip chain (SSR Roughness Blur). Random samples the roughness lobe with the VNDF. This pass
+// keeps no history: water is a mirror or nearly so, so the mirror ray is deterministic and the probe trace supplies the
+// rest; the M3.24m Game Style temporal blend runs in wrv_water_temporal. The game's own water SSR temporal lerp is
+// skipped for these pixels, and the downstream TAA/upscaler sees the same steady signal Sora 2nd's path-traced water
+// already provides.
 //
 // Inputs: t0 water SSR layer depth, t1 water SSR layer mrt0 (normal + water mask), t2 water roughness source (Kai mrt1,
 // Sora 1st mrt2; unused by Sora 2nd), t3 depth pyramid, t4 scene colour, t5 motion, t7 resolved sky, t8 the lighting
 // draw's environment cube (optional, last miss fallback), t9 IS-FAST noise, t16 the world-space hash cache entries
 // (optional), t17 the front reflection probe's depth cube, t18 its colour cube, b0 cb_scene, b9 WrvProbe, b10 WrvReflection
-// (refl_trace.x occluded hits mode, refl_trace.z intensity, refl_trace.w roughness mode, refl_fallback.z custom
-// roughness, refl_apply.w confidence, refl_ssr_flags.z bit3 ray mode random), b11 WrvClipmap, b12 WrvPass (flags.x = the
-// selected debug view, which the Water Source and Water SSR Reject views read). s1 linear, s2 point.
+// (refl_trace.x occluded hits mode, refl_trace.y water occluded fill mode 0/1/2, refl_trace.z intensity, refl_trace.w
+// roughness mode, refl_fallback.z custom roughness, refl_apply.w confidence, refl_ssr_flags.z bit3 ray mode random),
+// b11 WrvClipmap, b12 WrvPass (flags.x = the selected debug view, which the Water Source and Water SSR Reject views
+// read). s1 linear, s2 point.
 // Outputs: u0 rgb radiance + coverage, or the Water Source / Water SSR Reject debug colour with alpha 1; u1 water source
-// (M3.24h, RGBA8: x = ssr_weight, y = covered, z = 0, w = probe_code / 6) for the water hole fill, zero where u0 is zero
-// or debug.
+// (M3.24h/M3.24m, RGBA8: x = ssr_weight, y = covered, z = hole, w = probe_code / 6) for the water hole fill, zero where
+// u0 is zero or debug.
 
 #define WRV_GI_SH_NO_CBUFFER
 #include "../../include/mrt_normal.hlsli"
@@ -141,8 +143,9 @@ void main(uint2 p : SV_DispatchThreadID)
   const bool is_mirror = water_roughness <= 0.0;
   const bool mirror_ray = is_mirror || (refl_ssr_flags.z & 8u) == 0u;
   const uint frame = refl_ssr_flags.z >> 8u;
+  const uint fill_mode = (uint)refl_trace.y;
   float2 random = 0.0;
-  if (!mirror_ray) {
+  if (!mirror_ray || fill_mode == 2u) {
     if ((refl_ssr_flags.z & 2u) != 0u) {
       const float2 noise = g_isfast_noise.Load(int4(int2(p & 127u), int(frame) & 31, 0)).rg;
       const float rotation = (float)(frame & 255u);
@@ -157,10 +160,11 @@ void main(uint2 p : SV_DispatchThreadID)
   uint ssr_reject = 0u;
   float ssr_miss_distance = 0.0;
   bool ssr_continued = false;
+  bool ssr_occluded = false;
   if (refl_ssr.x != 0u) {
     const float alpha = saturate(WrvReflectionAlphaFromAngle(WrvReflectionHalfAngle(water_roughness),
                                                              WrvReflectionHalfAngle(1.0)));
-    const float3 screen_origin = float3(uv, depth);
+    float3 screen_origin = float3(uv, depth);
     const float3 view_position = WrvSsrScreenToView(screen_origin, projInv_g);
     const float3 view_normal = mul(float4(normal, 0.0), view_g).xyz;
     const float3 view_direction = normalize(view_position);
@@ -168,6 +172,13 @@ void main(uint2 p : SV_DispatchThreadID)
         ? reflect(view_direction, normalize(view_normal))
         : WrvSsrSampleReflectionVector(view_direction, normalize(view_normal), alpha, random);
     const float3 screen_direction = WrvSsrProjectDirection(view_position, view_reflection, screen_origin, proj_g);
+    // M3.24m: Game Style moves the ray start along the ray by a random fraction of one mip-0 texel each frame, so the
+    // occluder edge the ray stops at changes per frame.
+    if (fill_mode == 2u) {
+      const float texel_span = max(abs(screen_direction.x) * (float)full_w, abs(screen_direction.y) * (float)full_h);
+      const float t_texel = texel_span > 1e-6 ? 1.0 / texel_span : 0.0;
+      screen_origin += screen_direction * (random.x * t_texel);
+    }
     const uint most_detailed_mip = mirror_ray ? 0u : min(refl_ssr.w, 4u);
     const uint max_intersections = clamp(refl_ssr_flags.x, 8u, 256u);
     const uint2 full = uint2(full_w, full_h);
@@ -180,7 +191,7 @@ void main(uint2 p : SV_DispatchThreadID)
         (mirror_ray && water_roughness > 0.0) ? WrvReflectionHalfAngle(water_roughness) : 0.0;
     WrvSsrHit trace = WrvSsrTraceHit(g_hiz, g_water_mrt0, g_scene, g_water_depth, g_motion, g_point_sampler,
                                      g_linear_sampler, screen_origin, uv, hit, screen_direction, full, mrt_dims,
-                                     projInv_g, viewProjInv_g, footprint_half_angle, exhausted);
+                                     projInv_g, viewProjInv_g, footprint_half_angle, exhausted, fill_mode == 2u);
     trace.continued = continued && trace.reject == 0u;
     // M3.7: the pyramid contains the water surface itself, so a hit on another water pixel returns last frame's water
     // colour instead of a reflection. The path tracer treats that hit as a miss (PtWaterSelfHit), and water follows it so
@@ -189,6 +200,7 @@ void main(uint2 p : SV_DispatchThreadID)
     ssr_reject = trace.reject;
     ssr_miss_distance = trace.miss_distance;
     ssr_continued = trace.continued;
+    ssr_occluded = trace.occluded_hit;
     if (hit_confidence > 0.0) {
       const uint4 hit_mrt0 = g_water_mrt0.Load(int3(min((uint2)(hit.xy * float2(mrt_dims)), mrt_dims - 1u), 0));
       const bool hit_is_water = kai ? (((hit_mrt0.z >> 8u) & 2u) != 0u) : ((hit_mrt0.w & 2u) != 0u);
@@ -196,6 +208,7 @@ void main(uint2 p : SV_DispatchThreadID)
         hit_confidence = 0.0;
         ssr_reject = 9u;
         ssr_continued = false;
+        ssr_occluded = false;
       }
     }
     ssr = float4(trace.radiance, hit_confidence);
@@ -204,6 +217,7 @@ void main(uint2 p : SV_DispatchThreadID)
 
   float3 radiance = 0.0;
   float probe_real = 0.0;
+  bool probe_thick = false;
   // M3.24e: the Water Source view paints which source this pixel's reflection took, so the game's later water composite
   // (which overdraws every other debug view on water) shows it. The probe trace runs as normal to supply the code.
   uint source_code = 0u;
@@ -216,6 +230,7 @@ void main(uint2 p : SV_DispatchThreadID)
     source_code = WrvReflectionSourceCode(reflection.probe_result, reflection.fill_source, reflection.cache_weight,
                                          reflection.probe_colour_weight);
     radiance = reflection.radiance;
+    probe_thick = reflection.probe_result == 2u;
     if (reflection.probe_result == 3u) {
       probe_real = 1.0;
       if (reflection.fill_source == 2u) {
@@ -245,12 +260,15 @@ void main(uint2 p : SV_DispatchThreadID)
   }
 
   // M3.24k: the Water SSR Reject view paints why the screen-space ray was accepted or rejected, in the same water-pixel
-  // slot so the game's composite shows it. M3.24l: purple marks a hit found after a Continue restart.
+  // slot so the game's composite shows it. M3.24l: purple marks a hit found after a Continue restart; M3.24m: pink marks
+  // an accepted occluded hit in Game Style.
   if (wrv_pass_flags.x == kWrvViewWaterSsrReject) {
     float3 reject_colour = float3(0.0, 0.0, 0.0);
     if (refl_ssr.x != 0u) {
       if (ssr_reject != 0u) {
         reject_colour = WrvWaterSsrRejectColour(ssr_reject, ssr_miss_distance);
+      } else if (ssr_occluded) {
+        reject_colour = float3(1.0, 0.4, 0.7);
       } else if (ssr_continued) {
         reject_colour = float3(0.7, 0.3, 1.0);
       } else {
@@ -262,11 +280,14 @@ void main(uint2 p : SV_DispatchThreadID)
     return;
   }
 
-  // M3.24h: layout matches refl_source where the water hole fill reads it; covered is 1 on every traced water pixel that
-  // is not sky. The trace result itself is unchanged.
-  g_water_source[p] = float4(ssr_weight, 1.0, 0.0, (float)source_code / 6.0);
   // M3.24j: confidence is written only in proportion to the reflection that came from screen-space hits or real probe
   // data (probe result 3 with the colour not from the miss fallback), so a miss or fallback keeps the game's own water.
   const float real = saturate(ssr_weight + (1.0 - ssr_weight) * probe_real);
+  // M3.24h/M3.24m: layout matches refl_source where the water hole fill reads it; covered is 1 on every traced water
+  // pixel that is not sky, and z is the share the hole fill should replace. Off and Game Style only set it for a thick
+  // probe hit (today's behaviour); Neighbour Fill also sets it for SSR thickness rejects (codes 6/7).
+  const bool thickness_reject = ssr_reject == 6u || ssr_reject == 7u;
+  const float hole = (probe_thick || (fill_mode == 1u && thickness_reject)) ? saturate(1.0 - real) : 0.0;
+  g_water_source[p] = float4(ssr_weight, 1.0, hole, (float)source_code / 6.0);
   g_water_result[p] = float4(WrvClampFp16(radiance * max(refl_trace.z, 0.0)), saturate(refl_apply.w) * real);
 }
