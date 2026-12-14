@@ -28,14 +28,19 @@
 
 static const float kWrvSsrFloatMax = 3.402823466e+38;
 static const float kWrvSsrGoldenRatio = 1.61803398875;
+// M3.24l back-face tolerance: silhouette texels face sideways, so only clearly away-facing hits are rejected.
+static const float kWrvSsrBackFaceTolerance = 0.2;
+// M3.24l step thickness: allow this many mip-0 texel view-depth steps per ray step before a hit is an occluder.
+static const float kWrvSsrStepThickness = 1.5;
 
 struct WrvSsrHit {
   float3 radiance;
   float confidence;
   float distance;
-  uint reject;     // 0 accepted; 1 off-screen, 2 self-hit, 3 sky, 4 back-face, 5 max ray length,
-                   // 6/7 thickness converged/out of steps, 8 history reprojection off-screen; 9 is added by water
-  bool stretched;  // M3.24k: a converged thickness miss accepted by SSR Occluded Hits = Stretch
+  uint reject;          // 0 accepted; 1 off-screen, 2 self-hit, 3 sky, 4 back-face, 5 max ray length,
+                        // 6/7 thickness converged/out of steps, 8 history reprojection off-screen; 9 is added by water
+  float miss_distance;  // M3.24l: thickness distance of a thickness reject (6/7), 0 otherwise
+  bool continued;       // M3.24l: the accepted hit was found after at least one Continue restart
 };
 
 // The pyramid is allocated at WrvHizDims(full), so coarse levels are indexed by their padded size while the uv space the
@@ -55,6 +60,20 @@ float3 WrvSsrScreenToWorld(float3 screen_space, float4x4 view_proj_inv) {
   const float4 world_h = mul(float4(screen_space.x * 2.0 - 1.0, 1.0 - screen_space.y * 2.0, screen_space.z, 1.0),
                              view_proj_inv);
   return world_h.xyz / max(world_h.w, 1e-6);
+}
+
+// M3.24l step-aware thickness: the view-space gap between the ray at `hit` and the hi-z mip-0 surface there, and the
+// thickness the hit may sit behind (SSR Depth Thickness, or 1.5 mip-0 texel steps of the ray). Hit validation and the
+// Continue walk both call this one function, so their thickness tests can never disagree.
+void WrvSsrThickness(float3 hit, float surface_z, float3 direction, uint2 full, float4x4 proj_inv, out float distance,
+                     out float allowed) {
+  const float3 view_hit = WrvSsrScreenToView(hit, proj_inv);
+  const float3 view_surface = WrvSsrScreenToView(float3(hit.xy, surface_z), proj_inv);
+  distance = length(view_surface - view_hit);
+  const float texel_span = max(abs(direction.x) * (float)full.x, abs(direction.y) * (float)full.y);
+  const float t_texel = texel_span > 1e-6 ? 1.0 / texel_span : 0.0;
+  const float step = length(WrvSsrScreenToView(hit - direction * t_texel, proj_inv) - view_hit);
+  allowed = max(refl_ssr_hit.z, kWrvSsrStepThickness * step);
 }
 
 // AMD's ProjectPosition/ProjectDirection: origin and direction in the same space, mat must reach clip space.
@@ -97,10 +116,13 @@ float3 WrvSsrSampleReflectionVector(float3 view_direction, float3 normal, float 
 }
 
 // AMD's FFX_SSSR_HierarchicalRaymarch with the depth direction taken from the game. `exhausted` is true when the loop
-// ended because it reached max_intersections rather than the mip-0 break or a mip underflow.
+// ended because it reached max_intersections rather than the mip-0 break or a mip underflow; `iterations` is the number
+// of loop steps it used, for the Continue budget.
 float3 WrvSsrHierarchicalRaymarch(Texture2D<float> hiz, float3 origin, float3 direction, bool is_mirror, uint2 full,
-                                  uint most_detailed_mip, uint max_intersections, out bool exhausted) {
+                                  uint most_detailed_mip, uint max_intersections, out bool exhausted,
+                                  out uint iterations) {
   exhausted = true;
+  iterations = 0u;
   const bool inverted = refl_flags.y != 0u;
   const float3 inv_direction = direction != 0.0 ? 1.0 / direction : kWrvSsrFloatMax;
   const float2 screen_size = float2(full);
@@ -121,6 +143,7 @@ float3 WrvSsrHierarchicalRaymarch(Texture2D<float> hiz, float3 origin, float3 di
 
   [loop]
   for (uint step = 0u; step < max_intersections && current_mip >= most_detailed_mip; ++step) {
+    iterations = step + 1u;
     const float2 cell = mip_resolution * position.xy;
     const float surface_z = WrvSsrLoadDepth(hiz, full, cell, current_mip);
     const float2 boundary_xy = (floor(cell) + floor_offset) / mip_resolution + uv_offset;
@@ -149,24 +172,76 @@ float3 WrvSsrHierarchicalRaymarch(Texture2D<float> hiz, float3 origin, float3 di
   return position;
 }
 
+// M3.24l Continue: in Continue mode a ray that converges on a thickened hit walks forward in mip-0 texels until the
+// mip-0 surface is behind the ray again, then restarts the hierarchical march from there with the remaining intersection
+// budget, at most twice. If the walk never emerges or leaves the screen the hit is kept so it stays a thickness reject.
+// Surfaces and water share this wrapper so both march and continue identically.
+float3 WrvSsrMarch(Texture2D<float> hiz, float3 origin, float3 direction, bool is_mirror, uint2 full,
+                   uint most_detailed_mip, uint max_intersections, float4x4 proj_inv, out bool exhausted,
+                   out bool continued) {
+  continued = false;
+  uint iterations = 0u;
+  float3 hit = WrvSsrHierarchicalRaymarch(hiz, origin, direction, is_mirror, full, most_detailed_mip,
+                                          max_intersections, exhausted, iterations);
+  if (refl_trace.x < 0.5) return hit;
+  const bool inverted = refl_flags.y != 0u;
+  const float texel_span = max(abs(direction.x) * (float)full.x, abs(direction.y) * (float)full.y);
+  const float t_texel = texel_span > 1e-6 ? 1.0 / texel_span : 0.0;
+  uint used = iterations;
+  [loop]
+  for (uint restart = 0u; restart < 2u; ++restart) {
+    if (exhausted) break;
+    if (!all(hit.xy >= 0.0) || !all(hit.xy <= 1.0)) break;
+    const float surface_z = hiz.Load(int3(min((uint2)(float2(full) * hit.xy), full - 1u), 0));
+    const bool hit_sky = inverted ? (surface_z <= 0.0) : (surface_z >= 1.0);
+    if (hit_sky) break;
+    float thickness_distance = 0.0;
+    float thickness_allowed = 0.0;
+    WrvSsrThickness(hit, surface_z, direction, full, proj_inv, thickness_distance, thickness_allowed);
+    if (thickness_distance < thickness_allowed) break;
+    bool emerged = false;
+    float3 walk = hit;
+    [loop]
+    for (uint step = 0u; step < 64u; ++step) {
+      walk += direction * t_texel;
+      if (!all(walk.xy >= 0.0) || !all(walk.xy <= 1.0)) break;
+      const float walk_z = WrvSsrLoadDepth(hiz, full, float2(full) * walk.xy, 0u);
+      const bool above_surface = inverted ? (walk_z < walk.z) : (walk_z > walk.z);
+      if (above_surface) {
+        emerged = true;
+        break;
+      }
+    }
+    if (!emerged) break;
+    uint restart_iterations = 0u;
+    hit = WrvSsrHierarchicalRaymarch(hiz, walk, direction, is_mirror, full, most_detailed_mip,
+                                     used < max_intersections ? max(max_intersections - used, 8u) : 8u,
+                                     exhausted, restart_iterations);
+    used += restart_iterations;
+    continued = true;
+  }
+  return hit;
+}
+
 // AMD's FFX_SSSR_ValidateHit (frustum, self-hit, background, backface, thickness) and the hit's colour fetch. A miss
 // writes zero confidence so the probe trace takes over there, and `reject` records the first failing test for the Water
-// SSR Reject view (M3.24k). M3.24k SSR Occluded Hits = Stretch accepts a converged thickness miss with the stretch
-// confidence and marks `stretched`; out-of-steps rays stay rejected because their position is not a surface. M3.12: a
-// non-zero `footprint_half_angle` (a Mirror ray with roughness) fetches the colour from the scene-copy mip whose texels
-// span that footprint at the hit, so the screen-space reflection blurs by the surface's roughness instead of staying
-// razor sharp.
+// SSR Reject view (M3.24k); a thickness reject also records its view-space gap in `miss_distance`. M3.24l: the thickness
+// test allows both SSR Depth Thickness and 1.5 mip-0 texel steps of the ray, and the back-face test tolerates sideways
+// silhouette normals. M3.12: a non-zero `footprint_half_angle` (a Mirror ray with roughness) fetches the colour from
+// the scene-copy mip whose texels span that footprint at the hit, so the screen-space reflection blurs by the surface's
+// roughness instead of staying razor sharp.
 WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<float4> scene,
                          Texture2D<float4> depth, Texture2D<float4> motion, SamplerState point_sampler,
-                         SamplerState linear_sampler, float3 screen_origin, float2 uv, float3 hit, uint2 full,
-                         uint2 mrt_dims, float4x4 proj_inv, float4x4 view_proj_inv, float footprint_half_angle,
-                         bool exhausted) {
+                         SamplerState linear_sampler, float3 screen_origin, float2 uv, float3 hit, float3 direction,
+                         uint2 full, uint2 mrt_dims, float4x4 proj_inv, float4x4 view_proj_inv,
+                         float footprint_half_angle, bool exhausted) {
   WrvSsrHit result;
   result.radiance = 0.0;
   result.confidence = 0.0;
   result.distance = 0.0;
   result.reject = 0u;
-  result.stretched = false;
+  result.miss_distance = 0.0;
+  result.continued = false;
   if (!all(hit.xy >= 0.0) || !all(hit.xy <= 1.0)) {
     result.reject = 1u;
     return result;
@@ -182,7 +257,7 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
   const float3 world_ray = world_hit - world_origin;
   const float world_length = length(world_ray);
   const float3 hit_normal = DecodeFalcomMrtNormalAsGame(mrt0.Load(int3(mrt_texel, 0)).xy);
-  const bool back_face = dot(hit_normal, world_ray) > 0.0;
+  const bool back_face = dot(hit_normal, normalize(world_ray)) > kWrvSsrBackFaceTolerance;
   const float3 view_hit = WrvSsrScreenToView(hit, proj_inv);
   uint reject = 0u;
   if (self_hit) reject = 2u;
@@ -191,21 +266,16 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
   else if (world_length > max(refl_ssr_hit.w, 1.0)) reject = 5u;
   float confidence = 0.0;
   if (reject == 0u) {
-    const float3 view_surface = WrvSsrScreenToView(float3(hit.xy, surface_z), proj_inv);
-    const float thickness_distance = length(view_surface - view_hit);
-    float thickness_confidence = 1.0 - smoothstep(0.0, max(refl_ssr_hit.z, 0.01), thickness_distance);
+    float thickness_distance = 0.0;
+    float thickness_allowed = 0.0;
+    WrvSsrThickness(hit, surface_z, direction, full, proj_inv, thickness_distance, thickness_allowed);
+    float thickness_confidence = 1.0 - smoothstep(0.0, max(thickness_allowed, 0.01), thickness_distance);
     thickness_confidence *= thickness_confidence;
     if (thickness_confidence > 0.0) {
       confidence = thickness_confidence;
-      // Partial-thickness hits keep their own confidence, taking max with the stretch confidence in Stretch mode.
-      if (refl_trace.x >= 0.5) confidence = max(confidence, saturate(refl_trace.y));
     } else {
       reject = exhausted ? 7u : 6u;
-      if (!exhausted && refl_trace.x >= 0.5) {
-        confidence = saturate(refl_trace.y);
-        reject = 0u;
-        result.stretched = true;
-      }
+      result.miss_distance = thickness_distance;
     }
   }
 
@@ -247,7 +317,6 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
       } else {
         confidence = 0.0;
         reject = 8u;
-        result.stretched = false;
       }
     }
   }

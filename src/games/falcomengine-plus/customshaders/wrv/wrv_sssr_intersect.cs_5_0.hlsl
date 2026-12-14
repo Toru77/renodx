@@ -119,13 +119,15 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
   const uint most_detailed_mip = mirror_ray ? 0u : min(refl_ssr.w, 4u);
   const uint max_intersections = clamp(refl_ssr_flags.x, 8u, 256u);
   bool exhausted = false;
-  const float3 hit = WrvSsrHierarchicalRaymarch(g_hiz, screen_origin, screen_direction, mirror_ray, full,
-                                               most_detailed_mip, max_intersections, exhausted);
+  bool continued = false;
+  const float3 hit = WrvSsrMarch(g_hiz, screen_origin, screen_direction, mirror_ray, full, most_detailed_mip,
+                                 max_intersections, projInv_g, exhausted, continued);
   // M3.12: a Mirror ray has no lobe sample, so its roughness becomes the footprint the hit's colour is fetched with.
   const float footprint_half_angle = (mirror_ray && guide.x > 0.0) ? WrvReflectionHalfAngle(guide.x) : 0.0;
-  const WrvSsrHit trace = WrvSsrTraceHit(g_hiz, g_mrt0, g_scene, g_depth, g_motion, g_point_sampler, g_linear_sampler,
-                                         screen_origin, uv, hit, full, full, projInv_g, viewProjInv_g,
-                                         footprint_half_angle, exhausted);
+  WrvSsrHit trace = WrvSsrTraceHit(g_hiz, g_mrt0, g_scene, g_depth, g_motion, g_point_sampler, g_linear_sampler,
+                                   screen_origin, uv, hit, screen_direction, full, full, projInv_g, viewProjInv_g,
+                                   footprint_half_angle, exhausted);
+  trace.continued = continued && trace.reject == 0u;
   WrvSsrStore(coords, trace_dims, trace.radiance, trace.confidence, trace.distance);
   // Rays per Quad < 4 fills the rest of the quad with this ray, so the resolve sees no holes at trace resolution.
   if ((packed & (1u << 29u)) != 0u)

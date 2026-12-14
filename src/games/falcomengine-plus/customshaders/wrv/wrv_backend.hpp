@@ -4823,7 +4823,6 @@ inline void FillReflectionSettings(WrvReflectionCb& cb) {
   cb.roughness[1] = std::clamp(g_refl_roughness_curve, 0.25f, 4.f);
   cb.roughness[2] = std::clamp(g_refl_mirror_threshold, 0.f, 0.3f);
   cb.trace[0] = std::lround(g_refl_ssr_occluded_hits) >= 1 ? 1.f : 0.f;
-  cb.trace[1] = std::clamp(g_refl_ssr_stretch_confidence, 0.f, 1.f);
   cb.trace[2] = std::clamp(g_refl_water_intensity, 0.f, 2.f);
   cb.trace[3] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_water_roughness)), 0, 2));
   cb.apply[0] = g_refl_apply_surfaces >= 0.5f ? 1.f : 0.f;
