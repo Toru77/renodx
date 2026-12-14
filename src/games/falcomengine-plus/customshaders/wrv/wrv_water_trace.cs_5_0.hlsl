@@ -5,8 +5,9 @@
 // Roughness setting (Mirror, the game's own water roughness term, or the custom value), and trace one screen-space ray
 // through the depth pyramid exactly like the M3.2 lighting pass (shared WrvSsr* helpers), then hand the uncovered part to
 // the shared probe reflection and its miss fallback (WrvTraceReflection). The result is the M3.1 t52 contract at the
-// layer's resolution: rgb = reflected radiance times Water Reflection Intensity, a = Water Confidence (the blend toward
-// the game's composite) for every traced water pixel. A screen-space hit on another water pixel counts as a miss (the path
+// layer's resolution: rgb = reflected radiance times Water Reflection Intensity, a = Water Confidence scaled by the share
+// of the reflection that came from screen-space or exact probe data, so misses keep the game's own water. A screen-space
+// hit on another water pixel counts as a miss (the path
 // tracer's PtWaterSelfHit rule): the pyramid is built from the water surface's own depth, so such a hit returns last
 // frame's water colour. Water misses take the probe trace, then the remembered sky where the capture covers that
 // direction, then the environment cube the lighting draw cached; the cube is never ahead of the sky.
@@ -165,6 +166,7 @@ void main(uint2 p : SV_DispatchThreadID)
   }
 
   float3 radiance = 0.0;
+  float probe_real = 0.0;
   // M3.24e: the Water Source view paints which source this pixel's reflection took, so the game's later water composite
   // (which overdraws every other debug view on water) shows it. The probe trace runs as normal to supply the code.
   uint source_code = 0u;
@@ -177,6 +179,12 @@ void main(uint2 p : SV_DispatchThreadID)
     source_code = WrvReflectionSourceCode(reflection.probe_result, reflection.fill_source, reflection.cache_weight,
                                          reflection.probe_colour_weight);
     radiance = reflection.radiance;
+    if (reflection.probe_result == 3u) {
+      probe_real = 1.0;
+      if (reflection.fill_source == 2u) {
+        probe_real = max(reflection.cache_weight, reflection.probe_colour_weight);
+      }
+    }
     // With no environment cube cached yet the cb is Sky-only, and the trace fills the sky in proportion to its confidence.
     // Where the capture has not seen that direction the miss would stay black, so water takes the raw sky value there
     // instead.
@@ -202,7 +210,8 @@ void main(uint2 p : SV_DispatchThreadID)
   // M3.24h: layout matches refl_source where the water hole fill reads it; covered is 1 on every traced water pixel that
   // is not sky. The trace result itself is unchanged.
   g_water_source[p] = float4(ssr_weight, 1.0, 0.0, (float)source_code / 6.0);
-  // A traced water pixel fully replaces the game's composite, so coverage is Water Confidence alone; below 1 the
-  // downstream consumers keep the rest of the game's composite.
-  g_water_result[p] = float4(WrvClampFp16(radiance * max(refl_trace.z, 0.0)), saturate(refl_apply.w));
+  // M3.24j: confidence is written only in proportion to the reflection that came from screen-space hits or real probe
+  // data (probe result 3 with the colour not from the miss fallback), so a miss or fallback keeps the game's own water.
+  const float real = saturate(ssr_weight + (1.0 - ssr_weight) * probe_real);
+  g_water_result[p] = float4(WrvClampFp16(radiance * max(refl_trace.z, 0.0)), saturate(refl_apply.w) * real);
 }

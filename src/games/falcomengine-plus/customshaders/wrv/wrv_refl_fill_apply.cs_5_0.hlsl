@@ -33,7 +33,8 @@ void main(uint2 tp : SV_DispatchThreadID)
 
   const float2 uv = (float2(tp) + 0.5) / float2(trace_w, trace_h);
   float3 fill = 0.0;
-  if (!WrvFillTap(g_fill, g_linear_sampler, uv, fill)) return;
+  float coverage = 0.0;
+  if (!WrvFillTap(g_fill, g_linear_sampler, uv, fill, coverage)) return;
   const float4 trace = g_refl_trace[tp];
   g_refl_trace[tp] = float4(lerp(trace.rgb, fill, hole), lerp(trace.a, 1.0, hole));
 }

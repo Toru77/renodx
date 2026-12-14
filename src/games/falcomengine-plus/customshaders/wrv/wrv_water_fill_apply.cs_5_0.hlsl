@@ -3,7 +3,8 @@
 // One thread per water layer texel. A water texel whose reflection came from a thick hit (probe result code 2) carries the
 // hole weight h, the share of it the miss fallback supplied, and is blended toward the surrounding reflection by h through
 // the shared WrvFillTap. The finer pyramid level with coverage around the texel wins; a hole no level covers keeps the
-// Miss Fallback. Water alpha is Water Confidence, not occlusion, so it is left unchanged.
+// Miss Fallback. A hole takes only as much confidence as the real reflection around it, so its alpha becomes
+// lerp(water.a, coverage, h) rather than staying at the hole texel's own confidence.
 //
 // Inputs: t0 the whole fill pyramid, t1 water source, s1 linear clamp. Outputs: u0 the water result, written in place.
 
@@ -31,8 +32,9 @@ void main(uint2 tp : SV_DispatchThreadID)
 
   const float2 uv = (float2(tp.x, tp.y) + 0.5) / float2(water_w, water_h);
   float3 fill = 0.0;
-  if (!WrvFillTap(g_fill, g_linear_sampler, uv, fill)) return;
+  float coverage = 0.0;
+  if (!WrvFillTap(g_fill, g_linear_sampler, uv, fill, coverage)) return;
 
   const float4 water = g_water_result[tp];
-  g_water_result[tp] = float4(lerp(water.rgb, fill, hole), water.a);
+  g_water_result[tp] = float4(lerp(water.rgb, fill, hole), lerp(water.a, coverage, hole));
 }
