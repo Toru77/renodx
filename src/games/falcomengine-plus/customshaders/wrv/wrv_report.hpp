@@ -1896,6 +1896,7 @@ inline void CopyReportToClipboard(const char* game) {
         : (g_refl_miss_fallback < 1.5f ? "env" : (g_refl_miss_fallback < 2.5f ? "sky" : "black"));
     const char* refl_ssr_source = g_refl_ssr_colour_source < 0.5f ? "prev" : "radiance";
     const char* refl_ssr_ray = g_refl_ssr_ray_mode < 0.5f ? "mirror" : "random";
+    const char* refl_ssr_occluded = g_refl_ssr_occluded_hits < 0.5f ? "reject" : "stretch";
     const char* refl_denoiser = g_refl_denoiser < 0.5f ? "simple" : (g_refl_denoiser < 1.5f ? "dnsr" : "off");
     const char* refl_water_roughness =
         g_refl_water_roughness < 0.5f ? "mirror" : (g_refl_water_roughness < 1.5f ? "game" : "custom");
@@ -1906,7 +1907,8 @@ inline void CopyReportToClipboard(const char* game) {
                         "miss_strength={:.2f} intensity={:.2f}\n"
                         "  temporal_strength={:.2f} clamp={:.2f} mirror_sharpness={:.2f}\n"
                         "  ssr={} source={} ray={} rays={} max_intersections={:.0f} detailed_mip={} thickness={:.2f}"
-                        " max_length={:.0f} rays_per_quad={} roughness={:.2f}/{:.2f} edge={:.2f} "
+                        " occluded={} stretch={:.2f} max_length={:.0f} rays_per_quad={} roughness={:.2f}/{:.2f} "
+                        "edge={:.2f} "
                         "grazing={:.2f}-{:.2f} strength={:.2f} blur={:.2f}\n"
                         "  denoiser={} reprojection={} spatial_radius={} blur={} variance_guided={} "
                         "variance_threshold={:.4f}\n"
@@ -1924,6 +1926,7 @@ inline void CopyReportToClipboard(const char* game) {
                         census.wrv_refl_ssr_active ? "on" : "off", refl_ssr_source, refl_ssr_ray,
                         census.wrv_refl_ray_count,
                         g_refl_ssr_max_intersections, g_refl_ssr_most_detailed_mip, g_refl_ssr_depth_thickness,
+                        refl_ssr_occluded, g_refl_ssr_stretch_confidence,
                         g_refl_ssr_max_ray_length, 1 << static_cast<int>(g_refl_ssr_rays_per_quad),
                         g_refl_ssr_roughness_cutoff, g_refl_ssr_roughness_fade, g_refl_ssr_edge_fade,
                         g_refl_ssr_grazing_start, g_refl_ssr_grazing_end, g_refl_ssr_confidence_strength,

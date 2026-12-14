@@ -5,8 +5,8 @@
 //   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility, Sky Light, Reflection Guide, Reflection Trace Raw,
 //   Reflection Final, SSR Confidence, Reflection Source, Water Reflection, Reflection Cache, Probe Coverage,
 //   Probe Panorama, Probe Trace, Probe Colour.
-// M3.24e Water Source is not rendered here: the water trace paints it into its own output, inside the water pixels the
-// game's composite covers.
+// M3.24e Water Source and M3.24k Water SSR Reject are not rendered here: the water trace paints them into its own
+// output, inside the water pixels the game's composite covers.
 // A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = decaying clipmap) and paints
 // the eight azimuth sectors, so real behind-camera voxel coverage is visible without any CPU readback.
 //

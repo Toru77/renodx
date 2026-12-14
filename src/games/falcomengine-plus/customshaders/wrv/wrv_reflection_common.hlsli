@@ -21,7 +21,8 @@ cbuffer WrvReflection : register(b10)
   float4 refl_denoise; // x temporal strength, y clamp sigma, z mirror sharpness, w probe swap transition (1 on a swap,
                        // fading to 0 over the fade frames)
   float4 refl_rough;   // x roughness scale, y roughness curve, z mirror threshold, w unused
-  float4 refl_trace;   // x/y unused, z water intensity, w water roughness mode
+  float4 refl_trace;   // x SSR occluded hits (0 reject, 1 stretch), y stretch confidence, z water intensity,
+                       // w water roughness mode
   float4 refl_apply;   // x surfaces, y crystal, z planar mirrors, w water confidence
   float4 refl_fallback; // x rough fallback start, y rough fallback width, z water custom roughness, w unused
   uint4 refl_ssr;      // x enable, y colour source (0 previous frame, 1 WRV radiance), z rays per quad, w most detailed mip

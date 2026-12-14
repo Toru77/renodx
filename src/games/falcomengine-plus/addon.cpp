@@ -21120,6 +21120,36 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       },
   });
   settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrOccludedHits",
+      .binding = &falcom_wrv::g_refl_ssr_occluded_hits,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "SSR Occluded Hits",
+      .section = "WRV Reflections",
+      .tooltip = "A ray that passes behind a foreground object either leaves a hole for the probe trace to fill (Reject) "
+                 "or takes the colour of the object in front, as the game's own SSR does (Stretch).",
+      .labels = {"Reject", "Stretch"},
+      .is_visible = [wrv_visible, wrv_advanced, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_ssr_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflSsrStretchConfidence",
+      .binding = &falcom_wrv::g_refl_ssr_stretch_confidence,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.5f,
+      .label = "SSR Stretch Confidence",
+      .section = "WRV Reflections",
+      .tooltip = "Confidence a stretched hit gets; lower lets the probe trace blend in more.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_ssr_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_ssr_row_enabled()
+            && falcom_wrv::g_refl_ssr_occluded_hits >= 0.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflSsrMaxRayLength",
       .binding = &falcom_wrv::g_refl_ssr_max_ray_length,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,

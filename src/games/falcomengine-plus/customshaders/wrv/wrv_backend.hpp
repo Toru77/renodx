@@ -4822,6 +4822,8 @@ inline void FillReflectionSettings(WrvReflectionCb& cb) {
   cb.roughness[0] = std::clamp(g_refl_roughness_scale, 0.f, 3.f);
   cb.roughness[1] = std::clamp(g_refl_roughness_curve, 0.25f, 4.f);
   cb.roughness[2] = std::clamp(g_refl_mirror_threshold, 0.f, 0.3f);
+  cb.trace[0] = std::lround(g_refl_ssr_occluded_hits) >= 1 ? 1.f : 0.f;
+  cb.trace[1] = std::clamp(g_refl_ssr_stretch_confidence, 0.f, 1.f);
   cb.trace[2] = std::clamp(g_refl_water_intensity, 0.f, 2.f);
   cb.trace[3] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_water_roughness)), 0, 2));
   cb.apply[0] = g_refl_apply_surfaces >= 0.5f ? 1.f : 0.f;
@@ -6188,10 +6190,12 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   UploadClipmapConstants(context);
 
   const uint32_t debug_view = RequestedDebugView();
-  // M3.24e: Water Source only repaints the water trace's own output, so the lighting output stays untouched for it: the
-  // full-screen debug pass and the t53 debug binding and flags all stay off, exactly as with view 0.
-  const bool screen_debug_view =
-      debug_view != 0u && debug_view != static_cast<uint32_t>(WrvDebugView::WATER_SOURCE);
+  // M3.24e/M3.24k: Water Source and Water SSR Reject only repaint the water trace's own output, so the lighting output
+  // stays untouched for them: the full-screen debug pass and the t53 debug binding and flags all stay off, exactly as with
+  // view 0.
+  const bool screen_debug_view = debug_view != 0u
+      && debug_view != static_cast<uint32_t>(WrvDebugView::WATER_SOURCE)
+      && debug_view != static_cast<uint32_t>(WrvDebugView::WATER_SSR_REJECT);
   const bool view_gi = debug_view == static_cast<uint32_t>(WrvDebugView::DIFFUSE_GI_RAW)
                        || debug_view == static_cast<uint32_t>(WrvDebugView::DIFFUSE_GI_DENOISED);
   const bool view_ao = debug_view == static_cast<uint32_t>(WrvDebugView::AO_DENOISED)
@@ -6899,13 +6903,14 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   }
 
   // M3.24h water probe thick-hit hole fill: the same pull-push fill the surface trace runs, at the water layer's own size,
-  // using the shared mip pass on a private pyramid. It is skipped for the Water Source view so debug colours are not
-  // blended, and leaves every water alpha (Water Confidence) untouched.
+  // using the shared mip pass on a private pyramid. It is skipped for the Water Source and Water SSR Reject views so
+  // debug colours are not blended, and leaves every water alpha (Water Confidence) untouched.
   if (state.water_fill.texture != nullptr && state.water_fill_srv != nullptr && state.water_fill_levels > 0u
       && state.water_source.texture != nullptr && state.water_fill_seed_cs != nullptr
       && state.refl_fill_mips_cs != nullptr && state.water_fill_apply_cs != nullptr && g_refl_probe >= 0.5f
       && g_refl_probe_hole_fill >= 0.5f
-      && RequestedDebugView() != static_cast<uint32_t>(WrvDebugView::WATER_SOURCE)) {
+      && RequestedDebugView() != static_cast<uint32_t>(WrvDebugView::WATER_SOURCE)
+      && RequestedDebugView() != static_cast<uint32_t>(WrvDebugView::WATER_SSR_REJECT)) {
     const uint32_t fill_groups_x = CeilDiv(depth_desc.Width, 8u);
     const uint32_t fill_groups_y = CeilDiv(depth_desc.Height, 8u);
     PassBegin(context, profiler::WrvGpuRow::WATER_HOLE_FILL);

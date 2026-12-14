@@ -23,11 +23,13 @@
 // Sora 1st mrt2; unused by Sora 2nd), t3 depth pyramid, t4 scene colour, t5 motion, t7 resolved sky, t8 the lighting
 // draw's environment cube (optional, last miss fallback), t9 IS-FAST noise, t16 the world-space hash cache entries
 // (optional), t17 the front reflection probe's depth cube, t18 its colour cube, b0 cb_scene, b9 WrvProbe, b10 WrvReflection
-// (refl_trace.z intensity, refl_trace.w roughness mode, refl_fallback.z custom roughness, refl_apply.w confidence,
-// refl_ssr_flags.z bit3 ray mode random), b11 WrvClipmap, b12 WrvPass (flags.x = the selected debug view, which the
-// Water Source view reads). s1 linear, s2 point.
-// Outputs: u0 rgb radiance + coverage, or the Water Source source colour with alpha 1; u1 water source (M3.24h, RGBA8:
-// x = ssr_weight, y = covered, z = 0, w = probe_code / 6) for the water hole fill, zero where u0 is zero or debug.
+// (refl_trace.x occluded hits mode, refl_trace.y stretch confidence, refl_trace.z intensity, refl_trace.w roughness
+// mode, refl_fallback.z custom roughness, refl_apply.w confidence, refl_ssr_flags.z bit3 ray mode random), b11
+// WrvClipmap, b12 WrvPass (flags.x = the selected debug view, which the Water Source and Water SSR Reject views read).
+// s1 linear, s2 point.
+// Outputs: u0 rgb radiance + coverage, or the Water Source / Water SSR Reject debug colour with alpha 1; u1 water source
+// (M3.24h, RGBA8: x = ssr_weight, y = covered, z = 0, w = probe_code / 6) for the water hole fill, zero where u0 is zero
+// or debug.
 
 #define WRV_GI_SH_NO_CBUFFER
 #include "../../include/mrt_normal.hlsli"
@@ -56,6 +58,26 @@ SamplerState g_point_sampler : register(s2);
 
 // M3.24e: the Water Source debug view index, matching WrvDebugView. b12 flags.x carries the selected view.
 static const uint kWrvViewWaterSource = 23u;
+// M3.24k: the Water SSR Reject debug view index, matching WrvDebugView.
+static const uint kWrvViewWaterSsrReject = 24u;
+
+// M3.24k Water SSR Reject palette: the reject code WrvSsrTraceHit and the water-on-water rule report.
+float3 WrvWaterSsrRejectColour(uint reject)
+{
+  switch (reject)
+  {
+    case 1u: return float3(1.0, 1.0, 1.0);
+    case 2u: return float3(1.0, 0.0, 1.0);
+    case 3u: return float3(0.3, 0.6, 1.0);
+    case 4u: return float3(1.0, 1.0, 0.15);
+    case 5u: return float3(0.55, 0.35, 0.15);
+    case 6u: return float3(1.0, 0.15, 0.1);
+    case 7u: return float3(1.0, 0.55, 0.1);
+    case 8u: return float3(0.15, 1.0, 0.15);
+    case 9u: return float3(0.1, 0.9, 1.0);
+    default: return float3(0.0, 0.0, 0.0);
+  }
+}
 
 cbuffer cb_scene : register(b0)
 {
@@ -130,6 +152,8 @@ void main(uint2 p : SV_DispatchThreadID)
 
   float4 ssr = float4(0.0, 0.0, 0.0, 0.0);
   float ssr_weight = 0.0;
+  uint ssr_reject = 0u;
+  bool ssr_stretched = false;
   if (refl_ssr.x != 0u) {
     const float alpha = saturate(WrvReflectionAlphaFromAngle(WrvReflectionHalfAngle(water_roughness),
                                                              WrvReflectionHalfAngle(1.0)));
@@ -144,22 +168,29 @@ void main(uint2 p : SV_DispatchThreadID)
     const uint most_detailed_mip = mirror_ray ? 0u : min(refl_ssr.w, 4u);
     const uint max_intersections = clamp(refl_ssr_flags.x, 8u, 256u);
     const uint2 full = uint2(full_w, full_h);
+    bool exhausted = false;
     const float3 hit = WrvSsrHierarchicalRaymarch(g_hiz, screen_origin, screen_direction, mirror_ray, full,
-                                                 most_detailed_mip, max_intersections);
+                                                 most_detailed_mip, max_intersections, exhausted);
     // M3.12: a Mirror ray has no lobe sample, so its water roughness becomes the footprint the hit is fetched with.
     const float footprint_half_angle =
         (mirror_ray && water_roughness > 0.0) ? WrvReflectionHalfAngle(water_roughness) : 0.0;
     const WrvSsrHit trace = WrvSsrTraceHit(g_hiz, g_water_mrt0, g_scene, g_water_depth, g_motion, g_point_sampler,
                                            g_linear_sampler, screen_origin, uv, hit, full, mrt_dims, projInv_g,
-                                           viewProjInv_g, footprint_half_angle);
+                                           viewProjInv_g, footprint_half_angle, exhausted);
     // M3.7: the pyramid contains the water surface itself, so a hit on another water pixel returns last frame's water
     // colour instead of a reflection. The path tracer treats that hit as a miss (PtWaterSelfHit), and water follows it so
     // the probe trace and the miss fallback take the pixel.
     float hit_confidence = trace.confidence;
+    ssr_reject = trace.reject;
+    ssr_stretched = trace.stretched;
     if (hit_confidence > 0.0) {
       const uint4 hit_mrt0 = g_water_mrt0.Load(int3(min((uint2)(hit.xy * float2(mrt_dims)), mrt_dims - 1u), 0));
       const bool hit_is_water = kai ? (((hit_mrt0.z >> 8u) & 2u) != 0u) : ((hit_mrt0.w & 2u) != 0u);
-      if (hit_is_water) hit_confidence = 0.0;
+      if (hit_is_water) {
+        hit_confidence = 0.0;
+        ssr_reject = 9u;
+        ssr_stretched = false;
+      }
     }
     ssr = float4(trace.radiance, hit_confidence);
     ssr_weight = WrvSsrHandoffWeight(uv, normal, view_dir, water_roughness, hit_confidence);
@@ -204,6 +235,24 @@ void main(uint2 p : SV_DispatchThreadID)
         ssr_weight >= 0.5 ? float3(0.5, 0.5, 0.5) : WrvReflectionSourceColour(source_code);
     g_water_source[p] = float4(0.0, 0.0, 0.0, 0.0);
     g_water_result[p] = float4(source_colour, 1.0);
+    return;
+  }
+
+  // M3.24k: the Water SSR Reject view paints why the screen-space ray was accepted or rejected, in the same water-pixel
+  // slot so the game's composite shows it.
+  if (wrv_pass_flags.x == kWrvViewWaterSsrReject) {
+    float3 reject_colour = float3(0.0, 0.0, 0.0);
+    if (refl_ssr.x != 0u) {
+      if (ssr_reject != 0u) {
+        reject_colour = WrvWaterSsrRejectColour(ssr_reject);
+      } else if (ssr_stretched) {
+        reject_colour = float3(0.7, 0.3, 1.0);
+      } else {
+        reject_colour = ssr_weight >= 0.5 ? float3(0.5, 0.5, 0.5) : float3(0.2, 0.2, 0.2);
+      }
+    }
+    g_water_source[p] = float4(0.0, 0.0, 0.0, 0.0);
+    g_water_result[p] = float4(reject_colour, 1.0);
     return;
   }
 

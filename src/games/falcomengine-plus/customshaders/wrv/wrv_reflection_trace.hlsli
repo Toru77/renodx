@@ -33,6 +33,9 @@ struct WrvSsrHit {
   float3 radiance;
   float confidence;
   float distance;
+  uint reject;     // 0 accepted; 1 off-screen, 2 self-hit, 3 sky, 4 back-face, 5 max ray length,
+                   // 6/7 thickness converged/out of steps, 8 history reprojection off-screen; 9 is added by water
+  bool stretched;  // M3.24k: a converged thickness miss accepted by SSR Occluded Hits = Stretch
 };
 
 // The pyramid is allocated at WrvHizDims(full), so coarse levels are indexed by their padded size while the uv space the
@@ -93,9 +96,11 @@ float3 WrvSsrSampleReflectionVector(float3 view_direction, float3 normal, float 
   return tangent * reflected_tbn.x + bitangent * reflected_tbn.y + normal * reflected_tbn.z;
 }
 
-// AMD's FFX_SSSR_HierarchicalRaymarch with the depth direction taken from the game.
+// AMD's FFX_SSSR_HierarchicalRaymarch with the depth direction taken from the game. `exhausted` is true when the loop
+// ended because it reached max_intersections rather than the mip-0 break or a mip underflow.
 float3 WrvSsrHierarchicalRaymarch(Texture2D<float> hiz, float3 origin, float3 direction, bool is_mirror, uint2 full,
-                                  uint most_detailed_mip, uint max_intersections) {
+                                  uint most_detailed_mip, uint max_intersections, out bool exhausted) {
+  exhausted = true;
   const bool inverted = refl_flags.y != 0u;
   const float3 inv_direction = direction != 0.0 ? 1.0 / direction : kWrvSsrFloatMax;
   const float2 screen_size = float2(full);
@@ -132,27 +137,40 @@ float3 WrvSsrHierarchicalRaymarch(Texture2D<float> hiz, float3 origin, float3 di
       ++current_mip;
       mip_resolution *= 0.5;
     } else {
-      if (current_mip == 0u) break;
+      if (current_mip == 0u) {
+        exhausted = false;
+        break;
+      }
       --current_mip;
       mip_resolution *= 2.0;
     }
   }
+  if (current_mip < most_detailed_mip) exhausted = false;
   return position;
 }
 
 // AMD's FFX_SSSR_ValidateHit (frustum, self-hit, background, backface, thickness) and the hit's colour fetch. A miss
-// writes zero confidence so the probe trace takes over there. M3.12: a non-zero `footprint_half_angle` (a Mirror ray with
-// roughness) fetches the colour from the scene-copy mip whose texels span that footprint at the hit, so the screen-space
-// reflection blurs by the surface's roughness instead of staying razor sharp.
+// writes zero confidence so the probe trace takes over there, and `reject` records the first failing test for the Water
+// SSR Reject view (M3.24k). M3.24k SSR Occluded Hits = Stretch accepts a converged thickness miss with the stretch
+// confidence and marks `stretched`; out-of-steps rays stay rejected because their position is not a surface. M3.12: a
+// non-zero `footprint_half_angle` (a Mirror ray with roughness) fetches the colour from the scene-copy mip whose texels
+// span that footprint at the hit, so the screen-space reflection blurs by the surface's roughness instead of staying
+// razor sharp.
 WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<float4> scene,
                          Texture2D<float4> depth, Texture2D<float4> motion, SamplerState point_sampler,
                          SamplerState linear_sampler, float3 screen_origin, float2 uv, float3 hit, uint2 full,
-                         uint2 mrt_dims, float4x4 proj_inv, float4x4 view_proj_inv, float footprint_half_angle) {
+                         uint2 mrt_dims, float4x4 proj_inv, float4x4 view_proj_inv, float footprint_half_angle,
+                         bool exhausted) {
   WrvSsrHit result;
   result.radiance = 0.0;
   result.confidence = 0.0;
   result.distance = 0.0;
-  if (!all(hit.xy >= 0.0) || !all(hit.xy <= 1.0)) return result;
+  result.reject = 0u;
+  result.stretched = false;
+  if (!all(hit.xy >= 0.0) || !all(hit.xy <= 1.0)) {
+    result.reject = 1u;
+    return result;
+  }
 
   const bool self_hit = all(abs(hit.xy - uv) < 2.0 / float2(full));
   const uint2 hit_texel = min((uint2)(float2(full) * hit.xy), full - 1u);
@@ -166,12 +184,29 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
   const float3 hit_normal = DecodeFalcomMrtNormalAsGame(mrt0.Load(int3(mrt_texel, 0)).xy);
   const bool back_face = dot(hit_normal, world_ray) > 0.0;
   const float3 view_hit = WrvSsrScreenToView(hit, proj_inv);
+  uint reject = 0u;
+  if (self_hit) reject = 2u;
+  else if (hit_sky) reject = 3u;
+  else if (back_face) reject = 4u;
+  else if (world_length > max(refl_ssr_hit.w, 1.0)) reject = 5u;
   float confidence = 0.0;
-  if (!self_hit && !hit_sky && !back_face && world_length <= max(refl_ssr_hit.w, 1.0)) {
+  if (reject == 0u) {
     const float3 view_surface = WrvSsrScreenToView(float3(hit.xy, surface_z), proj_inv);
     const float thickness_distance = length(view_surface - view_hit);
-    confidence = 1.0 - smoothstep(0.0, max(refl_ssr_hit.z, 0.01), thickness_distance);
-    confidence *= confidence;
+    float thickness_confidence = 1.0 - smoothstep(0.0, max(refl_ssr_hit.z, 0.01), thickness_distance);
+    thickness_confidence *= thickness_confidence;
+    if (thickness_confidence > 0.0) {
+      confidence = thickness_confidence;
+      // Partial-thickness hits keep their own confidence, taking max with the stretch confidence in Stretch mode.
+      if (refl_trace.x >= 0.5) confidence = max(confidence, saturate(refl_trace.y));
+    } else {
+      reject = exhausted ? 7u : 6u;
+      if (!exhausted && refl_trace.x >= 0.5) {
+        confidence = saturate(refl_trace.y);
+        reject = 0u;
+        result.stretched = true;
+      }
+    }
   }
 
   float3 radiance = 0.0;
@@ -211,6 +246,8 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
         radiance = max(scene.SampleLevel(linear_sampler, history_uv, lod).rgb, 0.0);
       } else {
         confidence = 0.0;
+        reject = 8u;
+        result.stretched = false;
       }
     }
   }
@@ -218,6 +255,7 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
   result.radiance = radiance;
   result.confidence = confidence;
   result.distance = confidence > 0.0 ? world_length : 0.0;
+  result.reject = reject;
   return result;
 }
 

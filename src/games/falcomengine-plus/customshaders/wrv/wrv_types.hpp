@@ -67,7 +67,9 @@ enum class WrvDebugView : uint8_t {
   PROBE_COLOUR = 22,
   // M3.24e: painted by the water trace into its own output, so the game's later water composite shows it.
   WATER_SOURCE = 23,
-  COUNT = 24,
+  // M3.24k: paints why the water screen-space ray was accepted or rejected, in the same water-pixel output.
+  WATER_SSR_REJECT = 24,
+  COUNT = 25,
 };
 
 // M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade. Custom stores up to eight
@@ -181,7 +183,8 @@ struct alignas(16) WrvReflectionCb {
   float miss[4];          // x miss fallback, y strength, z env cube face texels, w env cube mip count
   float denoise[4];       // x temporal strength, y clamp sigma, z mirror sharpness, w probe swap transition
   float roughness[4];     // x roughness scale, y roughness curve, z mirror threshold, w unused
-  float trace[4];         // x/y unused, z water intensity, w water roughness mode
+  float trace[4];         // x SSR occluded hits (0 reject, 1 stretch), y stretch confidence, z water intensity,
+                          // w water roughness mode
   float apply[4];         // x surfaces, y crystal, z planar mirrors, w water confidence
   float fallback[4];      // x rough fallback start, y rough fallback width, z water custom roughness, w unused
   uint32_t ssr[4];        // x enable, y colour source, z rays per quad, w most detailed mip
@@ -300,6 +303,10 @@ inline float g_refl_ssr_colour_source = 0.f;  // 0 Previous frame, 1 WRV radianc
 inline float g_refl_ssr_max_intersections = 128.f;
 inline float g_refl_ssr_most_detailed_mip = 0.f;
 inline float g_refl_ssr_depth_thickness = 0.15f;
+// M3.24k: a screen-space ray that passes behind a foreground surface either leaves a hole for the probe trace (Reject)
+// or takes the colour of the object in front as the game's own SSR does (Stretch).
+inline float g_refl_ssr_occluded_hits = 1.f;        // 0 Reject, 1 Stretch
+inline float g_refl_ssr_stretch_confidence = 0.5f;
 inline float g_refl_ssr_max_ray_length = 50.f;
 inline float g_refl_ssr_roughness_cutoff = 0.55f;
 inline float g_refl_ssr_roughness_fade = 0.20f;
@@ -531,7 +538,8 @@ inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT
     "Off", "Voxel Albedo", "Voxel Normal", "Cascade ID", "Voxel Radiance", "Aniso Mip", "Raymarch Volume",
     "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility", "Sky Light", "Reflection Guide",
     "Reflection Trace Raw", "Reflection Final", "SSR Confidence", "Reflection Source", "Water Reflection",
-    "Reflection Cache", "Probe Coverage", "Probe Panorama", "Probe Trace", "Probe Colour", "Water Source"};
+    "Reflection Cache", "Probe Coverage", "Probe Panorama", "Probe Trace", "Probe Colour", "Water Source",
+    "Water SSR Reject"};
 
 inline uint32_t RequestedQualityTier() {
   const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));
