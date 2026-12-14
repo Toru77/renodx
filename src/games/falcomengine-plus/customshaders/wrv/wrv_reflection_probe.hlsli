@@ -254,8 +254,10 @@ bool WrvProbeColourFill(float3 hit, Texture2DArray<float4> colour, SamplerState 
 static const uint kWrvProbeTraceBisections = 6u;
 
 // M3.23 probe trace: marches the front probe's depth cube from the reflecting surface like a screen-space trace. Returns 0
-// when there is nothing to trace (no valid front probe or no resolution), 1 for a miss, 2 for a thick hit and 3 for a hit;
-// `hit` is the surface position and `march_distance` the travel along the ray where the crossing was found.
+// when there is nothing to trace (no valid front probe or no resolution), 1 for a miss, 2 for a thick hit or a ray the
+// probe cannot see the start of (never armed behind a captured surface, where `hit` and `march_distance` stay at their
+// defaults) and 3 for a hit; `hit` is the surface position and `march_distance` the travel along the ray where the crossing
+// was found.
 uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DArray<uint> probe, out float3 hit,
                    out float march_distance)
 {
@@ -277,6 +279,7 @@ uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DAr
   // The ray starts on its own surface's texels, where the captured surface is that same surface, so a crossing there is the
   // reflection hitting itself. Nothing counts until the ray has been in front of a surface or in empty space once.
   bool armed = false;
+  bool blocked = false;
   bool has_candidate = false;
   float3 candidate = 0.0;
   float candidate_distance = 0.0;
@@ -296,7 +299,10 @@ uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DAr
       armed = true;
       continue;
     }
-    if (!armed) continue;
+    if (!armed) {
+      blocked = true;
+      continue;
+    }
     // First sample on or behind a surface after free space: bisect the crossing, then decide whether the ray met the
     // surface or only passed behind an occluder the probe centre can see past.
     float lo = previous_travel;
@@ -341,6 +347,7 @@ uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DAr
     march_distance = candidate_distance;
     return 2u;
   }
+  if (blocked && !armed) return 2u;
   return 1u;
 }
 

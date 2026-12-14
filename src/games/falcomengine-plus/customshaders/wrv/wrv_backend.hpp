@@ -4867,7 +4867,8 @@ inline float ReflectionProbeHeight() {
 
 // M3.24h: one 32x18 group samples the reflecting floor for the surface or water input and writes its slot of the floor
 // buffer. The mode, slot, profile, depth polarity and camera travel in b12 WrvPass (state.x/y, flags.y/z, ao_params.xyz),
-// so the shader needs no constant buffer of its own.
+// so the shader needs no constant buffer of its own. M3.24i drops the surface guide test; the guide SRV stays bound at t0
+// for the shared binding layout and is unused.
 inline void DispatchProbeFloor(ID3D11DeviceContext* context, uint32_t mode, uint32_t slot,
                                ID3D11ShaderResourceView* guide, ID3D11ShaderResourceView* depth,
                                ID3D11ShaderResourceView* mrt0, const float camera_pos[3]) {
@@ -5253,8 +5254,8 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
     PassEnd(context, profiler::WrvGpuRow::REFL_HOLE_FILL);
   }
 
-  // M3.24h reflecting-floor height probe, surface input: samples the guide, depth and mrt0 at a 32x18 grid so the next
-  // frame can anchor the reflection probe near the floor the low reflection rays leave from.
+  // M3.24h reflecting-floor height probe, surface input: samples depth and mrt0 at a 32x18 grid so the next frame can
+  // anchor the reflection probe near the floor the low reflection rays leave from.
   if (g_refl_probe >= 0.5f && ReflectionProbeHeight() > 0.f && state.probe_floor_cs != nullptr
       && state.probe_floor_uav != nullptr && state.probe_floor_staging != nullptr) {
     DispatchProbeFloor(context, 0u, 0u, state.refl_guide_srv, inputs.depth, inputs.mrt0,
@@ -5913,6 +5914,12 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
           const float reanchor =
               std::clamp(std::isfinite(g_refl_probe_reanchor) ? g_refl_probe_reanchor : 2.f, 0.5f, 8.f);
           start = std::sqrt(dx * dx + dy * dy + dz * dz) > reanchor;
+          // M3.24i: a fill that settled before the floor was measured can sit sunk below the floor; re-anchor as soon as
+          // the floor is known to be above the front probe.
+          if (!start && probe_height > 0.f && state.probe_floor_valid
+              && state.probe_front_centre[1] < state.probe_floor_y + 0.25f) {
+            start = true;
+          }
         }
         if (start) start_fill();
       }
@@ -7509,8 +7516,8 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     // M3.24h: clear the floor slots and consume the previous frame's readback before the probe centre is chosen, so a new
     // floor height reaches this frame's re-anchor test. It runs before the clipmap origin update, whose teleport reset drops
     // the probe cubes and the measured floor after this readback. A valid readback updates the measured floor to the highest
-    // valid slot mean (water versus surface, count at least 8), so a sea bed under a harbour cannot pull the probe below the
-    // water surface.
+    // valid slot median (water versus surface, count at least 8), so a sea bed under a harbour cannot pull the probe below
+    // the water surface.
     if (state.probe_floor != nullptr && state.probe_floor_uav != nullptr && state.probe_floor_staging != nullptr) {
       if (state.probe_floor_pending) {
         D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -7521,12 +7528,12 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
           const uint32_t water_count = static_cast<uint32_t>(std::max(0.f, std::round(slots[6])));
           float measured = 0.f;
           bool measured_valid = false;
-          if (surface_count >= 8u && slots[1] > 0.f) {
-            measured = slots[0] / slots[1];
+          if (surface_count >= 8u) {
+            measured = slots[0];
             measured_valid = true;
           }
-          if (water_count >= 8u && slots[5] > 0.f) {
-            const float water = slots[4] / slots[5];
+          if (water_count >= 8u) {
+            const float water = slots[4];
             measured = measured_valid ? std::max(measured, water) : water;
             measured_valid = true;
           }
