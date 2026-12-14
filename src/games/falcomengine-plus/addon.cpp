@@ -540,7 +540,7 @@ ShaderInjectData shader_injection = {
     .wrv_ao_sky_weight = 0.35f,
     .wrv_max_reach_m = 0.f,
     .wrv_ao_foliage_value = 1.f,
-    .wrv_water_ripple = 0.f,
+    .wrv_water_insert = 0.f,
     // ShaderInjectData is pushed by sizeof, so a new float only needs to be appended here.
 };
 
@@ -12170,7 +12170,7 @@ static bool KaiSSRVanillaActive(reshade::api::command_list* cmd_list) {
 // vanilla improvements are active; otherwise vanilla draws untouched.
 static bool OnBeforeKaiSSRDraw(reshade::api::command_list* cmd_list) {
   g_wrv_water_trace_bound = false;
-  shader_injection.wrv_water_ripple = 0.f;
+  shader_injection.wrv_water_insert = 0.f;
   if (!KaiSSRReplaceActive(cmd_list) && !KaiSSRVanillaActive(cmd_list) && !WrvWaterReplaceActive()) return true;
   auto* dev = cmd_list->get_device();
   if (!dev) return true;
@@ -12227,8 +12227,8 @@ static bool OnBeforeKaiSSRDraw(reshade::api::command_list* cmd_list) {
     g_wrv_water_trace_bound = falcom_wrv::backend::OnWaterSsrDraw(
         cmd_list, falcom_wrv::backend::RxView(depth), falcom_wrv::backend::RxView(mrt0),
         falcom_wrv::backend::RxView(mrt1), falcom_wrv::backend::RxView(game_colour), "kai_ssr");
-    shader_injection.wrv_water_ripple =
-        g_wrv_water_trace_bound ? falcom_wrv::g_refl_water_ripple : 0.f;
+    shader_injection.wrv_water_insert =
+        g_wrv_water_trace_bound ? falcom_wrv::g_refl_water_insert : 0.f;
     if (game_colour != nullptr) game_colour->Release();
     if (depth != nullptr) depth->Release();
     if (mrt0 != nullptr) mrt0->Release();
@@ -18022,7 +18022,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .spec_bound = &shader_injection.wrv_spec_bound,
       .refl_intensity = &shader_injection.wrv_refl_intensity,
       .water_bound = &shader_injection.wrv_water_bound,
-      .water_ripple = &shader_injection.wrv_water_ripple,
+      .water_insert = &shader_injection.wrv_water_insert,
   });
   // WRV M2 temporal inputs: the validated RTV4 motion view plus the add-on's loading-wipe and resize guards. The
   // provider runs inside the lighting draw hook, where ListenMotion's decisive inputs (UpdateRtMotion) are valid.
@@ -21704,16 +21704,15 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       },
   });
   settings.push_back(new renodx::utils::settings::Setting{
-      .key = "WrvReflWaterRipple",
-      .binding = &falcom_wrv::g_refl_water_ripple,
-      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 0.03f,
-      .label = "Water Ripple",
+      .key = "WrvReflWaterInsert",
+      .binding = &falcom_wrv::g_refl_water_insert,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Water Insert",
       .section = "WRV Reflections",
-      .tooltip = "How far the water's waves shift the WRV water reflection; 0 keeps it a flat mirror.",
-      .min = 0.f,
-      .max = 0.1f,
-      .format = "%.3f",
+      .tooltip = "Kai only. Direct writes the WRV water reflection as is; Game Pipeline feeds it through the game's own "
+                 "SSR blending with last frame, like the game's SSR.",
+      .labels = {"Direct", "Game Pipeline"},
       .is_visible = [wrv_visible, wrv_water_row_enabled]() {
         return wrv_visible() && wrv_water_row_enabled();
       },

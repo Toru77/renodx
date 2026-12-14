@@ -749,7 +749,7 @@ struct ShaderInjectData {
   float wrv_ao_sky_weight;  // M2: how much sky visibility scales Macro AO [0..1]; was wrv_pad0
   float wrv_max_reach_m;    // M2: guaranteed-covered clipmap half-extent in meters, for the GI probe fade; was wrv_pad1
   float wrv_ao_foliage_value;  // M2.1: [0..1] foliage AO scale; the host writes 1 while Foliage Exclusion is Off
-  float wrv_water_ripple;      // M3.24n: Kai water ripple distortion of the game's t24 water mix; 0 while no water trace
+  float wrv_water_insert;      // M3.24o: Kai water SSR insert (0 Direct, 1 Game Pipeline); 0 while no water trace
                                      // Size: 467 floats = 1868 bytes. The host declares the range as
                                      // sizeof(ShaderInjectData) / 4 push values (CreateShadowsPipelinesIfNeeded and RunShadows);
                                      // the next added float starts a new float4, and the host range grows with sizeof automatically.

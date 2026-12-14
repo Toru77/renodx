@@ -1905,6 +1905,7 @@ inline void CopyReportToClipboard(const char* game) {
         : (g_refl_water_occluded_fill < 1.5f ? "neighbour" : "game");
     const char* refl_water_colour = g_refl_water_colour_source < 0.5f ? "scene" : "game";
     const char* refl_water_edge_fade = g_refl_water_edge_fade < 0.5f ? "off" : "on";
+    const char* refl_water_insert = g_refl_water_insert < 0.5f ? "direct" : "game";
     const int refl_spatial_radius = std::clamp<int>(static_cast<int>(std::lround(g_refl_spatial_radius)), 0, 3);
     text += std::format("[wrv_reflections]\n  on={} bound={} temporal={} trace={} env_face={} env_levels={} "
                         "vram_mb={:.2f}\n"
@@ -1919,7 +1920,7 @@ inline void CopyReportToClipboard(const char* game) {
                         "variance_threshold={:.4f}\n"
                         "  water={} apply={} bound={} hook={} reason={} intensity={:.2f} roughness={} value={:.3f} "
                         "confidence={:.2f} occluded_fill={} temporal={:.2f} history={} colour={} edge_fade={} "
-                        "ripple={:.3f}\n"
+                        "insert={}\n"
                         "  cache={} entries={} captured={} reason={} vram_mb={:.2f}\n",
                         census.wrv_refl_active ? "on" : "off", census.wrv_refl_bound ? "yes" : "no",
                         census.wrv_refl_temporal_active ? "yes" : "no", refl_trace, census.wrv_refl_env_face,
@@ -1945,7 +1946,7 @@ inline void CopyReportToClipboard(const char* game) {
                         census.wrv_refl_water_reason.c_str(), g_refl_water_intensity, refl_water_roughness,
                         g_refl_water_roughness_value, g_refl_water_confidence, refl_water_occluded_fill,
                         g_refl_water_temporal, census.wrv_refl_water_history_valid ? "valid" : "reset",
-                        refl_water_colour, refl_water_edge_fade, g_refl_water_ripple,
+                        refl_water_colour, refl_water_edge_fade, refl_water_insert,
                         census.wrv_refl_cache_on ? "on" : "off", census.wrv_refl_cache_entries,
                         census.wrv_refl_cache_captured ? "yes" : "no", census.wrv_refl_cache_reason.c_str(),
                         static_cast<double>(census.wrv_refl_cache_bytes) / (1024.0 * 1024.0));

@@ -16,9 +16,10 @@
 // and a zero water roughness is always a mirror whatever that setting says; a non-zero roughness then blurs the hit
 // through the scene copy's mip chain (SSR Roughness Blur). Random samples the roughness lobe with the VNDF. This pass
 // keeps no history: water is a mirror or nearly so, so the mirror ray is deterministic and the probe trace supplies the
-// rest; the M3.24m Game Style temporal blend runs in wrv_water_temporal. The game's own water SSR temporal lerp is
-// skipped for these pixels, and the downstream TAA/upscaler sees the same steady signal Sora 2nd's path-traced water
-// already provides.
+// rest; the M3.24m Game Style temporal blend runs in wrv_water_temporal. With Water Insert Direct the game's own water
+// SSR temporal lerp is skipped for these pixels, and the downstream TAA/upscaler sees the same steady signal Sora 2nd's
+// path-traced water already provides; Game Pipeline (M3.24o) feeds the result through that temporal lerp with our noise
+// jitter.
 //
 // Inputs: t0 water SSR layer depth, t1 water SSR layer mrt0 (normal + water mask), t2 water roughness source (Kai mrt1,
 // Sora 1st mrt2; unused by Sora 2nd), t3 depth pyramid, t4 scene colour (or Kai's own water SSR colour texture, M3.24n),
@@ -26,7 +27,8 @@
 // t16 the world-space hash cache entries (optional), t17 the front reflection probe's depth cube, t18 its colour cube,
 // b0 cb_scene, b9 WrvProbe, b10 WrvReflection (refl_trace.x occluded hits mode, refl_trace.y water occluded fill mode
 // 0/1/2, refl_trace.z intensity, refl_trace.w roughness mode, refl_fallback.z custom roughness, refl_apply.w confidence,
-// refl_ssr_flags.z bit1 IS-FAST/bits 2 current frame/bit 3 ray mode random/bit 4 water edge fade), b11 WrvClipmap, b12
+// refl_ssr_flags.z bit1 IS-FAST/bits 2 current frame/bit 3 ray mode random/bit 4 water edge fade/bit 5 water Game
+// Pipeline jitter), b11 WrvClipmap, b12
 // WrvPass (flags.x = the selected debug view, which the Water Source and Water SSR Reject views read). s1 linear, s2
 // point.
 // Outputs: u0 rgb radiance + coverage, or the Water Source / Water SSR Reject debug colour with alpha 1; u1 water source
@@ -146,8 +148,10 @@ void main(uint2 p : SV_DispatchThreadID)
   const bool mirror_ray = is_mirror || (refl_ssr_flags.z & 8u) == 0u;
   const uint frame = refl_ssr_flags.z >> 8u;
   const uint fill_mode = (uint)refl_trace.y;
+  // M3.24m/M3.24o: Game Style and water Game Pipeline (bit 32) both jitter the ray start each frame.
+  const bool jitter_origin = fill_mode == 2u || (refl_ssr_flags.z & 32u) != 0u;
   float2 random = 0.0;
-  if (!mirror_ray || fill_mode == 2u) {
+  if (!mirror_ray || jitter_origin) {
     if ((refl_ssr_flags.z & 2u) != 0u) {
       const float2 noise = g_isfast_noise.Load(int4(int2(p & 127u), int(frame) & 31, 0)).rg;
       const float rotation = (float)(frame & 255u);
@@ -175,8 +179,8 @@ void main(uint2 p : SV_DispatchThreadID)
         : WrvSsrSampleReflectionVector(view_direction, normalize(view_normal), alpha, random);
     const float3 screen_direction = WrvSsrProjectDirection(view_position, view_reflection, screen_origin, proj_g);
     // M3.24m: Game Style moves the ray start along the ray by a random fraction of one mip-0 texel each frame, so the
-    // occluder edge the ray stops at changes per frame.
-    if (fill_mode == 2u) {
+    // occluder edge the ray stops at changes per frame. M3.24o: water Game Pipeline jitters the same way.
+    if (jitter_origin) {
       const float texel_span = max(abs(screen_direction.x) * (float)full_w, abs(screen_direction.y) * (float)full_h);
       const float t_texel = texel_span > 1e-6 ? 1.0 / texel_span : 0.0;
       screen_origin += screen_direction * (random.x * t_texel);

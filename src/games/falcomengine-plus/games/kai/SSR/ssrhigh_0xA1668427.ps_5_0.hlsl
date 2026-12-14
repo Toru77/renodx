@@ -145,12 +145,19 @@ void main(
   }
   // WRV M3.4: the water trace ran ahead of this draw and is bound at t52. A water pixel with coverage writes the WRV
   // reflection/confidence pair and skips the vanilla march and temporal lerp; without the binding this block is dead, so
-  // the shader stays bit-identical.
+  // the shader stays bit-identical. M3.24o: with Water Insert Game Pipeline the WRV result takes the march result slot
+  // and runs through the game's temporal blend below; Direct keeps the early return.
+  bool kaiWrvWaterInsert = false;
+  float4 kaiWrvWater = float4(0, 0, 0, 0);
   if (shader_injection_data.wrv_water_bound > 0.5f) {
     const float4 wrvWater = wrvWaterTex.SampleLevel(samPoint_s, v1.xy, 0);
     if (wrvWater.a > 0.0) {
-      o0 = float4(min(wrvWater.rgb, 65472.0), wrvWater.a);
-      return;
+      if (shader_injection_data.wrv_water_insert < 0.5f) {
+        o0 = float4(min(wrvWater.rgb, 65472.0), wrvWater.a);
+        return;
+      }
+      kaiWrvWaterInsert = true;
+      kaiWrvWater = float4(min(wrvWater.rgb, 65472.0), wrvWater.a);
     }
   }
   mrtTexture1.GetDimensions(0, fDest.x, fDest.y, fDest.z);
@@ -174,7 +181,9 @@ void main(
       || (shader_injection_data.dynCube_enabled > 0.5f
           && shader_injection_data.dynCube_force_vanilla < 0.5f
           && shader_injection_data.dynCube_game_ssr > 0.5f);
-  if (kaiMarchActive) {
+  if (kaiWrvWaterInsert) {
+    r1 = kaiWrvWater;
+  } else if (kaiMarchActive) {
     r3.x = dot(r2.xyzw, projInv_g._m00_m10_m20_m30);
     r3.y = dot(r2.xyzw, projInv_g._m01_m11_m21_m31);
     r3.z = dot(r2.xyzw, projInv_g._m02_m12_m22_m32);
@@ -353,10 +362,10 @@ void main(
   // Composite debug views (march observability): 9 = inline march color,
   // 10 = inline march confidence. Bypass resolve + temporal like the Sora
   // composites do.
-  if (shader_injection_data.dynCube_debug == 9.f) {
+  if (!kaiWrvWaterInsert && shader_injection_data.dynCube_debug == 9.f) {
     o0 = float4(r1.xyz, 1.0);
     return;
-  } else if (shader_injection_data.dynCube_debug == 10.f) {
+  } else if (!kaiWrvWaterInsert && shader_injection_data.dynCube_debug == 10.f) {
     o0 = float4(r1.w, r1.w, r1.w, 1.0);
     return;
   }
@@ -365,7 +374,7 @@ void main(
   // Replacement path only: dynamic sample + resolve. Vanilla-improved
   // mode passes march output straight to temporal below.
   bool kaiCompositeActive = shader_injection_data.dynCube_ssr_replacement > 0.5f;
-  if (kaiCompositeActive) {
+  if (kaiCompositeActive && !kaiWrvWaterInsert) {
     // World position (game reconstruct pattern): NDC from v1.zw, depth from t1.
     float kaiDepth = depthTexture.SampleLevel(samPoint_s, v1.xy, 0).x;
     float4 kaiNdc = float4(v1.zw * float2(2, -2) + float2(-1, 1), kaiDepth, 1);
@@ -467,8 +476,9 @@ void main(
   r0.y = -1442.69507 * r0.y;
   r0.y = exp2(r0.y);
   r0.y = r0.y * -0.300000012 + 0.400000006;
-  // March skipped: no history to blend toward — hard-replace with current.
-  if (!kaiMarchActive) r0.y = 1.0;
+  // March skipped: no history to blend toward — hard-replace with current. The WRV Game Pipeline insert counts as a
+  // march result.
+  if (!kaiMarchActive && !kaiWrvWaterInsert) r0.y = 1.0;
   r0.xz = resolutionScaling_g.xy * r0.xz;
   r0.xz = prevResolutionScaling_g.xy * r0.xz;
   float2 kaiHistTapUV = r0.xz;

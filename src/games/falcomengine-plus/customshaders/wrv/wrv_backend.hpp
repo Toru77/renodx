@@ -732,8 +732,8 @@ struct WrvShaderFlagTargets {
   float* refl_intensity = nullptr;
   // M3.4: t52 carries the water trace at a water SSR draw.
   float* water_bound = nullptr;
-  // M3.24n: Kai water ripple distortion for the game's t24 water mix, valid until lighting2 and reset per frame.
-  float* water_ripple = nullptr;
+  // M3.24o: Kai water SSR insert mode (0 Direct, 1 Game Pipeline) for the Kai SSR shaders, reset per frame.
+  float* water_insert = nullptr;
 };
 inline WrvShaderFlagTargets g_flag_targets;
 
@@ -4881,7 +4881,8 @@ inline void FillReflectionSettings(WrvReflectionCb& cb) {
   cb.ssr_flags[0] =
       static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(g_refl_ssr_max_intersections)), 8, 256));
   // M3.10 SSR Ray: Mirror (0) traces the exact reflection, Random (1) samples the roughness lobe. It is the only
-  // settings-derived bit of ssr_flags.z, so both callers OR their frame bits onto it.
+  // settings-derived bit FillReflectionSettings writes into ssr_flags.z, so both callers OR their frame and water bits
+  // onto it.
   cb.ssr_flags[2] = std::lround(g_refl_ssr_ray_mode) >= 1 ? 8u : 0u;
   cb.denoiser[1] = static_cast<float>(std::clamp<int>(static_cast<int>(std::lround(g_refl_spatial_radius)), 0, 3));
   cb.denoiser[2] = g_refl_hit_reprojection >= 0.5f ? 1.f : 0.f;
@@ -6829,6 +6830,8 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
       && (use_game_colour || scene_valid || radiance_valid);
   // M3.24n: Kai only, matching the game's water SSR edge fade; Sora paths stay unchanged.
   const bool water_edge_fade = g_game_profile == WrvGameProfile::Kai && g_refl_water_edge_fade >= 0.5f;
+  // M3.24o: Kai Game Pipeline jitters the water ray with our noise so the game's temporal blend averages it.
+  const bool water_insert_game = g_game_profile == WrvGameProfile::Kai && g_refl_water_insert >= 0.5f;
   // M3.21: the same entry table the lighting trace reads, written by the write pass.
   const bool cache_bound = g_refl_cache >= 0.5f && state.refl_cache_srv != nullptr;
 
@@ -6865,7 +6868,8 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   cb.ssr_flags[2] |= ((static_cast<uint32_t>(temporal.frame) & 0xFFFFFFu) << 8u)
       | (use_game_colour || colour_source != 0u ? 4u : (scene_valid ? 1u : 0u))
       | (temporal.isfast_noise.handle != 0u ? 2u : 0u)
-      | (water_edge_fade ? 16u : 0u);
+      | (water_edge_fade ? 16u : 0u)
+      | (water_insert_game ? 32u : 0u);
   cb.ssr_flags[3] = 0u;
 
   SavedComputeState saved_compute;
@@ -7560,7 +7564,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     WriteFlag(g_flag_targets.spec_bound, 0.f);
     WriteFlag(g_flag_targets.water_bound, 0.f);
-    WriteFlag(g_flag_targets.water_ripple, 0.f);
+    WriteFlag(g_flag_targets.water_insert, 0.f);
     return;
   }
   ID3D11DeviceContext* context = GetImmediateContext(cmd_list);
@@ -7612,7 +7616,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     state.water_temporal_history_valid = false;
     state.water_hook = "none";
     state.water_reason = "none";
-    WriteFlag(g_flag_targets.water_ripple, 0.f);
+    WriteFlag(g_flag_targets.water_insert, 0.f);
     // A wave is done once a whole frame admitted no uncaptured draw, or once a wave that still has queued work outlives
     // the wave cap: a key whose constant-buffer or indirect argument offsets change every frame misses every
     // frame, so the clean-frame test alone would never let it end and the epoch would stall. A wave requested while one
@@ -8180,7 +8184,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     WriteFlag(g_flag_targets.ao_mode, 0.f);
     WriteFlag(g_flag_targets.spec_bound, 0.f);
     WriteFlag(g_flag_targets.water_bound, 0.f);
-    WriteFlag(g_flag_targets.water_ripple, 0.f);
+    WriteFlag(g_flag_targets.water_insert, 0.f);
     state.refl_bound_frame = false;
     read_cpu_rows();
     UpdateSpikeRecorder(state, present_begin);
@@ -8237,7 +8241,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   WriteFlag(g_flag_targets.ao_mode, 0.f);
   WriteFlag(g_flag_targets.spec_bound, 0.f);
   WriteFlag(g_flag_targets.water_bound, 0.f);
-  WriteFlag(g_flag_targets.water_ripple, 0.f);
+  WriteFlag(g_flag_targets.water_insert, 0.f);
 }
 
 }  // namespace backend
