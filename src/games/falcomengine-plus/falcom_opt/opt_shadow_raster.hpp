@@ -146,6 +146,7 @@ inline void OnDestroyPipeline(reshade::api::device* /*device*/, reshade::api::pi
 
 inline void OnBindPipeline(reshade::api::command_list* cmd_list, reshade::api::pipeline_stage stages,
                            reshade::api::pipeline pipeline) {
+  if (g_mode.load(std::memory_order_relaxed) == 0u) return;
   if (cmd_list == nullptr) return;
   const bool bind_vertex = static_cast<uint32_t>(stages & reshade::api::pipeline_stage::vertex_shader) != 0u;
   const bool bind_pixel = static_cast<uint32_t>(stages & reshade::api::pipeline_stage::pixel_shader) != 0u;

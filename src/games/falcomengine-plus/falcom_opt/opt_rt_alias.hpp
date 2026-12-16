@@ -547,6 +547,7 @@ inline void OnDestroyPipeline(reshade::api::device* device, reshade::api::pipeli
 
 inline void OnBindPipeline(reshade::api::command_list* cmd_list, reshade::api::pipeline_stage stages,
                            reshade::api::pipeline pipeline) {
+  if (!g_enabled.load(std::memory_order_relaxed)) return;
   if (cmd_list == nullptr || static_cast<uint32_t>(stages & reshade::api::pipeline_stage::pixel_shader) == 0u) {
     return;
   }

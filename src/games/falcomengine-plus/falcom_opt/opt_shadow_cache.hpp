@@ -23,6 +23,7 @@ namespace falcom_opt::shadow_cache {
 
 inline float g_enabled_setting = 1.f;
 inline std::atomic<bool> g_enabled{true};
+inline std::atomic<uint32_t> g_pending_map_count{0u};
 
 inline void SyncEnabled() {
   g_enabled.store(g_enabled_setting >= 0.5f, std::memory_order_relaxed);
@@ -168,6 +169,7 @@ inline void OnDestroyPipeline(reshade::api::device* /*device*/, reshade::api::pi
 
 inline void OnBindPipeline(reshade::api::command_list* cmd_list, reshade::api::pipeline_stage stages,
                            reshade::api::pipeline pipeline) {
+  if (!g_enabled.load(std::memory_order_relaxed)) return;
   if (cmd_list == nullptr
       || static_cast<uint32_t>(stages & reshade::api::pipeline_stage::pixel_shader) == 0u) {
     return;
@@ -185,6 +187,7 @@ inline void OnBindPipeline(reshade::api::command_list* cmd_list, reshade::api::p
 
 inline bool OnUpdateBufferRegion(reshade::api::device* /*device*/, const void* data, reshade::api::resource dest,
                                  uint64_t dest_offset, uint64_t size) {
+  if (!g_enabled.load(std::memory_order_relaxed)) return false;
   if (data == nullptr || dest.handle == 0u) return false;
   auto* native_buffer = reinterpret_cast<ID3D11Buffer*>(static_cast<uintptr_t>(dest.handle));  // NOLINT(performance-no-int-to-ptr)
   if (native_buffer == nullptr) return false;
@@ -203,6 +206,7 @@ inline bool OnUpdateBufferRegion(reshade::api::device* /*device*/, const void* d
 
 inline void OnMapBufferRegion(reshade::api::device* /*device*/, reshade::api::resource resource,
                               uint64_t /*offset*/, uint64_t /*size*/, reshade::api::map_access access, void** data) {
+  if (!g_enabled.load(std::memory_order_relaxed)) return;
   if (resource.handle == 0u || data == nullptr || *data == nullptr) return;
   if (access != reshade::api::map_access::write_discard && access != reshade::api::map_access::write_only) return;
   auto* native_buffer = reinterpret_cast<ID3D11Buffer*>(static_cast<uintptr_t>(resource.handle));  // NOLINT(performance-no-int-to-ptr)
@@ -214,9 +218,13 @@ inline void OnMapBufferRegion(reshade::api::device* /*device*/, reshade::api::re
   if (buffer_size == 0u || buffer_size > MAX_TRACKED_BUFFER_BYTES) return;
   const std::unique_lock lock(g_resources.mutex);
   g_resources.pending_maps.insert_or_assign(resource.handle, PendingMap{.data = *data, .size = buffer_size});
+  g_pending_map_count.store(static_cast<uint32_t>(g_resources.pending_maps.size()), std::memory_order_relaxed);
 }
 
 inline void OnUnmapBufferRegion(reshade::api::device* /*device*/, reshade::api::resource resource) {
+  if (!g_enabled.load(std::memory_order_relaxed) && g_pending_map_count.load(std::memory_order_relaxed) == 0u) {
+    return;
+  }
   if (resource.handle == 0u) return;
   const void* mapped_data = nullptr;
   uint64_t mapped_size = 0u;
@@ -226,6 +234,7 @@ inline void OnUnmapBufferRegion(reshade::api::device* /*device*/, reshade::api::
       mapped_data = it->second.data;
       mapped_size = it->second.size;
       g_resources.pending_maps.erase(it);
+      g_pending_map_count.store(static_cast<uint32_t>(g_resources.pending_maps.size()), std::memory_order_relaxed);
     }
   }
   if (mapped_data == nullptr || mapped_size == 0u || mapped_size > MAX_TRACKED_BUFFER_BYTES) return;
@@ -237,6 +246,7 @@ inline void OnUnmapBufferRegion(reshade::api::device* /*device*/, reshade::api::
 inline void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* /*cmd_list*/, uint32_t /*count*/,
                                                const reshade::api::resource_view* /*rtvs*/,
                                                reshade::api::resource_view dsv) {
+  if (!g_enabled.load(std::memory_order_relaxed)) return;
   if (dsv.handle == 0u) return;
   auto* native_dsv = reinterpret_cast<ID3D11DepthStencilView*>(static_cast<uintptr_t>(dsv.handle));  // NOLINT(performance-no-int-to-ptr)
   if (native_dsv == nullptr) return;
@@ -252,6 +262,7 @@ inline void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* /*cmd
 inline bool OnClearDepthStencilView(reshade::api::command_list* /*cmd_list*/, reshade::api::resource_view dsv,
                                     const float* /*depth*/, const uint8_t* /*stencil*/, uint32_t /*rect_count*/,
                                     const reshade::api::rect* /*rects*/) {
+  if (!g_enabled.load(std::memory_order_relaxed)) return false;
   if (dsv.handle != 0u) {
     auto* native_dsv = reinterpret_cast<ID3D11DepthStencilView*>(static_cast<uintptr_t>(dsv.handle));  // NOLINT(performance-no-int-to-ptr)
     if (native_dsv != nullptr) {
@@ -270,6 +281,7 @@ inline bool OnClearDepthStencilView(reshade::api::command_list* /*cmd_list*/, re
 
 inline bool OnCopyResource(reshade::api::command_list* /*cmd_list*/, reshade::api::resource /*source*/,
                            reshade::api::resource dest) {
+  if (!g_enabled.load(std::memory_order_relaxed)) return false;
   if (dest.handle != 0u) {
     const std::unique_lock lock(g_resources.mutex);
     g_resources.write_generations[dest.handle] += 1u;
@@ -281,6 +293,7 @@ inline bool OnCopyTextureRegion(reshade::api::command_list* /*cmd_list*/, reshad
                                 uint32_t /*source_subresource*/, const reshade::api::subresource_box* /*source_box*/,
                                 reshade::api::resource dest, uint32_t /*dest_subresource*/,
                                 const reshade::api::subresource_box* /*dest_box*/, reshade::api::filter_mode /*filter*/) {
+  if (!g_enabled.load(std::memory_order_relaxed)) return false;
   if (dest.handle != 0u) {
     const std::unique_lock lock(g_resources.mutex);
     g_resources.write_generations[dest.handle] += 1u;
@@ -297,6 +310,7 @@ inline void OnDestroyResource(reshade::api::device* /*device*/, reshade::api::re
     g_resources.hashes.erase(key);
     g_resources.pending_maps.erase(key);
     g_resources.write_generations.erase(key);
+    g_pending_map_count.store(static_cast<uint32_t>(g_resources.pending_maps.size()), std::memory_order_relaxed);
   }
   {
     const std::unique_lock lock(g_cache.mutex);
@@ -651,6 +665,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     g_resources.hashes.clear();
     g_resources.pending_maps.clear();
     g_resources.write_generations.clear();
+    g_pending_map_count.store(0u, std::memory_order_relaxed);
   }
   {
     const std::unique_lock lock(g_pipelines.mutex);

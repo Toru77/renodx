@@ -88,11 +88,39 @@ inline void OnAttach() {
   char existing[32768] = {};
   const DWORD length =
       GetEnvironmentVariableA("_NT_SYMBOL_PATH", existing, static_cast<DWORD>(sizeof(existing)));
-  if (length > 0u) return;
-  SetEnvironmentVariableA(
-      "_NT_SYMBOL_PATH",
-      "E:\\Falcom Engine Slop Fix\\Tracy\\pdbs\\kai;E:\\Falcom Engine Slop Fix\\Tracy\\pdbs\\sora_2nd;"
-      "E:\\Falcom Engine Slop Fix\\Tracy\\pdbs\\sora_1st");
+  constexpr const char* kRequiredPaths[] = {
+      "E:\\Falcom Engine Slop Fix\\Tracy\\bin",
+      "E:\\RenoDX\\renodx\\build\\Release",
+      "E:\\Falcom Engine Slop Fix\\Tracy\\pdbs\\kai",
+      "E:\\Falcom Engine Slop Fix\\Tracy\\pdbs\\sora_2nd",
+      "E:\\Falcom Engine Slop Fix\\Tracy\\pdbs\\sora_1st",
+  };
+  std::string updated = (length > 0u ? std::string(existing, length) : std::string());
+  bool changed = false;
+  for (const char* required : kRequiredPaths) {
+    bool present = false;
+    size_t start = 0u;
+    while (start <= updated.size()) {
+      const size_t separator = updated.find(';', start);
+      const size_t token_end = (separator == std::string::npos ? updated.size() : separator);
+      if (token_end > start
+          && _stricmp(updated.substr(start, token_end - start).c_str(), required) == 0) {
+        present = true;
+        break;
+      }
+      if (separator == std::string::npos) break;
+      start = separator + 1u;
+    }
+    if (present) continue;
+    if (!updated.empty() && updated.back() != ';') {
+      updated.push_back(';');
+    }
+    updated += required;
+    changed = true;
+  }
+  if (changed) {
+    SetEnvironmentVariableA("_NT_SYMBOL_PATH", updated.c_str());
+  }
 }
 
 inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t subobject_count,
@@ -133,6 +161,7 @@ inline void OnDestroyPipeline(reshade::api::device* /*device*/, reshade::api::pi
 
 inline void OnBindPipeline(reshade::api::command_list* cmd_list, reshade::api::pipeline_stage stages,
                            reshade::api::pipeline pipeline) {
+  if (!TracyIsConnected) return;
   if (cmd_list == nullptr) return;
   const bool bind_ps = static_cast<uint32_t>(stages & reshade::api::pipeline_stage::pixel_shader) != 0u;
   const bool bind_cs = static_cast<uint32_t>(stages & reshade::api::pipeline_stage::compute_shader) != 0u;

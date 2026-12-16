@@ -49,6 +49,7 @@ struct State {
 inline State g_state;
 inline float g_clear_dedup_setting = 1.f;
 inline std::atomic<bool> g_clear_dedup_enabled{true};
+inline std::atomic<uint32_t> g_clean_view_count{0u};
 
 inline void SyncEnabled() {
   g_clear_dedup_enabled.store(g_clear_dedup_setting >= 0.5f, std::memory_order_relaxed);
@@ -114,7 +115,13 @@ inline void InvalidateBoundTargets(reshade::api::command_list* cmd_list) {
   const auto mark_dirty = [&clears = g_state.clears](uint64_t handle) {
     if (handle == 0u) return;
     if (const auto it = clears.find(handle); it != clears.end()) {
-      it->second.is_clean = false;
+      if (it->second.is_clean) {
+        it->second.is_clean = false;
+        const uint32_t count = g_clean_view_count.load(std::memory_order_relaxed);
+        if (count > 0u) {
+          g_clean_view_count.store(count - 1u, std::memory_order_relaxed);
+        }
+      }
     }
   };
   mark_dirty(targets.dsv_handle);
@@ -137,10 +144,17 @@ inline bool OnClearRenderTargetView(reshade::api::command_list* /*cmd_list*/, re
     return true;
   }
   if (full_clear) {
-    record.is_clean = true;
+    if (!record.is_clean) {
+      record.is_clean = true;
+      g_clean_view_count.fetch_add(1u, std::memory_order_relaxed);
+    }
     std::memcpy(record.color, color, sizeof(record.color));
-  } else {
+  } else if (record.is_clean) {
     record.is_clean = false;
+    const uint32_t count = g_clean_view_count.load(std::memory_order_relaxed);
+    if (count > 0u) {
+      g_clean_view_count.store(count - 1u, std::memory_order_relaxed);
+    }
   }
   return false;
 }
@@ -159,17 +173,28 @@ inline bool OnClearDepthStencilView(reshade::api::command_list* /*cmd_list*/, re
     return true;
   }
   if (full_clear) {
-    record.is_clean = true;
+    if (!record.is_clean) {
+      record.is_clean = true;
+      g_clean_view_count.fetch_add(1u, std::memory_order_relaxed);
+    }
     std::memcpy(&record.depth, depth, sizeof(record.depth));
     record.stencil = *stencil;
-  } else {
+  } else if (record.is_clean) {
     record.is_clean = false;
+    const uint32_t count = g_clean_view_count.load(std::memory_order_relaxed);
+    if (count > 0u) {
+      g_clean_view_count.store(count - 1u, std::memory_order_relaxed);
+    }
   }
   return false;
 }
 
 inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t /*vertex_count*/, uint32_t /*instance_count*/,
                    uint32_t /*first_vertex*/, uint32_t /*first_instance*/) {
+  if (!g_clear_dedup_enabled.load(std::memory_order_relaxed)
+      || g_clean_view_count.load(std::memory_order_relaxed) == 0u) {
+    return false;
+  }
   InvalidateBoundTargets(cmd_list);
   return false;
 }
@@ -177,6 +202,10 @@ inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t /*vertex_count
 inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t /*index_count*/,
                           uint32_t /*instance_count*/, uint32_t /*first_index*/, int32_t /*vertex_offset*/,
                           uint32_t /*first_instance*/) {
+  if (!g_clear_dedup_enabled.load(std::memory_order_relaxed)
+      || g_clean_view_count.load(std::memory_order_relaxed) == 0u) {
+    return false;
+  }
   InvalidateBoundTargets(cmd_list);
   return false;
 }
@@ -184,6 +213,10 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t /*index
 inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* cmd_list,
                                      reshade::api::indirect_command /*type*/, reshade::api::resource /*buffer*/,
                                      uint64_t /*offset*/, uint32_t /*draw_count*/, uint32_t /*stride*/) {
+  if (!g_clear_dedup_enabled.load(std::memory_order_relaxed)
+      || g_clean_view_count.load(std::memory_order_relaxed) == 0u) {
+    return false;
+  }
   InvalidateBoundTargets(cmd_list);
   return false;
 }
@@ -194,10 +227,15 @@ inline void InvalidateAllClears() {
     (void)view_handle;
     record.is_clean = false;
   }
+  g_clean_view_count.store(0u, std::memory_order_relaxed);
 }
 
 inline bool OnCopyResource(reshade::api::command_list* /*cmd_list*/, reshade::api::resource /*source*/,
                            reshade::api::resource /*dest*/) {
+  if (!g_clear_dedup_enabled.load(std::memory_order_relaxed)
+      || g_clean_view_count.load(std::memory_order_relaxed) == 0u) {
+    return false;
+  }
   InvalidateAllClears();
   return false;
 }
@@ -207,12 +245,20 @@ inline bool OnCopyTextureRegion(reshade::api::command_list* /*cmd_list*/, reshad
                                 reshade::api::resource /*dest*/, uint32_t /*dest_subresource*/,
                                 const reshade::api::subresource_box* /*dest_box*/,
                                 reshade::api::filter_mode /*filter*/) {
+  if (!g_clear_dedup_enabled.load(std::memory_order_relaxed)
+      || g_clean_view_count.load(std::memory_order_relaxed) == 0u) {
+    return false;
+  }
   InvalidateAllClears();
   return false;
 }
 
 inline bool OnDispatch(reshade::api::command_list* /*cmd_list*/, uint32_t /*group_count_x*/,
                        uint32_t /*group_count_y*/, uint32_t /*group_count_z*/) {
+  if (!g_clear_dedup_enabled.load(std::memory_order_relaxed)
+      || g_clean_view_count.load(std::memory_order_relaxed) == 0u) {
+    return false;
+  }
   InvalidateAllClears();
   return false;
 }
@@ -229,6 +275,7 @@ inline void OnPresent(reshade::api::command_queue* /*queue*/, reshade::api::swap
       (void)view_handle;
       record.is_clean = false;
     }
+    g_clean_view_count.store(0u, std::memory_order_relaxed);
     g_state.last_frame = g_state.frame;
     g_state.total.redundant_clears_skipped += g_state.frame.redundant_clears_skipped;
     g_state.frame = StateCounters{};
@@ -252,6 +299,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   const std::unique_lock lock(g_state.mutex);
   g_state.targets.clear();
   g_state.clears.clear();
+  g_clean_view_count.store(0u, std::memory_order_relaxed);
   g_state.frame = StateCounters{};
   g_state.last_frame = StateCounters{};
   g_state.total = StateCounters{};

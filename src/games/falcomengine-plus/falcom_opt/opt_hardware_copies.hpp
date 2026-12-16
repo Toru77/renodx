@@ -245,6 +245,7 @@ inline void OnDestroyPipeline(reshade::api::device* device, reshade::api::pipeli
 
 inline void OnBindPipeline(reshade::api::command_list* cmd_list, reshade::api::pipeline_stage stages,
                            reshade::api::pipeline pipeline) {
+  if (!g_enabled.load(std::memory_order_relaxed)) return;
   if (cmd_list == nullptr
       || static_cast<uint32_t>(stages & reshade::api::pipeline_stage::pixel_shader) == 0u) {
     return;
@@ -270,6 +271,7 @@ inline void OnDestroyResource(reshade::api::device* device, reshade::api::resour
 inline bool OnClearDepthStencilView(reshade::api::command_list* cmd_list, reshade::api::resource_view dsv,
                                     const float* depth, const uint8_t* stencil, uint32_t rect_count,
                                     const reshade::api::rect* rects) {
+  if (!g_enabled.load(std::memory_order_relaxed)) return false;
   (void)cmd_list;
   (void)depth;
   (void)stencil;
@@ -289,8 +291,8 @@ inline bool OnClearDepthStencilView(reshade::api::command_list* cmd_list, reshad
 
 inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t vertex_count, uint32_t instance_count,
                    uint32_t first_vertex, uint32_t first_instance) {
-  (void)first_instance;
   if (!g_enabled.load(std::memory_order_relaxed)) return false;
+  (void)first_instance;
   if (cmd_list == nullptr) return false;
   const uint64_t native_key = cmd_list->get_native();
   CopyShaderKind kind = CopyShaderKind::NONE;
@@ -707,6 +709,7 @@ inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t vertex_count, 
 
 inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_count, uint32_t instance_count,
                           uint32_t first_index, int32_t vertex_offset, uint32_t first_instance) {
+  if (!g_enabled.load(std::memory_order_relaxed)) return false;
   (void)index_count;
   (void)instance_count;
   (void)first_index;
@@ -719,6 +722,7 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
 inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* cmd_list, reshade::api::indirect_command type,
                                      reshade::api::resource buffer, uint64_t offset, uint32_t draw_count,
                                      uint32_t stride) {
+  if (!g_enabled.load(std::memory_order_relaxed)) return false;
   (void)type;
   (void)buffer;
   (void)offset;

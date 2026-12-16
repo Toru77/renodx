@@ -1,90 +1,91 @@
-# Falcom Engine (`fdk::`) — Cross-Game Engine Rework Findings
+# Falcom Engine (`fdk::`) — Cross-Game Tracy & Engine Rework Findings
 
-> **Scope:** Engine-level architectural bottlenecks shared across **Trails beyond the Horizon (`kai.exe`)**, **Trails in the Sky 1st Chapter (`sora_1st.exe`)**, and **Trails in the Sky 2nd Chapter (`sora_2nd.exe`)**.
-> **Golden Rule:** **Zero visual regression** (bit-identical or pixel-diff verified). Lossy/half-resolution approximations (e.g., half-res shadow mask) are permanently rejected. All solutions must be **hashless**, **exe-update-proof**, and implemented at the D3D11 API / DXBC contract boundary inside `src/games/falcomengine-plus/`.
+> **Scope:** Engine-level architectural bottlenecks shared across **Trails beyond the Horizon (`kai.exe`)**, **Trails in the Sky 1st Chapter (`sora_1st.exe`)**, and **Trails in the Sky 2nd Chapter (`sora_2nd.exe`)** (and future `fdk::` D3D11 titles).
+> **Golden Rule:** **Zero visual regression** (bit-identical or pixel-diff verified). All solutions must be **100% hashless**, **exe-update-proof**, and implemented at the D3D11 API / DXBC contract boundary inside `src/games/falcomengine-plus/`.
 
 ---
 
-## 1. Hard Evidence: Cross-Game Deep Frame Profile Baseline (1440p Native, Vanilla / Optimizations Off)
+## 1. Hard Evidence: Full-Admin Tracy ETW + GPU Baseline (1440p Native, All Techniques & Opts OFF)
 
-Measured with `falcom_opt::deep_profile` (zero overflow across all 3 titles, `D3D11_QUERY_TIMESTAMP` + `D3D11_QUERY_PIPELINE_STATISTICS` + API state counters):
+Captured via `falcom_opt::tracy_prof` (`Tracy v0.15.0`, `TRACY_ON_DEMAND`) with full Administrator ETW kernel sampling + context switches and `dbghelp.dll`-verified synthetic `fdk::` PDBs (`E:\Falcom Engine Slop Fix\Tracy\pdbs\`):
 
-| Metric / Subsystem | **Kai** (`kai.exe`) | **Sora 2nd** (`sora_2nd.exe`) | **Sora 1st** (`sora_1st.exe`) |
+| Metric / Subsystem | **Sora 1st** (`sora_1st.exe`) | **Sora 2nd** (`sora_2nd.exe`) | **Kai** (`kai.exe`) |
 |---|---:|---:|---:|
-| Passes captured (`overflow`) | `110` (`0`) | `101` (`0`) | `96` (`0`) |
-| Frame GPU ms *(excl. 1-frame bubble\*)* | `14.35 ms` *(`~8.75 ms`)* | `12.74 ms` *(`~11.38 ms`)* | `11.61 ms` *(`~7.28 ms`)* |
-| Frame CPU ms | **`12.36 ms`** | **`12.39 ms`** | **`9.98 ms`** |
-| Total Draws (`Indirect` draws) | `1,372` (**`630`**) | `1,625` (**`934`**) | `1,250` (**`647`**) |
-| `UpdateSubresource` / frame | **`1,386`** | **`2,291`** | **`1,835`** |
-| `Map` (`WRITE_DISCARD` / `READ`) | `661` / **`2`** (`#0, #3`) | `145` / **`2`** (`#0, #3`) | `136` / **`1`** (`#0`) |
-| `bind_pipeline` (**Redundant**) | `1,391` (**`428` = 31%**) | `1,659` (**`593` = 36%**) | `1,282` (**`449` = 35%**) |
-| **Main G-Buffer (`GBUFFER_GP`)** | `1.31 ms` GPU / `2.80 ms` CPU<br>`827` draws, **`2.47×` overdraw**, `1.97M` tris | **`4.03 ms` GPU / `5.33 ms` CPU**<br>`1,036` draws, **`2.60×` overdraw**, `1.03M` tris | `1.59 ms` GPU / `2.39 ms` CPU<br>`773` draws, **`4.75×` overdraw!**, `961K` tris |
-| **Shadow Static Blits (`0x7EE16CCB` + `0xDB25D13E`)** | **`0.706 ms`** (`3× 4096²` = `50.3M` px) | **`0.857 ms`** (`4× 4096²` = `67.1M` px) | **`0.931 ms`** (`4× 4096²` = `67.1M` px) |
-| **Shadow Geometry (`SHADOW_GRP`)** | `0.137 ms` GPU / `0.526 ms` CPU (`212` draws) | `0.202 ms` GPU / `1.047 ms` CPU (`313` draws) | `0.247 ms` GPU / `0.509 ms` CPU (`203` draws) |
-| **Fullscreen Color & Depth Blits** (`0xA22BF9AA`, `0xC9FA40B7`, `0x38C870D1`/`0x3B840E02`) | **`0.827 ms`** (`17` blits) | **`0.618 ms`** (`13` blits) | **`0.719 ms`** (`12` blits) |
-| **Pre-Frame Compute & `CS 0x98DFA972`** | `#3`: **`4.56 ms` CPU** (`Map(READ)`)<br>`#62 CS 0x98DFA972`: **`1.24 ms` CPU** | `#3 CS 0xCC4E26E7`: **`1.75 ms` GPU**<br>`#59 CS 0x98DFA972`: `0.40 ms` GPU / `0.23 ms` CPU | `#4 CS 0x7711E67F`: `0.30 ms` GPU / `0.40 ms` CPU<br>`#59 CS 0x98DFA972`: **`0.98 ms` CPU** |
-| **Deferred Lighting + Sun Shadows** | `1.693 ms` (`0x430ED091`, inline PCSS) | `1.129 ms` (decoupled CSM + blur + lighting) | `0.711 ms` (decoupled CSM + blur + lighting) |
-| **10-Pass Depth Mip-Chain (`HiZBuild`)** | `0.110 ms` (`10` PS passes down to `2×1`) | `0.110 ms` (`10` PS passes down to `2×1`) | `0.114 ms` (`10` PS passes down to `2×1`) |
+| Frames captured (`median` / `p90` / `p99`) | `925` (**`11.30 ms`** / `12.56` / `14.20`) | `927` (**`10.34 ms`** / `11.37` / `12.87`) | `860` (**`14.70 ms`** / `16.25` / `21.70`) |
+| Draws / Dispatches per frame | `1,257` / `38` | `1,591` / `39` | `1,408` / `31` |
+| `UpdateSubresource` / `Map(Discard)` per frame | **`1,849`** / `136` | **`2,240`** / `145` | **`1,420`** / **`688`** |
+| `Map(Read)` per frame (cost) | `0.83/f` (**`0.000 ms`**) | `1.83/f` (**`0.000 ms`**) | `1.40/f` (**`0.000 ms`**) |
+| Redundant `bind_pipeline` (from `deep_profile`) | `449 / 1,282` (**`35%`**) | `593 / 1,659` (**`36%`**) | `428 / 1,391` (**`31%`**) |
+| **MT CPU: `addon64` + ReShade** *(pre-M11 idle)* | **`34.75%`** (`29.9%` + `4.9%`) | **`40.92%`** (`35.0%` + `5.9%`) | **`33.35%`** (`28.5%` + `4.9%`) |
+| **MT CPU: Game EXE (`fdk::` + `sub_14*`)** | **`23.08%`** | **`21.65%`** | **`27.22%`** |
+| **MT CPU: `d3d11.dll` + `nvwgf2umx.dll`** | **`17.93%`** (`10.6%` + `7.3%`) | **`17.24%`** (`10.5%` + `6.8%`) | **`19.70%`** (`12.9%` + `6.8%`) |
+| **All-Thread NVIDIA Driver Worker** | **`27.66%`** | **`22.36%`** | **`34.17%`** *(incl. 11.2% live shader compile)* |
+| **GPU: `PS GBUFFER` (`4–5× RGBA16F`)** | `1.709 ms` (`4.75×` overdraw) | **`2.097 ms`** (`2.60×` overdraw) | `1.477 ms` (`2.47×` overdraw) |
+| **GPU: Shadow Stitch (`0x7EE16CCB` + `0xDB25D13E`)** | **`0.906 ms`** (`4× 4096²`) | **`0.854 ms`** (`4× 4096²`) | **`0.759 ms`** (`3× 4096²`) |
+| **GPU: Fullscreen Blits (`0xA22BF9AA` + depth)** | `0.569 ms` | `0.382 ms` | `0.624 ms` |
+| **GPU: Plant-Grow CS (`0x7711E67F` / `0xCC4E26E7`)** | `0.290 ms` (`40` temps) | **`1.424 ms`** (`40` temps) | — |
+| **GPU: Deferred Lighting** | `0.241 ms` (`0xFDAAF80E`) | `0.779 ms` (`0xCA3D8596`) | **`1.904 ms`** (`0x430ED091`) |
 
-*\*Single-frame GPU preemption/sync bubbles observed on `#102` in Kai (`5.61 ms` on 18,842 minimap pixels) and `#82`/`#85` in Sora 1st/2nd (`4.33 ms`/`1.36 ms` on a 17-inst 2-tex quad) are excluded from the true GPU work column.*
-
----
-
-## 2. Engine Internals Proven via Ghidra / REA (`fdk::` Architecture)
-
-Reverse-engineering `kai.exe`, `sora_2nd.exe`, and `sora_1st.exe` with Ghidra 12.1.4 confirmed all three games run on the **exact same `fdk::` (Falcom Development Kit) rendering architecture**:
-
-- **Shared `fdk::` RTTI Class Hierarchy (all 3 titles):** `fdk::RendererDX11`, `fdk::RenderDeviceDX11`, `fdk::RenderFlow`, `fdk::SceneRenderer`, `fdk::MeshBatch`, `fdk::StaticMeshBatch`, `fdk::MeshBatchRendererInterface`, `fdk::Occluder` / `OccluderBox` / `OccluderPlane`, `fdk::ConstantBufferDX11`, `fdk::GPUBufferDX11`, `fdk::RenderTargetDX11`.
-- **Main Frame Pipeline (`fdk::SceneRenderer::Render`, `kai.exe` `FUN_1403e0d40`):**
-  1. `ShadowMap` → `VolumeFogInjection` → `PreRenderParticleFog` → `PreRenderSky` → `ClearRenderTargets` → `SkyRenderer` → `BackGround`
-  2. **`Opaque` (`GBUFFER_GP`)** — issues **one single unsorted pass** (`FUN_1406d8ff0`) writing directly into **4–5 full-resolution `RGBA16F` G-Buffer MRTs** with **no global Z-prepass** and **no GPU Hi-Z occlusion culling**.
-  3. **`HiZBuild`** — runs **strictly AFTER `Opaque` has already finished** (`FUN_1403c6ad0`), feeding only `SkyCloud`, `SSR`, and `SSAO` — **never fed back to cull `Opaque` or `ShadowMap` draws**.
-  4. **`Deferred` → `SSR Prepare` → `VolumeFogRender` → `MapMask` → `Transparent0` → `VFXback` → `ToneMap` → `Atomosphere` → `Transparent2` → `VFXmain` → `DepthOfField` → `VFXfront` → `HeatHaze` → `GodRay` → `ColorCorrect` → `MotionBlur` → `Temporal AA` → `RestoreDepth`** — 30+ separate fullscreen passes ping-ponging ~30 MB `RGBA16F` targets via `RenderTargetPool` (`FUN_1403c8870`).
-- **Material & Early-Z Behavior (`sora_2nd.exe` `FUN_140317880`):**
-  - `SWITCH_ZPREPASS` (`0x1000000`) is **opt-in per material**, not global.
-  - Sora 2nd added `CUSTOM_BUILD_DITHER_DISABLE` (`0x800000`), which reduced its G-buffer overdraw to `2.60×` compared to Sora 1st's **`4.75×`** (where `disc=2` near-fade `discard` kills hardware Early-Z on nearly every G-buffer shader).
+### Critical Reality Checks Corrected by Tracy
+1. **`Map(READ)` is NOT a CPU stall (`0.000 ms/f` across all 3 games):** The earlier "`4.56 ms` CPU stall on `Map(READ)`" was wall-clock game logic between passes `#2` and `#3`, not a synchronous GPU wait.
+2. **`PS 0x1343A4D6` (`4.501 ms` in Sora 1st, `1.396 ms` in Sora 2nd) is active DLSS/DLAA:** `0x1343A4D6` itself is the `~0.05 ms` GodRay composite; `NVSDK_NGX_D3D11_EvaluateFeature` runs directly between `#85` and `#86` outside ReShade hooks, so its GPU cost is billed to `0x1343A4D6`.
+3. **Kai `PS 0x8C8333BF [341×341]` (`6.093 ms`) is a CPU-bound GPU-idle bubble:** `ui_basic_p.fxo` on 19k pixels takes `< 0.01 ms`; Kai's Main Thread CPU starvation leaves the GPU idle before `#103..#112`.
+4. **Idle `addon64` + ReShade CPU Tax (`33%–41%` MT pre-M11):** Even with all techniques and optimizations OFF, `std::shared_mutex`/`unique_lock` + `GetDesc` + FNV-1a hooks fired on `3,300–4,000` D3D11 calls/frame. `M11` eliminates idle `falcom_opt` locks and exposes `renodx-falcomengine-plus-tracy.pdb` to Tracy to audit any remaining addon overhead.
 
 ---
 
-## 3. The 4 Big Engine-Level Rework Pillars (All 3 Games, Hashless, Zero Visual Regression)
+## 2. Engine Internals Proven via Ghidra / REA + Tracy Targeted RE
 
-### Pillar 1 — GPU-Driven Hi-Z Occlusion Culling on Existing Indirect Draws
-- **Root Cause:** All 3 games already submit **`630–934` draws via `DrawIndexedInstancedIndirect`** and already build a **10-level Hi-Z depth pyramid**, yet never use Hi-Z to cull `Opaque` (`GBUFFER_GP`), leaving **`2.47×–4.75×` pixel overdraw** and **`1.0M–2.0M` rasterized triangles** writing 4–5 `RGBA16F` MRTs every frame (`1.31–4.03 ms` GPU + `2.39–5.33 ms` CPU).
-- **Engine Rework:** Intercept the indirect-argument buffers feeding `Opaque` `DrawIndexedInstancedIndirect` draws and run a **two-phase GPU Hi-Z occlusion cull** (Phase 1: cull against previous-frame Hi-Z with conservative reprojected bounds; Phase 2: re-test newly disoccluded draws against current-frame depth) — zeroing `InstanceCount` on the GPU with **zero CPU readback** and **zero visual regression**.
-- **Target Win:** **`-0.8 to -2.2 ms` GPU** (largest in Sora 2nd `4.03 ms` G-buffer and Sora 1st `4.75×` overdraw).
+All 3 executables share the exact same `fdk::` class hierarchy (`fdk::SceneRenderer`, `fdk::MeshBatch`, `fdk::MeshPartInstance`, `fdk::RendererDX11`, `fdk::RenderDeviceDX11`, `fdk::RenderFlow`, `fdk::ConstantBufferDX11`, `fdk::GPUBufferDX11`):
 
-### Pillar 2 — CPU Submission & Sync Architecture Rework (`Map(READ)` + Redundant State + Zero-Overhead Early-Z)
-- **Root Cause:** All 3 games spend **`10.0–12.4 ms` CPU** per frame:
-  - Synchronous **`Map(READ)`** at pass `#0` and `#3` (causing a **`4.56 ms` CPU stall** at `#3` in Kai).
-  - **`CS 0x98DFA972`** stalling the CPU for **`0.98–1.24 ms`** in Kai and Sora 1st (and `0.40 ms` GPU in Sora 2nd).
-  - **`31%–36%` redundant `bind_pipeline` calls** (`428–593`/frame) and **`1,386–2,291` `UpdateSubresource` calls/frame**.
-  - Current `opt_gbuffer.hpp` Early-Z calls `OMGetRenderTargets` + `PSGetShader` per draw (~800×/frame), adding CPU overhead.
-- **Engine Rework:**
-  1. Decompile the `#0`/`#3` `Map(READ)` callers and `CS 0x98DFA972` in Ghidra to eliminate or async-defer GPU→CPU readback stalls.
-  2. Add a **hashless D3D11 redundant-state filter** (deduplicate redundant `bind_pipeline` / shader / state binds).
-  3. Upgrade `opt_gbuffer.hpp` to track bound RTV/DSV via ReShade's `bind_render_targets_and_depth_stencil` event (**zero `OMGetRenderTargets` calls per draw**).
-- **Target Win:** **`-2.5 to -5.5 ms` CPU** (removes CPU bottleneck so GPU wins actually translate to FPS at 1440p).
+| Reversed `fdk::` Hotspot | `sora_1st.exe` | `sora_2nd.exe` | `kai.exe` | Behavior & Architectural Takeaway |
+|---|---|---|---|---|
+| **`fdk::MeshBatch::Draw` + `Draw_Loop`** | `0x140503640` / `0x140503690` (**`19.01%` incl**) | `0x140627ce0` / `0x140627d30` (**`26.88%` incl**) | `0x140711a50` (**`15.58%` incl**) | Identical shrink-wrapped draw-submission loop across all 3 games. Rebinds VB/IB/shader state on `RendererDX11`, updates per-draw CB (`UpdateSubresource`), and calls `MeshPartInstance::vfunc_01` (`14–23%` all-thread incl). |
+| **`fdk::Matrix4::Transpose`** | `0x140266280` (**`2.36%` MT excl**, 73 callers) | `0x1402c2f20` | `0x140311d00` (**`1.27%` MT excl**, 47 callers) | Non-inlined `Matrix4* Transpose(out, in)` spilling/restoring **10 callee-saved XMM regs (`xmm6..xmm15`, 160 B)** per call (plus 16 scalar `movss` stores in Kai). Replaceable with a 21-insn volatile-only SSE2 4×4 transpose (`~1.0–2.0%` MT CPU, bit-exact). |
+| **`fdk::RenderDeviceDX11` leaf getters** | — | — | `0x140737340..0x1407373dd` (`1.17%` MT) | 6 short leaf getters lacking `.pdata` (previously misattributed to `sub_140737310`). Now split & named in `kai.pdb`. |
+| **`fdk::RenderFlow::SortDrawItems_Partition`** | in `RenderFlow` TU | `0x140611ff0` (`0.89%` MT) | in `RenderFlow` TU | MSVC `std::sort` partitioning draw items by float camera depth `[elem+0x50]`. |
+| **`sora::fieldmap::Scene::SubmitObjects`** | `0x140283fb0` (`0.73%` MT) | `0x1402e4bd0` / `0x1402e4beb` (`1.01%` MT) | `ed9::` equivalent | Walks fieldmap object arrays calling `ObjectActor::vfunc_10`. |
+| **`fdk::ui::MouseManager::UpdateHitTestRecursive`** | `0x14052c1f0` (`2.39%` MT) | in UI TU | in UI TU | Per-frame recursive UI tree cursor hit-test. |
+| **`fdk::Material::FindShaderSwitch` / `FindParameter`** | Inlined/pre-hashed | Inlined/pre-hashed | `0x1406fb3d0` + `0x1406fb000` (`1.66%` MT) | Kai-only runtime CRC32 + `std::string` lookup; already fixed by Falcom in Sora 1st/2nd. |
 
-### Pillar 3 — Shadow Pipeline Rework (Static-Cascade Cache + Hardware Depth Restore)
-- **Root Cause:** Across all 3 games, rendering all dynamic shadow geometry (`SHADOW_GRP`) costs only **`0.14–0.25 ms` GPU**, while **`PS 0x7EE16CCB`** (3×3 static-tile stitch) + **`PS 0xDB25D13E`** burn **`0.71–0.93 ms` GPU** (`50M–67M` pixels at `4096×4096`) every single frame — up to **4× the cost of rendering the shadow map itself** — while also destroying Hi-Z by writing `oDepth` via PS.
-- **Engine Rework:** Hash the constant buffer (`cb1`) driving `PS 0x7EE16CCB` per cascade slice; when the static cascade frustum is unchanged, restore the cached static cascade depth via hardware **`CopySubresourceRegion`** (preserving Hi-Z and skipping the `16.8M`-pixel stitch PS) — **100% bit-identical** and works across all 3 games.
-- **Target Win:** **`-0.45 to -0.75 ms` GPU** across Kai, Sora 1st, and Sora 2nd.
-
-### Pillar 4 — Render-Graph Bandwidth Consolidation (Virtual RT Aliasing + Single-Pass Compute Mip-Chains)
-- **Root Cause:** The engine ping-pongs ~30 MB `RGBA16F` targets through **12–17× fullscreen copy blits (`0.62–0.83 ms`)** and **20+ sequential fullscreen mip-chain / blur passes (`~0.50 ms`)** every frame.
-- **Engine Rework:**
-  1. **Zero-Copy Virtual RT Aliasing:** Track copy-on-write aliases when a 1-sample `COLOR_BLIT` (`0xA22BF9AA`, `0xC9FA40B7`) copies `A → B` and redirect downstream SRV reads of `B` directly to `A` until either resource is written or cleared.
-  2. **Single-Pass Compute Mip-Chain (SPD):** Replace the 10-pass `HiZBuild` PS chain (`0xCBC6E393`/`0x43B76E44`, `1280×720 → 2×1`) with a single-pass compute downsample (`~0.02 ms` vs `0.11 ms`).
-- **Target Win:** **`-0.60 to -1.10 ms` GPU** across all 3 games (and `~2×` larger at 4K/5K).
+All confirmed symbols are stored in `E:\Falcom Engine Slop Fix\Tracy\scripts\reversed_symbols.json` and baked into `dbghelp`-verified synthetic PDBs (`kai.pdb`: 48,869 syms, `sora_2nd`: 29,302 syms, `sora_1st`: 26,054 syms).
 
 ---
 
-## 4. Combined Realistic Engine-Rework Budget (1440p Native, Zero Visual Regression)
+## 3. Vetted Cross-Game Hashless Optimization Roadmap (Zero Visual Regression)
 
-| Pillar | GPU Savings (1440p) | CPU Savings (1440p) | Visual Regression | Cross-Game Scope |
-|---|---:|---:|---|---|
-| **1. GPU Hi-Z Occlusion Culling (Indirect Draws)** | `-0.8 to -2.2 ms` | `-0.5 to -1.5 ms` | **Zero** (2-phase conservative) | Kai, Sora 1st, Sora 2nd |
-| **2. CPU Readback / State Churn / Zero-Cost Early-Z** | `-0.2 to -0.6 ms` | **`-2.5 to -5.5 ms`** | **Zero** (bit-identical) | Kai, Sora 1st, Sora 2nd |
-| **3. Shadow Static-Cascade Cache (`0x7EE16CCB`)** | `-0.45 to -0.75 ms` | `-0.05 ms` | **Zero** (bit-identical) | Kai, Sora 1st, Sora 2nd |
-| **4. Virtual RT Aliasing + Single-Pass SPD** | `-0.60 to -1.10 ms` | `-0.15 ms` | **Zero** (bit-identical) | Kai, Sora 1st, Sora 2nd |
-| **Total Combined Engine Rework** | **`-2.1 to -4.7 ms` GPU** | **`-3.2 to -7.2 ms` CPU** | **Zero** | **All 3 Games (Hashless)** |
+### Rank #1 — Direct `ID3D11DeviceContext` Vtable State-Filter + `UpdateSubresource` CB `memcmp` Dedup
+- **Target:** Main-Thread CPU (`d3d11.dll` + `nvwgf2umx.dll` + ReShade = `~3.5–4.5 ms/f`) & NV Driver Worker (`22–28%` all-thread).
+- **Mechanism:** Hook `ID3D11DeviceContext` vtable at the game→context boundary with a **lock-free flat POD shadow state** (shaders, IL, topo, BS, DSS, RS, VBs, IB, samplers, SRVs, CBVs; hazard-invalidated on `OMSetRenderTargets*`/`CSSetUnorderedAccessViews`/`ClearState`/`Present`). Skip `31–36%` redundant pipeline/state binds from `fdk::MeshBatch::Draw` before they hit ReShade/`d3d11.dll`/`nvwgf2umx.dll`, and AVX2 `memcmp`-elide unchanged small CB `UpdateSubresource` calls (`1,420–2,240/f`) while feeding live CB shadows to Rank #2.
+- **Estimated Win:** **`-1.0 to -2.2 ms/f` MT CPU** + **`-15% to -25%` NV driver worker CPU** (collapses Kai's CPU-bound GPU-idle bubble). **Risk:** Low–Medium.
+
+### Rank #2 — Hashless Runtime DXBC Constant-Propagation & Dead-Branch Ubershader Specializer (`PS` + `CS`)
+- **Target:** Heavy GPU `PS` & `CS` passes (`PS 0x430ED091`, `PS 0xCA3D8596`, `PS GBUFFER`, `CS 0xCC4E26E7` / `0x7711E67F`, `CS 0xF52B73EB`).
+- **Mechanism:** Generalize `opt_lighting_spec.hpp` to **any** `PS`/`CS` with `dcl_temps >= 24` (or `>= 120` insts) and CB-driven dynamic branches using `falcom_world::dxbc`. Observe stable `cbN[idx].comp` values via Rank #1's live CB shadow, background-compile specialized DXBC with dead branches/loads pruned and `dcl_temps` compacted for higher SM occupancy, and dispatch only on exact `uint32_t` CB match (`<5 ns`, instant fallback to original on mismatch — mathematically bit-identical).
+- **Estimated Win:** **`-0.4 to -1.5 ms/f` GPU** across all 3 games. **Risk:** Medium.
+
+### Rank #3 — Render-Graph Bandwidth Consolidation (Shadow-Stitch + `0xDB25D13E` + Depth-Blit Aliasing)
+- **Target:** Pure copy/stitch passes burning **`1.44–1.59 ms/f`** across all 3 games (`2×` larger at 4K).
+- **Mechanism:** (1) Extend `opt_shadow_cache.hpp` (now with M10 2-frame stability gate) to `0xDB25D13E` (`0–1` CBV fullscreen `SV_Depth` passes); (2) add moving-camera dirty-border / Hi-Z-preserving depth copy for `0x7EE16CCB`; (3) extend `opt_rt_alias.hpp` (stale-free after M9.1) to 1-sample depth blits (`0x3B840E02` / `0x38C870D1`); (4) optional single-pass Compute SPD for the 10-pass `HiZBuild` chain.
+- **Estimated Win:** **`-0.75 to -1.25 ms/f` GPU** at 1440p (`~2×` at 4K). **Risk:** Low–Medium.
+
+### Rank #4 (Conditional / GPU-Bound Only) — RAM-Shadowed Deferred-Context Opaque Z-Prepass
+- **Target:** `PS GBUFFER` `2.47×–4.75×` overdraw (`1.48–4.03 ms/f`).
+- **Mechanism:** Only after Rank #1 frees CPU headroom: shadow `Map(WRITE_DISCARD)` in cached system RAM (zero WC memory readbacks) and record into two D3D11 Deferred Contexts (`cmd_zprepass` with `PS=NULL` for provably non-alpha-test opaques + `cmd_gbuffer` with `EQUAL` depth) executed in one batch (zero per-draw RTV swaps).
+- **Estimated Win:** **`-0.4 to -1.8 ms/f` GPU** (at `+0.4–0.8 ms` MT CPU trade-off). **Risk:** High.
+
+### Bonus Cross-Game CPU Micro-Patch
+- **`fdk::Matrix4::Transpose` SSE2 4×4 replacement:** 21-instruction volatile-only (`xmm0..xmm5`) transpose via unique byte signature across all 3 titles — **`~1.0–2.0%` MT CPU**, bit-exact IEEE-754.
+
+---
+
+## 4. Permanently Rejected Approaches (Proven Bad by Testing / Tracy)
+
+| Approach | Why Permanently Rejected |
+|---|---|
+| **Half-res / tiled shadow mask (`M4`, reverted)** | Violates zero visual regression (heavy soft-shadow noise even with IS-FAST + 32-tap Vogel + 3×3 bilateral). |
+| **Immediate-context Z-prepass (`M8`/`M8.1`, removed)** | Reading `Map(WRITE_DISCARD)` WC memory caused micro-stutters; CB/dynamic-VB replay dropped opaque geometry & lighting; per-draw RTV swaps doubled G-buffer cost. |
+| **D3D11 CB Ring (`Map(NO_OVERWRITE)` + `*SSetConstantBuffers1`) to replace `UpdateSubresource`** | D3D11 forbids drawing while mapped -> requires `Map`/`Unmap` around every draw, causing a net CPU regression vs. Rank #1 `memcmp` elision. |
+| **Generic DXBC peephole / dead-UAV-store stripper** | `nvgpucomp64.dll` already runs full SSA DCE/CSE in SASS; stripping UAV stores without global liveness risks missing foliage/geometry. |
+| **Hashless 2-phase GPU Hi-Z occlusion culling on Indirect Draws** | Indirect args lack AABBs/transforms; hashless reconstruction across arbitrary VS layouts is too fragile vs. Rank #4. |
+| **Async `Map(READ)` staging deferral** | Tracy proved `Map(READ)` is `0.000 ms/f` across all 3 games. |

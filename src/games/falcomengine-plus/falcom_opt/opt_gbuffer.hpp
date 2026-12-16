@@ -192,6 +192,7 @@ inline void OnDestroyPipeline(reshade::api::device* /*device*/, reshade::api::pi
 
 inline void OnBindPipeline(reshade::api::command_list* cmd_list, reshade::api::pipeline_stage stages,
                            reshade::api::pipeline pipeline) {
+  if (!g_earlyz_enabled.load(std::memory_order_relaxed)) return;
   if (cmd_list == nullptr
       || static_cast<uint32_t>(stages & reshade::api::pipeline_stage::pixel_shader) == 0u) {
     return;
@@ -258,6 +259,7 @@ inline ID3D11PixelShader* ResolveEarlyZCompanion(reshade::api::device* device, u
 
 inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_count, uint32_t instance_count,
                           uint32_t first_index, int32_t vertex_offset, uint32_t first_instance) {
+  if (!g_earlyz_enabled.load(std::memory_order_relaxed)) return false;
   if (cmd_list == nullptr) return false;
   const uint64_t native_key = cmd_list->get_native();
   ActiveStage active{};
@@ -267,7 +269,7 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
       active = it->second;
     }
   }
-  if (!g_earlyz_enabled.load(std::memory_order_relaxed) || !active.ps_earlyz) return false;
+  if (!active.ps_earlyz) return false;
   auto* device = cmd_list->get_device();
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11) return false;
   auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(native_key));  // NOLINT(performance-no-int-to-ptr)
@@ -317,11 +319,11 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
 inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* cmd_list, reshade::api::indirect_command type,
                                      reshade::api::resource buffer, uint64_t offset, uint32_t /*draw_count*/,
                                      uint32_t /*stride*/) {
+  if (!g_earlyz_enabled.load(std::memory_order_relaxed)) return false;
   if (cmd_list == nullptr) return false;
   if (type != reshade::api::indirect_command::draw && type != reshade::api::indirect_command::draw_indexed) {
     return false;
   }
-  if (!g_earlyz_enabled.load(std::memory_order_relaxed)) return false;
   const uint64_t native_key = cmd_list->get_native();
   ActiveStage active{};
   {

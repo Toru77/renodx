@@ -167,6 +167,7 @@ inline void OnDestroyPipeline(reshade::api::device* /*device*/, reshade::api::pi
 
 inline void OnBindPipeline(reshade::api::command_list* cmd_list, reshade::api::pipeline_stage stages,
                            reshade::api::pipeline pipeline) {
+  if (!falcom_opt::g_diag_enabled.load(std::memory_order_relaxed)) return;
   if (cmd_list == nullptr) return;
   const bool bind_pixel = static_cast<uint32_t>(stages & reshade::api::pipeline_stage::pixel_shader) != 0u;
   const bool bind_compute = static_cast<uint32_t>(stages & reshade::api::pipeline_stage::compute_shader) != 0u;
@@ -391,6 +392,7 @@ inline void ObservePass(reshade::api::command_list* cmd_list, bool is_dispatch, 
 
 inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t vertex_count, uint32_t /*instance_count*/,
                    uint32_t /*first_vertex*/, uint32_t /*first_instance*/) {
+  if (!falcom_opt::g_diag_enabled.load(std::memory_order_relaxed)) return false;
   ObservePass(cmd_list, false, false, false, vertex_count);
   return false;
 }
@@ -398,6 +400,7 @@ inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t vertex_count, 
 inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t /*index_count*/,
                           uint32_t /*instance_count*/, uint32_t /*first_index*/, int32_t /*vertex_offset*/,
                           uint32_t /*first_instance*/) {
+  if (!falcom_opt::g_diag_enabled.load(std::memory_order_relaxed)) return false;
   ObservePass(cmd_list, false, true, false, 0u);
   return false;
 }
@@ -405,6 +408,7 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t /*index
 inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* cmd_list, reshade::api::indirect_command type,
                                      reshade::api::resource /*buffer*/, uint64_t /*offset*/,
                                      uint32_t /*draw_count*/, uint32_t /*stride*/) {
+  if (!falcom_opt::g_diag_enabled.load(std::memory_order_relaxed)) return false;
   if (type == reshade::api::indirect_command::draw || type == reshade::api::indirect_command::draw_indexed) {
     ObservePass(cmd_list, false, type == reshade::api::indirect_command::draw_indexed, true, 0u);
   } else {
@@ -415,6 +419,7 @@ inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* cmd_list, resha
 
 inline bool OnDispatch(reshade::api::command_list* cmd_list, uint32_t /*group_count_x*/, uint32_t /*group_count_y*/,
                        uint32_t /*group_count_z*/) {
+  if (!falcom_opt::g_diag_enabled.load(std::memory_order_relaxed)) return false;
   ObservePass(cmd_list, true, false, false, 0u);
   return false;
 }
