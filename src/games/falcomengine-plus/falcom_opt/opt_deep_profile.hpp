@@ -28,6 +28,8 @@ namespace falcom_opt::deep_profile {
 inline constexpr uint32_t MAX_PASSES = 384u;
 inline constexpr uint32_t HARVEST_TIMEOUT_FRAMES = 15u;
 inline constexpr size_t TOP_SHADER_COUNT = 20u;
+inline constexpr uint32_t GROUP_HASH_GBUFFER = 0xFFFFFFFEu;
+inline constexpr uint32_t GROUP_HASH_SHADOW = 0xFFFFFFFFu;
 
 inline constexpr uint32_t OPCODE_DISCARD = 0x0Du;
 inline constexpr uint32_t OPCODE_EXP = 0x19u;
@@ -159,12 +161,18 @@ struct QueryPool {
   std::array<ID3D11Query*, MAX_PASSES> pass_statistics = {};
 };
 
+struct MapReadEvent {
+  uint32_t pass_index = 0u;
+  uint64_t size = 0u;
+};
+
 struct CaptureState {
   mutable std::shared_mutex mutex;
   std::string status = "Ready";
   std::string game_tag;
   ApiCounters counters;
   std::vector<PassRecord> passes;
+  std::vector<MapReadEvent> map_reads;
   PassKey current_key;
   bool has_current_key = false;
   double frame_gpu_ms = 0.0;
@@ -415,6 +423,23 @@ inline void ObserveCommand(reshade::api::command_list* cmd_list, bool is_compute
       key.vp_w = static_cast<uint16_t>(std::min(viewport.Width, 65535.f));
       key.vp_h = static_cast<uint16_t>(std::min(viewport.Height, 65535.f));
     }
+    const bool is_shadow_target = (key.has_dsv && key.vp_w == key.vp_h && key.vp_w >= 1024u);
+    const bool is_gbuffer_target = (key.has_dsv && key.rtv_count >= 3u);
+    if (is_gbuffer_target) {
+      key.shader_hash = GROUP_HASH_GBUFFER;
+    } else if (is_shadow_target) {
+      bool is_depth_copy_ps = false;
+      if (shader_hash != 0u) {
+        const std::shared_lock lock(g_registry.mutex);
+        if (const auto it = g_registry.by_hash.find(shader_hash); it != g_registry.by_hash.end()) {
+          is_depth_copy_ps = (it->second.total_insts <= 30u && it->second.tex_ops == 1u
+                              && it->second.discard_ops == 0u);
+        }
+      }
+      if (!is_depth_copy_ps) {
+        key.shader_hash = GROUP_HASH_SHADOW;
+      }
+    }
   }
 
   LARGE_INTEGER qpc_now = {};
@@ -555,7 +580,7 @@ inline bool OnCopyTextureRegion(reshade::api::command_list* /*cmd_list*/, reshad
 }
 
 inline void OnMapBufferRegion(reshade::api::device* /*device*/, reshade::api::resource /*resource*/,
-                              uint64_t /*offset*/, uint64_t /*size*/, reshade::api::map_access access,
+                              uint64_t /*offset*/, uint64_t size, reshade::api::map_access access,
                               void** /*data*/) {
   if (g_phase.load(std::memory_order_relaxed) != static_cast<uint8_t>(Phase::CAPTURING)) return;
   const std::unique_lock lock(g_state.mutex);
@@ -563,6 +588,11 @@ inline void OnMapBufferRegion(reshade::api::device* /*device*/, reshade::api::re
     g_state.counters.maps_discard += 1u;
   } else if (access == reshade::api::map_access::read_only) {
     g_state.counters.maps_read += 1u;
+    if (g_state.map_reads.size() < 32u) {
+      const uint32_t current_pass =
+          g_state.passes.empty() ? 0u : static_cast<uint32_t>(g_state.passes.size() - 1u);
+      g_state.map_reads.push_back(MapReadEvent{.pass_index = current_pass, .size = size});
+    }
   } else {
     g_state.counters.maps_other += 1u;
   }
@@ -635,6 +665,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
       const std::unique_lock lock(g_state.mutex);
       g_state.counters = ApiCounters{};
       g_state.passes.clear();
+      g_state.map_reads.clear();
       g_state.current_key = PassKey{};
       g_state.has_current_key = false;
       g_state.frame_gpu_ms = 0.0;
@@ -717,6 +748,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
 
   QueryPool pool{};
   std::vector<PassRecord> passes;
+  std::vector<MapReadEvent> map_reads;
   ApiCounters counters{};
   std::string game_tag;
   double frame_cpu_ms = 0.0;
@@ -725,6 +757,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     const std::shared_lock lock(g_state.mutex);
     pool = g_state.pool;
     passes = g_state.passes;
+    map_reads = g_state.map_reads;
     counters = g_state.counters;
     game_tag = g_state.game_tag;
     frame_cpu_ms = g_state.frame_cpu_ms;
@@ -930,12 +963,24 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
       "=== Falcom Engine+ Deep Frame Profile ===\n"
       "game: {}\n"
       "frame_gpu_ms: {:.3f}  frame_cpu_ms: {:.3f}  passes: {} (overflow={})\n"
-      "api: draws={} indexed={} indirect={} dispatches={} clears={} copies={} maps={} (discard={} read={} other={}) updates={} bind_pipeline={} (redundant={})\n"
-      "\nTop {} Slowest Shaders:\n",
+      "api: draws={} indexed={} indirect={} dispatches={} clears={} copies={} maps={} (discard={} read={} other={}) updates={} bind_pipeline={} (redundant={})\n",
       game_tag, frame_gpu_ms, frame_cpu_ms, pass_count, counters.pass_overflow, counters.draws,
       counters.indexed, counters.indirect, counters.dispatches, clears, copies, maps, counters.maps_discard,
       counters.maps_read, counters.maps_other, counters.updates, counters.bind_pipeline_total,
-      counters.bind_pipeline_redundant, summaries.size());
+      counters.bind_pipeline_redundant);
+  if (!map_reads.empty()) {
+    report += "map_reads:";
+    for (const auto& ev : map_reads) {
+      report += std::format(" [pass=#{} size={}]", ev.pass_index, ev.size);
+    }
+    report += "\n";
+  }
+  report += std::format("\nTop {} Slowest Shaders:\n", summaries.size());
+  const auto format_hash = [](uint32_t hash) -> std::string {
+    if (hash == GROUP_HASH_GBUFFER) return "GBUFFER_GP";
+    if (hash == GROUP_HASH_SHADOW) return "SHADOW_GRP";
+    return std::format("0x{:08X}", hash);
+  };
   for (size_t index = 0u; index < summaries.size(); ++index) {
     const auto& summary = summaries[index];
     ShaderDxbcStats stats{};
@@ -949,8 +994,8 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
         ? static_cast<double>(summary.ps_invocations) / static_cast<double>(summary.pixel_area)
         : 0.0);
     report += std::format(
-        "  {:>2}. {} 0x{:08X} spans={} draws={} gpu_ms={:.3f} cpu_ms={:.3f} PS_invoc={} overdraw_x={:.2f} VS_invoc={} prims={} dcl_temps={} insts={} tex={} trans={} disc={} loop={} srvs={} cbvs={}\n",
-        index + 1u, (summary.is_compute ? "CS" : "PS"), summary.hash, summary.spans, summary.draws,
+        "  {:>2}. {} {} spans={} draws={} gpu_ms={:.3f} cpu_ms={:.3f} PS_invoc={} overdraw_x={:.2f} VS_invoc={} prims={} dcl_temps={} insts={} tex={} trans={} disc={} loop={} srvs={} cbvs={}\n",
+        index + 1u, (summary.is_compute ? "CS" : "PS"), format_hash(summary.hash), summary.spans, summary.draws,
         summary.gpu_ms, summary.cpu_ms, summary.ps_invocations, overdraw, summary.vs_invocations,
         summary.primitives, stats.dcl_temps, stats.total_insts, stats.tex_ops, stats.transcendental_ops,
         stats.discard_ops, stats.loop_ops, stats.srv_count, stats.cbv_count);
@@ -965,8 +1010,8 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     const std::string rtv_format = (pass.rtv_count > 0u ? format_name(pass.primary_rtv_format)
                                                         : std::string("-"));
     report += std::format(
-        "  #{:>3} | {} 0x{:08X} | {}x{} | RTV={}({}) DSV={} | draws={} | gpu_ms={:.3f} | cpu_ms={:.3f} | PS_invoc={} ({:.2f}x) | VS_invoc={} | prims={}\n",
-        index, (pass.is_compute ? "CS" : "PS"), pass.shader_hash, pass.vp_w, pass.vp_h, pass.rtv_count,
+        "  #{:>3} | {} {} | {}x{} | RTV={}({}) DSV={} | draws={} | gpu_ms={:.3f} | cpu_ms={:.3f} | PS_invoc={} ({:.2f}x) | VS_invoc={} | prims={}\n",
+        index, (pass.is_compute ? "CS" : "PS"), format_hash(pass.shader_hash), pass.vp_w, pass.vp_h, pass.rtv_count,
         rtv_format, (pass.has_dsv ? "Y" : "N"), pass.draws, pass.gpu_ms, pass.cpu_ms,
         pass.ps_invocations, overdraw, pass.vs_invocations, pass.primitives);
   }
