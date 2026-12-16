@@ -47,6 +47,7 @@ static constexpr std::string_view kCategories[] = {
     "Frame Generation",
     "Ray Tracing",
     "Performance",
+    "Optimizations",
 };
 
 // Section -> category for rows visible in Basic mode.
@@ -91,6 +92,7 @@ static const std::unordered_map<std::string_view, std::string_view> kSectionCate
     {"Ray Tracing", "Ray Tracing"},
     {"BVH Diagnostics", "Ray Tracing"},
     {"Performance", "Performance"},
+    {"Optimizations", "Optimizations"},
     {"Temporal Accumulation", "Ray Tracing"},
     {"Denoising", "Ray Tracing"},
     {"Distance Fade", "Ray Tracing"},
@@ -160,6 +162,7 @@ static const std::unordered_map<std::string_view, FeatureCost> kSectionCosts = {
     {"Motion Blur", FeatureCost::Medium},
     {"Character Outline", FeatureCost::None},
     {"Custom TAA", FeatureCost::Low},
+    {"Optimizations", FeatureCost::Faster},
 };
 
 // Individual costs are shown on the setting row itself.

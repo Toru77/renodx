@@ -215,6 +215,12 @@ Character Shadowing adds a camera-space contact pass and combines its result in 
 
 **Code:** [`addon.cpp`](addon.cpp), [`shadows`](customshaders/shadows/), [`games/sora1st/lighting`](games/sora1st/lighting/), [`games/sora2nd/lighting`](games/sora2nd/lighting/), [`games/kai/charlighting`](games/kai/charlighting/), [`games/daybreak2/char`](games/daybreak2/char/).
 
+#### Game GPU optimizations
+
+The Optimizations tab hosts the in-memory Debug Log and Copy Report diagnostics, which never write log files or touch disk. With Debug Log On, Copy Report copies the collected optimization report to the Windows clipboard.
+
+**Code:** [`falcom_opt/opt_report.hpp`](falcom_opt/opt_report.hpp), [`falcom_opt/findings.md`](falcom_opt/findings.md).
+
 #### Character outline
 
 The character-outline replacement adjusts the Sora 2nd outline pixel shader. Its shader is grouped with other Sora 2nd character passes.

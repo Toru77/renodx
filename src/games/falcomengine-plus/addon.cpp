@@ -64,6 +64,7 @@
 #include "./customshaders/wrv/wrv_report.hpp"  // WRV M0: debug log ring, runtime census and Copy report
 #include "./customshaders/wrv/wrv_backend.hpp"  // WRV M1: clipmap, voxelizer, relight, aniso mips, debug view
 #include "./customshaders/wrv/wrv_capture.hpp"  // WRV M1.2: non-blocking debug-view screenshot capture
+#include "./falcom_opt/opt_report.hpp"
 
 namespace {
 
@@ -18060,6 +18061,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   // dispatches present subscribers in registration order.
   reshade::register_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+  reshade::register_event<reshade::addon_event::present>(falcom_opt::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::backend::OnDestroyDevice);
@@ -19413,6 +19415,44 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
         return false;
       },
       .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "OptDebugLog",
+      .binding = &falcom_opt::g_debug_log_enabled,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .label = "Debug Log",
+      .section = "Optimizations",
+      .tooltip = "Enables in-memory optimization diagnostics and shows the Copy Report button. Writes no log files.",
+      .labels = {"Off", "On"},
+      .on_change = []() { falcom_opt::SyncDebugLog(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "OptCopyReport",
+      .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "Optimization Report",
+      .section = "Optimizations",
+      .on_draw = []() {
+        if (ImGui::Button("Copy Report")) {
+          falcom_opt::CopyReportToClipboard(
+              (IsKai() ? "kai" : (IsSora2nd() ? "sora2nd" : (IsSora1st() ? "sora1st" : "other"))));
+        }
+        uint64_t frames = 0u;
+        {
+          const std::shared_lock lock(falcom_opt::g_opt_snapshot.mutex);
+          frames = falcom_opt::g_opt_snapshot.frames_observed;
+        }
+        const uint64_t copied_tick = falcom_opt::g_copy_feedback_tick.load(std::memory_order_relaxed);
+        ImGui::SameLine();
+        if (copied_tick != 0u && GetTickCount64() - copied_tick < falcom_opt::COPY_FEEDBACK_MS) {
+          ImGui::Text("Copied (%u chars)", falcom_opt::g_copy_feedback_chars.load(std::memory_order_relaxed));
+        } else {
+          ImGui::TextDisabled("Observed %llu frames.", static_cast<unsigned long long>(frames));
+        }
+        return false;
+      },
+      .is_visible = []() { return falcom_opt::g_debug_log_enabled >= 0.5f; },
   });
   // M2.9a: the active shape summary is read-only and shown for any running tier; the editable Custom rows only appear
   // while WRV Quality is Custom, and only Apply changes the applied copy the backend allocates from.
@@ -21821,6 +21861,7 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
   reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
