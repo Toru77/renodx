@@ -65,6 +65,7 @@
 #include "./customshaders/wrv/wrv_backend.hpp"  // WRV M1: clipmap, voxelizer, relight, aniso mips, debug view
 #include "./customshaders/wrv/wrv_capture.hpp"  // WRV M1.2: non-blocking debug-view screenshot capture
 #include "./falcom_opt/opt_report.hpp"
+#include "./falcom_opt/opt_d3d11_vtable_filter.hpp"
 #include "./falcom_opt/opt_state_cache.hpp"
 #include "./falcom_opt/opt_hardware_copies.hpp"
 #include "./falcom_opt/opt_timer.hpp"
@@ -8542,12 +8543,39 @@ static void PromoteRtxdiSceneBinding(reshade::api::command_list* cmd_list) {
 
 // -- Push-descriptors event ? capture lighting inputs (kai pattern) --
 
+static std::atomic<bool> g_push_descriptors_capture_needed{false};
+static std::atomic<bool> g_bind_descriptor_tables_needed{false};
+
+static void RefreshDescriptorCaptureGates() {
+  const bool want_tamotion_push =
+      shader_injection.custom_taa_enabled > 0.5f && (IsSora1st() || IsSora2nd());
+  const bool want_motion_blur_push = shader_injection.mb_mode > 0.5f;
+  const bool push_needed = shader_injection.gtvbao_mode >= 0.5f
+                           || falcom_world::rtxdi::SceneRequested()
+                           || falcom_world::rr::RrRequested()
+                           || VbgiRunning()
+                           || shader_injection.dynCube_enabled >= 0.5f
+                           || want_tamotion_push
+                           || want_motion_blur_push
+                           || shader_injection.cs_contact_enabled >= 0.5f
+                           || LocalContactComputeRunning()
+                           || falcom_wrv::EffectiveTier() != 0u
+                           || falcom_framegen::passthrough::InputsRequested()
+                           || falcom_world::bvh::g_perf_gate.gather.load(std::memory_order_relaxed);
+  g_push_descriptors_capture_needed.store(push_needed, std::memory_order_relaxed);
+  const bool bind_needed = shader_injection.gtvbao_mode >= 0.5f
+                           || falcom_world::rtxdi::SceneRequested()
+                           || VbgiRunning();
+  g_bind_descriptor_tables_needed.store(bind_needed, std::memory_order_relaxed);
+}
+
 static void OnPushDescriptorsCapture(
     reshade::api::command_list* cmd_list,
     reshade::api::shader_stage stages,
     reshade::api::pipeline_layout layout,
     uint32_t param_index,
     const reshade::api::descriptor_table_update& update) {
+  if (!g_push_descriptors_capture_needed.load(std::memory_order_relaxed)) return;
   // Whole-hook timer, started before the gate so the calls the gate rejects are timed too.
   const falcom_world::bvh::PoolCpuTimer capture_timer{&falcom_world::bvh::g_perf_gate.block_us[falcom_world::bvh::kPerfBlockCaptureHook]};
   if (!cmd_list) return;
@@ -9005,6 +9033,7 @@ static void OnBindDescriptorTables(
     reshade::api::pipeline_layout layout,
     uint32_t first, uint32_t count,
     const reshade::api::descriptor_table* tables) {
+  if (!g_bind_descriptor_tables_needed.load(std::memory_order_relaxed)) return;
   if (falcom_world::rtxdi::SceneRequested()) {
     TrackRtxdiTables(cmd_list, stages, layout, first, count, tables);
   }
@@ -9586,6 +9615,7 @@ static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
       }
     }
   }
+  RefreshDescriptorCaptureGates();
   // RTV4 re-arm budget is per frame; a rejected candidate may be retried a few
   // times, but never across a frame boundary.
   d->mb_rtv4_rejects = 0u;
@@ -18207,6 +18237,9 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::update_buffer_region>(falcom_opt::deep_profile::OnUpdateBufferRegion);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::deep_profile::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::deep_profile::OnDestroyDevice);
+  reshade::register_event<reshade::addon_event::present>(falcom_opt::vtable_filter::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_resource>(falcom_opt::vtable_filter::OnDestroyResource);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::vtable_filter::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::timer::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::timer::OnDestroyPipeline);
@@ -19652,6 +19685,18 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
                  "to the source render target, materializing copy-on-write only when required.",
       .labels = {"Off", "On"},
       .on_change = []() { falcom_opt::rt_alias::SyncEnabled(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "OptVtableFilter",
+      .binding = &falcom_opt::vtable_filter::g_enabled_setting,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "D3D11 State & CB Deduplication",
+      .section = "Optimizations",
+      .tooltip = "Lock-free ID3D11DeviceContext vtable state filter elides redundant state binds and memcmp-dedups "
+                 "unchanged small constant-buffer UpdateSubresource uploads with zero visual difference.",
+      .labels = {"Off", "On"},
+      .on_change = []() { falcom_opt::vtable_filter::SyncEnabled(); },
   });
   settings.push_back(new renodx::utils::settings::Setting{
       .key = "OptDebugLog",
@@ -22273,6 +22318,9 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
       falcom_opt::deep_profile::OnUpdateBufferRegion);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::deep_profile::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::deep_profile::OnDestroyDevice);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::vtable_filter::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_resource>(falcom_opt::vtable_filter::OnDestroyResource);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::vtable_filter::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::timer::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::timer::OnDestroyPipeline);
@@ -22293,6 +22341,7 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   // run: a detached worker finishes its queue and exits on its own.
   falcom_wrv::capture::OnDetach();
   falcom_opt::lighting_spec::OnDetach();
+  falcom_opt::vtable_filter::OnDetach();
   reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
   reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
   reshade::unregister_event<reshade::addon_event::update_buffer_region>(falcom_framegen::camera::OnUpdateBufferRegion);
