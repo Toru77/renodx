@@ -68,6 +68,7 @@
 #include "./falcom_opt/opt_hardware_copies.hpp"
 #include "./falcom_opt/opt_timer.hpp"
 #include "./falcom_opt/opt_shadow_raster.hpp"
+#include "./falcom_opt/opt_lighting_spec.hpp"
 
 namespace {
 
@@ -1873,6 +1874,8 @@ static void ResetPresentWindow(DeviceData* d) {
 static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list);
 // Defined below; the CustomShader table needs it first.
 static void OnDrawnLightingShader(reshade::api::command_list* cmd_list);
+// M3a: feature-specialized lighting pipeline lookup for get_replacement_pipeline.
+static reshade::api::pipeline GetReplacementPipeline0x430ED091(reshade::api::command_list* cmd_list);
 // WRV M2.8a: Kai's reflective-surface lighting pass reads the same WRV consumers as the main lighting draw.
 static bool OnBeforeSecondaryLightingShaderDraw(reshade::api::command_list* cmd_list);
 static void OnDrawnSecondaryLightingShader(reshade::api::command_list* cmd_list);
@@ -2942,6 +2945,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
             .code = __0x430ED091,
             .on_replace = OnBeforeLightingShaderDraw,
             .on_drawn = OnDrawnLightingShader,
+            .get_replacement_pipeline = GetReplacementPipeline0x430ED091,
         },
     },
     {
@@ -12786,6 +12790,11 @@ static void OnDrawnLightingShader(reshade::api::command_list* cmd_list) {
   }
 }
 
+static reshade::api::pipeline GetReplacementPipeline0x430ED091(reshade::api::command_list* cmd_list) {
+  return falcom_opt::lighting_spec::ResolvePipeline(
+      cmd_list, falcom_opt::lighting_spec::ComputeActiveMask(shader_injection));
+}
+
 static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
   // WRV M3.5: the Dynamic Cubemaps switch is saved here and restored in OnDrawnLightingShader, so a WRV-owned draw can
   // read the DynCube path as off without touching the stored setting or any other draw.
@@ -18087,6 +18096,8 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       falcom_opt::shadow_raster::OnDrawOrDispatchIndirect);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
+  reshade::register_event<reshade::addon_event::present>(falcom_opt::lighting_spec::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::lighting_spec::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::timer::OnDestroyDevice);
@@ -19472,6 +19483,18 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .min = 0.f,
       .max = 2.f,
       .on_change = []() { falcom_opt::shadow_raster::SyncMode(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "OptLightingSpec",
+      .binding = &falcom_opt::lighting_spec::g_enabled_setting,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Lighting Shader Specialization",
+      .section = "Optimizations",
+      .tooltip = "Compiles feature-specialized 0x430ED091 lighting permutations for the active feature mask and swaps "
+                 "them at runtime; a compiling or disabled variant falls back to the full shader.",
+      .labels = {"Off", "On"},
+      .on_change = []() { falcom_opt::lighting_spec::SyncEnabled(); },
   });
   settings.push_back(new renodx::utils::settings::Setting{
       .key = "OptDebugLog",
@@ -21960,6 +21983,8 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
       falcom_opt::shadow_raster::OnDrawOrDispatchIndirect);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::lighting_spec::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::lighting_spec::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::timer::OnDestroyDevice);
@@ -21980,6 +22005,7 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   // mid-WIC or mid-filesystem. The destroy_device handler is unregistered just above, so on this path it cannot
   // run: a detached worker finishes its queue and exits on its own.
   falcom_wrv::capture::OnDetach();
+  falcom_opt::lighting_spec::OnDetach();
   reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
   reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
   reshade::unregister_event<reshade::addon_event::update_buffer_region>(falcom_framegen::camera::OnUpdateBufferRegion);

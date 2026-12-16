@@ -28,6 +28,8 @@ struct OptDiagSnapshot {
   std::string timer_section;
   std::string hw_copies_section;
   std::string shadow_opt_section;
+  std::string lighting_spec_section;
+  std::string gbuffer_opt_section;
 };
 
 inline OptDiagSnapshot g_opt_snapshot;
@@ -43,6 +45,8 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
   std::string timer_section;
   std::string hw_copies_section;
   std::string shadow_opt_section;
+  std::string lighting_spec_section;
+  std::string gbuffer_opt_section;
   {
     const std::shared_lock lock(g_opt_snapshot.mutex);
     frames_observed = g_opt_snapshot.frames_observed;
@@ -50,6 +54,8 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
     timer_section = g_opt_snapshot.timer_section;
     hw_copies_section = g_opt_snapshot.hw_copies_section;
     shadow_opt_section = g_opt_snapshot.shadow_opt_section;
+    lighting_spec_section = g_opt_snapshot.lighting_spec_section;
+    gbuffer_opt_section = g_opt_snapshot.gbuffer_opt_section;
   }
   std::string report = std::format(
       "=== Falcom Engine+ Optimizations Report ===\n"
@@ -67,6 +73,8 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
   append_section(timer_section);
   append_section(hw_copies_section);
   append_section(shadow_opt_section);
+  append_section(lighting_spec_section);
+  append_section(gbuffer_opt_section);
   bool copied = false;
   if (OpenClipboard(nullptr) != FALSE) {
     EmptyClipboard();

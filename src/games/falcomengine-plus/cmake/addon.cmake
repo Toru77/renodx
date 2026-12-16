@@ -96,6 +96,29 @@ if(FALCOM_NRD_SDK_ROOT)
   endif()
 endif()
 
+# Lighting shader specialization (M3a): bundle the lighting HLSL graph into a runtime source header while keeping #if OPT_FEAT_* intact.
+set(FALCOM_OPT_LIGHTING_SOURCE "${ADDON_PATH}/games/kai/lighting/lighting_0x430ED091.ps_5_0.hlsl")
+set(FALCOM_OPT_LIGHTING_HEADER "${CMAKE_CURRENT_BINARY_DIR}/${ADDON}.include/embed/opt_0x430ED091_src.h")
+file(GLOB_RECURSE FALCOM_OPT_LIGHTING_DEPS CONFIGURE_DEPENDS
+  "${ADDON_PATH}/customshaders/*.hlsli"
+  "${ADDON_PATH}/customshaders/*.hlsl"
+  "${ADDON_PATH}/reference/*.hlsl"
+  "${ADDON_PATH}/include/*.hlsli"
+  "${CMAKE_SOURCE_DIR}/src/shaders/*.hlsl")
+list(APPEND FALCOM_OPT_LIGHTING_DEPS
+  "${FALCOM_OPT_LIGHTING_SOURCE}"
+  "${ADDON_PATH}/shared.h"
+  "${ADDON_PATH}/cmake/bundle_hlsl.cmake")
+add_custom_command(
+  OUTPUT "${FALCOM_OPT_LIGHTING_HEADER}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/${ADDON}.include/embed"
+  COMMAND "${CMAKE_COMMAND}" -D "SOURCE=${FALCOM_OPT_LIGHTING_SOURCE}" -D "OUTPUT=${FALCOM_OPT_LIGHTING_HEADER}" -P "${ADDON_PATH}/cmake/bundle_hlsl.cmake"
+  DEPENDS ${FALCOM_OPT_LIGHTING_DEPS}
+  COMMENT "Bundling lighting shader source for specialization"
+  VERBATIM)
+add_custom_target(${ADDON}-opt-lighting-src DEPENDS "${FALCOM_OPT_LIGHTING_HEADER}")
+add_dependencies(${ADDON} ${ADDON}-opt-lighting-src)
+
 # Frame generation (M4b): the Streamline runtime loader checks sl.interposer.dll's Authenticode signature before
 # loading it (framegen/framegen_runtime.hpp VerifySignedBy: WinVerifyTrust/WTHelper* from wintrust, CertGetNameStringW
 # from crypt32).

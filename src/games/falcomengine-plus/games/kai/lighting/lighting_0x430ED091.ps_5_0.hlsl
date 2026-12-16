@@ -1,6 +1,32 @@
 // Fixed by Gemini for DLS_0x430ED091.ps_5_0
 // Based on assembly reconstruction
 
+#ifndef OPT_FEAT_DEBUG_VIEWS
+#define OPT_FEAT_DEBUG_VIEWS 1
+#endif
+#ifndef OPT_FEAT_WRV
+#define OPT_FEAT_WRV 1
+#endif
+#ifndef OPT_FEAT_DYNCUBE
+#define OPT_FEAT_DYNCUBE 1
+#endif
+#ifndef OPT_FEAT_VBGI
+#define OPT_FEAT_VBGI 1
+#endif
+#ifndef OPT_FEAT_EXT_POINT_SHADOWS
+#define OPT_FEAT_EXT_POINT_SHADOWS 1
+#endif
+#ifndef OPT_FEAT_CONTACT_SHADOWS
+#define OPT_FEAT_CONTACT_SHADOWS 1
+#endif
+#ifndef OPT_FEAT_CORTAO_GTVBAO
+#define OPT_FEAT_CORTAO_GTVBAO 1
+#endif
+#ifndef OPT_FEAT_CUSTOM_BRDF
+#define OPT_FEAT_CUSTOM_BRDF 1
+#endif
+
+
 struct DeferredParam
 {
     float3 shadowColor;            // Offset:    0
@@ -255,9 +281,14 @@ Texture2D<float4> csLocalContactTex : register(t40);
 
 #include "../../../shared.h"
 #include "../../../customshaders/shadows/shadows_common.hlsli"
+#if OPT_FEAT_EXT_POINT_SHADOWS
 #include "../../../customshaders/shadows/extended_point_shadows.hlsli"
+#endif
+#if OPT_FEAT_WRV
 #include "../../../customshaders/wrv/wrv_character.hlsli"
 #include "../../../customshaders/wrv/wrv_lighting.hlsli"
+#endif
+#if OPT_FEAT_EXT_POINT_SHADOWS
 // b9 / t41 / t43: Extended Shadows cube shadows for the point-light loops (extended_shadows_diag.hpp OnLightingDraw),
 // bound while ext_point_shadow_bound is set: CubeLightConstants, the merged static + dynamic D16 cube depth array
 // (slice = light slot * 6 + face, dynamic layer offset by the Local Light Budget * 6) and the per-frame t11 record index
@@ -269,15 +300,22 @@ cbuffer cb_ext_cube_lights : register(b9)
 Texture2DArray<float> extCubeDepth_g : register(t41);
 Buffer<int> extCubeRecordSlot_g : register(t43);
 SamplerComparisonState extCubeCmpSampler_g : register(s10);
+#endif
+#if OPT_FEAT_CORTAO_GTVBAO
 #include "../../../customshaders/cortao/cortao_specular_occlusion.hlsli"
+#endif
 #include "../../../reference/rendering.hlsl"
+#if OPT_FEAT_CUSTOM_BRDF
 #include "../../../reference/brdf.hlsli"
+#endif
+#if OPT_FEAT_DYNCUBE
 #include "../../../customshaders/dyncube/dyncube_sample.hlsli"
 #include "../../../customshaders/dyncube/dyncube_resolve.hlsli"
-
+#endif
 // 3Dmigoto declarations
 #define cmp -
 
+#if OPT_FEAT_CORTAO_GTVBAO
 float3 DecodeGTVBAOBentNormal(float2 packed_xy) {
   float2 bent_xy = packed_xy * 2.0 + float2(-1.0, -1.0);
   float bent_z = sqrt(saturate(1.0 - dot(bent_xy, bent_xy)));
@@ -321,6 +359,7 @@ float ApplyGTVBAOBentVisibility(float ao_visibility, float2 bent_payload_xy) {
   float bent_cap = lerp(1.0 - max_darkening, 1.0, saturate(bent_vis));
   return saturate(ao_visibility * bent_cap);
 }
+#if OPT_FEAT_DEBUG_VIEWS
 
 uint2 GTVBAODebugPixelCoord(float2 uv, uint width, uint height) {
   width = max(width, 1u);
@@ -342,6 +381,8 @@ float GTVBAODebugLoad1(Texture2D<float> texture_obj, float2 uv) {
   uint2 pixel = GTVBAODebugPixelCoord(uv, width, height);
   return texture_obj.Load(int3(pixel, 0));
 }
+#endif
+#endif
 
 float2 ISFASTShadowSampleOffset(
     float sample_index,
@@ -388,15 +429,19 @@ void main(
   r1.xyzw = mrtTexture1.Load(r1.xyz).xyzw;
 
   // A missing t53 (nothing bound, or a failed debug-target allocation) must read as neutral, never as a black frame.
+#if OPT_FEAT_WRV || OPT_FEAT_DEBUG_VIEWS
   uint wrvDebugWidth, wrvDebugHeight;
   wrvDebugTex.GetDimensions(wrvDebugWidth, wrvDebugHeight);
   const bool wrvDebugAvailable = wrvDebugWidth > 0u && wrvDebugHeight > 0u;
+#endif
+#if OPT_FEAT_DEBUG_VIEWS
   // WRV M1 debug view: replace the lighting output with the WRV image while the add-on has t53 bound.
   if (shader_injection_data.wrv_debug_bound > 0.5 && wrvDebugAvailable) {
     o0 = float4(wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).rgb, 1.0);
     o1 = (uint4)r1;
     return;
   }
+#endif
 
   r2.z = depthTexture.SampleLevel(samPoint_s, v1.xy, 0).x;
   r0.w = cmp(0 >= r2.z);
@@ -418,6 +463,7 @@ void main(
   const uint kFoliageMarkerBit = 0x8000u;
   uint mrt0z_marked = mrt0_raw.z;
   uint mrt0z_raw = mrt0z_marked & ~kFoliageMarkerBit;
+#if OPT_FEAT_CORTAO_GTVBAO || OPT_FEAT_WRV || OPT_FEAT_DEBUG_VIEWS
   const uint GTVBAO_foliage_mask_method_ui =
       (uint)round(clamp(shader_injection_data.gtvbao_foliage_mask_method, 0.0, 2.0));
   uint4 foliage_mask_t10_raw = mrt0_raw;
@@ -439,9 +485,11 @@ void main(
   const bool is_foliage_pixel_t10_strict =
       ((foliage_t10_z_marked & kFoliageMarkerBit) != 0u)
       && ((foliage_t10_z_raw == 2303u) || (foliage_t10_z_raw == 3327u));
+#endif
   r3.xy = mrt0_raw.xy;
   r3.z = mrt0z_raw;
   const bool is_character_pixel = ((mrt0z_raw >> 8u) & 1u) != 0u;
+#if OPT_FEAT_CORTAO_GTVBAO || OPT_FEAT_WRV || OPT_FEAT_DEBUG_VIEWS
   // Method 0: SSS parity strict (t1), 1: legacy broad (t1), 2: strict t10.
   bool is_foliage_pixel = is_foliage_pixel_t1_sss;
   if (GTVBAO_foliage_mask_method_ui == 1u) {
@@ -450,7 +498,9 @@ void main(
     is_foliage_pixel = foliage_mask_t10_available && is_foliage_pixel_t10_strict;
   }
   const bool is_environment_pixel = !is_character_pixel && !is_foliage_pixel;
+#endif
   float3 ssao_sample = ssaoTexture.SampleLevel(samLinear_s, v1.xy, 0).xyz;
+#if OPT_FEAT_CORTAO_GTVBAO
   const bool GTVBAO_bound = shader_injection_data.gtvbao_dedicated_bound >= 0.5;
   const bool GTVBAO_force_neutral_x = shader_injection_data.gtvbao_force_neutral_x >= 0.5;
   const bool GTVBAO_bent_normals_enabled = shader_injection_data.gtvbao_bent_normals >= 0.5;
@@ -468,6 +518,8 @@ void main(
   // equals GTVBAO_sample.x otherwise (and at strength 1.0), so the default is bit-identical. Also read by debug mode 41.
   const float cortaoCharAo = (GTVBAO_bound && shader_injection_data.cortao_ambient_only > 0.5f && shader_injection_data.cortao_ambient_strength != 1.0f)
       ? 1.0 - saturate((1.0 - GTVBAO_sample.x) * shader_injection_data.cortao_ambient_strength) : GTVBAO_sample.x;
+#endif
+#if OPT_FEAT_CORTAO_GTVBAO
   float3 ao_sample = ssao_sample;
   if (GTVBAO_bound) {
     // GTVBAO policy: replace AO.X only. Preserve legacy AO.YZ for SSS/material compatibility.
@@ -489,6 +541,9 @@ void main(
   } else if (GTVBAO_force_neutral_x) {
     ao_sample.x = 1.0;
   }
+#else
+  float3 ao_sample = ssao_sample;
+#endif
   // The character pass writes the ENGINE's own screen-space character shadow into
   // the AO target's .z channel (games/kai/charlighting/char_0x445A1838: o0.z == r2.y).
   // This is the only consumer of that channel, and it is what makes the "Vanilla
@@ -503,14 +558,17 @@ void main(
   if (shader_injection_data.char_shadow_mode >= 0.5f) {
     char_shadow_sample = saturate(ssao_sample.z);
   }
+#if OPT_FEAT_CORTAO_GTVBAO
   if (GTVBAO_ao_active_for_draw && is_foliage_pixel) {
     ao_sample.x = lerp(1.0, ao_sample.x, GTVBAO_foliage_blend);
   }
+#endif
   // Character pixels carry the engine shadow in .z, so the AO the lighting stage
   // reads has to be gated by it too. Environment pixels write 1.0 there and are
   // unaffected, which is why this needs no is_character_pixel test.
   ao_sample.y = ao_sample.y * char_shadow_sample;
   r4.xyz = ao_sample;
+#if OPT_FEAT_WRV
   // WRV M2 macro AO: t53 carries denoised AO (r) and sky visibility (g) while wrv_ao_bound is set and no debug view owns
   // t53. Hybrid Macro only lowers the existing AO (min, never a second multiply); Unified replaces it. Environment only
   // (M2.7d): characters take their own macro and micro amounts through wrv_char_ao instead of the .y half-strength write.
@@ -534,9 +592,13 @@ void main(
       }
     }
   }
+#endif
   // CORTAO Ambient Only (M6c), declared here for the M6d AO Target view.
+#if OPT_FEAT_CORTAO_GTVBAO
   const bool cortaoAmbientOnly = shader_injection_data.cortao_ambient_only > 0.5f && shader_injection_data.gtvbao_dedicated_bound > 0.5f
                                  && !is_character_pixel;
+#endif
+#if OPT_FEAT_DEBUG_VIEWS && OPT_FEAT_CORTAO_GTVBAO
   uint GTVBAO_debug_mode_ui = (uint)round(max(shader_injection_data.gtvbao_debug_mode, 0.0));
   const bool run_GTVBAO_debug = !GTVBAO_force_neutral_x
       && GTVBAO_debug_mode_ui > 0u
@@ -719,10 +781,13 @@ void main(
     o1 = r1;
     return;
   }
+#endif
   r0.w = (uint)r3.z >> 8;
   // mrt0z_raw/is_foliage_pixel are decoded above and reused below.
+#if OPT_FEAT_DEBUG_VIEWS
   float3 foliage_debug_ssao = ssao_sample;            // debug: full ssaoTexture sample
   float foliage_debug_mrt0z = r3.z;                   // debug: raw mrtTexture0.z value
+#endif
   r3.xy = (uint2)r3.xy;
   r5.zw = r3.xy * float2(3.05180438e-05,3.05180438e-05) + float2(-1,-1);
   r3.x = 3.14159274 * r5.z;
@@ -732,6 +797,7 @@ void main(
   r3.w = sqrt(r3.w);
   r5.x = r6.x * r3.w;
   r5.y = r3.x * r3.w;
+#if OPT_FEAT_VBGI
   // ── GTVBGI (M7.7): denoised GI (t23, depth size) x the G-buffer colour x Intensity, as the Sora lighting shaders. ──
   r24.xyzw = float4(0, 0, 0, 0);
   if (shader_injection_data.gtvbao_vbgi_bound >= 0.5) {
@@ -741,6 +807,8 @@ void main(
   // Character pixels: plain add scaled by GTVBGI Character Mask Strength; the Character SSGI composite keeps the Falcom SSGI.
   const float vbgi_char_mask = 1.0 - saturate(shader_injection_data.char_gtvbgi_mask_strength);
   const float vbgi_plain_scale = is_character_pixel ? vbgi_char_mask : 1.0;
+#endif
+#if OPT_FEAT_EXT_POINT_SHADOWS
   // Extended Shadows: per-pixel turn of the point-shadow filter disk, from the IS-FAST volume at t35 that the host pushes
   // with cs_noise_frame while ext_point_shadow_bound is set; 0.5 (a fixed disk) when the volume is unavailable.
   const float extPointRotation =
@@ -754,8 +822,10 @@ void main(
           : 0.5;
   // Extended Shadows: Point Shadow Debug View term (FalcomExtPointShadow).
   float4 extPointShadowDebug = float4(0, 0, 0, 1);
+#endif
   r3.x = (int)r0.w & 8;
   if (r3.x == 0) {
+#if OPT_FEAT_EXT_POINT_SHADOWS
     if (is_character_pixel && shader_injection_data.ext_point_shadow_bound > 0.5f
         && shader_injection_data.ext_char_point_shadow > 0.5f) {
       const float4 extCharClip = float4(v1.zw * float2(2, -2) + float2(-1, 1), r2.z, 1);
@@ -774,6 +844,7 @@ void main(
                                          extCharNeighborDepths, v1.zw, invVPSize_g, extCubeRecordSlot_g,
                                          extCubeLights_g, extCubeDepth_g, samPoint_s, extCubeCmpSampler_g, extPointShadowDebug, true);
     }
+#endif
     r6.y = (uint)r1.y >> 8;
     r6.x = r1.y;
     r3.xw = (int2)r6.xy & int2(255,255);
@@ -934,13 +1005,16 @@ void main(
       r4.yzw = r3.xxx * r6.xyz + r0.xyz;
     }
 
+#if OPT_FEAT_VBGI
     // --- In-Shader Character SSGI Composite (early-return path) ---
     // Characters (bit 8 set) exit here and never reach the main composite block,
     // so we must apply SSGI and debug views before this early return.
     {
       bool er_is_char = ((mrt0z_raw >> 8u) & 1u) != 0u;
       bool er_gi_on = shader_injection_data.char_gi_enabled >= 0.5;
+#if OPT_FEAT_DEBUG_VIEWS
       uint er_dbg = (uint)(max(shader_injection_data.char_gi_debug_mode, 0.0) + 0.5);
+#endif
 
       if (er_gi_on && er_is_char) {
         // Sample & process SSGI (not yet sampled in early-return path)
@@ -977,6 +1051,7 @@ void main(
         }
         r4.yzw = r4.yzw + er_contrib;
 
+#if OPT_FEAT_DEBUG_VIEWS
         // Debug views
         if (er_dbg != 0u) {
           float er_ds = max(shader_injection_data.char_gi_debug_scale, 0.001);
@@ -996,7 +1071,11 @@ void main(
         if (er_co) r4.yzw = float3(0, 0, 0);
         else if (er_dbg == 1u) r4.yzw = float3(0.1, 0.1, 0.1);
       }
+#else
+      }
+#endif
     }
+#endif
     // --- End early-return Character SSGI Composite ---
 
     // This early return happens BEFORE the sun composite at 1776, and it builds its
@@ -1004,6 +1083,7 @@ void main(
     // contact shadows are NOT applied here -- there is no sun term to attach them
     // to, and applying them to the final colour instead is exactly the bug that put
     // contact shadows in interiors.
+#if OPT_FEAT_WRV
     // WRV M2.7d character AO: this path returns before the environment AO hook above, so the t53 macro/detail term is
     // applied to the game colour here, before the WRV bounce is added and independently of it.
     if (is_character_pixel && shader_injection_data.wrv_char_ao > 0.5f
@@ -1011,6 +1091,8 @@ void main(
         && wrvDebugAvailable) {
       r4.yzw *= saturate(wrvDebugTex.SampleLevel(samPoint_s, v1.xy, 0).r);
     }
+#endif
+#if OPT_FEAT_WRV
     // WRV M2 character GI: this path returns before the SH ambient hook below, so the bounce is added here through the
     // character albedo. The game leaves these characters unfogged on this path, so no transmittance is folded in.
     if (shader_injection_data.wrv_gi_bound > 0.5f && all(resolutionScaling_g == float2(1.0, 1.0))) {
@@ -1022,11 +1104,16 @@ void main(
       r4.yzw += wrvCharGi.rgb * r0.xyz * max(shader_injection_data.wrv_char_gi_strength, 0.0)
               * shader_injection_data.wrv_gi_intensity;
     }
+#endif
     o0.xyz = FalcomApplyShadowTerms(r4.yzw, v1.xy, is_character_pixel, samPoint_s,
                                     contactShadowTex);
+#if OPT_FEAT_VBGI
     // GTVBGI (M7.7): added after the shadow terms like the Sora composite; no fog on this path.
     o0.xyz += r24.xyz * vbgi_plain_scale;
+#endif
+#if OPT_FEAT_EXT_POINT_SHADOWS
     if (shader_injection_data.ext_point_shadow_debug > 0.5f) o0.rgb = FalcomExtPointShadowDebugColor(extPointShadowDebug);
+#endif
     o0.w = 1;
     o1.xyzw = r1.xyzw;
     return;
@@ -1077,15 +1164,18 @@ void main(
   r3.w = deferredParams_g[r1.x].ssrDistance;
   r1.x = deferredParams_g[r1.x].flag;
   // ── BRDF shared inputs (static) ──
+#if OPT_FEAT_CUSTOM_BRDF
   float3 brdf_F0 = r9.xyz;
+#endif
   float3 brdf_N = r5.xyw;
+#if OPT_FEAT_CUSTOM_BRDF
   float brdf_roughness = clamp(r13.z, shader_injection_data.brdf_roughness_min, shader_injection_data.brdf_roughness_max);
   bool brdf_use_ggx = shader_injection_data.brdf_multiscatter_specular_enabled > 0.5f;
   bool brdf_use_hammon = shader_injection_data.brdf_hammon_diffuse_enabled > 0.5f;
   float brdf_diffuse_str = shader_injection_data.brdf_diffuse_strength;
   float brdf_specular_str = shader_injection_data.brdf_specular_strength;
   float brdf_specular_peak = shader_injection_data.brdf_specular_peak_clamp;
-  // brdf_V and brdf_NdotV computed after r2 (world pos) is initialized below
+#endif
   r11.w = r12.x;
   r15.xz = r11.yz;
   r15.yw = r12.yz;
@@ -1102,7 +1192,9 @@ void main(
   r2.xyzw = r11.xyzw / r11.wwww;
   // ── BRDF view-dependent inputs (r2 = world position now valid) ──
   float3 brdf_V = normalize(float3(viewInv_g._m30 - r2.x, viewInv_g._m31 - r2.y, viewInv_g._m32 - r2.z));
+#if OPT_FEAT_CUSTOM_BRDF
   float brdf_NdotV = saturate(dot(brdf_N, brdf_V));
+#endif
   r4.w = dot(view_g._m02_m12_m22_m32, r2.xyzw);
   r7.zw = lightTileSizeInv_g.xy * v0.xy;
   r7.zw = (uint2)r7.zw;
@@ -1121,6 +1213,7 @@ void main(
   // CORTAO bent-normal ambient (M5): the L2 SH probe ambient below is evaluated with the CORTAO bent normal
   // (t25: x occlusion, yzw view-space bent normal) on environment pixels; the surface normal is restored after it.
   const float3 cortaoSurfaceN = r5.xyw;
+#if OPT_FEAT_CORTAO_GTVBAO
   if (shader_injection_data.cortao_bent_bound > 0.5f && shader_injection_data.cortao_bent_ambient_strength > 0.0f && is_environment_pixel) {
     uint cortaoBentW, cortaoBentH;
     cortaoBentTexture.GetDimensions(cortaoBentW, cortaoBentH);
@@ -1129,6 +1222,7 @@ void main(
     r5.xyw = FalcomSafeNormalize3(lerp(cortaoSurfaceN, cortaoBentWorld, saturate(shader_injection_data.cortao_bent_ambient_strength)), cortaoSurfaceN);
     r3.y = r5.w * r5.w;
   }
+#endif
   r3.y = r3.y * 3 + -1;
   r7.z = r5.y * r5.y;
   r7.z = r5.x * r5.x + -r7.z;
@@ -1226,17 +1320,22 @@ void main(
   r12.xyz = r15.xyz * r5.xxx + r12.xyz;
   r12.xyz = lightProbe_g[7].xyz * r3.yyy + r12.xyz;
   r12.xyz = lightProbe_g[8].xyz * r7.zzz + r12.xyz;
+#if OPT_FEAT_CORTAO_GTVBAO
   r5.xyw = cortaoSurfaceN;  // CORTAO M5: restore the surface normal for every non-SH term
+#endif
   r12.xyz = r12.xyz * r6.www;
   r12.xyz = r7.www ? r12.xyz : 0;
   r12.xyz = max(float3(0,0,0), r12.xyz);
   r12.xyz = r12.xyz + r11.xyz;
+#if OPT_FEAT_WRV
   // WRV M2 diffuse GI (shared with the reflective-surface pass, see customshaders/wrv/wrv_lighting.hlsli): the bounce
   // replaces part of the SH probe inside the clipmap reach, and its return value is the share the scene shadow fill keeps.
   const float wrvFillKeep = WrvDiffuseGi(r12.xyz, r2.xyz, v0.xy, wrvGiTex);
+#endif
   // Always sample Falcom SSGI as base; GTVBAO VBGI is sampled earlier (r24) and applied directly at end.
   r15.xyzw = ssgiTexture.SampleLevel(samLinear_s, v1.zw, 0).xyzw;
   // Save Falcom SSGI for consume feature (before it may be zeroed for GTVBAO_only)
+#if OPT_FEAT_VBGI
   float4 falcomSSGI = r15;
   // Kai: optionally consume Falcom SSGI to modulate GTVBAO VBGI (sampled earlier into r24)
   if (shader_injection_data.gtvbao_vbgi_bound >= 0.5
@@ -1248,6 +1347,8 @@ void main(
   if (shader_injection_data.vbgi_kai_gtvbao_only >= 0.5) {
     r15.xyzw = float4(0, 0, 0, 0);
   }
+#endif
+#if OPT_FEAT_CONTACT_SHADOWS
   bool shadow_use_jitter = shader_injection_data.shadow_pcss_jitter_enabled >= 0.5;
   float shadow_jitter_amount = saturate(shader_injection_data.shadow_isfast_jitter_amount);
   float shadow_jitter_speed = max(shader_injection_data.shadow_isfast_jitter_speed, 0.0);
@@ -1280,12 +1381,18 @@ void main(
       shadow_jitter_angle_isfast = isfastSample.x * 6.28318548;
     }
   }
+#else
+  const bool shadow_use_jitter = shader_injection_data.shadow_pcss_jitter_enabled >= 0.5;
+  const float shadow_jitter_angle_static =
+      6.28318548 * renodx::rendering::InterleavedGradientNoise(floor(v0.xy));
+#endif
   int pcss_sample_count = 32;
   int pcss_sample_count_minus_one = max(pcss_sample_count - 1, 0);
   float pcss_sample_inv = rcp((float)pcss_sample_count);
   float pcss_blocker_radius_scale = rsqrt((float)max(pcss_sample_count_minus_one, 1));
   float pcss_filter_radius_scale = rsqrt((float)pcss_sample_count);
 
+#if OPT_FEAT_VBGI
   // Save SSGI and character mask for in-shader character GI composite
   float4 chargi_ssgi_saved = r15;
   // Use mrt0z_raw from mrtTexture0 (t1) which already has the character bit
@@ -1295,6 +1402,7 @@ void main(
   // with the shadow sample is now baked into r4.y and must not be repeated here.
   float chargi_ao_raw = saturate(max(r4.x, r4.y));
   float chargi_depth_center = max(r2.z, 1e-6);
+#endif
 
   r16.x = viewInv_g._m30;
   r16.y = viewInv_g._m31;
@@ -1336,9 +1444,13 @@ void main(
         r16.w = cmp(r21.y < r16.z);
         r21.x = 1;
         r21.xy = r16.ww ? r21.xy : 0;
+#if OPT_FEAT_CONTACT_SHADOWS
         r16.w = shadow_use_jitter
                     ? shadow_jitter_angle_isfast
                     : shadow_jitter_angle_static;
+#else
+        r16.w = shadow_jitter_angle_static;
+#endif
         // Cascade 2 blocker search (matches original disassembly layer selection).
         r22.z = 2;
         r21.zw = r21.xy;
@@ -1417,9 +1529,13 @@ void main(
         r16.w = cmp(r21.y < r16.z);
         r21.x = 1;
         r21.xy = r16.ww ? r21.xy : 0;
+#if OPT_FEAT_CONTACT_SHADOWS
         r16.w = shadow_use_jitter
                     ? shadow_jitter_angle_isfast
                     : shadow_jitter_angle_static;
+#else
+        r16.w = shadow_jitter_angle_static;
+#endif
       r22.z = r20.w;
       r23.xy = r21.zw;
       r17.w = 0;
@@ -1505,9 +1621,13 @@ void main(
       r16.w = cmp(r21.w < r20.z);
       r21.z = 1;
       r21.zw = r16.ww ? r21.zw : 0;
+#if OPT_FEAT_CONTACT_SHADOWS
       r16.w = shadow_use_jitter
                   ? shadow_jitter_angle_isfast
                   : shadow_jitter_angle_static;
+#else
+      r16.w = shadow_jitter_angle_static;
+#endif
       r22.z = r20.w;
       r17.w = 0;
       r18.w = 0;
@@ -1545,9 +1665,13 @@ void main(
         
         r21.zw = float2(1,1) / r21.zw;
         r21.xy = max(r21.zw, r21.xy);
+#if OPT_FEAT_CONTACT_SHADOWS
         r16.w = shadow_use_jitter
                     ? shadow_jitter_angle_isfast
                     : shadow_jitter_angle_static;
+#else
+        r16.w = shadow_jitter_angle_static;
+#endif
         r22.z = r20.w;
         r17.w = 0;
         r18.w = 0;
@@ -1587,7 +1711,11 @@ void main(
         r17.w = cmp(r21.y < r20.z);
         r21.x = 1;
         r21.xy = r17.ww ? r21.xy : 0;
+#if OPT_FEAT_CONTACT_SHADOWS
         r17.w = shadow_use_jitter ? shadow_jitter_angle_isfast : 0;
+#else
+        r17.w = shadow_use_jitter ? shadow_jitter_angle_static : 0;
+#endif
         r22.z = 1;
         r21.zw = r21.xy;
         r18.w = 0;
@@ -1659,13 +1787,16 @@ void main(
   r7.w = dot(r16.xyz, r16.xyz);
   r7.w = rsqrt(r7.w);
   r16.xyz = r16.xyz * r7.www;
+#if OPT_FEAT_CUSTOM_BRDF
   float brdf_NdotL_sun = saturate(dot(brdf_N, -lightDirection_g.xyz));
+#endif
   r7.w = lightSpecularGlossiness_g * r6.z;
   float brdf_NdotH_sun = saturate(dot(r16.xyz, r5.xyw));
   r7.w = max(0.00100000005, r7.w);
   float brdf_gloss_sun = r7.w;
   r16.x = log2(brdf_NdotH_sun);
   float brdf_blinn_sun = exp2(r16.x * r7.w);
+#if OPT_FEAT_CUSTOM_BRDF
   float brdf_VdotH_sun = saturate(dot(brdf_V, r16.xyz));
   if (brdf_use_ggx) {
     // Match the GGX lobe to the authored sun Blinn exponent, like the local
@@ -1681,6 +1812,9 @@ void main(
   } else {
     r7.w = brdf_blinn_sun;
   }
+#else
+  r7.w = brdf_blinn_sun;
+#endif
   r7.w = r7.w * r8.w;
   r7.w = lightSpecularIntensity_g * r7.w;
   r7.w = r19.y ? r7.w : 0;
@@ -1688,6 +1822,7 @@ void main(
   r9.xyz = lightColor_g.xyz * r9.xyz;
   // SSR -> Dynamic -> Vanilla reflection source resolution (shared DynCube system).
   // Same enable/force semantics as Sora 2nd; Kai supplies its own P/R/roughness below.
+#if OPT_FEAT_DYNCUBE
   bool dynCubeNewSSRActive = shader_injection_data.dynCube_enabled > 0.5f
       && shader_injection_data.dynCube_force_vanilla < 0.5f
       && shader_injection_data.dynCube_ssr_enabled > 0.5f;
@@ -1703,10 +1838,13 @@ void main(
    float dynCubeVanillaMipFactor = 0.0;
    bool dynCubeReflActive = false;
    int dynCubeReflSrc = 1;
+#endif
   // CORTAO Specular Occlusion (M7): cone-cone factor for raw cubemap samples before SSR/resolve/PT.
+#if OPT_FEAT_CORTAO_GTVBAO
   const bool cortaoSpecOcc = cortaoAmbientOnly && shader_injection_data.cortao_specular_occlusion > 0.5f && !is_foliage_pixel;
   const float3 cortaoSoAxis = (cortaoSpecOcc && shader_injection_data.cortao_bent_bound > 0.5f) ? FalcomCortaoBentWorld(cortaoBentTexture, v1.xy, (float3x3)viewInv_g, r5.xyw) : r5.xyw;
   float cortaoSoFactor = 1.0;
+#endif
   if (r19.z != 0) {
     r16.xy = r13.yz * r4.yz;
     r4.y = (int)r1.x & 32;
@@ -1719,6 +1857,7 @@ void main(
       r21.xyz = r5.xyw * -r7.www + r18.xyz;
       float3 exp_probe_dir_ws = normalize(r21.xyz);
       
+#if OPT_FEAT_DYNCUBE
       // Dynamic Cubemap + SSR (shared implementation, see dyncube_sample/resolve.hlsli).
       // DynCube OFF / force-vanilla runs the original vanilla path verbatim below, so the
       // disabled behavior is bit-identical. kaiRoughBoostA carries Kai's native
@@ -1746,11 +1885,13 @@ void main(
           r21.xyz,
           r7.w).xyz;
       // CORTAO Specular Occlusion (M7): factor the raw cubemap sample on the vanilla path before SSR.
+#if OPT_FEAT_CORTAO_GTVBAO
       if (cortaoSpecOcc) {
         cortaoSoFactor = FalcomCortaoSpecularOcclusion(r4.x, cortaoSoAxis, exp_probe_dir_ws, saturate(r16.y));  // M10: effective roughness (material x G-buffer), as the mip
         if (shader_injection_data.cortao_specular_strength != 1.0f) cortaoSoFactor = saturate(lerp(1.0, cortaoSoFactor, shader_injection_data.cortao_specular_strength));  // CORTAO M8
         r20.xyz *= cortaoSoFactor;
       }
+#endif
       } else {
          DynCubeSampleDynamic(
              texEnvMap_g, SmplCube_s,
@@ -1758,11 +1899,13 @@ void main(
              kaiSampleColA, kaiSampleFinalA,
              kaiNumLevelsA, kaiUnusedMipA);
         // CORTAO Specular Occlusion (M7): factor the raw dynamic-cubemap sample before resolve/PT.
+#if OPT_FEAT_CORTAO_GTVBAO
         if (cortaoSpecOcc) {
           cortaoSoFactor = FalcomCortaoSpecularOcclusion(r4.x, cortaoSoAxis, exp_probe_dir_ws, saturate(r16.y));  // M10: effective roughness (material x G-buffer), as the mip
           if (shader_injection_data.cortao_specular_strength != 1.0f) cortaoSoFactor = saturate(lerp(1.0, cortaoSoFactor, shader_injection_data.cortao_specular_strength));  // CORTAO M8
           kaiSampleColA *= cortaoSoFactor;
         }
+#endif
         r20.xyz = kaiSampleColA;
         // Record the final sampled direction so validity and vanilla fallback test
         // the texel actually displayed, not its antipode.
@@ -1780,10 +1923,35 @@ void main(
             kaiResolvedA, dynCubeReflSrc, kaiUnusedVanillaW);
         r20.xyz = kaiResolvedA;
       }
+#else
+      // Fixed GetDimensions
+      uint w, h, levels;
+      texEnvMap_g.GetDimensions(0, w, h, levels);
+      r7.w = levels;
+
+      float exp_env_mip = r16.y * max(r7.w - 1.0, 0.0);
+      r21.xyz = float3(1,-1,-1) * exp_probe_dir_ws;
+      r7.w = exp_env_mip;
+      // cube (vanilla path, verbatim)
+      r20.xyz = texEnvMap_g.SampleLevel(
+          SmplCube_s,
+          r21.xyz,
+          r7.w).xyz;
+#if OPT_FEAT_CORTAO_GTVBAO
+      // CORTAO Specular Occlusion (M7): factor the raw cubemap sample on the vanilla path before SSR.
+      if (cortaoSpecOcc) {
+        cortaoSoFactor = FalcomCortaoSpecularOcclusion(r4.x, cortaoSoAxis, exp_probe_dir_ws, saturate(r16.y));  // M10: effective roughness (material x G-buffer), as the mip
+        if (shader_injection_data.cortao_specular_strength != 1.0f) cortaoSoFactor = saturate(lerp(1.0, cortaoSoFactor, shader_injection_data.cortao_specular_strength));  // CORTAO M8
+        r20.xyz *= cortaoSoFactor;
+      }
+#endif
+#endif
     }
     // WRV M3.1: replace the cube/planar sample before the game's own post-sample shaping. Planar mirrors only carry
     // coverage while Override Planar Mirrors is on, so the guide already zeroes them otherwise.
+#if OPT_FEAT_WRV
     r20.xyz = WrvSpecularReflection(r20.xyz, v1.xy, wrvSpecTex);
+#endif
     r7.w = cmp(0 < r6.x);
     r13.y = 1 + -abs(r7.z);
     r13.y = max(0, r13.y);
@@ -1794,7 +1962,11 @@ void main(
     r7.w = r16.x * r6.x;
     r21.xyz = r0.xyz * r20.xyz + -r0.xyz;
     r21.xyz = r7.www * r21.xyz + r0.xyz;
+#if OPT_FEAT_WRV
     r7.w = WrvGameReflectionLuminance(r20.xyz);
+#else
+    r7.w = dot(r20.xyz, float3(0.298999995, 0.587000012, 0.114));
+#endif
     r13.y = r16.y * -9 + 10;
     r7.w = log2(r7.w);
     r7.w = r13.y * r7.w;
@@ -1833,16 +2005,22 @@ void main(
       r6.x = (int)r6.x + -1;
       r6.x = (uint)r6.x;
       r4.y = r6.x * r4.y;
+#if OPT_FEAT_CORTAO_GTVBAO
       const float3 cortaoSoReflB = float3(1,-1,-1) * r16.xyz;
+#endif
       r16.xyz = texEnvMap_g.SampleLevel(SmplCube_s, r16.xyz, r4.y).xyz;
+#if OPT_FEAT_CORTAO_GTVBAO
       if (cortaoSpecOcc) {
         // CORTAO Specular Occlusion (M7): factor the raw cubemap sample before SSR/resolve.
         cortaoSoFactor = FalcomCortaoSpecularOcclusion(r4.x, cortaoSoAxis, FalcomSafeNormalize3(cortaoSoReflB, cortaoSoAxis), saturate(r13.z * r4.z));  // M10: effective roughness; r4.y is a mip level here
         if (shader_injection_data.cortao_specular_strength != 1.0f) cortaoSoFactor = saturate(lerp(1.0, cortaoSoFactor, shader_injection_data.cortao_specular_strength));  // CORTAO M8
         r16.xyz *= cortaoSoFactor;
       }
+#endif
       // WRV M3.1: only the reflection tap changes; r18 below is the crystal refraction and keeps the game's cube.
+#if OPT_FEAT_WRV
       r16.xyz = WrvSpecularReflection(r16.xyz, v1.xy, wrvSpecTex);
+#endif
       r18.xyz = texEnvMap_g.SampleLevel(SmplCube_s, r18.xyz, r4.y).xyz;
       r4.y = cmp(0 < r14.x);
       r6.x = 1 + -abs(r7.z);
@@ -1872,10 +2050,13 @@ void main(
   r4.y = ssgiShadowRatio_g * r15.w;
   r13.yzw = sceneShadowColor_g.xyz * r15.xyz + -sceneShadowColor_g.xyz;
   r13.yzw = r4.yyy * r13.yzw + sceneShadowColor_g.xyz;
+#if OPT_FEAT_WRV
   r13.yzw *= wrvFillKeep;
+#endif
   // CORTAO Occlude Shadow Fill (M6e): the Kai AO tint and weight on the shadow-side fill (r13.yzw = sceneShadowColor_g term)
   // before it joins the sun ramp, so only the shadow side is occluded.
   // CORTAO M8: the fill AO weight, scaled by Shadow Fill AO Strength when it is not 1.
+#if OPT_FEAT_CORTAO_GTVBAO
   float cortaoFillK = 1.0 - r4.x;
   if (shader_injection_data.cortao_shadow_fill_strength != 1.0f)
     cortaoFillK = saturate(cortaoFillK * shader_injection_data.cortao_shadow_fill_strength);
@@ -1883,6 +2064,7 @@ void main(
     const float3 cortaoFillTint = r15.www * (min(float3(1, 1, 1), r15.xyz) - mapAOColor_g.xyz) + mapAOColor_g.xyz;
     r13.yzw = cortaoFillK * (r13.yzw * cortaoFillTint - r13.yzw) + r13.yzw;
   }
+#endif
   r8.xyz = r13.yzw + r8.xyz;
   r8.xyz = min(float3(1,1,1), r8.xyz);
   r13.yzw = r15.xyz + -r12.xyz;
@@ -1953,12 +2135,15 @@ void main(
   // r8.w is the cascade-resolved visibility (shadowMaps.SampleCmpLevelZero at 1146),
   // unwritten through here. shadowSplitDistance_g.y is the outermost split, the same
   // one this shader's own cascade select compares radial distance against at 1284.
+#if OPT_FEAT_CUSTOM_BRDF
   if (brdf_use_hammon) {
     r8.xyz *= lerp(float3(1,1,1),
         HammonDiffuseCorrection(brdf_NdotL_sun, brdf_NdotV, brdf_NdotH_sun, brdf_VdotH_sun, brdf_roughness),
         brdf_diffuse_str);
   }
+#endif
   // CORTAO Ambient Only (M6c): the game's AO tint and weight on the ambient term (r12: probes + SSGI) instead of the final colour.
+#if OPT_FEAT_CORTAO_GTVBAO
   const float3 cortaoAmbientIn = r12.xyz;
   // CORTAO M8: the ambient AO weight, scaled by Ambient AO Strength when it is not 1.
   float cortaoAmbientK = 1.0 - r4.x;
@@ -1968,6 +2153,8 @@ void main(
     const float3 cortaoAoTint = r15.www * (min(float3(1, 1, 1), r15.xyz) - mapAOColor_g.xyz) + mapAOColor_g.xyz;
     r12.xyz = cortaoAmbientK * (r12.xyz * cortaoAoTint - r12.xyz) + r12.xyz;
   }
+#endif
+#if OPT_FEAT_DEBUG_VIEWS && OPT_FEAT_CORTAO_GTVBAO
   if (GTVBAO_debug_mode_ui == 44u) {
     // CORTAO Combined AO: strongest darkening from ambient, shadow fill and specular occlusion, grey like Final AO.
     const float3 cortaoCombinedTint = r15.www * (min(float3(1, 1, 1), r15.xyz) - mapAOColor_g.xyz) + mapAOColor_g.xyz;
@@ -2000,11 +2187,14 @@ void main(
     o0.rgb = saturate(dot(cortaoAmbientMul, float3(0.298999995, 0.587000012, 0.114))).xxx;
     o0.a = 1.0; o1.xyzw = r1.xyzw; return;
   }
+#endif
   r8.xyz = FalcomApplyContactToSun(
       r8.xyz * lightColor_g.xyz, is_character_pixel,
       contactShadowTex.SampleLevel(samPoint_s, v1.xy, 0),
       r8.w, shadowSplitDistance_g.y, csDepthTex, samPoint_s, v1.xy) + r12.xyz;
+#if OPT_FEAT_CORTAO_GTVBAO
   r12.xyz = cortaoAmbientIn;  // CORTAO M6c: restore the ambient register
+#endif
   r4.y = min(1, r6.w);
   r6.xyw = float3(1,1,1) + -r8.xyz;
   r6.xyw = r4.yyy * r6.xyw + r8.xyz;
@@ -2016,6 +2206,7 @@ void main(
   r4.y = exp2(r4.y);
   r4.y = min(1, r4.y);
   r7.xzw = r10.xyz * r4.yyy + r9.xyz;
+#if OPT_FEAT_CONTACT_SHADOWS
   // -- Local contact shadows (customshaders/shadows/contact_local.cs_5_0.hlsl): x point, z spot share of the lamp light the march
   // blocks; 0 = the game's behaviour. The material path (r19.y) picks Point/Spot or Env Point/Env Spot.
   float2 csLocalShare = float2(0, 0);
@@ -2029,12 +2220,18 @@ void main(
                                          : shader_injection_data.cs_contact_local_env_spot) > 0.5f;
   const float csLocalPointVis = csLocalPointOn ? 1.0 - csLocalShare.x * csLocalStrength : 1.0;
   const float csLocalSpotVis = csLocalSpotOn ? 1.0 - csLocalShare.y * csLocalStrength : 1.0;
+#else
+  const float csLocalPointVis = 1.0;
+  const float csLocalSpotVis = 1.0;
+#endif
+#if OPT_FEAT_EXT_POINT_SHADOWS
   const bool extPointDebug = shader_injection_data.ext_point_shadow_debug >= 0.5f;
   const bool extPointBound = shader_injection_data.ext_point_shadow_bound >= 0.5f;
   const float extPointCameraDist = extPointBound ? length(r2.xyz - FalcomCameraWorldPosition()) : 0.0;
   const float extPointDistanceFade = extPointBound ? FalcomCubeDistanceFade(extPointCameraDist) : 0.0;
   const bool extPointActive =
       extPointBound && ((extPointDistanceFade > 0.0 && shader_injection_data.ext_point_shadow_strength > 0.0) || extPointDebug);
+#endif
   if (r19.y != 0) {
     r4.y = lightIndices_g[r5.z].pointLightCount;
     r4.y = min(63, (uint)r4.y);
@@ -2077,6 +2274,7 @@ void main(
         // Extended Shadows cube shadow: it takes over this lamp's local contact term where it covers the lamp (M5.6b).
         // Zero diffuse attenuation or zero lamp colour leaves this lamp no diffuse and no specular light: skip the cube
         // filter for it, except in the Debug View that shows every matched slot.
+#if OPT_FEAT_EXT_POINT_SHADOWS
         float extPointCoverage = 0.0;
         float extPointVis = 1.0;
         if (extPointActive && ((r10.w != 0.0 && any(r11.xyz != 0.0)) || shader_injection_data.ext_point_shadow_debug >= 0.5f)) {
@@ -2085,25 +2283,36 @@ void main(
                                              extCubeLights_g, extCubeDepth_g, samPoint_s, extCubeCmpSampler_g,
                                              extPointShadowDebug, extPointCoverage);
         }
+#else
+        const float extPointCoverage = 0.0;
+        const float extPointVis = 1.0;
+#endif
         r11.xyz *= lerp(csLocalPointVis, 1.0, extPointCoverage) * extPointVis;
         // Save light direction before H computation for NdotL
         float3 brdf_pt_L = r10.xyz;
+#if OPT_FEAT_CUSTOM_BRDF
         float brdf_NdotL_pt = saturate(dot(brdf_N, brdf_pt_L));
+#endif
         float3 brdf_H_pt = normalize(brdf_V + brdf_pt_L);
         float brdf_NdotH_pt = saturate(dot(brdf_H_pt, brdf_N));
+#if OPT_FEAT_CUSTOM_BRDF
         float brdf_VdotH_pt = saturate(dot(brdf_V, brdf_H_pt));
+#endif
         float3 brdf_vanilla_diffuse_pt = r11.xyz * r10.www;
+#if OPT_FEAT_CUSTOM_BRDF
         if (brdf_use_hammon) {
           brdf_vanilla_diffuse_pt *= lerp(float3(1,1,1),
               HammonDiffuseCorrection(brdf_NdotL_pt, brdf_NdotV, brdf_NdotH_pt, brdf_VdotH_pt, brdf_roughness),
               brdf_diffuse_str);
         }
+#endif
         r9.xyz = brdf_vanilla_diffuse_pt + r9.xyz;
         r12.x = dynamicLights_g[lightIdx].specularIntensity;
         r12.y = dynamicLights_g[lightIdx].specularGlossiness;
         float brdf_gloss_pt = max(r12.y * r6.z, 0.001f);
         float brdf_blinn_pt = exp2(log2(brdf_NdotH_pt) * brdf_gloss_pt);
         float3 brdf_spec_pt = brdf_blinn_pt * r10.www;
+#if OPT_FEAT_CUSTOM_BRDF
         if (brdf_use_ggx) {
           float brdf_rough_pt = clamp(min(brdf_roughness, pow(2.0f / (brdf_gloss_pt + 2.0f), 0.25f)), 0.08f, 1.0f);
           float3 brdf_ggx_pt = GGX_Specular(brdf_NdotH_pt, brdf_NdotV, brdf_NdotL_pt, brdf_VdotH_pt, brdf_rough_pt, brdf_F0);
@@ -2112,6 +2321,7 @@ void main(
                               SoftClampSpecular(brdf_ggx_pt * (brdf_rawDistAtten_pt * brdf_NdotL_pt), brdf_specular_peak),
                               brdf_specular_str);
         }
+#endif
         r10.xyz = r11.xyz * brdf_spec_pt;
         r8.xyz = r10.xyz * r12.xxx + r8.xyz;
       }
@@ -2205,22 +2415,29 @@ void main(
           r13.yzw *= csLocalSpotVis;
           // Save light direction before H computation for NdotL
           float3 brdf_sp_L = r12.xyz;
+#if OPT_FEAT_CUSTOM_BRDF
           float brdf_NdotL_sp = saturate(dot(brdf_N, brdf_sp_L));
+#endif
           float3 brdf_H_sp = normalize(brdf_V + brdf_sp_L);
           float brdf_NdotH_sp = saturate(dot(brdf_H_sp, brdf_N));
+#if OPT_FEAT_CUSTOM_BRDF
           float brdf_VdotH_sp = saturate(dot(brdf_V, brdf_H_sp));
+#endif
           float3 brdf_vanilla_diffuse_sp = r13.yzw * r10.www;
+#if OPT_FEAT_CUSTOM_BRDF
           if (brdf_use_hammon) {
             brdf_vanilla_diffuse_sp *= lerp(float3(1,1,1),
                 HammonDiffuseCorrection(brdf_NdotL_sp, brdf_NdotV, brdf_NdotH_sp, brdf_VdotH_sp, brdf_roughness),
                 brdf_diffuse_str);
           }
+#endif
           r11.xyz = brdf_vanilla_diffuse_sp + r11.xyz;
           r14.x = dynamicLights_g[lightIdx].specularIntensity;
           r14.y = dynamicLights_g[lightIdx].specularGlossiness;
           float brdf_gloss_sp = max(r14.y * r6.z, 0.001f);
           float brdf_blinn_sp = exp2(log2(brdf_NdotH_sp) * brdf_gloss_sp);
           float3 brdf_spec_sp = brdf_blinn_sp * r10.www;
+#if OPT_FEAT_CUSTOM_BRDF
           if (brdf_use_ggx) {
             float brdf_rough_sp = clamp(min(brdf_roughness, pow(2.0f / (brdf_gloss_sp + 2.0f), 0.25f)), 0.08f, 1.0f);
             float3 brdf_ggx_sp = GGX_Specular(brdf_NdotH_sp, brdf_NdotV, brdf_NdotL_sp, brdf_VdotH_sp, brdf_rough_sp, brdf_F0);
@@ -2229,6 +2446,7 @@ void main(
                                 SoftClampSpecular(brdf_ggx_sp * (brdf_specAtten_sp * brdf_NdotL_sp), brdf_specular_peak),
                                 brdf_specular_str);
           }
+#endif
           r12.xyz = r13.yzw * brdf_spec_sp;
           r10.xyz = r12.xyz * r14.xxx + r10.xyz;
         }
@@ -2268,17 +2486,22 @@ void main(
         r4.z = rsqrt(r4.z);
         r10.xyz = r10.xyz * r4.zzz;
         r4.z = dot(r10.xyz, r5.xyw);
+#if OPT_FEAT_CUSTOM_BRDF
         float brdf_rawNdotL_pt_env = r4.z;
+#endif
         r4.z = max(r10.w, r4.z);
+#if OPT_FEAT_CUSTOM_BRDF
         float3 brdf_H_pt_env = normalize(brdf_V + r10.xyz);
         float brdf_NdotH_pt_env = saturate(dot(brdf_H_pt_env, brdf_N));
         float brdf_VdotH_pt_env = saturate(dot(brdf_V, brdf_H_pt_env));
+#endif
         r10.x = dynamicLights_g[lightIdx].color.x;
         r10.y = dynamicLights_g[lightIdx].color.y;
         r10.z = dynamicLights_g[lightIdx].color.z;
         // Extended Shadows cube shadow: it takes over this lamp's local contact term where it covers the lamp (M5.6b).
         // Zero diffuse attenuation or zero lamp colour leaves this lamp no diffuse and no specular light: skip the cube
         // filter for it, except in the Debug View that shows every matched slot.
+#if OPT_FEAT_EXT_POINT_SHADOWS
         float extPointCoverage = 0.0;
         float extPointVis = 1.0;
         if (extPointActive && ((r4.z != 0.0 && any(r10.xyz != 0.0)) || shader_injection_data.ext_point_shadow_debug >= 0.5f)) {
@@ -2287,14 +2510,20 @@ void main(
                                              extCubeLights_g, extCubeDepth_g, samPoint_s, extCubeCmpSampler_g,
                                              extPointShadowDebug, extPointCoverage);
         }
+#else
+        const float extPointCoverage = 0.0;
+        const float extPointVis = 1.0;
+#endif
         r10.xyz *= lerp(csLocalPointVis, 1.0, extPointCoverage) * extPointVis;
         r10.xyz = r10.xyz * r6.zzz;
         float3 brdf_vanilla_diffuse_pt_env = r10.xyz * r4.zzz;
+#if OPT_FEAT_CUSTOM_BRDF
         if (brdf_use_hammon) {
           brdf_vanilla_diffuse_pt_env *= lerp(float3(1,1,1),
               HammonDiffuseCorrection(saturate(brdf_rawNdotL_pt_env), brdf_NdotV, brdf_NdotH_pt_env, brdf_VdotH_pt_env, brdf_roughness),
               brdf_diffuse_str);
         }
+#endif
         r9.xyz = brdf_vanilla_diffuse_pt_env + r9.xyz;
       }
       r9.w = (int)r9.w + 1;
@@ -2376,22 +2605,28 @@ void main(
             r4.z = r6.w * r4.z;
           }
           r6.w = dot(r10.xyz, r5.xyw);
+#if OPT_FEAT_CUSTOM_BRDF
           float brdf_rawNdotL_sp_env = r6.w;
+#endif
           r6.w = max(r11.x, r6.w);
+#if OPT_FEAT_CUSTOM_BRDF
           float3 brdf_H_sp_env = normalize(brdf_V + r10.xyz);
           float brdf_NdotH_sp_env = saturate(dot(brdf_H_sp_env, brdf_N));
           float brdf_VdotH_sp_env = saturate(dot(brdf_V, brdf_H_sp_env));
+#endif
           r10.x = dynamicLights_g[lightIdx].color.x;
           r10.y = dynamicLights_g[lightIdx].color.y;
           r10.z = dynamicLights_g[lightIdx].color.z;
           r10.xyz *= csLocalSpotVis;
           r10.xyz = r10.xyz * r4.zzz;
           float3 brdf_vanilla_diffuse_sp_env = r10.xyz * r6.www;
+#if OPT_FEAT_CUSTOM_BRDF
           if (brdf_use_hammon) {
             brdf_vanilla_diffuse_sp_env *= lerp(float3(1,1,1),
                 HammonDiffuseCorrection(saturate(brdf_rawNdotL_sp_env), brdf_NdotV, brdf_NdotH_sp_env, brdf_VdotH_sp_env, brdf_roughness),
                 brdf_diffuse_str);
           }
+#endif
           r9.xyz = brdf_vanilla_diffuse_sp_env + r9.xyz;
         }
       }
@@ -2421,7 +2656,9 @@ void main(
   r6.xyz = -mapAOColor_g.xyz + r6.xyz;
   r6.xyz = r15.www * r6.xyz + mapAOColor_g.xyz;
   r0.y = 1 + -r4.x;
+#if OPT_FEAT_CORTAO_GTVBAO
   if (cortaoAmbientOnly) r0.y = 0.0;  // CORTAO M6c: AO already applied to the ambient term
+#endif
   r4.xyz = r5.xyz * r6.xyz + -r5.xyz;
   r4.xyz = r0.yyy * r4.xyz + r5.xyz;
   // The old Env SSS block that used to sit here multiplied r4.xyz by the
@@ -2625,6 +2862,7 @@ void main(
   r0.x = (uint)r0.x;
   o1.w = r19.w ? r0.x : 0;
 
+#if OPT_FEAT_VBGI
   // --- In-Shader Character SSGI Composite ---
   if (shader_injection_data.char_gi_enabled >= 0.5) {
     static const float3 CHARGI_LUMA = float3(0.299, 0.587, 0.114);
@@ -2692,6 +2930,7 @@ void main(
     cg_gi_contrib *= chargi_char_mask;
     r3.xyz = r3.xyz + cg_gi_contrib;
 
+#if OPT_FEAT_DEBUG_VIEWS
     // Debug views
     uint cg_debug_mode = (uint)(max(shader_injection_data.char_gi_debug_mode, 0.0) + 0.5);
     if (cg_debug_mode != 0u) {
@@ -2739,9 +2978,12 @@ void main(
 
       r3.xyz = saturate(cg_debug_color);
     }
+#endif
   }
   // --- End In-Shader Character SSGI Composite ---
+#endif
 
+#if OPT_FEAT_DEBUG_VIEWS
   // --- Foliage Debug Visualization ---
   int foliage_dbg = (int)shader_injection_data.foliage_debug_mode;
   if (foliage_dbg == 1) {
@@ -2783,6 +3025,8 @@ void main(
     r3.xyz = float3((raw_z & 0xFFu) / 255.0, ((raw_z >> 8u) & 0xFFu) / 255.0, ((raw_z >> 16u) & 0xFFu) / 255.0);
   }
   // --- End Foliage Debug ---
+#endif
+#if OPT_FEAT_DEBUG_VIEWS
   // ── SSGI Debug Views: replace scene with debug texture ──
   // gtvbao_upscale_debug also triggers (t23 then carries upscale diagnostics).
   if (shader_injection_data.vbgi_debug_view > 0.5
@@ -2797,6 +3041,8 @@ void main(
     o1.z = r0.y;
     return;
   }
+#endif
+#if OPT_FEAT_DEBUG_VIEWS && OPT_FEAT_DYNCUBE
   // ── DynCube/SSR debug views (read-only overrides, same modes as Sora 2nd) ──
   if (dynCubeNewSSRActive && (shader_injection_data.dynCube_debug == 9.f
       || shader_injection_data.dynCube_debug == 10.f
@@ -2826,11 +3072,16 @@ void main(
     o1.z = r0.y;
     return;
   }
+#endif
   o0.xyz = FalcomApplyShadowTerms(r3.xyz, v1.xy, is_character_pixel, samPoint_s,
                                   contactShadowTex);
   // GTVBGI (M7.7): after the shadow terms, attenuated by the fog and haze transmittance.
+#if OPT_FEAT_VBGI
   o0.xyz += r24.xyz * vbgi_plain_scale * kaiFogKeep * kaiExtinction;
+#endif
+#if OPT_FEAT_EXT_POINT_SHADOWS
   if (shader_injection_data.ext_point_shadow_debug > 0.5f) o0.rgb = FalcomExtPointShadowDebugColor(extPointShadowDebug);
+#endif
   o0.w = 1;
   o1.z = r0.y;
   return;
