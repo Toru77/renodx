@@ -70,6 +70,7 @@
 #include "./falcom_opt/opt_shadow_raster.hpp"
 #include "./falcom_opt/opt_lighting_spec.hpp"
 #include "./falcom_opt/opt_gbuffer.hpp"
+#include "./falcom_opt/opt_deep_profile.hpp"
 
 namespace {
 
@@ -18107,6 +18108,23 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::present>(falcom_opt::lighting_spec::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::lighting_spec::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
+  reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::deep_profile::OnBindPipeline);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::deep_profile::OnDestroyPipeline);
+  reshade::register_event<reshade::addon_event::draw>(falcom_opt::deep_profile::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::deep_profile::OnDrawIndexed);
+  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::deep_profile::OnDrawOrDispatchIndirect);
+  reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::deep_profile::OnDispatch);
+  reshade::register_event<reshade::addon_event::clear_render_target_view>(
+      falcom_opt::deep_profile::OnClearRenderTargetView);
+  reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(
+      falcom_opt::deep_profile::OnClearDepthStencilView);
+  reshade::register_event<reshade::addon_event::copy_resource>(falcom_opt::deep_profile::OnCopyResource);
+  reshade::register_event<reshade::addon_event::copy_texture_region>(falcom_opt::deep_profile::OnCopyTextureRegion);
+  reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_opt::deep_profile::OnMapBufferRegion);
+  reshade::register_event<reshade::addon_event::update_buffer_region>(falcom_opt::deep_profile::OnUpdateBufferRegion);
+  reshade::register_event<reshade::addon_event::present>(falcom_opt::deep_profile::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::deep_profile::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::timer::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::timer::OnDestroyPipeline);
@@ -19554,6 +19572,36 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
         return false;
       },
       .is_visible = []() { return falcom_opt::g_debug_log_enabled >= 0.5f; },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "OptDeepProfile",
+      .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "Deep Frame Profiler",
+      .section = "Optimizations",
+      .tooltip = "Captures one full frame (GPU ms, CPU ms, pipeline overdraw stats, API state churn, and DXBC "
+                 "instruction breakdown) and copies the report to the clipboard. Zero overhead when idle.",
+      .on_draw = []() {
+        if (ImGui::Button("Capture Deep Profile (Clipboard)")) {
+          const char* game_tag = "other";
+          if (IsKai()) {
+            game_tag = "kai";
+          } else if (IsSora1st()) {
+            game_tag = "sora_1st";
+          } else if (IsSora2nd()) {
+            game_tag = "sora_2nd";
+          }
+          falcom_opt::deep_profile::RequestCapture(game_tag);
+        }
+        std::string status;
+        {
+          const std::shared_lock lock(falcom_opt::deep_profile::g_state.mutex);
+          status = falcom_opt::deep_profile::g_state.status;
+        }
+        ImGui::SameLine();
+        ImGui::TextUnformatted(status.c_str());
+        return false;
+      },
   });
   // M2.9a: the active shape summary is read-only and shown for any running tier; the editable Custom rows only appear
   // while WRV Quality is Custom, and only Apply changes the applied copy the backend allocates from.
@@ -21932,6 +21980,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::shadow_raster::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::gbuffer::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::timer::OnInitPipeline);
+  renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::deep_profile::OnInitPipeline);
   // A74 M1.6: utils::pipeline only accepts callbacks once mods::shader::Use has attached it.
   if (falcom_world::g_state.supported && (falcom_world::HookOffMask() & 128u) == 0u) {
     renodx::utils::pipeline::RegisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
@@ -22015,6 +22064,25 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::lighting_spec::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::lighting_spec::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
+  reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::deep_profile::OnBindPipeline);
+  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::deep_profile::OnDestroyPipeline);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::deep_profile::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::deep_profile::OnDrawIndexed);
+  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::deep_profile::OnDrawOrDispatchIndirect);
+  reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::deep_profile::OnDispatch);
+  reshade::unregister_event<reshade::addon_event::clear_render_target_view>(
+      falcom_opt::deep_profile::OnClearRenderTargetView);
+  reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(
+      falcom_opt::deep_profile::OnClearDepthStencilView);
+  reshade::unregister_event<reshade::addon_event::copy_resource>(falcom_opt::deep_profile::OnCopyResource);
+  reshade::unregister_event<reshade::addon_event::copy_texture_region>(
+      falcom_opt::deep_profile::OnCopyTextureRegion);
+  reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_opt::deep_profile::OnMapBufferRegion);
+  reshade::unregister_event<reshade::addon_event::update_buffer_region>(
+      falcom_opt::deep_profile::OnUpdateBufferRegion);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::deep_profile::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::deep_profile::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::timer::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::timer::OnDestroyPipeline);
@@ -22048,6 +22116,7 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::shadow_raster::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::gbuffer::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::timer::OnInitPipeline);
+  renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::deep_profile::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
   renodx::utils::command_action::Unregister(falcom_world::rt12::ForwardEnvDrawCallback{});
   renodx::mods::shader::Use(DLL_PROCESS_DETACH, custom_shaders, &shader_injection);
