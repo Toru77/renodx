@@ -1317,6 +1317,7 @@ inline void PublishSnapshot() {
     census.wrv_refl_water_hook = g_runtime_stats.refl_water_hook;
     census.wrv_refl_water_reason = g_runtime_stats.refl_water_reason;
     census.wrv_water_wave_draws = g_runtime_stats.water_wave_draws;
+    census.wrv_water_wave_reason = g_runtime_stats.water_wave_reason;
     census.wrv_refl_cache_on = g_runtime_stats.refl_cache_on;
     census.wrv_refl_cache_entries = g_runtime_stats.refl_cache_entries;
     census.wrv_refl_cache_captured = g_runtime_stats.refl_cache_captured;
@@ -1935,7 +1936,7 @@ inline void CopyReportToClipboard(const char* game) {
                         "variance_threshold={:.4f}\n"
                         "  water={} apply={} bound={} hook={} reason={} intensity={:.2f} roughness={} value={:.3f} "
                         "confidence={:.2f} occluded_fill={} temporal={:.2f} history={} colour={} edge_fade={} "
-                        "insert={} waves={:.2f}/{}\n"
+                        "insert={} waves={:.2f}/{}/{}\n"
                         "  cache={} entries={} captured={} reason={} vram_mb={:.2f}\n",
                         census.wrv_refl_active ? "on" : "off", census.wrv_refl_bound ? "yes" : "no",
                         census.wrv_refl_temporal_active ? "yes" : "no", refl_trace, census.wrv_refl_env_face,
@@ -1962,7 +1963,7 @@ inline void CopyReportToClipboard(const char* game) {
                         g_refl_water_roughness_value, g_refl_water_confidence, refl_water_occluded_fill,
                         g_refl_water_temporal, census.wrv_refl_water_history_valid ? "valid" : "reset",
                         refl_water_colour, refl_water_edge_fade, refl_water_insert, g_refl_water_wave_strength,
-                        census.wrv_water_wave_draws,
+                        census.wrv_water_wave_draws, census.wrv_water_wave_reason.c_str(),
                         census.wrv_refl_cache_on ? "on" : "off", census.wrv_refl_cache_entries,
                         census.wrv_refl_cache_captured ? "yes" : "no", census.wrv_refl_cache_reason.c_str(),
                         static_cast<double>(census.wrv_refl_cache_bytes) / (1024.0 * 1024.0));

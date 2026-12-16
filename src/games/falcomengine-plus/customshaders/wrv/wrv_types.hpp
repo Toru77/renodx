@@ -1039,8 +1039,10 @@ struct WrvRuntimeStats {
   bool refl_water_history_valid = false;
   std::string refl_water_hook = "none";
   std::string refl_water_reason = "none";
-  // M3.24p: how many Kai forward water Pass-1 draws were reissued for the wave normal this frame.
+  // M3.24p: how many Kai forward water Pass-1 draws were reissued for the wave normal this frame. M3.24q: why none
+  // were reissued ("none", "ok", "no_ps", "rtv#_dsv#", "size_WxH_fmt#").
   uint32_t water_wave_draws = 0u;
+  std::string water_wave_reason = "none";
   // M3.21: the reflection world cache, its entry count, whether it captured this frame, why it did not and its footprint.
   bool refl_cache_on = false;
   uint32_t refl_cache_entries = 0u;
@@ -1204,6 +1206,7 @@ struct WrvM0Census {
   std::string wrv_refl_water_hook = "none";
   std::string wrv_refl_water_reason = "none";
   uint32_t wrv_water_wave_draws = 0u;
+  std::string wrv_water_wave_reason = "none";
   // M3.21 reflection world cache, published once per present.
   bool wrv_refl_cache_on = false;
   uint32_t wrv_refl_cache_entries = 0u;

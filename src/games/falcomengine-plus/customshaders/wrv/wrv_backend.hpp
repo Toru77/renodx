@@ -390,6 +390,9 @@ struct WrvBackendState {
   uint32_t water_wave_w = 0u;
   uint32_t water_wave_h = 0u;
   uint32_t water_wave_draws = 0u;
+  // M3.24q: why no Pass-1 draw was reissued this frame, or "ok" once one was ("none", "no_ps", "rtv#_dsv#",
+  // "size_WxH_fmt#").
+  std::string water_wave_reason = "none";
   bool water_wave_cleared = false;
 
   // M3.21 reflection world cache: one structured buffer of uint4 entries (key fingerprint, colour as f16 pairs, last-write
@@ -7665,8 +7668,9 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     state.water_temporal_history_valid = false;
     state.water_hook = "none";
     state.water_reason = "none";
-    // M3.24p: the wave normal reissue's draw count and clear are per frame.
+    // M3.24p: the wave normal reissue's draw count and clear are per frame. M3.24q: its reason follows.
     state.water_wave_draws = 0u;
+    state.water_wave_reason = "none";
     state.water_wave_cleared = false;
     WriteFlag(g_flag_targets.water_insert, 0.f);
     // A wave is done once a whole frame admitted no uncaptured draw, or once a wave that still has queued work outlives
@@ -7798,107 +7802,128 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     if (rtv != nullptr) rtv_count += 1u;
   }
 
-  // M3.24p: Kai's half-res forward water Pass 1 (three RTVs, R8G8B8A8_UNORM RTV[0], indexed, before any water SSR
-  // trace) is reissued with one WRV pixel shader that computes the procedural wave normal Pass 1 discards, into the
-  // half-res wave normal texture wrv_water_trace reads at t6. The game's vertex shader, input assembly, viewport,
-  // rasterizer, b0 and b5 stay bound; only the pixel shader and output state are swapped and restored.
-  const bool water_wave_gate = g_game_profile == WrvGameProfile::Kai && ReflectionsActive()
-      && g_refl_apply_water >= 0.5f && g_refl_water_wave_strength > 0.f && pixel_known
-      && pixel.water_wave_compatible && !state.water_refl_active && call.indexed && !call.indirect && dsv != nullptr
-      && rtv_count == 3u && rtvs[0] != nullptr && rtvs[1] != nullptr && rtvs[2] != nullptr
-      && state.water_wave_normal_ps != nullptr;
-  if (water_wave_gate) {
-    ID3D11Resource* rtv0_resource = nullptr;
-    rtvs[0]->GetResource(&rtv0_resource);
-    D3D11_TEXTURE2D_DESC rtv0_desc = {};
-    bool rtv0_tex2d = false;
-    if (rtv0_resource != nullptr) {
-      D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
-      rtv0_resource->GetType(&dimension);
-      if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
-        static_cast<ID3D11Texture2D*>(rtv0_resource)->GetDesc(&rtv0_desc);
-        rtv0_tex2d = true;
+  // M3.24p: Kai's half-res forward water Pass 1 (indexed, before any water SSR trace) is reissued with one WRV pixel
+  // shader that computes the procedural wave normal Pass 1 discards, into the half-res wave normal texture
+  // wrv_water_trace reads at t6. The game's vertex shader, input assembly, viewport, rasterizer, b0 and b5 stay bound;
+  // only the pixel shader and output state are swapped and restored. M3.24q: Pass 1 carries three RTVs without motion
+  // vectors and four (with an upgraded RTV0 format) with them, so require at least three RTVs and an RTV0 that matches
+  // the water layer or the screen's half-res range; indirect draws are reissued through the game's arguments buffer.
+  if (g_game_profile == WrvGameProfile::Kai && ReflectionsActive() && g_refl_apply_water >= 0.5f
+      && g_refl_water_wave_strength > 0.f && pixel_known && pixel.water_wave_compatible
+      && !state.water_refl_active) {
+    if (state.water_wave_normal_ps == nullptr) {
+      if (state.water_wave_draws == 0u) state.water_wave_reason = "no_ps";
+    } else if (!call.indexed || (call.indirect && call.arguments == nullptr) || dsv == nullptr
+        || rtv_count < 3u || rtvs[0] == nullptr || rtvs[1] == nullptr || rtvs[2] == nullptr) {
+      if (state.water_wave_draws == 0u) {
+        state.water_wave_reason = std::format("rtv{}_dsv{}", rtv_count, dsv != nullptr ? 1u : 0u);
       }
-      rtv0_resource->Release();
-    }
-    if (rtv0_tex2d && rtv0_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM && rtv0_desc.Width > 0u
-        && rtv0_desc.Height > 0u) {
-      if (state.water_wave_normal.texture == nullptr || state.water_wave_w != rtv0_desc.Width
-          || state.water_wave_h != rtv0_desc.Height) {
-        ID3D11Device* wave_device = nullptr;
-        context->GetDevice(&wave_device);
-        if (wave_device != nullptr) {
-          WrvBackendState::WrvScreenTexture wave = {};
-          ID3D11RenderTargetView* wave_rtv = nullptr;
-          const D3D11_TEXTURE2D_DESC wave_desc = {
-              .Width = rtv0_desc.Width,
-              .Height = rtv0_desc.Height,
-              .MipLevels = 1u,
-              .ArraySize = 1u,
-              .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-              .SampleDesc = {.Count = 1u, .Quality = 0u},
-              .Usage = D3D11_USAGE_DEFAULT,
-              .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
-          };
-          HRESULT result = wave_device->CreateTexture2D(&wave_desc, nullptr, &wave.texture);
-          if (SUCCEEDED(result)) result = wave_device->CreateShaderResourceView(wave.texture, nullptr, &wave.srv);
-          if (SUCCEEDED(result)) result = wave_device->CreateRenderTargetView(wave.texture, nullptr, &wave_rtv);
-          if (SUCCEEDED(result)) {
-            const uint64_t old_bytes = static_cast<uint64_t>(state.water_wave_w) * state.water_wave_h * 8u;
-            ReleaseCom(state.water_wave_normal_rtv);
-            ReleaseWrvScreenTexture(state.water_wave_normal);
-            state.water_refl_bytes = state.water_refl_bytes >= old_bytes ? state.water_refl_bytes - old_bytes : 0u;
-            state.vram_bytes = state.vram_bytes >= old_bytes ? state.vram_bytes - old_bytes : 0u;
-            state.water_wave_normal = wave;
-            state.water_wave_normal_rtv = wave_rtv;
-            state.water_wave_w = rtv0_desc.Width;
-            state.water_wave_h = rtv0_desc.Height;
-            const uint64_t new_bytes = static_cast<uint64_t>(rtv0_desc.Width) * rtv0_desc.Height * 8u;
-            state.water_refl_bytes += new_bytes;
-            state.vram_bytes += new_bytes;
-            state.water_wave_cleared = false;
-          } else {
-            ReleaseCom(wave_rtv);
-            ReleaseWrvScreenTexture(wave);
+    } else {
+      ID3D11Resource* rtv0_resource = nullptr;
+      rtvs[0]->GetResource(&rtv0_resource);
+      D3D11_TEXTURE2D_DESC rtv0_desc = {};
+      bool rtv0_tex2d = false;
+      if (rtv0_resource != nullptr) {
+        D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+        rtv0_resource->GetType(&dimension);
+        if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+          static_cast<ID3D11Texture2D*>(rtv0_resource)->GetDesc(&rtv0_desc);
+          rtv0_tex2d = true;
+        }
+        rtv0_resource->Release();
+      }
+      const bool matches_water_layer = state.water_w > 0u && state.water_h > 0u
+          && rtv0_desc.Width == state.water_w && rtv0_desc.Height == state.water_h;
+      const bool half_res = state.screen_w > 0u && rtv0_desc.Width > state.screen_w / 4u
+          && rtv0_desc.Width < state.screen_w;
+      if (rtv0_tex2d && rtv0_desc.Width > 0u && rtv0_desc.Height > 0u
+          && (matches_water_layer || half_res)) {
+        if (state.water_wave_normal.texture == nullptr || state.water_wave_w != rtv0_desc.Width
+            || state.water_wave_h != rtv0_desc.Height) {
+          ID3D11Device* wave_device = nullptr;
+          context->GetDevice(&wave_device);
+          if (wave_device != nullptr) {
+            WrvBackendState::WrvScreenTexture wave = {};
+            ID3D11RenderTargetView* wave_rtv = nullptr;
+            const D3D11_TEXTURE2D_DESC wave_desc = {
+                .Width = rtv0_desc.Width,
+                .Height = rtv0_desc.Height,
+                .MipLevels = 1u,
+                .ArraySize = 1u,
+                .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                .SampleDesc = {.Count = 1u, .Quality = 0u},
+                .Usage = D3D11_USAGE_DEFAULT,
+                .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+            };
+            HRESULT result = wave_device->CreateTexture2D(&wave_desc, nullptr, &wave.texture);
+            if (SUCCEEDED(result)) result = wave_device->CreateShaderResourceView(wave.texture, nullptr, &wave.srv);
+            if (SUCCEEDED(result)) result = wave_device->CreateRenderTargetView(wave.texture, nullptr, &wave_rtv);
+            if (SUCCEEDED(result)) {
+              const uint64_t old_bytes = static_cast<uint64_t>(state.water_wave_w) * state.water_wave_h * 8u;
+              ReleaseCom(state.water_wave_normal_rtv);
+              ReleaseWrvScreenTexture(state.water_wave_normal);
+              state.water_refl_bytes =
+                  state.water_refl_bytes >= old_bytes ? state.water_refl_bytes - old_bytes : 0u;
+              state.vram_bytes = state.vram_bytes >= old_bytes ? state.vram_bytes - old_bytes : 0u;
+              state.water_wave_normal = wave;
+              state.water_wave_normal_rtv = wave_rtv;
+              state.water_wave_w = rtv0_desc.Width;
+              state.water_wave_h = rtv0_desc.Height;
+              const uint64_t new_bytes = static_cast<uint64_t>(rtv0_desc.Width) * rtv0_desc.Height * 8u;
+              state.water_refl_bytes += new_bytes;
+              state.vram_bytes += new_bytes;
+              state.water_wave_cleared = false;
+            } else {
+              ReleaseCom(wave_rtv);
+              ReleaseWrvScreenTexture(wave);
+            }
+            wave_device->Release();
           }
-          wave_device->Release();
         }
-      }
-      if (state.water_wave_normal_rtv != nullptr) {
-        const FLOAT blend_zero[4] = {0.f, 0.f, 0.f, 0.f};
-        if (!state.water_wave_cleared) {
-          context->ClearRenderTargetView(state.water_wave_normal_rtv, blend_zero);
-          state.water_wave_cleared = true;
+        if (state.water_wave_normal_rtv != nullptr) {
+          const FLOAT blend_zero[4] = {0.f, 0.f, 0.f, 0.f};
+          if (!state.water_wave_cleared) {
+            context->ClearRenderTargetView(state.water_wave_normal_rtv, blend_zero);
+            state.water_wave_cleared = true;
+          }
+          ID3D11PixelShader* saved_ps = nullptr;
+          std::array<ID3D11ClassInstance*, 1> saved_class_instances = {};
+          UINT saved_class_instance_count = 1u;
+          context->PSGetShader(&saved_ps, saved_class_instances.data(), &saved_class_instance_count);
+          ID3D11BlendState* saved_blend_state = nullptr;
+          FLOAT saved_blend_factor[4] = {};
+          UINT saved_sample_mask = 0u;
+          context->OMGetBlendState(&saved_blend_state, saved_blend_factor, &saved_sample_mask);
+          ID3D11DepthStencilState* saved_depth_state = nullptr;
+          UINT saved_stencil_reference = 0u;
+          context->OMGetDepthStencilState(&saved_depth_state, &saved_stencil_reference);
+          context->OMSetRenderTargets(1u, &state.water_wave_normal_rtv, dsv);
+          context->OMSetBlendState(nullptr, blend_zero, 0xFFFFFFFFu);
+          context->OMSetDepthStencilState(
+              internal::g_render.depth_inverted ? state.water_wave_depth_ge : state.water_wave_depth_le, 0u);
+          context->PSSetShader(state.water_wave_normal_ps, nullptr, 0u);
+          if (call.indirect) {
+            context->DrawIndexedInstancedIndirect(call.arguments, call.arguments_offset);
+          } else {
+            context->DrawIndexedInstanced(call.count, call.instance_count, call.first,
+                                          static_cast<INT>(call.vertex_offset), call.first_instance);
+          }
+          context->PSSetShader(saved_ps, saved_class_instances.data(), saved_class_instance_count);
+          context->OMSetRenderTargets(static_cast<UINT>(rtvs.size()), rtvs.data(), dsv);
+          context->OMSetBlendState(saved_blend_state, saved_blend_factor, saved_sample_mask);
+          context->OMSetDepthStencilState(saved_depth_state, saved_stencil_reference);
+          if (saved_ps != nullptr) saved_ps->Release();
+          for (auto* instance : saved_class_instances) {
+            if (instance != nullptr) instance->Release();
+          }
+          if (saved_blend_state != nullptr) saved_blend_state->Release();
+          if (saved_depth_state != nullptr) saved_depth_state->Release();
+          state.water_wave_draws += 1u;
+          state.water_wave_reason = "ok";
         }
-        ID3D11PixelShader* saved_ps = nullptr;
-        std::array<ID3D11ClassInstance*, 1> saved_class_instances = {};
-        UINT saved_class_instance_count = 1u;
-        context->PSGetShader(&saved_ps, saved_class_instances.data(), &saved_class_instance_count);
-        ID3D11BlendState* saved_blend_state = nullptr;
-        FLOAT saved_blend_factor[4] = {};
-        UINT saved_sample_mask = 0u;
-        context->OMGetBlendState(&saved_blend_state, saved_blend_factor, &saved_sample_mask);
-        ID3D11DepthStencilState* saved_depth_state = nullptr;
-        UINT saved_stencil_reference = 0u;
-        context->OMGetDepthStencilState(&saved_depth_state, &saved_stencil_reference);
-        context->OMSetRenderTargets(1u, &state.water_wave_normal_rtv, dsv);
-        context->OMSetBlendState(nullptr, blend_zero, 0xFFFFFFFFu);
-        context->OMSetDepthStencilState(
-            internal::g_render.depth_inverted ? state.water_wave_depth_ge : state.water_wave_depth_le, 0u);
-        context->PSSetShader(state.water_wave_normal_ps, nullptr, 0u);
-        context->DrawIndexedInstanced(call.count, call.instance_count, call.first,
-                                      static_cast<INT>(call.vertex_offset), call.first_instance);
-        context->PSSetShader(saved_ps, saved_class_instances.data(), saved_class_instance_count);
-        context->OMSetRenderTargets(static_cast<UINT>(rtvs.size()), rtvs.data(), dsv);
-        context->OMSetBlendState(saved_blend_state, saved_blend_factor, saved_sample_mask);
-        context->OMSetDepthStencilState(saved_depth_state, saved_stencil_reference);
-        if (saved_ps != nullptr) saved_ps->Release();
-        for (auto* instance : saved_class_instances) {
-          if (instance != nullptr) instance->Release();
-        }
-        if (saved_blend_state != nullptr) saved_blend_state->Release();
-        if (saved_depth_state != nullptr) saved_depth_state->Release();
-        state.water_wave_draws += 1u;
+      } else if (state.water_wave_draws == 0u) {
+        state.water_wave_reason = std::format("size_{}x{}_fmt{}", rtv0_desc.Width, rtv0_desc.Height,
+                                              static_cast<uint32_t>(rtv0_desc.Format));
       }
     }
   }
@@ -8111,6 +8136,7 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.refl_water_hook = state.water_hook;
   g_runtime_stats.refl_water_reason = state.water_reason;
   g_runtime_stats.water_wave_draws = state.water_wave_draws;
+  g_runtime_stats.water_wave_reason = state.water_wave_reason;
   g_runtime_stats.refl_cache_on = state.refl_cache_buffer != nullptr;
   g_runtime_stats.refl_cache_entries = state.refl_cache_entries;
   g_runtime_stats.refl_cache_captured = state.refl_cache_frame == state.frame_index;
