@@ -39,8 +39,8 @@ struct OptMaskParams {
   float shadow_pcss_jitter_enabled = 0.f;
   float shadow_isfast_enabled = 0.f;
   float shadow_isfast_texture_loaded = 0.f;
-  float shadow_isfast_spatial_scale = 1.f;
-  float shadow_isfast_temporal_speed = 1.f;
+  float shadow_isfast_jitter_amount = 0.f;
+  float shadow_isfast_jitter_speed = 1.f;
   float shadow_isfast_seed_offset = 0.f;
   float cs_noise_frame = -1.f;
 };
@@ -257,8 +257,8 @@ inline bool OnLightingDraw(reshade::api::command_list* cmd_list, ShaderInjectDat
       .shadow_pcss_jitter_enabled = data->shadow_pcss_jitter_enabled,
       .shadow_isfast_enabled = data->shadow_isfast_enabled,
       .shadow_isfast_texture_loaded = (isfast_srv != nullptr) ? data->shadow_isfast_texture_loaded : 0.f,
-      .shadow_isfast_spatial_scale = data->shadow_isfast_spatial_scale,
-      .shadow_isfast_temporal_speed = data->shadow_isfast_temporal_speed,
+      .shadow_isfast_jitter_amount = data->shadow_isfast_jitter_amount,
+      .shadow_isfast_jitter_speed = data->shadow_isfast_jitter_speed,
       .shadow_isfast_seed_offset = data->shadow_isfast_seed_offset,
       .cs_noise_frame = data->cs_noise_frame,
   };

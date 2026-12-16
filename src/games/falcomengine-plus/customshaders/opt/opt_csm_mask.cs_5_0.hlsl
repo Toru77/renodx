@@ -1,6 +1,6 @@
 // falcomengine-plus Engine Fix C: half-res tiled directional shadow mask for Kai 0x430ED091.
 // One thread per half-res texel samples the full-res depth/normal, picks one cascade with IGN dither, runs a
-// 16-tap blocker search plus 16-tap PCF with one sincos rotation, and writes R8_UNORM sun visibility.
+// 32-tap blocker search plus 32-tap PCF with one sincos rotation, and writes R8_UNORM sun visibility.
 
 cbuffer cb_scene : register(b0)
 {
@@ -23,8 +23,8 @@ cbuffer cb_opt_mask : register(b1)
   float shadow_pcss_jitter_enabled : packoffset(c1.y);
   float shadow_isfast_enabled : packoffset(c1.z);
   float shadow_isfast_texture_loaded : packoffset(c1.w);
-  float shadow_isfast_spatial_scale : packoffset(c2);
-  float shadow_isfast_temporal_speed : packoffset(c2.y);
+  float shadow_isfast_jitter_amount : packoffset(c2);
+  float shadow_isfast_jitter_speed : packoffset(c2.y);
   float shadow_isfast_seed_offset : packoffset(c2.z);
   float cs_noise_frame : packoffset(c2.w);
 };
@@ -39,23 +39,39 @@ SamplerComparisonState SmplShadow_s : register(s2);
 
 RWTexture2D<unorm float> halfMaskOut : register(u0);
 
-static const float2 kVogel16[16] = {
-    float2(0.176776695, 0.000000000),
-    float2(-0.225772188, 0.206825818),
-    float2(0.034558052, -0.393771179),
-    float2(0.284571220, 0.371172764),
-    float2(-0.522223187, -0.092373929),
-    float2(0.494695392, -0.314684715),
-    float2(-0.165465927, 0.615525001),
-    float2(-0.315561468, -0.607594404),
-    float2(0.684642162, 0.250030219),
-    float2(-0.712256086, 0.294008958),
-    float2(0.343354499, -0.733728620),
-    float2(0.253730241, 0.808931990),
-    float2(-0.764745892, -0.443185876),
-    float2(0.897133984, -0.197232390),
-    float2(-0.547506905, 0.778772232),
-    float2(-0.126486773, -0.976089697),
+static const float2 kVogel32[32] = {
+    float2(0.125000000, 0.000000000),
+    float2(-0.159645045, 0.146247939),
+    float2(0.024436233, -0.278438271),
+    float2(0.201222239, 0.262458779),
+    float2(-0.369267557, -0.065318232),
+    float2(0.349802466, -0.222515695),
+    float2(-0.117002080, 0.435241902),
+    float2(-0.223135653, -0.429634124),
+    float2(0.484115115, 0.176798065),
+    float2(-0.503641109, 0.207895727),
+    float2(0.242788296, -0.518824482),
+    float2(0.179414372, 0.572001296),
+    float2(-0.540757005, -0.313379740),
+    float2(0.634369524, -0.139464358),
+    float2(-0.387145847, 0.550675125),
+    float2(-0.089439652, -0.690199644),
+    float2(0.549071755, 0.462758261),
+    float2(-0.738878471, 0.030554941),
+    float2(0.538955128, -0.536332332),
+    float2(-0.036058190, 0.779791515),
+    float2(-0.512817529, -0.614526796),
+    float2(0.812359593, 0.109301839),
+    float2(-0.688310643, 0.478908612),
+    float2(0.188086063, -0.836061381),
+    float2(0.435033261, 0.759191058),
+    float2(-0.850448409, -0.271316244),
+    float2(0.826102404, -0.381680257),
+    float2(-0.357888208, 0.855155559),
+    float2(-0.319407328, -0.888033760),
+    float2(0.849908632, 0.446688166),
+    float2(-0.944034648, 0.248844495),
+    float2(0.536595815, -0.834529766),
 };
 
 [numthreads(8, 8, 1)]
@@ -85,19 +101,42 @@ void main(uint3 dtid : SV_DispatchThreadID)
   const float3 world_pos = world_h.xyz / world_h.w;
   const float3 camera = float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32);
   const float dist = length(world_pos - camera);
-  const float ign = frac(52.9829189 * frac(dot(float2(dtid.xy), float2(0.06711056, 0.00583715))));
+  const float2 pixel_dtid = float2(dtid.xy);
+  const float ign_static = frac(52.9829189 * frac(dot(pixel_dtid, float2(0.06711056, 0.00583715))));
+  const uint jitter_frame =
+      (uint)max(sceneTime_g * max(shadow_isfast_jitter_speed, 0.0), 0.0) % 64u;
+  const float ign_temporal = frac(52.9829189 * frac(dot(
+      pixel_dtid + 5.588238 * (float)jitter_frame, float2(0.06711056, 0.00583715))));
+  const float ign_phase = lerp(ign_static, ign_temporal, saturate(shadow_isfast_jitter_amount));
+
+  float2 isfast_sample = float2(0.0, 0.0);
+  bool isfast_active = false;
+  if (shadow_pcss_jitter_enabled >= 0.5 && shadow_isfast_enabled >= 0.5
+      && shadow_isfast_texture_loaded >= 0.5) {
+    uint isfast_w, isfast_h, isfast_d;
+    isfast_noise.GetDimensions(isfast_w, isfast_h, isfast_d);
+    if (isfast_w > 0u && isfast_d > 0u) {
+      const uint isfast_frame = (uint)max(sceneTime_g * 60.0, 0.0) % 64u;
+      const float3 uvw = float3(
+          frac((pixel_dtid + 0.5) / (float)isfast_w),
+          ((float)(isfast_frame % isfast_d) + 0.5) / (float)isfast_d);
+      isfast_sample = isfast_noise.SampleLevel(samPoint_s, uvw, 0);
+      isfast_active = true;
+    }
+  }
+  const float cascade_dither = isfast_active ? isfast_sample.y : ign_phase;
 
   uint cascade = 0u;
   if (dist > shadowSplitDistance_g.y) {
     cascade = 2u;
   } else if (dist > shadowSplitDistance_g.y - 5.0) {
     const float blend = (dist - (shadowSplitDistance_g.y - 5.0)) * 0.2;
-    cascade = (ign < blend) ? 2u : 1u;
+    cascade = (cascade_dither < blend) ? 2u : 1u;
   } else if (dist > shadowSplitDistance_g.x) {
     cascade = 1u;
   } else if (dist > shadowSplitDistance_g.x - 5.0) {
     const float blend = (dist - (shadowSplitDistance_g.x - 5.0)) * 0.2;
-    cascade = (ign < blend) ? 1u : 0u;
+    cascade = (cascade_dither < blend) ? 1u : 0u;
   }
 
   const float3 shadow_w = float3(dot(float4(world_pos, 1.0), shadowMtx_g[cascade]._m00_m10_m20_m30),
@@ -115,19 +154,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
   const float2 base_scale = float2(0.00124999997, 0.000624999986) * (30.0 / split);
   const float2 blocker_radius = base_scale * (shadow_pos.z - 6.0) / shadow_pos.z;
 
-  float jitter_angle = 6.28318548 * ign;
-  if (shadow_pcss_jitter_enabled >= 0.5 && shadow_isfast_enabled >= 0.5
-      && shadow_isfast_texture_loaded >= 0.5) {
-    uint isfast_w, isfast_h, isfast_d;
-    isfast_noise.GetDimensions(isfast_w, isfast_h, isfast_d);
-    if (isfast_w > 0u && isfast_d > 0u) {
-      const uint isfast_frame = (uint)max(sceneTime_g * 60.0, 0.0) % 64u;
-      const float3 uvw = float3(
-          frac((float2(full_px) + 0.5) / (float)isfast_w),
-          ((float)(isfast_frame % isfast_d) + 0.5) / (float)isfast_d);
-      const float2 isfast_sample = isfast_noise.SampleLevel(samPoint_s, uvw, 0);
-      jitter_angle = isfast_sample.x * 6.28318548;
-    }
+  float jitter_angle = 6.28318548 * (shadow_pcss_jitter_enabled >= 0.5 ? ign_phase : ign_static);
+  if (isfast_active) {
+    jitter_angle = isfast_sample.x * 6.28318548;
   }
   float jitter_sin, jitter_cos;
   sincos(jitter_angle, jitter_sin, jitter_cos);
@@ -137,8 +166,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
   float blocker_sum = 0.0;
   uint blocker_count = 0u;
   [unroll]
-  for (uint i = 0u; i < 16u; ++i) {
-    const float2 offset = mul(rot, kVogel16[i]) * blocker_radius;
+  for (uint i = 0u; i < 32u; ++i) {
+    const float2 offset = mul(rot, kVogel32[i]) * blocker_radius;
     const float sample_z = shadowMaps.SampleLevel(SmplMirror_s, float3(shadow_pos.xy + offset, slice), 0).x;
     if (sample_z < shadow_pos.z) {
       blocker_sum += sample_z;
@@ -156,12 +185,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
         max(1.0 / float2(shadow_w_px, shadow_h_px), softness * base_scale);
     float filter_sum = 0.0;
     [unroll]
-    for (uint j = 0u; j < 16u; ++j) {
-      const float2 offset = mul(rot, kVogel16[j]) * filter_radius;
+    for (uint j = 0u; j < 32u; ++j) {
+      const float2 offset = mul(rot, kVogel32[j]) * filter_radius;
       filter_sum += shadowMaps.SampleCmpLevelZero(SmplShadow_s, float3(shadow_pos.xy + offset, slice),
                                                   shadow_pos.z).x;
     }
-    visibility = filter_sum * (1.0 / 16.0);
+    visibility = filter_sum * (1.0 / 32.0);
   }
 
   if (dist > shadowSplitDistance_g.y - 5.0) {

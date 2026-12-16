@@ -1,6 +1,6 @@
 // falcomengine-plus Engine Fix C: depth + spherical-normal bilateral upsample of the half-res shadow mask.
-// One thread per full-res pixel reconstructs the half-res texel coverage, weights four neighbouring mask texels by
-// bilinear footprint, linear view depth and world-normal agreement, and falls back to the nearest-depth tap.
+// One thread per full-res pixel weights a 3x3 half-res mask neighbourhood by spatial Gaussian, linear view depth
+// and spherical-normal agreement, and falls back to the nearest-depth tap.
 
 #include "../../include/mrt_normal.hlsli"
 
@@ -72,8 +72,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
   const float2 hpos = float2(px) * 0.5;
   const int2 hbase = int2(floor(hpos));
-  const float2 hfrac = hpos - float2(hbase);
-  const float depth_sigma = max(0.05 * abs(z0), 0.02);
+  const float depth_sigma = max(0.035 * abs(z0), 0.015);
   const int2 half_limit = int2(half_size) - 1;
 
   float sum_val = 0.0;
@@ -81,13 +80,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
   float best_val = 1.0;
   float best_dz = 1.0e30;
   [unroll]
-  for (int oy = 0; oy < 2; ++oy) {
+  for (int oy = -1; oy <= 1; ++oy) {
     [unroll]
-    for (int ox = 0; ox < 2; ++ox) {
-      const float bilinear =
-          ((ox == 0 ? (1.0 - hfrac.x) : hfrac.x) * (oy == 0 ? (1.0 - hfrac.y) : hfrac.y));
+    for (int ox = -1; ox <= 1; ++ox) {
       const int2 q = clamp(hbase + int2(ox, oy), int2(0, 0), half_limit);
       const float hval = halfMaskTex.Load(int3(q, 0)).x;
+      const float2 delta = float2(q) - hpos;
+      const float spatial_w = exp(-dot(delta, delta) / (2.0 * 0.85 * 0.85));
 
       const uint2 tap_full = min((uint2)q * 2u, full_size - 1u);
       const float2 tap_uv_vp = (float2(tap_full) + 0.5) * invVPSize_g;
@@ -100,8 +99,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
       const float dz = abs(tap_z - z0);
       const float depth_w = (tap_depth > 0.0) ? exp(-dz / depth_sigma) : 0.0;
-      const float normal_w = pow(saturate(dot(tap_n, n0)), 8.0);
-      const float weight = bilinear * depth_w * normal_w;
+      const float normal_w = pow(saturate(dot(tap_n, n0)), 12.0);
+      const float weight = spatial_w * depth_w * normal_w;
       if (dz < best_dz) {
         best_dz = dz;
         best_val = hval;
