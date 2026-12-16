@@ -23,7 +23,8 @@
 //
 // Inputs: t0 water SSR layer depth, t1 water SSR layer mrt0 (normal + water mask), t2 water roughness source (Kai mrt1,
 // Sora 1st mrt2; unused by Sora 2nd), t3 depth pyramid, t4 scene colour (or Kai's own water SSR colour texture, M3.24n),
-// t5 motion, t7 resolved sky, t8 the lighting draw's environment cube (optional, last miss fallback), t9 IS-FAST noise,
+// t5 motion, t6 Kai's reissued Pass-1 wave normal (M3.24p, optional; refl_cache.w is the blend strength), t7 resolved
+// sky, t8 the lighting draw's environment cube (optional, last miss fallback), t9 IS-FAST noise,
 // t16 the world-space hash cache entries (optional), t17 the front reflection probe's depth cube, t18 its colour cube,
 // b0 cb_scene, b9 WrvProbe, b10 WrvReflection (refl_trace.x occluded hits mode, refl_trace.y water occluded fill mode
 // 0/1/2, refl_trace.z intensity, refl_trace.w roughness mode, refl_fallback.z custom roughness, refl_apply.w confidence,
@@ -48,6 +49,7 @@ Texture2D<uint4> g_water_mrt1 : register(t2);
 Texture2D<float> g_hiz : register(t3);
 Texture2D<float4> g_scene : register(t4);
 Texture2D<float4> g_motion : register(t5);
+Texture2D<float4> g_water_wave_normal : register(t6);
 Texture2D<float4> g_sky : register(t7);
 TextureCube<float4> g_env_cube : register(t8);
 Texture3D<float2> g_isfast_noise : register(t9);
@@ -137,7 +139,15 @@ void main(uint2 p : SV_DispatchThreadID)
 
   const float4 world_h = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0), viewProjInv_g);
   const float3 position = world_h.xyz / max(world_h.w, 1e-6);
-  const float3 normal = DecodeFalcomMrtNormalAsGame(mrt0.xy);
+  float3 normal = DecodeFalcomMrtNormalAsGame(mrt0.xy);
+  // M3.24p: blend Kai's procedural pass-1 water wave normal into the flat G-buffer normal so the reflection bends with
+  // the game water's waves. The reissue clears alpha to 0 where no wave pixel was drawn, so only live texels apply.
+  if (refl_cache.w > 0.0) {
+    const float4 wave_n = g_water_wave_normal.Load(int3(p, 0));
+    if (wave_n.w > 0.5 && dot(wave_n.xyz, wave_n.xyz) > 1e-6) {
+      normal = normalize(lerp(normal, normalize(wave_n.xyz), saturate(refl_cache.w)));
+    }
+  }
   const float3 camera = float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32);
   const float3 view_dir = normalize(position - camera);
   const float3 reflection_dir = reflect(view_dir, normal);

@@ -21718,6 +21718,22 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       },
   });
   settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflWaterWaveStrength",
+      .binding = &falcom_wrv::g_refl_water_wave_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Water Wave Strength",
+      .section = "WRV Reflections",
+      .tooltip = "Blends Kai's procedural water wave normal into the WRV water reflection trace (0 = flat, 1 = full game "
+                 "waves). Kai only.",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_water_row_enabled]() {
+        return wrv_visible() && wrv_water_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflWaterOccludedFill",
       .binding = &falcom_wrv::g_refl_water_occluded_fill,
       .value_type = renodx::utils::settings::SettingValueType::INTEGER,

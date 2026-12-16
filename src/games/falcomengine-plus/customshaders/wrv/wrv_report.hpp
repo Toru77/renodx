@@ -144,6 +144,9 @@ struct PixelShaderInfo {
   bool alpha_tested = false;
   // Forward-lit character/glass/transparent PS: excluded from G-buffer static voxel capture.
   bool non_static_caster = false;
+  // M3.24p: a Kai forward water PS whose Pass 1 draw can be reissued for the procedural wave normal, detected from its
+  // own DXBC reflection with no hardcoded shader hash.
+  bool water_wave_compatible = false;
 };
 
 struct ShaderCache {
@@ -1313,6 +1316,7 @@ inline void PublishSnapshot() {
     census.wrv_refl_water_history_valid = g_runtime_stats.refl_water_history_valid;
     census.wrv_refl_water_hook = g_runtime_stats.refl_water_hook;
     census.wrv_refl_water_reason = g_runtime_stats.refl_water_reason;
+    census.wrv_water_wave_draws = g_runtime_stats.water_wave_draws;
     census.wrv_refl_cache_on = g_runtime_stats.refl_cache_on;
     census.wrv_refl_cache_entries = g_runtime_stats.refl_cache_entries;
     census.wrv_refl_cache_captured = g_runtime_stats.refl_cache_captured;
@@ -1459,6 +1463,17 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
           pixel.non_static_caster = (static_cast<uint32_t>(kai_flag) & 0x100u) != 0u;
         }
       }
+      // M3.24p: Kai forward water Pass 1 binds cb_local at b5 and the wave parameters and textures its PS can read, with
+      // the forward vertex shader's first six outputs in its input signature.
+      pixel.water_wave_compatible =
+          reflection.FindResource(dxbc::kInputTexture, 22u) != nullptr
+          && reflection.FindResource(dxbc::kInputTexture, 23u) != nullptr
+          && reflection.FindResource(dxbc::kInputTexture, 24u) != nullptr
+          && reflection.FindResource(dxbc::kInputCBuffer, 5u) != nullptr
+          && reflection.UsesVariable("waveFreq_g") && reflection.UsesVariable("waveScale_g")
+          && reflection.HasInput("NORMAL", 0u) && reflection.HasInput("TANGENT", 0u)
+          && reflection.HasInput("BINORMAL", 0u) && reflection.HasInput("TEXCOORD", 0u)
+          && reflection.HasInput("TEXCOORD", 1u);
       const std::unique_lock lock(internal::g_shaders.mutex);
       internal::g_shaders.pixel.insert_or_assign(info->pipeline.handle, pixel);
       continue;
@@ -1920,7 +1935,7 @@ inline void CopyReportToClipboard(const char* game) {
                         "variance_threshold={:.4f}\n"
                         "  water={} apply={} bound={} hook={} reason={} intensity={:.2f} roughness={} value={:.3f} "
                         "confidence={:.2f} occluded_fill={} temporal={:.2f} history={} colour={} edge_fade={} "
-                        "insert={}\n"
+                        "insert={} waves={:.2f}/{}\n"
                         "  cache={} entries={} captured={} reason={} vram_mb={:.2f}\n",
                         census.wrv_refl_active ? "on" : "off", census.wrv_refl_bound ? "yes" : "no",
                         census.wrv_refl_temporal_active ? "yes" : "no", refl_trace, census.wrv_refl_env_face,
@@ -1946,7 +1961,8 @@ inline void CopyReportToClipboard(const char* game) {
                         census.wrv_refl_water_reason.c_str(), g_refl_water_intensity, refl_water_roughness,
                         g_refl_water_roughness_value, g_refl_water_confidence, refl_water_occluded_fill,
                         g_refl_water_temporal, census.wrv_refl_water_history_valid ? "valid" : "reset",
-                        refl_water_colour, refl_water_edge_fade, refl_water_insert,
+                        refl_water_colour, refl_water_edge_fade, refl_water_insert, g_refl_water_wave_strength,
+                        census.wrv_water_wave_draws,
                         census.wrv_refl_cache_on ? "on" : "off", census.wrv_refl_cache_entries,
                         census.wrv_refl_cache_captured ? "yes" : "no", census.wrv_refl_cache_reason.c_str(),
                         static_cast<double>(census.wrv_refl_cache_bytes) / (1024.0 * 1024.0));

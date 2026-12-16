@@ -196,7 +196,7 @@ struct alignas(16) WrvReflectionCb {
   float denoiser[4];      // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w SSR
                           // roughness blur
   float variance[4];      // x threshold, y variance-guided rays enabled, z previous variance mask valid, w unused
-  float cache[4];         // x world cache bound, y strength, z tolerance, w unused
+  float cache[4];         // x world cache bound, y strength, z tolerance, w water wave strength (0 unbound/off)
   uint32_t world_cache[4]; // x entry count, y frame index (compared against each entry's last-write frame)
 };
 static_assert(sizeof(WrvReflectionCb) == 256u, "WrvReflectionCb mirrors cbuffer WrvReflection at b10");
@@ -347,6 +347,8 @@ inline float g_refl_water_temporal = 0.85f;
 inline float g_refl_water_colour_source = 1.f;
 inline float g_refl_water_edge_fade = 1.f;
 inline float g_refl_water_insert = 1.f;
+// M3.24p: blends Kai's procedural water wave normal into the WRV water reflection trace (0 flat, 1 full game waves).
+inline float g_refl_water_wave_strength = 1.f;
 // M3.22 reflection probe: a camera-anchored depth cube of the static scene, captured by replaying the game's draws through
 // the voxelizer's geometry shader. Range is the cube's radius in meters; reanchor is how far the camera may travel from the
 // front probe's centre before a new cube is filled. Resolution is a 256/512/1024 texel index. M3.23 traces it for
@@ -1037,6 +1039,8 @@ struct WrvRuntimeStats {
   bool refl_water_history_valid = false;
   std::string refl_water_hook = "none";
   std::string refl_water_reason = "none";
+  // M3.24p: how many Kai forward water Pass-1 draws were reissued for the wave normal this frame.
+  uint32_t water_wave_draws = 0u;
   // M3.21: the reflection world cache, its entry count, whether it captured this frame, why it did not and its footprint.
   bool refl_cache_on = false;
   uint32_t refl_cache_entries = 0u;
@@ -1199,6 +1203,7 @@ struct WrvM0Census {
   bool wrv_refl_water_history_valid = false;
   std::string wrv_refl_water_hook = "none";
   std::string wrv_refl_water_reason = "none";
+  uint32_t wrv_water_wave_draws = 0u;
   // M3.21 reflection world cache, published once per present.
   bool wrv_refl_cache_on = false;
   uint32_t wrv_refl_cache_entries = 0u;

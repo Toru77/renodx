@@ -34,7 +34,7 @@ cbuffer WrvReflection : register(b10)
   float4 refl_denoiser; // x mode (0 Simple, 1 DNSR, 2 Off), y spatial radius, z hit-distance reprojection, w SSR
                         // roughness blur
   float4 refl_variance; // x threshold, y variance-guided rays enabled, z previous variance mask valid, w motion bound
-  float4 refl_cache;    // x world cache bound, y strength, z tolerance, w unused
+  float4 refl_cache;    // x world cache bound, y strength, z tolerance, w water wave strength (0 unbound/off)
   uint4 refl_world_cache; // x entry count, y frame index (compared against each entry's last-write frame)
 };
 
