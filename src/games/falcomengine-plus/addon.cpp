@@ -67,6 +67,7 @@
 #include "./falcom_opt/opt_report.hpp"
 #include "./falcom_opt/opt_hardware_copies.hpp"
 #include "./falcom_opt/opt_timer.hpp"
+#include "./falcom_opt/opt_shadow_raster.hpp"
 
 namespace {
 
@@ -18078,6 +18079,13 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::hw_copies::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::destroy_resource>(falcom_opt::hw_copies::OnDestroyResource);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::hw_copies::OnPresent);
+  reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::shadow_raster::OnBindPipeline);
+  reshade::register_event<reshade::addon_event::draw>(falcom_opt::shadow_raster::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_raster::OnDrawIndexed);
+  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::shadow_raster::OnDrawOrDispatchIndirect);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
+  reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::timer::OnDestroyDevice);
@@ -19447,6 +19455,21 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
                  "depth-only pixel shaders.",
       .labels = {"Off", "On"},
       .on_change = []() { falcom_opt::hw_copies::SyncEnabled(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "OptShadowRaster",
+      .binding = &falcom_opt::shadow_raster::g_mode_setting,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 2.f,
+      .label = "Shadow Depth-Only Raster",
+      .section = "Optimizations",
+      .tooltip = "Non-hash-based: unbinds unused 4096x4096 R8_UNORM shadow RTVs on all shadow casters, and in "
+                 "Depth-Only mode sets PS=NULL on zero-texture dither-only casters (2x-4x hardware Z-only rate) "
+                 "while keeping alpha-tested foliage intact.",
+      .labels = {"Off", "Strip Dummy RTV", "Depth-Only (PS=NULL)"},
+      .min = 0.f,
+      .max = 2.f,
+      .on_change = []() { falcom_opt::shadow_raster::SyncMode(); },
   });
   settings.push_back(new renodx::utils::settings::Setting{
       .key = "OptDebugLog",
@@ -21860,6 +21883,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   // WRV M0: classify vertex/pixel shaders once at creation so the draw census is a table lookup.
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_wrv::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::hw_copies::OnInitPipeline);
+  renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::shadow_raster::OnInitPipeline);
   // A74 M1.6: utils::pipeline only accepts callbacks once mods::shader::Use has attached it.
   if (falcom_world::g_state.supported && (falcom_world::HookOffMask() & 128u) == 0u) {
     renodx::utils::pipeline::RegisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
@@ -21925,6 +21949,13 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::hw_copies::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::destroy_resource>(falcom_opt::hw_copies::OnDestroyResource);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::hw_copies::OnPresent);
+  reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::shadow_raster::OnBindPipeline);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::shadow_raster::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_raster::OnDrawIndexed);
+  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::shadow_raster::OnDrawOrDispatchIndirect);
+  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::timer::OnDestroyDevice);
@@ -21954,6 +21985,7 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_extended_shadows::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_wrv::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::hw_copies::OnInitPipeline);
+  renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::shadow_raster::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
   renodx::utils::command_action::Unregister(falcom_world::rt12::ForwardEnvDrawCallback{});
   renodx::mods::shader::Use(DLL_PROCESS_DETACH, custom_shaders, &shader_injection);
