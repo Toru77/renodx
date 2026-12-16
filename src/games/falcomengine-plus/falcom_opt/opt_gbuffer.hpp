@@ -21,6 +21,7 @@
 #include "../world/contract/dxbc_reflect.hpp"
 #include "../world/contract/shader_contract.hpp"
 #include "./opt_report.hpp"
+#include "./opt_state_cache.hpp"
 
 namespace falcom_opt::gbuffer {
 
@@ -271,23 +272,29 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11) return false;
   auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(native_key));  // NOLINT(performance-no-int-to-ptr)
   if (ctx == nullptr) return false;
-  ID3D11RenderTargetView* rtvs[4] = {};
-  ID3D11DepthStencilView* dsv = nullptr;
-  ctx->OMGetRenderTargets(4u, rtvs, &dsv);
-  uint32_t rtv_count = 0u;
-  for (auto* rtv : rtvs) {
-    if (rtv != nullptr) {
-      rtv_count += 1u;
+  falcom_opt::state_cache::TargetState target_state{};
+  bool gbuffer_target = false;
+  if (falcom_opt::state_cache::GetTargetState(native_key, &target_state) && target_state.valid_om) {
+    gbuffer_target = target_state.rtv_count >= 3u && target_state.dsv_handle != 0u;
+  } else {
+    ID3D11RenderTargetView* rtvs[4] = {};
+    ID3D11DepthStencilView* dsv = nullptr;
+    ctx->OMGetRenderTargets(4u, rtvs, &dsv);
+    uint32_t rtv_count = 0u;
+    for (auto* rtv : rtvs) {
+      if (rtv != nullptr) {
+        rtv_count += 1u;
+      }
     }
-  }
-  const bool gbuffer_target = rtv_count >= 3u && dsv != nullptr;
-  for (auto* rtv : rtvs) {
-    if (rtv != nullptr) {
-      rtv->Release();
+    gbuffer_target = rtv_count >= 3u && dsv != nullptr;
+    for (auto* rtv : rtvs) {
+      if (rtv != nullptr) {
+        rtv->Release();
+      }
     }
-  }
-  if (dsv != nullptr) {
-    dsv->Release();
+    if (dsv != nullptr) {
+      dsv->Release();
+    }
   }
   if (!gbuffer_target) return false;
   ID3D11PixelShader* companion = ResolveEarlyZCompanion(device, active.ps_pipeline);
@@ -330,23 +337,29 @@ inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* cmd_list, resha
   if (ctx == nullptr) return false;
   auto* native_buffer = reinterpret_cast<ID3D11Buffer*>(static_cast<uintptr_t>(buffer.handle));  // NOLINT(performance-no-int-to-ptr)
   if (native_buffer == nullptr) return false;
-  ID3D11RenderTargetView* rtvs[4] = {};
-  ID3D11DepthStencilView* dsv = nullptr;
-  ctx->OMGetRenderTargets(4u, rtvs, &dsv);
-  uint32_t rtv_count = 0u;
-  for (auto* rtv : rtvs) {
-    if (rtv != nullptr) {
-      rtv_count += 1u;
+  falcom_opt::state_cache::TargetState target_state{};
+  bool gbuffer_target = false;
+  if (falcom_opt::state_cache::GetTargetState(native_key, &target_state) && target_state.valid_om) {
+    gbuffer_target = target_state.rtv_count >= 3u && target_state.dsv_handle != 0u;
+  } else {
+    ID3D11RenderTargetView* rtvs[4] = {};
+    ID3D11DepthStencilView* dsv = nullptr;
+    ctx->OMGetRenderTargets(4u, rtvs, &dsv);
+    uint32_t rtv_count = 0u;
+    for (auto* rtv : rtvs) {
+      if (rtv != nullptr) {
+        rtv_count += 1u;
+      }
     }
-  }
-  const bool gbuffer_target = rtv_count >= 3u && dsv != nullptr;
-  for (auto* rtv : rtvs) {
-    if (rtv != nullptr) {
-      rtv->Release();
+    gbuffer_target = rtv_count >= 3u && dsv != nullptr;
+    for (auto* rtv : rtvs) {
+      if (rtv != nullptr) {
+        rtv->Release();
+      }
     }
-  }
-  if (dsv != nullptr) {
-    dsv->Release();
+    if (dsv != nullptr) {
+      dsv->Release();
+    }
   }
   if (!gbuffer_target) return false;
   ID3D11PixelShader* companion = ResolveEarlyZCompanion(device, active.ps_pipeline);
