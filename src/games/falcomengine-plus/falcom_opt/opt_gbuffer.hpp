@@ -100,6 +100,7 @@ struct PredicateSlot {
   bool creating = false;
   bool failed = false;
   uint64_t last_frame = std::numeric_limits<uint64_t>::max();
+  bool has_query_result = false;
   uint64_t key_hash = 0u;
 };
 
@@ -119,9 +120,10 @@ struct GbufferState {
   FrameCounters last_frame;
   uint64_t frame_index = 0u;
   bool camera_probed = false;
+  bool last_camera_valid = false;
   uint32_t camera_refresh_frames = 0u;
-  bool has_prev_view_proj = false;
-  std::array<float, 16> prev_view_proj = {};
+  bool has_prev_view = false;
+  std::array<float, 16> prev_view = {};
 };
 
 inline GbufferState g_state;
@@ -472,7 +474,7 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
       probe_camera = !g_state.camera_probed;
     }
     if (probe_camera) {
-      std::array<float, 16> view_proj = {};
+      std::array<float, 16> view_mtx = {};
       bool camera_valid = false;
       ID3D11Buffer* scene_cb = nullptr;
       ctx->VSGetConstantBuffers(0u, 1u, &scene_cb);
@@ -480,7 +482,8 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
         D3D11_BUFFER_DESC cb_desc = {};
         scene_cb->GetDesc(&cb_desc);
         const uint64_t handle = reinterpret_cast<uint64_t>(scene_cb);
-        constexpr size_t VIEW_PROJ_FLOAT_OFFSET = falcom_world::contract::kSceneViewProjOffset / sizeof(float);
+        // cb_scene.view_g starts at offset 0 and has no TAA projection jitter.
+        constexpr size_t VIEW_FLOAT_OFFSET = 0u;
         {
           const std::unique_lock camera_lock(g_camera_state.mutex);
           size_t camera_index = FindCameraBufferLocked(g_camera_state, handle);
@@ -496,8 +499,8 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
             }
           }
           if (camera_index != CAMERA_TRACKED_LIMIT
-              && g_camera_state.content_floats[camera_index] >= VIEW_PROJ_FLOAT_OFFSET + 16u) {
-            std::memcpy(view_proj.data(), g_camera_state.contents[camera_index].data() + VIEW_PROJ_FLOAT_OFFSET,
+              && g_camera_state.content_floats[camera_index] >= VIEW_FLOAT_OFFSET + 16u) {
+            std::memcpy(view_mtx.data(), g_camera_state.contents[camera_index].data() + VIEW_FLOAT_OFFSET,
                         sizeof(float) * 16u);
             camera_valid = true;
           }
@@ -506,16 +509,17 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
       }
       const std::unique_lock lock(g_state.mutex);
       g_state.camera_probed = true;
+      g_state.last_camera_valid = camera_valid;
       if (!camera_valid) {
         g_state.camera_refresh_frames = CAMERA_REFRESH_FRAMES;
       } else {
-        if (!g_state.has_prev_view_proj) {
+        if (!g_state.has_prev_view) {
           g_state.camera_refresh_frames = CAMERA_REFRESH_FRAMES;
         } else {
           float delta = 0.f;
           bool finite = true;
-          for (size_t element = 0u; element < view_proj.size(); ++element) {
-            const float diff = std::abs(view_proj[element] - g_state.prev_view_proj[element]);
+          for (size_t element = 0u; element < view_mtx.size(); ++element) {
+            const float diff = std::abs(view_mtx[element] - g_state.prev_view[element]);
             if (!std::isfinite(diff)) {
               finite = false;
             } else if (diff > delta) {
@@ -526,8 +530,8 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
             g_state.camera_refresh_frames = CAMERA_REFRESH_FRAMES;
           }
         }
-        g_state.prev_view_proj = view_proj;
-        g_state.has_prev_view_proj = true;
+        g_state.prev_view = view_mtx;
+        g_state.has_prev_view = true;
       }
     }
 
@@ -556,20 +560,19 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
         }
       } else {
         auto& slot = it->second;
-        if (!slot.failed && slot.queries[0] != nullptr && slot.queries[1] != nullptr) {
+        if (!slot.failed && slot.queries[0] != nullptr) {
           const uint64_t frame = g_state.frame_index;
-          const uint32_t cur_index = static_cast<uint32_t>(frame & 1u);
-          const uint32_t prev_index = cur_index ^ 1u;
-          const bool has_prev = slot.last_frame != std::numeric_limits<uint64_t>::max()
-              && slot.last_frame + 1u == frame;
           const bool cadence = ((frame + slot.key_hash) % REFRESH_PERIOD) == 0u;
-          const bool refresh = !has_prev || cadence || g_state.camera_refresh_frames > 0u;
-          cur_query = slot.queries[cur_index];
-          prev_query = slot.queries[prev_index];
+          const bool refresh = !slot.has_query_result || cadence || g_state.camera_refresh_frames > 0u;
+          cur_query = slot.queries[0];
+          prev_query = slot.queries[0];
           use_prev = !refresh;
           refreshed = refresh;
           can_predicate = true;
           slot.last_frame = frame;
+          if (refresh) {
+            slot.has_query_result = true;
+          }
         }
       }
     }
@@ -607,14 +610,13 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
           if (created_ok) {
             slot.queries[0] = created_queries[0];
             slot.queries[1] = created_queries[1];
-            const uint64_t frame = g_state.frame_index;
-            const uint32_t cur_index = static_cast<uint32_t>(frame & 1u);
-            cur_query = slot.queries[cur_index];
-            prev_query = slot.queries[cur_index ^ 1u];
+            cur_query = slot.queries[0];
+            prev_query = slot.queries[0];
             use_prev = false;
             refreshed = true;
             can_predicate = true;
-            slot.last_frame = frame;
+            slot.last_frame = g_state.frame_index;
+            slot.has_query_result = true;
             stored = true;
           } else {
             slot.failed = true;
@@ -637,14 +639,16 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
     if (use_prev) {
       ctx->SetPredication(prev_query, FALSE);
       predicated = true;
+    } else {
+      ctx->Begin(cur_query);
     }
-    ctx->Begin(cur_query);
   }
   ctx->DrawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
   if (can_predicate) {
-    ctx->End(cur_query);
     if (use_prev) {
       ctx->SetPredication(nullptr, FALSE);
+    } else {
+      ctx->End(cur_query);
     }
   }
   if (earlyz_bound) {
@@ -739,12 +743,16 @@ inline void OnPresent(reshade::api::command_queue* /*queue*/, reshade::api::swap
   FrameCounters last;
   uint64_t active_keys = 0u;
   uint64_t classified_ps = 0u;
+  bool cam_valid = false;
+  uint32_t cam_refresh = 0u;
   {
     const std::unique_lock lock(g_state.mutex);
     g_state.last_frame = g_state.frame;
     g_state.frame = FrameCounters{};
     g_state.occurrences.clear();
     g_state.camera_probed = false;
+    cam_valid = g_state.last_camera_valid;
+    cam_refresh = g_state.camera_refresh_frames;
     if (g_state.camera_refresh_frames > 0u) {
       g_state.camera_refresh_frames -= 1u;
     }
@@ -784,9 +792,9 @@ inline void OnPresent(reshade::api::command_queue* /*queue*/, reshade::api::swap
   const std::string section = std::format(
       "[gbuffer_opt]\n"
       "gbuffer_earlyz: {} | classified_ps={} | last_frame_draws={}\n"
-      "skinned_predication: {} | active_keys={} | last_frame_predicated={} refreshed={}",
+      "skinned_predication: {} | active_keys={} | last_frame_predicated={} refreshed={} | cam_valid={} cam_refresh={}",
       (earlyz_on ? "on" : "off"), classified_ps, last.earlyz_draws, (pred_on ? "on" : "off"), active_keys,
-      last.predicated, last.refreshed);
+      last.predicated, last.refreshed, (cam_valid ? 1 : 0), cam_refresh);
   const std::unique_lock lock(falcom_opt::g_opt_snapshot.mutex);
   falcom_opt::g_opt_snapshot.gbuffer_opt_section = section;
 }
@@ -820,8 +828,9 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     g_state.last_frame = FrameCounters{};
     g_state.frame_index = 0u;
     g_state.camera_probed = false;
+    g_state.last_camera_valid = false;
     g_state.camera_refresh_frames = 0u;
-    g_state.has_prev_view_proj = false;
+    g_state.has_prev_view = false;
   }
   for (auto* query : queries) {
     if (query != nullptr) {
