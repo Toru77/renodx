@@ -3,21 +3,27 @@
 #include <Windows.h>
 #include <d3d11.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <format>
 #include <shared_mutex>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 #include <include/reshade.hpp>
 
+#include "../../../utils/hash.hpp"
+#include "../../../utils/pipeline.hpp"
 #include "./opt_report.hpp"
 
 namespace falcom_opt::timer {
 
 inline constexpr uint32_t SLOT_COUNT = 4u;
-inline constexpr uint32_t MAX_TRANSITIONS = 32u;
+inline constexpr uint32_t MAX_TRANSITIONS = 256u;
+inline constexpr size_t TOP_OTHER_PASS_COUNT = 15u;
 inline constexpr double EMA_ALPHA = 0.05;
 
 enum class PassBucket : uint8_t {
@@ -32,13 +38,71 @@ enum class PassBucket : uint8_t {
 
 inline constexpr size_t BUCKET_COUNT = static_cast<size_t>(PassBucket::COUNT);
 
+struct ClassifiedPipeline {
+  bool is_compute = false;
+  uint32_t hash = 0u;
+};
+
+struct ActiveShaders {
+  uint32_t ps_hash = 0u;
+  uint32_t cs_hash = 0u;
+};
+
+struct PipelineState {
+  mutable std::shared_mutex mutex;
+  std::unordered_map<uint64_t, ClassifiedPipeline> classified;
+  std::unordered_map<uint64_t, ActiveShaders> active;
+};
+
+inline PipelineState g_pipeline_state;
+
+struct OtherPassEntry {
+  bool is_dispatch = false;
+  uint32_t hash = 0u;
+  uint16_t vp_w = 0u;
+  uint16_t vp_h = 0u;
+  double ms = 0.0;
+  uint32_t spans = 0u;
+};
+
+struct OtherPassKey {
+  uint32_t hash = 0u;
+  uint16_t vp_w = 0u;
+  uint16_t vp_h = 0u;
+  bool is_dispatch = false;
+
+  bool operator==(const OtherPassKey& other) const {
+    return hash == other.hash && vp_w == other.vp_w && vp_h == other.vp_h
+        && is_dispatch == other.is_dispatch;
+  }
+};
+
+struct OtherPassKeyHash {
+  size_t operator()(const OtherPassKey& key) const {
+    uint64_t packed = (static_cast<uint64_t>(key.hash) << 32u)
+        | (static_cast<uint64_t>(key.vp_w) << 16u) | static_cast<uint64_t>(key.vp_h);
+    packed ^= static_cast<uint64_t>(key.is_dispatch) * 0x9E3779B97F4A7C15ull;
+    return static_cast<size_t>(packed ^ (packed >> 32u));
+  }
+};
+
+struct OtherPassStats {
+  double ms = 0.0;
+  uint32_t spans = 0u;
+};
+
 struct FrameSlot {
   ID3D11Query* disjoint = nullptr;
   ID3D11Query* frame_start = nullptr;
   ID3D11Query* frame_end = nullptr;
   std::array<ID3D11Query*, MAX_TRANSITIONS> transition_queries = {};
   std::array<PassBucket, MAX_TRANSITIONS> transition_buckets = {};
+  std::array<uint32_t, MAX_TRANSITIONS> transition_hashes = {};
+  std::array<uint8_t, MAX_TRANSITIONS> transition_is_dispatch = {};
+  std::array<uint16_t, MAX_TRANSITIONS> transition_vp_w = {};
+  std::array<uint16_t, MAX_TRANSITIONS> transition_vp_h = {};
   uint32_t transition_count = 0u;
+  uint32_t transition_overflow = 0u;
   bool pending = false;
 };
 
@@ -50,6 +114,8 @@ struct TimerState {
   bool frame_suppressed = false;
   bool queries_failed = false;
   PassBucket current_bucket = PassBucket::NONE;
+  uint32_t current_shader_hash = 0u;
+  bool current_is_dispatch = false;
   bool has_seen_gbuffer_this_frame = false;
   double frame_gpu_last_ms = 0.0;
   double frame_gpu_avg_ms = 0.0;
@@ -57,6 +123,9 @@ struct TimerState {
   std::array<double, BUCKET_COUNT> bucket_gpu_last_ms = {};
   std::array<double, BUCKET_COUNT> bucket_gpu_avg_ms = {};
   std::array<bool, BUCKET_COUNT> bucket_has_sample = {};
+  std::vector<OtherPassEntry> top_other;
+  uint32_t last_transitions_used = 0u;
+  uint32_t last_transitions_overflow = 0u;
   uint64_t disjoint_skipped = 0u;
   LARGE_INTEGER last_present_qpc = {};
   bool has_last_present = false;
@@ -66,6 +135,55 @@ struct TimerState {
 };
 
 inline TimerState g_state;
+
+inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t subobject_count,
+                           const reshade::api::pipeline_subobject* subobjects) {
+  if (info == nullptr || subobjects == nullptr || info->pipeline.handle == 0u) return;
+  // D3D11 input layouts arrive as pipelines carrying vertex shader bytecode; they are never bound as shaders.
+  for (uint32_t index = 0u; index < subobject_count; ++index) {
+    if (subobjects[index].type == reshade::api::pipeline_subobject_type::input_layout) return;
+  }
+  for (uint32_t index = 0u; index < subobject_count; ++index) {
+    const auto& subobject = subobjects[index];
+    const bool is_pixel = subobject.type == reshade::api::pipeline_subobject_type::pixel_shader;
+    const bool is_compute = subobject.type == reshade::api::pipeline_subobject_type::compute_shader;
+    if ((!is_pixel && !is_compute) || subobject.count == 0u || subobject.data == nullptr) continue;
+    const auto* desc = static_cast<const reshade::api::shader_desc*>(subobject.data);
+    if (desc->code == nullptr || desc->code_size == 0u) continue;
+    const uint32_t shader_hash = renodx::utils::hash::ComputeCRC32(
+        static_cast<const uint8_t*>(desc->code), desc->code_size);
+    const std::unique_lock lock(g_pipeline_state.mutex);
+    g_pipeline_state.classified.insert_or_assign(
+        info->pipeline.handle, ClassifiedPipeline{.is_compute = is_compute, .hash = shader_hash});
+    break;
+  }
+}
+
+inline void OnDestroyPipeline(reshade::api::device* /*device*/, reshade::api::pipeline pipeline) {
+  if (pipeline.handle == 0u) return;
+  const std::unique_lock lock(g_pipeline_state.mutex);
+  g_pipeline_state.classified.erase(pipeline.handle);
+}
+
+inline void OnBindPipeline(reshade::api::command_list* cmd_list, reshade::api::pipeline_stage stages,
+                           reshade::api::pipeline pipeline) {
+  if (cmd_list == nullptr) return;
+  const bool bind_pixel = static_cast<uint32_t>(stages & reshade::api::pipeline_stage::pixel_shader) != 0u;
+  const bool bind_compute = static_cast<uint32_t>(stages & reshade::api::pipeline_stage::compute_shader) != 0u;
+  if (!bind_pixel && !bind_compute) return;
+  const uint64_t native_key = cmd_list->get_native();
+  const std::unique_lock lock(g_pipeline_state.mutex);
+  auto& active = g_pipeline_state.active[native_key];
+  uint32_t shader_hash = 0u;
+  if (pipeline.handle != 0u) {
+    if (const auto it = g_pipeline_state.classified.find(pipeline.handle);
+        it != g_pipeline_state.classified.end()) {
+      shader_hash = it->second.hash;
+    }
+  }
+  if (bind_pixel) active.ps_hash = shader_hash;
+  if (bind_compute) active.cs_hash = shader_hash;
+}
 
 inline void ObservePass(reshade::api::command_list* cmd_list, bool is_dispatch, bool is_indexed, bool is_indirect,
                         uint32_t vertex_count) {
@@ -138,7 +256,10 @@ inline void ObservePass(reshade::api::command_list* cmd_list, bool is_dispatch, 
         return;
       }
       slot.transition_count = 0u;
+      slot.transition_overflow = 0u;
       g_state.current_bucket = PassBucket::NONE;
+      g_state.current_shader_hash = 0u;
+      g_state.current_is_dispatch = false;
       g_state.has_seen_gbuffer_this_frame = false;
       g_state.frame_open = true;
       open_frame = true;
@@ -205,21 +326,65 @@ inline void ObservePass(reshade::api::command_list* cmd_list, bool is_dispatch, 
     }
   }
 
+  const uint64_t native_key = cmd_list->get_native();
+  uint32_t shader_hash = 0u;
+  {
+    const std::shared_lock lock(g_pipeline_state.mutex);
+    if (const auto it = g_pipeline_state.active.find(native_key); it != g_pipeline_state.active.end()) {
+      shader_hash = is_dispatch ? it->second.cs_hash : it->second.ps_hash;
+    }
+  }
+
   ID3D11Query* transition_query = nullptr;
+  bool needs_viewport = false;
+  uint32_t viewport_slot_index = 0u;
+  uint32_t viewport_transition_index = 0u;
   {
     const std::unique_lock lock(g_state.mutex);
     auto& slot = g_state.slots[g_state.write_slot];
     if (bucket == PassBucket::GBUFFER_WORLD || bucket == PassBucket::GBUFFER_SKINNED) {
       g_state.has_seen_gbuffer_this_frame = true;
     }
-    if (bucket != g_state.current_bucket) {
+    const bool transition = bucket != g_state.current_bucket
+        || (bucket == PassBucket::OTHER
+            && (shader_hash != g_state.current_shader_hash || is_dispatch != g_state.current_is_dispatch));
+    if (transition) {
       if (slot.transition_count < MAX_TRANSITIONS) {
-        transition_query = slot.transition_queries[slot.transition_count];
-        slot.transition_buckets[slot.transition_count] = bucket;
+        const uint32_t index = slot.transition_count;
+        transition_query = slot.transition_queries[index];
+        slot.transition_buckets[index] = bucket;
+        slot.transition_hashes[index] = shader_hash;
+        slot.transition_is_dispatch[index] = is_dispatch ? 1u : 0u;
+        slot.transition_vp_w[index] = 0u;
+        slot.transition_vp_h[index] = 0u;
         slot.transition_count += 1u;
+        if (bucket == PassBucket::OTHER && !is_dispatch) {
+          needs_viewport = true;
+          viewport_slot_index = g_state.write_slot;
+          viewport_transition_index = index;
+        }
+      } else {
+        slot.transition_overflow += 1u;
       }
       g_state.current_bucket = bucket;
+      g_state.current_shader_hash = shader_hash;
+      g_state.current_is_dispatch = is_dispatch;
     }
+  }
+  if (needs_viewport) {
+    UINT viewport_count = 1u;
+    D3D11_VIEWPORT viewport = {};
+    ctx->RSGetViewports(&viewport_count, &viewport);
+    uint16_t viewport_width = 0u;
+    uint16_t viewport_height = 0u;
+    if (viewport_count >= 1u && viewport.Width > 0.f && viewport.Height > 0.f) {
+      viewport_width = static_cast<uint16_t>(viewport.Width);
+      viewport_height = static_cast<uint16_t>(viewport.Height);
+    }
+    const std::unique_lock lock(g_state.mutex);
+    auto& slot = g_state.slots[viewport_slot_index];
+    slot.transition_vp_w[viewport_transition_index] = viewport_width;
+    slot.transition_vp_h[viewport_transition_index] = viewport_height;
   }
   if (transition_query != nullptr) ctx->End(transition_query);
 }
@@ -300,9 +465,12 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
         end_query = slot.frame_end;
         disjoint_query = slot.disjoint;
         slot.transition_count = 0u;
+        slot.transition_overflow = 0u;
         slot.pending = true;
         g_state.frame_open = false;
         g_state.current_bucket = PassBucket::NONE;
+        g_state.current_shader_hash = 0u;
+        g_state.current_is_dispatch = false;
         g_state.has_seen_gbuffer_this_frame = false;
         g_state.write_slot = (g_state.write_slot + 1u) % SLOT_COUNT;
         close_frame = true;
@@ -329,6 +497,8 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
       closed_slot = g_state.write_slot;
       g_state.frame_open = false;
       g_state.current_bucket = PassBucket::NONE;
+      g_state.current_shader_hash = 0u;
+      g_state.current_is_dispatch = false;
       g_state.has_seen_gbuffer_this_frame = false;
       close_frame = true;
     }
@@ -361,6 +531,9 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     bool valid = false;
     double frame_gpu_ms = 0.0;
     std::array<double, BUCKET_COUNT> bucket_ms = {};
+    std::vector<OtherPassEntry> top_other;
+    uint32_t transitions_used = 0u;
+    uint32_t transitions_overflow = 0u;
     if (disjoint_result == S_OK && disjoint_data.Disjoint == FALSE && disjoint_data.Frequency > 0u
         && local.frame_start != nullptr && local.frame_end != nullptr) {
       UINT64 start_ts = 0u;
@@ -374,6 +547,8 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
         const uint32_t transition_count = local.transition_count < MAX_TRANSITIONS
             ? local.transition_count
             : MAX_TRANSITIONS;
+        transitions_used = transition_count;
+        transitions_overflow = local.transition_overflow;
         std::array<UINT64, MAX_TRANSITIONS> stamps = {};
         bool transitions_ok = true;
         for (uint32_t i = 0u; i < transition_count; ++i) {
@@ -385,14 +560,40 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
           }
         }
         if (transitions_ok) {
+          std::unordered_map<OtherPassKey, OtherPassStats, OtherPassKeyHash> other_passes;
           for (uint32_t i = 0u; i < transition_count; ++i) {
             const UINT64 next_ts = (i + 1u < transition_count) ? stamps[i + 1u] : end_ts;
             if (next_ts < stamps[i]) continue;
             const PassBucket bucket = local.transition_buckets[i];
             if (bucket == PassBucket::NONE || bucket == PassBucket::COUNT) continue;
-            bucket_ms[static_cast<size_t>(bucket)] += static_cast<double>(next_ts - stamps[i]) * 1000.0
+            const double duration_ms = static_cast<double>(next_ts - stamps[i]) * 1000.0
                 / static_cast<double>(disjoint_data.Frequency);
+            bucket_ms[static_cast<size_t>(bucket)] += duration_ms;
+            if (bucket == PassBucket::OTHER) {
+              auto& aggregate = other_passes[OtherPassKey{
+                  .hash = local.transition_hashes[i],
+                  .vp_w = local.transition_vp_w[i],
+                  .vp_h = local.transition_vp_h[i],
+                  .is_dispatch = local.transition_is_dispatch[i] != 0u,
+              }];
+              aggregate.ms += duration_ms;
+              aggregate.spans += 1u;
+            }
           }
+          top_other.reserve(other_passes.size());
+          for (const auto& [key, aggregate] : other_passes) {
+            top_other.push_back(OtherPassEntry{
+                .is_dispatch = key.is_dispatch,
+                .hash = key.hash,
+                .vp_w = key.vp_w,
+                .vp_h = key.vp_h,
+                .ms = aggregate.ms,
+                .spans = aggregate.spans,
+            });
+          }
+          std::sort(top_other.begin(), top_other.end(),
+                    [](const OtherPassEntry& left, const OtherPassEntry& right) { return left.ms > right.ms; });
+          if (top_other.size() > TOP_OTHER_PASS_COUNT) top_other.resize(TOP_OTHER_PASS_COUNT);
         }
       }
     }
@@ -401,6 +602,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
       auto& slot = g_state.slots[slot_index];
       slot.pending = false;
       slot.transition_count = 0u;
+      slot.transition_overflow = 0u;
       if (valid) {
         g_state.frame_gpu_last_ms = frame_gpu_ms;
         if (g_state.has_gpu_sample) {
@@ -420,6 +622,9 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
             g_state.bucket_has_sample[index] = true;
           }
         }
+        g_state.top_other = top_other;
+        g_state.last_transitions_used = transitions_used;
+        g_state.last_transitions_overflow = transitions_overflow;
       } else {
         g_state.disjoint_skipped += 1u;
       }
@@ -432,6 +637,9 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   double frame_cpu_avg = 0.0;
   std::array<double, BUCKET_COUNT> bucket_last = {};
   std::array<double, BUCKET_COUNT> bucket_avg = {};
+  std::vector<OtherPassEntry> top_other;
+  uint32_t transitions_used = 0u;
+  uint32_t transitions_overflow = 0u;
   uint64_t disjoint_skipped = 0u;
   {
     const std::shared_lock lock(g_state.mutex);
@@ -441,6 +649,9 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     frame_cpu_avg = g_state.frame_cpu_avg_ms;
     bucket_last = g_state.bucket_gpu_last_ms;
     bucket_avg = g_state.bucket_gpu_avg_ms;
+    top_other = g_state.top_other;
+    transitions_used = g_state.last_transitions_used;
+    transitions_overflow = g_state.last_transitions_overflow;
     disjoint_skipped = g_state.disjoint_skipped;
   }
   constexpr size_t SHADOWS_INDEX = static_cast<size_t>(PassBucket::SHADOWS);
@@ -448,7 +659,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   constexpr size_t GBUFFER_SKINNED_INDEX = static_cast<size_t>(PassBucket::GBUFFER_SKINNED);
   constexpr size_t TRANSPARENT_WATER_INDEX = static_cast<size_t>(PassBucket::TRANSPARENT_WATER);
   constexpr size_t OTHER_INDEX = static_cast<size_t>(PassBucket::OTHER);
-  const std::string section = std::format(
+  std::string section = std::format(
       "[timer]\n"
       "frame_gpu_ms: last={:.3f} avg={:.3f}\n"
       "frame_cpu_ms: last={:.3f} avg={:.3f}\n"
@@ -463,6 +674,14 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
       bucket_last[GBUFFER_SKINNED_INDEX], bucket_avg[GBUFFER_SKINNED_INDEX],
       bucket_last[TRANSPARENT_WATER_INDEX], bucket_avg[TRANSPARENT_WATER_INDEX], bucket_last[OTHER_INDEX],
       bucket_avg[OTHER_INDEX], disjoint_skipped);
+  section += std::format("\ntransitions: used={}/{} overflow={}\ntop_other_passes:", transitions_used,
+                         MAX_TRANSITIONS, transitions_overflow);
+  for (size_t index = 0u; index < top_other.size(); ++index) {
+    const auto& entry = top_other[index];
+    section += std::format("\n  {}. {} 0x{:08X} {}x{} : {:.3f} ms ({} spans)", index + 1u,
+                           (entry.is_dispatch ? "CS" : "PS"), entry.hash, entry.vp_w, entry.vp_h, entry.ms,
+                           entry.spans);
+  }
   {
     const std::unique_lock lock(falcom_opt::g_opt_snapshot.mutex);
     falcom_opt::g_opt_snapshot.timer_section = section;
@@ -481,7 +700,12 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     g_state.frame_suppressed = false;
     g_state.queries_failed = false;
     g_state.current_bucket = PassBucket::NONE;
+    g_state.current_shader_hash = 0u;
+    g_state.current_is_dispatch = false;
     g_state.has_seen_gbuffer_this_frame = false;
+    g_state.top_other.clear();
+    g_state.last_transitions_used = 0u;
+    g_state.last_transitions_overflow = 0u;
   }
   for (auto& slot : old_slots) {
     if (slot.disjoint != nullptr) slot.disjoint->Release();

@@ -18069,6 +18069,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
       falcom_opt::timer::OnDrawOrDispatchIndirect);
   reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::timer::OnDispatch);
+  reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::timer::OnBindPipeline);
   reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::hw_copies::OnBindPipeline);
   reshade::register_event<reshade::addon_event::draw>(falcom_opt::hw_copies::OnDraw);
   reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::hw_copies::OnDrawIndexed);
@@ -18089,6 +18090,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::timer::OnDestroyDevice);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::timer::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::backend::OnDestroyDevice);
@@ -21884,6 +21886,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_wrv::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::hw_copies::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::shadow_raster::OnInitPipeline);
+  renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::timer::OnInitPipeline);
   // A74 M1.6: utils::pipeline only accepts callbacks once mods::shader::Use has attached it.
   if (falcom_world::g_state.supported && (falcom_world::HookOffMask() & 128u) == 0u) {
     renodx::utils::pipeline::RegisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
@@ -21939,6 +21942,7 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
       falcom_opt::timer::OnDrawOrDispatchIndirect);
   reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::timer::OnDispatch);
+  reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::timer::OnBindPipeline);
   reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::hw_copies::OnBindPipeline);
   reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::hw_copies::OnDraw);
   reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::hw_copies::OnDrawIndexed);
@@ -21959,6 +21963,7 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::timer::OnDestroyDevice);
+  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::timer::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
@@ -21986,6 +21991,7 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_wrv::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::hw_copies::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::shadow_raster::OnInitPipeline);
+  renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::timer::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
   renodx::utils::command_action::Unregister(falcom_world::rt12::ForwardEnvDrawCallback{});
   renodx::mods::shader::Use(DLL_PROCESS_DETACH, custom_shaders, &shader_injection);
