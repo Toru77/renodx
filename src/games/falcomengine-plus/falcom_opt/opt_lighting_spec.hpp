@@ -39,7 +39,6 @@ inline constexpr uint32_t FEAT_EXT_POINT_SHADOWS = 1u << 4u;
 inline constexpr uint32_t FEAT_CONTACT_SHADOWS = 1u << 5u;
 inline constexpr uint32_t FEAT_CORTAO_GTVBAO = 1u << 6u;
 inline constexpr uint32_t FEAT_CUSTOM_BRDF = 1u << 7u;
-inline constexpr uint32_t FEAT_SHADOW_MASK_ONLY = 1u << 8u;
 inline constexpr uint32_t BASELINE_BYTECODE_BYTES = 175356u;
 inline constexpr uint32_t BASELINE_DCL_TEMPS = 53u;
 
@@ -85,9 +84,6 @@ inline uint32_t ComputeActiveMask(const ShaderInjectData& data) {
   }
   if (data.brdf_hammon_diffuse_enabled > 0.5f || data.brdf_multiscatter_specular_enabled > 0.5f) {
     mask |= FEAT_CUSTOM_BRDF;
-  }
-  if (data.opt_shadow_mask_bound >= 0.5f) {
-    mask |= FEAT_SHADOW_MASK_ONLY;
   }
   return mask;
 }
@@ -138,7 +134,7 @@ inline std::filesystem::path GetCachePath(uint32_t mask) {
                                                 static_cast<DWORD>(local_app_data.size()));
   if (length == 0u || static_cast<size_t>(length) >= local_app_data.size()) return {};
   return std::filesystem::path(local_app_data.data()) / "RenoDX" / "falcom_opt_cache"
-         / std::format("0x430ED091_{:08X}_{:03X}.cso", static_cast<uint32_t>(OPT_0x430ED091_SRC_CRC32), mask);
+         / std::format("0x430ED091_{:08X}_{:02X}.cso", static_cast<uint32_t>(OPT_0x430ED091_SRC_CRC32), mask);
 }
 
 inline bool ParseDclTemps(const std::vector<uint8_t>& bytes, uint32_t* out_temps) {
@@ -190,8 +186,7 @@ inline void WorkerMain() {
       const char* contact_shadows = (mask & FEAT_CONTACT_SHADOWS) != 0u ? "1" : "0";
       const char* cortao_gtvbao = (mask & FEAT_CORTAO_GTVBAO) != 0u ? "1" : "0";
       const char* custom_brdf = (mask & FEAT_CUSTOM_BRDF) != 0u ? "1" : "0";
-      const char* shadow_mask_only = (mask & FEAT_SHADOW_MASK_ONLY) != 0u ? "1" : "0";
-      const std::array<D3D_SHADER_MACRO, 10> macros = {{
+      const std::array<D3D_SHADER_MACRO, 9> macros = {{
           {.Name = "OPT_FEAT_DEBUG_VIEWS", .Definition = debug_views},
           {.Name = "OPT_FEAT_WRV", .Definition = wrv},
           {.Name = "OPT_FEAT_DYNCUBE", .Definition = dyncube},
@@ -200,7 +195,6 @@ inline void WorkerMain() {
           {.Name = "OPT_FEAT_CONTACT_SHADOWS", .Definition = contact_shadows},
           {.Name = "OPT_FEAT_CORTAO_GTVBAO", .Definition = cortao_gtvbao},
           {.Name = "OPT_FEAT_CUSTOM_BRDF", .Definition = custom_brdf},
-          {.Name = "OPT_FEAT_SHADOW_MASK_ONLY", .Definition = shadow_mask_only},
           {.Name = nullptr, .Definition = nullptr},
       }};
       ID3DBlob* code = nullptr;
@@ -259,7 +253,7 @@ inline void WorkerMain() {
 }
 
 inline reshade::api::pipeline ResolvePipeline(reshade::api::command_list* cmd_list, uint32_t mask) {
-  mask &= 0x1FFu;
+  mask &= 0xFFu;
   g_last_mask.store(mask, std::memory_order_relaxed);
   if (!g_enabled.load(std::memory_order_relaxed) || cmd_list == nullptr) return {0u};
   auto* device = cmd_list->get_device();
@@ -376,7 +370,7 @@ inline void OnPresent(reshade::api::command_queue* /*queue*/, reshade::api::swap
                       uint32_t /*dirty_rect_count*/, const reshade::api::rect* /*dirty_rects*/) {
   g_enabled.store(g_enabled_setting >= 0.5f, std::memory_order_relaxed);
   if (!falcom_opt::g_diag_enabled.load(std::memory_order_relaxed)) return;
-  const uint32_t mask = g_last_mask.load(std::memory_order_relaxed) & 0x1FFu;
+  const uint32_t mask = g_last_mask.load(std::memory_order_relaxed) & 0xFFu;
   bool variant_ready = false;
   uint32_t bytes = 0u;
   uint32_t dcl_temps = 0u;
@@ -398,7 +392,7 @@ inline void OnPresent(reshade::api::command_queue* /*queue*/, reshade::api::swap
   }
   const std::string section = std::format(
       "[lighting_spec]\n"
-      "lighting_spec: {} | active_mask=0x{:03X} | variant_ready={} | bytes={} (vs {}) | dcl_temps={} (vs {}) | "
+      "lighting_spec: {} | active_mask=0x{:02X} | variant_ready={} | bytes={} (vs {}) | dcl_temps={} (vs {}) | "
       "cached_variants={}",
       (g_enabled.load(std::memory_order_relaxed) ? "on" : "off"), mask, (variant_ready ? "yes" : "compiling"), bytes,
       BASELINE_BYTECODE_BYTES, dcl_temps, BASELINE_DCL_TEMPS, cached_variants);

@@ -750,9 +750,7 @@ struct ShaderInjectData {
   float wrv_max_reach_m;    // M2: guaranteed-covered clipmap half-extent in meters, for the GI probe fade; was wrv_pad1
   float wrv_ao_foliage_value;  // M2.1: [0..1] foliage AO scale; the host writes 1 while Foliage Exclusion is Off
   float wrv_water_insert;      // M3.24o: Kai water SSR insert (0 Direct, 1 Game Pipeline); 0 while no water trace
-  // Runtime, written by the addon immediately before the b13 push: 1 when t54 holds this frame's directional shadow mask.
-  float opt_shadow_mask_bound;
-                                     // Size: 468 floats = 1872 bytes. The host declares the range as
+                                     // Size: 467 floats = 1868 bytes. The host declares the range as
                                      // sizeof(ShaderInjectData) / 4 push values (CreateShadowsPipelinesIfNeeded and RunShadows);
                                      // the next added float starts a new float4, and the host range grows with sizeof automatically.
                                      // Prefer reusing a RETIRED slot.
