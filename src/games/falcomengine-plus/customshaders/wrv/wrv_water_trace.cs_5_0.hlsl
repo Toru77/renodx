@@ -21,8 +21,9 @@
 // path-traced water already provides; Game Pipeline (M3.24o) feeds the result through that temporal lerp with our noise
 // jitter.
 //
-// Inputs: t0 water SSR layer depth, t1 water SSR layer mrt0 (normal + water mask), t2 water roughness source (Kai mrt1,
-// Sora 1st mrt2; unused by Sora 2nd), t3 depth pyramid, t4 scene colour (or Kai's own water SSR colour texture, M3.24n),
+// Inputs: t0 water SSR layer depth, t1 water SSR layer mrt0 (normal + water mask), t2 Sora 1st water roughness source
+// (mrt2.y; Kai's mrt1.x is ssrRayDistance_g, Sora 2nd has none), t3 depth pyramid, t4 scene colour (or Kai's own water
+// SSR colour texture, M3.24n),
 // t5 motion, t6 Kai's reissued Pass-1 wave normal (M3.24p, optional; refl_cache.w is the blend strength), t7 resolved
 // sky, t8 the lighting draw's environment cube (optional, last miss fallback), t9 IS-FAST noise,
 // t16 the world-space hash cache entries (optional), t17 the front reflection probe's depth cube, t18 its colour cube,
@@ -127,14 +128,14 @@ void main(uint2 p : SV_DispatchThreadID)
   float water_roughness = 0.0;
   if (roughness_mode == 2u) {
     water_roughness = saturate(refl_fallback.z);
-  } else if (roughness_mode == 1u && (refl_flags.x < 0.5 || refl_flags.x > 1.5)) {
+  } else if (roughness_mode == 1u && refl_flags.x < 0.5) {
     uint2 mrt1_dims = uint2(0u, 0u);
     g_water_mrt1.GetDimensions(mrt1_dims.x, mrt1_dims.y);
     mrt1_dims = max(mrt1_dims, uint2(1u, 1u));
     const uint4 mrt1 = g_water_mrt1.Load(int3(min((uint2)(uv * float2(mrt1_dims)), mrt1_dims - 1u), 0));
-    // Kai packs the 16-bit water roughness in mrt1.x, Sora 1st in mrt2.y; Sora 2nd's water is a mirror.
-    const uint raw = refl_flags.x < 0.5 ? mrt1.y : mrt1.x;
-    water_roughness = saturate((float)raw * (1.0 / 65535.0));
+    // M3.24s: Sora 1st packs the 16-bit water roughness in mrt2.y; Kai's mrt1.x is ssrRayDistance_g (march distance in
+    // meters) and Sora 2nd's water is a mirror, so both stay 0.0 in Game mode.
+    water_roughness = saturate((float)mrt1.y * (1.0 / 65535.0));
   }
 
   const float4 world_h = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0), viewProjInv_g);
@@ -183,11 +184,34 @@ void main(uint2 p : SV_DispatchThreadID)
     float3 screen_origin = float3(uv, depth);
     const float3 view_position = WrvSsrScreenToView(screen_origin, projInv_g);
     const float3 view_normal = mul(float4(normal, 0.0), view_g).xyz;
+    const float3 view_normal_n = normalize(view_normal);
     const float3 view_direction = normalize(view_position);
     const float3 view_reflection = mirror_ray
-        ? reflect(view_direction, normalize(view_normal))
-        : WrvSsrSampleReflectionVector(view_direction, normalize(view_normal), alpha, random);
-    const float3 screen_direction = WrvSsrProjectDirection(view_position, view_reflection, screen_origin, proj_g);
+        ? reflect(view_direction, view_normal_n)
+        : WrvSsrSampleReflectionVector(view_direction, view_normal_n, alpha, random);
+    // M3.24s: vanilla SSRultra clears adjacent wave crests with this Fresnel grazing bias before marching, so
+    // tessellated lake rays clear the trough they start in instead of clipping into the next crest.
+    float3 march_view_origin = view_position;
+    if (kai) {
+      const float grazing = 1.0 - abs(dot(-view_direction, view_normal_n));
+      const float grazing2 = grazing * grazing;
+      const float grazing4 = grazing2 * grazing2;
+      const float bias_m = 0.02 * abs(view_position.z) * (grazing4 * grazing4);
+      if (bias_m > 1e-4) {
+        const float3 biased_view = view_position + view_reflection * bias_m;
+        const float4 biased_clip = mul(float4(biased_view, 1.0), proj_g);
+        if (biased_clip.w > 1e-5) {
+          const float3 biased_ndc = biased_clip.xyz / biased_clip.w;
+          const float3 biased_screen =
+              float3(biased_ndc.x * 0.5 + 0.5, 0.5 - biased_ndc.y * 0.5, biased_ndc.z);
+          if (all(biased_screen.xy >= 0.0) && all(biased_screen.xy <= 1.0)) {
+            march_view_origin = biased_view;
+            screen_origin = biased_screen;
+          }
+        }
+      }
+    }
+    const float3 screen_direction = WrvSsrProjectDirection(march_view_origin, view_reflection, screen_origin, proj_g);
     // M3.24m: Game Style moves the ray start along the ray by a random fraction of one mip-0 texel each frame, so the
     // occluder edge the ray stops at changes per frame. M3.24o: water Game Pipeline jitters the same way.
     if (jitter_origin) {
@@ -200,8 +224,40 @@ void main(uint2 p : SV_DispatchThreadID)
     const uint2 full = uint2(full_w, full_h);
     bool exhausted = false;
     bool continued = false;
-    const float3 hit = WrvSsrMarch(g_hiz, screen_origin, screen_direction, mirror_ray, full, most_detailed_mip,
-                                   max_intersections, projInv_g, exhausted, continued);
+    float3 hit = WrvSsrMarch(g_hiz, screen_origin, screen_direction, mirror_ray, full, most_detailed_mip,
+                             max_intersections, projInv_g, exhausted, continued);
+    // M3.24s: tessellated lake water raises wave crests above the trough; a Hi-Z march starting one mip-0 texel from
+    // the trough can clip a neighbouring crest. Walk past it and trace the rest of the ray once from where it emerges.
+    if (!exhausted && all(hit.xy >= 0.0) && all(hit.xy <= 1.0)) {
+      const uint4 crest_mrt0 =
+          g_water_mrt0.Load(int3(min((uint2)(hit.xy * float2(mrt_dims)), mrt_dims - 1u), 0));
+      const bool crest_is_water = kai ? (((crest_mrt0.z >> 8u) & 2u) != 0u) : ((crest_mrt0.w & 2u) != 0u);
+      if (crest_is_water) {
+        const bool inverted = refl_flags.y != 0u;
+        const float texel_span = max(abs(screen_direction.x) * (float)full_w,
+                                     abs(screen_direction.y) * (float)full_h);
+        const float t_texel = texel_span > 1e-6 ? 1.0 / texel_span : 0.0;
+        float3 walk = hit;
+        bool emerged = false;
+        [loop]
+        for (uint step = 0u; step < 64u; ++step) {
+          walk += screen_direction * t_texel;
+          if (!all(walk.xy >= 0.0) || !all(walk.xy <= 1.0)) break;
+          const float walk_z = WrvSsrLoadDepth(g_hiz, full, float2(full) * walk.xy, 0u);
+          const bool above_surface = inverted ? (walk_z < walk.z) : (walk_z > walk.z);
+          if (above_surface) {
+            emerged = true;
+            break;
+          }
+        }
+        if (emerged) {
+          bool second_continued = false;
+          hit = WrvSsrMarch(g_hiz, walk, screen_direction, mirror_ray, full, most_detailed_mip, max_intersections,
+                            projInv_g, exhausted, second_continued);
+          continued = continued || second_continued;
+        }
+      }
+    }
     // M3.12: a Mirror ray has no lobe sample, so its water roughness becomes the footprint the hit is fetched with.
     const float footprint_half_angle =
         (mirror_ray && water_roughness > 0.0) ? WrvReflectionHalfAngle(water_roughness) : 0.0;
