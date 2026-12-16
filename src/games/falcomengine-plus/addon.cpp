@@ -65,11 +65,15 @@
 #include "./customshaders/wrv/wrv_backend.hpp"  // WRV M1: clipmap, voxelizer, relight, aniso mips, debug view
 #include "./customshaders/wrv/wrv_capture.hpp"  // WRV M1.2: non-blocking debug-view screenshot capture
 #include "./falcom_opt/opt_report.hpp"
+#include "./falcom_opt/opt_state_cache.hpp"
 #include "./falcom_opt/opt_hardware_copies.hpp"
 #include "./falcom_opt/opt_timer.hpp"
 #include "./falcom_opt/opt_shadow_raster.hpp"
+#include "./falcom_opt/opt_shadow_cache.hpp"
 #include "./falcom_opt/opt_lighting_spec.hpp"
 #include "./falcom_opt/opt_gbuffer.hpp"
+#include "./falcom_opt/opt_zprepass.hpp"
+#include "./falcom_opt/opt_rt_alias.hpp"
 #include "./falcom_opt/opt_deep_profile.hpp"
 
 namespace {
@@ -18081,6 +18085,84 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       falcom_opt::timer::OnDrawOrDispatchIndirect);
   reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::timer::OnDispatch);
   reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::timer::OnBindPipeline);
+  // Pillar 2 (M7): state_cache tracks OM/VP state first so downstream hooks read fresh cached targets,
+  // and marks bound targets dirty on every draw before zprepass or other hooks can defer/swallow it.
+  reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
+      falcom_opt::state_cache::OnBindRenderTargetsAndDepthStencil);
+  reshade::register_event<reshade::addon_event::bind_viewports>(falcom_opt::state_cache::OnBindViewports);
+  reshade::register_event<reshade::addon_event::draw>(falcom_opt::state_cache::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::state_cache::OnDrawIndexed);
+  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::state_cache::OnDrawOrDispatchIndirect);
+  // Pillar 3 (M6): shadow_cache runs BEFORE hw_copies on draw/draw_indexed so static cascade hits are
+  // satisfied via CopySubresourceRegion before hw_copies can swallow depth-only stitch draws.
+  reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::shadow_cache::OnBindPipeline);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_cache::OnDestroyPipeline);
+  reshade::register_event<reshade::addon_event::update_buffer_region>(falcom_opt::shadow_cache::OnUpdateBufferRegion);
+  reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_opt::shadow_cache::OnMapBufferRegion);
+  reshade::register_event<reshade::addon_event::unmap_buffer_region>(falcom_opt::shadow_cache::OnUnmapBufferRegion);
+  reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
+      falcom_opt::shadow_cache::OnBindRenderTargetsAndDepthStencil);
+  reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(
+      falcom_opt::shadow_cache::OnClearDepthStencilView);
+  reshade::register_event<reshade::addon_event::copy_resource>(falcom_opt::shadow_cache::OnCopyResource);
+  reshade::register_event<reshade::addon_event::copy_texture_region>(falcom_opt::shadow_cache::OnCopyTextureRegion);
+  reshade::register_event<reshade::addon_event::destroy_resource>(falcom_opt::shadow_cache::OnDestroyResource);
+  reshade::register_event<reshade::addon_event::draw>(falcom_opt::shadow_cache::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_cache::OnDrawIndexed);
+  reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_cache::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::shadow_cache::OnDestroyDevice);
+  // Pillar 1 (M8): zprepass flushes pending draws on state/barrier events before rt_alias/state_cache
+  // materialize or deduplicate clears, while running after rt_alias on draw_indexed so SRVs are resolved.
+  reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::zprepass::OnBindPipeline);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::zprepass::OnDestroyPipeline);
+  reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
+      falcom_opt::zprepass::OnBindRenderTargetsAndDepthStencil);
+  reshade::register_event<reshade::addon_event::bind_viewports>(falcom_opt::zprepass::OnBindViewports);
+  reshade::register_event<reshade::addon_event::clear_render_target_view>(
+      falcom_opt::zprepass::OnClearRenderTargetView);
+  reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(
+      falcom_opt::zprepass::OnClearDepthStencilView);
+  reshade::register_event<reshade::addon_event::copy_resource>(falcom_opt::zprepass::OnCopyResource);
+  reshade::register_event<reshade::addon_event::copy_texture_region>(falcom_opt::zprepass::OnCopyTextureRegion);
+  reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::zprepass::OnDispatch);
+  reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_opt::zprepass::OnMapBufferRegion);
+  reshade::register_event<reshade::addon_event::update_buffer_region>(falcom_opt::zprepass::OnUpdateBufferRegion);
+  reshade::register_event<reshade::addon_event::present>(falcom_opt::zprepass::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::zprepass::OnDestroyDevice);
+  // Pillar 4 (M9): rt_alias runs BEFORE hw_copies on draw/draw_indexed so eligible COLOR_BLITs become
+  // zero-copy aliases; ineligible blits fall through to hw_copies.
+  reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::rt_alias::OnBindPipeline);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::rt_alias::OnDestroyPipeline);
+  reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
+      falcom_opt::rt_alias::OnBindRenderTargetsAndDepthStencil);
+  reshade::register_event<reshade::addon_event::clear_render_target_view>(
+      falcom_opt::rt_alias::OnClearRenderTargetView);
+  reshade::register_event<reshade::addon_event::copy_resource>(falcom_opt::rt_alias::OnCopyResource);
+  reshade::register_event<reshade::addon_event::copy_texture_region>(falcom_opt::rt_alias::OnCopyTextureRegion);
+  reshade::register_event<reshade::addon_event::draw>(falcom_opt::rt_alias::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::rt_alias::OnDrawIndexed);
+  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::rt_alias::OnDrawOrDispatchIndirect);
+  reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::rt_alias::OnDispatch);
+  reshade::register_event<reshade::addon_event::present>(falcom_opt::rt_alias::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::rt_alias::OnDestroyDevice);
+  // Register zprepass draw hooks after rt_alias so any aliased PS SRV is already redirected before capture.
+  reshade::register_event<reshade::addon_event::draw>(falcom_opt::zprepass::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::zprepass::OnDrawIndexed);
+  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::zprepass::OnDrawOrDispatchIndirect);
+  // Register state_cache clear/copy/dispatch/present/destroy_device after zprepass & rt_alias so clears
+  // are deduplicated only after buffered draws flush and aliases invalidate.
+  reshade::register_event<reshade::addon_event::clear_render_target_view>(
+      falcom_opt::state_cache::OnClearRenderTargetView);
+  reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(
+      falcom_opt::state_cache::OnClearDepthStencilView);
+  reshade::register_event<reshade::addon_event::copy_resource>(falcom_opt::state_cache::OnCopyResource);
+  reshade::register_event<reshade::addon_event::copy_texture_region>(falcom_opt::state_cache::OnCopyTextureRegion);
+  reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::state_cache::OnDispatch);
+  reshade::register_event<reshade::addon_event::present>(falcom_opt::state_cache::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::state_cache::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::hw_copies::OnBindPipeline);
   reshade::register_event<reshade::addon_event::draw>(falcom_opt::hw_copies::OnDraw);
   reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::hw_copies::OnDrawIndexed);
@@ -19534,6 +19616,54 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
                  "skipped while active.",
       .labels = {"Off", "On (No Near-Fade)"},
       .on_change = []() { falcom_opt::gbuffer::SyncEnabled(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "OptShadowCache",
+      .binding = &falcom_opt::shadow_cache::g_enabled_setting,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Shadow Static-Cascade Cache",
+      .section = "Optimizations",
+      .tooltip = "Non-hash-based: caches unchanged static shadow-stitch cascades and replays them via native "
+                 "CopySubresourceRegion with zero visual difference.",
+      .labels = {"Off", "On"},
+      .on_change = []() { falcom_opt::shadow_cache::SyncEnabled(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "OptClearDedup",
+      .binding = &falcom_opt::state_cache::g_clear_dedup_setting,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Redundant Clear Elimination",
+      .section = "Optimizations",
+      .tooltip = "Non-hash-based: skips back-to-back identical RenderTarget and DepthStencil clears when no "
+                 "draw, copy, or compute dispatch modified the target in between.",
+      .labels = {"Off", "On"},
+      .on_change = []() { falcom_opt::state_cache::SyncEnabled(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "OptOpaqueZPrepass",
+      .binding = &falcom_opt::zprepass::g_enabled_setting,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Batched Opaque G-Buffer Z-Prepass",
+      .section = "Optimizations",
+      .tooltip = "Non-hash-based: batches opaque discard-free G-buffer draws into a depth-only Z-prepass (PS=NULL) "
+                 "followed by EQUAL-depth shading to eliminate pixel shader overdraw with bit-identical output.",
+      .labels = {"Off", "On"},
+      .on_change = []() { falcom_opt::zprepass::SyncEnabled(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "OptVirtualRtAlias",
+      .binding = &falcom_opt::rt_alias::g_enabled_setting,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Zero-Copy Virtual RT Aliasing",
+      .section = "Optimizations",
+      .tooltip = "Non-hash-based: eliminates full-screen 1:1 color copy blits by redirecting downstream SRV reads "
+                 "to the source render target, materializing copy-on-write only when required.",
+      .labels = {"Off", "On"},
+      .on_change = []() { falcom_opt::rt_alias::SyncEnabled(); },
   });
   settings.push_back(new renodx::utils::settings::Setting{
       .key = "OptDebugLog",
@@ -21978,7 +22108,10 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_wrv::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::hw_copies::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::shadow_raster::OnInitPipeline);
+  renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::shadow_cache::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::gbuffer::OnInitPipeline);
+  renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::zprepass::OnInitPipeline);
+  renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::rt_alias::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::timer::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::deep_profile::OnInitPipeline);
   // A74 M1.6: utils::pipeline only accepts callbacks once mods::shader::Use has attached it.
@@ -22037,6 +22170,73 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
       falcom_opt::timer::OnDrawOrDispatchIndirect);
   reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::timer::OnDispatch);
   reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::timer::OnBindPipeline);
+  reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
+      falcom_opt::state_cache::OnBindRenderTargetsAndDepthStencil);
+  reshade::unregister_event<reshade::addon_event::bind_viewports>(falcom_opt::state_cache::OnBindViewports);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::state_cache::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::state_cache::OnDrawIndexed);
+  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::state_cache::OnDrawOrDispatchIndirect);
+  reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::shadow_cache::OnBindPipeline);
+  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_cache::OnDestroyPipeline);
+  reshade::unregister_event<reshade::addon_event::update_buffer_region>(falcom_opt::shadow_cache::OnUpdateBufferRegion);
+  reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_opt::shadow_cache::OnMapBufferRegion);
+  reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_opt::shadow_cache::OnUnmapBufferRegion);
+  reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
+      falcom_opt::shadow_cache::OnBindRenderTargetsAndDepthStencil);
+  reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(
+      falcom_opt::shadow_cache::OnClearDepthStencilView);
+  reshade::unregister_event<reshade::addon_event::copy_resource>(falcom_opt::shadow_cache::OnCopyResource);
+  reshade::unregister_event<reshade::addon_event::copy_texture_region>(falcom_opt::shadow_cache::OnCopyTextureRegion);
+  reshade::unregister_event<reshade::addon_event::destroy_resource>(falcom_opt::shadow_cache::OnDestroyResource);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::shadow_cache::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_cache::OnDrawIndexed);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_cache::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::shadow_cache::OnDestroyDevice);
+  reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::zprepass::OnBindPipeline);
+  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::zprepass::OnDestroyPipeline);
+  reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
+      falcom_opt::zprepass::OnBindRenderTargetsAndDepthStencil);
+  reshade::unregister_event<reshade::addon_event::bind_viewports>(falcom_opt::zprepass::OnBindViewports);
+  reshade::unregister_event<reshade::addon_event::clear_render_target_view>(
+      falcom_opt::zprepass::OnClearRenderTargetView);
+  reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(
+      falcom_opt::zprepass::OnClearDepthStencilView);
+  reshade::unregister_event<reshade::addon_event::copy_resource>(falcom_opt::zprepass::OnCopyResource);
+  reshade::unregister_event<reshade::addon_event::copy_texture_region>(falcom_opt::zprepass::OnCopyTextureRegion);
+  reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::zprepass::OnDispatch);
+  reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_opt::zprepass::OnMapBufferRegion);
+  reshade::unregister_event<reshade::addon_event::update_buffer_region>(falcom_opt::zprepass::OnUpdateBufferRegion);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::zprepass::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::zprepass::OnDestroyDevice);
+  reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::rt_alias::OnBindPipeline);
+  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::rt_alias::OnDestroyPipeline);
+  reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
+      falcom_opt::rt_alias::OnBindRenderTargetsAndDepthStencil);
+  reshade::unregister_event<reshade::addon_event::clear_render_target_view>(
+      falcom_opt::rt_alias::OnClearRenderTargetView);
+  reshade::unregister_event<reshade::addon_event::copy_resource>(falcom_opt::rt_alias::OnCopyResource);
+  reshade::unregister_event<reshade::addon_event::copy_texture_region>(falcom_opt::rt_alias::OnCopyTextureRegion);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::rt_alias::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::rt_alias::OnDrawIndexed);
+  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::rt_alias::OnDrawOrDispatchIndirect);
+  reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::rt_alias::OnDispatch);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::rt_alias::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::rt_alias::OnDestroyDevice);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::zprepass::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::zprepass::OnDrawIndexed);
+  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::zprepass::OnDrawOrDispatchIndirect);
+  reshade::unregister_event<reshade::addon_event::clear_render_target_view>(
+      falcom_opt::state_cache::OnClearRenderTargetView);
+  reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(
+      falcom_opt::state_cache::OnClearDepthStencilView);
+  reshade::unregister_event<reshade::addon_event::copy_resource>(falcom_opt::state_cache::OnCopyResource);
+  reshade::unregister_event<reshade::addon_event::copy_texture_region>(falcom_opt::state_cache::OnCopyTextureRegion);
+  reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::state_cache::OnDispatch);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::state_cache::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::state_cache::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::hw_copies::OnBindPipeline);
   reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::hw_copies::OnDraw);
   reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::hw_copies::OnDrawIndexed);
@@ -22114,7 +22314,10 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_wrv::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::hw_copies::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::shadow_raster::OnInitPipeline);
+  renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::shadow_cache::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::gbuffer::OnInitPipeline);
+  renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::zprepass::OnInitPipeline);
+  renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::rt_alias::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::timer::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::deep_profile::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
