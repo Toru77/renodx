@@ -87,6 +87,7 @@ struct ShadowCacheEntry {
   uint64_t srv_write_gen = 0u;
   uint64_t cb1_hash = 0u;
   bool create_failed = false;
+  bool populated = false;
 };
 
 struct ShadowCacheState {
@@ -456,24 +457,28 @@ inline bool ApplyShadowStitchDraw(reshade::api::command_list* cmd_list, IssueDra
   bool hit = false;
   bool create_failed = false;
   bool need_create = false;
+  bool stable_snapshot = false;
   {
     const std::unique_lock lock(g_cache.mutex);
     auto& entry = g_cache.entries[ShadowCacheKey{.dsv_res = dsv_res, .dsv_subresource = dsv_subresource}];
     if (entry.create_failed) {
       create_failed = true;
     } else {
-      const bool dims_match = entry.width == dsv_tex_desc.Width && entry.height == dsv_tex_desc.Height
-          && entry.format == dsv_tex_desc.Format;
-      if (entry.cache_tex != nullptr && dims_match && entry.srv_res == srv_res
-          && entry.srv_write_gen == srv_gen && entry.cb1_hash == cb1_hash) {
+      const bool same_key = entry.width == dsv_tex_desc.Width && entry.height == dsv_tex_desc.Height
+          && entry.format == dsv_tex_desc.Format && entry.srv_res == srv_res
+          && entry.srv_write_gen == srv_gen && entry.cb1_hash == cb1_hash;
+      if (entry.populated && entry.cache_tex != nullptr && same_key) {
         entry.cache_tex->AddRef();
         snapshot_tex = entry.cache_tex;
         hit = true;
-      } else if (entry.cache_tex != nullptr && dims_match) {
-        entry.cache_tex->AddRef();
-        snapshot_tex = entry.cache_tex;
-      } else {
-        need_create = true;
+      } else if (!entry.populated && same_key) {
+        stable_snapshot = true;
+        if (entry.cache_tex != nullptr) {
+          entry.cache_tex->AddRef();
+          snapshot_tex = entry.cache_tex;
+        } else {
+          need_create = true;
+        }
       }
     }
   }
@@ -489,6 +494,25 @@ inline bool ApplyShadowStitchDraw(reshade::api::command_list* cmd_list, IssueDra
     cleanup();
     const std::unique_lock lock(g_counters.mutex);
     g_counters.frame.uncached += 1u;
+    return true;
+  }
+
+  if (!stable_snapshot) {
+    perform_draw();
+    {
+      const std::unique_lock lock(g_cache.mutex);
+      auto& entry = g_cache.entries[ShadowCacheKey{.dsv_res = dsv_res, .dsv_subresource = dsv_subresource}];
+      entry.width = dsv_tex_desc.Width;
+      entry.height = dsv_tex_desc.Height;
+      entry.format = dsv_tex_desc.Format;
+      entry.srv_res = srv_res;
+      entry.srv_write_gen = srv_gen;
+      entry.cb1_hash = cb1_hash;
+      entry.populated = false;
+    }
+    cleanup();
+    const std::unique_lock lock(g_counters.mutex);
+    g_counters.frame.misses += 1u;
     return true;
   }
 
@@ -549,6 +573,7 @@ inline bool ApplyShadowStitchDraw(reshade::api::command_list* cmd_list, IssueDra
     entry.srv_res = srv_res;
     entry.srv_write_gen = srv_gen;
     entry.cb1_hash = cb1_hash;
+    entry.populated = true;
   }
   if (need_create) snapshot_tex = nullptr;
   if (retired_tex != nullptr) retired_tex->Release();
