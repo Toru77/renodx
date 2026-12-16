@@ -182,7 +182,8 @@ struct alignas(16) WrvReflectionCb {
   uint32_t flags[4];      // x profile, y depth inverted, z trace divisor, w history valid
   float miss[4];          // x miss fallback, y strength, z env cube face texels, w env cube mip count
   float denoise[4];       // x temporal strength, y clamp sigma, z mirror sharpness, w probe swap transition
-  float roughness[4];     // x roughness scale, y roughness curve, z mirror threshold, w unused
+  float roughness[4];     // x roughness scale, y roughness curve, z mirror threshold, w water edge feather radius in
+                          // texels (0 off)
   float trace[4];         // x SSR occluded hits (0 reject, 1 continue), y water occluded fill (0 off, 1 neighbour,
                           // 2 game style), z water intensity, w water roughness mode
   float apply[4];         // x surfaces, y crystal, z planar mirrors, w water confidence
@@ -349,6 +350,8 @@ inline float g_refl_water_edge_fade = 1.f;
 inline float g_refl_water_insert = 1.f;
 // M3.24p: blends Kai's procedural water wave normal into the WRV water reflection trace (0 flat, 1 full game waves).
 inline float g_refl_water_wave_strength = 1.f;
+// M3.24r water reflection silhouette alpha feather radius in half-res water texels (0 off).
+inline float g_refl_water_edge_feather = 3.f;
 // M3.22 reflection probe: a camera-anchored depth cube of the static scene, captured by replaying the game's draws through
 // the voxelizer's geometry shader. Range is the cube's radius in meters; reanchor is how far the camera may travel from the
 // front probe's centre before a new cube is filled. Resolution is a 256/512/1024 texel index. M3.23 traces it for

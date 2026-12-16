@@ -143,22 +143,20 @@ void main(
     o0.w = 0;
     return;
   }
-  // WRV M3.4: the water trace ran ahead of this draw and is bound at t52. A water pixel with coverage writes the WRV
-  // reflection/confidence pair and skips the vanilla march and temporal lerp; without the binding this block is dead, so
-  // the shader stays bit-identical. M3.24o: with Water Insert Game Pipeline the WRV result takes the march result slot
-  // and runs through the game's temporal blend below; Direct keeps the early return.
+  // WRV M3.4: the water trace ran ahead of this draw and is bound at t52. Non-water pixels already returned above, so
+  // the binding owns every water pixel (both hits and sky misses) and none fall through into the vanilla march.
+  // M3.24o: with Water Insert Game Pipeline the WRV result takes the march result slot and runs through the game's
+  // temporal blend below; Direct keeps the early return.
   bool kaiWrvWaterInsert = false;
   float4 kaiWrvWater = float4(0, 0, 0, 0);
   if (shader_injection_data.wrv_water_bound > 0.5f) {
     const float4 wrvWater = wrvWaterTex.SampleLevel(samPoint_s, v1.xy, 0);
-    if (wrvWater.a > 0.0) {
-      if (shader_injection_data.wrv_water_insert < 0.5f) {
-        o0 = float4(min(wrvWater.rgb, 65472.0), wrvWater.a);
-        return;
-      }
-      kaiWrvWaterInsert = true;
-      kaiWrvWater = float4(min(wrvWater.rgb, 65472.0), wrvWater.a);
+    if (shader_injection_data.wrv_water_insert < 0.5f) {
+      o0 = float4(min(wrvWater.rgb, 65472.0), wrvWater.a);
+      return;
     }
+    kaiWrvWaterInsert = true;
+    kaiWrvWater = float4(min(wrvWater.rgb, 65472.0), wrvWater.a);
   }
   mrtTexture1.GetDimensions(0, fDest.x, fDest.y, fDest.z);
   r0.zw = fDest.xy;

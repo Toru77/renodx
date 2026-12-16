@@ -20,7 +20,8 @@ cbuffer WrvReflection : register(b10)
   float4 refl_miss;    // x miss fallback, y strength, z env cube face texels, w env cube mip count
   float4 refl_denoise; // x temporal strength, y clamp sigma, z mirror sharpness, w probe swap transition (1 on a swap,
                        // fading to 0 over the fade frames)
-  float4 refl_rough;   // x roughness scale, y roughness curve, z mirror threshold, w unused
+  float4 refl_rough;   // x roughness scale, y roughness curve, z mirror threshold, w water edge feather radius in
+                       // texels (0 off)
   float4 refl_trace;   // x SSR occluded hits (0 reject, 1 continue), y water occluded fill (0 off, 1 neighbour,
                        // 2 game style), z water intensity, w water roughness mode
   float4 refl_apply;   // x surfaces, y crystal, z planar mirrors, w water confidence

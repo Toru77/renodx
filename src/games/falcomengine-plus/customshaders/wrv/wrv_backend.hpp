@@ -6901,6 +6901,7 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   cb.flags[3] = 0u;
   FillReflectionSettings(cb);
   cb.cache[3] = water_waves_bound ? std::clamp(g_refl_water_wave_strength, 0.f, 1.f) : 0.f;
+  cb.roughness[3] = (!fill_debug_view) ? std::clamp(g_refl_water_edge_feather, 0.f, 8.f) : 0.f;
   // M3.7 miss order: SSR, then the probe trace, then the remembered sky where it was captured, then the lighting draw's
   // environment cube. The user's Miss Fallback therefore stays as set while a cube is cached; without one the cb is
   // Sky-only and the shader tops a miss up with the raw sky. Face size and mip count always describe the lighting draw's
@@ -7076,7 +7077,7 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   // neighbourhood, writing the ping-pong output and this frame's linear depth. Skipped for the Water Source and Water SSR
   // Reject views and modes 0/1; any skipped or changed frame, size, mode or debug view resets the history.
   bool water_temporal_ran = false;
-  const bool water_temporal_ready = fill_mode == 2u && !fill_debug_view
+  const bool water_temporal_ready = (fill_mode == 2u || cb.roughness[3] > 0.f) && !fill_debug_view
       && state.water_temporal_cs != nullptr && state.water_source.texture != nullptr
       && state.water_temporal[0].texture != nullptr && state.water_temporal[1].texture != nullptr
       && state.water_linear_depth[0].texture != nullptr && state.water_linear_depth[1].texture != nullptr;
@@ -7084,7 +7085,7 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     state.water_temporal_state = {};
     state.water_temporal_history_valid = false;
   } else {
-    const bool history_valid = motion_ok && state.water_temporal_state.valid
+    const bool history_valid = fill_mode == 2u && motion_ok && state.water_temporal_state.valid
         && temporal.frame == state.water_temporal_state.frame + 1u
         && state.water_temporal_state.width == depth_desc.Width
         && state.water_temporal_state.height == depth_desc.Height
@@ -7124,6 +7125,10 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
       };
       state.water_temporal_history_valid = history_valid;
       water_temporal_ran = true;
+      if (fill_mode != 2u) {
+        state.water_temporal_state = {};
+        state.water_temporal_history_valid = false;
+      }
     } else {
       state.water_temporal_state = {};
       state.water_temporal_history_valid = false;

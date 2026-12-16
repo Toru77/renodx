@@ -21798,6 +21798,22 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       },
   });
   settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflWaterEdgeFeather",
+      .binding = &falcom_wrv::g_refl_water_edge_feather,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 3.f,
+      .label = "Water Edge Feather",
+      .section = "WRV Reflections",
+      .tooltip = "Feathers the water reflection's alpha boundary into the game's water over this radius in "
+                 "half-resolution texels (0 = off).",
+      .min = 0.f,
+      .max = 8.f,
+      .format = "%.1f",
+      .is_visible = [wrv_visible, wrv_water_row_enabled]() {
+        return wrv_visible() && wrv_water_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflWaterOccludedFill",
       .binding = &falcom_wrv::g_refl_water_occluded_fill,
       .value_type = renodx::utils::settings::SettingValueType::INTEGER,

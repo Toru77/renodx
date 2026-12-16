@@ -1,16 +1,17 @@
-// wrv_water_temporal.cs_5_0.hlsl - WRV M3.24m Game Style water temporal blend.
+// wrv_water_temporal.cs_5_0.hlsl - WRV M3.24m Game Style water temporal blend and M3.24r edge feather.
 //
-// One thread per water-layer texel. Game Style accepts occluded water screen-space hits like the game's SSR and needs the
-// temporal blend that hides its per-frame jitter, so this pass reprojects the previous water output with the game's motion
-// vectors (CustomTAA_Reproject), validates it by the previous linear depth (within 10 % of this texel's), clamps the
-// history rgba to the 3x3 min/max of the current water result around the texel, and lerps from the current result to the
-// clamped history by the water temporal strength. Non-water and sky texels write zero colour and depth so they never feed
-// history.
+// One thread per water-layer texel. M3.24r optionally feathers the reflection's alpha boundary with a 5x5 Gaussian over
+// water source texels only, keeping interior RGB sharp and dilating RGB into alpha-zero taps by alpha weight. Game Style
+// accepts occluded water screen-space hits like the game's SSR and needs the temporal blend that hides its per-frame
+// jitter, so this pass reprojects the previous water output with the game's motion vectors (CustomTAA_Reproject),
+// validates it by the previous linear depth (within 10 % of this texel's), clamps the history rgba to the 3x3 min/max of
+// the current water result around the texel, and lerps from the current result to the clamped history by the water
+// temporal strength. Non-water and sky texels write zero colour and depth so they never feed history.
 //
 // Inputs: t0 current water result, t1 previous water output, t2 water layer depth, t3 previous linear depth, t4 motion,
 // t5 water source (y = covered), b0 cb_scene (projInv_g), b10 WrvReflection (refl_fallback.w strength, refl_flags.w
-// history valid, refl_flags.y depth inverted), s0 point, s1 linear. Outputs: u0 water output (rgba16f), u1 this frame's
-// linear depth (R32F).
+// history valid, refl_flags.y depth inverted, refl_rough.w feather radius), s0 point, s1 linear. Outputs: u0 water
+// output (rgba16f), u1 this frame's linear depth (R32F).
 
 #include "../taa/taa_reproject.hlsli"
 #include "wrv_reflection_common.hlsli"
@@ -53,7 +54,32 @@ void main(uint2 tp : SV_DispatchThreadID)
   const float4 view_h = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0), projInv_g);
   const float linear_depth = abs(view_h.z / max(view_h.w, 1e-6));
 
-  const float4 current = g_water_current.Load(int3(tp, 0));
+  float4 current = g_water_current.Load(int3(tp, 0));
+  const float feather = clamp(refl_rough.w, 0.0, 8.0);
+  if (feather > 0.0) {
+    const float step_px = feather * 0.5;
+    float w_sum = 0.0;
+    float a_sum = 0.0;
+    float3 rgb_sum = float3(0.0, 0.0, 0.0);
+    [unroll]
+    for (int dy = -2; dy <= 2; ++dy) {
+      [unroll]
+      for (int dx = -2; dx <= 2; ++dx) {
+        const int2 sample_coord =
+            clamp(int2(round(float2(tp) + float2(dx, dy) * step_px)), int2(0, 0), int2(dims) - 1);
+        if (g_water_source.Load(int3(sample_coord, 0)).y <= 0.5) continue;
+        const float w = exp(-0.5 * dot(float2(dx, dy), float2(dx, dy)) / 1.44);
+        const float4 tap = g_water_current.Load(int3(sample_coord, 0));
+        w_sum += w;
+        a_sum += w * tap.a;
+        rgb_sum += w * tap.a * tap.rgb;
+      }
+    }
+    const float feathered_a = (w_sum > 1e-5) ? saturate(a_sum / w_sum) : current.a;
+    const float3 feathered_rgb = (current.a > 0.0) ? current.rgb
+                                                    : ((a_sum > 1e-5) ? (rgb_sum / a_sum) : float3(0.0, 0.0, 0.0));
+    current = float4(feathered_rgb, feathered_a);
+  }
   float4 output = current;
   if (refl_flags.w != 0u) {
     uint motion_w = 0u;
