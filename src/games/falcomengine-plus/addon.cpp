@@ -70,10 +70,11 @@
 #include "./falcom_opt/opt_shadow_raster.hpp"
 #include "./falcom_opt/opt_lighting_spec.hpp"
 #include "./falcom_opt/opt_gbuffer.hpp"
+#include "./falcom_opt/opt_shadow_mask.hpp"
 
 namespace {
 
-static_assert(sizeof(ShaderInjectData) == 1868u);
+static_assert(sizeof(ShaderInjectData) == 1872u);
 static_assert(alignof(ShaderInjectData) == alignof(float));
 static_assert(offsetof(ShaderInjectData, cs_contact_local_light_clearance) == 80u);
 
@@ -547,6 +548,7 @@ ShaderInjectData shader_injection = {
     .wrv_max_reach_m = 0.f,
     .wrv_ao_foliage_value = 1.f,
     .wrv_water_insert = 0.f,
+    .opt_shadow_mask_bound = 0.f,
     // ShaderInjectData is pushed by sizeof, so a new float only needs to be appended here.
 };
 
@@ -12744,6 +12746,9 @@ static void OnDrawnSecondaryLightingShader(reshade::api::command_list* cmd_list)
 
 // Records the lighting draw in the RTXDI diagnostics.
 static void OnDrawnLightingShader(reshade::api::command_list* cmd_list) {
+  if (IsKai()) {
+    falcom_opt::shadow_mask::OnLightingDrawn(cmd_list, &shader_injection);
+  }
   // WRV M3.5: the WRV-owned draw read the DynCube path as off; put the stored switch back for every other draw.
   shader_injection.dynCube_enabled = g_dyncube_enabled_saved;
   falcom_wrv::backend::EndConsumerDraw(cmd_list, falcom_wrv::profiler::WrvGpuRow::GAME_LIGHTING_DRAW);
@@ -12912,6 +12917,9 @@ static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
   // below, because those two are entirely independent of the shadow passes: on a
   // frame where only the shadows are enabled this hook must still run them.
   DeployShadows(cmd_list, 1);
+  if (IsKai()) {
+    falcom_opt::shadow_mask::OnLightingDraw(cmd_list, &shader_injection);
+  }
 
   // Dynamic Cubemaps � standalone, must run even when GTVBAO/SSR off (any Falcom title)
   const bool dyncube_active = shader_injection.dynCube_enabled > 0.5f && !PtReflectionOverride();
@@ -18104,12 +18112,11 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::gbuffer::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::gbuffer::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::gbuffer::OnDestroyDevice);
-  reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_opt::gbuffer::OnMapBufferRegion);
-  reshade::register_event<reshade::addon_event::unmap_buffer_region>(falcom_opt::gbuffer::OnUnmapBufferRegion);
-  reshade::register_event<reshade::addon_event::update_buffer_region>(falcom_opt::gbuffer::OnUpdateBufferRegion);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::lighting_spec::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::lighting_spec::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
+  reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_mask::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::shadow_mask::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::timer::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::timer::OnDestroyPipeline);
@@ -19521,17 +19528,17 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .on_change = []() { falcom_opt::gbuffer::SyncEnabled(); },
   });
   settings.push_back(new renodx::utils::settings::Setting{
-      .key = "OptSkinnedPredication",
-      .binding = &falcom_opt::gbuffer::g_predication_setting,
+      .key = "OptTiledShadowMask",
+      .binding = &falcom_opt::shadow_mask::g_enabled_setting,
       .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
       .default_value = 1.f,
-      .label = "Skinned Occlusion Predication",
+      .label = "Tiled Half-Res Shadow Mask",
       .section = "Optimizations",
-      .tooltip = "Non-hash-based: wraps direct skinned P023 draws with a previous-frame occlusion predicate and "
-                 "refreshes unpredicated periodically and around camera movement so occluded characters never "
-                 "stay hidden.",
+      .tooltip = "Replaces 0x430ED091's inline full-res 63-126 tap PCSS with a decoupled half-res tiled shadow "
+                 "mask compute pass (IGN-dithered single cascade, 16-tap Vogel blocker + PCF) and a full-res "
+                 "depth/normal bilateral upsample; Off falls back to the in-shader PCSS.",
       .labels = {"Off", "On"},
-      .on_change = []() { falcom_opt::gbuffer::SyncEnabled(); },
+      .on_change = []() { falcom_opt::shadow_mask::SyncEnabled(); },
   });
   settings.push_back(new renodx::utils::settings::Setting{
       .key = "OptDebugLog",
@@ -22028,12 +22035,11 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::gbuffer::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::gbuffer::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::gbuffer::OnDestroyDevice);
-  reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_opt::gbuffer::OnMapBufferRegion);
-  reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_opt::gbuffer::OnUnmapBufferRegion);
-  reshade::unregister_event<reshade::addon_event::update_buffer_region>(falcom_opt::gbuffer::OnUpdateBufferRegion);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::lighting_spec::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::lighting_spec::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_mask::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::shadow_mask::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::timer::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::timer::OnDestroyPipeline);

@@ -25,6 +25,9 @@
 #ifndef OPT_FEAT_CUSTOM_BRDF
 #define OPT_FEAT_CUSTOM_BRDF 1
 #endif
+#ifndef OPT_FEAT_SHADOW_MASK_ONLY
+#define OPT_FEAT_SHADOW_MASK_ONLY 0
+#endif
 
 
 struct DeferredParam
@@ -278,6 +281,8 @@ Texture2D<float4> wrvSpecTex : register(t52);
 // t40 is the local contact term (customshaders/shadows/contact_local.cs_5_0.hlsl; depth size): x point, z spot share of the lamp
 // light the march blocks. Bound by DeployShadows while cs_contact_local_bound is set.
 Texture2D<float4> csLocalContactTex : register(t40);
+// t54 is the decoupled half-res tiled directional shadow visibility (customshaders/opt/opt_csm_*.cs_5_0.hlsl).
+Texture2D<float> optShadowMaskTex : register(t54);
 
 #include "../../../shared.h"
 #include "../../../customshaders/shadows/shadows_common.hlsli"
@@ -1415,6 +1420,12 @@ void main(
   r7.z = dot(r5.xyw, r18.xyz);
   r19.xyzw = (int4)r1.xxxx & int4(1,2,4,16);
   if (r19.x != 0) {
+#if OPT_FEAT_SHADOW_MASK_ONLY
+    r8.w = optShadowMaskTex.Load(int3((int2)v0.xy, 0)).x;
+#else
+    if (shader_injection_data.opt_shadow_mask_bound >= 0.5f) {
+      r8.w = optShadowMaskTex.Load(int3((int2)v0.xy, 0)).x;
+    } else {
     r16.xyz = -r16.xyz + r2.xyz;
     r7.w = dot(r16.xyz, r16.xyz);
     r7.w = sqrt(r7.w);
@@ -1780,6 +1791,8 @@ void main(
         r8.w = r7.w * r16.y + r16.x;
       }
     }
+    }
+#endif
   } else {
     r8.w = 1;
   }
