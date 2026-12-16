@@ -17974,6 +17974,23 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
   reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
   reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+  // Pillar 4 (M9.1): register rt_alias BEFORE addon draw/dispatch/present hooks so any aliased RT is
+  // redirected or materialized before custom addon passes or framegen read it, and before hw_copies.
+  reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::rt_alias::OnBindPipeline);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::rt_alias::OnDestroyPipeline);
+  reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
+      falcom_opt::rt_alias::OnBindRenderTargetsAndDepthStencil);
+  reshade::register_event<reshade::addon_event::clear_render_target_view>(
+      falcom_opt::rt_alias::OnClearRenderTargetView);
+  reshade::register_event<reshade::addon_event::copy_resource>(falcom_opt::rt_alias::OnCopyResource);
+  reshade::register_event<reshade::addon_event::copy_texture_region>(falcom_opt::rt_alias::OnCopyTextureRegion);
+  reshade::register_event<reshade::addon_event::draw>(falcom_opt::rt_alias::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::rt_alias::OnDrawIndexed);
+  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::rt_alias::OnDrawOrDispatchIndirect);
+  reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::rt_alias::OnDispatch);
+  reshade::register_event<reshade::addon_event::present>(falcom_opt::rt_alias::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::rt_alias::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::present>(falcom_framegen::passthrough::OnGameFramePresent);
   reshade::register_event<reshade::addon_event::present>(OnPresent);
   reshade::register_event<reshade::addon_event::reshade_present>(falcom_framegen::passthrough::OnReShadePresent);
@@ -18127,26 +18144,11 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::copy_texture_region>(falcom_opt::zprepass::OnCopyTextureRegion);
   reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::zprepass::OnDispatch);
   reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_opt::zprepass::OnMapBufferRegion);
+  reshade::register_event<reshade::addon_event::unmap_buffer_region>(falcom_opt::zprepass::OnUnmapBufferRegion);
   reshade::register_event<reshade::addon_event::update_buffer_region>(falcom_opt::zprepass::OnUpdateBufferRegion);
+  reshade::register_event<reshade::addon_event::destroy_resource>(falcom_opt::zprepass::OnDestroyResource);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::zprepass::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::zprepass::OnDestroyDevice);
-  // Pillar 4 (M9): rt_alias runs BEFORE hw_copies on draw/draw_indexed so eligible COLOR_BLITs become
-  // zero-copy aliases; ineligible blits fall through to hw_copies.
-  reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::rt_alias::OnBindPipeline);
-  reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::rt_alias::OnDestroyPipeline);
-  reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
-      falcom_opt::rt_alias::OnBindRenderTargetsAndDepthStencil);
-  reshade::register_event<reshade::addon_event::clear_render_target_view>(
-      falcom_opt::rt_alias::OnClearRenderTargetView);
-  reshade::register_event<reshade::addon_event::copy_resource>(falcom_opt::rt_alias::OnCopyResource);
-  reshade::register_event<reshade::addon_event::copy_texture_region>(falcom_opt::rt_alias::OnCopyTextureRegion);
-  reshade::register_event<reshade::addon_event::draw>(falcom_opt::rt_alias::OnDraw);
-  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::rt_alias::OnDrawIndexed);
-  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
-      falcom_opt::rt_alias::OnDrawOrDispatchIndirect);
-  reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::rt_alias::OnDispatch);
-  reshade::register_event<reshade::addon_event::present>(falcom_opt::rt_alias::OnPresent);
-  reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::rt_alias::OnDestroyDevice);
   // Register zprepass draw hooks after rt_alias so any aliased PS SRV is already redirected before capture.
   reshade::register_event<reshade::addon_event::draw>(falcom_opt::zprepass::OnDraw);
   reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::zprepass::OnDrawIndexed);
@@ -22134,6 +22136,21 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
   reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+  reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::rt_alias::OnBindPipeline);
+  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::rt_alias::OnDestroyPipeline);
+  reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
+      falcom_opt::rt_alias::OnBindRenderTargetsAndDepthStencil);
+  reshade::unregister_event<reshade::addon_event::clear_render_target_view>(
+      falcom_opt::rt_alias::OnClearRenderTargetView);
+  reshade::unregister_event<reshade::addon_event::copy_resource>(falcom_opt::rt_alias::OnCopyResource);
+  reshade::unregister_event<reshade::addon_event::copy_texture_region>(falcom_opt::rt_alias::OnCopyTextureRegion);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::rt_alias::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::rt_alias::OnDrawIndexed);
+  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::rt_alias::OnDrawOrDispatchIndirect);
+  reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::rt_alias::OnDispatch);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::rt_alias::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::rt_alias::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::present>(falcom_framegen::passthrough::OnGameFramePresent);
   reshade::unregister_event<reshade::addon_event::present>(OnPresent);
   reshade::unregister_event<reshade::addon_event::reshade_present>(falcom_framegen::passthrough::OnReShadePresent);
@@ -22206,24 +22223,11 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::copy_texture_region>(falcom_opt::zprepass::OnCopyTextureRegion);
   reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::zprepass::OnDispatch);
   reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_opt::zprepass::OnMapBufferRegion);
+  reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_opt::zprepass::OnUnmapBufferRegion);
   reshade::unregister_event<reshade::addon_event::update_buffer_region>(falcom_opt::zprepass::OnUpdateBufferRegion);
+  reshade::unregister_event<reshade::addon_event::destroy_resource>(falcom_opt::zprepass::OnDestroyResource);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::zprepass::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::zprepass::OnDestroyDevice);
-  reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::rt_alias::OnBindPipeline);
-  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::rt_alias::OnDestroyPipeline);
-  reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
-      falcom_opt::rt_alias::OnBindRenderTargetsAndDepthStencil);
-  reshade::unregister_event<reshade::addon_event::clear_render_target_view>(
-      falcom_opt::rt_alias::OnClearRenderTargetView);
-  reshade::unregister_event<reshade::addon_event::copy_resource>(falcom_opt::rt_alias::OnCopyResource);
-  reshade::unregister_event<reshade::addon_event::copy_texture_region>(falcom_opt::rt_alias::OnCopyTextureRegion);
-  reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::rt_alias::OnDraw);
-  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::rt_alias::OnDrawIndexed);
-  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
-      falcom_opt::rt_alias::OnDrawOrDispatchIndirect);
-  reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::rt_alias::OnDispatch);
-  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::rt_alias::OnPresent);
-  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::rt_alias::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::zprepass::OnDraw);
   reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::zprepass::OnDrawIndexed);
   reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(

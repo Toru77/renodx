@@ -189,7 +189,7 @@ inline void DetachRedirectsForDroppedDst(ID3D11Resource* dropped_dst, uint64_t c
   redirects.resize(keep);
 }
 
-inline void HandleResourceWrite(reshade::api::command_list* cmd_list, ID3D11Resource* res) {
+inline void MaterializeAliasesFromSource(reshade::api::command_list* cmd_list, ID3D11Resource* res) {
   if (res == nullptr || cmd_list == nullptr || g_active_alias_count.load(std::memory_order_relaxed) == 0u) return;
   auto* ctx = GetNativeContext(cmd_list);
   if (ctx == nullptr) return;
@@ -197,20 +197,10 @@ inline void HandleResourceWrite(reshade::api::command_list* cmd_list, ID3D11Reso
   DeferredRelease deferred;
   std::vector<RestoreSlot> restores;
   std::vector<ID3D11Resource*> materialize_dsts;
-  uint64_t dead_count = 0u;
   uint64_t materialized_count = 0u;
   {
     const std::unique_lock lock(g_aliases.mutex);
     auto& aliases = g_aliases.aliases;
-    if (const auto it = aliases.find(res); it != aliases.end()) {
-      const AliasEntry entry = it->second;
-      DetachRedirectsForDroppedDst(it->first, cmd_key, restores, deferred);
-      deferred.resources.push_back(it->first);
-      deferred.resources.push_back(entry.src_res);
-      deferred.srvs.push_back(entry.src_srv);
-      aliases.erase(it);
-      dead_count += 1u;
-    }
     std::vector<ID3D11Resource*> source_dsts;
     for (const auto& [dst, entry] : aliases) {
       if (entry.src_res == res) {
@@ -229,18 +219,50 @@ inline void HandleResourceWrite(reshade::api::command_list* cmd_list, ID3D11Reso
       aliases.erase(it);
       materialized_count += 1u;
     }
-    g_active_alias_count.store(static_cast<uint32_t>(aliases.size()), std::memory_order_relaxed);
+    if (materialized_count != 0u) {
+      g_active_alias_count.store(static_cast<uint32_t>(aliases.size()), std::memory_order_relaxed);
+    }
   }
   for (ID3D11Resource* dst : materialize_dsts) {
     ctx->CopyResource(dst, res);
   }
   ExecuteRestores(ctx, restores);
   ReleaseDeferred(deferred);
-  if (dead_count != 0u || materialized_count != 0u) {
+  if (materialized_count != 0u) {
     const std::unique_lock lock(g_counters.mutex);
-    g_counters.frame.dead_elided += dead_count;
     g_counters.frame.materialized += materialized_count;
   }
+}
+
+inline void DeadElideAlias(reshade::api::command_list* cmd_list, ID3D11Resource* res) {
+  if (res == nullptr || cmd_list == nullptr || g_active_alias_count.load(std::memory_order_relaxed) == 0u) return;
+  auto* ctx = GetNativeContext(cmd_list);
+  if (ctx == nullptr) return;
+  const uint64_t cmd_key = cmd_list->get_native();
+  DeferredRelease deferred;
+  std::vector<RestoreSlot> restores;
+  {
+    const std::unique_lock lock(g_aliases.mutex);
+    auto& aliases = g_aliases.aliases;
+    const auto it = aliases.find(res);
+    if (it == aliases.end()) return;
+    const AliasEntry entry = it->second;
+    DetachRedirectsForDroppedDst(res, cmd_key, restores, deferred);
+    deferred.resources.push_back(it->first);
+    deferred.resources.push_back(entry.src_res);
+    deferred.srvs.push_back(entry.src_srv);
+    aliases.erase(it);
+    g_active_alias_count.store(static_cast<uint32_t>(aliases.size()), std::memory_order_relaxed);
+  }
+  ExecuteRestores(ctx, restores);
+  ReleaseDeferred(deferred);
+  const std::unique_lock lock(g_counters.mutex);
+  g_counters.frame.dead_elided += 1u;
+}
+
+inline void HandleResourceWrite(reshade::api::command_list* cmd_list, ID3D11Resource* res) {
+  DeadElideAlias(cmd_list, res);
+  MaterializeAliasesFromSource(cmd_list, res);
 }
 
 inline void MaterializeAliasForRead(reshade::api::command_list* cmd_list, ID3D11Resource* res) {
@@ -799,12 +821,38 @@ inline void HandleComputeAliasReadsAndWrites(reshade::api::command_list* cmd_lis
     ID3D11Resource* resource = nullptr;
     uav->GetResource(&resource);
     if (resource != nullptr) {
-      HandleResourceWrite(cmd_list, resource);
+      MaterializeAliasForRead(cmd_list, resource);
+      MaterializeAliasesFromSource(cmd_list, resource);
       resource->Release();
     }
     uav->Release();
   }
   RedirectBoundShaderResources(cmd_list, true);
+}
+
+inline void MaterializeBoundAliasTargets(reshade::api::command_list* cmd_list) {
+  if (cmd_list == nullptr || g_active_alias_count.load(std::memory_order_relaxed) == 0u) return;
+  auto* ctx = GetNativeContext(cmd_list);
+  if (ctx == nullptr) return;
+  std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvs = {};
+  ctx->OMGetRenderTargets(static_cast<UINT>(rtvs.size()), rtvs.data(), nullptr);
+  for (ID3D11RenderTargetView* rtv : rtvs) {
+    if (rtv == nullptr) continue;
+    ID3D11Resource* resource = nullptr;
+    rtv->GetResource(&resource);
+    if (resource != nullptr) {
+      bool is_alias_dst = false;
+      {
+        const std::shared_lock lock(g_aliases.mutex);
+        is_alias_dst = g_aliases.aliases.find(resource) != g_aliases.aliases.end();
+      }
+      if (is_alias_dst) {
+        MaterializeAliasForRead(cmd_list, resource);
+      }
+      resource->Release();
+    }
+    rtv->Release();
+  }
 }
 
 inline void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* cmd_list, uint32_t count,
@@ -824,7 +872,7 @@ inline void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* cmd_l
     ID3D11Resource* resource = nullptr;
     rtv->GetResource(&resource);
     if (resource != nullptr) {
-      HandleResourceWrite(cmd_list, resource);
+      MaterializeAliasesFromSource(cmd_list, resource);
       resource->Release();
     }
   }
@@ -833,7 +881,6 @@ inline void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* cmd_l
 inline bool OnClearRenderTargetView(reshade::api::command_list* cmd_list, reshade::api::resource_view rtv,
                                     const float* color, uint32_t rect_count, const reshade::api::rect* rects) {
   (void)color;
-  (void)rect_count;
   (void)rects;
   if (cmd_list == nullptr || rtv.handle == 0u
       || g_active_alias_count.load(std::memory_order_relaxed) == 0u) {
@@ -846,7 +893,12 @@ inline bool OnClearRenderTargetView(reshade::api::command_list* cmd_list, reshad
   ID3D11Resource* resource = nullptr;
   native_rtv->GetResource(&resource);
   if (resource != nullptr) {
-    HandleResourceWrite(cmd_list, resource);
+    MaterializeAliasesFromSource(cmd_list, resource);
+    if (rect_count == 0u) {
+      DeadElideAlias(cmd_list, resource);
+    } else {
+      MaterializeAliasForRead(cmd_list, resource);
+    }
     resource->Release();
   }
   return false;
@@ -860,8 +912,9 @@ inline bool OnCopyResource(reshade::api::command_list* cmd_list, reshade::api::r
       static_cast<uintptr_t>(source.handle));  // NOLINT(performance-no-int-to-ptr)
   auto* dst_res = reinterpret_cast<ID3D11Resource*>(
       static_cast<uintptr_t>(dest.handle));  // NOLINT(performance-no-int-to-ptr)
-  HandleResourceWrite(cmd_list, dst_res);
   MaterializeAliasForRead(cmd_list, src_res);
+  MaterializeAliasesFromSource(cmd_list, dst_res);
+  DeadElideAlias(cmd_list, dst_res);
   return false;
 }
 
@@ -872,7 +925,6 @@ inline bool OnCopyTextureRegion(reshade::api::command_list* cmd_list, reshade::a
   (void)source_subresource;
   (void)source_box;
   (void)dest_subresource;
-  (void)dest_box;
   (void)filter;
   if (cmd_list == nullptr || g_active_alias_count.load(std::memory_order_relaxed) == 0u) return false;
   if (GetNativeContext(cmd_list) == nullptr) return false;
@@ -880,8 +932,13 @@ inline bool OnCopyTextureRegion(reshade::api::command_list* cmd_list, reshade::a
       static_cast<uintptr_t>(source.handle));  // NOLINT(performance-no-int-to-ptr)
   auto* dst_res = reinterpret_cast<ID3D11Resource*>(
       static_cast<uintptr_t>(dest.handle));  // NOLINT(performance-no-int-to-ptr)
-  HandleResourceWrite(cmd_list, dst_res);
   MaterializeAliasForRead(cmd_list, src_res);
+  MaterializeAliasesFromSource(cmd_list, dst_res);
+  if (dest_box == nullptr) {
+    DeadElideAlias(cmd_list, dst_res);
+  } else {
+    MaterializeAliasForRead(cmd_list, dst_res);
+  }
   return false;
 }
 
@@ -903,6 +960,7 @@ inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t vertex_count, 
     }
   }
   if (g_active_alias_count.load(std::memory_order_relaxed) != 0u) {
+    MaterializeBoundAliasTargets(cmd_list);
     RedirectBoundShaderResources(cmd_list, false);
   }
   return false;
@@ -927,6 +985,7 @@ inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_c
     }
   }
   if (g_active_alias_count.load(std::memory_order_relaxed) != 0u) {
+    MaterializeBoundAliasTargets(cmd_list);
     RedirectBoundShaderResources(cmd_list, false);
   }
   return false;
@@ -952,6 +1011,7 @@ inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* cmd_list, resha
   if (type == reshade::api::indirect_command::dispatch) {
     HandleComputeAliasReadsAndWrites(cmd_list);
   } else {
+    MaterializeBoundAliasTargets(cmd_list);
     RedirectBoundShaderResources(cmd_list, false);
   }
   return false;
