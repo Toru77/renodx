@@ -313,10 +313,7 @@ void main(uint2 p : SV_DispatchThreadID)
     radiance = reflection.radiance;
     probe_thick = reflection.probe_result == 2u;
     if (reflection.probe_result == 3u) {
-      probe_real = 1.0;
-      if (reflection.fill_source == 2u) {
-        probe_real = max(reflection.cache_weight, reflection.probe_colour_weight);
-      }
+      probe_real = saturate(max(reflection.cache_weight, reflection.probe_colour_weight));
     }
     // With no environment cube cached yet the cb is Sky-only, and the trace fills the sky in proportion to its confidence.
     // Where the capture has not seen that direction the miss would stay black, so water takes the raw sky value there
@@ -361,8 +358,9 @@ void main(uint2 p : SV_DispatchThreadID)
     return;
   }
 
-  // M3.24j: confidence is written only in proportion to the reflection that came from screen-space hits or real probe
-  // data (probe result 3 with the colour not from the miss fallback), so a miss or fallback keeps the game's own water.
+  // M3.24j/M3.24t: confidence is written only in proportion to the reflection that came from screen-space hits or real
+  // probe data (probe result 3 coloured by a seen world-cache or probe-colour lookup, not coarse mip-fill or the miss
+  // fallback), so a miss, mip-fill or fallback keeps the game's own water.
   const float real = saturate(ssr_weight + (1.0 - ssr_weight) * probe_real);
   // M3.24h/M3.24m: layout matches refl_source where the water hole fill reads it; covered is 1 on every traced water
   // pixel that is not sky, and z is the share the hole fill should replace. Off and Game Style only set it for a thick

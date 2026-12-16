@@ -3,16 +3,17 @@
 // One group of 32x18 threads samples the centres of a 32x18 grid over the input. A sample counts when it is not sky, its
 // normal faces up (n.y > 0.8), its world position is below the camera, its horizontal distance to the camera is under
 // kWrvProbeFloorMaxHorizontal (12 m) and its drop below the camera is in [0, 25.6) m. Surface mode counts every such
-// sample; water mode keeps the water-bit test (Kai mrt0.z, both Sora games mrt0.w). Each counted sample adds one to the
-// 0.1 m drop bin in groupshared memory with InterlockedAdd; thread 0 walks the cumulative counts to the bin holding the
-// median ((count + 1) / 2-th) sample and writes float4(median_y, 0, count, 0) into the mode's slot of the two-element
-// floor buffer (slot 0 surfaces, slot 1 water), or zeros when nothing counted. The CPU takes the higher valid median,
-// water versus surface, as the reflecting floor the probe anchors above.
+// sample and also counts those under kWrvProbeFloorNearHorizontal (4 m) separately; water mode keeps the water-bit test
+// (Kai mrt0.z, both Sora games mrt0.w). Each counted sample adds one to the 0.1 m drop bin in groupshared memory with
+// InterlockedAdd; thread 0 walks the cumulative counts to the bin holding each median ((count + 1) / 2-th) sample and
+// writes float4(median_y, near_y, count, near_count) into the mode's slot of the two-element floor buffer (slot 0
+// surfaces, slot 1 water), or zeros when nothing counted. The CPU takes the higher valid 12 m median, water versus
+// surface, clamps it up to the near-camera surface median when at least 4 are counted, and anchors the probe above it.
 //
 // Inputs: t0 reflection guide (bound for the shared layout, unused since M3.24i), t1 depth, t2 mrt0, b0 cb_scene
 // (viewProjInv_g at c20), b12 WrvPass (state.x mode 0 surfaces / 1 water, state.y floor buffer slot, flags.y depth
 // inverted, flags.z profile: 0 Sora 1st, 1 Sora 2nd, 2 Kai, ao_params.xyz camera position). Outputs: u0 RWBuffer<float4>
-// floor medians (median_y, 0, count, 0).
+// floor medians (median_y, near_y, count, near_count).
 
 #include "../../include/mrt_normal.hlsli"
 #include "wrv_common.hlsli"
@@ -29,10 +30,12 @@ cbuffer cb_scene : register(b0)
 };
 
 static const float kWrvProbeFloorMaxHorizontal = 12.0;
+static const float kWrvProbeFloorNearHorizontal = 4.0;
 static const uint kWrvProbeFloorBinCount = 256u;
 static const float kWrvProbeFloorBinSize = 0.1;
 
 groupshared uint s_floor_bins[kWrvProbeFloorBinCount];
+groupshared uint s_near_bins[kWrvProbeFloorBinCount];
 
 [numthreads(32, 18, 1)]
 void main(uint3 gtid : SV_GroupThreadID)
@@ -43,7 +46,10 @@ void main(uint3 gtid : SV_GroupThreadID)
   const float3 camera = wrv_ao_params.xyz;
   const float2 uv = (float2(gtid.x, gtid.y) + 0.5) / float2(32.0, 18.0);
 
-  if (flat < kWrvProbeFloorBinCount) s_floor_bins[flat] = 0u;
+  if (flat < kWrvProbeFloorBinCount) {
+    s_floor_bins[flat] = 0u;
+    s_near_bins[flat] = 0u;
+  }
   GroupMemoryBarrierWithGroupSync();
 
   uint depth_w = 0u;
@@ -78,6 +84,9 @@ void main(uint3 gtid : SV_GroupThreadID)
               && horizontal < kWrvProbeFloorMaxHorizontal) {
             const uint bin = min((uint)(drop / kWrvProbeFloorBinSize), kWrvProbeFloorBinCount - 1u);
             InterlockedAdd(s_floor_bins[bin], 1u);
+            if (mode == 0u && horizontal < kWrvProbeFloorNearHorizontal) {
+              InterlockedAdd(s_near_bins[bin], 1u);
+            }
           }
         }
       }
@@ -87,8 +96,12 @@ void main(uint3 gtid : SV_GroupThreadID)
 
   if (flat == 0u) {
     uint count = 0u;
+    uint near_count = 0u;
     [loop]
-    for (uint bin = 0u; bin < kWrvProbeFloorBinCount; ++bin) count += s_floor_bins[bin];
+    for (uint bin = 0u; bin < kWrvProbeFloorBinCount; ++bin) {
+      count += s_floor_bins[bin];
+      near_count += s_near_bins[bin];
+    }
     if (count == 0u) {
       g_floor[slot] = float4(0.0, 0.0, 0.0, 0.0);
     } else {
@@ -104,7 +117,22 @@ void main(uint3 gtid : SV_GroupThreadID)
         }
       }
       const float median_y = camera.y - ((float)median_bin + 0.5) * kWrvProbeFloorBinSize;
-      g_floor[slot] = float4(median_y, 0.0, (float)count, 0.0);
+      float near_y = 0.0;
+      if (near_count != 0u) {
+        const uint near_target = (near_count + 1u) >> 1u;
+        uint near_cumulative = 0u;
+        uint near_median_bin = 0u;
+        [loop]
+        for (uint bin = 0u; bin < kWrvProbeFloorBinCount; ++bin) {
+          near_cumulative += s_near_bins[bin];
+          if (near_cumulative >= near_target) {
+            near_median_bin = bin;
+            break;
+          }
+        }
+        near_y = camera.y - ((float)near_median_bin + 0.5) * kWrvProbeFloorBinSize;
+      }
+      g_floor[slot] = float4(median_y, near_y, (float)count, (float)near_count);
     }
   }
 }

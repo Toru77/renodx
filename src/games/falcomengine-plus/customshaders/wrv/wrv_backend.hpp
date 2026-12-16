@@ -7725,6 +7725,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
           const float* slots = static_cast<const float*>(mapped.pData);
           const uint32_t surface_count = static_cast<uint32_t>(std::max(0.f, std::round(slots[2])));
           const uint32_t water_count = static_cast<uint32_t>(std::max(0.f, std::round(slots[6])));
+          const uint32_t near_surface_count = static_cast<uint32_t>(std::max(0.f, std::round(slots[3])));
           float measured = 0.f;
           bool measured_valid = false;
           if (surface_count >= 8u) {
@@ -7734,6 +7735,10 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
           if (water_count >= 8u) {
             const float water = slots[4];
             measured = measured_valid ? std::max(measured, water) : water;
+            measured_valid = true;
+          }
+          if (near_surface_count >= 4u) {
+            measured = measured_valid ? std::max(measured, slots[1]) : slots[1];
             measured_valid = true;
           }
           if (measured_valid) {
