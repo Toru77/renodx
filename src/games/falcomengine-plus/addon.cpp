@@ -69,6 +69,7 @@
 #include "./falcom_opt/opt_timer.hpp"
 #include "./falcom_opt/opt_shadow_raster.hpp"
 #include "./falcom_opt/opt_lighting_spec.hpp"
+#include "./falcom_opt/opt_gbuffer.hpp"
 
 namespace {
 
@@ -18096,6 +18097,16 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       falcom_opt::shadow_raster::OnDrawOrDispatchIndirect);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
+  reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::gbuffer::OnBindPipeline);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::gbuffer::OnDrawIndexed);
+  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::gbuffer::OnDrawOrDispatchIndirect);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::gbuffer::OnDestroyPipeline);
+  reshade::register_event<reshade::addon_event::present>(falcom_opt::gbuffer::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::gbuffer::OnDestroyDevice);
+  reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_opt::gbuffer::OnMapBufferRegion);
+  reshade::register_event<reshade::addon_event::unmap_buffer_region>(falcom_opt::gbuffer::OnUnmapBufferRegion);
+  reshade::register_event<reshade::addon_event::update_buffer_region>(falcom_opt::gbuffer::OnUpdateBufferRegion);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::lighting_spec::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::lighting_spec::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
@@ -19495,6 +19506,32 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
                  "them at runtime; a compiling or disabled variant falls back to the full shader.",
       .labels = {"Off", "On"},
       .on_change = []() { falcom_opt::lighting_spec::SyncEnabled(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "OptGBufferEarlyZ",
+      .binding = &falcom_opt::gbuffer::g_earlyz_setting,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "G-Buffer Early-Z",
+      .section = "Optimizations",
+      .tooltip = "Non-hash-based: swaps opaque 3-4 MRT G-buffer pixel shaders for a companion with discard removed "
+                 "and force-early-depth enabled, restoring hardware Early-Z on P023. Near-camera fade dither is "
+                 "skipped while active.",
+      .labels = {"Off", "On (No Near-Fade)"},
+      .on_change = []() { falcom_opt::gbuffer::SyncEnabled(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "OptSkinnedPredication",
+      .binding = &falcom_opt::gbuffer::g_predication_setting,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Skinned Occlusion Predication",
+      .section = "Optimizations",
+      .tooltip = "Non-hash-based: wraps direct skinned P023 draws with a previous-frame occlusion predicate and "
+                 "refreshes unpredicated periodically and around camera movement so occluded characters never "
+                 "stay hidden.",
+      .labels = {"Off", "On"},
+      .on_change = []() { falcom_opt::gbuffer::SyncEnabled(); },
   });
   settings.push_back(new renodx::utils::settings::Setting{
       .key = "OptDebugLog",
@@ -21909,6 +21946,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_wrv::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::hw_copies::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::shadow_raster::OnInitPipeline);
+  renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::gbuffer::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::timer::OnInitPipeline);
   // A74 M1.6: utils::pipeline only accepts callbacks once mods::shader::Use has attached it.
   if (falcom_world::g_state.supported && (falcom_world::HookOffMask() & 128u) == 0u) {
@@ -21983,6 +22021,16 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
       falcom_opt::shadow_raster::OnDrawOrDispatchIndirect);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
+  reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::gbuffer::OnBindPipeline);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::gbuffer::OnDrawIndexed);
+  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::gbuffer::OnDrawOrDispatchIndirect);
+  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::gbuffer::OnDestroyPipeline);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::gbuffer::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::gbuffer::OnDestroyDevice);
+  reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_opt::gbuffer::OnMapBufferRegion);
+  reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_opt::gbuffer::OnUnmapBufferRegion);
+  reshade::unregister_event<reshade::addon_event::update_buffer_region>(falcom_opt::gbuffer::OnUpdateBufferRegion);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::lighting_spec::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::lighting_spec::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
@@ -22017,6 +22065,7 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_wrv::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::hw_copies::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::shadow_raster::OnInitPipeline);
+  renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::gbuffer::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::timer::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
   renodx::utils::command_action::Unregister(falcom_world::rt12::ForwardEnvDrawCallback{});
