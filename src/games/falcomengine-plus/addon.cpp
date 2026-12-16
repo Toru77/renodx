@@ -17990,6 +17990,14 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
       falcom_opt::tracy_prof::OnDrawOrDispatchIndirect);
   reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::tracy_prof::OnDispatch);
+  reshade::register_event<reshade::addon_event::clear_render_target_view>(
+      falcom_opt::tracy_prof::OnClearRenderTargetView);
+  reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(
+      falcom_opt::tracy_prof::OnClearDepthStencilView);
+  reshade::register_event<reshade::addon_event::copy_resource>(falcom_opt::tracy_prof::OnCopyResource);
+  reshade::register_event<reshade::addon_event::copy_texture_region>(falcom_opt::tracy_prof::OnCopyTextureRegion);
+  reshade::register_event<reshade::addon_event::update_buffer_region>(
+      falcom_opt::tracy_prof::OnUpdateBufferRegion);
   reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_opt::tracy_prof::OnMapBufferRegion);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::tracy_prof::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::tracy_prof::OnDestroyDevice);
@@ -22129,6 +22137,14 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
       falcom_opt::tracy_prof::OnDrawOrDispatchIndirect);
   reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::tracy_prof::OnDispatch);
+  reshade::unregister_event<reshade::addon_event::clear_render_target_view>(
+      falcom_opt::tracy_prof::OnClearRenderTargetView);
+  reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(
+      falcom_opt::tracy_prof::OnClearDepthStencilView);
+  reshade::unregister_event<reshade::addon_event::copy_resource>(falcom_opt::tracy_prof::OnCopyResource);
+  reshade::unregister_event<reshade::addon_event::copy_texture_region>(falcom_opt::tracy_prof::OnCopyTextureRegion);
+  reshade::unregister_event<reshade::addon_event::update_buffer_region>(
+      falcom_opt::tracy_prof::OnUpdateBufferRegion);
   reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_opt::tracy_prof::OnMapBufferRegion);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::tracy_prof::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::tracy_prof::OnDestroyDevice);
