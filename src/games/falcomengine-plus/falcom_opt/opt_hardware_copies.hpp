@@ -792,7 +792,7 @@ inline void OnPresent(reshade::api::command_queue* /*queue*/, reshade::api::swap
         last_frame.depth_only_rtv_unbound, total.color_converted, total.depth_converted,
         total.depth_skipped_noop, total.depth_only_rtv_unbound);
     const std::unique_lock lock(falcom_opt::g_opt_snapshot.mutex);
-    falcom_opt::g_opt_snapshot.extra_sections = section;
+    falcom_opt::g_opt_snapshot.hw_copies_section = section;
   }
 }
 

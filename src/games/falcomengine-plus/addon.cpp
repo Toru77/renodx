@@ -66,6 +66,7 @@
 #include "./customshaders/wrv/wrv_capture.hpp"  // WRV M1.2: non-blocking debug-view screenshot capture
 #include "./falcom_opt/opt_report.hpp"
 #include "./falcom_opt/opt_hardware_copies.hpp"
+#include "./falcom_opt/opt_timer.hpp"
 
 namespace {
 
@@ -18062,6 +18063,11 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   // dispatches present subscribers in registration order.
   reshade::register_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+  reshade::register_event<reshade::addon_event::draw>(falcom_opt::timer::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::timer::OnDrawIndexed);
+  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::timer::OnDrawOrDispatchIndirect);
+  reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::timer::OnDispatch);
   reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::hw_copies::OnBindPipeline);
   reshade::register_event<reshade::addon_event::draw>(falcom_opt::hw_copies::OnDraw);
   reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::hw_copies::OnDrawIndexed);
@@ -18072,7 +18078,9 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::hw_copies::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::destroy_resource>(falcom_opt::hw_copies::OnDestroyResource);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::hw_copies::OnPresent);
+  reshade::register_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::timer::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::backend::OnDestroyDevice);
@@ -21902,6 +21910,11 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
   reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::timer::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::timer::OnDrawIndexed);
+  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_opt::timer::OnDrawOrDispatchIndirect);
+  reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::timer::OnDispatch);
   reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::hw_copies::OnBindPipeline);
   reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::hw_copies::OnDraw);
   reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::hw_copies::OnDrawIndexed);
@@ -21912,7 +21925,9 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::hw_copies::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::destroy_resource>(falcom_opt::hw_copies::OnDestroyResource);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::hw_copies::OnPresent);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::timer::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);

@@ -217,9 +217,9 @@ Character Shadowing adds a camera-space contact pass and combines its result in 
 
 #### Game GPU optimizations
 
-The Optimizations tab hosts the in-memory Debug Log and Copy Report diagnostics, which never write log files or touch disk, plus Hardware Texture Copies, which replaces classified 1-sample fullscreen color/depth copy shaders with native D3D11 `CopySubresourceRegion`, skips provably unchanged depth copies, and unbinds unused render targets on depth-only pixel shaders. With Debug Log On, Copy Report copies the collected optimization report to the Windows clipboard.
+The Optimizations tab hosts the in-memory Debug Log and Copy Report diagnostics, which never write log files or touch disk, plus Hardware Texture Copies, which replaces classified 1-sample fullscreen color/depth copy shaders with native D3D11 `CopySubresourceRegion`, skips provably unchanged depth copies, and unbinds unused render targets on depth-only pixel shaders. With Debug Log On, Copy Report copies the collected hardware-copy counters and a pass-level GPU/CPU timer — using a non-blocking timestamp-query ring for overlapped frame and per-pass timings (`shadows`, G-buffer world/skinned, `transparent_water`, `other`) — to the Windows clipboard.
 
-**Code:** [`falcom_opt/opt_report.hpp`](falcom_opt/opt_report.hpp), [`falcom_opt/opt_hardware_copies.hpp`](falcom_opt/opt_hardware_copies.hpp), [`falcom_opt/findings.md`](falcom_opt/findings.md).
+**Code:** [`falcom_opt/opt_report.hpp`](falcom_opt/opt_report.hpp), [`falcom_opt/opt_hardware_copies.hpp`](falcom_opt/opt_hardware_copies.hpp), [`falcom_opt/opt_timer.hpp`](falcom_opt/opt_timer.hpp), [`falcom_opt/findings.md`](falcom_opt/findings.md).
 
 #### Character outline
 

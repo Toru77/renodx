@@ -25,7 +25,9 @@ struct OptDiagSnapshot {
   mutable std::shared_mutex mutex;
   uint64_t frames_observed = 0u;
   std::string status = "idle";
-  std::string extra_sections;
+  std::string timer_section;
+  std::string hw_copies_section;
+  std::string shadow_opt_section;
 };
 
 inline OptDiagSnapshot g_opt_snapshot;
@@ -38,12 +40,16 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
   if (!g_diag_enabled.load(std::memory_order_relaxed) || g_debug_log_enabled < 0.5f) return false;
   uint64_t frames_observed = 0u;
   std::string status;
-  std::string extra_sections;
+  std::string timer_section;
+  std::string hw_copies_section;
+  std::string shadow_opt_section;
   {
     const std::shared_lock lock(g_opt_snapshot.mutex);
     frames_observed = g_opt_snapshot.frames_observed;
     status = g_opt_snapshot.status;
-    extra_sections = g_opt_snapshot.extra_sections;
+    timer_section = g_opt_snapshot.timer_section;
+    hw_copies_section = g_opt_snapshot.hw_copies_section;
+    shadow_opt_section = g_opt_snapshot.shadow_opt_section;
   }
   std::string report = std::format(
       "=== Falcom Engine+ Optimizations Report ===\n"
@@ -52,12 +58,15 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
       "frames_observed: {}\n"
       "status: {}\n",
       game_tag, frames_observed, status);
-  if (!extra_sections.empty()) {
-    report += extra_sections;
-    if (report.back() != '\n') {
-      report += '\n';
-    }
-  }
+  const auto append_section = [&report](const std::string& section) {
+    if (section.empty()) return;
+    if (!report.empty() && report.back() != '\n') report += '\n';
+    report += section;
+    if (report.back() != '\n') report += '\n';
+  };
+  append_section(timer_section);
+  append_section(hw_copies_section);
+  append_section(shadow_opt_section);
   bool copied = false;
   if (OpenClipboard(nullptr) != FALSE) {
     EmptyClipboard();
