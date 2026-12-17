@@ -127,6 +127,30 @@ struct CbShadowEntry {
 // Immediate-context thread only.
 inline std::unordered_map<ID3D11Resource*, CbShadowEntry> g_cb_cache;
 
+// Read-only helpers for immediate-context consumers; the shadow maps are mutated only on that same thread.
+inline ID3D11Buffer* GetBoundCb(bool is_compute, uint32_t slot) {
+  if (slot >= 14u) return nullptr;
+  if (is_compute) {
+    if ((g_shadow.cs_cb_mask & (uint16_t{1u} << slot)) == 0u) return nullptr;
+    return g_shadow.cs_cbs[slot];
+  }
+  if ((g_shadow.ps_cb_mask & (uint16_t{1u} << slot)) == 0u) return nullptr;
+  return g_shadow.ps_cbs[slot];
+}
+
+inline bool TryReadCachedCbWord(ID3D11Buffer* buffer, uint32_t byte_offset, uint32_t* out_word) {
+  if (buffer == nullptr || out_word == nullptr) return false;
+  const auto it = g_cb_cache.find(buffer);
+  if (it == g_cb_cache.end()) return false;
+  const CbShadowEntry& entry = it->second;
+  if (!entry.is_cb || !entry.valid || byte_offset > entry.byte_width
+      || 4u > entry.byte_width - byte_offset || entry.bytes.size() < entry.byte_width) {
+    return false;
+  }
+  std::memcpy(out_word, entry.bytes.data() + byte_offset, 4u);
+  return true;
+}
+
 inline std::shared_mutex g_destroy_mutex;
 inline std::vector<ID3D11Resource*> g_destroyed_queue;
 inline std::atomic<bool> g_has_destroyed{false};

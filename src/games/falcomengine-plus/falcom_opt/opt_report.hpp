@@ -28,7 +28,7 @@ struct OptDiagSnapshot {
   std::string timer_section;
   std::string shadow_opt_section;
   std::string lighting_spec_section;
-  std::string state_cache_section;
+  std::string shader_spec_section;
   std::string vtable_filter_section;
 };
 
@@ -45,7 +45,7 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
   std::string timer_section;
   std::string shadow_opt_section;
   std::string lighting_spec_section;
-  std::string state_cache_section;
+  std::string shader_spec_section;
   std::string vtable_filter_section;
   {
     const std::shared_lock lock(g_opt_snapshot.mutex);
@@ -54,7 +54,7 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
     timer_section = g_opt_snapshot.timer_section;
     shadow_opt_section = g_opt_snapshot.shadow_opt_section;
     lighting_spec_section = g_opt_snapshot.lighting_spec_section;
-    state_cache_section = g_opt_snapshot.state_cache_section;
+    shader_spec_section = g_opt_snapshot.shader_spec_section;
     vtable_filter_section = g_opt_snapshot.vtable_filter_section;
   }
   std::string report = std::format(
@@ -73,7 +73,7 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
   append_section(timer_section);
   append_section(shadow_opt_section);
   append_section(lighting_spec_section);
-  append_section(state_cache_section);
+  append_section(shader_spec_section);
   append_section(vtable_filter_section);
   bool copied = false;
   if (OpenClipboard(nullptr) != FALSE) {

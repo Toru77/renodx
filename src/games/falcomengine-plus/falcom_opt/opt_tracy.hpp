@@ -6,8 +6,6 @@
 
 #include "../../../utils/pipeline.hpp"
 
-#include "./opt_state_cache.hpp"
-
 #ifdef FALCOM_TRACY_ENABLE
 
 #ifndef TRACY_ENABLE
@@ -17,6 +15,7 @@
 #include <Windows.h>
 #include <d3d11.h>
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -204,22 +203,50 @@ inline void ObservePass(reshade::api::command_list* cmd_list, bool is_compute) {
       crc32 = is_compute ? it->second.cs_crc32 : it->second.ps_crc32;
     }
   }
-  falcom_opt::state_cache::TargetState targets{};
-  falcom_opt::state_cache::GetTargetState(native_key, &targets);
+  uint32_t rtv_count = 0u;
+  bool dsv_bound = false;
+  bool valid_om = false;
+  bool valid_vp = false;
+  uint16_t vp_w = 0u;
+  uint16_t vp_h = 0u;
+  auto* native_ctx = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(native_key));
+  if (native_ctx != nullptr) {
+    std::array<ID3D11RenderTargetView*, 8> rtvs = {};
+    ID3D11DepthStencilView* dsv = nullptr;
+    native_ctx->OMGetRenderTargets(static_cast<UINT>(rtvs.size()), rtvs.data(), &dsv);
+    for (ID3D11RenderTargetView* rtv : rtvs) {
+      if (rtv == nullptr) continue;
+      ++rtv_count;
+      rtv->Release();
+    }
+    dsv_bound = dsv != nullptr;
+    if (dsv != nullptr) {
+      dsv->Release();
+    }
+    valid_om = true;
+    D3D11_VIEWPORT viewport = {};
+    UINT viewport_count = 1u;
+    native_ctx->RSGetViewports(&viewport_count, &viewport);
+    if (viewport_count > 0u) {
+      vp_w = static_cast<uint16_t>(viewport.Width);
+      vp_h = static_cast<uint16_t>(viewport.Height);
+      valid_vp = true;
+    }
+  }
   bool is_gbuffer = false;
   bool is_shadow_group = false;
   uint32_t group_crc32 = crc32;
-  if (!is_compute && targets.valid_om && targets.rtv_count >= 3u && targets.dsv_handle != 0u) {
+  if (!is_compute && valid_om && rtv_count >= 3u && dsv_bound) {
     is_gbuffer = true;
     group_crc32 = 0xFFFFFFFEu;
-  } else if (!is_compute && targets.valid_vp && targets.vp_w == 4096u && targets.vp_h == 4096u
+  } else if (!is_compute && valid_vp && vp_w == 4096u && vp_h == 4096u
              && crc32 != 0x7EE16CCBu && crc32 != 0xDB25D13Eu && crc32 != 0x30190562u) {
     is_shadow_group = true;
     group_crc32 = 0xFFFFFFFDu;
   }
   if (g_active_zone_key.valid && g_active_zone_key.cmd_list_native == native_key
       && g_active_zone_key.is_compute == is_compute && g_active_zone_key.crc32 == group_crc32
-      && g_active_zone_key.vp_w == targets.vp_w && g_active_zone_key.vp_h == targets.vp_h) {
+      && g_active_zone_key.vp_w == vp_w && g_active_zone_key.vp_h == vp_h) {
     return;
   }
   TracyD3D11Ctx ctx = nullptr;
@@ -255,13 +282,13 @@ inline void ObservePass(reshade::api::command_list* cmd_list, bool is_compute) {
   }
   std::string label;
   if (is_gbuffer) {
-    label = std::format("PS GBUFFER [{}x{} {}RTV]", targets.vp_w, targets.vp_h, targets.rtv_count);
+    label = std::format("PS GBUFFER [{}x{} {}RTV]", vp_w, vp_h, rtv_count);
   } else if (is_shadow_group) {
     label = "PS SHADOW_GRP [4096x4096]";
   } else if (is_compute) {
     label = std::format("CS 0x{:08X}", crc32);
-  } else if (targets.valid_vp && targets.vp_w > 0u) {
-    label = std::format("PS 0x{:08X} [{}x{}]", crc32, targets.vp_w, targets.vp_h);
+  } else if (valid_vp && vp_w > 0u) {
+    label = std::format("PS 0x{:08X} [{}x{}]", crc32, vp_w, vp_h);
   } else {
     label = std::format("PS 0x{:08X}", crc32);
   }
@@ -280,8 +307,8 @@ inline void ObservePass(reshade::api::command_list* cmd_list, bool is_compute) {
                        .crc32 = group_crc32,
                        .is_compute = is_compute,
                        .valid = true,
-                       .vp_w = targets.vp_w,
-                       .vp_h = targets.vp_h};
+                       .vp_w = vp_w,
+                       .vp_h = vp_h};
 }
 
 inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t /*vertex_count*/,
