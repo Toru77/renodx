@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <shared_mutex>
@@ -75,6 +76,10 @@ struct WrvForwardDraw {
 struct WrvForwardCopies {
   std::array<std::array<ID3D11Buffer*, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT>, 2> constants = {};
   std::array<std::array<ID3D11Buffer*, falcom_world::contract::kForwardEnvMaxSrvSlot>, 2> resources = {};
+  std::array<std::array<ID3D11ShaderResourceView*, falcom_world::contract::kForwardEnvMaxSrvSlot>, 2>
+      resource_views = {};
+  std::array<std::array<D3D11_SHADER_RESOURCE_VIEW_DESC, falcom_world::contract::kForwardEnvMaxSrvSlot>, 2>
+      resource_view_descs = {};
 };
 
 struct WrvForwardReplayTarget {
@@ -176,6 +181,9 @@ inline void ReleaseForwardResources() {
   for (auto& copies : g_forward.copies) {
     for (auto& stage : copies.constants) {
       for (auto*& buffer : stage) ReleaseForwardRef(&buffer);
+    }
+    for (auto& stage : copies.resource_views) {
+      for (auto*& view : stage) ReleaseForwardRef(&view);
     }
     for (auto& stage : copies.resources) {
       for (auto*& buffer : stage) ReleaseForwardRef(&buffer);
@@ -376,6 +384,7 @@ struct WrvForwardDrawCallback {
       g_forward.stats_frame = frame;
     }
     bool patched = false;
+    int32_t gbuffer_flag = -1;
     {
       auto& registry = falcom_world::contract::Registry();
       std::shared_lock lock(registry.mutex);
@@ -383,6 +392,8 @@ struct WrvForwardDrawCallback {
       if (status != registry.forward_env_patch.end()) {
         patched = std::string_view(status->second).starts_with("patched");
       }
+      const auto info = registry.forward_env.find(traits.hash);
+      if (info != registry.forward_env.end()) gbuffer_flag = info->second.gbuffer_flag;
     }
     if (!patched) {
       if (g_forward.glass_exports == 0u && g_forward.opaque_exports == 0u) {
@@ -400,6 +411,12 @@ struct WrvForwardDrawCallback {
       D3D11_BLEND_DESC blend_desc = {};
       blend->GetDesc(&blend_desc);
       blended = blend_desc.RenderTarget[0].BlendEnable != FALSE;
+    }
+    if (gbuffer_flag >= 0) {
+      const uint32_t flag = static_cast<uint32_t>(gbuffer_flag);
+      const uint32_t role_flag = (blended ? falcom_world::contract::kForwardEnvGlassFlag
+                                          : falcom_world::contract::kForwardEnvCharacterFlag);
+      if ((flag & role_flag) == 0u) return {};
     }
     if (!blended && mode < 2u) return {};
     if (!blended && g_forward.replay_frame == frame) return {};
@@ -455,6 +472,13 @@ struct WrvForwardDrawCallback {
             std::format("size_{}x{}_vs_{}x{}", rt0_desc.Width, rt0_desc.Height, internal_w, internal_h);
       }
       return {};
+    }
+    if (!blended) {
+      if (!depth
+          || (g_forward.draw_count > 0u && (rtvs[0].Get() != g_forward.draws[0].rtv0
+                                           || depth.Get() != g_forward.draws[0].dsv))) {
+        return {};
+      }
     }
 
     Microsoft::WRL::ComPtr<ID3D11Device> device;
@@ -523,7 +547,9 @@ struct WrvForwardDrawCallback {
         draw.rtv0 = rtvs[0].Detach();
         draw.dsv = depth.Detach();
         WrvForwardCopies& copies = g_forward.copies[g_forward.draw_count];
-        const auto copy_buffer = [&](ID3D11Buffer** storage, ID3D11Buffer* source, UINT bind_flags) -> bool {
+        const auto copy_buffer = [&](ID3D11Buffer** storage, ID3D11Buffer* source, UINT bind_flags,
+                                     bool* recreated) -> bool {
+          if (recreated != nullptr) *recreated = false;
           D3D11_BUFFER_DESC wanted = {};
           source->GetDesc(&wanted);
           wanted.Usage = D3D11_USAGE_DEFAULT;
@@ -536,6 +562,7 @@ struct WrvForwardDrawCallback {
               || existing.MiscFlags != wanted.MiscFlags || existing.StructureByteStride != wanted.StructureByteStride) {
             ReleaseForwardRef(storage);
             if (FAILED(device->CreateBuffer(&wanted, nullptr, storage))) return false;
+            if (recreated != nullptr) *recreated = true;
           }
           ctx->CopyResource(*storage, source);
           return true;
@@ -545,7 +572,10 @@ struct WrvForwardDrawCallback {
           for (uint32_t slot = 0u; slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; ++slot) {
             ID3D11Buffer* const source = draw.constant_buffers[stage][slot];
             if (source == nullptr) continue;
-            if (!copy_buffer(&copies.constants[stage][slot], source, D3D11_BIND_CONSTANT_BUFFER)) {
+            D3D11_BUFFER_DESC source_desc = {};
+            source->GetDesc(&source_desc);
+            if (source_desc.Usage != D3D11_USAGE_DYNAMIC) continue;
+            if (!copy_buffer(&copies.constants[stage][slot], source, D3D11_BIND_CONSTANT_BUFFER, nullptr)) {
               snapshot_ok = false;
               break;
             }
@@ -572,18 +602,30 @@ struct WrvForwardDrawCallback {
               D3D11_BUFFER_DESC buffer_desc = {};
               if (buffer) buffer->GetDesc(&buffer_desc);
               if (!buffer || buffer_desc.Usage != D3D11_USAGE_DYNAMIC) continue;
-              if (!copy_buffer(&copies.resources[stage][slot], buffer.Get(), D3D11_BIND_SHADER_RESOURCE)) {
+              bool buffer_recreated = false;
+              if (!copy_buffer(&copies.resources[stage][slot], buffer.Get(), D3D11_BIND_SHADER_RESOURCE,
+                               &buffer_recreated)) {
                 snapshot_ok = false;
                 break;
               }
-              Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> copied_view;
-              if (FAILED(device->CreateShaderResourceView(copies.resources[stage][slot], &view_desc,
-                                                          copied_view.GetAddressOf()))) {
-                snapshot_ok = false;
-                break;
+              ID3D11ShaderResourceView* cached_view = copies.resource_views[stage][slot];
+              const bool recreate_view = buffer_recreated || cached_view == nullptr
+                  || std::memcmp(&copies.resource_view_descs[stage][slot], &view_desc, sizeof(view_desc)) != 0;
+              if (recreate_view) {
+                ReleaseForwardRef(&copies.resource_views[stage][slot]);
+                Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> copied_view;
+                if (FAILED(device->CreateShaderResourceView(copies.resources[stage][slot], &view_desc,
+                                                            copied_view.GetAddressOf()))) {
+                  snapshot_ok = false;
+                  break;
+                }
+                copies.resource_views[stage][slot] = copied_view.Detach();
+                copies.resource_view_descs[stage][slot] = view_desc;
+                cached_view = copies.resource_views[stage][slot];
               }
+              cached_view->AddRef();
               view->Release();
-              draw.shader_resources[stage][slot] = copied_view.Detach();
+              draw.shader_resources[stage][slot] = cached_view;
             }
           }
         }
