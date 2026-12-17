@@ -12,6 +12,7 @@
 #include <format>
 #include <shared_mutex>
 #include <string>
+#include <vector>
 
 #include <include/reshade.hpp>
 
@@ -58,19 +59,40 @@ struct LayoutState {
 };
 
 inline LayoutState g_layout_state;
+inline std::atomic<bool> g_layout_ready{false};
+inline SceneCbLayout g_layout_snapshot{};
+inline std::array<uint8_t, MAX_SCENE_CB_BYTES> g_cb_patch_scratch{};
 
-struct DsvSliceEntry {
+struct DsvCacheEntry {
   ID3D11DepthStencilView* view = nullptr;
   int8_t slice = -1;
+  bool is_full_array_csm = false;
+  bool is_square_shadow_diag = false;
+  bool view_is_array = false;
+  uint8_t view_array_size = 0u;
+  uint8_t first_slice = 0u;
+  uint8_t tex_array_size = 0u;
+  uint32_t width = 0u;
+  DXGI_FORMAT dsv_format = DXGI_FORMAT_UNKNOWN;
+  uint32_t dsv_flags = 0u;
+  uint32_t mip_slice = 0u;
+  std::array<ID3D11DepthStencilView*, MAX_CASCADES> per_slice_dsvs{};
+  uint32_t frame_clears = 0u;
+  uint32_t frame_draws = 0u;
+  uint32_t last_frame_clears = 0u;
+  uint32_t last_frame_draws = 0u;
 };
 
-struct DsvSliceCache {
-  mutable std::shared_mutex mutex;
-  std::array<DsvSliceEntry, DSV_CACHE_CAPACITY> entries{};
-  uint32_t count = 0u;
-};
+inline std::array<DsvCacheEntry, DSV_CACHE_CAPACITY> g_dsv_cache{};
+inline uint32_t g_dsv_cache_count = 0u;
+inline std::shared_mutex g_destroyed_dsv_mutex;
+inline std::vector<ID3D11DepthStencilView*> g_destroyed_dsv_queue;
+inline std::atomic<bool> g_has_destroyed_dsv{false};
+inline int32_t g_current_dsv_index = -1;
+inline std::atomic<bool> g_current_dsv_skip{false};
 
-inline DsvSliceCache g_dsv_cache;
+using ClearDepthStencilViewFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11DepthStencilView*, UINT, FLOAT,
+                                                         UINT8);
 
 struct CascadeState {
   bool should_skip_this_frame = false;
@@ -106,7 +128,6 @@ struct TimesliceCounterState {
 inline TimesliceCounterState g_counters;
 
 inline std::atomic<ID3D11Resource*> g_cb_scene_buffer{nullptr};
-inline std::atomic<bool> g_current_dsv_skip{false};
 
 struct DynamicSceneCbMap {
   bool active = false;
@@ -120,60 +141,221 @@ struct DynamicSceneCbMap {
 // Immediate-context Map/Unmap pairing only.
 inline DynamicSceneCbMap g_dynamic_map;
 
-inline int8_t ClassifyShadowDsv(reshade::api::resource_view dsv) {
-  if (dsv.handle == 0u) return -1;
-  auto* native_dsv =
-      reinterpret_cast<ID3D11DepthStencilView*>(static_cast<uintptr_t>(dsv.handle));  // NOLINT(performance-no-int-to-ptr)
-  if (native_dsv == nullptr) return -1;
+inline void DrainDestroyedDsvs() {
+  if (!g_has_destroyed_dsv.load(std::memory_order_acquire)) return;
+  std::vector<ID3D11DepthStencilView*> destroyed;
   {
-    const std::shared_lock lock(g_dsv_cache.mutex);
-    for (uint32_t index = 0u; index < g_dsv_cache.count; ++index) {
-      if (g_dsv_cache.entries[index].view == native_dsv) return g_dsv_cache.entries[index].slice;
+    const std::unique_lock lock(g_destroyed_dsv_mutex);
+    destroyed.swap(g_destroyed_dsv_queue);
+    g_has_destroyed_dsv.store(false, std::memory_order_release);
+  }
+  for (ID3D11DepthStencilView* view : destroyed) {
+    if (view == nullptr) continue;
+    for (uint32_t index = 0u; index < g_dsv_cache_count; ++index) {
+      DsvCacheEntry& entry = g_dsv_cache[index];
+      if (entry.view != view) continue;
+      for (ID3D11DepthStencilView* slice_view : entry.per_slice_dsvs) {
+        if (slice_view != nullptr) slice_view->Release();
+      }
+      if (g_current_dsv_index == static_cast<int32_t>(index)) {
+        g_current_dsv_index = -1;
+        g_current_dsv_skip.store(false, std::memory_order_relaxed);
+      }
+      entry = DsvCacheEntry{};
+      break;
     }
   }
-  int8_t slice = -1;
+}
+
+inline int32_t LookupOrClassifyDsv(ID3D11DepthStencilView* dsv) {
+  if (dsv == nullptr) return -1;
+  if (g_has_destroyed_dsv.load(std::memory_order_acquire)) DrainDestroyedDsvs();
+  for (uint32_t index = 0u; index < g_dsv_cache_count; ++index) {
+    if (g_dsv_cache[index].view == dsv) return static_cast<int32_t>(index);
+  }
+  DsvCacheEntry entry{};
+  entry.view = dsv;
   D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc{};
-  native_dsv->GetDesc(&dsv_desc);
-  if (dsv_desc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY
-      && dsv_desc.Texture2DArray.ArraySize == 1u && dsv_desc.Texture2DArray.FirstArraySlice < MAX_CASCADES) {
-    ID3D11Resource* resource = nullptr;
-    native_dsv->GetResource(&resource);
-    if (resource != nullptr) {
-      D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
-      resource->GetType(&dimension);
-      if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
-        D3D11_TEXTURE2D_DESC texture_desc{};
-        static_cast<ID3D11Texture2D*>(resource)->GetDesc(&texture_desc);
-        const bool format_ok =
-            texture_desc.Format == DXGI_FORMAT_R32_TYPELESS || texture_desc.Format == DXGI_FORMAT_D32_FLOAT
-            || texture_desc.Format == DXGI_FORMAT_R16_TYPELESS || texture_desc.Format == DXGI_FORMAT_D16_UNORM
-            || texture_desc.Format == DXGI_FORMAT_R24G8_TYPELESS
-            || texture_desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT;
-        if (texture_desc.ArraySize >= 2u && texture_desc.ArraySize <= MAX_CASCADES
-            && texture_desc.Width == texture_desc.Height && texture_desc.Width >= 1024u && format_ok) {
-          slice = static_cast<int8_t>(dsv_desc.Texture2DArray.FirstArraySlice);
+  dsv->GetDesc(&dsv_desc);
+  entry.dsv_format = dsv_desc.Format;
+  entry.dsv_flags = dsv_desc.Flags;
+  const bool view_is_texture2d = dsv_desc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2D;
+  const bool view_is_array = dsv_desc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+  entry.view_is_array = view_is_array;
+  entry.view_array_size = 1u;
+  if (view_is_texture2d) {
+    entry.mip_slice = dsv_desc.Texture2D.MipSlice;
+  } else if (view_is_array) {
+    entry.view_array_size =
+        static_cast<uint8_t>(std::min<uint32_t>(dsv_desc.Texture2DArray.ArraySize, 0xFFu));
+    entry.first_slice =
+        static_cast<uint8_t>(std::min<uint32_t>(dsv_desc.Texture2DArray.FirstArraySlice, 0xFFu));
+    entry.mip_slice = dsv_desc.Texture2DArray.MipSlice;
+  }
+  ID3D11Resource* resource = nullptr;
+  dsv->GetResource(&resource);
+  if (resource != nullptr) {
+    D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    resource->GetType(&dimension);
+    if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+      D3D11_TEXTURE2D_DESC texture_desc{};
+      static_cast<ID3D11Texture2D*>(resource)->GetDesc(&texture_desc);
+      const bool depth_format_ok =
+          texture_desc.Format == DXGI_FORMAT_R32_TYPELESS || texture_desc.Format == DXGI_FORMAT_D32_FLOAT
+          || texture_desc.Format == DXGI_FORMAT_R16_TYPELESS || texture_desc.Format == DXGI_FORMAT_D16_UNORM
+          || texture_desc.Format == DXGI_FORMAT_R24G8_TYPELESS
+          || texture_desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT;
+      entry.tex_array_size = static_cast<uint8_t>(std::min<uint32_t>(texture_desc.ArraySize, 0xFFu));
+      entry.width = texture_desc.Width;
+      const bool square_shadow =
+          texture_desc.Width == texture_desc.Height && texture_desc.Width >= 1024u && depth_format_ok;
+      if (view_is_array && texture_desc.ArraySize >= 2u && texture_desc.ArraySize <= MAX_CASCADES
+          && square_shadow && dsv_desc.Texture2DArray.ArraySize == 1u
+          && dsv_desc.Texture2DArray.FirstArraySlice < MAX_CASCADES) {
+        entry.slice = static_cast<int8_t>(dsv_desc.Texture2DArray.FirstArraySlice);
+      }
+      entry.is_full_array_csm = view_is_array && dsv_desc.Texture2DArray.ArraySize >= 2u
+          && texture_desc.ArraySize >= 2u && texture_desc.ArraySize <= MAX_CASCADES && square_shadow;
+      entry.is_square_shadow_diag = (view_is_texture2d || view_is_array) && square_shadow;
+    }
+    resource->Release();
+  }
+  uint32_t slot = g_dsv_cache_count;
+  for (uint32_t index = 0u; index < g_dsv_cache_count; ++index) {
+    if (g_dsv_cache[index].view == nullptr) {
+      slot = index;
+      break;
+    }
+  }
+  if (slot >= g_dsv_cache_count) {
+    if (g_dsv_cache_count >= DSV_CACHE_CAPACITY) {
+      for (ID3D11DepthStencilView* slice_view : g_dsv_cache[0].per_slice_dsvs) {
+        if (slice_view != nullptr) slice_view->Release();
+      }
+      slot = 0u;
+    } else {
+      g_dsv_cache_count += 1u;
+    }
+  }
+  g_dsv_cache[slot] = entry;
+  return static_cast<int32_t>(slot);
+}
+
+inline void OnNativeBindDsv(ID3D11DepthStencilView* dsv) {
+  if (dsv == nullptr || (!IsActive() && !falcom_opt::g_diag_enabled.load(std::memory_order_relaxed))) {
+    g_current_dsv_index = -1;
+    g_current_dsv_skip.store(false, std::memory_order_relaxed);
+    return;
+  }
+  const int32_t index = LookupOrClassifyDsv(dsv);
+  g_current_dsv_index = index;
+  bool skip = false;
+  if (IsActive() && index >= 0) {
+    const auto& entry = g_dsv_cache[static_cast<uint32_t>(index)];
+    if (entry.slice >= 1 && entry.slice < static_cast<int8_t>(MAX_CASCADES)) {
+      skip = g_cascades[static_cast<uint32_t>(entry.slice)].should_skip_this_frame;
+    }
+  }
+  g_current_dsv_skip.store(skip, std::memory_order_relaxed);
+}
+
+inline bool OnNativeClearDsv(ID3D11DeviceContext* ctx, ID3D11DepthStencilView* dsv, UINT clear_flags, FLOAT depth,
+                             UINT8 stencil, ClearDepthStencilViewFn orig_clear) {
+  if (dsv == nullptr || (!IsActive() && !falcom_opt::g_diag_enabled.load(std::memory_order_relaxed))) return false;
+  const int32_t index = LookupOrClassifyDsv(dsv);
+  if (index < 0) return false;
+  DsvCacheEntry& entry = g_dsv_cache[static_cast<uint32_t>(index)];
+  if (entry.is_square_shadow_diag) {
+    entry.frame_clears += 1u;
+  }
+  if (!IsActive()) return false;
+  if (entry.slice >= 0 && entry.slice < static_cast<int8_t>(MAX_CASCADES)) {
+    auto& cascade = g_cascades[static_cast<uint32_t>(entry.slice)];
+    if (entry.slice >= 1 && cascade.should_skip_this_frame) {
+      cascade.skipped_this_frame = true;
+      g_counters.frame.clears_skipped += 1u;
+      return true;
+    }
+    cascade.rendered_this_frame = true;
+    g_counters.frame.cascades_rendered += 1u;
+    return false;
+  }
+  if (entry.is_full_array_csm && ctx != nullptr && orig_clear != nullptr) {
+    const uint32_t first = entry.first_slice;
+    const uint32_t end = std::min<uint32_t>(first + entry.view_array_size, MAX_CASCADES);
+    bool any_skipped = false;
+    for (uint32_t slice = first; slice < end; ++slice) {
+      if (slice >= 1u && g_cascades[slice].should_skip_this_frame) {
+        any_skipped = true;
+        break;
+      }
+    }
+    if (!any_skipped) {
+      for (uint32_t slice = first; slice < end; ++slice) {
+        g_cascades[slice].rendered_this_frame = true;
+        g_counters.frame.cascades_rendered += 1u;
+      }
+      return false;
+    }
+    bool all_ready = true;
+    for (uint32_t slice = first; slice < end; ++slice) {
+      if (slice >= 1u && g_cascades[slice].should_skip_this_frame) continue;
+      if (entry.per_slice_dsvs[slice] != nullptr) continue;
+      ID3D11Device* device = nullptr;
+      ctx->GetDevice(&device);
+      ID3D11Resource* resource = nullptr;
+      dsv->GetResource(&resource);
+      if (device != nullptr && resource != nullptr) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC slice_desc{};
+        slice_desc.Format = entry.dsv_format;
+        slice_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+        slice_desc.Flags = entry.dsv_flags;
+        slice_desc.Texture2DArray.MipSlice = entry.mip_slice;
+        slice_desc.Texture2DArray.FirstArraySlice = slice;
+        slice_desc.Texture2DArray.ArraySize = 1u;
+        if (FAILED(device->CreateDepthStencilView(resource, &slice_desc, &entry.per_slice_dsvs[slice]))) {
+          entry.per_slice_dsvs[slice] = nullptr;
         }
       }
-      resource->Release();
+      if (resource != nullptr) resource->Release();
+      if (device != nullptr) device->Release();
+      if (entry.per_slice_dsvs[slice] == nullptr) {
+        all_ready = false;
+        break;
+      }
     }
-  }
-  {
-    const std::unique_lock lock(g_dsv_cache.mutex);
-    if (g_dsv_cache.count < DSV_CACHE_CAPACITY) {
-      g_dsv_cache.entries[g_dsv_cache.count] = DsvSliceEntry{.view = native_dsv, .slice = slice};
-      g_dsv_cache.count += 1u;
+    if (!all_ready) return false;
+    for (uint32_t slice = first; slice < end; ++slice) {
+      if (slice >= 1u && g_cascades[slice].should_skip_this_frame) {
+        g_cascades[slice].skipped_this_frame = true;
+        g_counters.frame.clears_skipped += 1u;
+      } else {
+        orig_clear(ctx, entry.per_slice_dsvs[slice], clear_flags, depth, stencil);
+        g_cascades[slice].rendered_this_frame = true;
+        g_counters.frame.cascades_rendered += 1u;
+      }
     }
+    return true;
   }
-  return slice;
+  return false;
+}
+
+inline bool ShouldSkipCurrentDraw(bool count_non_skipped_diag = true) {
+  const bool skip = g_current_dsv_skip.load(std::memory_order_relaxed) && IsActive();
+  if ((skip || count_non_skipped_diag) && g_current_dsv_index >= 0
+      && g_current_dsv_index < static_cast<int32_t>(g_dsv_cache_count)
+      && g_dsv_cache[static_cast<uint32_t>(g_current_dsv_index)].is_square_shadow_diag) {
+    g_dsv_cache[static_cast<uint32_t>(g_current_dsv_index)].frame_draws += 1u;
+  }
+  if (!skip) return false;
+  g_counters.frame.draws_skipped += 1u;
+  return true;
 }
 
 inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t subobject_count,
                            const reshade::api::pipeline_subobject* subobjects) {
   if (info == nullptr || subobjects == nullptr || info->pipeline.handle == 0u) return;
-  {
-    const std::shared_lock lock(g_layout_state.mutex);
-    if (g_layout_state.layout.valid) return;
-  }
+  if (g_layout_ready.load(std::memory_order_acquire)) return;
   for (uint32_t index = 0u; index < subobject_count; ++index) {
     if (subobjects[index].type == reshade::api::pipeline_subobject_type::input_layout) return;
   }
@@ -228,6 +410,8 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
   const std::unique_lock lock(g_layout_state.mutex);
   if (!g_layout_state.layout.valid) {
     g_layout_state.layout = discovered;
+    g_layout_snapshot = discovered;
+    g_layout_ready.store(true, std::memory_order_release);
   }
 }
 
@@ -235,11 +419,8 @@ inline bool IsSceneCbCandidate(ID3D11Resource* resource) {
   if (resource == nullptr || !IsActive()) return false;
   ID3D11Resource* locked = g_cb_scene_buffer.load(std::memory_order_relaxed);
   if (locked != nullptr) return resource == locked;
-  SceneCbLayout layout;
-  {
-    const std::shared_lock lock(g_layout_state.mutex);
-    layout = g_layout_state.layout;
-  }
+  if (!g_layout_ready.load(std::memory_order_acquire)) return false;
+  const SceneCbLayout& layout = g_layout_snapshot;
   if (!layout.valid) return false;
   D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
   resource->GetType(&dimension);
@@ -250,17 +431,13 @@ inline bool IsSceneCbCandidate(ID3D11Resource* resource) {
          && desc.ByteWidth <= MAX_SCENE_CB_BYTES;
 }
 
-inline const void* MaybePatchSceneCb(ID3D11Resource* resource, uint32_t byte_width, const void* src_data,
-                                     uint8_t* patched_buffer) {
-  if (resource == nullptr || src_data == nullptr || patched_buffer == nullptr || !IsActive()) return src_data;
-  SceneCbLayout layout;
-  {
-    const std::shared_lock lock(g_layout_state.mutex);
-    layout = g_layout_state.layout;
-  }
-  if (!layout.valid) return src_data;
+inline const void* MaybePatchSceneCb(ID3D11Resource* resource, uint32_t byte_width, const void* src_data) {
+  if (resource == nullptr || src_data == nullptr || !IsActive()) return src_data;
   ID3D11Resource* locked = g_cb_scene_buffer.load(std::memory_order_relaxed);
   if (locked != nullptr && resource != locked) return src_data;
+  if (!g_layout_ready.load(std::memory_order_acquire)) return src_data;
+  const SceneCbLayout& layout = g_layout_snapshot;
+  if (!layout.valid) return src_data;
   if (byte_width == 0u) {
     if (!IsSceneCbCandidate(resource)) return src_data;
     D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
@@ -330,14 +507,14 @@ inline const void* MaybePatchSceneCb(ID3D11Resource* resource, uint32_t byte_wid
     }
   }
   if (needs_patch) {
-    std::memcpy(patched_buffer, src_data, byte_width);
+    std::memcpy(g_cb_patch_scratch.data(), src_data, byte_width);
   }
   for (uint32_t cascade_index = 0u; cascade_index < layout.cascade_count; ++cascade_index) {
     const uint32_t mtx_offset = layout.mtx_byte_offset + cascade_index * CASCADE_MTX_BYTES;
     auto& cascade = g_cascades[cascade_index];
     if (cascade_index >= 1u && cascade.should_skip_this_frame && cascade.has_latched_mtx) {
       if (needs_patch) {
-        std::memcpy(patched_buffer + mtx_offset, cascade.latched_mtx.data(), CASCADE_MTX_BYTES);
+        std::memcpy(g_cb_patch_scratch.data() + mtx_offset, cascade.latched_mtx.data(), CASCADE_MTX_BYTES);
         g_counters.frame.mtx_patched += 1u;
       }
     } else {
@@ -345,7 +522,7 @@ inline const void* MaybePatchSceneCb(ID3D11Resource* resource, uint32_t byte_wid
       cascade.has_latched_mtx = true;
     }
   }
-  return needs_patch ? patched_buffer : src_data;
+  return needs_patch ? g_cb_patch_scratch.data() : src_data;
 }
 
 inline void* BeginDynamicSceneCbMap(ID3D11Resource* resource, uint32_t subresource,
@@ -374,11 +551,9 @@ inline bool HasPendingDynamicMap(ID3D11Resource* resource, uint32_t subresource)
 
 inline void FinishDynamicSceneCbMap(ID3D11Resource* resource, uint32_t subresource) {
   if (!HasPendingDynamicMap(resource, subresource)) return;
-  std::array<uint8_t, MAX_SCENE_CB_BYTES> patched_storage;
   const void* effective_src = g_dynamic_map.staging.data();
   if (IsActive()) {
-    effective_src =
-        MaybePatchSceneCb(resource, g_dynamic_map.byte_width, g_dynamic_map.staging.data(), patched_storage.data());
+    effective_src = MaybePatchSceneCb(resource, g_dynamic_map.byte_width, g_dynamic_map.staging.data());
   }
   if (g_dynamic_map.real_data != nullptr) {
     std::memcpy(g_dynamic_map.real_data, effective_src, g_dynamic_map.byte_width);
@@ -390,77 +565,14 @@ inline void FinishDynamicSceneCbMap(ID3D11Resource* resource, uint32_t subresour
   g_dynamic_map.real_data = nullptr;
 }
 
-inline void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* /*cmd_list*/, uint32_t /*count*/,
-                                               const reshade::api::resource_view* /*rtvs*/,
-                                               reshade::api::resource_view dsv) {
-  if (!IsActive()) {
-    g_current_dsv_skip.store(false, std::memory_order_relaxed);
-    return;
-  }
-  const int8_t slice = ClassifyShadowDsv(dsv);
-  bool skip = false;
-  if (slice >= 1 && slice < static_cast<int8_t>(MAX_CASCADES)) {
-    skip = g_cascades[static_cast<uint32_t>(slice)].should_skip_this_frame;
-  }
-  g_current_dsv_skip.store(skip, std::memory_order_relaxed);
-}
-
-inline bool OnClearDepthStencilView(reshade::api::command_list* /*cmd_list*/, reshade::api::resource_view dsv,
-                                    const float* /*depth*/, const uint8_t* /*stencil*/, uint32_t /*rect_count*/,
-                                    const reshade::api::rect* /*rects*/) {
-  if (!IsActive()) return false;
-  const int8_t slice = ClassifyShadowDsv(dsv);
-  if (slice >= 0 && slice < static_cast<int8_t>(MAX_CASCADES)) {
-    auto& cascade = g_cascades[static_cast<uint32_t>(slice)];
-    if (slice >= 1 && cascade.should_skip_this_frame) {
-      cascade.skipped_this_frame = true;
-      g_counters.frame.clears_skipped += 1u;
-      return true;
-    }
-    cascade.rendered_this_frame = true;
-    g_counters.frame.cascades_rendered += 1u;
-  }
-  return false;
-}
-
-inline bool OnDraw(reshade::api::command_list* /*cmd_list*/, uint32_t /*vertex_count*/, uint32_t /*instance_count*/,
-                   uint32_t /*first_vertex*/, uint32_t /*first_instance*/) {
-  if (!g_current_dsv_skip.load(std::memory_order_relaxed) || !IsActive()) return false;
-  g_counters.frame.draws_skipped += 1u;
-  return true;
-}
-
-inline bool OnDrawIndexed(reshade::api::command_list* /*cmd_list*/, uint32_t /*index_count*/,
-                          uint32_t /*instance_count*/, uint32_t /*first_index*/, int32_t /*vertex_offset*/,
-                          uint32_t /*first_instance*/) {
-  if (!g_current_dsv_skip.load(std::memory_order_relaxed) || !IsActive()) return false;
-  g_counters.frame.draws_skipped += 1u;
-  return true;
-}
-
-inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* /*cmd_list*/, reshade::api::indirect_command type,
-                                     reshade::api::resource /*buffer*/, uint64_t /*offset*/,
-                                     uint32_t /*draw_count*/, uint32_t /*stride*/) {
-  if (type != reshade::api::indirect_command::draw && type != reshade::api::indirect_command::draw_indexed) {
-    return false;
-  }
-  if (!g_current_dsv_skip.load(std::memory_order_relaxed) || !IsActive()) return false;
-  g_counters.frame.draws_skipped += 1u;
-  return true;
-}
-
 inline void OnDestroyResourceView(reshade::api::device* /*device*/, reshade::api::resource_view view) {
   if (view.handle == 0u) return;
   auto* native_dsv =
       reinterpret_cast<ID3D11DepthStencilView*>(static_cast<uintptr_t>(view.handle));  // NOLINT(performance-no-int-to-ptr)
-  const std::unique_lock lock(g_dsv_cache.mutex);
-  for (uint32_t index = 0u; index < g_dsv_cache.count; ++index) {
-    if (g_dsv_cache.entries[index].view == native_dsv) {
-      g_dsv_cache.entries[index] = g_dsv_cache.entries[g_dsv_cache.count - 1u];
-      g_dsv_cache.count -= 1u;
-      break;
-    }
-  }
+  if (native_dsv == nullptr) return;
+  const std::unique_lock lock(g_destroyed_dsv_mutex);
+  g_destroyed_dsv_queue.push_back(native_dsv);
+  g_has_destroyed_dsv.store(true, std::memory_order_release);
 }
 
 inline void OnDestroyResource(reshade::api::device* /*device*/, reshade::api::resource resource) {
@@ -483,12 +595,23 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11) return;
   {
     const std::unique_lock lock(g_layout_state.mutex);
+    g_layout_ready.store(false, std::memory_order_release);
+    g_layout_snapshot = SceneCbLayout{};
     g_layout_state.layout = SceneCbLayout{};
   }
-  {
-    const std::unique_lock lock(g_dsv_cache.mutex);
-    g_dsv_cache.count = 0u;
+  for (uint32_t index = 0u; index < g_dsv_cache_count; ++index) {
+    for (ID3D11DepthStencilView* slice_view : g_dsv_cache[index].per_slice_dsvs) {
+      if (slice_view != nullptr) slice_view->Release();
+    }
+    g_dsv_cache[index] = DsvCacheEntry{};
   }
+  g_dsv_cache_count = 0u;
+  {
+    const std::unique_lock lock(g_destroyed_dsv_mutex);
+    g_destroyed_dsv_queue.clear();
+    g_has_destroyed_dsv.store(false, std::memory_order_release);
+  }
+  g_current_dsv_index = -1;
   g_cb_scene_buffer.store(nullptr, std::memory_order_relaxed);
   g_current_dsv_skip.store(false, std::memory_order_relaxed);
   for (auto& cascade : g_cascades) {
@@ -510,6 +633,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
 inline void OnPresent(reshade::api::command_queue* /*queue*/, reshade::api::swapchain* /*swapchain*/,
                       const reshade::api::rect* /*source_rect*/, const reshade::api::rect* /*dest_rect*/,
                       uint32_t /*dirty_rect_count*/, const reshade::api::rect* /*dirty_rects*/) {
+  if (g_has_destroyed_dsv.load(std::memory_order_acquire)) DrainDestroyedDsvs();
   SyncMode();
   const uint32_t mode = g_mode.load(std::memory_order_relaxed);
   const uint32_t generation = g_mode_generation.load(std::memory_order_acquire);
@@ -521,17 +645,8 @@ inline void OnPresent(reshade::api::command_queue* /*queue*/, reshade::api::swap
       cascade.should_skip_this_frame = false;
     }
   }
-  {
-    const std::unique_lock lock(g_dsv_cache.mutex);
-    if (g_dsv_cache.count >= DSV_CACHE_CAPACITY) {
-      g_dsv_cache.count = 0u;
-    }
-  }
-  SceneCbLayout layout;
-  {
-    const std::shared_lock lock(g_layout_state.mutex);
-    layout = g_layout_state.layout;
-  }
+  const SceneCbLayout layout =
+      (g_layout_ready.load(std::memory_order_acquire) ? g_layout_snapshot : SceneCbLayout{});
   g_counters.last_frame = g_counters.frame;
   g_counters.total.draws_skipped += g_counters.frame.draws_skipped;
   g_counters.total.clears_skipped += g_counters.frame.clears_skipped;
@@ -595,6 +710,13 @@ inline void OnPresent(reshade::api::command_queue* /*queue*/, reshade::api::swap
   if (g_warmup_frames > 0u) {
     g_warmup_frames -= 1u;
   }
+  for (uint32_t index = 0u; index < g_dsv_cache_count; ++index) {
+    DsvCacheEntry& entry = g_dsv_cache[index];
+    entry.last_frame_clears = entry.frame_clears;
+    entry.last_frame_draws = entry.frame_draws;
+    entry.frame_clears = 0u;
+    entry.frame_draws = 0u;
+  }
   if (!falcom_opt::g_diag_enabled.load(std::memory_order_relaxed)) return;
   const char* mode_text = "off";
   if (mode == 1u) {
@@ -603,15 +725,29 @@ inline void OnPresent(reshade::api::command_queue* /*queue*/, reshade::api::swap
     mode_text = "aggressive";
   }
   const bool cb_locked = g_cb_scene_buffer.load(std::memory_order_relaxed) != nullptr;
+  std::string dsv_diag;
+  uint32_t dsv_diag_count = 0u;
+  for (uint32_t index = 0u; index < g_dsv_cache_count && dsv_diag_count < 8u; ++index) {
+    const DsvCacheEntry& entry = g_dsv_cache[index];
+    if (entry.view == nullptr || !entry.is_square_shadow_diag) continue;
+    if (entry.last_frame_clears == 0u && entry.last_frame_draws == 0u) continue;
+    if (!dsv_diag.empty()) dsv_diag += " ";
+    dsv_diag += std::format("[{} a={} s={}/{} w={} clr={} drw={}]", (entry.view_is_array ? "2DA" : "2D"),
+                            entry.view_array_size, entry.first_slice, entry.tex_array_size, entry.width,
+                            entry.last_frame_clears, entry.last_frame_draws);
+    dsv_diag_count += 1u;
+  }
+  if (dsv_diag.empty()) dsv_diag = "none";
   const std::string section = std::format(
       "[shadow_timeslice]\n"
       "shadow_timeslice_mode: {}\n"
       "cb_layout: offset={} cascades={} cb_min_bytes={} cb_locked={}\n"
       "last_frame: clears_skipped={} draws_skipped={} mtx_patched={} cascades_rendered={}\n"
-      "total: draws_skipped={} clears_skipped={} camera_cuts={}",
+      "total: draws_skipped={} clears_skipped={} camera_cuts={}\n"
+      "dsv_diag: {}",
       mode_text, layout.mtx_byte_offset, layout.cascade_count, layout.cb_min_bytes, (cb_locked ? "yes" : "no"),
       last_frame.clears_skipped, last_frame.draws_skipped, last_frame.mtx_patched, last_frame.cascades_rendered,
-      total.draws_skipped, total.clears_skipped, total.camera_cuts);
+      total.draws_skipped, total.clears_skipped, total.camera_cuts, dsv_diag);
   const std::unique_lock lock(falcom_opt::g_opt_snapshot.mutex);
   falcom_opt::g_opt_snapshot.shadow_timeslice_section = section;
 }

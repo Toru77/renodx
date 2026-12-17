@@ -18,6 +18,7 @@
 #include "../../../utils/pipeline.hpp"
 #include "../world/contract/dxbc_reflect.hpp"
 #include "./opt_report.hpp"
+#include "./opt_shadow_timeslice.hpp"
 
 namespace falcom_opt::shadow_raster {
 
@@ -165,6 +166,7 @@ inline void OnBindPipeline(reshade::api::command_list* cmd_list, reshade::api::p
 
 template <typename IssueDraw>
 inline bool ApplyShadowDraw(reshade::api::command_list* cmd_list, uint32_t mode, IssueDraw&& issue_draw) {
+  if (falcom_opt::shadow_timeslice::ShouldSkipCurrentDraw(false)) return true;
   if (cmd_list == nullptr) return false;
   const uint64_t native_key = cmd_list->get_native();
   ActiveShaders active{};

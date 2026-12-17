@@ -17983,7 +17983,6 @@ struct FeatureHookRegistrationState {
   std::shared_mutex mutex;
   bool deep_profile_hooks = false;
   bool opt_timer_hooks = false;
-  bool opt_shadow_timeslice_hooks = false;
   bool opt_shadow_raster_hooks = false;
   bool opt_vtable_bootstrap_hooks = false;
   bool push_descriptors_hook = false;
@@ -18006,8 +18005,6 @@ static void SyncFeatureHooks(bool force_disable) {
       && falcom_opt::deep_profile::g_phase.load(std::memory_order_relaxed)
              != static_cast<uint8_t>(falcom_opt::deep_profile::Phase::IDLE);
   const bool want_opt_timer = !force_disable && falcom_opt::g_diag_enabled.load(std::memory_order_relaxed);
-  const bool want_shadow_timeslice =
-      !force_disable && falcom_opt::shadow_timeslice::g_mode.load(std::memory_order_relaxed) != 0u;
   const bool want_shadow_raster =
       !force_disable && falcom_opt::shadow_raster::g_mode.load(std::memory_order_relaxed) != 0u;
   const bool want_vtable_bootstrap =
@@ -18221,35 +18218,6 @@ static void SyncFeatureHooks(bool force_disable) {
         reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::timer::OnDispatch);
         reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::timer::OnBindPipeline);
       });
-  // Shadow time-slicing must dispatch before shadow_raster so skipped cascade draws bypass it too. If
-  // shadow_raster is already registered when timeslice turns on, re-register it after timeslice.
-  if (want_shadow_timeslice && !g_feature_hook_state.opt_shadow_timeslice_hooks
-      && g_feature_hook_state.opt_shadow_raster_hooks) {
-    unregister_shadow_raster_hooks();
-    g_feature_hook_state.opt_shadow_raster_hooks = false;
-  }
-  sync_group(
-      g_feature_hook_state.opt_shadow_timeslice_hooks, want_shadow_timeslice,
-      []() {
-        reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
-            falcom_opt::shadow_timeslice::OnBindRenderTargetsAndDepthStencil);
-        reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(
-            falcom_opt::shadow_timeslice::OnClearDepthStencilView);
-        reshade::register_event<reshade::addon_event::draw>(falcom_opt::shadow_timeslice::OnDraw);
-        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_timeslice::OnDrawIndexed);
-        reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_opt::shadow_timeslice::OnDrawOrDispatchIndirect);
-      },
-      []() {
-        reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
-            falcom_opt::shadow_timeslice::OnBindRenderTargetsAndDepthStencil);
-        reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(
-            falcom_opt::shadow_timeslice::OnClearDepthStencilView);
-        reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::shadow_timeslice::OnDraw);
-        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_timeslice::OnDrawIndexed);
-        reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_opt::shadow_timeslice::OnDrawOrDispatchIndirect);
-      });
   sync_group(g_feature_hook_state.opt_shadow_raster_hooks, want_shadow_raster, register_shadow_raster_hooks,
              unregister_shadow_raster_hooks);
   sync_group(
@@ -18413,6 +18381,8 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_timeslice::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::shadow_timeslice::OnDestroyDevice);
+  reshade::register_event<reshade::addon_event::destroy_resource>(
+      falcom_opt::shadow_timeslice::OnDestroyResource);
   reshade::register_event<reshade::addon_event::destroy_resource_view>(
       falcom_opt::shadow_timeslice::OnDestroyResourceView);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::lighting_spec::OnPresent);
@@ -22373,6 +22343,8 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_timeslice::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::shadow_timeslice::OnDestroyDevice);
+  reshade::unregister_event<reshade::addon_event::destroy_resource>(
+      falcom_opt::shadow_timeslice::OnDestroyResource);
   reshade::unregister_event<reshade::addon_event::destroy_resource_view>(
       falcom_opt::shadow_timeslice::OnDestroyResourceView);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::lighting_spec::OnPresent);

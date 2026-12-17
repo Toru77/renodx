@@ -348,6 +348,13 @@ using ExecuteCommandListFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D
 using CSUnorderedAccessViewsFn =
     void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, ID3D11UnorderedAccessView* const*, const UINT*);
 using ClearStateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*);
+using DrawIndexedFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
+using DrawFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
+using DrawIndexedInstancedFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, INT, UINT);
+using DrawInstancedFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, UINT);
+using DrawIndexedInstancedIndirectFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
+using DrawInstancedIndirectFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
+using ClearDepthStencilViewFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11DepthStencilView*, UINT, FLOAT, UINT8);
 
 struct OrigVtable {
   SetConstantBuffersFn vs_set_constant_buffers = nullptr;
@@ -379,6 +386,13 @@ struct OrigVtable {
   SetSamplersFn cs_set_samplers = nullptr;
   SetConstantBuffersFn cs_set_constant_buffers = nullptr;
   ClearStateFn clear_state = nullptr;
+  DrawIndexedFn draw_indexed = nullptr;
+  DrawFn draw = nullptr;
+  DrawIndexedInstancedFn draw_indexed_instanced = nullptr;
+  DrawInstancedFn draw_instanced = nullptr;
+  DrawIndexedInstancedIndirectFn draw_indexed_instanced_indirect = nullptr;
+  DrawInstancedIndirectFn draw_instanced_indirect = nullptr;
+  ClearDepthStencilViewFn clear_depth_stencil_view = nullptr;
 };
 
 inline OrigVtable g_orig;
@@ -569,6 +583,9 @@ inline void STDMETHODCALLTYPE Hook_VSSetSamplers(ID3D11DeviceContext* self, UINT
 inline void STDMETHODCALLTYPE Hook_OMSetRenderTargets(ID3D11DeviceContext* self, UINT num_views,
                                                        ID3D11RenderTargetView* const* rtvs,
                                                        ID3D11DepthStencilView* dsv) {
+  if (self == g_immediate_ctx.load(std::memory_order_relaxed)) {
+    falcom_opt::shadow_timeslice::OnNativeBindDsv(dsv);
+  }
   if (!IsFilterActive(self)) return g_orig.om_set_render_targets(self, num_views, rtvs, dsv);
   g_shadow.vs_srv_mask = 0u;
   g_shadow.ps_srv_mask = 0u;
@@ -579,6 +596,9 @@ inline void STDMETHODCALLTYPE Hook_OMSetRenderTargets(ID3D11DeviceContext* self,
 inline void STDMETHODCALLTYPE Hook_OMSetRenderTargetsAndUnorderedAccessViews(
     ID3D11DeviceContext* self, UINT num_rtvs, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv,
     UINT uav_start_slot, UINT num_uavs, ID3D11UnorderedAccessView* const* uavs, const UINT* uav_initial_counts) {
+  if (self == g_immediate_ctx.load(std::memory_order_relaxed)) {
+    falcom_opt::shadow_timeslice::OnNativeBindDsv(dsv);
+  }
   if (!IsFilterActive(self)) {
     return g_orig.om_set_render_targets_and_unordered_access_views(self, num_rtvs, rtvs, dsv, uav_start_slot,
                                                                    num_uavs, uavs, uav_initial_counts);
@@ -662,12 +682,10 @@ inline void STDMETHODCALLTYPE Hook_UpdateSubresource(ID3D11DeviceContext* self, 
   const bool filter_active = IsFilterActive(self);
   if (!filter_active) {
     const void* effective_src = src_data;
-    std::array<uint8_t, falcom_opt::shadow_timeslice::MAX_SCENE_CB_BYTES> patched_storage;
     if (falcom_opt::shadow_timeslice::IsActive() && dst_resource != nullptr && src_data != nullptr
         && dst_subresource == 0u && dst_box == nullptr
         && self == g_immediate_ctx.load(std::memory_order_relaxed)) {
-      effective_src =
-          falcom_opt::shadow_timeslice::MaybePatchSceneCb(dst_resource, 0u, src_data, patched_storage.data());
+      effective_src = falcom_opt::shadow_timeslice::MaybePatchSceneCb(dst_resource, 0u, src_data);
     }
     g_orig.update_subresource(self, dst_resource, dst_subresource, dst_box, effective_src, src_row_pitch,
                               src_depth_pitch);
@@ -704,11 +722,9 @@ inline void STDMETHODCALLTYPE Hook_UpdateSubresource(ID3D11DeviceContext* self, 
                                      src_depth_pitch);
   }
   const void* effective_src = src_data;
-  std::array<uint8_t, falcom_opt::shadow_timeslice::MAX_SCENE_CB_BYTES> patched_storage;
   if (falcom_opt::shadow_timeslice::IsActive()
       && self == g_immediate_ctx.load(std::memory_order_relaxed)) {
-    effective_src = falcom_opt::shadow_timeslice::MaybePatchSceneCb(dst_resource, entry.byte_width, src_data,
-                                                                    patched_storage.data());
+    effective_src = falcom_opt::shadow_timeslice::MaybePatchSceneCb(dst_resource, entry.byte_width, src_data);
   }
   g_stats.frame.cb_upd_total += 1u;
   if (entry.valid && std::memcmp(entry.bytes.data(), effective_src, entry.byte_width) == 0) {
@@ -796,9 +812,80 @@ inline void STDMETHODCALLTYPE Hook_CSSetConstantBuffers(ID3D11DeviceContext* sel
 }
 
 inline void STDMETHODCALLTYPE Hook_ClearState(ID3D11DeviceContext* self) {
+  if (self == g_immediate_ctx.load(std::memory_order_relaxed)) {
+    falcom_opt::shadow_timeslice::OnNativeBindDsv(nullptr);
+  }
   if (!IsFilterActive(self)) return g_orig.clear_state(self);
   g_shadow.Reset();
   g_orig.clear_state(self);
+}
+
+inline void STDMETHODCALLTYPE Hook_DrawIndexed(ID3D11DeviceContext* self, UINT index_count,
+                                                UINT start_index_location, INT base_vertex_location) {
+  if (self == g_immediate_ctx.load(std::memory_order_relaxed)
+      && falcom_opt::shadow_timeslice::ShouldSkipCurrentDraw()) {
+    return;
+  }
+  g_orig.draw_indexed(self, index_count, start_index_location, base_vertex_location);
+}
+
+inline void STDMETHODCALLTYPE Hook_Draw(ID3D11DeviceContext* self, UINT vertex_count,
+                                        UINT start_vertex_location) {
+  if (self == g_immediate_ctx.load(std::memory_order_relaxed)
+      && falcom_opt::shadow_timeslice::ShouldSkipCurrentDraw()) {
+    return;
+  }
+  g_orig.draw(self, vertex_count, start_vertex_location);
+}
+
+inline void STDMETHODCALLTYPE Hook_DrawIndexedInstanced(ID3D11DeviceContext* self, UINT index_count_per_instance,
+                                                         UINT instance_count, UINT start_index_location,
+                                                         INT base_vertex_location, UINT start_instance_location) {
+  if (self == g_immediate_ctx.load(std::memory_order_relaxed)
+      && falcom_opt::shadow_timeslice::ShouldSkipCurrentDraw()) {
+    return;
+  }
+  g_orig.draw_indexed_instanced(self, index_count_per_instance, instance_count, start_index_location,
+                                base_vertex_location, start_instance_location);
+}
+
+inline void STDMETHODCALLTYPE Hook_DrawInstanced(ID3D11DeviceContext* self, UINT vertex_count_per_instance,
+                                                  UINT instance_count, UINT start_vertex_location,
+                                                  UINT start_instance_location) {
+  if (self == g_immediate_ctx.load(std::memory_order_relaxed)
+      && falcom_opt::shadow_timeslice::ShouldSkipCurrentDraw()) {
+    return;
+  }
+  g_orig.draw_instanced(self, vertex_count_per_instance, instance_count, start_vertex_location,
+                        start_instance_location);
+}
+
+inline void STDMETHODCALLTYPE Hook_DrawIndexedInstancedIndirect(ID3D11DeviceContext* self, ID3D11Buffer* buffer,
+                                                                UINT offset) {
+  if (self == g_immediate_ctx.load(std::memory_order_relaxed)
+      && falcom_opt::shadow_timeslice::ShouldSkipCurrentDraw()) {
+    return;
+  }
+  g_orig.draw_indexed_instanced_indirect(self, buffer, offset);
+}
+
+inline void STDMETHODCALLTYPE Hook_DrawInstancedIndirect(ID3D11DeviceContext* self, ID3D11Buffer* buffer,
+                                                          UINT offset) {
+  if (self == g_immediate_ctx.load(std::memory_order_relaxed)
+      && falcom_opt::shadow_timeslice::ShouldSkipCurrentDraw()) {
+    return;
+  }
+  g_orig.draw_instanced_indirect(self, buffer, offset);
+}
+
+inline void STDMETHODCALLTYPE Hook_ClearDepthStencilView(ID3D11DeviceContext* self, ID3D11DepthStencilView* dsv,
+                                                          UINT clear_flags, FLOAT depth, UINT8 stencil) {
+  if (self == g_immediate_ctx.load(std::memory_order_relaxed)
+      && falcom_opt::shadow_timeslice::OnNativeClearDsv(self, dsv, clear_flags, depth, stencil,
+                                                        g_orig.clear_depth_stencil_view)) {
+    return;
+  }
+  g_orig.clear_depth_stencil_view(self, dsv, clear_flags, depth, stencil);
 }
 
 inline HRESULT STDMETHODCALLTYPE Hook_Map(ID3D11DeviceContext* self, ID3D11Resource* resource, UINT subresource,
@@ -868,6 +955,12 @@ inline void InstallHooksForContext(ID3D11DeviceContext* context) {
       {.slot = 11u,
        .hook = reinterpret_cast<void*>(&Hook_VSSetShader),
        .original = reinterpret_cast<void**>(&g_orig.vs_set_shader)},
+      {.slot = 12u,
+       .hook = reinterpret_cast<void*>(&Hook_DrawIndexed),
+       .original = reinterpret_cast<void**>(&g_orig.draw_indexed)},
+      {.slot = 13u,
+       .hook = reinterpret_cast<void*>(&Hook_Draw),
+       .original = reinterpret_cast<void**>(&g_orig.draw)},
       {.slot = 14u,
        .hook = reinterpret_cast<void*>(&Hook_Map),
        .original = reinterpret_cast<void**>(&g_orig.map)},
@@ -886,6 +979,12 @@ inline void InstallHooksForContext(ID3D11DeviceContext* context) {
       {.slot = 19u,
        .hook = reinterpret_cast<void*>(&Hook_IASetIndexBuffer),
        .original = reinterpret_cast<void**>(&g_orig.ia_set_index_buffer)},
+      {.slot = 20u,
+       .hook = reinterpret_cast<void*>(&Hook_DrawIndexedInstanced),
+       .original = reinterpret_cast<void**>(&g_orig.draw_indexed_instanced)},
+      {.slot = 21u,
+       .hook = reinterpret_cast<void*>(&Hook_DrawInstanced),
+       .original = reinterpret_cast<void**>(&g_orig.draw_instanced)},
       {.slot = 24u,
        .hook = reinterpret_cast<void*>(&Hook_IASetPrimitiveTopology),
        .original = reinterpret_cast<void**>(&g_orig.ia_set_primitive_topology)},
@@ -907,6 +1006,12 @@ inline void InstallHooksForContext(ID3D11DeviceContext* context) {
       {.slot = 36u,
        .hook = reinterpret_cast<void*>(&Hook_OMSetDepthStencilState),
        .original = reinterpret_cast<void**>(&g_orig.om_set_depth_stencil_state)},
+      {.slot = 39u,
+       .hook = reinterpret_cast<void*>(&Hook_DrawIndexedInstancedIndirect),
+       .original = reinterpret_cast<void**>(&g_orig.draw_indexed_instanced_indirect)},
+      {.slot = 40u,
+       .hook = reinterpret_cast<void*>(&Hook_DrawInstancedIndirect),
+       .original = reinterpret_cast<void**>(&g_orig.draw_instanced_indirect)},
       {.slot = 43u,
        .hook = reinterpret_cast<void*>(&Hook_RSSetState),
        .original = reinterpret_cast<void**>(&g_orig.rs_set_state)},
@@ -919,6 +1024,9 @@ inline void InstallHooksForContext(ID3D11DeviceContext* context) {
       {.slot = 48u,
        .hook = reinterpret_cast<void*>(&Hook_UpdateSubresource),
        .original = reinterpret_cast<void**>(&g_orig.update_subresource)},
+      {.slot = 53u,
+       .hook = reinterpret_cast<void*>(&Hook_ClearDepthStencilView),
+       .original = reinterpret_cast<void**>(&g_orig.clear_depth_stencil_view)},
       {.slot = 58u,
        .hook = reinterpret_cast<void*>(&Hook_ExecuteCommandList),
        .original = reinterpret_cast<void**>(&g_orig.execute_command_list)},
@@ -1101,7 +1209,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   }
   const std::string section = std::format(
       "[vtable_filter]\n"
-      "vtable_filter: {} | hooks={}({}/29) | rebound={} | draw_vtable_diff={} | draw_ctx={} | ctx_same={} | "
+      "vtable_filter: {} | hooks={}({}/36) | rebound={} | draw_vtable_diff={} | draw_ctx={} | ctx_same={} | "
       "deferred_skipped={} | last_frame: shader={}/{} state={}/{} srv={}/{} cbv={}/{} "
       "smp={}/{} ia={}/{} cb_upd={}/{} | total_elided: binds={} cb_upd={}",
       (g_enabled.load(std::memory_order_relaxed) ? "on" : "off"),
