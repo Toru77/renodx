@@ -424,9 +424,6 @@ inline float g_ao_denoise_depth_reject = 0.15f;
 inline float g_ao_denoise_normal_reject = -1.f;
 inline std::atomic<int32_t> g_capture_override_view{-1};
 inline std::atomic<bool> g_capture_keep_tier_alive{false};
-// M4.1: set by addon.cpp when WRV forward reflections are requested so the shader patch callback can run without
-// including wrv_backend.hpp.
-inline std::atomic<bool> g_forward_patch_requested{false};
 
 // M2.9a Custom volume. The staged copy is bound to the "WRV Volume" settings rows; Apply copies it into the applied copy
 // and bumps the generation, which is the only thing that makes the backend rebuild the volume. Presets never read either
@@ -1103,6 +1100,9 @@ struct WrvRuntimeStats {
   uint32_t forward_dyn_vox_draws = 0u;
   uint32_t forward_tier2_albedo_hits = 0u;
   uint64_t forward_bytes = 0u;
+  uint32_t forward_patched = 0u;
+  uint32_t forward_total = 0u;
+  std::string forward_reason = "none";
   // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
   bool ao_isfast = false;
   bool gi_sh_isfast = false;
@@ -1275,6 +1275,9 @@ struct WrvM0Census {
   uint32_t wrv_forward_dyn_vox_draws = 0u;
   uint32_t wrv_forward_tier2_albedo_hits = 0u;
   uint64_t wrv_forward_bytes = 0u;
+  uint32_t wrv_forward_patched = 0u;
+  uint32_t wrv_forward_total = 0u;
+  std::string wrv_forward_reason = "none";
   // M2.6 foliage caster learning, published once per present.
   uint32_t wrv_foliage_pairs = 0u;
   uint32_t wrv_foliage_ambiguous = 0u;

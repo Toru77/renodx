@@ -270,7 +270,7 @@ inline bool OnCreatePipelineForwardEnvPatch(
   (void)layout;
   const bool pt_forward = pt::PtRequested() && pt::g_pt_forward_reflections >= 0.5f
                           && pt::g_pt_reflection_enabled >= 0.5f;
-  const bool wrv_forward = falcom_wrv::g_forward_patch_requested.load(std::memory_order_relaxed);
+  const bool wrv_forward = !pt::PtRequested() && falcom_wrv::WrvForwardMode() != 0u;
   if (subobjects == nullptr || (!pt_forward && !wrv_forward)) return false;
   bool modified = false;
   for (uint32_t i = 0; i < subobject_count; ++i) {

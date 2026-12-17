@@ -35,6 +35,7 @@
 #include <format>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -46,6 +47,7 @@
 #include "../../../../utils/directx.hpp"
 #include "../../../../utils/shader.hpp"
 #include "../../world/contract/shader_contract.hpp"
+#include "../../world/contract/shader_registry.hpp"
 #include "./wrv_capture.hpp"
 #include "./wrv_forward.hpp"
 #include "./wrv_report.hpp"
@@ -8189,6 +8191,20 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.forward_dyn_vox_draws = forward_frame_current ? g_forward.dyn_vox_draws : 0u;
   g_runtime_stats.forward_tier2_albedo_hits = forward_frame_current ? g_forward.tier2_albedo_hits : 0u;
   g_runtime_stats.forward_bytes = g_forward.bytes;
+  g_runtime_stats.forward_reason = g_forward.reason;
+  {
+    auto& registry = falcom_world::contract::Registry();
+    std::shared_lock registry_lock(registry.mutex);
+    g_runtime_stats.forward_total = static_cast<uint32_t>(registry.forward_env_patch.size());
+    uint32_t patched_count = 0u;
+    for (const auto& [hash, status] : registry.forward_env_patch) {
+      (void)hash;
+      if (std::string_view(status).starts_with("patched")) {
+        ++patched_count;
+      }
+    }
+    g_runtime_stats.forward_patched = patched_count;
+  }
   g_runtime_stats.foliage_exclusion = g_ao_exclude_foliage >= 0.5f;
   g_runtime_stats.foliage_pairs = static_cast<uint32_t>(state.foliage_draw_pairs.size());
   g_runtime_stats.foliage_ambiguous = state.foliage_ambiguous_pairs;

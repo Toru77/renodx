@@ -9505,12 +9505,6 @@ static void OnKaiHeroUnmapBuffer(reshade::api::device* device, reshade::api::res
 // Defined at the end of the anonymous namespace: syncing feature hook registration needs event callbacks defined below.
 static void SyncFeatureHooks(bool force_disable = false);
 
-static void SyncWrvForwardPatchRequest() {
-  falcom_wrv::g_forward_patch_requested.store(
-      falcom_wrv::WrvActive() && !falcom_world::pt::PtRequested() && falcom_wrv::WrvForwardMode() != 0u,
-      std::memory_order_relaxed);
-}
-
 static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* sc,
                       const reshade::api::rect*, const reshade::api::rect*,
                       uint32_t, const reshade::api::rect*) {
@@ -9548,7 +9542,6 @@ static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   // WRV M2.7a: the Kai SSGI decision is resolved here for the next frame, because that chain runs before the lighting
   // draw. The skip follows the "Kai SSGI" toggle alone, so it works with WRV on or off. No latch may survive a present.
   shader_injection.wrv_kai_ssgi_off = (IsKai() && falcom_wrv::g_kai_ssgi < 0.5f ? 1.f : 0.f);
-  SyncWrvForwardPatchRequest();
   d->kai_ssgi_mini_target = {};
   d->kai_ssgi_main_skipped = false;
   falcom_framegen::census::OnPresent(
@@ -19480,7 +19473,6 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
                  "trace each at their own Resolution row; screen-space passes size from the internal depth, never the "
                  "swapchain.",
       .labels = {"Off", "Low", "Mid", "High", "Custom"},
-      .on_change = []() { SyncWrvForwardPatchRequest(); },
       .is_visible = wrv_visible,
   });
   settings.push_back(new renodx::utils::settings::Setting{
@@ -21296,7 +21288,6 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
                  "depth for WRV reflections. Off leaves them on the game's environment cube; Low quality keeps "
                  "Glass Only.",
       .labels = {"Off", "Glass Only", "Glass + Characters"},
-      .on_change = []() { SyncWrvForwardPatchRequest(); },
       .is_visible = wrv_visible,
   });
   settings.push_back(new renodx::utils::settings::Setting{
@@ -22295,7 +22286,6 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   });
   falcom_world::Use(DLL_PROCESS_ATTACH, IsSora2nd());
   falcom_ui::Use(DLL_PROCESS_ATTACH, &settings);
-  SyncWrvForwardPatchRequest();
   falcom_world::bvh::SyncBvhSettings();
   renodx::mods::shader::Use(DLL_PROCESS_ATTACH, custom_shaders, &shader_injection);
   renodx::utils::pipeline::RegisterOnInitCallback(OnInitPipelineCapture);

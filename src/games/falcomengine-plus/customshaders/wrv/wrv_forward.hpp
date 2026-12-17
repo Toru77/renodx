@@ -9,8 +9,10 @@
 
 #include <array>
 #include <cstdint>
+#include <format>
 #include <limits>
 #include <shared_mutex>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -84,6 +86,7 @@ struct WrvForwardState {
   uint32_t char_replayed = 0u;
   uint32_t dyn_vox_draws = 0u;
   uint32_t tier2_albedo_hits = 0u;
+  std::string reason = "none";
   uint64_t lod_transparent_clear_frame = std::numeric_limits<uint64_t>::max();
   uint64_t lod_opaque_clear_frame = std::numeric_limits<uint64_t>::max();
   std::array<WrvForwardDraw, kForwardMaxDraws> draws = {};
@@ -157,6 +160,7 @@ inline void ReleaseForwardResources() {
   g_forward.tier2_albedo_hits = 0u;
   g_forward.lod_transparent_clear_frame = std::numeric_limits<uint64_t>::max();
   g_forward.lod_opaque_clear_frame = std::numeric_limits<uint64_t>::max();
+  g_forward.reason = "none";
 }
 
 inline bool CreateForwardTarget(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format,
@@ -220,6 +224,18 @@ struct WrvForwardDrawCallback {
     const falcom_world::contract::ShaderTraits traits = falcom_world::contract::LookupPixelTraits(
         shader_state->stage_states[renodx::utils::shader::PIXEL_INDEX].pipeline.handle);
     if ((traits.flags & falcom_world::contract::kTraitForwardEnv) == 0u) return {};
+    const uint64_t frame = internal::g_render.frame;
+    if (g_forward.stats_frame != frame) {
+      ClearForwardDraws();
+      g_forward.glass_exports = 0u;
+      g_forward.opaque_exports = 0u;
+      g_forward.glass_traced = 0u;
+      g_forward.char_replayed = 0u;
+      g_forward.dyn_vox_draws = 0u;
+      g_forward.tier2_albedo_hits = 0u;
+      g_forward.reason = "none";
+      g_forward.stats_frame = frame;
+    }
     bool patched = false;
     {
       auto& registry = falcom_world::contract::Registry();
@@ -229,7 +245,12 @@ struct WrvForwardDrawCallback {
         patched = std::string_view(status->second).starts_with("patched");
       }
     }
-    if (!patched) return {};
+    if (!patched) {
+      if (g_forward.glass_exports == 0u && g_forward.opaque_exports == 0u) {
+        g_forward.reason = "not_patched";
+      }
+      return {};
+    }
 
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend;
     FLOAT blend_factor[4] = {};
@@ -268,9 +289,19 @@ struct WrvForwardDrawCallback {
     for (uint32_t index = 0u; index < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++index) {
       if (rtvs[index]) target_count = index + 1u;
     }
-    if (target_count > falcom_world::contract::kForwardEnvLodSlot || !rtvs[0]) return {};
+    if (target_count > falcom_world::contract::kForwardEnvLodSlot || !rtvs[0]) {
+      if (g_forward.glass_exports == 0u && g_forward.opaque_exports == 0u) {
+        g_forward.reason = "targets";
+      }
+      return {};
+    }
     for (const auto& uav : uavs) {
-      if (uav) return {};
+      if (uav) {
+        if (g_forward.glass_exports == 0u && g_forward.opaque_exports == 0u) {
+          g_forward.reason = "uav";
+        }
+        return {};
+      }
     }
     Microsoft::WRL::ComPtr<ID3D11Resource> rt0_resource;
     rtvs[0]->GetResource(rt0_resource.GetAddressOf());
@@ -278,25 +309,19 @@ struct WrvForwardDrawCallback {
     if (rt0_resource) rt0_resource.As(&rt0_texture);
     D3D11_TEXTURE2D_DESC rt0_desc = {};
     if (rt0_texture) rt0_texture->GetDesc(&rt0_desc);
-    if (rt0_desc.Width != internal_w || rt0_desc.Height != internal_h) return {};
+    if (rt0_desc.Width != internal_w || rt0_desc.Height != internal_h) {
+      if (g_forward.glass_exports == 0u && g_forward.opaque_exports == 0u) {
+        g_forward.reason =
+            std::format("size_{}x{}_vs_{}x{}", rt0_desc.Width, rt0_desc.Height, internal_w, internal_h);
+      }
+      return {};
+    }
 
     ID3D11Device* device = nullptr;
     ctx->GetDevice(&device);
     const bool resources_ready = device != nullptr && EnsureForwardResources(device, internal_w, internal_h);
     if (device != nullptr) device->Release();
     if (!resources_ready) return {};
-
-    const uint64_t frame = internal::g_render.frame;
-    if (g_forward.stats_frame != frame) {
-      ClearForwardDraws();
-      g_forward.glass_exports = 0u;
-      g_forward.opaque_exports = 0u;
-      g_forward.glass_traced = 0u;
-      g_forward.char_replayed = 0u;
-      g_forward.dyn_vox_draws = 0u;
-      g_forward.tier2_albedo_hits = 0u;
-      g_forward.stats_frame = frame;
-    }
 
     if (!blended && g_forward.draw_count < kForwardMaxDraws) {
       const falcom_world::contract::ShaderTraits vs_traits = falcom_world::contract::LookupVertexTraits(
@@ -375,6 +400,7 @@ struct WrvForwardDrawCallback {
     ctx->OMSetRenderTargetsAndUnorderedAccessViews(
         D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, falcom_world::contract::kForwardEnvLodSlot, 1u,
         &uav, nullptr);
+    g_forward.reason = "ok";
     if (blended) {
       ++g_forward.glass_exports;
     } else {
