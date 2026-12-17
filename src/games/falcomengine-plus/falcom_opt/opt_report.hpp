@@ -26,6 +26,7 @@ struct OptDiagSnapshot {
   uint64_t frames_observed = 0u;
   std::string status = "idle";
   std::string timer_section;
+  std::string benchmark_section;
   std::string shadow_opt_section;
   std::string lighting_spec_section;
   std::string shader_spec_section;
@@ -43,6 +44,7 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
   uint64_t frames_observed = 0u;
   std::string status;
   std::string timer_section;
+  std::string benchmark_section;
   std::string shadow_opt_section;
   std::string lighting_spec_section;
   std::string shader_spec_section;
@@ -52,6 +54,7 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
     frames_observed = g_opt_snapshot.frames_observed;
     status = g_opt_snapshot.status;
     timer_section = g_opt_snapshot.timer_section;
+    benchmark_section = g_opt_snapshot.benchmark_section;
     shadow_opt_section = g_opt_snapshot.shadow_opt_section;
     lighting_spec_section = g_opt_snapshot.lighting_spec_section;
     shader_spec_section = g_opt_snapshot.shader_spec_section;
@@ -71,6 +74,7 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
     if (report.back() != '\n') report += '\n';
   };
   append_section(timer_section);
+  append_section(benchmark_section);
   append_section(shadow_opt_section);
   append_section(lighting_spec_section);
   append_section(shader_spec_section);

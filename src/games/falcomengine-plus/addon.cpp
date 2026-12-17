@@ -19622,6 +19622,40 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .is_visible = []() { return falcom_opt::g_debug_log_enabled >= 0.5f; },
   });
   settings.push_back(new renodx::utils::settings::Setting{
+      .key = "OptBenchmark15s",
+      .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "15s Benchmark",
+      .section = "Optimizations",
+      .on_draw = []() {
+        bool active = false;
+        float progress = 0.f;
+        double elapsed_sec = 0.0;
+        falcom_opt::timer::BenchmarkResult result;
+        falcom_opt::timer::GetBenchmarkUiState(&active, &progress, &elapsed_sec, &result);
+        if (active) {
+          ImGui::BeginDisabled();
+          ImGui::Button("Running 15s Benchmark...");
+          ImGui::EndDisabled();
+          ImGui::ProgressBar(progress, ImVec2(-1.f, 0.f), std::format("{:.1f}s / 15.0s", elapsed_sec).c_str());
+        } else {
+          if (ImGui::Button("Start 15s Benchmark")) {
+            falcom_opt::timer::StartBenchmark15s();
+          }
+          if (result.valid) {
+            ImGui::ProgressBar(1.0f, ImVec2(-1.f, 0.f), "Done (15.0s)");
+            ImGui::Text("Avg %.1f FPS (%.2f ms) | 1%% Low %.1f FPS | GPU %.2f ms (med %.2f)", result.avg_fps,
+                        result.cpu_mean_ms, result.low1_fps, result.gpu_mean_ms, result.gpu_median_ms);
+          } else {
+            ImGui::SameLine();
+            ImGui::TextDisabled("Idle");
+          }
+        }
+        return false;
+      },
+      .is_visible = []() { return falcom_opt::g_debug_log_enabled >= 0.5f; },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
       .key = "OptDeepProfile",
       .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
       .can_reset = false,

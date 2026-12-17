@@ -25,6 +25,7 @@ inline constexpr uint32_t SLOT_COUNT = 4u;
 inline constexpr uint32_t MAX_TRANSITIONS = 256u;
 inline constexpr size_t TOP_OTHER_PASS_COUNT = 15u;
 inline constexpr double EMA_ALPHA = 0.05;
+inline constexpr double BENCHMARK_DURATION_SEC = 15.0;
 
 enum class PassBucket : uint8_t {
   NONE = 0u,
@@ -135,6 +136,80 @@ struct TimerState {
 };
 
 inline TimerState g_state;
+
+struct BenchmarkResult {
+  bool valid = false;
+  uint32_t cpu_frames = 0u;
+  uint32_t gpu_frames = 0u;
+  double duration_sec = 0.0;
+  double cpu_mean_ms = 0.0;
+  double cpu_median_ms = 0.0;
+  double cpu_p95_ms = 0.0;
+  double cpu_p99_ms = 0.0;
+  double gpu_mean_ms = 0.0;
+  double gpu_median_ms = 0.0;
+  double gpu_p95_ms = 0.0;
+  double gpu_p99_ms = 0.0;
+  double avg_fps = 0.0;
+  double low1_fps = 0.0;
+};
+
+struct BenchmarkState {
+  mutable std::shared_mutex mutex;
+  bool active = false;
+  bool has_result = false;
+  uint64_t start_qpc = 0u;
+  uint64_t qpc_freq = 0u;
+  double elapsed_sec = 0.0;
+  std::vector<double> cpu_ms_samples;
+  std::vector<double> gpu_ms_samples;
+  BenchmarkResult result;
+};
+
+inline BenchmarkState g_benchmark;
+
+inline void StartBenchmark15s() {
+  LARGE_INTEGER start_qpc = {};
+  LARGE_INTEGER qpc_freq = {};
+  QueryPerformanceCounter(&start_qpc);
+  QueryPerformanceFrequency(&qpc_freq);
+  const std::unique_lock lock(g_benchmark.mutex);
+  g_benchmark.active = true;
+  g_benchmark.has_result = false;
+  g_benchmark.start_qpc = static_cast<uint64_t>(start_qpc.QuadPart);
+  g_benchmark.qpc_freq = static_cast<uint64_t>(qpc_freq.QuadPart);
+  g_benchmark.elapsed_sec = 0.0;
+  g_benchmark.cpu_ms_samples.clear();
+  g_benchmark.gpu_ms_samples.clear();
+  g_benchmark.cpu_ms_samples.reserve(4096u);
+  g_benchmark.gpu_ms_samples.reserve(4096u);
+  g_benchmark.result = {};
+}
+
+inline void CancelBenchmark15s() {
+  const std::unique_lock lock(g_benchmark.mutex);
+  if (g_benchmark.active) {
+    g_benchmark.active = false;
+  }
+}
+
+inline void GetBenchmarkUiState(bool* out_active, float* out_progress, double* out_elapsed_sec,
+                                BenchmarkResult* out_result) {
+  const std::shared_lock lock(g_benchmark.mutex);
+  if (out_active != nullptr) {
+    *out_active = g_benchmark.active;
+  }
+  if (out_progress != nullptr) {
+    *out_progress =
+        static_cast<float>(std::clamp(g_benchmark.elapsed_sec / BENCHMARK_DURATION_SEC, 0.0, 1.0));
+  }
+  if (out_elapsed_sec != nullptr) {
+    *out_elapsed_sec = g_benchmark.elapsed_sec;
+  }
+  if (out_result != nullptr) {
+    *out_result = g_benchmark.result;
+  }
+}
 
 inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t subobject_count,
                            const reshade::api::pipeline_subobject* subobjects) {
@@ -431,6 +506,8 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   LARGE_INTEGER qpc_frequency = {};
   QueryPerformanceCounter(&qpc_now);
   QueryPerformanceFrequency(&qpc_frequency);
+  bool has_present_cpu_ms = false;
+  double present_cpu_ms = 0.0;
   {
     const std::unique_lock lock(g_state.mutex);
     if (g_state.has_last_present && qpc_frequency.QuadPart > 0
@@ -438,6 +515,8 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
       const double cpu_ms = static_cast<double>(qpc_now.QuadPart - g_state.last_present_qpc.QuadPart) * 1000.0
           / static_cast<double>(qpc_frequency.QuadPart);
       g_state.frame_cpu_last_ms = cpu_ms;
+      present_cpu_ms = cpu_ms;
+      has_present_cpu_ms = true;
       if (g_state.has_cpu_sample) {
         g_state.frame_cpu_avg_ms = g_state.frame_cpu_avg_ms * (1.0 - EMA_ALPHA) + cpu_ms * EMA_ALPHA;
       } else {
@@ -459,6 +538,16 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
 
   const bool diag = falcom_opt::g_diag_enabled.load(std::memory_order_relaxed);
   if (!diag) {
+    bool benchmark_active = false;
+    {
+      const std::shared_lock lock(g_benchmark.mutex);
+      benchmark_active = g_benchmark.active;
+    }
+    if (benchmark_active) {
+      CancelBenchmark15s();
+      const std::unique_lock lock(falcom_opt::g_opt_snapshot.mutex);
+      falcom_opt::g_opt_snapshot.benchmark_section.clear();
+    }
     ID3D11Query* end_query = nullptr;
     ID3D11Query* disjoint_query = nullptr;
     bool close_frame = false;
@@ -486,6 +575,13 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
       if (disjoint_query != nullptr) ctx->End(disjoint_query);
     }
     return;
+  }
+
+  {
+    const std::unique_lock lock(g_benchmark.mutex);
+    if (g_benchmark.active && has_present_cpu_ms) {
+      g_benchmark.cpu_ms_samples.push_back(present_cpu_ms);
+    }
   }
 
   ID3D11Query* end_query = nullptr;
@@ -634,6 +730,12 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
         g_state.disjoint_skipped += 1u;
       }
     }
+    if (valid) {
+      const std::unique_lock lock(g_benchmark.mutex);
+      if (g_benchmark.active) {
+        g_benchmark.gpu_ms_samples.push_back(frame_gpu_ms);
+      }
+    }
   }
 
   double frame_gpu_last = 0.0;
@@ -691,9 +793,69 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     const std::unique_lock lock(falcom_opt::g_opt_snapshot.mutex);
     falcom_opt::g_opt_snapshot.timer_section = section;
   }
+
+  std::string benchmark_section;
+  {
+    const std::unique_lock lock(g_benchmark.mutex);
+    if (g_benchmark.active) {
+      const uint64_t now_qpc = static_cast<uint64_t>(qpc_now.QuadPart);
+      if (g_benchmark.qpc_freq > 0u && now_qpc >= g_benchmark.start_qpc) {
+        g_benchmark.elapsed_sec =
+            static_cast<double>(now_qpc - g_benchmark.start_qpc) / static_cast<double>(g_benchmark.qpc_freq);
+      }
+      if (g_benchmark.elapsed_sec >= BENCHMARK_DURATION_SEC) {
+        const auto compute_stats = [](const std::vector<double>& samples, double* mean_ms, double* median_ms,
+                                      double* p95_ms, double* p99_ms) {
+          if (samples.empty()) return;
+          double sum = 0.0;
+          for (const double sample : samples) {
+            sum += sample;
+          }
+          *mean_ms = sum / static_cast<double>(samples.size());
+          std::vector<double> sorted = samples;
+          std::sort(sorted.begin(), sorted.end());
+          const auto percentile = [&sorted](double fraction) {
+            const size_t index = static_cast<size_t>(fraction * static_cast<double>(sorted.size() - 1u));
+            return sorted[std::min(index, sorted.size() - 1u)];
+          };
+          *median_ms = percentile(0.5);
+          *p95_ms = percentile(0.95);
+          *p99_ms = percentile(0.99);
+        };
+        g_benchmark.active = false;
+        g_benchmark.has_result = true;
+        BenchmarkResult& result = g_benchmark.result;
+        result = {};
+        result.valid = true;
+        result.cpu_frames = static_cast<uint32_t>(g_benchmark.cpu_ms_samples.size());
+        result.gpu_frames = static_cast<uint32_t>(g_benchmark.gpu_ms_samples.size());
+        result.duration_sec = g_benchmark.elapsed_sec;
+        compute_stats(g_benchmark.cpu_ms_samples, &result.cpu_mean_ms, &result.cpu_median_ms, &result.cpu_p95_ms,
+                      &result.cpu_p99_ms);
+        compute_stats(g_benchmark.gpu_ms_samples, &result.gpu_mean_ms, &result.gpu_median_ms, &result.gpu_p95_ms,
+                      &result.gpu_p99_ms);
+        result.avg_fps = (result.cpu_mean_ms > 0.0) ? (1000.0 / result.cpu_mean_ms) : 0.0;
+        result.low1_fps = (result.cpu_p99_ms > 0.0) ? (1000.0 / result.cpu_p99_ms) : 0.0;
+        benchmark_section = std::format(
+            "[benchmark_15s]\n"
+            "duration_sec: {:.2} | frames: cpu={} gpu={}\n"
+            "fps: avg={:.1f} | 1%_low={:.1f}\n"
+            "cpu_ms: mean={:.3f} median={:.3f} p95={:.3f} p99={:.3f}\n"
+            "gpu_ms: mean={:.3f} median={:.3f} p95={:.3f} p99={:.3f}",
+            result.duration_sec, result.cpu_frames, result.gpu_frames, result.avg_fps, result.low1_fps,
+            result.cpu_mean_ms, result.cpu_median_ms, result.cpu_p95_ms, result.cpu_p99_ms, result.gpu_mean_ms,
+            result.gpu_median_ms, result.gpu_p95_ms, result.gpu_p99_ms);
+      }
+    }
+  }
+  if (!benchmark_section.empty()) {
+    const std::unique_lock lock(falcom_opt::g_opt_snapshot.mutex);
+    falcom_opt::g_opt_snapshot.benchmark_section = benchmark_section;
+  }
 }
 
 inline void OnDestroyDevice(reshade::api::device* device) {
+  CancelBenchmark15s();
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11) return;
   std::array<FrameSlot, SLOT_COUNT> old_slots = {};
   {
