@@ -47,6 +47,7 @@
 #include "../../../../utils/shader.hpp"
 #include "../../world/contract/shader_contract.hpp"
 #include "./wrv_capture.hpp"
+#include "./wrv_forward.hpp"
 #include "./wrv_report.hpp"
 #include "./wrv_types.hpp"
 #include "./wrv_voxelize_gs.hpp"
@@ -1445,6 +1446,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.octant_srv);
   ReleaseCom(state.octant_buffer);
   ReleaseScreenResources(state);
+  ReleaseForwardResources();
   ReleaseCom(state.dummy_rtv);
   ReleaseCom(state.dummy_tex);
 
@@ -2407,6 +2409,7 @@ inline bool CreateScreenResources(ID3D11Device* device, ID3D11DeviceContext* con
   state.vram_bytes = state.vram_bytes >= state.screen_bytes ? state.vram_bytes - state.screen_bytes : 0u;
   state.vram_bytes = state.vram_bytes >= state.debug_bytes ? state.vram_bytes - state.debug_bytes : 0u;
   ReleaseScreenResources(state);
+  ReleaseForwardResources();
   if (depth_w == 0u || depth_h == 0u) return false;
   const uint32_t radiance_w = std::max(1u, depth_w / 2u);
   const uint32_t radiance_h = std::max(1u, depth_h / 2u);
@@ -8177,6 +8180,15 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.refl_probe_floor_valid = state.probe_floor_valid;
   g_runtime_stats.refl_probe_floor_surface_count = state.probe_floor_surface_count;
   g_runtime_stats.refl_probe_floor_water_count = state.probe_floor_water_count;
+  g_runtime_stats.forward_mode = WrvForwardMode();
+  const bool forward_frame_current = g_forward.stats_frame == internal::g_render.frame;
+  g_runtime_stats.forward_glass_exports = forward_frame_current ? g_forward.glass_exports : 0u;
+  g_runtime_stats.forward_opaque_exports = forward_frame_current ? g_forward.opaque_exports : 0u;
+  g_runtime_stats.forward_glass_traced = forward_frame_current ? g_forward.glass_traced : 0u;
+  g_runtime_stats.forward_char_replayed = forward_frame_current ? g_forward.char_replayed : 0u;
+  g_runtime_stats.forward_dyn_vox_draws = forward_frame_current ? g_forward.dyn_vox_draws : 0u;
+  g_runtime_stats.forward_tier2_albedo_hits = forward_frame_current ? g_forward.tier2_albedo_hits : 0u;
+  g_runtime_stats.forward_bytes = g_forward.bytes;
   g_runtime_stats.foliage_exclusion = g_ao_exclude_foliage >= 0.5f;
   g_runtime_stats.foliage_pairs = static_cast<uint32_t>(state.foliage_draw_pairs.size());
   g_runtime_stats.foliage_ambiguous = state.foliage_ambiguous_pairs;

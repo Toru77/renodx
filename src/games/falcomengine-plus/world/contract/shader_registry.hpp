@@ -8,12 +8,14 @@
 // shader_contract.hpp and remembered by pipeline handle. Draw-time lookups
 // use the pipeline handles RenoDX's shader state already tracks, so no hash
 // list is consulted and unknown shaders are classified on sight.
-// A74 M1.6: with Path Traced GI, PT Reflections and Forward Reflections on, OnCreatePipelineForwardEnvPatch replaces
-// structurally eligible (ForwardEnvIneligibility) forward-env pixel shaders with their dxbc::Patch FRR_EXPORT bytecode;
-// init_pipeline maps the patched CRC32 back to the original hash, so every registry key stays the original.
+// A74 M1.6 / M4.1: with Path Traced GI and PT Reflections on, or WRV Forward Reflections active,
+// OnCreatePipelineForwardEnvPatch replaces structurally eligible (ForwardEnvIneligibility) forward-env pixel shaders with
+// their dxbc::Patch FRR_EXPORT bytecode; init_pipeline maps the patched CRC32 back to the original hash, so every registry
+// key stays the original.
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -31,6 +33,7 @@
 #include "../../../../utils/pipeline.hpp"
 #include "shader_contract.hpp"
 #include "../pt/pt_state.hpp"
+#include "../../customshaders/wrv/wrv_types.hpp"
 #include "dxbc_patch.hpp"
 
 namespace falcom_world::contract {
@@ -265,8 +268,10 @@ inline bool OnCreatePipelineForwardEnvPatch(
     const reshade::api::pipeline_subobject* subobjects) {
   (void)device;
   (void)layout;
-  if (subobjects == nullptr || !pt::PtRequested() || pt::g_pt_forward_reflections < 0.5f
-      || pt::g_pt_reflection_enabled < 0.5f) return false;
+  const bool pt_forward = pt::PtRequested() && pt::g_pt_forward_reflections >= 0.5f
+                          && pt::g_pt_reflection_enabled >= 0.5f;
+  const bool wrv_forward = falcom_wrv::g_forward_patch_requested.load(std::memory_order_relaxed);
+  if (subobjects == nullptr || (!pt_forward && !wrv_forward)) return false;
   bool modified = false;
   for (uint32_t i = 0; i < subobject_count; ++i) {
     const auto& subobject = subobjects[i];

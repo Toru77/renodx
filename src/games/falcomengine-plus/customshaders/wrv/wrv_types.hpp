@@ -287,6 +287,8 @@ inline float g_refl_fallback_width = 0.10f;
 inline float g_refl_apply_surfaces = 1.f;
 inline float g_refl_apply_crystal = 1.f;
 inline float g_refl_apply_planar = 0.f;
+// M4.1 forward t17 reflections: 0 = Off, 1 = Glass Only, 2 = Glass + Characters (Low clamps to Glass Only).
+inline float g_refl_forward = 2.f;
 // 0 Sky + Env cube, 1 Env cube only, 2 Sky only, 3 Black.
 inline float g_refl_miss_fallback = 0.f;
 inline float g_refl_miss_strength = 1.f;
@@ -422,6 +424,9 @@ inline float g_ao_denoise_depth_reject = 0.15f;
 inline float g_ao_denoise_normal_reject = -1.f;
 inline std::atomic<int32_t> g_capture_override_view{-1};
 inline std::atomic<bool> g_capture_keep_tier_alive{false};
+// M4.1: set by addon.cpp when WRV forward reflections are requested so the shader patch callback can run without
+// including wrv_backend.hpp.
+inline std::atomic<bool> g_forward_patch_requested{false};
 
 // M2.9a Custom volume. The staged copy is bound to the "WRV Volume" settings rows; Apply copies it into the applied copy
 // and bumps the generation, which is the only thing that makes the backend rebuild the volume. Presets never read either
@@ -617,6 +622,19 @@ inline bool AoActive() {
 // M3.1: the reflection chain is a consumer like GI/AO, so Off allocates nothing and changes no pixel.
 inline bool ReflectionsActive() {
   return EffectiveTier() != 0u && g_reflections >= 0.5f;
+}
+
+// M4.1: WRV is active while a tier runs; forward consumers also check Sora 2nd PT precedence.
+inline bool WrvActive() {
+  return EffectiveTier() != 0u;
+}
+
+// M4.1 forward t17 mode resolved against the active tier: Low clamps Glass + Characters to Glass Only.
+inline uint32_t WrvForwardMode() {
+  if (!WrvActive()) return 0u;
+  const int mode = static_cast<int>(std::lround(std::isfinite(g_refl_forward) ? g_refl_forward : 0.f));
+  const uint32_t clamped = static_cast<uint32_t>(std::clamp(mode, 0, 2));
+  return (EffectiveTier() == static_cast<uint32_t>(WrvTier::Low) && clamped > 1u) ? 1u : clamped;
 }
 
 // M3.5: WRV owns every deferred cube class only while both Apply-to toggles are on. Then the lighting shaders read the
@@ -1076,6 +1094,15 @@ struct WrvRuntimeStats {
   bool refl_probe_floor_valid = false;
   uint32_t refl_probe_floor_surface_count = 0u;
   uint32_t refl_probe_floor_water_count = 0u;
+  // M4.1 forward t17 reflections: resolved mode, per-frame export/trace/replay counters and allocated bytes.
+  uint32_t forward_mode = 0u;
+  uint32_t forward_glass_exports = 0u;
+  uint32_t forward_opaque_exports = 0u;
+  uint32_t forward_glass_traced = 0u;
+  uint32_t forward_char_replayed = 0u;
+  uint32_t forward_dyn_vox_draws = 0u;
+  uint32_t forward_tier2_albedo_hits = 0u;
+  uint64_t forward_bytes = 0u;
   // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
   bool ao_isfast = false;
   bool gi_sh_isfast = false;
@@ -1239,6 +1266,15 @@ struct WrvM0Census {
   bool wrv_refl_probe_floor_valid = false;
   uint32_t wrv_refl_probe_floor_surface_count = 0u;
   uint32_t wrv_refl_probe_floor_water_count = 0u;
+  // M4.1 forward t17 reflections, published once per present.
+  uint32_t wrv_forward_mode = 0u;
+  uint32_t wrv_forward_glass_exports = 0u;
+  uint32_t wrv_forward_opaque_exports = 0u;
+  uint32_t wrv_forward_glass_traced = 0u;
+  uint32_t wrv_forward_char_replayed = 0u;
+  uint32_t wrv_forward_dyn_vox_draws = 0u;
+  uint32_t wrv_forward_tier2_albedo_hits = 0u;
+  uint64_t wrv_forward_bytes = 0u;
   // M2.6 foliage caster learning, published once per present.
   uint32_t wrv_foliage_pairs = 0u;
   uint32_t wrv_foliage_ambiguous = 0u;

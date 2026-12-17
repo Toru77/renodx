@@ -78,7 +78,7 @@ inline constexpr uint32_t kForwardEnvFrrSlot = 49u;           // A74 M1: Texture
 inline constexpr uint32_t kForwardEnvDepthSlot = 50u;  // A74 M2: Texture2D<uint> export of the drawing class (depth24 << 8 | lod8) matched by patched t17 shaders
 inline constexpr uint32_t kForwardEnvLodSlot = 7u;     // A74 M2: RWTexture2D<uint> u7, atomic_umax LOD export of patched t17 shaders
 // G-buffer flag word (MRT0 .w = o1.w) bits the forward paths consume: glass takes the traced reflection, characters the
-// forward replay. A74 F1: a shader is structurally eligible only when its literal flag carries one of them.
+// forward replay. A74 F1: a literal flag must carry one of them; a computed/negative flag (Kai o1.z) is admitted structurally.
 inline constexpr uint32_t kForwardEnvCharacterFlag = 1u;
 inline constexpr uint32_t kForwardEnvGlassFlag = 64u;
 // The replay captures t0..t31; must equal rt12::kRt12ForwardSrvSlots (static_assert in pt_forward.hpp).
@@ -452,9 +452,9 @@ inline ForwardEnvInfo ClassifyForwardEnv(const dxbc::Reflection& reflection) {
 inline const char* ForwardEnvIneligibility(const ForwardEnvInfo& info) {
   if (info.verdict != ForwardEnvVerdict::ForwardEnv) return "not_forward_env";
   if (!info.material) return "no_material_cb";
-  if (info.gbuffer_flag < 0) return "gbuffer_flag_dynamic";
-  if ((static_cast<uint32_t>(info.gbuffer_flag) & (kForwardEnvCharacterFlag | kForwardEnvGlassFlag))
-      == 0u) {
+  // Kai writes the flag to o1.z or computes it, so a negative literal is structurally admitted.
+  if (info.gbuffer_flag >= 0
+      && (static_cast<uint32_t>(info.gbuffer_flag) & (kForwardEnvCharacterFlag | kForwardEnvGlassFlag)) == 0u) {
     return "no_consumer";
   }
   if (!info.srv_slots.empty() && info.srv_slots.back() >= kForwardEnvMaxSrvSlot) return "srv_slot_beyond_capture";

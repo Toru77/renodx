@@ -63,6 +63,7 @@
 #include "./extended_shadows_diag.hpp"  // Extended Shadows: M0 diagnostics and M1 cube shadow maps
 #include "./customshaders/wrv/wrv_report.hpp"  // WRV M0: debug log ring, runtime census and Copy report
 #include "./customshaders/wrv/wrv_backend.hpp"  // WRV M1: clipmap, voxelizer, relight, aniso mips, debug view
+#include "./customshaders/wrv/wrv_forward.hpp"  // WRV M4.1: forward t17 export and opaque draw-state capture
 #include "./customshaders/wrv/wrv_capture.hpp"  // WRV M1.2: non-blocking debug-view screenshot capture
 #include "./falcom_opt/opt_report.hpp"
 #include "./falcom_opt/opt_d3d11_vtable_filter.hpp"
@@ -9504,6 +9505,12 @@ static void OnKaiHeroUnmapBuffer(reshade::api::device* device, reshade::api::res
 // Defined at the end of the anonymous namespace: syncing feature hook registration needs event callbacks defined below.
 static void SyncFeatureHooks(bool force_disable = false);
 
+static void SyncWrvForwardPatchRequest() {
+  falcom_wrv::g_forward_patch_requested.store(
+      falcom_wrv::WrvActive() && !falcom_world::pt::PtRequested() && falcom_wrv::WrvForwardMode() != 0u,
+      std::memory_order_relaxed);
+}
+
 static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* sc,
                       const reshade::api::rect*, const reshade::api::rect*,
                       uint32_t, const reshade::api::rect*) {
@@ -9541,6 +9548,7 @@ static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   // WRV M2.7a: the Kai SSGI decision is resolved here for the next frame, because that chain runs before the lighting
   // draw. The skip follows the "Kai SSGI" toggle alone, so it works with WRV on or off. No latch may survive a present.
   shader_injection.wrv_kai_ssgi_off = (IsKai() && falcom_wrv::g_kai_ssgi < 0.5f ? 1.f : 0.f);
+  SyncWrvForwardPatchRequest();
   d->kai_ssgi_mini_target = {};
   d->kai_ssgi_main_skipped = false;
   falcom_framegen::census::OnPresent(
@@ -17998,6 +18006,7 @@ struct FeatureHookRegistrationState {
 };
 
 static FeatureHookRegistrationState g_feature_hook_state;
+static bool s_wrv_contract_registry = false;
 
 static void SyncFeatureHooks(bool force_disable) {
   const bool want_deep_profile =
@@ -19471,6 +19480,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
                  "trace each at their own Resolution row; screen-space passes size from the internal depth, never the "
                  "swapchain.",
       .labels = {"Off", "Low", "Mid", "High", "Custom"},
+      .on_change = []() { SyncWrvForwardPatchRequest(); },
       .is_visible = wrv_visible,
   });
   settings.push_back(new renodx::utils::settings::Setting{
@@ -21276,6 +21286,20 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .is_visible = wrv_visible,
   });
   settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflForward",
+      .binding = &falcom_wrv::g_refl_forward,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 2.f,
+      .label = "Forward Reflections",
+      .section = "WRV Reflections",
+      .tooltip = "Patches forward t17 glass and character/metal shaders at pipeline creation and exports their LOD and "
+                 "depth for WRV reflections. Off leaves them on the game's environment cube; Low quality keeps "
+                 "Glass Only.",
+      .labels = {"Off", "Glass Only", "Glass + Characters"},
+      .on_change = []() { SyncWrvForwardPatchRequest(); },
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflIntensity",
       .binding = &falcom_wrv::g_refl_intensity,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,
@@ -22271,6 +22295,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   });
   falcom_world::Use(DLL_PROCESS_ATTACH, IsSora2nd());
   falcom_ui::Use(DLL_PROCESS_ATTACH, &settings);
+  SyncWrvForwardPatchRequest();
   falcom_world::bvh::SyncBvhSettings();
   renodx::mods::shader::Use(DLL_PROCESS_ATTACH, custom_shaders, &shader_injection);
   renodx::utils::pipeline::RegisterOnInitCallback(OnInitPipelineCapture);
@@ -22289,6 +22314,17 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
     renodx::utils::pipeline::RegisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
     renodx::utils::command_action::RegisterCallback(
         falcom_world::rt12::ForwardEnvDrawCallback{},
+        {.shader_hash = 0u,
+         .command_types = renodx::utils::command_action::COMMAND_TYPE_DRAW | renodx::utils::command_action::COMMAND_TYPE_DRAW_INDEXED});
+  }
+  if ((IsKai() || IsSora1st() || IsSora2nd()) && (falcom_world::HookOffMask() & 128u) == 0u) {
+    if (!falcom_world::g_state.supported) {
+      falcom_world::contract::RegisterShaderRegistry();
+      s_wrv_contract_registry = true;
+      renodx::utils::pipeline::RegisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
+    }
+    renodx::utils::command_action::RegisterCallback(
+        falcom_wrv::WrvForwardDrawCallback{},
         {.shader_hash = 0u,
          .command_types = renodx::utils::command_action::COMMAND_TYPE_DRAW | renodx::utils::command_action::COMMAND_TYPE_DRAW_INDEXED});
   }
@@ -22384,6 +22420,11 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
 #endif
   renodx::utils::pipeline::UnregisterOnCreateCallback(falcom_world::contract::OnCreatePipelineForwardEnvPatch);
   renodx::utils::command_action::Unregister(falcom_world::rt12::ForwardEnvDrawCallback{});
+  renodx::utils::command_action::Unregister(falcom_wrv::WrvForwardDrawCallback{});
+  if (s_wrv_contract_registry) {
+    falcom_world::contract::UnregisterShaderRegistry();
+    s_wrv_contract_registry = false;
+  }
   renodx::mods::shader::Use(DLL_PROCESS_DETACH, custom_shaders, &shader_injection);
 }
 
