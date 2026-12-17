@@ -8205,6 +8205,8 @@ inline void PublishRuntimeStats() {
     }
     g_runtime_stats.forward_patched = patched_count;
   }
+  g_runtime_stats.forward_create_calls =
+      falcom_world::contract::Registry().forward_env_create_calls.load(std::memory_order_relaxed);
   g_runtime_stats.foliage_exclusion = g_ao_exclude_foliage >= 0.5f;
   g_runtime_stats.foliage_pairs = static_cast<uint32_t>(state.foliage_draw_pairs.size());
   g_runtime_stats.foliage_ambiguous = state.foliage_ambiguous_pairs;

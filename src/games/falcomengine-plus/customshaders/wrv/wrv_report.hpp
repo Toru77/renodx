@@ -1354,6 +1354,7 @@ inline void PublishSnapshot() {
     census.wrv_forward_patched = g_runtime_stats.forward_patched;
     census.wrv_forward_total = g_runtime_stats.forward_total;
     census.wrv_forward_reason = g_runtime_stats.forward_reason;
+    census.wrv_forward_create_calls = g_runtime_stats.forward_create_calls;
     census.wrv_foliage_exclusion = g_runtime_stats.foliage_exclusion;
     census.wrv_foliage_pairs = g_runtime_stats.foliage_pairs;
     census.wrv_foliage_ambiguous = g_runtime_stats.foliage_ambiguous;
@@ -2019,13 +2020,13 @@ inline void CopyReportToClipboard(const char* game) {
         census.wrv_forward_mode == 0u ? "off" : (census.wrv_forward_mode == 1u ? "glass" : "glass+characters");
     text += std::format("[wrv_forward]\n  mode={} glass_exports={} opaque_exports={} glass_traced={} "
                         "char_replayed={} dyn_vox_draws={} tier2_albedo_hits={} vram_mb={:.2f} patched={}/{} "
-                        "reason={}\n",
+                        "reason={} cb={}\n",
                         forward_mode, census.wrv_forward_glass_exports, census.wrv_forward_opaque_exports,
                         census.wrv_forward_glass_traced, census.wrv_forward_char_replayed,
                         census.wrv_forward_dyn_vox_draws, census.wrv_forward_tier2_albedo_hits,
                         static_cast<double>(census.wrv_forward_bytes) / (1024.0 * 1024.0),
                         census.wrv_forward_patched, census.wrv_forward_total,
-                        census.wrv_forward_reason.c_str());
+                        census.wrv_forward_reason.c_str(), census.wrv_forward_create_calls);
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"

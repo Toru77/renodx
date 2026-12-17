@@ -1103,6 +1103,7 @@ struct WrvRuntimeStats {
   uint32_t forward_patched = 0u;
   uint32_t forward_total = 0u;
   std::string forward_reason = "none";
+  uint32_t forward_create_calls = 0u;
   // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
   bool ao_isfast = false;
   bool gi_sh_isfast = false;
@@ -1278,6 +1279,7 @@ struct WrvM0Census {
   uint32_t wrv_forward_patched = 0u;
   uint32_t wrv_forward_total = 0u;
   std::string wrv_forward_reason = "none";
+  uint32_t wrv_forward_create_calls = 0u;
   // M2.6 foliage caster learning, published once per present.
   uint32_t wrv_foliage_pairs = 0u;
   uint32_t wrv_foliage_ambiguous = 0u;

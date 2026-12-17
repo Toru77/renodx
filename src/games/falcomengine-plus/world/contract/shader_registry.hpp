@@ -83,6 +83,7 @@ struct ShaderRegistry {
   std::unordered_map<uint32_t, std::vector<uint8_t>> forward_env_patched;
   std::unordered_map<uint32_t, std::string> forward_env_patch;
   std::unordered_map<uint32_t, uint32_t> forward_env_original;
+  std::atomic<uint32_t> forward_env_create_calls{0u};
   std::unordered_map<uint64_t, std::shared_ptr<const ShaderCode>> deforming_code;  // by VS pipeline handle
   std::unordered_set<uint32_t> planar_logged;
   std::array<uint32_t, static_cast<size_t>(VsClass::Count)> vertex_counts = {};
@@ -266,11 +267,12 @@ inline bool OnCreatePipelineForwardEnvPatch(
     reshade::api::pipeline_layout layout,
     uint32_t subobject_count,
     const reshade::api::pipeline_subobject* subobjects) {
+  Registry().forward_env_create_calls.fetch_add(1u, std::memory_order_relaxed);
   (void)device;
   (void)layout;
   const bool pt_forward = pt::PtRequested() && pt::g_pt_forward_reflections >= 0.5f
                           && pt::g_pt_reflection_enabled >= 0.5f;
-  const bool wrv_forward = !pt::PtRequested() && falcom_wrv::WrvForwardMode() != 0u;
+  const bool wrv_forward = !pt::PtRequested() && falcom_wrv::g_refl_forward >= 0.5f;
   if (subobjects == nullptr || (!pt_forward && !wrv_forward)) return false;
   bool modified = false;
   for (uint32_t i = 0; i < subobject_count; ++i) {
