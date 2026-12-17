@@ -12,7 +12,6 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include <MinHook.h>
@@ -106,6 +105,7 @@ struct FilterCounters {
   uint64_t ia_total = 0u;
   uint64_t cb_upd_elided = 0u;
   uint64_t cb_upd_total = 0u;
+  uint64_t dyn_cb_shadowed = 0u;
 };
 
 struct FilterStats {
@@ -124,8 +124,139 @@ struct CbShadowEntry {
   std::vector<uint8_t> bytes;
 };
 
+enum class CbSlotState : uint8_t {
+  EMPTY = 0u,
+  OCCUPIED = 1u,
+  TOMBSTONE = 2u,
+};
+
+struct CbCacheSlot {
+  ID3D11Resource* resource = nullptr;
+  CbSlotState state = CbSlotState::EMPTY;
+  CbShadowEntry entry{};
+};
+
+inline constexpr uint32_t CB_CACHE_CAPACITY = 512u;
+inline constexpr uint32_t MAX_WATCHED_DYNAMIC_CBS = 32u;
+inline constexpr uint32_t MAX_PENDING_DYNAMIC_MAPS = 8u;
+
+struct PendingDynamicMap {
+  ID3D11Resource* resource = nullptr;
+  UINT subresource = 0u;
+  void* real_data = nullptr;
+  uint32_t byte_width = 0u;
+};
+
 // Immediate-context thread only.
-inline std::unordered_map<ID3D11Resource*, CbShadowEntry> g_cb_cache;
+inline std::array<CbCacheSlot, CB_CACHE_CAPACITY> g_cb_cache{};
+inline uint32_t g_cb_cache_used = 0u;
+inline std::array<ID3D11Buffer*, MAX_WATCHED_DYNAMIC_CBS> g_watched_dynamic_cbs{};
+inline uint32_t g_watched_dynamic_cb_count = 0u;
+inline std::array<PendingDynamicMap, MAX_PENDING_DYNAMIC_MAPS> g_pending_dynamic_maps{};
+inline uint32_t g_pending_dynamic_map_count = 0u;
+
+inline uint32_t HashCbResource(ID3D11Resource* resource) {
+  return static_cast<uint32_t>(((reinterpret_cast<uintptr_t>(resource) >> 4u) * 11400714819323198485ull) >> 55u)
+         & (CB_CACHE_CAPACITY - 1u);
+}
+
+inline void ClearCbCache() {
+  for (CbCacheSlot& slot : g_cb_cache) {
+    slot.resource = nullptr;
+    slot.state = CbSlotState::EMPTY;
+    slot.entry.is_cb = false;
+    slot.entry.valid = false;
+    slot.entry.byte_width = 0u;
+  }
+  g_cb_cache_used = 0u;
+  g_watched_dynamic_cb_count = 0u;
+}
+
+inline CbShadowEntry* FindCbEntry(ID3D11Resource* resource) {
+  if (resource == nullptr) return nullptr;
+  uint32_t index = HashCbResource(resource);
+  for (uint32_t probe = 0u; probe < CB_CACHE_CAPACITY; ++probe) {
+    CbCacheSlot& slot = g_cb_cache[index];
+    if (slot.state == CbSlotState::EMPTY) return nullptr;
+    if (slot.state == CbSlotState::OCCUPIED && slot.resource == resource) return &slot.entry;
+    index = (index + 1u) & (CB_CACHE_CAPACITY - 1u);
+  }
+  return nullptr;
+}
+
+inline CbShadowEntry* FindOrInsertCbEntry(ID3D11Resource* resource, bool* out_inserted) {
+  if (resource == nullptr || out_inserted == nullptr) return nullptr;
+  if (g_cb_cache_used >= 384u && g_pending_dynamic_map_count == 0u) {
+    ClearCbCache();
+  }
+  const uint32_t start_index = HashCbResource(resource);
+  uint32_t first_tombstone = CB_CACHE_CAPACITY;
+  CbCacheSlot* target = nullptr;
+  for (uint32_t probe = 0u; probe < CB_CACHE_CAPACITY; ++probe) {
+    const uint32_t index = (start_index + probe) & (CB_CACHE_CAPACITY - 1u);
+    CbCacheSlot& slot = g_cb_cache[index];
+    if (slot.state == CbSlotState::EMPTY) {
+      target = (first_tombstone != CB_CACHE_CAPACITY ? &g_cb_cache[first_tombstone] : &slot);
+      break;
+    }
+    if (slot.state == CbSlotState::TOMBSTONE) {
+      if (first_tombstone == CB_CACHE_CAPACITY) {
+        first_tombstone = index;
+      }
+      continue;
+    }
+    if (slot.resource == resource) {
+      *out_inserted = false;
+      return &slot.entry;
+    }
+  }
+  if (target == nullptr && first_tombstone != CB_CACHE_CAPACITY) {
+    target = &g_cb_cache[first_tombstone];
+  }
+  if (target == nullptr) return nullptr;
+  if (target->state == CbSlotState::EMPTY) {
+    g_cb_cache_used += 1u;
+  }
+  target->resource = resource;
+  target->state = CbSlotState::OCCUPIED;
+  target->entry.is_cb = false;
+  target->entry.valid = false;
+  target->entry.byte_width = 0u;
+  *out_inserted = true;
+  return &target->entry;
+}
+
+inline void InvalidateCbEntry(ID3D11Resource* resource) {
+  CbShadowEntry* entry = FindCbEntry(resource);
+  if (entry != nullptr) {
+    entry->valid = false;
+  }
+}
+
+inline void WatchDynamicCb(ID3D11Buffer* buffer) {
+  if (buffer == nullptr || g_watched_dynamic_cb_count >= MAX_WATCHED_DYNAMIC_CBS) return;
+  for (uint32_t index = 0u; index < g_watched_dynamic_cb_count; ++index) {
+    if (g_watched_dynamic_cbs[index] == buffer) return;
+  }
+  D3D11_BUFFER_DESC desc = {};
+  buffer->GetDesc(&desc);
+  if ((desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER) == 0u || desc.Usage != D3D11_USAGE_DYNAMIC
+      || desc.ByteWidth == 0u || desc.ByteWidth > 16384u) {
+    return;
+  }
+  bool inserted = false;
+  CbShadowEntry* entry = FindOrInsertCbEntry(buffer, &inserted);
+  (void)inserted;
+  if (entry == nullptr) return;
+  entry->is_cb = true;
+  entry->byte_width = desc.ByteWidth;
+  entry->valid = false;
+  if (entry->bytes.size() < desc.ByteWidth) {
+    entry->bytes.resize(desc.ByteWidth);
+  }
+  g_watched_dynamic_cbs[g_watched_dynamic_cb_count] = buffer;
+  g_watched_dynamic_cb_count += 1u;
+}
 
 // Read-only helpers for immediate-context consumers; the shadow maps are mutated only on that same thread.
 inline ID3D11Buffer* GetBoundCb(bool is_compute, uint32_t slot) {
@@ -140,14 +271,13 @@ inline ID3D11Buffer* GetBoundCb(bool is_compute, uint32_t slot) {
 
 inline bool TryReadCachedCbWord(ID3D11Buffer* buffer, uint32_t byte_offset, uint32_t* out_word) {
   if (buffer == nullptr || out_word == nullptr) return false;
-  const auto it = g_cb_cache.find(buffer);
-  if (it == g_cb_cache.end()) return false;
-  const CbShadowEntry& entry = it->second;
-  if (!entry.is_cb || !entry.valid || byte_offset > entry.byte_width
-      || 4u > entry.byte_width - byte_offset || entry.bytes.size() < entry.byte_width) {
+  const CbShadowEntry* entry = FindCbEntry(buffer);
+  if (entry == nullptr) return false;
+  if (!entry->is_cb || !entry->valid || byte_offset > entry->byte_width
+      || 4u > entry->byte_width - byte_offset || entry->bytes.size() < entry->byte_width) {
     return false;
   }
-  std::memcpy(out_word, entry.bytes.data() + byte_offset, 4u);
+  std::memcpy(out_word, entry->bytes.data() + byte_offset, 4u);
   return true;
 }
 
@@ -177,15 +307,28 @@ inline void DrainDestroyedCbs() {
     g_has_destroyed.store(false, std::memory_order_release);
   }
   for (ID3D11Resource* resource : destroyed) {
-    g_cb_cache.erase(resource);
-  }
-}
-
-inline void InvalidateCbEntry(ID3D11Resource* resource) {
-  if (resource == nullptr) return;
-  const auto it = g_cb_cache.find(resource);
-  if (it != g_cb_cache.end()) {
-    it->second.valid = false;
+    if (resource == nullptr) continue;
+    uint32_t index = HashCbResource(resource);
+    for (uint32_t probe = 0u; probe < CB_CACHE_CAPACITY; ++probe) {
+      CbCacheSlot& slot = g_cb_cache[index];
+      if (slot.state == CbSlotState::EMPTY) break;
+      if (slot.state == CbSlotState::OCCUPIED && slot.resource == resource) {
+        slot.resource = nullptr;
+        slot.state = CbSlotState::TOMBSTONE;
+        slot.entry.valid = false;
+        slot.entry.is_cb = false;
+        break;
+      }
+      index = (index + 1u) & (CB_CACHE_CAPACITY - 1u);
+    }
+    for (uint32_t watched_index = 0u; watched_index < g_watched_dynamic_cb_count; ++watched_index) {
+      if (static_cast<ID3D11Resource*>(g_watched_dynamic_cbs[watched_index]) == resource) {
+        g_watched_dynamic_cb_count -= 1u;
+        g_watched_dynamic_cbs[watched_index] = g_watched_dynamic_cbs[g_watched_dynamic_cb_count];
+        g_watched_dynamic_cbs[g_watched_dynamic_cb_count] = nullptr;
+        break;
+      }
+    }
   }
 }
 
@@ -205,7 +348,10 @@ inline bool IsFilterActive(ID3D11DeviceContext* self) {
   if (g_seen_shadow_generation != generation) {
     g_seen_shadow_generation = generation;
     g_shadow.Reset();
-    g_cb_cache.clear();
+    if (g_pending_dynamic_map_count == 0u) {
+      ClearCbCache();
+      g_watched_dynamic_cb_count = 0u;
+    }
   }
   return true;
 }
@@ -251,6 +397,7 @@ using SetComputeShaderFn =
     void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11ComputeShader*, ID3D11ClassInstance* const*, UINT);
 using MapFn =
     HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*);
+using UnmapFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT);
 using SetInputLayoutFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11InputLayout*);
 using SetVertexBuffersFn =
     void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, ID3D11Buffer* const*, const UINT*, const UINT*);
@@ -282,6 +429,7 @@ struct OrigVtable {
   SetSamplersFn ps_set_samplers = nullptr;
   SetVertexShaderFn vs_set_shader = nullptr;
   MapFn map = nullptr;
+  UnmapFn unmap = nullptr;
   SetConstantBuffersFn ps_set_constant_buffers = nullptr;
   SetInputLayoutFn ia_set_input_layout = nullptr;
   SetVertexBuffersFn ia_set_vertex_buffers = nullptr;
@@ -594,22 +742,26 @@ inline void STDMETHODCALLTYPE Hook_UpdateSubresource(ID3D11DeviceContext* self, 
     return g_orig.update_subresource(self, dst_resource, dst_subresource, dst_box, src_data, src_row_pitch,
                                      src_depth_pitch);
   }
-  auto it = g_cb_cache.find(dst_resource);
-  if (it == g_cb_cache.end()) {
-    it = g_cb_cache.try_emplace(dst_resource).first;
+  bool inserted = false;
+  CbShadowEntry* found = FindOrInsertCbEntry(dst_resource, &inserted);
+  if (found == nullptr) {
+    return g_orig.update_subresource(self, dst_resource, dst_subresource, dst_box, src_data, src_row_pitch,
+                                     src_depth_pitch);
+  }
+  if (inserted) {
     D3D11_RESOURCE_DIMENSION type = D3D11_RESOURCE_DIMENSION_UNKNOWN;
     dst_resource->GetType(&type);
     if (type == D3D11_RESOURCE_DIMENSION_BUFFER) {
       D3D11_BUFFER_DESC desc = {};
       static_cast<ID3D11Buffer*>(dst_resource)->GetDesc(&desc);
       if ((desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER) != 0u && desc.ByteWidth > 0u && desc.ByteWidth <= 16384u) {
-        it->second.is_cb = true;
-        it->second.byte_width = desc.ByteWidth;
-        it->second.bytes.resize(desc.ByteWidth);
+        found->is_cb = true;
+        found->byte_width = desc.ByteWidth;
+        found->bytes.resize(desc.ByteWidth);
       }
     }
   }
-  CbShadowEntry& entry = it->second;
+  CbShadowEntry& entry = *found;
   if (!entry.is_cb) {
     return g_orig.update_subresource(self, dst_resource, dst_subresource, dst_box, src_data, src_row_pitch,
                                      src_depth_pitch);
@@ -627,8 +779,13 @@ inline void STDMETHODCALLTYPE Hook_UpdateSubresource(ID3D11DeviceContext* self, 
 inline void STDMETHODCALLTYPE Hook_ExecuteCommandList(ID3D11DeviceContext* self, ID3D11CommandList* command_list,
                                                        BOOL restore_context_state) {
   if (!IsFilterActive(self)) return g_orig.execute_command_list(self, command_list, restore_context_state);
-  g_cb_cache.clear();
-  if (restore_context_state == FALSE) g_shadow.Reset();
+  if (g_pending_dynamic_map_count == 0u) {
+    ClearCbCache();
+    g_watched_dynamic_cb_count = 0u;
+  }
+  if (restore_context_state == FALSE) {
+    g_shadow.Reset();
+  }
   g_orig.execute_command_list(self, command_list, restore_context_state);
 }
 
@@ -706,17 +863,69 @@ inline HRESULT STDMETHODCALLTYPE Hook_Map(ID3D11DeviceContext* self, ID3D11Resou
                                           D3D11_MAP map_type, UINT map_flags,
                                           D3D11_MAPPED_SUBRESOURCE* mapped_resource) {
   if (!IsFilterActive(self)) return g_orig.map(self, resource, subresource, map_type, map_flags, mapped_resource);
+  if (g_watched_dynamic_cb_count > 0u && subresource == 0u && map_type == D3D11_MAP_WRITE_DISCARD
+      && mapped_resource != nullptr && g_pending_dynamic_map_count < MAX_PENDING_DYNAMIC_MAPS) {
+    bool watched = false;
+    for (uint32_t index = 0u; index < g_watched_dynamic_cb_count; ++index) {
+      if (static_cast<ID3D11Resource*>(g_watched_dynamic_cbs[index]) == resource) {
+        watched = true;
+        break;
+      }
+    }
+    if (watched) {
+      const HRESULT hr = g_orig.map(self, resource, subresource, map_type, map_flags, mapped_resource);
+      if (FAILED(hr) || mapped_resource->pData == nullptr) {
+        InvalidateCbEntry(resource);
+        return hr;
+      }
+      CbShadowEntry* entry = FindCbEntry(resource);
+      if (entry != nullptr && entry->is_cb && entry->byte_width > 0u
+          && entry->bytes.size() >= entry->byte_width) {
+        g_pending_dynamic_maps[g_pending_dynamic_map_count] = PendingDynamicMap{
+            .resource = resource,
+            .subresource = subresource,
+            .real_data = mapped_resource->pData,
+            .byte_width = entry->byte_width,
+        };
+        g_pending_dynamic_map_count += 1u;
+        entry->valid = false;
+        mapped_resource->pData = entry->bytes.data();
+        return hr;
+      }
+      InvalidateCbEntry(resource);
+      return hr;
+    }
+  }
   InvalidateCbEntry(resource);
   return g_orig.map(self, resource, subresource, map_type, map_flags, mapped_resource);
 }
 
+inline void STDMETHODCALLTYPE Hook_Unmap(ID3D11DeviceContext* self, ID3D11Resource* resource, UINT subresource) {
+  if (g_pending_dynamic_map_count > 0u && self == g_immediate_ctx.load(std::memory_order_relaxed)) {
+    for (uint32_t index = 0u; index < g_pending_dynamic_map_count; ++index) {
+      const PendingDynamicMap& pending = g_pending_dynamic_maps[index];
+      if (pending.resource != resource || pending.subresource != subresource) continue;
+      CbShadowEntry* entry = FindCbEntry(resource);
+      if (entry != nullptr && entry->bytes.size() >= pending.byte_width && pending.real_data != nullptr) {
+        std::memcpy(pending.real_data, entry->bytes.data(), pending.byte_width);
+        entry->valid = true;
+        g_stats.frame.dyn_cb_shadowed += 1u;
+      }
+      g_pending_dynamic_map_count -= 1u;
+      g_pending_dynamic_maps[index] = g_pending_dynamic_maps[g_pending_dynamic_map_count];
+      break;
+    }
+  }
+  g_orig.unmap(self, resource, subresource);
+}
+
 inline bool TryReadCachedCb(ID3D11Buffer* buffer, void* out, std::size_t max_bytes, uint32_t* out_size) {
   if (buffer == nullptr || out == nullptr) return false;
-  const auto it = g_cb_cache.find(buffer);
-  if (it == g_cb_cache.end() || !it->second.is_cb || !it->second.valid) return false;
-  if (it->second.byte_width > max_bytes) return false;
-  std::memcpy(out, it->second.bytes.data(), it->second.byte_width);
-  if (out_size != nullptr) *out_size = it->second.byte_width;
+  const CbShadowEntry* entry = FindCbEntry(buffer);
+  if (entry == nullptr || !entry->is_cb || !entry->valid) return false;
+  if (entry->byte_width > max_bytes) return false;
+  std::memcpy(out, entry->bytes.data(), entry->byte_width);
+  if (out_size != nullptr) *out_size = entry->byte_width;
   return true;
 }
 
@@ -752,6 +961,9 @@ inline void InstallHooksForContext(ID3D11DeviceContext* context) {
       {.slot = 14u,
        .hook = reinterpret_cast<void*>(&Hook_Map),
        .original = reinterpret_cast<void**>(&g_orig.map)},
+      {.slot = 15u,
+       .hook = reinterpret_cast<void*>(&Hook_Unmap),
+       .original = reinterpret_cast<void**>(&g_orig.unmap)},
       {.slot = 16u,
        .hook = reinterpret_cast<void*>(&Hook_PSSetConstantBuffers),
        .original = reinterpret_cast<void**>(&g_orig.ps_set_constant_buffers)},
@@ -835,7 +1047,9 @@ inline void InstallHooksForContext(ID3D11DeviceContext* context) {
   g_immediate_ctx.store(context, std::memory_order_release);
   g_seen_shadow_generation = g_shadow_generation.load(std::memory_order_acquire);
   g_shadow.Reset();
-  g_cb_cache.clear();
+  g_pending_dynamic_map_count = 0u;
+  g_watched_dynamic_cb_count = 0u;
+  ClearCbCache();
   g_hooks_installed.store(true, std::memory_order_release);
 }
 
@@ -863,7 +1077,9 @@ inline void UninstallHooks() {
   g_hooks_installed.store(false, std::memory_order_release);
   g_installed_hook_count.store(0u, std::memory_order_relaxed);
   g_shadow.Reset();
-  g_cb_cache.clear();
+  g_pending_dynamic_map_count = 0u;
+  g_watched_dynamic_cb_count = 0u;
+  ClearCbCache();
   {
     const std::unique_lock destroy_lock(g_destroy_mutex);
     g_destroyed_queue.clear();
@@ -935,7 +1151,10 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   const uint64_t generation = g_shadow_generation.load(std::memory_order_acquire);
   if (g_seen_shadow_generation != generation) {
     g_seen_shadow_generation = generation;
-    g_cb_cache.clear();
+    if (g_pending_dynamic_map_count == 0u) {
+      ClearCbCache();
+      g_watched_dynamic_cb_count = 0u;
+    }
   }
   g_shadow.Reset();
   g_stats.last_frame = g_stats.frame;
@@ -953,6 +1172,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   g_stats.total.ia_total += g_stats.frame.ia_total;
   g_stats.total.cb_upd_elided += g_stats.frame.cb_upd_elided;
   g_stats.total.cb_upd_total += g_stats.frame.cb_upd_total;
+  g_stats.total.dyn_cb_shadowed += g_stats.frame.dyn_cb_shadowed;
   const FilterCounters last = g_stats.last_frame;
   const FilterCounters total = g_stats.total;
   g_stats.frame = FilterCounters{};
@@ -980,16 +1200,17 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   }
   const std::string section = std::format(
       "[vtable_filter]\n"
-      "vtable_filter: {} | hooks={}({}/28) | rebound={} | draw_vtable_diff={} | draw_ctx={} | ctx_same={} | "
+      "vtable_filter: {} | hooks={}({}/29) | rebound={} | draw_vtable_diff={} | draw_ctx={} | ctx_same={} | "
       "deferred_skipped={} | last_frame: shader={}/{} state={}/{} srv={}/{} cbv={}/{} "
-      "smp={}/{} ia={}/{} cb_upd={}/{} | total_elided: binds={} cb_upd={}",
+      "smp={}/{} ia={}/{} cb_upd={}/{} dyn_cb={} | total_elided: binds={} cb_upd={} dyn_cb={}",
       (g_enabled.load(std::memory_order_relaxed) ? "on" : "off"),
       (g_hooks_installed.load(std::memory_order_relaxed) ? "installed" : "uninstalled"),
       g_installed_hook_count.load(std::memory_order_relaxed), g_ctx_rebound_count.load(std::memory_order_relaxed),
       draw_vtable_diff, draw_ctx, ctx_same, g_deferred_skipped.load(std::memory_order_relaxed),
       last.shader_elided, last.shader_total, last.state_elided, last.state_total, last.srv_elided, last.srv_total,
       last.cbv_elided, last.cbv_total, last.smp_elided, last.smp_total, last.ia_elided, last.ia_total,
-      last.cb_upd_elided, last.cb_upd_total, binds_elided_total, total.cb_upd_elided);
+      last.cb_upd_elided, last.cb_upd_total, last.dyn_cb_shadowed, binds_elided_total, total.cb_upd_elided,
+      total.dyn_cb_shadowed);
   const std::unique_lock lock(falcom_opt::g_opt_snapshot.mutex);
   falcom_opt::g_opt_snapshot.vtable_filter_section = section;
 }

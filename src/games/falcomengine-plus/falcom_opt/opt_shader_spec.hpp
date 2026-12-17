@@ -1097,6 +1097,7 @@ inline bool ObserveDrawOrDispatch(reshade::api::command_list* cmd_list, bool is_
     }
     uint32_t word = 0u;
     if (!vtable_filter::TryReadCachedCbWord(buffer, key.vec4_idx * 16u + key.comp * 4u, &word)) {
+      vtable_filter::WatchDynamicCb(buffer);
       ++missing_cached;
       continue;
     }
