@@ -287,6 +287,8 @@ struct WrvBackendState {
   ID3D11ShaderResourceView* last_mrt0_srv = nullptr;
   ID3D11ShaderResourceView* last_motion_srv = nullptr;
   ID3D11ShaderResourceView* last_env_cube_srv = nullptr;
+  WrvReflectionCb last_scene_refl_cb = {};
+  bool last_scene_refl_cb_valid = false;
 
   // M3.2 screen-space trace. The depth pyramid is full resolution with kWrvHizLevels explicit levels; the hit colour,
   // hit distance and the (screen-space weight, probe hit) debug source all live at the trace size. The ray list, its
@@ -1461,6 +1463,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.last_mrt0_srv);
   ReleaseCom(state.last_motion_srv);
   ReleaseCom(state.last_env_cube_srv);
+  state.last_scene_refl_cb_valid = false;
   ReleaseCom(state.dummy_rtv);
   ReleaseCom(state.dummy_tex);
 
@@ -5157,6 +5160,8 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   cb.cache[0] = cache_bound ? 1.f : 0.f;
   cb.world_cache[0] = cache_bound ? state.refl_cache_entries : 0u;
   cb.world_cache[1] = static_cast<uint32_t>(state.frame_index);
+  state.last_scene_refl_cb = cb;
+  state.last_scene_refl_cb_valid = true;
   const auto upload_reflection_cb = [&cb, context, &state](uint32_t hiz_stage) {
     cb.ssr_flags[3] = hiz_stage;
     D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -6162,15 +6167,24 @@ inline void BindForwardTraceState(ID3D11DeviceContext* context) {
   context->CSSetShader(state.forward_trace_cs, nullptr, 0u);
 }
 
-// M4.2a: dispatches wrv_forward_trace in glass mode for exports captured since the last glass trace this frame.
-// Called from OnWaterSsrDraw so Kai's pre-water glass exports (which arrive after the lighting draw) are traced before
-// the post-water glass draws consume t49/t50.
-inline void DispatchForwardGlassTrace(ID3D11DeviceContext* context) {
+// M4.2c: runs the Pass-0 u7 export, wrv_forward_trace and the Pass-1 + delta resolve for one forward reflection list.
+// Both lists share this pipeline; the game pass never binds u7.
+inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass) {
   WrvBackendState& state = g_backend;
   if (context == nullptr) return;
-  if (DesiredTier() == 0u || falcom_world::pt::PtRequested() || WrvForwardMode() == 0u) return;
+  if (DesiredTier() == 0u || falcom_world::pt::PtRequested()) return;
+  if (is_glass ? !WrvForwardGlassOn() : !WrvForwardCharactersOn()) return;
   const uint64_t frame = state.frame_index;
   const uint64_t forward_frame = internal::g_render.frame;
+  const uint32_t draw_count = is_glass ? g_forward.glass_draw_count : g_forward.draw_count;
+  const uint64_t replay_frame = is_glass ? g_forward.glass_replay_frame : g_forward.replay_frame;
+  WrvForwardTarget* const lod_target = is_glass ? &g_forward.lod_transparent : &g_forward.lod_opaque;
+  WrvForwardTarget* const frr_target = is_glass ? &g_forward.frr_glass : &g_forward.frr_char;
+  if (draw_count == 0u || g_forward.stats_frame != forward_frame || replay_frame == forward_frame
+      || lod_target->uav == nullptr || lod_target->srv == nullptr || frr_target->srv == nullptr
+      || frr_target->uav == nullptr) {
+    return;
+  }
   if (state.forward_trace_cs == nullptr || state.reflection_cb == nullptr || state.hiz_srv == nullptr
       || state.sky_scene_cb[state.sky_scene_cb_index] == nullptr
       || state.sky_scene_cb_frame[state.sky_scene_cb_index] != frame || state.last_depth_srv == nullptr
@@ -6180,20 +6194,32 @@ inline void DispatchForwardGlassTrace(ID3D11DeviceContext* context) {
   const uint32_t internal_w = state.screen_w;
   const uint32_t internal_h = state.screen_h;
   if (internal_w == 0u || internal_h == 0u) return;
-  if (g_forward.frr_glass_frame == forward_frame
-      || g_forward.lod_transparent_clear_frame != forward_frame || g_forward.lod_transparent.srv == nullptr
-      || g_forward.frr_glass.uav == nullptr) {
-    return;
-  }
+  const bool depth_inverted = internal::g_render.depth_inverted;
 
+  PassBegin(context, profiler::WrvGpuRow::FORWARD_REPLAY);
+  const bool exported = RunForwardReplayExportPass(context, is_glass, depth_inverted);
+  PassEnd(context, profiler::WrvGpuRow::FORWARD_REPLAY);
+  if (!exported) return;
+
+  const bool water_hiz_clobbered = is_glass && state.water_refl_active;
+  if (water_hiz_clobbered && state.last_scene_refl_cb_valid) {
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (SUCCEEDED(context->Map(state.reflection_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+      std::memcpy(mapped.pData, &state.last_scene_refl_cb, sizeof(state.last_scene_refl_cb));
+      context->Unmap(state.reflection_cb, 0u);
+    }
+  }
   SavedComputeState saved_compute;
   saved_compute.Save(context);
   BindForwardTraceState(context);
   WrvPassCb pass = {};
-  pass.flags[1] = 0u;
+  pass.flags[1] = is_glass ? 0u : 1u;
+  pass.flags[2] = (g_refl_forward_ssr >= 0.5f && !water_hiz_clobbered) ? 1u : 0u;
+  pass.ao_params[0] = g_refl_forward_intensity;
+  pass.ao_params[1] = g_refl_forward_roughness;
   UploadPassConstants(context, pass);
-  context->CSSetShaderResources(0u, 1u, &g_forward.lod_transparent.srv);
-  context->CSSetUnorderedAccessViews(0u, 1u, &g_forward.frr_glass.uav, nullptr);
+  context->CSSetShaderResources(0u, 1u, &lod_target->srv);
+  context->CSSetUnorderedAccessViews(0u, 1u, &frr_target->uav, nullptr);
   PassBegin(context, profiler::WrvGpuRow::FORWARD_TRACE);
   context->Dispatch(CeilDiv(internal_w, 8u), CeilDiv(internal_h, 8u), 1u);
   PassEnd(context, profiler::WrvGpuRow::FORWARD_TRACE);
@@ -6201,70 +6227,20 @@ inline void DispatchForwardGlassTrace(ID3D11DeviceContext* context) {
   context->CSSetShaderResources(0u, 1u, kNullSrvs);
   context->CSSetShaderResources(16u, 3u, kNullSrvs);
   saved_compute.Restore(context);
-  g_forward.frr_glass_frame = forward_frame;
+
+  PassBegin(context, profiler::WrvGpuRow::FORWARD_REPLAY);
+  RunForwardReplayResolvePass(context, is_glass, depth_inverted);
+  PassEnd(context, profiler::WrvGpuRow::FORWARD_REPLAY);
 }
 
-// M4.2b: traces this frame's forward glass and opaque exports with the shared SSSR + probe + world-cache pipeline and
-// runs the pure-D3D11 (FRR_char - cube) delta replay into the opaque draws' RT0. Runs in RunLightingPasses before the
-// lighting draw reads RT0, while the retained lighting inputs and the scene-constant copy are still current.
-inline void RunForwardReflections(ID3D11DeviceContext* context) {
-  WrvBackendState& state = g_backend;
-  if (context == nullptr) return;
-  if (DesiredTier() == 0u || falcom_world::pt::PtRequested() || WrvForwardMode() == 0u) return;
-  const uint64_t frame = state.frame_index;
-  const uint64_t forward_frame = internal::g_render.frame;
-  if (state.forward_trace_cs == nullptr || state.reflection_cb == nullptr || state.hiz_srv == nullptr
-      || state.sky_scene_cb[state.sky_scene_cb_index] == nullptr
-      || state.sky_scene_cb_frame[state.sky_scene_cb_index] != frame || state.last_depth_srv == nullptr
-      || state.last_mrt0_srv == nullptr) {
-    return;
-  }
-  const uint32_t internal_w = state.screen_w;
-  const uint32_t internal_h = state.screen_h;
-  if (internal_w == 0u || internal_h == 0u) return;
-  const bool trace_glass = g_forward.frr_glass_frame != forward_frame
-      && g_forward.lod_transparent_clear_frame == forward_frame
-      && g_forward.lod_transparent.srv != nullptr && g_forward.frr_glass.uav != nullptr;
-  const bool trace_opaque = WrvForwardMode() >= 2u && g_forward.lod_opaque_clear_frame == forward_frame
-      && g_forward.draw_count > 0u && g_forward.lod_opaque.srv != nullptr && g_forward.frr_char.uav != nullptr;
-  if (!trace_glass && !trace_opaque) return;
+// M4.2b/c: traces this frame's captured opaque character/metal draws with the shared SSSR + probe + world-cache
+// pipeline and runs the pure-D3D11 (FRR_char - cube) delta replay into the opaque draws' RT0. Runs in RunLightingPasses
+// before the lighting draw reads RT0, while the retained lighting inputs and the scene-constant copy are still current.
+inline void RunForwardReflections(ID3D11DeviceContext* context) { RunForwardReplayPipeline(context, false); }
 
-  SavedComputeState saved_compute;
-  saved_compute.Save(context);
-  BindForwardTraceState(context);
-
-  WrvPassCb pass = {};
-  if (trace_glass) {
-    pass.flags[1] = 0u;
-    UploadPassConstants(context, pass);
-    context->CSSetShaderResources(0u, 1u, &g_forward.lod_transparent.srv);
-    context->CSSetUnorderedAccessViews(0u, 1u, &g_forward.frr_glass.uav, nullptr);
-    PassBegin(context, profiler::WrvGpuRow::FORWARD_TRACE);
-    context->Dispatch(CeilDiv(internal_w, 8u), CeilDiv(internal_h, 8u), 1u);
-    PassEnd(context, profiler::WrvGpuRow::FORWARD_TRACE);
-    context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
-    context->CSSetShaderResources(0u, 1u, kNullSrvs);
-    g_forward.frr_glass_frame = forward_frame;
-  }
-  if (trace_opaque) {
-    pass.flags[1] = 1u;
-    UploadPassConstants(context, pass);
-    context->CSSetShaderResources(0u, 1u, &g_forward.lod_opaque.srv);
-    context->CSSetUnorderedAccessViews(0u, 1u, &g_forward.frr_char.uav, nullptr);
-    PassBegin(context, profiler::WrvGpuRow::FORWARD_TRACE);
-    context->Dispatch(CeilDiv(internal_w, 8u), CeilDiv(internal_h, 8u), 1u);
-    PassEnd(context, profiler::WrvGpuRow::FORWARD_TRACE);
-    context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
-    context->CSSetShaderResources(0u, 1u, kNullSrvs);
-  }
-  context->CSSetShaderResources(16u, 3u, kNullSrvs);
-  saved_compute.Restore(context);
-  if (trace_opaque) {
-    PassBegin(context, profiler::WrvGpuRow::FORWARD_REPLAY);
-    RunForwardDeltaReplay(context);
-    PassEnd(context, profiler::WrvGpuRow::FORWARD_REPLAY);
-  }
-}
+// M4.2c: captures blended glass draws in the game pass and runs the same Pass-0/Pass-1 delta replay at the start of
+// OnSceneColourCapture before the tonemap draw reads t0, giving full-res same-frame glass reflections.
+inline void RunForwardGlassReflections(ID3D11DeviceContext* context) { RunForwardReplayPipeline(context, true); }
 
 inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11DeviceContext* context,
                               uint32_t ps_hash) {
@@ -6890,10 +6866,6 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   WriteFlag(g_flag_targets.water_bound, 0.f);
   state.water_refl_active = false;
   ID3D11DeviceContext* context = cmd_list != nullptr ? GetImmediateContext(cmd_list) : nullptr;
-  // M4.2a: trace Kai's pre-water glass exports before water overwrites reflection_cb and the shared Hi-Z pyramid.
-  if (context != nullptr && WrvForwardMode() != 0u && !falcom_world::pt::PtRequested()) {
-    DispatchForwardGlassTrace(context);
-  }
   if (!WaterTraceReady()) return false;
   if (context == nullptr) {
     SetWaterReason(state, "no_context");
@@ -7397,10 +7369,13 @@ inline bool GateTonemapSceneCall(reshade::api::command_list* cmd_list) {
 // source and for a call the scene gate rejected.
 inline void OnSceneColourCapture(reshade::api::command_list* cmd_list, bool scene_accepted) {
   WrvBackendState& state = g_backend;
+  ID3D11DeviceContext* context = cmd_list != nullptr ? GetImmediateContext(cmd_list) : nullptr;
+  if (scene_accepted && context != nullptr && WrvForwardGlassOn() && g_forward.glass_draw_count > 0u) {
+    RunForwardGlassReflections(context);
+  }
   if (DesiredTier() == 0u || !ReflectionsActive() || g_refl_ssr < 0.5f) return;
   if (std::lround(g_refl_ssr_colour_source) != 0 || state.refl_guide_tex == nullptr) return;
   if (!scene_accepted) return;
-  ID3D11DeviceContext* context = cmd_list != nullptr ? GetImmediateContext(cmd_list) : nullptr;
   if (context == nullptr) return;
   ID3D11ShaderResourceView* color = nullptr;
   context->PSGetShaderResources(0u, 1u, &color);

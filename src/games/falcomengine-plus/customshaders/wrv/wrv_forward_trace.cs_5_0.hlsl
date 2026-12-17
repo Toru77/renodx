@@ -12,7 +12,8 @@
 // Inputs: t0 u7 export, t1 internal depth, t2 mrt0 normal, t3 depth pyramid, t4 previous-frame scene colour, t5 motion,
 // t7 remembered sky, t8 environment cube, t16 world-cache entries, t17/t18 front reflection probe depth/colour cubes.
 // Output: u0 RGBA16F reflected radiance + validity. b0 cb_scene, b9 WrvProbe, b10 WrvReflection, b11 WrvClipmap, b12
-// WrvPass (wrv_pass_flags.y: 0 glass, 1 opaque). s1 linear, s2 point.
+// WrvPass (wrv_pass_flags.y: 0 glass, 1 opaque, z: SSR toggle; wrv_ao_params.x: intensity, y: roughness scale). s1
+// linear, s2 point.
 
 #define WRV_GI_SH_NO_CBUFFER
 #include "../../include/mrt_normal.hlsli"
@@ -60,9 +61,12 @@ void main(uint2 p : SV_DispatchThreadID)
     g_frr_out[p] = float4(0.0, 0.0, 0.0, 0.0);
     return;
   }
+  const float forward_intensity = max(wrv_ao_params.x, 0.0);
+  const float forward_roughness_scale = max(wrv_ao_params.y, 0.0);
+  const bool forward_ssr = wrv_pass_flags.z != 0u;
   const float depth = float(packed >> 8u) * (1.0 / 16777215.0);
   const float lod = float(packed & 0xFFu) * (1.0 / 16.0);
-  const float roughness = saturate(lod / max(refl_miss.w - 1.0, 1.0));
+  const float roughness = saturate((lod / max(refl_miss.w - 1.0, 1.0)) * forward_roughness_scale);
   const float2 uv = (float2(p) + 0.5) / float2(full_w, full_h);
   const float4 world_h = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0), viewProjInv_g);
   const float3 position = world_h.xyz / max(world_h.w, 1e-6);
@@ -116,7 +120,7 @@ void main(uint2 p : SV_DispatchThreadID)
   const float3 reflection_dir = reflect(view_dir, normal);
   float3 ssr_rgb = 0.0;
   float ssr_weight = 0.0;
-  if (refl_ssr.x != 0u && roughness < 0.85)
+  if (forward_ssr && refl_ssr.x != 0u && roughness < 0.85)
   {
     const float3 screen_origin = float3(uv, depth);
     const float3 view_position = WrvSsrScreenToView(screen_origin, projInv_g);
@@ -147,6 +151,6 @@ void main(uint2 p : SV_DispatchThreadID)
                            g_env_cube, g_linear_sampler, g_refl_world_cache);
     probe_radiance = reflection.radiance;
   }
-  const float3 radiance = lerp(probe_radiance, ssr_rgb, ssr_weight);
+  const float3 radiance = lerp(probe_radiance, ssr_rgb, ssr_weight) * forward_intensity;
   g_frr_out[p] = float4(WrvClampFp16(radiance), 1.0);
 }

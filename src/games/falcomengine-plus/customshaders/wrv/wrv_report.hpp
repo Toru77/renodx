@@ -2016,8 +2016,13 @@ inline void CopyReportToClipboard(const char* game) {
     }
     text += std::format("  scene_copy calls={} t0={} mips={}\n", census.wrv_scene_call_count,
                         scene_copy.empty() ? "none" : scene_copy.c_str(), census.wrv_scene_copy_mips);
-    const char* forward_mode =
-        census.wrv_forward_mode == 0u ? "off" : (census.wrv_forward_mode == 1u ? "glass" : "glass+characters");
+    const char* forward_mode = "off";
+    switch (census.wrv_forward_mode) {
+      case 1u: forward_mode = "glass"; break;
+      case 2u: forward_mode = "characters"; break;
+      case 3u: forward_mode = "glass+characters"; break;
+      default: break;
+    }
     text += std::format("[wrv_forward]\n  mode={} glass_exports={} opaque_exports={} glass_traced={} "
                         "char_replayed={} dyn_vox_draws={} tier2_albedo_hits={} vram_mb={:.2f} patched={}/{} "
                         "reason={} cb={}\n",

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <format>
@@ -32,6 +33,7 @@
 namespace falcom_wrv {
 
 inline constexpr uint32_t kForwardMaxDraws = 128u;
+inline constexpr uint32_t kForwardMaxGlassDraws = 64u;
 
 struct WrvForwardTarget {
   ID3D11Texture2D* texture = nullptr;
@@ -96,6 +98,7 @@ struct WrvForwardState {
   WrvForwardTarget frr_char = {};
   std::array<WrvForwardReplayTarget, 2> replay_targets = {};
   std::array<WrvForwardCopies, kForwardMaxDraws> copies = {};
+  std::array<WrvForwardCopies, kForwardMaxGlassDraws> glass_copies = {};
   uint32_t width = 0u;
   uint32_t height = 0u;
   uint64_t bytes = 0u;
@@ -111,12 +114,18 @@ struct WrvForwardState {
   uint64_t lod_opaque_clear_frame = std::numeric_limits<uint64_t>::max();
   uint64_t frr_glass_frame = std::numeric_limits<uint64_t>::max();
   uint64_t replay_frame = std::numeric_limits<uint64_t>::max();
+  uint64_t glass_replay_frame = std::numeric_limits<uint64_t>::max();
   std::array<WrvForwardDraw, kForwardMaxDraws> draws = {};
   uint32_t draw_count = 0u;
+  std::array<WrvForwardDraw, kForwardMaxGlassDraws> glass_draws = {};
+  uint32_t glass_draw_count = 0u;
   ID3D11DeviceContext1* context1 = nullptr;
   ID3DDeviceContextState* context_state = nullptr;
   ID3D11DepthStencilState* equal_depth = nullptr;
+  ID3D11DepthStencilState* glass_depth_ge = nullptr;
+  ID3D11DepthStencilState* glass_depth_le = nullptr;
   ID3D11BlendState* opaque_blend = nullptr;
+  ID3D11BlendState* glass_premul_blend = nullptr;
   ID3D11BlendState* add_blend = nullptr;
   ID3D11RasterizerState* fullscreen_raster = nullptr;
   ID3D11VertexShader* delta_vs = nullptr;
@@ -176,20 +185,33 @@ inline void ClearForwardDraws() {
   g_forward.draw_count = 0u;
 }
 
+inline void ClearForwardGlassDraws() {
+  for (uint32_t index = 0u; index < g_forward.glass_draw_count; ++index) {
+    ReleaseForwardDraw(&g_forward.glass_draws[index]);
+  }
+  g_forward.glass_draw_count = 0u;
+}
+
 inline void ReleaseForwardResources() {
   for (auto& draw : g_forward.draws) ReleaseForwardDraw(&draw);
+  for (auto& draw : g_forward.glass_draws) ReleaseForwardDraw(&draw);
   g_forward.draw_count = 0u;
-  for (auto& copies : g_forward.copies) {
-    for (auto& stage : copies.constants) {
-      for (auto*& buffer : stage) ReleaseForwardRef(&buffer);
+  g_forward.glass_draw_count = 0u;
+  const auto release_copies = [](auto& copies_list) {
+    for (auto& copies : copies_list) {
+      for (auto& stage : copies.constants) {
+        for (auto*& buffer : stage) ReleaseForwardRef(&buffer);
+      }
+      for (auto& stage : copies.resource_views) {
+        for (auto*& view : stage) ReleaseForwardRef(&view);
+      }
+      for (auto& stage : copies.resources) {
+        for (auto*& buffer : stage) ReleaseForwardRef(&buffer);
+      }
     }
-    for (auto& stage : copies.resource_views) {
-      for (auto*& view : stage) ReleaseForwardRef(&view);
-    }
-    for (auto& stage : copies.resources) {
-      for (auto*& buffer : stage) ReleaseForwardRef(&buffer);
-    }
-  }
+  };
+  release_copies(g_forward.copies);
+  release_copies(g_forward.glass_copies);
   ReleaseForwardTarget(&g_forward.lod_transparent);
   ReleaseForwardTarget(&g_forward.lod_opaque);
   ReleaseForwardTarget(&g_forward.frr_glass);
@@ -198,7 +220,10 @@ inline void ReleaseForwardResources() {
   ReleaseForwardRef(&g_forward.context1);
   ReleaseForwardRef(&g_forward.context_state);
   ReleaseForwardRef(&g_forward.equal_depth);
+  ReleaseForwardRef(&g_forward.glass_depth_ge);
+  ReleaseForwardRef(&g_forward.glass_depth_le);
   ReleaseForwardRef(&g_forward.opaque_blend);
+  ReleaseForwardRef(&g_forward.glass_premul_blend);
   ReleaseForwardRef(&g_forward.add_blend);
   ReleaseForwardRef(&g_forward.fullscreen_raster);
   ReleaseForwardRef(&g_forward.delta_vs);
@@ -217,6 +242,7 @@ inline void ReleaseForwardResources() {
   g_forward.lod_opaque_clear_frame = std::numeric_limits<uint64_t>::max();
   g_forward.frr_glass_frame = std::numeric_limits<uint64_t>::max();
   g_forward.replay_frame = std::numeric_limits<uint64_t>::max();
+  g_forward.glass_replay_frame = std::numeric_limits<uint64_t>::max();
   g_forward.reason = "none";
 }
 
@@ -270,6 +296,18 @@ inline bool EnsureForwardReplayState(ID3D11Device* device, uint32_t width, uint3
         .StencilEnable = FALSE};
     if (FAILED(device->CreateDepthStencilState(&desc, &g_forward.equal_depth))) return false;
   }
+  if (g_forward.glass_depth_ge == nullptr) {
+    const D3D11_DEPTH_STENCIL_DESC desc = {
+        .DepthEnable = TRUE, .DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO,
+        .DepthFunc = D3D11_COMPARISON_GREATER_EQUAL, .StencilEnable = FALSE};
+    if (FAILED(device->CreateDepthStencilState(&desc, &g_forward.glass_depth_ge))) return false;
+  }
+  if (g_forward.glass_depth_le == nullptr) {
+    const D3D11_DEPTH_STENCIL_DESC desc = {
+        .DepthEnable = TRUE, .DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO,
+        .DepthFunc = D3D11_COMPARISON_LESS_EQUAL, .StencilEnable = FALSE};
+    if (FAILED(device->CreateDepthStencilState(&desc, &g_forward.glass_depth_le))) return false;
+  }
   if (g_forward.opaque_blend == nullptr) {
     D3D11_BLEND_DESC desc = {};
     desc.RenderTarget[0] = {
@@ -277,6 +315,14 @@ inline bool EnsureForwardReplayState(ID3D11Device* device, uint32_t width, uint3
         .BlendOp = D3D11_BLEND_OP_ADD, .SrcBlendAlpha = D3D11_BLEND_ONE, .DestBlendAlpha = D3D11_BLEND_ZERO,
         .BlendOpAlpha = D3D11_BLEND_OP_ADD, .RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL};
     if (FAILED(device->CreateBlendState(&desc, &g_forward.opaque_blend))) return false;
+  }
+  if (g_forward.glass_premul_blend == nullptr) {
+    D3D11_BLEND_DESC desc = {};
+    desc.RenderTarget[0] = {
+        .BlendEnable = TRUE, .SrcBlend = D3D11_BLEND_SRC_ALPHA, .DestBlend = D3D11_BLEND_ZERO,
+        .BlendOp = D3D11_BLEND_OP_ADD, .SrcBlendAlpha = D3D11_BLEND_ONE, .DestBlendAlpha = D3D11_BLEND_ZERO,
+        .BlendOpAlpha = D3D11_BLEND_OP_ADD, .RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL};
+    if (FAILED(device->CreateBlendState(&desc, &g_forward.glass_premul_blend))) return false;
   }
   if (g_forward.add_blend == nullptr) {
     D3D11_BLEND_DESC desc = {};
@@ -375,6 +421,7 @@ struct WrvForwardDrawCallback {
     const uint64_t frame = internal::g_render.frame;
     if (g_forward.stats_frame != frame) {
       ClearForwardDraws();
+      ClearForwardGlassDraws();
       g_forward.glass_exports = 0u;
       g_forward.opaque_exports = 0u;
       g_forward.glass_traced = 0u;
@@ -419,8 +466,7 @@ struct WrvForwardDrawCallback {
                                           : falcom_world::contract::kForwardEnvCharacterFlag);
       if ((flag & role_flag) == 0u) return {};
     }
-    if (!blended && mode < 2u) return {};
-    if (!blended && g_forward.replay_frame == frame) return {};
+    if (!(blended ? WrvForwardGlassOn() : WrvForwardCharactersOn())) return {};
 
     const uint32_t internal_w = internal::g_render.depth_w;
     const uint32_t internal_h = internal::g_render.depth_h;
@@ -474,24 +520,26 @@ struct WrvForwardDrawCallback {
       }
       return {};
     }
-    if (!blended) {
-      if (!depth
-          || (g_forward.draw_count > 0u && (rtvs[0].Get() != g_forward.draws[0].rtv0
-                                           || depth.Get() != g_forward.draws[0].dsv))) {
-        return {};
-      }
-    }
-
     Microsoft::WRL::ComPtr<ID3D11Device> device;
     ctx->GetDevice(device.GetAddressOf());
-    const bool resources_ready = device && EnsureForwardResources(device.Get(), internal_w, internal_h);
-    if (!resources_ready) return {};
+    if (!device || !EnsureForwardResources(device.Get(), internal_w, internal_h)) return {};
 
-    if (!blended && g_forward.draw_count < kForwardMaxDraws) {
+    const uint32_t max_draws = static_cast<uint32_t>(
+        std::clamp<long>(std::lround(g_refl_forward_max_draws), 8L, static_cast<long>(kForwardMaxDraws)));
+    WrvForwardDraw* const list_draws = blended ? g_forward.glass_draws.data() : g_forward.draws.data();
+    WrvForwardCopies* const list_copies = blended ? g_forward.glass_copies.data() : g_forward.copies.data();
+    uint32_t* const list_count = blended ? &g_forward.glass_draw_count : &g_forward.draw_count;
+    const uint32_t draw_cap = blended ? std::min(max_draws, kForwardMaxGlassDraws) : max_draws;
+    if (!depth
+        || (*list_count > 0u && (rtvs[0].Get() != list_draws[0].rtv0 || depth.Get() != list_draws[0].dsv))) {
+      return {};
+    }
+
+    if (*list_count < draw_cap) {
       const falcom_world::contract::ShaderTraits vs_traits = falcom_world::contract::LookupVertexTraits(
           shader_state->stage_states[renodx::utils::shader::VERTEX_INDEX].pipeline.handle);
       if (static_cast<uint32_t>(vs_traits.srv_end) <= falcom_world::contract::kForwardEnvMaxSrvSlot) {
-        WrvForwardDraw& draw = g_forward.draws[g_forward.draw_count];
+        WrvForwardDraw& draw = list_draws[*list_count];
         ctx->VSGetShader(&draw.vertex_shader, nullptr, nullptr);
         ctx->PSGetShader(&draw.pixel_shader, nullptr, nullptr);
         ctx->IAGetInputLayout(&draw.input_layout);
@@ -547,7 +595,7 @@ struct WrvForwardDrawCallback {
         draw.color_height = rt0_desc.Height;
         draw.rtv0 = rtvs[0].Detach();
         draw.dsv = depth.Detach();
-        WrvForwardCopies& copies = g_forward.copies[g_forward.draw_count];
+        WrvForwardCopies& copies = list_copies[*list_count];
         const auto copy_buffer = [&](ID3D11Buffer** storage, ID3D11Buffer* source, UINT bind_flags,
                                      UINT byte_offset, UINT byte_size, bool* recreated) -> bool {
           if (recreated != nullptr) *recreated = false;
@@ -666,57 +714,19 @@ struct WrvForwardDrawCallback {
           }
         }
         if (snapshot_ok) {
-          ++g_forward.draw_count;
+          ++(*list_count);
+          if (blended) {
+            ++g_forward.glass_exports;
+          } else {
+            ++g_forward.opaque_exports;
+          }
+          g_forward.reason = "ok";
         } else {
           ReleaseForwardDraw(&draw);
         }
       }
     }
-
-    if (blended && g_forward.frr_glass_frame == frame && g_forward.frr_glass.srv != nullptr
-        && g_forward.lod_transparent.srv != nullptr) {
-      ID3D11ShaderResourceView* const views[2] = {g_forward.frr_glass.srv, g_forward.lod_transparent.srv};
-      ctx->PSSetShaderResources(falcom_world::contract::kForwardEnvFrrSlot, 2u, views);
-      ++g_forward.glass_traced;
-      g_forward.reason = "ok";
-      return {.post_callback = [](renodx::utils::command_action::CommandContext<Arguments>& post_context,
-                                  const void*) {
-        auto* const post_ctx = reinterpret_cast<ID3D11DeviceContext*>(
-            static_cast<uintptr_t>(post_context.cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
-        if (post_ctx == nullptr) return;
-        ID3D11ShaderResourceView* const none[2] = {};
-        post_ctx->PSSetShaderResources(falcom_world::contract::kForwardEnvFrrSlot, 2u, none);
-      }};
-    }
-
-    WrvForwardTarget& target = blended ? g_forward.lod_transparent : g_forward.lod_opaque;
-    uint64_t& cleared_frame =
-        blended ? g_forward.lod_transparent_clear_frame : g_forward.lod_opaque_clear_frame;
-    if (target.uav == nullptr) return {};
-    if (cleared_frame != frame) {
-      const UINT zeros[4] = {};
-      ctx->ClearUnorderedAccessViewUint(target.uav, zeros);
-      cleared_frame = frame;
-    }
-    ID3D11UnorderedAccessView* const uav = target.uav;
-    ctx->OMSetRenderTargetsAndUnorderedAccessViews(
-        D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, falcom_world::contract::kForwardEnvLodSlot, 1u,
-        &uav, nullptr);
-    g_forward.reason = "ok";
-    if (blended) {
-      ++g_forward.glass_exports;
-    } else {
-      ++g_forward.opaque_exports;
-    }
-    return {.post_callback = [](renodx::utils::command_action::CommandContext<Arguments>& post_context, const void*) {
-      auto* const post_ctx = reinterpret_cast<ID3D11DeviceContext*>(
-          static_cast<uintptr_t>(post_context.cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
-      if (post_ctx == nullptr) return;
-      ID3D11UnorderedAccessView* const none = nullptr;
-      post_ctx->OMSetRenderTargetsAndUnorderedAccessViews(
-          D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr,
-          falcom_world::contract::kForwardEnvLodSlot, 1u, &none, nullptr);
-    }};
+    return {};
   }
 
   renodx::utils::command_action::CallbackResult<renodx::utils::command_action::CommandContext<renodx::utils::command_action::DrawArguments>>
@@ -730,108 +740,155 @@ struct WrvForwardDrawCallback {
   }
 };
 
-// M4.2: replays this frame's captured opaque forward-env draws twice in a private context state (pass 0 the cube with
-// t49/t50 unbound, pass 1 FRR_char at t49 and the opaque export at t50) and adds (FRR_char - cube) into draws[0].rtv0
-// where FRR_char is valid; the add blend writes RGB only and the shader discards elsewhere, so untouched pixels keep
-// their exact bits. Swaps the game's D3D11 state back afterwards and releases this frame's captures.
-inline void RunForwardDeltaReplay(ID3D11DeviceContext* ctx) {
-  using Microsoft::WRL::ComPtr;
-  if (ctx == nullptr) return;
-  if (g_forward.draw_count == 0u || g_forward.draws[0].rtv0 == nullptr || g_forward.frr_char.srv == nullptr
-      || g_forward.lod_opaque.srv == nullptr) {
-    return;
+// M4.2c: shared per-draw state binding for both forward replay passes. Pass 0 (export_uav != nullptr) binds one scratch
+// RTV and the u7 export while t49/t50 stay unbound (the cube); the resolve pass replays with t49/t50 set to the traced
+// reflection and export.
+inline void ReplayForwardDraws(ID3D11DeviceContext* ctx, WrvForwardDraw* draws, uint32_t draw_count,
+                               ID3D11RenderTargetView* target_rtv, ID3D11UnorderedAccessView* export_uav,
+                               ID3D11DepthStencilState* depth_state, ID3D11BlendState* blend_state,
+                               ID3D11ShaderResourceView* frr_srv, ID3D11ShaderResourceView* lod_srv) {
+  ID3D11RenderTargetView* const target = target_rtv;
+  ID3D11ShaderResourceView* const frr_views[2] = {frr_srv, lod_srv};
+  for (uint32_t i = 0u; i < draw_count; ++i) {
+    WrvForwardDraw& draw = draws[i];
+    if (export_uav != nullptr) {
+      ID3D11UnorderedAccessView* const uav = export_uav;
+      ctx->OMSetRenderTargetsAndUnorderedAccessViews(1u, &target, draw.dsv,
+                                                     falcom_world::contract::kForwardEnvLodSlot, 1u, &uav, nullptr);
+    } else {
+      ctx->OMSetRenderTargets(1u, &target, draw.dsv);
+    }
+    ctx->OMSetDepthStencilState(depth_state, 0u);
+    ctx->OMSetBlendState(blend_state, nullptr, 0xFFFFFFFFu);
+    ctx->IASetInputLayout(draw.input_layout);
+    ctx->IASetPrimitiveTopology(draw.topology);
+    ctx->IASetVertexBuffers(0u, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, draw.vertex_buffers.data(),
+                            draw.vertex_strides.data(), draw.vertex_offsets.data());
+    ctx->IASetIndexBuffer(draw.index_buffer, draw.index_format, draw.index_offset);
+    ctx->VSSetShader(draw.vertex_shader, nullptr, 0u);
+    ctx->PSSetShader(draw.pixel_shader, nullptr, 0u);
+    ctx->RSSetState(draw.rasterizer);
+    ctx->RSSetViewports(draw.viewport_count, draw.viewports.data());
+    ctx->RSSetScissorRects(draw.scissor_count, draw.scissors.data());
+    for (uint32_t stage = 0u; stage < 2u; ++stage) {
+      for (uint32_t slot = 0u; slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; ++slot) {
+        ID3D11Buffer* const buffer = draw.constant_buffers[stage][slot];
+        UINT first = draw.constant_first[stage][slot];
+        UINT constant_count = draw.constant_count[stage][slot];
+        if (stage == 0u) {
+          if (first == 0u) {
+            ctx->VSSetConstantBuffers(slot, 1u, &buffer);
+          } else {
+            g_forward.context1->VSSetConstantBuffers1(slot, 1u, &buffer, &first, &constant_count);
+          }
+        } else {
+          if (first == 0u) {
+            ctx->PSSetConstantBuffers(slot, 1u, &buffer);
+          } else {
+            g_forward.context1->PSSetConstantBuffers1(slot, 1u, &buffer, &first, &constant_count);
+          }
+        }
+      }
+    }
+    ctx->VSSetShaderResources(0u, falcom_world::contract::kForwardEnvMaxSrvSlot, draw.shader_resources[0].data());
+    ctx->PSSetShaderResources(0u, falcom_world::contract::kForwardEnvMaxSrvSlot, draw.shader_resources[1].data());
+    ctx->VSSetSamplers(0u, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, draw.samplers[0].data());
+    ctx->PSSetSamplers(0u, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, draw.samplers[1].data());
+    ctx->PSSetShaderResources(falcom_world::contract::kForwardEnvFrrSlot, 2u, frr_views);
+    if (draw.indexed) {
+      ctx->DrawIndexedInstanced(draw.count, draw.instance_count, draw.first, static_cast<INT>(draw.vertex_offset),
+                                draw.first_instance);
+    } else {
+      ctx->DrawInstanced(draw.count, draw.instance_count, draw.first, draw.first_instance);
+    }
   }
+}
+
+// M4.2c Pass 0: replays this frame's captured list in the private context state, writes the opaque/glass export to u7 and
+// the cube colour to replay_targets[0]. Returns false before touching state if the replay objects are not ready.
+inline bool RunForwardReplayExportPass(ID3D11DeviceContext* ctx, bool is_glass, bool depth_inverted) {
+  using Microsoft::WRL::ComPtr;
+  if (ctx == nullptr) return false;
+  WrvForwardDraw* const draws = is_glass ? g_forward.glass_draws.data() : g_forward.draws.data();
+  const uint32_t count = is_glass ? g_forward.glass_draw_count : g_forward.draw_count;
+  WrvForwardTarget* const lod_target = is_glass ? &g_forward.lod_transparent : &g_forward.lod_opaque;
+  if (count == 0u || draws[0].rtv0 == nullptr || lod_target->uav == nullptr) return false;
   ID3D11Device* device = nullptr;
   ctx->GetDevice(&device);
   const bool ready = device != nullptr
-      && EnsureForwardReplayState(device, g_forward.draws[0].color_width, g_forward.draws[0].color_height,
-                                  g_forward.draws[0].color_format);
+      && EnsureForwardReplayState(device, draws[0].color_width, draws[0].color_height, draws[0].color_format);
   if (device != nullptr) device->Release();
-  if (!ready || g_forward.context1 == nullptr || g_forward.context_state == nullptr) return;
+  if (!ready || g_forward.context1 == nullptr || g_forward.context_state == nullptr) return false;
 
-  const uint32_t replay_count = g_forward.draw_count;
+  ComPtr<ID3DDeviceContextState> previous;
+  g_forward.context1->SwapDeviceContextState(g_forward.context_state, previous.GetAddressOf());
+  const UINT uav_zeros[4] = {};
+  ctx->ClearUnorderedAccessViewUint(lod_target->uav, uav_zeros);
+  const FLOAT target_zeros[4] = {};
+  ctx->ClearRenderTargetView(g_forward.replay_targets[0].rtv, target_zeros);
+  ID3D11DepthStencilState* const depth_state =
+      is_glass ? (depth_inverted ? g_forward.glass_depth_ge : g_forward.glass_depth_le) : g_forward.equal_depth;
+  ID3D11BlendState* const blend_state = is_glass ? g_forward.glass_premul_blend : g_forward.opaque_blend;
+  ReplayForwardDraws(ctx, draws, count, g_forward.replay_targets[0].rtv, lod_target->uav, depth_state, blend_state,
+                     nullptr, nullptr);
+  ctx->ClearState();
+  g_forward.context1->SwapDeviceContextState(previous.Get(), nullptr);
+  return true;
+}
+
+// M4.2c Pass 1 + delta resolve: replays the same list with t49/t50 bound, then adds (FRR - cube) into list[0].rtv0 where
+// FRR is valid. Releases that list's captures and marks its replay frame.
+inline void RunForwardReplayResolvePass(ID3D11DeviceContext* ctx, bool is_glass, bool depth_inverted) {
+  using Microsoft::WRL::ComPtr;
+  if (ctx == nullptr) return;
+  WrvForwardDraw* const draws = is_glass ? g_forward.glass_draws.data() : g_forward.draws.data();
+  const uint32_t count = is_glass ? g_forward.glass_draw_count : g_forward.draw_count;
+  WrvForwardTarget* const lod_target = is_glass ? &g_forward.lod_transparent : &g_forward.lod_opaque;
+  WrvForwardTarget* const frr_target = is_glass ? &g_forward.frr_glass : &g_forward.frr_char;
+  if (count == 0u || draws[0].rtv0 == nullptr || frr_target->srv == nullptr || lod_target->srv == nullptr
+      || g_forward.replay_targets[0].srv == nullptr || g_forward.replay_targets[1].rtv == nullptr
+      || g_forward.context1 == nullptr || g_forward.context_state == nullptr) {
+    return;
+  }
   const uint64_t frame = internal::g_render.frame;
   ComPtr<ID3DDeviceContextState> previous;
   g_forward.context1->SwapDeviceContextState(g_forward.context_state, previous.GetAddressOf());
   const FLOAT zeros[4] = {};
-  ctx->ClearRenderTargetView(g_forward.replay_targets[0].rtv, zeros);
   ctx->ClearRenderTargetView(g_forward.replay_targets[1].rtv, zeros);
-  ID3D11ShaderResourceView* const frr_views[2] = {g_forward.frr_char.srv, g_forward.lod_opaque.srv};
-  ID3D11ShaderResourceView* const cube_views[2] = {};
-  for (uint32_t pass = 0u; pass < 2u; ++pass) {
-    for (uint32_t i = 0u; i < replay_count; ++i) {
-      WrvForwardDraw& draw = g_forward.draws[i];
-      ID3D11RenderTargetView* const replay_target = g_forward.replay_targets[pass].rtv;
-      ctx->OMSetRenderTargets(1u, &replay_target, draw.dsv);
-      ctx->OMSetDepthStencilState(g_forward.equal_depth, 0u);
-      ctx->OMSetBlendState(g_forward.opaque_blend, nullptr, 0xFFFFFFFFu);
-      ctx->IASetInputLayout(draw.input_layout);
-      ctx->IASetPrimitiveTopology(draw.topology);
-      ctx->IASetVertexBuffers(0u, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, draw.vertex_buffers.data(),
-                              draw.vertex_strides.data(), draw.vertex_offsets.data());
-      ctx->IASetIndexBuffer(draw.index_buffer, draw.index_format, draw.index_offset);
-      ctx->VSSetShader(draw.vertex_shader, nullptr, 0u);
-      ctx->PSSetShader(draw.pixel_shader, nullptr, 0u);
-      ctx->RSSetState(draw.rasterizer);
-      ctx->RSSetViewports(draw.viewport_count, draw.viewports.data());
-      ctx->RSSetScissorRects(draw.scissor_count, draw.scissors.data());
-      for (uint32_t stage = 0u; stage < 2u; ++stage) {
-        for (uint32_t slot = 0u; slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; ++slot) {
-          ID3D11Buffer* const buffer = draw.constant_buffers[stage][slot];
-          UINT first = draw.constant_first[stage][slot];
-          UINT count = draw.constant_count[stage][slot];
-          if (stage == 0u) {
-            if (first == 0u) {
-              ctx->VSSetConstantBuffers(slot, 1u, &buffer);
-            } else {
-              g_forward.context1->VSSetConstantBuffers1(slot, 1u, &buffer, &first, &count);
-            }
-          } else {
-            if (first == 0u) {
-              ctx->PSSetConstantBuffers(slot, 1u, &buffer);
-            } else {
-              g_forward.context1->PSSetConstantBuffers1(slot, 1u, &buffer, &first, &count);
-            }
-          }
-        }
-      }
-      ctx->VSSetShaderResources(0u, falcom_world::contract::kForwardEnvMaxSrvSlot, draw.shader_resources[0].data());
-      ctx->PSSetShaderResources(0u, falcom_world::contract::kForwardEnvMaxSrvSlot, draw.shader_resources[1].data());
-      ctx->VSSetSamplers(0u, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, draw.samplers[0].data());
-      ctx->PSSetSamplers(0u, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, draw.samplers[1].data());
-      ID3D11ShaderResourceView* const* const views = (pass == 0u ? cube_views : frr_views);
-      ctx->PSSetShaderResources(falcom_world::contract::kForwardEnvFrrSlot, 2u, views);
-      if (draw.indexed) {
-        ctx->DrawIndexedInstanced(draw.count, draw.instance_count, draw.first, static_cast<INT>(draw.vertex_offset),
-                                  draw.first_instance);
-      } else {
-        ctx->DrawInstanced(draw.count, draw.instance_count, draw.first, draw.first_instance);
-      }
-    }
-  }
+  ID3D11DepthStencilState* const depth_state =
+      is_glass ? (depth_inverted ? g_forward.glass_depth_ge : g_forward.glass_depth_le) : g_forward.equal_depth;
+  ID3D11BlendState* const blend_state = is_glass ? g_forward.glass_premul_blend : g_forward.opaque_blend;
+  ReplayForwardDraws(ctx, draws, count, g_forward.replay_targets[1].rtv, nullptr, depth_state, blend_state,
+                     frr_target->srv, lod_target->srv);
 
-  ID3D11RenderTargetView* const color_target = g_forward.draws[0].rtv0;
+  ID3D11RenderTargetView* const color_target = draws[0].rtv0;
   ctx->OMSetRenderTargets(1u, &color_target, nullptr);
   ctx->OMSetBlendState(g_forward.add_blend, nullptr, 0xFFFFFFFFu);
   ctx->OMSetDepthStencilState(nullptr, 0u);
   ctx->RSSetState(g_forward.fullscreen_raster);
-  const D3D11_VIEWPORT viewport = {0.f, 0.f, static_cast<float>(g_forward.draws[0].color_width),
-                                   static_cast<float>(g_forward.draws[0].color_height), 0.f, 1.f};
+  const D3D11_VIEWPORT viewport = {0.f, 0.f, static_cast<float>(draws[0].color_width),
+                                   static_cast<float>(draws[0].color_height), 0.f, 1.f};
   ctx->RSSetViewports(1u, &viewport);
   ctx->IASetInputLayout(nullptr);
   ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   ctx->VSSetShader(g_forward.delta_vs, nullptr, 0u);
   ctx->PSSetShader(g_forward.delta_ps, nullptr, 0u);
   ID3D11ShaderResourceView* const delta_views[3] = {g_forward.replay_targets[0].srv,
-                                                     g_forward.replay_targets[1].srv, g_forward.frr_char.srv};
+                                                     g_forward.replay_targets[1].srv, frr_target->srv};
   ctx->PSSetShaderResources(0u, 3u, delta_views);
   ctx->Draw(3u, 0u);
 
   ctx->ClearState();
   g_forward.context1->SwapDeviceContextState(previous.Get(), nullptr);
-  ClearForwardDraws();
-  g_forward.char_replayed = replay_count;
-  g_forward.replay_frame = frame;
+  if (is_glass) {
+    ClearForwardGlassDraws();
+    g_forward.glass_traced = count;
+    g_forward.glass_replay_frame = frame;
+  } else {
+    ClearForwardDraws();
+    g_forward.char_replayed = count;
+    g_forward.replay_frame = frame;
+  }
 }
 
 }  // namespace falcom_wrv

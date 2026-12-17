@@ -287,8 +287,14 @@ inline float g_refl_fallback_width = 0.10f;
 inline float g_refl_apply_surfaces = 1.f;
 inline float g_refl_apply_crystal = 1.f;
 inline float g_refl_apply_planar = 0.f;
-// M4.1 forward t17 reflections: 0 = Off, 1 = Glass Only, 2 = Glass + Characters (Low clamps to Glass Only).
-inline float g_refl_forward = 2.f;
+// M4.1/M4.2c forward t17 reflections: 0 = Off, 1 = Glass Only, 2 = Characters Only, 3 = Glass + Characters (Low keeps
+// only the glass bit).
+inline float g_refl_forward = 3.f;
+// M4.2c forward reflection tuning: intensity, roughness scale, SSR toggle and per-list replay draw cap.
+inline float g_refl_forward_intensity = 1.f;
+inline float g_refl_forward_roughness = 1.f;
+inline float g_refl_forward_ssr = 1.f;
+inline float g_refl_forward_max_draws = 64.f;
 // 0 Sky + Env cube, 1 Env cube only, 2 Sky only, 3 Black.
 inline float g_refl_miss_fallback = 0.f;
 inline float g_refl_miss_strength = 1.f;
@@ -626,13 +632,15 @@ inline bool WrvActive() {
   return EffectiveTier() != 0u;
 }
 
-// M4.1 forward t17 mode resolved against the active tier: Low clamps Glass + Characters to Glass Only.
+// M4.1/M4.2c forward t17 mode resolved against the active tier: Low masks off the Characters bit (3 -> 1, 2 -> 0).
 inline uint32_t WrvForwardMode() {
   if (!WrvActive()) return 0u;
   const int mode = static_cast<int>(std::lround(std::isfinite(g_refl_forward) ? g_refl_forward : 0.f));
-  const uint32_t clamped = static_cast<uint32_t>(std::clamp(mode, 0, 2));
-  return (EffectiveTier() == static_cast<uint32_t>(WrvTier::Low) && clamped > 1u) ? 1u : clamped;
+  const uint32_t clamped = static_cast<uint32_t>(std::clamp(mode, 0, 3));
+  return EffectiveTier() == static_cast<uint32_t>(WrvTier::Low) ? (clamped & 1u) : clamped;
 }
+inline bool WrvForwardGlassOn() { return (WrvForwardMode() & 1u) != 0u; }
+inline bool WrvForwardCharactersOn() { return (WrvForwardMode() & 2u) != 0u; }
 
 // M3.5: WRV owns every deferred cube class only while both Apply-to toggles are on. Then the lighting shaders read the
 // game's vanilla cube branch and nothing samples the DynCube SSR image, so the host can leave that chain out. The cube

@@ -21281,14 +21281,64 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .key = "WrvReflForward",
       .binding = &falcom_wrv::g_refl_forward,
       .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-      .default_value = 2.f,
+      .default_value = 3.f,
       .label = "Forward Reflections",
       .section = "WRV Reflections",
       .tooltip = "Patches forward t17 glass and character/metal shaders at pipeline creation and exports their LOD and "
                  "depth for WRV reflections. Off leaves them on the game's environment cube; Low quality keeps "
                  "Glass Only.",
-      .labels = {"Off", "Glass Only", "Glass + Characters"},
+      .labels = {"Off", "Glass Only", "Characters Only", "Glass + Characters"},
       .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflForwardIntensity",
+      .binding = &falcom_wrv::g_refl_forward_intensity,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Forward Intensity",
+      .section = "WRV Reflections",
+      .tooltip = "Scales the traced forward reflection radiance before the delta replay applies it.",
+      .min = 0.f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::g_refl_forward >= 0.5f; },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflForwardRoughness",
+      .binding = &falcom_wrv::g_refl_forward_roughness,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Forward Roughness Scale",
+      .section = "WRV Reflections",
+      .tooltip = "Multiplies the decoded forward export roughness; 1.0 keeps the game's mip fraction.",
+      .min = 0.f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::g_refl_forward >= 0.5f; },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflForwardSsr",
+      .binding = &falcom_wrv::g_refl_forward_ssr,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Forward SSR",
+      .section = "WRV Reflections",
+      .tooltip = "Lets forward reflections trace a screen-space ray before falling back to the probe trace.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::g_refl_forward >= 0.5f; },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflForwardMaxDraws",
+      .binding = &falcom_wrv::g_refl_forward_max_draws,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 64.f,
+      .label = "Forward Max Draws",
+      .section = "WRV Reflections",
+      .tooltip = "Caps how many opaque or blended forward draws are replayed per frame for forward reflections.",
+      .min = 8.f,
+      .max = 128.f,
+      .format = "%.0f",
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::g_refl_forward >= 0.5f; },
   });
   settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflIntensity",
