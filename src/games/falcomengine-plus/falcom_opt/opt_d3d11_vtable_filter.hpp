@@ -19,6 +19,7 @@
 #include <include/reshade.hpp>
 
 #include "./opt_report.hpp"
+#include "./opt_shadow_timeslice.hpp"
 
 namespace falcom_opt::vtable_filter {
 
@@ -323,6 +324,7 @@ using SetComputeShaderFn =
     void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11ComputeShader*, ID3D11ClassInstance* const*, UINT);
 using MapFn =
     HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*);
+using UnmapFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT);
 using SetInputLayoutFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11InputLayout*);
 using SetVertexBuffersFn =
     void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, ID3D11Buffer* const*, const UINT*, const UINT*);
@@ -354,6 +356,7 @@ struct OrigVtable {
   SetSamplersFn ps_set_samplers = nullptr;
   SetVertexShaderFn vs_set_shader = nullptr;
   MapFn map = nullptr;
+  UnmapFn unmap = nullptr;
   SetConstantBuffersFn ps_set_constant_buffers = nullptr;
   SetInputLayoutFn ia_set_input_layout = nullptr;
   SetVertexBuffersFn ia_set_vertex_buffers = nullptr;
@@ -656,9 +659,19 @@ inline void STDMETHODCALLTYPE Hook_UpdateSubresource(ID3D11DeviceContext* self, 
                                                       UINT dst_subresource, const D3D11_BOX* dst_box,
                                                       const void* src_data, UINT src_row_pitch,
                                                       UINT src_depth_pitch) {
-  if (!IsFilterActive(self)) {
-    return g_orig.update_subresource(self, dst_resource, dst_subresource, dst_box, src_data, src_row_pitch,
-                                     src_depth_pitch);
+  const bool filter_active = IsFilterActive(self);
+  if (!filter_active) {
+    const void* effective_src = src_data;
+    std::array<uint8_t, falcom_opt::shadow_timeslice::MAX_SCENE_CB_BYTES> patched_storage;
+    if (falcom_opt::shadow_timeslice::IsActive() && dst_resource != nullptr && src_data != nullptr
+        && dst_subresource == 0u && dst_box == nullptr
+        && self == g_immediate_ctx.load(std::memory_order_relaxed)) {
+      effective_src =
+          falcom_opt::shadow_timeslice::MaybePatchSceneCb(dst_resource, 0u, src_data, patched_storage.data());
+    }
+    g_orig.update_subresource(self, dst_resource, dst_subresource, dst_box, effective_src, src_row_pitch,
+                              src_depth_pitch);
+    return;
   }
   if (g_has_destroyed.load(std::memory_order_acquire)) DrainDestroyedCbs();
   if (dst_resource == nullptr || src_data == nullptr || dst_subresource != 0u || dst_box != nullptr) {
@@ -690,14 +703,22 @@ inline void STDMETHODCALLTYPE Hook_UpdateSubresource(ID3D11DeviceContext* self, 
     return g_orig.update_subresource(self, dst_resource, dst_subresource, dst_box, src_data, src_row_pitch,
                                      src_depth_pitch);
   }
+  const void* effective_src = src_data;
+  std::array<uint8_t, falcom_opt::shadow_timeslice::MAX_SCENE_CB_BYTES> patched_storage;
+  if (falcom_opt::shadow_timeslice::IsActive()
+      && self == g_immediate_ctx.load(std::memory_order_relaxed)) {
+    effective_src = falcom_opt::shadow_timeslice::MaybePatchSceneCb(dst_resource, entry.byte_width, src_data,
+                                                                    patched_storage.data());
+  }
   g_stats.frame.cb_upd_total += 1u;
-  if (entry.valid && std::memcmp(entry.bytes.data(), src_data, entry.byte_width) == 0) {
+  if (entry.valid && std::memcmp(entry.bytes.data(), effective_src, entry.byte_width) == 0) {
     g_stats.frame.cb_upd_elided += 1u;
     return;
   }
-  std::memcpy(entry.bytes.data(), src_data, entry.byte_width);
+  std::memcpy(entry.bytes.data(), effective_src, entry.byte_width);
   entry.valid = true;
-  g_orig.update_subresource(self, dst_resource, dst_subresource, dst_box, src_data, src_row_pitch, src_depth_pitch);
+  g_orig.update_subresource(self, dst_resource, dst_subresource, dst_box, effective_src, src_row_pitch,
+                            src_depth_pitch);
 }
 
 inline void STDMETHODCALLTYPE Hook_ExecuteCommandList(ID3D11DeviceContext* self, ID3D11CommandList* command_list,
@@ -783,9 +804,29 @@ inline void STDMETHODCALLTYPE Hook_ClearState(ID3D11DeviceContext* self) {
 inline HRESULT STDMETHODCALLTYPE Hook_Map(ID3D11DeviceContext* self, ID3D11Resource* resource, UINT subresource,
                                           D3D11_MAP map_type, UINT map_flags,
                                           D3D11_MAPPED_SUBRESOURCE* mapped_resource) {
-  if (!IsFilterActive(self)) return g_orig.map(self, resource, subresource, map_type, map_flags, mapped_resource);
-  InvalidateCbEntry(resource);
-  return g_orig.map(self, resource, subresource, map_type, map_flags, mapped_resource);
+  const bool filter_active = IsFilterActive(self);
+  if (filter_active) {
+    InvalidateCbEntry(resource);
+  }
+  const HRESULT result = g_orig.map(self, resource, subresource, map_type, map_flags, mapped_resource);
+  if (SUCCEEDED(result) && mapped_resource != nullptr && mapped_resource->pData != nullptr && resource != nullptr
+      && subresource == 0u && map_type == D3D11_MAP_WRITE_DISCARD
+      && self == g_immediate_ctx.load(std::memory_order_relaxed)
+      && falcom_opt::shadow_timeslice::IsSceneCbCandidate(resource)) {
+    void* staging = falcom_opt::shadow_timeslice::BeginDynamicSceneCbMap(resource, subresource, mapped_resource);
+    if (staging != nullptr) {
+      mapped_resource->pData = staging;
+    }
+  }
+  return result;
+}
+
+inline void STDMETHODCALLTYPE Hook_Unmap(ID3D11DeviceContext* self, ID3D11Resource* resource, UINT subresource) {
+  if (self == g_immediate_ctx.load(std::memory_order_relaxed)
+      && falcom_opt::shadow_timeslice::HasPendingDynamicMap(resource, subresource)) {
+    falcom_opt::shadow_timeslice::FinishDynamicSceneCbMap(resource, subresource);
+  }
+  g_orig.unmap(self, resource, subresource);
 }
 
 inline bool TryReadCachedCb(ID3D11Buffer* buffer, void* out, std::size_t max_bytes, uint32_t* out_size) {
@@ -830,6 +871,9 @@ inline void InstallHooksForContext(ID3D11DeviceContext* context) {
       {.slot = 14u,
        .hook = reinterpret_cast<void*>(&Hook_Map),
        .original = reinterpret_cast<void**>(&g_orig.map)},
+      {.slot = 15u,
+       .hook = reinterpret_cast<void*>(&Hook_Unmap),
+       .original = reinterpret_cast<void**>(&g_orig.unmap)},
       {.slot = 16u,
        .hook = reinterpret_cast<void*>(&Hook_PSSetConstantBuffers),
        .original = reinterpret_cast<void**>(&g_orig.ps_set_constant_buffers)},
@@ -950,10 +994,9 @@ inline void UninstallHooks() {
 }
 
 inline void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
-  if (!g_hooks_installed.load(std::memory_order_relaxed) || device == nullptr
-      || device->get_api() != reshade::api::device_api::d3d11 || resource.handle == 0u) {
-    return;
-  }
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11 || resource.handle == 0u) return;
+  falcom_opt::shadow_timeslice::OnDestroyResource(device, resource);
+  if (!g_hooks_installed.load(std::memory_order_relaxed)) return;
   const std::unique_lock lock(g_destroy_mutex);
   g_destroyed_queue.push_back(
       reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(resource.handle)));  // NOLINT(performance-no-int-to-ptr)
@@ -1058,7 +1101,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   }
   const std::string section = std::format(
       "[vtable_filter]\n"
-      "vtable_filter: {} | hooks={}({}/28) | rebound={} | draw_vtable_diff={} | draw_ctx={} | ctx_same={} | "
+      "vtable_filter: {} | hooks={}({}/29) | rebound={} | draw_vtable_diff={} | draw_ctx={} | ctx_same={} | "
       "deferred_skipped={} | last_frame: shader={}/{} state={}/{} srv={}/{} cbv={}/{} "
       "smp={}/{} ia={}/{} cb_upd={}/{} | total_elided: binds={} cb_upd={}",
       (g_enabled.load(std::memory_order_relaxed) ? "on" : "off"),

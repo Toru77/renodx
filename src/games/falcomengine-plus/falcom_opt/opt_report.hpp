@@ -28,6 +28,7 @@ struct OptDiagSnapshot {
   std::string timer_section;
   std::string benchmark_section;
   std::string shadow_opt_section;
+  std::string shadow_timeslice_section;
   std::string lighting_spec_section;
   std::string vtable_filter_section;
 };
@@ -45,6 +46,7 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
   std::string timer_section;
   std::string benchmark_section;
   std::string shadow_opt_section;
+  std::string shadow_timeslice_section;
   std::string lighting_spec_section;
   std::string vtable_filter_section;
   {
@@ -54,6 +56,7 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
     timer_section = g_opt_snapshot.timer_section;
     benchmark_section = g_opt_snapshot.benchmark_section;
     shadow_opt_section = g_opt_snapshot.shadow_opt_section;
+    shadow_timeslice_section = g_opt_snapshot.shadow_timeslice_section;
     lighting_spec_section = g_opt_snapshot.lighting_spec_section;
     vtable_filter_section = g_opt_snapshot.vtable_filter_section;
   }
@@ -73,6 +76,7 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
   append_section(timer_section);
   append_section(benchmark_section);
   append_section(shadow_opt_section);
+  append_section(shadow_timeslice_section);
   append_section(lighting_spec_section);
   append_section(vtable_filter_section);
   bool copied = false;

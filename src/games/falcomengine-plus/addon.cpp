@@ -68,6 +68,7 @@
 #include "./falcom_opt/opt_d3d11_vtable_filter.hpp"
 #include "./falcom_opt/opt_timer.hpp"
 #include "./falcom_opt/opt_shadow_raster.hpp"
+#include "./falcom_opt/opt_shadow_timeslice.hpp"
 #include "./falcom_opt/opt_lighting_spec.hpp"
 #include "./falcom_opt/opt_deep_profile.hpp"
 #include "./falcom_opt/opt_tracy.hpp"
@@ -17982,6 +17983,7 @@ struct FeatureHookRegistrationState {
   std::shared_mutex mutex;
   bool deep_profile_hooks = false;
   bool opt_timer_hooks = false;
+  bool opt_shadow_timeslice_hooks = false;
   bool opt_shadow_raster_hooks = false;
   bool opt_vtable_bootstrap_hooks = false;
   bool push_descriptors_hook = false;
@@ -18004,6 +18006,8 @@ static void SyncFeatureHooks(bool force_disable) {
       && falcom_opt::deep_profile::g_phase.load(std::memory_order_relaxed)
              != static_cast<uint8_t>(falcom_opt::deep_profile::Phase::IDLE);
   const bool want_opt_timer = !force_disable && falcom_opt::g_diag_enabled.load(std::memory_order_relaxed);
+  const bool want_shadow_timeslice =
+      !force_disable && falcom_opt::shadow_timeslice::g_mode.load(std::memory_order_relaxed) != 0u;
   const bool want_shadow_raster =
       !force_disable && falcom_opt::shadow_raster::g_mode.load(std::memory_order_relaxed) != 0u;
   const bool want_vtable_bootstrap =
@@ -18037,6 +18041,20 @@ static void SyncFeatureHooks(bool force_disable) {
       && (falcom_wrv::backend::DesiredTier() != 0u || falcom_wrv::backend::g_backend.tier != 0u
           || falcom_wrv::backend::g_backend.t53_bound || falcom_wrv::backend::g_backend.t51_bound
           || falcom_wrv::backend::g_backend.t52_bound);
+  const auto register_shadow_raster_hooks = []() {
+    reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::shadow_raster::OnBindPipeline);
+    reshade::register_event<reshade::addon_event::draw>(falcom_opt::shadow_raster::OnDraw);
+    reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_raster::OnDrawIndexed);
+    reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+        falcom_opt::shadow_raster::OnDrawOrDispatchIndirect);
+  };
+  const auto unregister_shadow_raster_hooks = []() {
+    reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::shadow_raster::OnBindPipeline);
+    reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::shadow_raster::OnDraw);
+    reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_raster::OnDrawIndexed);
+    reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+        falcom_opt::shadow_raster::OnDrawOrDispatchIndirect);
+  };
   const std::unique_lock lock(g_feature_hook_state.mutex);
   const auto sync_group = [](bool& registered, bool desired, const auto& register_fn, const auto& unregister_fn) {
     if (registered == desired) return;
@@ -18203,22 +18221,37 @@ static void SyncFeatureHooks(bool force_disable) {
         reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::timer::OnDispatch);
         reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::timer::OnBindPipeline);
       });
+  // Shadow time-slicing must dispatch before shadow_raster so skipped cascade draws bypass it too. If
+  // shadow_raster is already registered when timeslice turns on, re-register it after timeslice.
+  if (want_shadow_timeslice && !g_feature_hook_state.opt_shadow_timeslice_hooks
+      && g_feature_hook_state.opt_shadow_raster_hooks) {
+    unregister_shadow_raster_hooks();
+    g_feature_hook_state.opt_shadow_raster_hooks = false;
+  }
   sync_group(
-      g_feature_hook_state.opt_shadow_raster_hooks, want_shadow_raster,
+      g_feature_hook_state.opt_shadow_timeslice_hooks, want_shadow_timeslice,
       []() {
-        reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::shadow_raster::OnBindPipeline);
-        reshade::register_event<reshade::addon_event::draw>(falcom_opt::shadow_raster::OnDraw);
-        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_raster::OnDrawIndexed);
+        reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
+            falcom_opt::shadow_timeslice::OnBindRenderTargetsAndDepthStencil);
+        reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(
+            falcom_opt::shadow_timeslice::OnClearDepthStencilView);
+        reshade::register_event<reshade::addon_event::draw>(falcom_opt::shadow_timeslice::OnDraw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_timeslice::OnDrawIndexed);
         reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_opt::shadow_raster::OnDrawOrDispatchIndirect);
+            falcom_opt::shadow_timeslice::OnDrawOrDispatchIndirect);
       },
       []() {
-        reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::shadow_raster::OnBindPipeline);
-        reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::shadow_raster::OnDraw);
-        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_raster::OnDrawIndexed);
+        reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
+            falcom_opt::shadow_timeslice::OnBindRenderTargetsAndDepthStencil);
+        reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(
+            falcom_opt::shadow_timeslice::OnClearDepthStencilView);
+        reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::shadow_timeslice::OnDraw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_timeslice::OnDrawIndexed);
         reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_opt::shadow_raster::OnDrawOrDispatchIndirect);
+            falcom_opt::shadow_timeslice::OnDrawOrDispatchIndirect);
       });
+  sync_group(g_feature_hook_state.opt_shadow_raster_hooks, want_shadow_raster, register_shadow_raster_hooks,
+             unregister_shadow_raster_hooks);
   sync_group(
       g_feature_hook_state.opt_vtable_bootstrap_hooks, want_vtable_bootstrap,
       []() {
@@ -18378,6 +18411,10 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
+  reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_timeslice::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::shadow_timeslice::OnDestroyDevice);
+  reshade::register_event<reshade::addon_event::destroy_resource_view>(
+      falcom_opt::shadow_timeslice::OnDestroyResourceView);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::lighting_spec::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::lighting_spec::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
@@ -19755,6 +19792,21 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .min = 0.f,
       .max = 2.f,
       .on_change = []() { falcom_opt::shadow_raster::SyncMode(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "OptShadowTimeslice",
+      .binding = &falcom_opt::shadow_timeslice::g_mode_setting,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 1.f,
+      .label = "Shadow Cascade Time-Slicing",
+      .section = "Optimizations",
+      .tooltip = "Hashless cross-game: skips clear, casters and stitch for far shadow cascades on off-frames and "
+                 "latches their shadowMtx_g matrices in cb_scene so lighting stays consistent without shadow "
+                 "swimming.",
+      .labels = {"Off", "Balanced (1/2/4)", "Aggressive (1/3/6)"},
+      .min = 0.f,
+      .max = 2.f,
+      .on_change = []() { falcom_opt::shadow_timeslice::SyncMode(); },
   });
   settings.push_back(new renodx::utils::settings::Setting{
       .key = "OptLightingSpec",
@@ -22256,6 +22308,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   // WRV M0: classify vertex/pixel shaders once at creation so the draw census is a table lookup.
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_wrv::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::shadow_raster::OnInitPipeline);
+  renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::shadow_timeslice::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::timer::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::deep_profile::OnInitPipeline);
 #ifdef FALCOM_TRACY_ENABLE
@@ -22318,6 +22371,10 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_timeslice::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::shadow_timeslice::OnDestroyDevice);
+  reshade::unregister_event<reshade::addon_event::destroy_resource_view>(
+      falcom_opt::shadow_timeslice::OnDestroyResourceView);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::lighting_spec::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::lighting_spec::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
@@ -22347,6 +22404,7 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_extended_shadows::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_wrv::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::shadow_raster::OnInitPipeline);
+  renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::shadow_timeslice::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::timer::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::deep_profile::OnInitPipeline);
 #ifdef FALCOM_TRACY_ENABLE
