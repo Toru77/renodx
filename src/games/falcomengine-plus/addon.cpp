@@ -18179,6 +18179,8 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::update_buffer_region>(falcom_opt::deep_profile::OnUpdateBufferRegion);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::deep_profile::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::deep_profile::OnDestroyDevice);
+  reshade::register_event<reshade::addon_event::draw>(falcom_opt::vtable_filter::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::vtable_filter::OnDrawIndexed);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::vtable_filter::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_resource>(falcom_opt::vtable_filter::OnDestroyResource);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::vtable_filter::OnDestroyDevice);
@@ -22158,6 +22160,8 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
       falcom_opt::deep_profile::OnUpdateBufferRegion);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::deep_profile::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::deep_profile::OnDestroyDevice);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::vtable_filter::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::vtable_filter::OnDrawIndexed);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::vtable_filter::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_resource>(falcom_opt::vtable_filter::OnDestroyResource);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::vtable_filter::OnDestroyDevice);
