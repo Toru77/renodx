@@ -260,6 +260,16 @@ inline reshade::api::pipeline ResolvePipeline(reshade::api::command_list* cmd_li
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11) return {0u};
   const uint64_t device_native = device->get_native();
 
+  {
+    const std::shared_lock lock(g_state.mutex);
+    const auto it = g_state.variants.find(mask);
+    if (it != g_state.variants.end()) {
+      const auto& slot = it->second;
+      if (slot.state == VariantState::READY && slot.pipeline.handle != 0u) return slot.pipeline;
+      if (slot.state == VariantState::COMPILING || slot.state == VariantState::FAILED) return {0u};
+    }
+  }
+
   std::vector<uint8_t> bytes_to_create;
   bool check_disk = false;
   bool create_pipeline = false;

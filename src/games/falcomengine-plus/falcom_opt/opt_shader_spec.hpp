@@ -81,6 +81,9 @@ inline std::atomic<bool> g_restore_requested{false};
 inline std::atomic<uint64_t> g_frame_index{0u};
 inline std::atomic<uint64_t> g_frame_hits{0u};
 inline std::atomic<uint64_t> g_frame_misses{0u};
+inline std::atomic<uint64_t> g_frame_miss_no_cb{0u};
+inline std::atomic<uint64_t> g_frame_miss_uncached{0u};
+inline std::atomic<uint64_t> g_frame_miss_unstable{0u};
 inline std::atomic<uint64_t> g_total_hits{0u};
 inline std::atomic<bool> g_has_templates{false};
 inline std::atomic<uint64_t> g_device_generation{0u};
@@ -130,10 +133,11 @@ struct IfCondition {
 
 struct CbSignature {
   uint64_t hash = 0u;
+  uint32_t known_mask = 0u;
   std::array<uint32_t, MAX_WATCHED_KEYS> words{};
 
   [[nodiscard]] bool operator==(const CbSignature& other) const {
-    return hash == other.hash && words == other.words;
+    return hash == other.hash && known_mask == other.known_mask && words == other.words;
   }
 };
 
@@ -207,6 +211,7 @@ struct SpecializeJob {
   std::array<CbKey, MAX_WATCHED_KEYS> watched_keys{};
   uint32_t watched_count = 0u;
   std::array<uint32_t, MAX_WATCHED_KEYS> values{};
+  uint32_t known_mask = 0u;
   uint64_t signature_hash = 0u;
   std::vector<uint8_t> orig_bytes;
 };
@@ -518,7 +523,7 @@ inline void WorkerMain() {
           } else {
             const auto lookup_word = [&job](const CbKey& key, uint32_t* out_word) {
               for (uint32_t index = 0u; index < job.watched_count; ++index) {
-                if (job.watched_keys[index] == key) {
+                if ((job.known_mask & (1u << index)) != 0u && job.watched_keys[index] == key) {
                   *out_word = job.values[index];
                   return true;
                 }
@@ -857,6 +862,7 @@ inline void WorkerMain() {
       if (template_it != g_templates.templates.end() && template_it->second.crc32 == job.crc32) {
         CbSignature signature{};
         signature.hash = job.signature_hash;
+        signature.known_mask = job.known_mask;
         signature.words = job.values;
         const auto variant_it = template_it->second.variants.find(signature);
         if (variant_it != template_it->second.variants.end()
@@ -1080,24 +1086,38 @@ inline bool ObserveDrawOrDispatch(reshade::api::command_list* cmd_list, bool is_
 
   CbSignature signature{};
   uint64_t signature_hash = 14695981039346656037ull;
-  bool have_all_cb = true;
+  uint32_t missing_bound = 0u;
+  uint32_t missing_cached = 0u;
   for (uint32_t index = 0u; index < watched_count; ++index) {
     const CbKey& key = watched_keys[index];
     ID3D11Buffer* buffer = vtable_filter::GetBoundCb(is_compute, key.cb_slot);
-    uint32_t word = 0u;
-    if (buffer == nullptr
-        || !vtable_filter::TryReadCachedCbWord(buffer, key.vec4_idx * 16u + key.comp * 4u, &word)) {
-      have_all_cb = false;
-      break;
+    if (buffer == nullptr) {
+      ++missing_bound;
+      continue;
     }
+    uint32_t word = 0u;
+    if (!vtable_filter::TryReadCachedCbWord(buffer, key.vec4_idx * 16u + key.comp * 4u, &word)) {
+      ++missing_cached;
+      continue;
+    }
+    signature.known_mask |= (1u << index);
     signature.words[index] = word;
+    signature_hash ^= static_cast<uint64_t>(index);
+    signature_hash *= 1099511628211ull;
     signature_hash ^= static_cast<uint64_t>(word);
     signature_hash *= 1099511628211ull;
   }
+  signature_hash ^= static_cast<uint64_t>(signature.known_mask);
+  signature_hash *= 1099511628211ull;
   signature.hash = signature_hash;
 
-  if (!have_all_cb) {
+  if (signature.known_mask == 0u) {
     restore_original();
+    if (missing_bound > 0u && missing_cached == 0u) {
+      g_frame_miss_no_cb.fetch_add(1u, std::memory_order_relaxed);
+    } else {
+      g_frame_miss_uncached.fetch_add(1u, std::memory_order_relaxed);
+    }
     g_frame_misses.fetch_add(1u, std::memory_order_relaxed);
     return false;
   }
@@ -1156,6 +1176,7 @@ inline bool ObserveDrawOrDispatch(reshade::api::command_list* cmd_list, bool is_
             job.watched_keys = tmpl.watched_keys;
             job.watched_count = tmpl.watched_count;
             job.values = signature.words;
+            job.known_mask = signature.known_mask;
             job.signature_hash = signature.hash;
             job.orig_bytes = tmpl.orig_bytes;
             enqueue_job = true;
@@ -1165,6 +1186,10 @@ inline bool ObserveDrawOrDispatch(reshade::api::command_list* cmd_list, bool is_
         }
       }
     }
+  }
+
+  if (need_stability && !enqueue_job && shader_to_bind == nullptr) {
+    g_frame_miss_unstable.fetch_add(1u, std::memory_order_relaxed);
   }
 
   if (shader_to_bind != nullptr) {
@@ -1301,6 +1326,9 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   }
   g_frame_hits.store(0u, std::memory_order_relaxed);
   g_frame_misses.store(0u, std::memory_order_relaxed);
+  g_frame_miss_no_cb.store(0u, std::memory_order_relaxed);
+  g_frame_miss_uncached.store(0u, std::memory_order_relaxed);
+  g_frame_miss_unstable.store(0u, std::memory_order_relaxed);
   g_total_hits.store(0u, std::memory_order_relaxed);
 }
 
@@ -1311,6 +1339,9 @@ inline void OnPresent(reshade::api::command_queue* /*queue*/, reshade::api::swap
   g_frame_index.fetch_add(1u, std::memory_order_relaxed);
   const uint64_t last_hits = g_frame_hits.exchange(0u, std::memory_order_relaxed);
   const uint64_t last_misses = g_frame_misses.exchange(0u, std::memory_order_relaxed);
+  const uint64_t miss_no_cb = g_frame_miss_no_cb.exchange(0u, std::memory_order_relaxed);
+  const uint64_t miss_uncached = g_frame_miss_uncached.exchange(0u, std::memory_order_relaxed);
+  const uint64_t miss_unstable = g_frame_miss_unstable.exchange(0u, std::memory_order_relaxed);
   const uint64_t total_hits = g_total_hits.fetch_add(last_hits, std::memory_order_relaxed) + last_hits;
   if (!falcom_opt::g_diag_enabled.load(std::memory_order_relaxed)) return;
 
@@ -1320,6 +1351,7 @@ inline void OnPresent(reshade::api::command_queue* /*queue*/, reshade::api::swap
   uint32_t ready = 0u;
   uint32_t compiling = 0u;
   uint32_t failed = 0u;
+  uint32_t skipped = 0u;
   uint64_t temps_saved = 0u;
   uint64_t insts_pruned = 0u;
   {
@@ -1343,8 +1375,10 @@ inline void OnPresent(reshade::api::command_queue* /*queue*/, reshade::api::swap
           case VariantState::COMPILING:
             ++compiling;
             break;
-          case VariantState::FAILED:
           case VariantState::SKIPPED:
+            ++skipped;
+            break;
+          case VariantState::FAILED:
           case VariantState::NONE:
             ++failed;
             break;
@@ -1354,10 +1388,12 @@ inline void OnPresent(reshade::api::command_queue* /*queue*/, reshade::api::swap
   }
   const std::string section = std::format(
       "[shader_spec]\n"
-      "shader_spec: {} | templates={} (ps={} cs={}) | ready={} compiling={} failed={} | temps_saved={} "
-      "insts_pruned={} | last_frame: hits={} misses={} | total_hits={}",
+      "shader_spec: {} | templates={} (ps={} cs={}) | ready={} compiling={} failed={} | skipped={} | "
+      "miss(no_cb={} uncached={} unstable={}) | temps_saved={} insts_pruned={} | last_frame: hits={} misses={} | "
+      "total_hits={}",
       (g_enabled.load(std::memory_order_relaxed) ? "on" : "off"), template_count, template_ps, template_cs, ready,
-      compiling, failed, temps_saved, insts_pruned, last_hits, last_misses, total_hits);
+      compiling, failed, skipped, miss_no_cb, miss_uncached, miss_unstable, temps_saved, insts_pruned, last_hits,
+      last_misses, total_hits);
   {
     const std::unique_lock lock(falcom_opt::g_opt_snapshot.mutex);
     falcom_opt::g_opt_snapshot.shader_spec_section = section;
