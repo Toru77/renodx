@@ -63,29 +63,29 @@ All confirmed symbols are stored in `E:\Falcom Engine Slop Fix\Tracy\scripts\rev
 
 | Shipped Module | Status | Verified Impact Across Kai / Sora 2nd / Sora 1st |
 |---|---|---|
-| `opt_d3d11_vtable_filter.hpp` (M12+M13.1) | **SHIPPED — BIG WIN** | Hooks all 28 immediate-context D3D11 methods via MinHook on first `OnDraw`. Elides **`11,141` calls/f** in Sora 2nd (**`9.61 → 7.40 ms` / `+30%` FPS!**), **`7,650` calls/f** in Kai (`99.2%` of `UpdateSubresource` CBs identical!), **`8,270` calls/f** in Sora 1st. Keeps the M16 512-slot flat open-addressed CB cache for `UpdateSubresource` CB deduplication. |
+| `addon.cpp` M18 (`use_snapshot` DevKit gate + dynamic hook gating) | **SHIPPED — BIG WIN** | Gated `renodx::utils::state::use_snapshot` to DevKit-only (eliminating 11 global `utils::state` hooks on ~25,000 D3D11 calls/f) and dynamically registered/unregistered 14 hot callback groups (~42 ReShade hooks) on `OnPresent`. **15s benchmark (Kai, 1440p native, no TAA/DLSS, All Opts ON):** **`109.0 → 125.1 FPS` (`+14.8%` FPS, `-1.18 ms` CPU mean)**, beating Everything OFF (`120.7 FPS` / `80.7` 1% low) on both avg (**`125.1 FPS`**) and 1% low (**`97.3 FPS`**, `+16.6 FPS`). **Sora 2nd (1440p native, no TAA/DLSS):** **`117.2 FPS` avg / `100.9 FPS` 1% low** (`8.53 ms` CPU / `8.15 ms` GPU). |
+| `opt_d3d11_vtable_filter.hpp` (M12+M13.1+M16) | **SHIPPED — KEEP** | Hooks 28 immediate-context D3D11 methods via MinHook on first `OnDraw` (auto-unregistering its draw bootstrap hooks after frame 1 since M18). Elides **`11,336` calls/f** in Sora 2nd, **`7,580` calls/f** in Kai (`99.3%` of `UpdateSubresource` CBs identical!), **`8,270` calls/f** in Sora 1st. Uses a 512-slot flat open-addressed CB cache. *(Note: currently hooks below ReShade; moving above ReShade is the next CPU candidate pending post-M18 Tracy verification.)* |
 | `opt_shadow_raster.hpp` | **SHIPPED — KEEP** | Clean zero-regression GPU win (`ps_nulled`: `220` Kai, `210` Sora 2nd, `65` Sora 1st) on `4096²` shadow passes. |
 | `opt_lighting_spec.hpp` | **SHIPPED — KEEP** | Proven **`-18.5%` GPU** (`1.92 → 1.56–1.68 ms`, `dcl_temps 53 → 26`) on Kai `PS 0x430ED091`, zero visual regression. M16/M17 isolation: `PS 0x430ED091` drops `-1.51 ms` (`3.33 → 1.82 ms`) and `1% low` improves `+10–13 FPS`, while in CPU-adjacent DLSS-OFF tests the GPU starves mid-frame (moving bubble across `gbuffer_world` / `shadows` / `CS 0xF81B3709`). |
 | `opt_shader_spec.hpp` (M14) | **REMOVED (M17)** | M16 unlocked it cleanly (`uncached=0`, `dyn_cb=3`, `45,051` dynamic CBs shadowed), proving Falcom compiles heavy shaders as static `.fxo` permutations: only `2` draws/f hit (`ready=2`, `temps_saved=0`, `insts_pruned=244`) while its 8 per-draw/bind hooks cost `+0.20 ms` CPU (`111.3 → 109.0 FPS`). Removed in M17; the 512-slot flat open-addressed CB cache stays in `opt_d3d11_vtable_filter.hpp`. |
 
 ---
 
-## 4. Vetted Cross-Game Hashless Optimization Roadmap (Zero Visual Regression)
+## 4. Vetted Cross-Game Optimization Roadmap (Post-M18)
 
-### Priority #1 (NEXT — M15) — 2-Phase GPU Hi-Z Occlusion Culling on `StaticMeshBatch` (`instance_cull` CS)
-- **Target:** `GBUFFER_WORLD` (`2.47×–4.75×` overdraw, `0.93–1.65 ms/f` GPU) + static world shadow casters (`0.87–1.19 ms/f` GPU) — **35–45% of all non-DLSS GPU time** across all 3 games!
-- **Mechanism (100% Hashless, Zero EXE Hooks, Mathematically Zero Pop-In):**
-  1. Detect `instance_cull` CS hashlessly via DXBC reflection (`InterlockedAdd` on 20-byte-stride indirect-args UAV + compacted index UAV + instance-bounds SRV).
-  2. **Phase 1 (Prev-Frame Hi-Z):** Patch/wrap `instance_cull` CS to test frustum-visible static instances against previous-frame Hi-Z using `prevViewProj` (already captured in `framegen_camera.hpp`). Visible instances draw normally; **occluded instances append to `Phase2_OccludedList` UAV**.
-  3. **Mid-Frame Hi-Z Rebuild (`~0.04 ms`):** Single-pass Compute SPD downsamples Phase-1 depth into current-frame Hi-Z right after the last `GBUFFER_WORLD` indirect draw.
-  4. **Phase 2 (Disocclusion Recovery):** Re-test `Phase2_OccludedList` against current-frame `ViewProj` + current-frame Hi-Z and replay recorded `GBUFFER_WORLD` indirect draws with `Phase2_IndirectArgsBuf` (`0`-instance draws are `< 1 µs` GPU no-ops; **0% pop-in even on 180° camera snaps!**).
-- **Estimated Win:** **`-0.8 to -1.5 ms/f` GPU** (eliminating 40–60% of occluded static world geometry). **Risk:** Medium.
+### Priority #1 (NEXT — Pending Post-M18 Tracy) — Above-ReShade `opt_d3d11_vtable_filter` + Remaining `addon64`/`dxgi.dll` CPU Hotspots
+- **Target:** Even after M18 (`125.1 FPS` Kai, `117.2 FPS` Sora 2nd), both games remain CPU-limited at 1440p native without DLSS (`8.00 ms` CPU vs `7.93 ms` GPU in Kai; `8.53 ms` CPU vs `8.15 ms` GPU in Sora 2nd), and `7,580–11,336` redundant state/CB calls/frame still traverse ReShade (`dxgi.dll`) + `renodx::utils::pipeline` before `vtable_filter` elides them underneath ReShade.
+- **Next step:** Capture fresh post-M18 Tracy traces (with `renodx-falcomengine-plus-tracy.pdb`) to verify exact remaining `addon64` / `dxgi.dll` / `d3d11.dll` percentages before moving `vtable_filter` above ReShade.
 
-### Priority #2 (Closed — M16/M17) — `Map(WRITE_DISCARD)` Dynamic CB Shadowing
+### Priority #2 (GPU — Naked-Eye-Clean Shader Wins)
+- **Deferred Lighting (`PS 0x430ED091` `1.82 ms` Kai / `0xCA3D8596` `0.78 ms` Sora 2nd):** Investigate `NdotL <= 0` shadow-PCF skip (back-facing pixels already in 100% self-shadow) and sky early-out.
+- **Shadow Stitch (`0x7EE16CCB` + `0xDB25D13E`, `0.71–0.92 ms/f` across all 3 games):** Inspect `4096²` post-shadow passes for redundant full-res work.
+
+### Priority #3 (Closed — M16/M17) — `Map(WRITE_DISCARD)` Dynamic CB Shadowing
 - **Outcome:** M16 implemented targeted `Map(WRITE_DISCARD)`/`Unmap` CB shadowing and the 512-slot flat CB cache, proving Falcom compiles heavy shaders as static `.fxo` permutations (`ready=2`, `temps_saved=0`, `insts_pruned=244`, `+0.20 ms` hook overhead). M17 removed `opt_shader_spec.hpp` and its exclusive dynamic-CB watch/`Unmap` path while keeping the flat CB cache in `opt_d3d11_vtable_filter.hpp`.
 
-### Priority #3 (Optional CPU Bonus) — Above-ReShade `vtable_filter` + `fdk::Matrix4::Transpose` SSE2
-- Only matters when CPU-bound (e.g. non-DLSS4.5 or lower res); `fdk::Matrix4::Transpose` SSE2 saves `~1.0–3.0%` MT CPU bit-identically.
+### Note on `instance_cull.fxo` (Corrected)
+- Disassembling Kai's `asset/dx11/shader/instance_cull.fxo` proved Falcom **already** implements prev-frame Hi-Z occlusion culling (`t6` `hiz_texture` + `prevViewProj_g` + `viewProj_g`) inside `instance_cull.fxo`.
 
 ---
 
