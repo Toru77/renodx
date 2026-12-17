@@ -30,7 +30,7 @@ Captured via `falcom_opt::tracy_prof` (`Tracy v0.15.0`, `TRACY_ON_DEMAND`) with 
 ### Critical Reality Checks & M11 PDB Discoveries
 1. **`Map(READ)` is NOT a CPU stall (`0.000 ms/f` across all 3 games):** The earlier "`4.56 ms` CPU stall on `Map(READ)`" was wall-clock game logic between passes `#2` and `#3`, not a synchronous GPU wait.
 2. **`PS 0x1343A4D6` (`4.581 ms` in Sora 1st, `1.444 ms` in Sora 2nd) is active DLSS/DLAA:** `0x1343A4D6` itself is the `~0.05 ms` GodRay composite; `NVSDK_NGX_D3D11_EvaluateFeature` runs directly between `#85` and `#86` outside ReShade hooks, so its GPU cost is billed to `0x1343A4D6`.
-3. **Kai `PS 0x8C8333BF [341×341]` (`6.040 ms`) is a CPU-bound GPU-idle bubble:** `ui_basic_p.fxo` on 19k pixels takes `< 0.01 ms`; Kai's Main Thread CPU starvation leaves the GPU idle before `#103..#112`.
+3. **Kai `PS 0x8C8333BF [341×341]` (`5.80–6.04 ms`) is NVIDIA DLSS 4.5 Transformer DLAA (100% GPU-bound!):** Corrected via RTSS (`RTX 4070: 100% | 194.5 W | 75.5 FPS`) and `C:\Users\Toru\AppData\Local\FALCOM\Kai\settings.yaml` (`render_scale: 100`, `dlss: DLSS45`). `sl.dlss.dll` / `nvngx_dlss.dll` executes outside ReShade's `Draw`/`Dispatch` hooks right after the `341×341` minimap pass (`0x8C8333BF`), so `opt_timer` / `opt_tracy` bills DLSS 4.5's `5.80 ms` GPU time to `0x8C8333BF` — identical to `PS 0x1343A4D6` billing `4.32 ms` of DLSS 4.5 in Sora 1st (`1.32 ms` in Sora 2nd). Kai's non-DLSS game GPU budget is **`7.81 ms`** (`6.08 ms` Sora 2nd, `6.43 ms` Sora 1st).
 4. **M11 Zero-Lock Idle Fast-Path Verified + Remaining Addon Hotspots Exposed:** Removing idle locks in `falcom_opt/*` immediately cut `addon64` MT CPU by **`-5.57%` to `-8.05%`** across all 3 games (dropping `sora_2nd` median frame from **`10.34 ms → 9.26 ms`**, **`+11.7%` FPS**). With `renodx-falcomengine-plus-tracy.pdb` now live, Tracy exposed the **remaining non-`falcom_opt` idle CPU hotspots** still running on every D3D11 call:
    - **`gtl::priv::raw_hash_set<PipelineInfo>::find_impl`** (`renodx::utils::pipeline`): **`2.07%` MT excl** in `sora_2nd` alone — hash-map lookup under `SRWLock` on every shader bind / draw.
    - **`'anonymous namespace'::OnPushDescriptorsCapture`** (`addon.cpp:8545`): **`1.00%` MT excl** (`kai`), **`1.11%` MT excl / `1.80%` incl** (`sora_2nd`), **`1.03%` MT excl** (`sora_1st`) — fires on every `push_descriptors` (`~6,000–12,000/f`), constructing `PoolCpuTimer` and evaluating 11 cross-module feature predicates even when all features are OFF.
@@ -53,53 +53,41 @@ All 3 executables share the exact same `fdk::` class hierarchy (`fdk::SceneRende
 | **`fdk::ui::MouseManager::UpdateHitTestRecursive`** | `0x14052c1f0` (**`2.65%` MT**) | in UI TU | in UI TU | Per-frame recursive UI tree cursor hit-test. |
 | **`fdk::Material::FindShaderSwitch` / `FindParameter`** | Inlined/pre-hashed | Inlined/pre-hashed | `0x1406fb3d0` + `0x1406fb000` (**`1.76%` MT**) | Kai-only runtime CRC32 + `std::string` lookup; already fixed by Falcom in Sora 1st/2nd. |
 
+| **`fdk::StaticMeshBatch::Render` & `instance_cull` CS** | `0x140505a20` (`use_indirect +0x154`, `indirect_args +0xe0`, `world_aabb +0x68/+0x78`) | `0x14062a2e0` (`use_indirect +0x170`, `indirect_args +0xf8`, `world_aabb +0x68/+0x78`) | `0x140712170` (`use_indirect +0x14c`, `indirect_args +0xe0`, `world_aabb +0x68/+0x78`) | **GAME-CHANGING RE FINDING:** All 3 games ALREADY run a GPU Compute Culling pass (`instance_cull.fxo` / `instance_cull_plant_grow.fxo`) that puts every static world instance's exact world transform & bounding volume on the GPU, frustum-culls them, compacts visible indices into `culled_idx_buf`, and `InterlockedAdd`s `InstanceCount` in `indirect_args_buf` (`20 B` stride) for `DrawIndexedInstancedIndirect` — **but does ZERO Hi-Z occlusion culling**, even though the engine already builds a Hi-Z pyramid (`fdk::SceneRenderer::BuildHiZ` `0x1403c6ad0` / `post_hiz.fxo`) for SSR & light culling! |
+
 All confirmed symbols are stored in `E:\Falcom Engine Slop Fix\Tracy\scripts\reversed_symbols.json` and baked into `dbghelp`-verified synthetic PDBs (`kai.pdb`: 48,869 syms, `sora_2nd`: 29,302 syms, `sora_1st`: 26,054 syms).
 
 ---
 
-## 3. Audit of Currently Shipped `falcom_opt` Modules (Post-M11)
+## 3. Audit of Currently Shipped `falcom_opt` Modules (Post-M14)
 
-| Shipped Module | Status | Real Impact & Role Going Forward |
+| Shipped Module | Status | Verified Impact Across Kai / Sora 2nd / Sora 1st |
 |---|---|---|
-| `opt_hardware_copies.hpp` | **Keep** | Clean `~0.25–0.62 ms/f` GPU win replacing fullscreen color/depth blits with hardware copies. Zero visual regression; complements `opt_rt_alias` for depth copies. |
-| `opt_shadow_raster.hpp` | **Keep** | Clean small GPU win (`PS SHADOW_GRP` `0.17–0.26 ms/f`) by nulling dither/dummy PS and unbinding RTVs on `4096²` shadow passes. Zero idle cost post-M11. |
-| `opt_shadow_cache.hpp` (M6+M10) | **Keep & Expand (Rank #3)** | M10 2-frame stability gate eliminated dynamic-cascade copy thrashing. Static cascades skip redraws cleanly; Rank #3 extends this to `0xDB25D13E` + dirty-border `0x7EE16CCB`. |
-| `opt_state_cache.hpp` (M7) | **Keep (Foundation for Rank #1)** | Eliminates redundant `Clear*` (`10–30/f`) and `OMGetRenderTargets` queries with zero idle lock cost. Rank #1's direct vtable filter is the real CPU multiplier. |
-| `opt_rt_alias.hpp` (M9.1) | **Keep & Expand (Rank #3)** | Lazy materialization fixed stale-source bugs; elides fullscreen `COLOR_BLIT` (`0.25–0.36 ms/f`). Rank #3 extends it to 1-sample depth blits (`0x3B840E02` / `0x38C870D1`). |
-| `opt_gbuffer.hpp` (M7) | **Keep (Minor)** | Low-risk state hygiene only; real `PS GBUFFER` (`1.46–1.99 ms/f`) wins require Rank #2 (DXBC specialization) or Rank #4 (Deferred-Context Z-prepass). |
-| `opt_lighting_spec.hpp` | **Keep & Generalize (Rank #2)** | Currently lighting-only (huge in Kai `1.92 ms`, moderate in Sora 2nd `0.78 ms`, small in Sora 1st `0.23 ms`). Generalizing to all heavy `PS`+`CS` is Rank #2. |
+| `opt_d3d11_vtable_filter.hpp` (M12+M13.1) | **SHIPPED — BIG WIN** | Hooks all 28 immediate-context D3D11 methods via MinHook on first `OnDraw`. Elides **`11,141` calls/f** in Sora 2nd (**`9.61 → 7.40 ms` / `+30%` FPS!**), **`7,650` calls/f** in Kai (`99.2%` of `UpdateSubresource` CBs identical!), **`8,270` calls/f** in Sora 1st. Also feeds live lock-free CB shadow to Rank #2. |
+| `opt_shadow_raster.hpp` | **SHIPPED — KEEP** | Clean zero-regression GPU win (`ps_nulled`: `220` Kai, `210` Sora 2nd, `65` Sora 1st) on `4096²` shadow passes. |
+| `opt_lighting_spec.hpp` | **SHIPPED — KEEP** | Proven **`-18.5%` GPU** (`1.92 → 1.56–1.68 ms`, `dcl_temps 53 → 26`) on Kai `PS 0x430ED091`, zero visual regression. |
+| `opt_shader_spec.hpp` (M14) | **SHIPPED — NEEDS `Map(DISCARD)` CB SHADOW** | Hashless DXBC dead-branch pruner + temp compactor (`templates=19` in Kai), currently `hits=0` because it only reads `UpdateSubresource` CBs and misses `Map(WRITE_DISCARD)` dynamic CBs. |
 
 ---
 
 ## 4. Vetted Cross-Game Hashless Optimization Roadmap (Zero Visual Regression)
 
-### Rank #1 — Direct `ID3D11DeviceContext` Vtable State-Filter + `UpdateSubresource` CB `memcmp` Dedup
-- **Target:** Main-Thread CPU (`d3d11.dll` + `nvwgf2umx.dll` + ReShade + `renodx::utils::pipeline` + `addon.cpp` hooks = `~44–49%` of MT!) & NV Driver Worker (`25–27%` all-thread).
-- **Mechanism:** Hook `ID3D11DeviceContext` vtable at the game→context boundary **before ReShade's wrapper** with a **lock-free flat POD shadow state** (shaders, IL, topo, BS, DSS, RS, VBs, IB, samplers, SRVs, CBVs; hazard-invalidated on `OMSetRenderTargets*`/`CSSetUnorderedAccessViews`/`ClearState`/`Present`). Skip `31–36%` redundant pipeline/state binds from `fdk::MeshBatch::Draw` before they ever reach ReShade, `OnPushDescriptorsCapture`, `PipelineInfo::find_impl` (`2.07%` MT), `RtlAcquireSRWLockShared` (`0.8–1.2%` MT), `d3d11.dll`, or `nvwgf2umx.dll`, and AVX2 `memcmp`-elide unchanged small CB `UpdateSubresource` calls (`1,408–2,275/f`) while feeding live CB shadows to Rank #2.
-- **Estimated Win:** **`-1.5 to -3.0 ms/f` MT CPU** (upgraded after M11 PDB showed it also cuts ReShade/`PipelineInfo`/`OnPushDescriptorsCapture` fan-out!) + **`-15% to -25%` NV driver worker CPU** (collapses Kai's CPU-bound GPU-idle bubble). **Risk:** Low–Medium.
+### Priority #1 (NEXT — M15) — 2-Phase GPU Hi-Z Occlusion Culling on `StaticMeshBatch` (`instance_cull` CS)
+- **Target:** `GBUFFER_WORLD` (`2.47×–4.75×` overdraw, `0.93–1.65 ms/f` GPU) + static world shadow casters (`0.87–1.19 ms/f` GPU) — **35–45% of all non-DLSS GPU time** across all 3 games!
+- **Mechanism (100% Hashless, Zero EXE Hooks, Mathematically Zero Pop-In):**
+  1. Detect `instance_cull` CS hashlessly via DXBC reflection (`InterlockedAdd` on 20-byte-stride indirect-args UAV + compacted index UAV + instance-bounds SRV).
+  2. **Phase 1 (Prev-Frame Hi-Z):** Patch/wrap `instance_cull` CS to test frustum-visible static instances against previous-frame Hi-Z using `prevViewProj` (already captured in `framegen_camera.hpp`). Visible instances draw normally; **occluded instances append to `Phase2_OccludedList` UAV**.
+  3. **Mid-Frame Hi-Z Rebuild (`~0.04 ms`):** Single-pass Compute SPD downsamples Phase-1 depth into current-frame Hi-Z right after the last `GBUFFER_WORLD` indirect draw.
+  4. **Phase 2 (Disocclusion Recovery):** Re-test `Phase2_OccludedList` against current-frame `ViewProj` + current-frame Hi-Z and replay recorded `GBUFFER_WORLD` indirect draws with `Phase2_IndirectArgsBuf` (`0`-instance draws are `< 1 µs` GPU no-ops; **0% pop-in even on 180° camera snaps!**).
+- **Estimated Win:** **`-0.8 to -1.5 ms/f` GPU** (eliminating 40–60% of occluded static world geometry). **Risk:** Medium.
 
-### Rank #1b (NEW — M11 PDB Discovery) — Addon-Wide Single-Flag Idle Fast-Paths
-- **Target:** Remaining non-`falcom_opt` idle CPU overhead in `addon.cpp` (`OnPushDescriptorsCapture` `1.0–1.8%` MT, `OnBindDescriptorTables`, `OnBindRenderTargetsRCAS`, `falcom_wrv`, `falcom_framegen`, `falcom_extended_shadows`, `OnKaiHeroMapBuffer`).
-- **Mechanism:** Collapse `OnPushDescriptorsCapture`'s `PoolCpuTimer` + 11 cross-module predicates into a **single cached `std::atomic<bool>`** updated once per `Present` (and apply the same M11 1-atomic-load idle early-return pattern to every hot `draw`/`bind`/`push_descriptors` hook in `addon.cpp`). Zero behavior change when any feature is enabled; eliminates idle branch/lock overhead when features are off.
-- **Estimated Win:** **`-0.3 to -0.7 ms/f` MT CPU** (immediate, **Risk:** Very Low).
+### Priority #2 — Extend `opt_shader_spec.hpp` to `Map(WRITE_DISCARD)` Dynamic CBs
+- **Target:** Heavy GPU `PS` & `CS` passes using dynamic `Map(WRITE_DISCARD)` CBs (`PS 0xCA3D8596` `0.76 ms`, `CS 0xCC4E26E7` / `0x7711E67F`, `PS GBUFFER`, and Kai's `3.93 ms` post/SSR chain).
+- **Mechanism:** Shadow small `Map(WRITE_DISCARD)` CBs in `opt_d3d11_vtable_filter.hpp` (`Hook_Map`/`Hook_Unmap` on CBs only — cached RAM copy, never WC readback) so `opt_shader_spec.hpp` observes live CB flags on dynamic CBs too.
+- **Estimated Win:** **`-0.4 to -1.2 ms/f` GPU** across all 3 games. **Risk:** Low–Medium.
 
-### Rank #2 — Hashless Runtime DXBC Constant-Propagation & Dead-Branch Ubershader Specializer (`PS` + `CS`)
-- **Target:** Heavy GPU `PS` & `CS` passes (`PS 0x430ED091`, `PS 0xCA3D8596`, `PS GBUFFER`, `CS 0xCC4E26E7` / `0x7711E67F`, `CS 0xF52B73EB`).
-- **Mechanism:** Generalize `opt_lighting_spec.hpp` to **any** `PS`/`CS` with `dcl_temps >= 24` (or `>= 120` insts) and CB-driven dynamic branches using `falcom_world::dxbc`. Observe stable `cbN[idx].comp` values via Rank #1's live CB shadow, background-compile specialized DXBC with dead branches/loads pruned and `dcl_temps` compacted for higher SM occupancy, and dispatch only on exact `uint32_t` CB match (`<5 ns`, instant fallback to original on mismatch — mathematically bit-identical).
-- **Estimated Win:** **`-0.4 to -1.5 ms/f` GPU** across all 3 games. **Risk:** Medium.
-
-### Rank #3 — Render-Graph Bandwidth Consolidation (Shadow-Stitch + `0xDB25D13E` + Depth-Blit Aliasing)
-- **Target:** Pure copy/stitch passes burning **`1.30–1.50 ms/f`** across all 3 games (`2×` larger at 4K).
-- **Mechanism:** (1) Extend `opt_shadow_cache.hpp` (now with M10 2-frame stability gate) to `0xDB25D13E` (`0–1` CBV fullscreen `SV_Depth` passes); (2) add moving-camera dirty-border / Hi-Z-preserving depth copy for `0x7EE16CCB`; (3) extend `opt_rt_alias.hpp` (stale-free after M9.1) to 1-sample depth blits (`0x3B840E02` / `0x38C870D1`); (4) optional single-pass Compute SPD for the 10-pass `HiZBuild` chain.
-- **Estimated Win:** **`-0.75 to -1.25 ms/f` GPU** at 1440p (`~2×` at 4K). **Risk:** Low–Medium.
-
-### Rank #4 (Conditional / GPU-Bound Only) — RAM-Shadowed Deferred-Context Opaque Z-Prepass
-- **Target:** `PS GBUFFER` `2.47×–4.75×` overdraw (`1.46–1.99 ms/f` at 1440p, `~4 ms` at 4K).
-- **Mechanism:** Only after Rank #1 frees CPU headroom: shadow `Map(WRITE_DISCARD)` in cached system RAM (zero WC memory readbacks) and record into two D3D11 Deferred Contexts (`cmd_zprepass` with `PS=NULL` for provably non-alpha-test opaques + `cmd_gbuffer` with `EQUAL` depth) executed in one batch (zero per-draw RTV swaps).
-- **Estimated Win:** **`-0.4 to -1.8 ms/f` GPU** (at `+0.4–0.8 ms` MT CPU trade-off). **Risk:** High.
-
-### Bonus Cross-Game CPU Micro-Patch
-- **`fdk::Matrix4::Transpose` SSE2 4×4 replacement:** 21-instruction volatile-only (`xmm0..xmm5`) transpose via unique byte signature across all 3 titles — **`~1.0–3.0%` MT CPU**, bit-exact IEEE-754.
+### Priority #3 (Optional CPU Bonus) — Above-ReShade `vtable_filter` + `fdk::Matrix4::Transpose` SSE2
+- Only matters when CPU-bound (e.g. non-DLSS4.5 or lower res); `fdk::Matrix4::Transpose` SSE2 saves `~1.0–3.0%` MT CPU bit-identically.
 
 ---
 
@@ -109,7 +97,11 @@ All confirmed symbols are stored in `E:\Falcom Engine Slop Fix\Tracy\scripts\rev
 |---|---|
 | **Half-res / tiled shadow mask (`M4`, reverted)** | Violates zero visual regression (heavy soft-shadow noise even with IS-FAST + 32-tap Vogel + 3×3 bilateral). |
 | **Immediate-context Z-prepass (`M8`/`M8.1`, removed)** | Reading `Map(WRITE_DISCARD)` WC memory caused micro-stutters; CB/dynamic-VB replay dropped opaque geometry & lighting; per-draw RTV swaps doubled G-buffer cost. |
-| **D3D11 CB Ring (`Map(NO_OVERWRITE)` + `*SSetConstantBuffers1`) to replace `UpdateSubresource`** | D3D11 forbids drawing while mapped -> requires `Map`/`Unmap` around every draw, causing a net CPU regression vs. Rank #1 `memcmp` elision. |
+| **Virtual RT Aliasing (`opt_rt_alias`, removed M13)** | `100%` of aliases (`25,194/25,194` Sora 1st, `2,534/2,534` Sora 2nd) were materialized anyway (`0` dead copies elided) while SRV format/sRGB mismatches darkened shading in Kai & Sora 2nd. |
+| **G-Buffer Early-Z `discard` stripping (`opt_gbuffer`, removed M13)** | Violated zero visual regression (caused hair/mesh pop-in at close camera in Kai by breaking near-camera fade dither). |
+| **Hardware Texture Copies (`opt_hardware_copies`, removed M13)** | Caused slowdowns in Sora 1st & Sora 2nd (`CopyResource` on compressed `D32F`/`RGBA16F` RTs forces NVIDIA DCC/Hi-Z decompression + pipeline flushes + per-blit CPU COM queries). |
+| **Shadow Static-Cascade Cache (`opt_shadow_cache`, removed M13)** | Caused slowdowns in Sora 2nd even at `88%` hit rate (`CopySubresourceRegion` on `4096²` `D32F` copies `128 MB/cascade` + destroys Hi-Z + CPU FNV-1a hashing on `2,275` CB updates/f). |
+| **Redundant Clear Dedup (`opt_state_cache`, removed M14)** | `0` redundant clears skipped across all 3 games (`total: redundant_clears_skipped=0`). |
+| **D3D11 CB Ring (`Map(NO_OVERWRITE)` + `*SSetConstantBuffers1`) to replace `UpdateSubresource`** | D3D11 forbids drawing while mapped -> requires `Map`/`Unmap` around every draw, causing a net CPU regression vs. `vtable_filter` `memcmp` elision (`68–99%` elided!). |
 | **Generic DXBC peephole / dead-UAV-store stripper** | `nvgpucomp64.dll` already runs full SSA DCE/CSE in SASS; stripping UAV stores without global liveness risks missing foliage/geometry. |
-| **Hashless 2-phase GPU Hi-Z occlusion culling on Indirect Draws** | Indirect args lack AABBs/transforms; hashless reconstruction across arbitrary VS layouts is too fragile vs. Rank #4. |
 | **Async `Map(READ)` staging deferral** | Tracy proved `Map(READ)` is `0.000 ms/f` across all 3 games. |
