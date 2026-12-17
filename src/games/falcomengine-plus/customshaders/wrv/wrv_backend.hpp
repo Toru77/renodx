@@ -281,6 +281,12 @@ struct WrvBackendState {
   // True when the last lighting draw of the frame bound t52; OnLightingDrawn clears t52_bound after the draw, so the
   // report cannot read that flag at present.
   bool refl_bound_frame = false;
+  // M4.2: the lighting draw's depth/mrt0/motion/environment cube held for OnLightingDrawn's forward reflection trace.
+  // Replaced on the next lighting draw and released by ReleaseAll; the scene constants ride the sky_scene_cb copy.
+  ID3D11ShaderResourceView* last_depth_srv = nullptr;
+  ID3D11ShaderResourceView* last_mrt0_srv = nullptr;
+  ID3D11ShaderResourceView* last_motion_srv = nullptr;
+  ID3D11ShaderResourceView* last_env_cube_srv = nullptr;
 
   // M3.2 screen-space trace. The depth pyramid is full resolution with kWrvHizLevels explicit levels; the hit colour,
   // hit distance and the (screen-space weight, probe hit) debug source all live at the trace size. The ray list, its
@@ -545,6 +551,8 @@ struct WrvBackendState {
   ID3D11ComputeShader* dnsr_blur_cs = nullptr;
   // M3.4 water trace.
   ID3D11ComputeShader* water_trace_cs = nullptr;
+  // M4.2 forward t17 reflection trace. Optional like the probe path, so a failure leaves forward draws on the cube.
+  ID3D11ComputeShader* forward_trace_cs = nullptr;
   // M3.24p Kai water wave normal reissue: optional like the probe shaders, so a failure leaves the wave texture unused.
   ID3D11PixelShader* water_wave_normal_ps = nullptr;
   ID3D11DepthStencilState* water_wave_depth_le = nullptr;
@@ -1013,7 +1021,7 @@ inline ID3D11ShaderResourceView* const kNullSrvs[16] = {};
 inline ID3D11Buffer* const kNullCbs[14] = {};
 inline ID3D11SamplerState* const kNullSamplers[3] = {};
 
-// The compute-stage state a WRV dispatch can disturb: CS shader, b0/b11..b13, t0..t15, u0..u7 and s0..s1. Save it before
+// The compute-stage state a WRV dispatch can disturb: CS shader, b0/b11..b13, t0..t15, u0..u7 and s0..s2. Save it before
 // the first dispatch and restore it after the last one, so the game's own compute pass continues untouched and debug_uav
 // is unbound before its texture is re-bound as t53.
 struct SavedComputeState {
@@ -1021,8 +1029,8 @@ struct SavedComputeState {
   std::array<ID3D11Buffer*, 14> constant_buffers = {};
   std::array<ID3D11ShaderResourceView*, 16> shader_resources = {};
   std::array<ID3D11UnorderedAccessView*, 8> unordered_access_views = {};
-  // The shared reproject pipeline binds two CS samplers and NullComputeSlots nulls s0-s1, so both are saved.
-  std::array<ID3D11SamplerState*, 2> samplers = {};
+  // The shared reproject and reflection passes bind s0..s2 and NullComputeSlots nulls s0-s2, so all three are saved.
+  std::array<ID3D11SamplerState*, 3> samplers = {};
 
   void Save(ID3D11DeviceContext* context) {
     context->CSGetShader(&shader, nullptr, nullptr);
@@ -1449,6 +1457,10 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.octant_buffer);
   ReleaseScreenResources(state);
   ReleaseForwardResources();
+  ReleaseCom(state.last_depth_srv);
+  ReleaseCom(state.last_mrt0_srv);
+  ReleaseCom(state.last_motion_srv);
+  ReleaseCom(state.last_env_cube_srv);
   ReleaseCom(state.dummy_rtv);
   ReleaseCom(state.dummy_tex);
 
@@ -1489,6 +1501,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.refl_fill_mips_cs);
   ReleaseCom(state.refl_fill_apply_cs);
   ReleaseCom(state.water_trace_cs);
+  ReleaseCom(state.forward_trace_cs);
   ReleaseCom(state.water_wave_normal_ps);
   ReleaseCom(state.water_wave_depth_le);
   ReleaseCom(state.water_wave_depth_ge);
@@ -2211,6 +2224,9 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
       RecordInitFailure("water_trace_cs", result);
       return false;
     }
+  }
+  if (state.forward_trace_cs == nullptr) {
+    CreateComputeShader(device, __wrv_forward_trace, &state.forward_trace_cs);
   }
   // M3.24p Kai water wave normal reissue: optional like the probe shaders, so a failure leaves the wave texture unused.
   if (state.water_wave_normal_ps == nullptr) {
@@ -6266,6 +6282,17 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   state.temporal_block =
       temporal.motion.handle == 0u ? 1u : (temporal.guard ? 2u : (temporal.frame == 0u ? 3u : 0u));
 
+  const auto retain_forward_input = [&state](ID3D11ShaderResourceView** slot, ID3D11ShaderResourceView* view) {
+    if (*slot == view) return;
+    if (view != nullptr) view->AddRef();
+    if (*slot != nullptr) (*slot)->Release();
+    *slot = view;
+  };
+  retain_forward_input(&state.last_depth_srv, inputs.depth);
+  retain_forward_input(&state.last_mrt0_srv, inputs.mrt0);
+  retain_forward_input(&state.last_motion_srv, NativeView(temporal.motion));
+  retain_forward_input(&state.last_env_cube_srv, inputs.env_cube);
+
   SampleLampBuffer(context);
   UploadLampTable(context);
   UploadClipmapConstants(context);
@@ -6289,6 +6316,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   // M3.1: Sora 2nd's path-traced reflection replaces the game's cube and the WRV result, so WRV reflections are neither
   // dispatched nor bound while it is active.
   const bool pt_refl_active = g_game_profile == WrvGameProfile::Sora2nd && temporal.pt_refl_active;
+  const bool forward_refl_needed = WrvForwardMode() != 0u && !falcom_world::pt::PtRequested();
   const bool view_refl = debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_GUIDE)
       || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_TRACE_RAW)
       || debug_view == static_cast<uint32_t>(WrvDebugView::REFLECTION_FINAL)
@@ -6313,7 +6341,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   }
   // M3.3: the ping-ponged scene-constant copy is shared by the sky capture and the DNSR hit-distance reprojection. It is
   // released only when neither consumer remains, so Sky Lighting off no longer takes it from reflections.
-  if (!need_gi && !need_refl) ReleaseSceneCbCopy(state);
+  if (!need_gi && !need_refl && !forward_refl_needed) ReleaseSceneCbCopy(state);
   // M2.8b: turning Sky Lighting off clears the remembered sky on the same draw. The capture itself runs later, at the
   // tonemap, so releasing here cannot race it.
   if (g_sky_light < 0.5f) ReleaseSkyTargets(state);
@@ -6324,7 +6352,8 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   // temporal pass.
   const bool scene_cb_needed = (GiActive() && g_sky_light >= 0.5f)
       || (ReflectionsActive() && g_refl_ssr >= 0.5f && g_refl_hit_reprojection >= 0.5f && !pt_refl_active)
-      || (ReflectionsActive() && g_refl_cache >= 0.5f && !pt_refl_active);
+      || (ReflectionsActive() && g_refl_cache >= 0.5f && !pt_refl_active)
+      || forward_refl_needed;
   if (scene_cb_needed) {
     D3D11_BUFFER_DESC scene_desc = {};
     inputs.scene_cb->GetDesc(&scene_desc);
@@ -6561,6 +6590,86 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   release_inputs(inputs);
 }
 
+// M4.2: traces this frame's forward glass and opaque exports with the shared SSSR + probe + world-cache pipeline and runs
+// the pure-D3D11 (FRR_char - cube) delta replay into the opaque draws' RT0. Runs at OnLightingDrawn while the lighting
+// draw's retained inputs and its scene-constant copy are still current.
+inline void RunForwardReflections(ID3D11DeviceContext* context) {
+  WrvBackendState& state = g_backend;
+  if (context == nullptr) return;
+  if (DesiredTier() == 0u || falcom_world::pt::PtRequested() || WrvForwardMode() == 0u) return;
+  const uint64_t frame = state.frame_index;
+  const uint64_t forward_frame = internal::g_render.frame;
+  if (state.forward_trace_cs == nullptr || state.reflection_cb == nullptr || state.hiz_srv == nullptr
+      || state.sky_scene_cb[state.sky_scene_cb_index] == nullptr
+      || state.sky_scene_cb_frame[state.sky_scene_cb_index] != frame || state.last_depth_srv == nullptr
+      || state.last_mrt0_srv == nullptr) {
+    return;
+  }
+  const uint32_t internal_w = state.screen_w;
+  const uint32_t internal_h = state.screen_h;
+  if (internal_w == 0u || internal_h == 0u) return;
+  const bool trace_glass = g_forward.lod_transparent_clear_frame == forward_frame
+      && g_forward.lod_transparent.srv != nullptr && g_forward.frr_glass.uav != nullptr;
+  const bool trace_opaque = WrvForwardMode() >= 2u && g_forward.lod_opaque_clear_frame == forward_frame
+      && g_forward.draw_count > 0u && g_forward.lod_opaque.srv != nullptr && g_forward.frr_char.uav != nullptr;
+  if (!trace_glass && !trace_opaque) return;
+
+  SavedComputeState saved_compute;
+  saved_compute.Save(context);
+  BindComputeConstants(context, state.sky_scene_cb[state.sky_scene_cb_index]);
+  context->CSSetConstantBuffers(9u, 1u, &state.probe_cb);
+  context->CSSetConstantBuffers(10u, 1u, &state.reflection_cb);
+
+  const uint32_t colour_source = static_cast<uint32_t>(
+      std::clamp<int>(static_cast<int>(std::lround(g_refl_ssr_colour_source)), 0, 1));
+  const bool scene_valid =
+      state.scene_color_srv != nullptr && state.scene_color_copied_frame + 1u == state.frame_index;
+  ID3D11ShaderResourceView* const colour =
+      colour_source == 0u ? (scene_valid ? state.scene_color_srv : state.radiance_srv) : state.radiance_srv;
+  ID3D11ShaderResourceView* const scene_srvs[8] = {
+      state.last_depth_srv, state.last_mrt0_srv, state.hiz_srv, colour, state.last_motion_srv, nullptr,
+      state.sky_resolved.srv, state.last_env_cube_srv};
+  context->CSSetShaderResources(1u, 8u, scene_srvs);
+  ID3D11ShaderResourceView* const refl_tail[3] = {
+      g_refl_cache >= 0.5f ? state.refl_cache_srv : nullptr, state.probe_srv[0], state.probe_colour_srv[0]};
+  context->CSSetShaderResources(16u, 3u, refl_tail);
+  ID3D11SamplerState* const samplers[3] = {nullptr, state.linear_sampler, state.point_sampler};
+  context->CSSetSamplers(0u, 3u, samplers);
+  context->CSSetShader(state.forward_trace_cs, nullptr, 0u);
+
+  WrvPassCb pass = {};
+  if (trace_glass) {
+    pass.flags[1] = 0u;
+    UploadPassConstants(context, pass);
+    context->CSSetShaderResources(0u, 1u, &g_forward.lod_transparent.srv);
+    context->CSSetUnorderedAccessViews(0u, 1u, &g_forward.frr_glass.uav, nullptr);
+    PassBegin(context, profiler::WrvGpuRow::FORWARD_TRACE);
+    context->Dispatch(CeilDiv(internal_w, 8u), CeilDiv(internal_h, 8u), 1u);
+    PassEnd(context, profiler::WrvGpuRow::FORWARD_TRACE);
+    context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+    context->CSSetShaderResources(0u, 1u, kNullSrvs);
+    g_forward.frr_glass_frame = forward_frame;
+  }
+  if (trace_opaque) {
+    pass.flags[1] = 1u;
+    UploadPassConstants(context, pass);
+    context->CSSetShaderResources(0u, 1u, &g_forward.lod_opaque.srv);
+    context->CSSetUnorderedAccessViews(0u, 1u, &g_forward.frr_char.uav, nullptr);
+    PassBegin(context, profiler::WrvGpuRow::FORWARD_TRACE);
+    context->Dispatch(CeilDiv(internal_w, 8u), CeilDiv(internal_h, 8u), 1u);
+    PassEnd(context, profiler::WrvGpuRow::FORWARD_TRACE);
+    context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+    context->CSSetShaderResources(0u, 1u, kNullSrvs);
+  }
+  context->CSSetShaderResources(16u, 3u, kNullSrvs);
+  saved_compute.Restore(context);
+  if (trace_opaque) {
+    PassBegin(context, profiler::WrvGpuRow::FORWARD_REPLAY);
+    RunForwardDeltaReplay(context);
+    PassEnd(context, profiler::WrvGpuRow::FORWARD_REPLAY);
+  }
+}
+
 // Runs the WRV passes for the lighting draw itself. Binding inside the draw that reads t51/t53 makes the consumer views
 // valid regardless of which module owns the replayed draw event, and it runs before addon.cpp pushes shader_injection, so
 // the flags written here reach this draw.
@@ -6635,6 +6744,7 @@ inline void OnLightingDrawn(reshade::api::command_list* cmd_list) {
   WriteFlag(g_flag_targets.char_ambient_replace, 0.f);
   WriteFlag(g_flag_targets.ao_bound, 0.f);
   WriteFlag(g_flag_targets.char_ao, 0.f);
+  RunForwardReflections(context);
 }
 
 // M2.8a: Kai's reflective-surface pass (0xDC173E86) reads the same t51/t53 consumers as the main lighting draw, so replay

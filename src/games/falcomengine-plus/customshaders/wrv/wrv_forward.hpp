@@ -17,6 +17,7 @@
 #include <type_traits>
 
 #include <include/reshade.hpp>
+#include <embed/shaders.h>
 
 #include "../../../../utils/command_action.hpp"
 #include "../../../../utils/shader.hpp"
@@ -71,11 +72,24 @@ struct WrvForwardDraw {
   uint32_t color_height = 0u;
 };
 
+struct WrvForwardCopies {
+  std::array<std::array<ID3D11Buffer*, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT>, 2> constants = {};
+  std::array<std::array<ID3D11Buffer*, falcom_world::contract::kForwardEnvMaxSrvSlot>, 2> resources = {};
+};
+
+struct WrvForwardReplayTarget {
+  ID3D11Texture2D* texture = nullptr;
+  ID3D11RenderTargetView* rtv = nullptr;
+  ID3D11ShaderResourceView* srv = nullptr;
+};
+
 struct WrvForwardState {
   WrvForwardTarget lod_transparent = {};
   WrvForwardTarget lod_opaque = {};
   WrvForwardTarget frr_glass = {};
   WrvForwardTarget frr_char = {};
+  std::array<WrvForwardReplayTarget, 2> replay_targets = {};
+  std::array<WrvForwardCopies, kForwardMaxDraws> copies = {};
   uint32_t width = 0u;
   uint32_t height = 0u;
   uint64_t bytes = 0u;
@@ -89,9 +103,18 @@ struct WrvForwardState {
   std::string reason = "none";
   uint64_t lod_transparent_clear_frame = std::numeric_limits<uint64_t>::max();
   uint64_t lod_opaque_clear_frame = std::numeric_limits<uint64_t>::max();
+  uint64_t frr_glass_frame = std::numeric_limits<uint64_t>::max();
+  uint64_t replay_frame = std::numeric_limits<uint64_t>::max();
   std::array<WrvForwardDraw, kForwardMaxDraws> draws = {};
   uint32_t draw_count = 0u;
   ID3D11DeviceContext1* context1 = nullptr;
+  ID3DDeviceContextState* context_state = nullptr;
+  ID3D11DepthStencilState* equal_depth = nullptr;
+  ID3D11BlendState* opaque_blend = nullptr;
+  ID3D11BlendState* add_blend = nullptr;
+  ID3D11RasterizerState* fullscreen_raster = nullptr;
+  ID3D11VertexShader* delta_vs = nullptr;
+  ID3D11PixelShader* delta_ps = nullptr;
 };
 
 inline WrvForwardState g_forward;
@@ -107,6 +130,13 @@ inline void ReleaseForwardRef(T** object) {
 inline void ReleaseForwardTarget(WrvForwardTarget* target) {
   if (target == nullptr) return;
   ReleaseForwardRef(&target->uav);
+  ReleaseForwardRef(&target->srv);
+  ReleaseForwardRef(&target->texture);
+}
+
+inline void ReleaseForwardReplayTarget(WrvForwardReplayTarget* target) {
+  if (target == nullptr) return;
+  ReleaseForwardRef(&target->rtv);
   ReleaseForwardRef(&target->srv);
   ReleaseForwardRef(&target->texture);
 }
@@ -143,11 +173,27 @@ inline void ClearForwardDraws() {
 inline void ReleaseForwardResources() {
   for (auto& draw : g_forward.draws) ReleaseForwardDraw(&draw);
   g_forward.draw_count = 0u;
+  for (auto& copies : g_forward.copies) {
+    for (auto& stage : copies.constants) {
+      for (auto*& buffer : stage) ReleaseForwardRef(&buffer);
+    }
+    for (auto& stage : copies.resources) {
+      for (auto*& buffer : stage) ReleaseForwardRef(&buffer);
+    }
+  }
   ReleaseForwardTarget(&g_forward.lod_transparent);
   ReleaseForwardTarget(&g_forward.lod_opaque);
   ReleaseForwardTarget(&g_forward.frr_glass);
   ReleaseForwardTarget(&g_forward.frr_char);
+  for (auto& target : g_forward.replay_targets) ReleaseForwardReplayTarget(&target);
   ReleaseForwardRef(&g_forward.context1);
+  ReleaseForwardRef(&g_forward.context_state);
+  ReleaseForwardRef(&g_forward.equal_depth);
+  ReleaseForwardRef(&g_forward.opaque_blend);
+  ReleaseForwardRef(&g_forward.add_blend);
+  ReleaseForwardRef(&g_forward.fullscreen_raster);
+  ReleaseForwardRef(&g_forward.delta_vs);
+  ReleaseForwardRef(&g_forward.delta_ps);
   g_forward.width = 0u;
   g_forward.height = 0u;
   g_forward.bytes = 0u;
@@ -160,6 +206,8 @@ inline void ReleaseForwardResources() {
   g_forward.tier2_albedo_hits = 0u;
   g_forward.lod_transparent_clear_frame = std::numeric_limits<uint64_t>::max();
   g_forward.lod_opaque_clear_frame = std::numeric_limits<uint64_t>::max();
+  g_forward.frr_glass_frame = std::numeric_limits<uint64_t>::max();
+  g_forward.replay_frame = std::numeric_limits<uint64_t>::max();
   g_forward.reason = "none";
 }
 
@@ -202,6 +250,97 @@ inline bool EnsureForwardResources(ID3D11Device* device, uint32_t width, uint32_
   g_forward.width = width;
   g_forward.height = height;
   g_forward.bytes = static_cast<uint64_t>(width) * height * (4u + 4u + 8u + 8u);
+  return true;
+}
+
+inline bool EnsureForwardReplayState(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format) {
+  if (device == nullptr || width == 0u || height == 0u || format == DXGI_FORMAT_UNKNOWN) return false;
+  if (g_forward.equal_depth == nullptr) {
+    const D3D11_DEPTH_STENCIL_DESC desc = {
+        .DepthEnable = TRUE, .DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO, .DepthFunc = D3D11_COMPARISON_EQUAL,
+        .StencilEnable = FALSE};
+    if (FAILED(device->CreateDepthStencilState(&desc, &g_forward.equal_depth))) return false;
+  }
+  if (g_forward.opaque_blend == nullptr) {
+    D3D11_BLEND_DESC desc = {};
+    desc.RenderTarget[0] = {
+        .BlendEnable = FALSE, .SrcBlend = D3D11_BLEND_ONE, .DestBlend = D3D11_BLEND_ZERO,
+        .BlendOp = D3D11_BLEND_OP_ADD, .SrcBlendAlpha = D3D11_BLEND_ONE, .DestBlendAlpha = D3D11_BLEND_ZERO,
+        .BlendOpAlpha = D3D11_BLEND_OP_ADD, .RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL};
+    if (FAILED(device->CreateBlendState(&desc, &g_forward.opaque_blend))) return false;
+  }
+  if (g_forward.add_blend == nullptr) {
+    D3D11_BLEND_DESC desc = {};
+    desc.RenderTarget[0] = {
+        .BlendEnable = TRUE, .SrcBlend = D3D11_BLEND_ONE, .DestBlend = D3D11_BLEND_ONE,
+        .BlendOp = D3D11_BLEND_OP_ADD, .SrcBlendAlpha = D3D11_BLEND_ZERO, .DestBlendAlpha = D3D11_BLEND_ONE,
+        .BlendOpAlpha = D3D11_BLEND_OP_ADD,
+        .RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN
+                                 | D3D11_COLOR_WRITE_ENABLE_BLUE};
+    if (FAILED(device->CreateBlendState(&desc, &g_forward.add_blend))) return false;
+  }
+  if (g_forward.fullscreen_raster == nullptr) {
+    const D3D11_RASTERIZER_DESC desc = {
+        .FillMode = D3D11_FILL_SOLID, .CullMode = D3D11_CULL_NONE, .DepthClipEnable = TRUE};
+    if (FAILED(device->CreateRasterizerState(&desc, &g_forward.fullscreen_raster))) return false;
+  }
+#if defined(__world_bvh_blit_vs_EMBED_FILE) && defined(__world_forward_delta_EMBED_FILE)
+  if (g_forward.delta_vs == nullptr
+      && FAILED(device->CreateVertexShader(__world_bvh_blit_vs.data(), __world_bvh_blit_vs.size(), nullptr,
+                                           &g_forward.delta_vs))) {
+    return false;
+  }
+  if (g_forward.delta_ps == nullptr
+      && FAILED(device->CreatePixelShader(__world_forward_delta.data(), __world_forward_delta.size(), nullptr,
+                                          &g_forward.delta_ps))) {
+    return false;
+  }
+#else
+  return false;
+#endif
+  if (g_forward.context_state == nullptr) {
+    Microsoft::WRL::ComPtr<ID3D11Device1> device1;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device1)))) return false;
+    D3D_FEATURE_LEVEL level = device->GetFeatureLevel();
+    if (FAILED(device1->CreateDeviceContextState(
+            ((device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) != 0u
+                 ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED : 0u),
+            &level, 1u, D3D11_SDK_VERSION, __uuidof(ID3D11Device), nullptr, &g_forward.context_state))) {
+      return false;
+    }
+  }
+  D3D11_TEXTURE2D_DESC existing = {};
+  if (g_forward.replay_targets[0].texture != nullptr) {
+    g_forward.replay_targets[0].texture->GetDesc(&existing);
+  }
+  if (g_forward.replay_targets[0].texture == nullptr || existing.Width != width || existing.Height != height
+      || existing.Format != format) {
+    if (g_forward.replay_targets[0].texture != nullptr) {
+      const uint64_t old_bytes =
+          static_cast<uint64_t>(existing.Width) * existing.Height * 8u * g_forward.replay_targets.size();
+      g_forward.bytes = g_forward.bytes >= old_bytes ? g_forward.bytes - old_bytes : 0u;
+    }
+    for (auto& target : g_forward.replay_targets) ReleaseForwardReplayTarget(&target);
+    const D3D11_TEXTURE2D_DESC desc = {
+        .Width = width,
+        .Height = height,
+        .MipLevels = 1u,
+        .ArraySize = 1u,
+        .Format = format,
+        .SampleDesc = {.Count = 1u, .Quality = 0u},
+        .Usage = D3D11_USAGE_DEFAULT,
+        .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+    };
+    for (auto& target : g_forward.replay_targets) {
+      if (FAILED(device->CreateTexture2D(&desc, nullptr, &target.texture))
+          || FAILED(device->CreateRenderTargetView(target.texture, nullptr, &target.rtv))
+          || FAILED(device->CreateShaderResourceView(target.texture, nullptr, &target.srv))) {
+        for (auto& failed : g_forward.replay_targets) ReleaseForwardReplayTarget(&failed);
+        return false;
+      }
+    }
+    g_forward.bytes += static_cast<uint64_t>(width) * height * 8u * g_forward.replay_targets.size();
+  }
   return true;
 }
 
@@ -263,6 +402,7 @@ struct WrvForwardDrawCallback {
       blended = blend_desc.RenderTarget[0].BlendEnable != FALSE;
     }
     if (!blended && mode < 2u) return {};
+    if (!blended && g_forward.replay_frame == frame) return {};
 
     const uint32_t internal_w = internal::g_render.depth_w;
     const uint32_t internal_h = internal::g_render.depth_h;
@@ -317,10 +457,9 @@ struct WrvForwardDrawCallback {
       return {};
     }
 
-    ID3D11Device* device = nullptr;
-    ctx->GetDevice(&device);
-    const bool resources_ready = device != nullptr && EnsureForwardResources(device, internal_w, internal_h);
-    if (device != nullptr) device->Release();
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    ctx->GetDevice(device.GetAddressOf());
+    const bool resources_ready = device && EnsureForwardResources(device.Get(), internal_w, internal_h);
     if (!resources_ready) return {};
 
     if (!blended && g_forward.draw_count < kForwardMaxDraws) {
@@ -383,8 +522,93 @@ struct WrvForwardDrawCallback {
         draw.color_height = rt0_desc.Height;
         draw.rtv0 = rtvs[0].Detach();
         draw.dsv = depth.Detach();
-        ++g_forward.draw_count;
+        WrvForwardCopies& copies = g_forward.copies[g_forward.draw_count];
+        const auto copy_buffer = [&](ID3D11Buffer** storage, ID3D11Buffer* source, UINT bind_flags) -> bool {
+          D3D11_BUFFER_DESC wanted = {};
+          source->GetDesc(&wanted);
+          wanted.Usage = D3D11_USAGE_DEFAULT;
+          wanted.CPUAccessFlags = 0u;
+          wanted.BindFlags = bind_flags;
+          wanted.MiscFlags &= (D3D11_RESOURCE_MISC_BUFFER_STRUCTURED | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS);
+          D3D11_BUFFER_DESC existing = {};
+          if (*storage != nullptr) (*storage)->GetDesc(&existing);
+          if (*storage == nullptr || existing.ByteWidth != wanted.ByteWidth || existing.BindFlags != wanted.BindFlags
+              || existing.MiscFlags != wanted.MiscFlags || existing.StructureByteStride != wanted.StructureByteStride) {
+            ReleaseForwardRef(storage);
+            if (FAILED(device->CreateBuffer(&wanted, nullptr, storage))) return false;
+          }
+          ctx->CopyResource(*storage, source);
+          return true;
+        };
+        bool snapshot_ok = true;
+        for (uint32_t stage = 0u; stage < 2u && snapshot_ok; ++stage) {
+          for (uint32_t slot = 0u; slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; ++slot) {
+            ID3D11Buffer* const source = draw.constant_buffers[stage][slot];
+            if (source == nullptr) continue;
+            if (!copy_buffer(&copies.constants[stage][slot], source, D3D11_BIND_CONSTANT_BUFFER)) {
+              snapshot_ok = false;
+              break;
+            }
+            source->Release();
+            copies.constants[stage][slot]->AddRef();
+            draw.constant_buffers[stage][slot] = copies.constants[stage][slot];
+          }
+        }
+        if (snapshot_ok) {
+          for (uint32_t stage = 0u; stage < 2u && snapshot_ok; ++stage) {
+            for (uint32_t slot = 0u; slot < falcom_world::contract::kForwardEnvMaxSrvSlot; ++slot) {
+              ID3D11ShaderResourceView* const view = draw.shader_resources[stage][slot];
+              if (view == nullptr) continue;
+              D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
+              view->GetDesc(&view_desc);
+              if (view_desc.ViewDimension != D3D11_SRV_DIMENSION_BUFFER
+                  && view_desc.ViewDimension != D3D11_SRV_DIMENSION_BUFFEREX) {
+                continue;
+              }
+              Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+              view->GetResource(resource.GetAddressOf());
+              Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+              if (resource) resource.As(&buffer);
+              D3D11_BUFFER_DESC buffer_desc = {};
+              if (buffer) buffer->GetDesc(&buffer_desc);
+              if (!buffer || buffer_desc.Usage != D3D11_USAGE_DYNAMIC) continue;
+              if (!copy_buffer(&copies.resources[stage][slot], buffer.Get(), D3D11_BIND_SHADER_RESOURCE)) {
+                snapshot_ok = false;
+                break;
+              }
+              Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> copied_view;
+              if (FAILED(device->CreateShaderResourceView(copies.resources[stage][slot], &view_desc,
+                                                          copied_view.GetAddressOf()))) {
+                snapshot_ok = false;
+                break;
+              }
+              view->Release();
+              draw.shader_resources[stage][slot] = copied_view.Detach();
+            }
+          }
+        }
+        if (snapshot_ok) {
+          ++g_forward.draw_count;
+        } else {
+          ReleaseForwardDraw(&draw);
+        }
       }
+    }
+
+    if (blended && g_forward.frr_glass_frame == frame && g_forward.frr_glass.srv != nullptr
+        && g_forward.lod_transparent.srv != nullptr) {
+      ID3D11ShaderResourceView* const views[2] = {g_forward.frr_glass.srv, g_forward.lod_transparent.srv};
+      ctx->PSSetShaderResources(falcom_world::contract::kForwardEnvFrrSlot, 2u, views);
+      ++g_forward.glass_traced;
+      g_forward.reason = "ok";
+      return {.post_callback = [](renodx::utils::command_action::CommandContext<Arguments>& post_context,
+                                  const void*) {
+        auto* const post_ctx = reinterpret_cast<ID3D11DeviceContext*>(
+            static_cast<uintptr_t>(post_context.cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
+        if (post_ctx == nullptr) return;
+        ID3D11ShaderResourceView* const none[2] = {};
+        post_ctx->PSSetShaderResources(falcom_world::contract::kForwardEnvFrrSlot, 2u, none);
+      }};
     }
 
     WrvForwardTarget& target = blended ? g_forward.lod_transparent : g_forward.lod_opaque;
@@ -427,5 +651,109 @@ struct WrvForwardDrawCallback {
     return Record(context);
   }
 };
+
+// M4.2: replays this frame's captured opaque forward-env draws twice in a private context state (pass 0 the cube with
+// t49/t50 unbound, pass 1 FRR_char at t49 and the opaque export at t50) and adds (FRR_char - cube) into draws[0].rtv0
+// where FRR_char is valid; the add blend writes RGB only and the shader discards elsewhere, so untouched pixels keep
+// their exact bits. Swaps the game's D3D11 state back afterwards and releases this frame's captures.
+inline void RunForwardDeltaReplay(ID3D11DeviceContext* ctx) {
+  using Microsoft::WRL::ComPtr;
+  if (ctx == nullptr) return;
+  if (g_forward.draw_count == 0u || g_forward.draws[0].rtv0 == nullptr || g_forward.frr_char.srv == nullptr
+      || g_forward.lod_opaque.srv == nullptr) {
+    return;
+  }
+  ID3D11Device* device = nullptr;
+  ctx->GetDevice(&device);
+  const bool ready = device != nullptr
+      && EnsureForwardReplayState(device, g_forward.draws[0].color_width, g_forward.draws[0].color_height,
+                                  g_forward.draws[0].color_format);
+  if (device != nullptr) device->Release();
+  if (!ready || g_forward.context1 == nullptr || g_forward.context_state == nullptr) return;
+
+  const uint32_t replay_count = g_forward.draw_count;
+  const uint64_t frame = internal::g_render.frame;
+  ComPtr<ID3DDeviceContextState> previous;
+  g_forward.context1->SwapDeviceContextState(g_forward.context_state, previous.GetAddressOf());
+  const FLOAT zeros[4] = {};
+  ctx->ClearRenderTargetView(g_forward.replay_targets[0].rtv, zeros);
+  ctx->ClearRenderTargetView(g_forward.replay_targets[1].rtv, zeros);
+  ID3D11ShaderResourceView* const frr_views[2] = {g_forward.frr_char.srv, g_forward.lod_opaque.srv};
+  ID3D11ShaderResourceView* const cube_views[2] = {};
+  for (uint32_t pass = 0u; pass < 2u; ++pass) {
+    for (uint32_t i = 0u; i < replay_count; ++i) {
+      WrvForwardDraw& draw = g_forward.draws[i];
+      ID3D11RenderTargetView* const replay_target = g_forward.replay_targets[pass].rtv;
+      ctx->OMSetRenderTargets(1u, &replay_target, draw.dsv);
+      ctx->OMSetDepthStencilState(g_forward.equal_depth, 0u);
+      ctx->OMSetBlendState(g_forward.opaque_blend, nullptr, 0xFFFFFFFFu);
+      ctx->IASetInputLayout(draw.input_layout);
+      ctx->IASetPrimitiveTopology(draw.topology);
+      ctx->IASetVertexBuffers(0u, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, draw.vertex_buffers.data(),
+                              draw.vertex_strides.data(), draw.vertex_offsets.data());
+      ctx->IASetIndexBuffer(draw.index_buffer, draw.index_format, draw.index_offset);
+      ctx->VSSetShader(draw.vertex_shader, nullptr, 0u);
+      ctx->PSSetShader(draw.pixel_shader, nullptr, 0u);
+      ctx->RSSetState(draw.rasterizer);
+      ctx->RSSetViewports(draw.viewport_count, draw.viewports.data());
+      ctx->RSSetScissorRects(draw.scissor_count, draw.scissors.data());
+      for (uint32_t stage = 0u; stage < 2u; ++stage) {
+        for (uint32_t slot = 0u; slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; ++slot) {
+          ID3D11Buffer* const buffer = draw.constant_buffers[stage][slot];
+          UINT first = draw.constant_first[stage][slot];
+          UINT count = draw.constant_count[stage][slot];
+          if (stage == 0u) {
+            if (first == 0u) {
+              ctx->VSSetConstantBuffers(slot, 1u, &buffer);
+            } else {
+              g_forward.context1->VSSetConstantBuffers1(slot, 1u, &buffer, &first, &count);
+            }
+          } else {
+            if (first == 0u) {
+              ctx->PSSetConstantBuffers(slot, 1u, &buffer);
+            } else {
+              g_forward.context1->PSSetConstantBuffers1(slot, 1u, &buffer, &first, &count);
+            }
+          }
+        }
+      }
+      ctx->VSSetShaderResources(0u, falcom_world::contract::kForwardEnvMaxSrvSlot, draw.shader_resources[0].data());
+      ctx->PSSetShaderResources(0u, falcom_world::contract::kForwardEnvMaxSrvSlot, draw.shader_resources[1].data());
+      ctx->VSSetSamplers(0u, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, draw.samplers[0].data());
+      ctx->PSSetSamplers(0u, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, draw.samplers[1].data());
+      ID3D11ShaderResourceView* const* const views = (pass == 0u ? cube_views : frr_views);
+      ctx->PSSetShaderResources(falcom_world::contract::kForwardEnvFrrSlot, 2u, views);
+      if (draw.indexed) {
+        ctx->DrawIndexedInstanced(draw.count, draw.instance_count, draw.first, static_cast<INT>(draw.vertex_offset),
+                                  draw.first_instance);
+      } else {
+        ctx->DrawInstanced(draw.count, draw.instance_count, draw.first, draw.first_instance);
+      }
+    }
+  }
+
+  ID3D11RenderTargetView* const color_target = g_forward.draws[0].rtv0;
+  ctx->OMSetRenderTargets(1u, &color_target, nullptr);
+  ctx->OMSetBlendState(g_forward.add_blend, nullptr, 0xFFFFFFFFu);
+  ctx->OMSetDepthStencilState(nullptr, 0u);
+  ctx->RSSetState(g_forward.fullscreen_raster);
+  const D3D11_VIEWPORT viewport = {0.f, 0.f, static_cast<float>(g_forward.draws[0].color_width),
+                                   static_cast<float>(g_forward.draws[0].color_height), 0.f, 1.f};
+  ctx->RSSetViewports(1u, &viewport);
+  ctx->IASetInputLayout(nullptr);
+  ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  ctx->VSSetShader(g_forward.delta_vs, nullptr, 0u);
+  ctx->PSSetShader(g_forward.delta_ps, nullptr, 0u);
+  ID3D11ShaderResourceView* const delta_views[3] = {g_forward.replay_targets[0].srv,
+                                                     g_forward.replay_targets[1].srv, g_forward.frr_char.srv};
+  ctx->PSSetShaderResources(0u, 3u, delta_views);
+  ctx->Draw(3u, 0u);
+
+  ctx->ClearState();
+  g_forward.context1->SwapDeviceContextState(previous.Get(), nullptr);
+  ClearForwardDraws();
+  g_forward.char_replayed = replay_count;
+  g_forward.replay_frame = frame;
+}
 
 }  // namespace falcom_wrv
