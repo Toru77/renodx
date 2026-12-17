@@ -7,6 +7,7 @@
 #include <d3d11_1.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -548,23 +549,41 @@ struct WrvForwardDrawCallback {
         draw.dsv = depth.Detach();
         WrvForwardCopies& copies = g_forward.copies[g_forward.draw_count];
         const auto copy_buffer = [&](ID3D11Buffer** storage, ID3D11Buffer* source, UINT bind_flags,
-                                     bool* recreated) -> bool {
+                                     UINT byte_offset, UINT byte_size, bool* recreated) -> bool {
           if (recreated != nullptr) *recreated = false;
           D3D11_BUFFER_DESC wanted = {};
           source->GetDesc(&wanted);
+          const UINT source_bytes = wanted.ByteWidth;
+          byte_offset = std::min(byte_offset, source_bytes);
+          const UINT copy_bytes = (byte_size > 0u && byte_offset + byte_size <= source_bytes)
+              ? byte_size
+              : (source_bytes - byte_offset);
+          const UINT alloc_bytes = (bind_flags & D3D11_BIND_CONSTANT_BUFFER) != 0u
+              ? std::max<UINT>(16u, (copy_bytes + 15u) & ~15u)
+              : copy_bytes;
+          wanted.ByteWidth = alloc_bytes;
           wanted.Usage = D3D11_USAGE_DEFAULT;
           wanted.CPUAccessFlags = 0u;
           wanted.BindFlags = bind_flags;
           wanted.MiscFlags &= (D3D11_RESOURCE_MISC_BUFFER_STRUCTURED | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS);
           D3D11_BUFFER_DESC existing = {};
           if (*storage != nullptr) (*storage)->GetDesc(&existing);
-          if (*storage == nullptr || existing.ByteWidth != wanted.ByteWidth || existing.BindFlags != wanted.BindFlags
+          bool did_recreate = false;
+          if (*storage == nullptr || existing.ByteWidth < alloc_bytes || existing.BindFlags != wanted.BindFlags
               || existing.MiscFlags != wanted.MiscFlags || existing.StructureByteStride != wanted.StructureByteStride) {
             ReleaseForwardRef(storage);
             if (FAILED(device->CreateBuffer(&wanted, nullptr, storage))) return false;
+            did_recreate = true;
             if (recreated != nullptr) *recreated = true;
           }
-          ctx->CopyResource(*storage, source);
+          if (copy_bytes == 0u) return true;
+          const UINT dst_bytes = did_recreate ? alloc_bytes : existing.ByteWidth;
+          if (byte_offset == 0u && copy_bytes == source_bytes && dst_bytes == source_bytes) {
+            ctx->CopyResource(*storage, source);
+          } else {
+            const D3D11_BOX box = {byte_offset, 0u, 0u, byte_offset + copy_bytes, 1u, 1u};
+            ctx->CopySubresourceRegion(*storage, 0u, 0u, 0u, 0u, source, 0u, &box);
+          }
           return true;
         };
         bool snapshot_ok = true;
@@ -575,9 +594,16 @@ struct WrvForwardDrawCallback {
             D3D11_BUFFER_DESC source_desc = {};
             source->GetDesc(&source_desc);
             if (source_desc.Usage != D3D11_USAGE_DYNAMIC) continue;
-            if (!copy_buffer(&copies.constants[stage][slot], source, D3D11_BIND_CONSTANT_BUFFER, nullptr)) {
+            const UINT offset_bytes = draw.constant_first[stage][slot] * 16u;
+            const UINT size_bytes = draw.constant_count[stage][slot] * 16u;
+            if (!copy_buffer(&copies.constants[stage][slot], source, D3D11_BIND_CONSTANT_BUFFER, offset_bytes,
+                             size_bytes, nullptr)) {
               snapshot_ok = false;
               break;
+            }
+            if (offset_bytes > 0u || size_bytes > 0u) {
+              draw.constant_first[stage][slot] = 0u;
+              draw.constant_count[stage][slot] = 0u;
             }
             source->Release();
             copies.constants[stage][slot]->AddRef();
@@ -602,25 +628,35 @@ struct WrvForwardDrawCallback {
               D3D11_BUFFER_DESC buffer_desc = {};
               if (buffer) buffer->GetDesc(&buffer_desc);
               if (!buffer || buffer_desc.Usage != D3D11_USAGE_DYNAMIC) continue;
+              UINT byte_offset = 0u;
+              UINT byte_size = 0u;
+              D3D11_SHADER_RESOURCE_VIEW_DESC copied_view_desc = view_desc;
+              if (buffer_desc.StructureByteStride > 0u && view_desc.ViewDimension == D3D11_SRV_DIMENSION_BUFFER) {
+                const UINT stride = buffer_desc.StructureByteStride;
+                byte_offset = view_desc.Buffer.FirstElement * stride;
+                byte_size = view_desc.Buffer.NumElements * stride;
+                copied_view_desc.Buffer.FirstElement = 0u;
+              }
               bool buffer_recreated = false;
               if (!copy_buffer(&copies.resources[stage][slot], buffer.Get(), D3D11_BIND_SHADER_RESOURCE,
-                               &buffer_recreated)) {
+                               byte_offset, byte_size, &buffer_recreated)) {
                 snapshot_ok = false;
                 break;
               }
               ID3D11ShaderResourceView* cached_view = copies.resource_views[stage][slot];
               const bool recreate_view = buffer_recreated || cached_view == nullptr
-                  || std::memcmp(&copies.resource_view_descs[stage][slot], &view_desc, sizeof(view_desc)) != 0;
+                  || std::memcmp(&copies.resource_view_descs[stage][slot], &copied_view_desc,
+                                 sizeof(copied_view_desc)) != 0;
               if (recreate_view) {
                 ReleaseForwardRef(&copies.resource_views[stage][slot]);
                 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> copied_view;
-                if (FAILED(device->CreateShaderResourceView(copies.resources[stage][slot], &view_desc,
+                if (FAILED(device->CreateShaderResourceView(copies.resources[stage][slot], &copied_view_desc,
                                                             copied_view.GetAddressOf()))) {
                   snapshot_ok = false;
                   break;
                 }
                 copies.resource_views[stage][slot] = copied_view.Detach();
-                copies.resource_view_descs[stage][slot] = view_desc;
+                copies.resource_view_descs[stage][slot] = copied_view_desc;
                 cached_view = copies.resource_views[stage][slot];
               }
               cached_view->AddRef();
