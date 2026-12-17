@@ -8,6 +8,7 @@
 
 #include <Windows.h>
 #include <Psapi.h>
+#include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
@@ -100,9 +101,26 @@ inline void RecordDraw(reshade::api::command_list* cmd_list, uint32_t vertex_or_
           cmd_list, reshade::api::pipeline_stage::pixel_shader, &state_cache),
       .vertex_or_index_count = vertex_or_index_count,
   };
-  const reshade::api::resource_view render_target_view = renodx::utils::state::GetRenderTarget(cmd_list, 0u, &state_cache);
+  auto* device = cmd_list->get_device();
+  reshade::api::resource_view render_target_view = {};
+  reshade::api::resource_view pixel_srv0 = {};
+  if (device->get_api() == reshade::api::device_api::d3d11) {
+    if (auto* context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()); context != nullptr) {
+      ID3D11RenderTargetView* rtv0 = nullptr;
+      context->OMGetRenderTargets(1u, &rtv0, nullptr);
+      if (rtv0 != nullptr) {
+        render_target_view = {reinterpret_cast<uintptr_t>(rtv0)};
+        rtv0->Release();
+      }
+      ID3D11ShaderResourceView* srv0 = nullptr;
+      context->PSGetShaderResources(0u, 1u, &srv0);
+      if (srv0 != nullptr) {
+        pixel_srv0 = {reinterpret_cast<uintptr_t>(srv0)};
+        srv0->Release();
+      }
+    }
+  }
   if (render_target_view.handle != 0u) {
-    auto* device = cmd_list->get_device();
     const reshade::api::resource render_target = device->get_resource_from_view(render_target_view);
     const reshade::api::resource_desc render_target_desc = device->get_resource_desc(render_target);
     record.render_target = render_target.handle;
@@ -110,10 +128,8 @@ inline void RecordDraw(reshade::api::command_list* cmd_list, uint32_t vertex_or_
     record.render_target_width = render_target_desc.texture.width;
     record.render_target_height = render_target_desc.texture.height;
   }
-  const reshade::api::resource_view pixel_srv0 = renodx::utils::state::GetBoundResourceView(
-      cmd_list, reshade::api::shader_stage::pixel, reshade::api::descriptor_type::shader_resource_view, 0u, 0u, &state_cache);
   if (pixel_srv0.handle != 0u) {
-    record.pixel_srv0 = cmd_list->get_device()->get_resource_from_view(pixel_srv0).handle;
+    record.pixel_srv0 = device->get_resource_from_view(pixel_srv0).handle;
   }
   std::unique_lock lock(g_census.mutex);
   record.draw_ordinal = g_census.frame.draw_count;

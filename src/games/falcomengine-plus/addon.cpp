@@ -9500,6 +9500,9 @@ static void OnKaiHeroUnmapBuffer(reshade::api::device* device, reshade::api::res
   }
 }
 
+// Defined at the end of the anonymous namespace: syncing feature hook registration needs event callbacks defined below.
+static void SyncFeatureHooks(bool force_disable = false);
+
 static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* sc,
                       const reshade::api::rect*, const reshade::api::rect*,
                       uint32_t, const reshade::api::rect*) {
@@ -9611,6 +9614,7 @@ static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     }
   }
   RefreshDescriptorCaptureGates();
+  SyncFeatureHooks();
   // RTV4 re-arm budget is per frame; a rejected candidate may be retried a few
   // times, but never across a frame boundary.
   d->mb_rtv4_rejects = 0u;
@@ -17974,6 +17978,276 @@ static void OnWrvProfilerOverlay(reshade::api::effect_runtime*) {
   ImGui::End();
 }
 
+struct FeatureHookRegistrationState {
+  std::shared_mutex mutex;
+  bool deep_profile_hooks = false;
+  bool opt_timer_hooks = false;
+  bool opt_shadow_raster_hooks = false;
+  bool opt_vtable_bootstrap_hooks = false;
+  bool push_descriptors_hook = false;
+  bool bind_descriptor_tables_hook = false;
+  bool bind_rt_rcas_hook = false;
+  bool kai_hero_map_hooks = false;
+  bool framegen_census_hooks = false;
+  bool framegen_inputs_hooks = false;
+  bool framegen_camera_hooks = false;
+  bool ext_shadows_hooks = false;
+  bool wrv_report_hooks = false;
+  bool wrv_backend_hooks = false;
+};
+
+static FeatureHookRegistrationState g_feature_hook_state;
+
+static void SyncFeatureHooks(bool force_disable) {
+  const bool want_deep_profile =
+      !force_disable
+      && falcom_opt::deep_profile::g_phase.load(std::memory_order_relaxed)
+             != static_cast<uint8_t>(falcom_opt::deep_profile::Phase::IDLE);
+  const bool want_opt_timer = !force_disable && falcom_opt::g_diag_enabled.load(std::memory_order_relaxed);
+  const bool want_shadow_raster =
+      !force_disable && falcom_opt::shadow_raster::g_mode.load(std::memory_order_relaxed) != 0u;
+  const bool want_vtable_bootstrap =
+      !force_disable && !falcom_opt::vtable_filter::g_hooks_installed.load(std::memory_order_acquire);
+  const bool want_push_descriptors =
+      !force_disable && g_push_descriptors_capture_needed.load(std::memory_order_relaxed);
+  const bool want_bind_descriptor_tables =
+      !force_disable && g_bind_descriptor_tables_needed.load(std::memory_order_relaxed);
+  const bool want_bind_rt_rcas =
+      !force_disable
+      && (shader_injection.rcas_enabled > 0.5f || shader_injection.mb_mode > 0.5f
+          || (shader_injection.custom_taa_enabled > 0.5f && (IsSora1st() || IsSora2nd()))
+          || g_gtvbao_temporal_enabled > 0.5f || g_cortao_temporal_enabled > 0.5f
+          || falcom_wrv::EffectiveTier() != 0u || falcom_framegen::passthrough::InputsRequested());
+  const bool want_kai_hero_map = !force_disable && IsKai() && g_kai_hero_light_toggle > 0.5f;
+  const bool want_framegen_census =
+      !force_disable && falcom_framegen::census::g_recording.load(std::memory_order_relaxed);
+  const bool want_framegen_inputs =
+      !force_disable && falcom_framegen::passthrough::InputsRequested();
+  const bool want_framegen_camera =
+      !force_disable
+      && (falcom_framegen::passthrough::InputsRequested() || falcom_wrv::EffectiveTier() != 0u
+          || falcom_framegen::camera::g_tracked_count.load(std::memory_order_relaxed) > 0u);
+  const bool want_ext_shadows =
+      !force_disable && falcom_extended_shadows::g_active.load(std::memory_order_relaxed);
+  const bool want_wrv_report =
+      !force_disable
+      && (falcom_wrv::g_diag_enabled.load(std::memory_order_relaxed) || falcom_wrv::EffectiveTier() != 0u);
+  const bool want_wrv_backend =
+      !force_disable
+      && (falcom_wrv::backend::DesiredTier() != 0u || falcom_wrv::backend::g_backend.tier != 0u
+          || falcom_wrv::backend::g_backend.t53_bound || falcom_wrv::backend::g_backend.t51_bound
+          || falcom_wrv::backend::g_backend.t52_bound);
+  const std::unique_lock lock(g_feature_hook_state.mutex);
+  const auto sync_group = [](bool& registered, bool desired, const auto& register_fn, const auto& unregister_fn) {
+    if (registered == desired) return;
+    if (desired) {
+      register_fn();
+    } else {
+      unregister_fn();
+    }
+    registered = desired;
+  };
+  sync_group(
+      g_feature_hook_state.deep_profile_hooks, want_deep_profile,
+      []() {
+        reshade::register_event<reshade::addon_event::draw>(falcom_opt::deep_profile::OnDraw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::deep_profile::OnDrawIndexed);
+        reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+            falcom_opt::deep_profile::OnDrawOrDispatchIndirect);
+        reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::deep_profile::OnDispatch);
+        reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::deep_profile::OnBindPipeline);
+        reshade::register_event<reshade::addon_event::clear_render_target_view>(
+            falcom_opt::deep_profile::OnClearRenderTargetView);
+        reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(
+            falcom_opt::deep_profile::OnClearDepthStencilView);
+        reshade::register_event<reshade::addon_event::copy_resource>(falcom_opt::deep_profile::OnCopyResource);
+        reshade::register_event<reshade::addon_event::copy_texture_region>(
+            falcom_opt::deep_profile::OnCopyTextureRegion);
+        reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_opt::deep_profile::OnMapBufferRegion);
+        reshade::register_event<reshade::addon_event::update_buffer_region>(
+            falcom_opt::deep_profile::OnUpdateBufferRegion);
+      },
+      []() {
+        reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::deep_profile::OnDraw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::deep_profile::OnDrawIndexed);
+        reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+            falcom_opt::deep_profile::OnDrawOrDispatchIndirect);
+        reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::deep_profile::OnDispatch);
+        reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::deep_profile::OnBindPipeline);
+        reshade::unregister_event<reshade::addon_event::clear_render_target_view>(
+            falcom_opt::deep_profile::OnClearRenderTargetView);
+        reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(
+            falcom_opt::deep_profile::OnClearDepthStencilView);
+        reshade::unregister_event<reshade::addon_event::copy_resource>(falcom_opt::deep_profile::OnCopyResource);
+        reshade::unregister_event<reshade::addon_event::copy_texture_region>(
+            falcom_opt::deep_profile::OnCopyTextureRegion);
+        reshade::unregister_event<reshade::addon_event::map_buffer_region>(
+            falcom_opt::deep_profile::OnMapBufferRegion);
+        reshade::unregister_event<reshade::addon_event::update_buffer_region>(
+            falcom_opt::deep_profile::OnUpdateBufferRegion);
+      });
+  sync_group(
+      g_feature_hook_state.kai_hero_map_hooks, want_kai_hero_map,
+      []() {
+        reshade::register_event<reshade::addon_event::map_buffer_region>(OnKaiHeroMapBuffer);
+        reshade::register_event<reshade::addon_event::unmap_buffer_region>(OnKaiHeroUnmapBuffer);
+      },
+      []() {
+        reshade::unregister_event<reshade::addon_event::map_buffer_region>(OnKaiHeroMapBuffer);
+        reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(OnKaiHeroUnmapBuffer);
+      });
+  sync_group(
+      g_feature_hook_state.bind_descriptor_tables_hook, want_bind_descriptor_tables,
+      []() { reshade::register_event<reshade::addon_event::bind_descriptor_tables>(OnBindDescriptorTables); },
+      []() { reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(OnBindDescriptorTables); });
+  sync_group(
+      g_feature_hook_state.push_descriptors_hook, want_push_descriptors,
+      []() { reshade::register_event<reshade::addon_event::push_descriptors>(OnPushDescriptorsCapture); },
+      []() { reshade::unregister_event<reshade::addon_event::push_descriptors>(OnPushDescriptorsCapture); });
+  sync_group(
+      g_feature_hook_state.bind_rt_rcas_hook, want_bind_rt_rcas,
+      []() {
+        reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargetsRCAS);
+      },
+      []() {
+        reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargetsRCAS);
+      });
+  sync_group(
+      g_feature_hook_state.framegen_census_hooks, want_framegen_census,
+      []() {
+        reshade::register_event<reshade::addon_event::draw>(falcom_framegen::census::OnDraw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
+      },
+      []() {
+        reshade::unregister_event<reshade::addon_event::draw>(falcom_framegen::census::OnDraw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
+      });
+  sync_group(
+      g_feature_hook_state.framegen_inputs_hooks, want_framegen_inputs,
+      []() {
+        reshade::register_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
+      },
+      []() {
+        reshade::unregister_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
+      });
+  sync_group(
+      g_feature_hook_state.ext_shadows_hooks, want_ext_shadows,
+      []() {
+        reshade::register_event<reshade::addon_event::draw>(falcom_extended_shadows::OnDraw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_extended_shadows::OnDrawIndexed);
+        reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+            falcom_extended_shadows::OnDrawOrDispatchIndirect);
+      },
+      []() {
+        reshade::unregister_event<reshade::addon_event::draw>(falcom_extended_shadows::OnDraw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_extended_shadows::OnDrawIndexed);
+        reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+            falcom_extended_shadows::OnDrawOrDispatchIndirect);
+      });
+  sync_group(
+      g_feature_hook_state.wrv_report_hooks, want_wrv_report,
+      []() {
+        reshade::register_event<reshade::addon_event::draw>(falcom_wrv::OnDraw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
+        reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+            falcom_wrv::OnDrawOrDispatchIndirect);
+        reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
+      },
+      []() {
+        reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::OnDraw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
+        reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+            falcom_wrv::OnDrawOrDispatchIndirect);
+        reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
+      });
+  sync_group(
+      g_feature_hook_state.wrv_backend_hooks, want_wrv_backend,
+      []() {
+        reshade::register_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
+        // WRV M2.7a: the Kai SSGI mini-render geometry is skipped from these; on other games the latch is never set.
+        if (IsKai()) {
+          reshade::register_event<reshade::addon_event::draw>(OnDrawKaiSsgiMiniRender);
+          reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexedKaiSsgiMiniRender);
+        }
+        reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+            falcom_wrv::backend::OnDrawOrDispatchIndirect);
+      },
+      []() {
+        reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
+        if (IsKai()) {
+          reshade::unregister_event<reshade::addon_event::draw>(OnDrawKaiSsgiMiniRender);
+          reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexedKaiSsgiMiniRender);
+        }
+        reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+            falcom_wrv::backend::OnDrawOrDispatchIndirect);
+      });
+  sync_group(
+      g_feature_hook_state.opt_timer_hooks, want_opt_timer,
+      []() {
+        reshade::register_event<reshade::addon_event::draw>(falcom_opt::timer::OnDraw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::timer::OnDrawIndexed);
+        reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+            falcom_opt::timer::OnDrawOrDispatchIndirect);
+        reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::timer::OnDispatch);
+        reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::timer::OnBindPipeline);
+      },
+      []() {
+        reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::timer::OnDraw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::timer::OnDrawIndexed);
+        reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+            falcom_opt::timer::OnDrawOrDispatchIndirect);
+        reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::timer::OnDispatch);
+        reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::timer::OnBindPipeline);
+      });
+  sync_group(
+      g_feature_hook_state.opt_shadow_raster_hooks, want_shadow_raster,
+      []() {
+        reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::shadow_raster::OnBindPipeline);
+        reshade::register_event<reshade::addon_event::draw>(falcom_opt::shadow_raster::OnDraw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_raster::OnDrawIndexed);
+        reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+            falcom_opt::shadow_raster::OnDrawOrDispatchIndirect);
+      },
+      []() {
+        reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::shadow_raster::OnBindPipeline);
+        reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::shadow_raster::OnDraw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_raster::OnDrawIndexed);
+        reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+            falcom_opt::shadow_raster::OnDrawOrDispatchIndirect);
+      });
+  sync_group(
+      g_feature_hook_state.opt_vtable_bootstrap_hooks, want_vtable_bootstrap,
+      []() {
+        reshade::register_event<reshade::addon_event::draw>(falcom_opt::vtable_filter::OnDraw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::vtable_filter::OnDrawIndexed);
+      },
+      []() {
+        reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::vtable_filter::OnDraw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::vtable_filter::OnDrawIndexed);
+      });
+  sync_group(
+      g_feature_hook_state.framegen_camera_hooks, want_framegen_camera,
+      []() {
+        reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
+        reshade::register_event<reshade::addon_event::unmap_buffer_region>(
+            falcom_framegen::camera::OnUnmapBufferRegion);
+        reshade::register_event<reshade::addon_event::update_buffer_region>(
+            falcom_framegen::camera::OnUpdateBufferRegion);
+      },
+      []() {
+        reshade::unregister_event<reshade::addon_event::map_buffer_region>(
+            falcom_framegen::camera::OnMapBufferRegion);
+        reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(
+            falcom_framegen::camera::OnUnmapBufferRegion);
+        reshade::unregister_event<reshade::addon_event::update_buffer_region>(
+            falcom_framegen::camera::OnUpdateBufferRegion);
+      });
+}
+
 }  // namespace
 
 extern "C" __declspec(dllexport) constexpr const char* NAME = "Falcom Engine+";
@@ -17994,18 +18268,13 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   renodx::mods::shader::allow_multiple_push_constants = true;
   renodx::mods::shader::expected_constant_buffer_index = 13;
   renodx::mods::shader::expected_constant_buffer_space = 0;
-  renodx::utils::state::use_snapshot = true;
+  renodx::utils::state::use_snapshot = falcom_world::IsDevkitPresent();
+  RefreshDescriptorCaptureGates();
+  SyncFeatureHooks();
   reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
   reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
   reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
   reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
-  // deep_profile draw/dispatch hooks run before other draw hooks can intercept a draw so
-  // intercepted draws are attributed to their own pass.
-  reshade::register_event<reshade::addon_event::draw>(falcom_opt::deep_profile::OnDraw);
-  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::deep_profile::OnDrawIndexed);
-  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
-      falcom_opt::deep_profile::OnDrawOrDispatchIndirect);
-  reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::deep_profile::OnDispatch);
 #ifdef FALCOM_TRACY_ENABLE
   falcom_opt::tracy_prof::OnAttach();
   reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::tracy_prof::OnBindPipeline);
@@ -18031,32 +18300,16 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::present>(OnPresent);
   reshade::register_event<reshade::addon_event::reshade_present>(falcom_framegen::passthrough::OnReShadePresent);
   reshade::register_event<reshade::addon_event::reshade_open_overlay>(falcom_framegen::passthrough::OnReShadeOpenOverlay);
-  reshade::register_event<reshade::addon_event::map_buffer_region>(OnKaiHeroMapBuffer);
-  reshade::register_event<reshade::addon_event::unmap_buffer_region>(OnKaiHeroUnmapBuffer);
-  reshade::register_event<reshade::addon_event::bind_descriptor_tables>(OnBindDescriptorTables);
-  reshade::register_event<reshade::addon_event::push_descriptors>(OnPushDescriptorsCapture);
   reshade::register_event<reshade::addon_event::reset_command_list>(ResetRtxdiSceneBinding);
   reshade::register_event<reshade::addon_event::destroy_command_list>(ResetRtxdiSceneBinding);
-  reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargetsRCAS);
   reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
   reshade::register_event<reshade::addon_event::destroy_resource_view>(OnDestroyResourceView);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipelineCapture);
-  reshade::register_event<reshade::addon_event::draw>(falcom_framegen::census::OnDraw);
-  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
-  reshade::register_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
-  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
-  reshade::register_event<reshade::addon_event::draw>(falcom_extended_shadows::OnDraw);
-  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_extended_shadows::OnDrawIndexed);
-  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_extended_shadows::OnDrawOrDispatchIndirect);
   reshade::register_event<reshade::addon_event::present>(falcom_extended_shadows::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_extended_shadows::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_extended_shadows::OnDestroyDevice);
   // WRV M0: the census reads the lighting depth SRV at the game-specific register (t4 Sora, t3 Kai).
   falcom_wrv::SetLightingDepthRegister(IsKai() ? kLightingDepthRegisterKai : kLightingDepthRegister);
-  reshade::register_event<reshade::addon_event::draw>(falcom_wrv::OnDraw);
-  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
-  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_wrv::OnDrawOrDispatchIndirect);
-  reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
   // WRV M1 runs on Kai, Sora 2nd and Sora 1st: the backend owns every WRV GPU resource, selects the executable's
   // G-buffer decode by profile, and releases all of it when Quality is Off.
   falcom_wrv::backend::SetGameProfile(
@@ -18119,49 +18372,18 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
             .pt_refl_active = PtReflectionOverride(),
         };
       });
-  reshade::register_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
-  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
-  // WRV M2.7a: the Kai SSGI mini-render geometry is skipped from these; on other games the latch is never set.
-  if (IsKai()) {
-    reshade::register_event<reshade::addon_event::draw>(OnDrawKaiSsgiMiniRender);
-    reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexedKaiSsgiMiniRender);
-  }
-  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
-      falcom_wrv::backend::OnDrawOrDispatchIndirect);
   // The backend publishes the runtime stats the M0 snapshot copies, so its present hook must run first: ReShade
   // dispatches present subscribers in registration order.
   reshade::register_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
-  reshade::register_event<reshade::addon_event::draw>(falcom_opt::timer::OnDraw);
-  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::timer::OnDrawIndexed);
-  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
-      falcom_opt::timer::OnDrawOrDispatchIndirect);
-  reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::timer::OnDispatch);
-  reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::timer::OnBindPipeline);
-  reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::shadow_raster::OnBindPipeline);
-  reshade::register_event<reshade::addon_event::draw>(falcom_opt::shadow_raster::OnDraw);
-  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_raster::OnDrawIndexed);
-  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
-      falcom_opt::shadow_raster::OnDrawOrDispatchIndirect);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::lighting_spec::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::lighting_spec::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
-  reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::deep_profile::OnBindPipeline);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::deep_profile::OnDestroyPipeline);
-  reshade::register_event<reshade::addon_event::clear_render_target_view>(
-      falcom_opt::deep_profile::OnClearRenderTargetView);
-  reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(
-      falcom_opt::deep_profile::OnClearDepthStencilView);
-  reshade::register_event<reshade::addon_event::copy_resource>(falcom_opt::deep_profile::OnCopyResource);
-  reshade::register_event<reshade::addon_event::copy_texture_region>(falcom_opt::deep_profile::OnCopyTextureRegion);
-  reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_opt::deep_profile::OnMapBufferRegion);
-  reshade::register_event<reshade::addon_event::update_buffer_region>(falcom_opt::deep_profile::OnUpdateBufferRegion);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::deep_profile::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::deep_profile::OnDestroyDevice);
-  reshade::register_event<reshade::addon_event::draw>(falcom_opt::vtable_filter::OnDraw);
-  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::vtable_filter::OnDrawIndexed);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::vtable_filter::OnPresent);
   reshade::register_event<reshade::addon_event::destroy_resource>(falcom_opt::vtable_filter::OnDestroyResource);
   reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::vtable_filter::OnDestroyDevice);
@@ -18184,9 +18406,6 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
     falcom_framegen::camera::g_state.prev_view_proj_register = 74;
     falcom_framegen::inputs::g_hud_pixel_shaders = {0x31FE6C05u, 0xDCC360B5u, 0u};
   }
-  reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
-  reshade::register_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
-  reshade::register_event<reshade::addon_event::update_buffer_region>(falcom_framegen::camera::OnUpdateBufferRegion);
   falcom_world::AddSvgfRows(&settings, IsAdvancedSettingsMode, IsAdvancedSettingsMode, {.prefix = "Gtvbao", .temporal_section = "GTVBAO Temporal Accumulation", .temporal_enabled_tooltip = "Reprojects the previous frame's GTVBAO AO with the game motion (RTV4 target) and blends it in after validation (SVGF). Runs on Sora 1st, Sora 2nd and Kai only; off while Deferred Dispatch is On. Resets on camera cuts, frame gaps and parameter changes.", .temporal_enabled = &g_gtvbao_temporal_enabled, .full_res_denoise = &g_gtvbao_full_res_denoise, .history_weight = &g_gtvbao_history_weight, .depth_rejection = &g_gtvbao_depth_rejection, .normal_rejection = &g_gtvbao_normal_rejection, .spatial_section = "GTVBAO Spatial Filter", .spatial_enabled_tooltip = "Denoises the GTVBAO AO with the SVGF a-trous filter (depth, normal and AO edge stops). Off = no filter.", .spatial_enabled = &g_gtvbao_svgf_spatial_enabled, .iterations = &g_gtvbao_svgf_iterations, .luminance_edge_stop = &g_gtvbao_svgf_luminance_edge_stop, .depth_sigma = &g_gtvbao_svgf_depth_sigma, .normal_power = &g_gtvbao_svgf_normal_power, .half_res_iterations = &g_gtvbao_svgf_half_res_iterations, .history_length = &g_gtvbao_svgf_history_length, .radius_scale = &g_gtvbao_svgf_radius_scale, .half_res_radius_scale = &g_gtvbao_svgf_half_res_radius_scale, .default_temporal_enabled = 0.f, .default_full_res_denoise = 0.f, .default_history_weight = 0.8f, .default_history_length = 128.f, .default_depth_rejection = 0.200f, .default_normal_rejection = 0.f, .default_spatial_enabled = 1.f, .default_iterations = 1.f, .default_half_res_iterations = 1.f, .default_luminance_edge_stop = 16.f, .default_depth_sigma = 0.10f});
   falcom_world::AddSvgfRows(&settings, []() { return CortaoSelected() && IsAdvancedSettingsMode(); }, IsAdvancedSettingsMode,
       {.prefix = "Cortao", .temporal_section = "CORTAO Temporal Accumulation",
@@ -22058,15 +22277,11 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   if (lpv_reserved == nullptr) falcom_frame_queue::Restore();
   s_watchdogStop.store(true);
   if (s_watchdogThread.joinable()) s_watchdogThread.join();
+  SyncFeatureHooks(true);
   reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
   reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
   reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
-  reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::deep_profile::OnDraw);
-  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::deep_profile::OnDrawIndexed);
-  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
-      falcom_opt::deep_profile::OnDrawOrDispatchIndirect);
-  reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::deep_profile::OnDispatch);
 #ifdef FALCOM_TRACY_ENABLE
   reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::tracy_prof::OnBindPipeline);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::tracy_prof::OnDestroyPipeline);
@@ -22091,64 +22306,24 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::present>(OnPresent);
   reshade::unregister_event<reshade::addon_event::reshade_present>(falcom_framegen::passthrough::OnReShadePresent);
   reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(falcom_framegen::passthrough::OnReShadeOpenOverlay);
-  reshade::unregister_event<reshade::addon_event::map_buffer_region>(OnKaiHeroMapBuffer);
-  reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(OnKaiHeroUnmapBuffer);
-  reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(OnBindDescriptorTables);
-  reshade::unregister_event<reshade::addon_event::push_descriptors>(OnPushDescriptorsCapture);
   reshade::unregister_event<reshade::addon_event::reset_command_list>(ResetRtxdiSceneBinding);
   reshade::unregister_event<reshade::addon_event::destroy_command_list>(ResetRtxdiSceneBinding);
-  reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargetsRCAS);
   reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
   reshade::unregister_event<reshade::addon_event::destroy_resource_view>(OnDestroyResourceView);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipelineCapture);
-  reshade::unregister_event<reshade::addon_event::draw>(falcom_framegen::census::OnDraw);
-  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::census::OnDrawIndexed);
-  reshade::unregister_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
-  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
-  reshade::unregister_event<reshade::addon_event::draw>(falcom_extended_shadows::OnDraw);
-  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_extended_shadows::OnDrawIndexed);
-  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_extended_shadows::OnDrawOrDispatchIndirect);
   reshade::unregister_event<reshade::addon_event::present>(falcom_extended_shadows::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_extended_shadows::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_extended_shadows::OnDestroyDevice);
-  reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::OnDraw);
-  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
-  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(falcom_wrv::OnDrawOrDispatchIndirect);
-  reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
   reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
-  reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::timer::OnDraw);
-  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::timer::OnDrawIndexed);
-  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
-      falcom_opt::timer::OnDrawOrDispatchIndirect);
-  reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::timer::OnDispatch);
-  reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::timer::OnBindPipeline);
-  reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::shadow_raster::OnBindPipeline);
-  reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::shadow_raster::OnDraw);
-  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::shadow_raster::OnDrawIndexed);
-  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
-      falcom_opt::shadow_raster::OnDrawOrDispatchIndirect);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::lighting_spec::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::lighting_spec::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::timer::OnPresent);
-  reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::deep_profile::OnBindPipeline);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::deep_profile::OnDestroyPipeline);
-  reshade::unregister_event<reshade::addon_event::clear_render_target_view>(
-      falcom_opt::deep_profile::OnClearRenderTargetView);
-  reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(
-      falcom_opt::deep_profile::OnClearDepthStencilView);
-  reshade::unregister_event<reshade::addon_event::copy_resource>(falcom_opt::deep_profile::OnCopyResource);
-  reshade::unregister_event<reshade::addon_event::copy_texture_region>(
-      falcom_opt::deep_profile::OnCopyTextureRegion);
-  reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_opt::deep_profile::OnMapBufferRegion);
-  reshade::unregister_event<reshade::addon_event::update_buffer_region>(
-      falcom_opt::deep_profile::OnUpdateBufferRegion);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::deep_profile::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::deep_profile::OnDestroyDevice);
-  reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::vtable_filter::OnDraw);
-  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::vtable_filter::OnDrawIndexed);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::vtable_filter::OnPresent);
   reshade::unregister_event<reshade::addon_event::destroy_resource>(falcom_opt::vtable_filter::OnDestroyResource);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::vtable_filter::OnDestroyDevice);
@@ -22157,14 +22332,6 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::timer::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::OnDestroyDevice);
-  reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
-  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
-  if (IsKai()) {
-    reshade::unregister_event<reshade::addon_event::draw>(OnDrawKaiSsgiMiniRender);
-    reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexedKaiSsgiMiniRender);
-  }
-  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
-      falcom_wrv::backend::OnDrawOrDispatchIndirect);
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::backend::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::reshade_overlay>(OnWrvProfilerOverlay);
   // WRV M1.2: the loader lock is held here, so this only stops the capture worker and never joins one that is
@@ -22173,9 +22340,6 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   falcom_wrv::capture::OnDetach();
   falcom_opt::lighting_spec::OnDetach();
   falcom_opt::vtable_filter::OnDetach();
-  reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
-  reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
-  reshade::unregister_event<reshade::addon_event::update_buffer_region>(falcom_framegen::camera::OnUpdateBufferRegion);
   reshade::unregister_addon(h_module);
   falcom_world::Use(DLL_PROCESS_DETACH, IsSora2nd());
   falcom_ui::Use(DLL_PROCESS_DETACH, &settings);

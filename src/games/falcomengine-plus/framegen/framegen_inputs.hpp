@@ -232,9 +232,15 @@ inline void OnTonemapDraw(reshade::api::command_list* cmd_list, reshade::api::re
   auto* const native_context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());  // NOLINT(performance-no-int-to-ptr)
   if (native_context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
   renodx::utils::state::CommandListStateCache state_cache;
-  const reshade::api::resource_view target_view = renodx::utils::state::GetRenderTarget(cmd_list, 0u, &state_cache);
-  if (target_view.handle == 0u) return;
-  const reshade::api::resource target = device->get_resource_from_view(target_view);
+  ID3D11RenderTargetView* target_view = nullptr;
+  native_context->OMGetRenderTargets(1u, &target_view, nullptr);
+  if (target_view == nullptr) return;
+  ID3D11Resource* target_resource = nullptr;
+  target_view->GetResource(&target_resource);
+  target_view->Release();
+  if (target_resource == nullptr) return;
+  const reshade::api::resource target = {reinterpret_cast<uintptr_t>(target_resource)};
+  target_resource->Release();
   const uint32_t tonemap_hash =
       renodx::utils::state::GetCurrentShaderHash(cmd_list, reshade::api::pipeline_stage::pixel_shader, &state_cache);
   auto& state = passthrough::g_state;
@@ -267,16 +273,29 @@ inline void RecordDrawAfterTonemap(reshade::api::command_list* cmd_list, const p
   renodx::utils::state::CommandListStateCache state_cache;
   const uint32_t pixel_hash =
       renodx::utils::state::GetCurrentShaderHash(cmd_list, reshade::api::pipeline_stage::pixel_shader, &state_cache);
-  const reshade::api::resource_view target_view = renodx::utils::state::GetRenderTarget(cmd_list, 0u, &state_cache);
-  const reshade::api::resource_view source_view = renodx::utils::state::GetBoundResourceView(
-      cmd_list, reshade::api::shader_stage::pixel, reshade::api::descriptor_type::shader_resource_view, 0u, 0u, &state_cache);
   uint64_t target = 0u;
-  if (target_view.handle != 0u) {
-    target = device->get_resource_from_view(target_view).handle;
+  ID3D11RenderTargetView* target_view = nullptr;
+  native_context->OMGetRenderTargets(1u, &target_view, nullptr);
+  if (target_view != nullptr) {
+    ID3D11Resource* target_resource = nullptr;
+    target_view->GetResource(&target_resource);
+    target_view->Release();
+    if (target_resource != nullptr) {
+      target = reinterpret_cast<uint64_t>(target_resource);
+      target_resource->Release();
+    }
   }
   uint64_t source = 0u;
-  if (source_view.handle != 0u) {
-    source = device->get_resource_from_view(source_view).handle;
+  ID3D11ShaderResourceView* source_view = nullptr;
+  native_context->PSGetShaderResources(0u, 1u, &source_view);
+  if (source_view != nullptr) {
+    ID3D11Resource* source_resource = nullptr;
+    source_view->GetResource(&source_resource);
+    source_view->Release();
+    if (source_resource != nullptr) {
+      source = reinterpret_cast<uint64_t>(source_resource);
+      source_resource->Release();
+    }
   }
   auto& state = passthrough::g_state;
   const std::unique_lock lock(state.mutex);
