@@ -15,6 +15,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <MinHook.h>
+
 #include <include/reshade.hpp>
 
 #include "./opt_report.hpp"
@@ -130,8 +132,10 @@ inline std::vector<ID3D11Resource*> g_destroyed_queue;
 inline std::atomic<bool> g_has_destroyed{false};
 
 inline std::atomic<ID3D11DeviceContext*> g_immediate_ctx{nullptr};
-inline void** g_vtable = nullptr;
+inline std::vector<void*> g_hooked_targets;
 inline std::atomic<bool> g_hooks_installed{false};
+inline std::atomic<uint32_t> g_installed_hook_count{0u};
+inline std::atomic<uint64_t> g_ctx_rebound_count{0u};
 inline std::shared_mutex g_install_mutex;
 inline uint64_t g_seen_shadow_generation = 1u;
 
@@ -156,8 +160,14 @@ inline void InvalidateCbEntry(ID3D11Resource* resource) {
 }
 
 inline bool IsFilterActive(ID3D11DeviceContext* self) {
-  if (!g_enabled.load(std::memory_order_acquire)) return false;
-  if (self != g_immediate_ctx.load(std::memory_order_relaxed)) return false;
+  if (!g_enabled.load(std::memory_order_acquire) || self == nullptr) return false;
+  ID3D11DeviceContext* expected = g_immediate_ctx.load(std::memory_order_relaxed);
+  if (self != expected) {
+    if (self->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
+    g_immediate_ctx.store(self, std::memory_order_relaxed);
+    g_ctx_rebound_count.fetch_add(1u, std::memory_order_relaxed);
+    g_shadow.Reset();
+  }
   const uint64_t generation = g_shadow_generation.load(std::memory_order_acquire);
   if (g_seen_shadow_generation != generation) {
     g_seen_shadow_generation = generation;
@@ -679,44 +689,21 @@ inline bool TryReadCachedCb(ID3D11Buffer* buffer, void* out, std::size_t max_byt
 
 inline void UninstallHooks() {
   const std::unique_lock lock(g_install_mutex);
-  if (g_hooks_installed.load(std::memory_order_relaxed) && g_vtable != nullptr) {
-    DWORD old_protect = 0u;
-    if (VirtualProtect(g_vtable, 115u * sizeof(void*), PAGE_EXECUTE_READWRITE, &old_protect) != FALSE) {
-      g_vtable[7] = reinterpret_cast<void*>(g_orig.vs_set_constant_buffers);
-      g_vtable[8] = reinterpret_cast<void*>(g_orig.ps_set_shader_resources);
-      g_vtable[9] = reinterpret_cast<void*>(g_orig.ps_set_shader);
-      g_vtable[10] = reinterpret_cast<void*>(g_orig.ps_set_samplers);
-      g_vtable[11] = reinterpret_cast<void*>(g_orig.vs_set_shader);
-      g_vtable[14] = reinterpret_cast<void*>(g_orig.map);
-      g_vtable[16] = reinterpret_cast<void*>(g_orig.ps_set_constant_buffers);
-      g_vtable[17] = reinterpret_cast<void*>(g_orig.ia_set_input_layout);
-      g_vtable[18] = reinterpret_cast<void*>(g_orig.ia_set_vertex_buffers);
-      g_vtable[19] = reinterpret_cast<void*>(g_orig.ia_set_index_buffer);
-      g_vtable[24] = reinterpret_cast<void*>(g_orig.ia_set_primitive_topology);
-      g_vtable[25] = reinterpret_cast<void*>(g_orig.vs_set_shader_resources);
-      g_vtable[26] = reinterpret_cast<void*>(g_orig.vs_set_samplers);
-      g_vtable[33] = reinterpret_cast<void*>(g_orig.om_set_render_targets);
-      g_vtable[34] = reinterpret_cast<void*>(g_orig.om_set_render_targets_and_unordered_access_views);
-      g_vtable[35] = reinterpret_cast<void*>(g_orig.om_set_blend_state);
-      g_vtable[36] = reinterpret_cast<void*>(g_orig.om_set_depth_stencil_state);
-      g_vtable[43] = reinterpret_cast<void*>(g_orig.rs_set_state);
-      g_vtable[46] = reinterpret_cast<void*>(g_orig.copy_subresource_region);
-      g_vtable[47] = reinterpret_cast<void*>(g_orig.copy_resource);
-      g_vtable[48] = reinterpret_cast<void*>(g_orig.update_subresource);
-      g_vtable[58] = reinterpret_cast<void*>(g_orig.execute_command_list);
-      g_vtable[67] = reinterpret_cast<void*>(g_orig.cs_set_shader_resources);
-      g_vtable[68] = reinterpret_cast<void*>(g_orig.cs_set_unordered_access_views);
-      g_vtable[69] = reinterpret_cast<void*>(g_orig.cs_set_shader);
-      g_vtable[70] = reinterpret_cast<void*>(g_orig.cs_set_samplers);
-      g_vtable[71] = reinterpret_cast<void*>(g_orig.cs_set_constant_buffers);
-      g_vtable[110] = reinterpret_cast<void*>(g_orig.clear_state);
-      DWORD ignored = 0u;
-      VirtualProtect(g_vtable, 115u * sizeof(void*), old_protect, &ignored);
+  if (!g_hooked_targets.empty()) {
+    for (void* target : g_hooked_targets) {
+      MH_QueueDisableHook(target);
     }
+    MH_ApplyQueued();
+    for (void* target : g_hooked_targets) {
+      MH_RemoveHook(target);
+    }
+    g_hooked_targets.clear();
   }
+  // MinHook is process-wide and may be shared with other addon utilities; never call MH_Uninitialize here.
+  g_orig = OrigVtable{};
   g_immediate_ctx.store(nullptr, std::memory_order_release);
-  g_vtable = nullptr;
   g_hooks_installed.store(false, std::memory_order_release);
+  g_installed_hook_count.store(0u, std::memory_order_relaxed);
   g_shadow.Reset();
   g_cb_cache.clear();
   {
@@ -764,69 +751,112 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
           if (!g_hooks_installed.load(std::memory_order_relaxed)) {
             void** vtable = *reinterpret_cast<void***>(context);
             if (vtable != nullptr) {
-              DWORD old_protect = 0u;
-              if (VirtualProtect(vtable, 115u * sizeof(void*), PAGE_EXECUTE_READWRITE, &old_protect) != FALSE) {
-                g_orig.vs_set_constant_buffers = reinterpret_cast<SetConstantBuffersFn>(vtable[7]);
-                g_orig.ps_set_shader_resources = reinterpret_cast<SetShaderResourcesFn>(vtable[8]);
-                g_orig.ps_set_shader = reinterpret_cast<SetPixelShaderFn>(vtable[9]);
-                g_orig.ps_set_samplers = reinterpret_cast<SetSamplersFn>(vtable[10]);
-                g_orig.vs_set_shader = reinterpret_cast<SetVertexShaderFn>(vtable[11]);
-                g_orig.map = reinterpret_cast<MapFn>(vtable[14]);
-                g_orig.ps_set_constant_buffers = reinterpret_cast<SetConstantBuffersFn>(vtable[16]);
-                g_orig.ia_set_input_layout = reinterpret_cast<SetInputLayoutFn>(vtable[17]);
-                g_orig.ia_set_vertex_buffers = reinterpret_cast<SetVertexBuffersFn>(vtable[18]);
-                g_orig.ia_set_index_buffer = reinterpret_cast<SetIndexBufferFn>(vtable[19]);
-                g_orig.ia_set_primitive_topology = reinterpret_cast<SetPrimitiveTopologyFn>(vtable[24]);
-                g_orig.vs_set_shader_resources = reinterpret_cast<SetShaderResourcesFn>(vtable[25]);
-                g_orig.vs_set_samplers = reinterpret_cast<SetSamplersFn>(vtable[26]);
-                g_orig.om_set_render_targets = reinterpret_cast<OMSetRenderTargetsFn>(vtable[33]);
-                g_orig.om_set_render_targets_and_unordered_access_views =
-                    reinterpret_cast<OMSetRenderTargetsAndUnorderedAccessViewsFn>(vtable[34]);
-                g_orig.om_set_blend_state = reinterpret_cast<OMSetBlendStateFn>(vtable[35]);
-                g_orig.om_set_depth_stencil_state = reinterpret_cast<OMSetDepthStencilStateFn>(vtable[36]);
-                g_orig.rs_set_state = reinterpret_cast<RSSetStateFn>(vtable[43]);
-                g_orig.copy_subresource_region = reinterpret_cast<CopySubresourceRegionFn>(vtable[46]);
-                g_orig.copy_resource = reinterpret_cast<CopyResourceFn>(vtable[47]);
-                g_orig.update_subresource = reinterpret_cast<UpdateSubresourceFn>(vtable[48]);
-                g_orig.execute_command_list = reinterpret_cast<ExecuteCommandListFn>(vtable[58]);
-                g_orig.cs_set_shader_resources = reinterpret_cast<SetShaderResourcesFn>(vtable[67]);
-                g_orig.cs_set_unordered_access_views = reinterpret_cast<CSUnorderedAccessViewsFn>(vtable[68]);
-                g_orig.cs_set_shader = reinterpret_cast<SetComputeShaderFn>(vtable[69]);
-                g_orig.cs_set_samplers = reinterpret_cast<SetSamplersFn>(vtable[70]);
-                g_orig.cs_set_constant_buffers = reinterpret_cast<SetConstantBuffersFn>(vtable[71]);
-                g_orig.clear_state = reinterpret_cast<ClearStateFn>(vtable[110]);
-                vtable[7] = reinterpret_cast<void*>(&Hook_VSSetConstantBuffers);
-                vtable[8] = reinterpret_cast<void*>(&Hook_PSSetShaderResources);
-                vtable[9] = reinterpret_cast<void*>(&Hook_PSSetShader);
-                vtable[10] = reinterpret_cast<void*>(&Hook_PSSetSamplers);
-                vtable[11] = reinterpret_cast<void*>(&Hook_VSSetShader);
-                vtable[14] = reinterpret_cast<void*>(&Hook_Map);
-                vtable[16] = reinterpret_cast<void*>(&Hook_PSSetConstantBuffers);
-                vtable[17] = reinterpret_cast<void*>(&Hook_IASetInputLayout);
-                vtable[18] = reinterpret_cast<void*>(&Hook_IASetVertexBuffers);
-                vtable[19] = reinterpret_cast<void*>(&Hook_IASetIndexBuffer);
-                vtable[24] = reinterpret_cast<void*>(&Hook_IASetPrimitiveTopology);
-                vtable[25] = reinterpret_cast<void*>(&Hook_VSSetShaderResources);
-                vtable[26] = reinterpret_cast<void*>(&Hook_VSSetSamplers);
-                vtable[33] = reinterpret_cast<void*>(&Hook_OMSetRenderTargets);
-                vtable[34] = reinterpret_cast<void*>(&Hook_OMSetRenderTargetsAndUnorderedAccessViews);
-                vtable[35] = reinterpret_cast<void*>(&Hook_OMSetBlendState);
-                vtable[36] = reinterpret_cast<void*>(&Hook_OMSetDepthStencilState);
-                vtable[43] = reinterpret_cast<void*>(&Hook_RSSetState);
-                vtable[46] = reinterpret_cast<void*>(&Hook_CopySubresourceRegion);
-                vtable[47] = reinterpret_cast<void*>(&Hook_CopyResource);
-                vtable[48] = reinterpret_cast<void*>(&Hook_UpdateSubresource);
-                vtable[58] = reinterpret_cast<void*>(&Hook_ExecuteCommandList);
-                vtable[67] = reinterpret_cast<void*>(&Hook_CSSetShaderResources);
-                vtable[68] = reinterpret_cast<void*>(&Hook_CSSetUnorderedAccessViews);
-                vtable[69] = reinterpret_cast<void*>(&Hook_CSSetShader);
-                vtable[70] = reinterpret_cast<void*>(&Hook_CSSetSamplers);
-                vtable[71] = reinterpret_cast<void*>(&Hook_CSSetConstantBuffers);
-                vtable[110] = reinterpret_cast<void*>(&Hook_ClearState);
-                DWORD ignored = 0u;
-                VirtualProtect(vtable, 115u * sizeof(void*), old_protect, &ignored);
+              const MH_STATUS init_status = MH_Initialize();
+              if (init_status == MH_OK || init_status == MH_ERROR_ALREADY_INITIALIZED) {
+                struct HookSpec {
+                  uint32_t slot = 0u;
+                  void* hook = nullptr;
+                  void** original = nullptr;
+                };
+                const HookSpec hook_specs[] = {
+                    {.slot = 7u,
+                     .hook = reinterpret_cast<void*>(&Hook_VSSetConstantBuffers),
+                     .original = reinterpret_cast<void**>(&g_orig.vs_set_constant_buffers)},
+                    {.slot = 8u,
+                     .hook = reinterpret_cast<void*>(&Hook_PSSetShaderResources),
+                     .original = reinterpret_cast<void**>(&g_orig.ps_set_shader_resources)},
+                    {.slot = 9u,
+                     .hook = reinterpret_cast<void*>(&Hook_PSSetShader),
+                     .original = reinterpret_cast<void**>(&g_orig.ps_set_shader)},
+                    {.slot = 10u,
+                     .hook = reinterpret_cast<void*>(&Hook_PSSetSamplers),
+                     .original = reinterpret_cast<void**>(&g_orig.ps_set_samplers)},
+                    {.slot = 11u,
+                     .hook = reinterpret_cast<void*>(&Hook_VSSetShader),
+                     .original = reinterpret_cast<void**>(&g_orig.vs_set_shader)},
+                    {.slot = 14u,
+                     .hook = reinterpret_cast<void*>(&Hook_Map),
+                     .original = reinterpret_cast<void**>(&g_orig.map)},
+                    {.slot = 16u,
+                     .hook = reinterpret_cast<void*>(&Hook_PSSetConstantBuffers),
+                     .original = reinterpret_cast<void**>(&g_orig.ps_set_constant_buffers)},
+                    {.slot = 17u,
+                     .hook = reinterpret_cast<void*>(&Hook_IASetInputLayout),
+                     .original = reinterpret_cast<void**>(&g_orig.ia_set_input_layout)},
+                    {.slot = 18u,
+                     .hook = reinterpret_cast<void*>(&Hook_IASetVertexBuffers),
+                     .original = reinterpret_cast<void**>(&g_orig.ia_set_vertex_buffers)},
+                    {.slot = 19u,
+                     .hook = reinterpret_cast<void*>(&Hook_IASetIndexBuffer),
+                     .original = reinterpret_cast<void**>(&g_orig.ia_set_index_buffer)},
+                    {.slot = 24u,
+                     .hook = reinterpret_cast<void*>(&Hook_IASetPrimitiveTopology),
+                     .original = reinterpret_cast<void**>(&g_orig.ia_set_primitive_topology)},
+                    {.slot = 25u,
+                     .hook = reinterpret_cast<void*>(&Hook_VSSetShaderResources),
+                     .original = reinterpret_cast<void**>(&g_orig.vs_set_shader_resources)},
+                    {.slot = 26u,
+                     .hook = reinterpret_cast<void*>(&Hook_VSSetSamplers),
+                     .original = reinterpret_cast<void**>(&g_orig.vs_set_samplers)},
+                    {.slot = 33u,
+                     .hook = reinterpret_cast<void*>(&Hook_OMSetRenderTargets),
+                     .original = reinterpret_cast<void**>(&g_orig.om_set_render_targets)},
+                    {.slot = 34u,
+                     .hook = reinterpret_cast<void*>(&Hook_OMSetRenderTargetsAndUnorderedAccessViews),
+                     .original =
+                         reinterpret_cast<void**>(&g_orig.om_set_render_targets_and_unordered_access_views)},
+                    {.slot = 35u,
+                     .hook = reinterpret_cast<void*>(&Hook_OMSetBlendState),
+                     .original = reinterpret_cast<void**>(&g_orig.om_set_blend_state)},
+                    {.slot = 36u,
+                     .hook = reinterpret_cast<void*>(&Hook_OMSetDepthStencilState),
+                     .original = reinterpret_cast<void**>(&g_orig.om_set_depth_stencil_state)},
+                    {.slot = 43u,
+                     .hook = reinterpret_cast<void*>(&Hook_RSSetState),
+                     .original = reinterpret_cast<void**>(&g_orig.rs_set_state)},
+                    {.slot = 46u,
+                     .hook = reinterpret_cast<void*>(&Hook_CopySubresourceRegion),
+                     .original = reinterpret_cast<void**>(&g_orig.copy_subresource_region)},
+                    {.slot = 47u,
+                     .hook = reinterpret_cast<void*>(&Hook_CopyResource),
+                     .original = reinterpret_cast<void**>(&g_orig.copy_resource)},
+                    {.slot = 48u,
+                     .hook = reinterpret_cast<void*>(&Hook_UpdateSubresource),
+                     .original = reinterpret_cast<void**>(&g_orig.update_subresource)},
+                    {.slot = 58u,
+                     .hook = reinterpret_cast<void*>(&Hook_ExecuteCommandList),
+                     .original = reinterpret_cast<void**>(&g_orig.execute_command_list)},
+                    {.slot = 67u,
+                     .hook = reinterpret_cast<void*>(&Hook_CSSetShaderResources),
+                     .original = reinterpret_cast<void**>(&g_orig.cs_set_shader_resources)},
+                    {.slot = 68u,
+                     .hook = reinterpret_cast<void*>(&Hook_CSSetUnorderedAccessViews),
+                     .original = reinterpret_cast<void**>(&g_orig.cs_set_unordered_access_views)},
+                    {.slot = 69u,
+                     .hook = reinterpret_cast<void*>(&Hook_CSSetShader),
+                     .original = reinterpret_cast<void**>(&g_orig.cs_set_shader)},
+                    {.slot = 70u,
+                     .hook = reinterpret_cast<void*>(&Hook_CSSetSamplers),
+                     .original = reinterpret_cast<void**>(&g_orig.cs_set_samplers)},
+                    {.slot = 71u,
+                     .hook = reinterpret_cast<void*>(&Hook_CSSetConstantBuffers),
+                     .original = reinterpret_cast<void**>(&g_orig.cs_set_constant_buffers)},
+                    {.slot = 110u,
+                     .hook = reinterpret_cast<void*>(&Hook_ClearState),
+                     .original = reinterpret_cast<void**>(&g_orig.clear_state)},
+                };
+                g_hooked_targets.clear();
+                for (const HookSpec& spec : hook_specs) {
+                  void* target = vtable[spec.slot];
+                  if (target == nullptr) continue;
+                  if (MH_CreateHook(target, spec.hook, spec.original) != MH_OK) continue;
+                  g_hooked_targets.push_back(target);
+                  MH_QueueEnableHook(target);
+                }
+                MH_ApplyQueued();
+                g_installed_hook_count.store(static_cast<uint32_t>(g_hooked_targets.size()),
+                                             std::memory_order_relaxed);
                 g_immediate_ctx.store(context, std::memory_order_release);
-                g_vtable = vtable;
                 g_seen_shadow_generation = g_shadow_generation.load(std::memory_order_acquire);
                 g_shadow.Reset();
                 g_cb_cache.clear();
@@ -867,13 +897,14 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
                                       + total.smp_elided + total.ia_elided;
   const std::string section = std::format(
       "[vtable_filter]\n"
-      "vtable_filter: {} | hooks={} | last_frame: shader={}/{} state={}/{} srv={}/{} cbv={}/{} smp={}/{} ia={}/{} "
-      "cb_upd={}/{} | total_elided: binds={} cb_upd={}",
+      "vtable_filter: {} | hooks={}({}/28) | rebound={} | last_frame: shader={}/{} state={}/{} srv={}/{} cbv={}/{} "
+      "smp={}/{} ia={}/{} cb_upd={}/{} | total_elided: binds={} cb_upd={}",
       (g_enabled.load(std::memory_order_relaxed) ? "on" : "off"),
-      (g_hooks_installed.load(std::memory_order_relaxed) ? "installed" : "uninstalled"), last.shader_elided,
-      last.shader_total, last.state_elided, last.state_total, last.srv_elided, last.srv_total, last.cbv_elided,
-      last.cbv_total, last.smp_elided, last.smp_total, last.ia_elided, last.ia_total, last.cb_upd_elided,
-      last.cb_upd_total, binds_elided_total, total.cb_upd_elided);
+      (g_hooks_installed.load(std::memory_order_relaxed) ? "installed" : "uninstalled"),
+      g_installed_hook_count.load(std::memory_order_relaxed), g_ctx_rebound_count.load(std::memory_order_relaxed),
+      last.shader_elided, last.shader_total, last.state_elided, last.state_total, last.srv_elided, last.srv_total,
+      last.cbv_elided, last.cbv_total, last.smp_elided, last.smp_total, last.ia_elided, last.ia_total,
+      last.cb_upd_elided, last.cb_upd_total, binds_elided_total, total.cb_upd_elided);
   const std::unique_lock lock(falcom_opt::g_opt_snapshot.mutex);
   falcom_opt::g_opt_snapshot.vtable_filter_section = section;
 }

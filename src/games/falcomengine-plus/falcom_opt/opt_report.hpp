@@ -26,13 +26,9 @@ struct OptDiagSnapshot {
   uint64_t frames_observed = 0u;
   std::string status = "idle";
   std::string timer_section;
-  std::string hw_copies_section;
   std::string shadow_opt_section;
   std::string lighting_spec_section;
-  std::string gbuffer_opt_section;
-  std::string shadow_cache_section;
   std::string state_cache_section;
-  std::string rt_alias_section;
   std::string vtable_filter_section;
 };
 
@@ -47,26 +43,18 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
   uint64_t frames_observed = 0u;
   std::string status;
   std::string timer_section;
-  std::string hw_copies_section;
   std::string shadow_opt_section;
   std::string lighting_spec_section;
-  std::string gbuffer_opt_section;
-  std::string shadow_cache_section;
   std::string state_cache_section;
-  std::string rt_alias_section;
   std::string vtable_filter_section;
   {
     const std::shared_lock lock(g_opt_snapshot.mutex);
     frames_observed = g_opt_snapshot.frames_observed;
     status = g_opt_snapshot.status;
     timer_section = g_opt_snapshot.timer_section;
-    hw_copies_section = g_opt_snapshot.hw_copies_section;
     shadow_opt_section = g_opt_snapshot.shadow_opt_section;
     lighting_spec_section = g_opt_snapshot.lighting_spec_section;
-    gbuffer_opt_section = g_opt_snapshot.gbuffer_opt_section;
-    shadow_cache_section = g_opt_snapshot.shadow_cache_section;
     state_cache_section = g_opt_snapshot.state_cache_section;
-    rt_alias_section = g_opt_snapshot.rt_alias_section;
     vtable_filter_section = g_opt_snapshot.vtable_filter_section;
   }
   std::string report = std::format(
@@ -83,13 +71,9 @@ inline bool CopyReportToClipboard(std::string_view game_tag) {
     if (report.back() != '\n') report += '\n';
   };
   append_section(timer_section);
-  append_section(hw_copies_section);
   append_section(shadow_opt_section);
   append_section(lighting_spec_section);
-  append_section(gbuffer_opt_section);
-  append_section(shadow_cache_section);
   append_section(state_cache_section);
-  append_section(rt_alias_section);
   append_section(vtable_filter_section);
   bool copied = false;
   if (OpenClipboard(nullptr) != FALSE) {
