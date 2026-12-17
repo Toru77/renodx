@@ -63,10 +63,10 @@ All confirmed symbols are stored in `E:\Falcom Engine Slop Fix\Tracy\scripts\rev
 
 | Shipped Module | Status | Verified Impact Across Kai / Sora 2nd / Sora 1st |
 |---|---|---|
-| `opt_d3d11_vtable_filter.hpp` (M12+M13.1) | **SHIPPED — BIG WIN** | Hooks all 28 immediate-context D3D11 methods via MinHook on first `OnDraw`. Elides **`11,141` calls/f** in Sora 2nd (**`9.61 → 7.40 ms` / `+30%` FPS!**), **`7,650` calls/f** in Kai (`99.2%` of `UpdateSubresource` CBs identical!), **`8,270` calls/f** in Sora 1st. Also feeds live lock-free CB shadow to Rank #2. |
+| `opt_d3d11_vtable_filter.hpp` (M12+M13.1) | **SHIPPED — BIG WIN** | Hooks all 28 immediate-context D3D11 methods via MinHook on first `OnDraw`. Elides **`11,141` calls/f** in Sora 2nd (**`9.61 → 7.40 ms` / `+30%` FPS!**), **`7,650` calls/f** in Kai (`99.2%` of `UpdateSubresource` CBs identical!), **`8,270` calls/f** in Sora 1st. Keeps the M16 512-slot flat open-addressed CB cache for `UpdateSubresource` CB deduplication. |
 | `opt_shadow_raster.hpp` | **SHIPPED — KEEP** | Clean zero-regression GPU win (`ps_nulled`: `220` Kai, `210` Sora 2nd, `65` Sora 1st) on `4096²` shadow passes. |
-| `opt_lighting_spec.hpp` | **SHIPPED — KEEP** | Proven **`-18.5%` GPU** (`1.92 → 1.56–1.68 ms`, `dcl_temps 53 → 26`) on Kai `PS 0x430ED091`, zero visual regression. |
-| `opt_shader_spec.hpp` (M14) | **SHIPPED — NEEDS `Map(DISCARD)` CB SHADOW** | Hashless DXBC dead-branch pruner + temp compactor (`templates=19` in Kai), currently `hits=0` because it only reads `UpdateSubresource` CBs and misses `Map(WRITE_DISCARD)` dynamic CBs. |
+| `opt_lighting_spec.hpp` | **SHIPPED — KEEP** | Proven **`-18.5%` GPU** (`1.92 → 1.56–1.68 ms`, `dcl_temps 53 → 26`) on Kai `PS 0x430ED091`, zero visual regression. M16/M17 isolation: `PS 0x430ED091` drops `-1.51 ms` (`3.33 → 1.82 ms`) and `1% low` improves `+10–13 FPS`, while in CPU-adjacent DLSS-OFF tests the GPU starves mid-frame (moving bubble across `gbuffer_world` / `shadows` / `CS 0xF81B3709`). |
+| `opt_shader_spec.hpp` (M14) | **REMOVED (M17)** | M16 unlocked it cleanly (`uncached=0`, `dyn_cb=3`, `45,051` dynamic CBs shadowed), proving Falcom compiles heavy shaders as static `.fxo` permutations: only `2` draws/f hit (`ready=2`, `temps_saved=0`, `insts_pruned=244`) while its 8 per-draw/bind hooks cost `+0.20 ms` CPU (`111.3 → 109.0 FPS`). Removed in M17; the 512-slot flat open-addressed CB cache stays in `opt_d3d11_vtable_filter.hpp`. |
 
 ---
 
@@ -81,10 +81,8 @@ All confirmed symbols are stored in `E:\Falcom Engine Slop Fix\Tracy\scripts\rev
   4. **Phase 2 (Disocclusion Recovery):** Re-test `Phase2_OccludedList` against current-frame `ViewProj` + current-frame Hi-Z and replay recorded `GBUFFER_WORLD` indirect draws with `Phase2_IndirectArgsBuf` (`0`-instance draws are `< 1 µs` GPU no-ops; **0% pop-in even on 180° camera snaps!**).
 - **Estimated Win:** **`-0.8 to -1.5 ms/f` GPU** (eliminating 40–60% of occluded static world geometry). **Risk:** Medium.
 
-### Priority #2 — Extend `opt_shader_spec.hpp` to `Map(WRITE_DISCARD)` Dynamic CBs
-- **Target:** Heavy GPU `PS` & `CS` passes using dynamic `Map(WRITE_DISCARD)` CBs (`PS 0xCA3D8596` `0.76 ms`, `CS 0xCC4E26E7` / `0x7711E67F`, `PS GBUFFER`, and Kai's `3.93 ms` post/SSR chain).
-- **Mechanism:** Shadow small `Map(WRITE_DISCARD)` CBs in `opt_d3d11_vtable_filter.hpp` (`Hook_Map`/`Hook_Unmap` on CBs only — cached RAM copy, never WC readback) so `opt_shader_spec.hpp` observes live CB flags on dynamic CBs too.
-- **Estimated Win:** **`-0.4 to -1.2 ms/f` GPU** across all 3 games. **Risk:** Low–Medium.
+### Priority #2 (Closed — M16/M17) — `Map(WRITE_DISCARD)` Dynamic CB Shadowing
+- **Outcome:** M16 implemented targeted `Map(WRITE_DISCARD)`/`Unmap` CB shadowing and the 512-slot flat CB cache, proving Falcom compiles heavy shaders as static `.fxo` permutations (`ready=2`, `temps_saved=0`, `insts_pruned=244`, `+0.20 ms` hook overhead). M17 removed `opt_shader_spec.hpp` and its exclusive dynamic-CB watch/`Unmap` path while keeping the flat CB cache in `opt_d3d11_vtable_filter.hpp`.
 
 ### Priority #3 (Optional CPU Bonus) — Above-ReShade `vtable_filter` + `fdk::Matrix4::Transpose` SSE2
 - Only matters when CPU-bound (e.g. non-DLSS4.5 or lower res); `fdk::Matrix4::Transpose` SSE2 saves `~1.0–3.0%` MT CPU bit-identically.

@@ -66,7 +66,6 @@
 #include "./customshaders/wrv/wrv_capture.hpp"  // WRV M1.2: non-blocking debug-view screenshot capture
 #include "./falcom_opt/opt_report.hpp"
 #include "./falcom_opt/opt_d3d11_vtable_filter.hpp"
-#include "./falcom_opt/opt_shader_spec.hpp"
 #include "./falcom_opt/opt_timer.hpp"
 #include "./falcom_opt/opt_shadow_raster.hpp"
 #include "./falcom_opt/opt_lighting_spec.hpp"
@@ -18007,15 +18006,6 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
       falcom_opt::deep_profile::OnDrawOrDispatchIndirect);
   reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::deep_profile::OnDispatch);
-  reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::shader_spec::OnBindPipeline);
-  reshade::register_event<reshade::addon_event::draw>(falcom_opt::shader_spec::OnDraw);
-  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_opt::shader_spec::OnDrawIndexed);
-  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
-      falcom_opt::shader_spec::OnDrawOrDispatchIndirect);
-  reshade::register_event<reshade::addon_event::dispatch>(falcom_opt::shader_spec::OnDispatch);
-  reshade::register_event<reshade::addon_event::present>(falcom_opt::shader_spec::OnPresent);
-  reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shader_spec::OnDestroyPipeline);
-  reshade::register_event<reshade::addon_event::destroy_device>(falcom_opt::shader_spec::OnDestroyDevice);
 #ifdef FALCOM_TRACY_ENABLE
   falcom_opt::tracy_prof::OnAttach();
   reshade::register_event<reshade::addon_event::bind_pipeline>(falcom_opt::tracy_prof::OnBindPipeline);
@@ -19558,18 +19548,6 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
                  "them at runtime; a compiling or disabled variant falls back to the full shader.",
       .labels = {"Off", "On"},
       .on_change = []() { falcom_opt::lighting_spec::SyncEnabled(); },
-  });
-  settings.push_back(new renodx::utils::settings::Setting{
-      .key = "OptShaderSpec",
-      .binding = &falcom_opt::shader_spec::g_enabled_setting,
-      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-      .default_value = 1.f,
-      .label = "Universal Shader Specialization",
-      .section = "Optimizations",
-      .tooltip = "Hashless runtime DXBC dead-branch pruning and temp compaction for heavy PS/CS ubershaders, with "
-                 "exact CB value matching and zero visual difference.",
-      .labels = {"Off", "On"},
-      .on_change = []() { falcom_opt::shader_spec::SyncEnabled(); },
   });
   settings.push_back(new renodx::utils::settings::Setting{
       .key = "OptVtableFilter",
@@ -22061,7 +22039,6 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::shadow_raster::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::timer::OnInitPipeline);
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::deep_profile::OnInitPipeline);
-  renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::shader_spec::OnInitPipeline);
 #ifdef FALCOM_TRACY_ENABLE
   renodx::utils::pipeline::RegisterOnInitCallback(falcom_opt::tracy_prof::OnInitPipeline);
 #endif
@@ -22090,15 +22067,6 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
       falcom_opt::deep_profile::OnDrawOrDispatchIndirect);
   reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::deep_profile::OnDispatch);
-  reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::shader_spec::OnBindPipeline);
-  reshade::unregister_event<reshade::addon_event::draw>(falcom_opt::shader_spec::OnDraw);
-  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_opt::shader_spec::OnDrawIndexed);
-  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
-      falcom_opt::shader_spec::OnDrawOrDispatchIndirect);
-  reshade::unregister_event<reshade::addon_event::dispatch>(falcom_opt::shader_spec::OnDispatch);
-  reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shader_spec::OnPresent);
-  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shader_spec::OnDestroyPipeline);
-  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_opt::shader_spec::OnDestroyDevice);
 #ifdef FALCOM_TRACY_ENABLE
   reshade::unregister_event<reshade::addon_event::bind_pipeline>(falcom_opt::tracy_prof::OnBindPipeline);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::tracy_prof::OnDestroyPipeline);
@@ -22204,7 +22172,6 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   // run: a detached worker finishes its queue and exits on its own.
   falcom_wrv::capture::OnDetach();
   falcom_opt::lighting_spec::OnDetach();
-  falcom_opt::shader_spec::OnDetach();
   falcom_opt::vtable_filter::OnDetach();
   reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_framegen::camera::OnMapBufferRegion);
   reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(falcom_framegen::camera::OnUnmapBufferRegion);
@@ -22218,7 +22185,6 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::shadow_raster::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::timer::OnInitPipeline);
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::deep_profile::OnInitPipeline);
-  renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::shader_spec::OnInitPipeline);
 #ifdef FALCOM_TRACY_ENABLE
   renodx::utils::pipeline::UnregisterOnInitCallback(falcom_opt::tracy_prof::OnInitPipeline);
 #endif
