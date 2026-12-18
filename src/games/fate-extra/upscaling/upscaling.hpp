@@ -20,6 +20,7 @@
 #include "../../../utils/log.hpp"
 #include "../../../utils/state.hpp"
 #include "../options.hpp"
+#include "../streamline.hpp"
 #include "./fsr.hpp"
 
 namespace fate_extra::upscaling {
@@ -338,7 +339,8 @@ inline void OnTaauDispatched(command_list* list) {
   list->dispatch((render_width + 7) / 8, (render_height + 7) / 8, 1);
   list->barrier(state.motion, write, read);
   list->barrier(state.scene_depth, write, read);
-  if (options::upscaler == static_cast<float>(options::Upscaler::FSR)) {
+  if (options::upscaler == static_cast<float>(options::Upscaler::FSR)
+      || options::upscaler == static_cast<float>(options::Upscaler::DLSS)) {
     const auto native = [](resource value) { return reinterpret_cast<ID3D12Resource*>(value.handle); };
     const EvaluateInputs evaluate_inputs = {
         .color = native(color),
@@ -356,10 +358,13 @@ inline void OnTaauDispatched(command_list* list) {
         .camera_fov_vertical = camera_fov_vertical,
         .reset = camera_cut || state.last_upscaled_frame + 1 != frame_index,
     };
-    const bool ok = fsr::Evaluate(
-        reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native()),
-        reinterpret_cast<ID3D12Device*>(dev->get_native()),
-        evaluate_inputs);
+    auto* native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
+    bool ok = false;
+    if (options::upscaler == static_cast<float>(options::Upscaler::FSR)) {
+      ok = fsr::Evaluate(native_list, reinterpret_cast<ID3D12Device*>(dev->get_native()), evaluate_inputs);
+    } else if (options::upscaler == static_cast<float>(options::Upscaler::DLSS)) {
+      ok = streamline::EvaluateDlss(native_list, static_cast<uint32_t>(frame_index), evaluate_inputs);
+    }
     list->bind_descriptor_tables(shader_stage::compute, state.layout, 0, 0, nullptr);
     if (ok) {
       list->barrier(state.upscaled, write, read);

@@ -15,6 +15,7 @@
 #include "../../utils/settings.hpp"
 #include "../../utils/state.hpp"
 #include "./options.hpp"
+#include "./streamline.hpp"
 #include "./upscaling/upscaling.hpp"
 
 namespace {
@@ -79,6 +80,22 @@ void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("FrameGeneration", 0.f);
 }
 
+void OnInitDevice(reshade::api::device* device) {
+  if (device->get_api() != reshade::api::device_api::d3d12) return;
+  if (fate_extra::streamline::Initialize(device)) return;
+  auto* upscaler = renodx::utils::settings::FindSetting("Upscaler");
+  if (upscaler != nullptr && upscaler->labels.back() == "DLSS") upscaler->labels.pop_back();
+  if (options::upscaler == static_cast<float>(options::Upscaler::DLSS)) {
+    renodx::utils::settings::UpdateSetting("Upscaler", static_cast<float>(options::Upscaler::TAAU));
+  }
+}
+
+void OnDestroyDevice(reshade::api::device* device) {
+  if (device == fate_extra::streamline::state.device) {
+    fate_extra::streamline::Shutdown();
+  }
+}
+
 }  // namespace
 
 extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX Fate/EXTRA Record";
@@ -91,16 +108,20 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::settings::global_name = "renodx-fate-extra";
       renodx::utils::settings::use_presets = false;
       renodx::utils::state::use_snapshot = true;
+      reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
       reshade::register_event<reshade::addon_event::execute_command_list>(fate_extra::upscaling::OnExecute);
       reshade::register_event<reshade::addon_event::destroy_command_queue>(fate_extra::upscaling::OnDestroyQueue);
       reshade::register_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::upscaling::Destroy);
+      reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       break;
     case DLL_PROCESS_DETACH:
+      reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
       reshade::unregister_event<reshade::addon_event::execute_command_list>(fate_extra::upscaling::OnExecute);
       reshade::unregister_event<reshade::addon_event::destroy_command_queue>(fate_extra::upscaling::OnDestroyQueue);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::upscaling::Destroy);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       fate_extra::upscaling::Destroy(nullptr);
       reshade::unregister_addon(h_module);
       break;
