@@ -15,6 +15,7 @@
 #include <shared_mutex>
 #include <span>
 
+#include <embed/upscaling_box.h>
 #include <embed/upscaling_compose.h>
 #include <embed/upscaling_inputs.h>
 #include <include/reshade.hpp>
@@ -58,6 +59,7 @@ inline std::optional<FrameInputs> frame_inputs;
 struct FrameBindings {
   descriptor_table inputs = {};
   descriptor_table compose = {};
+  descriptor_table box = {};
   resource_view output_uav = {};
   uint64_t retire = 0u;
 };
@@ -75,24 +77,39 @@ struct ComposeParameters {
   float strength = 0.f;
   float jitter_x = 0.f;
   float jitter_y = 0.f;
+  float stability = 0.f;
+};
+
+struct BoxParameters {
+  float jitter_x = 0.f;
+  float jitter_y = 0.f;
+  float stability = 0.f;
+  uint32_t history_valid = 0u;
 };
 
 struct Recording {
   device* owner = nullptr;
   pipeline_layout layout = {};
   pipeline_layout compose_layout = {};
+  pipeline_layout box_layout = {};
   pipeline prepare = {};
   pipeline compose = {};
+  pipeline box = {};
   resource motion = {}, scene_depth = {}, upscaled = {};
   resource mask = {};
   std::array<resource, 2> classes = {};
+  std::array<resource, 2> box_min = {}, box_max = {};
   resource_view motion_uav = {}, depth_uav = {}, upscaled_uav = {}, upscaled_srv = {};
+  resource_view motion_srv = {}, depth_srv = {};
   resource_view mask_uav = {};
   std::array<resource_view, 2> classes_uav = {};
   std::array<resource_view, 2> classes_srv = {};
+  std::array<resource_view, 2> box_min_uav = {}, box_max_uav = {};
+  std::array<resource_view, 2> box_min_srv = {}, box_max_srv = {};
   uint32_t width = 0, height = 0;
   uint32_t output_width = 0, output_height = 0;
   uint64_t last_upscaled_frame = UINT64_MAX;
+  uint64_t last_box_frame = UINT64_MAX;
   uint64_t last_observed_frame = UINT64_MAX;
   uint32_t class_index = 0u;
   std::array<FrameBindings, 3> bindings = {};
@@ -117,7 +134,23 @@ struct Recording {
       if (view.handle) owner->destroy_resource_view(view);
       view = {};
     }
-    for (auto* view : {&motion_uav, &depth_uav, &upscaled_uav, &upscaled_srv}) {
+    for (auto& view : box_min_uav) {
+      if (view.handle) owner->destroy_resource_view(view);
+      view = {};
+    }
+    for (auto& view : box_max_uav) {
+      if (view.handle) owner->destroy_resource_view(view);
+      view = {};
+    }
+    for (auto& view : box_min_srv) {
+      if (view.handle) owner->destroy_resource_view(view);
+      view = {};
+    }
+    for (auto& view : box_max_srv) {
+      if (view.handle) owner->destroy_resource_view(view);
+      view = {};
+    }
+    for (auto* view : {&motion_uav, &depth_uav, &upscaled_uav, &upscaled_srv, &motion_srv, &depth_srv}) {
       if (view->handle) owner->destroy_resource_view(*view);
       *view = {};
     }
@@ -126,6 +159,14 @@ struct Recording {
       *texture = {};
     }
     for (auto& texture : classes) {
+      if (texture.handle) owner->destroy_resource(texture);
+      texture = {};
+    }
+    for (auto& texture : box_min) {
+      if (texture.handle) owner->destroy_resource(texture);
+      texture = {};
+    }
+    for (auto& texture : box_max) {
       if (texture.handle) owner->destroy_resource(texture);
       texture = {};
     }
@@ -152,12 +193,15 @@ inline void Destroy(device* source) {
   for (const auto& slot : state.bindings) {
     if (slot.inputs.handle) dev->free_descriptor_table(slot.inputs);
     if (slot.compose.handle) dev->free_descriptor_table(slot.compose);
+    if (slot.box.handle) dev->free_descriptor_table(slot.box);
   }
   state.ReleaseTextures();
   if (state.prepare.handle) dev->destroy_pipeline(state.prepare);
   if (state.compose.handle) dev->destroy_pipeline(state.compose);
+  if (state.box.handle) dev->destroy_pipeline(state.box);
   if (state.layout.handle) dev->destroy_pipeline_layout(state.layout);
   if (state.compose_layout.handle) dev->destroy_pipeline_layout(state.compose_layout);
+  if (state.box_layout.handle) dev->destroy_pipeline_layout(state.box_layout);
   if (state.completion.handle) dev->destroy_fence(state.completion);
 }
 
@@ -373,12 +417,21 @@ inline void OnTaauDispatched(command_list* list) {
             .visibility = shader_stage::all_compute}),
     };
     const descriptor_range compose_ranges[] = {
-        {.count = 3, .type = descriptor_type::texture_shader_resource_view},
-        {.binding = 3, .count = 1, .type = descriptor_type::texture_unordered_access_view}};
+        {.count = 5, .type = descriptor_type::texture_shader_resource_view},
+        {.binding = 5, .count = 1, .type = descriptor_type::texture_unordered_access_view}};
     const std::array<pipeline_layout_param, 2> compose_layout_params = {
         pipeline_layout_param(static_cast<uint32_t>(std::size(compose_ranges)), compose_ranges),
         pipeline_layout_param(constant_range{
-            .count = 5,
+            .count = 6,
+            .visibility = shader_stage::all_compute}),
+    };
+    const descriptor_range box_ranges[] = {
+        {.count = 6, .type = descriptor_type::texture_shader_resource_view},
+        {.binding = 6, .count = 2, .type = descriptor_type::texture_unordered_access_view}};
+    const std::array<pipeline_layout_param, 2> box_layout_params = {
+        pipeline_layout_param(static_cast<uint32_t>(std::size(box_ranges)), box_ranges),
+        pipeline_layout_param(constant_range{
+            .count = 4,
             .visibility = shader_stage::all_compute}),
     };
     const auto create = [&](pipeline_layout layout, std::span<const uint8_t> code, pipeline* out) {
@@ -389,14 +442,17 @@ inline void OnTaauDispatched(command_list* list) {
     if (!dev->create_fence(0, fence_flags::none, &state.completion)
         || !dev->create_pipeline_layout(static_cast<uint32_t>(layout_params.size()), layout_params.data(), &state.layout)
         || !dev->create_pipeline_layout(static_cast<uint32_t>(compose_layout_params.size()), compose_layout_params.data(), &state.compose_layout)
+        || !dev->create_pipeline_layout(static_cast<uint32_t>(box_layout_params.size()), box_layout_params.data(), &state.box_layout)
         || !create(state.layout, __upscaling_inputs, &state.prepare)
-        || !create(state.compose_layout, __upscaling_compose, &state.compose)) {
+        || !create(state.compose_layout, __upscaling_compose, &state.compose)
+        || !create(state.box_layout, __upscaling_box, &state.box)) {
       renodx::utils::log::e("fate-extra upscaling: compute setup failed.");
       return;
     }
     for (auto& slot : state.bindings) {
       if (!dev->allocate_descriptor_table(state.layout, 0, &slot.inputs)
-          || !dev->allocate_descriptor_table(state.compose_layout, 0, &slot.compose)) {
+          || !dev->allocate_descriptor_table(state.compose_layout, 0, &slot.compose)
+          || !dev->allocate_descriptor_table(state.box_layout, 0, &slot.box)) {
         renodx::utils::log::e("fate-extra upscaling: descriptor allocation failed.");
         return;
       }
@@ -427,12 +483,22 @@ inline void OnTaauDispatched(command_list* list) {
     constexpr auto rgba = format::r16g16b16a16_float;
     constexpr auto rgba8 = format::r8g8b8a8_unorm;
     if (!texture(render_width, render_height, format::r16g16_float, &state.motion, &state.motion_uav)
+        || !dev->create_resource_view(state.motion, resource_usage::shader_resource, resource_view_desc(format::r16g16_float), &state.motion_srv)
         || !texture(render_width, render_height, format::r32_float, &state.scene_depth, &state.depth_uav)
+        || !dev->create_resource_view(state.scene_depth, resource_usage::shader_resource, resource_view_desc(format::r32_float), &state.depth_srv)
         || !texture(render_width, render_height, format::r8_unorm, &state.mask, &state.mask_uav)
         || !texture(render_width, render_height, rgba8, &state.classes[0], &state.classes_uav[0])
         || !dev->create_resource_view(state.classes[0], resource_usage::shader_resource, resource_view_desc(rgba8), &state.classes_srv[0])
         || !texture(render_width, render_height, rgba8, &state.classes[1], &state.classes_uav[1])
         || !dev->create_resource_view(state.classes[1], resource_usage::shader_resource, resource_view_desc(rgba8), &state.classes_srv[1])
+        || !texture(render_width, render_height, rgba, &state.box_min[0], &state.box_min_uav[0])
+        || !dev->create_resource_view(state.box_min[0], resource_usage::shader_resource, resource_view_desc(rgba), &state.box_min_srv[0])
+        || !texture(render_width, render_height, rgba, &state.box_max[0], &state.box_max_uav[0])
+        || !dev->create_resource_view(state.box_max[0], resource_usage::shader_resource, resource_view_desc(rgba), &state.box_max_srv[0])
+        || !texture(render_width, render_height, rgba, &state.box_min[1], &state.box_min_uav[1])
+        || !dev->create_resource_view(state.box_min[1], resource_usage::shader_resource, resource_view_desc(rgba), &state.box_min_srv[1])
+        || !texture(render_width, render_height, rgba, &state.box_max[1], &state.box_max_uav[1])
+        || !dev->create_resource_view(state.box_max[1], resource_usage::shader_resource, resource_view_desc(rgba), &state.box_max_srv[1])
         || !texture(output_width, output_height, rgba, &state.upscaled, &state.upscaled_uav)
         || !dev->create_resource_view(state.upscaled, resource_usage::shader_resource, resource_view_desc(rgba), &state.upscaled_srv)) {
       renodx::utils::log::e("fate-extra upscaling: texture allocation failed.");
@@ -475,10 +541,14 @@ inline void OnTaauDispatched(command_list* list) {
   dev->update_descriptors({.table = slot.inputs, .binding = 4, .count = 4, .type = descriptor_type::texture_unordered_access_view, .descriptors = outputs});
   dev->update_descriptors({.table = slot.inputs, .binding = 8, .count = 1, .type = descriptor_type::constant_buffer, .descriptors = &taau_constants});
   dev->update_descriptors({.table = slot.inputs, .binding = 9, .count = 1, .type = descriptor_type::constant_buffer, .descriptors = &view_constants});
-  const resource_view compose_inputs[] = {state.upscaled_srv, state.classes_srv[current_class], color_view};
-  dev->update_descriptors({.table = slot.compose, .count = 3, .type = descriptor_type::texture_shader_resource_view, .descriptors = compose_inputs});
+  const resource_view compose_inputs[] = {state.upscaled_srv, state.classes_srv[current_class], color_view, state.box_min_srv[current_class], state.box_max_srv[current_class]};
+  dev->update_descriptors({.table = slot.compose, .count = 5, .type = descriptor_type::texture_shader_resource_view, .descriptors = compose_inputs});
   const resource_view compose_outputs[] = {slot.output_uav};
-  dev->update_descriptors({.table = slot.compose, .binding = 3, .count = 1, .type = descriptor_type::texture_unordered_access_view, .descriptors = compose_outputs});
+  dev->update_descriptors({.table = slot.compose, .binding = 5, .count = 1, .type = descriptor_type::texture_unordered_access_view, .descriptors = compose_outputs});
+  const resource_view box_inputs[] = {color_view, state.motion_srv, state.depth_srv, state.classes_srv[current_class], state.box_min_srv[previous_class], state.box_max_srv[previous_class]};
+  dev->update_descriptors({.table = slot.box, .count = 6, .type = descriptor_type::texture_shader_resource_view, .descriptors = box_inputs});
+  const resource_view box_outputs[] = {state.box_min_uav[current_class], state.box_max_uav[current_class]};
+  dev->update_descriptors({.table = slot.box, .binding = 6, .count = 2, .type = descriptor_type::texture_unordered_access_view, .descriptors = box_outputs});
   const bool marked_enabled = options::ghosting_marked_pixels != 0.f;
   const bool lost_motion_enabled = options::ghosting_lost_motion != 0.f;
   const GhostingParameters ghosting = {
@@ -527,22 +597,48 @@ inline void OnTaauDispatched(command_list* list) {
     }
     list->bind_descriptor_tables(shader_stage::compute, state.layout, 0, 0, nullptr);
     if (ok) {
+      const bool clamp_enabled = options::ghosting_clamp != 0.f;
+      const float stability = std::clamp(options::ghosting_stability / 100.f, 0.f, 1.f);
       list->barrier(state.upscaled, write, read);
       list->barrier(output, write, write);
       list->barrier(state.classes[current_class], write, read);
+      if (clamp_enabled) {
+        list->barrier(state.box_min[previous_class], write, read);
+        list->barrier(state.box_max[previous_class], write, read);
+        const BoxParameters box = {
+            .jitter_x = jitter[0],
+            .jitter_y = jitter[1],
+            .stability = stability,
+            .history_valid = ((!reset && !resize && state.last_box_frame + 1 == frame_index) ? 1u : 0u),
+        };
+        list->bind_pipeline(pipeline_stage::all_compute, state.box);
+        list->bind_descriptor_tables(shader_stage::compute, state.box_layout, 0, 1, &slot.box);
+        list->push_constants(shader_stage::all_compute, state.box_layout, 1u, 0u, 4u, &box);
+        list->dispatch((render_width + 7) / 8, (render_height + 7) / 8, 1);
+        list->barrier(state.box_min[previous_class], read, write);
+        list->barrier(state.box_max[previous_class], read, write);
+        list->barrier(state.box_min[current_class], write, read);
+        list->barrier(state.box_max[current_class], write, read);
+        state.last_box_frame = frame_index;
+      }
       list->bind_pipeline(pipeline_stage::all_compute, state.compose);
       list->bind_descriptor_tables(shader_stage::compute, state.compose_layout, 0, 1, &slot.compose);
       const ComposeParameters compose = {
           .show_mask = (options::ghosting_show_mask != 0.f) ? 1u : 0u,
-          .clamp_enabled = (options::ghosting_clamp != 0.f) ? 1u : 0u,
+          .clamp_enabled = clamp_enabled ? 1u : 0u,
           .strength = std::clamp(options::ghosting_strength / 100.f, 0.f, 1.f),
           .jitter_x = jitter[0],
           .jitter_y = jitter[1],
+          .stability = stability,
       };
-      list->push_constants(shader_stage::all_compute, state.compose_layout, 1u, 0u, 5u, &compose);
+      list->push_constants(shader_stage::all_compute, state.compose_layout, 1u, 0u, 6u, &compose);
       list->dispatch((output_width + 7) / 8, (output_height + 7) / 8, 1);
       list->barrier(state.upscaled, read, write);
       list->barrier(state.classes[current_class], read, write);
+      if (clamp_enabled) {
+        list->barrier(state.box_min[current_class], read, write);
+        list->barrier(state.box_max[current_class], read, write);
+      }
       state.last_upscaled_frame = frame_index;
     }
   }

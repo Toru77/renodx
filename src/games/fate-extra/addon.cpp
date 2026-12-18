@@ -115,6 +115,23 @@ renodx::utils::settings::Settings settings = {
         },
     },
     new renodx::utils::settings::Setting{
+        .key = "GhostingStability",
+        .binding = &options::ghosting_stability,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 80.f,
+        .can_reset = true,
+        .label = "Anti-Ghosting Stability",
+        .section = "Upscaling",
+        .tooltip = "Higher: steadier thin lines. Lower: less ghosting.",
+        .min = 0.f,
+        .max = 95.f,
+        .is_visible = []() {
+          return (options::upscaler == static_cast<float>(options::Upscaler::FSR)
+                  || options::upscaler == static_cast<float>(options::Upscaler::DLSS))
+                 && options::ghosting_clamp != 0.f;
+        },
+    },
+    new renodx::utils::settings::Setting{
         .key = "GhostingShowMask",
         .binding = &options::ghosting_show_mask,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,

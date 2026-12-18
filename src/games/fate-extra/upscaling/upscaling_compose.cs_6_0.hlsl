@@ -5,11 +5,14 @@ cbuffer ComposeParameters : register(b0)
     float clamp_strength;
     float jitter_x;
     float jitter_y;
+    float stability;
 };
 
 Texture2D<float4> upscaled_texture : register(t0);
 Texture2D<float4> class_texture : register(t1);
 Texture2D<float4> color_texture : register(t2);
+Texture2D<float4> box_min_texture : register(t3);
+Texture2D<float4> box_max_texture : register(t4);
 RWTexture2D<float4> output_texture : register(u0);
 
 [numthreads(8, 8, 1)]
@@ -65,6 +68,11 @@ void main(uint3 dispatch_id : SV_DispatchThreadID)
                     box_min = min(box_min, ycocg);
                     box_max = max(box_max, ycocg);
                 }
+            }
+            if (stability > 0.f) {
+                const int2 stored_pixel = min(max(int2(floor(render_position)), int2(0, 0)), last_pixel);
+                box_min = min(box_min, box_min_texture.Load(int3(stored_pixel, 0)).rgb);
+                box_max = max(box_max, box_max_texture.Load(int3(stored_pixel, 0)).rgb);
             }
             const float3 upscaled_ycocg = float3(
                 color.r + 2.f * color.g + color.b,
