@@ -12,6 +12,7 @@
 #include <shared_mutex>
 #include <span>
 
+#include <embed/upscaling_compose.h>
 #include <embed/upscaling_inputs.h>
 #include <include/reshade.hpp>
 
@@ -19,6 +20,7 @@
 #include "../../../utils/log.hpp"
 #include "../../../utils/state.hpp"
 #include "../options.hpp"
+#include "./fsr.hpp"
 
 namespace fate_extra::upscaling {
 
@@ -40,22 +42,30 @@ struct FrameInputs {
   float jitter_x = 0.f;
   float jitter_y = 0.f;
   float pre_exposure = 1.f;
+  float camera_near = 10.f;
+  float camera_fov_vertical = 1.0472f;
   bool camera_cut = false;
 };
 inline std::optional<FrameInputs> frame_inputs;
 
 struct FrameBindings {
   descriptor_table inputs = {};
+  descriptor_table compose = {};
+  resource_view output_uav = {};
   uint64_t retire = 0u;
 };
 
 struct Recording {
   device* owner = nullptr;
   pipeline_layout layout = {};
+  pipeline_layout compose_layout = {};
   pipeline prepare = {};
-  resource motion = {}, scene_depth = {};
-  resource_view motion_uav = {}, depth_uav = {};
+  pipeline compose = {};
+  resource motion = {}, scene_depth = {}, upscaled = {};
+  resource_view motion_uav = {}, depth_uav = {}, upscaled_uav = {}, upscaled_srv = {};
   uint32_t width = 0, height = 0;
+  uint32_t output_width = 0, output_height = 0;
+  uint64_t last_upscaled_frame = UINT64_MAX;
   std::array<FrameBindings, 3> bindings = {};
   fence completion = {};
   uint64_t submitted = 0;
@@ -65,11 +75,15 @@ struct Recording {
   std::optional<renodx::utils::dlss::debug::TaggedResourceProviderHandle> debug_provider;
 
   void ReleaseTextures() {
-    for (auto* view : {&motion_uav, &depth_uav}) {
+    for (auto& slot : bindings) {
+      if (slot.output_uav.handle) owner->destroy_resource_view(slot.output_uav);
+      slot.output_uav = {};
+    }
+    for (auto* view : {&motion_uav, &depth_uav, &upscaled_uav, &upscaled_srv}) {
       if (view->handle) owner->destroy_resource_view(*view);
       *view = {};
     }
-    for (auto* texture : {&motion, &scene_depth}) {
+    for (auto* texture : {&motion, &scene_depth, &upscaled}) {
       if (texture->handle) owner->destroy_resource(*texture);
       *texture = {};
     }
@@ -92,15 +106,19 @@ inline void Destroy(device* source) {
   if (state.submitted && (!dev->wait(state.completion, state.submitted) || dev->get_completed_fence_value(state.completion) == UINT64_MAX)) {
     renodx::utils::log::e("fate-extra upscaling: final GPU wait failed.");
   }
+  fsr::DestroyContext();
   if (state.debug_provider) {
     renodx::utils::dlss::debug::UnregisterTaggedResourceProvider(*state.debug_provider);
   }
   for (const auto& slot : state.bindings) {
     if (slot.inputs.handle) dev->free_descriptor_table(slot.inputs);
+    if (slot.compose.handle) dev->free_descriptor_table(slot.compose);
   }
   state.ReleaseTextures();
   if (state.prepare.handle) dev->destroy_pipeline(state.prepare);
+  if (state.compose.handle) dev->destroy_pipeline(state.compose);
   if (state.layout.handle) dev->destroy_pipeline_layout(state.layout);
+  if (state.compose_layout.handle) dev->destroy_pipeline_layout(state.compose_layout);
   if (state.completion.handle) dev->destroy_fence(state.completion);
 }
 
@@ -166,10 +184,10 @@ inline void OnTaauDispatched(command_list* list) {
   const auto taau_range = renodx::utils::state::CopyBoundConstantBuffer(list, shader_stage::compute, 0);
   const auto view_range = renodx::utils::state::CopyBoundConstantBuffer(list, shader_stage::compute, 1);
   std::array<std::array<float, 4>, 4> taau_rows;
-  std::array<std::array<float, 4>, 1> view_rows;
+  std::array<std::array<float, 4>, 4> view_rows;
   if (!snapshot || !taau_range || !view_range
       || !ReadRows(dev, *taau_range, {0, 26, 27, 28}, &taau_rows)
-      || !ReadRows(dev, *view_range, {139}, &view_rows)) return;
+      || !ReadRows(dev, *view_range, {29, 30, 31, 139}, &view_rows)) return;
   const auto color_view = renodx::utils::state::GetBoundResourceView(list, shader_stage::compute, descriptor_type::shader_resource_view, 1);
   const auto depth_view = renodx::utils::state::GetBoundResourceView(list, shader_stage::compute, descriptor_type::shader_resource_view, 2);
   const auto velocity_view = renodx::utils::state::GetBoundResourceView(list, shader_stage::compute, descriptor_type::shader_resource_view, 3);
@@ -195,9 +213,26 @@ inline void OnTaauDispatched(command_list* list) {
   const auto output_width = output_desc.texture.width;
   const auto output_height = output_desc.texture.height;
   const bool camera_cut = std::bit_cast<uint32_t>(taau_rows[0][2]) != 0u;
-  float pre_exposure = view_rows[0][2];
+  float pre_exposure = view_rows[3][2];
   if (!std::isfinite(pre_exposure) || pre_exposure <= 0.f) {
     pre_exposure = 1.f;
+  }
+  float camera_fov_vertical = 2.f * std::atan(1.f / view_rows[0][1]);
+  if (!std::isfinite(camera_fov_vertical) || camera_fov_vertical < 0.1f || camera_fov_vertical > 3.0f) {
+    camera_fov_vertical = 1.0472f;
+  }
+  float camera_near = view_rows[2][2];
+  if (!std::isfinite(camera_near) || camera_near <= 0.01f || camera_near >= 10000.f) {
+    camera_near = view_rows[1][3];
+    if (!std::isfinite(camera_near) || camera_near <= 0.01f || camera_near >= 10000.f) {
+      camera_near = 10.f;
+    }
+  }
+  static bool logged_view_rows = false;
+  if (!logged_view_rows) {
+    logged_view_rows = true;
+    renodx::utils::log::i("fate-extra upscaling: View rows 29.y=", view_rows[0][1], " 30.w=", view_rows[1][3],
+                           " 31.z=", view_rows[2][2], " -> fov=", camera_fov_vertical, " near=", camera_near);
   }
 
   observed_frame = true;
@@ -212,18 +247,26 @@ inline void OnTaauDispatched(command_list* list) {
         {.binding = 4, .count = 1, .type = descriptor_type::constant_buffer},
         {.binding = 5, .dx_register_index = 1, .count = 1, .type = descriptor_type::constant_buffer}};
     const pipeline_layout_param param(1, ranges);
-    const auto create = [&](std::span<const uint8_t> code, pipeline* out) {
+    const descriptor_range compose_ranges[] = {
+        {.count = 1, .type = descriptor_type::texture_shader_resource_view},
+        {.binding = 1, .count = 1, .type = descriptor_type::texture_unordered_access_view}};
+    const pipeline_layout_param compose_param(1, compose_ranges);
+    const auto create = [&](pipeline_layout layout, std::span<const uint8_t> code, pipeline* out) {
       shader_desc shader = {.code = code.data(), .code_size = code.size()};
       const pipeline_subobject object = {pipeline_subobject_type::compute_shader, 1, &shader};
-      return dev->create_pipeline(state.layout, 1, &object, out);
+      return dev->create_pipeline(layout, 1, &object, out);
     };
-    if (!dev->create_fence(0, fence_flags::none, &state.completion) || !dev->create_pipeline_layout(1, &param, &state.layout)
-        || !create(__upscaling_inputs, &state.prepare)) {
+    if (!dev->create_fence(0, fence_flags::none, &state.completion)
+        || !dev->create_pipeline_layout(1, &param, &state.layout)
+        || !dev->create_pipeline_layout(1, &compose_param, &state.compose_layout)
+        || !create(state.layout, __upscaling_inputs, &state.prepare)
+        || !create(state.compose_layout, __upscaling_compose, &state.compose)) {
       renodx::utils::log::e("fate-extra upscaling: compute setup failed.");
       return;
     }
     for (auto& slot : state.bindings) {
-      if (!dev->allocate_descriptor_table(state.layout, 0, &slot.inputs)) {
+      if (!dev->allocate_descriptor_table(state.layout, 0, &slot.inputs)
+          || !dev->allocate_descriptor_table(state.compose_layout, 0, &slot.compose)) {
         renodx::utils::log::e("fate-extra upscaling: descriptor allocation failed.");
         return;
       }
@@ -233,7 +276,8 @@ inline void OnTaauDispatched(command_list* list) {
   }
   auto& state = *recording;
   auto& slot = state.bindings[state.submitted % state.bindings.size()];
-  const bool resize = render_width != state.width || render_height != state.height;
+  const bool resize = render_width != state.width || render_height != state.height
+      || output_width != state.output_width || output_height != state.output_height;
   const auto retire = (resize ? state.submitted : slot.retire);
   if (retire && (!dev->wait(state.completion, retire) || dev->get_completed_fence_value(state.completion) == UINT64_MAX)) {
     renodx::utils::log::e("fate-extra upscaling: GPU retirement failed.");
@@ -244,19 +288,24 @@ inline void OnTaauDispatched(command_list* list) {
   constexpr auto read = resource_usage::shader_resource_non_pixel;
   if (resize) {
     state.ReleaseTextures();
-    const auto texture = [&](format fmt, resource* out, resource_view* binding) {
-      const resource_desc spec(render_width, render_height, 1, 1, fmt, 1, memory_heap::gpu_only, write | resource_usage::shader_resource);
+    const auto texture = [&](uint32_t w, uint32_t h, format fmt, resource* out, resource_view* binding) {
+      const resource_desc spec(w, h, 1, 1, fmt, 1, memory_heap::gpu_only, write | resource_usage::shader_resource);
       return dev->create_resource(spec, nullptr, write, out)
           && dev->create_resource_view(*out, write, resource_view_desc(fmt), binding);
     };
-    if (!texture(format::r16g16_float, &state.motion, &state.motion_uav)
-        || !texture(format::r32_float, &state.scene_depth, &state.depth_uav)) {
+    constexpr auto rgba = format::r16g16b16a16_float;
+    if (!texture(render_width, render_height, format::r16g16_float, &state.motion, &state.motion_uav)
+        || !texture(render_width, render_height, format::r32_float, &state.scene_depth, &state.depth_uav)
+        || !texture(output_width, output_height, rgba, &state.upscaled, &state.upscaled_uav)
+        || !dev->create_resource_view(state.upscaled, resource_usage::shader_resource, resource_view_desc(rgba), &state.upscaled_srv)) {
       renodx::utils::log::e("fate-extra upscaling: texture allocation failed.");
       state.failed = true;
       return;
     }
     state.width = render_width;
     state.height = render_height;
+    state.output_width = output_width;
+    state.output_height = output_height;
   }
   const buffer_range taau_constants{taau_range->buffer, taau_range->offset, 512};
   const buffer_range view_constants{view_range->buffer, view_range->offset, 2560};
@@ -267,18 +316,61 @@ inline void OnTaauDispatched(command_list* list) {
     renodx::utils::log::e("fate-extra upscaling: constant buffers are smaller than the required binding sizes.");
     return;
   }
+  if (slot.output_uav.handle) dev->destroy_resource_view(slot.output_uav);
+  slot.output_uav = {};
+  if (!dev->create_resource_view(output, write, resource_view_desc(format::r16g16b16a16_float), &slot.output_uav)) {
+    renodx::utils::log::e("fate-extra upscaling: missing TAA output view.");
+    return;
+  }
   const resource_view inputs[] = {depth_view, velocity_view};
   dev->update_descriptors({.table = slot.inputs, .count = 2, .type = descriptor_type::texture_shader_resource_view, .descriptors = inputs});
   const resource_view outputs[] = {state.motion_uav, state.depth_uav};
   dev->update_descriptors({.table = slot.inputs, .binding = 2, .count = 2, .type = descriptor_type::texture_unordered_access_view, .descriptors = outputs});
   dev->update_descriptors({.table = slot.inputs, .binding = 4, .count = 1, .type = descriptor_type::constant_buffer, .descriptors = &taau_constants});
   dev->update_descriptors({.table = slot.inputs, .binding = 5, .count = 1, .type = descriptor_type::constant_buffer, .descriptors = &view_constants});
+  const resource_view compose_inputs[] = {state.upscaled_srv};
+  dev->update_descriptors({.table = slot.compose, .count = 1, .type = descriptor_type::texture_shader_resource_view, .descriptors = compose_inputs});
+  const resource_view compose_outputs[] = {slot.output_uav};
+  dev->update_descriptors({.table = slot.compose, .binding = 1, .count = 1, .type = descriptor_type::texture_unordered_access_view, .descriptors = compose_outputs});
   state.pending = list;
   list->bind_pipeline(pipeline_stage::all_compute, state.prepare);
   list->bind_descriptor_tables(shader_stage::compute, state.layout, 0, 1, &slot.inputs);
   list->dispatch((render_width + 7) / 8, (render_height + 7) / 8, 1);
   list->barrier(state.motion, write, read);
   list->barrier(state.scene_depth, write, read);
+  if (options::upscaler == static_cast<float>(options::Upscaler::FSR)) {
+    const auto native = [](resource value) { return reinterpret_cast<ID3D12Resource*>(value.handle); };
+    const EvaluateInputs evaluate_inputs = {
+        .color = native(color),
+        .depth = native(state.scene_depth),
+        .motion = native(state.motion),
+        .output = native(state.upscaled),
+        .render_width = render_width,
+        .render_height = render_height,
+        .output_width = output_width,
+        .output_height = output_height,
+        .jitter_x = jitter[0],
+        .jitter_y = jitter[1],
+        .pre_exposure = pre_exposure,
+        .camera_near = camera_near,
+        .camera_fov_vertical = camera_fov_vertical,
+        .reset = camera_cut || state.last_upscaled_frame + 1 != frame_index,
+    };
+    const bool ok = fsr::Evaluate(
+        reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native()),
+        reinterpret_cast<ID3D12Device*>(dev->get_native()),
+        evaluate_inputs);
+    list->bind_descriptor_tables(shader_stage::compute, state.layout, 0, 0, nullptr);
+    if (ok) {
+      list->barrier(state.upscaled, write, read);
+      list->barrier(output, write, write);
+      list->bind_pipeline(pipeline_stage::all_compute, state.compose);
+      list->bind_descriptor_tables(shader_stage::compute, state.compose_layout, 0, 1, &slot.compose);
+      list->dispatch((output_width + 7) / 8, (output_height + 7) / 8, 1);
+      list->barrier(state.upscaled, read, write);
+      state.last_upscaled_frame = frame_index;
+    }
+  }
   frame_inputs = FrameInputs{
       .color = color,
       .output = output,
@@ -290,6 +382,8 @@ inline void OnTaauDispatched(command_list* list) {
       .jitter_x = jitter[0],
       .jitter_y = jitter[1],
       .pre_exposure = pre_exposure,
+      .camera_near = camera_near,
+      .camera_fov_vertical = camera_fov_vertical,
       .camera_cut = camera_cut,
   };
   if (state.debug_provider) {
@@ -297,6 +391,7 @@ inline void OnTaauDispatched(command_list* list) {
         {.tag = renodx::utils::dlss::debug::Tag::DEPTH, .resource = state.scene_depth, .frame_index = frame_index, .name = "scene_depth"},
         {.tag = renodx::utils::dlss::debug::Tag::MOTION_VECTORS, .resource = state.motion, .frame_index = frame_index, .name = "motion_pixels"},
         {.tag = renodx::utils::dlss::debug::Tag::INPUT_COLOR, .resource = color, .frame_index = frame_index, .name = "taau_input_color"},
+        {.tag = renodx::utils::dlss::debug::Tag::SCALING_OUTPUT_COLOR, .resource = state.upscaled, .frame_index = frame_index, .name = "upscaled"},
     };
     if (!renodx::utils::dlss::debug::PublishTaggedResources(*state.debug_provider, resources)) {
       renodx::utils::log::e("fate-extra upscaling: could not publish tagged resources.");
