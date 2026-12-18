@@ -112,6 +112,11 @@ struct WrvForwardState {
   WrvForwardTarget frr_glass = {};
   WrvForwardTarget frr_char = {};
   WrvForwardTarget frr_scratch = {};
+  WrvForwardTarget frr_depth_scratch = {};
+  WrvForwardTarget frr_glass_history = {};
+  WrvForwardTarget frr_char_history = {};
+  WrvForwardTarget frr_glass_depth_history = {};
+  WrvForwardTarget frr_char_depth_history = {};
   std::array<WrvForwardReplayTarget, 2> replay_targets = {};
   std::array<WrvForwardCopies, kForwardMaxDraws> copies = {};
   std::array<WrvForwardCopies, kForwardMaxGlassDraws> glass_copies = {};
@@ -133,6 +138,8 @@ struct WrvForwardState {
   uint64_t frr_glass_frame = std::numeric_limits<uint64_t>::max();
   uint64_t replay_frame = std::numeric_limits<uint64_t>::max();
   uint64_t glass_replay_frame = std::numeric_limits<uint64_t>::max();
+  uint64_t glass_history_frame = std::numeric_limits<uint64_t>::max();
+  uint64_t char_history_frame = std::numeric_limits<uint64_t>::max();
   std::array<WrvForwardDraw, kForwardMaxDraws> draws = {};
   uint32_t draw_count = 0u;
   std::array<WrvForwardDraw, kForwardMaxGlassDraws> glass_draws = {};
@@ -240,6 +247,11 @@ inline void ReleaseForwardResources() {
   ReleaseForwardTarget(&g_forward.frr_glass);
   ReleaseForwardTarget(&g_forward.frr_char);
   ReleaseForwardTarget(&g_forward.frr_scratch);
+  ReleaseForwardTarget(&g_forward.frr_depth_scratch);
+  ReleaseForwardTarget(&g_forward.frr_glass_history);
+  ReleaseForwardTarget(&g_forward.frr_char_history);
+  ReleaseForwardTarget(&g_forward.frr_glass_depth_history);
+  ReleaseForwardTarget(&g_forward.frr_char_depth_history);
   for (auto& target : g_forward.replay_targets) ReleaseForwardReplayTarget(&target);
   ReleaseForwardRef(&g_forward.context1);
   ReleaseForwardRef(&g_forward.context_state);
@@ -269,6 +281,8 @@ inline void ReleaseForwardResources() {
   g_forward.frr_glass_frame = std::numeric_limits<uint64_t>::max();
   g_forward.replay_frame = std::numeric_limits<uint64_t>::max();
   g_forward.glass_replay_frame = std::numeric_limits<uint64_t>::max();
+  g_forward.glass_history_frame = std::numeric_limits<uint64_t>::max();
+  g_forward.char_history_frame = std::numeric_limits<uint64_t>::max();
   g_forward.reason = "none";
   g_forward.glass_reason = "none";
   {
@@ -333,13 +347,18 @@ inline bool EnsureForwardResources(ID3D11Device* device, uint32_t width, uint32_
       || !CreateForwardTarget(device, width, height, DXGI_FORMAT_R32_UINT, &g_forward.lod_opaque)
       || !CreateForwardTarget(device, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, &g_forward.frr_glass)
       || !CreateForwardTarget(device, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, &g_forward.frr_char)
-      || !CreateForwardTarget(device, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, &g_forward.frr_scratch)) {
+      || !CreateForwardTarget(device, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, &g_forward.frr_scratch)
+      || !CreateForwardTarget(device, width, height, DXGI_FORMAT_R32_FLOAT, &g_forward.frr_depth_scratch)
+      || !CreateForwardTarget(device, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, &g_forward.frr_glass_history)
+      || !CreateForwardTarget(device, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, &g_forward.frr_char_history)
+      || !CreateForwardTarget(device, width, height, DXGI_FORMAT_R32_FLOAT, &g_forward.frr_glass_depth_history)
+      || !CreateForwardTarget(device, width, height, DXGI_FORMAT_R32_FLOAT, &g_forward.frr_char_depth_history)) {
     ReleaseForwardResources();
     return false;
   }
   g_forward.width = width;
   g_forward.height = height;
-  g_forward.bytes = static_cast<uint64_t>(width) * height * (4u + 4u + 8u + 8u + 8u);
+  g_forward.bytes = static_cast<uint64_t>(width) * height * (4u + 4u + 8u + 8u + 8u + 4u + 8u + 8u + 4u + 4u);
   return true;
 }
 

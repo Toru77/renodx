@@ -556,6 +556,7 @@ struct WrvBackendState {
   // M4.2 forward t17 reflection trace. Optional like the probe path, so a failure leaves forward draws on the cube.
   ID3D11ComputeShader* forward_trace_cs = nullptr;
   ID3D11ComputeShader* forward_filter_cs = nullptr;
+  ID3D11ComputeShader* forward_temporal_cs = nullptr;
   // M3.24p Kai water wave normal reissue: optional like the probe shaders, so a failure leaves the wave texture unused.
   ID3D11PixelShader* water_wave_normal_ps = nullptr;
   ID3D11DepthStencilState* water_wave_depth_le = nullptr;
@@ -1507,6 +1508,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.water_trace_cs);
   ReleaseCom(state.forward_trace_cs);
   ReleaseCom(state.forward_filter_cs);
+  ReleaseCom(state.forward_temporal_cs);
   ReleaseForwardResources();
   ReleaseCom(state.water_wave_normal_ps);
   ReleaseCom(state.water_wave_depth_le);
@@ -2236,6 +2238,9 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
   }
   if (state.forward_filter_cs == nullptr) {
     CreateComputeShader(device, __wrv_forward_filter, &state.forward_filter_cs);
+  }
+  if (state.forward_temporal_cs == nullptr) {
+    CreateComputeShader(device, __wrv_forward_temporal, &state.forward_temporal_cs);
   }
   // M3.24p Kai water wave normal reissue: optional like the probe shaders, so a failure leaves the wave texture unused.
   if (state.water_wave_normal_ps == nullptr) {
@@ -5987,9 +5992,16 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
             saved_compute.Save(context);
             std::array<ID3D11ShaderResourceView*, 3> gather_srvs = {state.probe_srv[0], state.probe_colour_srv[0],
                                                                     state.probe_srv[1]};
+            std::array<ID3D11ShaderResourceView*, 6> gather_faces = {
+                state.face_srv[0], state.face_srv[1], state.face_srv[2],
+                state.face_srv[3], state.face_srv[4], state.face_srv[5]};
             ID3D11Buffer* probe_cb = state.probe_cb;
+            ID3D11Buffer* clipmap_cb = state.clipmap_cb;
             context->CSSetConstantBuffers(9u, 1u, &probe_cb);
+            context->CSSetConstantBuffers(11u, 1u, &clipmap_cb);
             context->CSSetShaderResources(0u, 3u, gather_srvs.data());
+            context->CSSetShaderResources(10u, 6u, gather_faces.data());
+            context->CSSetSamplers(0u, 1u, &state.face_sampler);
             context->CSSetShader(state.probe_colour_gather_cs, nullptr, 0u);
             context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[1], nullptr);
             PassBegin(context, profiler::WrvGpuRow::REFL_PROBE_GATHER);
@@ -5997,6 +6009,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
             PassEnd(context, profiler::WrvGpuRow::REFL_PROBE_GATHER);
             context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
             context->CSSetShaderResources(0u, 3u, kNullSrvs);
+            context->CSSetShaderResources(10u, 6u, kNullSrvs);
             // M3.24a: the gather wrote mip 0 of the cube that becomes the front, so its chain is rebuilt here before the
             // pair swaps and the new front is usable at every LOD.
             DispatchProbeColourMips(context, 1u);
@@ -6178,7 +6191,10 @@ inline void BindForwardTraceState(ID3D11DeviceContext* context) {
   ID3D11ShaderResourceView* const refl_tail[3] = {
       g_refl_cache >= 0.5f ? state.refl_cache_srv : nullptr, state.probe_srv[0], state.probe_colour_srv[0]};
   context->CSSetShaderResources(16u, 3u, refl_tail);
-  ID3D11SamplerState* const samplers[3] = {nullptr, state.linear_sampler, state.point_sampler};
+  ID3D11ShaderResourceView* const face_views[6] = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
+                                                   state.face_srv[3], state.face_srv[4], state.face_srv[5]};
+  context->CSSetShaderResources(10u, 6u, face_views);
+  ID3D11SamplerState* const samplers[3] = {state.face_sampler, state.linear_sampler, state.point_sampler};
   context->CSSetSamplers(0u, 3u, samplers);
   context->CSSetShader(state.forward_trace_cs, nullptr, 0u);
 }
@@ -6196,6 +6212,9 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
   const uint64_t replay_frame = is_glass ? g_forward.glass_replay_frame : g_forward.replay_frame;
   WrvForwardTarget* const lod_target = is_glass ? &g_forward.lod_transparent : &g_forward.lod_opaque;
   WrvForwardTarget* const frr_target = is_glass ? &g_forward.frr_glass : &g_forward.frr_char;
+  WrvForwardTarget* const history_target = is_glass ? &g_forward.frr_glass_history : &g_forward.frr_char_history;
+  WrvForwardTarget* const depth_history_target =
+      is_glass ? &g_forward.frr_glass_depth_history : &g_forward.frr_char_depth_history;
   if (draw_count == 0u || g_forward.stats_frame != forward_frame || replay_frame == forward_frame
       || lod_target->uav == nullptr || lod_target->srv == nullptr || frr_target->srv == nullptr
       || frr_target->uav == nullptr) {
@@ -6283,6 +6302,11 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
   UploadPassConstants(context, pass);
   const bool forward_filter = state.forward_filter_cs != nullptr && g_forward.frr_scratch.uav != nullptr
                               && g_forward.frr_scratch.srv != nullptr;
+  const bool forward_temporal = state.forward_temporal_cs != nullptr && state.last_motion_srv != nullptr
+                                && history_target->srv != nullptr && depth_history_target->srv != nullptr
+                                && g_forward.frr_scratch.uav != nullptr && g_forward.frr_scratch.texture != nullptr
+                                && g_forward.frr_depth_scratch.uav != nullptr
+                                && g_forward.frr_depth_scratch.texture != nullptr && frr_target->texture != nullptr;
   ID3D11UnorderedAccessView* const trace_target = forward_filter ? g_forward.frr_scratch.uav : frr_target->uav;
   context->CSSetShaderResources(0u, 1u, &lod_target->srv);
   context->CSSetUnorderedAccessViews(0u, 1u, &trace_target, nullptr);
@@ -6297,9 +6321,39 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
     context->CSSetShader(state.forward_filter_cs, nullptr, 0u);
     context->Dispatch(CeilDiv(internal_w, 8u), CeilDiv(internal_h, 8u), 1u);
   }
+  if (forward_temporal) {
+    const uint64_t history_frame = is_glass ? g_forward.glass_history_frame : g_forward.char_history_frame;
+    const bool history_valid = history_frame != std::numeric_limits<uint64_t>::max()
+        && history_frame + 1u == forward_frame;
+    pass.flags[2] = history_valid ? 1u : 0u;
+    UploadPassConstants(context, pass);
+    context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
+    ID3D11ShaderResourceView* const temporal_views[6] = {frr_target->srv, history_target->srv, lod_target->srv,
+                                                         state.last_depth_srv, depth_history_target->srv,
+                                                         state.last_motion_srv};
+    context->CSSetShaderResources(0u, 6u, temporal_views);
+    ID3D11UnorderedAccessView* const temporal_uavs[2] = {g_forward.frr_scratch.uav,
+                                                         g_forward.frr_depth_scratch.uav};
+    context->CSSetUnorderedAccessViews(0u, 2u, temporal_uavs, nullptr);
+    ID3D11SamplerState* const temporal_samplers[2] = {state.point_sampler, state.linear_sampler};
+    context->CSSetSamplers(0u, 2u, temporal_samplers);
+    context->CSSetShader(state.forward_temporal_cs, nullptr, 0u);
+    context->Dispatch(CeilDiv(internal_w, 8u), CeilDiv(internal_h, 8u), 1u);
+    context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
+    context->CSSetShaderResources(0u, 6u, kNullSrvs);
+    context->CopyResource(frr_target->texture, g_forward.frr_scratch.texture);
+    context->CopyResource(history_target->texture, g_forward.frr_scratch.texture);
+    context->CopyResource(depth_history_target->texture, g_forward.frr_depth_scratch.texture);
+    if (is_glass) {
+      g_forward.glass_history_frame = forward_frame;
+    } else {
+      g_forward.char_history_frame = forward_frame;
+    }
+  }
   PassEnd(context, profiler::WrvGpuRow::FORWARD_TRACE);
   context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
   context->CSSetShaderResources(0u, 4u, kNullSrvs);
+  context->CSSetShaderResources(10u, 6u, kNullSrvs);
   context->CSSetShaderResources(16u, 3u, kNullSrvs);
   saved_compute.Restore(context);
   if (state.last_scene_refl_cb_valid) {
