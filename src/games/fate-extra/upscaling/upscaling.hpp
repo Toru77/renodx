@@ -19,7 +19,6 @@
 #include <embed/upscaling_inputs.h>
 #include <include/reshade.hpp>
 
-#include "../../../utils/dlss/debug.hpp"
 #include "../../../utils/dlss/temporal.hpp"
 #include "../../../utils/log.hpp"
 #include "../../../utils/state.hpp"
@@ -80,7 +79,6 @@ struct Recording {
   command_list* pending = nullptr;
   command_queue* executing_queue = nullptr;
   bool failed = false;
-  std::optional<renodx::utils::dlss::debug::TaggedResourceProviderHandle> debug_provider;
 
   void ReleaseTextures() {
     for (auto& slot : bindings) {
@@ -115,9 +113,6 @@ inline void Destroy(device* source) {
     renodx::utils::log::e("fate-extra upscaling: final GPU wait failed.");
   }
   fsr::DestroyContext();
-  if (state.debug_provider) {
-    renodx::utils::dlss::debug::UnregisterTaggedResourceProvider(*state.debug_provider);
-  }
   for (const auto& slot : state.bindings) {
     if (slot.inputs.handle) dev->free_descriptor_table(slot.inputs);
     if (slot.compose.handle) dev->free_descriptor_table(slot.compose);
@@ -182,20 +177,16 @@ inline bool ReadRows(device* dev, const buffer_range& range, const uint32_t (&in
 }
 
 inline void OnTaauDispatched(command_list* list) {
-  const auto log_once = [](bool* logged, const char* message) {
-    if (*logged) return;
-    *logged = true;
-    renodx::utils::log::i("fate-extra upscaling: ", message);
-  };
-  static bool logged_entry = false;
-  log_once(&logged_entry, "TAAU dispatch hook fired.");
   auto* dev = list->get_device();
   if (options::upscaler == static_cast<float>(options::Upscaler::TAAU)
       && options::frame_generation == static_cast<float>(options::FrameGeneration::OFF)) {
-    static bool logged_taau = false;
-    log_once(&logged_taau, "Upscaler is TAAU; leaving the game's pass alone.");
     return;
   }
+  const auto log_once = [](bool* logged, const char* message) {
+    if (*logged) return;
+    *logged = true;
+    renodx::utils::log::w("fate-extra upscaling: ", message);
+  };
   if (dev->get_api() != device_api::d3d12) {
     static bool logged_non_d3d12 = false;
     log_once(&logged_non_d3d12, "device is not D3D12.");
@@ -310,25 +301,6 @@ inline void OnTaauDispatched(command_list* list) {
   camera.motion_vectors_jittered = false;
   camera.reset = camera_cut;
 
-  const bool camera_valid = camera.camera_matrices_valid && camera.projection_valid
-                            && camera.camera.valid && camera.camera.position_valid;
-  static bool logged_camera = false;
-  static bool logged_invalid_camera = false;
-  if (!logged_camera) {
-    logged_camera = true;
-    logged_invalid_camera = !camera_valid;
-    renodx::utils::log::i("fate-extra upscaling: camera matrices_valid=", camera.camera_matrices_valid,
-                          " projection_valid=", camera.projection_valid, " camera_valid=", camera.camera.valid,
-                          " position_valid=", camera.camera.position_valid, " fov=", camera.camera_fov,
-                          " near=", camera.camera_near);
-  } else if (!camera_valid && !logged_invalid_camera) {
-    logged_invalid_camera = true;
-    renodx::utils::log::i("fate-extra upscaling: camera inputs became invalid: matrices_valid=",
-                          camera.camera_matrices_valid, " projection_valid=", camera.projection_valid,
-                          " camera_valid=", camera.camera.valid, " position_valid=", camera.camera.position_valid,
-                          " fov=", camera.camera_fov, " near=", camera.camera_near);
-  }
-
   observed_frame = true;
   if (!recording) {
     recording = std::make_unique<Recording>();
@@ -365,7 +337,6 @@ inline void OnTaauDispatched(command_list* list) {
         return;
       }
     }
-    state.debug_provider = renodx::utils::dlss::debug::RegisterTaggedResourceProvider(dev, "fate-extra");
     state.failed = false;
   }
   auto& state = *recording;
@@ -407,13 +378,21 @@ inline void OnTaauDispatched(command_list* list) {
   const auto view_buffer_size = dev->get_resource_desc(view_range->buffer).buffer.size;
   if (taau_buffer_size < taau_constants.offset + taau_constants.size
       || view_buffer_size < view_constants.offset + view_constants.size) {
-    renodx::utils::log::e("fate-extra upscaling: constant buffers are smaller than the required binding sizes.");
+    static bool logged_constant_size = false;
+    if (!logged_constant_size) {
+      logged_constant_size = true;
+      renodx::utils::log::e("fate-extra upscaling: constant buffers are smaller than the required binding sizes.");
+    }
     return;
   }
   if (slot.output_uav.handle) dev->destroy_resource_view(slot.output_uav);
   slot.output_uav = {};
   if (!dev->create_resource_view(output, write, resource_view_desc(format::r16g16b16a16_float), &slot.output_uav)) {
-    renodx::utils::log::e("fate-extra upscaling: missing TAA output view.");
+    static bool logged_output_view = false;
+    if (!logged_output_view) {
+      logged_output_view = true;
+      renodx::utils::log::e("fate-extra upscaling: missing TAA output view.");
+    }
     return;
   }
   const resource_view inputs[] = {depth_view, velocity_view};
@@ -488,17 +467,6 @@ inline void OnTaauDispatched(command_list* list) {
       .camera_cut = camera_cut,
       .camera = camera,
   };
-  if (state.debug_provider) {
-    const renodx::utils::dlss::debug::TaggedResource resources[] = {
-        {.tag = renodx::utils::dlss::debug::Tag::DEPTH, .resource = state.scene_depth, .frame_index = frame_index, .name = "scene_depth"},
-        {.tag = renodx::utils::dlss::debug::Tag::MOTION_VECTORS, .resource = state.motion, .frame_index = frame_index, .name = "motion_pixels"},
-        {.tag = renodx::utils::dlss::debug::Tag::INPUT_COLOR, .resource = color, .frame_index = frame_index, .name = "taau_input_color"},
-        {.tag = renodx::utils::dlss::debug::Tag::SCALING_OUTPUT_COLOR, .resource = state.upscaled, .frame_index = frame_index, .name = "upscaled"},
-    };
-    if (!renodx::utils::dlss::debug::PublishTaggedResources(*state.debug_provider, resources)) {
-      renodx::utils::log::e("fate-extra upscaling: could not publish tagged resources.");
-    }
-  }
   list->barrier(state.motion, read, write);
   list->barrier(state.scene_depth, read, write);
   snapshot->Apply();

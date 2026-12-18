@@ -22,6 +22,7 @@ struct State {
   HMODULE loader = nullptr;
   PfnFfxCreateContext create = nullptr;
   PfnFfxDestroyContext destroy = nullptr;
+  PfnFfxConfigure configure = nullptr;
   PfnFfxDispatch dispatch = nullptr;
   PfnFfxQuery query = nullptr;
   ffxContext context = nullptr;
@@ -33,6 +34,26 @@ struct State {
 };
 inline State state;
 
+inline bool Load() {
+  if (!state.load_attempted) {
+    state.load_attempted = true;
+    state.loader = LoadLibraryW((renodx::utils::path::GetExecutableBasePath() / L"amd_fidelityfx_loader_dx12.dll").c_str());
+    if (state.loader) {
+      state.create = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(state.loader, "ffxCreateContext"));
+      state.destroy = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(state.loader, "ffxDestroyContext"));
+      state.configure = reinterpret_cast<PfnFfxConfigure>(GetProcAddress(state.loader, "ffxConfigure"));
+      state.dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(state.loader, "ffxDispatch"));
+      state.query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(state.loader, "ffxQuery"));
+    }
+    if (!state.loader || !state.create || !state.destroy || !state.configure || !state.dispatch || !state.query) {
+      renodx::utils::log::w("fate-extra FSR: amd_fidelityfx_loader_dx12.dll or its exports are unavailable.");
+      state.failed = true;
+      return false;
+    }
+  }
+  return !state.failed;
+}
+
 inline void DestroyContext() {
   if (state.context) {
     state.destroy(&state.context, nullptr);
@@ -43,22 +64,7 @@ inline void DestroyContext() {
 }
 
 inline bool Evaluate(ID3D12GraphicsCommandList* commands, ID3D12Device* device, const EvaluateInputs& inputs) {
-  if (state.failed) return false;
-  if (!state.load_attempted) {
-    state.load_attempted = true;
-    state.loader = LoadLibraryW((renodx::utils::path::GetExecutableBasePath() / L"amd_fidelityfx_loader_dx12.dll").c_str());
-    if (state.loader) {
-      state.create = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(state.loader, "ffxCreateContext"));
-      state.destroy = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(state.loader, "ffxDestroyContext"));
-      state.dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(state.loader, "ffxDispatch"));
-      state.query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(state.loader, "ffxQuery"));
-    }
-    if (!state.loader || !state.create || !state.destroy || !state.dispatch || !state.query) {
-      renodx::utils::log::w("fate-extra FSR: amd_fidelityfx_loader_dx12.dll or its exports are unavailable.");
-      state.failed = true;
-      return false;
-    }
-  }
+  if (!Load()) return false;
   if (state.context && (state.output_width != inputs.output_width || state.output_height != inputs.output_height)) {
     DestroyContext();
   }
@@ -82,11 +88,6 @@ inline bool Evaluate(ID3D12GraphicsCommandList* commands, ID3D12Device* device, 
     }
     state.output_width = inputs.output_width;
     state.output_height = inputs.output_height;
-    ffxQueryGetProviderVersion provider = {};
-    provider.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-    if (state.query(&state.context, &provider.header) == FFX_API_RETURN_OK && provider.versionName != nullptr) {
-      renodx::utils::log::i("fate-extra FSR: provider ", provider.versionName, " (", provider.versionId, ")");
-    }
     reset = true;
   }
   ffxDispatchDescUpscale dispatch = {};

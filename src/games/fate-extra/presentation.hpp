@@ -15,7 +15,11 @@
 
 #include "../../utils/detour.hpp"
 #include "../../utils/log.hpp"
+#include "./amd-fsr/framegeneration/include/ffx_framegeneration.h"
+#include "./amd-fsr/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
+#include "./options.hpp"
 #include "./streamline.hpp"
+#include "./upscaling/fsr.hpp"
 
 namespace fate_extra::presentation {
 
@@ -30,6 +34,8 @@ using CopyDescriptorsSimple = void(STDMETHODCALLTYPE*)(
 struct State {
   reshade::api::device* device = nullptr;
   ID3D12Device* native_device = nullptr;
+  ffxContext ffx_swapchain_context = nullptr;
+  IDXGISwapChain4* ffx_swapchain = nullptr;
   CreateCommandQueue create_command_queue = nullptr;
   CreateSwapChain create_swap_chain = nullptr;
   CreateRenderTargetView create_render_target_view = nullptr;
@@ -116,7 +122,7 @@ inline HRESULT STDMETHODCALLTYPE HookCreateCommandQueue(
 inline HRESULT STDMETHODCALLTYPE HookCreateSwapChain(
     IDXGIFactory* self, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** swapchain) {
   static thread_local bool inside = false;
-  if (inside || streamline::state.proxy_device == nullptr) {
+  if (inside) {
     return state.create_swap_chain(self, device, desc, swapchain);
   }
   bool matches = false;
@@ -124,22 +130,112 @@ inline HRESULT STDMETHODCALLTYPE HookCreateSwapChain(
   ID3D12Device* queue_device = nullptr;
   if (device != nullptr && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&queue))) && queue != nullptr
       && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&queue_device))) && queue_device != nullptr) {
-    void* native = queue_device;
-    if (streamline::state.api.GetNativeInterface(queue_device, &native) == sl::Result::eOk) {
-      matches = native == state.native_device;
-      if (native != nullptr) {
-        static_cast<IUnknown*>(native)->Release();
+    if (streamline::state.proxy_device != nullptr) {
+      void* native = queue_device;
+      if (streamline::state.api.GetNativeInterface(queue_device, &native) == sl::Result::eOk) {
+        matches = native == state.native_device;
+        if (native != nullptr) {
+          static_cast<IUnknown*>(native)->Release();
+        }
       }
+    } else {
+      matches = queue_device == state.native_device;
     }
   }
   if (queue_device != nullptr) queue_device->Release();
-  if (queue != nullptr) queue->Release();
   if (!matches) {
+    if (queue != nullptr) queue->Release();
     static bool logged_mismatch = false;
     if (!logged_mismatch) {
       logged_mismatch = true;
-      renodx::utils::log::i("fate-extra presentation: swapchain device is not the hooked device.");
+      renodx::utils::log::w("fate-extra presentation: swapchain device is not the hooked device.");
     }
+    return state.create_swap_chain(self, device, desc, swapchain);
+  }
+  if (options::frame_generation == static_cast<float>(options::FrameGeneration::FSR)
+      && upscaling::fsr::Load()) {
+    if (state.ffx_swapchain_context != nullptr) {
+      ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 wait_for_presents = {
+          .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12,
+                     .pNext = nullptr},
+      };
+      upscaling::fsr::state.dispatch(&state.ffx_swapchain_context, &wait_for_presents.header);
+      upscaling::fsr::state.destroy(&state.ffx_swapchain_context, nullptr);
+      state.ffx_swapchain_context = nullptr;
+      state.ffx_swapchain = nullptr;
+    }
+    ffxCreateContextDescFrameGenerationSwapChainVersionDX12 swapchain_version = {
+        .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12, .pNext = nullptr},
+        .version = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION,
+    };
+    ffxCreateContextDescFrameGenerationSwapChainNewDX12 swapchain_new = {
+        .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_NEW_DX12,
+                   .pNext = &swapchain_version.header},
+        .swapchain = &state.ffx_swapchain,
+        .desc = desc,
+        .dxgiFactory = nullptr,
+        .gameQueue = queue,
+    };
+    const auto try_factory = [&](IDXGIFactory* factory) -> ffxReturnCode_t {
+      state.ffx_swapchain_context = nullptr;
+      state.ffx_swapchain = nullptr;
+      swapchain_new.dxgiFactory = factory;
+      inside = true;
+      const auto result = upscaling::fsr::state.create(&state.ffx_swapchain_context, &swapchain_new.header, nullptr);
+      inside = false;
+      if (result == FFX_API_RETURN_OK && state.ffx_swapchain != nullptr) {
+        return result;
+      }
+      if (state.ffx_swapchain_context != nullptr) {
+        upscaling::fsr::state.destroy(&state.ffx_swapchain_context, nullptr);
+      }
+      state.ffx_swapchain_context = nullptr;
+      state.ffx_swapchain = nullptr;
+      return result;
+    };
+    const char* factory_name = nullptr;
+    if (streamline::state.proxy_device != nullptr) {
+      void* upgraded = self;
+      const sl::Result upgrade_result = streamline::state.api.upgrade_interface(&upgraded);
+      if (upgrade_result == sl::Result::eOk && upgraded != nullptr && upgraded != self) {
+        auto* factory = static_cast<IDXGIFactory*>(upgraded);
+        const auto result = try_factory(factory);
+        factory->Release();
+        if (result == FFX_API_RETURN_OK && state.ffx_swapchain != nullptr) {
+          factory_name = "Streamline";
+        } else {
+          static bool logged_attempt = false;
+          if (!logged_attempt) {
+            logged_attempt = true;
+            renodx::utils::log::e(
+                "fate-extra presentation: FidelityFX frame generation swapchain creation through the Streamline factory failed (",
+                result, ").");
+          }
+        }
+      }
+    }
+    if (factory_name == nullptr) {
+      const auto result = try_factory(self);
+      if (result == FFX_API_RETURN_OK && state.ffx_swapchain != nullptr) {
+        factory_name = "native";
+      } else {
+        static bool logged_attempt = false;
+        if (!logged_attempt) {
+          logged_attempt = true;
+          renodx::utils::log::e(
+              "fate-extra presentation: FidelityFX frame generation swapchain creation through the native factory failed (",
+              result, ").");
+        }
+      }
+    }
+    if (factory_name != nullptr) {
+      if (queue != nullptr) queue->Release();
+      *swapchain = state.ffx_swapchain;
+      return S_OK;
+    }
+  }
+  if (streamline::state.proxy_device == nullptr) {
+    if (queue != nullptr) queue->Release();
     return state.create_swap_chain(self, device, desc, swapchain);
   }
   void* upgraded = self;
@@ -148,20 +244,24 @@ inline HRESULT STDMETHODCALLTYPE HookCreateSwapChain(
     static bool logged_upgrade_failure = false;
     if (!logged_upgrade_failure) {
       logged_upgrade_failure = true;
-      renodx::utils::log::i("fate-extra presentation: swapchain factory upgrade failed (",
+      renodx::utils::log::e("fate-extra presentation: swapchain factory upgrade failed (",
                             static_cast<uint32_t>(upgrade_result), ").");
     }
+    if (queue != nullptr) queue->Release();
     return state.create_swap_chain(self, device, desc, swapchain);
   }
   inside = true;
   const HRESULT result = static_cast<IDXGIFactory*>(upgraded)->CreateSwapChain(device, desc, swapchain);
   inside = false;
   static_cast<IDXGIFactory*>(upgraded)->Release();
+  if (queue != nullptr) queue->Release();
   if (FAILED(result)) {
-    renodx::utils::log::i("fate-extra presentation: swapchain creation through Streamline failed (",
-                          static_cast<uint32_t>(result), ").");
-  } else {
-    renodx::utils::log::i("fate-extra presentation: swapchain created through Streamline.");
+    static bool logged_create_failure = false;
+    if (!logged_create_failure) {
+      logged_create_failure = true;
+      renodx::utils::log::e("fate-extra presentation: swapchain creation through Streamline failed (",
+                            static_cast<uint32_t>(result), ").");
+    }
   }
   return result;
 }
@@ -223,11 +323,20 @@ inline void OnInitDevice(reshade::api::device* device) {
     renodx::utils::log::e("fate-extra presentation: hook installation failed: ", error.what());
     return;
   }
-  renodx::utils::log::i("fate-extra presentation: hooks installed.");
 }
 
 inline void OnDestroyDevice(reshade::api::device* device) {
   if (state.device != device) return;
+  if (state.ffx_swapchain_context != nullptr) {
+    ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 wait_for_presents = {
+        .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12,
+                   .pNext = nullptr},
+    };
+    upscaling::fsr::state.dispatch(&state.ffx_swapchain_context, &wait_for_presents.header);
+    upscaling::fsr::state.destroy(&state.ffx_swapchain_context, nullptr);
+    state.ffx_swapchain_context = nullptr;
+  }
+  state.ffx_swapchain = nullptr;
   try {
     const std::array hooks = {
         renodx::utils::detour::Function(&state.create_command_queue, &HookCreateCommandQueue),
@@ -251,7 +360,6 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   state.native_device = nullptr;
   state.device = nullptr;
   state.installed = false;
-  renodx::utils::log::i("fate-extra presentation: hooks removed.");
 }
 
 }  // namespace fate_extra::presentation

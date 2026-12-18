@@ -49,15 +49,11 @@ struct State {
   uint32_t hudless_format = 0u;
   uint32_t ui_format = 0u;
   uint32_t frames_to_generate_max = 0u;
-  uint32_t submitted = 0u;
-  uint32_t skipped = 0u;
-  uint32_t failed = 0u;
-  uint32_t log_count = 0u;
   bool logged_present_failure = false;
   bool logged_present_end_failure = false;
   bool logged_state_status = false;
-  bool logged_multiple_presents = false;
   bool logged_finish_failure = false;
+  bool logged_options_failure = false;
 };
 inline State state;
 
@@ -125,17 +121,12 @@ inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint
                                  || state.ui_format != options.uiBufferFormat));
     if (!changed) return sl::Result::eOk;
     const auto result = streamline::state.api.set_dlssg_options(sl::ViewportHandle(0u), options);
-    const auto message = renodx::utils::log::BuildString(
-        "fate-extra DLSS-G: options mode=", enabled ? "On" : "Off",
-        " frames=", options.numFramesToGenerate,
-        " back_buffers=", options.numBackBuffers,
-        " color=", options.colorWidth, "x", options.colorHeight,
-        " mvec=", options.mvecDepthWidth, "x", options.mvecDepthHeight,
-        " ui_recomposition=", options.enableUserInterfaceRecomposition == sl::Boolean::eTrue,
-        " result=", renodx::utils::log::AsHex(static_cast<uint32_t>(result)), ".");
-    reshade::log::message(
-        result == sl::Result::eOk ? reshade::log::level::info : reshade::log::level::error,
-        message.c_str());
+    if (result != sl::Result::eOk && !state.logged_options_failure) {
+      state.logged_options_failure = true;
+      renodx::utils::log::e(
+          "fate-extra DLSS-G: slDLSSGSetOptions failed (",
+          renodx::utils::log::AsHex(static_cast<uint32_t>(result)), ").");
+    }
     if (!enabled) {
       state.configured = false;
     } else if (result == sl::Result::eOk) {
@@ -179,7 +170,6 @@ inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint
     state.present_started = false;
     state.configured = false;
     state.reflex_on = false;
-    renodx::utils::log::i("fate-extra DLSS-G: disabled.");
     return;
   }
 
@@ -216,7 +206,6 @@ inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint
     }
     withdraw_tags();
     state.tags_active = false;
-    ++state.failed;
     state.token = nullptr;
     state.token_frame = UINT32_MAX;
     state.simulation_started = false;
@@ -319,7 +308,6 @@ inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint
       fail("slDLSSGSetOptions", options_result);
       return;
     }
-    ++state.submitted;
   } else {
     if (state.tags_active) {
       const auto result = withdraw_tags();
@@ -329,7 +317,6 @@ inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint
       }
       state.tags_active = false;
     }
-    ++state.skipped;
   }
 
   {
@@ -389,12 +376,6 @@ inline void OnFinishPresent(command_queue*, swapchain*) {
             "fate-extra DLSS-G: DLSS-G status ",
             renodx::utils::log::AsHex(static_cast<uint32_t>(dlssg_state.status)), ".");
       }
-      if (dlssg_state.numFramesActuallyPresented > 1u && !state.logged_multiple_presents) {
-        state.logged_multiple_presents = true;
-        renodx::utils::log::i(
-            "fate-extra DLSS-G: DLSS-G is generating frames, presented ",
-            dlssg_state.numFramesActuallyPresented, ".");
-      }
     }
   }
 
@@ -439,15 +420,6 @@ inline void OnFinishPresent(command_queue*, swapchain*) {
     }
   }
 
-  if (++state.log_count <= 1800u && state.log_count % 600u == 0u) {
-    renodx::utils::log::i(
-        "fate-extra DLSS-G: submitted=", state.submitted,
-        " skipped=", state.skipped,
-        " failed=", state.failed, ".");
-    state.submitted = 0u;
-    state.skipped = 0u;
-    state.failed = 0u;
-  }
 }
 
 inline void OnDestroyDevice(device* dev) {
@@ -483,15 +455,11 @@ inline void OnDestroyDevice(device* dev) {
   state.hudless_format = 0u;
   state.ui_format = 0u;
   state.frames_to_generate_max = 0u;
-  state.submitted = 0u;
-  state.skipped = 0u;
-  state.failed = 0u;
-  state.log_count = 0u;
   state.logged_present_failure = false;
   state.logged_present_end_failure = false;
   state.logged_state_status = false;
-  state.logged_multiple_presents = false;
   state.logged_finish_failure = false;
+  state.logged_options_failure = false;
   options::dlss_frames_to_generate_max = 0u;
 }
 

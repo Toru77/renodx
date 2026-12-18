@@ -18,6 +18,8 @@ r.ScreenPercentage=67
 
 FSR needs `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll` from AMD FidelityFX SDK v2.4.0 (`Kits/FidelityFX/signedbin`) next to `Record-Win64-Shipping.exe`.
 
+FSR frame generation needs `amd_fidelityfx_framegeneration_dx12.dll` from AMD FidelityFX SDK v2.4.0 (`Kits/FidelityFX/signedbin`) next to `Record-Win64-Shipping.exe`. Changing Frame Generation requires restarting the game.
+
 DLSS needs the Streamline 2.14.16 production DLLs `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and `nvngx_dlss.dll` next to `Record-Win64-Shipping.exe`.
 
 DLSS frame generation needs the Streamline 2.14.16 production DLLs `sl.dlss_g.dll`, `nvngx_dlssg.dll`, `sl.reflex.dll` and `sl.pcl.dll` from the Streamline SDK `bin/x64` folder next to `Record-Win64-Shipping.exe`.
@@ -28,6 +30,8 @@ DLSS frame generation needs an RTX 40/50 GPU; Reflex is turned on with it.
 
 Build with `cmake --build --preset ninja-x64-release --target fate-extra` after `vcvars64` and `cmake --preset ninja-x64`, and confirm `renodx-fate-extra.addon64` is produced. Link it into `Record\Binaries\Win64` next to `renodx-ue-extended.addon64` and launch the game. Confirm `ReShade.log` lists both add-ons and the overlay shows the four settings, with DLSS Preset visible only when Upscaler is DLSS and Frame Multiplier hidden.
 
-With Upscaler = FSR, `ReShade.log` shows `fate-extra FSR: provider ...` (FSR 4 on supported AMD GPUs, FSR 3.1 elsewhere) and the image is upscaled with the HUD and post-processing intact.
+With Upscaler = FSR, the image is upscaled with the HUD and post-processing intact.
 
-With an RTX GPU and the Streamline DLLs present, `ReShade.log` shows `fate-extra Streamline: DLSS available.` and `fate-extra Streamline: DLSS mode ...`; without them the Upscaler list has no DLSS entry.
+With an RTX GPU and the Streamline DLLs present, DLSS is available; without them the Upscaler list has no DLSS entry.
+
+When nothing fails, `ReShade.log` has no fate-extra lines.

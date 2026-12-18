@@ -11,7 +11,7 @@
 #include <include/reshade.hpp>
 
 #include "../../mods/shader.hpp"
-#include "../../utils/dlss/debug.hpp"
+#include "../../utils/platform.hpp"
 #include "../../utils/resource.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/state.hpp"
@@ -21,6 +21,7 @@
 #include "./upscaling/upscaling.hpp"
 #include "./frame_generation/inputs.hpp"
 #include "./frame_generation/dlssg.hpp"
+#include "./frame_generation/fsrfg.hpp"
 
 namespace {
 
@@ -79,6 +80,59 @@ renodx::utils::settings::Settings settings = {
         .format = "%dx",
         .is_visible = []() { return options::frame_generation == static_cast<float>(options::FrameGeneration::DLSS) && options::dlss_frames_to_generate_max > 1u; },
     },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::TEXT,
+        .label = "Engine.ini (%LOCALAPPDATA%\\typemoon\\Fate EXTRA Record Demo\\Saved\\Config\\WindowsNoEditor\\Engine.ini) needs r.TemporalAA.Upsampling=1 under [SystemSettings] for FSR and DLSS.",
+        .section = "Info",
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::TEXT,
+        .label = "Set the internal resolution with the in-game resolution scale option, or with r.ScreenPercentage in Engine.ini. The in-game option overrides Engine.ini.",
+        .section = "Info",
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::TEXT,
+        .label = "DLSS: sl.interposer.dll, sl.common.dll, sl.dlss.dll, nvngx_dlss.dll (Streamline 2.14.16) next to Record-Win64-Shipping.exe.",
+        .section = "Info",
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::TEXT,
+        .label = "DLSS frame generation (RTX 40/50): also sl.dlss_g.dll, nvngx_dlssg.dll, sl.reflex.dll, sl.pcl.dll.",
+        .section = "Info",
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::TEXT,
+        .label = "FSR: amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll (FidelityFX SDK 2.4.0 signedbin). FSR frame generation: also amd_fidelityfx_framegeneration_dx12.dll.",
+        .section = "Info",
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::TEXT,
+        .label = "Changing Frame Generation takes effect after restarting the game.",
+        .section = "Info",
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
+        .label = "Discord",
+        .section = "Info",
+        .on_click = []() {
+          renodx::utils::platform::LaunchURL("https://discord.com/invite/renodx");
+          return false;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
+        .label = "Patreon",
+        .section = "Info",
+        .on_click = []() {
+          renodx::utils::platform::LaunchURL("https://www.patreon.com/c/Toru77");
+          return false;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::TEXT,
+        .label = "Addon built by Toru.",
+        .section = "Info",
+    },
 };
 
 void OnPresetOff() {
@@ -122,12 +176,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_command_queue>(fate_extra::upscaling::OnDestroyQueue);
       reshade::register_event<reshade::addon_event::present>(fate_extra::frame_generation::OnPresent);
       reshade::register_event<reshade::addon_event::present>(fate_extra::frame_generation::dlssg::OnPresent);
+      reshade::register_event<reshade::addon_event::present>(fate_extra::frame_generation::fsrfg::OnPresent);
       reshade::register_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
       reshade::register_event<reshade::addon_event::finish_present>(fate_extra::frame_generation::dlssg::OnFinishPresent);
       reshade::register_event<reshade::addon_event::barrier>(fate_extra::frame_generation::OnBarrier);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::upscaling::Destroy);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::dlssg::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::fsrfg::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::presentation::OnDestroyDevice);
       break;
@@ -140,12 +196,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_command_queue>(fate_extra::upscaling::OnDestroyQueue);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::frame_generation::OnPresent);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::frame_generation::dlssg::OnPresent);
+      reshade::unregister_event<reshade::addon_event::present>(fate_extra::frame_generation::fsrfg::OnPresent);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
       reshade::unregister_event<reshade::addon_event::finish_present>(fate_extra::frame_generation::dlssg::OnFinishPresent);
       reshade::unregister_event<reshade::addon_event::barrier>(fate_extra::frame_generation::OnBarrier);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::upscaling::Destroy);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::dlssg::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::fsrfg::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::presentation::OnDestroyDevice);
       fate_extra::frame_generation::OnDestroyDevice(nullptr);
@@ -155,7 +213,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   }
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
-  renodx::utils::dlss::debug::UseTaggedResources(fdw_reason);
   renodx::utils::resource::Use(fdw_reason);
   renodx::mods::shader::Use(fdw_reason, custom_shaders);
   return TRUE;

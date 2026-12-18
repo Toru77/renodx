@@ -12,7 +12,6 @@
 #include <include/reshade.hpp>
 
 #include "../../../utils/bitwise.hpp"
-#include "../../../utils/dlss/debug.hpp"
 #include "../../../utils/log.hpp"
 #include "../../../utils/resource.hpp"
 #include "../../../utils/state.hpp"
@@ -53,10 +52,6 @@ struct State {
   EncodeParameters parameters = {};
   uint64_t published_frame = UINT64_MAX;
   uint32_t present_count = 0u;
-  uint32_t present_log_count = 0u;
-  uint32_t encode_copies = 0u;
-  uint32_t barrier_copies = 0u;
-  uint32_t dispatches = 0u;
   resource hudless_capture = {};
   resource_view hudless_capture_srv = {};
   resource final_capture = {};
@@ -67,7 +62,6 @@ struct State {
   resource_view ui_color_alpha_uav = {};
   pipeline_layout layout = {};
   pipeline ui_extract = {};
-  std::optional<renodx::utils::dlss::debug::TaggedResourceProviderHandle> debug_provider;
 
   void ReleaseTextures(device* dev) {
     if (dev != nullptr) {
@@ -102,10 +96,6 @@ struct State {
     }
     ui_extract = {};
     layout = {};
-    if (debug_provider) {
-      renodx::utils::dlss::debug::UnregisterTaggedResourceProvider(*debug_provider);
-      debug_provider.reset();
-    }
     chain = nullptr;
     owner = nullptr;
     queue = nullptr;
@@ -185,7 +175,11 @@ inline bool EnsureResources(device* dev, resource capture_source, resource back_
             nullptr, resource_usage::shader_resource, &state.ui_color_alpha)
         || !dev->create_resource_view(state.ui_color_alpha, resource_usage::unordered_access,
                                       resource_view_desc(output_view_format), &state.ui_color_alpha_uav)) {
-      renodx::utils::log::e("fate-extra frame generation: texture allocation failed.");
+      static bool logged_texture_failure = false;
+      if (!logged_texture_failure) {
+        logged_texture_failure = true;
+        renodx::utils::log::e("fate-extra frame generation: texture allocation failed.");
+      }
       state.ReleaseTextures(dev);
       return false;
     }
@@ -205,7 +199,11 @@ inline bool EnsureResources(device* dev, resource capture_source, resource back_
             .visibility = shader_stage::all_compute}),
     };
     if (!dev->create_pipeline_layout(static_cast<uint32_t>(params.size()), params.data(), &state.layout)) {
-      renodx::utils::log::e("fate-extra frame generation: pipeline layout creation failed.");
+      static bool logged_layout_failure = false;
+      if (!logged_layout_failure) {
+        logged_layout_failure = true;
+        renodx::utils::log::e("fate-extra frame generation: pipeline layout creation failed.");
+      }
       return false;
     }
     shader_desc shader = {.code = __ui_extract.data(), .code_size = __ui_extract.size()};
@@ -217,12 +215,12 @@ inline bool EnsureResources(device* dev, resource capture_source, resource back_
     if (!dev->create_pipeline(state.layout, 1, &subobject, &state.ui_extract)) {
       dev->destroy_pipeline_layout(state.layout);
       state.layout = {};
-      renodx::utils::log::e("fate-extra frame generation: pipeline creation failed.");
+      static bool logged_pipeline_failure = false;
+      if (!logged_pipeline_failure) {
+        logged_pipeline_failure = true;
+        renodx::utils::log::e("fate-extra frame generation: pipeline creation failed.");
+      }
       return false;
-    }
-    state.debug_provider = renodx::utils::dlss::debug::RegisterTaggedResourceProvider(dev, "fate-extra-fg");
-    if (!state.debug_provider) {
-      renodx::utils::log::e("fate-extra frame generation: could not register tagged resource provider.");
     }
   }
   return true;
@@ -305,26 +303,13 @@ inline void OnFinalEncodeDrawn(command_list* list) {
   state.scene_target = render_target;
   state.scene_clone = scene_clone;
   const auto source = (scene_clone.handle != 0u) ? scene_clone : render_target;
-  static bool logged_source = false;
-  if (!logged_source) {
-    logged_source = true;
-    renodx::utils::log::i("fate-extra frame generation: capture source ",
-                          (scene_clone.handle != 0u ? "clone" : "render target"),
-                          " format=", dev->get_resource_desc(source).texture.format);
-  }
   if (!EnsureResources(dev, source, back_buffer)) return;
   list->barrier(source, resource_usage::render_target, resource_usage::copy_source);
   list->barrier(state.hudless_capture, resource_usage::shader_resource, resource_usage::copy_dest);
   list->copy_resource(source, state.hudless_capture);
-  ++state.encode_copies;
   state.encode_pending = true;
   list->barrier(state.hudless_capture, resource_usage::copy_dest, resource_usage::shader_resource);
   list->barrier(source, resource_usage::copy_source, resource_usage::render_target);
-  static bool logged_captured = false;
-  if (!logged_captured) {
-    logged_captured = true;
-    renodx::utils::log::i("fate-extra frame generation: HUD-less captured from final encode.");
-  }
 }
 
 inline void OnBarrier(
@@ -345,24 +330,12 @@ inline void OnBarrier(
     const bool leaves_render_target =
         renodx::utils::bitwise::HasFlag(old_states[i], resource_usage::render_target)
         && !renodx::utils::bitwise::HasFlag(new_states[i], resource_usage::render_target);
-    static bool logged_barrier = false;
-    if (!logged_barrier) {
-      logged_barrier = true;
-      renodx::utils::log::i(
-          "fate-extra frame generation: barrier old=",
-          renodx::utils::log::AsHex(static_cast<uint32_t>(old_states[i])),
-          " new=",
-          renodx::utils::log::AsHex(static_cast<uint32_t>(new_states[i])),
-          " leaves_render_target=",
-          leaves_render_target);
-    }
     if (!leaves_render_target) continue;
     if (!state.encode_pending) continue;
     if (state.final_capture.handle == 0u) return;
     list->barrier(state.scene_clone, resource_usage::render_target, resource_usage::copy_source);
     list->barrier(state.final_capture, resource_usage::shader_resource, resource_usage::copy_dest);
     list->copy_resource(state.scene_clone, state.final_capture);
-    ++state.barrier_copies;
     list->barrier(state.final_capture, resource_usage::copy_dest, resource_usage::shader_resource);
     list->barrier(state.scene_clone, resource_usage::copy_source, resource_usage::render_target);
     state.final_captured = true;
@@ -377,19 +350,6 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
   const std::unique_lock lock(state.mutex);
   auto* dev = queue->get_device();
   if (dev == nullptr || state.chain != swapchain || state.owner != dev) return;
-  static uint32_t present_logs = 0u;
-  if (++state.present_log_count >= 600u) {
-    state.present_log_count = 0u;
-    if (present_logs < 3u) {
-      ++present_logs;
-      renodx::utils::log::i("fate-extra frame generation: encode_copies=", state.encode_copies,
-                            " barrier_copies=", state.barrier_copies,
-                            " dispatches=", state.dispatches);
-      state.encode_copies = 0u;
-      state.barrier_copies = 0u;
-      state.dispatches = 0u;
-    }
-  }
   state.queue = queue;
   if (++state.present_count >= 120u) {
     state.present_count = 0u;
@@ -441,28 +401,11 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
   commands->push_constants(shader_stage::all_compute, state.layout, 2u, 0u,
                            static_cast<uint32_t>(sizeof(EncodeParameters) / sizeof(uint32_t)), &parameters);
   commands->dispatch((state.width + 7u) / 8u, (state.height + 7u) / 8u, 1u);
-  ++state.dispatches;
   state.final_captured = false;
   commands->barrier(state.hudless, resource_usage::unordered_access, resource_usage::shader_resource);
   commands->barrier(state.ui_color_alpha, resource_usage::unordered_access, resource_usage::shader_resource);
   state.published_frame = upscaling::frame_index;
   queue->flush_immediate_command_list();
-
-  if (state.debug_provider) {
-    const renodx::utils::dlss::debug::TaggedResource resources[] = {
-        {.tag = renodx::utils::dlss::debug::Tag::OTHER,
-         .resource = state.hudless,
-         .frame_index = upscaling::frame_index,
-         .name = "fg_hudless"},
-        {.tag = renodx::utils::dlss::debug::Tag::OTHER,
-         .resource = state.ui_color_alpha,
-         .frame_index = upscaling::frame_index,
-         .name = "fg_ui_color_alpha"},
-    };
-    if (!renodx::utils::dlss::debug::PublishTaggedResources(*state.debug_provider, resources)) {
-      renodx::utils::log::e("fate-extra frame generation: could not publish tagged resources.");
-    }
-  }
 }
 
 }  // namespace fate_extra::frame_generation
