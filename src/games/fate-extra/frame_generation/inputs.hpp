@@ -1,12 +1,10 @@
 #pragma once
 
-#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
-#include <unordered_map>
 #include <vector>
 
 #include <embed/ui_extract.h>
@@ -14,6 +12,7 @@
 
 #include "../../../utils/dlss/debug.hpp"
 #include "../../../utils/log.hpp"
+#include "../../../utils/state.hpp"
 #include "../options.hpp"
 #include "../upscaling/upscaling.hpp"
 
@@ -27,8 +26,6 @@ struct State {
   device* owner = nullptr;
   command_queue* queue = nullptr;
   std::vector<resource> back_buffers;
-  std::unordered_map<command_list*, resource> bound_back_buffers;
-  uint32_t back_buffer_draws = 0u;
   bool hudless_captured = false;
   uint32_t width = 0u;
   uint32_t height = 0u;
@@ -82,8 +79,6 @@ struct State {
     owner = nullptr;
     queue = nullptr;
     back_buffers.clear();
-    bound_back_buffers.clear();
-    back_buffer_draws = 0u;
     hudless_captured = false;
   }
 };
@@ -182,8 +177,6 @@ inline void OnInitSwapchain(swapchain* swapchain, bool) {
       state.ReleaseTextures(dev);
     }
   }
-  state.bound_back_buffers.clear();
-  state.back_buffer_draws = 0u;
   state.hudless_captured = false;
 }
 
@@ -205,56 +198,25 @@ inline void OnDestroyDevice(device* dev) {
   state.ReleaseAll(state.owner);
 }
 
-inline void OnBindRenderTargetsAndDepthStencil(
-    command_list* list, uint32_t count, const resource_view* rtvs, resource_view) {
+inline void OnFinalEncodeDrawn(command_list* list) {
   if (options::frame_generation == static_cast<float>(options::FrameGeneration::OFF)) return;
   if (list == nullptr) return;
   const std::unique_lock lock(state.mutex);
   if (state.chain == nullptr) return;
-  resource back_buffer = {};
-  if (count > 0u && rtvs != nullptr && list->get_device() != nullptr) {
-    back_buffer = list->get_device()->get_resource_from_view(rtvs[0]);
-  }
-  if (back_buffer.handle != 0u
-      && std::ranges::find(state.back_buffers, back_buffer) != state.back_buffers.end()) {
-    state.bound_back_buffers[list] = back_buffer;
-  } else {
-    state.bound_back_buffers.erase(list);
-  }
-}
-
-inline bool OnDrawCommand(command_list* list) {
-  if (options::frame_generation == static_cast<float>(options::FrameGeneration::OFF)) return false;
-  if (list == nullptr) return false;
-  const std::unique_lock lock(state.mutex);
-  const auto it = state.bound_back_buffers.find(list);
-  if (it == state.bound_back_buffers.end()) return false;
-  ++state.back_buffer_draws;
-  if (state.back_buffer_draws != 2u) return false;
   auto* dev = list->get_device();
-  if (dev == nullptr || !EnsureResources(dev, it->second)) return false;
-  const auto back_buffer = it->second;
-  list->barrier(back_buffer, resource_usage::render_target, resource_usage::copy_source);
+  if (dev == nullptr) return;
+  const auto render_target_view = renodx::utils::state::GetRenderTarget(list, 0u);
+  if (render_target_view.handle == 0u) return;
+  const auto render_target = dev->get_resource_from_view(render_target_view);
+  if (render_target.handle == 0u || render_target.handle != state.chain->get_current_back_buffer().handle) return;
+  if (state.hudless_captured) return;
+  if (!EnsureResources(dev, render_target)) return;
+  list->barrier(render_target, resource_usage::render_target, resource_usage::copy_source);
   list->barrier(state.hudless, resource_usage::shader_resource, resource_usage::copy_dest);
-  list->copy_resource(back_buffer, state.hudless);
+  list->copy_resource(render_target, state.hudless);
   list->barrier(state.hudless, resource_usage::copy_dest, resource_usage::shader_resource);
-  list->barrier(back_buffer, resource_usage::copy_source, resource_usage::render_target);
+  list->barrier(render_target, resource_usage::copy_source, resource_usage::render_target);
   state.hudless_captured = true;
-  return false;
-}
-
-inline bool OnDraw(command_list* list, uint32_t, uint32_t, uint32_t, uint32_t) {
-  return OnDrawCommand(list);
-}
-
-inline bool OnDrawIndexed(command_list* list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
-  return OnDrawCommand(list);
-}
-
-inline bool OnDrawOrDispatchIndirect(
-    command_list* list, indirect_command type, resource, uint64_t, uint32_t, uint32_t) {
-  if (type != indirect_command::draw && type != indirect_command::draw_indexed) return false;
-  return OnDrawCommand(list);
 }
 
 inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, const rect*, uint32_t, const rect*) {
@@ -322,9 +284,7 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
     }
   }
 
-  state.back_buffer_draws = 0u;
   state.hudless_captured = false;
-  state.bound_back_buffers.clear();
 }
 
 }  // namespace fate_extra::frame_generation
