@@ -96,6 +96,9 @@ inline bool Evaluate(ID3D12GraphicsCommandList* commands, ID3D12Device* device, 
   dispatch.color = ffxApiGetResourceDX12(inputs.color, FFX_API_RESOURCE_STATE_COMPUTE_READ);
   dispatch.depth = ffxApiGetResourceDX12(inputs.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
   dispatch.motionVectors = ffxApiGetResourceDX12(inputs.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+  if (inputs.reactive != nullptr) {
+    dispatch.reactive = ffxApiGetResourceDX12(inputs.reactive, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+  }
   dispatch.output = ffxApiGetResourceDX12(inputs.output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
   dispatch.jitterOffset = {inputs.jitter_x, inputs.jitter_y};
   dispatch.motionVectorScale = {1.f, 1.f};

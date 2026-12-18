@@ -58,6 +58,63 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return options::upscaler == static_cast<float>(options::Upscaler::DLSS); },
     },
     new renodx::utils::settings::Setting{
+        .key = "GhostingMarkedPixels",
+        .binding = &options::ghosting_marked_pixels,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Anti-Ghosting: Marked Pixels",
+        .section = "Upscaling",
+        .tooltip = "Less history on pixels the game marks.",
+        .is_visible = []() {
+          return options::upscaler == static_cast<float>(options::Upscaler::FSR)
+                 || options::upscaler == static_cast<float>(options::Upscaler::DLSS);
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "GhostingLostMotion",
+        .binding = &options::ghosting_lost_motion,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Anti-Ghosting: Lost Motion",
+        .section = "Upscaling",
+        .tooltip = "Drops history where movement data disappears.",
+        .is_visible = []() {
+          return options::upscaler == static_cast<float>(options::Upscaler::FSR)
+                 || options::upscaler == static_cast<float>(options::Upscaler::DLSS);
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "GhostingStrength",
+        .binding = &options::ghosting_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 90.f,
+        .can_reset = true,
+        .label = "Anti-Ghosting Strength",
+        .section = "Upscaling",
+        .min = 0.f,
+        .max = 100.f,
+        .is_visible = []() {
+          return options::upscaler == static_cast<float>(options::Upscaler::FSR)
+                 || options::upscaler == static_cast<float>(options::Upscaler::DLSS);
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "GhostingShowMask",
+        .binding = &options::ghosting_show_mask,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Show Anti-Ghosting Mask",
+        .section = "Upscaling",
+        .tooltip = "Red: marked. Green: lost motion. Blue: has movement data.",
+        .is_visible = []() {
+          return options::upscaler == static_cast<float>(options::Upscaler::FSR)
+                 || options::upscaler == static_cast<float>(options::Upscaler::DLSS);
+        },
+    },
+    new renodx::utils::settings::Setting{
         .key = "FrameGeneration",
         .binding = &options::frame_generation,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,

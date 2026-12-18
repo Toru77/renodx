@@ -274,6 +274,9 @@ inline bool EvaluateDlss(ID3D12GraphicsCommandList* commands, uint32_t frame_ind
   sl::Resource motion_resource = {
       sl::ResourceType::eTex2d, inputs.motion, nullptr, nullptr,
       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+  sl::Resource reactive_resource = {
+      sl::ResourceType::eTex2d, inputs.reactive, nullptr, nullptr,
+      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
   sl::Resource output_resource = {
       sl::ResourceType::eTex2d, inputs.output, nullptr, nullptr,
       D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
@@ -285,10 +288,12 @@ inline bool EvaluateDlss(ID3D12GraphicsCommandList* commands, uint32_t frame_ind
       &depth_resource, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilEvaluate, &render_extent};
   sl::ResourceTag motion_tag = {
       &motion_resource, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilEvaluate, &render_extent};
+  sl::ResourceTag reactive_tag = {
+      &reactive_resource, sl::kBufferTypeBiasCurrentColorHint, sl::ResourceLifecycle::eValidUntilEvaluate, &render_extent};
   sl::ResourceTag output_tag = {
       &output_resource, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilEvaluate, &output_extent};
-  const sl::BaseStructure* evaluate_inputs[] = {&viewport, &depth_tag, &motion_tag, &color_tag, &output_tag};
-  result = state.evaluate_feature(sl::kFeatureDLSS, *token, evaluate_inputs, 5u,
+  const sl::BaseStructure* evaluate_inputs[] = {&viewport, &depth_tag, &motion_tag, &color_tag, &output_tag, &reactive_tag};
+  result = state.evaluate_feature(sl::kFeatureDLSS, *token, evaluate_inputs, (inputs.reactive != nullptr ? 6u : 5u),
                                   reinterpret_cast<sl::CommandBuffer*>(commands));
   if (!check("slEvaluateFeature", result)) return false;
   return true;

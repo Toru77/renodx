@@ -11,6 +11,7 @@ struct EvaluateInputs {
   ID3D12Resource* color = nullptr;
   ID3D12Resource* depth = nullptr;
   ID3D12Resource* motion = nullptr;
+  ID3D12Resource* reactive = nullptr;
   ID3D12Resource* output = nullptr;
   uint32_t render_width = 0u;
   uint32_t render_height = 0u;
