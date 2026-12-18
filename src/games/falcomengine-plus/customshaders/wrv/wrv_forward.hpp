@@ -593,9 +593,12 @@ struct WrvForwardDrawCallback {
 
     if (gbuffer_flag >= 0) {
       const uint32_t flag = static_cast<uint32_t>(gbuffer_flag);
-      const uint32_t role_flag = (blended ? falcom_world::contract::kForwardEnvGlassFlag
-                                          : falcom_world::contract::kForwardEnvCharacterFlag);
-      if ((flag & role_flag) == 0u) {
+      const bool accepted =
+          blended ? (flag == 0u
+                     || (flag & (falcom_world::contract::kForwardEnvGlassFlag
+                                 | falcom_world::contract::kForwardEnvCharacterFlag)) != 0u)
+                  : (flag & falcom_world::contract::kForwardEnvCharacterFlag) != 0u;
+      if (!accepted) {
         if (blended && g_forward.glass_exports == 0u) {
           g_forward.glass_reason = "flag";
         }

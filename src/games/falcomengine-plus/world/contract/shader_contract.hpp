@@ -453,7 +453,7 @@ inline const char* ForwardEnvIneligibility(const ForwardEnvInfo& info) {
   if (info.verdict != ForwardEnvVerdict::ForwardEnv) return "not_forward_env";
   if (!info.material) return "no_material_cb";
   // Kai writes the flag to o1.z or computes it, so a negative literal is structurally admitted.
-  if (info.gbuffer_flag >= 0
+  if (info.gbuffer_flag > 0
       && (static_cast<uint32_t>(info.gbuffer_flag) & (kForwardEnvCharacterFlag | kForwardEnvGlassFlag)) == 0u) {
     return "no_consumer";
   }

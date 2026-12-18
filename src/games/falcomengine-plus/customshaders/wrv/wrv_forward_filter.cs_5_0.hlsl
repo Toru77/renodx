@@ -30,15 +30,65 @@ void main(uint2 p : SV_DispatchThreadID)
     return;
   }
   const bool opaque = wrv_pass_flags.y != 0u;
-  const int stride = opaque ? 1 : 2;
   const int2 ip = int2(p);
   const int2 limit = int2(size) - 1;
-  const float3 centre_rgb = g_frr_in.Load(int3(p, 0)).rgb;
+  const float4 centre_sample = g_frr_in.Load(int3(p, 0));
+  const bool centre_hole = centre_sample.a < 0.75;
+  const float3 centre_rgb = centre_sample.rgb;
   const float centre_depth = opaque ? g_depth.Load(int3(p, 0)).x : float(packed >> 8u) * (1.0 / 16777215.0);
   const float3 centre_normal = opaque ? DecodeFalcomMrtNormalAsGame(g_mrt0.Load(int3(p, 0)).xy) : float3(0.0, 0.0, 0.0);
 
   float3 sum = 0.0;
   float weight_sum = 0.0;
+  if (centre_hole)
+  {
+    for (uint search = 0u; search < 2u; ++search)
+    {
+      if (search == 1u && weight_sum > 1e-4) break;
+      const int stride = search == 0u ? (opaque ? 2 : 4) : (opaque ? 4 : 10);
+      [unroll]
+      for (int dy = -2; dy <= 2; ++dy)
+      {
+        [unroll]
+        for (int dx = -2; dx <= 2; ++dx)
+        {
+          if (dx == 0 && dy == 0) continue;
+          const int2 q = ip + int2(dx, dy) * stride;
+          if (q.x < 0 || q.y < 0 || q.x > limit.x || q.y > limit.y) continue;
+          const uint neighbour_packed = g_lod_export.Load(int3(q, 0));
+          if (neighbour_packed == 0u) continue;
+          const float4 neighbour_sample = g_frr_in.Load(int3(q, 0));
+          if (neighbour_sample.a < 0.75) continue;
+          const float neighbour_depth =
+              opaque ? g_depth.Load(int3(q, 0)).x : float(neighbour_packed >> 8u) * (1.0 / 16777215.0);
+          const float relative_depth = abs(neighbour_depth - centre_depth) / max(centre_depth, 1e-4);
+          if (relative_depth > 0.03) continue;
+          const float radius2 = float(dx * dx + dy * dy);
+          float weight = exp(-radius2 / (2.0 * 2.25));
+          weight *= exp(-0.5 * (relative_depth / 0.01) * (relative_depth / 0.01));
+          if (opaque)
+          {
+            const float3 neighbour_normal = DecodeFalcomMrtNormalAsGame(g_mrt0.Load(int3(q, 0)).xy);
+            weight *= pow(saturate(dot(centre_normal, neighbour_normal)), 8.0);
+          }
+          if (weight < 1e-4) continue;
+          sum += weight * neighbour_sample.rgb;
+          weight_sum += weight;
+        }
+      }
+    }
+    if (weight_sum > 1e-4)
+    {
+      g_frr_out[p] = float4(WrvClampFp16(sum / weight_sum), 1.0);
+    }
+    else
+    {
+      g_frr_out[p] = float4(WrvClampFp16(centre_rgb), 1.0);
+    }
+    return;
+  }
+
+  const int stride = opaque ? 1 : 2;
   [unroll]
   for (int dy = -2; dy <= 2; ++dy)
   {
@@ -55,6 +105,8 @@ void main(uint2 p : SV_DispatchThreadID)
       if (q.x < 0 || q.y < 0 || q.x > limit.x || q.y > limit.y) continue;
       const uint neighbour_packed = g_lod_export.Load(int3(q, 0));
       if (neighbour_packed == 0u) continue;
+      const float4 neighbour_sample = g_frr_in.Load(int3(q, 0));
+      if (neighbour_sample.a < 0.75) continue;
       const float neighbour_depth =
           opaque ? g_depth.Load(int3(q, 0)).x : float(neighbour_packed >> 8u) * (1.0 / 16777215.0);
       const float relative_depth = abs(neighbour_depth - centre_depth) / max(centre_depth, 1e-4);
@@ -67,7 +119,7 @@ void main(uint2 p : SV_DispatchThreadID)
         weight *= pow(saturate(dot(centre_normal, neighbour_normal)), 8.0);
       }
       if (weight < 1e-4) continue;
-      sum += weight * g_frr_in.Load(int3(q, 0)).rgb;
+      sum += weight * neighbour_sample.rgb;
       weight_sum += weight;
     }
   }

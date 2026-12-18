@@ -211,12 +211,15 @@ void main(uint2 p : SV_DispatchThreadID)
   }
 
   float3 probe_radiance = 0.0;
+  bool probe_hole = false;
   if (ssr_weight < 0.99)
   {
     const WrvReflectionResult reflection =
         WrvTraceReflection(position, normal, reflection_dir, roughness, camera, g_probe_front, g_probe_colour, g_sky,
                            g_env_cube, g_linear_sampler, g_refl_world_cache);
     probe_radiance = reflection.radiance;
+    probe_hole = (reflection.probe_result == 2u && reflection.cache_weight <= 0.0
+                  && reflection.probe_colour_weight <= 0.0);
     // M4.2e: refl_miss.z is zeroed for the forward trace (t8 is unbound), so the miss fallback takes no cubemap sample.
     // On a miss path take the remembered sky directly for both zero and partial sky confidence, giving a smooth sky
     // radiance with no dark seam and no cubemap fallback.
@@ -234,7 +237,7 @@ void main(uint2 p : SV_DispatchThreadID)
     }
   }
   const float3 radiance = lerp(probe_radiance, ssr_rgb, ssr_weight) * forward_intensity;
-  const float4 out_color = float4(WrvClampFp16(radiance), 1.0);
+  const float4 out_color = float4(WrvClampFp16(radiance), probe_hole ? 0.5 : 1.0);
   if (half_res)
   {
     [unroll]
