@@ -297,9 +297,9 @@ inline float g_refl_forward_intensity = 1.f;
 inline float g_refl_forward_roughness = 1.f;
 inline float g_refl_forward_ssr = 1.f;
 inline float g_refl_forward_max_draws = 64.f;
-// M4.2e half-res forward trace: one representative pixel per 2x2 block, written to all non-zero pixels of the full-res
-// forward reflection targets.
-inline float g_refl_forward_half_res = 1.f;
+// M4.2e/M4.2f half-res forward trace: one representative pixel per 2x2 block, written to all non-zero pixels of the
+// full-resolution forward reflection targets. Off traces full-res and runs the forward bilateral filter.
+inline float g_refl_forward_half_res = 0.f;
 // 0 Sky + Env cube, 1 Env cube only, 2 Sky only, 3 Black.
 inline float g_refl_miss_fallback = 0.f;
 inline float g_refl_miss_strength = 1.f;

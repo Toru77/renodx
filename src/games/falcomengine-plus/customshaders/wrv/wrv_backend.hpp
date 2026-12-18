@@ -555,6 +555,7 @@ struct WrvBackendState {
   ID3D11ComputeShader* water_trace_cs = nullptr;
   // M4.2 forward t17 reflection trace. Optional like the probe path, so a failure leaves forward draws on the cube.
   ID3D11ComputeShader* forward_trace_cs = nullptr;
+  ID3D11ComputeShader* forward_filter_cs = nullptr;
   // M3.24p Kai water wave normal reissue: optional like the probe shaders, so a failure leaves the wave texture unused.
   ID3D11PixelShader* water_wave_normal_ps = nullptr;
   ID3D11DepthStencilState* water_wave_depth_le = nullptr;
@@ -1505,6 +1506,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.refl_fill_apply_cs);
   ReleaseCom(state.water_trace_cs);
   ReleaseCom(state.forward_trace_cs);
+  ReleaseCom(state.forward_filter_cs);
   ReleaseCom(state.water_wave_normal_ps);
   ReleaseCom(state.water_wave_depth_le);
   ReleaseCom(state.water_wave_depth_ge);
@@ -2230,6 +2232,9 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
   }
   if (state.forward_trace_cs == nullptr) {
     CreateComputeShader(device, __wrv_forward_trace, &state.forward_trace_cs);
+  }
+  if (state.forward_filter_cs == nullptr) {
+    CreateComputeShader(device, __wrv_forward_filter, &state.forward_filter_cs);
   }
   // M3.24p Kai water wave normal reissue: optional like the probe shaders, so a failure leaves the wave texture unused.
   if (state.water_wave_normal_ps == nullptr) {
@@ -6275,14 +6280,25 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
   pass.ao_params[0] = g_refl_forward_intensity;
   pass.ao_params[1] = g_refl_forward_roughness;
   UploadPassConstants(context, pass);
+  const bool forward_filter = state.forward_filter_cs != nullptr && g_forward.frr_scratch.uav != nullptr
+                              && g_forward.frr_scratch.srv != nullptr;
+  ID3D11UnorderedAccessView* const trace_target = forward_filter ? g_forward.frr_scratch.uav : frr_target->uav;
   context->CSSetShaderResources(0u, 1u, &lod_target->srv);
-  context->CSSetUnorderedAccessViews(0u, 1u, &frr_target->uav, nullptr);
+  context->CSSetUnorderedAccessViews(0u, 1u, &trace_target, nullptr);
   PassBegin(context, profiler::WrvGpuRow::FORWARD_TRACE);
   context->Dispatch(CeilDiv(forward_half_res ? CeilDiv(internal_w, 2u) : internal_w, 8u),
                     CeilDiv(forward_half_res ? CeilDiv(internal_h, 2u) : internal_h, 8u), 1u);
+  if (forward_filter) {
+    context->CSSetUnorderedAccessViews(0u, 1u, &frr_target->uav, nullptr);
+    ID3D11ShaderResourceView* const filter_views[4] = {g_forward.frr_scratch.srv, lod_target->srv,
+                                                       state.last_depth_srv, state.last_mrt0_srv};
+    context->CSSetShaderResources(0u, 4u, filter_views);
+    context->CSSetShader(state.forward_filter_cs, nullptr, 0u);
+    context->Dispatch(CeilDiv(internal_w, 8u), CeilDiv(internal_h, 8u), 1u);
+  }
   PassEnd(context, profiler::WrvGpuRow::FORWARD_TRACE);
   context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
-  context->CSSetShaderResources(0u, 1u, kNullSrvs);
+  context->CSSetShaderResources(0u, 4u, kNullSrvs);
   context->CSSetShaderResources(16u, 3u, kNullSrvs);
   saved_compute.Restore(context);
   if (state.last_scene_refl_cb_valid) {

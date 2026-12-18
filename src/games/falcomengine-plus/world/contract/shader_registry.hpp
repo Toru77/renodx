@@ -73,6 +73,16 @@ struct ShaderCode {
   std::vector<dxbc::SignatureElement> outputs;
 };
 
+struct ForwardEnvLiveInfo {
+  bool seen_blended = false;
+  bool seen_opaque = false;
+  uint32_t rtv_count = 0u;
+  uint32_t rt0_w = 0u;
+  uint32_t rt0_h = 0u;
+  uint32_t src_blend = 0u;
+  uint32_t dest_blend = 0u;
+};
+
 struct ShaderRegistry {
   std::shared_mutex mutex;
   std::unordered_map<uint64_t, ShaderTraits> vertex;
@@ -81,7 +91,9 @@ struct ShaderRegistry {
   // A74 M1.6, by original hash: ALL_SITES bytecode (entries are never erased, so create_pipeline may point at them),
   // and patch status. forward_env_original maps a patched CRC32 to its original hash.
   std::unordered_map<uint32_t, std::vector<uint8_t>> forward_env_patched;
+  std::unordered_map<uint32_t, std::vector<uint8_t>> forward_env_bytecode;
   std::unordered_map<uint32_t, std::string> forward_env_patch;
+  std::unordered_map<uint32_t, ForwardEnvLiveInfo> forward_env_live;
   std::unordered_map<uint32_t, uint32_t> forward_env_original;
   std::atomic<uint32_t> forward_env_create_calls{0u};
   std::unordered_map<uint64_t, std::shared_ptr<const ShaderCode>> deforming_code;  // by VS pipeline handle
@@ -324,6 +336,7 @@ inline bool OnCreatePipelineForwardEnvPatch(
       std::unique_lock lock(registry.mutex);
       if (need_patch) {
         registry.forward_env_patch.try_emplace(hash, std::move(status));
+        registry.forward_env_bytecode.try_emplace(hash, bytes, bytes + desc->code_size);
         if (result.valid) {
           registry.forward_env_original.try_emplace(
               renodx::utils::hash::ComputeCRC32(result.code.data(), result.code.size()), hash);

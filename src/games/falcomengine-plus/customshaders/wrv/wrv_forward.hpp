@@ -9,20 +9,27 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <limits>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include <include/reshade.hpp>
 #include <embed/shaders.h>
 
 #include "../../../../utils/command_action.hpp"
+#include "../../../../utils/path.hpp"
 #include "../../../../utils/shader.hpp"
 #include "../../world/contract/shader_contract.hpp"
 #include "../../world/contract/shader_registry.hpp"
@@ -77,6 +84,7 @@ struct WrvForwardDraw {
   DXGI_FORMAT color_format = DXGI_FORMAT_UNKNOWN;
   uint32_t color_width = 0u;
   uint32_t color_height = 0u;
+  bool premul_alpha = false;
 };
 
 struct WrvForwardCopies {
@@ -86,6 +94,8 @@ struct WrvForwardCopies {
       resource_views = {};
   std::array<std::array<D3D11_SHADER_RESOURCE_VIEW_DESC, falcom_world::contract::kForwardEnvMaxSrvSlot>, 2>
       resource_view_descs = {};
+  std::array<ID3D11Buffer*, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertices = {};
+  ID3D11Buffer* indices = nullptr;
 };
 
 struct WrvForwardReplayTarget {
@@ -95,10 +105,13 @@ struct WrvForwardReplayTarget {
 };
 
 struct WrvForwardState {
+  std::shared_mutex discard_mutex;
+  std::unordered_set<uint64_t> mid_frame_discarded;
   WrvForwardTarget lod_transparent = {};
   WrvForwardTarget lod_opaque = {};
   WrvForwardTarget frr_glass = {};
   WrvForwardTarget frr_char = {};
+  WrvForwardTarget frr_scratch = {};
   std::array<WrvForwardReplayTarget, 2> replay_targets = {};
   std::array<WrvForwardCopies, kForwardMaxDraws> copies = {};
   std::array<WrvForwardCopies, kForwardMaxGlassDraws> glass_copies = {};
@@ -129,6 +142,7 @@ struct WrvForwardState {
   ID3D11DepthStencilState* glass_depth_ge = nullptr;
   ID3D11DepthStencilState* glass_depth_le = nullptr;
   ID3D11BlendState* opaque_blend = nullptr;
+  ID3D11BlendState* glass_alpha_blend = nullptr;
   ID3D11BlendState* glass_premul_blend = nullptr;
   ID3D11BlendState* add_blend = nullptr;
   ID3D11RasterizerState* fullscreen_raster = nullptr;
@@ -137,6 +151,8 @@ struct WrvForwardState {
 };
 
 inline WrvForwardState g_forward;
+inline std::atomic<uint32_t> g_forward_dump_count{0u};
+inline std::atomic<uint64_t> g_forward_dump_tick{0u};
 
 template <typename T>
 inline void ReleaseForwardRef(T** object) {
@@ -212,6 +228,8 @@ inline void ReleaseForwardResources() {
       for (auto& stage : copies.resources) {
         for (auto*& buffer : stage) ReleaseForwardRef(&buffer);
       }
+      for (auto*& buffer : copies.vertices) ReleaseForwardRef(&buffer);
+      ReleaseForwardRef(&copies.indices);
     }
   };
   release_copies(g_forward.copies);
@@ -220,6 +238,7 @@ inline void ReleaseForwardResources() {
   ReleaseForwardTarget(&g_forward.lod_opaque);
   ReleaseForwardTarget(&g_forward.frr_glass);
   ReleaseForwardTarget(&g_forward.frr_char);
+  ReleaseForwardTarget(&g_forward.frr_scratch);
   for (auto& target : g_forward.replay_targets) ReleaseForwardReplayTarget(&target);
   ReleaseForwardRef(&g_forward.context1);
   ReleaseForwardRef(&g_forward.context_state);
@@ -227,6 +246,7 @@ inline void ReleaseForwardResources() {
   ReleaseForwardRef(&g_forward.glass_depth_ge);
   ReleaseForwardRef(&g_forward.glass_depth_le);
   ReleaseForwardRef(&g_forward.opaque_blend);
+  ReleaseForwardRef(&g_forward.glass_alpha_blend);
   ReleaseForwardRef(&g_forward.glass_premul_blend);
   ReleaseForwardRef(&g_forward.add_blend);
   ReleaseForwardRef(&g_forward.fullscreen_raster);
@@ -249,6 +269,26 @@ inline void ReleaseForwardResources() {
   g_forward.glass_replay_frame = std::numeric_limits<uint64_t>::max();
   g_forward.reason = "none";
   g_forward.glass_reason = "none";
+  {
+    const std::unique_lock lock(g_forward.discard_mutex);
+    g_forward.mid_frame_discarded.clear();
+  }
+}
+
+inline bool IsMidFrameDiscarded(uint64_t handle) {
+  const std::shared_lock lock(g_forward.discard_mutex);
+  return g_forward.mid_frame_discarded.find(handle) != g_forward.mid_frame_discarded.end();
+}
+
+// M4.2f: a dynamic buffer mapped with WRITE_DISCARD after forward draw capture has started is a per-draw ring buffer
+// (for example Sora 1st's bone/instance buffers); the replay must snapshot it per draw or every draw reads the last
+// character's transforms.
+inline void OnForwardMapBufferRegion(reshade::api::device*, reshade::api::resource resource, uint64_t, uint64_t,
+                                     reshade::api::map_access access, void**) {
+  if (access != reshade::api::map_access::write_discard || g_refl_forward < 0.5f || resource.handle == 0u) return;
+  if (g_forward.draw_count == 0u && g_forward.glass_draw_count == 0u) return;
+  const std::unique_lock lock(g_forward.discard_mutex);
+  g_forward.mid_frame_discarded.insert(resource.handle);
 }
 
 inline bool CreateForwardTarget(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format,
@@ -283,13 +323,14 @@ inline bool EnsureForwardResources(ID3D11Device* device, uint32_t width, uint32_
   if (!CreateForwardTarget(device, width, height, DXGI_FORMAT_R32_UINT, &g_forward.lod_transparent)
       || !CreateForwardTarget(device, width, height, DXGI_FORMAT_R32_UINT, &g_forward.lod_opaque)
       || !CreateForwardTarget(device, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, &g_forward.frr_glass)
-      || !CreateForwardTarget(device, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, &g_forward.frr_char)) {
+      || !CreateForwardTarget(device, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, &g_forward.frr_char)
+      || !CreateForwardTarget(device, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, &g_forward.frr_scratch)) {
     ReleaseForwardResources();
     return false;
   }
   g_forward.width = width;
   g_forward.height = height;
-  g_forward.bytes = static_cast<uint64_t>(width) * height * (4u + 4u + 8u + 8u);
+  g_forward.bytes = static_cast<uint64_t>(width) * height * (4u + 4u + 8u + 8u + 8u);
   return true;
 }
 
@@ -321,11 +362,19 @@ inline bool EnsureForwardReplayState(ID3D11Device* device, uint32_t width, uint3
         .BlendOpAlpha = D3D11_BLEND_OP_ADD, .RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL};
     if (FAILED(device->CreateBlendState(&desc, &g_forward.opaque_blend))) return false;
   }
+  if (g_forward.glass_alpha_blend == nullptr) {
+    D3D11_BLEND_DESC desc = {};
+    desc.RenderTarget[0] = {
+        .BlendEnable = TRUE, .SrcBlend = D3D11_BLEND_SRC_ALPHA, .DestBlend = D3D11_BLEND_INV_SRC_ALPHA,
+        .BlendOp = D3D11_BLEND_OP_ADD, .SrcBlendAlpha = D3D11_BLEND_ONE, .DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA,
+        .BlendOpAlpha = D3D11_BLEND_OP_ADD, .RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL};
+    if (FAILED(device->CreateBlendState(&desc, &g_forward.glass_alpha_blend))) return false;
+  }
   if (g_forward.glass_premul_blend == nullptr) {
     D3D11_BLEND_DESC desc = {};
     desc.RenderTarget[0] = {
-        .BlendEnable = TRUE, .SrcBlend = D3D11_BLEND_SRC_ALPHA, .DestBlend = D3D11_BLEND_ZERO,
-        .BlendOp = D3D11_BLEND_OP_ADD, .SrcBlendAlpha = D3D11_BLEND_ONE, .DestBlendAlpha = D3D11_BLEND_ZERO,
+        .BlendEnable = TRUE, .SrcBlend = D3D11_BLEND_ONE, .DestBlend = D3D11_BLEND_INV_SRC_ALPHA,
+        .BlendOp = D3D11_BLEND_OP_ADD, .SrcBlendAlpha = D3D11_BLEND_ONE, .DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA,
         .BlendOpAlpha = D3D11_BLEND_OP_ADD, .RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL};
     if (FAILED(device->CreateBlendState(&desc, &g_forward.glass_premul_blend))) return false;
   }
@@ -442,45 +491,38 @@ struct WrvForwardDrawCallback {
     UINT sample_mask = 0u;
     ctx->OMGetBlendState(blend.GetAddressOf(), blend_factor, &sample_mask);
     bool blended = false;
+    bool premul_alpha = false;
+    uint32_t src_blend = 0u;
+    uint32_t dest_blend = 0u;
     if (blend) {
       D3D11_BLEND_DESC blend_desc = {};
       blend->GetDesc(&blend_desc);
       blended = blend_desc.RenderTarget[0].BlendEnable != FALSE;
+      premul_alpha = blended && blend_desc.RenderTarget[0].SrcBlend == D3D11_BLEND_ONE;
+      src_blend = static_cast<uint32_t>(blend_desc.RenderTarget[0].SrcBlend);
+      dest_blend = static_cast<uint32_t>(blend_desc.RenderTarget[0].DestBlend);
     }
     bool patched = false;
     int32_t gbuffer_flag = -1;
+    bool record_live = false;
+    std::string patch_status;
     {
       auto& registry = falcom_world::contract::Registry();
       std::shared_lock lock(registry.mutex);
       const auto status = registry.forward_env_patch.find(traits.hash);
       if (status != registry.forward_env_patch.end()) {
         patched = std::string_view(status->second).starts_with("patched");
+        if (!patched) patch_status = status->second;
       }
       const auto info = registry.forward_env.find(traits.hash);
       if (info != registry.forward_env.end()) gbuffer_flag = info->second.gbuffer_flag;
-    }
-    if (!patched) {
-      if (g_forward.glass_exports == 0u && g_forward.opaque_exports == 0u) {
-        g_forward.reason = "not_patched";
-      }
-      if (blended && g_forward.glass_exports == 0u) {
-        g_forward.glass_reason = "not_patched";
-      }
-      return {};
-    }
-
-    if (gbuffer_flag >= 0) {
-      const uint32_t flag = static_cast<uint32_t>(gbuffer_flag);
-      const uint32_t role_flag = (blended ? falcom_world::contract::kForwardEnvGlassFlag
-                                          : falcom_world::contract::kForwardEnvCharacterFlag);
-      if ((flag & role_flag) == 0u) {
-        if (blended && g_forward.glass_exports == 0u) {
-          g_forward.glass_reason = "flag";
-        }
-        return {};
+      const auto live = registry.forward_env_live.find(traits.hash);
+      if (live == registry.forward_env_live.end()) {
+        record_live = true;
+      } else {
+        record_live = blended ? !live->second.seen_blended : !live->second.seen_opaque;
       }
     }
-    if (!(blended ? WrvForwardGlassOn() : WrvForwardCharactersOn())) return {};
 
     const uint32_t internal_w = internal::g_render.depth_w;
     const uint32_t internal_h = internal::g_render.depth_h;
@@ -507,6 +549,61 @@ struct WrvForwardDrawCallback {
     for (uint32_t index = 0u; index < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++index) {
       if (rtvs[index]) target_count = index + 1u;
     }
+    D3D11_TEXTURE2D_DESC rt0_desc = {};
+    if (rtvs[0]) {
+      Microsoft::WRL::ComPtr<ID3D11Resource> rt0_resource;
+      rtvs[0]->GetResource(rt0_resource.GetAddressOf());
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> rt0_texture;
+      if (rt0_resource) rt0_resource.As(&rt0_texture);
+      if (rt0_texture) rt0_texture->GetDesc(&rt0_desc);
+    }
+    if (record_live) {
+      auto& registry = falcom_world::contract::Registry();
+      std::unique_lock lock(registry.mutex);
+      auto& live = registry.forward_env_live[traits.hash];
+      const bool already_seen = blended ? live.seen_blended : live.seen_opaque;
+      if (!already_seen) {
+        if (blended) {
+          live.seen_blended = true;
+        } else {
+          live.seen_opaque = true;
+        }
+        live.src_blend = src_blend;
+        live.dest_blend = dest_blend;
+        live.rtv_count = target_count;
+        live.rt0_w = rt0_desc.Width;
+        live.rt0_h = rt0_desc.Height;
+      }
+    }
+
+    if (!patched) {
+      if (g_forward.glass_exports == 0u && g_forward.opaque_exports == 0u) {
+        g_forward.reason = "not_patched";
+      }
+      if (blended && g_forward.glass_exports == 0u) {
+        if (patch_status.empty()) {
+          g_forward.glass_reason = "not_patched(missing)";
+        } else {
+          std::replace(patch_status.begin(), patch_status.end(), ' ', '_');
+          g_forward.glass_reason = "not_patched(" + patch_status + ")";
+        }
+      }
+      return {};
+    }
+
+    if (gbuffer_flag >= 0) {
+      const uint32_t flag = static_cast<uint32_t>(gbuffer_flag);
+      const uint32_t role_flag = (blended ? falcom_world::contract::kForwardEnvGlassFlag
+                                          : falcom_world::contract::kForwardEnvCharacterFlag);
+      if ((flag & role_flag) == 0u) {
+        if (blended && g_forward.glass_exports == 0u) {
+          g_forward.glass_reason = "flag";
+        }
+        return {};
+      }
+    }
+    if (!(blended ? WrvForwardGlassOn() : WrvForwardCharactersOn())) return {};
+
     if (target_count > falcom_world::contract::kForwardEnvLodSlot || !rtvs[0]) {
       if (g_forward.glass_exports == 0u && g_forward.opaque_exports == 0u) {
         g_forward.reason = "targets";
@@ -527,12 +624,6 @@ struct WrvForwardDrawCallback {
         return {};
       }
     }
-    Microsoft::WRL::ComPtr<ID3D11Resource> rt0_resource;
-    rtvs[0]->GetResource(rt0_resource.GetAddressOf());
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> rt0_texture;
-    if (rt0_resource) rt0_resource.As(&rt0_texture);
-    D3D11_TEXTURE2D_DESC rt0_desc = {};
-    if (rt0_texture) rt0_texture->GetDesc(&rt0_desc);
     if (rt0_desc.Width != internal_w || rt0_desc.Height != internal_h) {
       if (g_forward.glass_exports == 0u && g_forward.opaque_exports == 0u) {
         g_forward.reason =
@@ -620,6 +711,7 @@ struct WrvForwardDrawCallback {
           draw.instance_count = context.arguments.instance_count;
           draw.first_instance = context.arguments.first_instance;
         }
+        draw.premul_alpha = premul_alpha;
         D3D11_RENDER_TARGET_VIEW_DESC rtv0_desc = {};
         rtvs[0]->GetDesc(&rtv0_desc);
         draw.color_format = rtv0_desc.Format;
@@ -691,6 +783,40 @@ struct WrvForwardDrawCallback {
           }
         }
         if (snapshot_ok) {
+          for (uint32_t slot = 0u; slot < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++slot) {
+            ID3D11Buffer* const source = draw.vertex_buffers[slot];
+            if (source == nullptr) continue;
+            D3D11_BUFFER_DESC source_desc = {};
+            source->GetDesc(&source_desc);
+            if (source_desc.Usage != D3D11_USAGE_DYNAMIC) continue;
+            const bool discarded_mid_frame = IsMidFrameDiscarded(reinterpret_cast<uint64_t>(source));
+            if (!discarded_mid_frame && source_desc.ByteWidth > kForwardMaxDynamicSrvCopyBytes) continue;
+            if (!copy_buffer(&copies.vertices[slot], source, D3D11_BIND_VERTEX_BUFFER, 0u, 0u, nullptr)) {
+              snapshot_ok = false;
+              break;
+            }
+            source->Release();
+            copies.vertices[slot]->AddRef();
+            draw.vertex_buffers[slot] = copies.vertices[slot];
+          }
+        }
+        if (snapshot_ok && draw.index_buffer != nullptr) {
+          D3D11_BUFFER_DESC source_desc = {};
+          draw.index_buffer->GetDesc(&source_desc);
+          if (source_desc.Usage == D3D11_USAGE_DYNAMIC) {
+            const bool discarded_mid_frame = IsMidFrameDiscarded(reinterpret_cast<uint64_t>(draw.index_buffer));
+            if (discarded_mid_frame || source_desc.ByteWidth <= kForwardMaxDynamicSrvCopyBytes) {
+              if (!copy_buffer(&copies.indices, draw.index_buffer, D3D11_BIND_INDEX_BUFFER, 0u, 0u, nullptr)) {
+                snapshot_ok = false;
+              } else {
+                draw.index_buffer->Release();
+                copies.indices->AddRef();
+                draw.index_buffer = copies.indices;
+              }
+            }
+          }
+        }
+        if (snapshot_ok) {
           for (uint32_t stage = 0u; stage < 2u && snapshot_ok; ++stage) {
             for (uint32_t slot = 0u; slot < falcom_world::contract::kForwardEnvMaxSrvSlot; ++slot) {
               ID3D11ShaderResourceView* const view = draw.shader_resources[stage][slot];
@@ -717,8 +843,10 @@ struct WrvForwardDrawCallback {
                 byte_size = view_desc.Buffer.NumElements * stride;
                 copied_view_desc.Buffer.FirstElement = 0u;
               }
-              if (buffer_desc.ByteWidth > kForwardMaxDynamicSrvCopyBytes
-                  || byte_size > kForwardMaxDynamicSrvCopyBytes) {
+              const bool discarded_mid_frame = IsMidFrameDiscarded(reinterpret_cast<uint64_t>(buffer.Get()));
+              if (!discarded_mid_frame
+                  && (buffer_desc.ByteWidth > kForwardMaxDynamicSrvCopyBytes
+                      || byte_size > kForwardMaxDynamicSrvCopyBytes)) {
                 continue;
               }
               bool buffer_recreated = false;
@@ -784,7 +912,7 @@ struct WrvForwardDrawCallback {
 // reflection and export.
 inline void ReplayForwardDraws(ID3D11DeviceContext* ctx, WrvForwardDraw* draws, uint32_t draw_count,
                                ID3D11RenderTargetView* target_rtv, ID3D11UnorderedAccessView* export_uav,
-                               ID3D11DepthStencilState* depth_state, ID3D11BlendState* blend_state,
+                               ID3D11DepthStencilState* depth_state, bool is_glass,
                                ID3D11ShaderResourceView* frr_srv, ID3D11ShaderResourceView* lod_srv) {
   ID3D11RenderTargetView* const target = target_rtv;
   ID3D11ShaderResourceView* const frr_views[2] = {frr_srv, lod_srv};
@@ -797,6 +925,9 @@ inline void ReplayForwardDraws(ID3D11DeviceContext* ctx, WrvForwardDraw* draws, 
     } else {
       ctx->OMSetRenderTargets(1u, &target, draw.dsv);
     }
+    ID3D11BlendState* const blend_state = is_glass
+        ? (draw.premul_alpha ? g_forward.glass_premul_blend : g_forward.glass_alpha_blend)
+        : g_forward.opaque_blend;
     ctx->OMSetDepthStencilState(depth_state, 0u);
     ctx->OMSetBlendState(blend_state, nullptr, 0xFFFFFFFFu);
     ctx->IASetInputLayout(draw.input_layout);
@@ -867,8 +998,7 @@ inline bool RunForwardReplayExportPass(ID3D11DeviceContext* ctx, bool is_glass, 
   ctx->ClearRenderTargetView(g_forward.replay_targets[0].rtv, target_zeros);
   ID3D11DepthStencilState* const depth_state =
       is_glass ? (depth_inverted ? g_forward.glass_depth_ge : g_forward.glass_depth_le) : g_forward.equal_depth;
-  ID3D11BlendState* const blend_state = is_glass ? g_forward.glass_premul_blend : g_forward.opaque_blend;
-  ReplayForwardDraws(ctx, draws, count, g_forward.replay_targets[0].rtv, lod_target->uav, depth_state, blend_state,
+  ReplayForwardDraws(ctx, draws, count, g_forward.replay_targets[0].rtv, lod_target->uav, depth_state, is_glass,
                      nullptr, nullptr);
   ctx->ClearState();
   g_forward.context1->SwapDeviceContextState(previous.Get(), nullptr);
@@ -896,8 +1026,7 @@ inline void RunForwardReplayResolvePass(ID3D11DeviceContext* ctx, bool is_glass,
   ctx->ClearRenderTargetView(g_forward.replay_targets[1].rtv, zeros);
   ID3D11DepthStencilState* const depth_state =
       is_glass ? (depth_inverted ? g_forward.glass_depth_ge : g_forward.glass_depth_le) : g_forward.equal_depth;
-  ID3D11BlendState* const blend_state = is_glass ? g_forward.glass_premul_blend : g_forward.opaque_blend;
-  ReplayForwardDraws(ctx, draws, count, g_forward.replay_targets[1].rtv, nullptr, depth_state, blend_state,
+  ReplayForwardDraws(ctx, draws, count, g_forward.replay_targets[1].rtv, nullptr, depth_state, is_glass,
                      frr_target->srv, lod_target->srv);
 
   ID3D11RenderTargetView* const color_target = draws[0].rtv0;
@@ -928,6 +1057,96 @@ inline void RunForwardReplayResolvePass(ID3D11DeviceContext* ctx, bool is_glass,
     g_forward.char_replayed = count;
     g_forward.replay_frame = frame;
   }
+}
+
+// M4.2f: writes every observed forward-env shader's manifest row and original/patched bytecode to
+// <exe_dir>/renodx-dev/falcomengine-plus/wrv/forward_shaders so Sora 1st/Kai/Sora 2nd forward shaders can be inspected.
+inline uint32_t DumpForwardShadersToDisk(const char* game) {
+  const std::filesystem::path directory = renodx::utils::path::GetExecutableBasePath() / "renodx-dev"
+      / "falcomengine-plus" / "wrv" / "forward_shaders";
+  std::error_code error;
+  std::filesystem::create_directories(directory, error);
+  if (error) return 0u;
+
+  std::unordered_map<uint32_t, falcom_world::contract::ForwardEnvInfo> env;
+  std::unordered_map<uint32_t, std::string> patch;
+  std::unordered_map<uint32_t, std::vector<uint8_t>> bytecode;
+  std::unordered_map<uint32_t, std::vector<uint8_t>> patched;
+  std::unordered_map<uint32_t, falcom_world::contract::ForwardEnvLiveInfo> live;
+  {
+    auto& registry = falcom_world::contract::Registry();
+    std::shared_lock lock(registry.mutex);
+    env = registry.forward_env;
+    patch = registry.forward_env_patch;
+    bytecode = registry.forward_env_bytecode;
+    patched = registry.forward_env_patched;
+    live = registry.forward_env_live;
+  }
+
+  std::vector<uint32_t> hashes;
+  const auto collect_hashes = [&hashes](const auto& map) {
+    for (const auto& entry : map) {
+      hashes.push_back(entry.first);
+    }
+  };
+  collect_hashes(env);
+  collect_hashes(patch);
+  collect_hashes(bytecode);
+  collect_hashes(live);
+  std::sort(hashes.begin(), hashes.end());
+  hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
+
+  std::string manifest = std::format("game={}\n", game != nullptr ? game : "unknown");
+  for (const uint32_t hash : hashes) {
+    const auto env_it = env.find(hash);
+    const falcom_world::contract::ForwardEnvInfo info =
+        env_it != env.end() ? env_it->second : falcom_world::contract::ForwardEnvInfo{};
+    std::string status = "missing";
+    const auto patch_it = patch.find(hash);
+    if (patch_it != patch.end()) status = patch_it->second;
+    const int32_t srv_max = info.srv_slots.empty() ? -1 : static_cast<int32_t>(info.srv_slots.back());
+    std::string live_text = "none";
+    uint32_t rtv_count = 0u;
+    uint32_t rt0_w = 0u;
+    uint32_t rt0_h = 0u;
+    uint32_t src_blend = 0u;
+    uint32_t dest_blend = 0u;
+    if (const auto live_it = live.find(hash); live_it != live.end()) {
+      const auto& observation = live_it->second;
+      if (observation.seen_blended && observation.seen_opaque) {
+        live_text = "both";
+      } else if (observation.seen_blended) {
+        live_text = "blended";
+      } else if (observation.seen_opaque) {
+        live_text = "opaque";
+      }
+      rtv_count = observation.rtv_count;
+      rt0_w = observation.rt0_w;
+      rt0_h = observation.rt0_h;
+      src_blend = observation.src_blend;
+      dest_blend = observation.dest_blend;
+    }
+    manifest += std::format("0x{:08X} patch=\"{}\" flag={} material={} srv_max={} live={} rtvs={} rt0={}x{} "
+                            "blend={}/{}\n",
+                            hash, status, info.gbuffer_flag, info.material ? 1 : 0, srv_max, live_text, rtv_count,
+                            rt0_w, rt0_h, src_blend, dest_blend);
+  }
+  {
+    std::ofstream file(directory / "manifest.txt", std::ios::binary | std::ios::trunc);
+    file << manifest;
+  }
+  uint32_t written = 0u;
+  for (const auto& [hash, bytes] : bytecode) {
+    std::ofstream file(directory / std::format("ps_0x{:08X}_orig.cso", hash), std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (file) ++written;
+  }
+  for (const auto& [hash, bytes] : patched) {
+    std::ofstream file(directory / std::format("ps_0x{:08X}_patched.cso", hash), std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (file) ++written;
+  }
+  return written;
 }
 
 }  // namespace falcom_wrv

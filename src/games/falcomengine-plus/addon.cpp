@@ -18379,6 +18379,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   // dispatches present subscribers in registration order.
   reshade::register_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+  reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_wrv::OnForwardMapBufferRegion);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_timeslice::OnPresent);
@@ -19677,6 +19678,19 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
         if (ImGui::Button("Copy report")) {
           falcom_wrv::CopyReportToClipboard(
               (IsKai() ? "kai" : (IsSora2nd() ? "sora2nd" : (IsSora1st() ? "sora1st" : "other"))));
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Dump Forward Shaders")) {
+          falcom_wrv::g_forward_dump_count.store(
+              falcom_wrv::DumpForwardShadersToDisk(
+                  (IsKai() ? "kai" : (IsSora2nd() ? "sora2nd" : (IsSora1st() ? "sora1st" : "other")))),
+              std::memory_order_relaxed);
+          falcom_wrv::g_forward_dump_tick.store(GetTickCount64(), std::memory_order_relaxed);
+        }
+        const uint64_t forward_dump_tick = falcom_wrv::g_forward_dump_tick.load(std::memory_order_relaxed);
+        if (forward_dump_tick != 0u && GetTickCount64() - forward_dump_tick < 3000u) {
+          ImGui::SameLine();
+          ImGui::Text("Dumped %u", falcom_wrv::g_forward_dump_count.load(std::memory_order_relaxed));
         }
         uint64_t draws = 0u;
         float total_ms = 0.f;
@@ -21331,7 +21345,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .key = "WrvReflForwardHalfRes",
       .binding = &falcom_wrv::g_refl_forward_half_res,
       .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-      .default_value = 1.f,
+      .default_value = 0.f,
       .label = "Forward Half-Res Trace",
       .section = "WRV Reflections",
       .tooltip = "Traces one representative pixel per 2x2 block into the full-resolution forward reflection "
@@ -22427,6 +22441,7 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_extended_shadows::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+  reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_wrv::OnForwardMapBufferRegion);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_timeslice::OnPresent);

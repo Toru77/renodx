@@ -226,7 +226,11 @@ void main(uint2 p : SV_DispatchThreadID)
       float3 sky_value = 0.0;
       float sky_confidence = 0.0;
       WrvSampleRememberedSky(reflection_dir, g_sky, g_linear_sampler, sky_value, sky_confidence);
-      probe_radiance = sky_value * max(refl_miss.y, 0.0);
+      // M4.2f: soft-knee compress extreme HDR sky radiance so glass sky reflections stay crisp without blowing out.
+      const float sky_luma = max(dot(sky_value, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+      const float sky_scale =
+          sky_luma > 1.25 ? (1.25 + (sky_luma - 1.25) / (1.0 + (sky_luma - 1.25))) / sky_luma : 1.0;
+      probe_radiance = sky_value * sky_scale * max(refl_miss.y, 0.0);
     }
   }
   const float3 radiance = lerp(probe_radiance, ssr_rgb, ssr_weight) * forward_intensity;
