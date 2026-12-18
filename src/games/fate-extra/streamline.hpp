@@ -28,8 +28,11 @@ struct State {
   std::filesystem::path plugin_path;
   std::array<const wchar_t*, 1> plugin_paths = {};
   reshade::api::device* device = nullptr;
+  ID3D12Device* proxy_device = nullptr;
   bool initialized = false;
   bool dlss_supported = false;
+  bool dlssg_supported = false;
+  bool latency_supported = false;
   uint32_t output_width = 0u;
   uint32_t output_height = 0u;
   uint32_t mode_render_width = 0u;
@@ -63,7 +66,12 @@ inline bool Initialize(reshade::api::device* device) {
     renodx::utils::log::e("fate-extra Streamline: sl.interposer.dll exports are unavailable.");
     return false;
   }
-  const std::array<sl::Feature, 1> features = {sl::kFeatureDLSS};
+  const std::array<sl::Feature, 4> features = {
+      sl::kFeatureDLSS,
+      sl::kFeatureDLSS_G,
+      sl::kFeatureReflex,
+      sl::kFeaturePCL,
+  };
   state.plugin_paths[0] = state.plugin_path.c_str();
   sl::Preferences preferences = {};
   preferences.logLevel = sl::LogLevel::eDefault;
@@ -75,7 +83,7 @@ inline bool Initialize(reshade::api::device* device) {
                     | sl::PreferenceFlags::eUseManualHooking
                     | sl::PreferenceFlags::eUseFrameBasedResourceTagging;
   preferences.featuresToLoad = features.data();
-  preferences.numFeaturesToLoad = 1u;
+  preferences.numFeaturesToLoad = 4u;
   preferences.engine = sl::EngineType::eUnreal;
   preferences.engineVersion = "4.27";
   preferences.projectId = "fd9e6032-68d0-43e5-a575-99b6ed530622";
@@ -102,24 +110,39 @@ inline bool Initialize(reshade::api::device* device) {
   result = state.api.is_feature_supported(sl::kFeatureDLSS, adapter);
   if (result != sl::Result::eOk) {
     renodx::utils::log::i("fate-extra Streamline: DLSS not supported on this adapter (", static_cast<uint32_t>(result), ").");
-    return false;
+  } else {
+    state.evaluate_feature = state.api.Resolve<PFun_slEvaluateFeature>("slEvaluateFeature");
+    void* get_optimal_settings = nullptr;
+    void* set_options = nullptr;
+    if (state.api.get_feature_function(sl::kFeatureDLSS, "slDLSSGetOptimalSettings", get_optimal_settings) != sl::Result::eOk
+        || state.api.get_feature_function(sl::kFeatureDLSS, "slDLSSSetOptions", set_options) != sl::Result::eOk
+        || state.evaluate_feature == nullptr || get_optimal_settings == nullptr || set_options == nullptr) {
+      renodx::utils::log::e("fate-extra Streamline: DLSS functions are unavailable.");
+    } else {
+      state.get_optimal_settings = reinterpret_cast<PFun_slDLSSGetOptimalSettings*>(get_optimal_settings);
+      state.set_options = reinterpret_cast<PFun_slDLSSSetOptions*>(set_options);
+      state.dlss_supported = true;
+      renodx::utils::log::i("fate-extra Streamline: DLSS available.");
+    }
   }
 
-  state.evaluate_feature = state.api.Resolve<PFun_slEvaluateFeature>("slEvaluateFeature");
-  void* get_optimal_settings = nullptr;
-  void* set_options = nullptr;
-  if (state.api.get_feature_function(sl::kFeatureDLSS, "slDLSSGetOptimalSettings", get_optimal_settings) != sl::Result::eOk
-      || state.api.get_feature_function(sl::kFeatureDLSS, "slDLSSSetOptions", set_options) != sl::Result::eOk
-      || state.evaluate_feature == nullptr || get_optimal_settings == nullptr || set_options == nullptr) {
-    renodx::utils::log::e("fate-extra Streamline: DLSS functions are unavailable.");
-    return false;
-  }
-  state.get_optimal_settings = reinterpret_cast<PFun_slDLSSGetOptimalSettings*>(get_optimal_settings);
-  state.set_options = reinterpret_cast<PFun_slDLSSSetOptions*>(set_options);
+  state.dlssg_supported = state.api.is_feature_supported(sl::kFeatureDLSS_G, adapter) == sl::Result::eOk
+                          && state.api.ResolveDLSSG();
+  state.latency_supported = state.api.ResolveLatency(true);
+  renodx::utils::log::i("fate-extra Streamline: DLSS-G ", state.dlssg_supported ? "available" : "not supported",
+                        ", latency ", state.latency_supported ? "available." : "not available.");
 
-  state.dlss_supported = true;
-  renodx::utils::log::i("fate-extra Streamline: DLSS available.");
-  return true;
+  if (state.dlss_supported || state.dlssg_supported) {
+    void* proxy = native_device;
+    result = state.api.upgrade_interface(&proxy);
+    if (result == sl::Result::eOk && proxy != nullptr && proxy != native_device) {
+      state.proxy_device = static_cast<ID3D12Device*>(proxy);
+    } else {
+      renodx::utils::log::e("fate-extra Streamline: device upgrade failed (", static_cast<uint32_t>(result), ").");
+    }
+  }
+
+  return state.dlss_supported;
 }
 
 inline bool EvaluateDlss(ID3D12GraphicsCommandList* commands, uint32_t frame_index, const upscaling::EvaluateInputs& inputs) {
@@ -264,9 +287,15 @@ inline void Shutdown() {
   if (state.dlss_supported) {
     state.api.free_resources(sl::kFeatureDLSS, {0u});
   }
+  if (state.proxy_device != nullptr) {
+    state.proxy_device->Release();
+    state.proxy_device = nullptr;
+  }
   state.api.shutdown();
   state.initialized = false;
   state.dlss_supported = false;
+  state.dlssg_supported = false;
+  state.latency_supported = false;
   state.device = nullptr;
   state.output_width = 0u;
   state.output_height = 0u;
