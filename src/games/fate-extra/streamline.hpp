@@ -71,7 +71,8 @@ inline bool Initialize(reshade::api::device* device) {
   preferences.numPathsToPlugins = 1u;
   preferences.pathToLogsAndData = state.plugin_path.c_str();
   preferences.logMessageCallback = &LogMessage;
-  preferences.flags = sl::PreferenceFlags::eUseManualHooking
+  preferences.flags = sl::PreferenceFlags::eDisableCLStateTracking
+                    | sl::PreferenceFlags::eUseManualHooking
                     | sl::PreferenceFlags::eUseFrameBasedResourceTagging;
   preferences.featuresToLoad = features.data();
   preferences.numFeaturesToLoad = 1u;
