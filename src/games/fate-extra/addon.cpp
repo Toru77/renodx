@@ -12,6 +12,7 @@
 
 #include "../../mods/shader.hpp"
 #include "../../utils/dlss/debug.hpp"
+#include "../../utils/resource.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/state.hpp"
 #include "./options.hpp"
@@ -132,6 +133,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   renodx::utils::dlss::debug::UseTaggedResources(fdw_reason);
+  renodx::utils::resource::Use(fdw_reason);
   renodx::mods::shader::Use(fdw_reason, custom_shaders);
   return TRUE;
 }
