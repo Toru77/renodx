@@ -13,6 +13,7 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../templates/hdr10_output.hpp"
 #include "../../utils/date.hpp"
 #include "../../utils/settings.hpp"
 #include "../../mods/dlss_settings.hpp"
@@ -20,6 +21,8 @@
 #include "./shared.h"
 
 namespace {
+
+namespace output = renodx::templates::hdr10_output;
 
 ShaderInjectData shader_injection;
 
@@ -134,37 +137,10 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets the tone mapper type",
         .labels = {"Vanilla", "None", "ACES", "RenoDRT"},
     },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapPeakNits",
-        .binding = &shader_injection.peak_white_nits,
-        .default_value = 1000.f,
-        .label = "Peak Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the value of peak white in nits",
-        .min = 48.f,
-        .max = 4000.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapGameNits",
-        .binding = &shader_injection.diffuse_white_nits,
-        .default_value = 203.f,
-        .label = "Game Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the value of 100% white in nits",
-        .min = 48.f,
-        .max = 500.f,
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapUINits",
-        .binding = &shader_injection.graphics_white_nits,
-        .default_value = 203.f,
-        .label = "UI Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the brightness of UI and HUD elements in nits",
-        .min = 48.f,
-        .max = 500.f,
-    },
+    &output::mode,
+    output::peak.get(),
+    output::game.get(),
+    output::ui.get(),
     new renodx::utils::settings::Setting{
         .key = "ToneMapGammaCorrection",
         .binding = &shader_injection.gamma_correction,
@@ -476,18 +452,9 @@ void OnPresetOff() {
   });
 }
 
-bool fired_on_init_swapchain = false;
-
-void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
+void OnInitSwapchain(reshade::api::swapchain* swapchain, bool) {
   if (swapchain->get_device()->get_api() == reshade::api::device_api::d3d11) {
     batmanak::projection_jitter::TryAttach();
-  }
-  if (fired_on_init_swapchain) return;
-  fired_on_init_swapchain = true;
-  auto peak = renodx::utils::swapchain::GetPeakNits(swapchain);
-  if (peak.has_value()) {
-    settings[1]->default_value = peak.value();
-    settings[1]->can_reset = true;
   }
 }
 
@@ -514,15 +481,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       if (!reshade::register_addon(h_module)) return FALSE;
 
       for (auto* setting : renodx::mods::dlss::reconstruction::CreateDlaaSettings(
-               &batmanak::dlss::dlaa_setting, &batmanak::dlss::model_setting)) {
+               &batmanak::dlss::dlaa_setting, &batmanak::dlss::model_setting, &batmanak::dlss::requested_preset)) {
         settings.push_back(setting);
       }
 
       shader_injection.custom_has_drawn_menu = 0;
       {
         namespace fg = batmanak::dlss::frame_generation;
-        auto controls = renodx::mods::dlss::CreateFrameGenerationSettings(&fg::custom_mode, &fg::custom_scheduling_mode,
-            &fg::custom_multiplier, &fg::custom_target_frame_rate, &fg::custom_reflex_mode, &fg::custom_ui_recomposition);
+        auto controls = renodx::mods::dlss::CreateFrameGenerationSettings(&fg::request, true);
         controls.front()->on_change = &fg::OnSettingChanged;
         settings.insert(settings.end(), controls.begin(), controls.end());
       }
@@ -550,6 +516,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       renodx::mods::swapchain::use_resource_cloning = true;
       renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
+      output::hdr_preset = output::PRESET_NONE;
+      output::detect_peak = true;
+      output::peak->can_reset = true;
+      output::peak->is_enabled = [] { return output::IsHdrEnabled() && shader_injection.tone_map_type != 0.f; };
       renodx::mods::swapchain::SetUseHDR10();
       renodx::mods::swapchain::expected_constant_buffer_index = 13;
       renodx::mods::swapchain::swap_chain_proxy_shaders = {
@@ -585,6 +555,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       },
   });
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+  output::Use<shader_injection>(fdw_reason);
 
   if (fdw_reason == DLL_PROCESS_ATTACH) batmanak::dlss::frame_generation::ConfigureStartup();
   if (fdw_reason == DLL_PROCESS_DETACH) batmanak::dlss::frame_generation::Use(fdw_reason);

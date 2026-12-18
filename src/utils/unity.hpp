@@ -13,10 +13,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <stdexcept>
+#include <type_traits>
 
 #include "./detour.hpp"
 
@@ -41,6 +43,7 @@ struct MainCameraState {
   float far_plane = 0.f;
   float field_of_view_degrees = 0.f;
   bool orthographic = false;
+  std::array<float, 2> builtin_jitter_ndc = {};
 };
 
 namespace internal {
@@ -103,6 +106,22 @@ static void OnPreCull(void* camera, const void* method) {
   get_camera_to_world_matrix(camera, snapshot.camera_to_world.data());
   const bool apply_jitter = jitter_enabled.load(std::memory_order_relaxed)
       && snapshot.width > 0 && snapshot.height > 0;
+  if (apply_jitter) {
+    const uint32_t sample = (static_cast<uint32_t>(snapshot.frame_count) % 16u) + 1u;
+    const auto halton = [sample](uint32_t base) {
+      float result = 0.f;
+      float fraction = 1.f;
+      for (uint32_t index = sample; index != 0; index /= base) {
+        fraction /= static_cast<float>(base);
+        result += fraction * static_cast<float>(index % base);
+      }
+      return result - 0.5f;
+    };
+    snapshot.builtin_jitter_ndc = {
+        2.f * halton(2u) / static_cast<float>(snapshot.width),
+        2.f * halton(3u) / static_cast<float>(snapshot.height),
+    };
+  }
   {
     const std::unique_lock lock(camera_state_mutex);
     snapshot.render_count = ++latest_camera_render_count;
@@ -115,18 +134,7 @@ static void OnPreCull(void* camera, const void* method) {
 
   original_projection_mode = get_projection_matrix_mode(camera);
   auto projection = original_projection;
-  const uint32_t sample = (static_cast<uint32_t>(snapshot.frame_count) % 16u) + 1u;
-  const auto halton = [sample](uint32_t base) {
-    float result = 0.f;
-    float fraction = 1.f;
-    for (uint32_t index = sample; index != 0; index /= base) {
-      fraction /= static_cast<float>(base);
-      result += fraction * static_cast<float>(index % base);
-    }
-    return result - 0.5f;
-  };
-  const float offset_x = 2.f * halton(2u) / static_cast<float>(snapshot.width);
-  const float offset_y = 2.f * halton(3u) / static_cast<float>(snapshot.height);
+  const auto [offset_x, offset_y] = snapshot.builtin_jitter_ndc;
   // Unity Matrix4x4 storage is column-major. Add an NDC translation times
   // homogeneous w; this works for both orthographic and perspective matrices.
   for (size_t column = 0; column < 4; ++column) {
@@ -246,16 +254,16 @@ inline void SetMainCameraJitterEnabled(bool enabled) {
   internal::jitter_enabled.store(enabled, std::memory_order_relaxed);
 }
 
-/// Select a pre-cull snapshot by the complete unjittered GPU VP, not CPU frame
-/// timing. Requires D3D11 render-texture Y orientation and reversed depth.
-/// Returns no value when the rendered camera is absent from the bounded history.
-[[nodiscard]] inline std::optional<MainCameraState> CopyMainCameraStateForD3D11OrthographicViewProjection(
+namespace internal {
+
+template <bool orthographic_only>
+[[nodiscard]] inline std::optional<MainCameraState> MatchCameraViewProjection(
     const std::array<float, 16>& view_projection, uint32_t width, uint32_t height) {
-  const std::shared_lock lock(internal::camera_state_mutex);
-  for (size_t age = 0; age < internal::camera_history_count; ++age) {
-    const auto& camera = internal::camera_history[
-        (internal::latest_camera_render_count - 1 - age) % internal::camera_history.size()];
-    if (!camera.orthographic || camera.width != static_cast<int>(width)
+  const std::shared_lock lock(camera_state_mutex);
+  for (size_t age = 0; age < camera_history_count; ++age) {
+    const auto& camera = camera_history[
+        (latest_camera_render_count - 1 - age) % camera_history.size()];
+    if ((orthographic_only && !camera.orthographic) || camera.width != static_cast<int>(width)
         || camera.height != static_cast<int>(height)) continue;
     auto projection = camera.projection;
     // Raw Unity column-major arrays are row-vector matrices when consumed by
@@ -265,22 +273,50 @@ inline void SetMainCameraJitterEnabled(bool enabled) {
       projection[(row * 4) + 2] = 0.5f * (projection[(row * 4) + 3] - projection[(row * 4) + 2]);
     }
     bool matches = true;
-    for (size_t row = 0; row < 4; ++row) {
+    for (size_t row = 0; matches && row < 4; ++row) {
       for (size_t column = 0; column < 4; ++column) {
-        float expected = 0.f;
+        using Accumulator = std::conditional_t<orthographic_only, float, double>;
+        Accumulator expected = 0;
+        double magnitude = 0.;
         for (size_t index = 0; index < 4; ++index) {
-          expected += camera.world_to_camera[(row * 4) + index] * projection[(index * 4) + column];
+          const auto term = static_cast<Accumulator>(camera.world_to_camera[(row * 4) + index])
+                            * projection[(index * 4) + column];
+          expected += term;
+          if constexpr (!orthographic_only) {
+            magnitude += std::abs(term);
+          }
         }
         const float observed = view_projection[(row * 4) + column];
+        // Keep the original orthographic API's float comparison. For general cameras,
+        // bound float dot-product rounding even when large translation terms cancel.
+        const double tolerance = (orthographic_only ? 0.00001f : (0.00001 + 4. * std::numeric_limits<float>::epsilon() * magnitude));
         if (!std::isfinite(expected) || !std::isfinite(observed)
-            || std::abs(expected - observed) > 0.00001f) {
+            || std::abs(expected - observed) > tolerance) {
           matches = false;
+          break;
         }
       }
     }
     if (matches) return camera;
   }
   return std::nullopt;
+}
+
+}  // namespace internal
+
+/// Match an unjittered D3D11 render-texture VP (reflected Y, reversed depth)
+/// against the bounded history of perspective and orthographic cameras.
+[[nodiscard]] inline std::optional<MainCameraState> CopyMainCameraStateForD3D11ViewProjection(
+    const std::array<float, 16>& view_projection, uint32_t width, uint32_t height) {
+  return internal::MatchCameraViewProjection<false>(view_projection, width, height);
+}
+
+/// Select a pre-cull snapshot by the complete unjittered GPU VP, not CPU frame
+/// timing. Requires D3D11 render-texture Y orientation and reversed depth.
+/// Returns no value when the rendered camera is absent from the bounded history.
+[[nodiscard]] inline std::optional<MainCameraState> CopyMainCameraStateForD3D11OrthographicViewProjection(
+    const std::array<float, 16>& view_projection, uint32_t width, uint32_t height) {
+  return internal::MatchCameraViewProjection<true>(view_projection, width, height);
 }
 
 }  // namespace renodx::utils::unity

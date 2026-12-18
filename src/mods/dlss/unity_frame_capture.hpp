@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -18,6 +19,7 @@
 #include "../../utils/command_action.hpp"
 #include "../../utils/dlss/debug.hpp"
 #include "../streamline.hpp"
+#include "./frame_generation_d3d11.hpp"
 
 namespace renodx::mods::dlss::unity_frame_capture {
 
@@ -44,6 +46,21 @@ struct Capture {
 };
 
 static Capture capture;
+
+[[nodiscard]] inline frame_generation::D3D11Capture CopyCapture(frame_generation::D3D11Capture frame) {
+  if (capture.failed || !capture.valid) {
+    frame.failed = capture.failed;
+    frame.waiting_reason = capture.invalid_reason;
+  } else if (capture.frame != frame.temporal.frame_index || capture.desc.Width != frame.temporal.render_width
+             || capture.desc.Height != frame.temporal.render_height || !frame.depth.handle || !frame.motion.handle) {
+    frame.waiting_reason = "Waiting for matching depth and motion";
+  } else {
+    frame.commands = capture.composition.command_list;
+    frame.hudless = {reinterpret_cast<uintptr_t>(capture.hudless_srv.Get())};
+    frame.coverage = {reinterpret_cast<uintptr_t>(capture.alpha_srv.Get())};
+  }
+  return frame;
+}
 
 inline void InvalidateOverwrite(reshade::api::command_list* commands, reshade::api::resource destination) {
   if (!capture.active || commands != capture.composition.command_list) return;
@@ -185,6 +202,34 @@ inline void BeforeCopy(reshade::api::command_list* commands, uint64_t frame) {
   }
 }
 
+namespace internal {
+inline void BeginUI(reshade::api::command_list* commands) {
+  auto& state = capture;
+  state.awaiting_copy = false;
+  state.context->CopyResource(state.hudless.Get(), state.ui_target.Get());
+  state.composition.Begin(commands, state.frame);
+  state.valid = true;
+  state.active = true;
+  state.invalid_reason = "valid";
+}
+}  // namespace internal
+
+// Some Unity games draw UI into the scene target without an intervening copy.
+inline void CaptureScene(reshade::api::command_list* commands, uint64_t frame) {
+  try {
+    CaptureGlow(commands, frame);
+  } catch (const std::runtime_error& error) {
+    capture.failed = true;
+    capture.invalid_reason = "Scene capture allocation failed";
+    reshade::log::message(reshade::log::level::error, error.what());
+    assert(false && "Required Unity scene capture failed");
+    return;
+  }
+  if (!capture.awaiting_copy || capture.device != commands->get_device()) return;
+  capture.ui_target = capture.glow_source;
+  internal::BeginUI(commands);
+}
+
 inline void AfterCopy(reshade::api::command_list* commands) {
   auto& state = capture;
   if (!state.starting_ui
@@ -210,13 +255,7 @@ inline void AfterCopy(reshade::api::command_list* commands) {
     state.invalid_reason = "UI target dimensions/format incompatible";
     return;
   }
-  // Preserve the scene in the actual UI target's orientation after the copy
-  // chain, before the first UI draw. This includes the upstream glow pass.
-  state.context->CopyResource(state.hudless.Get(), target.Get());
-  state.composition.Begin(commands, state.frame);
-  state.valid = true;
-  state.active = true;
-  state.invalid_reason = "valid";
+  internal::BeginUI(commands);
 }
 
 inline void Publish(uint64_t frame) {
