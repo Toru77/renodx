@@ -218,7 +218,9 @@ void main(uint2 p : SV_DispatchThreadID)
         WrvTraceReflection(position, normal, reflection_dir, roughness, camera, g_probe_front, g_probe_colour, g_sky,
                            g_env_cube, g_linear_sampler, g_refl_world_cache);
     probe_radiance = reflection.radiance;
-    probe_hole = (reflection.probe_result == 2u && reflection.cache_weight <= 0.0
+    // M4.2h: a downward probe miss would paint remembered blue sky onto ground reflections, so tag it as a hole too.
+    const bool downward_miss = (reflection.probe_result == 1u && reflection_dir.y < -0.02);
+    probe_hole = ((reflection.probe_result == 2u || downward_miss) && reflection.cache_weight <= 0.0
                   && reflection.probe_colour_weight <= 0.0);
     // M4.2e: refl_miss.z is zeroed for the forward trace (t8 is unbound), so the miss fallback takes no cubemap sample.
     // On a miss path take the remembered sky directly for both zero and partial sky confidence, giving a smooth sky
@@ -233,7 +235,8 @@ void main(uint2 p : SV_DispatchThreadID)
       const float sky_luma = max(dot(sky_value, float3(0.2126, 0.7152, 0.0722)), 1e-4);
       const float sky_scale =
           sky_luma > 1.25 ? (1.25 + (sky_luma - 1.25) / (1.0 + (sky_luma - 1.25))) / sky_luma : 1.0;
-      probe_radiance = sky_value * sky_scale * max(refl_miss.y, 0.0);
+      // M4.2h: use a muted ambient fallback for downward misses if hole fill finds no valid neighbour.
+      probe_radiance = sky_value * sky_scale * (downward_miss ? 0.15 : 1.0) * max(refl_miss.y, 0.0);
     }
   }
   const float3 radiance = lerp(probe_radiance, ssr_rgb, ssr_weight) * forward_intensity;

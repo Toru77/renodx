@@ -295,6 +295,9 @@ inline float g_refl_forward = 3.f;
 // M4.2c forward reflection tuning: intensity, roughness scale, SSR toggle and per-list replay draw cap.
 inline float g_refl_forward_intensity = 1.f;
 inline float g_refl_forward_roughness = 1.f;
+// M4.2h: dedicated forward glass opacity/intensity and roughness controls; intensity/roughness above are for characters.
+inline float g_refl_forward_glass_opacity = 1.f;
+inline float g_refl_forward_glass_roughness = 1.f;
 inline float g_refl_forward_ssr = 1.f;
 inline float g_refl_forward_max_draws = 64.f;
 // M4.2e/M4.2f half-res forward trace: one representative pixel per 2x2 block, written to all non-zero pixels of the
@@ -1112,6 +1115,7 @@ struct WrvRuntimeStats {
   uint32_t forward_opaque_exports = 0u;
   uint32_t forward_glass_traced = 0u;
   uint32_t forward_char_replayed = 0u;
+  bool forward_rtv0_match = false;
   uint32_t forward_dyn_vox_draws = 0u;
   uint32_t forward_tier2_albedo_hits = 0u;
   uint64_t forward_bytes = 0u;
@@ -1289,6 +1293,7 @@ struct WrvM0Census {
   uint32_t wrv_forward_opaque_exports = 0u;
   uint32_t wrv_forward_glass_traced = 0u;
   uint32_t wrv_forward_char_replayed = 0u;
+  bool wrv_forward_rtv0_match = false;
   uint32_t wrv_forward_dyn_vox_draws = 0u;
   uint32_t wrv_forward_tier2_albedo_hits = 0u;
   uint64_t wrv_forward_bytes = 0u;

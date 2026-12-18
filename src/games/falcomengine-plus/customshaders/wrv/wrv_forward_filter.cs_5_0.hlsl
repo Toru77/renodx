@@ -42,10 +42,11 @@ void main(uint2 p : SV_DispatchThreadID)
   float weight_sum = 0.0;
   if (centre_hole)
   {
-    for (uint search = 0u; search < 2u; ++search)
+    for (uint search = 0u; search < 3u; ++search)
     {
-      if (search == 1u && weight_sum > 1e-4) break;
-      const int stride = search == 0u ? (opaque ? 2 : 4) : (opaque ? 4 : 10);
+      if (search > 0u && weight_sum > 1e-4) break;
+      const int stride =
+          search == 0u ? (opaque ? 2 : 4) : (search == 1u ? (opaque ? 4 : 10) : (opaque ? 6 : 16));
       [unroll]
       for (int dy = -2; dy <= 2; ++dy)
       {

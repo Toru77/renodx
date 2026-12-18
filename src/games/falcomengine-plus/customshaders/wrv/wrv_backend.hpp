@@ -1507,6 +1507,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.water_trace_cs);
   ReleaseCom(state.forward_trace_cs);
   ReleaseCom(state.forward_filter_cs);
+  ReleaseForwardResources();
   ReleaseCom(state.water_wave_normal_ps);
   ReleaseCom(state.water_wave_depth_le);
   ReleaseCom(state.water_wave_depth_ge);
@@ -6277,8 +6278,8 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
   pass.flags[1] = is_glass ? 0u : 1u;
   pass.flags[2] = (g_refl_forward_ssr >= 0.5f && (!water_hiz_clobbered || glass_hiz_restored)) ? 1u : 0u;
   pass.flags[3] = forward_half_res ? 1u : 0u;
-  pass.ao_params[0] = g_refl_forward_intensity;
-  pass.ao_params[1] = g_refl_forward_roughness;
+  pass.ao_params[0] = is_glass ? g_refl_forward_glass_opacity : g_refl_forward_intensity;
+  pass.ao_params[1] = is_glass ? g_refl_forward_glass_roughness : g_refl_forward_roughness;
   UploadPassConstants(context, pass);
   const bool forward_filter = state.forward_filter_cs != nullptr && g_forward.frr_scratch.uav != nullptr
                               && g_forward.frr_scratch.srv != nullptr;
@@ -6670,7 +6671,30 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     }
   }
 
+  // M4.2h: record whether the forward opaque target is the lighting draw's own PS t0 so the report can verify wiring.
+  g_forward.rtv0_matches_lighting_t0 = false;
+  if (g_forward.draw_count > 0u && g_forward.draws[0].rtv0 != nullptr) {
+    ID3D11ShaderResourceView* lighting_t0 = nullptr;
+    context->PSGetShaderResources(0u, 1u, &lighting_t0);
+    ID3D11Resource* lighting_resource = nullptr;
+    if (lighting_t0 != nullptr) {
+      lighting_t0->GetResource(&lighting_resource);
+      lighting_t0->Release();
+    }
+    ID3D11Resource* rtv0_resource = nullptr;
+    g_forward.draws[0].rtv0->GetResource(&rtv0_resource);
+    g_forward.rtv0_matches_lighting_t0 =
+        lighting_resource != nullptr && rtv0_resource != nullptr && lighting_resource == rtv0_resource;
+    if (lighting_resource != nullptr) lighting_resource->Release();
+    if (rtv0_resource != nullptr) rtv0_resource->Release();
+  }
   RunForwardReflections(context);
+  // M4.2h: flush pre-lighting glass (Sora 1st) before the lighting draw reads t0; resetting glass_replay_frame still
+  // lets post-lighting glass (Kai) run at OnSceneColourCapture.
+  if (WrvForwardGlassOn() && g_forward.glass_draw_count > 0u) {
+    RunForwardGlassReflections(context);
+    g_forward.glass_replay_frame = std::numeric_limits<uint64_t>::max();
+  }
 
   RunDebugPass(context, inputs, screen_debug_view ? debug_view : 0u, gi_raw_view, ao_raw_view,
                gi_ready ? gi_view : nullptr, ao_ready ? ao_view : nullptr, state.sky_open.srv,
@@ -8405,6 +8429,7 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.forward_opaque_exports = forward_frame_current ? g_forward.opaque_exports : 0u;
   g_runtime_stats.forward_glass_traced = forward_frame_current ? g_forward.glass_traced : 0u;
   g_runtime_stats.forward_char_replayed = forward_frame_current ? g_forward.char_replayed : 0u;
+  g_runtime_stats.forward_rtv0_match = forward_frame_current && g_forward.rtv0_matches_lighting_t0;
   g_runtime_stats.forward_dyn_vox_draws = forward_frame_current ? g_forward.dyn_vox_draws : 0u;
   g_runtime_stats.forward_tier2_albedo_hits = forward_frame_current ? g_forward.tier2_albedo_hits : 0u;
   g_runtime_stats.forward_bytes = g_forward.bytes;
@@ -8543,6 +8568,12 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   // M2.4: the spike recorder closes the frame here, including the tier-off frame so a switch back to Off resets it.
   const std::chrono::steady_clock::time_point present_begin = std::chrono::steady_clock::now();
   WrvBackendState& state = g_backend;
+  // M4.2h: release un-replayed forward draw captures every frame and free forward VRAM as soon as the mode is Off.
+  ClearForwardDraws();
+  ClearForwardGlassDraws();
+  if (WrvForwardMode() == 0u && g_forward.bytes > 0u) {
+    ReleaseForwardResources();
+  }
   // M2.10: the profiler frame inputs are read before UpdateSpikeRecorder clears spike_frame for the next frame.
   profiler::WrvProfilerFrameInputs profiler_inputs = {};
   const auto read_cpu_rows = [&state, &profiler_inputs]() {

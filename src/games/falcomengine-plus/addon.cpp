@@ -18380,6 +18380,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   reshade::register_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
   reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_wrv::OnForwardMapBufferRegion);
+  reshade::register_event<reshade::addon_event::destroy_resource>(falcom_wrv::OnForwardDestroyResource);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_timeslice::OnPresent);
@@ -21309,22 +21310,48 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .binding = &falcom_wrv::g_refl_forward_intensity,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,
       .default_value = 1.f,
-      .label = "Forward Intensity",
+      .label = "Forward Character Intensity",
       .section = "WRV Reflections",
       .tooltip = "Scales the traced forward reflection radiance before the delta replay applies it.",
       .min = 0.f,
       .max = 2.f,
       .format = "%.2f",
-      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::g_refl_forward >= 0.5f; },
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::WrvForwardCharactersOn(); },
   });
   settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflForwardRoughness",
       .binding = &falcom_wrv::g_refl_forward_roughness,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,
       .default_value = 1.f,
-      .label = "Forward Roughness Scale",
+      .label = "Forward Character Roughness",
       .section = "WRV Reflections",
       .tooltip = "Multiplies the decoded forward export roughness; 1.0 keeps the game's mip fraction.",
+      .min = 0.f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::WrvForwardCharactersOn(); },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflForwardGlassOpacity",
+      .binding = &falcom_wrv::g_refl_forward_glass_opacity,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Forward Glass Opacity",
+      .section = "WRV Reflections",
+      .tooltip = "Scales the traced forward glass reflection radiance before the glass delta replay applies it.",
+      .min = 0.f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::g_refl_forward >= 0.5f; },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflForwardGlassRoughness",
+      .binding = &falcom_wrv::g_refl_forward_glass_roughness,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Forward Glass Roughness",
+      .section = "WRV Reflections",
+      .tooltip = "Multiplies the decoded forward glass export roughness; 1.0 keeps the game's mip fraction.",
       .min = 0.f,
       .max = 2.f,
       .format = "%.2f",
@@ -22442,6 +22469,7 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
   reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_wrv::OnForwardMapBufferRegion);
+  reshade::unregister_event<reshade::addon_event::destroy_resource>(falcom_wrv::OnForwardDestroyResource);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_timeslice::OnPresent);

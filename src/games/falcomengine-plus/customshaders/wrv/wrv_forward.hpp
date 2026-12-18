@@ -123,6 +123,7 @@ struct WrvForwardState {
   uint32_t opaque_exports = 0u;
   uint32_t glass_traced = 0u;
   uint32_t char_replayed = 0u;
+  bool rtv0_matches_lighting_t0 = false;
   uint32_t dyn_vox_draws = 0u;
   uint32_t tier2_albedo_hits = 0u;
   std::string reason = "none";
@@ -260,6 +261,7 @@ inline void ReleaseForwardResources() {
   g_forward.opaque_exports = 0u;
   g_forward.glass_traced = 0u;
   g_forward.char_replayed = 0u;
+  g_forward.rtv0_matches_lighting_t0 = false;
   g_forward.dyn_vox_draws = 0u;
   g_forward.tier2_albedo_hits = 0u;
   g_forward.lod_transparent_clear_frame = std::numeric_limits<uint64_t>::max();
@@ -289,6 +291,13 @@ inline void OnForwardMapBufferRegion(reshade::api::device*, reshade::api::resour
   if (g_forward.draw_count == 0u && g_forward.glass_draw_count == 0u) return;
   const std::unique_lock lock(g_forward.discard_mutex);
   g_forward.mid_frame_discarded.insert(resource.handle);
+}
+
+// M4.2h: drop destroyed buffer handles so a recycled address never reads as mid-frame discarded.
+inline void OnForwardDestroyResource(reshade::api::device*, reshade::api::resource resource) {
+  if (resource.handle == 0u) return;
+  const std::unique_lock lock(g_forward.discard_mutex);
+  g_forward.mid_frame_discarded.erase(resource.handle);
 }
 
 inline bool CreateForwardTarget(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format,
@@ -480,6 +489,7 @@ struct WrvForwardDrawCallback {
       g_forward.opaque_exports = 0u;
       g_forward.glass_traced = 0u;
       g_forward.char_replayed = 0u;
+      g_forward.rtv0_matches_lighting_t0 = false;
       g_forward.dyn_vox_draws = 0u;
       g_forward.tier2_albedo_hits = 0u;
       g_forward.reason = "none";
@@ -1053,7 +1063,7 @@ inline void RunForwardReplayResolvePass(ID3D11DeviceContext* ctx, bool is_glass,
   g_forward.context1->SwapDeviceContextState(previous.Get(), nullptr);
   if (is_glass) {
     ClearForwardGlassDraws();
-    g_forward.glass_traced = count;
+    g_forward.glass_traced += count;
     g_forward.glass_replay_frame = frame;
   } else {
     ClearForwardDraws();

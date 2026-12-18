@@ -1348,6 +1348,7 @@ inline void PublishSnapshot() {
     census.wrv_forward_opaque_exports = g_runtime_stats.forward_opaque_exports;
     census.wrv_forward_glass_traced = g_runtime_stats.forward_glass_traced;
     census.wrv_forward_char_replayed = g_runtime_stats.forward_char_replayed;
+    census.wrv_forward_rtv0_match = g_runtime_stats.forward_rtv0_match;
     census.wrv_forward_dyn_vox_draws = g_runtime_stats.forward_dyn_vox_draws;
     census.wrv_forward_tier2_albedo_hits = g_runtime_stats.forward_tier2_albedo_hits;
     census.wrv_forward_bytes = g_runtime_stats.forward_bytes;
@@ -2025,11 +2026,12 @@ inline void CopyReportToClipboard(const char* game) {
       default: break;
     }
     text += std::format("[wrv_forward]\n  mode={} glass_exports={} opaque_exports={} glass_traced={} "
-                        "char_replayed={} dyn_vox_draws={} tier2_albedo_hits={} vram_mb={:.2f} patched={}/{} "
+                        "char_replayed={} rtv0_t0={} dyn_vox_draws={} tier2_albedo_hits={} vram_mb={:.2f} patched={}/{} "
                         "reason={} glass_reason={} cb={}\n",
                         forward_mode, census.wrv_forward_glass_exports, census.wrv_forward_opaque_exports,
                         census.wrv_forward_glass_traced, census.wrv_forward_char_replayed,
-                        census.wrv_forward_dyn_vox_draws, census.wrv_forward_tier2_albedo_hits,
+                        census.wrv_forward_rtv0_match ? "yes" : "no", census.wrv_forward_dyn_vox_draws,
+                        census.wrv_forward_tier2_albedo_hits,
                         static_cast<double>(census.wrv_forward_bytes) / (1024.0 * 1024.0),
                         census.wrv_forward_patched, census.wrv_forward_total,
                         census.wrv_forward_reason.c_str(), census.wrv_forward_glass_reason.c_str(),
