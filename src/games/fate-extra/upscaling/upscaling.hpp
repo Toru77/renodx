@@ -176,11 +176,33 @@ inline bool ReadRows(device* dev, const buffer_range& range, const uint32_t (&in
 }
 
 inline void OnTaauDispatched(command_list* list) {
+  const auto log_once = [](bool* logged, const char* message) {
+    if (*logged) return;
+    *logged = true;
+    renodx::utils::log::i("fate-extra upscaling: ", message);
+  };
+  static bool logged_entry = false;
+  log_once(&logged_entry, "TAAU dispatch hook fired.");
   auto* dev = list->get_device();
-  if (options::upscaler == static_cast<float>(options::Upscaler::TAAU) || dev->get_api() != device_api::d3d12) return;
+  if (options::upscaler == static_cast<float>(options::Upscaler::TAAU)) {
+    static bool logged_taau = false;
+    log_once(&logged_taau, "Upscaler is TAAU; leaving the game's pass alone.");
+    return;
+  }
+  if (dev->get_api() != device_api::d3d12) {
+    static bool logged_non_d3d12 = false;
+    log_once(&logged_non_d3d12, "device is not D3D12.");
+    return;
+  }
   const std::scoped_lock lock(mutex);
   if ((capture_device != nullptr && capture_device != dev) || observed_frame
-      || (recording && (recording->pending || recording->failed))) return;
+      || (recording && (recording->pending || recording->failed))) {
+    if (recording && recording->failed) {
+      static bool logged_failed = false;
+      log_once(&logged_failed, "recording failed earlier; upscaling disabled.");
+    }
+    return;
+  }
   capture_device = dev;
   const auto snapshot = renodx::utils::state::GetSnapshot(list);
   const auto taau_range = renodx::utils::state::CopyBoundConstantBuffer(list, shader_stage::compute, 0);
@@ -189,12 +211,20 @@ inline void OnTaauDispatched(command_list* list) {
   std::array<std::array<float, 4>, 4> view_rows;
   if (!snapshot || !taau_range || !view_range
       || !ReadRows(dev, *taau_range, {0, 26, 27, 28}, &taau_rows)
-      || !ReadRows(dev, *view_range, {29, 30, 31, 139}, &view_rows)) return;
+      || !ReadRows(dev, *view_range, {29, 30, 31, 139}, &view_rows)) {
+    static bool logged_constants = false;
+    log_once(&logged_constants, "TAAU constants or command list snapshot unavailable.");
+    return;
+  }
   const auto color_view = renodx::utils::state::GetBoundResourceView(list, shader_stage::compute, descriptor_type::shader_resource_view, 1);
   const auto depth_view = renodx::utils::state::GetBoundResourceView(list, shader_stage::compute, descriptor_type::shader_resource_view, 2);
   const auto velocity_view = renodx::utils::state::GetBoundResourceView(list, shader_stage::compute, descriptor_type::shader_resource_view, 3);
   const auto output_view = renodx::utils::state::GetBoundResourceView(list, shader_stage::compute, descriptor_type::unordered_access_view, 0);
-  if (!color_view.handle || !depth_view.handle || !velocity_view.handle || !output_view.handle) return;
+  if (!color_view.handle || !depth_view.handle || !velocity_view.handle || !output_view.handle) {
+    static bool logged_views = false;
+    log_once(&logged_views, "TAAU input/output views unavailable.");
+    return;
+  }
   const auto color = dev->get_resource_from_view(color_view);
   const auto output = dev->get_resource_from_view(output_view);
   const auto& view_min = taau_rows[1];

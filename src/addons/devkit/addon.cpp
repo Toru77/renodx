@@ -4561,6 +4561,7 @@ void OnInitPipelineTrackAddons(
     reshade::api::pipeline pipeline) {
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
+  const std::unique_lock lock(data->mutex);
   if (data->has_synced_addon_shaders) return;
 
   bool found_replacement = false;
