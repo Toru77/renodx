@@ -5,6 +5,29 @@
 
 ---
 
+## 0. Bottleneck Attribution — Read This Before Picking Any Optimization (Dec 17, post-M18 Tracy)
+
+**Kai = GPU-bound. Sora 2nd = borderline: CPU sets the pace during geometry passes, GPU everywhere else. Sora 1st (DLSS on) = GPU-bound.** Earlier milestones assumed "CPU-bound" because `cpu_ms > gpu_ms` in the report. That comparison means nothing: `cpu_ms` is present-to-present wall time, and `gpu_ms` is a first-to-last timestamp span that includes GPU idle gaps, so the two are always about equal.
+
+Method: `tracy_analyze` now prints `CPU SUBMIT vs GPU EXECUTE`. For each GPU pass zone it compares the CPU time spent submitting the pass, the GPU time spent executing it, and the lag between CPU submit and GPU start. A lag that stays positive means the GPU always has queued work, so it is the limiter. A lag near zero with `gpu/cpu ≈ 1` means the GPU is executing at the speed the CPU submits.
+
+| Game (1440p, post-M18 Tracy build) | Frame | CPU→GPU lag p10 / p50 / p90 | Verdict |
+|---|---:|---:|---|
+| **Kai** (native, no DLSS) | `8.06 ms` | `1.52 / 4.06 / 6.21 ms` | **GPU-bound.** The GPU is always 1.5–6 ms behind the CPU. CPU or draw-call savings do not raise FPS on this machine and setting. |
+| **Sora 2nd** (native, no DLSS) | `8.29 ms` | `0.63 / 1.80 / 2.23 ms` | **Borderline.** `SHADOW_GRP` CPU `0.794` vs GPU `0.796 ms` (`gpu/cpu = 1.00`): the GPU runs at CPU submit speed. `GBUFFER` CPU `3.58` vs GPU `2.00 ms`. The GPU catches up during fullscreen passes. |
+| **Sora 1st** (DLSS on) | `11.28 ms` | `29.6 / 31.7 / 33.9 ms` | **Heavily GPU-bound** (about 3 frames queued; DLSS is billed to `0x1343A4D6` at `4.57 ms`). |
+
+The Tracy build adds CPU work per pass change, so Release builds are *more* GPU-bound than this table shows.
+
+Consequences:
+- **M19's "143 FPS" result was a different spot, not a win.** The same-spot A/B gave `141.5` (OFF) vs `138.9` (Aggressive) FPS. It skipped `91` caster draws worth `0.07 ms` GPU and `0` clears. M19.1 has not been verified in game yet.
+- **Where the GPU time goes in Kai:** geometry passes total only about `1.5 ms` (`GBUFFER 1.33` + `SHADOW_GRP 0.15`). Fullscreen and full-res passes total about `6.5 ms`: `0x430ED091` lighting `1.75`, 4096² shadow stitch `0x7EE16CCB ×2 + 0xDB25D13E` `0.66`, blits `0xA22BF9AA ×9` `0.38`, SSGI march+blur `0x43F080DB`/`0x1281ADA8` `~0.48`, plus about 15 more full-res passes at `0.1–0.25 ms` each.
+- **Draw-call reduction pays off only where the CPU sets the pace:** Sora 2nd geometry passes, weaker CPUs, and lower internal resolutions. It does nothing for Kai at native 1440p on an RTX 4070.
+- `0x7EE16CCB` is a fullscreen `SV_Depth`-export pass that writes the static shadow tile (`t0` + `cb1` tile transform) into every 4096² cascade every frame. It is bandwidth-bound: a `CopySubresourceRegion` restore costs the same, which is why M6 failed. Only *not running it* saves time.
+- Every future milestone should state which of the two limiters it attacks and what this test showed for that game.
+
+---
+
 ## 1. Hard Evidence: Full-Admin Tracy ETW + GPU Baseline (1440p Native, All Techniques & Opts OFF)
 
 Captured via `falcom_opt::tracy_prof` (`Tracy v0.15.0`, `TRACY_ON_DEMAND`) with full Administrator ETW kernel sampling + context switches, `dbghelp.dll`-verified synthetic `fdk::` PDBs (`E:\Falcom Engine Slop Fix\Tracy\pdbs\`), and the `67.2 MB` `renodx-falcomengine-plus-tracy.pdb` (post-M11 zero-lock idle fast-paths):
