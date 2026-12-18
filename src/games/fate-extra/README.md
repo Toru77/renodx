@@ -28,11 +28,11 @@ DLSS frame generation needs an RTX 40/50 GPU; Reflex is turned on with it.
 
 ## Anti-ghosting
 
-With FSR or DLSS, `Anti-Ghosting: Marked Pixels` (default On) reduces history on pixels the game marks as responsive, `Anti-Ghosting: Lost Motion` (default On) drops history where movement data disappears, `Anti-Ghosting Strength` (default 90) sets the mask strength, and `Show Anti-Ghosting Mask` (default Off) overlays marked pixels in red, lost motion in green and pixels with movement data in blue.
+With FSR or DLSS, `Anti-Ghosting: Marked Pixels` (default On) reduces history on pixels the game marks as responsive, `Anti-Ghosting: Lost Motion` (default On) drops history where movement data disappears, `Anti-Ghosting: Moving Objects` (default On) limits moving pixels to colours present in the current frame, `Anti-Ghosting Strength` (default 90) sets the strength of the masks and the limit, and `Show Anti-Ghosting Mask` (default Off) overlays marked pixels in red, lost motion in green and pixels with movement data in blue.
 
 ## Manual verification
 
-Build with `cmake --build --preset ninja-x64-release --target fate-extra` after `vcvars64` and `cmake --preset ninja-x64`, and confirm `renodx-fate-extra.addon64` is produced. Link it into `Record\Binaries\Win64` next to `renodx-ue-extended.addon64` and launch the game. Confirm `ReShade.log` lists both add-ons and the overlay shows the eight settings in Upscaling and Frame Generation, plus Setup, Required Files (collapsed by default) and About, with DLSS Preset visible only when Upscaler is DLSS, the anti-ghosting settings visible only when Upscaler is FSR or DLSS, and Frame Multiplier hidden. Selecting a different Frame Generation mode than at startup shows the red `Needs Game Restart.` line; switching to Off or back to the startup mode hides it.
+Build with `cmake --build --preset ninja-x64-release --target fate-extra` after `vcvars64` and `cmake --preset ninja-x64`, and confirm `renodx-fate-extra.addon64` is produced. Link it into `Record\Binaries\Win64` next to `renodx-ue-extended.addon64` and launch the game. Confirm `ReShade.log` lists both add-ons and the overlay shows the nine settings in Upscaling and Frame Generation, plus Setup, Required Files (collapsed by default) and About, with DLSS Preset visible only when Upscaler is DLSS, the anti-ghosting settings visible only when Upscaler is FSR or DLSS, and Frame Multiplier hidden. Selecting a different Frame Generation mode than at startup shows the red `Needs Game Restart.` line; switching to Off or back to the startup mode hides it.
 
 With Upscaler = FSR, the image is upscaled with the HUD and post-processing intact.
 

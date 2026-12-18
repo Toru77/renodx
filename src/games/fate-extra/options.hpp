@@ -20,6 +20,7 @@ inline float upscaler = static_cast<float>(Upscaler::TAAU);
 inline float dlss_preset = 0.f;
 inline float ghosting_marked_pixels = 1.f;
 inline float ghosting_lost_motion = 1.f;
+inline float ghosting_clamp = 1.f;
 inline float ghosting_strength = 90.f;
 inline float ghosting_show_mask = 0.f;
 inline float frame_generation = static_cast<float>(FrameGeneration::OFF);

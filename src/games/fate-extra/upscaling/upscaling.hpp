@@ -69,6 +69,14 @@ struct GhostingParameters {
   float strength = 0.f;
 };
 
+struct ComposeParameters {
+  uint32_t show_mask = 0u;
+  uint32_t clamp_enabled = 0u;
+  float strength = 0.f;
+  float jitter_x = 0.f;
+  float jitter_y = 0.f;
+};
+
 struct Recording {
   device* owner = nullptr;
   pipeline_layout layout = {};
@@ -290,7 +298,7 @@ inline void OnTaauDispatched(command_list* list) {
   const auto output_width = static_cast<uint32_t>(std::lround(output_rect[2] - output_rect[0]));
   const auto output_height = static_cast<uint32_t>(std::lround(output_rect[3] - output_rect[1]));
   const bool camera_cut = std::bit_cast<uint32_t>(taau_rows[0][2]) != 0u;
-  float pre_exposure = view_rows[16][2];
+  float pre_exposure = view_rows[16][1];
   if (!std::isfinite(pre_exposure) || pre_exposure <= 0.f) {
     pre_exposure = 1.f;
   }
@@ -365,12 +373,12 @@ inline void OnTaauDispatched(command_list* list) {
             .visibility = shader_stage::all_compute}),
     };
     const descriptor_range compose_ranges[] = {
-        {.count = 2, .type = descriptor_type::texture_shader_resource_view},
-        {.binding = 2, .count = 1, .type = descriptor_type::texture_unordered_access_view}};
+        {.count = 3, .type = descriptor_type::texture_shader_resource_view},
+        {.binding = 3, .count = 1, .type = descriptor_type::texture_unordered_access_view}};
     const std::array<pipeline_layout_param, 2> compose_layout_params = {
         pipeline_layout_param(static_cast<uint32_t>(std::size(compose_ranges)), compose_ranges),
         pipeline_layout_param(constant_range{
-            .count = 1,
+            .count = 5,
             .visibility = shader_stage::all_compute}),
     };
     const auto create = [&](pipeline_layout layout, std::span<const uint8_t> code, pipeline* out) {
@@ -467,10 +475,10 @@ inline void OnTaauDispatched(command_list* list) {
   dev->update_descriptors({.table = slot.inputs, .binding = 4, .count = 4, .type = descriptor_type::texture_unordered_access_view, .descriptors = outputs});
   dev->update_descriptors({.table = slot.inputs, .binding = 8, .count = 1, .type = descriptor_type::constant_buffer, .descriptors = &taau_constants});
   dev->update_descriptors({.table = slot.inputs, .binding = 9, .count = 1, .type = descriptor_type::constant_buffer, .descriptors = &view_constants});
-  const resource_view compose_inputs[] = {state.upscaled_srv, state.classes_srv[current_class]};
-  dev->update_descriptors({.table = slot.compose, .count = 2, .type = descriptor_type::texture_shader_resource_view, .descriptors = compose_inputs});
+  const resource_view compose_inputs[] = {state.upscaled_srv, state.classes_srv[current_class], color_view};
+  dev->update_descriptors({.table = slot.compose, .count = 3, .type = descriptor_type::texture_shader_resource_view, .descriptors = compose_inputs});
   const resource_view compose_outputs[] = {slot.output_uav};
-  dev->update_descriptors({.table = slot.compose, .binding = 2, .count = 1, .type = descriptor_type::texture_unordered_access_view, .descriptors = compose_outputs});
+  dev->update_descriptors({.table = slot.compose, .binding = 3, .count = 1, .type = descriptor_type::texture_unordered_access_view, .descriptors = compose_outputs});
   const bool marked_enabled = options::ghosting_marked_pixels != 0.f;
   const bool lost_motion_enabled = options::ghosting_lost_motion != 0.f;
   const GhostingParameters ghosting = {
@@ -524,8 +532,14 @@ inline void OnTaauDispatched(command_list* list) {
       list->barrier(state.classes[current_class], write, read);
       list->bind_pipeline(pipeline_stage::all_compute, state.compose);
       list->bind_descriptor_tables(shader_stage::compute, state.compose_layout, 0, 1, &slot.compose);
-      const uint32_t show_mask = (options::ghosting_show_mask != 0.f) ? 1u : 0u;
-      list->push_constants(shader_stage::all_compute, state.compose_layout, 1u, 0u, 1u, &show_mask);
+      const ComposeParameters compose = {
+          .show_mask = (options::ghosting_show_mask != 0.f) ? 1u : 0u,
+          .clamp_enabled = (options::ghosting_clamp != 0.f) ? 1u : 0u,
+          .strength = std::clamp(options::ghosting_strength / 100.f, 0.f, 1.f),
+          .jitter_x = jitter[0],
+          .jitter_y = jitter[1],
+      };
+      list->push_constants(shader_stage::all_compute, state.compose_layout, 1u, 0u, 5u, &compose);
       list->dispatch((output_width + 7) / 8, (output_height + 7) / 8, 1);
       list->barrier(state.upscaled, read, write);
       list->barrier(state.classes[current_class], read, write);

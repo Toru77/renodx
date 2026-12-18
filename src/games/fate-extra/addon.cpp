@@ -86,6 +86,20 @@ renodx::utils::settings::Settings settings = {
         },
     },
     new renodx::utils::settings::Setting{
+        .key = "GhostingClamp",
+        .binding = &options::ghosting_clamp,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Anti-Ghosting: Moving Objects",
+        .section = "Upscaling",
+        .tooltip = "Removes old colors from faces and moving objects.",
+        .is_visible = []() {
+          return options::upscaler == static_cast<float>(options::Upscaler::FSR)
+                 || options::upscaler == static_cast<float>(options::Upscaler::DLSS);
+        },
+    },
+    new renodx::utils::settings::Setting{
         .key = "GhostingStrength",
         .binding = &options::ghosting_strength,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
