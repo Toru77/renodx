@@ -130,8 +130,16 @@ inline void OnInitDevice(reshade::api::device* device) {
     renodx::utils::log::e("fate-extra presentation: native D3D12 device is unavailable.");
     return;
   }
+  HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+  auto create_factory = dxgi == nullptr
+                            ? nullptr
+                            : reinterpret_cast<decltype(&CreateDXGIFactory1)>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
+  if (create_factory == nullptr) {
+    renodx::utils::log::e("fate-extra presentation: CreateDXGIFactory1 is unavailable.");
+    return;
+  }
   IDXGIFactory* factory = nullptr;
-  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || factory == nullptr) {
+  if (FAILED(create_factory(IID_PPV_ARGS(&factory))) || factory == nullptr) {
     renodx::utils::log::e("fate-extra presentation: CreateDXGIFactory1 failed.");
     return;
   }
