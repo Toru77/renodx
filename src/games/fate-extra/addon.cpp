@@ -11,6 +11,7 @@
 #include <include/reshade.hpp>
 
 #include "../../mods/shader.hpp"
+#include "../../utils/descriptor.hpp"
 #include "../../utils/platform.hpp"
 #include "../../utils/resource.hpp"
 #include "../../utils/settings.hpp"
@@ -82,32 +83,37 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "Engine.ini (%LOCALAPPDATA%\\typemoon\\Fate EXTRA Record Demo\\Saved\\Config\\WindowsNoEditor\\Engine.ini) needs r.TemporalAA.Upsampling=1 under [SystemSettings] for FSR and DLSS.",
+        .label = "Engine.ini: r.TemporalAA.Upsampling=1",
         .section = "Info",
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "Set the internal resolution with the in-game resolution scale option, or with r.ScreenPercentage in Engine.ini. The in-game option overrides Engine.ini.",
+        .label = "Set the internal resolution in the game options or Engine.ini.",
         .section = "Info",
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "DLSS: sl.interposer.dll, sl.common.dll, sl.dlss.dll, nvngx_dlss.dll (Streamline 2.14.16) next to Record-Win64-Shipping.exe.",
+        .label = "DLSS: sl.interposer.dll, sl.common.dll, sl.dlss.dll, nvngx_dlss.dll",
         .section = "Info",
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "DLSS frame generation (RTX 40/50): also sl.dlss_g.dll, nvngx_dlssg.dll, sl.reflex.dll, sl.pcl.dll.",
+        .label = "DLSS FG: sl.dlss_g.dll, nvngx_dlssg.dll, sl.reflex.dll, sl.pcl.dll",
         .section = "Info",
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "FSR: amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll (FidelityFX SDK 2.4.0 signedbin). FSR frame generation: also amd_fidelityfx_framegeneration_dx12.dll.",
+        .label = "FSR: amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll",
         .section = "Info",
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "Changing Frame Generation takes effect after restarting the game.",
+        .label = "FSR FG: amd_fidelityfx_framegeneration_dx12.dll",
+        .section = "Info",
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::TEXT,
+        .label = "Changing Frame Generation needs a game restart.",
         .section = "Info",
     },
     new renodx::utils::settings::Setting{
@@ -168,6 +174,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::settings::global_name = "renodx-fate-extra";
       renodx::utils::settings::use_presets = false;
       renodx::utils::state::use_snapshot = true;
+      renodx::utils::descriptor::trace_descriptor_tables = true;
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::presentation::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_swapchain>(fate_extra::frame_generation::OnInitSwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_generation::OnDestroySwapchain);
