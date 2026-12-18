@@ -26,6 +26,7 @@ struct State {
   device* owner = nullptr;
   command_queue* queue = nullptr;
   std::vector<resource> back_buffers;
+  resource scene_target = {};
   bool hudless_captured = false;
   uint32_t width = 0u;
   uint32_t height = 0u;
@@ -79,6 +80,7 @@ struct State {
     owner = nullptr;
     queue = nullptr;
     back_buffers.clear();
+    scene_target = {};
     hudless_captured = false;
   }
 };
@@ -208,7 +210,16 @@ inline void OnFinalEncodeDrawn(command_list* list) {
   const auto render_target_view = renodx::utils::state::GetRenderTarget(list, 0u);
   if (render_target_view.handle == 0u) return;
   const auto render_target = dev->get_resource_from_view(render_target_view);
-  if (render_target.handle == 0u || render_target.handle != state.chain->get_current_back_buffer().handle) return;
+  if (render_target.handle == 0u) return;
+  const auto back_buffer = state.chain->get_current_back_buffer();
+  if (back_buffer.handle == 0u) return;
+  const auto render_target_desc = dev->get_resource_desc(render_target);
+  const auto back_buffer_desc = dev->get_resource_desc(back_buffer);
+  if (render_target_desc.texture.width != back_buffer_desc.texture.width
+      || render_target_desc.texture.height != back_buffer_desc.texture.height) {
+    return;
+  }
+  state.scene_target = render_target;
   if (state.hudless_captured) return;
   if (!EnsureResources(dev, render_target)) return;
   list->barrier(render_target, resource_usage::render_target, resource_usage::copy_source);
@@ -230,18 +241,19 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
   if (commands == nullptr) return;
   const auto back_buffer = swapchain->get_current_back_buffer();
   if (back_buffer.handle == 0u) return;
-  if (!EnsureResources(dev, back_buffer)) return;
+  const auto source = (state.scene_target.handle != 0u ? state.scene_target : back_buffer);
+  if (!EnsureResources(dev, source)) return;
 
-  commands->barrier(back_buffer, resource_usage::present, resource_usage::copy_source);
+  commands->barrier(source, resource_usage::present, resource_usage::copy_source);
   if (!state.hudless_captured) {
     commands->barrier(state.hudless, resource_usage::shader_resource, resource_usage::copy_dest);
-    commands->copy_resource(back_buffer, state.hudless);
+    commands->copy_resource(source, state.hudless);
     commands->barrier(state.hudless, resource_usage::copy_dest, resource_usage::shader_resource);
   }
   commands->barrier(state.final_copy, resource_usage::shader_resource, resource_usage::copy_dest);
-  commands->copy_resource(back_buffer, state.final_copy);
+  commands->copy_resource(source, state.final_copy);
   commands->barrier(state.final_copy, resource_usage::copy_dest, resource_usage::shader_resource);
-  commands->barrier(back_buffer, resource_usage::copy_source, resource_usage::present);
+  commands->barrier(source, resource_usage::copy_source, resource_usage::present);
 
   commands->barrier(state.ui_color_alpha, resource_usage::shader_resource, resource_usage::unordered_access);
   const std::array<resource_view, 2> srvs = {state.hudless_srv, state.final_copy_srv};
@@ -284,6 +296,7 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
     }
   }
 
+  state.scene_target = {};
   state.hudless_captured = false;
 }
 
