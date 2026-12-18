@@ -1,5 +1,7 @@
 #pragma once
 
+#include <DirectXMath.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -18,6 +20,7 @@
 #include <include/reshade.hpp>
 
 #include "../../../utils/dlss/debug.hpp"
+#include "../../../utils/dlss/temporal.hpp"
 #include "../../../utils/log.hpp"
 #include "../../../utils/state.hpp"
 #include "../options.hpp"
@@ -47,6 +50,7 @@ struct FrameInputs {
   float camera_near = 10.f;
   float camera_fov_vertical = 1.0472f;
   bool camera_cut = false;
+  renodx::utils::dlss::temporal::FrameState camera = {};
 };
 inline std::optional<FrameInputs> frame_inputs;
 
@@ -184,7 +188,8 @@ inline void OnTaauDispatched(command_list* list) {
   static bool logged_entry = false;
   log_once(&logged_entry, "TAAU dispatch hook fired.");
   auto* dev = list->get_device();
-  if (options::upscaler == static_cast<float>(options::Upscaler::TAAU)) {
+  if (options::upscaler == static_cast<float>(options::Upscaler::TAAU)
+      && options::frame_generation == static_cast<float>(options::FrameGeneration::OFF)) {
     static bool logged_taau = false;
     log_once(&logged_taau, "Upscaler is TAAU; leaving the game's pass alone.");
     return;
@@ -208,10 +213,11 @@ inline void OnTaauDispatched(command_list* list) {
   const auto taau_range = renodx::utils::state::CopyBoundConstantBuffer(list, shader_stage::compute, 0);
   const auto view_range = renodx::utils::state::CopyBoundConstantBuffer(list, shader_stage::compute, 1);
   std::array<std::array<float, 4>, 4> taau_rows;
-  std::array<std::array<float, 4>, 4> view_rows;
+  std::array<std::array<float, 4>, 17> view_rows;
   if (!snapshot || !taau_range || !view_range
       || !ReadRows(dev, *taau_range, {0, 26, 27, 28}, &taau_rows)
-      || !ReadRows(dev, *view_range, {29, 30, 31, 139}, &view_rows)) {
+      || !ReadRows(dev, *view_range, {20, 21, 22, 32, 33, 34, 35, 40, 41, 42, 43, 71, 126, 127, 128, 129, 139},
+                   &view_rows)) {
     static bool logged_constants = false;
     log_once(&logged_constants, "TAAU constants or command list snapshot unavailable.");
     return;
@@ -245,26 +251,80 @@ inline void OnTaauDispatched(command_list* list) {
   const auto output_width = output_desc.texture.width;
   const auto output_height = output_desc.texture.height;
   const bool camera_cut = std::bit_cast<uint32_t>(taau_rows[0][2]) != 0u;
-  float pre_exposure = view_rows[3][2];
+  float pre_exposure = view_rows[16][2];
   if (!std::isfinite(pre_exposure) || pre_exposure <= 0.f) {
     pre_exposure = 1.f;
   }
-  float camera_fov_vertical = 2.f * std::atan(1.f / view_rows[0][1]);
+  float camera_fov_vertical = 2.f * std::atan(1.f / view_rows[4][1]);
   if (!std::isfinite(camera_fov_vertical) || camera_fov_vertical < 0.1f || camera_fov_vertical > 3.0f) {
     camera_fov_vertical = 1.0472f;
   }
-  float camera_near = view_rows[2][2];
+  float camera_near = view_rows[6][2];
   if (!std::isfinite(camera_near) || camera_near <= 0.01f || camera_near >= 10000.f) {
-    camera_near = view_rows[1][3];
-    if (!std::isfinite(camera_near) || camera_near <= 0.01f || camera_near >= 10000.f) {
-      camera_near = 10.f;
-    }
+    camera_near = 10.f;
   }
-  static bool logged_view_rows = false;
-  if (!logged_view_rows) {
-    logged_view_rows = true;
-    renodx::utils::log::i("fate-extra upscaling: View rows 29.y=", view_rows[0][1], " 30.w=", view_rows[1][3],
-                           " 31.z=", view_rows[2][2], " -> fov=", camera_fov_vertical, " near=", camera_near);
+
+  renodx::utils::dlss::temporal::FrameState camera = {};
+  camera.frame_index = frame_index;
+  camera.render_width = render_width;
+  camera.render_height = render_height;
+  for (size_t row = 0; row < 4; ++row) {
+    std::copy(view_rows[3 + row].begin(), view_rows[3 + row].end(), camera.camera_view_to_clip.begin() + row * 4);
+    std::copy(view_rows[7 + row].begin(), view_rows[7 + row].end(), camera.clip_to_camera_view.begin() + row * 4);
+    std::copy(view_rows[12 + row].begin(), view_rows[12 + row].end(), camera.clip_to_prev_clip.begin() + row * 4);
+  }
+  const bool copied_values_finite = std::ranges::all_of(view_rows.begin(), view_rows.begin() + 16, [](const auto& row) {
+    return std::ranges::all_of(row, [](float value) { return std::isfinite(value); });
+  });
+  DirectX::XMFLOAT4X4 clip_to_prev_clip_matrix = {};
+  std::memcpy(clip_to_prev_clip_matrix.m, camera.clip_to_prev_clip.data(), sizeof(camera.clip_to_prev_clip));
+  DirectX::XMVECTOR determinant = {};
+  const auto inverse = DirectX::XMMatrixInverse(&determinant, DirectX::XMLoadFloat4x4(&clip_to_prev_clip_matrix));
+  const float determinant_value = DirectX::XMVectorGetX(determinant);
+  const bool camera_values_valid = copied_values_finite && view_rows[4][1] > 0.f;
+  const bool invertible = std::isfinite(determinant_value) && std::fabs(determinant_value) > 0.000001f;
+  if (invertible) {
+    DirectX::XMFLOAT4X4 inverse_matrix = {};
+    DirectX::XMStoreFloat4x4(&inverse_matrix, inverse);
+    std::memcpy(camera.prev_clip_to_clip.data(), inverse_matrix.m, sizeof(camera.prev_clip_to_clip));
+  }
+  camera.camera_matrices_valid = camera_values_valid && invertible;
+  camera.projection_valid = camera_values_valid;
+  camera.camera.right = {view_rows[0][0], view_rows[0][1], view_rows[0][2]};
+  camera.camera.up = {view_rows[1][0], view_rows[1][1], view_rows[1][2]};
+  camera.camera.forward = {view_rows[2][0], view_rows[2][1], view_rows[2][2]};
+  camera.camera.position = {view_rows[11][0], view_rows[11][1], view_rows[11][2]};
+  camera.camera.position_valid = true;
+  renodx::utils::dlss::temporal::OrthonormalizeCamera(&camera.camera);
+  camera.jitter_offset = {jitter[0], jitter[1]};
+  camera.motion_vector_scale = {1.f / static_cast<float>(render_width), 1.f / static_cast<float>(render_height)};
+  camera.camera_fov = camera_fov_vertical;
+  camera.camera_aspect_ratio = static_cast<float>(render_width) / static_cast<float>(render_height);
+  camera.camera_near = camera_near;
+  camera.camera_far = 1000000.f;
+  camera.depth_inverted = true;
+  camera.camera_motion_included = true;
+  camera.motion_vectors_3d = false;
+  camera.motion_vectors_jittered = false;
+  camera.reset = camera_cut;
+
+  const bool camera_valid = camera.camera_matrices_valid && camera.projection_valid
+                            && camera.camera.valid && camera.camera.position_valid;
+  static bool logged_camera = false;
+  static bool logged_invalid_camera = false;
+  if (!logged_camera) {
+    logged_camera = true;
+    logged_invalid_camera = !camera_valid;
+    renodx::utils::log::i("fate-extra upscaling: camera matrices_valid=", camera.camera_matrices_valid,
+                          " projection_valid=", camera.projection_valid, " camera_valid=", camera.camera.valid,
+                          " position_valid=", camera.camera.position_valid, " fov=", camera.camera_fov,
+                          " near=", camera.camera_near);
+  } else if (!camera_valid && !logged_invalid_camera) {
+    logged_invalid_camera = true;
+    renodx::utils::log::i("fate-extra upscaling: camera inputs became invalid: matrices_valid=",
+                          camera.camera_matrices_valid, " projection_valid=", camera.projection_valid,
+                          " camera_valid=", camera.camera.valid, " position_valid=", camera.camera.position_valid,
+                          " fov=", camera.camera_fov, " near=", camera.camera_near);
   }
 
   observed_frame = true;
@@ -421,6 +481,7 @@ inline void OnTaauDispatched(command_list* list) {
       .camera_near = camera_near,
       .camera_fov_vertical = camera_fov_vertical,
       .camera_cut = camera_cut,
+      .camera = camera,
   };
   if (state.debug_provider) {
     const renodx::utils::dlss::debug::TaggedResource resources[] = {

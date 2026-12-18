@@ -19,6 +19,7 @@
 #include "./presentation.hpp"
 #include "./streamline.hpp"
 #include "./upscaling/upscaling.hpp"
+#include "./frame_generation/inputs.hpp"
 
 namespace {
 
@@ -112,23 +113,40 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::settings::use_presets = false;
       renodx::utils::state::use_snapshot = true;
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::presentation::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_swapchain>(fate_extra::frame_generation::OnInitSwapchain);
+      reshade::register_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_generation::OnDestroySwapchain);
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::register_event<reshade::addon_event::execute_command_list>(fate_extra::upscaling::OnExecute);
       reshade::register_event<reshade::addon_event::destroy_command_queue>(fate_extra::upscaling::OnDestroyQueue);
+      reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(fate_extra::frame_generation::OnBindRenderTargetsAndDepthStencil);
+      reshade::register_event<reshade::addon_event::draw>(fate_extra::frame_generation::OnDraw);
+      reshade::register_event<reshade::addon_event::draw_indexed>(fate_extra::frame_generation::OnDrawIndexed);
+      reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(fate_extra::frame_generation::OnDrawOrDispatchIndirect);
+      reshade::register_event<reshade::addon_event::present>(fate_extra::frame_generation::OnPresent);
       reshade::register_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::upscaling::Destroy);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::presentation::OnDestroyDevice);
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::presentation::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_swapchain>(fate_extra::frame_generation::OnInitSwapchain);
+      reshade::unregister_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_generation::OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::execute_command_list>(fate_extra::upscaling::OnExecute);
       reshade::unregister_event<reshade::addon_event::destroy_command_queue>(fate_extra::upscaling::OnDestroyQueue);
+      reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(fate_extra::frame_generation::OnBindRenderTargetsAndDepthStencil);
+      reshade::unregister_event<reshade::addon_event::draw>(fate_extra::frame_generation::OnDraw);
+      reshade::unregister_event<reshade::addon_event::draw_indexed>(fate_extra::frame_generation::OnDrawIndexed);
+      reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(fate_extra::frame_generation::OnDrawOrDispatchIndirect);
+      reshade::unregister_event<reshade::addon_event::present>(fate_extra::frame_generation::OnPresent);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::upscaling::Destroy);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::presentation::OnDestroyDevice);
+      fate_extra::frame_generation::OnDestroyDevice(nullptr);
       fate_extra::upscaling::Destroy(nullptr);
       reshade::unregister_addon(h_module);
       break;
