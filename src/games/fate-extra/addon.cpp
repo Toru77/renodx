@@ -92,6 +92,11 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BULLET,
+        .label = "Select TAA in the game options.",
+        .section = "Setup",
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::BULLET,
         .label = "Add r.TemporalAA.Upsampling=1 to Engine.ini.",
         .section = "Setup",
     },

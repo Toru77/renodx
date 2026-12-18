@@ -12,7 +12,7 @@ r.TemporalAA.Upsampling=1
 r.ScreenPercentage=67
 ```
 
-`r.ScreenPercentage` sets the render resolution; `r.TemporalAA.Upsampling=1` is required for every upscaler option.
+`r.ScreenPercentage` sets the render resolution; `r.TemporalAA.Upsampling=1` is required for every upscaler option. Select TAA in the game's graphics options, because the addon replaces its upsampling pass.
 
 ## Runtime files
 
