@@ -6214,18 +6214,18 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
   SavedComputeState saved_compute;
   saved_compute.Save(context);
 
+  const auto upload_scene_refl_cb = [context, &state](const WrvReflectionCb& source, uint32_t hiz_stage) {
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (FAILED(context->Map(state.reflection_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    WrvReflectionCb cb = source;
+    cb.ssr_flags[3] = hiz_stage;
+    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    context->Unmap(state.reflection_cb, 0u);
+  };
   const bool water_hiz_clobbered = is_glass && state.water_refl_active;
   bool glass_hiz_restored = false;
   if (water_hiz_clobbered && state.last_scene_refl_cb_valid) {
-    const auto upload_last_scene_refl_cb = [context, &state](uint32_t hiz_stage) {
-      D3D11_MAPPED_SUBRESOURCE mapped = {};
-      if (FAILED(context->Map(state.reflection_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-      WrvReflectionCb cb = state.last_scene_refl_cb;
-      cb.ssr_flags[3] = hiz_stage;
-      std::memcpy(mapped.pData, &cb, sizeof(cb));
-      context->Unmap(state.reflection_cb, 0u);
-    };
-    upload_last_scene_refl_cb(0u);
+    upload_scene_refl_cb(state.last_scene_refl_cb, 0u);
     // M4.2d: the water trace leaves the shared pyramid at the smaller water-layer slice; rebuild the full-resolution
     // depth pyramid from the retained scene depth so glass SSR marches full-res Hi-Z.
     if (g_refl_forward_ssr >= 0.5f && state.hiz_cs != nullptr && state.hiz_levels > 0u
@@ -6243,7 +6243,7 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
       context->CSSetUnorderedAccessViews(0u, 6u, kNullUavs, nullptr);
       context->CSSetShaderResources(0u, 1u, kNullSrvs);
       if (state.hiz_mip_srv[5] != nullptr) {
-        upload_last_scene_refl_cb(1u);
+        upload_scene_refl_cb(state.last_scene_refl_cb, 1u);
         std::array<ID3D11UnorderedAccessView*, 6> upper_uavs = {state.hiz.uav[6], state.hiz.uav[7],
                                                                 state.hiz.uav[8], state.hiz.uav[9], nullptr, nullptr};
         const uint32_t level5_w = std::max(1u, hiz_w >> 5u);
@@ -6254,27 +6254,40 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
         context->Dispatch(CeilDiv(level5_w, 32u), CeilDiv(level5_h, 32u), 1u);
         context->CSSetUnorderedAccessViews(0u, 6u, kNullUavs, nullptr);
         context->CSSetShaderResources(0u, 1u, kNullSrvs);
-        upload_last_scene_refl_cb(0u);
+        upload_scene_refl_cb(state.last_scene_refl_cb, 0u);
       }
       glass_hiz_restored = true;
     }
   }
+  // M4.2e: t8 is unbound on the forward trace, so zero refl_miss.z (keeping refl_miss.w for the roughness mip decode)
+  // and restore the scene reflection constants after the dispatch.
+  if (state.last_scene_refl_cb_valid) {
+    WrvReflectionCb forward_cb = state.last_scene_refl_cb;
+    forward_cb.miss[2] = 0.0f;
+    upload_scene_refl_cb(forward_cb, 0u);
+  }
   BindForwardTraceState(context);
   WrvPassCb pass = {};
+  const bool forward_half_res = g_refl_forward_half_res >= 0.5f;
   pass.flags[1] = is_glass ? 0u : 1u;
   pass.flags[2] = (g_refl_forward_ssr >= 0.5f && (!water_hiz_clobbered || glass_hiz_restored)) ? 1u : 0u;
+  pass.flags[3] = forward_half_res ? 1u : 0u;
   pass.ao_params[0] = g_refl_forward_intensity;
   pass.ao_params[1] = g_refl_forward_roughness;
   UploadPassConstants(context, pass);
   context->CSSetShaderResources(0u, 1u, &lod_target->srv);
   context->CSSetUnorderedAccessViews(0u, 1u, &frr_target->uav, nullptr);
   PassBegin(context, profiler::WrvGpuRow::FORWARD_TRACE);
-  context->Dispatch(CeilDiv(internal_w, 8u), CeilDiv(internal_h, 8u), 1u);
+  context->Dispatch(CeilDiv(forward_half_res ? CeilDiv(internal_w, 2u) : internal_w, 8u),
+                    CeilDiv(forward_half_res ? CeilDiv(internal_h, 2u) : internal_h, 8u), 1u);
   PassEnd(context, profiler::WrvGpuRow::FORWARD_TRACE);
   context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
   context->CSSetShaderResources(0u, 1u, kNullSrvs);
   context->CSSetShaderResources(16u, 3u, kNullSrvs);
   saved_compute.Restore(context);
+  if (state.last_scene_refl_cb_valid) {
+    upload_scene_refl_cb(state.last_scene_refl_cb, 0u);
+  }
 
   PassBegin(context, profiler::WrvGpuRow::FORWARD_REPLAY);
   RunForwardReplayResolvePass(context, is_glass, depth_inverted);
@@ -8380,6 +8393,7 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.forward_tier2_albedo_hits = forward_frame_current ? g_forward.tier2_albedo_hits : 0u;
   g_runtime_stats.forward_bytes = g_forward.bytes;
   g_runtime_stats.forward_reason = g_forward.reason;
+  g_runtime_stats.forward_glass_reason = g_forward.glass_reason;
   {
     auto& registry = falcom_world::contract::Registry();
     std::shared_lock registry_lock(registry.mutex);

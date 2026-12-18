@@ -21328,6 +21328,18 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::g_refl_forward >= 0.5f; },
   });
   settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflForwardHalfRes",
+      .binding = &falcom_wrv::g_refl_forward_half_res,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "Forward Half-Res Trace",
+      .section = "WRV Reflections",
+      .tooltip = "Traces one representative pixel per 2x2 block into the full-resolution forward reflection "
+                 "targets, cutting forward trace cost with zero consumer changes.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::g_refl_forward >= 0.5f; },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflForwardMaxDraws",
       .binding = &falcom_wrv::g_refl_forward_max_draws,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,

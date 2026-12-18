@@ -113,6 +113,7 @@ struct WrvForwardState {
   uint32_t dyn_vox_draws = 0u;
   uint32_t tier2_albedo_hits = 0u;
   std::string reason = "none";
+  std::string glass_reason = "none";
   uint64_t lod_transparent_clear_frame = std::numeric_limits<uint64_t>::max();
   uint64_t lod_opaque_clear_frame = std::numeric_limits<uint64_t>::max();
   uint64_t frr_glass_frame = std::numeric_limits<uint64_t>::max();
@@ -247,6 +248,7 @@ inline void ReleaseForwardResources() {
   g_forward.replay_frame = std::numeric_limits<uint64_t>::max();
   g_forward.glass_replay_frame = std::numeric_limits<uint64_t>::max();
   g_forward.reason = "none";
+  g_forward.glass_reason = "none";
 }
 
 inline bool CreateForwardTarget(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format,
@@ -432,7 +434,18 @@ struct WrvForwardDrawCallback {
       g_forward.dyn_vox_draws = 0u;
       g_forward.tier2_albedo_hits = 0u;
       g_forward.reason = "none";
+      g_forward.glass_reason = "none";
       g_forward.stats_frame = frame;
+    }
+    Microsoft::WRL::ComPtr<ID3D11BlendState> blend;
+    FLOAT blend_factor[4] = {};
+    UINT sample_mask = 0u;
+    ctx->OMGetBlendState(blend.GetAddressOf(), blend_factor, &sample_mask);
+    bool blended = false;
+    if (blend) {
+      D3D11_BLEND_DESC blend_desc = {};
+      blend->GetDesc(&blend_desc);
+      blended = blend_desc.RenderTarget[0].BlendEnable != FALSE;
     }
     bool patched = false;
     int32_t gbuffer_flag = -1;
@@ -450,24 +463,22 @@ struct WrvForwardDrawCallback {
       if (g_forward.glass_exports == 0u && g_forward.opaque_exports == 0u) {
         g_forward.reason = "not_patched";
       }
+      if (blended && g_forward.glass_exports == 0u) {
+        g_forward.glass_reason = "not_patched";
+      }
       return {};
     }
 
-    Microsoft::WRL::ComPtr<ID3D11BlendState> blend;
-    FLOAT blend_factor[4] = {};
-    UINT sample_mask = 0u;
-    ctx->OMGetBlendState(blend.GetAddressOf(), blend_factor, &sample_mask);
-    bool blended = false;
-    if (blend) {
-      D3D11_BLEND_DESC blend_desc = {};
-      blend->GetDesc(&blend_desc);
-      blended = blend_desc.RenderTarget[0].BlendEnable != FALSE;
-    }
     if (gbuffer_flag >= 0) {
       const uint32_t flag = static_cast<uint32_t>(gbuffer_flag);
       const uint32_t role_flag = (blended ? falcom_world::contract::kForwardEnvGlassFlag
                                           : falcom_world::contract::kForwardEnvCharacterFlag);
-      if ((flag & role_flag) == 0u) return {};
+      if ((flag & role_flag) == 0u) {
+        if (blended && g_forward.glass_exports == 0u) {
+          g_forward.glass_reason = "flag";
+        }
+        return {};
+      }
     }
     if (!(blended ? WrvForwardGlassOn() : WrvForwardCharactersOn())) return {};
 
@@ -500,12 +511,18 @@ struct WrvForwardDrawCallback {
       if (g_forward.glass_exports == 0u && g_forward.opaque_exports == 0u) {
         g_forward.reason = "targets";
       }
+      if (blended && g_forward.glass_exports == 0u) {
+        g_forward.glass_reason = "targets";
+      }
       return {};
     }
     for (const auto& uav : uavs) {
       if (uav) {
         if (g_forward.glass_exports == 0u && g_forward.opaque_exports == 0u) {
           g_forward.reason = "uav";
+        }
+        if (blended && g_forward.glass_exports == 0u) {
+          g_forward.glass_reason = "uav";
         }
         return {};
       }
@@ -521,6 +538,10 @@ struct WrvForwardDrawCallback {
         g_forward.reason =
             std::format("size_{}x{}_vs_{}x{}", rt0_desc.Width, rt0_desc.Height, internal_w, internal_h);
       }
+      if (blended && g_forward.glass_exports == 0u) {
+        g_forward.glass_reason =
+            std::format("size_{}x{}_vs_{}x{}", rt0_desc.Width, rt0_desc.Height, internal_w, internal_h);
+      }
       return {};
     }
     Microsoft::WRL::ComPtr<ID3D11Device> device;
@@ -533,8 +554,16 @@ struct WrvForwardDrawCallback {
     WrvForwardCopies* const list_copies = blended ? g_forward.glass_copies.data() : g_forward.copies.data();
     uint32_t* const list_count = blended ? &g_forward.glass_draw_count : &g_forward.draw_count;
     const uint32_t draw_cap = blended ? std::min(max_draws, kForwardMaxGlassDraws) : max_draws;
-    if (!depth
-        || (*list_count > 0u && (rtvs[0].Get() != list_draws[0].rtv0 || depth.Get() != list_draws[0].dsv))) {
+    if (!depth) {
+      if (blended && g_forward.glass_exports == 0u) {
+        g_forward.glass_reason = "no_depth";
+      }
+      return {};
+    }
+    if (*list_count > 0u && (rtvs[0].Get() != list_draws[0].rtv0 || depth.Get() != list_draws[0].dsv)) {
+      if (blended && g_forward.glass_exports == 0u) {
+        g_forward.glass_reason = "rtv_mismatch";
+      }
       return {};
     }
 
@@ -724,6 +753,7 @@ struct WrvForwardDrawCallback {
           ++(*list_count);
           if (blended) {
             ++g_forward.glass_exports;
+            g_forward.glass_reason = "ok";
           } else {
             ++g_forward.opaque_exports;
           }
@@ -731,6 +761,8 @@ struct WrvForwardDrawCallback {
         } else {
           ReleaseForwardDraw(&draw);
         }
+      } else if (blended && g_forward.glass_exports == 0u) {
+        g_forward.glass_reason = "vs_srv_slot";
       }
     }
     return {};

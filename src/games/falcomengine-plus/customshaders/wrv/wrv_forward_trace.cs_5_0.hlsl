@@ -54,13 +54,43 @@ void main(uint2 p : SV_DispatchThreadID)
 {
   const uint full_w = refl_dims.z;
   const uint full_h = refl_dims.w;
-  if (full_w == 0u || full_h == 0u || p.x >= full_w || p.y >= full_h) return;
+  const bool half_res = wrv_pass_flags.w != 0u;
+  const uint2 base = half_res ? p * 2u : p;
+  if (full_w == 0u || full_h == 0u || base.x >= full_w || base.y >= full_h) return;
 
-  const uint packed = g_lod_export.Load(int3(p, 0));
-  if (packed == 0u)
+  uint packed = 0u;
+  uint quad_mask = 0u;
+  uint2 trace_p = base;
+  if (half_res)
   {
-    g_frr_out[p] = float4(0.0, 0.0, 0.0, 0.0);
-    return;
+    [unroll]
+    for (uint i = 0u; i < 4u; ++i)
+    {
+      const uint2 pixel = base + uint2((i & 1u) != 0u ? 1u : 0u, (i >> 1u) != 0u ? 1u : 0u);
+      if (pixel.x >= full_w || pixel.y >= full_h) continue;
+      const uint value = g_lod_export.Load(int3(pixel, 0));
+      if (value == 0u)
+      {
+        g_frr_out[pixel] = float4(0.0, 0.0, 0.0, 0.0);
+        continue;
+      }
+      quad_mask |= (1u << i);
+      if (packed == 0u)
+      {
+        packed = value;
+        trace_p = pixel;
+      }
+    }
+    if (packed == 0u) return;
+  }
+  else
+  {
+    packed = g_lod_export.Load(int3(trace_p, 0));
+    if (packed == 0u)
+    {
+      g_frr_out[trace_p] = float4(0.0, 0.0, 0.0, 0.0);
+      return;
+    }
   }
   const float forward_intensity = max(wrv_ao_params.x, 0.0);
   const float forward_roughness_scale = max(wrv_ao_params.y, 0.0);
@@ -68,39 +98,44 @@ void main(uint2 p : SV_DispatchThreadID)
   const float depth = float(packed >> 8u) * (1.0 / 16777215.0);
   const float lod = float(packed & 0xFFu) * (1.0 / 16.0);
   const float roughness = saturate((lod / max(refl_miss.w - 1.0, 1.0)) * forward_roughness_scale);
-  const float2 uv = (float2(p) + 0.5) / float2(full_w, full_h);
+  const float2 uv = (float2(trace_p) + 0.5) / float2(full_w, full_h);
   const float4 world_h = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0), viewProjInv_g);
   const float3 position = world_h.xyz / max(world_h.w, 1e-6);
   const float3 camera = float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32);
   const float3 view_dir = normalize(position - camera);
 
   float3 normal = 0.0;
-  const float opaque_depth = g_depth.Load(int3(p, 0)).x;
+  const float opaque_depth = g_depth.Load(int3(trace_p, 0)).x;
   if (wrv_pass_flags.y != 0u || abs(depth - opaque_depth) <= 2e-4)
   {
-    normal = DecodeFalcomMrtNormalAsGame(g_mrt0.Load(int3(p, 0)).xy);
+    normal = DecodeFalcomMrtNormalAsGame(g_mrt0.Load(int3(trace_p, 0)).xy);
   }
   else
   {
-    // Transparent glass in front of the opaque depth has no MRT normal; derive one from 1-sided differences of the
-    // neighbouring glass world positions, facing the camera, and fall back to the view plane on a 1-px sliver.
+    // Transparent glass in front of the opaque depth has no MRT normal; walk up to three texels outward along each
+    // cardinal side while the export stays coplanar, then take 1-sided/2-sided differences of the farthest positions so
+    // 24-bit depth quantization cannot band the normal across flat panes, and fall back to the view plane on a sliver.
     const int2 offsets[4] = {int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
     float3 neighbours[4] = {position, position, position, position};
     bool valid[4] = {false, false, false, false};
+    const float depth_tolerance = max(depth * 0.04, 1e-4);
     [unroll]
     for (uint i = 0u; i < 4u; ++i)
     {
-      const int2 coord = int2(p) + offsets[i];
-      if (coord.x < 0 || coord.y < 0 || coord.x >= (int)full_w || coord.y >= (int)full_h) continue;
-      const uint neighbour_packed = g_lod_export.Load(int3(coord, 0));
-      if (neighbour_packed == 0u) continue;
-      const float neighbour_depth = float(neighbour_packed >> 8u) * (1.0 / 16777215.0);
-      if (abs(neighbour_depth - depth) > 0.01) continue;
-      const float2 neighbour_uv = (float2(coord) + 0.5) / float2(full_w, full_h);
-      const float4 neighbour_world_h =
-          mul(float4(neighbour_uv.x * 2.0 - 1.0, 1.0 - neighbour_uv.y * 2.0, neighbour_depth, 1.0), viewProjInv_g);
-      neighbours[i] = neighbour_world_h.xyz / max(neighbour_world_h.w, 1e-6);
-      valid[i] = true;
+      for (uint r = 1u; r <= 3u; ++r)
+      {
+        const int2 coord = int2(trace_p) + offsets[i] * (int)r;
+        if (coord.x < 0 || coord.y < 0 || coord.x >= (int)full_w || coord.y >= (int)full_h) break;
+        const uint neighbour_packed = g_lod_export.Load(int3(coord, 0));
+        if (neighbour_packed == 0u) break;
+        const float neighbour_depth = float(neighbour_packed >> 8u) * (1.0 / 16777215.0);
+        if (abs(neighbour_depth - depth) > depth_tolerance) break;
+        const float2 neighbour_uv = (float2(coord) + 0.5) / float2(full_w, full_h);
+        const float4 neighbour_world_h =
+            mul(float4(neighbour_uv.x * 2.0 - 1.0, 1.0 - neighbour_uv.y * 2.0, neighbour_depth, 1.0), viewProjInv_g);
+        neighbours[i] = neighbour_world_h.xyz / max(neighbour_world_h.w, 1e-6);
+        valid[i] = true;
+      }
     }
     // M4.2d: 1-sided finite differences keep a usable normal on glass edges where one neighbour is missing.
     float3 dx = 0.0;
@@ -182,19 +217,32 @@ void main(uint2 p : SV_DispatchThreadID)
         WrvTraceReflection(position, normal, reflection_dir, roughness, camera, g_probe_front, g_probe_colour, g_sky,
                            g_env_cube, g_linear_sampler, g_refl_world_cache);
     probe_radiance = reflection.radiance;
-    // M4.2d: the game environment cube is unbound at t8, so where the remembered sky has not seen the reflection
-    // direction a sky-only miss would stay black; add the raw sky value in proportion to the remaining transmittance.
-    if ((uint)refl_miss.x != 3u)
+    // M4.2e: refl_miss.z is zeroed for the forward trace (t8 is unbound), so the miss fallback takes no cubemap sample.
+    // On a miss path take the remembered sky directly for both zero and partial sky confidence, giving a smooth sky
+    // radiance with no dark seam and no cubemap fallback.
+    if ((uint)refl_miss.x != 3u && reflection.fill_source != 1u && reflection.cache_weight <= 0.0
+        && reflection.probe_colour_weight <= 0.0)
     {
       float3 sky_value = 0.0;
       float sky_confidence = 0.0;
       WrvSampleRememberedSky(reflection_dir, g_sky, g_linear_sampler, sky_value, sky_confidence);
-      if (sky_confidence <= 0.0)
-      {
-        probe_radiance += (1.0 - reflection.occlusion) * sky_value * max(refl_miss.y, 0.0);
-      }
+      probe_radiance = sky_value * max(refl_miss.y, 0.0);
     }
   }
   const float3 radiance = lerp(probe_radiance, ssr_rgb, ssr_weight) * forward_intensity;
-  g_frr_out[p] = float4(WrvClampFp16(radiance), 1.0);
+  const float4 out_color = float4(WrvClampFp16(radiance), 1.0);
+  if (half_res)
+  {
+    [unroll]
+    for (uint i = 0u; i < 4u; ++i)
+    {
+      if ((quad_mask & (1u << i)) == 0u) continue;
+      const uint2 pixel = base + uint2((i & 1u) != 0u ? 1u : 0u, (i >> 1u) != 0u ? 1u : 0u);
+      g_frr_out[pixel] = out_color;
+    }
+  }
+  else
+  {
+    g_frr_out[trace_p] = out_color;
+  }
 }

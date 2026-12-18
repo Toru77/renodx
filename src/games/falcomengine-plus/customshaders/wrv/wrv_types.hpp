@@ -297,6 +297,9 @@ inline float g_refl_forward_intensity = 1.f;
 inline float g_refl_forward_roughness = 1.f;
 inline float g_refl_forward_ssr = 1.f;
 inline float g_refl_forward_max_draws = 64.f;
+// M4.2e half-res forward trace: one representative pixel per 2x2 block, written to all non-zero pixels of the full-res
+// forward reflection targets.
+inline float g_refl_forward_half_res = 1.f;
 // 0 Sky + Env cube, 1 Env cube only, 2 Sky only, 3 Black.
 inline float g_refl_miss_fallback = 0.f;
 inline float g_refl_miss_strength = 1.f;
@@ -1115,6 +1118,7 @@ struct WrvRuntimeStats {
   uint32_t forward_patched = 0u;
   uint32_t forward_total = 0u;
   std::string forward_reason = "none";
+  std::string forward_glass_reason = "none";
   uint32_t forward_create_calls = 0u;
   // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
   bool ao_isfast = false;
@@ -1291,6 +1295,7 @@ struct WrvM0Census {
   uint32_t wrv_forward_patched = 0u;
   uint32_t wrv_forward_total = 0u;
   std::string wrv_forward_reason = "none";
+  std::string wrv_forward_glass_reason = "none";
   uint32_t wrv_forward_create_calls = 0u;
   // M2.6 foliage caster learning, published once per present.
   uint32_t wrv_foliage_pairs = 0u;
