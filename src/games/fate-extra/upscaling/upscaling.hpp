@@ -73,6 +73,7 @@ struct Recording {
   uint32_t width = 0, height = 0;
   uint32_t output_width = 0, output_height = 0;
   uint64_t last_upscaled_frame = UINT64_MAX;
+  uint64_t last_observed_frame = UINT64_MAX;
   std::array<FrameBindings, 3> bindings = {};
   fence completion = {};
   uint64_t submitted = 0;
@@ -205,10 +206,10 @@ inline void OnTaauDispatched(command_list* list) {
   const auto snapshot = renodx::utils::state::GetSnapshot(list);
   const auto taau_range = renodx::utils::state::CopyBoundConstantBuffer(list, shader_stage::compute, 0);
   const auto view_range = renodx::utils::state::CopyBoundConstantBuffer(list, shader_stage::compute, 1);
-  std::array<std::array<float, 4>, 4> taau_rows;
+  std::array<std::array<float, 4>, 5> taau_rows;
   std::array<std::array<float, 4>, 17> view_rows;
   if (!snapshot || !taau_range || !view_range
-      || !ReadRows(dev, *taau_range, {0, 26, 27, 28}, &taau_rows)
+      || !ReadRows(dev, *taau_range, {0, 24, 26, 27, 28}, &taau_rows)
       || !ReadRows(dev, *view_range, {20, 21, 22, 32, 33, 34, 35, 40, 41, 42, 43, 71, 126, 127, 128, 129, 139},
                    &view_rows)) {
     static bool logged_constants = false;
@@ -226,9 +227,10 @@ inline void OnTaauDispatched(command_list* list) {
   }
   const auto color = dev->get_resource_from_view(color_view);
   const auto output = dev->get_resource_from_view(output_view);
-  const auto& view_min = taau_rows[1];
-  const auto& view_size = taau_rows[2];
-  const auto& jitter = taau_rows[3];
+  const auto& output_rect = taau_rows[1];
+  const auto& view_min = taau_rows[2];
+  const auto& view_size = taau_rows[3];
+  const auto& jitter = taau_rows[4];
   if (view_min[0] != 0.f || view_min[1] != 0.f) {
     static bool logged = false;
     if (!logged) {
@@ -241,8 +243,24 @@ inline void OnTaauDispatched(command_list* list) {
   const auto render_height = static_cast<uint32_t>(std::lround(view_size[1]));
   if (render_width == 0u || render_height == 0u) return;
   const auto output_desc = dev->get_resource_desc(output);
-  const auto output_width = output_desc.texture.width;
-  const auto output_height = output_desc.texture.height;
+  const bool output_rect_valid = std::ranges::all_of(output_rect, [](float value) { return std::isfinite(value); })
+      && output_rect[0] == 0.f && output_rect[1] == 0.f
+      && output_rect[2] - output_rect[0] >= 1.f
+      && output_rect[3] - output_rect[1] >= 1.f
+      && output_rect[2] <= static_cast<float>(output_desc.texture.width)
+      && output_rect[3] <= static_cast<float>(output_desc.texture.height);
+  if (!output_rect_valid) {
+    static bool logged_output_rect = false;
+    if (!logged_output_rect) {
+      logged_output_rect = true;
+      renodx::utils::log::w("fate-extra upscaling: TAAU output rectangle (", output_rect[0], ", ", output_rect[1], ", ",
+                            output_rect[2], ", ", output_rect[3], ") for ", output_desc.texture.width, "x",
+                            output_desc.texture.height, " is not supported.");
+    }
+    return;
+  }
+  const auto output_width = static_cast<uint32_t>(std::lround(output_rect[2] - output_rect[0]));
+  const auto output_height = static_cast<uint32_t>(std::lround(output_rect[3] - output_rect[1]));
   const bool camera_cut = std::bit_cast<uint32_t>(taau_rows[0][2]) != 0u;
   float pre_exposure = view_rows[16][2];
   if (!std::isfinite(pre_exposure) || pre_exposure <= 0.f) {
@@ -299,7 +317,6 @@ inline void OnTaauDispatched(command_list* list) {
   camera.camera_motion_included = true;
   camera.motion_vectors_3d = false;
   camera.motion_vectors_jittered = false;
-  camera.reset = camera_cut;
 
   observed_frame = true;
   if (!recording) {
@@ -340,6 +357,8 @@ inline void OnTaauDispatched(command_list* list) {
     state.failed = false;
   }
   auto& state = *recording;
+  const bool reset = camera_cut || state.last_observed_frame + 1 != frame_index;
+  camera.reset = reset;
   auto& slot = state.bindings[state.submitted % state.bindings.size()];
   const bool resize = render_width != state.width || render_height != state.height
       || output_width != state.output_width || output_height != state.output_height;
@@ -464,9 +483,10 @@ inline void OnTaauDispatched(command_list* list) {
       .pre_exposure = pre_exposure,
       .camera_near = camera_near,
       .camera_fov_vertical = camera_fov_vertical,
-      .camera_cut = camera_cut,
+      .camera_cut = reset,
       .camera = camera,
   };
+  state.last_observed_frame = frame_index;
   list->barrier(state.motion, read, write);
   list->barrier(state.scene_depth, read, write);
   snapshot->Apply();
