@@ -65,8 +65,17 @@ renodx::utils::settings::Settings settings = {
         .can_reset = true,
         .label = "Frame Generation",
         .section = "Frame Generation",
-        .tooltip = "Takes effect after restarting the game.",
         .labels = {"Off", "FSR", "DLSS"},
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::TEXT,
+        .label = "Needs Game Restart.",
+        .section = "Frame Generation",
+        .tint = 0xFF4040,
+        .is_visible = []() {
+          return options::frame_generation != static_cast<float>(options::FrameGeneration::OFF)
+                 && options::frame_generation != options::startup_frame_generation;
+        },
     },
     new renodx::utils::settings::Setting{
         .key = "DlssFrameMultiplier",
@@ -82,44 +91,55 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return options::frame_generation == static_cast<float>(options::FrameGeneration::DLSS) && options::dlss_frames_to_generate_max > 1u; },
     },
     new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "Engine.ini: r.TemporalAA.Upsampling=1",
-        .section = "Info",
+        .value_type = renodx::utils::settings::SettingValueType::BULLET,
+        .label = "Add r.TemporalAA.Upsampling=1 to Engine.ini.",
+        .section = "Setup",
     },
     new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::TEXT,
+        .value_type = renodx::utils::settings::SettingValueType::BULLET,
         .label = "Set the internal resolution in the game options or Engine.ini.",
-        .section = "Info",
+        .section = "Setup",
     },
     new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "DLSS: sl.interposer.dll, sl.common.dll, sl.dlss.dll, nvngx_dlss.dll",
-        .section = "Info",
+        .value_type = renodx::utils::settings::SettingValueType::BULLET,
+        .label = "Put the required files next to the game's .exe.",
+        .section = "Setup",
     },
     new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "DLSS FG: sl.dlss_g.dll, nvngx_dlssg.dll, sl.reflex.dll, sl.pcl.dll",
-        .section = "Info",
-    },
-    new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "FSR: amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll",
-        .section = "Info",
-    },
-    new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "FSR FG: amd_fidelityfx_framegeneration_dx12.dll",
-        .section = "Info",
-    },
-    new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "Changing Frame Generation needs a game restart.",
-        .section = "Info",
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .label = "Required Files",
+        .section = "Required Files",
+        .on_draw = []() {
+          struct RequiredFiles {
+            const char* name;
+            const char* files;
+          };
+          static constexpr RequiredFiles required_files[] = {
+              {"DLSS", "sl.interposer.dll\nsl.common.dll\nsl.dlss.dll\nnvngx_dlss.dll"},
+              {"+ Frame Generation", "sl.dlss_g.dll\nsl.reflex.dll\nsl.pcl.dll\nnvngx_dlssg.dll"},
+              {"FSR", "amd_fidelityfx_loader_dx12.dll\namd_fidelityfx_upscaler_dx12.dll"},
+              {"+ Frame Generation", "amd_fidelityfx_framegeneration_dx12.dll"},
+          };
+          if (ImGui::BeginTable("RequiredFiles", 2, ImGuiTableFlags_BordersInnerH)) {
+            ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 150.f);
+            ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthStretch);
+            for (const auto& [name, files] : required_files) {
+              ImGui::TableNextRow();
+              ImGui::TableSetColumnIndex(0);
+              ImGui::TextUnformatted(name);
+              ImGui::TableSetColumnIndex(1);
+              ImGui::TextUnformatted(files);
+            }
+            ImGui::EndTable();
+          }
+          return false;
+        },
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
         .label = "Discord",
-        .section = "Info",
+        .section = "About",
+        .group = "button-line-1",
         .on_click = []() {
           renodx::utils::platform::LaunchURL("https://discord.com/invite/renodx");
           return false;
@@ -128,7 +148,8 @@ renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
         .label = "Patreon",
-        .section = "Info",
+        .section = "About",
+        .group = "button-line-1",
         .on_click = []() {
           renodx::utils::platform::LaunchURL("https://www.patreon.com/c/Toru77");
           return false;
@@ -137,7 +158,7 @@ renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::TEXT,
         .label = "Addon built by Toru.",
-        .section = "Info",
+        .section = "About",
     },
 };
 
@@ -173,6 +194,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       if (!reshade::register_addon(h_module)) return FALSE;
       renodx::utils::settings::global_name = "renodx-fate-extra";
       renodx::utils::settings::use_presets = false;
+      renodx::utils::settings::open_sections_by_default = false;
+      renodx::utils::settings::default_open_sections = {"Upscaling", "Frame Generation", "Setup", "About"};
       renodx::utils::state::use_snapshot = true;
       renodx::utils::descriptor::trace_descriptor_tables = true;
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::presentation::OnInitDevice);
@@ -222,6 +245,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   }
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    options::startup_frame_generation = options::frame_generation;
+  }
   renodx::utils::resource::Use(fdw_reason);
   renodx::mods::shader::Use(fdw_reason, custom_shaders);
   return TRUE;

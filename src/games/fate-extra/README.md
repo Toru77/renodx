@@ -18,7 +18,7 @@ r.ScreenPercentage=67
 
 FSR needs `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll` from AMD FidelityFX SDK v2.4.0 (`Kits/FidelityFX/signedbin`) next to `Record-Win64-Shipping.exe`.
 
-FSR frame generation needs `amd_fidelityfx_framegeneration_dx12.dll` from AMD FidelityFX SDK v2.4.0 (`Kits/FidelityFX/signedbin`) next to `Record-Win64-Shipping.exe`. Changing Frame Generation requires restarting the game.
+FSR frame generation needs `amd_fidelityfx_framegeneration_dx12.dll` from AMD FidelityFX SDK v2.4.0 (`Kits/FidelityFX/signedbin`) next to `Record-Win64-Shipping.exe`. A Frame Generation change that needs a restart shows `Needs Game Restart.` in the overlay until the game is restarted.
 
 DLSS needs the Streamline 2.14.16 production DLLs `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and `nvngx_dlss.dll` next to `Record-Win64-Shipping.exe`.
 
@@ -28,7 +28,7 @@ DLSS frame generation needs an RTX 40/50 GPU; Reflex is turned on with it.
 
 ## Manual verification
 
-Build with `cmake --build --preset ninja-x64-release --target fate-extra` after `vcvars64` and `cmake --preset ninja-x64`, and confirm `renodx-fate-extra.addon64` is produced. Link it into `Record\Binaries\Win64` next to `renodx-ue-extended.addon64` and launch the game. Confirm `ReShade.log` lists both add-ons and the overlay shows the four settings, with DLSS Preset visible only when Upscaler is DLSS and Frame Multiplier hidden.
+Build with `cmake --build --preset ninja-x64-release --target fate-extra` after `vcvars64` and `cmake --preset ninja-x64`, and confirm `renodx-fate-extra.addon64` is produced. Link it into `Record\Binaries\Win64` next to `renodx-ue-extended.addon64` and launch the game. Confirm `ReShade.log` lists both add-ons and the overlay shows the four settings in Upscaling and Frame Generation, plus Setup, Required Files (collapsed by default) and About, with DLSS Preset visible only when Upscaler is DLSS and Frame Multiplier hidden. Selecting a different Frame Generation mode than at startup shows the red `Needs Game Restart.` line; switching to Off or back to the startup mode hides it.
 
 With Upscaler = FSR, the image is upscaled with the HUD and post-processing intact.
 

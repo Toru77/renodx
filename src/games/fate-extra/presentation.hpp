@@ -152,7 +152,7 @@ inline HRESULT STDMETHODCALLTYPE HookCreateSwapChain(
     }
     return state.create_swap_chain(self, device, desc, swapchain);
   }
-  if (options::frame_generation == static_cast<float>(options::FrameGeneration::FSR)
+  if (options::startup_frame_generation == static_cast<float>(options::FrameGeneration::FSR)
       && upscaling::fsr::Load()) {
     if (state.ffx_swapchain_context != nullptr) {
       ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 wait_for_presents = {
