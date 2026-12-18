@@ -31,6 +31,9 @@ namespace fate_extra::upscaling {
 
 using namespace reshade::api;
 
+inline constexpr float CLAMP_STRENGTH = 0.9f;
+inline constexpr float BOX_STABILITY = 0.5f;
+
 inline std::shared_mutex mutex;
 inline device* capture_device = nullptr;
 inline bool observed_frame = false;
@@ -65,19 +68,14 @@ struct FrameBindings {
 };
 
 struct GhostingParameters {
-  uint32_t marked_enabled = 0u;
-  uint32_t lost_motion_enabled = 0u;
   uint32_t history_valid = 0u;
   float strength = 0.f;
 };
 
 struct ComposeParameters {
-  uint32_t show_mask = 0u;
-  uint32_t clamp_enabled = 0u;
   float strength = 0.f;
   float jitter_x = 0.f;
   float jitter_y = 0.f;
-  float stability = 0.f;
 };
 
 struct BoxParameters {
@@ -549,19 +547,15 @@ inline void OnTaauDispatched(command_list* list) {
   dev->update_descriptors({.table = slot.box, .count = 6, .type = descriptor_type::texture_shader_resource_view, .descriptors = box_inputs});
   const resource_view box_outputs[] = {state.box_min_uav[current_class], state.box_max_uav[current_class]};
   dev->update_descriptors({.table = slot.box, .binding = 6, .count = 2, .type = descriptor_type::texture_unordered_access_view, .descriptors = box_outputs});
-  const bool marked_enabled = options::ghosting_marked_pixels != 0.f;
-  const bool lost_motion_enabled = options::ghosting_lost_motion != 0.f;
   const GhostingParameters ghosting = {
-      .marked_enabled = (marked_enabled ? 1u : 0u),
-      .lost_motion_enabled = (lost_motion_enabled ? 1u : 0u),
       .history_valid = ((!reset && !resize) ? 1u : 0u),
-      .strength = std::clamp(options::ghosting_strength / 100.f, 0.f, 1.f),
+      .strength = CLAMP_STRENGTH,
   };
   state.pending = list;
   list->barrier(state.classes[previous_class], write, read);
   list->bind_pipeline(pipeline_stage::all_compute, state.prepare);
   list->bind_descriptor_tables(shader_stage::compute, state.layout, 0, 1, &slot.inputs);
-  list->push_constants(shader_stage::all_compute, state.layout, 1u, 0u, 4u, &ghosting);
+  list->push_constants(shader_stage::all_compute, state.layout, 1u, 0u, 2u, &ghosting);
   list->dispatch((render_width + 7) / 8, (render_height + 7) / 8, 1);
   list->barrier(state.classes[previous_class], read, write);
   list->barrier(state.motion, write, read);
@@ -574,7 +568,7 @@ inline void OnTaauDispatched(command_list* list) {
         .color = native(color),
         .depth = native(state.scene_depth),
         .motion = native(state.motion),
-        .reactive = ((marked_enabled || lost_motion_enabled) ? native(state.mask) : nullptr),
+        .reactive = native(state.mask),
         .output = native(state.upscaled),
         .render_width = render_width,
         .render_height = render_height,
@@ -597,48 +591,39 @@ inline void OnTaauDispatched(command_list* list) {
     }
     list->bind_descriptor_tables(shader_stage::compute, state.layout, 0, 0, nullptr);
     if (ok) {
-      const bool clamp_enabled = options::ghosting_clamp != 0.f;
-      const float stability = std::clamp(options::ghosting_stability / 100.f, 0.f, 1.f);
       list->barrier(state.upscaled, write, read);
       list->barrier(output, write, write);
       list->barrier(state.classes[current_class], write, read);
-      if (clamp_enabled) {
-        list->barrier(state.box_min[previous_class], write, read);
-        list->barrier(state.box_max[previous_class], write, read);
-        const BoxParameters box = {
-            .jitter_x = jitter[0],
-            .jitter_y = jitter[1],
-            .stability = stability,
-            .history_valid = ((!reset && !resize && state.last_box_frame + 1 == frame_index) ? 1u : 0u),
-        };
-        list->bind_pipeline(pipeline_stage::all_compute, state.box);
-        list->bind_descriptor_tables(shader_stage::compute, state.box_layout, 0, 1, &slot.box);
-        list->push_constants(shader_stage::all_compute, state.box_layout, 1u, 0u, 4u, &box);
-        list->dispatch((render_width + 7) / 8, (render_height + 7) / 8, 1);
-        list->barrier(state.box_min[previous_class], read, write);
-        list->barrier(state.box_max[previous_class], read, write);
-        list->barrier(state.box_min[current_class], write, read);
-        list->barrier(state.box_max[current_class], write, read);
-        state.last_box_frame = frame_index;
-      }
+      list->barrier(state.box_min[previous_class], write, read);
+      list->barrier(state.box_max[previous_class], write, read);
+      const BoxParameters box = {
+          .jitter_x = jitter[0],
+          .jitter_y = jitter[1],
+          .stability = BOX_STABILITY,
+          .history_valid = ((!reset && !resize && state.last_box_frame + 1 == frame_index) ? 1u : 0u),
+      };
+      list->bind_pipeline(pipeline_stage::all_compute, state.box);
+      list->bind_descriptor_tables(shader_stage::compute, state.box_layout, 0, 1, &slot.box);
+      list->push_constants(shader_stage::all_compute, state.box_layout, 1u, 0u, 4u, &box);
+      list->dispatch((render_width + 7) / 8, (render_height + 7) / 8, 1);
+      list->barrier(state.box_min[previous_class], read, write);
+      list->barrier(state.box_max[previous_class], read, write);
+      list->barrier(state.box_min[current_class], write, read);
+      list->barrier(state.box_max[current_class], write, read);
+      state.last_box_frame = frame_index;
       list->bind_pipeline(pipeline_stage::all_compute, state.compose);
       list->bind_descriptor_tables(shader_stage::compute, state.compose_layout, 0, 1, &slot.compose);
       const ComposeParameters compose = {
-          .show_mask = (options::ghosting_show_mask != 0.f) ? 1u : 0u,
-          .clamp_enabled = clamp_enabled ? 1u : 0u,
-          .strength = std::clamp(options::ghosting_strength / 100.f, 0.f, 1.f),
+          .strength = CLAMP_STRENGTH,
           .jitter_x = jitter[0],
           .jitter_y = jitter[1],
-          .stability = stability,
       };
-      list->push_constants(shader_stage::all_compute, state.compose_layout, 1u, 0u, 6u, &compose);
+      list->push_constants(shader_stage::all_compute, state.compose_layout, 1u, 0u, 3u, &compose);
       list->dispatch((output_width + 7) / 8, (output_height + 7) / 8, 1);
       list->barrier(state.upscaled, read, write);
       list->barrier(state.classes[current_class], read, write);
-      if (clamp_enabled) {
-        list->barrier(state.box_min[current_class], read, write);
-        list->barrier(state.box_max[current_class], read, write);
-      }
+      list->barrier(state.box_min[current_class], read, write);
+      list->barrier(state.box_max[current_class], read, write);
       state.last_upscaled_frame = frame_index;
     }
   }

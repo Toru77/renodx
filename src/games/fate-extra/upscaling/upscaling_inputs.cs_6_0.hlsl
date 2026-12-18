@@ -10,8 +10,6 @@ cbuffer ViewParameters : register(b1)
 
 cbuffer GhostingParameters : register(b2)
 {
-    uint marked_enabled;
-    uint lost_motion_enabled;
     uint history_valid;
     float strength;
 };
@@ -79,6 +77,5 @@ void main(uint3 dispatch_id : SV_DispatchThreadID)
         lost ? 1.f : 0.f,
         moving ? 1.f : 0.f,
         1.f);
-    const bool mask_set = (marked && marked_enabled != 0u) || (lost && lost_motion_enabled != 0u);
-    mask_texture[dispatch_id.xy] = mask_set ? strength : 0.f;
+    mask_texture[dispatch_id.xy] = (marked || lost) ? strength : 0.f;
 }
