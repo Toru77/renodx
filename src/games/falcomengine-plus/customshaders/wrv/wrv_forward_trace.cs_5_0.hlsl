@@ -4,13 +4,14 @@
 // (u7 lod_opaque) draw. The export packs the game forward shader's depth and its environment-cube mip fraction as
 // (depth24 << 8 | lod8), so the trace decodes the world position and tuned roughness from that word. Opaque pixels and
 // glass pixels that match g_depth take the opaque MRT normal; transparent glass in front of g_depth reconstructs its
-// surface normal from the four neighbouring export world positions. The reflection then runs the shared M3 SSSR + probe +
+// surface normal from the neighbouring export world positions. The reflection then runs the shared M3 SSSR + probe +
 // world-cache pipeline (WrvSsrMarch, WrvSsrTraceHit, WrvTraceReflection). Output u0 stores rgb reflected radiance and
 // a = 1 where the export was valid, so the patched forward shaders can read it at t49 with t50 for the export and the
 // opaque replay can add (FRR_char - cube) into RT0.
 //
 // Inputs: t0 u7 export, t1 internal depth, t2 mrt0 normal, t3 depth pyramid, t4 previous-frame scene colour, t5 motion,
-// t7 remembered sky, t8 environment cube, t16 world-cache entries, t17/t18 front reflection probe depth/colour cubes.
+// t7 remembered sky, t8 unbound (no cubemap fallback), t16 world-cache entries, t17/t18 front reflection probe
+// depth/colour cubes.
 // Output: u0 RGBA16F reflected radiance + validity. b0 cb_scene, b9 WrvProbe, b10 WrvReflection, b11 WrvClipmap, b12
 // WrvPass (wrv_pass_flags.y: 0 glass, 1 opaque, z: SSR toggle; wrv_ao_params.x: intensity, y: roughness scale). s1
 // linear, s2 point.
@@ -81,8 +82,8 @@ void main(uint2 p : SV_DispatchThreadID)
   }
   else
   {
-    // Transparent glass in front of the opaque depth has no MRT normal; derive one from the neighbouring glass world
-    // positions, facing the camera, and fall back to the view plane where a neighbour is missing or a sliver is 1 px wide.
+    // Transparent glass in front of the opaque depth has no MRT normal; derive one from 1-sided differences of the
+    // neighbouring glass world positions, facing the camera, and fall back to the view plane on a 1-px sliver.
     const int2 offsets[4] = {int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
     float3 neighbours[4] = {position, position, position, position};
     bool valid[4] = {false, false, false, false};
@@ -101,11 +102,42 @@ void main(uint2 p : SV_DispatchThreadID)
       neighbours[i] = neighbour_world_h.xyz / max(neighbour_world_h.w, 1e-6);
       valid[i] = true;
     }
-    float3 n = 0.0;
-    if (valid[0] && valid[1] && valid[2] && valid[3])
+    // M4.2d: 1-sided finite differences keep a usable normal on glass edges where one neighbour is missing.
+    float3 dx = 0.0;
+    float3 dy = 0.0;
+    bool dx_valid = false;
+    bool dy_valid = false;
+    if (valid[0] && valid[1])
     {
-      n = cross(neighbours[1] - neighbours[0], neighbours[3] - neighbours[2]);
+      dx = neighbours[1] - neighbours[0];
+      dx_valid = true;
     }
+    else if (valid[1])
+    {
+      dx = neighbours[1] - position;
+      dx_valid = true;
+    }
+    else if (valid[0])
+    {
+      dx = position - neighbours[0];
+      dx_valid = true;
+    }
+    if (valid[2] && valid[3])
+    {
+      dy = neighbours[3] - neighbours[2];
+      dy_valid = true;
+    }
+    else if (valid[3])
+    {
+      dy = neighbours[3] - position;
+      dy_valid = true;
+    }
+    else if (valid[2])
+    {
+      dy = position - neighbours[2];
+      dy_valid = true;
+    }
+    const float3 n = (dx_valid && dy_valid) ? cross(dx, dy) : 0.0;
     if (dot(n, n) > 1e-10)
     {
       normal = normalize(n);
@@ -150,6 +182,18 @@ void main(uint2 p : SV_DispatchThreadID)
         WrvTraceReflection(position, normal, reflection_dir, roughness, camera, g_probe_front, g_probe_colour, g_sky,
                            g_env_cube, g_linear_sampler, g_refl_world_cache);
     probe_radiance = reflection.radiance;
+    // M4.2d: the game environment cube is unbound at t8, so where the remembered sky has not seen the reflection
+    // direction a sky-only miss would stay black; add the raw sky value in proportion to the remaining transmittance.
+    if ((uint)refl_miss.x != 3u)
+    {
+      float3 sky_value = 0.0;
+      float sky_confidence = 0.0;
+      WrvSampleRememberedSky(reflection_dir, g_sky, g_linear_sampler, sky_value, sky_confidence);
+      if (sky_confidence <= 0.0)
+      {
+        probe_radiance += (1.0 - reflection.occlusion) * sky_value * max(refl_miss.y, 0.0);
+      }
+    }
   }
   const float3 radiance = lerp(probe_radiance, ssr_rgb, ssr_weight) * forward_intensity;
   g_frr_out[p] = float4(WrvClampFp16(radiance), 1.0);

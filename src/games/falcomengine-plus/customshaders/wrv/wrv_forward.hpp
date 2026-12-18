@@ -34,6 +34,9 @@ namespace falcom_wrv {
 
 inline constexpr uint32_t kForwardMaxDraws = 128u;
 inline constexpr uint32_t kForwardMaxGlassDraws = 64u;
+// M4.2d: Falcom's dynamic bone/instance ring buffers are append-only per frame and multi-MB; copying them per draw is not
+// needed for replay correctness and dominated frame time.
+inline constexpr UINT kForwardMaxDynamicSrvCopyBytes = 65536u;
 
 struct WrvForwardTarget {
   ID3D11Texture2D* texture = nullptr;
@@ -684,6 +687,10 @@ struct WrvForwardDrawCallback {
                 byte_offset = view_desc.Buffer.FirstElement * stride;
                 byte_size = view_desc.Buffer.NumElements * stride;
                 copied_view_desc.Buffer.FirstElement = 0u;
+              }
+              if (buffer_desc.ByteWidth > kForwardMaxDynamicSrvCopyBytes
+                  || byte_size > kForwardMaxDynamicSrvCopyBytes) {
+                continue;
               }
               bool buffer_recreated = false;
               if (!copy_buffer(&copies.resources[stage][slot], buffer.Get(), D3D11_BIND_SHADER_RESOURCE,

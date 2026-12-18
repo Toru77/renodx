@@ -69,7 +69,9 @@ enum class WrvDebugView : uint8_t {
   WATER_SOURCE = 23,
   // M3.24k: paints why the water screen-space ray was accepted or rejected, in the same water-pixel output.
   WATER_SSR_REJECT = 24,
-  COUNT = 25,
+  // M4.2d: inspects the traced forward opaque character (frr_char) and glass (frr_glass) reflection targets.
+  FORWARD_REFLECTION = 25,
+  COUNT = 26,
 };
 
 // M1 clipmap shape. Low: 3 cascades, Mid/High: 4, all with the same integer grid per cascade. Custom stores up to eight
@@ -563,7 +565,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(WrvDebugView::COUNT
     "Diffuse GI Raw", "Diffuse GI", "AO Denoised", "Sky Visibility", "Sky Light", "Reflection Guide",
     "Reflection Trace Raw", "Reflection Final", "SSR Confidence", "Reflection Source", "Water Reflection",
     "Reflection Cache", "Probe Coverage", "Probe Panorama", "Probe Trace", "Probe Colour", "Water Source",
-    "Water SSR Reject"};
+    "Water SSR Reject", "Forward Reflection"};
 
 inline uint32_t RequestedQualityTier() {
   const int tier = static_cast<int>(std::lround(std::isfinite(g_quality) ? g_quality : 0.f));

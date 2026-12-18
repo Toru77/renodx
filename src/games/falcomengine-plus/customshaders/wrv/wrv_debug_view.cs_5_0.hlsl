@@ -4,7 +4,7 @@
 //   Voxel Albedo, Voxel Normal, Cascade ID, Voxel Radiance, Aniso Mip, Raymarch Volume,
 //   Diffuse GI Raw, Diffuse GI, AO Denoised, Sky Visibility, Sky Light, Reflection Guide, Reflection Trace Raw,
 //   Reflection Final, SSR Confidence, Reflection Source, Water Reflection, Reflection Cache, Probe Coverage,
-//   Probe Panorama, Probe Trace, Probe Colour.
+//   Probe Panorama, Probe Trace, Probe Colour, Forward Reflection.
 // M3.24e Water Source and M3.24k Water SSR Reject are not rendered here: the water trace paints them into its own
 // output, inside the water pixels the game's composite covers.
 // A small top-left compass reads g_wrv_octants directly (word 0 = this frame, word 1 = decaying clipmap) and paints
@@ -19,7 +19,8 @@
 // t8 denoised GI, t9 denoised AO/sky, t10..t15 face radiance, t16 reflection guide, t17 reflection trace,
 // t18 reflection final, t19 reflection source (screen-space weight, probe hit, world-cache weight, probe result code),
 // t20 water reflection, t21 per-pixel world-cache lookup (radiance, weight), t22 the front reflection probe depth,
-// t23 the front reflection probe colour, b0 cb_scene, b9 WrvProbe (probe views only), b11 WrvClipmap,
+// t23 the front reflection probe colour, t24/t25 the traced forward character/glass reflection targets, b0 cb_scene,
+// b9 WrvProbe (probe views only), b11 WrvClipmap,
 // b12 WrvPass (flags.x = debug view, flags.y = depth inverted).
 
 #include "wrv_common.hlsli"
@@ -44,6 +45,8 @@ Texture2D<float4> g_wrv_water : register(t20);
 Texture2D<float4> g_wrv_refl_cache : register(t21);
 Texture2DArray<uint> g_wrv_probe_front : register(t22);
 Texture2DArray<float4> g_wrv_probe_colour : register(t23);
+Texture2D<float4> g_wrv_frr_char : register(t24);
+Texture2D<float4> g_wrv_frr_glass : register(t25);
 RWTexture2D<float4> g_wrv_debug : register(u0);
 
 cbuffer cb_scene : register(b0)
@@ -299,6 +302,17 @@ void main(uint2 p : SV_DispatchThreadID)
     if (g_wrv_refl_guide.Load(int3(p, 0)).z > 0.0) {
       value = source.x >= 0.5 ? float3(0.5, 0.5, 0.5) : WrvReflectionSourceColour((uint)round(source.w * 6.0));
     }
+    const float3 debug_color = WrvDebugCondition(value, view);
+    g_wrv_debug[p] = float4(max(debug_color, 0.0), 1.0);
+    return;
+  }
+
+  // M4.2d view 25 shows the traced forward reflection targets directly: glass where valid, else the opaque character
+  // target, else the empty colour.
+  if (view == 25u) {
+    const float4 glass = g_wrv_frr_glass.Load(int3(p, 0));
+    const float4 ch = g_wrv_frr_char.Load(int3(p, 0));
+    const float3 value = glass.a > 0.5 ? glass.rgb : (ch.a > 0.5 ? ch.rgb : float3(0.02, 0.02, 0.04));
     const float3 debug_color = WrvDebugCondition(value, view);
     g_wrv_debug[p] = float4(max(debug_color, 0.0), 1.0);
     return;
