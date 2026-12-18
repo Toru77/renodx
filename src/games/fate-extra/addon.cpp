@@ -10,12 +10,20 @@
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
 
+#include "../../mods/shader.hpp"
+#include "../../utils/dlss/debug.hpp"
 #include "../../utils/settings.hpp"
+#include "../../utils/state.hpp"
 #include "./options.hpp"
+#include "./upscaling/upscaling.hpp"
 
 namespace {
 
 namespace options = fate_extra::options;
+
+renodx::mods::shader::CustomShaders custom_shaders = {
+    {0xB391BE5E, {.crc32 = 0xB391BE5E, .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
+};
 
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
@@ -82,12 +90,24 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       if (!reshade::register_addon(h_module)) return FALSE;
       renodx::utils::settings::global_name = "renodx-fate-extra";
       renodx::utils::settings::use_presets = false;
+      renodx::utils::state::use_snapshot = true;
+      reshade::register_event<reshade::addon_event::execute_command_list>(fate_extra::upscaling::OnExecute);
+      reshade::register_event<reshade::addon_event::destroy_command_queue>(fate_extra::upscaling::OnDestroyQueue);
+      reshade::register_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::upscaling::Destroy);
       break;
     case DLL_PROCESS_DETACH:
+      reshade::unregister_event<reshade::addon_event::execute_command_list>(fate_extra::upscaling::OnExecute);
+      reshade::unregister_event<reshade::addon_event::destroy_command_queue>(fate_extra::upscaling::OnDestroyQueue);
+      reshade::unregister_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::upscaling::Destroy);
+      fate_extra::upscaling::Destroy(nullptr);
       reshade::unregister_addon(h_module);
       break;
   }
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+  renodx::utils::dlss::debug::UseTaggedResources(fdw_reason);
+  renodx::mods::shader::Use(fdw_reason, custom_shaders);
   return TRUE;
 }
