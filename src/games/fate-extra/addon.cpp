@@ -24,6 +24,7 @@ namespace options = fate_extra::options;
 
 renodx::mods::shader::CustomShaders custom_shaders = {
     {0xB391BE5E, {.crc32 = 0xB391BE5E, .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
+    {0x12301DF1, {.crc32 = 0x12301DF1, .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
 };
 
 renodx::utils::settings::Settings settings = {
@@ -80,7 +81,9 @@ void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("FrameGeneration", 0.f);
 }
 
-void OnInitDevice(reshade::api::device* device) {
+void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  if (resize) return;
+  auto* device = swapchain->get_device();
   if (device->get_api() != reshade::api::device_api::d3d12) return;
   if (fate_extra::streamline::Initialize(device)) return;
   auto* upscaler = renodx::utils::settings::FindSetting("Upscaler");
@@ -108,7 +111,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::settings::global_name = "renodx-fate-extra";
       renodx::utils::settings::use_presets = false;
       renodx::utils::state::use_snapshot = true;
-      reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::register_event<reshade::addon_event::execute_command_list>(fate_extra::upscaling::OnExecute);
       reshade::register_event<reshade::addon_event::destroy_command_queue>(fate_extra::upscaling::OnDestroyQueue);
       reshade::register_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
@@ -116,7 +119,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       break;
     case DLL_PROCESS_DETACH:
-      reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::execute_command_list>(fate_extra::upscaling::OnExecute);
       reshade::unregister_event<reshade::addon_event::destroy_command_queue>(fate_extra::upscaling::OnDestroyQueue);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);

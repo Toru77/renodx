@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -247,11 +248,11 @@ inline void OnTaauDispatched(command_list* list) {
         {.binding = 2, .count = 2, .type = descriptor_type::texture_unordered_access_view},
         {.binding = 4, .count = 1, .type = descriptor_type::constant_buffer},
         {.binding = 5, .dx_register_index = 1, .count = 1, .type = descriptor_type::constant_buffer}};
-    const pipeline_layout_param param(1, ranges);
+    const pipeline_layout_param param(static_cast<uint32_t>(std::size(ranges)), ranges);
     const descriptor_range compose_ranges[] = {
         {.count = 1, .type = descriptor_type::texture_shader_resource_view},
         {.binding = 1, .count = 1, .type = descriptor_type::texture_unordered_access_view}};
-    const pipeline_layout_param compose_param(1, compose_ranges);
+    const pipeline_layout_param compose_param(static_cast<uint32_t>(std::size(compose_ranges)), compose_ranges);
     const auto create = [&](pipeline_layout layout, std::span<const uint8_t> code, pipeline* out) {
       shader_desc shader = {.code = code.data(), .code_size = code.size()};
       const pipeline_subobject object = {pipeline_subobject_type::compute_shader, 1, &shader};
