@@ -29,6 +29,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     {0xB391BE5E, {.crc32 = 0xB391BE5E, .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
     {0x12301DF1, {.crc32 = 0x12301DF1, .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
     {0x2AB94508, {.crc32 = 0x2AB94508, .on_drawn = fate_extra::frame_generation::OnFinalEncodeDrawn}},
+    {0xFE0DE81C, {.crc32 = 0xFE0DE81C, .on_drawn = fate_extra::frame_generation::OnFinalEncodeDrawn}},
 };
 
 renodx::utils::settings::Settings settings = {
@@ -121,6 +122,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_command_queue>(fate_extra::upscaling::OnDestroyQueue);
       reshade::register_event<reshade::addon_event::present>(fate_extra::frame_generation::OnPresent);
       reshade::register_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
+      reshade::register_event<reshade::addon_event::barrier>(fate_extra::frame_generation::OnBarrier);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::upscaling::Destroy);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
@@ -135,6 +137,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_command_queue>(fate_extra::upscaling::OnDestroyQueue);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::frame_generation::OnPresent);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
+      reshade::unregister_event<reshade::addon_event::barrier>(fate_extra::frame_generation::OnBarrier);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::upscaling::Destroy);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);

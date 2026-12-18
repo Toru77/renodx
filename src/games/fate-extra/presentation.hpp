@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <exception>
 #include <mutex>
+#include <unordered_map>
 
 #include <include/reshade.hpp>
 #include <source/dxgi/dxgi_factory.hpp>
@@ -20,16 +21,59 @@ namespace fate_extra::presentation {
 
 using CreateCommandQueue = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
 using CreateSwapChain = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+using CreateRenderTargetView = void(STDMETHODCALLTYPE*)(
+    ID3D12Device*, ID3D12Resource*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+using CopyDescriptorsSimple = void(STDMETHODCALLTYPE*)(
+    ID3D12Device*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_DESCRIPTOR_HEAP_TYPE);
 
 struct State {
   reshade::api::device* device = nullptr;
   ID3D12Device* native_device = nullptr;
   CreateCommandQueue create_command_queue = nullptr;
   CreateSwapChain create_swap_chain = nullptr;
+  CreateRenderTargetView create_render_target_view = nullptr;
+  CopyDescriptorsSimple copy_descriptors_simple = nullptr;
+  UINT rtv_descriptor_increment = 0u;
+  std::unordered_map<SIZE_T, ID3D12Resource*> render_target_resources;
   bool installed = false;
   std::mutex mutex;
+  std::mutex descriptor_mutex;
 };
 inline State state;
+
+inline void STDMETHODCALLTYPE HookCreateRenderTargetView(
+    ID3D12Device* self,
+    ID3D12Resource* resource,
+    const D3D12_RENDER_TARGET_VIEW_DESC* desc,
+    D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+  state.create_render_target_view(self, resource, desc, dest);
+  const std::lock_guard lock(state.descriptor_mutex);
+  state.render_target_resources[dest.ptr] = resource;
+}
+
+inline void STDMETHODCALLTYPE HookCopyDescriptorsSimple(
+    ID3D12Device* self,
+    UINT count,
+    D3D12_CPU_DESCRIPTOR_HANDLE dest,
+    D3D12_CPU_DESCRIPTOR_HANDLE src,
+    D3D12_DESCRIPTOR_HEAP_TYPE type) {
+  state.copy_descriptors_simple(self, count, dest, src, type);
+  if (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV) return;
+  const std::lock_guard lock(state.descriptor_mutex);
+  for (UINT i = 0u; i < count; ++i) {
+    const SIZE_T offset = static_cast<SIZE_T>(i) * state.rtv_descriptor_increment;
+    const auto source = state.render_target_resources.find(src.ptr + offset);
+    if (source == state.render_target_resources.end()) continue;
+    state.render_target_resources[dest.ptr + offset] = source->second;
+  }
+}
+
+inline ID3D12Resource* ResolveRenderTargetDescriptor(SIZE_T ptr) {
+  const std::lock_guard lock(state.descriptor_mutex);
+  const auto resource = state.render_target_resources.find(ptr);
+  return (resource == state.render_target_resources.end() ? nullptr : resource->second);
+}
 
 inline HRESULT STDMETHODCALLTYPE HookCreateCommandQueue(
     ID3D12Device* self, const D3D12_COMMAND_QUEUE_DESC* desc, REFIID iid, void** queue) {
@@ -153,18 +197,27 @@ inline void OnInitDevice(reshade::api::device* device) {
   state.device = device;
   state.native_device = native_device;
   state.create_command_queue = reinterpret_cast<CreateCommandQueue>((*reinterpret_cast<void***>(native_device))[8]);
+  state.create_render_target_view = reinterpret_cast<CreateRenderTargetView>(
+      (*reinterpret_cast<void***>(native_device))[20]);
+  state.copy_descriptors_simple = reinterpret_cast<CopyDescriptorsSimple>(
+      (*reinterpret_cast<void***>(native_device))[24]);
   state.create_swap_chain = reinterpret_cast<CreateSwapChain>((*reinterpret_cast<void***>(native_factory))[10]);
+  state.rtv_descriptor_increment = native_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
   factory->Release();
   try {
     const std::array hooks = {
         renodx::utils::detour::Function(&state.create_command_queue, &HookCreateCommandQueue),
         renodx::utils::detour::Function(&state.create_swap_chain, &HookCreateSwapChain),
+        renodx::utils::detour::Function(&state.create_render_target_view, &HookCreateRenderTargetView),
+        renodx::utils::detour::Function(&state.copy_descriptors_simple, &HookCopyDescriptorsSimple),
     };
     renodx::utils::detour::Install(hooks);
     state.installed = true;
   } catch (const std::exception& error) {
     state.create_command_queue = nullptr;
     state.create_swap_chain = nullptr;
+    state.create_render_target_view = nullptr;
+    state.copy_descriptors_simple = nullptr;
     state.native_device = nullptr;
     state.device = nullptr;
     renodx::utils::log::e("fate-extra presentation: hook installation failed: ", error.what());
@@ -179,6 +232,8 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     const std::array hooks = {
         renodx::utils::detour::Function(&state.create_command_queue, &HookCreateCommandQueue),
         renodx::utils::detour::Function(&state.create_swap_chain, &HookCreateSwapChain),
+        renodx::utils::detour::Function(&state.create_render_target_view, &HookCreateRenderTargetView),
+        renodx::utils::detour::Function(&state.copy_descriptors_simple, &HookCopyDescriptorsSimple),
     };
     renodx::utils::detour::Uninstall(hooks);
   } catch (const std::exception& error) {
@@ -186,6 +241,13 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   }
   state.create_command_queue = nullptr;
   state.create_swap_chain = nullptr;
+  state.create_render_target_view = nullptr;
+  state.copy_descriptors_simple = nullptr;
+  state.rtv_descriptor_increment = 0u;
+  {
+    const std::lock_guard lock(state.descriptor_mutex);
+    state.render_target_resources.clear();
+  }
   state.native_device = nullptr;
   state.device = nullptr;
   state.installed = false;
