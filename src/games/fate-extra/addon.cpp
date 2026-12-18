@@ -120,8 +120,8 @@ renodx::utils::settings::Settings settings = {
               {"FSR", "amd_fidelityfx_loader_dx12.dll\namd_fidelityfx_upscaler_dx12.dll"},
               {"+ Frame Generation", "amd_fidelityfx_framegeneration_dx12.dll"},
           };
-          if (ImGui::BeginTable("RequiredFiles", 2, ImGuiTableFlags_BordersInnerH)) {
-            ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 150.f);
+          if (ImGui::BeginTable("RequiredFiles", 2, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_NoSavedSettings)) {
+            ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed);
             ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthStretch);
             for (const auto& [name, files] : required_files) {
               ImGui::TableNextRow();
