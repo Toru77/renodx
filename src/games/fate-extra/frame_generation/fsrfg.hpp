@@ -29,6 +29,7 @@ using namespace reshade::api;
 struct State {
   std::shared_mutex mutex;
   ffxContext context = nullptr;
+  command_queue* queue = nullptr;
   uint32_t width = 0u;
   uint32_t height = 0u;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
@@ -54,10 +55,36 @@ static ffxReturnCode_t Dispatch(ffxDispatchDescFrameGeneration* params, void* co
   return result;
 }
 
+inline void TeardownContext(command_queue* queue) {
+  if (state.context != nullptr) {
+    ffxConfigureDescFrameGeneration disable = {};
+    disable.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+    disable.swapChain = presentation::state.ffx_swapchain;
+    disable.frameGenerationEnabled = false;
+    upscaling::fsr::state.configure(&state.context, &disable.header);
+  }
+  if (presentation::state.ffx_swapchain_context != nullptr) {
+    ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 wait_for_presents = {
+        .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12,
+                   .pNext = nullptr},
+    };
+    upscaling::fsr::state.dispatch(&presentation::state.ffx_swapchain_context, &wait_for_presents.header);
+  }
+  if (queue != nullptr) {
+    queue->flush_immediate_command_list();
+    queue->wait_idle();
+  }
+  if (state.context != nullptr) {
+    upscaling::fsr::state.destroy(&state.context, nullptr);
+    state.context = nullptr;
+  }
+}
+
 inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, const rect*, uint32_t, const rect*) {
   if (presentation::state.ffx_swapchain == nullptr) return;
   if (queue == nullptr || swapchain == nullptr) return;
   const std::unique_lock lock(state.mutex);
+  state.queue = queue;
 
   const uint32_t current_frame = static_cast<uint32_t>(upscaling::frame_index);
   std::optional<upscaling::FrameInputs> frame;
@@ -97,16 +124,10 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
   if (options::frame_generation == static_cast<float>(options::FrameGeneration::FSR)) {
     const bool key_changed = state.width != back_buffer_width || state.height != back_buffer_height
                              || state.format != back_buffer_dxgi_format || state.hdr != hdr;
-    if (state.context != nullptr && key_changed) {
-      ffxConfigureDescFrameGeneration disable = {};
-      disable.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-      disable.swapChain = presentation::state.ffx_swapchain;
-      disable.frameGenerationEnabled = false;
-      upscaling::fsr::state.configure(&state.context, &disable.header);
-      upscaling::fsr::state.destroy(&state.context, nullptr);
-      state.context = nullptr;
-    }
-    if (state.context == nullptr && key_changed) {
+    const bool key_valid = back_buffer_width != 0u && back_buffer_height != 0u
+                           && back_buffer_format != format::unknown;
+    if (key_changed && enabled && key_valid) {
+      TeardownContext(queue);
       const uint32_t flags = static_cast<uint32_t>(FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED)
                            | static_cast<uint32_t>(FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE)
                            | (hdr ? static_cast<uint32_t>(FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE) : 0u);
@@ -148,6 +169,10 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
     }
   }
   if (state.context == nullptr) return;
+  if (state.width != back_buffer_width || state.height != back_buffer_height
+      || state.format != back_buffer_dxgi_format || state.hdr != hdr) {
+    enabled = false;
+  }
 
   ++state.frame_id;
   const auto now = std::chrono::steady_clock::now();
@@ -173,8 +198,8 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
   configure.generationRect = {
       .left = 0,
       .top = 0,
-      .width = static_cast<int32_t>(back_buffer_width),
-      .height = static_cast<int32_t>(back_buffer_height),
+      .width = static_cast<int32_t>(state.width),
+      .height = static_cast<int32_t>(state.height),
   };
   configure.frameID = state.frame_id;
   auto result = upscaling::fsr::state.configure(&state.context, &configure.header);
@@ -224,18 +249,20 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
   state.was_enabled = enabled;
 }
 
-inline void OnDestroyDevice(device* dev) {
-  const std::unique_lock lock(state.mutex);
-  if (dev != presentation::state.device) return;
-  if (state.context != nullptr) {
-    ffxConfigureDescFrameGeneration disable = {};
-    disable.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-    disable.swapChain = presentation::state.ffx_swapchain;
-    disable.frameGenerationEnabled = false;
-    upscaling::fsr::state.configure(&state.context, &disable.header);
-    upscaling::fsr::state.destroy(&state.context, nullptr);
-    state.context = nullptr;
+inline void OnDestroySwapchain(swapchain* swapchain, bool resize) {
+  if (resize) return;
+  if (presentation::state.ffx_swapchain == nullptr) return;
+  if (swapchain == nullptr
+      || swapchain->get_native() != reinterpret_cast<uint64_t>(presentation::state.ffx_swapchain)) {
+    return;
   }
+  const std::unique_lock lock(state.mutex);
+  TeardownContext(state.queue);
+  if (presentation::state.ffx_swapchain_context != nullptr) {
+    upscaling::fsr::state.destroy(&presentation::state.ffx_swapchain_context, nullptr);
+  }
+  presentation::state.ffx_swapchain_context = nullptr;
+  presentation::state.ffx_swapchain = nullptr;
   state.width = 0u;
   state.height = 0u;
   state.format = DXGI_FORMAT_UNKNOWN;
@@ -243,9 +270,21 @@ inline void OnDestroyDevice(device* dev) {
   state.frame_id = 0u;
   state.was_enabled = false;
   state.last_time = {};
-  state.logged_context_failure = false;
-  state.logged_configure_failure = false;
-  state.logged_prepare_failure = false;
+  state.queue = nullptr;
+}
+
+inline void OnDestroyDevice(device* dev) {
+  const std::unique_lock lock(state.mutex);
+  if (dev != presentation::state.device) return;
+  TeardownContext(nullptr);
+  state.width = 0u;
+  state.height = 0u;
+  state.format = DXGI_FORMAT_UNKNOWN;
+  state.hdr = false;
+  state.frame_id = 0u;
+  state.was_enabled = false;
+  state.last_time = {};
+  state.queue = nullptr;
 }
 
 }  // namespace fate_extra::frame_generation::fsrfg
