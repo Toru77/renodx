@@ -3,6 +3,8 @@
 #include <d3d12.h>
 #include <cstdint>
 
+#include "../../../utils/dlss/temporal.hpp"
+
 namespace fate_extra::upscaling {
 
 struct EvaluateInputs {
@@ -20,6 +22,7 @@ struct EvaluateInputs {
   float camera_near = 10.f;
   float camera_fov_vertical = 1.0472f;
   bool reset = false;
+  const renodx::utils::dlss::temporal::FrameState* camera = nullptr;
 };
 
 }  // namespace fate_extra::upscaling

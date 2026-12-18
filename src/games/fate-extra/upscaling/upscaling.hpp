@@ -40,6 +40,8 @@ struct FrameInputs {
   resource color = {};
   resource output = {};
   resource_view output_uav = {};
+  resource depth = {};
+  resource motion = {};
   uint32_t render_width = 0u;
   uint32_t render_height = 0u;
   uint32_t output_width = 0u;
@@ -448,6 +450,7 @@ inline void OnTaauDispatched(command_list* list) {
         .camera_near = camera_near,
         .camera_fov_vertical = camera_fov_vertical,
         .reset = camera_cut || state.last_upscaled_frame + 1 != frame_index,
+        .camera = &camera,
     };
     auto* native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
     bool ok = false;
@@ -471,6 +474,8 @@ inline void OnTaauDispatched(command_list* list) {
       .color = color,
       .output = output,
       .output_uav = output_view,
+      .depth = state.scene_depth,
+      .motion = state.motion,
       .render_width = render_width,
       .render_height = render_height,
       .output_width = output_width,

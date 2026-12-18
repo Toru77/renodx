@@ -38,6 +38,7 @@ struct State {
   uint32_t mode_render_width = 0u;
   uint32_t mode_render_height = 0u;
   sl::DLSSMode mode = sl::DLSSMode::eOff;
+  uint32_t constants_frame = UINT32_MAX;
 };
 inline State state;
 
@@ -236,22 +237,33 @@ inline bool EvaluateDlss(ID3D12GraphicsCommandList* commands, uint32_t frame_ind
   result = state.set_options(viewport, dlss_options);
   if (!check("slDLSSSetOptions", result)) return false;
 
-  sl::Constants constants = {};
-  constants.jitterOffset = {inputs.jitter_x, inputs.jitter_y};
-  constants.mvecScale = {1.f / static_cast<float>(inputs.render_width),
-                         1.f / static_cast<float>(inputs.render_height)};
-  constants.cameraNear = inputs.camera_near;
-  constants.cameraFar = 1000000.f;
-  constants.cameraFOV = inputs.camera_fov_vertical;
-  constants.cameraAspectRatio = static_cast<float>(inputs.render_width)
-                              / static_cast<float>(inputs.render_height);
-  constants.depthInverted = sl::Boolean::eTrue;
-  constants.cameraMotionIncluded = sl::Boolean::eTrue;
-  constants.motionVectors3D = sl::Boolean::eFalse;
-  constants.motionVectorsJittered = sl::Boolean::eFalse;
-  constants.reset = inputs.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-  result = state.api.set_constants(constants, *token, viewport);
-  if (!check("slSetConstants", result)) return false;
+  if (inputs.camera != nullptr) {
+    renodx::utils::dlss::temporal::FrameState camera = *inputs.camera;
+    camera.reset = inputs.reset;
+    result = renodx::utils::dlss::owned_streamline::SetFrameConstants(
+        state.api, *token, viewport, camera);
+  } else {
+    result = sl::Result::eErrorInvalidParameter;
+  }
+  if (result != sl::Result::eOk) {
+    sl::Constants constants = {};
+    constants.jitterOffset = {inputs.jitter_x, inputs.jitter_y};
+    constants.mvecScale = {1.f / static_cast<float>(inputs.render_width),
+                           1.f / static_cast<float>(inputs.render_height)};
+    constants.cameraNear = inputs.camera_near;
+    constants.cameraFar = 1000000.f;
+    constants.cameraFOV = inputs.camera_fov_vertical;
+    constants.cameraAspectRatio = static_cast<float>(inputs.render_width)
+                                / static_cast<float>(inputs.render_height);
+    constants.depthInverted = sl::Boolean::eTrue;
+    constants.cameraMotionIncluded = sl::Boolean::eTrue;
+    constants.motionVectors3D = sl::Boolean::eFalse;
+    constants.motionVectorsJittered = sl::Boolean::eFalse;
+    constants.reset = inputs.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    result = state.api.set_constants(constants, *token, viewport);
+    if (!check("slSetConstants", result)) return false;
+  }
+  state.constants_frame = frame_index;
 
   sl::Resource color_resource = {
       sl::ResourceType::eTex2d, inputs.color, nullptr, nullptr,
@@ -302,6 +314,7 @@ inline void Shutdown() {
   state.mode_render_width = 0u;
   state.mode_render_height = 0u;
   state.mode = sl::DLSSMode::eOff;
+  state.constants_frame = UINT32_MAX;
 }
 
 }  // namespace fate_extra::streamline

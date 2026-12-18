@@ -20,6 +20,7 @@
 #include "./streamline.hpp"
 #include "./upscaling/upscaling.hpp"
 #include "./frame_generation/inputs.hpp"
+#include "./frame_generation/dlssg.hpp"
 
 namespace {
 
@@ -29,7 +30,6 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     {0xB391BE5E, {.crc32 = 0xB391BE5E, .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
     {0x12301DF1, {.crc32 = 0x12301DF1, .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
     {0x2AB94508, {.crc32 = 0x2AB94508, .on_drawn = fate_extra::frame_generation::OnFinalEncodeDrawn}},
-    {0xFE0DE81C, {.crc32 = 0xFE0DE81C, .on_drawn = fate_extra::frame_generation::OnFinalEncodeDrawn}},
 };
 
 renodx::utils::settings::Settings settings = {
@@ -121,10 +121,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::execute_command_list>(fate_extra::upscaling::OnExecute);
       reshade::register_event<reshade::addon_event::destroy_command_queue>(fate_extra::upscaling::OnDestroyQueue);
       reshade::register_event<reshade::addon_event::present>(fate_extra::frame_generation::OnPresent);
+      reshade::register_event<reshade::addon_event::present>(fate_extra::frame_generation::dlssg::OnPresent);
       reshade::register_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
+      reshade::register_event<reshade::addon_event::finish_present>(fate_extra::frame_generation::dlssg::OnFinishPresent);
       reshade::register_event<reshade::addon_event::barrier>(fate_extra::frame_generation::OnBarrier);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::upscaling::Destroy);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::dlssg::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::presentation::OnDestroyDevice);
       break;
@@ -136,10 +139,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::execute_command_list>(fate_extra::upscaling::OnExecute);
       reshade::unregister_event<reshade::addon_event::destroy_command_queue>(fate_extra::upscaling::OnDestroyQueue);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::frame_generation::OnPresent);
+      reshade::unregister_event<reshade::addon_event::present>(fate_extra::frame_generation::dlssg::OnPresent);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
+      reshade::unregister_event<reshade::addon_event::finish_present>(fate_extra::frame_generation::dlssg::OnFinishPresent);
       reshade::unregister_event<reshade::addon_event::barrier>(fate_extra::frame_generation::OnBarrier);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::upscaling::Destroy);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::dlssg::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::presentation::OnDestroyDevice);
       fate_extra::frame_generation::OnDestroyDevice(nullptr);

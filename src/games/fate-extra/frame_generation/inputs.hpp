@@ -51,6 +51,7 @@ struct State {
   format capture_format = format::unknown;
   format output_format = format::unknown;
   EncodeParameters parameters = {};
+  uint64_t published_frame = UINT64_MAX;
   uint32_t present_count = 0u;
   uint32_t present_log_count = 0u;
   uint32_t encode_copies = 0u;
@@ -113,6 +114,7 @@ struct State {
     scene_clone = {};
     final_captured = false;
     encode_pending = false;
+    published_frame = UINT64_MAX;
   }
 };
 inline State state;
@@ -443,6 +445,8 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
   state.final_captured = false;
   commands->barrier(state.hudless, resource_usage::unordered_access, resource_usage::shader_resource);
   commands->barrier(state.ui_color_alpha, resource_usage::unordered_access, resource_usage::shader_resource);
+  state.published_frame = upscaling::frame_index;
+  queue->flush_immediate_command_list();
 
   if (state.debug_provider) {
     const renodx::utils::dlss::debug::TaggedResource resources[] = {

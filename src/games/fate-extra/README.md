@@ -22,6 +22,8 @@ DLSS needs the Streamline 2.14.16 production DLLs `sl.interposer.dll`, `sl.commo
 
 DLSS frame generation needs the Streamline 2.14.16 production DLLs `sl.dlss_g.dll`, `nvngx_dlssg.dll`, `sl.reflex.dll` and `sl.pcl.dll` from the Streamline SDK `bin/x64` folder next to `Record-Win64-Shipping.exe`.
 
+DLSS frame generation needs an RTX 40/50 GPU; Reflex is turned on with it.
+
 ## Manual verification
 
 Build with `cmake --build --preset ninja-x64-release --target fate-extra` after `vcvars64` and `cmake --preset ninja-x64`, and confirm `renodx-fate-extra.addon64` is produced. Link it into `Record\Binaries\Win64` next to `renodx-ue-extended.addon64` and launch the game. Confirm `ReShade.log` lists both add-ons and the overlay shows the four settings, with DLSS Preset visible only when Upscaler is DLSS and Frame Multiplier hidden.
