@@ -27,6 +27,7 @@ enum class InternalResolution : uint8_t {
 inline float upscaler = static_cast<float>(Upscaler::TAAU);
 inline float dlss_preset = 0.f;
 inline float internal_resolution = static_cast<float>(InternalResolution::GAME);
+inline float fast_bone_upload = 1.f;
 inline float frame_generation = static_cast<float>(FrameGeneration::OFF);
 inline float startup_frame_generation = static_cast<float>(FrameGeneration::OFF);
 inline float dlss_frame_multiplier = 2.f;

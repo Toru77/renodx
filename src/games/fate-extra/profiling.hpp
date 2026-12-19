@@ -11,6 +11,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <exception>
 #include <format>
 #include <mutex>
 #include <optional>
@@ -19,14 +21,17 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <include/reshade.hpp>
 #include <tracy/Tracy.hpp>
 
+#include "../../utils/detour.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/hash.hpp"
 #include "../../utils/log.hpp"
+#include "./pattern_scan.hpp"
 
 namespace fate_extra::profiling {
 
@@ -43,6 +48,10 @@ struct FrameStats {
   uint64_t resources = 0u;
   uint64_t resource_bytes = 0u;
   uint64_t command_lists = 0u;
+  uint64_t bones_copied = 0u;
+  uint64_t bone_copies = 0u;
+  uint64_t material_updates = 0u;
+  uint64_t material_updates_unchanged = 0u;
 };
 
 struct FrameStatsState {
@@ -50,6 +59,25 @@ struct FrameStatsState {
   FrameStats values = {};
 };
 inline FrameStatsState frame_stats;
+
+using FillUniformBuffer = void(__fastcall*)(
+    const void* expression_set, const void* context, const void* expression_cache,
+    uint8_t* buffer, int32_t size);
+
+inline constexpr std::array<int, 61> FILL_UNIFORM_BUFFER_PATTERN = {
+    0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x49, 0x8D, 0xAB, 0x98, 0xF9, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0x58,
+    0x07, 0x00, 0x00, 0x48, 0x8B, 0x05, -1, -1, -1, -1, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x10,
+    0x06, 0x00, 0x00, 0x83, 0xB9, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x8B, 0xC0, 0x48, 0x89, 0x45,
+    0xB8, 0x49, 0x8B, 0xD9, 0x4C, 0x8B, 0xC2, 0x48, 0x89, 0x54, 0x24, 0x30};
+
+struct FillUniformBufferState {
+  FillUniformBuffer fill_uniform_buffer = nullptr;
+  device* device = nullptr;
+  bool installed = false;
+  std::mutex mutex;
+  std::unordered_map<std::pair<uintptr_t, uintptr_t>, uint32_t, renodx::utils::hash::HashPair> last_hashes;
+};
+inline FillUniformBufferState fill_uniform_buffer_state;
 
 struct CommandListState {
   int32_t slot = -1;
@@ -251,7 +279,91 @@ inline void OnInitSwapchain(swapchain* chain, bool /*resize*/) {
   profiler_started.store(true, std::memory_order_release);
 }
 
+inline void __fastcall HookFillUniformBuffer(
+    const void* expression_set, const void* context, const void* expression_cache,
+    uint8_t* buffer, int32_t size) {
+  fill_uniform_buffer_state.fill_uniform_buffer(expression_set, context, expression_cache, buffer, size);
+  if (buffer == nullptr || size <= 0) return;
+  uintptr_t material_render_proxy = 0u;
+  if (context != nullptr) {
+    std::memcpy(&material_render_proxy, context, sizeof(material_render_proxy));
+  }
+  const uint32_t hash = renodx::utils::hash::ComputeCRC32(buffer, static_cast<size_t>(size));
+  bool unchanged = false;
+  {
+    const std::unique_lock lock(fill_uniform_buffer_state.mutex);
+    auto& last_hashes = fill_uniform_buffer_state.last_hashes;
+    const auto key = std::pair{reinterpret_cast<uintptr_t>(expression_set), material_render_proxy};
+    const auto found = last_hashes.find(key);
+    if (found != last_hashes.end() && found->second == hash) {
+      unchanged = true;
+    } else {
+      last_hashes.insert_or_assign(key, hash);
+      if (last_hashes.size() > 16384u) {
+        last_hashes.clear();
+      }
+    }
+  }
+  {
+    const std::unique_lock lock(frame_stats.mutex);
+    frame_stats.values.material_updates += 1u;
+    if (unchanged) {
+      frame_stats.values.material_updates_unchanged += 1u;
+    }
+  }
+}
+
+inline void OnInitDevice(device* dev) {
+  if (dev == nullptr || dev->get_api() != device_api::d3d12) return;
+  if (fill_uniform_buffer_state.installed) return;
+  static bool scanned = false;
+  if (!scanned) {
+    scanned = true;
+    const auto text = pattern_scan::GetMainModuleText();
+    if (text.status != pattern_scan::MainModuleTextStatus::OK) {
+      renodx::utils::log::w("fate-extra profiling: main module .text section is unavailable; material update plots unavailable.");
+      return;
+    }
+    const uint8_t* const match = pattern_scan::FindUniquePattern(text.begin, text.size, FILL_UNIFORM_BUFFER_PATTERN);
+    if (match == nullptr) {
+      renodx::utils::log::w("fate-extra profiling: FillUniformBuffer pattern not found; material update plots unavailable.");
+      return;
+    }
+    fill_uniform_buffer_state.fill_uniform_buffer = reinterpret_cast<FillUniformBuffer>(const_cast<uint8_t*>(match));
+  }
+  if (fill_uniform_buffer_state.fill_uniform_buffer == nullptr) return;
+  fill_uniform_buffer_state.device = dev;
+  try {
+    const std::array hooks = {
+        renodx::utils::detour::Function(&fill_uniform_buffer_state.fill_uniform_buffer, &HookFillUniformBuffer),
+    };
+    renodx::utils::detour::Install(hooks);
+    fill_uniform_buffer_state.installed = true;
+  } catch (const std::exception& error) {
+    fill_uniform_buffer_state.fill_uniform_buffer = nullptr;
+    fill_uniform_buffer_state.device = nullptr;
+    renodx::utils::log::e("fate-extra profiling: hook installation failed: ", error.what());
+  }
+}
+
 inline void OnDestroyDevice(device* dev) {
+  if (dev != nullptr && fill_uniform_buffer_state.device == dev) {
+    try {
+      if (fill_uniform_buffer_state.fill_uniform_buffer != nullptr) {
+        const std::array hooks = {
+            renodx::utils::detour::Function(&fill_uniform_buffer_state.fill_uniform_buffer, &HookFillUniformBuffer),
+        };
+        renodx::utils::detour::Uninstall(hooks);
+      }
+    } catch (const std::exception& error) {
+      renodx::utils::log::e("fate-extra profiling: hook removal failed: ", error.what());
+      return;
+    }
+    fill_uniform_buffer_state.device = nullptr;
+    fill_uniform_buffer_state.installed = false;
+    const std::unique_lock lock(fill_uniform_buffer_state.mutex);
+    fill_uniform_buffer_state.last_hashes.clear();
+  }
   if (dev == nullptr || dev != owner_device.load(std::memory_order_acquire)) return;
   ID3D12QueryHeap* query_heap = nullptr;
   ID3D12Resource* readback_buffer = nullptr;
@@ -634,6 +746,10 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
   TracyPlot("Resources created", static_cast<int64_t>(snapshot.resources));
   TracyPlot("Resource MB created", static_cast<double>(snapshot.resource_bytes) / (1024.0 * 1024.0));
   TracyPlot("Command lists executed", static_cast<int64_t>(snapshot.command_lists));
+  TracyPlot("Bones copied", static_cast<int64_t>(snapshot.bones_copied));
+  TracyPlot("Bone copies", static_cast<int64_t>(snapshot.bone_copies));
+  TracyPlot("Material updates", static_cast<int64_t>(snapshot.material_updates));
+  TracyPlot("Material updates unchanged", static_cast<int64_t>(snapshot.material_updates_unchanged));
   if (plot_gpu) {
     TracyPlot("GPU busy ms", gpu_busy_ms);
     TracyPlot("GPU span ms", gpu_span_ms);

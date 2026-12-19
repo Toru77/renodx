@@ -1,11 +1,7 @@
 #pragma once
 
-#include <Windows.h>
-
-#include <algorithm>
 #include <array>
 #include <atomic>
-#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -15,6 +11,7 @@
 #include "../../utils/detour.hpp"
 #include "../../utils/log.hpp"
 #include "./options.hpp"
+#include "./pattern_scan.hpp"
 
 namespace fate_extra::render_scale {
 
@@ -44,26 +41,6 @@ inline constexpr std::array<int, 58> TEMPORAL_AA_UPSAMPLING_PATTERN = {
     0x05, -1, -1, -1, -1, 0x40, 0x0F, 0x95, 0xC7, 0x83, 0x3C, 0xBE, 0x00, 0x75, -1, 0x48,
     0x8B, 0x03, 0x48, 0x85, 0xC0, 0x74, -1, 0x48, 0x83, 0xB8,
 };
-
-template <std::size_t Size>
-inline const uint8_t* FindUniquePattern(
-    const uint8_t* begin, std::size_t size, const std::array<int, Size>& pattern) {
-  if (begin == nullptr || size < Size) return nullptr;
-  const uint8_t* found = nullptr;
-  const std::size_t last = size - Size;
-  for (std::size_t offset = 0u; offset <= last; ++offset) {
-    if (pattern[0] >= 0 && begin[offset] != static_cast<uint8_t>(pattern[0])) continue;
-    std::size_t index = 1u;
-    while (index < Size) {
-      if (pattern[index] >= 0 && begin[offset + index] != static_cast<uint8_t>(pattern[index])) break;
-      ++index;
-    }
-    if (index != Size) continue;
-    if (found != nullptr) return nullptr;
-    found = begin + offset;
-  }
-  return found;
-}
 
 inline float __fastcall HookGetResolutionFraction() {
   if (state.temporal_aa_upsampling != nullptr) {
@@ -99,46 +76,31 @@ inline void OnInitDevice(reshade::api::device* device) {
   static bool scanned = false;
   if (!scanned) {
     scanned = true;
-    const HMODULE module = GetModuleHandleW(nullptr);
-    if (module == nullptr) {
-      renodx::utils::log::e("fate-extra render_scale: main module is unavailable; Internal Resolution unavailable.");
-      return;
-    }
-    const auto* const base = reinterpret_cast<const uint8_t*>(module);
-    const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) {
-      renodx::utils::log::e("fate-extra render_scale: invalid main module headers; Internal Resolution unavailable.");
-      return;
-    }
-    const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-      renodx::utils::log::e("fate-extra render_scale: invalid main module headers; Internal Resolution unavailable.");
-      return;
-    }
-    const IMAGE_SECTION_HEADER* text = nullptr;
-    const auto* const sections = IMAGE_FIRST_SECTION(nt);
-    for (WORD i = 0u; i < nt->FileHeader.NumberOfSections; ++i) {
-      if (std::memcmp(sections[i].Name, ".text", 5) == 0) {
-        text = &sections[i];
+    const auto text = pattern_scan::GetMainModuleText();
+    switch (text.status) {
+      case pattern_scan::MainModuleTextStatus::OK:
         break;
-      }
+      case pattern_scan::MainModuleTextStatus::MODULE_UNAVAILABLE:
+        renodx::utils::log::e("fate-extra render_scale: main module is unavailable; Internal Resolution unavailable.");
+        return;
+      case pattern_scan::MainModuleTextStatus::INVALID_HEADERS:
+        renodx::utils::log::e("fate-extra render_scale: invalid main module headers; Internal Resolution unavailable.");
+        return;
+      case pattern_scan::MainModuleTextStatus::TEXT_UNAVAILABLE:
+        renodx::utils::log::e("fate-extra render_scale: main module .text section is unavailable; Internal Resolution unavailable.");
+        return;
     }
-    const std::size_t image_size = nt->OptionalHeader.SizeOfImage;
-    if (text == nullptr || text->VirtualAddress >= image_size) {
-      renodx::utils::log::e("fate-extra render_scale: main module .text section is unavailable; Internal Resolution unavailable.");
-      return;
-    }
-    const std::size_t text_size = std::min<std::size_t>(text->Misc.VirtualSize, image_size - text->VirtualAddress);
-    const uint8_t* const text_begin = base + text->VirtualAddress;
 
-    const uint8_t* const resolution_fraction = FindUniquePattern(text_begin, text_size, RESOLUTION_FRACTION_PATTERN);
+    const uint8_t* const resolution_fraction =
+        pattern_scan::FindUniquePattern(text.begin, text.size, RESOLUTION_FRACTION_PATTERN);
     if (resolution_fraction == nullptr) {
       renodx::utils::log::w("fate-extra render_scale: resolution fraction pattern not found; Internal Resolution unavailable.");
     } else {
       state.get_resolution_fraction = reinterpret_cast<GetResolutionFraction>(const_cast<uint8_t*>(resolution_fraction));
     }
 
-    const uint8_t* const upsampling_match = FindUniquePattern(text_begin, text_size, TEMPORAL_AA_UPSAMPLING_PATTERN);
+    const uint8_t* const upsampling_match =
+        pattern_scan::FindUniquePattern(text.begin, text.size, TEMPORAL_AA_UPSAMPLING_PATTERN);
     if (upsampling_match == nullptr) {
       renodx::utils::log::w("fate-extra render_scale: TemporalAA upsampling pattern not found; set r.TemporalAA.Upsampling=1 in Engine.ini.");
     } else {
