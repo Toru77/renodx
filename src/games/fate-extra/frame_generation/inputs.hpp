@@ -40,9 +40,8 @@ struct State {
   device* owner = nullptr;
   command_queue* queue = nullptr;
   std::vector<resource> back_buffers;
-  resource scene_target = {};
-  resource scene_clone = {};
   bool hudless_captured = false;
+  bool capture_cloned = false;
   uint32_t width = 0u;
   uint32_t height = 0u;
   format capture_format = format::unknown;
@@ -89,6 +88,8 @@ struct State {
     height = 0u;
     capture_format = format::unknown;
     output_format = format::unknown;
+    hudless_captured = false;
+    capture_cloned = false;
   }
 
   void ReleaseAll(device* dev) {
@@ -107,9 +108,6 @@ struct State {
     owner = nullptr;
     queue = nullptr;
     back_buffers.clear();
-    scene_target = {};
-    scene_clone = {};
-    hudless_captured = false;
     published_frame = UINT64_MAX;
   }
 };
@@ -152,6 +150,9 @@ inline bool EnsureResources(device* dev, resource capture_source, resource back_
       options::startup_frame_generation == static_cast<float>(options::FrameGeneration::DLSS);
   if (state.hudless_capture.handle == 0u || state.width != width || state.height != height
       || state.capture_format != capture_format || state.output_format != output_format) {
+    if (state.queue != nullptr && state.hudless_capture.handle != 0u) {
+      state.queue->wait_idle();
+    }
     state.ReleaseTextures(dev);
     const auto capture_view_format = format_is_typeless(capture_format)
                                          ? format_to_default_typed(capture_format)
@@ -343,14 +344,13 @@ inline void OnFinalEncodeDrawn(command_list* list) {
       }
     }
   }
-  state.scene_target = render_target;
-  state.scene_clone = scene_clone;
   const auto source = (scene_clone.handle != 0u) ? scene_clone : render_target;
   if (!EnsureResources(dev, source, back_buffer)) return;
   list->barrier(source, resource_usage::render_target, resource_usage::copy_source);
   list->barrier(state.hudless_capture, resource_usage::shader_resource, resource_usage::copy_dest);
   list->copy_resource(source, state.hudless_capture);
   state.hudless_captured = true;
+  state.capture_cloned = scene_clone.handle != 0u;
   list->barrier(state.hudless_capture, resource_usage::copy_dest, resource_usage::shader_resource);
   list->barrier(source, resource_usage::copy_source, resource_usage::render_target);
 }
@@ -370,11 +370,13 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
   if (commands == nullptr) return;
   const auto back_buffer = swapchain->get_current_back_buffer();
   if (back_buffer.handle == 0u) return;
-  if (state.scene_target.handle == 0u) return;
-  const bool cloned = state.scene_clone.handle != 0u;
-  const auto capture_source = (cloned ? state.scene_clone : state.scene_target);
-  if (!EnsureResources(dev, capture_source, back_buffer)) return;
   if (!state.hudless_captured) return;
+  const auto back_buffer_desc = dev->get_resource_desc(back_buffer);
+  if (back_buffer_desc.texture.width != state.width || back_buffer_desc.texture.height != state.height
+      || back_buffer_desc.texture.format != state.output_format) {
+    state.hudless_captured = false;
+    return;
+  }
 
   commands->barrier(state.hudless, resource_usage::shader_resource, resource_usage::unordered_access);
   const std::array<resource_view, 1> srvs = {state.hudless_capture_srv};
@@ -399,7 +401,7 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
                              });
   commands->bind_pipeline(pipeline_stage::all_compute, state.hudless_encode);
   auto parameters = state.parameters;
-  if (!cloned) parameters.encode_mode = 0u;
+  if (!state.capture_cloned) parameters.encode_mode = 0u;
   commands->push_constants(shader_stage::all_compute, state.layout, 2u, 0u,
                            static_cast<uint32_t>(sizeof(EncodeParameters) / sizeof(uint32_t)), &parameters);
   commands->dispatch((state.width + 7u) / 8u, (state.height + 7u) / 8u, 1u);
