@@ -24,6 +24,9 @@
 #include "./frame_generation/inputs.hpp"
 #include "./frame_generation/dlssg.hpp"
 #include "./frame_generation/fsrfg.hpp"
+#ifdef FATE_EXTRA_TRACY
+#include "./profiling.hpp"
+#endif
 
 namespace {
 
@@ -218,6 +221,38 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::settings::default_open_sections = {"Upscaling", "Frame Generation", "Setup", "About"};
       renodx::utils::state::use_snapshot = true;
       renodx::utils::descriptor::trace_descriptor_tables = true;
+#ifdef FATE_EXTRA_TRACY
+      reshade::register_event<reshade::addon_event::create_pipeline>(fate_extra::profiling::OnCreatePipeline);
+      reshade::register_event<reshade::addon_event::create_resource>(fate_extra::profiling::OnCreateResource);
+      reshade::register_event<reshade::addon_event::init_swapchain>(fate_extra::profiling::OnInitSwapchain);
+      reshade::register_event<reshade::addon_event::init_command_list>(fate_extra::profiling::OnInitCommandList);
+      reshade::register_event<reshade::addon_event::destroy_command_list>(fate_extra::profiling::OnDestroyCommandList);
+      reshade::register_event<reshade::addon_event::reset_command_list>(fate_extra::profiling::OnResetCommandList);
+      reshade::register_event<reshade::addon_event::close_command_list>(fate_extra::profiling::OnCloseCommandList);
+      reshade::register_event<reshade::addon_event::execute_command_list>(fate_extra::profiling::OnExecuteCommandList);
+      reshade::register_event<reshade::addon_event::barrier>(fate_extra::profiling::OnBarrier);
+      reshade::register_event<reshade::addon_event::begin_render_pass>(fate_extra::profiling::OnBeginRenderPass);
+      reshade::register_event<reshade::addon_event::end_render_pass>(fate_extra::profiling::OnEndRenderPass);
+      reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(fate_extra::profiling::OnBindRenderTargets);
+      reshade::register_event<reshade::addon_event::draw>(fate_extra::profiling::OnDraw);
+      reshade::register_event<reshade::addon_event::draw_indexed>(fate_extra::profiling::OnDrawIndexed);
+      reshade::register_event<reshade::addon_event::dispatch>(fate_extra::profiling::OnDispatch);
+      reshade::register_event<reshade::addon_event::dispatch_mesh>(fate_extra::profiling::OnDispatch);
+      reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(fate_extra::profiling::OnDrawOrDispatchIndirect);
+      reshade::register_event<reshade::addon_event::copy_resource>(fate_extra::profiling::OnCopyResource);
+      reshade::register_event<reshade::addon_event::copy_buffer_region>(fate_extra::profiling::OnCopyBufferRegion);
+      reshade::register_event<reshade::addon_event::copy_buffer_to_texture>(fate_extra::profiling::OnCopyBufferToTexture);
+      reshade::register_event<reshade::addon_event::copy_texture_region>(fate_extra::profiling::OnCopyTextureRegion);
+      reshade::register_event<reshade::addon_event::copy_texture_to_buffer>(fate_extra::profiling::OnCopyTextureToBuffer);
+      reshade::register_event<reshade::addon_event::resolve_texture_region>(fate_extra::profiling::OnResolveTextureRegion);
+      reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(fate_extra::profiling::OnClearDepthStencilView);
+      reshade::register_event<reshade::addon_event::clear_render_target_view>(fate_extra::profiling::OnClearRenderTargetView);
+      reshade::register_event<reshade::addon_event::clear_unordered_access_view_uint>(fate_extra::profiling::OnClearUnorderedAccessViewUint);
+      reshade::register_event<reshade::addon_event::clear_unordered_access_view_float>(fate_extra::profiling::OnClearUnorderedAccessViewFloat);
+      reshade::register_event<reshade::addon_event::present>(fate_extra::profiling::OnPresent);
+      reshade::register_event<reshade::addon_event::finish_present>(fate_extra::profiling::OnFinishPresent);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
+#endif
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::presentation::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::render_scale::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_swapchain>(fate_extra::frame_generation::OnInitSwapchain);
@@ -262,6 +297,40 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::presentation::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::render_scale::OnDestroyDevice);
+#ifdef FATE_EXTRA_TRACY
+      reshade::unregister_event<reshade::addon_event::create_pipeline>(fate_extra::profiling::OnCreatePipeline);
+      reshade::unregister_event<reshade::addon_event::create_resource>(fate_extra::profiling::OnCreateResource);
+      reshade::unregister_event<reshade::addon_event::init_swapchain>(fate_extra::profiling::OnInitSwapchain);
+      reshade::unregister_event<reshade::addon_event::init_command_list>(fate_extra::profiling::OnInitCommandList);
+      reshade::unregister_event<reshade::addon_event::destroy_command_list>(fate_extra::profiling::OnDestroyCommandList);
+      reshade::unregister_event<reshade::addon_event::reset_command_list>(fate_extra::profiling::OnResetCommandList);
+      reshade::unregister_event<reshade::addon_event::close_command_list>(fate_extra::profiling::OnCloseCommandList);
+      reshade::unregister_event<reshade::addon_event::execute_command_list>(fate_extra::profiling::OnExecuteCommandList);
+      reshade::unregister_event<reshade::addon_event::barrier>(fate_extra::profiling::OnBarrier);
+      reshade::unregister_event<reshade::addon_event::begin_render_pass>(fate_extra::profiling::OnBeginRenderPass);
+      reshade::unregister_event<reshade::addon_event::end_render_pass>(fate_extra::profiling::OnEndRenderPass);
+      reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(fate_extra::profiling::OnBindRenderTargets);
+      reshade::unregister_event<reshade::addon_event::draw>(fate_extra::profiling::OnDraw);
+      reshade::unregister_event<reshade::addon_event::draw_indexed>(fate_extra::profiling::OnDrawIndexed);
+      reshade::unregister_event<reshade::addon_event::dispatch>(fate_extra::profiling::OnDispatch);
+      reshade::unregister_event<reshade::addon_event::dispatch_mesh>(fate_extra::profiling::OnDispatch);
+      reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(fate_extra::profiling::OnDrawOrDispatchIndirect);
+      reshade::unregister_event<reshade::addon_event::copy_resource>(fate_extra::profiling::OnCopyResource);
+      reshade::unregister_event<reshade::addon_event::copy_buffer_region>(fate_extra::profiling::OnCopyBufferRegion);
+      reshade::unregister_event<reshade::addon_event::copy_buffer_to_texture>(fate_extra::profiling::OnCopyBufferToTexture);
+      reshade::unregister_event<reshade::addon_event::copy_texture_region>(fate_extra::profiling::OnCopyTextureRegion);
+      reshade::unregister_event<reshade::addon_event::copy_texture_to_buffer>(fate_extra::profiling::OnCopyTextureToBuffer);
+      reshade::unregister_event<reshade::addon_event::resolve_texture_region>(fate_extra::profiling::OnResolveTextureRegion);
+      reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(fate_extra::profiling::OnClearDepthStencilView);
+      reshade::unregister_event<reshade::addon_event::clear_render_target_view>(fate_extra::profiling::OnClearRenderTargetView);
+      reshade::unregister_event<reshade::addon_event::clear_unordered_access_view_uint>(fate_extra::profiling::OnClearUnorderedAccessViewUint);
+      reshade::unregister_event<reshade::addon_event::clear_unordered_access_view_float>(fate_extra::profiling::OnClearUnorderedAccessViewFloat);
+      reshade::unregister_event<reshade::addon_event::present>(fate_extra::profiling::OnPresent);
+      reshade::unregister_event<reshade::addon_event::finish_present>(fate_extra::profiling::OnFinishPresent);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::init_resource>(fate_extra::profiling::OnInitResource);
+      reshade::unregister_event<reshade::addon_event::init_pipeline>(fate_extra::profiling::OnInitPipeline);
+#endif
       fate_extra::frame_generation::OnDestroyDevice(nullptr);
       fate_extra::upscaling::Destroy(nullptr);
       reshade::unregister_addon(h_module);
@@ -274,5 +343,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   }
   renodx::utils::resource::Use(fdw_reason);
   renodx::mods::shader::Use(fdw_reason, custom_shaders);
+#ifdef FATE_EXTRA_TRACY
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    reshade::register_event<reshade::addon_event::init_resource>(fate_extra::profiling::OnInitResource);
+    reshade::register_event<reshade::addon_event::init_pipeline>(fate_extra::profiling::OnInitPipeline);
+  } else if (fdw_reason == DLL_PROCESS_DETACH) {
+    fate_extra::profiling::Shutdown();
+  }
+#endif
   return TRUE;
 }
