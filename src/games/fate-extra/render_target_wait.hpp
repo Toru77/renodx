@@ -36,7 +36,7 @@ struct State {
   TransitionTargetsWritable transition_targets_writable = nullptr;
   WaitForTransitionFence wait_for_transition_fence = nullptr;
   reshade::api::device* device = nullptr;
-  std::array<Pool, 4> slots = {};
+  std::array<Pool, 32> slots = {};
   uint32_t head = 0u;
   uint32_t count = 0u;
   bool deferring = false;
