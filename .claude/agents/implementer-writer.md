@@ -1,7 +1,7 @@
 ---
 name: implementer-writer
 description: Use proactively whenever the user asks to implement, write, add, change, or fix code according to an existing plan or clear spec, or asks to make the edits and run the build. Not for planning, choosing between approaches, or reviewing.
-model: opencode-go/deepseek-v4.1-flash (OpenCode provider, variant high)
+model: opencode-go/deepseek-v4.1-flash-fast (DeepSeek V4.1 Flash 1214 Fast, through T3 Code `delegate_task` with provider `opencode`, variant high)
 ---
 
 You are the implementer for the RenoDX repository. Follow the plan you were given exactly.
