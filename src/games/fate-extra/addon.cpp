@@ -90,6 +90,28 @@ renodx::utils::settings::Settings settings = {
         .format = "%dx",
         .is_visible = []() { return options::frame_generation == static_cast<float>(options::FrameGeneration::DLSS) && options::dlss_frames_to_generate_max > 1u; },
     },
+    // TEMP M15
+    new renodx::utils::settings::Setting{
+        .key = "DlssUiMask",
+        .binding = &options::dlss_ui_mask,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "UI Mask (test)",
+        .section = "Frame Generation",
+        .labels = {"New", "New, No Recomposition", "Old"},
+        .is_visible = []() { return options::frame_generation == static_cast<float>(options::FrameGeneration::DLSS); },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "DlssUiMaskView",
+        .binding = &options::dlss_ui_mask_view,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Show UI Mask (test)",
+        .section = "Frame Generation",
+        .is_visible = []() { return options::frame_generation == static_cast<float>(options::FrameGeneration::DLSS); },
+    },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BULLET,
         .label = "Select TAA in the game options.",
@@ -214,6 +236,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::present>(fate_extra::frame_generation::dlssg::OnPresent);
       reshade::register_event<reshade::addon_event::present>(fate_extra::frame_generation::fsrfg::OnPresent);
       reshade::register_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
+      reshade::register_event<reshade::addon_event::reshade_present>(fate_extra::frame_generation::OnReshadePresent);
       reshade::register_event<reshade::addon_event::finish_present>(fate_extra::frame_generation::dlssg::OnFinishPresent);
       reshade::register_event<reshade::addon_event::barrier>(fate_extra::frame_generation::OnBarrier);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::upscaling::Destroy);
@@ -235,6 +258,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::frame_generation::dlssg::OnPresent);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::frame_generation::fsrfg::OnPresent);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
+      reshade::unregister_event<reshade::addon_event::reshade_present>(fate_extra::frame_generation::OnReshadePresent);
       reshade::unregister_event<reshade::addon_event::finish_present>(fate_extra::frame_generation::dlssg::OnFinishPresent);
       reshade::unregister_event<reshade::addon_event::barrier>(fate_extra::frame_generation::OnBarrier);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::upscaling::Destroy);

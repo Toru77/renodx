@@ -9,6 +9,7 @@
 #include <vector>
 
 #include <embed/ui_extract.h>
+#include <embed/ui_mask.h>
 #include <include/reshade.hpp>
 
 #include "../../../utils/bitwise.hpp"
@@ -58,21 +59,41 @@ struct State {
   resource_view final_capture_srv = {};
   resource hudless = {};
   resource_view hudless_uav = {};
+  resource_view hudless_srv = {};
   resource ui_color_alpha = {};
   resource_view ui_color_alpha_uav = {};
+  resource_view ui_color_alpha_srv = {};
+  resource frame_copy = {};
+  resource_view frame_copy_srv = {};
+  resource ui_alpha = {};
+  resource_view ui_alpha_uav = {};
+  resource_view ui_alpha_srv = {};
+  resource mask_view = {};
+  resource_view mask_view_uav = {};
   pipeline_layout layout = {};
   pipeline ui_extract = {};
+  pipeline_layout ui_mask_layout = {};
+  pipeline ui_mask = {};
 
   void ReleaseTextures(device* dev) {
     if (dev != nullptr) {
       if (hudless_capture_srv.handle) dev->destroy_resource_view(hudless_capture_srv);
       if (final_capture_srv.handle) dev->destroy_resource_view(final_capture_srv);
       if (hudless_uav.handle) dev->destroy_resource_view(hudless_uav);
+      if (hudless_srv.handle) dev->destroy_resource_view(hudless_srv);
       if (ui_color_alpha_uav.handle) dev->destroy_resource_view(ui_color_alpha_uav);
+      if (ui_color_alpha_srv.handle) dev->destroy_resource_view(ui_color_alpha_srv);
+      if (frame_copy_srv.handle) dev->destroy_resource_view(frame_copy_srv);
+      if (ui_alpha_uav.handle) dev->destroy_resource_view(ui_alpha_uav);
+      if (ui_alpha_srv.handle) dev->destroy_resource_view(ui_alpha_srv);
+      if (mask_view_uav.handle) dev->destroy_resource_view(mask_view_uav);
       if (hudless_capture.handle) dev->destroy_resource(hudless_capture);
       if (final_capture.handle) dev->destroy_resource(final_capture);
       if (hudless.handle) dev->destroy_resource(hudless);
       if (ui_color_alpha.handle) dev->destroy_resource(ui_color_alpha);
+      if (frame_copy.handle) dev->destroy_resource(frame_copy);
+      if (ui_alpha.handle) dev->destroy_resource(ui_alpha);
+      if (mask_view.handle) dev->destroy_resource(mask_view);
     }
     hudless_capture = {};
     hudless_capture_srv = {};
@@ -80,8 +101,17 @@ struct State {
     final_capture_srv = {};
     hudless = {};
     hudless_uav = {};
+    hudless_srv = {};
     ui_color_alpha = {};
     ui_color_alpha_uav = {};
+    ui_color_alpha_srv = {};
+    frame_copy = {};
+    frame_copy_srv = {};
+    ui_alpha = {};
+    ui_alpha_uav = {};
+    ui_alpha_srv = {};
+    mask_view = {};
+    mask_view_uav = {};
     width = 0u;
     height = 0u;
     capture_format = format::unknown;
@@ -92,10 +122,14 @@ struct State {
     ReleaseTextures(dev);
     if (dev != nullptr) {
       if (ui_extract.handle) dev->destroy_pipeline(ui_extract);
+      if (ui_mask.handle) dev->destroy_pipeline(ui_mask);
       if (layout.handle) dev->destroy_pipeline_layout(layout);
+      if (ui_mask_layout.handle) dev->destroy_pipeline_layout(ui_mask_layout);
     }
     ui_extract = {};
+    ui_mask = {};
     layout = {};
+    ui_mask_layout = {};
     chain = nullptr;
     owner = nullptr;
     queue = nullptr;
@@ -142,6 +176,8 @@ inline bool EnsureResources(device* dev, resource capture_source, resource back_
   const uint32_t height = output_desc.texture.height;
   const auto capture_format = capture_desc.texture.format;
   const auto output_format = output_desc.texture.format;
+  const bool dlss_ui_mask =
+      options::startup_frame_generation == static_cast<float>(options::FrameGeneration::DLSS);
   if (state.hudless_capture.handle == 0u || state.width != width || state.height != height
       || state.capture_format != capture_format || state.output_format != output_format) {
     state.ReleaseTextures(dev);
@@ -174,7 +210,26 @@ inline bool EnsureResources(device* dev, resource capture_source, resource back_
                           resource_usage::unordered_access | resource_usage::shader_resource),
             nullptr, resource_usage::shader_resource, &state.ui_color_alpha)
         || !dev->create_resource_view(state.ui_color_alpha, resource_usage::unordered_access,
-                                      resource_view_desc(output_view_format), &state.ui_color_alpha_uav)) {
+                                      resource_view_desc(output_view_format), &state.ui_color_alpha_uav)
+        || (dlss_ui_mask
+            && (!dev->create_resource(
+                    resource_desc(width, height, 1, 1, output_format, 1, memory_heap::gpu_only,
+                                  resource_usage::copy_dest | resource_usage::shader_resource),
+                    nullptr, resource_usage::shader_resource, &state.frame_copy)
+                || !dev->create_resource_view(state.frame_copy, resource_usage::shader_resource,
+                                              resource_view_desc(output_view_format), &state.frame_copy_srv)
+                || !dev->create_resource_view(state.hudless, resource_usage::shader_resource,
+                                              resource_view_desc(output_view_format), &state.hudless_srv)
+                || !dev->create_resource_view(state.ui_color_alpha, resource_usage::shader_resource,
+                                              resource_view_desc(output_view_format), &state.ui_color_alpha_srv)
+                || !dev->create_resource(
+                    resource_desc(width, height, 1, 1, format::r8_unorm, 1, memory_heap::gpu_only,
+                                  resource_usage::unordered_access | resource_usage::shader_resource),
+                    nullptr, resource_usage::shader_resource, &state.ui_alpha)
+                || !dev->create_resource_view(state.ui_alpha, resource_usage::unordered_access,
+                                              resource_view_desc(format::r8_unorm), &state.ui_alpha_uav)
+                || !dev->create_resource_view(state.ui_alpha, resource_usage::shader_resource,
+                                              resource_view_desc(format::r8_unorm), &state.ui_alpha_srv)))) {
       static bool logged_texture_failure = false;
       if (!logged_texture_failure) {
         logged_texture_failure = true;
@@ -221,6 +276,41 @@ inline bool EnsureResources(device* dev, resource capture_source, resource back_
         renodx::utils::log::e("fate-extra frame generation: pipeline creation failed.");
       }
       return false;
+    }
+  }
+  if (dlss_ui_mask && state.ui_mask_layout.handle == 0u) {
+    const std::array<pipeline_layout_param, 3> params = {
+        pipeline_layout_param(descriptor_range{
+            .count = 3, .type = descriptor_type::texture_shader_resource_view}),
+        pipeline_layout_param(descriptor_range{
+            .count = 2, .type = descriptor_type::texture_unordered_access_view}),
+        pipeline_layout_param(constant_range{
+            .count = 1,
+            .visibility = shader_stage::all_compute}),
+    };
+    if (!dev->create_pipeline_layout(static_cast<uint32_t>(params.size()), params.data(), &state.ui_mask_layout)) {
+      state.ui_mask_layout = {};
+      static bool logged_mask_layout_failure = false;
+      if (!logged_mask_layout_failure) {
+        logged_mask_layout_failure = true;
+        renodx::utils::log::e("fate-extra frame generation: UI mask pipeline layout creation failed.");
+      }
+    } else {
+      shader_desc shader = {.code = __ui_mask.data(), .code_size = __ui_mask.size()};
+      const pipeline_subobject subobject = {
+          .type = pipeline_subobject_type::compute_shader,
+          .count = 1,
+          .data = &shader,
+      };
+      if (!dev->create_pipeline(state.ui_mask_layout, 1, &subobject, &state.ui_mask)) {
+        dev->destroy_pipeline_layout(state.ui_mask_layout);
+        state.ui_mask_layout = {};
+        static bool logged_mask_pipeline_failure = false;
+        if (!logged_mask_pipeline_failure) {
+          logged_mask_pipeline_failure = true;
+          renodx::utils::log::e("fate-extra frame generation: UI mask pipeline creation failed.");
+        }
+      }
     }
   }
   return true;
@@ -405,6 +495,121 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
   commands->barrier(state.hudless, resource_usage::unordered_access, resource_usage::shader_resource);
   commands->barrier(state.ui_color_alpha, resource_usage::unordered_access, resource_usage::shader_resource);
   state.published_frame = upscaling::frame_index;
+  queue->flush_immediate_command_list();
+}
+
+inline void OnReshadePresent(effect_runtime* runtime) {
+  if (options::frame_generation != static_cast<float>(options::FrameGeneration::DLSS)) return;
+  if (runtime == nullptr) return;
+  const std::unique_lock lock(state.mutex);
+  auto* dev = state.owner;
+  if (dev == nullptr || runtime->get_device() != dev) return;
+  const auto back_buffer = runtime->get_current_back_buffer();
+  if (back_buffer.handle == 0u) return;
+  const auto back_buffer_desc = dev->get_resource_desc(back_buffer);
+  if (back_buffer_desc.texture.width != state.width || back_buffer_desc.texture.height != state.height
+      || back_buffer_desc.texture.format != state.output_format) {
+    return;
+  }
+  {
+    const std::shared_lock upscaling_lock(upscaling::mutex);
+    if (upscaling::frame_index == 0u || state.published_frame == UINT64_MAX
+        || state.published_frame != upscaling::frame_index - 1u) {
+      return;
+    }
+  }
+  if (state.frame_copy.handle == 0u || state.frame_copy_srv.handle == 0u
+      || state.hudless_srv.handle == 0u || state.ui_color_alpha.handle == 0u
+      || state.ui_color_alpha_uav.handle == 0u || state.ui_color_alpha_srv.handle == 0u
+      || state.ui_alpha.handle == 0u || state.ui_alpha_uav.handle == 0u
+      || state.ui_mask_layout.handle == 0u || state.ui_mask.handle == 0u) {
+    return;
+  }
+  auto* queue = runtime->get_command_queue();
+  if (queue == nullptr) return;
+  command_list* commands = queue->get_immediate_command_list();
+  if (commands == nullptr) return;
+
+  const bool show_mask = options::dlss_ui_mask_view != 0.f;
+  if (show_mask && state.mask_view.handle == 0u) {
+    const auto view_format = format_is_typeless(state.output_format)
+                                 ? format_to_default_typed(state.output_format)
+                                 : state.output_format;
+    if (!dev->create_resource(
+            resource_desc(state.width, state.height, 1, 1, state.output_format, 1, memory_heap::gpu_only,
+                          resource_usage::unordered_access | resource_usage::copy_source),
+            nullptr, resource_usage::unordered_access, &state.mask_view)
+        || !dev->create_resource_view(state.mask_view, resource_usage::unordered_access,
+                                      resource_view_desc(view_format), &state.mask_view_uav)) {
+      if (state.mask_view_uav.handle) {
+        dev->destroy_resource_view(state.mask_view_uav);
+        state.mask_view_uav = {};
+      }
+      if (state.mask_view.handle) {
+        dev->destroy_resource(state.mask_view);
+        state.mask_view = {};
+      }
+      static bool logged_mask_view_failure = false;
+      if (!logged_mask_view_failure) {
+        logged_mask_view_failure = true;
+        renodx::utils::log::e("fate-extra frame generation: UI mask view allocation failed.");
+      }
+    }
+  }
+  const bool write_mask_view =
+      show_mask && state.mask_view.handle != 0u && state.mask_view_uav.handle != 0u;
+
+  commands->barrier(back_buffer, resource_usage::present, resource_usage::copy_source);
+  commands->barrier(state.frame_copy, resource_usage::shader_resource, resource_usage::copy_dest);
+  commands->copy_resource(back_buffer, state.frame_copy);
+  commands->barrier(state.frame_copy, resource_usage::copy_dest, resource_usage::shader_resource);
+  commands->barrier(back_buffer, resource_usage::copy_source, resource_usage::present);
+
+  commands->barrier(state.ui_alpha, resource_usage::shader_resource, resource_usage::unordered_access);
+  if (!write_mask_view) {
+    commands->barrier(state.ui_color_alpha, resource_usage::shader_resource, resource_usage::unordered_access);
+  }
+  const std::array<resource_view, 3> srvs = {
+      state.frame_copy_srv,
+      state.hudless_srv,
+      (write_mask_view ? state.ui_color_alpha_srv : state.frame_copy_srv),
+  };
+  commands->push_descriptors(shader_stage::all_compute, state.ui_mask_layout, 0u,
+                             descriptor_table_update{
+                                 .table = {},
+                                 .binding = 0u,
+                                 .array_offset = 0u,
+                                 .count = 3u,
+                                 .type = descriptor_type::texture_shader_resource_view,
+                                 .descriptors = srvs.data(),
+                             });
+  const std::array<resource_view, 2> uavs = {
+      state.ui_alpha_uav,
+      (write_mask_view ? state.mask_view_uav : state.ui_color_alpha_uav),
+  };
+  commands->push_descriptors(shader_stage::all_compute, state.ui_mask_layout, 1u,
+                             descriptor_table_update{
+                                 .table = {},
+                                 .binding = 0u,
+                                 .array_offset = 0u,
+                                 .count = 2u,
+                                 .type = descriptor_type::texture_unordered_access_view,
+                                 .descriptors = uavs.data(),
+                             });
+  commands->bind_pipeline(pipeline_stage::all_compute, state.ui_mask);
+  const uint32_t show_mask_value = write_mask_view ? 1u : 0u;
+  commands->push_constants(shader_stage::all_compute, state.ui_mask_layout, 2u, 0u, 1u, &show_mask_value);
+  commands->dispatch((state.width + 7u) / 8u, (state.height + 7u) / 8u, 1u);
+  commands->barrier(state.ui_alpha, resource_usage::unordered_access, resource_usage::shader_resource);
+  if (write_mask_view) {
+    commands->barrier(back_buffer, resource_usage::present, resource_usage::copy_dest);
+    commands->barrier(state.mask_view, resource_usage::unordered_access, resource_usage::copy_source);
+    commands->copy_resource(state.mask_view, back_buffer);
+    commands->barrier(state.mask_view, resource_usage::copy_source, resource_usage::unordered_access);
+    commands->barrier(back_buffer, resource_usage::copy_dest, resource_usage::present);
+  } else {
+    commands->barrier(state.ui_color_alpha, resource_usage::unordered_access, resource_usage::shader_resource);
+  }
   queue->flush_immediate_command_list();
 }
 
