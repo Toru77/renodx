@@ -18,9 +18,11 @@
 #include "../../utils/state.hpp"
 #include "./bone_upload.hpp"
 #include "./descriptor_tracking.hpp"
+#include "./light_interactions.hpp"
 #include "./options.hpp"
 #include "./presentation.hpp"
 #include "./render_scale.hpp"
+#include "./render_target_wait.hpp"
 #include "./resource_tracking.hpp"
 #include "./streamline.hpp"
 #include "./upscaling/upscaling.hpp"
@@ -119,6 +121,28 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Replaces the game's bone upload copy with a faster one.",
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::bone_upload::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "SkipRenderTargetWait",
+        .binding = &options::skip_render_target_wait,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Skip Render Target Wait",
+        .section = "Performance",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::render_target_wait::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "FastLightInteractions",
+        .binding = &options::fast_light_interactions,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Fast Light Interactions",
+        .section = "Performance",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::light_interactions::state.installed; },
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BULLET,
@@ -238,7 +262,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 #ifdef FATE_EXTRA_TRACY
       reshade::register_event<reshade::addon_event::create_pipeline>(fate_extra::profiling::OnCreatePipeline);
       reshade::register_event<reshade::addon_event::create_resource>(fate_extra::profiling::OnCreateResource);
-      reshade::register_event<reshade::addon_event::init_device>(fate_extra::profiling::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_swapchain>(fate_extra::profiling::OnInitSwapchain);
       reshade::register_event<reshade::addon_event::init_command_list>(fate_extra::profiling::OnInitCommandList);
       reshade::register_event<reshade::addon_event::destroy_command_list>(fate_extra::profiling::OnDestroyCommandList);
@@ -269,8 +292,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
 #endif
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::bone_upload::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::light_interactions::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::presentation::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::render_scale::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::render_target_wait::OnInitDevice);
       reshade::register_event<reshade::addon_event::update_descriptor_tables>(fate_extra::descriptor_tracking::OnUpdateDescriptorTables);
       reshade::register_event<reshade::addon_event::copy_descriptor_tables>(fate_extra::descriptor_tracking::OnCopyDescriptorTables);
       reshade::register_event<reshade::addon_event::init_resource_view>(fate_extra::resource_tracking::OnInitResourceView);
@@ -294,11 +319,15 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::presentation::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::render_scale::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::bone_upload::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::light_interactions::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::render_target_wait::OnDestroyDevice);
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::bone_upload::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::light_interactions::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::presentation::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::render_scale::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::render_target_wait::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::update_descriptor_tables>(fate_extra::descriptor_tracking::OnUpdateDescriptorTables);
       reshade::unregister_event<reshade::addon_event::copy_descriptor_tables>(fate_extra::descriptor_tracking::OnCopyDescriptorTables);
       reshade::unregister_event<reshade::addon_event::init_resource_view>(fate_extra::resource_tracking::OnInitResourceView);
@@ -322,10 +351,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::presentation::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::render_scale::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::bone_upload::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::light_interactions::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::render_target_wait::OnDestroyDevice);
 #ifdef FATE_EXTRA_TRACY
       reshade::unregister_event<reshade::addon_event::create_pipeline>(fate_extra::profiling::OnCreatePipeline);
       reshade::unregister_event<reshade::addon_event::create_resource>(fate_extra::profiling::OnCreateResource);
-      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::profiling::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(fate_extra::profiling::OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::init_command_list>(fate_extra::profiling::OnInitCommandList);
       reshade::unregister_event<reshade::addon_event::destroy_command_list>(fate_extra::profiling::OnDestroyCommandList);

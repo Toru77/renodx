@@ -65,8 +65,8 @@ inline bool Initialize(reshade::api::device* device) {
     renodx::utils::log::e("fate-extra Streamline: sl.interposer.dll exports are unavailable.");
     return false;
   }
-  const bool fsr_frame_generation =
-      options::frame_generation == static_cast<float>(options::FrameGeneration::FSR);
+  const bool dlss_frame_generation =
+      options::startup_frame_generation == static_cast<float>(options::FrameGeneration::DLSS);
   const std::array<sl::Feature, 1> dlss_only = {sl::kFeatureDLSS};
   const std::array<sl::Feature, 4> features = {
       sl::kFeatureDLSS,
@@ -84,8 +84,8 @@ inline bool Initialize(reshade::api::device* device) {
   preferences.flags = sl::PreferenceFlags::eDisableCLStateTracking
                     | sl::PreferenceFlags::eUseManualHooking
                     | sl::PreferenceFlags::eUseFrameBasedResourceTagging;
-  preferences.featuresToLoad = (fsr_frame_generation ? dlss_only.data() : features.data());
-  preferences.numFeaturesToLoad = fsr_frame_generation ? 1u : 4u;
+  preferences.featuresToLoad = (dlss_frame_generation ? features.data() : dlss_only.data());
+  preferences.numFeaturesToLoad = dlss_frame_generation ? 4u : 1u;
   preferences.engine = sl::EngineType::eUnreal;
   preferences.engineVersion = "4.27";
   preferences.projectId = "fd9e6032-68d0-43e5-a575-99b6ed530622";
@@ -127,13 +127,13 @@ inline bool Initialize(reshade::api::device* device) {
     }
   }
 
-  if (fsr_frame_generation) {
-    state.dlssg_supported = false;
-    state.latency_supported = false;
-  } else {
+  if (dlss_frame_generation) {
     state.dlssg_supported = state.api.is_feature_supported(sl::kFeatureDLSS_G, adapter) == sl::Result::eOk
                             && state.api.ResolveDLSSG();
     state.latency_supported = state.api.ResolveLatency(true);
+  } else {
+    state.dlssg_supported = false;
+    state.latency_supported = false;
   }
 
   if (state.dlss_supported || state.dlssg_supported) {
