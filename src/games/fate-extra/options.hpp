@@ -30,6 +30,10 @@ inline float internal_resolution = static_cast<float>(InternalResolution::GAME);
 inline float fast_bone_upload = 1.f;
 inline float skip_render_target_wait = 1.f;
 inline float fast_light_interactions = 1.f;
+inline float fast_material_updates = 1.f;
+#ifdef FATE_EXTRA_TRACY
+inline float check_material_updates = 1.f;
+#endif
 inline float frame_generation = static_cast<float>(FrameGeneration::OFF);
 inline float startup_frame_generation = static_cast<float>(FrameGeneration::OFF);
 inline float dlss_frame_multiplier = 2.f;

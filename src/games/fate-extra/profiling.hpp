@@ -47,19 +47,11 @@ struct FrameStats {
   uint64_t bone_copies = 0u;
   uint64_t render_target_waits_skipped = 0u;
   uint64_t material_updates = 0u;
-  uint64_t material_updates_unchanged = 0u;
-  uint64_t material_updates_first = 0u;
-  uint64_t material_updates_other = 0u;
-  uint64_t material_updates_other_unchanged = 0u;
-  uint64_t material_updates_used = 0u;
-  uint64_t material_updates_used_unchanged = 0u;
-  uint64_t material_updates_unused = 0u;
-  uint64_t material_updates_wrong_skip = 0u;
-  uint64_t material_updates_wrong_skip_parent = 0u;
+  uint64_t material_updates_reused = 0u;
+  uint64_t material_updates_redone = 0u;
+  uint64_t material_updates_check_failed = 0u;
   double material_update_ms = 0.0;
-  double material_update_unused_ms = 0.0;
-  uint64_t material_parameter_sets = 0u;
-  uint64_t material_parameter_sets_unused = 0u;
+  double material_update_check_ms = 0.0;
 };
 
 struct FrameStatsState {
@@ -655,19 +647,11 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
   TracyPlot("Bone copies", static_cast<int64_t>(snapshot.bone_copies));
   TracyPlot("Render target waits skipped", static_cast<int64_t>(snapshot.render_target_waits_skipped));
   TracyPlot("Material updates", static_cast<int64_t>(snapshot.material_updates));
-  TracyPlot("Material updates unchanged", static_cast<int64_t>(snapshot.material_updates_unchanged));
-  TracyPlot("Material updates first", static_cast<int64_t>(snapshot.material_updates_first));
-  TracyPlot("Material updates other", static_cast<int64_t>(snapshot.material_updates_other));
-  TracyPlot("Material updates other unchanged", static_cast<int64_t>(snapshot.material_updates_other_unchanged));
-  TracyPlot("Material updates used", static_cast<int64_t>(snapshot.material_updates_used));
-  TracyPlot("Material updates used unchanged", static_cast<int64_t>(snapshot.material_updates_used_unchanged));
-  TracyPlot("Material updates unused", static_cast<int64_t>(snapshot.material_updates_unused));
-  TracyPlot("Material updates wrong skip", static_cast<int64_t>(snapshot.material_updates_wrong_skip));
-  TracyPlot("Material updates wrong skip parent", static_cast<int64_t>(snapshot.material_updates_wrong_skip_parent));
+  TracyPlot("Material updates reused", static_cast<int64_t>(snapshot.material_updates_reused));
+  TracyPlot("Material updates redone", static_cast<int64_t>(snapshot.material_updates_redone));
+  TracyPlot("Material updates check failed", static_cast<int64_t>(snapshot.material_updates_check_failed));
   TracyPlot("Material update ms", snapshot.material_update_ms);
-  TracyPlot("Material update unused ms", snapshot.material_update_unused_ms);
-  TracyPlot("Material parameter sets", static_cast<int64_t>(snapshot.material_parameter_sets));
-  TracyPlot("Material parameter sets unused", static_cast<int64_t>(snapshot.material_parameter_sets_unused));
+  TracyPlot("Material update check ms", snapshot.material_update_check_ms);
   if (plot_gpu) {
     TracyPlot("GPU busy ms", gpu_busy_ms);
     TracyPlot("GPU span ms", gpu_span_ms);
