@@ -31,6 +31,7 @@
 #include "./frame_generation/dlssg.hpp"
 #include "./frame_generation/fsrfg.hpp"
 #ifdef FATE_EXTRA_TRACY
+#include "./buffer_view_stats.hpp"
 #include "./profiling.hpp"
 #endif
 
@@ -285,6 +286,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::settings::default_open_sections = {"Upscaling", "Frame Generation", "Performance", "Setup", "About"};
       renodx::utils::state::use_snapshot = true;
 #ifdef FATE_EXTRA_TRACY
+      reshade::register_event<reshade::addon_event::create_resource_view>(fate_extra::buffer_view_stats::OnCreateResourceView);
+      reshade::register_event<reshade::addon_event::init_resource_view>(fate_extra::buffer_view_stats::OnInitResourceView);
+      reshade::register_event<reshade::addon_event::destroy_resource>(fate_extra::buffer_view_stats::OnDestroyResource);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::buffer_view_stats::OnInitDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::buffer_view_stats::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::create_pipeline>(fate_extra::profiling::OnCreatePipeline);
       reshade::register_event<reshade::addon_event::create_resource>(fate_extra::profiling::OnCreateResource);
       reshade::register_event<reshade::addon_event::init_swapchain>(fate_extra::profiling::OnInitSwapchain);
@@ -383,6 +389,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::material_updates::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::render_target_wait::OnDestroyDevice);
 #ifdef FATE_EXTRA_TRACY
+      reshade::unregister_event<reshade::addon_event::create_resource_view>(fate_extra::buffer_view_stats::OnCreateResourceView);
+      reshade::unregister_event<reshade::addon_event::init_resource_view>(fate_extra::buffer_view_stats::OnInitResourceView);
+      reshade::unregister_event<reshade::addon_event::destroy_resource>(fate_extra::buffer_view_stats::OnDestroyResource);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::buffer_view_stats::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::buffer_view_stats::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::create_pipeline>(fate_extra::profiling::OnCreatePipeline);
       reshade::unregister_event<reshade::addon_event::create_resource>(fate_extra::profiling::OnCreateResource);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(fate_extra::profiling::OnInitSwapchain);
