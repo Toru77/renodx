@@ -30,6 +30,7 @@
 #include "./frame_generation/dlssg.hpp"
 #include "./frame_generation/fsrfg.hpp"
 #ifdef FATE_EXTRA_TRACY
+#include "./material_stats.hpp"
 #include "./profiling.hpp"
 #endif
 
@@ -290,6 +291,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::present>(fate_extra::profiling::OnPresent);
       reshade::register_event<reshade::addon_event::finish_present>(fate_extra::profiling::OnFinishPresent);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::material_stats::OnInitDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::material_stats::OnDestroyDevice);
 #endif
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::bone_upload::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::light_interactions::OnInitDevice);
@@ -386,6 +389,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_resource>(fate_extra::profiling::OnInitResource);
       reshade::unregister_event<reshade::addon_event::init_pipeline>(fate_extra::profiling::OnInitPipeline);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::material_stats::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::material_stats::OnDestroyDevice);
 #endif
       fate_extra::frame_generation::OnDestroyDevice(nullptr);
       fate_extra::upscaling::Destroy(nullptr);
