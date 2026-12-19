@@ -90,7 +90,6 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
   std::optional<upscaling::FrameInputs> frame;
   uint64_t published_frame = UINT64_MAX;
   resource hudless = {};
-  resource ui_color_alpha = {};
   uint32_t back_buffer_width = 0u;
   uint32_t back_buffer_height = 0u;
   format back_buffer_format = format::unknown;
@@ -99,7 +98,6 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
     const std::shared_lock upscaling_lock(upscaling::mutex);
     published_frame = frame_generation::state.published_frame;
     hudless = frame_generation::state.hudless;
-    ui_color_alpha = frame_generation::state.ui_color_alpha;
     back_buffer_width = frame_generation::state.width;
     back_buffer_height = frame_generation::state.height;
     back_buffer_format = frame_generation::state.output_format;
@@ -112,7 +110,6 @@ inline void OnPresent(command_queue* queue, swapchain* swapchain, const rect*, c
                       && frame->camera.camera.valid
                       && published_frame == current_frame
                       && hudless.handle != 0u
-                      && ui_color_alpha.handle != 0u
                       && frame->depth.handle != 0u
                       && frame->motion.handle != 0u;
   bool enabled = options::frame_generation == static_cast<float>(options::FrameGeneration::FSR) && usable;

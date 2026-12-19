@@ -47,9 +47,6 @@ struct State {
   uint32_t mvec_format = 0u;
   uint32_t depth_format = 0u;
   uint32_t hudless_format = 0u;
-  uint32_t ui_format = 0u;
-  bool ui_recomposition = false;
-  uint32_t tagged_mode = UINT32_MAX;
   uint32_t frames_to_generate_max = 0u;
   bool logged_present_failure = false;
   bool logged_present_end_failure = false;
@@ -67,13 +64,10 @@ inline bool Active() {
 
 inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint32_t, const rect*) {
   const std::unique_lock lock(state.mutex);
-  const uint32_t ui_mask_mode = static_cast<uint32_t>(
-      std::clamp(std::lround(options::dlss_ui_mask), 0L, 2L));
-  constexpr std::array<sl::BufferType, 5> tag_types = {
+  constexpr std::array<sl::BufferType, 4> tag_types = {
       sl::kBufferTypeDepth,
       sl::kBufferTypeMotionVectors,
       sl::kBufferTypeHUDLessColor,
-      sl::kBufferTypeUIColorAndAlpha,
       sl::kBufferTypeUIAlpha,
   };
   const auto withdraw_tags = [&]() -> sl::Result {
@@ -85,7 +79,6 @@ inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint
   std::optional<upscaling::FrameInputs> frame;
   uint64_t published_frame = UINT64_MAX;
   resource hudless = {};
-  resource ui_color_alpha = {};
   resource ui_alpha = {};
   uint32_t back_buffer_width = 0u;
   uint32_t back_buffer_height = 0u;
@@ -109,9 +102,7 @@ inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint
       options.mvecBufferFormat = static_cast<uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
       options.depthBufferFormat = static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT);
       options.hudLessBufferFormat = static_cast<uint32_t>(back_buffer_format);
-      options.uiBufferFormat = (ui_mask_mode == 2u ? static_cast<uint32_t>(back_buffer_format) : 0u);
-      options.enableUserInterfaceRecomposition =
-          (ui_mask_mode == 1u ? sl::Boolean::eFalse : sl::Boolean::eTrue);
+      options.enableUserInterfaceRecomposition = sl::Boolean::eTrue;
     }
     const bool changed = state.configured != enabled
                          || (enabled
@@ -124,10 +115,7 @@ inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint
                                  || state.color_format != options.colorBufferFormat
                                  || state.mvec_format != options.mvecBufferFormat
                                  || state.depth_format != options.depthBufferFormat
-                                 || state.hudless_format != options.hudLessBufferFormat
-                                 || state.ui_format != options.uiBufferFormat
-                                 || state.ui_recomposition
-                                        != (options.enableUserInterfaceRecomposition == sl::Boolean::eTrue)));
+                                 || state.hudless_format != options.hudLessBufferFormat));
     if (!changed) return sl::Result::eOk;
     const auto result = streamline::state.api.set_dlssg_options(sl::ViewportHandle(0u), options);
     if (result != sl::Result::eOk && !state.logged_options_failure) {
@@ -150,8 +138,6 @@ inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint
       state.mvec_format = options.mvecBufferFormat;
       state.depth_format = options.depthBufferFormat;
       state.hudless_format = options.hudLessBufferFormat;
-      state.ui_format = options.uiBufferFormat;
-      state.ui_recomposition = options.enableUserInterfaceRecomposition == sl::Boolean::eTrue;
     }
     return result;
   };
@@ -189,7 +175,6 @@ inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint
     const std::shared_lock upscaling_lock(upscaling::mutex);
     published_frame = frame_generation::state.published_frame;
     hudless = frame_generation::state.hudless;
-    ui_color_alpha = frame_generation::state.ui_color_alpha;
     ui_alpha = frame_generation::state.ui_alpha;
     back_buffer_width = frame_generation::state.width;
     back_buffer_height = frame_generation::state.height;
@@ -198,16 +183,15 @@ inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint
     if (upscaling::frame_inputs) frame = *upscaling::frame_inputs;
   }
 
-  const bool base_usable = frame.has_value()
-                           && frame->camera.camera_matrices_valid
-                           && frame->camera.projection_valid
-                           && frame->camera.camera.valid
-                           && published_frame == current_frame
-                           && hudless.handle != 0u
-                           && frame->depth.handle != 0u
-                           && frame->motion.handle != 0u;
-  const bool ui_usable = (ui_mask_mode == 2u ? ui_color_alpha.handle != 0u : ui_alpha.handle != 0u);
-  const bool usable = base_usable && ui_usable;
+  const bool usable = frame.has_value()
+                      && frame->camera.camera_matrices_valid
+                      && frame->camera.projection_valid
+                      && frame->camera.camera.valid
+                      && published_frame == current_frame
+                      && hudless.handle != 0u
+                      && ui_alpha.handle != 0u
+                      && frame->depth.handle != 0u
+                      && frame->motion.handle != 0u;
 
   const auto fail = [&](const char* step, sl::Result result) {
     if (!state.logged_present_failure) {
@@ -266,8 +250,7 @@ inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint
     }
   }
 
-  const bool mask_view_on = options::dlss_ui_mask_view != 0.f;
-  if (usable && !mask_view_on) {
+  if (usable) {
     if (streamline::state.constants_frame != current_frame) {
       const auto result = renodx::utils::dlss::owned_streamline::SetFrameConstants(
           streamline::state.api, *state.token, sl::ViewportHandle(0u), frame->camera);
@@ -276,20 +259,9 @@ inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint
         return;
       }
     }
-    if (state.tags_active && state.tagged_mode != ui_mask_mode) {
-      const auto result = withdraw_tags();
-      if (result != sl::Result::eOk) {
-        fail("ClearFrameTags", result);
-        return;
-      }
-      state.tags_active = false;
-    }
     constexpr uint32_t shader_resource_state = static_cast<uint32_t>(
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     using renodx::utils::dlss::owned_streamline::FrameResource;
-    const resource ui_resource = (ui_mask_mode == 2u ? ui_color_alpha : ui_alpha);
-    const sl::BufferType ui_type =
-        (ui_mask_mode == 2u ? sl::kBufferTypeUIColorAndAlpha : sl::kBufferTypeUIAlpha);
     const std::array<FrameResource, 4> resources = {
         FrameResource{
             .native = reinterpret_cast<void*>(frame->depth.handle),
@@ -313,9 +285,9 @@ inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint
             .width = back_buffer_width,
             .height = back_buffer_height},
         FrameResource{
-            .native = reinterpret_cast<void*>(ui_resource.handle),
+            .native = reinterpret_cast<void*>(ui_alpha.handle),
             .state = shader_resource_state,
-            .type = ui_type,
+            .type = sl::kBufferTypeUIAlpha,
             .lifecycle = sl::ResourceLifecycle::eValidUntilPresent,
             .width = back_buffer_width,
             .height = back_buffer_height},
@@ -327,20 +299,12 @@ inline void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint
       return;
     }
     state.tags_active = true;
-    state.tagged_mode = ui_mask_mode;
     const auto options_result = apply_options(true);
     if (options_result != sl::Result::eOk) {
       fail("slDLSSGSetOptions", options_result);
       return;
     }
   } else {
-    if (mask_view_on) {
-      const auto options_result = apply_options(false);
-      if (options_result != sl::Result::eOk) {
-        fail("slDLSSGSetOptions", options_result);
-        return;
-      }
-    }
     if (state.tags_active) {
       const auto result = withdraw_tags();
       if (result != sl::Result::eOk) {
@@ -485,9 +449,6 @@ inline void OnDestroyDevice(device* dev) {
   state.mvec_format = 0u;
   state.depth_format = 0u;
   state.hudless_format = 0u;
-  state.ui_format = 0u;
-  state.ui_recomposition = false;
-  state.tagged_mode = UINT32_MAX;
   state.frames_to_generate_max = 0u;
   state.logged_present_failure = false;
   state.logged_present_end_failure = false;

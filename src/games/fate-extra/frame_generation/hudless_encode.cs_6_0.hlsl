@@ -14,9 +14,7 @@ cbuffer EncodeParameters : register(b0) {
 };
 
 Texture2D<float4> hudless_capture : register(t0);
-Texture2D<float4> final_capture : register(t1);
 RWTexture2D<float4> hudless_output : register(u0);
-RWTexture2D<float4> ui_color_alpha_output : register(u1);
 
 float3 ApplyGammaCorrection(float3 color) {
   if (gamma_correction == 0u) return color;
@@ -68,13 +66,9 @@ float3 Encode(float3 color) {
 [numthreads(8, 8, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID) {
   uint width, height;
-  ui_color_alpha_output.GetDimensions(width, height);
+  hudless_output.GetDimensions(width, height);
   if (any(dispatch_id.xy >= uint2(width, height))) return;
 
   const float4 hudless = hudless_capture.Load(int3(dispatch_id.xy, 0));
-  const float4 final = final_capture.Load(int3(dispatch_id.xy, 0));
   hudless_output[dispatch_id.xy] = float4(Encode(hudless.rgb), 1.f);
-  ui_color_alpha_output[dispatch_id.xy] = any(abs(final.rgb - hudless.rgb) > (1.f / 512.f))
-                                              ? float4(Encode(final.rgb), 1.f)
-                                              : float4(0.f, 0.f, 0.f, 0.f);
 }
