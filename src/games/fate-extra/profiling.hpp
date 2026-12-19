@@ -52,14 +52,10 @@ struct FrameStats {
   uint64_t material_updates_check_failed = 0u;
   double material_update_ms = 0.0;
   double material_update_check_ms = 0.0;
-  uint64_t buffer_renames = 0u;
-  uint64_t buffer_rename_views = 0u;
-  uint64_t buffer_rename_views_same = 0u;
-  uint64_t buffer_rename_views_different = 0u;
-  uint64_t buffer_rename_views_recreated = 0u;
-  uint64_t buffer_rename_views_first = 0u;
-  uint64_t buffer_rename_views_changed = 0u;
-  double buffer_rename_ms = 0.0;
+  uint64_t buffer_view_updates = 0u;
+  uint64_t buffer_view_updates_fast = 0u;
+  uint64_t buffer_view_updates_check_failed = 0u;
+  double buffer_view_update_ms = 0.0;
 };
 
 struct FrameStatsState {
@@ -660,14 +656,10 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
   TracyPlot("Material updates check failed", static_cast<int64_t>(snapshot.material_updates_check_failed));
   TracyPlot("Material update ms", snapshot.material_update_ms);
   TracyPlot("Material update check ms", snapshot.material_update_check_ms);
-  TracyPlot("Buffer renames", static_cast<int64_t>(snapshot.buffer_renames));
-  TracyPlot("Buffer rename views", static_cast<int64_t>(snapshot.buffer_rename_views));
-  TracyPlot("Buffer rename views same", static_cast<int64_t>(snapshot.buffer_rename_views_same));
-  TracyPlot("Buffer rename views different", static_cast<int64_t>(snapshot.buffer_rename_views_different));
-  TracyPlot("Buffer rename views recreated", static_cast<int64_t>(snapshot.buffer_rename_views_recreated));
-  TracyPlot("Buffer rename views first", static_cast<int64_t>(snapshot.buffer_rename_views_first));
-  TracyPlot("Buffer rename views changed", static_cast<int64_t>(snapshot.buffer_rename_views_changed));
-  TracyPlot("Buffer rename ms", snapshot.buffer_rename_ms);
+  TracyPlot("Buffer view updates", static_cast<int64_t>(snapshot.buffer_view_updates));
+  TracyPlot("Buffer view updates fast", static_cast<int64_t>(snapshot.buffer_view_updates_fast));
+  TracyPlot("Buffer view updates check failed", static_cast<int64_t>(snapshot.buffer_view_updates_check_failed));
+  TracyPlot("Buffer view update ms", snapshot.buffer_view_update_ms);
   if (plot_gpu) {
     TracyPlot("GPU busy ms", gpu_busy_ms);
     TracyPlot("GPU span ms", gpu_span_ms);
