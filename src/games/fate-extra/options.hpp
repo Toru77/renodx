@@ -16,8 +16,17 @@ enum class FrameGeneration : uint8_t {
   DLSS,
 };
 
+enum class InternalResolution : uint8_t {
+  GAME,
+  NATIVE,
+  QUALITY,
+  BALANCED,
+  PERFORMANCE,
+};
+
 inline float upscaler = static_cast<float>(Upscaler::TAAU);
 inline float dlss_preset = 0.f;
+inline float internal_resolution = static_cast<float>(InternalResolution::GAME);
 inline float frame_generation = static_cast<float>(FrameGeneration::OFF);
 inline float startup_frame_generation = static_cast<float>(FrameGeneration::OFF);
 inline float dlss_frame_multiplier = 2.f;

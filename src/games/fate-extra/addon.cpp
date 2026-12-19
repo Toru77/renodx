@@ -18,6 +18,7 @@
 #include "../../utils/state.hpp"
 #include "./options.hpp"
 #include "./presentation.hpp"
+#include "./render_scale.hpp"
 #include "./streamline.hpp"
 #include "./upscaling/upscaling.hpp"
 #include "./frame_generation/inputs.hpp"
@@ -43,7 +44,7 @@ renodx::utils::settings::Settings settings = {
         .can_reset = true,
         .label = "Upscaler",
         .section = "Upscaling",
-        .tooltip = "Replaces Unreal's temporal upsampling. Requires r.TemporalAA.Upsampling=1 in Engine.ini.",
+        .tooltip = "Replaces Unreal's temporal upsampling.",
         .labels = {"TAAU (UE)", "FSR", "DLSS"},
     },
     new renodx::utils::settings::Setting{
@@ -56,6 +57,17 @@ renodx::utils::settings::Settings settings = {
         .section = "Upscaling",
         .labels = {"Default", "E", "F", "K", "L", "M"},
         .is_visible = []() { return options::upscaler == static_cast<float>(options::Upscaler::DLSS); },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "InternalResolution",
+        .binding = &options::internal_resolution,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Internal Resolution",
+        .section = "Upscaling",
+        .labels = {"Game Setting", "Native (100%)", "Quality (67%)", "Balanced (58%)", "Performance (50%)"},
+        .is_visible = []() { return fate_extra::render_scale::state.installed; },
     },
     new renodx::utils::settings::Setting{
         .key = "FrameGeneration",
@@ -99,11 +111,13 @@ renodx::utils::settings::Settings settings = {
         .value_type = renodx::utils::settings::SettingValueType::BULLET,
         .label = "Add r.TemporalAA.Upsampling=1 to Engine.ini.",
         .section = "Setup",
+        .is_visible = []() { return !fate_extra::render_scale::state.installed || fate_extra::render_scale::state.temporal_aa_upsampling == nullptr; },
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BULLET,
-        .label = "Set the internal resolution in the game options or Engine.ini.",
+        .label = "Set the internal resolution in the game options.",
         .section = "Setup",
+        .is_visible = []() { return !fate_extra::render_scale::state.installed; },
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BULLET,
@@ -169,6 +183,7 @@ renodx::utils::settings::Settings settings = {
 
 void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("Upscaler", 0.f);
+  renodx::utils::settings::UpdateSetting("InternalResolution", 0.f);
   renodx::utils::settings::UpdateSetting("FrameGeneration", 0.f);
 }
 
@@ -204,6 +219,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::state::use_snapshot = true;
       renodx::utils::descriptor::trace_descriptor_tables = true;
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::presentation::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::render_scale::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_swapchain>(fate_extra::frame_generation::OnInitSwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_generation::fsrfg::OnDestroySwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_generation::OnDestroySwapchain);
@@ -222,9 +238,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::fsrfg::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::presentation::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::render_scale::OnDestroyDevice);
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::presentation::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::render_scale::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(fate_extra::frame_generation::OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_generation::fsrfg::OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_generation::OnDestroySwapchain);
@@ -243,6 +261,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::frame_generation::fsrfg::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::presentation::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::render_scale::OnDestroyDevice);
       fate_extra::frame_generation::OnDestroyDevice(nullptr);
       fate_extra::upscaling::Destroy(nullptr);
       reshade::unregister_addon(h_module);

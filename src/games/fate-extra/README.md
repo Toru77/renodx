@@ -2,17 +2,9 @@
 
 This addon replaces Unreal's temporal upsampling with FSR or DLSS and adds FSR or DLSS frame generation. HDR is not part of this addon; use `renodx-ue-extended` for HDR. Currently targets the demo (Steam app 4379410).
 
-## Engine.ini
+## Setup
 
-Edit `%LOCALAPPDATA%\typemoon\Fate EXTRA Record Demo\Saved\Config\WindowsNoEditor\Engine.ini`:
-
-```ini
-[SystemSettings]
-r.TemporalAA.Upsampling=1
-r.ScreenPercentage=67
-```
-
-`r.ScreenPercentage` sets the render resolution; `r.TemporalAA.Upsampling=1` is required for every upscaler option. Select TAA in the game's graphics options, because the addon replaces its upsampling pass.
+Select TAA in the game's graphics options, because the addon replaces its upsampling pass. Choose the render scale with **Internal Resolution** in the overlay; no Engine.ini edit is needed. If a game update breaks the automatic setup, the **Setup** section shows the manual Engine.ini steps instead.
 
 ## Runtime files
 
@@ -32,7 +24,7 @@ Anti-ghosting is built in and always on with FSR and DLSS, with no settings.
 
 ## Manual verification
 
-Build with `cmake --build --preset ninja-x64-release --target fate-extra` after `vcvars64` and `cmake --preset ninja-x64`, and confirm `renodx-fate-extra.addon64` is produced. Link it into `Record\Binaries\Win64` next to `renodx-ue-extended.addon64` and launch the game. Confirm `ReShade.log` lists both add-ons and the overlay shows the four settings in Upscaling and Frame Generation, plus Setup, Required Files (collapsed by default) and About, with DLSS Preset visible only when Upscaler is DLSS and Frame Multiplier hidden. Selecting a different Frame Generation mode than at startup shows the red `Needs Game Restart.` line; switching to Off or back to the startup mode hides it.
+Build with `cmake --build --preset ninja-x64-release --target fate-extra` after `vcvars64` and `cmake --preset ninja-x64`, and confirm `renodx-fate-extra.addon64` is produced. Link it into `Record\Binaries\Win64` next to `renodx-ue-extended.addon64` and launch the game. Confirm `ReShade.log` lists both add-ons and the overlay shows the five settings in Upscaling and Frame Generation, plus Setup, Required Files (collapsed by default) and About, with Internal Resolution visible, DLSS Preset visible only when Upscaler is DLSS and Frame Multiplier hidden. Selecting a different Frame Generation mode than at startup shows the red `Needs Game Restart.` line; switching to Off or back to the startup mode hides it.
 
 With Upscaler = FSR, the image is upscaled with the HUD and post-processing intact.
 
