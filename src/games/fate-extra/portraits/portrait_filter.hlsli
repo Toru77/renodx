@@ -28,29 +28,30 @@ cbuffer cb2 : register(b2) {
 }
 
 float4 SamplePortrait(float2 uv) {
-  // Tent filter reaching one output pixel in each direction, averaged in gamma space so thin dark lines keep their weight.
-  static const float RADIUS = 1.f;
   float2 size;
   portrait_texture.GetDimensions(size.x, size.y);
   const float2 uv_dx = ddx(uv);
   const float2 uv_dy = ddy(uv);
   const float footprint = max(length(uv_dx * size), length(uv_dy * size));
-  const int count = (int)clamp(ceil(footprint * 2.f * RADIUS) + 1.f, 4.f, 8.f);
-
-  float4 sum = 0.f;
-  float total = 0.f;
-  for (int y = 0; y < count; ++y) {
-    for (int x = 0; x < count; ++x) {
-      const float2 offset = ((float2(x, y) + 0.5f) / count * 2.f - 1.f) * RADIUS;
-      const float2 tent = 1.f - abs(offset) / RADIUS;
-      const float weight = tent.x * tent.y;
-      const float4 art = portrait_texture.SampleLevel(portrait_sampler, uv + uv_dx * offset.x + uv_dy * offset.y, 0.f);
-      sum += float4(pow(max(art.rgb, 0.f), 1.f / 2.2f) * art.a, art.a) * weight;
-      total += weight;
+  const int count = (int)clamp(ceil(footprint - 0.25f), 1.f, 4.f);
+  float4 result = 0.f;
+  if (count == 1) {
+    result = portrait_texture.SampleLevel(portrait_sampler, uv, 0.f);
+  } else {
+    float4 sum = 0.f;
+    for (int y = 0; y < count; ++y) {
+      for (int x = 0; x < count; ++x) {
+        const float2 offset = (float2(x, y) + 0.5f) / count - 0.5f;
+        const float4 art = portrait_texture.SampleLevel(portrait_sampler, uv + uv_dx * offset.x + uv_dy * offset.y, 0.f);
+        sum += float4(sqrt(max(art.rgb, 0.f)) * art.a, art.a);
+      }
+    }
+    if (sum.a > 0.f) {
+      const float3 straight = max(sum.rgb / sum.a, 0.f);
+      result = float4(straight * straight, sum.a / float(count * count));
     }
   }
-  if (sum.a <= 0.f) return 0.f;
-  return float4(pow(max(sum.rgb / sum.a, 0.f), 2.2f), sum.a / total);
+  return result;
 }
 
 void main(

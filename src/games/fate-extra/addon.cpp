@@ -114,7 +114,7 @@ renodx::utils::settings::Settings settings = {
         .can_reset = true,
         .label = "Smooth Portraits",
         .section = "Upscaling",
-        .tooltip = "Draws dialogue portraits at higher resolution and smooths their edges. Uses about 64 MB of video memory at 2x and 145 MB at 3x at the usual portrait size.",
+        .tooltip = "Draws dialogue portraits at higher resolution and smooths their edges. Uses about 32 MB of video memory at 2x and 73 MB at 3x at the usual portrait size.",
         .labels = {"Off", "2x", "3x"},
     },
     new renodx::utils::settings::Setting{

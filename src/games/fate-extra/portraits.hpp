@@ -3,12 +3,19 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <format>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <embed/0x703E1A8A.h>
@@ -22,6 +29,7 @@
 
 #include "../../utils/log.hpp"
 #include "../../utils/pipeline.hpp"
+#include "../../utils/settings.hpp"
 #include "../../utils/shader.hpp"
 #include "../../utils/state.hpp"
 #include "./options.hpp"
@@ -33,6 +41,7 @@ using namespace reshade::api;
 inline constexpr uint32_t PORTRAIT_SHADER_HASH = 0x703E1A8Au;
 inline constexpr uint32_t MAX_TARGET_SIZE = 16384u;
 inline constexpr float ASPECT_TOLERANCE = 0.02f;
+inline constexpr const char* SAVED_SIZE_KEY = "SmoothPortraitsSize";
 
 struct __declspec(uuid("f3a4d9c6-5b2e-4c7a-9e81-6d2f1a0b4c3e")) CommandListState {
   uint32_t render_pass_depth = 0u;
@@ -83,6 +92,7 @@ struct ReplacementPipeline {
   uint64_t generation = 0u;
   uint32_t scale = 0u;
   pipeline pipeline = {};
+  bool failed = false;
 };
 
 struct State {
@@ -103,8 +113,32 @@ struct State {
   uint32_t swapchain_width = 0u;
   uint32_t swapchain_height = 0u;
   uint64_t next_target_id = 1u;
+  bool composite_layout_failed = false;
+  bool composite_pipeline_failed = false;
+  bool fence_failed = false;
+  std::vector<std::pair<uint32_t, uint32_t>> failed_targets;
+  double saved_width = 0.0;
+  double saved_height = 0.0;
+  bool saved_valid = false;
+  double drawn_width = 0.0;
+  double drawn_height = 0.0;
+  bool drawn_valid = false;
+  bool save_pending = false;
+  uint32_t observed_scale = 0u;
+  uint32_t prepare_scale = 0u;
+  uint32_t prepare_target_width = 0u;
+  uint32_t prepare_target_height = 0u;
+  bool prepare_requested = false;
+  bool worker_stop = false;
+  std::condition_variable_any worker_signal;
+  std::thread worker;
 };
 inline State state;
+
+inline uint32_t SelectedScale() {
+  const float setting = options::smooth_portraits;
+  return (setting == 1.f ? 2u : (setting == 2.f ? 3u : 0u));
+}
 
 inline void DestroyTarget(device* dev, Target& target) {
   if (dev != nullptr) {
@@ -137,32 +171,450 @@ inline void ReleaseTargetRef(uint64_t id, bool submitted) {
   }
 }
 
-inline void Destroy(device* source) {
-  std::unique_lock lock(state.mutex);
-  if (source != nullptr && source != state.owner) {
-    std::vector<PipelineSource> removed_sources;
-    for (auto it = state.sources.begin(); it != state.sources.end();) {
-      if (it->owner == source) {
-        removed_sources.push_back(std::move(*it));
-        it = state.sources.erase(it);
-      } else {
-        ++it;
+inline void PrepareWorkerMain() {
+  for (;;) {
+    device* job_owner = nullptr;
+    uint32_t job_scale = 0u;
+    uint32_t job_target_width = 0u;
+    uint32_t job_target_height = 0u;
+    std::vector<PipelineSource> job_sources;
+    {
+      std::unique_lock lock(state.mutex);
+      state.worker_signal.wait(lock, [] { return state.worker_stop || state.prepare_requested; });
+      if (state.worker_stop) return;
+      state.prepare_requested = false;
+      job_owner = state.owner;
+      job_scale = state.prepare_scale;
+      job_target_width = state.prepare_target_width;
+      job_target_height = state.prepare_target_height;
+      for (const auto& source : state.sources) {
+        if (source.owner == job_owner) job_sources.push_back(source);
       }
     }
-    if (state.chain_device == source) {
-      state.chain = nullptr;
-      state.chain_device = nullptr;
-      state.swapchain_width = 0u;
-      state.swapchain_height = 0u;
+    if (job_owner == nullptr || job_scale == 0u) continue;
+    {
+      std::shared_lock lock(state.mutex);
+      if (state.composite_layout_failed || state.composite_pipeline_failed || state.fence_failed) continue;
     }
-    lock.unlock();
-    for (const auto& entry : removed_sources) {
-      if (entry.subobjects != nullptr) {
-        renodx::utils::pipeline::DestroyPipelineSubobjects(entry.subobjects, entry.subobject_count);
+#ifdef FATE_EXTRA_TRACY
+    ZoneScopedN("Prepare smooth portrait");
+    std::string created;
+    const auto note_created = [&created](const std::string& text) {
+      if (!created.empty()) created += ", ";
+      created += text;
+    };
+#endif
+    device* const dev = job_owner;
+    bool composite_ok = true;
+
+    {
+      bool need = false;
+      {
+        std::shared_lock lock(state.mutex);
+        need = state.owner == dev && state.composite_layout.handle == 0u && !state.composite_layout_failed;
+      }
+      if (need) {
+        const descriptor_range range = {
+            .count = 1u,
+            .visibility = shader_stage::pixel,
+            .type = descriptor_type::texture_shader_resource_view,
+        };
+        const sampler_desc point_clamp = {
+            .filter = filter_mode::min_mag_mip_point,
+            .address_u = texture_address_mode::clamp,
+            .address_v = texture_address_mode::clamp,
+            .address_w = texture_address_mode::clamp,
+        };
+        descriptor_range_with_static_samplers sampler_range = {};
+        sampler_range.count = 1u;
+        sampler_range.visibility = shader_stage::pixel;
+        sampler_range.type = descriptor_type::sampler;
+        sampler_range.static_samplers = &point_clamp;
+        const std::array<pipeline_layout_param, 3> params = {
+            pipeline_layout_param(1u, &range),
+            pipeline_layout_param(constant_range{
+                .dx_register_index = 0u,
+                .dx_register_space = 0u,
+                .count = 1u,
+                .visibility = shader_stage::pixel,
+            }),
+            pipeline_layout_param(1u, &sampler_range),
+        };
+        pipeline_layout created_layout = {};
+        const bool created = dev->create_pipeline_layout(static_cast<uint32_t>(params.size()), params.data(), &created_layout)
+                             && created_layout.handle != 0u;
+        bool failed = false;
+        bool discard = false;
+        {
+          std::unique_lock lock(state.mutex);
+          if (state.owner == dev) {
+            if (created) {
+              if (state.composite_layout.handle == 0u) {
+                state.composite_layout = created_layout;
+              } else {
+                discard = true;
+              }
+            } else if (state.composite_layout.handle == 0u) {
+              state.composite_layout_failed = true;
+              failed = true;
+            }
+          } else {
+            discard = true;
+          }
+        }
+        if (failed) {
+          renodx::utils::log::e("fate-extra portraits: composite layout creation failed.");
+        }
+        if (discard && created_layout.handle != 0u) dev->destroy_pipeline_layout(created_layout);
+        if (!created) composite_ok = false;
+#ifdef FATE_EXTRA_TRACY
+        if (created && !discard) note_created("composite layout");
+#endif
       }
     }
-    return;
+
+    if (composite_ok) {
+      bool need = false;
+      pipeline_layout layout = {};
+      {
+        std::shared_lock lock(state.mutex);
+        if (state.owner == dev && state.composite_layout.handle != 0u
+            && state.composite_pipeline.handle == 0u && !state.composite_pipeline_failed) {
+          layout = state.composite_layout;
+          need = true;
+        }
+      }
+      if (need) {
+        format target_format = format::r16g16b16a16_float;
+        shader_desc vs = {.code = __portrait_composite_vs.data(), .code_size = __portrait_composite_vs.size()};
+        shader_desc ps = {.code = __portrait_composite_ps.data(), .code_size = __portrait_composite_ps.size()};
+        blend_desc blend = {};
+        blend.blend_enable[0] = true;
+        blend.source_color_blend_factor[0] = blend_factor::one;
+        blend.dest_color_blend_factor[0] = blend_factor::one_minus_source_alpha;
+        blend.color_blend_op[0] = blend_op::add;
+        blend.source_alpha_blend_factor[0] = blend_factor::zero;
+        blend.dest_alpha_blend_factor[0] = blend_factor::one_minus_source_alpha;
+        blend.alpha_blend_op[0] = blend_op::add;
+        rasterizer_desc raster = {};
+        raster.cull_mode = cull_mode::none;
+        raster.scissor_enable = true;
+        raster.depth_clip_enable = false;
+        depth_stencil_desc depth = {};
+        depth.depth_enable = false;
+        depth.depth_write_mask = false;
+        depth.depth_func = compare_op::always;
+        depth.stencil_enable = false;
+        primitive_topology topology = primitive_topology::triangle_list;
+        uint32_t vertex_count = 3u;
+        const std::array<pipeline_subobject, 8> subobjects = {{
+            {.type = pipeline_subobject_type::vertex_shader, .count = 1u, .data = &vs},
+            {.type = pipeline_subobject_type::pixel_shader, .count = 1u, .data = &ps},
+            {.type = pipeline_subobject_type::render_target_formats, .count = 1u, .data = &target_format},
+            {.type = pipeline_subobject_type::max_vertex_count, .count = 1u, .data = &vertex_count},
+            {.type = pipeline_subobject_type::primitive_topology, .count = 1u, .data = &topology},
+            {.type = pipeline_subobject_type::blend_state, .count = 1u, .data = &blend},
+            {.type = pipeline_subobject_type::rasterizer_state, .count = 1u, .data = &raster},
+            {.type = pipeline_subobject_type::depth_stencil_state, .count = 1u, .data = &depth},
+        }};
+        pipeline created_pipeline = {};
+        const bool created = dev->create_pipeline(layout, static_cast<uint32_t>(subobjects.size()), subobjects.data(), &created_pipeline)
+                             && created_pipeline.handle != 0u;
+        bool failed = false;
+        bool discard = false;
+        {
+          std::unique_lock lock(state.mutex);
+          if (state.owner == dev) {
+            if (created) {
+              if (state.composite_pipeline.handle == 0u) {
+                state.composite_pipeline = created_pipeline;
+              } else {
+                discard = true;
+              }
+            } else if (state.composite_pipeline.handle == 0u) {
+              state.composite_pipeline_failed = true;
+              failed = true;
+            }
+          } else {
+            discard = true;
+          }
+        }
+        if (failed) {
+          renodx::utils::log::e("fate-extra portraits: composite pipeline creation failed.");
+        }
+        if (discard && created_pipeline.handle != 0u) dev->destroy_pipeline(created_pipeline);
+        if (!created) composite_ok = false;
+#ifdef FATE_EXTRA_TRACY
+        if (created && !discard) note_created("composite pipeline");
+#endif
+      }
+    }
+
+    if (composite_ok) {
+      bool need = false;
+      {
+        std::shared_lock lock(state.mutex);
+        need = state.owner == dev && state.completion.handle == 0u && !state.fence_failed;
+      }
+      if (need) {
+        fence created_fence = {};
+        const bool created = dev->create_fence(0u, fence_flags::none, &created_fence) && created_fence.handle != 0u;
+        bool failed = false;
+        bool discard = false;
+        {
+          std::unique_lock lock(state.mutex);
+          if (state.owner == dev) {
+            if (created) {
+              if (state.completion.handle == 0u) {
+                state.completion = created_fence;
+              } else {
+                discard = true;
+              }
+            } else if (state.completion.handle == 0u) {
+              state.fence_failed = true;
+              failed = true;
+            }
+          } else {
+            discard = true;
+          }
+        }
+        if (failed) {
+          renodx::utils::log::e("fate-extra portraits: fence creation failed.");
+        }
+        if (discard && created_fence.handle != 0u) dev->destroy_fence(created_fence);
+        if (!created) composite_ok = false;
+#ifdef FATE_EXTRA_TRACY
+        if (created && !discard) note_created("fence");
+#endif
+      }
+    }
+
+    if (composite_ok) {
+      for (const auto& source : job_sources) {
+        bool needed = false;
+        {
+          std::shared_lock lock(state.mutex);
+          if (state.owner == dev) {
+            const bool exists = std::ranges::any_of(state.replacements, [&](const ReplacementPipeline& entry) {
+              return entry.owner == dev && entry.original.handle == source.original.handle
+                     && entry.generation == source.generation && entry.scale == job_scale;
+            });
+            needed = !exists;
+          }
+        }
+        if (!needed) continue;
+        auto* subobjects = renodx::utils::pipeline::ClonePipelineSubObjects(source.subobjects, source.subobject_count);
+        if (subobjects == nullptr) {
+          bool failed = false;
+          {
+            std::unique_lock lock(state.mutex);
+            if (state.owner == dev) {
+              state.replacements.push_back({
+                  .owner = dev,
+                  .original = source.original,
+                  .generation = source.generation,
+                  .scale = job_scale,
+                  .pipeline = {},
+                  .failed = true,
+              });
+              failed = true;
+            }
+          }
+          if (failed) renodx::utils::log::e("fate-extra portraits: portrait pipeline clone failed.");
+          continue;
+        }
+        bool valid = source.pixel_index < source.subobject_count
+                     && subobjects[source.pixel_index].type == pipeline_subobject_type::pixel_shader;
+        if (valid) {
+          const auto code = (job_scale == 2u ? __0x703E1A8A : __portrait_3x);
+          renodx::utils::shader::AddShaderReplacement(&subobjects[source.pixel_index], code, dev->get_api());
+          bool format_found = false;
+          bool blend_found = false;
+          for (uint32_t index = 0u; index < source.subobject_count; ++index) {
+            auto& subobject = subobjects[index];
+            if (subobject.type == pipeline_subobject_type::render_target_formats
+                && subobject.count != 0u && subobject.data != nullptr) {
+              static_cast<format*>(subobject.data)[0] = format::r8g8b8a8_unorm_srgb;
+              format_found = true;
+            } else if (subobject.type == pipeline_subobject_type::blend_state
+                       && subobject.count == 1u && subobject.data != nullptr) {
+              auto* blend = static_cast<blend_desc*>(subobject.data);
+              blend->source_alpha_blend_factor[0] = blend_factor::one;
+              blend->dest_alpha_blend_factor[0] = blend_factor::one_minus_source_alpha;
+              blend->alpha_blend_op[0] = blend_op::add;
+              blend_found = true;
+            }
+          }
+          valid = format_found && blend_found;
+        }
+        pipeline created_pipeline = {};
+        if (valid) {
+          valid = dev->create_pipeline(source.layout, source.subobject_count, subobjects, &created_pipeline)
+                  && created_pipeline.handle != 0u;
+        }
+        renodx::utils::pipeline::DestroyPipelineSubobjects(subobjects, source.subobject_count);
+        bool failed = false;
+        bool discard = false;
+        {
+          std::unique_lock lock(state.mutex);
+          if (state.owner == dev) {
+            if (valid) {
+              state.replacements.push_back({
+                  .owner = dev,
+                  .original = source.original,
+                  .generation = source.generation,
+                  .scale = job_scale,
+                  .pipeline = created_pipeline,
+                  .failed = false,
+              });
+            } else {
+              state.replacements.push_back({
+                  .owner = dev,
+                  .original = source.original,
+                  .generation = source.generation,
+                  .scale = job_scale,
+                  .pipeline = {},
+                  .failed = true,
+              });
+              failed = true;
+            }
+          } else {
+            discard = true;
+          }
+        }
+        if (failed) renodx::utils::log::e("fate-extra portraits: portrait pipeline creation failed.");
+        if (discard && created_pipeline.handle != 0u) dev->destroy_pipeline(created_pipeline);
+#ifdef FATE_EXTRA_TRACY
+        if (valid && !discard) note_created(std::format("replacement pipeline {}x", job_scale));
+#endif
+      }
+
+      if (job_target_width != 0u && job_target_height != 0u) {
+        bool need = false;
+        pipeline_layout layout = {};
+        {
+          std::shared_lock lock(state.mutex);
+          if (state.owner == dev) {
+            const auto failed_it = std::ranges::find(state.failed_targets, std::pair{job_target_width, job_target_height});
+            need = failed_it == state.failed_targets.end()
+                   && (state.target.texture.handle == 0u || state.target.width != job_target_width
+                       || state.target.height != job_target_height);
+            layout = state.composite_layout;
+          }
+        }
+        if (need && layout.handle != 0u) {
+          Target new_target = {};
+          new_target.width = job_target_width;
+          new_target.height = job_target_height;
+          const resource_desc desc(
+              job_target_width, job_target_height, 1u, 1u, format::r8g8b8a8_unorm_srgb, 1u, memory_heap::gpu_only,
+              resource_usage::render_target | resource_usage::shader_resource);
+          bool created = dev->create_resource(desc, nullptr, resource_usage::shader_resource, &new_target.texture);
+          if (created) {
+            created = dev->create_resource_view(
+                new_target.texture, resource_usage::render_target,
+                resource_view_desc(format::r8g8b8a8_unorm_srgb), &new_target.rtv);
+          }
+          if (created) {
+            created = dev->create_resource_view(
+                new_target.texture, resource_usage::shader_resource,
+                resource_view_desc(format::r8g8b8a8_unorm_srgb), &new_target.srv);
+          }
+          if (created) {
+            created = dev->allocate_descriptor_table(layout, 0u, &new_target.table);
+          }
+          if (created) {
+            const resource_view srv = new_target.srv;
+            dev->update_descriptors({
+                .table = new_target.table,
+                .count = 1u,
+                .type = descriptor_type::texture_shader_resource_view,
+                .descriptors = &srv,
+            });
+          }
+          if (!created) {
+            DestroyTarget(dev, new_target);
+            bool failed = false;
+            {
+              std::unique_lock lock(state.mutex);
+              if (state.owner == dev
+                  && std::ranges::find(state.failed_targets, std::pair{job_target_width, job_target_height})
+                         == state.failed_targets.end()) {
+                state.failed_targets.emplace_back(job_target_width, job_target_height);
+                failed = true;
+              }
+            }
+            if (failed) renodx::utils::log::e("fate-extra portraits: portrait target creation failed.");
+          } else {
+            bool published = false;
+            {
+              std::unique_lock lock(state.mutex);
+              if (state.owner == dev && state.prepare_scale != 0u
+                  && state.prepare_target_width == job_target_width && state.prepare_target_height == job_target_height) {
+                new_target.id = state.next_target_id++;
+                if (state.target.texture.handle != 0u) {
+                  state.retired.push_back({
+                      .target = state.target,
+                      .required_present = state.present_count + 1u,
+                  });
+                }
+                state.target = new_target;
+                published = true;
+              }
+            }
+            if (!published) DestroyTarget(dev, new_target);
+#ifdef FATE_EXTRA_TRACY
+            if (published) note_created(std::format("target {}x{}", job_target_width, job_target_height));
+#endif
+          }
+        }
+      }
+    }
+#ifdef FATE_EXTRA_TRACY
+    if (TracyIsConnected) {
+      const std::string text = created.empty() ? std::string("nothing") : created;
+      ZoneText(text.data(), text.size());
+    }
+#endif
   }
+}
+
+inline void Destroy(device* source) {
+  std::thread worker;
+  {
+    std::unique_lock lock(state.mutex);
+    if (source != nullptr && source != state.owner) {
+      std::vector<PipelineSource> removed_sources;
+      for (auto it = state.sources.begin(); it != state.sources.end();) {
+        if (it->owner == source) {
+          removed_sources.push_back(std::move(*it));
+          it = state.sources.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      if (state.chain_device == source) {
+        state.chain = nullptr;
+        state.chain_device = nullptr;
+        state.swapchain_width = 0u;
+        state.swapchain_height = 0u;
+      }
+      lock.unlock();
+      for (const auto& entry : removed_sources) {
+        if (entry.subobjects != nullptr) {
+          renodx::utils::pipeline::DestroyPipelineSubobjects(entry.subobjects, entry.subobject_count);
+        }
+      }
+      return;
+    }
+    state.worker_stop = true;
+    state.prepare_requested = false;
+    worker = std::move(state.worker);
+  }
+  state.worker_signal.notify_all();
+  if (worker.joinable()) worker.join();
+
+  std::unique_lock lock(state.mutex);
   device* dev = state.owner != nullptr ? state.owner : source;
   state.owner = nullptr;
   state.chain = nullptr;
@@ -177,6 +629,17 @@ inline void Destroy(device* source) {
   state.fence_value = 0u;
   state.present_count = 0u;
   state.next_target_id = 1u;
+  state.composite_layout_failed = false;
+  state.composite_pipeline_failed = false;
+  state.fence_failed = false;
+  state.failed_targets.clear();
+  state.drawn_valid = false;
+  state.save_pending = false;
+  state.observed_scale = 0u;
+  state.prepare_scale = 0u;
+  state.prepare_target_width = 0u;
+  state.prepare_target_height = 0u;
+  state.worker_stop = false;
   auto target = state.target;
   state.target = {};
   auto retired = std::move(state.retired);
@@ -213,6 +676,19 @@ inline void Destroy(device* source) {
   }
 }
 
+inline void Detach() {
+  std::thread worker;
+  {
+    std::unique_lock lock(state.mutex);
+    state.worker_stop = true;
+    state.prepare_requested = false;
+    worker = std::move(state.worker);
+  }
+  state.worker_signal.notify_all();
+  // The loader lock is held during DLL_PROCESS_DETACH, so never join a thread here.
+  if (worker.joinable()) worker.detach();
+}
+
 inline void OnDestroyQueue(command_queue* queue) {
   if (queue == nullptr) return;
   {
@@ -238,41 +714,121 @@ inline void OnExecute(command_queue* queue, command_list* list) {
 
 inline void OnPresent(command_queue* queue, swapchain*, const rect*, const rect*, uint32_t, const rect*) {
   if (queue == nullptr) return;
+  auto* dev = queue->get_device();
+  if (dev == nullptr || dev->get_api() != device_api::d3d12) return;
   std::vector<RetiredTarget> destroyed;
-  std::unique_lock lock(state.mutex);
-  if (state.owner == nullptr || queue->get_device() != state.owner) return;
-  state.queue = queue;
-  ++state.present_count;
-  if (state.retired.empty()) return;
+  bool notify = false;
+  bool config_update = false;
+  double saved_width = 0.0;
+  double saved_height = 0.0;
+  {
+    std::unique_lock lock(state.mutex);
+    if (state.owner == nullptr) {
+      state.owner = dev;
+    } else if (state.owner != dev) {
+      return;
+    }
+    state.queue = queue;
+    ++state.present_count;
 
-  auto* dev = state.owner;
-  bool signaled = false;
-  if (state.completion.handle != 0u) {
-    if (queue->signal(state.completion, state.present_count)) {
-      state.fence_value = state.present_count;
-      signaled = true;
-    } else {
-      static bool logged_signal = false;
-      if (!logged_signal) {
-        logged_signal = true;
-        renodx::utils::log::e("fate-extra portraits: could not retire portrait targets on the presentation queue.");
+    if (state.save_pending) {
+      state.save_pending = false;
+      if (state.drawn_valid
+          && (state.drawn_width != state.saved_width || state.drawn_height != state.saved_height)) {
+        state.saved_width = state.drawn_width;
+        state.saved_height = state.drawn_height;
+        state.saved_valid = true;
+        config_update = true;
+        saved_width = state.saved_width;
+        saved_height = state.saved_height;
       }
     }
-  }
-  if (signaled) {
-    const auto completed = dev->get_completed_fence_value(state.completion);
-    if (completed != UINT64_MAX) {
-      for (auto it = state.retired.begin(); it != state.retired.end();) {
-        if (it->target.live_refs == 0u && it->required_present <= completed) {
-          destroyed.push_back(*it);
-          it = state.retired.erase(it);
+
+    const uint32_t scale = SelectedScale();
+    if (scale == 0u) {
+      state.observed_scale = 0u;
+      if (state.target.texture.handle != 0u) {
+        state.retired.push_back({
+            .target = state.target,
+            .required_present = state.present_count + 1u,
+        });
+        state.target = {};
+      }
+      state.prepare_requested = false;
+      state.prepare_scale = 0u;
+      state.prepare_target_width = 0u;
+      state.prepare_target_height = 0u;
+    } else if (state.present_count == 1u || scale != state.observed_scale) {
+      state.observed_scale = scale;
+      state.prepare_scale = scale;
+      state.prepare_requested = true;
+      double width = 0.0;
+      double height = 0.0;
+      bool have_size = false;
+      if (state.drawn_valid) {
+        width = state.drawn_width;
+        height = state.drawn_height;
+        have_size = true;
+      } else if (state.saved_valid) {
+        width = state.saved_width;
+        height = state.saved_height;
+        have_size = true;
+      }
+      if (have_size) {
+        const double right = width * static_cast<double>(scale);
+        const double bottom = height * static_cast<double>(scale);
+        if (std::isfinite(right) && std::isfinite(bottom) && right > 0.0 && bottom > 0.0
+            && right <= static_cast<double>(MAX_TARGET_SIZE) && bottom <= static_cast<double>(MAX_TARGET_SIZE)) {
+          state.prepare_target_width = static_cast<uint32_t>(std::ceil(right));
+          state.prepare_target_height = static_cast<uint32_t>(std::ceil(bottom));
         } else {
-          ++it;
+          state.prepare_target_width = 0u;
+          state.prepare_target_height = 0u;
+        }
+      } else {
+        state.prepare_target_width = 0u;
+        state.prepare_target_height = 0u;
+      }
+      if (!state.worker.joinable() && !state.worker_stop) {
+        state.worker = std::thread(PrepareWorkerMain);
+      }
+      notify = true;
+    }
+
+    if (!state.retired.empty()) {
+      bool signaled = false;
+      if (state.completion.handle != 0u) {
+        if (queue->signal(state.completion, state.present_count)) {
+          state.fence_value = state.present_count;
+          signaled = true;
+        } else {
+          static bool logged_signal = false;
+          if (!logged_signal) {
+            logged_signal = true;
+            renodx::utils::log::e("fate-extra portraits: could not retire portrait targets on the presentation queue.");
+          }
+        }
+      }
+      if (signaled) {
+        const auto completed = dev->get_completed_fence_value(state.completion);
+        if (completed != UINT64_MAX) {
+          for (auto it = state.retired.begin(); it != state.retired.end();) {
+            if (it->target.live_refs == 0u && it->required_present <= completed) {
+              destroyed.push_back(*it);
+              it = state.retired.erase(it);
+            } else {
+              ++it;
+            }
+          }
         }
       }
     }
   }
-  lock.unlock();
+  if (notify) state.worker_signal.notify_one();
+  if (config_update) {
+    renodx::utils::settings::WriteGlobalString(
+        SAVED_SIZE_KEY, std::format("{}x{}", saved_width, saved_height));
+  }
   for (auto& retired_target : destroyed) DestroyTarget(dev, retired_target.target);
 }
 
@@ -391,22 +947,40 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
   }
   auto* cloned = renodx::utils::pipeline::ClonePipelineSubObjects(subobjects, subobject_count);
   if (cloned == nullptr) return;
-  std::unique_lock lock(state.mutex);
-  for (const auto& source : state.sources) {
-    if (source.owner == info->device && source.original.handle == info->pipeline.handle && source.generation == info->generation) {
-      renodx::utils::pipeline::DestroyPipelineSubobjects(cloned, subobject_count);
-      return;
+  bool notify = false;
+  {
+    std::unique_lock lock(state.mutex);
+    for (const auto& source : state.sources) {
+      if (source.owner == info->device && source.original.handle == info->pipeline.handle && source.generation == info->generation) {
+        renodx::utils::pipeline::DestroyPipelineSubobjects(cloned, subobject_count);
+        return;
+      }
+    }
+    state.sources.push_back({
+        .owner = info->device,
+        .original = info->pipeline,
+        .generation = info->generation,
+        .layout = info->layout,
+        .subobjects = cloned,
+        .subobject_count = subobject_count,
+        .pixel_index = pixel_index,
+    });
+    if (state.owner == nullptr) state.owner = info->device;
+    const uint32_t scale = SelectedScale();
+    if (state.owner == info->device && scale != 0u) {
+      if (state.prepare_scale != scale) {
+        state.prepare_scale = scale;
+        state.prepare_target_width = 0u;
+        state.prepare_target_height = 0u;
+      }
+      state.prepare_requested = true;
+      if (!state.worker.joinable() && !state.worker_stop) {
+        state.worker = std::thread(PrepareWorkerMain);
+      }
+      notify = true;
     }
   }
-  state.sources.push_back({
-      .owner = info->device,
-      .original = info->pipeline,
-      .generation = info->generation,
-      .layout = info->layout,
-      .subobjects = cloned,
-      .subobject_count = subobject_count,
-      .pixel_index = pixel_index,
-  });
+  if (notify) state.worker_signal.notify_one();
 }
 
 inline bool OnDraw(command_list* list) {
@@ -423,8 +997,7 @@ inline bool OnDraw(command_list* list) {
   list_state->composite_layout = {};
   list_state->scale = 0u;
 
-  const float setting = options::smooth_portraits;
-  const uint32_t scale = (setting == 1.f ? 2u : (setting == 2.f ? 3u : 0u));
+  const uint32_t scale = SelectedScale();
   if (scale == 0u) return true;
 
   auto* dev = list->get_device();
@@ -493,8 +1066,10 @@ inline bool OnDraw(command_list* list) {
     const float swapchain_aspect = static_cast<float>(state.swapchain_width) / static_cast<float>(state.swapchain_height);
     if (std::fabs(viewport_aspect - swapchain_aspect) / swapchain_aspect <= ASPECT_TOLERANCE) return true;
   }
-  const double right = (static_cast<double>(original_viewport.x) + original_viewport.width) * static_cast<double>(scale);
-  const double bottom = (static_cast<double>(original_viewport.y) + original_viewport.height) * static_cast<double>(scale);
+  const double unscaled_right = static_cast<double>(original_viewport.x) + static_cast<double>(original_viewport.width);
+  const double unscaled_bottom = static_cast<double>(original_viewport.y) + static_cast<double>(original_viewport.height);
+  const double right = unscaled_right * static_cast<double>(scale);
+  const double bottom = unscaled_bottom * static_cast<double>(scale);
   if (!std::isfinite(right) || !std::isfinite(bottom) || right <= 0.0 || bottom <= 0.0
       || right > static_cast<double>(MAX_TARGET_SIZE) || bottom > static_cast<double>(MAX_TARGET_SIZE)) {
     static bool logged_size = false;
@@ -528,6 +1103,8 @@ inline bool OnDraw(command_list* list) {
   pipeline_layout composite_layout = {};
   pipeline portrait_pipeline = {};
   pipeline composite_pipeline = {};
+  bool missing = false;
+  bool notify = false;
   {
     std::unique_lock lock(state.mutex);
     if (state.owner == nullptr) {
@@ -546,188 +1123,75 @@ inline bool OnDraw(command_list* list) {
              && source.generation == original_generation;
     });
     if (source_it == state.sources.end()) return true;
-    const auto& source = *source_it;
-    auto replacement_it = std::ranges::find_if(state.replacements, [&](const ReplacementPipeline& entry) {
+
+    if (!state.drawn_valid || state.drawn_width != unscaled_right || state.drawn_height != unscaled_bottom) {
+      state.drawn_width = unscaled_right;
+      state.drawn_height = unscaled_bottom;
+      state.drawn_valid = true;
+    }
+    if (!state.saved_valid || state.drawn_width != state.saved_width || state.drawn_height != state.saved_height) {
+      state.save_pending = true;
+    }
+
+    const auto replacement_it = std::ranges::find_if(state.replacements, [&](const ReplacementPipeline& entry) {
       return entry.owner == dev && entry.original.handle == original_pipeline.handle
              && entry.generation == original_generation && entry.scale == scale;
     });
+    bool replacement_missing = false;
+    bool replacement_failed = false;
     if (replacement_it != state.replacements.end()) {
-      portrait_pipeline = replacement_it->pipeline;
+      if (replacement_it->failed || replacement_it->pipeline.handle == 0u) {
+        replacement_failed = true;
+      } else {
+        portrait_pipeline = replacement_it->pipeline;
+      }
     } else {
-      auto* subobjects = renodx::utils::pipeline::ClonePipelineSubObjects(source.subobjects, source.subobject_count);
-      if (subobjects == nullptr) {
-        static bool logged_clone = false;
-        if (!logged_clone) {
-          logged_clone = true;
-          renodx::utils::log::e("fate-extra portraits: portrait pipeline clone failed.");
-        }
-        return true;
-      }
-      if (source.pixel_index >= source.subobject_count || subobjects[source.pixel_index].type != pipeline_subobject_type::pixel_shader) {
-        renodx::utils::pipeline::DestroyPipelineSubobjects(subobjects, source.subobject_count);
-        return true;
-      }
-      const auto code = (scale == 2u ? __0x703E1A8A : __portrait_3x);
-      renodx::utils::shader::AddShaderReplacement(&subobjects[source.pixel_index], code, dev->get_api());
-      pipeline created = {};
-      const bool created_ok = dev->create_pipeline(source.layout, source.subobject_count, subobjects, &created);
-      renodx::utils::pipeline::DestroyPipelineSubobjects(subobjects, source.subobject_count);
-      if (!created_ok || created.handle == 0u) {
-        static bool logged_pipeline = false;
-        if (!logged_pipeline) {
-          logged_pipeline = true;
-          renodx::utils::log::e("fate-extra portraits: portrait pipeline creation failed.");
-        }
-        return true;
-      }
-      portrait_pipeline = created;
-      state.replacements.push_back({
-          .owner = dev,
-          .original = original_pipeline,
-          .generation = original_generation,
-          .scale = scale,
-          .pipeline = created,
-      });
+      replacement_missing = true;
     }
 
-    if (state.completion.handle == 0u && !dev->create_fence(0u, fence_flags::none, &state.completion)) {
-      static bool logged_fence = false;
-      if (!logged_fence) {
-        logged_fence = true;
-        renodx::utils::log::e("fate-extra portraits: fence creation failed.");
+    const bool composite_ready = state.composite_layout.handle != 0u && state.composite_pipeline.handle != 0u
+                                 && state.completion.handle != 0u;
+    const bool composite_failed = state.composite_layout_failed || state.composite_pipeline_failed
+                                  || state.fence_failed;
+    bool request = false;
+    if (!composite_ready) {
+      missing = true;
+      if (!composite_failed) request = true;
+    } else {
+      if (replacement_missing) {
+        missing = true;
+        request = true;
+      } else if (replacement_failed) {
+        missing = true;
       }
-      return true;
-    }
-    if (state.composite_layout.handle == 0u) {
-      const descriptor_range range = {
-          .count = 1u,
-          .visibility = shader_stage::pixel,
-          .type = descriptor_type::texture_shader_resource_view,
-      };
-      const std::array<pipeline_layout_param, 2> params = {
-          pipeline_layout_param(1u, &range),
-          pipeline_layout_param(constant_range{
-              .dx_register_index = 0u,
-              .dx_register_space = 0u,
-              .count = 1u,
-              .visibility = shader_stage::pixel,
-          }),
-      };
-      if (!dev->create_pipeline_layout(static_cast<uint32_t>(params.size()), params.data(), &state.composite_layout)) {
-        state.composite_layout = {};
-        static bool logged_layout = false;
-        if (!logged_layout) {
-          logged_layout = true;
-          renodx::utils::log::e("fate-extra portraits: composite layout creation failed.");
-        }
-        return true;
+      if (state.target.texture.handle == 0u || state.target.width != target_width || state.target.height != target_height) {
+        missing = true;
+        const auto failed_it = std::ranges::find(state.failed_targets, std::pair{target_width, target_height});
+        if (failed_it == state.failed_targets.end()) request = true;
       }
-    }
-    composite_layout = state.composite_layout;
-
-    if (state.composite_pipeline.handle == 0u) {
-      format target_format = format::r16g16b16a16_float;
-      shader_desc vs = {.code = __portrait_composite_vs.data(), .code_size = __portrait_composite_vs.size()};
-      shader_desc ps = {.code = __portrait_composite_ps.data(), .code_size = __portrait_composite_ps.size()};
-      blend_desc blend = {};
-      blend.blend_enable[0] = true;
-      blend.source_color_blend_factor[0] = blend_factor::one;
-      blend.dest_color_blend_factor[0] = blend_factor::source_alpha;
-      blend.color_blend_op[0] = blend_op::add;
-      blend.source_alpha_blend_factor[0] = blend_factor::zero;
-      blend.dest_alpha_blend_factor[0] = blend_factor::source_alpha;
-      blend.alpha_blend_op[0] = blend_op::add;
-      rasterizer_desc raster = {};
-      raster.cull_mode = cull_mode::none;
-      raster.scissor_enable = true;
-      raster.depth_clip_enable = false;
-      depth_stencil_desc depth = {};
-      depth.depth_enable = false;
-      depth.depth_write_mask = false;
-      depth.depth_func = compare_op::always;
-      depth.stencil_enable = false;
-      primitive_topology topology = primitive_topology::triangle_list;
-      uint32_t vertex_count = 3u;
-      const std::array<pipeline_subobject, 8> subobjects = {{
-          {.type = pipeline_subobject_type::vertex_shader, .count = 1u, .data = &vs},
-          {.type = pipeline_subobject_type::pixel_shader, .count = 1u, .data = &ps},
-          {.type = pipeline_subobject_type::render_target_formats, .count = 1u, .data = &target_format},
-          {.type = pipeline_subobject_type::max_vertex_count, .count = 1u, .data = &vertex_count},
-          {.type = pipeline_subobject_type::primitive_topology, .count = 1u, .data = &topology},
-          {.type = pipeline_subobject_type::blend_state, .count = 1u, .data = &blend},
-          {.type = pipeline_subobject_type::rasterizer_state, .count = 1u, .data = &raster},
-          {.type = pipeline_subobject_type::depth_stencil_state, .count = 1u, .data = &depth},
-      }};
-      pipeline created = {};
-      if (!dev->create_pipeline(state.composite_layout, static_cast<uint32_t>(subobjects.size()), subobjects.data(), &created)
-          || created.handle == 0u) {
-        static bool logged_composite = false;
-        if (!logged_composite) {
-          logged_composite = true;
-          renodx::utils::log::e("fate-extra portraits: composite pipeline creation failed.");
-        }
-        return true;
-      }
-      state.composite_pipeline = created;
-    }
-    composite_pipeline = state.composite_pipeline;
-
-    if (state.target.texture.handle == 0u || state.target.width != target_width || state.target.height != target_height) {
-      Target new_target = {};
-      new_target.width = target_width;
-      new_target.height = target_height;
-      const resource_desc desc(
-          target_width, target_height, 1u, 1u, format::r16g16b16a16_float, 1u, memory_heap::gpu_only,
-          resource_usage::render_target | resource_usage::shader_resource);
-      bool created_ok = dev->create_resource(desc, nullptr, resource_usage::shader_resource, &new_target.texture);
-      if (created_ok) {
-        created_ok = dev->create_resource_view(
-            new_target.texture, resource_usage::render_target, resource_view_desc(format::r16g16b16a16_float), &new_target.rtv);
-      }
-      if (created_ok) {
-        created_ok = dev->create_resource_view(
-            new_target.texture, resource_usage::shader_resource, resource_view_desc(format::r16g16b16a16_float), &new_target.srv);
-      }
-      if (created_ok) {
-        created_ok = dev->allocate_descriptor_table(state.composite_layout, 0u, &new_target.table);
-      }
-      if (created_ok) {
-        const resource_view srv = new_target.srv;
-        dev->update_descriptors({
-            .table = new_target.table,
-            .count = 1u,
-            .type = descriptor_type::texture_shader_resource_view,
-            .descriptors = &srv,
-        });
-      }
-      if (!created_ok) {
-        DestroyTarget(dev, new_target);
-        static bool logged_target = false;
-        if (!logged_target) {
-          logged_target = true;
-          renodx::utils::log::e("fate-extra portraits: portrait target creation failed.");
-        }
-        return true;
-      }
-      new_target.id = state.next_target_id++;
-      if (state.target.texture.handle != 0u) {
-        state.retired.push_back({
-            .target = state.target,
-            .required_present = state.present_count + 1u,
-        });
-      }
-      state.target = new_target;
     }
 
-    if (std::ranges::find(list_state->target_ids, state.target.id) == list_state->target_ids.end()) {
-      list_state->target_ids.push_back(state.target.id);
-      ++state.target.live_refs;
-      list_state->has_target_refs.store(true, std::memory_order_release);
+    if (!missing) {
+      composite_layout = state.composite_layout;
+      composite_pipeline = state.composite_pipeline;
+      if (std::ranges::find(list_state->target_ids, state.target.id) == list_state->target_ids.end()) {
+        list_state->target_ids.push_back(state.target.id);
+        ++state.target.live_refs;
+        list_state->has_target_refs.store(true, std::memory_order_release);
+      }
+      target_resource = state.target.texture;
+      target_rtv = state.target.rtv;
+      target_table = state.target.table;
+    } else if (request) {
+      state.prepare_scale = scale;
+      state.prepare_target_width = target_width;
+      state.prepare_target_height = target_height;
+      state.prepare_requested = true;
+      notify = state.worker.joinable();
     }
-    target_resource = state.target.texture;
-    target_rtv = state.target.rtv;
-    target_table = state.target.table;
   }
+  if (notify) state.worker_signal.notify_one();
+  if (missing) return true;
 
   list_state->snapshot.emplace(std::move(*snapshot));
   list_state->active = true;
@@ -757,7 +1221,7 @@ inline bool OnDraw(command_list* list) {
       .right = scale_coord(original_scissor.right),
       .bottom = scale_coord(original_scissor.bottom),
   };
-  constexpr float clear_color[4] = {0.f, 0.f, 0.f, 1.f};
+  constexpr float clear_color[4] = {0.f, 0.f, 0.f, 0.f};
   list->barrier(target_resource, resource_usage::shader_resource, resource_usage::render_target);
   list->bind_render_targets_and_depth_stencil(1u, &target_rtv, resource_view{0u});
   list->bind_viewports(0u, 1u, &scaled_viewport);
@@ -808,6 +1272,33 @@ inline void OnDrawn(command_list* list) {
 
 inline void Use(DWORD fdw_reason) {
   if (fdw_reason == DLL_PROCESS_ATTACH) {
+    state.worker_stop = false;
+    state.prepare_requested = false;
+    const auto saved = renodx::utils::settings::ReadGlobalString(SAVED_SIZE_KEY);
+    const auto separator_index = saved.find('x');
+    if (separator_index != std::string::npos) {
+      double width = 0.0;
+      double height = 0.0;
+      const auto* const begin = saved.data();
+      const auto* const separator = begin + separator_index;
+      const auto* const end = begin + saved.size();
+      const auto [width_end, width_error] = std::from_chars(begin, separator, width);
+      const auto [height_end, height_error] = std::from_chars(separator + 1, end, height);
+      bool valid = width_error == std::errc{} && height_error == std::errc{}
+                   && width_end == separator && height_end == end
+                   && std::isfinite(width) && std::isfinite(height) && width > 0.0 && height > 0.0;
+      const uint32_t scale = SelectedScale();
+      if (valid && scale != 0u
+          && (width * static_cast<double>(scale) > static_cast<double>(MAX_TARGET_SIZE)
+              || height * static_cast<double>(scale) > static_cast<double>(MAX_TARGET_SIZE))) {
+        valid = false;
+      }
+      if (valid) {
+        state.saved_width = width;
+        state.saved_height = height;
+        state.saved_valid = true;
+      }
+    }
     renodx::utils::pipeline::RegisterOnInitCallback(OnInitPipeline);
     reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
     reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
@@ -833,7 +1324,7 @@ inline void Use(DWORD fdw_reason) {
     reshade::unregister_event<reshade::addon_event::present>(OnPresent);
     reshade::unregister_event<reshade::addon_event::destroy_command_queue>(OnDestroyQueue);
     reshade::unregister_event<reshade::addon_event::destroy_device>(Destroy);
-    Destroy(nullptr);
+    Detach();
   }
 }
 
