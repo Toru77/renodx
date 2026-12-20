@@ -74,6 +74,8 @@ Baseline is the first capture of these moments (fate22), with the earlier render
 - Create Textures Early had no textures ready in fate30, because that was its learning battle. Its effect is not included.
 - One run per capture; the release build after fate30 was not captured.
 
+School hallway, turning at one spot: baseline fate5, latest fate6. First stutter 76.8 -> 15.2 ms (longest frame), repeated stutters 25-38 -> 10-13 ms. Both captures ran without a frame limit and with call stack recording on.
+
 ## Game optimizations
 
 ### Fast Bone Upload
@@ -1056,7 +1058,7 @@ The hook runs on the render thread only, with no locks, allocation or logging, a
 - Drawing is skipped only while a reflection has just entered the view, has no visibility result yet, and has skipped fewer than `latency` times. With a result, or after that limit, the original decides. A skipped reflection is never marked done prematurely, and once done it stays done until it leaves the view.
 - The occlusion queries are issued by the main view independently of the draw, so skipping the drawing does not stop them.
 - The query history uses the same `FindHistory` call and the same index and frame test as the original. Missing view states and latency outside 1 to 4 fall back to the original.
-- Limits: a visible reflection can appear two frames late; the first stutter also has first-time pipeline creation (30 pipelines, ~10 ms) which this does not change.
+- Limits: a visible reflection can appear two frames late.
 
 **When it steps aside**
 
@@ -1070,10 +1072,13 @@ The hook runs on the render thread only, with no locks, allocation or logging, a
 
 **Measured effect**
 
-- Not measured yet.
+- Fate6 (same spot, 10 turns): all 60 hidden reflection draws were skipped and none was drawn. First stutter 76.8 + 55.9 -> 14.1 + 15.2 ms; later ones 25-38 ms -> 10-13 ms.
+- Frames above 16.67 ms: 27 of 1436 in fate5, 3 of 1529 in fate6 (17.5, 17.4 and 16.7 ms, not at a reflection draw). Slowest 1% of frames: 26.4 -> 14.9 ms. Average 10.25 -> 9.63 ms.
+- The first stutter disappeared as well, so its first-time pipelines belonged to the hidden reflections.
+- No visible reflection was drawn in fate6, so the delay of a visible one is not checked yet.
 - Baseline (fate5, school hallway, standing still and turning): 12 stutters at one spot. First 76.8 + 55.9 ms, later ones 25-38 ms followed by 22-28 ms; in each, three planar reflections draw the whole scene in two consecutive frames (6 extra scene draws), then stop.
 - Render thread time in these draws: 27 + 14.6 ms in the first stutter, 14-19 ms in the slowest frame of the later ones.
-- Limits: a visible reflection can appear two frames late; the first stutter also has first-time pipeline creation (30 pipelines, ~10 ms) which this does not change.
+- Limits: a visible reflection can appear two frames late.
 
 **Code**
 
