@@ -411,6 +411,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_pipeline>(fate_extra::render_thread_stop::OnInitPipeline);
       reshade::register_event<reshade::addon_event::update_descriptor_tables>(fate_extra::descriptor_tracking::OnUpdateDescriptorTables);
       reshade::register_event<reshade::addon_event::copy_descriptor_tables>(fate_extra::descriptor_tracking::OnCopyDescriptorTables);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::descriptor_tracking::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::init_resource_view>(fate_extra::resource_tracking::OnInitResourceView);
       reshade::register_event<reshade::addon_event::init_swapchain>(fate_extra::frame_generation::OnInitSwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_generation::fsrfg::OnDestroySwapchain);
@@ -448,6 +449,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_pipeline>(fate_extra::render_thread_stop::OnInitPipeline);
       reshade::unregister_event<reshade::addon_event::update_descriptor_tables>(fate_extra::descriptor_tracking::OnUpdateDescriptorTables);
       reshade::unregister_event<reshade::addon_event::copy_descriptor_tables>(fate_extra::descriptor_tracking::OnCopyDescriptorTables);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::descriptor_tracking::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_resource_view>(fate_extra::resource_tracking::OnInitResourceView);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(fate_extra::frame_generation::OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_generation::fsrfg::OnDestroySwapchain);
@@ -530,6 +532,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   }
   renodx::utils::resource::Use(fdw_reason);
   renodx::mods::shader::Use(fdw_reason, custom_shaders);
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    // The TAAU snapshot is compute-only and frame generation reads render targets, never input assembler state.
+    renodx::utils::state::shared.UnregisterEvent<reshade::addon_event::bind_vertex_buffers>(renodx::utils::state::OnBindVertexBuffers);
+    renodx::utils::state::shared.UnregisterEvent<reshade::addon_event::bind_index_buffer>(renodx::utils::state::OnBindIndexBuffer);
+  }
 #ifdef FATE_EXTRA_TRACY
   if (fdw_reason == DLL_PROCESS_ATTACH) {
     reshade::register_event<reshade::addon_event::init_resource>(fate_extra::profiling::OnInitResource);
