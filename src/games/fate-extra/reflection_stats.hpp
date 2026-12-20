@@ -23,7 +23,7 @@
 
 namespace fate_extra::reflection_stats {
 
-using InitViews = void(__fastcall*)(uint8_t* renderer, void* graph_builder, uint32_t access, void* a4);
+using InitViews = bool(__fastcall*)(uint8_t* renderer, void* graph_builder, uint32_t access, void* a4);
 
 struct State {
   InitViews init_views = nullptr;
@@ -47,15 +47,14 @@ inline constexpr std::array<int, 32> GET_SKINNED_MESH_ELEMENTS_PATTERN = {
     0x4C, 0x24, 0x20, 0x41, 0xB1, 0x01, 0xE8, 0x65, 0x0D, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x38, 0xC3,
 };
 
-inline void __fastcall HookInitViews(
+inline bool __fastcall HookInitViews(
     uint8_t* renderer, void* graph_builder, uint32_t access, void* a4) {
   if (current_proxy == nullptr) {
-    state.init_views(renderer, graph_builder, access, a4);
-    return;
+    return state.init_views(renderer, graph_builder, access, a4);
   }
   ZoneScopedN("Prepare reflection");
-  state.init_views(renderer, graph_builder, access, a4);
-  if (current_plane == nullptr || !TracyIsConnected) return;
+  const bool result = state.init_views(renderer, graph_builder, access, a4);
+  if (current_plane == nullptr || !TracyIsConnected) return result;
 
   const std::string text = [&]() -> std::string {
     if (renderer == nullptr) return "unreadable";
@@ -202,6 +201,7 @@ inline void __fastcall HookInitViews(
         skinned_not_needed_count, frustum_planes);
   }();
   ZoneText(text.data(), text.size());
+  return result;
 }
 
 inline void OnInitDevice(reshade::api::device* device) {
