@@ -26,6 +26,7 @@
 #include "./early_textures.hpp"
 #include "./feedback_buffer.hpp"
 #include "./game_tick.hpp"
+#include "./keep_screen_textures.hpp"
 #include "./light_interactions.hpp"
 #include "./lighting_textures.hpp"
 #include "./lighting_updates.hpp"
@@ -375,6 +376,18 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::check_reflections::state.installed; },
     },
+    new renodx::utils::settings::Setting{
+        .key = "KeepScreenTextures",
+        .binding = &options::keep_screen_textures,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Keep Screen Textures",
+        .section = "Performance",
+        .tooltip = "Keeps the game's screen and shadow textures when a new part of the map loads. The game frees and recreates all of them each time, which causes a stutter. The engine still removes unused textures when memory goes over its limit.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::keep_screen_textures::state.installed; },
+    },
 #endif
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BULLET,
@@ -549,6 +562,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::lighting_textures::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::split_object_setup::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::check_reflections::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::keep_screen_textures::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::spread_loading::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::lighting_updates::OnInitDevice);
@@ -594,6 +608,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::lighting_textures::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::split_object_setup::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::check_reflections::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::keep_screen_textures::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::spread_loading::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::delay_battle_start::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_textures::OnDestroyDevice);
@@ -612,6 +627,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lighting_textures::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::split_object_setup::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::check_reflections::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::keep_screen_textures::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::spread_loading::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lighting_updates::OnInitDevice);
@@ -657,6 +673,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::lighting_textures::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::split_object_setup::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::check_reflections::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::keep_screen_textures::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::spread_loading::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::delay_battle_start::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_textures::OnDestroyDevice);

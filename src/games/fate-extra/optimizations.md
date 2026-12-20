@@ -50,6 +50,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Load Files Early | Game | Game thread | Load Files Early, `LoadFilesEarly` | Yes | `early_files.hpp` |
 | Build Menus Early | Game | Game thread | Build Menus Early, `BuildMenusEarly` | Yes | `early_menus.hpp` |
 | Check Reflections First | Game | Render thread | Check Reflections First, `CheckReflectionsFirst` | Yes | `check_reflections.hpp` |
+| Keep Screen Textures | Game | Render thread | Keep Screen Textures, `KeepScreenTextures` | Yes | `keep_screen_textures.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
@@ -1087,6 +1088,48 @@ The hook runs on the render thread only, with no locks, allocation or logging, a
 - Target RVAs: `DrawReflection` `0x24a4340`; `IntersectBox` `0x3566020`; `FindHistory` `0x246d750`; `GetBufferedFrames` `0x25c0bb0`; view count at main renderer `+0xE8`, view array at `+0xE0`, view state at view `+0x1740`, history map at view state `+0x368`, frame counter at view state `+0x2B4`, reflection id at proxy `+0x74`
 - Setting: label `Check Reflections First`, key `CheckReflectionsFirst`
 
+### Keep Screen Textures
+
+**What the game does**
+
+In the school hallway capture (fate7), running through the hallway caused four stutters of 36.7, 32.7, 33.3 and 33.6 ms. Each recreated about 40 screen-sized and shadow textures (312 MB) at unchanged sizes, 17-21 ms on the render thread, in a frame that also adds a streamed map part. A read-only memory log of a second run showed four drops of the render target pool from 555-566 to 231 MB followed by a refill, and no change of any value that `FSceneRenderTargets::Allocate` (`0x252efc0`) compares. One fate7 sample caught the cause: render command `0x1813840` calling `FRenderTargetPool::FreeUnusedResources` (`0x2e9b520`).
+
+The cause is game code, not engine. A game module's startup function (`0x1805fd0`) adds a lambda (body `0x180a750`) to the engine event at `0x5d34430`, which the UWorld constructor (`0x3a67100`) broadcasts. The lambda frees every unused render target. Each streamed map part contains a UWorld, so it runs for every part that loads, not only for a map change.
+
+**What we do**
+
+`keep_screen_textures.hpp` finds the lambda body `FreeUnusedTextures` by unique 45-byte pattern, checks the bytes at `+0x9B`, `+0xA0`, `+0xA7` and `+0xAB`, and resolves the tail jump at `+0xAB` to `FRenderTargetPool::FreeUnusedResources` (`0x2e9b520`) inside `.text`, checking its bytes at `+0x07` and `+0x0B`. The first call displacement in the pattern is fixed on purpose, because a compiler twin at `0x25f4e80` differs only in displacements. It hooks `FreeUnusedTextures`.
+
+When the option is on, the hook returns without calling the original, so the event broadcast does not free the render target pool's unused textures. When the option is off, it calls the original lambda. The hook runs on any thread, passes only its argument on, and writes no state, takes no locks and allocates nothing. In Tracy builds, a `Free screen textures` zone carries the text `skipped` or `original`.
+
+The pool's own cleanup (`TickPoolElements` `0x2ea57f0`, every engine tick) still frees textures unused for more than two frames while the pool is above `r.RenderTargetPoolMin`. A real change of size or format still rebuilds through `Allocate`.
+
+**Why it is safe**
+
+- The lambda only frees unused render targets. Not running it leaves those textures allocated until the engine's own cleanup or a later real size change removes them.
+- The engine's per-tick cleanup still frees unused textures above `r.RenderTargetPoolMin`.
+- The hook only skips the call when the option is on; with the option off it calls the original with the same argument.
+- Limits: unused textures below the pool limit stay in memory, also after a real map change; the cost of adding the map part itself stays.
+
+**When it steps aside**
+
+- Option off: calls the original lambda.
+- Main module `.text` unavailable, pattern missing or not unique, any check byte failing, or the `E9` target not equal to `FreeUnusedResources` inside `.text`: one warning, nothing installed.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook and keeps the scan target for the next device.
+
+**Measured effect**
+
+- Not measured yet. Baseline: four stutters of 36.7, 32.7, 33.3 and 33.6 ms in fate7 running through the school hallway; each recreated about 40 screen-sized and shadow textures (312 MB) at unchanged sizes, 17-21 ms on the render thread.
+- A read-only memory log of a second run showed four drops of the render target pool from 555-566 to 231 MB followed by a refill.
+- Limits: unused textures below the pool limit stay in memory, also after a real map change; the cost of adding the map part itself stays.
+
+**Code**
+
+- File: `src/games/fate-extra/keep_screen_textures.hpp`
+- Main functions: `HookFreeUnusedTextures`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `FreeUnusedTextures` lambda `0x180a750`; `FreeUnusedResources` `0x2e9b520`; `TickPoolElements` `0x2ea57f0`
+- Setting: label `Keep Screen Textures`, key `KeepScreenTextures`
+
 ## Addon optimizations
 
 ### Local descriptor tracking
@@ -1323,6 +1366,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Load Files Early | Tracy zone `Load file early`; Tracy log line for the final counts and memory numbers | Start, wait on the map for about a minute, trigger several pop-ups and notifications, two battles in a row including using the buttons, return, change area, toggle both off and on, quit; then a second launch because the learned lists help from then on. Check the Tracy log for the final counts and memory numbers, including video memory usage and budget. Limits: creating the pop-up, its text layout and scripts remain; more memory. |
 | Build Menus Early | Tracy zones `Build menu early` and `Create menu` | Same run: menu buttons appear and work, scripts and player context are right, no crash on menu open/close, area change, toggle off and on, and quit. Limits: first use of a menu never seen is not helped; more memory. |
 | Check Reflections First | Tracy zone `Draw reflection` with text `waiting for visibility check` or `original` | Mirrors and floor reflections appear correctly. Turning the camera so a reflection comes into view can show a visible reflection up to two frames late; hidden reflections are not drawn. Test the school hallway spot by turning, battles, area changes, toggle off and on. |
+| Keep Screen Textures | Tracy zone `Free screen textures` with text `skipped` or `original` | Walk through the school hallway: textures, lighting and shadows look correct, no crash, and no frame recreates about 40 screen and shadow textures. A/B the toggle, area change, battle, menu, resolution change, quit. Limits: unused textures below the pool limit stay in memory, also after a real map change; the cost of adding the map part itself stays. |
 | Local descriptor tracking | No dedicated plot; watch translation-worker lock time and RHI waits in Tracy | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot; watch translation-worker time in Tracy | Same image with all upscaling modes; no visual change expected. |
 | Keep buffer views out of resource view tracking | No dedicated plot; watch RHI thread time in Tracy | Same image with DLSS/FSR upscaling and frame generation; no visual change expected. |
