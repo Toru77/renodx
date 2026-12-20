@@ -79,6 +79,8 @@ Baseline is the first capture of these moments (fate22), with the earlier render
 
 School hallway, turning at one spot: baseline fate5, latest fate6. First stutter 76.8 -> 15.2 ms (longest frame), repeated stutters 25-38 -> 10-13 ms. Both captures ran without a frame limit and with call stack recording on.
 
+All toggled game optimizations off (fate12) versus all on (fate13), one run each, same route, addon optimizations active in both, about 5 % estimated Tracy overhead removed: average 100.6 -> 128.4 fps (9.94 -> 7.79 ms); 1 % low 30.5 -> 60.8 fps; worst frame 54.7 -> 21.1 ms; frames over 16.67 ms 80 of 1310 -> 5 of 1672; over 20 ms 34 -> 1; over 33.3 ms 5 -> 0.
+
 ## Game optimizations
 
 ### Fast Bone Upload
@@ -1202,8 +1204,8 @@ On `destroy_device` the three hooks are removed. The pending map is kept: entrie
 - The game stores the null returned by `CreateRenderTarget2D`, and every user of the field already handles a null texture; the texture is created with the game's own function and stored arguments before the game draws into it.
 - `SetCharacterActive` returns the original bool result unchanged for the caller, and reads `*active` before the call. The pending entry is only erased for an inactive character that does not ignore switching, matching when the game releases the texture.
 - Only the three recognized call sites change behaviour; every other caller of the three functions runs the original unchanged.
-- The map is guarded by a mutex that is never held while calling a game function, and the delayed creation path does not check the option, so turning it off between delay and first draw still creates the texture the draw needs.
-- Limits: the cost of creating the texture moves from when a character is switched on to its first draw, which can be in a different frame; characters that are switched on but never drawn do not create a texture until they are drawn.
+- The map is guarded by a mutex that is never held while calling a game function, and the delayed creation path does not check the option, so turning it off between delay and when it is first needed (unpacked) still creates the texture the unpack step needs.
+- Limits: the cost of creating the texture moves from when a character is switched on to when it is first needed (unpacked), which can be in a different frame; characters that are switched on but never needed do not create a texture until they are needed.
 
 **When it steps aside**
 
@@ -1215,8 +1217,8 @@ On `destroy_device` the three hooks are removed. The pending map is kept: entrie
 
 **Measured effect**
 
-- Not measured yet. Baseline: fate10: 71 creations in 14 s, 0.4-0.9 ms each on the render thread, 20 of them within about 9 ms near the toilets (8 ms, frame 25.6 ms). fate5 (only turning the head): 66.
-- Limits: the texture creation cost moves to the first draw of the character; characters switched on but never drawn do not create the texture.
+- New fate11 capture, comparison of two runs (not an on/off test): 4 of 1749 frames over 16.67 ms, worst 18.1 ms, compared with fate10 at 10 of 1744 frames over 16.67 ms, worst 25.6 ms; 115 creations delayed, 0 needed during the capture. Baseline: fate10: 71 creations in 14 s, 0.4-0.9 ms each on the render thread, 20 of them within about 9 ms near the toilets (8 ms, frame 25.6 ms). fate5 (only turning the head): 66.
+- Limits: the texture creation cost moves to when the character is first needed (unpacked); characters switched on but never needed do not create the texture.
 
 **Code**
 
@@ -1425,6 +1427,12 @@ Setting `renodx::utils::state::use_snapshot = true` makes the shared state track
 - Target RVA: none; ReShade/shared state events
 - Toggle: none
 
+## Picture quality
+
+### Smooth Portraits
+
+`portraits.hpp` is a picture quality feature, not an optimization. It draws the dialogue portrait draw call into its own 2x or 3x resolution RGBA16F target, filters the art texture over its pixel footprint, and composites a smoothed downsample back over the game target. Quality and cost are not measured yet.
+
 ## Tried or checked, and not used
 
 - **Skipping identical bone uploads**: only about 3% of bone uploads are identical, so this idea was dropped. The bone upload hook does not compare old and new bone matrices.
@@ -1463,7 +1471,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Check Reflections First | Tracy zone `Draw reflection` with text `waiting for visibility check` or `original` | Mirrors and floor reflections appear correctly. Turning the camera so a reflection comes into view can show a visible reflection up to two frames late; hidden reflections are not drawn. Test the school hallway spot by turning, battles, area changes, toggle off and on. |
 | Keep Screen Textures | Tracy zone `Free screen textures` with text `skipped` or `original` | Walk through the school hallway: textures, lighting and shadows look correct, no crash, and no frame recreates about 40 screen and shadow textures. A/B the toggle, area change, battle, menu, resolution change, quit. Limits: unused textures below the pool limit stay in memory, also after a real map change; the cost of adding the map part itself stays. |
 | Skip Hidden Reflection Objects | Tracy zone `Prepare reflection` with text `limited` or `original`, mirror coverage and visible object count | Stand at the toilet mirror, toggle on and off, compare the picture at the mirror's edges and the shadows in it; then a Tracy run. Limits: floors and ceilings unchanged; the first frames of a reflection still create textures and pipelines; a strongly bumpy wall reflection could miss an object near the mirror's edge. |
-| Create Character Shadows When Needed | Tracy zones `Delay character shadow` and `Create character shadow` | Run the hallway to the toilets and watch shadows on characters as they appear; toggle the setting on and off. Expected: shadow textures are created on the character's first draw instead of when the character is switched on. |
+| Create Character Shadows When Needed | Tracy zones `Delay character shadow` and `Create character shadow` | Run the hallway to the toilets and watch shadows on characters as they appear; toggle the setting on and off. Expected: shadow textures are created when the character is first needed (unpacked) instead of when the character is switched on. |
 | Local descriptor tracking | No dedicated plot; watch translation-worker lock time and RHI waits in Tracy | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot; watch translation-worker time in Tracy | Same image with all upscaling modes; no visual change expected. |
 | Keep buffer views out of resource view tracking | No dedicated plot; watch RHI thread time in Tracy | Same image with DLSS/FSR upscaling and frame generation; no visual change expected. |

@@ -34,6 +34,7 @@
 #include "./material_updates.hpp"
 #include "./object_updates.hpp"
 #include "./options.hpp"
+#include "./portraits.hpp"
 #include "./presentation.hpp"
 #include "./render_scale.hpp"
 #include "./render_target_wait.hpp"
@@ -64,6 +65,11 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     {0xB391BE5E, {.crc32 = 0xB391BE5E, .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
     {0x12301DF1, {.crc32 = 0x12301DF1, .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
     {0x2AB94508, {.crc32 = 0x2AB94508, .on_drawn = fate_extra::frame_generation::OnFinalEncodeDrawn}},
+    {0x703E1A8A, {.crc32 = 0x703E1A8A,
+                  .on_replace = fate_extra::portraits::OnReplace,
+                  .on_draw = fate_extra::portraits::OnDraw,
+                  .on_drawn = fate_extra::portraits::OnDrawn,
+                  .get_replacement_pipeline = fate_extra::portraits::GetReplacementPipeline}},
 };
 
 renodx::utils::settings::Settings settings = {
@@ -99,6 +105,17 @@ renodx::utils::settings::Settings settings = {
         .section = "Upscaling",
         .labels = {"Game Setting", "Native (100%)", "Quality (67%)", "Balanced (58%)", "Performance (50%)"},
         .is_visible = []() { return fate_extra::render_scale::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "SmoothPortraits",
+        .binding = &options::smooth_portraits,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Smooth Portraits",
+        .section = "Upscaling",
+        .tooltip = "Draws dialogue portraits at higher resolution and smooths their edges. Uses about 64 MB of video memory at 2x and 145 MB at 3x at the usual portrait size.",
+        .labels = {"Off", "2x", "3x"},
     },
     new renodx::utils::settings::Setting{
         .key = "FrameGeneration",
@@ -410,7 +427,7 @@ renodx::utils::settings::Settings settings = {
         .can_reset = true,
         .label = "Create Character Shadows When Needed",
         .section = "Performance",
-        .tooltip = "Creates a character's shadow texture when the character is first drawn instead of when it appears, which shortens the stutter when characters appear.",
+        .tooltip = "Creates a character's shadow texture when the character is first needed (unpacked) instead of when it appears, which shortens the stutter when characters appear.",
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::character_shadows::state.installed; },
     },
@@ -772,6 +789,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 #endif
       fate_extra::frame_generation::OnDestroyDevice(nullptr);
       fate_extra::upscaling::Destroy(nullptr);
+      fate_extra::portraits::Use(DLL_PROCESS_DETACH);
       reshade::unregister_addon(h_module);
       break;
   }
@@ -786,6 +804,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     // The TAAU snapshot is compute-only and frame generation reads render targets, never input assembler state.
     renodx::utils::state::shared.UnregisterEvent<reshade::addon_event::bind_vertex_buffers>(renodx::utils::state::OnBindVertexBuffers);
     renodx::utils::state::shared.UnregisterEvent<reshade::addon_event::bind_index_buffer>(renodx::utils::state::OnBindIndexBuffer);
+    fate_extra::portraits::Use(DLL_PROCESS_ATTACH);
   }
 #ifdef FATE_EXTRA_TRACY
   if (fdw_reason == DLL_PROCESS_ATTACH) {
