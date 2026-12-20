@@ -36,11 +36,6 @@ inline constexpr std::array<int, 20> GET_NAME_ENTRY_PATTERN = {
     -1, -1, -1, -1, 0x00,
 };
 
-inline constexpr std::array<int, 26> MAKE_NAME_PATTERN = {
-    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xD9, 0x48,
-    0x89, 0x54, 0x24, 0x20, 0x33, 0xC9, 0x41, 0x8B, 0xF8, 0x4C, 0x8B, 0xDA,
-};
-
 inline constexpr std::array<int, 32> FIND_OBJECT_PATTERN = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x18, 0x55, 0x57, 0x41, 0x54, 0x41, 0x56,
     0x41, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x60, 0x80, 0x3D, -1, -1, -1, -1, 0x00,
@@ -185,17 +180,41 @@ inline bool Initialize() {
     }
     const uint8_t* const get_name_entry =
         pattern_scan::FindUniquePattern(text.begin, text.size, GET_NAME_ENTRY_PATTERN);
-    const uint8_t* const make_name =
-        pattern_scan::FindUniquePattern(text.begin, text.size, MAKE_NAME_PATTERN);
-    const uint8_t* const find_object =
-        pattern_scan::FindUniquePattern(text.begin, text.size, FIND_OBJECT_PATTERN);
-    const uint8_t* const object_table =
-        pattern_scan::FindUniquePattern(text.begin, text.size, OBJECT_TABLE_PATTERN);
-    if (get_name_entry == nullptr || make_name == nullptr || find_object == nullptr
-        || object_table == nullptr) {
-      renodx::utils::log::w("fate-extra game_objects: one or more patterns were not found; game objects unavailable.");
+    if (get_name_entry == nullptr) {
+      renodx::utils::log::w("fate-extra game_objects: name entry pattern was not found; game objects unavailable.");
       return false;
     }
+    const uint8_t* const find_object =
+        pattern_scan::FindUniquePattern(text.begin, text.size, FIND_OBJECT_PATTERN);
+    if (find_object == nullptr) {
+      renodx::utils::log::w("fate-extra game_objects: find object pattern was not found; game objects unavailable.");
+      return false;
+    }
+    const uint8_t* const object_table =
+        pattern_scan::FindUniquePattern(text.begin, text.size, OBJECT_TABLE_PATTERN);
+    if (object_table == nullptr) {
+      renodx::utils::log::w("fate-extra game_objects: object table pattern was not found; game objects unavailable.");
+      return false;
+    }
+    // Another tool may hook the start of the name constructor, so resolve it from the call
+    // inside find object; calling it still works.
+    const std::size_t find_object_offset = static_cast<std::size_t>(find_object - text.begin);
+    if (find_object_offset + 0x202u > text.size) {
+      renodx::utils::log::w("fate-extra game_objects: make name call is truncated; game objects unavailable.");
+      return false;
+    }
+    if (find_object[0x1FD] != 0xE8) {
+      renodx::utils::log::w("fate-extra game_objects: make name call was not found; game objects unavailable.");
+      return false;
+    }
+    int32_t make_name_disp = 0;
+    std::memcpy(&make_name_disp, find_object + 0x1FE, sizeof(make_name_disp));
+    const intptr_t make_name_offset = static_cast<intptr_t>(find_object_offset) + 0x202 + make_name_disp;
+    if (make_name_offset < 0 || static_cast<std::size_t>(make_name_offset) >= text.size) {
+      renodx::utils::log::w("fate-extra game_objects: make name target is outside .text; game objects unavailable.");
+      return false;
+    }
+    const uint8_t* const make_name = text.begin + make_name_offset;
     const std::size_t object_table_offset = static_cast<std::size_t>(object_table - text.begin);
     if (object_table_offset + 0x37u > text.size) {
       renodx::utils::log::w("fate-extra game_objects: object table pattern is truncated; game objects unavailable.");
