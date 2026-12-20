@@ -15,10 +15,9 @@
 #include "../../utils/log.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
+#include "./skip_hidden_reflections.hpp"
 #ifdef FATE_EXTRA_TRACY
 #include <tracy/Tracy.hpp>
-
-#include "./reflection_stats.hpp"
 #endif
 
 namespace fate_extra::check_reflections {
@@ -229,18 +228,16 @@ inline void __fastcall HookDrawReflection(
       ZoneText(text, sizeof(text) - 1u);
     }
   }
-  if (!waiting) {
-    reflection_stats::current_proxy = proxy;
-    reflection_stats::current_plane = draw_plane;
-  }
 #endif
+  if (!waiting) {
+    skip_hidden_reflections::current_proxy = proxy;
+    skip_hidden_reflections::current_plane = draw_plane;
+  }
   state.draw_reflection(
       command_list, main_renderer, reflection_renderer, proxy, target, target_texture,
       draw_plane, a8, a9, a10);
-#ifdef FATE_EXTRA_TRACY
-  reflection_stats::current_proxy = nullptr;
-  reflection_stats::current_plane = nullptr;
-#endif
+  skip_hidden_reflections::current_proxy = nullptr;
+  skip_hidden_reflections::current_plane = nullptr;
 }
 
 inline void OnInitDevice(reshade::api::device* device) {

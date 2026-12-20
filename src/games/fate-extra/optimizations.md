@@ -51,6 +51,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Build Menus Early | Game | Game thread | Build Menus Early, `BuildMenusEarly` | Yes | `early_menus.hpp` |
 | Check Reflections First | Game | Render thread | Check Reflections First, `CheckReflectionsFirst` | Yes | `check_reflections.hpp` |
 | Keep Screen Textures | Game | Render thread | Keep Screen Textures, `KeepScreenTextures` | Yes | `keep_screen_textures.hpp` |
+| Skip Hidden Reflection Objects | Game | Render thread | Skip Hidden Reflection Objects, `SkipHiddenReflections` | Yes | `skip_hidden_reflections.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
@@ -1119,7 +1120,7 @@ The pool's own cleanup (`TickPoolElements` `0x2ea57f0`, every engine tick) still
 
 **Measured effect**
 
-- Not measured yet. Baseline: four stutters of 36.7, 32.7, 33.3 and 33.6 ms in fate7 running through the school hallway; each recreated about 40 screen-sized and shadow textures (312 MB) at unchanged sizes, 17-21 ms on the render thread.
+- fate7 17 of 1682 frames over 16.67 ms with four stutters of 32.7-36.7 ms; fate9 four calls skipped and none of these stutters. Baseline: four stutters of 36.7, 32.7, 33.3 and 33.6 ms in fate7 running through the school hallway; each recreated about 40 screen-sized and shadow textures (312 MB) at unchanged sizes, 17-21 ms on the render thread.
 - A read-only memory log of a second run showed four drops of the render target pool from 555-566 to 231 MB followed by a refill.
 - Limits: unused textures below the pool limit stay in memory, also after a real map change; the cost of adding the map part itself stays.
 
@@ -1129,6 +1130,50 @@ The pool's own cleanup (`TickPoolElements` `0x2ea57f0`, every engine tick) still
 - Main functions: `HookFreeUnusedTextures`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: `FreeUnusedTextures` lambda `0x180a750`; `FreeUnusedResources` `0x2e9b520`; `TickPoolElements` `0x2ea57f0`
 - Setting: label `Keep Screen Textures`, key `KeepScreenTextures`
+
+### Skip Hidden Reflection Objects
+
+**What the game does**
+
+In the toilet mirror capture (fate9), frames took 7-8 ms before the mirror was visible, about 21 ms while it was visible (12 frames over 16.67 ms, worst 33.6 ms) and 9-12 ms after. The reflection costs about 9 ms of render thread time per frame, about 6 ms of it in `InitViews`. The mirror covers 2 % of the screen or less, and 89 % of the objects the game prepares for it lie outside its outline (+0.1 clip space margin). In fate8 the figure was 91 %.
+
+The reflection view culls with the whole screen's frustum. `UpdatePlanarReflectionViewMatrix` (`0x390CBF0`), called per view in `DrawReflection` just before the render, builds the frustum at `view + 0xC20` from the view-projection matrix at `view + 0x3C0` with `GetViewFrustumBounds(out, matrix, use_near_plane=false)` (`0x3565030`).
+
+**What we do**
+
+`skip_hidden_reflections.hpp` finds `InitViews` by a unique 33-byte pattern and the update reflection view function by a unique pattern, checks that its call at `+0x2D` resolves inside `.text` to `GetViewFrustumBounds` with the expected 27 bytes, and hooks `InitViews`.
+
+When `check_reflections.hpp` is drawing a reflection, the hook copies each view's matrix at `view + 0x3C0` and the mirror box `min[3], max[3]` from the proxy at `proxy + 0`, projects the 8 corners, and takes the min and max x/w and y/w clamped to -1..1. It widens that rectangle by a margin of 0.15 and clamps again. The cropped matrix scales and shifts clip x and y around the rectangle's center, leaving columns 2 and 3 unchanged, and `GetViewFrustumBounds` rebuilds the frustum at `view + 0xC20` from it with `use_near_plane = false`. The number and order of planes stay the same; only the four side planes move, and the matrices used for drawing are not touched. All readers of the frustum (visibility, lights, per-object shadows, light hulls and others) use it as "can this affect what the view shows", so casters whose shadow falls into the area stay.
+
+The original `InitViews` is always called once, and its bool result is returned unchanged on every path. The hook runs on the render thread only, with no locks, allocation or logging, and the scan targets are kept across the hook lifetime. In Tracy builds, reflections get a `Prepare reflection` zone with the text `limited` or `original`, the mirror coverage in percent before the margin and the number of visible objects from view 0's visibility bits.
+
+**Why it is safe**
+
+- The drawing matrices are untouched; only the culling frustum of the reflection view narrows before the game prepares it.
+- The margin covers small surface bumps, temporal jitter and screen-space effects near the edge.
+- Objects outside the outline are still tested by the game's own visibility and shadow checks against the narrowed frustum, so shadows that fall into the visible area stay.
+- Limits: floors and ceilings are unchanged because the hook steps aside when the reflection plane is horizontal; the first frames of a reflection still create textures and pipelines; a strongly bumpy wall reflection could miss an object near the mirror's edge.
+
+**When it steps aside**
+
+- Option off, `renderer` is null, view count at `renderer + 0xE8` is not in 1 to 8, view array at `renderer + 0xE0` is null, or `|plane.z| > 0.5`: leaves every frustum untouched and calls only the original.
+- A view's projection has any corner with `w <= 1` or any non-finite value: leaves that view alone.
+- The widened rectangle is narrower or shorter than 0.01 in clip space: leaves that view alone.
+- No current reflection pointer or plane: calls only the original directly.
+- Main module `.text` unavailable, pattern missing or not unique, the `E8` call target outside `.text`, or the 27 bytes at `GetViewFrustumBounds` not matching: one warning, nothing installed.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook and keeps the scan targets for the next device.
+
+**Measured effect**
+
+- Not measured yet. Baseline: fate9, toilet mirror: frames 7-8 ms before, about 21 ms while visible (12 frames over 16.67 ms, worst 33.6 ms), 9-12 ms after. The reflection costs about 9 ms of render thread time per frame, about 6 ms of it in `InitViews`.
+- Limits: floors and ceilings unchanged; the first frames of a reflection still create textures and pipelines; a strongly bumpy wall reflection could miss an object near the mirror's edge.
+
+**Code**
+
+- File: `src/games/fate-extra/skip_hidden_reflections.hpp`
+- Main functions: `HookInitViews`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `InitViews` `0x25f2440`; `UpdateReflectionView` `0x390cbf0`; `GetViewFrustumBounds` `0x3565030`; view-projection matrix at view `+0x3C0`, frustum at view `+0xC20`, view count at renderer `+0xE8`, view array at `+0xE0`, mirror box at proxy `+0`, visibility bits at view `+0x1750`
+- Setting: label `Skip Hidden Reflection Objects`, key `SkipHiddenReflections`
 
 ## Addon optimizations
 
@@ -1367,6 +1412,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Build Menus Early | Tracy zones `Build menu early` and `Create menu` | Same run: menu buttons appear and work, scripts and player context are right, no crash on menu open/close, area change, toggle off and on, and quit. Limits: first use of a menu never seen is not helped; more memory. |
 | Check Reflections First | Tracy zone `Draw reflection` with text `waiting for visibility check` or `original` | Mirrors and floor reflections appear correctly. Turning the camera so a reflection comes into view can show a visible reflection up to two frames late; hidden reflections are not drawn. Test the school hallway spot by turning, battles, area changes, toggle off and on. |
 | Keep Screen Textures | Tracy zone `Free screen textures` with text `skipped` or `original` | Walk through the school hallway: textures, lighting and shadows look correct, no crash, and no frame recreates about 40 screen and shadow textures. A/B the toggle, area change, battle, menu, resolution change, quit. Limits: unused textures below the pool limit stay in memory, also after a real map change; the cost of adding the map part itself stays. |
+| Skip Hidden Reflection Objects | Tracy zone `Prepare reflection` with text `limited` or `original`, mirror coverage and visible object count | Stand at the toilet mirror, toggle on and off, compare the picture at the mirror's edges and the shadows in it; then a Tracy run. Limits: floors and ceilings unchanged; the first frames of a reflection still create textures and pipelines; a strongly bumpy wall reflection could miss an object near the mirror's edge. |
 | Local descriptor tracking | No dedicated plot; watch translation-worker lock time and RHI waits in Tracy | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot; watch translation-worker time in Tracy | Same image with all upscaling modes; no visual change expected. |
 | Keep buffer views out of resource view tracking | No dedicated plot; watch RHI thread time in Tracy | Same image with DLSS/FSR upscaling and frame generation; no visual change expected. |
