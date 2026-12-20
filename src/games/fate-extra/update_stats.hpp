@@ -60,6 +60,12 @@ struct OwnerStats {
   bool has_sample_tick = false;
 };
 
+struct TextBoxFunction {
+  uint8_t* slot = nullptr;
+  void* original = nullptr;
+  std::string name;
+};
+
 struct State {
   ComponentTick component_tick = nullptr;
   ActorTick actor_tick = nullptr;
@@ -71,6 +77,7 @@ struct State {
   WasRecentlyRendered was_recently_rendered = nullptr;
   GenerateText generate_text = nullptr;
   GenerateTextCall generate_text_call = nullptr;
+  GenerateTextCall generate_text_exec = nullptr;
   ParseText parse_text = nullptr;
   ClearOldCharacters clear_old_characters = nullptr;
   CreateCharacters create_characters = nullptr;
@@ -83,10 +90,42 @@ struct State {
   uint64_t add_child_calls = 0u;
   uint64_t tick_index = 0u;
   uint32_t window_ticks = 0u;
+  const uint8_t* text_begin = nullptr;
+  std::size_t text_size = 0u;
+  std::array<TextBoxFunction, 64> text_box_functions = {};
+  std::size_t text_box_function_count = 0u;
+  bool text_box_installed = false;
   std::unordered_map<const void*, OwnerStats> owners;
   bool installed = false;
 };
 inline State state;
+
+template <std::size_t Index>
+inline void __fastcall TextBoxCall(uint8_t* context, uint8_t* stack, void* result) {
+  const GenerateTextCall original =
+      reinterpret_cast<GenerateTextCall>(state.text_box_functions[Index].original);
+  if (!game_objects::IsGameThread() || !TracyIsConnected) {
+    original(context, stack, result);
+    return;
+  }
+  ZoneScopedN("Text box call");
+  const void* caller = nullptr;
+  if (stack != nullptr) {
+    std::memcpy(&caller, stack + 0x10, sizeof(caller));
+  }
+  const std::string zone_text = std::format(
+      "{} widget={:x} caller={}", state.text_box_functions[Index].name,
+      reinterpret_cast<uintptr_t>(context), game_objects::ObjectName(caller));
+  ZoneText(zone_text.data(), zone_text.size());
+  original(context, stack, result);
+}
+
+template <std::size_t... Index>
+inline constexpr std::array<GenerateTextCall, sizeof...(Index)> MakeTextBoxCalls(
+    std::index_sequence<Index...>) {
+  return {&TextBoxCall<Index>...};
+}
+inline constexpr auto TEXT_BOX_CALLS = MakeTextBoxCalls(std::make_index_sequence<64>{});
 
 inline constexpr std::array<int, 63> COMPONENT_TICK_PATTERN = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48,
@@ -374,6 +413,92 @@ inline uint8_t __fastcall HookRequestAsset(uint8_t* context, uint8_t* soft_path)
 }
 
 inline void __fastcall HookGenerateTextCall(uint8_t* context, uint8_t* stack, void* result) {
+  if (game_objects::IsGameThread() && !state.text_box_installed) {
+    state.text_box_installed = true;
+    const uint8_t* generate_text_function = nullptr;
+    const uint8_t* owner_class = nullptr;
+    const uint8_t* search_class = nullptr;
+    if (context != nullptr && game_objects::IsUsable(context)) {
+      std::memcpy(&search_class, context + 0x10, sizeof(search_class));
+    }
+    while (search_class != nullptr && game_objects::IsUsable(search_class)) {
+      const uint8_t* child = nullptr;
+      std::memcpy(&child, search_class + 0x48, sizeof(child));
+      while (child != nullptr && game_objects::IsUsable(child)) {
+        if (game_objects::NameText(child + 0x18) == "GenerateText") {
+          generate_text_function = child;
+          owner_class = search_class;
+          break;
+        }
+        const uint8_t* next = nullptr;
+        std::memcpy(&next, child + 0x28, sizeof(next));
+        child = next;
+      }
+      if (generate_text_function != nullptr) break;
+      if (child != nullptr) break;
+      const uint8_t* super = nullptr;
+      std::memcpy(&super, search_class + 0x40, sizeof(super));
+      search_class = super;
+    }
+
+    std::size_t func_offset = 0u;
+    if (generate_text_function != nullptr && owner_class != nullptr && state.generate_text_exec != nullptr) {
+      for (std::size_t offset = 0xB0u; offset < 0x100u; offset += 8u) {
+        void* value = nullptr;
+        std::memcpy(&value, generate_text_function + offset, sizeof(value));
+        if (value == reinterpret_cast<void*>(state.generate_text_exec)) {
+          func_offset = offset;
+          break;
+        }
+      }
+    }
+    const uint8_t* function_class = nullptr;
+    if (func_offset != 0u) {
+      std::memcpy(&function_class, generate_text_function + 0x10, sizeof(function_class));
+      if (function_class == nullptr || !game_objects::IsUsable(function_class)) {
+        func_offset = 0u;
+      }
+    }
+    if (func_offset == 0u || state.text_begin == nullptr || state.text_size == 0u) {
+      renodx::utils::log::e(
+          "fate-extra update_stats: text box GenerateText function or Func slot was not found; text box calls are not recorded.");
+    } else {
+      const uintptr_t text_begin = reinterpret_cast<uintptr_t>(state.text_begin);
+      const uintptr_t text_end = text_begin + state.text_size;
+      const uint8_t* child = nullptr;
+      std::memcpy(&child, owner_class + 0x48, sizeof(child));
+      while (child != nullptr && game_objects::IsUsable(child)) {
+        const uint8_t* next = nullptr;
+        std::memcpy(&next, child + 0x28, sizeof(next));
+        if (child != generate_text_function) {
+          const uint8_t* child_class = nullptr;
+          std::memcpy(&child_class, child + 0x10, sizeof(child_class));
+          if (child_class == nullptr || !game_objects::IsUsable(child_class)) break;
+          if (child_class == function_class) {
+            void* original = nullptr;
+            std::memcpy(&original, child + func_offset, sizeof(original));
+            const uintptr_t address = reinterpret_cast<uintptr_t>(original);
+            if (address >= text_begin && address < text_end) {
+              if (state.text_box_function_count >= state.text_box_functions.size()) {
+                renodx::utils::log::e(
+                    "fate-extra update_stats: text box has more than 64 functions; remaining text box calls are not recorded.");
+                break;
+              }
+              TextBoxFunction& entry = state.text_box_functions[state.text_box_function_count];
+              entry.slot = const_cast<uint8_t*>(child) + func_offset;
+              entry.original = original;
+              entry.name = game_objects::NameText(child + 0x18);
+              void* const trampoline =
+                  reinterpret_cast<void*>(TEXT_BOX_CALLS[state.text_box_function_count]);
+              std::memcpy(entry.slot, &trampoline, sizeof(trampoline));
+              ++state.text_box_function_count;
+            }
+          }
+        }
+        child = next;
+      }
+    }
+  }
   if (!game_objects::IsGameThread() || !TracyIsConnected) {
     state.generate_text_call(context, stack, result);
     return;
@@ -593,6 +718,8 @@ inline void OnInitDevice(reshade::api::device* device) {
           "fate-extra update_stats: main module .text section is unavailable; update stats unavailable.");
       return;
     }
+    state.text_begin = text.begin;
+    state.text_size = text.size;
     const uint8_t* const component_tick =
         pattern_scan::FindUniquePattern(text.begin, text.size, COMPONENT_TICK_PATTERN);
     if (component_tick == nullptr) {
@@ -742,6 +869,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     hooks.emplace_back(&state.generate_text, &HookGenerateText);
   }
   if (state.generate_text_call != nullptr) {
+    state.generate_text_exec = state.generate_text_call;
     hooks.emplace_back(&state.generate_text_call, &HookGenerateTextCall);
   }
   if (state.parse_text != nullptr) {
@@ -772,6 +900,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.was_recently_rendered = nullptr;
     state.generate_text = nullptr;
     state.generate_text_call = nullptr;
+    state.generate_text_exec = nullptr;
     state.parse_text = nullptr;
     state.clear_old_characters = nullptr;
     state.create_characters = nullptr;
@@ -834,6 +963,21 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     renodx::utils::log::e("fate-extra update_stats: hook removal failed: ", error.what());
     return;
   }
+  for (std::size_t i = 0u; i < state.text_box_function_count; ++i) {
+    TextBoxFunction& entry = state.text_box_functions[i];
+    if (entry.slot == nullptr) continue;
+    void* current = nullptr;
+    std::memcpy(&current, entry.slot, sizeof(current));
+    if (current == reinterpret_cast<void*>(TEXT_BOX_CALLS[i])) {
+      std::memcpy(entry.slot, &entry.original, sizeof(entry.original));
+    }
+  }
+  for (TextBoxFunction& entry : state.text_box_functions) {
+    entry = {};
+  }
+  state.text_box_function_count = 0u;
+  state.text_box_installed = false;
+  state.generate_text_exec = nullptr;
   // The pattern scan runs once per process, so keep the targets for the next device.
   state.owners.clear();
   state.depth = 0u;
