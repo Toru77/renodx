@@ -18,6 +18,7 @@
 #include "../../utils/state.hpp"
 #include "./bone_upload.hpp"
 #include "./buffer_updates.hpp"
+#include "./check_reflections.hpp"
 #include "./delay_battle_start.hpp"
 #include "./descriptor_tracking.hpp"
 #include "./early_files.hpp"
@@ -362,6 +363,18 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::early_menus::state.installed; },
     },
+    new renodx::utils::settings::Setting{
+        .key = "CheckReflectionsFirst",
+        .binding = &options::check_reflections_first,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Check Reflections First",
+        .section = "Performance",
+        .tooltip = "Waits up to a few frames for the visibility check before drawing a mirror or floor reflection that just came into view. Hidden reflections are then never drawn. A visible one can appear slightly later.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::check_reflections::state.installed; },
+    },
 #endif
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BULLET,
@@ -535,6 +548,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::light_interactions::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::lighting_textures::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::split_object_setup::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::check_reflections::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::spread_loading::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::lighting_updates::OnInitDevice);
@@ -579,6 +593,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::light_interactions::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::lighting_textures::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::split_object_setup::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::check_reflections::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::spread_loading::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::delay_battle_start::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_textures::OnDestroyDevice);
@@ -596,6 +611,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::light_interactions::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lighting_textures::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::split_object_setup::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::check_reflections::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::spread_loading::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lighting_updates::OnInitDevice);
@@ -640,6 +656,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::light_interactions::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::lighting_textures::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::split_object_setup::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::check_reflections::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::spread_loading::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::delay_battle_start::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_textures::OnDestroyDevice);

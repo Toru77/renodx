@@ -49,6 +49,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Keep Upload Memory | Game | Render thread and task threads (fewer upload page allocations under the allocator lock) | Keep Upload Memory, `KeepUploadMemory` | Yes | `upload_pages.hpp` |
 | Load Files Early | Game | Game thread | Load Files Early, `LoadFilesEarly` | Yes | `early_files.hpp` |
 | Build Menus Early | Game | Game thread | Build Menus Early, `BuildMenusEarly` | Yes | `early_menus.hpp` |
+| Check Reflections First | Game | Render thread | Check Reflections First, `CheckReflectionsFirst` | Yes | `check_reflections.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
@@ -56,6 +57,8 @@ All RVAs in this document are offsets from the base of the current game executab
 | No vertex and index buffer tracking | Addon | Command translation workers | None | Always on | `addon.cpp` |
 
 ## Stutter results
+
+Trace names changed on 2026-12-20: new fate2 = old fate20, fate3 = old fate21, fate4 = old fate30; old fate2-19 and 22-29 are deleted. fate5 is the first school hallway capture. This document uses the old numbers for everything before fate5.
 
 Baseline is the first capture of these moments (fate22), with the earlier render and RHI optimizations already active, so it is not the unmodified game. Latest is fate30. Times are the longest frame of each moment.
 
@@ -1029,6 +1032,56 @@ The Tracy build keeps the `Create menu` zone (class name) in the hook and adds a
 - Target RVAs: CreateMenu `0x31360C0`; Initialize `0x314F870` (address only, never called by us); UserWidget class getter call site `0x3137A40`; SetPlayer `0x3181740`; MakePlayer `0x36D9E70`; IsPlayerValid `0x36E9580`; ForEachChild `0x31412D0`; Rename `0x1E50A90`
 - Setting: label `Build Menus Early`, key `BuildMenusEarly`
 
+### Check Reflections First
+
+**What the game does**
+
+In the school hallway capture (fate5), turning the camera at one spot caused 12 stutters: the first was 76.8 + 55.9 ms, and later ones were 25-38 ms followed by 22-28 ms. In each, three planar reflections drew the whole scene in two consecutive frames (6 extra scene draws) and then stopped. `FScene::UpdatePlanarReflectionContents` (`DrawReflection`, RVA `0x24a4340`) skips a reflection when its occlusion query says hidden, but a query result exists only two frames after the reflection enters the view. Without a result it counts as visible. When the reflection leaves the view its history is lost, so the stutter repeats on every turn. Render thread time in these draws was 27 + 14.6 ms in the first stutter and 14-19 ms in the slowest frame of the later ones. The queries are issued by the main view (`0x25ab230`, from the scene's reflection list), independent of whether the reflection was drawn, so skipping the drawing does not stop the query.
+
+**What we do**
+
+`check_reflections.hpp` finds `DrawReflection` by unique byte pattern, checks the layout bytes at `+0xE8`, `+0x181`, `+0x18E`, `+0x25D`, `+0x2A7`, `+0x2B8` and `+0x2DC`, and resolves its three calls: `IntersectBox` (`0x3566020`) at `+0x251`, `FindHistory` (`0x246d750`) at `+0x2C7` and `GetBufferedFrames` (`0x25c0bb0`) at `+0x2D7`. It hooks `DrawReflection`.
+
+On each call it computes the reflection proxy's bounds center and half extent from the six floats at `proxy + 0` and loops over the scene renderer's views at `main_renderer + 0xE0` (count at `+0xE8`, stride `0x6860`). A view is in view when `dot(plane.xyz, view position at view + 0x60C) - plane.w > 0` and `IntersectBox(view + 0xC20, origin, extent)` is true, the same tests as the original. It remembers the first in-view view and its view state at view `+0x1740`.
+
+Entries are a fixed array of 32 in the module state, each `{id, view_state, skipped, done, used}`, keyed by the reflection id at `proxy + 0x74` and the first in-view view's state. When no view is in view, all entries with this id whose view state belongs to one of this renderer's views are cleared, so a second scene view does not reset the main one; the original then runs. Any in-view view without a view state calls only the original.
+
+Otherwise, for each in-view view it reads `latency = GetBufferedFrames() + 1`, `next = frame counter at view_state + 0x2B4 + 1`, `index = next % latency` (signed, as in the original) and calls `FindHistory(view_state + 0x368, id, proxy + 0x74)`. A result exists when the pointer at `history + index * 16` is non-null and the `int32` at `history + 0x30 + index * 4` equals `next - latency`. A latency outside 1 to 4 calls only the original. If any in-view view has a result, the entry is marked done and the original runs. If not, an already done entry or one that has skipped `latency` times is marked done and the original runs. Otherwise the skip count is incremented and the original runs with a local copy of the plane whose `w` is `FLT_MAX`; the original then takes its own "camera is behind the reflection" path for every view, draws nothing and releases the reflection renderer normally. The game's own plane, views and renderer are never changed, and the original is always called because it owns and frees the renderer. When the array is full, a new entry overwrites the next slot in round robin.
+
+The hook runs on the render thread only, with no locks, allocation or logging, and the entry array and scan targets are kept across the hook lifetime and cleared on device destroy. In Tracy builds, a `Draw reflection` zone carries the text `waiting for visibility check` when the local plane is passed, or `original` otherwise.
+
+**Why it is safe**
+
+- The original is always called exactly once with the same arguments, except for the local plane copy with `w = FLT_MAX`, which the original already handles as the camera-behind path and still frees the renderer.
+- Drawing is skipped only while a reflection has just entered the view, has no visibility result yet, and has skipped fewer than `latency` times. With a result, or after that limit, the original decides. A skipped reflection is never marked done prematurely, and once done it stays done until it leaves the view.
+- The occlusion queries are issued by the main view independently of the draw, so skipping the drawing does not stop them.
+- The query history uses the same `FindHistory` call and the same index and frame test as the original. Missing view states and latency outside 1 to 4 fall back to the original.
+- Limits: a visible reflection can appear two frames late; the first stutter also has first-time pipeline creation (30 pipelines, ~10 ms) which this does not change.
+
+**When it steps aside**
+
+- Option off, or `main_renderer`, `proxy` or `plane` is null: calls only the original.
+- No view in view: clears matching entries for this id and calls only the original.
+- Any in-view view without a view state, or latency outside 1 to 4: calls only the original.
+- A visibility result exists: marks the entry done and calls only the original.
+- Entry already done or already skipped `latency` times: marks it done and calls only the original.
+- Main module `.text` unavailable, pattern missing, any layout byte check failing, or any `E8` call not targeting its expected function inside `.text`: one warning, nothing installed.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook, clears the entries and keeps the scan targets for the next device.
+
+**Measured effect**
+
+- Not measured yet.
+- Baseline (fate5, school hallway, standing still and turning): 12 stutters at one spot. First 76.8 + 55.9 ms, later ones 25-38 ms followed by 22-28 ms; in each, three planar reflections draw the whole scene in two consecutive frames (6 extra scene draws), then stop.
+- Render thread time in these draws: 27 + 14.6 ms in the first stutter, 14-19 ms in the slowest frame of the later ones.
+- Limits: a visible reflection can appear two frames late; the first stutter also has first-time pipeline creation (30 pipelines, ~10 ms) which this does not change.
+
+**Code**
+
+- File: `src/games/fate-extra/check_reflections.hpp`
+- Main functions: `HookDrawReflection`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `DrawReflection` `0x24a4340`; `IntersectBox` `0x3566020`; `FindHistory` `0x246d750`; `GetBufferedFrames` `0x25c0bb0`; view count at main renderer `+0xE8`, view array at `+0xE0`, view state at view `+0x1740`, history map at view state `+0x368`, frame counter at view state `+0x2B4`, reflection id at proxy `+0x74`
+- Setting: label `Check Reflections First`, key `CheckReflectionsFirst`
+
 ## Addon optimizations
 
 ### Local descriptor tracking
@@ -1264,6 +1317,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Keep Upload Memory | Existing `CreateResource` zones show 4194304 byte buffers | Same capture as Create Textures Early; toggle off and on. Expected: fewer or no new pages at a battle start once the game has loaded textures before; the first heavy load still creates them. |
 | Load Files Early | Tracy zone `Load file early`; Tracy log line for the final counts and memory numbers | Start, wait on the map for about a minute, trigger several pop-ups and notifications, two battles in a row including using the buttons, return, change area, toggle both off and on, quit; then a second launch because the learned lists help from then on. Check the Tracy log for the final counts and memory numbers, including video memory usage and budget. Limits: creating the pop-up, its text layout and scripts remain; more memory. |
 | Build Menus Early | Tracy zones `Build menu early` and `Create menu` | Same run: menu buttons appear and work, scripts and player context are right, no crash on menu open/close, area change, toggle off and on, and quit. Limits: first use of a menu never seen is not helped; more memory. |
+| Check Reflections First | Tracy zone `Draw reflection` with text `waiting for visibility check` or `original` | Mirrors and floor reflections appear correctly. Turning the camera so a reflection comes into view can show a visible reflection up to two frames late; hidden reflections are not drawn. Test the school hallway spot by turning, battles, area changes, toggle off and on. |
 | Local descriptor tracking | No dedicated plot; watch translation-worker lock time and RHI waits in Tracy | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot; watch translation-worker time in Tracy | Same image with all upscaling modes; no visual change expected. |
 | Keep buffer views out of resource view tracking | No dedicated plot; watch RHI thread time in Tracy | Same image with DLSS/FSR upscaling and frame generation; no visual change expected. |

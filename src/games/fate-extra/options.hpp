@@ -47,6 +47,7 @@ inline float create_textures_early = 1.f;
 inline float keep_upload_memory = 1.f;
 inline float load_files_early = 1.f;
 inline float build_menus_early = 1.f;
+inline float check_reflections_first = 1.f;
 inline float frame_generation = static_cast<float>(FrameGeneration::OFF);
 inline float startup_frame_generation = static_cast<float>(FrameGeneration::OFF);
 inline float dlss_frame_multiplier = 2.f;
