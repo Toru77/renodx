@@ -19,8 +19,10 @@
 #include "./bone_upload.hpp"
 #include "./buffer_updates.hpp"
 #include "./descriptor_tracking.hpp"
+#include "./feedback_buffer.hpp"
 #include "./light_interactions.hpp"
 #include "./material_updates.hpp"
+#include "./object_updates.hpp"
 #include "./options.hpp"
 #include "./presentation.hpp"
 #include "./render_scale.hpp"
@@ -32,8 +34,8 @@
 #include "./frame_generation/dlssg.hpp"
 #include "./frame_generation/fsrfg.hpp"
 #ifdef FATE_EXTRA_TRACY
+#include "./hair_shadow_stats.hpp"
 #include "./profiling.hpp"
-#include "./unchanged_work.hpp"
 #endif
 
 namespace {
@@ -169,6 +171,28 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::buffer_updates::state.installed; },
     },
+    new renodx::utils::settings::Setting{
+        .key = "SkipUnchangedObjects",
+        .binding = &options::skip_unchanged_objects,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Skip Unchanged Objects",
+        .section = "Performance",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::object_updates::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ReuseFeedbackBuffer",
+        .binding = &options::reuse_feedback_buffer,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Reuse Feedback Buffer",
+        .section = "Performance",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::feedback_buffer::state.installed; },
+    },
 #ifdef FATE_EXTRA_TRACY
     new renodx::utils::settings::Setting{
         .key = "CheckMaterialUpdates",
@@ -201,7 +225,10 @@ renodx::utils::settings::Settings settings = {
         .label = "Count Unchanged Work",
         .section = "Performance",
         .labels = {"Off", "On"},
-        .is_visible = []() { return fate_extra::unchanged_work::state.installed; },
+        .is_visible = []() {
+          return fate_extra::hair_shadow_stats::state.installed
+                 || fate_extra::object_updates::state.installed;
+        },
     },
 #endif
     new renodx::utils::settings::Setting{
@@ -350,14 +377,18 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::present>(fate_extra::profiling::OnPresent);
       reshade::register_event<reshade::addon_event::finish_present>(fate_extra::profiling::OnFinishPresent);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
-      reshade::register_event<reshade::addon_event::init_device>(fate_extra::unchanged_work::OnInitDevice);
-      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::unchanged_work::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::hair_shadow_stats::OnInitDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::hair_shadow_stats::OnDestroyDevice);
 #endif
       reshade::register_event<reshade::addon_event::create_resource_view>(fate_extra::buffer_updates::OnCreateResourceView);
       reshade::register_event<reshade::addon_event::init_resource_view>(fate_extra::buffer_updates::OnInitResourceView);
       reshade::register_event<reshade::addon_event::destroy_resource>(fate_extra::buffer_updates::OnDestroyResource);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::buffer_updates::OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::buffer_updates::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::feedback_buffer::OnInitDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::feedback_buffer::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::object_updates::OnInitDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::object_updates::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::bone_upload::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::light_interactions::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::material_updates::OnInitDevice);
@@ -429,6 +460,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_resource>(fate_extra::buffer_updates::OnDestroyResource);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::buffer_updates::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::buffer_updates::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::feedback_buffer::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::feedback_buffer::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::object_updates::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::object_updates::OnDestroyDevice);
 #ifdef FATE_EXTRA_TRACY
       reshade::unregister_event<reshade::addon_event::create_pipeline>(fate_extra::profiling::OnCreatePipeline);
       reshade::unregister_event<reshade::addon_event::create_resource>(fate_extra::profiling::OnCreateResource);
@@ -460,8 +495,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::profiling::OnPresent);
       reshade::unregister_event<reshade::addon_event::finish_present>(fate_extra::profiling::OnFinishPresent);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
-      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::unchanged_work::OnInitDevice);
-      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::unchanged_work::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::hair_shadow_stats::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::hair_shadow_stats::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_resource>(fate_extra::profiling::OnInitResource);
       reshade::unregister_event<reshade::addon_event::init_pipeline>(fate_extra::profiling::OnInitPipeline);
 #endif

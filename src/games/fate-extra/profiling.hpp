@@ -59,16 +59,19 @@ struct FrameStats {
   uint64_t object_updates = 0u;
   uint64_t object_updates_identical = 0u;
   uint64_t object_updates_same_place = 0u;
-  uint64_t bone_uploads = 0u;
-  uint64_t bone_uploads_same_as_last = 0u;
-  uint64_t bone_uploads_same_as_both = 0u;
-  uint64_t bones_same_as_both = 0u;
-  uint64_t skinned_mesh_updates = 0u;
-  uint64_t skinned_mesh_updates_not_drawn = 0u;
-  uint64_t bone_uploads_not_drawn = 0u;
-  uint64_t tile_buffers_created = 0u;
-  uint64_t tile_buffers_same_size = 0u;
+  uint64_t object_updates_skipped = 0u;
+  uint64_t object_updates_identical_kept = 0u;
+  uint64_t bounds_inside_5 = 0u;
+  uint64_t bounds_inside_10 = 0u;
+  uint64_t bounds_inside_20 = 0u;
+  uint64_t feedback_buffers_created = 0u;
+  uint64_t feedback_buffers_reused = 0u;
+  uint64_t hair_shadow_views = 0u;
+  uint64_t hair_shadow_views_empty = 0u;
+  uint64_t hair_shadow_views_hidden = 0u;
+  uint64_t hair_shadow_meshes = 0u;
   double unchanged_work_count_ms = 0.0;
+  double object_update_hook_ms = 0.0;
 };
 
 struct FrameStatsState {
@@ -676,16 +679,19 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
   TracyPlot("Object updates", static_cast<int64_t>(snapshot.object_updates));
   TracyPlot("Object updates identical", static_cast<int64_t>(snapshot.object_updates_identical));
   TracyPlot("Object updates same place", static_cast<int64_t>(snapshot.object_updates_same_place));
-  TracyPlot("Bone uploads", static_cast<int64_t>(snapshot.bone_uploads));
-  TracyPlot("Bone uploads same as last", static_cast<int64_t>(snapshot.bone_uploads_same_as_last));
-  TracyPlot("Bone uploads same as both", static_cast<int64_t>(snapshot.bone_uploads_same_as_both));
-  TracyPlot("Bones same as both", static_cast<int64_t>(snapshot.bones_same_as_both));
-  TracyPlot("Skinned mesh updates", static_cast<int64_t>(snapshot.skinned_mesh_updates));
-  TracyPlot("Skinned mesh updates not drawn", static_cast<int64_t>(snapshot.skinned_mesh_updates_not_drawn));
-  TracyPlot("Bone uploads not drawn", static_cast<int64_t>(snapshot.bone_uploads_not_drawn));
-  TracyPlot("Tile buffers created", static_cast<int64_t>(snapshot.tile_buffers_created));
-  TracyPlot("Tile buffers same size", static_cast<int64_t>(snapshot.tile_buffers_same_size));
+  TracyPlot("Object updates skipped", static_cast<int64_t>(snapshot.object_updates_skipped));
+  TracyPlot("Object updates identical kept", static_cast<int64_t>(snapshot.object_updates_identical_kept));
+  TracyPlot("Bounds inside 5%", static_cast<int64_t>(snapshot.bounds_inside_5));
+  TracyPlot("Bounds inside 10%", static_cast<int64_t>(snapshot.bounds_inside_10));
+  TracyPlot("Bounds inside 20%", static_cast<int64_t>(snapshot.bounds_inside_20));
+  TracyPlot("Feedback buffers created", static_cast<int64_t>(snapshot.feedback_buffers_created));
+  TracyPlot("Feedback buffers reused", static_cast<int64_t>(snapshot.feedback_buffers_reused));
+  TracyPlot("Hair shadow views", static_cast<int64_t>(snapshot.hair_shadow_views));
+  TracyPlot("Hair shadow views empty", static_cast<int64_t>(snapshot.hair_shadow_views_empty));
+  TracyPlot("Hair shadow views hidden", static_cast<int64_t>(snapshot.hair_shadow_views_hidden));
+  TracyPlot("Hair shadow meshes", static_cast<int64_t>(snapshot.hair_shadow_meshes));
   TracyPlot("Unchanged work count ms", snapshot.unchanged_work_count_ms);
+  TracyPlot("Object update hook ms", snapshot.object_update_hook_ms);
   if (plot_gpu) {
     TracyPlot("GPU busy ms", gpu_busy_ms);
     TracyPlot("GPU span ms", gpu_span_ms);
