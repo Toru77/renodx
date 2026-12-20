@@ -21,6 +21,7 @@
 #include "./descriptor_tracking.hpp"
 #include "./feedback_buffer.hpp"
 #include "./light_interactions.hpp"
+#include "./lighting_textures.hpp"
 #include "./material_updates.hpp"
 #include "./object_updates.hpp"
 #include "./options.hpp"
@@ -40,6 +41,7 @@
 #ifdef FATE_EXTRA_TRACY
 #include "./hair_shadow_stats.hpp"
 #include "./profiling.hpp"
+#include "./slow_work_stats.hpp"
 #endif
 
 namespace {
@@ -243,6 +245,18 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::scene_texture_size::state.installed; },
     },
+    new renodx::utils::settings::Setting{
+        .key = "PoolLightingTextures",
+        .binding = &options::pool_lighting_textures,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Pool Lighting Textures",
+        .section = "Performance",
+        .tooltip = "Creates a new map's lighting textures in the game's own texture pool, which shortens the stutter when a battle or area loads.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::lighting_textures::state.installed; },
+    },
 #ifdef FATE_EXTRA_TRACY
     new renodx::utils::settings::Setting{
         .key = "CheckMaterialUpdates",
@@ -429,6 +443,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::hair_shadow_stats::OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::hair_shadow_stats::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::slow_work_stats::OnInitDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::slow_work_stats::OnDestroyDevice);
 #endif
       reshade::register_event<reshade::addon_event::create_resource_view>(fate_extra::buffer_updates::OnCreateResourceView);
       reshade::register_event<reshade::addon_event::init_resource_view>(fate_extra::buffer_updates::OnInitResourceView);
@@ -441,6 +457,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::object_updates::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::bone_upload::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::light_interactions::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::lighting_textures::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::material_updates::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::presentation::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::render_scale::OnInitDevice);
@@ -477,6 +494,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::render_scale::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::bone_upload::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::light_interactions::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::lighting_textures::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::material_updates::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::render_thread_stop::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::render_target_wait::OnDestroyDevice);
@@ -487,6 +505,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::bone_upload::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::light_interactions::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lighting_textures::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::material_updates::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::presentation::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::render_scale::OnInitDevice);
@@ -523,6 +542,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::render_scale::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::bone_upload::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::light_interactions::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::lighting_textures::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::material_updates::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::render_thread_stop::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::render_target_wait::OnDestroyDevice);
@@ -571,6 +591,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::hair_shadow_stats::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::hair_shadow_stats::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::slow_work_stats::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::slow_work_stats::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_resource>(fate_extra::profiling::OnInitResource);
       reshade::unregister_event<reshade::addon_event::init_pipeline>(fate_extra::profiling::OnInitPipeline);
 #endif

@@ -22,7 +22,7 @@ All RVAs in this document are offsets from the base of the current game executab
 - **Targets**: game functions are found by unique byte patterns in the main module's `.text` section, followed by extra checks: target addresses must be inside `.text`, target functions must start with expected bytes, and call-site displacements must resolve to the expected functions. A mismatch logs one warning, installs nothing for that optimization, and the game runs unmodified. If detour installation throws, an error is logged and the hooks are cleared. Two changes have an optional sub-part: for the render target tidy-up wait and for the cached light spheres, a mismatch in the sub-part logs a warning and installs the main part without that sub-part. The patterns and prefix checks do not validate field offsets. Structure field offsets in all files, and the material instance vtable at `module base + 0x5222C40` in `material_updates.hpp`, are fixed values for the current executable. After a game update the offsets must be checked again even if all patterns still match. A wrong vtable value only means that material results are never reused.
 - **Lifetime**: the scan runs once per process. Detour hooks are installed at `init_device` and removed at `destroy_device`. ReShade event handlers are registered at addon attach and unregistered at detach. Targets are kept across device recreation.
 - **Scope**: only files in `src/games/fate-extra/` are changed. Shared `src/utils` and `src/mods` code is not changed. The separate `renodx-ue-extended` addon is not changed, hooked or patched, and its behaviour must stay the same.
-- **Measurement**: profiling plots, counters and check toggles exist only in builds with `FATE_EXTRA_TRACY` defined. Release builds contain none of them.
+- **Measurement**: profiling plots, counters and check toggles exist only in builds with `FATE_EXTRA_TRACY` defined. Release builds contain none of them. The Tracy build also records the game's file loads, loading waits and menu create and show work as zones, labelled only with file or class names.
 
 ## Summary
 
@@ -39,6 +39,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Large Upload Pool | Game | RHI thread (through buffer view updates) | Large Upload Pool, `LargeUploadPool` | New pools only; restart for full effect | `upload_pool.hpp` |
 | Skip Hidden Skeletons | Game | Render thread and RHI thread (fewer buffer view updates) | Skip Hidden Skeletons, `SkipHiddenSkeletons` | Yes | `skeleton_updates.hpp` |
 | Keep Scene Texture Size | Game | Render thread and RHI thread (no scene texture recreation) | Keep Scene Texture Size, `KeepSceneTextureSize` | Yes | `scene_texture_size.hpp` |
+| Pool Lighting Textures | Game | Render thread | Pool Lighting Textures, `PoolLightingTextures` | Yes; textures created later | `lighting_textures.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
@@ -581,6 +582,49 @@ The dialogue portrait is a scene capture that needs a 1400x1440 scene buffer whi
 - Target RVA: pattern at `0x253259e`; `ComputeDesiredSize` at `0x2532470`
 - Setting: label `Keep Scene Texture Size`, key `KeepSceneTextureSize`
 
+### Pool Lighting Textures
+
+**What the game does**
+
+At a battle start, one frame took 98.4 ms in a capture. The render thread created 64 volumetric lightmap textures in that frame, about 0.32 ms each (~21 ms total), as committed resources. Textures the engine places in its own read-only texture pool cost 0.01 to 0.05 ms each. The pool allocation function at RVA `0x2180E30` rejects these lighting textures only because their descriptor has the unordered-access flag; its heaps hold non-render-target textures, which includes unordered-access textures.
+
+**What we do**
+
+`lighting_textures.hpp` finds seven unique byte patterns and installs one batch of detours for the two layer texture creators and the allocation function. The layer texture creators are at RVAs `0x387F670` and `0x387FBA0`. Both create the texture synchronously on the render thread, so each hook sets a thread-local flag around the original and restores its previous value. In the allocation hook at RVA `0x2180E30`, when the option is on, the flag is set, the feature is not disabled, the resource is a 3D texture, its flags are exactly `ALLOW_UNORDERED_ACCESS`, its sample count is 1 and its clear value is null, the hook repeats the original pooled read-only texture path instead of creating a committed resource. It uses four called-only functions found by pattern: pool allocate at `0x2180040`, create placed resource at `0x21B0620`, reset location at `0x21AC440` and set location resource at `0x21C1040`. Allocation info and placement use the existing pool allocator and heaps.
+
+When pool allocation succeeds, the hook writes the location fields and calls set location resource, releases the temporary heap reference and returns the create result. If resource allocation info returns `UINT64_MAX`, if pool allocate returns `0xFFFFFFFF` (too large for the pool) or if create placed resource fails, the heap reference is released, the descriptor alignment is restored to 0 and the original function is called unchanged. A failed resource allocation info or create placed resource logs one warning and disables pooling until the process ends; pool allocation returning `0xFFFFFFFF` falls back without disabling. The option is live and affects textures created later.
+
+**Why it is safe**
+
+- Only 3D textures created inside the two layer texture creators with exactly the unordered-access flag, sample count 1 and no clear value are pooled. All other textures get the original call unchanged.
+- The pool placement uses the same allocator, allocation info, location fields and heap release path as the engine's read-only pooled textures. The engine frees these like its other pooled textures (location type 2 with that allocator) after the GPU is done with them.
+- The textures are either filled from initial data or bricks are copied into them before use, and unused bricks are never addressed, so memory that is not zeroed is fine.
+- A pool allocation that is too large falls back to the original without disabling pooling. A failed resource allocation or placement logs one warning and disables the feature until the process exits, while the original still allocates the texture.
+- Turning the option off live sends textures created later through the original unchanged. Textures already placed stay in the pool until the engine frees them.
+- Limits: helps only when a map with this lighting loads; portraits and render targets are not affected.
+
+**When it steps aside**
+
+- Option off: textures created later go through the original allocation path unchanged.
+- Not inside either layer texture creator, not a 3D texture, flags other than exactly `ALLOW_UNORDERED_ACCESS`, sample count not 1, or a non-null clear value: only the original runs.
+- Pool allocate returns `0xFFFFFFFF`: releases any heap reference, resets alignment to 0 and calls the original without disabling.
+- Resource allocation info returns `UINT64_MAX` or create placed resource fails: one warning, pooling disabled until the process ends, original called.
+- Main module `.text` unavailable, any of the seven patterns missing, non-D3D12 device, or failed detour install: one warning or error, nothing installed.
+- Device destroy removes the hooks and needs no cleanup of already placed textures. Pattern targets are kept for the next device.
+
+**Measured effect**
+
+- Not measured yet; baseline numbers only.
+- Baseline evidence: a battle start frame took 98.4 ms in one capture; 64 volumetric lightmap textures were created on the render thread at about 0.32 ms each (~21 ms total); textures placed in the engine's own pool cost 0.01 to 0.05 ms each.
+- Limits: helps only when a map with this lighting loads; portraits and render targets are not affected.
+
+**Code**
+
+- File: `src/games/fate-extra/lighting_textures.hpp`
+- Main functions: `HookCreateLayerTextureA`, `HookCreateLayerTextureB`, `HookAllocateTexture`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: layer texture A `0x387F670`; layer texture B `0x387FBA0`; allocate texture `0x2180E30`; pool allocate `0x2180040` (called only); create placed resource `0x21B0620` (called only); reset location `0x21AC440` (called only); set location resource `0x21C1040` (called only)
+- Setting: label `Pool Lighting Textures`, key `PoolLightingTextures`
+
 ## Addon optimizations
 
 ### Local descriptor tracking
@@ -814,6 +858,7 @@ Keep the relevant check on during a correctness pass through NPCs, area changes,
 | Large Upload Pool | Plot `Upload pools created`; `Check Buffer Updates` on for view checks. Also watch `Buffer view updates fast` versus `Buffer view updates` | `Buffer view updates check failed` = 0 | Characters look the same; bone data passes through these views. Test NPC area, area change, menu, cutscene. Remember the change fully applies after a game restart. |
 | Skip Hidden Skeletons | No new plot. Use `Bone copies` (and `Bones copied`) and `Buffer view updates` / `Buffer view updates fast`; `Check Buffer Updates` should stay at 0 failures | `Buffer view updates check failed` = 0 if that check is on | Characters near and far, quick camera turns toward NPCs that were behind, shadows of characters outside the view, cutscene, area change, quit. Expected from the engine code: when a character is drawn again after skipped updates, its motion vectors can lack the animation part for one frame. |
 | Keep Scene Texture Size | No new plot. Existing `CreateResource` zones and Hitch messages show the result | No check counter | Portraits appear and disappear several times with the toggle on, then off/on, resolution and upscaler quality change, frame generation, cutscene, area change, menu, quit. Expected: no `CreateResource` burst after the first portrait. The first portrait of a session still stutters once, and so does a later larger size; textures stay large after lowering the render scale or resolution until the option is turned off or the game restarts; turning it off live causes one more resize. |
+| Pool Lighting Textures | Plots `Lighting textures pooled`, `Lighting textures not pooled`; no check toggle | No check counter | Lighting on characters looks the same with the toggle on and off after reloading the area. Test one tutorial pop-up, two battles including the way back to the map, an area change, and quit. Expected: `Lighting textures pooled` about 64 at battle start. Limits: helps only when a map with this lighting loads; portraits and render targets are not affected. |
 | Local descriptor tracking | No dedicated plot or check toggle; watch translation-worker lock time and RHI waits in Tracy | No check counter | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot or check toggle; watch translation-worker time in Tracy | No check counter | Same image with all upscaling modes; no visual change expected. |
 | Keep buffer views out of resource view tracking | No dedicated plot or check toggle; watch RHI thread time in Tracy | No check counter | Same image with DLSS/FSR upscaling and frame generation; no visual change expected. |
