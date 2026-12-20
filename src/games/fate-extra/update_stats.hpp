@@ -40,8 +40,9 @@ using ActorTick = void(__fastcall*)(
 using GetOverlappingActors = void(__fastcall*)(uint8_t* component, Array* out, uint8_t* class_filter);
 using CharacterFunction = uint64_t(__fastcall*)(uint8_t* character, bool value);
 using SpawnTalkCharacter = void(__fastcall*)(void* context, void* script_frame, void** result);
-using RequestPreloadCharacter = uint64_t(__fastcall*)(uint8_t* object, void* options);
-using RequestPreloadCharacterDefault = uint64_t(__fastcall*)(uint8_t* object);
+// The game passes the character name by value.
+using RequestPreloadCharacter = uint64_t(__fastcall*)(uint64_t character_name, void* options);
+using RequestPreloadCharacterDefault = uint64_t(__fastcall*)(uint64_t character_name);
 using RequestAsset = uint8_t(__fastcall*)(uint8_t* context, uint8_t* soft_path);
 using WasRecentlyRendered = bool(__fastcall*)(uint8_t* actor, float tolerance);
 
@@ -329,32 +330,28 @@ inline void __fastcall HookSpawnTalkCharacter(void* context, void* script_frame,
   }
 }
 
-inline uint64_t __fastcall HookRequestPreloadCharacter(uint8_t* object, void* options) {
+inline uint64_t __fastcall HookRequestPreloadCharacter(uint64_t character_name, void* options) {
   if (!game_objects::IsGameThread() || !TracyIsConnected) {
-    return state.request_preload_character(object, options);
+    return state.request_preload_character(character_name, options);
   }
   ZoneScopedN("Request character preload");
-  const std::string class_name = ClassName(object);
-  const std::string name = game_objects::ObjectName(object);
-  const uint64_t result = state.request_preload_character(object, options);
-  if (!class_name.empty() || !name.empty()) {
-    const std::string text = std::format("{}|{}", class_name, name);
-    ZoneText(text.data(), text.size());
+  const std::string name = game_objects::NameText(&character_name);
+  const uint64_t result = state.request_preload_character(character_name, options);
+  if (!name.empty()) {
+    ZoneText(name.data(), name.size());
   }
   return result;
 }
 
-inline uint64_t __fastcall HookRequestPreloadCharacterDefault(uint8_t* object) {
+inline uint64_t __fastcall HookRequestPreloadCharacterDefault(uint64_t character_name) {
   if (!game_objects::IsGameThread() || !TracyIsConnected) {
-    return state.request_preload_character_default(object);
+    return state.request_preload_character_default(character_name);
   }
   ZoneScopedN("Request character preload");
-  const std::string class_name = ClassName(object);
-  const std::string name = game_objects::ObjectName(object);
-  const uint64_t result = state.request_preload_character_default(object);
-  if (!class_name.empty() || !name.empty()) {
-    const std::string text = std::format("{}|{}", class_name, name);
-    ZoneText(text.data(), text.size());
+  const std::string name = game_objects::NameText(&character_name);
+  const uint64_t result = state.request_preload_character_default(character_name);
+  if (!name.empty()) {
+    ZoneText(name.data(), name.size());
   }
   return result;
 }
