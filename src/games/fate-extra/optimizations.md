@@ -55,6 +55,22 @@ All RVAs in this document are offsets from the base of the current game executab
 | No Streamline frame generation work while off | Addon | RHI thread (Present) and Streamline worker thread | None | Always on; startup setting decides | `streamline.hpp` |
 | No vertex and index buffer tracking | Addon | Command translation workers | None | Always on | `addon.cpp` |
 
+## Stutter results
+
+Baseline is the first capture of these moments (fate22), with the earlier render and RHI optimizations already active, so it is not the unmodified game. Latest is fate30. Times are the longest frame of each moment.
+
+| Moment | Baseline (fate22) | Latest (fate30) | Change | Extra time over a normal frame |
+| --- | --- | --- | --- | --- |
+| Tutorial pop-up | 39.5 ms (45.1 ms in fate23) | 12.4 ms | -69% | 22.8 -> 6.0 ms (-74%) |
+| Battle scene load | 98.4 ms | 33.0 ms, next 22.6 and 17.5 ms | -66% | 81.7 -> 26.6 ms (-67%) |
+| Battle menus built | 52.5 ms (52.9 ms in fate23) | 11.4 ms | -78% | 35.8 -> 5.0 ms (-86%) |
+
+- Fate22 to fate25 ran with the game's 60 FPS limit, fate26 to fate30 without a limit. The limit adds waiting time to a slow frame, so the plain change is partly caused by the test setup. The last column subtracts a normal frame (16.7 ms with the limit, 6.34 ms without) and is the fairer comparison, but it is still an estimate.
+- Captures without a limit, fate26 to fate30: pop-up 17.5, 11.9, 15.2, 10.5 and 12.4 ms; battle menus 9.7, 9.2, 8.9, 6.9 and 11.4 ms; battle scene load 73.3, 45.7, 44.3, 36.7 and 33.0 ms.
+- The battle scene load is spread over several frames. Only these three frames of fate30 are above 16.67 ms (3 of 2309).
+- Create Textures Early had no textures ready in fate30, because that was its learning battle. Its effect is not included.
+- One run per capture; the release build after fate30 was not captured.
+
 ## Game optimizations
 
 ### Fast Bone Upload
@@ -951,6 +967,7 @@ Work per tick, only when the option is on, the previous tick took at most 18 ms,
 
 - Tutorial pop-up frame 45.1 -> 38.8 ms in the fate24 capture (font read gone, file loads not yet helped).
 - Measured so far in fate25: tutorial pop-up frame 45.1 -> 27.7 ms and battle menu frame 52.9 -> 28.3 ms (all 21 buttons ready), both with the game's 60 FPS limit on, which adds the extra work of a frame on top of 16.6 ms.
+- Without a frame limit: tutorial pop-up frame 17.5 ms in fate26 and 12.4 ms in fate30.
 - Baseline evidence: tutorial pop-up frame 45.1 ms, of which about 8.4 ms loading files and about 3.75 ms reading a font; earlier tutorial pop-up frame 39.5 ms with about 12 ms waiting for two package loads.
 - Fate26: 381 packages loaded, 424 already present, 0 skipped, 956 MB, 9.8 s; video memory 2116 -> 2879 MB; frames over 16.67 ms: 2 of 2336 without a frame limit (average 6.2 ms).
 - Limits: creating the pop-up, its text layout and scripts remain; the first use of a menu that was never seen is not helped; more memory is used. A second launch benefits from the learned list.
@@ -1001,6 +1018,7 @@ The Tracy build keeps the `Create menu` zone (class name) in the hook and adds a
 
 - Battle menu frame 52.9 -> 35.8 ms in the fate24 capture, with 14 of 21 buttons taken (before the 100 microsecond floor and 160 target budget above).
 - Fate25: battle menu frame 52.9 -> 28.3 ms with all 21 buttons ready, both with the game's 60 FPS limit on, which adds the extra work of a frame on top of 16.6 ms.
+- Without a frame limit: battle menu frame 9.7 ms in fate26 and 11.4 ms in fate30.
 - Baseline evidence: battle menu frame 52.9 ms, of which 21 command buttons took about 15.6 ms.
 - Limits: the first use of a menu that was never seen is not helped; more memory is used. A second launch benefits from the learned target list.
 
