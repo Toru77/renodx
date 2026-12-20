@@ -35,6 +35,8 @@ inline float fast_buffer_updates = 1.f;
 inline float skip_unchanged_objects = 1.f;
 inline float reuse_feedback_buffer = 1.f;
 inline float skip_render_thread_stop = 1.f;
+inline float large_upload_pool = 1.f;
+inline float skip_hidden_skeletons = 1.f;
 #ifdef FATE_EXTRA_TRACY
 inline float check_material_updates = 1.f;
 inline float check_buffer_updates = 1.f;

@@ -62,6 +62,7 @@ struct FrameStats {
   uint64_t buffer_view_updates_fast = 0u;
   uint64_t buffer_view_updates_check_failed = 0u;
   double buffer_view_update_ms = 0.0;
+  uint64_t upload_pools_created = 0u;
   uint64_t object_updates = 0u;
   uint64_t object_updates_identical = 0u;
   uint64_t object_updates_same_place = 0u;
@@ -688,6 +689,7 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
   TracyPlot("Buffer view updates fast", static_cast<int64_t>(snapshot.buffer_view_updates_fast));
   TracyPlot("Buffer view updates check failed", static_cast<int64_t>(snapshot.buffer_view_updates_check_failed));
   TracyPlot("Buffer view update ms", snapshot.buffer_view_update_ms);
+  TracyPlot("Upload pools created", static_cast<int64_t>(snapshot.upload_pools_created));
   TracyPlot("Object updates", static_cast<int64_t>(snapshot.object_updates));
   TracyPlot("Object updates identical", static_cast<int64_t>(snapshot.object_updates_identical));
   TracyPlot("Object updates same place", static_cast<int64_t>(snapshot.object_updates_same_place));
