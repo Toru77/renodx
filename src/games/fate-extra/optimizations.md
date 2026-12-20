@@ -42,6 +42,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Pool Lighting Textures | Game | Render thread | Pool Lighting Textures, `PoolLightingTextures` | Yes; textures created later | `lighting_textures.hpp` |
 | Split Object Setup | Game | Render thread and task threads | Split Object Setup, `SplitObjectSetup` | Yes | `split_object_setup.hpp` |
 | Spread Battle Loading | Game | Game thread and render thread (spreads heavy battle start and area load steps over frames) | Spread Battle Loading, `SpreadBattleLoading` | Yes | `spread_loading.hpp` |
+| Delay Battle Start | Game | Game thread (defers the 8.6 ms battle-start callback by one frame) | Delay Battle Start, `DelayBattleStart` | Yes | `delay_battle_start.hpp` |
 | Load Files Early | Game | Game thread | Load Files Early, `LoadFilesEarly` | Yes | `early_files.hpp` |
 | Build Menus Early | Game | Game thread | Build Menus Early, `BuildMenusEarly` | Yes | `early_menus.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
@@ -714,8 +715,8 @@ In Tracy builds, a `Capture sky` zone surrounds the original capture when pendin
 
 **Measured effect**
 
-- Not measured yet.
 - Baseline: battle start frame 73.3 ms in fate26.
+- Fate27: the 73.3 ms frame became 46, 24 and 16 ms.
 - Expected: three frames of about 25-40 ms.
 
 **Code**
@@ -724,6 +725,50 @@ In Tracy builds, a `Capture sky` zone surrounds the original capture when pendin
 - Main functions: `HookWaitForFrame`, `HookCaptureSky`, `HookUpdateMaps`, `HookShowMap`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: `WaitForFrame` `0x3a33120`; `CaptureSky` `0x354ef10`; `ShowMap` `0x3a802b0`; `UpdateMaps` `0x3a89f90`; capture sky internal checks at `+0x1F`, `+0x177`, `+0x1AC`; allowed call sites: engine tick to `CaptureSky`, engine tick to `UpdateMaps`, viewport draw to `UpdateMaps`, map state update to `ShowMap`
 - Setting: label `Spread Battle Loading`, key `SpreadBattleLoading`
+
+### Delay Battle Start
+
+**What the game does**
+
+At a battle start, `URecBattleLoadManager` runs loading jobs on the game thread. `RunJobs` takes the last job from the job array at manager `+0xB0` (count `int32` at `+0xB8`), copies it to the stack, runs it, subtracts its time from the remaining budget at `+0xC0` and repeats while the budget is positive and jobs remain. The manager tick at `0x17d7ae0` refills the budget from `+0xC4`. The last character loading job spawns the character (~4 ms) and finishes with `FinishLoad`, which calls the bound "loaded" callback that starts the battle (8.6 ms). Earlier loads' callbacks cost about 0.1 ms. In fate27 the battle start frame took 46 ms.
+
+**What we do**
+
+`delay_battle_start.hpp` finds `FinishLoad`, `RunJobs`, `AddJob`, `MakeDelegate` and two call sites by unique byte patterns. It checks that the `E8` at the AddJob call-site match `+0x20` targets `AddJob`, the `E8` at `+0x05` of the FinishLoad call site targets `FinishLoad` with allowed return address `match + 0x0A`, and takes `MakeDelegate` from the call at `+0x12` of the AddJob call site after checking its target lies inside `.text`. It installs detours for `RunJobs` and `FinishLoad`.
+
+The `RunJobs` hook saves `current_manager`, sets it and the thread id to the current call, runs the original, and restores both, so nested calls restore correctly. The `FinishLoad` hook reads `_ReturnAddress()` directly and delays only when the option is on, the return address is the allowed one, `current_manager` is non-null, the thread id matches, the running flag byte at manager `+0xC8` is 1 and the job count at `+0xB8` is 0 (no other job waits). It zeroes a 16-byte stack delegate and calls `MakeDelegate(delegate, loader, finish_load_address)`. `finish_load_address` is the game address of `FinishLoad`, kept in its own field because the hook trampoline overwrites `state.finish_load`. When the delegate's weak object pointer is non-null, it calls `AddJob(current_manager, loader, delegate)`, which takes over the delegate, sets the float budget at manager `+0xC0` to 0 so the job loop stops after this job, remembers the loader pointer and time for the run-time log, sends the Tracy message, and returns without calling the original. If the delegate's pointer is null, the original `FinishLoad` runs. The next manager tick refills the budget and runs the delayed job; its return address is not the allowed one, so `FinishLoad` goes straight to the original, logging the milliseconds since the delay and clearing the remembered loader. At most one delay happens per load. Otherwise the original runs unchanged. All state is game thread only; there are no locks, and fields are accessed with `memcpy`.
+
+In Tracy builds, a `Finish character load` zone surrounds every original `FinishLoad` call with text `delayed 0/1`, and the delay sends the message `Battle start delayed`. The release log has lines for the delay and its run time, at most 20 lines per process.
+
+**Why it is safe**
+
+- The game already runs `FinishLoad` from a delegate in its asynchronous mode, and the manager tick refills the budget to run queued jobs. Skipping the original only passes the same `FinishLoad` and loader through that existing job queue one frame later.
+- The manager's job count is 0 at that point, so no other job waits; setting the budget to 0 stops the loop after the current job. `AddJob` copies the delegate into the manager's job array, so the stack delegate is not used after the hook returns.
+- A new loader is spawned for every request and can start only once, so nothing overwrites its character between the delay and the next tick.
+- The delayed call has a different return address, so it cannot be delayed again. Turning the option off while a job waits is harmless because the game runs it on the next tick.
+- If the delegate's pointer is null, the original runs immediately.
+
+**When it steps aside**
+
+- Option off: calls only the original.
+- Return address not the allowed one, no active `RunJobs` call, other thread, or manager running flag/count not 1/0: calls only the original.
+- Delegate pointer null: calls the original `FinishLoad`.
+- Main module `.text` unavailable, any of the five patterns missing, or a call-target check failing: one warning, nothing installed.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes both hooks, resets the runtime state and keeps the pattern targets for the next device.
+
+**Measured effect**
+
+- Not measured yet.
+- Baseline: 46 ms worst battle start frame in fate27.
+- Expected: about 46 -> 40 ms plus one extra short frame.
+- Limit: the last character can exist for one frame before the battle sets it up.
+
+**Code**
+
+- File: `src/games/fate-extra/delay_battle_start.hpp`
+- Main functions: `HookRunJobs`, `HookFinishLoad`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `RunJobs` `0x17d9040`; `FinishLoad` `0x17c5a00`; `AddJob` `0x179e3d0` (called only); `MakeDelegate` `0xd83f30` (called only); manager tick `0x17d7ae0` (evidence); `LoadCharacter` `0x17ae260` with the `FinishLoad` call at `0x17ae95c` (return address `0x17ae961`, evidence)
+- Setting: label `Delay Battle Start`, key `DelayBattleStart`
 
 ### Load Files Early
 
@@ -1056,7 +1101,8 @@ Keep the relevant check on during a correctness pass through NPCs, area changes,
 | Keep Scene Texture Size | No new plot. Existing `CreateResource` zones and Hitch messages show the result | No check counter | Portraits appear and disappear several times with the toggle on, then off/on, resolution and upscaler quality change, frame generation, cutscene, area change, menu, quit. Expected: no `CreateResource` burst after the first portrait. The first portrait of a session still stutters once, and so does a later larger size; textures stay large after lowering the render scale or resolution until the option is turned off or the game restarts; turning it off live causes one more resize. |
 | Pool Lighting Textures | Plots `Lighting textures pooled`, `Lighting textures not pooled`; no check toggle | No check counter | Lighting on characters looks the same with the toggle on and off after reloading the area. Test one tutorial pop-up, two battles including the way back to the map, an area change, and quit. Expected: `Lighting textures pooled` about 64 at battle start. Limits: helps only when a map with this lighting loads; portraits and render targets are not affected. |
 | Split Object Setup | Tracy zone `Set up objects` with text `<count> objects, <groups> groups`; no check toggle | No check counter | Objects and characters appear correctly in battles, area changes, cutscenes and menus; no crash; Tracy shows more groups at battle start with the toggle on. A/B the toggle. |
-| Spread Battle Loading | Tracy zones `Capture sky` and `Show map part` with text; Tracy messages `Sky capture delayed` and `Map part delayed`; release log lines for delayed steps; no check toggle | No check counter | Battles (camera, characters, lighting, map), return, area changes, loading a save, toggle off and on, capture. Check the log lines and zones; expected three frames of about 25-40 ms instead of one 73.3 ms frame. A map or sky light can appear up to a few frames later. |
+| Spread Battle Loading | Tracy zones `Capture sky` and `Show map part` with text; Tracy messages `Sky capture delayed` and `Map part delayed`; release log lines for delayed steps; no check toggle | No check counter | Battles (camera, characters, lighting, map), return, area changes, loading a save, toggle off and on, capture. Check the log lines and zones; fate27: the 73.3 ms frame became 46, 24 and 16 ms. A map or sky light can appear up to a few frames later. |
+| Delay Battle Start | Tracy zone `Finish character load` with text `delayed 0/1`; Tracy message `Battle start delayed`; release log lines for the delay and its run time; no check toggle | No check counter | Several battles, watch the last character at the start, toggle off and on, capture. Expected: the last character can exist for one frame before the battle sets it up. |
 | Load Files Early | Plot `Files loaded early` (running total); Tracy zone `Load file early`; no check toggle | No check counter | Start, wait on the map for about a minute, trigger several pop-ups and notifications, two battles in a row including using the buttons, return, change area, toggle both off and on, quit; then a second launch because the learned lists help from then on. Check ReShade.log for folder counts and memory numbers, including video memory usage and budget. Limits: creating the pop-up, its text layout and scripts remain; more memory. |
 | Build Menus Early | Plots `Menus built early`, `Menus taken` (running totals); Tracy zones `Build menu early` and `Create menu`; no check toggle | No check counter | Same run: menu buttons appear and work, scripts and player context are right, no crash on menu open/close, area change, toggle off and on, and quit. Limits: first use of a menu never seen is not helped; more memory. |
 | Local descriptor tracking | No dedicated plot or check toggle; watch translation-worker lock time and RHI waits in Tracy | No check counter | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
