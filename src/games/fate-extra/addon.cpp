@@ -18,6 +18,7 @@
 #include "../../utils/state.hpp"
 #include "./bone_upload.hpp"
 #include "./buffer_updates.hpp"
+#include "./character_shadows.hpp"
 #include "./check_reflections.hpp"
 #include "./delay_battle_start.hpp"
 #include "./descriptor_tracking.hpp"
@@ -401,6 +402,18 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::skip_hidden_reflections::state.installed && fate_extra::check_reflections::state.installed; },
     },
+    new renodx::utils::settings::Setting{
+        .key = "CreateCharacterShadowsWhenNeeded",
+        .binding = &options::character_shadows,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Create Character Shadows When Needed",
+        .section = "Performance",
+        .tooltip = "Creates a character's shadow texture when the character is first drawn instead of when it appears, which shortens the stutter when characters appear.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::character_shadows::state.installed; },
+    },
 #endif
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BULLET,
@@ -577,6 +590,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::check_reflections::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::keep_screen_textures::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::skip_hidden_reflections::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::character_shadows::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::spread_loading::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::lighting_updates::OnInitDevice);
@@ -624,6 +638,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::check_reflections::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::keep_screen_textures::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::skip_hidden_reflections::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::character_shadows::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::spread_loading::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::delay_battle_start::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_textures::OnDestroyDevice);
@@ -644,6 +659,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::check_reflections::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::keep_screen_textures::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::skip_hidden_reflections::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::character_shadows::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::spread_loading::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lighting_updates::OnInitDevice);
@@ -691,6 +707,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::check_reflections::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::keep_screen_textures::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::skip_hidden_reflections::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::character_shadows::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::spread_loading::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::delay_battle_start::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_textures::OnDestroyDevice);

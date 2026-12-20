@@ -52,6 +52,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Check Reflections First | Game | Render thread | Check Reflections First, `CheckReflectionsFirst` | Yes | `check_reflections.hpp` |
 | Keep Screen Textures | Game | Render thread | Keep Screen Textures, `KeepScreenTextures` | Yes | `keep_screen_textures.hpp` |
 | Skip Hidden Reflection Objects | Game | Render thread | Skip Hidden Reflection Objects, `SkipHiddenReflections` | Yes | `skip_hidden_reflections.hpp` |
+| Create Character Shadows When Needed | Game | Render thread | Create Character Shadows When Needed, `CreateCharacterShadowsWhenNeeded` | Yes | `character_shadows.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
@@ -1165,7 +1166,8 @@ The original `InitViews` is always called once, and its bool result is returned 
 
 **Measured effect**
 
-- Not measured yet. Baseline: fate9, toilet mirror: frames 7-8 ms before, about 21 ms while visible (12 frames over 16.67 ms, worst 33.6 ms), 9-12 ms after. The reflection costs about 9 ms of render thread time per frame, about 6 ms of it in `InitViews`.
+- Fate10, comparison of two runs (not an on/off test): mirror frames 21.0 -> 13.1 ms, reflection draw about 9 -> 4.6 ms, prepare about 6.2 -> 2.7 ms, objects 550-2000 -> about 100, 2 of 19 mirror frames over 16.67 ms, user saw no visual errors. Whole run 10 of 1816 frames over 16.67 ms, worst 25.6 ms.
+- Baseline: fate9, toilet mirror: frames 7-8 ms before, about 21 ms while visible (12 frames over 16.67 ms, worst 33.6 ms), 9-12 ms after. The reflection costs about 9 ms of render thread time per frame, about 6 ms of it in `InitViews`.
 - Limits: floors and ceilings unchanged; the first frames of a reflection still create textures and pipelines; a strongly bumpy wall reflection could miss an object near the mirror's edge.
 
 **Code**
@@ -1174,6 +1176,54 @@ The original `InitViews` is always called once, and its bool result is returned 
 - Main functions: `HookInitViews`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: `InitViews` `0x25f2440`; `UpdateReflectionView` `0x390cbf0`; `GetViewFrustumBounds` `0x3565030`; view-projection matrix at view `+0x3C0`, frustum at view `+0xC20`, view count at renderer `+0xE8`, view array at `+0xE0`, mirror box at proxy `+0`, visibility bits at view `+0x1750`
 - Setting: label `Skip Hidden Reflection Objects`, key `SkipHiddenReflections`
+
+### Create Character Shadows When Needed
+
+**What the game does**
+
+Every character's toon material component owns a 1024x1024 R16F render target (2 MB, property `DecompressShadowMapTexture` at `component + 0x4A0`, size from `r.ToonMaterial.DecompressShadowMapRTSize`). It is created when the component starts and every time the character is switched on, and released when it is switched off. fate10: 71 creations in 14 s, 0.4-0.9 ms each on the render thread, 20 of them within about 9 ms near the toilets (8 ms, frame 25.6 ms). fate5 (only turning the head): 66. The only reader is the game's unpack step, which draws the environment shadow into it later. The lead checked all accesses to the field in the game's code.
+
+**What we do**
+
+`character_shadows.hpp` finds `CreateRenderTarget2D` (`0x369CDF0`), `SetCharacterActive` (`0x1524ED0`) and `DrawMaterialToRenderTarget` (`0x369DE30`) by unique byte patterns, and finds the two create call sites (activate at `0x1524FD0` and start at `0x150E297`) and the unpack call site (`0x1525F48`) by unique patterns that include bytes before and after the `E8` call. It checks that both create call targets resolve to `CreateRenderTarget2D` and the unpack call target resolves to `DrawMaterialToRenderTarget` inside `.text`, and installs detours for all three functions in one batch.
+
+State is a map keyed by component with a pending texture description: width, height, format, the four clear color floats copied, and auto-generate-mips. One `std::mutex` guards the map; it is never held while calling a game function.
+
+In `HookCreateRenderTarget2D`, the hook takes the return address with `_ReturnAddress()` in the hook itself. A call from any other site runs the original only. At one of the two create sites, when the option is on and the component and clear color are non-null, the hook stores the pending description (overwriting an older one) and returns null; the game stores the null, which every user of the field already handles. When the option is off, it erases the component's entry and calls the original.
+
+In `HookSetCharacterActive`, the hook reads `*active` before the call (a null pointer counts as active), calls the original once, keeps its bool result and returns it unchanged. When the character is inactive and the byte at `self + 0x479` is 0 (it does not ignore switching), it erases the pending entry of the component at `self - 0xB0`, because the game would have released the texture.
+
+In `HookDrawMaterialToRenderTarget`, a call from any other site, with a non-null render target, or with a null component runs the original with unchanged arguments. At the unpack site with a null render target, the hook takes and erases the component's pending entry; if there is none, it runs the original unchanged because the game had no texture either. Otherwise it creates the texture with the original `CreateRenderTarget2D` and the stored arguments, stores the result at `component + 0x4A0`, and calls the original draw with it. The game reads the field again right after the call, so the store happens first. This path never checks the option, so it also works when the option is switched off in between.
+
+On `destroy_device` the three hooks are removed. The pending map is kept: entries only matter to this module, and a component without a texture simply draws nothing, as when inactive. In Tracy builds, the create hook has a `Delay character shadow` zone when it delays a creation, and the draw hook has a `Create character shadow` zone around the delayed creation.
+
+**Why it is safe**
+
+- The game stores the null returned by `CreateRenderTarget2D`, and every user of the field already handles a null texture; the texture is created with the game's own function and stored arguments before the game draws into it.
+- `SetCharacterActive` returns the original bool result unchanged for the caller, and reads `*active` before the call. The pending entry is only erased for an inactive character that does not ignore switching, matching when the game releases the texture.
+- Only the three recognized call sites change behaviour; every other caller of the three functions runs the original unchanged.
+- The map is guarded by a mutex that is never held while calling a game function, and the delayed creation path does not check the option, so turning it off between delay and first draw still creates the texture the draw needs.
+- Limits: the cost of creating the texture moves from when a character is switched on to its first draw, which can be in a different frame; characters that are switched on but never drawn do not create a texture until they are drawn.
+
+**When it steps aside**
+
+- Option off: `HookCreateRenderTarget2D` erases the component's entry and calls the original; pending entries from before the toggle are still created by the draw hook when needed.
+- Call return address is not one of the three sites, render target is non-null, component is null, or no pending entry exists: only the original runs unchanged.
+- Character active, null `active`, or ignores-switching byte nonzero: only the original runs and no entry is erased.
+- Main module `.text` unavailable, pattern missing or not unique, an `E8` call target outside `.text` or not matching the expected function: one warning, nothing installed.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes all three hooks and keeps the scan targets for the next device; the pending map is kept.
+
+**Measured effect**
+
+- Not measured yet. Baseline: fate10: 71 creations in 14 s, 0.4-0.9 ms each on the render thread, 20 of them within about 9 ms near the toilets (8 ms, frame 25.6 ms). fate5 (only turning the head): 66.
+- Limits: the texture creation cost moves to the first draw of the character; characters switched on but never drawn do not create the texture.
+
+**Code**
+
+- File: `src/games/fate-extra/character_shadows.hpp`
+- Main functions: `HookCreateRenderTarget2D`, `HookSetCharacterActive`, `HookDrawMaterialToRenderTarget`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `CreateRenderTarget2D` `0x369CDF0`; `SetCharacterActive` `0x1524ED0`; `DrawMaterialToRenderTarget` `0x369DE30`; create call sites in activate `0x1524FD0` (return `0x1524FD5`) and start `0x150E297` (return `0x150E29C`); unpack call site `0x1525F48` (return `0x1525F4D`); component render target at `component + 0x4A0`, interface at `self - 0xB0`, ignores-switching byte at `self + 0x479`
+- Setting: label `Create Character Shadows When Needed`, key `CreateCharacterShadowsWhenNeeded`
 
 ## Addon optimizations
 
@@ -1413,6 +1463,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Check Reflections First | Tracy zone `Draw reflection` with text `waiting for visibility check` or `original` | Mirrors and floor reflections appear correctly. Turning the camera so a reflection comes into view can show a visible reflection up to two frames late; hidden reflections are not drawn. Test the school hallway spot by turning, battles, area changes, toggle off and on. |
 | Keep Screen Textures | Tracy zone `Free screen textures` with text `skipped` or `original` | Walk through the school hallway: textures, lighting and shadows look correct, no crash, and no frame recreates about 40 screen and shadow textures. A/B the toggle, area change, battle, menu, resolution change, quit. Limits: unused textures below the pool limit stay in memory, also after a real map change; the cost of adding the map part itself stays. |
 | Skip Hidden Reflection Objects | Tracy zone `Prepare reflection` with text `limited` or `original`, mirror coverage and visible object count | Stand at the toilet mirror, toggle on and off, compare the picture at the mirror's edges and the shadows in it; then a Tracy run. Limits: floors and ceilings unchanged; the first frames of a reflection still create textures and pipelines; a strongly bumpy wall reflection could miss an object near the mirror's edge. |
+| Create Character Shadows When Needed | Tracy zones `Delay character shadow` and `Create character shadow` | Run the hallway to the toilets and watch shadows on characters as they appear; toggle the setting on and off. Expected: shadow textures are created on the character's first draw instead of when the character is switched on. |
 | Local descriptor tracking | No dedicated plot; watch translation-worker lock time and RHI waits in Tracy | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot; watch translation-worker time in Tracy | Same image with all upscaling modes; no visual change expected. |
 | Keep buffer views out of resource view tracking | No dedicated plot; watch RHI thread time in Tracy | Same image with DLSS/FSR upscaling and frame generation; no visual change expected. |
