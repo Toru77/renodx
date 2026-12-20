@@ -29,6 +29,7 @@ struct State {
   reshade::api::device* device = nullptr;
   bool installed = false;
   bool scanned = false;
+  std::atomic<uint64_t> tick_count{0};
 };
 inline State state;
 
@@ -42,6 +43,7 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
   game_objects::game_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
   const auto start = std::chrono::steady_clock::now();
   state.tick(engine_loop);
+  ++state.tick_count;
   const double elapsed_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - start).count();
   if (!early_menus::OnGameTick(elapsed_ms)) {

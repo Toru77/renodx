@@ -34,12 +34,14 @@
 #include "./material_updates.hpp"
 #include "./object_updates.hpp"
 #include "./options.hpp"
+#include "./overlap_cache.hpp"
 #include "./portraits.hpp"
 #include "./presentation.hpp"
 #include "./render_scale.hpp"
 #include "./render_target_wait.hpp"
 #include "./render_thread_stop.hpp"
 #include "./resource_tracking.hpp"
+#include "./scene_texture_early.hpp"
 #include "./scene_texture_size.hpp"
 #include "./skeleton_updates.hpp"
 #include "./skip_hidden_reflections.hpp"
@@ -432,6 +434,30 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::character_shadows::state.installed; },
     },
+    new renodx::utils::settings::Setting{
+        .key = "ReuseOverlapResults",
+        .binding = &options::reuse_overlap_results,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Reuse Overlap Results",
+        .section = "Performance",
+        .tooltip = "Reuses the answer when a game script asks which characters are inside the same area several times in one update. Shortens stutters when cutscene cameras switch.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::overlap_cache::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "SizeSceneTexturesEarly",
+        .binding = &options::size_scene_textures_early,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Size Scene Textures Early",
+        .section = "Performance",
+        .tooltip = "Creates the game's render textures at the largest size used before (for example by dialogue portraits) when the game starts, so the first portrait does not stutter. Remembers the size per screen resolution. Uses the same video memory as after the first portrait.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::scene_texture_early::state.installed; },
+    },
 #endif
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BULLET,
@@ -621,6 +647,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::render_target_wait::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::render_thread_stop::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::scene_texture_size::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::overlap_cache::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::scene_texture_early::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::upload_pages::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::skeleton_updates::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::upload_pool::OnInitDevice);
@@ -630,6 +658,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::descriptor_tracking::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::init_resource_view>(fate_extra::resource_tracking::OnInitResourceView);
       reshade::register_event<reshade::addon_event::init_swapchain>(fate_extra::frame_generation::OnInitSwapchain);
+      reshade::register_event<reshade::addon_event::init_swapchain>(fate_extra::scene_texture_early::OnInitSwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_generation::fsrfg::OnDestroySwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_generation::OnDestroySwapchain);
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
@@ -639,6 +668,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::present>(fate_extra::frame_generation::dlssg::OnPresent);
       reshade::register_event<reshade::addon_event::present>(fate_extra::frame_generation::fsrfg::OnPresent);
       reshade::register_event<reshade::addon_event::present>(fate_extra::scene_texture_size::OnPresent);
+      reshade::register_event<reshade::addon_event::present>(fate_extra::scene_texture_early::OnPresent);
       reshade::register_event<reshade::addon_event::present>(fate_extra::upload_pages::OnPresent);
       reshade::register_event<reshade::addon_event::present>(fate_extra::skeleton_updates::OnPresent);
       reshade::register_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
@@ -667,6 +697,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::render_thread_stop::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::render_target_wait::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_size::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::overlap_cache::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_early::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::upload_pages::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::skeleton_updates::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::upload_pool::OnDestroyDevice);
@@ -690,6 +722,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::render_target_wait::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::render_thread_stop::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::scene_texture_size::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::overlap_cache::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::scene_texture_early::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::upload_pages::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::skeleton_updates::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::upload_pool::OnInitDevice);
@@ -699,6 +733,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::descriptor_tracking::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_resource_view>(fate_extra::resource_tracking::OnInitResourceView);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(fate_extra::frame_generation::OnInitSwapchain);
+      reshade::unregister_event<reshade::addon_event::init_swapchain>(fate_extra::scene_texture_early::OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_generation::fsrfg::OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_generation::OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
@@ -708,6 +743,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::frame_generation::dlssg::OnPresent);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::frame_generation::fsrfg::OnPresent);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::scene_texture_size::OnPresent);
+      reshade::unregister_event<reshade::addon_event::present>(fate_extra::scene_texture_early::OnPresent);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::upload_pages::OnPresent);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::skeleton_updates::OnPresent);
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::upscaling::OnPresent);
@@ -736,6 +772,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::render_thread_stop::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::render_target_wait::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_size::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::overlap_cache::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_early::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::upload_pages::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::skeleton_updates::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::upload_pool::OnDestroyDevice);

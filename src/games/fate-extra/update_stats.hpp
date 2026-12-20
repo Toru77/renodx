@@ -27,17 +27,10 @@
 
 namespace fate_extra::update_stats {
 
-struct Array {
-  void** data = nullptr;
-  int32_t count = 0;
-  int32_t capacity = 0;
-};
-
 using ComponentTick = void(__fastcall*)(
     uint8_t* tick_function, float delta, uint32_t tick_type, uint32_t thread, const void* completion);
 using ActorTick = void(__fastcall*)(
     uint8_t* tick_function, float delta, uint32_t tick_type, uint32_t thread, const void* completion);
-using GetOverlappingActors = void(__fastcall*)(uint8_t* component, Array* out, uint8_t* class_filter);
 using CharacterFunction = uint64_t(__fastcall*)(uint8_t* character, bool value);
 using SpawnTalkCharacter = void(__fastcall*)(void* context, void* script_frame, void** result);
 // The game passes the character name by value.
@@ -64,7 +57,6 @@ struct OwnerStats {
 struct State {
   ComponentTick component_tick = nullptr;
   ActorTick actor_tick = nullptr;
-  GetOverlappingActors get_overlapping_actors = nullptr;
   CharacterFunction character_function = nullptr;
   SpawnTalkCharacter spawn_talk_character = nullptr;
   RequestPreloadCharacter request_preload_character = nullptr;
@@ -92,11 +84,6 @@ inline constexpr std::array<int, 45> ACTOR_TICK_PATTERN = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x4C, 0x8B, 0x49, 0x28, 0x41, 0x8B, 0xF8,
     0x0F, 0x29, 0x74, 0x24, 0x20, 0x0F, 0x28, 0xF1, 0x48, 0x8B, 0xD9, 0x4D, 0x85, 0xC9, 0x74, 0x74, 0x41,
     0x8B, 0x41, 0x0C, 0x3B, 0x05, -1, -1, -1, -1, 0x7D, 0x2A,
-};
-
-inline constexpr std::array<int, 35> GET_OVERLAPPING_ACTORS_PATTERN = {
-    0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xD1, 0x48, 0x81, 0xEC,
-    0xF8, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, -1, -1, -1, -1, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x45, 0x17,
 };
 
 inline constexpr std::array<int, 47> CHARACTER_FUNCTION_PATTERN = {
@@ -254,47 +241,6 @@ inline void __fastcall HookActorTick(
   ++owner.updates;
   owner.total_ticks += elapsed;
   owner.component_ticks["self"] += elapsed;
-}
-
-inline void __fastcall HookGetOverlappingActors(uint8_t* component, Array* out, uint8_t* class_filter) {
-  if (!game_objects::IsGameThread() || !TracyIsConnected) {
-    state.get_overlapping_actors(component, out, class_filter);
-    return;
-  }
-  ZoneScopedN("Overlap query");
-  state.get_overlapping_actors(component, out, class_filter);
-  const void* owner = nullptr;
-  if (component != nullptr) {
-    std::memcpy(&owner, component + 0xA0, sizeof(owner));
-  }
-  const std::string owner_class = ClassName(owner);
-  const std::string owner_name = game_objects::ObjectName(owner);
-  const std::string component_name = game_objects::ObjectName(component);
-  const std::string filter_class = game_objects::ObjectName(class_filter);
-  int32_t count = 0;
-  void* const* results = nullptr;
-  if (out != nullptr && out->count > 0 && out->data != nullptr) {
-    count = out->count;
-    results = out->data;
-  }
-  uint64_t hash = 14695981039346656037ULL;
-  for (int32_t i = 0; i < count; ++i) {
-    const uint64_t pointer = reinterpret_cast<uintptr_t>(results[i]);
-    hash ^= pointer;
-    hash *= 1099511628211ULL;
-  }
-  std::string result_classes;
-  for (int32_t i = 0; i < count && i < 4; ++i) {
-    if (i != 0) result_classes.push_back(',');
-    result_classes += ClassName(results[i]);
-  }
-  if (!owner_class.empty() || !owner_name.empty() || !component_name.empty() || !filter_class.empty()
-      || out != nullptr) {
-    const std::string text = std::format(
-        "{}|{}|{}|{}|count={}|hash={:x}|{}",
-        owner_class, owner_name, component_name, filter_class, count, hash, result_classes);
-    ZoneText(text.data(), text.size());
-  }
 }
 
 inline uint64_t __fastcall HookCharacterFunction(uint8_t* character, bool value) {
@@ -460,15 +406,6 @@ inline void OnInitDevice(reshade::api::device* device) {
     } else {
       state.actor_tick = reinterpret_cast<ActorTick>(const_cast<uint8_t*>(actor_tick));
     }
-    const uint8_t* const get_overlapping_actors =
-        pattern_scan::FindUniquePattern(text.begin, text.size, GET_OVERLAPPING_ACTORS_PATTERN);
-    if (get_overlapping_actors == nullptr) {
-      renodx::utils::log::w(
-          "fate-extra update_stats: get overlapping actors pattern not found; Overlap query unavailable.");
-    } else {
-      state.get_overlapping_actors = reinterpret_cast<GetOverlappingActors>(
-          const_cast<uint8_t*>(get_overlapping_actors));
-    }
     const uint8_t* const character_function =
         pattern_scan::FindUniquePattern(text.begin, text.size, CHARACTER_FUNCTION_PATTERN);
     if (character_function == nullptr) {
@@ -532,9 +469,6 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (state.actor_tick != nullptr) {
     hooks.emplace_back(&state.actor_tick, &HookActorTick);
   }
-  if (state.get_overlapping_actors != nullptr) {
-    hooks.emplace_back(&state.get_overlapping_actors, &HookGetOverlappingActors);
-  }
   if (state.character_function != nullptr) {
     hooks.emplace_back(&state.character_function, &HookCharacterFunction);
   }
@@ -558,7 +492,6 @@ inline void OnInitDevice(reshade::api::device* device) {
   } catch (const std::exception& error) {
     state.component_tick = nullptr;
     state.actor_tick = nullptr;
-    state.get_overlapping_actors = nullptr;
     state.character_function = nullptr;
     state.spawn_talk_character = nullptr;
     state.request_preload_character = nullptr;
@@ -579,9 +512,6 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     }
     if (state.actor_tick != nullptr) {
       hooks.emplace_back(&state.actor_tick, &HookActorTick);
-    }
-    if (state.get_overlapping_actors != nullptr) {
-      hooks.emplace_back(&state.get_overlapping_actors, &HookGetOverlappingActors);
     }
     if (state.character_function != nullptr) {
       hooks.emplace_back(&state.character_function, &HookCharacterFunction);

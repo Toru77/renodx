@@ -53,6 +53,8 @@ All RVAs in this document are offsets from the base of the current game executab
 | Keep Screen Textures | Game | Render thread | Keep Screen Textures, `KeepScreenTextures` | Yes | `keep_screen_textures.hpp` |
 | Skip Hidden Reflection Objects | Game | Render thread | Skip Hidden Reflection Objects, `SkipHiddenReflections` | Yes | `skip_hidden_reflections.hpp` |
 | Create Character Shadows When Needed | Game | Render thread | Create Character Shadows When Needed, `CreateCharacterShadowsWhenNeeded` | Yes | `character_shadows.hpp` |
+| Reuse Overlap Results | Game | Game thread | Reuse Overlap Results, `ReuseOverlapResults` | Yes | `overlap_cache.hpp` |
+| Size Scene Textures Early | Game | Render thread | Size Scene Textures Early, `SizeSceneTexturesEarly` | Yes | `scene_texture_early.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
@@ -1227,6 +1229,79 @@ On `destroy_device` the three hooks are removed. The pending map is kept: entrie
 - Target RVAs: `CreateRenderTarget2D` `0x369CDF0`; `SetCharacterActive` `0x1524ED0`; `DrawMaterialToRenderTarget` `0x369DE30`; create call sites in activate `0x1524FD0` (return `0x1524FD5`) and start `0x150E297` (return `0x150E29C`); unpack call site `0x1525F48` (return `0x1525F4D`); component render target at `component + 0x4A0`, interface at `self - 0xB0`, ignores-switching byte at `self + 0x479`
 - Setting: label `Create Character Shadows When Needed`, key `CreateCharacterShadowsWhenNeeded`
 
+### Reuse Overlap Results
+
+**What the game does**
+
+`BP_HXEnvironmentShadow_C` keeps its shadow characters in a Box component. Its script calls `GetOverlappingActors(Box, BP_HXCharacter_C)` 267 times in one game tick with the same 133 results, because a Blueprint loop re-evaluates the pure node on every iteration (fate15/fate17). `GetOverlappingActors` at RVA `0x34E7B20` reads the component's overlap list (data pointer at `component + 0x360`, count at `+0x368`, element stride `0x8C`), resolves each element's 8-byte `FWeakObjectPtr` at `element + 0x74` to the other component, filters its owner actor (`component + 0xA0`) by class and adds matches uniquely; with count over 12 it goes through a `TSet` (the expensive path). It empties `out` (count at `out + 8`), grows it with the engine's `ResizeTo` at RVA `0x8A4C00` (call at `+0x52`) when needed, and stores the resulting pointers. In fate17 this loop takes 6.25 ms of a 29.7 ms cutscene-camera-switch frame.
+
+**What we do**
+
+`overlap_cache.hpp` hooks `GetOverlappingActors`; the hook and its zone moved here from `update_stats.hpp`. The hook passes straight through unless it is on the game thread, the option is on, the component and output are non-null, and the overlap count is above 12. It builds a fingerprint from the component pointer, class filter pointer, game tick number, overlap data pointer, overlap count, and a 64-bit FNV-1a hash of the 8-byte `FWeakObjectPtr` at `element + 0x74` of every element. One cached entry holds the fingerprint and the result pointers. On a matching fingerprint it sets the output count to 0, calls `ResizeTo(out, n)` only when `n` exceeds the output capacity (`out + 0xC`), copies the cached pointers in the original's order and sets the count to `n`. Otherwise it calls the original, saves the fingerprint, and copies the output into the cache. The game tick number is `game_tick::state.tick_count`, incremented in the engine tick hook after the original tick returns. In Tracy builds, the zone `Overlap query` has text `reused n` or `new n`. The previous measurement hook, its zone, pattern and state were removed from `update_stats.hpp`. The option being off clears the cache, and `destroy_device` removes the hook and clears the cache.
+
+**Why it is safe**
+
+- The fingerprint contains every input the original reads for its answer: the component, the class filter, the game tick, and the overlap data pointer, count and weak pointers. A change in the list or filter gives a new query.
+- The cached result is the original's own output, in the same order. The output is emptied, grown with the game's own `ResizeTo` when the cached count exceeds its capacity, and filled before its count is set.
+- Only game-thread queries with more than 12 overlaps use the cache; other threads and small lists call the original unchanged.
+- The `ResizeTo` call site is checked (`E8` at `+0x52`, target inside `.text`) before installation; a mismatch logs one warning and installs nothing.
+- Limits: applies only to lists of more than 12 overlaps, and only inside one game update. Every first query of a tick and every different fingerprint runs the original.
+
+**When it steps aside**
+
+- Option off: clears the cache and calls the original.
+- Not on the game thread, component or output null, overlap count 12 or less, or overlap data null: calls the original unchanged.
+- Main module `.text` unavailable, pattern missing or not unique, resize call check mismatch or target outside `.text`: one warning, setting hidden, nothing installed.
+- Non-D3D12 device or a failed detour install: nothing installed. Device destroy removes the hook and clears the cache; the scan target is kept for the next device.
+
+**Measured effect**
+
+- Not measured yet. Evidence: `BP_HXEnvironmentShadow_C` calls the query 267 times with the same 133 actors; 6.25 ms of a 29.7 ms frame in fate17.
+
+**Code**
+
+- File: `src/games/fate-extra/overlap_cache.hpp`
+- Main functions: `HookGetOverlappingActors`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `GetOverlappingActors` `0x34E7B20`; `ResizeTo` `0x8A4C00` (call at `+0x52`)
+- Setting: label `Reuse Overlap Results`, key `ReuseOverlapResults`
+
+### Size Scene Textures Early
+
+**What the game does**
+
+`FSceneRenderTargets::ComputeDesiredSize` at RVA `0x2532470` chooses the size of the shared scene render textures on the render thread. With `r.SceneRenderTargetResizeMethod` set to 2 (grow only) by Keep Scene Texture Size, the size only grows during a session, but every new session starts at the view size. When the first dialogue portrait appears, the desired size grows from 1280x720 to 1400x1440 and the engine releases and recreates about 65 scene textures at the new size on the render thread: 31 ms of the 50.2 ms frame 1649 in fate17. The function is `FIntPoint* (void* scene_targets, FIntPoint* out, const void* view_family)` and returns `out` with two `int32` values (`x` at `out`, `y` at `out + 4`). Its prologue `40 53 41 56 48 83 EC 38` is not hooked by UE4SS. Keep Scene Texture Size avoids every later resize but not this first one.
+
+**What we do**
+
+`scene_texture_early.hpp` hooks `ComputeDesiredSize`, found by a unique pattern from its start. It calls the original first. While Size Scene Textures Early and Keep Scene Texture Size are both on, and a remembered size matches the current back buffer size, it raises `out` to the component-wise maximum of the original result and the remembered size. It tracks the largest x and largest y returned by the original (before our maximum) since start in atomics; when either exceeds the remembered size for the current back buffer size, the pair is saved under the current back buffer size and written later by the present callback as `BWxBH=WxH` in ReShade config section `renodx-fate-extra`, key `SceneTextureSize` (one back buffer size; a new resolution replaces it). The config is read once at initialization. Back buffer size comes from `init_swapchain` and is kept in atomics. The render thread never writes the config; the present callback writes it only when the value changed. In Tracy builds, the zone `Size scene textures early` appears on a call where our maximum changed `out`, with text `WxH -> WxH`.
+
+**Why it is safe**
+
+- The hook only raises the desired size to a size the game itself requested and used before for the same back buffer size. The game's own grow-only mode and texture creation still create and resize the textures.
+- Both Size Scene Textures Early and Keep Scene Texture Size must be on; otherwise the hook passes the original result through unchanged, so turning Keep Scene Texture Size off restores the game's requested-size behaviour.
+- The config value is parsed and validated as `BWxBH=WxH` with positive dimensions. The render thread only updates memory; the present callback writes the single config value when it changed.
+- Limits: needs one portrait at that resolution first (learned once, then remembered across sessions); keeps the textures large from the start and uses the same video memory as after the first portrait.
+
+**When it steps aside**
+
+- Option off or Keep Scene Texture Size off: calls the original and returns its result unchanged, without learning.
+- No remembered size for the current back buffer size (first session or after a resolution change): passes the original result through while learning the largest size.
+- Original result is already at least the remembered size: `out` is unchanged and no Tracy zone is created.
+- Main module `.text` unavailable or pattern missing/not unique: one warning, setting hidden, nothing installed.
+- Non-D3D12 device or a failed detour install: nothing installed. Device destroy removes the hook and keeps the scan target for the next device.
+
+**Measured effect**
+
+- Not measured yet. Evidence: fate17 frame 1649 is 50.2 ms; the first portrait of a session grows about 65 scene textures to 1400x1440 on the render thread, 31 ms.
+
+**Code**
+
+- File: `src/games/fate-extra/scene_texture_early.hpp`
+- Main functions: `HookComputeDesiredSize`, `OnInitSwapchain`, `OnPresent`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVA: `ComputeDesiredSize` `0x2532470`
+- Setting: label `Size Scene Textures Early`, key `SizeSceneTexturesEarly`
+- Config: section `renodx-fate-extra`, key `SceneTextureSize`, value `BWxBH=WxH`
+
 ## Addon optimizations
 
 ### Local descriptor tracking
@@ -1472,6 +1547,8 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Keep Screen Textures | Tracy zone `Free screen textures` with text `skipped` or `original` | Walk through the school hallway: textures, lighting and shadows look correct, no crash, and no frame recreates about 40 screen and shadow textures. A/B the toggle, area change, battle, menu, resolution change, quit. Limits: unused textures below the pool limit stay in memory, also after a real map change; the cost of adding the map part itself stays. |
 | Skip Hidden Reflection Objects | Tracy zone `Prepare reflection` with text `limited` or `original`, mirror coverage and visible object count | Stand at the toilet mirror, toggle on and off, compare the picture at the mirror's edges and the shadows in it; then a Tracy run. Limits: floors and ceilings unchanged; the first frames of a reflection still create textures and pipelines; a strongly bumpy wall reflection could miss an object near the mirror's edge. |
 | Create Character Shadows When Needed | Tracy zones `Delay character shadow` and `Create character shadow` | Run the hallway to the toilets and watch shadows on characters as they appear; toggle the setting on and off. Expected: shadow textures are created when the character is first needed (unpacked) instead of when the character is switched on. |
+| Reuse Overlap Results | Tracy zone `Overlap query` with text `reused n` or `new n` | Play through the busy area and the cutscene camera switch; characters, shadows and cutscene camera targets look the same with the toggle on and off. Expected: `Overlap query` mostly `reused`, no extra or missing characters. Limits: only lists of more than 12 overlaps, only inside one game update. |
+| Size Scene Textures Early | Tracy zone `Size scene textures early` with text `WxH -> WxH`; existing `CreateResource` zones show the result | Start a fresh session after one portrait was seen, open a portrait, toggle the setting on and off, change resolution and quit. Expected: no `CreateResource` burst on the first portrait of the second session; textures are created at the remembered size from the start. Limits: needs one portrait at that resolution first (learned once, then remembered across sessions); keeps the textures large from the start. |
 | Local descriptor tracking | No dedicated plot; watch translation-worker lock time and RHI waits in Tracy | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot; watch translation-worker time in Tracy | Same image with all upscaling modes; no visual change expected. |
 | Keep buffer views out of resource view tracking | No dedicated plot; watch RHI thread time in Tracy | Same image with DLSS/FSR upscaling and frame generation; no visual change expected. |
