@@ -55,6 +55,7 @@
 #ifdef FATE_EXTRA_TRACY
 #include "./profiling.hpp"
 #include "./slow_work_stats.hpp"
+#include "./update_stats.hpp"
 #endif
 
 namespace {
@@ -584,6 +585,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::slow_work_stats::OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::slow_work_stats::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::update_stats::OnInitDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::update_stats::OnDestroyDevice);
 #endif
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_files::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
@@ -784,6 +787,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::slow_work_stats::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::slow_work_stats::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::update_stats::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::update_stats::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_resource>(fate_extra::profiling::OnInitResource);
       reshade::unregister_event<reshade::addon_event::init_pipeline>(fate_extra::profiling::OnInitPipeline);
 #endif

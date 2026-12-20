@@ -16,6 +16,9 @@
 #include "./early_menus.hpp"
 #include "./game_objects.hpp"
 #include "./pattern_scan.hpp"
+#ifdef FATE_EXTRA_TRACY
+#include "./update_stats.hpp"
+#endif
 
 namespace fate_extra::game_tick {
 
@@ -44,6 +47,9 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
   if (!early_menus::OnGameTick(elapsed_ms)) {
     early_files::OnGameTick(elapsed_ms);
   }
+#ifdef FATE_EXTRA_TRACY
+  update_stats::OnGameTick();
+#endif
 }
 
 inline void OnInitDevice(reshade::api::device* device) {
