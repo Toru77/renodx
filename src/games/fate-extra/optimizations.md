@@ -43,6 +43,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Split Object Setup | Game | Render thread and task threads | Split Object Setup, `SplitObjectSetup` | Yes | `split_object_setup.hpp` |
 | Spread Battle Loading | Game | Game thread and render thread (spreads heavy battle start and area load steps over frames) | Spread Battle Loading, `SpreadBattleLoading` | Yes | `spread_loading.hpp` |
 | Delay Battle Start | Game | Game thread (defers the 8.6 ms battle-start callback by one frame) | Delay Battle Start, `DelayBattleStart` | Yes | `delay_battle_start.hpp` |
+| Batch Lighting Updates | Game | Game thread and render thread (skips a repeated lighting rebuild and batches object updates) | Batch Lighting Updates, `BatchLightingUpdates` | Yes | `lighting_updates.hpp` |
 | Load Files Early | Game | Game thread | Load Files Early, `LoadFilesEarly` | Yes | `early_files.hpp` |
 | Build Menus Early | Game | Game thread | Build Menus Early, `BuildMenusEarly` | Yes | `early_menus.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
@@ -758,7 +759,7 @@ In Tracy builds, a `Finish character load` zone surrounds every original `Finish
 
 **Measured effect**
 
-- Not measured yet.
+- Fate28: 45.7 -> 44.3 ms worst battle start frame; delayed start ran 6.1 ms later, no visual error seen.
 - Baseline: 46 ms worst battle start frame in fate27.
 - Expected: about 46 -> 40 ms plus one extra short frame.
 - Limit: the last character can exist for one frame before the battle sets it up.
@@ -769,6 +770,56 @@ In Tracy builds, a `Finish character load` zone surrounds every original `Finish
 - Main functions: `HookRunJobs`, `HookFinishLoad`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: `RunJobs` `0x17d9040`; `FinishLoad` `0x17c5a00`; `AddJob` `0x179e3d0` (called only); `MakeDelegate` `0xd83f30` (called only); manager tick `0x17d7ae0` (evidence); `LoadCharacter` `0x17ae260` with the `FinishLoad` call at `0x17ae95c` (return address `0x17ae961`, evidence)
 - Setting: label `Delay Battle Start`, key `DelayBattleStart`
+
+### Batch Lighting Updates
+
+**What the game does**
+
+At a battle start, the script calls `HideActorAndVisibleLevel` for the old map and then `ShowActorAndVisibleLevel` for the battle map. Each ends in `UWorld::PropagateLightingScenarioChange` (`RebuildLighting`), which rebuilds the render state of every component of the world: destroy, send "update all scene objects" to the render thread, create, send it again. Each update is sent for one object. The two calls give the render thread 282 updates with one object each (~7-9 ms); one batch of 155 objects took 0.53 ms. A third rebuild runs two frames later when the battle map is added (157 single updates). Same in fate26 and fate27.
+
+**What we do**
+
+`lighting_updates.hpp` finds `RebuildLighting`, `UpdateScene`, `StartBattle` and two call-site patterns by unique byte patterns. It checks that the `E8` at HideMap match `+0x0B` targets `RebuildLighting` with allowed return address `match + 0x10`, and that the `E8` at the single-component rebuild match `+0x1E` targets `UpdateScene`. It installs detours for `RebuildLighting`, `UpdateScene` and `StartBattle`.
+
+`RebuildLighting` depends only on the current state of the world, so of several calls in a row only the last one matters. In the `StartBattle` hook, when the option is on, the hook stores the thread id, increments the start depth, calls the original and passes its return value through. After the depth returns to 0, it runs any pending world rebuild and clears the pending world (no Show call replaced it).
+
+In the `RebuildLighting` hook, when the option is on, the call is on the same thread as `StartBattle`, the start depth is above 0 and the return address is the HideMap one, the rebuild is deferred: `pending_world` is set to the world and the original is not called. If `pending_world` was set to another world, that world is rebuilt first. Otherwise, if `pending_world` is the same world, it is cleared and the hook logs the skipped rebuild because this call does the same work with the newer state, then `RunRebuild` runs the original. A pending rebuild replaced by another pending one is logged the same way.
+
+`RunRebuild` calls the original only when the option is off or another rebuild is already batching (nested). Otherwise it sets the thread id, sets `batch_world` to the world and clears `batch_component` and the count, then calls the original `RebuildLighting`. In the `UpdateScene` hook, when a batch is active, the call is on the same thread, `scenes` is null, the component is non-null and the component's world pointer at `+0xA8` equals `batch_world`, the hook remembers the component and counts the call without calling the original. After the original rebuild returns, `RunRebuild` takes the remembered component, clears the batch state, and calls the original `UpdateScene(component, null)` once. With `scenes` null, `UpdateScene` sends one "update all scene objects" command for the scene of the component's world, so one call covers every component of the rebuild. All state is game thread only, no locks.
+
+If the option is turned off while a rebuild is pending, the pending rebuild still runs at the end of `StartBattle`; with the option off it calls the original only. With the option off at any time, every hook calls only the original.
+
+The release log has lines for skipped rebuilds and for each batch with the number of updates sent as one, at most 20 lines per process. In Tracy builds, a `Rebuild lighting` zone surrounds the original rebuild in `RunRebuild` with text `N updates batched`, and skipped rebuilds send the message `Lighting rebuild skipped`.
+
+**Why it is safe**
+
+- The engine's normal path for changed components (end-of-frame updates) also destroys and creates render state without an update in between.
+- The update command handles removed and added objects together, and every scene draw sends it anyway.
+- Lights release their static shadow map between the two updates, but lights are removed by their own render command, and destroying a light component does the same without an update.
+- Components cannot be freed during the rebuild.
+- Render commands sent between keep their order.
+
+**When it steps aside**
+
+- Option off: every hook calls only the original; a pending rebuild still runs at the end of `StartBattle` through the original.
+- RebuildLighting outside StartBattle, on another thread, with another return address, or option off: only the original runs.
+- Nested `RunRebuild` (a batch is already active): only the original runs.
+- `UpdateScene` not matching an active batch: only the original runs.
+- Main module `.text` unavailable, any of the five patterns missing, or a call-target check failing: one warning, nothing installed.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes all three hooks, resets the runtime state and keeps the pattern targets for the next device.
+
+**Measured effect**
+
+- Not measured yet.
+- Baseline: 44.3 ms worst battle start frame in fate28; 282 + 157 single object updates per battle start; one batch of 155 objects took 0.53 ms.
+- Expected: about 34 ms.
+
+**Code**
+
+- File: `src/games/fate-extra/lighting_updates.hpp`
+- Main functions: `HookStartBattle`, `HookRebuildLighting`, `HookUpdateScene`, `RunRebuild`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `RebuildLighting` `0x36eb0f0`; `UpdateScene` `0x34ceae0`; `StartBattle` `0x17c42e0`; `HideMap` `0x17bcd20` with the `RebuildLighting` call at `0x17bce7d` (return address `0x17bce82`)
+- Setting: label `Batch Lighting Updates`, key `BatchLightingUpdates`
 
 ### Load Files Early
 
@@ -1103,6 +1154,7 @@ Keep the relevant check on during a correctness pass through NPCs, area changes,
 | Split Object Setup | Tracy zone `Set up objects` with text `<count> objects, <groups> groups`; no check toggle | No check counter | Objects and characters appear correctly in battles, area changes, cutscenes and menus; no crash; Tracy shows more groups at battle start with the toggle on. A/B the toggle. |
 | Spread Battle Loading | Tracy zones `Capture sky` and `Show map part` with text; Tracy messages `Sky capture delayed` and `Map part delayed`; release log lines for delayed steps; no check toggle | No check counter | Battles (camera, characters, lighting, map), return, area changes, loading a save, toggle off and on, capture. Check the log lines and zones; fate27: the 73.3 ms frame became 46, 24 and 16 ms. A map or sky light can appear up to a few frames later. |
 | Delay Battle Start | Tracy zone `Finish character load` with text `delayed 0/1`; Tracy message `Battle start delayed`; release log lines for the delay and its run time; no check toggle | No check counter | Several battles, watch the last character at the start, toggle off and on, capture. Expected: the last character can exist for one frame before the battle sets it up. |
+| Batch Lighting Updates | Tracy zone `Rebuild lighting` with text `N updates batched`; Tracy message `Lighting rebuild skipped`; release log lines for skipped rebuilds and batched update counts; no check toggle | No check counter | Battle start and return, lighting and objects of both maps, characters' lighting, toggle off and on, area change, capture. |
 | Load Files Early | Plot `Files loaded early` (running total); Tracy zone `Load file early`; no check toggle | No check counter | Start, wait on the map for about a minute, trigger several pop-ups and notifications, two battles in a row including using the buttons, return, change area, toggle both off and on, quit; then a second launch because the learned lists help from then on. Check ReShade.log for folder counts and memory numbers, including video memory usage and budget. Limits: creating the pop-up, its text layout and scripts remain; more memory. |
 | Build Menus Early | Plots `Menus built early`, `Menus taken` (running totals); Tracy zones `Build menu early` and `Create menu`; no check toggle | No check counter | Same run: menu buttons appear and work, scripts and player context are right, no crash on menu open/close, area change, toggle off and on, and quit. Limits: first use of a menu never seen is not helped; more memory. |
 | Local descriptor tracking | No dedicated plot or check toggle; watch translation-worker lock time and RHI waits in Tracy | No check counter | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
