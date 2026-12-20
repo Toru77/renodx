@@ -41,6 +41,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Keep Scene Texture Size | Game | Render thread and RHI thread (no scene texture recreation) | Keep Scene Texture Size, `KeepSceneTextureSize` | Yes | `scene_texture_size.hpp` |
 | Pool Lighting Textures | Game | Render thread | Pool Lighting Textures, `PoolLightingTextures` | Yes; textures created later | `lighting_textures.hpp` |
 | Split Object Setup | Game | Render thread and task threads | Split Object Setup, `SplitObjectSetup` | Yes | `split_object_setup.hpp` |
+| Spread Battle Loading | Game | Game thread and render thread (spreads heavy battle start and area load steps over frames) | Spread Battle Loading, `SpreadBattleLoading` | Yes | `spread_loading.hpp` |
 | Load Files Early | Game | Game thread | Load Files Early, `LoadFilesEarly` | Yes | `early_files.hpp` |
 | Build Menus Early | Game | Game thread | Build Menus Early, `BuildMenusEarly` | Yes | `early_menus.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
@@ -665,7 +666,7 @@ In Tracy builds, `HookParallelFor` has a `Set up objects` zone with text `<count
 
 **Measured effect**
 
-- Not measured yet.
+- Fate26: 155 objects in 8 groups took 0.54 ms, before about 5 ms for this work.
 - Baseline: battle start frame 72.9 ms in fate25, about 5 ms of it caching draw commands for new objects on the render thread.
 
 **Code**
@@ -674,6 +675,55 @@ In Tracy builds, `HookParallelFor` has a `Set up objects` zone with text `<count
 - Main functions: `HookParallelFor`, `HookWorker`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: `FPrimitiveSceneInfo::CacheMeshDrawCommands` `0x25316e0`; `ParallelFor` `0x2512e10`; worker `0x2520cc0`; worker checks at `worker + 0x61` and `worker + 0x71`; worker call sites at `ParallelFor + 0x2EE` and `ParallelFor + 0x415`
 - Setting: label `Split Object Setup`, key `SplitObjectSetup`
+
+### Spread Battle Loading
+
+**What the game does**
+
+At a battle start or area load, the engine does several heavy steps in one game tick. In the fate26 capture the battle start frame took 73.3 ms: the game started the battle (~17 ms game thread), captured the sky light (~23 ms render thread), showed the battle map (7.5 ms game thread, ~15-20 ms render thread) and drew. The world is hidden behind the "BATTLE START" screen during these steps. The sky capture and the map streaming are work lists that the game retries on the next tick: a time-limited sky capture leaves its list for next time, and a map part that is not visible yet keeps its state so `UpdateLevelStreaming` tries again next tick.
+
+**What we do**
+
+`spread_loading.hpp` finds all four functions and four allowed call sites by unique byte patterns, checks that each `E8` call at the given offset targets its function, resolves the three globals in `CaptureSky` from the `83 3D disp32 00` instructions at `+0x1F`, `+0x177` and `+0x1AC` (the recapture-every-frame variable and the two capture list counts), and installs one batch of detours:
+
+- `WaitForFrame` (`UEngine::UpdateTimeAndHandleMaxTickRate`, RVA `0x3a33120`): calls the original, then stores the thread id and `tick_start = now`, sets `tick_active`, clears `sky_ran` and `sky_waiting`, increments `tick_number` and drops map delay entries not seen for more than 2 ticks. The time is taken after the original returned, so the frame limiter's sleep is not counted as tick time.
+- `CaptureSky` (RVA `0x354ef10`): delays the call (returns without the original) only when the return address is the engine tick call site, a capture list has work (first or second count > 0), the recapture-every-frame variable is 0, the tick is at least 8 ms old and fewer than 3 sky delays have happened. A delay increments the sky delay count, sets `sky_waiting` and records the first delay time. Otherwise it remembers both counts, logs `sky capture ran after N delayed frames` with the milliseconds since the first delay (at most 20 lines per process), calls the original, resets the sky delay count and sets `sky_ran` when a count went down while work was pending.
+- `UpdateMaps` (`UWorld::UpdateLevelStreaming`, RVA `0x3a89f90`): saves `map_delay_allowed`, sets it to whether the return address is one of the two allowed call sites (engine tick or viewport draw), calls the original and restores the saved value. Nesting works because the old value is restored, and callers that wait for a map, such as `FlushLevelStreaming`, are never delayed.
+- `ShowMap` (`UWorld::AddToWorld`, RVA `0x3a802b0`): delays the call only when map delaying is allowed, the return address is the allowed call site, the level is non-null, bit `0x20` of `level + 0x1F4` is set (not visible yet), `world + 0xD0` is null, `world + 0xD8` is not this level (not already in progress), the tick is heavy or sky work ran or is waiting, and this level was delayed fewer than 4 times. A delay increments the level's count and returns without the original. Otherwise it forgets the level's count, logs `map part shown after N delayed frames (time limited yes/no)` with the milliseconds since the first delay (at most 20 lines per process), and calls the original with `time_limited` unchanged.
+
+The `CaptureSky`, `UpdateMaps` and `ShowMap` hooks first check for option off, a different thread or no tick yet and call only the original in those cases; option off also clears the delay state, so a step waiting for a delay simply runs on its next call. Without a stored tick start and matching thread id, including the first call of the process and other threads, only the original runs. Apart from the two delay conditions above, the original is called exactly once with unchanged arguments; if in doubt, it is called.
+
+In Tracy builds, a `Capture sky` zone surrounds the original capture when pending, a `Show map part` zone with text `delayed N, time limited 0/1` surrounds every original `ShowMap` call, and messages `Sky capture delayed` and `Map part delayed` are sent for each delay. These exist only under `FATE_EXTRA_TRACY`.
+
+**Why it is safe**
+
+- Both delayed steps are work lists the game itself retries next frame. A delayed sky capture leaves its list untouched; a delayed map part leaves its state unchanged so `UpdateLevelStreaming` tries again next tick. `time_limited` is passed on unchanged.
+- Skipping happens only for the exact allowed call sites. Other callers, nested `UpdateMaps` calls and callers that wait for a map keep the original behaviour.
+- Delay limits (3 for the sky capture, 4 for a map part) bound the number of skipped ticks. Map delay entries are dropped after 2 unseen ticks, so a reused level pointer cannot inherit an old count.
+- Option off clears the delay state and runs only the original, so turning it off while a step waits lets the next call run. Without a stored tick start or on another thread, only the original runs.
+- Limits: total work is the same or slightly more; a map or sky light can appear up to a few frames later.
+
+**When it steps aside**
+
+- Option off: clears the delay counters and calls only the original.
+- Not on the game thread that ran `WaitForFrame`, or no tick stored yet: calls only the original.
+- `CaptureSky`: return address not the allowed one, no pending capture work, recapture-every-frame variable not 0, tick under 8 ms, or already 3 sky delays: original runs.
+- `ShowMap`: delaying not allowed, return address not the allowed one, null level, bit `0x20` not set, `world + 0xD0` not null, `world + 0xD8` is this level, tick not heavy and no sky work ran or waits, or level already delayed 4 times: original runs and the level's count is forgotten.
+- Main module `.text` unavailable, any of the eight patterns missing, a call site not targeting its function, or a capture sky check failing: one warning, nothing installed.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes all four hooks, resets the runtime state and keeps the targets for the next device.
+
+**Measured effect**
+
+- Not measured yet.
+- Baseline: battle start frame 73.3 ms in fate26.
+- Expected: three frames of about 25-40 ms.
+
+**Code**
+
+- File: `src/games/fate-extra/spread_loading.hpp`
+- Main functions: `HookWaitForFrame`, `HookCaptureSky`, `HookUpdateMaps`, `HookShowMap`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `WaitForFrame` `0x3a33120`; `CaptureSky` `0x354ef10`; `ShowMap` `0x3a802b0`; `UpdateMaps` `0x3a89f90`; capture sky internal checks at `+0x1F`, `+0x177`, `+0x1AC`; allowed call sites: engine tick to `CaptureSky`, engine tick to `UpdateMaps`, viewport draw to `UpdateMaps`, map state update to `ShowMap`
+- Setting: label `Spread Battle Loading`, key `SpreadBattleLoading`
 
 ### Load Files Early
 
@@ -712,6 +762,7 @@ Work per tick, only when the option is on, the previous tick took at most 18 ms,
 - Tutorial pop-up frame 45.1 -> 38.8 ms in the fate24 capture (font read gone, file loads not yet helped).
 - Measured so far in fate25: tutorial pop-up frame 45.1 -> 27.7 ms and battle menu frame 52.9 -> 28.3 ms (all 21 buttons ready), both with the game's 60 FPS limit on, which adds the extra work of a frame on top of 16.6 ms.
 - Baseline evidence: tutorial pop-up frame 45.1 ms, of which about 8.4 ms loading files and about 3.75 ms reading a font; earlier tutorial pop-up frame 39.5 ms with about 12 ms waiting for two package loads.
+- Fate26: 381 packages loaded, 424 already present, 0 skipped, 956 MB, 9.8 s; video memory 2116 -> 2879 MB; frames over 16.67 ms: 2 of 2336 without a frame limit (average 6.2 ms).
 - Limits: creating the pop-up, its text layout and scripts remain; the first use of a menu that was never seen is not helped; more memory is used. A second launch benefits from the learned list.
 
 **Code**
@@ -1005,6 +1056,7 @@ Keep the relevant check on during a correctness pass through NPCs, area changes,
 | Keep Scene Texture Size | No new plot. Existing `CreateResource` zones and Hitch messages show the result | No check counter | Portraits appear and disappear several times with the toggle on, then off/on, resolution and upscaler quality change, frame generation, cutscene, area change, menu, quit. Expected: no `CreateResource` burst after the first portrait. The first portrait of a session still stutters once, and so does a later larger size; textures stay large after lowering the render scale or resolution until the option is turned off or the game restarts; turning it off live causes one more resize. |
 | Pool Lighting Textures | Plots `Lighting textures pooled`, `Lighting textures not pooled`; no check toggle | No check counter | Lighting on characters looks the same with the toggle on and off after reloading the area. Test one tutorial pop-up, two battles including the way back to the map, an area change, and quit. Expected: `Lighting textures pooled` about 64 at battle start. Limits: helps only when a map with this lighting loads; portraits and render targets are not affected. |
 | Split Object Setup | Tracy zone `Set up objects` with text `<count> objects, <groups> groups`; no check toggle | No check counter | Objects and characters appear correctly in battles, area changes, cutscenes and menus; no crash; Tracy shows more groups at battle start with the toggle on. A/B the toggle. |
+| Spread Battle Loading | Tracy zones `Capture sky` and `Show map part` with text; Tracy messages `Sky capture delayed` and `Map part delayed`; release log lines for delayed steps; no check toggle | No check counter | Battles (camera, characters, lighting, map), return, area changes, loading a save, toggle off and on, capture. Check the log lines and zones; expected three frames of about 25-40 ms instead of one 73.3 ms frame. A map or sky light can appear up to a few frames later. |
 | Load Files Early | Plot `Files loaded early` (running total); Tracy zone `Load file early`; no check toggle | No check counter | Start, wait on the map for about a minute, trigger several pop-ups and notifications, two battles in a row including using the buttons, return, change area, toggle both off and on, quit; then a second launch because the learned lists help from then on. Check ReShade.log for folder counts and memory numbers, including video memory usage and budget. Limits: creating the pop-up, its text layout and scripts remain; more memory. |
 | Build Menus Early | Plots `Menus built early`, `Menus taken` (running totals); Tracy zones `Build menu early` and `Create menu`; no check toggle | No check counter | Same run: menu buttons appear and work, scripts and player context are right, no crash on menu open/close, area change, toggle off and on, and quit. Limits: first use of a menu never seen is not helped; more memory. |
 | Local descriptor tracking | No dedicated plot or check toggle; watch translation-worker lock time and RHI waits in Tracy | No check counter | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
