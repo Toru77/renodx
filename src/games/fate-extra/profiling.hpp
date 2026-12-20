@@ -56,6 +56,19 @@ struct FrameStats {
   uint64_t buffer_view_updates_fast = 0u;
   uint64_t buffer_view_updates_check_failed = 0u;
   double buffer_view_update_ms = 0.0;
+  uint64_t object_updates = 0u;
+  uint64_t object_updates_identical = 0u;
+  uint64_t object_updates_same_place = 0u;
+  uint64_t bone_uploads = 0u;
+  uint64_t bone_uploads_same_as_last = 0u;
+  uint64_t bone_uploads_same_as_both = 0u;
+  uint64_t bones_same_as_both = 0u;
+  uint64_t skinned_mesh_updates = 0u;
+  uint64_t skinned_mesh_updates_not_drawn = 0u;
+  uint64_t bone_uploads_not_drawn = 0u;
+  uint64_t tile_buffers_created = 0u;
+  uint64_t tile_buffers_same_size = 0u;
+  double unchanged_work_count_ms = 0.0;
 };
 
 struct FrameStatsState {
@@ -660,6 +673,19 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
   TracyPlot("Buffer view updates fast", static_cast<int64_t>(snapshot.buffer_view_updates_fast));
   TracyPlot("Buffer view updates check failed", static_cast<int64_t>(snapshot.buffer_view_updates_check_failed));
   TracyPlot("Buffer view update ms", snapshot.buffer_view_update_ms);
+  TracyPlot("Object updates", static_cast<int64_t>(snapshot.object_updates));
+  TracyPlot("Object updates identical", static_cast<int64_t>(snapshot.object_updates_identical));
+  TracyPlot("Object updates same place", static_cast<int64_t>(snapshot.object_updates_same_place));
+  TracyPlot("Bone uploads", static_cast<int64_t>(snapshot.bone_uploads));
+  TracyPlot("Bone uploads same as last", static_cast<int64_t>(snapshot.bone_uploads_same_as_last));
+  TracyPlot("Bone uploads same as both", static_cast<int64_t>(snapshot.bone_uploads_same_as_both));
+  TracyPlot("Bones same as both", static_cast<int64_t>(snapshot.bones_same_as_both));
+  TracyPlot("Skinned mesh updates", static_cast<int64_t>(snapshot.skinned_mesh_updates));
+  TracyPlot("Skinned mesh updates not drawn", static_cast<int64_t>(snapshot.skinned_mesh_updates_not_drawn));
+  TracyPlot("Bone uploads not drawn", static_cast<int64_t>(snapshot.bone_uploads_not_drawn));
+  TracyPlot("Tile buffers created", static_cast<int64_t>(snapshot.tile_buffers_created));
+  TracyPlot("Tile buffers same size", static_cast<int64_t>(snapshot.tile_buffers_same_size));
+  TracyPlot("Unchanged work count ms", snapshot.unchanged_work_count_ms);
   if (plot_gpu) {
     TracyPlot("GPU busy ms", gpu_busy_ms);
     TracyPlot("GPU span ms", gpu_span_ms);

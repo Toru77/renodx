@@ -35,6 +35,7 @@ inline float fast_buffer_updates = 1.f;
 #ifdef FATE_EXTRA_TRACY
 inline float check_material_updates = 1.f;
 inline float check_buffer_updates = 1.f;
+inline float count_unchanged_work = 1.f;
 #endif
 inline float frame_generation = static_cast<float>(FrameGeneration::OFF);
 inline float startup_frame_generation = static_cast<float>(FrameGeneration::OFF);

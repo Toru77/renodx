@@ -33,6 +33,7 @@
 #include "./frame_generation/fsrfg.hpp"
 #ifdef FATE_EXTRA_TRACY
 #include "./profiling.hpp"
+#include "./unchanged_work.hpp"
 #endif
 
 namespace {
@@ -191,6 +192,17 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::buffer_updates::state.installed; },
     },
+    new renodx::utils::settings::Setting{
+        .key = "CountUnchangedWork",
+        .binding = &options::count_unchanged_work,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Count Unchanged Work",
+        .section = "Performance",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::unchanged_work::state.installed; },
+    },
 #endif
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BULLET,
@@ -338,6 +350,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::present>(fate_extra::profiling::OnPresent);
       reshade::register_event<reshade::addon_event::finish_present>(fate_extra::profiling::OnFinishPresent);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::unchanged_work::OnInitDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::unchanged_work::OnDestroyDevice);
 #endif
       reshade::register_event<reshade::addon_event::create_resource_view>(fate_extra::buffer_updates::OnCreateResourceView);
       reshade::register_event<reshade::addon_event::init_resource_view>(fate_extra::buffer_updates::OnInitResourceView);
@@ -446,6 +460,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::profiling::OnPresent);
       reshade::unregister_event<reshade::addon_event::finish_present>(fate_extra::profiling::OnFinishPresent);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::unchanged_work::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::unchanged_work::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_resource>(fate_extra::profiling::OnInitResource);
       reshade::unregister_event<reshade::addon_event::init_pipeline>(fate_extra::profiling::OnInitPipeline);
 #endif
