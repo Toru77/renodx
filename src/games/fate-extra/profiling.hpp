@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <include/reshade.hpp>
@@ -58,6 +59,10 @@ struct FrameStats {
   uint64_t material_updates_check_failed = 0u;
   double material_update_ms = 0.0;
   double material_update_check_ms = 0.0;
+  uint64_t material_updates_first_time = 0u;
+  uint64_t material_updates_repeated = 0u;
+  double material_update_repeated_ms = 0.0;
+  uint64_t material_updates_unchanged = 0u;
   uint64_t buffer_view_updates = 0u;
   uint64_t buffer_view_updates_fast = 0u;
   uint64_t buffer_view_updates_check_failed = 0u;
@@ -86,6 +91,7 @@ struct FrameStats {
 struct FrameStatsState {
   std::shared_mutex mutex;
   FrameStats values = {};
+  std::unordered_set<const void*> material_update_caches;
 };
 inline FrameStatsState frame_stats;
 
@@ -593,6 +599,7 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
     average_frame_ms = 0.0;
     const std::unique_lock lock(frame_stats.mutex);
     frame_stats.values = {};
+    frame_stats.material_update_caches.clear();
     return;
   }
   CloseAllZones();
@@ -604,6 +611,7 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
     const std::unique_lock lock(frame_stats.mutex);
     snapshot = frame_stats.values;
     frame_stats.values = {};
+    frame_stats.material_update_caches.clear();
   }
 
   bool plot_gpu = false;
@@ -687,6 +695,10 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
   TracyPlot("Material updates check failed", static_cast<int64_t>(snapshot.material_updates_check_failed));
   TracyPlot("Material update ms", snapshot.material_update_ms);
   TracyPlot("Material update check ms", snapshot.material_update_check_ms);
+  TracyPlot("Materials updated first time", static_cast<int64_t>(snapshot.material_updates_first_time));
+  TracyPlot("Material updates repeated", static_cast<int64_t>(snapshot.material_updates_repeated));
+  TracyPlot("Material update repeated ms", snapshot.material_update_repeated_ms);
+  TracyPlot("Material updates unchanged", static_cast<int64_t>(snapshot.material_updates_unchanged));
   TracyPlot("Buffer view updates", static_cast<int64_t>(snapshot.buffer_view_updates));
   TracyPlot("Buffer view updates fast", static_cast<int64_t>(snapshot.buffer_view_updates_fast));
   TracyPlot("Buffer view updates check failed", static_cast<int64_t>(snapshot.buffer_view_updates_check_failed));

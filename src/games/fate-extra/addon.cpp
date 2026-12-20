@@ -35,6 +35,7 @@
 #include "./resource_tracking.hpp"
 #include "./scene_texture_size.hpp"
 #include "./skeleton_updates.hpp"
+#include "./split_object_setup.hpp"
 #include "./streamline.hpp"
 #include "./upload_pool.hpp"
 #include "./upscaling/upscaling.hpp"
@@ -259,6 +260,18 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Creates a new map's lighting textures in the game's own texture pool, which shortens the stutter when a battle or area loads.",
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::lighting_textures::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "SplitObjectSetup",
+        .binding = &options::split_object_setup,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Split Object Setup",
+        .section = "Performance",
+        .tooltip = "Shares the work of adding new objects to the scene between more CPU cores, which shortens the stutter when a battle or a new area starts.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::split_object_setup::state.installed; },
     },
     new renodx::utils::settings::Setting{
         .key = "LoadFilesEarly",
@@ -491,6 +504,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::bone_upload::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::light_interactions::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::lighting_textures::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::split_object_setup::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::material_updates::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::presentation::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::render_scale::OnInitDevice);
@@ -528,6 +542,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::bone_upload::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::light_interactions::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::lighting_textures::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::split_object_setup::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::material_updates::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::render_thread_stop::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::render_target_wait::OnDestroyDevice);
@@ -539,6 +554,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::bone_upload::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::light_interactions::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lighting_textures::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::split_object_setup::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::material_updates::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::presentation::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::render_scale::OnInitDevice);
@@ -576,6 +592,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::bone_upload::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::light_interactions::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::lighting_textures::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::split_object_setup::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::material_updates::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::render_thread_stop::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::render_target_wait::OnDestroyDevice);

@@ -269,6 +269,8 @@ inline void __fastcall HookFillUniformBuffer(
   bool check_failed = false;
   double check_ms = 0.0;
   int32_t pending_name_index = 0;
+  bool had_record = false;
+  bool unchanged = false;
 #endif
   bool reuse = false;
 
@@ -304,6 +306,9 @@ inline void __fastcall HookFillUniformBuffer(
         record_last_fill_tick = cache_it->second.last_fill_tick;
         previous_bytes = std::move(cache_it->second.bytes);
       }
+#ifdef FATE_EXTRA_TRACY
+      had_record = has_record;
+#endif
       ProxyState* proxy_state = nullptr;
       if (proxy != nullptr) {
         const auto proxy_it = records.proxies.find(proxy);
@@ -491,6 +496,12 @@ inline void __fastcall HookFillUniformBuffer(
       record.shader_map = shader_map;
       record.uniform_buffer = uniform_buffer;
       const std::size_t byte_count = size > 0 ? static_cast<std::size_t>(size) : 0u;
+#ifdef FATE_EXTRA_TRACY
+      unchanged = had_record && byte_count == previous_bytes.size()
+                  && (byte_count == 0u
+                      || (buffer != nullptr
+                          && std::memcmp(buffer, previous_bytes.data(), byte_count) == 0));
+#endif
       previous_bytes.resize(byte_count);
       if (byte_count > 0u && buffer != nullptr) {
         std::memcpy(previous_bytes.data(), buffer, byte_count);
@@ -508,6 +519,16 @@ inline void __fastcall HookFillUniformBuffer(
     const std::unique_lock lock(profiling::frame_stats.mutex);
     auto& values = profiling::frame_stats.values;
     values.material_updates += 1u;
+    if (!had_record) {
+      values.material_updates_first_time += 1u;
+    }
+    if (unchanged) {
+      values.material_updates_unchanged += 1u;
+    }
+    if (!profiling::frame_stats.material_update_caches.insert(cache).second) {
+      values.material_updates_repeated += 1u;
+      values.material_update_repeated_ms += total_ms - check_ms;
+    }
     if (reuse) {
       values.material_updates_reused += 1u;
     }

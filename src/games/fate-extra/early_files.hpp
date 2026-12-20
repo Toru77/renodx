@@ -1,7 +1,10 @@
 #pragma once
 
 #include <Windows.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
 #include <psapi.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
@@ -62,6 +65,8 @@ struct State {
   const uint8_t* loader_pointer_address = nullptr;
   const uint8_t* registry_pointer_address = nullptr;
   reshade::api::device* device = nullptr;
+  ID3D12Device* native_device = nullptr;
+  Microsoft::WRL::ComPtr<IDXGIAdapter3> video_memory_adapter;
   bool installed = false;
   bool scanned = false;
   bool list_loaded = false;
@@ -109,6 +114,17 @@ struct State {
   uint64_t early_load_bytes = 0u;
   bool memory_limit_stopped = false;
   bool low_memory_warned = false;
+
+  bool video_memory_warned = false;
+  bool video_memory_paused = false;
+  bool video_memory_pause_warned = false;
+  std::chrono::steady_clock::time_point video_memory_retry_time{};
+  bool video_memory_start_valid = false;
+  uint64_t video_memory_start_usage = 0u;
+  bool video_memory_end_valid = false;
+  uint64_t video_memory_end_usage = 0u;
+  bool video_memory_budget_valid = false;
+  uint64_t video_memory_budget = 0u;
 };
 inline State state;
 
@@ -120,7 +136,7 @@ inline constexpr std::size_t MAX_LEARNED_PACKAGES = 500u;
 inline constexpr std::size_t MAX_FOLDER_PACKAGES = 1500u;
 inline constexpr int32_t MAX_ALREADY_PRESENT_PER_TICK = 8;
 inline constexpr uint64_t MAX_HELD_FONT_BYTES = 64ull * 1024ull * 1024ull;
-inline constexpr uint64_t MAX_EARLY_LOAD_BYTES = 512ull * 1024ull * 1024ull;
+inline constexpr uint64_t MAX_EARLY_LOAD_BYTES = 1024ull * 1024ull * 1024ull;
 inline constexpr uint64_t MAX_EARLY_LOAD_SAMPLE_BYTES = 32ull * 1024ull * 1024ull;
 inline constexpr uint64_t MIN_AVAILABLE_PHYSICAL_BYTES = 4ull * 1024ull * 1024ull * 1024ull;
 
@@ -207,6 +223,21 @@ inline bool GetPrivateMemoryBytes(uint64_t* bytes) {
     return false;
   }
   *bytes = static_cast<uint64_t>(counters.PrivateUsage);
+  return true;
+}
+
+inline bool QueryLocalVideoMemory(DXGI_QUERY_VIDEO_MEMORY_INFO* info) {
+  if (state.video_memory_adapter == nullptr) return false;
+  *info = {};
+  if (FAILED(state.video_memory_adapter->QueryVideoMemoryInfo(
+          0u, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, info))) {
+    if (!state.video_memory_warned) {
+      state.video_memory_warned = true;
+      renodx::utils::log::w(
+          "fate-extra early_files: video memory information is unavailable; continuing without the video memory check.");
+    }
+    return false;
+  }
   return true;
 }
 
@@ -335,6 +366,17 @@ inline bool OnGameTick(double previous_tick_ms) {
       state.loaded_count = 0u;
       state.already_present_count = 0u;
       state.skipped_count = 0u;
+      state.video_memory_adapter.Reset();
+      state.video_memory_warned = false;
+      state.video_memory_paused = false;
+      state.video_memory_pause_warned = false;
+      state.video_memory_retry_time = {};
+      state.video_memory_start_valid = false;
+      state.video_memory_start_usage = 0u;
+      state.video_memory_end_valid = false;
+      state.video_memory_end_usage = 0u;
+      state.video_memory_budget_valid = false;
+      state.video_memory_budget = 0u;
     }
     return false;
   }
@@ -350,6 +392,52 @@ inline bool OnGameTick(double previous_tick_ms) {
     if (delay < START_DELAY_SECONDS) return false;
     state.work_started = true;
     state.work_start_time = now;
+    if (state.video_memory_adapter == nullptr && state.native_device != nullptr) {
+      HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+      auto create_factory =
+          dxgi == nullptr
+              ? nullptr
+              : reinterpret_cast<decltype(&CreateDXGIFactory1)>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
+      Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+      if (create_factory != nullptr
+          && SUCCEEDED(create_factory(IID_PPV_ARGS(factory.GetAddressOf())))
+          && factory != nullptr) {
+        const LUID adapter_luid = state.native_device->GetAdapterLuid();
+        for (UINT index = 0u;; ++index) {
+          Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+          if (FAILED(factory->EnumAdapters1(index, adapter.GetAddressOf()))
+              || adapter == nullptr) {
+            break;
+          }
+          DXGI_ADAPTER_DESC1 desc = {};
+          if (FAILED(adapter->GetDesc1(&desc))) continue;
+          if (desc.AdapterLuid.LowPart != adapter_luid.LowPart
+              || desc.AdapterLuid.HighPart != adapter_luid.HighPart) {
+            continue;
+          }
+          Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
+          if (SUCCEEDED(adapter.As(&adapter3))) {
+            state.video_memory_adapter = adapter3;
+          }
+          break;
+        }
+      }
+    }
+    if (state.video_memory_adapter == nullptr) {
+      if (!state.video_memory_warned) {
+        state.video_memory_warned = true;
+        renodx::utils::log::w(
+            "fate-extra early_files: video memory adapter is unavailable; continuing without the video memory check.");
+      }
+    } else {
+      DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+      if (QueryLocalVideoMemory(&info)) {
+        state.video_memory_start_valid = true;
+        state.video_memory_start_usage = info.CurrentUsage;
+        state.video_memory_budget_valid = true;
+        state.video_memory_budget = info.Budget;
+      }
+    }
   }
 
   bool did_work = false;
@@ -501,6 +589,30 @@ inline bool OnGameTick(double previous_tick_ms) {
                     " assets, class counts: ", class_summary);
                 // The registry array is used once and deliberately not freed (one small leak).
               }
+              const auto is_event_task = [](const std::wstring& package) {
+                return package.rfind(L"/Game/Record/Event/Blueprint/Task/", 0) == 0;
+              };
+              const auto is_common_window = [](const std::wstring& package) {
+                return package.rfind(L"/Game/Record/UI/UMG/Common/", 0) == 0;
+              };
+              std::vector<std::wstring> ordered_folders;
+              ordered_folders.reserve(state.folder_packages.size());
+              for (const auto& package : state.folder_packages) {
+                if (is_event_task(package)) {
+                  ordered_folders.push_back(package);
+                }
+              }
+              for (const auto& package : state.folder_packages) {
+                if (is_common_window(package)) {
+                  ordered_folders.push_back(package);
+                }
+              }
+              for (const auto& package : state.folder_packages) {
+                if (!is_event_task(package) && !is_common_window(package)) {
+                  ordered_folders.push_back(package);
+                }
+              }
+              state.folder_packages = std::move(ordered_folders);
               state.folder_fetched = true;
               did_work = true;
             }
@@ -585,6 +697,28 @@ inline bool OnGameTick(double previous_tick_ms) {
               "fate-extra early_files: available physical memory is below 4 GB; pausing package requests.");
         }
         break;
+      }
+      if (state.video_memory_adapter != nullptr) {
+        if (state.video_memory_paused && now < state.video_memory_retry_time) break;
+        DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+        if (QueryLocalVideoMemory(&info)) {
+          if (info.Budget > 0u && info.CurrentUsage * 4u > info.Budget * 3u) {
+            if (!state.video_memory_pause_warned) {
+              state.video_memory_pause_warned = true;
+              renodx::utils::log::w(
+                  "fate-extra early_files: video memory usage is above 75% of the budget (",
+                  static_cast<double>(info.CurrentUsage) / (1024.0 * 1024.0),
+                  " MB of ", static_cast<double>(info.Budget) / (1024.0 * 1024.0),
+                  " MB); pausing package requests.");
+            }
+            state.video_memory_paused = true;
+            state.video_memory_retry_time = now + std::chrono::seconds(1);
+            break;
+          }
+          state.video_memory_paused = false;
+        } else {
+          state.video_memory_paused = false;
+        }
       }
       uint64_t memory_before = 0u;
       state.in_flight_memory_valid = GetPrivateMemoryBytes(&memory_before);
@@ -683,6 +817,29 @@ inline bool OnGameTick(double previous_tick_ms) {
     state.logged_complete = true;
     const double seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - state.work_start_time).count();
+    if (state.video_memory_adapter != nullptr) {
+      DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+      if (QueryLocalVideoMemory(&info)) {
+        state.video_memory_end_valid = true;
+        state.video_memory_end_usage = info.CurrentUsage;
+        state.video_memory_budget_valid = true;
+        state.video_memory_budget = info.Budget;
+      }
+    }
+    std::string video_memory_text;
+    if (state.video_memory_start_valid) {
+      video_memory_text += renodx::utils::log::BuildString(
+          ", video memory at work start ",
+          static_cast<double>(state.video_memory_start_usage) / (1024.0 * 1024.0), " MB");
+    }
+    if (state.video_memory_end_valid) {
+      video_memory_text += renodx::utils::log::BuildString(
+          ", at end ", static_cast<double>(state.video_memory_end_usage) / (1024.0 * 1024.0), " MB");
+    }
+    if (state.video_memory_budget_valid) {
+      video_memory_text += renodx::utils::log::BuildString(
+          ", video memory budget ", static_cast<double>(state.video_memory_budget) / (1024.0 * 1024.0), " MB");
+    }
     renodx::utils::log::i(
         "fate-extra early_files: done: packages loaded ", state.loaded_count,
         ", already present ", state.already_present_count,
@@ -690,7 +847,7 @@ inline bool OnGameTick(double previous_tick_ms) {
         ", learned packages ", state.learned_packages.size(),
         ", folder packages ", state.folder_packages.size(),
         ", early load ", static_cast<double>(state.early_load_bytes) / (1024.0 * 1024.0),
-        " MB, seconds ", seconds);
+        " MB, seconds ", seconds, video_memory_text);
   }
 
 #ifdef FATE_EXTRA_TRACY
@@ -816,6 +973,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     hooks.emplace_back(&state.read_file, &HookReadFile);
   }
   state.device = device;
+  state.native_device = reinterpret_cast<ID3D12Device*>(device->get_native());
   try {
     renodx::utils::detour::Install(hooks);
     state.installed = true;
@@ -825,6 +983,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.read_file = nullptr;
     state.loader_pointer_address = nullptr;
     state.registry_pointer_address = nullptr;
+    state.native_device = nullptr;
     state.device = nullptr;
     renodx::utils::log::e("fate-extra early_files: hook installation failed: ", error.what());
   }
@@ -848,6 +1007,8 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     return;
   }
   // The pattern scan and learned lists are kept for the next device.
+  state.video_memory_adapter.Reset();
+  state.native_device = nullptr;
   state.device = nullptr;
   state.installed = false;
 }

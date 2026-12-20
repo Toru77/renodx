@@ -39,6 +39,7 @@ inline float large_upload_pool = 1.f;
 inline float skip_hidden_skeletons = 1.f;
 inline float keep_scene_texture_size = 1.f;
 inline float pool_lighting_textures = 1.f;
+inline float split_object_setup = 1.f;
 inline float load_files_early = 1.f;
 inline float build_menus_early = 1.f;
 #ifdef FATE_EXTRA_TRACY
