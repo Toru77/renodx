@@ -45,6 +45,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Delay Battle Start | Game | Game thread (defers the 8.6 ms battle-start callback by one frame) | Delay Battle Start, `DelayBattleStart` | Yes | `delay_battle_start.hpp` |
 | Batch Lighting Updates | Game | Game thread and render thread (skips a repeated lighting rebuild and batches object updates) | Batch Lighting Updates, `BatchLightingUpdates` | Yes | `lighting_updates.hpp` |
 | Create Textures Early | Game | Render thread | Create Textures Early, `CreateTexturesEarly` | Yes | `early_textures.hpp` |
+| Keep Upload Memory | Game | Render thread and task threads (fewer upload page allocations under the allocator lock) | Keep Upload Memory, `KeepUploadMemory` | Yes | `upload_pages.hpp` |
 | Load Files Early | Game | Game thread | Load Files Early, `LoadFilesEarly` | Yes | `early_files.hpp` |
 | Build Menus Early | Game | Game thread | Build Menus Early, `BuildMenusEarly` | Yes | `early_menus.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
@@ -872,6 +873,48 @@ In Tracy builds, a `Create texture early` zone with text `WxHxD format F, K KB` 
 - Target RVAs: `FindTarget` `0x2e99db0`; `TickPool` `0x2ea57f0`
 - Setting: label `Create Textures Early`, key `CreateTexturesEarly`
 
+### Keep Upload Memory
+
+**What the game does**
+
+Texture streaming tasks at RVA `0x21dca40` create 4 MB upload pages on worker threads. In the fate29 capture, about 140 ms after the battle start, two frames took 19.8 and 23.1 ms while ten pages were created (29.5 ms of thread time in total), holding the allocator's lock that the render thread also needs. The frame end function at RVA `0x2193790` frees pages above `d3d12.FastAllocator.MinPagesToRetain` = 5 when they were unused for 10 frames. The setting is a plain `int32` at RVA `0x5cf3bf8`, bound to the console variable by reference; the engine reads it only in the frame end function under its own lock. Keeping 16 pages costs at most 44 MB more system memory and no video memory.
+
+**What we do**
+
+`upload_pages.hpp` does not install a function hook. It finds a unique byte pattern in the main module's `.text` section and decodes the RIP-relative `mov` displacement to the setting address. At scan time it checks that the address is 4-byte aligned, that all 4 bytes lie inside the main module image, and that the value is 0 to 64. It keeps the original value and the target for the next device.
+
+`ApplySetting` writes the wanted value with `std::atomic_ref<int32_t>` relaxed only when it differs from the current value: `max(original, 16)` when the option is on, the original value when it is off. It runs once at install and once per present on the owning device through the addon's `OnPresent` handler. On `destroy_device`, the original value is restored. One info line at install reports the original and wanted page counts.
+
+**Why it is safe**
+
+- This changes the engine's own allocator page retention setting instead of changing game code.
+- The target is a plain `int32`, validated as 4-byte aligned, inside the main module, and within 0 to 64. The only reader is the frame end function under its own lock.
+- All values written are within 0 to 64. The original value is restored on device destroy.
+- Turning the option off live restores the original value, and the next frame end frees pages above it as usual.
+- Limits: the first heavy load still creates pages. The extra memory is system memory only, at most 44 MB.
+
+**When it steps aside**
+
+- Option off: writes the original value through the same once-per-present check.
+- Main module `.text` unavailable, pattern missing, target misaligned or outside the image, or value outside 0 to 64: one warning, setting hidden, setting untouched.
+- Non-D3D12 device: nothing installed.
+- Present from another device: ignored.
+- Device destroy restores the original value.
+
+**Measured effect**
+
+- Not measured yet.
+- Baseline: fate29 19.8 and 23.1 ms; ten 4 MB pages created (fate28: five).
+- Expected: fewer or no new pages at a battle start once the game has loaded textures before; the first heavy load still creates them.
+- No new plot: the existing resource creation zones show 4194304 byte buffers.
+
+**Code**
+
+- File: `src/games/fate-extra/upload_pages.hpp`
+- Main functions: `ApplySetting`, `OnPresent`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVA: setting `0x5cf3bf8`; frame end function `0x2193790` and texture streaming tasks `0x21dca40` (evidence)
+- Setting: label `Keep Upload Memory`, key `KeepUploadMemory`
+
 ### Load Files Early
 
 **What the game does**
@@ -1207,6 +1250,7 @@ Keep the relevant check on during a correctness pass through NPCs, area changes,
 | Delay Battle Start | Tracy zone `Finish character load` with text `delayed 0/1`; Tracy message `Battle start delayed`; release log lines for the delay and its run time; no check toggle | No check counter | Several battles, watch the last character at the start, toggle off and on, capture. Expected: the last character can exist for one frame before the battle sets it up. |
 | Batch Lighting Updates | Tracy zone `Rebuild lighting` with text `N updates batched`; Tracy message `Lighting rebuild skipped`; release log lines for skipped rebuilds and batched update counts; no check toggle | No check counter | Battle start and return, lighting and objects of both maps, characters' lighting, toggle off and on, area change, capture. |
 | Create Textures Early | Tracy zone `Create texture early` with text `WxHxD format F, K KB`; Tracy message `Early texture used`; release log lines for the battle set summary and ready fill; no check toggle | No check counter | One battle to learn, then restart or go back to the map, then a second battle in a capture; battle fog, shadows, reflections; toggle off and on. Limits: the first battle is not helped; about 20 MB more video memory (limit 64 MB); other resolution settings are learned again. |
+| Keep Upload Memory | No new plot; existing `CreateResource` zones show 4194304 byte buffers; no check toggle | No check counter | Same capture as Create Textures Early; toggle off and on. Expected: fewer or no new pages at a battle start once the game has loaded textures before; the first heavy load still creates them. |
 | Load Files Early | Plot `Files loaded early` (running total); Tracy zone `Load file early`; no check toggle | No check counter | Start, wait on the map for about a minute, trigger several pop-ups and notifications, two battles in a row including using the buttons, return, change area, toggle both off and on, quit; then a second launch because the learned lists help from then on. Check ReShade.log for folder counts and memory numbers, including video memory usage and budget. Limits: creating the pop-up, its text layout and scripts remain; more memory. |
 | Build Menus Early | Plots `Menus built early`, `Menus taken` (running totals); Tracy zones `Build menu early` and `Create menu`; no check toggle | No check counter | Same run: menu buttons appear and work, scripts and player context are right, no crash on menu open/close, area change, toggle off and on, and quit. Limits: first use of a menu never seen is not helped; more memory. |
 | Local descriptor tracking | No dedicated plot or check toggle; watch translation-worker lock time and RHI waits in Tracy | No check counter | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
