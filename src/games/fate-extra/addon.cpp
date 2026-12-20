@@ -28,6 +28,7 @@
 #include "./feedback_buffer.hpp"
 #include "./game_tick.hpp"
 #include "./keep_screen_textures.hpp"
+#include "./last_text_only.hpp"
 #include "./light_interactions.hpp"
 #include "./lighting_textures.hpp"
 #include "./lighting_updates.hpp"
@@ -458,6 +459,17 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::scene_texture_early::state.installed; },
     },
+    new renodx::utils::settings::Setting{
+        .key = "BuildOnlyLastText",
+        .binding = &options::build_only_last_text,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Build Only Last Text",
+        .section = "Performance",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::last_text_only::state.installed; },
+    },
 #endif
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BULLET,
@@ -648,6 +660,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::render_thread_stop::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::scene_texture_size::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::overlap_cache::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::scene_texture_early::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::upload_pages::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::skeleton_updates::OnInitDevice);
@@ -698,6 +711,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::render_target_wait::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_size::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::overlap_cache::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::last_text_only::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_early::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::upload_pages::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::skeleton_updates::OnDestroyDevice);
@@ -723,6 +737,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::render_thread_stop::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::scene_texture_size::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::overlap_cache::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::scene_texture_early::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::upload_pages::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::skeleton_updates::OnInitDevice);
@@ -773,6 +788,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::render_target_wait::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_size::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::overlap_cache::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::last_text_only::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_early::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::upload_pages::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::skeleton_updates::OnDestroyDevice);

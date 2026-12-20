@@ -55,6 +55,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Create Character Shadows When Needed | Game | Render thread | Create Character Shadows When Needed, `CreateCharacterShadowsWhenNeeded` | Yes | `character_shadows.hpp` |
 | Reuse Overlap Results | Game | Game thread | Reuse Overlap Results, `ReuseOverlapResults` | Yes | `overlap_cache.hpp` |
 | Size Scene Textures Early | Game | Render thread | Size Scene Textures Early, `SizeSceneTexturesEarly` | Yes | `scene_texture_early.hpp` |
+| Build Only Last Text | Game | Game thread | Build Only Last Text, `BuildOnlyLastText` | Yes | `last_text_only.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
@@ -1302,6 +1303,54 @@ On `destroy_device` the three hooks are removed. The pending map is kept: entrie
 - Setting: label `Size Scene Textures Early`, key `SizeSceneTexturesEarly`
 - Config: section `renodx-fate-extra`, key `SceneTextureSize`, value `BWxBH=WxH`
 
+### Build Only Last Text
+
+**What the game does**
+
+When a novel message changes, the script calls `GenerateText` on the message window's multiline text box. One game tick can call it several times on the same text box: in the fate22 capture, 7 calls on `WBP_RecTextMultiLine`, 6 of them in one frame, about 24 ms in total. Each call parses the text, clears and rebuilds every row and character widget, and only the last text can stay visible. Between calls the script calls `SetLastLineNextIconVisibility`, which changes only the icon visibility of the last row and stores nothing on the text box.
+
+**What we do**
+
+`last_text_only.hpp` hooks the `GenerateText` body, the `SetLastLineNextIconVisibility` body and `FSlateApplication::Tick`, and patches the native function pointers of the text box class's other UFunctions (data, not code) so that other text box functions flush a pending text first. All four targets are found by unique byte patterns: the `GenerateText` exec thunk, the `GenerateText` body (checked to be the target of the `E8` call at thunk `+0x75`, with return site thunk `+0x7A`), `SetLastLineNextIconVisibility` and `FSlateApplication::Tick`. `FString` is `{ wchar_t* data; int32_t num; int32_t max }`, with `num` including the terminator.
+
+On the game thread, when the option is on, `GenerateText` is called from the exec thunk return site and the `FString` is sane (non-null data, `num` from 1 to 65536 with a terminator at `data[num - 1]`), the hook copies the text into an own buffer, roots the widget with `game_objects::Keep`, records it in a pending list and returns without building. A new call on the same widget replaces the copied text, clears the recorded icon and counts the replaced build as dropped. Any other body call, including an empty or malformed `FString`, flushes that widget's pending entry first and then calls the original. `SetLastLineNextIconVisibility` while the widget has a pending entry records the value and returns without calling the original.
+
+Flush removes the entry from the list first, releases the widget if we rooted it, and if the widget is still `game_objects::IsUsable`, calls the original `GenerateText` body with a temporary `FString` over the copy, then calls the original icon body with the recorded icon when one was set. Pending entries are flushed in order at the start of `FSlateApplication::Tick`, when another text box function is called on the widget, and when a non-return-site body call arrives. Turning the option off stops new deferrals; entries already pending still flush at those points.
+
+On the first deferred body call the hook walks from the widget's class through superclasses to the `GenerateText` UFunction, finds its Func slot by the remembered exec thunk address, and patches every other UFunction child of that class whose Func slot points inside `.text` with one of 64 trampolines. A trampoline flushes the context widget's pending entry first, except for `SetLastLineNextIconVisibility` (its body hook decides), then calls the original. On device destroy the slots are restored where they still hold our trampoline and the table is cleared. Destroy also drops pending entries, releasing the ones we rooted, without flushing.
+
+In Tracy builds, a `Text build` zone with text `dropped <n> chars <num> text=<preview>` surrounds each flush, where the preview is the first 40 characters of the text in UTF-8 with CR and LF replaced by spaces, and the patched UFunction trampolines keep the `Text box call` zone with the function name, widget pointer and caller object name. Release builds have no zone or measurement strings.
+
+**Why it is safe**
+
+- Only calls from the `GenerateText` exec thunk return site are deferred. Rebuilding the text box earlier in the same tick has no visible effect because only the last text stays visible; the recorded icon visibility is applied after the final build.
+- The widget is rooted with `Keep` and released on flush or destroy. Flush checks `IsUsable` before calling the game, and the text is copied into an own buffer.
+- The pending entry is removed from the list before any game call.
+- Between builds, every other text box UFunction call flushes the pending entry first, except `SetLastLineNextIconVisibility`, whose effect is recorded and applied later.
+- Turning the option off stops new deferrals; pending entries still flush at the next text box call, Slate tick or destroy.
+
+**When it steps aside**
+
+- Option off: body calls flush that widget's pending entry and call the original; the icon hook calls the original when nothing is pending; the Slate tick hook still flushes pending entries.
+- Not on the game thread: every hook passes straight through.
+- Body call from another return address: flushes that widget's pending entry, then calls the original.
+- Widget no longer usable at flush: releases it if we rooted it and skips the game calls.
+- Main module `.text` unavailable, any of the four patterns missing or not unique, or the `E8` at thunk `+0x75` not targeting the body: one error, nothing installed, setting hidden.
+- Class, `GenerateText` UFunction or Func slot not found when patching slots: one error, no slot patching.
+- More than 64 text box UFunctions: one error, remaining functions are not patched.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy drops pending entries, removes the hooks and restores the patched slots; scan targets are kept for the next device.
+
+**Measured effect**
+
+- Not measured yet. Evidence: 7 `GenerateText` calls on `WBP_RecTextMultiLine` in one tick, 6 in one frame, about 24 ms; the only text box function called between them was `SetLastLineNextIconVisibility`.
+
+**Code**
+
+- Files: `src/games/fate-extra/last_text_only.hpp`; hooks moved out of `update_stats.hpp`; option and registration in `options.hpp` and `addon.cpp`
+- Main functions: `HookGenerateTextBody`, `HookSetLastLineNextIconVisibility`, `HookSlateTick`, `FlushEntry`, `InstallFuncSlots`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `GenerateText` body `0x18F93F0`; `GenerateText` exec thunk `0x1AC7BE0` (call at `+0x75`, return site `+0x7A`); `SetLastLineNextIconVisibility` `0x191B730`; `FSlateApplication::Tick` `0x1FEFD70`
+- Setting: label `Build Only Last Text`, key `BuildOnlyLastText`
+
 ## Addon optimizations
 
 ### Local descriptor tracking
@@ -1549,6 +1598,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Create Character Shadows When Needed | Tracy zones `Delay character shadow` and `Create character shadow` | Run the hallway to the toilets and watch shadows on characters as they appear; toggle the setting on and off. Expected: shadow textures are created when the character is first needed (unpacked) instead of when the character is switched on. |
 | Reuse Overlap Results | Tracy zone `Overlap query` with text `reused n` or `new n` | Play through the busy area and the cutscene camera switch; characters, shadows and cutscene camera targets look the same with the toggle on and off. Expected: `Overlap query` mostly `reused`, no extra or missing characters. Limits: only lists of more than 12 overlaps, only inside one game update. |
 | Size Scene Textures Early | Tracy zone `Size scene textures early` with text `WxH -> WxH`; existing `CreateResource` zones show the result | Start a fresh session after one portrait was seen, open a portrait, toggle the setting on and off, change resolution and quit. Expected: no `CreateResource` burst on the first portrait of the second session; textures are created at the remembered size from the start. Limits: needs one portrait at that resolution first (learned once, then remembered across sessions); keeps the textures large from the start. |
+| Build Only Last Text | Tracy zones `Text build` with text `dropped <n> chars <num> text=<first 40 characters>` and `Text box call` | Play through dialogue with novel messages, multi-line and single-line text, typing, next icons, auto mode, skipping dialogue, closing the window, toggle on and off, quit. Expected: the same final text and icon on screen, with fewer rebuilds inside one game tick and no missing or stale text. |
 | Local descriptor tracking | No dedicated plot; watch translation-worker lock time and RHI waits in Tracy | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot; watch translation-worker time in Tracy | Same image with all upscaling modes; no visual change expected. |
 | Keep buffer views out of resource view tracking | No dedicated plot; watch RHI thread time in Tracy | Same image with DLSS/FSR upscaling and frame generation; no visual change expected. |

@@ -1,0 +1,503 @@
+#pragma once
+
+#include <Windows.h>
+#include <intrin.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <string>
+#include <utility>
+#include <vector>
+#ifdef FATE_EXTRA_TRACY
+#include <format>
+#include <tracy/Tracy.hpp>
+#endif
+
+#include <include/reshade.hpp>
+
+#include "../../utils/detour.hpp"
+#include "../../utils/log.hpp"
+#include "./game_objects.hpp"
+#include "./options.hpp"
+#include "./pattern_scan.hpp"
+
+namespace fate_extra::last_text_only {
+
+struct FString {
+  wchar_t* data = nullptr;
+  int32_t num = 0;
+  int32_t max = 0;
+};
+
+using GenerateTextCall = void(__fastcall*)(uint8_t* context, uint8_t* stack, void* result);
+using GenerateTextBody = void(__fastcall*)(uint8_t* widget, const FString* text);
+using SetLastLineNextIconVisibility = void(__fastcall*)(uint8_t* widget, uint8_t visible);
+using SlateTick = void(__fastcall*)(void* app, uint8_t tick_type);
+
+struct PendingText {
+  uint8_t* widget = nullptr;
+  std::vector<wchar_t> text;
+  bool kept = false;
+  int8_t icon = -1;
+  int32_t dropped = 0;
+};
+
+struct TextBoxFunction {
+  uint8_t* slot = nullptr;
+  void* original = nullptr;
+#ifdef FATE_EXTRA_TRACY
+  std::string name;
+#endif
+  bool is_icon = false;
+};
+
+struct State {
+  GenerateTextCall generate_text_exec = nullptr;
+  GenerateTextBody generate_text_body = nullptr;
+  SetLastLineNextIconVisibility set_last_line_next_icon_visibility = nullptr;
+  SlateTick slate_tick = nullptr;
+  reshade::api::device* device = nullptr;
+  const uint8_t* return_site = nullptr;
+  const uint8_t* image_begin = nullptr;
+  std::size_t image_size = 0u;
+  std::array<TextBoxFunction, 64> text_box_functions = {};
+  std::size_t text_box_function_count = 0u;
+  bool text_box_installed = false;
+  std::vector<PendingText> pending;
+  bool installed = false;
+};
+inline State state;
+
+inline constexpr std::array<int, 63> GENERATE_TEXT_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x81, 0x94, 0x04, 0x00, 0x00,
+    0x48, 0x8B, 0xF9, 0x89, 0x81, 0x04, 0x05, 0x00, 0x00, 0xC7, 0x81, 0x00, 0x05, 0x00, 0x00, 0x00,
+    0x00, 0x80, 0x3F, 0xE8, -1, -1, -1, -1, 0x44, 0x8B, 0x87, 0x88, 0x04, 0x00, 0x00, 0x41,
+    0xB1, 0x01, 0x41, 0xFF, 0xC8, 0x33, 0xD2, 0x48, 0x8B, 0xCF, 0xE8, -1, -1, -1, -1,
+};
+
+inline constexpr std::array<int, 122> GENERATE_TEXT_CALL_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x33, 0xFF, 0x48,
+    0x8B, 0xDA, 0x48, 0x89, 0x7C, 0x24, 0x20, 0x48, 0x8B, 0xF1, 0x48, 0x89, 0x7C, 0x24, 0x28, 0xE8, -1, -1, -1,
+    -1, 0x48, 0x8B, 0xCB, 0x48, 0x39, 0x7B, 0x20, 0x74, 0x10, 0x48, 0x8B, 0x53, 0x18, 0x4C, 0x8D, 0x44, 0x24,
+    0x20, 0xE8, -1, -1, -1, -1, 0xEB, 0x1C, 0x4C, 0x8B, 0x83, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x54, 0x24,
+    0x20, 0x49, 0x8B, 0x40, 0x20, 0x48, 0x89, 0x83, 0x80, 0x00, 0x00, 0x00, 0xE8, -1, -1, -1, -1, 0x48, 0x8B,
+    0x43, 0x20, 0x48, 0x8D, 0x54, 0x24, 0x20, 0x48, 0x85, 0xC0, 0x48, 0x8B, 0xCE, 0x40, 0x0F, 0x95, 0xC7, 0x48,
+    0x03, 0xF8, 0x48, 0x89, 0x7B, 0x20, 0xE8, 0x96, 0x17, 0xE3, 0xFF,
+};
+
+inline constexpr std::array<int, 147> SLATE_TICK_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83,
+    0xEC, 0x30, 0x48, 0x8B, 0xF9, 0x0F, 0x29, 0x74, 0x24, 0x20, 0x48, 0x8D, 0x0D, -1, -1, -1, -1, 0x0F, 0xB6,
+    0xF2, 0xE8, -1, -1, -1, -1, 0x48, 0x8D, 0x9F, 0x80, 0x05, 0x00, 0x00, 0x48, 0x8B, 0xCB, 0xFF, 0x15, -1, -1,
+    -1, -1, 0x8B, 0x2D, -1, -1, -1, -1, 0x48, 0x8D, 0x0D, -1, -1, -1, -1, 0x8B, 0xD5, 0xE8, -1, -1, -1, -1, 0xF2,
+    0x0F, 0x10, 0x87, 0x68, 0x03, 0x00, 0x00, 0xF2, 0x0F, 0x5C, 0x87, 0x70, 0x03, 0x00, 0x00, 0x66, 0x0F, 0x5A,
+    0xF0, 0x40, 0xF6, 0xC6, 0x02, 0x74, 0x0B, 0x0F, 0x28, 0xCE, 0x48, 0x8B, 0xCF, 0xE8, -1, -1, -1, -1, 0x40,
+    0xF6, 0xC6, 0x01, 0x74, 0x08, 0x48, 0x8B, 0xCF, 0xE8, -1, -1, -1, -1, 0x40, 0xF6, 0xC6, 0x04, 0x74, 0x0B,
+    0x0F, 0x28, 0xCE, 0x48, 0x8B, 0xCF, 0xE8, -1, -1, -1, -1,
+};
+
+inline constexpr std::array<int, 116> SET_LAST_LINE_NEXT_ICON_VISIBILITY_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x0F, 0xB6, 0xFA, 0x48, 0x8B,
+    0x89, 0x70, 0x02, 0x00, 0x00, 0xE8, -1, -1, -1, -1, 0x48, 0x8B, 0x8B, 0x70, 0x02, 0x00, 0x00, 0x8D, 0x50,
+    0xFF, 0xE8, -1, -1, -1, -1, 0x48, 0x8B, 0xD8, 0x48, 0x85, 0xC0, 0x74, 0x36, 0xE8, -1, -1, -1, -1, 0x48, 0x8B,
+    0x4B, 0x10, 0x48, 0x83, 0xC0, 0x30, 0x48, 0x63, 0x50, 0x08, 0x3B, 0x51, 0x38, 0x7F, 0x0A, 0x48, 0x8B, 0x49,
+    0x30, 0x48, 0x39, 0x04, 0xD1, 0x74, 0x02, 0x33, 0xDB, 0x48, 0x8B, 0x8B, 0x68, 0x02, 0x00, 0x00, 0x40, 0x0F,
+    0xB6, 0xD7, 0x48, 0x8B, 0x01, 0xFF, 0x90, 0x80, 0x02, 0x00, 0x00, 0x48, 0x8B, 0x5C, 0x24, 0x30, 0x48, 0x83,
+    0xC4, 0x20, 0x5F, 0xC3,
+};
+
+inline PendingText* FindPending(uint8_t* widget) {
+  for (PendingText& entry : state.pending) {
+    if (entry.widget == widget) return &entry;
+  }
+  return nullptr;
+}
+
+inline void FlushEntry(PendingText entry) {
+#ifdef FATE_EXTRA_TRACY
+  ZoneScopedN("Text build");
+  if (TracyIsConnected) {
+    const int text_chars = static_cast<int>(entry.text.size()) - 1;
+    const int preview_chars = (text_chars < 40 ? text_chars : 40);
+    std::array<char, 40 * 4> preview = {};
+    int preview_size = 0;
+    if (preview_chars > 0) {
+      preview_size = WideCharToMultiByte(
+          CP_UTF8, 0, entry.text.data(), preview_chars, preview.data(),
+          static_cast<int>(preview.size()), nullptr, nullptr);
+    }
+    for (int i = 0; i < preview_size; ++i) {
+      if (preview[i] == '\r' || preview[i] == '\n') {
+        preview[i] = ' ';
+      }
+    }
+    const std::string text = std::format(
+        "dropped {} chars {} text={}", entry.dropped, entry.text.size(),
+        std::string(preview.data(), static_cast<std::size_t>(preview_size)));
+    ZoneText(text.data(), text.size());
+  }
+#endif
+  if (entry.kept) game_objects::Release(entry.widget);
+  if (!game_objects::IsUsable(entry.widget)) return;
+  FString fstring = {};
+  fstring.data = entry.text.data();
+  fstring.num = static_cast<int32_t>(entry.text.size());
+  fstring.max = fstring.num;
+  state.generate_text_body(entry.widget, &fstring);
+  if (entry.icon >= 0) {
+    state.set_last_line_next_icon_visibility(entry.widget, static_cast<uint8_t>(entry.icon));
+  }
+}
+
+inline void FlushWidget(uint8_t* widget) {
+  for (std::size_t i = 0u; i < state.pending.size(); ++i) {
+    if (state.pending[i].widget != widget) continue;
+    PendingText entry = std::move(state.pending[i]);
+    state.pending.erase(state.pending.begin() + static_cast<std::ptrdiff_t>(i));
+    FlushEntry(std::move(entry));
+    return;
+  }
+}
+
+inline void CallTextBoxFunction(std::size_t index, uint8_t* context, uint8_t* stack, void* result) {
+  const auto original = reinterpret_cast<GenerateTextCall>(state.text_box_functions[index].original);
+  if (!game_objects::IsGameThread()) {
+    original(context, stack, result);
+    return;
+  }
+  if (!state.text_box_functions[index].is_icon) {
+    FlushWidget(context);
+  }
+#ifdef FATE_EXTRA_TRACY
+  if (TracyIsConnected) {
+    ZoneScopedN("Text box call");
+    const void* caller = nullptr;
+    if (stack != nullptr) {
+      std::memcpy(&caller, stack + 0x10, sizeof(caller));
+    }
+    const std::string zone_text = std::format(
+        "{} widget={:x} caller={}", state.text_box_functions[index].name,
+        reinterpret_cast<uintptr_t>(context), game_objects::ObjectName(caller));
+    ZoneText(zone_text.data(), zone_text.size());
+    original(context, stack, result);
+    return;
+  }
+#endif
+  original(context, stack, result);
+}
+
+template <std::size_t Index>
+inline void __fastcall TextBoxCall(uint8_t* context, uint8_t* stack, void* result) {
+  CallTextBoxFunction(Index, context, stack, result);
+}
+
+template <std::size_t... Index>
+inline constexpr std::array<GenerateTextCall, sizeof...(Index)> MakeTextBoxCalls(
+    std::index_sequence<Index...>) {
+  return {&TextBoxCall<Index>...};
+}
+inline constexpr auto TEXT_BOX_CALLS = MakeTextBoxCalls(std::make_index_sequence<64>{});
+
+inline void InstallFuncSlots(uint8_t* context) {
+  if (state.text_box_installed) return;
+  state.text_box_installed = true;
+
+  const uint8_t* generate_text_function = nullptr;
+  const uint8_t* owner_class = nullptr;
+  const uint8_t* search_class = nullptr;
+  if (context != nullptr && game_objects::IsUsable(context)) {
+    std::memcpy(&search_class, context + 0x10, sizeof(search_class));
+  }
+  while (search_class != nullptr && game_objects::IsUsable(search_class)) {
+    const uint8_t* child = nullptr;
+    std::memcpy(&child, search_class + 0x48, sizeof(child));
+    while (child != nullptr && game_objects::IsUsable(child)) {
+      if (game_objects::NameText(child + 0x18) == "GenerateText") {
+        generate_text_function = child;
+        owner_class = search_class;
+        break;
+      }
+      const uint8_t* next = nullptr;
+      std::memcpy(&next, child + 0x28, sizeof(next));
+      child = next;
+    }
+    if (generate_text_function != nullptr) break;
+    if (child != nullptr) break;
+    const uint8_t* super = nullptr;
+    std::memcpy(&super, search_class + 0x40, sizeof(super));
+    search_class = super;
+  }
+
+  std::size_t func_offset = 0u;
+  if (generate_text_function != nullptr && owner_class != nullptr && state.generate_text_exec != nullptr) {
+    for (std::size_t offset = 0xB0u; offset < 0x100u; offset += 8u) {
+      void* value = nullptr;
+      std::memcpy(&value, generate_text_function + offset, sizeof(value));
+      if (value == reinterpret_cast<void*>(state.generate_text_exec)) {
+        func_offset = offset;
+        break;
+      }
+    }
+  }
+  const uint8_t* function_class = nullptr;
+  if (func_offset != 0u) {
+    std::memcpy(&function_class, generate_text_function + 0x10, sizeof(function_class));
+    if (function_class == nullptr || !game_objects::IsUsable(function_class)) {
+      func_offset = 0u;
+    }
+  }
+  if (func_offset == 0u || state.image_begin == nullptr || state.image_size == 0u) {
+    renodx::utils::log::e(
+        "fate-extra last_text_only: text box GenerateText function or Func slot was not found; text box functions are not flushed by slot calls.");
+    return;
+  }
+  const uintptr_t image_begin = reinterpret_cast<uintptr_t>(state.image_begin);
+  const uintptr_t image_end = image_begin + state.image_size;
+  const uint8_t* child = nullptr;
+  std::memcpy(&child, owner_class + 0x48, sizeof(child));
+  while (child != nullptr && game_objects::IsUsable(child)) {
+    const uint8_t* next = nullptr;
+    std::memcpy(&next, child + 0x28, sizeof(next));
+    if (child != generate_text_function) {
+      const uint8_t* child_class = nullptr;
+      std::memcpy(&child_class, child + 0x10, sizeof(child_class));
+      if (child_class == nullptr || !game_objects::IsUsable(child_class)) break;
+      if (child_class == function_class) {
+        void* original = nullptr;
+        std::memcpy(&original, child + func_offset, sizeof(original));
+        const uintptr_t address = reinterpret_cast<uintptr_t>(original);
+        if (address >= image_begin && address < image_end) {
+          if (state.text_box_function_count >= state.text_box_functions.size()) {
+            renodx::utils::log::e(
+                "fate-extra last_text_only: text box has more than 64 functions; remaining text box functions are not flushed by slot calls.");
+            break;
+          }
+          TextBoxFunction& entry = state.text_box_functions[state.text_box_function_count];
+          entry.slot = const_cast<uint8_t*>(child) + func_offset;
+          entry.original = original;
+          const std::string name = game_objects::NameText(child + 0x18);
+          entry.is_icon = name == "SetLastLineNextIconVisibility";
+#ifdef FATE_EXTRA_TRACY
+          entry.name = name;
+#endif
+          void* const trampoline =
+              reinterpret_cast<void*>(TEXT_BOX_CALLS[state.text_box_function_count]);
+          std::memcpy(entry.slot, &trampoline, sizeof(trampoline));
+          ++state.text_box_function_count;
+        }
+      }
+    }
+    child = next;
+  }
+}
+
+inline void __fastcall HookGenerateTextBody(uint8_t* widget, const FString* text) {
+  if (!game_objects::IsGameThread()) {
+    state.generate_text_body(widget, text);
+    return;
+  }
+  if (options::build_only_last_text != 0.f
+      && reinterpret_cast<const uint8_t*>(_ReturnAddress()) == state.return_site
+      && text != nullptr && text->data != nullptr && text->num > 0 && text->num <= 65536
+      && text->data[text->num - 1] == L'\0') {
+    InstallFuncSlots(widget);
+    std::vector<wchar_t> copy(text->data, text->data + text->num);
+    if (PendingText* entry = FindPending(widget); entry != nullptr) {
+      entry->text = std::move(copy);
+      entry->icon = -1;
+      ++entry->dropped;
+    } else {
+      state.pending.push_back(PendingText{
+          .widget = widget,
+          .text = std::move(copy),
+          .kept = game_objects::Keep(widget),
+          .icon = -1,
+          .dropped = 0,
+      });
+    }
+    return;
+  }
+  FlushWidget(widget);
+  state.generate_text_body(widget, text);
+}
+
+inline void __fastcall HookSetLastLineNextIconVisibility(uint8_t* widget, uint8_t visible) {
+  if (game_objects::IsGameThread()) {
+    if (PendingText* entry = FindPending(widget); entry != nullptr) {
+      entry->icon = static_cast<int8_t>(visible);
+      return;
+    }
+  }
+  state.set_last_line_next_icon_visibility(widget, visible);
+}
+
+inline void __fastcall HookSlateTick(void* app, uint8_t tick_type) {
+  if (game_objects::IsGameThread() && !state.pending.empty()) {
+    std::vector<PendingText> entries;
+    entries.swap(state.pending);
+    for (PendingText& entry : entries) {
+      FlushEntry(std::move(entry));
+    }
+  }
+  state.slate_tick(app, tick_type);
+}
+
+inline void OnInitDevice(reshade::api::device* device) {
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
+  if (state.installed) return;
+
+  static bool scanned = false;
+  if (!scanned) {
+    scanned = true;
+    if (!game_objects::Initialize()) {
+      renodx::utils::log::e(
+          "fate-extra last_text_only: game objects unavailable; Build Only Last Text unavailable.");
+      return;
+    }
+    const auto text = pattern_scan::GetMainModuleText();
+    if (text.status != pattern_scan::MainModuleTextStatus::OK) {
+      renodx::utils::log::e(
+          "fate-extra last_text_only: main module .text section is unavailable; Build Only Last Text unavailable.");
+      return;
+    }
+    const HMODULE module = GetModuleHandleW(nullptr);
+    if (module == nullptr) {
+      renodx::utils::log::e(
+          "fate-extra last_text_only: main module is unavailable; Build Only Last Text unavailable.");
+      return;
+    }
+    const auto* const module_base = reinterpret_cast<const uint8_t*>(module);
+    const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) {
+      renodx::utils::log::e(
+          "fate-extra last_text_only: main module headers are invalid; Build Only Last Text unavailable.");
+      return;
+    }
+    const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(module_base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+      renodx::utils::log::e(
+          "fate-extra last_text_only: main module headers are invalid; Build Only Last Text unavailable.");
+      return;
+    }
+    const uint8_t* const generate_text_call =
+        pattern_scan::FindUniquePattern(text.begin, text.size, GENERATE_TEXT_CALL_PATTERN);
+    if (generate_text_call == nullptr) {
+      renodx::utils::log::e(
+          "fate-extra last_text_only: GenerateText exec thunk pattern not found; Build Only Last Text unavailable.");
+      return;
+    }
+    const uint8_t* const generate_text_body =
+        pattern_scan::FindUniquePattern(text.begin, text.size, GENERATE_TEXT_PATTERN);
+    if (generate_text_body == nullptr) {
+      renodx::utils::log::e(
+          "fate-extra last_text_only: GenerateText body pattern not found; Build Only Last Text unavailable.");
+      return;
+    }
+    const std::size_t thunk_offset = static_cast<std::size_t>(generate_text_call - text.begin);
+    if (thunk_offset + 0x7Au > text.size || generate_text_call[0x75] != 0xE8) {
+      renodx::utils::log::e(
+          "fate-extra last_text_only: GenerateText exec thunk call check does not match; Build Only Last Text unavailable.");
+      return;
+    }
+    int32_t displacement = 0;
+    std::memcpy(&displacement, generate_text_call + 0x76, sizeof(displacement));
+    const intptr_t target_offset = static_cast<intptr_t>(thunk_offset + 0x7Au) + displacement;
+    if (target_offset < 0 || static_cast<std::size_t>(target_offset) >= text.size
+        || text.begin + target_offset != generate_text_body) {
+      renodx::utils::log::e(
+          "fate-extra last_text_only: GenerateText exec thunk target does not match the body; Build Only Last Text unavailable.");
+      return;
+    }
+    const uint8_t* const slate_tick =
+        pattern_scan::FindUniquePattern(text.begin, text.size, SLATE_TICK_PATTERN);
+    if (slate_tick == nullptr) {
+      renodx::utils::log::e(
+          "fate-extra last_text_only: FSlateApplication tick pattern not found; Build Only Last Text unavailable.");
+      return;
+    }
+    const uint8_t* const set_icon =
+        pattern_scan::FindUniquePattern(
+            text.begin, text.size, SET_LAST_LINE_NEXT_ICON_VISIBILITY_PATTERN);
+    if (set_icon == nullptr) {
+      renodx::utils::log::e(
+          "fate-extra last_text_only: icon visibility pattern not found; Build Only Last Text unavailable.");
+      return;
+    }
+    state.generate_text_exec =
+        reinterpret_cast<GenerateTextCall>(const_cast<uint8_t*>(generate_text_call));
+    state.generate_text_body =
+        reinterpret_cast<GenerateTextBody>(const_cast<uint8_t*>(generate_text_body));
+    state.set_last_line_next_icon_visibility = reinterpret_cast<SetLastLineNextIconVisibility>(
+        const_cast<uint8_t*>(set_icon));
+    state.slate_tick = reinterpret_cast<SlateTick>(const_cast<uint8_t*>(slate_tick));
+    state.return_site = generate_text_call + 0x7A;
+    state.image_begin = module_base;
+    state.image_size = nt->OptionalHeader.SizeOfImage;
+  }
+
+  if (state.generate_text_body == nullptr || state.set_last_line_next_icon_visibility == nullptr
+      || state.slate_tick == nullptr) {
+    return;
+  }
+  state.device = device;
+  try {
+    const std::array hooks = {
+        renodx::utils::detour::Function(&state.generate_text_body, &HookGenerateTextBody),
+        renodx::utils::detour::Function(
+            &state.set_last_line_next_icon_visibility, &HookSetLastLineNextIconVisibility),
+        renodx::utils::detour::Function(&state.slate_tick, &HookSlateTick),
+    };
+    renodx::utils::detour::Install(hooks);
+    state.installed = true;
+  } catch (const std::exception& error) {
+    state.generate_text_body = nullptr;
+    state.set_last_line_next_icon_visibility = nullptr;
+    state.slate_tick = nullptr;
+    state.device = nullptr;
+    renodx::utils::log::e("fate-extra last_text_only: hook installation failed: ", error.what());
+  }
+}
+
+inline void OnDestroyDevice(reshade::api::device* device) {
+  if (device != state.device) return;
+  for (PendingText& entry : state.pending) {
+    if (entry.kept) game_objects::Release(entry.widget);
+  }
+  state.pending.clear();
+  try {
+    if (state.generate_text_body != nullptr) {
+      const std::array hooks = {
+          renodx::utils::detour::Function(&state.generate_text_body, &HookGenerateTextBody),
+          renodx::utils::detour::Function(
+              &state.set_last_line_next_icon_visibility, &HookSetLastLineNextIconVisibility),
+          renodx::utils::detour::Function(&state.slate_tick, &HookSlateTick),
+      };
+      renodx::utils::detour::Uninstall(hooks);
+    }
+  } catch (const std::exception& error) {
+    renodx::utils::log::e("fate-extra last_text_only: hook removal failed: ", error.what());
+    return;
+  }
+  for (std::size_t i = 0u; i < state.text_box_function_count; ++i) {
+    TextBoxFunction& entry = state.text_box_functions[i];
+    if (entry.slot == nullptr) continue;
+    void* current = nullptr;
+    std::memcpy(&current, entry.slot, sizeof(current));
+    if (current == reinterpret_cast<void*>(TEXT_BOX_CALLS[i])) {
+      std::memcpy(entry.slot, &entry.original, sizeof(entry.original));
+    }
+  }
+  for (TextBoxFunction& entry : state.text_box_functions) {
+    entry = {};
+  }
+  state.text_box_function_count = 0u;
+  state.text_box_installed = false;
+  // The pattern scan runs once per process, so keep the targets for the next device.
+  state.device = nullptr;
+  state.installed = false;
+}
+
+}  // namespace fate_extra::last_text_only
