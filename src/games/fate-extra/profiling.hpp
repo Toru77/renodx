@@ -46,6 +46,7 @@ struct FrameStats {
   uint64_t bones_copied = 0u;
   uint64_t bone_copies = 0u;
   uint64_t render_target_waits_skipped = 0u;
+  uint64_t render_target_tidy_waits_skipped = 0u;
   uint64_t render_thread_stops = 0u;
   uint64_t render_thread_stops_skipped = 0u;
   double render_thread_stop_ms = 0.0;
@@ -671,6 +672,7 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
   TracyPlot("Bones copied", static_cast<int64_t>(snapshot.bones_copied));
   TracyPlot("Bone copies", static_cast<int64_t>(snapshot.bone_copies));
   TracyPlot("Render target waits skipped", static_cast<int64_t>(snapshot.render_target_waits_skipped));
+  TracyPlot("Render target tidy waits skipped", static_cast<int64_t>(snapshot.render_target_tidy_waits_skipped));
   TracyPlot("Render thread stops", static_cast<int64_t>(snapshot.render_thread_stops));
   TracyPlot("Render thread stops skipped", static_cast<int64_t>(snapshot.render_thread_stops_skipped));
   TracyPlot("Render thread stop ms", snapshot.render_thread_stop_ms);

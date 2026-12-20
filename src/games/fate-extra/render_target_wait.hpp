@@ -1,5 +1,7 @@
 #pragma once
 
+#include <intrin.h>
+
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -35,6 +37,7 @@ struct State {
 
   TransitionTargetsWritable transition_targets_writable = nullptr;
   WaitForTransitionFence wait_for_transition_fence = nullptr;
+  const uint8_t* tidy_wait_return = nullptr;
   reshade::api::device* device = nullptr;
   std::array<Pool, 32> slots = {};
   uint32_t head = 0u;
@@ -55,6 +58,11 @@ inline constexpr std::array<int, 38> WAIT_FOR_TRANSITION_FENCE_PATTERN = {
     0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48,
     0x83, 0x79, 0x58, 0x00, 0x48, 0x8B, 0xF1, 0x74, 0x2E, 0x48, 0x83, 0xC1, 0x58, 0xE8, -1, -1,
     -1, -1, 0x48, 0x8B, 0x4E, 0x58,
+};
+
+inline constexpr std::array<int, 24> TIDY_WAIT_CALL_SITE_PATTERN = {
+    0x48, 0x8B, 0xCF, 0xE8, -1, -1, -1, -1, 0x44, 0x38, 0x77, 0x61, 0x74, 0x08, 0x44, 0x88,
+    0x77, 0x61, 0xC6, 0x47, 0x69, 0x01, 0x65, 0x48,
 };
 
 inline bool IsFenceComplete(void* fence) {
@@ -106,6 +114,20 @@ inline void __fastcall HookTransitionTargetsWritable(void* pool, void* command_l
 }
 
 inline void __fastcall HookWaitForTransitionFence(void* pool) {
+  auto* const pool_data = static_cast<Pool*>(pool);
+  if (options::skip_render_target_wait != 0.f
+      && reinterpret_cast<const uint8_t*>(_ReturnAddress()) == state.tidy_wait_return
+      && pool_data->fence != nullptr
+      && !IsFenceComplete(pool_data->fence)
+      && state.count < state.slots.size()) {
+#ifdef FATE_EXTRA_TRACY
+    {
+      const std::unique_lock lock(profiling::frame_stats.mutex);
+      profiling::frame_stats.values.render_target_tidy_waits_skipped += 1u;
+    }
+#endif
+    return;
+  }
   if (!state.deferring) {
     for (uint32_t i = 0u; i < state.count; ++i) {
       auto& slot = state.slots[(state.head + i) % static_cast<uint32_t>(state.slots.size())];
@@ -145,6 +167,21 @@ inline void OnInitDevice(reshade::api::device* device) {
       renodx::utils::log::w("fate-extra render_target_wait: render target pool wait call does not match; Skip Render Target Wait unavailable.");
       return;
     }
+    const uint8_t* const tidy_match =
+        pattern_scan::FindUniquePattern(text.begin, text.size, TIDY_WAIT_CALL_SITE_PATTERN);
+    if (tidy_match == nullptr) {
+      renodx::utils::log::w("fate-extra render_target_wait: render target pool tidy-up wait call site pattern not found; tidying waits cannot be skipped.");
+    } else {
+      int32_t tidy_displacement = 0;
+      std::memcpy(&tidy_displacement, tidy_match + 4, sizeof(tidy_displacement));
+      const intptr_t tidy_target_offset =
+          static_cast<intptr_t>(tidy_match - text.begin) + 8 + tidy_displacement;
+      if (tidy_target_offset != static_cast<intptr_t>(wait_match - text.begin)) {
+        renodx::utils::log::w("fate-extra render_target_wait: render target pool tidy-up wait call does not match; tidying waits cannot be skipped.");
+      } else {
+        state.tidy_wait_return = tidy_match + 8;
+      }
+    }
     state.transition_targets_writable = reinterpret_cast<State::TransitionTargetsWritable>(
         const_cast<uint8_t*>(transition_match));
     state.wait_for_transition_fence = reinterpret_cast<State::WaitForTransitionFence>(
@@ -165,6 +202,7 @@ inline void OnInitDevice(reshade::api::device* device) {
   } catch (const std::exception& error) {
     state.transition_targets_writable = nullptr;
     state.wait_for_transition_fence = nullptr;
+    state.tidy_wait_return = nullptr;
     state.device = nullptr;
     renodx::utils::log::e("fate-extra render_target_wait: hook installation failed: ", error.what());
   }
