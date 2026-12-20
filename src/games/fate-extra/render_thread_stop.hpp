@@ -16,12 +16,6 @@
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
 #include "./render_target_wait.hpp"
-#ifdef FATE_EXTRA_TRACY
-#include <chrono>
-#include <mutex>
-
-#include "./profiling.hpp"
-#endif
 
 namespace fate_extra::render_thread_stop {
 
@@ -79,22 +73,10 @@ inline constexpr std::size_t FLUSH_PENDING_DELETES_WAIT_RHI_THREAD_RETURN_OFFSET
 
 inline void WaitForHeldFence() {
   if (state.fence == nullptr) return;
-#ifdef FATE_EXTRA_TRACY
-  const auto start = std::chrono::steady_clock::now();
-  const bool complete = render_target_wait::IsFenceComplete(state.fence);
-#endif
   render_target_wait::Pool pool = {};
   pool.fence = state.fence;
   render_target_wait::state.wait_for_transition_fence(&pool);
   state.fence = nullptr;
-#ifdef FATE_EXTRA_TRACY
-  if (!complete) {
-    const double elapsed_ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - start).count();
-    const std::unique_lock lock(profiling::frame_stats.mutex);
-    profiling::frame_stats.values.previous_stop_wait_ms += elapsed_ms;
-  }
-#endif
 }
 
 inline void __fastcall HookWaitForDispatch(void* command_list) {
@@ -118,32 +100,13 @@ inline void __fastcall HookWaitForDispatch(void* command_list) {
     state.command_list = command_list;
     ++state.passes_since_full;
     state.previous_complete = false;
-#ifdef FATE_EXTRA_TRACY
-    {
-      const std::unique_lock lock(profiling::frame_stats.mutex);
-      profiling::frame_stats.values.render_thread_stops_skipped += 1u;
-    }
-#endif
     return;
   }
 
   state.skipping = false;
   state.pipeline_created.exchange(false, std::memory_order_acq_rel);
-#ifdef FATE_EXTRA_TRACY
-  const auto start = std::chrono::steady_clock::now();
-#endif
   state.wait_for_dispatch(command_list);
   state.passes_since_full = 0u;
-#ifdef FATE_EXTRA_TRACY
-  const double elapsed_ms = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - start).count();
-  {
-    const std::unique_lock lock(profiling::frame_stats.mutex);
-    auto& values = profiling::frame_stats.values;
-    values.render_thread_stops += 1u;
-    values.render_thread_stop_ms += elapsed_ms;
-  }
-#endif
 }
 
 inline void __fastcall HookWaitForRhiThread(void* command_list) {
@@ -159,18 +122,7 @@ inline void __fastcall HookWaitForRhiThread(void* command_list) {
   }
   if (state.skipping) return;
 
-#ifdef FATE_EXTRA_TRACY
-  const auto start = std::chrono::steady_clock::now();
-#endif
   state.wait_for_rhi_thread(command_list);
-#ifdef FATE_EXTRA_TRACY
-  const double elapsed_ms = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - start).count();
-  {
-    const std::unique_lock lock(profiling::frame_stats.mutex);
-    profiling::frame_stats.values.render_thread_stop_ms += elapsed_ms;
-  }
-#endif
   WaitForHeldFence();
   state.previous_complete = true;
 }
@@ -187,9 +139,6 @@ inline void __fastcall HookFlushPendingDeletes(bool flush_deferred) {
     state.flush_pending_deletes(flush_deferred);
     return;
   }
-#ifdef FATE_EXTRA_TRACY
-  const auto start = std::chrono::steady_clock::now();
-#endif
   state.flush_pending_deletes(flush_deferred);
   if (state.skipping) {
     void* new_fence = nullptr;
@@ -201,14 +150,6 @@ inline void __fastcall HookFlushPendingDeletes(bool flush_deferred) {
     }
     state.skipping = false;
   }
-#ifdef FATE_EXTRA_TRACY
-  const double elapsed_ms = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - start).count();
-  {
-    const std::unique_lock lock(profiling::frame_stats.mutex);
-    profiling::frame_stats.values.resource_cleanup_ms += elapsed_ms;
-  }
-#endif
 }
 
 inline void OnInitPipeline(

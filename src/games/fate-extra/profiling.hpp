@@ -19,7 +19,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include <include/reshade.hpp>
@@ -44,54 +43,11 @@ struct FrameStats {
   uint64_t resources = 0u;
   uint64_t resource_bytes = 0u;
   uint64_t command_lists = 0u;
-  uint64_t bones_copied = 0u;
-  uint64_t bone_copies = 0u;
-  uint64_t render_target_waits_skipped = 0u;
-  uint64_t render_target_tidy_waits_skipped = 0u;
-  uint64_t render_thread_stops = 0u;
-  uint64_t render_thread_stops_skipped = 0u;
-  double render_thread_stop_ms = 0.0;
-  double previous_stop_wait_ms = 0.0;
-  double resource_cleanup_ms = 0.0;
-  uint64_t material_updates = 0u;
-  uint64_t material_updates_reused = 0u;
-  uint64_t material_updates_redone = 0u;
-  uint64_t material_updates_check_failed = 0u;
-  double material_update_ms = 0.0;
-  double material_update_check_ms = 0.0;
-  uint64_t material_updates_first_time = 0u;
-  uint64_t material_updates_repeated = 0u;
-  double material_update_repeated_ms = 0.0;
-  uint64_t material_updates_unchanged = 0u;
-  uint64_t buffer_view_updates = 0u;
-  uint64_t buffer_view_updates_fast = 0u;
-  uint64_t buffer_view_updates_check_failed = 0u;
-  double buffer_view_update_ms = 0.0;
-  uint64_t upload_pools_created = 0u;
-  uint64_t lighting_textures_pooled = 0u;
-  uint64_t lighting_textures_not_pooled = 0u;
-  uint64_t object_updates = 0u;
-  uint64_t object_updates_identical = 0u;
-  uint64_t object_updates_same_place = 0u;
-  uint64_t object_updates_skipped = 0u;
-  uint64_t object_updates_identical_kept = 0u;
-  uint64_t bounds_inside_5 = 0u;
-  uint64_t bounds_inside_10 = 0u;
-  uint64_t bounds_inside_20 = 0u;
-  uint64_t feedback_buffers_created = 0u;
-  uint64_t feedback_buffers_reused = 0u;
-  uint64_t hair_shadow_views = 0u;
-  uint64_t hair_shadow_views_empty = 0u;
-  uint64_t hair_shadow_views_hidden = 0u;
-  uint64_t hair_shadow_meshes = 0u;
-  double unchanged_work_count_ms = 0.0;
-  double object_update_hook_ms = 0.0;
 };
 
 struct FrameStatsState {
   std::shared_mutex mutex;
   FrameStats values = {};
-  std::unordered_set<const void*> material_update_caches;
 };
 inline FrameStatsState frame_stats;
 
@@ -599,7 +555,6 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
     average_frame_ms = 0.0;
     const std::unique_lock lock(frame_stats.mutex);
     frame_stats.values = {};
-    frame_stats.material_update_caches.clear();
     return;
   }
   CloseAllZones();
@@ -611,7 +566,6 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
     const std::unique_lock lock(frame_stats.mutex);
     snapshot = frame_stats.values;
     frame_stats.values = {};
-    frame_stats.material_update_caches.clear();
   }
 
   bool plot_gpu = false;
@@ -680,48 +634,6 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
   TracyPlot("Resources created", static_cast<int64_t>(snapshot.resources));
   TracyPlot("Resource MB created", static_cast<double>(snapshot.resource_bytes) / (1024.0 * 1024.0));
   TracyPlot("Command lists executed", static_cast<int64_t>(snapshot.command_lists));
-  TracyPlot("Bones copied", static_cast<int64_t>(snapshot.bones_copied));
-  TracyPlot("Bone copies", static_cast<int64_t>(snapshot.bone_copies));
-  TracyPlot("Render target waits skipped", static_cast<int64_t>(snapshot.render_target_waits_skipped));
-  TracyPlot("Render target tidy waits skipped", static_cast<int64_t>(snapshot.render_target_tidy_waits_skipped));
-  TracyPlot("Render thread stops", static_cast<int64_t>(snapshot.render_thread_stops));
-  TracyPlot("Render thread stops skipped", static_cast<int64_t>(snapshot.render_thread_stops_skipped));
-  TracyPlot("Render thread stop ms", snapshot.render_thread_stop_ms);
-  TracyPlot("Previous stop wait ms", snapshot.previous_stop_wait_ms);
-  TracyPlot("Resource cleanup ms", snapshot.resource_cleanup_ms);
-  TracyPlot("Material updates", static_cast<int64_t>(snapshot.material_updates));
-  TracyPlot("Material updates reused", static_cast<int64_t>(snapshot.material_updates_reused));
-  TracyPlot("Material updates redone", static_cast<int64_t>(snapshot.material_updates_redone));
-  TracyPlot("Material updates check failed", static_cast<int64_t>(snapshot.material_updates_check_failed));
-  TracyPlot("Material update ms", snapshot.material_update_ms);
-  TracyPlot("Material update check ms", snapshot.material_update_check_ms);
-  TracyPlot("Materials updated first time", static_cast<int64_t>(snapshot.material_updates_first_time));
-  TracyPlot("Material updates repeated", static_cast<int64_t>(snapshot.material_updates_repeated));
-  TracyPlot("Material update repeated ms", snapshot.material_update_repeated_ms);
-  TracyPlot("Material updates unchanged", static_cast<int64_t>(snapshot.material_updates_unchanged));
-  TracyPlot("Buffer view updates", static_cast<int64_t>(snapshot.buffer_view_updates));
-  TracyPlot("Buffer view updates fast", static_cast<int64_t>(snapshot.buffer_view_updates_fast));
-  TracyPlot("Buffer view updates check failed", static_cast<int64_t>(snapshot.buffer_view_updates_check_failed));
-  TracyPlot("Buffer view update ms", snapshot.buffer_view_update_ms);
-  TracyPlot("Upload pools created", static_cast<int64_t>(snapshot.upload_pools_created));
-  TracyPlot("Lighting textures pooled", static_cast<int64_t>(snapshot.lighting_textures_pooled));
-  TracyPlot("Lighting textures not pooled", static_cast<int64_t>(snapshot.lighting_textures_not_pooled));
-  TracyPlot("Object updates", static_cast<int64_t>(snapshot.object_updates));
-  TracyPlot("Object updates identical", static_cast<int64_t>(snapshot.object_updates_identical));
-  TracyPlot("Object updates same place", static_cast<int64_t>(snapshot.object_updates_same_place));
-  TracyPlot("Object updates skipped", static_cast<int64_t>(snapshot.object_updates_skipped));
-  TracyPlot("Object updates identical kept", static_cast<int64_t>(snapshot.object_updates_identical_kept));
-  TracyPlot("Bounds inside 5%", static_cast<int64_t>(snapshot.bounds_inside_5));
-  TracyPlot("Bounds inside 10%", static_cast<int64_t>(snapshot.bounds_inside_10));
-  TracyPlot("Bounds inside 20%", static_cast<int64_t>(snapshot.bounds_inside_20));
-  TracyPlot("Feedback buffers created", static_cast<int64_t>(snapshot.feedback_buffers_created));
-  TracyPlot("Feedback buffers reused", static_cast<int64_t>(snapshot.feedback_buffers_reused));
-  TracyPlot("Hair shadow views", static_cast<int64_t>(snapshot.hair_shadow_views));
-  TracyPlot("Hair shadow views empty", static_cast<int64_t>(snapshot.hair_shadow_views_empty));
-  TracyPlot("Hair shadow views hidden", static_cast<int64_t>(snapshot.hair_shadow_views_hidden));
-  TracyPlot("Hair shadow meshes", static_cast<int64_t>(snapshot.hair_shadow_meshes));
-  TracyPlot("Unchanged work count ms", snapshot.unchanged_work_count_ms);
-  TracyPlot("Object update hook ms", snapshot.object_update_hook_ms);
   if (plot_gpu) {
     TracyPlot("GPU busy ms", gpu_busy_ms);
     TracyPlot("GPU span ms", gpu_span_ms);

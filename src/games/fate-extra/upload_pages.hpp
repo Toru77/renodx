@@ -102,8 +102,7 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (state.value == nullptr) return;
   state.device = device;
   state.installed = true;
-  const int32_t wanted = ApplySetting();
-  renodx::utils::log::i("fate-extra upload_pages: pages kept ", state.original, " -> ", wanted);
+  ApplySetting();
 }
 
 inline void OnDestroyDevice(reshade::api::device* device) {

@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <mutex>
 #include <utility>
 
 #include <include/reshade.hpp>
@@ -16,9 +15,6 @@
 #include "../../utils/log.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
-#ifdef FATE_EXTRA_TRACY
-#include "./profiling.hpp"
-#endif
 
 namespace fate_extra::render_target_wait {
 
@@ -93,12 +89,6 @@ inline void __fastcall HookTransitionTargetsWritable(void* pool, void* command_l
     std::swap(pool_data->targets_max, slot.targets_max);
     ++state.count;
     state.deferring = true;
-#ifdef FATE_EXTRA_TRACY
-    {
-      const std::unique_lock lock(profiling::frame_stats.mutex);
-      profiling::frame_stats.values.render_target_waits_skipped += 1u;
-    }
-#endif
   }
 
   state.transition_targets_writable(pool, command_list);
@@ -120,12 +110,6 @@ inline void __fastcall HookWaitForTransitionFence(void* pool) {
       && pool_data->fence != nullptr
       && !IsFenceComplete(pool_data->fence)
       && state.count < state.slots.size()) {
-#ifdef FATE_EXTRA_TRACY
-    {
-      const std::unique_lock lock(profiling::frame_stats.mutex);
-      profiling::frame_stats.values.render_target_tidy_waits_skipped += 1u;
-    }
-#endif
     return;
   }
   if (!state.deferring) {

@@ -13,20 +13,6 @@
 #include "../../utils/log.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
-#ifdef FATE_EXTRA_TRACY
-#include "./profiling.hpp"
-#endif
-
-#ifdef FATE_EXTRA_TRACY
-// hair_shadow_stats.hpp includes this header for the hair shadow flag, so its
-// per-view entry points are declared here to avoid a circular include.
-namespace fate_extra::hair_shadow_stats {
-
-inline void BeginHairShadowView();
-inline void EndHairShadowView();
-
-}  // namespace fate_extra::hair_shadow_stats
-#endif
 
 namespace fate_extra::feedback_buffer {
 
@@ -65,18 +51,7 @@ inline void __fastcall HookRenderHairShadowView(
     void* renderer, void* scene_renderer, void* command_list) {
   const bool previous = in_hair_shadow_view;
   in_hair_shadow_view = true;
-#ifdef FATE_EXTRA_TRACY
-  const bool measure = options::count_unchanged_work != 0.f;
-  if (measure) {
-    hair_shadow_stats::BeginHairShadowView();
-  }
-#endif
   state.render_hair_shadow_view(renderer, scene_renderer, command_list);
-#ifdef FATE_EXTRA_TRACY
-  if (measure) {
-    hair_shadow_stats::EndHairShadowView();
-  }
-#endif
   in_hair_shadow_view = previous;
 }
 
@@ -114,17 +89,6 @@ inline void __fastcall HookCreateFeedbackBuffer(uint8_t* scene_targets, void* co
       }
     }
   }
-#ifdef FATE_EXTRA_TRACY
-  if (options::count_unchanged_work != 0.f) {
-    const std::unique_lock lock(profiling::frame_stats.mutex);
-    auto& values = profiling::frame_stats.values;
-    if (reuse) {
-      values.feedback_buffers_reused += 1u;
-    } else {
-      values.feedback_buffers_created += 1u;
-    }
-  }
-#endif
 }
 
 inline void OnInitDevice(reshade::api::device* device) {
@@ -194,7 +158,3 @@ inline void OnDestroyDevice(reshade::api::device* device) {
 }
 
 }  // namespace fate_extra::feedback_buffer
-
-#ifdef FATE_EXTRA_TRACY
-#include "./hair_shadow_stats.hpp"
-#endif

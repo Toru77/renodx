@@ -48,7 +48,6 @@
 #include "./frame_generation/dlssg.hpp"
 #include "./frame_generation/fsrfg.hpp"
 #ifdef FATE_EXTRA_TRACY
-#include "./hair_shadow_stats.hpp"
 #include "./profiling.hpp"
 #include "./slow_work_stats.hpp"
 #endif
@@ -130,6 +129,7 @@ renodx::utils::settings::Settings settings = {
         .format = "%dx",
         .is_visible = []() { return options::frame_generation == static_cast<float>(options::FrameGeneration::DLSS) && options::dlss_frames_to_generate_max > 1u; },
     },
+#ifdef FATE_EXTRA_TRACY
     new renodx::utils::settings::Setting{
         .key = "FastBoneUpload",
         .binding = &options::fast_bone_upload,
@@ -362,43 +362,6 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::early_menus::state.installed; },
     },
-#ifdef FATE_EXTRA_TRACY
-    new renodx::utils::settings::Setting{
-        .key = "CheckMaterialUpdates",
-        .binding = &options::check_material_updates,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .can_reset = true,
-        .label = "Check Material Updates",
-        .section = "Performance",
-        .labels = {"Off", "On"},
-        .is_visible = []() { return fate_extra::material_updates::state.installed; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "CheckBufferUpdates",
-        .binding = &options::check_buffer_updates,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .can_reset = true,
-        .label = "Check Buffer Updates",
-        .section = "Performance",
-        .labels = {"Off", "On"},
-        .is_visible = []() { return fate_extra::buffer_updates::state.installed; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "CountUnchangedWork",
-        .binding = &options::count_unchanged_work,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .can_reset = true,
-        .label = "Count Unchanged Work",
-        .section = "Performance",
-        .labels = {"Off", "On"},
-        .is_visible = []() {
-          return fate_extra::hair_shadow_stats::state.installed
-                 || fate_extra::object_updates::state.installed;
-        },
-    },
 #endif
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BULLET,
@@ -513,7 +476,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::settings::global_name = "renodx-fate-extra";
       renodx::utils::settings::use_presets = false;
       renodx::utils::settings::open_sections_by_default = false;
+#ifdef FATE_EXTRA_TRACY
       renodx::utils::settings::default_open_sections = {"Upscaling", "Frame Generation", "Performance", "Setup", "About"};
+#else
+      renodx::utils::settings::default_open_sections = {"Upscaling", "Frame Generation", "Setup", "About"};
+#endif
       renodx::utils::state::use_snapshot = true;
 #ifdef FATE_EXTRA_TRACY
       reshade::register_event<reshade::addon_event::create_pipeline>(fate_extra::profiling::OnCreatePipeline);
@@ -546,8 +513,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::present>(fate_extra::profiling::OnPresent);
       reshade::register_event<reshade::addon_event::finish_present>(fate_extra::profiling::OnFinishPresent);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
-      reshade::register_event<reshade::addon_event::init_device>(fate_extra::hair_shadow_stats::OnInitDevice);
-      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::hair_shadow_stats::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::slow_work_stats::OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::slow_work_stats::OnDestroyDevice);
 #endif
@@ -732,8 +697,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::profiling::OnPresent);
       reshade::unregister_event<reshade::addon_event::finish_present>(fate_extra::profiling::OnFinishPresent);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
-      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::hair_shadow_stats::OnInitDevice);
-      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::hair_shadow_stats::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::slow_work_stats::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::slow_work_stats::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_resource>(fate_extra::profiling::OnInitResource);

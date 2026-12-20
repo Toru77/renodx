@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <mutex>
 
 #include <include/reshade.hpp>
 
@@ -16,9 +15,6 @@
 #include "../../utils/log.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
-#ifdef FATE_EXTRA_TRACY
-#include "./profiling.hpp"
-#endif
 
 namespace fate_extra::lighting_textures {
 
@@ -106,11 +102,6 @@ inline void __fastcall HookCreateLayerTextureB(void* layer, const void* dimensio
 inline HRESULT __fastcall HookAllocateTexture(
     uint8_t* pool, D3D12_RESOURCE_DESC* desc, const D3D12_CLEAR_VALUE* clear_value,
     uint8_t format, uint8_t* location, D3D12_RESOURCE_STATES initial_state, const wchar_t* name) {
-#ifdef FATE_EXTRA_TRACY
-  const bool in_3d_layer = creating_layer_texture
-                           && desc != nullptr
-                           && desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-#endif
   bool pooled = false;
   bool alignment_changed = false;
   bool disable = false;
@@ -187,12 +178,6 @@ inline HRESULT __fastcall HookAllocateTexture(
   }
 
   if (pooled) {
-#ifdef FATE_EXTRA_TRACY
-    {
-      const std::unique_lock lock(profiling::frame_stats.mutex);
-      profiling::frame_stats.values.lighting_textures_pooled += 1u;
-    }
-#endif
     return hr;
   }
 
@@ -204,12 +189,6 @@ inline HRESULT __fastcall HookAllocateTexture(
     renodx::utils::log::w(
         "fate-extra lighting_textures: texture pool allocation failed; Pool Lighting Textures disabled.");
   }
-#ifdef FATE_EXTRA_TRACY
-  if (in_3d_layer) {
-    const std::unique_lock lock(profiling::frame_stats.mutex);
-    profiling::frame_stats.values.lighting_textures_not_pooled += 1u;
-  }
-#endif
   return state.allocate_texture(pool, desc, clear_value, format, location, initial_state, name);
 }
 

@@ -99,15 +99,20 @@ struct State {
 
   std::vector<void*> kept_assets;
   bool active = false;
+#ifdef FATE_EXTRA_TRACY
   bool logged_complete = false;
+#endif
   std::chrono::steady_clock::time_point first_tick_time{};
+#ifdef FATE_EXTRA_TRACY
   std::chrono::steady_clock::time_point work_start_time{};
+#endif
   bool work_started = false;
 
+#ifdef FATE_EXTRA_TRACY
   uint64_t loaded_count = 0u;
   uint64_t already_present_count = 0u;
   uint64_t skipped_count = 0u;
-  uint64_t files_loaded_early = 0u;
+#endif
 
   bool in_flight_memory_valid = false;
   uint64_t in_flight_memory_before = 0u;
@@ -119,12 +124,14 @@ struct State {
   bool video_memory_paused = false;
   bool video_memory_pause_warned = false;
   std::chrono::steady_clock::time_point video_memory_retry_time{};
+#ifdef FATE_EXTRA_TRACY
   bool video_memory_start_valid = false;
   uint64_t video_memory_start_usage = 0u;
   bool video_memory_end_valid = false;
   uint64_t video_memory_end_usage = 0u;
   bool video_memory_budget_valid = false;
   uint64_t video_memory_budget = 0u;
+#endif
 };
 inline State state;
 
@@ -359,24 +366,30 @@ inline bool OnGameTick(double previous_tick_ms) {
       state.folder_package_set.clear();
       state.folder_fetched = false;
       state.folder_cursor = 0u;
+#ifdef FATE_EXTRA_TRACY
       state.logged_complete = false;
+#endif
       state.work_started = false;
       state.first_tick_time = {};
+#ifdef FATE_EXTRA_TRACY
       state.work_start_time = {};
       state.loaded_count = 0u;
       state.already_present_count = 0u;
       state.skipped_count = 0u;
+#endif
       state.video_memory_adapter.Reset();
       state.video_memory_warned = false;
       state.video_memory_paused = false;
       state.video_memory_pause_warned = false;
       state.video_memory_retry_time = {};
+#ifdef FATE_EXTRA_TRACY
       state.video_memory_start_valid = false;
       state.video_memory_start_usage = 0u;
       state.video_memory_end_valid = false;
       state.video_memory_end_usage = 0u;
       state.video_memory_budget_valid = false;
       state.video_memory_budget = 0u;
+#endif
     }
     return false;
   }
@@ -391,7 +404,9 @@ inline bool OnGameTick(double previous_tick_ms) {
     const double delay = std::chrono::duration<double>(now - state.first_tick_time).count();
     if (delay < START_DELAY_SECONDS) return false;
     state.work_started = true;
+#ifdef FATE_EXTRA_TRACY
     state.work_start_time = now;
+#endif
     if (state.video_memory_adapter == nullptr && state.native_device != nullptr) {
       HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
       auto create_factory =
@@ -429,7 +444,9 @@ inline bool OnGameTick(double previous_tick_ms) {
         renodx::utils::log::w(
             "fate-extra early_files: video memory adapter is unavailable; continuing without the video memory check.");
       }
-    } else {
+    }
+#ifdef FATE_EXTRA_TRACY
+    else {
       DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
       if (QueryLocalVideoMemory(&info)) {
         state.video_memory_start_valid = true;
@@ -438,6 +455,7 @@ inline bool OnGameTick(double previous_tick_ms) {
         state.video_memory_budget = info.Budget;
       }
     }
+#endif
   }
 
   bool did_work = false;
@@ -482,18 +500,21 @@ inline bool OnGameTick(double previous_tick_ms) {
       state.in_flight_memory_valid = false;
       if (!state.memory_limit_stopped && state.early_load_bytes > MAX_EARLY_LOAD_BYTES) {
         state.memory_limit_stopped = true;
+#ifdef FATE_EXTRA_TRACY
         renodx::utils::log::w(
             "fate-extra early_files: early loads passed ",
             static_cast<double>(state.early_load_bytes) / (1024.0 * 1024.0),
             " MB; stopped requesting packages.");
+#endif
       }
       const std::wstring package = state.in_flight_package;
       state.package_in_flight = false;
       state.in_flight_package.clear();
       state.in_flight_name = 0u;
       state.in_flight_ticks = 0;
+#ifdef FATE_EXTRA_TRACY
       ++state.loaded_count;
-      ++state.files_loaded_early;
+#endif
       did_work = true;
       const bool map_package = IsMapPackage(package_object);
       void* const asset = map_package ? nullptr : FindAsset(package);
@@ -502,7 +523,9 @@ inline bool OnGameTick(double previous_tick_ms) {
           state.kept_assets.push_back(asset);
         }
       } else {
+#ifdef FATE_EXTRA_TRACY
         ++state.skipped_count;
+#endif
       }
     } else if (state.in_flight_ticks >= PACKAGE_GIVE_UP_TICKS) {
       state.package_in_flight = false;
@@ -510,7 +533,9 @@ inline bool OnGameTick(double previous_tick_ms) {
       state.in_flight_name = 0u;
       state.in_flight_ticks = 0;
       state.in_flight_memory_valid = false;
+#ifdef FATE_EXTRA_TRACY
       ++state.skipped_count;
+#endif
     }
   }
 
@@ -542,7 +567,6 @@ inline bool OnGameTick(double previous_tick_ms) {
                 GameArray out = {};
                 const uint64_t path_name = game_objects::MakeName(folder);
                 query_fn(registry, path_name, &out, true, false);
-                std::unordered_map<std::string, int32_t> class_name_counts;
                 if (out.data != nullptr && out.count > 0) {
                   const auto* const elements = static_cast<const uint8_t*>(out.data);
                   for (int32_t i = 0; i < out.count; ++i) {
@@ -550,7 +574,6 @@ inline bool OnGameTick(double previous_tick_ms) {
                         elements + static_cast<std::size_t>(i) * 0x60;
                     const std::string class_name = game_objects::NameText(element + 0x20);
                     if (class_name.empty()) continue;
-                    ++class_name_counts[class_name];
                     for (const char* wanted_class : CLASSES) {
                       if (class_name != wanted_class) continue;
                       if (state.folder_packages.size() < MAX_FOLDER_PACKAGES) {
@@ -569,24 +592,6 @@ inline bool OnGameTick(double previous_tick_ms) {
                     }
                   }
                 }
-                std::vector<std::pair<std::string, int32_t>> sorted_classes(
-                    class_name_counts.begin(), class_name_counts.end());
-                std::sort(sorted_classes.begin(), sorted_classes.end(),
-                    [](const auto& left, const auto& right) {
-                      if (left.second != right.second) return left.second > right.second;
-                      return left.first < right.first;
-                    });
-                std::string class_summary;
-                const std::size_t class_limit = std::min<std::size_t>(sorted_classes.size(), 12u);
-                for (std::size_t i = 0u; i < class_limit; ++i) {
-                  if (i > 0u) class_summary += ", ";
-                  class_summary += sorted_classes[i].first;
-                  class_summary += ' ';
-                  class_summary += std::to_string(sorted_classes[i].second);
-                }
-                renodx::utils::log::i(
-                    "fate-extra early_files: folder ", WideToUtf8(folder), ": ", out.count,
-                    " assets, class counts: ", class_summary);
                 // The registry array is used once and deliberately not freed (one small leak).
               }
               const auto is_event_task = [](const std::wstring& package) {
@@ -645,7 +650,9 @@ inline bool OnGameTick(double previous_tick_ms) {
       void* const package_object = game_objects::Find(package);
       if (IsMapPackage(package_object)) {
         advance_cursor();
+#ifdef FATE_EXTRA_TRACY
         ++state.skipped_count;
+#endif
         did_work = true;
         continue;
       }
@@ -660,7 +667,9 @@ inline bool OnGameTick(double previous_tick_ms) {
         if (game_objects::Keep(asset)) {
           state.kept_assets.push_back(asset);
         }
+#ifdef FATE_EXTRA_TRACY
         ++state.already_present_count;
+#endif
         advance_cursor();
         ++already_present_this_tick;
         did_work = true;
@@ -672,7 +681,9 @@ inline bool OnGameTick(double previous_tick_ms) {
       }
       if (state.memory_limit_stopped) {
         advance_cursor();
+#ifdef FATE_EXTRA_TRACY
         ++state.skipped_count;
+#endif
         continue;
       }
       if (state.loader_pointer_address == nullptr) break;
@@ -693,8 +704,10 @@ inline bool OnGameTick(double previous_tick_ms) {
           && memory_status.ullAvailPhys < MIN_AVAILABLE_PHYSICAL_BYTES) {
         if (!state.low_memory_warned) {
           state.low_memory_warned = true;
+#ifdef FATE_EXTRA_TRACY
           renodx::utils::log::w(
               "fate-extra early_files: available physical memory is below 4 GB; pausing package requests.");
+#endif
         }
         break;
       }
@@ -705,11 +718,13 @@ inline bool OnGameTick(double previous_tick_ms) {
           if (info.Budget > 0u && info.CurrentUsage * 4u > info.Budget * 3u) {
             if (!state.video_memory_pause_warned) {
               state.video_memory_pause_warned = true;
+#ifdef FATE_EXTRA_TRACY
               renodx::utils::log::w(
                   "fate-extra early_files: video memory usage is above 75% of the budget (",
                   static_cast<double>(info.CurrentUsage) / (1024.0 * 1024.0),
                   " MB of ", static_cast<double>(info.Budget) / (1024.0 * 1024.0),
                   " MB); pausing package requests.");
+#endif
             }
             state.video_memory_paused = true;
             state.video_memory_retry_time = now + std::chrono::seconds(1);
@@ -780,7 +795,6 @@ inline bool OnGameTick(double previous_tick_ms) {
 #endif
     did_work = true;
     const uint64_t bytes = ArrayBytes(array);
-    bool held = false;
     {
       const std::unique_lock lock(state.mutex);
       state.preloaded_fonts.insert(font_path);
@@ -788,14 +802,11 @@ inline bool OnGameTick(double previous_tick_ms) {
           && state.held_font_bytes + bytes <= MAX_HELD_FONT_BYTES) {
         state.held_fonts[font_path] = array;
         state.held_font_bytes += bytes;
-        held = true;
       }
-    }
-    if (held) {
-      ++state.files_loaded_early;
     }
   }
 
+#ifdef FATE_EXTRA_TRACY
   bool fonts_done = true;
   if (state.read_file != nullptr) {
     const std::unique_lock lock(state.mutex);
@@ -849,9 +860,6 @@ inline bool OnGameTick(double previous_tick_ms) {
         ", early load ", static_cast<double>(state.early_load_bytes) / (1024.0 * 1024.0),
         " MB, seconds ", seconds, video_memory_text);
   }
-
-#ifdef FATE_EXTRA_TRACY
-  TracyPlot("Files loaded early", static_cast<int64_t>(state.files_loaded_early));
 #endif
   return did_work;
 }

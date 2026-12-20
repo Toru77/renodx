@@ -3,14 +3,11 @@
 #include <Windows.h>
 
 #include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <format>
 #include <intrin.h>
-#include <string>
 
 #include <include/reshade.hpp>
 
@@ -19,6 +16,8 @@
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
 #ifdef FATE_EXTRA_TRACY
+#include <format>
+#include <string>
 #include <tracy/Tracy.hpp>
 #endif
 
@@ -39,8 +38,6 @@ struct State {
   uint8_t* current_manager = nullptr;
   DWORD thread_id = 0u;
   const uint8_t* last_delayed_loader = nullptr;
-  std::chrono::steady_clock::time_point delay_start = {};
-  uint32_t log_count = 0u;
   reshade::api::device* device = nullptr;
   bool installed = false;
 };
@@ -105,11 +102,6 @@ inline void __fastcall HookFinishLoad(uint8_t* loader) {
         const float stopped_time = 0.f;
         std::memcpy(state.current_manager + 0xC0, &stopped_time, sizeof(stopped_time));
         state.last_delayed_loader = loader;
-        state.delay_start = std::chrono::steady_clock::now();
-        if (state.log_count < 20u) {
-          ++state.log_count;
-          renodx::utils::log::i("fate-extra delay_battle_start: battle start delayed by one frame");
-        }
 #ifdef FATE_EXTRA_TRACY
         if (TracyIsConnected) {
           TracyMessage("Battle start delayed", sizeof("Battle start delayed") - 1);
@@ -120,17 +112,14 @@ inline void __fastcall HookFinishLoad(uint8_t* loader) {
     }
   }
 
+#ifdef FATE_EXTRA_TRACY
   bool was_delayed = false;
+#endif
   if (loader == state.last_delayed_loader) {
     state.last_delayed_loader = nullptr;
+#ifdef FATE_EXTRA_TRACY
     was_delayed = true;
-    const double elapsed_ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - state.delay_start).count();
-    if (state.log_count < 20u) {
-      ++state.log_count;
-      renodx::utils::log::i(std::format(
-          "fate-extra delay_battle_start: delayed battle start ran after {:.1f} ms", elapsed_ms));
-    }
+#endif
   }
 
 #ifdef FATE_EXTRA_TRACY
@@ -230,7 +219,6 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.current_manager = nullptr;
     state.thread_id = 0u;
     state.last_delayed_loader = nullptr;
-    state.delay_start = {};
     state.device = nullptr;
     renodx::utils::log::e("fate-extra delay_battle_start: hook installation failed: ", error.what());
   }
@@ -254,7 +242,6 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   state.current_manager = nullptr;
   state.thread_id = 0u;
   state.last_delayed_loader = nullptr;
-  state.delay_start = {};
   state.device = nullptr;
   state.installed = false;
 }

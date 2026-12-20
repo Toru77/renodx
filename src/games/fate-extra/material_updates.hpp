@@ -2,16 +2,13 @@
 
 #include <Windows.h>
 
-#include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <mutex>
 #include <shared_mutex>
-#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -22,9 +19,6 @@
 #include "../../utils/log.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
-#ifdef FATE_EXTRA_TRACY
-#include "./profiling.hpp"
-#endif
 
 namespace fate_extra::material_updates {
 
@@ -108,13 +102,6 @@ struct ReplayState {
 };
 inline thread_local ReplayState replay;
 
-#ifdef FATE_EXTRA_TRACY
-struct alignas(16) CheckScratchBlock {
-  uint8_t bytes[16];
-};
-inline thread_local std::vector<CheckScratchBlock> check_scratch;
-#endif
-
 struct PendingParameter {
   ParameterInfo info = {};
   bool is_vector = false;
@@ -139,9 +126,6 @@ struct Records {
   uint64_t tick = 0u;
   std::unordered_map<void*, ProxyState> proxies;
   std::unordered_map<const void*, CacheRecord> caches;
-#ifdef FATE_EXTRA_TRACY
-  uint32_t logged_check_failures = 0u;
-#endif
 };
 inline Records records;
 
@@ -263,15 +247,6 @@ inline void __fastcall HookEvaluateExpression(
 inline void __fastcall HookFillUniformBuffer(
     const void* expression_set, const void* context, const void* cache,
     uint8_t* buffer, int32_t size) {
-#ifdef FATE_EXTRA_TRACY
-  const auto start = std::chrono::steady_clock::now();
-  bool redone = false;
-  bool check_failed = false;
-  double check_ms = 0.0;
-  int32_t pending_name_index = 0;
-  bool had_record = false;
-  bool unchanged = false;
-#endif
   bool reuse = false;
 
   if (options::fast_material_updates == 0.f) {
@@ -306,9 +281,6 @@ inline void __fastcall HookFillUniformBuffer(
         record_last_fill_tick = cache_it->second.last_fill_tick;
         previous_bytes = std::move(cache_it->second.bytes);
       }
-#ifdef FATE_EXTRA_TRACY
-      had_record = has_record;
-#endif
       ProxyState* proxy_state = nullptr;
       if (proxy != nullptr) {
         const auto proxy_it = records.proxies.find(proxy);
@@ -395,11 +367,6 @@ inline void __fastcall HookFillUniformBuffer(
           reuse = candidate;
         }
       }
-#ifdef FATE_EXTRA_TRACY
-      if (proxy_state != nullptr && !proxy_state->pending.empty()) {
-        pending_name_index = proxy_state->pending.front().info.name_index;
-      }
-#endif
       if (proxy_state != nullptr) {
         proxy_state->pending.clear();
         proxy_state->other = false;
@@ -433,61 +400,10 @@ inline void __fastcall HookFillUniformBuffer(
       if (replay.failed || static_cast<int64_t>(replay.call_index) != expected_calls || padding_changed) {
         std::memset(buffer, 0, static_cast<std::size_t>(size));
         state.fill_uniform_buffer(expression_set, context, cache, buffer, size);
-#ifdef FATE_EXTRA_TRACY
-        redone = true;
-#endif
       }
     } else {
       state.fill_uniform_buffer(expression_set, context, cache, buffer, size);
     }
-
-#ifdef FATE_EXTRA_TRACY
-    if (reuse && !redone && options::check_material_updates != 0.f) {
-      const auto check_start = std::chrono::steady_clock::now();
-      const std::size_t check_size = static_cast<std::size_t>(size);
-      const std::size_t needed_blocks = (check_size + 15u) / 16u;
-      if (needed_blocks > check_scratch.size()) {
-        check_scratch.resize(needed_blocks);
-      }
-      uint8_t* const scratch = reinterpret_cast<uint8_t*>(check_scratch.data());
-      std::memset(scratch, 0, check_size);
-      state.fill_uniform_buffer(expression_set, context, cache, scratch, size);
-      if (std::memcmp(buffer, scratch, check_size) != 0) {
-        check_failed = true;
-        std::size_t diff_offset = 0u;
-        while (diff_offset < check_size && buffer[diff_offset] == scratch[diff_offset]) {
-          ++diff_offset;
-        }
-        uint32_t old_value = 0u;
-        uint32_t new_value = 0u;
-        const std::size_t copy_size = std::min<std::size_t>(4u, check_size - diff_offset);
-        std::memcpy(&old_value, buffer + diff_offset, copy_size);
-        std::memcpy(&new_value, scratch + diff_offset, copy_size);
-        std::memcpy(buffer, scratch, check_size);
-        bool log_failure = false;
-        {
-          const std::unique_lock lock(records.mutex);
-          if (records.logged_check_failures < 40u) {
-            ++records.logged_check_failures;
-            log_failure = true;
-          }
-        }
-        if (log_failure) {
-          renodx::utils::log::w(renodx::utils::log::BuildString(
-              "fate-extra material_updates: check failed proxy=",
-              renodx::utils::log::AsPtr(proxy),
-              " size=", size,
-              " numeric_size=", numeric_size,
-              " offset=", diff_offset,
-              " old=", renodx::utils::log::AsHex(old_value),
-              " new=", renodx::utils::log::AsHex(new_value),
-              " name_index=", pending_name_index));
-        }
-      }
-      check_ms = std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - check_start).count();
-    }
-#endif
 
     if (cache != nullptr && context != nullptr) {
       const std::unique_lock lock(records.mutex);
@@ -496,12 +412,6 @@ inline void __fastcall HookFillUniformBuffer(
       record.shader_map = shader_map;
       record.uniform_buffer = uniform_buffer;
       const std::size_t byte_count = size > 0 ? static_cast<std::size_t>(size) : 0u;
-#ifdef FATE_EXTRA_TRACY
-      unchanged = had_record && byte_count == previous_bytes.size()
-                  && (byte_count == 0u
-                      || (buffer != nullptr
-                          && std::memcmp(buffer, previous_bytes.data(), byte_count) == 0));
-#endif
       previous_bytes.resize(byte_count);
       if (byte_count > 0u && buffer != nullptr) {
         std::memcpy(previous_bytes.data(), buffer, byte_count);
@@ -511,37 +421,6 @@ inline void __fastcall HookFillUniformBuffer(
       TrimRecords();
     }
   }
-
-#ifdef FATE_EXTRA_TRACY
-  const double total_ms = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - start).count();
-  {
-    const std::unique_lock lock(profiling::frame_stats.mutex);
-    auto& values = profiling::frame_stats.values;
-    values.material_updates += 1u;
-    if (!had_record) {
-      values.material_updates_first_time += 1u;
-    }
-    if (unchanged) {
-      values.material_updates_unchanged += 1u;
-    }
-    if (!profiling::frame_stats.material_update_caches.insert(cache).second) {
-      values.material_updates_repeated += 1u;
-      values.material_update_repeated_ms += total_ms - check_ms;
-    }
-    if (reuse) {
-      values.material_updates_reused += 1u;
-    }
-    if (redone) {
-      values.material_updates_redone += 1u;
-    }
-    if (check_failed) {
-      values.material_updates_check_failed += 1u;
-    }
-    values.material_update_ms += total_ms - check_ms;
-    values.material_update_check_ms += check_ms;
-  }
-#endif
 }
 
 inline constexpr std::array<int, 30> SET_SCALAR_PATTERN = {

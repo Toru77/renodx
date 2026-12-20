@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <mutex>
 
 #include <include/reshade.hpp>
 
@@ -12,9 +11,6 @@
 #include "../../utils/log.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
-#ifdef FATE_EXTRA_TRACY
-#include "./profiling.hpp"
-#endif
 
 namespace fate_extra::upload_pool {
 
@@ -24,7 +20,6 @@ struct State {
   CreatePool create_pool = nullptr;
   reshade::api::device* device = nullptr;
   bool installed = false;
-  bool logged_enlarged = false;
 };
 inline State state;
 
@@ -34,7 +29,6 @@ inline constexpr std::array<int, 29> CREATE_POOL_PATTERN = {
 };
 
 inline void* __fastcall HookCreatePool(uint8_t* allocator, uint32_t minimum_size) {
-  bool enlarged = false;
   if (allocator != nullptr) {
     uint32_t heap_type = 0u;
     uint32_t largest_allocation = 0u;
@@ -48,22 +42,12 @@ inline void* __fastcall HookCreatePool(uint8_t* allocator, uint32_t minimum_size
         && largest_allocation == 0x400000u
         && smallest_block == 0x100u
         && (pool_size == 0x800000u || pool_size == 0x4000000u)) {
-      enlarged = options::large_upload_pool != 0.f;
-      const uint32_t wanted_pool_size = (enlarged ? 0x4000000u : 0x800000u);
+      const uint32_t wanted_pool_size =
+          (options::large_upload_pool != 0.f ? 0x4000000u : 0x800000u);
       std::memcpy(allocator + 0x80, &wanted_pool_size, sizeof(wanted_pool_size));
-#ifdef FATE_EXTRA_TRACY
-      {
-        const std::unique_lock lock(profiling::frame_stats.mutex);
-        profiling::frame_stats.values.upload_pools_created += 1u;
-      }
-#endif
     }
   }
   void* const result = state.create_pool(allocator, minimum_size);
-  if (enlarged && !state.logged_enlarged) {
-    state.logged_enlarged = true;
-    renodx::utils::log::i("fate-extra upload_pool: first pool created with a 64 MB pool size.");
-  }
   return result;
 }
 

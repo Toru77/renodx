@@ -14,12 +14,6 @@
 #include "../../utils/log.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
-#ifdef FATE_EXTRA_TRACY
-#include <chrono>
-#include <cmath>
-
-#include "./profiling.hpp"
-#endif
 
 namespace fate_extra::object_updates {
 
@@ -35,18 +29,6 @@ struct ProxyState {
   bool has_last_frame = false;
 };
 
-#ifdef FATE_EXTRA_TRACY
-struct BoundsAnchor {
-  std::array<float, 3> origin = {};
-  std::array<float, 3> extent = {};
-  bool valid = false;
-};
-
-struct WobbleState {
-  std::array<BoundsAnchor, 3> anchors = {};
-};
-#endif
-
 struct State {
   std::mutex mutex;
   UpdateTransform update_transform = nullptr;
@@ -56,18 +38,10 @@ struct State {
   bool installed = false;
   bool cleared = true;
   std::unordered_map<uint64_t, ProxyState> objects;
-#ifdef FATE_EXTRA_TRACY
-  bool wobble_cleared = true;
-  std::unordered_map<uint64_t, WobbleState> wobble;
-#endif
 };
 inline State state;
 
 inline constexpr uint32_t SETTLE_UPDATES = 4u;
-
-#ifdef FATE_EXTRA_TRACY
-inline constexpr std::array<float, 3> BOUNDS_MARGINS = {0.05f, 0.10f, 0.20f};
-#endif
 
 inline constexpr std::array<int, 21> UPDATE_TRANSFORM_PATTERN = {
     0x48, 0x8B, 0xC4, 0x48, 0x89, 0x50, 0x10, 0x55, 0x41, 0x57, 0x48,
@@ -87,20 +61,9 @@ inline constexpr std::array<int, 18> REFRESH_CLOTH_TRANSFORMS_PATTERN = {
 inline void __fastcall HookUpdateTransform(
     void* scene, const uint8_t* proxy, const uint8_t* world_bounds, const uint8_t* local_bounds,
     const uint8_t* local_to_world, const uint8_t* attachment_position, const void* previous_transform) {
-#ifdef FATE_EXTRA_TRACY
-  const bool measure = options::count_unchanged_work != 0.f;
-  double part_a_ms = 0.0;
-  double count_ms = 0.0;
-  std::chrono::steady_clock::time_point block_start = {};
-#endif
   const bool enabled = options::skip_unchanged_objects != 0.f;
 
   if (!enabled) {
-#ifdef FATE_EXTRA_TRACY
-    if (measure) {
-      block_start = std::chrono::steady_clock::now();
-    }
-#endif
     {
       const std::unique_lock lock(state.mutex);
       if (!state.cleared) {
@@ -108,38 +71,12 @@ inline void __fastcall HookUpdateTransform(
         state.cleared = true;
       }
     }
-#ifdef FATE_EXTRA_TRACY
-    if (measure) {
-      part_a_ms += std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - block_start).count();
-    }
-#endif
-  }
-#ifdef FATE_EXTRA_TRACY
-  if (!measure) {
-    const std::unique_lock lock(state.mutex);
-    if (!state.wobble_cleared) {
-      state.wobble.clear();
-      state.wobble_cleared = true;
-    }
-  }
-  const bool active = enabled || measure;
-#else
-  const bool active = enabled;
-#endif
-  if (!active) {
     state.update_transform(
         scene, proxy, world_bounds, local_bounds, local_to_world, attachment_position, previous_transform);
     return;
   }
 
-#ifdef FATE_EXTRA_TRACY
-  if (measure) {
-    block_start = std::chrono::steady_clock::now();
-  }
-#endif
   bool identical = false;
-  bool same_place = false;
   const bool previous_unset =
       previous_transform == nullptr
       || static_cast<const uint8_t*>(previous_transform)[0x30] == 0;
@@ -150,35 +87,11 @@ inline void __fastcall HookUpdateTransform(
     const bool local_bounds_equal = std::memcmp(local_bounds, proxy + 0xEC, 28u) == 0;
     const bool attachment_equal = std::memcmp(attachment_position, proxy + 0x108, 12u) == 0;
     identical = local_to_world_equal && world_bounds_equal && local_bounds_equal && attachment_equal;
-    same_place = local_to_world_equal && attachment_equal
-                 && (!world_bounds_equal || !local_bounds_equal);
   }
-#ifdef FATE_EXTRA_TRACY
-  if (measure) {
-    const double elapsed_ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - block_start).count();
-    if (enabled) {
-      part_a_ms += elapsed_ms;
-    } else {
-      count_ms += elapsed_ms;
-    }
-  }
-#endif
 
   bool notification_no_effect = false;
-  const bool need_notification =
-      identical
-      && (
-#ifdef FATE_EXTRA_TRACY
-          measure ||
-#endif
-          (enabled && previous_unset));
+  const bool need_notification = identical && (enabled && previous_unset);
   if (need_notification) {
-#ifdef FATE_EXTRA_TRACY
-    if (measure) {
-      block_start = std::chrono::steady_clock::now();
-    }
-#endif
     const auto is_empty_function = [](const void* function) {
       if (function == nullptr) return false;
       const auto* const bytes = static_cast<const uint8_t*>(function);
@@ -236,25 +149,9 @@ inline void __fastcall HookUpdateTransform(
         }
       }
     }
-#ifdef FATE_EXTRA_TRACY
-    if (measure) {
-      const double elapsed_ms = std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - block_start).count();
-      if (enabled && previous_unset) {
-        part_a_ms += elapsed_ms;
-      } else {
-        count_ms += elapsed_ms;
-      }
-    }
-#endif
   }
 
   bool skip = false;
-#ifdef FATE_EXTRA_TRACY
-  if (measure) {
-    block_start = std::chrono::steady_clock::now();
-  }
-#endif
   if (enabled) {
     if (scene != nullptr && proxy != nullptr) {
       uint64_t frame_index = 0u;
@@ -292,102 +189,11 @@ inline void __fastcall HookUpdateTransform(
       }
     }
   }
-#ifdef FATE_EXTRA_TRACY
-  if (measure && enabled) {
-    part_a_ms += std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - block_start).count();
-  }
-#endif
-
-#ifdef FATE_EXTRA_TRACY
-  std::array<bool, 3> bounds_inside = {};
-  if (measure && proxy != nullptr && world_bounds != nullptr) {
-    float bounds[7] = {};
-    std::memcpy(bounds, world_bounds, sizeof(bounds));
-    const auto take_anchor = [&](BoundsAnchor& anchor, std::size_t margin) {
-      for (std::size_t axis = 0u; axis < 3u; ++axis) {
-        anchor.origin[axis] = bounds[axis];
-        anchor.extent[axis] = bounds[3u + axis] * (1.0f + BOUNDS_MARGINS[margin]);
-      }
-      anchor.valid = true;
-    };
-    block_start = std::chrono::steady_clock::now();
-    {
-      const std::unique_lock lock(state.mutex);
-      state.wobble_cleared = false;
-      auto& wobble = state.wobble[reinterpret_cast<uint64_t>(proxy)];
-      if (!identical) {
-        if (same_place) {
-          for (std::size_t margin = 0u; margin < BOUNDS_MARGINS.size(); ++margin) {
-            auto& anchor = wobble.anchors[margin];
-            if (!anchor.valid) {
-              take_anchor(anchor, margin);
-              continue;
-            }
-            bool inside = true;
-            for (std::size_t axis = 0u; axis < 3u; ++axis) {
-              if (std::fabs(bounds[axis] - anchor.origin[axis]) + bounds[3u + axis] > anchor.extent[axis]
-                  || bounds[3u + axis] < 0.5f * anchor.extent[axis]) {
-                inside = false;
-                break;
-              }
-            }
-            if (inside) {
-              bounds_inside[margin] = true;
-            } else {
-              take_anchor(anchor, margin);
-            }
-          }
-        } else {
-          for (std::size_t margin = 0u; margin < BOUNDS_MARGINS.size(); ++margin) {
-            take_anchor(wobble.anchors[margin], margin);
-          }
-        }
-      }
-      if (state.wobble.size() > 65536u) {
-        state.wobble.clear();
-      }
-    }
-    count_ms += std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - block_start).count();
-  }
-#endif
 
   if (!skip) {
     state.update_transform(
         scene, proxy, world_bounds, local_bounds, local_to_world, attachment_position, previous_transform);
   }
-
-#ifdef FATE_EXTRA_TRACY
-  if (measure) {
-    const std::unique_lock lock(profiling::frame_stats.mutex);
-    auto& values = profiling::frame_stats.values;
-    values.object_updates += 1u;
-    if (identical) {
-      values.object_updates_identical += 1u;
-    }
-    if (same_place) {
-      values.object_updates_same_place += 1u;
-    }
-    if (skip) {
-      values.object_updates_skipped += 1u;
-    }
-    if (identical && !notification_no_effect) {
-      values.object_updates_identical_kept += 1u;
-    }
-    if (bounds_inside[0]) {
-      values.bounds_inside_5 += 1u;
-    }
-    if (bounds_inside[1]) {
-      values.bounds_inside_10 += 1u;
-    }
-    if (bounds_inside[2]) {
-      values.bounds_inside_20 += 1u;
-    }
-    values.unchanged_work_count_ms += count_ms;
-    values.object_update_hook_ms += part_a_ms;
-  }
-#endif
 }
 
 inline void OnInitDevice(reshade::api::device* device) {
@@ -457,10 +263,6 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     const std::unique_lock lock(state.mutex);
     state.objects.clear();
     state.cleared = true;
-#ifdef FATE_EXTRA_TRACY
-    state.wobble.clear();
-    state.wobble_cleared = true;
-#endif
   }
 }
 

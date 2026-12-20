@@ -5,7 +5,6 @@
 #include <intrin.h>
 
 #include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -19,9 +18,6 @@
 #include "../../utils/log.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
-#ifdef FATE_EXTRA_TRACY
-#include "./profiling.hpp"
-#endif
 
 namespace fate_extra::buffer_updates {
 
@@ -34,9 +30,7 @@ struct Entry {
   uint64_t generation = 0u;
   SIZE_T native_handle = 0u;
   ID3D12Device* native_device = nullptr;
-  reshade::api::device* api_device = nullptr;
   D3D12_SHADER_RESOURCE_VIEW_DESC desc = {};
-  reshade::api::resource_view_desc api_desc = {};
 };
 
 struct Capture {
@@ -59,9 +53,6 @@ struct State {
   bool installed = false;
   std::unordered_map<uint64_t, Entry> views;
   std::unordered_map<uint64_t, uint64_t> resource_generations;
-#ifdef FATE_EXTRA_TRACY
-  uint32_t logged_check_failures = 0u;
-#endif
 };
 inline State state;
 
@@ -88,29 +79,8 @@ inline constexpr std::size_t UPDATE_SRV_JUMP_OFFSET = 0x271u;
 inline void __fastcall HookCreateView(
     ID3D12Device* device, ID3D12Resource* resource,
     const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, SIZE_T handle) {
-#ifdef FATE_EXTRA_TRACY
-  const auto start = std::chrono::steady_clock::now();
-  double check_ms = 0.0;
-#endif
   const uint8_t* const return_address = reinterpret_cast<const uint8_t*>(_ReturnAddress());
   const bool is_rename = return_address == state.rename_return_address;
-#ifdef FATE_EXTRA_TRACY
-  const auto finish = [&](bool fast, bool check_failed) {
-    if (!is_rename) return;
-    const double elapsed_ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - start).count() - check_ms;
-    const std::unique_lock lock(profiling::frame_stats.mutex);
-    auto& values = profiling::frame_stats.values;
-    values.buffer_view_updates += 1u;
-    if (fast) {
-      values.buffer_view_updates_fast += 1u;
-    }
-    if (check_failed) {
-      values.buffer_view_updates_check_failed += 1u;
-    }
-    values.buffer_view_update_ms += elapsed_ms;
-  };
-#endif
   const bool enabled = options::fast_buffer_updates != 0.f;
   if (!enabled) {
     {
@@ -120,9 +90,6 @@ inline void __fastcall HookCreateView(
       }
     }
     state.create_view(device, resource, desc, handle);
-#ifdef FATE_EXTRA_TRACY
-    finish(false, false);
-#endif
     return;
   }
   if (desc == nullptr || resource == nullptr || desc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
@@ -131,20 +98,12 @@ inline void __fastcall HookCreateView(
       state.views.erase(handle);
     }
     state.create_view(device, resource, desc, handle);
-#ifdef FATE_EXTRA_TRACY
-    finish(false, false);
-#endif
     return;
   }
   if (is_rename) {
     ID3D12Device* native_device = nullptr;
     SIZE_T native_handle = 0u;
     bool fast = false;
-#ifdef FATE_EXTRA_TRACY
-    reshade::api::device* api_device = nullptr;
-    uint64_t expected_resource = 0u;
-    reshade::api::resource_view_desc api_desc = {};
-#endif
     {
       const std::unique_lock lock(state.mutex);
       const auto view_it = state.views.find(handle);
@@ -163,54 +122,11 @@ inline void __fastcall HookCreateView(
           native_device = entry.native_device;
           native_handle = entry.native_handle;
           fast = true;
-#ifdef FATE_EXTRA_TRACY
-          api_device = entry.api_device;
-          expected_resource = entry.resource;
-          api_desc = entry.api_desc;
-#endif
         }
       }
     }
     if (fast) {
       native_device->CreateShaderResourceView(resource, desc, {native_handle});
-#ifdef FATE_EXTRA_TRACY
-      bool check_failed = false;
-      if (options::check_buffer_updates != 0.f) {
-        const auto check_start = std::chrono::steady_clock::now();
-        const auto actual_resource = api_device->get_resource_from_view({native_handle});
-        const auto actual_desc = api_device->get_resource_view_desc({native_handle});
-        if (actual_resource.handle != expected_resource
-            || actual_desc.type != api_desc.type
-            || actual_desc.format != api_desc.format
-            || actual_desc.buffer.size != api_desc.buffer.size) {
-          check_failed = true;
-          bool log_failure = false;
-          {
-            const std::unique_lock lock(state.mutex);
-            if (state.logged_check_failures < 40u) {
-              ++state.logged_check_failures;
-              log_failure = true;
-            }
-          }
-          if (log_failure) {
-            renodx::utils::log::w(renodx::utils::log::BuildString(
-                "fate-extra buffer_updates: check failed view=",
-                renodx::utils::log::AsPtr(static_cast<uint64_t>(native_handle)),
-                " resource=", renodx::utils::log::AsPtr(actual_resource.handle),
-                " expected_resource=", renodx::utils::log::AsPtr(expected_resource),
-                " type=", static_cast<uint32_t>(actual_desc.type),
-                " expected_type=", static_cast<uint32_t>(api_desc.type),
-                " format=", static_cast<uint32_t>(actual_desc.format),
-                " expected_format=", static_cast<uint32_t>(api_desc.format),
-                " size=", actual_desc.buffer.size,
-                " expected_size=", api_desc.buffer.size));
-          }
-        }
-        check_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - check_start).count();
-      }
-      finish(true, check_failed);
-#endif
       return;
     }
   }
@@ -244,17 +160,12 @@ inline void __fastcall HookCreateView(
         .generation = generation,
         .native_handle = capture.view.handle,
         .native_device = native_device,
-        .api_device = api_device,
         .desc = *desc,
-        .api_desc = capture.final_desc,
     };
   } else {
     const std::unique_lock lock(state.mutex);
     state.views.erase(handle);
   }
-#ifdef FATE_EXTRA_TRACY
-  finish(false, false);
-#endif
 }
 
 inline bool OnCreateResourceView(

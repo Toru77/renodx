@@ -79,11 +79,15 @@ struct State {
   std::chrono::steady_clock::time_point last_battle_start_time = {};
   bool has_battle_start = false;
   double average_interval_ms = 0.0;
+#ifdef FATE_EXTRA_TRACY
   uint32_t ready_count = 0u;
   uint32_t late_count = 0u;
   uint32_t log_count = 0u;
+#endif
   bool list_changed = false;
+#ifdef FATE_EXTRA_TRACY
   bool fill_logged = false;
+#endif
   bool write_warned = false;
   bool disabled = false;
   std::vector<Entry> entries;
@@ -259,8 +263,8 @@ inline void* __fastcall HookFindTarget(
       uint8_t* const element = state.held[i].element;
       state.held.erase(state.held.begin() + static_cast<std::ptrdiff_t>(i));
       ReleaseElement(element);
-      state.fill_logged = false;
 #ifdef FATE_EXTRA_TRACY
+      state.fill_logged = false;
       if (TracyIsConnected) {
         TracyMessage("Early texture used", sizeof("Early texture used") - 1);
       }
@@ -304,8 +308,10 @@ inline void* __fastcall HookFindTarget(
         state.demands.erase(state.demands.begin());
       }
       state.demands.push_back(demand);
+#ifdef FATE_EXTRA_TRACY
       if (handed_over) ++state.ready_count;
       if (created) ++state.late_count;
+#endif
     }
   }
   return result;
@@ -343,7 +349,9 @@ inline void __fastcall HookTickPool(uint8_t* pool) {
     state.window_open = false;
     state.window_open_tick = 0u;
     state.window_end_tick = 0u;
+#ifdef FATE_EXTRA_TRACY
     state.fill_logged = false;
+#endif
     return;
   }
 
@@ -356,8 +364,10 @@ inline void __fastcall HookTickPool(uint8_t* pool) {
       state.window_end_tick = state.tick + 60u;
       state.last_battle_start_time = now;
       state.has_battle_start = true;
+#ifdef FATE_EXTRA_TRACY
       state.ready_count = 0u;
       state.late_count = 0u;
+#endif
     }
   }
 
@@ -384,7 +394,9 @@ inline void __fastcall HookTickPool(uint8_t* pool) {
       }
 
       bool changed = false;
+#ifdef FATE_EXTRA_TRACY
       uint32_t learned = 0u;
+#endif
       for (std::size_t i = 0u; i < state.entries.size();) {
         Entry& entry = state.entries[i];
         const auto it = std::find_if(
@@ -436,7 +448,9 @@ inline void __fastcall HookTickPool(uint8_t* pool) {
         entry.missed = 0u;
         state.entries.push_back(entry);
         changed = true;
+#ifdef FATE_EXTRA_TRACY
         ++learned;
+#endif
       }
 
       for (std::size_t i = 0u; i < state.held.size();) {
@@ -463,18 +477,22 @@ inline void __fastcall HookTickPool(uint8_t* pool) {
 
       if (changed) {
         state.list_changed = true;
+#ifdef FATE_EXTRA_TRACY
         state.fill_logged = false;
+#endif
       }
       state.demands.clear();
       state.window_open = false;
       state.window_open_tick = 0u;
       state.window_end_tick = 0u;
+#ifdef FATE_EXTRA_TRACY
       if (state.log_count < 20u) {
         ++state.log_count;
         renodx::utils::log::i(std::format(
             "fate-extra early_textures: battle textures: {} ready in time, {} created late, {} learned",
             state.ready_count, state.late_count, learned));
       }
+#endif
     }
   } else {
     state.demands.erase(
@@ -522,7 +540,9 @@ inline void __fastcall HookTickPool(uint8_t* pool) {
       for (const auto& held : state.held) {
         total_held_kb += held.size_kb;
       }
+#ifdef FATE_EXTRA_TRACY
       bool any_missing = false;
+#endif
       const Entry* candidate = nullptr;
       for (const auto& entry : state.entries) {
         uint32_t held_count = 0u;
@@ -530,7 +550,9 @@ inline void __fastcall HookTickPool(uint8_t* pool) {
           if (held.key == entry.key) ++held_count;
         }
         if (held_count >= entry.wanted) continue;
+#ifdef FATE_EXTRA_TRACY
         any_missing = true;
+#endif
         if (total_held_kb + entry.size_kb <= 65536u) {
           candidate = &entry;
           break;
@@ -597,12 +619,16 @@ inline void __fastcall HookTickPool(uint8_t* pool) {
             ReleaseElement(held.element);
           }
           state.held.clear();
+#ifdef FATE_EXTRA_TRACY
           state.fill_logged = false;
+#endif
           state.disabled = true;
           renodx::utils::log::w(
               "fate-extra early_textures: created texture check failed; Create Textures Early disabled.");
         }
-      } else if (!any_missing) {
+      }
+#ifdef FATE_EXTRA_TRACY
+      else if (!any_missing) {
         if (!state.fill_logged) {
           state.fill_logged = true;
           if (state.log_count < 20u) {
@@ -616,6 +642,7 @@ inline void __fastcall HookTickPool(uint8_t* pool) {
           }
         }
       }
+#endif
     }
   }
 }
@@ -798,10 +825,14 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.last_battle_start_time = {};
     state.has_battle_start = false;
     state.average_interval_ms = 0.0;
+#ifdef FATE_EXTRA_TRACY
     state.ready_count = 0u;
     state.late_count = 0u;
+#endif
     state.list_changed = false;
+#ifdef FATE_EXTRA_TRACY
     state.fill_logged = false;
+#endif
     state.write_warned = false;
     state.held.clear();
     state.demands.clear();
@@ -839,10 +870,14 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   state.last_battle_start_time = {};
   state.has_battle_start = false;
   state.average_interval_ms = 0.0;
+#ifdef FATE_EXTRA_TRACY
   state.ready_count = 0u;
   state.late_count = 0u;
+#endif
   state.list_changed = false;
+#ifdef FATE_EXTRA_TRACY
   state.fill_logged = false;
+#endif
   state.write_warned = false;
   state.device = nullptr;
   state.installed = false;

@@ -8,9 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <format>
 #include <intrin.h>
-#include <string>
 
 #include <include/reshade.hpp>
 
@@ -19,6 +17,8 @@
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
 #ifdef FATE_EXTRA_TRACY
+#include <format>
+#include <string>
 #include <tracy/Tracy.hpp>
 #endif
 
@@ -41,9 +41,9 @@ struct State {
   uint8_t* pending_world = nullptr;
   uint8_t* batch_world = nullptr;
   uint8_t* batch_component = nullptr;
+#ifdef FATE_EXTRA_TRACY
   uint32_t count = 0u;
-  uint32_t skipped_count = 0u;
-  uint32_t log_count = 0u;
+#endif
 };
 inline State state;
 
@@ -84,8 +84,8 @@ inline void RunRebuild(uint8_t* world) {
   state.thread_id = GetCurrentThreadId();
   state.batch_world = world;
   state.batch_component = nullptr;
-  state.count = 0u;
 #ifdef FATE_EXTRA_TRACY
+  state.count = 0u;
   {
     ZoneScopedN("Rebuild lighting");
     state.rebuild_lighting(world);
@@ -98,17 +98,13 @@ inline void RunRebuild(uint8_t* world) {
   state.rebuild_lighting(world);
 #endif
   uint8_t* const component = state.batch_component;
-  const uint32_t count = state.count;
   state.batch_world = nullptr;
   state.batch_component = nullptr;
+#ifdef FATE_EXTRA_TRACY
   state.count = 0u;
+#endif
   if (component == nullptr) return;
   state.update_scene(component, nullptr);
-  if (state.log_count < 20u) {
-    ++state.log_count;
-    renodx::utils::log::i(std::format(
-        "fate-extra lighting_updates: lighting rebuild: {} object updates sent as one", count));
-  }
 }
 
 inline void* __fastcall HookStartBattle(void* instance, void* argument) {
@@ -130,20 +126,6 @@ inline void* __fastcall HookStartBattle(void* instance, void* argument) {
 
 inline void __fastcall HookRebuildLighting(uint8_t* world) {
   const uint8_t* const return_address = reinterpret_cast<const uint8_t*>(_ReturnAddress());
-  const auto log_skipped = [&]() {
-    ++state.skipped_count;
-    if (state.log_count < 20u) {
-      ++state.log_count;
-      renodx::utils::log::i(
-          "fate-extra lighting_updates: lighting rebuild skipped, a newer one follows");
-    }
-#ifdef FATE_EXTRA_TRACY
-    if (TracyIsConnected) {
-      TracyMessage("Lighting rebuild skipped", sizeof("Lighting rebuild skipped") - 1);
-    }
-#endif
-  };
-
   if (options::batch_lighting_updates != 0.f
       && state.start_battle_depth > 0
       && GetCurrentThreadId() == state.thread_id
@@ -153,9 +135,12 @@ inline void __fastcall HookRebuildLighting(uint8_t* world) {
         uint8_t* const pending = state.pending_world;
         state.pending_world = nullptr;
         RunRebuild(pending);
-      } else {
-        log_skipped();
       }
+#ifdef FATE_EXTRA_TRACY
+      else if (TracyIsConnected) {
+        TracyMessage("Lighting rebuild skipped", sizeof("Lighting rebuild skipped") - 1);
+      }
+#endif
     }
     state.pending_world = world;
     return;
@@ -163,7 +148,11 @@ inline void __fastcall HookRebuildLighting(uint8_t* world) {
 
   if (state.pending_world != nullptr && state.pending_world == world) {
     state.pending_world = nullptr;
-    log_skipped();
+#ifdef FATE_EXTRA_TRACY
+    if (TracyIsConnected) {
+      TracyMessage("Lighting rebuild skipped", sizeof("Lighting rebuild skipped") - 1);
+    }
+#endif
   }
   RunRebuild(world);
 }
@@ -177,7 +166,9 @@ inline void __fastcall HookUpdateScene(uint8_t* component, void* scenes) {
     std::memcpy(&world, component + 0xA8, sizeof(world));
     if (world == state.batch_world) {
       state.batch_component = component;
+#ifdef FATE_EXTRA_TRACY
       ++state.count;
+#endif
       return;
     }
   }
@@ -263,8 +254,9 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.pending_world = nullptr;
     state.batch_world = nullptr;
     state.batch_component = nullptr;
+#ifdef FATE_EXTRA_TRACY
     state.count = 0u;
-    state.skipped_count = 0u;
+#endif
     state.device = nullptr;
     renodx::utils::log::e("fate-extra lighting_updates: hook installation failed: ", error.what());
   }
@@ -291,8 +283,9 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   state.pending_world = nullptr;
   state.batch_world = nullptr;
   state.batch_component = nullptr;
+#ifdef FATE_EXTRA_TRACY
   state.count = 0u;
-  state.skipped_count = 0u;
+#endif
   state.device = nullptr;
   state.installed = false;
 }

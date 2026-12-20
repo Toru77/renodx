@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <mutex>
 
 #include <include/reshade.hpp>
 
@@ -15,9 +14,6 @@
 #include "../../utils/log.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
-#ifdef FATE_EXTRA_TRACY
-#include "./profiling.hpp"
-#endif
 
 namespace fate_extra::bone_upload {
 
@@ -40,15 +36,6 @@ inline constexpr std::array<uint8_t, 8> BONE_COPY_TARGET_PREFIX = {
 
 inline void __fastcall HookCopyBones(
     float* bones, const float* reference_to_local, const uint16_t* bone_map, int32_t count) {
-#ifdef FATE_EXTRA_TRACY
-  {
-    const std::unique_lock lock(profiling::frame_stats.mutex);
-    profiling::frame_stats.values.bone_copies += 1u;
-    if (count > 0) {
-      profiling::frame_stats.values.bones_copied += static_cast<uint64_t>(count);
-    }
-  }
-#endif
   if (options::fast_bone_upload == 0.f) {
     state.copy_bones(bones, reference_to_local, bone_map, count);
     return;

@@ -107,10 +107,6 @@ struct State {
   std::unordered_map<std::wstring, ClassEntry> classes;
   std::vector<StoredWidget> stored;
   size_t next_class = 0u;
-#ifdef FATE_EXTRA_TRACY
-  uint64_t menus_built = 0u;
-  uint64_t menus_taken = 0u;
-#endif
 };
 inline State state;
 
@@ -323,9 +319,6 @@ inline uint8_t* __fastcall HookCreateMenu(
           }
         }
         RunFirstTimeEvents(entry.widget);
-#ifdef FATE_EXTRA_TRACY
-        state.menus_taken += 1u;
-#endif
         if (entry.kept) {
           game_objects::Release(entry.widget);
         }
@@ -399,12 +392,6 @@ inline bool OnGameTick(double previous_tick_ms) {
     }
     state.started = false;
     state.next_class = 0u;
-#ifdef FATE_EXTRA_TRACY
-    if (TracyIsConnected) {
-      TracyPlot("Menus built early", static_cast<int64_t>(state.menus_built));
-      TracyPlot("Menus taken", static_cast<int64_t>(state.menus_taken));
-    }
-#endif
     return false;
   }
 
@@ -576,20 +563,11 @@ inline bool OnGameTick(double previous_tick_ms) {
           class_it->second.stored_count += 1u;
           class_it->second.plain_checked = true;
         }
-#ifdef FATE_EXTRA_TRACY
-        state.menus_built += 1u;
-#endif
         break;
       }
     }
   }
 
-#ifdef FATE_EXTRA_TRACY
-  if (TracyIsConnected) {
-    TracyPlot("Menus built early", static_cast<int64_t>(state.menus_built));
-    TracyPlot("Menus taken", static_cast<int64_t>(state.menus_taken));
-  }
-#endif
   return built;
 }
 

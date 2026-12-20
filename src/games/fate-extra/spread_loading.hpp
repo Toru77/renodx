@@ -9,9 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <format>
 #include <intrin.h>
-#include <string>
 #include <vector>
 
 #include <include/reshade.hpp>
@@ -21,6 +19,8 @@
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
 #ifdef FATE_EXTRA_TRACY
+#include <format>
+#include <string>
 #include <tracy/Tracy.hpp>
 #endif
 
@@ -35,7 +35,6 @@ struct LevelDelay {
   uint8_t* level;
   int32_t count;
   uint64_t last_tick_number;
-  std::chrono::steady_clock::time_point first_delay;
 };
 
 struct State {
@@ -59,11 +58,8 @@ struct State {
   bool sky_ran = false;
   bool sky_waiting = false;
   int32_t sky_delays = 0;
-  std::chrono::steady_clock::time_point sky_first_delay = {};
   bool map_delay_allowed = false;
   std::vector<LevelDelay> level_delays;
-  uint32_t sky_log_count = 0u;
-  uint32_t map_log_count = 0u;
 };
 inline State state;
 
@@ -156,9 +152,6 @@ inline void __fastcall HookCaptureSky(void* world) {
       && *state.recapture_every_frame == 0
       && now - state.tick_start >= std::chrono::milliseconds(8)
       && state.sky_delays < 3) {
-    if (state.sky_delays == 0) {
-      state.sky_first_delay = now;
-    }
     ++state.sky_delays;
     state.sky_waiting = true;
 #ifdef FATE_EXTRA_TRACY
@@ -167,18 +160,6 @@ inline void __fastcall HookCaptureSky(void* world) {
     }
 #endif
     return;
-  }
-
-  const int32_t delays = state.sky_delays;
-  if (delays > 0) {
-    const double elapsed_ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - state.sky_first_delay).count();
-    if (state.sky_log_count < 20u) {
-      ++state.sky_log_count;
-      renodx::utils::log::i(std::format(
-          "fate-extra spread_loading: sky capture ran after {} delayed frames, {:.1f} ms since first delay",
-          delays, elapsed_ms));
-    }
   }
 
 #ifdef FATE_EXTRA_TRACY
@@ -220,7 +201,9 @@ inline void __fastcall HookUpdateMaps(void* world) {
 
 inline void __fastcall HookShowMap(uint8_t* world, uint8_t* level, bool time_limited) {
   const uint8_t* const return_address = reinterpret_cast<const uint8_t*>(_ReturnAddress());
+#ifdef FATE_EXTRA_TRACY
   int32_t delays = 0;
+#endif
   if (options::spread_loading == 0.f) {
     ClearDelays();
   } else if (GetCurrentThreadId() == state.thread_id && state.tick_active) {
@@ -259,7 +242,6 @@ inline void __fastcall HookShowMap(uint8_t* world, uint8_t* level, bool time_lim
             .level = level,
             .count = 1,
             .last_tick_number = state.tick_number,
-            .first_delay = std::chrono::steady_clock::now(),
         });
       }
 #ifdef FATE_EXTRA_TRACY
@@ -270,18 +252,9 @@ inline void __fastcall HookShowMap(uint8_t* world, uint8_t* level, bool time_lim
       return;
     }
     if (entry != state.level_delays.end()) {
+#ifdef FATE_EXTRA_TRACY
       delays = entry->count;
-      const auto first_delay = entry->first_delay;
-      if (delays > 0) {
-        const double elapsed_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - first_delay).count();
-        if (state.map_log_count < 20u) {
-          ++state.map_log_count;
-          renodx::utils::log::i(std::format(
-              "fate-extra spread_loading: map part shown after {} delayed frames (time limited {}), {:.1f} ms since first delay",
-              delays, (time_limited ? "yes" : "no"), elapsed_ms));
-        }
-      }
+#endif
       state.level_delays.erase(entry);
     }
   }
@@ -452,7 +425,6 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   state.tick_active = false;
   state.tick_start = {};
   state.tick_number = 0u;
-  state.sky_first_delay = {};
   state.device = nullptr;
   state.installed = false;
 }
