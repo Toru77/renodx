@@ -104,10 +104,11 @@ struct State {
   uint64_t skipped_count = 0u;
   uint64_t files_loaded_early = 0u;
 
-  bool has_memory_baseline = false;
-  uint64_t memory_baseline = 0u;
+  bool in_flight_memory_valid = false;
+  uint64_t in_flight_memory_before = 0u;
+  uint64_t early_load_bytes = 0u;
   bool memory_limit_stopped = false;
-  int32_t packages_since_memory_check = 0;
+  bool low_memory_warned = false;
 };
 inline State state;
 
@@ -119,7 +120,9 @@ inline constexpr std::size_t MAX_LEARNED_PACKAGES = 500u;
 inline constexpr std::size_t MAX_FOLDER_PACKAGES = 1500u;
 inline constexpr int32_t MAX_ALREADY_PRESENT_PER_TICK = 8;
 inline constexpr uint64_t MAX_HELD_FONT_BYTES = 64ull * 1024ull * 1024ull;
-inline constexpr uint64_t MEMORY_GROWTH_LIMIT_BYTES = 512ull * 1024ull * 1024ull;
+inline constexpr uint64_t MAX_EARLY_LOAD_BYTES = 512ull * 1024ull * 1024ull;
+inline constexpr uint64_t MAX_EARLY_LOAD_SAMPLE_BYTES = 32ull * 1024ull * 1024ull;
+inline constexpr uint64_t MIN_AVAILABLE_PHYSICAL_BYTES = 4ull * 1024ull * 1024ull * 1024ull;
 
 inline constexpr std::array<int, 24> LOAD_PACKAGE_PATTERN = {
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x48, 0x8D, 0xAC,
@@ -319,6 +322,7 @@ inline bool OnGameTick(double previous_tick_ms) {
       state.in_flight_package.clear();
       state.in_flight_name = 0u;
       state.in_flight_ticks = 0;
+      state.in_flight_memory_valid = false;
       state.learned_cursor = 0u;
       state.folder_packages.clear();
       state.folder_package_set.clear();
@@ -331,7 +335,6 @@ inline bool OnGameTick(double previous_tick_ms) {
       state.loaded_count = 0u;
       state.already_present_count = 0u;
       state.skipped_count = 0u;
-      state.packages_since_memory_check = 0;
     }
     return false;
   }
@@ -354,6 +357,7 @@ inline bool OnGameTick(double previous_tick_ms) {
   if (state.package_in_flight) {
     ++state.in_flight_ticks;
     bool finished = false;
+    bool loader_idle = false;
     void* package_object = game_objects::Find(state.in_flight_package);
     if (package_object != nullptr && state.loader_pointer_address != nullptr) {
       void* loader = nullptr;
@@ -366,18 +370,40 @@ inline bool OnGameTick(double previous_tick_ms) {
               vtable[0x68 / sizeof(void*)]);
           if (percent_fn != nullptr) {
             const float percent = percent_fn(loader, &state.in_flight_name);
-            if (percent < 0.f) finished = true;
+            if (percent < 0.f) {
+              finished = true;
+              const auto count_fn = reinterpret_cast<int32_t(__fastcall*)(void*)>(
+                  vtable[0x60 / sizeof(void*)]);
+              loader_idle = count_fn != nullptr && count_fn(loader) == 0;
+            }
           }
         }
       }
     }
     if (finished) {
+      if (state.in_flight_memory_valid && loader_idle) {
+        uint64_t memory_after = 0u;
+        if (GetPrivateMemoryBytes(&memory_after)
+            && memory_after > state.in_flight_memory_before) {
+          // The sample covers the whole process, so the game's own allocations in the
+          // same moment must not use up the limit.
+          state.early_load_bytes += std::min<uint64_t>(
+              memory_after - state.in_flight_memory_before, MAX_EARLY_LOAD_SAMPLE_BYTES);
+        }
+      }
+      state.in_flight_memory_valid = false;
+      if (!state.memory_limit_stopped && state.early_load_bytes > MAX_EARLY_LOAD_BYTES) {
+        state.memory_limit_stopped = true;
+        renodx::utils::log::w(
+            "fate-extra early_files: early loads passed ",
+            static_cast<double>(state.early_load_bytes) / (1024.0 * 1024.0),
+            " MB; stopped requesting packages.");
+      }
       const std::wstring package = state.in_flight_package;
       state.package_in_flight = false;
       state.in_flight_package.clear();
       state.in_flight_name = 0u;
       state.in_flight_ticks = 0;
-      ++state.packages_since_memory_check;
       ++state.loaded_count;
       ++state.files_loaded_early;
       did_work = true;
@@ -395,7 +421,7 @@ inline bool OnGameTick(double previous_tick_ms) {
       state.in_flight_package.clear();
       state.in_flight_name = 0u;
       state.in_flight_ticks = 0;
-      ++state.packages_since_memory_check;
+      state.in_flight_memory_valid = false;
       ++state.skipped_count;
     }
   }
@@ -507,7 +533,6 @@ inline bool OnGameTick(double previous_tick_ms) {
       void* const package_object = game_objects::Find(package);
       if (IsMapPackage(package_object)) {
         advance_cursor();
-        ++state.packages_since_memory_check;
         ++state.skipped_count;
         did_work = true;
         continue;
@@ -524,20 +549,18 @@ inline bool OnGameTick(double previous_tick_ms) {
           state.kept_assets.push_back(asset);
         }
         ++state.already_present_count;
-        ++state.packages_since_memory_check;
         advance_cursor();
         ++already_present_this_tick;
         did_work = true;
-        if (already_present_this_tick >= MAX_ALREADY_PRESENT_PER_TICK) break;
+        if (already_present_this_tick >= MAX_ALREADY_PRESENT_PER_TICK
+            && !state.memory_limit_stopped) {
+          break;
+        }
         continue;
       }
       if (state.memory_limit_stopped) {
         advance_cursor();
-        ++state.packages_since_memory_check;
         ++state.skipped_count;
-        did_work = true;
-        ++already_present_this_tick;
-        if (already_present_this_tick >= MAX_ALREADY_PRESENT_PER_TICK) break;
         continue;
       }
       if (state.loader_pointer_address == nullptr) break;
@@ -552,13 +575,20 @@ inline bool OnGameTick(double previous_tick_ms) {
       if (count_fn == nullptr) break;
       if (count_fn(loader) != 0) break;
 
-      if (!state.has_memory_baseline) {
-        uint64_t current = 0u;
-        if (GetPrivateMemoryBytes(&current)) {
-          state.memory_baseline = current;
-          state.has_memory_baseline = true;
+      MEMORYSTATUSEX memory_status = {};
+      memory_status.dwLength = static_cast<DWORD>(sizeof(memory_status));
+      if (GlobalMemoryStatusEx(&memory_status)
+          && memory_status.ullAvailPhys < MIN_AVAILABLE_PHYSICAL_BYTES) {
+        if (!state.low_memory_warned) {
+          state.low_memory_warned = true;
+          renodx::utils::log::w(
+              "fate-extra early_files: available physical memory is below 4 GB; pausing package requests.");
         }
+        break;
       }
+      uint64_t memory_before = 0u;
+      state.in_flight_memory_valid = GetPrivateMemoryBytes(&memory_before);
+      state.in_flight_memory_before = memory_before;
       GameString game_string{
           .data = package.c_str(),
           .count = static_cast<int32_t>(package.size() + 1u),
@@ -581,26 +611,9 @@ inline bool OnGameTick(double previous_tick_ms) {
       state.in_flight_package = package;
       state.in_flight_name = game_objects::MakeName(package.c_str());
       state.in_flight_ticks = 0;
-      ++state.packages_since_memory_check;
       advance_cursor();
       did_work = true;
       break;
-    }
-  }
-
-  if (state.has_memory_baseline && !state.memory_limit_stopped
-      && state.packages_since_memory_check >= 16) {
-    state.packages_since_memory_check = 0;
-    uint64_t current = 0u;
-    if (GetPrivateMemoryBytes(&current) && current > state.memory_baseline) {
-      const uint64_t growth = current - state.memory_baseline;
-      if (growth > MEMORY_GROWTH_LIMIT_BYTES) {
-        state.memory_limit_stopped = true;
-        renodx::utils::log::w(
-            "fate-extra early_files: private memory grew by ",
-            static_cast<double>(growth) / (1024.0 * 1024.0),
-            " MB; stopped requesting packages.");
-      }
     }
   }
 
@@ -668,20 +681,15 @@ inline bool OnGameTick(double previous_tick_ms) {
                                      && state.folder_cursor >= state.folder_packages.size()));
   if (fonts_done && packages_done && !state.logged_complete) {
     state.logged_complete = true;
-    uint64_t growth_bytes = 0u;
-    if (state.has_memory_baseline) {
-      uint64_t current = 0u;
-      if (GetPrivateMemoryBytes(&current) && current > state.memory_baseline) {
-        growth_bytes = current - state.memory_baseline;
-      }
-    }
     const double seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - state.work_start_time).count();
     renodx::utils::log::i(
         "fate-extra early_files: done: packages loaded ", state.loaded_count,
         ", already present ", state.already_present_count,
         ", skipped ", state.skipped_count,
-        ", memory growth ", static_cast<double>(growth_bytes) / (1024.0 * 1024.0),
+        ", learned packages ", state.learned_packages.size(),
+        ", folder packages ", state.folder_packages.size(),
+        ", early load ", static_cast<double>(state.early_load_bytes) / (1024.0 * 1024.0),
         " MB, seconds ", seconds);
   }
 

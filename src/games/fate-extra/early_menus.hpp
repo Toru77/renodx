@@ -62,10 +62,11 @@ inline constexpr uint32_t PLAYER_CONTEXT_OFFSET = 0x248;
 inline constexpr uint32_t INITIALIZE_SLOT_OFFSET = 0x2D0;
 inline constexpr uint32_t FIRST_EVENT_SLOT_OFFSET = 0x310;
 inline constexpr uint32_t MAX_TARGET_PER_CLASS = 32u;
-inline constexpr uint32_t MAX_TOTAL_TARGET = 96u;
+inline constexpr uint32_t MAX_TOTAL_TARGET = 160u;
 inline constexpr uint32_t ABSENT_RETRY_TICKS = 30u;
 inline constexpr double START_DELAY_SECONDS = 5.0;
 inline constexpr double MAX_TICK_MS = 18.0;
+inline constexpr double MIN_CLASS_AVERAGE_US = 100.0;
 inline constexpr double MAX_CLASS_AVERAGE_US = 5000.0;
 inline constexpr double MIN_TICK_SAVING_US = 1000.0;
 inline constexpr double AVERAGE_WEIGHT = 0.125;
@@ -80,6 +81,7 @@ struct StoredWidget {
 struct ClassEntry {
   double average_us = 0.0;
   uint32_t creations_this_tick = 0u;
+  uint32_t wanted_count = 0u;
   uint32_t target = 0u;
   uint32_t stored_count = 0u;
   uint32_t absent_ticks = 0u;
@@ -408,11 +410,7 @@ inline bool OnGameTick(double previous_tick_ms) {
 
   const auto now = std::chrono::steady_clock::now();
 
-  uint32_t total_target = 0u;
-  for (const auto& entry : state.classes | std::views::values) {
-    total_target += entry.target;
-  }
-  bool targets_changed = false;
+  bool wanted_changed = false;
   for (const auto& path : state.class_order) {
     const auto class_it = state.classes.find(path);
     if (class_it == state.classes.end()) continue;
@@ -422,34 +420,62 @@ inline bool OnGameTick(double previous_tick_ms) {
     }
     const uint32_t count = entry.creations_this_tick;
     entry.creations_this_tick = 0u;
-    if (count == 0u || entry.unpoolable || entry.average_us <= 0.0) continue;
+    if (count == 0u || entry.unpoolable || entry.average_us < MIN_CLASS_AVERAGE_US) continue;
     if (static_cast<double>(count) * entry.average_us < MIN_TICK_SAVING_US) continue;
-    const uint32_t old_target = entry.target;
-    const uint32_t other_targets = total_target - old_target;
-    const uint32_t remaining =
-        other_targets >= MAX_TOTAL_TARGET ? 0u : MAX_TOTAL_TARGET - other_targets;
-    uint32_t wanted = std::max(old_target, std::min(count, MAX_TARGET_PER_CLASS));
-    wanted = std::min({wanted, remaining, MAX_TARGET_PER_CLASS});
-    if (wanted > old_target) {
-      entry.target = wanted;
-      total_target = other_targets + wanted;
-      targets_changed = true;
+    const uint32_t wanted = std::max(entry.wanted_count, std::min(count, MAX_TARGET_PER_CLASS));
+    if (wanted > entry.wanted_count) {
+      entry.wanted_count = wanted;
+      wanted_changed = true;
     }
   }
-  if (targets_changed) {
+  std::vector<std::pair<const std::wstring*, ClassEntry*>> ranked_classes;
+  ranked_classes.reserve(state.class_order.size());
+  for (const auto& path : state.class_order) {
+    const auto class_it = state.classes.find(path);
+    if (class_it != state.classes.end()) {
+      ranked_classes.emplace_back(&class_it->first, &class_it->second);
+    }
+  }
+  std::sort(ranked_classes.begin(), ranked_classes.end(),
+      [](const auto& left, const auto& right) {
+        if (left.second->average_us != right.second->average_us) {
+          return left.second->average_us > right.second->average_us;
+        }
+        return *left.first < *right.first;
+      });
+  uint32_t remaining_target = MAX_TOTAL_TARGET;
+  for (const auto& ranked : ranked_classes) {
+    const uint32_t granted = std::min(ranked.second->wanted_count, remaining_target);
+    remaining_target -= granted;
+    ranked.second->target = granted;
+  }
+  for (std::size_t i = 0u; i < state.stored.size();) {
+    const auto class_it = state.classes.find(state.stored[i].class_path);
+    if (class_it != state.classes.end()
+        && class_it->second.stored_count > class_it->second.target) {
+      if (state.stored[i].kept) {
+        game_objects::Release(state.stored[i].widget);
+      }
+      class_it->second.stored_count -= 1u;
+      state.stored.erase(state.stored.begin() + static_cast<std::ptrdiff_t>(i));
+    } else {
+      ++i;
+    }
+  }
+  if (wanted_changed) {
     std::string content;
     for (const auto& path : state.class_order) {
       const auto class_it = state.classes.find(path);
       if (class_it == state.classes.end()) continue;
       const ClassEntry& entry = class_it->second;
-      if (entry.target == 0u) continue;
+      if (entry.wanted_count == 0u) continue;
       const int utf8_size = WideCharToMultiByte(
           CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0, nullptr, nullptr);
       if (utf8_size <= 0) continue;
       std::string utf8_path(static_cast<std::size_t>(utf8_size), '\0');
       WideCharToMultiByte(CP_UTF8, 0, path.data(), static_cast<int>(path.size()),
                           utf8_path.data(), utf8_size, nullptr, nullptr);
-      content += std::to_string(entry.target);
+      content += std::to_string(entry.wanted_count);
       content.push_back(' ');
       content += std::to_string(static_cast<uint64_t>(std::llround(entry.average_us)));
       content.push_back(' ');
@@ -490,7 +516,7 @@ inline bool OnGameTick(double previous_tick_ms) {
           eligible = entry.target > 0u
                      && !entry.unpoolable
                      && entry.stored_count < entry.target
-                     && entry.average_us > 0.0
+                     && entry.average_us >= MIN_CLASS_AVERAGE_US
                      && entry.average_us <= MAX_CLASS_AVERAGE_US
                      && entry.absent_ticks == 0u;
         }
@@ -636,7 +662,6 @@ inline void OnInitDevice(reshade::api::device* device) {
         renodx::utils::path::GetExecutableBasePath() / L"renodx-fate-extra-menus.txt";
     std::ifstream file(file_path, std::ios::binary);
     if (file) {
-      uint32_t total_target = 0u;
       std::string line;
       while (std::getline(file, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -665,20 +690,18 @@ inline void OnInitDevice(reshade::api::device* device) {
         }
         const std::wstring path = text_line.substr(second + 1u);
         if (parsed_count == 0ul || parsed_count > MAX_TARGET_PER_CLASS) continue;
-        if (!std::isfinite(parsed_average) || parsed_average <= 0.0
+        if (!std::isfinite(parsed_average) || parsed_average < MIN_CLASS_AVERAGE_US
             || parsed_average > 1000000.0) {
           continue;
         }
         if (path.size() <= 6u || path.compare(0u, 6u, L"/Game/") != 0) continue;
         if (state.classes.contains(path)) continue;
-        if (total_target + parsed_count > MAX_TOTAL_TARGET) continue;
         const auto [class_it, inserted] = state.classes.try_emplace(path);
         if (!inserted) continue;
         ClassEntry& entry = class_it->second;
         entry.average_us = parsed_average;
-        entry.target = static_cast<uint32_t>(parsed_count);
+        entry.wanted_count = static_cast<uint32_t>(parsed_count);
         state.class_order.push_back(path);
-        total_target += entry.target;
       }
     }
   }
