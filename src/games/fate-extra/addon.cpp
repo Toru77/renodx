@@ -19,7 +19,10 @@
 #include "./bone_upload.hpp"
 #include "./buffer_updates.hpp"
 #include "./descriptor_tracking.hpp"
+#include "./early_files.hpp"
+#include "./early_menus.hpp"
 #include "./feedback_buffer.hpp"
+#include "./game_tick.hpp"
 #include "./light_interactions.hpp"
 #include "./lighting_textures.hpp"
 #include "./material_updates.hpp"
@@ -257,6 +260,30 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::lighting_textures::state.installed; },
     },
+    new renodx::utils::settings::Setting{
+        .key = "LoadFilesEarly",
+        .binding = &options::load_files_early,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Load Files Early",
+        .section = "Performance",
+        .tooltip = "Loads the files of pop-ups, notifications and menus in the background before they are needed, which shortens the stutter when they appear. Uses more memory.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::early_files::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "BuildMenusEarly",
+        .binding = &options::build_menus_early,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Build Menus Early",
+        .section = "Performance",
+        .tooltip = "Builds slow menu parts, such as the battle buttons, a few at a time before they are needed, which shortens the stutter when the menu appears.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::early_menus::state.installed; },
+    },
 #ifdef FATE_EXTRA_TRACY
     new renodx::utils::settings::Setting{
         .key = "CheckMaterialUpdates",
@@ -446,6 +473,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::slow_work_stats::OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::slow_work_stats::OnDestroyDevice);
 #endif
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_files::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::game_tick::OnInitDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::game_tick::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_menus::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_files::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::create_resource_view>(fate_extra::buffer_updates::OnCreateResourceView);
       reshade::register_event<reshade::addon_event::init_resource_view>(fate_extra::buffer_updates::OnInitResourceView);
       reshade::register_event<reshade::addon_event::destroy_resource>(fate_extra::buffer_updates::OnDestroyResource);
@@ -558,6 +591,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::feedback_buffer::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::object_updates::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::object_updates::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_files::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::game_tick::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::game_tick::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_menus::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_files::OnDestroyDevice);
 #ifdef FATE_EXTRA_TRACY
       reshade::unregister_event<reshade::addon_event::create_pipeline>(fate_extra::profiling::OnCreatePipeline);
       reshade::unregister_event<reshade::addon_event::create_resource>(fate_extra::profiling::OnCreateResource);

@@ -1,0 +1,103 @@
+#pragma once
+
+#include <Windows.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <exception>
+
+#include <include/reshade.hpp>
+
+#include "../../utils/detour.hpp"
+#include "../../utils/log.hpp"
+#include "./early_files.hpp"
+#include "./early_menus.hpp"
+#include "./game_objects.hpp"
+#include "./pattern_scan.hpp"
+
+namespace fate_extra::game_tick {
+
+using EngineTick = void(__fastcall*)(void* engine_loop);
+
+struct State {
+  EngineTick tick = nullptr;
+  reshade::api::device* device = nullptr;
+  bool installed = false;
+  bool scanned = false;
+};
+inline State state;
+
+inline constexpr std::array<int, 39> ENGINE_TICK_PATTERN = {
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55,
+    0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0xF8, 0xFE, 0xFF, 0xFF, 0x48,
+    0x81, 0xEC, 0x08, 0x02, 0x00, 0x00, 0x48, 0x8D, 0x85, 0x60, 0x01, 0x00, 0x00,
+};
+
+inline void __fastcall HookEngineTick(void* engine_loop) {
+  game_objects::game_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
+  const auto start = std::chrono::steady_clock::now();
+  state.tick(engine_loop);
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - start).count();
+  if (!early_menus::OnGameTick(elapsed_ms)) {
+    early_files::OnGameTick(elapsed_ms);
+  }
+}
+
+inline void OnInitDevice(reshade::api::device* device) {
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
+  if (state.installed) return;
+  if (!early_files::state.installed && !early_menus::state.installed) return;
+
+  if (!state.scanned) {
+    state.scanned = true;
+    const auto text = pattern_scan::GetMainModuleText();
+    if (text.status != pattern_scan::MainModuleTextStatus::OK) {
+      renodx::utils::log::w("fate-extra game_tick: main module .text section is unavailable; game tick hook unavailable.");
+      return;
+    }
+    const uint8_t* const tick =
+        pattern_scan::FindUniquePattern(text.begin, text.size, ENGINE_TICK_PATTERN);
+    if (tick == nullptr) {
+      renodx::utils::log::w("fate-extra game_tick: engine tick pattern not found; game tick hook unavailable.");
+      return;
+    }
+    state.tick = reinterpret_cast<EngineTick>(const_cast<uint8_t*>(tick));
+  }
+
+  if (state.tick == nullptr) return;
+  state.device = device;
+  try {
+    const std::array hooks = {
+        renodx::utils::detour::Function(&state.tick, &HookEngineTick),
+    };
+    renodx::utils::detour::Install(hooks);
+    state.installed = true;
+  } catch (const std::exception& error) {
+    state.tick = nullptr;
+    state.device = nullptr;
+    renodx::utils::log::e("fate-extra game_tick: hook installation failed: ", error.what());
+  }
+}
+
+inline void OnDestroyDevice(reshade::api::device* device) {
+  if (device != state.device) return;
+  try {
+    if (state.tick != nullptr) {
+      const std::array hooks = {
+          renodx::utils::detour::Function(&state.tick, &HookEngineTick),
+      };
+      renodx::utils::detour::Uninstall(hooks);
+    }
+  } catch (const std::exception& error) {
+    renodx::utils::log::e("fate-extra game_tick: hook removal failed: ", error.what());
+    return;
+  }
+  // The pattern scan runs once per process, so keep the target for the next device.
+  state.device = nullptr;
+  state.installed = false;
+}
+
+}  // namespace fate_extra::game_tick

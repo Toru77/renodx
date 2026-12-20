@@ -40,6 +40,8 @@ All RVAs in this document are offsets from the base of the current game executab
 | Skip Hidden Skeletons | Game | Render thread and RHI thread (fewer buffer view updates) | Skip Hidden Skeletons, `SkipHiddenSkeletons` | Yes | `skeleton_updates.hpp` |
 | Keep Scene Texture Size | Game | Render thread and RHI thread (no scene texture recreation) | Keep Scene Texture Size, `KeepSceneTextureSize` | Yes | `scene_texture_size.hpp` |
 | Pool Lighting Textures | Game | Render thread | Pool Lighting Textures, `PoolLightingTextures` | Yes; textures created later | `lighting_textures.hpp` |
+| Load Files Early | Game | Game thread | Load Files Early, `LoadFilesEarly` | Yes | `early_files.hpp` |
+| Build Menus Early | Game | Game thread | Build Menus Early, `BuildMenusEarly` | Yes | `early_menus.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
@@ -572,7 +574,7 @@ The dialogue portrait is a scene capture that needs a 1400x1440 scene buffer whi
 
 **Measured effect**
 
-- Not measured yet; baseline numbers only.
+- The user confirmed the portrait stutter is gone.
 - Baseline evidence: a portrait appearing costs about 404 MB and 25 ms of creation (40 to 42 ms frames); a portrait disappearing costs about 275 MB and 20 ms of creation (35 to 36 ms frames).
 
 **Code**
@@ -614,8 +616,9 @@ When pool allocation succeeds, the hook writes the location fields and calls set
 
 **Measured effect**
 
-- Not measured yet; baseline numbers only.
-- Baseline evidence: a battle start frame took 98.4 ms in one capture; 64 volumetric lightmap textures were created on the render thread at about 0.32 ms each (~21 ms total); textures placed in the engine's own pool cost 0.01 to 0.05 ms each.
+- Battle start frame: 98.4 ms to 71.8 ms between two captures.
+- Texture creation: 20.5 ms to 3.6 ms; 69 textures pooled and 0 not pooled.
+- The rest of the frame difference is partly capture load.
 - Limits: helps only when a map with this lighting loads; portraits and render targets are not affected.
 
 **Code**
@@ -624,6 +627,99 @@ When pool allocation succeeds, the hook writes the location fields and calls set
 - Main functions: `HookCreateLayerTextureA`, `HookCreateLayerTextureB`, `HookAllocateTexture`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: layer texture A `0x387F670`; layer texture B `0x387FBA0`; allocate texture `0x2180E30`; pool allocate `0x2180040` (called only); create placed resource `0x21B0620` (called only); reset location `0x21AC440` (called only); set location resource `0x21C1040` (called only)
 - Setting: label `Pool Lighting Textures`, key `PoolLightingTextures`
+
+### Load Files Early
+
+**What the game does**
+
+When a pop-up, notification or menu appears for the first time, the game loads its packages and reads its font files on the game thread, which causes a stutter. In a baseline capture, the tutorial pop-up frame took 45.1 ms, of which about 8.4 ms was loading files and about 3.75 ms was reading a font. Earlier evidence showed the tutorial pop-up frame taking 39.5 ms with about 12 ms waiting for two package loads. Packages are loaded through `LoadPackage`, which uses `RequestLoad` to queue an asynchronous load, and fonts are read through `ReadFile`. The engine's loader object exposes the number of packages being loaded and the percent loaded for a package; the asset registry lists the assets of a folder with their class names.
+
+**What we do**
+
+`early_files.hpp` hooks `LoadPackage` and `ReadFile` and calls the engine's own `RequestLoad` and asset registry through functions found by pattern, using `game_objects.hpp` for object lookup, paths, names and rooting (`Find`, `ObjectPath`, `ObjectName`, `MakeName`, `IsUsable`, `Keep`, `Release`). `game_tick.hpp` hooks the engine tick on the game thread and after the original calls `early_menus::OnGameTick` and, when that did no work, `early_files::OnGameTick`.
+
+Learning: the `LoadPackage` hook always forwards and returns the original result. For outermost calls on the game thread that took at least 0.3 ms, returned a non-null package whose name starts with `/Game/` and whose package flags at `+0x50` do not contain `0x20000` (contains a map), it records the package name cut at the first `.`, at most 500 unique names, roots the package with `Keep` and queues it. The `ReadFile` hook records every successful read of a path ending in `.ufont`, `.ttf` or `.otf` with flags 0. Both lists are stored as `file <package>` and `font <path>` lines in `renodx-fate-extra-files.txt` next to the game executable, appended from `OnGameTick`, and read once at install.
+
+Work per tick, only when the option is on, the previous tick took at most 18 ms, and 5 seconds have passed after the first tick: one package in flight at most, learned packages first, then packages whose class is one of `WidgetBlueprintGeneratedClass`, `WidgetBlueprint`, `BlueprintGeneratedClass` or `Blueprint` from a recursive asset registry query of `/Game/Record/UI/UMG` and `/Game/Record/Event/Blueprint/Task` (unique, at most 1500; the result array is used once and deliberately not freed). An asset already present in memory without the flags `0x400`, `0x1000` or `0x2000` is rooted without loading (up to 8 such per tick). Otherwise a package is requested through `RequestLoad` with an empty delegate when the engine's loader reports no package in flight; when `Find` finds the package and the loader percent is negative the asset is rooted. A load is given up after 600 ticks. Before rooting, the package flags are checked again so nothing from a map package is kept. The asset name uses the package's last path part (`<package>.X_C`, then `<package>.X`). Memory limit: if private process memory from `GetProcessMemoryInfo` has grown more than 512 MB since the first request, checked at most every 16 packages, requesting stops until process exit and one line is logged. Fonts: at most one per tick, only if not read this session, read through the original `ReadFile` into an own array; held fonts are limited to 64 MB and handed to the game's `ReadFile` when the same path is requested with flags 0 and a null destination array. When all work is done, one line logs packages loaded, already present, skipped, memory growth and seconds taken. Turning the option off releases everything the addon rooted itself and forgets held state so turning it on starts again; held fonts may stay.
+
+**Why it is safe**
+
+- Every hook forwards unchanged arguments and returns the original result. Engine calls happen on the game thread. Learning only roots the returned package; requests use the engine's own `RequestLoad` with its own loader and an empty delegate, and the asset registry query is read-only.
+- Packages from maps are never retained: the package flag `0x20000` is checked before keeping, both when learned and when loading. Objects with the flags `0x400`, `0x1000` or `0x2000` are not treated as already present.
+- Tick work is limited to one package request and at most one font per tick, runs only when the previous tick took at most 18 ms and 5 seconds after the first tick, and stops requesting after 512 MB of private memory growth. The asset registry array is one small deliberate leak.
+- Fonts are only handed over when the game asks for the same path with flags 0 and a null destination array; otherwise the original runs. Held font data is limited to 64 MB.
+- On device destroy the hooks are removed and no engine calls are made. The list file is read at install and written from `OnGameTick`, never inside a hook.
+
+**When it steps aside**
+
+- Option off: hooks forward only, the next tick releases stored packages and clears state so enabling again starts fresh; held fonts may stay.
+- Previous tick longer than 18 ms, or within 5 seconds of the first tick: no new work this tick.
+- Loader reports a package already loading: no new request. A package load running more than 600 ticks: given up.
+- Private memory growth over 512 MB: requesting stops until process exit, with one log line.
+- Main module `.text` unavailable, `LoadPackage`, `RequestLoad` or `game_objects` patterns missing: one warning, nothing installed. Asset registry or `ReadFile` pattern missing: one warning, only that part is left out.
+- Non-D3D12 device or failed detour install: nothing installed.
+- List file write fails: one warning.
+
+**Measured effect**
+
+- Not measured yet; baseline numbers only.
+- Baseline evidence: tutorial pop-up frame 45.1 ms, of which about 8.4 ms loading files and about 3.75 ms reading a font; earlier tutorial pop-up frame 39.5 ms with about 12 ms waiting for two package loads.
+- Limits: creating the pop-up, its text layout and scripts remain; the first use of a menu that was never seen is not helped; more memory is used. A second launch benefits from the learned list.
+
+**Code**
+
+- Files: `src/games/fate-extra/early_files.hpp`, `src/games/fate-extra/game_objects.hpp`, `src/games/fate-extra/game_tick.hpp`, registration in `src/games/fate-extra/addon.cpp`
+- Main functions: `HookLoadPackage`, `HookReadFile`, `OnGameTick`, `OnInitDevice`, `OnDestroyDevice`; `game_objects::Initialize`, `Find`, `ObjectName`, `ObjectPath`, `MakeName`, `IsUsable`, `Keep`, `Release`
+- Target RVAs: LoadPackage `0x1E96470`; RequestLoad `0x1D3DF10`; asset registry `0x3265580` (queried only); ReadFile `0x1C74270`; engine tick `0x881BC0`; game objects name entry `0x1CAE090`, MakeName `0x1CA7DD0`, Find `0x1EA15C0`, object table `0x1EAEB10`
+- Setting: label `Load Files Early`, key `LoadFilesEarly`
+
+### Build Menus Early
+
+**What the game does**
+
+When a menu is created, `CreateMenu` creates the widget object, sets its player and calls the widget's `Initialize`. `Initialize` builds the child widgets, and only when the player is valid it also runs the first-time script event, for children first and then the widget itself. In a baseline capture, the battle menu frame took 52.9 ms, of which creating 21 command buttons took about 15.6 ms.
+
+**What we do**
+
+`early_menus.hpp` hooks `CreateMenu`. It learns per class from outermost game-thread calls to the original whose `ObjectPath` starts with `/Game/`: the moving average cost and the number of creations per tick, pool hand-overs included. On the first creation of a class it checks that the result and every nested user widget has the `Initialize` virtual at `+0x2D0` equal to the `Initialize` address; if not, the class is never pooled for this session. At tick end, when creations this tick times average cost is at least 1 ms, the class target becomes the maximum of its old target and the count, at most 32 per class and 96 over all classes. New or raised targets are written as `<count> <average in microseconds> <class path>` lines to `renodx-fate-extra-menus.txt` next to the executable; the file is read once at install and its ranges are validated.
+
+Building runs from `OnGameTick` with the option on, after a 5 second delay, only when the previous tick took at most 18 ms, and builds at most one widget per tick in round robin over classes below their target. The class is found with `game_objects::Find` and never loaded here; while absent it is retried only every 30 ticks. The outer is `/Engine/Transient`, and the original `CreateMenu` is called with no player and name 0, so `Initialize` builds the children without running scripts. The result is checked as plain and rooted with `Keep`; classes with an average cost over 5 ms are skipped for building. A null or non-plain result gives up on the class.
+
+At hand-over, when the game calls `CreateMenu` with a non-null outer, name 0 and the class of a stored usable widget, the hook takes the widget out of the store before any game call, renames it to the requested outer with flags `0x35` (no redirector, no dirty flag, no loader reset), sets its player from the controller through `MakePlayer` and `SetPlayer` when the controller is non-null, walks up the outer chain to the first parent user widget and copies its player context with `SetPlayer`, then runs the skipped first-time events children first (walking the widget tree and nested user widgets) and calls each widget's virtual `+0x310` when its player is valid. Finally it releases the root flag only if `Keep` had set it and returns the widget. Children are collected into a local vector before recursing so scripts cannot disturb the walk; no reference into the store is kept across script execution because scripts can create more menus. If `Rename` fails, the widget is released and dropped and the original `CreateMenu` runs. Turning the option off releases every stored widget on the next tick and clears the store; the hook then forwards everything. On device destroy the hook is removed and no game functions are called.
+
+The Tracy build keeps the `Create menu` zone (class name) in the hook, adds a `Build menu early` zone with the class name, and plots the running totals `Menus built early` and `Menus taken`.
+
+**Why it is safe**
+
+- Building uses the original `CreateMenu` with the transient package as outer and no player, so the engine builds the same widgets but first-time scripts do not run because the player is invalid. At hand-over only the events skipped that way are run.
+- A class is pooled only when its first result and every nested user widget use the stock `Initialize` virtual, and every built widget passes the same check again. Hand-over only happens for a stored usable widget of the exact requested class with an outer present and name 0.
+- The stored widget is removed from the store before the first game call, and no container reference is kept across script execution because scripts can create more menus. Child lists are copied before recursion.
+- Stored widgets are rooted with `Keep` and the root flag is cleared only when the addon set it. A failed rename releases the addon's root flag and falls back to the original call. Turning the option off releases all stored widgets on the next tick.
+- Work is limited to one widget per tick after a 5 second delay and only on quiet ticks. Targets are bounded to 32 per class and 96 in total; classes with an average over 5 ms are not built.
+- Limits: the first use of a menu that was never seen is not helped; more memory is used; only classes whose `ObjectPath` starts with `/Game/` are learned.
+
+**When it steps aside**
+
+- Option off: the hook forwards every call; the next tick releases stored widgets and clears the store.
+- Not the game thread: the hook forwards only.
+- Previous tick longer than 18 ms, or within 5 seconds of the first tick: no widget is built this tick.
+- Class not found: marked absent and retried after 30 ticks; no widget built this tick. `/Engine/Transient` not found: no widget built this tick.
+- Average over 5 ms, target reached, or class marked unpoolable after a null or non-plain result: skipped.
+- Rename fails: the widget is released and the original call runs.
+- Main module `.text` unavailable, any required pattern missing, `game_objects` unavailable, non-D3D12 device or failed detour install: one warning or error, nothing installed. On device destroy the hook is removed and pattern targets are kept for the next device.
+
+**Measured effect**
+
+- Not measured yet; baseline numbers only.
+- Baseline evidence: battle menu frame 52.9 ms, of which 21 command buttons took about 15.6 ms.
+- Limits: the first use of a menu that was never seen is not helped; more memory is used. A second launch benefits from the learned target list.
+
+**Code**
+
+- Files: `src/games/fate-extra/early_menus.hpp`, `src/games/fate-extra/game_objects.hpp`, `src/games/fate-extra/game_tick.hpp`, `src/games/fate-extra/slow_work_stats.hpp`, registration in `src/games/fate-extra/addon.cpp`
+- Main functions: `HookCreateMenu`, `IsPlainWidget`, `RunFirstTimeEvents`, `OnGameTick`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: CreateMenu `0x31360C0`; Initialize `0x314F870` (address only, never called by us); UserWidget class getter call site `0x3137A40`; SetPlayer `0x3181740`; MakePlayer `0x36D9E70`; IsPlayerValid `0x36E9580`; ForEachChild `0x31412D0`; Rename `0x1E50A90`
+- Setting: label `Build Menus Early`, key `BuildMenusEarly`
 
 ## Addon optimizations
 
@@ -859,6 +955,8 @@ Keep the relevant check on during a correctness pass through NPCs, area changes,
 | Skip Hidden Skeletons | No new plot. Use `Bone copies` (and `Bones copied`) and `Buffer view updates` / `Buffer view updates fast`; `Check Buffer Updates` should stay at 0 failures | `Buffer view updates check failed` = 0 if that check is on | Characters near and far, quick camera turns toward NPCs that were behind, shadows of characters outside the view, cutscene, area change, quit. Expected from the engine code: when a character is drawn again after skipped updates, its motion vectors can lack the animation part for one frame. |
 | Keep Scene Texture Size | No new plot. Existing `CreateResource` zones and Hitch messages show the result | No check counter | Portraits appear and disappear several times with the toggle on, then off/on, resolution and upscaler quality change, frame generation, cutscene, area change, menu, quit. Expected: no `CreateResource` burst after the first portrait. The first portrait of a session still stutters once, and so does a later larger size; textures stay large after lowering the render scale or resolution until the option is turned off or the game restarts; turning it off live causes one more resize. |
 | Pool Lighting Textures | Plots `Lighting textures pooled`, `Lighting textures not pooled`; no check toggle | No check counter | Lighting on characters looks the same with the toggle on and off after reloading the area. Test one tutorial pop-up, two battles including the way back to the map, an area change, and quit. Expected: `Lighting textures pooled` about 64 at battle start. Limits: helps only when a map with this lighting loads; portraits and render targets are not affected. |
+| Load Files Early | Plot `Files loaded early` (running total); Tracy zone `Load file early`; no check toggle | No check counter | Start, wait on the map for about a minute, trigger several pop-ups and notifications, two battles in a row including using the buttons, return, change area, toggle both off and on, quit; then a second launch because the learned lists help from then on. Check ReShade.log for folder counts and memory. Limits: creating the pop-up, its text layout and scripts remain; more memory. |
+| Build Menus Early | Plots `Menus built early`, `Menus taken` (running totals); Tracy zones `Build menu early` and `Create menu`; no check toggle | No check counter | Same run: menu buttons appear and work, scripts and player context are right, no crash on menu open/close, area change, toggle off and on, and quit. Limits: first use of a menu never seen is not helped; more memory. |
 | Local descriptor tracking | No dedicated plot or check toggle; watch translation-worker lock time and RHI waits in Tracy | No check counter | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot or check toggle; watch translation-worker time in Tracy | No check counter | Same image with all upscaling modes; no visual change expected. |
 | Keep buffer views out of resource view tracking | No dedicated plot or check toggle; watch RHI thread time in Tracy | No check counter | Same image with DLSS/FSR upscaling and frame generation; no visual change expected. |
