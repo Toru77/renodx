@@ -43,6 +43,7 @@ inline float split_object_setup = 1.f;
 inline float spread_loading = 1.f;
 inline float delay_battle_start = 1.f;
 inline float batch_lighting_updates = 1.f;
+inline float create_textures_early = 1.f;
 inline float load_files_early = 1.f;
 inline float build_menus_early = 1.f;
 #ifdef FATE_EXTRA_TRACY

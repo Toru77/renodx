@@ -3,6 +3,7 @@
 #include <Windows.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -34,6 +35,7 @@ struct State {
   const uint8_t* hide_map_return = nullptr;
   reshade::api::device* device = nullptr;
   bool installed = false;
+  std::atomic<uint32_t> battle_starts{0};
   DWORD thread_id = 0u;
   int32_t start_battle_depth = 0;
   uint8_t* pending_world = nullptr;
@@ -110,6 +112,7 @@ inline void RunRebuild(uint8_t* world) {
 }
 
 inline void* __fastcall HookStartBattle(void* instance, void* argument) {
+  ++state.battle_starts;
   if (options::batch_lighting_updates == 0.f) {
     return state.start_battle(instance, argument);
   }

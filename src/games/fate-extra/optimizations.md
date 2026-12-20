@@ -44,6 +44,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Spread Battle Loading | Game | Game thread and render thread (spreads heavy battle start and area load steps over frames) | Spread Battle Loading, `SpreadBattleLoading` | Yes | `spread_loading.hpp` |
 | Delay Battle Start | Game | Game thread (defers the 8.6 ms battle-start callback by one frame) | Delay Battle Start, `DelayBattleStart` | Yes | `delay_battle_start.hpp` |
 | Batch Lighting Updates | Game | Game thread and render thread (skips a repeated lighting rebuild and batches object updates) | Batch Lighting Updates, `BatchLightingUpdates` | Yes | `lighting_updates.hpp` |
+| Create Textures Early | Game | Render thread | Create Textures Early, `CreateTexturesEarly` | Yes | `early_textures.hpp` |
 | Load Files Early | Game | Game thread | Load Files Early, `LoadFilesEarly` | Yes | `early_files.hpp` |
 | Build Menus Early | Game | Game thread | Build Menus Early, `BuildMenusEarly` | Yes | `early_menus.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
@@ -781,7 +782,7 @@ At a battle start, the script calls `HideActorAndVisibleLevel` for the old map a
 
 `lighting_updates.hpp` finds `RebuildLighting`, `UpdateScene`, `StartBattle` and two call-site patterns by unique byte patterns. It checks that the `E8` at HideMap match `+0x0B` targets `RebuildLighting` with allowed return address `match + 0x10`, and that the `E8` at the single-component rebuild match `+0x1E` targets `UpdateScene`. It installs detours for `RebuildLighting`, `UpdateScene` and `StartBattle`.
 
-`RebuildLighting` depends only on the current state of the world, so of several calls in a row only the last one matters. In the `StartBattle` hook, when the option is on, the hook stores the thread id, increments the start depth, calls the original and passes its return value through. After the depth returns to 0, it runs any pending world rebuild and clears the pending world (no Show call replaced it).
+`RebuildLighting` depends only on the current state of the world, so of several calls in a row only the last one matters. The `StartBattle` hook first increments an atomic `battle_starts` counter before the option check; the counter is never reset, and Create Textures Early reads it to know when a battle starts. When the option is on, the hook stores the thread id, increments the start depth, calls the original and passes its return value through. After the depth returns to 0, it runs any pending world rebuild and clears the pending world (no Show call replaced it).
 
 In the `RebuildLighting` hook, when the option is on, the call is on the same thread as `StartBattle`, the start depth is above 0 and the return address is the HideMap one, the rebuild is deferred: `pending_world` is set to the world and the original is not called. If `pending_world` was set to another world, that world is rebuilt first. Otherwise, if `pending_world` is the same world, it is cleared and the hook logs the skipped rebuild because this call does the same work with the newer state, then `RunRebuild` runs the original. A pending rebuild replaced by another pending one is logged the same way.
 
@@ -810,7 +811,7 @@ The release log has lines for skipped rebuilds and for each batch with the numbe
 
 **Measured effect**
 
-- Not measured yet.
+- Fate29: worst battle start frame 44.3 -> 36.7 ms, next frame 23.4 -> 22.1 ms; object update work about 9 -> 2.3 ms; one rebuild skipped; 1882 + 1620 updates sent as one each; no visual error seen.
 - Baseline: 44.3 ms worst battle start frame in fate28; 282 + 157 single object updates per battle start; one batch of 155 objects took 0.53 ms.
 - Expected: about 34 ms.
 
@@ -820,6 +821,56 @@ The release log has lines for skipped rebuilds and for each batch with the numbe
 - Main functions: `HookStartBattle`, `HookRebuildLighting`, `HookUpdateScene`, `RunRebuild`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: `RebuildLighting` `0x36eb0f0`; `UpdateScene` `0x34ceae0`; `StartBattle` `0x17c42e0`; `HideMap` `0x17bcd20` with the `RebuildLighting` call at `0x17bce7d` (return address `0x17bce82`)
 - Setting: label `Batch Lighting Updates`, key `BatchLightingUpdates`
+
+### Create Textures Early
+
+**What the game does**
+
+At a battle start the render thread creates 18 render targets of 0.25-0.55 ms each: 4 in the two frames before, 10 in the worst frame (~4.1 ms) and 7 in the next one (~2.8 ms). They come from the engine's render target pool, which frees unused targets, so every battle creates them again. `FindFreeElementInternal` returns a free pool element with the same description or creates a new one and appends it; `TickPoolElements` runs once per frame on the render thread and frees old free elements. A pool element has a reference count: 1 when only the pool holds it (free), more while a user holds it. Its description is 0x38 bytes, and the pool keeps element pointers, a count and its total size in KB.
+
+**What we do**
+
+`early_textures.hpp` installs only when Batch Lighting Updates installed. It finds `FindFreeElementInternal` and `TickPoolElements` by unique byte patterns, checks that a call site to `FindFreeElementInternal` resolves to it, that the search loop pattern starts at `FindFreeElementInternal + 0x100` and that the element release pattern is present, and installs detours for both functions. All state is render thread only, with no locks; the thread id and pool pointer are stored in the `TickPoolElements` hook, and `FindFreeElementInternal` on another thread, on another pool or before the first tick calls only the original.
+
+The `TickPoolElements` hook calls the original, stores the thread id and pool, increments a tick counter and keeps an average frame interval, leaving out intervals over 100 ms. When the `battle_starts` counter from Batch Lighting Updates changes and no window is open, it opens a 60-tick learning window. In `FindFreeElementInternal`, when the option is on and a description is not transient, the hook checks whether a held texture has the same key and the pool has no free element with that key. If so, it removes the held texture from the reserve and releases our reference through the element's release virtual; the original then finds and returns that texture. The hook reads the pool count before and after the original call to see whether a texture was created, and records a demand for each handed-over or created texture: its description, key, size in KB and tick, at most 256 demands, oldest dropped first. Sizes are read from the created element's size virtual and rounded up to KB; textures over 16384 KB are not recorded. The common path allocates nothing, logs nothing and takes no lock.
+
+At window end, the demands from 10 ticks before the window opened until then form the battle's set. Per key, a known entry raises `wanted` to the count (at most 8) and clears `missed` when the count is greater or equal; a smaller count (including 0) increments `missed`, and at 5 sets `wanted` to the count, clears `missed` and erases the entry when `wanted` is 0. New keys are added while there are fewer than 48 entries and the description passes validation. Held textures with no entry or more held than `wanted` are released through the element's release virtual. The list is marked changed and the window logs the numbers of textures ready in time, created late and learned. Outside a window, demands older than 10 ticks are dropped.
+
+When the option is on, no window is open, at least 3 seconds have passed since the last battle start, at least 300 ticks since installation and 10 ticks since the last piece, and the frame interval is at most 1.2 times the average, the hook does at most one piece of work: writes the list file if it changed, or creates one missing texture whose size fits the 65536 KB limit. Creating a texture finds the pool's free elements with that key, adds a temporary reference to each through the element's add-reference virtual so the original cannot return them, calls the original through the detour trampoline with a local 16-byte aligned copy of the description and the static name `EarlyTexture`, releases the temporary references, and checks the result: not null, reference count 2, snapshot 0 and matching key. If the check passes it keeps the returned reference; if not, it releases the element, logs one warning and disables the feature until restart, releasing everything held. When nothing is missing, it logs the held count, held size in MB and pool size in MB once per fill.
+
+The learned list is stored in `renodx-fate-extra-textures.txt` next to the executable. The first line is `v1`; each entry line holds `wanted`, `missed`, `size_kb`, the description bytes `0x08..0x36` in hex and the FNV-1a 32 hash of the text before it in hex. The file is read once at install; a different first line makes it ignored, lines with a wrong hash or numbers or a description outside the valid ranges are skipped, and the same validation is applied when learning.
+
+In Tracy builds, a `Create texture early` zone with text `WxHxD format F, K KB` surrounds the create step, and each handover sends the message `Early texture used`. The release log has lines for the battle set summary and the ready fill, at most 20 lines per process.
+
+**Why it is safe**
+
+- The texture is created by the game's own function from the game's own description, in the same pool, on the same thread. Handing it over leaves it in the state of any free pool texture, which the game uses all the time.
+- A held texture is only handed over when nothing else free has the same key; our reference is an ordinary pool reference and is released once, on the same render thread, so the pool's reference count stays correct.
+- The texture is never used before handover, so its contents are the same as a newly created one. Other addons see texture creation events as usual.
+- The hook calls the original through the detour trampoline, including from the create step, so it never re-enters itself. The game's debug name pointer is never kept; descriptions in entries and demands have the name field cleared, and creation uses a static name.
+- Work is limited to one piece every 10 ticks on quiet frames, held memory to 64 MB, entries to 48 with 1..8 wanted each, and demands to 256. Only textures with valid descriptions are learned and created.
+- Limits: the first battle is not helped; about 20 MB more video memory is used; other resolution settings are learned again.
+
+**When it steps aside**
+
+- Option off: TickPoolElements releases everything held, clears demands and the window and returns after the original; FindFreeElementInternal calls only the original.
+- Not on the render thread that ran TickPoolElements, another pool, null description, transient flag bit set, or feature disabled: FindFreeElementInternal calls only the original.
+- Main module `.text` unavailable, any of the five patterns missing, or a call-site or offset check failing: one warning, nothing installed.
+- Non-D3D12 device, Batch Lighting Updates not installed, or failed detour install: nothing installed. Device destroy removes both hooks, forgets the held pointers without releasing them, resets the runtime state and keeps the learned entries.
+
+**Measured effect**
+
+- Not measured yet.
+- Baseline: fate29 36.7 ms worst battle start frame and 22.1 ms next.
+- Expected: 2-4 ms less in the worst frame and 2-3 ms less in the next.
+- Limits: needs one battle to learn; about 20 MB more video memory (limit 64 MB); other resolution settings are learned again.
+
+**Code**
+
+- File: `src/games/fate-extra/early_textures.hpp`
+- Main functions: `HookFindTarget`, `HookTickPool`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `FindTarget` `0x2e99db0`; `TickPool` `0x2ea57f0`
+- Setting: label `Create Textures Early`, key `CreateTexturesEarly`
 
 ### Load Files Early
 
@@ -1155,6 +1206,7 @@ Keep the relevant check on during a correctness pass through NPCs, area changes,
 | Spread Battle Loading | Tracy zones `Capture sky` and `Show map part` with text; Tracy messages `Sky capture delayed` and `Map part delayed`; release log lines for delayed steps; no check toggle | No check counter | Battles (camera, characters, lighting, map), return, area changes, loading a save, toggle off and on, capture. Check the log lines and zones; fate27: the 73.3 ms frame became 46, 24 and 16 ms. A map or sky light can appear up to a few frames later. |
 | Delay Battle Start | Tracy zone `Finish character load` with text `delayed 0/1`; Tracy message `Battle start delayed`; release log lines for the delay and its run time; no check toggle | No check counter | Several battles, watch the last character at the start, toggle off and on, capture. Expected: the last character can exist for one frame before the battle sets it up. |
 | Batch Lighting Updates | Tracy zone `Rebuild lighting` with text `N updates batched`; Tracy message `Lighting rebuild skipped`; release log lines for skipped rebuilds and batched update counts; no check toggle | No check counter | Battle start and return, lighting and objects of both maps, characters' lighting, toggle off and on, area change, capture. |
+| Create Textures Early | Tracy zone `Create texture early` with text `WxHxD format F, K KB`; Tracy message `Early texture used`; release log lines for the battle set summary and ready fill; no check toggle | No check counter | One battle to learn, then restart or go back to the map, then a second battle in a capture; battle fog, shadows, reflections; toggle off and on. Limits: the first battle is not helped; about 20 MB more video memory (limit 64 MB); other resolution settings are learned again. |
 | Load Files Early | Plot `Files loaded early` (running total); Tracy zone `Load file early`; no check toggle | No check counter | Start, wait on the map for about a minute, trigger several pop-ups and notifications, two battles in a row including using the buttons, return, change area, toggle both off and on, quit; then a second launch because the learned lists help from then on. Check ReShade.log for folder counts and memory numbers, including video memory usage and budget. Limits: creating the pop-up, its text layout and scripts remain; more memory. |
 | Build Menus Early | Plots `Menus built early`, `Menus taken` (running totals); Tracy zones `Build menu early` and `Create menu`; no check toggle | No check counter | Same run: menu buttons appear and work, scripts and player context are right, no crash on menu open/close, area change, toggle off and on, and quit. Limits: first use of a menu never seen is not helped; more memory. |
 | Local descriptor tracking | No dedicated plot or check toggle; watch translation-worker lock time and RHI waits in Tracy | No check counter | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
