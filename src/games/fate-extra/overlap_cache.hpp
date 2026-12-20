@@ -91,10 +91,10 @@ inline void __fastcall HookGetOverlappingActors(uint8_t* component, Array* out, 
   const auto* const elements = static_cast<const uint8_t*>(overlap_data);
   for (int32_t i = 0; i < count; ++i) {
     const uint8_t* const element = elements + static_cast<std::size_t>(i) * 0x8Cu + 0x74u;
-    for (std::size_t byte = 0u; byte < 8u; ++byte) {
-      hash ^= element[byte];
-      hash *= 1099511628211ULL;
-    }
+    uint64_t value = 0u;
+    std::memcpy(&value, element, sizeof(value));
+    hash ^= value;
+    hash *= 1099511628211ULL;
   }
   const Fingerprint fingerprint = {
       .component = component,
