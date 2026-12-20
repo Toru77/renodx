@@ -590,6 +590,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::settings::default_open_sections = {"Upscaling", "Frame Generation", "Setup", "About"};
 #endif
       renodx::utils::state::use_snapshot = true;
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
 #ifdef FATE_EXTRA_TRACY
       reshade::register_event<reshade::addon_event::create_pipeline>(fate_extra::profiling::OnCreatePipeline);
       reshade::register_event<reshade::addon_event::create_resource>(fate_extra::profiling::OnCreateResource);
@@ -660,7 +661,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::render_thread_stop::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::scene_texture_size::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::overlap_cache::OnInitDevice);
-      reshade::register_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::scene_texture_early::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::upload_pages::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::skeleton_updates::OnInitDevice);
@@ -737,7 +737,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::render_thread_stop::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::scene_texture_size::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::overlap_cache::OnInitDevice);
-      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::scene_texture_early::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::upload_pages::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::skeleton_updates::OnInitDevice);
@@ -808,6 +807,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::game_tick::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_menus::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_files::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
 #ifdef FATE_EXTRA_TRACY
       reshade::unregister_event<reshade::addon_event::create_pipeline>(fate_extra::profiling::OnCreatePipeline);
       reshade::unregister_event<reshade::addon_event::create_resource>(fate_extra::profiling::OnCreateResource);
