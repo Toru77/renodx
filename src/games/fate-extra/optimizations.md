@@ -1,0 +1,780 @@
+# Fate/EXTRA Record performance optimizations
+
+This addon targets Fate/EXTRA Record (Unreal Engine 4.27.2, D3D12). The frame is CPU-bound. The GPU is busy for about 6.4 ms per frame, while the render thread and the RHI work together determine the frame time.
+
+The main threads and work queues are:
+
+- **Game thread**: runs game logic and ticks the engine. In the baseline trace it ran for 11.4 ms per frame and waited 7.8 ms in `FFrameEndSync` at the end of the frame.
+- **Render thread**: builds the scene and records render work. It also queues object transform updates and waits for RHI fences and asynchronous jobs. In the baseline trace it was the critical path: 15.03 ms running plus 4.31 ms waiting. It can run a frame ahead of the RHI thread.
+- **RHI thread**: translates submitted work and executes D3D12 command lists. Present also runs on this thread. It was busy for 97% of the render-thread stalls in the first trace.
+- **Command translation workers**: parallel task workers that translate command lists for the RHI thread. The RHI thread waits for them. In a later trace they spent about 25 ms per frame in total, about 7 ms of it acquiring shared locks.
+
+Because the render thread can run ahead, removing work from the render thread does not shorten a frame unless the render thread was the slowest part. It often just spends longer waiting for the RHI thread or for an asynchronous job. Work removed from one wait can also reappear in another: after the render target wait and the render thread stop were reduced, the RHI chain and the command translation workers became the limit, and buffer view updates on the RHI thread set the frame time. Read every change below together with the thread it helps.
+
+With all optimizations on, the game thread is the limit in many frames when standing near the NPCs. Further savings there have to come from the game thread.
+
+All RVAs in this document are offsets from the base of the current game executable and apply only to that executable. Code finds functions by byte pattern, not by RVA. RVAs are given for reference. Where an RVA was not recorded, the section says so.
+
+## Shared rules
+
+- **Game optimizations** each have one toggle in the `Performance` settings section. Each is on by default and hidden when its hooks are not installed. Turning one off restores the original behaviour live: the original function runs through the detour trampoline, or the original engine setting value is restored. The exception is Large Upload Pool: it only affects pools created later, and it needs a game restart for the full effect.
+- **Addon optimizations** have no toggle. They remove work done by this addon itself and stay on.
+- **Targets**: game functions are found by unique byte patterns in the main module's `.text` section, followed by extra checks: target addresses must be inside `.text`, target functions must start with expected bytes, and call-site displacements must resolve to the expected functions. A mismatch logs one warning, installs nothing for that optimization, and the game runs unmodified. If detour installation throws, an error is logged and the hooks are cleared. Two changes have an optional sub-part: for the render target tidy-up wait and for the cached light spheres, a mismatch in the sub-part logs a warning and installs the main part without that sub-part. The patterns and prefix checks do not validate field offsets. Structure field offsets in all files, and the material instance vtable at `module base + 0x5222C40` in `material_updates.hpp`, are fixed values for the current executable. After a game update the offsets must be checked again even if all patterns still match. A wrong vtable value only means that material results are never reused.
+- **Lifetime**: the scan runs once per process. Detour hooks are installed at `init_device` and removed at `destroy_device`. ReShade event handlers are registered at addon attach and unregistered at detach. Targets are kept across device recreation.
+- **Scope**: only files in `src/games/fate-extra/` are changed. Shared `src/utils` and `src/mods` code is not changed. The separate `renodx-ue-extended` addon is not changed, hooked or patched, and its behaviour must stay the same.
+- **Measurement**: profiling plots, counters and check toggles exist only in builds with `FATE_EXTRA_TRACY` defined. Release builds contain none of them.
+
+## Summary
+
+| Optimization | Game or addon | Thread it helps | Toggle label and config key | Applies live | File |
+| --- | --- | --- | --- | --- | --- |
+| Fast Bone Upload | Game | Render thread | Fast Bone Upload, `FastBoneUpload` | Yes | `bone_upload.hpp` |
+| Skip Render Target Wait | Game | Render thread | Skip Render Target Wait, `SkipRenderTargetWait` | Yes | `render_target_wait.hpp` |
+| Fast Light Interactions | Game | Task pool (light job) and render thread wait | Fast Light Interactions, `FastLightInteractions` | Yes | `light_interactions.hpp` |
+| Fast Material Updates | Game | Render thread | Fast Material Updates, `FastMaterialUpdates` | Yes | `material_updates.hpp` |
+| Fast Buffer Updates | Game | RHI thread | Fast Buffer Updates, `FastBufferUpdates` | Yes | `buffer_updates.hpp` |
+| Skip Unchanged Objects | Game | Render thread | Skip Unchanged Objects, `SkipUnchangedObjects` | Yes | `object_updates.hpp` |
+| Reuse Feedback Buffer | Game | Render thread | Reuse Feedback Buffer, `ReuseFeedbackBuffer` | Yes | `feedback_buffer.hpp` |
+| Skip Render Thread Stop | Game | Render thread (wait for RHI) | Skip Render Thread Stop, `SkipRenderThreadStop` | Yes | `render_thread_stop.hpp` |
+| Large Upload Pool | Game | RHI thread (through buffer view updates) | Large Upload Pool, `LargeUploadPool` | New pools only; restart for full effect | `upload_pool.hpp` |
+| Skip Hidden Skeletons | Game | Render thread and RHI thread (fewer buffer view updates) | Skip Hidden Skeletons, `SkipHiddenSkeletons` | Yes | `skeleton_updates.hpp` |
+| Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
+| Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
+| Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
+| No Streamline frame generation work while off | Addon | RHI thread (Present) and Streamline worker thread | None | Always on; startup setting decides | `streamline.hpp` |
+| No vertex and index buffer tracking | Addon | Command translation workers | None | Always on | `addon.cpp` |
+
+## Game optimizations
+
+### Fast Bone Upload
+
+**What the game does**
+
+Skeletal meshes upload transformed bone matrices to a GPU upload buffer for skinning. The skin vertex factory's `UpdateBoneData` calls the ISPC-compiled `UpdateBoneData_CopyBones` (ISPC is an ahead-of-time SIMD compiler; the game has several SIMD variants behind one dispatcher). For each bone it reads a 4x4 float matrix `reference_to_local + 16 * bone_map[i]`, transposes it to three rows of 4 floats, 12 floats per bone, and writes them to `bones + 12 * i`. It ends each bone with masked stores (`vmaskmovps`) into write-combined upload memory. Write-combined memory is CPU-writable GPU upload memory where full, ordered stores combine efficiently and partial or masked stores are slow.
+
+The copy cost 3.43 ms per frame in the baseline trace. About 22,000 bones are uploaded per frame in 570 to 850 upload pieces. Running the game's own copy code in a benchmark took 117 ns per bone on write-combined memory.
+
+**What we do**
+
+`bone_upload.hpp` hooks the dispatcher `UpdateBoneData_CopyBones`, so every SIMD target is replaced. For each bone up to `count`, the hook loads the four matrix rows with `_mm_loadu_ps`, transposes with `_MM_TRANSPOSE4_PS`, and writes the first three rows with three `_mm_storeu_ps` calls in ascending address order. It uses no masked stores and never reads the destination. For `count <= 0` it writes nothing.
+
+The hook is resolved from a unique call site in `UpdateBoneData` (the dispatcher bytes are not unique), and the resolved target must be inside `.text` and start with the expected function prologue.
+
+**Why it is safe**
+
+The writes cover the same 12 floats per bone as the original, in the same order and with the same values. The output is byte-identical, as verified by the benchmark. Unaligned loads are used, the destination is never read, and the bone order is unchanged. The only difference is the store instruction sequence.
+
+**When it steps aside**
+
+- The option is off: the original dispatcher runs through the trampoline.
+- The device is not D3D12: nothing is installed and the setting stays hidden.
+- The call-site pattern or target check fails: one warning, no hook, the game runs the original function.
+- Detour installation throws: one error, the hook state is cleared.
+
+**Measured effect**
+
+- The original copy cost 3.43 ms per frame.
+- The game's own code benchmark ran at 117 ns per bone with masked stores on write-combined memory and 1.8 ns per bone with plain SSE stores, with byte-identical output.
+- The standalone frame-time change in the game is not measured separately.
+
+**Code**
+
+- File: `src/games/fate-extra/bone_upload.hpp`
+- Main functions: `HookCopyBones`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVA: `0x4FD870` (`UpdateBoneData_CopyBones` dispatcher; resolved from its caller `UpdateBoneData` at `0x3651F50`)
+
+### Skip Render Target Wait
+
+**What the game does**
+
+The engine's render target pool reuses render targets. `TransitionTargetsWritable(pool, command_list)` first calls `WaitForTransitionFence(pool)`, which blocks the render thread until the RHI thread has passed the previous fence, and then releases the targets in the pool's deferred delete array. The wait exists only so those targets outlive the GPU transitions that still name them. The pool stores its target array at offsets `+0x30` (data pointer), `+0x38` (count), `+0x3C` (capacity), and its `FGraphEvent` fence pointer at `+0x58`. A fence is complete when bit 26 of the 64-bit value at `fence + 8` is set; the game's own test uses that bit.
+
+The render thread also waits once per frame in the pool tidy-up, `TickPoolElements`, through a call to `WaitForTransitionFence`. That wait only exists so the deferred targets can be released; nothing later in the tidy-up needs them released.
+
+The render thread waited 2.92 ms per frame in `TransitionTargetsWritable` in the second baseline trace. A later baseline showed 1.0 ms per frame left in the tidy-up wait after the transition wait was gone.
+
+**What we do**
+
+The option keeps the same release guarantee but delays the release instead of blocking. It uses a ring of 32 pending slot pools. Each slot is a zeroed, 16-byte-aligned stand-in with the pool fields above. The stand-in keeps its target array allocation across swaps, so nothing leaks per frame. All of this runs on the render thread only; there are no locks around game calls.
+
+In the `TransitionTargetsWritable` hook:
+
+1. Release pending slots oldest first while their fence is complete. Release means calling the original `WaitForTransitionFence` on the stand-in, which waits if needed, drops the fence reference, and releases the targets. Stop at the first incomplete fence.
+2. If the option is on, the pool has a non-null incomplete fence, and a slot is free, move the fence into the slot, clear the pool fence, and swap the pool's target array fields with the slot's empty array. Mark that the next original call is deferring.
+3. Call the original `TransitionTargetsWritable`. Its internal `WaitForTransitionFence` call goes through our hook. While deferring, the hook skips draining the pending ring and runs only the original on the pool, which now has no fence and no targets, so it returns without blocking. Without deferring, the hook drains all pending slots and waits as before.
+4. Clear the deferring flag. If the pool's fence is null afterwards and slots are still pending, wait on all pending slots immediately; later frees would otherwise have no fence protecting them.
+
+In the `WaitForTransitionFence` hook, first check the tidy-up call site. If the option is on, the return address equals the recorded tidy-up call return address, the pool fence is non-null and incomplete, and the ring has a free slot, return without waiting. This leaves both the fence and the targets in the pool; the next `TransitionTargetsWritable` moves both into a slot as usual. Otherwise, if not deferring, the hook drains all pending slots oldest first and clears the ring, then calls the original on the pool.
+
+The tidy-up wait skip is part of the same option. An earlier version used four slots. It was measured as exactly 4.00 skipped waits per frame followed by a full blocking drain of 3.48 ms per frame because the game needs at least five deferrals per frame; the ring was raised to 32.
+
+**Why it is safe**
+
+- Targets are only released through the game's own wait function, after the fence that protects the transitions naming them is complete.
+- If the ring is full, or if the original path leaves a null pool fence with pending slots, the hook falls back to the original blocking wait. Other callers of `WaitForTransitionFence`, such as pool shutdown and release, see the hook drain all pending slots before running the original.
+- The tidy-up skip leaves the fence and targets in place instead of freeing them early. Elements freed directly by the tidy-up release their textures through the game's pending delete list, which keeps them for more than three further flushes, so in-flight transitions remain valid. If the tidy-up call site or its target does not match, one warning is logged and the two main hooks still install with tidy-up waiting unchanged.
+- On `destroy_device`, the hooks are removed and the ring is reset. The pool's own shutdown has already drained through the hook. No game targets are touched after removal.
+- The fence test is the game's own bit test, read with an atomic acquire load.
+
+**When it steps aside**
+
+- Option off: pending slots from before the toggle are still drained, no new deferral happens, and the original functions run.
+- The pool fence is null or already complete: the original path runs without deferral.
+- The ring is full: the original path runs and waits.
+- The pool or wait pattern is missing or does not resolve: one warning, no hooks, original behaviour.
+- The tidy-up pattern is missing or does not resolve to `WaitForTransitionFence`: one warning, the two main hooks still install, and tidy-up waits are not skipped.
+- A non-D3D12 device or a failed detour install: nothing is installed.
+
+**Measured effect**
+
+- Baseline render-thread wait in `TransitionTargetsWritable`: 2.92 ms per frame.
+- With four slots: 4.00 skipped waits per frame, followed by a full blocking drain of 3.48 ms per frame. The ring size was raised to 32.
+- A later baseline with the earlier optimizations on still showed a 1.0 ms per frame wait in the tidy-up (`TickPoolElements`), which led to the tidy-up wait skip. The final effect of the tidy-up skip is not measured separately.
+- After the tidy-up wait was removed, a wait of about 2.1 to 2.3 ms appeared in the engine's one-frame-ahead limiter at the end of viewport drawing. This shows the RHI chain had become the limit, as the introduction describes.
+- Combined with Fast Light Interactions: in one capture at the same spot, the typical frame was 15.2 ms with both on and 18.6 ms with both off. This is their combined effect.
+
+**Code**
+
+- File: `src/games/fate-extra/render_target_wait.hpp`
+- Main functions: `HookTransitionTargetsWritable`, `HookWaitForTransitionFence`, `IsFenceComplete`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `0x2EA5BA0` (`TransitionTargetsWritable`), `0x2EA6620` (`WaitForTransitionFence`), tidy-up call at `0x2EA5841` inside `TickPoolElements` at `0x2EA57F0`
+- Setting: label `Skip Render Target Wait`, key `SkipRenderTargetWait`
+
+### Fast Light Interactions
+
+**What the game does**
+
+For moved objects, the game's asynchronous light interaction job finds the lights that affect each object. It recursively walks the light octree (a tree that splits space into eight children per node). For every light in a visited node, the original calls the virtual `GetBoundingSphere` on the light's proxy, builds a 4-float vector with 4-byte stores followed by 16-byte loads, tests the sphere against the object's box with SIMD, and calls a per-light callback when the light overlaps. The store-then-load pattern stalls on every light; it accounted for 43% of the original walk's samples. The walk runs on pool threads or inline on the render thread, and the render thread waits for the job.
+
+Baseline traces showed render-thread waits of 1.95 ms, 1.93 ms and later 1.56 ms for the job. The last baseline spent about 1.04 ms of the job re-reading every light's bounding sphere for each of about 300 moved objects.
+
+**What we do**
+
+`light_interactions.hpp` replaces the recursive walk with one `FastWalk` function. It keeps the original arithmetic, comparison predicates (including NaN behaviour), operand order, callback order, and the piecewise load of the sphere exactly. It loads the box center and extent once, builds each sphere center and radius directly in XMM registers with `_mm_load_ss`, `_mm_unpacklo_ps`, `_mm_movelh_ps` and `_mm_shuffle_ps`, tests four lanes with `_mm_cmplt_ps` and `_mm_movemask_ps`, and visits child nodes in the same order. The per-light callback is not hooked; its address is found by pattern and called directly.
+
+The later part adds cached bounding spheres for one job. The job function is hooked with a thread-local raw pointer to a local cache on the hook stack. The cache holds, per octree node, the live elements pointer, element count, and an offset into one vector of cached `{center, radius}` spheres. A node is filled on its first visit by calling each light's virtual `GetBoundingSphere` as the original does. On every visit the live elements pointer and count are compared with the stored ones; if either changed, the node is refilled and the new spheres are appended. The node is never read through stale data. Other callers of the walk have no active cache and read spheres directly as before. The hook restores the previous thread-local pointer for nesting; there is no shared mutable state and no lock.
+
+**Why it is safe**
+
+- The replacement walk was checked against the game's own walk: 24,000 random walks, 280,547 callbacks, 0 mismatches, and from 1.1 to 0.4 microseconds per walk.
+- The original callback is called with the same arguments in the same order. The sphere is still obtained through the virtual call, not read from a cached field in the element, so overridden implementations behave the same.
+- The cache exists only for one job invocation. A fresh cache is built each job, and a changed elements pointer or count refills the node.
+- The callback can in theory run a nested walk and grow the vectors. The code indexes into the vectors on each use and does not hold references across a callback.
+- The job can run on any pool thread or inline on the render thread. The active cache pointer is `thread_local`, and the cache object is local to the hook.
+- If the job function cannot be resolved, one warning is logged, the walk hook still installs without cached spheres, and the walk still behaves as today. If the walk target or callback is missing, nothing is installed.
+
+**When it steps aside**
+
+- Option off: the original job runs without a cache, and the walk calls the original.
+- No active cache (other callers of the walk): `FastWalk` still uses the faster register path but reads each sphere directly.
+- A node's elements pointer or count changes: the node is refilled.
+- The walk call-site pattern, its target check, or the callback pattern fails: one warning, no hooks, original walk.
+- The job pattern check fails: one warning, the walk hook installs without cached spheres.
+- A non-D3D12 device or a failed detour install: nothing is installed.
+
+**Measured effect**
+
+- Reference check: 24,000 walks, 280,547 callbacks, 0 mismatches; from 1.1 to 0.4 microseconds per walk.
+- Render-thread wait for the light job: 1.95 ms and 1.93 ms in early traces, 1.56 ms in the last baseline.
+- About 1.04 ms of the last job was re-reading bounding spheres for about 300 moved objects.
+- The render thread's wait for the job fell from 1.57 to 1.02 ms per frame when cached spheres were added (two captures).
+- Combined with Skip Render Target Wait: in one capture at the same spot, the typical frame was 15.2 ms with both on and 18.6 ms with both off. This is their combined effect.
+
+**Code**
+
+- File: `src/games/fate-extra/light_interactions.hpp`
+- Main functions: `FastWalk`, `HookWalk`, `HookJob`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `0x2594010` (light octree walk, resolved from its unique call site because a twin exists at `0x2593D30`), `0x25B75B0` (light interaction job), `0x23A5720` (per-light callback, called by address and not hooked)
+- Setting: label `Fast Light Interactions`, key `FastLightInteractions`
+
+### Fast Material Updates
+
+**What the game does**
+
+A material render proxy keeps a uniform buffer (constant buffer) with the material parameters used by its shaders. When a parameter is set, `SetScalar` or `SetVector` records the change and `Invalidate` marks the proxy. At render time, `FMaterialRenderProxy::UpdateDeferredCachedUniformExpressions` calls `FillUniformBuffer`. That function evaluates the material's vector expressions (16 bytes each) and scalar expressions (4 bytes each) in order through `EvaluateExpression`, writes the results into the numeric part of a fresh scratch uniform buffer, fills the texture and sampler pointers and the remaining padding, and uploads the buffer.
+
+Parameters that are set on the proxy but are not present in the material's expression tables still invalidate the proxy and cause a full update. A measurement capture around NPCs showed 197 updates per frame, 134 of them (2.22 of 3.24 ms per frame) triggered only by parameters the material does not use. There were 400,930 such updates in the capture and 0 changed results. However, 8 changed results had been logged before the capture, all in the texture pointer part of the buffer. Expression evaluation is about 90% of the update cost. The material update path cost 2.64 ms per frame in the first baseline.
+
+**What we do**
+
+`material_updates.hpp` records what changed and reuses the numeric expression results when only unused parameters changed. It hooks `SetScalar`, `SetVector`, `Invalidate`, `FillUniformBuffer` and `EvaluateExpression`. One `shared_mutex` guards the records; all current accesses take it exclusively, and it is never held while calling game code. Records are cleared when either map exceeds 8192 entries. When the option is off, every hook clears both maps if they are not empty and calls only the original.
+
+State:
+
+- Per proxy: pending scalar and vector parameters since the last fill (deduplicated; more than 64 entries sets an `other` flag), the `other` flag, and the tick of its last change.
+- Per cache pointer: expression set, shader map, uniform buffer pointer, a copy of the last buffer bytes, and the tick of the last fill.
+
+The `SetScalar` and `SetVector` hooks append the command's parameter info to the proxy's pending list and advance the tick, then call the original with a thread-local `inside_setter` flag set. The original `SetScalar`/`SetVector` ends in `Invalidate`. The `Invalidate` hook marks `other` and advances the tick only when not inside a setter.
+
+The `EvaluateExpression` hook does not read the maps or take a lock. With an active replay it copies the next vector (16 bytes) or scalar (4 bytes) from the previous buffer into `result` and increments the call index. If a call arrives after the expected number, it calls the original and marks the replay as failed. Without an active replay it calls only the original.
+
+The `FillUniformBuffer` hook:
+
+1. Under the lock, read the cache record and the proxy state, decide whether reuse is allowed, move the previous bytes into a local, take and clear the proxy's pending list and `other`, and remember the tick. Release the lock. Reuse requires all of:
+   - cache and context are non-null; `size > 0`; a record exists with bytes of this size; the uniform buffer pointer at `cache + 0` is non-null and equals the record's; the expression set and shader map equal the record's; the expression set is non-null.
+   - the virtual texture uniform count at `expression_set + 0x88` and the virtual texture stack count at `expression_set + 0xC8` are both 0.
+   - the vector count at `expression_set + 0x08` and the scalar count at `expression_set + 0x18` are non-negative, and `vector_count * 16 + scalar_count * 4` is greater than 0 and at most `size`.
+   - the proxy has state, `other` is not set, and the pending list is not empty.
+   - the proxy's vtable equals `module_base + 0x5222C40`, the material instance vtable. If the module base is unavailable, reuse is refused.
+   - no pending parameter is present in its kind's expression table: scalar table pointer decoded from `+0x20`, count at `+0x28`, entry stride `0x18`; vector table pointer from `+0x30`, count at `+0x38`, entry stride `0x24`. Pointers are decoded with the encoded-pointer rule: bit 0 set means relative to the field address, otherwise a direct pointer. Entries are compared by `name_index` first, then the four real `ParameterInfo` fields (`name_index`, `name_number`, `layer_index`, `association`; the unused field is ignored).
+   - the parent chain has no change newer than the record's last fill tick. Starting at `proxy + 0x90`, walk while the vtable is the material instance vtable, up to 16 steps. Check the last parent's tick even when its vtable differs, and stop at a null parent. More than 16 non-null steps refuses reuse.
+
+2. Zero `buffer[0, size)`. This is fresh scratch memory and zeroing makes unwritten padding comparable.
+3. If reusing, activate the thread-local replay over the numeric part of the previous bytes, call the original `FillUniformBuffer`, and deactivate the replay through a guard that resets it on return. The original still runs the expression evaluation call sites, texture lookups, bookkeeping, and uniform upload; each `EvaluateExpression` call returns the previous numeric result. Afterwards, check that the replay was not marked failed, that the call count equals the expected vector plus scalar count, and that `buffer[numeric_size, size)` equals the previous bytes. If any check fails, zero the buffer and call the original once more without replay. If not reusing, call the original once.
+4. Under the lock, store the record with the expression set, shader map and uniform buffer pointer read before the original ran, a copy of the final buffer bytes, and the tick remembered in step 1. The moved vector is reused to avoid an allocation. Changes made while the original ran therefore count as newer than the record.
+
+**Why it is safe**
+
+- Only the expression evaluation is replaced. Texture lookups, uniform upload, padding and all bookkeeping still run in the game's own code. Updates are never skipped as a whole, because the 8 changed results in the texture pointer part showed that skipping the full update is unsafe.
+- Reuse is refused unless every parameter changed since the last fill is absent from the material's own tables, no parent material changed since the last fill, the virtual texture layout is the simple numeric-first one, and the proxy is a material instance.
+- The padding check and the exact expression-call count check verify that the reused result produced the same buffer layout as the original. On any mismatch the hook zeroes the buffer and reruns the original without replay.
+- Zeroing the scratch buffer first makes unwritten padding deterministic for comparison.
+- The record is stored under the lock and the replay state cannot remain active when the hook returns.
+
+**When it steps aside**
+
+- Option off: all five hooks clear both maps if needed and call only the original. `EvaluateExpression` has no active replay and calls the original.
+- Any reuse condition fails: record missing, wrong size, pointer difference, nonzero virtual texture counts, non-material-instance vtable, empty or `other` proxy state, a used pending parameter, a changed parent, or more than 16 parent steps: the original runs once.
+- Replay fails, consumes the wrong number of calls, or padding differs: zero the buffer and call the original once more without replay.
+- Any of the five patterns is missing, or the two `FillUniformBuffer` call sites at `+0x2ED` and `+0x38F` do not resolve to `EvaluateExpression`: one warning, none of the five hooks installs.
+- A failed detour install logs an error and clears all hook targets. On `destroy_device`, the hooks are removed and records are cleared because parameter changes while the hooks were absent were not recorded.
+- Maps are cleared when one exceeds 8192 entries.
+
+**Measured effect**
+
+- Around NPCs: 197 material updates per frame; 134 updates (2.22 of 3.24 ms per frame) were triggered only by parameters the material does not use.
+- 400,930 such updates in the capture, 0 with a changed result.
+- 8 changed results were logged before the capture, all in the texture pointer part of the buffer.
+- Expression evaluation was about 90% of the update cost.
+- The material update path cost 2.64 ms per frame in the first baseline. The post-change frame time is not measured separately.
+
+**Code**
+
+- File: `src/games/fate-extra/material_updates.hpp`
+- Main functions: `HookSetScalar`, `HookSetVector`, `HookInvalidate`, `HookFillUniformBuffer`, `HookEvaluateExpression`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `0x3734FD0` (`FillUniformBuffer`); material instance vtable offset `0x5222C40` from the module base. The RVAs of the other four hooked functions were not recorded in the design notes; they are found by unique patterns.
+- Setting: label `Fast Material Updates`, key `FastMaterialUpdates`
+
+### Fast Buffer Updates
+
+**What the game does**
+
+Unreal Engine moves dynamic buffers to new upload memory and rewrites their shader resource views (SRVs). `RenameBuffer` calls `UpdateSrv`, which tail-jumps to a `CreateView` thunk that calls `ID3D12Device::CreateShaderResourceView` through ReShade. ReShade then notifies addons through resource view events. A measurement capture counted 3.53 million rewritten views, 0 descriptions changed by an addon, and 0 destroyed-and-recreated resources. 52% of rewritten views in the NPC area and 62% in the second area kept the same D3D12 resource; only the view's first element changed. ReShade plus addons spent about 2.7 of 3.4 ms per frame on these rewrites. A later baseline had 1,100 view updates per frame on the RHI thread, with a fast one costing 0.83 microseconds and a slow one 2.37 microseconds; about 614 per frame were slow because the buffer had moved to another D3D12 resource.
+
+**What we do**
+
+`buffer_updates.hpp` hooks the game's `CreateView` thunk. The thunk is found from the unique `RenameBuffer` pattern: an `E8` call at match `+0x7B` targets `UpdateSrv`, and an `E9` jump at `UpdateSrv + 0x271` targets the thunk. The return address of that call, match `+0x80`, identifies views rewritten by a rename. Inside the hook, `_ReturnAddress()` is the caller of `UpdateSrv`, so it equals that address only for rename rewrites.
+
+The hook tracks one entry per view handle with the resource handle, resource generation, native handle, native device, API device, the game's full `D3D12_SHADER_RESOURCE_VIEW_DESC`, and the final API `resource_view_desc`. A second map stores a generation per resource, incremented when the resource is destroyed and never erased until device destroy.
+
+For buffer views created from a rename, if an entry exists for the same handle, the resource handle is the same, the resource generation is current, and the new description matches the entry in `Format`, `ViewDimension`, `Shader4ComponentMapping`, `Buffer.NumElements`, `Buffer.StructureByteStride` and `Buffer.Flags` (only `FirstElement` may differ), the hook copies the entry fields under the lock, releases the lock, and calls `native_device->CreateShaderResourceView(resource, desc, {native_handle})` directly. It does not notify ReShade or other addons; they keep the resource, handle, format and size they already have, and only the recorded byte offset is old. Everything else takes the normal path.
+
+On the normal path, the hook remembers or creates the resource generation under the lock, activates a thread-local capture, calls the original once, and deactivates the capture. The addon's `create_resource_view` handler returns false always and records the description the game passed while a capture is active; the addon's `init_resource_view` handler records the resource, view handle, API device and final description and increments a count while a capture is active. An entry is stored only if exactly one view event was captured, its resource matches, its API device is the device the hook was installed for, its view handle is not zero, its final description is a buffer, its format matches the game description's format, and its type, format, buffer offset and buffer size match the description seen by `create_resource_view`. Otherwise the handle's entry is erased. The generation stored is the one remembered before the original call.
+
+If the option is off, the hook clears the entry map if not empty and calls only the original. Null descriptions, null resources and non-buffer dimensions erase the handle's entry and call the original. On `destroy_device`, the hook is removed and both maps are cleared.
+
+**Why it is safe**
+
+- The fast path only runs for a rename call, for an existing entry of the same resource and live generation, and only when every descriptor field except `FirstElement` is unchanged. Writing the descriptor through the native device produces the same descriptor content; ReShade and addons already hold the unchanged resource, handle, format and size.
+- The measurements showed 0 addon description changes and 0 destroyed-and-recreated resources on these rewrites.
+- The normal path does not convert the D3D12 description itself. Installed ReShade and the repository's copy convert buffer descriptions differently, so the hook learns the final API description from the real event and only records an entry when that description matches what the game passed. In doubt, the normal path runs and any inconsistent entry is erased.
+- Resource destruction increments the generation, so an address reused for a new resource cannot match an old entry. Native devices are not add-ref'd, and entries are cleared on device destroy.
+- The mutex is never held while calling D3D12, ReShade or the original, and never held together with the frame statistics mutex.
+
+**When it steps aside**
+
+- Option off: clears the entry map and calls the original only.
+- Null description, null resource, or a view dimension other than buffer: erase that handle's entry and call the original.
+- Not a rename call, no entry, resource or generation mismatch, or any compared descriptor field differs: normal path.
+- The normal path's capture criteria are not all met: erase the entry and keep the original result.
+- The resource is destroyed: generation changes, so the fast path refuses old entries.
+- `RenameBuffer` pattern, the `E8` call, `UpdateSrv` layout, the `E9` jump, or the `CreateView` thunk bytes do not match: one warning, no hook installed.
+- A non-D3D12 device or a failed detour install: nothing is installed.
+
+**Measured effect**
+
+- 3.53 million rewritten views in the capture, 0 descriptions changed by an addon, 0 destroyed-and-recreated resources.
+- 52% (NPC area) and 62% (second area) of rewritten views kept the same D3D12 resource.
+- ReShade plus addons spent about 2.7 of 3.4 ms per frame on the rewrites before the fast path.
+- Later baseline: 1,100 view updates per frame on the RHI thread; fast path 0.83 microseconds, slow path 2.37 microseconds; about 614 per frame slow because the buffer moved to another resource.
+- The standalone saving of Fast Buffer Updates alone is not measured separately; the combined result with Large Upload Pool is under that section.
+
+**Code**
+
+- File: `src/games/fate-extra/buffer_updates.hpp`
+- Main functions: `HookCreateView`, `OnCreateResourceView`, `OnInitResourceView`, `OnDestroyResource`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVA: the hooked `CreateView` thunk RVA was not recorded in the design notes; it is resolved from the `RenameBuffer` pattern (`RenameBuffer` is the dynamic buffer SRV rename function at `0x21991B0` in the trace notes)
+- Setting: label `Fast Buffer Updates`, key `FastBufferUpdates`
+
+### Skip Unchanged Objects
+
+**What the game does**
+
+The render thread queues every object transform update. The next scene update removes the object from the scene, adds it again and recalculates its lights even when nothing changed. `UpdateTransform` receives the scene, the proxy, world bounds, local bounds, the local-to-world matrix, the attachment position and a previous-transform pointer. The proxy already stores the current local-to-world matrix at `+0x90` (64 bytes), world bounds at `+0xD0` (28 bytes), local bounds at `+0xEC` (28 bytes) and attachment position at `+0x108` (12 bytes). The engine has no redundant-update check enabled by default.
+
+A baseline capture standing near the NPCs showed 307 object updates per frame: 69 fully identical, and 222 at the same place with only bounds changed.
+
+**What we do**
+
+`object_updates.hpp` hooks `UpdateTransform`. Before deciding, it compares the four input buffers byte-for-byte with what the proxy already holds. An update is fully identical only if all four are equal. `previous_transform` is considered unset when the pointer is null or the byte at `previous_transform + 0x30` is 0. The same-place classification is used only for Tracy counts.
+
+The notification check reads the proxy's vtable and its `OnTransformChanged` slot at `+0xC0`. The notification is accepted as having no effect only if:
+
+- the function's first byte is `0xC3`, or its first three bytes are `C2 00 00` (an empty function), or
+- it is `SkeletalTransformChanged`, the mesh object at `proxy + 0x1C8` is non-null, and the mesh vtable slot at `+0xB8` is an empty function, or is `RefreshClothTransforms` and the mesh has no cloth. For the cloth check, the LOD array pointer is at `mesh_object + 0x118`, the LOD count is an `int32` at `+0x120`, stride is `0x140`, and for every LOD the `int32` at `lod + 0x128` (cloth vertex factories) must be 0. A null array, a null mesh object, or a LOD count outside 1 to 8 is not accepted.
+
+State is kept per proxy under one mutex: scene pointer, scene info pointer at `proxy + 0x120`, settled count, last scene velocity frame index, and whether a last frame exists. An entry whose scene or scene info differs is reset, because those addresses can be reused. The scene velocity frame index is the 64-bit value at `scene + 0x2800`.
+
+The original update is skipped only when the option is on, scene and proxy are non-null, `previous_transform` is unset, all four buffers are identical, the notification has no effect, and the entry's settled count is at least 4. When an update is forwarded, an identical update with `previous_transform` unset increases the settled count only when it arrives at a new scene frame index; the same frame index leaves it unchanged. Any other update resets the settled count to 0 and clears the last frame. The map is cleared when it exceeds 65536 entries, once when the option is switched off, and on device destroy. If in doubt, the original is forwarded.
+
+**Why it is safe**
+
+- The original is only skipped when all four input buffers already equal what the proxy stores, so the byte comparison proves the update would write the same values.
+- The notification is only accepted when it is provably empty or is the cloth-free skeletal path. Cloth simulation needs the call every frame even for an unchanged transform, so any cloth LOD keeps the update.
+- An update with a previous transform is always forwarded. The four-settled-update rule requires four identical updates at different scene frame indices with nothing else forwarded in between. This lets the engine finish the update after a movement and produce previous transforms for motion vectors. The rule is never dropped.
+- Scene and scene-info changes reset the entry, so a reused proxy address cannot inherit old state.
+- Forwarding is always safe; every uncertain case forwards.
+
+**When it steps aside**
+
+- Option off: clears the object map once and forwards every update.
+- Any of the four buffers differs, or `previous_transform` is set: forward and reset the settled count.
+- The notification is not proven to have no effect: forward. The Tracy plot `Object updates identical kept` counts these.
+- Fewer than four settled updates: forward and advance or reset the count.
+- Scene or proxy is null: forward without changing state.
+- `UpdateTransform`, `SkeletalTransformChanged` or `RefreshClothTransforms` pattern is missing: one warning, nothing installed. Only `UpdateTransform` is hooked; the other two are compared by address.
+- Object map exceeds 65536 entries: cleared.
+- Non-D3D12 device or failed detour install: nothing installed.
+
+**Measured effect**
+
+- Baseline standing near the NPCs: 307 object updates per frame, 69 identical, 222 at the same place with only bounds changed.
+- The number of updates actually skipped after the settle and notification rules is not measured separately; the Tracy plots `Object updates skipped` and `Object updates identical kept` report it.
+
+**Code**
+
+- File: `src/games/fate-extra/object_updates.hpp`
+- Main functions: `HookUpdateTransform`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `0x25D2AC0` (`UpdateTransform`), `0x3929EE0` (`SkeletalTransformChanged`, compared by address), `0x395EC20` (`RefreshClothTransforms`, compared by address)
+- Setting: label `Skip Unchanged Objects`, key `SkipUnchangedObjects`
+
+### Reuse Feedback Buffer
+
+**What the game does**
+
+The scene renderer creates a virtual texture feedback buffer: a small GPU buffer with an unordered access view (UAV) where virtual textures record which pages they need. The main view clears it before writing and reads it back. `CreateFeedbackBuffer` stores the buffer pointer at `scene_targets + 0x178`, its UAV at `+0x180`, and the scene extent as two `int32` values at `+0x1B8` and `+0x1BC`. Hair shadow views also call `CreateFeedbackBuffer`, but they never clear, read back or use the result; the main view then creates its own buffer again. A baseline capture showed 8 feedback buffers created per frame, always the same size, with about 7 belonging to hair shadow views.
+
+**What we do**
+
+`feedback_buffer.hpp` hooks `RenderHairShadowView` to set a thread-local flag for the duration of the original call. The previous flag value is saved and restored, so nesting works. It also hooks `CreateFeedbackBuffer`.
+
+For a call to `CreateFeedbackBuffer`, if the option is on, the hair shadow flag is set, `scene_targets` is non-null, the current buffer at `+0x178` and UAV at `+0x180` are both non-null, and the buffer pointer and two extents equal the record stored after the last creation for the same `scene_targets`, the original is skipped. Otherwise the original runs and the buffer pointer and two extents are recorded for that `scene_targets`, both with the option on and off and in any context. The record map is cleared above 65536 entries and on device destroy.
+
+**Why it is safe**
+
+- Only the hair shadow view's creation is skipped, and that view never clears, reads or uses the buffer. The main view is never inside the hair shadow flag, so it always creates a fresh buffer exactly as before.
+- The skip only happens when the existing buffer and UAV are live and the recorded buffer pointer and extent match the current scene target. On any mismatch, including a null buffer or UAV, the original runs and the record is updated.
+
+**When it steps aside**
+
+- Option off: the original always runs; the record is still updated.
+- Not inside a hair shadow view: the original runs and records.
+- `scene_targets` is null, buffer or UAV is null, no record exists, or buffer or extent differs: the original runs and records.
+- Either pattern is missing: one warning, neither hook installs.
+- Non-D3D12 device, failed install, or device destroy: hooks are not present or are removed and the map is cleared.
+
+**Measured effect**
+
+- Baseline: 8 feedback buffers created per frame, always the same size; about 7 belonged to hair shadow views.
+- Post-change counts are not measured separately; the Tracy plots `Feedback buffers created` and `Feedback buffers reused` report them.
+
+**Code**
+
+- File: `src/games/fate-extra/feedback_buffer.hpp`
+- Main functions: `HookCreateFeedbackBuffer`, `HookRenderHairShadowView`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `0x237A650` (`RenderHairShadowView`), `0x2530AC0` (`CreateFeedbackBuffer`)
+- Setting: label `Reuse Feedback Buffer`, key `ReuseFeedbackBuffer`
+
+### Skip Render Thread Stop
+
+**What the game does**
+
+The scene renderer stops the render thread once per call until the RHI thread has executed everything. The stop site calls, in order:
+
+1. `WaitForDispatch(command_list)`
+2. `WaitForRhiThread(command_list)`
+3. `WaitForTasks` (not hooked, always runs)
+4. `FlushPipelineCaches()`
+5. `FlushPendingDeletes(bool flush_deferred)`
+
+`FlushPendingDeletes` itself calls the first two waits at its start (`+0x4A` and `+0x5F`). The stop exists only to free deleted resources and tidy the pipeline caches. It cost 1.9 to 2.9 ms per frame near the NPCs and was 100% RHI work.
+
+The game's D3D12 `FlushPendingDeletes` keeps a released resource for more than three further calls before deleting it (two flags are set to 1 by the D3D12 init function at `0x21D99D0`). Waiting for the fence of the previous stop therefore covers every command that can still use a resource deleted now. The destructors that run there take the rename listener, descriptor heap and allocator locks, and the RHI buffer rename takes the same listener lock. The per-frame RHI callback inside it (vtable `+0x448`) is empty on D3D12. Pipeline cache consolidation, on the other hand, walks other threads' caches without a lock and needs a real stop, so it only runs in a full stop. `CreateRhiFence` creates a fence for a command list; its output is null when there is no RHI thread.
+
+**What we do**
+
+`render_thread_stop.hpp` hooks `WaitForDispatch`, `WaitForRhiThread`, `FlushPipelineCaches` and `FlushPendingDeletes`. It installs only if `render_target_wait` is installed, because it releases a held fence through `render_target_wait`'s original wait function on a zeroed pool stand-in with the held fence. Only return addresses from the stop site or the two inner `FlushPendingDeletes` calls can change behaviour. Every other caller of the four functions is forwarded untouched; a single "inside" flag is not enough for the inner waits because a destructor may legitimately flush.
+
+The render-thread-only state holds the held fence from the previous skipped stop, whether the previous site pass was a full stop, the skipping flag, the stored command list, a count of skipped passes and an atomic `pipeline_created` flag. The `init_pipeline` event handler sets `pipeline_created` in both build types; new pipelines need a full stop for cache consolidation. The first pass is always a full stop because `previous_complete` starts false.
+
+On `WaitForDispatch` at the stop site:
+
+- Skip if the option is on, a fence is held or the previous pass was a full stop, no pipeline was created, and fewer than 240 passes have been skipped. Wait for and release the held fence, set `skipping`, store the command list, increment the skipped-pass count, set `previous_complete` false, and return without the original.
+- Otherwise do a full stop: clear `skipping`, exchange `pipeline_created` to false before the original, call the original, and reset the skipped-pass count to 0.
+
+On `WaitForRhiThread` at the stop site: if skipping, return. Otherwise call the original; the RHI thread is now idle, so release a held fence through the same wait and set `previous_complete` true.
+
+On `FlushPipelineCaches` at the stop site: return if skipping, otherwise call the original.
+
+On `FlushPendingDeletes` at the stop site: call the original always. Its two inner waits are dropped by return address while skipping. If skipping, create a new fence on the stored command list with `lock_fence` false and store it; a null result leaves the fence null and makes the next pass a full stop. Then clear `skipping`. The fence is created after the cleanup, so it covers every command recorded before this pass, and the next pass's cleanup waits for it first.
+
+The two inner waits, recognized by the return addresses +0x4A and +0x5F, return without running the original only while skipping. On `destroy_device`, the hooks are removed, the state is reset, and a held fence is dropped without calling into the game because the device is being destroyed.
+
+**Why it is safe**
+
+- The checks above show the previous stop's fence covers the resources deleted in the current pass, the destructors take the same locks as the RHI path, the per-frame callback is empty on D3D12, and pipeline cache consolidation only ever runs in a full stop.
+- `FlushPendingDeletes` still runs on every pass, so cleanup is not skipped. The new fence is created after it, and the next pass waits for that fence before deleting again.
+- Only the stop site's return addresses and the two inner waits can skip work; other callers of all four functions run the original.
+- A full stop happens on the first pass, after any pipeline creation, after 240 skipped passes, whenever no fence is held and the previous pass was not complete, and when there is no RHI thread (null fence). The option off always takes the full-stop path.
+- `pipeline_created` is atomic because pipeline creation can happen on another thread. The held fence is released using the original wait function, never the hooked entry.
+
+**When it steps aside**
+
+- Option off: `WaitForDispatch` and `WaitForRhiThread` take the full-stop path, `FlushPipelineCaches` and `FlushPendingDeletes` run normally, and a held fence is released by the wait.
+- Any pipeline is created: next site pass is a full stop.
+- 240 skipped passes have elapsed: next pass is a full stop.
+- No fence and previous pass not complete: full stop.
+- `render_target_wait` is not installed: this optimization does not install.
+- Stop site pattern, return offsets, target resolution, inner wait checks, `CreateRhiFence` pattern or `.text` bounds fail: one warning, nothing installed.
+- Failed detour install logs an error and clears all hook targets. On device destroy, the held fence is dropped and the state is reset.
+
+**Measured effect**
+
+- Stop cost: 1.9 to 2.9 ms per frame near the NPCs, all RHI work.
+- Model without the stop (a calculation from a capture, not a measurement): frames above 16.67 ms fell from 29 to 65% of frames to 1 to 2%.
+- A later capture with the option on had 14.8 ms frames.
+- A separate A/B frame-time result for this change alone is not measured separately.
+
+**Code**
+
+- File: `src/games/fate-extra/render_thread_stop.hpp`
+- Main functions: `HookWaitForDispatch`, `HookWaitForRhiThread`, `HookFlushPipelineCaches`, `HookFlushPendingDeletes`, `WaitForHeldFence`, `OnInitPipeline`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: stop site `0x227AF53` in the scene renderer `0x227A890`; `WaitForDispatch` `0x2E55500`; `WaitForRhiThread` `0x2E55710`; `WaitForTasks` `0x2E55B60` (not hooked); `FlushPipelineCaches` `0x2E37780`; `FlushPendingDeletes` `0x2E37160`; `CreateRhiFence` `0x2E49610`; D3D12 init function `0x21D99D0` (evidence)
+- Setting: label `Skip Render Thread Stop`, key `SkipRenderThreadStop`
+
+### Large Upload Pool
+
+**What the game does**
+
+The D3D12 upload allocator creates pool resources that hold CPU-written upload data. `CreatePool(allocator, minimum_size)` is called under the allocator's own critical section; its only caller is at `0x219C8B0`. The engine spreads upload data over several 8 MB pools, one resource each. When a dynamic buffer moves to another pool resource, its SRV points to a new D3D12 resource, so the Fast Buffer Updates fast path cannot apply and the slow ReShade/addon view path runs. The upload allocator is identified by fields: `uint32` at `+0x10` is 2 (upload heap), `+0x34` is `0x400000` (largest allocation), `+0x7C` is `0x100` (smallest block), and `+0x80` is the pool size, either `0x800000` or `0x4000000`.
+
+**What we do**
+
+`upload_pool.hpp` hooks `CreatePool`. If the allocator is non-null and all four upload allocator fields match, it writes `0x4000000` (64 MB) at `+0x80` when the option is on, or `0x800000` (8 MB) when the option is off, then calls the original once with unchanged arguments and returns its result. The original derives the rest of the pool from that field. One info message is logged when the first enlarged pool is created.
+
+The hook must be installed at `init_device` because the engine creates its first pool soon after device creation; no later point works. It is removed at `destroy_device`. The allocator field needs no restoring. Existing pools are not changed, so the setting tooltip says that a change fully applies after a game restart.
+
+**Why it is safe**
+
+- Only the pool size field of the exact upload allocator is changed. All identifying fields are checked first; any other allocator only gets the original call.
+- The function already runs under the allocator's critical section, so writing the field there uses the existing lock.
+- The original is called once with unchanged arguments and its result is returned. The engine derives allocation layout from the pool size field, so a larger pool only changes how many allocations share one resource.
+
+**When it steps aside**
+
+- Allocator is null or any of the four identifying fields differs: only the original runs.
+- Option off: future pools are created with 8 MB again; existing 64 MB pools stay in use until the engine frees them or the game restarts.
+- Pattern missing: one warning, nothing installed.
+- Non-D3D12 device or failed detour install: nothing installed.
+- Device destroy removes the hook. The pool size field left on the allocator is not restored; it is rewritten on the next pool creation.
+
+**Measured effect**
+
+- Buffer view updates on the fast path rose from about 60% to practically 100%.
+- Measured cost of buffer view updates fell from about 1.5 to 1.9 ms per frame to 0.5 to 0.6 ms per frame on the RHI thread.
+- 0 check failures with `Check Buffer Updates` on.
+
+**Code**
+
+- File: `src/games/fate-extra/upload_pool.hpp`
+- Main functions: `HookCreatePool`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVA: `0x21854E0` (`CreatePool`; only caller at `0x219C8B0`)
+- Setting: label `Large Upload Pool`, key `LargeUploadPool`
+
+### Skip Hidden Skeletons
+
+**What the game does**
+
+Engine 4.27 has a built-in deferred skeletal dynamic data path behind the cvar `r.DeferSkeletalDynamicDataUpdateUntilGDME`, off by default. When the render-thread value is 1, the skeleton update is marked pending instead of uploaded immediately. The update runs when the mesh is first gathered for drawing by the main view, shadows or a scene capture, before its elements are collected. The cvar data holds the game-thread value at `+0` and the render-thread value at `+4`. In a baseline capture, 58 of 226 skinned mesh updates per frame were for meshes drawn nowhere, representing 120 of 875 bone uploads.
+
+**What we do**
+
+`skeleton_updates.hpp` does not install a function hook. It finds a unique byte pattern at RVA `0x3965262`. The `mov rax, [rip + disp32]` at match `+6` has its displacement at `+9` and its next instruction at `+13`; the resolved address is the main module's pointer to the cvar data. At scan time it checks that the target lies inside the main module image, that the pointer is non-null, and that both `int32` values are 0 or 1. It remembers the original render-thread value.
+
+`ApplySetting` writes the render-thread value (`values[1]`) with `std::atomic_ref<int32_t>` relaxed only when it differs from the wanted value: 1 when the option is on, the original value when the option is off. It never writes the game-thread value at `+0`. `ApplySetting` runs once at install and once per present on the owning device through the addon's `OnPresent` handler. On `destroy_device`, the original render-thread value is restored.
+
+**Why it is safe**
+
+- This uses the engine's own supported deferred update path instead of changing game code. Pending updates are still run by the draw path, which checks the mesh's own flag rather than the cvar, so turning the option off live is safe.
+- The cvar pointer and both shadow values are validated before use. The game-thread value is never written.
+- All incoming and outgoing values are 0 or 1. On device destroy the original value is restored.
+- Expected from the engine code, not observed in a test: when a character is drawn again after several skipped updates, the engine uses the current bones as the previous ones, so its motion vectors can lack the animation part for one frame.
+
+**When it steps aside**
+
+- Option off: writes the original render-thread value through the same once-per-present check.
+- Pattern missing, main module unavailable, decoded target outside the image, null cvar data pointer, or a value other than 0 or 1: one warning, setting hidden, cvar untouched.
+- Non-D3D12 device: nothing installed.
+- Present from another device: ignored.
+- Device destroy restores the original render-thread value.
+
+**Measured effect**
+
+- Baseline: 58 of 226 skinned mesh updates per frame were for meshes drawn nowhere, representing 120 of 875 bone uploads.
+- About 8% fewer skeleton uploads while standing near the NPCs.
+- About 25% fewer skeleton uploads while running.
+
+**Code**
+
+- File: `src/games/fate-extra/skeleton_updates.hpp`
+- Main functions: `ApplySetting`, `OnPresent`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVA: pattern at `0x3965262` in the render-thread skeleton update path (`UpdateDynamicData_RenderThread` is at `0x3965090`)
+- Setting: label `Skip Hidden Skeletons`, key `SkipHiddenSkeletons`
+
+## Addon optimizations
+
+### Local descriptor tracking
+
+**What the addon did**
+
+The shared `utils::descriptor` handlers took the `DeviceData` mutex exclusively for every `update_descriptor_tables` and `copy_descriptor_tables` event. Descriptor tables are ranges of descriptors in D3D12 heaps used for shader bindings. The shared handlers filled `DeviceData::heaps`, a map from heap handle to a vector of slots holding descriptor type, resource view and buffer range. The addon's upscaling reads that data at the TAAU dispatch through `state::CopyBoundConstantBuffer` and `GetBoundResourceView`, so the contents and mutex must stay the same.
+
+Command list translation workers fire these events concurrently. Parallel translation workers lost 5.6 ms per frame in total waiting for the shared exclusive lock in `OnCopyDescriptorTables` in the baseline trace.
+
+**What we do**
+
+`descriptor_tracking.hpp` does not enable `trace_descriptor_tables`. Instead it registers its own `update_descriptor_tables` and `copy_descriptor_tables` handlers, and its own `destroy_device` handler, filling the same `renodx::utils::descriptor::DeviceData` obtained with `renodx::utils::data::Get`. Both handlers return false. The shared map, mutex, slot contents and readers are unchanged.
+
+If shared tracing is already on (`shared.data->trace_descriptor_tables`), the handlers return early because another addon has enabled the shared handler and it records everything. If shared data is null or `DeviceData` is null, they return false.
+
+For D3D12, both updates and copies resolve heaps through one function, `ResolveHeapSlots`. Storage is allocated under the unique lock at the heap's full descriptor count from `ID3D12DescriptorHeap::GetDesc().NumDescriptors`, or the required size if larger. Writes and copies then run without holding the lock. The per-thread cache and the storage lifetime rules that make unlocked writes safe are described in the next section. Updates write the same slot fields and copies copy slots in order exactly as the shared handlers do. A source range that is not tracked is skipped, as in the shared handler. For non-D3D12 devices, the code keeps the locked path on `DeviceData::heaps`.
+
+The addon's `destroy_device` handler bumps the heap storage generation. Device data cleanup remains with the shared handler on the same event.
+
+**Why it is safe**
+
+- The map, mutex and slot contents are the same `DeviceData` that upscaling already reads, so readers get the same answers.
+- Only the addon's two handlers write. D3D12 forbids racing writes to the same descriptor, and concurrent writers touch different slots; only the map and vector structure need protection. That protection is kept for misses and growth.
+- Storage that a worker may hold is never freed or resized in place. Growth moves old storage to a retired list that lives until process end, and a generation bump makes all thread caches drop stale entries.
+- Shared tracing from another addon stays first, so enabling DevKit or another shared tracer keeps the shared behaviour. Non-D3D12 devices keep the old locked path.
+
+**When it steps aside**
+
+- `trace_descriptor_tables` is on: early return, shared handler records.
+- Count is 0, shared data or `DeviceData` is null: return false.
+- A copy source heap is unknown or its range is outside storage: that copy is skipped, as before.
+- Non-D3D12 device: locked path.
+- Device destroy: generation bumped and cache invalidated.
+
+**Measured effect**
+
+- Before: parallel translation workers lost 5.6 ms per frame in total waiting for the exclusive lock in the shared `OnCopyDescriptorTables`.
+- A later capture still showed about 7 ms per frame of shared-lock time across workers, including 0.93 ms in this addon's descriptor tracking. That remaining time led to the per-thread heap cache below.
+- The post-change effect of this part alone is not measured separately.
+
+**Code**
+
+- File: `src/games/fate-extra/descriptor_tracking.hpp`
+- Main functions: `OnUpdateDescriptorTables`, `OnCopyDescriptorTables`, `ResolveHeapSlots`, `OnDestroyDevice`; registration in `src/games/fate-extra/addon.cpp`
+- Target RVA: none; ReShade descriptor table events, no game hook
+- Toggle: none
+
+### Per-thread descriptor heap cache
+
+**What the addon did**
+
+After local descriptor tracking was added, every descriptor table update or copy still resolved its heap through `DeviceData::heaps` under a shared lock. Workers contend on that shared lock. In the baseline before this change, the addon's descriptor tracking lock cost 0.93 ms per frame, and the translation workers spent 22.7 ms per frame in total in one capture.
+
+**What we do**
+
+`descriptor_tracking.hpp` adds a trivially destructible 64-entry direct-mapped `thread_local` heap cache. Each entry holds the heap handle, a pointer to the slot storage, and the slot count. The cache also holds the device pointer and the storage generation it was filled for. The cache is indexed by a hash of the heap handle (`(handle * 0x9E3779B97F4A7C15) >> 58`). On a device or generation mismatch, the entry table is cleared.
+
+A cache hit with `required_size <= entry.count` returns a span without any lock. On a miss, the thread takes the shared lock and looks the heap up in `DeviceData::heaps`; on success it fills the cache entry and returns. If the heap is missing or too small, it takes the unique lock and repeats the lookup. On the first sight of a heap, the vector is sized to at least the heap's full descriptor count, so later copies do not grow it. If a known heap needs more room, the old vector is copied to a new vector, the old vector is moved into `retired_heap_storage` under its own mutex and kept until process end, the new vector is stored, and the global atomic `heap_storage_generation` is incremented. Workers never lose storage they may hold.
+
+The addon's `destroy_device` handler increments the generation, which invalidates every thread's cache entry. Retired storage is independent of `DeviceData` and remains allocated until process end.
+
+**Why it is safe**
+
+- A cache entry is only used when its device and generation match the current values, the heap handle matches, the slot pointer is non-null, and the requested range fits in the cached count.
+- Storage pointed to by a cache entry is never freed, resized or reused while any worker could hold it. Growth retires the old vector instead of freeing it. Device destroy bumps the generation so old entries are ignored.
+- The cached span contains the same slots as the map lookup would return, and writes or copies happen without a lock only to different descriptor slots, as D3D12 requires.
+- For non-D3D12 devices and when shared tracing is on, the same paths as above apply without the cache.
+
+**When it steps aside**
+
+- Cache missing, heap handle differs, required range larger than cached count, device changed or generation changed: clear on device/generation mismatch and do the locked lookup.
+- Heap missing and this is a copy source (no create): return empty and skip the copy.
+- Heap missing on update or copy destination: unique lock allocates the vector at the full heap count or required size.
+- Heap too small: unique lock creates replacement, retires old storage and bumps generation.
+- `trace_descriptor_tables` on, non-D3D12, count 0, null shared data or null `DeviceData`: as above, no cache.
+
+**Measured effect**
+
+- Baseline descriptor tracking lock: 0.93 ms per frame.
+- Per-thread heap cache plus no vertex and index buffer tracking: translation worker time fell from 22.7 to 17.7 ms per frame, summed over all workers. These are two different captures.
+- The heap cache change alone is not measured separately.
+
+**Code**
+
+- File: `src/games/fate-extra/descriptor_tracking.hpp`
+- Main functions: `ResolveHeapSlots`, `OnDestroyDevice`; state `heap_cache`, `retired_heap_storage`, `heap_storage_generation`
+- Target RVA: none
+- Toggle: none
+
+### Keep buffer views out of resource view tracking
+
+**What the addon did**
+
+The shared `utils::resource::OnInitResourceView` inserts every created resource view handle into `ResourceInfo::resource_view_handles`, an `unordered_set<uint64_t>` per resource. The engine renames dynamic buffer SRVs constantly, so the sets of upload buffers grew to thousands of handles with long hash chains (identity hash with 32-byte-aligned handles in power-of-two buckets). This addon never reads those sets. Dynamic buffer SRV renaming took 2.28 of a 4.1 ms stall; about 1.0 ms per frame of that was this addon's `utils::resource::OnInitResourceView`, and 0.7 ms was inside `resource_view_handles`.
+
+**What we do**
+
+`resource_tracking.hpp` registers its own `init_resource_view` event handler instead of relying on the shared handler's set growth. For a non-zero resource it calls `renodx::utils::resource::UpdateResourceInfo`; when the resource description type is buffer, it clears `resource_info->resource_view_handles`. Textures are left untouched. The handler runs as its own ReShade event handler, not inside an `on_init_resource_view_info` callback that runs under the view entry lock. It returns nothing and does not alter the resource info description or callbacks.
+
+**Why it is safe**
+
+- This addon never reads `resource_view_handles` for any resource, and the separate `renodx-ue-extended` addon is not changed or hooked; its behaviour stays the same.
+- The set is cleared only for buffer resources. Texture resource view handle sets are unchanged for other readers.
+- `UpdateResourceInfo` still runs on the resource, so the shared resource info is updated as before.
+
+**When it steps aside**
+
+- Resource handle is 0: return without updating.
+- Resource description type is not buffer: the update lambda does nothing and the set stays as shared tracking left it.
+- Resource has no info entry: `UpdateResourceInfo` finds nothing and does nothing.
+- No pattern or hook, so no installation failure path. No toggle.
+
+**Measured effect**
+
+- Baseline: about 1.0 ms per frame of dynamic buffer SRV renaming was this handler, 0.7 ms inside `resource_view_handles`.
+- The standalone frame-time effect of this change is not measured separately.
+
+**Code**
+
+- File: `src/games/fate-extra/resource_tracking.hpp`
+- Main function: `OnInitResourceView`; registration in `src/games/fate-extra/addon.cpp`
+- Target RVA: none; ReShade `init_resource_view` event
+- Toggle: none
+
+### No Streamline frame generation work while frame generation is off
+
+**What the addon did**
+
+On NVIDIA devices, `streamline::Initialize` loaded Streamline features based on "not FSR": DLSS, DLSS-G, Reflex and PCL were loaded and their functions resolved even when Frame Generation was off. Streamline's DLSS-G plugin costs about 0.84 ms in Present and about 3 ms per frame on its own thread even with Frame Generation off. Present runs on the RHI thread.
+
+**What we do**
+
+`streamline.hpp` checks the startup frame generation setting, not the live setting: `dlss_frame_generation` is true only when `startup_frame_generation` is DLSS. If true, it loads `{DLSS, DLSS_G, Reflex, PCL}` (4 features). Otherwise it loads only `{DLSS}` (1 feature). It resolves DLSS-G and latency functions only when `dlss_frame_generation` is true; otherwise it sets `dlssg_supported` and `latency_supported` false. DLSS super resolution loading and the device interface upgrade still happen when DLSS is supported, so DLSS upscaling with Frame Generation off still works. FSR frame generation and DLSS frame generation after a restart follow their existing paths.
+
+The addon's DLSS-G event handlers check `Active()`, which requires both `dlssg_supported` and `latency_supported`, and `OnFinishPresent` checks the DLSS-G state pointer for null before calling it. With unresolved feature functions, those paths return early. When Frame Generation is switched live from Off or FSR to DLSS, the existing `Needs Game Restart.` line shows and no DLSS-G work runs until restart.
+
+**Why it is safe**
+
+- The startup setting is fixed for the process, the same setting the UI already uses to show `Needs Game Restart.`. Features are loaded according to that setting.
+- DLSS-G, Reflex and PCL function pointers are only resolved when those features are loaded, and no code path calls them when their support flags are false or their pointers are null.
+- DLSS upscaling still loads only DLSS as before; FSR frame generation and DLSS frame generation after a restart keep their existing loading and swapping paths.
+
+**When it steps aside**
+
+- Startup frame generation is not DLSS: only the DLSS feature loads; DLSS-G/Reflex/PCL pointers stay null and support flags false.
+- DLSS-G or latency unsupported on the adapter: the corresponding support flag stays false and `Active()` is false.
+- Live Frame Generation changed away from the startup mode: shows `Needs Game Restart.`; the loading decision does not change until restart.
+- Streamline DLL missing or initialization fails: logs once and disables DLSS as before.
+- No pattern and no toggle; this is controlled by the Frame Generation startup setting.
+
+**Measured effect**
+
+- With Frame Generation off, before this change: about 0.84 ms in Present and about 3 ms per frame on Streamline's own thread.
+- The post-change saving is not measured separately; validation expected no DLSS-G plugin threads with Frame Generation off.
+
+**Code**
+
+- File: `src/games/fate-extra/streamline.hpp` (startup setting saved in `src/games/fate-extra/addon.cpp`; guards in `src/games/fate-extra/frame_generation/dlssg.hpp`)
+- Main function: `Initialize`
+- Target RVA: none; no game hook
+- Toggle: none
+
+### No vertex and index buffer tracking
+
+**What the addon did**
+
+Setting `renodx::utils::state::use_snapshot = true` makes the shared state tracker subscribe to every state event, including `bind_vertex_buffers` and `bind_index_buffer`. The addon only uses the snapshot around the TAAU compute dispatch, which never touches input assembler state; frame generation only reads render targets. The extra event subscriptions made command translation workers run ReShade's address lookup on every vertex and index buffer bind: 1.23 ms of lock time for vertex buffers and 1.26 ms for index buffers in the baseline trace.
+
+**What we do**
+
+`addon.cpp` keeps `use_snapshot = true`. On `DLL_PROCESS_ATTACH`, after `renodx::mods::shader::Use` (which calls `state::Use`, possibly more than once), it calls `renodx::utils::state::shared.UnregisterEvent` for `bind_vertex_buffers` (`state::OnBindVertexBuffers`) and `bind_index_buffer` (`state::OnBindIndexBuffer`). This deactivates only this module's event records in the shared tracker; other addons keep their subscriptions. Detach needs no extra call because the later unregister is a no-op for an inactive event.
+
+`GetSnapshot` now has no known vertex buffer slots and no known index buffer, so `Apply` leaves both untouched on the command list. Updating the shared `state.hpp` is not part of this change; the snapshot is still used for compute state.
+
+**Why it is safe**
+
+- The snapshot is only consumed around the TAAU compute dispatch, which has no vertex or index buffer state. Frame generation only reads render targets.
+- No other path in this addon reads vertex or index state or replays a snapshot around a draw.
+- Unregistering the event only removes this addon's subscription in the shared tracker; shared `src/utils` code and other addons are unchanged.
+
+**When it steps aside**
+
+- Process detach: this addon's shared state unregistration removes remaining events; the explicitly inactive vertex and index events need no extra unregister.
+- Frame generation and upscaling paths that read render targets or compute state are unaffected.
+- No pattern and no toggle; always active after attach.
+
+**Measured effect**
+
+- Baseline worker lock time for ReShade's lookup: 1.23 ms for vertex buffers and 1.26 ms for index buffers.
+- Per-thread heap cache plus no vertex and index buffer tracking: translation worker time fell from 22.7 to 17.7 ms per frame, summed over all workers, in two different captures.
+- The vertex/index event change alone is not measured separately.
+
+**Code**
+
+- File: `src/games/fate-extra/addon.cpp` (`DLL_PROCESS_ATTACH`, after `renodx::mods::shader::Use`)
+- Main functions: `DllMain`; shared tracker events `state::OnBindVertexBuffers`, `state::OnBindIndexBuffer`
+- Target RVA: none; ReShade/shared state events
+- Toggle: none
+
+## Tried or checked, and not used
+
+- **Skipping identical bone uploads**: only about 3% of bone uploads are identical, so this idea was dropped. The bone upload hook does not compare old and new bone matrices.
+- **Skipping a material update as a whole when only unused parameters changed**: measured 400,930 such updates with 0 changed results in the capture, but 8 changed results were logged before the capture, all in the texture pointer part of the buffer. Skipping the full update was rejected. Only expression evaluation is reused; texture lookup, upload and bookkeeping still run.
+- **Keeping enlarged world bounds for same-place object updates (bounds wobble)**: measured in Tracy with plots `Bounds inside 5%`, `Bounds inside 10%`, `Bounds inside 20%` for margins 0.05, 0.10 and 0.20. No code change was made; the hook currently requires all four input buffers to be identical.
+- **Hair shadow view statistics**: the Tracy build still measures `Hair shadow views`, `Hair shadow views empty`, `Hair shadow views hidden` and `Hair shadow meshes`. No skipping of hair shadow views was implemented. The implemented feedback buffer change only reuses the hair shadow view's buffer creation, and hidden characters are handled later through the engine's deferred skeleton setting.
+- **Heavy measurement hooks**: the material update measurement hook added about 1 ms per frame and was removed. The broad unchanged-work counters cost 1.5 ms per frame and were removed in favour of the current targeted plots and checks. Current measurements and checks exist only in the Tracy build; the corresponding check toggles and `Count Unchanged Work` turn their overhead off.
+- **Reusing a bounding sphere cached inside the light element**: not used. The replacement walk still calls the virtual `GetBoundingSphere`, so overridden implementations keep working; caching is done per job in the hook-local cache.
+
+## How to verify a change
+
+Build both the Release addon and the Tracy addon. All plots and check toggles below exist only in the Tracy build; the Release build has no counters or checks. All game improvement toggles are in the `Performance` section, default on, and are hidden when their hooks did not install. When a hook is not installed, our code is present but never called, and the game runs the original functions.
+
+There are two Tracy-only pass/fail check toggles. Their failure counters must be 0:
+
+- `Check Material Updates` (`CheckMaterialUpdates`): `Material updates check failed` must be 0.
+- `Check Buffer Updates` (`CheckBufferUpdates`): `Buffer view updates check failed` must be 0.
+
+Keep the relevant check on during a correctness pass through NPCs, area changes, menu and cutscene. Turn both checks off for timing runs. The material check runs the original again in a scratch buffer; the buffer check asks ReShade for the view's resource and description and compares them. `Count Unchanged Work` (`CountUnchangedWork`) gates the object update counts, bounds plots, feedback buffer counts and hair shadow stats; turn it off for timing after checking the counts. All other optimizations have no pass/fail counter; verify them with their plots and an on-screen A/B of their toggle.
+
+| Optimization | Tracy plots and check toggle | What must be 0 | On screen |
+| --- | --- | --- | --- |
+| Fast Bone Upload | Plots `Bones copied`, `Bone copies`; no check toggle | No counter; none expected | Characters and skeletal meshes animate normally: no exploded or frozen limbs. A/B the toggle. |
+| Skip Render Target Wait | Plots `Render target waits skipped`, `Render target tidy waits skipped`; no check toggle | No check counter; no wait left under `TransitionTargetsWritable` or `TickPoolElements` on captures | No flicker, wrong or missing textures. Test A/B standing near NPCs, running, area change, loading, cutscene, menu, resolution change, quit. |
+| Fast Light Interactions | No dedicated plot or check toggle; Tracy zone time for the light job at `0x25B75B0` | No check counter | Lights and shadows on characters and objects are correct: no missing or wrong lights. A/B near NPCs, running, area change, loading, cutscene, menu, resolution change, quit. |
+| Fast Material Updates | `Check Material Updates` on. Plots `Material updates`, `Material updates reused`, `Material updates redone`, `Material update ms`, `Material update check ms` | `Material updates check failed` = 0 | Expressions, dissolve and fade, lighting on skin and clothes look the same with toggle on and off. Run check on from startup through area changes, menu and cutscene; then check off and A/B timing. |
+| Fast Buffer Updates | `Check Buffer Updates` on. Plots `Buffer view updates`, `Buffer view updates fast`, `Buffer view updates check failed`, `Buffer view update ms` | `Buffer view updates check failed` = 0 | Characters are not exploded or frozen (bone data goes through these views). Check through NPCs, area changes, menu, cutscene; then check off and A/B timing. |
+| Skip Unchanged Objects | `Count Unchanged Work` on. Plots `Object updates`, `Object updates identical`, `Object updates same place`, `Object updates skipped`, `Object updates identical kept`; timing plots `Unchanged work count ms`, `Object update hook ms` | No check counter | No motion blur or ghosting on objects that just stopped; cloth moves correctly; shadows and lights update when objects start moving again. A/B standing near NPCs, running, camera turned away, area change, cutscene, menu. |
+| Reuse Feedback Buffer | `Count Unchanged Work` on. Plots `Feedback buffers created`, `Feedback buffers reused`; hair shadow plots | No check counter | Textures must not stay blurry or show missing virtual texture pages. Test area changes and cutscenes. |
+| Skip Render Thread Stop | Plots `Render thread stops`, `Render thread stops skipped`, `Render thread stop ms`, `Previous stop wait ms`, `Resource cleanup ms`; no check toggle | No check counter. Expected: `Previous stop wait ms` near 0 | No crashes, flicker, wrong or missing textures; input should not feel heavier. Test standing near NPCs A/B, running, area change, loading, cutscene, menu, resolution change, quit. |
+| Large Upload Pool | Plot `Upload pools created`; `Check Buffer Updates` on for view checks. Also watch `Buffer view updates fast` versus `Buffer view updates` | `Buffer view updates check failed` = 0 | Characters look the same; bone data passes through these views. Test NPC area, area change, menu, cutscene. Remember the change fully applies after a game restart. |
+| Skip Hidden Skeletons | No new plot. Use `Bone copies` (and `Bones copied`) and `Buffer view updates` / `Buffer view updates fast`; `Check Buffer Updates` should stay at 0 failures | `Buffer view updates check failed` = 0 if that check is on | Characters near and far, quick camera turns toward NPCs that were behind, shadows of characters outside the view, cutscene, area change, quit. Expected from the engine code: when a character is drawn again after skipped updates, its motion vectors can lack the animation part for one frame. |
+| Local descriptor tracking | No dedicated plot or check toggle; watch translation-worker lock time and RHI waits in Tracy | No check counter | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
+| Per-thread descriptor heap cache | No dedicated plot or check toggle; watch translation-worker time in Tracy | No check counter | Same image with all upscaling modes; no visual change expected. |
+| Keep buffer views out of resource view tracking | No dedicated plot or check toggle; watch RHI thread time in Tracy | No check counter | Same image with DLSS/FSR upscaling and frame generation; no visual change expected. |
+| No Streamline frame generation work while off | No dedicated plot or check toggle; verify no DLSS-G plugin threads with Frame Generation off | No check counter; no DLSS-G/Reflex/PCL work with Frame Generation off | With Frame Generation off, DLSS upscaling works. FSR frame generation and DLSS frame generation after restart look the same as before. Switching Frame Generation live shows `Needs Game Restart.`. Test game exit. |
+| No vertex and index buffer tracking | No dedicated plot or check toggle; watch translation-worker lock time in Tracy | No check counter | TAAU, FSR and DLSS upscaling images, frame generation, resolution change, area change, menu, quit all look the same as before. |
