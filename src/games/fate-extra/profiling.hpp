@@ -46,6 +46,11 @@ struct FrameStats {
   uint64_t bones_copied = 0u;
   uint64_t bone_copies = 0u;
   uint64_t render_target_waits_skipped = 0u;
+  uint64_t render_thread_stops = 0u;
+  uint64_t render_thread_stops_skipped = 0u;
+  double render_thread_stop_ms = 0.0;
+  double previous_stop_wait_ms = 0.0;
+  double resource_cleanup_ms = 0.0;
   uint64_t material_updates = 0u;
   uint64_t material_updates_reused = 0u;
   uint64_t material_updates_redone = 0u;
@@ -666,6 +671,11 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
   TracyPlot("Bones copied", static_cast<int64_t>(snapshot.bones_copied));
   TracyPlot("Bone copies", static_cast<int64_t>(snapshot.bone_copies));
   TracyPlot("Render target waits skipped", static_cast<int64_t>(snapshot.render_target_waits_skipped));
+  TracyPlot("Render thread stops", static_cast<int64_t>(snapshot.render_thread_stops));
+  TracyPlot("Render thread stops skipped", static_cast<int64_t>(snapshot.render_thread_stops_skipped));
+  TracyPlot("Render thread stop ms", snapshot.render_thread_stop_ms);
+  TracyPlot("Previous stop wait ms", snapshot.previous_stop_wait_ms);
+  TracyPlot("Resource cleanup ms", snapshot.resource_cleanup_ms);
   TracyPlot("Material updates", static_cast<int64_t>(snapshot.material_updates));
   TracyPlot("Material updates reused", static_cast<int64_t>(snapshot.material_updates_reused));
   TracyPlot("Material updates redone", static_cast<int64_t>(snapshot.material_updates_redone));
