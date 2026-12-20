@@ -38,6 +38,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Skip Render Thread Stop | Game | Render thread (wait for RHI) | Skip Render Thread Stop, `SkipRenderThreadStop` | Yes | `render_thread_stop.hpp` |
 | Large Upload Pool | Game | RHI thread (through buffer view updates) | Large Upload Pool, `LargeUploadPool` | New pools only; restart for full effect | `upload_pool.hpp` |
 | Skip Hidden Skeletons | Game | Render thread and RHI thread (fewer buffer view updates) | Skip Hidden Skeletons, `SkipHiddenSkeletons` | Yes | `skeleton_updates.hpp` |
+| Keep Scene Texture Size | Game | Render thread and RHI thread (no scene texture recreation) | Keep Scene Texture Size, `KeepSceneTextureSize` | Yes | `scene_texture_size.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
@@ -509,7 +510,7 @@ Engine 4.27 has a built-in deferred skeletal dynamic data path behind the cvar `
 
 **What we do**
 
-`skeleton_updates.hpp` does not install a function hook. It finds a unique byte pattern at RVA `0x3965262`. The `mov rax, [rip + disp32]` at match `+6` has its displacement at `+9` and its next instruction at `+13`; the resolved address is the main module's pointer to the cvar data. At scan time it checks that the target lies inside the main module image, that the pointer is non-null, and that both `int32` values are 0 or 1. It remembers the original render-thread value.
+`skeleton_updates.hpp` does not install a function hook. It uses the shared cvar scan and render-thread write in `console_variable.hpp` and finds a unique byte pattern at RVA `0x3965262`. The `mov rax, [rip + disp32]` at match `+6` has its displacement at `+9` and its next instruction at `+13`; the resolved address is the main module's pointer to the cvar data. At scan time it checks that the target lies inside the main module image, that the pointer is non-null, and that both `int32` values are 0 or 1. It remembers the original render-thread value.
 
 `ApplySetting` writes the render-thread value (`values[1]`) with `std::atomic_ref<int32_t>` relaxed only when it differs from the wanted value: 1 when the option is on, the original value when the option is off. It never writes the game-thread value at `+0`. `ApplySetting` runs once at install and once per present on the owning device through the addon's `OnPresent` handler. On `destroy_device`, the original render-thread value is restored.
 
@@ -536,10 +537,49 @@ Engine 4.27 has a built-in deferred skeletal dynamic data path behind the cvar `
 
 **Code**
 
-- File: `src/games/fate-extra/skeleton_updates.hpp`
+- Files: `src/games/fate-extra/skeleton_updates.hpp`, `src/games/fate-extra/console_variable.hpp`
 - Main functions: `ApplySetting`, `OnPresent`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVA: pattern at `0x3965262` in the render-thread skeleton update path (`UpdateDynamicData_RenderThread` is at `0x3965090`)
 - Setting: label `Skip Hidden Skeletons`, key `SkipHiddenSkeletons`
+
+### Keep Scene Texture Size
+
+**What the game does**
+
+The dialogue portrait is a scene capture that needs a 1400x1440 scene buffer while the main view needs 1280x720. `FSceneRenderTargets::ComputeDesiredSize` at RVA `0x2532470` resizes the shared scene render textures to the largest request of the last 3 frames, so they grow when a portrait appears and shrink when it disappears. Each resize releases them and every unused pool texture, and recreates all in one frame: when a portrait appears, about 404 MB and 25 ms of creation (40 to 42 ms frames); when it disappears, about 275 MB and 20 ms of creation (35 to 36 ms frames). The engine's own setting `r.SceneRenderTargetResizeMethod` (0 = requested size, 1 = screen, 2 = grow only) is read only there, from its render thread value.
+
+**What we do**
+
+`scene_texture_size.hpp` does not install a function hook. It uses the shared cvar scan and render-thread write in `console_variable.hpp` and finds a unique byte pattern at RVA `0x253259e`. The `mov rcx, [rip + disp32]` at match `+0` has its displacement at `+3` and its next instruction at `+7`; the resolved address is the main module's pointer to the cvar data. At scan time it checks that the target lies inside the main module image, that the pointer is non-null, and that both `int32` values are 0, 1 or 2. It remembers the original render-thread value.
+
+`ApplySetting` writes the render-thread value (`values[1]`) with `std::atomic_ref<int32_t>` relaxed only when it differs from the wanted value: 2 when the option is on, the original value when the option is off. It never writes the game-thread value at `+0`. `ApplySetting` runs once at install and once per present on the owning device through the addon's `OnPresent` handler. On `destroy_device`, the original render-thread value is restored.
+
+**Why it is safe**
+
+- This uses the engine's own grow-only resize mode instead of changing game code. The shared scene textures stay at the largest size requested, while the view rect still follows the current size.
+- The cvar pointer and both shadow values are validated before use. The game-thread value is never written.
+- All incoming and outgoing values are 0, 1 or 2. On device destroy the original value is restored.
+- Limits: the first portrait of a session still stutters once, and so does a later larger size. The textures stay large after lowering the render scale or resolution, until the option is turned off or the game restarts. Turning the option off live restores the requested-size behaviour and causes one more resize.
+
+**When it steps aside**
+
+- Option off: writes the original render-thread value through the same once-per-present check.
+- Pattern missing, main module unavailable, decoded target outside the image, null cvar data pointer, or a value outside 0..2: one warning, setting hidden, cvar untouched.
+- Non-D3D12 device: nothing installed.
+- Present from another device: ignored.
+- Device destroy restores the original render-thread value.
+
+**Measured effect**
+
+- Not measured yet; baseline numbers only.
+- Baseline evidence: a portrait appearing costs about 404 MB and 25 ms of creation (40 to 42 ms frames); a portrait disappearing costs about 275 MB and 20 ms of creation (35 to 36 ms frames).
+
+**Code**
+
+- Files: `src/games/fate-extra/scene_texture_size.hpp`, `src/games/fate-extra/console_variable.hpp`
+- Main functions: `ApplySetting`, `OnPresent`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVA: pattern at `0x253259e`; `ComputeDesiredSize` at `0x2532470`
+- Setting: label `Keep Scene Texture Size`, key `KeepSceneTextureSize`
 
 ## Addon optimizations
 
@@ -773,6 +813,7 @@ Keep the relevant check on during a correctness pass through NPCs, area changes,
 | Skip Render Thread Stop | Plots `Render thread stops`, `Render thread stops skipped`, `Render thread stop ms`, `Previous stop wait ms`, `Resource cleanup ms`; no check toggle | No check counter. Expected: `Previous stop wait ms` near 0 | No crashes, flicker, wrong or missing textures; input should not feel heavier. Test standing near NPCs A/B, running, area change, loading, cutscene, menu, resolution change, quit. |
 | Large Upload Pool | Plot `Upload pools created`; `Check Buffer Updates` on for view checks. Also watch `Buffer view updates fast` versus `Buffer view updates` | `Buffer view updates check failed` = 0 | Characters look the same; bone data passes through these views. Test NPC area, area change, menu, cutscene. Remember the change fully applies after a game restart. |
 | Skip Hidden Skeletons | No new plot. Use `Bone copies` (and `Bones copied`) and `Buffer view updates` / `Buffer view updates fast`; `Check Buffer Updates` should stay at 0 failures | `Buffer view updates check failed` = 0 if that check is on | Characters near and far, quick camera turns toward NPCs that were behind, shadows of characters outside the view, cutscene, area change, quit. Expected from the engine code: when a character is drawn again after skipped updates, its motion vectors can lack the animation part for one frame. |
+| Keep Scene Texture Size | No new plot. Existing `CreateResource` zones and Hitch messages show the result | No check counter | Portraits appear and disappear several times with the toggle on, then off/on, resolution and upscaler quality change, frame generation, cutscene, area change, menu, quit. Expected: no `CreateResource` burst after the first portrait. The first portrait of a session still stutters once, and so does a later larger size; textures stay large after lowering the render scale or resolution until the option is turned off or the game restarts; turning it off live causes one more resize. |
 | Local descriptor tracking | No dedicated plot or check toggle; watch translation-worker lock time and RHI waits in Tracy | No check counter | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot or check toggle; watch translation-worker time in Tracy | No check counter | Same image with all upscaling modes; no visual change expected. |
 | Keep buffer views out of resource view tracking | No dedicated plot or check toggle; watch RHI thread time in Tracy | No check counter | Same image with DLSS/FSR upscaling and frame generation; no visual change expected. |
