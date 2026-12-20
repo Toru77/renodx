@@ -38,6 +38,11 @@ using RequestPreloadCharacter = uint64_t(__fastcall*)(uint64_t character_name, v
 using RequestPreloadCharacterDefault = uint64_t(__fastcall*)(uint64_t character_name);
 using RequestAsset = uint8_t(__fastcall*)(uint8_t* context, uint8_t* soft_path);
 using WasRecentlyRendered = bool(__fastcall*)(uint8_t* actor, float tolerance);
+using GenerateText = uint64_t(__fastcall*)(uint64_t widget, uint64_t text);
+using ParseText = uint64_t(__fastcall*)(uint64_t widget, uint64_t text);
+using ClearOldCharacters = uint64_t(__fastcall*)(uint64_t widget);
+using CreateCharacters = uint64_t(__fastcall*)(uint64_t widget, uint64_t first, uint64_t last, uint64_t clear);
+using AddChild = uint64_t(__fastcall*)(uint64_t panel, uint64_t child);
 
 struct OwnerStats {
   std::string class_name;
@@ -63,9 +68,17 @@ struct State {
   RequestPreloadCharacterDefault request_preload_character_default = nullptr;
   RequestAsset request_asset = nullptr;
   WasRecentlyRendered was_recently_rendered = nullptr;
+  GenerateText generate_text = nullptr;
+  ParseText parse_text = nullptr;
+  ClearOldCharacters clear_old_characters = nullptr;
+  CreateCharacters create_characters = nullptr;
+  AddChild add_child = nullptr;
   reshade::api::device* device = nullptr;
   int64_t qpc_frequency = 0;
   uint32_t depth = 0u;
+  uint32_t generate_text_depth = 0u;
+  int64_t add_child_ticks = 0;
+  uint64_t add_child_calls = 0u;
   uint64_t tick_index = 0u;
   uint32_t window_ticks = 0u;
   std::unordered_map<const void*, OwnerStats> owners;
@@ -122,6 +135,39 @@ inline constexpr std::array<int, 71> WAS_RECENTLY_RENDERED_PATTERN = {
     0x85, 0xC0, 0x74, 0x4C, 0x48, 0x8B, 0x13, 0x48, 0x8B, 0xCB, 0x0F, 0x29, 0x74, 0x24, 0x30, 0xF3, 0x0F,
     0x10, 0xB0, 0xB0, 0x05, 0x00, 0x00, 0xFF, 0x92, 0xF8, 0x05, 0x00, 0x00, 0xF3, 0x0F, 0x58, 0x35, -1,
     -1, -1, -1,
+};
+
+inline constexpr std::array<int, 63> GENERATE_TEXT_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x81, 0x94, 0x04, 0x00, 0x00,
+    0x48, 0x8B, 0xF9, 0x89, 0x81, 0x04, 0x05, 0x00, 0x00, 0xC7, 0x81, 0x00, 0x05, 0x00, 0x00, 0x00,
+    0x00, 0x80, 0x3F, 0xE8, -1, -1, -1, -1, 0x44, 0x8B, 0x87, 0x88, 0x04, 0x00, 0x00, 0x41,
+    0xB1, 0x01, 0x41, 0xFF, 0xC8, 0x33, 0xD2, 0x48, 0x8B, 0xCF, 0xE8, -1, -1, -1, -1,
+};
+
+inline constexpr std::array<int, 63> PARSE_TEXT_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89, 0x7C, 0x24, 0x18, 0x4C,
+    0x89, 0x74, 0x24, 0x20, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xA9, 0x48, 0x81, 0xEC, 0xD0, 0x00, 0x00,
+    0x00, 0x48, 0x8B, 0xF9, 0x48, 0x8B, 0xDA, 0x48, 0x81, 0xC1, 0x30, 0x05, 0x00, 0x00, 0xE8, -1,
+    -1, -1, -1, 0x48, 0x8B, 0xD3, 0x48, 0x8D, 0x4D, 0xC7, 0xE8, -1, -1, -1, -1,
+};
+
+inline constexpr std::array<int, 43> CLEAR_OLD_CHARACTERS_PATTERN = {
+    0x48, 0x8B, 0xC4, 0x48, 0x83, 0xEC, 0x48, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x70, 0x18, 0x48,
+    0x89, 0x78, 0xF8, 0x4C, 0x89, 0x60, 0xF0, 0x4C, 0x89, 0x68, 0xE8, 0x4C, 0x89, 0x70, 0xE0, 0x4C,
+    0x8B, 0xF1, 0x4C, 0x89, 0x78, 0xD8, 0xE8, -1, -1, -1, -1,
+};
+
+inline constexpr std::array<int, 63> CREATE_CHARACTERS_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x6C, 0x24, 0x20, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55,
+    0x41, 0x56, 0x48, 0x83, 0xEC, 0x60, 0x45, 0x33, 0xF6, 0x4C, 0x63, 0xE2, 0x41, 0x8B, 0xF0, 0x48,
+    0x8B, 0xF9, 0x45, 0x84, 0xC9, 0x74, 0x40, 0x48, 0x81, 0xC1, 0x38, 0x04, 0x00, 0x00, 0x44, 0x89,
+    0x71, 0x08, 0x44, 0x39, 0x71, 0x0C, 0x74, 0x07, 0x33, 0xD2, 0xE8, -1, -1, -1, -1,
+};
+
+inline constexpr std::array<int, 44> ADD_CHILD_PATTERN = {
+    0x40, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x68, 0x48, 0x8B, 0xF2, 0x48, 0x8B, 0xF9, 0x48, 0x85, 0xD2,
+    0x0F, 0x84, -1, -1, -1, -1, 0x80, 0xB9, 0x18, 0x01, 0x00, 0x00, 0x00, 0x75, 0x0D, 0x83,
+    0xB9, 0x10, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x8F, -1, -1, -1, -1,
 };
 
 inline std::string ClassName(const void* object) {
@@ -315,12 +361,120 @@ inline uint8_t __fastcall HookRequestAsset(uint8_t* context, uint8_t* soft_path)
   return result;
 }
 
+inline uint64_t __fastcall HookGenerateText(uint64_t widget, uint64_t text) {
+  if (!game_objects::IsGameThread() || !TracyIsConnected) {
+    return state.generate_text(widget, text);
+  }
+  ZoneScopedN("Generate text");
+  int32_t widgets_before = 0;
+  if (widget != 0u) {
+    std::memcpy(&widgets_before, reinterpret_cast<const uint8_t*>(widget) + 0x450, sizeof(widgets_before));
+  }
+  state.add_child_ticks = 0;
+  state.add_child_calls = 0u;
+  ++state.generate_text_depth;
+  const uint64_t result = state.generate_text(widget, text);
+  --state.generate_text_depth;
+  int32_t chars = 0;
+  int32_t widgets_after = 0;
+  int32_t lines = 0;
+  if (widget != 0u) {
+    const uint8_t* const widget_bytes = reinterpret_cast<const uint8_t*>(widget);
+    std::memcpy(&chars, widget_bytes + 0x488, sizeof(chars));
+    std::memcpy(&widgets_after, widget_bytes + 0x450, sizeof(widgets_after));
+    std::memcpy(&lines, widget_bytes + 0x440, sizeof(lines));
+  }
+  const std::string zone_text = std::format(
+      "chars={} widgets {} -> {} lines={} add_child_us={:.1f} add_child_calls={}",
+      chars, widgets_before, widgets_after, lines, TicksToUs(state.add_child_ticks), state.add_child_calls);
+  ZoneText(zone_text.data(), zone_text.size());
+  return result;
+}
+
+inline uint64_t __fastcall HookParseText(uint64_t widget, uint64_t text) {
+  if (!game_objects::IsGameThread() || !TracyIsConnected) {
+    return state.parse_text(widget, text);
+  }
+  ZoneScopedN("Parse text");
+  int32_t widgets_before = 0;
+  if (widget != 0u) {
+    std::memcpy(&widgets_before, reinterpret_cast<const uint8_t*>(widget) + 0x450, sizeof(widgets_before));
+  }
+  const uint64_t result = state.parse_text(widget, text);
+  int32_t widgets_after = 0;
+  if (widget != 0u) {
+    std::memcpy(&widgets_after, reinterpret_cast<const uint8_t*>(widget) + 0x450, sizeof(widgets_after));
+  }
+  const std::string zone_text = std::format("widgets {} -> {}", widgets_before, widgets_after);
+  ZoneText(zone_text.data(), zone_text.size());
+  return result;
+}
+
+inline uint64_t __fastcall HookClearOldCharacters(uint64_t widget) {
+  if (!game_objects::IsGameThread() || !TracyIsConnected) {
+    return state.clear_old_characters(widget);
+  }
+  ZoneScopedN("Clear old characters");
+  int32_t widgets_before = 0;
+  if (widget != 0u) {
+    std::memcpy(&widgets_before, reinterpret_cast<const uint8_t*>(widget) + 0x450, sizeof(widgets_before));
+  }
+  const uint64_t result = state.clear_old_characters(widget);
+  int32_t widgets_after = 0;
+  if (widget != 0u) {
+    std::memcpy(&widgets_after, reinterpret_cast<const uint8_t*>(widget) + 0x450, sizeof(widgets_after));
+  }
+  const std::string zone_text = std::format("widgets {} -> {}", widgets_before, widgets_after);
+  ZoneText(zone_text.data(), zone_text.size());
+  return result;
+}
+
+inline uint64_t __fastcall HookCreateCharacters(
+    uint64_t widget, uint64_t first, uint64_t last, uint64_t clear) {
+  if (!game_objects::IsGameThread() || !TracyIsConnected) {
+    return state.create_characters(widget, first, last, clear);
+  }
+  ZoneScopedN("Create characters");
+  int32_t widgets_before = 0;
+  if (widget != 0u) {
+    std::memcpy(&widgets_before, reinterpret_cast<const uint8_t*>(widget) + 0x450, sizeof(widgets_before));
+  }
+  const uint64_t result = state.create_characters(widget, first, last, clear);
+  int32_t widgets_after = 0;
+  if (widget != 0u) {
+    std::memcpy(&widgets_after, reinterpret_cast<const uint8_t*>(widget) + 0x450, sizeof(widgets_after));
+  }
+  const std::string zone_text = std::format(
+      "first={} last={} clear={} widgets {} -> {}",
+      static_cast<uint32_t>(first), static_cast<uint32_t>(last), static_cast<uint32_t>(clear & 0xFFu),
+      widgets_before, widgets_after);
+  ZoneText(zone_text.data(), zone_text.size());
+  return result;
+}
+
+inline uint64_t __fastcall HookAddChild(uint64_t panel, uint64_t child) {
+  if (state.generate_text_depth == 0u || !game_objects::IsGameThread() || !TracyIsConnected) {
+    return state.add_child(panel, child);
+  }
+  LARGE_INTEGER start = {};
+  LARGE_INTEGER end = {};
+  QueryPerformanceCounter(&start);
+  const uint64_t result = state.add_child(panel, child);
+  QueryPerformanceCounter(&end);
+  state.add_child_ticks += end.QuadPart - start.QuadPart;
+  ++state.add_child_calls;
+  return result;
+}
+
 inline void OnGameTick() {
   if (!TracyIsConnected) {
     state.owners.clear();
     state.window_ticks = 0u;
     state.tick_index = 0u;
     state.depth = 0u;
+    state.generate_text_depth = 0u;
+    state.add_child_ticks = 0;
+    state.add_child_calls = 0u;
     return;
   }
   {
@@ -460,6 +614,48 @@ inline void OnInitDevice(reshade::api::device* device) {
       state.was_recently_rendered = reinterpret_cast<WasRecentlyRendered>(
           const_cast<uint8_t*>(was_recently_rendered));
     }
+    const uint8_t* const generate_text =
+        pattern_scan::FindUniquePattern(text.begin, text.size, GENERATE_TEXT_PATTERN);
+    if (generate_text == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra update_stats: generate text pattern not found; Generate text unavailable.");
+    } else {
+      state.generate_text = reinterpret_cast<GenerateText>(const_cast<uint8_t*>(generate_text));
+    }
+    const uint8_t* const parse_text =
+        pattern_scan::FindUniquePattern(text.begin, text.size, PARSE_TEXT_PATTERN);
+    if (parse_text == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra update_stats: parse text pattern not found; Parse text unavailable.");
+    } else {
+      state.parse_text = reinterpret_cast<ParseText>(const_cast<uint8_t*>(parse_text));
+    }
+    const uint8_t* const clear_old_characters =
+        pattern_scan::FindUniquePattern(text.begin, text.size, CLEAR_OLD_CHARACTERS_PATTERN);
+    if (clear_old_characters == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra update_stats: clear old characters pattern not found; Clear old characters unavailable.");
+    } else {
+      state.clear_old_characters = reinterpret_cast<ClearOldCharacters>(
+          const_cast<uint8_t*>(clear_old_characters));
+    }
+    const uint8_t* const create_characters =
+        pattern_scan::FindUniquePattern(text.begin, text.size, CREATE_CHARACTERS_PATTERN);
+    if (create_characters == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra update_stats: create characters pattern not found; Create characters unavailable.");
+    } else {
+      state.create_characters = reinterpret_cast<CreateCharacters>(
+          const_cast<uint8_t*>(create_characters));
+    }
+    const uint8_t* const add_child =
+        pattern_scan::FindUniquePattern(text.begin, text.size, ADD_CHILD_PATTERN);
+    if (add_child == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra update_stats: add child pattern not found; Add child unavailable.");
+    } else {
+      state.add_child = reinterpret_cast<AddChild>(const_cast<uint8_t*>(add_child));
+    }
   }
 
   std::vector<renodx::utils::detour::Function> hooks;
@@ -484,6 +680,21 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (state.request_asset != nullptr) {
     hooks.emplace_back(&state.request_asset, &HookRequestAsset);
   }
+  if (state.generate_text != nullptr) {
+    hooks.emplace_back(&state.generate_text, &HookGenerateText);
+  }
+  if (state.parse_text != nullptr) {
+    hooks.emplace_back(&state.parse_text, &HookParseText);
+  }
+  if (state.clear_old_characters != nullptr) {
+    hooks.emplace_back(&state.clear_old_characters, &HookClearOldCharacters);
+  }
+  if (state.create_characters != nullptr) {
+    hooks.emplace_back(&state.create_characters, &HookCreateCharacters);
+  }
+  if (state.add_child != nullptr) {
+    hooks.emplace_back(&state.add_child, &HookAddChild);
+  }
   if (hooks.empty()) return;
   state.device = device;
   try {
@@ -498,7 +709,15 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.request_preload_character_default = nullptr;
     state.request_asset = nullptr;
     state.was_recently_rendered = nullptr;
+    state.generate_text = nullptr;
+    state.parse_text = nullptr;
+    state.clear_old_characters = nullptr;
+    state.create_characters = nullptr;
+    state.add_child = nullptr;
     state.device = nullptr;
+    state.generate_text_depth = 0u;
+    state.add_child_ticks = 0;
+    state.add_child_calls = 0u;
     renodx::utils::log::e("fate-extra update_stats: hook installation failed: ", error.what());
   }
 }
@@ -528,6 +747,21 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     if (state.request_asset != nullptr) {
       hooks.emplace_back(&state.request_asset, &HookRequestAsset);
     }
+    if (state.generate_text != nullptr) {
+      hooks.emplace_back(&state.generate_text, &HookGenerateText);
+    }
+    if (state.parse_text != nullptr) {
+      hooks.emplace_back(&state.parse_text, &HookParseText);
+    }
+    if (state.clear_old_characters != nullptr) {
+      hooks.emplace_back(&state.clear_old_characters, &HookClearOldCharacters);
+    }
+    if (state.create_characters != nullptr) {
+      hooks.emplace_back(&state.create_characters, &HookCreateCharacters);
+    }
+    if (state.add_child != nullptr) {
+      hooks.emplace_back(&state.add_child, &HookAddChild);
+    }
     if (!hooks.empty()) {
       renodx::utils::detour::Uninstall(hooks);
     }
@@ -538,6 +772,9 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   // The pattern scan runs once per process, so keep the targets for the next device.
   state.owners.clear();
   state.depth = 0u;
+  state.generate_text_depth = 0u;
+  state.add_child_ticks = 0;
+  state.add_child_calls = 0u;
   state.tick_index = 0u;
   state.window_ticks = 0u;
   state.device = nullptr;
