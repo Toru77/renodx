@@ -38,7 +38,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Skip Unchanged Objects | Game | Render thread | Skip Unchanged Objects, `SkipUnchangedObjects` | Yes | `object_updates.hpp` |
 | Reuse Feedback Buffer | Game | Render thread | Reuse Feedback Buffer, `ReuseFeedbackBuffer` | Yes | `feedback_buffer.hpp` |
 | Skip Render Thread Stop | Game | Render thread (wait for RHI) | Skip Render Thread Stop, `SkipRenderThreadStop` | Yes | `render_thread_stop.hpp` |
-| Large Upload Pool | Game | RHI thread (through buffer view updates) | Large Upload Pool, `LargeUploadPool` | New pools only; restart for full effect | `upload_pool.hpp` |
+| Large Upload Pool | Game | RHI thread (through buffer view updates; keeps one empty block) | Large Upload Pool, `LargeUploadPool` | Pool size: new pools only; kept empty block: live | `upload_pool.hpp` |
 | Skip Hidden Skeletons | Game | Render thread and RHI thread (fewer buffer view updates) | Skip Hidden Skeletons, `SkipHiddenSkeletons` | Yes | `skeleton_updates.hpp` |
 | Keep Scene Texture Size | Game | Render thread and RHI thread (no scene texture recreation) | Keep Scene Texture Size, `KeepSceneTextureSize` | Yes | `scene_texture_size.hpp` |
 | Pool Lighting Textures | Game | Render thread | Pool Lighting Textures, `PoolLightingTextures` | Yes; textures created later | `lighting_textures.hpp` |
@@ -564,37 +564,44 @@ The two inner waits, recognized by the return addresses +0x4A and +0x5F, return 
 
 The D3D12 upload allocator creates pool resources that hold CPU-written upload data. `CreatePool(allocator, minimum_size)` is called under the allocator's own critical section; its only caller is at `0x219C8B0`. The engine spreads upload data over several 8 MB pools, one resource each. When a dynamic buffer moves to another pool resource, its SRV points to a new D3D12 resource, so the Fast Buffer Updates fast path cannot apply and the slow ReShade/addon view path runs. The upload allocator is identified by fields: `uint32` at `+0x10` is 2 (upload heap), `+0x34` is `0x400000` (largest allocation), `+0x7C` is `0x100` (smallest block), and `+0x80` is the pool size, either `0x800000` or `0x4000000`.
 
+With the option's 64 MB pools, the game deletes a block two frames after it becomes empty and creates it again when needed. `Cleanup(multi, uint64 lag)` at `0x2181850` deletes a block when it is completely free and `last_used + lag <= finished fence`. The game calls it with lag 2 every frame on the RHI thread (callers `0x21937E1` and `0x2193B41`), and with lag 0 inside an allocation (`0x217FACB`) and the device destructor (`0x217CBA2`). In fate27 there were 17 block creations on the RHI thread, 14 of 1.3 to 2 ms and three of 36 to 40 ms in frames of 47, 52 and 55 ms; fate25 had two (8.8 and 8.4 ms), fate24 and fate26 had none.
+
 **What we do**
 
 `upload_pool.hpp` hooks `CreatePool`. If the allocator is non-null and all four upload allocator fields match, it writes `0x4000000` (64 MB) at `+0x80` when the option is on, or `0x800000` (8 MB) when the option is off, then calls the original once with unchanged arguments and returns its result. The original derives the rest of the pool from that field.
 
-The hook must be installed at `init_device` because the engine creates its first pool soon after device creation; no later point works. It is removed at `destroy_device`. The allocator field needs no restoring. Existing pools are not changed, so the setting tooltip says that a change fully applies after a game restart.
+It also hooks `Cleanup`. With the option on and the upload allocator, the hook enters the allocator's critical section at `+0x38`, then calls the original with lag `2^62` so it returns finished frees and deletes nothing. It counts the completely free blocks in the allocator's block array (`+0x88` pointer, `+0x90` count). A block is completely free when the list of its highest order (`+0xC0`) at `+0xA8`, `0x50` bytes per order, has `int32` at `+8` minus `int32` at `+0x34` equal to 1. With zero or one completely free block it leaves both the list and the blocks alone. Otherwise it enters the critical section of the completely free block with the lowest index, saves its `last_used` at `+0xB8`, sets it to `2^62`, calls the original with the real lag and restores `last_used`, then leaves both critical sections. The kept block cannot be deleted in that call, so its pointer stays valid even though its index may change as other blocks are deleted. Blocks exactly as the game would delete them still go; at most one emptied block stays, so at most 64 MB more system memory and no video memory. Both hooks are installed in one transaction and share the four-field allocator check.
+
+The hooks must be installed at `init_device` because the engine creates its first pool soon after device creation; no later point works. They are removed at `destroy_device`. The allocator field needs no restoring. Existing pools are not changed, so the setting tooltip says that a change fully applies after a game restart.
 
 **Why it is safe**
 
 - Only the pool size field of the exact upload allocator is changed. All identifying fields are checked first; any other allocator only gets the original call.
 - The function already runs under the allocator's critical section, so writing the field there uses the existing lock.
 - The original is called once with unchanged arguments and its result is returned. The engine derives allocation layout from the pool size field, so a larger pool only changes how many allocations share one resource.
+- The cleanup hook keeps only a completely free block, so blocks in use are untouched. It holds the allocator's critical section and, for the kept block, the block's critical section in the same order as the original; the original enters both recursively. The lock order and restored `last_used` leave the block list and every block unchanged except for deletions the original already makes.
+- The kept block exists only for the duration of the call: no block pointer or other state is retained between calls. With the option off, the hook calls only the original with unchanged arguments, so cleanup behaves as before.
 
 **When it steps aside**
 
-- Allocator is null or any of the four identifying fields differs: only the original runs.
-- Option off: future pools are created with 8 MB again; existing 64 MB pools stay in use until the engine frees them or the game restarts.
-- Pattern missing: one warning, nothing installed.
+- Allocator is null or any of the four identifying fields differs: only the original runs, with unchanged arguments.
+- Option off: future pools are created with 8 MB again; existing 64 MB pools stay in use until the engine frees them or the game restarts. Cleanup calls only the original and keeps no empty block.
+- Create pool pattern missing: one warning, nothing installed. Cleanup pattern missing: one warning, the create pool hook still installs and Large Upload Pool works as before without keeping a block.
 - Non-D3D12 device or failed detour install: nothing installed.
-- Device destroy removes the hook. The pool size field left on the allocator is not restored; it is rewritten on the next pool creation.
+- Device destroy removes both hooks. The pool size field left on the allocator is not restored; it is rewritten on the next pool creation.
 
 **Measured effect**
 
 - Buffer view updates on the fast path rose from about 60% to practically 100%.
 - Measured cost of buffer view updates fell from about 1.5 to 1.9 ms per frame to 0.5 to 0.6 ms per frame on the RHI thread.
 - 0 check failures in the buffer view check that ran during measurement.
+- Expected from keeping one empty block: the repeated 36-40 ms upload block creations in cutscenes disappear; the first creation of a block remains.
 
 **Code**
 
 - File: `src/games/fate-extra/upload_pool.hpp`
-- Main functions: `HookCreatePool`, `OnInitDevice`, `OnDestroyDevice`
-- Target RVA: `0x21854E0` (`CreatePool`; only caller at `0x219C8B0`)
+- Main functions: `IsUploadAllocator`, `HookCreatePool`, `HookCleanup`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `0x21854E0` (`CreatePool`; only caller at `0x219C8B0`), `0x2181850` (`Cleanup`; callers `0x21937E1`, `0x2193B41`, `0x217FACB`, `0x217CBA2`)
 - Setting: label `Large Upload Pool`, key `LargeUploadPool`
 
 ### Skip Hidden Skeletons
@@ -1728,7 +1735,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Skip Unchanged Objects | No dedicated plot; watch render-thread object updates in Tracy | No motion blur or ghosting on objects that just stopped; cloth moves correctly; shadows and lights update when objects start moving again. A/B standing near NPCs, running, camera turned away, area change, cutscene, menu. |
 | Reuse Feedback Buffer | No dedicated plot; watch feedback buffer creation in Tracy | Textures must not stay blurry or show missing virtual texture pages. Test area changes and cutscenes. |
 | Skip Render Thread Stop | No dedicated plot; watch render-thread waiting in Tracy | No crashes, flicker, wrong or missing textures; input should not feel heavier. Test standing near NPCs A/B, running, area change, loading, cutscene, menu, resolution change, quit. |
-| Large Upload Pool | No dedicated plot; existing `CreateResource` zones show 4194304 byte buffers | Characters look the same; bone data passes through these views. Test NPC area, area change, menu, cutscene. Remember the change fully applies after a game restart. |
+| Large Upload Pool | No dedicated plot; existing `CreateResource` zones show 4194304 byte buffers; watch for repeated `buffer 67108864 bytes` creations | Characters look the same; bone data passes through these views. Test NPC area, area change, menu, cutscene. At most a few 64 MB block creations per session and none repeated in a cutscene. Remember the pool size change fully applies after a game restart. |
 | Skip Hidden Skeletons | No dedicated plot; watch skeleton uploads in Tracy | Characters near and far, quick camera turns toward NPCs that were behind, shadows of characters outside the view, cutscene, area change, quit. Expected from the engine code: when a character is drawn again after skipped updates, its motion vectors can lack the animation part for one frame. |
 | Keep Scene Texture Size | Existing `CreateResource` zones and Hitch messages show the result | Portraits appear and disappear several times with the toggle on, then off/on, resolution and upscaler quality change, frame generation, cutscene, area change, menu, quit. Expected: no `CreateResource` burst after the first portrait. The first portrait of a session still stutters once, and so does a later larger size; textures stay large after lowering the render scale or resolution until the option is turned off or the game restarts; turning it off live causes one more resize. |
 | Pool Lighting Textures | No dedicated plot; watch render-thread texture creation in Tracy | Lighting on characters looks the same with the toggle on and off after reloading the area. Test one tutorial pop-up, two battles including the way back to the map, an area change, and quit. Expected: about 64 textures pooled at battle start. Limits: helps only when a map with this lighting loads; portraits and render targets are not affected. |
