@@ -19,7 +19,7 @@ All RVAs in this document are offsets from the base of the current game executab
 
 - **Game optimizations** each have one toggle in the `Performance` settings section in Tracy builds (`FATE_EXTRA_TRACY`). Each is on by default and hidden when its hooks are not installed. In other builds the section is hidden and every optimization is always on. Turning one off restores the original behaviour live: the original function runs through the detour trampoline, or the original engine setting value is restored. The exception is Large Upload Pool: it only affects pools created later, and it needs a game restart for the full effect.
 - **Addon optimizations** have no toggle. They remove work done by this addon itself and stay on.
-- **Targets**: game functions are found by unique byte patterns in the main module's `.text` section, followed by extra checks: target addresses must be inside `.text`, target functions must start with expected bytes, and call-site displacements must resolve to the expected functions. A mismatch logs one warning, installs nothing for that optimization, and the game runs unmodified. If detour installation throws, an error is logged and the hooks are cleared. Two changes have an optional sub-part: for the render target tidy-up wait and for the cached light spheres, a mismatch in the sub-part logs a warning and installs the main part without that sub-part. The patterns and prefix checks do not validate field offsets. Structure field offsets in all files, and the material instance vtable at `module base + 0x5222C40` in `material_updates.hpp`, are fixed values for the current executable. After a game update the offsets must be checked again even if all patterns still match. A wrong vtable value only means that material results are never reused.
+- **Targets**: game functions are found by unique byte patterns in the main module's `.text` section, followed by extra checks: target addresses must be inside `.text`, target functions must start with expected bytes, and call-site displacements must resolve to the expected functions. A mismatch logs one warning, installs nothing for that optimization, and the game runs unmodified. If detour installation throws, an error is logged and the hooks are cleared. Two changes have an optional sub-part: for the render target tidy-up wait and for the cached light spheres, a mismatch in the sub-part logs a warning and installs the main part without that sub-part. The patterns and prefix checks do not validate field offsets. Structure field offsets in all files, the material instance vtable at `module base + 0x5222C40` in `material_updates.hpp`, and the four material instance vtables at `module base + 0x4F15E60`, `+ 0x5221D40`, `+ 0x5222240`, `+ 0x5222740` and the base material vtable at `+ 0x5215278` in `material_copies.hpp`, are fixed values for the current executable. After a game update the offsets must be checked again even if all patterns still match. A wrong vtable value only means that material results are never reused.
 - **Lifetime**: the scan runs once per process. Detour hooks are installed at `init_device` and removed at `destroy_device`. ReShade event handlers are registered at addon attach and unregistered at detach. Targets are kept across device recreation.
 - **Scope**: only files in `src/games/fate-extra/` are changed. Shared `src/utils` and `src/mods` code is not changed. The separate `renodx-ue-extended` addon is not changed, hooked or patched, and its behaviour must stay the same.
 - **Measurement**: profiling plots, zones and messages exist only in builds with `FATE_EXTRA_TRACY` defined. Release builds contain none of them. The Tracy build also records the game's file loads, loading waits and menu create and show work as zones, labelled only with file or class names.
@@ -33,6 +33,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Skip Render Target Wait | Game | Render thread | Skip Render Target Wait, `SkipRenderTargetWait` | Yes | `render_target_wait.hpp` |
 | Fast Light Interactions | Game | Task pool (light job) and render thread wait | Fast Light Interactions, `FastLightInteractions` | Yes | `light_interactions.hpp` |
 | Fast Material Updates | Game | Render thread and worker threads | Fast Material Updates, `FastMaterialUpdates` | Yes | `material_updates.hpp` |
+| Fast Material Copies | Game | Game thread | Fast Material Copies, `FastMaterialCopies` | Yes | `material_copies.hpp` |
 | Fast Buffer Updates | Game | RHI thread | Fast Buffer Updates, `FastBufferUpdates` | Yes | `buffer_updates.hpp` |
 | Skip Unchanged Objects | Game | Render thread | Skip Unchanged Objects, `SkipUnchangedObjects` | Yes | `object_updates.hpp` |
 | Reuse Feedback Buffer | Game | Render thread | Reuse Feedback Buffer, `ReuseFeedbackBuffer` | Yes | `feedback_buffer.hpp` |
@@ -292,7 +293,7 @@ The `FillUniformBuffer` hook:
 
 - Earlier: around NPCs 197 material updates per frame; 134 updates (2.22 of 3.24 ms per frame) were triggered only by parameters the material does not use; 400,930 such updates in the capture, 0 with a changed result; 8 changed results before the capture, all in the texture pointer part; expression evaluation about 90% of the update cost; material update path 2.64 ms per frame in the first baseline.
 - At a camera switch (fate24): the game writes the new FOVScale into the materials of every cutscene character. That parameter is used, so the previous version refused reuse and evaluated every value of all these materials: 9-17 ms on the render thread in 9 of 11 switch frames, 85% in `EvaluateExpression`, mostly parameter lookup by name.
-- The effect of evaluating only the changed values is not measured yet. In Tracy builds, `Material reuse mismatches` must stay 0; `Material values evaluated` and `Material values copied` show the split per frame.
+- Fate25: 0 mismatches. In Tracy builds, `Material reuse mismatches` must stay 0; `Material values evaluated` and `Material values copied` show the split per frame.
 
 **Code**
 
@@ -300,6 +301,55 @@ The `FillUniformBuffer` hook:
 - Main functions: `BuildDependencies`, `FindOrBuildDependencies`, `HookSetScalar`, `HookSetVector`, `HookInvalidate`, `HookFillUniformBuffer`, `HookEvaluateExpression`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: `0x3734FD0` (`FillUniformBuffer`), `0x3732140` (`EvaluateExpression`); material instance vtable offset `0x5222C40` from the module base. The RVAs of the other three hooked functions were not recorded in the design notes; they are found by unique patterns.
 - Setting: label `Fast Material Updates`, key `FastMaterialUpdates`
+
+### Fast Material Copies
+
+**What the game does**
+
+When a character appears, the game makes a new material instance for each material and copies every value from the old instance (`0x370C220`, called through `0x371BF80`). In fate25, 240 samples took about 29.5 ms in the trace, all on the main thread from `0x1508060`: about 25.6 ms in the 199 ms start frame and 3.6 ms at 28.12 s. The copy empties the destination's five arrays through `0x370BE50(dest, 1)` (which also sends `0x3717230`), lists each type's parameters from the destination's layer table and the base material's table, reads each value from the source chain, and sends `0x3717230(dest)` at the end. Most values are not overridden on the source instance. The getter searches the instance's own array, then its parent's array, then hashes the parameter's name (`0x1C9B2F0`) and binary-searches the base material's table (`0x36FAA90`, 6 ms by itself). This repeats for every value. About 3.3 ms of `0x3717230`, which sends the finished instance to the render thread, stays.
+
+**What we do**
+
+`material_copies.hpp` hooks `0x370C220(dest, source)`. The copy is needed, because each build copies from the previous instance and later code sets single values on top; the name searches are not, because the list of parameters comes from the base material's table and its values sit in parallel arrays with the same index. The hook keeps that index and writes the result in list order.
+
+Info layout is 16 bytes: name index int32 at `+0`, name number int32 at `+4`, association uint8 at `+8`, padding at `+9..+0xB`, layer index int32 at `+0xC`. Association 2 is global. Entries are 0x24 bytes for scalar (`+0xE8`, value 4 bytes at `+0x10`), 0x30 for vector (`+0xF8`, value 16 bytes), and 0x28 for texture (`+0x108`, value 8 bytes); each entry is info, value, then 16 zero bytes. An array is data pointer `+0`, count int32 `+8`, capacity int32 `+0xC`. The base material's value arrays are at `+0x378`, `+0x388` and `+0x398`; protecting the instance chain uses the parent pointer at `+0xD8`. Parameter tables are at base material `+0x288 + type * 0x30` and instance layer table `+0x190 + type * 0x30`; each table has a sorted uint64 hash array (pointer `+0`, count `+8`) and info array (pointer `+0x10`, count `+0x18`). Fonts are type 3 and runtime virtual textures type 4.
+
+The option-off, null-source and source-equals-destination cases run the original. Before changing anything, the hook checks the four material instance vtables (`module base + 0x4F15E60`, `+ 0x5221D40`, `+ 0x5222240`, `+ 0x5222740`) and the base material vtable (`+ 0x5215278`): destination must be an instance; every instance in both chains must use an instance vtable; both chains must end in the same base material; no chain may exceed 16 levels or contain a null parent; and the destination must not be in the source chain. The destination's layer tables for types 0-4 and the source chain's for types 0-2 must be empty, and the base material's tables for types 3 and 4 must be empty. For types 0-2, the base material's hash, info and value counts must be equal and within 0 to 4096, and no data pointer may be null with a count above 0. Any failure logs one warning in Tracy builds and runs the original with nothing touched.
+
+The hook resolves into thread-local reusable scratch. For each type it lists the base table indices with association 2 in table order and builds an open-addressing map from `(name index, name number, layer index)` to list position, at least twice the list size; the same key twice sends the copy to the original. It walks the source chain from source upwards; each own entry with association 2 probes the map once and sets the value pointer only if the position is unset. The first match in an array wins, then the parent, then the base material. A null texture in an own entry counts as found. Unset entries get the base material's value at index `j`: start at table index `i` and step back while the previous entry has the same hash, association 2 and layer index. It then calls `0x370BE50(dest, 1)`, resizes each non-empty array to its list size through the game's own scalar (`0x8A4F40`), vector (`0x891DE0`) or texture (`0x891D60`) resize function, writes info, value and the 16 zero bytes, sets the count after the entries, and calls `0x3717230(dest)`.
+
+In Tracy builds, `Copy material values` surrounds the hook and `Check material copy` surrounds a check every eighth fast copy: the hook keeps the destination's three arrays, runs the original on the same destination and source, compares counts and every entry except the three info padding bytes and capacity, and leaves the original's result in the destination. A difference increments `Material copy mismatches` and logs the type, position and name index at most 10 times. The per-frame plots are `Material copies` and `Material copies fast`, and the running total is `Material copy mismatches`; the first fallback of each reason logs one line. Release builds contain none of the check code, zones, counters or measurement strings.
+
+**Why it is safe**
+
+- The fast path only runs after every chain, table and count check passes; if anything fails, the original runs with the destination untouched.
+- The destination's values are the base material values overridden by the first matching own entry along the source chain, in the same order as the original's table list. The base value index repeats the original's step-back over equal hashes, association 2 and layer index, rather than using the raw table index.
+- Own entries match on name index, name number, layer index and association; the three padding bytes are never compared or used in a key. The same key twice in one type's list falls back to the original.
+- The destination arrays are cleared and resized with the game's own functions; each count is set only after all entries are written. Scratch is thread-local and retained only for reuse; no pointers survive the call.
+- The Tracy check runs the game's original copy on the same destination and source every eighth fast copy and leaves its result in place, proving equality except for ignored padding and capacity.
+- Targets and vtables are found by a unique byte pattern and call-site checks, and the vtables' checked slots and getter field offsets are verified before installation.
+- Limits: the fast path requires the destination's layer tables and the source chain's layer tables for types 0-2 to be empty, the base material's types 3 and 4 to be empty, and valid equal table counts; otherwise it uses the original.
+
+**When it steps aside**
+
+- Option off, source null, or source equals destination: calls only the original.
+- Chain vtable, null parent, 16-level limit, different base materials, destination in the source chain, non-empty destination/source layer tables, non-empty base types 3/4, invalid base table counts or null count data, or a duplicate key: one log line per reason in Tracy builds and calls only the original.
+- Main module `.text` unavailable, main module unavailable, pattern missing/not unique, any call site byte, bounds or target prefix mismatch, or any vtable slot/getter offset mismatch: one warning, nothing installed.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook and keeps the scan targets for the next device.
+- A Tracy check mismatch increments the mismatch counter, logs at most 10 times, and the destination then holds the original's result.
+
+**Measured effect**
+
+- Not measured yet. Evidence, fate25: 240 samples, about 29.5 ms in the trace; about 25.6 ms in the 199 ms start frame and 3.6 ms at 28.12 s; about 3.3 ms is the final `0x3717230`; the base material search is 6 ms by itself.
+- Expected: name lookup and most of the start frame's copy work removed; in-game check expects `0x370C220` work in the start frame to fall from about 25 ms to about 5 ms with the check excluded, `Material copy mismatches` 0 and `Material copies fast` equal to `Material copies` or the log naming the reason.
+- Limits: destination layer tables, source chain type 0-2 layer tables and base types 3/4 must be empty; each copy still clears and rewrites the arrays and sends both render-thread notifications.
+
+**Code**
+
+- File: `src/games/fate-extra/material_copies.hpp`; edits to `options.hpp`, `addon.cpp`, `profiling.hpp`
+- Main functions: `ResolveCopy`, `HookCopyMaterialValues`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: copy `0x370C220`; clear `0x370BE50`; notify `0x3717230`; scalar resize `0x8A4F40`; vector resize `0x891DE0`; texture resize `0x891D60`; hash `0x1C9B2F0` and base search `0x36FAA90` (evidence); instance vtables `0x4F15E60`, `0x5221D40`, `0x5222240`, `0x5222740`; base material vtable `0x5215278`
+- Setting: label `Fast Material Copies`, key `FastMaterialCopies`
 
 ### Fast Buffer Updates
 
@@ -945,7 +995,7 @@ In Tracy builds the Performance setting `Test Video Memory` (Off, 8 GB, 6 GB) ma
 
 **Measured effect**
 
-- Not measured yet. Evidence, fate24: `TickPoolElements` leaves textures unused for more than two frames while the pool is above 400 MB; 137 full or half size textures were created again on the render thread, 129 ms in 64 frames, with 3-5 ms in four camera switch frames.
+- Fate25: frames over 30 ms at the shared camera switches 8 -> 1. Evidence, fate24: `TickPoolElements` leaves textures unused for more than two frames while the pool is above 400 MB; 137 full or half size textures were created again on the render thread, 129 ms in 64 frames, with 3-5 ms in four camera switch frames.
 - Expected: 2-5 ms less in frames that create such textures; up to 384 MB more video memory.
 
 **Code**
@@ -1414,7 +1464,7 @@ In Tracy builds, a `Text build` zone with text `dropped <n> chars <num> text=<pr
 
 **Measured effect**
 
-- Not measured yet. Evidence: 7 `GenerateText` calls on `WBP_RecTextMultiLine` in one tick, 6 in one frame, about 24 ms; the only text box function called between them was `SetLastLineNextIconVisibility`.
+- Fate25: old subtitle not rebuilt in 10 of 10 cases. Evidence: 7 `GenerateText` calls on `WBP_RecTextMultiLine` in one tick, 6 in one frame, about 24 ms; the only text box function called between them was `SetLastLineNextIconVisibility`.
 - Second case, fate24: the subtitle window is reused; `ApplyConfig` rebuilds the old stored subtitle (3.3 to 4.4 ms), then the deferred build clears the old rows (2.6 to 3.6 ms) and builds the new ones. Expected saving: about 6 to 8 ms per subtitle.
 
 **Code**
@@ -1673,6 +1723,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Skip Render Target Wait | No dedicated plot; verify no wait left under `TransitionTargetsWritable` or `TickPoolElements` on captures | No flicker, wrong or missing textures. Test A/B standing near NPCs, running, area change, loading, cutscene, menu, resolution change, quit. |
 | Fast Light Interactions | No dedicated plot; Tracy zone time for the light job at `0x25B75B0` | Lights and shadows on characters and objects are correct: no missing or wrong lights. A/B near NPCs, running, area change, loading, cutscene, menu, resolution change, quit. |
 | Fast Material Updates | Tracy plots `Material fills`, `Material fills reused`, `Material values evaluated`, `Material values copied` and `Material reuse mismatches` | Expressions, dissolve and fade, lighting on skin and clothes look the same with toggle on and off. A/B through area changes, menu and cutscene; at camera switches `Material fills reused` should rise and `Material reuse mismatches` must stay 0. |
+| Fast Material Copies | Tracy plots `Material copies`, `Material copies fast` and running total `Material copy mismatches`; zones `Copy material values` and `Check material copy` | Characters, costumes and character changes look the same with toggle on and off; check `Material copy mismatches` stays 0 and `Material copies fast` equals `Material copies` or the log names the reason. Test cutscene start and end, costume/character change, battle, menu, area change. |
 | Fast Buffer Updates | No dedicated plot; watch view update time on the RHI thread in Tracy | Characters are not exploded or frozen (bone data goes through these views). A/B through NPCs, area changes, menu, cutscene. |
 | Skip Unchanged Objects | No dedicated plot; watch render-thread object updates in Tracy | No motion blur or ghosting on objects that just stopped; cloth moves correctly; shadows and lights update when objects start moving again. A/B standing near NPCs, running, camera turned away, area change, cutscene, menu. |
 | Reuse Feedback Buffer | No dedicated plot; watch feedback buffer creation in Tracy | Textures must not stay blurry or show missing virtual texture pages. Test area changes and cutscenes. |

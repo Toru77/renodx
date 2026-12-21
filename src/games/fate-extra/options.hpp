@@ -32,6 +32,7 @@ inline float fast_bone_upload = 1.f;
 inline float skip_render_target_wait = 1.f;
 inline float fast_light_interactions = 1.f;
 inline float fast_material_updates = 1.f;
+inline float fast_material_copies = 1.f;
 inline float fast_buffer_updates = 1.f;
 inline float skip_unchanged_objects = 1.f;
 inline float reuse_feedback_buffer = 1.f;
