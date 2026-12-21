@@ -18,9 +18,21 @@
 #include "./video_memory.hpp"
 #ifdef FATE_EXTRA_TRACY
 #include <tracy/Tracy.hpp>
+#include "./early_files.hpp"
 #endif
 
 namespace fate_extra::render_texture_pool {
+
+inline constexpr uint64_t LOW_FREE_BYTES = 512ull * 1024ull * 1024ull;
+inline constexpr uint64_t RECOVER_FREE_BYTES = 1024ull * 1024ull * 1024ull;
+
+inline bool IsLowVideoMemory(
+    bool query_ok, const DXGI_QUERY_VIDEO_MEMORY_INFO& info, bool was_low) {
+  if (!query_ok || info.Budget == 0u) return true;
+  const uint64_t free_bytes = video_memory::FreeBytes(info);
+  if (was_low) return !(free_bytes > RECOVER_FREE_BYTES);
+  return free_bytes < LOW_FREE_BYTES;
+}
 
 using ElementVirtual = uint32_t(__fastcall*)(uint8_t* element);
 
@@ -139,21 +151,15 @@ inline void BeforeTick(uint8_t* pool, ID3D12Device* device) {
         state.low_video_memory = true;
       } else {
         DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
-        if (!video_memory::QueryUsage(state.adapter.Get(), &info)
-            || info.Budget == 0u) {
+        const bool query_ok = video_memory::QueryUsage(state.adapter.Get(), &info);
+        if (!query_ok || info.Budget == 0u) {
           if (!state.video_memory_warned) {
             state.video_memory_warned = true;
             renodx::utils::log::w(
                 "fate-extra render_texture_pool: video memory information is unavailable; keeping the game's texture pool limit.");
           }
-          state.low_video_memory = true;
-        } else if (state.low_video_memory) {
-          if (info.CurrentUsage * 100u < info.Budget * 65u) {
-            state.low_video_memory = false;
-          }
-        } else if (info.CurrentUsage * 100u > info.Budget * 75u) {
-          state.low_video_memory = true;
         }
+        state.low_video_memory = IsLowVideoMemory(query_ok, info, state.low_video_memory);
       }
     }
     restored = state.low_video_memory;
@@ -214,6 +220,9 @@ inline void BeforeTick(uint8_t* pool, ID3D12Device* device) {
         }
       }
       TracyPlot("Video memory low", state.low_video_memory ? 1.0 : 0.0);
+      TracyPlot(
+          "Early files kept",
+          static_cast<double>(early_files::state.kept_asset_count.load(std::memory_order_relaxed)));
     }
   }
 #endif

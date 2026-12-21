@@ -5,6 +5,8 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include <cstdint>
+
 #ifdef FATE_EXTRA_TRACY
 #include <algorithm>
 
@@ -63,6 +65,11 @@ inline bool QueryUsage(IDXGIAdapter3* adapter, DXGI_QUERY_VIDEO_MEMORY_INFO* inf
   }
 #endif
   return true;
+}
+
+inline uint64_t FreeBytes(const DXGI_QUERY_VIDEO_MEMORY_INFO& info) {
+  if (info.CurrentUsage >= info.Budget) return 0u;
+  return info.Budget - info.CurrentUsage;
 }
 
 }  // namespace fate_extra::video_memory

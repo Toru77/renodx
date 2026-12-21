@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -99,6 +100,9 @@ struct State {
   uint64_t held_font_bytes = 0u;
 
   std::vector<void*> kept_assets;
+#ifdef FATE_EXTRA_TRACY
+  std::atomic<std::size_t> kept_asset_count{0};
+#endif
   bool active = false;
 #ifdef FATE_EXTRA_TRACY
   bool logged_complete = false;
@@ -124,7 +128,10 @@ struct State {
   bool video_memory_warned = false;
   bool video_memory_paused = false;
   bool video_memory_pause_warned = false;
+  bool video_memory_released = false;
+  int32_t low_free_check_count = 0;
   std::chrono::steady_clock::time_point video_memory_retry_time{};
+  std::chrono::steady_clock::time_point last_release_check{};
 #ifdef FATE_EXTRA_TRACY
   bool video_memory_start_valid = false;
   uint64_t video_memory_start_usage = 0u;
@@ -147,6 +154,8 @@ inline constexpr uint64_t MAX_HELD_FONT_BYTES = 64ull * 1024ull * 1024ull;
 inline constexpr uint64_t MAX_EARLY_LOAD_BYTES = 1024ull * 1024ull * 1024ull;
 inline constexpr uint64_t MAX_EARLY_LOAD_SAMPLE_BYTES = 32ull * 1024ull * 1024ull;
 inline constexpr uint64_t MIN_AVAILABLE_PHYSICAL_BYTES = 4ull * 1024ull * 1024ull * 1024ull;
+inline constexpr uint64_t RELEASE_FREE_BYTES = 768ull * 1024ull * 1024ull;
+inline constexpr int32_t RELEASE_LOW_FREE_CHECKS = 3;
 
 inline constexpr std::array<int, 24> LOAD_PACKAGE_PATTERN = {
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x48, 0x8D, 0xAC,
@@ -245,6 +254,23 @@ inline bool QueryLocalVideoMemory(DXGI_QUERY_VIDEO_MEMORY_INFO* info) {
     return false;
   }
   return true;
+}
+
+inline int32_t NextLowFreeCheckCount(
+    bool query_ok, const DXGI_QUERY_VIDEO_MEMORY_INFO& info, int32_t count) {
+  if (!query_ok || info.Budget == 0u) return 0;
+  if (video_memory::FreeBytes(info) >= RELEASE_FREE_BYTES) return 0;
+  return count + 1;
+}
+
+inline void ReleaseKeptAssets() {
+  for (void* asset : state.kept_assets) {
+    game_objects::Release(asset);
+  }
+  state.kept_assets.clear();
+#ifdef FATE_EXTRA_TRACY
+  state.kept_asset_count.store(0u, std::memory_order_relaxed);
+#endif
 }
 
 inline void* __fastcall HookLoadPackage(
@@ -351,10 +377,7 @@ inline bool OnGameTick(double previous_tick_ms) {
   if (options::load_files_early == 0.f) {
     if (state.active) {
       state.active = false;
-      for (void* asset : state.kept_assets) {
-        game_objects::Release(asset);
-      }
-      state.kept_assets.clear();
+      ReleaseKeptAssets();
       state.package_in_flight = false;
       state.in_flight_package.clear();
       state.in_flight_name = 0u;
@@ -380,7 +403,10 @@ inline bool OnGameTick(double previous_tick_ms) {
       state.video_memory_warned = false;
       state.video_memory_paused = false;
       state.video_memory_pause_warned = false;
+      state.video_memory_released = false;
+      state.low_free_check_count = 0;
       state.video_memory_retry_time = {};
+      state.last_release_check = {};
 #ifdef FATE_EXTRA_TRACY
       state.video_memory_start_valid = false;
       state.video_memory_start_usage = 0u;
@@ -397,6 +423,36 @@ inline bool OnGameTick(double previous_tick_ms) {
   if (!state.active) {
     state.active = true;
     state.first_tick_time = now;
+  }
+  if (!state.kept_assets.empty()
+      && (state.last_release_check == std::chrono::steady_clock::time_point{}
+          || now - state.last_release_check >= std::chrono::seconds(1))) {
+    state.last_release_check = now;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+    const bool query_ok = QueryLocalVideoMemory(&info);
+    state.low_free_check_count =
+        NextLowFreeCheckCount(query_ok, info, state.low_free_check_count);
+    if (state.low_free_check_count >= RELEASE_LOW_FREE_CHECKS) {
+#ifdef FATE_EXTRA_TRACY
+      const std::size_t released_count = state.kept_assets.size();
+#endif
+      ReleaseKeptAssets();
+      state.video_memory_released = true;
+      state.low_free_check_count = 0;
+      state.package_in_flight = false;
+      state.in_flight_package.clear();
+      state.in_flight_name = 0u;
+      state.in_flight_ticks = 0;
+      state.in_flight_memory_valid = false;
+#ifdef FATE_EXTRA_TRACY
+      renodx::utils::log::w(
+          "fate-extra early_files: released ", released_count,
+          " kept packages because video memory is low (",
+          static_cast<double>(video_memory::FreeBytes(info)) / (1024.0 * 1024.0),
+          " MB free of ", static_cast<double>(info.Budget) / (1024.0 * 1024.0),
+          " MB); stopped requesting packages for this session.");
+#endif
+    }
   }
   if (previous_tick_ms > SLOW_TICK_MS) return false;
   if (!state.work_started) {
@@ -431,7 +487,7 @@ inline bool OnGameTick(double previous_tick_ms) {
 
   bool did_work = false;
 
-  if (state.package_in_flight) {
+  if (!state.video_memory_released && state.package_in_flight) {
     ++state.in_flight_ticks;
     bool finished = false;
     bool loader_idle = false;
@@ -492,6 +548,9 @@ inline bool OnGameTick(double previous_tick_ms) {
       if (!map_package && asset != nullptr) {
         if (game_objects::Keep(asset)) {
           state.kept_assets.push_back(asset);
+#ifdef FATE_EXTRA_TRACY
+          state.kept_asset_count.store(state.kept_assets.size(), std::memory_order_relaxed);
+#endif
         }
       } else {
 #ifdef FATE_EXTRA_TRACY
@@ -510,7 +569,7 @@ inline bool OnGameTick(double previous_tick_ms) {
     }
   }
 
-  if (!state.package_in_flight) {
+  if (!state.video_memory_released && !state.package_in_flight) {
     if (state.learned_cursor >= state.learned_packages.size() && !state.folder_fetched) {
       if (state.registry_pointer_address == nullptr) {
         state.folder_fetched = true;
@@ -637,6 +696,9 @@ inline bool OnGameTick(double previous_tick_ms) {
       if (ready) {
         if (game_objects::Keep(asset)) {
           state.kept_assets.push_back(asset);
+#ifdef FATE_EXTRA_TRACY
+          state.kept_asset_count.store(state.kept_assets.size(), std::memory_order_relaxed);
+#endif
         }
 #ifdef FATE_EXTRA_TRACY
         ++state.already_present_count;
