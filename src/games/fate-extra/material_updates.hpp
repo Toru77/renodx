@@ -2,13 +2,17 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -21,6 +25,11 @@
 #include "./pattern_scan.hpp"
 
 namespace fate_extra::material_updates {
+
+inline constexpr int32_t MAX_EXPRESSION_COUNT = 4096;
+inline constexpr int32_t MAX_PROGRAM_BYTES = 1024 * 1024;
+inline constexpr std::size_t DIRTY_WORD_COUNT =
+    (static_cast<std::size_t>(MAX_EXPRESSION_COUNT) * 2u + 63u) / 64u;
 
 template <typename T>
 inline T ReadAt(const void* base, std::size_t offset) {
@@ -96,6 +105,7 @@ struct ReplayState {
   bool active = false;
   bool failed = false;
   const uint8_t* bytes = nullptr;
+  const uint64_t* dirty = nullptr;
   int32_t vector_count = 0;
   int32_t scalar_count = 0;
   int32_t call_index = 0;
@@ -107,10 +117,61 @@ struct PendingParameter {
   bool is_vector = false;
 };
 
+#ifdef FATE_EXTRA_TRACY
+struct alignas(16) CheckBlock {
+  uint8_t bytes[16] = {};
+};
+#endif
+
+struct FillThreadState {
+  std::array<uint64_t, DIRTY_WORD_COUNT> dirty = {};
+#ifdef FATE_EXTRA_TRACY
+  std::array<int32_t, 64> pending_name_indices = {};
+  int32_t pending_name_count = 0;
+  std::vector<CheckBlock> check_storage;
+  uint64_t check_counter = 0u;
+#endif
+};
+inline thread_local FillThreadState fill_thread;
+
+#ifdef FATE_EXTRA_TRACY
+inline std::atomic<uint64_t> material_fills = 0u;
+inline std::atomic<uint64_t> material_fills_reused = 0u;
+inline std::atomic<uint64_t> material_values_evaluated = 0u;
+inline std::atomic<uint64_t> material_values_copied = 0u;
+inline std::atomic<uint64_t> material_reuse_mismatches = 0u;
+#endif
+
 struct ProxyState {
   std::vector<PendingParameter> pending;
   bool other = false;
   uint64_t last_change = 0u;
+  uint64_t cleared_tick = 0u;
+};
+
+struct ExpressionDependencies {
+  int32_t vector_expression_count = 0;
+  int32_t scalar_expression_count = 0;
+  int32_t scalar_table_count = 0;
+  int32_t vector_table_count = 0;
+  std::vector<uint8_t> source;
+  std::vector<uint64_t> always;
+  std::vector<uint32_t> scalar_offsets;
+  std::vector<uint32_t> vector_offsets;
+  std::vector<uint32_t> expression_indices;
+};
+
+struct ExpressionSetView {
+  int32_t vector_expression_count = 0;
+  int32_t scalar_expression_count = 0;
+  int32_t scalar_table_count = 0;
+  int32_t vector_table_count = 0;
+  int32_t program_byte_count = 0;
+  const uint8_t* vector_headers = nullptr;
+  const uint8_t* scalar_headers = nullptr;
+  const uint8_t* scalar_table = nullptr;
+  const uint8_t* vector_table = nullptr;
+  const uint8_t* program_bytes = nullptr;
 };
 
 struct CacheRecord {
@@ -119,6 +180,7 @@ struct CacheRecord {
   const void* uniform_buffer = nullptr;
   std::vector<uint8_t> bytes;
   uint64_t last_fill_tick = 0u;
+  std::shared_ptr<const ExpressionDependencies> dependencies;
 };
 
 struct Records {
@@ -126,23 +188,256 @@ struct Records {
   uint64_t tick = 0u;
   std::unordered_map<void*, ProxyState> proxies;
   std::unordered_map<const void*, CacheRecord> caches;
+  std::unordered_map<const void*, std::shared_ptr<const ExpressionDependencies>> dependencies;
 };
 inline Records records;
 
 // Caller holds records.mutex.
 inline void TrimRecords() {
-  if (records.proxies.size() > 8192u || records.caches.size() > 8192u) {
+  if (records.proxies.size() > 8192u || records.caches.size() > 8192u
+      || records.dependencies.size() > 4096u) {
     records.proxies.clear();
     records.caches.clear();
+    records.dependencies.clear();
   }
 }
 
 inline void ClearRecords() {
   const std::unique_lock lock(records.mutex);
-  if (!records.proxies.empty() || !records.caches.empty()) {
+  if (!records.proxies.empty() || !records.caches.empty() || !records.dependencies.empty()) {
     records.proxies.clear();
     records.caches.clear();
+    records.dependencies.clear();
   }
+}
+
+// Caller holds records.mutex.
+inline std::shared_ptr<const ExpressionDependencies> BuildDependencies(const ExpressionSetView& view) {
+  auto built = std::make_shared<ExpressionDependencies>();
+  built->vector_expression_count = view.vector_expression_count;
+  built->scalar_expression_count = view.scalar_expression_count;
+  built->scalar_table_count = view.scalar_table_count;
+  built->vector_table_count = view.vector_table_count;
+  const std::size_t vector_header_bytes = static_cast<std::size_t>(view.vector_expression_count) * 8u;
+  const std::size_t scalar_header_bytes = static_cast<std::size_t>(view.scalar_expression_count) * 8u;
+  const std::size_t program_bytes_count = static_cast<std::size_t>(view.program_byte_count);
+  built->source.resize(vector_header_bytes + scalar_header_bytes + program_bytes_count);
+  if (vector_header_bytes > 0u) {
+    std::memcpy(built->source.data(), view.vector_headers, vector_header_bytes);
+  }
+  if (scalar_header_bytes > 0u) {
+    std::memcpy(built->source.data() + vector_header_bytes, view.scalar_headers,
+                scalar_header_bytes);
+  }
+  if (program_bytes_count > 0u) {
+    std::memcpy(built->source.data() + vector_header_bytes + scalar_header_bytes,
+                view.program_bytes, program_bytes_count);
+  }
+  const int32_t total_expressions = view.vector_expression_count + view.scalar_expression_count;
+  const std::size_t word_count = (static_cast<std::size_t>(total_expressions) + 63u) / 64u;
+  built->always.assign(word_count, 0u);
+  std::vector<uint32_t> scalar_counts(static_cast<std::size_t>(view.scalar_table_count), 0u);
+  std::vector<uint32_t> vector_counts(static_cast<std::size_t>(view.vector_table_count), 0u);
+  std::vector<std::pair<uint32_t, uint32_t>> scalar_pairs;
+  std::vector<std::pair<uint32_t, uint32_t>> vector_pairs;
+  std::vector<uint64_t> scalar_seen(
+      (static_cast<std::size_t>(view.scalar_table_count) + 63u) / 64u, 0u);
+  std::vector<uint64_t> vector_seen(
+      (static_cast<std::size_t>(view.vector_table_count) + 63u) / 64u, 0u);
+  std::vector<uint32_t> expression_scalar_parameters;
+  std::vector<uint32_t> expression_vector_parameters;
+  for (int32_t kind = 0; kind < 2; ++kind) {
+    const bool scalar_kind = kind == 1;
+    const int32_t expression_count =
+        scalar_kind ? view.scalar_expression_count : view.vector_expression_count;
+    const uint8_t* const headers =
+        scalar_kind ? view.scalar_headers : view.vector_headers;
+    const uint32_t expression_base =
+        scalar_kind ? static_cast<uint32_t>(view.vector_expression_count) : 0u;
+    for (int32_t expression = 0; expression < expression_count; ++expression) {
+      std::fill(scalar_seen.begin(), scalar_seen.end(), 0u);
+      std::fill(vector_seen.begin(), vector_seen.end(), 0u);
+      expression_scalar_parameters.clear();
+      expression_vector_parameters.clear();
+      const std::size_t header_offset = static_cast<std::size_t>(expression) * 8u;
+      const uint32_t program_offset = ReadAt<uint32_t>(headers, header_offset);
+      const uint32_t program_size = ReadAt<uint32_t>(headers, header_offset + 4u);
+      const uint32_t expression_index = expression_base + static_cast<uint32_t>(expression);
+      bool expression_always = false;
+      if (static_cast<uint64_t>(program_offset)
+              > static_cast<uint64_t>(view.program_byte_count)
+          || static_cast<uint64_t>(program_size)
+                 > static_cast<uint64_t>(view.program_byte_count)
+                       - static_cast<uint64_t>(program_offset)) {
+        expression_always = true;
+      } else if (program_size > 0u) {
+        const uint8_t* cursor = view.program_bytes + program_offset;
+        const uint8_t* const end = cursor + program_size;
+        while (cursor < end && !expression_always) {
+          const uint8_t opcode = *cursor++;
+          uint32_t operand_size = 0u;
+          switch (opcode) {
+            case 1:
+            case 5: case 6: case 7: case 8: case 9: case 10: case 11:
+            case 12: case 13: case 14: case 15: case 16: case 17: case 18: case 19:
+            case 22:
+            case 24: case 25: case 26: case 27: case 28: case 29: case 30:
+            case 31: case 32: case 33: case 34:
+              operand_size = 0u;
+              break;
+            case 2:
+              operand_size = 16u;
+              break;
+            case 3:
+            case 4:
+              operand_size = 2u;
+              break;
+            case 20:
+            case 21:
+              operand_size = 1u;
+              break;
+            case 35:
+              operand_size = 5u;
+              break;
+            case 36:
+              operand_size = 1u;
+              break;
+            default:
+              expression_always = true;
+              break;
+          }
+          if (expression_always) break;
+          if (static_cast<std::size_t>(end - cursor) < operand_size) {
+            expression_always = true;
+            break;
+          }
+          if (opcode == 3 || opcode == 4) {
+            uint16_t parameter_index = 0u;
+            std::memcpy(&parameter_index, cursor, sizeof(parameter_index));
+            const int32_t table_count =
+                opcode == 3 ? view.scalar_table_count : view.vector_table_count;
+            if (static_cast<int32_t>(parameter_index) >= table_count) {
+              expression_always = true;
+              break;
+            }
+            auto& seen = opcode == 3 ? scalar_seen : vector_seen;
+            const std::size_t word = static_cast<std::size_t>(parameter_index) >> 6;
+            const uint64_t bit = uint64_t{1} << (parameter_index & 63u);
+            if ((seen[word] & bit) == 0u) {
+              seen[word] |= bit;
+              if (opcode == 3) {
+                expression_scalar_parameters.push_back(parameter_index);
+              } else {
+                expression_vector_parameters.push_back(parameter_index);
+              }
+            }
+          }
+          cursor += operand_size;
+        }
+      }
+      if (expression_always) {
+        built->always[expression_index >> 6] |= uint64_t{1} << (expression_index & 63u);
+      } else {
+        for (const uint32_t parameter_index : expression_scalar_parameters) {
+          ++scalar_counts[parameter_index];
+          scalar_pairs.emplace_back(parameter_index, expression_index);
+        }
+        for (const uint32_t parameter_index : expression_vector_parameters) {
+          ++vector_counts[parameter_index];
+          vector_pairs.emplace_back(parameter_index, expression_index);
+        }
+      }
+    }
+  }
+  built->scalar_offsets.assign(static_cast<std::size_t>(view.scalar_table_count) + 1u, 0u);
+  built->vector_offsets.assign(static_cast<std::size_t>(view.vector_table_count) + 1u, 0u);
+  for (int32_t i = 0; i < view.scalar_table_count; ++i) {
+    built->scalar_offsets[static_cast<std::size_t>(i) + 1u] =
+        built->scalar_offsets[static_cast<std::size_t>(i)]
+        + scalar_counts[static_cast<std::size_t>(i)];
+  }
+  for (int32_t i = 0; i < view.vector_table_count; ++i) {
+    built->vector_offsets[static_cast<std::size_t>(i) + 1u] =
+        built->vector_offsets[static_cast<std::size_t>(i)]
+        + vector_counts[static_cast<std::size_t>(i)];
+  }
+  const uint32_t scalar_total = built->scalar_offsets.back();
+  for (auto& offset : built->vector_offsets) {
+    offset += scalar_total;
+  }
+  built->expression_indices.resize(built->vector_offsets.back());
+  std::vector<uint32_t> scalar_cursor(
+      built->scalar_offsets.begin(), built->scalar_offsets.end() - 1);
+  for (const auto& [parameter_index, expression_index] : scalar_pairs) {
+    built->expression_indices[scalar_cursor[parameter_index]++] = expression_index;
+  }
+  std::vector<uint32_t> vector_cursor(
+      built->vector_offsets.begin(), built->vector_offsets.end() - 1);
+  for (const auto& [parameter_index, expression_index] : vector_pairs) {
+    built->expression_indices[vector_cursor[parameter_index]++] = expression_index;
+  }
+  return built;
+}
+
+// Caller holds records.mutex.
+inline std::shared_ptr<const ExpressionDependencies> FindOrBuildDependencies(
+    const void* expression_set) {
+  if (expression_set == nullptr
+      || ReadAt<int32_t>(expression_set, 0x88) != 0
+      || ReadAt<int32_t>(expression_set, 0xC8) != 0) {
+    return nullptr;
+  }
+  ExpressionSetView view;
+  view.vector_expression_count = ReadAt<int32_t>(expression_set, 0x08);
+  view.scalar_expression_count = ReadAt<int32_t>(expression_set, 0x18);
+  view.scalar_table_count = ReadAt<int32_t>(expression_set, 0x28);
+  view.vector_table_count = ReadAt<int32_t>(expression_set, 0x38);
+  view.program_byte_count = ReadAt<int32_t>(expression_set, 0xB8);
+  if (view.vector_expression_count < 0 || view.vector_expression_count > MAX_EXPRESSION_COUNT
+      || view.scalar_expression_count < 0 || view.scalar_expression_count > MAX_EXPRESSION_COUNT
+      || view.scalar_table_count < 0 || view.scalar_table_count > MAX_EXPRESSION_COUNT
+      || view.vector_table_count < 0 || view.vector_table_count > MAX_EXPRESSION_COUNT
+      || view.program_byte_count < 0 || view.program_byte_count > MAX_PROGRAM_BYTES) {
+    return nullptr;
+  }
+  view.vector_headers = DecodeExpressionPointer(expression_set, 0x00);
+  view.scalar_headers = DecodeExpressionPointer(expression_set, 0x10);
+  view.scalar_table = DecodeExpressionPointer(expression_set, 0x20);
+  view.vector_table = DecodeExpressionPointer(expression_set, 0x30);
+  view.program_bytes = DecodeExpressionPointer(expression_set, 0xB0);
+  if ((view.vector_expression_count > 0 && view.vector_headers == nullptr)
+      || (view.scalar_expression_count > 0 && view.scalar_headers == nullptr)
+      || (view.scalar_table_count > 0 && view.scalar_table == nullptr)
+      || (view.vector_table_count > 0 && view.vector_table == nullptr)
+      || (view.program_byte_count > 0 && view.program_bytes == nullptr)) {
+    return nullptr;
+  }
+  const std::size_t vector_header_bytes = static_cast<std::size_t>(view.vector_expression_count) * 8u;
+  const std::size_t scalar_header_bytes = static_cast<std::size_t>(view.scalar_expression_count) * 8u;
+  const std::size_t program_bytes_count = static_cast<std::size_t>(view.program_byte_count);
+  const std::size_t source_size = vector_header_bytes + scalar_header_bytes + program_bytes_count;
+  const auto dependencies_it = records.dependencies.find(expression_set);
+  if (dependencies_it != records.dependencies.end() && dependencies_it->second != nullptr) {
+    const ExpressionDependencies& existing = *dependencies_it->second;
+    if (existing.vector_expression_count == view.vector_expression_count
+        && existing.scalar_expression_count == view.scalar_expression_count
+        && existing.scalar_table_count == view.scalar_table_count
+        && existing.vector_table_count == view.vector_table_count
+        && existing.source.size() == source_size
+        && (vector_header_bytes == 0u
+            || std::memcmp(existing.source.data(), view.vector_headers, vector_header_bytes) == 0)
+        && (scalar_header_bytes == 0u
+            || std::memcmp(existing.source.data() + vector_header_bytes,
+                           view.scalar_headers, scalar_header_bytes) == 0)
+        && (program_bytes_count == 0u
+            || std::memcmp(existing.source.data() + vector_header_bytes + scalar_header_bytes,
+                           view.program_bytes, program_bytes_count) == 0)) {
+      return dependencies_it->second;
+    }
+  }
+  auto built = BuildDependencies(view);
+  records.dependencies[expression_set] = built;
+  return built;
 }
 
 inline void RecordParameterSet(const SetCommand* set_command, bool is_vector) {
@@ -233,12 +528,23 @@ inline void __fastcall HookEvaluateExpression(
     state.evaluate_expression(expression_set, context, stack, data, result);
     return;
   }
-  if (replay.call_index < replay.vector_count) {
-    std::memcpy(result, replay.bytes + static_cast<std::size_t>(replay.call_index) * 16u, 16u);
+  const std::size_t call_index = static_cast<std::size_t>(replay.call_index);
+  const bool dirty = (replay.dirty[call_index >> 6] & (uint64_t{1} << (call_index & 63u))) != 0u;
+#ifdef FATE_EXTRA_TRACY
+  if (dirty) {
+    material_values_evaluated.fetch_add(1u, std::memory_order_relaxed);
+  } else {
+    material_values_copied.fetch_add(1u, std::memory_order_relaxed);
+  }
+#endif
+  if (dirty) {
+    state.evaluate_expression(expression_set, context, stack, data, result);
+  } else if (replay.call_index < replay.vector_count) {
+    std::memcpy(result, replay.bytes + call_index * 16u, 16u);
   } else {
     const std::size_t scalar_offset =
         static_cast<std::size_t>(replay.vector_count) * 16u
-        + static_cast<std::size_t>(replay.call_index - replay.vector_count) * 4u;
+        + (call_index - static_cast<std::size_t>(replay.vector_count)) * 4u;
     std::memcpy(result, replay.bytes + scalar_offset, 4u);
   }
   ++replay.call_index;
@@ -247,6 +553,10 @@ inline void __fastcall HookEvaluateExpression(
 inline void __fastcall HookFillUniformBuffer(
     const void* expression_set, const void* context, const void* cache,
     uint8_t* buffer, int32_t size) {
+#ifdef FATE_EXTRA_TRACY
+  material_fills.fetch_add(1u, std::memory_order_relaxed);
+  fill_thread.pending_name_count = 0;
+#endif
   bool reuse = false;
 
   if (options::fast_material_updates == 0.f) {
@@ -272,6 +582,7 @@ inline void __fastcall HookFillUniformBuffer(
       const void* record_shader_map = nullptr;
       const void* record_uniform_buffer = nullptr;
       uint64_t record_last_fill_tick = 0u;
+      std::shared_ptr<const ExpressionDependencies> record_dependencies;
       bool has_record = false;
       if (cache_it != records.caches.end()) {
         has_record = true;
@@ -279,6 +590,7 @@ inline void __fastcall HookFillUniformBuffer(
         record_shader_map = cache_it->second.shader_map;
         record_uniform_buffer = cache_it->second.uniform_buffer;
         record_last_fill_tick = cache_it->second.last_fill_tick;
+        record_dependencies = cache_it->second.dependencies;
         previous_bytes = std::move(cache_it->second.bytes);
       }
       ProxyState* proxy_state = nullptr;
@@ -295,13 +607,23 @@ inline void __fastcall HookFillUniformBuffer(
           && expression_set != nullptr
           && ReadAt<int32_t>(expression_set, 0x88) == 0
           && ReadAt<int32_t>(expression_set, 0xC8) == 0
-          && proxy_state != nullptr && !proxy_state->other && !proxy_state->pending.empty()) {
+          && proxy_state != nullptr && !proxy_state->other && !proxy_state->pending.empty()
+          && record_dependencies != nullptr
+          && record_last_fill_tick >= proxy_state->cleared_tick) {
         vector_expression_count = ReadAt<int32_t>(expression_set, 0x08);
         scalar_expression_count = ReadAt<int32_t>(expression_set, 0x18);
+        const int32_t scalar_table_count = ReadAt<int32_t>(expression_set, 0x28);
+        const int32_t vector_table_count = ReadAt<int32_t>(expression_set, 0x38);
         const int64_t computed_size =
             static_cast<int64_t>(vector_expression_count) * 16
             + static_cast<int64_t>(scalar_expression_count) * 4;
         if (vector_expression_count >= 0 && scalar_expression_count >= 0
+            && vector_expression_count <= MAX_EXPRESSION_COUNT
+            && scalar_expression_count <= MAX_EXPRESSION_COUNT
+            && scalar_table_count == record_dependencies->scalar_table_count
+            && vector_table_count == record_dependencies->vector_table_count
+            && record_dependencies->vector_expression_count == vector_expression_count
+            && record_dependencies->scalar_expression_count == scalar_expression_count
             && computed_size > 0 && computed_size <= static_cast<int64_t>(size)) {
           numeric_size = static_cast<std::size_t>(computed_size);
           const uintptr_t module_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
@@ -332,44 +654,68 @@ inline void __fastcall HookFillUniformBuffer(
           }
           if (candidate) {
             const uint8_t* const scalar_table = DecodeExpressionPointer(expression_set, 0x20);
-            const int32_t scalar_table_count = ReadAt<int32_t>(expression_set, 0x28);
             const uint8_t* const vector_table = DecodeExpressionPointer(expression_set, 0x30);
-            const int32_t vector_table_count = ReadAt<int32_t>(expression_set, 0x38);
-            for (const auto& parameter : proxy_state->pending) {
-              bool found = false;
-              if (parameter.is_vector) {
-                if (vector_table != nullptr) {
-                  for (int32_t i = 0; i < vector_table_count; ++i) {
-                    const ParameterInfo entry = ReadAt<ParameterInfo>(
-                        vector_table, static_cast<std::size_t>(i) * 0x24u);
-                    if (entry.name_index == parameter.info.name_index && entry == parameter.info) {
-                      found = true;
-                      break;
-                    }
-                  }
-                }
-              } else if (scalar_table != nullptr) {
-                for (int32_t i = 0; i < scalar_table_count; ++i) {
+            const int32_t total_expressions = vector_expression_count + scalar_expression_count;
+            const std::size_t word_count =
+                (static_cast<std::size_t>(total_expressions) + 63u) / 64u;
+            if ((scalar_table_count > 0 && scalar_table == nullptr)
+                || (vector_table_count > 0 && vector_table == nullptr)
+                || record_dependencies->always.size() != word_count) {
+              candidate = false;
+            } else {
+              uint64_t* const dirty = fill_thread.dirty.data();
+              std::memcpy(dirty, record_dependencies->always.data(), word_count * sizeof(uint64_t));
+              for (const auto& parameter : proxy_state->pending) {
+                const uint8_t* const table = parameter.is_vector ? vector_table : scalar_table;
+                const int32_t table_count =
+                    parameter.is_vector ? vector_table_count : scalar_table_count;
+                if (table == nullptr) continue;
+                const auto& offsets =
+                    parameter.is_vector ? record_dependencies->vector_offsets
+                                        : record_dependencies->scalar_offsets;
+                for (int32_t i = 0; i < table_count; ++i) {
                   const ParameterInfo entry = ReadAt<ParameterInfo>(
-                      scalar_table, static_cast<std::size_t>(i) * 0x18u);
-                  if (entry.name_index == parameter.info.name_index && entry == parameter.info) {
-                    found = true;
-                    break;
+                      table, static_cast<std::size_t>(i) * (parameter.is_vector ? 0x24u : 0x18u));
+                  if (entry.name_index != parameter.info.name_index || !(entry == parameter.info)) {
+                    continue;
+                  }
+                  for (uint32_t pos = offsets[static_cast<std::size_t>(i)];
+                       pos < offsets[static_cast<std::size_t>(i) + 1u]; ++pos) {
+                    const uint32_t expression_index = record_dependencies->expression_indices[pos];
+                    dirty[expression_index >> 6] |= uint64_t{1} << (expression_index & 63u);
                   }
                 }
               }
-              if (found) {
+              bool all_dirty = true;
+              for (std::size_t word = 0; word < word_count; ++word) {
+                uint64_t expected_mask = ~uint64_t{0};
+                if (word + 1u == word_count && (total_expressions & 63) != 0) {
+                  expected_mask = (uint64_t{1} << (total_expressions & 63)) - 1u;
+                }
+                if ((dirty[word] & expected_mask) != expected_mask) {
+                  all_dirty = false;
+                  break;
+                }
+              }
+              if (all_dirty) {
                 candidate = false;
-                break;
+              } else {
+                reuse = true;
+#ifdef FATE_EXTRA_TRACY
+                fill_thread.pending_name_count = static_cast<int32_t>(proxy_state->pending.size());
+                for (std::size_t i = 0; i < proxy_state->pending.size(); ++i) {
+                  fill_thread.pending_name_indices[i] = proxy_state->pending[i].info.name_index;
+                }
+#endif
               }
             }
           }
-          reuse = candidate;
         }
       }
       if (proxy_state != nullptr) {
         proxy_state->pending.clear();
         proxy_state->other = false;
+        proxy_state->cleared_tick = fill_tick;
       }
     }
 
@@ -378,9 +724,13 @@ inline void __fastcall HookFillUniformBuffer(
     }
 
     if (reuse) {
+#ifdef FATE_EXTRA_TRACY
+      material_fills_reused.fetch_add(1u, std::memory_order_relaxed);
+#endif
       replay.active = true;
       replay.failed = false;
       replay.bytes = previous_bytes.data();
+      replay.dirty = fill_thread.dirty.data();
       replay.vector_count = vector_expression_count;
       replay.scalar_count = scalar_expression_count;
       replay.call_index = 0;
@@ -405,9 +755,72 @@ inline void __fastcall HookFillUniformBuffer(
       state.fill_uniform_buffer(expression_set, context, cache, buffer, size);
     }
 
+#ifdef FATE_EXTRA_TRACY
+    if (reuse) {
+      ++fill_thread.check_counter;
+      if (fill_thread.check_counter % 16u == 0u) {
+        const std::size_t byte_count = static_cast<std::size_t>(size);
+        const std::size_t block_count =
+            (byte_count + sizeof(CheckBlock) - 1u) / sizeof(CheckBlock);
+        if (fill_thread.check_storage.size() < block_count) {
+          fill_thread.check_storage.resize(block_count);
+        }
+        uint8_t* const check_buffer =
+            reinterpret_cast<uint8_t*>(fill_thread.check_storage.data());
+        std::memset(check_buffer, 0, byte_count);
+        state.fill_uniform_buffer(expression_set, context, cache, check_buffer, size);
+        if (std::memcmp(buffer, check_buffer, byte_count) != 0) {
+          material_reuse_mismatches.fetch_add(1u, std::memory_order_relaxed);
+          std::size_t first_difference = 0u;
+          while (first_difference < byte_count
+                 && buffer[first_difference] == check_buffer[first_difference]) {
+            ++first_difference;
+          }
+          std::memcpy(buffer, check_buffer, byte_count);
+          static std::atomic<uint32_t> mismatch_log_count = 0u;
+          if (mismatch_log_count.fetch_add(1u, std::memory_order_relaxed) < 10u) {
+            int32_t expression_index = -1;
+            bool is_vector = false;
+            if (first_difference < numeric_size) {
+              const std::size_t vector_bytes =
+                  static_cast<std::size_t>(vector_expression_count) * 16u;
+              if (first_difference < vector_bytes) {
+                expression_index = static_cast<int32_t>(first_difference / 16u);
+                is_vector = true;
+              } else {
+                expression_index =
+                    static_cast<int32_t>((first_difference - vector_bytes) / 4u);
+              }
+            }
+            std::string pending_names;
+            for (int32_t i = 0; i < fill_thread.pending_name_count; ++i) {
+              if (i > 0) pending_names += ',';
+              pending_names += std::to_string(fill_thread.pending_name_indices[i]);
+            }
+            renodx::utils::log::w(
+                "fate-extra material_updates: reused material value differs: expression ",
+                expression_index, " vector ", is_vector ? 1 : 0,
+                " pending name indices ", pending_names);
+          }
+        }
+      }
+    }
+#endif
+
     if (cache != nullptr && context != nullptr) {
       const std::unique_lock lock(records.mutex);
       auto& record = records.caches[cache];
+      const bool same_identity =
+          record.expression_set == expression_set
+          && record.shader_map == shader_map
+          && record.uniform_buffer == uniform_buffer;
+      const bool simple_virtual_textures =
+          expression_set != nullptr
+          && ReadAt<int32_t>(expression_set, 0x88) == 0
+          && ReadAt<int32_t>(expression_set, 0xC8) == 0;
+      if (!(same_identity && record.dependencies != nullptr && simple_virtual_textures)) {
+        record.dependencies = FindOrBuildDependencies(expression_set);
+      }
       record.expression_set = expression_set;
       record.shader_map = shader_map;
       record.uniform_buffer = uniform_buffer;

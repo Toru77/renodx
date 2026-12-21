@@ -32,7 +32,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Fast Bone Upload | Game | Render thread | Fast Bone Upload, `FastBoneUpload` | Yes | `bone_upload.hpp` |
 | Skip Render Target Wait | Game | Render thread | Skip Render Target Wait, `SkipRenderTargetWait` | Yes | `render_target_wait.hpp` |
 | Fast Light Interactions | Game | Task pool (light job) and render thread wait | Fast Light Interactions, `FastLightInteractions` | Yes | `light_interactions.hpp` |
-| Fast Material Updates | Game | Render thread | Fast Material Updates, `FastMaterialUpdates` | Yes | `material_updates.hpp` |
+| Fast Material Updates | Game | Render thread and worker threads | Fast Material Updates, `FastMaterialUpdates` | Yes | `material_updates.hpp` |
 | Fast Buffer Updates | Game | RHI thread | Fast Buffer Updates, `FastBufferUpdates` | Yes | `buffer_updates.hpp` |
 | Skip Unchanged Objects | Game | Render thread | Skip Unchanged Objects, `SkipUnchangedObjects` | Yes | `object_updates.hpp` |
 | Reuse Feedback Buffer | Game | Render thread | Reuse Feedback Buffer, `ReuseFeedbackBuffer` | Yes | `feedback_buffer.hpp` |
@@ -238,62 +238,67 @@ Parameters that are set on the proxy but are not present in the material's expre
 
 **What we do**
 
-`material_updates.hpp` records what changed and reuses the numeric expression results when only unused parameters changed. It hooks `SetScalar`, `SetVector`, `Invalidate`, `FillUniformBuffer` and `EvaluateExpression`. One `shared_mutex` guards the records; all current accesses take it exclusively, and it is never held while calling game code. Records are cleared when either map exceeds 8192 entries. When the option is off, every hook clears both maps if they are not empty and calls only the original.
+`material_updates.hpp` records what changed and reuses the numeric expression results when only unused parameters changed, and now also evaluates only the expressions whose parameters changed. It hooks `SetScalar`, `SetVector`, `Invalidate`, `FillUniformBuffer` and `EvaluateExpression`. One `shared_mutex` guards the records; all current accesses take it exclusively, and it is never held while calling game code. Records are cleared when either proxy or cache map exceeds 8192 entries or the dependency map exceeds 4096 entries. When the option is off, every hook clears all maps if they are not empty and calls only the original.
 
 State:
 
-- Per proxy: pending scalar and vector parameters since the last fill (deduplicated; more than 64 entries sets an `other` flag), the `other` flag, and the tick of its last change.
-- Per cache pointer: expression set, shader map, uniform buffer pointer, a copy of the last buffer bytes, and the tick of the last fill.
+- Per proxy: pending scalar and vector parameters since the last fill (deduplicated; more than 64 entries sets an `other` flag), the `other` flag, the tick of its last change, and the tick when its pending list was last cleared.
+- Per cache pointer: expression set, shader map, uniform buffer pointer, a copy of the last buffer bytes, the tick of the last fill, and a shared pointer to the expression set's dependencies.
+- Per expression set pointer: a copy of the vector and scalar header arrays and the program bytes, the counts, an `always` bitset, and flat reverse lists from each scalar and vector parameter table entry to the expressions that read it.
+
+Each expression is a short program without jumps. Header arrays at `expression_set + 0x00` (vectors, count `+0x08`) and `+0x10` (scalars, count `+0x18`) hold `{uint32 offset, uint32 size}` ranges into the program bytes at `+0xB0` (byte count `+0xB8`). The opcode and operand sizes are 1: none, 2: 16 bytes, 3: `uint16` scalar table index (`+0x20`, count `+0x28`, stride `0x18`), 4: `uint16` vector table index (`+0x30`, count `+0x38`, stride `0x24`), 5-19, 22, 24-34: none, 20 and 21: 1 byte, 35: 5 bytes, 36: 1 byte. Opcodes 0, 23, 37-41 (texture values), above 41, unknown opcodes, truncated operands, out-of-range table indices and programs outside the byte count are always evaluated. Counts outside 0..4096 or program bytes outside 0..1 MB give no dependencies. Dependencies are built or looked up after the original fill under the lock, using the header arrays and program bytes to recognise the same expression set again; sets with nonzero virtual texture counts get none. The data is not copied per fill.
 
 The `SetScalar` and `SetVector` hooks append the command's parameter info to the proxy's pending list and advance the tick, then call the original with a thread-local `inside_setter` flag set. The original `SetScalar`/`SetVector` ends in `Invalidate`. The `Invalidate` hook marks `other` and advances the tick only when not inside a setter.
 
-The `EvaluateExpression` hook does not read the maps or take a lock. With an active replay it copies the next vector (16 bytes) or scalar (4 bytes) from the previous buffer into `result` and increments the call index. If a call arrives after the expected number, it calls the original and marks the replay as failed. Without an active replay it calls only the original.
+The `EvaluateExpression` hook does not read the maps or take a lock. With an active replay it checks the call's bit in the thread-local dirty bitset: when set it calls the original, otherwise it copies the next vector (16 bytes) or scalar (4 bytes) from the previous buffer into `result`. The call index advances in both cases. If a call arrives after the expected number, it calls the original and marks the replay as failed. Without an active replay it calls only the original.
 
 The `FillUniformBuffer` hook:
 
-1. Under the lock, read the cache record and the proxy state, decide whether reuse is allowed, move the previous bytes into a local, take and clear the proxy's pending list and `other`, and remember the tick. Release the lock. Reuse requires all of:
+1. Under the lock, read the cache record and the proxy state, decide whether reuse is allowed, move the previous bytes into a local, take and clear the proxy's pending list and `other` (recording the fill tick as `cleared_tick`), and remember the tick. Release the lock. Reuse requires all of:
    - cache and context are non-null; `size > 0`; a record exists with bytes of this size; the uniform buffer pointer at `cache + 0` is non-null and equals the record's; the expression set and shader map equal the record's; the expression set is non-null.
    - the virtual texture uniform count at `expression_set + 0x88` and the virtual texture stack count at `expression_set + 0xC8` are both 0.
-   - the vector count at `expression_set + 0x08` and the scalar count at `expression_set + 0x18` are non-negative, and `vector_count * 16 + scalar_count * 4` is greater than 0 and at most `size`.
+   - the vector count at `expression_set + 0x08` and the scalar count at `expression_set + 0x18` are non-negative and at most 4096, and `vector_count * 16 + scalar_count * 4` is greater than 0 and at most `size`; the scalar table count at `+0x28` and vector table count at `+0x38` equal the dependency counts; the record has dependencies whose expression counts equal the live ones.
    - the proxy has state, `other` is not set, and the pending list is not empty.
+   - the record's last fill tick is at least the proxy's `cleared_tick`, so a change consumed by another cache of the same proxy is not missed.
    - the proxy's vtable equals `module_base + 0x5222C40`, the material instance vtable. If the module base is unavailable, reuse is refused.
-   - no pending parameter is present in its kind's expression table: scalar table pointer decoded from `+0x20`, count at `+0x28`, entry stride `0x18`; vector table pointer from `+0x30`, count at `+0x38`, entry stride `0x24`. Pointers are decoded with the encoded-pointer rule: bit 0 set means relative to the field address, otherwise a direct pointer. Entries are compared by `name_index` first, then the four real `ParameterInfo` fields (`name_index`, `name_number`, `layer_index`, `association`; the unused field is ignored).
    - the parent chain has no change newer than the record's last fill tick. Starting at `proxy + 0x90`, walk while the vtable is the material instance vtable, up to 16 steps. Check the last parent's tick even when its vtable differs, and stop at a null parent. More than 16 non-null steps refuses reuse.
+   - the dirty set (`always` plus every expression reached from every table entry equal to each pending parameter; matching does not stop at the first equal entry) is not every expression. Table pointers are decoded from `+0x20` and `+0x30` with the encoded-pointer rule (bit 0 set means relative to the field address, otherwise a direct pointer); entries are compared by `name_index` first, then the four real `ParameterInfo` fields (`name_index`, `name_number`, `layer_index`, `association`; the unused field is ignored). The dirty bitset is reused thread-local storage.
 
 2. Zero `buffer[0, size)`. This is fresh scratch memory and zeroing makes unwritten padding comparable.
-3. If reusing, activate the thread-local replay over the numeric part of the previous bytes, call the original `FillUniformBuffer`, and deactivate the replay through a guard that resets it on return. The original still runs the expression evaluation call sites, texture lookups, bookkeeping, and uniform upload; each `EvaluateExpression` call returns the previous numeric result. Afterwards, check that the replay was not marked failed, that the call count equals the expected vector plus scalar count, and that `buffer[numeric_size, size)` equals the previous bytes. If any check fails, zero the buffer and call the original once more without replay. If not reusing, call the original once.
-4. Under the lock, store the record with the expression set, shader map and uniform buffer pointer read before the original ran, a copy of the final buffer bytes, and the tick remembered in step 1. The moved vector is reused to avoid an allocation. Changes made while the original ran therefore count as newer than the record.
+3. If reusing, activate the thread-local replay over the numeric part of the previous bytes and the dirty bitset, call the original `FillUniformBuffer`, and deactivate the replay through a guard that resets it on return. The original still runs the expression evaluation call sites, texture lookups, bookkeeping, and uniform upload; each `EvaluateExpression` call either evaluates a dirty value or returns the previous value. Afterwards, check that the replay was not marked failed, that the call count equals the expected vector plus scalar count, and that `buffer[numeric_size, size)` equals the previous bytes. If any check fails, zero the buffer and call the original once more without replay. If not reusing, call the original once.
+4. Under the lock, store the record with the expression set, shader map and uniform buffer pointer read before the original ran, a copy of the final buffer bytes, and the tick remembered in step 1. The moved vector is reused to avoid an allocation. Changes made while the original ran therefore count as newer than the record. If the expression set, shader map and uniform buffer are unchanged and the record already has dependencies (and virtual texture counts are 0), the dependencies are kept; otherwise they are looked up or built and stored.
+5. In Tracy builds only, every 16th reused fill also runs the original without replay into a thread-local zeroed 16-byte-aligned buffer of the same size and compares all bytes. On a difference it counts a mismatch, copies the correct bytes into the buffer and logs at most 10 times per session the expression index, whether it is a vector, and the pending parameter name indices. Tracy plots `Material fills`, `Material fills reused`, `Material values evaluated`, `Material values copied` and the running `Material reuse mismatches`, reset each frame (mismatches are not reset).
 
 **Why it is safe**
 
 - Only the expression evaluation is replaced. Texture lookups, uniform upload, padding and all bookkeeping still run in the game's own code. Updates are never skipped as a whole, because the 8 changed results in the texture pointer part showed that skipping the full update is unsafe.
-- Reuse is refused unless every parameter changed since the last fill is absent from the material's own tables, no parent material changed since the last fill, the virtual texture layout is the simple numeric-first one, and the proxy is a material instance.
-- The padding check and the exact expression-call count check verify that the reused result produced the same buffer layout as the original. On any mismatch the hook zeroes the buffer and reruns the original without replay.
+- Each expression's parameter dependencies come from its fixed program bytes. Any texture value, unknown opcode, truncated operand, out-of-range table index or out-of-range program is marked always evaluated, and every dirty expression runs the original. Only expressions whose parameters did not change are copied from the previous buffer.
+- The dependency source must match the live header arrays and program bytes, the counts must match, no parent material may have changed since the last fill, the virtual texture layout must be the simple numeric-first one, the proxy must be a material instance, and a change consumed by another cache forces that cache to refill before reusing.
+- The padding check, the exact expression-call count check and the every-16th full comparison in Tracy verify that the reused result produced the same buffer as the original. On any mismatch the hook zeroes the buffer and reruns the original without replay; the Tracy check copies the correct bytes into the live buffer.
 - Zeroing the scratch buffer first makes unwritten padding deterministic for comparison.
 - The record is stored under the lock and the replay state cannot remain active when the hook returns.
 
 **When it steps aside**
 
-- Option off: all five hooks clear both maps if needed and call only the original. `EvaluateExpression` has no active replay and calls the original.
-- Any reuse condition fails: record missing, wrong size, pointer difference, nonzero virtual texture counts, non-material-instance vtable, empty or `other` proxy state, a used pending parameter, a changed parent, or more than 16 parent steps: the original runs once.
+- Option off: all five hooks clear all maps if needed and call only the original. `EvaluateExpression` has no active replay and calls the original.
+- Any reuse condition fails: record missing, wrong size, pointer difference, nonzero virtual texture counts, non-material-instance vtable, empty or `other` proxy state, missing or mismatched dependencies, counts or program bytes outside the limits, a changed parent, a change consumed by another cache, or every expression dirty: the original runs once.
 - Replay fails, consumes the wrong number of calls, or padding differs: zero the buffer and call the original once more without replay.
+- A Tracy check finds a difference: counts it, copies the original bytes into the buffer and logs the expression and pending parameter name indices (at most 10 logs per session).
 - Any of the five patterns is missing, or the two `FillUniformBuffer` call sites at `+0x2ED` and `+0x38F` do not resolve to `EvaluateExpression`: one warning, none of the five hooks installs.
 - A failed detour install logs an error and clears all hook targets. On `destroy_device`, the hooks are removed and records are cleared because parameter changes while the hooks were absent were not recorded.
-- Maps are cleared when one exceeds 8192 entries.
+- Maps are cleared when either proxy or cache map exceeds 8192 entries or the dependency map exceeds 4096 entries.
 
 **Measured effect**
 
-- Around NPCs: 197 material updates per frame; 134 updates (2.22 of 3.24 ms per frame) were triggered only by parameters the material does not use.
-- 400,930 such updates in the capture, 0 with a changed result.
-- 8 changed results were logged before the capture, all in the texture pointer part of the buffer.
-- Expression evaluation was about 90% of the update cost.
-- The material update path cost 2.64 ms per frame in the first baseline. The post-change frame time is not measured separately.
+- Earlier: around NPCs 197 material updates per frame; 134 updates (2.22 of 3.24 ms per frame) were triggered only by parameters the material does not use; 400,930 such updates in the capture, 0 with a changed result; 8 changed results before the capture, all in the texture pointer part; expression evaluation about 90% of the update cost; material update path 2.64 ms per frame in the first baseline.
+- At a camera switch (fate24): the game writes the new FOVScale into the materials of every cutscene character. That parameter is used, so the previous version refused reuse and evaluated every value of all these materials: 9-17 ms on the render thread in 9 of 11 switch frames, 85% in `EvaluateExpression`, mostly parameter lookup by name.
+- The effect of evaluating only the changed values is not measured yet. In Tracy builds, `Material reuse mismatches` must stay 0; `Material values evaluated` and `Material values copied` show the split per frame.
 
 **Code**
 
 - File: `src/games/fate-extra/material_updates.hpp`
-- Main functions: `HookSetScalar`, `HookSetVector`, `HookInvalidate`, `HookFillUniformBuffer`, `HookEvaluateExpression`, `OnInitDevice`, `OnDestroyDevice`
-- Target RVAs: `0x3734FD0` (`FillUniformBuffer`); material instance vtable offset `0x5222C40` from the module base. The RVAs of the other four hooked functions were not recorded in the design notes; they are found by unique patterns.
+- Main functions: `BuildDependencies`, `FindOrBuildDependencies`, `HookSetScalar`, `HookSetVector`, `HookInvalidate`, `HookFillUniformBuffer`, `HookEvaluateExpression`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `0x3734FD0` (`FillUniformBuffer`), `0x3732140` (`EvaluateExpression`); material instance vtable offset `0x5222C40` from the module base. The RVAs of the other three hooked functions were not recorded in the design notes; they are found by unique patterns.
 - Setting: label `Fast Material Updates`, key `FastMaterialUpdates`
 
 ### Fast Buffer Updates
@@ -1663,7 +1668,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Fast Bone Upload | No dedicated plot or zone; watch upload cost in Tracy | Characters and skeletal meshes animate normally: no exploded or frozen limbs. A/B the toggle. |
 | Skip Render Target Wait | No dedicated plot; verify no wait left under `TransitionTargetsWritable` or `TickPoolElements` on captures | No flicker, wrong or missing textures. Test A/B standing near NPCs, running, area change, loading, cutscene, menu, resolution change, quit. |
 | Fast Light Interactions | No dedicated plot; Tracy zone time for the light job at `0x25B75B0` | Lights and shadows on characters and objects are correct: no missing or wrong lights. A/B near NPCs, running, area change, loading, cutscene, menu, resolution change, quit. |
-| Fast Material Updates | No dedicated plot; watch update time in Tracy | Expressions, dissolve and fade, lighting on skin and clothes look the same with toggle on and off. A/B through area changes, menu and cutscene. |
+| Fast Material Updates | Tracy plots `Material fills`, `Material fills reused`, `Material values evaluated`, `Material values copied` and `Material reuse mismatches` | Expressions, dissolve and fade, lighting on skin and clothes look the same with toggle on and off. A/B through area changes, menu and cutscene; at camera switches `Material fills reused` should rise and `Material reuse mismatches` must stay 0. |
 | Fast Buffer Updates | No dedicated plot; watch view update time on the RHI thread in Tracy | Characters are not exploded or frozen (bone data goes through these views). A/B through NPCs, area changes, menu, cutscene. |
 | Skip Unchanged Objects | No dedicated plot; watch render-thread object updates in Tracy | No motion blur or ghosting on objects that just stopped; cloth moves correctly; shadows and lights update when objects start moving again. A/B standing near NPCs, running, camera turned away, area change, cutscene, menu. |
 | Reuse Feedback Buffer | No dedicated plot; watch feedback buffer creation in Tracy | Textures must not stay blurry or show missing virtual texture pages. Test area changes and cutscenes. |

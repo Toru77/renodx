@@ -27,6 +27,7 @@
 #include "../../utils/format.hpp"
 #include "../../utils/hash.hpp"
 #include "../../utils/log.hpp"
+#include "./material_updates.hpp"
 
 namespace fate_extra::profiling {
 
@@ -555,6 +556,10 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
     average_frame_ms = 0.0;
     const std::unique_lock lock(frame_stats.mutex);
     frame_stats.values = {};
+    fate_extra::material_updates::material_fills.exchange(0u, std::memory_order_relaxed);
+    fate_extra::material_updates::material_fills_reused.exchange(0u, std::memory_order_relaxed);
+    fate_extra::material_updates::material_values_evaluated.exchange(0u, std::memory_order_relaxed);
+    fate_extra::material_updates::material_values_copied.exchange(0u, std::memory_order_relaxed);
     return;
   }
   CloseAllZones();
@@ -634,6 +639,16 @@ inline void OnPresent(command_queue* /*queue*/, swapchain* /*chain*/, const rect
   TracyPlot("Resources created", static_cast<int64_t>(snapshot.resources));
   TracyPlot("Resource MB created", static_cast<double>(snapshot.resource_bytes) / (1024.0 * 1024.0));
   TracyPlot("Command lists executed", static_cast<int64_t>(snapshot.command_lists));
+  TracyPlot("Material fills", static_cast<int64_t>(
+      fate_extra::material_updates::material_fills.exchange(0u, std::memory_order_relaxed)));
+  TracyPlot("Material fills reused", static_cast<int64_t>(
+      fate_extra::material_updates::material_fills_reused.exchange(0u, std::memory_order_relaxed)));
+  TracyPlot("Material values evaluated", static_cast<int64_t>(
+      fate_extra::material_updates::material_values_evaluated.exchange(0u, std::memory_order_relaxed)));
+  TracyPlot("Material values copied", static_cast<int64_t>(
+      fate_extra::material_updates::material_values_copied.exchange(0u, std::memory_order_relaxed)));
+  TracyPlot("Material reuse mismatches", static_cast<int64_t>(
+      fate_extra::material_updates::material_reuse_mismatches.load(std::memory_order_relaxed)));
   if (plot_gpu) {
     TracyPlot("GPU busy ms", gpu_busy_ms);
     TracyPlot("GPU span ms", gpu_span_ms);
