@@ -7,6 +7,8 @@
 
 #define DEBUG_LEVEL_0
 
+#include <embed/0xDC3991AB.h>
+
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
 
@@ -69,6 +71,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     {0xB391BE5E, {.crc32 = 0xB391BE5E, .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
     {0x12301DF1, {.crc32 = 0x12301DF1, .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
     {0x2AB94508, {.crc32 = 0x2AB94508, .on_drawn = fate_extra::frame_generation::OnFinalEncodeDrawn}},
+    CustomShaderEntry(0xDC3991AB),
 };
 
 renodx::utils::settings::Settings settings = {

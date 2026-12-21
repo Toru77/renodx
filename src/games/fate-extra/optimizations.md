@@ -620,6 +620,8 @@ The dialogue portrait is a scene capture that needs a 1400x1440 scene buffer whi
 - Target RVA: pattern at `0x253259e`; `ComputeDesiredSize` at `0x2532470`
 - Setting: label `Keep Scene Texture Size`, key `KeepSceneTextureSize`
 
+The larger scene texture size exposed a rounding bug in the game's occlusion depth shader; see [Correct Occlusion Depth](#correct-occlusion-depth).
+
 ### Pool Lighting Textures
 
 **What the game does**
@@ -1303,6 +1305,8 @@ On `destroy_device` the three hooks are removed. The pending map is kept: entrie
 - Setting: label `Size Scene Textures Early`, key `SizeSceneTexturesEarly`
 - Config: section `renodx-fate-extra`, key `SceneTextureSize`, value `BWxBH=WxH`
 
+Starting at the larger scene texture size has the same occlusion depth rounding issue; see [Correct Occlusion Depth](#correct-occlusion-depth).
+
 ### Build Only Last Text
 
 **What the game does**
@@ -1557,6 +1561,30 @@ Setting `renodx::utils::state::use_snapshot = true` makes the shared state track
 
 `portraits.hpp` is a picture quality feature, not an optimization. It draws the dialogue portrait draw call into its own 2x or 3x resolution RGBA8 sRGB target, filters the art texture in linear light over its pixel footprint, and composites a linear-light `N x N` box downsample (replacing the tent filter and `sqrt`/square color space) back over the game target. It matches portrait draws by viewport aspect, render target format, and pipeline state (blend state), so it works across all Spine vertex and pixel shader permutations, with eager art-filtered replacements for `0x703E1A8A` and the effect shader `0xA8073CBB` and lazy generic supersampling for any other Spine portrait pixel shader. It batches consecutive portrait draws into one clear and one composite. The target stores premultiplied color and coverage alpha (about 32 MB at 2x and 73 MB at 3x at the usual portrait size). A background job prepares the composite objects, replacement pipelines and target before they are needed. Draws are rejected on their render target and pipeline before any state copy, because the full copy cost about 1.5 us per draw on every shadow map draw. In a standalone RTX 4070 test with simple art, the GPU cost for one 1400x1440 portrait was about 0.1 ms at 2x and 0.2 ms at 3x. The in-game result is not measured yet. The user confirmed the M49 look.
 
+## Correct Occlusion Depth
+
+**What the game does**
+
+With Keep Scene Texture Size and Size Scene Textures Early on, the shared scene textures are 2560x2048. The game runs occlusion queries against half resolution depth (`r.DownsampledOcclusionQueries` 1, `r.HZBOcclusion` 0). Pixel shader `0xDC3991AB` (Unreal DownsampleDepth) writes that depth once per frame. In filter mode 1 (farthest depth) it samples at texel borders with offsets of two texels, so rounding picks which texels are read and the rounding depends on the texture size. When it rounds down the screen, the stored depth is nearer than the surface, and the brick ground in the school entrance scene occludes itself in about 35% of frames.
+
+**What we do**
+
+`occlusion/occlusion_depth_0xDC3991AB.ps_5_0.hlsl` replaces that shader through a plain `CustomShaderEntry`. Modes 0 and 2 are the same as the original. Mode 1 reads the four texels around the border with `GatherRed` and keeps the farthest (smallest) depth. There is no toggle and no `on_replace`; `on_replace` would change shared shader data used by other addons.
+
+**Why it is safe**
+
+`GatherRed` always reads the four texels around the border, so the result no longer depends on rounding. Modes 0 and 2 are unchanged. Occlusion queries still run, and the replacement was tested live with occlusion culling still working.
+
+**Evidence**
+
+Original 41 of 116 samples bad; sampling 1/4 texel down 4 of 18 bad; 1/4 texel up 0 of 18 bad; `GatherRed` of the four texels around the border 0 of 78 bad, with occlusion culling still working.
+
+**Code**
+
+- File: `src/games/fate-extra/occlusion/occlusion_depth_0xDC3991AB.ps_5_0.hlsl`; registration in `src/games/fate-extra/addon.cpp`
+- Shader: `0xDC3991AB` (Unreal DownsampleDepth)
+- Setting: none
+
 ## Tried or checked, and not used
 
 - **Skipping identical bone uploads**: only about 3% of bone uploads are identical, so this idea was dropped. The bone upload hook does not compare old and new bone matrices.
@@ -1598,6 +1626,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Create Character Shadows When Needed | Tracy zones `Delay character shadow` and `Create character shadow` | Run the hallway to the toilets and watch shadows on characters as they appear; toggle the setting on and off. Expected: shadow textures are created when the character is first needed (unpacked) instead of when the character is switched on. |
 | Reuse Overlap Results | Tracy zone `Overlap query` with text `reused n` or `new n` | Play through the busy area and the cutscene camera switch; characters, shadows and cutscene camera targets look the same with the toggle on and off. Expected: `Overlap query` mostly `reused`, no extra or missing characters. Limits: only lists of more than 12 overlaps, only inside one game update. |
 | Size Scene Textures Early | Tracy zone `Size scene textures early` with text `WxH -> WxH`; existing `CreateResource` zones show the result | Start a fresh session after one portrait was seen, open a portrait, toggle the setting on and off, change resolution and quit. Expected: no `CreateResource` burst on the first portrait of the second session; textures are created at the remembered size from the start. Limits: needs one portrait at that resolution first (learned once, then remembered across sessions); keeps the textures large from the start. |
+| Correct Occlusion Depth | No plot or zone; shader replacement | Ground and objects stay visible in the school entrance scene with Keep Scene Texture Size and Size Scene Textures Early both on. |
 | Build Only Last Text | Tracy zones `Text build` with text `dropped <n> chars <num> text=<first 40 characters>` and `Text box call` | Play through dialogue with novel messages, multi-line and single-line text, typing, next icons, auto mode, skipping dialogue, closing the window, toggle on and off, quit. Expected: the same final text and icon on screen, with fewer rebuilds inside one game tick and no missing or stale text. |
 | Local descriptor tracking | No dedicated plot; watch translation-worker lock time and RHI waits in Tracy | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot; watch translation-worker time in Tracy | Same image with all upscaling modes; no visual change expected. |
