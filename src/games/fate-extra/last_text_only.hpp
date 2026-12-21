@@ -36,6 +36,8 @@ using GenerateTextCall = void(__fastcall*)(uint8_t* context, uint8_t* stack, voi
 using GenerateTextBody = void(__fastcall*)(uint8_t* widget, const FString* text);
 using SetLastLineNextIconVisibility = void(__fastcall*)(uint8_t* widget, uint8_t visible);
 using SlateTick = void(__fastcall*)(void* app, uint8_t tick_type);
+using ApplyConfig = void(__fastcall*)(uint8_t* widget, const void* config);
+using ForceLayoutPrepass = void(__fastcall*)(void* widget);
 
 struct PendingText {
   uint8_t* widget = nullptr;
@@ -59,6 +61,8 @@ struct State {
   GenerateTextBody generate_text_body = nullptr;
   SetLastLineNextIconVisibility set_last_line_next_icon_visibility = nullptr;
   SlateTick slate_tick = nullptr;
+  ApplyConfig apply_config = nullptr;
+  ForceLayoutPrepass force_layout_prepass = nullptr;
   reshade::api::device* device = nullptr;
   const uint8_t* return_site = nullptr;
   const uint8_t* image_begin = nullptr;
@@ -68,6 +72,7 @@ struct State {
   bool text_box_installed = false;
   std::vector<PendingText> pending;
   bool installed = false;
+  bool in_slate_tick = false;
 };
 inline State state;
 
@@ -107,6 +112,28 @@ inline constexpr std::array<int, 116> SET_LAST_LINE_NEXT_ICON_VISIBILITY_PATTERN
     0x30, 0x48, 0x39, 0x04, 0xD1, 0x74, 0x02, 0x33, 0xDB, 0x48, 0x8B, 0x8B, 0x68, 0x02, 0x00, 0x00, 0x40, 0x0F,
     0xB6, 0xD7, 0x48, 0x8B, 0x01, 0xFF, 0x90, 0x80, 0x02, 0x00, 0x00, 0x48, 0x8B, 0x5C, 0x24, 0x30, 0x48, 0x83,
     0xC4, 0x20, 0x5F, 0xC3,
+};
+
+inline constexpr std::array<int, 79> APPLY_CONFIG_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
+    0x48, 0x83, 0xEC, 0x30, 0x0F, 0x10, 0x02, 0x48, 0x8B, 0x59, 0x28, 0x33, 0xF6, 0x48, 0x8B, 0xFA,
+    0x48, 0x8B, 0xE9, 0x0F, 0x29, 0x44, 0x24, 0x20, 0x48, 0x85, 0xDB, 0x74, 0x24, 0xE8, -1, -1,
+    -1, -1, 0x4C, 0x8B, 0x43, 0x10, 0x4C, 0x8D, 0x48, 0x30, 0x48, 0x63, 0x40, 0x38, 0x41, 0x3B,
+    0x40, 0x38, 0x7F, 0x0D, 0x48, 0x8B, 0xC8, 0x49, 0x8B, 0x40, 0x30, 0x4C, 0x39, 0x0C, 0xC8,
+};
+
+inline constexpr std::array<int, 97> FORCE_LAYOUT_PREPASS_PATTERN = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x54, 0x24, 0x20, 0xE8, -1, -1, -1, -1,
+    0x48, 0x8B, 0x5C, 0x24, 0x20, 0x48, 0x85, 0xDB, 0x74, 0x15, 0x48, 0x8B, 0xCB, 0xE8, -1, -1,
+    -1, -1, 0x48, 0x8B, 0xCB, 0xF3, 0x0F, 0x10, 0x48, 0x08, 0xE8, -1, -1, -1, -1, 0x48,
+    0x8B, 0x5C, 0x24, 0x28, 0x48, 0x85, 0xDB, 0x74, 0x28, 0x83, 0x6B, 0x08, 0x01, 0x75, 0x22, 0x48,
+    0x8B, 0x03, 0x48, 0x8B, 0xCB, 0xFF, 0x10, 0x83, 0x6B, 0x0C, 0x01, 0x75, 0x14, 0x48, 0x8B, 0x03,
+    0xBA, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xCB, 0x48, 0x83, 0xC4, 0x30, 0x5B, 0x48, 0xFF, 0x60,
+    0x08,
+};
+
+inline constexpr std::array<uint8_t, 7> APPLY_CONFIG_TEXT_FIELD_BYTES = {
+    0x48, 0x8D, 0x95, 0x30, 0x05, 0x00, 0x00,
 };
 
 inline PendingText* FindPending(uint8_t* widget) {
@@ -159,6 +186,14 @@ inline void FlushWidget(uint8_t* widget) {
     state.pending.erase(state.pending.begin() + static_cast<std::ptrdiff_t>(i));
     FlushEntry(std::move(entry));
     return;
+  }
+}
+
+inline void FlushAll() {
+  std::vector<PendingText> entries;
+  entries.swap(state.pending);
+  for (PendingText& entry : entries) {
+    FlushEntry(std::move(entry));
   }
 }
 
@@ -300,6 +335,7 @@ inline void __fastcall HookGenerateTextBody(uint8_t* widget, const FString* text
     return;
   }
   if (options::build_only_last_text != 0.f
+      && !state.in_slate_tick
       && reinterpret_cast<const uint8_t*>(_ReturnAddress()) == state.return_site
       && text != nullptr && text->data != nullptr && text->num > 0 && text->num <= 65536
       && text->data[text->num - 1] == L'\0') {
@@ -334,14 +370,77 @@ inline void __fastcall HookSetLastLineNextIconVisibility(uint8_t* widget, uint8_
   state.set_last_line_next_icon_visibility(widget, visible);
 }
 
-inline void __fastcall HookSlateTick(void* app, uint8_t tick_type) {
-  if (game_objects::IsGameThread() && !state.pending.empty()) {
-    std::vector<PendingText> entries;
-    entries.swap(state.pending);
-    for (PendingText& entry : entries) {
-      FlushEntry(std::move(entry));
-    }
+inline void __fastcall HookApplyConfig(uint8_t* widget, const void* config) {
+  if (!game_objects::IsGameThread()) {
+    state.apply_config(widget, config);
+    return;
   }
+  FString stored = {};
+  if (widget != nullptr) {
+    std::memcpy(&stored, widget + 0x530, sizeof(stored));
+  }
+  if (options::build_only_last_text == 0.f || state.in_slate_tick
+      || stored.data == nullptr || stored.num < 2 || stored.num > 65536
+      || stored.data[stored.num - 1] != L'\0') {
+    FlushWidget(widget);
+    state.apply_config(widget, config);
+    return;
+  }
+#ifdef FATE_EXTRA_TRACY
+  ZoneScopedN("Text rebuild deferred");
+  if (TracyIsConnected) {
+    const std::string zone_text = std::format("chars {}", stored.num);
+    ZoneText(zone_text.data(), zone_text.size());
+  }
+#endif
+  InstallFuncSlots(widget);
+  if (PendingText* entry = FindPending(widget); entry != nullptr) {
+    entry->icon = -1;
+  } else {
+    state.pending.push_back(PendingText{
+        .widget = widget,
+        .text = std::vector<wchar_t>(stored.data, stored.data + stored.num),
+        .kept = game_objects::Keep(widget),
+        .icon = -1,
+        .dropped = 0,
+    });
+  }
+  std::memset(widget + 0x538, 0, sizeof(int32_t));
+  {
+    struct RestoreNumGuard {
+      uint8_t* widget = nullptr;
+      int32_t num = 0;
+      ~RestoreNumGuard() {
+        std::memcpy(widget + 0x538, &num, sizeof(num));
+      }
+    } restore{.widget = widget, .num = stored.num};
+    state.apply_config(widget, config);
+  }
+}
+
+inline void __fastcall HookForceLayoutPrepass(void* widget) {
+  if (game_objects::IsGameThread() && !state.in_slate_tick && !state.pending.empty()) {
+    FlushAll();
+  }
+  state.force_layout_prepass(widget);
+}
+
+inline void __fastcall HookSlateTick(void* app, uint8_t tick_type) {
+  if (!game_objects::IsGameThread()) {
+    state.slate_tick(app, tick_type);
+    return;
+  }
+  if (!state.pending.empty()) {
+    FlushAll();
+  }
+  struct SlateTickGuard {
+    bool previous = false;
+    ~SlateTickGuard() {
+      state.in_slate_tick = previous;
+    }
+  };
+  const SlateTickGuard guard{.previous = state.in_slate_tick};
+  state.in_slate_tick = true;
   state.slate_tick(app, tick_type);
 }
 
@@ -436,6 +535,47 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.return_site = generate_text_call + 0x7A;
     state.image_begin = module_base;
     state.image_size = nt->OptionalHeader.SizeOfImage;
+    const uint8_t* const apply_config =
+        pattern_scan::FindUniquePattern(text.begin, text.size, APPLY_CONFIG_PATTERN);
+    const uint8_t* const force_layout_prepass =
+        pattern_scan::FindUniquePattern(text.begin, text.size, FORCE_LAYOUT_PREPASS_PATTERN);
+    bool rebuild_deferral_available = apply_config != nullptr && force_layout_prepass != nullptr;
+    if (rebuild_deferral_available) {
+      const auto read_call_target = [&](const uint8_t* base, std::size_t call_offset, intptr_t& call_target) {
+        const intptr_t offset = static_cast<intptr_t>(base - text.begin) + static_cast<intptr_t>(call_offset);
+        if (offset < 0 || static_cast<std::size_t>(offset) + 5u > text.size || text.begin[offset] != 0xE8) {
+          return false;
+        }
+        int32_t call_displacement = 0;
+        std::memcpy(&call_displacement, text.begin + offset + 1, sizeof(call_displacement));
+        call_target = offset + 5 + call_displacement;
+        return call_target >= 0 && static_cast<std::size_t>(call_target) < text.size;
+      };
+      const std::size_t apply_offset = static_cast<std::size_t>(apply_config - text.begin);
+      intptr_t body_parse_target = 0;
+      intptr_t body_create_target = 0;
+      intptr_t config_parse_target = 0;
+      intptr_t config_create_target = 0;
+      if (apply_offset + 0xB0u + APPLY_CONFIG_TEXT_FIELD_BYTES.size() > text.size
+          || std::memcmp(apply_config + 0xB0, APPLY_CONFIG_TEXT_FIELD_BYTES.data(),
+                         APPLY_CONFIG_TEXT_FIELD_BYTES.size()) != 0
+          || !read_call_target(generate_text_body, 0x23u, body_parse_target)
+          || !read_call_target(generate_text_body, 0x3Au, body_create_target)
+          || !read_call_target(apply_config, 0xE4u, config_parse_target)
+          || !read_call_target(apply_config, 0xFBu, config_create_target)
+          || body_parse_target != config_parse_target
+          || body_create_target != config_create_target) {
+        rebuild_deferral_available = false;
+      }
+    }
+    if (rebuild_deferral_available) {
+      state.apply_config = reinterpret_cast<ApplyConfig>(const_cast<uint8_t*>(apply_config));
+      state.force_layout_prepass =
+          reinterpret_cast<ForceLayoutPrepass>(const_cast<uint8_t*>(force_layout_prepass));
+    } else {
+      renodx::utils::log::e(
+          "fate-extra last_text_only: ApplyConfig or ForceLayoutPrepass target check failed; text rebuild deferral hooks are not installed.");
+    }
   }
 
   if (state.generate_text_body == nullptr || state.set_last_line_next_icon_visibility == nullptr
@@ -444,18 +584,23 @@ inline void OnInitDevice(reshade::api::device* device) {
   }
   state.device = device;
   try {
-    const std::array hooks = {
-        renodx::utils::detour::Function(&state.generate_text_body, &HookGenerateTextBody),
-        renodx::utils::detour::Function(
-            &state.set_last_line_next_icon_visibility, &HookSetLastLineNextIconVisibility),
-        renodx::utils::detour::Function(&state.slate_tick, &HookSlateTick),
-    };
+    std::vector<renodx::utils::detour::Function> hooks;
+    hooks.emplace_back(&state.generate_text_body, &HookGenerateTextBody);
+    hooks.emplace_back(
+        &state.set_last_line_next_icon_visibility, &HookSetLastLineNextIconVisibility);
+    hooks.emplace_back(&state.slate_tick, &HookSlateTick);
+    if (state.apply_config != nullptr && state.force_layout_prepass != nullptr) {
+      hooks.emplace_back(&state.apply_config, &HookApplyConfig);
+      hooks.emplace_back(&state.force_layout_prepass, &HookForceLayoutPrepass);
+    }
     renodx::utils::detour::Install(hooks);
     state.installed = true;
   } catch (const std::exception& error) {
     state.generate_text_body = nullptr;
     state.set_last_line_next_icon_visibility = nullptr;
     state.slate_tick = nullptr;
+    state.apply_config = nullptr;
+    state.force_layout_prepass = nullptr;
     state.device = nullptr;
     renodx::utils::log::e("fate-extra last_text_only: hook installation failed: ", error.what());
   }
@@ -469,12 +614,15 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   state.pending.clear();
   try {
     if (state.generate_text_body != nullptr) {
-      const std::array hooks = {
-          renodx::utils::detour::Function(&state.generate_text_body, &HookGenerateTextBody),
-          renodx::utils::detour::Function(
-              &state.set_last_line_next_icon_visibility, &HookSetLastLineNextIconVisibility),
-          renodx::utils::detour::Function(&state.slate_tick, &HookSlateTick),
-      };
+      std::vector<renodx::utils::detour::Function> hooks;
+      hooks.emplace_back(&state.generate_text_body, &HookGenerateTextBody);
+      hooks.emplace_back(
+          &state.set_last_line_next_icon_visibility, &HookSetLastLineNextIconVisibility);
+      hooks.emplace_back(&state.slate_tick, &HookSlateTick);
+      if (state.apply_config != nullptr && state.force_layout_prepass != nullptr) {
+        hooks.emplace_back(&state.apply_config, &HookApplyConfig);
+        hooks.emplace_back(&state.force_layout_prepass, &HookForceLayoutPrepass);
+      }
       renodx::utils::detour::Uninstall(hooks);
     }
   } catch (const std::exception& error) {

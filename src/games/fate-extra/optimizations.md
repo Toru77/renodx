@@ -1315,31 +1315,41 @@ When a novel message changes, the script calls `GenerateText` on the message win
 
 **What we do**
 
-`last_text_only.hpp` hooks the `GenerateText` body, the `SetLastLineNextIconVisibility` body and `FSlateApplication::Tick`, and patches the native function pointers of the text box class's other UFunctions (data, not code) so that other text box functions flush a pending text first. All four targets are found by unique byte patterns: the `GenerateText` exec thunk, the `GenerateText` body (checked to be the target of the `E8` call at thunk `+0x75`, with return site thunk `+0x7A`), `SetLastLineNextIconVisibility` and `FSlateApplication::Tick`. `FString` is `{ wchar_t* data; int32_t num; int32_t max }`, with `num` including the terminator. Its init runs before `update_stats`, so it scans the `GenerateText` exec thunk before `update_stats` detours it.
+`last_text_only.hpp` hooks the `GenerateText` body, the `SetLastLineNextIconVisibility` body, `FSlateApplication::Tick`, `ApplyConfig` and `UWidget::ForceLayoutPrepass`, and patches the native function pointers of the text box class's other UFunctions (data, not code) so that other text box functions flush a pending text first. All six targets are found by unique byte patterns: the `GenerateText` exec thunk, the `GenerateText` body (checked to be the target of the `E8` call at thunk `+0x75`, with return site thunk `+0x7A`), `SetLastLineNextIconVisibility`, `FSlateApplication::Tick`, `ApplyConfig` and `ForceLayoutPrepass`. `ApplyConfig` is checked against `48 8D 95 30 05 00 00` at `+0xB0` (the stored text field at `+0x530`), the `E8` at `+0xE4` must resolve to the same `ParseText` target as the `E8` at the body `+0x23`, and the `E8` at `+0xFB` must resolve to the same `CreateCharacters` target as the `E8` at the body `+0x3A`. If either new pattern or check fails, one error is logged, neither new hook installs, and the existing part works as before. `FString` is `{ wchar_t* data; int32_t num; int32_t max }`, with `num` including the terminator. Initialization runs before `update_stats`, so it scans the `GenerateText` exec thunk before `update_stats` detours it.
 
-On the game thread, when the option is on, `GenerateText` is called from the exec thunk return site and the `FString` is sane (non-null data, `num` from 1 to 65536 with a terminator at `data[num - 1]`), the hook copies the text into an own buffer, roots the widget with `game_objects::Keep`, records it in a pending list and returns without building. A new call on the same widget replaces the copied text, clears the recorded icon and counts the replaced build as dropped. Any other body call, including an empty or malformed `FString`, flushes that widget's pending entry first and then calls the original. `SetLastLineNextIconVisibility` while the widget has a pending entry records the value and returns without calling the original.
+On the game thread, when the option is on, `GenerateText` is called from the exec thunk return site, not inside the Slate tick, and the `FString` is sane (non-null data, `num` from 1 to 65536 with a terminator at `data[num - 1]`), the hook copies the text into an own buffer, roots the widget with `game_objects::Keep`, records it in a pending list and returns without building. A new call on the same widget replaces the copied text, clears the recorded icon and counts the replaced build as dropped. Any other body call, including an empty or malformed `FString` or a call inside the Slate tick, flushes that widget's pending entry first and then calls the original. `SetLastLineNextIconVisibility` while the widget has a pending entry records the value and returns without calling the original.
 
-Flush removes the entry from the list first, releases the widget if we rooted it, and if the widget is still `game_objects::IsUsable`, calls the original `GenerateText` body with a temporary `FString` over the copy, then calls the original icon body with the recorded icon when one was set. Pending entries are flushed in order at the start of `FSlateApplication::Tick`, when another text box function is called on the widget, and when a non-return-site body call arrives. Turning the option off stops new deferrals; entries already pending still flush at those points.
+`HookSlateTick` runs the flush and the guard only on the game thread; on any other thread it calls the original directly and returns, so `state.in_slate_tick` is only read and written on the game thread. On the game thread it flushes all pending entries, then calls the original with `state.in_slate_tick` set to true through a guard object that restores the previous value on exit. During the tick the flush for this frame has already run, so `GenerateText` no longer defers and `ApplyConfig` does not defer.
+
+On the game thread, with the option on, not inside the Slate tick and a sane stored `FString` (non-null data, `num` from 2 to 65536, terminator at `data[num - 1]`), `ApplyConfig` installs the Func slots and records the stored text in the pending list with icon `-1`; if the widget already has a pending entry, its newer text is kept and only its icon is cleared because the rebuild creates new rows. It writes 0 to the stored `num` field at `+0x538`, calls the original so it only applies the settings (`+0x540 = 1` is still set by it), and writes the old `num` back through a guard object. The data pointer and `max` are not touched. Otherwise it flushes that widget's pending entry, calls the original and returns.
+
+On the game thread, outside the Slate tick and when entries are pending, `HookForceLayoutPrepass` flushes all pending entries first, then calls the original, so a script that measures the window in the same tick sees the text.
+
+Flush removes the entry from the list first, releases the widget if we rooted it, and if the widget is still `game_objects::IsUsable`, calls the original `GenerateText` body with a temporary `FString` over the copy, then calls the original icon body with the recorded icon when one was set. Pending entries are flushed in order at the start of `FSlateApplication::Tick`, in `ForceLayoutPrepass`, when another text box function is called on the widget, and when a non-return-site body call arrives. Turning the option off stops new deferrals; entries already pending still flush at those points.
 
 On the first deferred body call the hook walks from the widget's class through superclasses to the `GenerateText` UFunction, finds its Func slot by the remembered exec thunk address, and patches every other UFunction child of that class whose Func slot points inside `.text` with one of 64 trampolines. A trampoline flushes the context widget's pending entry first, except for `SetLastLineNextIconVisibility` (its body hook decides), then calls the original. On device destroy the slots are restored where they still hold our trampoline and the table is cleared. Destroy also drops pending entries, releasing the ones we rooted, without flushing.
 
-In Tracy builds, a `Text build` zone with text `dropped <n> chars <num> text=<preview>` surrounds each flush, where the preview is the first 40 characters of the text in UTF-8 with CR and LF replaced by spaces, and the patched UFunction trampolines keep the `Text box call` zone with the function name, widget pointer and caller object name. Release builds have no zone or measurement strings.
+In Tracy builds, a `Text build` zone with text `dropped <n> chars <num> text=<preview>` surrounds each flush, where the preview is the first 40 characters of the text in UTF-8 with CR and LF replaced by spaces, the patched UFunction trampolines keep the `Text box call` zone with the function name, widget pointer and caller object name, and a `Text rebuild deferred` zone with text `chars <num>` surrounds the `ApplyConfig` deferral. Release builds have no zone or measurement strings.
 
 **Why it is safe**
 
-- Only calls from the `GenerateText` exec thunk return site are deferred. Rebuilding the text box earlier in the same tick has no visible effect because only the last text stays visible; the recorded icon visibility is applied after the final build.
+- Only calls from the `GenerateText` exec thunk return site are deferred, and not while the Slate tick runs after this frame's flush. Rebuilding the text box earlier in the same tick has no visible effect because only the last text stays visible; the recorded icon visibility is applied after the final build.
 - The widget is rooted with `Keep` and released on flush or destroy. Flush checks `IsUsable` before calling the game, and the text is copied into an own buffer.
 - The pending entry is removed from the list before any game call.
 - Between builds, every other text box UFunction call flushes the pending entry first, except `SetLastLineNextIconVisibility`, whose effect is recorded and applied later.
-- Turning the option off stops new deferrals; pending entries still flush at the next text box call, Slate tick or destroy.
+- For the reused subtitle window, the original `ApplyConfig` still applies the settings and only the inlined rebuild is skipped by zeroing the stored text length; the old length is restored by a guard object, and the data pointer and `max` are untouched. The stored text is the same text the original would have built, and the newer pending text wins in the same tick.
+- `ForceLayoutPrepass` and calls inside the Slate tick flush any pending text before measuring or drawing the widget, so scripts and Slate see the same text as without the option.
+- Turning the option off stops new deferrals; pending entries still flush at the next text box call, Slate tick, layout prepass or destroy.
 
 **When it steps aside**
 
-- Option off: body calls flush that widget's pending entry and call the original; the icon hook calls the original when nothing is pending; the Slate tick hook still flushes pending entries.
-- Not on the game thread: every hook passes straight through.
+- Option off: body and `ApplyConfig` calls flush that widget's pending entry and call the original; the icon hook calls the original when nothing is pending; the Slate tick and layout prepass hooks still flush pending entries.
+- Not on the game thread: every hook passes straight through; `HookSlateTick` calls the original directly without flushing or touching `state.in_slate_tick`, so the flag is only used on the game thread.
+- Inside the Slate tick: `GenerateText` flushes and calls the original immediately; `ApplyConfig` flushes that widget's pending entry and calls the original; `ForceLayoutPrepass` only calls the original.
 - Body call from another return address: flushes that widget's pending entry, then calls the original.
 - Widget no longer usable at flush: releases it if we rooted it and skips the game calls.
-- Main module `.text` unavailable, any of the four patterns missing or not unique, or the `E8` at thunk `+0x75` not targeting the body: one error, nothing installed, setting hidden.
+- Main module `.text` unavailable, any of the four existing patterns missing or not unique, or the `E8` at thunk `+0x75` not targeting the body: one error, nothing installed, setting hidden.
+- `ApplyConfig` or `ForceLayoutPrepass` pattern missing or not unique, or the `ApplyConfig` bytes or call targets not matching the body, while the existing targets are valid: one error, neither new hook installs, the existing part of the feature works as before.
 - Class, `GenerateText` UFunction or Func slot not found when patching slots: one error, no slot patching.
 - More than 64 text box UFunctions: one error, remaining functions are not patched.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy drops pending entries, removes the hooks and restores the patched slots; scan targets are kept for the next device.
@@ -1351,13 +1361,15 @@ In Tracy builds, a `Text build` zone with text `dropped <n> chars <num> text=<pr
 **Code**
 
 - Files: `src/games/fate-extra/last_text_only.hpp`; hooks moved out of `update_stats.hpp`; option and registration in `options.hpp` and `addon.cpp`
-- Main functions: `HookGenerateTextBody`, `HookSetLastLineNextIconVisibility`, `HookSlateTick`, `FlushEntry`, `InstallFuncSlots`, `OnInitDevice`, `OnDestroyDevice`
-- Target RVAs: `GenerateText` body `0x18F93F0`; `GenerateText` exec thunk `0x1AC7BE0` (call at `+0x75`, return site `+0x7A`); `SetLastLineNextIconVisibility` `0x191B730`; `FSlateApplication::Tick` `0x1FEFD70`
+- Main functions: `HookGenerateTextBody`, `HookSetLastLineNextIconVisibility`, `HookApplyConfig`, `HookForceLayoutPrepass`, `HookSlateTick`, `FlushEntry`, `FlushAll`, `InstallFuncSlots`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `GenerateText` body `0x18F93F0`; `GenerateText` exec thunk `0x1AC7BE0` (call at `+0x75`, return site `+0x7A`); `SetLastLineNextIconVisibility` `0x191B730`; `FSlateApplication::Tick` `0x1FEFD70`; `ApplyConfig` `0x1905B20` (inlined body checks `ParseText` and `CreateCharacters` call targets shared with `GenerateText` body `+0x23` and `+0x3A`); `UWidget::ForceLayoutPrepass` `0x3141470`
 - Setting: label `Build Only Last Text`, key `BuildOnlyLastText`
 
 ## Addon optimizations
 
 ### Local descriptor tracking
+The subtitle window is also reused. When it is shown, `ApplyConfig` (`0x1905B20`) copies the settings and then builds all rows for the text still stored in the box, the old subtitle, which costs 3.3 to 4.4 ms. The tail of `ApplyConfig` is the `GenerateText` body inlined: when the stored `FString` at `widget + 0x530` has `num` (the `int32_t` at `+0x538`) greater than 1, it sets `+0x504 = +0x494`, sets `+0x500 = 1.0f`, calls `ParseText(widget, &widget->text)`, calls `CreateCharacters(widget, 0, rows - 1, 1)`, sets `+0x50C = 0` and runs one init call per character. In the same tick `GenerateText` arrives with the new text; the deferred build then clears the old rows (2.6 to 3.6 ms) and builds the new ones.
+
 
 **What the addon did**
 
@@ -1383,6 +1395,8 @@ The addon's `destroy_device` handler bumps the heap storage generation. Device d
 - Shared tracing from another addon stays first, so enabling DevKit or another shared tracer keeps the shared behaviour. Non-D3D12 devices keep the old locked path.
 
 **When it steps aside**
+- `ApplyConfig` with a missing or malformed stored `FString` (null data, `num` outside 2 to 65536, or no terminator at `data[num - 1]`): flushes that widget's pending entry, then calls the original.
+- `ForceLayoutPrepass` with nothing pending: calls the original only.
 
 - `trace_descriptor_tables` is on: early return, shared handler records.
 - Count is 0, shared data or `DeviceData` is null: return false.
@@ -1392,6 +1406,7 @@ The addon's `destroy_device` handler bumps the heap storage generation. Device d
 
 **Measured effect**
 
+- Second case, fate24: the subtitle window is reused; `ApplyConfig` rebuilds the old stored subtitle (3.3 to 4.4 ms), then the deferred build clears the old rows (2.6 to 3.6 ms) and builds the new ones. Expected saving: about 6 to 8 ms per subtitle.
 - Before: parallel translation workers lost 5.6 ms per frame in total waiting for the exclusive lock in the shared `OnCopyDescriptorTables`.
 - A later capture still showed about 7 ms per frame of shared-lock time across workers, including 0.93 ms in this addon's descriptor tracking. That remaining time led to the per-thread heap cache below.
 - The post-change effect of this part alone is not measured separately.
