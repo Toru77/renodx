@@ -1358,6 +1358,8 @@ Starting at the larger scene texture size has the same occlusion depth rounding 
 
 When a novel message changes, the script calls `GenerateText` on the message window's multiline text box. One game tick can call it several times on the same text box: in the fate22 capture, 7 calls on `WBP_RecTextMultiLine`, 6 of them in one frame, about 24 ms in total. Each call parses the text, clears and rebuilds every row and character widget, and only the last text can stay visible. Between calls the script calls `SetLastLineNextIconVisibility`, which changes only the icon visibility of the last row and stores nothing on the text box.
 
+The subtitle window is also reused. When it is shown, `ApplyConfig` (`0x1905B20`) copies the settings and then builds all rows for the text still stored in the box, the old subtitle, which costs 3.3 to 4.4 ms. The tail of `ApplyConfig` is the `GenerateText` body inlined: when the stored `FString` at `widget + 0x530` has `num` (the `int32_t` at `+0x538`) greater than 1, it sets `+0x504 = +0x494`, sets `+0x500 = 1.0f`, calls `ParseText(widget, &widget->text)`, calls `CreateCharacters(widget, 0, rows - 1, 1)`, sets `+0x50C = 0` and runs one init call per character. In the same tick `GenerateText` arrives with the new text; the deferred build then clears the old rows (2.6 to 3.6 ms) and builds the new ones.
+
 **What we do**
 
 `last_text_only.hpp` hooks the `GenerateText` body, the `SetLastLineNextIconVisibility` body, `FSlateApplication::Tick`, `ApplyConfig` and `UWidget::ForceLayoutPrepass`, and patches the native function pointers of the text box class's other UFunctions (data, not code) so that other text box functions flush a pending text first. All six targets are found by unique byte patterns: the `GenerateText` exec thunk, the `GenerateText` body (checked to be the target of the `E8` call at thunk `+0x75`, with return site thunk `+0x7A`), `SetLastLineNextIconVisibility`, `FSlateApplication::Tick`, `ApplyConfig` and `ForceLayoutPrepass`. `ApplyConfig` is checked against `48 8D 95 30 05 00 00` at `+0xB0` (the stored text field at `+0x530`), the `E8` at `+0xE4` must resolve to the same `ParseText` target as the `E8` at the body `+0x23`, and the `E8` at `+0xFB` must resolve to the same `CreateCharacters` target as the `E8` at the body `+0x3A`. If either new pattern or check fails, one error is logged, neither new hook installs, and the existing part works as before. `FString` is `{ wchar_t* data; int32_t num; int32_t max }`, with `num` including the terminator. Initialization runs before `update_stats`, so it scans the `GenerateText` exec thunk before `update_stats` detours it.
@@ -1392,6 +1394,8 @@ In Tracy builds, a `Text build` zone with text `dropped <n> chars <num> text=<pr
 - Not on the game thread: every hook passes straight through; `HookSlateTick` calls the original directly without flushing or touching `state.in_slate_tick`, so the flag is only used on the game thread.
 - Inside the Slate tick: `GenerateText` flushes and calls the original immediately; `ApplyConfig` flushes that widget's pending entry and calls the original; `ForceLayoutPrepass` only calls the original.
 - Body call from another return address: flushes that widget's pending entry, then calls the original.
+- `ApplyConfig` with a missing or malformed stored `FString` (null data, `num` outside 2 to 65536, or no terminator at `data[num - 1]`): flushes that widget's pending entry, then calls the original.
+- `ForceLayoutPrepass` with nothing pending: calls the original only.
 - Widget no longer usable at flush: releases it if we rooted it and skips the game calls.
 - Main module `.text` unavailable, any of the four existing patterns missing or not unique, or the `E8` at thunk `+0x75` not targeting the body: one error, nothing installed, setting hidden.
 - `ApplyConfig` or `ForceLayoutPrepass` pattern missing or not unique, or the `ApplyConfig` bytes or call targets not matching the body, while the existing targets are valid: one error, neither new hook installs, the existing part of the feature works as before.
@@ -1402,6 +1406,7 @@ In Tracy builds, a `Text build` zone with text `dropped <n> chars <num> text=<pr
 **Measured effect**
 
 - Not measured yet. Evidence: 7 `GenerateText` calls on `WBP_RecTextMultiLine` in one tick, 6 in one frame, about 24 ms; the only text box function called between them was `SetLastLineNextIconVisibility`.
+- Second case, fate24: the subtitle window is reused; `ApplyConfig` rebuilds the old stored subtitle (3.3 to 4.4 ms), then the deferred build clears the old rows (2.6 to 3.6 ms) and builds the new ones. Expected saving: about 6 to 8 ms per subtitle.
 
 **Code**
 
@@ -1413,8 +1418,6 @@ In Tracy builds, a `Text build` zone with text `dropped <n> chars <num> text=<pr
 ## Addon optimizations
 
 ### Local descriptor tracking
-The subtitle window is also reused. When it is shown, `ApplyConfig` (`0x1905B20`) copies the settings and then builds all rows for the text still stored in the box, the old subtitle, which costs 3.3 to 4.4 ms. The tail of `ApplyConfig` is the `GenerateText` body inlined: when the stored `FString` at `widget + 0x530` has `num` (the `int32_t` at `+0x538`) greater than 1, it sets `+0x504 = +0x494`, sets `+0x500 = 1.0f`, calls `ParseText(widget, &widget->text)`, calls `CreateCharacters(widget, 0, rows - 1, 1)`, sets `+0x50C = 0` and runs one init call per character. In the same tick `GenerateText` arrives with the new text; the deferred build then clears the old rows (2.6 to 3.6 ms) and builds the new ones.
-
 
 **What the addon did**
 
@@ -1440,8 +1443,6 @@ The addon's `destroy_device` handler bumps the heap storage generation. Device d
 - Shared tracing from another addon stays first, so enabling DevKit or another shared tracer keeps the shared behaviour. Non-D3D12 devices keep the old locked path.
 
 **When it steps aside**
-- `ApplyConfig` with a missing or malformed stored `FString` (null data, `num` outside 2 to 65536, or no terminator at `data[num - 1]`): flushes that widget's pending entry, then calls the original.
-- `ForceLayoutPrepass` with nothing pending: calls the original only.
 
 - `trace_descriptor_tables` is on: early return, shared handler records.
 - Count is 0, shared data or `DeviceData` is null: return false.
@@ -1451,7 +1452,6 @@ The addon's `destroy_device` handler bumps the heap storage generation. Device d
 
 **Measured effect**
 
-- Second case, fate24: the subtitle window is reused; `ApplyConfig` rebuilds the old stored subtitle (3.3 to 4.4 ms), then the deferred build clears the old rows (2.6 to 3.6 ms) and builds the new ones. Expected saving: about 6 to 8 ms per subtitle.
 - Before: parallel translation workers lost 5.6 ms per frame in total waiting for the exclusive lock in the shared `OnCopyDescriptorTables`.
 - A later capture still showed about 7 ms per frame of shared-lock time across workers, including 0.93 ms in this addon's descriptor tracking. That remaining time led to the per-thread heap cache below.
 - The post-change effect of this part alone is not measured separately.
