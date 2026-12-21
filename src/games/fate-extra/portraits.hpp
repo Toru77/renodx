@@ -40,7 +40,6 @@ namespace fate_extra::portraits {
 
 using namespace reshade::api;
 
-inline constexpr uint32_t PORTRAIT_VERTEX_SHADER_HASH = 0xA0BBA8CEu;
 inline constexpr uint32_t PORTRAIT_NORMAL_PS_HASH = 0x703E1A8Au;
 inline constexpr uint32_t PORTRAIT_EFFECT_PS_HASH = 0xA8073CBBu;
 inline constexpr uint32_t MAX_TARGET_SIZE = 16384u;
@@ -62,11 +61,9 @@ struct BatchState {
 
 struct __declspec(uuid("f3a4d9c6-5b2e-4c7a-9e81-6d2f1a0b4c3e")) CommandListState {
   uint32_t render_pass_depth = 0u;
-  bool active = false;
+  bool portrait_viewport = false;
   std::atomic_bool has_target_refs = false;
   std::vector<uint64_t> target_ids;
-  std::optional<renodx::utils::state::CommandListSnapshot> snapshot;
-  pipeline portrait_pipeline = {};
   BatchState batch = {};
 };
 
@@ -95,6 +92,7 @@ struct PipelineSource {
   uint32_t subobject_count = 0u;
   uint32_t pixel_index = 0u;
   uint32_t pixel_hash = 0u;
+  bool requested = false;
 };
 
 struct ReplacementPipeline {
@@ -123,6 +121,7 @@ struct State {
   device* chain_device = nullptr;
   uint32_t swapchain_width = 0u;
   uint32_t swapchain_height = 0u;
+  std::atomic<float> swapchain_aspect{0.f};
   uint64_t next_target_id = 1u;
   bool composite_layout_failed = false;
   bool composite_pipeline_failed = false;
@@ -202,7 +201,7 @@ inline void PrepareWorkerMain() {
       job_target_width = state.prepare_target_width;
       job_target_height = state.prepare_target_height;
       for (const auto& source : state.sources) {
-        if (source.owner == job_owner) job_sources.push_back(source);
+        if (source.owner == job_owner && source.requested) job_sources.push_back(source);
       }
     }
     if (job_owner == nullptr || job_scale == 0u) continue;
@@ -634,6 +633,7 @@ inline void Destroy(device* source) {
         state.chain_device = nullptr;
         state.swapchain_width = 0u;
         state.swapchain_height = 0u;
+        state.swapchain_aspect.store(0.f, std::memory_order_release);
       }
       lock.unlock();
       for (const auto& entry : removed_sources) {
@@ -657,6 +657,7 @@ inline void Destroy(device* source) {
   state.chain_device = nullptr;
   state.swapchain_width = 0u;
   state.swapchain_height = 0u;
+  state.swapchain_aspect.store(0.f, std::memory_order_release);
   auto queue = state.queue;
   state.queue = nullptr;
   auto completion = state.completion;
@@ -884,6 +885,8 @@ inline void OnInitSwapchain(swapchain* chain, bool) {
   state.chain_device = dev;
   state.swapchain_width = desc.texture.width;
   state.swapchain_height = desc.texture.height;
+  state.swapchain_aspect.store(
+      static_cast<float>(desc.texture.width) / static_cast<float>(desc.texture.height), std::memory_order_release);
 }
 
 inline void OnDestroySwapchain(swapchain* chain, bool) {
@@ -894,6 +897,7 @@ inline void OnDestroySwapchain(swapchain* chain, bool) {
   state.chain_device = nullptr;
   state.swapchain_width = 0u;
   state.swapchain_height = 0u;
+  state.swapchain_aspect.store(0.f, std::memory_order_release);
 }
 
 inline void OnInitCommandList(command_list* list) {
@@ -913,9 +917,7 @@ inline void OnResetCommandList(command_list* list) {
   }
   list_state->has_target_refs.store(false, std::memory_order_release);
   list_state->render_pass_depth = 0u;
-  list_state->active = false;
-  list_state->snapshot.reset();
-  list_state->portrait_pipeline = {};
+  list_state->portrait_viewport = false;
   list_state->batch = {};
 }
 
@@ -989,29 +991,36 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
   }
   uint32_t pixel_index = UINT32_MAX;
   uint32_t pixel_hash = 0u;
-  bool spine_vertex = false;
   for (const auto& shader : info->shader_details) {
-    if (shader.stage == pipeline_stage::vertex_shader && shader.shader_hash == PORTRAIT_VERTEX_SHADER_HASH) {
-      spine_vertex = true;
-    } else if (shader.stage == pipeline_stage::pixel_shader) {
+    if (shader.stage == pipeline_stage::pixel_shader) {
       pixel_index = shader.subobject_index;
       pixel_hash = shader.shader_hash;
     }
   }
-  if (!spine_vertex || pixel_index >= subobject_count
+  if (pixel_index >= subobject_count
       || subobjects[pixel_index].type != pipeline_subobject_type::pixel_shader) {
     return;
   }
   const blend_desc* blend = nullptr;
   uint32_t sample_count = 1u;
+  const format* rt_formats = nullptr;
+  uint32_t rt_format_count = 0u;
+  const depth_stencil_desc* depth = nullptr;
   for (uint32_t i = 0u; i < subobject_count; ++i) {
     if (subobjects[i].type == pipeline_subobject_type::blend_state && subobjects[i].count == 1u && subobjects[i].data != nullptr) {
       blend = static_cast<const blend_desc*>(subobjects[i].data);
     } else if (subobjects[i].type == pipeline_subobject_type::sample_count && subobjects[i].count == 1u && subobjects[i].data != nullptr) {
       sample_count = *static_cast<const uint32_t*>(subobjects[i].data);
+    } else if (subobjects[i].type == pipeline_subobject_type::render_target_formats && subobjects[i].data != nullptr) {
+      rt_formats = static_cast<const format*>(subobjects[i].data);
+      rt_format_count = subobjects[i].count;
+    } else if (subobjects[i].type == pipeline_subobject_type::depth_stencil_state && subobjects[i].count == 1u && subobjects[i].data != nullptr) {
+      depth = static_cast<const depth_stencil_desc*>(subobjects[i].data);
     }
   }
   if (blend == nullptr || sample_count != 1u
+      || rt_formats == nullptr || rt_format_count != 1u || rt_formats[0] != format::r16g16b16a16_float
+      || (depth != nullptr && depth->depth_write_mask)
       || !blend->blend_enable[0] || blend->logic_op_enable[0]
       || blend->source_color_blend_factor[0] != blend_factor::source_alpha
       || blend->dest_color_blend_factor[0] != blend_factor::one_minus_source_alpha
@@ -1023,6 +1032,7 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
       || blend->alpha_to_coverage_enable) {
     return;
   }
+  const bool known_portrait_ps = (pixel_hash == PORTRAIT_NORMAL_PS_HASH || pixel_hash == PORTRAIT_EFFECT_PS_HASH);
   auto* cloned = renodx::utils::pipeline::ClonePipelineSubObjects(subobjects, subobject_count);
   if (cloned == nullptr) return;
   bool notify = false;
@@ -1043,10 +1053,11 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
         .subobject_count = subobject_count,
         .pixel_index = pixel_index,
         .pixel_hash = pixel_hash,
+        .requested = known_portrait_ps,
     });
     if (state.owner == nullptr) state.owner = info->device;
     const uint32_t scale = SelectedScale();
-    if (state.owner == info->device && scale != 0u) {
+    if (known_portrait_ps && state.owner == info->device && scale != 0u) {
       if (state.prepare_scale != scale) {
         state.prepare_scale = scale;
         state.prepare_target_width = 0u;
@@ -1062,17 +1073,49 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
   if (notify) state.worker_signal.notify_one();
 }
 
-inline bool OnDraw(command_list* list) {
-  if (list == nullptr) return true;
+inline void OnBindViewports(command_list* list, uint32_t first, uint32_t count, const viewport* viewports) {
+  if (list == nullptr) return;
   auto* list_state = list->get_private_data<CommandListState>();
-  if (list_state == nullptr) return true;
-  list_state->active = false;
-  list_state->snapshot.reset();
-  list_state->portrait_pipeline = {};
+  if (list_state == nullptr) return;
+  bool portrait = false;
+  if (first == 0u && count == 1u && viewports != nullptr) {
+    const viewport& bound_viewport = viewports[0];
+    if (std::isfinite(bound_viewport.x) && std::isfinite(bound_viewport.y)
+        && std::isfinite(bound_viewport.width) && std::isfinite(bound_viewport.height)
+        && bound_viewport.width > 0.f && bound_viewport.height > 0.f
+        && bound_viewport.x >= 0.f && bound_viewport.y >= 0.f) {
+      const float swapchain_aspect = state.swapchain_aspect.load(std::memory_order_acquire);
+      if (swapchain_aspect <= 0.f) {
+        portrait = true;
+      } else {
+        const float viewport_aspect = bound_viewport.width / bound_viewport.height;
+        portrait = std::fabs(viewport_aspect - swapchain_aspect) / swapchain_aspect > ASPECT_TOLERANCE;
+      }
+    }
+  }
+  list_state->portrait_viewport = portrait;
+}
+
+inline bool OnDrawIndexed(
+    command_list* list,
+    uint32_t index_count,
+    uint32_t instance_count,
+    uint32_t first_index,
+    int32_t vertex_offset,
+    uint32_t first_instance) {
+  if (list == nullptr) return false;
+  auto* list_state = list->get_private_data<CommandListState>();
+  if (list_state == nullptr) return false;
+  if (!list_state->portrait_viewport) {
+    if (list_state->batch.pending) {
+      FlushBatch(list, list_state, std::nullopt, true);
+    }
+    return false;
+  }
 
   const auto fallback = [&]() {
     FlushBatch(list, list_state, std::nullopt, true);
-    return true;
+    return false;
   };
 
   const uint32_t scale = SelectedScale();
@@ -1089,15 +1132,6 @@ inline bool OnDraw(command_list* list) {
   }
   if (list_state->render_pass_depth != 0u) return fallback();
 
-  auto snapshot = renodx::utils::state::GetSnapshot(list);
-  if (!snapshot.has_value()) {
-    static bool logged_snapshot = false;
-    if (!logged_snapshot) {
-      logged_snapshot = true;
-      renodx::utils::log::w("fate-extra portraits: command list snapshot unavailable.");
-    }
-    return fallback();
-  }
   const auto* compat = renodx::utils::state::GetCurrentState(list);
   if (compat == nullptr) {
     static bool logged_compat = false;
@@ -1115,13 +1149,13 @@ inline bool OnDraw(command_list* list) {
   if (compat->render_targets.size() != 1u || compat->render_targets[0].handle == 0u
       || compat->viewports.size() != 1u || compat->scissor_rects.size() != 1u
       || compat->primitive_topology == primitive_topology::undefined || !has_graphics_tables) {
-    static bool logged_state = false;
-    if (!logged_state) {
-      logged_state = true;
-      renodx::utils::log::w("fate-extra portraits: portrait draw state is not supported.");
-    }
     return fallback();
   }
+  const auto original_rtv = compat->render_targets[0];
+  if (dev->get_resource_view_desc(original_rtv).format != format::r16g16b16a16_float) return fallback();
+  const resource original_rt_resource = dev->get_resource_from_view(original_rtv);
+  if (original_rt_resource.handle == 0u) return fallback();
+
   const auto original_viewport = compat->viewports[0];
   const auto original_scissor = compat->scissor_rects[0];
   if (!std::isfinite(original_viewport.x) || !std::isfinite(original_viewport.y)
@@ -1133,17 +1167,16 @@ inline bool OnDraw(command_list* list) {
   const float viewport_aspect = original_viewport.width / original_viewport.height;
   {
     const std::shared_lock lock(state.mutex);
-    if (state.swapchain_width == 0u || state.swapchain_height == 0u) {
-      static bool logged_swapchain = false;
-      if (!logged_swapchain) {
-        logged_swapchain = true;
-        renodx::utils::log::w("fate-extra portraits: swapchain size unavailable.");
-      }
-      return fallback();
-    }
+    if (state.swapchain_width == 0u || state.swapchain_height == 0u) return fallback();
     const float swapchain_aspect = static_cast<float>(state.swapchain_width) / static_cast<float>(state.swapchain_height);
     if (std::fabs(viewport_aspect - swapchain_aspect) / swapchain_aspect <= ASPECT_TOLERANCE) return fallback();
   }
+
+  const auto* bound_info = renodx::utils::state::GetBoundPipelineInfo(list, pipeline_stage::pixel_shader);
+  if (bound_info == nullptr || bound_info->device != dev) return fallback();
+  const auto original_pipeline = bound_info->pipeline;
+  const auto original_generation = bound_info->generation;
+
   const double unscaled_right = static_cast<double>(original_viewport.x) + static_cast<double>(original_viewport.width);
   const double unscaled_bottom = static_cast<double>(original_viewport.y) + static_cast<double>(original_viewport.height);
   const double right = unscaled_right * static_cast<double>(scale);
@@ -1160,22 +1193,6 @@ inline bool OnDraw(command_list* list) {
   const auto target_width = static_cast<uint32_t>(std::ceil(right));
   const auto target_height = static_cast<uint32_t>(std::ceil(bottom));
   if (target_width == 0u || target_height == 0u) return fallback();
-
-  const auto* bound_info = renodx::utils::state::GetBoundPipelineInfo(list, pipeline_stage::pixel_shader);
-  if (bound_info == nullptr || bound_info->device != dev) {
-    static bool logged_pipeline_info = false;
-    if (!logged_pipeline_info) {
-      logged_pipeline_info = true;
-      renodx::utils::log::w("fate-extra portraits: portrait pipeline information is unavailable.");
-    }
-    return fallback();
-  }
-  const auto original_pipeline = bound_info->pipeline;
-  const auto original_generation = bound_info->generation;
-  const auto original_rtv = compat->render_targets[0];
-  if (dev->get_resource_view_desc(original_rtv).format != format::r16g16b16a16_float) return fallback();
-  const resource original_rt_resource = dev->get_resource_from_view(original_rtv);
-  if (original_rt_resource.handle == 0u) return fallback();
 
   resource_view target_rtv = {};
   descriptor_table target_table = {};
@@ -1203,6 +1220,9 @@ inline bool OnDraw(command_list* list) {
              && source.generation == original_generation;
     });
     if (source_it == state.sources.end()) return fallback();
+    if (!source_it->requested) {
+      source_it->requested = true;
+    }
 
     if (!state.drawn_valid || state.drawn_width != unscaled_right || state.drawn_height != unscaled_bottom) {
       state.drawn_width = unscaled_right;
@@ -1267,11 +1287,24 @@ inline bool OnDraw(command_list* list) {
       state.prepare_target_width = target_width;
       state.prepare_target_height = target_height;
       state.prepare_requested = true;
-      notify = state.worker.joinable();
+      if (!state.worker.joinable() && !state.worker_stop) {
+        state.worker = std::thread(PrepareWorkerMain);
+      }
+      notify = true;
     }
   }
   if (notify) state.worker_signal.notify_one();
   if (missing) return fallback();
+
+  const auto snapshot = renodx::utils::state::GetSnapshot(list);
+  if (!snapshot.has_value()) {
+    static bool logged_snapshot = false;
+    if (!logged_snapshot) {
+      logged_snapshot = true;
+      renodx::utils::log::w("fate-extra portraits: command list snapshot unavailable.");
+    }
+    return fallback();
+  }
 
   const bool same_batch = list_state->batch.pending
                           && list_state->batch.target.handle == target_resource.handle
@@ -1292,10 +1325,6 @@ inline bool OnDraw(command_list* list) {
   if (list_state->batch.pending && !same_batch) {
     FlushBatch(list, list_state, std::nullopt, true);
   }
-
-  list_state->snapshot.emplace(std::move(*snapshot));
-  list_state->active = true;
-  list_state->portrait_pipeline = portrait_pipeline;
 
   if (!same_batch) {
     list_state->batch = {
@@ -1332,35 +1361,14 @@ inline bool OnDraw(command_list* list) {
   list->bind_render_targets_and_depth_stencil(1u, &target_rtv, resource_view{0u});
   list->bind_viewports(0u, 1u, &scaled_viewport);
   list->bind_scissor_rects(0u, 1u, &scaled_scissor);
+  list->bind_pipeline(pipeline_stage::all_graphics, portrait_pipeline);
   if (!same_batch) {
     constexpr float clear_color[4] = {0.f, 0.f, 0.f, 0.f};
     list->clear_render_target_view(target_rtv, clear_color);
   }
+  list->draw_indexed(index_count, instance_count, first_index, vertex_offset, first_instance);
+  snapshot->Apply();
   return true;
-}
-
-inline bool OnReplace(command_list* list) {
-  if (list == nullptr) return false;
-  const auto* list_state = list->get_private_data<CommandListState>();
-  return list_state != nullptr && list_state->active;
-}
-
-inline pipeline GetReplacementPipeline(command_list* list) {
-  if (list == nullptr) return {0u};
-  const auto* list_state = list->get_private_data<CommandListState>();
-  return (list_state != nullptr && list_state->active) ? list_state->portrait_pipeline : pipeline{0u};
-}
-
-inline void OnDrawn(command_list* list) {
-  if (list == nullptr) return;
-  auto* list_state = list->get_private_data<CommandListState>();
-  if (list_state == nullptr || !list_state->active) return;
-  if (list_state->snapshot.has_value()) {
-    list_state->snapshot->Apply();
-  }
-  list_state->snapshot.reset();
-  list_state->active = false;
-  list_state->portrait_pipeline = {};
 }
 
 inline void OnBarrier(command_list* list, uint32_t count, const resource* resources,
@@ -1407,10 +1415,6 @@ inline bool FlushBeforeCommand(command_list* list) {
 }
 
 inline bool OnDrawFlush(command_list* list, uint32_t, uint32_t, uint32_t, uint32_t) {
-  return FlushBeforeCommand(list);
-}
-
-inline bool OnDrawIndexedFlush(command_list* list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
   return FlushBeforeCommand(list);
 }
 
@@ -1484,9 +1488,10 @@ inline void Use(DWORD fdw_reason) {
     reshade::register_event<reshade::addon_event::end_render_pass>(OnEndRenderPass);
     reshade::register_event<reshade::addon_event::barrier>(OnBarrier);
     reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargets);
+    reshade::register_event<reshade::addon_event::bind_viewports>(OnBindViewports);
     reshade::register_event<reshade::addon_event::close_command_list>(OnCloseCommandList);
     reshade::register_event<reshade::addon_event::draw>(OnDrawFlush);
-    reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexedFlush);
+    reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
     reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(OnIndirectFlush);
     reshade::register_event<reshade::addon_event::dispatch>(OnDispatchFlush);
     reshade::register_event<reshade::addon_event::dispatch_mesh>(OnDispatchFlush);
@@ -1510,9 +1515,10 @@ inline void Use(DWORD fdw_reason) {
     reshade::unregister_event<reshade::addon_event::end_render_pass>(OnEndRenderPass);
     reshade::unregister_event<reshade::addon_event::barrier>(OnBarrier);
     reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargets);
+    reshade::unregister_event<reshade::addon_event::bind_viewports>(OnBindViewports);
     reshade::unregister_event<reshade::addon_event::close_command_list>(OnCloseCommandList);
     reshade::unregister_event<reshade::addon_event::draw>(OnDrawFlush);
-    reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexedFlush);
+    reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
     reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(OnIndirectFlush);
     reshade::unregister_event<reshade::addon_event::dispatch>(OnDispatchFlush);
     reshade::unregister_event<reshade::addon_event::dispatch_mesh>(OnDispatchFlush);

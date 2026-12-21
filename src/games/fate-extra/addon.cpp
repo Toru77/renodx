@@ -69,11 +69,6 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     {0xB391BE5E, {.crc32 = 0xB391BE5E, .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
     {0x12301DF1, {.crc32 = 0x12301DF1, .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
     {0x2AB94508, {.crc32 = 0x2AB94508, .on_drawn = fate_extra::frame_generation::OnFinalEncodeDrawn}},
-    {0xA0BBA8CE, {.crc32 = 0xA0BBA8CE,
-                  .on_replace = fate_extra::portraits::OnReplace,
-                  .on_draw = fate_extra::portraits::OnDraw,
-                  .on_drawn = fate_extra::portraits::OnDrawn,
-                  .get_replacement_pipeline = fate_extra::portraits::GetReplacementPipeline}},
 };
 
 renodx::utils::settings::Settings settings = {
