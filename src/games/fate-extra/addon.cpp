@@ -481,6 +481,17 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::last_text_only::state.installed; },
     },
+    new renodx::utils::settings::Setting{
+        .key = "TestVideoMemory",
+        .binding = &options::test_video_memory,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Test Video Memory",
+        .section = "Performance",
+        .tooltip = "Makes our memory limits act as if the graphics card had less memory. For testing.",
+        .labels = {"Off", "8 GB", "6 GB"},
+    },
 #endif
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BULLET,

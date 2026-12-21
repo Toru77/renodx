@@ -5,6 +5,12 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#ifdef FATE_EXTRA_TRACY
+#include <algorithm>
+
+#include "./options.hpp"
+#endif
+
 namespace fate_extra::video_memory {
 
 inline Microsoft::WRL::ComPtr<IDXGIAdapter3> FindAdapter(ID3D12Device* device) {
@@ -40,6 +46,23 @@ inline Microsoft::WRL::ComPtr<IDXGIAdapter3> FindAdapter(ID3D12Device* device) {
     }
   }
   return result;
+}
+
+inline bool QueryUsage(IDXGIAdapter3* adapter, DXGI_QUERY_VIDEO_MEMORY_INFO* info) {
+  *info = {};
+  if (adapter == nullptr) return false;
+  if (FAILED(adapter->QueryVideoMemoryInfo(
+          0u, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, info))) {
+    return false;
+  }
+#ifdef FATE_EXTRA_TRACY
+  if (options::test_video_memory == 1.f || options::test_video_memory == 2.f) {
+    const uint64_t tested_budget =
+        (options::test_video_memory == 1.f ? 7372ull : 5529ull) * 1024ull * 1024ull;
+    info->Budget = std::min(info->Budget, tested_budget);
+  }
+#endif
+  return true;
 }
 
 }  // namespace fate_extra::video_memory

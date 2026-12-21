@@ -236,9 +236,7 @@ inline bool GetPrivateMemoryBytes(uint64_t* bytes) {
 
 inline bool QueryLocalVideoMemory(DXGI_QUERY_VIDEO_MEMORY_INFO* info) {
   if (state.video_memory_adapter == nullptr) return false;
-  *info = {};
-  if (FAILED(state.video_memory_adapter->QueryVideoMemoryInfo(
-          0u, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, info))) {
+  if (!video_memory::QueryUsage(state.video_memory_adapter.Get(), info)) {
     if (!state.video_memory_warned) {
       state.video_memory_warned = true;
       renodx::utils::log::w(

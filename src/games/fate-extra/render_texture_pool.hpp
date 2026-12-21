@@ -34,6 +34,9 @@ struct State {
   bool low_video_memory = false;
   bool video_memory_warned = false;
   std::chrono::steady_clock::time_point last_video_memory_check = {};
+#ifdef FATE_EXTRA_TRACY
+  std::chrono::steady_clock::time_point last_video_memory_plot = {};
+#endif
 };
 inline State state;
 
@@ -126,18 +129,17 @@ inline void BeforeTick(uint8_t* pool, ID3D12Device* device) {
       if (!state.adapter_checked) {
         state.adapter_checked = true;
         state.adapter = video_memory::FindAdapter(device);
-        if (state.adapter == nullptr && !state.video_memory_warned) {
-          state.video_memory_warned = true;
-          renodx::utils::log::w(
-              "fate-extra render_texture_pool: video memory adapter is unavailable; keeping the game's texture pool limit.");
-        }
+      }
+      if (state.adapter == nullptr && !state.video_memory_warned) {
+        state.video_memory_warned = true;
+        renodx::utils::log::w(
+            "fate-extra render_texture_pool: video memory adapter is unavailable; keeping the game's texture pool limit.");
       }
       if (state.adapter == nullptr) {
         state.low_video_memory = true;
       } else {
         DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
-        if (FAILED(state.adapter->QueryVideoMemoryInfo(
-                0u, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))
+        if (!video_memory::QueryUsage(state.adapter.Get(), &info)
             || info.Budget == 0u) {
           if (!state.video_memory_warned) {
             state.video_memory_warned = true;
@@ -196,6 +198,23 @@ inline void BeforeTick(uint8_t* pool, ID3D12Device* device) {
     TracyPlot(
         "Render texture pool limit MB",
         static_cast<double>(console_variable::GetRenderThreadValue(state.variable)));
+    const auto now = std::chrono::steady_clock::now();
+    if (state.last_video_memory_plot == std::chrono::steady_clock::time_point{}
+        || now - state.last_video_memory_plot >= std::chrono::milliseconds(250)) {
+      state.last_video_memory_plot = now;
+      if (!state.adapter_checked) {
+        state.adapter_checked = true;
+        state.adapter = video_memory::FindAdapter(device);
+      }
+      if (state.adapter != nullptr) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+        if (video_memory::QueryUsage(state.adapter.Get(), &info)) {
+          TracyPlot("Video memory MB", static_cast<double>(info.CurrentUsage) / (1024.0 * 1024.0));
+          TracyPlot("Video memory budget MB", static_cast<double>(info.Budget) / (1024.0 * 1024.0));
+        }
+      }
+      TracyPlot("Video memory low", state.low_video_memory ? 1.0 : 0.0);
+    }
   }
 #endif
 }
@@ -211,6 +230,9 @@ inline void Reset() {
   state.low_video_memory = false;
   state.video_memory_warned = false;
   state.last_video_memory_check = {};
+#ifdef FATE_EXTRA_TRACY
+  state.last_video_memory_plot = {};
+#endif
 }
 
 }  // namespace fate_extra::render_texture_pool
