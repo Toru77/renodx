@@ -66,6 +66,21 @@ inline ScanStatus Scan(
   return ScanStatus::OK;
 }
 
+inline int32_t GetRenderThreadValue(const Variable& variable) {
+  if (variable.values == nullptr) return variable.original_render_thread_value;
+  return std::atomic_ref<int32_t>(variable.values[1]).load(std::memory_order_relaxed);
+}
+
+inline bool AttachRenderThreadVariable(int32_t* values, int32_t maximum, Variable* variable) {
+  if (values == nullptr) return false;
+  const int32_t render_thread_value =
+      std::atomic_ref<int32_t>(values[1]).load(std::memory_order_relaxed);
+  if (render_thread_value < 0 || render_thread_value > maximum) return false;
+  variable->values = values;
+  variable->original_render_thread_value = render_thread_value;
+  return true;
+}
+
 inline void SetRenderThreadValue(const Variable& variable, int32_t wanted) {
   if (variable.values == nullptr) return;
   std::atomic_ref<int32_t> value(variable.values[1]);

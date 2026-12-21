@@ -29,6 +29,7 @@
 #include "./game_objects.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
+#include "./video_memory.hpp"
 #ifdef FATE_EXTRA_TRACY
 #include <tracy/Tracy.hpp>
 #endif
@@ -408,35 +409,7 @@ inline bool OnGameTick(double previous_tick_ms) {
     state.work_start_time = now;
 #endif
     if (state.video_memory_adapter == nullptr && state.native_device != nullptr) {
-      HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
-      auto create_factory =
-          dxgi == nullptr
-              ? nullptr
-              : reinterpret_cast<decltype(&CreateDXGIFactory1)>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
-      Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
-      if (create_factory != nullptr
-          && SUCCEEDED(create_factory(IID_PPV_ARGS(factory.GetAddressOf())))
-          && factory != nullptr) {
-        const LUID adapter_luid = state.native_device->GetAdapterLuid();
-        for (UINT index = 0u;; ++index) {
-          Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-          if (FAILED(factory->EnumAdapters1(index, adapter.GetAddressOf()))
-              || adapter == nullptr) {
-            break;
-          }
-          DXGI_ADAPTER_DESC1 desc = {};
-          if (FAILED(adapter->GetDesc1(&desc))) continue;
-          if (desc.AdapterLuid.LowPart != adapter_luid.LowPart
-              || desc.AdapterLuid.HighPart != adapter_luid.HighPart) {
-            continue;
-          }
-          Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
-          if (SUCCEEDED(adapter.As(&adapter3))) {
-            state.video_memory_adapter = adapter3;
-          }
-          break;
-        }
-      }
+      state.video_memory_adapter = video_memory::FindAdapter(state.native_device);
     }
     if (state.video_memory_adapter == nullptr) {
       if (!state.video_memory_warned) {

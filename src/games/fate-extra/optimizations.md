@@ -46,6 +46,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Delay Battle Start | Game | Game thread (defers the 8.6 ms battle-start callback by one frame) | Delay Battle Start, `DelayBattleStart` | Yes | `delay_battle_start.hpp` |
 | Batch Lighting Updates | Game | Game thread and render thread (skips a repeated lighting rebuild and batches object updates) | Batch Lighting Updates, `BatchLightingUpdates` | Yes | `lighting_updates.hpp` |
 | Create Textures Early | Game | Render thread | Create Textures Early, `CreateTexturesEarly` | Yes | `early_textures.hpp` |
+| Keep Render Textures | Game | Render thread | Keep Render Textures, `KeepRenderTextures` | Yes | `render_texture_pool.hpp` |
 | Keep Upload Memory | Game | Render thread and task threads (fewer upload page allocations under the allocator lock) | Keep Upload Memory, `KeepUploadMemory` | Yes | `upload_pages.hpp` |
 | Load Files Early | Game | Game thread | Load Files Early, `LoadFilesEarly` | Yes | `early_files.hpp` |
 | Build Menus Early | Game | Game thread | Build Menus Early, `BuildMenusEarly` | Yes | `early_menus.hpp` |
@@ -903,6 +904,50 @@ In Tracy builds, a `Create texture early` zone with text `WxHxD format F, K KB` 
 - Target RVAs: `FindTarget` `0x2e99db0`; `TickPool` `0x2ea57f0`
 - Setting: label `Create Textures Early`, key `CreateTexturesEarly`
 
+### Keep Render Textures
+
+**What the game does**
+
+`TickPoolElements` (`0x2ea57f0`) runs every engine tick on the render thread. After summing the pool size it reads the render-thread value of `r.RenderTargetPoolMin` through the function static pointer at `0x615ca98` (`values[1]`), clamps it to 0 to 2000 MB and converts it to KB. While the pool's total size in KB at pool `+0x50` is above that limit, it repeatedly frees the oldest free element with the transient byte at `+0x8c` equal to 0, the reference count at `+0x80` equal to 1 and the unused frame count at `+0x84` greater than 2, subtracting its size until the pool fits. The element pointer array is at pool `+0x20`, the count `int32` at `+0x28`, and the element size comes from the element virtual at `+0x20` in bytes, rounded up to KB. The default limit is 400 MB. In the fate24 capture, 137 full or half size textures were created again on the render thread, 129 ms in 64 frames, with 3-5 ms in four camera switch frames.
+
+**What we do**
+
+`video_memory.hpp` holds the adapter lookup moved unchanged out of `early_files.hpp`; both `early_files` and `render_texture_pool` use `FindAdapter`. `render_texture_pool.hpp` gets the unhooked start address of `TickPoolElements` once at scan time through `SetTarget`, before the detour replaces `state.tick_pool`. It checks the bytes at `+0x8e` and that the RIP-relative target lies inside the main module; on a mismatch it logs one warning. The target is the address of the function static pointer, which is null until the first `TickPoolElements` call, so the pointer is read in `BeforeTick`, not in `SetTarget`.
+
+`BeforeTick` runs at the start of `HookTickPool`, before the original and independent of Create Textures Early and its disabled flag. On the first non-null pointer it adopts it as a `console_variable::Variable` and checks that the render-thread value is 0 to 2000, logging one warning and becoming unavailable otherwise. It remembers that value as the original. Whenever the current render-thread value is neither the original nor the value we wrote last, it takes the current value as the new original.
+
+When the option is on and memory is not low, `BeforeTick` sums the KB of all pool elements except old free ones: transient 0, reference count 1 and unused frame count at least 2, using the same element size helper as `HookFindTarget`. It computes `wanted = clamp((in_use_kb + 384 * 1024 + 1023) / 1024, original, max(original, 2000))` and writes it to the render-thread value. The game's own cleanup then still frees the oldest textures above that limit. When the option is off or memory is low, it restores the original value through `console_variable`.
+
+Video memory is checked at most once per second, finding the adapter through `video_memory::FindAdapter` at the first check. Memory is low when `CurrentUsage` is above 75% of the budget and becomes not low only below 65%. A missing adapter, a failed query or a budget of 0 is treated as low, with one warning. In Tracy builds, the plots `Render texture pool MB` and `Render texture pool limit MB` are sent each tick while connected. On device destroy `Reset` restores the console variable, releases the adapter, clears the runtime state and keeps the target.
+
+**Why it is safe**
+
+- It only changes the render-thread value of the engine's own `r.RenderTargetPoolMin` setting, within 0 to 2000 MB, the same value the engine reads. The game's cleanup still enforces the limit, and the original value is restored when the option is off, memory is low or the device is destroyed.
+- A value changed by the game or a user is taken as the new original instead of being overwritten blindly.
+- The target instruction, RIP-relative target and main module bounds are checked; a mismatch or an out-of-range value logs one warning, writes nothing and hides the setting.
+- With the option off, before the first `TickPoolElements` call or when memory is low or unknown, the game runs with its own limit. The 65%/75% hysteresis stops the limit flipping around the threshold.
+- The extra retained textures are bounded by the limit `in_use + 384 MB`, so up to 384 MB more video memory; the largest possible limit is 2000 MB.
+
+**When it steps aside**
+
+- Option off or memory low: restores the original render-thread value every tick and returns without summing the pool. Low when usage is above 75% of the budget, cleared only below 65%; no adapter, failed query or budget 0 counts as low, with one warning.
+- Target check mismatch, missing module, pointer still null, or render-thread value outside 0 to 2000: one warning for a mismatch or bad value, nothing written, setting hidden. Before the first non-null pointer `BeforeTick` returns immediately.
+- Game or user changes the limit: the current value becomes the new original and is restored when the option is off.
+- Non-D3D12 device, main module `.text` unavailable, or a missing pattern in `early_textures`: the hook does not install, so `BeforeTick` never runs and the setting is hidden.
+- Device destroy: restores the console variable, releases the adapter, clears the runtime state and keeps the target for the next device.
+
+**Measured effect**
+
+- Not measured yet. Evidence, fate24: `TickPoolElements` leaves textures unused for more than two frames while the pool is above 400 MB; 137 full or half size textures were created again on the render thread, 129 ms in 64 frames, with 3-5 ms in four camera switch frames.
+- Expected: 2-5 ms less in frames that create such textures; up to 384 MB more video memory.
+
+**Code**
+
+- Files: new `src/games/fate-extra/render_texture_pool.hpp` and `src/games/fate-extra/video_memory.hpp`; edits to `early_textures.hpp`, `early_files.hpp`, `console_variable.hpp`, `options.hpp` and `addon.cpp`
+- Main functions: `SetTarget`, `BeforeTick`, `Reset`, `GetElementSizeKb`, `FindAdapter`
+- Target RVAs: `TickPoolElements` `0x2ea57f0`; `r.RenderTargetPoolMin` function static pointer `0x615ca98` (bytes checked at `+0x8e`, RIP target `0x615ca98`); pool elements pointer `+0x20`, count `+0x28`, total KB `+0x50`; element size virtual `+0x20`, reference count `+0x80`, unused frames `+0x84`, transient `+0x8c`
+- Setting: label `Keep Render Textures`, key `KeepRenderTextures`
+
 ### Keep Upload Memory
 
 **What the game does**
@@ -1632,6 +1677,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Delay Battle Start | Tracy zone `Finish character load` with text `delayed 0/1`; Tracy message `Battle start delayed` | Several battles, watch the last character at the start, toggle off and on, capture. Expected: the last character can exist for one frame before the battle sets it up. |
 | Batch Lighting Updates | Tracy zone `Rebuild lighting` with text `N updates batched`; Tracy message `Lighting rebuild skipped` | Battle start and return, lighting and objects of both maps, characters' lighting, toggle off and on, area change, capture. |
 | Create Textures Early | Tracy zone `Create texture early` with text `WxHxD format F, K KB`; Tracy message `Early texture used`; Tracy log lines for the battle set summary and ready fill | One battle to learn, then restart or go back to the map, then a second battle in a capture; battle fog, shadows, reflections; toggle off and on. Limits: the first battle is not helped; about 20 MB more video memory (limit 64 MB); other resolution settings are learned again. |
+| Keep Render Textures | Tracy plots `Render texture pool MB` and `Render texture pool limit MB` | Cutscene camera switches with Tracy: after the first switch, no burst of `CreateResource` for the same screen textures, and the pool stays below the raised limit; textures, shadows and reflections look the same; toggle on and off to see the limit restored, and watch it drop back when video memory runs low; test area changes, menu, resolution change, quit. Limits: up to 384 MB more video memory; no effect when video memory is low, when the limit is already at or above the wanted value, or before the first `TickPoolElements` call. |
 | Keep Upload Memory | Existing `CreateResource` zones show 4194304 byte buffers | Same capture as Create Textures Early; toggle off and on. Expected: fewer or no new pages at a battle start once the game has loaded textures before; the first heavy load still creates them. |
 | Load Files Early | Tracy zone `Load file early`; Tracy log line for the final counts and memory numbers | Start, wait on the map for about a minute, trigger several pop-ups and notifications, two battles in a row including using the buttons, return, change area, toggle both off and on, quit; then a second launch because the learned lists help from then on. Check the Tracy log for the final counts and memory numbers, including video memory usage and budget. Limits: creating the pop-up, its text layout and scripts remain; more memory. |
 | Build Menus Early | Tracy zones `Build menu early` and `Create menu` | Same run: menu buttons appear and work, scripts and player context are right, no crash on menu open/close, area change, toggle off and on, and quit. Limits: first use of a menu never seen is not helped; more memory. |

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Windows.h>
+#include <d3d12.h>
 
 #include <algorithm>
 #include <array>
@@ -24,6 +25,7 @@
 #include "./lighting_updates.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
+#include "./render_texture_pool.hpp"
 #ifdef FATE_EXTRA_TRACY
 #include <tracy/Tracy.hpp>
 #endif
@@ -285,18 +287,7 @@ inline void* __fastcall HookFindTarget(
     uint32_t size_kb = handed_size_kb;
     if (created) {
       if (out == nullptr || *out == nullptr) return result;
-      uint8_t* const element = *out;
-      void* vtable = nullptr;
-      std::memcpy(&vtable, element, sizeof(vtable));
-      uint32_t size_bytes = 0u;
-      if (vtable != nullptr) {
-        void* function = nullptr;
-        std::memcpy(&function, static_cast<const uint8_t*>(vtable) + 0x20u, sizeof(function));
-        if (function != nullptr) {
-          size_bytes = reinterpret_cast<ElementVirtual>(function)(element);
-        }
-      }
-      size_kb = static_cast<uint32_t>((static_cast<uint64_t>(size_bytes) + 1023u) / 1024u);
+      size_kb = render_texture_pool::GetElementSizeKb(*out);
     }
     if (size_kb <= 16384u) {
       Demand demand;
@@ -318,6 +309,11 @@ inline void* __fastcall HookFindTarget(
 }
 
 inline void __fastcall HookTickPool(uint8_t* pool) {
+  ID3D12Device* native_device = nullptr;
+  if (state.device != nullptr) {
+    native_device = reinterpret_cast<ID3D12Device*>(state.device->get_native());
+  }
+  render_texture_pool::BeforeTick(pool, native_device);
   state.tick_pool(pool);
 
   state.thread_id = GetCurrentThreadId();
@@ -702,6 +698,7 @@ inline void OnInitDevice(reshade::api::device* device) {
       return;
     }
 
+    render_texture_pool::SetTarget(tick_pool);
     state.find_target = reinterpret_cast<FindTarget>(const_cast<uint8_t*>(find_target));
     state.tick_pool = reinterpret_cast<TickPool>(const_cast<uint8_t*>(tick_pool));
 
@@ -854,6 +851,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     renodx::utils::log::e("fate-extra early_textures: hook removal failed: ", error.what());
     return;
   }
+  render_texture_pool::Reset();
   // The pattern scan runs once per process, so keep the targets for the next device.
   // The device is going away, so forget held pointers without releasing them.
   state.held.clear();

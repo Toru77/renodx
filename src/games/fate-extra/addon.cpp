@@ -42,6 +42,7 @@
 #include "./presentation.hpp"
 #include "./render_scale.hpp"
 #include "./render_target_wait.hpp"
+#include "./render_texture_pool.hpp"
 #include "./render_thread_stop.hpp"
 #include "./resource_tracking.hpp"
 #include "./scene_texture_early.hpp"
@@ -348,6 +349,18 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Creates the textures a battle needs ahead of time, which shortens the battle start stutter. Learns them in the first battle. Uses a little more video memory.",
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::early_textures::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "KeepRenderTextures",
+        .binding = &options::keep_render_textures,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Keep Render Textures",
+        .section = "Performance",
+        .tooltip = "Keeps up to 384 MB of screen textures the game stopped using a moment ago, instead of deleting and creating them again. Shortens stutters when cutscene cameras switch. Steps aside when video memory runs low.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::render_texture_pool::state.available; },
     },
     new renodx::utils::settings::Setting{
         .key = "KeepUploadMemory",
