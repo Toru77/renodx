@@ -1132,6 +1132,24 @@ inline bool OnDrawIndexed(
   }
   if (list_state->render_pass_depth != 0u) return fallback();
 
+  renodx::utils::state::CommandListStateCache cache;
+  const auto original_rtv = renodx::utils::state::GetRenderTarget(list, 0u, &cache);
+  if (original_rtv.handle == 0u) return fallback();
+
+  const auto* bound_info = renodx::utils::state::GetBoundPipelineInfo(list, pipeline_stage::pixel_shader, &cache);
+  if (bound_info == nullptr || bound_info->device != dev) return fallback();
+  const auto original_pipeline = bound_info->pipeline;
+  const auto original_generation = bound_info->generation;
+
+  const auto matches_source = [dev, original_pipeline, original_generation](const PipelineSource& source) {
+    return source.owner == dev && source.original.handle == original_pipeline.handle
+           && source.generation == original_generation;
+  };
+  {
+    const std::shared_lock lock(state.mutex);
+    if (!std::ranges::any_of(state.sources, matches_source)) return fallback();
+  }
+
   const auto* compat = renodx::utils::state::GetCurrentState(list);
   if (compat == nullptr) {
     static bool logged_compat = false;
@@ -1151,7 +1169,6 @@ inline bool OnDrawIndexed(
       || compat->primitive_topology == primitive_topology::undefined || !has_graphics_tables) {
     return fallback();
   }
-  const auto original_rtv = compat->render_targets[0];
   if (dev->get_resource_view_desc(original_rtv).format != format::r16g16b16a16_float) return fallback();
   const resource original_rt_resource = dev->get_resource_from_view(original_rtv);
   if (original_rt_resource.handle == 0u) return fallback();
@@ -1171,11 +1188,6 @@ inline bool OnDrawIndexed(
     const float swapchain_aspect = static_cast<float>(state.swapchain_width) / static_cast<float>(state.swapchain_height);
     if (std::fabs(viewport_aspect - swapchain_aspect) / swapchain_aspect <= ASPECT_TOLERANCE) return fallback();
   }
-
-  const auto* bound_info = renodx::utils::state::GetBoundPipelineInfo(list, pipeline_stage::pixel_shader);
-  if (bound_info == nullptr || bound_info->device != dev) return fallback();
-  const auto original_pipeline = bound_info->pipeline;
-  const auto original_generation = bound_info->generation;
 
   const double unscaled_right = static_cast<double>(original_viewport.x) + static_cast<double>(original_viewport.width);
   const double unscaled_bottom = static_cast<double>(original_viewport.y) + static_cast<double>(original_viewport.height);
@@ -1215,10 +1227,7 @@ inline bool OnDrawIndexed(
       return fallback();
     }
 
-    const auto source_it = std::ranges::find_if(state.sources, [&](const PipelineSource& source) {
-      return source.owner == dev && source.original.handle == original_pipeline.handle
-             && source.generation == original_generation;
-    });
+    const auto source_it = std::ranges::find_if(state.sources, matches_source);
     if (source_it == state.sources.end()) return fallback();
     if (!source_it->requested) {
       source_it->requested = true;
