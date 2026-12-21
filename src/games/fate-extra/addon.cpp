@@ -53,6 +53,7 @@
 #include "./split_object_setup.hpp"
 #include "./spread_loading.hpp"
 #include "./streamline.hpp"
+#include "./texture_loading.hpp"
 #include "./upload_pages.hpp"
 #include "./upload_pool.hpp"
 #include "./upscaling/upscaling.hpp"
@@ -695,6 +696,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::render_target_wait::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::render_thread_stop::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::scene_texture_size::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::texture_loading::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::overlap_cache::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::scene_texture_early::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::upload_pages::OnInitDevice);
@@ -746,6 +748,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::render_thread_stop::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::render_target_wait::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_size::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::texture_loading::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::overlap_cache::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::last_text_only::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_early::OnDestroyDevice);
@@ -773,6 +776,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::render_target_wait::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::render_thread_stop::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::scene_texture_size::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::texture_loading::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::overlap_cache::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::scene_texture_early::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::upload_pages::OnInitDevice);
@@ -824,6 +828,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::render_thread_stop::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::render_target_wait::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_size::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::texture_loading::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::overlap_cache::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::last_text_only::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_early::OnDestroyDevice);

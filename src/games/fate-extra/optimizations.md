@@ -47,6 +47,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Delay Battle Start | Game | Game thread (defers the 8.6 ms battle-start callback by one frame) | Delay Battle Start, `DelayBattleStart` | Yes | `delay_battle_start.hpp` |
 | Batch Lighting Updates | Game | Game thread and render thread (skips a repeated lighting rebuild and batches object updates) | Batch Lighting Updates, `BatchLightingUpdates` | Yes | `lighting_updates.hpp` |
 | Create Textures Early | Game | Render thread | Create Textures Early, `CreateTexturesEarly` | Yes | `early_textures.hpp` |
+| Limit Texture Loading | Game | Game thread and render thread (less texture unpacking per frame) | None | Always on | `texture_loading.hpp` |
 | Keep Render Textures | Game | Render thread | Keep Render Textures, `KeepRenderTextures` | Yes | `render_texture_pool.hpp` |
 | Keep Upload Memory | Game | Render thread and task threads (fewer upload page allocations under the allocator lock) | Keep Upload Memory, `KeepUploadMemory` | Yes | `upload_pages.hpp` |
 | Load Files Early | Game | Game thread | Load Files Early, `LoadFilesEarly` | Yes | `early_files.hpp` |
@@ -966,6 +967,34 @@ In Tracy builds, a `Create texture early` zone with text `WxHxD format F, K KB` 
 - Main functions: `HookFindTarget`, `HookTickPool`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: `FindTarget` `0x2e99db0`; `TickPool` `0x2ea57f0`
 - Setting: label `Create Textures Early`, key `CreateTexturesEarly`
+
+### Limit Texture Loading
+
+**What the game does**
+
+The engine setting `r.Streaming.MaxTempMemoryAllowed` limits how many MB of textures are loaded at once, so it limits how much the CPU unpacks in one moment. The game default is 50 MB. The setting data holds the game-thread value at `+0` and the render-thread value at `+4`. The only reader is at `0x39F6610`; it uses value [0] on the game thread and value [1] elsewhere.
+
+**What we do**
+
+`texture_loading.hpp` finds the setting pointer with the unique pattern at `0x39F6647` through `console_variable::Scan`. The displacement at match `+15` resolves to the pointer at `0x619A4C8`. At device init, only when both values are exactly 50 (the game default), it writes 20 to both once. Any other value came from the user's ini or console and stays. It does nothing per frame, so a later console command also wins. At device destroy it writes 50 back to each value that is still 20. There is no toggle and no setting. If the pattern is missing, it logs one warning and changes nothing.
+
+**Why it is safe**
+
+- It only writes the game's own setting, and only when both values are still the game's default.
+- A value set by the user in the ini or console is left alone; at device destroy, only values still at 20 are restored to 50.
+- The pattern must be unique, the target must be inside the main module and the pointer non-null; a mismatch logs one warning and changes nothing.
+
+**Measured effect**
+
+- Measured with the setting set by console command (fate28 with 20): slow frames in the scene 50, 42 and 47 without a limit, 40 with 10 and 33 with 20; slow frames with more than 30 ms unpacking 15 -> 6 (13 without the limit in fate29); largest unpacking in one frame 58 ms (215 ms in fate29). Textures arrive later: about 257 MB loaded by 9 s after scene start instead of about 375 MB. Textures larger than the limit still load (22 MB ones did with 10 and 20).
+- Not measured yet: the automatic limit without a console command.
+
+**Code**
+
+- Files: new `src/games/fate-extra/texture_loading.hpp`; edits to `addon.cpp`
+- Main functions: `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: pattern at `0x39F6647`; displacement at `+15`; setting pointer `0x619A4C8`; reader `0x39F6610`
+- Setting: none (always on)
 
 ### Keep Render Textures
 
