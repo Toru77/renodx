@@ -81,12 +81,12 @@ enum class CopyFallbackReason : uint8_t {
   CHAIN_VTABLE,
   CHAIN_NULL_PARENT,
   CHAIN_TOO_DEEP,
-  BASE_MISMATCH,
   DEST_IN_SOURCE_CHAIN,
   DEST_LAYER_TABLE,
   SOURCE_LAYER_TABLE,
   BASE_SPECIAL_TABLES,
   BASE_TABLE_COUNTS,
+  UNSORTED_TABLE,
   DUPLICATE_KEY,
   COUNT,
 };
@@ -168,9 +168,6 @@ inline CopyFallbackReason ResolveCopy(
       return CopyFallbackReason::DEST_IN_SOURCE_CHAIN;
     }
   }
-  if (dest_chain.base != source_chain.base) {
-    return CopyFallbackReason::BASE_MISMATCH;
-  }
 
   const auto table_is_empty = [](const uint8_t* table) {
     return ReadAt<int32_t>(table, TABLE_HASH_COUNT_OFFSET) == 0
@@ -191,9 +188,10 @@ inline CopyFallbackReason ResolveCopy(
       }
     }
   }
-  const uint8_t* const base_bytes = static_cast<const uint8_t*>(dest_chain.base);
+  const uint8_t* const dest_base_bytes = static_cast<const uint8_t*>(dest_chain.base);
+  const uint8_t* const source_base_bytes = static_cast<const uint8_t*>(source_chain.base);
   for (std::size_t type = 3u; type < 5u; ++type) {
-    if (!table_is_empty(base_bytes + BASE_TABLE_OFFSET + type * PARAMETER_TABLE_STRIDE)) {
+    if (!table_is_empty(dest_base_bytes + BASE_TABLE_OFFSET + type * PARAMETER_TABLE_STRIDE)) {
       return CopyFallbackReason::BASE_SPECIAL_TABLES;
     }
   }
@@ -204,42 +202,70 @@ inline CopyFallbackReason ResolveCopy(
     const uint8_t* values = nullptr;
     int32_t count = 0;
   };
-  std::array<BaseTypeTable, 3> base_tables = {};
-  for (std::size_t type = 0u; type < 3u; ++type) {
-    const uint8_t* const table =
-        base_bytes + BASE_TABLE_OFFSET + type * PARAMETER_TABLE_STRIDE;
-    const uint8_t* const hashes = ReadAt<const uint8_t*>(table, TABLE_HASHES_OFFSET);
-    const uint8_t* const infos = ReadAt<const uint8_t*>(table, TABLE_INFOS_OFFSET);
-    const uint8_t* const values =
-        ReadAt<const uint8_t*>(base_bytes, BASE_VALUE_OFFSETS[type]);
-    const int32_t hash_count = ReadAt<int32_t>(table, TABLE_HASH_COUNT_OFFSET);
-    const int32_t info_count = ReadAt<int32_t>(table, TABLE_INFO_COUNT_OFFSET);
-    const int32_t value_count =
-        ReadAt<int32_t>(base_bytes, BASE_VALUE_OFFSETS[type] + VALUE_ARRAY_COUNT_OFFSET);
-    if (hash_count != info_count || hash_count != value_count
-        || hash_count < 0 || hash_count > MAX_PARAMETER_COUNT) {
-      return CopyFallbackReason::BASE_TABLE_COUNTS;
+  std::array<BaseTypeTable, 3> dest_tables = {};
+  std::array<BaseTypeTable, 3> source_tables = {};
+  const auto load_base_tables = [&](const uint8_t* base,
+                                    std::array<BaseTypeTable, 3>* tables) {
+    for (std::size_t type = 0u; type < 3u; ++type) {
+      const uint8_t* const table =
+          base + BASE_TABLE_OFFSET + type * PARAMETER_TABLE_STRIDE;
+      const uint8_t* const hashes = ReadAt<const uint8_t*>(table, TABLE_HASHES_OFFSET);
+      const uint8_t* const infos = ReadAt<const uint8_t*>(table, TABLE_INFOS_OFFSET);
+      const uint8_t* const values = ReadAt<const uint8_t*>(base, BASE_VALUE_OFFSETS[type]);
+      const int32_t hash_count = ReadAt<int32_t>(table, TABLE_HASH_COUNT_OFFSET);
+      const int32_t info_count = ReadAt<int32_t>(table, TABLE_INFO_COUNT_OFFSET);
+      const int32_t value_count =
+          ReadAt<int32_t>(base, BASE_VALUE_OFFSETS[type] + VALUE_ARRAY_COUNT_OFFSET);
+      if (hash_count != info_count || hash_count != value_count
+          || hash_count < 0 || hash_count > MAX_PARAMETER_COUNT) {
+        return CopyFallbackReason::BASE_TABLE_COUNTS;
+      }
+      if (hash_count > 0 && (hashes == nullptr || infos == nullptr || values == nullptr)) {
+        return CopyFallbackReason::BASE_TABLE_COUNTS;
+      }
+      for (int32_t i = 1; i < hash_count; ++i) {
+        const std::size_t previous = static_cast<std::size_t>(i - 1);
+        const std::size_t current = static_cast<std::size_t>(i);
+        const uint64_t previous_hash = ReadAt<uint64_t>(hashes, previous * 8u);
+        const uint64_t current_hash = ReadAt<uint64_t>(hashes, current * 8u);
+        const uint8_t* const previous_info = infos + previous * INFO_SIZE;
+        const uint8_t* const current_info = infos + current * INFO_SIZE;
+        const uint8_t previous_association = ReadAt<uint8_t>(previous_info, 8);
+        const uint8_t current_association = ReadAt<uint8_t>(current_info, 8);
+        const int32_t previous_layer = ReadAt<int32_t>(previous_info, 0xC);
+        const int32_t current_layer = ReadAt<int32_t>(current_info, 0xC);
+        const bool ordered =
+            previous_hash < current_hash
+            || (previous_hash == current_hash
+                && (previous_association < current_association
+                    || (previous_association == current_association
+                        && previous_layer <= current_layer)));
+        if (!ordered) return CopyFallbackReason::UNSORTED_TABLE;
+      }
+      (*tables)[type] = {
+          .hashes = hashes,
+          .infos = infos,
+          .values = values,
+          .count = hash_count,
+      };
     }
-    if (hash_count > 0 && (hashes == nullptr || infos == nullptr || values == nullptr)) {
-      return CopyFallbackReason::BASE_TABLE_COUNTS;
-    }
-    base_tables[type] = {
-        .hashes = hashes,
-        .infos = infos,
-        .values = values,
-        .count = hash_count,
-    };
-  }
+    return CopyFallbackReason::NONE;
+  };
+  reason = load_base_tables(dest_base_bytes, &dest_tables);
+  if (reason != CopyFallbackReason::NONE) return reason;
+  reason = load_base_tables(source_base_bytes, &source_tables);
+  if (reason != CopyFallbackReason::NONE) return reason;
 
   for (std::size_t type = 0u; type < 3u; ++type) {
-    const BaseTypeTable& base_table = base_tables[type];
+    const BaseTypeTable& dest_table = dest_tables[type];
+    const BaseTypeTable& source_table = source_tables[type];
     ResolvedType& resolved = scratch->types[type];
     resolved.entries.clear();
     scratch->base_values.clear();
     int32_t list_count = 0;
-    for (int32_t i = 0; i < base_table.count; ++i) {
+    for (int32_t i = 0; i < dest_table.count; ++i) {
       const uint8_t* const info =
-          base_table.infos + static_cast<std::size_t>(i) * INFO_SIZE;
+          dest_table.infos + static_cast<std::size_t>(i) * INFO_SIZE;
       if (ReadAt<uint8_t>(info, 8) == GLOBAL_ASSOCIATION) ++list_count;
     }
     resolved.entries.resize(static_cast<std::size_t>(list_count));
@@ -271,13 +297,45 @@ inline CopyFallbackReason ResolveCopy(
     };
 
     int32_t position = 0;
-    for (int32_t i = 0; i < base_table.count; ++i) {
+    int32_t source_index = 0;
+    const std::size_t value_size = static_cast<std::size_t>(VALUE_SIZES[type]);
+    for (int32_t i = 0; i < dest_table.count; ++i) {
       const uint8_t* const info =
-          base_table.infos + static_cast<std::size_t>(i) * INFO_SIZE;
+          dest_table.infos + static_cast<std::size_t>(i) * INFO_SIZE;
       if (ReadAt<uint8_t>(info, 8) != GLOBAL_ASSOCIATION) continue;
       const int32_t name_index = ReadAt<int32_t>(info, 0);
       const int32_t name_number = ReadAt<int32_t>(info, 4);
       const int32_t layer_index = ReadAt<int32_t>(info, 0xC);
+      const uint64_t hash =
+          ReadAt<uint64_t>(dest_table.hashes, static_cast<std::size_t>(i) * 8u);
+      while (source_index < source_table.count) {
+        const uint8_t* const source_info =
+            source_table.infos + static_cast<std::size_t>(source_index) * INFO_SIZE;
+        const uint64_t source_hash =
+            ReadAt<uint64_t>(source_table.hashes, static_cast<std::size_t>(source_index) * 8u);
+        const uint8_t source_association = ReadAt<uint8_t>(source_info, 8);
+        const int32_t source_layer = ReadAt<int32_t>(source_info, 0xC);
+        const bool source_is_smaller =
+            source_hash < hash
+            || (source_hash == hash
+                && (source_association < GLOBAL_ASSOCIATION
+                    || (source_association == GLOBAL_ASSOCIATION
+                        && source_layer < layer_index)));
+        if (!source_is_smaller) break;
+        ++source_index;
+      }
+      const uint8_t* base_value = nullptr;
+      if (source_index < source_table.count) {
+        const uint8_t* const source_info =
+            source_table.infos + static_cast<std::size_t>(source_index) * INFO_SIZE;
+        const uint64_t source_hash =
+            ReadAt<uint64_t>(source_table.hashes, static_cast<std::size_t>(source_index) * 8u);
+        if (source_hash == hash && ReadAt<uint8_t>(source_info, 8) == GLOBAL_ASSOCIATION
+            && ReadAt<int32_t>(source_info, 0xC) == layer_index) {
+          base_value = source_table.values
+                       + static_cast<std::size_t>(source_index) * value_size;
+        }
+      }
       const uint32_t slot_index = probe(name_index, name_number, layer_index);
       ResolveSlot& slot = scratch->slots[slot_index];
       if (slot.position >= 0) return CopyFallbackReason::DUPLICATE_KEY;
@@ -286,23 +344,10 @@ inline CopyFallbackReason ResolveCopy(
       slot.layer_index = layer_index;
       slot.position = position;
 
-      int32_t value_index = i;
-      const uint64_t hash =
-          ReadAt<uint64_t>(base_table.hashes, static_cast<std::size_t>(i) * 8u);
-      while (value_index > 0) {
-        const std::size_t previous = static_cast<std::size_t>(value_index - 1);
-        if (ReadAt<uint64_t>(base_table.hashes, previous * 8u) != hash) break;
-        const uint8_t* const previous_info = base_table.infos + previous * INFO_SIZE;
-        if (ReadAt<uint8_t>(previous_info, 8) != GLOBAL_ASSOCIATION) break;
-        if (ReadAt<int32_t>(previous_info, 0xC) != layer_index) break;
-        --value_index;
-      }
       const std::size_t output_position = static_cast<std::size_t>(position);
       resolved.entries[output_position].info = info;
       resolved.entries[output_position].value = nullptr;
-      scratch->base_values[output_position] =
-          base_table.values
-          + static_cast<std::size_t>(value_index) * static_cast<std::size_t>(VALUE_SIZES[type]);
+      scratch->base_values[output_position] = base_value;
       ++position;
     }
 
@@ -339,6 +384,13 @@ inline CopyFallbackReason ResolveCopy(
         resolved.entries[i].value = scratch->base_values[i];
       }
     }
+    std::size_t write = 0u;
+    for (std::size_t i = 0u; i < resolved.entries.size(); ++i) {
+      if (resolved.entries[i].value == nullptr) continue;
+      resolved.entries[write] = resolved.entries[i];
+      ++write;
+    }
+    resolved.entries.resize(write);
   }
 
   return CopyFallbackReason::NONE;
@@ -404,9 +456,6 @@ inline void __fastcall HookCopyMaterialValues(void* dest, void* source) {
         case CopyFallbackReason::CHAIN_TOO_DEEP:
           reason_text = "material instance chain exceeds 16 levels";
           break;
-        case CopyFallbackReason::BASE_MISMATCH:
-          reason_text = "dest and source chains end in different base materials";
-          break;
         case CopyFallbackReason::DEST_IN_SOURCE_CHAIN:
           reason_text = "destination is in the source chain";
           break;
@@ -421,6 +470,9 @@ inline void __fastcall HookCopyMaterialValues(void* dest, void* source) {
           break;
         case CopyFallbackReason::BASE_TABLE_COUNTS:
           reason_text = "base material table counts or data pointers are invalid";
+          break;
+        case CopyFallbackReason::UNSORTED_TABLE:
+          reason_text = "base material parameter table is not sorted";
           break;
         case CopyFallbackReason::DUPLICATE_KEY:
           reason_text = "same parameter key appears twice";
