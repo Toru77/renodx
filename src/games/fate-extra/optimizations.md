@@ -1555,7 +1555,7 @@ Setting `renodx::utils::state::use_snapshot = true` makes the shared state track
 
 ### Smooth Portraits
 
-`portraits.hpp` is a picture quality feature, not an optimization. It draws the dialogue portrait draw call into its own 2x or 3x resolution RGBA8 sRGB target, filters the art texture over its pixel footprint, and composites a smoothed downsample back over the game target. The target stores premultiplied color and coverage alpha (about 32 MB at 2x and 73 MB at 3x at the usual portrait size). A background job prepares the composite objects, replacement pipelines and target before they are needed. Cost is not measured yet. The user confirmed the M49 look.
+`portraits.hpp` is a picture quality feature, not an optimization. It draws the dialogue portrait draw call into its own 2x or 3x resolution RGBA8 sRGB target, filters the art texture in linear light over its pixel footprint, and composites a linear-light `N x N` box downsample (replacing the tent filter and `sqrt`/square color space) back over the game target. It matches on the Spine vertex shader `0xA0BBA8CE` (with art-filtered replacements for `0x703E1A8A` and the effect shader `0xA8073CBB`, plus a generic supersampling fallback for any other Spine portrait pixel shader) and batches consecutive portrait draws into one clear and one composite. The target stores premultiplied color and coverage alpha (about 32 MB at 2x and 73 MB at 3x at the usual portrait size). A background job prepares the composite objects, replacement pipelines and target before they are needed. Cost is not measured yet. The user confirmed the M49 look.
 
 ## Tried or checked, and not used
 

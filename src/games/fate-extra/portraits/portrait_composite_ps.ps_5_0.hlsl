@@ -10,13 +10,15 @@ void main(float4 position : SV_Position0, out float4 output : SV_Target0) {
   portrait_texture.GetDimensions(texture_size.x, texture_size.y);
   const int magnitude = int(scale);
   const int2 block_origin = int2(position.xy) * magnitude;
-  const int start = -(magnitude >> 1);
 
   float coverage_max = 0.f;
   const float2 inv_size = 1.f / float2(texture_size);
-  for (int gy = 0; gy < magnitude; ++gy) {
-    for (int gx = 0; gx < magnitude; ++gx) {
-      const int2 gather_pixel = block_origin + int2(start + gx * 2, start + gy * 2);
+  const int gather_count = (magnitude + 1) >> 1;
+  for (int gy = 0; gy < gather_count; ++gy) {
+    const int y_offset = min(gy * 2, magnitude - 2);
+    for (int gx = 0; gx < gather_count; ++gx) {
+      const int x_offset = min(gx * 2, magnitude - 2);
+      const int2 gather_pixel = block_origin + int2(x_offset, y_offset);
       // Sample the corner shared by the four texels.
       const float2 uv = (float2(gather_pixel) + 1.f) * inv_size;
       const float4 gathered = portrait_texture.GatherAlpha(coverage_sampler, uv);
@@ -25,29 +27,19 @@ void main(float4 position : SV_Position0, out float4 output : SV_Target0) {
   }
   if (coverage_max <= 0.f) discard;
 
-  const float radius = float(magnitude);
-  const float center = radius * 0.5f;
   float3 color_sum = 0.f;
   float coverage_sum = 0.f;
-  float total = 0.f;
-  for (int y = 0; y < 2 * magnitude; ++y) {
-    const float y_distance = float(start + y) + 0.5f - center;
-    const float y_weight = max(0.f, 1.f - abs(y_distance) / radius);
-    for (int x = 0; x < 2 * magnitude; ++x) {
-      const float x_distance = float(start + x) + 0.5f - center;
-      const float weight = y_weight * max(0.f, 1.f - abs(x_distance) / radius);
-      const int2 pixel = clamp(block_origin + int2(start + x, start + y), int2(0, 0), int2(texture_size) - int2(1, 1));
+  const int2 max_pixel = int2(texture_size) - int2(1, 1);
+  for (int y = 0; y < magnitude; ++y) {
+    for (int x = 0; x < magnitude; ++x) {
+      const int2 pixel = min(block_origin + int2(x, y), max_pixel);
       const float4 source = portrait_texture.Load(int3(pixel, 0));
-      const float coverage = source.a;
-      if (coverage > 0.f) {
-        color_sum += sqrt(max(source.rgb / coverage, 0.f)) * coverage * weight;
+      if (source.a > 0.f) {
+        color_sum += max(source.rgb, 0.f);
+        coverage_sum += source.a;
       }
-      coverage_sum += coverage * weight;
-      total += weight;
     }
   }
-
-  const float coverage = coverage_sum / total;
-  const float3 straight = max(color_sum / max(coverage_sum, 0.000001f), 0.f);
-  output = float4(coverage > 0.f ? straight * straight * coverage : 0.f, coverage);
+  const float inv_samples = 1.f / float(magnitude * magnitude);
+  output = float4(color_sum * inv_samples, coverage_sum * inv_samples);
 }

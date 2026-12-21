@@ -5,53 +5,15 @@
 #error "PORTRAIT_SCALE must be defined."
 #endif
 
+#include "./portrait_common.hlsli"
+
 // Fate/EXTRA Record: dialogue portrait, with the art texture averaged over the pixel footprint.
 
-struct Primitive {
-  float4 data;
-};
-StructuredBuffer<Primitive> primitive_data : register(t0);
-Texture3D<float4> fog_volume : register(t1);
 Texture2D<float4> portrait_texture : register(t2);
-
-SamplerState fog_sampler : register(s0);
 SamplerState portrait_sampler : register(s1);
 
-cbuffer cb0 : register(b0) {
-  float4 cb0[214];
-}
-cbuffer cb1 : register(b1) {
-  float4 cb1[115];
-}
 cbuffer cb2 : register(b2) {
   float4 cb2[3];
-}
-
-float4 SamplePortrait(float2 uv) {
-  float2 size;
-  portrait_texture.GetDimensions(size.x, size.y);
-  const float2 uv_dx = ddx(uv);
-  const float2 uv_dy = ddy(uv);
-  const float footprint = max(length(uv_dx * size), length(uv_dy * size));
-  const int count = (int)clamp(ceil(footprint - 0.25f), 1.f, 4.f);
-  float4 result = 0.f;
-  if (count == 1) {
-    result = portrait_texture.SampleLevel(portrait_sampler, uv, 0.f);
-  } else {
-    float4 sum = 0.f;
-    for (int y = 0; y < count; ++y) {
-      for (int x = 0; x < count; ++x) {
-        const float2 offset = (float2(x, y) + 0.5f) / count - 0.5f;
-        const float4 art = portrait_texture.SampleLevel(portrait_sampler, uv + uv_dx * offset.x + uv_dy * offset.y, 0.f);
-        sum += float4(sqrt(max(art.rgb, 0.f)) * art.a, art.a);
-      }
-    }
-    if (sum.a > 0.f) {
-      const float3 straight = max(sum.rgb / sum.a, 0.f);
-      result = float4(straight * straight, sum.a / float(count * count));
-    }
-  }
-  return result;
 }
 
 void main(
@@ -65,34 +27,13 @@ void main(
     bool is_front_face : SV_IsFrontFace0,
     out float4 output : SV_Target0) {
   const float2 game_position = position.xy / float(PORTRAIT_SCALE);
-  float4 world = cb0[48] * game_position.x + cb0[49] * game_position.y + cb0[50] * position.z + cb0[51];
-  world.xyz = world.xyz / world.w - cb0[74].xyz;
-
-  const float4 art = SamplePortrait(v3.xy);
+  const float3 world = ReconstructPortraitWorld(game_position, position.z);
+  const float4 art = SamplePortraitAtlas(portrait_texture, portrait_sampler, v3.xy, ddx(v3.xy), ddy(v3.xy));
   float3 color = art.rgb * v2.rgb;
-  color += cb2[2].x * (cb2[1].rgb - art.rgb * v2.rgb);
+  color += cb2[2].x * (cb2[1].rgb - color);
   color = max(0.f, color);
-  float alpha = saturate(art.a * v2.a);
-
-  float4 fog = v5;
-  if (cb1[114].w > 0.f) {
-    const float3 clip = cb0[8].xyw * world.x + cb0[9].xyw * world.y + cb0[10].xyw * world.z + cb0[11].xyw;
-    const float depth = log2(clip.z * cb0[213].x + cb0[213].y) * cb0[213].z * cb0[212].z;
-    const float4 volume = fog_volume.SampleLevel(
-        fog_sampler, float3(clip.xy / clip.z * float2(0.5f, -0.5f) + 0.5f, depth), 0.f);
-    fog = float4(v5.rgb * volume.a + volume.rgb, v5.a * volume.a);
-  }
-
-  if (cb0[144].x > 0.f) {
-    const float3 distance_to_center = abs(world.xyz - primitive_data[primitive_id * 36 + 5].data.xyz);
-    if (any(distance_to_center > primitive_data[primitive_id * 36 + 19].data.xyz + 1.f)) {
-      const bool stripe = frac(dot(world.xyz, 0.577000022f) * 0.00200000009f) > 0.5f;
-      color = stripe ? float3(0.f, 1.f, 1.f) : float3(1.f, 1.f, 0.f);
-      alpha = 1.f;
-    }
-  }
-
-  output = float4((color * fog.a + fog.rgb) * cb0[139].y, alpha);
+  const float alpha = saturate(art.a * v2.a);
+  output = FinalizePortraitOutput(color, alpha, world, primitive_id, v5);
 }
 
 #endif
