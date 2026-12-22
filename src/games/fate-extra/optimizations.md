@@ -1645,7 +1645,12 @@ In Tracy builds, a zone `Update characters at cut` surrounds the pass with text 
 
 **Measured effect**
 
-- Estimated from the game trace: cuts cost 0-3.5 ms less by spreading the hidden-character updates; not yet tested in the game.
+- Same church cutscene, 8 camera cuts per trace, Tracy build:
+  - The character update pass in the cut frame: 2.7 ms on average before (two traces), 1.1 ms after (two traces).
+  - Close shots gain the most (about 2.5 ms less in the pass); wide shots with all characters in view gain almost nothing.
+  - The delayed updates cost about 0.4 ms per frame, for at most about 9 updates of 5 characters after a cut.
+  - `Delayed characters drawn early` stayed 0 in both traces. The user saw nothing wrong.
+  - Limit: most cut frames in this scene are still over 16.6 ms, because of other work in the same frame.
 
 **Code**
 
@@ -1666,7 +1671,7 @@ The text subsystem pools characters and rows, but each character UMG object keep
 
 `last_text_only.hpp` calls `Settle()` after the GenerateText body (in `FlushEntry` before the icon call and in the pass-through path), after the original `ApplyConfig` in both paths, and at the start of `SlateTick` after `FlushAll`. Settle removes each entry from the list before calling into the game. A returning letter whose shared count is still above 1 is still attached to its old panel, so it stays returning with its pointers intact until the next settle. A detached returning letter calls `NativeDestruct`, saves the weak pointers and zeroes them. A taken letter restores the saved pointers; a pooled letter is kept with zero pointers until taken. An in-use letter attached to a panel runs inner widgets `SynchronizeProperties` (`+0x2A8`), then the character's `+0x2A8`, then `OnWidgetRebuilt` (`+0x2C0`), then drops its reference so the panel slot owns the widget again. The inner widget class's `+0x2C0` slot points to `0x914A80` -> `0x8811A0`, which is an empty `ret` override, so inner widgets do not need that call. A letter whose object index/serial no longer matches, or whose weak pointers changed, loses its entry: only our references are dropped, never the letter. A returning letter taken before its old panel releases it is left to the game after dropping our reference and entry.
 
-With the option off, pooled letters get their saved pointers back and all remaining references are dropped, except that an in-use letter already attached to a panel still goes through the normal reuse path so its Construct runs. On device destroy the hooks are removed, pooled pointers are put back, and the strong references and entries are kept; a later device init in the same process resumes with those entries. The pending list reserves 1024 entries at install, never keeps a reference or index across a call into the game, and nested Settle calls return immediately.
+With the option off, pooled letters get their saved pointers back and all remaining references are dropped, except that an in-use letter already attached to a panel still goes through the normal reuse path so its Construct runs. On device destroy the hooks are removed, pooled pointers are put back, and the strong references and entries are kept; a later device init in the same process resumes with those entries. The letter list reserves 1024 entries at install, and the code never keeps a reference or index across a call into the game; nested Settle calls return immediately.
 
 In Tracy builds, a zone `Settle letters` carries `kept`, `reused` and `rebuilt` counts; plots are `Letters kept` and `Letter differences`. Before Construct on each reused letter the comparison reads visibility, render opacity, render transform translation when the linear part is identity, and the three text blocks' text, font size and font object from the UMG object and the live Slate widget, and logs one warning with the first difference. Release builds contain none of this.
 
@@ -1692,7 +1697,11 @@ In Tracy builds, a zone `Settle letters` carries `kept`, `reused` and `rebuilt` 
 
 **Measured effect**
 
-- Estimated from the trace, not yet tested in the game: about 1.6 ms saved when a subtitle line appears and about 1.3 ms when it goes.
+- 12-13 subtitle lines per trace, averages, trace without the fix active -> trace with it:
+  - `Text build` 3.7 -> 1.9 ms, `Create characters` 2.9 -> 1.0 ms, `Clear old characters` 0.85 -> 0.23 ms.
+  - `Settle letters` costs 0.012 ms on average per call, 0.55 ms at most.
+  - `Letter differences` stayed 0 over 873 comparisons. The user saw nothing wrong with subtitles, message windows and menus.
+  - Limit: the first line after the game starts gains nothing, because no letters are kept yet.
 
 **Code**
 
@@ -2017,6 +2026,8 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Size Scene Textures Early | Tracy zone `Size scene textures early` with text `WxH -> WxH`; existing `CreateResource` zones show the result | Start a fresh session after one portrait was seen, open a portrait, toggle the setting on and off, change resolution and quit. Expected: no `CreateResource` burst on the first portrait of the second session; textures are created at the remembered size from the start. Limits: needs one portrait at that resolution first (learned once, then remembered across sessions); keeps the textures large from the start. |
 | Correct Occlusion Depth | No plot or zone; shader replacement | Ground and objects stay visible in the school entrance scene with Keep Scene Texture Size and Size Scene Textures Early both on. |
 | Build Only Last Text | Tracy zones `Text build` with text `dropped <n> chars <num> text=<first 40 characters>` and `Text box call` | Play through dialogue with novel messages, multi-line and single-line text, typing, next icons, auto mode, skipping dialogue, closing the window, toggle on and off, quit. Expected: the same final text and icon on screen, with fewer rebuilds inside one game tick and no missing or stale text. |
+| Update Visible Characters First | Tracy zone `Update characters at cut` with text for at-once, delayed and drawn counts and view reason; zone `Update delayed characters`; plots `Characters waiting for update`, `Delayed characters drawn early` and `Characters updated twice at cut` | Cutscene camera switches: `Delayed characters drawn early` stays 0 and nothing wrong was seen. Toggle on and off; test cutscenes, battles, area changes, menus, quit. |
+| Reuse Subtitle Letters | Tracy zone `Settle letters` with `kept`, `reused` and `rebuilt` counts; plots `Letters kept` and `Letter differences` | Subtitles, message windows and menus: `Letter differences` stays 0 and nothing wrong was seen. Toggle on and off; test typing, next icons, menus and closing a window. |
 | Material rebuilds and file requests | Tracy zones `Rebuild character materials`, `Gather character materials`, `Request files` and `Wait for files` with the text above | In game: the start frame of a cutscene shows about 40 `Rebuild character materials` zones with character names; the cutscene wait shows the requested file paths. No game behaviour change expected. |
 | Local descriptor tracking | No dedicated plot; watch translation-worker lock time and RHI waits in Tracy | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot; watch translation-worker time in Tracy | Same image with all upscaling modes; no visual change expected. |
