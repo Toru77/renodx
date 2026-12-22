@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <intrin.h>
 #include <unordered_map>
 #include <vector>
 
@@ -33,9 +32,18 @@ using SendRenderState = void(__fastcall*)(uint8_t* world);
 using RebuildComponent = void(__fastcall*)(uint8_t* component);
 using LightDataLookup = uint8_t*(__fastcall*)(uint8_t* component, uint8_t* lod, bool check);
 
+struct LightingState {
+  uint8_t volumes = 0u;
+  uint8_t* active_level = nullptr;
+  uint8_t* active_data = nullptr;
+};
+
 struct LightVolumeEntry {
-  uint8_t value = 0u;
+  uint8_t volumes = 0u;
+  uint8_t* active_level = nullptr;
+  uint8_t* active_data = nullptr;
   bool mixed = false;
+  bool lighting_changed = false;
 };
 
 struct State {
@@ -47,7 +55,6 @@ struct State {
   LightDataLookup light_data_lookup = nullptr;
   const uint8_t* create_proxy = nullptr;
   const uint8_t* proxy_vtable = nullptr;
-  const uint8_t* hide_map_return = nullptr;
   reshade::api::device* device = nullptr;
   bool installed = false;
   bool keep_unchanged_available = false;
@@ -84,11 +91,6 @@ inline constexpr std::array<int, 46> START_BATTLE_PATTERN = {
     0x8B, 0xFA, 0x44, 0x89, 0x6D, 0x67, 0x48, 0x8B, 0xF1, 0x48, 0x85, 0xD2, 0x0F, 0x84,
 };
 
-inline constexpr std::array<int, 20> HIDE_MAP_CALL_SITE_PATTERN = {
-    0x49, 0x8B, 0xCF, 0xE8, -1, -1, -1, -1, 0x48, 0x8B, 0xC8, 0xE8, -1, -1, -1, -1,
-    0x83, 0x4F, 0x10, 0x08,
-};
-
 inline constexpr std::array<int, 48> SEND_RENDER_STATE_PATTERN = {
     0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x48, 0x8D, 0x6C, 0x24,
     0x90, 0x48, 0x81, 0xEC, 0x70, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05, -1, -1, -1, -1, 0x48,
@@ -114,13 +116,13 @@ inline constexpr std::array<int, 37> LIGHT_DATA_LOOKUP_CALL_SITE_PATTERN = {
     0x30, 0x49, 0x89, 0x4F, 0x20,
 };
 
-inline uint8_t LightVolumes(uint8_t* world) {
+inline LightingState ReadLightingState(uint8_t* world) {
+  LightingState result;
   uint8_t* levels = nullptr;
   int32_t level_count = 0;
   std::memcpy(&levels, world + 0x138, sizeof(levels));
   std::memcpy(&level_count, world + 0x140, sizeof(level_count));
-  if (levels == nullptr) return 0u;
-  uint8_t value = 0u;
+  if (levels == nullptr) return result;
   for (int32_t i = 0; i < level_count; ++i) {
     uint8_t* level = nullptr;
     std::memcpy(&level, levels + static_cast<std::size_t>(i) * sizeof(uint8_t*), sizeof(level));
@@ -131,7 +133,7 @@ inline uint8_t LightVolumes(uint8_t* world) {
       uint8_t enabled = 0u;
       std::memcpy(&enabled, volume + 8, sizeof(enabled));
       if (enabled != 0u) {
-        value |= 1u;
+        result.volumes |= 1u;
       }
     }
     std::memcpy(&volume, level + 0x148, sizeof(volume));
@@ -139,11 +141,19 @@ inline uint8_t LightVolumes(uint8_t* world) {
       uint8_t enabled = 0u;
       std::memcpy(&enabled, volume + 8, sizeof(enabled));
       if (enabled != 0u) {
-        value |= 2u;
+        result.volumes |= 2u;
+      }
+    }
+    if (result.active_level == nullptr) {
+      uint8_t flags = 0u;
+      std::memcpy(&flags, level + 0x1F4, sizeof(flags));
+      if ((flags & 0x21u) == 0x21u) {
+        result.active_level = level;
+        std::memcpy(&result.active_data, level + 0x1E0, sizeof(result.active_data));
       }
     }
   }
-  return value;
+  return result;
 }
 
 inline void SampleLightVolumes(uint8_t* world
@@ -154,24 +164,39 @@ inline void SampleLightVolumes(uint8_t* world
 ) {
   if (world == nullptr) return;
   const auto found = state.light_volumes.find(world);
-  if (found != state.light_volumes.end() && found->second.mixed) return;
-  const uint8_t value = LightVolumes(world);
-  if (found == state.light_volumes.end()) {
-    state.light_volumes.emplace(world, LightVolumeEntry{.value = value, .mixed = false});
+  if (found != state.light_volumes.end()
+      && found->second.mixed
+      && found->second.lighting_changed) {
     return;
   }
-  if (found->second.value != value) {
+  const LightingState current = ReadLightingState(world);
+  if (found == state.light_volumes.end()) {
+    // Only RunRebuild records a finished rebuild; a sampled entry must not allow a drop.
+    state.light_volumes.emplace(
+        world, LightVolumeEntry{
+                   .volumes = current.volumes,
+                   .active_level = current.active_level,
+                   .active_data = current.active_data,
+                   .mixed = false,
+                   .lighting_changed = true});
+    return;
+  }
+  if (!found->second.mixed && found->second.volumes != current.volumes) {
     found->second.mixed = true;
 #ifdef FATE_EXTRA_TRACY
     if (TracyIsConnected) {
       const std::string message = std::format(
           "Light volumes changed during a frame: {} -> {} by {}",
-          static_cast<unsigned int>(found->second.value),
-          static_cast<unsigned int>(value),
+          static_cast<unsigned int>(found->second.volumes),
+          static_cast<unsigned int>(current.volumes),
           source != nullptr ? source : "");
       TracyMessage(message.data(), message.size());
     }
 #endif
+  }
+  if (found->second.active_level != current.active_level
+      || found->second.active_data != current.active_data) {
+    found->second.lighting_changed = true;
   }
 }
 
@@ -261,6 +286,7 @@ inline bool LightDataUnchanged(uint8_t* component) {
 inline void RunRebuild(uint8_t* world) {
   if (options::batch_lighting_updates == 0.f || state.batch_world != nullptr) {
     state.rebuild_lighting(world);
+    state.light_volumes.erase(world);
     return;
   }
   state.thread_id = GetCurrentThreadId();
@@ -280,19 +306,26 @@ inline void RunRebuild(uint8_t* world) {
     uint8_t light_volumes_before = 0u;
     uint8_t light_volumes_after = 0u;
     bool light_volumes_mixed = false;
+    bool active_changed = false;
 #endif
     if (state.keep_unchanged_available) {
-      const uint8_t value = LightVolumes(world);
+      const LightingState current = ReadLightingState(world);
       const auto found = state.light_volumes.find(world);
 #ifdef FATE_EXTRA_TRACY
-      light_volumes_after = value;
+      light_volumes_after = current.volumes;
       if (found != state.light_volumes.end()) {
-        light_volumes_before = found->second.value;
+        light_volumes_before = found->second.volumes;
         light_volumes_mixed = found->second.mixed;
+        active_changed = found->second.lighting_changed
+                         || found->second.active_level != current.active_level
+                         || found->second.active_data != current.active_data;
+      } else {
+        active_changed = current.active_level != nullptr || current.active_data != nullptr;
       }
 #endif
       const bool light_volumes_changed =
-          found == state.light_volumes.end() || found->second.mixed || found->second.value != value;
+          found == state.light_volumes.end() || found->second.mixed
+          || found->second.volumes != current.volumes;
       if (light_volumes_changed) {
         for (uint8_t* component : state.kept) {
 #ifdef FATE_EXTRA_TRACY
@@ -301,20 +334,28 @@ inline void RunRebuild(uint8_t* world) {
           state.rebuild_component(component);
         }
       }
-      state.light_volumes[world] = LightVolumeEntry{.value = value, .mixed = false};
+      state.light_volumes[world] = LightVolumeEntry{
+          .volumes = current.volumes,
+          .active_level = current.active_level,
+          .active_data = current.active_data,
+          .mixed = false,
+          .lighting_changed = false};
       state.kept.clear();
     }
 #ifdef FATE_EXTRA_TRACY
     if (!state.keep_unchanged_available) {
-      light_volumes_after = LightVolumes(world);
+      const LightingState current = ReadLightingState(world);
+      light_volumes_after = current.volumes;
+      active_changed = current.active_level != nullptr || current.active_data != nullptr;
     }
     if (TracyIsConnected) {
       const std::string text = std::format(
-          "{} updates batched, {} objects kept, {} rebuilt, light volumes {} -> {}, mixed {}",
+          "{} updates batched, {} objects kept, {} rebuilt, light volumes {} -> {}, mixed {}, active {}",
           state.count, kept_count, state.rebuilt,
           static_cast<unsigned int>(light_volumes_before),
           static_cast<unsigned int>(light_volumes_after),
-          light_volumes_mixed ? 1 : 0);
+          light_volumes_mixed ? 1 : 0,
+          active_changed ? "changed" : "same");
       ZoneText(text.data(), text.size());
     }
 #endif
@@ -335,8 +376,16 @@ inline void* __fastcall HookStartBattle(void* instance, void* argument) {
 }
 
 inline void __fastcall HookRebuildLighting(uint8_t* world) {
-  const uint8_t* const return_address = reinterpret_cast<const uint8_t*>(_ReturnAddress());
-  if (options::batch_lighting_updates != 0.f && return_address == state.hide_map_return) {
+  if (options::batch_lighting_updates != 0.f) {
+    if (state.keep_unchanged_available) {
+      const LightingState current = ReadLightingState(world);
+      const auto found = state.light_volumes.find(world);
+      if (found != state.light_volumes.end()
+          && (found->second.active_level != current.active_level
+              || found->second.active_data != current.active_data)) {
+        found->second.lighting_changed = true;
+      }
+    }
     if (state.pending_world == nullptr) {
       state.pending_world = world;
       state.thread_id = GetCurrentThreadId();
@@ -345,7 +394,7 @@ inline void __fastcall HookRebuildLighting(uint8_t* world) {
     if (state.pending_world == world) {
 #ifdef FATE_EXTRA_TRACY
       if (TracyIsConnected) {
-        TracyMessage("Lighting rebuild skipped", sizeof("Lighting rebuild skipped") - 1);
+        TracyMessage("Lighting rebuild merged", sizeof("Lighting rebuild merged") - 1);
       }
 #endif
       state.pending_world = world;
@@ -372,7 +421,29 @@ inline void __fastcall HookSendRenderState(uint8_t* world) {
       && state.pending_world == world
       && GetCurrentThreadId() == state.thread_id) {
     state.pending_world = nullptr;
-    RunRebuild(world);
+    bool drop = false;
+    if (options::rebuild_only_changed_lighting != 0.f && state.keep_unchanged_available) {
+      const auto found = state.light_volumes.find(world);
+      if (found != state.light_volumes.end()
+          && !found->second.mixed
+          && !found->second.lighting_changed) {
+        const LightingState current = ReadLightingState(world);
+        if (current.volumes == found->second.volumes
+            && current.active_level == found->second.active_level
+            && current.active_data == found->second.active_data) {
+          drop = true;
+        }
+      }
+    }
+    if (drop) {
+#ifdef FATE_EXTRA_TRACY
+      if (TracyIsConnected) {
+        TracyMessage("Lighting rebuild not needed", sizeof("Lighting rebuild not needed") - 1);
+      }
+#endif
+    } else {
+      RunRebuild(world);
+    }
   }
   state.send_render_state(world);
   state.game_thread_id = GetCurrentThreadId();
@@ -450,14 +521,11 @@ inline void OnInitDevice(reshade::api::device* device) {
         pattern_scan::FindUniquePattern(text.begin, text.size, UPDATE_SCENE_PATTERN);
     const uint8_t* const start_battle =
         pattern_scan::FindUniquePattern(text.begin, text.size, START_BATTLE_PATTERN);
-    const uint8_t* const hide_map_call_site =
-        pattern_scan::FindUniquePattern(text.begin, text.size, HIDE_MAP_CALL_SITE_PATTERN);
     const uint8_t* const send_render_state =
         pattern_scan::FindUniquePattern(text.begin, text.size, SEND_RENDER_STATE_PATTERN);
     if (rebuild_lighting == nullptr
         || update_scene == nullptr
         || start_battle == nullptr
-        || hide_map_call_site == nullptr
         || send_render_state == nullptr) {
       renodx::utils::log::w(
           "fate-extra lighting_updates: one or more patterns were not found; Batch Lighting Updates unavailable.");
@@ -477,17 +545,11 @@ inline void OnInitDevice(reshade::api::device* device) {
              && static_cast<std::size_t>(target_offset)
                     == static_cast<std::size_t>(function - text.begin);
     };
-    if (!call_targets(hide_map_call_site, 0x0Bu, rebuild_lighting)) {
-      renodx::utils::log::w(
-          "fate-extra lighting_updates: call site checks do not match; Batch Lighting Updates unavailable.");
-      return;
-    }
 
     state.rebuild_lighting = reinterpret_cast<RebuildLighting>(const_cast<uint8_t*>(rebuild_lighting));
     state.update_scene = reinterpret_cast<UpdateScene>(const_cast<uint8_t*>(update_scene));
     state.start_battle = reinterpret_cast<StartBattle>(const_cast<uint8_t*>(start_battle));
     state.send_render_state = reinterpret_cast<SendRenderState>(const_cast<uint8_t*>(send_render_state));
-    state.hide_map_return = hide_map_call_site + 0x10u;
 
     const uint8_t* const rebuild_component =
         pattern_scan::FindUniquePattern(text.begin, text.size, REBUILD_COMPONENT_PATTERN);
@@ -596,7 +658,6 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.create_proxy = nullptr;
     state.proxy_vtable = nullptr;
     state.keep_unchanged_available = false;
-    state.hide_map_return = nullptr;
     state.thread_id = 0u;
     state.game_thread_id = 0u;
     state.pending_world = nullptr;
