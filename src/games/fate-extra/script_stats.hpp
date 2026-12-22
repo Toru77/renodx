@@ -18,6 +18,7 @@
 
 #include "../../utils/detour.hpp"
 #include "../../utils/log.hpp"
+#include "./event_script_stats.hpp"
 #include "./game_objects.hpp"
 #include "./pattern_scan.hpp"
 
@@ -38,6 +39,7 @@ struct ZoneSource {
   const void* outer = nullptr;
   bool skipped = false;
   bool built = false;
+  event_script_stats::Watch watch = event_script_stats::Watch::NONE;
 };
 
 inline constexpr std::array<int, 43> INVOKE_PATTERN = {
@@ -69,6 +71,7 @@ inline const ZoneSource* GetZoneSource(
   source.outer = outer;
   source.skipped = false;
   source.built = true;
+  source.watch = event_script_stats::Watch::NONE;
   std::string outer_name;
   if (include_outer && outer != nullptr) {
     outer_name = game_objects::ObjectName(outer);
@@ -85,6 +88,9 @@ inline const ZoneSource* GetZoneSource(
     name = outer_name + ".";
   }
   name += game_objects::ObjectName(object);
+  if (include_outer) {
+    source.watch = event_script_stats::FindWatch(name);
+  }
   char* const name_text = new char[name.size() + 1u];
   std::memcpy(name_text, name.c_str(), name.size() + 1u);
   // Tracy reads the location and its strings later, so both stay alive for the process lifetime.
@@ -129,10 +135,17 @@ inline void __fastcall HookInvoke(uint8_t* function, uint8_t* object, uint8_t* f
     thread_state.active_objects[thread_state.active_count++] = object;
     pushed = true;
   }
+  const event_script_stats::Watch watch = source->watch;
+  if (watch != event_script_stats::Watch::NONE) {
+    event_script_stats::Before(watch, object);
+  }
   {
     tracy::ScopedZone zone(source->location, TRACY_CALLSTACK, true);
     if (!text.empty()) zone.Text(text.data(), text.size());
     state.invoke(function, object, frame, result);
+  }
+  if (watch != event_script_stats::Watch::NONE) {
+    event_script_stats::After(watch, object);
   }
   if (pushed) --thread_state.active_count;
 }

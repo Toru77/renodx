@@ -25,6 +25,9 @@
 #include "./tracy_zones.hpp"
 
 #include "./camera_stats.hpp"
+#include "./cleanup_stats.hpp"
+#include "./cutscene_stats.hpp"
+#include "./event_script_stats.hpp"
 #include "./update_stats.hpp"
 #endif
 
@@ -81,6 +84,9 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
   }
 #ifdef FATE_EXTRA_TRACY
   update_stats::OnGameTick();
+  cleanup_stats::OnGameTick();
+  cutscene_stats::OnGameTick();
+  event_script_stats::OnGameTick();
 #endif
 }
 

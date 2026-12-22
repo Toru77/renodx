@@ -16,6 +16,9 @@
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
 #ifdef FATE_EXTRA_TRACY
+#include <format>
+#include <string>
+
 #include "./tracy_zones.hpp"
 #endif
 
@@ -31,6 +34,11 @@ struct State {
   reshade::api::device* device = nullptr;
   bool from_script = false;
   bool installed = false;
+#ifdef FATE_EXTRA_TRACY
+  bool request_waiting = false;
+  bool request_from_script = false;
+  uintptr_t request_caller = 0;
+#endif
 };
 inline State state;
 
@@ -75,6 +83,20 @@ inline void __fastcall HookRequestCleanup(uint8_t* engine, bool full) {
     }
 #endif
   }
+#ifdef FATE_EXTRA_TRACY
+  state.request_waiting = true;
+  state.request_from_script = state.from_script;
+  state.request_caller = reinterpret_cast<uintptr_t>(_ReturnAddress())
+                         - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+  if (TracyIsConnected) {
+    const std::string message = std::format(
+        "Memory cleanup asked | full {} -> {} | from {}",
+        full ? 1 : 0, call_full ? 1 : 0,
+        state.request_from_script ? std::string("script")
+                                  : std::format("0x{:x}", state.request_caller));
+    TracyMessage(message.data(), message.size());
+  }
+#endif
   state.request_cleanup(engine, call_full);
 }
 

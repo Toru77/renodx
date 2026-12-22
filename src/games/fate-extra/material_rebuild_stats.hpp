@@ -19,6 +19,7 @@
 
 #include "../../utils/detour.hpp"
 #include "../../utils/log.hpp"
+#include "./character_file_stats.hpp"
 #include "./game_objects.hpp"
 #include "./pattern_scan.hpp"
 
@@ -136,6 +137,7 @@ inline void __fastcall HookGatherCharacterMaterials(uint8_t* component, uint8_t 
     state.gather_character_materials(component, in_background);
     return;
   }
+  character_file_stats::BeforeGather(component);
   ZoneScopedN("Gather character materials");
 
   const uint8_t* owner = nullptr;
@@ -156,6 +158,7 @@ inline void __fastcall HookGatherCharacterMaterials(uint8_t* component, uint8_t 
       "{} | in background {} | files requested {}", owner_name, in_background != 0u ? 1 : 0, files_requested);
   CutZoneText(text);
   ZoneText(text.data(), text.size());
+  character_file_stats::AfterGather(component);
 }
 
 inline void* __fastcall HookRequestFiles(
