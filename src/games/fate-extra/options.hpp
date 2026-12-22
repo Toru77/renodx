@@ -72,6 +72,7 @@ inline float reuse_subtitle_letters = 1.f;
 inline float skip_unchanged_animation_values = 1.f;
 inline float split_subtitle_work = 1.f;
 inline float unpack_textures_on_one_core = 1.f;
+inline float hold_memory_cleanup = 1.f;
 #ifdef FATE_EXTRA_TRACY
 inline float test_video_memory = 0.f;
 #endif

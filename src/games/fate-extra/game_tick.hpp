@@ -12,6 +12,7 @@
 
 #include "../../utils/detour.hpp"
 #include "../../utils/log.hpp"
+#include "./cutscene_state.hpp"
 #include "./early_files.hpp"
 #include "./early_menus.hpp"
 #include "./game_objects.hpp"
@@ -27,7 +28,6 @@
 #include "./animation_values.hpp"
 #include "./camera_stats.hpp"
 #include "./cleanup_stats.hpp"
-#include "./cutscene_stats.hpp"
 #include "./event_script_stats.hpp"
 #include "./update_stats.hpp"
 #endif
@@ -54,6 +54,7 @@ inline constexpr std::array<int, 39> ENGINE_TICK_PATTERN = {
 inline void __fastcall HookEngineTick(void* engine_loop) {
   game_objects::game_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
   visible_characters::OnGameTick();
+  cutscene_state::OnGameTick();
   const auto start = std::chrono::steady_clock::now();
 #ifdef FATE_EXTRA_TRACY
   update_stats::state.last_actor = nullptr;
@@ -87,7 +88,6 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
 #ifdef FATE_EXTRA_TRACY
   update_stats::OnGameTick();
   cleanup_stats::OnGameTick();
-  cutscene_stats::OnGameTick();
   event_script_stats::OnGameTick();
 #endif
 }
