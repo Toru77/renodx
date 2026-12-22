@@ -62,6 +62,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Prepare Fonts Once | Game | Game thread (main thread) | Prepare Fonts Once, `PrepareFontsOnce` | Yes | `font_setup.hpp` |
 | Unpack Textures On One Core | Game | Game thread and task pool (texture block unpacking) | Unpack Textures On One Core, `UnpackTexturesOnOneCore` | Yes | `texture_unpacking.hpp` |
 | Update Visible Characters First | Game | Game thread | Update Visible Characters First, `UpdateVisibleCharactersFirst` | Yes | `visible_characters.hpp` |
+| Reuse Subtitle Letters | Game | Game thread | Reuse Subtitle Letters, `ReuseSubtitleLetters` | Yes | `letter_reuse.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
@@ -1652,6 +1653,53 @@ In Tracy builds, a zone `Update characters at cut` surrounds the pass with text 
 - Main functions: `HookPass`, `HookFullUpdate`, `OnGameTick`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: cutscene tick anchor `0x1572AE0`; camera manager `0x3602DA0`; view target actor `0x385D250`; pass `0x15770B0`; full update `0x153D160`
 - Setting: label `Update Visible Characters First`, key `UpdateVisibleCharactersFirst`
+
+### Reuse Subtitle Letters
+
+**What the game does**
+
+The text subsystem pools characters and rows, but each character UMG object keeps only weak references to its Slate widget. When a subtitle line is returned, `0x1918420` resets its characters and clears the row panels with `ClearChildren` (`0x312EE30`). That destroys the character's `SObjectWidget` (`0x311F5E0` -> `ResetWidget 0x3176260`), which calls `NativeDestruct` through vtable `+0x328` and `ReleaseSlateResources` through `+0x270`. At the next line `TakeWidget` (`0x318F4E0`) sees dead weak pointers and rebuilds the widget through `RebuildWidget` (`0x31701B0`) and text blocks (`0x316F6D0`), then calls `SynchronizeProperties` at `+0x2A8` and `OnWidgetRebuilt` at `+0x2C0`. The rebuild and destruction cost about 3 ms per line in the trace.
+
+**What we do**
+
+`letter_reuse.hpp` hooks the character reset `0x1918A90` and the character take `0x1901B90`, which all callers use. When reset runs with the character's in-use byte `+0x311` clear and its `MyGCWidget` weak reference alive, it takes one strong reference on the shared reference controller and records the character, controller, object index and object-table serial, the 32 bytes of weak pointers at `+0xD8..+0xF7`, and the state.
+
+`last_text_only.hpp` calls `Settle()` after the GenerateText body (in `FlushEntry` before the icon call and in the pass-through path), after the original `ApplyConfig` in both paths, and at the start of `SlateTick` after `FlushAll`. Settle removes each entry from the list before calling into the game. A returning letter whose shared count is still above 1 is still attached to its old panel, so it stays returning with its pointers intact until the next settle. A detached returning letter calls `NativeDestruct`, saves the weak pointers and zeroes them. A taken letter restores the saved pointers; a pooled letter is kept with zero pointers until taken. An in-use letter attached to a panel runs inner widgets `SynchronizeProperties` (`+0x2A8`), then the character's `+0x2A8`, then `OnWidgetRebuilt` (`+0x2C0`), then drops its reference so the panel slot owns the widget again. The inner widget class's `+0x2C0` slot points to `0x914A80` -> `0x8811A0`, which is an empty `ret` override, so inner widgets do not need that call. A letter whose object index/serial no longer matches, or whose weak pointers changed, loses its entry: only our references are dropped, never the letter. A returning letter taken before its old panel releases it is left to the game after dropping our reference and entry.
+
+With the option off, pooled letters get their saved pointers back and all remaining references are dropped, except that an in-use letter already attached to a panel still goes through the normal reuse path so its Construct runs. On device destroy the hooks are removed, pooled pointers are put back, and the strong references and entries are kept; a later device init in the same process resumes with those entries. The pending list reserves 1024 entries at install, never keeps a reference or index across a call into the game, and nested Settle calls return immediately.
+
+In Tracy builds, a zone `Settle letters` carries `kept`, `reused` and `rebuilt` counts; plots are `Letters kept` and `Letter differences`. Before Construct on each reused letter the comparison reads visibility, render opacity, render transform translation when the linear part is identity, and the three text blocks' text, font size and font object from the UMG object and the live Slate widget, and logs one warning with the first difference. Release builds contain none of this.
+
+**Why it is safe**
+
+- The pinned reference uses the game's shared reference controller counts: one shared count is added at reset, dropped when a reused letter is attached or an entry is discarded, and weak references in the saved block are released only when the saved block is thrown away.
+- `Settle` runs only at the three text build/tick sites, never inside the reset/take hooks. The hooks validate the object table by stored index and serial before touching a character, so freed objects are never dereferenced; invalid entries drop our references only.
+- Re-entrant Construct/Destruct, reset and take calls cannot invalidate an entry reference because entries are copied out of the list before any game call, and nested Settle calls return at once.
+- The call order matches the original: inner widgets' SynchronizeProperties first, then the character's SynchronizeProperties, then the character's OnWidgetRebuilt.
+- A returning letter still attached to its panel is passed over; taking it while still attached drops our reference and lets the game handle it as before.
+- Limits: at most 1024 pinned letters; beyond that extra letters behave as today. A letter whose weak pointers changed or whose object was replaced is left to the game.
+
+**When it steps aside**
+
+- Not the game thread: hooks call the original and Settle does nothing.
+- Option off: new resets do not pin; pooled pointers are restored and references dropped; attached in-use letters still finish the normal reuse path.
+- Pattern missing or not unique, non-D3D12 device, failed detour install, or `last_text_only` not installed with its Slate tick hook: nothing installed or one warning/error.
+- Reset with in-use byte still set, dead weak pointer, missing object-table item or controller: no pin.
+- Object table index/serial/pointer mismatch, unusable object, or weak pointers changed: entry loses its references without calling the letter.
+- Returning entry with shared count above 1: kept unchanged until detached.
+- More than 1024 pinned letters: extra letters take the original path.
+- Device destroy: hooks removed, pooled pointers restored, references kept.
+
+**Measured effect**
+
+- Estimated from the trace, not yet tested in the game: about 1.6 ms saved when a subtitle line appears and about 1.3 ms when it goes.
+
+**Code**
+
+- Files: `src/games/fate-extra/letter_reuse.hpp`; settle calls in `last_text_only.hpp`; option in `options.hpp`; registration in `addon.cpp`
+- Main functions: `HookCharacterReset`, `HookCharacterTake`, `Settle`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: character reset `0x1918A90`; character take `0x1901B90`
+- Setting: label `Reuse Subtitle Letters`, key `ReuseSubtitleLetters`
 
 ## Addon optimizations
 

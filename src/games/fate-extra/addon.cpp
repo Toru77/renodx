@@ -32,6 +32,7 @@
 #include "./game_tick.hpp"
 #include "./keep_screen_textures.hpp"
 #include "./last_text_only.hpp"
+#include "./letter_reuse.hpp"
 #include "./light_interactions.hpp"
 #include "./lighting_textures.hpp"
 #include "./lighting_updates.hpp"
@@ -521,6 +522,17 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return fate_extra::visible_characters::state.installed; },
     },
     new renodx::utils::settings::Setting{
+        .key = "ReuseSubtitleLetters",
+        .binding = &options::reuse_subtitle_letters,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Reuse Subtitle Letters",
+        .section = "Performance",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::letter_reuse::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
         .key = "UnpackTexturesOnOneCore",
         .binding = &options::unpack_textures_on_one_core,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
@@ -663,6 +675,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 #endif
       renodx::utils::state::use_snapshot = true;
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::letter_reuse::OnInitDevice);
 #ifdef FATE_EXTRA_TRACY
       reshade::register_event<reshade::addon_event::create_pipeline>(fate_extra::profiling::OnCreatePipeline);
       reshade::register_event<reshade::addon_event::create_resource>(fate_extra::profiling::OnCreateResource);
@@ -795,6 +808,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::overlap_cache::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::font_setup::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::texture_unpacking::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::letter_reuse::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::last_text_only::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_early::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::upload_pages::OnDestroyDevice);
@@ -877,6 +891,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::overlap_cache::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::font_setup::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::texture_unpacking::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::letter_reuse::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::last_text_only::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_early::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::upload_pages::OnDestroyDevice);
@@ -902,6 +917,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_files::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::texture_loading::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::letter_reuse::OnInitDevice);
 #ifdef FATE_EXTRA_TRACY
       reshade::unregister_event<reshade::addon_event::create_pipeline>(fate_extra::profiling::OnCreatePipeline);
       reshade::unregister_event<reshade::addon_event::create_resource>(fate_extra::profiling::OnCreateResource);

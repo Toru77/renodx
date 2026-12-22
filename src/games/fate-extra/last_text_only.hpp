@@ -21,6 +21,7 @@
 #include "../../utils/detour.hpp"
 #include "../../utils/log.hpp"
 #include "./game_objects.hpp"
+#include "./letter_reuse.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
 
@@ -75,6 +76,10 @@ struct State {
   bool in_slate_tick = false;
 };
 inline State state;
+
+inline bool Installed() {
+  return state.installed && state.slate_tick != nullptr;
+}
 
 inline constexpr std::array<int, 63> GENERATE_TEXT_PATTERN = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x81, 0x94, 0x04, 0x00, 0x00,
@@ -174,6 +179,7 @@ inline void FlushEntry(PendingText entry) {
   fstring.num = static_cast<int32_t>(entry.text.size());
   fstring.max = fstring.num;
   state.generate_text_body(entry.widget, &fstring);
+  letter_reuse::Settle();
   if (entry.icon >= 0) {
     state.set_last_line_next_icon_visibility(entry.widget, static_cast<uint8_t>(entry.icon));
   }
@@ -358,6 +364,7 @@ inline void __fastcall HookGenerateTextBody(uint8_t* widget, const FString* text
   }
   FlushWidget(widget);
   state.generate_text_body(widget, text);
+  letter_reuse::Settle();
 }
 
 inline void __fastcall HookSetLastLineNextIconVisibility(uint8_t* widget, uint8_t visible) {
@@ -384,6 +391,7 @@ inline void __fastcall HookApplyConfig(uint8_t* widget, const void* config) {
       || stored.data[stored.num - 1] != L'\0') {
     FlushWidget(widget);
     state.apply_config(widget, config);
+    letter_reuse::Settle();
     return;
   }
 #ifdef FATE_EXTRA_TRACY
@@ -416,6 +424,7 @@ inline void __fastcall HookApplyConfig(uint8_t* widget, const void* config) {
     } restore{.widget = widget, .num = stored.num};
     state.apply_config(widget, config);
   }
+  letter_reuse::Settle();
 }
 
 inline void __fastcall HookForceLayoutPrepass(void* widget) {
@@ -433,6 +442,7 @@ inline void __fastcall HookSlateTick(void* app, uint8_t tick_type) {
   if (!state.pending.empty()) {
     FlushAll();
   }
+  letter_reuse::Settle();
   struct SlateTickGuard {
     bool previous = false;
     ~SlateTickGuard() {
