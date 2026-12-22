@@ -9,6 +9,7 @@
 #include <exception>
 #include <intrin.h>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 
 #include <include/reshade.hpp>
@@ -22,6 +23,8 @@
 #endif
 
 namespace fate_extra::character_shadows {
+
+using namespace std::string_view_literals;
 
 using CreateRenderTarget2D = void*(__fastcall*)(
     void* world_context, int32_t width, int32_t height, uint32_t format,
@@ -90,6 +93,11 @@ inline constexpr std::array<int, 29> UNPACK_CALL_SITE_PATTERN = {
 inline constexpr std::size_t ACTIVATE_CALL_OFFSET = 19u;
 inline constexpr std::size_t START_CALL_OFFSET = 14u;
 inline constexpr std::size_t UNPACK_CALL_OFFSET = 17u;
+
+inline constexpr std::array<pattern_scan::ByteCheck, 2> SET_CHARACTER_ACTIVE_CHECKS = {{
+    {.offset = 0x4F, .bytes = "\x80\xBB\x79\x04\x00\x00\x00"sv},  // battle character interface ignores switching
+    {.offset = 0xE1, .bytes = "\x48\x8D\x8B\x50\xFF\xFF\xFF"sv},  // character = interface pointer - 0xB0
+}};
 
 inline void* __fastcall HookCreateRenderTarget2D(
     void* world_context, int32_t width, int32_t height, uint32_t format,
@@ -201,24 +209,16 @@ inline void OnInitDevice(reshade::api::device* device) {
       return;
     }
 
-    const auto call_targets = [&](const uint8_t* match, std::size_t call_offset, const uint8_t* function) {
-      const std::size_t match_offset = static_cast<std::size_t>(match - text.begin);
-      if (match_offset + call_offset + 5u > text.size || match[call_offset] != 0xE8) {
-        return false;
-      }
-      int32_t displacement = 0;
-      std::memcpy(&displacement, match + call_offset + 1u, sizeof(displacement));
-      const intptr_t target_offset =
-          static_cast<intptr_t>(match_offset + call_offset + 5u) + displacement;
-      return target_offset >= 0
-             && static_cast<std::size_t>(target_offset) < text.size
-             && text.begin + target_offset == function;
-    };
-    if (!call_targets(activate_call, ACTIVATE_CALL_OFFSET, create_render_target_2d)
-        || !call_targets(start_call, START_CALL_OFFSET, create_render_target_2d)
-        || !call_targets(unpack_call, UNPACK_CALL_OFFSET, draw_material_to_render_target)) {
+    if (pattern_scan::ResolveCall(text, activate_call + ACTIVATE_CALL_OFFSET)
+            != create_render_target_2d
+        || pattern_scan::ResolveCall(text, start_call + START_CALL_OFFSET)
+               != create_render_target_2d
+        || pattern_scan::ResolveCall(text, unpack_call + UNPACK_CALL_OFFSET)
+               != draw_material_to_render_target
+        || !pattern_scan::MatchesAll(
+               text, set_character_active, SET_CHARACTER_ACTIVE_CHECKS)) {
       renodx::utils::log::w(
-          "fate-extra character_shadows: call site checks do not match; Create Character Shadows When Needed unavailable.");
+          "fate-extra character_shadows: call site or field checks do not match; Create Character Shadows When Needed unavailable.");
       return;
     }
 

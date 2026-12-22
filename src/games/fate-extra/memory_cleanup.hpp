@@ -281,18 +281,8 @@ inline void OnInitDevice(reshade::api::device* device) {
       return;
     }
 
-    const auto call_target = [&](const uint8_t* match, std::size_t instruction_offset) -> const uint8_t* {
-      const std::size_t match_offset = static_cast<std::size_t>(match - text.begin);
-      if (match_offset + instruction_offset + 5u > text.size) return nullptr;
-      int32_t displacement = 0;
-      std::memcpy(&displacement, match + instruction_offset + 1u, sizeof(displacement));
-      const intptr_t target_offset =
-          static_cast<intptr_t>(match_offset + instruction_offset + 5u) + displacement;
-      if (target_offset < 0 || static_cast<std::size_t>(target_offset) >= text.size) return nullptr;
-      return text.begin + target_offset;
-    };
-    if (call_target(script_cleanup, 0x09u) != request_cleanup
-        || call_target(level_call_site, 0x12u) != request_cleanup) {
+    if (pattern_scan::ResolveCall(text, script_cleanup + 0x09u) != request_cleanup
+        || pattern_scan::ResolveCall(text, level_call_site + 0x12u) != request_cleanup) {
       renodx::utils::log::w(
           "fate-extra memory_cleanup: call site checks do not match; "
           "Spread Memory Cleanup and Hold Memory Cleanup In Cutscenes unavailable.");
@@ -304,11 +294,12 @@ inline void OnInitDevice(reshade::api::device* device) {
     const uint8_t* const cleanup_timer =
         pattern_scan::FindUniquePattern(text.begin, text.size, CLEANUP_TIMER_PATTERN);
     const uint8_t* const get_cleanup_interval =
-        cleanup_timer != nullptr ? call_target(cleanup_timer, 0x2Au) : nullptr;
+        cleanup_timer != nullptr ? pattern_scan::ResolveCall(text, cleanup_timer + 0x2Au)
+                                 : nullptr;
     if (conditional_cleanup == nullptr || cleanup_timer == nullptr
-        || static_cast<std::size_t>(cleanup_timer - text.begin)
-               != static_cast<std::size_t>(conditional_cleanup - text.begin) + 0xF2u
-        || get_cleanup_interval == nullptr) {
+        || cleanup_timer != conditional_cleanup + 0xF2u
+        || get_cleanup_interval == nullptr
+        || pattern_scan::ResolveCall(text, request_cleanup + 0x10u) != get_cleanup_interval) {
       renodx::utils::log::w(
           "fate-extra memory_cleanup: conditional cleanup pattern check failed; "
           "Hold Memory Cleanup In Cutscenes unavailable.");

@@ -6,11 +6,13 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 #include <vector>
 
 #include <include/reshade.hpp>
 
 #include "../../utils/log.hpp"
+#include "./lighting_updates.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
 #ifdef FATE_EXTRA_TRACY
@@ -21,6 +23,8 @@
 #endif
 
 namespace fate_extra::early_light_textures {
+
+using namespace std::string_view_literals;
 
 using CreateLater = void(__fastcall*)(uint8_t* resource);
 using FindLightData = uint8_t*(__fastcall*)(uint8_t* registry, const void* guid);
@@ -48,6 +52,32 @@ inline constexpr std::array<int, 42> FIND_LIGHT_DATA_PATTERN = {
     0x24, 0x40, 0x4C, 0x8B, 0x44, 0x24, 0x68, 0x48, 0x8D, 0x54, 0x24, 0x24, 0x48, 0x8B,
 };
 
+inline constexpr std::array<int, 37> INIT_RESOURCE_PATTERN = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x83, 0x79, 0x08, 0xFF, 0x48, 0x8B, 0xD9, 0x0F, 0x85, -1,
+    -1, -1, -1, 0x48, 0x89, 0x74, 0x24, 0x30, 0x48, 0x89, 0x7C, 0x24, 0x38, 0xE8, -1, -1,
+    -1, -1, 0x48, 0x8B, 0xF8,
+};
+
+inline constexpr std::array<int, 36> ENGINE_TICK_CAPTURE_SKY_PATTERN = {
+    0xE8, -1, -1, -1, -1, 0x84, 0xC0, 0x74, 0x20, 0x49, 0x8B, 0x8D, 0x80, 0x02, 0x00, 0x00,
+    0xE8, -1, -1, -1, -1, 0x49, 0x8B, 0x8D, 0x80, 0x02, 0x00, 0x00, 0x45, 0x33, 0xC9, 0x45,
+    0x33, 0xC0, 0x33, 0xD2,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 3> ENGINE_TICK_FIRST_CALL_CHECKS = {{
+    {.offset = 0x14, .bytes = "\x48\x8B\xB9\x88\x00\x00\x00"sv},  // UWorld streaming level list
+    {.offset = 0x1B, .bytes = "\x48\x63\x81\x90\x00\x00\x00"sv},  // UWorld streaming level count
+    {.offset = 0x57, .bytes = "\x48\x8B\xB3\x28\x01\x00\x00"sv},  // ULevelStreaming loaded level
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 5> LIGHT_LEVEL_CHECKS = {{
+    {.offset = 0x7F, .bytes = "\x48\x8B\xBB\xE0\x01\x00\x00"sv},  // ULevel light data registry
+    {.offset = 0xB2, .bytes = "\x0F\x10\x83\xD0\x01\x00\x00"sv},  // ULevel build id
+    {.offset = 0xCD, .bytes = "\x48\x8B\x8B\x48\x01\x00\x00"sv},  // ULevel light volume
+    {.offset = 0xD4, .bytes = "\x80\x79\x08\x00"sv},  // FPrecomputedVolumetricLightmap in scene flag
+    {.offset = 0xF4, .bytes = "\x48\x3B\x5A\x30"sv},  // UWorld persistent level
+}};
+
 inline void OnInitDevice(reshade::api::device* device) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
 
@@ -65,9 +95,27 @@ inline void OnInitDevice(reshade::api::device* device) {
       pattern_scan::FindUniquePattern(text.begin, text.size, CREATE_LATER_PATTERN);
   const uint8_t* const find_light_data =
       pattern_scan::FindUniquePattern(text.begin, text.size, FIND_LIGHT_DATA_PATTERN);
-  if (create_later == nullptr || find_light_data == nullptr) {
+  const uint8_t* const init_resource =
+      pattern_scan::FindUniquePattern(text.begin, text.size, INIT_RESOURCE_PATTERN);
+  const uint8_t* const engine_tick_capture_sky =
+      pattern_scan::FindUniquePattern(text.begin, text.size, ENGINE_TICK_CAPTURE_SKY_PATTERN);
+  const uint8_t* const rebuild_lighting =
+      pattern_scan::FindUniquePattern(text.begin, text.size, lighting_updates::REBUILD_LIGHTING_PATTERN);
+  if (create_later == nullptr || find_light_data == nullptr || init_resource == nullptr
+      || engine_tick_capture_sky == nullptr || rebuild_lighting == nullptr) {
     renodx::utils::log::w(
         "fate-extra early_light_textures: one or more patterns were not found; "
+        "Create Light Textures Early unavailable.");
+    return;
+  }
+  const uint8_t* const engine_tick_first_call =
+      pattern_scan::ResolveCall(text, engine_tick_capture_sky);
+  const uint8_t* const light_level = pattern_scan::ResolveCall(text, rebuild_lighting + 0xAFu);
+  if (engine_tick_first_call == nullptr || light_level == nullptr
+      || !pattern_scan::MatchesAll(text, engine_tick_first_call, ENGINE_TICK_FIRST_CALL_CHECKS)
+      || !pattern_scan::MatchesAll(text, light_level, LIGHT_LEVEL_CHECKS)) {
+    renodx::utils::log::w(
+        "fate-extra early_light_textures: field checks do not match; "
         "Create Light Textures Early unavailable.");
     return;
   }

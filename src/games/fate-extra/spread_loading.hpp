@@ -10,6 +10,7 @@
 #include <cstring>
 #include <exception>
 #include <intrin.h>
+#include <string_view>
 #include <vector>
 
 #include <include/reshade.hpp>
@@ -28,6 +29,8 @@
 #endif
 
 namespace fate_extra::spread_loading {
+
+using namespace std::string_view_literals;
 
 using WaitForFrame = void(__fastcall*)(void* engine);
 using CaptureSky = void(__fastcall*)(void* world);
@@ -49,6 +52,7 @@ struct State {
   const uint8_t* update_maps_engine_return = nullptr;
   const uint8_t* update_maps_viewport_return = nullptr;
   const uint8_t* hide_map_return = nullptr;
+  const uint8_t* hide_map_code = nullptr;
   int32_t* recapture_every_frame = nullptr;
   int32_t* first_capture_count = nullptr;
   int32_t* second_capture_count = nullptr;
@@ -90,15 +94,23 @@ inline constexpr std::array<int, 34> UPDATE_MAPS_PATTERN = {
     0x8C, 0x7F, 0x01, 0x00, 0x00,
 };
 
-inline constexpr std::array<int, 21> ENGINE_TICK_CAPTURE_SKY_PATTERN = {
-    0xE8, 0xBE, 0x32, 0x48, 0x00, 0x84, 0xC0, 0x74, 0x20, 0x49, 0x8B, 0x8D, 0x80,
-    0x02, 0x00, 0x00, 0xE8, -1, -1, -1, -1,
+using early_light_textures::ENGINE_TICK_CAPTURE_SKY_PATTERN;
+
+inline constexpr std::array<int, 37> ENGINE_TICK_UPDATE_MAPS_PATTERN = {
+    0x80, 0x3D, -1, -1, -1, -1, 0x01, 0x75, 0x0C, 0x49, 0x8B, 0x8D, 0x80, 0x02, 0x00, 0x00,
+    0xE8, -1, -1, -1, -1, 0x49, 0x8B, 0xD5, 0x49, 0x8B, 0xCC, 0xE8, -1, -1, -1, -1,
+    0x41, 0x80, 0x7D, 0x00, 0x04,
 };
 
-inline constexpr std::array<int, 21> ENGINE_TICK_UPDATE_MAPS_PATTERN = {
-    0x80, 0x3D, 0xD7, 0x23, 0x9E, 0x02, 0x01, 0x75, 0x0C, 0x49, 0x8B, 0x8D, 0x80,
-    0x02, 0x00, 0x00, 0xE8, -1, -1, -1, -1,
-};
+inline constexpr std::array<pattern_scan::ByteCheck, 1> ENGINE_TICK_FIRST_CALL_CHECKS = {{
+    {.offset = 0x14, .bytes = "\x48\x8B\xB9\x88\x00\x00\x00"sv},  // UWorld streaming level list
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 3> HIDE_MAP_CHECKS = {{
+    {.offset = 0x44, .bytes = "\x49\x8B\x84\x24\xD0\x00\x00\x00"sv},  // UWorld level being made visible
+    {.offset = 0x62, .bytes = "\x41\xF6\x85\xF4\x01\x00\x00\x20"sv},  // ULevel visible bit 0x20 group
+    {.offset = 0xCC, .bytes = "\x49\x8B\x84\x24\xD8\x00\x00\x00"sv},  // UWorld streaming level being made hidden
+}};
 
 inline constexpr std::array<int, 18> VIEWPORT_DRAW_UPDATE_MAPS_PATTERN = {
     0x48, 0x8D, 0x4F, 0xD8, 0xFF, 0x90, 0x90, 0x02, 0x00, 0x00, 0x48, 0x8B, 0xCE,
@@ -331,6 +343,7 @@ inline void OnInitDevice(reshade::api::device* device) {
         text.begin, text.size, VIEWPORT_DRAW_UPDATE_MAPS_PATTERN);
     const uint8_t* const map_state_update_hide_map = pattern_scan::FindUniquePattern(
         text.begin, text.size, MAP_STATE_UPDATE_HIDE_MAP_PATTERN);
+    state.hide_map_code = hide_map;
     if (wait_for_frame == nullptr
         || capture_sky == nullptr
         || hide_map == nullptr
@@ -344,25 +357,22 @@ inline void OnInitDevice(reshade::api::device* device) {
       return;
     }
 
-    const auto call_targets = [&](const uint8_t* match, std::size_t call_offset, const uint8_t* function) {
-      const std::size_t match_offset = static_cast<std::size_t>(match - text.begin);
-      if (match_offset + call_offset + 5u > text.size || match[call_offset] != 0xE8) {
-        return false;
-      }
-      int32_t displacement = 0;
-      std::memcpy(&displacement, match + call_offset + 1u, sizeof(displacement));
-      const intptr_t target_offset =
-          static_cast<intptr_t>(match_offset + call_offset + 5u) + displacement;
-      return target_offset >= 0
-             && static_cast<std::size_t>(target_offset)
-                    == static_cast<std::size_t>(function - text.begin);
-    };
-    if (!call_targets(engine_tick_capture_sky, 0x10u, capture_sky)
-        || !call_targets(engine_tick_update_maps, 0x10u, update_maps)
-        || !call_targets(viewport_draw_update_maps, 0x0Du, update_maps)
-        || !call_targets(map_state_update_hide_map, 0x0Fu, hide_map)) {
+    const uint8_t* const engine_tick_capture_sky_first_call =
+        pattern_scan::ResolveCall(text, engine_tick_capture_sky);
+    if (engine_tick_capture_sky_first_call == nullptr
+        || !pattern_scan::MatchesAll(text, engine_tick_capture_sky_first_call, ENGINE_TICK_FIRST_CALL_CHECKS)
+        || pattern_scan::ResolveCall(text, engine_tick_capture_sky + 0x10u) != capture_sky
+        || pattern_scan::ResolveCall(text, engine_tick_update_maps + 0x10u) != update_maps
+        || pattern_scan::ResolveCall(text, viewport_draw_update_maps + 0x0Du) != update_maps
+        || pattern_scan::ResolveCall(text, map_state_update_hide_map + 0x0Fu) != hide_map
+        || pattern_scan::ResolveRelative(engine_tick_update_maps + 2u, 1u) == nullptr) {
       renodx::utils::log::w(
           "fate-extra spread_loading: call site checks do not match; Spread Battle Loading unavailable.");
+      return;
+    }
+    if (!pattern_scan::MatchesAll(text, hide_map, HIDE_MAP_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra spread_loading: field checks do not match; Spread Battle Loading unavailable.");
       return;
     }
 
@@ -373,10 +383,8 @@ inline void OnInitDevice(reshade::api::device* device) {
       if (instruction[0] != 0x83 || instruction[1] != 0x3D || instruction[6] != 0x00) {
         return nullptr;
       }
-      int32_t displacement = 0;
-      std::memcpy(&displacement, instruction + 2u, sizeof(displacement));
-      return reinterpret_cast<int32_t*>(
-          reinterpret_cast<intptr_t>(instruction + 7u) + displacement);
+      const uint8_t* const target = pattern_scan::ResolveRelative(instruction + 2u, 1u);
+      return reinterpret_cast<int32_t*>(const_cast<uint8_t*>(target));
     };
     int32_t* const recapture_every_frame = capture_global(0x1Fu);
     int32_t* const first_capture_count = capture_global(0x177u);
@@ -388,6 +396,8 @@ inline void OnInitDevice(reshade::api::device* device) {
           "fate-extra spread_loading: capture sky checks do not match; Spread Battle Loading unavailable.");
       return;
     }
+
+    lighting_part_first::CheckPatterns(text, hide_map, update_maps);
 
     state.wait_for_frame = reinterpret_cast<WaitForFrame>(const_cast<uint8_t*>(wait_for_frame));
     state.capture_sky = reinterpret_cast<CaptureSky>(const_cast<uint8_t*>(capture_sky));

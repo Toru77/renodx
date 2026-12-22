@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <string_view>
 
 #include <include/reshade.hpp>
 
@@ -21,6 +22,8 @@
 #endif
 
 namespace fate_extra::field_objects {
+
+using namespace std::string_view_literals;
 
 using ReturnQueue = void(__fastcall*)(uint8_t* queue, float seconds);
 using GetSettings = uint8_t*(__fastcall*)();
@@ -38,6 +41,13 @@ inline constexpr std::array<int, 40> RETURN_QUEUE_PATTERN = {
     0x38, 0x48, 0x8B, 0xF1, 0xE8, -1, -1, -1, -1, 0x48, 0x85, 0xC0, 0x74, 0x08, 0x8B, 0xA8,
     0xA8, 0x01, 0x00, 0x00, 0xEB, 0x02, 0x33, 0xED, 0x4C, 0x89,
 };
+
+inline constexpr std::array<pattern_scan::ByteCheck, 4> RETURN_QUEUE_CHECKS = {{
+    {.offset = 0x35, .bytes = "\x44\x8B\xB0\xAC\x01\x00\x00"sv},  // field settings second limit
+    {.offset = 0x48, .bytes = "\x39\x7E\x68"sv},  // return queue first count
+    {.offset = 0xF4, .bytes = "\x83\x7E\x78\x00"sv},  // return queue second count
+    {.offset = 0x103, .bytes = "\x45\x85\xF6"sv},  // field settings, a limit of 0 means no limit
+}};
 
 inline void __fastcall HookReturnQueue(uint8_t* queue, float seconds) {
   int32_t before_first = 0;
@@ -116,24 +126,13 @@ inline void OnInitDevice(reshade::api::device* device) {
           "Restore Field Objects One By One unavailable.");
       return;
     }
-    const auto call_target = [&](const uint8_t* match, std::size_t call_offset) -> const uint8_t* {
-      const std::size_t match_offset = static_cast<std::size_t>(match - text.begin);
-      if (match_offset + call_offset + 5u > text.size || match[call_offset] != 0xE8) {
-        return nullptr;
-      }
-      int32_t displacement = 0;
-      std::memcpy(&displacement, match + call_offset + 1u, sizeof(displacement));
-      const intptr_t target_offset =
-          static_cast<intptr_t>(match_offset + call_offset + 5u) + displacement;
-      if (target_offset < 0 || static_cast<std::size_t>(target_offset) >= text.size) {
-        return nullptr;
-      }
-      return text.begin + target_offset;
-    };
-    const uint8_t* const get_settings = call_target(return_queue, 0x12u);
-    if (get_settings == nullptr || call_target(return_queue, 0x2Bu) != get_settings) {
+    const uint8_t* const get_settings =
+        pattern_scan::ResolveCall(text, return_queue + 0x12u);
+    if (get_settings == nullptr
+        || pattern_scan::ResolveCall(text, return_queue + 0x2Bu) != get_settings
+        || !pattern_scan::MatchesAll(text, return_queue, RETURN_QUEUE_CHECKS)) {
       renodx::utils::log::w(
-          "fate-extra field_objects: call site checks do not match; "
+          "fate-extra field_objects: call site or field checks do not match; "
           "Restore Field Objects One By One unavailable.");
       return;
     }

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <string_view>
 #include <vector>
 
 #include <include/reshade.hpp>
@@ -17,6 +18,7 @@
 #include "./lighting_updates.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
+#include "./spread_loading.hpp"
 #ifdef FATE_EXTRA_TRACY
 #include <format>
 #include <string>
@@ -24,6 +26,8 @@
 #endif
 
 namespace fate_extra::hidden_objects {
+
+using namespace std::string_view_literals;
 
 using HideActorAndVisibleLevel = void(__fastcall*)(uint8_t* subsystem, uint8_t* streaming_level);
 using ApplyRenderChanges = void(__fastcall*)(uint8_t* component);
@@ -63,6 +67,34 @@ inline constexpr std::array<int, 44> HIERARCHICAL_INSTANCED_REBUILD_COMPONENT_PA
     0xD9, 0x74, 0x19, 0xE8, -1, -1, -1, -1, 0x41, 0xB0, 0x01, 0x48, 0x8B, 0xCB, 0x41, 0x0F, 0xB6, 0xD0,
     0x48, 0x83, 0xC4, 0x20, 0x5B, 0xE9, -1, -1, -1, -1,
 };
+
+inline constexpr std::array<int, 36> MARK_END_OF_FRAME_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+    0xF1, 0x48, 0x8B, 0xDA, 0x0F, 0xB6, 0x8A, 0x8B, 0x00, 0x00, 0x00, 0x8B, 0xC1, 0x24, 0x30, 0x3C, 0x10,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 2> HIDE_ACTOR_LEVEL_CHECKS = {{
+    {.offset = 0x105, .bytes = "\x48\x8B\x9D\x98\x00\x00\x00"sv},  // ULevel actor list
+    {.offset = 0x10E, .bytes = "\x48\x63\x8D\xA0\x00\x00\x00"sv},  // ULevel actor count
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 5> HIDDEN_COMPONENTS_CHECKS = {{
+    {.offset = 0x1B, .bytes = "\x4C\x8D\xA9\xA0\x01\x00\x00"sv},  // AActor component set
+    {.offset = 0x29, .bytes = "\x41\x8B\x7D\x28"sv},  // TSet of components bit count
+    {.offset = 0x2D, .bytes = "\x4D\x8D\x7D\x10"sv},  // TSet of components inline bits
+    {.offset = 0x52, .bytes = "\x49\x8B\x47\x10"sv},  // TSet of components heap bits
+    {.offset = 0x19A, .bytes = "\x48\x8B\x00\x48\x03\xC9\x48\x8B\x34\xC8"sv},  // TSet of components elements, stride 0x10
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 3> MARK_END_OF_FRAME_CHECKS = {{
+    {.offset = 0x47, .bytes = "\x0F\xB6\x83\x8B\x00\x00\x00"sv},  // UActorComponent end of tick bits read
+    {.offset = 0x54, .bytes = "\x24\xEF\x0C\x20"sv},  // game thread list bit 0x20 set
+    {.offset = 0x5E, .bytes = "\x88\x83\x8B\x00\x00\x00"sv},  // UActorComponent end of tick bits written back
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> REBUILD_LIGHTING_SLOT_CHECKS = {{
+    {.offset = 0x158, .bytes = "\xFF\x90\x40\x05\x00\x00"sv},  // UActorComponent vtable slot 0x540 call
+}};
 
 // The game's end-of-tick pass still visits these components, finds the dirty bit cleared and does
 // nothing; a part shown again in the same tick is marked dirty again. Removing hidden map objects
@@ -165,6 +197,12 @@ inline void OnInitDevice(reshade::api::device* device) {
   static bool scanned = false;
   if (!scanned) {
     scanned = true;
+    if (lighting_updates::state.rebuild_component_code == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra hidden_objects: lighting updates are unavailable; "
+          "Remove Hidden Objects Early unavailable.");
+      return;
+    }
     const auto text = pattern_scan::GetMainModuleText();
     if (text.status != pattern_scan::MainModuleTextStatus::OK) {
       renodx::utils::log::w(
@@ -177,9 +215,31 @@ inline void OnInitDevice(reshade::api::device* device) {
             text.begin, text.size, HIDE_ACTOR_AND_VISIBLE_LEVEL_PATTERN);
     const uint8_t* const apply_render_changes =
         pattern_scan::FindUniquePattern(text.begin, text.size, APPLY_RENDER_CHANGES_PATTERN);
-    if (hide_actor_and_visible_level == nullptr || apply_render_changes == nullptr) {
+    const uint8_t* const mark_end_of_frame =
+        pattern_scan::FindUniquePattern(text.begin, text.size, MARK_END_OF_FRAME_PATTERN);
+    if (hide_actor_and_visible_level == nullptr || apply_render_changes == nullptr
+        || mark_end_of_frame == nullptr) {
       renodx::utils::log::w(
           "fate-extra hidden_objects: one or more patterns were not found; "
+          "Remove Hidden Objects Early unavailable.");
+      return;
+    }
+    const uint8_t* const hide_actor_level =
+        pattern_scan::ResolveCall(text, hide_actor_and_visible_level + 0x5Eu);
+    const uint8_t* const hide_map = spread_loading::state.hide_map_code;
+    const uint8_t* const hide_map_actor =
+        hide_map != nullptr ? pattern_scan::ResolveCall(text, hide_map + 0x1A5u) : nullptr;
+    const uint8_t* const hidden_components =
+        hide_map_actor != nullptr ? pattern_scan::ResolveCall(text, hide_map_actor + 0xEDu)
+                                  : nullptr;
+    if (hide_actor_level == nullptr || hidden_components == nullptr
+        || !pattern_scan::MatchesAll(text, hide_actor_level, HIDE_ACTOR_LEVEL_CHECKS)
+        || !pattern_scan::MatchesAll(text, hidden_components, HIDDEN_COMPONENTS_CHECKS)
+        || !pattern_scan::MatchesAll(text, mark_end_of_frame, MARK_END_OF_FRAME_CHECKS)
+        || !pattern_scan::MatchesAll(
+               text, lighting_updates::state.rebuild_lighting_code, REBUILD_LIGHTING_SLOT_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra hidden_objects: field checks do not match; "
           "Remove Hidden Objects Early unavailable.");
       return;
     }

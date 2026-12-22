@@ -8,6 +8,7 @@
 #include <cstring>
 #include <exception>
 #include <intrin.h>
+#include <string_view>
 
 #include <include/reshade.hpp>
 
@@ -22,6 +23,8 @@
 #endif
 
 namespace fate_extra::delay_battle_start {
+
+using namespace std::string_view_literals;
 
 using RunJobs = void(__fastcall*)(uint8_t* manager);
 using FinishLoad = void(__fastcall*)(uint8_t* loader);
@@ -71,6 +74,16 @@ inline constexpr std::array<int, 22> FINISH_LOAD_CALL_SITE_PATTERN = {
     0xEB, 0x08, 0x49, 0x8B, 0xCE, 0xE8, -1, -1, -1, -1, 0x48, 0x8B, 0x4D, 0x90,
     0x4C, 0x8B, 0xAC, 0x24, 0xE8, 0x00, 0x00, 0x00,
 };
+
+inline constexpr std::array<pattern_scan::ByteCheck, 2> RUN_JOBS_CHECKS = {{
+    {.offset = 0x26, .bytes = "\xC6\x81\xC8\x00\x00\x00\x01"sv},  // job manager running flag is 1 while jobs run
+    {.offset = 0x50, .bytes = "\x44\x8B\x85\xB8\x00\x00\x00"sv},  // job manager remaining job count
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 2> MAKE_DELEGATE_CHECKS = {{
+    {.offset = 0x32, .bytes = "\x48\x89\x03"sv},  // TDelegate pointer
+    {.offset = 0x38, .bytes = "\xC7\x43\x08\x03\x00\x00\x00"sv},  // TDelegate size, 3 * 16 bytes
+}};
 
 inline void __fastcall HookRunJobs(uint8_t* manager) {
   uint8_t* const previous_manager = state.current_manager;
@@ -169,26 +182,15 @@ inline void OnInitDevice(reshade::api::device* device) {
       return;
     }
 
-    const auto call_target = [&](const uint8_t* match, std::size_t call_offset) -> const uint8_t* {
-      const std::size_t match_offset = static_cast<std::size_t>(match - text.begin);
-      if (match_offset + call_offset + 5u > text.size || match[call_offset] != 0xE8) {
-        return nullptr;
-      }
-      int32_t displacement = 0;
-      std::memcpy(&displacement, match + call_offset + 1u, sizeof(displacement));
-      const intptr_t target_offset =
-          static_cast<intptr_t>(match_offset + call_offset + 5u) + displacement;
-      if (target_offset < 0 || static_cast<std::size_t>(target_offset) >= text.size) {
-        return nullptr;
-      }
-      return text.begin + target_offset;
-    };
-    const uint8_t* const make_delegate = call_target(add_job_call_site, 0x12u);
-    if (call_target(add_job_call_site, 0x20u) != add_job
+    const uint8_t* const make_delegate =
+        pattern_scan::ResolveCall(text, add_job_call_site + 0x12u);
+    if (pattern_scan::ResolveCall(text, add_job_call_site + 0x20u) != add_job
         || make_delegate == nullptr
-        || call_target(finish_load_call_site, 0x05u) != finish_load) {
+        || pattern_scan::ResolveCall(text, finish_load_call_site + 0x05u) != finish_load
+        || !pattern_scan::MatchesAll(text, run_jobs, RUN_JOBS_CHECKS)
+        || !pattern_scan::MatchesAll(text, make_delegate, MAKE_DELEGATE_CHECKS)) {
       renodx::utils::log::w(
-          "fate-extra delay_battle_start: call site checks do not match; Delay Battle Start unavailable.");
+          "fate-extra delay_battle_start: call site or field checks do not match; Delay Battle Start unavailable.");
       return;
     }
 

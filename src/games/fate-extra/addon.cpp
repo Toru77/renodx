@@ -395,7 +395,8 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Adds the map part with the baked lighting before the other parts, so the game does not build them twice.",
         .labels = {"Off", "On"},
         .is_visible = []() {
-          return fate_extra::spread_loading::state.installed;
+          return fate_extra::spread_loading::state.installed
+                 && fate_extra::lighting_part_first::state.available;
         },
     },
     new renodx::utils::settings::Setting{

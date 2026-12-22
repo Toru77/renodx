@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -24,6 +25,8 @@
 #endif
 
 namespace fate_extra::lighting_updates {
+
+using namespace std::string_view_literals;
 
 using RebuildLighting = void(__fastcall*)(uint8_t* world);
 using UpdateScene = void(__fastcall*)(uint8_t* component, void* scenes);
@@ -53,6 +56,7 @@ struct State {
   SendRenderState send_render_state = nullptr;
   RebuildComponent rebuild_component = nullptr;
   LightDataLookup light_data_lookup = nullptr;
+  const uint8_t* rebuild_lighting_code = nullptr;
   const uint8_t* rebuild_component_code = nullptr;
   const uint8_t* create_proxy = nullptr;
   const uint8_t* proxy_vtable = nullptr;
@@ -117,6 +121,47 @@ inline constexpr std::array<int, 37> LIGHT_DATA_LOOKUP_CALL_SITE_PATTERN = {
     0x10, 0x49, 0x89, 0x4F, 0x10, 0x48, 0x8B, 0x48, 0x08, 0x49, 0x89, 0x4F, 0x18, 0x48, 0x8B, 0x48,
     0x30, 0x49, 0x89, 0x4F, 0x20,
 };
+
+inline constexpr std::array<int, 27> ADD_TO_SCENE_PATTERN = {
+    0x48, 0x8B, 0x03, 0x48, 0x8B, 0xCB, 0xFF, 0x90, 0xE8, 0x06, 0x00, 0x00, 0x48, 0x89,
+    0x83, 0xD8, 0x04, 0x00, 0x00, 0x48, 0x8B, 0xF8, 0x48, 0x85, 0xC0, 0x0F, 0x84,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 5> REBUILD_LIGHTING_VOLUME_CHECKS = {{
+    {.offset = 0x7F, .bytes = "\x48\x8B\xBB\xE0\x01\x00\x00"sv},  // ULevel light data registry
+    {.offset = 0x99, .bytes = "\x48\x8B\x8B\x40\x01\x00\x00"sv},  // ULevel first light volume
+    {.offset = 0xA0, .bytes = "\x80\x79\x08\x00"sv},  // FPrecomputedLightVolume in scene flag
+    {.offset = 0xCD, .bytes = "\x48\x8B\x8B\x48\x01\x00\x00"sv},  // ULevel second light volume
+    {.offset = 0xD4, .bytes = "\x80\x79\x08\x00"sv},  // FPrecomputedVolumetricLightmap in scene flag
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 4> REBUILD_LIGHTING_WORLD_CHECKS = {{
+    {.offset = 0x1F, .bytes = "\x8B\x80\x40\x01\x00\x00"sv},  // UWorld level count
+    {.offset = 0x39, .bytes = "\x48\x8B\x80\x38\x01\x00\x00"sv},  // UWorld level list
+    {.offset = 0x5C, .bytes = "\x0F\xB6\x80\xF4\x01\x00\x00\xC0\xE8\x05\x24\x01"sv},  // ULevel lighting scenario bit 0x20
+    {.offset = 0x74, .bytes = "\x0F\xB6\x80\xF4\x01\x00\x00\x24\x01"sv},  // ULevel visible bit 0x01
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> CREATE_PROXY_CHECKS = {{
+    {.offset = 0x65, .bytes = "\x44\x0F\xB6\x87\x38\x05\x00\x00"sv},  // UStaticMeshComponent share light data flag
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 7> PROXY_CONSTRUCTOR_CHECKS = {{
+    {.offset = 0x36, .bytes = "\x48\x8D\x05"sv},  // proxy vtable
+    {.offset = 0x40, .bytes = "\x4C\x8D\xB6\xD0\x01\x00\x00"sv},  // FStaticMeshSceneProxy LOD info list
+    {.offset = 0x78, .bytes = "\x49\x89\x7E\x08"sv},  // FStaticMeshSceneProxy LOD info count (r14 = proxy + 0x1D0)
+    {.offset = 0x198, .bytes = "\x89\x8E\x54\x07\x00\x00"sv},  // FStaticMeshSceneProxy smallest LOD
+    {.offset = 0x313, .bytes = "\x49\x81\xC7\x90\x00\x00\x00"sv},  // FStaticMeshSceneProxy::FLODInfo stride 0x90
+    {.offset = 0x357, .bytes = "\x48\x8B\x86\xC0\x01\x00\x00"sv},  // FStaticMeshSceneProxy render data
+    {.offset = 0x35E, .bytes = "\x80\x78\x5C\x00"sv},  // FStaticMeshRenderData share holder flag
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 4> LOD_CONSTRUCTOR_CHECKS = {{
+    {.offset = 0xE0, .bytes = "\x45\x3B\x8D\x80\x05\x00\x00"sv},  // UStaticMeshComponent LOD data count
+    {.offset = 0xF6, .bytes = "\x48\x8D\x1C\xC9\x48\xC1\xE3\x04"sv},  // FStaticMeshComponentLODInfo stride 0x90
+    {.offset = 0xFE, .bytes = "\x49\x03\x9D\x78\x05\x00\x00"sv},  // UStaticMeshComponent LOD data list
+    {.offset = 0x105, .bytes = "\x41\x80\xBD\xBB\x02\x00\x00\x02"sv},  // USceneComponent mobility mode 2
+}};
 
 inline LightingState ReadLightingState(uint8_t* world) {
   LightingState result;
@@ -549,20 +594,7 @@ inline void OnInitDevice(reshade::api::device* device) {
       return;
     }
 
-    const auto call_targets = [&](const uint8_t* match, std::size_t call_offset, const uint8_t* function) {
-      const std::size_t match_offset = static_cast<std::size_t>(match - text.begin);
-      if (match_offset + call_offset + 5u > text.size || match[call_offset] != 0xE8) {
-        return false;
-      }
-      int32_t displacement = 0;
-      std::memcpy(&displacement, match + call_offset + 1u, sizeof(displacement));
-      const intptr_t target_offset =
-          static_cast<intptr_t>(match_offset + call_offset + 5u) + displacement;
-      return target_offset >= 0
-             && static_cast<std::size_t>(target_offset)
-                    == static_cast<std::size_t>(function - text.begin);
-    };
-
+    state.rebuild_lighting_code = rebuild_lighting;
     state.rebuild_lighting = reinterpret_cast<RebuildLighting>(const_cast<uint8_t*>(rebuild_lighting));
     state.update_scene = reinterpret_cast<UpdateScene>(const_cast<uint8_t*>(update_scene));
     state.start_battle = reinterpret_cast<StartBattle>(const_cast<uint8_t*>(start_battle));
@@ -574,66 +606,52 @@ inline void OnInitDevice(reshade::api::device* device) {
         pattern_scan::FindUniquePattern(text.begin, text.size, CREATE_PROXY_PATTERN);
     const uint8_t* const light_data_lookup_call_site =
         pattern_scan::FindUniquePattern(text.begin, text.size, LIGHT_DATA_LOOKUP_CALL_SITE_PATTERN);
+    const uint8_t* const add_to_scene =
+        pattern_scan::FindUniquePattern(text.begin, text.size, ADD_TO_SCENE_PATTERN);
     bool keep_unchanged_valid = rebuild_component != nullptr
                                 && create_proxy != nullptr
-                                && light_data_lookup_call_site != nullptr;
+                                && light_data_lookup_call_site != nullptr
+                                && add_to_scene != nullptr;
     const uint8_t* proxy_vtable = nullptr;
     const uint8_t* light_data_lookup = nullptr;
     if (keep_unchanged_valid) {
-      keep_unchanged_valid = call_targets(rebuild_component, 0x24u, update_scene);
+      keep_unchanged_valid = pattern_scan::ResolveCall(text, rebuild_component + 0x24u) == update_scene
+                             && pattern_scan::MatchesAll(text, create_proxy, CREATE_PROXY_CHECKS);
     }
+    const uint8_t* proxy_constructor = nullptr;
     if (keep_unchanged_valid) {
-      const std::size_t create_proxy_offset = static_cast<std::size_t>(create_proxy - text.begin);
-      if (create_proxy_offset + 0x73u + 5u > text.size || create_proxy[0x73u] != 0xE8) {
-        keep_unchanged_valid = false;
-      } else {
-        int32_t displacement = 0;
-        std::memcpy(&displacement, create_proxy + 0x74u, sizeof(displacement));
-        const intptr_t proxy_constructor_offset =
-            static_cast<intptr_t>(create_proxy_offset + 0x73u + 5u) + displacement;
-        if (proxy_constructor_offset < 0
-            || static_cast<std::size_t>(proxy_constructor_offset) + 0x47u > text.size) {
-          keep_unchanged_valid = false;
-        } else {
-          const uint8_t* const proxy_constructor = text.begin + proxy_constructor_offset;
-          static constexpr uint8_t PROXY_VTABLE_INSTRUCTION[] = {0x48, 0x8D, 0x05};
-          static constexpr uint8_t PROXY_INFO_OFFSET_INSTRUCTION[] = {
-              0x4C, 0x8D, 0xB6, 0xD0, 0x01, 0x00, 0x00};
-          if (std::memcmp(
-                  proxy_constructor + 0x36, PROXY_VTABLE_INSTRUCTION,
-                  sizeof(PROXY_VTABLE_INSTRUCTION))
-                  != 0
-              || std::memcmp(
-                     proxy_constructor + 0x40, PROXY_INFO_OFFSET_INSTRUCTION,
-                     sizeof(PROXY_INFO_OFFSET_INSTRUCTION))
-                     != 0) {
-            keep_unchanged_valid = false;
-          } else {
-            int32_t vtable_displacement = 0;
-            std::memcpy(&vtable_displacement, proxy_constructor + 0x39u, sizeof(vtable_displacement));
-            const uintptr_t vtable_address =
-                reinterpret_cast<uintptr_t>(proxy_constructor + 0x36 + 7)
-                + static_cast<intptr_t>(vtable_displacement);
-            proxy_vtable = reinterpret_cast<const uint8_t*>(vtable_address);
-          }
-        }
+      proxy_constructor = pattern_scan::ResolveCall(text, create_proxy + 0x73u);
+      keep_unchanged_valid = proxy_constructor != nullptr
+                             && pattern_scan::MatchesAll(
+                                    text, proxy_constructor, PROXY_CONSTRUCTOR_CHECKS);
+      if (keep_unchanged_valid) {
+        proxy_vtable = pattern_scan::ResolveRelative(proxy_constructor + 0x39u);
+        keep_unchanged_valid = proxy_vtable != nullptr;
       }
     }
     if (keep_unchanged_valid) {
-      const std::size_t lookup_offset =
-          static_cast<std::size_t>(light_data_lookup_call_site - text.begin);
-      if (lookup_offset + 5u > text.size || light_data_lookup_call_site[0] != 0xE8) {
-        keep_unchanged_valid = false;
-      } else {
-        int32_t displacement = 0;
-        std::memcpy(&displacement, light_data_lookup_call_site + 1u, sizeof(displacement));
-        const intptr_t target_offset = static_cast<intptr_t>(lookup_offset + 5u) + displacement;
-        if (target_offset < 0 || static_cast<std::size_t>(target_offset) >= text.size) {
-          keep_unchanged_valid = false;
-        } else {
-          light_data_lookup = text.begin + target_offset;
-        }
-      }
+      const uint8_t* const lod_constructor =
+          pattern_scan::ResolveCall(text, proxy_constructor + 0x4DCu);
+      keep_unchanged_valid = lod_constructor != nullptr
+                             && light_data_lookup_call_site >= lod_constructor
+                             && static_cast<std::size_t>(light_data_lookup_call_site - lod_constructor)
+                                    == 0x118u
+                             && pattern_scan::MatchesAll(text, lod_constructor, LOD_CONSTRUCTOR_CHECKS);
+    }
+    if (keep_unchanged_valid) {
+      const uint8_t* const lighting_volumes =
+          pattern_scan::ResolveCall(text, rebuild_lighting + 0xAFu);
+      const uint8_t* const lighting_world =
+          lighting_volumes != nullptr ? pattern_scan::ResolveCall(text, lighting_volumes + 0x7Au)
+                                      : nullptr;
+      keep_unchanged_valid =
+          lighting_volumes != nullptr && lighting_world != nullptr
+          && pattern_scan::MatchesAll(text, lighting_volumes, REBUILD_LIGHTING_VOLUME_CHECKS)
+          && pattern_scan::MatchesAll(text, lighting_world, REBUILD_LIGHTING_WORLD_CHECKS);
+    }
+    if (keep_unchanged_valid) {
+      light_data_lookup = pattern_scan::ResolveCall(text, light_data_lookup_call_site);
+      keep_unchanged_valid = light_data_lookup != nullptr;
     }
     if (keep_unchanged_valid) {
       state.rebuild_component =
@@ -673,6 +691,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.send_render_state = nullptr;
     state.rebuild_component = nullptr;
     state.light_data_lookup = nullptr;
+    state.rebuild_lighting_code = nullptr;
     state.rebuild_component_code = nullptr;
     state.create_proxy = nullptr;
     state.proxy_vtable = nullptr;
