@@ -151,8 +151,6 @@ inline constexpr std::array<int, 23> FOR_EACH_CHILD_PATTERN = {
     0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x58, 0x48, 0x89, 0x58, 0x10,
 };
 
-using game_objects::RENAME_PATTERN;
-
 // UUserWidget::SetPlayerContext: root widget, class and class base list.
 inline constexpr std::array<pattern_scan::ByteCheck, 5> SET_PLAYER_CHECKS = {{
     {.offset = 0x26u, .bytes = "\x48\x8B\x5F\x28"sv},

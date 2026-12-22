@@ -660,9 +660,25 @@ inline void OnInitDevice(reshade::api::device* device) {
       state.was_recently_rendered = reinterpret_cast<WasRecentlyRendered>(
           const_cast<uint8_t*>(was_recently_rendered));
     }
+    // last_text_only hooks the GenerateText body, so its pattern no longer matches after it installs.
+    // Its unhooked wrapper still resolves to the original body.
+    const uint8_t* generate_text_body = nullptr;
+    if (last_text_only::state.generate_text_exec != nullptr) {
+      generate_text_body = pattern_scan::ResolveCall(
+          text, reinterpret_cast<const uint8_t*>(last_text_only::state.generate_text_exec) + 0x75);
+    }
+    if (generate_text_body == nullptr) {
+      generate_text_body = pattern_scan::FindUniquePattern(
+          text.begin, text.size, last_text_only::GENERATE_TEXT_PATTERN);
+    }
     const uint8_t* const generate_text_call =
-        pattern_scan::FindUniquePattern(
-            text.begin, text.size, last_text_only::GENERATE_TEXT_CALL_PATTERN);
+        generate_text_body == nullptr
+            ? nullptr
+            : pattern_scan::FindUniquePattern(
+                  text.begin, text.size, last_text_only::GENERATE_TEXT_CALL_PATTERN,
+                  [&](const uint8_t* match) {
+                    return pattern_scan::ResolveCall(text, match + 0x75) == generate_text_body;
+                  });
     if (generate_text_call == nullptr) {
       renodx::utils::log::w(
           "fate-extra update_stats: generate text call pattern not found; Generate text call unavailable.");
