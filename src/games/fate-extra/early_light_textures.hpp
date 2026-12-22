@@ -17,6 +17,7 @@
 #include <format>
 #include <string>
 #include <tracy/Tracy.hpp>
+#include "./map_part_stats.hpp"
 #endif
 
 namespace fate_extra::early_light_textures {
@@ -165,7 +166,11 @@ inline void OnMapsUpdated(uint8_t* world) {
           std::memcpy(&width, data + 0x7c, sizeof(width));
           std::memcpy(&height, data + 0x80, sizeof(height));
           std::memcpy(&depth, data + 0x84, sizeof(depth));
-          const std::string text = std::format("{}x{}x{} bricks", width, height, depth);
+          const std::string level_name = map_part_stats::LevelName(level);
+          const std::string text =
+              level_name.empty()
+                  ? std::format("{}x{}x{} bricks", width, height, depth)
+                  : std::format("{}, {}x{}x{} bricks", level_name, width, height, depth);
           ZoneText(text.data(), text.size());
         }
         state.create_later(data);

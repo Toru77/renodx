@@ -146,7 +146,12 @@ inline uint8_t LightVolumes(uint8_t* world) {
   return value;
 }
 
-inline void SampleLightVolumes(uint8_t* world) {
+inline void SampleLightVolumes(uint8_t* world
+#ifdef FATE_EXTRA_TRACY
+                               ,
+                               const char* source
+#endif
+) {
   if (world == nullptr) return;
   const auto found = state.light_volumes.find(world);
   if (found != state.light_volumes.end() && found->second.mixed) return;
@@ -157,6 +162,16 @@ inline void SampleLightVolumes(uint8_t* world) {
   }
   if (found->second.value != value) {
     found->second.mixed = true;
+#ifdef FATE_EXTRA_TRACY
+    if (TracyIsConnected) {
+      const std::string message = std::format(
+          "Light volumes changed during a frame: {} -> {} by {}",
+          static_cast<unsigned int>(found->second.value),
+          static_cast<unsigned int>(value),
+          source != nullptr ? source : "");
+      TracyMessage(message.data(), message.size());
+    }
+#endif
   }
 }
 
@@ -262,18 +277,26 @@ inline void RunRebuild(uint8_t* world) {
     state.rebuild_lighting(world);
 #ifdef FATE_EXTRA_TRACY
     const std::size_t kept_count = state.kept.size();
-    bool rebuilt_kept = false;
+    uint8_t light_volumes_before = 0u;
+    uint8_t light_volumes_after = 0u;
+    bool light_volumes_mixed = false;
 #endif
     if (state.keep_unchanged_available) {
       const uint8_t value = LightVolumes(world);
       const auto found = state.light_volumes.find(world);
+#ifdef FATE_EXTRA_TRACY
+      light_volumes_after = value;
+      if (found != state.light_volumes.end()) {
+        light_volumes_before = found->second.value;
+        light_volumes_mixed = found->second.mixed;
+      }
+#endif
       const bool light_volumes_changed =
           found == state.light_volumes.end() || found->second.mixed || found->second.value != value;
       if (light_volumes_changed) {
         for (uint8_t* component : state.kept) {
 #ifdef FATE_EXTRA_TRACY
           ++state.rebuilt;
-          rebuilt_kept = true;
 #endif
           state.rebuild_component(component);
         }
@@ -282,13 +305,16 @@ inline void RunRebuild(uint8_t* world) {
       state.kept.clear();
     }
 #ifdef FATE_EXTRA_TRACY
+    if (!state.keep_unchanged_available) {
+      light_volumes_after = LightVolumes(world);
+    }
     if (TracyIsConnected) {
-      std::string text = std::format(
-          "{} updates batched, {} objects kept, {} rebuilt",
-          state.count, (rebuilt_kept ? 0u : kept_count), state.rebuilt);
-      if (rebuilt_kept) {
-        text += ", light volumes changed";
-      }
+      const std::string text = std::format(
+          "{} updates batched, {} objects kept, {} rebuilt, light volumes {} -> {}, mixed {}",
+          state.count, kept_count, state.rebuilt,
+          static_cast<unsigned int>(light_volumes_before),
+          static_cast<unsigned int>(light_volumes_after),
+          light_volumes_mixed ? 1 : 0);
       ZoneText(text.data(), text.size());
     }
 #endif
@@ -351,7 +377,11 @@ inline void __fastcall HookSendRenderState(uint8_t* world) {
   state.send_render_state(world);
   state.game_thread_id = GetCurrentThreadId();
   if (state.keep_unchanged_available) {
+#ifdef FATE_EXTRA_TRACY
+    SampleLightVolumes(world, "frame end");
+#else
     SampleLightVolumes(world);
+#endif
   }
 }
 
@@ -374,7 +404,11 @@ inline void __fastcall HookUpdateScene(uint8_t* component, void* scenes) {
   if (state.keep_unchanged_available
       && world != nullptr
       && GetCurrentThreadId() == state.game_thread_id) {
+#ifdef FATE_EXTRA_TRACY
+    SampleLightVolumes(world, "object update");
+#else
     SampleLightVolumes(world);
+#endif
   }
   state.update_scene(component, scenes);
 }

@@ -24,6 +24,7 @@
 #include <format>
 #include <string>
 #include <tracy/Tracy.hpp>
+#include "./map_part_stats.hpp"
 #endif
 
 namespace fate_extra::spread_loading {
@@ -197,15 +198,18 @@ inline void __fastcall HookUpdateMaps(void* world) {
     state.map_delay_allowed = return_address == state.update_maps_engine_return
                               || return_address == state.update_maps_viewport_return;
   }
-  const auto lighting_pass = lighting_part_first::BeginPass();
-  state.update_maps(world);
-  if (return_address != state.update_maps_engine_return
-      && return_address != state.update_maps_viewport_return
-      && lighting_part_first::state.turned_away_in_pass) {
-    lighting_part_first::state.turning_away_allowed = false;
-    state.update_maps(world);
+#ifdef FATE_EXTRA_TRACY
+  const char* const map_source = return_address == state.update_maps_engine_return
+                                     ? "engine"
+                                     : (return_address == state.update_maps_viewport_return ? "viewport" : "flush");
+#endif
+  if (options::add_lighting_part_first != 0.f) {
+    lighting_part_first::MoveLightingPartFirst(static_cast<uint8_t*>(world));
   }
-  lighting_part_first::EndPass(lighting_pass);
+  state.update_maps(world);
+#ifdef FATE_EXTRA_TRACY
+  map_part_stats::OnMapsUpdated(static_cast<uint8_t*>(world), map_source);
+#endif
   if (active) {
     state.map_delay_allowed = previous;
   }
@@ -261,7 +265,11 @@ inline void __fastcall HookHideMap(uint8_t* world, uint8_t* level, bool time_lim
       }
 #ifdef FATE_EXTRA_TRACY
       if (TracyIsConnected) {
-        TracyMessage("Map part delayed", sizeof("Map part delayed") - 1);
+        const std::string level_name = map_part_stats::LevelName(level);
+        const std::string message =
+            level_name.empty() ? std::string("Map part delayed")
+                               : std::format("Map part delayed: {}", level_name);
+        TracyMessage(message.data(), message.size());
       }
 #endif
       return;
@@ -278,8 +286,13 @@ inline void __fastcall HookHideMap(uint8_t* world, uint8_t* level, bool time_lim
   {
     ZoneScopedN("Hide map part");
     if (TracyIsConnected) {
-      const std::string text = std::format(
-          "delayed {}, time limited {}", delays, (time_limited ? 1 : 0));
+      const std::string level_name = map_part_stats::LevelName(level);
+      const std::string text =
+          level_name.empty()
+              ? std::format("delayed {}, time limited {}", delays, (time_limited ? 1 : 0))
+              : std::format(
+                    "{}, delayed {}, time limited {}",
+                    level_name, delays, (time_limited ? 1 : 0));
       ZoneText(text.data(), text.size());
     }
     state.hide_map(world, level, time_limited);

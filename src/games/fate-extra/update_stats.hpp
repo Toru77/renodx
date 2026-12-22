@@ -25,6 +25,7 @@
 #include "./game_objects.hpp"
 #include "./last_text_only.hpp"
 #include "./pattern_scan.hpp"
+#include "./script_stats.hpp"
 
 namespace fate_extra::update_stats {
 
@@ -77,10 +78,16 @@ struct State {
   uint32_t depth = 0u;
   uint64_t tick_index = 0u;
   uint32_t window_ticks = 0u;
+  uint8_t* last_actor = nullptr;
+  int32_t last_actor_index = -1;
   std::unordered_map<const void*, OwnerStats> owners;
   bool installed = false;
 };
 inline State state;
+
+inline constexpr tracy::SourceLocationData UNKNOWN_CLASS_SOURCE = {
+    "Unknown class", "Update stats", __FILE__, static_cast<uint32_t>(__LINE__), 0u};
+inline thread_local std::unordered_map<const void*, script_stats::ZoneSource> class_sources;
 
 inline constexpr std::array<int, 63> COMPONENT_TICK_PATTERN = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48,
@@ -206,10 +213,6 @@ inline void __fastcall HookComponentTick(
     state.component_tick(tick_function, delta, tick_type, thread, completion);
     return;
   }
-  if (state.depth != 0u) {
-    state.component_tick(tick_function, delta, tick_type, thread, completion);
-    return;
-  }
   uint8_t* component = nullptr;
   if (tick_function != nullptr) {
     std::memcpy(&component, tick_function + 0x28, sizeof(component));
@@ -219,24 +222,53 @@ inline void __fastcall HookComponentTick(
     std::memcpy(&actor, component + 0xA0, sizeof(actor));
   }
   const void* const key = actor != nullptr ? static_cast<const void*>(actor) : static_cast<const void*>(component);
-  if (key == nullptr) {
-    state.component_tick(tick_function, delta, tick_type, thread, completion);
-    return;
+  const void* const ticked = component != nullptr ? static_cast<const void*>(component) : static_cast<const void*>(actor);
+  const void* class_object = nullptr;
+  if (ticked != nullptr) {
+    std::memcpy(&class_object, static_cast<const uint8_t*>(ticked) + 0x10, sizeof(class_object));
   }
-  const std::string component_class = component != nullptr ? ClassName(component) : std::string();
-  OwnerStats& owner = GetOwner(key);
-  SampleOwner(owner, key, actor);
-  state.depth = 1u;
+  const tracy::SourceLocationData* zone_source = &UNKNOWN_CLASS_SOURCE;
+  if (class_object != nullptr) {
+    const script_stats::ZoneSource* const source =
+        script_stats::GetZoneSource(class_sources, class_object, false, false, "HookComponentTick");
+    if (source != nullptr && source->location != nullptr) {
+      zone_source = source->location;
+    }
+  }
+  const void* const owner_object =
+      actor != nullptr ? static_cast<const void*>(actor) : static_cast<const void*>(component);
+  const std::string owner_class = ClassName(owner_object);
+  const std::string owner_name = game_objects::ObjectName(owner_object);
+  const std::string component_name =
+      component != nullptr ? game_objects::ObjectName(component) : std::string();
+  std::string zone_text;
+  if (!owner_class.empty() || !owner_name.empty() || !component_name.empty()) {
+    zone_text = std::format("{}|{}|{}", owner_class, owner_name, component_name);
+  }
+  std::string component_class;
+  OwnerStats* owner = nullptr;
+  if (state.depth == 0u && key != nullptr) {
+    component_class = component != nullptr ? ClassName(component) : std::string();
+    owner = &GetOwner(key);
+    SampleOwner(*owner, key, actor);
+    state.depth = 1u;
+  }
   LARGE_INTEGER start = {};
   LARGE_INTEGER end = {};
-  QueryPerformanceCounter(&start);
-  state.component_tick(tick_function, delta, tick_type, thread, completion);
-  QueryPerformanceCounter(&end);
-  state.depth = 0u;
-  const int64_t elapsed = end.QuadPart - start.QuadPart;
-  ++owner.updates;
-  owner.total_ticks += elapsed;
-  owner.component_ticks[component_class] += elapsed;
+  {
+    tracy::ScopedZone zone(zone_source, TRACY_CALLSTACK, true);
+    if (!zone_text.empty()) zone.Text(zone_text.data(), zone_text.size());
+    if (owner != nullptr) QueryPerformanceCounter(&start);
+    state.component_tick(tick_function, delta, tick_type, thread, completion);
+    if (owner != nullptr) QueryPerformanceCounter(&end);
+  }
+  if (owner != nullptr) {
+    state.depth = 0u;
+    const int64_t elapsed = end.QuadPart - start.QuadPart;
+    ++owner->updates;
+    owner->total_ticks += elapsed;
+    owner->component_ticks[component_class] += elapsed;
+  }
 }
 
 inline void __fastcall HookActorTick(
@@ -245,31 +277,49 @@ inline void __fastcall HookActorTick(
     state.actor_tick(tick_function, delta, tick_type, thread, completion);
     return;
   }
-  if (state.depth != 0u) {
-    state.actor_tick(tick_function, delta, tick_type, thread, completion);
-    return;
-  }
   uint8_t* actor = nullptr;
   if (tick_function != nullptr) {
     std::memcpy(&actor, tick_function + 0x28, sizeof(actor));
   }
-  if (actor == nullptr) {
-    state.actor_tick(tick_function, delta, tick_type, thread, completion);
-    return;
+  int32_t actor_index = -1;
+  const void* class_object = nullptr;
+  if (actor != nullptr) {
+    std::memcpy(&actor_index, actor + 0x0C, sizeof(actor_index));
+    std::memcpy(&class_object, actor + 0x10, sizeof(class_object));
   }
-  OwnerStats& owner = GetOwner(actor);
-  SampleOwner(owner, actor, actor);
-  state.depth = 1u;
+  state.last_actor = actor;
+  state.last_actor_index = actor_index;
+  const tracy::SourceLocationData* zone_source = &UNKNOWN_CLASS_SOURCE;
+  if (class_object != nullptr) {
+    const script_stats::ZoneSource* const source =
+        script_stats::GetZoneSource(class_sources, class_object, false, false, "HookActorTick");
+    if (source != nullptr && source->location != nullptr) {
+      zone_source = source->location;
+    }
+  }
+  const std::string actor_name = actor != nullptr ? game_objects::ObjectName(actor) : std::string();
+  OwnerStats* owner = nullptr;
+  if (state.depth == 0u && actor != nullptr) {
+    owner = &GetOwner(actor);
+    SampleOwner(*owner, actor, actor);
+    state.depth = 1u;
+  }
   LARGE_INTEGER start = {};
   LARGE_INTEGER end = {};
-  QueryPerformanceCounter(&start);
-  state.actor_tick(tick_function, delta, tick_type, thread, completion);
-  QueryPerformanceCounter(&end);
-  state.depth = 0u;
-  const int64_t elapsed = end.QuadPart - start.QuadPart;
-  ++owner.updates;
-  owner.total_ticks += elapsed;
-  owner.component_ticks["self"] += elapsed;
+  {
+    tracy::ScopedZone zone(zone_source, TRACY_CALLSTACK, true);
+    if (!actor_name.empty()) zone.Text(actor_name.data(), actor_name.size());
+    if (owner != nullptr) QueryPerformanceCounter(&start);
+    state.actor_tick(tick_function, delta, tick_type, thread, completion);
+    if (owner != nullptr) QueryPerformanceCounter(&end);
+  }
+  if (owner != nullptr) {
+    state.depth = 0u;
+    const int64_t elapsed = end.QuadPart - start.QuadPart;
+    ++owner->updates;
+    owner->total_ticks += elapsed;
+    owner->component_ticks["self"] += elapsed;
+  }
 }
 
 inline uint64_t __fastcall HookCharacterFunction(uint8_t* character, bool value) {
@@ -448,6 +498,8 @@ inline void OnGameTick() {
     state.window_ticks = 0u;
     state.tick_index = 0u;
     state.depth = 0u;
+    state.last_actor = nullptr;
+    state.last_actor_index = -1;
     return;
   }
   {
@@ -731,6 +783,8 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   state.depth = 0u;
   state.tick_index = 0u;
   state.window_ticks = 0u;
+  state.last_actor = nullptr;
+  state.last_actor_index = -1;
   state.device = nullptr;
   state.installed = false;
 }

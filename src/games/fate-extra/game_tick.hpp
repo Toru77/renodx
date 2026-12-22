@@ -19,6 +19,12 @@
 #include "./texture_loading.hpp"
 #include "./visible_characters.hpp"
 #ifdef FATE_EXTRA_TRACY
+#include <cstring>
+#include <string>
+
+#include <tracy/Tracy.hpp>
+
+#include "./camera_stats.hpp"
 #include "./update_stats.hpp"
 #endif
 
@@ -45,7 +51,27 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
   game_objects::game_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
   visible_characters::OnGameTick();
   const auto start = std::chrono::steady_clock::now();
+#ifdef FATE_EXTRA_TRACY
+  update_stats::state.last_actor = nullptr;
+  update_stats::state.last_actor_index = -1;
+  if (TracyIsConnected) {
+    const std::string tick_text = std::to_string(
+        state.tick_count.load(std::memory_order_relaxed) + 1u);
+    ZoneScopedN("Game tick");
+    ZoneText(tick_text.data(), tick_text.size());
+    state.tick(engine_loop);
+  } else {
+    state.tick(engine_loop);
+  }
+  camera_stats::OnGameTick();
+  if (TracyIsConnected && game_objects::state.count_address != nullptr) {
+    int32_t object_count = 0;
+    std::memcpy(&object_count, game_objects::state.count_address, sizeof(object_count));
+    TracyPlot("Game objects", static_cast<int64_t>(object_count));
+  }
+#else
   state.tick(engine_loop);
+#endif
   texture_loading::OnGameTick();
   ++state.tick_count;
   const double elapsed_ms = std::chrono::duration<double, std::milli>(
