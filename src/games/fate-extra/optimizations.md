@@ -19,7 +19,8 @@ All RVAs in this document are offsets from the base of the current game executab
 
 - **Game optimizations** each have one toggle in the `Performance` settings section in Tracy builds (`FATE_EXTRA_TRACY`). Each is on by default and hidden when its hooks are not installed. In other builds the section is hidden and every optimization is always on. Turning one off restores the original behaviour live: the original function runs through the detour trampoline, or the original engine setting value is restored. The exception is Large Upload Pool: it only affects pools created later, and it needs a game restart for the full effect.
 - **Addon optimizations** have no toggle. They remove work done by this addon itself and stay on.
-- **Targets**: game functions are located by unique byte patterns in the main module's `.text` section or by a call site found from one, followed by extra checks: target addresses must be inside `.text`, target functions must start with expected bytes, and call-site displacements must resolve to the expected functions. Some patterns and checks compare literal call bytes, fixed addresses or fixed distances; those break when code or data moves, as described under Game updates. A mismatch logs one warning, installs nothing for that optimization, and the game runs unmodified. If detour installation throws, an error is logged and the hooks are cleared. Three changes have an optional sub-part: for the render target tidy-up wait and for the cached light spheres, a mismatch in the sub-part logs a warning and installs the main part without that sub-part; for Parallel Material Updates a mismatch in its pattern or operand checks logs a warning and keeps Fast Material Updates working without the parallel part.
+- **Targets**: game functions are located by unique byte patterns in the main module's `.text` section. Call targets and data addresses are read from the instructions (`ResolveCall`, `ResolveRelative`), never compared with fixed addresses or distances. Before a feature is installed, `ByteCheck` lists prove every structure field offset it uses from the game's own instructions. A mismatch logs one warning, installs nothing for that optimization, and the game runs unmodified. If detour installation throws, an error is logged and the hooks are cleared. These changes have partial fallbacks: the render target tidy-up wait, the cached light spheres, Parallel Material Updates, material result reuse, Split Subtitle Work, waiting for camera cuts, text rebuild deferral, folder package loading, Keep Render Textures, keeping one empty upload block, Hold Memory Cleanup In Cutscenes, Rebuild Only Changed Lighting, Add Lighting Part First and automatic upsampling. When a sub-part's check fails, one warning is logged and only that sub-part is left out; the main part still installs.
+- **Scan time**: the pattern search uses SSE2. A full scan of the release build takes about 2.2 to 2.7 s in the test program on a busy Ryzen 7 5700X (about 38 s in the same program on a busy PC before the SSE2 search). In the game the addon is loaded three times per start; each load scanned for about 9.4 to 9.9 s before this change (`ReShade.log`). The new value in the game is not measured yet.
 - **Lifetime**: the scan runs once per process. Detour hooks are installed at `init_device` and removed at `destroy_device`. ReShade event handlers are registered at addon attach and unregistered at detach. Targets are kept across device recreation.
 - **Scope**: only files in `src/games/fate-extra/` are changed. Shared `src/utils` and `src/mods` code is not changed. The separate `renodx-ue-extended` addon is not changed, hooked or patched, and its behaviour must stay the same.
 - **Measurement**: profiling plots, zones, messages and frame pictures exist only in builds with `FATE_EXTRA_TRACY` defined. Release builds contain none of them. The Tracy build also records script functions, component and actor updates, the game tick, the camera, map parts and map switches, lighting rebuilds, render scene and distance field updates, parallel material value evaluation, GPU passes and per-frame draw, dispatch and copy counts, the capture environment and settings changes, a 480x272 SDR picture of each presented frame 8 frames later, memory cleanup phases, reasons, hold and process memory, cutscene start and end, character file lists at begin play and at the request, character steps and floor corrections, and value changes and skips made by the event scripts. Names, counts, positions, paths and pictures only; no game behaviour change.
@@ -27,21 +28,34 @@ All RVAs in this document are offsets from the base of the current game executab
 
 ## Game updates
 
-This is the current state of the code on a game update; no update fixes are implemented yet.
+After an update:
 
-- **What survives**: functions are found by byte pattern, so an update that only moves code is found again. A pattern that no longer matches, or matches twice, turns off only that feature and logs one line.
-- **What breaks as soon as code or data moves**, even if the functions themselves are unchanged, because a fixed address, a fixed distance or literal call bytes are compared:
-  - `check_reflections.hpp`: the three `*_TARGET_OFFSET` distances (`INTERSECT_BOX_TARGET_OFFSET`, `FIND_HISTORY_TARGET_OFFSET`, `GET_BUFFERED_FRAMES_TARGET_OFFSET`).
-  - `keep_screen_textures.hpp`: `FREE_UNUSED_RESOURCES_TARGET_OFFSET` and the literal call bytes in `FREE_UNUSED_TEXTURES_PATTERN`.
-  - `material_copies.hpp`: `INSTANCE_VTABLE_RVAS` and `BASE_MATERIAL_VTABLE_RVA`.
-  - `material_updates.hpp`: the `expected(...)` operand addresses for Parallel Material Updates; the vtable at `module base + 0x5222C40` for result reuse.
-  - `last_text_only.hpp`: the literal call bytes in `GENERATE_TEXT_CALL_PATTERN`. Build Only Last Text and Split Subtitle Work are hidden without it, and Reuse Subtitle Letters stays off without it.
-  - `spread_loading.hpp`: the literal call and data bytes in `ENGINE_TICK_CAPTURE_SKY_PATTERN` and `ENGINE_TICK_UPDATE_MAPS_PATTERN`.
-  - `skip_hidden_reflections.hpp`: the literal call bytes to a nearby function in the target check; breaks only if the distance between the two changes.
-  - Tracy-only: `map_part_stats.hpp` and `update_stats.hpp` patterns with literal call bytes.
-- **What scanning cannot detect**: structure field offsets that no pattern proves (a wrong one can read or write the wrong memory), and shader hashes, which change if the game's shaders are recompiled or edited: upscaling `0xB391BE5E` and `0x12301DF1`; final encode for frame generation `0x2AB94508`; replaced shader `0xDC3991AB`; portraits `0x703E1A8A` and `0xA8073CBB`.
-- **Fixed values**: the patterns and prefix checks do not validate field offsets. Structure field offsets in all files, the material instance vtable at `module base + 0x5222C40` in `material_updates.hpp`, the material update globals and call operands in `material_updates.hpp`, and the four material instance vtables at `module base + 0x4F15E60`, `+ 0x5221D40`, `+ 0x5222240`, `+ 0x5222740` and the base material vtable at `+ 0x5215278` in `material_copies.hpp`, are fixed values for the current executable. A wrong vtable value only means that material results are never reused.
-- **After a game update**: check the log for `unavailable` lines and check the field offsets again even if all patterns match.
+- A function whose bytes are unchanged and only moved is found again by its pattern and resolved references.
+- A changed function or structure field turns that feature, or only the affected sub-part, off with one log line. The addon never guesses or reads a new offset from the changed code: field offsets stay constants and are only checked.
+- No real game update was tested. The proof is the test program on the current exe, on an artificial exe with all code and data moved, and with each proven byte changed one at a time.
+
+Proof tools in `E:\Falcom Engine Slop Fix\Tracy\update-check\`:
+
+- `scan_test.cpp` includes the real addon headers. It maps an exe file into memory as data, sets its PEB image base so the addon's module queries see the mapping, and calls each feature's real `OnInitDevice` with a fake D3D12 device. It never runs game code. Per feature it records installed or available flags, log lines, patched RVAs in the mapped `.text` compared with a clean copy, and state pointers that point into the mapping. `--only`, `--patch rva:hexbytes`, `--live-data` and `--self-test` select features, patch mapped bytes, use live cvar data, or run helper and random differential tests of `FindUniquePattern` only.
+- `make_shifted_exe.py <exe> <out> <map>` writes a copy in which functions and data sections moved by different amounts, with all call, jump and rip references, base relocations, `.pdata` and image-relative values corrected. `<map>` gives old RVA to new RVA. The file is only for scanning and is never started.
+- `compare.py <baseline.json> <new.json> [<map>]` compares two scan results. With a map it translates RVAs and requires every feature to match; it merges patched places within 16 bytes of each other into one. Exit code 0 only if all match.
+- `check_change.sh <work name> <header.hpp>...` builds the scan test from the last commit plus the named working files, runs it on the current exe and on `shifted.exe` when present, and compares with the baselines using `compare.py`.
+- `refresh.sh [--force]` (shared build code in `scan_common.sh`) rebuilds both scan test programs from the committed code and regenerates the two live baselines; run it after a change to the addon's patterns or checks, otherwise `check_update.cmd` tests the old addon. It changes nothing if a build fails, a scan fails or an old installed feature is off, unless `--force` is given.
+- `mutate_test.py` takes every `proof` and `covered` entry of the audit files, changes one operand of the game instruction with Capstone, runs `scan_test` with `--patch` on the current exe and checks that a feature of that entry turns off with a reason in the log, with no crash and no silent off in the other features run. It stops with an error before the patched runs if a needed feature is already off without a patch.
+- `check_update.cmd [exe]` runs `check_update.py`. It uses `scan_test_release.exe --live-data` on the given exe, or the installed game by default, compares with `baseline_live_release.json` and prints 50 lines: one per release optimization plus six separate menu settings that live in another feature's header. Each line says `works`, `works, code moved`, `works, but one part is off: <reason>`, or `OFF: <reason>`. It also prints a summary and whether TimeDateStamp and SizeOfImage are the known build. Exit code 0 when no optimization or part is `OFF` (a `works, but one part is off` line still returns 0), 1 when any line is `OFF`, 2 on input or scan errors.
+- Last result (2026-12-22): 44 release / 53 Tracy features match on the current exe and on the shifted exe; 559 of 559 changed positions turned the right feature off in both builds.
+
+Still not covered:
+
+- Shader hashes. They are CRC32 values of the stripped DXBC; a changed shader turns off only the feature that uses it: upscaling `0xB391BE5E` and `0x12301DF1`; final encode for frame generation `0x2AB94508`; replaced shader `0xDC3991AB`; portraits `0x703E1A8A` and `0xA8073CBB`.
+- `texture_unpacking.hpp`: the flag bit `0x200` has no proof. It only selects which texture blocks run on one core.
+- Meaning changes that keep the same instructions cannot be detected.
+
+Saved lists and steps after an update:
+
+- The learned texture list (`renodx-fate-extra-textures.txt`) is tied to the exe build: its header stores TimeDateStamp and SizeOfImage. A list from another build, or the old `v1` file, is dropped and learned again. This happens once after this change.
+- A learned package in `renodx-fate-extra-files.txt` that no longer exists (the package is not found while the loader reports 0 packages in flight) is given up after 30 idle ticks and its line is removed from the saved list.
+- After a game update, run `check_update.cmd` and then look for `unavailable` lines in `ReShade.log`.
 
 ## Summary
 
@@ -149,7 +163,7 @@ The copy cost 3.43 ms per frame in the baseline trace. About 22,000 bones are up
 
 `bone_upload.hpp` hooks the dispatcher `UpdateBoneData_CopyBones`, so every SIMD target is replaced. For each bone up to `count`, the hook loads the four matrix rows with `_mm_loadu_ps`, transposes with `_MM_TRANSPOSE4_PS`, and writes the first three rows with three `_mm_storeu_ps` calls in ascending address order. It uses no masked stores and never reads the destination. For `count <= 0` it writes nothing.
 
-The hook is resolved from a unique call site in `UpdateBoneData` (the dispatcher bytes are not unique), and the resolved target must be inside `.text` and start with the expected function prologue.
+The dispatcher is resolved from the call at `UpdateBoneData + 0x11`, and the copy function is resolved from the call at dispatcher `+0x8C`. Before installation, `ByteCheck` lists prove the dispatcher prologue and the copy function's instructions and fields (bone map lookup, matrix stride, row load and store offsets). A mismatch logs one warning and turns Fast Bone Upload off.
 
 **Why it is safe**
 
@@ -159,7 +173,7 @@ The writes cover the same 12 floats per bone as the original, in the same order 
 
 - The option is off: the original dispatcher runs through the trampoline.
 - The device is not D3D12: nothing is installed and the setting stays hidden.
-- The call-site pattern or target check fails: one warning, no hook, the game runs the original function.
+- The call-site pattern, resolved call targets, dispatcher bytes or copy function field checks fail: one warning, no hook, the game runs the original function.
 - Detour installation throws: one error, the hook state is cleared.
 
 **Measured effect**
@@ -203,7 +217,8 @@ The tidy-up wait skip is part of the same option. An earlier version used four s
 
 - Targets are only released through the game's own wait function, after the fence that protects the transitions naming them is complete.
 - If the ring is full, or if the original path leaves a null pool fence with pending slots, the hook falls back to the original blocking wait. Other callers of `WaitForTransitionFence`, such as pool shutdown and release, see the hook drain all pending slots before running the original.
-- The tidy-up skip leaves the fence and targets in place instead of freeing them early. Elements freed directly by the tidy-up release their textures through the game's pending delete list, which keeps them for more than three further flushes, so in-flight transitions remain valid. If the tidy-up call site or its target does not match, one warning is logged and the two main hooks still install with tidy-up waiting unchanged.
+- The tidy-up skip leaves the fence and targets in place instead of freeing them early. Elements freed directly by the tidy-up release their textures through the game's pending delete list, which keeps them for more than three further flushes, so in-flight transitions remain valid. If the tidy-up call site or its resolved call target does not match, one warning is logged and the two main hooks still install with tidy-up waiting unchanged.
+- Before installation, `ByteCheck` lists prove the pool fields read in `WaitForTransitionFence`, the fence field in `TransitionTargetsWritable`, the event reference count and complete-bit test in the function called at `WaitForTransitionFence + 0x1D`, and that the calls at `TransitionTargetsWritable + 0x2D` and the tidy-up call site resolve to `WaitForTransitionFence`.
 - On `destroy_device`, the hooks are removed and the ring is reset. The pool's own shutdown has already drained through the hook. No game targets are touched after removal.
 - The fence test is the game's own bit test, read with an atomic acquire load.
 
@@ -212,8 +227,8 @@ The tidy-up wait skip is part of the same option. An earlier version used four s
 - Option off: pending slots from before the toggle are still drained, no new deferral happens, and the original functions run.
 - The pool fence is null or already complete: the original path runs without deferral.
 - The ring is full: the original path runs and waits.
-- The pool or wait pattern is missing or does not resolve: one warning, no hooks, original behaviour.
-- The tidy-up pattern is missing or does not resolve to `WaitForTransitionFence`: one warning, the two main hooks still install, and tidy-up waits are not skipped.
+- The pool or wait pattern is missing, or a field or call check fails: one warning, no hooks, original behaviour.
+- The tidy-up pattern is missing or its resolved call target is not `WaitForTransitionFence`: one warning, the two main hooks still install, and tidy-up waits are not skipped.
 - A non-D3D12 device or a failed detour install: nothing is installed.
 
 **Measured effect**
@@ -252,14 +267,15 @@ The later part adds cached bounding spheres for one job. The job function is hoo
 - The cache exists only for one job invocation. A fresh cache is built each job, and a changed elements pointer or count refills the node.
 - The callback can in theory run a nested walk and grow the vectors. The code indexes into the vectors on each use and does not hold references across a callback.
 - The job can run on any pool thread or inline on the render thread. The active cache pointer is `thread_local`, and the cache object is local to the hook.
-- If the job function cannot be resolved, one warning is logged, the walk hook still installs without cached spheres, and the walk still behaves as today. If the walk target or callback is missing, nothing is installed.
+- Before installation, `ByteCheck` lists prove the walk's fields and the two sphere constants (0.5 and 1.0625, read with `ResolveRelative`), the calls at walk `+0x122` to the callback and `+0x281` back to the walk resolve to the found functions, and the walk is reached from the call at `+0x15`. A mismatch logs one warning and turns Fast Light Interactions off.
+- If the job function check fails, one warning is logged, the walk hook still installs without cached spheres, and the walk still behaves as today.
 
 **When it steps aside**
 
 - Option off: the original job runs without a cache, and the walk calls the original.
 - No active cache (other callers of the walk): `FastWalk` still uses the faster register path but reads each sphere directly.
 - A node's elements pointer or count changes: the node is refilled.
-- The walk call-site pattern, its target check, or the callback pattern fails: one warning, no hooks, original walk.
+- The walk call-site pattern, its target check, a walk field check, the walk calls or the callback pattern fails: one warning, no hooks, original walk.
 - The job pattern check fails: one warning, the walk hook installs without cached spheres.
 - A non-D3D12 device or a failed detour install: nothing is installed.
 
@@ -310,7 +326,7 @@ The `FillUniformBuffer` hook:
    - the vector count at `expression_set + 0x08` and the scalar count at `expression_set + 0x18` are non-negative and at most 4096, and `vector_count * 16 + scalar_count * 4` is greater than 0 and at most `size`; the scalar table count at `+0x28` and vector table count at `+0x38` equal the dependency counts; the record has dependencies whose expression counts equal the live ones.
    - the proxy has state, `other` is not set, and the pending list is not empty.
    - the record's last fill tick is at least the proxy's `cleared_tick`, so a change consumed by another cache of the same proxy is not missed.
-   - the proxy's vtable equals `module_base + 0x5222C40`, the material instance vtable. If the module base is unavailable, reuse is refused.
+   - result reuse is available and the proxy's vtable equals the material instance vtable found and proven at scan time. If result reuse is not available, reuse is refused.
    - the parent chain has no change newer than the record's last fill tick. Starting at `proxy + 0x90`, walk while the vtable is the material instance vtable, up to 16 steps. Check the last parent's tick even when its vtable differs, and stop at a null parent. More than 16 non-null steps refuses reuse.
    - the dirty set (`always` plus every expression reached from every table entry equal to each pending parameter; matching does not stop at the first equal entry) is not every expression. Table pointers are decoded from `+0x20` and `+0x30` with the encoded-pointer rule (bit 0 set means relative to the field address, otherwise a direct pointer); entries are compared by `name_index` first, then the four real `ParameterInfo` fields (`name_index`, `name_number`, `layer_index`, `association`; the unused field is ignored). The dirty bitset is reused thread-local storage.
 
@@ -322,7 +338,7 @@ The `FillUniformBuffer` hook:
 **Why it is safe**
 
 - Only the expression evaluation is replaced. Texture lookups, uniform upload, padding and all bookkeeping still run in the game's own code. Updates are never skipped as a whole, because the 8 changed results in the texture pointer part showed that skipping the full update is unsafe.
-- Each expression's parameter dependencies come from its fixed program bytes. Any texture value, unknown opcode, truncated operand, out-of-range table index or out-of-range program is marked always evaluated, and every dirty expression runs the original. Only expressions whose parameters did not change are copied from the previous buffer.
+- Each expression's parameter dependencies come from the captured program bytes. Any texture value, unknown opcode, truncated operand, out-of-range table index or out-of-range program is marked always evaluated, and every dirty expression runs the original. Only expressions whose parameters did not change are copied from the previous buffer.
 - The dependency source must match the live header arrays and program bytes, the counts must match, no parent material may have changed since the last fill, the virtual texture layout must be the simple numeric-first one, the proxy must be a material instance, and a change consumed by another cache forces that cache to refill before reusing.
 - The padding check, the exact expression-call count check and the every-16th full comparison in Tracy verify that the reused result produced the same buffer as the original. On any mismatch the hook zeroes the buffer and reruns the original without replay; the Tracy check copies the correct bytes into the live buffer.
 - Zeroing the scratch buffer first makes unwritten padding deterministic for comparison.
@@ -334,7 +350,9 @@ The `FillUniformBuffer` hook:
 - Any reuse condition fails: record missing, wrong size, pointer difference, nonzero virtual texture counts, non-material-instance vtable, empty or `other` proxy state, missing or mismatched dependencies, counts or program bytes outside the limits, a changed parent, a change consumed by another cache, or every expression dirty: the original runs once.
 - Replay fails, consumes the wrong number of calls, or padding differs: zero the buffer and call the original once more without replay.
 - A Tracy check finds a difference: counts it, copies the original bytes into the buffer and logs the expression and pending parameter name indices (at most 10 logs per session).
-- Any of the five patterns is missing, or the two `FillUniformBuffer` call sites at `+0x2ED` and `+0x38F` do not resolve to `EvaluateExpression`: one warning, none of the five hooks installs.
+- Before installation, `ByteCheck` lists prove the setter, fill and expression fields, the opcode handler table entries at the checked handlers, the `FillUniformBuffer` calls at `+0x2ED` and `+0x38F` resolve to `EvaluateExpression`, and the call at `UpdateDeferredCachedUniformExpressions + 0x1C3` resolves to `EvaluateUniformExpressions`.
+- The result reuse vtable is resolved with `ResolveRelative`; its parent getter slot `+0x40`, parameter-info slot `+0x60` and the `EvaluateExpression` slot `+0x60` call are checked. If that check fails, one warning says Result Reuse is unavailable and the five hooks still install without reuse.
+- Any required pattern is missing, a field/call check fails, or either `FillUniformBuffer` call does not resolve to `EvaluateExpression`: one warning, none of the five hooks installs.
 - A failed detour install logs an error and clears all hook targets. On `destroy_device`, the hooks are removed and records are cleared because parameter changes while the hooks were absent were not recorded.
 - Maps are cleared when either proxy or cache map exceeds 8192 entries or the dependency map exceeds 4096 entries.
 
@@ -348,7 +366,7 @@ The `FillUniformBuffer` hook:
 
 - File: `src/games/fate-extra/material_updates.hpp`
 - Main functions: `BuildDependencies`, `FindOrBuildDependencies`, `DecideFillLocked`, `HookSetScalar`, `HookSetVector`, `HookInvalidate`, `HookFillUniformBuffer`, `HookEvaluateExpression`, `HookUpdateDeferred`, `EvaluatePreparedFill`, `OnInitDevice`, `OnDestroyDevice`
-- Target RVAs: `0x3734FD0` (`FillUniformBuffer`), `0x3732140` (`EvaluateExpression`), `0x3724180` (`UpdateDeferredCachedUniformExpressions`); material instance vtable offset `0x5222C40` from the module base. The RVAs of the other three hooked functions were not recorded in the design notes; they are found by unique patterns.
+- Target RVAs (reference): `0x3734FD0` (`FillUniformBuffer`), `0x3732140` (`EvaluateExpression`), `0x3724180` (`UpdateDeferredCachedUniformExpressions`); the material instance vtable is resolved from its pattern. The RVAs of the other three hooked functions were not recorded in the design notes; they are found by unique patterns.
 - Setting: label `Fast Material Updates`, key `FastMaterialUpdates`
 
 ### Parallel Material Updates
@@ -374,7 +392,7 @@ When both Fast Material Updates and Parallel Material Updates are on, `HookUpdat
 
 Prepared storage is owned by the render thread in flat reusable arrays: one array of fill descriptors, one byte array and one bit array. There is no allocation per material in the prepared path. The virtual material call happens outside the records lock and the records lock is never held while running game code.
 
-With Fast Material Updates off or Parallel Material Updates off, the hook calls only the original. If any parallel pattern or operand check fails, one warning is logged and the existing Fast Material Updates hooks install and work without this part.
+With Fast Material Updates off or Parallel Material Updates off, the hook calls only the original. If any parallel pattern, field or operand check fails, one warning is logged and the existing Fast Material Updates hooks install and work without this part.
 
 **Why it is safe**
 
@@ -383,12 +401,12 @@ With Fast Material Updates off or Parallel Material Updates off, the hook calls 
 - The dirty bitset is the same as before for reuse; for a fill that cannot reuse, every expression is dirty, then worker-evaluated bits are cleared. Values that remain dirty are evaluated by the original on the render thread during replay.
 - The replay path, fallback to zeroing and running the original once more, call-count check and Tracy full comparison are the same as Fast Material Updates; the full comparison now also covers fills that used worker results.
 - Prepared fills are matched by cache, expression set, proxy, shader map, uniform buffer and size and consumed once. A prepared fill that the original never consumes leaves its cache record unable to reuse, because its pending changes were already taken.
-- Patterns and operands are checked before installing: the hook pattern, the `ParallelFor` pattern, every operand opcode and resolved target RVA (`0x5D32178`, `0x5D32160`, `0x5D32170`, `0x5D32150`, `0x5D0448C`, `0x6188ECC`, `0x370FB80`), and that `EvaluateUniformExpressions + 0x2F7` calls our `FillUniformBuffer`. A mismatch logs one warning and leaves Fast Material Updates working.
+- Patterns, fields and operands are checked before installing: `ByteCheck` lists for `UpdateDeferredCachedUniformExpressions`, `EvaluateUniformExpressions` and `ParallelFor`; the global operands read with `ResolveRelative` must be aligned, inside the main module, and the allocation-bit, heap-bit and bit-count globals must sit at `material_set + 0x10`, `+0x20` and `+0x28`; and the call at `EvaluateUniformExpressions + 0x2F7` must resolve to `FillUniformBuffer`. A mismatch logs one warning and leaves Fast Material Updates working.
 
 **When it steps aside**
 
 - Fast Material Updates off or Parallel Material Updates off: calls only the original.
-- Parallel pattern or operand check fails: one warning, no parallel hook installed, Fast Material Updates still works.
+- Parallel pattern, field or operand check fails: one warning, no parallel hook installed, Fast Material Updates still works.
 - Mask has not exactly one bit, level out of range, or no sparse set elements: calls only the original.
 - Null proxy/material/shader map/expression set, skipped virtual-texture set, non-positive size, or invalid expression metadata: that fill is not prepared or falls back to the original path.
 - Fewer than 2048 worker values: workers are skipped; prepared reuse decisions are still used.
@@ -406,7 +424,7 @@ With Fast Material Updates off or Parallel Material Updates off, the hook calls 
 
 - File: `src/games/fate-extra/material_updates.hpp`
 - Main functions: `DecideFillLocked`, `EvaluatePreparedFill`, `HookFillUniformBuffer`, `HookUpdateDeferred`, `OnInitDevice`, `OnDestroyDevice`
-- Target RVAs: `0x3724180` (`UpdateDeferredCachedUniformExpressions`, hooked), `0x370FB80` (`EvaluateUniformExpressions`, operand and `+0x2F7` call check), `0xA5C340` (`ParallelFor`, called only, not hooked), `0x3734FD0` (`FillUniformBuffer`), `0x3732140` (`EvaluateExpression`); operand globals `0x5D32178`, `0x5D32160`, `0x5D32170`, `0x5D32150`, `0x5D0448C`, `0x6188ECC`
+- Target RVAs (reference): `0x3724180` (`UpdateDeferredCachedUniformExpressions`, hooked), `0x370FB80` (`EvaluateUniformExpressions`, operand and `+0x2F7` call check), `0xA5C340` (`ParallelFor`, called only, not hooked), `0x3734FD0` (`FillUniformBuffer`), `0x3732140` (`EvaluateExpression`); the operand globals are read from the instructions with `ResolveRelative`
 - Setting: label `Parallel Material Updates`, key `ParallelMaterialUpdates`
 
 ### Keep Atlas Room
@@ -426,14 +444,14 @@ The engine already supports a texture larger than its contents (`r.DistanceField
 - With the option off, the create hook passes every argument unchanged.
 - The larger depth is only applied to the atlas texture created while `UpdateAllocations` is running, is capped by the layout's largest depth, and is never smaller than the requested size.
 - The engine's own comparison uses the texture's own size, and its upload region uses the layout size, so the spare layers are not uploaded or filled.
-- If either pattern is missing, one warning is logged and the feature is unavailable; no hook is installed.
+- Before installation, `ByteCheck` proves the atlas layout pointer and largest-depth fields read in `UpdateAllocations`. If either pattern is missing or that field check fails, one warning is logged and the feature is unavailable; no hook is installed.
 
 **When it steps aside**
 
 - Option off: all arguments pass through unchanged.
 - Not inside `UpdateAllocations`: all arguments pass through unchanged.
 - Layout largest depth is not larger than the requested size: passes the requested size.
-- Pattern missing: one warning, feature unavailable.
+- Pattern missing or field check mismatch: one warning, feature unavailable.
 - Non-D3D12 device or failed detour install: nothing is installed.
 
 **Measured effect**
@@ -465,15 +483,16 @@ In Tracy builds, a `Size object list` zone surrounds the resize with the text `<
 **Why it is safe**
 
 - The hook changes capacity only, never contents or count, and calls the original with all arguments unchanged. The engine's reserve already uses one entry per object; the hook reserves the extra entries instanced meshes write before the add loop fills the arrays, once per update.
-- The reserve runs only on the first call of the add loop, skips entries <= 0 and products above 16M elements, and only grows capacity. All pattern and operand checks pass before installation: the call opcodes are `0xE8`, the targets are inside `.text`, and the entries address is inside the main module.
-- If a pattern is missing, one warning is logged and the feature is unavailable; no hook is installed.
+- The reserve runs only on the first call of the add loop, skips entries <= 0 and products above 16M elements, and only grows capacity.
+- Before installation, `ByteCheck` lists prove the fill, reserve and instanced-mesh fields (scene data, pending add and update counts, object proxy and render data offsets, object list fields, element sizes), the calls at reserve `+0x31` and `+0x48` resolve to the two resize functions, the call at `+0x141` resolves to the fill function, and the entries-per-object global is resolved with `ResolveRelative`.
+- If a pattern is missing or a field or call check fails, one warning is logged and the feature is unavailable; no hook is installed.
 
 **When it steps aside**
 
 - Option off, `is_add` false, `scene`, `object`, `indices` or `data` null, scene data or adds pointer null, no pending adds, or not the first call of the add loop (`adds[0] != object`): all arguments pass through unchanged.
 - Entries per object <= 0 or the product exceeds 16M elements: all arguments pass through unchanged.
 - Wanted capacity is not larger than the current capacity: no resize; the original runs unchanged.
-- Pattern or operand check fails: one warning, feature unavailable.
+- Pattern, field or call check fails: one warning, feature unavailable.
 - Non-D3D12 device or failed detour install: nothing is installed. Device destroy removes the hooks.
 
 **Measured effect**
@@ -499,7 +518,7 @@ When a character appears, the game makes a new material instance for each materi
 
 Info layout is 16 bytes: name index int32 at `+0`, name number int32 at `+4`, association uint8 at `+8`, padding at `+9..+0xB`, layer index int32 at `+0xC`. Association 2 is global. Entries are 0x24 bytes for scalar (`+0xE8`, value 4 bytes at `+0x10`), 0x30 for vector (`+0xF8`, value 16 bytes), and 0x28 for texture (`+0x108`, value 8 bytes); each entry is info, value, then 16 zero bytes. An array is data pointer `+0`, count int32 `+8`, capacity int32 `+0xC`. The base material's value arrays are at `+0x378`, `+0x388` and `+0x398`; protecting the instance chain uses the parent pointer at `+0xD8`. Parameter tables are at base material `+0x288 + type * 0x30` and instance layer table `+0x190 + type * 0x30`; each table has a sorted uint64 hash array (pointer `+0`, count `+8`) and info array (pointer `+0x10`, count `+0x18`). Fonts are type 3 and runtime virtual textures type 4.
 
-The option-off, null-source and source-equals-destination cases run the original. Before changing anything, the hook checks the four material instance vtables (`module base + 0x4F15E60`, `+ 0x5221D40`, `+ 0x5222240`, `+ 0x5222740`) and the base material vtable (`+ 0x5215278`): destination must be an instance; every instance in both chains must use an instance vtable; no chain may exceed 16 levels or contain a null parent; and the destination must not be in the source chain. The destination's layer tables for types 0-4 and the source chain's for types 0-2 must be empty, and the destination base material's tables for types 3 and 4 must be empty. For types 0-2, both base materials' hash, info and value counts must be equal and within 0 to 4096, with no null data pointer at a count above 0, and both tables must be in ascending order by hash, association and layer index. Any failure logs one warning in Tracy builds and runs the original with nothing touched.
+The option-off, null-source and source-equals-destination cases run the original. Before installation, `ByteCheck` lists prove the copy, clear, notify and three resize functions, the instance and base material constructors and their vtable fields, the shared vtable slots, the six getter functions and the parameter table search; the four material instance vtables and the base material vtable are resolved from their constructors with `ResolveRelative`. At run time the hook compares against those stored vtable pointers: destination must be an instance; every instance in both chains must use an instance vtable; no chain may exceed 16 levels or contain a null parent; and the destination must not be in the source chain. The destination's layer tables for types 0-4 and the source chain's for types 0-2 must be empty, and the destination base material's tables for types 3 and 4 must be empty. For types 0-2, both base materials' hash, info and value counts must be equal and within 0 to 4096, with no null data pointer at a count above 0, and both tables must be in ascending order by hash, association and layer index. Any failure logs one warning in Tracy builds and runs the original with nothing touched.
 
 The hook resolves into thread-local reusable scratch. For each type it lists the destination base table entries with association 2 in table order and builds an open-addressing map from `(name index, name number, layer index)` to list position, at least twice the list size; the same key twice sends the copy to the original. It walks the destination table and the source base table side by side: the source position moves forward while its key `(hash, association, layer index)` is smaller than the destination entry's key (hash unsigned, association as an unsigned byte, layer index signed); an equal key gives the source value at that position, and the position does not move on a match, so equal destination keys get the same first source entry. It walks the source chain from source upwards; each own entry with association 2 probes the map once and sets the value pointer only if the position is unset. The first match in an array wins, then the parent, then the source base material. A null texture in an own entry counts as found. Entries with neither an own entry nor a source base match are left out; the others keep the destination table's order and the written count is the number kept. Chain walking stops when all list positions are set by own entries. It then calls `0x370BE50(dest, 1)`, resizes each non-empty array to the number of kept entries through the game's own scalar (`0x8A4F40`), vector (`0x891DE0`) or texture (`0x891D60`) resize function, writes info, value and the 16 zero bytes, sets the count after the entries, and calls `0x3717230(dest)`.
 
@@ -512,14 +531,14 @@ In Tracy builds, `Copy material values` surrounds the hook and `Check material c
 - Own entries match on name index, name number, layer index and association; the three padding bytes are never compared or used in a key. The same key twice in one type's list falls back to the original. Both base tables are checked in ascending order before anything changes, so the side-by-side walk can stop at the first equal key.
 - The destination arrays are cleared and resized with the game's own functions; each count is set only after all kept entries are written. Scratch is thread-local and retained only for reuse; no pointers survive the call.
 - The Tracy check runs the game's original copy on the same destination and source every eighth fast copy and leaves its result in place, proving equality except for ignored padding and capacity.
-- Targets and vtables are found by a unique byte pattern and call-site checks, and the vtables' checked slots and getter field offsets are verified before installation.
+- Patterns, resolved call targets, constructor vtable pointers, shared vtable slots and getter fields are proven before installation; any mismatch logs one warning and installs nothing.
 - Limits: the fast path requires the destination's layer tables and the source chain's layer tables for types 0-2 to be empty, the destination base material's types 3 and 4 to be empty, and valid, sorted, equal counts in both base materials' tables for types 0-2; otherwise it uses the original.
 
 **When it steps aside**
 
 - Option off, source null, or source equals destination: calls only the original.
 - Chain vtable, null parent, 16-level limit, destination in the source chain, non-empty destination/source layer tables, non-empty destination base types 3/4, invalid base table counts or null count data in either base material, an unsorted base table, or a duplicate key: one log line per reason in Tracy builds and calls only the original.
-- Main module `.text` unavailable, main module unavailable, pattern missing/not unique, any call site byte, bounds or target prefix mismatch, or any vtable slot/getter offset mismatch: one warning, nothing installed.
+- Main module `.text` unavailable, main module unavailable, pattern missing/not unique, a resolved call or constructor check failing, or any vtable slot or getter field check failing: one warning, nothing installed.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook and keeps the scan targets for the next device.
 - A Tracy check mismatch increments the mismatch counter, logs at most 10 times, and the destination then holds the original's result.
 
@@ -535,7 +554,7 @@ In Tracy builds, `Copy material values` surrounds the hook and `Check material c
 
 - File: `src/games/fate-extra/material_copies.hpp`; edits to `options.hpp`, `addon.cpp`, `profiling.hpp`
 - Main functions: `ResolveCopy`, `HookCopyMaterialValues`, `OnInitDevice`, `OnDestroyDevice`
-- Target RVAs: copy `0x370C220`; clear `0x370BE50`; notify `0x3717230`; scalar resize `0x8A4F40`; vector resize `0x891DE0`; texture resize `0x891D60`; hash `0x1C9B2F0` and base search `0x36FAA90` (evidence); instance vtables `0x4F15E60`, `0x5221D40`, `0x5222240`, `0x5222740`; base material vtable `0x5215278`
+- Target RVAs (reference): copy `0x370C220`; clear `0x370BE50`; notify `0x3717230`; scalar resize `0x8A4F40`; vector resize `0x891DE0`; texture resize `0x891D60`; hash `0x1C9B2F0` and base search `0x36FAA90` (evidence); instance vtables `0x4F15E60`, `0x5221D40`, `0x5222240`, `0x5222740` and base material vtable `0x5215278` (resolved from constructors)
 - Setting: label `Fast Material Copies`, key `FastMaterialCopies`
 
 ### Fast Buffer Updates
@@ -625,7 +644,7 @@ The original update is skipped only when the option is on, scene and proxy are n
 - The notification is not proven to have no effect: forward.
 - Fewer than four settled updates: forward and advance or reset the count.
 - Scene or proxy is null: forward without changing state.
-- `UpdateTransform`, `SkeletalTransformChanged` or `RefreshClothTransforms` pattern is missing: one warning, nothing installed. Only `UpdateTransform` is hooked; the other two are compared by address.
+- Before installation, `ByteCheck` lists prove the fields of `UpdateTransform`, the compare function resolved from `UpdateTransform + 0x63`, `SkeletalTransformChanged`, `RefreshClothTransforms`, the transform setter and the mesh object release function; three additional patterns locate the setter, release and scene velocity frame code. If a pattern is missing or a field or call check fails, one warning is logged and nothing installed. Only `UpdateTransform` is hooked; the other two are compared by address.
 - Object map exceeds 65536 entries: cleared.
 - Non-D3D12 device or failed detour install: nothing installed.
 
@@ -663,7 +682,7 @@ For a call to `CreateFeedbackBuffer`, if the option is on, the hair shadow flag 
 - Option off: the original always runs; the record is still updated.
 - Not inside a hair shadow view: the original runs and records.
 - `scene_targets` is null, buffer or UAV is null, no record exists, or buffer or extent differs: the original runs and records.
-- Either pattern is missing: one warning, neither hook installs.
+- Either pattern is missing or the `CreateFeedbackBuffer` or `ComputeDesiredSize` field checks fail: one warning, neither hook installs.
 - Non-D3D12 device, failed install, or device destroy: hooks are not present or are removed and the map is cleared.
 
 **Measured effect**
@@ -720,6 +739,7 @@ The two inner waits, recognized by the return addresses +0x4A and +0x5F, return 
 - Only the stop site's return addresses and the two inner waits can skip work; other callers of all four functions run the original.
 - A full stop happens on the first pass, after any pipeline creation, after 240 skipped passes, whenever no fence is held and the previous pass was not complete, and when there is no RHI thread (null fence). The option off always takes the full-stop path.
 - `pipeline_created` is atomic because pipeline creation can happen on another thread. The held fence is released using the original wait function, never the hooked entry.
+- Before installation, `ByteCheck` proves the `CreateRhiFence` returned-reference field; `ResolveCall` resolves the five stop-site calls and the two inner waits of `FlushPendingDeletes`; the stop-site and transition-function checks tie those targets to `CreateRhiFence`. A mismatch logs one warning and installs nothing.
 
 **When it steps aside**
 
@@ -728,7 +748,7 @@ The two inner waits, recognized by the return addresses +0x4A and +0x5F, return 
 - 240 skipped passes have elapsed: next pass is a full stop.
 - No fence and previous pass not complete: full stop.
 - `render_target_wait` is not installed: this optimization does not install.
-- Stop site pattern, return offsets, target resolution, inner wait checks, `CreateRhiFence` pattern or `.text` bounds fail: one warning, nothing installed.
+- Stop site pattern or resolved calls, FlushPendingDeletes inner wait calls, `CreateRhiFence` field check, transition fence call resolution or `.text` bounds fail: one warning, nothing installed.
 - Failed detour install logs an error and clears all hook targets. On device destroy, the held fence is dropped and the state is reset.
 
 **Measured effect**
@@ -764,6 +784,7 @@ The hooks must be installed at `init_device` because the engine creates its firs
 **Why it is safe**
 
 - Only the pool size field of the exact upload allocator is changed. All identifying fields are checked first; any other allocator only gets the original call.
+- Before installation, `ByteCheck` lists prove the upload allocate, create pool and block start fields, and the call chain resolves `upload_allocate + 0x72` to multi allocate, its `+0x64` to block allocate, `+0xDC` to block inner, `+0x3A` to block start, multi allocate `+0x85` to `CreatePool`, and upload allocate `+0x5B` to `Cleanup` when it is present.
 - The function already runs under the allocator's critical section, so writing the field there uses the existing lock.
 - The original is called once with unchanged arguments and its result is returned. The engine derives allocation layout from the pool size field, so a larger pool only changes how many allocations share one resource.
 - The cleanup hook keeps only a completely free block, so blocks in use are untouched. It holds the allocator's critical section and, for the kept block, the block's critical section in the same order as the original; the original enters both recursively. The lock order and restored `last_used` leave the block list and every block unchanged except for deletions the original already makes.
@@ -773,7 +794,7 @@ The hooks must be installed at `init_device` because the engine creates its firs
 
 - Allocator is null or any of the four identifying fields differs: only the original runs, with unchanged arguments.
 - Option off: future pools are created with 8 MB again; existing 64 MB pools stay in use until the engine frees them or the game restarts. Cleanup calls only the original and keeps no empty block.
-- Create pool pattern missing: one warning, nothing installed. Cleanup pattern missing: one warning, the create pool hook still installs and Large Upload Pool works as before without keeping a block.
+- Upload allocate pattern, call chain or main field check failing: one warning, nothing installed. Cleanup pattern missing or its field check failing: one warning, the create pool hook still installs and Large Upload Pool works as before without keeping a block.
 - Non-D3D12 device or failed detour install: nothing installed.
 - Device destroy removes both hooks. The pool size field left on the allocator is not restored; it is rewritten on the next pool creation.
 
@@ -887,6 +908,7 @@ When pool allocation succeeds, the hook writes the location fields and calls set
 **Why it is safe**
 
 - Only 3D textures created inside the two layer texture creators with exactly the unordered-access flag, sample count 1 and no clear value are pooled. All other textures get the original call unchanged.
+- Before installation, `ByteCheck` proves 12 fields of the allocation function and the calls at `+0x56`, `+0x145`, `+0x194` and `+0x1CA` resolve to reset location, pool allocate, create placed resource and set location resource.
 - The pool placement uses the same allocator, allocation info, location fields and heap release path as the engine's read-only pooled textures. The engine frees these like its other pooled textures (location type 2 with that allocator) after the GPU is done with them.
 - The textures are either filled from initial data or bricks are copied into them before use, and unused bricks are never addressed, so memory that is not zeroed is fine.
 - A pool allocation that is too large falls back to the original without disabling pooling. A failed resource allocation or placement logs one warning and disables the feature until the process exits, while the original still allocates the texture.
@@ -899,7 +921,7 @@ When pool allocation succeeds, the hook writes the location fields and calls set
 - Not inside either layer texture creator, not a 3D texture, flags other than exactly `ALLOW_UNORDERED_ACCESS`, sample count not 1, or a non-null clear value: only the original runs.
 - Pool allocate returns `0xFFFFFFFF`: releases any heap reference, resets alignment to 0 and calls the original without disabling.
 - Resource allocation info returns `UINT64_MAX` or create placed resource fails: one warning, pooling disabled until the process ends, original called.
-- Main module `.text` unavailable, any of the seven patterns missing, non-D3D12 device, or failed detour install: one warning or error, nothing installed.
+- Main module `.text` unavailable, any of the seven patterns missing, a field or call check failing, non-D3D12 device, or failed detour install: one warning or error, nothing installed.
 - Device destroy removes the hooks and needs no cleanup of already placed textures. Pattern targets are kept for the next device.
 
 **Measured effect**
@@ -924,7 +946,7 @@ When pool allocation succeeds, the hook writes the location fields and calls set
 
 **What we do**
 
-`split_object_setup.hpp` finds both functions by unique byte pattern, checks that `worker + 0x61` is `41 C1 E5 06` (groups of 64), that `worker + 0x71` is `41 8D 45 40`, and that the `E8` calls at `ParallelFor + 0x2EE` and `ParallelFor + 0x415` both target the worker, then installs detours for `ParallelFor` and the worker.
+`split_object_setup.hpp` finds both functions by unique byte pattern. Before installation, `ByteCheck` lists prove six fields of the worker (groups of 64, count, group limit, object list and index) and two fields of `ParallelFor`, and `ResolveCall` proves that the calls at `ParallelFor + 0x2EE` and `ParallelFor + 0x415` both resolve to the worker. It then installs detours for `ParallelFor` and the worker.
 
 The work item layout is `void* scene`, `void** objects`, `int32_t count`, `int32_t padding`, 24 bytes, with compile-time checks of its size and offsets. `HookParallelFor` calls the original unchanged unless the option is on, `item` and `item->objects` are non-null, `count > 4`, and `group_count == (count + 63) / 64`. Then `group_size = clamp((count + 7) / 8, 4, 64)`. A group size of 64 uses the original grouping. Otherwise the hook claims the single split slot with an atomic flag, publishes `split_group_size`, then publishes `split_objects = item->objects` with release ordering, and calls the original with `(count + group_size - 1) / group_size` groups, the same item and flags. After the original returns it clears `split_objects` and then the flag. If the claim fails, the original runs with the original group count.
 
@@ -944,7 +966,7 @@ In Tracy builds, `HookParallelFor` has a `Set up objects` zone with text `<count
 - Option off: the original `ParallelFor` runs unchanged with the original group count.
 - Null item or objects, `count <= 4`, or `group_count` not equal to `(count + 63) / 64`: original grouping.
 - Computed group size 64, or another call holds the split slot: original grouping.
-- Main module `.text` unavailable, either pattern missing, either worker byte check failing, or either `E8` call not targeting the worker: one warning, nothing installed.
+- Main module `.text` unavailable, either pattern missing, a worker or `ParallelFor` field check failing, or either call not resolving to the worker: one warning, nothing installed.
 - Non-D3D12 device or failed detour install: nothing installed.
 - Device destroy removes both hooks; pattern targets are kept for the next device.
 
@@ -957,7 +979,7 @@ In Tracy builds, `HookParallelFor` has a `Set up objects` zone with text `<count
 
 - File: `src/games/fate-extra/split_object_setup.hpp`
 - Main functions: `HookParallelFor`, `HookWorker`, `OnInitDevice`, `OnDestroyDevice`
-- Target RVAs: `FPrimitiveSceneInfo::CacheMeshDrawCommands` `0x25316e0`; `ParallelFor` `0x2512e10`; worker `0x2520cc0`; worker checks at `worker + 0x61` and `worker + 0x71`; worker call sites at `ParallelFor + 0x2EE` and `ParallelFor + 0x415`
+- Target RVAs: `FPrimitiveSceneInfo::CacheMeshDrawCommands` `0x25316e0`; `ParallelFor` `0x2512e10`; worker `0x2520cc0`; worker and `ParallelFor` field checks; worker call sites at `ParallelFor + 0x2EE` and `ParallelFor + 0x415`
 - Setting: label `Split Object Setup`, key `SplitObjectSetup`
 
 ### Spread Battle Loading
@@ -968,7 +990,7 @@ At a battle start or area load, the engine does several heavy steps in one game 
 
 **What we do**
 
-`spread_loading.hpp` finds all four functions and four allowed call sites by unique byte patterns, checks that each `E8` call at the given offset targets its function, resolves the three globals in `CaptureSky` from the `83 3D disp32 00` instructions at `+0x1F`, `+0x177` and `+0x1AC` (the recapture-every-frame variable and the two capture list counts), and installs one batch of detours:
+`spread_loading.hpp` finds all four functions and the four allowed call sites by unique byte patterns. Before installation, `ByteCheck` proves the UWorld streaming level list and count in the first engine-tick call, the `HideMap` fields (world level slot, visible bit and streaming level slot), `ResolveCall` resolves each allowed call site to its function, the three globals in `CaptureSky` at `+0x1F`, `+0x177` and `+0x1AC` are resolved with `ResolveRelative` (the recapture-every-frame variable and the two capture list counts), and the flag at `engine_tick_update_maps + 2` resolves inside the image. It installs one batch of detours:
 
 - `WaitForFrame` (`UEngine::UpdateTimeAndHandleMaxTickRate`, RVA `0x3a33120`): calls the original, then stores the thread id and `tick_start = now`, sets `tick_active`, clears `sky_ran` and `sky_waiting`, increments `tick_number` and drops map delay entries not seen for more than 2 ticks. The time is taken after the original returned, so the frame limiter's sleep is not counted as tick time.
 - `CaptureSky` (RVA `0x354ef10`): delays the call (returns without the original) only when the return address is the engine tick call site, a capture list has work (first or second count > 0), the recapture-every-frame variable is 0, the tick is at least 8 ms old and fewer than 3 sky delays have happened. A delay increments the sky delay count and sets `sky_waiting`. Otherwise it remembers both counts, calls the original, resets the sky delay count and sets `sky_ran` when a count went down while work was pending.
@@ -993,7 +1015,7 @@ In Tracy builds, a `Capture sky` zone surrounds the original capture when pendin
 - Not on the game thread that ran `WaitForFrame`, or no tick stored yet: calls only the original.
 - `CaptureSky`: return address not the allowed one, no pending capture work, recapture-every-frame variable not 0, tick under 8 ms, or already 3 sky delays: original runs.
 - `HideMap`: delaying not allowed, return address not the allowed one, null level, bit `0x20` (visible) not set, `world + 0xD0` not null, `world + 0xD8` is this level, tick not heavy and no sky work ran or waits, or level already delayed 4 times: original runs and the level's count is forgotten.
-- Main module `.text` unavailable, any of the eight patterns missing, a call site not targeting its function, or a capture sky check failing: one warning, nothing installed.
+- Main module `.text` unavailable, any of the eight patterns missing, a call-site target or field check failing, or a capture sky global resolving outside the image: one warning, nothing installed.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy removes all four hooks, resets the runtime state and keeps the targets for the next device.
 
 **Measured effect**
@@ -1030,7 +1052,8 @@ In Tracy builds a move sends the message `Lighting part moved first: <level name
 - Ordering the engine's own list uses the engine's loop and streaming states; nothing is refused or retried by the hook. The slot rule stays intact, so a flush cannot end with a part left out.
 - The list is changed only while the lock is lowered, the slot is free and no lighting part is active, so the engine is not walking the list and no part is half added.
 - The move keeps the count and every other relative order; the search is linear and a moved entry can only change the order of later work, never lose a part.
-- Only fixed fields of the list and streaming entries are read and only the pointer list is written, and only when all conditions hold. Option off or any failed condition leaves the list untouched.
+- Only proven fields of the list and streaming entries are read and only the pointer list is written, and only when all conditions hold. Option off or any failed condition leaves the list untouched.
+- Before enabling, `CheckPatterns` checks the `HideMap` and `UpdateLevelStreaming` fields, the streaming level fields, the resolved calls from `RebuildLighting + 0xAF` to the light-volume function and its `+0x7A` to the world traversal, the `UpdateLevelStreaming + 0x9D` call to the streaming-level function, and the lighting world fields. A mismatch logs one warning, sets `available` false, hides the setting and leaves Spread Battle Loading installed.
 - Risk: the lighting part's actors start before the other parts' actors. The order already differs between fate36 and fate38, but scripts depending on it cannot be ruled out from the code.
 
 **When it steps aside**
@@ -1038,7 +1061,7 @@ In Tracy builds a move sends the message `Lighting part moved first: <level name
 - Option off: `HookUpdateMaps` calls only the original, list untouched.
 - Null `world`, slot `world + 0xD0` busy, lock `world + 0xB8` not 0, list null or count below 2, an active lighting part exists (bits 0 and 5 set), no coming lighting part (no entry with current state 4 or 5, target state 3, loaded level with bit 0 set and bit 5 clear), or the coming lighting part is already last: nothing moved, no message.
 - Spread Battle Loading off or off-tick: still called before the original; it does not depend on that option.
-- No pattern scan, detour or device state of its own; if Spread Battle Loading is not installed, `HookUpdateMaps` is not installed and the setting is hidden.
+- No detour or device state of its own; when `available` is false, `MoveLightingPartFirst` returns without changes and the setting is hidden. If Spread Battle Loading is not installed, `HookUpdateMaps` is not installed and the setting is hidden.
 
 **Measured effect**
 
@@ -1062,7 +1085,7 @@ At a battle start where the characters load through the manager's job queue, `UR
 
 **What we do**
 
-`delay_battle_start.hpp` finds `FinishLoad`, `RunJobs`, `AddJob`, `MakeDelegate` and two call sites by unique byte patterns. It checks that the `E8` at the AddJob call-site match `+0x20` targets `AddJob`, the `E8` at `+0x05` of the FinishLoad call site targets `FinishLoad` with allowed return address `match + 0x0A`, and takes `MakeDelegate` from the call at `+0x12` of the AddJob call site after checking its target lies inside `.text`. It installs detours for `RunJobs` and `FinishLoad`.
+`delay_battle_start.hpp` finds `FinishLoad`, `RunJobs`, `AddJob`, `MakeDelegate` and two call sites by unique byte patterns. Before installation, `ByteCheck` proves the `RunJobs` fields (running flag and remaining job count) and the `MakeDelegate` fields (delegate pointer and size); `ResolveCall` resolves the call at the AddJob call site `+0x20` to `AddJob`, the call at the FinishLoad call site `+0x05` to `FinishLoad` with allowed return address `match + 0x0A`, and the call at `+0x12` to `MakeDelegate` inside `.text`. It installs detours for `RunJobs` and `FinishLoad`.
 
 The `RunJobs` hook saves `current_manager`, sets it and the thread id to the current call, runs the original, and restores both, so nested calls restore correctly. The `FinishLoad` hook reads `_ReturnAddress()` directly and delays only when the option is on, the return address is the allowed one, `current_manager` is non-null, the thread id matches, the running flag byte at manager `+0xC8` is 1 and the job count at `+0xB8` is 0 (no other job waits). It zeroes a 16-byte stack delegate and calls `MakeDelegate(delegate, loader, finish_load_address)`. `finish_load_address` is the game address of `FinishLoad`, kept in its own field because the hook trampoline overwrites `state.finish_load`. When the delegate's weak object pointer is non-null, it calls `AddJob(current_manager, loader, delegate)`, which takes over the delegate, sets the float budget at manager `+0xC0` to 0 so the job loop stops after this job, remembers the loader pointer, sends the Tracy message, and returns without calling the original. If the delegate's pointer is null, the original `FinishLoad` runs. The next manager tick refills the budget and runs the delayed job; its return address is not the allowed one, so `FinishLoad` goes straight to the original and clears the remembered loader. At most one delay happens per load. Otherwise the original runs unchanged. All state is game thread only; there are no locks, and fields are accessed with `memcpy`.
 
@@ -1081,7 +1104,7 @@ In Tracy builds, a `Finish character load` zone surrounds every original `Finish
 - Option off: calls only the original.
 - Return address not the allowed one, no active `RunJobs` call, other thread, or manager running flag/count not 1/0: calls only the original.
 - Delegate pointer null: calls the original `FinishLoad`.
-- Main module `.text` unavailable, any of the five patterns missing, or a call-target check failing: one warning, nothing installed.
+- Main module `.text` unavailable, any of the five patterns missing, or a call-target or field check failing: one warning, nothing installed.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy removes both hooks, resets the runtime state and keeps the pattern targets for the next device.
 
 **Measured effect**
@@ -1109,7 +1132,7 @@ The request callers are `HideMap` (`0x17bce7d`, clears bit 0 of `level + 0x1F4` 
 
 **What we do**
 
-`lighting_updates.hpp` finds `RebuildLighting`, `UpdateScene`, `StartBattle` and `SendRenderState` by unique byte patterns and installs detours for them. For Rebuild Only Changed Lighting it also finds `RebuildComponent` and checks that the `E8` at its `+0x24` targets `UpdateScene` (see that section). No HideMap pattern is used. `StartBattle` only increments an atomic `battle_starts` counter and calls the original; the counter is never reset, and Create Textures Early reads it to know when a battle starts.
+`lighting_updates.hpp` finds `RebuildLighting`, `UpdateScene`, `StartBattle` and `SendRenderState` by unique byte patterns and installs detours for them. For Rebuild Only Changed Lighting it also runs the patterns, field checks and resolved call checks described in that section. No HideMap pattern is used. `StartBattle` only increments an atomic `battle_starts` counter and calls the original; the counter is never reset, and Create Textures Early reads it to know when a battle starts.
 
 Every `RebuildLighting` request is held until the frame's render state is sent. When Batch Lighting Updates is on, the hook first reads the lighting state through `ReadLightingState(world)` (`{volumes, active_level, active_data}`): if the world has an entry and the active level or data differs, it sets the entry's `lighting_changed` flag. It then merges the request: with nothing pending, or the same world already pending, `pending_world` is set to the world and the thread id recorded, and the original is not called; the same world already pending sends the message `Lighting rebuild merged`. If another world is pending, this world's rebuild runs immediately through `RunRebuild` and the pending world stays. A pending world is only compared by pointer, never dereferenced; the stored active level and data pointers are also only compared, never dereferenced. With the option off, a pending rebuild of the same world is cleared and sends `Lighting rebuild skipped`, then `RunRebuild` calls the original at once.
 
@@ -1140,7 +1163,7 @@ In Tracy builds, a `Rebuild lighting` zone surrounds the original rebuild in `Ru
 - Drop rule fails (no entry for the world, `mixed` or `lighting_changed` set, or any of volumes, active level, active data differs from the entry): `RunRebuild` runs as before.
 - Nested `RunRebuild` (a batch is already active): only the original runs and the world's entry is erased.
 - `UpdateScene` not matching an active batch: only the original runs.
-- Main module `.text` unavailable or any of the main patterns missing: one warning, nothing installed. If the Rebuild Only Changed Lighting patterns or checks fail, one warning is logged and Batch Lighting Updates still installs as before.
+- Main module `.text` unavailable or any of the main patterns missing: one warning, nothing installed. If the Rebuild Only Changed Lighting patterns, fields or call checks fail, one warning is logged and Batch Lighting Updates still installs as before.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy removes all hooks, resets the runtime state and keeps the pattern targets for the next device.
 
 **Measured effect**
@@ -1169,7 +1192,7 @@ During a batched rebuild, `RebuildLighting` calls a virtual function on every co
 
 **What we do**
 
-`lighting_updates.hpp` adds patterns for `RebuildComponent` (`0x2ecfeb0`, whole-function form, with the `UpdateScene` call at `+0x24`), `CreateProxy` (`0x39a1c70`, `E8` at `+0x73` to `ProxyConstructor` `0x3999050`; `ProxyConstructor +0x36` gives the proxy vtable `0x5286478` and `+0x40` gives the LOD array offset `4C 8D B6 D0 01 00 00`) and the `LightDataLookup` call site (`0x39980d8`, which also proves the field offsets). The old Tracy-only `LightDataLookup` hook, `LIGHT_DATA_LOOKUP_PATTERN`, `LightDataKey`, `LightDataKeyHash`, all `light_data_*` state, the mutex and map, `GetActiveMap` and `last_active_map` are removed. Keeping unchanged components needs a batched rebuild, so that part needs Batch Lighting Updates; the drop rule acts on requests that Batch Lighting Updates held.
+`lighting_updates.hpp` adds patterns for `RebuildComponent` (`0x2ecfeb0`, whole-function form, with the `UpdateScene` call at `+0x24`), `CreateProxy` (`0x39a1c70`, `E8` at `+0x73` to `ProxyConstructor` `0x3999050`; `ProxyConstructor +0x36` gives the proxy vtable `0x5286478` and `+0x40` gives the LOD array offset `4C 8D B6 D0 01 00 00`), the `LightDataLookup` call site (`0x39980d8`) and `ADD_TO_SCENE_PATTERN`. Before installation, `ByteCheck` lists prove the `CreateProxy`, proxy constructor, LOD constructor, rebuild-lighting light-volume and lighting-world fields; `ResolveCall` resolves the `RebuildComponent` call to `UpdateScene`, the `CreateProxy` call to the proxy constructor, the proxy constructor call at `+0x4DC` to the LOD constructor, the `RebuildLighting + 0xAF` call to the light-volume function and its `+0x7A` to the world traversal, and the `LightDataLookup` call site; the proxy vtable is resolved from its constructor with `ResolveRelative`. The `LightDataLookup` call site must lie at the LOD constructor `+0x118`. The old Tracy-only `LightDataLookup` hook, `LIGHT_DATA_LOOKUP_PATTERN`, `LightDataKey`, `LightDataKeyHash`, all `light_data_*` state, the mutex and map, `GetActiveMap` and `last_active_map` are removed. Keeping unchanged components needs a batched rebuild, so that part needs Batch Lighting Updates; the drop rule acts on requests that Batch Lighting Updates held.
 
 `HookRebuildComponent` calls the original unless the option is on, a batch is active, the thread matches, the component's world at `+0xA8` equals `batch_world`, and `LightDataUnchanged` returns true. In that case the component is appended to `state.kept` and the original is skipped. When Remove Hidden Objects Early is on, a component in the active batch with no scene proxy at `+0x4D8` returns before this check without being added to `kept`, independent of this option.
 
@@ -1199,7 +1222,7 @@ In Tracy builds the `Rebuild lighting` zone text is `<n> updates batched, <k> ob
 - Component vtable slot is not `CreateProxy`, proxy is null or has another vtable, `lod_count > 0 && min_lod > 0`, or any LOD light data pointer differs: calls only the original.
 - Light volumes unknown, mixed, or changed at the end of the batch: every kept component is rebuilt through the original before the batch ends.
 - Drop rule fails (no entry, `mixed`, `lighting_changed`, or any of volumes, active level, active data differs): the pending request runs through `RunRebuild` as before.
-- Main module `.text` unavailable or any of the new patterns/checks failing: one warning, Rebuild Only Changed Lighting unavailable, `keep_unchanged_available` false, Batch Lighting Updates still installs. Other `lighting_updates` main patterns failing: the existing warning, nothing installed.
+- Main module `.text` unavailable or any of the new patterns, field or call checks failing: one warning, Rebuild Only Changed Lighting unavailable, `keep_unchanged_available` false, Batch Lighting Updates still installs. Other `lighting_updates` main patterns failing: the existing warning, nothing installed.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook, clears kept objects, the volume map and the thread id, and keeps pattern targets for the next device.
 
 **Measured effect**
@@ -1215,7 +1238,7 @@ In Tracy builds the `Rebuild lighting` zone text is `<n> updates batched, <k> ob
 
 - Files: `src/games/fate-extra/lighting_updates.hpp`; edits to `options.hpp`, `addon.cpp`
 - Main functions: `LightDataUnchanged`, `ReadLightingState`, `SampleLightVolumes`, `HookRebuildLighting`, `HookRebuildComponent`, `HookSendRenderState`, `HookUpdateScene`, `RunRebuild`, `OnInitDevice`, `OnDestroyDevice`
-- Target RVAs: `RebuildComponent` `0x2ecfeb0`; `CreateProxy` `0x39a1c70`; `ProxyConstructor` `0x3999050`; proxy vtable `0x5286478` (displacement at `ProxyConstructor +0x36`); LOD offset bytes at `ProxyConstructor +0x40`; `LightDataLookup` `0x353aed0` (called, not hooked) with call site `0x39980d8`
+- Target RVAs (reference): `RebuildComponent` `0x2ecfeb0`; `CreateProxy` `0x39a1c70`; `ProxyConstructor` `0x3999050`; proxy vtable `0x5286478` (resolved from the displacement at `ProxyConstructor +0x36`); LOD offset bytes at `ProxyConstructor +0x40`; `LightDataLookup` `0x353aed0` (called, not hooked) with call site `0x39980d8`
 - Setting: label `Rebuild Only Changed Lighting`, key `RebuildOnlyChangedLighting`
 
 ### Remove Hidden Objects Early
@@ -1248,7 +1271,7 @@ In Tracy builds, a `Remove hidden objects early` zone surrounds this part with t
 - The game's end-of-tick pass still visits these components and finds the dirty bit cleared, so it does nothing; if a part is shown again in the same tick, the game marks it dirty again.
 - During a batched rebuild, a component with no scene proxy at `+0x4D8` was not drawn; its last `CreateRenderState` made no proxy, and the lighting change does not decide that. Rebuilding it would only add work for an object that is not drawn. Any change that would make it drawable marks it dirty, so the game's end-of-tick pass creates it. The skip does not depend on Rebuild Only Changed Lighting.
 - `lighting_updates::OnInitDevice` is registered before this hook's, so its scan targets exist when this hook installs. `0x17BCD20` is not hooked (`map_part_stats.hpp` hooks it).
-- If a main pattern is missing, one warning is logged and the feature is unavailable; no hook is installed. If the instanced or hierarchical instanced mesh pattern is missing, one warning is logged for that pattern and only that family stays with the game's own end-of-tick pass; the feature still installs.
+- Before installation, `ByteCheck` lists prove the actor list fields in the function reached from `HideActorAndVisibleLevel + 0x5E`, the component TSet fields reached through `spread_loading::state.hide_map_code + 0x1A5` and `+0xED`, the end-of-tick mark fields and the `+0x540` rebuild slot call in the `RebuildLighting` code. It also needs `lighting_updates::state.rebuild_component_code` from Rebuild Only Changed Lighting. If that is empty, a main pattern is missing or a field check fails, one warning is logged and the feature is unavailable; no hook is installed. If the instanced or hierarchical instanced mesh pattern is missing, one warning is logged for that pattern and only that family stays with the game's own end-of-tick pass; the feature still installs.
 
 **When it steps aside**
 
@@ -1256,7 +1279,7 @@ In Tracy builds, a `Remove hidden objects early` zone surrounds this part with t
 - Level null, actors null or count <= 0, or no matching component: returns.
 - Component mark is `0x10` (parallel list) instead of `0x20` (game thread list), no dirty bits, or `+0x540` matches none of the three rebuild overrides (including a family whose pattern was missing): skipped.
 - During a batched rebuild with the option on, a component with no scene proxy at `+0x4D8`: returns without rebuilding and without adding it to `kept`.
-- Main pattern missing: one warning, feature unavailable. Instanced or hierarchical instanced mesh pattern missing: one warning for that pattern, that family stays with the game's end-of-tick pass, and the feature still installs.
+- Main pattern missing, a field check failing or `lighting_updates::state.rebuild_component_code` empty: one warning, feature unavailable. Instanced or hierarchical instanced mesh pattern missing: one warning for that pattern, that family stays with the game's end-of-tick pass, and the feature still installs.
 - Non-D3D12 device or failed detour install: nothing is installed. Device destroy removes the hook.
 
 **Measured effect**
@@ -1279,7 +1302,7 @@ At battle end a full garbage collection runs in one tick of about 63 ms, about 5
 
 **What we do**
 
-`memory_cleanup.hpp` finds `RequestCleanup` (`UEngine::ForceGarbageCollection`) at `0x3a1e3a0`, `ScriptCleanup` at `0x184c530` and the level call site at `0x3a8a115` by unique byte patterns. It checks that the `E9` at `ScriptCleanup + 0x09` and the `E8` at the level call site `+0x12` both target `RequestCleanup`, and sets the allowed return address to the level call site `+ 0x17`. It hooks `RequestCleanup` and `ScriptCleanup`.
+`memory_cleanup.hpp` finds `RequestCleanup` (`UEngine::ForceGarbageCollection`) at `0x3a1e3a0`, `ScriptCleanup` at `0x184c530` and the level call site at `0x3a8a115` by unique byte patterns. `ResolveCall` requires the `E9` at `ScriptCleanup + 0x09` and the `E8` at the level call site `+0x12` both to target `RequestCleanup`, and sets the allowed return address to the level call site `+ 0x17`. A mismatch logs one warning and installs nothing. It hooks `RequestCleanup` and `ScriptCleanup`.
 
 The `ScriptCleanup` hook sets a flag while its original runs and restores the previous value afterwards. The `RequestCleanup` hook calls the original with `full = false` instead of `true` when the option is on, `full` is true, and the call came from `ScriptCleanup` or its return address is the allowed level call-site return address. Everything else, including non-full calls and travel and loading callers, passes `full` unchanged.
 
@@ -1322,7 +1345,7 @@ In fate52 the timed cleanup ran with reason `timer`, 61.1 s after the last one: 
 
 **What we do**
 
-`memory_cleanup.hpp` adds `ConditionalCleanup` at `0x3A15C20` and the interval getter resolved from the `E8` at `cleanup_timer + 0x2A`; the timer pattern must lie at `conditional_cleanup + 0xF2`. `HookConditionalCleanup` off the game thread only calls the original; on the game thread it always calls the original too, after deciding whether to set the delay byte. There it reads elapsed at `+0xA48` and the full flag at `+0xA4C` before the original. It holds only on frames where the timer is due (`elapsed + 1 > interval`), the option is on, a cutscene is active, no cleanup request is pending, the full flag is 0, the interval is positive, the hold has lasted under 180 s and `GlobalMemoryStatusEx` reports at least 2 GB each of available physical and page-file memory. Memory is asked only when all other conditions say hold; a failed query means no hold. On a hold it sets `engine[0xA4D] = 1` and then calls the original. After the original, if elapsed is lower than before, a cleanup ran and the pending request flag is cleared. `HookRequestCleanup` sets the pending request flag for every request on the game thread. After 180 s or too little memory, no new hold starts until the cutscene was inactive once. `cutscene_state.hpp` refreshes `active` once per game tick before the engine tick and also ends it when the cutscene wrapper object is gone. Only frames where the timer is due are delayed; a purge that is already running continues.
+`memory_cleanup.hpp` adds `ConditionalCleanup` at `0x3A15C20` and the interval getter resolved from the `E8` at `cleanup_timer + 0x2A`; the timer pattern must lie at `conditional_cleanup + 0xF2`, and the call at `request_cleanup + 0x10` must resolve to the same interval getter. `HookConditionalCleanup` off the game thread only calls the original; on the game thread it always calls the original too, after deciding whether to set the delay byte. There it reads elapsed at `+0xA48` and the full flag at `+0xA4C` before the original. It holds only on frames where the timer is due (`elapsed + 1 > interval`), the option is on, a cutscene is active, no cleanup request is pending, the full flag is 0, the interval is positive, the hold has lasted under 180 s and `GlobalMemoryStatusEx` reports at least 2 GB each of available physical and page-file memory. Memory is asked only when all other conditions say hold; a failed query means no hold. On a hold it sets `engine[0xA4D] = 1` and then calls the original. After the original, if elapsed is lower than before, a cleanup ran and the pending request flag is cleared. `HookRequestCleanup` sets the pending request flag for every request on the game thread. After 180 s or too little memory, no new hold starts until the cutscene was inactive once. `cutscene_state.hpp` refreshes `active` once per game tick before the engine tick and also ends it when the cutscene wrapper object is gone. Only frames where the timer is due are delayed; a purge that is already running continues.
 
 The option `Hold Memory Cleanup In Cutscenes` in `Performance`, default on, applies live and is visible when `memory_cleanup::state.hold_available` is set. In Tracy builds the hook sends `Memory cleanup held` once at the start of a hold, `Memory cleanup hold ended | <scene end/time/memory/request/option> | <s> s` at its end, and plots `Memory cleanup held` 0 or 1 when it changes. Release builds contain none of this.
 
@@ -1341,7 +1364,8 @@ The option `Hold Memory Cleanup In Cutscenes` in `Performance`, default on, appl
 - Request pending, full flag set, interval 0 or negative, timer not due, hold over 180 s, memory below 2 GB or query failed: no hold this frame.
 - After 180 s or too little memory: no new hold until the cutscene was inactive once.
 - Main module `.text` unavailable, an existing cleanup pattern missing or not unique, or its call checks failing: one warning, Spread Memory Cleanup and Hold Memory Cleanup In Cutscenes unavailable, nothing installed.
-- Conditional cleanup or timer pattern missing or not unique, timer not at `conditional_cleanup + 0xF2`, or the interval getter call target outside `.text`: one warning, `hold_available` false, existing hooks install as before.
+- Conditional cleanup or timer pattern missing or not unique, timer not at `conditional_cleanup + 0xF2`, the interval getter call unresolved, or the calls at `cleanup_timer + 0x2A` and `request_cleanup + 0x10` not resolving to the same function: one warning, `hold_available` false, existing hooks install as before.
+- `cutscene_state.hpp` needs `game_objects::Initialize`; if game objects are unavailable, one warning logs Hold Memory Cleanup In Cutscenes and Slow Event Scripts In Cutscenes unavailable.
 - Non-D3D12 device or failed detour install: error logged, nothing installed, hold state cleared. Device destroy removes the hooks and resets the hold state.
 
 **Measured effect**
@@ -1365,7 +1389,7 @@ After a battle, the game brings its field objects back through a queue at `0x186
 
 **What we do**
 
-`field_objects.hpp` (all builds) owns the return queue hook and its Tracy zone. The hook, pattern, type and state moved out of `slow_work_stats.hpp`, because Detours cannot hook one function twice; `slow_work_stats.hpp` keeps its other statistics. The header finds the 40-byte `RETURN_QUEUE_PATTERN` by unique pattern, resolves `GetSettings` from the `E8` at `+0x12` inside `.text`, and checks that the second `E8` at `+0x2B` targets the same function.
+`field_objects.hpp` (all builds) owns the return queue hook and its Tracy zone. The hook, pattern, type and state moved out of `slow_work_stats.hpp`, because Detours cannot hook one function twice; `slow_work_stats.hpp` keeps its other statistics. The header finds the 40-byte `RETURN_QUEUE_PATTERN` by unique pattern, resolves `GetSettings` with `ResolveCall` at `+0x12`, checks that the call at `+0x2B` resolves to the same function, and `ByteCheck` proves the queue counts, settings limits and zero-limit rule fields.
 
 `HookReturnQueue` calls only the original when `queue` is null or both counts are 0. Otherwise, when `restore_field_objects_one_by_one` is on and `GetSettings` is non-null, it saves both `int32` limits at `settings + 0x1A8` and `+0x1AC`, writes 1 to each that is 0 or greater than 1, calls the original, and writes the saved values back. With both limits at 1 the shared counter gives one object per frame in total, leaving the game's queue, order and object setup unchanged. In Tracy builds the `Restore field objects` zone text is `<removed> done, <left> left` from the counts before and after the original.
 
@@ -1379,7 +1403,7 @@ After a battle, the game brings its field objects back through a queue at `0x186
 **When it steps aside**
 
 - Option off, settings null, queue null, or both counts 0: calls only the original.
-- Main module `.text` unavailable, pattern missing, or either `E8` call not targeting the same function inside `.text`: one warning, nothing installed, setting hidden.
+- Main module `.text` unavailable, pattern missing, a field check failing, or either call not resolving to the same function inside `.text`: one warning, nothing installed, setting hidden.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook and keeps the pattern targets for the next device.
 
 **Measured effect**
@@ -1403,7 +1427,7 @@ At a battle start the render thread creates 18 render targets of 0.25-0.55 ms ea
 
 **What we do**
 
-`early_textures.hpp` installs only when Batch Lighting Updates installed. It finds `FindFreeElementInternal` and `TickPoolElements` by unique byte patterns, checks that a call site to `FindFreeElementInternal` resolves to it, that the search loop pattern starts at `FindFreeElementInternal + 0x100` and that the element release pattern is present, and installs detours for both functions. All state is render thread only, with no locks; the thread id and pool pointer are stored in the `TickPoolElements` hook, and `FindFreeElementInternal` on another thread, on another pool or before the first tick calls only the original.
+`early_textures.hpp` installs only when Batch Lighting Updates installed. It finds `FindFreeElementInternal`, `TickPoolElements`, the call site, search loop and release patterns. Before installation, `ByteCheck` lists prove the `FindTarget` fields, the `TickPoolElements` fields, the element constructor and the AddRef function fields (through the vtable resolved from the element constructor); `ResolveCall` resolves the call site at `+0x0A` to `FindTarget` and the call at `FindTarget + 0x170` to the element constructor; the search loop must lie at `FindFreeElementInternal + 0x100`. It then installs detours for both functions. All state is render thread only, with no locks; the thread id and pool pointer are stored in the `TickPoolElements` hook, and `FindFreeElementInternal` on another thread, on another pool or before the first tick calls only the original.
 
 The `TickPoolElements` hook calls the original, stores the thread id and pool, increments a tick counter and keeps an average frame interval, leaving out intervals over 100 ms. When the `battle_starts` counter from Batch Lighting Updates changes and no window is open, it opens a 60-tick learning window. In `FindFreeElementInternal`, when the option is on and a description is not transient, the hook checks whether a held texture has the same key and the pool has no free element with that key. If so, it removes the held texture from the reserve and releases our reference through the element's release virtual; the original then finds and returns that texture. The hook reads the pool count before and after the original call to see whether a texture was created, and records a demand for each handed-over or created texture: its description, key, size in KB and tick, at most 256 demands, oldest dropped first. Sizes are read from the created element's size virtual and rounded up to KB; textures over 16384 KB are not recorded. The common path allocates nothing, logs nothing and takes no lock.
 
@@ -1411,7 +1435,7 @@ At window end, the demands from 10 ticks before the window opened until then for
 
 When the option is on, no window is open, at least 3 seconds have passed since the last battle start, at least 300 ticks since installation and 10 ticks since the last piece, and the frame interval is at most 1.2 times the average, the hook does at most one piece of work: writes the list file if it changed, or creates one missing texture whose size fits the 65536 KB limit. Creating a texture finds the pool's free elements with that key, adds a temporary reference to each through the element's add-reference virtual so the original cannot return them, calls the original through the detour trampoline with a local 16-byte aligned copy of the description and the static name `EarlyTexture`, releases the temporary references, and checks the result: not null, reference count 2, snapshot 0 and matching key. If the check passes it keeps the returned reference; if not, it releases the element, logs one warning and disables the feature until restart, releasing everything held.
 
-The learned list is stored in `renodx-fate-extra-textures.txt` next to the executable. The first line is `v1`; each entry line holds `wanted`, `missed`, `size_kb`, the description bytes `0x08..0x36` in hex and the FNV-1a 32 hash of the text before it in hex. The file is read once at install; a different first line makes it ignored, lines with a wrong hash or numbers or a description outside the valid ranges are skipped, and the same validation is applied when learning.
+The learned list is stored in `renodx-fate-extra-textures.txt` next to the executable. The first line is `v2 <TimeDateStamp> <SizeOfImage>` in lowercase hex; a list from another exe build, or the old `v1` file, is ignored and learned again. Each entry line holds `wanted`, `missed`, `size_kb`, the description bytes `0x08..0x36` in hex and the FNV-1a 32 hash of the text before it in hex. The file is read once at install; a different header makes it ignored, lines with a wrong hash or numbers or a description outside the valid ranges are skipped, and the same validation is applied when learning.
 
 In Tracy builds, a `Create texture early` zone with text `WxHxD format F, K KB` surrounds the create step, each handover sends the message `Early texture used`, and logs report the battle set summary and the ready fill, at most 20 lines per process.
 
@@ -1428,7 +1452,7 @@ In Tracy builds, a `Create texture early` zone with text `WxHxD format F, K KB` 
 
 - Option off: TickPoolElements releases everything held, clears demands and the window and returns after the original; FindFreeElementInternal calls only the original.
 - Not on the render thread that ran TickPoolElements, another pool, null description, transient flag bit set, or feature disabled: FindFreeElementInternal calls only the original.
-- Main module `.text` unavailable, any of the five patterns missing, or a call-site or offset check failing: one warning, nothing installed.
+- Main module `.text` unavailable, any of the five patterns missing, or a call, field, constructor or AddRef vtable check failing: one warning, nothing installed.
 - Non-D3D12 device, Batch Lighting Updates not installed, or failed detour install: nothing installed. Device destroy removes both hooks, forgets the held pointers without releasing them, resets the runtime state and keeps the learned entries.
 
 **Measured effect**
@@ -1453,7 +1477,7 @@ When the game switches to a new map part, the render thread creates that map's v
 
 **What we do**
 
-`early_light_textures.hpp` finds two functions by unique byte patterns in the main module's `.text` section, once per process on a D3D12 device in `OnInitDevice`: `CreateLater` (`BeginInitResource`, RVA `0x2e93910`, 77 bytes) and `FindLightData` (`0x36e4360`, 42 bytes). There is no detour of its own; both are only called. If either pattern is missing or not unique, one warning is logged and `available` stays false.
+`early_light_textures.hpp` finds `CreateLater` (`BeginInitResource`, RVA `0x2e93910`, 77 bytes), `FindLightData` (`0x36e4360`, 42 bytes), `INIT_RESOURCE_PATTERN`, `ENGINE_TICK_CAPTURE_SKY_PATTERN` and `REBUILD_LIGHTING_PATTERN` by unique byte patterns in the main module's `.text` section, once per process on a D3D12 device in `OnInitDevice`. Before setting `available`, `ResolveCall` resolves the first call in the engine tick pattern and the call at `RebuildLighting + 0xAF`, and `ByteCheck` proves the UWorld streaming level list, count and loaded-level fields in the first call and the light-level fields (registry, build id, volume, in-scene flag and persistent level). The two resolved functions are only called; there is no detour of its own. If any pattern is missing or not unique, or a field or call check fails, one warning is logged and `available` stays false.
 
 Every frame, at the end of `spread_loading::HookUpdateMaps` and only for the viewport draw call site, `OnMapsUpdated(world)` runs, independent of the Spread Battle Loading option and also when that option is off or no tick is active. It returns when the option is off, the feature is unavailable or `world` is null. Otherwise it reads the streaming level array at `world + 0x88` with count `int32` at `world + 0x90` and walks it. For each streaming level it reads the loaded level at `streaming + 0x128` and skips:
 
@@ -1479,7 +1503,7 @@ In Tracy builds a `Create light textures early` zone surrounds only a real `Crea
 
 - Option off, feature unavailable, or null world: no work and no call.
 - Null streaming level, null level, persistent level, null volume, byte at `volume + 8` not 0, no data found in the searched registries (the part's own first, then all loaded streaming levels), or every found data already created (`data + 8 != -1`): that map is skipped.
-- Main module `.text` unavailable, either pattern missing or not unique: one warning, `available` stays false, setting hidden. No detour is installed to remove.
+- Main module `.text` unavailable, a required pattern missing or not unique, or a field or call check failing: one warning, `available` stays false, setting hidden. No detour is installed to remove.
 - Non-D3D12 device: the scan does not run and nothing happens. If Spread Battle Loading is not installed, `HookUpdateMaps` is not installed and the option is hidden.
 - Limits: textures are also created for hidden loaded maps that are never shown (video memory use outside battles is unknown). If a lighting scenario level is active, the game uses another registry and the early textures are only unused. The moved work costs about 2.5 ms of render thread per map part, over the frames while the map waits. The registry list is recollected each frame while at least one hidden part exists.
 
@@ -1505,17 +1529,17 @@ The engine setting `r.Streaming.MaxTempMemoryAllowed` limits how many MB of text
 
 **What we do**
 
-`texture_loading.hpp` finds the setting pointer with the unique pattern at `0x39F6647` through `console_variable::Scan`. The displacement at match `+15` resolves to the pointer at `0x619A4C8`. At device init it only finds the setting and marks it installed. On every game tick, right after the game's tick, it checks both values. A value above 20 is lowered to 20 and the old value is remembered for that slot; a value of 20 or less stays. This is a fixed cap: a value above 20 from the ini or a console command no longer wins, while one at or below 20 does. At device destroy, each slot that was lowered and still holds 20 gets the remembered value back. There is no toggle and no setting. If the pattern is missing, it logs one warning and changes nothing. In Tracy builds, lowering a value sends one message: `Texture loading limit lowered: <old> -> 20 (<game thread|render thread>)`.
+`texture_loading.hpp` finds the setting pointer with the unique pattern at `0x39F6647` through `console_variable::Scan` (the displacement at match `+15` resolves with `ResolveRelative`). Before using it, `ByteCheck` proves the cvar values array load and the streaming limit store at match `+0x61` and `+0x64` relative to `match - 0x37`. At device init it finds the setting, checks the fields and marks it installed. On every game tick, right after the game's tick, it checks both values. A value above 20 is lowered to 20 and the old value is remembered for that slot; a value of 20 or less stays. This is a fixed cap: a value above 20 from the ini or a console command no longer wins, while one at or below 20 does. At device destroy, each slot that was lowered and still holds 20 gets the remembered value back. There is no toggle and no setting. If the pattern is missing, the cvar field check fails, or a scanned value is outside 0 to 65536, one warning is logged and nothing changes. In Tracy builds, lowering a value sends one message: `Texture loading limit lowered: <old> -> 20 (<game thread|render thread>)`.
 
 **Why it is safe**
 
 - It only writes the game's own setting, and only when a value is above 20.
 - A value of 20 or less is left alone. A value changed to anything other than 20 stays at the value the game or user set. At device destroy, only slots still at 20 are restored to the last value the game set above the cap.
-- The pattern must be unique, the target must be inside the main module and the pointer non-null; a mismatch logs one warning and changes nothing.
+- The pattern must be unique, its cvar field check must pass, the target must be inside the main module and the pointer non-null; a mismatch logs one warning and changes nothing.
 
 **When it steps aside**
 
-- Pattern missing, main module unavailable, target outside the main module, null data pointer, or values outside 0 to 65536: one warning, nothing changed.
+- Pattern missing, cvar field check mismatch, main module unavailable, target outside the main module, null data pointer, or values outside 0 to 65536: one warning, nothing changed.
 - Value of 20 or less: left unchanged.
 - Non-D3D12 device: nothing installed.
 - Device destroy: lowered values still holding 20 are restored to the last value the game set.
@@ -1541,7 +1565,7 @@ The engine setting `r.Streaming.MaxTempMemoryAllowed` limits how many MB of text
 
 **What we do**
 
-`video_memory.hpp` holds the adapter lookup moved unchanged out of `early_files.hpp`; both `early_files` and `render_texture_pool` use `FindAdapter`. `render_texture_pool.hpp` gets the unhooked start address of `TickPoolElements` once at scan time through `SetTarget`, before the detour replaces `state.tick_pool`. It checks the bytes at `+0x8e` and that the RIP-relative target lies inside the main module; on a mismatch it logs one warning. The target is the address of the function static pointer, which is null until the first `TickPoolElements` call, so the pointer is read in `BeforeTick`, not in `SetTarget`.
+`video_memory.hpp` holds the adapter lookup moved unchanged out of `early_files.hpp`; both `early_files` and `render_texture_pool` use `FindAdapter`. `render_texture_pool.hpp` gets the unhooked start address of `TickPoolElements` once at scan time through `SetTarget`, before the detour replaces `state.tick_pool`. It checks `ByteCheck` lists for the pool limit data load, pool element fields and the ComputeMemorySize slot call, and resolves the RIP-relative target of the limit pointer with `ResolveRelative`; on a mismatch it logs one warning and the feature is unavailable. The target is the address of the function static pointer, which is null until the first `TickPoolElements` call, so the pointer is read in `BeforeTick`, not in `SetTarget`.
 
 `BeforeTick` runs at the start of `HookTickPool`, before the original and independent of Create Textures Early and its disabled flag. On the first non-null pointer it adopts it as a `console_variable::Variable` and checks that the render-thread value is 0 to 2000, logging one warning and becoming unavailable otherwise. It remembers that value as the original. Whenever the current render-thread value is neither the original nor the value we wrote last, it takes the current value as the new original.
 
@@ -1555,16 +1579,16 @@ In Tracy builds the Performance setting `Test Video Memory` (Off, 8 GB, 6 GB) ma
 
 - It only changes the render-thread value of the engine's own `r.RenderTargetPoolMin` setting, within 0 to 2000 MB, the same value the engine reads. The game's cleanup still enforces the limit, and the original value is restored when the option is off, memory is low or the device is destroyed.
 - A value changed by the game or a user is taken as the new original instead of being overwritten blindly.
-- The target instruction, RIP-relative target and main module bounds are checked; a mismatch or an out-of-range value logs one warning, writes nothing and hides the setting.
+- The target instruction, field checks, RIP-relative target and main module bounds are checked; a mismatch or an out-of-range value logs one warning, writes nothing and hides the setting.
 - With the option off, before the first `TickPoolElements` call or when memory is low or unknown, the game runs with its own limit. The 512/1024 MB hysteresis stops the limit flipping around the threshold; turning off restores the original limit, so it cannot flip by itself.
 - The extra retained textures are bounded by the limit, which is the highest use since the last restore plus 384 MB (at most 2000 MB), so up to 384 MB more video memory than at that peak; after use falls the pool can keep more than 384 MB above the current use until the original limit is restored. A drop in use does not free textures that were about to be reused; turning the option off, low video memory or device destroy resets the highest limit.
 
 **When it steps aside**
 
 - Option off or memory low: restores the original render-thread value every tick and returns without summing the pool. Low when free video memory is below 512 MB, cleared only above 1024 MB; no adapter, failed query or budget 0 counts as low, with one warning.
-- Target check mismatch, missing module, pointer still null, or render-thread value outside 0 to 2000: one warning for a mismatch or bad value, nothing written, setting hidden. Before the first non-null pointer `BeforeTick` returns immediately.
+- Target field check mismatch, missing module, pointer still null, or render-thread value outside 0 to 2000: one warning for a mismatch or bad value, nothing written, setting hidden. Before the first non-null pointer `BeforeTick` returns immediately.
 - Game or user changes the limit: the current value becomes the new original and is restored when the option is off.
-- Non-D3D12 device, main module `.text` unavailable, or a missing pattern in `early_textures`: the hook does not install, so `BeforeTick` never runs and the setting is hidden.
+- Non-D3D12 device, main module `.text` unavailable, a missing pattern in `early_textures`, or a `TickPoolElements` field or RIP-target check in `SetTarget` failing: the hook does not install, so `BeforeTick` never runs and the setting is hidden.
 - Device destroy: restores the console variable, releases the adapter, clears the runtime state and keeps the target for the next device.
 
 **Measured effect**
@@ -1590,7 +1614,7 @@ Texture streaming tasks at RVA `0x21dca40` create 4 MB upload pages on worker th
 
 **What we do**
 
-`upload_pages.hpp` does not install a function hook. It finds a unique byte pattern in the main module's `.text` section and decodes the RIP-relative `mov` displacement to the setting address. At scan time it checks that the address is 4-byte aligned, that all 4 bytes lie inside the main module image, and that the value is 0 to 64. It keeps the original value and the target for the next device.
+`upload_pages.hpp` does not install a function hook. It finds a unique byte pattern in the main module's `.text` section and resolves the RIP-relative `mov` displacement to the setting address with `ResolveRelative`. At scan time it checks that the address is 4-byte aligned, that all 4 bytes lie inside the main module image, and that the value is 0 to 64. It keeps the original value and the target for the next device.
 
 `ApplySetting` writes the wanted value with `std::atomic_ref<int32_t>` relaxed only when it differs from the current value: `max(original, 16)` when the option is on, the original value when it is off. It runs once at install and once per present on the owning device through the addon's `OnPresent` handler. On `destroy_device`, the original value is restored.
 
@@ -1637,13 +1661,14 @@ When a pop-up, notification or menu appears for the first time, the game loads i
 
 Learning: the `LoadPackage` hook always forwards and returns the original result. For outermost calls on the game thread that took at least 0.3 ms, returned a non-null package whose name starts with `/Game/` and whose package flags at `+0x50` do not contain `0x20000` (contains a map), it records the package name cut at the first `.`, at most 500 unique names, roots the package with `Keep` and queues it. The `ReadFile` hook records every successful read of a path ending in `.ufont`, `.ttf` or `.otf` with flags 0. Both lists are stored as `file <package>` and `font <path>` lines in `renodx-fate-extra-files.txt` next to the game executable, appended from `OnGameTick`, and read once at install.
 
-Work per tick, only when the option is on, the previous tick took at most 18 ms, and 5 seconds have passed after the first tick: one package in flight at most, learned packages first, then packages whose class is one of `WidgetBlueprintGeneratedClass`, `WidgetBlueprint`, `BlueprintGeneratedClass` or `Blueprint` from a recursive asset registry query of `/Game/Record/UI/UMG` and `/Game/Record/Event/Blueprint/Task` (unique, at most 1500; the result array is used once and deliberately not freed). Folder packages are ordered first everything from `/Game/Record/Event/Blueprint/Task`, then packages under `/Game/Record/UI/UMG/Common/`, then the rest, keeping the existing order within each part; event tasks and common windows are the pop-ups. An asset already present in memory without the flags `0x400`, `0x1000` or `0x2000` is rooted without loading (up to 8 such per tick). Otherwise a package is requested through `RequestLoad` with an empty delegate when the engine's loader reports no package in flight; when `Find` finds the package and the loader percent is negative the asset is rooted. A load is given up after 600 ticks. Before rooting, the package flags are checked again so nothing from a map package is kept. The asset name uses the package's last path part (`<package>.X_C`, then `<package>.X`). Memory limit: private process memory (`GetProcessMemoryInfo`) is measured right before each `RequestLoad` and again when that package finishes; when the engine's loader reports no packages in flight at that moment, the increase (at least zero) is added to `early_load_bytes`, and otherwise the sample is ignored because the game is loading too. One package adds at most 32 MB because the sample covers the whole process, so the game's own allocations in the same moment must not use up the limit. Requesting stops for the rest of the process once `early_load_bytes` passes 1024 MB, and pauses while available physical memory (`GlobalMemoryStatusEx`) is below 4 GB, checked before each request and retried on later ticks. It also pauses when video memory usage is above 75% of the budget: at early work start the hook gets the game's D3D12 adapter through the device's adapter LUID (`ID3D12Device::GetAdapterLuid`, `CreateDXGIFactory1` looked up from the already loaded dxgi.dll as in `presentation.hpp`, adapter enumeration and `QueryInterface` for `IDXGIAdapter3`), holds it in a `ComPtr` for the device lifetime and releases it on device destroy. Before each `RequestLoad` it calls `QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`; when `Budget > 0` and `CurrentUsage > 75%` of `Budget`, it does not request and retries on a later tick, rechecking about once per second while paused. The query is made at most once per request and not on every tick when there is nothing to request. If the adapter or a query is unavailable, it warns once and continues without this check. In Tracy builds each stop reason is logged once. When the final limit is reached, the remaining packages are marked skipped without per-tick work, while learned packages already present are still rooted. Fonts: at most one per tick, only if not read this session, read through the original `ReadFile` into an own array; held fonts are limited to 64 MB and handed to the game's `ReadFile` when the same path is requested with flags 0 and a null destination array. In Tracy builds, when all work is done, one line logs packages loaded, already present, skipped, learned packages, folder packages, `early_load_bytes` and seconds taken, plus video memory usage at work start, at the end, and the budget in MB (omitted if unavailable); a video memory release logs one line with the number of released packages, free memory and budget, and the plot `Early files kept` shows the number of kept packages. Memory release: once per second on the game thread, before the slow-tick return and also after all packages are done, while packages are kept, the hook queries video memory through the same adapter. When free video memory (budget minus usage, 0 when over budget) is below 768 MB in three checks in a row, one second apart, it releases every kept package through `game_objects::Release`, the same release loop as turning the option off, and stops requesting packages for the rest of the session; a package in flight is left to finish and is not kept. A failed query or a budget of 0 resets the count and releases nothing. Turning the option off releases everything the addon rooted itself and forgets held state so turning it on starts again; held fonts may stay. Learning new names for the next session goes on.
+Work per tick, only when the option is on, the previous tick took at most 18 ms, and 5 seconds have passed after the first tick: one package in flight at most, learned packages first, then packages whose class is one of `WidgetBlueprintGeneratedClass`, `WidgetBlueprint`, `BlueprintGeneratedClass` or `Blueprint` from a recursive asset registry query of `/Game/Record/UI/UMG` and `/Game/Record/Event/Blueprint/Task` (unique, at most 1500; the result array is used once and deliberately not freed). Folder packages are ordered first everything from `/Game/Record/Event/Blueprint/Task`, then packages under `/Game/Record/UI/UMG/Common/`, then the rest, keeping the existing order within each part; event tasks and common windows are the pop-ups. An asset already present in memory without the flags `0x400`, `0x1000` or `0x2000` is rooted without loading (up to 8 such per tick). Otherwise a package is requested through `RequestLoad` with an empty delegate when the engine's loader reports no package in flight; when `Find` finds the package and the loader percent is negative the asset is rooted. A load is given up after 600 ticks, or at once after 30 ticks in which the package is not found while the loader reports 0 packages in flight; in the missing case its line is removed from the saved file and learned list. Before rooting, the package flags are checked again so nothing from a map package is kept. The asset name uses the package's last path part (`<package>.X_C`, then `<package>.X`). Memory limit: private process memory (`GetProcessMemoryInfo`) is measured right before each `RequestLoad` and again when that package finishes; when the engine's loader reports no packages in flight at that moment, the increase (at least zero) is added to `early_load_bytes`, and otherwise the sample is ignored because the game is loading too. One package adds at most 32 MB because the sample covers the whole process, so the game's own allocations in the same moment must not use up the limit. Requesting stops for the rest of the process once `early_load_bytes` passes 1024 MB, and pauses while available physical memory (`GlobalMemoryStatusEx`) is below 4 GB, checked before each request and retried on later ticks. It also pauses when video memory usage is above 75% of the budget: at early work start the hook gets the game's D3D12 adapter through the device's adapter LUID (`ID3D12Device::GetAdapterLuid`, `CreateDXGIFactory1` looked up from the already loaded dxgi.dll as in `presentation.hpp`, adapter enumeration and `QueryInterface` for `IDXGIAdapter3`), holds it in a `ComPtr` for the device lifetime and releases it on device destroy. Before each `RequestLoad` it calls `QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`; when `Budget > 0` and `CurrentUsage > 75%` of `Budget`, it does not request and retries on a later tick, rechecking about once per second while paused. The query is made at most once per request and not on every tick when there is nothing to request. If the adapter or a query is unavailable, it warns once and continues without this check. In Tracy builds each stop reason is logged once. When the final limit is reached, the remaining packages are marked skipped without per-tick work, while learned packages already present are still rooted. Fonts: at most one per tick, only if not read this session, read through the original `ReadFile` into an own array; held fonts are limited to 64 MB and handed to the game's `ReadFile` when the same path is requested with flags 0 and a null destination array. In Tracy builds, when all work is done, one line logs packages loaded, already present, skipped, learned packages, folder packages, `early_load_bytes` and seconds taken, plus video memory usage at work start, at the end, and the budget in MB (omitted if unavailable); a video memory release logs one line with the number of released packages, free memory and budget, and the plot `Early files kept` shows the number of kept packages. Memory release: once per second on the game thread, before the slow-tick return and also after all packages are done, while packages are kept, the hook queries video memory through the same adapter. When free video memory (budget minus usage, 0 when over budget) is below 768 MB in three checks in a row, one second apart, it releases every kept package through `game_objects::Release`, the same release loop as turning the option off, and stops requesting packages for the rest of the session; a package in flight is left to finish and is not kept. A failed query or a budget of 0 resets the count and releases nothing. Turning the option off releases everything the addon rooted itself and forgets held state so turning it on starts again; held fonts may stay. Learning new names for the next session goes on.
 
 In Tracy builds the Performance setting `Test Video Memory` (Off, 8 GB, 6 GB) makes the video memory pause and release checks use the smaller of the real budget and 90% of the chosen card size (7372 MB for 8 GB, 5529 MB for 6 GB); it never raises the budget. With Off the real budget is used.
 
 **Why it is safe**
 
 - Every hook forwards unchanged arguments and returns the original result. Engine calls happen on the game thread. Learning only roots the returned package; requests use the engine's own `RequestLoad` with its own loader and an empty delegate, and the asset registry query is read-only.
+- Before installation, `ByteCheck` lists prove the `RequestLoad`, loader constructor, loader percent, async package count and asset data constructor fields; `ResolveCall` resolves the load percent call and `ResolveRelative` gives the loader global, loader vtable (slot `0x60` must be the async package count function inside the image) and registry global. The live loader's vtable is compared with the proven vtable before package work; if it differs, one warning says early package loading is unavailable and package loading stops for the process.
 - Packages from maps are never retained: the package flag `0x20000` is checked before keeping, both when learned and when loading. Objects with the flags `0x400`, `0x1000` or `0x2000` are not treated as already present.
 - Tick work is limited to one package request and at most one font per tick, runs only when the previous tick took at most 18 ms and 5 seconds after the first tick, and stops requesting once `early_load_bytes` passes 1024 MB, pauses when available physical memory is below 4 GB, or pauses when video memory `CurrentUsage` is above 75% of a positive `Budget`. Video memory is queried at most once per request and about once per second while paused, and the check is skipped with one warning if the adapter or query is unavailable. The release check runs at most once per second, only while packages are kept, and needs three checks below 768 MB free in a row; a failed query resets the count and releases nothing. Folder packages keep the order event tasks first, then common UI windows, then the rest, with the existing order within each part. The asset registry array is one small deliberate leak.
 - Fonts are only handed over when the game asks for the same path with flags 0 and a null destination array; otherwise the original runs. Held font data is limited to 64 MB.
@@ -1653,10 +1678,11 @@ In Tracy builds the Performance setting `Test Video Memory` (Off, 8 GB, 6 GB) ma
 
 - Option off: hooks forward only, the next tick releases stored packages and clears state so enabling again starts fresh; held fonts may stay.
 - Previous tick longer than 18 ms, or within 5 seconds of the first tick: no new work this tick.
-- Loader reports a package already loading: no new request. A package load running more than 600 ticks: given up.
+- Loader reports a package already loading: no new request. A package load running more than 600 ticks: given up. A package that is not found while the loader reports 0 packages in flight for 30 ticks in a row: given up at once and its line removed from the saved list and learned list.
 - Early loads over 1024 MB: requesting stops for the rest of the process and the remaining packages are marked skipped in one tick. Available physical memory below 4 GB pauses requests until a later tick finds enough memory again. Video memory usage above 75% of a positive budget pauses requests and is rechecked about once per second; adapter or query unavailable warns once and continues without the check. In Tracy builds each stop reason is logged once.
 - Free video memory below 768 MB in three checks in a row, one second apart: releases every kept package and stops requesting packages for the rest of the session; a package in flight is left to finish and is not kept; a failed query or a budget of 0 resets the count and releases nothing. Turning the option off and on starts fresh.
-- Main module `.text` unavailable, `LoadPackage`, `RequestLoad` or `game_objects` patterns missing: one warning, nothing installed. Asset registry or `ReadFile` pattern missing: one warning, only that part is left out.
+- Main module `.text` unavailable, a required package or `game_objects` pattern missing, or loader, package-flag, object-flag or loader-vtable checks failing: one warning, nothing installed. Registry, folder-package or asset-constructor checks failing: one warning, only folder package loading is left out. `ReadFile` pattern missing: one warning, only font loading is left out.
+- The live loader vtable differs from the proven one: one warning, package requests and tracked loads stop for the process; the hooks and font handling stay.
 - Non-D3D12 device or failed detour install: nothing installed.
 - List file write fails: one warning.
 
@@ -1697,6 +1723,7 @@ The Tracy build keeps the `Create menu` zone (class name) in the hook and adds a
 
 - Building uses the original `CreateMenu` with the transient package as outer and no player, so the engine builds the same widgets but first-time scripts do not run because the player is invalid. At hand-over only the events skipped that way are run.
 - A class is pooled only when its first result and every nested user widget use the stock `Initialize` virtual, and every built widget passes the same check again. Hand-over only happens for a stored usable widget of the exact requested class with an outer present and name 0.
+- Before installation, `ByteCheck` lists prove the `SetPlayer`, user-widget class getter, `CreateMenu`, `Initialize` and `Rename` fields; `ResolveCall` resolves `USER_WIDGET_CLASS + 0x1E` and requires the call at `SET_PLAYER + 0x2F` to resolve to the same function, and checks the calls at `SET_PLAYER + 0x7E` to `ForEachChild`, `INITIALIZE + 0x2A7` to `IsPlayerValid`, `CREATE_MENU + 0x46A` to `MakePlayer` and `+0x475` to `SetPlayer`; `game_objects::Initialize` proves the shared game-object fields. A mismatch logs one warning and turns Build Menus Early off.
 - The stored widget is removed from the store before the first game call, and no container reference is kept across script execution because scripts can create more menus. Child lists are copied before recursion.
 - Stored widgets are rooted with `Keep` and the root flag is cleared only when the addon set it. A failed rename releases the addon's root flag and falls back to the original call. Turning the option off releases all stored widgets on the next tick.
 - Work is limited to one widget per tick after a 5 second delay and only on quiet ticks. Wanted counts are bounded to 32 per class and granted targets to 160 in total; the most expensive classes win, surplus stored widgets are released when a granted target falls, and classes with an average below 100 microseconds or over 5 ms are not pooled or built.
@@ -1710,7 +1737,7 @@ The Tracy build keeps the `Create menu` zone (class name) in the hook and adds a
 - Class not found: marked absent and retried after 30 ticks; no widget built this tick. `/Engine/Transient` not found: no widget built this tick.
 - Average below 100 microseconds or over 5 ms, granted target reached, or class marked unpoolable after a null or non-plain result: skipped.
 - Rename fails: the widget is released and the original call runs.
-- Main module `.text` unavailable, any required pattern missing, `game_objects` unavailable, non-D3D12 device or failed detour install: one warning or error, nothing installed. On device destroy the hook is removed and pattern targets are kept for the next device.
+- Main module `.text` unavailable, any required pattern missing, a call or field check failing, `game_objects` unavailable, non-D3D12 device or failed detour install: one warning or error, nothing installed. On device destroy the hook is removed and pattern targets are kept for the next device.
 
 **Measured effect**
 
@@ -1735,7 +1762,7 @@ In the school hallway capture (fate5), turning the camera at one spot caused 12 
 
 **What we do**
 
-`check_reflections.hpp` finds `DrawReflection` by unique byte pattern, checks the layout bytes at `+0xE8`, `+0x181`, `+0x18E`, `+0x25D`, `+0x2A7`, `+0x2B8` and `+0x2DC`, and resolves its three calls: `IntersectBox` (`0x3566020`) at `+0x251`, `FindHistory` (`0x246d750`) at `+0x2C7` and `GetBufferedFrames` (`0x25c0bb0`) at `+0x2D7`. It hooks `DrawReflection`.
+`check_reflections.hpp` finds `DrawReflection` by unique byte pattern. Before installation, `ByteCheck` proves 15 instruction groups of `DrawReflection`, `ResolveCall` resolves the calls at `+0x251`, `+0x2C7` and `+0x2D7` to `IntersectBox` (`0x3566020`), `FindHistory` (`0x246d750`) and `GetBufferedFrames` (`0x25c0bb0`), `ByteCheck` proves fields of those three functions, and the two globals addressed inside `GetBufferedFrames` at `+0x07` and `+0x0E` must resolve to the same address. A mismatch logs one warning and installs nothing. It hooks `DrawReflection`.
 
 On each call it computes the reflection proxy's bounds center and half extent from the six floats at `proxy + 0` and loops over the scene renderer's views at `main_renderer + 0xE0` (count at `+0xE8`, stride `0x6860`). A view is in view when `dot(plane.xyz, view position at view + 0x60C) - plane.w > 0` and `IntersectBox(view + 0xC20, origin, extent)` is true, the same tests as the original. It remembers the first in-view view and its view state at view `+0x1740`.
 
@@ -1760,7 +1787,7 @@ The hook runs on the render thread only, with no locks, allocation or logging, a
 - Any in-view view without a view state, or latency outside 1 to 4: calls only the original.
 - A visibility result exists: marks the entry done and calls only the original.
 - Entry already done or already skipped `latency` times: marks it done and calls only the original.
-- Main module `.text` unavailable, pattern missing, any layout byte check failing, or any `E8` call not targeting its expected function inside `.text`: one warning, nothing installed.
+- Main module `.text` unavailable, pattern missing, any field check failing, or any resolved call not targeting its expected function inside `.text`: one warning, nothing installed.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook, clears the entries and keeps the scan targets for the next device.
 
 **Measured effect**
@@ -1790,7 +1817,7 @@ The cause is game code, not engine. A game module's startup function (`0x1805fd0
 
 **What we do**
 
-`keep_screen_textures.hpp` finds the lambda body `FreeUnusedTextures` by unique 45-byte pattern, checks the bytes at `+0x9B`, `+0xA0`, `+0xA7` and `+0xAB`, and resolves the tail jump at `+0xAB` to `FRenderTargetPool::FreeUnusedResources` (`0x2e9b520`) inside `.text`, checking its bytes at `+0x07` and `+0x0B`. The first call displacement in the pattern is fixed on purpose, because a compiler twin at `0x25f4e80` differs only in displacements. It hooks `FreeUnusedTextures`.
+`keep_screen_textures.hpp` finds `FreeUnusedResources` by its unique 27-byte pattern, then selects the lambda body `FreeUnusedTextures` by matching its 45-byte pattern with wildcards for the call displacement, checking the bytes at `+0x9B`, `+0xA0`, `+0xA7` and `+0xAB`, and requiring the tail call at `+0xAB` to resolve with `ResolveCall` to `FreeUnusedResources`; exactly one match is required. A mismatch logs one warning and installs nothing. It hooks `FreeUnusedTextures`.
 
 When the option is on, the hook returns without calling the original, so the event broadcast does not free the render target pool's unused textures. When the option is off, it calls the original lambda. The hook runs on any thread, passes only its argument on, and writes no state, takes no locks and allocates nothing. In Tracy builds, a `Free screen textures` zone carries the text `skipped` or `original`.
 
@@ -1806,7 +1833,7 @@ The pool's own cleanup (`TickPoolElements` `0x2ea57f0`, every engine tick) still
 **When it steps aside**
 
 - Option off: calls the original lambda.
-- Main module `.text` unavailable, pattern missing or not unique, any check byte failing, or the `E9` target not equal to `FreeUnusedResources` inside `.text`: one warning, nothing installed.
+- Main module `.text` unavailable, either pattern missing or not unique, any check byte failing, or the tail call at `+0xAB` not resolving to `FreeUnusedResources` inside `.text`: one warning, nothing installed.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook and keeps the scan target for the next device.
 
 **Measured effect**
@@ -1832,7 +1859,7 @@ The reflection view culls with the whole screen's frustum. `UpdatePlanarReflecti
 
 **What we do**
 
-`skip_hidden_reflections.hpp` finds `InitViews` by a unique 33-byte pattern and the update reflection view function by a unique pattern, checks that its call at `+0x2D` resolves inside `.text` to `GetViewFrustumBounds` with the expected 27 bytes, and hooks `InitViews`.
+`skip_hidden_reflections.hpp` finds `InitViews` and `UpdateReflectionView` by unique patterns. Before installation, `ByteCheck` proves three fields of `InitViews`, `ResolveCall` resolves the call at `UpdateReflectionView + 0x2D` to `GetViewFrustumBounds`, `ByteCheck` proves two instruction groups of `GetViewFrustumBounds` and its call at `+0x11` resolves inside `.text`, and a field check on `check_reflections::state.draw_reflection_function` proves the proxy bounds read. A mismatch logs one warning and installs nothing. It hooks `InitViews`.
 
 When `check_reflections.hpp` is drawing a reflection, the hook copies each view's matrix at `view + 0x3C0` and the mirror box `min[3], max[3]` from the proxy at `proxy + 0`, projects the 8 corners, and takes the min and max x/w and y/w clamped to -1..1. It widens that rectangle by a margin of 0.15 and clamps again. The cropped matrix scales and shifts clip x and y around the rectangle's center, leaving columns 2 and 3 unchanged, and `GetViewFrustumBounds` rebuilds the frustum at `view + 0xC20` from it with `use_near_plane = false`. The number and order of planes stay the same; only the four side planes move, and the matrices used for drawing are not touched. All readers of the frustum (visibility, lights, per-object shadows, light hulls and others) use it as "can this affect what the view shows", so casters whose shadow falls into the area stay.
 
@@ -1851,7 +1878,7 @@ The original `InitViews` is always called once, and its bool result is returned 
 - A view's projection has any corner with `w <= 1` or any non-finite value: leaves that view alone.
 - The widened rectangle is narrower or shorter than 0.01 in clip space: leaves that view alone.
 - No current reflection pointer or plane: calls only the original directly.
-- Main module `.text` unavailable, pattern missing or not unique, the `E8` call target outside `.text`, or the 27 bytes at `GetViewFrustumBounds` not matching: one warning, nothing installed.
+- Main module `.text` unavailable, pattern missing or not unique, a resolved call failing, or an `InitViews`, `GetViewFrustumBounds` or proxy bounds field check failing: one warning, nothing installed.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook and keeps the scan targets for the next device.
 
 **Measured effect**
@@ -1875,7 +1902,7 @@ Every character's toon material component owns a 1024x1024 R16F render target (2
 
 **What we do**
 
-`character_shadows.hpp` finds `CreateRenderTarget2D` (`0x369CDF0`), `SetCharacterActive` (`0x1524ED0`) and `DrawMaterialToRenderTarget` (`0x369DE30`) by unique byte patterns, and finds the two create call sites (activate at `0x1524FD0` and start at `0x150E297`) and the unpack call site (`0x1525F48`) by unique patterns that include bytes before and after the `E8` call. It checks that both create call targets resolve to `CreateRenderTarget2D` and the unpack call target resolves to `DrawMaterialToRenderTarget` inside `.text`, and installs detours for all three functions in one batch.
+`character_shadows.hpp` finds `CreateRenderTarget2D` (`0x369CDF0`), `SetCharacterActive` (`0x1524ED0`) and `DrawMaterialToRenderTarget` (`0x369DE30`) by unique byte patterns, and finds the two create call sites (activate at `0x1524FD0` and start at `0x150E297`) and the unpack call site (`0x1525F48`) by unique patterns that include bytes before and after the `E8` call. Before installation, `ResolveCall` proves both create call targets resolve to `CreateRenderTarget2D` and the unpack call target resolves to `DrawMaterialToRenderTarget` inside `.text`, and `ByteCheck` proves the interface offset and ignores-switching fields in `SetCharacterActive`. It installs detours for all three functions in one batch.
 
 State is a map keyed by component with a pending texture description: width, height, format, the four clear color floats copied, and auto-generate-mips. One `std::mutex` guards the map; it is never held while calling a game function.
 
@@ -1900,7 +1927,7 @@ On `destroy_device` the three hooks are removed. The pending map is kept: entrie
 - Option off: `HookCreateRenderTarget2D` erases the component's entry and calls the original; pending entries from before the toggle are still created by the draw hook when needed.
 - Call return address is not one of the three sites, render target is non-null, component is null, or no pending entry exists: only the original runs unchanged.
 - Character active, null `active`, or ignores-switching byte nonzero: only the original runs and no entry is erased.
-- Main module `.text` unavailable, pattern missing or not unique, an `E8` call target outside `.text` or not matching the expected function: one warning, nothing installed.
+- Main module `.text` unavailable, pattern missing or not unique, a resolved call outside `.text` or not matching the expected function, or the `SetCharacterActive` field check failing: one warning, nothing installed.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy removes all three hooks and keeps the scan targets for the next device; the pending map is kept.
 
 **Measured effect**
@@ -1930,14 +1957,14 @@ On `destroy_device` the three hooks are removed. The pending map is kept: entrie
 - The fingerprint contains every input the original reads for its answer: the component, the class filter, the game tick, and the overlap data pointer, count and weak pointers. A change in the list or filter gives a new query.
 - The cached result is the original's own output, in the same order. The output is emptied, grown with the game's own `ResizeTo` when the cached count exceeds its capacity, and filled before its count is set.
 - Only game-thread queries with more than 12 overlaps use the cache; other threads and small lists call the original unchanged.
-- The `ResizeTo` call site is checked (`E8` at `+0x52`, target inside `.text`) before installation; a mismatch logs one warning and installs nothing.
+- Before installation, `ByteCheck` proves the overlap list fields; `ResolveCall` proves the calls at `+0x52` and `+0x1EB` resolve to the same resize function and the call at `+0x84` resolves to the `game_objects` object table pattern. A mismatch logs one warning and installs nothing.
 - Limits: applies only to lists of more than 12 overlaps, and only inside one game update. Every first query of a tick and every different fingerprint runs the original.
 
 **When it steps aside**
 
 - Option off: clears the cache and calls the original.
 - Not on the game thread, component or output null, overlap count 12 or less, or overlap data null: calls the original unchanged.
-- Main module `.text` unavailable, pattern missing or not unique, resize call check mismatch or target outside `.text`: one warning, setting hidden, nothing installed.
+- Main module `.text` unavailable, pattern missing or not unique, a field or call check failing, or a target outside `.text`: one warning, setting hidden, nothing installed.
 - Non-D3D12 device or a failed detour install: nothing installed. Device destroy removes the hook and clears the cache; the scan target is kept for the next device.
 
 **Measured effect**
@@ -1963,6 +1990,7 @@ On `destroy_device` the three hooks are removed. The pending map is kept: entrie
 
 **Why it is safe**
 
+- Before installation, `ByteCheck` proves the two `FIntPoint out` fields written at `ComputeDesiredSize + 0x172` and `+0x176`; a mismatch logs one warning and hides the setting.
 - The hook only raises the desired size to a size the game itself requested and used before for the same back buffer size. The game's own grow-only mode and texture creation still create and resize the textures.
 - Both Size Scene Textures Early and Keep Scene Texture Size must be on; otherwise the hook passes the original result through unchanged, so turning Keep Scene Texture Size off restores the game's requested-size behaviour.
 - The config value is parsed and validated as `BWxBH=WxH` with positive dimensions. The render thread only updates memory; the present callback writes the single config value when it changed.
@@ -1973,7 +2001,7 @@ On `destroy_device` the three hooks are removed. The pending map is kept: entrie
 - Option off or Keep Scene Texture Size off: calls the original and returns its result unchanged, without learning.
 - No remembered size for the current back buffer size (first session or after a resolution change): passes the original result through while learning the largest size.
 - Original result is already at least the remembered size: `out` is unchanged and no Tracy zone is created.
-- Main module `.text` unavailable or pattern missing/not unique: one warning, setting hidden, nothing installed.
+- Main module `.text` unavailable, pattern missing or not unique, or a desired-size field check failing: one warning, setting hidden, nothing installed.
 - Non-D3D12 device or a failed detour install: nothing installed. Device destroy removes the hook and keeps the scan target for the next device.
 
 **Measured effect**
@@ -2000,7 +2028,7 @@ The subtitle window is also reused. When it is shown, `ApplyConfig` (`0x1905B20`
 
 **What we do**
 
-`last_text_only.hpp` hooks the `GenerateText` body, the `SetLastLineNextIconVisibility` body, `FSlateApplication::Tick`, `ApplyConfig` and `UWidget::ForceLayoutPrepass`, and patches the native function pointers of the text box class's other UFunctions (data, not code) so that other text box functions flush a pending text first. All six targets are found by unique byte patterns: the `GenerateText` exec thunk, the `GenerateText` body (checked to be the target of the `E8` call at thunk `+0x75`, with return site thunk `+0x7A`), `SetLastLineNextIconVisibility`, `FSlateApplication::Tick`, `ApplyConfig` and `ForceLayoutPrepass`. `ApplyConfig` is checked against `48 8D 95 30 05 00 00` at `+0xB0` (the stored text field at `+0x530`), the `E8` at `+0xE4` must resolve to the same `ParseText` target as the `E8` at the body `+0x23`, and the `E8` at `+0xFB` must resolve to the same `CreateCharacters` target as the `E8` at the body `+0x3A`. If either new pattern or check fails, one error is logged, neither new hook installs, and the existing part works as before. `FString` is `{ wchar_t* data; int32_t num; int32_t max }`, with `num` including the terminator. Initialization runs before `update_stats`, so it scans the `GenerateText` exec thunk before `update_stats` detours it.
+`last_text_only.hpp` hooks the `GenerateText` body, the `SetLastLineNextIconVisibility` body, `FSlateApplication::Tick`, `ApplyConfig` and `UWidget::ForceLayoutPrepass`, and patches the native function pointers of the text box class's other UFunctions (data, not code) so that other text box functions flush a pending text first. Before installation, `game_objects::Initialize` proves the object table fields used for liveness; `ByteCheck` proves the `UStruct` fields at `+0x5F`, `+0x168` and `+0x1AF` used when walking the class; the `GenerateText` exec thunk is found with `FindUniquePattern(..., accept)` where the call at `+0x75` resolves to the `GenerateText` body (return site thunk `+0x7A`); `SetLastLineNextIconVisibility`, `FSlateApplication::Tick` and `ForceLayoutPrepass` are found by unique patterns. `ApplyConfig` is checked with `ByteCheck` for the stored text field at `+0xB0` and its length at `+0xBE`, and `ResolveCall` requires the calls at `+0xE4` and `+0xFB` to resolve to the same `ParseText` and `CreateCharacters` targets as the body `+0x23` and `+0x3A`. If `UStruct` or another required check fails, one error is logged and Build Only Last Text is unavailable (Split Subtitle Work and Reuse Subtitle Letters stay off with it). If either new `ApplyConfig` pattern or check fails, one error is logged, neither new hook installs, and the existing part works as before. `FString` is `{ wchar_t* data; int32_t num; int32_t max }`, with `num` including the terminator. Initialization runs before `update_stats`, so it scans the `GenerateText` exec thunk before `update_stats` detours it.
 
 On the game thread, when the option is on, `GenerateText` is called from the exec thunk return site, not inside the Slate tick, and the `FString` is sane (non-null data, `num` from 1 to 65536 with a terminator at `data[num - 1]`), the hook copies the text into an own buffer, roots the widget with `game_objects::Keep`, records it in a pending list and returns without building. A new call on the same widget replaces the copied text, clears the recorded icon and counts the replaced build as dropped. Any other body call, including an empty or malformed `FString` or a call inside the Slate tick, flushes that widget's pending entry first and then calls the original. `SetLastLineNextIconVisibility` while the widget has a pending entry records the value and returns without calling the original.
 
@@ -2035,8 +2063,8 @@ In Tracy builds, a `Text build` zone with text `dropped <n> chars <num> text=<pr
 - `ApplyConfig` with a missing or malformed stored `FString` (null data, `num` outside 2 to 65536, or no terminator at `data[num - 1]`): flushes that widget's pending entry, then calls the original.
 - `ForceLayoutPrepass` with nothing pending: calls the original only.
 - Widget no longer alive at flush (object table item missing, or pointer, flags or serial differ): releases it if we rooted it and skips the game calls.
-- Main module `.text` unavailable, any of the four existing patterns missing or not unique, or the `E8` at thunk `+0x75` not targeting the body: one error, nothing installed, setting hidden.
-- `ApplyConfig` or `ForceLayoutPrepass` pattern missing or not unique, or the `ApplyConfig` bytes or call targets not matching the body, while the existing targets are valid: one error, neither new hook installs, the existing part of the feature works as before.
+- Main module `.text` unavailable, `game_objects` unavailable, a required pattern missing or not unique, the `UStruct` field check failing, or the call at thunk `+0x75` not resolving to the body: one error, nothing installed, setting hidden; Split Subtitle Work and Reuse Subtitle Letters stay off with it.
+- `ApplyConfig` or `ForceLayoutPrepass` pattern missing or not unique, an `ApplyConfig` field check failing, or its resolved call targets not matching the body, while the existing targets are valid: one error, neither new hook installs, the existing part of the feature works as before.
 - Class, `GenerateText` UFunction or Func slot not found when patching slots: one error, no slot patching.
 - More than 64 text box UFunctions: one error, remaining functions are not patched.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy drops pending entries, removes the hooks and restores the patched slots; scan targets are kept for the next device.
@@ -2061,7 +2089,7 @@ About 93-98% of the time spent loading letters is FreeType running a font's setu
 
 **What we do**
 
-`font_setup.hpp` hooks `tt_size_ready_bytecode` at `0x43F4FF0`, found by a unique byte pattern. It keeps the result of the setup and puts it back when the inputs are the same. The key contains the size and face pointers, setup program pointer and size, the pedantic flag, the metric and scaled metric bytes, the four mode flag bytes, the counts and pointers of every stored region, and the raw control values. On a match it copies the saved control values, storage, twilight original and current arrays, function and instruction tables and setup state back, sets `cvt_ready` to 0 and returns 0 without calling the game. Otherwise it calls the original once; if that returned 0 and `cvt_ready` is 0, it stores the inputs and the resulting regions. A new size object (`bytecode_ready < 0`) drops all entries for that size pointer before the original runs and reads the counts and pointers after it. The table holds 32 entries with the oldest replaced, and each entry keeps one byte buffer allocated at the size it needs. Any doubt, allocation failure or exception calls the original once and does not cache.
+`font_setup.hpp` hooks `tt_size_ready_bytecode` at `0x43F4FF0`, found by a unique byte pattern. Before installation, `ByteCheck` lists prove fields of `tt_size_ready_bytecode`, the init function resolved from `prepare + 0x19`, the setup function resolved from `prepare + 0x175`, the metrics copy resolved from `setup + 0x2D` and `FONT_LOAD_PATTERN`, and `ResolveCall` requires the call at `font_load + 0xB1` to resolve to `prepare`; a mismatch logs one warning and Prepare Fonts Once is unavailable. It keeps the result of the setup and puts it back when the inputs are the same. The key contains the size and face pointers, setup program pointer and size, the pedantic flag, the metric and scaled metric bytes, the four mode flag bytes, the counts and pointers of every stored region, and the raw control values. On a match it copies the saved control values, storage, twilight original and current arrays, function and instruction tables and setup state back, sets `cvt_ready` to 0 and returns 0 without calling the game. Otherwise it calls the original once; if that returned 0 and `cvt_ready` is 0, it stores the inputs and the resulting regions. A new size object (`bytecode_ready < 0`) drops all entries for that size pointer before the original runs and reads the counts and pointers after it. The table holds 32 entries with the oldest replaced, and each entry keeps one byte buffer allocated at the size it needs. Any doubt, allocation failure or exception calls the original once and does not cache.
 
 The setting `Prepare Fonts Once` in `Performance`, default on, applies live. Turning it off drops stored entries and calls the original with no lookup. In Tracy builds, `Prepare font` zones cover every original run that does setup work (a new size object or `bytecode_ready == 0` with `cvt_ready < 0`), with the pixel size from the metrics struct as text; immediate returns are not counted. Plots `Font setups run`, `Font setups reused` and `Font setup differences` are running totals. Every 16th reused setup runs the original in its own `Check font setup` zone without counting it as a run, compares the saved control values, storage, twilight and state against the original result, leaves the original result in place and logs one warning with the first difference. Release builds contain none of this.
 
@@ -2080,7 +2108,7 @@ The setting `Prepare Fonts Once` in `Performance`, default on, applies live. Tur
 - New size object (`bytecode_ready < 0`): drops entries for that size pointer, calls the original, then stores only if it succeeded and `cvt_ready` is 0.
 - Face, context, setup program, metrics or a region pointer/count is missing or inconsistent, or building the key fails: calls the original once.
 - Original returns an error, or returns 0 with `cvt_ready` not 0: nothing stored.
-- Pattern missing, non-unique, main module `.text` unavailable or detour install fails: one warning/error, nothing installed. Device destroy removes the hook and drops stored entries, keeping the scan target for the next device.
+- Pattern missing, non-unique, a field or call check failing, main module `.text` unavailable or detour install fails: one warning/error, nothing installed. Device destroy removes the hook and drops stored entries, keeping the scan target for the next device.
 
 **Measured effect**
 
@@ -2101,7 +2129,7 @@ Texture data arrives in packed 64 KB blocks. The engine unpacks each block as it
 
 **What we do**
 
-`texture_unpacking.hpp` hooks the block task function at `0x32CF280`, found by a unique byte pattern. It reads the block at `task + 0x18`, the request at `block + 0` and the request flags (u32) at `+0xB0`. Streaming requests (texture and mesh streaming) have bit 0x200 set; the loading thread uses flags 0-5, with 0x100 when reading ahead. If the bit is missing, a pointer is null or the option is off, it calls the original directly.
+`texture_unpacking.hpp` hooks the block task function at `0x32CF280`, found by a unique byte pattern. Before installation, `ByteCheck` proves the request pointer field in the block function resolved by `ResolveCall` from `+0x26`, the read-request flags field at `+0x10E`, and the pak read request call at `+0x596` resolving to the read-request constructor; a mismatch logs one warning and the feature is unavailable. It reads the block at `task + 0x18`, the request at `block + 0` and the request flags (u32) at `+0xB0`. Streaming requests (texture and mesh streaming) have bit 0x200 set; the loading thread uses flags 0-5, with 0x100 when reading ahead. If the bit is missing, a pointer is null or the option is off, it calls the original directly. The meaning of the `0x200` bit has no proof; it only selects which blocks run on one core.
 
 Otherwise at most one streaming block is unpacked at a time. If no block is running, the worker takes the slot and runs its task. If one is running, the task is appended to a waiting list and the hook returns, so the engine sees a task still queued and nothing waits in the blocked thread. The worker holding the slot calls the original with its own arguments, then takes the oldest waiting task and repeats until the list is empty, or marks the slot free. The original always runs outside the lock. The waiting list is a ring in one vector that only grows; if appending fails for lack of memory, that task runs directly. Turning the option off while tasks wait lets the holder finish the list; the hook then runs new streaming tasks directly. Loading-thread and non-streaming tasks are never held back and keep running at the same time.
 
@@ -2120,7 +2148,7 @@ The setting `Unpack Textures On One Core` in `Performance`, default on, applies 
 - Option off: calls the original directly; tasks already waiting are still finished by the holder.
 - Block, request pointer, task pointer or flag bit 0x200 missing: calls the original directly.
 - Waiting-list append allocation fails: calls the original for that task directly.
-- Pattern missing or non-unique, main module `.text` unavailable or detour install fails: one warning/error, nothing installed. Device destroy removes the hook and waits up to 2 seconds for the holder to finish any waiting tasks.
+- Pattern missing or non-unique, a field or call check failing, main module `.text` unavailable or detour install fails: one warning/error, nothing installed. Device destroy removes the hook and waits up to 2 seconds for the holder to finish any waiting tasks.
 
 **Measured effect**
 
@@ -2142,7 +2170,7 @@ On a cutscene camera cut the game fully updates all 45 characters in one frame. 
 
 **What we do**
 
-`visible_characters.hpp` finds the cutscene tick anchor by pattern and resolves the three calls inside it; the pass is checked against its own pattern, and the full update by pattern. It hooks the pass and the full update, and `game_tick.hpp` calls `OnGameTick()` before the engine tick.
+`visible_characters.hpp` finds the cutscene tick anchor by pattern and resolves its calls at `+0x7A`, `+0x8D` and `+0x2B3` with `ResolveCall`; the pass is checked against its own pattern and equals the resolved pass target, and the full update is found by pattern. Before installation, `ByteCheck` lists prove fields of `game_objects::Rename`, the view target actor, the cine camera tick, the camera and cine camera views, the toon material tick, the mesh fill, the full update and the bounds update, and `ResolveCall` resolves the calls at `cine_camera_view + 0x18` and `+0x26` and `toon_tick + 0x5F`; `game_objects::Initialize` proves the shared game-object fields. A mismatch logs one warning and Update Visible Characters First is unavailable. It hooks the pass and the full update, and `game_tick.hpp` calls `OnGameTick()` before the engine tick.
 
 On the game thread with the option on, the pass hook reads the new view from the camera manager, camera actor and camera component. If the view is valid it stores position, forward axis and a cone half angle of `atan(tan(fov / 2) * sqrt(2)) + 10 degrees` for a still-valid cut view. It then calls the original pass with `in_pass` set. The full update hook sees `in_pass`: visible characters call the original immediately; hidden characters are stored in a pending list with their object index and object-table serial instead of being updated. Visible means any mesh sphere (and the actor root sphere) passes the cone or distance test; missing or unusable data falls back to visible. When the pass is not active, a normal full update removes that character from the pending list first.
 
@@ -2167,7 +2195,7 @@ In Tracy builds, a zone `Update characters at cut` surrounds the pass with text 
 - A character has no meshes, too many meshes, unusable owner or non-finite bounds: treated as visible and updated immediately.
 - Object table item differs in pointer or serial, index out of range, or not usable: entry dropped without calling the component.
 - More than 256 pending entries: the new character calls the original immediately without delaying.
-- Pattern missing or not unique, call targets mismatching, non-D3D12 device or failed detour install: one warning/error and nothing installed.
+- Pattern missing or not unique, a call target or field check mismatching, `game_objects` unavailable, non-D3D12 device or failed detour install: one warning/error and nothing installed.
 
 **Measured effect**
 
@@ -2206,6 +2234,7 @@ In Tracy builds, a zone `Settle letters` carries `kept`, `reused` and `rebuilt` 
 - The pinned reference uses the game's shared reference controller counts: one shared count is added at reset, dropped when a reused letter is attached or an entry is discarded, and weak references in the saved block are released only when the saved block is thrown away.
 - `Settle` runs only at the three text build/tick sites, never inside the reset/take hooks. The hooks validate the object table by stored index and serial before touching a character, so freed objects are never dereferenced; invalid entries drop our references only.
 - Re-entrant Construct/Destruct, reset and take calls cannot invalidate an entry reference because entries are copied out of the list before any game call, and nested Settle calls return at once.
+- Before installation, `ByteCheck` lists prove the fields of the character reset, character take, letter font, take widget and reset widget functions. `last_text_only` must be installed, and its generated text body and Slate tick hooks are used. A mismatch logs one warning and Reuse Subtitle Letters is unavailable.
 - The call order matches the original: inner widgets' SynchronizeProperties first, then the character's SynchronizeProperties, then the character's OnWidgetRebuilt.
 - A returning letter still attached to its panel is passed over; taking it while still attached drops our reference and lets the game handle it as before.
 - Limits: at most 1024 pinned letters; beyond that extra letters behave as today. A letter whose weak pointers changed or whose object was replaced is left to the game.
@@ -2214,7 +2243,7 @@ In Tracy builds, a zone `Settle letters` carries `kept`, `reused` and `rebuilt` 
 
 - Not the game thread: hooks call the original and Settle does nothing.
 - Option off: new resets do not pin; pooled pointers are restored and references dropped; attached in-use letters still finish the normal reuse path.
-- Pattern missing or not unique, non-D3D12 device, failed detour install, or `last_text_only` not installed with its Slate tick hook: nothing installed or one warning/error.
+- Pattern missing or not unique, a field check failing, non-D3D12 device, failed detour install, or `last_text_only` not installed with its Slate tick hook: nothing installed or one warning/error.
 - Reset with in-use byte still set, dead weak pointer, missing object-table item or controller: no pin.
 - Object table index/serial/pointer mismatch, unusable object, or weak pointers changed: entry loses its references without calling the letter.
 - Returning entry with shared count above 1: kept unchanged until detached.
@@ -2267,7 +2296,7 @@ In Tracy builds, an `Apply animation values` zone surrounds the outermost hook c
 - The first matching entry is the one that counts: duplicate names are tracked per material pass, and entries are only valid with association byte 2 and index -1.
 - Only materials whose class is the dynamic material class are handled. A non-dynamic material or a dynamic material created this frame leaves the whole call to the game, which takes over next frame.
 - In doubt the original runs with unchanged arguments: option off, not the game thread, null component or curves, the cached-list marker, bad layout or counts, the materials getter not matching `0x34E76A0`, dynamic material class not found, used-curve count mismatch, no materials or more than 1024 curves.
-- Both hooked targets are found by unique byte patterns and extra checks: the `E8` call at `0x3507350 + 0x13B` to `0x34FAB70`, the `E8` calls at `0x34FAB70 + 0x9A` and `+0x1E8` to `0x37202A0`, the vtable call bytes at `0x34FAB70 + 0x3C` and the `E8` at `0x37202A0 + 0x1B` to `0x37202E0`. A mismatch logs one warning and leaves the feature unavailable.
+- Before installation, `game_objects::Initialize` proves the shared game-object fields; `ByteCheck` lists prove the fields of `ApplyCurves`, `SetOnMaterials`, `SetValue`, `FindValue` and `GetMaterials` (including the vtable materials getter call at `SetOnMaterials + 0x3C`); `ResolveCall` resolves the calls at `ApplyCurves + 0x13B` to `SetOnMaterials`, `SetOnMaterials + 0x9A` and `+0x1E8` to `SetValue`, and `SetValue + 0x1B` to `FindValue`. A mismatch logs one warning and leaves the feature unavailable.
 - The Tracy difference check compares every 64th handled call against the game's own linear search.
 
 **When it steps aside**
@@ -2276,7 +2305,7 @@ In Tracy builds, an `Apply animation values` zone surrounds the outermost hook c
 - Curve map elements null, no valid curves, more than 1024 curves, or bit count not equal to slot count: the original runs.
 - The vtable materials getter is not `0x34E76A0`, the dynamic material class is not found, the material list is empty, or a non-null material is not a dynamic material yet: the original runs. Null materials are skipped, as the game does.
 - The collected used curves do not equal the valid curve count: the original runs.
-- A pattern is missing or not unique, or a call-site/vtable byte check fails: one warning, feature unavailable, nothing hooked.
+- A pattern is missing or not unique, `game_objects` is unavailable, or a field or call check fails: one warning, feature unavailable, nothing hooked.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy removes both hooks and keeps the scan targets for the next device.
 
 **Measured effect**
@@ -2317,7 +2346,7 @@ Expected change of the slow frame (total work does not shrink; the empty window 
 
 **What we do**
 
-All in `last_text_only.hpp`, which already owns the pending text and the Slate hook. The option `Split Subtitle Work` in `Performance`, default on, applies live. It only affects subtitle lines when the subtitle window's box is empty, and only while its checked patterns are available.
+All in `last_text_only.hpp`, which already owns the pending text and the Slate hook. The option `Split Subtitle Work` in `Performance`, default on, applies live. It only affects subtitle lines when the subtitle window's box is empty, and only while its field and call checks are available.
 
 - **Normal line:** keep the pending text through the layout tick, build right after it. Layout happens in the next frame.
 - **Line at a camera cut:** do not build after that tick either; build after the next frame's layout tick. A line waits for a cut at most once, also with several cuts in a row.
@@ -2334,7 +2363,7 @@ In `HookSlateTick` on the game thread, the same test decides for both tick types
 
 `AddPending` fills the object index, serial and text for both existing pending-text paths (the `GenerateText` body hook and `ApplyConfig`). `FlushEntry` checks `game_objects::IsAlive` before `Release` and skips both if not alive; if alive it releases a rooted entry, clears the pause byte if it was set, and builds as before. `HookForceLayoutPrepass` no longer checks `in_slate_tick`, so a script that measures the window while a line waits sees its text. `OnDestroyDevice` releases only rooted entries that are still alive.
 
-New patterns prove the field offsets and tick rule: `0x190C2C0` (`URecTextMultiLine::NativeTick`) for the pause byte `+0x4E1` and fields `+0x4EC`, `+0x428`, `+0x508`, `+0x50C`; `0x385B3D0` (`APlayerCameraManager::GetCameraCacheView`) for the current view at manager `+0x1DF0`; and `0x385BF50` (`APlayerCameraManager::GetLastFrameCameraCacheView`) for the last frame's view at `+0x24B0`. A missing text box tick pattern logs one warning and lines are not split; the rest of the feature works as before. Missing view patterns log one warning: lines are still split but no line waits for a cut.
+New patterns and `ByteCheck` lists prove the field offsets and tick rule: `TEXT_BOX_TICK_PATTERN` proves `URecTextMultiLine::NativeTick` fields `+0x4E1`, `+0x4EC`, `+0x428`, `+0x508` and `+0x50C` (`+0x8E`, `+0x97`, `+0xA0`, `+0xD0`); the `CreateCharacters` call at body `+0x3A` is resolved with `ResolveCall` and its fields prove the row count at `+0x450`; the cutscene tick call at `+0x8D` resolves to the view target actor and proves `+0x16E0`; the current and last camera view functions resolve the same view-copy function at `+0x13` and prove the current view at `+0x1DF0` and last frame view at `+0x24B0`. A missing or mismatching text box tick or row check logs one warning: Split Subtitle Work will not split lines, and the rest of the feature works as before. A missing or mismatching view check logs one warning: lines are still split but no line waits for a cut. The cut wait also needs the camera manager from Update Visible Characters First.
 
 In Tracy builds, the `Text build` zone carries the phase in front of the text: `before layout`, `after layout` or `after cut`. Running totals are plotted when they change: `Subtitle lines split`, `Subtitle lines held at cut`, `Subtitle lines not split`, `Subtitle lines gone` and `Subtitle split errors`, which must stay 0. When an entry of the subtitle window is flushed with phase `before layout`, it sends the message `Subtitle line not split | rows <n> | typing <n> | advance <n> | wait <.3f> | input tick <0/1>`, with the row count at `+0x450`, typing at `+0x4EC`, advance at `+0x428`, wait at `+0x508` and whether the tick had the input bit, all read before the build. An error is a box row count not 0 after the layout tick while the entry is still pending, or after the build the stored text at `+0x530` is not the pending text, or the text has visible characters and the row count is 0. The first error logs one `log::w`. Release builds contain none of this.
 
@@ -2348,7 +2377,7 @@ In Tracy builds, the `Text build` zone carries the phase in front of the text: `
 - Pending entries are validated by object table index, pointer, flags and serial without reading the widget, which may be freed. A rooted widget is always alive, so no root is lost. `Release` runs only on an alive entry. A widget address reused by a new object is detected, except the accepted risk below.
 - Text box functions and `ForceLayoutPrepass` flush pending text at once, also inside the Slate tick, with the pause byte restored before the build. Other widgets, text boxes, message windows and menus are unaffected.
 - The build still runs the game's own `GenerateText` body and icon functions; the stored text and icon are unchanged. Changing the text of a waiting entry keeps the wait (one extra frame at most), and the newest text wins.
-- Missing text box tick pattern or missing view patterns only disable the split or the cut wait as described above; the rest of `last_text_only` and `letter_reuse` work as before.
+- Missing text box tick pattern or row check, or missing view patterns or field check, only disables the split or the cut wait as described above; the rest of `last_text_only` and `letter_reuse` work as before.
 - Accepted risks: a new text box at the same address and same table index when the stored serial was 0 could be taken for the old one within one frame, which would need the memory to be freed and reused in that frame. At very low frame rates (about 30 fps and below) the two-frame wait at a cut can reach the end of the invisible part of the fade.
 
 **When it steps aside**
@@ -2356,10 +2385,10 @@ In Tracy builds, the `Text build` zone carries the phase in front of the text: `
 - Option off: `CanHold` is false; the next Slate tick builds pending lines before layout as today.
 - Not the game thread: hooks call the original only.
 - Box not empty, other window, automatic advance state, or outside the subtitle window: built before layout as today.
-- Camera blend running, no camera manager, non-finite view values, or view patterns missing: no wait, still split.
+- Camera blend running, no camera manager, non-finite view values, or view pattern or field checks missing: no wait, still split.
 - Widget gone, object table mismatch, or serial mismatch: entry dropped, widget memory not touched.
 - Several cuts in a row: one extra frame only. Paused world, camera views do not move on: at most one extra frame per line.
-- Text box tick pattern missing: one warning, no split, rest of the feature unchanged. View pattern missing: one warning, lines are split but no line waits for a cut.
+- Text box tick pattern or row check missing or mismatched: one warning, no split, rest of the feature unchanged. View pattern or field check missing or mismatched: one warning, lines are split but no line waits for a cut.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy drops entries as today.
 
 **Measured effect**
@@ -2391,7 +2420,7 @@ In Tracy builds, the `Text build` zone carries the phase in front of the text: `
 
 **What we do**
 
-`event_scripts.hpp` finds `TickComponent` by `TICK_COMPONENT_PATTERN`, resolves the `E8` call at `+0x24` and checks the target: its first bytes are `48 89 5C 24 08 57 48 83 EC 20 48 8B 15` and the `ProcessEvent` call `FF 93 20 02 00 00` is at `+0x2D`. A mismatch logs one warning and installs nothing. It hooks only the thunk.
+`event_scripts.hpp` needs `game_objects::Initialize`; if that fails, one warning logs Slow Event Scripts In Cutscenes unavailable, and `cutscene_state` logs Hold Memory Cleanup and Slow Event Scripts unavailable. It finds `TickComponent` by `TICK_COMPONENT_PATTERN`, resolves the call at `+0x24` with `ResolveCall`, and checks the target with `ByteCheck`: the thunk head `48 89 5C 24 08 57 48 83 EC 20 48 8B 15` at `+0` and the `ProcessEvent` call `FF 93 20 02 00 00` at `+0x2D`. A mismatch logs one warning and installs nothing. It hooks only the thunk.
 
 `HookReceiveTick` skips the original only when the option is on, a cutscene is active, it runs on the game thread and the component is non-null. The two class names `BP_EventInteractComponent_C` and `BP_EventLookAtComponent_C` are resolved once with `game_objects::MakeName`. It reads the class at `component + 0x10` and its 8-byte name at `class + 0x18`. When the component has one of those two names and `((cutscene_state::state.tick + object index at component + 0x0C) & 7) != 0`, it returns without calling the original. Otherwise it calls the original with the same component and `seconds`. An unknown name (0) means no skip. `cutscene_state::state.tick` comes from `cutscene_state.hpp`; after the scene all scripts run in the next frame again.
 
@@ -2407,7 +2436,7 @@ The option `Slow Event Scripts In Cutscenes` in `Performance`, default on, appli
 **When it steps aside**
 
 - Option off, no active cutscene, wrong thread, null component, unknown class names, another class, or the component's 8th frame: the original runs unchanged.
-- Main module `.text` unavailable, tick component pattern missing or not unique, the `E8` at `+0x24` not resolving inside `.text`, or the target head or `ProcessEvent` call bytes not matching: one warning, nothing installed, setting hidden.
+- Main module `.text` unavailable, `game_objects` unavailable, tick component pattern missing or not unique, the call at `+0x24` not resolving inside `.text`, or the target field checks not matching: one warning, nothing installed, setting hidden.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook, resets the Tracy counters and keeps the target for the next device.
 
 **Measured effect**
