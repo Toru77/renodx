@@ -4,17 +4,21 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 #include <include/reshade.hpp>
 
 #include "../../utils/log.hpp"
 #include "./console_variable.hpp"
+#include "./pattern_scan.hpp"
 #ifdef FATE_EXTRA_TRACY
 #include <format>
 #include "./tracy_zones.hpp"
 #endif
 
 namespace fate_extra::texture_loading {
+
+using namespace std::string_view_literals;
 
 struct State {
   reshade::api::device* device = nullptr;
@@ -27,9 +31,16 @@ inline State state;
 
 inline constexpr int32_t LIMIT_MB = 20;
 
-inline constexpr std::array<int, 21> PATTERN = {
+inline constexpr std::array<int, 42> PATTERN = {
     0x8B, 0x04, 0x8F, 0x89, 0x03, 0x80, 0x3D, -1, -1, -1, -1,
     0x00, 0x48, 0x8B, 0x3D, -1, -1, -1, -1, 0x74, 0x13,
+    0xFF, 0x15, -1, -1, -1, -1, 0x33, 0xC9, 0x3B, 0x05, -1, -1,
+    -1, -1, 0x0F, 0x95, 0xC1, 0xEB, 0x02, 0x33, 0xC9,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 2> TEXTURE_LOADING_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x61u, .bytes = "\x8B\x04\x8F"sv},  // console variable values (game, render thread)
+    pattern_scan::ByteCheck{.offset = 0x64u, .bytes = "\x89\x43\x04"sv},  // streaming settings limit
 };
 
 inline void OnInitDevice(reshade::api::device* device) {
@@ -63,6 +74,16 @@ inline void OnInitDevice(reshade::api::device* device) {
         case console_variable::ScanStatus::OK:
           break;
       }
+      return;
+    }
+    const auto text = pattern_scan::GetMainModuleText();
+    const uint8_t* const match = text.status == pattern_scan::MainModuleTextStatus::OK
+        ? pattern_scan::FindUniquePattern(text.begin, text.size, PATTERN)
+        : nullptr;
+    if (match == nullptr
+        || !pattern_scan::MatchesAll(text, match - 0x37, TEXTURE_LOADING_CHECKS)) {
+      renodx::utils::log::w("fate-extra texture_loading: cvar fields do not match; texture loading limit not applied.");
+      state.variable = {};
       return;
     }
   }

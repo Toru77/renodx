@@ -3,7 +3,6 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <cstring>
 #include <exception>
 
 #include <include/reshade.hpp>
@@ -104,10 +103,12 @@ inline void OnInitDevice(reshade::api::device* device) {
     if (upsampling_match == nullptr) {
       renodx::utils::log::w("fate-extra render_scale: TemporalAA upsampling pattern not found; set r.TemporalAA.Upsampling=1 in Engine.ini.");
     } else {
-      int32_t displacement = 0;
-      std::memcpy(&displacement, upsampling_match + 19, sizeof(displacement));
-      state.temporal_aa_upsampling = reinterpret_cast<int32_t**>(
-          const_cast<uint8_t*>(upsampling_match + 23 + displacement));
+      const uint8_t* const variable = pattern_scan::ResolveRelative(upsampling_match + 19);
+      if (variable == nullptr) {
+        renodx::utils::log::w("fate-extra render_scale: TemporalAA upsampling variable is outside the main module; automatic upsampling unavailable.");
+      } else {
+        state.temporal_aa_upsampling = reinterpret_cast<int32_t**>(const_cast<uint8_t*>(variable));
+      }
     }
   }
 

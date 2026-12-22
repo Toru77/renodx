@@ -1,13 +1,9 @@
 #pragma once
 
-#include <Windows.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 #include <include/reshade.hpp>
 
@@ -25,9 +21,10 @@ struct State {
 };
 inline State state;
 
-inline constexpr std::array<int, 26> UPLOAD_PAGES_PATTERN = {
+inline constexpr std::array<int, 37> UPLOAD_PAGES_PATTERN = {
     0x8B, 0x05, -1, -1, -1, -1, 0x41, 0x39, 0x87, 0x98, 0x07, 0x00, 0x00,
     0x0F, 0x8E, -1, -1, -1, -1, 0x49, 0x8B, 0x87, 0x68, 0x07, 0x00, 0x00,
+    0x48, 0x8B, 0x48, 0x20, 0x48, 0x8B, 0x89, 0x70, 0x05, 0x00, 0x00,
 };
 
 inline int32_t ApplySetting() {
@@ -69,27 +66,12 @@ inline void OnInitDevice(reshade::api::device* device) {
       renodx::utils::log::w("fate-extra upload_pages: upload pages pattern not found; Keep Upload Memory unavailable.");
       return;
     }
-    const HMODULE module = GetModuleHandleW(nullptr);
-    if (module == nullptr) {
-      renodx::utils::log::w("fate-extra upload_pages: main module is unavailable; Keep Upload Memory unavailable.");
-      return;
-    }
-    const auto* const module_base = reinterpret_cast<const uint8_t*>(module);
-    const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_base);
-    const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(module_base + dos->e_lfanew);
-    const std::size_t image_size = nt->OptionalHeader.SizeOfImage;
-    int32_t displacement = 0;
-    std::memcpy(&displacement, match + 2, sizeof(displacement));
-    const intptr_t target_address = reinterpret_cast<intptr_t>(match + 6) + displacement;
-    const intptr_t image_start = reinterpret_cast<intptr_t>(module_base);
-    if ((static_cast<uintptr_t>(target_address) & (alignof(int32_t) - 1u)) != 0
-        || target_address < image_start
-        || static_cast<std::size_t>(target_address - image_start) > image_size
-        || image_size - static_cast<std::size_t>(target_address - image_start) < sizeof(int32_t)) {
+    const uint8_t* const target = pattern_scan::ResolveRelative(match + 2);
+    if (target == nullptr || (reinterpret_cast<uintptr_t>(target) & (alignof(int32_t) - 1u)) != 0) {
       renodx::utils::log::w("fate-extra upload_pages: upload pages target is outside the main module; Keep Upload Memory unavailable.");
       return;
     }
-    auto* const value = reinterpret_cast<int32_t*>(target_address);
+    auto* const value = reinterpret_cast<int32_t*>(const_cast<uint8_t*>(target));
     const int32_t original = std::atomic_ref<int32_t>(*value).load(std::memory_order_relaxed);
     if (original < 0 || original > 64) {
       renodx::utils::log::w("fate-extra upload_pages: upload pages value is outside 0 to 64; Keep Upload Memory unavailable.");

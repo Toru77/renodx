@@ -11,6 +11,7 @@
 #include <format>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <system_error>
 #ifdef FATE_EXTRA_TRACY
 #include "./tracy_zones.hpp"
@@ -25,6 +26,8 @@
 #include "./pattern_scan.hpp"
 
 namespace fate_extra::scene_texture_early {
+
+using namespace std::string_view_literals;
 
 struct Size {
   int32_t width = 0;
@@ -65,6 +68,11 @@ inline constexpr std::array<int, 54> COMPUTE_DESIRED_SIZE_PATTERN = {
     0x40, 0x53, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x38, 0x49, 0x63, 0x40, 0x08, 0x4C, 0x8B, 0xF2, 0x48, 0x89, 0x6C,
     0x24, 0x58, 0x48, 0x8B, 0xD9, 0x48, 0x89, 0x74, 0x24, 0x60, 0x40, 0x32, 0xED, 0x4C, 0x89, 0x64, 0x24, 0x30,
     0x33, 0xF6, 0x4C, 0x89, 0x6C, 0x24, 0x28, 0x45, 0x32, 0xE4, 0x4C, 0x89, 0x7C, 0x24, 0x20, 0x4D, 0x8B, 0xE8,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 2> COMPUTE_DESIRED_SIZE_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x172u, .bytes = "\x45\x89\x46\x04"sv},  // FIntPoint out y
+    pattern_scan::ByteCheck{.offset = 0x176u, .bytes = "\x41\x89\x06"sv},  // FIntPoint out x
 };
 
 inline FIntPoint* __fastcall HookComputeDesiredSize(
@@ -208,6 +216,11 @@ inline void OnInitDevice(reshade::api::device* device) {
     if (compute_desired_size == nullptr) {
       renodx::utils::log::w(
           "fate-extra scene_texture_early: compute desired size pattern not found; Size Scene Textures Early unavailable.");
+      return;
+    }
+    if (!pattern_scan::MatchesAll(text, compute_desired_size, COMPUTE_DESIRED_SIZE_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra scene_texture_early: desired size fields do not match; Size Scene Textures Early unavailable.");
       return;
     }
     state.compute_desired_size =

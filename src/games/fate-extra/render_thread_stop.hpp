@@ -6,8 +6,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <exception>
+#include <string_view>
 
 #include <include/reshade.hpp>
 
@@ -18,6 +18,8 @@
 #include "./render_target_wait.hpp"
 
 namespace fate_extra::render_thread_stop {
+
+using namespace std::string_view_literals;
 
 using WaitForDispatch = void(__fastcall*)(void* command_list);
 using WaitForRhiThread = void(__fastcall*)(void* command_list);
@@ -48,7 +50,7 @@ struct State {
 };
 inline State state;
 
-inline constexpr std::array<int, 38> RENDER_THREAD_STOP_PATTERN = {
+inline constexpr std::array<int, 68> RENDER_THREAD_STOP_PATTERN = {
     0x49, 0x8B, 0xCC, 0xE8, -1, -1, -1, -1,
     0x49, 0x8B, 0xCC, 0xE8, -1, -1, -1, -1,
     0xB2, 0x01,
@@ -56,11 +58,23 @@ inline constexpr std::array<int, 38> RENDER_THREAD_STOP_PATTERN = {
     0xE8, -1, -1, -1, -1,
     0x33, 0xC9,
     0xE8, -1, -1, -1, -1,
+    0x8B, 0xD3,
+    0x48, 0x8D, 0x0D, -1, -1, -1, -1,
+    0xE8, -1, -1, -1, -1,
+    0x48, 0x8D, 0x0D, -1, -1, -1, -1,
+    0xE8, -1, -1, -1, -1,
+    0x49, 0x8B, 0x55, 0x08,
 };
 
-inline constexpr std::array<int, 17> CREATE_RHI_FENCE_PATTERN = {
+// Command list state; extended with neighbouring instructions.
+inline constexpr std::array<int, 42> CREATE_RHI_FENCE_PATTERN = {
     0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x80,
-    0x3D,
+    0x3D, -1, -1, -1, -1, 0x00, 0x41, 0x0F, 0xB6, 0xE8, 0x48, 0x8B, 0xDA, 0x48, 0x8B, 0xF1, 0x0F,
+    0x84, -1, -1, -1, -1, 0x4C, 0x8B, 0x49, 0x30,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> CREATE_RHI_FENCE_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0xD2u, .bytes = "\x48\x89\x03"sv},  // returned fence reference
 };
 
 inline constexpr std::size_t WAIT_DISPATCH_RETURN_OFFSET = 8u;
@@ -162,6 +176,7 @@ inline void OnInitPipeline(
 inline void OnInitDevice(reshade::api::device* device) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
   if (state.installed) return;
+  // render_target_wait proved the shared fence reference count before hooking WAIT.
   if (!render_target_wait::state.installed) return;
 
   static bool scanned = false;
@@ -180,34 +195,16 @@ inline void OnInitDevice(reshade::api::device* device) {
           "fate-extra render_thread_stop: stop site pattern not found; Skip Render Thread Stop unavailable.");
       return;
     }
-    const std::size_t stop_offset = static_cast<std::size_t>(stop_match - text.begin);
-    if (stop_offset > text.size
-        || text.size - stop_offset <= FLUSH_PENDING_DELETES_RETURN_OFFSET) {
-      renodx::utils::log::w(
-          "fate-extra render_thread_stop: stop site return addresses are out of range; Skip Render Thread Stop unavailable.");
-      return;
-    }
-    const auto resolve_call = [&](std::size_t return_offset) -> const uint8_t* {
-      if (return_offset < 5u || return_offset >= text.size) return nullptr;
-      const std::size_t call_offset = return_offset - 5u;
-      if (text.begin[call_offset] != 0xE8) return nullptr;
-      int32_t displacement = 0;
-      std::memcpy(&displacement, text.begin + call_offset + 1u, sizeof(displacement));
-      const intptr_t target_offset =
-          static_cast<intptr_t>(return_offset) + displacement;
-      if (target_offset < 0 || static_cast<std::size_t>(target_offset) >= text.size) return nullptr;
-      return text.begin + target_offset;
-    };
-    const uint8_t* const wait_for_dispatch =
-        resolve_call(stop_offset + WAIT_DISPATCH_RETURN_OFFSET);
-    const uint8_t* const wait_for_rhi_thread =
-        resolve_call(stop_offset + WAIT_RHI_THREAD_RETURN_OFFSET);
-    const uint8_t* const wait_for_tasks =
-        resolve_call(stop_offset + WAIT_TASKS_RETURN_OFFSET);
-    const uint8_t* const flush_pipeline_caches =
-        resolve_call(stop_offset + FLUSH_PIPELINE_CACHES_RETURN_OFFSET);
-    const uint8_t* const flush_pending_deletes =
-        resolve_call(stop_offset + FLUSH_PENDING_DELETES_RETURN_OFFSET);
+    const uint8_t* const wait_for_dispatch = pattern_scan::ResolveCall(
+        text, stop_match + WAIT_DISPATCH_RETURN_OFFSET - 5u);
+    const uint8_t* const wait_for_rhi_thread = pattern_scan::ResolveCall(
+        text, stop_match + WAIT_RHI_THREAD_RETURN_OFFSET - 5u);
+    const uint8_t* const wait_for_tasks = pattern_scan::ResolveCall(
+        text, stop_match + WAIT_TASKS_RETURN_OFFSET - 5u);
+    const uint8_t* const flush_pipeline_caches = pattern_scan::ResolveCall(
+        text, stop_match + FLUSH_PIPELINE_CACHES_RETURN_OFFSET - 5u);
+    const uint8_t* const flush_pending_deletes = pattern_scan::ResolveCall(
+        text, stop_match + FLUSH_PENDING_DELETES_RETURN_OFFSET - 5u);
     if (wait_for_dispatch == nullptr || wait_for_rhi_thread == nullptr
         || wait_for_tasks == nullptr || flush_pipeline_caches == nullptr
         || flush_pending_deletes == nullptr) {
@@ -215,10 +212,12 @@ inline void OnInitDevice(reshade::api::device* device) {
           "fate-extra render_thread_stop: stop site targets are missing or outside .text; Skip Render Thread Stop unavailable.");
       return;
     }
-    const std::size_t flush_offset = static_cast<std::size_t>(flush_pending_deletes - text.begin);
-    if (text.size - flush_offset <= FLUSH_PENDING_DELETES_WAIT_RHI_THREAD_RETURN_OFFSET
-        || resolve_call(flush_offset + FLUSH_PENDING_DELETES_WAIT_DISPATCH_RETURN_OFFSET) != wait_for_dispatch
-        || resolve_call(flush_offset + FLUSH_PENDING_DELETES_WAIT_RHI_THREAD_RETURN_OFFSET) != wait_for_rhi_thread) {
+    if (pattern_scan::ResolveCall(
+            text, flush_pending_deletes + FLUSH_PENDING_DELETES_WAIT_DISPATCH_RETURN_OFFSET - 5u)
+            != wait_for_dispatch
+        || pattern_scan::ResolveCall(
+               text, flush_pending_deletes + FLUSH_PENDING_DELETES_WAIT_RHI_THREAD_RETURN_OFFSET - 5u)
+               != wait_for_rhi_thread) {
       renodx::utils::log::w(
           "fate-extra render_thread_stop: FlushPendingDeletes inner waits do not match; Skip Render Thread Stop unavailable.");
       return;
@@ -228,6 +227,18 @@ inline void OnInitDevice(reshade::api::device* device) {
     if (create_rhi_fence == nullptr) {
       renodx::utils::log::w(
           "fate-extra render_thread_stop: CreateRhiFence pattern not found; Skip Render Thread Stop unavailable.");
+      return;
+    }
+    if (!pattern_scan::MatchesAll(text, create_rhi_fence, CREATE_RHI_FENCE_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra render_thread_stop: CreateRhiFence fields do not match; Skip Render Thread Stop unavailable.");
+      return;
+    }
+    const uint8_t* const transition_code = render_target_wait::state.transition_targets_writable_code;
+    if (transition_code == nullptr
+        || pattern_scan::ResolveCall(text, transition_code + 0x1EC) != create_rhi_fence) {
+      renodx::utils::log::w(
+          "fate-extra render_thread_stop: transition fence call does not match; Skip Render Thread Stop unavailable.");
       return;
     }
     state.wait_for_dispatch = reinterpret_cast<WaitForDispatch>(

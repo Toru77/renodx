@@ -5,8 +5,8 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <cstring>
 #include <exception>
+#include <string_view>
 #include <utility>
 
 #include <include/reshade.hpp>
@@ -17,6 +17,8 @@
 #include "./pattern_scan.hpp"
 
 namespace fate_extra::render_target_wait {
+
+using namespace std::string_view_literals;
 
 struct alignas(16) Pool {
   uint8_t reserved0[0x30];
@@ -40,6 +42,7 @@ struct State {
   uint32_t count = 0u;
   bool deferring = false;
   bool installed = false;
+  const uint8_t* transition_targets_writable_code = nullptr;
 };
 inline State state;
 
@@ -59,6 +62,22 @@ inline constexpr std::array<int, 38> WAIT_FOR_TRANSITION_FENCE_PATTERN = {
 inline constexpr std::array<int, 24> TIDY_WAIT_CALL_SITE_PATTERN = {
     0x48, 0x8B, 0xCF, 0xE8, -1, -1, -1, -1, 0x44, 0x38, 0x77, 0x61, 0x74, 0x08, 0x44, 0x88,
     0x77, 0x61, 0xC6, 0x47, 0x69, 0x01, 0x65, 0x48,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 4> WAIT_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x38u, .bytes = "\xF0\x0F\xC1\x41\x48"sv},  // graph event reference count, shared with render_thread_stop
+    pattern_scan::ByteCheck{.offset = 0x47u, .bytes = "\x8B\x46\x3C"sv},  // pending targets max
+    pattern_scan::ByteCheck{.offset = 0x4Au, .bytes = "\x48\x8B\x5E\x30"sv},  // pending targets data
+    pattern_scan::ByteCheck{.offset = 0x4Eu, .bytes = "\x8B\x7E\x38"sv},  // pending targets count
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> TRANSITION_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x1F1u, .bytes = "\x49\x83\xC7\x58"sv},  // transition fence field
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 2> EVENT_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x19u, .bytes = "\xF0\x48\x0F\xB1\x4A\x08"sv},  // graph event state
+    pattern_scan::ByteCheck{.offset = 0x1Fu, .bytes = "\x48\xC1\xE8\x1A"sv},  // fence complete bit
 };
 
 inline bool IsFenceComplete(void* fence) {
@@ -143,11 +162,17 @@ inline void OnInitDevice(reshade::api::device* device) {
       renodx::utils::log::w("fate-extra render_target_wait: render target pool patterns not found; Skip Render Target Wait unavailable.");
       return;
     }
-    int32_t displacement = 0;
-    std::memcpy(&displacement, transition_match + 46, sizeof(displacement));
-    const intptr_t target_offset =
-        static_cast<intptr_t>(transition_match - text.begin) + 50 + displacement;
-    if (target_offset != static_cast<intptr_t>(wait_match - text.begin)) {
+    if (!pattern_scan::MatchesAll(text, wait_match, WAIT_CHECKS)
+        || !pattern_scan::MatchesAll(text, transition_match, TRANSITION_CHECKS)) {
+      renodx::utils::log::w("fate-extra render_target_wait: render target pool fields do not match; Skip Render Target Wait unavailable.");
+      return;
+    }
+    const uint8_t* const event = pattern_scan::ResolveCall(text, wait_match + 0x1D);
+    if (event == nullptr || !pattern_scan::MatchesAll(text, event, EVENT_CHECKS)) {
+      renodx::utils::log::w("fate-extra render_target_wait: fence wait fields do not match; Skip Render Target Wait unavailable.");
+      return;
+    }
+    if (pattern_scan::ResolveCall(text, transition_match + 0x2D) != wait_match) {
       renodx::utils::log::w("fate-extra render_target_wait: render target pool wait call does not match; Skip Render Target Wait unavailable.");
       return;
     }
@@ -155,21 +180,16 @@ inline void OnInitDevice(reshade::api::device* device) {
         pattern_scan::FindUniquePattern(text.begin, text.size, TIDY_WAIT_CALL_SITE_PATTERN);
     if (tidy_match == nullptr) {
       renodx::utils::log::w("fate-extra render_target_wait: render target pool tidy-up wait call site pattern not found; tidying waits cannot be skipped.");
+    } else if (pattern_scan::ResolveCall(text, tidy_match + 3) != wait_match) {
+      renodx::utils::log::w("fate-extra render_target_wait: render target pool tidy-up wait call does not match; tidying waits cannot be skipped.");
     } else {
-      int32_t tidy_displacement = 0;
-      std::memcpy(&tidy_displacement, tidy_match + 4, sizeof(tidy_displacement));
-      const intptr_t tidy_target_offset =
-          static_cast<intptr_t>(tidy_match - text.begin) + 8 + tidy_displacement;
-      if (tidy_target_offset != static_cast<intptr_t>(wait_match - text.begin)) {
-        renodx::utils::log::w("fate-extra render_target_wait: render target pool tidy-up wait call does not match; tidying waits cannot be skipped.");
-      } else {
-        state.tidy_wait_return = tidy_match + 8;
-      }
+      state.tidy_wait_return = tidy_match + 8;
     }
     state.transition_targets_writable = reinterpret_cast<State::TransitionTargetsWritable>(
         const_cast<uint8_t*>(transition_match));
     state.wait_for_transition_fence = reinterpret_cast<State::WaitForTransitionFence>(
         const_cast<uint8_t*>(wait_match));
+    state.transition_targets_writable_code = transition_match;
   }
 
   if (state.transition_targets_writable == nullptr || state.wait_for_transition_fence == nullptr) return;
@@ -187,6 +207,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.transition_targets_writable = nullptr;
     state.wait_for_transition_fence = nullptr;
     state.tidy_wait_return = nullptr;
+    state.transition_targets_writable_code = nullptr;
     state.device = nullptr;
     renodx::utils::log::e("fate-extra render_target_wait: hook installation failed: ", error.what());
   }

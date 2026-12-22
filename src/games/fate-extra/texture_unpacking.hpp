@@ -9,6 +9,7 @@
 #include <cstring>
 #include <exception>
 #include <shared_mutex>
+#include <string_view>
 #include <vector>
 #ifdef FATE_EXTRA_TRACY
 #include <format>
@@ -24,6 +25,8 @@
 #include "./pattern_scan.hpp"
 
 namespace fate_extra::texture_unpacking {
+
+using namespace std::string_view_literals;
 
 using UnpackTextureBlock = void(__fastcall*)(uint8_t* task, void* new_tasks, int32_t thread);
 
@@ -51,6 +54,26 @@ inline constexpr std::array<int, 34> UNPACK_TEXTURE_BLOCK_PATTERN = {
     0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20,
     0x41, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xFA, 0x48, 0x8B, 0xF1, 0x48, 0x8B, 0x51,
     0x18, 0x41, 0x8B, 0xD8,
+};
+
+inline constexpr std::array<int, 43> READ_REQUEST_CONSTRUCTOR_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89, 0x7C, 0x24, 0x18, 0x41,
+    0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x45, 0x33, 0xE4, 0x48, 0x8D, 0x05, -1,
+    -1, -1, -1, 0x4C, 0x39, 0xA4, 0x24, 0xA0, 0x00, 0x00, 0x00,
+};
+
+inline constexpr std::array<int, 34> PAK_READ_REQUEST_PATTERN = {
+    0x44, 0x89, 0x4C, 0x24, 0x20, 0x53, 0x56, 0x41, 0x54, 0x41, 0x55, 0x48, 0x81, 0xEC, 0x88, 0x00,
+    0x00, 0x00, 0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x41, 0x8B, 0xD9, 0x4D,
+    0x8B, 0xE0,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> BLOCK_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0xF9u, .bytes = "\x48\x8B\x0E"sv},  // compressed block read request
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> READ_REQUEST_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x10Eu, .bytes = "\x89\x8F\xB0\x00\x00\x00"sv},  // pak read request priority and flags
 };
 
 inline void __fastcall HookUnpackTextureBlock(uint8_t* task, void* new_tasks, int32_t thread) {
@@ -195,6 +218,36 @@ inline void OnInitDevice(reshade::api::device* device) {
     if (unpack_texture_block == nullptr) {
       renodx::utils::log::w(
           "fate-extra texture_unpacking: unpack textures pattern not found; Unpack Textures On One Core unavailable.");
+      return;
+    }
+    const uint8_t* const block = pattern_scan::ResolveCall(text, unpack_texture_block + 0x26);
+    if (block == nullptr || !pattern_scan::MatchesAll(text, block, BLOCK_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra texture_unpacking: unpack block fields do not match; Unpack Textures On One Core unavailable.");
+      return;
+    }
+    const uint8_t* const read_request_constructor =
+        pattern_scan::FindUniquePattern(text.begin, text.size, READ_REQUEST_CONSTRUCTOR_PATTERN);
+    if (read_request_constructor == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra texture_unpacking: read request constructor pattern not found; Unpack Textures On One Core unavailable.");
+      return;
+    }
+    if (!pattern_scan::MatchesAll(text, read_request_constructor, READ_REQUEST_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra texture_unpacking: read request fields do not match; Unpack Textures On One Core unavailable.");
+      return;
+    }
+    const uint8_t* const pak_read_request =
+        pattern_scan::FindUniquePattern(text.begin, text.size, PAK_READ_REQUEST_PATTERN);
+    if (pak_read_request == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra texture_unpacking: pak read request pattern not found; Unpack Textures On One Core unavailable.");
+      return;
+    }
+    if (pattern_scan::ResolveCall(text, pak_read_request + 0x596) != read_request_constructor) {
+      renodx::utils::log::w(
+          "fate-extra texture_unpacking: pak read request constructor call does not match; Unpack Textures On One Core unavailable.");
       return;
     }
     state.unpack_texture_block =

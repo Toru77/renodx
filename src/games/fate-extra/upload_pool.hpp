@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <string_view>
 
 #include <include/reshade.hpp>
 
@@ -15,6 +16,8 @@
 #include "./pattern_scan.hpp"
 
 namespace fate_extra::upload_pool {
+
+using namespace std::string_view_literals;
 
 using CreatePool = void*(__fastcall*)(uint8_t* allocator, uint32_t minimum_size);
 using Cleanup = void(__fastcall*)(uint8_t* allocator, uint64_t lag);
@@ -36,6 +39,39 @@ inline constexpr std::array<int, 34> CLEANUP_PATTERN = {
     0x48, 0x8B, 0xC4, 0x48, 0x89, 0x50, 0x10, 0x48, 0x89, 0x48, 0x08, 0x57,
     0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x48, 0x89, 0x58, 0xF0, 0x48,
     0x8D, 0x79, 0x38, 0x48, 0x89, 0x68, 0xE8, 0x48, 0x8B, 0xD9,
+};
+
+inline constexpr std::array<int, 41> UPLOAD_ALLOCATE_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57,
+    0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x8B, 0x29, 0x4C, 0x8B, 0xF1, 0x49, 0x8B,
+    0xC9, 0x49, 0x8B, 0xF9, 0x45, 0x8B, 0xF8, 0x8B, 0xDA,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 2> UPLOAD_ALLOCATE_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x60u, .bytes = "\x41\x3B\x76\x44"sv},  // largest allocation (owner + 0x44 = allocator + 0x34)
+    pattern_scan::ByteCheck{.offset = 0x69u, .bytes = "\x49\x8D\x4E\x10"sv},  // allocator inside its owner
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 2> CREATE_POOL_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x71u, .bytes = "\x8B\x73\x7C"sv},  // smallest block
+    pattern_scan::ByteCheck{.offset = 0x90u, .bytes = "\x0F\x10\x43\x10"sv},  // heap type copied to new block
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> BLOCK_START_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x46u, .bytes = "\x44\x8B\x41\x10"sv},  // block heap type used for CreateHeap
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 10> CLEANUP_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x44u, .bytes = "\x4C\x8D\xA3\x88\x00\x00\x00"sv},  // allocator blocks
+    pattern_scan::ByteCheck{.offset = 0x83u, .bytes = "\x48\x8D\x5E\x38"sv},  // block lock
+    pattern_scan::ByteCheck{.offset = 0x1E4u, .bytes = "\x48\x63\x93\x90\x00\x00\x00"sv},  // allocator block count
+    pattern_scan::ByteCheck{.offset = 0x228u, .bytes = "\x48\x63\x81\xC0\x00\x00\x00"sv},  // block highest order
+    pattern_scan::ByteCheck{.offset = 0x22Fu, .bytes = "\x48\x8D\x14\x80"sv},  // free list size *5
+    pattern_scan::ByteCheck{.offset = 0x233u, .bytes = "\x48\xC1\xE2\x04"sv},  // free list size <<4
+    pattern_scan::ByteCheck{.offset = 0x237u, .bytes = "\x48\x03\x91\xA8\x00\x00\x00"sv},  // block free lists
+    pattern_scan::ByteCheck{.offset = 0x23Eu, .bytes = "\x8B\x42\x08"sv},  // free list count
+    pattern_scan::ByteCheck{.offset = 0x241u, .bytes = "\x2B\x42\x34"sv},  // free list unused
+    pattern_scan::ByteCheck{.offset = 0x24Du, .bytes = "\x48\x8B\x91\xB8\x00\x00\x00"sv},  // block last used
 };
 
 inline bool IsUploadAllocator(const uint8_t* allocator) {
@@ -146,15 +182,53 @@ inline void OnInitDevice(reshade::api::device* device) {
       renodx::utils::log::w("fate-extra upload_pool: create pool pattern not found; Large Upload Pool unavailable.");
       return;
     }
-    state.create_pool = reinterpret_cast<CreatePool>(const_cast<uint8_t*>(match));
+    const uint8_t* const upload_allocate =
+        pattern_scan::FindUniquePattern(text.begin, text.size, UPLOAD_ALLOCATE_PATTERN);
+    if (upload_allocate == nullptr) {
+      renodx::utils::log::w("fate-extra upload_pool: upload allocate pattern not found; Large Upload Pool unavailable.");
+      return;
+    }
     const uint8_t* const cleanup_match =
         pattern_scan::FindUniquePattern(text.begin, text.size, CLEANUP_PATTERN);
-    if (cleanup_match == nullptr) {
+    const uint8_t* const multi_allocate =
+        pattern_scan::ResolveCall(text, upload_allocate + 0x72);
+    const uint8_t* const block_allocate = multi_allocate != nullptr
+        ? pattern_scan::ResolveCall(text, multi_allocate + 0x64)
+        : nullptr;
+    const uint8_t* const block_inner = block_allocate != nullptr
+        ? pattern_scan::ResolveCall(text, block_allocate + 0xDC)
+        : nullptr;
+    const uint8_t* const block_start = block_inner != nullptr
+        ? pattern_scan::ResolveCall(text, block_inner + 0x3A)
+        : nullptr;
+    if (multi_allocate == nullptr || block_allocate == nullptr
+        || block_inner == nullptr || block_start == nullptr
+        || pattern_scan::ResolveCall(text, multi_allocate + 0x85) != match
+        || (cleanup_match != nullptr
+            && pattern_scan::ResolveCall(text, upload_allocate + 0x5B) != cleanup_match)) {
+      renodx::utils::log::w(
+          "fate-extra upload_pool: upload pool call chain does not match; Large Upload Pool unavailable.");
+      return;
+    }
+    if (!pattern_scan::MatchesAll(text, upload_allocate, UPLOAD_ALLOCATE_CHECKS)
+        || !pattern_scan::MatchesAll(text, match, CREATE_POOL_CHECKS)
+        || !pattern_scan::MatchesAll(text, block_start, BLOCK_START_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra upload_pool: upload pool fields do not match; Large Upload Pool unavailable.");
+      return;
+    }
+    if (cleanup_match != nullptr) {
+      if (!pattern_scan::MatchesAll(text, cleanup_match, CLEANUP_CHECKS)) {
+        renodx::utils::log::w(
+            "fate-extra upload_pool: cleanup fields do not match; keeping one empty upload block is unavailable.");
+      } else {
+        state.cleanup = reinterpret_cast<Cleanup>(const_cast<uint8_t*>(cleanup_match));
+      }
+    } else {
       renodx::utils::log::w(
           "fate-extra upload_pool: cleanup pattern not found; keeping one empty upload block is unavailable.");
-    } else {
-      state.cleanup = reinterpret_cast<Cleanup>(const_cast<uint8_t*>(cleanup_match));
     }
+    state.create_pool = reinterpret_cast<CreatePool>(const_cast<uint8_t*>(match));
   }
 
   if (state.create_pool == nullptr) return;

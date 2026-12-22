@@ -37,23 +37,11 @@ inline ScanStatus Scan(
   if (text.status != pattern_scan::MainModuleTextStatus::OK) return ScanStatus::TEXT_UNAVAILABLE;
   const uint8_t* const match = pattern_scan::FindUniquePattern(text.begin, text.size, pattern);
   if (match == nullptr) return ScanStatus::PATTERN_NOT_FOUND;
-  const HMODULE module = GetModuleHandleW(nullptr);
-  if (module == nullptr) return ScanStatus::MODULE_UNAVAILABLE;
-  const auto* const module_base = reinterpret_cast<const uint8_t*>(module);
-  const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_base);
-  const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(module_base + dos->e_lfanew);
-  const std::size_t image_size = nt->OptionalHeader.SizeOfImage;
-  int32_t displacement = 0;
-  std::memcpy(&displacement, match + displacement_offset, sizeof(displacement));
-  const intptr_t target_address = reinterpret_cast<intptr_t>(match + displacement_offset + 4) + displacement;
-  const intptr_t image_start = reinterpret_cast<intptr_t>(module_base);
-  if (target_address < image_start
-      || static_cast<std::size_t>(target_address - image_start) > image_size
-      || image_size - static_cast<std::size_t>(target_address - image_start) < sizeof(int32_t*)) {
-    return ScanStatus::TARGET_OUTSIDE_MODULE;
-  }
+  if (GetModuleHandleW(nullptr) == nullptr) return ScanStatus::MODULE_UNAVAILABLE;
+  const uint8_t* const target = pattern_scan::ResolveRelative(match + displacement_offset);
+  if (target == nullptr) return ScanStatus::TARGET_OUTSIDE_MODULE;
   int32_t* values = nullptr;
-  std::memcpy(&values, reinterpret_cast<const void*>(target_address), sizeof(values));
+  std::memcpy(&values, target, sizeof(values));
   if (values == nullptr) return ScanStatus::NULL_POINTER;
   const int32_t game_thread_value = std::atomic_ref<int32_t>(values[0]).load(std::memory_order_relaxed);
   const int32_t render_thread_value = std::atomic_ref<int32_t>(values[1]).load(std::memory_order_relaxed);

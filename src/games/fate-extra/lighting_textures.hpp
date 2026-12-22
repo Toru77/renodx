@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <string_view>
 
 #include <include/reshade.hpp>
 
@@ -17,6 +18,8 @@
 #include "./pattern_scan.hpp"
 
 namespace fate_extra::lighting_textures {
+
+using namespace std::string_view_literals;
 
 using CreateLayerTexture = void(__fastcall*)(void* layer, const void* dimensions);
 using AllocateTexture = HRESULT(__fastcall*)(
@@ -83,6 +86,21 @@ inline constexpr std::array<int, 22> RESET_LOCATION_PATTERN = {
 inline constexpr std::array<int, 23> SET_LOCATION_RESOURCE_PATTERN = {
     0x48, 0x8B, 0x82, 0x08, 0x01, 0x00, 0x00, 0x48, 0x89, 0x51, 0x10, 0x48, 0x89, 0x41, 0x48,
     0x48, 0x8D, 0x42, 0x30, 0x4C, 0x8B, 0x42, 0x28,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 12> ALLOCATE_TEXTURE_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x27u, .bytes = "\x48\x8B\x01"sv},  // pool object
+    pattern_scan::ByteCheck{.offset = 0x46u, .bytes = "\x4C\x8B\x60\x20"sv},  // pool adapter
+    pattern_scan::ByteCheck{.offset = 0x119u, .bytes = "\x48\x8B\x48\x18"sv},  // adapter device
+    pattern_scan::ByteCheck{.offset = 0x12Au, .bytes = "\x48\x8D\x43\x10"sv},  // pool allocator
+    pattern_scan::ByteCheck{.offset = 0x1ABu, .bytes = "\x48\x89\x57\x58"sv},  // location size
+    pattern_scan::ByteCheck{.offset = 0x1B3u, .bytes = "\x44\x89\x67\x28"sv},  // location heap offset
+    pattern_scan::ByteCheck{.offset = 0x1B7u, .bytes = "\xC7\x47\x08\x02\x00\x00\x00"sv},  // location type placed
+    pattern_scan::ByteCheck{.offset = 0x1BEu, .bytes = "\x48\x89\x47\x20"sv},  // location allocator
+    pattern_scan::ByteCheck{.offset = 0x1C2u, .bytes = "\xC6\x47\x61\x01"sv},  // location transient flag
+    pattern_scan::ByteCheck{.offset = 0x1C6u, .bytes = "\x4C\x89\x67\x50"sv},  // location offset in resource
+    pattern_scan::ByteCheck{.offset = 0x1D4u, .bytes = "\xF0\x0F\xC1\x73\x08"sv},  // heap reference count
+    pattern_scan::ByteCheck{.offset = 0x1E7u, .bytes = "\xFF\x10"sv},  // heap vtable destructor slot
 };
 
 inline void __fastcall HookCreateLayerTextureA(void* layer, const void* dimensions) {
@@ -228,6 +246,15 @@ inline void OnInitDevice(reshade::api::device* device) {
         || set_location_resource == nullptr) {
       renodx::utils::log::w(
           "fate-extra lighting_textures: one or more patterns were not found; Pool Lighting Textures unavailable.");
+      return;
+    }
+    if (!pattern_scan::MatchesAll(text, allocate_texture, ALLOCATE_TEXTURE_CHECKS)
+        || pattern_scan::ResolveCall(text, allocate_texture + 0x56) != reset_location
+        || pattern_scan::ResolveCall(text, allocate_texture + 0x145) != pool_allocate
+        || pattern_scan::ResolveCall(text, allocate_texture + 0x194) != create_placed
+        || pattern_scan::ResolveCall(text, allocate_texture + 0x1CA) != set_location_resource) {
+      renodx::utils::log::w(
+          "fate-extra lighting_textures: texture allocation fields or calls do not match; Pool Lighting Textures unavailable.");
       return;
     }
     state.create_layer_texture_a =
