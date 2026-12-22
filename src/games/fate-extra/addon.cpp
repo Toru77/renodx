@@ -32,6 +32,7 @@
 #include "./early_light_textures.hpp"
 #include "./early_menus.hpp"
 #include "./early_textures.hpp"
+#include "./event_scripts.hpp"
 #include "./feedback_buffer.hpp"
 #include "./field_objects.hpp"
 #include "./font_setup.hpp"
@@ -698,6 +699,18 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return fate_extra::last_text_only::state.installed; },
     },
     new renodx::utils::settings::Setting{
+        .key = "SlowEventScripts",
+        .binding = &options::slow_event_scripts,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Slow Event Scripts In Cutscenes",
+        .section = "Performance",
+        .tooltip = "Runs the interact and look-at scripts of characters on every 8th frame while a cutscene plays.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::event_scripts::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
         .key = "UnpackTexturesOnOneCore",
         .binding = &options::unpack_textures_on_one_core,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
@@ -928,6 +941,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::cutscene_state::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::memory_cleanup::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::event_scripts::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::field_objects::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::lighting_updates::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::hidden_objects::OnInitDevice);
@@ -990,6 +1004,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::delay_battle_start::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::cutscene_state::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::memory_cleanup::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::event_scripts::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::field_objects::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_textures::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::hidden_objects::OnDestroyDevice);
@@ -1026,6 +1041,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::cutscene_state::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::memory_cleanup::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::event_scripts::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::field_objects::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lighting_updates::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::hidden_objects::OnInitDevice);
@@ -1088,6 +1104,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::delay_battle_start::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::cutscene_state::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::memory_cleanup::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::event_scripts::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::field_objects::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_textures::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::hidden_objects::OnDestroyDevice);

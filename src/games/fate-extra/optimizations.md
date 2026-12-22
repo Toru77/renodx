@@ -54,6 +54,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Remove Hidden Objects Early | Game | Game thread and render thread (plain game-thread loop, no ParallelFor; takes hidden map objects out of the scene right after the switch instead of at the end of the tick) | Remove Hidden Objects Early, `RemoveHiddenObjectsEarly` | Yes | `hidden_objects.hpp` |
 | Spread Memory Cleanup | Game | Game thread | Spread Memory Cleanup, `SpreadMemoryCleanup` | Yes | `memory_cleanup.hpp` |
 | Hold Memory Cleanup In Cutscenes | Game | Game thread | Hold Memory Cleanup In Cutscenes, `HoldMemoryCleanup` | Yes | `memory_cleanup.hpp` |
+| Slow Event Scripts In Cutscenes | Game | Game thread | Slow Event Scripts In Cutscenes, `SlowEventScripts` | Yes | `event_scripts.hpp` |
 | Restore Field Objects One By One | Game | Game thread | Restore Field Objects One By One, `RestoreFieldObjectsOneByOne` | Yes | `field_objects.hpp` |
 | Create Textures Early | Game | Render thread | Create Textures Early, `CreateTexturesEarly` | Yes | `early_textures.hpp` |
 | Create Light Textures Early | Game | Render thread | Create Light Textures Early, `CreateLightTexturesEarly` | Yes | `early_light_textures.hpp` |
@@ -2347,6 +2348,48 @@ In Tracy builds, the `Text build` zone carries the phase in front of the text: `
 - Target RVAs: `0x190C2C0` (`URecTextMultiLine::NativeTick`, tick fields checked), `0x385B3D0` (`APlayerCameraManager::GetCameraCacheView`, `+0x1DF0`), `0x385BF50` (`APlayerCameraManager::GetLastFrameCameraCacheView`, `+0x24B0`); camera manager getter `0x3602DA0` and blend pointer `+0x16E0`
 - Setting: label `Split Subtitle Work`, key `SplitSubtitleWork`
 
+### Slow Event Scripts In Cutscenes
+
+**What the game does**
+
+`BP_EventInteractComponent_C.ReceiveTick` (61 per frame) and `BP_EventLookAtComponent_C.ReceiveTick` (45 per frame) cost about 0.48 ms per frame together, including the recording. In the whole cutscene (122,822 and 90,661 runs) they changed nothing on their own component, and `SetIconOffset` only wrote the position of icons that were never visible. Their only calls that can have an effect are `SetIconOffset` and `SetAutoLookAt`; the latter does nothing while its input stays the same.
+
+`UActorComponent::TickComponent` at RVA `0x34CD370` calls the `ReceiveTick` thunk `0x3A9B2B0`, `void(uint8_t* component, float seconds)`, at `+0x24`. The thunk's only work is the script call; its second caller is `0x189C5BB`. The native part of the components stays untouched and runs every frame.
+
+**What we do**
+
+`event_scripts.hpp` finds `TickComponent` by `TICK_COMPONENT_PATTERN`, resolves the `E8` call at `+0x24` and checks the target: its first bytes are `48 89 5C 24 08 57 48 83 EC 20 48 8B 15` and the `ProcessEvent` call `FF 93 20 02 00 00` is at `+0x2D`. A mismatch logs one warning and installs nothing. It hooks only the thunk.
+
+`HookReceiveTick` skips the original only when the option is on, a cutscene is active, it runs on the game thread and the component is non-null. The two class names `BP_EventInteractComponent_C` and `BP_EventLookAtComponent_C` are resolved once with `game_objects::MakeName`. It reads the class at `component + 0x10` and its 8-byte name at `class + 0x18`. When the component has one of those two names and `((cutscene_state::state.tick + object index at component + 0x0C) & 7) != 0`, it returns without calling the original. Otherwise it calls the original with the same component and `seconds`. An unknown name (0) means no skip. `cutscene_state::state.tick` comes from `cutscene_state.hpp`; after the scene all scripts run in the next frame again.
+
+The option `Slow Event Scripts In Cutscenes` in `Performance`, default on, applies live and is visible when `event_scripts::state.installed` is set. In Tracy builds, `OnGameTick` plots `Event scripts skipped` and `Event scripts run` (these two classes only) every 60 ticks while a scene is active, and once 0 after it. Release builds contain none of this.
+
+**Why it is safe**
+
+- Only the `ReceiveTick` thunk is skipped, and only for the two event script components in an active cutscene; the native part of the components still ticks every frame.
+- Each component runs on every 8th frame: the check uses the cutscene tick plus the object index, so whatever its index a component runs exactly once every 8 ticks. A change in a script's input is seen after at most 7 frames, and even if the "cutscene plays" state wrongly stays on, every script still runs on every 8th tick, so none is ever switched off.
+- The original is called exactly once with the unchanged component and `seconds` on every other path: option off, no active scene, wrong thread, null component, unknown or other class, or its own 8th frame.
+- The class names are resolved once; if either is unknown (0), no skip happens.
+
+**When it steps aside**
+
+- Option off, no active cutscene, wrong thread, null component, unknown class names, another class, or the component's 8th frame: the original runs unchanged.
+- Main module `.text` unavailable, tick component pattern missing or not unique, the `E8` at `+0x24` not resolving inside `.text`, or the target head or `ProcessEvent` call bytes not matching: one warning, nothing installed, setting hidden.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook, resets the Tracy counters and keeps the target for the next device.
+
+**Measured effect**
+
+- Not measured yet in the game.
+- Baseline: `BP_EventInteractComponent_C.ReceiveTick` 61 per frame and `BP_EventLookAtComponent_C.ReceiveTick` 45 per frame, about 0.48 ms per frame together including the recording; 122,822 and 90,661 runs in the whole cutscene changed nothing on their own component, and `SetIconOffset` only wrote the position of icons that were never visible.
+- Expected: about one eighth of the script time of these two components while a cutscene plays, with the same picture. Success in the trace: script time of the two components about 1/8 in the scene; `Event scripts skipped` and `Event scripts run` show about 7 skipped per run for these classes; the same picture. In game: look-at and event animation behave the same in cutscenes, the field and battles with the toggle on and off.
+
+**Code**
+
+- Files: `src/games/fate-extra/event_scripts.hpp`; option in `options.hpp`; registration in `addon.cpp`; call in `game_tick.hpp` (Tracy)
+- Main functions: `HookReceiveTick`, `OnGameTick`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `UActorComponent::TickComponent` `0x34CD370` (`E8` at `+0x24` to the `ReceiveTick` thunk `0x3A9B2B0`, `ProcessEvent` at thunk `+0x2D`; second caller `0x189C5BB`)
+- Setting: label `Slow Event Scripts In Cutscenes`, key `SlowEventScripts`
+
 ## Addon optimizations
 
 ### Local descriptor tracking
@@ -2572,6 +2615,7 @@ All Tracy use in this folder includes `tracy_zones.hpp`, never `<tracy/Tracy.hpp
 | Zones `Rebuild character materials`, `Gather character materials`, `Request files`, `Wait for files` (details below) | Zone | Character material rebuilds and background file requests at cutscene starts | `material_rebuild_stats.hpp` |
 | Plot `Cutscene playing`; messages `Cutscene started` and `Cutscene ended \| <s> s` | Plot, message | Whether a cutscene plays and how long it lasted | `cutscene_state.hpp` |
 | Messages `Memory cleanup held` and `Memory cleanup hold ended \| <scene end/time/memory/request/option> \| <s> s`; plot `Memory cleanup held` | Message, plot | Whether a timed cleanup is held in a cutscene, why it ended and for how long | `memory_cleanup.hpp` |
+| Plots `Event scripts skipped` and `Event scripts run` | Plot | Interact and look-at script ticks run or skipped in a cutscene | `event_scripts.hpp` |
 
 ### Material rebuilds and file requests
 
@@ -2702,6 +2746,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Reuse Subtitle Letters | Tracy zone `Settle letters` with `kept`, `reused` and `rebuilt` counts; plots `Letters kept` and `Letter differences` | Subtitles, message windows and menus: `Letter differences` stays 0 and nothing wrong was seen. Toggle on and off; test typing, next icons, menus and closing a window. |
 | Skip Unchanged Animation Values | Tracy zone `Apply animation values`; plots `Animation values checked`, `Animation values written`, `Animation meshes handled`, `Animation meshes left to the game`, `Animation longest value list`, `Animation most curves` and running total `Animation value differences` | Faces, mouths, eyes and glowing parts move the same in cutscenes, the field and battles with the toggle on and off. Check `Animation value differences` stays 0, `Animation values written` is far below `checked`, `Animation meshes left to the game` is near 0 after the first frames, and `0x3507350` falls from about 0.99 ms to about 0.5 ms per frame (0.65 or less counts as success; record the measured number if the plots show short lists and few curves). |
 | Split Subtitle Work | Tracy zone `Text build` with phase `before layout`, `after layout` or `after cut`; zone `Text box call`; plots `Subtitle lines split`, `Subtitle lines held at cut`, `Subtitle lines not split`, `Subtitle lines gone` and `Subtitle split errors`; message `Subtitle line not split \| rows <n> \| typing <n> \| advance <n> \| wait <.3f> \| input tick <0/1>` | Watch the same cutscene with the toggle on and off, skip lines quickly, open the menu during a line, change the area: every line appears complete, with its fade, no empty box or flash, no line missing; message windows look as before. Check every subtitle line is counted as split or held, `Subtitle split errors` stays 0, `Text build` lies after the layout with phase `after layout`, and there is no `Text build` in a cut frame; if `Subtitle lines split` stays 0, read the `Subtitle line not split` message for the row count, typing, advance, wait value and input tick. |
+| Slow Event Scripts In Cutscenes | Tracy plots `Event scripts skipped` and `Event scripts run` every 60 ticks in a cutscene and once 0 after it; setting hidden when its pattern or target checks fail | Watch the same cutscene, field and battles with the toggle on and off: look-at and event animations look the same; `Event scripts skipped` and `Event scripts run` show about 7 skipped per run for the two classes in a cutscene, and all run after it. |
 | Material rebuilds and file requests | Tracy zones `Rebuild character materials`, `Gather character materials`, `Request files` and `Wait for files` with the text above | In game: the start frame of a cutscene shows about 40 `Rebuild character materials` zones with character names; the cutscene wait shows the requested file paths. No game behaviour change expected. |
 | Local descriptor tracking | No dedicated plot; watch translation-worker lock time and RHI waits in Tracy | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot; watch translation-worker time in Tracy | Same image with all upscaling modes; no visual change expected. |
