@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string_view>
 #include <vector>
 #ifdef FATE_EXTRA_TRACY
 #include <format>
@@ -23,6 +24,8 @@
 #include "./pattern_scan.hpp"
 
 namespace fate_extra::font_setup {
+
+using namespace std::string_view_literals;
 
 using PrepareFont = int32_t(__fastcall*)(uint8_t* size, uint8_t pedantic);
 
@@ -95,6 +98,62 @@ inline constexpr std::array<int, 25> PREPARE_FONT_PATTERN = {
     0x40, 0x53, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x81, 0x98, 0x01, 0x00,
     0x00, 0x44, 0x0F, 0xB6, 0xF2, 0x48, 0x8B, 0xD9, 0x85, 0xC0, 0x79, 0x07,
 };
+
+inline constexpr std::array<int, 30> FONT_LOAD_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x44, 0x89, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18, 0x55,
+    0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x40,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 15> PREPARE_FONT_CHECKS = {{
+    {.offset = 0x26u, .bytes = "\x8B\x83\x9C\x01\x00\x00"sv},
+    {.offset = 0x39u, .bytes = "\x48\x8B\x2B"sv},
+    {.offset = 0x4Cu, .bytes = "\x44\x39\xBB\x34\x01\x00\x00"sv},
+    {.offset = 0x60u, .bytes = "\x48\x8B\x85\xD8\x03\x00\x00"sv},
+    {.offset = 0x6Cu, .bytes = "\x0F\xBF\x0C\x78"sv},
+    {.offset = 0x75u, .bytes = "\x48\x8B\x8B\x38\x01\x00\x00"sv},
+    {.offset = 0x7Eu, .bytes = "\x89\x04\xB9"sv},
+    {.offset = 0x9Bu, .bytes = "\x66\x44\x3B\xBB\x5C\x01\x00\x00"sv},
+    {.offset = 0xB4u, .bytes = "\x48\x8D\x0C\xC5\x00\x00\x00\x00"sv},
+    {.offset = 0xBCu, .bytes = "\x48\x8B\x83\x60\x01\x00\x00"sv},
+    {.offset = 0xD3u, .bytes = "\x48\x8B\x83\x68\x01\x00\x00"sv},
+    {.offset = 0xF8u, .bytes = "\x66\x44\x3B\xBB\x40\x01\x00\x00"sv},
+    {.offset = 0x110u, .bytes = "\x48\x8B\x83\x48\x01\x00\x00"sv},
+    {.offset = 0x11Bu, .bytes = "\x44\x89\x3C\x88"sv},
+    {.offset = 0x16Fu, .bytes = "\x89\x83\x30\x01\x00\x00"sv},
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 7> FONT_INIT_CHECKS = {{
+    {.offset = 0x100u, .bytes = "\x89\x83\x98\x00\x00\x00"sv},
+    {.offset = 0x10Du, .bytes = "\x89\x83\xAC\x00\x00\x00"sv},
+    {.offset = 0x113u, .bytes = "\x41\x8D\x50\x18"sv},
+    {.offset = 0x12Cu, .bytes = "\x8B\x86\xD0\x03\x00\x00"sv},
+    {.offset = 0x179u, .bytes = "\x48\x89\x83\xA0\x00\x00\x00"sv},
+    {.offset = 0x1A7u, .bytes = "\x41\x8D\x50\x18"sv},
+    {.offset = 0x1B0u, .bytes = "\x48\x89\x83\xB0\x00\x00\x00"sv},
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 4> SETUP_PROGRAM_CHECKS = {{
+    {.offset = 0x1Au, .bytes = "\x48\x8B\x99\x90\x01\x00\x00"sv},
+    {.offset = 0x5Bu, .bytes = "\x48\x8B\x87\xC8\x03\x00\x00"sv},
+    {.offset = 0x62u, .bytes = "\x8B\x8F\xC0\x03\x00\x00"sv},
+    {.offset = 0x158u, .bytes = "\x89\x86\x94\x00\x00\x00"sv},
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 6> METRICS_COPY_CHECKS = {{
+    {.offset = 0x78u, .bytes = "\x41\x8B\x80\x90\x00\x00\x00"sv},
+    {.offset = 0x85u, .bytes = "\x41\x0F\x10\x40\x64"sv},
+    {.offset = 0x91u, .bytes = "\x41\x0F\x10\x48\x74"sv},
+    {.offset = 0x9Du, .bytes = "\xF2\x41\x0F\x10\x80\x84\x00\x00\x00"sv},
+    {.offset = 0xAEu, .bytes = "\x49\x8B\x40\x40"sv},
+    {.offset = 0xC9u, .bytes = "\x8B\x40\x18"sv},
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 4> FONT_LOAD_CHECKS = {{
+    {.offset = 0x11Du, .bytes = "\x88\x87\x72\x03\x00\x00"sv},
+    {.offset = 0x187u, .bytes = "\x44\x3A\xA7\x71\x03\x00\x00"sv},
+    {.offset = 0x19Au, .bytes = "\x44\x3A\xB7\x76\x03\x00\x00"sv},
+    {.offset = 0x1ADu, .bytes = "\x3A\x9F\x70\x03\x00\x00"sv},
+}};
 
 inline int32_t __fastcall HookPrepareFont(uint8_t* size, uint8_t pedantic) {
   if (size == nullptr) {
@@ -427,6 +486,23 @@ inline void OnInitDevice(reshade::api::device* device) {
     if (prepare == nullptr) {
       renodx::utils::log::w(
           "fate-extra font_setup: prepare font pattern not found; Prepare Fonts Once unavailable.");
+      return;
+    }
+    const uint8_t* const font_load =
+        pattern_scan::FindUniquePattern(text.begin, text.size, FONT_LOAD_PATTERN);
+    const uint8_t* const init = pattern_scan::ResolveCall(text, prepare + 0x19);
+    const uint8_t* const setup = pattern_scan::ResolveCall(text, prepare + 0x175);
+    const uint8_t* const metrics =
+        setup != nullptr ? pattern_scan::ResolveCall(text, setup + 0x2D) : nullptr;
+    if (font_load == nullptr
+        || pattern_scan::ResolveCall(text, font_load + 0xB1) != prepare
+        || !pattern_scan::MatchesAll(text, prepare, PREPARE_FONT_CHECKS)
+        || !pattern_scan::MatchesAll(text, init, FONT_INIT_CHECKS)
+        || !pattern_scan::MatchesAll(text, setup, SETUP_PROGRAM_CHECKS)
+        || !pattern_scan::MatchesAll(text, metrics, METRICS_COPY_CHECKS)
+        || !pattern_scan::MatchesAll(text, font_load, FONT_LOAD_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra font_setup: prepare font checks do not match; Prepare Fonts Once unavailable.");
       return;
     }
     state.prepare_font = reinterpret_cast<PrepareFont>(const_cast<uint8_t*>(prepare));

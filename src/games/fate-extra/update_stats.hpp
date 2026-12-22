@@ -13,6 +13,7 @@
 #include <exception>
 #include <format>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -28,6 +29,8 @@
 #include "./script_stats.hpp"
 
 namespace fate_extra::update_stats {
+
+using namespace std::string_view_literals;
 
 using ComponentTick = void(__fastcall*)(
     uint8_t* tick_function, float delta, uint32_t tick_type, uint32_t thread, const void* completion);
@@ -116,16 +119,25 @@ inline constexpr std::array<int, 66> SPAWN_TALK_CHARACTER_PATTERN = {
 };
 
 inline constexpr std::array<int, 45> REQUEST_PRELOAD_CHARACTER_PATTERN = {
-    0x48, 0x89, 0x4C, 0x24, 0x08, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xDA, 0xE8, 0x7E, 0xF2, 0xFE,
-    0xFF, 0x48, 0x85, 0xC0, 0x74, 0x10, 0x4C, 0x8B, 0xC3, 0x48, 0x8D, 0x54, 0x24, 0x30, 0x48, 0x8B, 0xC8,
-    0xE8, 0x09, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3,
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xDA, 0xE8, -1, -1,
+    -1, -1, 0x48, 0x85, 0xC0, 0x74, 0x10, 0x4C, 0x8B, 0xC3, 0x48, 0x8D, 0x54, 0x24, 0x30, 0x48,
+    0x8B, 0xC8, 0xE8, -1, -1, -1, -1, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3,
 };
 
 inline constexpr std::array<int, 37> REQUEST_PRELOAD_CHARACTER_DEFAULT_PATTERN = {
-    0x48, 0x89, 0x4C, 0x24, 0x08, 0x48, 0x83, 0xEC, 0x28, 0xE8, 0xB2, 0xF0, 0xFE, 0xFF, 0x48, 0x85, 0xC0,
-    0x74, 0x0D, 0x48, 0x8D, 0x54, 0x24, 0x30, 0x48, 0x8B, 0xC8, 0xE8, 0x10, 0x00, 0x00, 0x00, 0x48, 0x83,
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x48, 0x83, 0xEC, 0x28, 0xE8, -1, -1, -1, -1, 0x48, 0x85, 0xC0,
+    0x74, 0x0D, 0x48, 0x8D, 0x54, 0x24, 0x30, 0x48, 0x8B, 0xC8, 0xE8, -1, -1, -1, -1, 0x48, 0x83,
     0xC4, 0x28, 0xC3,
 };
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> REQUEST_PRELOAD_CHARACTER_TARGET_CHECKS = {{
+    {.offset = 0u, .bytes = "\x40\x56\x48\x83\xEC\x40\x45\x0F\xB6\x10\x4C\x8B"sv},
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1>
+    REQUEST_PRELOAD_CHARACTER_DEFAULT_TARGET_CHECKS = {{
+        {.offset = 0u, .bytes = "\x48\x89\x5C\x24\x08\x48\x89\x74\x24\x10\x48\x89"sv},
+    }};
 
 inline constexpr std::array<int, 32> REQUEST_ASSET_PATTERN = {
     0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xDA, 0x4C, 0x8B, 0xC9, 0x48, 0x85, 0xC9, 0x0F, 0x84,
@@ -603,8 +615,13 @@ inline void OnInitDevice(reshade::api::device* device) {
       state.spawn_talk_character = reinterpret_cast<SpawnTalkCharacter>(
           const_cast<uint8_t*>(spawn_talk_character));
     }
-    const uint8_t* const request_preload_character =
-        pattern_scan::FindUniquePattern(text.begin, text.size, REQUEST_PRELOAD_CHARACTER_PATTERN);
+    const uint8_t* const request_preload_character = pattern_scan::FindUniquePattern(
+        text.begin, text.size, REQUEST_PRELOAD_CHARACTER_PATTERN,
+        [&](const uint8_t* match) {
+          const uint8_t* const target = pattern_scan::ResolveCall(text, match + 0x22);
+          return pattern_scan::MatchesAll(
+              text, target, REQUEST_PRELOAD_CHARACTER_TARGET_CHECKS);
+        });
     if (request_preload_character == nullptr) {
       renodx::utils::log::w(
           "fate-extra update_stats: request preload character pattern not found; Request character preload unavailable.");
@@ -612,9 +629,13 @@ inline void OnInitDevice(reshade::api::device* device) {
       state.request_preload_character = reinterpret_cast<RequestPreloadCharacter>(
           const_cast<uint8_t*>(request_preload_character));
     }
-    const uint8_t* const request_preload_character_default =
-        pattern_scan::FindUniquePattern(
-            text.begin, text.size, REQUEST_PRELOAD_CHARACTER_DEFAULT_PATTERN);
+    const uint8_t* const request_preload_character_default = pattern_scan::FindUniquePattern(
+        text.begin, text.size, REQUEST_PRELOAD_CHARACTER_DEFAULT_PATTERN,
+        [&](const uint8_t* match) {
+          const uint8_t* const target = pattern_scan::ResolveCall(text, match + 0x1B);
+          return pattern_scan::MatchesAll(
+              text, target, REQUEST_PRELOAD_CHARACTER_DEFAULT_TARGET_CHECKS);
+        });
     if (request_preload_character_default == nullptr) {
       renodx::utils::log::w(
           "fate-extra update_stats: request preload character default pattern not found; Request character preload unavailable.");

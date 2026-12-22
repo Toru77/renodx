@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <string_view>
 #include <vector>
 #ifdef FATE_EXTRA_TRACY
 #include <format>
@@ -22,6 +23,8 @@
 #include "./pattern_scan.hpp"
 
 namespace fate_extra::overlap_cache {
+
+using namespace std::string_view_literals;
 
 struct Array {
   void** data = nullptr;
@@ -57,6 +60,13 @@ inline constexpr std::array<int, 35> GET_OVERLAPPING_ACTORS_PATTERN = {
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xD1, 0x48, 0x81, 0xEC,
     0xF8, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, -1, -1, -1, -1, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x45, 0x17,
 };
+
+inline constexpr std::array<pattern_scan::ByteCheck, 4> GET_OVERLAPPING_ACTORS_CHECKS = {{
+    {.offset = 0x29u, .bytes = "\x8B\x91\x68\x03\x00\x00"sv},
+    {.offset = 0x57u, .bytes = "\x4C\x8B\xB6\x60\x03\x00\x00"sv},
+    {.offset = 0x65u, .bytes = "\x4C\x69\xE8\x8C\x00\x00\x00"sv},
+    {.offset = 0x80u, .bytes = "\x49\x8D\x4E\x74"sv},
+}};
 
 inline void __fastcall HookGetOverlappingActors(uint8_t* component, Array* out, uint8_t* class_filter) {
   if (!game_objects::IsGameThread()) {
@@ -163,23 +173,21 @@ inline void OnInitDevice(reshade::api::device* device) {
           "fate-extra overlap_cache: get overlapping actors pattern not found; Reuse Overlap Results unavailable.");
       return;
     }
-    const std::size_t offset = static_cast<std::size_t>(get_overlapping_actors - text.begin);
-    if (offset + 0x57u > text.size || get_overlapping_actors[0x52] != 0xE8) {
+    const uint8_t* const resize_to =
+        pattern_scan::ResolveCall(text, get_overlapping_actors + 0x52);
+    const uint8_t* const object_table =
+        pattern_scan::FindUniquePattern(text.begin, text.size, game_objects::OBJECT_TABLE_PATTERN);
+    if (!pattern_scan::MatchesAll(text, get_overlapping_actors, GET_OVERLAPPING_ACTORS_CHECKS)
+        || resize_to == nullptr
+        || resize_to != pattern_scan::ResolveCall(text, get_overlapping_actors + 0x1EB)
+        || pattern_scan::ResolveCall(text, get_overlapping_actors + 0x84) != object_table) {
       renodx::utils::log::w(
-          "fate-extra overlap_cache: resize call check does not match; Reuse Overlap Results unavailable.");
-      return;
-    }
-    int32_t displacement = 0;
-    std::memcpy(&displacement, get_overlapping_actors + 0x53, sizeof(displacement));
-    const intptr_t target_offset = static_cast<intptr_t>(offset + 0x57u) + displacement;
-    if (target_offset < 0 || static_cast<std::size_t>(target_offset) >= text.size) {
-      renodx::utils::log::w(
-          "fate-extra overlap_cache: resize target is outside .text; Reuse Overlap Results unavailable.");
+          "fate-extra overlap_cache: get overlapping actors checks do not match; Reuse Overlap Results unavailable.");
       return;
     }
     state.get_overlapping_actors =
         reinterpret_cast<GetOverlappingActors>(const_cast<uint8_t*>(get_overlapping_actors));
-    state.resize_to = reinterpret_cast<ResizeTo>(const_cast<uint8_t*>(text.begin + target_offset));
+    state.resize_to = reinterpret_cast<ResizeTo>(const_cast<uint8_t*>(resize_to));
   }
 
   if (state.get_overlapping_actors == nullptr || state.resize_to == nullptr) return;

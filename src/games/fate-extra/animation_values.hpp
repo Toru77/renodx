@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <string_view>
 #include <vector>
 #ifdef FATE_EXTRA_TRACY
 #include <format>
@@ -24,6 +25,8 @@
 #include "./pattern_scan.hpp"
 
 namespace fate_extra::animation_values {
+
+using namespace std::string_view_literals;
 
 using ApplyCurves = void(__fastcall*)(uint8_t* component, const uint8_t* material_curves, const uint8_t* morph_curves);
 using SetOnMaterials = void(__fastcall*)(uint8_t* component, uint64_t name, float value);
@@ -101,6 +104,34 @@ inline constexpr std::array<int, 40> GET_MATERIALS_PATTERN = {
     0xF6, 0x48, 0x8B, 0xFA, 0x48, 0x89, 0x32, 0x4C, 0x8B, 0xF1, 0x48, 0x89, 0x72, 0x08,
     0x48, 0x8B, 0x01, 0xFF, 0x90, 0xD0, 0x06, 0x00, 0x00, 0x48, 0x63, 0xE8,
 };
+
+inline constexpr std::array<pattern_scan::ByteCheck, 3> SET_ON_MATERIALS_CHECKS = {{
+    {.offset = 0x2Cu, .bytes = "\xA8\x01"sv},
+    {.offset = 0x3Cu, .bytes = "\xFF\x90\x90\x08\x00\x00"sv},
+    {.offset = 0x62u, .bytes = "\x48\x8B\x55\x10"sv},
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> GET_MATERIALS_CHECKS = {{
+    {.offset = 0x8Fu, .bytes = "\xFF\x90\x78\x05\x00\x00"sv},
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 8> APPLY_CURVES_CHECKS = {{
+    {.offset = 0x28u, .bytes = "\x8B\x42\x08"sv},
+    {.offset = 0x2Bu, .bytes = "\x2B\x42\x34"sv},
+    {.offset = 0x36u, .bytes = "\x44\x8B\x5A\x28"sv},
+    {.offset = 0x3Au, .bytes = "\x4C\x8D\x52\x10"sv},
+    {.offset = 0x66u, .bytes = "\x49\x8B\x42\x10"sv},
+    {.offset = 0x123u, .bytes = "\x48\x8D\x0C\x80"sv},
+    {.offset = 0x12Eu, .bytes = "\xF3\x0F\x10\x54\x8A\x08"sv},
+    {.offset = 0x134u, .bytes = "\x48\x8B\x14\x8A"sv},
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 4> FIND_VALUE_CHECKS = {{
+    {.offset = 0x8Eu, .bytes = "\xC7\x42\x0C\xFF\xFF\xFF\xFF"sv},
+    {.offset = 0x9Bu, .bytes = "\xC6\x42\x08\x02"sv},
+    {.offset = 0xB2u, .bytes = "\x0F\x2E\x72\x10"sv},
+    {.offset = 0xC0u, .bytes = "\x0F\x11\x02"sv},
+}};
 
 inline uint32_t HashName(uint64_t name) {
   const uint32_t id = static_cast<uint32_t>(name);
@@ -429,7 +460,12 @@ inline void OnGameTick() {
 inline void OnInitDevice(reshade::api::device* device) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
   if (state.installed) return;
-  game_objects::Initialize();
+  if (!game_objects::Initialize()) {
+    renodx::utils::log::w(
+        "fate-extra animation_values: game objects unavailable; "
+        "Skip Unchanged Animation Values unavailable.");
+    return;
+  }
 
   static bool scanned = false;
   if (!scanned) {
@@ -458,30 +494,18 @@ inline void OnInitDevice(reshade::api::device* device) {
           "Skip Unchanged Animation Values unavailable.");
       return;
     }
-    const auto call_target = [&](const uint8_t* site, std::size_t offset) -> const uint8_t* {
-      const std::size_t site_offset = static_cast<std::size_t>(site - text.begin);
-      if (site_offset + offset + 5u > text.size || site[offset] != 0xE8) return nullptr;
-      int32_t displacement = 0;
-      std::memcpy(&displacement, site + offset + 1u, sizeof(displacement));
-      const intptr_t target_offset =
-          static_cast<intptr_t>(site_offset + offset + 5u) + displacement;
-      if (target_offset < 0 || static_cast<std::size_t>(target_offset) >= text.size) {
-        return nullptr;
-      }
-      return text.begin + target_offset;
-    };
-    const bool call_table_ok = call_target(apply_curves, 0x13Bu) == set_on_materials
-                               && call_target(set_on_materials, 0x9Au) == set_value
-                               && call_target(set_on_materials, 0x1E8u) == set_value
-                               && call_target(set_value, 0x1Bu) == find_value;
-    const std::size_t set_on_materials_offset =
-        static_cast<std::size_t>(set_on_materials - text.begin);
-    const bool virtual_call_ok =
-        set_on_materials_offset + 0x3Cu + 6u <= text.size
-        && std::memcmp(set_on_materials + 0x3Cu, "\xFF\x90\x90\x08\x00\x00", 6u) == 0;
-    if (!call_table_ok || !virtual_call_ok) {
+    const bool call_table_ok =
+        pattern_scan::ResolveCall(text, apply_curves + 0x13B) == set_on_materials
+        && pattern_scan::ResolveCall(text, set_on_materials + 0x9A) == set_value
+        && pattern_scan::ResolveCall(text, set_on_materials + 0x1E8) == set_value
+        && pattern_scan::ResolveCall(text, set_value + 0x1B) == find_value;
+    if (!call_table_ok
+        || !pattern_scan::MatchesAll(text, set_on_materials, SET_ON_MATERIALS_CHECKS)
+        || !pattern_scan::MatchesAll(text, get_materials, GET_MATERIALS_CHECKS)
+        || !pattern_scan::MatchesAll(text, apply_curves, APPLY_CURVES_CHECKS)
+        || !pattern_scan::MatchesAll(text, find_value, FIND_VALUE_CHECKS)) {
       renodx::utils::log::w(
-          "fate-extra animation_values: call site checks do not match; "
+          "fate-extra animation_values: animation value checks do not match; "
           "Skip Unchanged Animation Values unavailable.");
       return;
     }
