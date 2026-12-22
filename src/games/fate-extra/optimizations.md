@@ -60,6 +60,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Size Scene Textures Early | Game | Render thread | Size Scene Textures Early, `SizeSceneTexturesEarly` | Yes | `scene_texture_early.hpp` |
 | Build Only Last Text | Game | Game thread | Build Only Last Text, `BuildOnlyLastText` | Yes | `last_text_only.hpp` |
 | Prepare Fonts Once | Game | Game thread (main thread) | Prepare Fonts Once, `PrepareFontsOnce` | Yes | `font_setup.hpp` |
+| Unpack Textures On One Core | Game | Game thread and task pool (texture block unpacking) | Unpack Textures On One Core, `UnpackTexturesOnOneCore` | Yes | `texture_unpacking.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
@@ -1563,6 +1564,47 @@ The setting `Prepare Fonts Once` in `Performance`, default on, applies live. Tur
 - Main functions: `HookPrepareFont`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVA: `0x43F4FF0` (`tt_size_ready_bytecode`)
 - Setting: label `Prepare Fonts Once`, key `PrepareFontsOnce`
+
+### Unpack Textures On One Core
+
+**What the game does**
+
+Texture data arrives in packed 64 KB blocks. The engine unpacks each block as its own task, on up to 14 threads at once; the CPU has 8 real cores. While 3-5 workers are busy, the main thread runs 1.6x slower because it shares its core with them. In every slow tick with busy block workers (28/30/31/32, 38 ticks), the requests came from texture streaming; the loading thread requested nothing. The texture loading limit (M70) halved the load, but fate32 still has 7 such ticks.
+
+**What we do**
+
+`texture_unpacking.hpp` hooks the block task function at `0x32CF280`, found by a unique byte pattern. It reads the block at `task + 0x18`, the request at `block + 0` and the request flags (u32) at `+0xB0`. Streaming requests (texture and mesh streaming) have bit 0x200 set; the loading thread uses flags 0-5, with 0x100 when reading ahead. If the bit is missing, a pointer is null or the option is off, it calls the original directly.
+
+Otherwise at most one streaming block is unpacked at a time. If no block is running, the worker takes the slot and runs its task. If one is running, the task is appended to a waiting list and the hook returns, so the engine sees a task still queued and nothing waits in the blocked thread. The worker holding the slot calls the original with its own arguments, then takes the oldest waiting task and repeats until the list is empty, or marks the slot free. The original always runs outside the lock. The waiting list is a ring in one vector that only grows; if appending fails for lack of memory, that task runs directly. Turning the option off while tasks wait lets the holder finish the list; the hook then runs new streaming tasks directly. Loading-thread and non-streaming tasks are never held back and keep running at the same time.
+
+The setting `Unpack Textures On One Core` in `Performance`, default on, applies live. On device destroy the hook is removed; the destroy handler waits up to 2 seconds for the holder to finish its list before clearing it, because at process exit the holder may already be gone and an endless wait would hang the game on closing. In Tracy builds, an `Unpack textures` zone around the holder's loop carries the number of blocks as text, and plots `Texture blocks waiting` and `Texture unpack delay ms` (how long the oldest finished block waited). Release builds contain none of this.
+
+**Why it is safe**
+
+- Only streaming block tasks (flag bit 0x200) are limited. Loading-thread blocks and non-streaming tasks take the original path immediately and run at the same time as a streaming block.
+- A task that finds the slot busy is queued, not paused, so no worker holds the allocator lock while waiting. The original always runs without the lock held, with the same task, `new_tasks` and thread arguments.
+- The waiting list is an unbounded-growing ring, so new tasks are not lost. When one task is taken, tasks run in arrival order; a task arriving as the holder finishes is picked up before the slot is marked free. A failed append runs the task directly instead of losing it.
+- The hook is removed on device destroy, and the destroy handler waits for the holder to finish the list, with a 2 second timeout so closing the game cannot hang forever. Null pointers, null requests and non-D3D12 devices fall back to the original.
+- Limits: code that stops and waits for a streamed texture waits for one core. No such wait was seen in the traces, but loading screens and battles were not checked; the delay plot shows it.
+
+**When it steps aside**
+
+- Option off: calls the original directly; tasks already waiting are still finished by the holder.
+- Block, request pointer, task pointer or flag bit 0x200 missing: calls the original directly.
+- Waiting-list append allocation fails: calls the original for that task directly.
+- Pattern missing or non-unique, main module `.text` unavailable or detour install fails: one warning/error, nothing installed. Device destroy removes the hook and waits up to 2 seconds for the holder to finish any waiting tasks.
+
+**Measured effect**
+
+- Calculated from measured trace slowdown factors, not yet measured in the game: slow ticks 22 -> 18 (fate28), 36 -> 33, 39 -> 36, 26 -> 21 (fate32). 5 of the 7 texture ticks of fate32 go away.
+- With the 20 MB loading limit, textures arrive at most 25-28 ms later in the simulation with the measured work, before counting that workers no longer wait for each other's locks. This is calculated from traces, not yet measured in the game.
+
+**Code**
+
+- Files: `src/games/fate-extra/texture_unpacking.hpp`; option in `options.hpp`; registration in `addon.cpp`
+- Main functions: `HookUnpackTextureBlock`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVA: `0x32CF280`
+- Setting: label `Unpack Textures On One Core`, key `UnpackTexturesOnOneCore`
 
 ## Addon optimizations
 

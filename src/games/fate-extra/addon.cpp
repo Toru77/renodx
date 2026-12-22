@@ -55,6 +55,7 @@
 #include "./spread_loading.hpp"
 #include "./streamline.hpp"
 #include "./texture_loading.hpp"
+#include "./texture_unpacking.hpp"
 #include "./upload_pages.hpp"
 #include "./upload_pool.hpp"
 #include "./upscaling/upscaling.hpp"
@@ -508,6 +509,17 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return fate_extra::font_setup::state.installed; },
     },
     new renodx::utils::settings::Setting{
+        .key = "UnpackTexturesOnOneCore",
+        .binding = &options::unpack_textures_on_one_core,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Unpack Textures On One Core",
+        .section = "Performance",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::texture_unpacking::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
         .key = "TestVideoMemory",
         .binding = &options::test_video_memory,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -715,6 +727,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::scene_texture_size::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::overlap_cache::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::font_setup::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::texture_unpacking::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::scene_texture_early::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::upload_pages::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::skeleton_updates::OnInitDevice);
@@ -767,6 +780,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_size::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::overlap_cache::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::font_setup::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::texture_unpacking::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::last_text_only::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_early::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::upload_pages::OnDestroyDevice);
@@ -795,6 +809,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::scene_texture_size::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::overlap_cache::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::font_setup::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::texture_unpacking::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::scene_texture_early::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::upload_pages::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::skeleton_updates::OnInitDevice);
@@ -847,6 +862,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_size::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::overlap_cache::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::font_setup::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::texture_unpacking::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::last_text_only::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::scene_texture_early::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::upload_pages::OnDestroyDevice);
