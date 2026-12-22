@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <string_view>
 
 #include <include/reshade.hpp>
 
@@ -16,6 +17,8 @@
 #include "./pattern_scan.hpp"
 
 namespace fate_extra::bone_upload {
+
+using namespace std::string_view_literals;
 
 using CopyBones = void(__fastcall*)(float* bones, const float* reference_to_local, const uint16_t* bone_map, int32_t count);
 
@@ -31,8 +34,17 @@ inline constexpr std::array<int, 48> BONE_COPY_PATTERN = {
     0x12, 0xE8, -1, -1, -1, -1, 0x48, 0x8B, 0x0D, -1, -1, -1, -1, 0x48, 0x8D, 0x15, -1, -1, -1,
     -1, 0x4C, 0x8B, 0x03, 0x48, 0x8B, 0x01, 0xFF, 0x90, 0x40, 0x01, 0x00, 0x00};
 
-inline constexpr std::array<uint8_t, 8> BONE_COPY_TARGET_PREFIX = {
-    0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28};
+inline constexpr std::array<pattern_scan::ByteCheck, 2> DISPATCHER_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0u, .bytes = "\x56\x57\x55\x53\x48\x83\xEC\x28"sv},
+    pattern_scan::ByteCheck{.offset = 8u, .bytes = "\x44\x89\xCD\x4C\x89\xC7\x48\x89\xD3\x48\x89\xCE"sv},
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 4> COPY_BONES_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x10u, .bytes = "\x43\x0F\xB7\x04\x50"sv},
+    pattern_scan::ByteCheck{.offset = 0x15u, .bytes = "\x48\xC1\xE0\x06"sv},
+    pattern_scan::ByteCheck{.offset = 0x27u, .bytes = "\x0F\x10\x5C\x02\x30"sv},
+    pattern_scan::ByteCheck{.offset = 0x59u, .bytes = "\x48\x83\xC1\x30"sv},
+};
 
 inline void __fastcall HookCopyBones(
     float* bones, const float* reference_to_local, const uint16_t* bone_map, int32_t count) {
@@ -71,19 +83,19 @@ inline void OnInitDevice(reshade::api::device* device) {
       renodx::utils::log::w("fate-extra bone_upload: UpdateBoneData_CopyBones pattern not found; Fast Bone Upload unavailable.");
       return;
     }
-    int32_t displacement = 0;
-    std::memcpy(&displacement, match + 18, sizeof(displacement));
-    const intptr_t target_offset = static_cast<intptr_t>(match - text.begin) + 22 + displacement;
-    if (target_offset < 0
-        || static_cast<std::size_t>(target_offset) > text.size
-        || text.size - static_cast<std::size_t>(target_offset) < BONE_COPY_TARGET_PREFIX.size()
-        || std::memcmp(text.begin + target_offset, BONE_COPY_TARGET_PREFIX.data(),
-                       BONE_COPY_TARGET_PREFIX.size()) != 0) {
+    const uint8_t* const dispatcher = pattern_scan::ResolveCall(text, match + 0x11);
+    if (dispatcher == nullptr
+        || !pattern_scan::MatchesAll(text, dispatcher, DISPATCHER_CHECKS)) {
       renodx::utils::log::w("fate-extra bone_upload: UpdateBoneData_CopyBones target is unavailable; Fast Bone Upload unavailable.");
       return;
     }
-    state.copy_bones = reinterpret_cast<CopyBones>(
-        const_cast<uint8_t*>(text.begin + target_offset));
+    const uint8_t* const copy_bones = pattern_scan::ResolveCall(text, dispatcher + 0x8C);
+    if (copy_bones == nullptr
+        || !pattern_scan::MatchesAll(text, copy_bones, COPY_BONES_CHECKS)) {
+      renodx::utils::log::w("fate-extra bone_upload: copy bones checks do not match; Fast Bone Upload unavailable.");
+      return;
+    }
+    state.copy_bones = reinterpret_cast<CopyBones>(const_cast<uint8_t*>(dispatcher));
   }
 
   if (state.copy_bones == nullptr) return;

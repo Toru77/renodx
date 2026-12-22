@@ -5,8 +5,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <exception>
+#include <string_view>
 
 #include <include/reshade.hpp>
 
@@ -20,6 +20,8 @@
 
 namespace fate_extra::keep_screen_textures {
 
+using namespace std::string_view_literals;
+
 using FreeUnusedTextures = void(__fastcall*)(void* functor);
 
 struct State {
@@ -30,14 +32,22 @@ struct State {
 inline State state;
 
 inline constexpr std::array<int, 45> FREE_UNUSED_TEXTURES_PATTERN = {
-    0x48, 0x83, 0xEC, 0x48, 0xE8, 0xE7, 0xEE, 0x3A, 0x00, 0x84, 0xC0, 0x0F, 0x85, 0x8A,
+    0x48, 0x83, 0xEC, 0x48, 0xE8, -1, -1, -1, -1, 0x84, 0xC0, 0x0F, 0x85, 0x8A,
     0x00, 0x00, 0x00, 0x38, 0x05, -1, -1, -1, -1, 0x75, 0x1B, 0x38, 0x05, -1, -1, -1,
     -1, 0x74, 0x7A, 0xFF, 0x15, -1, -1, -1, -1, 0x3B, 0x05, -1, -1, -1, -1,
 };
 
-inline constexpr std::size_t FREE_UNUSED_TEXTURES_CHECK_SIZE = 0xB0u;
-inline constexpr intptr_t FREE_UNUSED_RESOURCES_TARGET_OFFSET = 0x2E9B520 - 0x180A750;
-inline constexpr std::size_t FREE_UNUSED_RESOURCES_CHECK_SIZE = 0x0Fu;
+inline constexpr std::array<int, 27> FREE_UNUSED_RESOURCES_PATTERN = {
+    0x40, 0x53, 0x57, 0x41, 0x54, 0x41, 0x55, 0x48, 0x83, 0xEC, 0x28, 0x44, 0x8B, 0x61,
+    0x28, 0x45, 0x33, 0xED, 0x48, 0x8B, 0xF9, 0x41, 0x8B, 0xDD, 0x45, 0x85, 0xE4,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 4> FREE_UNUSED_TEXTURES_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x9Bu, .bytes = "\xE8"sv},
+    pattern_scan::ByteCheck{.offset = 0xA0u, .bytes = "\x48\x8D\x0D"sv},
+    pattern_scan::ByteCheck{.offset = 0xA7u, .bytes = "\x48\x83\xC4\x48"sv},
+    pattern_scan::ByteCheck{.offset = 0xABu, .bytes = "\xE9"sv},
+};
 
 inline void __fastcall HookFreeUnusedTextures(void* functor) {
 #ifdef FATE_EXTRA_TRACY
@@ -69,35 +79,22 @@ inline void OnInitDevice(reshade::api::device* device) {
           "fate-extra keep_screen_textures: main module .text section is unavailable; Keep Screen Textures unavailable.");
       return;
     }
-    const uint8_t* const free_unused_textures =
-        pattern_scan::FindUniquePattern(text.begin, text.size, FREE_UNUSED_TEXTURES_PATTERN);
+    const uint8_t* const free_unused_resources =
+        pattern_scan::FindUniquePattern(text.begin, text.size, FREE_UNUSED_RESOURCES_PATTERN);
+    if (free_unused_resources == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra keep_screen_textures: free unused resources pattern was not found; Keep Screen Textures unavailable.");
+      return;
+    }
+    const uint8_t* const free_unused_textures = pattern_scan::FindUniquePattern(
+        text.begin, text.size, FREE_UNUSED_TEXTURES_PATTERN,
+        [&](const uint8_t* match) {
+          return pattern_scan::MatchesAll(text, match, FREE_UNUSED_TEXTURES_CHECKS)
+                 && pattern_scan::ResolveCall(text, match + 0xAB) == free_unused_resources;
+        });
     if (free_unused_textures == nullptr) {
       renodx::utils::log::w(
-          "fate-extra keep_screen_textures: free unused textures pattern was not found; Keep Screen Textures unavailable.");
-      return;
-    }
-    const std::size_t offset = static_cast<std::size_t>(free_unused_textures - text.begin);
-    if (offset + FREE_UNUSED_TEXTURES_CHECK_SIZE > text.size
-        || free_unused_textures[0x9B] != 0xE8
-        || std::memcmp(free_unused_textures + 0xA0, "\x48\x8D\x0D", 3u) != 0
-        || std::memcmp(free_unused_textures + 0xA7, "\x48\x83\xC4\x48", 4u) != 0
-        || free_unused_textures[0xAB] != 0xE9) {
-      renodx::utils::log::w(
           "fate-extra keep_screen_textures: free unused textures checks do not match; Keep Screen Textures unavailable.");
-      return;
-    }
-    int32_t displacement = 0;
-    std::memcpy(&displacement, free_unused_textures + 0xAB + 1u, sizeof(displacement));
-    const intptr_t target_offset =
-        static_cast<intptr_t>(offset + 0xAB + 5u) + displacement;
-    if (target_offset != static_cast<intptr_t>(offset) + FREE_UNUSED_RESOURCES_TARGET_OFFSET
-        || target_offset < 0
-        || static_cast<std::size_t>(target_offset) >= text.size
-        || text.size - static_cast<std::size_t>(target_offset) < FREE_UNUSED_RESOURCES_CHECK_SIZE
-        || std::memcmp(text.begin + target_offset + 0x07, "\x48\x83\xEC\x28", 4u) != 0
-        || std::memcmp(text.begin + target_offset + 0x0B, "\x44\x8B\x61\x28", 4u) != 0) {
-      renodx::utils::log::w(
-          "fate-extra keep_screen_textures: free unused resources checks do not match; Keep Screen Textures unavailable.");
       return;
     }
     state.free_unused_textures =

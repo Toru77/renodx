@@ -10,11 +10,13 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <string_view>
 
 #include <include/reshade.hpp>
 
 #include "../../utils/detour.hpp"
 #include "../../utils/log.hpp"
+#include "./check_reflections.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
 #ifdef FATE_EXTRA_TRACY
@@ -24,6 +26,8 @@
 #endif
 
 namespace fate_extra::skip_hidden_reflections {
+
+using namespace std::string_view_literals;
 
 using InitViews = bool(__fastcall*)(uint8_t* renderer, void* graph_builder, uint32_t access, void* a4);
 using GetViewFrustumBounds = void(__fastcall*)(void* frustum, const float* matrix, bool use_near_plane);
@@ -35,9 +39,6 @@ struct State {
   bool installed = false;
 };
 inline State state;
-
-inline const uint8_t* current_proxy = nullptr;
-inline const float* current_plane = nullptr;
 
 inline constexpr std::array<int, 33> INIT_VIEWS_PATTERN = {
     0x41, 0x54, 0xB8, 0x20, 0x10, 0x00, 0x00, 0xE8, -1, -1, -1, -1, 0x48, 0x2B,
@@ -52,12 +53,29 @@ inline constexpr std::array<int, 50> UPDATE_REFLECTION_VIEW_PATTERN = {
     0x8F, 0x20, 0x0C, 0x00, 0x00, 0xE8, -1, -1, -1, -1,
 };
 
+inline constexpr std::array<pattern_scan::ByteCheck, 3> INIT_VIEWS_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x77u, .bytes = "\x44\x39\xAF\xE8\x00\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x90u, .bytes = "\x48\x8B\x8F\xE0\x00\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x97u, .bytes = "\x48\x8D\x92\x60\x68\x00\x00"sv},
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 2> GET_VIEW_FRUSTUM_BOUNDS_CHECKS = {
+    pattern_scan::ByteCheck{
+        .offset = 0u,
+        .bytes = "\x48\x83\xEC\x48\x44\x88\x44\x24\x20\x45\x33\xC9\x4C\x8D\x44\x24\x30"sv},
+    pattern_scan::ByteCheck{.offset = 0x16u, .bytes = "\x48\x83\xC4\x48\xC3"sv},
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> PROXY_BOUNDS_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0xCEu, .bytes = "\x0F\x10\x03"sv},
+};
+
 // The margin covers small surface bumps, temporal jitter and screen-space effects near the edge.
 inline constexpr float MARGIN = 0.15f;
 
 inline bool __fastcall HookInitViews(
     uint8_t* renderer, void* graph_builder, uint32_t access, void* a4) {
-  if (current_proxy == nullptr || current_plane == nullptr) {
+  if (check_reflections::current_proxy == nullptr || check_reflections::current_plane == nullptr) {
     return state.init_views(renderer, graph_builder, access, a4);
   }
 #ifdef FATE_EXTRA_TRACY
@@ -66,14 +84,14 @@ inline bool __fastcall HookInitViews(
   bool limited = false;
   if (options::skip_hidden_reflections != 0.f
       && renderer != nullptr
-      && std::abs(current_plane[2]) <= 0.5f) {
+      && std::abs(check_reflections::current_plane[2]) <= 0.5f) {
     int32_t view_count = 0;
     std::memcpy(&view_count, renderer + 0xE8, sizeof(view_count));
     uint8_t* view_array = nullptr;
     std::memcpy(&view_array, renderer + 0xE0, sizeof(view_array));
     if (view_count >= 1 && view_count <= 8 && view_array != nullptr) {
       float mirror_bounds[6];
-      std::memcpy(mirror_bounds, current_proxy, sizeof(mirror_bounds));
+      std::memcpy(mirror_bounds, check_reflections::current_proxy, sizeof(mirror_bounds));
       for (int32_t view_index = 0; view_index < view_count; ++view_index) {
         uint8_t* const view = view_array + static_cast<std::size_t>(view_index) * 0x6860u;
         float matrix[4][4];
@@ -140,7 +158,7 @@ inline bool __fastcall HookInitViews(
       float matrix[4][4];
       std::memcpy(matrix, view_array + 0x3C0, sizeof(matrix));
       float mirror_bounds[6];
-      std::memcpy(mirror_bounds, current_proxy, sizeof(mirror_bounds));
+      std::memcpy(mirror_bounds, check_reflections::current_proxy, sizeof(mirror_bounds));
       float min_x = FLT_MAX;
       float max_x = -FLT_MAX;
       float min_y = FLT_MAX;
@@ -250,6 +268,11 @@ inline void OnInitDevice(reshade::api::device* device) {
           "fate-extra skip_hidden_reflections: init views pattern was not found; Skip Hidden Reflection Objects unavailable.");
       return;
     }
+    if (!pattern_scan::MatchesAll(text, init_views, INIT_VIEWS_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra skip_hidden_reflections: init views checks do not match; Skip Hidden Reflection Objects unavailable.");
+      return;
+    }
     const uint8_t* const update_reflection_view =
         pattern_scan::FindUniquePattern(text.begin, text.size, UPDATE_REFLECTION_VIEW_PATTERN);
     if (update_reflection_view == nullptr) {
@@ -257,29 +280,24 @@ inline void OnInitDevice(reshade::api::device* device) {
           "fate-extra skip_hidden_reflections: update reflection view pattern was not found; Skip Hidden Reflection Objects unavailable.");
       return;
     }
-    const std::size_t update_offset = static_cast<std::size_t>(update_reflection_view - text.begin);
-    if (update_offset + 0x32u > text.size) {
-      renodx::utils::log::w(
-          "fate-extra skip_hidden_reflections: update reflection view checks do not match; Skip Hidden Reflection Objects unavailable.");
-      return;
-    }
-    int32_t displacement = 0;
-    std::memcpy(&displacement, update_reflection_view + 0x2Eu, sizeof(displacement));
-    const intptr_t target_offset = static_cast<intptr_t>(update_offset + 0x32u) + displacement;
-    if (target_offset < 0
-        || static_cast<std::size_t>(target_offset) >= text.size
-        || text.size - static_cast<std::size_t>(target_offset) < 27u
-        || std::memcmp(text.begin + target_offset,
-                       "\x48\x83\xEC\x48\x44\x88\x44\x24\x20\x45\x33\xC9\x4C\x8D\x44\x24\x30"
-                       "\xE8\x0A\xF8\xFF\xFF\x48\x83\xC4\x48\xC3",
-                       27u) != 0) {
+    const uint8_t* const get_view_frustum_bounds =
+        pattern_scan::ResolveCall(text, update_reflection_view + 0x2D);
+    if (get_view_frustum_bounds == nullptr
+        || !pattern_scan::MatchesAll(text, get_view_frustum_bounds, GET_VIEW_FRUSTUM_BOUNDS_CHECKS)
+        || pattern_scan::ResolveCall(text, get_view_frustum_bounds + 0x11) == nullptr) {
       renodx::utils::log::w(
           "fate-extra skip_hidden_reflections: get view frustum bounds checks do not match; Skip Hidden Reflection Objects unavailable.");
       return;
     }
+    if (!pattern_scan::MatchesAll(
+            text, check_reflections::state.draw_reflection_function, PROXY_BOUNDS_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra skip_hidden_reflections: reflection proxy bounds checks do not match; Skip Hidden Reflection Objects unavailable.");
+      return;
+    }
     state.init_views = reinterpret_cast<InitViews>(const_cast<uint8_t*>(init_views));
     state.get_view_frustum_bounds =
-        reinterpret_cast<GetViewFrustumBounds>(const_cast<uint8_t*>(text.begin + target_offset));
+        reinterpret_cast<GetViewFrustumBounds>(const_cast<uint8_t*>(get_view_frustum_bounds));
   }
 
   if (state.init_views == nullptr || state.get_view_frustum_bounds == nullptr) return;

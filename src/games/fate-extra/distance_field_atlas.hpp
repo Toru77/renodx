@@ -9,6 +9,7 @@
 #include <exception>
 #include <format>
 #include <string>
+#include <string_view>
 
 #include <include/reshade.hpp>
 
@@ -21,6 +22,8 @@
 #endif
 
 namespace fate_extra::distance_field_atlas {
+
+using namespace std::string_view_literals;
 
 using UpdateAllocations = void(__fastcall*)(void* atlas, void* command_list, int32_t feature_level);
 using CreateTexture3D = void*(__fastcall*)(
@@ -50,6 +53,13 @@ inline constexpr std::array<int, 66> CREATE_TEXTURE_3D_PATTERN = {
     0xD8, 0x44, 0x8B, 0x8C, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xFA, 0x48, 0x89, 0x44, 0x24,
     0x40, 0x45, 0x8B, 0xC3, 0x8B, 0x84, 0x24, 0xA0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD3, 0x89, 0x44,
     0x24, 0x38,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 4> UPDATE_ALLOCATIONS_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x30u, .bytes = "\x48\x8B\x81\xB0\x00\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x3Eu, .bytes = "\x48\x83\xC1\x38"sv},
+    pattern_scan::ByteCheck{.offset = 0x5Au, .bytes = "\x0F\xB7\x51\x12"sv},
+    pattern_scan::ByteCheck{.offset = 0xB5Bu, .bytes = "\x41\xFF\x92\xA8\x05\x00\x00"sv},
 };
 
 inline void __fastcall HookUpdateAllocations(void* atlas, void* command_list, int32_t feature_level) {
@@ -141,6 +151,11 @@ inline void OnInitDevice(reshade::api::device* device) {
     if (update_allocations == nullptr || create_texture == nullptr) {
       renodx::utils::log::w(
           "fate-extra distance_field_atlas: one or more patterns were not found; Distance Field Atlas Room unavailable.");
+      return;
+    }
+    if (!pattern_scan::MatchesAll(text, update_allocations, UPDATE_ALLOCATIONS_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra distance_field_atlas: update allocations checks do not match; Distance Field Atlas Room unavailable.");
       return;
     }
     state.update_allocations =

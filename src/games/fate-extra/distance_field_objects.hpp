@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <string_view>
 
 #include <include/reshade.hpp>
 
@@ -21,6 +22,8 @@
 #endif
 
 namespace fate_extra::distance_field_objects {
+
+using namespace std::string_view_literals;
 
 struct UploadArray {
   void* data;
@@ -65,6 +68,36 @@ inline constexpr std::array<int, 48> GET_INSTANCES_PATTERN = {
     0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x10, 0x49, 0x89, 0x73, 0x18, 0x49, 0x89, 0x7B, 0x20, 0x41,
     0x56, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x84, 0x24, 0xF8, 0x00, 0x00, 0x00,
     0x4C, 0x8B, 0xF1, 0x48, 0x8B, 0xB4, 0x24, 0xF0, 0x00, 0x00, 0x00, 0x49, 0x89, 0x43, 0xA0, 0x48,
+};
+
+inline constexpr std::array<int, 54> INSTANCE_COUNT_PATTERN = {
+    0x4C, 0x8B, 0xDC, 0x41, 0x55, 0x48, 0x81, 0xEC, 0xD0, 0x01, 0x00, 0x00, 0x48, 0x83, 0xB9, 0xE0,
+    0x01, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0xE9, 0x4C, 0x89, 0x84, 0x24, 0xB0, 0x00, 0x00, 0x00, 0x0F,
+    0x84, -1, -1, -1, -1, 0x48, 0x8B, 0x81, 0x88, 0x07, 0x00, 0x00, 0x4C, 0x8B, 0x48, 0x28, 0x41, 0x8B,
+    0x41, 0x40, 0x89, 0x02,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 2> FILL_OBJECT_DATA_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x4Eu, .bytes = "\x48\x8B\x4E\x08"sv},
+    pattern_scan::ByteCheck{.offset = 0x98u, .bytes = "\xFF\x90\x88\x00\x00\x00"sv},
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 3> RESERVE_OBJECT_LIST_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x21u, .bytes = "\x4C\x8B\x69\x08"sv},
+    pattern_scan::ByteCheck{.offset = 0x1DDu, .bytes = "\x4D\x8D\xB5\x60\x23\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x34Eu, .bytes = "\x41\x8B\x8D\x68\x23\x00\x00"sv},
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> GET_INSTANCES_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x81u, .bytes = "\x49\x8B\xBE\x88\x07\x00\x00"sv},
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> RESIZE_DATA_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x19u, .bytes = "\x48\xC1\xE1\x04"sv},
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> RESIZE_INDICES_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x19u, .bytes = "\x48\xC1\xE1\x02"sv},
 };
 
 inline bool __fastcall HookFillObjectData(
@@ -173,8 +206,10 @@ inline void OnInitDevice(reshade::api::device* device) {
         pattern_scan::FindUniquePattern(text.begin, text.size, RESERVE_OBJECT_LIST_PATTERN);
     const uint8_t* const get_instances =
         pattern_scan::FindUniquePattern(text.begin, text.size, GET_INSTANCES_PATTERN);
+    const uint8_t* const instance_count =
+        pattern_scan::FindUniquePattern(text.begin, text.size, INSTANCE_COUNT_PATTERN);
     if (fill_object_data == nullptr || reserve_object_list == nullptr
-        || get_instances == nullptr) {
+        || get_instances == nullptr || instance_count == nullptr) {
       renodx::utils::log::w(
           "fate-extra distance_field_objects: one or more patterns were not found; "
           "Size Object List Once unavailable.");
@@ -182,50 +217,32 @@ inline void OnInitDevice(reshade::api::device* device) {
     }
     const std::size_t reserve_offset =
         static_cast<std::size_t>(reserve_object_list - text.begin);
-    const auto call_target = [&](std::size_t call_offset) -> const uint8_t* {
-      if (reserve_offset + call_offset + 5u > text.size
-          || reserve_object_list[call_offset] != 0xE8) {
-        return nullptr;
-      }
-      int32_t displacement = 0;
-      std::memcpy(&displacement, reserve_object_list + call_offset + 1u, sizeof(displacement));
-      const intptr_t target_offset =
-          static_cast<intptr_t>(reserve_offset + call_offset + 5u) + displacement;
-      if (target_offset < 0 || static_cast<std::size_t>(target_offset) >= text.size) {
-        return nullptr;
-      }
-      return text.begin + target_offset;
-    };
-    const uint8_t* const resize_data = call_target(0x31u);
-    const uint8_t* const resize_indices = call_target(0x48u);
-    if (resize_data == nullptr || resize_indices == nullptr) {
+    if (reserve_offset < 0x395u
+        || !pattern_scan::MatchesAll(text, fill_object_data, FILL_OBJECT_DATA_CHECKS)
+        || !pattern_scan::MatchesAll(text, text.begin + reserve_offset - 0x395u,
+                                     RESERVE_OBJECT_LIST_CHECKS)
+        || !pattern_scan::MatchesAll(text, get_instances, GET_INSTANCES_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra distance_field_objects: object checks do not match; "
+          "Size Object List Once unavailable.");
+      return;
+    }
+    const uint8_t* const resize_data =
+        pattern_scan::ResolveCall(text, reserve_object_list + 0x31);
+    const uint8_t* const resize_indices =
+        pattern_scan::ResolveCall(text, reserve_object_list + 0x48);
+    if (resize_data == nullptr || resize_indices == nullptr
+        || pattern_scan::ResolveCall(text, reserve_object_list + 0x141) != fill_object_data
+        || !pattern_scan::MatchesAll(text, resize_data, RESIZE_DATA_CHECKS)
+        || !pattern_scan::MatchesAll(text, resize_indices, RESIZE_INDICES_CHECKS)) {
       renodx::utils::log::w(
           "fate-extra distance_field_objects: reserve call site checks do not match; "
           "Size Object List Once unavailable.");
       return;
     }
-    int32_t entries_displacement = 0;
-    std::memcpy(
-        &entries_displacement, reserve_object_list + 0x1Du, sizeof(entries_displacement));
-    const uintptr_t entries_address =
-        reinterpret_cast<uintptr_t>(reserve_object_list + 0x21u)
-        + static_cast<intptr_t>(entries_displacement);
-    const HMODULE module = GetModuleHandleW(nullptr);
-    if (module == nullptr) {
-      renodx::utils::log::w(
-          "fate-extra distance_field_objects: main module is unavailable; "
-          "Size Object List Once unavailable.");
-      return;
-    }
-    const auto* const module_base = reinterpret_cast<const uint8_t*>(module);
-    const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
-        module_base + reinterpret_cast<const IMAGE_DOS_HEADER*>(module_base)->e_lfanew);
-    const uintptr_t module_start = reinterpret_cast<uintptr_t>(module_base);
-    const std::size_t image_size = nt->OptionalHeader.SizeOfImage;
-    if (entries_address < module_start
-        || static_cast<std::size_t>(entries_address - module_start) > image_size
-        || image_size - static_cast<std::size_t>(entries_address - module_start)
-               < sizeof(int32_t)) {
+    const uint8_t* const entries_per_object =
+        pattern_scan::ResolveRelative(reserve_object_list + 0x1D);
+    if (entries_per_object == nullptr) {
       renodx::utils::log::w(
           "fate-extra distance_field_objects: entries per object address is outside the main "
           "module; Size Object List Once unavailable.");
@@ -238,7 +255,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.resize_indices =
         reinterpret_cast<ResizeUploadArray>(const_cast<uint8_t*>(resize_indices));
     state.get_instances = get_instances;
-    state.entries_per_object = reinterpret_cast<const int32_t*>(entries_address);
+    state.entries_per_object = reinterpret_cast<const int32_t*>(entries_per_object);
   }
 
   if (state.fill_object_data == nullptr) return;

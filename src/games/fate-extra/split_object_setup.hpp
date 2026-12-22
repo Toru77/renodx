@@ -11,6 +11,7 @@
 #include <exception>
 #include <format>
 #include <string>
+#include <string_view>
 
 #include <include/reshade.hpp>
 
@@ -23,6 +24,8 @@
 #endif
 
 namespace fate_extra::split_object_setup {
+
+using namespace std::string_view_literals;
 
 struct WorkItem {
   void* scene;
@@ -61,6 +64,20 @@ inline constexpr std::array<int, 58> WORKER_PATTERN = {
     0x48, 0x8D, 0xAC, 0x24, 0x20, 0xFF, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0xE0, 0x01, 0x00, 0x00, 0x48,
     0x8B, 0x05, -1, -1, -1, -1, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0xD0, 0x00, 0x00, 0x00, 0x33,
     0xC0, 0x48, 0x89, 0x4C, 0x24, 0x30, 0x44, 0x8B, 0xEA,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 6> WORKER_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x61u, .bytes = "\x41\xC1\xE5\x06"sv},
+    pattern_scan::ByteCheck{.offset = 0x65u, .bytes = "\x41\x8B\x51\x10"sv},
+    pattern_scan::ByteCheck{.offset = 0x71u, .bytes = "\x41\x8D\x45\x40"sv},
+    pattern_scan::ByteCheck{.offset = 0x90u, .bytes = "\x49\x8B\x41\x08"sv},
+    pattern_scan::ByteCheck{.offset = 0x94u, .bytes = "\x4C\x8B\x34\xC8"sv},
+    pattern_scan::ByteCheck{.offset = 0x1B0u, .bytes = "\x49\x8B\x09"sv},
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 2> PARALLEL_FOR_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0xE1u, .bytes = "\x0F\x10\x45\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0xE7u, .bytes = "\xF2\x0F\x10\x4D\x10"sv},
 };
 
 inline void __fastcall HookParallelFor(int32_t group_count, const WorkItem* item, uint32_t flags) {
@@ -142,28 +159,14 @@ inline void OnInitDevice(reshade::api::device* device) {
           "fate-extra split_object_setup: one or more patterns were not found; Split Object Setup unavailable.");
       return;
     }
-    const std::size_t worker_offset = static_cast<std::size_t>(worker - text.begin);
-    if (worker_offset + 0x75u > text.size
-        || std::memcmp(worker + 0x61, "\x41\xC1\xE5\x06", 4) != 0
-        || std::memcmp(worker + 0x71, "\x41\x8D\x45\x40", 4) != 0) {
+    if (!pattern_scan::MatchesAll(text, worker, WORKER_CHECKS)
+        || !pattern_scan::MatchesAll(text, parallel_for, PARALLEL_FOR_CHECKS)) {
       renodx::utils::log::w(
           "fate-extra split_object_setup: worker checks do not match; Split Object Setup unavailable.");
       return;
     }
-    const std::size_t parallel_for_offset = static_cast<std::size_t>(parallel_for - text.begin);
-    const auto call_targets_worker = [&](std::size_t call_offset) {
-      if (parallel_for_offset + call_offset + 5u > text.size
-          || parallel_for[call_offset] != 0xE8) {
-        return false;
-      }
-      int32_t displacement = 0;
-      std::memcpy(&displacement, parallel_for + call_offset + 1u, sizeof(displacement));
-      const intptr_t target_offset =
-          static_cast<intptr_t>(parallel_for_offset + call_offset + 5u) + displacement;
-      return target_offset >= 0
-             && static_cast<std::size_t>(target_offset) == worker_offset;
-    };
-    if (!call_targets_worker(0x2EEu) || !call_targets_worker(0x415u)) {
+    if (pattern_scan::ResolveCall(text, parallel_for + 0x2EE) != worker
+        || pattern_scan::ResolveCall(text, parallel_for + 0x415) != worker) {
       renodx::utils::log::w(
           "fate-extra split_object_setup: worker call sites do not match; Split Object Setup unavailable.");
       return;

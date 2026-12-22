@@ -5,6 +5,7 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 
 #include <include/reshade.hpp>
@@ -13,8 +14,11 @@
 #include "../../utils/log.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
+#include "./scene_texture_early.hpp"
 
 namespace fate_extra::feedback_buffer {
+
+using namespace std::string_view_literals;
 
 using CreateFeedbackBuffer = void(__fastcall*)(uint8_t* scene_targets, void* command_list);
 using RenderHairShadowView = void(__fastcall*)(
@@ -45,6 +49,17 @@ inline constexpr std::array<int, 16> CREATE_FEEDBACK_BUFFER_PATTERN = {
 inline constexpr std::array<int, 25> RENDER_HAIR_SHADOW_VIEW_PATTERN = {
     0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41,
     0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x88, 0xFA, 0xFF, 0xFF,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 4> CREATE_FEEDBACK_BUFFER_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x42u, .bytes = "\x48\x8B\x9D\xB8\x01\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x176u, .bytes = "\x48\x8D\x8D\x78\x01\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x19Bu, .bytes = "\x4C\x8B\x8D\x78\x01\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x1B9u, .bytes = "\x48\x81\xC5\x80\x01\x00\x00"sv},
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> COMPUTE_DESIRED_SIZE_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x290u, .bytes = "\x8B\x83\xBC\x01\x00\x00"sv},
 };
 
 inline void __fastcall HookRenderHairShadowView(
@@ -111,6 +126,18 @@ inline void OnInitDevice(reshade::api::device* device) {
     if (create_feedback_buffer == nullptr || render_hair_shadow_view == nullptr) {
       renodx::utils::log::w(
           "fate-extra feedback_buffer: one or more patterns were not found; Reuse Feedback Buffer unavailable.");
+      return;
+    }
+    if (!pattern_scan::MatchesAll(text, create_feedback_buffer, CREATE_FEEDBACK_BUFFER_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra feedback_buffer: create feedback buffer checks do not match; Reuse Feedback Buffer unavailable.");
+      return;
+    }
+    const uint8_t* const compute_desired_size = pattern_scan::FindUniquePattern(
+        text.begin, text.size, scene_texture_early::COMPUTE_DESIRED_SIZE_PATTERN);
+    if (!pattern_scan::MatchesAll(text, compute_desired_size, COMPUTE_DESIRED_SIZE_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra feedback_buffer: compute desired size checks do not match; Reuse Feedback Buffer unavailable.");
       return;
     }
     state.create_feedback_buffer =

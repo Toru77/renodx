@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <string_view>
 
 #include <include/reshade.hpp>
 
@@ -15,12 +16,13 @@
 #include "../../utils/log.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
-#include "./skip_hidden_reflections.hpp"
 #ifdef FATE_EXTRA_TRACY
 #include "./tracy_zones.hpp"
 #endif
 
 namespace fate_extra::check_reflections {
+
+using namespace std::string_view_literals;
 
 using DrawReflection = void(__fastcall*)(
     void* command_list, uint8_t* main_renderer, void* reflection_renderer, uint8_t* proxy,
@@ -39,6 +41,7 @@ struct Entry {
 
 struct State {
   DrawReflection draw_reflection = nullptr;
+  const uint8_t* draw_reflection_function = nullptr;
   IntersectBox intersect_box = nullptr;
   FindHistory find_history = nullptr;
   GetBufferedFrames get_buffered_frames = nullptr;
@@ -49,15 +52,48 @@ struct State {
 };
 inline State state;
 
+inline const uint8_t* current_proxy = nullptr;
+inline const float* current_plane = nullptr;
+
 inline constexpr std::array<int, 32> DRAW_REFLECTION_PATTERN = {
     0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x48, 0x20, 0x55, 0x48, 0x8D, 0xA8, 0x58, 0xFF, 0xFF, 0xFF, 0x48,
     0x81, 0xEC, 0xA0, 0x01, 0x00, 0x00, 0x48, 0x89, 0x58, 0x08, 0x49, 0x8B, 0xD9, 0x48, 0x89, 0x70,
 };
 
-inline constexpr std::size_t DRAW_REFLECTION_CHECK_SIZE = 0x2E3u;
-inline constexpr intptr_t INTERSECT_BOX_TARGET_OFFSET = 0x3566020 - 0x24A4340;
-inline constexpr intptr_t FIND_HISTORY_TARGET_OFFSET = 0x246D750 - 0x24A4340;
-inline constexpr intptr_t GET_BUFFERED_FRAMES_TARGET_OFFSET = 0x25C0BB0 - 0x24A4340;
+inline constexpr std::array<pattern_scan::ByteCheck, 15> DRAW_REFLECTION_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0xCEu, .bytes = "\x0F\x10\x03"sv},
+    pattern_scan::ByteCheck{.offset = 0xD4u, .bytes = "\xF2\x0F\x10\x4B\x10"sv},
+    pattern_scan::ByteCheck{.offset = 0xE8u, .bytes = "\x45\x39\xBE\xE8\x00\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x181u, .bytes = "\x49\x8B\x86\xE0\x00\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x18Eu, .bytes = "\xF3\x0F\x10\x94\x03\x10\x06\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x19Du, .bytes = "\xF3\x0F\x59\x84\x03\x0C\x06\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x1A6u, .bytes = "\xF3\x0F\x10\x8C\x03\x14\x06\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x1BDu, .bytes = "\xF3\x41\x0F\x5C\x55\x0C"sv},
+    pattern_scan::ByteCheck{.offset = 0x1D1u, .bytes = "\x48\x8D\x88\x20\x0C\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x25Du, .bytes = "\x48\x81\xC3\x60\x68\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x2A7u, .bytes = "\x49\x8B\x9C\x07\x40\x17\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x2B8u, .bytes = "\x41\x8B\x55\x74\x48\x8D\x8B\x68\x03\x00\x00\x4D\x8D\x45\x74"sv},
+    pattern_scan::ByteCheck{.offset = 0x2DCu, .bytes = "\x44\x8B\x83\xB4\x02\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x2FEu, .bytes = "\x48\x8B\x14\xC8"sv},
+    pattern_scan::ByteCheck{.offset = 0x30Au, .bytes = "\x46\x39\x44\x90\x30"sv},
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> INTERSECT_BOX_CHECKS = {
+    pattern_scan::ByteCheck{
+        .offset = 0u,
+        .bytes = "\x48\x8B\xC4\x48\x81\xEC\x88\x00\x00\x00\xF3\x0F\x10\x52\x08\x44\x8B\x89\x10\x01\x00\x00"sv},
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 2> FIND_HISTORY_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x53u, .bytes = "\x48\x8D\x04\x89\x48\xC1\xE0\x04\x48\x03\xC2\x44\x39\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x63u, .bytes = "\x8B\x40\x48"sv},
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 3> GET_BUFFERED_FRAMES_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0u, .bytes = "\xB8\x03\x00\x00\x00\x39\x05"sv},
+    pattern_scan::ByteCheck{.offset = 0xBu, .bytes = "\x0F\x4E\x05"sv},
+    pattern_scan::ByteCheck{.offset = 0x12u, .bytes = "\xC3"sv},
+};
 
 inline void __fastcall HookDrawReflection(
     void* command_list, uint8_t* main_renderer, void* reflection_renderer, uint8_t* proxy,
@@ -230,14 +266,14 @@ inline void __fastcall HookDrawReflection(
   }
 #endif
   if (!waiting) {
-    skip_hidden_reflections::current_proxy = proxy;
-    skip_hidden_reflections::current_plane = draw_plane;
+    current_proxy = proxy;
+    current_plane = draw_plane;
   }
   state.draw_reflection(
       command_list, main_renderer, reflection_renderer, proxy, target, target_texture,
       draw_plane, a8, a9, a10);
-  skip_hidden_reflections::current_proxy = nullptr;
-  skip_hidden_reflections::current_plane = nullptr;
+  current_proxy = nullptr;
+  current_plane = nullptr;
 }
 
 inline void OnInitDevice(reshade::api::device* device) {
@@ -260,46 +296,39 @@ inline void OnInitDevice(reshade::api::device* device) {
           "fate-extra check_reflections: reflection draw pattern was not found; Check Reflections First unavailable.");
       return;
     }
-    const std::size_t offset = static_cast<std::size_t>(draw_reflection - text.begin);
-    if (offset + DRAW_REFLECTION_CHECK_SIZE > text.size
-        || std::memcmp(draw_reflection + 0xE8, "\x45\x39\xBE\xE8\x00\x00\x00", 7u) != 0
-        || std::memcmp(draw_reflection + 0x181, "\x49\x8B\x86\xE0\x00\x00\x00", 7u) != 0
-        || std::memcmp(draw_reflection + 0x18E, "\xF3\x0F\x10\x94\x03\x10\x06\x00\x00", 9u) != 0
-        || std::memcmp(draw_reflection + 0x25D, "\x48\x81\xC3\x60\x68\x00\x00", 7u) != 0
-        || std::memcmp(draw_reflection + 0x2A7, "\x49\x8B\x9C\x07\x40\x17\x00\x00", 8u) != 0
-        || std::memcmp(draw_reflection + 0x2B8,
-                       "\x41\x8B\x55\x74\x48\x8D\x8B\x68\x03\x00\x00\x4D\x8D\x45\x74", 15u) != 0
-        || std::memcmp(draw_reflection + 0x2DC, "\x44\x8B\x83\xB4\x02\x00\x00", 7u) != 0) {
+    if (!pattern_scan::MatchesAll(text, draw_reflection, DRAW_REFLECTION_CHECKS)) {
       renodx::utils::log::w(
           "fate-extra check_reflections: reflection draw checks do not match; Check Reflections First unavailable.");
       return;
     }
-    const auto call_target_offset = [&](std::size_t call_offset) -> intptr_t {
-      if (offset + call_offset + 5u > text.size || draw_reflection[call_offset] != 0xE8) return -1;
-      int32_t displacement = 0;
-      std::memcpy(&displacement, draw_reflection + call_offset + 1u, sizeof(displacement));
-      const intptr_t target_offset =
-          static_cast<intptr_t>(offset + call_offset + 5u) + displacement;
-      if (target_offset < 0 || static_cast<std::size_t>(target_offset) >= text.size) return -1;
-      return target_offset;
-    };
-    const intptr_t intersect_box_offset = call_target_offset(0x251u);
-    const intptr_t find_history_offset = call_target_offset(0x2C7u);
-    const intptr_t get_buffered_frames_offset = call_target_offset(0x2D7u);
-    if (intersect_box_offset != static_cast<intptr_t>(offset) + INTERSECT_BOX_TARGET_OFFSET
-        || find_history_offset != static_cast<intptr_t>(offset) + FIND_HISTORY_TARGET_OFFSET
-        || get_buffered_frames_offset != static_cast<intptr_t>(offset) + GET_BUFFERED_FRAMES_TARGET_OFFSET) {
+    const uint8_t* const intersect_box =
+        pattern_scan::ResolveCall(text, draw_reflection + 0x251);
+    const uint8_t* const find_history =
+        pattern_scan::ResolveCall(text, draw_reflection + 0x2C7);
+    const uint8_t* const get_buffered_frames =
+        pattern_scan::ResolveCall(text, draw_reflection + 0x2D7);
+    bool calls_match =
+        pattern_scan::MatchesAll(text, intersect_box, INTERSECT_BOX_CHECKS)
+        && pattern_scan::MatchesAll(text, find_history, FIND_HISTORY_CHECKS)
+        && pattern_scan::MatchesAll(text, get_buffered_frames, GET_BUFFERED_FRAMES_CHECKS);
+    if (calls_match) {
+      const uint8_t* const buffered_frames_global =
+          pattern_scan::ResolveRelative(get_buffered_frames + 7);
+      calls_match = buffered_frames_global != nullptr
+                    && buffered_frames_global
+                           == pattern_scan::ResolveRelative(get_buffered_frames + 0xE);
+    }
+    if (!calls_match) {
       renodx::utils::log::w(
           "fate-extra check_reflections: reflection draw calls do not match; Check Reflections First unavailable.");
       return;
     }
     state.draw_reflection = reinterpret_cast<DrawReflection>(const_cast<uint8_t*>(draw_reflection));
-    state.intersect_box =
-        reinterpret_cast<IntersectBox>(const_cast<uint8_t*>(text.begin + intersect_box_offset));
-    state.find_history =
-        reinterpret_cast<FindHistory>(const_cast<uint8_t*>(text.begin + find_history_offset));
-    state.get_buffered_frames = reinterpret_cast<GetBufferedFrames>(
-        const_cast<uint8_t*>(text.begin + get_buffered_frames_offset));
+    state.draw_reflection_function = draw_reflection;
+    state.intersect_box = reinterpret_cast<IntersectBox>(const_cast<uint8_t*>(intersect_box));
+    state.find_history = reinterpret_cast<FindHistory>(const_cast<uint8_t*>(find_history));
+    state.get_buffered_frames =
+        reinterpret_cast<GetBufferedFrames>(const_cast<uint8_t*>(get_buffered_frames));
   }
 
   if (state.draw_reflection == nullptr || state.intersect_box == nullptr

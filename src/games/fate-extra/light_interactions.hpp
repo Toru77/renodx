@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <string_view>
 #include <vector>
 
 #include <include/reshade.hpp>
@@ -17,6 +18,8 @@
 #include "./pattern_scan.hpp"
 
 namespace fate_extra::light_interactions {
+
+using namespace std::string_view_literals;
 
 struct Node {
   int32_t first_child;
@@ -120,6 +123,26 @@ inline constexpr std::array<int, 46> VISIT_LIGHT_PATTERN = {
 inline constexpr std::array<uint8_t, 24> JOB_TARGET_PREFIX = {
     0x40, 0x55, 0x57, 0x41, 0x56, 0x48, 0x8D, 0x6C, 0x24, 0xB0, 0x48, 0x81, 0xEC, 0x50, 0x01, 0x00,
     0x00, 0x45, 0x33, 0xF6, 0xC7, 0x44, 0x24, 0x34,
+};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 17> WALK_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x23u, .bytes = "\x41\x83\x7C\xE9\x04\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x37u, .bytes = "\x48\x69\xD5\x20\x03\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x42u, .bytes = "\x48\x03\x51\x50"sv},
+    pattern_scan::ByteCheck{.offset = 0x51u, .bytes = "\x48\x8B\x82\x00\x03\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x5Fu, .bytes = "\x48\x63\x82\x10\x03\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x80u, .bytes = "\x48\x8B\x43\x20"sv},
+    pattern_scan::ByteCheck{.offset = 0x89u, .bytes = "\x48\x8B\x48\x38"sv},
+    pattern_scan::ByteCheck{.offset = 0x90u, .bytes = "\xFF\x50\x10"sv},
+    pattern_scan::ByteCheck{.offset = 0x102u, .bytes = "\x0F\x58\x46\x10"sv},
+    pattern_scan::ByteCheck{.offset = 0x118u, .bytes = "\x4D\x8B\x06"sv},
+    pattern_scan::ByteCheck{.offset = 0x127u, .bytes = "\x48\x83\xC3\x30"sv},
+    pattern_scan::ByteCheck{.offset = 0x138u, .bytes = "\x41\x8B\x2C\xE9"sv},
+    pattern_scan::ByteCheck{.offset = 0x145u, .bytes = "\xF3\x41\x0F\x10\x6C\x24\x24"sv},
+    pattern_scan::ByteCheck{.offset = 0x14Cu, .bytes = "\x41\x0F\x10\x0C\x24"sv},
+    pattern_scan::ByteCheck{.offset = 0x151u, .bytes = "\xF3\x41\x0F\x10\x54\x24\x20"sv},
+    pattern_scan::ByteCheck{.offset = 0x185u, .bytes = "\xF3\x0F\x10\x3D"sv},
+    pattern_scan::ByteCheck{.offset = 0x193u, .bytes = "\xF3\x44\x0F\x10\x05"sv},
 };
 
 inline void __fastcall FastWalk(
@@ -250,14 +273,10 @@ inline void OnInitDevice(reshade::api::device* device) {
       renodx::utils::log::w("fate-extra light_interactions: light octree walk call site pattern not found; Fast Light Interactions unavailable.");
       return;
     }
-    int32_t displacement = 0;
-    std::memcpy(&displacement, call_site + 22, sizeof(displacement));
-    const intptr_t target_offset = static_cast<intptr_t>(call_site - text.begin) + 26 + displacement;
-    if (target_offset < 0
-        || static_cast<std::size_t>(target_offset) > text.size
-        || text.size - static_cast<std::size_t>(target_offset) < WALK_TARGET_PREFIX.size()
-        || std::memcmp(text.begin + target_offset, WALK_TARGET_PREFIX.data(),
-                       WALK_TARGET_PREFIX.size()) != 0) {
+    const uint8_t* const walk = pattern_scan::ResolveCall(text, call_site + 0x15);
+    if (walk == nullptr
+        || static_cast<std::size_t>(walk - text.begin) + WALK_TARGET_PREFIX.size() > text.size
+        || std::memcmp(walk, WALK_TARGET_PREFIX.data(), WALK_TARGET_PREFIX.size()) != 0) {
       renodx::utils::log::w("fate-extra light_interactions: light octree walk target is unavailable; Fast Light Interactions unavailable.");
       return;
     }
@@ -265,6 +284,21 @@ inline void OnInitDevice(reshade::api::device* device) {
         pattern_scan::FindUniquePattern(text.begin, text.size, VISIT_LIGHT_PATTERN);
     if (visit_match == nullptr) {
       renodx::utils::log::w("fate-extra light_interactions: per-light callback pattern not found; Fast Light Interactions unavailable.");
+      return;
+    }
+    const uint8_t* const half_constant = pattern_scan::ResolveRelative(walk + 0x189);
+    const uint8_t* const child_scale_constant = pattern_scan::ResolveRelative(walk + 0x198);
+    uint32_t half_bits = 0u;
+    uint32_t child_scale_bits = 0u;
+    if (half_constant != nullptr) std::memcpy(&half_bits, half_constant, sizeof(half_bits));
+    if (child_scale_constant != nullptr) {
+      std::memcpy(&child_scale_bits, child_scale_constant, sizeof(child_scale_bits));
+    }
+    if (!pattern_scan::MatchesAll(text, walk, WALK_CHECKS)
+        || pattern_scan::ResolveCall(text, walk + 0x122) != visit_match
+        || pattern_scan::ResolveCall(text, walk + 0x281) != walk
+        || half_bits != 0x3F000000u || child_scale_bits != 0x3F880000u) {
+      renodx::utils::log::w("fate-extra light_interactions: light octree walk checks do not match; Fast Light Interactions unavailable.");
       return;
     }
     const intptr_t job_offset = static_cast<intptr_t>(call_site - text.begin) - 0x283;
@@ -279,7 +313,7 @@ inline void OnInitDevice(reshade::api::device* device) {
       job = reinterpret_cast<Job>(const_cast<uint8_t*>(text.begin + job_offset));
     }
     state.visit = reinterpret_cast<Visit>(const_cast<uint8_t*>(visit_match));
-    state.walk = reinterpret_cast<Walk>(const_cast<uint8_t*>(text.begin + target_offset));
+    state.walk = reinterpret_cast<Walk>(const_cast<uint8_t*>(walk));
     state.job = job;
   }
 
