@@ -41,6 +41,7 @@ struct State {
   bool available = false;
   console_variable::Variable variable = {};
   int32_t last_written = 0;
+  int32_t highest_limit = 0;
   Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter;
   bool adapter_checked = false;
   bool low_video_memory = false;
@@ -165,6 +166,7 @@ inline void BeforeTick(uint8_t* pool, ID3D12Device* device) {
     restored = state.low_video_memory;
   }
   if (restored) {
+    state.highest_limit = 0;
     console_variable::RestoreRenderThreadValue(state.variable);
     state.last_written = state.variable.original_render_thread_value;
   } else {
@@ -190,9 +192,11 @@ inline void BeforeTick(uint8_t* pool, ID3D12Device* device) {
       }
     }
     const int32_t original = state.variable.original_render_thread_value;
-    const int32_t wanted = static_cast<int32_t>(std::clamp<int64_t>(
+    const int32_t computed = static_cast<int32_t>(std::clamp<int64_t>(
         static_cast<int64_t>((in_use_kb + 384u * 1024u + 1023u) / 1024u),
         original, std::max(original, 2000)));
+    const int32_t wanted = std::max(state.highest_limit, computed);
+    state.highest_limit = wanted;
     console_variable::SetRenderThreadValue(state.variable, wanted);
     state.last_written = wanted;
   }
@@ -234,6 +238,7 @@ inline void Reset() {
   }
   state.variable = {};
   state.last_written = 0;
+  state.highest_limit = 0;
   state.adapter.Reset();
   state.adapter_checked = false;
   state.low_video_memory = false;
