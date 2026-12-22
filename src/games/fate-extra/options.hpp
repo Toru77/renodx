@@ -45,6 +45,7 @@ inline float split_object_setup = 1.f;
 inline float spread_loading = 1.f;
 inline float delay_battle_start = 1.f;
 inline float batch_lighting_updates = 1.f;
+inline float spread_memory_cleanup = 1.f;
 inline float create_textures_early = 1.f;
 inline float keep_render_textures = 1.f;
 inline float keep_upload_memory = 1.f;

@@ -38,6 +38,7 @@
 #include "./lighting_updates.hpp"
 #include "./material_copies.hpp"
 #include "./material_updates.hpp"
+#include "./memory_cleanup.hpp"
 #include "./object_updates.hpp"
 #include "./options.hpp"
 #include "./overlap_cache.hpp"
@@ -352,9 +353,20 @@ renodx::utils::settings::Settings settings = {
         .can_reset = true,
         .label = "Batch Lighting Updates",
         .section = "Performance",
-        .tooltip = "Updates all objects at once when the game switches maps at a battle start, which shortens the stutter.",
+        .tooltip = "Updates all objects at once, and only once per frame, when the game switches maps.",
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::lighting_updates::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "SpreadMemoryCleanup",
+        .binding = &options::spread_memory_cleanup,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Spread Memory Cleanup",
+        .section = "Performance",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::memory_cleanup::state.installed; },
     },
     new renodx::utils::settings::Setting{
         .key = "CreateTexturesEarly",
@@ -743,6 +755,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::character_shadows::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::spread_loading::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::memory_cleanup::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::lighting_updates::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_textures::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::material_copies::OnInitDevice);
@@ -798,6 +811,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::character_shadows::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::spread_loading::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::delay_battle_start::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::memory_cleanup::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_textures::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::lighting_updates::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::material_copies::OnDestroyDevice);
@@ -826,6 +840,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::character_shadows::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::spread_loading::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::memory_cleanup::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lighting_updates::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_textures::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::material_copies::OnInitDevice);
@@ -881,6 +896,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::character_shadows::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::spread_loading::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::delay_battle_start::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::memory_cleanup::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_textures::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::lighting_updates::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::material_copies::OnDestroyDevice);
