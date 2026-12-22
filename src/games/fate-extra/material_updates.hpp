@@ -10,11 +10,11 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -31,6 +31,8 @@
 #endif
 
 namespace fate_extra::material_updates {
+
+using namespace std::string_view_literals;
 
 inline constexpr int32_t MAX_EXPRESSION_COUNT = 4096;
 inline constexpr int32_t MAX_PROGRAM_BYTES = 1024 * 1024;
@@ -120,10 +122,11 @@ struct State {
   const uint8_t* const* material_elements = nullptr;
   const int32_t* feature_level = nullptr;
   const uint32_t* extra_feature_level_mask = nullptr;
-  const uint8_t* module_base = nullptr;
+  const void* material_instance_vtable = nullptr;
   reshade::api::device* device = nullptr;
   bool installed = false;
   bool parallel_available = false;
+  bool result_reuse_available = false;
 };
 inline State state;
 
@@ -654,15 +657,13 @@ inline FillDecision DecideFillLocked(
       && simple_virtual_textures
       && proxy_state != nullptr && !proxy_state->other && !proxy_state->pending.empty()
       && record_dependencies != nullptr
-      && record_last_fill_tick >= proxy_state->cleared_tick) {
+      && record_last_fill_tick >= proxy_state->cleared_tick
+      && state.result_reuse_available) {
     const uint8_t* const scalar_table = DecodeExpressionPointer(expression_set, 0x20);
     const uint8_t* const vector_table = DecodeExpressionPointer(expression_set, 0x30);
-    const uintptr_t module_base = reinterpret_cast<uintptr_t>(state.module_base);
-    const uintptr_t material_instance_vtable =
-        module_base != 0u ? module_base + 0x5222C40u : 0u;
     const void* const proxy_vtable = ReadAt<const void*>(proxy, 0x0);
-    bool candidate = material_instance_vtable != 0u
-                     && reinterpret_cast<uintptr_t>(proxy_vtable) == material_instance_vtable;
+    bool candidate = state.material_instance_vtable != nullptr
+                     && proxy_vtable == state.material_instance_vtable;
     if (candidate) {
       void* parent = ReadAt<void*>(proxy, 0x90);
       int32_t steps = 0;
@@ -679,7 +680,7 @@ inline FillDecision DecideFillLocked(
           break;
         }
         const void* const parent_vtable = ReadAt<const void*>(parent, 0x0);
-        if (reinterpret_cast<uintptr_t>(parent_vtable) != material_instance_vtable) break;
+        if (parent_vtable != state.material_instance_vtable) break;
         parent = ReadAt<void*>(parent, 0x90);
       }
     }
@@ -1335,10 +1336,116 @@ inline constexpr std::array<int, 20> PARALLEL_FOR_PATTERN = {
     0x40, 0x55, 0x57, 0x41, 0x56, 0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0x41, 0x8B, 0xE8, 0x4C,
     0x8B, 0xF2, 0x8B, 0xF9,
 };
+inline constexpr std::array<int, 32> INSTANCE_RESOURCE_VTABLE_PATTERN = {
+    0x80, 0xA0, 0x8C, 0x00, 0x00, 0x00, 0xF4, 0x48, 0x8D, 0x15, -1, -1, -1, -1, 0x48, 0x89,
+    0x10, 0xC7, 0x40, 0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xC6, 0x40, 0x0C, 0x04, 0x48, 0x89, 0x48, 0x10,
+};
+inline constexpr std::array<std::pair<uint8_t, std::size_t>, 7> OPCODE_HANDLER_OFFSETS = {{
+    {2u, 0x185u},
+    {3u, 0x2C2u},
+    {4u, 0x1D2u},
+    {20u, 0xAACu},
+    {21u, 0xB7Du},
+    {35u, 0x1CA8u},
+    {36u, 0x1DCBu},
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> RESULT_REUSE_PARENT_CHECKS = {{
+    {0x0F, "\x48\x8B\x89\x90\x00\x00\x00"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 4> PARAMETER_INFO_CHECKS = {{
+    {0x5E, "\x44\x8B\x43\x08"sv},
+    {0xF7, "\x8B\x03"sv},
+    {0xFD, "\x0F\xB6\x43\x10"sv},
+    {0x106, "\x8B\x43\x0C"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 1> EVALUATE_EXPRESSION_SLOT60_CHECKS = {{
+    {0x345, "\xFF\x50\x60"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 6> SET_SCALAR_CHECKS = {{
+    {0x17, "\x44\x8B\x61\x08"sv},
+    {0x1E, "\x44\x8B\x69\x0C"sv},
+    {0x22, "\x8B\x41\x14"sv},
+    {0x39, "\x48\x8B\x39"sv},
+    {0x3C, "\x0F\xB6\x59\x10"sv},
+    {0xC3, "\x38\x59\x10"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 12> FILL_UNIFORM_BUFFER_CHECKS = {{
+    {0x69, "\x44\x39\x89\xC8\x00\x00\x00"sv},
+    {0xEE, "\x41\x83\xBA\x88\x00\x00\x00\x00"sv},
+    {0x233, "\x49\x8D\x82\xA0\x00\x00\x00"sv},
+    {0x241, "\x4C\x8B\x70\x10"sv},
+    {0x275, "\x41\x83\x7A\x08\x00"sv},
+    {0x27D, "\x44\x8B\x68\x08"sv},
+    {0x290, "\x49\x8B\x12"sv},
+    {0x2FE, "\x48\x83\xC7\x08"sv},
+    {0x305, "\x48\x83\xC3\x10"sv},
+    {0x312, "\x41\x8B\x42\x18"sv},
+    {0x321, "\x49\x8D\x7A\x10"sv},
+    {0x3A9, "\x48\x83\xC3\x04"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 24> EVALUATE_EXPRESSION_CHECKS = {{
+    {0x043, "\x41\x8B\x80\x0C\x04\x00\x00"sv},
+    {0x04A, "\x45\x89\xA0\x08\x04\x00\x00"sv},
+    {0x081, "\x48\x8D\x15"sv},
+    {0x11F, "\x83\xF8\x28"sv},
+    {0x12A, "\x8B\x8C\x82"sv},
+    {0x131, "\x48\x03\xCA\xFF\xE1"sv},
+    {0x18C, "\x49\x8D\x40\x10"sv},
+    {0x1F7, "\x48\x8B\x87\x00\x04\x00\x00"sv},
+    {0x201, "\x49\x8B\x57\x30"sv},
+    {0x20F, "\x48\xC1\xE0\x04"sv},
+    {0x216, "\x49\x8D\x40\x02"sv},
+    {0x23F, "\x48\x8D\x0C\xC0"sv},
+    {0x243, "\x48\x8D\x34\x8A"sv},
+    {0x26B, "\x80\x7E\x10\x02"sv},
+    {0x2F1, "\x49\x8B\x57\x20"sv},
+    {0x2FC, "\x49\x8D\x40\x02"sv},
+    {0x326, "\x48\x8D\x0C\x40"sv},
+    {0x32A, "\x4C\x8D\x3C\xCA"sv},
+    {0x32E, "\x49\x8B\x4D\x00"sv},
+    {0x34C, "\x41\x80\x7F\x10\x02"sv},
+    {0xAB3, "\x49\x8D\x40\x01"sv},
+    {0xB84, "\x49\x8D\x40\x01"sv},
+    {0x1CAF, "\x49\x8D\x40\x05"sv},
+    {0x1DD2, "\x49\x8D\x40\x01"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 1> UPDATE_DEFERRED_EVALUATE_CALL_CHECKS = {{
+    {0x1C3, "\xE8"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 2> EVALUATE_UNIFORM_EXPRESSIONS_FAST_CHECKS = {{
+    {0x43, "\x4C\x89\x52\x50"sv},
+    {0x3D8, "\x49\x8B\x55\x00"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 6> EVALUATE_UNIFORM_EXPRESSIONS_PARALLEL_CHECKS = {{
+    {0x027, "\x49\x8B\x40\x08"sv},
+    {0x037, "\x4C\x8B\x50\x28"sv},
+    {0x03B, "\x4D\x8B\x7A\x28"sv},
+    {0x03F, "\x49\x83\xC7\x70"sv},
+    {0x04C, "\x41\x8B\x97\xC8\x00\x00\x00"sv},
+    {0x21C, "\x4D\x8D\xB7\xE0\x00\x00\x00"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 12> UPDATE_DEFERRED_PARALLEL_CHECKS = {{
+    {0x023, "\x44\x8B\x15"sv},
+    {0x02A, "\x4C\x8D\x0D"sv},
+    {0x056, "\x48\x8B\x05"sv},
+    {0x0CD, "\x4C\x8D\x35"sv},
+    {0x13D, "\x48\x8B\x3C\xD1"sv},
+    {0x170, "\x8B\x0D"sv},
+    {0x176, "\xBB\x01\x00\x00\x00\xD3\xE3"sv},
+    {0x17D, "\x0B\x1D"sv},
+    {0x19B, "\xFF\x50\x40"sv},
+    {0x1A3, "\x48\x39\x70\x28"sv},
+    {0x1A9, "\x48\x8D\x57\x10"sv},
+    {0x1C3, "\xE8"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 2> PARALLEL_FOR_CHECKS = {{
+    {0x0E6, "\x49\x8B\x0E"sv},
+    {0x0EE, "\x49\x8B\x46\x08"sv},
+}};
 
 inline void OnInitDevice(reshade::api::device* device) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
-  state.module_base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
   if (state.installed) return;
 
   static bool scanned = false;
@@ -1346,7 +1453,9 @@ inline void OnInitDevice(reshade::api::device* device) {
     scanned = true;
     const auto text = pattern_scan::GetMainModuleText();
     if (text.status != pattern_scan::MainModuleTextStatus::OK) {
-      renodx::utils::log::w("fate-extra material_updates: main module .text section is unavailable; Fast Material Updates unavailable.");
+      renodx::utils::log::w(
+          "fate-extra material_updates: main module .text section is unavailable; "
+          "Fast Material Updates unavailable.");
       return;
     }
     const uint8_t* const set_scalar_match =
@@ -1359,25 +1468,99 @@ inline void OnInitDevice(reshade::api::device* device) {
         pattern_scan::FindUniquePattern(text.begin, text.size, FILL_UNIFORM_BUFFER_PATTERN);
     const uint8_t* const evaluate_match =
         pattern_scan::FindUniquePattern(text.begin, text.size, EVALUATE_EXPRESSION_PATTERN);
+    const uint8_t* const update_deferred_match =
+        pattern_scan::FindUniquePattern(text.begin, text.size, UPDATE_DEFERRED_PATTERN);
     if (set_scalar_match == nullptr || set_vector_match == nullptr
-        || invalidate_match == nullptr || fill_match == nullptr || evaluate_match == nullptr) {
-      renodx::utils::log::w("fate-extra material_updates: material update patterns not found; Fast Material Updates unavailable.");
+        || invalidate_match == nullptr || fill_match == nullptr
+        || evaluate_match == nullptr || update_deferred_match == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra material_updates: material update patterns not found; "
+          "Fast Material Updates unavailable.");
       return;
     }
-    const intptr_t fill_offset = static_cast<intptr_t>(fill_match - text.begin);
-    const intptr_t evaluate_offset = static_cast<intptr_t>(evaluate_match - text.begin);
-    const auto calls_evaluate = [&](intptr_t call_offset) {
-      const intptr_t offset = fill_offset + call_offset;
-      if (offset < 0 || static_cast<std::size_t>(offset) + 5u > text.size) return false;
-      if (text.begin[offset] != 0xE8) return false;
-      int32_t displacement = 0;
-      std::memcpy(&displacement, text.begin + offset + 1, sizeof(displacement));
-      return offset + 5 + displacement == evaluate_offset;
+    const HMODULE module = GetModuleHandleW(nullptr);
+    if (module == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra material_updates: main module is unavailable; "
+          "Fast Material Updates unavailable.");
+      return;
+    }
+    const auto* const module_base = reinterpret_cast<const uint8_t*>(module);
+    const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) {
+      renodx::utils::log::w(
+          "fate-extra material_updates: main module headers are invalid; "
+          "Fast Material Updates unavailable.");
+      return;
+    }
+    const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(module_base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE
+        || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+      renodx::utils::log::w(
+          "fate-extra material_updates: main module headers are invalid; "
+          "Fast Material Updates unavailable.");
+      return;
+    }
+    const uintptr_t image_begin = reinterpret_cast<uintptr_t>(module_base);
+    const std::size_t image_size = nt->OptionalHeader.SizeOfImage;
+    const auto in_image = [&](const void* pointer, std::size_t size) {
+      const uintptr_t address = reinterpret_cast<uintptr_t>(pointer);
+      return pointer != nullptr && address >= image_begin && image_size >= size
+             && address - image_begin <= image_size - size;
     };
-    if (!calls_evaluate(0x2ED) || !calls_evaluate(0x38F)) {
-      renodx::utils::log::w("fate-extra material_updates: EvaluateExpression call sites do not match; Fast Material Updates unavailable.");
+
+    bool fast_valid =
+        pattern_scan::MatchesAll(text, set_scalar_match, SET_SCALAR_CHECKS)
+        && pattern_scan::MatchesAll(text, fill_match, FILL_UNIFORM_BUFFER_CHECKS)
+        && pattern_scan::MatchesAll(text, evaluate_match, EVALUATE_EXPRESSION_CHECKS)
+        && pattern_scan::MatchesAll(
+            text, update_deferred_match, UPDATE_DEFERRED_EVALUATE_CALL_CHECKS)
+        && pattern_scan::ResolveCall(text, fill_match + 0x2ED) == evaluate_match
+        && pattern_scan::ResolveCall(text, fill_match + 0x38F) == evaluate_match;
+    const uint8_t* const evaluate_uniform_expressions =
+        fast_valid ? pattern_scan::ResolveCall(text, update_deferred_match + 0x1C3) : nullptr;
+    fast_valid = fast_valid && evaluate_uniform_expressions != nullptr
+                 && pattern_scan::MatchesAll(
+                        text, evaluate_uniform_expressions,
+                        EVALUATE_UNIFORM_EXPRESSIONS_FAST_CHECKS);
+    if (fast_valid) {
+      uint32_t table_rva = 0;
+      std::memcpy(&table_rva, evaluate_match + 0x12D, sizeof(table_rva));
+      const uintptr_t text_begin = reinterpret_cast<uintptr_t>(text.begin);
+      const std::size_t table_byte_count = 41u * sizeof(uint32_t);
+      if (table_rva > image_size || table_byte_count > image_size - table_rva) {
+        fast_valid = false;
+      } else {
+        const uintptr_t table_address = image_begin + table_rva;
+        if (table_address < text_begin || table_address - text_begin > text.size
+            || table_byte_count > text.size - (table_address - text_begin)) {
+          fast_valid = false;
+        } else {
+          const uint8_t* const table = module_base + table_rva;
+          for (const auto& [opcode, handler_offset] : OPCODE_HANDLER_OFFSETS) {
+            uint32_t handler_rva = 0;
+            std::memcpy(
+                &handler_rva,
+                table + static_cast<std::size_t>(opcode - 1u) * sizeof(uint32_t),
+                sizeof(handler_rva));
+            const uintptr_t handler_address = image_begin + handler_rva;
+            if (handler_address != reinterpret_cast<uintptr_t>(evaluate_match) + handler_offset
+                || handler_address < text_begin
+                || handler_address - text_begin >= text.size) {
+              fast_valid = false;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (!fast_valid) {
+      renodx::utils::log::w(
+          "fate-extra material_updates: material update field checks do not match; "
+          "Fast Material Updates unavailable.");
       return;
     }
+
     state.set_scalar =
         reinterpret_cast<SetParameter>(const_cast<uint8_t*>(set_scalar_match));
     state.set_vector =
@@ -1389,81 +1572,95 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.evaluate_expression =
         reinterpret_cast<EvaluateExpression>(const_cast<uint8_t*>(evaluate_match));
 
-    const uint8_t* const update_deferred_match =
-        pattern_scan::FindUniquePattern(text.begin, text.size, UPDATE_DEFERRED_PATTERN);
+    bool result_reuse_valid = false;
+    const uint8_t* const instance_vtable_match =
+        pattern_scan::FindUniquePattern(text.begin, text.size, INSTANCE_RESOURCE_VTABLE_PATTERN);
+    if (instance_vtable_match != nullptr) {
+      const uint8_t* const material_instance_vtable =
+          pattern_scan::ResolveRelative(instance_vtable_match + 0x7 + 3);
+      if (in_image(material_instance_vtable, 0x60u + sizeof(void*))) {
+        const uint8_t* const parent_function =
+            ReadAt<const uint8_t*>(material_instance_vtable, 0x40);
+        const uint8_t* const parameter_info_function =
+            ReadAt<const uint8_t*>(material_instance_vtable, 0x60);
+        if (pattern_scan::MatchesAll(text, parent_function, RESULT_REUSE_PARENT_CHECKS)
+            && pattern_scan::MatchesAll(text, parameter_info_function, PARAMETER_INFO_CHECKS)
+            && pattern_scan::MatchesAll(
+                   text, evaluate_match, EVALUATE_EXPRESSION_SLOT60_CHECKS)) {
+          result_reuse_valid = true;
+          state.material_instance_vtable = material_instance_vtable;
+        }
+      }
+    }
+    if (result_reuse_valid) {
+      state.result_reuse_available = true;
+    } else {
+      state.material_instance_vtable = nullptr;
+      state.result_reuse_available = false;
+      renodx::utils::log::w(
+          "fate-extra material_updates: result reuse vtable checks do not match; "
+          "Result Reuse unavailable.");
+    }
+
+    bool parallel_ok = false;
     const uint8_t* const parallel_for_match =
         pattern_scan::FindUniquePattern(text.begin, text.size, PARALLEL_FOR_PATTERN);
-    bool parallel_ok = update_deferred_match != nullptr && parallel_for_match != nullptr;
-    if (parallel_ok) {
-      const auto resolve_relative = [&](const uint8_t* function, std::size_t offset,
-                                        std::initializer_list<uint8_t> opcode)
-          -> const uint8_t* {
-        if (function == nullptr || function < text.begin || function >= text.begin + text.size) {
-          return nullptr;
-        }
-        const std::size_t function_offset = static_cast<std::size_t>(function - text.begin);
-        const std::size_t instruction_size = opcode.size() + 4u;
-        if (offset > text.size - function_offset
-            || text.size - function_offset - offset < instruction_size) {
-          return nullptr;
-        }
-        if (std::memcmp(function + offset, opcode.begin(), opcode.size()) != 0) {
-          return nullptr;
-        }
-        int32_t displacement = 0;
-        std::memcpy(&displacement, function + offset + opcode.size(), sizeof(displacement));
-        const uintptr_t instruction_end =
-            reinterpret_cast<uintptr_t>(function + offset + instruction_size);
-        return reinterpret_cast<const uint8_t*>(
-            instruction_end + static_cast<intptr_t>(displacement));
-      };
-      const uintptr_t module_address = reinterpret_cast<uintptr_t>(state.module_base);
-      const auto expected = [&](uintptr_t rva) {
-        return reinterpret_cast<const uint8_t*>(module_address + rva);
-      };
-      const uint8_t* const allocation_bit_count =
-          resolve_relative(update_deferred_match, 0x23, {0x44, 0x8B, 0x15});
-      const uint8_t* const inline_allocation_bits =
-          resolve_relative(update_deferred_match, 0x2A, {0x4C, 0x8D, 0x0D});
-      const uint8_t* const heap_allocation_bits =
-          resolve_relative(update_deferred_match, 0x56, {0x48, 0x8B, 0x05});
+    if (parallel_for_match != nullptr
+        && pattern_scan::MatchesAll(
+               text, update_deferred_match, UPDATE_DEFERRED_PARALLEL_CHECKS)
+        && pattern_scan::MatchesAll(
+               text, evaluate_uniform_expressions,
+               EVALUATE_UNIFORM_EXPRESSIONS_PARALLEL_CHECKS)
+        && pattern_scan::MatchesAll(text, parallel_for_match, PARALLEL_FOR_CHECKS)) {
       const uint8_t* const material_set =
-          resolve_relative(update_deferred_match, 0xCD, {0x4C, 0x8D, 0x35});
+          pattern_scan::ResolveRelative(update_deferred_match + 0xCD + 3);
+      const uint8_t* const inline_allocation_bits =
+          pattern_scan::ResolveRelative(update_deferred_match + 0x2A + 3);
+      const uint8_t* const heap_allocation_bits =
+          pattern_scan::ResolveRelative(update_deferred_match + 0x56 + 3);
+      const uint8_t* const allocation_bit_count =
+          pattern_scan::ResolveRelative(update_deferred_match + 0x23 + 3);
       const uint8_t* const feature_level =
-          resolve_relative(update_deferred_match, 0x170, {0x8B, 0x0D});
+          pattern_scan::ResolveRelative(update_deferred_match + 0x170 + 2);
       const uint8_t* const extra_feature_level_mask =
-          resolve_relative(update_deferred_match, 0x17D, {0x0B, 0x1D});
-      const uint8_t* const evaluate_uniform_expressions =
-          resolve_relative(update_deferred_match, 0x1C3, {0xE8});
+          pattern_scan::ResolveRelative(update_deferred_match + 0x17D + 2);
+      const bool aligned_feature_level =
+          feature_level != nullptr
+          && (reinterpret_cast<uintptr_t>(feature_level) & 3u) == 0u
+          && in_image(feature_level, sizeof(uint32_t));
+      const bool aligned_extra_mask =
+          extra_feature_level_mask != nullptr
+          && (reinterpret_cast<uintptr_t>(extra_feature_level_mask) & 3u) == 0u
+          && in_image(extra_feature_level_mask, sizeof(uint32_t));
       const bool operands_ok =
-          allocation_bit_count == expected(0x5D32178u)
-          && inline_allocation_bits == expected(0x5D32160u)
-          && heap_allocation_bits == expected(0x5D32170u)
-          && material_set == expected(0x5D32150u)
-          && feature_level == expected(0x5D0448Cu)
-          && extra_feature_level_mask == expected(0x6188ECCu)
-          && evaluate_uniform_expressions == expected(0x370FB80u)
-          && resolve_relative(evaluate_uniform_expressions, 0x2F7, {0xE8})
-                 == reinterpret_cast<const uint8_t*>(fill_match);
+          material_set != nullptr
+          && reinterpret_cast<uintptr_t>(inline_allocation_bits)
+                 == reinterpret_cast<uintptr_t>(material_set) + 0x10u
+          && reinterpret_cast<uintptr_t>(heap_allocation_bits)
+                 == reinterpret_cast<uintptr_t>(material_set) + 0x20u
+          && reinterpret_cast<uintptr_t>(allocation_bit_count)
+                 == reinterpret_cast<uintptr_t>(material_set) + 0x28u
+          && aligned_feature_level && aligned_extra_mask
+          && pattern_scan::ResolveCall(text, evaluate_uniform_expressions + 0x2F7)
+                 == fill_match;
       if (operands_ok) {
-        state.update_deferred =
-            reinterpret_cast<UpdateDeferred>(const_cast<uint8_t*>(update_deferred_match));
-        state.parallel_for =
-            reinterpret_cast<ParallelFor>(const_cast<uint8_t*>(parallel_for_match));
+        parallel_ok = true;
+        state.update_deferred = reinterpret_cast<UpdateDeferred>(
+            const_cast<uint8_t*>(update_deferred_match));
+        state.parallel_for = reinterpret_cast<ParallelFor>(
+            const_cast<uint8_t*>(parallel_for_match));
         state.allocation_bit_count =
-            reinterpret_cast<const int32_t*>(const_cast<uint8_t*>(allocation_bit_count));
+            reinterpret_cast<const int32_t*>(allocation_bit_count);
         state.inline_allocation_bits =
-            reinterpret_cast<const uint32_t*>(const_cast<uint8_t*>(inline_allocation_bits));
+            reinterpret_cast<const uint32_t*>(inline_allocation_bits);
         state.heap_allocation_bits =
-            reinterpret_cast<const uint32_t* const*>(const_cast<uint8_t*>(heap_allocation_bits));
+            reinterpret_cast<const uint32_t* const*>(heap_allocation_bits);
         state.material_elements =
-            reinterpret_cast<const uint8_t* const*>(const_cast<uint8_t*>(material_set));
+            reinterpret_cast<const uint8_t* const*>(material_set);
         state.feature_level =
-            reinterpret_cast<const int32_t*>(const_cast<uint8_t*>(feature_level));
+            reinterpret_cast<const int32_t*>(feature_level);
         state.extra_feature_level_mask =
-            reinterpret_cast<const uint32_t*>(const_cast<uint8_t*>(extra_feature_level_mask));
-      } else {
-        parallel_ok = false;
+            reinterpret_cast<const uint32_t*>(extra_feature_level_mask);
       }
     }
     if (!parallel_ok) {
@@ -1509,7 +1706,9 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.material_elements = nullptr;
     state.feature_level = nullptr;
     state.extra_feature_level_mask = nullptr;
+    state.material_instance_vtable = nullptr;
     state.parallel_available = false;
+    state.result_reuse_available = false;
     state.device = nullptr;
     renodx::utils::log::e("fate-extra material_updates: hook installation failed: ", error.what());
   }

@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <span>
+#include <string_view>
 #include <vector>
 
 #include <include/reshade.hpp>
@@ -23,6 +25,8 @@
 #include "./pattern_scan.hpp"
 
 namespace fate_extra::material_copies {
+
+using namespace std::string_view_literals;
 
 inline constexpr int32_t MAX_PARAMETER_COUNT = 4096;
 inline constexpr int32_t MAX_CHAIN_LEVELS = 16;
@@ -49,24 +53,9 @@ inline constexpr std::array<int32_t, 3> ENTRY_SIZES = {0x24, 0x30, 0x28};
 inline constexpr std::array<int32_t, 3> VALUE_SIZES = {4, 16, 8};
 inline constexpr std::array<std::size_t, 3> BASE_VALUE_OFFSETS = {0x378, 0x388, 0x398};
 
-inline constexpr std::array<uintptr_t, 4> INSTANCE_VTABLE_RVAS = {
-    0x4F15E60u, 0x5221D40u, 0x5222240u, 0x5222740u};
-inline constexpr uintptr_t BASE_MATERIAL_VTABLE_RVA = 0x5215278u;
 inline constexpr std::array<std::size_t, 11> VTABLE_CHECK_SLOTS = {
     0x280, 0x310, 0x318, 0x320, 0x328, 0x330, 0x3A8, 0x3B8, 0x3D8, 0x3E0, 0x3E8};
 inline constexpr std::array<std::size_t, 3> GETTER_SLOTS = {0x3A8, 0x3B8, 0x3D8};
-inline constexpr std::size_t INSTANCE_GETTER_OFFSET = 0x14;
-inline constexpr std::array<std::array<uint8_t, 7>, 3> INSTANCE_GETTER_BYTES = {{
-    {0x48, 0x63, 0x81, 0xF0, 0x00, 0x00, 0x00},
-    {0x48, 0x63, 0x81, 0x00, 0x01, 0x00, 0x00},
-    {0x48, 0x63, 0x81, 0x10, 0x01, 0x00, 0x00},
-}};
-inline constexpr std::array<std::size_t, 3> BASE_GETTER_OFFSETS = {0x2E, 0x31, 0x2E};
-inline constexpr std::array<std::array<uint8_t, 7>, 3> BASE_GETTER_BYTES = {{
-    {0x48, 0x8B, 0x83, 0x78, 0x03, 0x00, 0x00},
-    {0x48, 0x8B, 0x83, 0x88, 0x03, 0x00, 0x00},
-    {0x48, 0x8B, 0x8F, 0x98, 0x03, 0x00, 0x00},
-}};
 
 template <typename T>
 inline T ReadAt(const void* base, std::size_t offset) {
@@ -115,22 +104,37 @@ struct ResolveScratch {
 
 inline thread_local ResolveScratch resolve_scratch;
 
+using CopyMaterialValues = void(__fastcall*)(void*, void*);
+using ClearMaterialValues = void(__fastcall*)(void*, uint8_t);
+using NotifyMaterialValues = void(__fastcall*)(void*);
+using ResizeArray = void(__fastcall*)(void*, int32_t);
+
+struct State {
+  CopyMaterialValues copy_material_values = nullptr;
+  ClearMaterialValues clear_material_values = nullptr;
+  NotifyMaterialValues notify_material_values = nullptr;
+  std::array<ResizeArray, 3> resize = {};
+  std::array<const void*, 4> instance_vtables = {};
+  const void* base_vtable = nullptr;
+  reshade::api::device* device = nullptr;
+  bool installed = false;
+};
+inline State state;
+
 inline CopyFallbackReason ResolveCopy(
-    const void* dest, const void* source, const uint8_t* module_base, ResolveScratch* scratch) {
-  if (dest == nullptr || source == nullptr || module_base == nullptr) {
+    const void* dest, const void* source, ResolveScratch* scratch) {
+  if (dest == nullptr || source == nullptr || scratch == nullptr
+      || state.base_vtable == nullptr) {
     return CopyFallbackReason::CHAIN_VTABLE;
   }
 
-  const uintptr_t module_address = reinterpret_cast<uintptr_t>(module_base);
   const auto is_instance_vtable = [&](const void* vtable) {
-    const uintptr_t address = reinterpret_cast<uintptr_t>(vtable);
-    for (const uintptr_t rva : INSTANCE_VTABLE_RVAS) {
-      if (address == module_address + rva) return true;
+    for (const void* const candidate : state.instance_vtables) {
+      if (candidate != nullptr && vtable == candidate) return true;
     }
     return false;
   };
-  const void* const base_vtable =
-      reinterpret_cast<const void*>(module_address + BASE_MATERIAL_VTABLE_RVA);
+  const void* const base_vtable = state.base_vtable;
 
   struct Chain {
     std::array<const void*, MAX_CHAIN_LEVELS> instances = {};
@@ -396,22 +400,6 @@ inline CopyFallbackReason ResolveCopy(
   return CopyFallbackReason::NONE;
 }
 
-using CopyMaterialValues = void(__fastcall*)(void*, void*);
-using ClearMaterialValues = void(__fastcall*)(void*, uint8_t);
-using NotifyMaterialValues = void(__fastcall*)(void*);
-using ResizeArray = void(__fastcall*)(void*, int32_t);
-
-struct State {
-  CopyMaterialValues copy_material_values = nullptr;
-  ClearMaterialValues clear_material_values = nullptr;
-  NotifyMaterialValues notify_material_values = nullptr;
-  std::array<ResizeArray, 3> resize = {};
-  const uint8_t* module_base = nullptr;
-  reshade::api::device* device = nullptr;
-  bool installed = false;
-};
-inline State state;
-
 #ifdef FATE_EXTRA_TRACY
 inline std::atomic<uint64_t> material_copies = 0u;
 inline std::atomic<uint64_t> material_copies_fast = 0u;
@@ -434,8 +422,7 @@ inline void __fastcall HookCopyMaterialValues(void* dest, void* source) {
     return;
   }
 
-  const CopyFallbackReason reason =
-      ResolveCopy(dest, source, state.module_base, &resolve_scratch);
+  const CopyFallbackReason reason = ResolveCopy(dest, source, &resolve_scratch);
   if (reason != CopyFallbackReason::NONE) {
 #ifdef FATE_EXTRA_TRACY
     static std::atomic<bool> logged[static_cast<std::size_t>(CopyFallbackReason::COUNT)] = {};
@@ -603,17 +590,150 @@ inline constexpr std::array<int, 32> COPY_MATERIAL_VALUES_PATTERN = {
     0x48, 0x85, 0xD2, 0x0F, 0x84, 0x3F, 0x06, 0x00, 0x00, 0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41,
     0x56, 0x48, 0x8D, 0x68, 0xA1, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0xE2, 0x4C,
 };
+inline constexpr std::array<int, 72> LANDSCAPE_INSTANCE_CONSTRUCTOR_PATTERN = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0xE8, -1, -1, -1, -1, 0x48, 0x8D,
+    0x05, -1, -1, -1, -1, 0x48, 0x89, 0x03, 0x48, 0x8D, 0x05, -1, -1, -1, -1, 0x48,
+    0x89, 0x43, 0x28, 0x48, 0x8D, 0x05, -1, -1, -1, -1, 0x48, 0x89, 0x43, 0x30, 0x33, 0xC0,
+    0x83, 0xA3, 0x30, 0x03, 0x00, 0x00, 0xFE, 0x48, 0x89, 0x83, 0x20, 0x03, 0x00, 0x00, 0x48, 0x89,
+    0x83, 0x28, 0x03, 0x00, 0x00, 0x48, 0x8B, 0xC3,
+};
+inline constexpr std::array<int, 69> DYNAMIC_INSTANCE_CONSTRUCTOR_PATTERN = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0xE8, -1, -1, -1, -1, 0x48, 0x8D,
+    0x05, -1, -1, -1, -1, 0x48, 0x89, 0x03, 0x48, 0x8D, 0x05, -1, -1, -1, -1, 0x48,
+    0x89, 0x43, 0x28, 0x48, 0x8D, 0x05, -1, -1, -1, -1, 0x48, 0x89, 0x43, 0x30, 0x33, 0xC0,
+    0x48, 0x89, 0x83, 0x18, 0x03, 0x00, 0x00, 0x48, 0x89, 0x83, 0x20, 0x03, 0x00, 0x00, 0x48, 0x89,
+    0x83, 0x38, 0x03, 0x00, 0x00,
+};
+inline constexpr std::array<int, 63> BASE_MATERIAL_CONSTRUCTOR_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48,
+    0x8B, 0xF9, 0xE8, -1, -1, -1, -1, 0x33, 0xF6, 0x48, 0x8D, 0x05, -1, -1, -1, -1,
+    0x48, 0x89, 0x07, 0x48, 0x8D, 0x9F, 0x88, 0x02, 0x00, 0x00, 0x48, 0x8D, 0x05, -1, -1, -1,
+    -1, 0x48, 0x89, 0xB7, 0xE8, 0x00, 0x00, 0x00, 0x48, 0x89, 0x47, 0x28, 0x48, 0x8B, 0xCB,
+};
 inline constexpr std::size_t COPY_CLEAR_CALL_OFFSET = 0x41;
 inline constexpr std::size_t COPY_NOTIFY_CALL_OFFSET = 0x5F3;
 inline constexpr std::size_t CLEAR_SCALAR_RESIZE_CALL_OFFSET = 0x28;
 inline constexpr std::size_t CLEAR_VECTOR_RESIZE_CALL_OFFSET = 0x3E;
 inline constexpr std::size_t CLEAR_TEXTURE_RESIZE_CALL_OFFSET = 0x58;
-inline constexpr std::array<uint8_t, 16> CLEAR_VALUES_PREFIX = {
-    0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x33};
-inline constexpr std::array<uint8_t, 16> NOTIFY_VALUES_PREFIX = {
-    0x48, 0x8B, 0xC4, 0x48, 0x83, 0xEC, 0x68, 0x48, 0x89, 0x58, 0x10, 0x48, 0x8B, 0x99, 0xD8, 0x00};
-inline constexpr std::array<uint8_t, 16> RESIZE_ARRAY_PREFIX = {
-    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x63, 0xDA, 0x48, 0x8B, 0xF9};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 17> COPY_MATERIAL_VALUES_CHECKS = {{
+    {0x1FE, "\x49\x63\xB6\xF0\x00\x00\x00"sv},
+    {0x226, "\x49\x8B\x86\xE8\x00\x00\x00"sv},
+    {0x278, "\x48\x83\xC3\x10"sv},
+    {0x327, "\x49\x63\xB6\x00\x01\x00\x00"sv},
+    {0x357, "\x49\x03\x8E\xF8\x00\x00\x00"sv},
+    {0x44B, "\x49\x63\xB6\x10\x01\x00\x00"sv},
+    {0x473, "\x49\x8B\x86\x08\x01\x00\x00"sv},
+    {0x067, "\xFF\x90\x30\x03\x00\x00"sv},
+    {0x0C7, "\xFF\x90\xE8\x03\x00\x00"sv},
+    {0x19B, "\xFF\x90\x10\x03\x00\x00"sv},
+    {0x1F4, "\xFF\x90\xA8\x03\x00\x00"sv},
+    {0x2C3, "\xFF\x90\x18\x03\x00\x00"sv},
+    {0x31D, "\xFF\x90\xB8\x03\x00\x00"sv},
+    {0x3EB, "\xFF\x90\x20\x03\x00\x00"sv},
+    {0x441, "\xFF\x90\xD8\x03\x00\x00"sv},
+    {0x50E, "\xFF\x90\x28\x03\x00\x00"sv},
+    {0x561, "\xFF\x90\xE0\x03\x00\x00"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 4> CLEAR_MATERIAL_VALUES_CHECKS = {{
+    {0x00, "\x48\x89\x5C\x24\x18\x48\x89\x74\x24\x20\x57\x48\x83\xEC\x40\x33"sv},
+    {0x14, "\x48\x81\xC1\xE8\x00\x00\x00"sv},
+    {0x2D, "\x48\x8D\x8F\xF8\x00\x00\x00"sv},
+    {0x47, "\x48\x8D\x8F\x08\x01\x00\x00"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 2> NOTIFY_MATERIAL_VALUES_CHECKS = {{
+    {0x00, "\x48\x8B\xC4\x48\x83\xEC\x68\x48\x89\x58\x10\x48\x8B\x99\xD8\x00"sv},
+    {0x0B, "\x48\x8B\x99\xD8\x00\x00\x00"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 3> SCALAR_RESIZE_CHECKS = {{
+    {0x00, "\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x48\x63\xDA\x48\x8B\xF9"sv},
+    {0x5D, "\x48\x8D\x14\xC0"sv},
+    {0x61, "\x48\xC1\xE2\x02"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 3> VECTOR_RESIZE_CHECKS = {{
+    {0x00, "\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x48\x63\xDA\x48\x8B\xF9"sv},
+    {0x5D, "\x48\x8D\x14\x40"sv},
+    {0x61, "\x48\xC1\xE2\x04"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 3> TEXTURE_RESIZE_CHECKS = {{
+    {0x00, "\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x48\x63\xDA\x48\x8B\xF9"sv},
+    {0x5D, "\x48\x8D\x14\x80"sv},
+    {0x61, "\x48\xC1\xE2\x03"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 2> LANDSCAPE_INSTANCE_CONSTRUCTOR_CHECKS = {{
+    {0x0E, "\x48\x8D\x05"sv},
+    {0x15, "\x48\x89\x03"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 3> CONSTANT_INSTANCE_CONSTRUCTOR_CHECKS = {{
+    {0x0E, "\x48\x8D\x05"sv},
+    {0x15, "\x48\xC7\x83\x18\x03\x00\x00\x00\x00\x00\x00"sv},
+    {0x20, "\x48\x89\x03"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 3> INSTANCE_CONSTRUCTOR_CHECKS = {{
+    {0xBA, "\x48\x8D\x05"sv},
+    {0xC1, "\x48\x89\x03"sv},
+    {0xC4, "\x48\x8D\x8B\x90\x01\x00\x00"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 2> DYNAMIC_INSTANCE_CONSTRUCTOR_CHECKS = {{
+    {0x0E, "\x48\x8D\x05"sv},
+    {0x15, "\x48\x89\x03"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 3> BASE_MATERIAL_CONSTRUCTOR_CHECKS = {{
+    {0x19, "\x48\x8D\x05"sv},
+    {0x20, "\x48\x89\x07"sv},
+    {0x23, "\x48\x8D\x9F\x88\x02\x00\x00"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 9> INSTANCE_SCALAR_GETTER_CHECKS = {{
+    {0x14, "\x48\x63\x81\xF0\x00\x00\x00"sv},
+    {0x32, "\x4C\x8B\x8F\xE8\x00\x00\x00"sv},
+    {0x40, "\x41\x39\x49\x04"sv},
+    {0x50, "\x41\x39\x41\x0C"sv},
+    {0x5A, "\x41\x38\x41\x08"sv},
+    {0x63, "\x49\x83\xC1\x24"sv},
+    {0x77, "\x48\x8D\x8F\x90\x01\x00\x00"sv},
+    {0xA0, "\x41\x8B\x41\x10"sv},
+    {0xAB, "\x48\x8B\x8F\xD8\x00\x00\x00"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 4> INSTANCE_VECTOR_GETTER_CHECKS = {{
+    {0x14, "\x48\x63\x81\x00\x01\x00\x00"sv},
+    {0x32, "\x4C\x8B\x8F\xF8\x00\x00\x00"sv},
+    {0x63, "\x49\x83\xC1\x30"sv},
+    {0xA8, "\x41\x0F\x10\x41\x10"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 4> INSTANCE_TEXTURE_GETTER_CHECKS = {{
+    {0x14, "\x48\x63\x81\x10\x01\x00\x00"sv},
+    {0x32, "\x4C\x8B\x86\x08\x01\x00\x00"sv},
+    {0x63, "\x49\x83\xC0\x28"sv},
+    {0xA5, "\x49\x8B\x40\x10"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 2> BASE_SCALAR_GETTER_CHECKS = {{
+    {0x18, "\x48\x81\xC1\x88\x02\x00\x00"sv},
+    {0x2E, "\x48\x8B\x83\x78\x03\x00\x00"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 2> BASE_VECTOR_GETTER_CHECKS = {{
+    {0x1F, "\xBA\x01\x00\x00\x00"sv},
+    {0x31, "\x48\x8B\x83\x88\x03\x00\x00"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 2> BASE_TEXTURE_GETTER_CHECKS = {{
+    {0x1F, "\xBA\x02\x00\x00\x00"sv},
+    {0x2E, "\x48\x8B\x8F\x98\x03\x00\x00"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 1> BASE_TYPE3_GETTER_CHECKS = {{
+    {0x0F, "\xBA\x03\x00\x00\x00"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 1> BASE_TYPE4_GETTER_CHECKS = {{
+    {0x0F, "\xBA\x04\x00\x00\x00"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 1> INSTANCE_SLOT280_FUNCTION_CHECKS = {{
+    {0x3B, "\xFF\x90\x80\x02\x00\x00"sv},
+}};
+inline constexpr std::array<pattern_scan::ByteCheck, 5> PARAMETER_TABLE_SEARCH_CHECKS = {{
+    {0x15, "\x48\x8D\x1C\x40"sv},
+    {0x24, "\x48\xC1\xE3\x04"sv},
+    {0x4C, "\x44\x3B\x4B\x08"sv},
+    {0x52, "\x48\x8B\x13"sv},
+    {0x63, "\x48\x8B\x53\x10"sv},
+}};
 
 inline void OnInitDevice(reshade::api::device* device) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
@@ -629,81 +749,138 @@ inline void OnInitDevice(reshade::api::device* device) {
           "Fast Material Copies unavailable.");
       return;
     }
-    const uint8_t* const module =
-        reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+    const uint8_t* const copy_target =
+        pattern_scan::FindUniquePattern(text.begin, text.size, COPY_MATERIAL_VALUES_PATTERN);
+    const uint8_t* const landscape_constructor = pattern_scan::FindUniquePattern(
+        text.begin, text.size, LANDSCAPE_INSTANCE_CONSTRUCTOR_PATTERN);
+    const uint8_t* const dynamic_constructor = pattern_scan::FindUniquePattern(
+        text.begin, text.size, DYNAMIC_INSTANCE_CONSTRUCTOR_PATTERN);
+    const uint8_t* const base_constructor = pattern_scan::FindUniquePattern(
+        text.begin, text.size, BASE_MATERIAL_CONSTRUCTOR_PATTERN);
+    if (copy_target == nullptr || landscape_constructor == nullptr
+        || dynamic_constructor == nullptr || base_constructor == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra material_copies: copy material values or constructor patterns not found; "
+          "Fast Material Copies unavailable.");
+      return;
+    }
+    const HMODULE module = GetModuleHandleW(nullptr);
     if (module == nullptr) {
       renodx::utils::log::w(
           "fate-extra material_copies: main module is unavailable; "
           "Fast Material Copies unavailable.");
       return;
     }
-    const uint8_t* const copy_target =
-        pattern_scan::FindUniquePattern(text.begin, text.size, COPY_MATERIAL_VALUES_PATTERN);
-    if (copy_target == nullptr) {
+    const auto* const module_base = reinterpret_cast<const uint8_t*>(module);
+    const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) {
       renodx::utils::log::w(
-          "fate-extra material_copies: copy material values pattern not found; "
+          "fate-extra material_copies: main module headers are invalid; "
           "Fast Material Copies unavailable.");
       return;
     }
+    const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(module_base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE
+        || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+      renodx::utils::log::w(
+          "fate-extra material_copies: main module headers are invalid; "
+          "Fast Material Copies unavailable.");
+      return;
+    }
+    const uintptr_t image_begin = reinterpret_cast<uintptr_t>(module_base);
+    const std::size_t image_size = nt->OptionalHeader.SizeOfImage;
 
-    const uintptr_t text_begin = reinterpret_cast<uintptr_t>(text.begin);
-    const uintptr_t text_end = text_begin + text.size;
-    const auto bytes_in_text = [&](const void* pointer, std::size_t size) {
+    const uint8_t* const clear_target =
+        pattern_scan::ResolveCall(text, copy_target + COPY_CLEAR_CALL_OFFSET);
+    const uint8_t* const notify_target =
+        pattern_scan::ResolveCall(text, copy_target + COPY_NOTIFY_CALL_OFFSET);
+    const uint8_t* const scalar_resize_target =
+        clear_target != nullptr
+            ? pattern_scan::ResolveCall(text, clear_target + CLEAR_SCALAR_RESIZE_CALL_OFFSET)
+            : nullptr;
+    const uint8_t* const vector_resize_target =
+        clear_target != nullptr
+            ? pattern_scan::ResolveCall(text, clear_target + CLEAR_VECTOR_RESIZE_CALL_OFFSET)
+            : nullptr;
+    const uint8_t* const texture_resize_target =
+        clear_target != nullptr
+            ? pattern_scan::ResolveCall(text, clear_target + CLEAR_TEXTURE_RESIZE_CALL_OFFSET)
+            : nullptr;
+    const uint8_t* const constant_constructor =
+        pattern_scan::ResolveCall(text, landscape_constructor + 0x9);
+    const uint8_t* const instance_constructor =
+        constant_constructor != nullptr
+            ? pattern_scan::ResolveCall(text, constant_constructor + 0x9)
+            : nullptr;
+    const uint8_t* const dynamic_instance_constructor =
+        pattern_scan::ResolveCall(text, dynamic_constructor + 0x9);
+
+    const uint8_t* const landscape_vtable =
+        pattern_scan::ResolveRelative(landscape_constructor + 0xE + 3);
+    const uint8_t* const constant_vtable =
+        constant_constructor != nullptr
+            ? pattern_scan::ResolveRelative(constant_constructor + 0xE + 3)
+            : nullptr;
+    const uint8_t* const instance_vtable =
+        instance_constructor != nullptr
+            ? pattern_scan::ResolveRelative(instance_constructor + 0xBA + 3)
+            : nullptr;
+    const uint8_t* const dynamic_vtable =
+        pattern_scan::ResolveRelative(dynamic_constructor + 0xE + 3);
+    const uint8_t* const base_vtable =
+        pattern_scan::ResolveRelative(base_constructor + 0x19 + 3);
+
+    bool valid =
+        pattern_scan::MatchesAll(text, copy_target, COPY_MATERIAL_VALUES_CHECKS)
+        && pattern_scan::MatchesAll(text, clear_target, CLEAR_MATERIAL_VALUES_CHECKS)
+        && pattern_scan::MatchesAll(text, notify_target, NOTIFY_MATERIAL_VALUES_CHECKS)
+        && pattern_scan::MatchesAll(text, scalar_resize_target, SCALAR_RESIZE_CHECKS)
+        && pattern_scan::MatchesAll(text, vector_resize_target, VECTOR_RESIZE_CHECKS)
+        && pattern_scan::MatchesAll(text, texture_resize_target, TEXTURE_RESIZE_CHECKS)
+        && pattern_scan::MatchesAll(
+            text, landscape_constructor, LANDSCAPE_INSTANCE_CONSTRUCTOR_CHECKS)
+        && pattern_scan::MatchesAll(
+            text, constant_constructor, CONSTANT_INSTANCE_CONSTRUCTOR_CHECKS)
+        && pattern_scan::MatchesAll(text, instance_constructor, INSTANCE_CONSTRUCTOR_CHECKS)
+        && pattern_scan::MatchesAll(
+            text, dynamic_constructor, DYNAMIC_INSTANCE_CONSTRUCTOR_CHECKS)
+        && pattern_scan::MatchesAll(
+            text, base_constructor, BASE_MATERIAL_CONSTRUCTOR_CHECKS)
+        && dynamic_instance_constructor != nullptr
+        && dynamic_instance_constructor == instance_constructor
+        && landscape_vtable != nullptr && constant_vtable != nullptr
+        && instance_vtable != nullptr && dynamic_vtable != nullptr && base_vtable != nullptr;
+
+    const auto in_image = [&](const void* pointer, std::size_t size) {
       const uintptr_t address = reinterpret_cast<uintptr_t>(pointer);
-      return address >= text_begin && size <= text_end - address;
+      return pointer != nullptr && address >= image_begin && image_size >= size
+             && address - image_begin <= image_size - size;
     };
-    const auto resolve_call = [&](const uint8_t* function, std::size_t offset,
-                                  const std::array<uint8_t, 16>& expected) {
-      if (function == nullptr) return static_cast<const uint8_t*>(nullptr);
-      const uintptr_t call_address =
-          reinterpret_cast<uintptr_t>(function) + offset;
-      if (call_address < text_begin || call_address + 5u > text_end) {
-        return static_cast<const uint8_t*>(nullptr);
-      }
-      const uint8_t* const call = reinterpret_cast<const uint8_t*>(call_address);
-      if (call[0] != 0xE8) return static_cast<const uint8_t*>(nullptr);
-      int32_t displacement = 0;
-      std::memcpy(&displacement, call + 1, sizeof(displacement));
-      const uintptr_t target_address =
-          call_address + 5u + static_cast<intptr_t>(displacement);
-      if (target_address < text_begin || target_address + expected.size() > text_end) {
-        return static_cast<const uint8_t*>(nullptr);
-      }
-      const uint8_t* const target = reinterpret_cast<const uint8_t*>(target_address);
-      if (std::memcmp(target, expected.data(), expected.size()) != 0) {
-        return static_cast<const uint8_t*>(nullptr);
-      }
-      return target;
-    };
-
-    const uint8_t* const clear_target = resolve_call(
-        copy_target, COPY_CLEAR_CALL_OFFSET, CLEAR_VALUES_PREFIX);
-    const uint8_t* const notify_target = resolve_call(
-        copy_target, COPY_NOTIFY_CALL_OFFSET, NOTIFY_VALUES_PREFIX);
-    const uint8_t* const scalar_resize_target = resolve_call(
-        clear_target, CLEAR_SCALAR_RESIZE_CALL_OFFSET, RESIZE_ARRAY_PREFIX);
-    const uint8_t* const vector_resize_target = resolve_call(
-        clear_target, CLEAR_VECTOR_RESIZE_CALL_OFFSET, RESIZE_ARRAY_PREFIX);
-    const uint8_t* const texture_resize_target = resolve_call(
-        clear_target, CLEAR_TEXTURE_RESIZE_CALL_OFFSET, RESIZE_ARRAY_PREFIX);
-    bool valid = clear_target != nullptr && notify_target != nullptr
-                 && scalar_resize_target != nullptr
-                 && vector_resize_target != nullptr
-                 && texture_resize_target != nullptr;
-
+    const std::array<const void*, 4> instance_vtables = {
+        landscape_vtable, instance_vtable, dynamic_vtable, constant_vtable};
     if (valid) {
-      const auto vtable_at = [&](uintptr_t rva) {
-        return module + rva;
-      };
-      for (const std::size_t slot : VTABLE_CHECK_SLOTS) {
-        const void* const reference =
-            ReadAt<const void*>(vtable_at(INSTANCE_VTABLE_RVAS[0]), slot);
-        if (!bytes_in_text(reference, 1u)) {
+      for (const void* vtable : instance_vtables) {
+        if (!in_image(vtable, 0x3E8u + sizeof(void*))) {
           valid = false;
           break;
         }
-        for (std::size_t i = 1u; i < INSTANCE_VTABLE_RVAS.size(); ++i) {
-          if (ReadAt<const void*>(vtable_at(INSTANCE_VTABLE_RVAS[i]), slot) != reference) {
+      }
+      if (valid && !in_image(base_vtable, 0x3E8u + sizeof(void*))) {
+        valid = false;
+      }
+    }
+    if (valid) {
+      for (const std::size_t slot : VTABLE_CHECK_SLOTS) {
+        const uint8_t* const reference =
+            ReadAt<const uint8_t*>(instance_vtables[0], slot);
+        if (!pattern_scan::MatchesAll(
+                text, reference, std::span<const pattern_scan::ByteCheck>{})) {
+          valid = false;
+          break;
+        }
+        for (std::size_t i = 1u; i < instance_vtables.size(); ++i) {
+          if (ReadAt<const void*>(instance_vtables[i], slot) !=
+              static_cast<const void*>(reference)) {
             valid = false;
             break;
           }
@@ -712,33 +889,50 @@ inline void OnInitDevice(reshade::api::device* device) {
       }
     }
     if (valid) {
-      for (std::size_t i = 0u; i < GETTER_SLOTS.size(); ++i) {
-        const void* const instance_getter =
-            ReadAt<const void*>(module + INSTANCE_VTABLE_RVAS[0], GETTER_SLOTS[i]);
-        if (!bytes_in_text(
-                instance_getter, INSTANCE_GETTER_OFFSET + INSTANCE_GETTER_BYTES[i].size())
-            || std::memcmp(
-                   static_cast<const uint8_t*>(instance_getter) + INSTANCE_GETTER_OFFSET,
-                   INSTANCE_GETTER_BYTES[i].data(), INSTANCE_GETTER_BYTES[i].size()) != 0) {
-          valid = false;
-          break;
-        }
-        const void* const base_getter =
-            ReadAt<const void*>(module + BASE_MATERIAL_VTABLE_RVA, GETTER_SLOTS[i]);
-        if (!bytes_in_text(
-                base_getter, BASE_GETTER_OFFSETS[i] + BASE_GETTER_BYTES[i].size())
-            || std::memcmp(
-                   static_cast<const uint8_t*>(base_getter) + BASE_GETTER_OFFSETS[i],
-                   BASE_GETTER_BYTES[i].data(), BASE_GETTER_BYTES[i].size()) != 0) {
-          valid = false;
-          break;
-        }
+      const uint8_t* const instance_scalar_getter =
+          ReadAt<const uint8_t*>(instance_vtables[0], GETTER_SLOTS[0]);
+      const uint8_t* const instance_vector_getter =
+          ReadAt<const uint8_t*>(instance_vtables[0], GETTER_SLOTS[1]);
+      const uint8_t* const instance_texture_getter =
+          ReadAt<const uint8_t*>(instance_vtables[0], GETTER_SLOTS[2]);
+      const uint8_t* const base_scalar_getter =
+          ReadAt<const uint8_t*>(base_vtable, GETTER_SLOTS[0]);
+      const uint8_t* const base_vector_getter =
+          ReadAt<const uint8_t*>(base_vtable, GETTER_SLOTS[1]);
+      const uint8_t* const base_texture_getter =
+          ReadAt<const uint8_t*>(base_vtable, GETTER_SLOTS[2]);
+      valid =
+          pattern_scan::MatchesAll(
+              text, instance_scalar_getter, INSTANCE_SCALAR_GETTER_CHECKS)
+          && pattern_scan::MatchesAll(
+              text, instance_vector_getter, INSTANCE_VECTOR_GETTER_CHECKS)
+          && pattern_scan::MatchesAll(
+              text, instance_texture_getter, INSTANCE_TEXTURE_GETTER_CHECKS)
+          && pattern_scan::MatchesAll(text, base_scalar_getter, BASE_SCALAR_GETTER_CHECKS)
+          && pattern_scan::MatchesAll(text, base_vector_getter, BASE_VECTOR_GETTER_CHECKS)
+          && pattern_scan::MatchesAll(text, base_texture_getter, BASE_TEXTURE_GETTER_CHECKS)
+          && pattern_scan::MatchesAll(
+              text, ReadAt<const uint8_t*>(base_vtable, 0x330), BASE_TYPE3_GETTER_CHECKS)
+          && pattern_scan::MatchesAll(
+              text, ReadAt<const uint8_t*>(base_vtable, 0x328), BASE_TYPE4_GETTER_CHECKS)
+          && pattern_scan::MatchesAll(
+              text, ReadAt<const uint8_t*>(instance_vtables[0], 0x280),
+              INSTANCE_SLOT280_FUNCTION_CHECKS);
+      if (valid) {
+        const uint8_t* const parameter_search_instance =
+            pattern_scan::ResolveCall(text, instance_scalar_getter + 0x83);
+        const uint8_t* const parameter_search_base =
+            pattern_scan::ResolveCall(text, base_scalar_getter + 0x21);
+        valid = parameter_search_instance != nullptr
+                && parameter_search_instance == parameter_search_base
+                && pattern_scan::MatchesAll(
+                    text, parameter_search_instance, PARAMETER_TABLE_SEARCH_CHECKS);
       }
     }
     if (!valid) {
       renodx::utils::log::w(
-          "fate-extra material_copies: target, vtable or getter checks failed; "
-          "Fast Material Copies unavailable.");
+          "fate-extra material_copies: constructor, target, vtable or getter checks do not "
+          "match; Fast Material Copies unavailable.");
       return;
     }
 
@@ -753,14 +947,16 @@ inline void OnInitDevice(reshade::api::device* device) {
         reinterpret_cast<ResizeArray>(const_cast<uint8_t*>(vector_resize_target)),
         reinterpret_cast<ResizeArray>(const_cast<uint8_t*>(texture_resize_target)),
     };
-    state.module_base = module;
+    state.instance_vtables = instance_vtables;
+    state.base_vtable = base_vtable;
   }
 
   if (state.copy_material_values == nullptr
       || state.clear_material_values == nullptr
       || state.notify_material_values == nullptr
       || state.resize[0] == nullptr || state.resize[1] == nullptr
-      || state.resize[2] == nullptr || state.module_base == nullptr) {
+      || state.resize[2] == nullptr || state.base_vtable == nullptr
+      || state.instance_vtables[0] == nullptr) {
     return;
   }
   state.device = device;
@@ -776,7 +972,8 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.clear_material_values = nullptr;
     state.notify_material_values = nullptr;
     state.resize = {};
-    state.module_base = nullptr;
+    state.instance_vtables = {};
+    state.base_vtable = nullptr;
     state.device = nullptr;
     renodx::utils::log::e(
         "fate-extra material_copies: hook installation failed: ", error.what());
