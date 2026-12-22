@@ -674,6 +674,18 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return fate_extra::animation_values::state.installed; },
     },
     new renodx::utils::settings::Setting{
+        .key = "SplitSubtitleWork",
+        .binding = &options::split_subtitle_work,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Split Subtitle Work",
+        .section = "Performance",
+        .tooltip = "Builds subtitle lines after the layout tick, spreading their work over two frames.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::last_text_only::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
         .key = "UnpackTexturesOnOneCore",
         .binding = &options::unpack_textures_on_one_core,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,

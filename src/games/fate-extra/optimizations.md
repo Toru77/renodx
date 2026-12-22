@@ -73,6 +73,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Update Visible Characters First | Game | Game thread | Update Visible Characters First, `UpdateVisibleCharactersFirst` | Yes | `visible_characters.hpp` |
 | Reuse Subtitle Letters | Game | Game thread | Reuse Subtitle Letters, `ReuseSubtitleLetters` | Yes | `letter_reuse.hpp` |
 | Skip Unchanged Animation Values | Game | Game thread | Skip Unchanged Animation Values, `SkipUnchangedAnimationValues` | Yes | `animation_values.hpp` |
+| Split Subtitle Work | Game | Game thread (spreads a subtitle line's cost over two frames) | Split Subtitle Work, `SplitSubtitleWork` | Yes | `last_text_only.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
@@ -1925,13 +1926,13 @@ The subtitle window is also reused. When it is shown, `ApplyConfig` (`0x1905B20`
 
 On the game thread, when the option is on, `GenerateText` is called from the exec thunk return site, not inside the Slate tick, and the `FString` is sane (non-null data, `num` from 1 to 65536 with a terminator at `data[num - 1]`), the hook copies the text into an own buffer, roots the widget with `game_objects::Keep`, records it in a pending list and returns without building. A new call on the same widget replaces the copied text, clears the recorded icon and counts the replaced build as dropped. Any other body call, including an empty or malformed `FString` or a call inside the Slate tick, flushes that widget's pending entry first and then calls the original. `SetLastLineNextIconVisibility` while the widget has a pending entry records the value and returns without calling the original.
 
-`HookSlateTick` runs the flush and the guard only on the game thread; on any other thread it calls the original directly and returns, so `state.in_slate_tick` is only read and written on the game thread. On the game thread it flushes all pending entries, then calls the original with `state.in_slate_tick` set to true through a guard object that restores the previous value on exit. During the tick the flush for this frame has already run, so `GenerateText` no longer defers and `ApplyConfig` does not defer.
+`HookSlateTick` runs the flush and the guard only on the game thread; on any other thread it calls the original directly and returns, so `state.in_slate_tick` is only read and written on the game thread. On the game thread it flushes the pending entries that do not wait, then calls the original with `state.in_slate_tick` set to true through a guard object that restores the previous value on exit. With Split Subtitle Work on, subtitle lines are kept through the layout tick and built after it, as described under that option. During the tick the flush for this frame has already run, so `GenerateText` no longer defers and `ApplyConfig` does not defer.
 
 On the game thread, with the option on, not inside the Slate tick and a sane stored `FString` (non-null data, `num` from 2 to 65536, terminator at `data[num - 1]`), `ApplyConfig` installs the Func slots and records the stored text in the pending list with icon `-1`; if the widget already has a pending entry, its newer text is kept and only its icon is cleared because the rebuild creates new rows. It writes 0 to the stored `num` field at `+0x538`, calls the original so it only applies the settings (`+0x540 = 1` is still set by it), and writes the old `num` back through a guard object. The data pointer and `max` are not touched. Otherwise it flushes that widget's pending entry, calls the original and returns.
 
-On the game thread, outside the Slate tick and when entries are pending, `HookForceLayoutPrepass` flushes all pending entries first, then calls the original, so a script that measures the window in the same tick sees the text.
+On the game thread, when entries are pending, `HookForceLayoutPrepass` flushes all pending entries first, then calls the original, also inside the Slate tick, so a script that measures the window in the same tick sees the text.
 
-Flush removes the entry from the list first, releases the widget if we rooted it, and if the widget is still `game_objects::IsUsable`, calls the original `GenerateText` body with a temporary `FString` over the copy, then calls the original icon body with the recorded icon when one was set. Pending entries are flushed in order at the start of `FSlateApplication::Tick`, in `ForceLayoutPrepass`, when another text box function is called on the widget, and when a non-return-site body call arrives. Turning the option off stops new deferrals; entries already pending still flush at those points.
+Flush removes the entry from the list first, releases the widget if we rooted it, and if the entry is still alive (the object table item at the recorded index, pointer, flags and serial still match), calls the original `GenerateText` body with a temporary `FString` over the copy, then calls the original icon body with the recorded icon when one was set. Pending entries are flushed in order at the start of `FSlateApplication::Tick` and in `ForceLayoutPrepass`, when another text box function is called on the widget, and when a non-return-site body call arrives. Turning the option off stops new deferrals; entries already pending still flush at those points.
 
 On the first deferred body call the hook walks from the widget's class through superclasses to the `GenerateText` UFunction, finds its Func slot by the remembered exec thunk address, and patches every other UFunction child of that class whose Func slot points inside `.text` with one of 64 trampolines. A trampoline flushes the context widget's pending entry first, except for `SetLastLineNextIconVisibility` (its body hook decides), then calls the original. On device destroy the slots are restored where they still hold our trampoline and the table is cleared. Destroy also drops pending entries, releasing the ones we rooted, without flushing.
 
@@ -1939,23 +1940,23 @@ In Tracy builds, a `Text build` zone with text `dropped <n> chars <num> text=<pr
 
 **Why it is safe**
 
-- Only calls from the `GenerateText` exec thunk return site are deferred, and not while the Slate tick runs after this frame's flush. Rebuilding the text box earlier in the same tick has no visible effect because only the last text stays visible; the recorded icon visibility is applied after the final build.
-- The widget is rooted with `Keep` and released on flush or destroy. Flush checks `IsUsable` before calling the game, and the text is copied into an own buffer.
+- Only calls from the `GenerateText` exec thunk return site are deferred, and not while the Slate tick runs. Rebuilding the text box earlier in the same tick has no visible effect because only the last text stays visible; the recorded icon visibility is applied after the final build. With Split Subtitle Work on, subtitle lines are built after the layout tick.
+- The widget is rooted with `Keep` and released on flush or destroy. Flush checks the object table index, pointer, flags and serial before calling the game, never reading the widget memory, and the text is copied into an own buffer.
 - The pending entry is removed from the list before any game call.
 - Between builds, every other text box UFunction call flushes the pending entry first, except `SetLastLineNextIconVisibility`, whose effect is recorded and applied later.
 - For the reused subtitle window, the original `ApplyConfig` still applies the settings and only the inlined rebuild is skipped by zeroing the stored text length; the old length is restored by a guard object, and the data pointer and `max` are untouched. The stored text is the same text the original would have built, and the newer pending text wins in the same tick.
-- `ForceLayoutPrepass` and calls inside the Slate tick flush any pending text before measuring or drawing the widget, so scripts and Slate see the same text as without the option.
+- `ForceLayoutPrepass` (also inside the Slate tick) and calls inside the Slate tick flush any pending text before measuring or drawing the widget, so scripts and Slate see the same text as without the option.
 - Turning the option off stops new deferrals; pending entries still flush at the next text box call, Slate tick, layout prepass or destroy.
 
 **When it steps aside**
 
 - Option off: body and `ApplyConfig` calls flush that widget's pending entry and call the original; the icon hook calls the original when nothing is pending; the Slate tick and layout prepass hooks still flush pending entries.
 - Not on the game thread: every hook passes straight through; `HookSlateTick` calls the original directly without flushing or touching `state.in_slate_tick`, so the flag is only used on the game thread.
-- Inside the Slate tick: `GenerateText` flushes and calls the original immediately; `ApplyConfig` flushes that widget's pending entry and calls the original; `ForceLayoutPrepass` only calls the original.
+- Inside the Slate tick: `GenerateText` flushes and calls the original immediately; `ApplyConfig` flushes that widget's pending entry and calls the original; `ForceLayoutPrepass` flushes pending entries and calls the original.
 - Body call from another return address: flushes that widget's pending entry, then calls the original.
 - `ApplyConfig` with a missing or malformed stored `FString` (null data, `num` outside 2 to 65536, or no terminator at `data[num - 1]`): flushes that widget's pending entry, then calls the original.
 - `ForceLayoutPrepass` with nothing pending: calls the original only.
-- Widget no longer usable at flush: releases it if we rooted it and skips the game calls.
+- Widget no longer alive at flush (object table item missing, or pointer, flags or serial differ): releases it if we rooted it and skips the game calls.
 - Main module `.text` unavailable, any of the four existing patterns missing or not unique, or the `E8` at thunk `+0x75` not targeting the body: one error, nothing installed, setting hidden.
 - `ApplyConfig` or `ForceLayoutPrepass` pattern missing or not unique, or the `ApplyConfig` bytes or call targets not matching the body, while the existing targets are valid: one error, neither new hook installs, the existing part of the feature works as before.
 - Class, `GenerateText` UFunction or Func slot not found when patching slots: one error, no slot patching.
@@ -2215,6 +2216,86 @@ In Tracy builds, an `Apply animation values` zone surrounds the outermost hook c
 - Main functions: `WriteChangedValues`, `HookSetOnMaterials`, `HookApplyCurves`, `HashName`, `OnGameTick`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: `0x3507350` (`SkeletalMesh_ApplyAnimationCurves`, hooked), `0x34FAB70` (`UMeshComponent::SetScalarParameterValueOnMaterials`, hooked), `0x37202A0` (`UMaterialInstanceDynamic::SetScalarParameterValue`, called), `0x37202E0` (`DynamicMaterial_SetScalarParameterByInfo`, call target checked), `0x34E76A0` (`UMeshComponent::GetMaterials`, compared); send `0x37035A0`
 - Setting: label `Skip Unchanged Animation Values`, key `SkipUnchangedAnimationValues`
+
+### Split Subtitle Work
+
+**What the game does**
+
+A new subtitle costs the main thread twice in one frame: creating the letters (1.6-3.4 ms) and Slate's layout and shaping of them (about 0.7-2.4 ms). It often lands on a frame that is already slow because the camera cuts.
+
+All 11 lines in fate51 follow the same order: window added, `ApplyConfig`, `GenerateText`, fade-in starts (all in the game tick), then the build at the start of the Slate tick, then layout in that same tick. The box is empty before the build, because closing the previous window cleared it (`0x190A890` calls `0x1918BE0`). The text is invisible for about 60 ms after the build because of the fade-in, so showing it one frame later is not visible.
+
+Expected change of the slow frame (total work does not shrink; the empty window is laid out once more, a little extra):
+
+| Line at | Now | In the line's own frame | In the next frame |
+| --- | --- | --- | --- |
+| 10.480 | 5.75 ms | about 3.3 | the rest |
+| 12.481 | 3.63 | about 2.2 | the rest |
+| 13.750 | 4.35 | about 2.5 | the rest |
+| 14.437 | 1.60 | about 0.9 | the rest |
+| 15.625 | 3.73 | about 1.9 | the rest |
+| 16.461 | 3.44 | about 1.8 | the rest |
+| 11.388, 12.831, 17.567, 19.083, 19.912 (camera cut) | 2.54, 2.45, 4.10, 3.40, 1.57 | **0** | build in the next frame, layout in the one after |
+
+**What we do**
+
+All in `last_text_only.hpp`, which already owns the pending text and the Slate hook. The option `Split Subtitle Work` in `Performance`, default on, applies live. It only affects subtitle lines when the subtitle window's box is empty, and only while its checked patterns are available.
+
+- **Normal line:** keep the pending text through the layout tick, build right after it. Layout happens in the next frame.
+- **Line at a camera cut:** do not build after that tick either; build after the next frame's layout tick. A line waits for a cut at most once, also with several cuts in a row.
+
+The tick checks:
+
+- `CanHold(entry)` is true only if the option is on, `state.split_available` is set, the entry is alive, the box row count `widget + 0x450` is 0, the box is not in its automatic advance state (`+0x4EC == 1` and `+0x428 == 1` and float `+0x508 > 0`), and one of up to four outer widgets (`+0x20`) has a class whose 8-byte name at `class + 0x18` equals `WBP_HXCutScene_SubtitlesWindow_C`.
+- `IsCameraCut(widget)` is true only if `state.views_available` is set, the camera manager is non-null and has no blend running (pointer at `+0x16E0` is null), the 6 floats of the current view at `+0x1DF0` and the 6 of the last frame's view at `+0x24B0` are finite, and the squared distance between the positions is over `200 * 200` or any axis difference of `std::remainder(a - b, 360.f)` is over 20 degrees.
+- `IsAlive(entry)` checks the object table item by index: the pointer at `item + 0`, the flags at `item + 8` (`0x30000000`), and the serial at `item + 0x10` (a stored serial of 0 matches any serial). It never reads the widget itself. A widget address reused by a new object is detected by the serial and object flags.
+
+In `HookSlateTick` on the game thread: on a non-layout tick, entries that already waited for a cut stay pending and the rest are flushed; on a non-nested layout tick, entries that pass `CanHold` stay pending, the rest are flushed, and each held box gets its pause byte `+0x4E1` set if it was 0 and its scroll target `+0x50C` set to 0. Then `letter_reuse::Settle()` runs and the original tick runs. After a non-nested layout tick, an entry that is still alive and whose camera cut is detected has its pause byte cleared, is released from our root if we rooted it, is marked `waited`, and is kept for one more frame; all other entries are built. A nested layout tick flushes everything before the original.
+
+`AddPending` fills the object index, serial and text for both existing pending-text paths (the `GenerateText` body hook and `ApplyConfig`). `FlushEntry` checks `IsAlive` before `Release` and skips both if not alive; if alive it releases a rooted entry, clears the pause byte if it was set, and builds as before. `HookForceLayoutPrepass` no longer checks `in_slate_tick`, so a script that measures the window while a line waits sees its text. `OnDestroyDevice` releases only rooted entries that are still alive.
+
+New patterns prove the field offsets and tick rule: `0x190C2C0` (`URecTextMultiLine::NativeTick`) for the pause byte `+0x4E1` and fields `+0x4EC`, `+0x428`, `+0x508`, `+0x50C`; `0x385B3D0` (`APlayerCameraManager::GetCameraCacheView`) for the current view at manager `+0x1DF0`; and `0x385BF50` (`APlayerCameraManager::GetLastFrameCameraCacheView`) for the last frame's view at `+0x24B0`. A missing text box tick pattern logs one warning and lines are not split; the rest of the feature works as before. Missing view patterns log one warning: lines are still split but no line waits for a cut.
+
+In Tracy builds, the `Text build` zone carries the phase in front of the text: `before layout`, `after layout` or `after cut`. Running totals are plotted when they change: `Subtitle lines split`, `Subtitle lines held at cut`, `Subtitle lines not split`, `Subtitle lines gone` and `Subtitle split errors`, which must stay 0. An error is a box row count not 0 after the layout tick while the entry is still pending, or after the build the stored text at `+0x530` is not the pending text, or the text has visible characters and the row count is 0. The first error logs one `log::w`. Release builds contain none of this.
+
+**Why it is safe**
+
+- All 11 lines in fate51 have an empty subtitle box before the build, because closing the previous window cleared it. The text is invisible for about 60 ms after the build because of the fade-in, so showing it one frame later is not visible.
+- Only the subtitle window, and only when its box is empty, is split. Message windows, menus and everything else behave as today.
+- A line waits for a cut at most once, also with several cuts in a row. Only the game's own view data decides: the current and last frame views of the camera manager, and a running blend disables the wait.
+- The box is paused while its text is held, so its tick does not report typing as finished too early. The tick's automatic advance state (`+0x4EC == 1`, `+0x428 == 1`, float `+0x508 > 0`) is never held, because its tick would reset the box while it is empty. The scroll target is set to 0 as the build sets it, and the pause byte is restored before the build.
+- Pending entries are validated by object table index, pointer, flags and serial without reading the widget, which may be freed. A rooted widget is always alive, so no root is lost. `Release` runs only on an alive entry. A widget address reused by a new object is detected, except the accepted risk below.
+- Text box functions and `ForceLayoutPrepass` flush pending text at once, also inside the Slate tick, with the pause byte restored before the build. Other widgets, text boxes, message windows and menus are unaffected.
+- The build still runs the game's own `GenerateText` body and icon functions; the stored text and icon are unchanged. Changing the text of a waiting entry keeps the wait (one extra frame at most), and the newest text wins.
+- Missing text box tick pattern or missing view patterns only disable the split or the cut wait as described above; the rest of `last_text_only` and `letter_reuse` work as before.
+- Accepted risks: a new text box at the same address and same table index when the stored serial was 0 could be taken for the old one within one frame, which would need the memory to be freed and reused in that frame. At very low frame rates (about 30 fps and below) the two-frame wait at a cut can reach the end of the invisible part of the fade.
+
+**When it steps aside**
+
+- Option off: `CanHold` is false; the next layout tick builds pending lines before layout as today.
+- Not the game thread: hooks call the original only.
+- Box not empty, other window, automatic advance state, or outside the subtitle window: built before layout as today.
+- Camera blend running, no camera manager, non-finite view values, or view patterns missing: no wait, still split.
+- Widget gone, object table mismatch, or serial mismatch: entry dropped, widget memory not touched.
+- Several cuts in a row: one extra frame only. Paused world, camera views do not move on: at most one extra frame per line.
+- Text box tick pattern missing: one warning, no split, rest of the feature unchanged. View pattern missing: one warning, lines are split but no line waits for a cut.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy drops entries as today.
+
+**Measured effect**
+
+- Not measured yet in the game.
+- Baseline, fate51: a new subtitle costs the main thread twice in one frame: creating the letters 1.6-3.4 ms and Slate's layout and shaping about 0.7-2.4 ms. All 11 lines follow the order above. The text is invisible for about 60 ms after the build because of the fade-in.
+- Expected change of the slow frame (total work does not shrink; the empty window is laid out once more): the table above. Lines at camera cuts (11.388, 12.831, 17.567, 19.083, 19.912) move the build to the next frame and the layout to the one after, leaving 0 of the 2.54, 2.45, 4.10, 3.40 and 1.57 ms in their own frame.
+- Success in the trace: every subtitle line counted as split or held; `Subtitle split errors` = 0; `Text build` lies after the layout with phase `after layout`; at a cut there is no `Text build` in the cut frame. The slow frames of fate51 lose the listed part.
+- If `Subtitle lines split` stays 0, the outer chain assumption is wrong: read the outer names from `Text box call` and correct `CanHold`.
+- In game: watch the same cutscene with the toggle on and off, skip lines quickly, open the menu during a line, change the area. Every line appears complete, with its fade, no empty box or flash, no line missing. Message windows look as before.
+
+**Code**
+
+- Files: `src/games/fate-extra/last_text_only.hpp` (includes `visible_characters.hpp`); option in `options.hpp`; setting in `addon.cpp`
+- Main functions: `HookSlateTick`, `CanHold`, `IsCameraCut`, `IsAlive`, `AddPending`, `FlushEntry`, `OnDestroyDevice`
+- Target RVAs: `0x190C2C0` (`URecTextMultiLine::NativeTick`, tick fields checked), `0x385B3D0` (`APlayerCameraManager::GetCameraCacheView`, `+0x1DF0`), `0x385BF50` (`APlayerCameraManager::GetLastFrameCameraCacheView`, `+0x24B0`); camera manager getter `0x3602DA0` and blend pointer `+0x16E0`
+- Setting: label `Split Subtitle Work`, key `SplitSubtitleWork`
 
 ## Addon optimizations
 
@@ -2567,6 +2648,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Update Visible Characters First | Tracy zone `Update characters at cut` with text for at-once, delayed and drawn counts and view reason; zone `Update delayed characters`; plots `Characters waiting for update`, `Delayed characters drawn early` and `Characters updated twice at cut` | Cutscene camera switches: `Delayed characters drawn early` stays 0 and nothing wrong was seen. Toggle on and off; test cutscenes, battles, area changes, menus, quit. |
 | Reuse Subtitle Letters | Tracy zone `Settle letters` with `kept`, `reused` and `rebuilt` counts; plots `Letters kept` and `Letter differences` | Subtitles, message windows and menus: `Letter differences` stays 0 and nothing wrong was seen. Toggle on and off; test typing, next icons, menus and closing a window. |
 | Skip Unchanged Animation Values | Tracy zone `Apply animation values`; plots `Animation values checked`, `Animation values written`, `Animation meshes handled`, `Animation meshes left to the game`, `Animation longest value list`, `Animation most curves` and running total `Animation value differences` | Faces, mouths, eyes and glowing parts move the same in cutscenes, the field and battles with the toggle on and off. Check `Animation value differences` stays 0, `Animation values written` is far below `checked`, `Animation meshes left to the game` is near 0 after the first frames, and `0x3507350` falls from about 0.99 ms to about 0.5 ms per frame (0.65 or less counts as success; record the measured number if the plots show short lists and few curves). |
+| Split Subtitle Work | Tracy zone `Text build` with phase `before layout`, `after layout` or `after cut`; zone `Text box call`; plots `Subtitle lines split`, `Subtitle lines held at cut`, `Subtitle lines not split`, `Subtitle lines gone` and `Subtitle split errors` | Watch the same cutscene with the toggle on and off, skip lines quickly, open the menu during a line, change the area: every line appears complete, with its fade, no empty box or flash, no line missing; message windows look as before. Check every subtitle line is counted as split or held, `Subtitle split errors` stays 0, `Text build` lies after the layout with phase `after layout`, and there is no `Text build` in a cut frame; if `Subtitle lines split` stays 0, read the outer names from `Text box call`. |
 | Material rebuilds and file requests | Tracy zones `Rebuild character materials`, `Gather character materials`, `Request files` and `Wait for files` with the text above | In game: the start frame of a cutscene shows about 40 `Rebuild character materials` zones with character names; the cutscene wait shows the requested file paths. No game behaviour change expected. |
 | Local descriptor tracking | No dedicated plot; watch translation-worker lock time and RHI waits in Tracy | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot; watch translation-worker time in Tracy | Same image with all upscaling modes; no visual change expected. |

@@ -3,7 +3,10 @@
 #include <Windows.h>
 #include <intrin.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -24,6 +27,7 @@
 #include "./letter_reuse.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
+#include "./visible_characters.hpp"
 
 namespace fate_extra::last_text_only {
 
@@ -46,6 +50,13 @@ struct PendingText {
   bool kept = false;
   int8_t icon = -1;
   int32_t dropped = 0;
+  int32_t index = 0;
+  int32_t serial = 0;
+  bool waited = false;
+  bool paused = false;
+#ifdef FATE_EXTRA_TRACY
+  const char* phase = "before layout";
+#endif
 };
 
 struct TextBoxFunction {
@@ -72,8 +83,19 @@ struct State {
   std::size_t text_box_function_count = 0u;
   bool text_box_installed = false;
   std::vector<PendingText> pending;
+  uint64_t subtitles_window_name = 0u;
   bool installed = false;
   bool in_slate_tick = false;
+  bool split_available = false;
+  bool views_available = false;
+#ifdef FATE_EXTRA_TRACY
+  uint64_t lines_split = 0u;
+  uint64_t lines_held_at_cut = 0u;
+  uint64_t lines_not_split = 0u;
+  uint64_t lines_gone = 0u;
+  uint64_t split_errors = 0u;
+  bool split_error_warned = false;
+#endif
 };
 inline State state;
 
@@ -137,13 +159,91 @@ inline constexpr std::array<int, 97> FORCE_LAYOUT_PREPASS_PATTERN = {
     0x08,
 };
 
+inline constexpr std::array<int, 34> CURRENT_VIEW_PATTERN = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xDA, 0x48, 0x8D, 0x91, 0xF0, 0x1D, 0x00, 0x00, 0x48,
+    0x8B, 0xCB, 0xE8, -1, -1, -1, -1, 0x48, 0x8B, 0xC3, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3, 0xCC,
+};
+
+inline constexpr std::array<int, 34> LAST_VIEW_PATTERN = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xDA, 0x48, 0x8D, 0x91, 0xB0, 0x24, 0x00, 0x00, 0x48,
+    0x8B, 0xCB, 0xE8, -1, -1, -1, -1, 0x48, 0x8B, 0xC3, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3, 0xCC,
+};
+
+inline constexpr std::array<int, 72> TEXT_BOX_TICK_PATTERN = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x0F, 0x29, 0x74, 0x24, 0x30, 0x48, 0x8B, 0xD9, 0x0F, 0x29, 0x7C, 0x24,
+    0x20, 0x0F, 0x28, 0xFA, 0xE8, -1, -1, -1, -1, 0x80, 0xBB, 0xEC, 0x04, 0x00, 0x00, 0x00, 0x75, 0x6A,
+    0x80, 0xBB, 0xE1, 0x04, 0x00, 0x00, 0x00, 0x75, 0x61, 0xF3, 0x0F, 0x10, 0x8B, 0x04, 0x05, 0x00, 0x00, 0x0F,
+    0x28, 0xC7, 0xF3, 0x0F, 0x58, 0x83, 0xE8, 0x04, 0x00, 0x00, 0xF3, 0x0F, 0x5E, 0x8B, 0x00, 0x05, 0x00, 0x00,
+};
+
 inline constexpr std::array<uint8_t, 7> APPLY_CONFIG_TEXT_FIELD_BYTES = {
     0x48, 0x8D, 0x95, 0x30, 0x05, 0x00, 0x00,
 };
 
+inline bool IsAlive(const PendingText& entry) {
+  if (entry.widget == nullptr) return false;
+  uint8_t* const item = game_objects::GetItemByIndex(entry.index);
+  if (item == nullptr) return false;
+  void* object = nullptr;
+  std::memcpy(&object, item, sizeof(object));
+  if (object != entry.widget) return false;
+  const int32_t flags = std::atomic_ref<int32_t>(*reinterpret_cast<int32_t*>(item + 8))
+                            .load(std::memory_order_acquire);
+  if ((static_cast<uint32_t>(flags) & 0x30000000u) != 0u) return false;
+  if (entry.serial != 0) {
+    int32_t serial = 0;
+    std::memcpy(&serial, item + 0x10, sizeof(serial));
+    if (serial != entry.serial) return false;
+  }
+  return true;
+}
+
+inline bool IsSubtitleWindow(uint8_t* widget) {
+  if (state.subtitles_window_name == 0u) {
+    state.subtitles_window_name = game_objects::MakeName(L"WBP_HXCutScene_SubtitlesWindow_C");
+  }
+  if (state.subtitles_window_name == 0u || widget == nullptr) return false;
+  uint8_t* current = widget;
+  for (int i = 0; i < 4 && current != nullptr; ++i) {
+    const uint8_t* object_class = nullptr;
+    std::memcpy(&object_class, current + 0x10, sizeof(object_class));
+    if (object_class != nullptr) {
+      uint64_t name = 0u;
+      std::memcpy(&name, object_class + 0x18, sizeof(name));
+      if (name == state.subtitles_window_name) return true;
+    }
+    uint8_t* outer = nullptr;
+    std::memcpy(&outer, current + 0x20, sizeof(outer));
+    current = outer;
+  }
+  return false;
+}
+
+#ifdef FATE_EXTRA_TRACY
+inline void RecordSplitError(const PendingText& entry, const char* what) {
+  ++state.split_errors;
+  TracyPlot("Subtitle split errors", static_cast<int64_t>(state.split_errors));
+  if (state.split_error_warned) return;
+  state.split_error_warned = true;
+  renodx::utils::log::w(
+      "fate-extra last_text_only: subtitle split error for widget ",
+      renodx::utils::log::AsPtr(entry.widget), ": ", what, ".");
+}
+#endif
+
 inline PendingText* FindPending(uint8_t* widget) {
-  for (PendingText& entry : state.pending) {
-    if (entry.widget == widget) return &entry;
+  for (std::size_t i = 0u; i < state.pending.size(); ++i) {
+    PendingText& entry = state.pending[i];
+    if (entry.widget != widget) continue;
+    if (!IsAlive(entry)) {
+#ifdef FATE_EXTRA_TRACY
+      ++state.lines_gone;
+      TracyPlot("Subtitle lines gone", static_cast<int64_t>(state.lines_gone));
+#endif
+      state.pending.erase(state.pending.begin() + static_cast<std::ptrdiff_t>(i));
+      return nullptr;
+    }
+    return &entry;
   }
   return nullptr;
 }
@@ -167,13 +267,44 @@ inline void FlushEntry(PendingText entry) {
       }
     }
     const std::string text = std::format(
-        "dropped {} chars {} text={}", entry.dropped, entry.text.size(),
+        "{} dropped {} chars {} text={}", entry.phase, entry.dropped, entry.text.size(),
         std::string(preview.data(), static_cast<std::size_t>(preview_size)));
     ZoneText(text.data(), text.size());
   }
 #endif
+  if (!IsAlive(entry)) {
+#ifdef FATE_EXTRA_TRACY
+    ++state.lines_gone;
+    TracyPlot("Subtitle lines gone", static_cast<int64_t>(state.lines_gone));
+#endif
+    return;
+  }
+#ifdef FATE_EXTRA_TRACY
+  const bool built_before_layout = std::strcmp(entry.phase, "before layout") == 0;
+#endif
+  if (!IsAlive(entry)) {
+#ifdef FATE_EXTRA_TRACY
+    ++state.lines_gone;
+    TracyPlot("Subtitle lines gone", static_cast<int64_t>(state.lines_gone));
+#endif
+    return;
+  }
+#ifdef FATE_EXTRA_TRACY
+  if (built_before_layout) {
+    if (IsSubtitleWindow(entry.widget)) {
+      ++state.lines_not_split;
+      TracyPlot("Subtitle lines not split", static_cast<int64_t>(state.lines_not_split));
+    }
+  } else {
+    ++state.lines_split;
+    TracyPlot("Subtitle lines split", static_cast<int64_t>(state.lines_split));
+  }
+#endif
   if (entry.kept) game_objects::Release(entry.widget);
-  if (!game_objects::IsUsable(entry.widget)) return;
+  if (entry.paused) {
+    entry.widget[0x4E1] = 0u;
+    entry.paused = false;
+  }
   FString fstring = {};
   fstring.data = entry.text.data();
   fstring.num = static_cast<int32_t>(entry.text.size());
@@ -183,6 +314,31 @@ inline void FlushEntry(PendingText entry) {
   if (entry.icon >= 0) {
     state.set_last_line_next_icon_visibility(entry.widget, static_cast<uint8_t>(entry.icon));
   }
+#ifdef FATE_EXTRA_TRACY
+  if (IsAlive(entry) && !built_before_layout) {
+    FString stored = {};
+    std::memcpy(&stored, entry.widget + 0x530, sizeof(stored));
+    const bool same_text = stored.data != nullptr && stored.num == fstring.num
+                           && std::memcmp(stored.data, entry.text.data(),
+                                          entry.text.size() * sizeof(wchar_t)) == 0;
+    if (!same_text) {
+      RecordSplitError(entry, "stored text differs from the pending text");
+    }
+    bool has_visible = false;
+    for (wchar_t character : entry.text) {
+      if (character != L'\0' && character != L' ' && character != L'\t'
+          && character != L'\r' && character != L'\n') {
+        has_visible = true;
+        break;
+      }
+    }
+    int32_t rows = 0;
+    std::memcpy(&rows, entry.widget + 0x450, sizeof(rows));
+    if (has_visible && rows == 0) {
+      RecordSplitError(entry, "row count is 0 after the build");
+    }
+  }
+#endif
 }
 
 inline void FlushWidget(uint8_t* widget) {
@@ -201,6 +357,72 @@ inline void FlushAll() {
   for (PendingText& entry : entries) {
     FlushEntry(std::move(entry));
   }
+}
+
+inline void AddPending(uint8_t* widget, std::vector<wchar_t> text) {
+  int32_t index = 0;
+  int32_t serial = 0;
+  if (widget != nullptr) {
+    std::memcpy(&index, widget + 0x0C, sizeof(index));
+    if (uint8_t* const item = game_objects::GetItemByIndex(index); item != nullptr) {
+      std::memcpy(&serial, item + 0x10, sizeof(serial));
+    }
+  }
+  state.pending.push_back(PendingText{
+      .widget = widget,
+      .text = std::move(text),
+      .kept = game_objects::Keep(widget),
+      .icon = -1,
+      .dropped = 0,
+      .index = index,
+      .serial = serial,
+  });
+}
+
+inline bool CanHold(const PendingText& entry) {
+  if (options::split_subtitle_work == 0.f || !state.split_available || !IsAlive(entry)) {
+    return false;
+  }
+  int32_t rows = 0;
+  std::memcpy(&rows, entry.widget + 0x450, sizeof(rows));
+  if (rows != 0) return false;
+  uint8_t typing = 0u;
+  uint8_t auto_advance = 0u;
+  float threshold = 0.f;
+  std::memcpy(&typing, entry.widget + 0x4EC, sizeof(typing));
+  std::memcpy(&auto_advance, entry.widget + 0x428, sizeof(auto_advance));
+  std::memcpy(&threshold, entry.widget + 0x508, sizeof(threshold));
+  if (typing == 1u && auto_advance == 1u && threshold > 0.f) return false;
+  return IsSubtitleWindow(entry.widget);
+}
+
+inline bool IsCameraCut(uint8_t* widget) {
+  if (!state.views_available || visible_characters::state.camera_manager == nullptr) {
+    return false;
+  }
+  uint8_t* const manager = visible_characters::state.camera_manager(widget, 0);
+  if (manager == nullptr) return false;
+  uint8_t* blend_target = nullptr;
+  std::memcpy(&blend_target, manager + 0x16E0, sizeof(blend_target));
+  if (blend_target != nullptr) return false;
+  float current[6] = {};
+  float last[6] = {};
+  std::memcpy(current, manager + 0x1DF0, sizeof(current));
+  std::memcpy(last, manager + 0x24B0, sizeof(last));
+  for (float value : current) {
+    if (!std::isfinite(value)) return false;
+  }
+  for (float value : last) {
+    if (!std::isfinite(value)) return false;
+  }
+  const float dx = current[0] - last[0];
+  const float dy = current[1] - last[1];
+  const float dz = current[2] - last[2];
+  if (dx * dx + dy * dy + dz * dz > 200.f * 200.f) return true;
+  for (int i = 3; i < 6; ++i) {
+    if (std::fabs(std::remainder(current[i] - last[i], 360.f)) > 20.f) return true;
+  }
+  return false;
 }
 
 inline void CallTextBoxFunction(std::size_t index, uint8_t* context, uint8_t* stack, void* result) {
@@ -352,13 +574,7 @@ inline void __fastcall HookGenerateTextBody(uint8_t* widget, const FString* text
       entry->icon = -1;
       ++entry->dropped;
     } else {
-      state.pending.push_back(PendingText{
-          .widget = widget,
-          .text = std::move(copy),
-          .kept = game_objects::Keep(widget),
-          .icon = -1,
-          .dropped = 0,
-      });
+      AddPending(widget, std::move(copy));
     }
     return;
   }
@@ -405,13 +621,7 @@ inline void __fastcall HookApplyConfig(uint8_t* widget, const void* config) {
   if (PendingText* entry = FindPending(widget); entry != nullptr) {
     entry->icon = -1;
   } else {
-    state.pending.push_back(PendingText{
-        .widget = widget,
-        .text = std::vector<wchar_t>(stored.data, stored.data + stored.num),
-        .kept = game_objects::Keep(widget),
-        .icon = -1,
-        .dropped = 0,
-    });
+    AddPending(widget, std::vector<wchar_t>(stored.data, stored.data + stored.num));
   }
   std::memset(widget + 0x538, 0, sizeof(int32_t));
   {
@@ -428,7 +638,7 @@ inline void __fastcall HookApplyConfig(uint8_t* widget, const void* config) {
 }
 
 inline void __fastcall HookForceLayoutPrepass(void* widget) {
-  if (game_objects::IsGameThread() && !state.in_slate_tick && !state.pending.empty()) {
+  if (game_objects::IsGameThread() && !state.pending.empty()) {
     FlushAll();
   }
   state.force_layout_prepass(widget);
@@ -439,19 +649,79 @@ inline void __fastcall HookSlateTick(void* app, uint8_t tick_type) {
     state.slate_tick(app, tick_type);
     return;
   }
-  if (!state.pending.empty()) {
-    FlushAll();
+  const bool layout_tick = (tick_type & 4u) != 0u;
+  const bool nested = state.in_slate_tick;
+  std::vector<PendingText> entries;
+  entries.swap(state.pending);
+  for (PendingText& entry : entries) {
+    // A line that waits for a camera cut stays pending through ticks without layout.
+    if (!nested && (layout_tick ? CanHold(entry) : entry.waited)) {
+      state.pending.push_back(std::move(entry));
+    } else {
+#ifdef FATE_EXTRA_TRACY
+      entry.phase = "before layout";
+#endif
+      FlushEntry(std::move(entry));
+    }
+  }
+  if (layout_tick) {
+    for (PendingText& entry : state.pending) {
+      // The game would type into the empty box and report the end of the text.
+      uint8_t& paused = entry.widget[0x4E1];
+      if (paused == 0u) {
+        paused = 1u;
+        entry.paused = true;
+      }
+      std::memset(entry.widget + 0x50C, 0, sizeof(float));
+    }
   }
   letter_reuse::Settle();
-  struct SlateTickGuard {
-    bool previous = false;
-    ~SlateTickGuard() {
-      state.in_slate_tick = previous;
+  {
+    struct SlateTickGuard {
+      bool previous = false;
+      ~SlateTickGuard() {
+        state.in_slate_tick = previous;
+      }
+    };
+    const SlateTickGuard guard{.previous = state.in_slate_tick};
+    state.in_slate_tick = true;
+    state.slate_tick(app, tick_type);
+  }
+  if (!layout_tick || nested) return;
+#ifdef FATE_EXTRA_TRACY
+  for (PendingText& entry : state.pending) {
+    if (!IsAlive(entry)) continue;
+    int32_t rows = 0;
+    std::memcpy(&rows, entry.widget + 0x450, sizeof(rows));
+    if (rows != 0) {
+      RecordSplitError(entry, "row count is not 0 after the layout tick while pending");
     }
-  };
-  const SlateTickGuard guard{.previous = state.in_slate_tick};
-  state.in_slate_tick = true;
-  state.slate_tick(app, tick_type);
+  }
+#endif
+  entries.clear();
+  entries.swap(state.pending);
+  for (PendingText& entry : entries) {
+    if (!entry.waited && IsAlive(entry) && IsCameraCut(entry.widget)) {
+      if (entry.paused) {
+        entry.widget[0x4E1] = 0u;
+      }
+      entry.paused = false;
+      // A rooted widget would stop the game from unloading the map before the next tick.
+      if (entry.kept) game_objects::Release(entry.widget);
+      entry.kept = false;
+      entry.waited = true;
+      state.pending.push_back(std::move(entry));
+#ifdef FATE_EXTRA_TRACY
+      ++state.lines_held_at_cut;
+      TracyPlot("Subtitle lines held at cut", static_cast<int64_t>(state.lines_held_at_cut));
+#endif
+    } else {
+#ifdef FATE_EXTRA_TRACY
+      entry.phase = entry.waited ? "after cut" : "after layout";
+#endif
+      FlushEntry(std::move(entry));
+    }
+  }
 }
 
 inline void OnInitDevice(reshade::api::device* device) {
@@ -534,6 +804,24 @@ inline void OnInitDevice(reshade::api::device* device) {
       renodx::utils::log::e(
           "fate-extra last_text_only: icon visibility pattern not found; Build Only Last Text unavailable.");
       return;
+    }
+    const uint8_t* const text_box_tick =
+        pattern_scan::FindUniquePattern(text.begin, text.size, TEXT_BOX_TICK_PATTERN);
+    state.split_available = text_box_tick != nullptr;
+    if (!state.split_available) {
+      renodx::utils::log::w(
+          "fate-extra last_text_only: text box tick pattern not found; "
+          "Split Subtitle Work will not split lines.");
+    }
+    const uint8_t* const current_view =
+        pattern_scan::FindUniquePattern(text.begin, text.size, CURRENT_VIEW_PATTERN);
+    const uint8_t* const last_view =
+        pattern_scan::FindUniquePattern(text.begin, text.size, LAST_VIEW_PATTERN);
+    state.views_available = current_view != nullptr && last_view != nullptr;
+    if (!state.views_available) {
+      renodx::utils::log::w(
+          "fate-extra last_text_only: camera view patterns not found; "
+          "subtitle lines will not wait for camera cuts.");
     }
     state.generate_text_exec =
         reinterpret_cast<GenerateTextCall>(const_cast<uint8_t*>(generate_text_call));
@@ -619,6 +907,11 @@ inline void OnInitDevice(reshade::api::device* device) {
 inline void OnDestroyDevice(reshade::api::device* device) {
   if (device != state.device) return;
   for (PendingText& entry : state.pending) {
+    if (!IsAlive(entry)) continue;
+    if (entry.paused) {
+      entry.widget[0x4E1] = 0u;
+      entry.paused = false;
+    }
     if (entry.kept) game_objects::Release(entry.widget);
   }
   state.pending.clear();
