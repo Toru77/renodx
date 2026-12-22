@@ -341,7 +341,8 @@ In Tracy builds, `Copy material values` surrounds the hook and `Check material c
 
 **Measured effect**
 
-- The time saved is not measured yet. Evidence, fate25: 240 samples, about 29.5 ms in the trace; about 25.6 ms in the 199 ms start frame and 3.6 ms at 28.12 s; about 3.3 ms is the final `0x3717230`; the base material search is 6 ms by itself. Fate28 and fate29: only 22 of 611 copies in the start frame were fast and `0x370C220` still took 25.3-25.6 ms, because the M64 first version refused copies between different base materials; only that reason was logged.
+- Fate30/fate31: 683 of 683 copies fast, 0 mismatches; zone total about 27 -> 11.5-13.1 ms, including 4-4.5 ms for the Tracy-only check.
+- Earlier evidence, fate25: 240 samples, about 29.5 ms in the trace; about 25.6 ms in the 199 ms start frame and 3.6 ms at 28.12 s; about 3.3 ms is the final `0x3717230`; the base material search is 6 ms by itself. Fate28 and fate29: only 22 of 611 copies in the start frame were fast and `0x370C220` still took 25.3-25.6 ms, because the M64 first version refused copies between different base materials; only that reason was logged.
 - Material dump from the running game: the resolver matched a plain search on all 3138 valid pairs, 1872 with different base materials and 1266 with the same one. The other 182 pairs were refused because a chain ends in an unknown parent kind; the one base material with a font table is not part of these pairs.
 - Expected: name lookup and most of the start frame's copy work removed; in-game check expects `0x370C220` work in the start frame to fall from about 25 ms to 10 ms or less with the check excluded, `Material copy mismatches` 0, and `Material copies fast` at least 95% of `Material copies` in the start frame.
 - Limits: destination layer tables, source chain type 0-2 layer tables and destination base types 3/4 must be empty, and both base tables for types 0-2 must be valid, sorted and have equal counts; each copy still clears and rewrites the arrays and sends both render-thread notifications.
@@ -972,27 +973,35 @@ In Tracy builds, a `Create texture early` zone with text `WxHxD format F, K KB` 
 
 **What the game does**
 
-The engine setting `r.Streaming.MaxTempMemoryAllowed` limits how many MB of textures are loaded at once, so it limits how much the CPU unpacks in one moment. The game default is 50 MB. The setting data holds the game-thread value at `+0` and the render-thread value at `+4`. The only reader is at `0x39F6610`; it uses value [0] on the game thread and value [1] elsewhere.
+The engine setting `r.Streaming.MaxTempMemoryAllowed` limits how many MB of textures are loaded at once, so it limits how much the CPU unpacks in one moment. The game default is 50 MB. The game applies its quality settings, which set 60, after device init and again whenever quality settings are applied. The setting data holds the game-thread value at `+0` and the render-thread value at `+4`. The only reader is at `0x39F6610`; it uses value [0] on the game thread and value [1] elsewhere.
 
 **What we do**
 
-`texture_loading.hpp` finds the setting pointer with the unique pattern at `0x39F6647` through `console_variable::Scan`. The displacement at match `+15` resolves to the pointer at `0x619A4C8`. At device init, only when both values are exactly 50 (the game default), it writes 20 to both once. Any other value came from the user's ini or console and stays. It does nothing per frame, so a later console command also wins. At device destroy it writes 50 back to each value that is still 20. There is no toggle and no setting. If the pattern is missing, it logs one warning and changes nothing.
+`texture_loading.hpp` finds the setting pointer with the unique pattern at `0x39F6647` through `console_variable::Scan`. The displacement at match `+15` resolves to the pointer at `0x619A4C8`. At device init it only finds the setting and marks it installed. On every game tick, right after the game's tick, it checks both values. A value above 20 is lowered to 20 and the old value is remembered for that slot; a value of 20 or less stays. This is a fixed cap: a value above 20 from the ini or a console command no longer wins, while one at or below 20 does. At device destroy, each slot that was lowered and still holds 20 gets the remembered value back. There is no toggle and no setting. If the pattern is missing, it logs one warning and changes nothing. In Tracy builds, lowering a value sends one message: `Texture loading limit lowered: <old> -> 20 (<game thread|render thread>)`.
 
 **Why it is safe**
 
-- It only writes the game's own setting, and only when both values are still the game's default.
-- A value set by the user in the ini or console is left alone; at device destroy, only values still at 20 are restored to 50.
+- It only writes the game's own setting, and only when a value is above 20.
+- A value of 20 or less is left alone. A value changed to anything other than 20 stays at the value the game or user set. At device destroy, only slots still at 20 are restored to the last value the game set above the cap.
 - The pattern must be unique, the target must be inside the main module and the pointer non-null; a mismatch logs one warning and changes nothing.
+
+**When it steps aside**
+
+- Pattern missing, main module unavailable, target outside the main module, null data pointer, or values outside 0 to 65536: one warning, nothing changed.
+- Value of 20 or less: left unchanged.
+- Non-D3D12 device: nothing installed.
+- Device destroy: lowered values still holding 20 are restored to the last value the game set.
 
 **Measured effect**
 
 - Measured with the setting set by console command (fate28 with 20): slow frames in the scene 50, 42 and 47 without a limit, 40 with 10 and 33 with 20; slow frames with more than 30 ms unpacking 15 -> 6 (13 without the limit in fate29); largest unpacking in one frame 58 ms (215 ms in fate29). Textures arrive later: about 257 MB loaded by 9 s after scene start instead of about 375 MB. Textures larger than the limit still load (22 MB ones did with 10 and 20).
-- Not measured yet: the automatic limit without a console command.
+- One write at startup had no effect in fate30/31: the game applied its quality settings again and set 60, so the largest unpacking in one frame was 223 and 272 ms.
+- Expected in game: the Tracy message appears when the game sets the value above 20, and the largest unpacking in one frame is near 58 ms.
 
 **Code**
 
-- Files: new `src/games/fate-extra/texture_loading.hpp`; edits to `addon.cpp`
-- Main functions: `OnInitDevice`, `OnDestroyDevice`
+- File: `src/games/fate-extra/texture_loading.hpp`; call from `game_tick.hpp`; device events in `addon.cpp`
+- Main functions: `OnInitDevice`, `OnGameTick`, `OnDestroyDevice`
 - Target RVAs: pattern at `0x39F6647`; displacement at `+15`; setting pointer `0x619A4C8`; reader `0x39F6610`
 - Setting: none (always on)
 
@@ -1033,6 +1042,7 @@ In Tracy builds the Performance setting `Test Video Memory` (Off, 8 GB, 6 GB) ma
 **Measured effect**
 
 - Fate25: frames over 30 ms at the shared camera switches 8 -> 1. Evidence, fate24: `TickPoolElements` leaves textures unused for more than two frames while the pool is above 400 MB; 137 full or half size textures were created again on the render thread, 129 ms in 64 frames, with 3-5 ms in four camera switch frames.
+- Fate31 with Test Video Memory 6 GB: Keep Render Textures steps back with Load Files Early (820 packages released before the area); peak video memory 5762 MB against 5881 MB with normal memory, no crash.
 - Expected: 2-5 ms less in frames that create such textures; up to 384 MB more video memory.
 
 **Code**
@@ -1127,6 +1137,7 @@ In Tracy builds the Performance setting `Test Video Memory` (Off, 8 GB, 6 GB) ma
 - Without a frame limit: tutorial pop-up frame 17.5 ms in fate26 and 12.4 ms in fate30.
 - Baseline evidence: tutorial pop-up frame 45.1 ms, of which about 8.4 ms loading files and about 3.75 ms reading a font; earlier tutorial pop-up frame 39.5 ms with about 12 ms waiting for two package loads.
 - Fate26: 381 packages loaded, 424 already present, 0 skipped, 956 MB, 9.8 s; video memory 2116 -> 2879 MB; frames over 16.67 ms: 2 of 2336 without a frame limit (average 6.2 ms).
+- Fate31 with Test Video Memory 6 GB: 820 packages released before the area; peak video memory 5762 MB against 5881 MB with normal memory, no crash.
 - Limits: creating the pop-up, its text layout and scripts remain; the first use of a menu that was never seen is not helped; more memory is used. A second launch benefits from the learned list.
 
 **Code**
@@ -1775,7 +1786,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Delay Battle Start | Tracy zone `Finish character load` with text `delayed 0/1`; Tracy message `Battle start delayed` | Several battles, watch the last character at the start, toggle off and on, capture. Expected: the last character can exist for one frame before the battle sets it up. |
 | Batch Lighting Updates | Tracy zone `Rebuild lighting` with text `N updates batched`; Tracy message `Lighting rebuild skipped` | Battle start and return, lighting and objects of both maps, characters' lighting, toggle off and on, area change, capture. |
 | Create Textures Early | Tracy zone `Create texture early` with text `WxHxD format F, K KB`; Tracy message `Early texture used`; Tracy log lines for the battle set summary and ready fill | One battle to learn, then restart or go back to the map, then a second battle in a capture; battle fog, shadows, reflections; toggle off and on. Limits: the first battle is not helped; about 20 MB more video memory (limit 64 MB); other resolution settings are learned again. |
-| Limit Texture Loading | No dedicated plot; watch unpacking time in Tracy | The game starts normally with no console command; the game's texture loading still works and textures arrive a little later. Limits: always on; a user value in the ini or console is not changed. |
+| Limit Texture Loading | Tracy message `Texture loading limit lowered: <old> -> 20 (<game thread or render thread>)`; watch unpacking time in Tracy | The game starts normally with no console command; the game's texture loading still works and textures arrive a little later. Largest unpacking in one frame is near 58 ms. Limits: always on; fixed cap 20, values at or below 20 stay; lowered values are restored at device destroy. |
 | Keep Render Textures | Tracy plots `Render texture pool MB` and `Render texture pool limit MB` | Cutscene camera switches with Tracy: after the first switch, no burst of `CreateResource` for the same screen textures, and the pool stays below the raised limit; textures, shadows and reflections look the same; toggle on and off to see the limit restored, and watch it drop back when video memory runs low (below 512 MB free; on again above 1024 MB); test area changes, menu, resolution change, quit. With Test Video Memory 8 GB `Video memory low` stays 0; with 6 GB it becomes 1. Limits: up to 384 MB more video memory; no effect when video memory is low, when the limit is already at or above the wanted value, or before the first `TickPoolElements` call. |
 | Keep Upload Memory | Existing `CreateResource` zones show 4194304 byte buffers | Same capture as Create Textures Early; toggle off and on. Expected: fewer or no new pages at a battle start once the game has loaded textures before; the first heavy load still creates them. |
 | Load Files Early | Tracy zone `Load file early`; Tracy plots `Early files kept`; Tracy log lines for the final counts and memory numbers and for a video memory release | Start, wait on the map for about a minute, trigger several pop-ups and notifications, two battles in a row including using the buttons, return, change area, toggle both off and on, quit; then a second launch because the learned lists help from then on. Check the Tracy log for the final counts and memory numbers, including video memory usage and budget. With Test Video Memory 8 GB nothing is released; with 6 GB the kept packages are released once and `Early files kept` falls to 0. Limits: creating the pop-up, its text layout and scripts remain; more memory. |

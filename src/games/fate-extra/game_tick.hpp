@@ -16,6 +16,7 @@
 #include "./early_menus.hpp"
 #include "./game_objects.hpp"
 #include "./pattern_scan.hpp"
+#include "./texture_loading.hpp"
 #ifdef FATE_EXTRA_TRACY
 #include "./update_stats.hpp"
 #endif
@@ -43,6 +44,7 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
   game_objects::game_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
   const auto start = std::chrono::steady_clock::now();
   state.tick(engine_loop);
+  texture_loading::OnGameTick();
   ++state.tick_count;
   const double elapsed_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - start).count();
@@ -57,7 +59,7 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
 inline void OnInitDevice(reshade::api::device* device) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
   if (state.installed) return;
-  if (!early_files::state.installed && !early_menus::state.installed) return;
+  if (!early_files::state.installed && !early_menus::state.installed && !texture_loading::state.installed) return;
 
   if (!state.scanned) {
     state.scanned = true;

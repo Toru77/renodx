@@ -2,24 +2,29 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 #include <include/reshade.hpp>
 
 #include "../../utils/log.hpp"
 #include "./console_variable.hpp"
+#ifdef FATE_EXTRA_TRACY
+#include <format>
+#include <tracy/Tracy.hpp>
+#endif
 
 namespace fate_extra::texture_loading {
 
 struct State {
   reshade::api::device* device = nullptr;
   console_variable::Variable variable = {};
+  std::array<bool, 2> lowered = {};
+  std::array<int32_t, 2> remembered = {};
   bool installed = false;
-  bool applied = false;
 };
 inline State state;
 
-inline constexpr int32_t GAME_DEFAULT_MB = 50;
 inline constexpr int32_t LIMIT_MB = 20;
 
 inline constexpr std::array<int, 21> PATTERN = {
@@ -65,29 +70,40 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (state.variable.values == nullptr) return;
   state.device = device;
   state.installed = true;
-  const int32_t game_thread_value =
-      std::atomic_ref<int32_t>(state.variable.values[0]).load(std::memory_order_relaxed);
-  const int32_t render_thread_value =
-      std::atomic_ref<int32_t>(state.variable.values[1]).load(std::memory_order_relaxed);
-  if (game_thread_value == GAME_DEFAULT_MB && render_thread_value == GAME_DEFAULT_MB) {
-    std::atomic_ref<int32_t>(state.variable.values[0]).store(LIMIT_MB, std::memory_order_relaxed);
-    std::atomic_ref<int32_t>(state.variable.values[1]).store(LIMIT_MB, std::memory_order_relaxed);
-    state.applied = true;
+}
+
+inline void OnGameTick() {
+  if (!state.installed || state.variable.values == nullptr) return;
+  for (std::size_t slot = 0u; slot < state.remembered.size(); ++slot) {
+    std::atomic_ref<int32_t> value(state.variable.values[slot]);
+    const int32_t current = value.load(std::memory_order_relaxed);
+    if (current <= LIMIT_MB) continue;
+    state.remembered[slot] = current;
+    state.lowered[slot] = true;
+    value.store(LIMIT_MB, std::memory_order_relaxed);
+#ifdef FATE_EXTRA_TRACY
+    if (TracyIsConnected) {
+      const char* const thread_name = (slot == 0u ? "game thread" : "render thread");
+      const auto message = std::format(
+          "Texture loading limit lowered: {} -> {} ({})", current, LIMIT_MB, thread_name);
+      TracyMessage(message.data(), message.size());
+    }
+#endif
   }
 }
 
 inline void OnDestroyDevice(reshade::api::device* device) {
   if (device != state.device) return;
-  if (state.applied && state.variable.values != nullptr) {
-    const auto restore = [](int32_t* slot) {
-      std::atomic_ref<int32_t> value(*slot);
+  if (state.variable.values != nullptr) {
+    for (std::size_t slot = 0u; slot < state.lowered.size(); ++slot) {
+      if (!state.lowered[slot]) continue;
+      std::atomic_ref<int32_t> value(state.variable.values[slot]);
       int32_t expected = LIMIT_MB;
-      value.compare_exchange_strong(expected, GAME_DEFAULT_MB, std::memory_order_relaxed);
-    };
-    restore(&state.variable.values[0]);
-    restore(&state.variable.values[1]);
+      value.compare_exchange_strong(expected, state.remembered[slot], std::memory_order_relaxed);
+    }
   }
-  state.applied = false;
+  state.lowered = {};
+  state.remembered = {};
   // The pattern scan runs once per process, so keep the target for the next device.
   state.device = nullptr;
   state.installed = false;
