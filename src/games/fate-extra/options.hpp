@@ -57,6 +57,7 @@ inline float character_shadows = 1.f;
 inline float reuse_overlap_results = 1.f;
 inline float size_scene_textures_early = 1.f;
 inline float build_only_last_text = 1.f;
+inline float prepare_fonts_once = 1.f;
 #ifdef FATE_EXTRA_TRACY
 inline float test_video_memory = 0.f;
 #endif

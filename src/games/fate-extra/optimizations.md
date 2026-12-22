@@ -59,6 +59,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Reuse Overlap Results | Game | Game thread | Reuse Overlap Results, `ReuseOverlapResults` | Yes | `overlap_cache.hpp` |
 | Size Scene Textures Early | Game | Render thread | Size Scene Textures Early, `SizeSceneTexturesEarly` | Yes | `scene_texture_early.hpp` |
 | Build Only Last Text | Game | Game thread | Build Only Last Text, `BuildOnlyLastText` | Yes | `last_text_only.hpp` |
+| Prepare Fonts Once | Game | Game thread (main thread) | Prepare Fonts Once, `PrepareFontsOnce` | Yes | `font_setup.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
@@ -1522,6 +1523,46 @@ In Tracy builds, a `Text build` zone with text `dropped <n> chars <num> text=<pr
 - Main functions: `HookGenerateTextBody`, `HookSetLastLineNextIconVisibility`, `HookApplyConfig`, `HookForceLayoutPrepass`, `HookSlateTick`, `FlushEntry`, `FlushAll`, `InstallFuncSlots`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: `GenerateText` body `0x18F93F0`; `GenerateText` exec thunk `0x1AC7BE0` (call at `+0x75`, return site `+0x7A`); `SetLastLineNextIconVisibility` `0x191B730`; `FSlateApplication::Tick` `0x1FEFD70`; `ApplyConfig` `0x1905B20` (inlined body checks `ParseText` and `CreateCharacters` call targets shared with `GenerateText` body `+0x23` and `+0x3A`); `UWidget::ForceLayoutPrepass` `0x3141470`
 - Setting: label `Build Only Last Text`, key `BuildOnlyLastText`
+
+### Prepare Fonts Once
+
+**What the game does**
+
+About 93-98% of the time spent loading letters is FreeType running a font's setup program again for every letter. On the main thread that was 15.6-19.3 ms per scene, 5.5 ms at the first subtitle and 7-8 ms at the first message window. Slate sets the font size before every letter (`0x1F097E0` -> `FT_Set_Pixel_Sizes` `0x43D5D10`), also when it is the same size. The next letter load finds the size not prepared: `tt_size_ready_bytecode` (`0x43F4FF0`) scales the font's control values, clears the work memory and runs the setup program (`0x43F54A0`). The size request `0x43F5180` sets `cvt_ready` to -1 without comparing the old size.
+
+**What we do**
+
+`font_setup.hpp` hooks `tt_size_ready_bytecode` at `0x43F4FF0`, found by a unique byte pattern. It keeps the result of the setup and puts it back when the inputs are the same. The key contains the size and face pointers, setup program pointer and size, the pedantic flag, the metric and scaled metric bytes, the four mode flag bytes, the counts and pointers of every stored region, and the raw control values. On a match it copies the saved control values, storage, twilight original and current arrays, function and instruction tables and setup state back, sets `cvt_ready` to 0 and returns 0 without calling the game. Otherwise it calls the original once; if that returned 0 and `cvt_ready` is 0, it stores the inputs and the resulting regions. A new size object (`bytecode_ready < 0`) drops all entries for that size pointer before the original runs and reads the counts and pointers after it. The table holds 32 entries with the oldest replaced, and each entry keeps one byte buffer allocated at the size it needs. Any doubt, allocation failure or exception calls the original once and does not cache.
+
+The setting `Prepare Fonts Once` in `Performance`, default on, applies live. Turning it off drops stored entries and calls the original with no lookup. In Tracy builds, `Prepare font` zones cover every original run that does setup work (a new size object or `bytecode_ready == 0` with `cvt_ready < 0`), with the pixel size from the metrics struct as text; immediate returns are not counted. Plots `Font setups run`, `Font setups reused` and `Font setup differences` are running totals. Every 16th reused setup runs the original in its own `Check font setup` zone without counting it as a run, compares the saved control values, storage, twilight and state against the original result, leaves the original result in place and logs one warning with the first difference. Release builds contain none of this.
+
+**Why it is safe**
+
+- The setup program is a pure function of the font and the size. The same inputs produce the same result, so letters look the same for any text, language and menu, including the first time a scene is seen.
+- Every input read by the setup is in the key. On a match, only the listed regions are restored and `cvt_ready` is set to 0; the rest of the size is untouched.
+- A new size object at a reused address drops old entries for that size pointer first, and its pointers and counts are read only after the original ran, so an old entry can never be matched.
+- Doubt (null or mismatched pointers and counts), allocation failure and exceptions fall back to one original call. The toggle off drops stored entries, skips lookup and calls the original.
+- Limits: the first letter of each font size still pays once, and only 32 entries are kept. The twilight arrays at `+0x170`/`+0x178` are left alone because the original does not reset them and the interpreter does not read them for twilight points.
+
+**When it steps aside**
+
+- Option off: clears stored entries and calls the original directly.
+- `bytecode_ready > 0` or `cvt_ready >= 0`: calls the original and returns without a cache lookup or storing.
+- New size object (`bytecode_ready < 0`): drops entries for that size pointer, calls the original, then stores only if it succeeded and `cvt_ready` is 0.
+- Face, context, setup program, metrics or a region pointer/count is missing or inconsistent, or building the key fails: calls the original once.
+- Original returns an error, or returns 0 with `cvt_ready` not 0: nothing stored.
+- Pattern missing, non-unique, main module `.text` unavailable or detour install fails: one warning/error, nothing installed. Device destroy removes the hook and drops stored entries, keeping the scan target for the next device.
+
+**Measured effect**
+
+- Calculated from the trace breakdown, not yet measured in the game: letters 15.6-19.3 ms per scene -> about 1-1.5 ms; first subtitle tick about -5 ms; first message window about -7 ms (that tick 20.6 -> about 13.6 ms, below 16.6 ms). The rest of a subtitle tick (widgets about 5 ms, layout about 2 ms) stays.
+
+**Code**
+
+- Files: `src/games/fate-extra/font_setup.hpp`; option in `options.hpp`; registration in `addon.cpp`
+- Main functions: `HookPrepareFont`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVA: `0x43F4FF0` (`tt_size_ready_bytecode`)
+- Setting: label `Prepare Fonts Once`, key `PrepareFontsOnce`
 
 ## Addon optimizations
 
