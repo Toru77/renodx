@@ -19,10 +19,10 @@ All RVAs in this document are offsets from the base of the current game executab
 
 - **Game optimizations** each have one toggle in the `Performance` settings section in Tracy builds (`FATE_EXTRA_TRACY`). Each is on by default and hidden when its hooks are not installed. In other builds the section is hidden and every optimization is always on. Turning one off restores the original behaviour live: the original function runs through the detour trampoline, or the original engine setting value is restored. The exception is Large Upload Pool: it only affects pools created later, and it needs a game restart for the full effect.
 - **Addon optimizations** have no toggle. They remove work done by this addon itself and stay on.
-- **Targets**: game functions are found by unique byte patterns in the main module's `.text` section, followed by extra checks: target addresses must be inside `.text`, target functions must start with expected bytes, and call-site displacements must resolve to the expected functions. A mismatch logs one warning, installs nothing for that optimization, and the game runs unmodified. If detour installation throws, an error is logged and the hooks are cleared. Two changes have an optional sub-part: for the render target tidy-up wait and for the cached light spheres, a mismatch in the sub-part logs a warning and installs the main part without that sub-part. The patterns and prefix checks do not validate field offsets. Structure field offsets in all files, the material instance vtable at `module base + 0x5222C40` in `material_updates.hpp`, and the four material instance vtables at `module base + 0x4F15E60`, `+ 0x5221D40`, `+ 0x5222240`, `+ 0x5222740` and the base material vtable at `+ 0x5215278` in `material_copies.hpp`, are fixed values for the current executable. After a game update the offsets must be checked again even if all patterns still match. A wrong vtable value only means that material results are never reused.
+- **Targets**: game functions are found by unique byte patterns in the main module's `.text` section, followed by extra checks: target addresses must be inside `.text`, target functions must start with expected bytes, and call-site displacements must resolve to the expected functions. A mismatch logs one warning, installs nothing for that optimization, and the game runs unmodified. If detour installation throws, an error is logged and the hooks are cleared. Three changes have an optional sub-part: for the render target tidy-up wait and for the cached light spheres, a mismatch in the sub-part logs a warning and installs the main part without that sub-part; for Parallel Material Updates a mismatch in its pattern or operand checks logs a warning and keeps Fast Material Updates working without the parallel part. The patterns and prefix checks do not validate field offsets. Structure field offsets in all files, the material instance vtable at `module base + 0x5222C40` in `material_updates.hpp`, the material update globals and call operands in `material_updates.hpp`, and the four material instance vtables at `module base + 0x4F15E60`, `+ 0x5221D40`, `+ 0x5222240`, `+ 0x5222740` and the base material vtable at `+ 0x5215278` in `material_copies.hpp`, are fixed values for the current executable. After a game update the offsets must be checked again even if all patterns still match. A wrong vtable value only means that material results are never reused.
 - **Lifetime**: the scan runs once per process. Detour hooks are installed at `init_device` and removed at `destroy_device`. ReShade event handlers are registered at addon attach and unregistered at detach. Targets are kept across device recreation.
 - **Scope**: only files in `src/games/fate-extra/` are changed. Shared `src/utils` and `src/mods` code is not changed. The separate `renodx-ue-extended` addon is not changed, hooked or patched, and its behaviour must stay the same.
-- **Measurement**: profiling plots, zones, messages and frame pictures exist only in builds with `FATE_EXTRA_TRACY` defined. Release builds contain none of them. The Tracy build also records script functions, component and actor updates, the game tick, the camera, map parts and map switches, lighting rebuilds, render scene and distance field updates, GPU passes and per-frame draw, dispatch and copy counts, the capture environment and settings changes, and a 480x272 SDR picture of each presented frame 8 frames later. Names, counts, positions, paths and pictures only; no game behaviour change.
+- **Measurement**: profiling plots, zones, messages and frame pictures exist only in builds with `FATE_EXTRA_TRACY` defined. Release builds contain none of them. The Tracy build also records script functions, component and actor updates, the game tick, the camera, map parts and map switches, lighting rebuilds, render scene and distance field updates, parallel material value evaluation, GPU passes and per-frame draw, dispatch and copy counts, the capture environment and settings changes, and a 480x272 SDR picture of each presented frame 8 frames later. Names, counts, positions, paths and pictures only; no game behaviour change.
 - **Logs**: logs report failures only. In Tracy builds, normal-operation lines for slow loading, early loaded files and textures, and the early-load limits are kept.
 
 ## Summary
@@ -33,6 +33,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Skip Render Target Wait | Game | Render thread | Skip Render Target Wait, `SkipRenderTargetWait` | Yes | `render_target_wait.hpp` |
 | Fast Light Interactions | Game | Task pool (light job) and render thread wait | Fast Light Interactions, `FastLightInteractions` | Yes | `light_interactions.hpp` |
 | Fast Material Updates | Game | Render thread and worker threads | Fast Material Updates, `FastMaterialUpdates` | Yes | `material_updates.hpp` |
+| Parallel Material Updates | Game | Render thread and task threads (material values evaluated on worker threads) | Parallel Material Updates, `ParallelMaterialUpdates` | Yes | `material_updates.hpp` |
 | Fast Material Copies | Game | Game thread | Fast Material Copies, `FastMaterialCopies` | Yes | `material_copies.hpp` |
 | Fast Buffer Updates | Game | RHI thread | Fast Buffer Updates, `FastBufferUpdates` | Yes | `buffer_updates.hpp` |
 | Skip Unchanged Objects | Game | Render thread | Skip Unchanged Objects, `SkipUnchangedObjects` | Yes | `object_updates.hpp` |
@@ -41,6 +42,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Large Upload Pool | Game | RHI thread (through buffer view updates; keeps one empty block) | Large Upload Pool, `LargeUploadPool` | Pool size: new pools only; kept empty block: live | `upload_pool.hpp` |
 | Skip Hidden Skeletons | Game | Render thread and RHI thread (fewer buffer view updates) | Skip Hidden Skeletons, `SkipHiddenSkeletons` | Yes | `skeleton_updates.hpp` |
 | Keep Scene Texture Size | Game | Render thread and RHI thread (no scene texture recreation) | Keep Scene Texture Size, `KeepSceneTextureSize` | Yes | `scene_texture_size.hpp` |
+| Keep Atlas Room | Game | Render thread (no distance field atlas rebuild) | Keep Atlas Room, `KeepAtlasRoom` | Yes; a larger atlas stays until it is rebuilt | `distance_field_atlas.hpp` |
 | Pool Lighting Textures | Game | Render thread | Pool Lighting Textures, `PoolLightingTextures` | Yes; textures created later | `lighting_textures.hpp` |
 | Split Object Setup | Game | Render thread and task threads | Split Object Setup, `SplitObjectSetup` | Yes | `split_object_setup.hpp` |
 | Spread Battle Loading | Game | Game thread and render thread (spreads heavy battle start and area load steps over frames) | Spread Battle Loading, `SpreadBattleLoading` | Yes | `spread_loading.hpp` |
@@ -278,7 +280,7 @@ The `FillUniformBuffer` hook:
 2. Zero `buffer[0, size)`. This is fresh scratch memory and zeroing makes unwritten padding comparable.
 3. If reusing, activate the thread-local replay over the numeric part of the previous bytes and the dirty bitset, call the original `FillUniformBuffer`, and deactivate the replay through a guard that resets it on return. The original still runs the expression evaluation call sites, texture lookups, bookkeeping, and uniform upload; each `EvaluateExpression` call either evaluates a dirty value or returns the previous value. Afterwards, check that the replay was not marked failed, that the call count equals the expected vector plus scalar count, and that `buffer[numeric_size, size)` equals the previous bytes. If any check fails, zero the buffer and call the original once more without replay. If not reusing, call the original once.
 4. Under the lock, store the record with the expression set, shader map and uniform buffer pointer read before the original ran, a copy of the final buffer bytes, and the tick remembered in step 1. The moved vector is reused to avoid an allocation. Changes made while the original ran therefore count as newer than the record. If the expression set, shader map and uniform buffer are unchanged and the record already has dependencies (and virtual texture counts are 0), the dependencies are kept; otherwise they are looked up or built and stored.
-5. In Tracy builds only, every 16th reused fill also runs the original without replay into a thread-local zeroed 16-byte-aligned buffer of the same size and compares all bytes. On a difference it counts a mismatch, copies the correct bytes into the buffer and logs at most 10 times per session the expression index, whether it is a vector, and the pending parameter name indices. Tracy plots `Material fills`, `Material fills reused`, `Material values evaluated`, `Material values copied` and the running `Material reuse mismatches`, reset each frame (mismatches are not reset).
+5. In Tracy builds only, every 16th reused fill, and every 16th fill that used worker results from Parallel Material Updates, also runs the original without replay into a thread-local zeroed 16-byte-aligned buffer of the same size and compares all bytes. On a difference it counts a mismatch, copies the correct bytes into the buffer and logs at most 10 times per session the expression index, whether it is a vector, and the pending parameter name indices. Tracy plots `Material fills`, `Material fills reused`, `Material values evaluated`, `Material values copied`, `Material values parallel` and the running `Material reuse mismatches`, reset each frame (mismatches are not reset).
 
 **Why it is safe**
 
@@ -308,9 +310,104 @@ The `FillUniformBuffer` hook:
 **Code**
 
 - File: `src/games/fate-extra/material_updates.hpp`
-- Main functions: `BuildDependencies`, `FindOrBuildDependencies`, `HookSetScalar`, `HookSetVector`, `HookInvalidate`, `HookFillUniformBuffer`, `HookEvaluateExpression`, `OnInitDevice`, `OnDestroyDevice`
-- Target RVAs: `0x3734FD0` (`FillUniformBuffer`), `0x3732140` (`EvaluateExpression`); material instance vtable offset `0x5222C40` from the module base. The RVAs of the other three hooked functions were not recorded in the design notes; they are found by unique patterns.
+- Main functions: `BuildDependencies`, `FindOrBuildDependencies`, `DecideFillLocked`, `HookSetScalar`, `HookSetVector`, `HookInvalidate`, `HookFillUniformBuffer`, `HookEvaluateExpression`, `HookUpdateDeferred`, `EvaluatePreparedFill`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `0x3734FD0` (`FillUniformBuffer`), `0x3732140` (`EvaluateExpression`), `0x3724180` (`UpdateDeferredCachedUniformExpressions`); material instance vtable offset `0x5222C40` from the module base. The RVAs of the other three hooked functions were not recorded in the design notes; they are found by unique patterns.
 - Setting: label `Fast Material Updates`, key `FastMaterialUpdates`
+
+### Parallel Material Updates
+
+**What the game does**
+
+At a battle start the render thread spent 12.0 ms in `UpdateDeferredCachedUniformExpressions` in the fate44 frame (3.588-3.629 s), 8.6 ms of it in `EvaluateExpression` (3.2 ms scalar and 2.5 ms vector name search). That frame had 458 fills, 378 of them full, about 230 values each and about 87,000 values. Normal frames have 25-31 fills. The same work was the main part of 8.7-17 ms render-thread time in 9 of 11 cutscene camera-cut frames.
+
+Each value is a small program without jumps that reads the expression set and the proxy's parameter arrays and writes one result. The values are independent, and the render thread waits in this function, so the inputs do not change while it runs.
+
+**What we do**
+
+`material_updates.hpp` hooks `UpdateDeferredCachedUniformExpressions` and evaluates the pure numeric values on the engine's own worker threads before the original function runs. The original function still runs and still does all resource, texture and uniform-buffer work.
+
+When both Fast Material Updates and Parallel Material Updates are on, `HookUpdateDeferred` runs the steps below. If the allocation bit count is 0, it calls only the original before any Tracy zone or preparation. The Tracy zone `Update materials` covers the whole function when work is prepared, with text `<fills> materials, <values> values`; the inner zone `Evaluate materials in parallel` covers only the `ParallelFor` call.
+
+1. Computes `(1 << level) | extra` from the feature level global and the extra feature-level mask. If the mask does not have exactly one bit, it calls only the original.
+2. Iterates the set bits of the sparse set's allocation bits (the heap allocation bits pointer when non-null, otherwise the inline allocation bits; bit count at the operand). Each element is 16 bytes and its first qword is the proxy pointer. For each proxy it calls `proxy->vtable[0x40](proxy, level)` outside the records lock, then reads `shader_map = [material + 0x28]`, `expression_set = [shader_map + 0x28] + 0x70`, `size = int32 [expression_set + 0xE0]` and `cache = proxy + 0x10`. Null material/shader map/expression set, a malformed size, and sets with nonzero counts at `+0x88` or `+0xC8` are skipped.
+3. Under the records lock, calls `DecideFillLocked`, the shared decision function used by both this hook and `HookFillUniformBuffer`. It is the same reuse decision as before, with the shader map and uniform buffer passed in because the engine writes the new shader map to `cache + 0x50` only just before the fill. It resolves or builds the expression dependencies there as well. A fill that cannot reuse gets all expressions marked to evaluate. Expressions in the `always` bitset are never evaluated on a worker because they can read textures and stay on the render thread. The decision takes and clears the proxy's pending parameters, so a prepared fill's dependencies are passed to the record store later and the source comparison is not done twice.
+4. Counts the non-`always` dirty values to evaluate on workers. Below 2048 values the workers are skipped; the prepared decisions are still consumed by the fills.
+5. Otherwise calls the engine's `ParallelFor` once with the prepared fills as indices. Each worker callback starts from the previous bytes for a reuse or zeroes, calls the original `evaluate_expression` trampoline for each selected value into a zeroed 16-byte-aligned `float[4]`, and stores 16 bytes for a vector or 4 bytes for a scalar. The data reader is `{begin, end, names, name_count}` with the value's program range and the names pointer/count from `expression_set + 0xA0 / +0xA8`. The stack argument is a 16-byte-aligned `thread_local` 0x410-byte object (0x400 inline storage, heap pointer at `+0x400`, count at `+0x408`, capacity `0x40` at `+0x40C`), so a heap block it grows is reused and never freed by us. The context argument is the 24-byte engine context: proxy at `+0`, material at `+8`, zero byte at `+0x10`. Worker threads open no Tracy zones.
+6. Calls the original. `HookFillUniformBuffer` finds its prepared fill by cache pointer and uses it only when expression set, proxy, shader map, uniform buffer and size all match, consuming it once. The search starts at the entry after the last consumed one and moves forward only, matching the original's set order. It then replays with the prepared bytes where only values not evaluated on workers are dirty; the padding check against previous bytes applies only to a reuse. After the original returns, all prepared fills are dropped. A prepared fill that was not consumed has its cache record bytes cleared and last fill tick zeroed, so its already-taken pending changes cannot later reuse a stale record.
+
+Prepared storage is owned by the render thread in flat reusable arrays: one array of fill descriptors, one byte array and one bit array. There is no allocation per material in the prepared path. The virtual material call happens outside the records lock and the records lock is never held while running game code.
+
+With Fast Material Updates off or Parallel Material Updates off, the hook calls only the original. If any parallel pattern or operand check fails, one warning is logged and the existing Fast Material Updates hooks install and work without this part.
+
+**Why it is safe**
+
+- Only pure numeric expression evaluation moves to workers. The original `FillUniformBuffer` still runs for each fill: texture lookups, uniform upload, padding and all bookkeeping are unchanged.
+- Workers evaluate the same expression programs with the engine's own `EvaluateExpression` and the data reader, stack and context layouts the engine uses. They never evaluate `always` expressions, which can read textures. Results are stored in the same numeric layout as the normal buffer.
+- The dirty bitset is the same as before for reuse; for a fill that cannot reuse, every expression is dirty, then worker-evaluated bits are cleared. Values that remain dirty are evaluated by the original on the render thread during replay.
+- The replay path, fallback to zeroing and running the original once more, call-count check and Tracy full comparison are the same as Fast Material Updates; the full comparison now also covers fills that used worker results.
+- Prepared fills are matched by cache, expression set, proxy, shader map, uniform buffer and size and consumed once. A prepared fill that the original never consumes leaves its cache record unable to reuse, because its pending changes were already taken.
+- Patterns and operands are checked before installing: the hook pattern, the `ParallelFor` pattern, every operand opcode and resolved target RVA (`0x5D32178`, `0x5D32160`, `0x5D32170`, `0x5D32150`, `0x5D0448C`, `0x6188ECC`, `0x370FB80`), and that `EvaluateUniformExpressions + 0x2F7` calls our `FillUniformBuffer`. A mismatch logs one warning and leaves Fast Material Updates working.
+
+**When it steps aside**
+
+- Fast Material Updates off or Parallel Material Updates off: calls only the original.
+- Parallel pattern or operand check fails: one warning, no parallel hook installed, Fast Material Updates still works.
+- Mask has not exactly one bit, level out of range, or no sparse set elements: calls only the original.
+- Null proxy/material/shader map/expression set, skipped virtual-texture set, non-positive size, or invalid expression metadata: that fill is not prepared or falls back to the original path.
+- Fewer than 2048 worker values: workers are skipped; prepared reuse decisions are still used.
+- Prepared fill does not match or is not consumed: normal fill path or record marked unable to reuse.
+- Replay fails, consumes the wrong number of calls, or padding differs on a reuse: zero the buffer and call the original without replay.
+- `destroy_device`: hooks are removed, `parallel_available` is cleared, and records are cleared because parameter changes while hooks were absent were not recorded.
+
+**Measured effect**
+
+- Not measured yet. Baseline: fate44 battle entry 12.0 ms in `UpdateDeferredCachedUniformExpressions`, about 87,000 values in 458 fills; 8.7-17 ms render-thread time in 9 of 11 cutscene cut frames.
+- Expected in Tracy: zone `Update materials` with text `<fills> materials, <values> values`, inner zone `Evaluate materials in parallel` around the `ParallelFor` call, plot `Material values parallel`; `Material reuse mismatches` must stay 0.
+
+**Code**
+
+- File: `src/games/fate-extra/material_updates.hpp`
+- Main functions: `DecideFillLocked`, `EvaluatePreparedFill`, `HookFillUniformBuffer`, `HookUpdateDeferred`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `0x3724180` (`UpdateDeferredCachedUniformExpressions`, hooked), `0x370FB80` (`EvaluateUniformExpressions`, operand and `+0x2F7` call check), `0xA5C340` (`ParallelFor`, called only, not hooked), `0x3734FD0` (`FillUniformBuffer`), `0x3732140` (`EvaluateExpression`); operand globals `0x5D32178`, `0x5D32160`, `0x5D32170`, `0x5D32150`, `0x5D0448C`, `0x6188ECC`
+- Setting: label `Parallel Material Updates`, key `ParallelMaterialUpdates`
+
+### Keep Atlas Room
+
+**What the game does**
+
+The global distance field is built from the distance field atlas when the view flag `bUsesGlobalDistanceField` (view `+0x5DAC`, bit `0x80`) is set; the flag is written at `0x25FC6A3` from the materials of visible objects. At the first battle end after a launch, `UpdateAllocations` makes a new 512x512x192 atlas texture (3.0 ms), a 96 MB upload buffer (15.4 ms, which Windows clears) and copies all meshes again (the rest of 32.6 ms). The texture freed right after is also 96 MB, so the contents did not really outgrow the texture. The engine adds new meshes into the gaps; when that needs more layers than the texture has, it empties the layout, sorts everything and packs it again, which gives the same size. That last part is inferred from memory numbers and the code, not recorded directly; the Tracy message settles it.
+
+**What we do**
+
+`distance_field_atlas.hpp` hooks `UpdateAllocations` (`0x35C3630`) and the D3D12 create-3D-texture function (`0x21E0020`). The first hook sets a `thread_local` atlas pointer around the original call. The second hook, when that atlas pointer is set and Keep Atlas Room is on, passes `size_z + 64` layers instead of `size_z`, capped at the layout's largest depth (a `uint16` at `+0x12` of `[atlas + 0xB0]`, or of `atlas + 0x38` when that pointer is null) and never less than `size_z`. Otherwise all arguments pass through unchanged.
+
+The engine already supports a texture larger than its contents (`r.DistanceFields.ForceMaxAtlasSize`, `0x35C4113`). It takes the upload region from the layout size (`atlas + 0x28`, `+0x2C`, `+0x30`) and compares the layout with the texture's own size (`texture + 0x80`, `+0x84`, `+0x88`) to decide whether to remake it. Cost: 64 layers of 512x512 at 2 bytes = 32 MB video memory.
+
+**Why it is safe**
+
+- With the option off, the create hook passes every argument unchanged.
+- The larger depth is only applied to the atlas texture created while `UpdateAllocations` is running, is capped by the layout's largest depth, and is never smaller than the requested size.
+- The engine's own comparison uses the texture's own size, and its upload region uses the layout size, so the spare layers are not uploaded or filled.
+- If either pattern is missing, one warning is logged and the feature is unavailable; no hook is installed.
+
+**When it steps aside**
+
+- Option off: all arguments pass through unchanged.
+- Not inside `UpdateAllocations`: all arguments pass through unchanged.
+- Layout largest depth is not larger than the requested size: passes the requested size.
+- Pattern missing: one warning, feature unavailable.
+- Non-D3D12 device or failed detour install: nothing is installed.
+
+**Measured effect**
+
+- Not measured yet. Baseline: first battle end after launch rebuilds a 512x512x192 atlas (3.0 ms texture, 15.4 ms upload buffer, rest of 32.6 ms) and frees a 96 MB texture. Cost: 32 MB video memory.
+
+**Code**
+
+- File: `src/games/fate-extra/distance_field_atlas.hpp`; include and device events in `src/games/fate-extra/addon.cpp`
+- Main functions: `HookUpdateAllocations`, `HookCreateTexture3D`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `0x35C3630` (`UpdateAllocations`, hooked), `0x21E0020` (D3D12 create 3D texture, hooked; evidence `ForceMaxAtlasSize` at `0x35C4113`)
+- Setting: label `Keep Atlas Room`, key `KeepAtlasRoom`
 
 ### Fast Material Copies
 
@@ -2175,7 +2272,8 @@ All Tracy use in this folder includes `tracy_zones.hpp`, never `<tracy/Tracy.hpp
 | `Finish map switch` (type, missing before/after), `Add map part` (name, time limited, visible after, slot), `Hide map actors`, `Show map actors`, `Hide map part` (name, delayed, time limited) and `Create light textures early` (name, brick size) zones | Zone | Map switch cost, map part add/hide/show work and early light texture creation | `map_part_stats.hpp`, `spread_loading.hpp`, `early_light_textures.hpp` |
 | Messages `Map part <name>: state a -> b, target t, visible v, lighting part l, should be visible s, block b, by <source>`, `Map part being added`, `Map part being removed`, `Map part delayed`, `Lighting part moved first`; plots `Map parts visible`, `Map parts missing` | Message, plot | Map part state changes, the part being added or removed, missing parts and delayed parts | `map_part_stats.hpp`, `spread_loading.hpp`, `lighting_part_first.hpp` |
 | `Rebuild lighting` zone, text `<n> updates batched, <k> objects kept, <r> rebuilt, light volumes <before> -> <after>, mixed <0/1>, active <same\|changed>`; messages `Lighting rebuild merged`, `Lighting rebuild not needed`, `Lighting rebuild skipped` and `Light volumes changed during a frame: <a> -> <b> by <frame end\|object update>` | Zone, message | Lighting rebuild cost, kept/rebuilt objects, dropped rebuilds and light volume, active level and data changes | `lighting_updates.hpp` |
-| `Update render scene` (added/removed), `Update distance field atlas` and `Wait for render thread` zones | Zone | Render scene update, distance field atlas update and game wait for the render thread | `scene_stats.hpp` |
+| `Update render scene` (added/removed) and `Wait for render thread` zones | Zone | Render scene update and game wait for the render thread | `scene_stats.hpp` |
+| `Update distance field atlas` zone (only when new meshes are pending) and message `Distance field atlas remade: texture <old> -> <new>, contents before AxBxC, after AxBxC, N new meshes, M existing` (old texture prints as `none` when null) | Zone, message | Distance field atlas update cost, old and new texture size, contents size before and after, and new and existing mesh counts | `distance_field_atlas.hpp` |
 | Message `GPU passes (8 frames ago): <start ms>\|<name>\|<ms>\|<draws>\|<dispatches>;…`; plots `GPU busy ms`, `GPU span ms`, `Draw calls`, `Dispatches`, `Copies` | Message, plot | Which GPU passes ran in time order, their size, duration and draws or dispatches, and per-frame command counts | `profiling.hpp` |
 | 480x272 SDR picture of each presented frame, sent 8 frames later | Picture | What was on screen frame by frame (sRGB, scRGB or HDR10 PQ back buffer converted with soft highlight compression to 203-nit white) | `frame_images.hpp`, `frame_images/frame_image.cs_5_0.hlsl` |
 | Messages `Capture info: game base 0x… addon base 0x… build <date time> output WxH format colorspace`, `Settings: key=value;…` and `Settings changed: key=old->new` | Message | Game and addon base addresses, build time, output size, format and color space, and addon settings at connect and when changed | `profiling.hpp` |
@@ -2269,6 +2367,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Skip Render Target Wait | No dedicated plot; verify no wait left under `TransitionTargetsWritable` or `TickPoolElements` on captures | No flicker, wrong or missing textures. Test A/B standing near NPCs, running, area change, loading, cutscene, menu, resolution change, quit. |
 | Fast Light Interactions | No dedicated plot; Tracy zone time for the light job at `0x25B75B0` | Lights and shadows on characters and objects are correct: no missing or wrong lights. A/B near NPCs, running, area change, loading, cutscene, menu, resolution change, quit. |
 | Fast Material Updates | Tracy plots `Material fills`, `Material fills reused`, `Material values evaluated`, `Material values copied` and `Material reuse mismatches` | Expressions, dissolve and fade, lighting on skin and clothes look the same with toggle on and off. A/B through area changes, menu and cutscene; at camera switches `Material fills reused` should rise and `Material reuse mismatches` must stay 0. |
+| Parallel Material Updates | Tracy zone `Update materials` with text `<fills> materials, <values> values`, inner zone `Evaluate materials in parallel`; plot `Material values parallel`; running total `Material reuse mismatches` | Material updates with the toggle on and off must produce the same image. Test battle starts, cutscene camera cuts, menus, area changes and quit; `Material reuse mismatches` must stay 0. With the option on, the render thread spends less time in `UpdateDeferredCachedUniformExpressions` and worker threads do the value work; with it off, behaviour matches Fast Material Updates alone. |
 | Fast Material Copies | Tracy plots `Material copies`, `Material copies fast` and running total `Material copy mismatches`; zones `Copy material values` and `Check material copy` | Characters, costumes and character changes look the same with toggle on and off; check `Material copy mismatches` stays 0, `Material copies fast` is at least 95% of `Material copies` in the start frame, and `0x370C220` work in the start frame falls from about 25 ms to 10 ms or less with the check excluded. Test cutscene start and end, costume/character change, battle, menu, area change. |
 | Fast Buffer Updates | No dedicated plot; watch view update time on the RHI thread in Tracy | Characters are not exploded or frozen (bone data goes through these views). A/B through NPCs, area changes, menu, cutscene. |
 | Skip Unchanged Objects | No dedicated plot; watch render-thread object updates in Tracy | No motion blur or ghosting on objects that just stopped; cloth moves correctly; shadows and lights update when objects start moving again. A/B standing near NPCs, running, camera turned away, area change, cutscene, menu. |
@@ -2277,6 +2376,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Large Upload Pool | No dedicated plot; existing `CreateResource` zones show 4194304 byte buffers; watch for repeated `buffer 67108864 bytes` creations | Characters look the same; bone data passes through these views. Test NPC area, area change, menu, cutscene. At most a few 64 MB block creations per session and none repeated in a cutscene. Remember the pool size change fully applies after a game restart. |
 | Skip Hidden Skeletons | No dedicated plot; watch skeleton uploads in Tracy | Characters near and far, quick camera turns toward NPCs that were behind, shadows of characters outside the view, cutscene, area change, quit. Expected from the engine code: when a character is drawn again after skipped updates, its motion vectors can lack the animation part for one frame. |
 | Keep Scene Texture Size | Existing `CreateResource` zones and Hitch messages show the result | Portraits appear and disappear several times with the toggle on, then off/on, resolution and upscaler quality change, frame generation, cutscene, area change, menu, quit. Expected: no `CreateResource` burst after the first portrait. The first portrait of a session still stutters once, and so does a later larger size; textures stay large after lowering the render scale or resolution until the option is turned off or the game restarts; turning it off live causes one more resize. |
+| Keep Atlas Room | Tracy zone `Update distance field atlas` (only when new meshes are pending); message `Distance field atlas remade: texture <old> -> <new>, contents before AxBxC, after AxBxC, N new meshes, M existing`; existing `CreateResource` zones show the larger texture | Enter a battle, finish it, return to the map, then a second battle with the toggle on and off. Expected with the toggle on: the atlas texture has 64 spare layers (32 MB more video memory), the first battle-end rebuild does not happen or is recorded once with the larger texture, and distance field shadows look the same. Toggle off: atlas creations and arguments pass through unchanged. |
 | Pool Lighting Textures | No dedicated plot; watch render-thread texture creation in Tracy | Lighting on characters looks the same with the toggle on and off after reloading the area. Test one tutorial pop-up, two battles including the way back to the map, an area change, and quit. Expected: about 64 textures pooled at battle start. Limits: helps only when a map with this lighting loads; portraits and render targets are not affected. |
 | Split Object Setup | Tracy zone `Set up objects` with text `<count> objects, <groups> groups` | Objects and characters appear correctly in battles, area changes, cutscenes and menus; no crash; Tracy shows more groups at battle start with the toggle on. A/B the toggle. |
 | Spread Battle Loading | Tracy zones `Capture sky` and `Hide map part` with text; Tracy messages `Sky capture delayed` and `Map part delayed` | Battles (camera, characters, lighting, map), return, area changes, loading a save, toggle off and on, capture. Check the zones and messages; fate27: the 73.3 ms frame became 46, 24 and 16 ms. Hiding a map part and a sky light capture can happen up to a few frames later. |

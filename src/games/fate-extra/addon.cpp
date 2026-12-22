@@ -24,6 +24,7 @@
 #include "./check_reflections.hpp"
 #include "./delay_battle_start.hpp"
 #include "./descriptor_tracking.hpp"
+#include "./distance_field_atlas.hpp"
 #include "./early_files.hpp"
 #include "./early_light_textures.hpp"
 #include "./early_menus.hpp"
@@ -214,6 +215,18 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return fate_extra::material_updates::state.installed; },
     },
     new renodx::utils::settings::Setting{
+        .key = "ParallelMaterialUpdates",
+        .binding = &options::parallel_material_updates,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Parallel Material Updates",
+        .section = "Performance",
+        .tooltip = "Evaluates material values on several CPU cores, which shortens the stutter when materials change, such as at a battle start or a cutscene camera cut.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::material_updates::state.parallel_available; },
+    },
+    new renodx::utils::settings::Setting{
         .key = "FastMaterialCopies",
         .binding = &options::fast_material_copies,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
@@ -314,6 +327,18 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Creates a new map's lighting textures in the game's own texture pool, which shortens the stutter when a battle or area loads.",
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::lighting_textures::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "KeepAtlasRoom",
+        .binding = &options::keep_atlas_room,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Keep Atlas Room",
+        .section = "Performance",
+        .tooltip = "Keeps spare room in the distance field atlas, which avoids rebuilding it when it fills up. Uses 32 MB more video memory.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::distance_field_atlas::state.installed; },
     },
     new renodx::utils::settings::Setting{
         .key = "SplitObjectSetup",
@@ -817,6 +842,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::bone_upload::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::light_interactions::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::lighting_textures::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::distance_field_atlas::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::split_object_setup::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::check_reflections::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::keep_screen_textures::OnInitDevice);
@@ -875,6 +901,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::bone_upload::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::light_interactions::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::lighting_textures::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::distance_field_atlas::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::split_object_setup::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::check_reflections::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::keep_screen_textures::OnDestroyDevice);
@@ -905,6 +932,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::bone_upload::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::light_interactions::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lighting_textures::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::distance_field_atlas::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::split_object_setup::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::check_reflections::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::keep_screen_textures::OnInitDevice);
@@ -963,6 +991,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::bone_upload::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::light_interactions::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::lighting_textures::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::distance_field_atlas::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::split_object_setup::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::check_reflections::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::keep_screen_textures::OnDestroyDevice);
