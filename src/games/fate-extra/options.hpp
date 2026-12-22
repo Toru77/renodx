@@ -42,6 +42,7 @@ inline float large_upload_pool = 1.f;
 inline float skip_hidden_skeletons = 1.f;
 inline float keep_scene_texture_size = 1.f;
 inline float keep_atlas_room = 1.f;
+inline float size_object_list_once = 1.f;
 inline float pool_lighting_textures = 1.f;
 inline float split_object_setup = 1.f;
 inline float spread_loading = 1.f;

@@ -43,6 +43,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Skip Hidden Skeletons | Game | Render thread and RHI thread (fewer buffer view updates) | Skip Hidden Skeletons, `SkipHiddenSkeletons` | Yes | `skeleton_updates.hpp` |
 | Keep Scene Texture Size | Game | Render thread and RHI thread (no scene texture recreation) | Keep Scene Texture Size, `KeepSceneTextureSize` | Yes | `scene_texture_size.hpp` |
 | Keep Atlas Room | Game | Render thread (no distance field atlas rebuild) | Keep Atlas Room, `KeepAtlasRoom` | Yes; a larger atlas stays until it is rebuilt | `distance_field_atlas.hpp` |
+| Size Object List Once | Game | Render thread (no repeated growth of the distance field object list) | Size Object List Once, `SizeObjectListOnce` | Yes; capacity only grows | `distance_field_objects.hpp` |
 | Pool Lighting Textures | Game | Render thread | Pool Lighting Textures, `PoolLightingTextures` | Yes; textures created later | `lighting_textures.hpp` |
 | Split Object Setup | Game | Render thread and task threads | Split Object Setup, `SplitObjectSetup` | Yes | `split_object_setup.hpp` |
 | Spread Battle Loading | Game | Game thread and render thread (spreads heavy battle start and area load steps over frames) | Spread Battle Loading, `SpreadBattleLoading` | Yes | `spread_loading.hpp` |
@@ -411,6 +412,45 @@ The engine already supports a texture larger than its contents (`r.DistanceField
 - Main functions: `HookUpdateAllocations`, `HookCreateTexture3D`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: `0x35C3630` (`UpdateAllocations`, hooked), `0x21E0020` (D3D12 create 3D texture, hooked; evidence `ForceMaxAtlasSize` at `0x35C4113`)
 - Setting: label `Keep Atlas Room`, key `KeepAtlasRoom`
+
+### Size Object List Once
+
+**What the game does**
+
+At a battle end, `0x2278E70` fills the distance field upload arrays. In fate47 it took 6.0 ms, and 2.7-3.1 ms of that was only growing the data array (copying and page faults of new memory). `0x228DC20` reserves one entry per object, but an instanced mesh writes one entry per instance, so the array grows in steps of 3/8.
+
+**What we do**
+
+`distance_field_objects.hpp` hooks `0x2278E70` on the render thread with the signature `bool(bool is_add, void* command_list, uint8_t* scene, uint8_t* object, int32_t original_count, const void* inverse_size, bool prepare, void* transforms, UploadArray* indices, UploadArray* data)`, where `UploadArray` is `{void* data; int32_t count; int32_t capacity;}` (16 bytes). `scene_data` is `[scene + 8]`; the pending adds are at `scene_data + 0x2360` (pointer) and `scene_data + 0x2368` (int32 count), and the pending updates are `int32 [scene_data + 0x2388] - int32 [scene_data + 0x23B4]`.
+
+When the option is on, `is_add` is true, the pending adds count is above 0 and `adds[0] == object` (the first call of the add loop, so the sum is made once per update), it counts the instances. For each add, proxy = `[object + 8]`; if `[[proxy] + 0x88]` is the instanced mesh get instances function (`0x3670120`), render data = `[proxy + 0x788]`, buffer = `[render data + 0x28]`, n = `int32 [buffer + 0x40]`, otherwise 1; null pointers or n < 1 count as 1. The sum is in int64. Pending updates add 1 each. The wanted index capacity is the instance count; the wanted data capacity is instances times entries per object, read at run time from the int32 at `0x6079EB8`. It skips when entries <= 0 or the product exceeds 16M elements. It calls the game's resize function for the data array (`0x891FD0`, 16-byte elements) or the index array (`0x8A4B20`, 4-byte elements) only when the wanted capacity is larger than the current capacity. Then it calls the original with all arguments unchanged and returns its result. Capacity only changes, never contents or count.
+
+In Tracy builds, a `Size object list` zone surrounds the resize with the text `<objects> objects, <instances> instances`.
+
+**Why it is safe**
+
+- The hook changes capacity only, never contents or count, and calls the original with all arguments unchanged. The engine's reserve already uses one entry per object; the hook reserves the extra entries instanced meshes write before the add loop fills the arrays, once per update.
+- The reserve runs only on the first call of the add loop, skips entries <= 0 and products above 16M elements, and only grows capacity. All pattern and operand checks pass before installation: the call opcodes are `0xE8`, the targets are inside `.text`, and the entries address is inside the main module.
+- If a pattern is missing, one warning is logged and the feature is unavailable; no hook is installed.
+
+**When it steps aside**
+
+- Option off, `is_add` false, `scene`, `object`, `indices` or `data` null, scene data or adds pointer null, no pending adds, or not the first call of the add loop (`adds[0] != object`): all arguments pass through unchanged.
+- Entries per object <= 0 or the product exceeds 16M elements: all arguments pass through unchanged.
+- Wanted capacity is not larger than the current capacity: no resize; the original runs unchanged.
+- Pattern or operand check fails: one warning, feature unavailable.
+- Non-D3D12 device or failed detour install: nothing is installed. Device destroy removes the hooks.
+
+**Measured effect**
+
+- Not measured yet. Baseline (fate47, battle end): `0x2278E70` fills the upload arrays in 6.0 ms, 2.7-3.1 ms of it only growing the data array (copying and page faults of new memory).
+
+**Code**
+
+- File: `src/games/fate-extra/distance_field_objects.hpp`; include and device events in `src/games/fate-extra/addon.cpp`
+- Main functions: `HookFillObjectData`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `0x2278E70` (fills the upload arrays, hooked); reserve site in `0x228DC20` (address `0x228DFB5`); entries per object `0x6079EB8`; data array resize `0x891FD0` (called); index array resize `0x8A4B20` (called); instanced mesh get instances `0x3670120` (compared by address)
+- Setting: label `Size Object List Once`, key `SizeObjectListOnce`
 
 ### Fast Material Copies
 
@@ -2325,6 +2365,7 @@ All Tracy use in this folder includes `tracy_zones.hpp`, never `<tracy/Tracy.hpp
 | `Remove hidden objects early` zone, text `<n> objects` | Zone | Cost of taking hidden map objects out of the scene right after the map switch and how many objects were handled | `hidden_objects.hpp` |
 | `Update render scene` (added/removed) and `Wait for render thread` zones | Zone | Render scene update and game wait for the render thread | `scene_stats.hpp` |
 | `Update distance field atlas` zone (only when new meshes are pending) and message `Distance field atlas remade: texture <old> -> <new>, contents before AxBxC, after AxBxC, N new meshes, M existing` (old texture prints as `none` when null) | Zone, message | Distance field atlas update cost, old and new texture size, contents size before and after, and new and existing mesh counts | `distance_field_atlas.hpp` |
+| `Size object list` zone, text `<objects> objects, <instances> instances` | Zone | Distance field object list resize, object and instance counts | `distance_field_objects.hpp` |
 | Message `GPU passes (8 frames ago): <start ms>\|<name>\|<ms>\|<draws>\|<dispatches>;…`; plots `GPU busy ms`, `GPU span ms`, `Draw calls`, `Dispatches`, `Copies` | Message, plot | Which GPU passes ran in time order, their size, duration and draws or dispatches, and per-frame command counts | `profiling.hpp` |
 | 480x272 SDR picture of each presented frame, sent 8 frames later | Picture | What was on screen frame by frame (sRGB, scRGB or HDR10 PQ back buffer converted with soft highlight compression to 203-nit white) | `frame_images.hpp`, `frame_images/frame_image.cs_5_0.hlsl` |
 | Messages `Capture info: game base 0x… addon base 0x… build <date time> output WxH format colorspace`, `Settings: key=value;…` and `Settings changed: key=old->new` | Message | Game and addon base addresses, build time, output size, format and color space, and addon settings at connect and when changed | `profiling.hpp` |
@@ -2428,6 +2469,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Skip Hidden Skeletons | No dedicated plot; watch skeleton uploads in Tracy | Characters near and far, quick camera turns toward NPCs that were behind, shadows of characters outside the view, cutscene, area change, quit. Expected from the engine code: when a character is drawn again after skipped updates, its motion vectors can lack the animation part for one frame. |
 | Keep Scene Texture Size | Existing `CreateResource` zones and Hitch messages show the result | Portraits appear and disappear several times with the toggle on, then off/on, resolution and upscaler quality change, frame generation, cutscene, area change, menu, quit. Expected: no `CreateResource` burst after the first portrait. The first portrait of a session still stutters once, and so does a later larger size; textures stay large after lowering the render scale or resolution until the option is turned off or the game restarts; turning it off live causes one more resize. |
 | Keep Atlas Room | Tracy zone `Update distance field atlas` (only when new meshes are pending); message `Distance field atlas remade: texture <old> -> <new>, contents before AxBxC, after AxBxC, N new meshes, M existing`; existing `CreateResource` zones show the larger texture | Enter a battle, finish it, return to the map, then a second battle with the toggle on and off. Expected with the toggle on: the atlas texture has 64 spare layers (32 MB more video memory), the first battle-end rebuild does not happen or is recorded once with the larger texture, and distance field shadows look the same. Toggle off: atlas creations and arguments pass through unchanged. |
+| Size Object List Once | Tracy zone `Size object list` with text `<objects> objects, <instances> instances`; watch the time at `0x2278E70` | Play through a battle to its end and return to the map, with the toggle on and off. Expected with the toggle on: the distance field object list is sized once at the start of the add loop instead of growing in steps; objects, distance field shadows and effects look the same; capacity only grows, contents and count are unchanged. Toggle off: all arguments pass through unchanged. Baseline (fate47, battle end): `0x2278E70` 6.0 ms, 2.7-3.1 ms of it growing the data array. |
 | Pool Lighting Textures | No dedicated plot; watch render-thread texture creation in Tracy | Lighting on characters looks the same with the toggle on and off after reloading the area. Test one tutorial pop-up, two battles including the way back to the map, an area change, and quit. Expected: about 64 textures pooled at battle start. Limits: helps only when a map with this lighting loads; portraits and render targets are not affected. |
 | Split Object Setup | Tracy zone `Set up objects` with text `<count> objects, <groups> groups` | Objects and characters appear correctly in battles, area changes, cutscenes and menus; no crash; Tracy shows more groups at battle start with the toggle on. A/B the toggle. |
 | Spread Battle Loading | Tracy zones `Capture sky` and `Hide map part` with text; Tracy messages `Sky capture delayed` and `Map part delayed` | Battles (camera, characters, lighting, map), return, area changes, loading a save, toggle off and on, capture. Check the zones and messages; fate27: the 73.3 ms frame became 46, 24 and 16 ms. Hiding a map part and a sky light capture can happen up to a few frames later. |

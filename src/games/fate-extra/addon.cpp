@@ -25,6 +25,7 @@
 #include "./delay_battle_start.hpp"
 #include "./descriptor_tracking.hpp"
 #include "./distance_field_atlas.hpp"
+#include "./distance_field_objects.hpp"
 #include "./early_files.hpp"
 #include "./early_light_textures.hpp"
 #include "./early_menus.hpp"
@@ -340,6 +341,18 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Keeps spare room in the distance field atlas, which avoids rebuilding it when it fills up. Uses 32 MB more video memory.",
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::distance_field_atlas::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "SizeObjectListOnce",
+        .binding = &options::size_object_list_once,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Size Object List Once",
+        .section = "Performance",
+        .tooltip = "Gives the distance field object list its full size at once, instead of growing and copying it many times.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::distance_field_objects::state.installed; },
     },
     new renodx::utils::settings::Setting{
         .key = "SplitObjectSetup",
@@ -856,6 +869,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::light_interactions::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::lighting_textures::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::distance_field_atlas::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::distance_field_objects::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::split_object_setup::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::check_reflections::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::keep_screen_textures::OnInitDevice);
@@ -916,6 +930,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::light_interactions::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::lighting_textures::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::distance_field_atlas::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::distance_field_objects::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::split_object_setup::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::check_reflections::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::keep_screen_textures::OnDestroyDevice);
@@ -948,6 +963,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::light_interactions::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lighting_textures::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::distance_field_atlas::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::distance_field_objects::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::split_object_setup::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::check_reflections::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::keep_screen_textures::OnInitDevice);
@@ -1008,6 +1024,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::light_interactions::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::lighting_textures::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::distance_field_atlas::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::distance_field_objects::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::split_object_setup::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::check_reflections::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::keep_screen_textures::OnDestroyDevice);
