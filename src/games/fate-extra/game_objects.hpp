@@ -146,6 +146,24 @@ inline uint8_t* GetItem(const void* object) {
   return GetItemByIndex(index);
 }
 
+inline bool IsAlive(const void* object, int32_t index, int32_t serial) {
+  if (object == nullptr) return false;
+  uint8_t* const item = GetItemByIndex(index);
+  if (item == nullptr) return false;
+  void* current = nullptr;
+  std::memcpy(&current, item, sizeof(current));
+  if (current != object) return false;
+  const int32_t flags = std::atomic_ref<int32_t>(*reinterpret_cast<int32_t*>(item + 8))
+                            .load(std::memory_order_acquire);
+  if ((static_cast<uint32_t>(flags) & 0x30000000u) != 0u) return false;
+  if (serial != 0) {
+    int32_t stored_serial = 0;
+    std::memcpy(&stored_serial, item + 0x10, sizeof(stored_serial));
+    if (stored_serial != serial) return false;
+  }
+  return true;
+}
+
 inline bool IsUsable(const void* object) {
   uint8_t* const item = GetItem(object);
   if (item == nullptr) return false;

@@ -95,6 +95,7 @@ struct State {
   uint64_t lines_gone = 0u;
   uint64_t split_errors = 0u;
   bool split_error_warned = false;
+  uint8_t slate_tick_type = 0u;
 #endif
 };
 inline State state;
@@ -180,24 +181,6 @@ inline constexpr std::array<uint8_t, 7> APPLY_CONFIG_TEXT_FIELD_BYTES = {
     0x48, 0x8D, 0x95, 0x30, 0x05, 0x00, 0x00,
 };
 
-inline bool IsAlive(const PendingText& entry) {
-  if (entry.widget == nullptr) return false;
-  uint8_t* const item = game_objects::GetItemByIndex(entry.index);
-  if (item == nullptr) return false;
-  void* object = nullptr;
-  std::memcpy(&object, item, sizeof(object));
-  if (object != entry.widget) return false;
-  const int32_t flags = std::atomic_ref<int32_t>(*reinterpret_cast<int32_t*>(item + 8))
-                            .load(std::memory_order_acquire);
-  if ((static_cast<uint32_t>(flags) & 0x30000000u) != 0u) return false;
-  if (entry.serial != 0) {
-    int32_t serial = 0;
-    std::memcpy(&serial, item + 0x10, sizeof(serial));
-    if (serial != entry.serial) return false;
-  }
-  return true;
-}
-
 inline bool IsSubtitleWindow(uint8_t* widget) {
   if (state.subtitles_window_name == 0u) {
     state.subtitles_window_name = game_objects::MakeName(L"WBP_HXCutScene_SubtitlesWindow_C");
@@ -235,7 +218,7 @@ inline PendingText* FindPending(uint8_t* widget) {
   for (std::size_t i = 0u; i < state.pending.size(); ++i) {
     PendingText& entry = state.pending[i];
     if (entry.widget != widget) continue;
-    if (!IsAlive(entry)) {
+    if (!game_objects::IsAlive(entry.widget, entry.index, entry.serial)) {
 #ifdef FATE_EXTRA_TRACY
       ++state.lines_gone;
       TracyPlot("Subtitle lines gone", static_cast<int64_t>(state.lines_gone));
@@ -272,7 +255,7 @@ inline void FlushEntry(PendingText entry) {
     ZoneText(text.data(), text.size());
   }
 #endif
-  if (!IsAlive(entry)) {
+  if (!game_objects::IsAlive(entry.widget, entry.index, entry.serial)) {
 #ifdef FATE_EXTRA_TRACY
     ++state.lines_gone;
     TracyPlot("Subtitle lines gone", static_cast<int64_t>(state.lines_gone));
@@ -281,19 +264,23 @@ inline void FlushEntry(PendingText entry) {
   }
 #ifdef FATE_EXTRA_TRACY
   const bool built_before_layout = std::strcmp(entry.phase, "before layout") == 0;
-#endif
-  if (!IsAlive(entry)) {
-#ifdef FATE_EXTRA_TRACY
-    ++state.lines_gone;
-    TracyPlot("Subtitle lines gone", static_cast<int64_t>(state.lines_gone));
-#endif
-    return;
-  }
-#ifdef FATE_EXTRA_TRACY
   if (built_before_layout) {
     if (IsSubtitleWindow(entry.widget)) {
       ++state.lines_not_split;
       TracyPlot("Subtitle lines not split", static_cast<int64_t>(state.lines_not_split));
+      int32_t rows = 0;
+      uint8_t typing = 0u;
+      uint8_t advance = 0u;
+      float wait = 0.f;
+      std::memcpy(&rows, entry.widget + 0x450, sizeof(rows));
+      std::memcpy(&typing, entry.widget + 0x4EC, sizeof(typing));
+      std::memcpy(&advance, entry.widget + 0x428, sizeof(advance));
+      std::memcpy(&wait, entry.widget + 0x508, sizeof(wait));
+      const std::string message = std::format(
+          "Subtitle line not split | rows {} | typing {} | advance {} | wait {:.3f} | input tick {}",
+          rows, static_cast<int>(typing), static_cast<int>(advance), wait,
+          (state.slate_tick_type & 2u) != 0u ? 1 : 0);
+      TracyMessage(message.data(), message.size());
     }
   } else {
     ++state.lines_split;
@@ -315,7 +302,7 @@ inline void FlushEntry(PendingText entry) {
     state.set_last_line_next_icon_visibility(entry.widget, static_cast<uint8_t>(entry.icon));
   }
 #ifdef FATE_EXTRA_TRACY
-  if (IsAlive(entry) && !built_before_layout) {
+  if (game_objects::IsAlive(entry.widget, entry.index, entry.serial) && !built_before_layout) {
     FString stored = {};
     std::memcpy(&stored, entry.widget + 0x530, sizeof(stored));
     const bool same_text = stored.data != nullptr && stored.num == fstring.num
@@ -380,7 +367,8 @@ inline void AddPending(uint8_t* widget, std::vector<wchar_t> text) {
 }
 
 inline bool CanHold(const PendingText& entry) {
-  if (options::split_subtitle_work == 0.f || !state.split_available || !IsAlive(entry)) {
+  if (options::split_subtitle_work == 0.f || !state.split_available
+      || !game_objects::IsAlive(entry.widget, entry.index, entry.serial)) {
     return false;
   }
   int32_t rows = 0;
@@ -651,11 +639,14 @@ inline void __fastcall HookSlateTick(void* app, uint8_t tick_type) {
   }
   const bool layout_tick = (tick_type & 4u) != 0u;
   const bool nested = state.in_slate_tick;
+#ifdef FATE_EXTRA_TRACY
+  state.slate_tick_type = tick_type;
+#endif
   std::vector<PendingText> entries;
   entries.swap(state.pending);
   for (PendingText& entry : entries) {
-    // A line that waits for a camera cut stays pending through ticks without layout.
-    if (!nested && (layout_tick ? CanHold(entry) : entry.waited)) {
+    // The input tick runs between the game tick and the layout tick, so a line has to survive both.
+    if (!nested && (CanHold(entry) || (!layout_tick && entry.waited))) {
       state.pending.push_back(std::move(entry));
     } else {
 #ifdef FATE_EXTRA_TRACY
@@ -679,18 +670,28 @@ inline void __fastcall HookSlateTick(void* app, uint8_t tick_type) {
   {
     struct SlateTickGuard {
       bool previous = false;
+#ifdef FATE_EXTRA_TRACY
+      uint8_t previous_tick_type = 0u;
+#endif
       ~SlateTickGuard() {
         state.in_slate_tick = previous;
+#ifdef FATE_EXTRA_TRACY
+        state.slate_tick_type = previous_tick_type;
+#endif
       }
     };
+#ifdef FATE_EXTRA_TRACY
+    const SlateTickGuard guard{.previous = state.in_slate_tick, .previous_tick_type = state.slate_tick_type};
+#else
     const SlateTickGuard guard{.previous = state.in_slate_tick};
+#endif
     state.in_slate_tick = true;
     state.slate_tick(app, tick_type);
   }
   if (!layout_tick || nested) return;
 #ifdef FATE_EXTRA_TRACY
   for (PendingText& entry : state.pending) {
-    if (!IsAlive(entry)) continue;
+    if (!game_objects::IsAlive(entry.widget, entry.index, entry.serial)) continue;
     int32_t rows = 0;
     std::memcpy(&rows, entry.widget + 0x450, sizeof(rows));
     if (rows != 0) {
@@ -701,7 +702,8 @@ inline void __fastcall HookSlateTick(void* app, uint8_t tick_type) {
   entries.clear();
   entries.swap(state.pending);
   for (PendingText& entry : entries) {
-    if (!entry.waited && IsAlive(entry) && IsCameraCut(entry.widget)) {
+    if (!entry.waited && game_objects::IsAlive(entry.widget, entry.index, entry.serial)
+        && IsCameraCut(entry.widget)) {
       if (entry.paused) {
         entry.widget[0x4E1] = 0u;
       }
@@ -907,7 +909,7 @@ inline void OnInitDevice(reshade::api::device* device) {
 inline void OnDestroyDevice(reshade::api::device* device) {
   if (device != state.device) return;
   for (PendingText& entry : state.pending) {
-    if (!IsAlive(entry)) continue;
+    if (!game_objects::IsAlive(entry.widget, entry.index, entry.serial)) continue;
     if (entry.paused) {
       entry.widget[0x4E1] = 0u;
       entry.paused = false;
