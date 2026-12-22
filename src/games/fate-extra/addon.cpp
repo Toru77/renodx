@@ -61,6 +61,7 @@
 #include "./frame_generation/dlssg.hpp"
 #include "./frame_generation/fsrfg.hpp"
 #ifdef FATE_EXTRA_TRACY
+#include "./material_rebuild_stats.hpp"
 #include "./profiling.hpp"
 #include "./slow_work_stats.hpp"
 #include "./update_stats.hpp"
@@ -657,6 +658,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::present>(fate_extra::profiling::OnPresent);
       reshade::register_event<reshade::addon_event::finish_present>(fate_extra::profiling::OnFinishPresent);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::material_rebuild_stats::OnInitDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::material_rebuild_stats::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::slow_work_stats::OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::slow_work_stats::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::update_stats::OnInitDevice);
@@ -882,6 +885,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::present>(fate_extra::profiling::OnPresent);
       reshade::unregister_event<reshade::addon_event::finish_present>(fate_extra::profiling::OnFinishPresent);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::profiling::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::material_rebuild_stats::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::material_rebuild_stats::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::slow_work_stats::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::slow_work_stats::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::update_stats::OnInitDevice);

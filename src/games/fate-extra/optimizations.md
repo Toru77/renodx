@@ -22,7 +22,7 @@ All RVAs in this document are offsets from the base of the current game executab
 - **Targets**: game functions are found by unique byte patterns in the main module's `.text` section, followed by extra checks: target addresses must be inside `.text`, target functions must start with expected bytes, and call-site displacements must resolve to the expected functions. A mismatch logs one warning, installs nothing for that optimization, and the game runs unmodified. If detour installation throws, an error is logged and the hooks are cleared. Two changes have an optional sub-part: for the render target tidy-up wait and for the cached light spheres, a mismatch in the sub-part logs a warning and installs the main part without that sub-part. The patterns and prefix checks do not validate field offsets. Structure field offsets in all files, the material instance vtable at `module base + 0x5222C40` in `material_updates.hpp`, and the four material instance vtables at `module base + 0x4F15E60`, `+ 0x5221D40`, `+ 0x5222240`, `+ 0x5222740` and the base material vtable at `+ 0x5215278` in `material_copies.hpp`, are fixed values for the current executable. After a game update the offsets must be checked again even if all patterns still match. A wrong vtable value only means that material results are never reused.
 - **Lifetime**: the scan runs once per process. Detour hooks are installed at `init_device` and removed at `destroy_device`. ReShade event handlers are registered at addon attach and unregistered at detach. Targets are kept across device recreation.
 - **Scope**: only files in `src/games/fate-extra/` are changed. Shared `src/utils` and `src/mods` code is not changed. The separate `renodx-ue-extended` addon is not changed, hooked or patched, and its behaviour must stay the same.
-- **Measurement**: profiling plots, zones and messages exist only in builds with `FATE_EXTRA_TRACY` defined. Release builds contain none of them. The Tracy build also records the game's file loads, loading waits and menu create and show work as zones, labelled only with file or class names.
+- **Measurement**: profiling plots, zones and messages exist only in builds with `FATE_EXTRA_TRACY` defined. Release builds contain none of them. The Tracy build also records the game's file loads, loading waits, menu create and show work, character material rebuilds, character material gathers and background file requests and waits as zones, labelled only with names, counts and paths.
 - **Logs**: logs report failures only. In Tracy builds, normal-operation lines for slow loading, early loaded files and textures, and the early-load limits are kept.
 
 ## Summary
@@ -1723,6 +1723,46 @@ Setting `renodx::utils::state::use_snapshot = true` makes the shared state track
 - Target RVA: none; ReShade/shared state events
 - Toggle: none
 
+## Tracy recording
+
+### Material rebuilds and file requests
+
+**What the game does**
+
+In the first frame of a cutscene, about 40 character material rebuilds run in the manager tick `0x18670A0`, which ticks every toon component in the area, not only the cutscene characters. Each rebuild calls `0x150F480(component, quality)`, which creates a new material instance per material and copies all values. A cutscene wait at `0x151A310` calls `0x39D93F0(handle at component + 0x4C0, 0, true)`, the engine's wait for a background file request, and then rebuilds the materials. The requested files are an array of soft paths at `handle + 0x68` (count at `+0x70`), filled by the engine's `FStreamableManager::RequestAsyncLoad` at `0x39CF330`. `0x151F660(component, in_background)` gathers the character materials and requests their files.
+
+**What we record**
+
+`material_rebuild_stats.hpp` hooks the four functions in Tracy builds only. There is no toggle, and the recording stays in the Tracy build. Release builds contain nothing from the file.
+
+| Zone | Target RVA | Text |
+| --- | --- | --- |
+| `Rebuild character materials` | `0x150F480` | `<owner name> \| <owner class> \| quality <old> -> <new> \| from 0x<caller> \| fade <value> \| hidden <0/1> \| drawn <0/1> \| meshes <n> \| files pending <0/1>` |
+| `Gather character materials` | `0x151F660` | `<owner name> \| in background <0/1> \| files requested <n>` |
+| `Request files` | `0x39CF330` | debug name, file count, then one path per line |
+| `Wait for files` | `0x39D93F0` | file count, then one path per line |
+
+- `Rebuild character materials` reads the values before the original runs: owner at `component + 0xA0`, class at `owner + 0x10`, old quality byte at `component + 0x502`, fade float at `component + 0x508`, mesh count at `component + 0xC0`, files pending from the pointer at `component + 0x4C0`, and hidden from owner byte `+0x58` bit `0x20`. The caller is `_ReturnAddress()` minus the main module base. `drawn` calls the game's own `WasRecentlyRendered(owner, 0.2)` at `0x3387BD0` (only called, not hooked); if its pattern is missing the text shows `drawn ?`.
+- `Gather character materials` reads the owner name before the original, calls the original, then reads the requested file count at `handle + 0x70` (0 when `component + 0x4C0` is null).
+- `Request files` forwards all eight arguments unchanged and returns the original result. It reads the debug name (`FString`: data pointer at `+0`, length with terminator at `+8`) and the files array (`TArray` header: data pointer at `+0`, count at `+8`; each entry is `0x18` bytes with the `FName` at entry `+0`) before the original runs, because the original moves the arrays.
+- `Wait for files` forwards all arguments unchanged and returns the original result. If byte `handle + 0x10` is set (already loaded) or the handle is null, it forwards without a zone. Otherwise it records the array at `handle + 0x68` and count at `handle + 0x70` before the original runs.
+- Text is built only when `TracyIsConnected` and on the game thread; off the game thread or when Tracy is not connected, each hook forwards only. Zone text is cut at 4000 bytes with the full count kept at the start.
+- Each pattern is checked on its own: a missing pattern logs one warning and only that zone is missing. Missing `WasRecentlyRendered` only changes `drawn` to `?`. Patterns use wildcards on RIP displacements, and the RVAs in the table are for checking only.
+
+**Why it is safe**
+
+- Every hook forwards all arguments and the original result unchanged.
+- Pointers are checked before any field is read; null owner, null component, null handle, null array and empty lists produce text without reading invalid memory.
+- `WasRecentlyRendered` only reads. It is called only on the game thread while Tracy is connected, with a non-null owner.
+- The file is entirely inside `#ifdef FATE_EXTRA_TRACY`; the release build includes none of it.
+
+**Code**
+
+- Files: `src/games/fate-extra/material_rebuild_stats.hpp`; include and device events in `src/games/fate-extra/addon.cpp`
+- Main functions: `HookRebuildCharacterMaterials`, `HookGatherCharacterMaterials`, `HookRequestFiles`, `HookWaitForFiles`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: rebuild `0x150F480`, gather `0x151F660`, request files `0x39CF330`, wait for files `0x39D93F0`, `WasRecentlyRendered` `0x3387BD0`
+- Setting: none
+
 ## Picture quality
 
 ### Smooth Portraits
@@ -1799,6 +1839,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Size Scene Textures Early | Tracy zone `Size scene textures early` with text `WxH -> WxH`; existing `CreateResource` zones show the result | Start a fresh session after one portrait was seen, open a portrait, toggle the setting on and off, change resolution and quit. Expected: no `CreateResource` burst on the first portrait of the second session; textures are created at the remembered size from the start. Limits: needs one portrait at that resolution first (learned once, then remembered across sessions); keeps the textures large from the start. |
 | Correct Occlusion Depth | No plot or zone; shader replacement | Ground and objects stay visible in the school entrance scene with Keep Scene Texture Size and Size Scene Textures Early both on. |
 | Build Only Last Text | Tracy zones `Text build` with text `dropped <n> chars <num> text=<first 40 characters>` and `Text box call` | Play through dialogue with novel messages, multi-line and single-line text, typing, next icons, auto mode, skipping dialogue, closing the window, toggle on and off, quit. Expected: the same final text and icon on screen, with fewer rebuilds inside one game tick and no missing or stale text. |
+| Material rebuilds and file requests | Tracy zones `Rebuild character materials`, `Gather character materials`, `Request files` and `Wait for files` with the text above | In game: the start frame of a cutscene shows about 40 `Rebuild character materials` zones with character names; the cutscene wait shows the requested file paths. No game behaviour change expected. |
 | Local descriptor tracking | No dedicated plot; watch translation-worker lock time and RHI waits in Tracy | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot; watch translation-worker time in Tracy | Same image with all upscaling modes; no visual change expected. |
 | Keep buffer views out of resource view tracking | No dedicated plot; watch RHI thread time in Tracy | Same image with DLSS/FSR upscaling and frame generation; no visual change expected. |
