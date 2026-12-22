@@ -70,6 +70,7 @@ struct State {
 #ifdef FATE_EXTRA_TRACY
   uint32_t count = 0u;
   uint32_t rebuilt = 0u;
+  uint32_t not_drawn = 0u;
 #endif
 };
 inline State state;
@@ -296,6 +297,7 @@ inline void RunRebuild(uint8_t* world) {
 #ifdef FATE_EXTRA_TRACY
   state.count = 0u;
   state.rebuilt = 0u;
+  state.not_drawn = 0u;
 #endif
   {
 #ifdef FATE_EXTRA_TRACY
@@ -351,8 +353,9 @@ inline void RunRebuild(uint8_t* world) {
     }
     if (TracyIsConnected) {
       const std::string text = std::format(
-          "{} updates batched, {} objects kept, {} rebuilt, light volumes {} -> {}, mixed {}, active {}",
-          state.count, kept_count, state.rebuilt,
+          "{} updates batched, {} objects kept, {} rebuilt, {} not drawn, "
+          "light volumes {} -> {}, mixed {}, active {}",
+          state.count, kept_count, state.rebuilt, state.not_drawn,
           static_cast<unsigned int>(light_volumes_before),
           static_cast<unsigned int>(light_volumes_after),
           light_volumes_mixed ? 1 : 0,
@@ -486,15 +489,28 @@ inline void __fastcall HookUpdateScene(uint8_t* component, void* scenes) {
 }
 
 inline void __fastcall HookRebuildComponent(uint8_t* component) {
-  if (options::rebuild_only_changed_lighting != 0.f
+  if ((options::remove_hidden_objects_early != 0.f
+       || options::rebuild_only_changed_lighting != 0.f)
       && state.batch_world != nullptr
       && GetCurrentThreadId() == state.thread_id
       && component != nullptr) {
     uint8_t* world = nullptr;
     std::memcpy(&world, component + 0xA8, sizeof(world));
-    if (world == state.batch_world && LightDataUnchanged(component)) {
-      state.kept.push_back(component);
-      return;
+    if (world == state.batch_world) {
+      if (options::remove_hidden_objects_early != 0.f) {
+        uint8_t* proxy = nullptr;
+        std::memcpy(&proxy, component + 0x4D8, sizeof(proxy));
+        if (proxy == nullptr) {
+#ifdef FATE_EXTRA_TRACY
+          ++state.not_drawn;
+#endif
+          return;
+        }
+      }
+      if (options::rebuild_only_changed_lighting != 0.f && LightDataUnchanged(component)) {
+        state.kept.push_back(component);
+        return;
+      }
     }
   }
 #ifdef FATE_EXTRA_TRACY
@@ -671,6 +687,7 @@ inline void OnInitDevice(reshade::api::device* device) {
 #ifdef FATE_EXTRA_TRACY
     state.count = 0u;
     state.rebuilt = 0u;
+    state.not_drawn = 0u;
 #endif
     state.device = nullptr;
     renodx::utils::log::e("fate-extra lighting_updates: hook installation failed: ", error.what());
@@ -708,6 +725,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
 #ifdef FATE_EXTRA_TRACY
   state.count = 0u;
   state.rebuilt = 0u;
+  state.not_drawn = 0u;
 #endif
   state.device = nullptr;
   state.installed = false;

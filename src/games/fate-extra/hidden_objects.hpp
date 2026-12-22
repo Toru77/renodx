@@ -15,7 +15,6 @@
 #include "../../utils/detour.hpp"
 #include "../../utils/log.hpp"
 #include "./lighting_updates.hpp"
-#include "./material_updates.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
 #ifdef FATE_EXTRA_TRACY
@@ -32,7 +31,8 @@ using ApplyRenderChanges = void(__fastcall*)(uint8_t* component);
 struct State {
   HideActorAndVisibleLevel hide_actor_and_visible_level = nullptr;
   ApplyRenderChanges apply_render_changes = nullptr;
-  material_updates::ParallelFor parallel_for = nullptr;
+  const uint8_t* instanced_rebuild_component_code = nullptr;
+  const uint8_t* hierarchical_instanced_rebuild_component_code = nullptr;
   reshade::api::device* device = nullptr;
   bool installed = false;
   std::vector<uint8_t*> components;
@@ -52,15 +52,17 @@ inline constexpr std::array<int, 60> APPLY_RENDER_CHANGES_PATTERN = {
     0x48, 0x8B, 0x83, 0xA8, 0x00, 0x00, 0x00, 0x48, 0x83, 0xB8, 0xA8, 0x01,
 };
 
-inline void __fastcall ApplyRenderChangesParallel(void* context, const int32_t* index) {
-  if (context == nullptr || index == nullptr) return;
-  const auto& components = *static_cast<const std::vector<uint8_t*>*>(context);
-  const int32_t component_index = *index;
-  if (component_index < 0 || static_cast<std::size_t>(component_index) >= components.size()) {
-    return;
-  }
-  state.apply_render_changes(components[static_cast<std::size_t>(component_index)]);
-}
+inline constexpr std::array<int, 50> INSTANCED_REBUILD_COMPONENT_PATTERN = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB6, 0x81, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9,
+    0x24, 0x03, 0x3C, 0x03, 0x75, 0x4D, 0x48, 0x8B, 0x01, 0xFF, 0x90, 0x00, 0x03, 0x00, 0x00, 0x33,
+    0xD2, 0x48, 0x8B, 0xCB, 0xE8, -1, -1, -1, -1, 0xFF, 0x83, 0x24, 0x06, 0x00, 0x00, 0x48, 0x8B, 0xCB,
+};
+
+inline constexpr std::array<int, 44> HIERARCHICAL_INSTANCED_REBUILD_COMPONENT_PATTERN = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x83, 0xB9, 0x00, 0x06, 0x00, 0x00, 0x00, 0x48, 0x8B,
+    0xD9, 0x74, 0x19, 0xE8, -1, -1, -1, -1, 0x41, 0xB0, 0x01, 0x48, 0x8B, 0xCB, 0x41, 0x0F, 0xB6, 0xD0,
+    0x48, 0x83, 0xC4, 0x20, 0x5B, 0xE9, -1, -1, -1, -1,
+};
 
 // The game's end-of-tick pass still visits these components, finds the dirty bit cleared and does
 // nothing; a part shown again in the same tick is marked dirty again. Removing hidden map objects
@@ -88,6 +90,9 @@ inline void __fastcall HookHideActorAndVisibleLevel(uint8_t* subsystem, uint8_t*
 #endif
 
   state.components.clear();
+#ifdef FATE_EXTRA_TRACY
+  std::size_t changed_count = 0u;
+#endif
   for (int32_t actor_index = 0; actor_index < actor_count; ++actor_index) {
     uint8_t* actor = nullptr;
     std::memcpy(&actor, actors + actor_index, sizeof(actor));
@@ -117,35 +122,36 @@ inline void __fastcall HookHideActorAndVisibleLevel(uint8_t* subsystem, uint8_t*
             &component, elements + static_cast<std::size_t>(index) * 0x10u, sizeof(component));
         if (component == nullptr) continue;
         if ((component[0x88] & 0x23u) != 0x23u) continue;
-        if ((component[0x8B] & 0x30u) != 0x10u) continue;
+#ifdef FATE_EXTRA_TRACY
+        ++changed_count;
+#endif
+        if ((component[0x8B] & 0x30u) != 0x20u) continue;
         const uint8_t* vtable = nullptr;
         std::memcpy(&vtable, component, sizeof(vtable));
         if (vtable == nullptr) continue;
         const uint8_t* slot = nullptr;
         std::memcpy(&slot, vtable + 0x540, sizeof(slot));
-        if (slot != lighting_updates::state.rebuild_component_code) continue;
+        if (slot == nullptr
+            || (slot != lighting_updates::state.rebuild_component_code
+                && slot != state.instanced_rebuild_component_code
+                && slot != state.hierarchical_instanced_rebuild_component_code)) {
+          continue;
+        }
         state.components.push_back(component);
       }
     }
   }
 #ifdef FATE_EXTRA_TRACY
   if (TracyIsConnected) {
-    const std::string text = std::format("{} objects", state.components.size());
+    const std::string text =
+        std::format("{} objects of {} changed", state.components.size(), changed_count);
     ZoneText(text.data(), text.size());
   }
 #endif
   if (state.components.empty()) return;
 
-  if (state.parallel_for != nullptr && state.components.size() > 1u) {
-    const material_updates::FunctionRef body = {
-        .call = &ApplyRenderChangesParallel,
-        .context = &state.components,
-    };
-    state.parallel_for(static_cast<int32_t>(state.components.size()), &body, 0u);
-  } else {
-    for (uint8_t* component : state.components) {
-      state.apply_render_changes(component);
-    }
+  for (uint8_t* component : state.components) {
+    state.apply_render_changes(component);
   }
   uint8_t* const first = state.components.front();
   state.components.clear();
@@ -181,11 +187,26 @@ inline void OnInitDevice(reshade::api::device* device) {
         const_cast<uint8_t*>(hide_actor_and_visible_level));
     state.apply_render_changes =
         reinterpret_cast<ApplyRenderChanges>(const_cast<uint8_t*>(apply_render_changes));
-    const uint8_t* const parallel_for = pattern_scan::FindUniquePattern(
-        text.begin, text.size, material_updates::PARALLEL_FOR_PATTERN);
-    if (parallel_for != nullptr) {
-      state.parallel_for = reinterpret_cast<material_updates::ParallelFor>(
-          const_cast<uint8_t*>(parallel_for));
+    const uint8_t* const instanced_rebuild_component =
+        pattern_scan::FindUniquePattern(
+            text.begin, text.size, INSTANCED_REBUILD_COMPONENT_PATTERN);
+    if (instanced_rebuild_component == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra hidden_objects: instanced mesh rebuild pattern was not found; "
+          "instanced mesh components stay with the game's end-of-tick pass.");
+    } else {
+      state.instanced_rebuild_component_code = instanced_rebuild_component;
+    }
+    const uint8_t* const hierarchical_instanced_rebuild_component =
+        pattern_scan::FindUniquePattern(
+            text.begin, text.size, HIERARCHICAL_INSTANCED_REBUILD_COMPONENT_PATTERN);
+    if (hierarchical_instanced_rebuild_component == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra hidden_objects: hierarchical instanced mesh rebuild pattern was not found; "
+          "hierarchical instanced mesh components stay with the game's end-of-tick pass.");
+    } else {
+      state.hierarchical_instanced_rebuild_component_code =
+          hierarchical_instanced_rebuild_component;
     }
   }
 
@@ -201,7 +222,8 @@ inline void OnInitDevice(reshade::api::device* device) {
   } catch (const std::exception& error) {
     state.hide_actor_and_visible_level = nullptr;
     state.apply_render_changes = nullptr;
-    state.parallel_for = nullptr;
+    state.instanced_rebuild_component_code = nullptr;
+    state.hierarchical_instanced_rebuild_component_code = nullptr;
     state.device = nullptr;
     state.components.clear();
     renodx::utils::log::e("fate-extra hidden_objects: hook installation failed: ", error.what());
