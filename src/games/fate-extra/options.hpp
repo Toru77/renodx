@@ -43,6 +43,7 @@ inline float keep_scene_texture_size = 1.f;
 inline float pool_lighting_textures = 1.f;
 inline float split_object_setup = 1.f;
 inline float spread_loading = 1.f;
+inline float add_lighting_part_first = 1.f;
 inline float delay_battle_start = 1.f;
 inline float batch_lighting_updates = 1.f;
 inline float rebuild_only_changed_lighting = 1.f;

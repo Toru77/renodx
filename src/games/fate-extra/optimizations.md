@@ -44,6 +44,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Pool Lighting Textures | Game | Render thread | Pool Lighting Textures, `PoolLightingTextures` | Yes; textures created later | `lighting_textures.hpp` |
 | Split Object Setup | Game | Render thread and task threads | Split Object Setup, `SplitObjectSetup` | Yes | `split_object_setup.hpp` |
 | Spread Battle Loading | Game | Game thread and render thread (spreads heavy battle start and area load steps over frames) | Spread Battle Loading, `SpreadBattleLoading` | Yes | `spread_loading.hpp` |
+| Add Lighting Part First | Game | Game thread and render thread (adds the lighting map part before the other parts, so they are not built twice) | Add Lighting Part First, `AddLightingPartFirst` | Yes | `lighting_part_first.hpp` |
 | Delay Battle Start | Game | Game thread (defers the 8.6 ms battle-start callback by one frame) | Delay Battle Start, `DelayBattleStart` | Yes | `delay_battle_start.hpp` |
 | Batch Lighting Updates | Game | Game thread and render thread (holds a HideMap lighting rebuild until the next rebuild of the same world or the end of the frame, and batches object updates) | Batch Lighting Updates, `BatchLightingUpdates` | Yes | `lighting_updates.hpp` |
 | Rebuild Only Changed Lighting | Game | Game thread and render thread (keeps unchanged objects in place during a batched rebuild) | Rebuild Only Changed Lighting, `RebuildOnlyChangedLighting` | Yes | `lighting_updates.hpp` |
@@ -789,7 +790,7 @@ In Tracy builds, `HookParallelFor` has a `Set up objects` zone with text `<count
 
 **What the game does**
 
-At a battle start or area load, the engine does several heavy steps in one game tick. In the fate26 capture the battle start frame took 73.3 ms: the game started the battle (~17 ms game thread), captured the sky light (~23 ms render thread), showed the battle map (7.5 ms game thread, ~15-20 ms render thread) and drew. The world is hidden behind the "BATTLE START" screen during these steps. The sky capture and the map streaming are work lists that the game retries on the next tick: a time-limited sky capture leaves its list for next time, and a map part that is not visible yet keeps its state so `UpdateLevelStreaming` tries again next tick.
+At a battle start or area load, the engine does several heavy steps in one game tick. In the fate26 capture the battle start frame took 73.3 ms: the game started the battle (~17 ms game thread), captured the sky light (~23 ms render thread), showed the battle map (7.5 ms game thread, ~15-20 ms render thread) and drew. The world is hidden behind the "BATTLE START" screen during these steps. The sky capture and the map streaming are work lists that the game retries on the next tick: a time-limited sky capture leaves its list for next time, and a map part that is still visible keeps its state so `UpdateLevelStreaming` tries again next tick.
 
 **What we do**
 
@@ -798,11 +799,11 @@ At a battle start or area load, the engine does several heavy steps in one game 
 - `WaitForFrame` (`UEngine::UpdateTimeAndHandleMaxTickRate`, RVA `0x3a33120`): calls the original, then stores the thread id and `tick_start = now`, sets `tick_active`, clears `sky_ran` and `sky_waiting`, increments `tick_number` and drops map delay entries not seen for more than 2 ticks. The time is taken after the original returned, so the frame limiter's sleep is not counted as tick time.
 - `CaptureSky` (RVA `0x354ef10`): delays the call (returns without the original) only when the return address is the engine tick call site, a capture list has work (first or second count > 0), the recapture-every-frame variable is 0, the tick is at least 8 ms old and fewer than 3 sky delays have happened. A delay increments the sky delay count and sets `sky_waiting`. Otherwise it remembers both counts, calls the original, resets the sky delay count and sets `sky_ran` when a count went down while work was pending.
 - `UpdateMaps` (`UWorld::UpdateLevelStreaming`, RVA `0x3a89f90`): saves `map_delay_allowed`, sets it to whether the return address is one of the two allowed call sites (engine tick or viewport draw), calls the original and restores the saved value. Nesting works because the old value is restored, and callers that wait for a map, such as `FlushLevelStreaming`, are never delayed.
-- `ShowMap` (`UWorld::AddToWorld`, RVA `0x3a802b0`): delays the call only when map delaying is allowed, the return address is the allowed call site, the level is non-null, bit `0x20` of `level + 0x1F4` is set (not visible yet), `world + 0xD0` is null, `world + 0xD8` is not this level (not already in progress), the tick is heavy or sky work ran or is waiting, and this level was delayed fewer than 4 times. A delay increments the level's count and returns without the original. Otherwise it forgets the level's count and calls the original with `time_limited` unchanged.
+- `HideMap` (`UWorld::RemoveFromWorld`, RVA `0x3a802b0`, called from the map state machine `0x36d6c00` at `0x36d6d5d` for a part that is being hidden; `world + 0xD8` is the part being hidden; bit `0x20` of `level + 0x1F4` is visible): delays the call only when map delaying is allowed, the return address is the allowed call site, the level is non-null, bit `0x20` of `level + 0x1F4` is set (still visible), `world + 0xD0` is null, `world + 0xD8` is not this level (not already in progress), the tick is heavy or sky work ran or is waiting, and this level was delayed fewer than 4 times. A delay increments the level's count and returns without the original. Otherwise it forgets the level's count and calls the original with `time_limited` unchanged.
 
-The `CaptureSky`, `UpdateMaps` and `ShowMap` hooks first check for option off, a different thread or no tick yet and call only the original in those cases; option off also clears the delay state, so a step waiting for a delay simply runs on its next call. Without a stored tick start and matching thread id, including the first call of the process and other threads, only the original runs. Apart from the two delay conditions above, the original is called exactly once with unchanged arguments; if in doubt, it is called.
+The `CaptureSky`, `UpdateMaps` and `HideMap` hooks first check for option off, a different thread or no tick yet and call only the original in those cases; option off also clears the delay state, so a step waiting for a delay simply runs on its next call. Without a stored tick start and matching thread id, including the first call of the process and other threads, only the original runs. Apart from the two delay conditions above, the original is called exactly once with unchanged arguments; if in doubt, it is called.
 
-In Tracy builds, a `Capture sky` zone surrounds the original capture when pending, a `Show map part` zone with text `delayed N, time limited 0/1` surrounds every original `ShowMap` call, and messages `Sky capture delayed` and `Map part delayed` are sent for each delay. These exist only under `FATE_EXTRA_TRACY`.
+In Tracy builds, a `Capture sky` zone surrounds the original capture when pending, a `Hide map part` zone with text `delayed N, time limited 0/1` surrounds every original `HideMap` call, and messages `Sky capture delayed` and `Map part delayed` are sent for each delay. These exist only under `FATE_EXTRA_TRACY`.
 
 **Why it is safe**
 
@@ -810,14 +811,14 @@ In Tracy builds, a `Capture sky` zone surrounds the original capture when pendin
 - Skipping happens only for the exact allowed call sites. Other callers, nested `UpdateMaps` calls and callers that wait for a map keep the original behaviour.
 - Delay limits (3 for the sky capture, 4 for a map part) bound the number of skipped ticks. Map delay entries are dropped after 2 unseen ticks, so a reused level pointer cannot inherit an old count.
 - Option off clears the delay state and runs only the original, so turning it off while a step waits lets the next call run. Without a stored tick start or on another thread, only the original runs.
-- Limits: total work is the same or slightly more; a map or sky light can appear up to a few frames later.
+- Limits: total work is the same or slightly more; a map part can stay visible up to a few frames longer, and a sky light can appear up to a few frames later.
 
 **When it steps aside**
 
 - Option off: clears the delay counters and calls only the original.
 - Not on the game thread that ran `WaitForFrame`, or no tick stored yet: calls only the original.
 - `CaptureSky`: return address not the allowed one, no pending capture work, recapture-every-frame variable not 0, tick under 8 ms, or already 3 sky delays: original runs.
-- `ShowMap`: delaying not allowed, return address not the allowed one, null level, bit `0x20` not set, `world + 0xD0` not null, `world + 0xD8` is this level, tick not heavy and no sky work ran or waits, or level already delayed 4 times: original runs and the level's count is forgotten.
+- `HideMap`: delaying not allowed, return address not the allowed one, null level, bit `0x20` (visible) not set, `world + 0xD0` not null, `world + 0xD8` is this level, tick not heavy and no sky work ran or waits, or level already delayed 4 times: original runs and the level's count is forgotten.
 - Main module `.text` unavailable, any of the eight patterns missing, a call site not targeting its function, or a capture sky check failing: one warning, nothing installed.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy removes all four hooks, resets the runtime state and keeps the targets for the next device.
 
@@ -830,9 +831,61 @@ In Tracy builds, a `Capture sky` zone surrounds the original capture when pendin
 **Code**
 
 - File: `src/games/fate-extra/spread_loading.hpp`
-- Main functions: `HookWaitForFrame`, `HookCaptureSky`, `HookUpdateMaps`, `HookShowMap`, `OnInitDevice`, `OnDestroyDevice`
-- Target RVAs: `WaitForFrame` `0x3a33120`; `CaptureSky` `0x354ef10`; `ShowMap` `0x3a802b0`; `UpdateMaps` `0x3a89f90`; capture sky internal checks at `+0x1F`, `+0x177`, `+0x1AC`; allowed call sites: engine tick to `CaptureSky`, engine tick to `UpdateMaps`, viewport draw to `UpdateMaps`, map state update to `ShowMap`
+- Main functions: `HookWaitForFrame`, `HookCaptureSky`, `HookUpdateMaps`, `HookHideMap`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `WaitForFrame` `0x3a33120`; `CaptureSky` `0x354ef10`; `HideMap` (`UWorld::RemoveFromWorld`) `0x3a802b0`; `UpdateMaps` `0x3a89f90`; capture sky internal checks at `+0x1F`, `+0x177`, `+0x1AC`; allowed call sites: engine tick to `CaptureSky`, engine tick to `UpdateMaps`, viewport draw to `UpdateMaps`, map state update (`0x36d6c00`) to `HideMap`
 - Setting: label `Spread Battle Loading`, key `SpreadBattleLoading`
+
+### Add Lighting Part First
+
+**What the game does**
+
+The baked light data of all map parts is found through the active lighting part: the first level in `world + 0x138` / `world + 0x140` with bit 0 of `level + 0x1F4` set (the lighting part) and bit 5 set (visible); the lookup function is `0x36e3420`. The game adds the lighting part after the big parts, so those parts are built without light data, and `OnLevelAddedToWorld` (`0x25c4690`) then rebuilds everything (`RebuildLighting`, `0x36eb0f0`). At battle entry fate36 had BIG at 3.6244-3.6337 then the lighting part then a 5.9 ms rebuild; fate38 had small, BIG at 3.5654-3.5739 then the lighting part then an 8.7 ms rebuild. The render thread's second build took 11.4 ms in fate36 and 20.4 ms in fate38. At battle end the field parts return over about 45 frames, the lighting part arrives near the end, and the rebuild takes 13.2 ms on the main thread in fate37 (5.6431) and 21.9 ms in fate39 (4.5552, with our counting), plus 20-30 ms on the render thread in one frame.
+
+**What we do**
+
+`lighting_part_first.hpp` finds `AddToWorld` (`UWorld::AddToWorld`, RVA `0x3a6aa20`, `void __fastcall(uint8_t* world, uint8_t* level, const void* transform, bool time_limited)`) by a unique 36-byte pattern and its single caller at `0x36d6ca3` (`E8` at `+0x19` of the 30-byte caller pattern), checks that the call targets `AddToWorld`, and installs one detour.
+
+The hook returns without the original (turning the part away, which is what the engine itself does when another part holds the slot at `world + 0xD0`) only when all of these hold:
+
+1. the option is on, a pass allows turning away, and `world` and `level` are non-null;
+2. bit 0 of `level + 0x1F4` is clear (the part is not itself a lighting part) and `world + 0xD0` is null (nothing is half added);
+3. no level in `world + 0x138` / `world + 0x140` has bits 0 and 5 both set (no active lighting part);
+4. a lighting part is coming: a streaming level `s` in `world + 0x88` / `world + 0x90` has current state byte `s + 0xb8` equal to 4 or 5 and target state byte `s + 0xb9` equal to 3 (loaded and visible), its loaded level `*(s + 0x128)` is non-null and has bit 0 set and bit 5 clear in `level + 0x1F4`;
+5. this part was not turned away before for the same coming lighting part (pointers are only compared).
+
+`spread_loading::HookUpdateMaps` begins a pass on every path, including Spread Battle Loading off and an off-tick. Engine tick and viewport passes leave turned-away parts to their next pass. Every other caller (a flush such as `FlushLevelStreaming` at `0x3a74540`, `0x387d508`, `0x3a12fce`): if at least one part was turned away in the pass, the original `UpdateLevelStreaming` runs once more immediately with turning away disabled, so a flush that ends when the slot is empty still leaves everything added. Nested passes save and restore the previous pass state. Without `spread_loading`'s hook no pass is active and nothing is ever turned away.
+
+The wait memory holds the coming lighting part (`waiting_for`) and a vector of the parts turned away for it. A different coming lighting part clears the list and starts again. Whenever `AddToWorld` runs with the option on and there is an active lighting part or none is coming, the memory is cleared, so the next battle with the same loaded parts works again. Device destroy clears it too. Since each part can be turned away at most once for the same lighting part, nothing waits forever.
+
+In Tracy builds each turned-away part sends the message `Map part waits for lighting part`.
+
+**Why it is safe**
+
+- Returning without the original is the engine's own behaviour when another part holds the world slot. A turned-away part keeps its streaming state, so `UpdateLevelStreaming` retries it in the next pass or in the second call of a flush.
+- The hook turns a part away only while a loaded, visible-target lighting part is coming and no lighting part is active yet, and never turns the same part away twice for that lighting part. The second pass adds the waiting part with the active lighting part present.
+- A flush runs the original again with turning away disabled, so it leaves every part added.
+- Only pointers are compared; no game object is dereferenced beyond the fixed fields. Option off, no active pass, a nested pass state or any failed condition calls the original exactly once.
+
+**When it steps aside**
+
+- Option off, pass not active, turning away not allowed in this pass, null `world` or `level`: calls the original.
+- Level is a lighting part (bit 0 set), the slot `world + 0xD0` is busy, an active lighting part exists (bits 0 and 5 set), no lighting part is coming (no streaming level with current state 4 or 5, target state 3, loaded level with bit 0 set and bit 5 clear), or the part was already turned away for the same coming lighting part: calls the original.
+- Main module `.text` unavailable, either pattern missing, or the call-site check failing: one warning, only Add Lighting Part First unavailable.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook, clears the wait memory and pass state, and keeps pattern targets for the next device.
+
+**Measured effect**
+
+- Not measured yet.
+- Baselines: at battle entry the lighting rebuild costs 5.9 ms (fate36) and 8.7 ms (fate38) on the main thread, with a second render-thread build of 11.4 ms and 20.4 ms. At battle end the rebuild costs 13.2 ms (fate37) and 21.9 ms (fate39) on the main thread plus 20-30 ms on the render thread in one frame.
+- Expected: at entry about 3-5 ms less on the main thread and 8-10 ms less on the render thread (upper estimate). At battle end the gain is uncertain and can be up to the whole 13-22 ms main-thread and 20-30 ms render-thread rebuild frame, but only if the lighting part is loaded before the big field parts begin (load finishes were seen at 5.4447 and 5.5208 in fate37, so probably only part of it is removed).
+- Risk: the lighting part's actors start before the other parts' actors. The order already differs between fate36 and fate38, but scripts depending on it cannot be ruled out from the code.
+
+**Code**
+
+- Files: new `src/games/fate-extra/lighting_part_first.hpp`; pass calls in `spread_loading.hpp`; `options.hpp`, `addon.cpp`
+- Main functions: `HookAddToWorld`, `BeginPass`, `EndPass`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `AddToWorld` `0x3a6aa20`; caller call site `0x36d6ca3`; active lighting lookup `0x36e3420`; world levels `+0x138` / `+0x140`; streaming levels `+0x88` / `+0x90`; streaming state bytes `+0xb8` / `+0xb9`; loaded level `+0x128`; level flags `+0x1F4` bits 0 and 5; world slot `+0xd0`
+- Setting: label `Add Lighting Part First`, key `AddLightingPartFirst`
 
 ### Delay Battle Start
 
@@ -890,7 +943,7 @@ At a battle start, the script calls `HideActorAndVisibleLevel` for the old map a
 
 `RebuildLighting` depends only on the current state of the world, so of several calls in a row only the last one matters. The `StartBattle` hook only increments an atomic `battle_starts` counter and calls the original; the counter is never reset, and Create Textures Early reads it to know when a battle starts.
 
-In the `RebuildLighting` hook, when the option is on and the return address is the HideMap one, the rebuild is held back: if nothing is pending or the same world is pending, `pending_world` is set to the world and the original is not called; the thread that held it is recorded. A replaced rebuild sends the message `Lighting rebuild skipped`. If another world is pending, this world's rebuild runs immediately; a pending world is only ever compared by pointer, never dereferenced. Any other caller (option off or another return address): if the same world is pending it is cleared (message), then `RunRebuild` runs at once. These calls must stay immediate, because `AddToWorld` marks the level's objects visible right after.
+In the `RebuildLighting` hook, when the option is on and the return address is the HideMap one, the rebuild is held back: if nothing is pending or the same world is pending, `pending_world` is set to the world and the original is not called; the thread that held it is recorded. A replaced rebuild sends the message `Lighting rebuild skipped`. If another world is pending, this world's rebuild runs immediately; a pending world is only ever compared by pointer, never dereferenced. Any other caller (option off or another return address): if the same world is pending it is cleared (message), then `RunRebuild` runs at once. These calls must stay immediate, because `AddToWorld` (`0x3a6aa20`) marks the level's objects visible right after.
 
 In the `SendRenderState` hook, when `pending_world` is non-null and equals the world passed in, on the recorded thread, the pending world is cleared, `RunRebuild` rebuilds it, and then the original runs. This also happens when the option was just turned off. Otherwise the hook calls the original only and a pending rebuild stays pending.
 
@@ -1159,7 +1212,7 @@ In Tracy builds, a `Create texture early` zone with text `WxHxD format F, K KB` 
 
 **What the game does**
 
-When the game switches to a new map part, the render thread creates that map's volumetric light textures for the first time (`InitRHI` at `0x388e6c0`). In the fate36 and fate38 captures three map parts did this at the switch, of sizes 1280x130x5, 1075x5x5 and 1280x40x5. After each one the shared brick texture (`Insert` at `0x388f340`) is made again and copied. The render thread spent 9.1 ms (fate36) and 7.5 ms (fate38) on this at the switch. The battle map is attached and loaded while it is still hidden, long before it is shown.
+When the game switches to a new map part, the render thread creates that map's volumetric light textures for the first time (`InitRHI` at `0x388e6c0`). In the fate36 and fate38 captures three map parts did this at the switch, of sizes 1280x130x5, 1075x5x5 and 1280x40x5. After each one the shared brick texture (`Insert` at `0x388f340`) is made again and copied. The render thread spent 9.1 ms (fate36) and 7.5 ms (fate38) on this at the switch. The battle map is attached and loaded while it is still hidden, long before it is shown. The big part's light data (1280x130x5) is created only after the rebuild (3.6523 in fate36, 3.5889 in fate38), so the data is not in the big part's own registry but in the lighting part's registry. `HideMap` clears the lighting bit while waiting, so that bit cannot be used to choose a registry.
 
 **What we do**
 
@@ -1169,12 +1222,11 @@ Every frame, at the end of `spread_loading::HookUpdateMaps` and only for the vie
 
 - null streaming levels and null levels,
 - the persistent level (`world + 0x30`; its add still reads the CPU copy that creating the textures frees),
-- levels with a null volume (`level + 0x148`) or whose byte at `volume + 8` is not 0 (already in the scene),
-- levels with a null registry (`level + 0x1e0`).
+- levels with a null volume (`level + 0x148`) or whose byte at `volume + 8` is not 0 (already in the scene).
 
-It passes a 16-byte aligned copy of the 16-byte guid at `level + 0x1d0` to `FindLightData(registry, guid)`. It skips a null result and skips maps whose `int32` at `data + 8` is not `-1` (already created). For the first remaining map it calls `CreateLater(data)` and stops for this frame. Nothing is stored between frames and no lists are kept. If the render thread is still behind on the next frame, the same data is asked for again and the game ignores a second create.
+A null own registry (`level + 0x1e0`) no longer skips the part. When at least one hidden part exists, the registries of all loaded streaming levels are collected once per call in list order into one vector whose capacity is kept in state (its pointers are not used after the call), skipping null and repeated registries; no heap allocation happens in the usual case. For each hidden part it passes a 16-byte aligned copy of the 16-byte guid at `level + 0x1d0` to `FindLightData(registry, guid)`, first with the part's own registry and then with the collected registries. It skips a null result and continues with the next registry when `int32` at `data + 8` is not `-1` (already created). For the first remaining data it calls `CreateLater(data)` and stops for this frame. Nothing is stored between frames and no game pointers are kept. If the render thread is still behind on the next frame, the same data is asked for again and the game ignores a second create.
 
-In Tracy builds a `Create light textures early` zone surrounds only a real `CreateLater` call, with text `<w>x<h>x<d> bricks` from the `int32` values at `data + 0x7c`, `data + 0x80` and `data + 0x84`. The plot `Hidden maps with light textures` is the number of hidden maps that have their light textures already (`data + 8 != -1`). To count them, Tracy builds walk the whole list but still create only one map per frame.
+In Tracy builds a `Create light textures early` zone surrounds only a real `CreateLater` call, with text `<w>x<h>x<d> bricks` from the `int32` values at `data + 0x7c`, `data + 0x80` and `data + 0x84`. The plot `Hidden maps with light textures` counts hidden parts once when at least one data was found and none of its found data is missing its textures (`data + 8 != -1`). To count them, Tracy builds walk the whole list but still create only one map per frame.
 
 **Why it is safe**
 
@@ -1182,16 +1234,17 @@ In Tracy builds a `Create light textures early` zone surrounds only a real `Crea
 - The battle map is attached before the switch: `0x17bcb00` calls `0x17bcd20` only when `StreamingLevel + 0x128` is set, which is seen before the flush in fate36 and fate38.
 - Unloading a map that was never shown still releases the textures: the registry's `BeginDestroy` (`0x36df090`) calls `ReleaseResources` (`0x36ebc60`), which queues `BeginReleaseResource` (`0x2e939d0`) for every entry and then waits on a fence. The create uses the same queue, so the order holds.
 - Showing the map still works: the brick insert (`0x388f340`) appends at index `INT_MAX` and only rewrites entries after the new one.
+- The big part's light data is stored in the lighting part's registry, so looking the guid up in the part's own registry and in the registries of all loaded streaming levels finds it while the lighting bit is cleared. `HideMap` clears that bit while waiting, so the bit cannot choose a registry.
 - The persistent level is excluded because its add path reads the CPU copy (`0x3876400`) that `InitRHI` frees.
-- No game pointer is stored between frames; the walk reads the current streaming level array every call.
+- No game pointer is stored between frames; the walk reads the current streaming level array every call and the registry vector is only used during the call.
 
 **When it steps aside**
 
 - Option off, feature unavailable, or null world: no work and no call.
-- Null streaming level, null level, persistent level, null volume, byte at `volume + 8` not 0, null registry, `FindLightData` returning null, or `data + 8 != -1`: that map is skipped.
+- Null streaming level, null level, persistent level, null volume, byte at `volume + 8` not 0, no data found in the searched registries (the part's own first, then all loaded streaming levels), or every found data already created (`data + 8 != -1`): that map is skipped.
 - Main module `.text` unavailable, either pattern missing or not unique: one warning, `available` stays false, setting hidden. No detour is installed to remove.
 - Non-D3D12 device: the scan does not run and nothing happens. If Spread Battle Loading is not installed, `HookUpdateMaps` is not installed and the option is hidden.
-- Limits: textures are also created for hidden loaded maps that are never shown (video memory use outside battles is unknown). If a lighting scenario level is active, the game uses another registry and the early textures are only unused. The moved work costs about 2.5 ms of render thread per map part, over the frames while the map waits.
+- Limits: textures are also created for hidden loaded maps that are never shown (video memory use outside battles is unknown). If a lighting scenario level is active, the game uses another registry and the early textures are only unused. The moved work costs about 2.5 ms of render thread per map part, over the frames while the map waits. The registry list is recollected each frame while at least one hidden part exists.
 
 **Measured effect**
 
@@ -2243,7 +2296,8 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Keep Scene Texture Size | Existing `CreateResource` zones and Hitch messages show the result | Portraits appear and disappear several times with the toggle on, then off/on, resolution and upscaler quality change, frame generation, cutscene, area change, menu, quit. Expected: no `CreateResource` burst after the first portrait. The first portrait of a session still stutters once, and so does a later larger size; textures stay large after lowering the render scale or resolution until the option is turned off or the game restarts; turning it off live causes one more resize. |
 | Pool Lighting Textures | No dedicated plot; watch render-thread texture creation in Tracy | Lighting on characters looks the same with the toggle on and off after reloading the area. Test one tutorial pop-up, two battles including the way back to the map, an area change, and quit. Expected: about 64 textures pooled at battle start. Limits: helps only when a map with this lighting loads; portraits and render targets are not affected. |
 | Split Object Setup | Tracy zone `Set up objects` with text `<count> objects, <groups> groups` | Objects and characters appear correctly in battles, area changes, cutscenes and menus; no crash; Tracy shows more groups at battle start with the toggle on. A/B the toggle. |
-| Spread Battle Loading | Tracy zones `Capture sky` and `Show map part` with text; Tracy messages `Sky capture delayed` and `Map part delayed` | Battles (camera, characters, lighting, map), return, area changes, loading a save, toggle off and on, capture. Check the zones and messages; fate27: the 73.3 ms frame became 46, 24 and 16 ms. A map or sky light can appear up to a few frames later. |
+| Spread Battle Loading | Tracy zones `Capture sky` and `Hide map part` with text; Tracy messages `Sky capture delayed` and `Map part delayed` | Battles (camera, characters, lighting, map), return, area changes, loading a save, toggle off and on, capture. Check the zones and messages; fate27: the 73.3 ms frame became 46, 24 and 16 ms. Hiding a map part and a sky light capture can happen up to a few frames later. |
+| Add Lighting Part First | Tracy message `Map part waits for lighting part` | Battle starts, area changes and returns to the map: map parts still appear in time; lighting on both maps and characters looks the same with the toggle on and off; toggle off and on, nested loads, quit. Expected: entry about 3-5 ms less on the main thread and 8-10 ms less on the render thread; the end gain is uncertain and needs the lighting part to be loaded before the big field parts. Risk: the lighting part's actors start before the other parts' actors. |
 | Delay Battle Start | Tracy zone `Finish character load` with text `delayed 0/1`; Tracy message `Battle start delayed` | Several battles, watch the last character at the start, toggle off and on, capture. Expected: the last character can exist for one frame before the battle sets it up. |
 | Batch Lighting Updates | Tracy zone `Rebuild lighting` with text `<n> updates batched, <k> objects kept, <r> rebuilt` (plus `, light volumes changed`); Tracy message `Lighting rebuild skipped` | Battle start and return, lighting and objects of both maps, characters' lighting, toggle off and on, area change, capture. Check the kept and rebuilt counts. |
 | Rebuild Only Changed Lighting | Tracy zone `Rebuild lighting` with text `<n> updates batched, <k> objects kept, <r> rebuilt` (plus `, light volumes changed`); setting hidden when its patterns are unavailable | Battle start and return with Batch Lighting Updates on: lighting on both maps and on characters looks the same with the toggle on and off; kept objects stay in the scene; check kept counts and that no object keeps stale lighting; toggle off and on. Limits: needs Batch Lighting Updates; any changed light data or light volume state rebuilds as before. |
@@ -2251,7 +2305,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Create Battle Characters One By One | Tracy message `Battle character queued` | Battle starts including the first battle, toggle off and on, and return to the map. Expected: characters are created through the game's own queue at 5 ms per tick; all characters appear and animate correctly. No visual change expected. |
 | Restore Field Objects One By One | Tracy zone `Restore field objects` with text `<removed> done, <left> left` | After a battle, return to the map: field objects appear one per frame in the original order and are fully set up; toggle off and on and compare with the game's 2-per-call queue; no missing or wrong objects. Expected: one object per frame instead of up to two. |
 | Create Textures Early | Tracy zone `Create texture early` with text `WxHxD format F, K KB`; Tracy message `Early texture used`; Tracy log lines for the battle set summary and ready fill | One battle to learn, then restart or go back to the map, then a second battle in a capture; battle fog, shadows, reflections; toggle off and on. Limits: the first battle is not helped; about 20 MB more video memory (limit 64 MB); other resolution settings are learned again. |
-| Create Light Textures Early | Tracy zone `Create light textures early` with text `WxHxD bricks`; Tracy plot `Hidden maps with light textures` | Battles and area changes: light textures are created while the map waits hidden, about one map per frame; lighting looks the same with the toggle on and off; toggle off and on, quit. Expect the switch frame to no longer create the map's light textures. Limits unknown: video memory for hidden maps never shown; about 2.5 ms render per map part moved to hidden frames; with a lighting scenario level active the early textures may be unused. |
+| Create Light Textures Early | Tracy zone `Create light textures early` with text `WxHxD bricks`; Tracy plot `Hidden maps with light textures` | Battles and area changes: light textures are created while the map waits hidden, about one map per frame; lighting looks the same with the toggle on and off; toggle off and on, quit. Expect the switch frame to no longer create the map's light textures, including the big part's 1280x130x5 found through the lighting part's registry and the 1075x5x5 in another loaded part's registry. Plot counts hidden parts whose light data was found in any searched registry and already has its textures. Limits unknown: video memory for hidden maps never shown; about 2.5 ms render per map part moved to hidden frames; with a lighting scenario level active the early textures may be unused. |
 | Limit Texture Loading | Tracy message `Texture loading limit lowered: <old> -> 20 (<game thread or render thread>)`; watch unpacking time in Tracy | The game starts normally with no console command; the game's texture loading still works and textures arrive a little later. Largest unpacking in one frame is near 58 ms. Limits: always on; fixed cap 20, values at or below 20 stay; lowered values are restored at device destroy. |
 | Keep Render Textures | Tracy plots `Render texture pool MB` and `Render texture pool limit MB` | Cutscene camera switches with Tracy: after the first switch, no burst of `CreateResource` for the same screen textures, and the pool stays below the raised limit; textures, shadows and reflections look the same; toggle on and off to see the limit restored, and watch it drop back when video memory runs low (below 512 MB free; on again above 1024 MB); test area changes, menu, resolution change, quit. With Test Video Memory 8 GB `Video memory low` stays 0; with 6 GB it becomes 1. Limits: up to 384 MB more video memory; no effect when video memory is low, when the limit is already at or above the wanted value, or before the first `TickPoolElements` call. |
 | Keep Upload Memory | Existing `CreateResource` zones show 4194304 byte buffers | Same capture as Create Textures Early; toggle off and on. Expected: fewer or no new pages at a battle start once the game has loaded textures before; the first heavy load still creates them. |

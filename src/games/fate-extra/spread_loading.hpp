@@ -17,6 +17,7 @@
 #include "../../utils/detour.hpp"
 #include "../../utils/log.hpp"
 #include "./early_light_textures.hpp"
+#include "./lighting_part_first.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
 #ifdef FATE_EXTRA_TRACY
@@ -29,7 +30,7 @@ namespace fate_extra::spread_loading {
 
 using WaitForFrame = void(__fastcall*)(void* engine);
 using CaptureSky = void(__fastcall*)(void* world);
-using ShowMap = void(__fastcall*)(uint8_t* world, uint8_t* level, bool time_limited);
+using HideMap = void(__fastcall*)(uint8_t* world, uint8_t* level, bool time_limited);
 using UpdateMaps = void(__fastcall*)(void* world);
 
 struct LevelDelay {
@@ -41,12 +42,12 @@ struct LevelDelay {
 struct State {
   WaitForFrame wait_for_frame = nullptr;
   CaptureSky capture_sky = nullptr;
-  ShowMap show_map = nullptr;
+  HideMap hide_map = nullptr;
   UpdateMaps update_maps = nullptr;
   const uint8_t* capture_sky_return = nullptr;
   const uint8_t* update_maps_engine_return = nullptr;
   const uint8_t* update_maps_viewport_return = nullptr;
-  const uint8_t* show_map_return = nullptr;
+  const uint8_t* hide_map_return = nullptr;
   int32_t* recapture_every_frame = nullptr;
   int32_t* first_capture_count = nullptr;
   int32_t* second_capture_count = nullptr;
@@ -76,7 +77,7 @@ inline constexpr std::array<int, 38> CAPTURE_SKY_PATTERN = {
     0x84, 0xA8, 0x01, 0x00, 0x00, 0x83, 0x3D, -1, -1, -1, -1, 0x00,
 };
 
-inline constexpr std::array<int, 41> SHOW_MAP_PATTERN = {
+inline constexpr std::array<int, 41> HIDE_MAP_PATTERN = {
     0x40, 0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8, 0x48, 0x81,
     0xEC, 0x08, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05, -1, -1, -1, -1, 0x48, 0x33, 0xC4,
     0x48, 0x89, 0x45, 0xB8, 0x4C, 0x8B, 0xE1, 0x48, 0x89, 0x54, 0x24, 0x38,
@@ -103,7 +104,7 @@ inline constexpr std::array<int, 18> VIEWPORT_DRAW_UPDATE_MAPS_PATTERN = {
     0xE8, -1, -1, -1, -1,
 };
 
-inline constexpr std::array<int, 20> MAP_STATE_UPDATE_SHOW_MAP_PATTERN = {
+inline constexpr std::array<int, 20> MAP_STATE_UPDATE_HIDE_MAP_PATTERN = {
     0x45, 0x33, 0xC0, 0x48, 0x8B, 0x93, 0x28, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x4C,
     0x24, 0x50, 0xE8, -1, -1, -1, -1,
 };
@@ -196,7 +197,15 @@ inline void __fastcall HookUpdateMaps(void* world) {
     state.map_delay_allowed = return_address == state.update_maps_engine_return
                               || return_address == state.update_maps_viewport_return;
   }
+  const auto lighting_pass = lighting_part_first::BeginPass();
   state.update_maps(world);
+  if (return_address != state.update_maps_engine_return
+      && return_address != state.update_maps_viewport_return
+      && lighting_part_first::state.turned_away_in_pass) {
+    lighting_part_first::state.turning_away_allowed = false;
+    state.update_maps(world);
+  }
+  lighting_part_first::EndPass(lighting_pass);
   if (active) {
     state.map_delay_allowed = previous;
   }
@@ -205,7 +214,7 @@ inline void __fastcall HookUpdateMaps(void* world) {
   }
 }
 
-inline void __fastcall HookShowMap(uint8_t* world, uint8_t* level, bool time_limited) {
+inline void __fastcall HookHideMap(uint8_t* world, uint8_t* level, bool time_limited) {
   const uint8_t* const return_address = reinterpret_cast<const uint8_t*>(_ReturnAddress());
 #ifdef FATE_EXTRA_TRACY
   int32_t delays = 0;
@@ -220,7 +229,7 @@ inline void __fastcall HookShowMap(uint8_t* world, uint8_t* level, bool time_lim
     bool delay = false;
     if (level != nullptr
         && state.map_delay_allowed
-        && return_address == state.show_map_return
+        && return_address == state.hide_map_return
         && world != nullptr) {
       uint8_t flags = 0u;
       std::memcpy(&flags, level + 0x1F4, sizeof(flags));
@@ -267,16 +276,16 @@ inline void __fastcall HookShowMap(uint8_t* world, uint8_t* level, bool time_lim
 
 #ifdef FATE_EXTRA_TRACY
   {
-    ZoneScopedN("Show map part");
+    ZoneScopedN("Hide map part");
     if (TracyIsConnected) {
       const std::string text = std::format(
           "delayed {}, time limited {}", delays, (time_limited ? 1 : 0));
       ZoneText(text.data(), text.size());
     }
-    state.show_map(world, level, time_limited);
+    state.hide_map(world, level, time_limited);
   }
 #else
-  state.show_map(world, level, time_limited);
+  state.hide_map(world, level, time_limited);
 #endif
 }
 
@@ -297,8 +306,8 @@ inline void OnInitDevice(reshade::api::device* device) {
         pattern_scan::FindUniquePattern(text.begin, text.size, WAIT_FOR_FRAME_PATTERN);
     const uint8_t* const capture_sky =
         pattern_scan::FindUniquePattern(text.begin, text.size, CAPTURE_SKY_PATTERN);
-    const uint8_t* const show_map =
-        pattern_scan::FindUniquePattern(text.begin, text.size, SHOW_MAP_PATTERN);
+    const uint8_t* const hide_map =
+        pattern_scan::FindUniquePattern(text.begin, text.size, HIDE_MAP_PATTERN);
     const uint8_t* const update_maps =
         pattern_scan::FindUniquePattern(text.begin, text.size, UPDATE_MAPS_PATTERN);
     const uint8_t* const engine_tick_capture_sky = pattern_scan::FindUniquePattern(
@@ -307,16 +316,16 @@ inline void OnInitDevice(reshade::api::device* device) {
         text.begin, text.size, ENGINE_TICK_UPDATE_MAPS_PATTERN);
     const uint8_t* const viewport_draw_update_maps = pattern_scan::FindUniquePattern(
         text.begin, text.size, VIEWPORT_DRAW_UPDATE_MAPS_PATTERN);
-    const uint8_t* const map_state_update_show_map = pattern_scan::FindUniquePattern(
-        text.begin, text.size, MAP_STATE_UPDATE_SHOW_MAP_PATTERN);
+    const uint8_t* const map_state_update_hide_map = pattern_scan::FindUniquePattern(
+        text.begin, text.size, MAP_STATE_UPDATE_HIDE_MAP_PATTERN);
     if (wait_for_frame == nullptr
         || capture_sky == nullptr
-        || show_map == nullptr
+        || hide_map == nullptr
         || update_maps == nullptr
         || engine_tick_capture_sky == nullptr
         || engine_tick_update_maps == nullptr
         || viewport_draw_update_maps == nullptr
-        || map_state_update_show_map == nullptr) {
+        || map_state_update_hide_map == nullptr) {
       renodx::utils::log::w(
           "fate-extra spread_loading: one or more patterns were not found; Spread Battle Loading unavailable.");
       return;
@@ -338,7 +347,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     if (!call_targets(engine_tick_capture_sky, 0x10u, capture_sky)
         || !call_targets(engine_tick_update_maps, 0x10u, update_maps)
         || !call_targets(viewport_draw_update_maps, 0x0Du, update_maps)
-        || !call_targets(map_state_update_show_map, 0x0Fu, show_map)) {
+        || !call_targets(map_state_update_hide_map, 0x0Fu, hide_map)) {
       renodx::utils::log::w(
           "fate-extra spread_loading: call site checks do not match; Spread Battle Loading unavailable.");
       return;
@@ -369,12 +378,12 @@ inline void OnInitDevice(reshade::api::device* device) {
 
     state.wait_for_frame = reinterpret_cast<WaitForFrame>(const_cast<uint8_t*>(wait_for_frame));
     state.capture_sky = reinterpret_cast<CaptureSky>(const_cast<uint8_t*>(capture_sky));
-    state.show_map = reinterpret_cast<ShowMap>(const_cast<uint8_t*>(show_map));
+    state.hide_map = reinterpret_cast<HideMap>(const_cast<uint8_t*>(hide_map));
     state.update_maps = reinterpret_cast<UpdateMaps>(const_cast<uint8_t*>(update_maps));
     state.capture_sky_return = engine_tick_capture_sky + 0x10u + 5u;
     state.update_maps_engine_return = engine_tick_update_maps + 0x10u + 5u;
     state.update_maps_viewport_return = viewport_draw_update_maps + 0x0Du + 5u;
-    state.show_map_return = map_state_update_show_map + 0x0Fu + 5u;
+    state.hide_map_return = map_state_update_hide_map + 0x0Fu + 5u;
     state.recapture_every_frame = recapture_every_frame;
     state.first_capture_count = first_capture_count;
     state.second_capture_count = second_capture_count;
@@ -386,7 +395,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     const std::array hooks = {
         renodx::utils::detour::Function(&state.wait_for_frame, &HookWaitForFrame),
         renodx::utils::detour::Function(&state.capture_sky, &HookCaptureSky),
-        renodx::utils::detour::Function(&state.show_map, &HookShowMap),
+        renodx::utils::detour::Function(&state.hide_map, &HookHideMap),
         renodx::utils::detour::Function(&state.update_maps, &HookUpdateMaps),
     };
     renodx::utils::detour::Install(hooks);
@@ -394,12 +403,12 @@ inline void OnInitDevice(reshade::api::device* device) {
   } catch (const std::exception& error) {
     state.wait_for_frame = nullptr;
     state.capture_sky = nullptr;
-    state.show_map = nullptr;
+    state.hide_map = nullptr;
     state.update_maps = nullptr;
     state.capture_sky_return = nullptr;
     state.update_maps_engine_return = nullptr;
     state.update_maps_viewport_return = nullptr;
-    state.show_map_return = nullptr;
+    state.hide_map_return = nullptr;
     state.recapture_every_frame = nullptr;
     state.first_capture_count = nullptr;
     state.second_capture_count = nullptr;
@@ -415,7 +424,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
       const std::array hooks = {
           renodx::utils::detour::Function(&state.wait_for_frame, &HookWaitForFrame),
           renodx::utils::detour::Function(&state.capture_sky, &HookCaptureSky),
-          renodx::utils::detour::Function(&state.show_map, &HookShowMap),
+          renodx::utils::detour::Function(&state.hide_map, &HookHideMap),
           renodx::utils::detour::Function(&state.update_maps, &HookUpdateMaps),
       };
       renodx::utils::detour::Uninstall(hooks);

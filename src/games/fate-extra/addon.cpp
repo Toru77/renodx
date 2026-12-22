@@ -37,6 +37,7 @@
 #include "./last_text_only.hpp"
 #include "./letter_reuse.hpp"
 #include "./light_interactions.hpp"
+#include "./lighting_part_first.hpp"
 #include "./lighting_textures.hpp"
 #include "./lighting_updates.hpp"
 #include "./material_copies.hpp"
@@ -335,6 +336,21 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Spreads the heavy steps of a battle start or area load over a few frames, which shortens the stutter. The map can appear a few frames later.",
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::spread_loading::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "AddLightingPartFirst",
+        .binding = &options::add_lighting_part_first,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Add Lighting Part First",
+        .section = "Performance",
+        .tooltip = "Adds the map part with the baked lighting before the other parts, so the game does not build them twice.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::spread_loading::state.installed
+                 && fate_extra::lighting_part_first::state.installed;
+        },
     },
     new renodx::utils::settings::Setting{
         .key = "DelayBattleStart",
@@ -809,6 +825,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::skip_hidden_reflections::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::character_shadows::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::spread_loading::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::lighting_part_first::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_light_textures::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::memory_cleanup::OnInitDevice);
@@ -868,6 +885,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::skip_hidden_reflections::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::character_shadows::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::spread_loading::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::lighting_part_first::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::delay_battle_start::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::memory_cleanup::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::battle_characters::OnDestroyDevice);
@@ -899,6 +917,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::skip_hidden_reflections::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::character_shadows::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::spread_loading::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lighting_part_first::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_light_textures::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::memory_cleanup::OnInitDevice);
@@ -958,6 +977,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::skip_hidden_reflections::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::character_shadows::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::spread_loading::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::lighting_part_first::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::delay_battle_start::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::memory_cleanup::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::battle_characters::OnDestroyDevice);
