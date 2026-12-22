@@ -49,7 +49,6 @@ All RVAs in this document are offsets from the base of the current game executab
 | Batch Lighting Updates | Game | Game thread and render thread (holds a HideMap lighting rebuild until the next rebuild of the same world or the end of the frame, and batches object updates) | Batch Lighting Updates, `BatchLightingUpdates` | Yes | `lighting_updates.hpp` |
 | Rebuild Only Changed Lighting | Game | Game thread and render thread (keeps unchanged objects in place during a batched rebuild) | Rebuild Only Changed Lighting, `RebuildOnlyChangedLighting` | Yes | `lighting_updates.hpp` |
 | Spread Memory Cleanup | Game | Game thread | Spread Memory Cleanup, `SpreadMemoryCleanup` | Yes | `memory_cleanup.hpp` |
-| Create Battle Characters One By One | Game | Game thread | Create Battle Characters One By One, `CreateBattleCharactersOneByOne` | Yes | `battle_characters.hpp` |
 | Restore Field Objects One By One | Game | Game thread | Restore Field Objects One By One, `RestoreFieldObjectsOneByOne` | Yes | `field_objects.hpp` |
 | Create Textures Early | Game | Render thread | Create Textures Early, `CreateTexturesEarly` | Yes | `early_textures.hpp` |
 | Create Light Textures Early | Game | Render thread | Create Light Textures Early, `CreateLightTexturesEarly` | Yes | `early_light_textures.hpp` |
@@ -884,7 +883,7 @@ In Tracy builds a move sends the message `Lighting part moved first: <level name
 
 **What the game does**
 
-At a battle start, `URecBattleLoadManager` runs loading jobs on the game thread. `RunJobs` takes the last job from the job array at manager `+0xB0` (count `int32` at `+0xB8`), copies it to the stack, runs it, subtracts its time from the remaining budget at `+0xC0` and repeats while the budget is positive and jobs remain. The manager tick at `0x17d7ae0` refills the budget from `+0xC4`. The last character loading job spawns the character (~4 ms) and finishes with `FinishLoad`, which calls the bound "loaded" callback that starts the battle (8.6 ms). Earlier loads' callbacks cost about 0.1 ms. In fate27 the battle start frame took 46 ms.
+At a battle start where the characters load through the manager's job queue, `URecBattleLoadManager` runs loading jobs on the game thread. `RunJobs` takes the last job from the job array at manager `+0xB0` (count `int32` at `+0xB8`), copies it to the stack, runs it, subtracts its time from the remaining budget at `+0xC0` and repeats while the budget is positive and jobs remain. The manager tick at `0x17d7ae0` refills the budget from `+0xC4`. The last character loading job spawns the character (~4 ms) and finishes with `FinishLoad`, which calls the bound "loaded" callback that starts the battle (8.6 ms). Earlier loads' callbacks cost about 0.1 ms. In fate27 the battle start frame took 46 ms. The game only uses this queue when the "character files are loaded" callback takes the job path; battles that create the characters directly do not call `RunJobs`, so this optimization does not act in them.
 
 **What we do**
 
@@ -916,6 +915,7 @@ In Tracy builds, a `Finish character load` zone surrounds every original `Finish
 - Baseline: 46 ms worst battle start frame in fate27.
 - Expected: about 46 -> 40 ms plus one extra short frame.
 - Limit: the last character can exist for one frame before the battle sets it up.
+- Limit: only acts when the game loads the characters through its own job queue; after Create Battle Characters One By One was removed, normal battles that create the characters directly do not delay the start.
 
 **Code**
 
@@ -967,8 +967,7 @@ In Tracy builds, a `Rebuild lighting` zone surrounds the original rebuild in `Ru
 
 **Measured effect**
 
-- Fate38/fate39 (M79-M81 active): the HideMap rebuild merge works. Entry ticks changed from one 80.5 ms tick to 45.2 + 46.9 + 18.4 + 60.1 ms. The screen gap at entry did not get better (79 -> 83 ms, then 53 ms): the main thread was spread, but the render thread is the limit, busy about 80 ms in both traces (scene update 29, volumetric lightmap 9-11, first draw of the new objects 15-20, light octree 5).
-- The 60.1 ms entry tick was one Present blocked for 40.8 ms on the RHI thread with no CPU use. It looks like the known outside-program/driver block (~40 ms), but fate38 has no context switch data so it is not provable; it was not seen in fate36/37/39.
+- Fate38/fate39: the HideMap rebuild merge works.
 - Battle-end return: screen gaps 45 -> 62 and 82 -> 83 ms, then 5 x 19-28 ms, not better. The lighting rebuild on return still took 21.9 ms on the main thread (part of it our own counting) plus about 30 ms on the render thread.
 - Lighting counts (lookups, unique per LOD): entry 625 same / 450 changed; late entry rebuild 1171 same / 0 changed, active map same (a completely useless 17-21 ms frame); end 739 same / 58 changed; end return 6276 same / 7295 changed, 3582 components. These counts led to Rebuild Only Changed Lighting.
 - Baseline (fate36/fate37): lighting rebuilds at battle entry take 5.2 ms (`HideActorAndVisibleLevel`), 5.9 ms (`FlushLevelStreaming` map add) and 6.5 ms (four frames later), recreating 3651, 4980 and 3031 static components. At battle end a rebuild of 2358 components takes 13 ms on the main thread and about 20 ms on the render thread.
@@ -1075,43 +1074,6 @@ In Tracy builds the hook sends the message `Memory cleanup spread` when it chang
 - Main functions: `HookRequestCleanup`, `HookScriptCleanup`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: `0x3a1e3a0` (`UEngine::ForceGarbageCollection`), `0x184c530` (`ScriptCleanup`), level call site at `0x3a8a115` (allowed return address `0x3a8a12c`)
 - Setting: label `Spread Memory Cleanup`, key `SpreadMemoryCleanup`
-
-### Create Battle Characters One By One
-
-**What the game does**
-
-At battle entry `PostBattleLevelLoaded` (`0x17cad90`) spawns every battle character in one tick, about 21 ms. Each character comes from the "character files are loaded" callback `0x17c5ae0`. The callback calls the script event thunk `IsServantEncountOptimizeEnable` (`CreateAtOnce`, `0x1a3ba00`): if it returns true, the character is created at once; if it returns false, the game itself adds the character to `URecBattleLoadManager`'s queue (`AddJob`, `0x179e3d0`, 5 ms budget per tick), the way other battles do. In fate36 the direct path was taken for all characters; fate26-29 took the job path. The characters' assets are requested asynchronously in both modes, so a later creation is within the game's contract.
-
-**What we do**
-
-`battle_characters.hpp` finds the call site `0x17c5b45` in the callback `0x17c5ae0` by a unique byte pattern and checks that the `E8` at `+0x03` resolves to `CreateAtOnce` and that `CreateAtOnce` matches its expected 69-byte function prefix. It hooks `CreateAtOnce`. The hook calls the original; when the option is on, the return address is the call site's return address (`match + 0x08`) and the original returned true, it returns false instead. With false the game puts the character into `URecBattleLoadManager`'s queue itself.
-
-In Tracy builds the hook sends the message `Battle character queued` when it changed the result.
-
-**Why it is safe**
-
-- The queue with its 5 ms budget is the game's own path, used in other battles; the characters' assets are requested asynchronously in both modes.
-- Only this one callback call site is changed. Other callers of the thunk, and calls whose original result is false, keep the original result.
-
-**When it steps aside**
-
-- Option off, another return address, or the original returned false: the original result is returned.
-- Main module `.text` unavailable, the call-site pattern missing or not unique, the call target not resolving to `CreateAtOnce`, or the target prefix not matching: one warning, nothing installed.
-- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook and keeps the pattern targets for the next device.
-
-**Measured effect**
-
-- Fate38 (M79-M81 active): the spawn queue works; 4 character loads ran over 3 ticks and StartBattle was delayed one tick.
-- Entry ticks changed from one 80.5 ms tick to 45.2 + 46.9 + 18.4 + 60.1 ms. The screen gap at entry did not get better (79 -> 83 ms, then 53 ms): the main thread was spread, but the render thread is the limit, busy about 80 ms in both traces (scene update 29, volumetric lightmap 9-11, first draw of the new objects 15-20, light octree 5).
-- The 60.1 ms tick was one Present blocked for 40.8 ms on the RHI thread with no CPU use. It looks like the known outside-program/driver block (~40 ms), but fate38 has no context switch data so it is not provable; it was not seen in fate36/37/39.
-- Baseline (fate36/fate37): `PostBattleLevelLoaded` spawns every battle character in one tick, about 21 ms; the direct path is taken for all characters.
-
-**Code**
-
-- File: `src/games/fate-extra/battle_characters.hpp`
-- Main functions: `HookCreateAtOnce`, `OnInitDevice`, `OnDestroyDevice`
-- Target RVAs: `0x1a3ba00` (`CreateAtOnce` / `IsServantEncountOptimizeEnable` thunk), callback `0x17c5ae0`, call site `0x17c5b45`
-- Setting: label `Create Battle Characters One By One`, key `CreateBattleCharactersOneByOne`
 
 ### Restore Field Objects One By One
 
@@ -2287,6 +2249,7 @@ Original 41 of 116 samples bad; sampling 1/4 texel down 4 of 18 bad; 1/4 texel u
 - **Hair shadow view statistics and other counters**: the hair shadow view statistics and the other check and count toggles, counters and plots were removed, so the current builds no longer measure them. No skipping of hair shadow views was implemented. The implemented feedback buffer change only reuses the hair shadow view's buffer creation, and hidden characters are handled later through the engine's deferred skeleton setting.
 - **Heavy measurement hooks**: the material update measurement hook added about 1 ms per frame and was removed. The broad unchanged-work counters cost 1.5 ms per frame and were removed. Later all checkers and counters were removed as well; the Tracy build keeps only zones, messages and the per-frame creation plots.
 - **Reusing a bounding sphere cached inside the light element**: not used. The replacement walk still calls the virtual `GetBoundingSphere`, so overridden implementations keep working; caching is done per job in the hook-local cache.
+- **Create Battle Characters One By One** (`battle_characters.hpp`): made the "character files are loaded" callback get false from `CreateAtOnce`, so the game itself put each character into `URecBattleLoadManager`'s queue (5 ms budget per tick) instead of creating them all in one tick. Removed: the file, setting and hooks were deleted. Fate42 has pictures of every frame: at 3.3067 and 3.3189 s the battle map is shown from the fallback camera, because the field animation ends in the tick that switches the map and only the start of the battle turns the battle camera on (characters queued 3.2440, start delayed 3.2795, battle camera 3.3072). In fate36, before this change, all four characters and the battle start ran in one tick (3.6516-3.6725). Baseline kept for later: that single tick was 80.5 ms.
 
 ## How to verify a change
 
@@ -2310,11 +2273,10 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Split Object Setup | Tracy zone `Set up objects` with text `<count> objects, <groups> groups` | Objects and characters appear correctly in battles, area changes, cutscenes and menus; no crash; Tracy shows more groups at battle start with the toggle on. A/B the toggle. |
 | Spread Battle Loading | Tracy zones `Capture sky` and `Hide map part` with text; Tracy messages `Sky capture delayed` and `Map part delayed` | Battles (camera, characters, lighting, map), return, area changes, loading a save, toggle off and on, capture. Check the zones and messages; fate27: the 73.3 ms frame became 46, 24 and 16 ms. Hiding a map part and a sky light capture can happen up to a few frames later. |
 | Add Lighting Part First | Tracy message `Lighting part moved first: <level name>` | Battle starts, area changes and returns to the map: every map part appears, including the big battle map; lighting on both maps and characters looks the same with the toggle on and off; toggle off and on, nested loads, quit. Expected: entry about 3-5 ms less on the main thread and 8-10 ms less on the render thread; the end gain is uncertain and needs the lighting part to be loaded before the big field parts. Risk: the lighting part's actors start before the other parts' actors. |
-| Delay Battle Start | Tracy zone `Finish character load` with text `delayed 0/1`; Tracy message `Battle start delayed` | Several battles, watch the last character at the start, toggle off and on, capture. Expected: the last character can exist for one frame before the battle sets it up. |
+| Delay Battle Start | Tracy zone `Finish character load` with text `delayed 0/1`; Tracy message `Battle start delayed` | Several battles, watch the last character at the start, toggle off and on, capture. Expected: the last character can exist for one frame before the battle sets it up. Only acts when the game loads the characters through its own job queue; battles that create them directly do not delay. |
 | Batch Lighting Updates | Tracy zone `Rebuild lighting` with text `<n> updates batched, <k> objects kept, <r> rebuilt, light volumes <before> -> <after>, mixed <0/1>`; Tracy messages `Lighting rebuild skipped` and `Light volumes changed during a frame: <a> -> <b> by <frame end\|object update>` | Battle start and return, lighting and objects of both maps, characters' lighting, toggle off and on, area change, capture. Check the kept and rebuilt counts and the light volume values. |
 | Rebuild Only Changed Lighting | Tracy zone `Rebuild lighting` with text `<n> updates batched, <k> objects kept, <r> rebuilt, light volumes <before> -> <after>, mixed <0/1>`; setting hidden when its patterns are unavailable | Battle start and return with Batch Lighting Updates on: lighting on both maps and on characters looks the same with the toggle on and off; kept objects stay in the scene; check kept counts and that no object keeps stale lighting; toggle off and on. Limits: needs Batch Lighting Updates; any changed light data or light volume state rebuilds as before. |
 | Spread Memory Cleanup | Tracy messages `Memory cleanup spread` and `Full memory cleanup requested` | Battle end and return, area changes, loading a save, toggle off and on. Expected: the long garbage collection tick after a battle is spread over frames; no crash, missing objects or corrupted objects. No visual change expected. |
-| Create Battle Characters One By One | Tracy message `Battle character queued` | Battle starts including the first battle, toggle off and on, and return to the map. Expected: characters are created through the game's own queue at 5 ms per tick; all characters appear and animate correctly. No visual change expected. |
 | Restore Field Objects One By One | Tracy zone `Restore field objects` with text `<removed> done, <left> left` | After a battle, return to the map: field objects appear one per frame in the original order and are fully set up; toggle off and on and compare with the game's 2-per-call queue; no missing or wrong objects. Expected: one object per frame instead of up to two. |
 | Create Textures Early | Tracy zone `Create texture early` with text `WxHxD format F, K KB`; Tracy message `Early texture used`; Tracy log lines for the battle set summary and ready fill | One battle to learn, then restart or go back to the map, then a second battle in a capture; battle fog, shadows, reflections; toggle off and on. Limits: the first battle is not helped; about 20 MB more video memory (limit 64 MB); other resolution settings are learned again. |
 | Create Light Textures Early | Tracy zone `Create light textures early` with text `WxHxD bricks`; Tracy plot `Hidden maps with light textures` | Battles and area changes: light textures are created while the map waits hidden, about one map per frame; lighting looks the same with the toggle on and off; toggle off and on, quit. Expect the switch frame to no longer create the map's light textures, including the big part's 1280x130x5 found through the lighting part's registry and the 1075x5x5 in another loaded part's registry. Plot counts hidden parts whose light data was found in any searched registry and already has its textures. Limits unknown: video memory for hidden maps never shown; about 2.5 ms render per map part moved to hidden frames; with a lighting scenario level active the early textures may be unused. |

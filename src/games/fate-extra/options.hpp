@@ -48,7 +48,6 @@ inline float delay_battle_start = 1.f;
 inline float batch_lighting_updates = 1.f;
 inline float rebuild_only_changed_lighting = 1.f;
 inline float spread_memory_cleanup = 1.f;
-inline float create_battle_characters_one_by_one = 1.f;
 inline float restore_field_objects_one_by_one = 1.f;
 inline float create_textures_early = 1.f;
 inline float create_light_textures_early = 1.f;
