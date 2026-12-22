@@ -72,6 +72,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Unpack Textures On One Core | Game | Game thread and task pool (texture block unpacking) | Unpack Textures On One Core, `UnpackTexturesOnOneCore` | Yes | `texture_unpacking.hpp` |
 | Update Visible Characters First | Game | Game thread | Update Visible Characters First, `UpdateVisibleCharactersFirst` | Yes | `visible_characters.hpp` |
 | Reuse Subtitle Letters | Game | Game thread | Reuse Subtitle Letters, `ReuseSubtitleLetters` | Yes | `letter_reuse.hpp` |
+| Skip Unchanged Animation Values | Game | Game thread | Skip Unchanged Animation Values, `SkipUnchangedAnimationValues` | Yes | `animation_values.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
@@ -2156,6 +2157,65 @@ In Tracy builds, a zone `Settle letters` carries `kept`, `reused` and `rebuilt` 
 - Target RVAs: character reset `0x1918A90`; character take `0x1901B90`
 - Setting: label `Reuse Subtitle Letters`, key `ReuseSubtitleLetters`
 
+### Skip Unchanged Animation Values
+
+**What the game does**
+
+Each animated mesh copies its animation curve values into its materials every frame. The game sends every curve to every material of the mesh and searches the material's value list from the start for each one. Almost all values are already there and equal, so nothing is written.
+
+In fate51 (5.3-8.4 s, 224 frames), per frame on the main thread: `0x3507350` in total 0.99 ms; `0x34FAB70` including what it calls 0.88 ms; the value search `0x37202A0` + `0x37202E0` 0.58 ms, of which only 0.05 ms is the real send to the render thread; the material list built for each curve 0.11 ms plus 0.03 ms free; morph targets 0.04 ms; walking the curve map about 0.07 ms.
+
+- `0x3507350` (`component, material_curves, morph_curves`) calls `0x34FAB70` for each curve in `material_curves`, then the morph targets, then calls itself for follower meshes.
+- `0x34FAB70` (`component, name, value`) uses a cached list when byte `component + 0x520` bit 0 is set (about 1.4% of calls), otherwise gets the material list by vtable `+0x890`, creates a missing dynamic material for each non-null material, and calls `0x37202A0`.
+- `0x37202A0` (`material, name, value`) calls `0x37202E0`, which searches the entries and first match wins. An equal or unordered (NaN) value returns without a write; a missing one appends an entry. Writes are sent by `0x37035A0`.
+
+Layouts: curve map elements are 20 bytes each (name at `+0`, float at `+8`); slot count at `+0x08`; used-bits at `+0x10` inline or `+0x20` pointer; bit count at `+0x28`; free count at `+0x34` (valid curves = slot count - free count). Material entries at `+0xE8` with count at `+0xF0`; each entry is 36 bytes: name id at `+0`, name number at `+4`, association byte at `+8` (must be 2; bytes 9-11 are uninitialised and never compared), int32 index at `+0xC` (must be -1), float value at `+0x10`.
+
+**What we do**
+
+`animation_values.hpp` hooks `0x3507350` and `0x34FAB70`. Before the original runs, `WriteChangedValues` makes one pass over each material's entries with a small name table of all curves and calls the game's own setter `0x37202A0` only for values that are missing or different. While the original then runs, its per-curve calls for this component return at once. No result is kept between calls: the current value in the material always decides.
+
+The option `Skip Unchanged Animation Values` in `Performance`, default on, applies live. When our pass cannot run, every hook calls the original with unchanged arguments.
+
+It covers these cases without special code: other code wrote the material, the material was replaced, the mesh was destroyed, a curve disappeared (the caller adds the default value to the map before the call), and followers (the recursion enters our hook again).
+
+In Tracy builds, an `Apply animation values` zone surrounds the outermost hook call. `OnGameTick` plots and resets the tick counters: `Animation values checked`, `Animation values written`, `Animation meshes handled`, `Animation meshes left to the game`, `Animation longest value list` and `Animation most curves`. The running total `Animation value differences` is never reset and must stay 0: every 64th handled call runs the plain linear first-match search as the game does and counts a difference when an entry is missing or differs, logging one `log::w` with the component and curve name on the first difference.
+
+**Why it is safe**
+
+- No result is kept between calls; the material's current entries always decide. Writes from other code, a replaced material, a destroyed mesh and a disappeared curve all fall back to the current state.
+- Only values that are missing or different are written, through the game's own setter. Equal or unordered values are never written; the comparison is `<` or `>`, matching the game leaving NaN alone.
+- The first matching entry is the one that counts: duplicate names are tracked per material pass, and entries are only valid with association byte 2 and index -1.
+- Only materials whose class is the dynamic material class are handled. A non-dynamic material or a dynamic material created this frame leaves the whole call to the game, which takes over next frame.
+- In doubt the original runs with unchanged arguments: option off, not the game thread, null component or curves, the cached-list marker, bad layout or counts, the materials getter not matching `0x34E76A0`, dynamic material class not found, used-curve count mismatch, no materials or more than 1024 curves.
+- Both hooked targets are found by unique byte patterns and extra checks: the `E8` call at `0x3507350 + 0x13B` to `0x34FAB70`, the `E8` calls at `0x34FAB70 + 0x9A` and `+0x1E8` to `0x37202A0`, the vtable call bytes at `0x34FAB70 + 0x3C` and the `E8` at `0x37202A0 + 0x1B` to `0x37202E0`. A mismatch logs one warning and leaves the feature unavailable.
+- The Tracy difference check compares every 64th handled call against the game's own linear search.
+
+**When it steps aside**
+
+- Option off, not the game thread, null component or curves, or byte `component + 0x520` bit 0 set: the original runs.
+- Curve map elements null, no valid curves, more than 1024 curves, or bit count not equal to slot count: the original runs.
+- The vtable materials getter is not `0x34E76A0`, the dynamic material class is not found, the material list is empty, or a non-null material is not a dynamic material yet: the original runs. Null materials are skipped, as the game does.
+- The collected used curves do not equal the valid curve count: the original runs.
+- A pattern is missing or not unique, or a call-site/vtable byte check fails: one warning, feature unavailable, nothing hooked.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes both hooks and keeps the scan targets for the next device.
+
+**Measured effect**
+
+- Not measured yet in the game.
+- Baseline, fate51 (5.3-8.4 s, 224 frames), per frame on the main thread: `0x3507350` 0.99 ms; `0x34FAB70` including callees 0.88 ms; value search `0x37202A0` + `0x37202E0` 0.58 ms (0.05 ms real send); material list built per curve 0.11 ms + 0.03 ms free; morph targets 0.04 ms; walking the curve map about 0.07 ms.
+- Expected saving: about 0.5 ms per frame (0.45-0.65; pessimistic 0.35). What stays: the map walk, morph targets, real writes and our one pass. The number of curves, entries and materials is not known yet.
+- Prototype: 20000 random cases (duplicates, NaN, -0, other associations, missing entries, the same material twice), 0 differences in final entries and write order per material. Search part 0.4-1.0 ms -> 0.09-0.28 ms. One case was slower: 25 curves, 100 entries, a different entry order in every material (0.385 to 0.438 ms).
+- Success in the trace: `Animation value differences` = 0; `Animation values written` far below `checked`; `Animation meshes left to the game` near 0 after the first frames; `0x3507350` per frame in the same scene from about 0.99 ms to about 0.5 ms (0.65 or less counts as success). If the plots show short lists and few curves, the saving is smaller: record the measured number.
+- In game (cutscene with faces, field, battle; toggle on and off): faces, mouths, eyes and glowing parts move the same.
+
+**Code**
+
+- File: `src/games/fate-extra/animation_values.hpp`; edits to `options.hpp`, `addon.cpp`, `game_tick.hpp`
+- Main functions: `WriteChangedValues`, `HookSetOnMaterials`, `HookApplyCurves`, `HashName`, `OnGameTick`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `0x3507350` (`SkeletalMesh_ApplyAnimationCurves`, hooked), `0x34FAB70` (`UMeshComponent::SetScalarParameterValueOnMaterials`, hooked), `0x37202A0` (`UMaterialInstanceDynamic::SetScalarParameterValue`, called), `0x37202E0` (`DynamicMaterial_SetScalarParameterByInfo`, call target checked), `0x34E76A0` (`UMeshComponent::GetMaterials`, compared); send `0x37035A0`
+- Setting: label `Skip Unchanged Animation Values`, key `SkipUnchangedAnimationValues`
+
 ## Addon optimizations
 
 ### Local descriptor tracking
@@ -2506,6 +2566,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Build Only Last Text | Tracy zones `Text build` with text `dropped <n> chars <num> text=<first 40 characters>` and `Text box call` | Play through dialogue with novel messages, multi-line and single-line text, typing, next icons, auto mode, skipping dialogue, closing the window, toggle on and off, quit. Expected: the same final text and icon on screen, with fewer rebuilds inside one game tick and no missing or stale text. |
 | Update Visible Characters First | Tracy zone `Update characters at cut` with text for at-once, delayed and drawn counts and view reason; zone `Update delayed characters`; plots `Characters waiting for update`, `Delayed characters drawn early` and `Characters updated twice at cut` | Cutscene camera switches: `Delayed characters drawn early` stays 0 and nothing wrong was seen. Toggle on and off; test cutscenes, battles, area changes, menus, quit. |
 | Reuse Subtitle Letters | Tracy zone `Settle letters` with `kept`, `reused` and `rebuilt` counts; plots `Letters kept` and `Letter differences` | Subtitles, message windows and menus: `Letter differences` stays 0 and nothing wrong was seen. Toggle on and off; test typing, next icons, menus and closing a window. |
+| Skip Unchanged Animation Values | Tracy zone `Apply animation values`; plots `Animation values checked`, `Animation values written`, `Animation meshes handled`, `Animation meshes left to the game`, `Animation longest value list`, `Animation most curves` and running total `Animation value differences` | Faces, mouths, eyes and glowing parts move the same in cutscenes, the field and battles with the toggle on and off. Check `Animation value differences` stays 0, `Animation values written` is far below `checked`, `Animation meshes left to the game` is near 0 after the first frames, and `0x3507350` falls from about 0.99 ms to about 0.5 ms per frame (0.65 or less counts as success; record the measured number if the plots show short lists and few curves). |
 | Material rebuilds and file requests | Tracy zones `Rebuild character materials`, `Gather character materials`, `Request files` and `Wait for files` with the text above | In game: the start frame of a cutscene shows about 40 `Rebuild character materials` zones with character names; the cutscene wait shows the requested file paths. No game behaviour change expected. |
 | Local descriptor tracking | No dedicated plot; watch translation-worker lock time and RHI waits in Tracy | Image with DLSS and FSR upscaling, frame generation, resolution change, area change, menu, quit. No visual change expected. |
 | Per-thread descriptor heap cache | No dedicated plot; watch translation-worker time in Tracy | Same image with all upscaling modes; no visual change expected. |

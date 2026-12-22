@@ -24,6 +24,7 @@
 
 #include "./tracy_zones.hpp"
 
+#include "./animation_values.hpp"
 #include "./camera_stats.hpp"
 #include "./cleanup_stats.hpp"
 #include "./cutscene_stats.hpp"
@@ -67,6 +68,7 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
     state.tick(engine_loop);
   }
   camera_stats::OnGameTick();
+  animation_values::OnGameTick();
   if (TracyIsConnected && game_objects::state.count_address != nullptr) {
     int32_t object_count = 0;
     std::memcpy(&object_count, game_objects::state.count_address, sizeof(object_count));
