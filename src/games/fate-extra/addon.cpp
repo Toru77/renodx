@@ -59,6 +59,7 @@
 #include "./upload_pages.hpp"
 #include "./upload_pool.hpp"
 #include "./upscaling/upscaling.hpp"
+#include "./visible_characters.hpp"
 #include "./frame_generation/inputs.hpp"
 #include "./frame_generation/dlssg.hpp"
 #include "./frame_generation/fsrfg.hpp"
@@ -509,6 +510,17 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return fate_extra::font_setup::state.installed; },
     },
     new renodx::utils::settings::Setting{
+        .key = "UpdateVisibleCharactersFirst",
+        .binding = &options::update_visible_characters_first,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Update Visible Characters First",
+        .section = "Performance",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::visible_characters::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
         .key = "UnpackTexturesOnOneCore",
         .binding = &options::unpack_textures_on_one_core,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
@@ -692,8 +704,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_files::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::texture_loading::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::game_tick::OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::game_tick::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::visible_characters::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_menus::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_files::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::texture_loading::OnDestroyDevice);
@@ -880,8 +894,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_files::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::texture_loading::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::game_tick::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::game_tick::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::visible_characters::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_menus::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_files::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::texture_loading::OnDestroyDevice);

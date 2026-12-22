@@ -123,13 +123,10 @@ inline void* Find(const std::wstring& path) {
   return state.find_object(nullptr, nullptr, path.c_str(), false);
 }
 
-inline uint8_t* GetItem(const void* object) {
-  if (object == nullptr || state.count_address == nullptr || state.chunk_table_address == nullptr) {
+inline uint8_t* GetItemByIndex(int32_t index) {
+  if (index < 0 || state.count_address == nullptr || state.chunk_table_address == nullptr) {
     return nullptr;
   }
-  int32_t index = 0;
-  std::memcpy(&index, static_cast<const uint8_t*>(object) + 0x0C, sizeof(index));
-  if (index < 0) return nullptr;
   int32_t count = 0;
   std::memcpy(&count, state.count_address, sizeof(count));
   if (index >= count) return nullptr;
@@ -140,6 +137,13 @@ inline uint8_t* GetItem(const void* object) {
   std::memcpy(&chunk, chunks + (index >> 16), sizeof(chunk));
   if (chunk == nullptr) return nullptr;
   return chunk + static_cast<std::size_t>(index & 0xFFFF) * 0x18;
+}
+
+inline uint8_t* GetItem(const void* object) {
+  if (object == nullptr) return nullptr;
+  int32_t index = 0;
+  std::memcpy(&index, static_cast<const uint8_t*>(object) + 0x0C, sizeof(index));
+  return GetItemByIndex(index);
 }
 
 inline bool IsUsable(const void* object) {

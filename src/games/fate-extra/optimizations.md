@@ -61,6 +61,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Build Only Last Text | Game | Game thread | Build Only Last Text, `BuildOnlyLastText` | Yes | `last_text_only.hpp` |
 | Prepare Fonts Once | Game | Game thread (main thread) | Prepare Fonts Once, `PrepareFontsOnce` | Yes | `font_setup.hpp` |
 | Unpack Textures On One Core | Game | Game thread and task pool (texture block unpacking) | Unpack Textures On One Core, `UnpackTexturesOnOneCore` | Yes | `texture_unpacking.hpp` |
+| Update Visible Characters First | Game | Game thread | Update Visible Characters First, `UpdateVisibleCharactersFirst` | Yes | `visible_characters.hpp` |
 | Local descriptor tracking | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Per-thread descriptor heap cache | Addon | Command translation workers | None | Always on | `descriptor_tracking.hpp` |
 | Keep buffer views out of resource view tracking | Addon | RHI thread | None | Always on | `resource_tracking.hpp` |
@@ -1605,6 +1606,52 @@ The setting `Unpack Textures On One Core` in `Performance`, default on, applies 
 - Main functions: `HookUnpackTextureBlock`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVA: `0x32CF280`
 - Setting: label `Unpack Textures On One Core`, key `UnpackTexturesOnOneCore`
+
+### Update Visible Characters First
+
+**What the game does**
+
+On a cutscene camera cut the game fully updates all 45 characters in one frame. The cutscene component tick at `0x1572AE0` calls the camera manager (`0x3602DA0`), the view target actor (`0x385D250`) and the pass (`0x15770B0`). The pass calls the full character update `0x153D160` for every character through its vtable slot `+0x438`, so the characters off screen do their full update in the same frame as the ones the new camera can see. The full update uses the component owner at `+0xA0`, the mesh array at `+0xB8` with count at `+0xC0`, and the `AlwaysUpdate` byte at `+0x1C0`. Scene bounds are at `+0x100` (origin, extent, radius); the actor root component is at actor `+0x130`. Camera components are at actor `+0x228`; `FieldOfView` is at `+0x250`; cine camera sensor width and focal length are at `+0x8FC` and `+0x978`.
+
+**What we do**
+
+`visible_characters.hpp` finds the cutscene tick anchor by pattern and resolves the three calls inside it; the pass is checked against its own pattern, and the full update by pattern. It hooks the pass and the full update, and `game_tick.hpp` calls `OnGameTick()` before the engine tick.
+
+On the game thread with the option on, the pass hook reads the new view from the camera manager, camera actor and camera component. If the view is valid it stores position, forward axis and a cone half angle of `atan(tan(fov / 2) * sqrt(2)) + 10 degrees` for a still-valid cut view. It then calls the original pass with `in_pass` set. The full update hook sees `in_pass`: visible characters call the original immediately; hidden characters are stored in a pending list with their object index and object-table serial instead of being updated. Visible means any mesh sphere (and the actor root sphere) passes the cone or distance test; missing or unusable data falls back to visible. When the pass is not active, a normal full update removes that character from the pending list first.
+
+`OnGameTick` processes up to 5 pending entries, closest angle to the view first. An entry is valid only if its object-table item by index still holds the same component pointer and serial and `IsUsable` passes; otherwise it is dropped without touching the component. A valid entry has `AlwaysUpdate` set to 1, calls the original full update with delta 0, and restores `AlwaysUpdate`. Entries are sorted when more than one is waiting. With the option off, all remaining entries are processed in one tick and the pass and full update run normally afterwards.
+
+In Tracy builds, a zone `Update characters at cut` surrounds the pass with text for the at-once, delayed and drawn counts and view reason; a zone `Update delayed characters` surrounds the tick work. Plots are `Characters waiting for update`, `Delayed characters drawn early` and `Characters updated twice at cut`. Release builds contain none of them.
+
+**Why it is safe**
+
+- Every character still receives exactly one full update per camera cut: visible characters in the cut frame, hidden characters in later ticks, at most 5 per tick, in closest-angle order.
+- The original full update always runs outside any lock and with the same component and delta; only `AlwaysUpdate` is temporarily set and restored on the valid entry.
+- The camera view is accepted only when all values are finite and the field of view is in 1 to 170 degrees; otherwise the old behaviour runs and everyone is visible at once.
+- Validating the object table by stored index and serial before touching a component prevents calling into freed objects after a level change or pool reuse. Missing, unusable or out-of-range data takes the original path.
+- No allocation is done in steady state: the pending list reserves 256 entries at install, and a full list runs the original immediately.
+- The tick work runs on the game thread only. Option off lets pending entries finish at the next tick and then passes through; device destroy removes the hooks and clears the list.
+
+**When it steps aside**
+
+- Option off: the pass and full update call the original directly; pending entries are all updated at the next tick.
+- Not the game thread: every hook calls the original.
+- Camera manager null, pending view target (blend), invalid camera actor/component, non-finite values or field of view outside 1..170: no view, everyone visible at once.
+- A character has no meshes, too many meshes, unusable owner or non-finite bounds: treated as visible and updated immediately.
+- Object table item differs in pointer or serial, index out of range, or not usable: entry dropped without calling the component.
+- More than 256 pending entries: the new character calls the original immediately without delaying.
+- Pattern missing or not unique, call targets mismatching, non-D3D12 device or failed detour install: one warning/error and nothing installed.
+
+**Measured effect**
+
+- Estimated from the game trace: cuts cost 0-3.5 ms less by spreading the hidden-character updates; not yet tested in the game.
+
+**Code**
+
+- Files: `src/games/fate-extra/visible_characters.hpp`; `game_tick.hpp` tick call and install condition; option in `options.hpp`; registration in `addon.cpp`
+- Main functions: `HookPass`, `HookFullUpdate`, `OnGameTick`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: cutscene tick anchor `0x1572AE0`; camera manager `0x3602DA0`; view target actor `0x385D250`; pass `0x15770B0`; full update `0x153D160`
+- Setting: label `Update Visible Characters First`, key `UpdateVisibleCharactersFirst`
 
 ## Addon optimizations
 
