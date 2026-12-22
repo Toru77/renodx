@@ -45,7 +45,9 @@ All RVAs in this document are offsets from the base of the current game executab
 | Split Object Setup | Game | Render thread and task threads | Split Object Setup, `SplitObjectSetup` | Yes | `split_object_setup.hpp` |
 | Spread Battle Loading | Game | Game thread and render thread (spreads heavy battle start and area load steps over frames) | Spread Battle Loading, `SpreadBattleLoading` | Yes | `spread_loading.hpp` |
 | Delay Battle Start | Game | Game thread (defers the 8.6 ms battle-start callback by one frame) | Delay Battle Start, `DelayBattleStart` | Yes | `delay_battle_start.hpp` |
-| Batch Lighting Updates | Game | Game thread and render thread (skips a repeated lighting rebuild and batches object updates) | Batch Lighting Updates, `BatchLightingUpdates` | Yes | `lighting_updates.hpp` |
+| Batch Lighting Updates | Game | Game thread and render thread (holds a HideMap lighting rebuild until the next rebuild of the same world or the end of the frame, and batches object updates) | Batch Lighting Updates, `BatchLightingUpdates` | Yes | `lighting_updates.hpp` |
+| Spread Memory Cleanup | Game | Game thread | Spread Memory Cleanup, `SpreadMemoryCleanup` | Yes | `memory_cleanup.hpp` |
+| Create Battle Characters One By One | Game | Game thread | Create Battle Characters One By One, `CreateBattleCharactersOneByOne` | Yes | `battle_characters.hpp` |
 | Create Textures Early | Game | Render thread | Create Textures Early, `CreateTexturesEarly` | Yes | `early_textures.hpp` |
 | Limit Texture Loading | Game | Game thread and render thread (less texture unpacking per frame) | None | Always on | `texture_loading.hpp` |
 | Keep Render Textures | Game | Render thread | Keep Render Textures, `KeepRenderTextures` | Yes | `render_texture_pool.hpp` |
@@ -877,21 +879,21 @@ In Tracy builds, a `Finish character load` zone surrounds every original `Finish
 
 **What the game does**
 
-At a battle start, the script calls `HideActorAndVisibleLevel` for the old map and then `ShowActorAndVisibleLevel` for the battle map. Each ends in `UWorld::PropagateLightingScenarioChange` (`RebuildLighting`), which rebuilds the render state of every component of the world: destroy, send "update all scene objects" to the render thread, create, send it again. Each update is sent for one object. The two calls give the render thread 282 updates with one object each (~7-9 ms); one batch of 155 objects took 0.53 ms. A third rebuild runs two frames later when the battle map is added (157 single updates). Same in fate26 and fate27.
+At a battle start, the script calls `HideActorAndVisibleLevel` for the old map and then `ShowActorAndVisibleLevel` for the battle map. Each ends in `UWorld::PropagateLightingScenarioChange` (`RebuildLighting`), which rebuilds the render state of every component of the world: destroy, send "update all scene objects" to the render thread, create, send it again. Each update is sent for one object. The two calls give the render thread 282 updates with one object each (~7-9 ms); one batch of 155 objects took 0.53 ms. A third rebuild runs two frames later when the battle map is added (157 single updates). Same in fate26 and fate27. Every path that draws the world first calls `UWorld::SendAllEndOfFrameUpdates` (`SendRenderState`), which sends the frame's render state.
 
 **What we do**
 
-`lighting_updates.hpp` finds `RebuildLighting`, `UpdateScene`, `StartBattle` and two call-site patterns by unique byte patterns. It checks that the `E8` at HideMap match `+0x0B` targets `RebuildLighting` with allowed return address `match + 0x10`, and that the `E8` at the single-component rebuild match `+0x1E` targets `UpdateScene`. It installs detours for `RebuildLighting`, `UpdateScene` and `StartBattle`.
+`lighting_updates.hpp` finds `RebuildLighting`, `UpdateScene`, `StartBattle`, `SendRenderState` and two call-site patterns by unique byte patterns. It checks that the `E8` at HideMap match `+0x0B` targets `RebuildLighting` with allowed return address `match + 0x10`, and that the `E8` at the single-component rebuild match `+0x1E` targets `UpdateScene`. It installs detours for `RebuildLighting`, `UpdateScene`, `StartBattle` and `SendRenderState`.
 
-`RebuildLighting` depends only on the current state of the world, so of several calls in a row only the last one matters. The `StartBattle` hook first increments an atomic `battle_starts` counter before the option check; the counter is never reset, and Create Textures Early reads it to know when a battle starts. When the option is on, the hook stores the thread id, increments the start depth, calls the original and passes its return value through. After the depth returns to 0, it runs any pending world rebuild and clears the pending world (no Show call replaced it).
+`RebuildLighting` depends only on the current state of the world, so of several calls in a row only the last one matters. The `StartBattle` hook only increments an atomic `battle_starts` counter and calls the original; the counter is never reset, and Create Textures Early reads it to know when a battle starts.
 
-In the `RebuildLighting` hook, when the option is on, the call is on the same thread as `StartBattle`, the start depth is above 0 and the return address is the HideMap one, the rebuild is deferred: `pending_world` is set to the world and the original is not called. If `pending_world` was set to another world, that world is rebuilt first. Otherwise, if `pending_world` is the same world, it is cleared because this call does the same work with the newer state, then `RunRebuild` runs the original. A pending rebuild replaced by another pending one is handled the same way.
+In the `RebuildLighting` hook, when the option is on and the return address is the HideMap one, the rebuild is held back: if nothing is pending or the same world is pending, `pending_world` is set to the world and the original is not called; the thread that held it is recorded. A replaced rebuild sends the message `Lighting rebuild skipped`. If another world is pending, this world's rebuild runs immediately; a pending world is only ever compared by pointer, never dereferenced. Any other caller (option off or another return address): if the same world is pending it is cleared (message), then `RunRebuild` runs at once. These calls must stay immediate, because `AddToWorld` marks the level's objects visible right after.
+
+In the `SendRenderState` hook, when `pending_world` is non-null and equals the world passed in, on the recorded thread, the pending world is cleared, `RunRebuild` rebuilds it, and then the original runs. This also happens when the option was just turned off. Otherwise the hook calls the original only and a pending rebuild stays pending.
 
 `RunRebuild` calls the original only when the option is off or another rebuild is already batching (nested). Otherwise it sets the thread id, sets `batch_world` to the world and clears `batch_component`, then calls the original `RebuildLighting`. In the `UpdateScene` hook, when a batch is active, the call is on the same thread, `scenes` is null, the component is non-null and the component's world pointer at `+0xA8` equals `batch_world`, the hook remembers the component without calling the original. After the original rebuild returns, `RunRebuild` takes the remembered component, clears the batch state, and calls the original `UpdateScene(component, null)` once. With `scenes` null, `UpdateScene` sends one "update all scene objects" command for the scene of the component's world, so one call covers every component of the rebuild. All state is game thread only, no locks.
 
-If the option is turned off while a rebuild is pending, the pending rebuild still runs at the end of `StartBattle`; with the option off it calls the original only. With the option off at any time, every hook calls only the original.
-
-In Tracy builds, a `Rebuild lighting` zone surrounds the original rebuild in `RunRebuild` with text `N updates batched`, and skipped rebuilds send the message `Lighting rebuild skipped`.
+In Tracy builds, a `Rebuild lighting` zone surrounds the original rebuild in `RunRebuild` with text `<n> updates batched, light data: <same> same, <changed> changed, <new> new, active map same/changed`, and skipped rebuilds send the message `Lighting rebuild skipped`. In Tracy builds only, a hook on `LightDataLookup` (`UStaticMeshComponent::GetMeshMapBuildData`) keeps the last result per `(lod, check)` in an unordered map (cleared above 200000 entries, with a mutex because the function can run on other threads) and, while a rebuild runs, counts whether each lookup returns the same result as last time, a different result, or a result not seen before. The active map is read through the call at `LightDataLookup + 0x93` to `GetActiveMap` and compared by pointer with the one at the end of the previous rebuild. If only this Tracy lookup cannot be installed, one warning is logged and the optimization still installs.
 
 **Why it is safe**
 
@@ -900,28 +902,109 @@ In Tracy builds, a `Rebuild lighting` zone surrounds the original rebuild in `Ru
 - Lights release their static shadow map between the two updates, but lights are removed by their own render command, and destroying a light component does the same without an update.
 - Components cannot be freed during the rebuild.
 - Render commands sent between keep their order.
+- The held-back rebuild is replaced by a later rebuild of the same world or runs at the end of the frame before the world is drawn, so the newer world state is always used. A pending world is only compared by pointer; only the world passed as the current argument is ever passed to the rebuild.
+- All callers except the HideMap one run the rebuild immediately as before, so objects added to the world see their lighting at once.
 
 **When it steps aside**
 
-- Option off: every hook calls only the original; a pending rebuild still runs at the end of `StartBattle` through the original.
-- RebuildLighting outside StartBattle, on another thread, with another return address, or option off: only the original runs.
+- Option off: every hook calls only the original; a pending rebuild still runs at the end of the frame through the original, and `RunRebuild` calls the original only.
+- `RebuildLighting` not the HideMap return address: the same world is cleared if pending, then the original rebuild runs at once.
+- Another world is pending when HideMap calls: this world's rebuild runs immediately.
+- `SendRenderState` with another world pending, a null pending world, or on another thread: only the original runs; the pending rebuild stays pending.
 - Nested `RunRebuild` (a batch is already active): only the original runs.
 - `UpdateScene` not matching an active batch: only the original runs.
-- Main module `.text` unavailable, any of the five patterns missing, or a call-target check failing: one warning, nothing installed.
-- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes all three hooks, resets the runtime state and keeps the pattern targets for the next device.
+- Main module `.text` unavailable, any of the main patterns missing, or a call-target check failing: one warning, nothing installed. If only the Tracy `LightDataLookup` hook or its `GetActiveMap` call cannot be resolved: one warning, the optimization still installs.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes all hooks, resets the runtime state and keeps the pattern targets for the next device.
 
 **Measured effect**
 
-- Fate29: worst battle start frame 44.3 -> 36.7 ms, next frame 23.4 -> 22.1 ms; object update work about 9 -> 2.3 ms; one rebuild skipped; 1882 + 1620 updates sent as one each; no visual error seen.
-- Baseline: 44.3 ms worst battle start frame in fate28; 282 + 157 single object updates per battle start; one batch of 155 objects took 0.53 ms.
-- Expected: about 34 ms.
+- Not measured yet for the rule that holds a HideMap rebuild until the next rebuild of the same world or the end of the frame.
+- Baseline (fate36/fate37): lighting rebuilds at battle entry take 5.2 ms (`HideActorAndVisibleLevel`), 5.9 ms (`FlushLevelStreaming` map add) and 6.5 ms (four frames later), recreating 3651, 4980 and 3031 static components. At battle end a rebuild of 2358 components takes 13 ms on the main thread and about 20 ms on the render thread.
+- Earlier version (deferral inside `StartBattle` only), fate29: worst battle start frame 44.3 -> 36.7 ms, next frame 23.4 -> 22.1 ms; object update work about 9 -> 2.3 ms; one rebuild skipped; 1882 + 1620 updates sent as one each; no visual error seen.
+- Earlier baseline: 44.3 ms worst battle start frame in fate28; 282 + 157 single object updates per battle start; one batch of 155 objects took 0.53 ms.
 
 **Code**
 
 - File: `src/games/fate-extra/lighting_updates.hpp`
-- Main functions: `HookStartBattle`, `HookRebuildLighting`, `HookUpdateScene`, `RunRebuild`, `OnInitDevice`, `OnDestroyDevice`
-- Target RVAs: `RebuildLighting` `0x36eb0f0`; `UpdateScene` `0x34ceae0`; `StartBattle` `0x17c42e0`; `HideMap` `0x17bcd20` with the `RebuildLighting` call at `0x17bce7d` (return address `0x17bce82`)
+- Main functions: `HookStartBattle`, `HookRebuildLighting`, `HookSendRenderState`, `HookUpdateScene`, `RunRebuild`, `OnInitDevice`, `OnDestroyDevice`; Tracy-only `HookLightDataLookup`
+- Target RVAs: `RebuildLighting` `0x36eb0f0`; `UpdateScene` `0x34ceae0`; `StartBattle` `0x17c42e0`; `SendRenderState` `0x36d0f50`; `HideMap` `0x17bcd20` with the `RebuildLighting` call at `0x17bce7d` (return address `0x17bce82`); Tracy-only `LightDataLookup` `0x353aed0` and `GetActiveMap` `0x36e3420` (called, not hooked)
 - Setting: label `Batch Lighting Updates`, key `BatchLightingUpdates`
+
+### Spread Memory Cleanup
+
+**What the game does**
+
+At battle end a full garbage collection runs in one tick of about 63 ms, about 51 ms of it in the collection: mark 8 ms, unhash 12.3 ms, purge 21.4 ms, table shrink 10.9 ms and trim 4 ms. `UEngine::ForceGarbageCollection(engine, full)` sets the elapsed time at engine `+0xA48` and, when `full` is true, sets the full flag at engine `+0xA4C`; it then starts the cleanup. The script path `ScriptCleanup` (`0x184c530`) loads the engine, sets `full = true` and tail-jumps into it, so its return address is not usable. The level call site `0x3a8a115` also passes `full = true`; travel and loading callers (`0x35923d0`, `0x10534f0`) pass it too. The exact requester in the traced battle end was not proven.
+
+**What we do**
+
+`memory_cleanup.hpp` finds `RequestCleanup` (`UEngine::ForceGarbageCollection`) at `0x3a1e3a0`, `ScriptCleanup` at `0x184c530` and the level call site at `0x3a8a115` by unique byte patterns. It checks that the `E9` at `ScriptCleanup + 0x09` and the `E8` at the level call site `+0x12` both target `RequestCleanup`, and sets the allowed return address to the level call site `+ 0x17`. It hooks `RequestCleanup` and `ScriptCleanup`.
+
+The `ScriptCleanup` hook sets a flag while its original runs and restores the previous value afterwards. The `RequestCleanup` hook calls the original with `full = false` instead of `true` when the option is on, `full` is true, and the call came from `ScriptCleanup` or its return address is the allowed level call-site return address. Everything else, including non-full calls and travel and loading callers, passes `full` unchanged.
+
+In Tracy builds the hook sends the message `Memory cleanup spread` when it changed the request, and `Full memory cleanup requested` when a full request passes unchanged.
+
+**Why it is safe**
+
+- With `full = false` the engine sets only the elapsed time (`+0xA48`) and starts a normal cleanup on the next tick; if the full flag at `+0xA4C` was already set by someone else it stays set.
+- Unhash and purge then run at 2 ms per tick (`gc.TimePerFrame`), the path the engine uses for its timed cleanups.
+- Travel and loading callers (`0x35923d0`, `0x10534f0`) therefore stay full.
+- The script path tail-jumps into `RequestCleanup`, so the flag and the separate hook cover it without relying on the unusable return address.
+
+**When it steps aside**
+
+- Option off: both hooks call only the original.
+- `full` is false: the original runs with `false` and nothing changes.
+- Any other caller (not `ScriptCleanup` and not the allowed level return address), including travel and loading: a full request passes unchanged.
+- Main module `.text` unavailable, a pattern missing or not unique, or a call-target check failing: one warning, nothing installed.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes both hooks and clears the flag; the pattern targets are kept for the next device.
+
+**Measured effect**
+
+- Not measured yet.
+- Baseline (fate36/fate37): the full garbage collection takes about 51 ms of the 63 ms tick at battle end: mark 8 ms, unhash 12.3 ms, purge 21.4 ms, table shrink 10.9 ms and trim 4 ms. Unhash and purge run at 2 ms per tick when spread.
+
+**Code**
+
+- File: `src/games/fate-extra/memory_cleanup.hpp`
+- Main functions: `HookRequestCleanup`, `HookScriptCleanup`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `0x3a1e3a0` (`UEngine::ForceGarbageCollection`), `0x184c530` (`ScriptCleanup`), level call site at `0x3a8a115` (allowed return address `0x3a8a12c`)
+- Setting: label `Spread Memory Cleanup`, key `SpreadMemoryCleanup`
+
+### Create Battle Characters One By One
+
+**What the game does**
+
+At battle entry `PostBattleLevelLoaded` (`0x17cad90`) spawns every battle character in one tick, about 21 ms. Each character comes from the "character files are loaded" callback `0x17c5ae0`. The callback calls the script event thunk `IsServantEncountOptimizeEnable` (`CreateAtOnce`, `0x1a3ba00`): if it returns true, the character is created at once; if it returns false, the game itself adds the character to `URecBattleLoadManager`'s queue (`AddJob`, `0x179e3d0`, 5 ms budget per tick), the way other battles do. In fate36 the direct path was taken for all characters; fate26-29 took the job path. The characters' assets are requested asynchronously in both modes, so a later creation is within the game's contract.
+
+**What we do**
+
+`battle_characters.hpp` finds the call site `0x17c5b45` in the callback `0x17c5ae0` by a unique byte pattern and checks that the `E8` at `+0x03` resolves to `CreateAtOnce` and that `CreateAtOnce` matches its expected 69-byte function prefix. It hooks `CreateAtOnce`. The hook calls the original; when the option is on, the return address is the call site's return address (`match + 0x08`) and the original returned true, it returns false instead. With false the game puts the character into `URecBattleLoadManager`'s queue itself.
+
+In Tracy builds the hook sends the message `Battle character queued` when it changed the result.
+
+**Why it is safe**
+
+- The queue with its 5 ms budget is the game's own path, used in other battles; the characters' assets are requested asynchronously in both modes.
+- Only this one callback call site is changed. Other callers of the thunk, and calls whose original result is false, keep the original result.
+
+**When it steps aside**
+
+- Option off, another return address, or the original returned false: the original result is returned.
+- Main module `.text` unavailable, the call-site pattern missing or not unique, the call target not resolving to `CreateAtOnce`, or the target prefix not matching: one warning, nothing installed.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook and keeps the pattern targets for the next device.
+
+**Measured effect**
+
+- Not measured yet.
+- Baseline (fate36/fate37): `PostBattleLevelLoaded` spawns every battle character in one tick, about 21 ms; the direct path is taken for all characters. Expected: creation is spread over later ticks at 5 ms per tick.
+
+**Code**
+
+- File: `src/games/fate-extra/battle_characters.hpp`
+- Main functions: `HookCreateAtOnce`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `0x1a3ba00` (`CreateAtOnce` / `IsServantEncountOptimizeEnable` thunk), callback `0x17c5ae0`, call site `0x17c5b45`
+- Setting: label `Create Battle Characters One By One`, key `CreateBattleCharactersOneByOne`
 
 ### Create Textures Early
 
@@ -2011,7 +2094,9 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Split Object Setup | Tracy zone `Set up objects` with text `<count> objects, <groups> groups` | Objects and characters appear correctly in battles, area changes, cutscenes and menus; no crash; Tracy shows more groups at battle start with the toggle on. A/B the toggle. |
 | Spread Battle Loading | Tracy zones `Capture sky` and `Show map part` with text; Tracy messages `Sky capture delayed` and `Map part delayed` | Battles (camera, characters, lighting, map), return, area changes, loading a save, toggle off and on, capture. Check the zones and messages; fate27: the 73.3 ms frame became 46, 24 and 16 ms. A map or sky light can appear up to a few frames later. |
 | Delay Battle Start | Tracy zone `Finish character load` with text `delayed 0/1`; Tracy message `Battle start delayed` | Several battles, watch the last character at the start, toggle off and on, capture. Expected: the last character can exist for one frame before the battle sets it up. |
-| Batch Lighting Updates | Tracy zone `Rebuild lighting` with text `N updates batched`; Tracy message `Lighting rebuild skipped` | Battle start and return, lighting and objects of both maps, characters' lighting, toggle off and on, area change, capture. |
+| Batch Lighting Updates | Tracy zone `Rebuild lighting` with text `<n> updates batched, light data: <same> same, <changed> changed, <new> new, active map same/changed`; Tracy message `Lighting rebuild skipped` | Battle start and return, lighting and objects of both maps, characters' lighting, toggle off and on, area change, capture. Check the light data counts and whether the active map changes. |
+| Spread Memory Cleanup | Tracy messages `Memory cleanup spread` and `Full memory cleanup requested` | Battle end and return, area changes, loading a save, toggle off and on. Expected: the long garbage collection tick after a battle is spread over frames; no crash, missing objects or corrupted objects. No visual change expected. |
+| Create Battle Characters One By One | Tracy message `Battle character queued` | Battle starts including the first battle, toggle off and on, and return to the map. Expected: characters are created through the game's own queue at 5 ms per tick; all characters appear and animate correctly. No visual change expected. |
 | Create Textures Early | Tracy zone `Create texture early` with text `WxHxD format F, K KB`; Tracy message `Early texture used`; Tracy log lines for the battle set summary and ready fill | One battle to learn, then restart or go back to the map, then a second battle in a capture; battle fog, shadows, reflections; toggle off and on. Limits: the first battle is not helped; about 20 MB more video memory (limit 64 MB); other resolution settings are learned again. |
 | Limit Texture Loading | Tracy message `Texture loading limit lowered: <old> -> 20 (<game thread or render thread>)`; watch unpacking time in Tracy | The game starts normally with no console command; the game's texture loading still works and textures arrive a little later. Largest unpacking in one frame is near 58 ms. Limits: always on; fixed cap 20, values at or below 20 stay; lowered values are restored at device destroy. |
 | Keep Render Textures | Tracy plots `Render texture pool MB` and `Render texture pool limit MB` | Cutscene camera switches with Tracy: after the first switch, no burst of `CreateResource` for the same screen textures, and the pool stays below the raised limit; textures, shadows and reflections look the same; toggle on and off to see the limit restored, and watch it drop back when video memory runs low (below 512 MB free; on again above 1024 MB); test area changes, menu, resolution change, quit. With Test Video Memory 8 GB `Video memory low` stays 0; with 6 GB it becomes 1. Limits: up to 384 MB more video memory; no effect when video memory is low, when the limit is already at or above the wanted value, or before the first `TickPoolElements` call. |
