@@ -359,6 +359,21 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return fate_extra::lighting_updates::state.installed; },
     },
     new renodx::utils::settings::Setting{
+        .key = "RebuildOnlyChangedLighting",
+        .binding = &options::rebuild_only_changed_lighting,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Rebuild Only Changed Lighting",
+        .section = "Performance",
+        .tooltip = "When the game switches maps, only rebuilds objects whose lighting changed. Needs Batch Lighting Updates.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::lighting_updates::state.installed
+                 && fate_extra::lighting_updates::state.keep_unchanged_available;
+        },
+    },
+    new renodx::utils::settings::Setting{
         .key = "SpreadMemoryCleanup",
         .binding = &options::spread_memory_cleanup,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,

@@ -9,6 +9,7 @@
 #include <cstring>
 #include <exception>
 #include <intrin.h>
+#include <unordered_map>
 #include <vector>
 
 #include <include/reshade.hpp>
@@ -19,10 +20,7 @@
 #include "./pattern_scan.hpp"
 #ifdef FATE_EXTRA_TRACY
 #include <format>
-#include <mutex>
-#include <shared_mutex>
 #include <string>
-#include <unordered_map>
 #include <tracy/Tracy.hpp>
 #endif
 
@@ -32,48 +30,38 @@ using RebuildLighting = void(__fastcall*)(uint8_t* world);
 using UpdateScene = void(__fastcall*)(uint8_t* component, void* scenes);
 using StartBattle = void*(__fastcall*)(void* instance, void* argument);
 using SendRenderState = void(__fastcall*)(uint8_t* world);
-#ifdef FATE_EXTRA_TRACY
-using LightDataLookup = void*(__fastcall*)(uint8_t* component, uint8_t* lod, bool check);
-using GetActiveMap = uint8_t*(__fastcall*)(uint8_t* world);
+using RebuildComponent = void(__fastcall*)(uint8_t* component);
+using LightDataLookup = uint8_t*(__fastcall*)(uint8_t* component, uint8_t* lod, bool check);
 
-struct LightDataKey {
-  uint8_t* lod = nullptr;
-  bool check = false;
-  bool operator==(const LightDataKey& other) const = default;
+struct LightVolumeEntry {
+  uint8_t value = 0u;
+  bool mixed = false;
 };
-
-struct LightDataKeyHash {
-  std::size_t operator()(const LightDataKey& key) const {
-    return static_cast<std::size_t>(reinterpret_cast<uintptr_t>(key.lod))
-           ^ (key.check ? static_cast<std::size_t>(0x9E3779B97F4A7C15ull) : 0u);
-  }
-};
-#endif
 
 struct State {
   RebuildLighting rebuild_lighting = nullptr;
   UpdateScene update_scene = nullptr;
   StartBattle start_battle = nullptr;
   SendRenderState send_render_state = nullptr;
+  RebuildComponent rebuild_component = nullptr;
+  LightDataLookup light_data_lookup = nullptr;
+  const uint8_t* create_proxy = nullptr;
+  const uint8_t* proxy_vtable = nullptr;
   const uint8_t* hide_map_return = nullptr;
   reshade::api::device* device = nullptr;
   bool installed = false;
+  bool keep_unchanged_available = false;
   std::atomic<uint32_t> battle_starts{0};
   DWORD thread_id = 0u;
+  DWORD game_thread_id = 0u;
   uint8_t* pending_world = nullptr;
   uint8_t* batch_world = nullptr;
   uint8_t* batch_component = nullptr;
+  std::vector<uint8_t*> kept;
+  std::unordered_map<uint8_t*, LightVolumeEntry> light_volumes;
 #ifdef FATE_EXTRA_TRACY
-  LightDataLookup light_data_lookup = nullptr;
-  GetActiveMap get_active_map = nullptr;
-  bool light_data_rebuilding = false;
-  uint32_t light_data_same = 0u;
-  uint32_t light_data_changed = 0u;
-  uint32_t light_data_new = 0u;
-  uint8_t* last_active_map = nullptr;
-  std::shared_mutex light_data_mutex;
-  std::unordered_map<LightDataKey, void*, LightDataKeyHash> light_data_results;
   uint32_t count = 0u;
+  uint32_t rebuilt = 0u;
 #endif
 };
 inline State state;
@@ -107,19 +95,153 @@ inline constexpr std::array<int, 48> SEND_RENDER_STATE_PATTERN = {
     0x33, 0xC4, 0x48, 0x89, 0x45, 0x60, 0x48, 0x8B, 0xF1, 0x48, 0x8D, 0x0D, -1, -1, -1, -1,
 };
 
-inline constexpr std::array<int, 35> REBUILD_COMPONENT_PATTERN = {
-    0x0F, 0xB6, 0x81, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9, 0x24, 0x03, 0x3C, 0x03, 0x75, 0x3F,
-    0x48, 0x8B, 0x01, 0xFF, 0x90, 0x00, 0x03, 0x00, 0x00, 0x33, 0xD2, 0x48, 0x8B, 0xCB, 0xE8, -1,
-    -1, -1, -1,
+inline constexpr std::array<int, 41> REBUILD_COMPONENT_PATTERN = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB6, 0x81, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9,
+    0x24, 0x03, 0x3C, 0x03, 0x75, 0x3F, 0x48, 0x8B, 0x01, 0xFF, 0x90, 0x00, 0x03, 0x00, 0x00, 0x33,
+    0xD2, 0x48, 0x8B, 0xCB, 0xE8, -1, -1, -1, -1,
 };
 
-#ifdef FATE_EXTRA_TRACY
-inline constexpr std::array<int, 42> LIGHT_DATA_LOOKUP_PATTERN = {
-    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24,
-    0x18, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xD9, 0x41, 0x0F, 0xB6, 0xE8, 0x48,
-    0x8B, 0x89, 0x40, 0x05, 0x00, 0x00, 0x48, 0x8B, 0xFA, 0x48, 0x85, 0xC9, 0x0F, 0x84,
+inline constexpr std::array<int, 52> CREATE_PROXY_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x81, 0x40, 0x05, 0x00,
+    0x00, 0x48, 0x8B, 0xF9, 0x48, 0x85, 0xC0, 0x74, 0x70, 0x48, 0x8B, 0x50, 0x70, 0x48, 0x85, 0xD2,
+    0x74, 0x67, 0x8B, 0x4A, 0x08, 0x85, 0xC9, 0x74, 0x60, 0x44, 0x8B, 0x80, 0x80, 0x00, 0x00, 0x00,
+    0xFF, 0xC9, 0x33, 0xDB,
 };
-#endif
+
+inline constexpr std::array<int, 37> LIGHT_DATA_LOOKUP_CALL_SITE_PATTERN = {
+    0xE8, -1, -1, -1, -1, 0x48, 0x85, 0xC0, 0x74, 0x23, 0x48, 0x8B, 0x08, 0x48, 0x8D, 0x50,
+    0x10, 0x49, 0x89, 0x4F, 0x10, 0x48, 0x8B, 0x48, 0x08, 0x49, 0x89, 0x4F, 0x18, 0x48, 0x8B, 0x48,
+    0x30, 0x49, 0x89, 0x4F, 0x20,
+};
+
+inline uint8_t LightVolumes(uint8_t* world) {
+  uint8_t* levels = nullptr;
+  int32_t level_count = 0;
+  std::memcpy(&levels, world + 0x138, sizeof(levels));
+  std::memcpy(&level_count, world + 0x140, sizeof(level_count));
+  if (levels == nullptr) return 0u;
+  uint8_t value = 0u;
+  for (int32_t i = 0; i < level_count; ++i) {
+    uint8_t* level = nullptr;
+    std::memcpy(&level, levels + static_cast<std::size_t>(i) * sizeof(uint8_t*), sizeof(level));
+    if (level == nullptr) continue;
+    uint8_t* volume = nullptr;
+    std::memcpy(&volume, level + 0x140, sizeof(volume));
+    if (volume != nullptr) {
+      uint8_t enabled = 0u;
+      std::memcpy(&enabled, volume + 8, sizeof(enabled));
+      if (enabled != 0u) {
+        value |= 1u;
+      }
+    }
+    std::memcpy(&volume, level + 0x148, sizeof(volume));
+    if (volume != nullptr) {
+      uint8_t enabled = 0u;
+      std::memcpy(&enabled, volume + 8, sizeof(enabled));
+      if (enabled != 0u) {
+        value |= 2u;
+      }
+    }
+  }
+  return value;
+}
+
+inline void SampleLightVolumes(uint8_t* world) {
+  if (world == nullptr) return;
+  const auto found = state.light_volumes.find(world);
+  if (found != state.light_volumes.end() && found->second.mixed) return;
+  const uint8_t value = LightVolumes(world);
+  if (found == state.light_volumes.end()) {
+    state.light_volumes.emplace(world, LightVolumeEntry{.value = value, .mixed = false});
+    return;
+  }
+  if (found->second.value != value) {
+    found->second.mixed = true;
+  }
+}
+
+inline bool LightDataUnchanged(uint8_t* component) {
+  uint8_t* vtable = nullptr;
+  std::memcpy(&vtable, component, sizeof(vtable));
+  if (vtable == nullptr) return false;
+  const uint8_t* create_proxy = nullptr;
+  std::memcpy(&create_proxy, vtable + 0x6E8, sizeof(create_proxy));
+  if (create_proxy != state.create_proxy) return false;
+  uint8_t* proxy = nullptr;
+  std::memcpy(&proxy, component + 0x4D8, sizeof(proxy));
+  if (proxy == nullptr) return false;
+  const uint8_t* proxy_vtable = nullptr;
+  std::memcpy(&proxy_vtable, proxy, sizeof(proxy_vtable));
+  if (proxy_vtable != state.proxy_vtable) return false;
+  uint8_t* lod_data = nullptr;
+  int32_t lod_count = 0;
+  std::memcpy(&lod_data, component + 0x578, sizeof(lod_data));
+  std::memcpy(&lod_count, component + 0x580, sizeof(lod_count));
+  uint8_t* infos = nullptr;
+  int32_t info_count = 0;
+  std::memcpy(&infos, proxy + 0x1D0, sizeof(infos));
+  std::memcpy(&info_count, proxy + 0x1D8, sizeof(info_count));
+  int32_t min_lod = 0;
+  std::memcpy(&min_lod, proxy + 0x754, sizeof(min_lod));
+  if (lod_count > 0 && min_lod > 0) return false;
+  uint8_t mode = 0u;
+  std::memcpy(&mode, component + 0x2BB, sizeof(mode));
+  bool share = false;
+  uint8_t* share_holder = nullptr;
+  std::memcpy(&share_holder, proxy + 0x1C0, sizeof(share_holder));
+  if (share_holder != nullptr) {
+    uint8_t holder_share = 0u;
+    std::memcpy(&holder_share, share_holder + 0x5C, sizeof(holder_share));
+    share = holder_share != 0u;
+  }
+  uint8_t component_share = 0u;
+  std::memcpy(&component_share, component + 0x538, sizeof(component_share));
+  if (component_share != 0u) {
+    share = true;
+  }
+  bool lod0_looked_up = false;
+  uint8_t* lod0_data = nullptr;
+  for (int32_t i = 0; i < info_count; ++i) {
+    uint8_t* expected_0 = nullptr;
+    uint8_t* expected_1 = nullptr;
+    uint8_t* expected_2 = nullptr;
+    if (mode != 2u) {
+      if (i < lod_count) {
+        uint8_t* data =
+            state.light_data_lookup(component, lod_data + static_cast<std::size_t>(i) * 0x90u, true);
+        if (i == 0) {
+          lod0_looked_up = true;
+          lod0_data = data;
+        }
+        if (data != nullptr) {
+          std::memcpy(&expected_0, data, sizeof(expected_0));
+          std::memcpy(&expected_1, data + 0x08, sizeof(expected_1));
+          std::memcpy(&expected_2, data + 0x30, sizeof(expected_2));
+        }
+      }
+      if (i > 0 && share && lod_count > 0) {
+        if (!lod0_looked_up) {
+          lod0_looked_up = true;
+          lod0_data = state.light_data_lookup(component, lod_data, true);
+        }
+        if (lod0_data != nullptr) {
+          std::memcpy(&expected_0, lod0_data, sizeof(expected_0));
+          std::memcpy(&expected_1, lod0_data + 0x08, sizeof(expected_1));
+          std::memcpy(&expected_2, lod0_data + 0x30, sizeof(expected_2));
+        }
+      }
+    }
+    uint8_t* actual_0 = nullptr;
+    uint8_t* actual_1 = nullptr;
+    uint8_t* actual_2 = nullptr;
+    uint8_t* const info = infos + static_cast<std::size_t>(i) * 0x90u;
+    std::memcpy(&actual_0, info + 0x10, sizeof(actual_0));
+    std::memcpy(&actual_1, info + 0x18, sizeof(actual_1));
+    std::memcpy(&actual_2, info + 0x20, sizeof(actual_2));
+    if (actual_0 != expected_0 || actual_1 != expected_1 || actual_2 != expected_2) return false;
+  }
+  return true;
+}
 
 inline void RunRebuild(uint8_t* world) {
   if (options::batch_lighting_updates == 0.f || state.batch_world != nullptr) {
@@ -131,42 +253,46 @@ inline void RunRebuild(uint8_t* world) {
   state.batch_component = nullptr;
 #ifdef FATE_EXTRA_TRACY
   state.count = 0u;
+  state.rebuilt = 0u;
+#endif
   {
+#ifdef FATE_EXTRA_TRACY
     ZoneScopedN("Rebuild lighting");
-    {
-      std::lock_guard<std::shared_mutex> lock(state.light_data_mutex);
-      state.light_data_rebuilding = true;
-      state.light_data_same = 0u;
-      state.light_data_changed = 0u;
-      state.light_data_new = 0u;
-    }
+#endif
     state.rebuild_lighting(world);
-    uint8_t* const active_map = (state.get_active_map != nullptr ? state.get_active_map(world) : nullptr);
-    uint32_t same = 0u;
-    uint32_t changed = 0u;
-    uint32_t new_count = 0u;
-    bool active_map_changed = false;
-    {
-      std::lock_guard<std::shared_mutex> lock(state.light_data_mutex);
-      state.light_data_rebuilding = false;
-      same = state.light_data_same;
-      changed = state.light_data_changed;
-      new_count = state.light_data_new;
-      if (state.get_active_map != nullptr) {
-        active_map_changed = active_map != state.last_active_map;
-        state.last_active_map = active_map;
+#ifdef FATE_EXTRA_TRACY
+    const std::size_t kept_count = state.kept.size();
+    bool rebuilt_kept = false;
+#endif
+    if (state.keep_unchanged_available) {
+      const uint8_t value = LightVolumes(world);
+      const auto found = state.light_volumes.find(world);
+      const bool light_volumes_changed =
+          found == state.light_volumes.end() || found->second.mixed || found->second.value != value;
+      if (light_volumes_changed) {
+        for (uint8_t* component : state.kept) {
+#ifdef FATE_EXTRA_TRACY
+          ++state.rebuilt;
+          rebuilt_kept = true;
+#endif
+          state.rebuild_component(component);
+        }
       }
+      state.light_volumes[world] = LightVolumeEntry{.value = value, .mixed = false};
+      state.kept.clear();
     }
+#ifdef FATE_EXTRA_TRACY
     if (TracyIsConnected) {
-      const std::string text = std::format(
-          "{} updates batched, light data: {} same, {} changed, {} new, active map {}",
-          state.count, same, changed, new_count, (active_map_changed ? "changed" : "same"));
+      std::string text = std::format(
+          "{} updates batched, {} objects kept, {} rebuilt",
+          state.count, (rebuilt_kept ? 0u : kept_count), state.rebuilt);
+      if (rebuilt_kept) {
+        text += ", light volumes changed";
+      }
       ZoneText(text.data(), text.size());
     }
-  }
-#else
-  state.rebuild_lighting(world);
 #endif
+  }
   uint8_t* const component = state.batch_component;
   state.batch_world = nullptr;
   state.batch_component = nullptr;
@@ -223,55 +349,53 @@ inline void __fastcall HookSendRenderState(uint8_t* world) {
     RunRebuild(world);
   }
   state.send_render_state(world);
+  state.game_thread_id = GetCurrentThreadId();
+  if (state.keep_unchanged_available) {
+    SampleLightVolumes(world);
+  }
 }
 
 inline void __fastcall HookUpdateScene(uint8_t* component, void* scenes) {
+  uint8_t* world = nullptr;
+  if (component != nullptr) {
+    std::memcpy(&world, component + 0xA8, sizeof(world));
+  }
   if (state.batch_world != nullptr
       && GetCurrentThreadId() == state.thread_id
       && scenes == nullptr
-      && component != nullptr) {
-    uint8_t* world = nullptr;
-    std::memcpy(&world, component + 0xA8, sizeof(world));
-    if (world == state.batch_world) {
-      state.batch_component = component;
+      && component != nullptr
+      && world == state.batch_world) {
+    state.batch_component = component;
 #ifdef FATE_EXTRA_TRACY
-      ++state.count;
+    ++state.count;
 #endif
-      return;
-    }
+    return;
+  }
+  if (state.keep_unchanged_available
+      && world != nullptr
+      && GetCurrentThreadId() == state.game_thread_id) {
+    SampleLightVolumes(world);
   }
   state.update_scene(component, scenes);
 }
 
-#ifdef FATE_EXTRA_TRACY
-inline void* __fastcall HookLightDataLookup(uint8_t* component, uint8_t* lod, bool check) {
-  void* const result = state.light_data_lookup(component, lod, check);
-  {
-    std::lock_guard<std::shared_mutex> lock(state.light_data_mutex);
-    const LightDataKey key{.lod = lod, .check = check};
-    const auto found = state.light_data_results.find(key);
-    if (found == state.light_data_results.end()) {
-      state.light_data_results.emplace(key, result);
-      if (state.light_data_rebuilding) {
-        ++state.light_data_new;
-      }
-    } else if (found->second == result) {
-      if (state.light_data_rebuilding) {
-        ++state.light_data_same;
-      }
-    } else {
-      if (state.light_data_rebuilding) {
-        ++state.light_data_changed;
-      }
-      found->second = result;
-    }
-    if (state.light_data_results.size() > 200000u) {
-      state.light_data_results.clear();
+inline void __fastcall HookRebuildComponent(uint8_t* component) {
+  if (options::rebuild_only_changed_lighting != 0.f
+      && state.batch_world != nullptr
+      && GetCurrentThreadId() == state.thread_id
+      && component != nullptr) {
+    uint8_t* world = nullptr;
+    std::memcpy(&world, component + 0xA8, sizeof(world));
+    if (world == state.batch_world && LightDataUnchanged(component)) {
+      state.kept.push_back(component);
+      return;
     }
   }
-  return result;
-}
+#ifdef FATE_EXTRA_TRACY
+  ++state.rebuilt;
 #endif
+  state.rebuild_component(component);
+}
 
 inline void OnInitDevice(reshade::api::device* device) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
@@ -296,14 +420,11 @@ inline void OnInitDevice(reshade::api::device* device) {
         pattern_scan::FindUniquePattern(text.begin, text.size, HIDE_MAP_CALL_SITE_PATTERN);
     const uint8_t* const send_render_state =
         pattern_scan::FindUniquePattern(text.begin, text.size, SEND_RENDER_STATE_PATTERN);
-    const uint8_t* const rebuild_component =
-        pattern_scan::FindUniquePattern(text.begin, text.size, REBUILD_COMPONENT_PATTERN);
     if (rebuild_lighting == nullptr
         || update_scene == nullptr
         || start_battle == nullptr
         || hide_map_call_site == nullptr
-        || send_render_state == nullptr
-        || rebuild_component == nullptr) {
+        || send_render_state == nullptr) {
       renodx::utils::log::w(
           "fate-extra lighting_updates: one or more patterns were not found; Batch Lighting Updates unavailable.");
       return;
@@ -322,8 +443,7 @@ inline void OnInitDevice(reshade::api::device* device) {
              && static_cast<std::size_t>(target_offset)
                     == static_cast<std::size_t>(function - text.begin);
     };
-    if (!call_targets(hide_map_call_site, 0x0Bu, rebuild_lighting)
-        || !call_targets(rebuild_component, 0x1Eu, update_scene)) {
+    if (!call_targets(hide_map_call_site, 0x0Bu, rebuild_lighting)) {
       renodx::utils::log::w(
           "fate-extra lighting_updates: call site checks do not match; Batch Lighting Updates unavailable.");
       return;
@@ -334,45 +454,102 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.start_battle = reinterpret_cast<StartBattle>(const_cast<uint8_t*>(start_battle));
     state.send_render_state = reinterpret_cast<SendRenderState>(const_cast<uint8_t*>(send_render_state));
     state.hide_map_return = hide_map_call_site + 0x10u;
-#ifdef FATE_EXTRA_TRACY
-    const uint8_t* const light_data_lookup =
-        pattern_scan::FindUniquePattern(text.begin, text.size, LIGHT_DATA_LOOKUP_PATTERN);
-    bool light_data_lookup_valid = false;
-    if (light_data_lookup != nullptr) {
-      const std::size_t match_offset = static_cast<std::size_t>(light_data_lookup - text.begin);
-      if (match_offset + 0x93u + 5u <= text.size && light_data_lookup[0x93u] == 0xE8) {
+
+    const uint8_t* const rebuild_component =
+        pattern_scan::FindUniquePattern(text.begin, text.size, REBUILD_COMPONENT_PATTERN);
+    const uint8_t* const create_proxy =
+        pattern_scan::FindUniquePattern(text.begin, text.size, CREATE_PROXY_PATTERN);
+    const uint8_t* const light_data_lookup_call_site =
+        pattern_scan::FindUniquePattern(text.begin, text.size, LIGHT_DATA_LOOKUP_CALL_SITE_PATTERN);
+    bool keep_unchanged_valid = rebuild_component != nullptr
+                                && create_proxy != nullptr
+                                && light_data_lookup_call_site != nullptr;
+    const uint8_t* proxy_vtable = nullptr;
+    const uint8_t* light_data_lookup = nullptr;
+    if (keep_unchanged_valid) {
+      keep_unchanged_valid = call_targets(rebuild_component, 0x24u, update_scene);
+    }
+    if (keep_unchanged_valid) {
+      const std::size_t create_proxy_offset = static_cast<std::size_t>(create_proxy - text.begin);
+      if (create_proxy_offset + 0x73u + 5u > text.size || create_proxy[0x73u] != 0xE8) {
+        keep_unchanged_valid = false;
+      } else {
         int32_t displacement = 0;
-        std::memcpy(&displacement, light_data_lookup + 0x94u, sizeof(displacement));
-        const intptr_t target_offset =
-            static_cast<intptr_t>(match_offset + 0x93u + 5u) + displacement;
-        if (target_offset >= 0 && static_cast<std::size_t>(target_offset) < text.size) {
-          state.get_active_map =
-              reinterpret_cast<GetActiveMap>(const_cast<uint8_t*>(text.begin + target_offset));
-          light_data_lookup_valid = true;
+        std::memcpy(&displacement, create_proxy + 0x74u, sizeof(displacement));
+        const intptr_t proxy_constructor_offset =
+            static_cast<intptr_t>(create_proxy_offset + 0x73u + 5u) + displacement;
+        if (proxy_constructor_offset < 0
+            || static_cast<std::size_t>(proxy_constructor_offset) + 0x47u > text.size) {
+          keep_unchanged_valid = false;
+        } else {
+          const uint8_t* const proxy_constructor = text.begin + proxy_constructor_offset;
+          static constexpr uint8_t PROXY_VTABLE_INSTRUCTION[] = {0x48, 0x8D, 0x05};
+          static constexpr uint8_t PROXY_INFO_OFFSET_INSTRUCTION[] = {
+              0x4C, 0x8D, 0xB6, 0xD0, 0x01, 0x00, 0x00};
+          if (std::memcmp(
+                  proxy_constructor + 0x36, PROXY_VTABLE_INSTRUCTION,
+                  sizeof(PROXY_VTABLE_INSTRUCTION))
+                  != 0
+              || std::memcmp(
+                     proxy_constructor + 0x40, PROXY_INFO_OFFSET_INSTRUCTION,
+                     sizeof(PROXY_INFO_OFFSET_INSTRUCTION))
+                     != 0) {
+            keep_unchanged_valid = false;
+          } else {
+            int32_t vtable_displacement = 0;
+            std::memcpy(&vtable_displacement, proxy_constructor + 0x39u, sizeof(vtable_displacement));
+            const uintptr_t vtable_address =
+                reinterpret_cast<uintptr_t>(proxy_constructor + 0x36 + 7)
+                + static_cast<intptr_t>(vtable_displacement);
+            proxy_vtable = reinterpret_cast<const uint8_t*>(vtable_address);
+          }
         }
       }
     }
-    if (light_data_lookup_valid) {
+    if (keep_unchanged_valid) {
+      const std::size_t lookup_offset =
+          static_cast<std::size_t>(light_data_lookup_call_site - text.begin);
+      if (lookup_offset + 5u > text.size || light_data_lookup_call_site[0] != 0xE8) {
+        keep_unchanged_valid = false;
+      } else {
+        int32_t displacement = 0;
+        std::memcpy(&displacement, light_data_lookup_call_site + 1u, sizeof(displacement));
+        const intptr_t target_offset = static_cast<intptr_t>(lookup_offset + 5u) + displacement;
+        if (target_offset < 0 || static_cast<std::size_t>(target_offset) >= text.size) {
+          keep_unchanged_valid = false;
+        } else {
+          light_data_lookup = text.begin + target_offset;
+        }
+      }
+    }
+    if (keep_unchanged_valid) {
+      state.rebuild_component =
+          reinterpret_cast<RebuildComponent>(const_cast<uint8_t*>(rebuild_component));
       state.light_data_lookup =
           reinterpret_cast<LightDataLookup>(const_cast<uint8_t*>(light_data_lookup));
+      state.create_proxy = create_proxy;
+      state.proxy_vtable = proxy_vtable;
+      state.keep_unchanged_available = true;
     } else {
-      state.light_data_lookup = nullptr;
-      state.get_active_map = nullptr;
       renodx::utils::log::w(
-          "fate-extra lighting_updates: light data lookup pattern or call check does not match; light data statistics unavailable.");
+          "fate-extra lighting_updates: Rebuild Only Changed Lighting patterns or checks do not match; "
+          "Rebuild Only Changed Lighting unavailable.");
     }
-#endif
   }
 
   if (state.rebuild_lighting == nullptr) return;
   state.device = device;
   try {
-    const std::array hooks = {
+    std::vector<renodx::utils::detour::Function> hooks = {
         renodx::utils::detour::Function(&state.rebuild_lighting, &HookRebuildLighting),
         renodx::utils::detour::Function(&state.update_scene, &HookUpdateScene),
         renodx::utils::detour::Function(&state.start_battle, &HookStartBattle),
         renodx::utils::detour::Function(&state.send_render_state, &HookSendRenderState),
     };
+    if (state.keep_unchanged_available && state.rebuild_component != nullptr) {
+      hooks.push_back(
+          renodx::utils::detour::Function(&state.rebuild_component, &HookRebuildComponent));
+    }
     renodx::utils::detour::Install(hooks);
     state.installed = true;
   } catch (const std::exception& error) {
@@ -380,43 +557,26 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.update_scene = nullptr;
     state.start_battle = nullptr;
     state.send_render_state = nullptr;
+    state.rebuild_component = nullptr;
+    state.light_data_lookup = nullptr;
+    state.create_proxy = nullptr;
+    state.proxy_vtable = nullptr;
+    state.keep_unchanged_available = false;
     state.hide_map_return = nullptr;
     state.thread_id = 0u;
+    state.game_thread_id = 0u;
     state.pending_world = nullptr;
     state.batch_world = nullptr;
     state.batch_component = nullptr;
+    state.kept.clear();
+    state.light_volumes.clear();
 #ifdef FATE_EXTRA_TRACY
-    state.light_data_lookup = nullptr;
-    state.get_active_map = nullptr;
-    {
-      std::lock_guard<std::shared_mutex> lock(state.light_data_mutex);
-      state.light_data_results.clear();
-      state.light_data_rebuilding = false;
-      state.light_data_same = 0u;
-      state.light_data_changed = 0u;
-      state.light_data_new = 0u;
-      state.last_active_map = nullptr;
-    }
     state.count = 0u;
+    state.rebuilt = 0u;
 #endif
     state.device = nullptr;
     renodx::utils::log::e("fate-extra lighting_updates: hook installation failed: ", error.what());
   }
-#ifdef FATE_EXTRA_TRACY
-  if (state.installed && state.light_data_lookup != nullptr) {
-    try {
-      const std::array hooks = {
-          renodx::utils::detour::Function(&state.light_data_lookup, &HookLightDataLookup),
-      };
-      renodx::utils::detour::Install(hooks);
-    } catch (const std::exception& error) {
-      state.light_data_lookup = nullptr;
-      state.get_active_map = nullptr;
-      renodx::utils::log::w(
-          "fate-extra lighting_updates: light data lookup hook installation failed: ", error.what());
-    }
-  }
-#endif
 }
 
 inline void OnDestroyDevice(reshade::api::device* device) {
@@ -429,11 +589,10 @@ inline void OnDestroyDevice(reshade::api::device* device) {
           renodx::utils::detour::Function(&state.start_battle, &HookStartBattle),
           renodx::utils::detour::Function(&state.send_render_state, &HookSendRenderState),
       };
-#ifdef FATE_EXTRA_TRACY
-      if (state.light_data_lookup != nullptr) {
-        hooks.push_back(renodx::utils::detour::Function(&state.light_data_lookup, &HookLightDataLookup));
+      if (state.keep_unchanged_available && state.rebuild_component != nullptr) {
+        hooks.push_back(
+            renodx::utils::detour::Function(&state.rebuild_component, &HookRebuildComponent));
       }
-#endif
       renodx::utils::detour::Uninstall(hooks);
     }
   } catch (const std::exception& error) {
@@ -442,20 +601,15 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   }
   // The pattern scan runs once per process, so keep the targets for the next device.
   state.thread_id = 0u;
+  state.game_thread_id = 0u;
   state.pending_world = nullptr;
   state.batch_world = nullptr;
   state.batch_component = nullptr;
+  state.kept.clear();
+  state.light_volumes.clear();
 #ifdef FATE_EXTRA_TRACY
-  {
-    std::lock_guard<std::shared_mutex> lock(state.light_data_mutex);
-    state.light_data_results.clear();
-    state.light_data_rebuilding = false;
-    state.light_data_same = 0u;
-    state.light_data_changed = 0u;
-    state.light_data_new = 0u;
-    state.last_active_map = nullptr;
-  }
   state.count = 0u;
+  state.rebuilt = 0u;
 #endif
   state.device = nullptr;
   state.installed = false;
