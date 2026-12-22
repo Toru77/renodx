@@ -12,6 +12,7 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #ifdef FATE_EXTRA_TRACY
@@ -30,6 +31,8 @@
 #include "./visible_characters.hpp"
 
 namespace fate_extra::last_text_only {
+
+using namespace std::string_view_literals;
 
 struct FString {
   wchar_t* data = nullptr;
@@ -118,7 +121,12 @@ inline constexpr std::array<int, 122> GENERATE_TEXT_CALL_PATTERN = {
     0x20, 0xE8, -1, -1, -1, -1, 0xEB, 0x1C, 0x4C, 0x8B, 0x83, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x54, 0x24,
     0x20, 0x49, 0x8B, 0x40, 0x20, 0x48, 0x89, 0x83, 0x80, 0x00, 0x00, 0x00, 0xE8, -1, -1, -1, -1, 0x48, 0x8B,
     0x43, 0x20, 0x48, 0x8D, 0x54, 0x24, 0x20, 0x48, 0x85, 0xC0, 0x48, 0x8B, 0xCE, 0x40, 0x0F, 0x95, 0xC7, 0x48,
-    0x03, 0xF8, 0x48, 0x89, 0x7B, 0x20, 0xE8, 0x96, 0x17, 0xE3, 0xFF,
+    0x03, 0xF8, 0x48, 0x89, 0x7B, 0x20, 0xE8, -1, -1, -1, -1,
+};
+
+inline constexpr std::array<int, 28> STRUCT_SERIALIZE_PATTERN = {
+    0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x56, 0x48, 0x8D, 0xAC, 0x24, 0x30, 0xFF, 0xFF, 0xFF, 0x48,
+    0x81, 0xEC, 0xD0, 0x01, 0x00, 0x00, 0x48, 0x8B, 0xDA, 0x48, 0x8B, 0xF1,
 };
 
 inline constexpr std::array<int, 147> SLATE_TICK_PATTERN = {
@@ -177,9 +185,44 @@ inline constexpr std::array<int, 72> TEXT_BOX_TICK_PATTERN = {
     0x28, 0xC7, 0xF3, 0x0F, 0x58, 0x83, 0xE8, 0x04, 0x00, 0x00, 0xF3, 0x0F, 0x5E, 0x8B, 0x00, 0x05, 0x00, 0x00,
 };
 
-inline constexpr std::array<uint8_t, 7> APPLY_CONFIG_TEXT_FIELD_BYTES = {
-    0x48, 0x8D, 0x95, 0x30, 0x05, 0x00, 0x00,
-};
+// UStruct: super struct, first child field and UField next field.
+inline constexpr std::array<pattern_scan::ByteCheck, 3> STRUCT_SERIALIZE_CHECKS = {{
+    {.offset = 0x5Fu, .bytes = "\x4C\x8B\x76\x40"sv},
+    {.offset = 0x168u, .bytes = "\x48\x8B\x7E\x48"sv},
+    {.offset = 0x1AFu, .bytes = "\x48\x8B\x7F\x28"sv},
+}};
+
+// URecTextMultiLine tick: typing done, auto advance, wait time and scroll position.
+inline constexpr std::array<pattern_scan::ByteCheck, 4> TEXT_BOX_TICK_CHECKS = {{
+    {.offset = 0x8Eu, .bytes = "\x80\xBB\xEC\x04\x00\x00\x01"sv},
+    {.offset = 0x97u, .bytes = "\x80\xBB\x28\x04\x00\x00\x01"sv},
+    {.offset = 0xA0u, .bytes = "\xF3\x0F\x10\x83\x08\x05\x00\x00"sv},
+    {.offset = 0xD0u, .bytes = "\xF3\x0F\x10\xB3\x0C\x05\x00\x00"sv},
+}};
+
+// URecTextMultiLine row count.
+inline constexpr std::array<pattern_scan::ByteCheck, 1> ROW_COUNT_CHECKS = {{
+    {.offset = 0x316u, .bytes = "\x48\x63\xB7\x50\x04\x00\x00"sv},
+}};
+
+// FMinimalViewInfo position and rotation floats.
+inline constexpr std::array<pattern_scan::ByteCheck, 4> VIEW_COPY_CHECKS = {{
+    {.offset = 0xAu, .bytes = "\xF2\x0F\x10\x02"sv},
+    {.offset = 0x18u, .bytes = "\x8B\x42\x08"sv},
+    {.offset = 0x1Eu, .bytes = "\xF2\x0F\x10\x42\x0C"sv},
+    {.offset = 0x28u, .bytes = "\x8B\x42\x14"sv},
+}};
+
+// APlayerCameraManager next view target.
+inline constexpr std::array<pattern_scan::ByteCheck, 1> VIEW_TARGET_CHECKS = {{
+    {.offset = 0xAu, .bytes = "\x48\x83\xB9\xE0\x16\x00\x00\x00"sv},
+}};
+
+// URecTextMultiLine stored text and count.
+inline constexpr std::array<pattern_scan::ByteCheck, 2> APPLY_CONFIG_CHECKS = {{
+    {.offset = 0xB0u, .bytes = "\x48\x8D\x95\x30\x05\x00\x00"sv},
+    {.offset = 0xBEu, .bytes = "\x8B\x42\x08"sv},
+}};
 
 inline bool IsSubtitleWindow(uint8_t* widget) {
   if (state.subtitles_window_name == 0u) {
@@ -763,13 +806,6 @@ inline void OnInitDevice(reshade::api::device* device) {
           "fate-extra last_text_only: main module headers are invalid; Build Only Last Text unavailable.");
       return;
     }
-    const uint8_t* const generate_text_call =
-        pattern_scan::FindUniquePattern(text.begin, text.size, GENERATE_TEXT_CALL_PATTERN);
-    if (generate_text_call == nullptr) {
-      renodx::utils::log::e(
-          "fate-extra last_text_only: GenerateText exec thunk pattern not found; Build Only Last Text unavailable.");
-      return;
-    }
     const uint8_t* const generate_text_body =
         pattern_scan::FindUniquePattern(text.begin, text.size, GENERATE_TEXT_PATTERN);
     if (generate_text_body == nullptr) {
@@ -777,19 +813,25 @@ inline void OnInitDevice(reshade::api::device* device) {
           "fate-extra last_text_only: GenerateText body pattern not found; Build Only Last Text unavailable.");
       return;
     }
-    const std::size_t thunk_offset = static_cast<std::size_t>(generate_text_call - text.begin);
-    if (thunk_offset + 0x7Au > text.size || generate_text_call[0x75] != 0xE8) {
+    const uint8_t* const generate_text_call = pattern_scan::FindUniquePattern(
+        text.begin, text.size, GENERATE_TEXT_CALL_PATTERN, [&](const uint8_t* match) {
+          return pattern_scan::ResolveCall(text, match + 0x75) == generate_text_body;
+        });
+    if (generate_text_call == nullptr) {
       renodx::utils::log::e(
-          "fate-extra last_text_only: GenerateText exec thunk call check does not match; Build Only Last Text unavailable.");
+          "fate-extra last_text_only: GenerateText exec thunk pattern not found; Build Only Last Text unavailable.");
       return;
     }
-    int32_t displacement = 0;
-    std::memcpy(&displacement, generate_text_call + 0x76, sizeof(displacement));
-    const intptr_t target_offset = static_cast<intptr_t>(thunk_offset + 0x7Au) + displacement;
-    if (target_offset < 0 || static_cast<std::size_t>(target_offset) >= text.size
-        || text.begin + target_offset != generate_text_body) {
+    const uint8_t* const struct_serialize =
+        pattern_scan::FindUniquePattern(text.begin, text.size, STRUCT_SERIALIZE_PATTERN);
+    if (struct_serialize == nullptr) {
       renodx::utils::log::e(
-          "fate-extra last_text_only: GenerateText exec thunk target does not match the body; Build Only Last Text unavailable.");
+          "fate-extra last_text_only: UStruct serialize pattern not found; Build Only Last Text unavailable.");
+      return;
+    }
+    if (!pattern_scan::MatchesAll(text, struct_serialize, STRUCT_SERIALIZE_CHECKS)) {
+      renodx::utils::log::e(
+          "fate-extra last_text_only: UStruct fields do not match; Build Only Last Text unavailable.");
       return;
     }
     const uint8_t* const slate_tick =
@@ -807,23 +849,48 @@ inline void OnInitDevice(reshade::api::device* device) {
           "fate-extra last_text_only: icon visibility pattern not found; Build Only Last Text unavailable.");
       return;
     }
+    const uint8_t* const body_create = pattern_scan::ResolveCall(text, generate_text_body + 0x3A);
     const uint8_t* const text_box_tick =
         pattern_scan::FindUniquePattern(text.begin, text.size, TEXT_BOX_TICK_PATTERN);
-    state.split_available = text_box_tick != nullptr;
-    if (!state.split_available) {
+    if (text_box_tick == nullptr) {
+      state.split_available = false;
       renodx::utils::log::w(
           "fate-extra last_text_only: text box tick pattern not found; "
           "Split Subtitle Work will not split lines.");
+    } else if (!pattern_scan::MatchesAll(text, text_box_tick, TEXT_BOX_TICK_CHECKS)
+               || body_create == nullptr
+               || !pattern_scan::MatchesAll(text, body_create, ROW_COUNT_CHECKS)) {
+      state.split_available = false;
+      renodx::utils::log::w(
+          "fate-extra last_text_only: text box tick or row fields do not match; "
+          "Split Subtitle Work will not split lines.");
+    } else {
+      state.split_available = true;
     }
     const uint8_t* const current_view =
         pattern_scan::FindUniquePattern(text.begin, text.size, CURRENT_VIEW_PATTERN);
     const uint8_t* const last_view =
         pattern_scan::FindUniquePattern(text.begin, text.size, LAST_VIEW_PATTERN);
-    state.views_available = current_view != nullptr && last_view != nullptr;
-    if (!state.views_available) {
+    if (current_view == nullptr || last_view == nullptr) {
+      state.views_available = false;
       renodx::utils::log::w(
           "fate-extra last_text_only: camera view patterns not found; "
           "subtitle lines will not wait for camera cuts.");
+    } else {
+      const uint8_t* const cutscene_tick = pattern_scan::FindUniquePattern(
+          text.begin, text.size, visible_characters::CUTSCENE_TICK_PATTERN);
+      const uint8_t* const view_target =
+          cutscene_tick != nullptr ? pattern_scan::ResolveCall(text, cutscene_tick + 0x8D) : nullptr;
+      const uint8_t* const view_copy = pattern_scan::ResolveCall(text, current_view + 0x13);
+      state.views_available =
+          view_target != nullptr && pattern_scan::MatchesAll(text, view_target, VIEW_TARGET_CHECKS)
+          && view_copy != nullptr && pattern_scan::MatchesAll(text, view_copy, VIEW_COPY_CHECKS)
+          && pattern_scan::ResolveCall(text, last_view + 0x13) == view_copy;
+      if (!state.views_available) {
+        renodx::utils::log::w(
+            "fate-extra last_text_only: camera view fields do not match; "
+            "subtitle lines will not wait for camera cuts.");
+      }
     }
     state.generate_text_exec =
         reinterpret_cast<GenerateTextCall>(const_cast<uint8_t*>(generate_text_call));
@@ -841,30 +908,12 @@ inline void OnInitDevice(reshade::api::device* device) {
         pattern_scan::FindUniquePattern(text.begin, text.size, FORCE_LAYOUT_PREPASS_PATTERN);
     bool rebuild_deferral_available = apply_config != nullptr && force_layout_prepass != nullptr;
     if (rebuild_deferral_available) {
-      const auto read_call_target = [&](const uint8_t* base, std::size_t call_offset, intptr_t& call_target) {
-        const intptr_t offset = static_cast<intptr_t>(base - text.begin) + static_cast<intptr_t>(call_offset);
-        if (offset < 0 || static_cast<std::size_t>(offset) + 5u > text.size || text.begin[offset] != 0xE8) {
-          return false;
-        }
-        int32_t call_displacement = 0;
-        std::memcpy(&call_displacement, text.begin + offset + 1, sizeof(call_displacement));
-        call_target = offset + 5 + call_displacement;
-        return call_target >= 0 && static_cast<std::size_t>(call_target) < text.size;
-      };
-      const std::size_t apply_offset = static_cast<std::size_t>(apply_config - text.begin);
-      intptr_t body_parse_target = 0;
-      intptr_t body_create_target = 0;
-      intptr_t config_parse_target = 0;
-      intptr_t config_create_target = 0;
-      if (apply_offset + 0xB0u + APPLY_CONFIG_TEXT_FIELD_BYTES.size() > text.size
-          || std::memcmp(apply_config + 0xB0, APPLY_CONFIG_TEXT_FIELD_BYTES.data(),
-                         APPLY_CONFIG_TEXT_FIELD_BYTES.size()) != 0
-          || !read_call_target(generate_text_body, 0x23u, body_parse_target)
-          || !read_call_target(generate_text_body, 0x3Au, body_create_target)
-          || !read_call_target(apply_config, 0xE4u, config_parse_target)
-          || !read_call_target(apply_config, 0xFBu, config_create_target)
-          || body_parse_target != config_parse_target
-          || body_create_target != config_create_target) {
+      const uint8_t* const body_parse = pattern_scan::ResolveCall(text, generate_text_body + 0x23);
+      const uint8_t* const config_parse = pattern_scan::ResolveCall(text, apply_config + 0xE4);
+      const uint8_t* const config_create = pattern_scan::ResolveCall(text, apply_config + 0xFB);
+      if (!pattern_scan::MatchesAll(text, apply_config, APPLY_CONFIG_CHECKS)
+          || body_parse == nullptr || body_create == nullptr || config_parse == nullptr
+          || config_create == nullptr || body_parse != config_parse || body_create != config_create) {
         rebuild_deferral_available = false;
       }
     }
@@ -874,7 +923,8 @@ inline void OnInitDevice(reshade::api::device* device) {
           reinterpret_cast<ForceLayoutPrepass>(const_cast<uint8_t*>(force_layout_prepass));
     } else {
       renodx::utils::log::e(
-          "fate-extra last_text_only: ApplyConfig or ForceLayoutPrepass target check failed; text rebuild deferral hooks are not installed.");
+          "fate-extra last_text_only: ApplyConfig fields or calls do not match; "
+          "text rebuild deferral hooks are not installed.");
     }
   }
 

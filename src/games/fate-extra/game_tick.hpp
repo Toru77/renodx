@@ -99,6 +99,13 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (state.installed) return;
   if (!early_files::state.installed && !early_menus::state.installed && !texture_loading::state.installed
       && !visible_characters::state.installed) {
+    static bool warned = false;
+    if (!warned) {
+      warned = true;
+      renodx::utils::log::w(
+          "fate-extra game_tick: no game-thread feature is installed; game tick hook is not installed, "
+          "so game-thread features do nothing.");
+    }
     return;
   }
 
@@ -106,13 +113,17 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.scanned = true;
     const auto text = pattern_scan::GetMainModuleText();
     if (text.status != pattern_scan::MainModuleTextStatus::OK) {
-      renodx::utils::log::w("fate-extra game_tick: main module .text section is unavailable; game tick hook unavailable.");
+      renodx::utils::log::w(
+          "fate-extra game_tick: main module .text section is unavailable; game tick hook is not "
+          "installed, so game-thread features do nothing.");
       return;
     }
     const uint8_t* const tick =
         pattern_scan::FindUniquePattern(text.begin, text.size, ENGINE_TICK_PATTERN);
     if (tick == nullptr) {
-      renodx::utils::log::w("fate-extra game_tick: engine tick pattern not found; game tick hook unavailable.");
+      renodx::utils::log::w(
+          "fate-extra game_tick: engine tick pattern not found; game tick hook is not installed, "
+          "so game-thread features do nothing.");
       return;
     }
     state.tick = reinterpret_cast<EngineTick>(const_cast<uint8_t*>(tick));
@@ -129,7 +140,10 @@ inline void OnInitDevice(reshade::api::device* device) {
   } catch (const std::exception& error) {
     state.tick = nullptr;
     state.device = nullptr;
-    renodx::utils::log::e("fate-extra game_tick: hook installation failed: ", error.what());
+    renodx::utils::log::e(
+        "fate-extra game_tick: hook installation failed; game tick hook is not installed, "
+        "so game-thread features do nothing: ",
+        error.what());
   }
 }
 

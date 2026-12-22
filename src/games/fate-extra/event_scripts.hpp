@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <string_view>
 
 #include <include/reshade.hpp>
 
@@ -19,6 +20,8 @@
 #endif
 
 namespace fate_extra::event_scripts {
+
+using namespace std::string_view_literals;
 
 using ReceiveTick = void(__fastcall*)(uint8_t* component, float seconds);
 
@@ -43,6 +46,12 @@ inline constexpr std::array<int, 53> TICK_COMPONENT_PATTERN = {
     0xC2, 0x01, 0x75, 0x4C, 0xE8, -1, -1, -1, -1, 0x83, 0x3D, -1, -1, -1, -1, 0x00, 0x74, 0x3E, 0x48,
     0x8B, 0xCB,
 };
+
+// Receive tick thunk head and process event virtual call.
+inline constexpr std::array<pattern_scan::ByteCheck, 2> RECEIVE_TICK_CHECKS = {{
+    {.offset = 0x0u, .bytes = "\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x48\x8B\x15"sv},
+    {.offset = 0x2Du, .bytes = "\xFF\x93\x20\x02\x00\x00"sv},
+}};
 
 inline void __fastcall HookReceiveTick(uint8_t* component, float seconds) {
 #ifdef FATE_EXTRA_TRACY
@@ -114,6 +123,12 @@ inline void OnInitDevice(reshade::api::device* device) {
   static bool scanned = false;
   if (!scanned) {
     scanned = true;
+    if (!game_objects::Initialize()) {
+      renodx::utils::log::w(
+          "fate-extra event_scripts: game objects unavailable; "
+          "Slow Event Scripts In Cutscenes unavailable.");
+      return;
+    }
     const auto text = pattern_scan::GetMainModuleText();
     if (text.status != pattern_scan::MainModuleTextStatus::OK) {
       renodx::utils::log::w(
@@ -129,30 +144,14 @@ inline void OnInitDevice(reshade::api::device* device) {
           "Slow Event Scripts In Cutscenes unavailable.");
       return;
     }
-    const std::size_t match_offset = static_cast<std::size_t>(tick_component - text.begin);
-    if (match_offset + 0x29u > text.size || tick_component[0x24] != 0xE8) {
+    const uint8_t* const receive_tick = pattern_scan::ResolveCall(text, tick_component + 0x24);
+    if (receive_tick == nullptr) {
       renodx::utils::log::w(
           "fate-extra event_scripts: tick component call does not match; "
           "Slow Event Scripts In Cutscenes unavailable.");
       return;
     }
-    int32_t displacement = 0;
-    std::memcpy(&displacement, tick_component + 0x25, sizeof(displacement));
-    const intptr_t target_offset = static_cast<intptr_t>(match_offset + 0x29u) + displacement;
-    if (target_offset < 0 || static_cast<std::size_t>(target_offset) > text.size
-        || text.size - static_cast<std::size_t>(target_offset) < 0x33u) {
-      renodx::utils::log::w(
-          "fate-extra event_scripts: receive tick target is outside .text; "
-          "Slow Event Scripts In Cutscenes unavailable.");
-      return;
-    }
-    const uint8_t* const receive_tick = text.begin + target_offset;
-    constexpr std::array<uint8_t, 13> THUNK_HEAD = {
-        0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x15};
-    constexpr std::array<uint8_t, 6> PROCESS_EVENT_CALL = {
-        0xFF, 0x93, 0x20, 0x02, 0x00, 0x00};
-    if (std::memcmp(receive_tick, THUNK_HEAD.data(), THUNK_HEAD.size()) != 0
-        || std::memcmp(receive_tick + 0x2D, PROCESS_EVENT_CALL.data(), PROCESS_EVENT_CALL.size()) != 0) {
+    if (!pattern_scan::MatchesAll(text, receive_tick, RECEIVE_TICK_CHECKS)) {
       renodx::utils::log::w(
           "fate-extra event_scripts: receive tick target checks do not match; "
           "Slow Event Scripts In Cutscenes unavailable.");

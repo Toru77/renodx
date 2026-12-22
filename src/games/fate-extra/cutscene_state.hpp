@@ -118,7 +118,12 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
   if (state.installed) return;
 
-  game_objects::Initialize();
+  if (!game_objects::Initialize()) {
+    renodx::utils::log::w(
+        "fate-extra cutscene_state: game objects unavailable; "
+        "Hold Memory Cleanup In Cutscenes and Slow Event Scripts In Cutscenes unavailable.");
+    return;
+  }
   static bool scanned = false;
   if (!scanned) {
     scanned = true;

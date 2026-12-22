@@ -9,6 +9,7 @@
 #include <exception>
 #include <limits>
 #include <numbers>
+#include <string_view>
 #include <vector>
 #ifdef FATE_EXTRA_TRACY
 #include <format>
@@ -25,6 +26,8 @@
 #include "./pattern_scan.hpp"
 
 namespace fate_extra::visible_characters {
+
+using namespace std::string_view_literals;
 
 using CameraManagerFn = uint8_t*(__fastcall*)(uint8_t* component, int32_t index);
 using ViewTargetActorFn = uint8_t*(__fastcall*)(uint8_t* manager);
@@ -93,6 +96,84 @@ inline constexpr std::array<int, 26> FULL_UPDATE_PATTERN = {
     0x40, 0x57, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x48, 0x83, 0xB9, 0x30,
     0x01, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xF9, 0x0F, 0x84, -1, -1, -1, -1,
 };
+
+inline constexpr std::array<int, 32> CINE_CAMERA_VIEW_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x0F, 0x29, 0x74, 0x24, 0x20, 0x49,
+    0x8B, 0xD8, 0x0F, 0x28, 0xF1, 0x48, 0x8B, 0xF9, 0xE8, -1, -1, -1, -1, 0x4C, 0x8B, 0xC3,
+};
+
+inline constexpr std::array<int, 32> CINE_CAMERA_TICK_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x48, 0x8B, 0xEC, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00,
+    0x0F, 0x29, 0x74, 0x24, 0x70, 0x48, 0x8B, 0xD9, 0x0F, 0x28, 0xF1, 0xE8, -1, -1, -1, -1,
+};
+
+inline constexpr std::array<int, 40> TOON_TICK_PATTERN = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x0F, 0x29, 0x74, 0x24, 0x20, 0x48, 0x8B, 0xD9, 0x0F, 0x28,
+    0xF1, 0xE8, -1, -1, -1, -1, 0x84, 0xC0, 0x74, 0x08, 0x48, 0x8B, 0xCB, 0xE8, -1, -1, -1, -1, 0x8B,
+    0x83, 0x5C, 0x06, 0x00, 0x00,
+};
+
+inline constexpr std::array<int, 28> UPDATE_BOUNDS_PATTERN = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x40, 0xF6, 0x81, 0x4D, 0x01, 0x00, 0x00, 0x10, 0x48, 0x8B, 0xD9,
+    0x74, 0x3C, 0x48, 0x8B, 0x81, 0xC0, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0,
+};
+
+// UObject::Rename: class and class base list fields.
+inline constexpr std::array<pattern_scan::ByteCheck, 4> RENAME_CHECKS = {{
+    {.offset = 0x38u, .bytes = "\x48\x8B\x41\x10"sv},
+    {.offset = 0x47u, .bytes = "\x49\x8D\x50\x30"sv},
+    {.offset = 0x4Fu, .bytes = "\x3B\x48\x38"sv},
+    {.offset = 0x54u, .bytes = "\x48\x8B\x40\x30"sv},
+}};
+
+// APlayerCameraManager next view target.
+inline constexpr std::array<pattern_scan::ByteCheck, 1> VIEW_TARGET_CHECKS = {{
+    {.offset = 0xAu, .bytes = "\x48\x83\xB9\xE0\x16\x00\x00\x00"sv},
+}};
+
+// ACineCameraActor: camera component, root component and world position.
+inline constexpr std::array<pattern_scan::ByteCheck, 3> CINE_CAMERA_TICK_CHECKS = {{
+    {.offset = 0x20u, .bytes = "\x48\x83\xBB\x28\x02\x00\x00\x00"sv},
+    {.offset = 0x4Fu, .bytes = "\x48\x8B\x83\x30\x01\x00\x00"sv},
+    {.offset = 0x5Bu, .bytes = "\x0F\x10\x88\xD0\x01\x00\x00"sv},
+}};
+
+// UCameraComponent view: world rotation, camera position and field of view.
+inline constexpr std::array<pattern_scan::ByteCheck, 3> CAMERA_VIEW_CHECKS = {{
+    {.offset = 0x7B0u, .bytes = "\x0F\x10\x8B\xC0\x01\x00\x00"sv},
+    {.offset = 0xE05u, .bytes = "\x0F\x10\x8B\xD0\x01\x00\x00"sv},
+    {.offset = 0xEF2u, .bytes = "\xF3\x0F\x10\x83\x50\x02\x00\x00"sv},
+}};
+
+// UCineCameraComponent view: focal length and sensor width.
+inline constexpr std::array<pattern_scan::ByteCheck, 2> CINE_CAMERA_VIEW_CHECKS = {{
+    {.offset = 0xB4u, .bytes = "\xF3\x0F\x10\x8B\x78\x09\x00\x00"sv},
+    {.offset = 0xE5u, .bytes = "\xF3\x0F\x59\x83\xFC\x08\x00\x00"sv},
+}};
+
+// UHXToonMaterialParameter tick: mesh list, always update and owner.
+inline constexpr std::array<pattern_scan::ByteCheck, 3> TOON_TICK_CHECKS = {{
+    {.offset = 0x55u, .bytes = "\x48\x8D\x93\xB8\x00\x00\x00"sv},
+    {.offset = 0xC4u, .bytes = "\x80\xBB\xC0\x01\x00\x00\x00"sv},
+    {.offset = 0xD5u, .bytes = "\x48\x8B\x8B\xA0\x00\x00\x00"sv},
+}};
+
+// Mesh list count.
+inline constexpr std::array<pattern_scan::ByteCheck, 1> MESH_FILL_CHECKS = {{
+    {.offset = 0x19u, .bytes = "\x44\x89\x6A\x08"sv},
+}};
+
+// UActorComponent world.
+inline constexpr std::array<pattern_scan::ByteCheck, 1> FULL_UPDATE_CHECKS = {{
+    {.offset = 0x6Bu, .bytes = "\x48\x8B\x87\xA8\x00\x00\x00"sv},
+}};
+
+// USceneComponent bounds.
+inline constexpr std::array<pattern_scan::ByteCheck, 3> UPDATE_BOUNDS_CHECKS = {{
+    {.offset = 0x66u, .bytes = "\x0F\x11\x83\x00\x01\x00\x00"sv},
+    {.offset = 0x72u, .bytes = "\xF2\x0F\x11\x8B\x10\x01\x00\x00"sv},
+    {.offset = 0x7Du, .bytes = "\x89\x83\x18\x01\x00\x00"sv},
+}};
 
 inline bool AllFinite(const float* values, std::size_t count) {
   for (std::size_t i = 0u; i < count; ++i) {
@@ -599,30 +680,17 @@ inline void OnInitDevice(reshade::api::device* device) {
           "Update Visible Characters First unavailable.");
       return;
     }
-    const std::size_t cutscene_offset = static_cast<std::size_t>(cutscene_tick - text.begin);
-    constexpr std::array<std::size_t, 3> call_offsets = {0x7A, 0x8D, 0x2B3};
-    std::array<const uint8_t*, 3> targets = {};
-    for (std::size_t i = 0u; i < call_offsets.size(); ++i) {
-      const std::size_t call_offset = cutscene_offset + call_offsets[i];
-      if (call_offset + 5u > text.size || text.begin[call_offset] != 0xE8) {
-        renodx::utils::log::w(
-            "fate-extra visible_characters: cutscene calls do not match; "
-            "Update Visible Characters First unavailable.");
-        return;
-      }
-      int32_t displacement = 0;
-      std::memcpy(&displacement, cutscene_tick + call_offsets[i] + 1u, sizeof(displacement));
-      const intptr_t target = static_cast<intptr_t>(call_offset) + 5 + displacement;
-      if (target < 0 || static_cast<std::size_t>(target) >= text.size) {
-        renodx::utils::log::w(
-            "fate-extra visible_characters: cutscene calls are outside .text; "
-            "Update Visible Characters First unavailable.");
-        return;
-      }
-      targets[i] = text.begin + target;
+    const uint8_t* const camera_manager = pattern_scan::ResolveCall(text, cutscene_tick + 0x7A);
+    const uint8_t* const view_target_actor = pattern_scan::ResolveCall(text, cutscene_tick + 0x8D);
+    const uint8_t* const pass_target = pattern_scan::ResolveCall(text, cutscene_tick + 0x2B3);
+    if (camera_manager == nullptr || view_target_actor == nullptr || pass_target == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra visible_characters: cutscene calls do not match; "
+          "Update Visible Characters First unavailable.");
+      return;
     }
     const uint8_t* const pass_pattern = pattern_scan::FindUniquePattern(text.begin, text.size, PASS_PATTERN);
-    if (pass_pattern == nullptr || pass_pattern != targets[2]) {
+    if (pass_pattern == nullptr || pass_pattern != pass_target) {
       renodx::utils::log::w(
           "fate-extra visible_characters: pass check does not match; "
           "Update Visible Characters First unavailable.");
@@ -636,9 +704,51 @@ inline void OnInitDevice(reshade::api::device* device) {
           "Update Visible Characters First unavailable.");
       return;
     }
-    state.camera_manager = reinterpret_cast<CameraManagerFn>(const_cast<uint8_t*>(targets[0]));
-    state.view_target_actor = reinterpret_cast<ViewTargetActorFn>(const_cast<uint8_t*>(targets[1]));
-    state.pass = reinterpret_cast<PassFn>(const_cast<uint8_t*>(targets[2]));
+    const uint8_t* const rename =
+        pattern_scan::FindUniquePattern(text.begin, text.size, game_objects::RENAME_PATTERN);
+    const uint8_t* const cine_camera_view =
+        pattern_scan::FindUniquePattern(text.begin, text.size, CINE_CAMERA_VIEW_PATTERN);
+    const uint8_t* const cine_camera_tick =
+        pattern_scan::FindUniquePattern(text.begin, text.size, CINE_CAMERA_TICK_PATTERN);
+    const uint8_t* const toon_tick =
+        pattern_scan::FindUniquePattern(text.begin, text.size, TOON_TICK_PATTERN);
+    const uint8_t* const update_bounds =
+        pattern_scan::FindUniquePattern(text.begin, text.size, UPDATE_BOUNDS_PATTERN);
+    if (rename == nullptr || cine_camera_view == nullptr || cine_camera_tick == nullptr
+        || toon_tick == nullptr || update_bounds == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra visible_characters: one or more patterns were not found; "
+          "Update Visible Characters First unavailable.");
+      return;
+    }
+    const uint8_t* const cine_camera_component_view =
+        pattern_scan::ResolveCall(text, cine_camera_view + 0x18);
+    const uint8_t* const camera_view = pattern_scan::ResolveCall(text, cine_camera_view + 0x26);
+    const uint8_t* const mesh_fill = pattern_scan::ResolveCall(text, toon_tick + 0x5F);
+    if (cine_camera_component_view == nullptr || camera_view == nullptr || mesh_fill == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra visible_characters: camera or mesh calls do not match; "
+          "Update Visible Characters First unavailable.");
+      return;
+    }
+    if (!pattern_scan::MatchesAll(text, rename, RENAME_CHECKS)
+        || !pattern_scan::MatchesAll(text, view_target_actor, VIEW_TARGET_CHECKS)
+        || !pattern_scan::MatchesAll(text, cine_camera_tick, CINE_CAMERA_TICK_CHECKS)
+        || !pattern_scan::MatchesAll(text, camera_view, CAMERA_VIEW_CHECKS)
+        || !pattern_scan::MatchesAll(text, cine_camera_component_view, CINE_CAMERA_VIEW_CHECKS)
+        || !pattern_scan::MatchesAll(text, toon_tick, TOON_TICK_CHECKS)
+        || !pattern_scan::MatchesAll(text, mesh_fill, MESH_FILL_CHECKS)
+        || !pattern_scan::MatchesAll(text, full_update, FULL_UPDATE_CHECKS)
+        || !pattern_scan::MatchesAll(text, update_bounds, UPDATE_BOUNDS_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra visible_characters: character or camera fields do not match; "
+          "Update Visible Characters First unavailable.");
+      return;
+    }
+    state.camera_manager = reinterpret_cast<CameraManagerFn>(const_cast<uint8_t*>(camera_manager));
+    state.view_target_actor =
+        reinterpret_cast<ViewTargetActorFn>(const_cast<uint8_t*>(view_target_actor));
+    state.pass = reinterpret_cast<PassFn>(const_cast<uint8_t*>(pass_target));
     state.full_update = reinterpret_cast<FullUpdateFn>(const_cast<uint8_t*>(full_update));
   }
 

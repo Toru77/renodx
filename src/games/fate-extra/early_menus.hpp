@@ -16,6 +16,7 @@
 #include <fstream>
 #include <ranges>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -33,6 +34,8 @@
 #include "./pattern_scan.hpp"
 
 namespace fate_extra::early_menus {
+
+using namespace std::string_view_literals;
 
 struct alignas(16) PlayerContext {
   uint8_t data[16] = {};
@@ -148,10 +151,37 @@ inline constexpr std::array<int, 23> FOR_EACH_CHILD_PATTERN = {
     0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x58, 0x48, 0x89, 0x58, 0x10,
 };
 
-inline constexpr std::array<int, 24> RENAME_PATTERN = {
-    0x48, 0x89, 0x5C, 0x24, 0x08, 0x44, 0x89, 0x4C, 0x24, 0x20, 0x55, 0x56,
-    0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8B, 0xEC,
-};
+using game_objects::RENAME_PATTERN;
+
+// UUserWidget::SetPlayerContext: root widget, class and class base list.
+inline constexpr std::array<pattern_scan::ByteCheck, 5> SET_PLAYER_CHECKS = {{
+    {.offset = 0x26u, .bytes = "\x48\x8B\x5F\x28"sv},
+    {.offset = 0x34u, .bytes = "\x48\x8B\x4B\x10"sv},
+    {.offset = 0x38u, .bytes = "\x4C\x8D\x40\x30"sv},
+    {.offset = 0x40u, .bytes = "\x3B\x41\x38"sv},
+    {.offset = 0x48u, .bytes = "\x48\x8B\x41\x30"sv},
+}};
+
+// UObject outer.
+inline constexpr std::array<pattern_scan::ByteCheck, 1> USER_WIDGET_CLASS_CHECKS = {{
+    {.offset = 0x41u, .bytes = "\x4D\x8B\x76\x20"sv},
+}};
+
+// UUserWidget initialize virtual slot.
+inline constexpr std::array<pattern_scan::ByteCheck, 1> CREATE_MENU_CHECKS = {{
+    {.offset = 0x480u, .bytes = "\xFF\x92\xD0\x02\x00\x00"sv},
+}};
+
+// UUserWidget initialized event virtual slot.
+inline constexpr std::array<pattern_scan::ByteCheck, 1> INITIALIZE_CHECKS = {{
+    {.offset = 0x2C6u, .bytes = "\xFF\x90\x10\x03\x00\x00"sv},
+}};
+
+// UObject::Rename flags: no loader reset and do not mark changed.
+inline constexpr std::array<pattern_scan::ByteCheck, 2> RENAME_CHECKS = {{
+    {.offset = 0x25Du, .bytes = "\x41\xF6\xC6\x01"sv},
+    {.offset = 0x39Au, .bytes = "\xF6\x45\x58\x04"sv},
+}};
 
 inline bool IsObjectOfClass(const void* object, const void* class_object) {
   if (object == nullptr || class_object == nullptr) return false;
@@ -604,24 +634,33 @@ inline void OnInitDevice(reshade::api::device* device) {
     const uint8_t* const for_each_child =
         pattern_scan::FindUniquePattern(text.begin, text.size, FOR_EACH_CHILD_PATTERN);
     const uint8_t* const rename =
-        pattern_scan::FindUniquePattern(text.begin, text.size, RENAME_PATTERN);
-    const uint8_t* user_widget_class_fn = nullptr;
-    if (user_widget_class != nullptr) {
-      const size_t offset = static_cast<size_t>(user_widget_class - text.begin);
-      if (offset + 0x23u <= text.size && user_widget_class[0x1E] == 0xE8) {
-        int32_t displacement = 0;
-        std::memcpy(&displacement, user_widget_class + 0x1Fu, sizeof(displacement));
-        const uint8_t* const target = user_widget_class + 0x23u + displacement;
-        if (target >= text.begin && target < text.begin + text.size) {
-          user_widget_class_fn = target;
-        }
-      }
-    }
-    if (create_menu == nullptr || initialize == nullptr || user_widget_class_fn == nullptr
+        pattern_scan::FindUniquePattern(text.begin, text.size, game_objects::RENAME_PATTERN);
+    if (create_menu == nullptr || initialize == nullptr || user_widget_class == nullptr
         || set_player == nullptr || make_player == nullptr || is_player_valid == nullptr
         || for_each_child == nullptr || rename == nullptr) {
       renodx::utils::log::w(
           "fate-extra early_menus: one or more patterns were not found; Build Menus Early unavailable.");
+      return;
+    }
+    const uint8_t* const user_widget_class_fn =
+        pattern_scan::ResolveCall(text, user_widget_class + 0x1E);
+    if (user_widget_class_fn == nullptr
+        || pattern_scan::ResolveCall(text, set_player + 0x2F) != user_widget_class_fn
+        || pattern_scan::ResolveCall(text, set_player + 0x7E) != for_each_child
+        || pattern_scan::ResolveCall(text, initialize + 0x2A7) != is_player_valid
+        || pattern_scan::ResolveCall(text, create_menu + 0x46A) != make_player
+        || pattern_scan::ResolveCall(text, create_menu + 0x475) != set_player) {
+      renodx::utils::log::w(
+          "fate-extra early_menus: function calls do not match; Build Menus Early unavailable.");
+      return;
+    }
+    if (!pattern_scan::MatchesAll(text, set_player, SET_PLAYER_CHECKS)
+        || !pattern_scan::MatchesAll(text, user_widget_class, USER_WIDGET_CLASS_CHECKS)
+        || !pattern_scan::MatchesAll(text, create_menu, CREATE_MENU_CHECKS)
+        || !pattern_scan::MatchesAll(text, initialize, INITIALIZE_CHECKS)
+        || !pattern_scan::MatchesAll(text, rename, RENAME_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra early_menus: menu fields do not match; Build Menus Early unavailable.");
       return;
     }
     state.create_menu = reinterpret_cast<CreateMenu>(const_cast<uint8_t*>(create_menu));

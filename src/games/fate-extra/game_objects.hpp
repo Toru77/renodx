@@ -8,11 +8,14 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 
 #include "../../utils/log.hpp"
 #include "./pattern_scan.hpp"
 
 namespace fate_extra::game_objects {
+
+using namespace std::string_view_literals;
 
 using GetNameEntry = const uint8_t*(__fastcall*)(const uint32_t* name_id);
 using MakeNameFn = uint64_t*(__fastcall*)(uint64_t* out, const wchar_t* text, int32_t find_type);
@@ -45,6 +48,56 @@ inline constexpr std::array<int, 21> OBJECT_TABLE_PATTERN = {
     0x44, 0x8B, 0x41, 0x04, 0x45, 0x85, 0xC0, 0x74, 0x4E, 0x8B, 0x01,
     0x85, 0xC0, 0x78, 0x48, 0x3B, 0x05, -1, -1, -1, -1,
 };
+
+inline constexpr std::array<int, 24> RENAME_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x44, 0x89, 0x4C, 0x24, 0x20, 0x55, 0x56,
+    0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8B, 0xEC,
+};
+
+inline constexpr std::array<int, 37> ROOT_FLAG_PATTERN = {
+    0x40, 0x53, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x59, 0x30, 0x4C, 0x89, 0x6C,
+    0x24, 0x70, 0x4C, 0x8B, 0xE9, 0x48, 0x8B, 0xCB, 0xFF, 0x15, -1, -1, -1, -1, 0x80, 0x3D, -1, -1,
+    -1, -1, 0x00,
+};
+
+inline constexpr std::array<int, 29> NAME_ENTRY_TEXT_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
+    0x48, 0x83, 0xEC, 0x30, 0x0F, 0xB7, 0x39, 0x48, 0x8D, 0x71, 0x02, 0x33, 0xED,
+};
+
+// Object table: global count, chunk table, item stride, serial, flags and object pointer.
+inline constexpr std::array<pattern_scan::ByteCheck, 7> OBJECT_TABLE_CHECKS = {{
+    {.offset = 0x2Cu, .bytes = "\x48\x8D\x14\x40"sv},
+    {.offset = 0x30u, .bytes = "\x48\x8B\x05"sv},
+    {.offset = 0x37u, .bytes = "\x48\x8B\x0C\xC8"sv},
+    {.offset = 0x3Bu, .bytes = "\x48\x8D\x04\xD1"sv},
+    {.offset = 0x44u, .bytes = "\x44\x39\x40\x10"sv},
+    {.offset = 0x4Au, .bytes = "\xF7\x40\x08\x00\x00\x00\x30"sv},
+    {.offset = 0x53u, .bytes = "\x48\x8B\x00"sv},
+}};
+
+// Root flag change: UObject index and FUObjectItem flag bit 30.
+inline constexpr std::array<pattern_scan::ByteCheck, 4> ROOT_FLAG_CHECKS = {{
+    {.offset = 0xCBu, .bytes = "\x44\x8B\x46\x0C"sv},
+    {.offset = 0x122u, .bytes = "\x0F\xBA\xE9\x1E"sv},
+    {.offset = 0x126u, .bytes = "\xF0\x0F\xB1\x4A\x08"sv},
+    {.offset = 0x1C2u, .bytes = "\x0F\xBA\xF1\x1E"sv},
+}};
+
+// UObject::Rename: class, name and outer.
+inline constexpr std::array<pattern_scan::ByteCheck, 3> RENAME_CHECKS = {{
+    {.offset = 0x38u, .bytes = "\x48\x8B\x41\x10"sv},
+    {.offset = 0x263u, .bytes = "\x48\x8B\x4E\x20"sv},
+    {.offset = 0x26Cu, .bytes = "\x48\x8B\x5E\x18"sv},
+}};
+
+// FNameEntry: header, character start, length shift and wide bit.
+inline constexpr std::array<pattern_scan::ByteCheck, 4> NAME_ENTRY_TEXT_CHECKS = {{
+    {.offset = 0x14u, .bytes = "\x0F\xB7\x39"sv},
+    {.offset = 0x17u, .bytes = "\x48\x8D\x71\x02"sv},
+    {.offset = 0x20u, .bytes = "\xC1\xEF\x06"sv},
+    {.offset = 0x2Du, .bytes = "\x66\x83\xE0\x01"sv},
+}};
 
 inline std::string NameText(const void* name_value) {
   if (name_value == nullptr || state.get_name_entry == nullptr) return {};
@@ -218,48 +271,54 @@ inline bool Initialize() {
       renodx::utils::log::w("fate-extra game_objects: object table pattern was not found; game objects unavailable.");
       return false;
     }
-    // Another tool may hook the start of the name constructor, so resolve it from the call
+    const uint8_t* const rename =
+        pattern_scan::FindUniquePattern(text.begin, text.size, RENAME_PATTERN);
+    if (rename == nullptr) {
+      renodx::utils::log::w("fate-extra game_objects: rename pattern was not found; game objects unavailable.");
+      return false;
+    }
+    const uint8_t* const root_flag =
+        pattern_scan::FindUniquePattern(text.begin, text.size, ROOT_FLAG_PATTERN);
+    if (root_flag == nullptr) {
+      renodx::utils::log::w("fate-extra game_objects: root flag pattern was not found; game objects unavailable.");
+      return false;
+    }
+    const uint8_t* const name_entry_text =
+        pattern_scan::FindUniquePattern(text.begin, text.size, NAME_ENTRY_TEXT_PATTERN);
+    if (name_entry_text == nullptr) {
+      renodx::utils::log::w("fate-extra game_objects: name entry pattern was not found; game objects unavailable.");
+      return false;
+    }
+    // Another tool may hook the start of the name constructor, so resolve it from the calls
     // inside find object; calling it still works.
-    const std::size_t find_object_offset = static_cast<std::size_t>(find_object - text.begin);
-    if (find_object_offset + 0x202u > text.size) {
-      renodx::utils::log::w("fate-extra game_objects: make name call is truncated; game objects unavailable.");
+    const uint8_t* const make_name = pattern_scan::ResolveCall(text, find_object + 0x1FD);
+    if (make_name == nullptr || pattern_scan::ResolveCall(text, find_object + 0x165) != make_name) {
+      renodx::utils::log::w("fate-extra game_objects: make name calls do not match; game objects unavailable.");
       return false;
     }
-    if (find_object[0x1FD] != 0xE8) {
-      renodx::utils::log::w("fate-extra game_objects: make name call was not found; game objects unavailable.");
+    if (pattern_scan::ResolveCall(text, rename + 0x155) != find_object) {
+      renodx::utils::log::w("fate-extra game_objects: rename find call does not match; game objects unavailable.");
       return false;
     }
-    int32_t make_name_disp = 0;
-    std::memcpy(&make_name_disp, find_object + 0x1FE, sizeof(make_name_disp));
-    const intptr_t make_name_offset = static_cast<intptr_t>(find_object_offset) + 0x202 + make_name_disp;
-    if (make_name_offset < 0 || static_cast<std::size_t>(make_name_offset) >= text.size) {
-      renodx::utils::log::w("fate-extra game_objects: make name target is outside .text; game objects unavailable.");
+    if (!pattern_scan::MatchesAll(text, object_table, OBJECT_TABLE_CHECKS)) {
+      renodx::utils::log::w("fate-extra game_objects: object table fields do not match; game objects unavailable.");
       return false;
     }
-    const uint8_t* const make_name = text.begin + make_name_offset;
-    const std::size_t object_table_offset = static_cast<std::size_t>(object_table - text.begin);
-    if (object_table_offset + 0x37u > text.size) {
-      renodx::utils::log::w("fate-extra game_objects: object table pattern is truncated; game objects unavailable.");
+    if (!pattern_scan::MatchesAll(text, root_flag, ROOT_FLAG_CHECKS)) {
+      renodx::utils::log::w("fate-extra game_objects: root flag fields do not match; game objects unavailable.");
       return false;
     }
-    int32_t count_disp = 0;
-    int32_t chunk_table_disp = 0;
-    std::memcpy(&count_disp, object_table + 0x11, sizeof(count_disp));
-    std::memcpy(&chunk_table_disp, object_table + 0x33, sizeof(chunk_table_disp));
-    const uint8_t* const count_address = object_table + 0x15 + count_disp;
-    const uint8_t* const chunk_table_address = object_table + 0x37 + chunk_table_disp;
-
-    const HMODULE module = GetModuleHandleW(nullptr);
-    const auto* const module_base = reinterpret_cast<const uint8_t*>(module);
-    const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_base);
-    const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(module_base + dos->e_lfanew);
-    const uintptr_t module_begin = reinterpret_cast<uintptr_t>(module_base);
-    const uintptr_t module_end = module_begin + nt->OptionalHeader.SizeOfImage;
-    const auto in_main_module = [module_begin, module_end](const void* address) {
-      const uintptr_t value = reinterpret_cast<uintptr_t>(address);
-      return value >= module_begin && value < module_end;
-    };
-    if (!in_main_module(count_address) || !in_main_module(chunk_table_address)) {
+    if (!pattern_scan::MatchesAll(text, rename, RENAME_CHECKS)) {
+      renodx::utils::log::w("fate-extra game_objects: rename fields do not match; game objects unavailable.");
+      return false;
+    }
+    if (!pattern_scan::MatchesAll(text, name_entry_text, NAME_ENTRY_TEXT_CHECKS)) {
+      renodx::utils::log::w("fate-extra game_objects: name entry fields do not match; game objects unavailable.");
+      return false;
+    }
+    const uint8_t* const count_address = pattern_scan::ResolveRelative(object_table + 0x11);
+    const uint8_t* const chunk_table_address = pattern_scan::ResolveRelative(object_table + 0x33);
+    if (count_address == nullptr || chunk_table_address == nullptr) {
       renodx::utils::log::w("fate-extra game_objects: object table targets are outside the main module; game objects unavailable.");
       return false;
     }

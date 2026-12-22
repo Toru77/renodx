@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <string_view>
 #include <vector>
 #ifdef FATE_EXTRA_TRACY
 #include <format>
@@ -26,6 +27,8 @@ inline bool Installed();
 }
 
 namespace fate_extra::letter_reuse {
+
+using namespace std::string_view_literals;
 
 using CharacterReset = void(__fastcall*)(uint8_t* character);
 using CharacterTake = uint8_t*(__fastcall*)(uint8_t* context);
@@ -89,6 +92,57 @@ inline constexpr std::array<int, 25> CHARACTER_TAKE_PATTERN = {
     0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83,
     0xEC, 0x20, 0x44, 0x8B, 0x81, 0x90, 0x01, 0x00, 0x00, 0x48, 0x8B, 0xF1,
 };
+
+inline constexpr std::array<int, 31> LETTER_FONT_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x7C, 0x24, 0x10, 0x55, 0x48, 0x8B, 0xEC, 0x48, 0x81,
+    0xEC, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x02, 0x48, 0x8B, 0xDA, 0x0F, 0x10, 0x42, 0x10,
+};
+
+inline constexpr std::array<int, 31> TAKE_WIDGET_PATTERN = {
+    0x48, 0x8B, 0xC4, 0x57, 0x41, 0x54, 0x48, 0x83, 0xEC, 0x58, 0x48, 0x89, 0x58, 0x10, 0x33, 0xFF,
+    0x48, 0x89, 0x68, 0x18, 0x4C, 0x8B, 0xE2, 0x48, 0x89, 0x70, 0x20, 0x4C, 0x89, 0x68, 0xE8,
+};
+
+inline constexpr std::array<int, 41> RESET_WIDGET_PATTERN = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xD9, 0xE8, -1, -1, -1, -1, 0x84, 0xC0, 0x0F,
+    0x84, -1, -1, -1, -1, 0x48, 0x8B, 0x83, 0x50, 0x03, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x0F, 0x84,
+    -1, -1, -1, -1, 0x8B, 0x40, 0x0C,
+};
+
+// URecTextBlock inner widget pointers.
+inline constexpr std::array<pattern_scan::ByteCheck, 5> CHARACTER_RESET_CHECKS = {{
+    {.offset = 0x24u, .bytes = "\x48\x8B\x83\x68\x02\x00\x00"sv},
+    {.offset = 0x4Au, .bytes = "\x48\x8B\x83\x78\x02\x00\x00"sv},
+    {.offset = 0x6Bu, .bytes = "\x48\x8B\x8B\x60\x02\x00\x00"sv},
+    {.offset = 0x7Du, .bytes = "\x48\x8B\x8B\x88\x02\x00\x00"sv},
+    {.offset = 0xA9u, .bytes = "\x48\x8B\x8B\x80\x02\x00\x00"sv},
+}};
+
+// URecTextBlock letter in use flag.
+inline constexpr std::array<pattern_scan::ByteCheck, 1> CHARACTER_TAKE_CHECKS = {{
+    {.offset = 0x45u, .bytes = "\x80\xB8\x11\x03\x00\x00\x00"sv},
+}};
+
+// URecTextBlock inner widget 0x270.
+inline constexpr std::array<pattern_scan::ByteCheck, 1> LETTER_FONT_CHECKS = {{
+    {.offset = 0xBCu, .bytes = "\x48\x8B\x8F\x70\x02\x00\x00"sv},
+}};
+
+// UWidget Slate widget references, weak reference count and virtual slots.
+inline constexpr std::array<pattern_scan::ByteCheck, 7> TAKE_WIDGET_CHECKS = {{
+    {.offset = 0x56u, .bytes = "\x49\x8B\xB6\xD8\x00\x00\x00"sv},
+    {.offset = 0xD3u, .bytes = "\x49\x8B\x8E\xE0\x00\x00\x00"sv},
+    {.offset = 0xF3u, .bytes = "\x83\x69\x0C\x01"sv},
+    {.offset = 0x13Eu, .bytes = "\x49\x8B\x9E\xF0\x00\x00\x00"sv},
+    {.offset = 0x156u, .bytes = "\x49\x8B\xB6\xE8\x00\x00\x00"sv},
+    {.offset = 0x38Cu, .bytes = "\xFF\x90\xA8\x02\x00\x00"sv},
+    {.offset = 0x398u, .bytes = "\xFF\x90\xC0\x02\x00\x00"sv},
+}};
+
+// UUserWidget native destruct slot.
+inline constexpr std::array<pattern_scan::ByteCheck, 1> RESET_WIDGET_CHECKS = {{
+    {.offset = 0xA3u, .bytes = "\xFF\x90\x28\x03\x00\x00"sv},
+}};
 
 inline bool IsZero(const uint8_t* data, std::size_t size) {
   for (std::size_t i = 0u; i < size; ++i) {
@@ -517,11 +571,57 @@ inline void OnInitDevice(reshade::api::device* device) {
           "fate-extra letter_reuse: character reset pattern not found; Reuse Subtitle Letters unavailable.");
       return;
     }
+    if (!pattern_scan::MatchesAll(text, reset, CHARACTER_RESET_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra letter_reuse: character reset fields do not match; Reuse Subtitle Letters unavailable.");
+      return;
+    }
     const uint8_t* const take =
         pattern_scan::FindUniquePattern(text.begin, text.size, CHARACTER_TAKE_PATTERN);
     if (take == nullptr) {
       renodx::utils::log::w(
           "fate-extra letter_reuse: character take pattern not found; Reuse Subtitle Letters unavailable.");
+      return;
+    }
+    if (!pattern_scan::MatchesAll(text, take, CHARACTER_TAKE_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra letter_reuse: character take fields do not match; Reuse Subtitle Letters unavailable.");
+      return;
+    }
+    const uint8_t* const letter_font =
+        pattern_scan::FindUniquePattern(text.begin, text.size, LETTER_FONT_PATTERN);
+    if (letter_font == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra letter_reuse: letter font pattern not found; Reuse Subtitle Letters unavailable.");
+      return;
+    }
+    if (!pattern_scan::MatchesAll(text, letter_font, LETTER_FONT_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra letter_reuse: letter font fields do not match; Reuse Subtitle Letters unavailable.");
+      return;
+    }
+    const uint8_t* const take_widget =
+        pattern_scan::FindUniquePattern(text.begin, text.size, TAKE_WIDGET_PATTERN);
+    if (take_widget == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra letter_reuse: take widget pattern not found; Reuse Subtitle Letters unavailable.");
+      return;
+    }
+    if (!pattern_scan::MatchesAll(text, take_widget, TAKE_WIDGET_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra letter_reuse: take widget fields do not match; Reuse Subtitle Letters unavailable.");
+      return;
+    }
+    const uint8_t* const reset_widget =
+        pattern_scan::FindUniquePattern(text.begin, text.size, RESET_WIDGET_PATTERN);
+    if (reset_widget == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra letter_reuse: reset widget pattern not found; Reuse Subtitle Letters unavailable.");
+      return;
+    }
+    if (!pattern_scan::MatchesAll(text, reset_widget, RESET_WIDGET_CHECKS)) {
+      renodx::utils::log::w(
+          "fate-extra letter_reuse: reset widget fields do not match; Reuse Subtitle Letters unavailable.");
       return;
     }
     state.reset_character = reinterpret_cast<CharacterReset>(const_cast<uint8_t*>(reset));
