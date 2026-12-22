@@ -16,6 +16,7 @@
 
 #include "../../utils/detour.hpp"
 #include "../../utils/log.hpp"
+#include "./early_light_textures.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
 #ifdef FATE_EXTRA_TRACY
@@ -182,21 +183,26 @@ inline void __fastcall HookCaptureSky(void* world) {
 
 inline void __fastcall HookUpdateMaps(void* world) {
   const uint8_t* const return_address = reinterpret_cast<const uint8_t*>(_ReturnAddress());
-  if (options::spread_loading == 0.f) {
+  const bool spread_loading_enabled = options::spread_loading != 0.f;
+  if (!spread_loading_enabled) {
     ClearDelays();
-    state.update_maps(world);
-    return;
   }
-  if (GetCurrentThreadId() != state.thread_id || !state.tick_active) {
-    state.update_maps(world);
-    return;
+  const bool active = spread_loading_enabled
+                      && GetCurrentThreadId() == state.thread_id
+                      && state.tick_active;
+  bool previous = false;
+  if (active) {
+    previous = state.map_delay_allowed;
+    state.map_delay_allowed = return_address == state.update_maps_engine_return
+                              || return_address == state.update_maps_viewport_return;
   }
-
-  const bool previous = state.map_delay_allowed;
-  state.map_delay_allowed = return_address == state.update_maps_engine_return
-                            || return_address == state.update_maps_viewport_return;
   state.update_maps(world);
-  state.map_delay_allowed = previous;
+  if (active) {
+    state.map_delay_allowed = previous;
+  }
+  if (return_address == state.update_maps_viewport_return) {
+    early_light_textures::OnMapsUpdated(static_cast<uint8_t*>(world));
+  }
 }
 
 inline void __fastcall HookShowMap(uint8_t* world, uint8_t* level, bool time_limited) {

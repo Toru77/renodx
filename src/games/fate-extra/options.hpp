@@ -50,6 +50,7 @@ inline float spread_memory_cleanup = 1.f;
 inline float create_battle_characters_one_by_one = 1.f;
 inline float restore_field_objects_one_by_one = 1.f;
 inline float create_textures_early = 1.f;
+inline float create_light_textures_early = 1.f;
 inline float keep_render_textures = 1.f;
 inline float keep_upload_memory = 1.f;
 inline float load_files_early = 1.f;

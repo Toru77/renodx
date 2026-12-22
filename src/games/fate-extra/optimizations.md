@@ -51,6 +51,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Create Battle Characters One By One | Game | Game thread | Create Battle Characters One By One, `CreateBattleCharactersOneByOne` | Yes | `battle_characters.hpp` |
 | Restore Field Objects One By One | Game | Game thread | Restore Field Objects One By One, `RestoreFieldObjectsOneByOne` | Yes | `field_objects.hpp` |
 | Create Textures Early | Game | Render thread | Create Textures Early, `CreateTexturesEarly` | Yes | `early_textures.hpp` |
+| Create Light Textures Early | Game | Render thread | Create Light Textures Early, `CreateLightTexturesEarly` | Yes | `early_light_textures.hpp` |
 | Limit Texture Loading | Game | Game thread and render thread (less texture unpacking per frame) | None | Always on | `texture_loading.hpp` |
 | Keep Render Textures | Game | Render thread | Keep Render Textures, `KeepRenderTextures` | Yes | `render_texture_pool.hpp` |
 | Keep Upload Memory | Game | Render thread and task threads (fewer upload page allocations under the allocator lock) | Keep Upload Memory, `KeepUploadMemory` | Yes | `upload_pages.hpp` |
@@ -1154,6 +1155,58 @@ In Tracy builds, a `Create texture early` zone with text `WxHxD format F, K KB` 
 - Target RVAs: `FindTarget` `0x2e99db0`; `TickPool` `0x2ea57f0`
 - Setting: label `Create Textures Early`, key `CreateTexturesEarly`
 
+### Create Light Textures Early
+
+**What the game does**
+
+When the game switches to a new map part, the render thread creates that map's volumetric light textures for the first time (`InitRHI` at `0x388e6c0`). In the fate36 and fate38 captures three map parts did this at the switch, of sizes 1280x130x5, 1075x5x5 and 1280x40x5. After each one the shared brick texture (`Insert` at `0x388f340`) is made again and copied. The render thread spent 9.1 ms (fate36) and 7.5 ms (fate38) on this at the switch. The battle map is attached and loaded while it is still hidden, long before it is shown.
+
+**What we do**
+
+`early_light_textures.hpp` finds two functions by unique byte patterns in the main module's `.text` section, once per process on a D3D12 device in `OnInitDevice`: `CreateLater` (`BeginInitResource`, RVA `0x2e93910`, 77 bytes) and `FindLightData` (`0x36e4360`, 42 bytes). There is no detour of its own; both are only called. If either pattern is missing or not unique, one warning is logged and `available` stays false.
+
+Every frame, at the end of `spread_loading::HookUpdateMaps` and only for the viewport draw call site, `OnMapsUpdated(world)` runs, independent of the Spread Battle Loading option and also when that option is off or no tick is active. It returns when the option is off, the feature is unavailable or `world` is null. Otherwise it reads the streaming level array at `world + 0x88` with count `int32` at `world + 0x90` and walks it. For each streaming level it reads the loaded level at `streaming + 0x128` and skips:
+
+- null streaming levels and null levels,
+- the persistent level (`world + 0x30`; its add still reads the CPU copy that creating the textures frees),
+- levels with a null volume (`level + 0x148`) or whose byte at `volume + 8` is not 0 (already in the scene),
+- levels with a null registry (`level + 0x1e0`).
+
+It passes a 16-byte aligned copy of the 16-byte guid at `level + 0x1d0` to `FindLightData(registry, guid)`. It skips a null result and skips maps whose `int32` at `data + 8` is not `-1` (already created). For the first remaining map it calls `CreateLater(data)` and stops for this frame. Nothing is stored between frames and no lists are kept. If the render thread is still behind on the next frame, the same data is asked for again and the game ignores a second create.
+
+In Tracy builds a `Create light textures early` zone surrounds only a real `CreateLater` call, with text `<w>x<h>x<d> bricks` from the `int32` values at `data + 0x7c`, `data + 0x80` and `data + 0x84`. The plot `Hidden maps with light textures` is the number of hidden maps that have their light textures already (`data + 8 != -1`). To count them, Tracy builds walk the whole list but still create only one map per frame.
+
+**Why it is safe**
+
+- The map's light textures are created by the game's own function with the game's own data, in the same state as when the map is shown. Creating them early is the same operation the add command runs first: the add command at `0x3876370` runs `InitResource` and then adds, and `InitResource` (`0x2e8b7f0`) returns when the resource is already created.
+- The battle map is attached before the switch: `0x17bcb00` calls `0x17bcd20` only when `StreamingLevel + 0x128` is set, which is seen before the flush in fate36 and fate38.
+- Unloading a map that was never shown still releases the textures: the registry's `BeginDestroy` (`0x36df090`) calls `ReleaseResources` (`0x36ebc60`), which queues `BeginReleaseResource` (`0x2e939d0`) for every entry and then waits on a fence. The create uses the same queue, so the order holds.
+- Showing the map still works: the brick insert (`0x388f340`) appends at index `INT_MAX` and only rewrites entries after the new one.
+- The persistent level is excluded because its add path reads the CPU copy (`0x3876400`) that `InitRHI` frees.
+- No game pointer is stored between frames; the walk reads the current streaming level array every call.
+
+**When it steps aside**
+
+- Option off, feature unavailable, or null world: no work and no call.
+- Null streaming level, null level, persistent level, null volume, byte at `volume + 8` not 0, null registry, `FindLightData` returning null, or `data + 8 != -1`: that map is skipped.
+- Main module `.text` unavailable, either pattern missing or not unique: one warning, `available` stays false, setting hidden. No detour is installed to remove.
+- Non-D3D12 device: the scan does not run and nothing happens. If Spread Battle Loading is not installed, `HookUpdateMaps` is not installed and the option is hidden.
+- Limits: textures are also created for hidden loaded maps that are never shown (video memory use outside battles is unknown). If a lighting scenario level is active, the game uses another registry and the early textures are only unused. The moved work costs about 2.5 ms of render thread per map part, over the frames while the map waits.
+
+**Measured effect**
+
+- Not measured yet.
+- Baseline: render thread at the switch 9.1 ms (fate36) and 7.5 ms (fate38), for three map light texture creations (1280x130x5, 1075x5x5, 1280x40x5) and the shared brick texture rebuilds and copies after each.
+- Expected: the switch frame does not create these light textures; about 2.5 ms of render thread per map part moves to hidden frames, at most one map per frame. No visual change expected.
+- Unknowns: how many hidden maps wait outside battles (video memory for maps never shown), and the frame cost of the moved work. A lighting scenario level uses another registry, so the early textures would only be unused.
+
+**Code**
+
+- Files: new `src/games/fate-extra/early_light_textures.hpp`; edits to `spread_loading.hpp`, `options.hpp`, `addon.cpp`
+- Main functions: `OnInitDevice`, `OnMapsUpdated`
+- Target RVAs: `CreateLater` (`BeginInitResource`) `0x2e93910`; `FindLightData` `0x36e4360` (both called, not hooked); world streaming levels `+0x88`/`+0x90`, persistent level `+0x30`; streaming level loaded level `+0x128`; level volume `+0x148`, registry `+0x1e0`, guid `+0x1d0`; in-scene flag `volume + 8`; light data created flag `data + 8`, brick dimensions `data + 0x7c`/`+0x80`/`+0x84`
+- Setting: label `Create Light Textures Early`, key `CreateLightTexturesEarly`
+
 ### Limit Texture Loading
 
 **What the game does**
@@ -2198,6 +2251,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Create Battle Characters One By One | Tracy message `Battle character queued` | Battle starts including the first battle, toggle off and on, and return to the map. Expected: characters are created through the game's own queue at 5 ms per tick; all characters appear and animate correctly. No visual change expected. |
 | Restore Field Objects One By One | Tracy zone `Restore field objects` with text `<removed> done, <left> left` | After a battle, return to the map: field objects appear one per frame in the original order and are fully set up; toggle off and on and compare with the game's 2-per-call queue; no missing or wrong objects. Expected: one object per frame instead of up to two. |
 | Create Textures Early | Tracy zone `Create texture early` with text `WxHxD format F, K KB`; Tracy message `Early texture used`; Tracy log lines for the battle set summary and ready fill | One battle to learn, then restart or go back to the map, then a second battle in a capture; battle fog, shadows, reflections; toggle off and on. Limits: the first battle is not helped; about 20 MB more video memory (limit 64 MB); other resolution settings are learned again. |
+| Create Light Textures Early | Tracy zone `Create light textures early` with text `WxHxD bricks`; Tracy plot `Hidden maps with light textures` | Battles and area changes: light textures are created while the map waits hidden, about one map per frame; lighting looks the same with the toggle on and off; toggle off and on, quit. Expect the switch frame to no longer create the map's light textures. Limits unknown: video memory for hidden maps never shown; about 2.5 ms render per map part moved to hidden frames; with a lighting scenario level active the early textures may be unused. |
 | Limit Texture Loading | Tracy message `Texture loading limit lowered: <old> -> 20 (<game thread or render thread>)`; watch unpacking time in Tracy | The game starts normally with no console command; the game's texture loading still works and textures arrive a little later. Largest unpacking in one frame is near 58 ms. Limits: always on; fixed cap 20, values at or below 20 stay; lowered values are restored at device destroy. |
 | Keep Render Textures | Tracy plots `Render texture pool MB` and `Render texture pool limit MB` | Cutscene camera switches with Tracy: after the first switch, no burst of `CreateResource` for the same screen textures, and the pool stays below the raised limit; textures, shadows and reflections look the same; toggle on and off to see the limit restored, and watch it drop back when video memory runs low (below 512 MB free; on again above 1024 MB); test area changes, menu, resolution change, quit. With Test Video Memory 8 GB `Video memory low` stays 0; with 6 GB it becomes 1. Limits: up to 384 MB more video memory; no effect when video memory is low, when the limit is already at or above the wanted value, or before the first `TickPoolElements` call. |
 | Keep Upload Memory | Existing `CreateResource` zones show 4194304 byte buffers | Same capture as Create Textures Early; toggle off and on. Expected: fewer or no new pages at a battle start once the game has loaded textures before; the first heavy load still creates them. |

@@ -26,6 +26,7 @@
 #include "./delay_battle_start.hpp"
 #include "./descriptor_tracking.hpp"
 #include "./early_files.hpp"
+#include "./early_light_textures.hpp"
 #include "./early_menus.hpp"
 #include "./early_textures.hpp"
 #include "./feedback_buffer.hpp"
@@ -420,6 +421,21 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return fate_extra::early_textures::state.installed; },
     },
     new renodx::utils::settings::Setting{
+        .key = "CreateLightTexturesEarly",
+        .binding = &options::create_light_textures_early,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Create Light Textures Early",
+        .section = "Performance",
+        .tooltip = "Creates the light textures of a loaded map while it waits hidden, instead of when it is shown.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::spread_loading::state.installed
+                 && fate_extra::early_light_textures::state.available;
+        },
+    },
+    new renodx::utils::settings::Setting{
         .key = "KeepRenderTextures",
         .binding = &options::keep_render_textures,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
@@ -793,6 +809,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::skip_hidden_reflections::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::character_shadows::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::spread_loading::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_light_textures::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::memory_cleanup::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::battle_characters::OnInitDevice);
@@ -882,6 +899,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::skip_hidden_reflections::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::character_shadows::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::spread_loading::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_light_textures::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::memory_cleanup::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::battle_characters::OnInitDevice);
