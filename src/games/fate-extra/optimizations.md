@@ -19,11 +19,29 @@ All RVAs in this document are offsets from the base of the current game executab
 
 - **Game optimizations** each have one toggle in the `Performance` settings section in Tracy builds (`FATE_EXTRA_TRACY`). Each is on by default and hidden when its hooks are not installed. In other builds the section is hidden and every optimization is always on. Turning one off restores the original behaviour live: the original function runs through the detour trampoline, or the original engine setting value is restored. The exception is Large Upload Pool: it only affects pools created later, and it needs a game restart for the full effect.
 - **Addon optimizations** have no toggle. They remove work done by this addon itself and stay on.
-- **Targets**: game functions are found by unique byte patterns in the main module's `.text` section, followed by extra checks: target addresses must be inside `.text`, target functions must start with expected bytes, and call-site displacements must resolve to the expected functions. A mismatch logs one warning, installs nothing for that optimization, and the game runs unmodified. If detour installation throws, an error is logged and the hooks are cleared. Three changes have an optional sub-part: for the render target tidy-up wait and for the cached light spheres, a mismatch in the sub-part logs a warning and installs the main part without that sub-part; for Parallel Material Updates a mismatch in its pattern or operand checks logs a warning and keeps Fast Material Updates working without the parallel part. The patterns and prefix checks do not validate field offsets. Structure field offsets in all files, the material instance vtable at `module base + 0x5222C40` in `material_updates.hpp`, the material update globals and call operands in `material_updates.hpp`, and the four material instance vtables at `module base + 0x4F15E60`, `+ 0x5221D40`, `+ 0x5222240`, `+ 0x5222740` and the base material vtable at `+ 0x5215278` in `material_copies.hpp`, are fixed values for the current executable. After a game update the offsets must be checked again even if all patterns still match. A wrong vtable value only means that material results are never reused.
+- **Targets**: game functions are located by unique byte patterns in the main module's `.text` section or by a call site found from one, followed by extra checks: target addresses must be inside `.text`, target functions must start with expected bytes, and call-site displacements must resolve to the expected functions. Some patterns and checks compare literal call bytes, fixed addresses or fixed distances; those break when code or data moves, as described under Game updates. A mismatch logs one warning, installs nothing for that optimization, and the game runs unmodified. If detour installation throws, an error is logged and the hooks are cleared. Three changes have an optional sub-part: for the render target tidy-up wait and for the cached light spheres, a mismatch in the sub-part logs a warning and installs the main part without that sub-part; for Parallel Material Updates a mismatch in its pattern or operand checks logs a warning and keeps Fast Material Updates working without the parallel part.
 - **Lifetime**: the scan runs once per process. Detour hooks are installed at `init_device` and removed at `destroy_device`. ReShade event handlers are registered at addon attach and unregistered at detach. Targets are kept across device recreation.
 - **Scope**: only files in `src/games/fate-extra/` are changed. Shared `src/utils` and `src/mods` code is not changed. The separate `renodx-ue-extended` addon is not changed, hooked or patched, and its behaviour must stay the same.
 - **Measurement**: profiling plots, zones, messages and frame pictures exist only in builds with `FATE_EXTRA_TRACY` defined. Release builds contain none of them. The Tracy build also records script functions, component and actor updates, the game tick, the camera, map parts and map switches, lighting rebuilds, render scene and distance field updates, parallel material value evaluation, GPU passes and per-frame draw, dispatch and copy counts, the capture environment and settings changes, a 480x272 SDR picture of each presented frame 8 frames later, memory cleanup phases, reasons, hold and process memory, cutscene start and end, character file lists at begin play and at the request, character steps and floor corrections, and value changes and skips made by the event scripts. Names, counts, positions, paths and pictures only; no game behaviour change.
 - **Logs**: logs report failures only. In Tracy builds, normal-operation lines for slow loading, early loaded files and textures, and the early-load limits are kept.
+
+## Game updates
+
+This is the current state of the code on a game update; no update fixes are implemented yet.
+
+- **What survives**: functions are found by byte pattern, so an update that only moves code is found again. A pattern that no longer matches, or matches twice, turns off only that feature and logs one line.
+- **What breaks as soon as code or data moves**, even if the functions themselves are unchanged, because a fixed address, a fixed distance or literal call bytes are compared:
+  - `check_reflections.hpp`: the three `*_TARGET_OFFSET` distances (`INTERSECT_BOX_TARGET_OFFSET`, `FIND_HISTORY_TARGET_OFFSET`, `GET_BUFFERED_FRAMES_TARGET_OFFSET`).
+  - `keep_screen_textures.hpp`: `FREE_UNUSED_RESOURCES_TARGET_OFFSET` and the literal call bytes in `FREE_UNUSED_TEXTURES_PATTERN`.
+  - `material_copies.hpp`: `INSTANCE_VTABLE_RVAS` and `BASE_MATERIAL_VTABLE_RVA`.
+  - `material_updates.hpp`: the `expected(...)` operand addresses for Parallel Material Updates; the vtable at `module base + 0x5222C40` for result reuse.
+  - `last_text_only.hpp`: the literal call bytes in `GENERATE_TEXT_CALL_PATTERN`. Build Only Last Text and Split Subtitle Work are hidden without it, and Reuse Subtitle Letters stays off without it.
+  - `spread_loading.hpp`: the literal call and data bytes in `ENGINE_TICK_CAPTURE_SKY_PATTERN` and `ENGINE_TICK_UPDATE_MAPS_PATTERN`.
+  - `skip_hidden_reflections.hpp`: the literal call bytes to a nearby function in the target check; breaks only if the distance between the two changes.
+  - Tracy-only: `map_part_stats.hpp` and `update_stats.hpp` patterns with literal call bytes.
+- **What scanning cannot detect**: structure field offsets that no pattern proves (a wrong one can read or write the wrong memory), and shader hashes, which change if the game's shaders are recompiled or edited: upscaling `0xB391BE5E` and `0x12301DF1`; final encode for frame generation `0x2AB94508`; replaced shader `0xDC3991AB`; portraits `0x703E1A8A` and `0xA8073CBB`.
+- **Fixed values**: the patterns and prefix checks do not validate field offsets. Structure field offsets in all files, the material instance vtable at `module base + 0x5222C40` in `material_updates.hpp`, the material update globals and call operands in `material_updates.hpp`, and the four material instance vtables at `module base + 0x4F15E60`, `+ 0x5221D40`, `+ 0x5222240`, `+ 0x5222740` and the base material vtable at `+ 0x5215278` in `material_copies.hpp`, are fixed values for the current executable. A wrong vtable value only means that material results are never reused.
+- **After a game update**: check the log for `unavailable` lines and check the field offsets again even if all patterns match.
 
 ## Summary
 
@@ -103,6 +121,19 @@ Baseline is the first capture of these moments (fate22), with the earlier render
 School hallway, turning at one spot: baseline fate5, latest fate6. First stutter 76.8 -> 15.2 ms (longest frame), repeated stutters 25-38 -> 10-13 ms. Both captures ran without a frame limit and with call stack recording on.
 
 All toggled game optimizations off (fate12) versus all on (fate13), one run each, same route, addon optimizations active in both, about 5 % estimated Tracy overhead removed: average 100.6 -> 128.4 fps (9.94 -> 7.79 ms); 1 % low 30.5 -> 60.8 fps; worst frame 54.7 -> 21.1 ms; frames over 16.67 ms 80 of 1310 -> 5 of 1672; over 20 ms 34 -> 1; over 33.3 ms 5 -> 0.
+
+Church cutscene, same scene in fate51, fate52 and fate53 (fate53 captured 2026-12-22), one run each, Tracy overhead included. Visible scene windows: fate51 2.87-20.86 s, fate52 2.45-27.40 s, fate53 2.19-20.40 s. Shots were shown for different lengths, so averages are not an exact like-for-like comparison. Fate52 added Skip Unchanged Animation Values; fate53 added the repaired Split Subtitle Work, Hold Memory Cleanup In Cutscenes and Slow Event Scripts In Cutscenes. About 0.4 ms of the 0.6 ms average gain from fate52 to fate53 is measured script time; the rest cannot be assigned. All 6 frames over 25 ms in fate53 are at camera cuts and the extra time is on the render thread; its cause is not fully traced. 7 of the 29 slow frames (8.0-8.2 s, 17-20 ms) were a slowdown of all game threads at once while Tracy's own symbol thread used a full core, not extra game work.
+
+| Church cutscene, visible scene | fate51 | fate52 | fate53 |
+| --- | --- | --- | --- |
+| Screen frames | 1429 | 2001 | 1533 |
+| Average | 12.58 ms | 12.46 ms | 11.87 ms |
+| 95th percentile | 15.80 ms | 15.00 ms | 14.70 ms |
+| 99th percentile | 18.72 ms | 17.50 ms | 18.87 ms |
+| Longest | 42.8 ms | 39.8 ms | 36.4 ms |
+| Over 16.67 ms | 43 (3.0 %) | 37 (1.8 %) | 29 (1.9 %) |
+| Over 20 ms | 13 | 9 | 11 |
+| Over 25 ms | 6 | 5 | 6 |
 
 ## Game optimizations
 
@@ -1315,7 +1346,7 @@ The option `Hold Memory Cleanup In Cutscenes` in `Performance`, default on, appl
 
 **Measured effect**
 
-- Not measured yet in the game.
+- Still not confirmed in the game. Fate53 contains no memory cleanup and no hold at all, because the 60 s timer did not come due during the capture (about 30 s). Needs a capture in which the timer comes due during a cutscene.
 - Evidence: fate52 timed cleanup with reason `timer` 61.1 s after the last one, 16.8 ms in one tick then 34 purge steps, 73.3 ms total, returned 272 MB while 13 GB were free; fate51 fell into the cutscene, fate52 ran 11 s after it. A cutscene longer than 60 s always contains one.
 - Success in the trace: no `Memory cleanup start` with reason `timer` between `Cutscene started` and `Cutscene ended`; `Memory cleanup held` message and plot around the cutscene, and the cleanup starts in the first frame after the scene ends. In game: same picture and timing in cutscenes with the toggle on and off; cleanup after the cutscene may take longer once.
 
@@ -2333,7 +2364,9 @@ In Tracy builds, the `Text build` zone carries the phase in front of the text: `
 
 **Measured effect**
 
-- Repaired, not measured yet in the game.
+- Fate53: 11 of 11 cutscene lines split, 5 of them held at a cut, 0 split errors, no `Subtitle line not split` message. Phases: 6 `after layout`, 5 `after cut`.
+- Fate53: longest game tick among the tick before, the tick of and the tick after each line's text build, averaged over the 11 lines: 18.8 ms (fate51), 19.2 ms (fate52, not split) -> 16.6 ms (fate53). Lines with such a tick over 20 ms: 4 (fate51), 4 (fate52) -> 1 (fate53, 21.6 ms).
+- Limit: the screen frame at camera cuts hardly changed. Longest screen frame at 11 matching cuts, average 26.0 ms (fate52) -> 25.0 ms (fate53), because the render thread is busy about 18 ms in the 10 of those frames that were examined instead of about 8 ms. That is not subtitle work.
 - Fate52: not split, 0 of 11, because of the wrong tick order. All 11 lines were built in the input tick (type 2) directly after the game tick; the old hook flushed every entry that had not `waited` on the type 2 tick, so `CanHold` was never asked. Directly after the build the samples were in `0x1FF0120`, which Slate only calls when bit 2 is set.
 - Baseline, fate51: a new subtitle costs the main thread twice in one frame: creating the letters 1.6-3.4 ms and Slate's layout and shaping about 0.7-2.4 ms. All 11 lines follow the order above. The text is invisible for about 60 ms after the build because of the fade-in.
 - Expected change of the slow frame (total work does not shrink; the empty window is laid out once more): the table above. Lines at camera cuts (11.388, 12.831, 17.567, 19.083, 19.912) move the build to the next frame and the layout to the one after, leaving 0 of the 2.54, 2.45, 4.10, 3.40 and 1.57 ms in their own frame.
@@ -2379,7 +2412,7 @@ The option `Slow Event Scripts In Cutscenes` in `Performance`, default on, appli
 
 **Measured effect**
 
-- Not measured yet in the game.
+- Fate53: zones of the two components together 0.55 ms per frame (fate52) -> 0.15 ms per frame (fate53), about 0.4 ms saved per frame. Interact runs per 60 ticks about 3,984 before the scene -> about 458 in it, look-at about 3,024 -> about 338; in full 60-tick windows about 5,565 skipped and 795 run; skipping ended with the scene. The recorded interact and look-at runs changed 0 values during the scene.
 - Baseline: `BP_EventInteractComponent_C.ReceiveTick` 61 per frame and `BP_EventLookAtComponent_C.ReceiveTick` 45 per frame, about 0.48 ms per frame together including the recording; 122,822 and 90,661 runs in the whole cutscene changed nothing on their own component, and `SetIconOffset` only wrote the position of icons that were never visible.
 - Expected: about one eighth of the script time of these two components while a cutscene plays, with the same picture. Success in the trace: script time of the two components about 1/8 in the scene; `Event scripts skipped` and `Event scripts run` show about 7 skipped per run for these classes; the same picture. In game: look-at and event animation behave the same in cutscenes, the field and battles with the toggle on and off.
 
