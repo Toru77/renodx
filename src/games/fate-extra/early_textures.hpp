@@ -27,7 +27,7 @@
 #include "./pattern_scan.hpp"
 #include "./render_texture_pool.hpp"
 #ifdef FATE_EXTRA_TRACY
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 #endif
 
 namespace fate_extra::early_textures {

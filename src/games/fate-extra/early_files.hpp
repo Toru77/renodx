@@ -32,7 +32,7 @@
 #include "./pattern_scan.hpp"
 #include "./video_memory.hpp"
 #ifdef FATE_EXTRA_TRACY
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 #endif
 
 namespace fate_extra::early_files {

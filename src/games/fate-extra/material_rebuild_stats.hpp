@@ -15,7 +15,7 @@
 #include <vector>
 
 #include <include/reshade.hpp>
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 
 #include "../../utils/detour.hpp"
 #include "../../utils/log.hpp"

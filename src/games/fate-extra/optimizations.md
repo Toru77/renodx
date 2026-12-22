@@ -2192,6 +2192,8 @@ Setting `renodx::utils::state::use_snapshot = true` makes the shared state track
 
 ## Tracy recording
 
+All Tracy use in this folder includes `tracy_zones.hpp`, never `<tracy/Tracy.hpp>` directly. Hooks run at `init_device` before the swapchain starts the manual-lifetime profiler, so the header keeps `TracyIsConnected`, `ZoneScopedN`, `TracyPlot` and `TracyMessage` inactive until `TracyIsStarted` is true.
+
 ### Recording pass
 
 | Name | Kind | What it answers | Source file |

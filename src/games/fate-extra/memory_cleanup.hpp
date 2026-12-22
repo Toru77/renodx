@@ -16,7 +16,7 @@
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
 #ifdef FATE_EXTRA_TRACY
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 #endif
 
 namespace fate_extra::memory_cleanup {

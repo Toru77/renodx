@@ -10,7 +10,7 @@
 #include <format>
 #include <string>
 
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 
 #include "./game_objects.hpp"
 #include "./update_stats.hpp"

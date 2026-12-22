@@ -11,7 +11,7 @@
 #include "./console_variable.hpp"
 #ifdef FATE_EXTRA_TRACY
 #include <format>
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 #endif
 
 namespace fate_extra::texture_loading {

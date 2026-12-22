@@ -13,7 +13,7 @@
 #include <string>
 #include <system_error>
 #ifdef FATE_EXTRA_TRACY
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 #endif
 
 #include <include/reshade.hpp>

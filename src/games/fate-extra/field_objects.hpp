@@ -17,7 +17,7 @@
 #ifdef FATE_EXTRA_TRACY
 #include <format>
 #include <string>
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 #endif
 
 namespace fate_extra::field_objects {

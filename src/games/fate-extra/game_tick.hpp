@@ -22,7 +22,7 @@
 #include <cstring>
 #include <string>
 
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 
 #include "./camera_stats.hpp"
 #include "./update_stats.hpp"

@@ -20,7 +20,7 @@
 #ifdef FATE_EXTRA_TRACY
 #include <cstdio>
 
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 #endif
 
 namespace fate_extra::skip_hidden_reflections {

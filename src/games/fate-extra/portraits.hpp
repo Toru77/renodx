@@ -26,7 +26,7 @@
 #include <embed/portrait_composite_vs.h>
 #include <include/reshade.hpp>
 #ifdef FATE_EXTRA_TRACY
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 #endif
 
 #include "../../utils/log.hpp"

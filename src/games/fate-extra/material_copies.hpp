@@ -14,7 +14,7 @@
 #ifdef FATE_EXTRA_TRACY
 #include <atomic>
 
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 #endif
 
 #include "../../utils/detour.hpp"

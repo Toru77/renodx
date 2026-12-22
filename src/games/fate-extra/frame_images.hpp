@@ -11,7 +11,7 @@
 
 #include <embed/frame_image.h>
 #include <include/reshade.hpp>
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 
 #include "../../utils/log.hpp"
 

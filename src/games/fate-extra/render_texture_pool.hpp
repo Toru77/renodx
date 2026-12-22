@@ -17,7 +17,7 @@
 #include "./options.hpp"
 #include "./video_memory.hpp"
 #ifdef FATE_EXTRA_TRACY
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 #include "./early_files.hpp"
 #endif
 

@@ -23,7 +23,7 @@
 #include <vector>
 
 #include <include/reshade.hpp>
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 
 #include "../../utils/format.hpp"
 #include "../../utils/hash.hpp"

@@ -17,7 +17,7 @@
 #include "./pattern_scan.hpp"
 #include "./skip_hidden_reflections.hpp"
 #ifdef FATE_EXTRA_TRACY
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 #endif
 
 namespace fate_extra::check_reflections {
