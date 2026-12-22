@@ -53,6 +53,7 @@ struct State {
   SendRenderState send_render_state = nullptr;
   RebuildComponent rebuild_component = nullptr;
   LightDataLookup light_data_lookup = nullptr;
+  const uint8_t* rebuild_component_code = nullptr;
   const uint8_t* create_proxy = nullptr;
   const uint8_t* proxy_vtable = nullptr;
   reshade::api::device* device = nullptr;
@@ -623,6 +624,7 @@ inline void OnInitDevice(reshade::api::device* device) {
           reinterpret_cast<RebuildComponent>(const_cast<uint8_t*>(rebuild_component));
       state.light_data_lookup =
           reinterpret_cast<LightDataLookup>(const_cast<uint8_t*>(light_data_lookup));
+      state.rebuild_component_code = rebuild_component;
       state.create_proxy = create_proxy;
       state.proxy_vtable = proxy_vtable;
       state.keep_unchanged_available = true;
@@ -655,6 +657,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.send_render_state = nullptr;
     state.rebuild_component = nullptr;
     state.light_data_lookup = nullptr;
+    state.rebuild_component_code = nullptr;
     state.create_proxy = nullptr;
     state.proxy_vtable = nullptr;
     state.keep_unchanged_available = false;

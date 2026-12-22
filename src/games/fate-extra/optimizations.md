@@ -50,6 +50,7 @@ All RVAs in this document are offsets from the base of the current game executab
 | Delay Battle Start | Game | Game thread (defers the 8.6 ms battle-start callback by one frame) | Delay Battle Start, `DelayBattleStart` | Yes | `delay_battle_start.hpp` |
 | Batch Lighting Updates | Game | Game thread and render thread (holds every lighting rebuild until the end of the frame, merges repeats of the same world, and batches object updates) | Batch Lighting Updates, `BatchLightingUpdates` | Yes | `lighting_updates.hpp` |
 | Rebuild Only Changed Lighting | Game | Game thread and render thread (keeps unchanged objects in place during a batched rebuild, and drops a rebuild when the lighting state equals the last one) | Rebuild Only Changed Lighting, `RebuildOnlyChangedLighting` | Yes | `lighting_updates.hpp` |
+| Remove Hidden Objects Early | Game | Game thread and render thread (takes hidden map objects out of the scene right after the switch instead of at the end of the tick) | Remove Hidden Objects Early, `RemoveHiddenObjectsEarly` | Yes | `hidden_objects.hpp` |
 | Spread Memory Cleanup | Game | Game thread | Spread Memory Cleanup, `SpreadMemoryCleanup` | Yes | `memory_cleanup.hpp` |
 | Restore Field Objects One By One | Game | Game thread | Restore Field Objects One By One, `RestoreFieldObjectsOneByOne` | Yes | `field_objects.hpp` |
 | Create Textures Early | Game | Render thread | Create Textures Early, `CreateTexturesEarly` | Yes | `early_textures.hpp` |
@@ -1141,6 +1142,51 @@ In Tracy builds the `Rebuild lighting` zone text is `<n> updates batched, <k> ob
 - Main functions: `LightDataUnchanged`, `ReadLightingState`, `SampleLightVolumes`, `HookRebuildLighting`, `HookRebuildComponent`, `HookSendRenderState`, `HookUpdateScene`, `RunRebuild`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: `RebuildComponent` `0x2ecfeb0`; `CreateProxy` `0x39a1c70`; `ProxyConstructor` `0x3999050`; proxy vtable `0x5286478` (displacement at `ProxyConstructor +0x36`); LOD offset bytes at `ProxyConstructor +0x40`; `LightDataLookup` `0x353aed0` (called, not hooked) with call site `0x39980d8`
 - Setting: label `Rebuild Only Changed Lighting`, key `RebuildOnlyChangedLighting`
+
+### Remove Hidden Objects Early
+
+**What the game does**
+
+In fate46 the field parts are hidden at 3.6785-3.6797. Their 3266 objects leave the render scene only at 3.7356, in one 12.79 ms scene update (7.5 ms of it removal) that the whole frame waits for; the render thread is idle for about 24 ms before that. Hiding an actor only marks its components (`MarkRenderStateDirty`, `0x34B4420`, sets bit `0x20` at component `+0x88`); the marks are worked off at the end of the tick by `0x34A9D60`.
+
+**What we do**
+
+`hidden_objects.hpp` hooks `0x17BCB00` (`HideActorAndVisibleLevel`, the native body; its only caller is the script entry `0x1A73D20`) and calls the original first. It returns unless the option is on, `streaming_level` is non-null, and `lighting_updates` is installed with a non-null `update_scene` and `rebuild_component_code`. The level is `[streaming_level + 0x128]`, and a null level returns.
+
+It collects components from the level's actors (pointer array at `level + 0x98`, int32 count at `level + 0xA0`, entries can be null). For each actor, its components are a TSet at `actor + 0x1A0`: element array pointer at `+0x00`, elements 0x10 bytes with the component pointer first; allocation bits have an int32 bit count at `+0x28` and words at the heap pointer `+0x20` when it is non-null, otherwise inline at `+0x10`; only slots whose bit is set are valid. A component is taken only if it is non-null, `(byte[+0x88] & 0x23) == 0x23` (registered, has render state, render state dirty), `(byte[+0x8B] & 0x30) == 0x10` (the game marked it for its parallel list), and its vtable slot `+0x540` equals `rebuild_component_code`.
+
+If none are found the hook returns. Otherwise it runs `0x34A9D60` on all of them with `ParallelFor` (`0xA5C340`; the type, `FunctionRef` and pattern are reused from `material_updates.hpp` and scanned here so it also works when material updates are unavailable; count = components, flags 0; a plain loop if `ParallelFor` was not found or count is 1), then calls `lighting_updates::state.update_scene(component, nullptr)` once with the first component. The component vector is kept in `State` and cleared (keeping capacity); it is used on the game thread only.
+
+The game's end-of-tick pass still visits these components, finds the dirty bit cleared and does nothing. If a part is shown again in the same tick, the game marks it dirty again.
+
+In Tracy builds, a `Remove hidden objects early` zone surrounds this part with the text `<n> objects`.
+
+**Why it is safe**
+
+- Only components with the dirty bits (`(byte[+0x88] & 0x23) == 0x23`), the game's own parallel list mark (`(byte[+0x8B] & 0x30) == 0x10`) and the `rebuild_component` vtable slot `+0x540` are handled; characters, effects and lights stay with the game's own end-of-tick pass.
+- The scene update goes through the `lighting_updates` trampoline directly (`state.update_scene(component, nullptr)`), not `HookUpdateScene`, because no object is created here and the light sampling is not wanted.
+- The game's end-of-tick pass still visits these components and finds the dirty bit cleared, so it does nothing; if a part is shown again in the same tick, the game marks it dirty again.
+- `lighting_updates::OnInitDevice` is registered before this hook's, so its scan targets exist when this hook installs. `0x17BCD20` is not hooked (`map_part_stats.hpp` hooks it).
+- If a pattern is missing, one warning is logged and the feature is unavailable; no hook is installed.
+
+**When it steps aside**
+
+- Option off, `streaming_level` null, `lighting_updates` not installed, or `update_scene`/`rebuild_component_code` null: calls only the original.
+- Level null, actors null or count <= 0, or no matching component: returns.
+- `ParallelFor` was not found or count is 1: runs `0x34A9D60` in a plain loop.
+- Pattern missing: one warning, feature unavailable.
+- Non-D3D12 device or failed detour install: nothing is installed. Device destroy removes the hook.
+
+**Measured effect**
+
+- Not measured yet. Baseline (fate46): the field parts are hidden at 3.6785-3.6797; their 3266 objects leave the render scene only at 3.7356 in one 12.79 ms scene update (7.5 ms of it removal) that the whole frame waits for; the render thread is idle for about 24 ms before that.
+
+**Code**
+
+- Files: `src/games/fate-extra/hidden_objects.hpp`; `rebuild_component_code` in `src/games/fate-extra/lighting_updates.hpp`; include and device events in `src/games/fate-extra/addon.cpp`
+- Main functions: `HookHideActorAndVisibleLevel`, `ApplyRenderChangesParallel`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `0x17BCB00` (`HideActorAndVisibleLevel`, hooked; only caller `0x1A73D20`); `0x34A9D60` (apply a component's pending render changes, called); `0xA5C340` (`ParallelFor`, called)
+- Setting: label `Remove Hidden Objects Early`, key `RemoveHiddenObjectsEarly`
 
 ### Spread Memory Cleanup
 
@@ -2276,6 +2322,7 @@ All Tracy use in this folder includes `tracy_zones.hpp`, never `<tracy/Tracy.hpp
 | `Finish map switch` (type, missing before/after), `Add map part` (name, time limited, visible after, slot), `Hide map actors`, `Show map actors`, `Hide map part` (name, delayed, time limited) and `Create light textures early` (name, brick size) zones | Zone | Map switch cost, map part add/hide/show work and early light texture creation | `map_part_stats.hpp`, `spread_loading.hpp`, `early_light_textures.hpp` |
 | Messages `Map part <name>: state a -> b, target t, visible v, lighting part l, should be visible s, block b, by <source>`, `Map part being added`, `Map part being removed`, `Map part delayed`, `Lighting part moved first`; plots `Map parts visible`, `Map parts missing` | Message, plot | Map part state changes, the part being added or removed, missing parts and delayed parts | `map_part_stats.hpp`, `spread_loading.hpp`, `lighting_part_first.hpp` |
 | `Rebuild lighting` zone, text `<n> updates batched, <k> objects kept, <r> rebuilt, light volumes <before> -> <after>, mixed <0/1>, active <same\|changed>`; messages `Lighting rebuild merged`, `Lighting rebuild not needed`, `Lighting rebuild skipped` and `Light volumes changed during a frame: <a> -> <b> by <frame end\|object update>` | Zone, message | Lighting rebuild cost, kept/rebuilt objects, dropped rebuilds and light volume, active level and data changes | `lighting_updates.hpp` |
+| `Remove hidden objects early` zone, text `<n> objects` | Zone | Cost of taking hidden map objects out of the scene right after the map switch and how many objects were handled | `hidden_objects.hpp` |
 | `Update render scene` (added/removed) and `Wait for render thread` zones | Zone | Render scene update and game wait for the render thread | `scene_stats.hpp` |
 | `Update distance field atlas` zone (only when new meshes are pending) and message `Distance field atlas remade: texture <old> -> <new>, contents before AxBxC, after AxBxC, N new meshes, M existing` (old texture prints as `none` when null) | Zone, message | Distance field atlas update cost, old and new texture size, contents size before and after, and new and existing mesh counts | `distance_field_atlas.hpp` |
 | Message `GPU passes (8 frames ago): <start ms>\|<name>\|<ms>\|<draws>\|<dispatches>;…`; plots `GPU busy ms`, `GPU span ms`, `Draw calls`, `Dispatches`, `Copies` | Message, plot | Which GPU passes ran in time order, their size, duration and draws or dispatches, and per-frame command counts | `profiling.hpp` |
@@ -2388,6 +2435,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Delay Battle Start | Tracy zone `Finish character load` with text `delayed 0/1`; Tracy message `Battle start delayed` | Several battles, watch the last character at the start, toggle off and on, capture. Expected: the last character can exist for one frame before the battle sets it up. Only acts when the game loads the characters through its own job queue; battles that create them directly do not delay. |
 | Batch Lighting Updates | Tracy zone `Rebuild lighting` with text `<n> updates batched, <k> objects kept, <r> rebuilt, light volumes <before> -> <after>, mixed <0/1>, active <same\|changed>`; Tracy messages `Lighting rebuild merged`, `Lighting rebuild not needed`, `Lighting rebuild skipped` and `Light volumes changed during a frame: <a> -> <b> by <frame end\|object update>` | Battle start and return, lighting and objects of both maps, characters' lighting, toggle off and on, area change, capture. Check one rebuild at the end of the frame, merged requests and dropped rebuilds when nothing changed; check the kept and rebuilt counts, light volume values and active same/changed. |
 | Rebuild Only Changed Lighting | Tracy zone `Rebuild lighting` with text `<n> updates batched, <k> objects kept, <r> rebuilt, light volumes <before> -> <after>, mixed <0/1>, active <same\|changed>`; message `Lighting rebuild not needed`; setting hidden when its patterns are unavailable | Battle start and return with Batch Lighting Updates on: lighting on both maps and on characters looks the same with the toggle on and off; kept objects stay in the scene; check kept counts, that no object keeps stale lighting, and that an unchanged pending rebuild is dropped. Toggle off and on. Limits: needs Batch Lighting Updates; any changed light data, light volume state, active lighting level or data rebuilds as before. |
+| Remove Hidden Objects Early | Tracy zone `Remove hidden objects early` with text `<n> objects`; existing `Update render scene` zone and `Wait for render thread` zone | Battle start and return, area change, cutscene, toggle off and on. Expected with the toggle on: the hidden map objects are removed from the scene right after the map switch instead of in the end-of-tick scene update; the `Remove hidden objects early` zone carries the object count; both maps, characters, lighting, shadows and effects look the same, and nothing stays in the scene or is missing. Limits: only the static mesh family marked for the game's parallel list is handled; characters, effects and lights stay with the game's end-of-tick pass. Baseline (fate46): 3266 objects left the scene at 3.7356 in a 12.79 ms scene update (7.5 ms removal). |
 | Spread Memory Cleanup | Tracy messages `Memory cleanup spread` and `Full memory cleanup requested` | Battle end and return, area changes, loading a save, toggle off and on. Expected: the long garbage collection tick after a battle is spread over frames; no crash, missing objects or corrupted objects. No visual change expected. |
 | Restore Field Objects One By One | Tracy zone `Restore field objects` with text `<removed> done, <left> left` | After a battle, return to the map: field objects appear one per frame in the original order and are fully set up; toggle off and on and compare with the game's 2-per-call queue; no missing or wrong objects. Expected: one object per frame instead of up to two. |
 | Create Textures Early | Tracy zone `Create texture early` with text `WxHxD format F, K KB`; Tracy message `Early texture used`; Tracy log lines for the battle set summary and ready fill | One battle to learn, then restart or go back to the map, then a second battle in a capture; battle fog, shadows, reflections; toggle off and on. Limits: the first battle is not helped; about 20 MB more video memory (limit 64 MB); other resolution settings are learned again. |
