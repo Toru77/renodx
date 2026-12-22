@@ -11,10 +11,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 
 #include "../../utils/log.hpp"
 #include "./console_variable.hpp"
 #include "./options.hpp"
+#include "./pattern_scan.hpp"
 #include "./video_memory.hpp"
 #ifdef FATE_EXTRA_TRACY
 #include "./tracy_zones.hpp"
@@ -22,6 +24,8 @@
 #endif
 
 namespace fate_extra::render_texture_pool {
+
+using namespace std::string_view_literals;
 
 inline constexpr uint64_t LOW_FREE_BYTES = 512ull * 1024ull * 1024ull;
 inline constexpr uint64_t RECOVER_FREE_BYTES = 1024ull * 1024ull * 1024ull;
@@ -35,6 +39,21 @@ inline bool IsLowVideoMemory(
 }
 
 using ElementVirtual = uint32_t(__fastcall*)(uint8_t* element);
+
+// TickPoolElements: pool limit data load, and the pool element fields used by Keep Render Textures.
+inline constexpr std::array<pattern_scan::ByteCheck, 8> TICK_POOL_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x8Eu, .bytes = "\x48\x8B\x05"sv},
+    pattern_scan::ByteCheck{
+        .offset = 0x95u,
+        .bytes = "\x8B\x48\x04\x85\xC9\x79\x05\x45\x8B\xEE\xEB\x0D\x41\xBD\xD0\x07\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x1A0u, .bytes = "\x48\x8B\x47\x20"sv},
+    pattern_scan::ByteCheck{.offset = 0x1B0u, .bytes = "\x80\xB9\x8C\x00\x00\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x1B9u, .bytes = "\x83\xB9\x80\x00\x00\x00\x01"sv},
+    pattern_scan::ByteCheck{.offset = 0x1C2u, .bytes = "\xFF\x81\x84\x00\x00\x00"sv},
+    pattern_scan::ByteCheck{
+        .offset = 0x1D3u, .bytes = "\x48\x8B\x01\xFF\x50\x20\x05\xFF\x03\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x1E5u, .bytes = "\x3B\x5F\x28"sv},
+};
 
 struct State {
   const uint8_t* target = nullptr;
@@ -75,41 +94,18 @@ inline void SetTarget(const uint8_t* tick_pool) {
     renodx::utils::log::w(
         "fate-extra render_texture_pool: TickPoolElements check failed; Keep Render Textures unavailable.");
   };
-  if (tick_pool == nullptr) {
+  const auto text = pattern_scan::GetMainModuleText();
+  if (tick_pool == nullptr || text.status != pattern_scan::MainModuleTextStatus::OK
+      || !pattern_scan::MatchesAll(text, tick_pool, TICK_POOL_CHECKS)) {
     fail();
     return;
   }
-  const uint8_t* const instruction = tick_pool + 0x8Eu;
-  static constexpr std::array<uint8_t, 3> PREFIX = {0x48, 0x8B, 0x05};
-  static constexpr std::array<uint8_t, 18> SUFFIX = {
-      0x8B, 0x48, 0x04, 0x85, 0xC9, 0x79, 0x05, 0x45, 0x8B,
-      0xEE, 0xEB, 0x0D, 0x41, 0xBD, 0xD0, 0x07, 0x00, 0x00};
-  if (std::memcmp(instruction, PREFIX.data(), PREFIX.size()) != 0
-      || std::memcmp(instruction + 7u, SUFFIX.data(), SUFFIX.size()) != 0) {
+  const uint8_t* const target = pattern_scan::ResolveRelative(tick_pool + 0x91u);
+  if (target == nullptr) {
     fail();
     return;
   }
-  int32_t displacement = 0;
-  std::memcpy(&displacement, instruction + 3u, sizeof(displacement));
-  const intptr_t target_address =
-      reinterpret_cast<intptr_t>(instruction + 7u) + displacement;
-  const HMODULE module = GetModuleHandleW(nullptr);
-  if (module == nullptr) {
-    fail();
-    return;
-  }
-  const auto* const module_base = reinterpret_cast<const uint8_t*>(module);
-  const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_base);
-  const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(module_base + dos->e_lfanew);
-  const std::size_t image_size = nt->OptionalHeader.SizeOfImage;
-  const intptr_t image_start = reinterpret_cast<intptr_t>(module_base);
-  if (target_address < image_start
-      || static_cast<std::size_t>(target_address - image_start) > image_size
-      || image_size - static_cast<std::size_t>(target_address - image_start) < sizeof(void*)) {
-    fail();
-    return;
-  }
-  state.target = reinterpret_cast<const uint8_t*>(target_address);
+  state.target = target;
   state.available = true;
 }
 

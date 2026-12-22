@@ -13,8 +13,10 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <include/reshade.hpp>
@@ -31,6 +33,8 @@
 #endif
 
 namespace fate_extra::early_textures {
+
+using namespace std::string_view_literals;
 
 using FindTarget = void*(__fastcall*)(
     uint8_t* pool, uint8_t** out, void* command_list, const uint8_t* desc, const wchar_t* name,
@@ -92,6 +96,8 @@ struct State {
 #endif
   bool write_warned = false;
   bool disabled = false;
+  uint32_t pe_timestamp = 0u;
+  uint32_t pe_image_size = 0u;
   std::vector<Entry> entries;
   std::vector<Held> held;
   std::vector<Demand> demands;
@@ -126,6 +132,51 @@ inline constexpr std::array<int, 45> RELEASE_PATTERN = {
     0x40, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x80, 0xB9, 0x8C, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B,
     0xF9, 0x0F, 0x85, -1, -1, -1, -1, 0x83, 0xA9, 0x80, 0x00, 0x00, 0x00, 0x01, 0x48, 0x89,
     0x5C, 0x24, 0x30, 0x48, 0x89, 0x74, 0x24, 0x38, 0x8B, 0xB1, 0x80, 0x00, 0x00, 0x00,
+};
+
+// FindTarget: description copies, key rules, and description fields.
+inline constexpr std::array<pattern_scan::ByteCheck, 18> FIND_TARGET_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x38u, .bytes = "\x41\x0F\x10\x51\x10"sv},
+    pattern_scan::ByteCheck{.offset = 0x44u, .bytes = "\xF2\x41\x0F\x10\x49\x30"sv},
+    pattern_scan::ByteCheck{.offset = 0x52u, .bytes = "\x41\x0F\x10\x41\x20"sv},
+    pattern_scan::ByteCheck{.offset = 0x71u, .bytes = "\x0F\xBA\xF0\x14"sv},
+    pattern_scan::ByteCheck{.offset = 0x92u, .bytes = "\x83\xEA\x01"sv},
+    pattern_scan::ByteCheck{.offset = 0x97u, .bytes = "\x83\xFA\x01"sv},
+    pattern_scan::ByteCheck{.offset = 0x9Cu, .bytes = "\xF3\x0F\x10\x45\xDC"sv},
+    pattern_scan::ByteCheck{.offset = 0xA1u, .bytes = "\x8B\x45\xE0"sv},
+    pattern_scan::ByteCheck{.offset = 0xB5u, .bytes = "\xBA\x10\x00\x00\x00\x48\x8D\x4D\xB4"sv},
+    pattern_scan::ByteCheck{.offset = 0xCAu, .bytes = "\xBA\x1B\x00\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x23Au, .bytes = "\x45\x8B\x75\x28"sv},
+    pattern_scan::ByteCheck{.offset = 0x253u, .bytes = "\x45\x8B\x5D\x2C"sv},
+    pattern_scan::ByteCheck{.offset = 0x264u, .bytes = "\x66\x41\x83\x7D\x30\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x27Du, .bytes = "\x45\x0F\xB6\x55\x24"sv},
+    pattern_scan::ByteCheck{.offset = 0x290u, .bytes = "\x45\x0F\xB6\x45\x35"sv},
+    pattern_scan::ByteCheck{.offset = 0x2A3u, .bytes = "\x45\x0F\xB6\x55\x34"sv},
+    pattern_scan::ByteCheck{.offset = 0x49Bu, .bytes = "\x45\x0F\xB7\x45\x32"sv},
+    pattern_scan::ByteCheck{.offset = 0x9F9u, .bytes = "\x49\x89\x44\x24\x48"sv},
+};
+
+// TickPoolElements: pool element fields and the ComputeMemorySize slot call.
+inline constexpr std::array<pattern_scan::ByteCheck, 5> TICK_POOL_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x1A0u, .bytes = "\x48\x8B\x47\x20"sv},
+    pattern_scan::ByteCheck{.offset = 0x1B0u, .bytes = "\x80\xB9\x8C\x00\x00\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x1B9u, .bytes = "\x83\xB9\x80\x00\x00\x00\x01"sv},
+    pattern_scan::ByteCheck{
+        .offset = 0x1D3u, .bytes = "\x48\x8B\x01\xFF\x50\x20\x05\xFF\x03\x00\x00"sv},
+    pattern_scan::ByteCheck{.offset = 0x1E5u, .bytes = "\x3B\x5F\x28"sv},
+};
+
+// Pool element constructor: description copy and the vtable lea at +0x1B.
+inline constexpr std::array<pattern_scan::ByteCheck, 2> ELEMENT_CONSTRUCTOR_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x1Bu, .bytes = "\x48\x8D\x05"sv},
+    pattern_scan::ByteCheck{.offset = 0x5Du, .bytes = "\x0F\x11\x43\x48"sv},
+};
+
+// Pool element vtable slot 0x38 (AddRef).
+inline constexpr std::array<pattern_scan::ByteCheck, 1> ADD_REF_CHECKS = {
+    pattern_scan::ByteCheck{
+        .offset = 0x9u,
+        .bytes = "\x8B\x81\x80\x00\x00\x00\xFF\xC0\x89\x81\x80\x00\x00\x00"sv},
 };
 
 inline Desc MakeStoredDesc(const uint8_t* desc) {
@@ -507,7 +558,8 @@ inline void __fastcall HookTickPool(uint8_t* pool) {
       && (!state.has_battle_start
           || std::chrono::duration<double>(now - state.last_battle_start_time).count() >= 3.0)) {
     if (state.list_changed) {
-      std::string content = "v1\n";
+      std::string content =
+          std::format("v2 {:08x} {:08x}\n", state.pe_timestamp, state.pe_image_size);
       static constexpr char HEX_DIGITS[] = "0123456789abcdef";
       for (const auto& entry : state.entries) {
         std::string line = std::format("{} {} {} ", entry.wanted, entry.missed, entry.size_kb);
@@ -657,6 +709,13 @@ inline void OnInitDevice(reshade::api::device* device) {
           "fate-extra early_textures: main module .text section is unavailable; Create Textures Early unavailable.");
       return;
     }
+    const auto* const module_base =
+        reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+    const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_base);
+    const auto* const nt =
+        reinterpret_cast<const IMAGE_NT_HEADERS64*>(module_base + dos->e_lfanew);
+    const uintptr_t module_begin = reinterpret_cast<uintptr_t>(module_base);
+    const uintptr_t module_end = module_begin + nt->OptionalHeader.SizeOfImage;
     const uint8_t* const find_target =
         pattern_scan::FindUniquePattern(text.begin, text.size, FIND_TARGET_PATTERN);
     const uint8_t* const tick_pool =
@@ -677,27 +736,34 @@ inline void OnInitDevice(reshade::api::device* device) {
       return;
     }
 
-    const auto call_targets = [&](const uint8_t* match, std::size_t call_offset,
-                                  const uint8_t* function) {
-      const std::size_t match_offset = static_cast<std::size_t>(match - text.begin);
-      if (match_offset + call_offset + 5u > text.size || match[call_offset] != 0xE8) {
-        return false;
+    const uint8_t* const element_constructor =
+        pattern_scan::ResolveCall(text, find_target + 0x170u);
+    const uint8_t* const add_ref_vtable =
+        element_constructor != nullptr
+            ? pattern_scan::ResolveRelative(element_constructor + 0x1Eu)
+            : nullptr;
+    const uint8_t* add_ref_function = nullptr;
+    if (add_ref_vtable != nullptr) {
+      const uintptr_t vtable_value = reinterpret_cast<uintptr_t>(add_ref_vtable);
+      if (vtable_value >= module_begin && vtable_value < module_end
+          && module_end - vtable_value >= 0x40u) {
+        std::memcpy(&add_ref_function, add_ref_vtable + 0x38u, sizeof(add_ref_function));
       }
-      int32_t displacement = 0;
-      std::memcpy(&displacement, match + call_offset + 1u, sizeof(displacement));
-      const intptr_t target_offset =
-          static_cast<intptr_t>(match_offset + call_offset + 5u) + displacement;
-      return target_offset >= 0
-             && static_cast<std::size_t>(target_offset)
-                    == static_cast<std::size_t>(function - text.begin);
-    };
+    }
     if (search_loop != find_target + 0x100u
-        || !call_targets(find_target_call_site, 0x0Au, find_target)) {
+        || pattern_scan::ResolveCall(text, find_target_call_site + 0x0Au) != find_target
+        || !pattern_scan::MatchesAll(text, find_target, FIND_TARGET_CHECKS)
+        || !pattern_scan::MatchesAll(text, tick_pool, TICK_POOL_CHECKS)
+        || element_constructor == nullptr
+        || !pattern_scan::MatchesAll(text, element_constructor, ELEMENT_CONSTRUCTOR_CHECKS)
+        || !pattern_scan::MatchesAll(text, add_ref_function, ADD_REF_CHECKS)) {
       renodx::utils::log::w(
           "fate-extra early_textures: pattern checks do not match; Create Textures Early unavailable.");
       return;
     }
 
+    state.pe_timestamp = nt->FileHeader.TimeDateStamp;
+    state.pe_image_size = nt->OptionalHeader.SizeOfImage;
     render_texture_pool::SetTarget(tick_pool);
     state.find_target = reinterpret_cast<FindTarget>(const_cast<uint8_t*>(find_target));
     state.tick_pool = reinterpret_cast<TickPool>(const_cast<uint8_t*>(tick_pool));
@@ -706,91 +772,115 @@ inline void OnInitDevice(reshade::api::device* device) {
         renodx::utils::path::GetExecutableBasePath() / L"renodx-fate-extra-textures.txt";
     std::ifstream file(file_path, std::ios::binary);
     if (file) {
-      std::string line;
-      if (std::getline(file, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line == "v1") {
-          const auto parse_decimal = [](const std::string& text_value, uint32_t* value) {
-            if (text_value.empty()) return false;
-            uint64_t parsed = 0u;
-            for (const char c : text_value) {
-              if (c < '0' || c > '9') return false;
-              parsed = parsed * 10u + static_cast<uint64_t>(c - '0');
-              if (parsed > UINT32_MAX) return false;
+      std::string content(
+          (std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+      if (file.bad() || (file.fail() && !file.eof())) {
+        content.clear();
+      }
+      if (!content.empty() && content.back() == '\n') {
+        const auto parse_decimal = [](const std::string& text_value, uint32_t* value) {
+          if (text_value.empty()) return false;
+          uint64_t parsed = 0u;
+          for (const char c : text_value) {
+            if (c < '0' || c > '9') return false;
+            parsed = parsed * 10u + static_cast<uint64_t>(c - '0');
+            if (parsed > UINT32_MAX) return false;
+          }
+          *value = static_cast<uint32_t>(parsed);
+          return true;
+        };
+        const auto parse_hex32 = [](const std::string& text_value, uint32_t* value) {
+          if (text_value.empty() || text_value.size() > 8u) return false;
+          uint32_t parsed = 0u;
+          for (const char c : text_value) {
+            uint32_t digit = 0u;
+            if (c >= '0' && c <= '9') {
+              digit = static_cast<uint32_t>(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+              digit = static_cast<uint32_t>(c - 'a' + 10);
+            } else if (c >= 'A' && c <= 'F') {
+              digit = static_cast<uint32_t>(c - 'A' + 10);
+            } else {
+              return false;
             }
-            *value = static_cast<uint32_t>(parsed);
-            return true;
-          };
-          const auto parse_hex32 = [](const std::string& text_value, uint32_t* value) {
-            if (text_value.empty() || text_value.size() > 8u) return false;
-            uint32_t parsed = 0u;
-            for (const char c : text_value) {
-              uint32_t digit = 0u;
-              if (c >= '0' && c <= '9') {
-                digit = static_cast<uint32_t>(c - '0');
-              } else if (c >= 'a' && c <= 'f') {
-                digit = static_cast<uint32_t>(c - 'a' + 10);
-              } else if (c >= 'A' && c <= 'F') {
-                digit = static_cast<uint32_t>(c - 'A' + 10);
-              } else {
-                return false;
+            parsed = (parsed << 4) | digit;
+          }
+          *value = parsed;
+          return true;
+        };
+        std::istringstream file_stream(content);
+        std::string line;
+        if (std::getline(file_stream, line)) {
+          if (!line.empty() && line.back() == '\r') line.pop_back();
+          std::istringstream header_stream(line);
+          std::string version;
+          std::string timestamp_text;
+          std::string image_size_text;
+          std::string extra;
+          uint32_t saved_timestamp = 0u;
+          uint32_t saved_image_size = 0u;
+          const bool has_v2_header =
+              static_cast<bool>(header_stream >> version >> timestamp_text >> image_size_text)
+              && !(header_stream >> extra)
+              && parse_hex32(timestamp_text, &saved_timestamp)
+              && parse_hex32(image_size_text, &saved_image_size);
+          if (has_v2_header && version == "v2"
+              && saved_timestamp == state.pe_timestamp
+              && saved_image_size == state.pe_image_size) {
+            while (std::getline(file_stream, line)) {
+              if (!line.empty() && line.back() == '\r') line.pop_back();
+              if (line.empty()) continue;
+              std::istringstream stream(line);
+              std::string wanted_text;
+              std::string missed_text;
+              std::string size_text;
+              std::string desc_hex;
+              std::string checksum_text;
+              std::string extra_token;
+              if (!(stream >> wanted_text >> missed_text >> size_text >> desc_hex >> checksum_text)
+                  || (stream >> extra_token)) {
+                continue;
               }
-              parsed = (parsed << 4) | digit;
-            }
-            *value = parsed;
-            return true;
-          };
-          while (std::getline(file, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
-            std::istringstream stream(line);
-            std::string wanted_text;
-            std::string missed_text;
-            std::string size_text;
-            std::string desc_hex;
-            std::string checksum_text;
-            std::string extra;
-            if (!(stream >> wanted_text >> missed_text >> size_text >> desc_hex >> checksum_text)
-                || (stream >> extra)) {
-              continue;
-            }
-            uint32_t wanted = 0u;
-            uint32_t missed = 0u;
-            uint32_t size_kb = 0u;
-            uint32_t checksum = 0u;
-            if (!parse_decimal(wanted_text, &wanted)
-                || !parse_decimal(missed_text, &missed)
-                || !parse_decimal(size_text, &size_kb)
-                || !parse_hex32(checksum_text, &checksum)) {
-              continue;
-            }
-            const std::size_t checksum_pos = line.rfind(' ');
-            if (checksum_pos == std::string::npos) continue;
-            if (HashFnv1a32(line.substr(0u, checksum_pos)) != checksum) continue;
-            if (desc_hex.size() != 0x2Fu * 2u) continue;
-            Desc desc = {};
-            bool desc_valid = true;
-            for (std::size_t i = 0u; i < 0x2Fu; ++i) {
-              uint32_t byte = 0u;
-              if (!parse_hex32(desc_hex.substr(i * 2u, 2u), &byte)) {
-                desc_valid = false;
-                break;
+              uint32_t wanted = 0u;
+              uint32_t missed = 0u;
+              uint32_t size_kb = 0u;
+              uint32_t checksum = 0u;
+              if (!parse_decimal(wanted_text, &wanted)
+                  || !parse_decimal(missed_text, &missed)
+                  || !parse_decimal(size_text, &size_kb)
+                  || !parse_hex32(checksum_text, &checksum)) {
+                continue;
               }
-              desc[0x08u + i] = static_cast<uint8_t>(byte);
+              const std::size_t checksum_pos = line.rfind(' ');
+              if (checksum_pos == std::string::npos) continue;
+              if (HashFnv1a32(line.substr(0u, checksum_pos)) != checksum) continue;
+              if (desc_hex.size() != 0x2Fu * 2u) continue;
+              Desc desc = {};
+              bool desc_valid = true;
+              for (std::size_t i = 0u; i < 0x2Fu; ++i) {
+                uint32_t byte = 0u;
+                if (!parse_hex32(desc_hex.substr(i * 2u, 2u), &byte)) {
+                  desc_valid = false;
+                  break;
+                }
+                desc[0x08u + i] = static_cast<uint8_t>(byte);
+              }
+              if (!desc_valid) continue;
+              if (wanted < 1u || wanted > 8u || missed > 4u || size_kb < 1u || size_kb > 16384u) {
+                continue;
+              }
+              if (!IsValidDesc(desc)) continue;
+              if (state.entries.size() >= 48u) continue;
+              Entry entry;
+              entry.desc = desc;
+              entry.key = MakeKey(desc.data());
+              entry.size_kb = size_kb;
+              entry.wanted = wanted;
+              entry.missed = missed;
+              state.entries.push_back(entry);
             }
-            if (!desc_valid) continue;
-            if (wanted < 1u || wanted > 8u || missed > 4u || size_kb < 1u || size_kb > 16384u) {
-              continue;
-            }
-            if (!IsValidDesc(desc)) continue;
-            if (state.entries.size() >= 48u) continue;
-            Entry entry;
-            entry.desc = desc;
-            entry.key = MakeKey(desc.data());
-            entry.size_kb = size_kb;
-            entry.wanted = wanted;
-            entry.missed = missed;
-            state.entries.push_back(entry);
+          } else if (line == "v1" || (has_v2_header && version == "v2")) {
+            state.list_changed = true;
           }
         }
       }
