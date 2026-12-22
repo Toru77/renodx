@@ -2,9 +2,11 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include <include/reshade.hpp>
 
@@ -26,6 +28,7 @@ struct State {
   CreateLater create_later = nullptr;
   FindLightData find_light_data = nullptr;
   bool available = false;
+  std::vector<uint8_t*> registries;
 };
 inline State state;
 
@@ -81,60 +84,108 @@ inline void OnMapsUpdated(uint8_t* world) {
   if (levels == nullptr || level_count <= 0) return;
   uint8_t* persistent_level = nullptr;
   std::memcpy(&persistent_level, world + 0x30, sizeof(persistent_level));
+
+  const auto level_at = [levels](int32_t index) -> uint8_t* {
+    uint8_t* streaming_level = nullptr;
+    std::memcpy(
+        &streaming_level,
+        levels + static_cast<std::size_t>(index) * sizeof(uint8_t*),
+        sizeof(streaming_level));
+    if (streaming_level == nullptr) return nullptr;
+    uint8_t* level = nullptr;
+    std::memcpy(&level, streaming_level + 0x128, sizeof(level));
+    return level;
+  };
+
+  const auto is_hidden_part = [persistent_level](uint8_t* level) -> bool {
+    if (level == nullptr || level == persistent_level) return false;
+    uint8_t* volume = nullptr;
+    std::memcpy(&volume, level + 0x148, sizeof(volume));
+    if (volume == nullptr) return false;
+    uint8_t in_scene = 0u;
+    std::memcpy(&in_scene, volume + 8, sizeof(in_scene));
+    return in_scene == 0u;
+  };
+
+  bool has_hidden_part = false;
+  for (int32_t i = 0; i < level_count; ++i) {
+    if (is_hidden_part(level_at(i))) {
+      has_hidden_part = true;
+      break;
+    }
+  }
+  if (!has_hidden_part) return;
+
+  state.registries.clear();
+  for (int32_t i = 0; i < level_count; ++i) {
+    uint8_t* const level = level_at(i);
+    if (level == nullptr || level == persistent_level) continue;
+    uint8_t* registry = nullptr;
+    std::memcpy(&registry, level + 0x1E0, sizeof(registry));
+    if (registry == nullptr) continue;
+    if (std::find(state.registries.begin(), state.registries.end(), registry) != state.registries.end()) {
+      continue;
+    }
+    state.registries.push_back(registry);
+  }
+
 #ifdef FATE_EXTRA_TRACY
   int32_t hidden_maps_with_textures = 0;
   bool created = false;
 #endif
   for (int32_t i = 0; i < level_count; ++i) {
-    uint8_t* streaming_level = nullptr;
-    std::memcpy(
-        &streaming_level,
-        levels + static_cast<std::size_t>(i) * sizeof(uint8_t*),
-        sizeof(streaming_level));
-    if (streaming_level == nullptr) continue;
-    uint8_t* level = nullptr;
-    std::memcpy(&level, streaming_level + 0x128, sizeof(level));
-    if (level == nullptr || level == persistent_level) continue;
-    uint8_t* volume = nullptr;
-    std::memcpy(&volume, level + 0x148, sizeof(volume));
-    if (volume == nullptr) continue;
-    uint8_t in_scene = 0u;
-    std::memcpy(&in_scene, volume + 8, sizeof(in_scene));
-    if (in_scene != 0u) continue;
-    uint8_t* registry = nullptr;
-    std::memcpy(&registry, level + 0x1E0, sizeof(registry));
-    if (registry == nullptr) continue;
+    uint8_t* const level = level_at(i);
+    if (!is_hidden_part(level)) continue;
+    uint8_t* own_registry = nullptr;
+    std::memcpy(&own_registry, level + 0x1E0, sizeof(own_registry));
     alignas(16) uint8_t guid[16] = {};
     std::memcpy(guid, level + 0x1D0, sizeof(guid));
-    uint8_t* const data = state.find_light_data(registry, guid);
-    if (data == nullptr) continue;
-    int32_t resource_index = 0;
-    std::memcpy(&resource_index, data + 8, sizeof(resource_index));
 #ifdef FATE_EXTRA_TRACY
-    if (resource_index != -1) {
-      ++hidden_maps_with_textures;
-      continue;
-    }
-    if (created) continue;
-    {
-      ZoneScopedN("Create light textures early");
-      if (TracyIsConnected) {
-        int32_t width = 0;
-        int32_t height = 0;
-        int32_t depth = 0;
-        std::memcpy(&width, data + 0x7c, sizeof(width));
-        std::memcpy(&height, data + 0x80, sizeof(height));
-        std::memcpy(&depth, data + 0x84, sizeof(depth));
-        const std::string text = std::format("{}x{}x{} bricks", width, height, depth);
-        ZoneText(text.data(), text.size());
+    bool found_data = false;
+    bool missing_textures = false;
+#endif
+    const auto lookup = [&](uint8_t* registry) -> bool {
+      if (registry == nullptr) return false;
+      uint8_t* const data = state.find_light_data(registry, guid);
+      if (data == nullptr) return false;
+#ifdef FATE_EXTRA_TRACY
+      found_data = true;
+#endif
+      int32_t resource_index = 0;
+      std::memcpy(&resource_index, data + 8, sizeof(resource_index));
+      if (resource_index != -1) return false;
+#ifdef FATE_EXTRA_TRACY
+      missing_textures = true;
+      if (!created) {
+        ZoneScopedN("Create light textures early");
+        if (TracyIsConnected) {
+          int32_t width = 0;
+          int32_t height = 0;
+          int32_t depth = 0;
+          std::memcpy(&width, data + 0x7c, sizeof(width));
+          std::memcpy(&height, data + 0x80, sizeof(height));
+          std::memcpy(&depth, data + 0x84, sizeof(depth));
+          const std::string text = std::format("{}x{}x{} bricks", width, height, depth);
+          ZoneText(text.data(), text.size());
+        }
+        state.create_later(data);
+        created = true;
       }
-      state.create_later(data);
-    }
-    created = true;
+      return false;
 #else
-    if (resource_index != -1) continue;
-    state.create_later(data);
-    return;
+      state.create_later(data);
+      return true;
+#endif
+    };
+    if (lookup(own_registry)) return;
+    for (uint8_t* const registry : state.registries) {
+      if (registry == own_registry) continue;
+      if (lookup(registry)) return;
+    }
+#ifdef FATE_EXTRA_TRACY
+    if (found_data && !missing_textures) {
+      ++hidden_maps_with_textures;
+    }
 #endif
   }
 #ifdef FATE_EXTRA_TRACY
