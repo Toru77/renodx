@@ -46,8 +46,10 @@ All RVAs in this document are offsets from the base of the current game executab
 | Spread Battle Loading | Game | Game thread and render thread (spreads heavy battle start and area load steps over frames) | Spread Battle Loading, `SpreadBattleLoading` | Yes | `spread_loading.hpp` |
 | Delay Battle Start | Game | Game thread (defers the 8.6 ms battle-start callback by one frame) | Delay Battle Start, `DelayBattleStart` | Yes | `delay_battle_start.hpp` |
 | Batch Lighting Updates | Game | Game thread and render thread (holds a HideMap lighting rebuild until the next rebuild of the same world or the end of the frame, and batches object updates) | Batch Lighting Updates, `BatchLightingUpdates` | Yes | `lighting_updates.hpp` |
+| Rebuild Only Changed Lighting | Game | Game thread and render thread (keeps unchanged objects in place during a batched rebuild) | Rebuild Only Changed Lighting, `RebuildOnlyChangedLighting` | Yes | `lighting_updates.hpp` |
 | Spread Memory Cleanup | Game | Game thread | Spread Memory Cleanup, `SpreadMemoryCleanup` | Yes | `memory_cleanup.hpp` |
 | Create Battle Characters One By One | Game | Game thread | Create Battle Characters One By One, `CreateBattleCharactersOneByOne` | Yes | `battle_characters.hpp` |
+| Restore Field Objects One By One | Game | Game thread | Restore Field Objects One By One, `RestoreFieldObjectsOneByOne` | Yes | `field_objects.hpp` |
 | Create Textures Early | Game | Render thread | Create Textures Early, `CreateTexturesEarly` | Yes | `early_textures.hpp` |
 | Limit Texture Loading | Game | Game thread and render thread (less texture unpacking per frame) | None | Always on | `texture_loading.hpp` |
 | Keep Render Textures | Game | Render thread | Keep Render Textures, `KeepRenderTextures` | Yes | `render_texture_pool.hpp` |
@@ -893,7 +895,7 @@ In the `SendRenderState` hook, when `pending_world` is non-null and equals the w
 
 `RunRebuild` calls the original only when the option is off or another rebuild is already batching (nested). Otherwise it sets the thread id, sets `batch_world` to the world and clears `batch_component`, then calls the original `RebuildLighting`. In the `UpdateScene` hook, when a batch is active, the call is on the same thread, `scenes` is null, the component is non-null and the component's world pointer at `+0xA8` equals `batch_world`, the hook remembers the component without calling the original. After the original rebuild returns, `RunRebuild` takes the remembered component, clears the batch state, and calls the original `UpdateScene(component, null)` once. With `scenes` null, `UpdateScene` sends one "update all scene objects" command for the scene of the component's world, so one call covers every component of the rebuild. All state is game thread only, no locks.
 
-In Tracy builds, a `Rebuild lighting` zone surrounds the original rebuild in `RunRebuild` with text `<n> updates batched, light data: <same> same, <changed> changed, <new> new, active map same/changed`, and skipped rebuilds send the message `Lighting rebuild skipped`. In Tracy builds only, a hook on `LightDataLookup` (`UStaticMeshComponent::GetMeshMapBuildData`) keeps the last result per `(lod, check)` in an unordered map (cleared above 200000 entries, with a mutex because the function can run on other threads) and, while a rebuild runs, counts whether each lookup returns the same result as last time, a different result, or a result not seen before. The active map is read through the call at `LightDataLookup + 0x93` to `GetActiveMap` and compared by pointer with the one at the end of the previous rebuild. If only this Tracy lookup cannot be installed, one warning is logged and the optimization still installs.
+In Tracy builds, a `Rebuild lighting` zone surrounds the original rebuild in `RunRebuild` with text `<n> updates batched, <k> objects kept, <r> rebuilt` (plus `, light volumes changed` when kept objects are rebuilt after all), and skipped rebuilds send the message `Lighting rebuild skipped`.
 
 **Why it is safe**
 
@@ -913,12 +915,15 @@ In Tracy builds, a `Rebuild lighting` zone surrounds the original rebuild in `Ru
 - `SendRenderState` with another world pending, a null pending world, or on another thread: only the original runs; the pending rebuild stays pending.
 - Nested `RunRebuild` (a batch is already active): only the original runs.
 - `UpdateScene` not matching an active batch: only the original runs.
-- Main module `.text` unavailable, any of the main patterns missing, or a call-target check failing: one warning, nothing installed. If only the Tracy `LightDataLookup` hook or its `GetActiveMap` call cannot be resolved: one warning, the optimization still installs.
+- Main module `.text` unavailable, any of the main patterns missing, or a call-target check failing: one warning, nothing installed. If the Rebuild Only Changed Lighting patterns or checks fail, one warning is logged and Batch Lighting Updates still installs as before.
 - Non-D3D12 device or failed detour install: nothing installed. Device destroy removes all hooks, resets the runtime state and keeps the pattern targets for the next device.
 
 **Measured effect**
 
-- Not measured yet for the rule that holds a HideMap rebuild until the next rebuild of the same world or the end of the frame.
+- Fate38/fate39 (M79-M81 active): the HideMap rebuild merge works. Entry ticks changed from one 80.5 ms tick to 45.2 + 46.9 + 18.4 + 60.1 ms. The screen gap at entry did not get better (79 -> 83 ms, then 53 ms): the main thread was spread, but the render thread is the limit, busy about 80 ms in both traces (scene update 29, volumetric lightmap 9-11, first draw of the new objects 15-20, light octree 5).
+- The 60.1 ms entry tick was one Present blocked for 40.8 ms on the RHI thread with no CPU use. It looks like the known outside-program/driver block (~40 ms), but fate38 has no context switch data so it is not provable; it was not seen in fate36/37/39.
+- Battle-end return: screen gaps 45 -> 62 and 82 -> 83 ms, then 5 x 19-28 ms, not better. The lighting rebuild on return still took 21.9 ms on the main thread (part of it our own counting) plus about 30 ms on the render thread.
+- Lighting counts (lookups, unique per LOD): entry 625 same / 450 changed; late entry rebuild 1171 same / 0 changed, active map same (a completely useless 17-21 ms frame); end 739 same / 58 changed; end return 6276 same / 7295 changed, 3582 components. These counts led to Rebuild Only Changed Lighting.
 - Baseline (fate36/fate37): lighting rebuilds at battle entry take 5.2 ms (`HideActorAndVisibleLevel`), 5.9 ms (`FlushLevelStreaming` map add) and 6.5 ms (four frames later), recreating 3651, 4980 and 3031 static components. At battle end a rebuild of 2358 components takes 13 ms on the main thread and about 20 ms on the render thread.
 - Earlier version (deferral inside `StartBattle` only), fate29: worst battle start frame 44.3 -> 36.7 ms, next frame 23.4 -> 22.1 ms; object update work about 9 -> 2.3 ms; one rebuild skipped; 1882 + 1620 updates sent as one each; no visual error seen.
 - Earlier baseline: 44.3 ms worst battle start frame in fate28; 282 + 157 single object updates per battle start; one batch of 155 objects took 0.53 ms.
@@ -926,9 +931,62 @@ In Tracy builds, a `Rebuild lighting` zone surrounds the original rebuild in `Ru
 **Code**
 
 - File: `src/games/fate-extra/lighting_updates.hpp`
-- Main functions: `HookStartBattle`, `HookRebuildLighting`, `HookSendRenderState`, `HookUpdateScene`, `RunRebuild`, `OnInitDevice`, `OnDestroyDevice`; Tracy-only `HookLightDataLookup`
-- Target RVAs: `RebuildLighting` `0x36eb0f0`; `UpdateScene` `0x34ceae0`; `StartBattle` `0x17c42e0`; `SendRenderState` `0x36d0f50`; `HideMap` `0x17bcd20` with the `RebuildLighting` call at `0x17bce7d` (return address `0x17bce82`); Tracy-only `LightDataLookup` `0x353aed0` and `GetActiveMap` `0x36e3420` (called, not hooked)
+- Main functions: `HookStartBattle`, `HookRebuildLighting`, `HookSendRenderState`, `HookUpdateScene`, `RunRebuild`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `RebuildLighting` `0x36eb0f0`; `UpdateScene` `0x34ceae0`; `StartBattle` `0x17c42e0`; `SendRenderState` `0x36d0f50`; `HideMap` `0x17bcd20` with the `RebuildLighting` call at `0x17bce7d` (return address `0x17bce82`)
 - Setting: label `Batch Lighting Updates`, key `BatchLightingUpdates`
+
+### Rebuild Only Changed Lighting
+
+**What the game does**
+
+During a batched map-switch rebuild, `RebuildLighting` calls a virtual function on every component of the world; for static mesh components that is `RebuildComponent`. `RebuildComponent` destroys and recreates plain static mesh scene proxies, about 75% of the rebuild. The component's existing scene proxy at `+0x4D8` holds the baked light data pointers it was created with, and `LightDataLookup` (`UStaticMeshComponent::GetMeshMapBuildData`) returns the light data the game would use now. In fate38/fate39, 625 of 1075, 1171 of 1171 and 6276 of 13571 light data lookups returned the same result as before.
+
+**What we do**
+
+`lighting_updates.hpp` adds patterns for `RebuildComponent` (`0x2ecfeb0`, whole-function form, with the `UpdateScene` call at `+0x24`), `CreateProxy` (`0x39a1c70`, `E8` at `+0x73` to `ProxyConstructor` `0x3999050`; `ProxyConstructor +0x36` gives the proxy vtable `0x5286478` and `+0x40` gives the LOD array offset `4C 8D B6 D0 01 00 00`) and the `LightDataLookup` call site (`0x39980d8`, which also proves the field offsets). The old Tracy-only `LightDataLookup` hook, `LIGHT_DATA_LOOKUP_PATTERN`, `LightDataKey`, `LightDataKeyHash`, all `light_data_*` state, the mutex and map, `GetActiveMap` and `last_active_map` are removed. The option `rebuild_only_changed_lighting` only acts inside a batched rebuild, so it needs Batch Lighting Updates.
+
+`HookRebuildComponent` calls the original unless the option is on, a batch is active, the thread matches, the component's world at `+0xA8` equals `batch_world`, and `LightDataUnchanged` returns true. In that case the component is appended to `state.kept` and the original is skipped.
+
+`LightDataUnchanged(component)` asks the game what it would use now and compares it with the existing proxy's light data pointers:
+
+- `*(component + 0x0)` vtable slot `+0x6E8` must be `CreateProxy`; other classes (instanced meshes, landscape) rebuild as before.
+- The proxy at `component + 0x4D8` must be non-null and its vtable must be the proxy vtable.
+- `lod_data = *(component + 0x578)`, `lod_count = int32(component + 0x580)`, stride `0x90`; proxy infos `*(proxy + 0x1D0)`, `info_count = int32(proxy + 0x1D8)`, stride `0x90`; `min_lod = int32(proxy + 0x754)`. If `lod_count > 0 && min_lod > 0`, return false.
+- `mode = byte(component + 0x2BB)`; `share = byte(*(proxy + 0x1C0) + 0x5C) != 0 || byte(component + 0x538) != 0`.
+- For every info `i`, expected is three null pointers. If `mode != 2`, `i < lod_count`, and `LightDataLookup(component, lod_data + i * 0x90, true)` returns data, expected becomes that data's `+0x00`, `+0x08` and `+0x30`. Then if `i > 0`, `share` is set, `lod_count > 0`, and the LOD 0 lookup `LightDataLookup(component, lod_data, true)` returns data (done once per component), expected becomes that data's three pointers instead, matching the game's constructor `0x3997fc0`. The info holds them at `+0x10`, `+0x18` and `+0x20`; any difference returns false, all equal returns true.
+
+Light volumes choose an object's shader variant when it enters the scene, so an object may only be kept if that choice has not changed since it entered. `LightVolumes(world)` reads the level array at `world + 0x138` and count at `world + 0x140`, skipping null levels: bit 0 is set when any level's `+0x140` volume is non-null with byte `+0x08` non-zero, and bit 1 is the same for `+0x148`. A map keyed by world stores `{value, mixed}`; an unknown world inserts `{LightVolumes, false}`, a known world whose value differs sets `mixed`, and a mixed entry stays mixed. `SampleLightVolumes(world)` runs in `HookSendRenderState` after the original (where `game_thread_id` is set) and in `HookUpdateScene` when a call passes on unbatched with a non-null component world on the game thread, whether the option is on or not. In `RunRebuild`, after the original returns and while `batch_world` is still set, the new value is compared: if the world is unknown, mixed, or its value differs from the new one, the original `RebuildComponent` is called for every kept component. Then the entry is set to `{value, false}` and `kept` is cleared.
+
+In Tracy builds the `Rebuild lighting` zone text is `<n> updates batched, <k> objects kept, <r> rebuilt`, with `, light volumes changed` appended when the kept objects were rebuilt after all (then `k = 0`); `r` counts original `RebuildComponent` calls during the batch. If one of the new patterns or checks fails, one warning says Rebuild Only Changed Lighting is unavailable, the file keeps working as before without it (`RebuildComponent` is not hooked), and `state.keep_unchanged_available` hides the setting.
+
+**Why it is safe**
+
+- Nothing is remembered about objects. The existing proxy already holds the light data pointers it was made with, and the game's own lookup is asked what it would use now for every LOD, including the shared LOD 0 fallback. Keeping an object is only allowed when every pointer is equal, so a rebuild would make an equivalent object.
+- Only plain static mesh components whose `CreateProxy` vtable slot and proxy vtable match are considered; a missing proxy, `min_lod > 0` with LODs, or any other class returns false and rebuilds as before.
+- Light volumes select the shader variant of cached draws, so they are sampled whenever objects enter the scene and at the end of every batch. If they changed, were mixed, or the world is unknown, every kept component runs through the original `RebuildComponent` once inside the batch.
+- `kept` is cleared after each batch and on device destroy; the light volume map and `game_thread_id` are cleared on destroy. `kept` keeps its vector capacity.
+
+**When it steps aside**
+
+- Option off, Batch Lighting Updates off (no `batch_world`), another thread, or another world: calls only the original `RebuildComponent`.
+- Component vtable slot is not `CreateProxy`, proxy is null or has another vtable, `lod_count > 0 && min_lod > 0`, or any LOD light data pointer differs: calls only the original.
+- Light volumes unknown, mixed, or changed at the end of the batch: every kept component is rebuilt through the original before the batch ends.
+- Main module `.text` unavailable or any of the new patterns/checks failing: one warning, Rebuild Only Changed Lighting unavailable, `keep_unchanged_available` false, Batch Lighting Updates still installs. Other `lighting_updates` main patterns failing: the existing warning, nothing installed.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook, clears kept objects, the volume map and the thread id, and keeps pattern targets for the next device.
+
+**Measured effect**
+
+- Not measured yet.
+- Baseline (fate38/fate39): 75% of a rebuild is destroying and creating plain static mesh objects. Light data lookups: entry 625 same / 450 changed; late entry rebuild 1171 same / 0 changed, active map same (a completely useless 17-21 ms frame); end 739 same / 58 changed; end return 6276 same / 7295 changed, 3582 components, 21.9 ms main (part of it our own counting) plus about 30 ms render.
+- Expected: objects whose baked light data pointers did not change are left in place, removing their destroy/create work; any object that would get other light data or a changed light volume state is rebuilt as before.
+- Limits: needs Batch Lighting Updates; everything other than plain static meshes (instanced meshes, landscape, lights) and components with `min_lod > 0` are rebuilt as before.
+
+**Code**
+
+- Files: `src/games/fate-extra/lighting_updates.hpp`; edits to `options.hpp`, `addon.cpp`
+- Main functions: `LightDataUnchanged`, `LightVolumes`, `SampleLightVolumes`, `HookRebuildComponent`, `HookSendRenderState`, `HookUpdateScene`, `RunRebuild`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `RebuildComponent` `0x2ecfeb0`; `CreateProxy` `0x39a1c70`; `ProxyConstructor` `0x3999050`; proxy vtable `0x5286478` (displacement at `ProxyConstructor +0x36`); LOD offset bytes at `ProxyConstructor +0x40`; `LightDataLookup` `0x353aed0` (called, not hooked) with call site `0x39980d8`
+- Setting: label `Rebuild Only Changed Lighting`, key `RebuildOnlyChangedLighting`
 
 ### Spread Memory Cleanup
 
@@ -961,7 +1019,7 @@ In Tracy builds the hook sends the message `Memory cleanup spread` when it chang
 
 **Measured effect**
 
-- Not measured yet.
+- Fate39 (M79-M81 active): the battle-end cleanup tick fell from 63.0 to 18.8 ms. Cleanup on the main thread fell from about 51 to 6.2 ms, of which 2.1 ms is the executable's python37 plugin; no slow purge ticks followed.
 - Baseline (fate36/fate37): the full garbage collection takes about 51 ms of the 63 ms tick at battle end: mark 8 ms, unhash 12.3 ms, purge 21.4 ms, table shrink 10.9 ms and trim 4 ms. Unhash and purge run at 2 ms per tick when spread.
 
 **Code**
@@ -996,8 +1054,10 @@ In Tracy builds the hook sends the message `Battle character queued` when it cha
 
 **Measured effect**
 
-- Not measured yet.
-- Baseline (fate36/fate37): `PostBattleLevelLoaded` spawns every battle character in one tick, about 21 ms; the direct path is taken for all characters. Expected: creation is spread over later ticks at 5 ms per tick.
+- Fate38 (M79-M81 active): the spawn queue works; 4 character loads ran over 3 ticks and StartBattle was delayed one tick.
+- Entry ticks changed from one 80.5 ms tick to 45.2 + 46.9 + 18.4 + 60.1 ms. The screen gap at entry did not get better (79 -> 83 ms, then 53 ms): the main thread was spread, but the render thread is the limit, busy about 80 ms in both traces (scene update 29, volumetric lightmap 9-11, first draw of the new objects 15-20, light octree 5).
+- The 60.1 ms tick was one Present blocked for 40.8 ms on the RHI thread with no CPU use. It looks like the known outside-program/driver block (~40 ms), but fate38 has no context switch data so it is not provable; it was not seen in fate36/37/39.
+- Baseline (fate36/fate37): `PostBattleLevelLoaded` spawns every battle character in one tick, about 21 ms; the direct path is taken for all characters.
 
 **Code**
 
@@ -1005,6 +1065,44 @@ In Tracy builds the hook sends the message `Battle character queued` when it cha
 - Main functions: `HookCreateAtOnce`, `OnInitDevice`, `OnDestroyDevice`
 - Target RVAs: `0x1a3ba00` (`CreateAtOnce` / `IsServantEncountOptimizeEnable` thunk), callback `0x17c5ae0`, call site `0x17c5b45`
 - Setting: label `Create Battle Characters One By One`, key `CreateBattleCharactersOneByOne`
+
+### Restore Field Objects One By One
+
+**What the game does**
+
+After a battle, the game brings its field objects back through a queue at `0x186ff40`. The function has two lists (counts `int32` at `queue + 0x68` and `queue + 0x78`, object arrays at `+0x60` and `+0x70`) and one shared counter. List 1 runs until the counter reaches the `int32` settings limit at `settings + 0x1A8`, then list 2 runs until the counter reaches `settings + 0x1AC`; 0 means no limit. The settings pointer comes from `GetSettings` (`0x1591300`, called at `ReturnQueue + 0x12` and `+0x2B`, may return null). Each object is removed from the front of its list and set up, so the order is kept. The game's limit is 2 per frame: in fate39, 11 field objects took 8.7-14.4 ms per tick over 5 frames above 16.6 ms.
+
+**What we do**
+
+`field_objects.hpp` (all builds) owns the return queue hook and its Tracy zone. The hook, pattern, type and state moved out of `slow_work_stats.hpp`, because Detours cannot hook one function twice; `slow_work_stats.hpp` keeps its other statistics. The header finds the 40-byte `RETURN_QUEUE_PATTERN` by unique pattern, resolves `GetSettings` from the `E8` at `+0x12` inside `.text`, and checks that the second `E8` at `+0x2B` targets the same function.
+
+`HookReturnQueue` calls only the original when `queue` is null or both counts are 0. Otherwise, when `restore_field_objects_one_by_one` is on and `GetSettings` is non-null, it saves both `int32` limits at `settings + 0x1A8` and `+0x1AC`, writes 1 to each that is 0 or greater than 1, calls the original, and writes the saved values back. With both limits at 1 the shared counter gives one object per frame in total, leaving the game's queue, order and object setup unchanged. In Tracy builds the `Restore field objects` zone text is `<removed> done, <left> left` from the counts before and after the original.
+
+**Why it is safe**
+
+- Only the two limit fields are changed during the original call, and both saved values are written back afterwards. Every other value and the shared counter work exactly as the game's loop does.
+- One object per frame is still the game's own queue, order and object setup, just with a smaller per-call limit.
+- With the option off, settings null, a null queue or an empty queue, the original runs with untouched limits.
+- Limits that are already 1 stay 1; limits that are 0 or above 1 become 1, so the shared counter always stops after one object.
+
+**When it steps aside**
+
+- Option off, settings null, queue null, or both counts 0: calls only the original.
+- Main module `.text` unavailable, pattern missing, or either `E8` call not targeting the same function inside `.text`: one warning, nothing installed, setting hidden.
+- Non-D3D12 device or failed detour install: nothing installed. Device destroy removes the hook and keeps the pattern targets for the next device.
+
+**Measured effect**
+
+- Not measured yet.
+- Baseline (fate39): the return queue always restored 2 objects per tick, 11 objects in 8.7-14.4 ms per tick; the battle-end return screen gaps were 45 -> 62 and 82 -> 83 ms, then 5 x 19-28 ms with M79-M81 active.
+- Expected: one object per frame in total, about 11 frames for the same 11 objects, in the same order and with the same object setup; the per-frame work is halved and the stutter spread over more frames. No visual change expected.
+
+**Code**
+
+- Files: new `src/games/fate-extra/field_objects.hpp`; edits to `slow_work_stats.hpp`, `options.hpp`, `addon.cpp`
+- Main functions: `HookReturnQueue`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `ReturnQueue` `0x186ff40`; `GetSettings` `0x1591300` (called at `ReturnQueue + 0x12` and `+0x2B`, not hooked); queue counts `+0x68` and `+0x78`, arrays `+0x60` and `+0x70`; settings limits `+0x1A8` and `+0x1AC`
+- Setting: label `Restore Field Objects One By One`, key `RestoreFieldObjectsOneByOne`
 
 ### Create Textures Early
 
@@ -2094,9 +2192,11 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Split Object Setup | Tracy zone `Set up objects` with text `<count> objects, <groups> groups` | Objects and characters appear correctly in battles, area changes, cutscenes and menus; no crash; Tracy shows more groups at battle start with the toggle on. A/B the toggle. |
 | Spread Battle Loading | Tracy zones `Capture sky` and `Show map part` with text; Tracy messages `Sky capture delayed` and `Map part delayed` | Battles (camera, characters, lighting, map), return, area changes, loading a save, toggle off and on, capture. Check the zones and messages; fate27: the 73.3 ms frame became 46, 24 and 16 ms. A map or sky light can appear up to a few frames later. |
 | Delay Battle Start | Tracy zone `Finish character load` with text `delayed 0/1`; Tracy message `Battle start delayed` | Several battles, watch the last character at the start, toggle off and on, capture. Expected: the last character can exist for one frame before the battle sets it up. |
-| Batch Lighting Updates | Tracy zone `Rebuild lighting` with text `<n> updates batched, light data: <same> same, <changed> changed, <new> new, active map same/changed`; Tracy message `Lighting rebuild skipped` | Battle start and return, lighting and objects of both maps, characters' lighting, toggle off and on, area change, capture. Check the light data counts and whether the active map changes. |
+| Batch Lighting Updates | Tracy zone `Rebuild lighting` with text `<n> updates batched, <k> objects kept, <r> rebuilt` (plus `, light volumes changed`); Tracy message `Lighting rebuild skipped` | Battle start and return, lighting and objects of both maps, characters' lighting, toggle off and on, area change, capture. Check the kept and rebuilt counts. |
+| Rebuild Only Changed Lighting | Tracy zone `Rebuild lighting` with text `<n> updates batched, <k> objects kept, <r> rebuilt` (plus `, light volumes changed`); setting hidden when its patterns are unavailable | Battle start and return with Batch Lighting Updates on: lighting on both maps and on characters looks the same with the toggle on and off; kept objects stay in the scene; check kept counts and that no object keeps stale lighting; toggle off and on. Limits: needs Batch Lighting Updates; any changed light data or light volume state rebuilds as before. |
 | Spread Memory Cleanup | Tracy messages `Memory cleanup spread` and `Full memory cleanup requested` | Battle end and return, area changes, loading a save, toggle off and on. Expected: the long garbage collection tick after a battle is spread over frames; no crash, missing objects or corrupted objects. No visual change expected. |
 | Create Battle Characters One By One | Tracy message `Battle character queued` | Battle starts including the first battle, toggle off and on, and return to the map. Expected: characters are created through the game's own queue at 5 ms per tick; all characters appear and animate correctly. No visual change expected. |
+| Restore Field Objects One By One | Tracy zone `Restore field objects` with text `<removed> done, <left> left` | After a battle, return to the map: field objects appear one per frame in the original order and are fully set up; toggle off and on and compare with the game's 2-per-call queue; no missing or wrong objects. Expected: one object per frame instead of up to two. |
 | Create Textures Early | Tracy zone `Create texture early` with text `WxHxD format F, K KB`; Tracy message `Early texture used`; Tracy log lines for the battle set summary and ready fill | One battle to learn, then restart or go back to the map, then a second battle in a capture; battle fog, shadows, reflections; toggle off and on. Limits: the first battle is not helped; about 20 MB more video memory (limit 64 MB); other resolution settings are learned again. |
 | Limit Texture Loading | Tracy message `Texture loading limit lowered: <old> -> 20 (<game thread or render thread>)`; watch unpacking time in Tracy | The game starts normally with no console command; the game's texture loading still works and textures arrive a little later. Largest unpacking in one frame is near 58 ms. Limits: always on; fixed cap 20, values at or below 20 stay; lowered values are restored at device destroy. |
 | Keep Render Textures | Tracy plots `Render texture pool MB` and `Render texture pool limit MB` | Cutscene camera switches with Tracy: after the first switch, no burst of `CreateResource` for the same screen textures, and the pool stays below the raised limit; textures, shadows and reflections look the same; toggle on and off to see the limit restored, and watch it drop back when video memory runs low (below 512 MB free; on again above 1024 MB); test area changes, menu, resolution change, quit. With Test Video Memory 8 GB `Video memory low` stays 0; with 6 GB it becomes 1. Limits: up to 384 MB more video memory; no effect when video memory is low, when the limit is already at or above the wanted value, or before the first `TickPoolElements` call. |
