@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <format>
 #include <string>
 #include <vector>
 
@@ -26,11 +27,13 @@ using LoadFile = void*(__fastcall*)(
     void* outer, const wchar_t* name, uint32_t flags, void* archive, void* context);
 using WaitForLoading = void(__fastcall*)(void* loader, int32_t request);
 using ShowMenu = void(__fastcall*)(void* widget, void* player, int32_t order);
+using ReturnQueue = void(__fastcall*)(uint8_t* queue, float seconds);
 
 struct State {
   LoadFile load_file = nullptr;
   WaitForLoading wait_for_loading = nullptr;
   ShowMenu show_menu = nullptr;
+  ReturnQueue return_queue = nullptr;
   reshade::api::device* device = nullptr;
   bool installed = false;
 };
@@ -50,6 +53,12 @@ inline constexpr std::array<int, 21> WAIT_FOR_LOADING_PATTERN = {
 inline constexpr std::array<int, 21> SHOW_MENU_PATTERN = {
     0x40, 0x55, 0x53, 0x57, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0xF8, 0xFB, 0xFF, 0xFF, 0x48,
     0x81, 0xEC, 0x08, 0x05, 0x00, 0x00,
+};
+
+inline constexpr std::array<int, 40> RETURN_QUEUE_PATTERN = {
+    0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0x6C, 0x24,
+    0x38, 0x48, 0x8B, 0xF1, 0xE8, -1, -1, -1, -1, 0x48, 0x85, 0xC0, 0x74, 0x08, 0x8B, 0xA8,
+    0xA8, 0x01, 0x00, 0x00, 0xEB, 0x02, 0x33, 0xED, 0x4C, 0x89,
 };
 
 inline void* __fastcall HookLoadFile(
@@ -92,6 +101,33 @@ inline void __fastcall HookShowMenu(void* widget, void* player, int32_t order) {
   state.show_menu(widget, player, order);
 }
 
+inline void __fastcall HookReturnQueue(uint8_t* queue, float seconds) {
+  int32_t before_first = 0;
+  int32_t before_second = 0;
+  if (queue != nullptr) {
+    std::memcpy(&before_first, queue + 0x68, sizeof(before_first));
+    std::memcpy(&before_second, queue + 0x78, sizeof(before_second));
+  }
+  if (before_first == 0 && before_second == 0) {
+    state.return_queue(queue, seconds);
+    return;
+  }
+  ZoneScopedN("Restore field objects");
+  state.return_queue(queue, seconds);
+  int32_t after_first = 0;
+  int32_t after_second = 0;
+  if (queue != nullptr) {
+    std::memcpy(&after_first, queue + 0x68, sizeof(after_first));
+    std::memcpy(&after_second, queue + 0x78, sizeof(after_second));
+  }
+  if (TracyIsConnected) {
+    const int32_t removed = (before_first + before_second) - (after_first + after_second);
+    const int32_t left = after_first + after_second;
+    const std::string text = std::format("{} done, {} left", removed, left);
+    ZoneText(text.data(), text.size());
+  }
+}
+
 inline void OnInitDevice(reshade::api::device* device) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
   if (state.installed) return;
@@ -131,6 +167,14 @@ inline void OnInitDevice(reshade::api::device* device) {
     } else {
       state.show_menu = reinterpret_cast<ShowMenu>(const_cast<uint8_t*>(show_menu));
     }
+    const uint8_t* const return_queue =
+        pattern_scan::FindUniquePattern(text.begin, text.size, RETURN_QUEUE_PATTERN);
+    if (return_queue == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra slow_work_stats: return queue pattern not found; Restore field objects zone unavailable.");
+    } else {
+      state.return_queue = reinterpret_cast<ReturnQueue>(const_cast<uint8_t*>(return_queue));
+    }
   }
 
   std::vector<renodx::utils::detour::Function> hooks;
@@ -143,6 +187,9 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (state.show_menu != nullptr) {
     hooks.emplace_back(&state.show_menu, &HookShowMenu);
   }
+  if (state.return_queue != nullptr) {
+    hooks.emplace_back(&state.return_queue, &HookReturnQueue);
+  }
   if (hooks.empty()) return;
   state.device = device;
   try {
@@ -152,6 +199,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.load_file = nullptr;
     state.wait_for_loading = nullptr;
     state.show_menu = nullptr;
+    state.return_queue = nullptr;
     state.device = nullptr;
     renodx::utils::log::e("fate-extra slow_work_stats: hook installation failed: ", error.what());
   }
@@ -169,6 +217,9 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     }
     if (state.show_menu != nullptr) {
       hooks.emplace_back(&state.show_menu, &HookShowMenu);
+    }
+    if (state.return_queue != nullptr) {
+      hooks.emplace_back(&state.return_queue, &HookReturnQueue);
     }
     if (!hooks.empty()) {
       renodx::utils::detour::Uninstall(hooks);
