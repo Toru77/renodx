@@ -43,7 +43,7 @@ inline void __fastcall HookSetupInteractionShadows(
     std::memcpy(&primitive_scene_info, interaction + 0x08, sizeof(primitive_scene_info));
     int32_t packed_index = -1;
     if (primitive_scene_info != nullptr) {
-      std::memcpy(&packed_index, primitive_scene_info + 0x10, sizeof(packed_index));
+      std::memcpy(&packed_index, primitive_scene_info + 0x118, sizeof(packed_index));
     }
     uint8_t* views_data = nullptr;
     int32_t views_num = 0;
