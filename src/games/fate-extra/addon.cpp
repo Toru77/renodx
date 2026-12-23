@@ -170,7 +170,7 @@ renodx::utils::settings::Settings settings = {
         .can_reset = true,
         .label = "Smooth Character Movement",
         .section = "Movement",
-        .tooltip = "Your character walks when you push the stick lightly and speeds up smoothly to a run. Starting, stopping, U-turns and jumps are smoother. Works for the female main character.",
+        .tooltip = "Your character walks when you push the stick lightly and speeds up smoothly to a run. Starting, stopping, U-turns and jumps are smoother. Works for both main characters.",
         .labels = {"Off", "On"},
         .is_visible = []() {
           return fate_extra::game_objects::state.initialized
@@ -186,6 +186,23 @@ renodx::utils::settings::Settings settings = {
         .label = "Left Stick Dead Zone",
         .section = "Movement",
         .tooltip = "How far you must push the left stick before your character moves. 25% is the game's own value. If your character moves by itself, raise it.",
+        .min = 0.f,
+        .max = 25.f,
+        .format = "%d%%",
+        .is_visible = []() {
+          return fate_extra::game_objects::state.initialized
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "RightStickDeadZone",
+        .binding = &options::right_stick_dead_zone,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 10.f,
+        .can_reset = true,
+        .label = "Right Stick Dead Zone",
+        .section = "Movement",
+        .tooltip = "How far you must push the right stick before the camera moves. 25% is the game's own value. If the camera moves by itself, raise it.",
         .min = 0.f,
         .max = 25.f,
         .format = "%d%%",

@@ -31,6 +31,7 @@ inline float smooth_portraits = 1.f;
 inline float fade_outlines = 1.f;
 inline float smooth_movement = 1.f;
 inline float left_stick_dead_zone = 10.f;
+inline float right_stick_dead_zone = 10.f;
 inline float fast_bone_upload = 1.f;
 inline float skip_render_target_wait = 1.f;
 inline float fast_light_interactions = 1.f;

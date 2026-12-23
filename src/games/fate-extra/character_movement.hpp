@@ -70,6 +70,36 @@ inline constexpr float RUN_START_POSITION = 0.6f;
 inline constexpr float TURN_START_POSITION = 0.76f;
 inline constexpr float HANDOVER_TIME = 0.12f;
 
+struct MovementProfile {
+  const wchar_t* walk_loop_anim_name = nullptr;
+  float walk_speed = 0.f;
+  float walk_extra = 0.f;
+  float walk_step = 0.f;
+  float walk_step_extra = 0.f;
+  std::array<float, 4> marker_old = {};
+  float walk_start_hold = 0.f;
+  float walk_start_contact = 0.f;
+};
+
+inline constexpr std::array<MovementProfile, 2> MOVEMENT_PROFILES = {{
+    {.walk_loop_anim_name = L"A_MaWma00_Fl_Walk_L",
+     .walk_speed = 134.f,
+     .walk_extra = 448.f,
+     .walk_step = 156.f,
+     .walk_step_extra = 181.f,
+     .marker_old = {0.003f, 0.349f, 0.615f, 0.988f},
+     .walk_start_hold = 0.3f,
+     .walk_start_contact = 0.398f},
+    {.walk_loop_anim_name = L"A_MaMan00_Fl_Walk_L",
+     .walk_speed = 128.f,
+     .walk_extra = 463.f,
+     .walk_step = 150.f,
+     .walk_step_extra = 193.f,
+     .marker_old = {0.00035f, 0.34685f, 0.61198f, 0.98463f},
+     .walk_start_hold = 0.25f,
+     .walk_start_contact = 0.348f},
+}};
+
 struct Names {
   bool ready = false;
   uint64_t anim_node_base = 0u;
@@ -87,7 +117,7 @@ struct Names {
   uint64_t input_modifier_dead_zone = 0u;
   uint64_t function_class = 0u;
   uint64_t abp_rec_locomo_c = 0u;
-  uint64_t female_walk_loop_anim = 0u;
+  std::array<uint64_t, MOVEMENT_PROFILES.size()> walk_loop_anim_names{};
   uint64_t game_engine = 0u;
   uint64_t float_property = 0u;
   uint64_t bool_property = 0u;
@@ -269,12 +299,21 @@ struct LiveModifier {
   uint8_t* address = nullptr;
 };
 
+struct ActionDecision {
+  uint64_t value = 0u;
+  uint8_t sticks = 0u;
+};
+
 struct NameDecision {
   uint64_t value = 0u;
   bool match = false;
 };
 
-struct DeadZoneState {
+inline constexpr std::size_t DEAD_ZONE_STICK_COUNT = 2;
+inline constexpr std::size_t LEFT_STICK_INDEX = 0;
+inline constexpr std::size_t RIGHT_STICK_INDEX = 1;
+
+struct DeadZoneShared {
   const uint8_t* input_class = nullptr;
   bool layout_attempted = false;
   bool layout_valid = false;
@@ -295,17 +334,29 @@ struct DeadZoneState {
   int32_t key_count = 0;
   const uint8_t* key_first_modifier = nullptr;
   bool key_valid = false;
-  float last_slider = -1.f;
-  bool force_scan = true;
-  std::array<LiveModifier, MAX_LIVE_MODIFIERS> live_modifiers{};
-  std::size_t live_modifier_count = 0;
-  std::array<NameDecision, MAX_CACHED_NAMES> action_names{};
+  std::array<ActionDecision, MAX_CACHED_NAMES> action_names{};
   std::size_t action_name_count = 0;
   std::array<NameDecision, MAX_CACHED_NAMES> key_names{};
   std::size_t key_name_count = 0;
 };
 
+struct DeadZoneStick {
+  const char* action_prefix = nullptr;
+  const float* option = nullptr;
+  float last_slider = -1.f;
+  bool force_scan = true;
+  std::array<LiveModifier, MAX_LIVE_MODIFIERS> live_modifiers{};
+  std::size_t live_modifier_count = 0;
+  PatchTable<MAX_DEAD_ZONE_PATCHES> patches{};
+};
+
+struct DeadZoneState {
+  DeadZoneShared shared{};
+  std::array<DeadZoneStick, DEAD_ZONE_STICK_COUNT> sticks{};
+};
+
 struct Binding {
+  const MovementProfile* profile = nullptr;
   ObjectRef locomo{};
   ObjectRef anim_instance{};
   ObjectRef pawn{};
@@ -434,7 +485,6 @@ struct State {
   ObjectRef engine{};
   double next_engine_scan = 0.0;
   PatchTable<MAX_PATCHES> patches{};
-  PatchTable<MAX_DEAD_ZONE_PATCHES> dead_patches{};
   DeadZoneState dead{};
   Binding binding{};
   bool binding_active = false;
@@ -848,7 +898,10 @@ inline void InitializeNames() {
   n.input_modifier_dead_zone = game_objects::MakeName(L"InputModifierDeadZone");
   n.function_class = game_objects::MakeName(L"Function");
   n.abp_rec_locomo_c = game_objects::MakeName(L"ABP_RecLocomo_C");
-  n.female_walk_loop_anim = game_objects::MakeName(L"A_MaWma00_Fl_Walk_L");
+  for (std::size_t i = 0; i < MOVEMENT_PROFILES.size(); ++i) {
+    n.walk_loop_anim_names[i] =
+        game_objects::MakeName(MOVEMENT_PROFILES[i].walk_loop_anim_name);
+  }
   n.game_engine = game_objects::MakeName(L"GameEngine");
   n.float_property = game_objects::MakeName(L"FloatProperty");
   n.bool_property = game_objects::MakeName(L"BoolProperty");
@@ -1245,32 +1298,51 @@ inline bool ResolvePlayerChain(double now, bool include_movement, PlayerChain* c
   return true;
 }
 
-inline bool MatchActionName(uint64_t name_value) {
+inline void ResetDeadZoneState() {
+  state.dead = DeadZoneState{};
+  state.dead.sticks[LEFT_STICK_INDEX].action_prefix = "IA_Axis_Left_";
+  state.dead.sticks[LEFT_STICK_INDEX].option = &options::left_stick_dead_zone;
+  state.dead.sticks[RIGHT_STICK_INDEX].action_prefix = "IA_Axis_Right_";
+  state.dead.sticks[RIGHT_STICK_INDEX].option = &options::right_stick_dead_zone;
+  for (DeadZoneStick& stick : state.dead.sticks) {
+    stick.last_slider = -1.f;
+    stick.force_scan = true;
+  }
+}
+
+inline uint8_t MatchActionSticks(uint64_t name_value) {
   DeadZoneState& dead = state.dead;
-  for (std::size_t i = 0; i < dead.action_name_count; ++i) {
-    if (dead.action_names[i].value == name_value) return dead.action_names[i].match;
+  DeadZoneShared& shared = dead.shared;
+  for (std::size_t i = 0; i < shared.action_name_count; ++i) {
+    if (shared.action_names[i].value == name_value) return shared.action_names[i].sticks;
   }
-  const bool match = FNameStartsWithAscii(&name_value, "IA_Axis_Left_");
-  if (dead.action_name_count < MAX_CACHED_NAMES) {
-    dead.action_names[dead.action_name_count++] = {.value = name_value, .match = match};
+  uint8_t sticks = 0u;
+  for (std::size_t i = 0; i < DEAD_ZONE_STICK_COUNT; ++i) {
+    const char* const prefix = dead.sticks[i].action_prefix;
+    if (prefix != nullptr && FNameStartsWithAscii(&name_value, prefix)) {
+      sticks = static_cast<uint8_t>(sticks | (1u << i));
+    }
   }
-  return match;
+  if (shared.action_name_count < MAX_CACHED_NAMES) {
+    shared.action_names[shared.action_name_count++] = {.value = name_value, .sticks = sticks};
+  }
+  return sticks;
 }
 
 inline bool MatchGamepadKeyName(uint64_t name_value) {
-  DeadZoneState& dead = state.dead;
-  for (std::size_t i = 0; i < dead.key_name_count; ++i) {
-    if (dead.key_names[i].value == name_value) return dead.key_names[i].match;
+  DeadZoneShared& shared = state.dead.shared;
+  for (std::size_t i = 0; i < shared.key_name_count; ++i) {
+    if (shared.key_names[i].value == name_value) return shared.key_names[i].match;
   }
   const bool match = FNameContainsAscii(&name_value, "Gamepad");
-  if (dead.key_name_count < MAX_CACHED_NAMES) {
-    dead.key_names[dead.key_name_count++] = {.value = name_value, .match = match};
+  if (shared.key_name_count < MAX_CACHED_NAMES) {
+    shared.key_names[shared.key_name_count++] = {.value = name_value, .match = match};
   }
   return match;
 }
 
 inline bool ResolveDeadZoneLayout(const uint8_t* cls, const char** failure) {
-  DeadZoneState& dead = state.dead;
+  DeadZoneShared& dead = state.dead.shared;
   if (dead.layout_attempted && dead.input_class == cls) return dead.layout_valid;
   dead.input_class = cls;
   dead.layout_attempted = true;
@@ -1322,7 +1394,7 @@ inline bool ResolveDeadZoneLayout(const uint8_t* cls, const char** failure) {
 }
 
 inline bool ResolveModifierLayout(const uint8_t* cls, const char** failure) {
-  DeadZoneState& dead = state.dead;
+  DeadZoneShared& dead = state.dead.shared;
   if (dead.modifier_attempted && dead.modifier_class == cls) return dead.modifier_valid;
   dead.modifier_class = cls;
   dead.modifier_attempted = true;
@@ -1337,17 +1409,16 @@ inline bool ResolveModifierLayout(const uint8_t* cls, const char** failure) {
   return true;
 }
 
-inline void AddLiveModifier(const ObjectRef& owner, uint8_t* address) {
-  DeadZoneState& dead = state.dead;
-  for (std::size_t i = 0; i < dead.live_modifier_count; ++i) {
-    if (SameRef(dead.live_modifiers[i].owner, owner)) return;
+inline void AddLiveModifier(DeadZoneStick& stick, const ObjectRef& owner, uint8_t* address) {
+  for (std::size_t i = 0; i < stick.live_modifier_count; ++i) {
+    if (SameRef(stick.live_modifiers[i].owner, owner)) return;
   }
-  if (dead.live_modifier_count >= MAX_LIVE_MODIFIERS) return;
-  dead.live_modifiers[dead.live_modifier_count++] = {.owner = owner, .address = address};
+  if (stick.live_modifier_count >= MAX_LIVE_MODIFIERS) return;
+  stick.live_modifiers[stick.live_modifier_count++] = {.owner = owner, .address = address};
 }
 
-inline void PruneDeadPatches() {
-  PatchTable<MAX_DEAD_ZONE_PATCHES>& table = state.dead_patches;
+inline void PruneDeadPatches(DeadZoneStick& stick) {
+  PatchTable<MAX_DEAD_ZONE_PATCHES>& table = stick.patches;
   for (std::size_t i = 0; i < table.count;) {
     if (!IsAliveRef(table.entries[i].owner)) {
       table.entries[i] = table.entries[--table.count];
@@ -1357,26 +1428,30 @@ inline void PruneDeadPatches() {
   }
 }
 
-inline void ScanDeadZoneMappings(const uint8_t* input, float threshold) {
+inline void ScanDeadZoneMappings(const uint8_t* input) {
   DeadZoneState& dead = state.dead;
-  dead.live_modifier_count = 0;
+  DeadZoneShared& shared = dead.shared;
+  for (DeadZoneStick& stick : dead.sticks) {
+    stick.live_modifier_count = 0;
+  }
   ArrayView mappings{};
-  if (!ReadArrayAt(input, dead.mappings_offset, MAX_ARRAY_LOOKUP, &mappings)) return;
+  if (!ReadArrayAt(input, shared.mappings_offset, MAX_ARRAY_LOOKUP, &mappings)) return;
   for (int32_t i = 0; i < mappings.count; ++i) {
     const uint8_t* const element =
-        mappings.data + static_cast<std::size_t>(i) * static_cast<std::size_t>(dead.mapping_size);
+        mappings.data + static_cast<std::size_t>(i) * static_cast<std::size_t>(shared.mapping_size);
     const uint8_t* const action_ptr =
-        ReadAt<const uint8_t*>(element, static_cast<std::size_t>(dead.action_offset));
+        ReadAt<const uint8_t*>(element, static_cast<std::size_t>(shared.action_offset));
     if (action_ptr == nullptr) continue;
     ObjectRef action_ref{};
     if (!IdentifyObject(action_ptr, &action_ref)) continue;
     const uint64_t action_name = ReadAt<uint64_t>(action_ptr, OBJECT_NAME_OFFSET);
-    if (!MatchActionName(action_name)) continue;
-    const uint64_t key_name =
-        ReadAt<uint64_t>(element, static_cast<std::size_t>(dead.key_offset + dead.key_name_offset));
+    const uint8_t action_sticks = MatchActionSticks(action_name);
+    if (action_sticks == 0u) continue;
+    const uint64_t key_name = ReadAt<uint64_t>(
+        element, static_cast<std::size_t>(shared.key_offset + shared.key_name_offset));
     if (!MatchGamepadKeyName(key_name)) continue;
     ArrayView modifiers{};
-    if (!ReadArrayAt(element, dead.modifiers_offset, MAX_LIVE_MODIFIERS, &modifiers)) continue;
+    if (!ReadArrayAt(element, shared.modifiers_offset, MAX_LIVE_MODIFIERS, &modifiers)) continue;
     for (int32_t j = 0; j < modifiers.count; ++j) {
       const uint8_t* const modifier_ptr =
           ReadAt<const uint8_t*>(modifiers.data, static_cast<std::size_t>(j) * sizeof(void*));
@@ -1395,58 +1470,71 @@ inline void ScanDeadZoneMappings(const uint8_t* input, float threshold) {
       const char* modifier_failure = nullptr;
       if (!ResolveModifierLayout(modifier_class, &modifier_failure)) {
         if (modifier_failure != nullptr) {
-          WarnOnce(state.warned_dead_zone, "Left Stick Dead Zone", modifier_failure);
+          WarnOnce(state.warned_dead_zone, "Stick Dead Zone", modifier_failure);
         }
         continue;
       }
       uint8_t* const lower_address =
-          const_cast<uint8_t*>(modifier_ptr) + dead.lower_threshold_offset;
-      AddLiveModifier(modifier_ref, lower_address);
-      const std::size_t existing =
-          FindPatchIndex(state.dead_patches, modifier_ref, lower_address);
-      if (existing < MAX_DEAD_ZONE_PATCHES) {
-        UpdatePatch(state.dead_patches, existing, FloatBytes(threshold));
-        continue;
-      }
-      const float current = ReadAt<float>(lower_address, 0u);
-      if (current == GAME_DEAD_ZONE) {
-        std::size_t index = 0;
-        ApplyPatch(state.dead_patches, modifier_ref, lower_address, 4,
-                   FloatBytes(GAME_DEAD_ZONE), FloatBytes(threshold), &index);
+          const_cast<uint8_t*>(modifier_ptr) + shared.lower_threshold_offset;
+      for (std::size_t s = 0; s < DEAD_ZONE_STICK_COUNT; ++s) {
+        if ((action_sticks & static_cast<uint8_t>(1u << s)) == 0u) continue;
+        DeadZoneStick& stick = dead.sticks[s];
+        if (stick.last_slider >= 25.f) continue;
+        const float threshold = stick.last_slider * 0.01f;
+        AddLiveModifier(stick, modifier_ref, lower_address);
+        const std::size_t existing = FindPatchIndex(stick.patches, modifier_ref, lower_address);
+        if (existing < MAX_DEAD_ZONE_PATCHES) {
+          UpdatePatch(stick.patches, existing, FloatBytes(threshold));
+          continue;
+        }
+        const float current = ReadAt<float>(lower_address, 0u);
+        if (current == GAME_DEAD_ZONE) {
+          std::size_t index = 0;
+          ApplyPatch(stick.patches, modifier_ref, lower_address, 4, FloatBytes(GAME_DEAD_ZONE),
+                     FloatBytes(threshold), &index);
+        }
       }
     }
   }
 }
 
-inline void UpdateDeadZoneSlider() {
-  float setting = options::left_stick_dead_zone;
+inline void UpdateDeadZoneSlider(std::size_t stick_index) {
+  DeadZoneStick& stick = state.dead.sticks[stick_index];
+  float setting = stick.option != nullptr ? *stick.option : 25.f;
   if (!std::isfinite(setting)) setting = 25.f;
   setting = std::clamp(setting, 0.f, 25.f);
-  DeadZoneState& dead = state.dead;
-  if (setting == dead.last_slider) return;
+  if (setting == stick.last_slider) return;
   if (setting >= 25.f) {
-    RestoreAllPatches(state.dead_patches);
-    dead.live_modifier_count = 0;
-    dead.key_valid = false;
-    dead.force_scan = false;
+    RestoreAllPatches(stick.patches);
+    stick.live_modifier_count = 0;
+    stick.force_scan = false;
   } else {
     const float threshold = setting * 0.01f;
-    for (std::size_t i = 0; i < state.dead_patches.count; ++i) {
-      UpdatePatch(state.dead_patches, i, FloatBytes(threshold));
+    for (std::size_t i = 0; i < stick.patches.count; ++i) {
+      UpdatePatch(stick.patches, i, FloatBytes(threshold));
     }
-    dead.force_scan = true;
+    stick.force_scan = true;
   }
-  dead.last_slider = setting;
+  stick.last_slider = setting;
 }
 
 inline void ProcessDeadZone(const uint8_t* input_ptr) {
-  UpdateDeadZoneSlider();
+  UpdateDeadZoneSlider(LEFT_STICK_INDEX);
+  UpdateDeadZoneSlider(RIGHT_STICK_INDEX);
   DeadZoneState& dead = state.dead;
-  if (dead.last_slider >= 25.f) return;
-  PruneDeadPatches();
+  DeadZoneShared& shared = dead.shared;
+  bool any_active = false;
+  for (DeadZoneStick& stick : dead.sticks) {
+    if (stick.last_slider >= 25.f) continue;
+    any_active = true;
+    PruneDeadPatches(stick);
+  }
+  if (!any_active) return;
   if (input_ptr == nullptr) {
-    dead.key_valid = false;
-    dead.live_modifier_count = 0;
+    shared.key_valid = false;
+    for (DeadZoneStick& stick : dead.sticks) {
+      stick.live_modifier_count = 0;
+    }
     return;
   }
   const uint8_t* const input_class = ReadAt<const uint8_t*>(input_ptr, OBJECT_CLASS_OFFSET);
@@ -1456,48 +1544,56 @@ inline void ProcessDeadZone(const uint8_t* input_ptr) {
   const char* layout_failure = nullptr;
   if (!ResolveDeadZoneLayout(input_class, &layout_failure)) {
     if (layout_failure != nullptr) {
-      WarnOnce(state.warned_dead_zone, "Left Stick Dead Zone", layout_failure);
+      WarnOnce(state.warned_dead_zone, "Stick Dead Zone", layout_failure);
     }
-    dead.key_valid = false;
-    dead.live_modifier_count = 0;
+    shared.key_valid = false;
+    for (DeadZoneStick& stick : dead.sticks) {
+      stick.live_modifier_count = 0;
+    }
     return;
   }
   ArrayView mappings{};
-  if (!ReadArrayAt(input_ptr, dead.mappings_offset, MAX_ARRAY_LOOKUP, &mappings)) {
-    dead.key_valid = false;
+  if (!ReadArrayAt(input_ptr, shared.mappings_offset, MAX_ARRAY_LOOKUP, &mappings)) {
+    shared.key_valid = false;
     return;
   }
   const uint8_t* first_modifier = nullptr;
   if (mappings.count > 0 && mappings.data != nullptr) {
     ArrayView modifiers{};
-    if (ReadArrayAt(mappings.data, dead.modifiers_offset, MAX_LIVE_MODIFIERS, &modifiers)
+    if (ReadArrayAt(mappings.data, shared.modifiers_offset, MAX_LIVE_MODIFIERS, &modifiers)
         && modifiers.count > 0) {
       first_modifier = ReadAt<const uint8_t*>(modifiers.data, 0u);
     }
   }
-  const bool changed = dead.force_scan || !dead.key_valid || dead.key_input != input_ptr
-                       || dead.key_data != mappings.data || dead.key_count != mappings.count
-                       || dead.key_first_modifier != first_modifier;
+  bool force_scan = false;
+  for (const DeadZoneStick& stick : dead.sticks) {
+    if (stick.last_slider < 25.f && stick.force_scan) force_scan = true;
+  }
+  const bool changed = force_scan || !shared.key_valid || shared.key_input != input_ptr
+                       || shared.key_data != mappings.data || shared.key_count != mappings.count
+                       || shared.key_first_modifier != first_modifier;
   if (changed) {
-    ScanDeadZoneMappings(input_ptr, dead.last_slider * 0.01f);
-    dead.key_input = input_ptr;
-    dead.key_data = mappings.data;
-    dead.key_count = mappings.count;
-    dead.key_first_modifier = first_modifier;
-    dead.key_valid = true;
-    dead.force_scan = false;
+    ScanDeadZoneMappings(input_ptr);
+    for (DeadZoneStick& stick : dead.sticks) {
+      if (stick.last_slider < 25.f) stick.force_scan = false;
+    }
+    shared.key_input = input_ptr;
+    shared.key_data = mappings.data;
+    shared.key_count = mappings.count;
+    shared.key_first_modifier = first_modifier;
+    shared.key_valid = true;
   }
 }
 
 inline float EffectiveDeadZone() {
-  float setting = options::left_stick_dead_zone;
+  const DeadZoneStick& stick = state.dead.sticks[LEFT_STICK_INDEX];
+  float setting = stick.option != nullptr ? *stick.option : 25.f;
   if (!std::isfinite(setting)) setting = 25.f;
   setting = std::clamp(setting, 0.f, 25.f);
   if (setting >= 25.f) return GAME_DEAD_ZONE;
   const float expected = setting * 0.01f;
-  const DeadZoneState& dead = state.dead;
-  for (std::size_t i = 0; i < dead.live_modifier_count; ++i) {
-    const LiveModifier& live = dead.live_modifiers[i];
+  for (std::size_t i = 0; i < stick.live_modifier_count; ++i) {
+    const LiveModifier& live = stick.live_modifiers[i];
     if (live.address == nullptr || !IsAliveRef(live.owner)) continue;
     const float value = ReadAt<float>(live.address, 0u);
     if (std::isfinite(value) && value == expected) return value;
@@ -1545,9 +1641,15 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   if (walk_loop_ptr == nullptr || !IdentifyObject(walk_loop_ptr, &b.walk_loop_anim)) {
     return BindResult::NOT_READY;
   }
-  if (ReadAt<uint64_t>(walk_loop_ptr, OBJECT_NAME_OFFSET) != n.female_walk_loop_anim) {
-    return BindResult::NOT_APPLICABLE;
+  const uint64_t walk_loop_name = ReadAt<uint64_t>(walk_loop_ptr, OBJECT_NAME_OFFSET);
+  const MovementProfile* profile = nullptr;
+  for (std::size_t i = 0; i < MOVEMENT_PROFILES.size(); ++i) {
+    if (walk_loop_name != n.walk_loop_anim_names[i]) continue;
+    profile = &MOVEMENT_PROFILES[i];
+    break;
   }
+  if (profile == nullptr) return BindResult::NOT_APPLICABLE;
+  b.profile = profile;
 
   const auto resolve_a = [&](uint64_t name, uint64_t type, const char* label,
                              PropertyInfo* info) -> const char* {
@@ -2457,7 +2559,7 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   }
   const std::array<uint64_t, 4> marker_names = {
       n.marker_r, n.marker_lf, n.marker_l, n.marker_rf};
-  const std::array<float, 4> marker_old = {0.003f, 0.349f, 0.615f, 0.988f};
+  const std::array<float, 4>& marker_old = b.profile->marker_old;
   const std::array<float, 4> marker_new = {0.098f, 0.392f, 0.680f, 0.975f};
   std::array<uint8_t*, 4> marker_addresses = {};
   std::array<std::array<uint8_t, 8>, 4> marker_expected{};
@@ -2916,9 +3018,14 @@ inline bool RunBindingTick(Binding& b, double now) {
            + (RUN_LEVEL - WALK_LEVEL)
                  * std::clamp((value - 0.35f) / 0.55f, 0.f, 1.f);
   };
-  const auto cad = [](float desired_level) {
+  const auto walk_speed_at = [&](float stick_value) {
+    return b.profile->walk_speed
+           + b.profile->walk_extra * std::clamp((stick_value - 0.35f) / 0.55f, 0.f, 1.f);
+  };
+  const auto cad = [&](float desired_level) {
     const float w = std::clamp((desired_level - WALK_LEVEL) / 1.25f, 0.f, 1.f);
-    return (134.f + 448.f * w) / (156.f + 181.f * w);
+    return (b.profile->walk_speed + b.profile->walk_extra * w)
+           / (b.profile->walk_step + b.profile->walk_step_extra * w);
   };
   const auto stoppos = [](float phase) {
     if (phase < 0.25f) return phase * WALK_LOOP_LENGTH;
@@ -3117,22 +3224,14 @@ inline bool RunBindingTick(Binding& b, double now) {
     b.has_rel = false;
   }
 
-  b.landing_k =
-      v < 0.9f
-          ? std::clamp((134.f
-                        + 448.f * std::clamp((v - 0.35f) / 0.55f, 0.f, 1.f))
-                           / 590.f,
-                       0.2f, 1.f)
-          : 1.f;
+  b.landing_k = v < 0.9f ? std::clamp(walk_speed_at(v) / 590.f, 0.2f, 1.f) : 1.f;
 
   if (fall) {
     b.air_active = true;
     if (b.original_max_walk_captured) {
       float speed = b.original_max_walk_speed;
       if (!(v > 0.9f)) {
-        speed = std::min(
-            b.original_max_walk_speed,
-            134.f + 448.f * std::clamp((v - 0.35f) / 0.55f, 0.f, 1.f));
+        speed = std::min(b.original_max_walk_speed, walk_speed_at(v));
       }
       if (std::fabs(speed - b.last_max_walk_written) > 2.f) {
         if (UpdatePatch(state.patches, b.p_max_walk_speed, FloatBytes(speed))) {
@@ -3221,11 +3320,12 @@ inline bool RunBindingTick(Binding& b, double now) {
       const bool can_speed_up =
           v > 0.34f && angle < 60.f && !b.moving && now - b.last_action_time > 0.12f
           && ((walk_state == b.walk_loop_state && !near_window)
-              || (walk_state == b.walk_start_state && y > 0.3f));
+              || (walk_state == b.walk_start_state && y > b.profile->walk_start_hold));
       if (can_speed_up) {
         float phase_base = x;
         if (walk_state != b.walk_loop_state) {
-          phase_base = 0.847f + (y - 0.398f) / 0.185f * 0.156f;
+          phase_base =
+              0.847f + (y - b.profile->walk_start_contact) / 0.185f * 0.156f;
         }
         float phase = std::fmod(phase_base + 0.02f, 1.f);
         if (phase < 0.f) phase += 1.f;
@@ -3330,7 +3430,7 @@ inline void OnGameTick() {
   const bool chain_ok = ResolvePlayerChain(now, movement_on, &chain, &dead_zone_failure,
                                            &movement_failure);
   if (dead_zone_failure != nullptr) {
-    WarnOnce(state.warned_dead_zone, "Left Stick Dead Zone", dead_zone_failure);
+    WarnOnce(state.warned_dead_zone, "Stick Dead Zone", dead_zone_failure);
   }
   if (movement_on && movement_failure != nullptr) {
     WarnOnce(state.warned_movement, "Smooth Character Movement", movement_failure);
@@ -3426,7 +3526,7 @@ inline void OnInitDevice(reshade::api::device* device) {
       state.warned_init = true;
       renodx::utils::log::w(
           "fate-extra character_movement: game objects unavailable; Smooth Character Movement and "
-          "Left Stick Dead Zone unavailable.");
+          "Stick Dead Zone unavailable.");
     }
     return;
   }
@@ -3436,10 +3536,7 @@ inline void OnInitDevice(reshade::api::device* device) {
   state.binding = {};
   state.binding_active = false;
   state.patches.count = 0;
-  state.dead_patches.count = 0;
-  state.dead = DeadZoneState{};
-  state.dead.last_slider = -1.f;
-  state.dead.force_scan = true;
+  ResetDeadZoneState();
   state.retry = {};
   state.next_engine_scan = 0.0;
 }
@@ -3448,12 +3545,12 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   if (device != state.device) return;
   RestoreOwedCanBlend(state.binding);
   RestoreAllPatches(state.patches);
-  RestoreAllPatches(state.dead_patches);
+  for (DeadZoneStick& stick : state.dead.sticks) {
+    RestoreAllPatches(stick.patches);
+  }
   state.binding = {};
   state.binding_active = false;
-  state.dead = DeadZoneState{};
-  state.dead.last_slider = -1.f;
-  state.dead.force_scan = true;
+  ResetDeadZoneState();
   state.retry = {};
   state.device = nullptr;
   state.installed = false;
