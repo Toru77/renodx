@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +31,7 @@ enum class Group : uint8_t {
   CPU_GPU,
   MOTION_BLUR,
   SKY,
+  SCENE_COLOR,
 };
 
 struct Setting {
@@ -37,13 +39,14 @@ struct Setting {
   Kind kind = Kind::FLOAT;
   uint32_t value = 0u;
   Group group = Group::LOADING;
+  bool only_high_effects_quality = false;
 };
 
 inline constexpr uint32_t FloatBits(float value) {
   return std::bit_cast<uint32_t>(value);
 }
 
-inline constexpr std::array<Setting, 45> SETTINGS = {{
+inline constexpr std::array<Setting, 48> SETTINGS = {{
     {.name = "s.AsyncLoadingTimeLimit",
      .kind = Kind::FLOAT,
      .value = FloatBits(2.5f),
@@ -224,17 +227,38 @@ inline constexpr std::array<Setting, 45> SETTINGS = {{
      .kind = Kind::FLOAT,
      .value = FloatBits(25.f),
      .group = Group::SKY},
+    {.name = "r.SkyAtmosphere.FastSkyLUT",
+     .kind = Kind::INTEGER,
+     .value = 0u,
+     .group = Group::SKY,
+     .only_high_effects_quality = true},
+    {.name = "r.SkyAtmosphere.AerialPerspectiveLUT.FastApplyOnOpaque",
+     .kind = Kind::INTEGER,
+     .value = 0u,
+     .group = Group::SKY,
+     .only_high_effects_quality = true},
+    {.name = "r.SceneColorFormat",
+     .kind = Kind::INTEGER,
+     .value = 4u,
+     .group = Group::SCENE_COLOR},
 }};
 
 struct State {
   reshade::api::device* device = nullptr;
   std::array<named_variable::Result, SETTINGS.size()> variables = {};
+  named_variable::Result effects_quality = {};
   uint32_t found_count = 0u;
   bool installed = false;
 };
 inline State state;
 
 inline void ApplyAll() {
+  int32_t effects_quality = -1;
+  if (state.effects_quality.count != 0u && state.effects_quality.values[0].address != nullptr) {
+    effects_quality = std::bit_cast<int32_t>(
+        std::atomic_ref<uint32_t>(*state.effects_quality.values[0].address)
+            .load(std::memory_order_relaxed));
+  }
   for (std::size_t index = 0u; index < SETTINGS.size(); ++index) {
     named_variable::Result& variable = state.variables[index];
     if (variable.count == 0u) continue;
@@ -264,6 +288,12 @@ inline void ApplyAll() {
       case Group::SKY:
         enabled = options::sky_settings != 0.f;
         break;
+      case Group::SCENE_COLOR:
+        enabled = options::scene_color_settings != 0.f;
+        break;
+    }
+    if (SETTINGS[index].only_high_effects_quality && effects_quality < 3) {
+      enabled = false;
     }
     if (!enabled) {
       for (uint8_t slot = 0u; slot < variable.count; ++slot) {
@@ -308,11 +338,23 @@ inline void OnInitDevice(reshade::api::device* device) {
   static bool scanned = false;
   if (!scanned) {
     scanned = true;
-    std::array<named_variable::Request, SETTINGS.size()> requests = {};
+    std::array<named_variable::Request, SETTINGS.size() + 1> requests = {};
     for (std::size_t index = 0u; index < SETTINGS.size(); ++index) {
       requests[index] = {.name = SETTINGS[index].name, .kind = SETTINGS[index].kind};
     }
-    named_variable::Scan(requests, state.variables);
+    requests[SETTINGS.size()] = {.name = "sg.EffectsQuality", .kind = Kind::INTEGER};
+    std::array<named_variable::Result, SETTINGS.size() + 1> results = {};
+    named_variable::Scan(requests, results);
+    for (std::size_t index = 0u; index < SETTINGS.size(); ++index) {
+      state.variables[index] = results[index];
+    }
+    state.effects_quality = results[SETTINGS.size()];
+    if (state.effects_quality.reason != nullptr) {
+      for (std::size_t index = 0u; index < SETTINGS.size(); ++index) {
+        if (!SETTINGS[index].only_high_effects_quality) continue;
+        state.variables[index] = {.reason = "effects quality not found"};
+      }
+    }
     uint32_t failed_count = 0u;
     for (std::size_t index = 0u; index < SETTINGS.size(); ++index) {
       if (state.variables[index].reason == nullptr) {

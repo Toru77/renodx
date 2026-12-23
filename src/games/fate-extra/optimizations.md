@@ -103,7 +103,7 @@ Saved lists and steps after an update:
 | Create Textures Early | Game | Render thread | Create Textures Early, `CreateTexturesEarly` | Yes | `early_textures.hpp` |
 | Create Light Textures Early | Game | Render thread | Create Light Textures Early, `CreateLightTexturesEarly` | Yes | `early_light_textures.hpp` |
 | Limit Texture Loading | Game | Game thread and render thread (less texture unpacking per frame) | None | Always on | `texture_loading.hpp` |
-| Engine Settings | Game | Game thread, render thread and worker threads (engine console variables taken from Ultra+) | Loading Settings `LoadingSettings`, Texture Streaming Settings `TextureStreamingSettings`, Memory Cleanup Settings `MemoryCleanupSettings`, Shader Precompile Settings `ShaderPrecompileSettings`, File Reading Settings `FileReadingSettings`, CPU And GPU Settings `CpuGpuSettings`, Motion Blur Settings `MotionBlurSettings`, Sky Settings `SkySettings` (Tracy only; Release always on) | Yes | `engine_settings.hpp` |
+| Engine Settings | Game | Game thread, render thread and worker threads (engine console variables taken from Ultra+) | Loading Settings `LoadingSettings`, Texture Streaming Settings `TextureStreamingSettings`, Memory Cleanup Settings `MemoryCleanupSettings`, Shader Precompile Settings `ShaderPrecompileSettings`, File Reading Settings `FileReadingSettings`, CPU And GPU Settings `CpuGpuSettings`, Motion Blur Settings `MotionBlurSettings`, Sky Settings `SkySettings`, Scene Color Settings `SceneColorSettings` (Tracy only; Release always on) | Yes | `engine_settings.hpp` |
 | Keep Render Textures | Game | Render thread | Keep Render Textures, `KeepRenderTextures` | Yes | `render_texture_pool.hpp` |
 | Keep Upload Memory | Game | Render thread and task threads (fewer upload page allocations under the allocator lock) | Keep Upload Memory, `KeepUploadMemory` | Yes | `upload_pages.hpp` |
 | Load Files Early | Game | Game thread | Load Files Early, `LoadFilesEarly` | Yes | `early_files.hpp` |
@@ -2667,7 +2667,7 @@ Setting `renodx::utils::state::use_snapshot = true` makes the shared state track
 
 ### Engine Settings
 
-`engine_settings.hpp` sets 45 engine console variables that the Ultra+ mod used to set. The values come from Ultra+. All of the user's earlier recordings ran with Ultra+ and the effect of each value alone was not measured. In the table, `f` is a float value and `i` is an int value. In Release every group is always on and there are no menu entries. In Tracy builds each group has one toggle in the `Performance` section, visible when the settings and the game tick hook are installed; turning a group off restores that group's values and turning it on applies them.
+`engine_settings.hpp` sets 48 engine console variables that the Ultra+ mod used to set. The values come from Ultra+. All of the user's earlier recordings ran with Ultra+ and the effect of each value alone was not measured. In the table, `f` is a float value and `i` is an int value. In Release every group is always on and there are no menu entries. In Tracy builds each group has one toggle in the `Performance` section, visible when the settings and the game tick hook are installed; turning a group off restores that group's values and turning it on applies them.
 
 | Group | Variable | Kind | Value |
 | --- | --- | --- | --- |
@@ -2716,10 +2716,17 @@ Setting `renodx::utils::state::use_snapshot = true` makes the shared state track
 | Motion Blur Settings | `r.MotionBlur.TargetFPS` | i | 0 |
 | Sky Settings | `r.SkyAtmosphere.SampleCountMin` | f | 8 |
 | Sky Settings | `r.SkyAtmosphere.DistanceToSampleCountMax` | f | 25 |
+| Sky Settings | `r.SkyAtmosphere.FastSkyLUT` | i | 0 |
+| Sky Settings | `r.SkyAtmosphere.AerialPerspectiveLUT.FastApplyOnOpaque` | i | 0 |
+| Scene Color Settings | `r.SceneColorFormat` | i | 4 |
+
+The two sky additions apply only while `sg.EffectsQuality` is 3 or higher. Below 3 they are restored like a switched-off group, so a quality change in the game's menu takes effect on the next tick in both directions. `sg.EffectsQuality` is read once per apply pass from the game thread copy (the first of its two values).
 
 **How they are found and proven**
 
-`named_variable.hpp` finds and proves console variables by name for both Engine Settings and LOD Distance. Every console variable is registered once by a small static initializer. In all 47 cases (these 45 plus the two LOD variables) there is exactly one `48 8D 15 <disp32>` (`lea rdx, name`) inside one of two shapes. Shape 1 has `C7 44 24 20 <flags32>` at `L-8` and the call `FF 50 <slot>` at `C = L+7`; its scan pattern is `C7 44 24 20 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? FF 50 ??`, with `L = match + 8`. Shape 2 has `C7 44 24 20 <flags32>` at `L+7` and the call at `C = L+15`; its scan pattern is `48 8D 15 ?? ?? ?? ?? C7 44 24 20 ?? ?? ?? ?? FF 50 ??`, with `L = match`. Both patterns are searched once per process in the main module `.text` section, once per shape for the whole name list, with a collecting accept callback that returns false. The name is the zero-terminated UTF-16 string at the `lea` target; it is compared as a whole including the zero, after checking that it lies inside the module.
+`named_variable.hpp` finds and proves console variables by name for both Engine Settings and LOD Distance. Every console variable is registered once by a small static initializer. In all 51 cases (these 48, the two LOD variables and `sg.EffectsQuality`) there is exactly one `48 8D 15 <disp32>` (`lea rdx, name`) inside one of two shapes. Shape 1 has `C7 44 24 20 <flags32>` at `L-8` and the call `FF 50 <slot>` at `C = L+7`; its scan pattern is `C7 44 24 20 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? FF 50 ??`, with `L = match + 8`. Shape 2 has `C7 44 24 20 <flags32>` at `L+7` and the call at `C = L+15`; its scan pattern is `48 8D 15 ?? ?? ?? ?? C7 44 24 20 ?? ?? ?? ?? FF 50 ??`, with `L = match`. Both patterns are searched once per process in the main module `.text` section, once per shape for the whole name list, with a collecting accept callback that returns false. The name is the zero-terminated UTF-16 string at the `lea` target; it is compared as a whole including the zero, after checking that it lies inside the module.
+
+`sg.EffectsQuality` is looked up in the same scan and kept separately; it is not one of the 48 settings and is never applied or restored. It is an int variable with the same registration shape at `L` = `0x8181C4` and is only read there. Changing `r.SceneColorFormat` at run time is safe: the scene render target allocation at `0x252EFC0` reads it for every view family (`0x252F109`), compares it with the format in use (`0x252F387`, object `+0x1DC`), and on a difference stores it and rebuilds all scene textures (`0x252F46E`); the only other reader is the high resolution screenshot code (`0x3A21817`).
 
 The call slot gives the registration type: `0x10` float variable, `0x18` int variable, `0x30` float reference, `0x38` int reference; any other slot is refused. The request only asks for a float or int value: a slot must be a known one of that value type (float slots `0x10`/`0x30`, int slots `0x18`/`0x38`), and whether the setting is a variable or a reference follows from the slot. A name is accepted only if exactly one registration has the name, its slot has the wanted value type, and every check below passes before the first value is written:
 
@@ -2727,7 +2734,7 @@ The call slot gives the registration type: `0x10` float variable, `0x18` int var
 - For reference slots (`0x30` or `0x38`; only seen with the `C = L+7` shape), `4C 8D 05` at `L-15` is the address of the plain 4-byte value the engine reads; it must lie inside the module, fit 4 bytes and be 4-byte aligned. There is one value and no thread copy.
 - Every current value must be plausible for the kind: float finite, zero or magnitude `1e-6` to `1e6`; int `-1` to `200000000`. This also refuses a float read as int and the other way round.
 
-A variable that is not accepted is left alone and the others still work. All failures of the scan go into one warning line: `fate-extra engine_settings: N of 45 settings left unchanged: <name> (<reason>), ...`.
+A variable that is not accepted is left alone and the others still work. All failures of the scan go into one warning line: `fate-extra engine_settings: N of 48 settings left unchanged: <name> (<reason>), ...`. If `sg.EffectsQuality` is not accepted, the settings that need it are left unchanged with reason `effects quality not found` and the other settings still work.
 
 **How values are applied and restored**
 
@@ -2744,8 +2751,6 @@ Per value the state `applied`, `written` and `original` are 32-bit patterns and 
 - `GeometryCache.OffloadUpdate`, `s.MinBulkDataSizeForAsyncLoading` and `r.ReadBuffer.MaxRenderingBytesAllocatedPerFrame`: nothing in the exe reads them.
 - `s.IoDispatcher*` and `D3D12.ZeroBufferSizeInMB`: only read at startup, before the addon can set them.
 - `p.RemoveFarBodiesFromBVH` and `r.ParallelGeometryCollectionBatchSize`: Chaos physics; the game ships PhysX.
-- `r.SkyAtmosphere.FastSkyLUT`: belongs to the game's quality level.
-- `r.SceneColorFormat`: scene colour format, not a performance value.
 - Ultra+'s debug, crash and log variables and those that do not exist in this game.
 
 See the Engine Settings line in `README.md` for manual verification.

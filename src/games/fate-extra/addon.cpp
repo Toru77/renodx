@@ -931,7 +931,22 @@ renodx::utils::settings::Settings settings = {
         .can_reset = true,
         .label = "Sky Settings",
         .section = "Performance",
-        .tooltip = "Uses more samples for the sky.",
+        .tooltip = "Uses the full quality sky at the highest effects quality, with more samples.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::engine_settings::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "SceneColorSettings",
+        .binding = &options::scene_color_settings,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Scene Color Settings",
+        .section = "Performance",
+        .tooltip = "Uses 16-bit scene color for less banding. Needs more video memory.",
         .labels = {"Off", "On"},
         .is_visible = []() {
           return fate_extra::engine_settings::state.installed

@@ -96,6 +96,7 @@ inline float file_reading_settings = 1.f;
 inline float cpu_gpu_settings = 1.f;
 inline float motion_blur_settings = 1.f;
 inline float sky_settings = 1.f;
+inline float scene_color_settings = 1.f;
 #ifdef FATE_EXTRA_TRACY
 inline float test_video_memory = 0.f;
 #endif
