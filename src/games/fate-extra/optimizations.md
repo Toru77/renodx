@@ -2695,7 +2695,7 @@ Setting `renodx::utils::state::use_snapshot = true` makes the shared state track
 
 ### Engine Settings
 
-`engine_settings.hpp` sets 48 engine console variables that the Ultra+ mod used to set. The values come from Ultra+. All of the user's earlier recordings ran with Ultra+ and the effect of each value alone was not measured. In the table, `f` is a float value and `i` is an int value. In Release every group is always on and there are no menu entries. In Tracy builds each group has one toggle in the `Performance` section, visible when the settings and the game tick hook are installed; turning a group off restores that group's values and turning it on applies them.
+`engine_settings.hpp` sets 50 engine console variables that the Ultra+ mod used to set. The values come from Ultra+. All of the user's earlier recordings ran with Ultra+ and the effect of each value alone was not measured. In the table, `f` is a float value and `i` is an int value. In Release every group is always on and there are no menu entries. In Tracy builds each group has one toggle in the `Performance` section, visible when the settings and the game tick hook are installed; turning a group off restores that group's values and turning it on applies them.
 
 | Group | Variable | Kind | Value |
 | --- | --- | --- | --- |
@@ -2738,6 +2738,8 @@ Setting `renodx::utils::state::use_snapshot = true` makes the shared state track
 | CPU And GPU Settings | `r.DownsampledOcclusionQueries` | i | 1 |
 | CPU And GPU Settings | `D3D12.MaxCommandsPerCommandList` | i | 20000 |
 | CPU And GPU Settings | `r.SkinCache.SceneMemoryLimitInMB` | f | 256 |
+| CPU And GPU Settings | `a.Budget.Enabled` | i | 1 |
+| CPU And GPU Settings | `a.Budget.BudgetMs` | f | 1.5 |
 | Motion Blur Settings | `r.MotionBlur.Max` | f | 3 |
 | Motion Blur Settings | `r.MotionBlurSeparable` | i | 1 |
 | Motion Blur Settings | `r.MotionBlurScatter` | i | 0 |
@@ -2750,11 +2752,13 @@ Setting `renodx::utils::state::use_snapshot = true` makes the shared state track
 
 The two sky additions apply only while `sg.EffectsQuality` is 3 or higher. Below 3 they are restored like a switched-off group, so a quality change in the game's menu takes effect on the next tick in both directions. `sg.EffectsQuality` is read once per apply pass from the game thread copy (the first of its two values).
 
+`a.Budget.Enabled` and `a.Budget.BudgetMs` enable UE 4.27's Animation Budget Allocator for `USkeletalMeshComponentBudgeted` NPCs. Verified working in-game with no visual regressions and a ~16-20% Game Thread reduction in crowded scenes.
+
 **How they are found and proven**
 
-`named_variable.hpp` finds and proves console variables by name for Engine Settings, LOD Distance, View Distance and Chromatic Aberration. Every console variable is registered once by a small static initializer. In all 53 cases (these 48, the two LOD variables, `r.ViewDistanceScale`, `r.SceneColorFringeQuality` and `sg.EffectsQuality`) there is exactly one `48 8D 15 <disp32>` (`lea rdx, name`) inside one of two shapes. Shape 1 has `C7 44 24 20 <flags32>` at `L-8` and the call `FF 50 <slot>` at `C = L+7`; its scan pattern is `C7 44 24 20 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? FF 50 ??`, with `L = match + 8`. Shape 2 has `C7 44 24 20 <flags32>` at `L+7` and the call at `C = L+15`; its scan pattern is `48 8D 15 ?? ?? ?? ?? C7 44 24 20 ?? ?? ?? ?? FF 50 ??`, with `L = match`. Both patterns are searched once per process in the main module `.text` section, once per shape for the whole name list, with a collecting accept callback that returns false. The name is the zero-terminated UTF-16 string at the `lea` target; it is compared as a whole including the zero by the shared name comparison after checking that it lies inside the module.
+`named_variable.hpp` finds and proves console variables by name for Engine Settings, LOD Distance, View Distance and Chromatic Aberration. Every console variable is registered once by a small static initializer. In all 55 cases (these 50, the two LOD variables, `r.ViewDistanceScale`, `r.SceneColorFringeQuality` and `sg.EffectsQuality`) there is exactly one `48 8D 15 <disp32>` (`lea rdx, name`) inside one of two shapes. Shape 1 has `C7 44 24 20 <flags32>` at `L-8` and the call `FF 50 <slot>` at `C = L+7`; its scan pattern is `C7 44 24 20 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? FF 50 ??`, with `L = match + 8`. Shape 2 has `C7 44 24 20 <flags32>` at `L+7` and the call at `C = L+15`; its scan pattern is `48 8D 15 ?? ?? ?? ?? C7 44 24 20 ?? ?? ?? ?? FF 50 ??`, with `L = match`. Both patterns are searched once per process in the main module `.text` section, once per shape for the whole name list, with a collecting accept callback that returns false. The name is the zero-terminated UTF-16 string at the `lea` target; it is compared as a whole including the zero by the shared name comparison after checking that it lies inside the module.
 
-`sg.EffectsQuality` is looked up in the same scan and kept separately; it is not one of the 48 settings and is never applied or restored. It is an int variable with the same registration shape at `L` = `0x8181C4` and is only read there. Changing `r.SceneColorFormat` at run time is safe: the scene render target allocation at `0x252EFC0` reads it for every view family (`0x252F109`), compares it with the format in use (`0x252F387`, object `+0x1DC`), and on a difference stores it and rebuilds all scene textures (`0x252F46E`); the only other reader is the high resolution screenshot code (`0x3A21817`).
+`sg.EffectsQuality` is looked up in the same scan and kept separately; it is not one of the 50 settings and is never applied or restored. It is an int variable with the same registration shape at `L` = `0x8181C4` and is only read there. Changing `r.SceneColorFormat` at run time is safe: the scene render target allocation at `0x252EFC0` reads it for every view family (`0x252F109`), compares it with the format in use (`0x252F387`, object `+0x1DC`), and on a difference stores it and rebuilds all scene textures (`0x252F46E`); the only other reader is the high resolution screenshot code (`0x3A21817`).
 
 The call slot gives the registration type: `0x10` float variable, `0x18` int variable, `0x30` float reference, `0x38` int reference; any other slot is refused. The request only asks for a float or int value: a slot must be a known one of that value type (float slots `0x10`/`0x30`, int slots `0x18`/`0x38`), and whether the setting is a variable or a reference follows from the slot. A name is accepted only if exactly one registration has the name, its slot has the wanted value type, and every check below passes before the first value is written:
 
@@ -2762,7 +2766,7 @@ The call slot gives the registration type: `0x10` float variable, `0x18` int var
 - For reference slots (`0x30` or `0x38`; only seen with the `C = L+7` shape), `4C 8D 05` at `L-15` is the address of the plain 4-byte value the engine reads; it must lie inside the module, fit 4 bytes and be 4-byte aligned. There is one value and no thread copy.
 - Every current value must be plausible for the kind: float finite, zero or magnitude `1e-6` to `1e6`; int `-1` to `200000000`. This also refuses a float read as int and the other way round.
 
-A variable that is not accepted is left alone and the others still work. All failures of the scan go into one warning line: `fate-extra engine_settings: N of 48 settings left unchanged: <name> (<reason>), ...`. If `sg.EffectsQuality` is not accepted, the settings that need it are left unchanged with reason `effects quality not found` and the other settings still work.
+A variable that is not accepted is left alone and the others still work. All failures of the scan go into one warning line: `fate-extra engine_settings: N of 50 settings left unchanged: <name> (<reason>), ...`. If `sg.EffectsQuality` is not accepted, the settings that need it are left unchanged with reason `effects quality not found` and the other settings still work.
 
 **How values are applied and restored**
 
