@@ -90,6 +90,9 @@ inline constexpr float SPRINT_TURN_CONTACT = 0.65f;
 inline constexpr float TURN_END_PHASE_LEFT = 0.f;
 inline constexpr float TURN_END_PHASE_RIGHT = 0.5f;
 inline constexpr float TURN_PHASE_OFFSET = 0.03f;
+// The game writes bWalkOnly as exactly 0 or 1; 3 is on for the engine and
+// tells our walk request from the story's.
+inline constexpr uint8_t WALK_ONLY_OURS = 0x03u;
 
 struct MovementProfile {
   const wchar_t* walk_loop_anim_name = nullptr;
@@ -480,7 +483,6 @@ struct Binding {
   int32_t max_walk_speed_offset = -1;
   int32_t root_motion_offset = -1;
   int32_t bwalk_offset = -1;
-  uint8_t bwalk_mask = 0;
   uint8_t flip_turn_mask = 0;
   uint8_t can_blend_mask = 0;
   uint8_t has_movement_input_mask = 0;
@@ -834,22 +836,6 @@ inline void RestoreOwedCanBlend(Binding& b) {
     SetBoolBit(const_cast<uint8_t*>(b.locomo.ptr) + b.can_blend_offset, b.can_blend_mask);
   }
   b.owed = false;
-}
-
-inline bool SetWalkOnlyPatch(std::size_t index, uint8_t mask, bool value) {
-  if (index >= state.patches.count) return false;
-  Patch& patch = state.patches.entries[index];
-  if (patch.address == nullptr || !IsAliveRef(patch.owner)) return false;
-  uint8_t current = 0;
-  ReadBytes(patch.address, &current, 1);
-  if (current != patch.original[0] && current != patch.ours[0]) return false;
-  const uint8_t desired = value ? static_cast<uint8_t>(current | mask)
-                                : static_cast<uint8_t>(current & ~mask);
-  if (desired != current) {
-    WriteBytes(patch.address, &desired, 1);
-  }
-  patch.ours[0] = desired;
-  return true;
 }
 
 inline uint64_t FieldTypeName(const uint8_t* property) {
@@ -1959,7 +1945,8 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   PropertyInfo bwalk_prop{};
   if (proxy_prop.struct_object == nullptr
       || !ResolveField(proxy_prop.struct_object, n.b_walk_only, n.bool_property, 0u,
-                       &bwalk_prop)) {
+                       &bwalk_prop)
+      || bwalk_prop.byte_mask != 1u || bwalk_prop.field_mask != 0xFFu) {
     return fail_bind("bWalkOnly");
   }
   const int32_t m_class_size = ReadAt<int32_t>(m_cls, USTRUCT_SIZE_OFFSET);
@@ -1967,7 +1954,6 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   if (m_class_size <= 0 || b.bwalk_offset < 0 || b.bwalk_offset >= m_class_size) {
     return fail_bind("bWalkOnly");
   }
-  b.bwalk_mask = bwalk_prop.byte_mask;
 
   const uint8_t* pawn_cls = ReadAt<const uint8_t*>(pawn, OBJECT_CLASS_OFFSET);
   if (pawn_cls == nullptr || !IdentifyObject(pawn_cls, &b.pawn_class)) {
@@ -3259,38 +3245,26 @@ inline bool RunBindingTick(Binding& b, double now) {
 
   const uint8_t* const walk_only_address =
       b.anim_instance.ptr + static_cast<std::size_t>(b.bwalk_offset);
-  const uint8_t current_walk_byte = ReadAt<uint8_t>(walk_only_address, 0u);
-  const bool current_walk_bit = (current_walk_byte & b.bwalk_mask) != 0u;
+  const uint8_t walk_only = ReadAt<uint8_t>(walk_only_address, 0u);
   if (!b.control_held) {
     if (cutscene_state::state.active) return true;
-    if (current_walk_bit) return true;
+    if (walk_only != 0u) return true;
     if (b.p_walk_only < state.patches.count) {
       Patch& patch = state.patches.entries[b.p_walk_only];
-      if ((patch.original[0] & b.bwalk_mask) != 0u || (patch.ours[0] & b.bwalk_mask) != 0u) {
-        patch.original[0] = current_walk_byte;
-        patch.ours[0] = current_walk_byte;
-      }
+      patch.original[0] = 0u;
+      patch.ours[0] = 0u;
     }
     ResetRuntimeState(b);
     b.control_held = true;
     b.walk = false;
-  } else {
-    if (cutscene_state::state.active) {
-      RestoreDrivenOriginals();
-      return true;
-    }
-    if (current_walk_bit && !b.walk) {
-      RestoreDrivenOriginals();
-      return true;
-    }
-    if (current_walk_bit != b.walk) {
-      RestoreDrivenOriginals();
-      return true;
-    }
+  } else if (cutscene_state::state.active
+             || walk_only != (b.walk ? WALK_ONLY_OURS : 0u)) {
+    RestoreDrivenOriginals();
+    return true;
   }
 
   const auto set_walk_flag = [&](bool value) {
-    SetWalkOnlyPatch(b.p_walk_only, b.bwalk_mask, value);
+    UpdatePatch(state.patches, b.p_walk_only, BytesOfValue<uint8_t>(value ? WALK_ONLY_OURS : 0u));
     b.walk = value;
   };
   const auto normal = [&]() {
