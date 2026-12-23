@@ -61,7 +61,6 @@ struct BatchState {
 struct __declspec(uuid("f3a4d9c6-5b2e-4c7a-9e81-6d2f1a0b4c3e")) CommandListState {
   uint32_t render_pass_depth = 0u;
   bool portrait_viewport = false;
-  bool portrait_pipeline_bound = false;
   std::atomic_bool has_target_refs = false;
   std::vector<uint64_t> target_ids;
   BatchState batch = {};
@@ -918,7 +917,6 @@ inline void OnResetCommandList(command_list* list) {
   list_state->has_target_refs.store(false, std::memory_order_release);
   list_state->render_pass_depth = 0u;
   list_state->portrait_viewport = false;
-  list_state->portrait_pipeline_bound = false;
   list_state->batch = {};
 }
 
@@ -1076,22 +1074,6 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
   if (notify) state.worker_signal.notify_one();
 }
 
-inline void OnBindPipeline(command_list* list, pipeline_stage stages, pipeline handle) {
-  if (list == nullptr) return;
-  if ((stages & pipeline_stage::pixel_shader) != pipeline_stage::pixel_shader) return;
-  auto* list_state = list->get_private_data<CommandListState>();
-  if (list_state == nullptr) return;
-  bool matched = false;
-  if (handle.handle != 0u) {
-    auto* dev = list->get_device();
-    const std::shared_lock lock(state.mutex);
-    matched = std::ranges::any_of(state.sources, [dev, handle](const PipelineSource& source) {
-      return source.owner == dev && source.original.handle == handle.handle;
-    });
-  }
-  list_state->portrait_pipeline_bound = matched;
-}
-
 inline void OnBindViewports(command_list* list, uint32_t first, uint32_t count, const viewport* viewports) {
   if (list == nullptr) return;
   auto* list_state = list->get_private_data<CommandListState>();
@@ -1125,7 +1107,7 @@ inline bool OnDrawIndexed(
   if (list == nullptr) return false;
   auto* list_state = list->get_private_data<CommandListState>();
   if (list_state == nullptr) return false;
-  if (!list_state->portrait_viewport || !list_state->portrait_pipeline_bound) {
+  if (!list_state->portrait_viewport) {
     if (list_state->batch.pending) {
       FlushBatch(list, list_state, std::nullopt, true);
     }
@@ -1516,7 +1498,6 @@ inline void Use(DWORD fdw_reason) {
     reshade::register_event<reshade::addon_event::end_render_pass>(OnEndRenderPass);
     reshade::register_event<reshade::addon_event::barrier>(OnBarrier);
     reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargets);
-    reshade::register_event<reshade::addon_event::bind_pipeline>(OnBindPipeline);
     reshade::register_event<reshade::addon_event::bind_viewports>(OnBindViewports);
     reshade::register_event<reshade::addon_event::close_command_list>(OnCloseCommandList);
     reshade::register_event<reshade::addon_event::draw>(OnDrawFlush);
@@ -1544,7 +1525,6 @@ inline void Use(DWORD fdw_reason) {
     reshade::unregister_event<reshade::addon_event::end_render_pass>(OnEndRenderPass);
     reshade::unregister_event<reshade::addon_event::barrier>(OnBarrier);
     reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargets);
-    reshade::unregister_event<reshade::addon_event::bind_pipeline>(OnBindPipeline);
     reshade::unregister_event<reshade::addon_event::bind_viewports>(OnBindViewports);
     reshade::unregister_event<reshade::addon_event::close_command_list>(OnCloseCommandList);
     reshade::unregister_event<reshade::addon_event::draw>(OnDrawFlush);
