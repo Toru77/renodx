@@ -53,6 +53,7 @@ inline float fade_outlines = 1.f;
 inline float lod_distance = static_cast<float>(LodDistance::GAME);
 inline float view_distance = static_cast<float>(ViewDistance::GAME);
 inline float chromatic_aberration = 1.f;
+inline float film_grain = 1.f;
 inline float smooth_movement = 1.f;
 inline float walk_key = static_cast<float>(WalkKey::LEFT_ALT);
 inline float left_stick_dead_zone = 10.f;

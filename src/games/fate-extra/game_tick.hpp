@@ -18,6 +18,7 @@
 #include "./early_files.hpp"
 #include "./early_menus.hpp"
 #include "./engine_settings.hpp"
+#include "./film_grain.hpp"
 #include "./game_objects.hpp"
 #include "./lod_distance.hpp"
 #include "./outline_fade.hpp"
@@ -92,6 +93,7 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
   lod_distance::OnGameTick();
   view_distance::OnGameTick();
   chromatic_aberration::OnGameTick();
+  film_grain::OnGameTick();
   ++state.tick_count;
   const double elapsed_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - start).count();
@@ -112,6 +114,7 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (!early_files::state.installed && !early_menus::state.installed && !texture_loading::state.installed
       && !engine_settings::state.installed && !lod_distance::state.installed
       && !view_distance::state.installed && !chromatic_aberration::state.installed
+      && !film_grain::state.installed
       && !visible_characters::state.installed && !outline_fade::state.installed
       && !character_movement::state.installed) {
     static bool warned = false;

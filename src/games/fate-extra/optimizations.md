@@ -2969,6 +2969,14 @@ Confirmed by the user in game: Off removes the fringes and the picture is fine w
 
 - Code: `src/games/fate-extra/chromatic_aberration.hpp`; setting label `Chromatic Aberration`, key `ChromaticAberration`, section `Post Processing`; wiring in `game_tick.hpp`, `options.hpp` and `addon.cpp`.
 
+### Film Grain
+
+`film_grain.hpp` is a picture quality feature, not an optimization. The game's last pass before the UI adds a fixed 512x512 noise texture to the picture using scalar `GrainStrenght` in collection `MPC_PPMGlobalParameter`. On leaves the game's own value and call unchanged; Off passes only 0 to the collection setter and remembers the game's requested value, restoring it when turned back On. Not tested in game yet.
+
+It detours the collection setter using `outline_fade`'s `CollectionSetScalarFn`, `COLLECTION_SET_SCALAR_PATTERN` and `COLLECTION_SET_SCALAR_CHECKS`. Calls with another scalar name pass straight through. For `GrainStrenght`, the hook checks the collection at instance `+0x30` by object name, remembers the instance (pointer, index, serial and object name) and requested value, and calls the original with 0 when Off or the value unchanged when On. On an option change the next game tick calls the original with 0 or the remembered value. On destroy the detour is removed and scan results are kept. A failed proof logs one warning ending `Film Grain unavailable.` and hides the setting; there is no per-call logging.
+
+- Code: `src/games/fate-extra/film_grain.hpp`; setting label `Film Grain`, key `FilmGrain`, section `Post Processing`; wiring in `game_tick.hpp`, `options.hpp` and `addon.cpp`.
+
 ## Correct Occlusion Depth
 
 **What the game does**

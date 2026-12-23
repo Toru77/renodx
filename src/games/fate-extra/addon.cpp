@@ -38,6 +38,7 @@
 #include "./event_scripts.hpp"
 #include "./feedback_buffer.hpp"
 #include "./field_objects.hpp"
+#include "./film_grain.hpp"
 #include "./font_setup.hpp"
 #include "./game_tick.hpp"
 #include "./hidden_objects.hpp"
@@ -274,6 +275,21 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Off", "On"},
         .is_visible = []() {
           return fate_extra::chromatic_aberration::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "FilmGrain",
+        .binding = &options::film_grain,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Film Grain",
+        .section = "Post Processing",
+        .tooltip = "The game's static noise over the picture. On leaves the game's own setting unchanged; Off removes it.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::film_grain::state.installed
                  && fate_extra::game_tick::state.installed;
         },
     },
@@ -1186,10 +1202,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::outline_fade::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::film_grain::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::character_movement::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::game_tick::OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::game_tick::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::character_movement::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::film_grain::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::outline_fade::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::visible_characters::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_menus::OnDestroyDevice);
@@ -1426,10 +1444,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::outline_fade::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::film_grain::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::character_movement::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::game_tick::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::game_tick::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::character_movement::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::film_grain::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::outline_fade::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::visible_characters::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_menus::OnDestroyDevice);
