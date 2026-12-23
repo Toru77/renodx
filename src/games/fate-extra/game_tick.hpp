@@ -14,6 +14,7 @@
 #include "../../utils/log.hpp"
 #include "./character_movement.hpp"
 #include "./chromatic_aberration.hpp"
+#include "./custom_fov.hpp"
 #include "./cutscene_state.hpp"
 #include "./early_files.hpp"
 #include "./early_menus.hpp"
@@ -113,8 +114,8 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (state.installed) return;
   if (!early_files::state.installed && !early_menus::state.installed && !texture_loading::state.installed
       && !engine_settings::state.installed && !lod_distance::state.installed
-      && !view_distance::state.installed && !chromatic_aberration::state.installed
-      && !film_grain::state.installed
+      && !view_distance::state.installed && !custom_fov::state.installed
+      && !chromatic_aberration::state.installed && !film_grain::state.installed
       && !visible_characters::state.installed && !outline_fade::state.installed
       && !character_movement::state.installed) {
     static bool warned = false;

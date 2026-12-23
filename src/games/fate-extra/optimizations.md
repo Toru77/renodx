@@ -2949,6 +2949,16 @@ Confirmed by the user in game: no stutters, and the x2/x3 outlines are fine. In 
 
 - Code: `src/games/fate-extra/view_distance.hpp` (variable lookup, apply/restore and name comparison shared in `named_variable.hpp`); setting label `View Distance`, key `ViewDistance`, section `Level of Detail`; wiring in `game_tick.hpp`, `options.hpp` and `addon.cpp`.
 
+### Custom FOV
+
+`custom_fov.hpp` is a picture quality feature, not an optimization. Normal play measured one camera actor, `BP_HXPlayerCameraBase_C`, the only loaded subclass of `/Script/Record/RecPlayerCameraBase`; in the church the live FOV was 55 and its table `DT_CameraParam` has 55 to 70 (horizontal, 16:9). Cutscenes, battles and talks use other camera actors and keep the game's own view. Exception: a story beat turns to the heroine on the play camera, sets `SkipFOVControl`, drives the FOV itself and clears it again; that beat also keeps the game's own view.
+
+`UCameraComponent::GetCameraView` is detoured using `visible_characters`' `CINE_CAMERA_VIEW_PATTERN` call at `+0x26`, `CAMERA_VIEW_CHECKS` and the extra `+0xEFA` `F3 0F 11 47 18` check. The original runs first with unchanged arguments; unless Custom FOV is Off and the ease is finished, the component owner at `+0xA0` is tested with `visible_characters::IsA` against the native class. Only view FOV at `+0x18` is changed, never a game object. `FOVOrigin` (float) and `SkipFOVControl` (bool with mask) offsets are looked up per actor class with `FindProperty` and cached, validating the cached class by index, serial and name; a missing or invalid property warns once and leaves that camera at the game's view.
+
+Target is `Camera FOV * FieldOfView / FOVOrigin` (ratio 1 when `FOVOrigin` is not finite or not positive), clamped to 5..170; a non-finite game FOV leaves the view alone. `cutscene_state.active` or `SkipFOVControl` targets the game view. The weight eases over about 0.35 s using real elapsed time once per game tick (`cutscene_state::state.tick`; all calls in one tick use the same weight) and snaps to its target when the play camera was not evaluated in the previous tick. Turning Custom FOV On or Off uses the same ease; moving Camera FOV changes the target at once. Installing needs `cutscene_state::state.installed`; a failed proof logs one warning ending `Custom FOV unavailable.` and hides the settings. Not tested in game yet.
+
+- Code: `src/games/fate-extra/custom_fov.hpp`; setting labels `Custom FOV` and `Camera FOV`, keys `CustomFOV` and `CameraFOV`, section `Camera`; wiring in `options.hpp` and `addon.cpp` (and the `game_tick.hpp` install condition).
+
 ### Chromatic Aberration
 
 `chromatic_aberration.hpp` is a picture quality feature, not an optimization. It leaves the engine's Unreal console variable `r.SceneColorFringeQuality` alone when On, or writes 0 when Off to remove the color fringes at the edges of the picture. The default option On leaves the game's own setting unchanged. It uses the shared lookup and apply/restore code in `named_variable.hpp`, the same code Engine Settings uses. Confirmed by the user in game: Off removes the fringes and the picture is fine with UE Extended HDR.
@@ -2971,7 +2981,7 @@ Confirmed by the user in game: Off removes the fringes and the picture is fine w
 
 ### Film Grain
 
-`film_grain.hpp` is a picture quality feature, not an optimization. The game's last pass before the UI adds a fixed 512x512 noise texture to the picture using scalar `GrainStrenght` in collection `MPC_PPMGlobalParameter`. On leaves the game's own value and call unchanged; Off passes only 0 to the collection setter and remembers the game's requested value, restoring it when turned back On. Not tested in game yet.
+`film_grain.hpp` is a picture quality feature, not an optimization. The game's last pass before the UI adds a fixed 512x512 noise texture to the picture using scalar `GrainStrenght` in collection `MPC_PPMGlobalParameter`. On leaves the game's own value and call unchanged; Off passes only 0 to the collection setter and remembers the game's requested value, restoring it when turned back On. Confirmed by the user in game: Off removes the noise.
 
 It detours the collection setter using `outline_fade`'s `CollectionSetScalarFn`, `COLLECTION_SET_SCALAR_PATTERN` and `COLLECTION_SET_SCALAR_CHECKS`. Calls with another scalar name pass straight through. For `GrainStrenght`, the hook checks the collection at instance `+0x30` by object name, remembers the instance (pointer, index, serial and object name) and requested value, and calls the original with 0 when Off or the value unchanged when On. On an option change the next game tick calls the original with 0 or the remembered value. On destroy the detour is removed and scan results are kept. A failed proof logs one warning ending `Film Grain unavailable.` and hides the setting; there is no per-call logging.
 
