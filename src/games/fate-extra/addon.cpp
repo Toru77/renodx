@@ -60,6 +60,7 @@
 #include "./overlap_cache.hpp"
 #include "./portraits.hpp"
 #include "./presentation.hpp"
+#include "./raw_mouse.hpp"
 #include "./render_scale.hpp"
 #include "./render_target_wait.hpp"
 #include "./render_texture_pool.hpp"
@@ -295,6 +296,39 @@ renodx::utils::settings::Settings settings = {
           return fate_extra::custom_fov::state.installed
                  && fate_extra::game_tick::state.installed
                  && options::custom_fov != 0.f;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "RawMouseInput",
+        .binding = &options::raw_mouse,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Raw Mouse Input",
+        .section = "Camera",
+        .tooltip = "The camera turns exactly as far as you move the mouse, without the game's speed limit, dead zone, acceleration and mouse smoothing. Does not change controllers.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::raw_mouse::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "MouseSensitivity",
+        .binding = &options::mouse_sensitivity,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 100.f,
+        .can_reset = true,
+        .label = "Mouse Sensitivity",
+        .section = "Camera",
+        .tooltip = "Works together with the game's own mouse sensitivity.",
+        .min = 10.f,
+        .max = 400.f,
+        .format = "%d%%",
+        .is_visible = []() {
+          return fate_extra::raw_mouse::state.installed
+                 && fate_extra::game_tick::state.installed
+                 && options::raw_mouse != 0.f;
         },
     },
     new renodx::utils::settings::Setting{
@@ -1238,6 +1272,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::outline_fade::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::film_grain::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::character_movement::OnInitDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::raw_mouse::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::game_tick::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::character_movement::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::film_grain::OnDestroyDevice);
@@ -1276,6 +1311,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::cutscene_state::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::custom_fov::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::raw_mouse::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::game_tick::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::memory_cleanup::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::event_scripts::OnInitDevice);
@@ -1379,6 +1415,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::delay_battle_start::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::cutscene_state::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::custom_fov::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::raw_mouse::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::game_tick::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::memory_cleanup::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::event_scripts::OnInitDevice);
@@ -1485,6 +1522,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::outline_fade::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::film_grain::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::character_movement::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::raw_mouse::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::game_tick::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::character_movement::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::film_grain::OnDestroyDevice);

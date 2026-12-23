@@ -24,6 +24,7 @@
 #include "./lod_distance.hpp"
 #include "./outline_fade.hpp"
 #include "./pattern_scan.hpp"
+#include "./raw_mouse.hpp"
 #include "./texture_loading.hpp"
 #include "./view_distance.hpp"
 #include "./visible_characters.hpp"
@@ -66,6 +67,7 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
   cutscene_state::OnGameTick();
   outline_fade::OnGameTick();
   character_movement::OnGameTick();
+  raw_mouse::OnGameTick();
   const auto start = std::chrono::steady_clock::now();
 #ifdef FATE_EXTRA_TRACY
   update_stats::state.last_actor = nullptr;
@@ -117,7 +119,7 @@ inline void OnInitDevice(reshade::api::device* device) {
       && !view_distance::state.installed && !custom_fov::state.installed
       && !chromatic_aberration::state.installed && !film_grain::state.installed
       && !visible_characters::state.installed && !outline_fade::state.installed
-      && !character_movement::state.installed) {
+      && !character_movement::state.installed && !raw_mouse::state.installed) {
     static bool warned = false;
     if (!warned) {
       warned = true;
