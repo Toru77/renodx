@@ -88,6 +88,14 @@ inline float split_subtitle_work = 1.f;
 inline float unpack_textures_on_one_core = 1.f;
 inline float hold_memory_cleanup = 1.f;
 inline float slow_event_scripts = 1.f;
+inline float loading_settings = 1.f;
+inline float texture_streaming_settings = 1.f;
+inline float memory_cleanup_settings = 1.f;
+inline float shader_precompile_settings = 1.f;
+inline float file_reading_settings = 1.f;
+inline float cpu_gpu_settings = 1.f;
+inline float motion_blur_settings = 1.f;
+inline float sky_settings = 1.f;
 #ifdef FATE_EXTRA_TRACY
 inline float test_video_memory = 0.f;
 #endif

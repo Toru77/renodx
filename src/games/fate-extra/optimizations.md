@@ -42,8 +42,8 @@ Proof tools in `E:\Falcom Engine Slop Fix\Tracy\update-check\`:
 - `check_change.sh <work name> <header.hpp>...` builds the scan test from the last commit plus the named working files, runs it on the current exe and on `shifted.exe` when present, and compares with the baselines using `compare.py`.
 - `refresh.sh [--force]` (shared build code in `scan_common.sh`) rebuilds both scan test programs from the committed code and regenerates the two live baselines; run it after a change to the addon's patterns or checks, otherwise `check_update.cmd` tests the old addon. It changes nothing if a build fails, a scan fails or an old installed feature is off, unless `--force` is given.
 - `mutate_test.py` takes every `proof` and `covered` entry of the audit files, changes one operand of the game instruction with Capstone, runs `scan_test` with `--patch` on the current exe and checks that a feature of that entry turns off with a reason in the log, with no crash and no silent off in the other features run. It stops with an error before the patched runs if a needed feature is already off without a patch.
-- `check_update.cmd [exe]` runs `check_update.py`. It uses `scan_test_release.exe --live-data` on the given exe, or the installed game by default, compares with `baseline_live_release.json` and prints 53 lines: one per release optimization plus seven separate menu settings that live in another feature's header. Each line says `works`, `works, code moved`, `works, but one part is off: <reason>`, or `OFF: <reason>`. It also prints a summary and whether TimeDateStamp and SizeOfImage are the known build. Exit code 0 when no optimization or part is `OFF` (a `works, but one part is off` line still returns 0), 1 when any line is `OFF`, 2 on input or scan errors.
-- Last result (2026-12-23): 46 release / 55 Tracy features match on the current exe and on the shifted exe; in the 2026-12-22 run, 559 of 559 changed positions turned the right feature off in both builds.
+- `check_update.cmd [exe]` runs `check_update.py`. It uses `scan_test_release.exe --live-data` on the given exe, or the installed game by default, compares with `baseline_live_release.json` and prints 54 lines: one per release optimization plus seven separate menu settings that live in another feature's header. Each line says `works`, `works, code moved`, `works, but one part is off: <reason>`, or `OFF: <reason>`. It also prints a summary and whether TimeDateStamp and SizeOfImage are the known build. Exit code 0 when no optimization or part is `OFF` (a `works, but one part is off` line still returns 0), 1 when any line is `OFF`, 2 on input or scan errors.
+- Last result (2026-12-23): 47 release / 56 Tracy features match on the current exe and on the shifted exe; in the 2026-12-22 run, 559 of 559 changed positions turned the right feature off in both builds.
 - Smooth Character Movement, Left Stick Dead Zone and Right Stick Dead Zone add no exe pattern and no scan-test feature. They read the game's reflection data through `game_objects` and run on the game thread in the engine tick hook, so the update-check lists are unchanged.
 
 Still not covered:
@@ -103,6 +103,7 @@ Saved lists and steps after an update:
 | Create Textures Early | Game | Render thread | Create Textures Early, `CreateTexturesEarly` | Yes | `early_textures.hpp` |
 | Create Light Textures Early | Game | Render thread | Create Light Textures Early, `CreateLightTexturesEarly` | Yes | `early_light_textures.hpp` |
 | Limit Texture Loading | Game | Game thread and render thread (less texture unpacking per frame) | None | Always on | `texture_loading.hpp` |
+| Engine Settings | Game | Game thread, render thread and worker threads (engine console variables taken from Ultra+) | Loading Settings `LoadingSettings`, Texture Streaming Settings `TextureStreamingSettings`, Memory Cleanup Settings `MemoryCleanupSettings`, Shader Precompile Settings `ShaderPrecompileSettings`, File Reading Settings `FileReadingSettings`, CPU And GPU Settings `CpuGpuSettings`, Motion Blur Settings `MotionBlurSettings`, Sky Settings `SkySettings` (Tracy only; Release always on) | Yes | `engine_settings.hpp` |
 | Keep Render Textures | Game | Render thread | Keep Render Textures, `KeepRenderTextures` | Yes | `render_texture_pool.hpp` |
 | Keep Upload Memory | Game | Render thread and task threads (fewer upload page allocations under the allocator lock) | Keep Upload Memory, `KeepUploadMemory` | Yes | `upload_pages.hpp` |
 | Load Files Early | Game | Game thread | Load Files Early, `LoadFilesEarly` | Yes | `early_files.hpp` |
@@ -2664,6 +2665,91 @@ Setting `renodx::utils::state::use_snapshot = true` makes the shared state track
 - Target RVA: none; ReShade/shared state events
 - Toggle: none
 
+### Engine Settings
+
+`engine_settings.hpp` sets 45 engine console variables that the Ultra+ mod used to set. The values come from Ultra+. All of the user's earlier recordings ran with Ultra+ and the effect of each value alone was not measured. In the table, `f` is a float value and `i` is an int value. In Release every group is always on and there are no menu entries. In Tracy builds each group has one toggle in the `Performance` section, visible when the settings and the game tick hook are installed; turning a group off restores that group's values and turning it on applies them.
+
+| Group | Variable | Kind | Value |
+| --- | --- | --- | --- |
+| Loading Settings | `s.AsyncLoadingTimeLimit` | f | 2.5 |
+| Loading Settings | `s.AsyncLoadingUseFullTimeLimit` | i | 0 |
+| Loading Settings | `s.LevelStreamingActorsUpdateTimeLimit` | f | 2 |
+| Loading Settings | `s.PriorityLevelStreamingActorsUpdateExtraTime` | f | 0.5 |
+| Loading Settings | `s.PriorityAsyncLoadingExtraTime` | f | 1 |
+| Loading Settings | `s.UnregisterComponentsTimeLimit` | f | 1.5 |
+| Loading Settings | `s.LevelStreamingComponentsRegistrationGranularity` | i | 8 |
+| Loading Settings | `s.LevelStreamingComponentsUnregistrationGranularity` | i | 4 |
+| Loading Settings | `s.MaxReadyRequestsToStallMB` | i | 400 |
+| Loading Settings | `s.MaxLevelRequestsAtOnceWhileInMatch` | i | 2 |
+| Loading Settings | `s.ProcessPrestreamingRequests` | i | 1 |
+| Loading Settings | `s.MaxPrecacheRequestsInFlight` | i | 3 |
+| Texture Streaming Settings | `r.Streaming.MaxNumTexturesToStreamPerFrame` | i | 25 |
+| Texture Streaming Settings | `r.Streaming.AmortizeCPUToGPUCopy` | i | 1 |
+| Texture Streaming Settings | `r.Streaming.LimitPoolSizeToVRAM` | i | 1 |
+| Texture Streaming Settings | `r.Streaming.NumStaticComponentsProcessedPerFrame` | i | 25 |
+| Texture Streaming Settings | `r.Streaming.AllowParallelStreamingRenderAssets` | i | 0 |
+| Memory Cleanup Settings | `gc.TimeBetweenPurgingPendingKillObjects` | f | 61.1 |
+| Memory Cleanup Settings | `gc.IncrementalGCTimePerFrame` | f | 0.002 |
+| Memory Cleanup Settings | `gc.NumRetriesBeforeForcingGC` | i | 1 |
+| Memory Cleanup Settings | `gc.LowMemory.IncrementalGCTimePerFrame` | f | 0.002 |
+| Memory Cleanup Settings | `gc.LowMemory.MemoryThresholdMB` | f | 300 |
+| Memory Cleanup Settings | `gc.LowMemory.TimeBetweenPurgingPendingKillObjects` | f | 15.1 |
+| Memory Cleanup Settings | `gc.MinDesiredObjectsPerSubTask` | i | 16 |
+| Memory Cleanup Settings | `gc.MinGCClusterSize` | i | 5 |
+| Shader Precompile Settings | `r.ShaderPipelineCache.BatchSize` | i | 10 |
+| Shader Precompile Settings | `r.ShaderPipelineCache.BatchTime` | f | 4 |
+| Shader Precompile Settings | `r.ShaderPipelineCache.BackgroundBatchSize` | i | 2 |
+| Shader Precompile Settings | `r.ShaderPipelineCache.BackgroundBatchTime` | f | 1 |
+| Shader Precompile Settings | `r.ShaderPipelineCache.PrecompileBatchTime` | f | 10 |
+| File Reading Settings | `pakcache.MaxRequestsToLowerLevel` | i | 4 |
+| File Reading Settings | `pakcache.MaxRequestSizeToLowerLevellKB` | i | 4096 |
+| File Reading Settings | `pakcache.MaxBlockMemory` | i | 512 |
+| File Reading Settings | `pakcache.UseNewTrim` | i | 1 |
+| File Reading Settings | `pakcache.NumUnreferencedBlocksToCache` | i | 20 |
+| CPU And GPU Settings | `a.ForceParallelAnimUpdate` | i | 1 |
+| CPU And GPU Settings | `r.DownsampledOcclusionQueries` | i | 1 |
+| CPU And GPU Settings | `D3D12.MaxCommandsPerCommandList` | i | 20000 |
+| CPU And GPU Settings | `r.SkinCache.SceneMemoryLimitInMB` | f | 256 |
+| Motion Blur Settings | `r.MotionBlur.Max` | f | 3 |
+| Motion Blur Settings | `r.MotionBlurSeparable` | i | 1 |
+| Motion Blur Settings | `r.MotionBlurScatter` | i | 0 |
+| Motion Blur Settings | `r.MotionBlur.TargetFPS` | i | 0 |
+| Sky Settings | `r.SkyAtmosphere.SampleCountMin` | f | 8 |
+| Sky Settings | `r.SkyAtmosphere.DistanceToSampleCountMax` | f | 25 |
+
+**How they are found and proven**
+
+`named_variable.hpp` finds and proves console variables by name for both Engine Settings and LOD Distance. Every console variable is registered once by a small static initializer. In all 47 cases (these 45 plus the two LOD variables) there is exactly one `48 8D 15 <disp32>` (`lea rdx, name`) inside one of two shapes. Shape 1 has `C7 44 24 20 <flags32>` at `L-8` and the call `FF 50 <slot>` at `C = L+7`; its scan pattern is `C7 44 24 20 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? FF 50 ??`, with `L = match + 8`. Shape 2 has `C7 44 24 20 <flags32>` at `L+7` and the call at `C = L+15`; its scan pattern is `48 8D 15 ?? ?? ?? ?? C7 44 24 20 ?? ?? ?? ?? FF 50 ??`, with `L = match`. Both patterns are searched once per process in the main module `.text` section, once per shape for the whole name list, with a collecting accept callback that returns false. The name is the zero-terminated UTF-16 string at the `lea` target; it is compared as a whole including the zero, after checking that it lies inside the module.
+
+The call slot gives the registration type: `0x10` float variable, `0x18` int variable, `0x30` float reference, `0x38` int reference; any other slot is refused. The request only asks for a float or int value: a slot must be a known one of that value type (float slots `0x10`/`0x30`, int slots `0x18`/`0x38`), and whether the setting is a variable or a reference follows from the slot. A name is accepted only if exactly one registration has the name, its slot has the wanted value type, and every check below passes before the first value is written:
+
+- For variable slots (`0x10` or `0x18`), `48 89 05` at `C+10` stores the object pointer global and `48 89 05` at `C+40` stores the data pointer global. Both instructions must fit in `.text` and resolve inside the module, the data global must equal the object global + 8, both pointers must be non-null, and the data pointer must equal the object pointer + `0x48` (compared before reading through either pointer). The data holds two 4-byte values (game thread and render thread); different readers use different ones, so both are written.
+- For reference slots (`0x30` or `0x38`; only seen with the `C = L+7` shape), `4C 8D 05` at `L-15` is the address of the plain 4-byte value the engine reads; it must lie inside the module, fit 4 bytes and be 4-byte aligned. There is one value and no thread copy.
+- Every current value must be plausible for the kind: float finite, zero or magnitude `1e-6` to `1e6`; int `-1` to `200000000`. This also refuses a float read as int and the other way round.
+
+A variable that is not accepted is left alone and the others still work. All failures of the scan go into one warning line: `fate-extra engine_settings: N of 45 settings left unchanged: <name> (<reason>), ...`.
+
+**How values are applied and restored**
+
+Per value the state `applied`, `written` and `original` are 32-bit patterns and the shared value is accessed with `std::atomic_ref<uint32_t>` relaxed.
+
+- Restore: if `applied`, put `original` back only if the value still holds `written` (compare-exchange), then clear `applied`.
+- Apply `wanted`: if `applied` and current equals `written`, do nothing when `written` equals `wanted`; otherwise write `wanted` and keep `original`. Otherwise, if current equals `wanted`, clear `applied` and leave it; else remember current as `original`, write `wanted`, set `written` and `applied`.
+
+`OnInitDevice` (D3D12) scans once per process and applies the accepted values immediately, so they count before the first map loads. `OnGameTick` applies them again because the game's quality settings can change some of them. `OnDestroyDevice` restores them and keeps the proven variables for the next device. A restore never overwrites a value somebody else set. Group toggles off restore only that group's values and on apply them. There is no allocation, string work or log per tick. In Tracy builds, when an apply changes a value while Tracy is connected, one message `Engine setting: <name> <old> -> <new>` is sent, which records what the game itself had set; no message is sent per tick when nothing changes. In Release there are no group toggles and the values are always applied.
+
+**Left out on purpose**
+
+- `r.Streaming.MaxTempMemoryAllowed` is owned by `texture_loading.hpp` and stays 20.
+- `GeometryCache.OffloadUpdate`, `s.MinBulkDataSizeForAsyncLoading` and `r.ReadBuffer.MaxRenderingBytesAllocatedPerFrame`: nothing in the exe reads them.
+- `s.IoDispatcher*` and `D3D12.ZeroBufferSizeInMB`: only read at startup, before the addon can set them.
+- `p.RemoveFarBodiesFromBVH` and `r.ParallelGeometryCollectionBatchSize`: Chaos physics; the game ships PhysX.
+- `r.SkyAtmosphere.FastSkyLUT`: belongs to the game's quality level.
+- `r.SceneColorFormat`: scene colour format, not a performance value.
+- Ultra+'s debug, crash and log variables and those that do not exist in this game.
+
+See the Engine Settings line in `README.md` for manual verification.
+
 ## Tracy recording
 
 All Tracy use in this folder includes `tracy_zones.hpp`, never `<tracy/Tracy.hpp>` directly. Hooks run at `init_device` before the swapchain starts the manual-lifetime profiler, so the header keeps `TracyIsConnected`, `ZoneScopedN`, `TracyPlot` and `TracyMessage` inactive until `TracyIsStarted` is true.
@@ -2785,7 +2871,7 @@ All other tuning (thresholds, hand-over windows, phase mapping, blend times, sta
 
 ### LOD Distance
 
-`lod_distance.hpp` is a picture quality feature, not an optimization. It sets the engine's two Unreal console variables `r.StaticMeshLODDistanceScale` and `foliage.LODDistanceScale` to the presets of the Ultra+ mod. Lower static mesh values keep static mesh LODs detailed further away; higher foliage values keep foliage detailed further away. The default option `Game` writes nothing, so the value set by the game, Engine.ini or another mod is left alone.
+`lod_distance.hpp` is a picture quality feature, not an optimization. It sets the engine's two Unreal console variables `r.StaticMeshLODDistanceScale` and `foliage.LODDistanceScale` to the presets of the Ultra+ mod. Lower static mesh values keep static mesh LODs detailed further away; higher foliage values keep foliage detailed further away. The default option `Game` writes nothing, so the value set by the game, Engine.ini or another mod is left alone. It uses the shared lookup and apply/restore code in `named_variable.hpp`, the same code Engine Settings uses.
 
 | Option (index) | `r.StaticMeshLODDistanceScale` | `foliage.LODDistanceScale` |
 | --- | --- | --- |
@@ -2796,21 +2882,21 @@ All other tuning (thresholds, hand-over windows, phase mapping, blend times, sta
 | Ultra (4) | 0.1 | 3.5 |
 | Insane (5) | 0.1 | 5.0 |
 
-Both are UE float console variables with the engine default 1.0 and no change callback. The value data is `float[2]` (game-thread and render-thread copies); different readers use different slots, so both slots are written and restored. Registration writes two neighbouring globals: the variable object pointer, then 8 bytes later its data pointer. The object holds the help text pointer at `+0x8`, its int32 length including the zero at `+0x10` and the value data at `+0x48`, so the data pointer equals the object pointer + `0x48`.
+Both are UE float console variables with the engine default 1.0 and no change callback. The value data is `float[2]` (game-thread and render-thread copies); different readers use different slots, so both slots are written and restored. Registration writes two neighbouring globals: the variable object pointer, then 8 bytes later its data pointer. The object's value data is at `+0x48`, so the data pointer equals the object pointer + `0x48`.
 
-**How it is found and proven**
+**How they are found and proven**
 
-The unique pattern for each variable is searched once per process in the main module `.text` section. Static mesh match RVA `0x25E91AD`: `48 8B 05 ?? ?? ?? ?? F3 0F 10 0D ?? ?? ?? ?? F3 0F 59 C9 F3 0F 59 40 04`, data pointer global `0x60FBF18`. Foliage match RVA `0x36394E1`: `48 8B 05 ?? ?? ?? ?? F3 44 0F 10 68 04 48 8B 05 ?? ?? ?? ?? F3 44 0F 10 60 04`, data pointer global `0x6180CE8`. The data pointer global is resolved with `ResolveRelative(match + 3)`, then the data pointer is read from it and the object pointer from the 8 bytes before the global. A variable is accepted only if, in order: both pointers are non-null; the data pointer equals the object pointer + `0x48` (compared before reading through either pointer); the help text pointer is non-null and its length is long enough; the help text starts with `Scale factor for the distance used in computing discrete LOD for static meshes.` (more text follows) or `Scale factor for the distance used in computing LOD for foliage.`; and both floats are finite and within 0 to 100. Both variables are needed. If either fails, one warning names the variable and the reason and ends `LOD Distance unavailable.`, nothing is written and the setting stays hidden.
+Both names are found by `named_variable::Scan` in one scan of the two registration shapes in the main module `.text` section, with the name comparison and all registration, pointer and plausibility checks described under Engine Settings. Both must be float settings (a float slot: `0x10` float variable or `0x30` float reference), and the variable or reference layout follows from the slot; there are no fixed patterns in `lod_distance.hpp`, so the lookup follows the names if a game update only moves code. Both settings are needed. If either fails, one warning names the variable and the reason and ends `LOD Distance unavailable.`, nothing is written and the setting stays hidden.
 
 **How values are applied and restored**
 
-On every game tick after the game's own tick, both slots of each variable are handled with `std::atomic_ref<float>` relaxed accesses. Per slot the addon keeps `applied`, `written` and `original`. With `Game` selected, an applied slot gets `original` back only if it still holds `written` (a compare-exchange), then `applied` is cleared; a slot that is not applied is not touched. With a preset selected, an applied slot still holding `written` is updated to the new preset and keeps `original`. Otherwise (first use or the value was changed by someone else), if the current value already equals the wanted value the slot is marked not applied and left alone; else `original` is set to the current value, the wanted value is written, `written` is set to it and `applied` is set. The option index is clamped to the table before use. There is no allocation, log line or string work per tick, and no Tracy messages. On destroy of our device the same restore as for `Game` runs, then `device` and `installed` are cleared; the proven pointers are kept for the next device. If the option is `Game` from the start, or when turning it back to `Game`, the game's values are never overwritten if someone else changed them in the meantime.
+On every game tick after the game's own tick, both slots of each variable use the shared per-value rules in `named_variable.hpp` with `std::atomic_ref<uint32_t>` relaxed accesses. With `Game` selected, an applied slot gets `original` back only if it still holds `written` (a compare-exchange), then `applied` is cleared; a slot that is not applied is not touched. With a preset selected, an applied slot still holding `written` is updated to the new preset and keeps `original`. Otherwise (first use or the value was changed by someone else), if the current value already equals the wanted value the slot is marked not applied and left alone; else `original` is set to the current value, the wanted value is written, `written` is set to it and `applied` is set. The option index is clamped to the table before use. There is no allocation, log line or string work per tick, and no Tracy messages. On destroy of our device the same restore as for `Game` runs, then `device` and `installed` are cleared; the proven variables are kept for the next device. If the option is `Game` from the start, or when turning it back to `Game`, the game's values are never overwritten if someone else changed them in the meantime.
 
 **Verification and cost**
 
 In game, select a preset and compare distant static meshes and plants with `Game`; Ultra and Insane keep the most detail far away. Switch between presets and back to `Game`; a value changed by the game or another mod while a preset is active is not overwritten when returning to `Game`. With nothing failing, `ReShade.log` has no `lod_distance` warning; a failed proof logs one warning naming the variable and reason ending `LOD Distance unavailable.` and the setting stays hidden. The FPS cost was not measured; Ultra and Insane are expected to cost the most because they keep the most detailed meshes and foliage in view.
 
-- Code: `src/games/fate-extra/lod_distance.hpp`; setting label `LOD Distance`, key `LodDistance`, section `Level of Detail`; wiring in `game_tick.hpp`, `options.hpp` and `addon.cpp`.
+- Code: `src/games/fate-extra/lod_distance.hpp` (variable lookup and apply/restore shared in `named_variable.hpp`); setting label `LOD Distance`, key `LodDistance`, section `Level of Detail`; wiring in `game_tick.hpp`, `options.hpp` and `addon.cpp`.
 
 ## Correct Occlusion Depth
 

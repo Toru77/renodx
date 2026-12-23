@@ -2,31 +2,21 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <cmath>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <string_view>
 
 #include <include/reshade.hpp>
 
 #include "../../utils/log.hpp"
+#include "./named_variable.hpp"
 #include "./options.hpp"
-#include "./pattern_scan.hpp"
 
 namespace fate_extra::lod_distance {
 
-struct Variable {
-  float* values = nullptr;
-  std::array<bool, 2> applied = {};
-  std::array<float, 2> written = {};
-  std::array<float, 2> original = {};
-};
-
 struct State {
   reshade::api::device* device = nullptr;
-  std::array<Variable, 2> variables = {};
+  std::array<named_variable::Result, 2> variables = {};
   bool installed = false;
 };
 inline State state;
@@ -43,94 +33,29 @@ inline constexpr std::array<std::array<float, 2>, 6> VALUES = {{
     {0.1f, 5.f},
 }};
 
-inline constexpr std::array<int, 24> STATIC_MESH_PATTERN = {
-    0x48, 0x8B, 0x05, -1, -1, -1, -1, 0xF3, 0x0F,
-    0x10, 0x0D, -1, -1, -1, -1, 0xF3, 0x0F, 0x59,
-    0xC9, 0xF3, 0x0F, 0x59, 0x40, 0x04,
-};
-
-inline constexpr std::array<int, 26> FOLIAGE_PATTERN = {
-    0x48, 0x8B, 0x05, -1, -1, -1, -1, 0xF3, 0x44,
-    0x0F, 0x10, 0x68, 0x04, 0x48, 0x8B, 0x05, -1,
-    -1, -1, -1, 0xF3, 0x44, 0x0F, 0x10, 0x60, 0x04,
-};
-
-template <std::size_t Size>
-inline float* FindVariable(
-    const std::array<int, Size>& pattern,
-    std::wstring_view expected_help,
-    const char* name) {
-  const auto fail = [&](const char* reason) {
-    renodx::utils::log::w(
-        "fate-extra lod_distance: ", name, ": ", reason, "; LOD Distance unavailable.");
-    return static_cast<float*>(nullptr);
-  };
-  const auto text = pattern_scan::GetMainModuleText();
-  if (text.status != pattern_scan::MainModuleTextStatus::OK) {
-    return fail("main module .text section is unavailable");
-  }
-  const uint8_t* const match = pattern_scan::FindUniquePattern(text.begin, text.size, pattern);
-  if (match == nullptr) return fail("pattern not found or not unique");
-  const uint8_t* const data_pointer_global = pattern_scan::ResolveRelative(match + 3);
-  if (data_pointer_global == nullptr) {
-    return fail("data pointer global is outside the main module");
-  }
-  const uint8_t* data_pointer = nullptr;
-  std::memcpy(&data_pointer, data_pointer_global, sizeof(data_pointer));
-  const uint8_t* object_pointer = nullptr;
-  std::memcpy(&object_pointer, data_pointer_global - sizeof(object_pointer), sizeof(object_pointer));
-  if (data_pointer == nullptr || object_pointer == nullptr) {
-    return fail("data or object pointer is null");
-  }
-  if (reinterpret_cast<uintptr_t>(data_pointer)
-      != reinterpret_cast<uintptr_t>(object_pointer) + 0x48u) {
-    return fail("object layout does not match");
-  }
-  const wchar_t* help_text = nullptr;
-  std::memcpy(&help_text, object_pointer + 0x8, sizeof(help_text));
-  int32_t help_length = 0;
-  std::memcpy(&help_length, object_pointer + 0x10, sizeof(help_length));
-  if (help_text == nullptr) return fail("help text pointer is null");
-  if (help_length <= 0 || static_cast<std::size_t>(help_length) <= expected_help.size()) {
-    return fail("help text is too short");
-  }
-  if (std::memcmp(help_text, expected_help.data(), expected_help.size() * sizeof(wchar_t)) != 0) {
-    return fail("help text does not match");
-  }
-  float* const values = const_cast<float*>(reinterpret_cast<const float*>(data_pointer));
-  const float game_thread = std::atomic_ref<float>(values[0]).load(std::memory_order_relaxed);
-  const float render_thread = std::atomic_ref<float>(values[1]).load(std::memory_order_relaxed);
-  if (!std::isfinite(game_thread) || !std::isfinite(render_thread)
-      || game_thread < 0.f || game_thread > 100.f
-      || render_thread < 0.f || render_thread > 100.f) {
-    return fail("values are not finite and within 0 to 100");
-  }
-  return values;
-}
-
 inline void OnInitDevice(reshade::api::device* device) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
   if (state.installed) return;
 
+  constexpr std::array<named_variable::Request, 2> requests = {{
+      {.name = "r.StaticMeshLODDistanceScale", .kind = named_variable::Kind::FLOAT},
+      {.name = "foliage.LODDistanceScale", .kind = named_variable::Kind::FLOAT},
+  }};
   static bool scanned = false;
   if (!scanned) {
     scanned = true;
-    float* const static_mesh = FindVariable(
-        STATIC_MESH_PATTERN,
-        L"Scale factor for the distance used in computing discrete LOD for static meshes.",
-        "r.StaticMeshLODDistanceScale");
-    if (static_mesh == nullptr) return;
-    float* const foliage = FindVariable(
-        FOLIAGE_PATTERN,
-        L"Scale factor for the distance used in computing LOD for foliage.",
-        "foliage.LODDistanceScale");
-    if (foliage == nullptr) return;
-    state.variables[STATIC_MESH].values = static_mesh;
-    state.variables[FOLIAGE].values = foliage;
+    named_variable::Scan(requests, state.variables);
+    for (std::size_t index = 0u; index < requests.size(); ++index) {
+      if (state.variables[index].reason == nullptr) continue;
+      renodx::utils::log::w(
+          "fate-extra lod_distance: ", requests[index].name, ": ", state.variables[index].reason,
+          "; LOD Distance unavailable.");
+      return;
+    }
   }
 
-  if (state.variables[STATIC_MESH].values == nullptr
-      || state.variables[FOLIAGE].values == nullptr) {
+  if (state.variables[STATIC_MESH].reason != nullptr
+      || state.variables[FOLIAGE].reason != nullptr) {
     return;
   }
   state.device = device;
@@ -143,50 +68,26 @@ inline void OnGameTick() {
       static_cast<int>(options::lod_distance), 0, static_cast<int>(VALUES.size()) - 1);
   const bool game = option == static_cast<int>(options::LodDistance::GAME);
   for (std::size_t variable_index = 0u; variable_index < state.variables.size(); ++variable_index) {
-    Variable& variable = state.variables[variable_index];
-    if (variable.values == nullptr) continue;
-    for (std::size_t slot = 0u; slot < variable.applied.size(); ++slot) {
-      std::atomic_ref<float> value(variable.values[slot]);
+    named_variable::Result& variable = state.variables[variable_index];
+    for (uint8_t slot = 0u; slot < variable.count; ++slot) {
       if (game) {
-        if (!variable.applied[slot]) continue;
-        float expected = variable.written[slot];
-        value.compare_exchange_strong(expected, variable.original[slot], std::memory_order_relaxed);
-        variable.applied[slot] = false;
+        named_variable::Restore(variable.values[slot]);
         continue;
       }
-      const float current = value.load(std::memory_order_relaxed);
-      const float wanted = VALUES[option][variable_index];
-      if (variable.applied[slot] && current == variable.written[slot]) {
-        if (variable.written[slot] == wanted) continue;
-        value.store(wanted, std::memory_order_relaxed);
-        variable.written[slot] = wanted;
-        continue;
-      }
-      if (current == wanted) {
-        variable.applied[slot] = false;
-        continue;
-      }
-      variable.original[slot] = current;
-      value.store(wanted, std::memory_order_relaxed);
-      variable.written[slot] = wanted;
-      variable.applied[slot] = true;
+      named_variable::Apply(
+          variable.values[slot], std::bit_cast<uint32_t>(VALUES[option][variable_index]), nullptr);
     }
   }
 }
 
 inline void OnDestroyDevice(reshade::api::device* device) {
   if (device != state.device) return;
-  for (Variable& variable : state.variables) {
-    if (variable.values == nullptr) continue;
-    for (std::size_t slot = 0u; slot < variable.applied.size(); ++slot) {
-      if (!variable.applied[slot]) continue;
-      std::atomic_ref<float> value(variable.values[slot]);
-      float expected = variable.written[slot];
-      value.compare_exchange_strong(expected, variable.original[slot], std::memory_order_relaxed);
-      variable.applied[slot] = false;
+  for (named_variable::Result& variable : state.variables) {
+    for (uint8_t slot = 0u; slot < variable.count; ++slot) {
+      named_variable::Restore(variable.values[slot]);
     }
   }
-  // The pattern scan runs once per process, so keep the target for the next device.
+  // The name scan runs once per process, so keep the variables for the next device.
   state.device = nullptr;
   state.installed = false;
 }

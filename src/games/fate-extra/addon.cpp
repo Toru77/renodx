@@ -33,6 +33,7 @@
 #include "./early_light_textures.hpp"
 #include "./early_menus.hpp"
 #include "./early_textures.hpp"
+#include "./engine_settings.hpp"
 #include "./event_scripts.hpp"
 #include "./feedback_buffer.hpp"
 #include "./field_objects.hpp"
@@ -817,6 +818,126 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Makes our memory limits act as if the graphics card had less memory. For testing.",
         .labels = {"Off", "8 GB", "6 GB"},
     },
+    new renodx::utils::settings::Setting{
+        .key = "LoadingSettings",
+        .binding = &options::loading_settings,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Loading Settings",
+        .section = "Performance",
+        .tooltip = "Sets how much time per frame the game may spend on loading and on adding and removing map parts.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::engine_settings::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "TextureStreamingSettings",
+        .binding = &options::texture_streaming_settings,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Texture Streaming Settings",
+        .section = "Performance",
+        .tooltip = "Spreads texture loading over more frames and keeps the texture pool within video memory.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::engine_settings::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "MemoryCleanupSettings",
+        .binding = &options::memory_cleanup_settings,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Memory Cleanup Settings",
+        .section = "Performance",
+        .tooltip = "Sets how often the game cleans up memory, how long each step may take and when it cleans up sooner because memory is low.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::engine_settings::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ShaderPrecompileSettings",
+        .binding = &options::shader_precompile_settings,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Shader Precompile Settings",
+        .section = "Performance",
+        .tooltip = "Sets how many shader pipelines from the game's cache file are prepared per frame.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::engine_settings::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "FileReadingSettings",
+        .binding = &options::file_reading_settings,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "File Reading Settings",
+        .section = "Performance",
+        .tooltip = "Lets the game read files in larger and more parallel requests and keep more read-ahead data.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::engine_settings::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "CpuGpuSettings",
+        .binding = &options::cpu_gpu_settings,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "CPU And GPU Settings",
+        .section = "Performance",
+        .tooltip = "Updates animations on worker threads, tests visibility at half resolution, fills command lists longer and gives the skin cache more memory.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::engine_settings::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "MotionBlurSettings",
+        .binding = &options::motion_blur_settings,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Motion Blur Settings",
+        .section = "Performance",
+        .tooltip = "Limits motion blur length and sets how it is calculated.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::engine_settings::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "SkySettings",
+        .binding = &options::sky_settings,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Sky Settings",
+        .section = "Performance",
+        .tooltip = "Uses more samples for the sky.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::engine_settings::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
 #endif
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BULLET,
@@ -993,6 +1114,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 #endif
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_files::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::texture_loading::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::engine_settings::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::lod_distance::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
@@ -1006,6 +1128,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_menus::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_files::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::texture_loading::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::engine_settings::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::lod_distance::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::create_resource_view>(fate_extra::buffer_updates::OnCreateResourceView);
       reshade::register_event<reshade::addon_event::init_resource_view>(fate_extra::buffer_updates::OnInitResourceView);
@@ -1225,6 +1348,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::object_updates::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_files::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::texture_loading::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::engine_settings::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lod_distance::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
@@ -1238,6 +1362,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_menus::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_files::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::texture_loading::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::engine_settings::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::lod_distance::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::letter_reuse::OnInitDevice);
