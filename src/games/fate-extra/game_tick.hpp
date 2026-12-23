@@ -12,6 +12,7 @@
 
 #include "../../utils/detour.hpp"
 #include "../../utils/log.hpp"
+#include "./character_movement.hpp"
 #include "./cutscene_state.hpp"
 #include "./early_files.hpp"
 #include "./early_menus.hpp"
@@ -58,6 +59,7 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
   visible_characters::OnGameTick();
   cutscene_state::OnGameTick();
   outline_fade::OnGameTick();
+  character_movement::OnGameTick();
   const auto start = std::chrono::steady_clock::now();
 #ifdef FATE_EXTRA_TRACY
   update_stats::state.last_actor = nullptr;
@@ -100,7 +102,8 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
   if (state.installed) return;
   if (!early_files::state.installed && !early_menus::state.installed && !texture_loading::state.installed
-      && !visible_characters::state.installed && !outline_fade::state.installed) {
+      && !visible_characters::state.installed && !outline_fade::state.installed
+      && !character_movement::state.installed) {
     static bool warned = false;
     if (!warned) {
       warned = true;

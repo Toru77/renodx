@@ -51,10 +51,6 @@ inline constexpr std::size_t SCALABILITY_SCALE_OFFSET = 0x18u;
 inline constexpr std::size_t COLLECTION_ARRAY_OFFSET = 0x38u;
 inline constexpr std::size_t COLLECTION_ENTRY_STRIDE = 0x1Cu;
 inline constexpr std::size_t COLLECTION_VALUE_OFFSET = 0x18u;
-inline constexpr std::size_t STRUCT_PROPERTY_LIST_OFFSET = 0x50u;
-inline constexpr std::size_t PROPERTY_NEXT_OFFSET = 0x20u;
-inline constexpr std::size_t PROPERTY_NAME_OFFSET = 0x28u;
-inline constexpr std::size_t PROPERTY_OFFSET_OFFSET = 0x4Cu;
 inline constexpr int32_t MAX_ARRAY_COUNT = 4096;
 inline constexpr std::size_t MAX_TRACKED_COMPONENTS = 1024u;
 inline constexpr std::size_t MAX_CHANGED_INSTANCES = 1024u;
@@ -383,29 +379,26 @@ inline void ProcessMaterials(std::size_t live_count, float scale, bool option_on
     if (live_count == 0u) return;
     state.part2_checked = true;
     if (state.part2_setter_ready) {
-      const auto find_property_offset = [](const uint8_t* class_object, std::string_view wanted,
-                                           int32_t* offset) {
-        if (class_object == nullptr || offset == nullptr) return false;
-        const uint8_t* property =
-            material_copies::ReadAt<const uint8_t*>(class_object, STRUCT_PROPERTY_LIST_OFFSET);
-        for (int32_t i = 0; property != nullptr && i < MAX_ARRAY_COUNT; ++i) {
-          if (std::string_view(game_objects::NameText(property + PROPERTY_NAME_OFFSET)) == wanted) {
-            *offset = material_copies::ReadAt<int32_t>(property, PROPERTY_OFFSET_OFFSET);
-            return true;
-          }
-          property = material_copies::ReadAt<const uint8_t*>(property, PROPERTY_NEXT_OFFSET);
-        }
-        return false;
-      };
       const uint8_t* const mesh_component =
           static_cast<const uint8_t*>(game_objects::Find(L"/Script/Engine.MeshComponent"));
       const uint8_t* const primitive_component =
           static_cast<const uint8_t*>(game_objects::Find(L"/Script/Engine.PrimitiveComponent"));
       int32_t override_materials = 0;
       int32_t max_draw_distance = 0;
-      if (find_property_offset(mesh_component, "OverrideMaterials", &override_materials)
-          && override_materials >= 0x100 && override_materials <= 0x2000
-          && find_property_offset(primitive_component, "LDMaxDrawDistance", &max_draw_distance)
+      const uint8_t* const override_property =
+          mesh_component != nullptr
+              ? game_objects::FindProperty(mesh_component, "OverrideMaterials"sv)
+              : nullptr;
+      const uint8_t* const max_draw_property =
+          primitive_component != nullptr
+              ? game_objects::FindProperty(primitive_component, "LDMaxDrawDistance"sv)
+              : nullptr;
+      if (override_property != nullptr && max_draw_property != nullptr) {
+        std::memcpy(&override_materials, override_property + 0x4Cu, sizeof(override_materials));
+        std::memcpy(&max_draw_distance, max_draw_property + 0x4Cu, sizeof(max_draw_distance));
+      }
+      if (override_property != nullptr && override_materials >= 0x100
+          && override_materials <= 0x2000 && max_draw_property != nullptr
           && max_draw_distance == 0x2B0) {
         state.override_materials_offset = static_cast<std::size_t>(override_materials);
         state.part2_available = true;

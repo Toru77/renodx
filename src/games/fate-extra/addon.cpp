@@ -21,6 +21,7 @@
 #include "./animation_values.hpp"
 #include "./bone_upload.hpp"
 #include "./buffer_updates.hpp"
+#include "./character_movement.hpp"
 #include "./character_shadows.hpp"
 #include "./check_reflections.hpp"
 #include "./cutscene_state.hpp"
@@ -160,6 +161,38 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Character outlines shrink away smoothly near the distance where the game removes them, instead of popping. The distance itself does not change.",
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::outline_fade::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "SmoothCharacterMovement",
+        .binding = &options::smooth_movement,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Smooth Character Movement",
+        .section = "Movement",
+        .tooltip = "Your character walks when you push the stick lightly and speeds up smoothly to a run. Starting, stopping, U-turns and jumps are smoother. Works for the female main character.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::game_objects::state.initialized
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "LeftStickDeadZone",
+        .binding = &options::left_stick_dead_zone,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 10.f,
+        .can_reset = true,
+        .label = "Left Stick Dead Zone",
+        .section = "Movement",
+        .tooltip = "How far you must push the left stick before your character moves. 25% is the game's own value. If your character moves by itself, raise it.",
+        .min = 0.f,
+        .max = 25.f,
+        .format = "%d%%",
+        .is_visible = []() {
+          return fate_extra::game_objects::state.initialized
+                 && fate_extra::game_tick::state.installed;
+        },
     },
     new renodx::utils::settings::Setting{
         .key = "FrameGeneration",
@@ -866,9 +899,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::settings::use_presets = false;
       renodx::utils::settings::open_sections_by_default = false;
 #ifdef FATE_EXTRA_TRACY
-      renodx::utils::settings::default_open_sections = {"Upscaling", "Frame Generation", "Performance", "Setup", "About"};
+      renodx::utils::settings::default_open_sections = {"Upscaling", "Movement", "Frame Generation", "Performance", "Setup", "About"};
 #else
-      renodx::utils::settings::default_open_sections = {"Upscaling", "Frame Generation", "Setup", "About"};
+      renodx::utils::settings::default_open_sections = {"Upscaling", "Movement", "Frame Generation", "Setup", "About"};
 #endif
       renodx::utils::state::use_snapshot = true;
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
@@ -930,8 +963,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::outline_fade::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::character_movement::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::game_tick::OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::game_tick::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::character_movement::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::outline_fade::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::visible_characters::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_menus::OnDestroyDevice);
@@ -1158,8 +1193,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::outline_fade::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::character_movement::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::game_tick::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::game_tick::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::character_movement::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::outline_fade::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::visible_characters::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_menus::OnDestroyDevice);

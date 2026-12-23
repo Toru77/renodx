@@ -171,6 +171,50 @@ inline uint64_t MakeName(const wchar_t* text) {
   return result;
 }
 
+inline constexpr int32_t MAX_PROPERTY_LOOKUP_DEPTH = 4096;
+
+inline const uint8_t* FindProperty(const void* struct_object, uint64_t name_value) {
+  if (struct_object == nullptr) return nullptr;
+  const uint8_t* current_struct = static_cast<const uint8_t*>(struct_object);
+  for (int32_t depth = 0; current_struct != nullptr && depth < MAX_PROPERTY_LOOKUP_DEPTH; ++depth) {
+    const uint8_t* property = nullptr;
+    std::memcpy(&property, current_struct + 0x50u, sizeof(property));
+    for (int32_t i = 0; property != nullptr && i < MAX_PROPERTY_LOOKUP_DEPTH; ++i) {
+      uint64_t property_name = 0u;
+      std::memcpy(&property_name, property + 0x28u, sizeof(property_name));
+      if (property_name == name_value) return property;
+      const uint8_t* next = nullptr;
+      std::memcpy(&next, property + 0x20u, sizeof(next));
+      property = next;
+    }
+    const uint8_t* super = nullptr;
+    std::memcpy(&super, current_struct + 0x40u, sizeof(super));
+    if (super == current_struct) break;
+    current_struct = super;
+  }
+  return nullptr;
+}
+
+inline const uint8_t* FindProperty(const void* struct_object, std::string_view name) {
+  if (struct_object == nullptr) return nullptr;
+  const uint8_t* current_struct = static_cast<const uint8_t*>(struct_object);
+  for (int32_t depth = 0; current_struct != nullptr && depth < MAX_PROPERTY_LOOKUP_DEPTH; ++depth) {
+    const uint8_t* property = nullptr;
+    std::memcpy(&property, current_struct + 0x50u, sizeof(property));
+    for (int32_t i = 0; property != nullptr && i < MAX_PROPERTY_LOOKUP_DEPTH; ++i) {
+      if (std::string_view(NameText(property + 0x28u)) == name) return property;
+      const uint8_t* next = nullptr;
+      std::memcpy(&next, property + 0x20u, sizeof(next));
+      property = next;
+    }
+    const uint8_t* super = nullptr;
+    std::memcpy(&super, current_struct + 0x40u, sizeof(super));
+    if (super == current_struct) break;
+    current_struct = super;
+  }
+  return nullptr;
+}
+
 inline void* Find(const std::wstring& path) {
   if (state.find_object == nullptr) return nullptr;
   return state.find_object(nullptr, nullptr, path.c_str(), false);
