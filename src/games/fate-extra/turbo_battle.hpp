@@ -76,8 +76,8 @@ struct Names {
   uint64_t world_settings = 0u;
   uint64_t demo_play_time_dilation = 0u;
   std::array<uint64_t, ENEMY_STAGE_COUNT> enemy_stage_entries{};
-  std::array<uint64_t, 4> keys{};
-  std::array<uint64_t, 3> buttons{};
+  std::array<uint64_t, 3> keys{};
+  std::array<uint64_t, 2> buttons{};
 };
 
 struct FieldCache {
@@ -231,10 +231,9 @@ inline void OnGameTick() {
   const int key_choice = static_cast<int>(options::turbo_key);
   const int button_choice = static_cast<int>(options::turbo_button);
   const bool key_configured = key_choice >= static_cast<int>(options::TurboKey::CAPS_LOCK)
-                              && key_choice <= static_cast<int>(options::TurboKey::V);
+                              && key_choice <= static_cast<int>(options::TurboKey::TAB);
   const bool button_configured =
-      button_choice >= static_cast<int>(options::TurboButton::SELECT)
-      && button_choice <= static_cast<int>(options::TurboButton::START);
+      button_choice == static_cast<int>(options::TurboButton::SELECT);
   if ((key_configured || button_configured) && state.is_pressed != nullptr) {
     DWORD foreground_process = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &foreground_process);
@@ -510,10 +509,8 @@ inline void OnInitDevice(reshade::api::device* device) {
         game_objects::MakeName(L"EBattleStage::PreEnemyAction"),
         game_objects::MakeName(L"EBattleStage::EnemyAction"),
     };
-    n.keys = {0u, game_objects::MakeName(L"CapsLock"), game_objects::MakeName(L"Tab"),
-              game_objects::MakeName(L"V")};
-    n.buttons = {0u, game_objects::MakeName(L"Gamepad_Special_Left"),
-                 game_objects::MakeName(L"Gamepad_Special_Right")};
+    n.keys = {0u, game_objects::MakeName(L"CapsLock"), game_objects::MakeName(L"Tab")};
+    n.buttons = {0u, game_objects::MakeName(L"Gamepad_Special_Left")};
     bool names_ready = n.game_singleton != 0u && n.record_battle_instance != 0u
                        && n.battle_manager_component != 0u && n.current_battle_stage != 0u
                        && n.owning_world != 0u && n.persistent_level != 0u

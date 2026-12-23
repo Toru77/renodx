@@ -385,8 +385,8 @@ renodx::utils::settings::Settings settings = {
         .can_reset = true,
         .label = "Turbo Key",
         .section = "Battle",
-        .tooltip = "Press in battle to turn Turbo Battle on or off. V also skips attack scenes.",
-        .labels = {"Off", "Caps Lock", "Tab", "V"},
+        .tooltip = "Press in battle to turn Turbo Battle on or off.",
+        .labels = {"Off", "Caps Lock", "Tab"},
         .is_visible = []() {
           return fate_extra::turbo_battle::state.installed
                  && fate_extra::game_tick::state.installed
@@ -401,8 +401,8 @@ renodx::utils::settings::Settings settings = {
         .can_reset = true,
         .label = "Turbo Button",
         .section = "Battle",
-        .tooltip = "Press on the gamepad in battle to turn Turbo Battle on or off. Start also skips attack scenes.",
-        .labels = {"Off", "Select", "Start"},
+        .tooltip = "Press on the gamepad in battle to turn Turbo Battle on or off.",
+        .labels = {"Off", "Select"},
         .is_visible = []() {
           return fate_extra::turbo_battle::state.installed
                  && fate_extra::game_tick::state.installed

@@ -49,13 +49,11 @@ enum class TurboKey : uint8_t {
   OFF,
   CAPS_LOCK,
   TAB,
-  V,
 };
 
 enum class TurboButton : uint8_t {
   OFF,
   SELECT,
-  START,
 };
 
 inline float upscaler = static_cast<float>(Upscaler::TAAU);
