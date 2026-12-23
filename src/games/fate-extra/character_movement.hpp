@@ -69,6 +69,8 @@ inline constexpr float GAME_DEAD_ZONE = 0.25f;
 inline constexpr float RUN_START_POSITION = 0.6f;
 inline constexpr float TURN_START_POSITION = 0.76f;
 inline constexpr float HANDOVER_TIME = 0.12f;
+inline constexpr float RUN_START_INTERP = 4.f;
+inline constexpr float STANDING_SPEED = 60.f;
 
 struct MovementProfile {
   const wchar_t* walk_loop_anim_name = nullptr;
@@ -436,6 +438,7 @@ struct Binding {
   bool has_rest = false;
   double rest_time = 0.0;
   bool rested = false;
+  bool run_start = false;
   bool has_stuck = false;
   double stuck_time = 0.0;
   int32_t uturn_phase = 0;
@@ -2824,6 +2827,7 @@ inline void ResetRuntimeState(Binding& b) {
   b.has_rest = false;
   b.rest_time = 0.0;
   b.rested = false;
+  b.run_start = false;
   b.has_stuck = false;
   b.stuck_time = 0.0;
   b.uturn_phase = 0;
@@ -3256,6 +3260,7 @@ inline bool RunBindingTick(Binding& b, double now) {
       std::fabs(ReadAt<float>(a, static_cast<std::size_t>(b.delta_angle_offset)));
   const float horizontal_speed =
       ReadAt<float>(a, static_cast<std::size_t>(b.actual_horizontal_speed_offset));
+  const bool walk_first = !fall && horizontal_speed < STANDING_SPEED;
 
   if (b.walk && stick == 0.f && horizontal_speed > 60.f && !fall) {
     if (!b.has_stuck) {
@@ -3293,7 +3298,7 @@ inline bool RunBindingTick(Binding& b, double now) {
     const float y = ReadAt<float>(a + b.walk_start_offset, ANIM_NODE_CURRENT_TIME_OFFSET);
     const bool loop_or_idle = walk_state == b.walk_idle_state || walk_state == b.walk_start_state;
     set_level_interp(
-        (b.has_rest || (v > 0.9f && loop_or_idle && y < 0.12f)) ? RUN_LEVEL : WALK_LEVEL, 6.f);
+        (b.has_rest || (fall && v > 0.9f && loop_or_idle && y < 0.12f)) ? RUN_LEVEL : WALK_LEVEL, 6.f);
     if (walk_state == b.walk_loop_state) {
       float phase = x + 0.015f;
       if (phase >= 1.f) phase -= 1.f;
@@ -3303,8 +3308,9 @@ inline bool RunBindingTick(Binding& b, double now) {
     }
     const bool running_from_standing =
         v > 0.9f
-        && (walk_state == b.walk_idle_state || walk_state == b.walk_end_state
-            || (walk_state == b.walk_start_state && y < 0.12f));
+        && ((fall && (walk_state == b.walk_idle_state
+                      || (walk_state == b.walk_start_state && y < 0.12f)))
+            || (walk_state == b.walk_end_state && !walk_first));
     if (running_from_standing) {
       if (b.moving) normal();
       b.rested = false;
@@ -3338,16 +3344,26 @@ inline bool RunBindingTick(Binding& b, double now) {
         b.moving = true;
         b.moving_time = now;
         b.rested = false;
-        set_level_interp(level_of(v), 6.f);
+        b.run_start = !fall && v > 0.9f && walk_state == b.walk_start_state;
+        set_level_interp(level_of(v), b.run_start ? RUN_START_INTERP : 6.f);
         ClearBoolBit(can_blend_address, b.can_blend_mask);
         set_walk_flag(false);
         b.last_action_time = now;
       }
     }
   } else {
-    if (v > 0.9f) b.rested = false;
+    if (v > 0.9f
+        && !(walk_first
+             && (onland_state == b.onland_runstop_state
+                 || onland_state == b.onland_idle_state))) {
+      b.rested = false;
+    }
     const float target_level = b.has_rest ? RUN_LEVEL : level_of(v);
-    set_level_interp(target_level, target_level > desired_level ? 7.f : 5.f);
+    if (v <= 0.9f || fall || onland_state == b.onland_flip_state || desired_level > 2.45f) {
+      b.run_start = false;
+    }
+    set_level_interp(
+        target_level, target_level > desired_level ? (b.run_start ? RUN_START_INTERP : 7.f) : 5.f);
     const float run_time =
         ReadAt<float>(a + b.run_player_offset, ANIM_NODE_CURRENT_TIME_OFFSET);
     const bool full =
@@ -3378,7 +3394,7 @@ inline bool RunBindingTick(Binding& b, double now) {
       b.moving_time = now;
       set_walk_flag(true);
       b.last_action_time = now;
-    } else if (b.rested && v < 0.9f && v > LIGHT_STICK
+    } else if (b.rested && (v < 0.9f || walk_first) && v > LIGHT_STICK
                && (onland_state == b.onland_runstop_state
                    || onland_state == b.onland_idle_state)) {
       b.rested = false;

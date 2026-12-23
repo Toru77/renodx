@@ -151,7 +151,7 @@ renodx::utils::settings::Settings settings = {
         .default_value = 1.f,
         .can_reset = true,
         .label = "Smooth Portraits",
-        .section = "Upscaling",
+        .section = "Characters",
         .tooltip = "Draws dialogue portraits at higher resolution and smooths their edges. Uses about 32 MB of video memory at 2x and 73 MB at 3x at the usual portrait size.",
         .labels = {"Off", "2x", "3x"},
     },
@@ -162,7 +162,7 @@ renodx::utils::settings::Settings settings = {
         .default_value = 1.f,
         .can_reset = true,
         .label = "Fade Character Outlines",
-        .section = "Upscaling",
+        .section = "Characters",
         .tooltip = "Character outlines shrink away smoothly near the distance where the game removes them, instead of popping. The distance itself does not change.",
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::outline_fade::state.installed; },
@@ -1101,9 +1101,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::settings::use_presets = false;
       renodx::utils::settings::open_sections_by_default = false;
 #ifdef FATE_EXTRA_TRACY
-      renodx::utils::settings::default_open_sections = {"Upscaling", "Movement", "Frame Generation", "Performance", "Setup", "About"};
+      renodx::utils::settings::default_open_sections = {"Upscaling", "Characters", "Movement", "Frame Generation", "Performance", "Setup", "About"};
 #else
-      renodx::utils::settings::default_open_sections = {"Upscaling", "Movement", "Frame Generation", "Setup", "About"};
+      renodx::utils::settings::default_open_sections = {"Upscaling", "Characters", "Movement", "Frame Generation", "Setup", "About"};
 #endif
       renodx::utils::state::use_snapshot = true;
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
