@@ -82,6 +82,14 @@ inline constexpr float WALK_KEY_STICK = 0.25f;
 inline constexpr float GAME_TURN_SPEED = 6.f;
 inline constexpr float WALK_TURN_RATE = 320.f;
 inline constexpr float RUN_START_TURN_RATE = 500.f;
+inline constexpr float STOP_LEFT_MAX_PHASE = 0.12f;
+inline constexpr float STOP_RIGHT_MIN_PHASE = 0.5f;
+inline constexpr float STOP_RIGHT_MAX_PHASE = 0.62f;
+inline constexpr float RUN_TURN_CONTACT = 0.766f;
+inline constexpr float SPRINT_TURN_CONTACT = 0.65f;
+inline constexpr float TURN_END_PHASE_LEFT = 0.f;
+inline constexpr float TURN_END_PHASE_RIGHT = 0.5f;
+inline constexpr float TURN_PHASE_OFFSET = 0.03f;
 
 struct MovementProfile {
   const wchar_t* walk_loop_anim_name = nullptr;
@@ -100,9 +108,10 @@ struct MovementProfile {
   double stop_long_time = 0.0;
   bool walk_stop_run_clips = false;
   float arm_calm = 0.f;
+  bool run_only = false;
 };
 
-inline constexpr std::array<MovementProfile, 2> MOVEMENT_PROFILES = {{
+inline constexpr std::array<MovementProfile, 3> MOVEMENT_PROFILES = {{
     {.walk_loop_anim_name = L"A_MaWma00_Fl_Walk_L",
      .walk_speed = 134.f,
      .walk_extra = 448.f,
@@ -135,6 +144,12 @@ inline constexpr std::array<MovementProfile, 2> MOVEMENT_PROFILES = {{
      .stop_long_time = 0.1,
      .walk_stop_run_clips = true,
      .arm_calm = 0.75f},
+    {.walk_loop_anim_name = L"A_NpMan00_Fl_Walk_L",
+     .stop_left_speed = 390.f,
+     .stop_right_speed = 390.f,
+     .stop_short_speed = 390.f,
+     .run_stop_level = 1.75f,
+     .run_only = true},
 }};
 
 struct Names {
@@ -500,6 +515,7 @@ struct Binding {
   int32_t uturn_phase = 0;
   double uturn_time = 0.0;
   const uint8_t* hold_flip = nullptr;
+  float turn_start_position = TURN_START_POSITION;
   bool has_rel = false;
   double rel_time = 0.0;
   bool run_stop = false;
@@ -2524,7 +2540,9 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
       landing_offset = matches[i].offset;
     }
   }
-  if (landing_candidates == 0 || landing_matches > 1) return fail_bind("Landing");
+  if (landing_candidates == 0 || (landing_matches > 1 && !b.profile->run_only)) {
+    return fail_bind("Landing");
+  }
   b.landing_candidate_count = landing_candidates;
   b.landing_player_offset = landing_matches == 1 ? landing_offset : -1;
 
@@ -2668,7 +2686,9 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
           const_cast<uint8_t*>(sample) + static_cast<std::size_t>(sample_rate_prop.offset);
     }
   }
-  if (walk_sample_count != 1 || run_sample_count != 5) return fail_bind("MoveLoopBS");
+  if (walk_sample_count != (b.profile->run_only ? 0 : 1) || run_sample_count != 5) {
+    return fail_bind("MoveLoopBS");
+  }
 
   const uint8_t* walk_loop_class = nullptr;
   if (!GetObjectClassAlive(walk_loop_ptr, &walk_loop_class)) return fail_bind("WalkLoopAnim");
@@ -2679,53 +2699,55 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
       return fail_bind("WalkLoopAnim");
     }
   }
-  PropertyInfo markers_prop{};
-  if (!ResolveField(walk_loop_class, n.authored_sync_markers, n.array_property, 0u,
-                    &markers_prop)) {
-    return fail_bind("AuthoredSyncMarkers");
-  }
-  ArrayView markers{};
-  if (!ReadArrayAt(walk_loop_ptr, markers_prop.offset, 16, &markers) || markers.count != 4) {
-    return fail_bind("AuthoredSyncMarkers");
-  }
-  const uint8_t* marker_struct = nullptr;
-  int32_t marker_stride = 0;
-  if (!GetArrayInnerStruct(markers_prop.property, n.anim_sync_marker, &marker_struct,
-                           &marker_stride)) {
-    return fail_bind("AuthoredSyncMarkers");
-  }
-  PropertyInfo marker_name_prop{};
-  PropertyInfo marker_time_prop{};
-  if (!ResolveField(marker_struct, n.marker_name, n.name_property, 0u, &marker_name_prop)) {
-    return fail_bind("AuthoredSyncMarkers");
-  }
-  if (!ResolveField(marker_struct, n.time, n.float_property, 0u, &marker_time_prop)) {
-    return fail_bind("AuthoredSyncMarkers");
-  }
-  const std::array<uint64_t, 4> marker_names = {
-      n.marker_r, n.marker_lf, n.marker_l, n.marker_rf};
-  const std::array<float, 4>& marker_old = b.profile->marker_old;
   const std::array<float, 4> marker_new = {0.098f, 0.392f, 0.680f, 0.975f};
   std::array<uint8_t*, 4> marker_addresses = {};
   std::array<std::array<uint8_t, MAX_PATCH_BYTES>, 4> marker_expected{};
-  for (std::size_t i = 0; i < 4u; ++i) {
-    const uint8_t* const marker =
-        markers.data + i * static_cast<std::size_t>(marker_stride);
-    if (ReadAt<uint64_t>(marker, static_cast<std::size_t>(marker_name_prop.offset))
-        != marker_names[i]) {
+  if (!b.profile->run_only) {
+    PropertyInfo markers_prop{};
+    if (!ResolveField(walk_loop_class, n.authored_sync_markers, n.array_property, 0u,
+                      &markers_prop)) {
       return fail_bind("AuthoredSyncMarkers");
     }
-    const float value =
-        ReadAt<float>(marker, static_cast<std::size_t>(marker_time_prop.offset));
-    if (std::fabs(value - marker_old[i]) > 0.001f
-        && std::fabs(value - marker_new[i]) > 1e-6f) {
+    ArrayView markers{};
+    if (!ReadArrayAt(walk_loop_ptr, markers_prop.offset, 16, &markers) || markers.count != 4) {
       return fail_bind("AuthoredSyncMarkers");
     }
-    marker_addresses[i] =
-        const_cast<uint8_t*>(marker) + static_cast<std::size_t>(marker_time_prop.offset);
-    marker_expected[i] = std::fabs(value - marker_old[i]) <= 0.001f
-                             ? BytesOf(marker_addresses[i], 4)
-                             : FloatBytes(marker_old[i]);
+    const uint8_t* marker_struct = nullptr;
+    int32_t marker_stride = 0;
+    if (!GetArrayInnerStruct(markers_prop.property, n.anim_sync_marker, &marker_struct,
+                             &marker_stride)) {
+      return fail_bind("AuthoredSyncMarkers");
+    }
+    PropertyInfo marker_name_prop{};
+    PropertyInfo marker_time_prop{};
+    if (!ResolveField(marker_struct, n.marker_name, n.name_property, 0u, &marker_name_prop)) {
+      return fail_bind("AuthoredSyncMarkers");
+    }
+    if (!ResolveField(marker_struct, n.time, n.float_property, 0u, &marker_time_prop)) {
+      return fail_bind("AuthoredSyncMarkers");
+    }
+    const std::array<uint64_t, 4> marker_names = {
+        n.marker_r, n.marker_lf, n.marker_l, n.marker_rf};
+    const std::array<float, 4>& marker_old = b.profile->marker_old;
+    for (std::size_t i = 0; i < 4u; ++i) {
+      const uint8_t* const marker =
+          markers.data + i * static_cast<std::size_t>(marker_stride);
+      if (ReadAt<uint64_t>(marker, static_cast<std::size_t>(marker_name_prop.offset))
+          != marker_names[i]) {
+        return fail_bind("AuthoredSyncMarkers");
+      }
+      const float value =
+          ReadAt<float>(marker, static_cast<std::size_t>(marker_time_prop.offset));
+      if (std::fabs(value - marker_old[i]) > 0.001f
+          && std::fabs(value - marker_new[i]) > 1e-6f) {
+        return fail_bind("AuthoredSyncMarkers");
+      }
+      marker_addresses[i] =
+          const_cast<uint8_t*>(marker) + static_cast<std::size_t>(marker_time_prop.offset);
+      marker_expected[i] = std::fabs(value - marker_old[i]) <= 0.001f
+                               ? BytesOf(marker_addresses[i], 4)
+                               : FloatBytes(marker_old[i]);
+    }
   }
 
   const auto lookup_script = [&](const uint8_t* class_object, uint64_t name, const char* label,
@@ -2868,10 +2890,12 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
     return fail_bind("GetDeltaAngles");
   }
   b.p_release_dir = patch_index;
-  for (std::size_t i = 0; i < 4u; ++i) {
-    if (!ApplyPatch(state.patches, b.walk_loop_anim, marker_addresses[i], 4, marker_expected[i],
-                    FloatBytes(marker_new[i]))) {
-      return fail_bind("AuthoredSyncMarkers");
+  if (!b.profile->run_only) {
+    for (std::size_t i = 0; i < 4u; ++i) {
+      if (!ApplyPatch(state.patches, b.walk_loop_anim, marker_addresses[i], 4,
+                      marker_expected[i], FloatBytes(marker_new[i]))) {
+        return fail_bind("AuthoredSyncMarkers");
+      }
     }
   }
 
@@ -2930,11 +2954,13 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
     return fail_bind("WalkSpeedLevelInterpSpeedWalking");
   }
   b.p_interp = patch_index;
-  if (!ApplyPatch(state.patches, b.move_loop_bs, walk_rate_address, 4, FloatBytes(1.f),
-                  FloatBytes(1.f), &patch_index)) {
-    return fail_bind("RateScale");
+  if (!b.profile->run_only) {
+    if (!ApplyPatch(state.patches, b.move_loop_bs, walk_rate_address, 4, FloatBytes(1.f),
+                    FloatBytes(1.f), &patch_index)) {
+      return fail_bind("RateScale");
+    }
+    b.p_walk_rate = patch_index;
   }
-  b.p_walk_rate = patch_index;
   for (std::size_t i = 0; i < 5u; ++i) {
     if (!ApplyPatch(state.patches, b.move_loop_bs, run_rate_addresses[i], 4, FloatBytes(1.f),
                     FloatBytes(1.f), &patch_index)) {
@@ -3068,6 +3094,7 @@ inline void ResetRuntimeState(Binding& b) {
   b.uturn_phase = 0;
   b.uturn_time = 0.0;
   b.hold_flip = nullptr;
+  b.turn_start_position = TURN_START_POSITION;
   b.has_rel = false;
   b.rel_time = 0.0;
   b.run_stop = false;
@@ -3333,7 +3360,9 @@ inline bool RunBindingTick(Binding& b, double now) {
     b.uturn_phase = 1;
     b.hold_flip = ReadAt<const uint8_t*>(a, static_cast<std::size_t>(b.flip_anima_offset));
     if (b.p_run_start_pos < state.patches.count) {
-      UpdatePatch(state.patches, b.p_run_start_pos, FloatBytes(TURN_START_POSITION));
+      if (UpdatePatch(state.patches, b.p_run_start_pos, FloatBytes(TURN_START_POSITION))) {
+        b.turn_start_position = TURN_START_POSITION;
+      }
     }
   } else if (b.uturn_phase == 1 && onland_state != b.onland_flip_state) {
     b.uturn_phase = 2;
@@ -3344,13 +3373,36 @@ inline bool RunBindingTick(Binding& b, double now) {
     } else if (now - b.uturn_time > 0.05
                && b.p_run_start_pos < state.patches.count
                && ReadAt<float>(state.patches.entries[b.p_run_start_pos].address, 0u)
-                      == TURN_START_POSITION
+                      == b.turn_start_position
                && !b.moving) {
       UpdatePatch(state.patches, b.p_run_start_pos, FloatBytes(RUN_START_POSITION));
     }
     if (b.uturn_phase == 2 && now - b.uturn_time > 0.15) {
       b.uturn_phase = 0;
       b.hold_flip = nullptr;
+    }
+  }
+
+  if (b.profile->run_only && onland_state == b.onland_flip_state && b.hold_flip != nullptr) {
+    float end_phase = TURN_END_PHASE_LEFT;
+    float contact = RUN_TURN_CONTACT;
+    bool matched = false;
+    for (std::size_t i = 0; i < b.flip_animations.size(); ++i) {
+      if (b.flip_animations[i].ptr != b.hold_flip) continue;
+      if (i == 1u || i == 3u) end_phase = TURN_END_PHASE_RIGHT;
+      if (i >= 2u) contact = SPRINT_TURN_CONTACT;
+      matched = true;
+      break;
+    }
+    if (matched && b.p_run_start_pos < state.patches.count) {
+      const float clip_time =
+          ReadAt<float>(a + b.flip_player_offset, ANIM_NODE_CURRENT_TIME_OFFSET);
+      float phase = std::fmod(
+          end_phase + (clip_time - contact) / RUN_LOOP_LENGTH + TURN_PHASE_OFFSET, 1.f);
+      if (phase < 0.f) phase += 1.f;
+      if (UpdatePatch(state.patches, b.p_run_start_pos, FloatBytes(phase))) {
+        b.turn_start_position = phase;
+      }
     }
   }
 
@@ -3572,12 +3624,15 @@ inline bool RunBindingTick(Binding& b, double now) {
   if (walk_key::IsHeld()) {
     v = std::min(v, WALK_KEY_STICK);
   }
+  if (b.profile->run_only) {
+    v = (stick > 0.f ? 1.f : 0.f);
+  }
 
   if (onland_state == b.onland_run_state && !b.walk && stick == 0.f && !fall) {
     if (!b.has_rel) {
       b.has_rel = true;
       b.rel_time = now;
-      b.run_stop = desired_level >= 2.1f;
+      b.run_stop = b.profile->run_only || desired_level >= 2.1f;
     }
     if (b.run_stop) {
       const double t = now - b.rel_time;
@@ -3587,12 +3642,20 @@ inline bool RunBindingTick(Binding& b, double now) {
           b.owed = false;
         }
       } else {
+        const float run_phase =
+            ReadAt<float>(a + b.run_player_offset, ANIM_NODE_CURRENT_TIME_OFFSET);
         const bool allowed =
-            t >= 0.05
-            && (stop_short
-                    ? (desired_level <= STOP_SHORT_LEVEL || t >= STOP_SHORT_TIME)
-                    : (desired_level <= b.profile->stop_long_level
-                       || t >= b.profile->stop_long_time));
+            b.profile->run_only
+                ? (((run_phase < STOP_LEFT_MAX_PHASE) && stop_clip != nullptr
+                    && stop_clip == stop_left)
+                   || ((run_phase >= STOP_RIGHT_MIN_PHASE
+                        && run_phase < STOP_RIGHT_MAX_PHASE)
+                       && stop_clip != nullptr && stop_clip == stop_right))
+                : (t >= 0.05
+                   && (stop_short
+                           ? (desired_level <= STOP_SHORT_LEVEL || t >= STOP_SHORT_TIME)
+                           : (desired_level <= b.profile->stop_long_level
+                              || t >= b.profile->stop_long_time)));
         if (!allowed) {
           const uint8_t current = ReadAt<uint8_t>(can_blend_address, 0u);
           if ((current & b.can_blend_mask) != 0u) {
@@ -3626,13 +3689,16 @@ inline bool RunBindingTick(Binding& b, double now) {
     b.run_stop = false;
   }
 
-  b.landing_k = v < 0.9f ? std::clamp(walk_speed_at(v) / 590.f, 0.2f, 1.f) : 1.f;
+  b.landing_k = 1.f;
+  if (!b.profile->run_only && v < 0.9f) {
+    b.landing_k = std::clamp(walk_speed_at(v) / 590.f, 0.2f, 1.f);
+  }
 
   if (fall) {
     b.air_active = true;
     if (b.original_max_walk_captured) {
       float speed = b.original_max_walk_speed;
-      if (!(v > 0.9f)) {
+      if (!b.profile->run_only && !(v > 0.9f)) {
         speed = std::min(b.original_max_walk_speed, walk_speed_at(v));
       }
       if (std::fabs(speed - b.last_max_walk_written) > 2.f) {
@@ -3651,7 +3717,9 @@ inline bool RunBindingTick(Binding& b, double now) {
     b.air_active = false;
   }
 
-  update_rates(desired_level);
+  if (!b.profile->run_only) {
+    update_rates(desired_level);
+  }
   const float raw_angle =
       ReadAt<float>(a, static_cast<std::size_t>(b.delta_angle_offset));
   const float angle = std::fabs(raw_angle);
@@ -3766,59 +3834,61 @@ inline bool RunBindingTick(Binding& b, double now) {
     }
     set_level_interp(
         target_level, target_level > desired_level ? (b.run_start ? RUN_START_INTERP : 7.f) : 5.f);
-    const float run_time =
-        ReadAt<float>(a + b.run_player_offset, ANIM_NODE_CURRENT_TIME_OFFSET);
-    const bool full =
-        ReadAt<float>(a + b.run_player_offset, ANIM_NODE_BLEND_WEIGHT_OFFSET) > 0.99f;
-    if (onland_state == b.onland_run_state && full && !b.moving
-        && now - b.last_action_time > 0.12f && desired_level < 2.1f && v < 0.28f
-        && !b.run_stop) {
-      float phase_base = run_time;
-      if (!(desired_level < 1.875f)) {
-        phase_base = std::fmod(run_time + 0.58f, 1.f);
-      }
-      float phase = std::fmod(phase_base + 0.02f, 1.f);
-      if (phase < 0.f) phase += 1.f;
-      if (b.p_init_walk < state.patches.count) {
-        UpdatePatch(state.patches, b.p_init_walk, IntBytes(b.walk_loop_state));
-      }
-      if (b.p_walk_loop_pos < state.patches.count) {
-        UpdatePatch(state.patches, b.p_walk_loop_pos,
-                    FloatBytes(phase * WALK_LOOP_LENGTH));
-      }
-      set_walk_stop(phase);
-      if (b.p_blend_time[0] < state.patches.count) {
-        UpdatePatch(state.patches, b.p_blend_time[0],
-                    FloatBytes(desired_level < 1.3f ? 0.1f : 0.2f));
-      }
-      b.moving = true;
-      b.moving_time = now;
-      set_walk_flag(true);
-      b.last_action_time = now;
-    } else if (b.rested && (v < 0.9f || walk_first) && v > LIGHT_STICK
-               && (onland_state == b.onland_runstop_state
-                   || onland_state == b.onland_idle_state)) {
-      b.rested = false;
-      if (onland_state == b.onland_runstop_state && horizontal_speed > 150.f) {
+    if (!b.profile->run_only) {
+      const float run_time =
+          ReadAt<float>(a + b.run_player_offset, ANIM_NODE_CURRENT_TIME_OFFSET);
+      const bool full =
+          ReadAt<float>(a + b.run_player_offset, ANIM_NODE_BLEND_WEIGHT_OFFSET) > 0.99f;
+      if (onland_state == b.onland_run_state && full && !b.moving
+          && now - b.last_action_time > 0.12f && desired_level < 2.1f && v < 0.28f
+          && !b.run_stop) {
+        float phase_base = run_time;
+        if (!(desired_level < 1.875f)) {
+          phase_base = std::fmod(run_time + 0.58f, 1.f);
+        }
+        float phase = std::fmod(phase_base + 0.02f, 1.f);
+        if (phase < 0.f) phase += 1.f;
         if (b.p_init_walk < state.patches.count) {
           UpdatePatch(state.patches, b.p_init_walk, IntBytes(b.walk_loop_state));
         }
         if (b.p_walk_loop_pos < state.patches.count) {
-          UpdatePatch(state.patches, b.p_walk_loop_pos, FloatBytes(0.f));
+          UpdatePatch(state.patches, b.p_walk_loop_pos,
+                      FloatBytes(phase * WALK_LOOP_LENGTH));
         }
+        set_walk_stop(phase);
         if (b.p_blend_time[0] < state.patches.count) {
-          UpdatePatch(state.patches, b.p_blend_time[0], FloatBytes(0.25f));
+          UpdatePatch(state.patches, b.p_blend_time[0],
+                      FloatBytes(desired_level < 1.3f ? 0.1f : 0.2f));
         }
         b.moving = true;
         b.moving_time = now;
+        set_walk_flag(true);
+        b.last_action_time = now;
+      } else if (b.rested && (v < 0.9f || walk_first) && v > LIGHT_STICK
+                 && (onland_state == b.onland_runstop_state
+                     || onland_state == b.onland_idle_state)) {
+        b.rested = false;
+        if (onland_state == b.onland_runstop_state && horizontal_speed > 150.f) {
+          if (b.p_init_walk < state.patches.count) {
+            UpdatePatch(state.patches, b.p_init_walk, IntBytes(b.walk_loop_state));
+          }
+          if (b.p_walk_loop_pos < state.patches.count) {
+            UpdatePatch(state.patches, b.p_walk_loop_pos, FloatBytes(0.f));
+          }
+          if (b.p_blend_time[0] < state.patches.count) {
+            UpdatePatch(state.patches, b.p_blend_time[0], FloatBytes(0.25f));
+          }
+          b.moving = true;
+          b.moving_time = now;
+        }
+        set_walk_flag(true);
+        b.last_action_time = now;
+      } else if (b.has_rest
+                 && ((onland_state == b.onland_idle_state && now - b.rest_time > 0.2)
+                     || now - b.rest_time > 0.9)) {
+        set_walk_flag(true);
+        b.last_action_time = now;
       }
-      set_walk_flag(true);
-      b.last_action_time = now;
-    } else if (b.has_rest
-               && ((onland_state == b.onland_idle_state && now - b.rest_time > 0.2)
-                   || now - b.rest_time > 0.9)) {
-      set_walk_flag(true);
-      b.last_action_time = now;
     }
   }
 
