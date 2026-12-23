@@ -17,6 +17,7 @@
 #include <include/reshade.hpp>
 
 #include "../../utils/log.hpp"
+#include "./arm_blend.hpp"
 #include "./cutscene_state.hpp"
 #include "./game_objects.hpp"
 #include "./options.hpp"
@@ -98,6 +99,7 @@ struct MovementProfile {
   float stop_long_level = 0.f;
   double stop_long_time = 0.0;
   bool walk_stop_run_clips = false;
+  float arm_calm = 0.f;
 };
 
 inline constexpr std::array<MovementProfile, 2> MOVEMENT_PROFILES = {{
@@ -115,7 +117,8 @@ inline constexpr std::array<MovementProfile, 2> MOVEMENT_PROFILES = {{
      .run_stop_level = WALK_LEVEL,
      .stop_long_level = 2.08f,
      .stop_long_time = 0.2,
-     .walk_stop_run_clips = false},
+     .walk_stop_run_clips = false,
+     .arm_calm = 0.f},
     {.walk_loop_anim_name = L"A_MaMan00_Fl_Walk_L",
      .walk_speed = 128.f,
      .walk_extra = 463.f,
@@ -130,7 +133,8 @@ inline constexpr std::array<MovementProfile, 2> MOVEMENT_PROFILES = {{
      .run_stop_level = 1.75f,
      .stop_long_level = 2.2f,
      .stop_long_time = 0.1,
-     .walk_stop_run_clips = true},
+     .walk_stop_run_clips = true,
+     .arm_calm = 0.75f},
 }};
 
 struct Names {
@@ -534,6 +538,8 @@ struct Binding {
   bool prev_has_input = false;
   bool release_turn_active = false;
   double release_turn_end = 0.0;
+  float arm_strength = 0.f;
+  double arm_tick_time = 0.0;
 };
 
 struct RetryState {
@@ -2627,6 +2633,7 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   int32_t run_sample_count = 0;
   uint8_t* walk_rate_address = nullptr;
   std::array<uint8_t*, 5> run_rate_addresses = {};
+  std::array<arm_blend::SampleRole, arm_blend::MAX_ROLE_SAMPLES> arm_roles{};
   for (int32_t i = 0; i < samples.count; ++i) {
     const uint8_t* const sample =
         samples.data + static_cast<std::size_t>(i) * static_cast<std::size_t>(sample_stride);
@@ -2634,6 +2641,12 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
     if (rate != 1.0f) return fail_bind("RateScale");
     const float y = ReadAt<float>(
         sample, static_cast<std::size_t>(sample_value_prop.offset + sample_y_prop.offset));
+    if (i < static_cast<int32_t>(arm_roles.size())) {
+      arm_roles[static_cast<std::size_t>(i)] =
+          (y == 1.25f ? arm_blend::SampleRole::WALK
+                      : (y == 2.5f ? arm_blend::SampleRole::RUN
+                                   : arm_blend::SampleRole::OTHER));
+    }
     const uint8_t* const animation_ptr =
         ReadAt<const uint8_t*>(sample, static_cast<std::size_t>(sample_anim_prop.offset));
     if (animation_ptr == nullptr) return fail_bind("Animation");
@@ -3018,6 +3031,19 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   b.landing_advance_time = 0.0;
   b.landing_last_time = 0.f;
   b.last_root_motion_written = 1.f;
+  if (b.profile->arm_calm > 0.f) {
+    const int32_t run_node_size =
+        run_node.struct_object != nullptr
+            ? ReadAt<int32_t>(run_node.struct_object, USTRUCT_SIZE_OFFSET)
+            : 0;
+    const uint8_t* const run_node_begin = a + static_cast<std::size_t>(b.run_player_offset);
+    arm_blend::SetTarget(
+        move_loop_ptr, move_loop_class, run_node_begin,
+        run_node_begin + std::max(run_node_size, 0), arm_roles, samples.count,
+        b.profile->arm_calm);
+  } else {
+    arm_blend::ClearTarget();
+  }
   *out_binding = b;
   return BindResult::BOUND;
 }
@@ -3078,6 +3104,9 @@ inline void ResetRuntimeState(Binding& b) {
   b.prev_has_input = false;
   b.release_turn_active = false;
   b.release_turn_end = 0.0;
+  b.arm_strength = 0.f;
+  b.arm_tick_time = 0.0;
+  arm_blend::SetStrength(0.f);
 }
 
 inline void RestoreDrivenOriginals() {
@@ -3111,6 +3140,7 @@ inline void RestoreDrivenOriginals() {
 }
 
 inline void DropBinding() {
+  arm_blend::ClearTarget();
   RestoreOwedCanBlend(state.binding);
   if (state.patches.count > 0) RestoreAllPatches(state.patches);
   state.binding = {};
@@ -3863,6 +3893,22 @@ inline bool RunBindingTick(Binding& b, double now) {
     b.prev_has_input = false;
   }
 
+  const float run_weight =
+      ReadAt<float>(a + b.run_player_offset, ANIM_NODE_BLEND_WEIGHT_OFFSET);
+  const double arm_dt =
+      b.arm_tick_time > 0.0 ? std::min(now - b.arm_tick_time, 0.1) : 0.0;
+  b.arm_tick_time = now;
+  if (!(run_weight > 0.f)) {
+    b.arm_strength = 0.f;
+  } else if (onland_state == b.onland_run_state && !b.walk && !fall && !b.run_stop
+             && v > LIGHT_STICK && v <= 0.9f
+             && std::fabs(level_of(v) - desired_level) < 0.2f) {
+    b.arm_strength = std::min(1.f, b.arm_strength + static_cast<float>(arm_dt) * 3.f);
+  } else if (!(v <= LIGHT_STICK || b.run_stop || fall)) {
+    b.arm_strength = std::max(0.f, b.arm_strength - static_cast<float>(arm_dt) * 3.f);
+  }
+  arm_blend::SetStrength(b.arm_strength);
+
   b.prev_onland_state = onland_state;
   b.prev_walk_state = walk_state;
 #ifdef FATE_EXTRA_TRACY
@@ -3871,6 +3917,7 @@ inline bool RunBindingTick(Binding& b, double now) {
     TracyPlot("Movement level", static_cast<double>(desired_level));
     TracyPlot("Movement OnLand state", static_cast<int64_t>(onland_state));
     TracyPlot("Movement walk flag", static_cast<int64_t>(b.walk ? 1 : 0));
+    TracyPlot("Movement arm calm", static_cast<double>(b.arm_strength));
   }
 #endif
   return true;
@@ -3999,10 +4046,12 @@ inline void OnInitDevice(reshade::api::device* device) {
   ResetDeadZoneState();
   state.retry = {};
   state.next_engine_scan = 0.0;
+  arm_blend::OnInitDevice(device);
 }
 
 inline void OnDestroyDevice(reshade::api::device* device) {
   if (device != state.device) return;
+  arm_blend::ClearTarget();
   RestoreOwedCanBlend(state.binding);
   RestoreAllPatches(state.patches);
   for (DeadZoneStick& stick : state.dead.sticks) {
@@ -4014,6 +4063,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   state.retry = {};
   state.device = nullptr;
   state.installed = false;
+  arm_blend::OnDestroyDevice(device);
 }
 
 }  // namespace fate_extra::character_movement
