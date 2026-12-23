@@ -76,6 +76,12 @@ inline constexpr float MARGIN = 0.15f;
 inline bool __fastcall HookInitViews(
     uint8_t* renderer, void* graph_builder, uint32_t access, void* a4) {
   if (check_reflections::current_proxy == nullptr || check_reflections::current_plane == nullptr) {
+#ifdef FATE_EXTRA_TRACY
+    if (TracyIsConnected) {
+      ZoneScopedN("Init views");
+      return state.init_views(renderer, graph_builder, access, a4);
+    }
+#endif
     return state.init_views(renderer, graph_builder, access, a4);
   }
 #ifdef FATE_EXTRA_TRACY
