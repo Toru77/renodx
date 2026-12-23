@@ -46,7 +46,7 @@ inline constexpr uint32_t FloatBits(float value) {
   return std::bit_cast<uint32_t>(value);
 }
 
-inline constexpr std::array<Setting, 50> SETTINGS = {{
+inline constexpr std::array<Setting, 48> SETTINGS = {{
     {.name = "s.AsyncLoadingTimeLimit",
      .kind = Kind::FLOAT,
      .value = FloatBits(2.5f),
@@ -202,14 +202,6 @@ inline constexpr std::array<Setting, 50> SETTINGS = {{
     {.name = "r.SkinCache.SceneMemoryLimitInMB",
      .kind = Kind::FLOAT,
      .value = FloatBits(256.f),
-     .group = Group::CPU_GPU},
-    {.name = "r.Shadow.RadiusThreshold",
-     .kind = Kind::FLOAT,
-     .value = FloatBits(0.01f),
-     .group = Group::CPU_GPU},
-    {.name = "r.ParallelShadowsNonWholeScene",
-     .kind = Kind::INTEGER,
-     .value = 1u,
      .group = Group::CPU_GPU},
     {.name = "r.MotionBlur.Max",
      .kind = Kind::FLOAT,
