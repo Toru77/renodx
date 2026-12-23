@@ -49,6 +49,7 @@
 #include "./memory_cleanup.hpp"
 #include "./object_updates.hpp"
 #include "./options.hpp"
+#include "./outline_fade.hpp"
 #include "./overlap_cache.hpp"
 #include "./portraits.hpp"
 #include "./presentation.hpp"
@@ -147,6 +148,18 @@ renodx::utils::settings::Settings settings = {
         .section = "Upscaling",
         .tooltip = "Draws dialogue portraits at higher resolution and smooths their edges. Uses about 32 MB of video memory at 2x and 73 MB at 3x at the usual portrait size.",
         .labels = {"Off", "2x", "3x"},
+    },
+    new renodx::utils::settings::Setting{
+        .key = "FadeCharacterOutlines",
+        .binding = &options::fade_outlines,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Fade Character Outlines",
+        .section = "Upscaling",
+        .tooltip = "Character outlines shrink away smoothly near the distance where the game removes them, instead of popping. The distance itself does not change.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::outline_fade::state.installed; },
     },
     new renodx::utils::settings::Setting{
         .key = "FrameGeneration",
@@ -916,8 +929,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::texture_loading::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::outline_fade::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::game_tick::OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::game_tick::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::outline_fade::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::visible_characters::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_menus::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_files::OnDestroyDevice);
@@ -1142,8 +1157,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::texture_loading::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::outline_fade::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::game_tick::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::game_tick::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::outline_fade::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::visible_characters::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_menus::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_files::OnDestroyDevice);

@@ -24,10 +24,10 @@ Anti-ghosting is built in and always on with FSR and DLSS, with no settings.
 
 ## Manual verification
 
-Build with `cmake --build --preset ninja-x64-release --target fate-extra` after `vcvars64` and `cmake --preset ninja-x64`, and confirm `renodx-fate-extra.addon64` is produced. Link it into `Record\Binaries\Win64` next to `renodx-ue-extended.addon64` and launch the game. Confirm `ReShade.log` lists both add-ons and the overlay shows the five settings in Upscaling and Frame Generation, plus Setup, Required Files (collapsed by default) and About, with Internal Resolution visible, DLSS Preset visible only when Upscaler is DLSS and Frame Multiplier hidden. Selecting a different Frame Generation mode than at startup shows the red `Needs Game Restart.` line; switching to Off or back to the startup mode hides it.
+Build with `cmake --build --preset ninja-x64-release --target fate-extra` after `vcvars64` and `cmake --preset ninja-x64`, and confirm `renodx-fate-extra.addon64` is produced. Link it into `Record\Binaries\Win64` next to `renodx-ue-extended.addon64` and launch the game. Confirm `ReShade.log` lists both add-ons and the overlay shows the six settings in Upscaling and Frame Generation, plus Setup, Required Files (collapsed by default) and About, with Internal Resolution visible, DLSS Preset visible only when Upscaler is DLSS and Frame Multiplier hidden. Selecting a different Frame Generation mode than at startup shows the red `Needs Game Restart.` line; switching to Off or back to the startup mode hides it.
 
 With Upscaler = FSR, the image is upscaled with the HUD and post-processing intact.
 
 With an RTX GPU and the Streamline DLLs present, DLSS is available; without them the Upscaler list has no DLSS entry.
 
-When nothing fails, `ReShade.log` has no fate-extra lines, except that `destroy_device` logs which of upscaling, frame generation and depth were never seen (ending `(normal if no scene was loaded)`) and the shader rules log lines starting `fate-extra shader rules:` when a shader changed or is close to one of ours.
+When nothing fails, `ReShade.log` has no fate-extra lines, except that `destroy_device` logs which of upscaling, frame generation and depth were never seen (ending `(normal if no scene was loaded)`), the shader rules log lines starting `fate-extra shader rules:` when a shader changed or is close to one of ours, and the outline fade logs one line starting `fate-extra outline_fade:` when the fade limit in use changes.

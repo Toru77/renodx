@@ -28,6 +28,7 @@ inline float upscaler = static_cast<float>(Upscaler::TAAU);
 inline float dlss_preset = 0.f;
 inline float internal_resolution = static_cast<float>(InternalResolution::GAME);
 inline float smooth_portraits = 1.f;
+inline float fade_outlines = 1.f;
 inline float fast_bone_upload = 1.f;
 inline float skip_render_target_wait = 1.f;
 inline float fast_light_interactions = 1.f;

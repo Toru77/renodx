@@ -16,6 +16,7 @@
 #include "./early_files.hpp"
 #include "./early_menus.hpp"
 #include "./game_objects.hpp"
+#include "./outline_fade.hpp"
 #include "./pattern_scan.hpp"
 #include "./texture_loading.hpp"
 #include "./visible_characters.hpp"
@@ -56,6 +57,7 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
   game_objects::game_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
   visible_characters::OnGameTick();
   cutscene_state::OnGameTick();
+  outline_fade::OnGameTick();
   const auto start = std::chrono::steady_clock::now();
 #ifdef FATE_EXTRA_TRACY
   update_stats::state.last_actor = nullptr;
@@ -98,7 +100,7 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
   if (state.installed) return;
   if (!early_files::state.installed && !early_menus::state.installed && !texture_loading::state.installed
-      && !visible_characters::state.installed) {
+      && !visible_characters::state.installed && !outline_fade::state.installed) {
     static bool warned = false;
     if (!warned) {
       warned = true;
