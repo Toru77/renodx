@@ -60,6 +60,7 @@ inline constexpr int32_t MAX_ACTIVE_TRANSITION_FLOATS = 48;
 inline constexpr int32_t MAX_PATCHES = 64;
 inline constexpr int32_t MAX_DEAD_ZONE_PATCHES = 64;
 inline constexpr int32_t MAX_TRANSITIONS = 256;
+inline constexpr std::size_t MAX_PATCH_BYTES = 12;
 inline constexpr std::size_t NO_PATCH = static_cast<std::size_t>(-1);
 inline constexpr float WALK_LEVEL = 1.25f;
 inline constexpr float RUN_LEVEL = 2.5f;
@@ -220,6 +221,8 @@ struct Names {
   uint64_t target_weight_interpolation_speed_per_sec = 0u;
   uint64_t execute_ubergraph = 0u;
   uint64_t correct_mesh_rotation = 0u;
+  uint64_t get_delta_angles = 0u;
+  uint64_t control_input_dir = 0u;
   uint64_t action = 0u;
   uint64_t key = 0u;
   uint64_t key_name = 0u;
@@ -269,8 +272,8 @@ struct Patch {
   ObjectRef owner{};
   uint8_t* address = nullptr;
   uint8_t size = 0;
-  std::array<uint8_t, 8> original{};
-  std::array<uint8_t, 8> ours{};
+  std::array<uint8_t, MAX_PATCH_BYTES> original{};
+  std::array<uint8_t, MAX_PATCH_BYTES> ours{};
 };
 
 template <std::size_t N>
@@ -442,6 +445,7 @@ struct Binding {
   int32_t can_blend_offset = -1;
   int32_t level_offset = -1;
   int32_t interp_offset = -1;
+  int32_t control_input_dir_offset = -1;
   int32_t movement_mode_offset = -1;
   int32_t max_walk_speed_offset = -1;
   int32_t root_motion_offset = -1;
@@ -465,6 +469,7 @@ struct Binding {
   std::size_t p_root_motion = NO_PATCH;
   std::size_t p_target_weight = NO_PATCH;
   std::size_t p_turn_speed = NO_PATCH;
+  std::size_t p_release_dir = NO_PATCH;
   bool control_held = false;
   bool walk = false;
   bool moving = false;
@@ -504,6 +509,15 @@ struct Binding {
   float stop_scale = 1.f;
   float last_root_motion_written = 1.f;
   float last_turn_speed_written = GAME_TURN_SPEED;
+  std::array<uint8_t, MAX_PATCH_BYTES> release_dir_bytes{};
+  std::array<uint8_t, MAX_PATCH_BYTES> last_input_dir{};
+  float release_dir_strength = 0.f;
+  double release_dir_time = 0.0;
+  float last_input_angle = 0.f;
+  bool has_release_dir = false;
+  bool prev_has_input = false;
+  bool release_turn_active = false;
+  double release_turn_end = 0.0;
 };
 
 struct RetryState {
@@ -612,27 +626,27 @@ inline void WriteAt(void* base, std::size_t offset, const T& value) {
   std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(T));
 }
 
-inline std::array<uint8_t, 8> BytesOf(const void* data, std::size_t size) {
-  std::array<uint8_t, 8> bytes{};
+inline std::array<uint8_t, MAX_PATCH_BYTES> BytesOf(const void* data, std::size_t size) {
+  std::array<uint8_t, MAX_PATCH_BYTES> bytes{};
   std::memcpy(bytes.data(), data, size);
   return bytes;
 }
 
 template <typename T>
-inline std::array<uint8_t, 8> BytesOfValue(const T& value) {
+inline std::array<uint8_t, MAX_PATCH_BYTES> BytesOfValue(const T& value) {
   return BytesOf(&value, sizeof(T));
 }
 
-inline std::array<uint8_t, 8> FloatBytes(float value) {
+inline std::array<uint8_t, MAX_PATCH_BYTES> FloatBytes(float value) {
   return BytesOfValue(value);
 }
 
-inline std::array<uint8_t, 8> IntBytes(int32_t value) {
+inline std::array<uint8_t, MAX_PATCH_BYTES> IntBytes(int32_t value) {
   return BytesOfValue(value);
 }
 
-inline bool BytesEqualArray(const std::array<uint8_t, 8>& left,
-                            const std::array<uint8_t, 8>& right, uint8_t size) {
+inline bool BytesEqualArray(const std::array<uint8_t, MAX_PATCH_BYTES>& left,
+                            const std::array<uint8_t, MAX_PATCH_BYTES>& right, uint8_t size) {
   return std::memcmp(left.data(), right.data(), size) == 0;
 }
 
@@ -677,9 +691,9 @@ inline std::size_t FindPatchIndex(const PatchTable<N>& table, const ObjectRef& o
 }
 
 inline void RestorePatch(Patch& patch) {
-  if (patch.address == nullptr || patch.size == 0 || patch.size > 8) return;
+  if (patch.address == nullptr || patch.size == 0 || patch.size > MAX_PATCH_BYTES) return;
   if (!IsAliveRef(patch.owner)) return;
-  std::array<uint8_t, 8> current{};
+  std::array<uint8_t, MAX_PATCH_BYTES> current{};
   ReadBytes(patch.address, current.data(), patch.size);
   if (!BytesEqualArray(current, patch.ours, patch.size)) return;
   if (!BytesEqualArray(patch.ours, patch.original, patch.size)) {
@@ -697,11 +711,14 @@ inline void RestoreAllPatches(PatchTable<N>& table) {
 
 template <std::size_t N>
 inline bool ApplyPatch(PatchTable<N>& table, const ObjectRef& owner, uint8_t* address,
-                       uint8_t size, const std::array<uint8_t, 8>& expected_original,
-                       const std::array<uint8_t, 8>& desired, std::size_t* index_out = nullptr) {
-  if (owner.ptr == nullptr || address == nullptr || size == 0 || size > 8) return false;
+                       uint8_t size, const std::array<uint8_t, MAX_PATCH_BYTES>& expected_original,
+                       const std::array<uint8_t, MAX_PATCH_BYTES>& desired,
+                       std::size_t* index_out = nullptr) {
+  if (owner.ptr == nullptr || address == nullptr || size == 0 || size > MAX_PATCH_BYTES) {
+    return false;
+  }
   if (!IsAliveRef(owner)) return false;
-  std::array<uint8_t, 8> current{};
+  std::array<uint8_t, MAX_PATCH_BYTES> current{};
   ReadBytes(address, current.data(), size);
   const std::size_t existing = FindPatchIndex(table, owner, address);
   if (existing < N) {
@@ -738,11 +755,11 @@ inline bool ApplyPatch(PatchTable<N>& table, const ObjectRef& owner, uint8_t* ad
 
 template <std::size_t N>
 inline bool UpdatePatch(PatchTable<N>& table, std::size_t index,
-                        const std::array<uint8_t, 8>& desired) {
+                        const std::array<uint8_t, MAX_PATCH_BYTES>& desired) {
   if (index >= table.count) return false;
   Patch& patch = table.entries[index];
   if (patch.address == nullptr || !IsAliveRef(patch.owner)) return false;
-  std::array<uint8_t, 8> current{};
+  std::array<uint8_t, MAX_PATCH_BYTES> current{};
   ReadBytes(patch.address, current.data(), patch.size);
   if (!BytesEqualArray(current, patch.original, patch.size)
       && !BytesEqualArray(current, patch.ours, patch.size)) {
@@ -1028,6 +1045,8 @@ inline void InitializeNames() {
       game_objects::MakeName(L"TargetWeightInterpolationSpeedPerSec");
   n.execute_ubergraph = game_objects::MakeName(L"ExecuteUbergraph_ABP_RecLocomo");
   n.correct_mesh_rotation = game_objects::MakeName(L"CorrectMeshRotation");
+  n.get_delta_angles = game_objects::MakeName(L"GetDeltaAngles");
+  n.control_input_dir = game_objects::MakeName(L"ControlInputDir");
   n.action = game_objects::MakeName(L"Action");
   n.key = game_objects::MakeName(L"Key");
   n.key_name = game_objects::MakeName(L"KeyName");
@@ -1861,6 +1880,7 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   }
   PropertyInfo level_prop{};
   PropertyInfo interp_prop{};
+  PropertyInfo control_input_dir_prop{};
   if (!ResolveField(owner_component_cls, n.max_walk_speed_level_while_walking, n.float_property,
                     0u, &level_prop)) {
     return fail_bind("MaxWalkSpeedLevelWhileWalking");
@@ -1868,6 +1888,11 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   if (!ResolveField(owner_component_cls, n.walk_speed_level_interp_speed_walking,
                     n.float_property, 0u, &interp_prop)) {
     return fail_bind("WalkSpeedLevelInterpSpeedWalking");
+  }
+  if (!ResolveField(owner_component_cls, n.control_input_dir, n.struct_property, 0u,
+                    &control_input_dir_prop)
+      || control_input_dir_prop.size != 12) {
+    return fail_bind("ControlInputDir");
   }
   if (ReadAt<float>(owner_component_ptr, static_cast<std::size_t>(level_prop.offset)) != 2.5f) {
     return fail_bind("MaxWalkSpeedLevelWhileWalking");
@@ -1877,6 +1902,7 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   }
   b.level_offset = level_prop.offset;
   b.interp_offset = interp_prop.offset;
+  b.control_input_dir_offset = control_input_dir_prop.offset;
 
   const uint8_t* m_cls = ReadAt<const uint8_t*>(m, OBJECT_CLASS_OFFSET);
   if (m_cls == nullptr || !IdentifyObject(m_cls, &b.anim_class)) {
@@ -2646,7 +2672,7 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   const std::array<float, 4>& marker_old = b.profile->marker_old;
   const std::array<float, 4> marker_new = {0.098f, 0.392f, 0.680f, 0.975f};
   std::array<uint8_t*, 4> marker_addresses = {};
-  std::array<std::array<uint8_t, 8>, 4> marker_expected{};
+  std::array<std::array<uint8_t, MAX_PATCH_BYTES>, 4> marker_expected{};
   for (std::size_t i = 0; i < 4u; ++i) {
     const uint8_t* const marker =
         markers.data + i * static_cast<std::size_t>(marker_stride);
@@ -2723,6 +2749,32 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   if (turn_match_count != 1) return fail_bind("CorrectMeshRotation");
   uint8_t* const turn_speed_address = const_cast<uint8_t*>(turn_script.data) + turn_match + 6;
 
+  ObjectRef delta_angles_ref{};
+  ArrayView delta_angles_script{};
+  if (const char* error =
+          lookup_script(owner_component_cls, n.get_delta_angles, "GetDeltaAngles",
+                        &delta_angles_ref, &delta_angles_script)) {
+    return fail_bind(error);
+  }
+  const uint64_t control_input_dir_property =
+      reinterpret_cast<uint64_t>(control_input_dir_prop.property);
+  const std::array<uint8_t, MAX_PATCH_BYTES> zero_dir{};
+  int32_t release_match_count = 0;
+  int32_t release_match = -1;
+  for (int32_t i = 0; i + 22 <= delta_angles_script.count; ++i) {
+    const uint8_t* const instruction = delta_angles_script.data + i;
+    if (instruction[0] != 0x01 || instruction[9] != 0x23) continue;
+    uint64_t property_value = 0u;
+    std::memcpy(&property_value, instruction + 1, sizeof(property_value));
+    if (property_value != control_input_dir_property) continue;
+    if (std::memcmp(instruction + 10, zero_dir.data(), 12) != 0) continue;
+    ++release_match_count;
+    release_match = i;
+  }
+  if (release_match_count != 1) return fail_bind("GetDeltaAngles");
+  uint8_t* const release_dir_address =
+      const_cast<uint8_t*>(delta_angles_script.data) + release_match + 10;
+
   uint8_t* const run_start_address =
       const_cast<uint8_t*>(a) + b.run_player_offset + blend_space_start_prop.offset;
   if (ReadAt<float>(run_start_address, 0u) != 0.f) return fail_bind("StartPosition");
@@ -2748,9 +2800,9 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
       const_cast<uint8_t*>(a) + b.runbegin_player_offset + blend_space_group_prop.offset,
       const_cast<uint8_t*>(a) + b.runstop_player_offset + sequence_group_prop.offset,
       const_cast<uint8_t*>(a) + b.flip_player_offset + sequence_group_prop.offset};
-  const std::array<uint8_t, 8> zero_bytes = {};
+  const std::array<uint8_t, MAX_PATCH_BYTES> zero_bytes = {};
   for (uint8_t* const group_address : group_name_addresses) {
-    const std::array<uint8_t, 8> original = BytesOf(group_address, 8);
+    const std::array<uint8_t, MAX_PATCH_BYTES> original = BytesOf(group_address, 8);
     if (!ApplyPatch(state.patches, b.locomo, group_address, 8, original, zero_bytes)) {
       return fail_bind("GroupName");
     }
@@ -2761,7 +2813,7 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   }
   b.p_run_start_pos = patch_index;
   for (std::size_t i = 0; i < 6u; ++i) {
-    const std::array<uint8_t, 8> original = BytesOf(transition_addresses[i], 4);
+    const std::array<uint8_t, MAX_PATCH_BYTES> original = BytesOf(transition_addresses[i], 4);
     if (!ApplyPatch(state.patches, b.locomo_class, transition_addresses[i], 4, original,
                     FloatBytes(transition_desired[i]))) {
       return fail_bind(transition_labels[i]);
@@ -2776,6 +2828,11 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
     return fail_bind("CorrectMeshRotation");
   }
   b.p_turn_speed = patch_index;
+  if (!ApplyPatch(state.patches, delta_angles_ref, release_dir_address, 12, zero_bytes,
+                  zero_bytes, &patch_index)) {
+    return fail_bind("GetDeltaAngles");
+  }
+  b.p_release_dir = patch_index;
   for (std::size_t i = 0; i < 4u; ++i) {
     if (!ApplyPatch(state.patches, b.walk_loop_anim, marker_addresses[i], 4, marker_expected[i],
                     FloatBytes(marker_new[i]))) {
@@ -2809,7 +2866,7 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   b.p_walk_end_pos = patch_index;
   for (std::size_t i = 0; i < 2u; ++i) {
     uint8_t* const address = const_cast<uint8_t*>(blend_time_data) + 4u * i;
-    const std::array<uint8_t, 8> original = BytesOf(address, 4);
+    const std::array<uint8_t, MAX_PATCH_BYTES> original = BytesOf(address, 4);
     if (!ApplyPatch(state.patches, b.locomo, address, 4, original, original, &patch_index)) {
       return fail_bind("BlendTime");
     }
@@ -2843,7 +2900,7 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   }
   uint8_t* const bwalk_address =
       const_cast<uint8_t*>(m) + static_cast<std::size_t>(b.bwalk_offset);
-  const std::array<uint8_t, 8> bwalk_original = BytesOf(bwalk_address, 1);
+  const std::array<uint8_t, MAX_PATCH_BYTES> bwalk_original = BytesOf(bwalk_address, 1);
   if (!ApplyPatch(state.patches, b.anim_instance, bwalk_address, 1, bwalk_original, bwalk_original,
                   &patch_index)) {
     return fail_bind("bWalkOnly");
@@ -2883,7 +2940,7 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   }
   uint8_t* const target_weight_address =
       const_cast<uint8_t*>(move_start_ptr) + static_cast<std::size_t>(target_weight_prop.offset);
-  const std::array<uint8_t, 8> target_weight_original = BytesOf(target_weight_address, 4);
+  const std::array<uint8_t, MAX_PATCH_BYTES> target_weight_original = BytesOf(target_weight_address, 4);
   if (!ApplyPatch(state.patches, b.move_start_bs, target_weight_address, 4, target_weight_original,
                   target_weight_original, &patch_index)) {
     return fail_bind("TargetWeightInterpolationSpeedPerSec");
@@ -2977,6 +3034,15 @@ inline void ResetRuntimeState(Binding& b) {
   b.stop_scale = 1.f;
   b.last_root_motion_written = 1.f;
   b.last_turn_speed_written = GAME_TURN_SPEED;
+  b.release_dir_bytes = {};
+  b.last_input_dir = {};
+  b.release_dir_strength = 0.f;
+  b.release_dir_time = 0.0;
+  b.last_input_angle = 0.f;
+  b.has_release_dir = false;
+  b.prev_has_input = false;
+  b.release_turn_active = false;
+  b.release_turn_end = 0.0;
 }
 
 inline void RestoreDrivenOriginals() {
@@ -3003,6 +3069,7 @@ inline void RestoreDrivenOriginals() {
   ResetPatchToOriginal(state.patches, b.p_target_weight);
   ResetPatchToOriginal(state.patches, b.p_turn_speed);
   b.last_turn_speed_written = GAME_TURN_SPEED;
+  ResetPatchToOriginal(state.patches, b.p_release_dir);
   RestoreOwedCanBlend(b);
   ResetRuntimeState(b);
 }
@@ -3451,8 +3518,9 @@ inline bool RunBindingTick(Binding& b, double now) {
   }
 
   update_rates(desired_level);
-  const float angle =
-      std::fabs(ReadAt<float>(a, static_cast<std::size_t>(b.delta_angle_offset)));
+  const float raw_angle =
+      ReadAt<float>(a, static_cast<std::size_t>(b.delta_angle_offset));
+  const float angle = std::fabs(raw_angle);
   const bool walk_first = !fall && horizontal_speed < STANDING_SPEED;
 
   if (b.walk && stick == 0.f && horizontal_speed > 60.f && !fall) {
@@ -3630,6 +3698,65 @@ inline bool RunBindingTick(Binding& b, double now) {
     if (UpdatePatch(state.patches, b.p_turn_speed, FloatBytes(turn_speed))) {
       b.last_turn_speed_written = turn_speed;
     }
+  }
+
+  const std::array<uint8_t, MAX_PATCH_BYTES> zero_dir{};
+  if (has_movement_input) {
+    if (b.release_turn_active) {
+      if (UpdatePatch(state.patches, b.p_release_dir, zero_dir)) {
+        b.release_turn_active = false;
+      }
+    }
+    const uint8_t* const control_input_dir_address =
+        b.owner_component.ptr + static_cast<std::size_t>(b.control_input_dir_offset);
+    const float dir_x = ReadAt<float>(control_input_dir_address, 0u);
+    const float dir_y = ReadAt<float>(control_input_dir_address, 4u);
+    const float dir_z = ReadAt<float>(control_input_dir_address, 8u);
+    if (dir_x * dir_x + dir_y * dir_y + dir_z * dir_z > 0.01f) {
+      std::array<uint8_t, MAX_PATCH_BYTES> current_dir{};
+      ReadBytes(control_input_dir_address, current_dir.data(), 12);
+      b.last_input_dir = current_dir;
+      b.last_input_angle = raw_angle;
+      if (!b.has_release_dir || stick >= b.release_dir_strength
+          || now - b.release_dir_time > 0.1) {
+        b.release_dir_bytes = current_dir;
+        b.release_dir_strength = stick;
+        b.release_dir_time = now;
+        b.has_release_dir = true;
+      }
+    }
+    b.prev_has_input = true;
+  } else {
+    if (b.prev_has_input && !fall && onland_state != b.onland_flip_state
+        && b.has_release_dir) {
+      const float last_x = ReadAt<float>(b.last_input_dir.data(), 0u);
+      const float last_y = ReadAt<float>(b.last_input_dir.data(), 4u);
+      const float remembered_x = ReadAt<float>(b.release_dir_bytes.data(), 0u);
+      const float remembered_y = ReadAt<float>(b.release_dir_bytes.data(), 4u);
+      const float yaw_difference =
+          std::atan2(remembered_x * last_y - remembered_y * last_x,
+                     remembered_x * last_x + remembered_y * last_y)
+          * (180.f / 3.14159265358979323846f);
+      const float release_angle = std::fabs(
+          std::remainder(b.last_input_angle + yaw_difference, 360.f));
+      if (release_angle > 10.f) {
+        b.release_turn_end =
+            now
+            + std::min(0.6, std::log(static_cast<double>(release_angle) / 3.0)
+                                / static_cast<double>(GAME_TURN_SPEED));
+        if (UpdatePatch(state.patches, b.p_release_dir, b.release_dir_bytes)) {
+          b.release_turn_active = true;
+        }
+      }
+    }
+    if (b.release_turn_active
+        && (now >= b.release_turn_end || fall
+            || onland_state == b.onland_flip_state)) {
+      if (UpdatePatch(state.patches, b.p_release_dir, zero_dir)) {
+        b.release_turn_active = false;
+      }
+    }
+    b.prev_has_input = false;
   }
 
   b.prev_onland_state = onland_state;
