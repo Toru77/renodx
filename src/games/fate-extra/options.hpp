@@ -24,11 +24,21 @@ enum class InternalResolution : uint8_t {
   PERFORMANCE,
 };
 
+enum class LodDistance : uint8_t {
+  GAME,
+  HIGH,
+  VERY_HIGH,
+  EPIC,
+  ULTRA,
+  INSANE,
+};
+
 inline float upscaler = static_cast<float>(Upscaler::TAAU);
 inline float dlss_preset = 0.f;
 inline float internal_resolution = static_cast<float>(InternalResolution::GAME);
 inline float smooth_portraits = 1.f;
 inline float fade_outlines = 1.f;
+inline float lod_distance = static_cast<float>(LodDistance::GAME);
 inline float smooth_movement = 1.f;
 inline float left_stick_dead_zone = 10.f;
 inline float right_stick_dead_zone = 10.f;

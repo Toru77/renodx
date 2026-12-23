@@ -42,8 +42,8 @@ Proof tools in `E:\Falcom Engine Slop Fix\Tracy\update-check\`:
 - `check_change.sh <work name> <header.hpp>...` builds the scan test from the last commit plus the named working files, runs it on the current exe and on `shifted.exe` when present, and compares with the baselines using `compare.py`.
 - `refresh.sh [--force]` (shared build code in `scan_common.sh`) rebuilds both scan test programs from the committed code and regenerates the two live baselines; run it after a change to the addon's patterns or checks, otherwise `check_update.cmd` tests the old addon. It changes nothing if a build fails, a scan fails or an old installed feature is off, unless `--force` is given.
 - `mutate_test.py` takes every `proof` and `covered` entry of the audit files, changes one operand of the game instruction with Capstone, runs `scan_test` with `--patch` on the current exe and checks that a feature of that entry turns off with a reason in the log, with no crash and no silent off in the other features run. It stops with an error before the patched runs if a needed feature is already off without a patch.
-- `check_update.cmd [exe]` runs `check_update.py`. It uses `scan_test_release.exe --live-data` on the given exe, or the installed game by default, compares with `baseline_live_release.json` and prints 50 lines: one per release optimization plus six separate menu settings that live in another feature's header. Each line says `works`, `works, code moved`, `works, but one part is off: <reason>`, or `OFF: <reason>`. It also prints a summary and whether TimeDateStamp and SizeOfImage are the known build. Exit code 0 when no optimization or part is `OFF` (a `works, but one part is off` line still returns 0), 1 when any line is `OFF`, 2 on input or scan errors.
-- Last result (2026-12-22): 44 release / 53 Tracy features match on the current exe and on the shifted exe; 559 of 559 changed positions turned the right feature off in both builds.
+- `check_update.cmd [exe]` runs `check_update.py`. It uses `scan_test_release.exe --live-data` on the given exe, or the installed game by default, compares with `baseline_live_release.json` and prints 53 lines: one per release optimization plus seven separate menu settings that live in another feature's header. Each line says `works`, `works, code moved`, `works, but one part is off: <reason>`, or `OFF: <reason>`. It also prints a summary and whether TimeDateStamp and SizeOfImage are the known build. Exit code 0 when no optimization or part is `OFF` (a `works, but one part is off` line still returns 0), 1 when any line is `OFF`, 2 on input or scan errors.
+- Last result (2026-12-23): 46 release / 55 Tracy features match on the current exe and on the shifted exe; in the 2026-12-22 run, 559 of 559 changed positions turned the right feature off in both builds.
 - Smooth Character Movement, Left Stick Dead Zone and Right Stick Dead Zone add no exe pattern and no scan-test feature. They read the game's reflection data through `game_objects` and run on the game thread in the engine tick hook, so the update-check lists are unchanged.
 
 Still not covered:
@@ -2782,6 +2782,35 @@ All other tuning (thresholds, hand-over windows, phase mapping, blend times, sta
 - Limits: stairs, slopes, dash and other frame rates are not covered. If the story turns its walk-only mode on at the exact moment our own walk flag is already on, the two cannot be told apart. If the game changes any checked reflection name, type, value or structure size, that feature or the specific binding is turned off. The game creates new mapping copies when switching keyboard/controller, so the dead-zone scan rebuilds then. The tutorial or other external writes to the same animation values while controlled are protected by the original/ours byte check (writes stop for a value whose owner changed it away).
 - In Tracy builds: zone `Smooth movement`; plots `Movement stick`, `Movement level`, `Movement OnLand state`, `Movement walk flag`.
 - Code: `src/games/fate-extra/character_movement.hpp`; setting labels `Smooth Character Movement` (`SmoothCharacterMovement`), `Left Stick Dead Zone` (`LeftStickDeadZone`) and `Right Stick Dead Zone` (`RightStickDeadZone`) in section `Movement`; wiring in `game_tick.hpp`, `options.hpp` and `addon.cpp`; shared property lookup in `game_objects.hpp`.
+
+### LOD Distance
+
+`lod_distance.hpp` is a picture quality feature, not an optimization. It sets the engine's two Unreal console variables `r.StaticMeshLODDistanceScale` and `foliage.LODDistanceScale` to the presets of the Ultra+ mod. Lower static mesh values keep static mesh LODs detailed further away; higher foliage values keep foliage detailed further away. The default option `Game` writes nothing, so the value set by the game, Engine.ini or another mod is left alone.
+
+| Option (index) | `r.StaticMeshLODDistanceScale` | `foliage.LODDistanceScale` |
+| --- | --- | --- |
+| Game (0) | not touched | not touched |
+| High (1) | 0.5 | 2.0 |
+| Very High (2) | 0.5 | 2.5 |
+| Epic (3) | 0.25 | 3.0 |
+| Ultra (4) | 0.1 | 3.5 |
+| Insane (5) | 0.1 | 5.0 |
+
+Both are UE float console variables with the engine default 1.0 and no change callback. The value data is `float[2]` (game-thread and render-thread copies); different readers use different slots, so both slots are written and restored. Registration writes two neighbouring globals: the variable object pointer, then 8 bytes later its data pointer. The object holds the help text pointer at `+0x8`, its int32 length including the zero at `+0x10` and the value data at `+0x48`, so the data pointer equals the object pointer + `0x48`.
+
+**How it is found and proven**
+
+The unique pattern for each variable is searched once per process in the main module `.text` section. Static mesh match RVA `0x25E91AD`: `48 8B 05 ?? ?? ?? ?? F3 0F 10 0D ?? ?? ?? ?? F3 0F 59 C9 F3 0F 59 40 04`, data pointer global `0x60FBF18`. Foliage match RVA `0x36394E1`: `48 8B 05 ?? ?? ?? ?? F3 44 0F 10 68 04 48 8B 05 ?? ?? ?? ?? F3 44 0F 10 60 04`, data pointer global `0x6180CE8`. The data pointer global is resolved with `ResolveRelative(match + 3)`, then the data pointer is read from it and the object pointer from the 8 bytes before the global. A variable is accepted only if, in order: both pointers are non-null; the data pointer equals the object pointer + `0x48` (compared before reading through either pointer); the help text pointer is non-null and its length is long enough; the help text starts with `Scale factor for the distance used in computing discrete LOD for static meshes.` (more text follows) or `Scale factor for the distance used in computing LOD for foliage.`; and both floats are finite and within 0 to 100. Both variables are needed. If either fails, one warning names the variable and the reason and ends `LOD Distance unavailable.`, nothing is written and the setting stays hidden.
+
+**How values are applied and restored**
+
+On every game tick after the game's own tick, both slots of each variable are handled with `std::atomic_ref<float>` relaxed accesses. Per slot the addon keeps `applied`, `written` and `original`. With `Game` selected, an applied slot gets `original` back only if it still holds `written` (a compare-exchange), then `applied` is cleared; a slot that is not applied is not touched. With a preset selected, an applied slot still holding `written` is updated to the new preset and keeps `original`. Otherwise (first use or the value was changed by someone else), if the current value already equals the wanted value the slot is marked not applied and left alone; else `original` is set to the current value, the wanted value is written, `written` is set to it and `applied` is set. The option index is clamped to the table before use. There is no allocation, log line or string work per tick, and no Tracy messages. On destroy of our device the same restore as for `Game` runs, then `device` and `installed` are cleared; the proven pointers are kept for the next device. If the option is `Game` from the start, or when turning it back to `Game`, the game's values are never overwritten if someone else changed them in the meantime.
+
+**Verification and cost**
+
+In game, select a preset and compare distant static meshes and plants with `Game`; Ultra and Insane keep the most detail far away. Switch between presets and back to `Game`; a value changed by the game or another mod while a preset is active is not overwritten when returning to `Game`. With nothing failing, `ReShade.log` has no `lod_distance` warning; a failed proof logs one warning naming the variable and reason ending `LOD Distance unavailable.` and the setting stays hidden. The FPS cost was not measured; Ultra and Insane are expected to cost the most because they keep the most detailed meshes and foliage in view.
+
+- Code: `src/games/fate-extra/lod_distance.hpp`; setting label `LOD Distance`, key `LodDistance`, section `Level of Detail`; wiring in `game_tick.hpp`, `options.hpp` and `addon.cpp`.
 
 ## Correct Occlusion Depth
 

@@ -45,6 +45,7 @@
 #include "./light_interactions.hpp"
 #include "./lighting_textures.hpp"
 #include "./lighting_updates.hpp"
+#include "./lod_distance.hpp"
 #include "./material_copies.hpp"
 #include "./material_updates.hpp"
 #include "./memory_cleanup.hpp"
@@ -208,6 +209,21 @@ renodx::utils::settings::Settings settings = {
         .format = "%d%%",
         .is_visible = []() {
           return fate_extra::game_objects::state.initialized
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "LodDistance",
+        .binding = &options::lod_distance,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "LOD Distance",
+        .section = "Level of Detail",
+        .tooltip = "Keeps detailed models and plants visible further away. Game leaves the game's own setting unchanged. Higher options cost more performance.",
+        .labels = {"Game", "High", "Very High", "Epic", "Ultra", "Insane"},
+        .is_visible = []() {
+          return fate_extra::lod_distance::state.installed
                  && fate_extra::game_tick::state.installed;
         },
     },
@@ -977,6 +993,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 #endif
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_files::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::texture_loading::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::lod_distance::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::outline_fade::OnInitDevice);
@@ -989,6 +1006,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_menus::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::early_files::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::texture_loading::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::lod_distance::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::create_resource_view>(fate_extra::buffer_updates::OnCreateResourceView);
       reshade::register_event<reshade::addon_event::init_resource_view>(fate_extra::buffer_updates::OnInitResourceView);
       reshade::register_event<reshade::addon_event::destroy_resource>(fate_extra::buffer_updates::OnDestroyResource);
@@ -1207,6 +1225,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::object_updates::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_files::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::texture_loading::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lod_distance::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::outline_fade::OnInitDevice);
@@ -1219,6 +1238,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_menus::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::early_files::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::texture_loading::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::lod_distance::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::letter_reuse::OnInitDevice);
 #ifdef FATE_EXTRA_TRACY

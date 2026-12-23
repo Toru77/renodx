@@ -17,6 +17,7 @@
 #include "./early_files.hpp"
 #include "./early_menus.hpp"
 #include "./game_objects.hpp"
+#include "./lod_distance.hpp"
 #include "./outline_fade.hpp"
 #include "./pattern_scan.hpp"
 #include "./texture_loading.hpp"
@@ -84,6 +85,7 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
   state.tick(engine_loop);
 #endif
   texture_loading::OnGameTick();
+  lod_distance::OnGameTick();
   ++state.tick_count;
   const double elapsed_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - start).count();
@@ -102,7 +104,7 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
   if (state.installed) return;
   if (!early_files::state.installed && !early_menus::state.installed && !texture_loading::state.installed
-      && !visible_characters::state.installed && !outline_fade::state.installed
+      && !lod_distance::state.installed && !visible_characters::state.installed && !outline_fade::state.installed
       && !character_movement::state.installed) {
     static bool warned = false;
     if (!warned) {
