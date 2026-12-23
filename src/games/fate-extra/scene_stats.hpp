@@ -37,6 +37,15 @@ using InitViewsPostVis = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, vo
 using InitViewsDynShadows = uintptr_t(__fastcall*)(
     void* a1, void* a2, void* a3, void* a4, void* a5);
 using InitViewsFinish = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
+using DynShadow1 = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
+using DynShadow2 = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4, void* a5);
+using DynShadow3 = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4, void* a5, void* a6, void* a7);
+using DynShadow4 = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
+using DynShadow5 = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
+using DynShadow6 = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
+using DynShadow7 = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
+using DynShadow8 = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
+using DynShadow9 = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
 
 struct State {
   UpdateRenderScene update_render_scene = nullptr;
@@ -51,6 +60,15 @@ struct State {
   InitViewsPostVis init_views_post_vis = nullptr;
   InitViewsDynShadows init_views_dyn_shadows = nullptr;
   InitViewsFinish init_views_finish = nullptr;
+  DynShadow1 dyn_shadow1 = nullptr;
+  DynShadow2 dyn_shadow2 = nullptr;
+  DynShadow3 dyn_shadow3 = nullptr;
+  DynShadow4 dyn_shadow4 = nullptr;
+  DynShadow5 dyn_shadow5 = nullptr;
+  DynShadow6 dyn_shadow6 = nullptr;
+  DynShadow7 dyn_shadow7 = nullptr;
+  DynShadow8 dyn_shadow8 = nullptr;
+  DynShadow9 dyn_shadow9 = nullptr;
   reshade::api::device* device = nullptr;
   bool installed = false;
 };
@@ -127,6 +145,60 @@ inline constexpr std::array<int, 48> INIT_VIEWS_FINISH_PATTERN = {
     0x48, 0x89, 0x6C, 0x24, 0x20, 0x56, 0x41, 0x56, 0x41, 0x57, 0xB8, 0xC0, 0xAA, 0x00, 0x00, 0xE8,
     -1,   -1,   -1,   -1,   0x48, 0x2B, 0xE0, 0x48, 0x8B, 0x05, -1,   -1,   -1,   -1,   0x48, 0x33,
     0xC4, 0x48, 0x89, 0x84, 0x24, 0xB0, 0xAA, 0x00, 0x00, 0xBA, 0x55, 0x01, 0x00, 0x00, 0x48, 0x8D,
+};
+
+inline constexpr std::array<int, 48> DYN_SHADOW1_PATTERN = {
+    0x40, 0x55, 0x56, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x70, 0xE7, 0xFF, 0xFF, 0xB8, 0x90, 0x19, 0x00,
+    0x00, 0xE8, -1,   -1,   -1,   -1,   0x48, 0x2B, 0xE0, 0x44, 0x0F, 0x29, 0xA4, 0x24, 0x00, 0x19,
+    0x00, 0x00, 0x48, 0x8B, 0x05, -1,   -1,   -1,   -1,   0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0xC0,
+};
+
+inline constexpr std::array<int, 48> DYN_SHADOW2_PATTERN = {
+    0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x49, 0x8D, 0xAB, 0x08, 0xFB,
+    0xFF, 0xFF, 0x48, 0x81, 0xEC, 0xD0, 0x05, 0x00, 0x00, 0x48, 0x8B, 0x05, -1,   -1,   -1,   -1,
+    0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x70, 0x04, 0x00, 0x00, 0x4C, 0x8B, 0xB5, 0x20, 0x05, 0x00,
+};
+
+inline constexpr std::array<int, 48> DYN_SHADOW3_PATTERN = {
+    0x48, 0x89, 0x74, 0x24, 0x20, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x4D,
+    0x8B, 0x70, 0x08, 0x49, 0x8B, 0xF0, 0x4C, 0x8B, 0xE2, 0x4C, 0x8B, 0xF9, 0x4D, 0x63, 0x56, 0x20,
+    0x45, 0x85, 0xD2, 0x74, 0x7D, 0x4C, 0x8B, 0x49, 0x08, 0x41, 0x8B, 0x81, 0x80, 0x26, 0x00, 0x00,
+};
+
+inline constexpr std::array<int, 48> DYN_SHADOW4_PATTERN = {
+    0x4C, 0x8B, 0xDC, 0x55, 0x41, 0x55, 0x49, 0x8D, 0xAB, 0xD8, 0xFD, 0xFF, 0xFF, 0x48, 0x81, 0xEC,
+    0x18, 0x03, 0x00, 0x00, 0x48, 0x8B, 0x05, -1,   -1,   -1,   -1,   0x48, 0x33, 0xC4, 0x48, 0x89,
+    0x85, 0x48, 0x01, 0x00, 0x00, 0x83, 0xB9, 0x38, 0x03, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0xE9, 0x48,
+};
+
+inline constexpr std::array<int, 48> DYN_SHADOW5_PATTERN = {
+    0x40, 0x55, 0x53, 0x41, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x70, 0x48, 0x8D, 0x99, 0x40,
+    0x24, 0x00, 0x00, 0xC7, 0x45, 0xB4, 0x01, 0x00, 0x00, 0x00, 0x44, 0x8B, 0x53, 0x28, 0x4C, 0x8D,
+    0x4B, 0x10, 0x33, 0xC9, 0x4C, 0x89, 0x4D, 0xB8, 0x45, 0x33, 0xFF, 0x89, 0x4D, 0xB0, 0x45, 0x33,
+};
+
+inline constexpr std::array<int, 48> DYN_SHADOW6_PATTERN = {
+    0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x56, 0x48, 0x8D, 0x6C, 0x24,
+    0x98, 0x48, 0x81, 0xEC, 0x68, 0x01, 0x00, 0x00, 0x48, 0x8B, 0xF1, 0x8B, 0x89, 0xF0, 0x03, 0x00,
+    0x00, 0xE8, -1,   -1,   -1,   -1,   0x33, 0xC9, 0x89, 0x44, 0x24, 0x50, 0x89, 0x8D, 0x98, 0x00,
+};
+
+inline constexpr std::array<int, 48> DYN_SHADOW7_PATTERN = {
+    0x4C, 0x8B, 0xDC, 0x55, 0x41, 0x55, 0x49, 0x8D, 0x6B, 0xC8, 0x48, 0x81, 0xEC, 0x28, 0x01, 0x00,
+    0x00, 0x48, 0x8B, 0x05, -1,   -1,   -1,   -1,   0x48, 0x33, 0xC4, 0x48, 0x89, 0x45, 0xF0, 0x48,
+    0x8B, 0x05, -1,   -1,   -1,   -1,   0x4C, 0x8B, 0xC2, 0x4C, 0x8B, 0xE9, 0x83, 0x78, 0x04, 0x00,
+};
+
+inline constexpr std::array<int, 48> DYN_SHADOW8_PATTERN = {
+    0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x48, 0x8D, 0x6C, 0x24, 0x90, 0x48, 0x81, 0xEC,
+    0x70, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05, -1,   -1,   -1,   -1,   0x48, 0x33, 0xC4, 0x48, 0x89,
+    0x45, 0x50, 0x83, 0x7A, 0x08, 0x00, 0x41, 0x0F, 0xB6, 0xF1, 0x44, 0x88, 0x4C, 0x24, 0x61, 0x4D,
+};
+
+inline constexpr std::array<int, 48> DYN_SHADOW9_PATTERN = {
+    0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0xB0,
+    0xFE, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0x50, 0x02, 0x00, 0x00, 0x48, 0x8B, 0x05, -1,   -1,   -1,
+    -1,   0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x38, 0x01, 0x00, 0x00, 0x4C, 0x8B, 0xF9, 0x48, 0x89,
 };
 
 inline void __fastcall HookUpdateRenderScene(uint8_t* scene, void* commands, bool async) {
@@ -241,6 +313,79 @@ inline uintptr_t __fastcall HookInitViewsFinish(void* a1, void* a2, void* a3, vo
   }
   ZoneScopedN("InitViews: Finish");
   return state.init_views_finish(a1, a2, a3, a4);
+}
+
+inline uintptr_t __fastcall HookDynShadow1(void* a1, void* a2, void* a3, void* a4) {
+  if (!TracyIsConnected) {
+    return state.dyn_shadow1(a1, a2, a3, a4);
+  }
+  ZoneScopedN("DynShadow: 1_2689850");
+  return state.dyn_shadow1(a1, a2, a3, a4);
+}
+
+inline uintptr_t __fastcall HookDynShadow2(void* a1, void* a2, void* a3, void* a4, void* a5) {
+  if (!TracyIsConnected) {
+    return state.dyn_shadow2(a1, a2, a3, a4, a5);
+  }
+  ZoneScopedN("DynShadow: 2_267fa50");
+  return state.dyn_shadow2(a1, a2, a3, a4, a5);
+}
+
+inline uintptr_t __fastcall HookDynShadow3(
+    void* a1, void* a2, void* a3, void* a4, void* a5, void* a6, void* a7) {
+  if (!TracyIsConnected) {
+    return state.dyn_shadow3(a1, a2, a3, a4, a5, a6, a7);
+  }
+  ZoneScopedN("DynShadow: 3_26977c0");
+  return state.dyn_shadow3(a1, a2, a3, a4, a5, a6, a7);
+}
+
+inline uintptr_t __fastcall HookDynShadow4(void* a1, void* a2, void* a3, void* a4) {
+  if (!TracyIsConnected) {
+    return state.dyn_shadow4(a1, a2, a3, a4);
+  }
+  ZoneScopedN("DynShadow: 4_2688020");
+  return state.dyn_shadow4(a1, a2, a3, a4);
+}
+
+inline uintptr_t __fastcall HookDynShadow5(void* a1, void* a2, void* a3, void* a4) {
+  if (!TracyIsConnected) {
+    return state.dyn_shadow5(a1, a2, a3, a4);
+  }
+  ZoneScopedN("DynShadow: 5_25c06e0");
+  return state.dyn_shadow5(a1, a2, a3, a4);
+}
+
+inline uintptr_t __fastcall HookDynShadow6(void* a1, void* a2, void* a3, void* a4) {
+  if (!TracyIsConnected) {
+    return state.dyn_shadow6(a1, a2, a3, a4);
+  }
+  ZoneScopedN("DynShadow: 6_2690ac0");
+  return state.dyn_shadow6(a1, a2, a3, a4);
+}
+
+inline uintptr_t __fastcall HookDynShadow7(void* a1, void* a2, void* a3, void* a4) {
+  if (!TracyIsConnected) {
+    return state.dyn_shadow7(a1, a2, a3, a4);
+  }
+  ZoneScopedN("DynShadow: 7_269e9c0");
+  return state.dyn_shadow7(a1, a2, a3, a4);
+}
+
+inline uintptr_t __fastcall HookDynShadow8(void* a1, void* a2, void* a3, void* a4) {
+  if (!TracyIsConnected) {
+    return state.dyn_shadow8(a1, a2, a3, a4);
+  }
+  ZoneScopedN("DynShadow: 8_268d010");
+  return state.dyn_shadow8(a1, a2, a3, a4);
+}
+
+inline uintptr_t __fastcall HookDynShadow9(void* a1, void* a2, void* a3, void* a4) {
+  if (!TracyIsConnected) {
+    return state.dyn_shadow9(a1, a2, a3, a4);
+  }
+  ZoneScopedN("DynShadow: 9_2682b00");
+  return state.dyn_shadow9(a1, a2, a3, a4);
 }
 
 inline void OnInitDevice(reshade::api::device* device) {
@@ -365,6 +510,78 @@ inline void OnInitDevice(reshade::api::device* device) {
     } else {
       state.init_views_finish = reinterpret_cast<InitViewsFinish>(const_cast<uint8_t*>(init_views_finish));
     }
+    const uint8_t* const dyn_shadow1 =
+        pattern_scan::FindUniquePattern(text.begin, text.size, DYN_SHADOW1_PATTERN);
+    if (dyn_shadow1 == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra scene_stats: dyn shadow 1 pattern not found; DynShadow: 1_2689850 zone unavailable.");
+    } else {
+      state.dyn_shadow1 = reinterpret_cast<DynShadow1>(const_cast<uint8_t*>(dyn_shadow1));
+    }
+    const uint8_t* const dyn_shadow2 =
+        pattern_scan::FindUniquePattern(text.begin, text.size, DYN_SHADOW2_PATTERN);
+    if (dyn_shadow2 == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra scene_stats: dyn shadow 2 pattern not found; DynShadow: 2_267fa50 zone unavailable.");
+    } else {
+      state.dyn_shadow2 = reinterpret_cast<DynShadow2>(const_cast<uint8_t*>(dyn_shadow2));
+    }
+    const uint8_t* const dyn_shadow3 =
+        pattern_scan::FindUniquePattern(text.begin, text.size, DYN_SHADOW3_PATTERN);
+    if (dyn_shadow3 == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra scene_stats: dyn shadow 3 pattern not found; DynShadow: 3_26977c0 zone unavailable.");
+    } else {
+      state.dyn_shadow3 = reinterpret_cast<DynShadow3>(const_cast<uint8_t*>(dyn_shadow3));
+    }
+    const uint8_t* const dyn_shadow4 =
+        pattern_scan::FindUniquePattern(text.begin, text.size, DYN_SHADOW4_PATTERN);
+    if (dyn_shadow4 == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra scene_stats: dyn shadow 4 pattern not found; DynShadow: 4_2688020 zone unavailable.");
+    } else {
+      state.dyn_shadow4 = reinterpret_cast<DynShadow4>(const_cast<uint8_t*>(dyn_shadow4));
+    }
+    const uint8_t* const dyn_shadow5 =
+        pattern_scan::FindUniquePattern(text.begin, text.size, DYN_SHADOW5_PATTERN);
+    if (dyn_shadow5 == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra scene_stats: dyn shadow 5 pattern not found; DynShadow: 5_25c06e0 zone unavailable.");
+    } else {
+      state.dyn_shadow5 = reinterpret_cast<DynShadow5>(const_cast<uint8_t*>(dyn_shadow5));
+    }
+    const uint8_t* const dyn_shadow6 =
+        pattern_scan::FindUniquePattern(text.begin, text.size, DYN_SHADOW6_PATTERN);
+    if (dyn_shadow6 == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra scene_stats: dyn shadow 6 pattern not found; DynShadow: 6_2690ac0 zone unavailable.");
+    } else {
+      state.dyn_shadow6 = reinterpret_cast<DynShadow6>(const_cast<uint8_t*>(dyn_shadow6));
+    }
+    const uint8_t* const dyn_shadow7 =
+        pattern_scan::FindUniquePattern(text.begin, text.size, DYN_SHADOW7_PATTERN);
+    if (dyn_shadow7 == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra scene_stats: dyn shadow 7 pattern not found; DynShadow: 7_269e9c0 zone unavailable.");
+    } else {
+      state.dyn_shadow7 = reinterpret_cast<DynShadow7>(const_cast<uint8_t*>(dyn_shadow7));
+    }
+    const uint8_t* const dyn_shadow8 =
+        pattern_scan::FindUniquePattern(text.begin, text.size, DYN_SHADOW8_PATTERN);
+    if (dyn_shadow8 == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra scene_stats: dyn shadow 8 pattern not found; DynShadow: 8_268d010 zone unavailable.");
+    } else {
+      state.dyn_shadow8 = reinterpret_cast<DynShadow8>(const_cast<uint8_t*>(dyn_shadow8));
+    }
+    const uint8_t* const dyn_shadow9 =
+        pattern_scan::FindUniquePattern(text.begin, text.size, DYN_SHADOW9_PATTERN);
+    if (dyn_shadow9 == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra scene_stats: dyn shadow 9 pattern not found; DynShadow: 9_2682b00 zone unavailable.");
+    } else {
+      state.dyn_shadow9 = reinterpret_cast<DynShadow9>(const_cast<uint8_t*>(dyn_shadow9));
+    }
   }
 
   std::vector<renodx::utils::detour::Function> hooks;
@@ -404,6 +621,33 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (state.init_views_finish != nullptr) {
     hooks.emplace_back(&state.init_views_finish, &HookInitViewsFinish);
   }
+  if (state.dyn_shadow1 != nullptr) {
+    hooks.emplace_back(&state.dyn_shadow1, &HookDynShadow1);
+  }
+  if (state.dyn_shadow2 != nullptr) {
+    hooks.emplace_back(&state.dyn_shadow2, &HookDynShadow2);
+  }
+  if (state.dyn_shadow3 != nullptr) {
+    hooks.emplace_back(&state.dyn_shadow3, &HookDynShadow3);
+  }
+  if (state.dyn_shadow4 != nullptr) {
+    hooks.emplace_back(&state.dyn_shadow4, &HookDynShadow4);
+  }
+  if (state.dyn_shadow5 != nullptr) {
+    hooks.emplace_back(&state.dyn_shadow5, &HookDynShadow5);
+  }
+  if (state.dyn_shadow6 != nullptr) {
+    hooks.emplace_back(&state.dyn_shadow6, &HookDynShadow6);
+  }
+  if (state.dyn_shadow7 != nullptr) {
+    hooks.emplace_back(&state.dyn_shadow7, &HookDynShadow7);
+  }
+  if (state.dyn_shadow8 != nullptr) {
+    hooks.emplace_back(&state.dyn_shadow8, &HookDynShadow8);
+  }
+  if (state.dyn_shadow9 != nullptr) {
+    hooks.emplace_back(&state.dyn_shadow9, &HookDynShadow9);
+  }
   if (hooks.empty()) return;
   state.device = device;
   try {
@@ -422,6 +666,15 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.init_views_post_vis = nullptr;
     state.init_views_dyn_shadows = nullptr;
     state.init_views_finish = nullptr;
+    state.dyn_shadow1 = nullptr;
+    state.dyn_shadow2 = nullptr;
+    state.dyn_shadow3 = nullptr;
+    state.dyn_shadow4 = nullptr;
+    state.dyn_shadow5 = nullptr;
+    state.dyn_shadow6 = nullptr;
+    state.dyn_shadow7 = nullptr;
+    state.dyn_shadow8 = nullptr;
+    state.dyn_shadow9 = nullptr;
     state.device = nullptr;
     renodx::utils::log::e("fate-extra scene_stats: hook installation failed: ", error.what());
   }
@@ -466,6 +719,33 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     }
     if (state.init_views_finish != nullptr) {
       hooks.emplace_back(&state.init_views_finish, &HookInitViewsFinish);
+    }
+    if (state.dyn_shadow1 != nullptr) {
+      hooks.emplace_back(&state.dyn_shadow1, &HookDynShadow1);
+    }
+    if (state.dyn_shadow2 != nullptr) {
+      hooks.emplace_back(&state.dyn_shadow2, &HookDynShadow2);
+    }
+    if (state.dyn_shadow3 != nullptr) {
+      hooks.emplace_back(&state.dyn_shadow3, &HookDynShadow3);
+    }
+    if (state.dyn_shadow4 != nullptr) {
+      hooks.emplace_back(&state.dyn_shadow4, &HookDynShadow4);
+    }
+    if (state.dyn_shadow5 != nullptr) {
+      hooks.emplace_back(&state.dyn_shadow5, &HookDynShadow5);
+    }
+    if (state.dyn_shadow6 != nullptr) {
+      hooks.emplace_back(&state.dyn_shadow6, &HookDynShadow6);
+    }
+    if (state.dyn_shadow7 != nullptr) {
+      hooks.emplace_back(&state.dyn_shadow7, &HookDynShadow7);
+    }
+    if (state.dyn_shadow8 != nullptr) {
+      hooks.emplace_back(&state.dyn_shadow8, &HookDynShadow8);
+    }
+    if (state.dyn_shadow9 != nullptr) {
+      hooks.emplace_back(&state.dyn_shadow9, &HookDynShadow9);
     }
     if (!hooks.empty()) {
       renodx::utils::detour::Uninstall(hooks);
