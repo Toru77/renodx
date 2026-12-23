@@ -24,6 +24,7 @@
 #include "./character_movement.hpp"
 #include "./character_shadows.hpp"
 #include "./check_reflections.hpp"
+#include "./chromatic_aberration.hpp"
 #include "./cutscene_state.hpp"
 #include "./delay_battle_start.hpp"
 #include "./descriptor_tracking.hpp"
@@ -74,6 +75,7 @@
 #include "./upload_pages.hpp"
 #include "./upload_pool.hpp"
 #include "./upscaling/upscaling.hpp"
+#include "./view_distance.hpp"
 #include "./visible_characters.hpp"
 #include "./frame_generation/inputs.hpp"
 #include "./frame_generation/dlssg.hpp"
@@ -222,9 +224,39 @@ renodx::utils::settings::Settings settings = {
         .label = "LOD Distance",
         .section = "Level of Detail",
         .tooltip = "Keeps detailed models and plants visible further away. Game leaves the game's own setting unchanged. Higher options cost more performance.",
-        .labels = {"Game", "High", "Very High", "Epic", "Ultra", "Insane"},
+        .labels = {"Game", "High", "Very High", "Epic"},
         .is_visible = []() {
           return fate_extra::lod_distance::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ViewDistance",
+        .binding = &options::view_distance,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "View Distance",
+        .section = "Level of Detail",
+        .tooltip = "How far away objects and plants are still drawn. Game leaves the game's own setting unchanged. Higher options cost more performance.",
+        .labels = {"Game", "x2", "x3"},
+        .is_visible = []() {
+          return fate_extra::view_distance::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ChromaticAberration",
+        .binding = &options::chromatic_aberration,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Chromatic Aberration",
+        .section = "Post Processing",
+        .tooltip = "Color fringes at the edges of the picture. On leaves the game's own setting unchanged; Off removes them.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::chromatic_aberration::state.installed
                  && fate_extra::game_tick::state.installed;
         },
     },
@@ -1131,6 +1163,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::texture_loading::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::engine_settings::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::lod_distance::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::view_distance::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::chromatic_aberration::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::outline_fade::OnInitDevice);
@@ -1145,6 +1179,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::texture_loading::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::engine_settings::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::lod_distance::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::view_distance::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::chromatic_aberration::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::create_resource_view>(fate_extra::buffer_updates::OnCreateResourceView);
       reshade::register_event<reshade::addon_event::init_resource_view>(fate_extra::buffer_updates::OnInitResourceView);
       reshade::register_event<reshade::addon_event::destroy_resource>(fate_extra::buffer_updates::OnDestroyResource);
@@ -1365,6 +1401,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::texture_loading::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::engine_settings::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lod_distance::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::view_distance::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::chromatic_aberration::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::outline_fade::OnInitDevice);
@@ -1379,6 +1417,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::texture_loading::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::engine_settings::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::lod_distance::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::view_distance::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::chromatic_aberration::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::letter_reuse::OnInitDevice);
 #ifdef FATE_EXTRA_TRACY

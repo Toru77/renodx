@@ -24,7 +24,7 @@ All RVAs in this document are offsets from the base of the current game executab
 - **Lifetime**: the scan runs once per process. Detour hooks are installed at `init_device` and removed at `destroy_device`. ReShade event handlers are registered at addon attach and unregistered at detach. Targets are kept across device recreation.
 - **Scope**: only files in `src/games/fate-extra/` are changed. Shared `src/utils` and `src/mods` code is not changed. The separate `renodx-ue-extended` addon is not changed, hooked or patched, and its behaviour must stay the same.
 - **Measurement**: profiling plots, zones, messages and frame pictures exist only in builds with `FATE_EXTRA_TRACY` defined. Release builds contain none of them. The Tracy build also records script functions, component and actor updates, the game tick, the camera, map parts and map switches, lighting rebuilds, render scene and distance field updates, parallel material value evaluation, GPU passes and per-frame draw, dispatch and copy counts, the capture environment and settings changes, a 480x272 SDR picture of each presented frame 8 frames later, memory cleanup phases, reasons, hold and process memory, cutscene start and end, character file lists at begin play and at the request, character steps and floor corrections, and value changes and skips made by the event scripts. Names, counts, positions, paths and pictures only; no game behaviour change.
-- **Logs**: logs report failures only, except the shader rule lines under Game updates and the one outline fade limit line when the limit in use changes. In Tracy builds, normal-operation lines for slow loading, early loaded files and textures, and the early-load limits are kept.
+- **Logs**: logs report failures only, except the shader rule lines under Game updates and the one outline fade limit line on the first use of the fade in the process. In Tracy builds, normal-operation lines for slow loading, early loaded files and textures, and the early-load limits are kept.
 
 ## Game updates
 
@@ -2724,7 +2724,7 @@ The two sky additions apply only while `sg.EffectsQuality` is 3 or higher. Below
 
 **How they are found and proven**
 
-`named_variable.hpp` finds and proves console variables by name for both Engine Settings and LOD Distance. Every console variable is registered once by a small static initializer. In all 51 cases (these 48, the two LOD variables and `sg.EffectsQuality`) there is exactly one `48 8D 15 <disp32>` (`lea rdx, name`) inside one of two shapes. Shape 1 has `C7 44 24 20 <flags32>` at `L-8` and the call `FF 50 <slot>` at `C = L+7`; its scan pattern is `C7 44 24 20 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? FF 50 ??`, with `L = match + 8`. Shape 2 has `C7 44 24 20 <flags32>` at `L+7` and the call at `C = L+15`; its scan pattern is `48 8D 15 ?? ?? ?? ?? C7 44 24 20 ?? ?? ?? ?? FF 50 ??`, with `L = match`. Both patterns are searched once per process in the main module `.text` section, once per shape for the whole name list, with a collecting accept callback that returns false. The name is the zero-terminated UTF-16 string at the `lea` target; it is compared as a whole including the zero, after checking that it lies inside the module.
+`named_variable.hpp` finds and proves console variables by name for Engine Settings, LOD Distance, View Distance and Chromatic Aberration. Every console variable is registered once by a small static initializer. In all 53 cases (these 48, the two LOD variables, `r.ViewDistanceScale`, `r.SceneColorFringeQuality` and `sg.EffectsQuality`) there is exactly one `48 8D 15 <disp32>` (`lea rdx, name`) inside one of two shapes. Shape 1 has `C7 44 24 20 <flags32>` at `L-8` and the call `FF 50 <slot>` at `C = L+7`; its scan pattern is `C7 44 24 20 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? FF 50 ??`, with `L = match + 8`. Shape 2 has `C7 44 24 20 <flags32>` at `L+7` and the call at `C = L+15`; its scan pattern is `48 8D 15 ?? ?? ?? ?? C7 44 24 20 ?? ?? ?? ?? FF 50 ??`, with `L = match`. Both patterns are searched once per process in the main module `.text` section, once per shape for the whole name list, with a collecting accept callback that returns false. The name is the zero-terminated UTF-16 string at the `lea` target; it is compared as a whole including the zero by the shared name comparison after checking that it lies inside the module.
 
 `sg.EffectsQuality` is looked up in the same scan and kept separately; it is not one of the 48 settings and is never applied or restored. It is an int variable with the same registration shape at `L` = `0x8181C4` and is only read there. Changing `r.SceneColorFormat` at run time is safe: the scene render target allocation at `0x252EFC0` reads it for every view family (`0x252F109`), compares it with the format in use (`0x252F387`, object `+0x1DC`), and on a difference stores it and rebuilds all scene textures (`0x252F46E`); the only other reader is the high resolution screenshot code (`0x3A21817`).
 
@@ -2836,7 +2836,7 @@ Dynamic material instances whose parent material instance holds all six names (t
 
 - What it relies on: byte patterns for the limit site, `SetCullDistance`, the collection scalar setter, the world collection lookup, the material scalar setter and its by-info setter. `ByteCheck` lists prove the draw distance, world and scalar array fields. The `OverrideMaterials` offset is found by name from `MeshComponent` and checked against `LDMaxDrawDistance` at `0x2B0` from `PrimitiveComponent`; if that check fails, only the per-material part is off. The camera location at `+0x1DF0` and component bounds origin at `+0x100` come from Build Only Last Text and Update Visible Characters First, whose checks prove those offsets; `camera_manager` is only set after the bounds check passed, and the per-material distance check also requires Update Visible Characters First installed.
 - After a game update: a missing pattern or failed field check logs one warning naming Fade Character Outlines and turns the feature, or only the per-material part, off; the game runs unmodified. No real game update was tested.
-- Limits: a cutscene camera cut still changes outlines at once; for one frame after a cut the side chosen for a character with its own values comes from the previous camera. One shared curve per level uses the most common limit, so a character whose limit differs from the shared one still pops at its own limit when it uses the shared values. If no outline is alive, the view distance scale is not finite, or the shared limit is outside 1..1000 m, the shared collection keeps its originals. A single log line reports the shared limit when the fade is in use and that limit changes.
+- Limits: a cutscene camera cut still changes outlines at once; for one frame after a cut the side chosen for a character with its own values comes from the previous camera. One shared curve per level uses the most common limit, so a character whose limit differs from the shared one still pops at its own limit when it uses the shared values. If no outline is alive, the view distance scale is not finite, or the shared limit is outside 1..1000 m, the shared collection keeps its originals. A single log line reports the shared limit once per process, on the first use of the fade.
 - Code: `src/games/fate-extra/outline_fade.hpp` and `src/games/fate-extra/outline_fade_curve.hpp`; setting label `Fade Character Outlines`, key `FadeCharacterOutlines`.
 
 ### Smooth Character Movement
@@ -2884,8 +2884,6 @@ All other tuning (thresholds, hand-over windows, phase mapping, blend times, sta
 | High (1) | 0.5 | 2.0 |
 | Very High (2) | 0.5 | 2.5 |
 | Epic (3) | 0.25 | 3.0 |
-| Ultra (4) | 0.1 | 3.5 |
-| Insane (5) | 0.1 | 5.0 |
 
 Both are UE float console variables with the engine default 1.0 and no change callback. The value data is `float[2]` (game-thread and render-thread copies); different readers use different slots, so both slots are written and restored. Registration writes two neighbouring globals: the variable object pointer, then 8 bytes later its data pointer. The object's value data is at `+0x48`, so the data pointer equals the object pointer + `0x48`.
 
@@ -2899,9 +2897,55 @@ On every game tick after the game's own tick, both slots of each variable use th
 
 **Verification and cost**
 
-In game, select a preset and compare distant static meshes and plants with `Game`; Ultra and Insane keep the most detail far away. Switch between presets and back to `Game`; a value changed by the game or another mod while a preset is active is not overwritten when returning to `Game`. With nothing failing, `ReShade.log` has no `lod_distance` warning; a failed proof logs one warning naming the variable and reason ending `LOD Distance unavailable.` and the setting stays hidden. The FPS cost was not measured; Ultra and Insane are expected to cost the most because they keep the most detailed meshes and foliage in view.
+In game, select a preset and compare distant static meshes and plants with `Game`; Epic keeps the most detail far away. Switch between presets and back to `Game`; a value changed by the game or another mod while a preset is active is not overwritten when returning to `Game`. With nothing failing, `ReShade.log` has no `lod_distance` warning; a failed proof logs one warning naming the variable and reason ending `LOD Distance unavailable.` and the setting stays hidden. The FPS cost was not measured; Epic is expected to cost the most because it keeps the most detailed meshes and foliage in view.
 
 - Code: `src/games/fate-extra/lod_distance.hpp` (variable lookup and apply/restore shared in `named_variable.hpp`); setting label `LOD Distance`, key `LodDistance`, section `Level of Detail`; wiring in `game_tick.hpp`, `options.hpp` and `addon.cpp`.
+
+### View Distance
+
+`view_distance.hpp` is a picture quality feature, not an optimization. It multiplies the engine's Unreal console variable `r.ViewDistanceScale` by 2 or 3 so objects and plants are drawn further away. The default option `Game` writes nothing, so the value set by the game, Engine.ini or another mod is left alone. It uses the shared lookup and apply/restore code in `named_variable.hpp`, the same code Engine Settings uses. Not tried in game yet.
+
+| Option (index) | `r.ViewDistanceScale` |
+| --- | --- |
+| Game (0) | not touched |
+| x2 (1) | game value × 2 |
+| x3 (2) | game value × 3 |
+
+`r.ViewDistanceScale` is a UE float console variable with the engine default 1.0 and two value slots (game-thread and render-thread copies), so both slots are written and restored. Nothing draws from it directly. One engine function with no arguments and no return value, called on the game thread only, reads it, copies it into a cached struct every draw-distance check uses, does nothing when the values are unchanged, and flushes the render thread once when they change.
+
+**How it is found and proven**
+
+The variable is found by `named_variable::Scan` with one FLOAT request, with the same registration, pointer and plausibility checks described under Engine Settings. That engine function is the only one that looks up all three names `r.ViewDistanceScale`, `r.ViewDistanceScale.SecondaryScale` and `r.ViewDistanceScale.ApplySecondaryScale`; each lookup is `48 8D 15 <rel32 to UTF-16 name> 41 B0 01` (`lea rdx, name; mov r8b, 1`), followed later by the lookup call. `r.ViewDistanceScale` has one other `lea rdx` use with different bytes after it, which the pattern does not match. The main module `.text` section is scanned for the 10-byte lookup pattern with the displacement wildcard; each hit's name is resolved with `pattern_scan::ResolveRelative` inside the main module and compared exactly including its terminating zero with the shared comparison in `named_variable.hpp`. The hit is turned into a function start with `RtlLookupFunctionEntry`, following chained unwind info to the primary entry. Exactly one lookup per name, and the same function start for all three, is required. Any failure logs one warning `fate-extra view_distance: <what>: <reason>; View Distance unavailable.`, nothing is written and the setting stays hidden.
+
+**How values are applied and restored**
+
+On every game tick after the game's own tick, both slots use the shared per-value rules in `named_variable.hpp` with `std::atomic_ref<uint32_t>` relaxed accesses. With `Game` selected, an applied slot gets `original` back only if it still holds `written`, then `applied` is cleared. With x2 or x3 selected, the game's own value is `original` while the slot is applied and still holds `written`; otherwise it is the value the slot holds now (the game or another mod changed it, so it is the new base). The wanted value is that base times 2 or 3, never an already multiplied value, and is written with the same `Apply` rules as LOD Distance. The engine function is called once at the end of the tick only when a slot was really written or restored in that tick, or a refresh is still owed; it is never called on ticks with no change. There is no allocation, log line or string work per tick, and no Tracy messages. On destroy of our device the slots are restored with the same restore as for `Game`, but the engine function is not called there (it flushes the render thread; wrong thread and moment); a refresh is owed and made at the next game tick once installed again. The proven variable and function are kept for the next device. If the option is `Game` from the start, or when turning it back to `Game`, the game's values are never overwritten if someone else changed them in the meantime.
+
+**Verification and cost**
+
+Not tried in game yet. In game, select x2 or x3 and compare distant objects and plants with `Game`; switch between x2, x3 and back to `Game`. A value changed by the game or another mod while a preset is active becomes the new base and is not multiplied again; returning to `Game` leaves a newer value changed by someone else alone. With nothing failing, `ReShade.log` has no `view_distance` warning; a failed proof logs one warning naming what failed and the reason ending `View Distance unavailable.` and the setting stays hidden. The FPS cost was not measured; x3 is expected to cost more than x2 and `Game`. Switching View Distance can cause one short hitch because the engine function flushes the render thread once when the value changes.
+
+- Code: `src/games/fate-extra/view_distance.hpp` (variable lookup, apply/restore and name comparison shared in `named_variable.hpp`); setting label `View Distance`, key `ViewDistance`, section `Level of Detail`; wiring in `game_tick.hpp`, `options.hpp` and `addon.cpp`.
+
+### Chromatic Aberration
+
+`chromatic_aberration.hpp` is a picture quality feature, not an optimization. It leaves the engine's Unreal console variable `r.SceneColorFringeQuality` alone when On, or writes 0 when Off to remove the color fringes at the edges of the picture. The default option On leaves the game's own setting unchanged. It uses the shared lookup and apply/restore code in `named_variable.hpp`, the same code Engine Settings uses. Not tried in game yet.
+
+`r.SceneColorFringeQuality` is a UE integer console variable. The engine reads it every frame when it finishes the camera's picture settings and sets the fringe strength to 0 when it is 0 or less.
+
+**How it is found and proven**
+
+The variable is found by `named_variable::Scan` with one INTEGER request, with the same registration, pointer and plausibility checks described under Engine Settings. A failed lookup logs one warning `fate-extra chromatic_aberration: r.SceneColorFringeQuality: <reason>; Chromatic Aberration unavailable.`, nothing is written and the setting stays hidden.
+
+**How values are applied and restored**
+
+On every game tick, with the option Off, `Apply` writes 0 to every slot; with On, `Restore` returns an applied slot to the game's original value. No refresh call is needed because the engine reads the variable every frame. On destroy of our device the slots are restored as in LOD Distance. If the option is On from the start, or when turned back to On, the game's value is never overwritten if someone else changed it in the meantime.
+
+**Verification and cost**
+
+Not tried in game yet. In game, turn Chromatic Aberration Off and compare the edges of the picture with On; with Off the fringes disappear and `r.SceneColorFringeQuality` is 0, and with On the game's value returns. With nothing failing, `ReShade.log` has no `chromatic_aberration` warning; a failed proof logs one warning naming the variable and reason ending `Chromatic Aberration unavailable.` and the setting stays hidden. With it Off the engine may use another version of its final color shader, so check HDR with UE Extended. The FPS cost was not measured and is expected to be negligible.
+
+- Code: `src/games/fate-extra/chromatic_aberration.hpp`; setting label `Chromatic Aberration`, key `ChromaticAberration`, section `Post Processing`; wiring in `game_tick.hpp`, `options.hpp` and `addon.cpp`.
 
 ## Correct Occlusion Depth
 

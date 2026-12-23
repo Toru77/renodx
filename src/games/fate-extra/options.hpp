@@ -29,8 +29,12 @@ enum class LodDistance : uint8_t {
   HIGH,
   VERY_HIGH,
   EPIC,
-  ULTRA,
-  INSANE,
+};
+
+enum class ViewDistance : uint8_t {
+  GAME,
+  X2,
+  X3,
 };
 
 inline float upscaler = static_cast<float>(Upscaler::TAAU);
@@ -39,6 +43,8 @@ inline float internal_resolution = static_cast<float>(InternalResolution::GAME);
 inline float smooth_portraits = 1.f;
 inline float fade_outlines = 1.f;
 inline float lod_distance = static_cast<float>(LodDistance::GAME);
+inline float view_distance = static_cast<float>(ViewDistance::GAME);
+inline float chromatic_aberration = 1.f;
 inline float smooth_movement = 1.f;
 inline float left_stick_dead_zone = 10.f;
 inline float right_stick_dead_zone = 10.f;

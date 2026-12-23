@@ -24,13 +24,11 @@ inline State state;
 inline constexpr std::size_t STATIC_MESH = 0u;
 inline constexpr std::size_t FOLIAGE = 1u;
 
-inline constexpr std::array<std::array<float, 2>, 6> VALUES = {{
+inline constexpr std::array<std::array<float, 2>, 4> VALUES = {{
     {0.f, 0.f},
     {0.5f, 2.f},
     {0.5f, 2.5f},
     {0.25f, 3.f},
-    {0.1f, 3.5f},
-    {0.1f, 5.f},
 }};
 
 inline void OnInitDevice(reshade::api::device* device) {

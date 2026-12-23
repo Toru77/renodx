@@ -155,7 +155,7 @@ struct State {
   uint32_t cutscene_ticks = 0u;
   bool warned_values = false;
   bool warned_camera = false;
-  float last_logged_limit = 0.f;
+  bool logged_limit = false;
   uint64_t pass_serial = 0u;
   std::array<ChangedInstance, MAX_CHANGED_INSTANCES> changed = {};
   std::size_t changed_count = 0u;
@@ -786,8 +786,8 @@ inline void OnGameTick() {
     }
   }
 
-  if (fade_in_use && limit != state.last_logged_limit) {
-    state.last_logged_limit = limit;
+  if (fade_in_use && !state.logged_limit) {
+    state.logged_limit = true;
     renodx::utils::log::i(std::format(
         "fate-extra outline_fade: outlines end at {:.1f} m; fade starts at {:.1f} m.", limit,
         0.7f * limit));
@@ -922,7 +922,6 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   state.cutscene_ticks = 0u;
   state.warned_values = false;
   state.warned_camera = false;
-  state.last_logged_limit = 0.f;
   state.pass_serial = 0u;
   state.changed = {};
   state.changed_count = 0u;

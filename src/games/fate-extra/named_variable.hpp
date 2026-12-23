@@ -65,6 +65,28 @@ inline const uint8_t* GetMainModuleEnd() {
 
 }  // namespace internal
 
+// Returns true when the zero-terminated UTF-16 name at name equals expected including the zero,
+// reading only within the main module image ending at image_end.
+inline bool MatchesName(const uint8_t* name, const char* expected, const uint8_t* image_end) {
+  if (name == nullptr || expected == nullptr || image_end == nullptr) return false;
+  const uintptr_t name_address = reinterpret_cast<uintptr_t>(name);
+  const uintptr_t image_end_address = reinterpret_cast<uintptr_t>(image_end);
+  if (name_address >= image_end_address) return false;
+  const auto* const name_units = reinterpret_cast<const wchar_t*>(name);
+  for (std::size_t unit_index = 0u;; ++unit_index) {
+    const uintptr_t unit_address = name_address + unit_index * sizeof(wchar_t);
+    if (unit_address > image_end_address
+        || image_end_address - unit_address < sizeof(wchar_t)) {
+      return false;
+    }
+    const wchar_t unit = name_units[unit_index];
+    const wchar_t wanted =
+        static_cast<wchar_t>(static_cast<unsigned char>(expected[unit_index]));
+    if (unit != wanted) return false;
+    if (unit == L'\0') return true;
+  }
+}
+
 // Writes each name's unique registration instruction address L into lea_addresses, or nullptr when the
 // name is missing or has more than one registration. Only the registration instructions and name strings
 // are read; run-time pointer globals are not read. Returns nullptr on success or a short reason.
@@ -78,34 +100,11 @@ inline const char* FindRegistrations(
   }
   const uint8_t* const image_end = internal::GetMainModuleEnd();
   if (image_end == nullptr) return "main module is unavailable";
-  const uintptr_t image_end_address = reinterpret_cast<uintptr_t>(image_end);
   std::vector<uint8_t> match_counts(requests.size(), 0u);
   const auto collect = [&](const uint8_t* const lea) {
     const uint8_t* const name = pattern_scan::ResolveRelative(lea + 3);
-    if (name == nullptr) return;
-    const uintptr_t name_address = reinterpret_cast<uintptr_t>(name);
-    if (name_address >= image_end_address) return;
-    const auto* const name_units = reinterpret_cast<const wchar_t*>(name);
     for (std::size_t request_index = 0u; request_index < requests.size(); ++request_index) {
-      const char* const expected = requests[request_index].name;
-      if (expected == nullptr) continue;
-      bool equal = false;
-      for (std::size_t unit_index = 0u;; ++unit_index) {
-        const uintptr_t unit_address = name_address + unit_index * sizeof(wchar_t);
-        if (unit_address > image_end_address
-            || image_end_address - unit_address < sizeof(wchar_t)) {
-          break;
-        }
-        const wchar_t unit = name_units[unit_index];
-        const wchar_t wanted =
-            static_cast<wchar_t>(static_cast<unsigned char>(expected[unit_index]));
-        if (unit != wanted) break;
-        if (unit == L'\0') {
-          equal = true;
-          break;
-        }
-      }
-      if (!equal) continue;
+      if (!MatchesName(name, requests[request_index].name, image_end)) continue;
       ++match_counts[request_index];
       lea_addresses[request_index] = (match_counts[request_index] == 1u ? lea : nullptr);
     }
@@ -148,12 +147,15 @@ inline bool Apply(Value& value, uint32_t wanted, uint32_t* previous) {
   return true;
 }
 
-inline void Restore(Value& value) {
-  if (!value.applied || value.address == nullptr) return;
+// Restores the original value when the slot still holds written. Returns true when it stored it.
+inline bool Restore(Value& value) {
+  if (!value.applied || value.address == nullptr) return false;
   std::atomic_ref<uint32_t> current(*value.address);
   uint32_t expected = value.written;
-  current.compare_exchange_strong(expected, value.original, std::memory_order_relaxed);
+  const bool restored =
+      current.compare_exchange_strong(expected, value.original, std::memory_order_relaxed);
   value.applied = false;
+  return restored;
 }
 
 // Finds and proves each requested variable. Every check runs before any result is accepted.
