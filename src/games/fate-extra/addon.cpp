@@ -76,6 +76,7 @@
 #include "./streamline.hpp"
 #include "./texture_loading.hpp"
 #include "./texture_unpacking.hpp"
+#include "./turbo_battle.hpp"
 #include "./upload_pages.hpp"
 #include "./upload_pool.hpp"
 #include "./upscaling/upscaling.hpp"
@@ -329,6 +330,83 @@ renodx::utils::settings::Settings settings = {
           return fate_extra::raw_mouse::state.installed
                  && fate_extra::game_tick::state.installed
                  && options::raw_mouse != 0.f;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "TurboBattle",
+        .binding = &options::turbo_battle,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Turbo Battle",
+        .section = "Battle",
+        .tooltip = "Speeds up battles with Battle Speed and Enemy Turn Speed. Music, voices and sound effects keep their normal speed; voice lines can be cut off.",
+        .labels = {"Off", "On"},
+        .is_visible = []() {
+          return fate_extra::turbo_battle::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "BattleSpeed",
+        .binding = &options::battle_speed,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 4.f,
+        .can_reset = true,
+        .label = "Battle Speed",
+        .section = "Battle",
+        .tooltip = "Speed of the battle outside enemy turns. 1x speeds up only enemy turns.",
+        .labels = {"1x", "1.25x", "1.5x", "1.75x", "2x", "2.25x", "2.5x", "2.75x", "3x"},
+        .is_visible = []() {
+          return fate_extra::turbo_battle::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "EnemyTurnSpeed",
+        .binding = &options::enemy_turn_speed,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 4.f,
+        .can_reset = true,
+        .label = "Enemy Turn Speed",
+        .section = "Battle",
+        .tooltip = "Speed while enemies act.",
+        .labels = {"1x", "1.25x", "1.5x", "1.75x", "2x", "2.25x", "2.5x", "2.75x", "3x"},
+        .is_visible = []() {
+          return fate_extra::turbo_battle::state.installed
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "TurboKey",
+        .binding = &options::turbo_key,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Turbo Key",
+        .section = "Battle",
+        .tooltip = "Press in battle to turn Turbo Battle on or off. V also skips attack scenes.",
+        .labels = {"Off", "Caps Lock", "Tab", "V"},
+        .is_visible = []() {
+          return fate_extra::turbo_battle::state.installed
+                 && fate_extra::game_tick::state.installed
+                 && fate_extra::turbo_battle::state.is_pressed != nullptr;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "TurboButton",
+        .binding = &options::turbo_button,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Turbo Button",
+        .section = "Battle",
+        .tooltip = "Press on the gamepad in battle to turn Turbo Battle on or off. Start also skips attack scenes.",
+        .labels = {"Off", "Select", "Start"},
+        .is_visible = []() {
+          return fate_extra::turbo_battle::state.installed
+                 && fate_extra::game_tick::state.installed
+                 && fate_extra::turbo_battle::state.is_pressed != nullptr;
         },
     },
     new renodx::utils::settings::Setting{
@@ -1272,7 +1350,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::outline_fade::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::film_grain::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::character_movement::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::turbo_battle::OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::raw_mouse::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::turbo_battle::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::game_tick::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::character_movement::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::film_grain::OnDestroyDevice);
@@ -1522,7 +1602,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::outline_fade::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::film_grain::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::character_movement::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::turbo_battle::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::raw_mouse::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::turbo_battle::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::game_tick::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::character_movement::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::film_grain::OnDestroyDevice);

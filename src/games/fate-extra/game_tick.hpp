@@ -26,6 +26,7 @@
 #include "./pattern_scan.hpp"
 #include "./raw_mouse.hpp"
 #include "./texture_loading.hpp"
+#include "./turbo_battle.hpp"
 #include "./view_distance.hpp"
 #include "./visible_characters.hpp"
 #ifdef FATE_EXTRA_TRACY
@@ -67,6 +68,7 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
   cutscene_state::OnGameTick();
   outline_fade::OnGameTick();
   character_movement::OnGameTick();
+  turbo_battle::OnGameTick();
   raw_mouse::OnGameTick();
   const auto start = std::chrono::steady_clock::now();
 #ifdef FATE_EXTRA_TRACY
@@ -119,7 +121,8 @@ inline void OnInitDevice(reshade::api::device* device) {
       && !view_distance::state.installed && !custom_fov::state.installed
       && !chromatic_aberration::state.installed && !film_grain::state.installed
       && !visible_characters::state.installed && !outline_fade::state.installed
-      && !character_movement::state.installed && !raw_mouse::state.installed) {
+      && !character_movement::state.installed && !raw_mouse::state.installed
+      && !turbo_battle::state.installed) {
     static bool warned = false;
     if (!warned) {
       warned = true;

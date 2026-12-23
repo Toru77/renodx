@@ -45,6 +45,19 @@ enum class WalkKey : uint8_t {
   X,
 };
 
+enum class TurboKey : uint8_t {
+  OFF,
+  CAPS_LOCK,
+  TAB,
+  V,
+};
+
+enum class TurboButton : uint8_t {
+  OFF,
+  SELECT,
+  START,
+};
+
 inline float upscaler = static_cast<float>(Upscaler::TAAU);
 inline float dlss_preset = 0.f;
 inline float internal_resolution = static_cast<float>(InternalResolution::GAME);
@@ -56,6 +69,11 @@ inline float custom_fov = 0.f;
 inline float camera_fov = 70.f;
 inline float raw_mouse = 1.f;
 inline float mouse_sensitivity = 100.f;
+inline float turbo_battle = 0.f;
+inline float battle_speed = 4.f;
+inline float enemy_turn_speed = 4.f;
+inline float turbo_key = static_cast<float>(TurboKey::OFF);
+inline float turbo_button = static_cast<float>(TurboButton::OFF);
 inline float chromatic_aberration = 1.f;
 inline float film_grain = 1.f;
 inline float smooth_movement = 1.f;
