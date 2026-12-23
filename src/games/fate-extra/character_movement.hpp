@@ -3901,8 +3901,7 @@ inline bool RunBindingTick(Binding& b, double now) {
   if (!(run_weight > 0.f)) {
     b.arm_strength = 0.f;
   } else if (onland_state == b.onland_run_state && !b.walk && !fall && !b.run_stop
-             && v > LIGHT_STICK && v <= 0.9f
-             && std::fabs(level_of(v) - desired_level) < 0.2f) {
+             && v > LIGHT_STICK && v <= 0.9f) {
     b.arm_strength = std::min(1.f, b.arm_strength + static_cast<float>(arm_dt) * 3.f);
   } else if (!(v <= LIGHT_STICK || b.run_stop || fall)) {
     b.arm_strength = std::max(0.f, b.arm_strength - static_cast<float>(arm_dt) * 3.f);

@@ -286,6 +286,7 @@ inline void __fastcall HookGetAnimationPose(
   }
   float walk_weight = 0.f;
   float run_weight = 0.f;
+  float total_weight = 0.f;
   for (int32_t i = 0; i < count; ++i) {
     const BlendSampleData& sample = samples->data[i];
     if (sample.sample_index < 0 || sample.sample_index >= role_count) {
@@ -294,23 +295,24 @@ inline void __fastcall HookGetAnimationPose(
     }
     const SampleRole role = state.roles[static_cast<std::size_t>(sample.sample_index)];
     const float weight = sample.total_weight;
+    total_weight += weight;
     if (role == SampleRole::WALK) {
       walk_weight += weight;
     } else if (role == SampleRole::RUN) {
       run_weight += weight;
-    } else if (weight > 0.001f) {
-      call_original();
-      return;
     }
   }
   if (!(walk_weight >= 0.001f) || !(run_weight >= 0.001f)) {
     call_original();
     return;
   }
-  const float total_weight = walk_weight + run_weight;
-  const float w = run_weight / total_weight;
-  const float fade = 1.f - std::clamp((w - 0.4f) / 0.5f, 0.f, 1.f);
+  const float walk_share = walk_weight / total_weight;
+  const float fade = std::clamp((walk_share - 0.1f) / 0.5f, 0.f, 1.f);
   const float cut = strength * state.arm_calm * fade;
+  if (!(cut > 0.f)) {
+    call_original();
+    return;
+  }
   std::array<BlendSampleData, MAX_ACTIVE_SAMPLES> local_samples{};
   std::array<float, MAX_ACTIVE_SAMPLES> arm_weights{};
   for (int32_t i = 0; i < count; ++i) {
