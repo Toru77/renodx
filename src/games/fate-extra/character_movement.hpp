@@ -76,6 +76,7 @@ struct Names {
   uint64_t anim_node_state_machine = 0u;
   uint64_t anim_node_sequence_player = 0u;
   uint64_t anim_node_blend_space_player = 0u;
+  uint64_t anim_node_rotation_offset_blend_space = 0u;
   uint64_t anim_node_blend_list_by_bool = 0u;
   uint64_t baked_animation_state_machine = 0u;
   uint64_t baked_animation_state = 0u;
@@ -124,7 +125,7 @@ struct Names {
   uint64_t blend_pose = 0u;
   uint64_t blend_time = 0u;
   uint64_t sequence = 0u;
-  uint64_t blend_space = 0u;
+  uint64_t base_pose = 0u;
   uint64_t start_position = 0u;
   uint64_t group_name = 0u;
   uint64_t move_loop_bs = 0u;
@@ -342,7 +343,6 @@ struct Binding {
   int32_t walk_loop_state = -1;
   int32_t walk_end_state = -1;
   int32_t sequence_property_offset = -1;
-  int32_t blend_space_property_offset = -1;
   int32_t sequence_start_offset = -1;
   int32_t blend_space_start_offset = -1;
   int32_t sequence_group_offset = -1;
@@ -835,6 +835,8 @@ inline void InitializeNames() {
   n.anim_node_state_machine = game_objects::MakeName(L"AnimNode_StateMachine");
   n.anim_node_sequence_player = game_objects::MakeName(L"AnimNode_SequencePlayer");
   n.anim_node_blend_space_player = game_objects::MakeName(L"AnimNode_BlendSpacePlayer");
+  n.anim_node_rotation_offset_blend_space =
+      game_objects::MakeName(L"AnimNode_RotationOffsetBlendSpace");
   n.anim_node_blend_list_by_bool = game_objects::MakeName(L"AnimNode_BlendListByBool");
   n.baked_animation_state_machine = game_objects::MakeName(L"BakedAnimationStateMachine");
   n.baked_animation_state = game_objects::MakeName(L"BakedAnimationState");
@@ -885,7 +887,7 @@ inline void InitializeNames() {
   n.blend_pose = game_objects::MakeName(L"BlendPose");
   n.blend_time = game_objects::MakeName(L"BlendTime");
   n.sequence = game_objects::MakeName(L"Sequence");
-  n.blend_space = game_objects::MakeName(L"BlendSpace");
+  n.base_pose = game_objects::MakeName(L"BasePose");
   n.start_position = game_objects::MakeName(L"StartPosition");
   n.group_name = game_objects::MakeName(L"GroupName");
   n.move_loop_bs = game_objects::MakeName(L"MoveLoopBS");
@@ -2115,7 +2117,6 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   PropertyInfo sequence_prop{};
   PropertyInfo sequence_start_prop{};
   PropertyInfo sequence_group_prop{};
-  PropertyInfo blend_space_prop{};
   PropertyInfo blend_space_start_prop{};
   PropertyInfo blend_space_group_prop{};
   if (!ResolveField(sequence_struct, n.sequence, n.object_property, 0u, &sequence_prop)) {
@@ -2128,10 +2129,6 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   if (!ResolveField(sequence_struct, n.group_name, n.name_property, 0u, &sequence_group_prop)) {
     return fail_bind("GroupName");
   }
-  if (!ResolveField(blend_space_struct, n.blend_space, n.object_property, 0u,
-                    &blend_space_prop)) {
-    return fail_bind("BlendSpace");
-  }
   if (!ResolveField(blend_space_struct, n.start_position, n.float_property, 0u,
                     &blend_space_start_prop)) {
     return fail_bind("StartPosition");
@@ -2141,7 +2138,6 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
     return fail_bind("GroupName");
   }
   b.sequence_property_offset = sequence_prop.offset;
-  b.blend_space_property_offset = blend_space_prop.offset;
   b.sequence_start_offset = sequence_start_prop.offset;
   b.blend_space_start_offset = blend_space_start_prop.offset;
   b.sequence_group_offset = sequence_group_prop.offset;
@@ -2177,59 +2173,47 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
   if (!collect_state_players(onland_entries[static_cast<std::size_t>(onland_run)])) {
     return fail_bind("PlayerNodeIndices");
   }
-  int32_t run_player_offset = -1;
-  int32_t run_blend_count = 0;
-  int32_t run_single_offset = -1;
-  int32_t run_matching_count = 0;
-  int32_t run_matching_offset = -1;
+  const NodeMatch* rotation_offset_match = nullptr;
+  int32_t rotation_offset_count = 0;
   for (int32_t i = 0; i < match_count; ++i) {
-    if (matches[i].struct_name != n.anim_node_blend_space_player) continue;
-    ++run_blend_count;
-    run_single_offset = matches[i].offset;
-    if (node_pointer(matches[i], blend_space_prop.offset) == move_loop_ptr) {
-      ++run_matching_count;
-      run_matching_offset = matches[i].offset;
+    if (matches[i].struct_name != n.anim_node_rotation_offset_blend_space) continue;
+    rotation_offset_match = &matches[i];
+    ++rotation_offset_count;
+  }
+  if (rotation_offset_count != 1) return fail_bind("AnimNode_RotationOffsetBlendSpace");
+  PropertyInfo base_pose_prop{};
+  if (!ResolveField(rotation_offset_match->struct_object, n.base_pose, n.struct_property, 0u,
+                    &base_pose_prop)) {
+    return fail_bind("BasePose");
+  }
+  const int32_t base_pose_link = ReadAt<int32_t>(
+      a + rotation_offset_match->offset, static_cast<std::size_t>(base_pose_prop.offset));
+  if (base_pose_link < 0 || base_pose_link >= static_cast<int32_t>(node_count)) {
+    return fail_bind("BasePose");
+  }
+  const NodeEntry& run_node = nodes[static_cast<std::size_t>(base_pose_link)];
+  if (run_node.struct_name != n.anim_node_blend_space_player) return fail_bind("BasePose");
+  bool run_node_in_state = false;
+  for (int32_t i = 0; i < match_count; ++i) {
+    if (matches[i].offset == run_node.offset) {
+      run_node_in_state = true;
+      break;
     }
   }
-  if (run_blend_count == 0) return fail_bind("MoveLoopBS");
-  if (run_blend_count == 1) {
-    run_player_offset = run_single_offset;
-  } else if (run_matching_count == 0) {
-    return BindResult::NOT_READY;
-  } else if (run_matching_count > 1) {
-    return fail_bind("MoveLoopBS");
-  } else {
-    run_player_offset = run_matching_offset;
-  }
-  b.run_player_offset = run_player_offset;
+  if (!run_node_in_state) return fail_bind("BasePose");
+  b.run_player_offset = run_node.offset;
 
   if (!collect_state_players(onland_entries[static_cast<std::size_t>(onland_runbegin)])) {
     return fail_bind("PlayerNodeIndices");
   }
   int32_t runbegin_player_offset = -1;
   int32_t runbegin_blend_count = 0;
-  int32_t runbegin_single_offset = -1;
-  int32_t runbegin_matching_count = 0;
-  int32_t runbegin_matching_offset = -1;
   for (int32_t i = 0; i < match_count; ++i) {
     if (matches[i].struct_name != n.anim_node_blend_space_player) continue;
     ++runbegin_blend_count;
-    runbegin_single_offset = matches[i].offset;
-    if (node_pointer(matches[i], blend_space_prop.offset) == move_start_ptr) {
-      ++runbegin_matching_count;
-      runbegin_matching_offset = matches[i].offset;
-    }
+    runbegin_player_offset = matches[i].offset;
   }
-  if (runbegin_blend_count == 0) return fail_bind("MoveStartBS");
-  if (runbegin_blend_count == 1) {
-    runbegin_player_offset = runbegin_single_offset;
-  } else if (runbegin_matching_count == 0) {
-    return BindResult::NOT_READY;
-  } else if (runbegin_matching_count > 1) {
-    return fail_bind("MoveStartBS");
-  } else {
-    runbegin_player_offset = runbegin_matching_offset;
-  }
+  if (runbegin_blend_count != 1) return fail_bind("MoveStartBS");
   b.runbegin_player_offset = runbegin_player_offset;
 
   if (!collect_state_players(onland_entries[static_cast<std::size_t>(onland_runstop)])) {
@@ -2322,6 +2306,9 @@ inline BindResult BindPlayer(const PlayerChain& chain, Binding* out_binding,
     }
     int32_t role = -1;
     if (previous == onland_runbegin && next == onland_run) {
+      if (!(ReadAt<float>(transition, static_cast<std::size_t>(crossfade_prop.offset)) > 0.f)) {
+        continue;
+      }
       role = 0;
     } else if (previous == onland_run && next == onland_runstop) {
       role = 1;
