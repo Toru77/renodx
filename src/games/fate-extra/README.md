@@ -30,4 +30,4 @@ With Upscaler = FSR, the image is upscaled with the HUD and post-processing inta
 
 With an RTX GPU and the Streamline DLLs present, DLSS is available; without them the Upscaler list has no DLSS entry.
 
-When nothing fails, `ReShade.log` has no fate-extra lines.
+When nothing fails, `ReShade.log` has no fate-extra lines, except that `destroy_device` logs which of upscaling, frame generation and depth were never seen (ending `(normal if no scene was loaded)`) and the shader rules log lines starting `fate-extra shader rules:` when a shader changed or is close to one of ours.

@@ -24,7 +24,7 @@ All RVAs in this document are offsets from the base of the current game executab
 - **Lifetime**: the scan runs once per process. Detour hooks are installed at `init_device` and removed at `destroy_device`. ReShade event handlers are registered at addon attach and unregistered at detach. Targets are kept across device recreation.
 - **Scope**: only files in `src/games/fate-extra/` are changed. Shared `src/utils` and `src/mods` code is not changed. The separate `renodx-ue-extended` addon is not changed, hooked or patched, and its behaviour must stay the same.
 - **Measurement**: profiling plots, zones, messages and frame pictures exist only in builds with `FATE_EXTRA_TRACY` defined. Release builds contain none of them. The Tracy build also records script functions, component and actor updates, the game tick, the camera, map parts and map switches, lighting rebuilds, render scene and distance field updates, parallel material value evaluation, GPU passes and per-frame draw, dispatch and copy counts, the capture environment and settings changes, a 480x272 SDR picture of each presented frame 8 frames later, memory cleanup phases, reasons, hold and process memory, cutscene start and end, character file lists at begin play and at the request, character steps and floor corrections, and value changes and skips made by the event scripts. Names, counts, positions, paths and pictures only; no game behaviour change.
-- **Logs**: logs report failures only. In Tracy builds, normal-operation lines for slow loading, early loaded files and textures, and the early-load limits are kept.
+- **Logs**: logs report failures only, except the shader rule lines under Game updates. In Tracy builds, normal-operation lines for slow loading, early loaded files and textures, and the early-load limits are kept.
 
 ## Game updates
 
@@ -47,9 +47,20 @@ Proof tools in `E:\Falcom Engine Slop Fix\Tracy\update-check\`:
 
 Still not covered:
 
-- Shader hashes. They are CRC32 values of the stripped DXBC; a changed shader turns off only the feature that uses it: upscaling `0xB391BE5E` and `0x12301DF1`; final encode for frame generation `0x2AB94508`; replaced shader `0xDC3991AB`; portraits `0x703E1A8A` and `0xA8073CBB`.
 - `texture_unpacking.hpp`: the flag bit `0x200` has no proof. It only selects which texture blocks run on one core.
 - Meaning changes that keep the same instructions cannot be detected.
+
+### Shader recognition rules
+
+The six shaders the addon uses are recognised by what they compute when a game update changes their CRC32 hash. `src/games/fate-extra/shader_rules.hpp` owns the six hashes (`UPSCALING_HASHES`, `FINAL_ENCODE_HASH`, `DEPTH_HASH`, `PORTRAIT_NORMAL_HASH`, `PORTRAIT_EFFECT_HASH`) and registers an `OnCreatePipeline` callback before `mods::shader::Use` at attach and removes it at detach. On D3D12 it looks at every pixel and compute shader subobject with code. `FindCandidate` first compares the shader stage, inputs, outputs and resources without walking the instructions; anything it rejects is skipped without hashing. Only for a candidate does it compute the CRC32. A known hash takes the existing path and is remembered as seen. An unknown hash is looked up in a result map; the first time only, the full `Check` runs and the result is acted on under one exclusive lock. This covers about 25 shaders per game.
+
+- Hook rules (`upscaling`, `frame generation`): the calculation must be similar enough (0.85 for upscaling, 0.60 for frame generation). Only upscaling also checks that every constant buffer value and role the addon reads sits at the same place; frame generation has no relied buffer values (the addon reads none). A match registers a draw callback for the new hash. Upscaling allows every match because the game has two versions. Frame generation runs its callback only while exactly one unknown shader matched and the known frame generation shader was not seen; a second match turns it off with one extra log line. A `DATA_MOVED` result (upscaling) logs that its data moved and upscaling is not used.
+- Replace rules (`depth`, `portrait normal`, `portrait effect`): the whole calculation, all numbers and all data places must be equal. A depth match writes our code into the pipeline's shader description for every pipeline with that hash (never through `AddShaderReplacement`, which frees memory owned by the game). A portrait match is remembered, and `portraits.hpp` turns the matched hash into the known portrait constant after its cheap blend and format rejects, before it takes its own lock. A `CALCULATION_CHANGED` result logs that the calculation changed and that part is not used. A real change to the depth or portrait shaders turns that part off until our version is updated.
+- Limits: the upscaling camera rows in `cb1` 20-22, 32-35, 40-43 and 71 are not read by the shader and are only checked indirectly. No real game update has been tested.
+- Log lines (one per shader hash; `DIFFERENT` logs nothing): `fate-extra shader rules: <feature> shader changed; found it as 0x........`; `fate-extra shader rules: shader 0x........ is close to the <feature> shader but its data moved; not used.`; `fate-extra shader rules: shader 0x........ is close to the <feature> shader but its calculation changed; not used.` On `destroy_device`, only for the D3D12 device that created pipelines, one line names which of upscaling, frame generation and depth were never seen and ends with `(normal if no scene was loaded)`; there is no line if all three were seen. Other devices, such as a short-lived test device, are ignored.
+- Test switch: build with `FATE_EXTRA_TEST_CHANGED_HASHES` defined (for example `CL=/DFATE_EXTRA_TEST_CHANGED_HASHES`) so every known hash is XORed with `0x5A5A5A5A`. The game's real shaders then look like changed shaders to the whole addon: the rules find them, the draw callbacks, depth replacement and portrait constant mapping are exercised through the new path.
+- Tools: `E:\Falcom Engine Slop Fix\Shaders\rules\` contains `sem.py`, `rules.py`, `variants.py`, `dump.py`, `mut.py`, `held.py` and `pos.py`, plus the C++ rule test program and runner script added with the rules.
+- **Test numbers (final `recognize.hpp`):** the 21,610-shader dump has 0 differences and 6 matches; the 6,269 changed shader copies have 0 differences; the ASan damage test has 6 references in parallel, 20,000 random word changes each plus 421-3,343 truncations each, with no sanitizer report; the falsifier gives 2, 108, 3,061 and 37 changed cases for roles, places, whole and similarity. Timing on the dump: `FindCandidate` 471.106 ns/shader (10.1806 ms, 25 candidates), slowest `Check` 0.822125 ms (0x12301DF1), full addon path 15.0766 ms.
 
 Saved lists and steps after an update:
 
@@ -2731,7 +2742,7 @@ With Keep Scene Texture Size and Size Scene Textures Early on, the shared scene 
 
 **What we do**
 
-`occlusion/occlusion_depth_0xDC3991AB.ps_5_0.hlsl` replaces that shader through a plain `CustomShaderEntry`. Modes 0 and 2 are the same as the original. Mode 1 reads the four texels around the border with `GatherRed` and keeps the farthest (smallest) depth. There is no toggle and no `on_replace`; `on_replace` would change shared shader data used by other addons.
+`occlusion/occlusion_depth_0xDC3991AB.ps_5_0.hlsl` replaces that shader through a plain custom shader entry. Modes 0 and 2 are the same as the original. Mode 1 reads the four texels around the border with `GatherRed` and keeps the farthest (smallest) depth. There is no toggle and no `on_replace`; `on_replace` would change shared shader data used by other addons.
 
 **Why it is safe**
 
@@ -2759,7 +2770,7 @@ Original 41 of 116 samples bad; sampling 1/4 texel down 4 of 18 bad; 1/4 texel u
 
 ## How to verify a change
 
-Build both the Release addon and the Tracy addon. All plots, toggles and messages below exist only in the Tracy build; the Release build always has every optimization on and no plots or toggles. All game improvement toggles are in the `Performance` section, default on, and are hidden when their hooks did not install. When a hook is not installed, our code is present but never called, and the game runs the original functions. Logs report failures only; the Tracy build also logs slow loading, early file and texture progress and the early-load limits.
+Build both the Release addon and the Tracy addon. All plots, toggles and messages below exist only in the Tracy build; the Release build always has every optimization on and no plots or toggles. All game improvement toggles are in the `Performance` section, default on, and are hidden when their hooks did not install. When a hook is not installed, our code is present but never called, and the game runs the original functions. Logs report failures only; the shader rule lines under Game updates also appear, and the Tracy build also logs slow loading, early file and texture progress and the early-load limits.
 
 | Optimization | Tracy plots and zones | On screen |
 | --- | --- | --- |

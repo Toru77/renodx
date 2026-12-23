@@ -59,6 +59,7 @@
 #include "./resource_tracking.hpp"
 #include "./scene_texture_early.hpp"
 #include "./scene_texture_size.hpp"
+#include "./shader_rules.hpp"
 #include "./skeleton_updates.hpp"
 #include "./skip_hidden_reflections.hpp"
 #include "./split_object_setup.hpp"
@@ -90,12 +91,16 @@
 namespace {
 
 namespace options = fate_extra::options;
+namespace shader_rules = fate_extra::shader_rules;
 
 renodx::mods::shader::CustomShaders custom_shaders = {
-    {0xB391BE5E, {.crc32 = 0xB391BE5E, .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
-    {0x12301DF1, {.crc32 = 0x12301DF1, .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
-    {0x2AB94508, {.crc32 = 0x2AB94508, .on_drawn = fate_extra::frame_generation::OnFinalEncodeDrawn}},
-    CustomShaderEntry(0xDC3991AB),
+    {shader_rules::UPSCALING_HASHES[0],
+     {.crc32 = shader_rules::UPSCALING_HASHES[0], .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
+    {shader_rules::UPSCALING_HASHES[1],
+     {.crc32 = shader_rules::UPSCALING_HASHES[1], .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
+    {shader_rules::FINAL_ENCODE_HASH,
+     {.crc32 = shader_rules::FINAL_ENCODE_HASH, .on_drawn = fate_extra::frame_generation::OnFinalEncodeDrawn}},
+    {shader_rules::DEPTH_HASH, {.crc32 = shader_rules::DEPTH_HASH, .code = __0xDC3991AB}},
 };
 
 renodx::utils::settings::Settings settings = {
@@ -1211,6 +1216,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     options::startup_frame_generation = options::frame_generation;
   }
   renodx::utils::resource::Use(fdw_reason);
+  shader_rules::Use(fdw_reason, {
+      .depth_code = __0xDC3991AB,
+      .upscaling_drawn = fate_extra::upscaling::OnTaauDispatched,
+      .frame_generation_drawn = fate_extra::frame_generation::OnFinalEncodeDrawn,
+  });
   renodx::mods::shader::Use(fdw_reason, custom_shaders);
   if (fdw_reason == DLL_PROCESS_ATTACH) {
     // The TAAU snapshot is compute-only and frame generation reads render targets, never input assembler state.

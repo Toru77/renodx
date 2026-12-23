@@ -35,13 +35,12 @@
 #include "../../utils/shader.hpp"
 #include "../../utils/state.hpp"
 #include "./options.hpp"
+#include "./shader_rules.hpp"
 
 namespace fate_extra::portraits {
 
 using namespace reshade::api;
 
-inline constexpr uint32_t PORTRAIT_NORMAL_PS_HASH = 0x703E1A8Au;
-inline constexpr uint32_t PORTRAIT_EFFECT_PS_HASH = 0xA8073CBBu;
 inline constexpr uint32_t MAX_TARGET_SIZE = 16384u;
 inline constexpr float ASPECT_TOLERANCE = 0.02f;
 inline constexpr const char* SAVED_SIZE_KEY = "SmoothPortraitsSize";
@@ -439,10 +438,10 @@ inline void PrepareWorkerMain() {
         bool valid = source.pixel_index < source.subobject_count
                      && subobjects[source.pixel_index].type == pipeline_subobject_type::pixel_shader;
         if (valid) {
-          if (source.pixel_hash == PORTRAIT_NORMAL_PS_HASH) {
+          if (source.pixel_hash == shader_rules::PORTRAIT_NORMAL_HASH) {
             const auto code = (job_scale == 2u ? __0x703E1A8A : __portrait_3x);
             renodx::utils::shader::AddShaderReplacement(&subobjects[source.pixel_index], code, dev->get_api());
-          } else if (source.pixel_hash == PORTRAIT_EFFECT_PS_HASH) {
+          } else if (source.pixel_hash == shader_rules::PORTRAIT_EFFECT_HASH) {
             const auto code = (job_scale == 2u ? __0xA8073CBB : __portrait_0xA8073CBB_3x);
             renodx::utils::shader::AddShaderReplacement(&subobjects[source.pixel_index], code, dev->get_api());
           }
@@ -1032,7 +1031,9 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
       || blend->alpha_to_coverage_enable) {
     return;
   }
-  const bool known_portrait_ps = (pixel_hash == PORTRAIT_NORMAL_PS_HASH || pixel_hash == PORTRAIT_EFFECT_PS_HASH);
+  pixel_hash = shader_rules::ResolvePortraitHash(pixel_hash);
+  const bool known_portrait_ps =
+      (pixel_hash == shader_rules::PORTRAIT_NORMAL_HASH || pixel_hash == shader_rules::PORTRAIT_EFFECT_HASH);
   auto* cloned = renodx::utils::pipeline::ClonePipelineSubObjects(subobjects, subobject_count);
   if (cloned == nullptr) return;
   bool notify = false;
