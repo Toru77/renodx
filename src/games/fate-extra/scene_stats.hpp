@@ -39,7 +39,6 @@ using InitViewsDynShadows = uintptr_t(__fastcall*)(
 using InitViewsFinish = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
 using DynShadow1 = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
 using DynShadow2 = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4, void* a5);
-using DynShadow3 = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4, void* a5, void* a6, void* a7);
 using DynShadow4 = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
 using DynShadow5 = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
 using DynShadow6 = uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
@@ -62,7 +61,6 @@ struct State {
   InitViewsFinish init_views_finish = nullptr;
   DynShadow1 dyn_shadow1 = nullptr;
   DynShadow2 dyn_shadow2 = nullptr;
-  DynShadow3 dyn_shadow3 = nullptr;
   DynShadow4 dyn_shadow4 = nullptr;
   DynShadow5 dyn_shadow5 = nullptr;
   DynShadow6 dyn_shadow6 = nullptr;
@@ -157,12 +155,6 @@ inline constexpr std::array<int, 48> DYN_SHADOW2_PATTERN = {
     0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x49, 0x8D, 0xAB, 0x08, 0xFB,
     0xFF, 0xFF, 0x48, 0x81, 0xEC, 0xD0, 0x05, 0x00, 0x00, 0x48, 0x8B, 0x05, -1,   -1,   -1,   -1,
     0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x70, 0x04, 0x00, 0x00, 0x4C, 0x8B, 0xB5, 0x20, 0x05, 0x00,
-};
-
-inline constexpr std::array<int, 48> DYN_SHADOW3_PATTERN = {
-    0x48, 0x89, 0x74, 0x24, 0x20, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x4D,
-    0x8B, 0x70, 0x08, 0x49, 0x8B, 0xF0, 0x4C, 0x8B, 0xE2, 0x4C, 0x8B, 0xF9, 0x4D, 0x63, 0x56, 0x20,
-    0x45, 0x85, 0xD2, 0x74, 0x7D, 0x4C, 0x8B, 0x49, 0x08, 0x41, 0x8B, 0x81, 0x80, 0x26, 0x00, 0x00,
 };
 
 inline constexpr std::array<int, 48> DYN_SHADOW4_PATTERN = {
@@ -329,15 +321,6 @@ inline uintptr_t __fastcall HookDynShadow2(void* a1, void* a2, void* a3, void* a
   }
   ZoneScopedN("DynShadow: 2_267fa50");
   return state.dyn_shadow2(a1, a2, a3, a4, a5);
-}
-
-inline uintptr_t __fastcall HookDynShadow3(
-    void* a1, void* a2, void* a3, void* a4, void* a5, void* a6, void* a7) {
-  if (!TracyIsConnected) {
-    return state.dyn_shadow3(a1, a2, a3, a4, a5, a6, a7);
-  }
-  ZoneScopedN("DynShadow: 3_26977c0");
-  return state.dyn_shadow3(a1, a2, a3, a4, a5, a6, a7);
 }
 
 inline uintptr_t __fastcall HookDynShadow4(void* a1, void* a2, void* a3, void* a4) {
@@ -526,14 +509,6 @@ inline void OnInitDevice(reshade::api::device* device) {
     } else {
       state.dyn_shadow2 = reinterpret_cast<DynShadow2>(const_cast<uint8_t*>(dyn_shadow2));
     }
-    const uint8_t* const dyn_shadow3 =
-        pattern_scan::FindUniquePattern(text.begin, text.size, DYN_SHADOW3_PATTERN);
-    if (dyn_shadow3 == nullptr) {
-      renodx::utils::log::w(
-          "fate-extra scene_stats: dyn shadow 3 pattern not found; DynShadow: 3_26977c0 zone unavailable.");
-    } else {
-      state.dyn_shadow3 = reinterpret_cast<DynShadow3>(const_cast<uint8_t*>(dyn_shadow3));
-    }
     const uint8_t* const dyn_shadow4 =
         pattern_scan::FindUniquePattern(text.begin, text.size, DYN_SHADOW4_PATTERN);
     if (dyn_shadow4 == nullptr) {
@@ -627,9 +602,6 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (state.dyn_shadow2 != nullptr) {
     hooks.emplace_back(&state.dyn_shadow2, &HookDynShadow2);
   }
-  if (state.dyn_shadow3 != nullptr) {
-    hooks.emplace_back(&state.dyn_shadow3, &HookDynShadow3);
-  }
   if (state.dyn_shadow4 != nullptr) {
     hooks.emplace_back(&state.dyn_shadow4, &HookDynShadow4);
   }
@@ -668,7 +640,6 @@ inline void OnInitDevice(reshade::api::device* device) {
     state.init_views_finish = nullptr;
     state.dyn_shadow1 = nullptr;
     state.dyn_shadow2 = nullptr;
-    state.dyn_shadow3 = nullptr;
     state.dyn_shadow4 = nullptr;
     state.dyn_shadow5 = nullptr;
     state.dyn_shadow6 = nullptr;
@@ -725,9 +696,6 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     }
     if (state.dyn_shadow2 != nullptr) {
       hooks.emplace_back(&state.dyn_shadow2, &HookDynShadow2);
-    }
-    if (state.dyn_shadow3 != nullptr) {
-      hooks.emplace_back(&state.dyn_shadow3, &HookDynShadow3);
     }
     if (state.dyn_shadow4 != nullptr) {
       hooks.emplace_back(&state.dyn_shadow4, &HookDynShadow4);

@@ -112,6 +112,7 @@ inline float build_menus_early = 1.f;
 inline float check_reflections_first = 1.f;
 inline float keep_screen_textures = 1.f;
 inline float skip_hidden_reflections = 1.f;
+inline float skip_hidden_shadows = 1.f;
 inline float character_shadows = 1.f;
 inline float reuse_overlap_results = 1.f;
 inline float size_scene_textures_early = 1.f;
