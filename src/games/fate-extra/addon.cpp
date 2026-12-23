@@ -54,6 +54,7 @@
 #include "./object_updates.hpp"
 #include "./options.hpp"
 #include "./outline_fade.hpp"
+#include "./outline_poses.hpp"
 #include "./overlap_cache.hpp"
 #include "./portraits.hpp"
 #include "./presentation.hpp"
@@ -1164,6 +1165,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::engine_settings::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::lod_distance::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::view_distance::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::outline_poses::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::chromatic_aberration::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
@@ -1180,6 +1182,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::engine_settings::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::lod_distance::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::view_distance::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::outline_poses::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::chromatic_aberration::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::create_resource_view>(fate_extra::buffer_updates::OnCreateResourceView);
       reshade::register_event<reshade::addon_event::init_resource_view>(fate_extra::buffer_updates::OnInitResourceView);
@@ -1402,6 +1405,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::engine_settings::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::lod_distance::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::view_distance::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::outline_poses::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::chromatic_aberration::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_menus::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::visible_characters::OnInitDevice);
@@ -1418,6 +1422,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::engine_settings::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::lod_distance::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::view_distance::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::outline_poses::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::chromatic_aberration::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::letter_reuse::OnInitDevice);
