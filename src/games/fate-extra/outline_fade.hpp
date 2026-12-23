@@ -61,6 +61,7 @@ inline constexpr std::size_t MAX_CHANGED_INSTANCES = 1024u;
 inline constexpr std::size_t MAX_DISTINCT_LIMITS = 16u;
 inline constexpr std::size_t MAX_FIT_CACHE = 32u;
 inline constexpr float FIT_ERROR_LIMIT = 0.1f;
+inline constexpr float UNITS_PER_METRE = 100.f;
 
 // clang-format off
 inline constexpr std::array<int, 56> LIMIT_SITE_PATTERN = {
@@ -228,7 +229,7 @@ inline bool UsableComponentLimit(const uint8_t* component, float scale, float* l
   if (component == nullptr || limit == nullptr || !std::isfinite(scale)) return false;
   const float max_draw_distance =
       material_copies::ReadAt<float>(component, LD_MAX_DRAW_DISTANCE_OFFSET);
-  const float component_limit = max_draw_distance * scale / 100.f;
+  const float component_limit = max_draw_distance * scale / UNITS_PER_METRE;
   if (!std::isfinite(component_limit) || component_limit < 1.f || component_limit > 1000.f) {
     return false;
   }
@@ -299,8 +300,8 @@ inline bool ReadCameraLocation(float* location) {
 }
 
 inline bool ComponentCameraDistance(
-    const uint8_t* component, const float* camera_location, float* distance) {
-  if (component == nullptr || camera_location == nullptr || distance == nullptr) return false;
+    const uint8_t* component, const float* camera_location, float* distance_m) {
+  if (component == nullptr || camera_location == nullptr || distance_m == nullptr) return false;
   float origin[3] = {};
   for (std::size_t axis = 0u; axis < 3u; ++axis) {
     origin[axis] = material_copies::ReadAt<float>(
@@ -310,9 +311,9 @@ inline bool ComponentCameraDistance(
   const float dx = origin[0] - camera_location[0];
   const float dy = origin[1] - camera_location[1];
   const float dz = origin[2] - camera_location[2];
-  const float result = std::sqrt(dx * dx + dy * dy + dz * dz);
-  if (!std::isfinite(result)) return false;
-  *distance = result;
+  const float distance_units = std::sqrt(dx * dx + dy * dy + dz * dz);
+  if (!std::isfinite(distance_units)) return false;
+  *distance_m = distance_units / UNITS_PER_METRE;
   return true;
 }
 
@@ -540,12 +541,12 @@ inline void ProcessMaterials(std::size_t live_count, float scale, bool option_on
         restore_and_drop();
         continue;
       }
-      float distance = 0.f;
-      if (!ComponentCameraDistance(tracked.component, camera_location, &distance)) {
+      float distance_m = 0.f;
+      if (!ComponentCameraDistance(tracked.component, camera_location, &distance_m)) {
         restore_and_drop();
         continue;
       }
-      const bool far_side = distance >= far_result.switch_distance;
+      const bool far_side = distance_m >= far_result.switch_distance;
       const std::array<float, 6> far_values = FromCurve(far_result.curve);
       bool write_values = true;
       if (changed_index < state.changed_count) {
@@ -584,14 +585,14 @@ inline void ProcessMaterials(std::size_t live_count, float scale, bool option_on
       state.changed[i] = state.changed[--state.changed_count];
       continue;
     }
-    bool limit_usable = false;
-    float unused_limit = 0.f;
-    if (entry.component != nullptr
-        && IsAliveNamed(entry.component, entry.component_index, entry.component_serial,
-                        entry.component_name)) {
-      limit_usable = UsableComponentLimit(entry.component, scale, &unused_limit);
+    if (entry.component == nullptr
+        || !IsAliveNamed(entry.component, entry.component_index, entry.component_serial,
+                         entry.component_name)) {
+      state.changed[i] = state.changed[--state.changed_count];
+      continue;
     }
-    if (!limit_usable) {
+    float unused_limit = 0.f;
+    if (!UsableComponentLimit(entry.component, scale, &unused_limit)) {
       RestoreInstance(entry);
       state.changed[i] = state.changed[--state.changed_count];
       continue;
@@ -635,8 +636,8 @@ inline void CheckMaterialSides() {
       ++i;
       continue;
     }
-    float distance = 0.f;
-    if (!ComponentCameraDistance(entry.component, camera_location, &distance)) {
+    float distance_m = 0.f;
+    if (!ComponentCameraDistance(entry.component, camera_location, &distance_m)) {
       if (entry.far_side) {
         RestoreInstance(entry);
         entry.far_side = false;
@@ -644,7 +645,7 @@ inline void CheckMaterialSides() {
       ++i;
       continue;
     }
-    const bool far_side = distance >= entry.switch_distance;
+    const bool far_side = distance_m >= entry.switch_distance;
     if (far_side != entry.far_side) {
       const std::array<float, 6>& values = (far_side ? entry.far_values : entry.originals);
       SetMaterialScalars(entry.object, values);
