@@ -111,6 +111,7 @@ Saved lists and steps after an update:
 | Check Reflections First | Game | Render thread | Check Reflections First, `CheckReflectionsFirst` | Yes | `check_reflections.hpp` |
 | Keep Screen Textures | Game | Render thread | Keep Screen Textures, `KeepScreenTextures` | Yes | `keep_screen_textures.hpp` |
 | Skip Hidden Reflection Objects | Game | Render thread | Skip Hidden Reflection Objects, `SkipHiddenReflections` | Yes | `skip_hidden_reflections.hpp` |
+| Skip Hidden Shadows | Game | Render thread | Skip Hidden Shadows, `SkipHiddenShadows` | Yes | `skip_hidden_shadows.hpp` |
 | Create Character Shadows When Needed | Game | Render thread | Create Character Shadows When Needed, `CreateCharacterShadowsWhenNeeded` | Yes | `character_shadows.hpp` |
 | Reuse Overlap Results | Game | Game thread | Reuse Overlap Results, `ReuseOverlapResults` | Yes | `overlap_cache.hpp` |
 | Size Scene Textures Early | Game | Render thread | Size Scene Textures Early, `SizeSceneTexturesEarly` | Yes | `scene_texture_early.hpp` |
@@ -1907,6 +1908,33 @@ The original `InitViews` is always called once, and its bool result is returned 
 - Target RVAs: `InitViews` `0x25f2440`; `UpdateReflectionView` `0x390cbf0`; `GetViewFrustumBounds` `0x3565030`; view-projection matrix at view `+0x3C0`, frustum at view `+0xC20`, view count at renderer `+0xE8`, view array at `+0xE0`, mirror box at proxy `+0`, visibility bits at view `+0x1750`
 - Setting: label `Skip Hidden Reflection Objects`, key `SkipHiddenReflections`
 
+### Skip Hidden Shadows
+
+**What the game does**
+
+`SetupInteractionShadows` (`0x26977c0`) and per-primitive shadow setup `SetupPrimitiveShadows` (`0x2688020`) create dynamic shadows for primitives. They also run for primitives that are not visible in any view.
+
+**What we do**
+
+`skip_hidden_shadows.hpp` finds both functions by unique byte pattern scan (no RVAs or `ByteCheck` field proofs; the reads use offsets `renderer + 0xE0`/`0xE8` for views, view stride `0x6860`, relevance map at `view + 0x1810`/`0x1818` with 16-byte entries, flags at `+8` bit 14 `0x4000` `bInitializedThisFrame`, and `PackedIndex` at `primitive + 0x118`). When the option is on and the primitive is not visible in any view, the hook skips per-object dynamic shadow creation: `HookSetupInteractionShadows` returns before calling the original, and `HookSetupPrimitiveShadows` returns 0. If `PackedIndex` is negative or out of range, any view data is null or the view count is not 1..16, or the relevance entry is unavailable, the primitive is treated as visible and the original runs unchanged. The option is a Tracy-only toggle (`SkipHiddenShadows`, default On) in the **Performance** section; Release builds always have it enabled. Targets are scanned once per process and kept across device recreation; hooks are installed at `init_device` and removed at `destroy_device`.
+
+**When it steps aside**
+
+- Option off: both hooks call the original unchanged.
+- Renderer or primitive is null, views/visibility data is missing or invalid, or the primitive is visible in any view: original runs.
+- Main module `.text` unavailable: one warning, nothing installed. Either pattern missing: one warning, that hook is not installed and the other still installs. Detour install throws: one error and the targets are cleared. Non-D3D12 device: nothing installed.
+
+**Measured effect**
+
+- Verified working in-game by the user with a major CPU performance gain.
+
+**Code**
+
+- File: `src/games/fate-extra/skip_hidden_shadows.hpp`
+- Main functions: `HookSetupInteractionShadows`, `HookSetupPrimitiveShadows`, `IsPrimitiveVisibleInAnyView`, `OnInitDevice`, `OnDestroyDevice`
+- Target RVAs: `SetupInteractionShadows` `0x26977c0`; `SetupPrimitiveShadows` `0x2688020`
+- Setting: label `Skip Hidden Shadows`, key `SkipHiddenShadows`
+
 ### Create Character Shadows When Needed
 
 **What the game does**
@@ -3089,6 +3117,7 @@ Build both the Release addon and the Tracy addon. All plots, toggles and message
 | Check Reflections First | Tracy zone `Draw reflection` with text `waiting for visibility check` or `original` | Mirrors and floor reflections appear correctly. Turning the camera so a reflection comes into view can show a visible reflection up to two frames late; hidden reflections are not drawn. Test the school hallway spot by turning, battles, area changes, toggle off and on. |
 | Keep Screen Textures | Tracy zone `Free screen textures` with text `skipped` or `original` | Walk through the school hallway: textures, lighting and shadows look correct, no crash, and no frame recreates about 40 screen and shadow textures. A/B the toggle, area change, battle, menu, resolution change, quit. Limits: unused textures below the pool limit stay in memory, also after a real map change; the cost of adding the map part itself stays. |
 | Skip Hidden Reflection Objects | Tracy zone `Prepare reflection` with text `limited` or `original`, mirror coverage and visible object count | Stand at the toilet mirror, toggle on and off, compare the picture at the mirror's edges and the shadows in it; then a Tracy run. Limits: floors and ceilings unchanged; the first frames of a reflection still create textures and pipelines; a strongly bumpy wall reflection could miss an object near the mirror's edge. |
+| Skip Hidden Shadows | No dedicated plot; Tracy zones `DynShadow: 3_26977c0` and `DynShadow: 4_2688020` when Tracy is connected | Shadows on visible objects look correct with the toggle on and off; check off-screen objects no longer set up dynamic shadows and that the game does not crash or lose visible shadows in areas, battles, cutscenes and camera turns. |
 | Create Character Shadows When Needed | Tracy zones `Delay character shadow` and `Create character shadow` | Run the hallway to the toilets and watch shadows on characters as they appear; toggle the setting on and off. Expected: shadow textures are created when the character is first needed (unpacked) instead of when the character is switched on. |
 | Reuse Overlap Results | Tracy zone `Overlap query` with text `reused n` or `new n` | Play through the busy area and the cutscene camera switch; characters, shadows and cutscene camera targets look the same with the toggle on and off. Expected: `Overlap query` mostly `reused`, no extra or missing characters. Limits: only lists of more than 12 overlaps, only inside one game update. |
 | Size Scene Textures Early | Tracy zone `Size scene textures early` with text `WxH -> WxH`; existing `CreateResource` zones show the result | Start a fresh session after one portrait was seen, open a portrait, toggle the setting on and off, change resolution and quit. Expected: no `CreateResource` burst on the first portrait of the second session; textures are created at the remembered size from the start. Limits: needs one portrait at that resolution first (learned once, then remembered across sessions); keeps the textures large from the start. |
