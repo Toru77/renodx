@@ -37,6 +37,14 @@ enum class ViewDistance : uint8_t {
   X3,
 };
 
+enum class WalkKey : uint8_t {
+  OFF,
+  LEFT_ALT,
+  CAPS_LOCK,
+  C,
+  X,
+};
+
 inline float upscaler = static_cast<float>(Upscaler::TAAU);
 inline float dlss_preset = 0.f;
 inline float internal_resolution = static_cast<float>(InternalResolution::GAME);
@@ -46,6 +54,7 @@ inline float lod_distance = static_cast<float>(LodDistance::GAME);
 inline float view_distance = static_cast<float>(ViewDistance::GAME);
 inline float chromatic_aberration = 1.f;
 inline float smooth_movement = 1.f;
+inline float walk_key = static_cast<float>(WalkKey::LEFT_ALT);
 inline float left_stick_dead_zone = 10.f;
 inline float right_stick_dead_zone = 10.f;
 inline float fast_bone_upload = 1.f;

@@ -183,6 +183,22 @@ renodx::utils::settings::Settings settings = {
         },
     },
     new renodx::utils::settings::Setting{
+        .key = "WalkKey",
+        .binding = &options::walk_key,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Walk Key",
+        .section = "Movement",
+        .tooltip = "Hold this key to walk with the keyboard. Release it to run again.",
+        .labels = {"Off", "Left Alt", "Caps Lock", "C", "X"},
+        .is_enabled = []() { return options::smooth_movement != 0.f; },
+        .is_visible = []() {
+          return fate_extra::game_objects::state.initialized
+                 && fate_extra::game_tick::state.installed;
+        },
+    },
+    new renodx::utils::settings::Setting{
         .key = "LeftStickDeadZone",
         .binding = &options::left_stick_dead_zone,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
