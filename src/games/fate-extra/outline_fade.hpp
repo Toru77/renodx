@@ -23,10 +23,12 @@
 #include "../../utils/log.hpp"
 #include "./cutscene_state.hpp"
 #include "./game_objects.hpp"
+#include "./last_text_only.hpp"
 #include "./material_copies.hpp"
 #include "./options.hpp"
 #include "./outline_fade_curve.hpp"
 #include "./pattern_scan.hpp"
+#include "./visible_characters.hpp"
 
 namespace fate_extra::outline_fade {
 
@@ -39,6 +41,8 @@ using WorldGetCollectionFn = void*(__fastcall*)(void* world, void* collection);
 using MaterialSetScalarFn = void(__fastcall*)(void* instance, uint64_t name, float value);
 
 inline constexpr std::size_t LD_MAX_DRAW_DISTANCE_OFFSET = 0x2B0u;
+inline constexpr std::size_t BOUNDS_ORIGIN_OFFSET = 0x100u;
+inline constexpr std::size_t CAMERA_LOCATION_OFFSET = 0x1DF0u;
 inline constexpr std::size_t WORLD_OFFSET = 0xA8u;
 inline constexpr std::size_t CLASS_OFFSET = 0x10u;
 inline constexpr std::size_t OBJECT_NAME_OFFSET = 0x18u;
@@ -54,7 +58,9 @@ inline constexpr std::size_t PROPERTY_OFFSET_OFFSET = 0x4Cu;
 inline constexpr int32_t MAX_ARRAY_COUNT = 4096;
 inline constexpr std::size_t MAX_TRACKED_COMPONENTS = 1024u;
 inline constexpr std::size_t MAX_CHANGED_INSTANCES = 1024u;
-inline constexpr std::size_t MAX_PARENT_FITS = 128u;
+inline constexpr std::size_t MAX_DISTINCT_LIMITS = 16u;
+inline constexpr std::size_t MAX_FIT_CACHE = 32u;
+inline constexpr float FIT_ERROR_LIMIT = 0.1f;
 
 // clang-format off
 inline constexpr std::array<int, 56> LIMIT_SITE_PATTERN = {
@@ -105,16 +111,27 @@ struct ChangedInstance {
   int32_t serial = 0;
   uint64_t name = 0u;
   uint64_t seen = 0u;
+  bool active = false;
+  bool uses_far_curve = false;
+  bool far_side = false;
+  float switch_distance = 0.f;
+  std::array<float, 6> originals = {};
+  std::array<float, 6> far_values = {};
+  const uint8_t* component = nullptr;
+  int32_t component_index = 0;
+  int32_t component_serial = 0;
+  uint64_t component_name = 0u;
 };
 
-struct ParentFit {
-  const uint8_t* parent = nullptr;
-  uint64_t seen_pass = 0u;
-  bool has_values = false;
-  bool fit_valid = false;
+struct FitCacheEntry {
   std::array<float, 6> originals = {};
   float limit = 0.f;
-  std::array<float, 6> fitted = {};
+  CurveFit fit = {};
+};
+
+struct DistinctLimit {
+  float limit = 0.f;
+  std::size_t count = 0u;
 };
 
 struct State {
@@ -138,18 +155,16 @@ struct State {
   uint64_t tick = 0u;
   bool last_option = false;
   bool last_cutscene = false;
+  uint32_t cutscene_ticks = 0u;
   bool warned_values = false;
-  bool have_fit = false;
-  float fit_limit = 0.f;
-  std::array<float, 6> fit_originals = {};
-  OutlineCurve fitted_curve = {};
+  bool warned_camera = false;
   float last_logged_limit = 0.f;
   uint64_t pass_serial = 0u;
   std::array<ChangedInstance, MAX_CHANGED_INSTANCES> changed = {};
   std::size_t changed_count = 0u;
-  std::array<ParentFit, MAX_PARENT_FITS> parent_fits = {};
-  std::size_t parent_fit_count = 0u;
-  std::size_t parent_fit_next = 0u;
+  std::array<FitCacheEntry, MAX_FIT_CACHE> fit_cache = {};
+  std::size_t fit_cache_count = 0u;
+  std::size_t fit_cache_next = 0u;
 };
 inline State state;
 
@@ -209,9 +224,129 @@ inline bool ReadScalarValues(
   return curve.focus_distance > 0.f && curve.far_distance > curve.focus_distance;
 }
 
+inline bool UsableComponentLimit(const uint8_t* component, float scale, float* limit) {
+  if (component == nullptr || limit == nullptr || !std::isfinite(scale)) return false;
+  const float max_draw_distance =
+      material_copies::ReadAt<float>(component, LD_MAX_DRAW_DISTANCE_OFFSET);
+  const float component_limit = max_draw_distance * scale / 100.f;
+  if (!std::isfinite(component_limit) || component_limit < 1.f || component_limit > 1000.f) {
+    return false;
+  }
+  *limit = component_limit;
+  return true;
+}
+
+inline bool HasClassName(const uint8_t* object, uint64_t class_name) {
+  if (object == nullptr) return false;
+  const uint8_t* object_class = material_copies::ReadAt<const uint8_t*>(object, CLASS_OFFSET);
+  return object_class != nullptr
+         && material_copies::ReadAt<uint64_t>(object_class, OBJECT_NAME_OFFSET) == class_name;
+}
+
+inline CurveFit FitWithCache(const std::array<float, 6>& originals, float limit) {
+  for (std::size_t i = 0u; i < state.fit_cache_count; ++i) {
+    const FitCacheEntry& entry = state.fit_cache[i];
+    if (entry.limit == limit && entry.originals == originals) return entry.fit;
+  }
+  FitCacheEntry* slot = nullptr;
+  if (state.fit_cache_count < MAX_FIT_CACHE) {
+    slot = &state.fit_cache[state.fit_cache_count++];
+  } else {
+    slot = &state.fit_cache[state.fit_cache_next];
+    state.fit_cache_next = (state.fit_cache_next + 1u) % MAX_FIT_CACHE;
+  }
+  slot->originals = originals;
+  slot->limit = limit;
+  slot->fit = FitCurve(ToCurve(originals), limit);
+  return slot->fit;
+}
+
+inline void WarnCameraUnavailable() {
+  if (visible_characters::state.installed && last_text_only::state.views_available
+      && visible_characters::state.camera_manager != nullptr) {
+    return;
+  }
+  if (state.warned_camera) return;
+  state.warned_camera = true;
+  renodx::utils::log::w(
+      "fate-extra outline_fade: camera view is unavailable; Fade Character Outlines own material "
+      "values are left at the originals.");
+}
+
+inline bool ReadCameraLocation(float* location) {
+  if (location == nullptr || !visible_characters::state.installed
+      || !last_text_only::state.views_available
+      || visible_characters::state.camera_manager == nullptr) {
+    return false;
+  }
+  const uint8_t* component = nullptr;
+  for (std::size_t i = 0u; i < state.component_count; ++i) {
+    const TrackedComponent& entry = state.components[i];
+    if (!IsAliveNamed(entry.component, entry.index, entry.serial, entry.name)) continue;
+    component = entry.component;
+    break;
+  }
+  if (component == nullptr) return false;
+  const uint8_t* const manager =
+      visible_characters::state.camera_manager(const_cast<uint8_t*>(component), 0);
+  if (manager == nullptr) return false;
+  for (std::size_t axis = 0u; axis < 3u; ++axis) {
+    location[axis] = material_copies::ReadAt<float>(
+        manager, CAMERA_LOCATION_OFFSET + axis * sizeof(float));
+    if (!std::isfinite(location[axis])) return false;
+  }
+  return true;
+}
+
+inline bool ComponentCameraDistance(
+    const uint8_t* component, const float* camera_location, float* distance) {
+  if (component == nullptr || camera_location == nullptr || distance == nullptr) return false;
+  float origin[3] = {};
+  for (std::size_t axis = 0u; axis < 3u; ++axis) {
+    origin[axis] = material_copies::ReadAt<float>(
+        component, BOUNDS_ORIGIN_OFFSET + axis * sizeof(float));
+    if (!std::isfinite(origin[axis])) return false;
+  }
+  const float dx = origin[0] - camera_location[0];
+  const float dy = origin[1] - camera_location[1];
+  const float dz = origin[2] - camera_location[2];
+  const float result = std::sqrt(dx * dx + dy * dy + dz * dz);
+  if (!std::isfinite(result)) return false;
+  *distance = result;
+  return true;
+}
+
+inline void SetMaterialScalars(const uint8_t* material, const std::array<float, 6>& values) {
+  for (std::size_t k = 0u; k < 6u; ++k) {
+    state.material_set_scalar(
+        const_cast<uint8_t*>(material), state.scalar_names[k], values[k]);
+  }
+}
+
+inline void RestoreInstance(const ChangedInstance& entry) {
+  if (!IsAliveNamed(entry.object, entry.index, entry.serial, entry.name)) return;
+  const uint8_t* parent =
+      material_copies::ReadAt<const uint8_t*>(entry.object, material_copies::PARENT_OFFSET);
+  std::array<float, 6> parent_values = {};
+  if (parent == nullptr || !game_objects::IsUsable(parent)
+      || !HasClassName(parent, state.constant_class_name)
+      || !ReadScalarValues(
+          parent, material_copies::ARRAY_OFFSETS[0],
+          static_cast<std::size_t>(material_copies::ENTRY_SIZES[0]),
+          material_copies::INFO_VALUE_OFFSET, &parent_values)) {
+    return;
+  }
+  SetMaterialScalars(entry.object, parent_values);
+}
+
 inline void __fastcall HookSetCullDistance(uint8_t* component, float distance) {
+  const float before =
+      (component != nullptr
+           ? material_copies::ReadAt<float>(component, LD_MAX_DRAW_DISTANCE_OFFSET)
+           : 0.f);
   state.set_cull_distance(component, distance);
   if (!game_objects::IsGameThread() || component == nullptr) return;
+  const float after = material_copies::ReadAt<float>(component, LD_MAX_DRAW_DISTANCE_OFFSET);
   const std::string name = game_objects::ObjectName(component);
   if (name.empty() || name.find("Outline") == std::string::npos) return;
   const uint64_t object_name = material_copies::ReadAt<uint64_t>(component, OBJECT_NAME_OFFSET);
@@ -229,6 +364,7 @@ inline void __fastcall HookSetCullDistance(uint8_t* component, float distance) {
       entry.name = object_name;
       state.dirty = true;
     }
+    if (after != before) state.dirty = true;
     return;
   }
   if (state.component_count >= MAX_TRACKED_COMPONENTS) return;
@@ -241,7 +377,7 @@ inline void __fastcall HookSetCullDistance(uint8_t* component, float distance) {
   state.dirty = true;
 }
 
-inline void ProcessMaterials(std::size_t live_count, float limit, bool fade_in_use) {
+inline void ProcessMaterials(std::size_t live_count, float scale, bool option_on) {
   if (!state.part2_checked) {
     if (live_count == 0u) return;
     state.part2_checked = true;
@@ -283,139 +419,238 @@ inline void ProcessMaterials(std::size_t live_count, float limit, bool fade_in_u
   }
   if (!state.part2_available || state.material_set_scalar == nullptr) return;
 
-  const auto has_class_name = [](const uint8_t* object, uint64_t class_name) {
-    if (object == nullptr) return false;
-    const uint8_t* object_class = material_copies::ReadAt<const uint8_t*>(object, CLASS_OFFSET);
-    return object_class != nullptr
-           && material_copies::ReadAt<uint64_t>(object_class, OBJECT_NAME_OFFSET) == class_name;
-  };
-  const auto restore_instance = [&](ChangedInstance& entry) {
-    if (!IsAliveNamed(entry.object, entry.index, entry.serial, entry.name)) return;
-    const uint8_t* parent =
-        material_copies::ReadAt<const uint8_t*>(entry.object, material_copies::PARENT_OFFSET);
-    std::array<float, 6> parent_values = {};
-    if (parent == nullptr || !game_objects::IsUsable(parent)
-        || !has_class_name(parent, state.constant_class_name)
-        || !ReadScalarValues(
-            parent, material_copies::ARRAY_OFFSETS[0],
-            static_cast<std::size_t>(material_copies::ENTRY_SIZES[0]),
-            material_copies::INFO_VALUE_OFFSET, &parent_values)) {
-      return;
-    }
-    for (std::size_t k = 0u; k < 6u; ++k) {
-      state.material_set_scalar(
-          const_cast<uint8_t*>(entry.object), state.scalar_names[k], parent_values[k]);
-    }
-  };
-
-  if (!fade_in_use) {
+  if (!option_on) {
     for (std::size_t i = 0u; i < state.changed_count; ++i) {
-      restore_instance(state.changed[i]);
+      RestoreInstance(state.changed[i]);
     }
     state.changed_count = 0u;
     return;
   }
 
+  for (std::size_t i = 0u; i < state.changed_count;) {
+    ChangedInstance& entry = state.changed[i];
+    if (!IsAliveNamed(entry.object, entry.index, entry.serial, entry.name)) {
+      state.changed[i] = state.changed[--state.changed_count];
+      continue;
+    }
+    entry.active = false;
+    ++i;
+  }
+
   ++state.pass_serial;
+  float camera_location[3] = {};
+  const bool camera_valid = live_count > 0u && ReadCameraLocation(camera_location);
+
   for (std::size_t component_index = 0u; component_index < live_count; ++component_index) {
-    const uint8_t* component = state.components[component_index].component;
+    const TrackedComponent& tracked = state.components[component_index];
+    if (!IsAliveNamed(tracked.component, tracked.index, tracked.serial, tracked.name)) continue;
+    float component_limit = 0.f;
+    const bool component_limit_valid =
+        UsableComponentLimit(tracked.component, scale, &component_limit);
     const uint8_t* materials =
-        material_copies::ReadAt<const uint8_t*>(component, state.override_materials_offset);
+        material_copies::ReadAt<const uint8_t*>(tracked.component, state.override_materials_offset);
     const int32_t material_count = material_copies::ReadAt<int32_t>(
-        component, state.override_materials_offset + material_copies::ARRAY_COUNT_OFFSET);
+        tracked.component, state.override_materials_offset + material_copies::ARRAY_COUNT_OFFSET);
     if (material_count <= 0 || material_count > MAX_ARRAY_COUNT || materials == nullptr) continue;
     for (int32_t i = 0; i < material_count; ++i) {
       const uint8_t* material = material_copies::ReadAt<const uint8_t*>(
           materials, static_cast<std::size_t>(i) * sizeof(void*));
-      if (material == nullptr || !game_objects::IsUsable(material)
-          || !has_class_name(material, state.dynamic_class_name)) {
-        continue;
-      }
+      if (material == nullptr) continue;
+      const int32_t object_index = material_copies::ReadAt<int32_t>(material, OBJECT_INDEX_OFFSET);
+      const uint64_t material_name = material_copies::ReadAt<uint64_t>(material, OBJECT_NAME_OFFSET);
+      const uint8_t* item = game_objects::GetItemByIndex(object_index);
+      if (item == nullptr) continue;
+      const int32_t object_serial = material_copies::ReadAt<int32_t>(item, 0x10u);
+      if (!IsAliveNamed(material, object_index, object_serial, material_name)) continue;
+      if (!HasClassName(material, state.dynamic_class_name)) continue;
       const uint8_t* parent =
           material_copies::ReadAt<const uint8_t*>(material, material_copies::PARENT_OFFSET);
       if (parent == nullptr || !game_objects::IsUsable(parent)
-          || !has_class_name(parent, state.constant_class_name)) {
+          || !HasClassName(parent, state.constant_class_name)) {
         continue;
       }
-      ParentFit* fit = nullptr;
-      for (std::size_t f = 0u; f < state.parent_fit_count; ++f) {
-        if (state.parent_fits[f].parent == parent) {
-          fit = &state.parent_fits[f];
-          break;
-        }
+      std::array<float, 6> parent_values = {};
+      if (!ReadScalarValues(
+              parent, material_copies::ARRAY_OFFSETS[0],
+              static_cast<std::size_t>(material_copies::ENTRY_SIZES[0]),
+              material_copies::INFO_VALUE_OFFSET, &parent_values)) {
+        continue;
       }
-      if (fit == nullptr) {
-        if (state.parent_fit_count < MAX_PARENT_FITS) {
-          fit = &state.parent_fits[state.parent_fit_count++];
-        } else {
-          fit = &state.parent_fits[state.parent_fit_next];
-          state.parent_fit_next = (state.parent_fit_next + 1u) % MAX_PARENT_FITS;
-        }
-        *fit = {};
-        fit->parent = parent;
-      }
-      if (fit->seen_pass != state.pass_serial) {
-        fit->seen_pass = state.pass_serial;
-        std::array<float, 6> parent_values = {};
-        fit->has_values = ReadScalarValues(
-            parent, material_copies::ARRAY_OFFSETS[0],
-            static_cast<std::size_t>(material_copies::ENTRY_SIZES[0]),
-            material_copies::INFO_VALUE_OFFSET, &parent_values);
-        if (fit->has_values) {
-          if (!fit->fit_valid || fit->limit != limit || fit->originals != parent_values) {
-            fit->originals = parent_values;
-            fit->limit = limit;
-            fit->fitted = FromCurve(FitCurve(ToCurve(parent_values), limit).curve);
-            fit->fit_valid = true;
-          }
-        } else {
-          fit->fit_valid = false;
-        }
-      }
-      if (!fit->has_values) continue;
-      const std::array<float, 6> fitted_values = fit->fitted;
-      const uint64_t material_name =
-          material_copies::ReadAt<uint64_t>(material, OBJECT_NAME_OFFSET);
       std::size_t changed_index = state.changed_count;
       for (std::size_t c = 0u; c < state.changed_count; ++c) {
         if (state.changed[c].object != material) continue;
         changed_index = c;
         break;
       }
-      const int32_t object_index =
-          material_copies::ReadAt<int32_t>(material, OBJECT_INDEX_OFFSET);
-      const uint8_t* item = game_objects::GetItemByIndex(object_index);
-      if (item == nullptr) continue;
-      const int32_t object_serial = material_copies::ReadAt<int32_t>(item, 0x10u);
-      if (changed_index == state.changed_count) {
-        if (state.changed_count >= MAX_CHANGED_INSTANCES) continue;
-        state.changed[state.changed_count++] = {
-            .object = material,
-            .index = object_index,
-            .serial = object_serial,
-            .name = material_name,
-            .seen = state.pass_serial,
-        };
-      } else {
+      const auto restore_and_drop = [&]() {
+        if (changed_index >= state.changed_count) return;
+        RestoreInstance(state.changed[changed_index]);
+        state.changed[changed_index] = state.changed[--state.changed_count];
+      };
+      const auto prepare_entry = [&]() -> ChangedInstance* {
+        if (changed_index >= state.changed_count) {
+          if (state.changed_count < MAX_CHANGED_INSTANCES) {
+            changed_index = state.changed_count++;
+          } else {
+            std::size_t oldest = 0u;
+            for (std::size_t c = 1u; c < state.changed_count; ++c) {
+              if (state.changed[c].seen < state.changed[oldest].seen) oldest = c;
+            }
+            RestoreInstance(state.changed[oldest]);
+            changed_index = oldest;
+          }
+          state.changed[changed_index] = {};
+        }
         ChangedInstance& entry = state.changed[changed_index];
+        entry.object = material;
         entry.index = object_index;
         entry.serial = object_serial;
         entry.name = material_name;
-        entry.seen = state.pass_serial;
+        return &entry;
+      };
+      if (!component_limit_valid) {
+        restore_and_drop();
+        continue;
       }
-      for (std::size_t k = 0u; k < 6u; ++k) {
-        state.material_set_scalar(
-            const_cast<uint8_t*>(material), state.scalar_names[k], fitted_values[k]);
+      const CurveFit fit = FitWithCache(parent_values, component_limit);
+      if (fit.error <= FIT_ERROR_LIMIT) {
+        ChangedInstance* const entry = prepare_entry();
+        entry->seen = state.pass_serial;
+        entry->active = true;
+        entry->uses_far_curve = false;
+        entry->far_side = false;
+        entry->switch_distance = 0.f;
+        entry->originals = parent_values;
+        entry->far_values = {};
+        entry->component = tracked.component;
+        entry->component_index = tracked.index;
+        entry->component_serial = tracked.serial;
+        entry->component_name = tracked.name;
+        const std::array<float, 6> fitted_values = FromCurve(fit.curve);
+        SetMaterialScalars(entry->object, fitted_values);
+        continue;
+      }
+      const FarCurveResult far_result = FarCurve(ToCurve(parent_values), component_limit);
+      if (!(far_result.exact_from < far_result.fade_start)) {
+        restore_and_drop();
+        continue;
+      }
+      if (!camera_valid) {
+        WarnCameraUnavailable();
+        restore_and_drop();
+        continue;
+      }
+      float distance = 0.f;
+      if (!ComponentCameraDistance(tracked.component, camera_location, &distance)) {
+        restore_and_drop();
+        continue;
+      }
+      const bool far_side = distance >= far_result.switch_distance;
+      const std::array<float, 6> far_values = FromCurve(far_result.curve);
+      bool write_values = true;
+      if (changed_index < state.changed_count) {
+        const ChangedInstance& existing = state.changed[changed_index];
+        write_values = !existing.uses_far_curve || existing.far_side != far_side
+                       || existing.switch_distance != far_result.switch_distance
+                       || existing.far_values != far_values
+                       || existing.originals != parent_values;
+      }
+      ChangedInstance* const entry = prepare_entry();
+      entry->seen = state.pass_serial;
+      entry->active = true;
+      entry->uses_far_curve = true;
+      entry->far_side = far_side;
+      entry->switch_distance = far_result.switch_distance;
+      entry->originals = parent_values;
+      entry->far_values = far_values;
+      entry->component = tracked.component;
+      entry->component_index = tracked.index;
+      entry->component_serial = tracked.serial;
+      entry->component_name = tracked.name;
+      if (write_values) {
+        const std::array<float, 6>& values = (far_side ? far_values : parent_values);
+        SetMaterialScalars(entry->object, values);
       }
     }
   }
+
   for (std::size_t i = 0u; i < state.changed_count;) {
-    if (state.changed[i].seen == state.pass_serial) {
+    ChangedInstance& entry = state.changed[i];
+    if (entry.active) {
       ++i;
       continue;
     }
-    restore_instance(state.changed[i]);
-    state.changed[i] = state.changed[--state.changed_count];
+    if (!IsAliveNamed(entry.object, entry.index, entry.serial, entry.name)) {
+      state.changed[i] = state.changed[--state.changed_count];
+      continue;
+    }
+    bool limit_usable = false;
+    float unused_limit = 0.f;
+    if (entry.component != nullptr
+        && IsAliveNamed(entry.component, entry.component_index, entry.component_serial,
+                        entry.component_name)) {
+      limit_usable = UsableComponentLimit(entry.component, scale, &unused_limit);
+    }
+    if (!limit_usable) {
+      RestoreInstance(entry);
+      state.changed[i] = state.changed[--state.changed_count];
+      continue;
+    }
+    ++i;
+  }
+}
+
+inline void CheckMaterialSides() {
+  bool have_far_curve = false;
+  for (std::size_t i = 0u; i < state.changed_count; ++i) {
+    if (!state.changed[i].active || !state.changed[i].uses_far_curve) continue;
+    have_far_curve = true;
+    break;
+  }
+  if (!have_far_curve) return;
+  float camera_location[3] = {};
+  const bool camera_valid = ReadCameraLocation(camera_location);
+  for (std::size_t i = 0u; i < state.changed_count;) {
+    ChangedInstance& entry = state.changed[i];
+    if (!entry.active || !entry.uses_far_curve) {
+      ++i;
+      continue;
+    }
+    if (!IsAliveNamed(entry.object, entry.index, entry.serial, entry.name)) {
+      state.changed[i] = state.changed[--state.changed_count];
+      continue;
+    }
+    if (!IsAliveNamed(entry.component, entry.component_index, entry.component_serial,
+                      entry.component_name)) {
+      entry.active = false;
+      ++i;
+      continue;
+    }
+    if (!camera_valid) {
+      WarnCameraUnavailable();
+      if (entry.far_side) {
+        RestoreInstance(entry);
+        entry.far_side = false;
+      }
+      ++i;
+      continue;
+    }
+    float distance = 0.f;
+    if (!ComponentCameraDistance(entry.component, camera_location, &distance)) {
+      if (entry.far_side) {
+        RestoreInstance(entry);
+        entry.far_side = false;
+      }
+      ++i;
+      continue;
+    }
+    const bool far_side = distance >= entry.switch_distance;
+    if (far_side != entry.far_side) {
+      const std::array<float, 6>& values = (far_side ? entry.far_values : entry.originals);
+      SetMaterialScalars(entry.object, values);
+      entry.far_side = far_side;
+    }
+    ++i;
   }
 }
 
@@ -424,10 +659,15 @@ inline void OnGameTick() {
   ++state.tick;
   const bool option_on = options::fade_outlines != 0.f;
   const bool cutscene = cutscene_state::state.active;
-  if (!state.dirty && option_on == state.last_option && cutscene == state.last_cutscene
-      && (state.tick % 30u) != 0u) {
+  const bool cutscene_changed = cutscene != state.last_cutscene;
+  if (cutscene_changed) state.cutscene_ticks = 11u;
+  const bool run_pass = state.dirty || option_on != state.last_option || cutscene_changed
+                        || state.cutscene_ticks > 0u || (state.tick % 30u) == 0u;
+  if (!run_pass) {
+    if (option_on) CheckMaterialSides();
     return;
   }
+  if (state.cutscene_ticks > 0u) --state.cutscene_ticks;
   state.dirty = false;
   state.last_option = option_on;
   state.last_cutscene = cutscene;
@@ -452,28 +692,50 @@ inline void OnGameTick() {
   };
 #endif
 
-  bool limit_valid = live_count > 0u;
+  float scale = 0.f;
+  bool limit_valid = false;
   float limit = 0.f;
-  if (limit_valid) {
-    const void* scalability = state.scalability != nullptr ? state.scalability() : nullptr;
-    float scale = 0.f;
+  if (live_count > 0u && state.scalability != nullptr) {
+    const void* scalability = state.scalability();
     if (scalability != nullptr) {
       scale = material_copies::ReadAt<float>(scalability, SCALABILITY_SCALE_OFFSET);
     }
-    if (scalability == nullptr || !std::isfinite(scale)) {
-      limit_valid = false;
-    }
-    for (std::size_t i = 0u; i < live_count && limit_valid; ++i) {
-      const float max_draw_distance =
-          material_copies::ReadAt<float>(state.components[i].component, LD_MAX_DRAW_DISTANCE_OFFSET);
-      const float component_limit = max_draw_distance * scale / 100.f;
-      if (!(component_limit > 0.f) || !std::isfinite(component_limit)) {
-        limit_valid = false;
-        break;
+    if (std::isfinite(scale)) {
+      std::array<DistinctLimit, MAX_DISTINCT_LIMITS> distinct = {};
+      std::size_t distinct_count = 0u;
+      std::size_t no_limit_count = 0u;
+      for (std::size_t i = 0u; i < live_count; ++i) {
+        float component_limit = 0.f;
+        if (!UsableComponentLimit(state.components[i].component, scale, &component_limit)) {
+          ++no_limit_count;
+          continue;
+        }
+        bool found = false;
+        for (std::size_t d = 0u; d < distinct_count; ++d) {
+          if (distinct[d].limit != component_limit) continue;
+          ++distinct[d].count;
+          found = true;
+          break;
+        }
+        if (found) continue;
+        if (distinct_count < MAX_DISTINCT_LIMITS) {
+          distinct[distinct_count++] = {.limit = component_limit, .count = 1u};
+        }
       }
-      if (component_limit > limit) limit = component_limit;
+      std::size_t best_count = 0u;
+      float best_limit = 0.f;
+      for (std::size_t d = 0u; d < distinct_count; ++d) {
+        if (distinct[d].count > best_count
+            || (distinct[d].count == best_count && distinct[d].limit > best_limit)) {
+          best_count = distinct[d].count;
+          best_limit = distinct[d].limit;
+        }
+      }
+      if (best_count > 0u && best_count >= no_limit_count) {
+        limit_valid = true;
+        limit = best_limit;
+      }
     }
-    if (limit_valid && !(limit >= 1.f && limit <= 1000.f)) limit_valid = false;
   }
 
   static const std::wstring collection_path =
@@ -503,26 +765,11 @@ inline void OnGameTick() {
     return;
   }
 
-  const bool fade_in_use = option_on && !cutscene && limit_valid;
+  const bool fade_in_use = option_on && limit_valid;
   std::array<float, 6> values_to_use = originals;
   if (fade_in_use) {
-    bool changed = !state.have_fit || state.fit_limit != limit;
-    if (!changed) {
-      for (std::size_t k = 0u; k < 6u; ++k) {
-        if (state.fit_originals[k] != originals[k]) {
-          changed = true;
-          break;
-        }
-      }
-    }
-    if (changed) {
-      const CurveFit fit = FitCurve(ToCurve(originals), limit);
-      state.fitted_curve = fit.curve;
-      state.fit_limit = limit;
-      state.fit_originals = originals;
-      state.have_fit = true;
-    }
-    values_to_use = FromCurve(state.fitted_curve);
+    const CurveFit fit = FitWithCache(originals, limit);
+    values_to_use = FromCurve(fit.curve);
   }
 
   const uint8_t* world = nullptr;
@@ -552,7 +799,7 @@ inline void OnGameTick() {
         0.7f * limit));
   }
 
-  ProcessMaterials(live_count, limit, fade_in_use);
+  ProcessMaterials(live_count, scale, option_on);
 
 #ifdef FATE_EXTRA_TRACY
   plot(fade_in_use ? limit : 0.f);
@@ -678,18 +925,16 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   state.tick = 0u;
   state.last_option = false;
   state.last_cutscene = false;
+  state.cutscene_ticks = 0u;
   state.warned_values = false;
-  state.have_fit = false;
-  state.fit_limit = 0.f;
-  state.fit_originals = {};
-  state.fitted_curve = {};
+  state.warned_camera = false;
   state.last_logged_limit = 0.f;
   state.pass_serial = 0u;
   state.changed = {};
   state.changed_count = 0u;
-  state.parent_fits = {};
-  state.parent_fit_count = 0u;
-  state.parent_fit_next = 0u;
+  state.fit_cache = {};
+  state.fit_cache_count = 0u;
+  state.fit_cache_next = 0u;
   state.device = nullptr;
   state.installed = false;
 }

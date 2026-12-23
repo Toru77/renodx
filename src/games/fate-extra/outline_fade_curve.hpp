@@ -21,6 +21,13 @@ struct CurveFit {
   float error = 0.f;
 };
 
+struct FarCurveResult {
+  OutlineCurve curve = {};
+  float exact_from = 0.f;
+  float fade_start = 0.f;
+  float switch_distance = 0.f;
+};
+
 inline float WidthFactor(const OutlineCurve& curve, float distance) {
   const float near_weight =
       std::clamp((distance - curve.near_distance) / curve.focus_distance, 0.f, 1.f);
@@ -99,6 +106,33 @@ inline CurveFit FitCurve(const OutlineCurve& original, float limit) {
     }
   }
   return best;
+}
+
+// Keeps the original far segment until fade_start, then falls linearly to zero
+// at limit. Only meaningful when exact_from < fade_start.
+inline FarCurveResult FarCurve(const OutlineCurve& original, float limit) {
+  const float fade_start = 0.7f * limit;
+  const float end = std::min(original.far_distance, fade_start);
+  const float slope =
+      (original.focus_size - original.far_size)
+      / (original.far_distance - original.focus_distance);
+  const float flat = original.far_size + slope * (original.far_distance - end);
+  const float exact_from =
+      std::max(original.focus_distance, original.near_distance + original.focus_distance);
+  return {
+      .curve =
+          {
+              .near_distance = end - fade_start,
+              .focus_distance = fade_start,
+              .far_distance = limit,
+              .near_size = flat + slope * fade_start,
+              .focus_size = flat,
+              .far_size = 0.f,
+          },
+      .exact_from = exact_from,
+      .fade_start = fade_start,
+      .switch_distance = (exact_from + fade_start) / 2.f,
+  };
 }
 
 }  // namespace fate_extra::outline_fade
