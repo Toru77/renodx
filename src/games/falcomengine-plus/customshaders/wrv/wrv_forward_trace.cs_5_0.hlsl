@@ -106,8 +106,7 @@ void main(uint2 p : SV_DispatchThreadID)
   const float3 view_dir = normalize(position - camera);
 
   float3 normal = 0.0;
-  const float opaque_depth = g_depth.Load(int3(trace_p, 0)).x;
-  if (wrv_pass_flags.y != 0u || abs(depth - opaque_depth) <= 2e-4)
+  if (wrv_pass_flags.y != 0u)
   {
     normal = DecodeFalcomMrtNormalAsGame(g_mrt0.Load(int3(trace_p, 0)).xy);
   }

@@ -37,7 +37,7 @@ void main(uint2 p : SV_DispatchThreadID)
   const float3 centre_rgb = centre_sample.rgb;
   const float opaque_depth = g_depth.Load(int3(p, 0)).x;
   const float centre_depth = opaque ? opaque_depth : float(packed >> 8u) * (1.0 / 16777215.0);
-  const bool use_normal = opaque || abs(centre_depth - opaque_depth) <= 2e-4;
+  const bool use_normal = opaque;
   const float3 centre_normal = use_normal ? DecodeFalcomMrtNormalAsGame(g_mrt0.Load(int3(p, 0)).xy) : float3(0.0, 0.0, 0.0);
 
   float3 sum = 0.0;
