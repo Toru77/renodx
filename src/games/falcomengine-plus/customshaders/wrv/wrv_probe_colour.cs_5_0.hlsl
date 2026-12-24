@@ -85,7 +85,8 @@ void main(uint3 tid : SV_DispatchThreadID)
 
   const float4 world_h = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0), viewProjInv_g);
   const float3 world = world_h.xyz / max(world_h.w, 1e-6);
-  if (length(world - position) > WrvProbeThickness(distance, abs(dot(normal, direction)))) return;
+  const float match_tolerance = max(WrvProbeThickness(distance, abs(dot(normal, direction))), distance * 0.03);
+  if (length(world - position) > match_tolerance) return;
 
   float3 colour = g_color.SampleLevel(g_linear_sampler, uv, 0.0).rgb;
   colour *= min(1.0, kWrvReflCacheMaxValue / max(max(colour.r, max(colour.g, colour.b)), 1e-6));

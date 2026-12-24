@@ -22,6 +22,13 @@ RWTexture2DArray<uint> g_wrv_probe : register(u1);
 cbuffer cb_scene_probe : register(b0)
 {
   float3 sceneShadowColor_g : packoffset(c27);
+  float fogNearDistance_g : packoffset(c29.z);
+  float fogFadeRangeInv_g : packoffset(c29.w);
+  float3 fogColor_g : packoffset(c30);
+  float fogIntensity_g : packoffset(c30.w);
+  float fogHeight_g : packoffset(c31);
+  float fogHeightRangeInv_g : packoffset(c31.y);
+  float fogExp_g : packoffset(c32);
   float4 lightProbe_g[9] : packoffset(c37);
   float4 mapColor_g : packoffset(c47);
 };
@@ -79,7 +86,18 @@ float4 main(WrvProbeOutput input) : SV_Target0
       ? clamp(mapColor_g.rgb, 0.0, 2.0)
       : float3(1.0, 1.0, 1.0);
   const float brightness = clamp(isfinite(wrv_probe_back_centre.w) ? wrv_probe_back_centre.w : 1.0, 0.25, 3.0);
-  const float3 lit = max(albedo * (direct_sun + ambient) * map_tint * brightness, 0.0);
+  float3 lit = max(albedo * (direct_sun + ambient) * map_tint * brightness, 0.0);
+  if (isfinite(fogNearDistance_g) && isfinite(fogFadeRangeInv_g) && fogFadeRangeInv_g > 0.0
+      && isfinite(fogIntensity_g) && fogIntensity_g > 0.0 && all(isfinite(fogColor_g))) {
+    const float fog_dist = saturate((distance - fogNearDistance_g) * fogFadeRangeInv_g);
+    const float fog_exp = (isfinite(fogExp_g) && fogExp_g > 0.0) ? fogExp_g : 1.0;
+    float fog_factor = 1.0 - pow(max(1.0 - fog_dist, 1e-6), fog_exp);
+    if (isfinite(fogHeightRangeInv_g) && abs(fogHeightRangeInv_g) > 1e-6) {
+      fog_factor *= saturate((input.world.y - fogHeight_g) * fogHeightRangeInv_g);
+    }
+    fog_factor = saturate(fog_factor * fogIntensity_g);
+    lit = lerp(lit, max(fogColor_g, 0.0), fog_factor);
+  }
 
   InterlockedMin(g_wrv_probe[uint3((uint2)pixel, input.face)], WrvProbePack(distance, range, normal));
   if (input.has_uv > 0.5) {
