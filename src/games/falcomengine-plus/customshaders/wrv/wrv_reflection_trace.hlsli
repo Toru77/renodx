@@ -321,7 +321,15 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
       const float2 history_uv = CustomTAA_Reproject(hit.xy, depth, point_sampler, motion, linear_sampler,
                                                     motion_texel_size, float2(1.0, 1.0), motion_pixels, depth_spread);
       if (all(history_uv >= 0.0) && all(history_uv <= 1.0)) {
-        radiance = max(scene.SampleLevel(linear_sampler, history_uv, lod).rgb, 0.0);
+        const float edge_keep = 1.0 - smoothstep(0.05, 0.25, depth_spread);
+        const float sample_lod = lod * edge_keep;
+        radiance = max(scene.SampleLevel(linear_sampler, history_uv, sample_lod).rgb, 0.0);
+        confidence *= edge_keep;
+        if (confidence <= 1e-4) {
+          confidence = 0.0;
+          reject = 8u;
+          result.occluded_hit = false;
+        }
       } else {
         confidence = 0.0;
         reject = 8u;

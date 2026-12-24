@@ -82,7 +82,7 @@ inline constexpr size_t kMaxFoliagePairEntries = 8192u;
 // M3.22 reflection probe fill: fixed per-frame triangle and indirect caps (the probe has no Custom tier to tune them) and
 // the frame cap that ends a fill the capture can never make quiet.
 inline constexpr uint64_t kProbeTrianglesPerFrame = 1000000u;
-inline constexpr uint32_t kProbeIndirectPerFrame = 16u;
+inline constexpr uint32_t kProbeIndirectPerFrame = 128u;
 inline constexpr uint64_t kProbeFillMaxFrames = 90u;
 // M3.24a: a 1024-texel probe face has 11 mip levels, so the per-level colour views are sized for the largest probe.
 inline constexpr uint32_t kProbeColourMipLevels = 11u;
