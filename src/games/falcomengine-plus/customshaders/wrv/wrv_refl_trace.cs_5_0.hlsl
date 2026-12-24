@@ -153,6 +153,7 @@ void main(uint2 tp : SV_DispatchThreadID)
   float3 cache_radiance = 0.0;
   float cache_weight = 0.0;
   float probe_code = 0.0;
+  bool probe_thick = false;
   if (ssr_weight < 0.99) {
     // M3.24b: the probe is the only hit path, shared with water; it also runs the world-cache lookup and the probe colour
     // lerp, so this pass reads those two results instead of repeating them.
@@ -165,6 +166,7 @@ void main(uint2 tp : SV_DispatchThreadID)
     hit = reflection.hit;
     cache_radiance = reflection.cache_radiance;
     cache_weight = reflection.cache_weight;
+    probe_thick = (reflection.probe_result == 2u);
     // M3.23b/M3.24c/M3.24e: 0 when the trace did not run the probe, else the shared colour-aware result / 6. It is the
     // same mapping the Water Source view paints, so the two views cannot disagree.
     probe_code = (float)WrvReflectionSourceCode(reflection.probe_result, reflection.fill_source,
@@ -175,8 +177,16 @@ void main(uint2 tp : SV_DispatchThreadID)
   // M3.2: the screen-space hit replaces the share its weight covers; the rest keeps the probe trace (with its own
   // fallback). The resolve's coverage, and so t52.a, is whichever of the two actually supplied the reflection.
   ssr_weight = smoothstep(0.05, 0.95, ssr_weight);
-  radiance = lerp(radiance, ssr.rgb, ssr_weight);
-  if (ssr_weight > 0.5) hit_distance = ssr_distance;
+  if (probe_thick && ssr_weight > 0.01) {
+    // Do not lerp valid SSR pixels with the probe's thick-hit fallback along the occlusion rim; promote SSR cleanly so
+    // darkened fallback cannot leak into wrv_refl_fill_seed.
+    radiance = ssr.rgb;
+    ssr_weight = 1.0;
+    hit_distance = ssr_distance;
+  } else {
+    radiance = lerp(radiance, ssr.rgb, ssr_weight);
+    if (ssr_weight > 0.5) hit_distance = ssr_distance;
+  }
 
   g_refl_trace[tp] = float4(WrvClampFp16(radiance), saturate(max(occlusion, ssr_weight)));
   g_refl_trace_distance[tp] = min(hit_distance, 65000.0);

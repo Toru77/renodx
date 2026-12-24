@@ -571,9 +571,23 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
                                 result.occlusion);
       result.fill_source = 2u;
     }
+  } else if (result.probe_result == 2u && wrv_probe_trace.w >= 0.5f) {
+    // Thick-hit occlusion nook: sample the probe colour cube along the reflection direction at a coarse mip before
+    // falling back to sky (which is near-black indoors). Keep probe_result == 2u so hole-fill still runs cleanly.
+    float3 fill = 0.0;
+    const float3 dir_point = wrv_probe_front_centre.xyz + reflection_dir * max(wrv_probe_params.x * 0.5, 1.0);
+    if (WrvProbeColourFill(dir_point, probe_colour, sky_sampler, max(probe_lod, 2.0), fill)) {
+      result.radiance = fill;
+      result.occlusion = 1.0;
+      result.fill_source = 1u;
+    } else {
+      WrvReflectionMissFallback(reflection_dir, tuned_roughness, sky, env_cube, sky_sampler, result.radiance,
+                                result.occlusion);
+    }
   } else {
-    // Miss, thick hit or unavailable probe: a thick hit means the probe cannot see that space, so its candidate surface
-    // is an occluder's and the reflection shows no hit, no hit distance and no hit point to recolour.
+    // Miss, thick hit (with probe colour off) or unavailable probe: a thick hit means the probe cannot see that space,
+    // so its candidate surface is an occluder's and the reflection shows no hit, no hit distance and no hit point to
+    // recolour.
     WrvReflectionMissFallback(reflection_dir, tuned_roughness, sky, env_cube, sky_sampler, result.radiance,
                               result.occlusion);
   }
