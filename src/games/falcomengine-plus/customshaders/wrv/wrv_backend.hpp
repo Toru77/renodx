@@ -440,7 +440,7 @@ struct WrvBackendState {
   ID3D11Buffer* probe_cb = nullptr;
   ID3D11GeometryShader* probe_shadow_gs = nullptr;
   ID3D11GeometryShader* probe_camera_gs = nullptr;
-  ID3D11GeometryShader* probe_camera_uv_gs = nullptr;
+  std::array<ID3D11GeometryShader*, 6> probe_camera_uv_gs = {};
   ID3D11DepthStencilState* probe_depth_state = nullptr;
   ID3D11BlendState* probe_blend_state = nullptr;
   ID3D11PixelShader* probe_ps = nullptr;
@@ -1534,7 +1534,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.probe_ps);
   ReleaseCom(state.probe_shadow_gs);
   ReleaseCom(state.probe_camera_gs);
-  ReleaseCom(state.probe_camera_uv_gs);
+  for (auto*& gs : state.probe_camera_uv_gs) ReleaseCom(gs);
   ReleaseCom(state.probe_depth_state);
   ReleaseCom(state.probe_blend_state);
   ReleaseCom(state.reflection_cb);
@@ -1986,8 +1986,13 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
   if (state.probe_camera_gs == nullptr) {
     CompileGeometryShader(device, "WrvProbeCameraGS", &state.probe_camera_gs);
   }
-  if (state.probe_camera_uv_gs == nullptr) {
-    CompileGeometryShader(device, "WrvProbeCameraUvGS", &state.probe_camera_uv_gs);
+  static constexpr const char* kProbeUvGsNames[6] = {
+      "WrvProbeCameraUvReg1GS", "WrvProbeCameraUvReg2GS", "WrvProbeCameraUvReg3GS",
+      "WrvProbeCameraUvReg4GS", "WrvProbeCameraUvReg5GS", "WrvProbeCameraUvReg6GS"};
+  for (uint32_t i = 0u; i < 6u; ++i) {
+    if (state.probe_camera_uv_gs[i] == nullptr) {
+      CompileGeometryShader(device, kProbeUvGsNames[i], &state.probe_camera_uv_gs[i]);
+    }
   }
   if (state.probe_depth_state == nullptr) {
     const D3D11_DEPTH_STENCIL_DESC desc = {
@@ -5949,8 +5954,9 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   ID3D11GeometryShader* probe_gs = state.probe_camera_gs;
   if (shadow) {
     probe_gs = state.probe_shadow_gs;
-  } else if (vertex.has_texcoord0 && state.probe_camera_uv_gs != nullptr) {
-    probe_gs = state.probe_camera_uv_gs;
+  } else if (vertex.texcoord0_reg >= 1 && vertex.texcoord0_reg <= 6
+             && state.probe_camera_uv_gs[static_cast<size_t>(vertex.texcoord0_reg - 1)] != nullptr) {
+    probe_gs = state.probe_camera_uv_gs[static_cast<size_t>(vertex.texcoord0_reg - 1)];
   }
   PassBegin(context, profiler::WrvGpuRow::REFL_PROBE_CAPTURE);
   const WrvReplayDraw probe_draw = {

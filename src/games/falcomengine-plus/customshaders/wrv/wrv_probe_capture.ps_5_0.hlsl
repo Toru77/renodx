@@ -48,7 +48,8 @@ float4 main(WrvProbeOutput input) : SV_Target0
   float3 albedo = float3(0.45, 0.45, 0.45);
   if (input.has_uv > 0.5) {
     const float4 tex = g_albedo.SampleGrad(g_albedo_sampler, input.uv, uv_dx, uv_dy);
-    if (tex.a < 0.33) discard;
+    // Falcom opaque diffuse textures pack material masks/roughness in t0.a (often 0 on matte
+    // banners and walls), so do not alpha-discard here.
     albedo = all(isfinite(tex.rgb)) ? max(tex.rgb, 0.0) : albedo;
   }
 

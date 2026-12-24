@@ -342,17 +342,35 @@ void WrvProbeCameraGS(triangle WrvVoxelInput input[3], uint instance : SV_GSInst
   EmitProbeFace(world, uv, false, instance, stream);
 }
 
-[instance(6)]
-[maxvertexcount(3)]
-void WrvProbeCameraUvGS(triangle WrvProbeUvInput input[3], uint instance : SV_GSInstanceID,
-                        inout TriangleStream<WrvProbeOutput> stream)
-{
-  float4 clip[3] = {input[0].position, input[1].position, input[2].position};
-  float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)};
-  float2 uv[3] = {input[0].uv, input[1].uv, input[2].uv};
-  if (!WrvCameraWorldTriangle(clip, world)) return;
-  EmitProbeFace(world, uv, true, instance, stream);
+// D3D11 VS->GS linkage matches by output register index (v0, v1, ...), not semantic name.
+// Provide one UV GS per TEXCOORD0 register slot (v1..v6) so every Falcom rigid VS maps
+// its real UV register without reading NORMAL/COLOR/TANGENT by mistake.
+struct WrvProbeUvReg1Input { float4 position : SV_Position; float2 uv : TEXCOORD0; };
+struct WrvProbeUvReg2Input { float4 position : SV_Position; float4 p1 : PAD0; float2 uv : TEXCOORD0; };
+struct WrvProbeUvReg3Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float2 uv : TEXCOORD0; };
+struct WrvProbeUvReg4Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 p3 : PAD2; float2 uv : TEXCOORD0; };
+struct WrvProbeUvReg5Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 p3 : PAD2; float4 p4 : PAD3; float2 uv : TEXCOORD0; };
+struct WrvProbeUvReg6Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 p3 : PAD2; float4 p4 : PAD3; float4 p5 : PAD4; float2 uv : TEXCOORD0; };
+
+#define WRV_PROBE_CAMERA_UV_GS(NAME, INPUT_TYPE) \
+[instance(6)] \
+[maxvertexcount(3)] \
+void NAME(triangle INPUT_TYPE input[3], uint instance : SV_GSInstanceID, \
+          inout TriangleStream<WrvProbeOutput> stream) \
+{ \
+  float4 clip[3] = {input[0].position, input[1].position, input[2].position}; \
+  float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)}; \
+  float2 uv[3] = {input[0].uv, input[1].uv, input[2].uv}; \
+  if (!WrvCameraWorldTriangle(clip, world)) return; \
+  EmitProbeFace(world, uv, true, instance, stream); \
 }
+
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg1GS, WrvProbeUvReg1Input)
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg2GS, WrvProbeUvReg2Input)
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg3GS, WrvProbeUvReg3Input)
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg4GS, WrvProbeUvReg4Input)
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg5GS, WrvProbeUvReg5Input)
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg6GS, WrvProbeUvReg6Input)
 )hlsl";
 
 }  // namespace internal

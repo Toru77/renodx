@@ -134,8 +134,8 @@ struct VertexShaderInfo {
   int32_t scene_cb_slot = -1;
   // Light-view shader whose cb_shadow starts with shadowViewProj_g, so an identity binding makes SV_Position world space.
   bool shadow_world_compatible = false;
-  // True when the VS output signature exports TEXCOORD0 with at least .xy for textured probe capture.
-  bool has_texcoord0 = false;
+  // Output register index (1..6) of TEXCOORD0 (.xy) for textured probe capture, or -1 if absent.
+  int32_t texcoord0_reg = -1;
 };
 
 struct PixelShaderInfo {
@@ -1500,10 +1500,11 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
       vs_class = reflection.HasInput("POSITION", 0u) ? contract::ClassifyVertexMotion(reflection)
                                                       : contract::VsClass::NoPosition;
     }
-    bool has_texcoord0 = false;
+    int32_t texcoord0_reg = -1;
     for (const auto& output : reflection.outputs) {
-      if (output.semantic == "TEXCOORD" && output.semantic_index == 0u && (output.mask & 0x3u) == 0x3u) {
-        has_texcoord0 = true;
+      if (output.semantic == "TEXCOORD" && output.semantic_index == 0u && (output.mask & 0x3u) == 0x3u
+          && output.reg >= 1u && output.reg <= 6u) {
+        texcoord0_reg = static_cast<int32_t>(output.reg);
         break;
       }
     }
@@ -1511,7 +1512,7 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
         .hash = shader_hash,
         .view = contract::ClassifyVertexView(reflection),
         .vs_class = vs_class,
-        .has_texcoord0 = has_texcoord0,
+        .texcoord0_reg = texcoord0_reg,
     };
     if (vertex.view == contract::VsView::Light) {
       for (const auto& resource : reflection.resources) {
