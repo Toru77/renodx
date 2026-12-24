@@ -3286,6 +3286,8 @@ struct WrvReplayDraw {
   ID3D11Buffer* constants = nullptr;
   uint32_t constants_slot = 0u;
   ID3D11Buffer* ps_clipmap_cb = nullptr;
+  bool bind_ps_scene_cb = false;
+  ID3D11Buffer* ps_scene_cb = nullptr;
   uint32_t size = 0u;
 };
 
@@ -3325,6 +3327,9 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
   ID3D11Buffer* saved_ps_clipmap_cb = nullptr;
   UINT saved_ps_clipmap_first = 0u;
   UINT saved_ps_clipmap_count = 0u;
+  ID3D11Buffer* saved_ps_scene_cb = nullptr;
+  UINT saved_ps_scene_first = 0u;
+  UINT saved_ps_scene_count = 0u;
   ID3D11DeviceContext1* context1 = nullptr;
   if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&context1)))) {
     context1->GSGetConstantBuffers1(0u, 14u, saved_gs_cb.data(), saved_gs_first.data(), saved_gs_count.data());
@@ -3334,11 +3339,17 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
       context1->PSGetConstantBuffers1(11u, 1u, &saved_ps_clipmap_cb, &saved_ps_clipmap_first,
                                       &saved_ps_clipmap_count);
     }
+    if (draw.bind_ps_scene_cb) {
+      context1->PSGetConstantBuffers1(0u, 1u, &saved_ps_scene_cb, &saved_ps_scene_first, &saved_ps_scene_count);
+    }
   } else {
     context->GSGetConstantBuffers(0u, 14u, saved_gs_cb.data());
     context->PSGetConstantBuffers(draw.constants_slot, 1u, &saved_ps_constant);
     if (draw.ps_clipmap_cb != nullptr) {
       context->PSGetConstantBuffers(11u, 1u, &saved_ps_clipmap_cb);
+    }
+    if (draw.bind_ps_scene_cb) {
+      context->PSGetConstantBuffers(0u, 1u, &saved_ps_scene_cb);
     }
   }
   context->GSGetShader(&saved_gs, nullptr, nullptr);
@@ -3391,6 +3402,9 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
   }
   if (draw.ps_clipmap_cb != nullptr) {
     context->PSSetConstantBuffers(11u, 1u, &draw.ps_clipmap_cb);
+  }
+  if (draw.bind_ps_scene_cb) {
+    context->PSSetConstantBuffers(0u, 1u, &draw.ps_scene_cb);
   }
   if (!shadow && scene_cb != nullptr) {
     context->GSSetConstantBuffers(2u, 1u, &scene_cb);
@@ -3452,6 +3466,13 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
                                         &saved_ps_clipmap_count);
       }
     }
+    if (draw.bind_ps_scene_cb) {
+      if (saved_ps_scene_cb == nullptr || (saved_ps_scene_first == 0u && saved_ps_scene_count == 4096u)) {
+        context->PSSetConstantBuffers(0u, 1u, &saved_ps_scene_cb);
+      } else {
+        context1->PSSetConstantBuffers1(0u, 1u, &saved_ps_scene_cb, &saved_ps_scene_first, &saved_ps_scene_count);
+      }
+    }
     if (shadow && shadow_slot >= 0) {
       if (saved_shadow_cb == nullptr || (saved_shadow_first == 0u && saved_shadow_count == 4096u)) {
         context->VSSetConstantBuffers(static_cast<UINT>(shadow_slot), 1u, &saved_shadow_cb);
@@ -3467,11 +3488,15 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
     if (draw.ps_clipmap_cb != nullptr) {
       context->PSSetConstantBuffers(11u, 1u, &saved_ps_clipmap_cb);
     }
+    if (draw.bind_ps_scene_cb) {
+      context->PSSetConstantBuffers(0u, 1u, &saved_ps_scene_cb);
+    }
     if (shadow && shadow_slot >= 0) {
       context->VSSetConstantBuffers(static_cast<UINT>(shadow_slot), 1u, &saved_shadow_cb);
     }
   }
   if (saved_shadow_cb != nullptr) saved_shadow_cb->Release();
+  if (saved_ps_scene_cb != nullptr) saved_ps_scene_cb->Release();
   if (saved_ps_clipmap_cb != nullptr) saved_ps_clipmap_cb->Release();
   if (saved_ps_constant != nullptr) saved_ps_constant->Release();
   for (auto* buffer : saved_gs_cb) {
@@ -5975,6 +6000,8 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
       .constants = state.probe_cb,
       .constants_slot = 9u,
       .ps_clipmap_cb = state.clipmap_cb,
+      .bind_ps_scene_cb = true,
+      .ps_scene_cb = shadow ? nullptr : scene_cb,
       .size = state.probe_resolution,
   };
   ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, probe_draw);
@@ -6098,11 +6125,28 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
             : 0u;
         const bool quiet = state.probe_frame_captures == 0u && state.probe_frame_deferred == 0u;
         if ((fill_frames >= 1u && quiet) || fill_frames >= kProbeFillMaxFrames) {
-          // M5 Phase 1: probe_colour_tex[1] mip 0 was rendered directly with lit albedo during CaptureProbeDraw, so
-          // rebuild its colour mip chain directly before swapping front <-> back (no screen/voxel gather overwrite).
+          // Carry over only screen-lit refined texels (alpha > 0.65) onto the fresh direct-lit back probe before
+          // rebuilding mips and swapping front <-> back.
           if (state.probe_colour_tex[1] != nullptr) {
             SavedComputeState saved_compute;
             saved_compute.Save(context);
+            if (state.probe_front_valid && state.probe_colour_gather_cs != nullptr
+                && state.probe_srv[0] != nullptr && state.probe_colour_srv[0] != nullptr
+                && state.probe_srv[1] != nullptr && state.probe_colour_uav[1] != nullptr
+                && state.probe_cb != nullptr) {
+              std::array<ID3D11ShaderResourceView*, 3> srvs = {
+                  state.probe_srv[0], state.probe_colour_srv[0], state.probe_srv[1]};
+              ID3D11Buffer* probe_cb = state.probe_cb;
+              context->CSSetConstantBuffers(9u, 1u, &probe_cb);
+              context->CSSetShaderResources(0u, 3u, srvs.data());
+              context->CSSetShader(state.probe_colour_gather_cs, nullptr, 0u);
+              context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[1], nullptr);
+              context->Dispatch(CeilDiv(state.probe_resolution, 8u), CeilDiv(state.probe_resolution, 8u),
+                                kWrvFaceCount);
+              context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+              context->CSSetShaderResources(0u, 3u, kNullSrvs);
+              context->CSSetConstantBuffers(9u, 1u, kNullCbs);
+            }
             DispatchProbeColourMips(context, 1u);
             saved_compute.Restore(context);
           }
@@ -7871,12 +7915,6 @@ inline void OnProbeColourCapture(reshade::api::command_list* cmd_list, reshade::
   }
   state.probe_colour_reason = "off";
   if (DesiredTier() == 0u || !ReflectionsActive() || g_refl_probe < 0.5f || g_refl_probe_colour < 0.5f) return;
-  // M5 Phase 2: probe_colour_tex is rendered directly with lit albedo during CaptureProbeDraw; skip screen recolor
-  // so it never fights or pulses against the direct-lit probe on swap.
-  if (state.probe_colour_rtv[0] != nullptr) {
-    state.probe_colour_reason = "direct_lit";
-    return;
-  }
   if (!state.probe_front_valid || state.probe_srv[0] == nullptr || state.probe_colour_srv[0] == nullptr
       || state.probe_colour_uav[0] == nullptr || state.probe_cb == nullptr) {
     state.probe_colour_reason = "no_probe";

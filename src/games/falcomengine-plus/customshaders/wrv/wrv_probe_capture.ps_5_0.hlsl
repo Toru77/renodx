@@ -2,12 +2,13 @@
 //
 // WrvProbeShadowGS / WrvProbeCameraGS / WrvProbeCameraUvGS rasterize one face of the target probe per instance into the
 // matching array slice of the RGBA16F colour cube and D24_UNORM_S8_UINT depth cube. Each pixel outputs direct sun +
-// hemisphere lit colour (sampling the draw's t0/s0 albedo when TEXCOORD1 is present, else a neutral surface albedo) and
-// records the nearest surface's radial distance and normal into g_wrv_probe via InterlockedMin so the depth/normal cube
-// stays synchronized with the colour cube.
+// room-matched cb_scene SH ambient (falling back to hemisphere ambient when cb_scene is unavailable) at alpha 0.5
+// premultiplied so screen-lit refinement can blend toward alpha 1.0, and records the nearest surface's radial distance
+// and normal into g_wrv_probe via InterlockedMin so the depth/normal cube stays synchronized with the colour cube.
 //
 // Inputs: the GS attributes (face, world position, normal, uv, has_uv), t0/s0 the draw's albedo texture and sampler,
-// u1 the target probe's six R32_UINT faces, b9 WrvProbe (range, resolution, target), b11 WrvClipmap (sun dir/color).
+// u1 the target probe's six R32_UINT faces, b0 cb_scene (sceneShadowColor_g, lightProbe_g, mapColor_g), b9 WrvProbe
+// (range, resolution, target), b11 WrvClipmap (sun dir/color).
 
 #include "wrv_common.hlsli"
 #include "wrv_reflection_probe.hlsli"
@@ -17,6 +18,13 @@ SamplerState g_albedo_sampler : register(s0);
 
 // The UAV sits at u1: a pixel shader's u0 shares the register namespace with its render-target output.
 RWTexture2DArray<uint> g_wrv_probe : register(u1);
+
+cbuffer cb_scene_probe : register(b0)
+{
+  float3 sceneShadowColor_g : packoffset(c27);
+  float4 lightProbe_g[9] : packoffset(c37);
+  float4 mapColor_g : packoffset(c47);
+};
 
 struct WrvProbeOutput
 {
@@ -55,15 +63,24 @@ float4 main(WrvProbeOutput input) : SV_Target0
   }
 
   const float3 normal = normalize(input.normal);
+  const float3 sh_raw = lightProbe_g[0].xyz + lightProbe_g[1].xyz * normal.x
+      + lightProbe_g[2].xyz * normal.y + lightProbe_g[3].xyz * normal.z;
+  const bool sh_valid = all(isfinite(sh_raw))
+      && dot(max(lightProbe_g[0].xyz, 0.0), float3(1.0, 1.0, 1.0)) > 1e-4;
+  const float3 shadow_fill = all(isfinite(sceneShadowColor_g)) ? max(sceneShadowColor_g, 0.0) : float3(0.0, 0.0, 0.0);
+  const float3 hemi_fallback = lerp(float3(0.14, 0.13, 0.12), float3(0.36, 0.40, 0.48), normal.y * 0.5 + 0.5);
+  const float3 ambient = sh_valid ? max(sh_raw, 0.0) + shadow_fill * 0.25 : hemi_fallback;
+
   const float sun_len_sq = dot(wrv_sun_dir.xyz, wrv_sun_dir.xyz);
   const float ndl = sun_len_sq > 1e-6 ? saturate(dot(normal, wrv_sun_dir.xyz * rsqrt(sun_len_sq))) : 0.0;
   const float3 sun_color = all(isfinite(wrv_sun_color.rgb)) ? max(wrv_sun_color.rgb, 0.0) : float3(0.0, 0.0, 0.0);
-  const float3 sky_ground = float3(0.14, 0.13, 0.12);
-  const float3 sky_zenith = float3(0.36, 0.40, 0.48);
-  const float3 hemi = lerp(sky_ground, sky_zenith, normal.y * 0.5 + 0.5);
+  const float3 direct_sun = sun_color * ndl * (sh_valid ? 0.35 : 1.0);
+  const float3 map_tint = (all(isfinite(mapColor_g.rgb)) && any(mapColor_g.rgb > 0.0))
+      ? clamp(mapColor_g.rgb, 0.0, 2.0)
+      : float3(1.0, 1.0, 1.0);
   const float brightness = clamp(isfinite(wrv_probe_back_centre.w) ? wrv_probe_back_centre.w : 1.0, 0.25, 3.0);
-  const float3 lit = max(albedo * (sun_color * ndl + hemi) * brightness, 0.0);
+  const float3 lit = max(albedo * (direct_sun + ambient) * map_tint * brightness, 0.0);
 
   InterlockedMin(g_wrv_probe[uint3((uint2)pixel, input.face)], WrvProbePack(distance, range, normal));
-  return float4(lit, 1.0);
+  return float4(lit * 0.5, 0.5);
 }
