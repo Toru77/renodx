@@ -65,6 +65,7 @@
 #include "./customshaders/wrv/wrv_backend.hpp"  // WRV M1: clipmap, voxelizer, relight, aniso mips, debug view
 #include "./customshaders/wrv/wrv_forward.hpp"  // WRV M4.1: forward t17 export and opaque draw-state capture
 #include "./customshaders/wrv/wrv_capture.hpp"  // WRV M1.2: non-blocking debug-view screenshot capture
+#include "./customshaders/wrv/wrv_frame_capture.hpp"  // WRV 1:1 D3D11 frame capturer
 #include "./falcom_opt/opt_report.hpp"
 #include "./falcom_opt/opt_d3d11_vtable_filter.hpp"
 #include "./falcom_opt/opt_timer.hpp"
@@ -18470,6 +18471,25 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   // dispatches present subscribers in registration order.
   reshade::register_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+  reshade::register_event<reshade::addon_event::init_pipeline>(falcom_wrv::frame_capture::OnInitPipeline);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::frame_capture::OnDestroyPipeline);
+  reshade::register_event<reshade::addon_event::clear_render_target_view>(falcom_wrv::frame_capture::OnClearRtv);
+  reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(falcom_wrv::frame_capture::OnClearDsv);
+  reshade::register_event<reshade::addon_event::copy_resource>(falcom_wrv::frame_capture::OnCopyResource);
+  reshade::register_event<reshade::addon_event::draw>(falcom_wrv::frame_capture::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::frame_capture::OnDrawIndexed);
+  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_wrv::frame_capture::OnDrawOrDispatchIndirect);
+  reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::frame_capture::OnDispatch);
+  reshade::register_event<reshade::addon_event::present>(falcom_wrv::frame_capture::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::frame_capture::OnDestroyDevice);
+  if (IsKai()) {
+    falcom_wrv::frame_capture::SetGameName("kai");
+  } else if (IsSora2nd()) {
+    falcom_wrv::frame_capture::SetGameName("sora2nd");
+  } else if (IsSora1st()) {
+    falcom_wrv::frame_capture::SetGameName("sora1st");
+  }
   reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_wrv::OnForwardMapBufferRegion);
   reshade::register_event<reshade::addon_event::destroy_resource>(falcom_wrv::OnForwardDestroyResource);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
@@ -19884,6 +19904,39 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
             break;
           case falcom_wrv::scene_dump::Phase::Idle:
             ImGui::TextDisabled("Captures 1 frame of world geometry, t0 textures, CBs, and GPU buffers.");
+            break;
+        }
+        return false;
+      },
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvDumpFrame1to1",
+      .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "WRV 1:1 D3D11 frame dump",
+      .section = "General WRV",
+      .on_draw = []() {
+        const falcom_wrv::frame_capture::CaptureStatus status = falcom_wrv::frame_capture::GetStatus();
+        if (falcom_wrv::frame_capture::IsBusy(status.phase)) ImGui::BeginDisabled();
+        if (ImGui::Button("Dump 1:1 D3D11 Frame")) falcom_wrv::frame_capture::RequestCapture();
+        if (falcom_wrv::frame_capture::IsBusy(status.phase)) ImGui::EndDisabled();
+        switch (status.phase) {
+          case falcom_wrv::frame_capture::Phase::Armed:
+            ImGui::TextUnformatted("Armed: waiting for next frame...");
+            break;
+          case falcom_wrv::frame_capture::Phase::Capturing:
+            ImGui::TextUnformatted("Capturing 1:1 D3D11 frame...");
+            break;
+          case falcom_wrv::frame_capture::Phase::Done:
+            ImGui::Text("Done: %u cmds, %u draws, %u resources (%s)", status.command_count, status.draw_count,
+                        status.resource_count, status.output_directory.c_str());
+            break;
+          case falcom_wrv::frame_capture::Phase::Failed:
+            ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "Failed: %s", status.error.c_str());
+            break;
+          case falcom_wrv::frame_capture::Phase::Idle:
+            ImGui::TextDisabled("Captures 1 full frame of native D3D11 draws, shaders, resources, and backbuffer.");
             break;
         }
         return false;
@@ -22638,6 +22691,18 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_extended_shadows::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+  reshade::unregister_event<reshade::addon_event::init_pipeline>(falcom_wrv::frame_capture::OnInitPipeline);
+  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::frame_capture::OnDestroyPipeline);
+  reshade::unregister_event<reshade::addon_event::clear_render_target_view>(falcom_wrv::frame_capture::OnClearRtv);
+  reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(falcom_wrv::frame_capture::OnClearDsv);
+  reshade::unregister_event<reshade::addon_event::copy_resource>(falcom_wrv::frame_capture::OnCopyResource);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::frame_capture::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::frame_capture::OnDrawIndexed);
+  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_wrv::frame_capture::OnDrawOrDispatchIndirect);
+  reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::frame_capture::OnDispatch);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::frame_capture::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::frame_capture::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_wrv::OnForwardMapBufferRegion);
   reshade::unregister_event<reshade::addon_event::destroy_resource>(falcom_wrv::OnForwardDestroyResource);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
