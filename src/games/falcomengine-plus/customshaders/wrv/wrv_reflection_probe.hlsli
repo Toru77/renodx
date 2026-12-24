@@ -195,6 +195,7 @@ bool WrvProbeColour(float3 hit, Texture2DArray<uint> depth, Texture2DArray<float
   const float2 fraction = coord - (float2)base;
   float3 sum = 0.0;
   float weight_sum = 0.0;
+  float coverage_sum = 0.0;
   [unroll]
   for (uint corner = 0u; corner < 4u; ++corner) {
     const int2 neighbour = int2((int)(corner & 1u), (int)(corner >> 1u));
@@ -210,10 +211,11 @@ bool WrvProbeColour(float3 hit, Texture2DArray<uint> depth, Texture2DArray<float
     if (abs(hit_distance - WrvProbeDistance(word, range)) > WrvProbeThickness(hit_distance, incidence)) continue;
     sum += stored.rgb * bilinear;
     weight_sum += bilinear * stored.a;
+    coverage_sum += bilinear * saturate(stored.a * 2.0);
   }
   if (weight_sum <= 0.0) return false;
   value = sum / weight_sum;
-  weight = weight_sum;
+  weight = saturate(coverage_sum);
   if (lod > 0.0) {
     const float4 filtered = colour.SampleLevel(colour_sampler, float3(plane * 0.5 + 0.5, (float)face), lod);
     if (filtered.a > 1e-4) value = filtered.rgb / filtered.a;
