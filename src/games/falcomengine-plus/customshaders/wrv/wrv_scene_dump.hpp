@@ -66,6 +66,16 @@ struct TextureHeader {
 };
 static_assert(sizeof(TextureHeader) == 16u);
 
+enum class DrawCategory : uint32_t {
+  GBufferRigid = 0,
+  Shadow = 1,
+  Skinned = 2,
+  Foliage = 3,
+  AlphaTested = 4,
+  Forward = 5,
+  Other = 6,
+};
+
 struct DrawRecord {
   uint32_t id = 0u;
   uint64_t vertex_offset = 0u;
@@ -76,6 +86,7 @@ struct DrawRecord {
   int32_t tex_id = -1;
   uint32_t vs_hash = 0u;
   uint32_t ps_hash = 0u;
+  uint32_t category = 0u;
 };
 
 struct DumpPublication {
@@ -622,6 +633,20 @@ inline void DumpTexture2D(ID3D11DeviceContext* context, ID3D11Device* device, ID
   staging->Release();
 }
 
+inline void DumpSrvTexture2D(ID3D11DeviceContext* context, ID3D11Device* device, ID3D11ShaderResourceView* srv,
+                             const std::filesystem::path& path) {
+  if (context == nullptr || device == nullptr || srv == nullptr) return;
+  ID3D11Resource* res = nullptr;
+  srv->GetResource(&res);
+  if (res == nullptr) return;
+  D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+  res->GetType(&dim);
+  if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+    DumpTexture2D(context, device, static_cast<ID3D11Texture2D*>(res), path, 1u);
+  }
+  res->Release();
+}
+
 inline void DumpEnvCube(ID3D11DeviceContext* context, ID3D11Device* device, ID3D11ShaderResourceView* env_srv,
                         const std::filesystem::path& path) {
   DumpState& dump = g_dump;
@@ -850,7 +875,7 @@ inline void OnFrameStart(ID3D11Device* device, WrvGameProfile profile, bool dept
 inline void ObserveDraw(ID3D11DeviceContext* context, ID3D11Device* device, bool shadow, bool foliage,
                         const falcom_wrv::internal::VertexShaderInfo& vertex,
                         const falcom_wrv::internal::DrawCall& call, uint32_t ps_hash,
-                        ID3D11Buffer* identity_shadow_cb, ID3D11Buffer* probe_cb) {
+                        ID3D11Buffer* identity_shadow_cb, ID3D11Buffer* probe_cb, DrawCategory category) {
   if (CurrentPhase() != Phase::Capturing) return;
   DumpState& dump = g_dump;
   if (dump.so_buffer == nullptr || dump.so_staging == nullptr || dump.so_query == nullptr) return;
@@ -996,6 +1021,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, ID3D11Device* device, bool
       .tex_id = tex_id,
       .vs_hash = vertex.hash,
       .ps_hash = ps_hash,
+      .category = static_cast<uint32_t>(category),
   });
   dump.total_vertices += verts_written;
 }
@@ -1003,8 +1029,10 @@ inline void ObserveDraw(ID3D11DeviceContext* context, ID3D11Device* device, bool
 inline void OnLighting(ID3D11DeviceContext* context, ID3D11Buffer* scene_cb, ID3D11Buffer* probe_cb,
                        ID3D11Buffer* refl_cb, ID3D11Buffer* clipmap_cb, ID3D11Texture2D* sky_resolved,
                        ID3D11ShaderResourceView* env_cube_srv, ID3D11Texture2D* probe_front,
-                       ID3D11Texture2D* probe_colour, ID3D11Texture2D* scene_color, uint32_t probe_res,
-                       float probe_range, const std::array<float, 3>& probe_centre) {
+                       ID3D11Texture2D* probe_colour, ID3D11Texture2D* scene_color,
+                       ID3D11ShaderResourceView* gbuffer_depth_srv, ID3D11ShaderResourceView* gbuffer_mrt0_srv,
+                       ID3D11ShaderResourceView* gbuffer_mrt1_srv, ID3D11ShaderResourceView* gbuffer_mrt2_srv,
+                       uint32_t probe_res, float probe_range, const std::array<float, 3>& probe_centre) {
   if (CurrentPhase() != Phase::Capturing || g_dump.lighting_dumped) return;
   ID3D11Device* device = nullptr;
   context->GetDevice(&device);
@@ -1023,6 +1051,10 @@ inline void OnLighting(ID3D11DeviceContext* context, ID3D11Buffer* scene_cb, ID3
   DumpTexture2D(context, device, probe_front, dump.directory / "probe_front.bin", 6u);
   DumpTexture2D(context, device, probe_colour, dump.directory / "probe_colour.bin", 6u);
   DumpTexture2D(context, device, scene_color, dump.directory / "scene_color.bin", 1u);
+  DumpSrvTexture2D(context, device, gbuffer_depth_srv, dump.directory / "gbuffer_depth.bin");
+  DumpSrvTexture2D(context, device, gbuffer_mrt0_srv, dump.directory / "gbuffer_mrt0.bin");
+  DumpSrvTexture2D(context, device, gbuffer_mrt1_srv, dump.directory / "gbuffer_mrt1.bin");
+  DumpSrvTexture2D(context, device, gbuffer_mrt2_srv, dump.directory / "gbuffer_mrt2.bin");
   device->Release();
   dump.lighting_dumped = true;
 }
@@ -1037,20 +1069,8 @@ inline void OnWater(ID3D11DeviceContext* context, ID3D11ShaderResourceView* wate
   dump.water_w = water_w;
   dump.water_h = water_h;
 
-  const auto dump_srv = [&](ID3D11ShaderResourceView* srv, const char* filename) {
-    if (srv == nullptr) return;
-    ID3D11Resource* res = nullptr;
-    srv->GetResource(&res);
-    if (res == nullptr) return;
-    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
-    res->GetType(&dim);
-    if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
-      DumpTexture2D(context, device, static_cast<ID3D11Texture2D*>(res), dump.directory / filename, 1u);
-    }
-    res->Release();
-  };
-  dump_srv(water_depth_srv, "water_depth.bin");
-  dump_srv(water_mrt0_srv, "water_mrt0.bin");
+  DumpSrvTexture2D(context, device, water_depth_srv, dump.directory / "water_depth.bin");
+  DumpSrvTexture2D(context, device, water_mrt0_srv, dump.directory / "water_mrt0.bin");
   device->Release();
   dump.water_dumped = true;
 }
@@ -1075,11 +1095,11 @@ inline void OnPresent() {
   {
     std::ofstream draws_file(dump.directory / "draws.csv", std::ios::trunc);
     if (draws_file.is_open()) {
-      draws_file << "id,vertex_offset,vertex_count,shadow,foliage,has_uv,tex_id,vs_hash,ps_hash\n";
+      draws_file << "id,vertex_offset,vertex_count,shadow,foliage,has_uv,tex_id,vs_hash,ps_hash,category\n";
       for (const DrawRecord& record : dump.draws) {
-        draws_file << std::format("{},{},{},{},{},{},{},{},{}\n", record.id, record.vertex_offset, record.vertex_count,
-                                  record.shadow, record.foliage, record.has_uv, record.tex_id, record.vs_hash,
-                                  record.ps_hash);
+        draws_file << std::format("{},{},{},{},{},{},{},{},{},{}\n", record.id, record.vertex_offset,
+                                  record.vertex_count, record.shadow, record.foliage, record.has_uv, record.tex_id,
+                                  record.vs_hash, record.ps_hash, record.category);
       }
     }
   }
@@ -1103,7 +1123,7 @@ inline void OnPresent() {
     std::ofstream manifest_file(dump.directory / "manifest.txt", std::ios::trunc);
     if (manifest_file.is_open()) {
       manifest_file << std::format(
-          "version=1\n"
+          "version=2\n"
           "game={}\n"
           "depth_inverted={}\n"
           "internal_w={}\n"

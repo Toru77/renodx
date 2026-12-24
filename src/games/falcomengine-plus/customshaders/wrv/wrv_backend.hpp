@@ -7042,8 +7042,8 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   scene_dump::OnLighting(context, inputs.scene_cb, state.probe_cb, state.reflection_cb, state.clipmap_cb,
                          state.sky_resolved.texture,
                          inputs.env_cube != nullptr ? inputs.env_cube : state.refl_env_cube_srv, state.probe_tex[0],
-                         state.probe_colour_tex[0], state.scene_color_tex, state.probe_resolution, state.probe_range,
-                         state.probe_front_centre);
+                         state.probe_colour_tex[0], state.scene_color_tex, inputs.depth, inputs.mrt0, inputs.mrt1,
+                         inputs.mrt2, state.probe_resolution, state.probe_range, state.probe_front_centre);
 
   release_inputs(inputs);
 }
@@ -8516,13 +8516,31 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   if (capture) {
     CaptureProbeDraw(context, call, ia, vertex, shadow);
   }
-  if (capturable && scene_dump::CurrentPhase() == scene_dump::Phase::Capturing) {
-    ID3D11Device* dump_device = nullptr;
-    context->GetDevice(&dump_device);
-    if (dump_device != nullptr) {
-      scene_dump::ObserveDraw(context, dump_device, shadow, foliage_camera, vertex, call, ps_hash,
-                              state.identity_shadow_cb, state.probe_cb);
-      dump_device->Release();
+  if (scene_dump::CurrentPhase() == scene_dump::Phase::Capturing && single_draw) {
+    const bool dump_draw = capturable || camera_gbuffer
+        || (vertex.view == falcom_world::contract::VsView::Camera && vertex.scene_cb_slot >= 0);
+    if (dump_draw) {
+      scene_dump::DrawCategory category = scene_dump::DrawCategory::Other;
+      if (shadow) {
+        category = scene_dump::DrawCategory::Shadow;
+      } else if (foliage_camera) {
+        category = scene_dump::DrawCategory::Foliage;
+      } else if (camera_gbuffer && vertex.vs_class == falcom_world::contract::VsClass::Skinned) {
+        category = scene_dump::DrawCategory::Skinned;
+      } else if (camera_gbuffer && pixel_known && pixel.alpha_tested) {
+        category = scene_dump::DrawCategory::AlphaTested;
+      } else if (gbuffer) {
+        category = scene_dump::DrawCategory::GBufferRigid;
+      } else if (!camera_gbuffer) {
+        category = scene_dump::DrawCategory::Forward;
+      }
+      ID3D11Device* dump_device = nullptr;
+      context->GetDevice(&dump_device);
+      if (dump_device != nullptr) {
+        scene_dump::ObserveDraw(context, dump_device, shadow, foliage_camera, vertex, call, ps_hash,
+                                state.identity_shadow_cb, state.probe_cb, category);
+        dump_device->Release();
+      }
     }
   }
 

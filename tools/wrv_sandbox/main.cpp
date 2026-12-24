@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -97,8 +98,10 @@ struct CliOptions {
   fs::path out_dir;
   fs::path shaders_dir = fs::path("src/games/falcomengine-plus/customshaders/wrv");
   bool use_dumped_probe = false;
+  bool use_env_cube = false;
   bool skip_shadow = false;
   bool skip_foliage = false;
+  std::vector<std::string> skip_ps_hashes;
   bool has_audit_rect = false;
   int32_t audit_x0 = 0;
   int32_t audit_y0 = 0;
@@ -392,10 +395,14 @@ VSOut SceneVS(VSIn input) {
 }
 
 float4 ScenePS(VSOut input) : SV_Target0 {
+  if (g_tex_flags.z > 0.5) {
+    clip(input.world.y - g_water_plane.x);
+  }
   float3 albedo = float3(0.45, 0.45, 0.45);
   if (g_tex_flags.x > 0.5) {
     const float2 sample_uv = float2(input.uv.x, 1.0 - input.uv.y);
     const float4 tex = g_albedo.Sample(g_linear_sampler, sample_uv);
+    if (tex.a < 0.5) discard;
     albedo = all(isfinite(tex.rgb)) ? pow(max(tex.rgb, 0.0), 2.2) : albedo;
   }
   float3 normal = input.normal;
@@ -449,17 +456,17 @@ float4 SkyPS(SkyOut input) : SV_Target0 {
   const float4 far_h = mul(float4(ndc, 0.5, 1.0), g_view_proj_inv);
   const float3 far_w = far_h.xyz / max(abs(far_h.w), 1e-6);
   float3 dir = normalize(far_w - g_camera_pos.xyz);
-  if (g_water_plane.w > 0.5) {
-    const float3 env = g_env_cube.SampleLevel(g_linear_sampler, float3(-1.0, 1.0, 1.0) * dir, 0.0).rgb;
-    if (all(isfinite(env)) && dot(env, float3(1.0, 1.0, 1.0)) > 1e-4) {
-      return float4(max(env, 0.0), 1.0);
-    }
-  }
   if (g_water_plane.z > 0.5) {
     float3 sky_dir = normalize(float3(dir.x, max(dir.y, 0.0), dir.z));
     const float4 sky = g_sky.SampleLevel(g_linear_sampler, saturate(HemiOctEncode(sky_dir) * 0.5 + 0.5), 0.0);
     if (all(isfinite(sky.rgb)) && sky.a > 0.01) {
       return float4(max(sky.rgb, 0.0), 1.0);
+    }
+  }
+  if (g_water_plane.w > 0.5) {
+    const float3 env = g_env_cube.SampleLevel(g_linear_sampler, float3(-1.0, 1.0, 1.0) * dir, 0.0).rgb;
+    if (all(isfinite(env)) && dot(env, float3(1.0, 1.0, 1.0)) > 1e-4) {
+      return float4(max(env, 0.0), 1.0);
     }
   }
   const float t = saturate(dir.y * 0.5 + 0.5);
@@ -720,6 +727,46 @@ bool LoadDrawsCsv(const fs::path& path, std::vector<DrawRecord>* out) {
   return true;
 }
 
+std::string NormalizeHexHash(std::string_view s) {
+  std::string out = Trim(s);
+  if (out.size() >= 2u && out[0] == '0' && (out[1] == 'x' || out[1] == 'X')) {
+    out.erase(0u, 2u);
+  }
+  for (char& ch : out) {
+    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+  }
+  return out;
+}
+
+bool ShouldSkipPs(const CliOptions& opts, const std::string& ps_hash) {
+  if (opts.skip_ps_hashes.empty()) return false;
+  const std::string norm = NormalizeHexHash(ps_hash);
+  for (const auto& skip : opts.skip_ps_hashes) {
+    if (norm == skip) return true;
+  }
+  return false;
+}
+
+DXGI_FORMAT DxgiSrvFormat(DXGI_FORMAT fmt) {
+  switch (fmt) {
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT:
+      return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+      return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_D16_UNORM:
+      return DXGI_FORMAT_R16_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+      return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+      return DXGI_FORMAT_R8G8B8A8_UNORM;
+    default:
+      return fmt;
+  }
+}
+
 uint32_t DxgiBytesPerPixel(DXGI_FORMAT fmt) {
   switch (fmt) {
     case DXGI_FORMAT_R32G32B32A32_TYPELESS:
@@ -843,8 +890,9 @@ bool SavePngRgba8(const fs::path& path, uint32_t width, uint32_t height, const s
   return SUCCEEDED(encoder->Commit());
 }
 
-bool SaveTexturePng(ID3D11Device* device, ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, const fs::path& path,
-                    bool tonemap_srgb) {
+bool ReadTextureBgra8(ID3D11Device* device, ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, bool tonemap_srgb,
+                      std::vector<uint8_t>* out_bgra, uint32_t* out_w, uint32_t* out_h,
+                      std::vector<float>* out_alpha = nullptr) {
   D3D11_TEXTURE2D_DESC desc = {};
   tex->GetDesc(&desc);
   desc.Usage = D3D11_USAGE_STAGING;
@@ -861,34 +909,43 @@ bool SaveTexturePng(ID3D11Device* device, ID3D11DeviceContext* ctx, ID3D11Textur
   D3D11_MAPPED_SUBRESOURCE mapped = {};
   if (FAILED(ctx->Map(staging.Get(), 0u, D3D11_MAP_READ, 0u, &mapped))) return false;
 
-  std::vector<uint8_t> bgra(static_cast<size_t>(desc.Width) * desc.Height * 4u);
+  const size_t pixel_count = static_cast<size_t>(desc.Width) * desc.Height;
+  out_bgra->assign(pixel_count * 4u, 0u);
+  if (out_alpha != nullptr) {
+    out_alpha->assign(pixel_count, 1.0f);
+  }
   const bool is_fp16 = (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
   const bool is_fp32 = (desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT);
   for (uint32_t y = 0u; y < desc.Height; ++y) {
     const uint8_t* src_row = static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch;
-    uint8_t* dst_row = bgra.data() + static_cast<size_t>(y) * desc.Width * 4u;
+    uint8_t* dst_row = out_bgra->data() + static_cast<size_t>(y) * desc.Width * 4u;
     for (uint32_t x = 0u; x < desc.Width; ++x) {
       float r = 0.0f;
       float g = 0.0f;
       float b = 0.0f;
+      float a = 1.0f;
       if (is_fp16) {
         const uint16_t* px = reinterpret_cast<const uint16_t*>(src_row) + x * 4u;
         r = HalfToFloat(px[0]);
         g = HalfToFloat(px[1]);
         b = HalfToFloat(px[2]);
+        a = HalfToFloat(px[3]);
       } else if (is_fp32) {
         const float* px = reinterpret_cast<const float*>(src_row) + x * 4u;
         r = px[0];
         g = px[1];
         b = px[2];
+        a = px[3];
       } else {
         const uint8_t* px = src_row + x * 4u;
         dst_row[x * 4u + 0u] = px[2];
         dst_row[x * 4u + 1u] = px[1];
         dst_row[x * 4u + 2u] = px[0];
         dst_row[x * 4u + 3u] = 255u;
+        if (out_alpha != nullptr) (*out_alpha)[static_cast<size_t>(y) * desc.Width + x] = px[3] / 255.0f;
         continue;
       }
+      if (out_alpha != nullptr) (*out_alpha)[static_cast<size_t>(y) * desc.Width + x] = a;
       if (tonemap_srgb) {
         dst_row[x * 4u + 0u] = LinearToSrgb8(b);
         dst_row[x * 4u + 1u] = LinearToSrgb8(g);
@@ -902,7 +959,18 @@ bool SaveTexturePng(ID3D11Device* device, ID3D11DeviceContext* ctx, ID3D11Textur
     }
   }
   ctx->Unmap(staging.Get(), 0u);
-  return SavePngRgba8(path, desc.Width, desc.Height, bgra);
+  if (out_w != nullptr) *out_w = desc.Width;
+  if (out_h != nullptr) *out_h = desc.Height;
+  return true;
+}
+
+bool SaveTexturePng(ID3D11Device* device, ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, const fs::path& path,
+                    bool tonemap_srgb) {
+  std::vector<uint8_t> bgra;
+  uint32_t w = 0u;
+  uint32_t h = 0u;
+  if (!ReadTextureBgra8(device, ctx, tex, tonemap_srgb, &bgra, &w, &h)) return false;
+  return SavePngRgba8(path, w, h, bgra);
 }
 
 ComPtr<ID3DBlob> CompileHlslFile(const fs::path& path, const char* entry, const char* profile) {
@@ -956,13 +1024,19 @@ ComPtr<ID3D11Buffer> CreateConstantBuffer(ID3D11Device* device, const void* data
 }
 
 ComPtr<ID3D11Texture2D> CreateTextureFromBin(ID3D11Device* device, const BinTextureData& bin, UINT bind_flags,
-                                             bool is_cube, ID3D11ShaderResourceView** out_srv) {
+                                             bool is_cube, ID3D11ShaderResourceView** out_srv,
+                                             const char* debug_name = nullptr) {
   if (!bin.valid()) return nullptr;
   const DXGI_FORMAT fmt = (bin.dxgi_format != 0u) ? static_cast<DXGI_FORMAT>(bin.dxgi_format) : DXGI_FORMAT_R8G8B8A8_UNORM;
   const uint32_t bpp = DxgiBytesPerPixel(fmt);
   const UINT row_pitch = bin.w * bpp;
   const UINT slice_pitch = row_pitch * bin.h;
-  if (bin.pixels.size() < static_cast<size_t>(slice_pitch) * bin.slices) return nullptr;
+  if (bin.pixels.size() < static_cast<size_t>(slice_pitch) * bin.slices) {
+    std::cerr << "CreateTextureFromBin(" << (debug_name ? debug_name : "?") << "): buffer too small ("
+              << bin.pixels.size() << " < " << static_cast<size_t>(slice_pitch) * bin.slices << ") fmt="
+              << static_cast<uint32_t>(fmt) << "\n";
+    return nullptr;
+  }
 
   D3D11_TEXTURE2D_DESC desc = {
       .Width = bin.w,
@@ -984,9 +1058,16 @@ ComPtr<ID3D11Texture2D> CreateTextureFromBin(ID3D11Device* device, const BinText
     };
   }
   ComPtr<ID3D11Texture2D> tex;
-  if (FAILED(device->CreateTexture2D(&desc, init.data(), &tex))) return nullptr;
+  const HRESULT tex_hr = device->CreateTexture2D(&desc, init.data(), &tex);
+  if (FAILED(tex_hr)) {
+    std::cerr << "CreateTexture2D failed for " << (debug_name ? debug_name : "?") << " (" << bin.w << "x" << bin.h
+              << "x" << bin.slices << ", fmt=" << static_cast<uint32_t>(fmt) << "): 0x" << std::hex << tex_hr
+              << std::dec << "\n";
+    return nullptr;
+  }
   if (out_srv != nullptr) {
-    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {.Format = fmt};
+    const DXGI_FORMAT srv_fmt = DxgiSrvFormat(fmt);
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {.Format = srv_fmt};
     if (is_cube && bin.slices == 6u) {
       srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
       srv_desc.TextureCube = {.MostDetailedMip = 0u, .MipLevels = 1u};
@@ -997,7 +1078,12 @@ ComPtr<ID3D11Texture2D> CreateTextureFromBin(ID3D11Device* device, const BinText
       srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
       srv_desc.Texture2D = {.MostDetailedMip = 0u, .MipLevels = 1u};
     }
-    device->CreateShaderResourceView(tex.Get(), &srv_desc, out_srv);
+    const HRESULT srv_hr = device->CreateShaderResourceView(tex.Get(), &srv_desc, out_srv);
+    if (FAILED(srv_hr)) {
+      std::cerr << "CreateShaderResourceView failed for " << (debug_name ? debug_name : "?")
+                << " (tex_fmt=" << static_cast<uint32_t>(fmt) << ", srv_fmt=" << static_cast<uint32_t>(srv_fmt)
+                << "): 0x" << std::hex << srv_hr << std::dec << "\n";
+    }
   }
   return tex;
 }
@@ -1108,10 +1194,14 @@ bool ParseArgs(int argc, char** argv, CliOptions* out) {
       out->shaders_dir = argv[++i];
     } else if (arg == "--use-dumped-probe") {
       out->use_dumped_probe = true;
+    } else if (arg == "--use-env-cube") {
+      out->use_env_cube = true;
     } else if (arg == "--skip-shadow") {
       out->skip_shadow = true;
     } else if (arg == "--skip-foliage") {
       out->skip_foliage = true;
+    } else if (arg == "--skip-ps" && i + 1 < argc) {
+      out->skip_ps_hashes.push_back(NormalizeHexHash(argv[++i]));
     } else if (arg == "--audit-rect" && i + 4 < argc) {
       out->has_audit_rect = true;
       out->audit_x0 = std::stoi(argv[++i]);
@@ -1120,8 +1210,8 @@ bool ParseArgs(int argc, char** argv, CliOptions* out) {
       out->audit_y1 = std::stoi(argv[++i]);
     } else if (arg == "--help" || arg == "-h") {
       std::cout << "Usage: wrv_sandbox --scene <dir> --out <dir> [--shaders <dir>] "
-                   "[--use-dumped-probe] [--skip-shadow] [--skip-foliage] "
-                   "[--audit-rect x0 y0 x1 y1]\n";
+                   "[--use-dumped-probe] [--use-env-cube] [--skip-shadow] [--skip-foliage] "
+                   "[--skip-ps <hex>] [--audit-rect x0 y0 x1 y1]\n";
       return false;
     } else {
       std::cerr << "Unknown or incomplete argument: " << arg << "\n";
@@ -1290,11 +1380,18 @@ int main(int argc, char** argv) {
   ComPtr<ID3D11ShaderResourceView> water_depth_srv;
   ComPtr<ID3D11ShaderResourceView> water_mrt0_srv;
   ComPtr<ID3D11ShaderResourceView> scene_color_srv;
-  CreateTextureFromBin(device.Get(), sky_bin, D3D11_BIND_SHADER_RESOURCE, false, &sky_srv);
-  CreateTextureFromBin(device.Get(), env_bin, D3D11_BIND_SHADER_RESOURCE, true, &env_srv);
-  CreateTextureFromBin(device.Get(), water_depth_bin, D3D11_BIND_SHADER_RESOURCE, false, &water_depth_srv);
-  CreateTextureFromBin(device.Get(), water_mrt0_bin, D3D11_BIND_SHADER_RESOURCE, false, &water_mrt0_srv);
-  CreateTextureFromBin(device.Get(), scene_color_bin, D3D11_BIND_SHADER_RESOURCE, false, &scene_color_srv);
+  CreateTextureFromBin(device.Get(), sky_bin, D3D11_BIND_SHADER_RESOURCE, false, &sky_srv, "sky_resolved.bin");
+  CreateTextureFromBin(device.Get(), env_bin, D3D11_BIND_SHADER_RESOURCE, true, &env_srv, "env_cube.bin");
+  CreateTextureFromBin(device.Get(), water_depth_bin, D3D11_BIND_SHADER_RESOURCE, false, &water_depth_srv,
+                       "water_depth.bin");
+  CreateTextureFromBin(device.Get(), water_mrt0_bin, D3D11_BIND_SHADER_RESOURCE, false, &water_mrt0_srv,
+                       "water_mrt0.bin");
+  CreateTextureFromBin(device.Get(), scene_color_bin, D3D11_BIND_SHADER_RESOURCE, false, &scene_color_srv,
+                       "scene_color.bin");
+  std::cout << std::format("Loaded GPU textures: sky={} env={} water_depth={} (fmt={}) water_mrt0={} (fmt={}) scene_color={}\n",
+                           sky_srv ? "ok" : "none", env_srv ? "ok" : "none", water_depth_srv ? "ok" : "none",
+                           water_depth_bin.dxgi_format, water_mrt0_srv ? "ok" : "none", water_mrt0_bin.dxgi_format,
+                           scene_color_srv ? "ok" : "none");
 
   // Build CBs matching WRV layouts (override with dumped bytes where present).
   WrvClipmapCb clipmap_cb;
@@ -1560,6 +1657,7 @@ int main(int argc, char** argv) {
       if (d.vertex_count == 0u || d.vertex_offset + d.vertex_count > total_vertices) return true;
       if (opts.skip_shadow && d.shadow != 0u) return true;
       if (opts.skip_foliage && d.foliage != 0u) return true;
+      if (ShouldSkipPs(opts, d.ps_hash)) return true;
       return false;
     };
 
@@ -1658,6 +1756,10 @@ int main(int argc, char** argv) {
   // Step 4: Render main camera view (scene_lit.png) + planar mirror reflection (water_ref_planar.png).
   const uint32_t render_w = (manifest.internal_w > 0u) ? manifest.internal_w : 1280u;
   const uint32_t render_h = (manifest.internal_h > 0u) ? manifest.internal_h : 720u;
+  const uint32_t water_w = (manifest.water_w > 0u) ? manifest.water_w : water_depth_bin.w;
+  const uint32_t water_h = (manifest.water_h > 0u) ? manifest.water_h : water_depth_bin.h;
+  const uint32_t ref_w = (water_w > 0u) ? water_w : render_w;
+  const uint32_t ref_h = (water_h > 0u) ? water_h : render_h;
   const Mat4 view_proj = ReadCbMatrixColumnMajor(cb_scene_bytes, 16u);
   const Mat4 view_proj_inv = ReadCbMatrixColumnMajor(cb_scene_bytes, 20u);
 
@@ -1665,11 +1767,14 @@ int main(int argc, char** argv) {
   const bool found_water_y =
       ComputeMedianWaterPlaneY(water_depth_bin, water_mrt0_bin, view_proj_inv, manifest.depth_inverted != 0u, &water_y);
 
+  const bool use_env_for_sky = opts.use_env_cube || !sky_srv;
+
   auto render_scene_view = [&](const Mat4& vp, const Mat4& vp_inv, const std::array<float, 3>& cam_pos,
-                               const fs::path& out_path) {
+                               uint32_t out_w, uint32_t out_h, bool is_reflect,
+                               std::vector<uint8_t>* out_bgra) -> bool {
     D3D11_TEXTURE2D_DESC rt_desc = {
-        .Width = render_w,
-        .Height = render_h,
+        .Width = out_w,
+        .Height = out_h,
         .MipLevels = 1u,
         .ArraySize = 1u,
         .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -1694,12 +1799,13 @@ int main(int argc, char** argv) {
     ctx->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, manifest.depth_inverted != 0u ? 0.0f : 1.0f, 0u);
 
     const D3D11_VIEWPORT vp_desc = {
-        .Width = static_cast<float>(render_w),
-        .Height = static_cast<float>(render_h),
+        .Width = static_cast<float>(out_w),
+        .Height = static_cast<float>(out_h),
         .MinDepth = 0.0f,
         .MaxDepth = 1.0f,
     };
     ctx->RSSetViewports(1u, &vp_desc);
+    ctx->RSSetState(rs_none.Get());
     ctx->OMSetRenderTargets(1u, rtv.GetAddressOf(), dsv.Get());
 
     RenderViewCb rcb;
@@ -1717,7 +1823,7 @@ int main(int argc, char** argv) {
     rcb.water_plane[0] = water_y;
     rcb.water_plane[1] = found_water_y ? 1.0f : 0.0f;
     rcb.water_plane[2] = sky_srv ? 1.0f : 0.0f;
-    rcb.water_plane[3] = env_srv ? 1.0f : 0.0f;
+    rcb.water_plane[3] = (use_env_for_sky && env_srv) ? 1.0f : 0.0f;
     float r29[4] = {};
     float r30[4] = {};
     float r32[4] = {};
@@ -1734,6 +1840,7 @@ int main(int argc, char** argv) {
     for (size_t i = 0u; i < 4u; ++i) ReadCbFloat4(cb_scene_bytes, 37u + i, rcb.light_probe[i]);
     ReadCbFloat4(cb_scene_bytes, 47u, rcb.map_tint);
     ReadCbFloat4(cb_scene_bytes, 27u, rcb.shadow_color);
+    rcb.tex_flags[2] = is_reflect ? 1.0f : 0.0f;
 
     auto cb_rcb = CreateConstantBuffer(device.Get(), &rcb, sizeof(rcb));
     ctx->VSSetConstantBuffers(0u, 1u, cb_rcb.GetAddressOf());
@@ -1741,7 +1848,7 @@ int main(int argc, char** argv) {
     ctx->PSSetSamplers(0u, 1u, samp_linear_wrap.GetAddressOf());
 
     // Sky background pass.
-    ID3D11ShaderResourceView* sky_srvs[2] = {sky_srv.Get(), env_srv.Get()};
+    ID3D11ShaderResourceView* sky_srvs[2] = {sky_srv.Get(), use_env_for_sky ? env_srv.Get() : nullptr};
     ctx->OMSetDepthStencilState(ds_off.Get(), 0u);
     ctx->VSSetShader(sky_vs.Get(), nullptr, 0u);
     ctx->PSSetShader(sky_ps.Get(), nullptr, 0u);
@@ -1757,8 +1864,10 @@ int main(int argc, char** argv) {
     ctx->PSSetShader(scene_ps.Get(), nullptr, 0u);
     for (const auto& d : draws) {
       if (d.shadow != 0u || d.vertex_count == 0u || d.vertex_offset + d.vertex_count > total_vertices) continue;
+      if (ShouldSkipPs(opts, d.ps_hash)) continue;
       rcb.tex_flags[0] = (d.has_uv != 0u) ? 1.0f : 0.0f;
       rcb.tex_flags[1] = (d.foliage != 0u) ? 1.0f : 0.0f;
+      rcb.tex_flags[2] = is_reflect ? 1.0f : 0.0f;
       auto cb_draw = CreateConstantBuffer(device.Get(), &rcb, sizeof(rcb));
       ctx->PSSetConstantBuffers(0u, 1u, cb_draw.GetAddressOf());
       auto it = draw_textures.find(d.tex_id);
@@ -1768,12 +1877,18 @@ int main(int argc, char** argv) {
     }
 
     ctx->OMSetRenderTargets(0u, nullptr, nullptr);
-    SaveTexturePng(device.Get(), ctx.Get(), rt_tex.Get(), out_path, true);
+    uint32_t read_w = 0u;
+    uint32_t read_h = 0u;
+    return ReadTextureBgra8(device.Get(), ctx.Get(), rt_tex.Get(), true, out_bgra, &read_w, &read_h);
   };
 
-  render_scene_view(view_proj, view_proj_inv, manifest.camera_pos, opts.out_dir / "scene_lit.png");
+  std::vector<uint8_t> scene_lit_bgra;
+  if (render_scene_view(view_proj, view_proj_inv, manifest.camera_pos, render_w, render_h, false, &scene_lit_bgra)) {
+    const bool ok = SavePngRgba8(opts.out_dir / "scene_lit.png", render_w, render_h, scene_lit_bgra);
+    std::cout << std::format("scene_lit.png: {} ({}x{})\n", ok ? "written" : "FAILED", render_w, render_h);
+  }
 
-  // Ground-truth planar mirror reflection across Y = water_y.
+  // Ground-truth planar mirror reflection across Y = water_y at (water_w, water_h).
   Mat4 reflect_y;
   reflect_y.m[0][0] = 1.0f;
   reflect_y.m[1][1] = -1.0f;
@@ -1784,11 +1899,11 @@ int main(int argc, char** argv) {
   const Mat4 vp_refl_inv = MultiplyMat4(view_proj_inv, reflect_y);
   const std::array<float, 3> cam_refl = {manifest.camera_pos[0], 2.0f * water_y - manifest.camera_pos[1],
                                          manifest.camera_pos[2]};
-  render_scene_view(vp_refl, vp_refl_inv, cam_refl, opts.out_dir / "water_ref_planar.png");
+  std::vector<uint8_t> ref_planar_bgra;
+  const bool ref_planar_ok = render_scene_view(vp_refl, vp_refl_inv, cam_refl, ref_w, ref_h, true, &ref_planar_bgra);
 
   // Step 5: Replay exact repo wrv_water_trace.cs_5_0.hlsl (SSR off for pure probe evaluation).
-  const uint32_t water_w = (manifest.water_w > 0u) ? manifest.water_w : water_depth_bin.w;
-  const uint32_t water_h = (manifest.water_h > 0u) ? manifest.water_h : water_depth_bin.h;
+  bool water_probe_written = false;
   if (water_w > 0u && water_h > 0u && water_depth_srv && water_mrt0_srv) {
     WrvReflectionCb refl_cb;
     if (cb_refl_bytes.size() >= sizeof(WrvReflectionCb)) {
@@ -1800,10 +1915,17 @@ int main(int argc, char** argv) {
     refl_cb.dims[3] = water_h;
     refl_cb.flags[0] = 1u;  // Sora2nd
     refl_cb.flags[1] = manifest.depth_inverted;
-    refl_cb.miss[0] = 0.0f;  // Sky + Env cube
-    refl_cb.miss[1] = 1.0f;
-    refl_cb.miss[2] = static_cast<float>(env_bin.w);
-    refl_cb.miss[3] = env_srv ? 1.0f : 0.0f;
+    if (opts.use_env_cube) {
+      refl_cb.miss[0] = 0.0f;  // Sky + Env cube
+      refl_cb.miss[2] = static_cast<float>(env_bin.w);
+      refl_cb.miss[3] = env_srv ? 1.0f : 0.0f;
+    } else if (sky_srv) {
+      // Respect cb_refl.bin sky-only miss mode (2) so Falcom env_cube never overrides sky.
+      refl_cb.miss[0] = 2.0f;
+      refl_cb.miss[2] = 0.0f;
+      refl_cb.miss[3] = 0.0f;
+    }
+    if (refl_cb.miss[1] <= 0.0f) refl_cb.miss[1] = 1.0f;
     refl_cb.trace[2] = 1.0f;
     refl_cb.trace[3] = 0.0f;  // Mirror roughness
     refl_cb.apply[3] = 1.0f;
@@ -1831,7 +1953,7 @@ int main(int argc, char** argv) {
     device->CreateUnorderedAccessView(water_out_tex.Get(), nullptr, &water_out_uav);
     device->CreateUnorderedAccessView(water_src_tex.Get(), nullptr, &water_src_uav);
 
-    auto dispatch_water = [&](uint32_t debug_view, const fs::path& out_path, bool tonemap) {
+    auto dispatch_water = [&](uint32_t debug_view) {
       WrvPassCb pass_cb;
       pass_cb.flags[0] = debug_view;
       pass_cb.flags[1] = manifest.depth_inverted;
@@ -1841,7 +1963,7 @@ int main(int argc, char** argv) {
       srvs[0] = water_depth_srv.Get();
       srvs[1] = water_mrt0_srv.Get();
       srvs[7] = sky_srv.Get();
-      srvs[8] = env_srv.Get();
+      srvs[8] = use_env_for_sky ? env_srv.Get() : nullptr;
       srvs[17] = probe_srv.Get();
       srvs[18] = probe_colour_srv.Get();
       ID3D11UnorderedAccessView* uavs[2] = {water_out_uav.Get(), water_src_uav.Get()};
@@ -1861,11 +1983,68 @@ int main(int argc, char** argv) {
       ID3D11UnorderedAccessView* null_uavs[2] = {};
       ctx->CSSetShaderResources(0u, 19u, null_srvs);
       ctx->CSSetUnorderedAccessViews(0u, 2u, null_uavs, nullptr);
-      SaveTexturePng(device.Get(), ctx.Get(), water_out_tex.Get(), out_path, tonemap);
     };
 
-    dispatch_water(0u, opts.out_dir / "water_probe.png", true);
-    dispatch_water(kWrvViewWaterSource, opts.out_dir / "water_source.png", false);
+    // water_probe.png: mask non-water pixels to black in BOTH water_probe.png and water_ref_planar.png.
+    dispatch_water(0u);
+    std::vector<uint8_t> water_probe_bgra;
+    std::vector<float> water_probe_alpha;
+    uint32_t wp_w = 0u;
+    uint32_t wp_h = 0u;
+    if (ReadTextureBgra8(device.Get(), ctx.Get(), water_out_tex.Get(), true, &water_probe_bgra, &wp_w, &wp_h,
+                         &water_probe_alpha)) {
+      const uint32_t depth_bpp = DxgiBytesPerPixel(static_cast<DXGI_FORMAT>(water_depth_bin.dxgi_format));
+      uint64_t water_pixels = 0u;
+      for (uint32_t y = 0u; y < wp_h; ++y) {
+        for (uint32_t x = 0u; x < wp_w; ++x) {
+          const size_t idx = static_cast<size_t>(y) * wp_w + x;
+          bool is_sky_depth = false;
+          if (water_depth_bin.valid() && depth_bpp >= 4u && x < water_depth_bin.w && y < water_depth_bin.h) {
+            float d = 0.0f;
+            std::memcpy(&d, water_depth_bin.pixels.data() + (static_cast<size_t>(y) * water_depth_bin.w + x) * depth_bpp,
+                        4u);
+            is_sky_depth = (manifest.depth_inverted != 0u) ? (d <= 0.0f) : (d >= 1.0f);
+          }
+          const bool mask_out = is_sky_depth || (water_probe_alpha[idx] <= 0.0f);
+          if (mask_out) {
+            water_probe_bgra[idx * 4u + 0u] = 0u;
+            water_probe_bgra[idx * 4u + 1u] = 0u;
+            water_probe_bgra[idx * 4u + 2u] = 0u;
+            water_probe_bgra[idx * 4u + 3u] = 255u;
+            if (ref_planar_ok && ref_w == wp_w && ref_h == wp_h) {
+              ref_planar_bgra[idx * 4u + 0u] = 0u;
+              ref_planar_bgra[idx * 4u + 1u] = 0u;
+              ref_planar_bgra[idx * 4u + 2u] = 0u;
+              ref_planar_bgra[idx * 4u + 3u] = 255u;
+            }
+          } else {
+            ++water_pixels;
+          }
+        }
+      }
+      water_probe_written = SavePngRgba8(opts.out_dir / "water_probe.png", wp_w, wp_h, water_probe_bgra);
+      std::cout << std::format("water_probe.png: {} ({}x{}, water_pixels={}, miss_mode={})\n",
+                               water_probe_written ? "written" : "FAILED", wp_w, wp_h, water_pixels,
+                               static_cast<uint32_t>(refl_cb.miss[0]));
+    } else {
+      std::cout << "water_probe.png: FAILED (readback error)\n";
+    }
+
+    dispatch_water(kWrvViewWaterSource);
+    const bool water_src_ok = SaveTexturePng(device.Get(), ctx.Get(), water_out_tex.Get(),
+                                             opts.out_dir / "water_source.png", false);
+    std::cout << std::format("water_source.png: {} ({}x{})\n", water_src_ok ? "written" : "FAILED", water_w, water_h);
+  } else {
+    std::cout << std::format(
+        "water_probe.png: SKIPPED (water_w={} water_h={} water_depth_srv={} water_mrt0_srv={})\n", water_w, water_h,
+        water_depth_srv ? "ok" : "null", water_mrt0_srv ? "ok" : "null");
+    std::cout << "water_source.png: SKIPPED\n";
+  }
+
+  if (ref_planar_ok) {
+    const bool ok = SavePngRgba8(opts.out_dir / "water_ref_planar.png", ref_w, ref_h, ref_planar_bgra);
+    std::cout << std::format("water_ref_planar.png: {} ({}x{}, masked={})\n", ok ? "written" : "FAILED", ref_w, ref_h,
+                             water_probe_written ? 1 : 0);
   }
 
   // Step 6: Clean 6-face equirectangular panoramas.
