@@ -226,6 +226,9 @@ Texture2D<float4> cortaoBentTexture : register(t25);  // CORTAO bent normals (R8
 Texture3D<float2> isfast_noise : register(t24);
 // Shared Dynamic Cubemap + SSR bindings (same slots as Sora 2nd; pushed unconditionally by the addon).
 TextureCube<float4> dynCubeHistPosTex : register(t29);   // temporal history world pos (a = validity)
+TextureCubeArray<float4> dynCubeProbeColorArray : register(t54);  // multi-probe captured colours (4 cubes / 24 slices)
+TextureCubeArray<float4> dynCubeProbePosArray : register(t55);    // multi-probe captured world positions
+StructuredBuffer<float4> dynCubeProbeOrigins : register(t56);     // xyz = probe origin WS, w = valid
 TextureCube<float4> dynCubeVanillaTex : register(t30);   // vanilla reflection fallback
 Texture2D<float4> dynCubeSSRTex : register(t31);         // blurred SSR (rgb = color, a = confidence)
 Texture2D<float4> dynCubeSSRRawTex : register(t32);      // raw SSR result (debug views)
@@ -1551,6 +1554,9 @@ void main(
              DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, r2.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), exp_probe_dir_ws), kaiRoughBoostA,
              kaiSampleColA, kaiSampleFinalA,
              kaiNumLevelsA, kaiUnusedMipA);
+         DynCubeSpatialResolveMultiProbe(
+             dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
+             SmplCube_s, samPoint_s, r2.xyz, exp_probe_dir_ws, kaiSampleColA);
         // CORTAO Specular Occlusion (M7): factor the raw dynamic-cubemap sample before resolve/PT.
         if (cortaoSpecOcc) {
           cortaoSoFactor = FalcomCortaoSpecularOcclusion(r4.x, cortaoSoAxis, exp_probe_dir_ws, saturate(r16.y));  // M10: effective roughness (material x G-buffer), as the mip

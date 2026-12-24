@@ -86,6 +86,9 @@ Texture2D<uint4> mrtTexture0 : register(t4);
 Texture3D<float2> dynCubeIsfastNoiseTex : register(t5);  // IS-FAST volume (128x128x32 RG8), pushed when usable
 TextureCube<float4> texEnvMap_g : register(t17);
 TextureCube<float4> dynCubeHistPosTex : register(t29);
+TextureCubeArray<float4> dynCubeProbeColorArray : register(t54);  // multi-probe captured colours (4 cubes / 24 slices)
+TextureCubeArray<float4> dynCubeProbePosArray : register(t55);    // multi-probe captured world positions
+StructuredBuffer<float4> dynCubeProbeOrigins : register(t56);     // xyz = probe origin WS, w = valid
 TextureCube<float4> dynCubeVanillaTex : register(t30);
 Texture2D<float4> ptReflTexture : register(t48);  // world/pt M4 traced reflection, bound while pt_refl_bound
 Texture2D<float4> wrvWaterTex : register(t52);  // WRV M3.4 water reflection, bound while wrv_water_bound
@@ -335,6 +338,9 @@ void main(
        DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, waterPos, camPos, waterR), 0.0,
        waterDynCol, waterFinalDir,
        waterNumLevels, waterSampleMip);
+   DynCubeSpatialResolveMultiProbe(
+       dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
+       DynCubeCubeSampler, samPoint_s, waterPos, waterR, waterDynCol);
   dynCubeReflDir = waterFinalDir;
   dynCubeReflActive = true;
 

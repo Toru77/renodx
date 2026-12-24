@@ -756,7 +756,12 @@ struct ShaderInjectData {
   float dynCube_spatial_max_dist;  // max raymarch distance in world units [4..128]; default 40
   float dynCube_spatial_thickness; // hit depth thickness tolerance in world units [0.25..16]; default 3
   float dynCube_spatial_strength;  // parallax blend [0..1]; default 1
-                                     // Size: 472 floats = 1888 bytes. The host declares the range as
+  // —— Dynamic Cubemap Tier 2 multi-probe spatial ring (appended last: do not insert above) ——
+  float dynCube_multiprobe_enabled;  // 0=Off, 1=On; default 0
+  float dynCube_multiprobe_count;    // active probe search count [1..4]; default 2
+  float dynCube_multiprobe_spacing;  // world-unit movement threshold to snapshot a new probe [2..32]; default 8
+  float dynCube_multiprobe_blend;    // blend weight for multi-probe fallback hits [0..1]; default 1
+                                     // Size: 476 floats = 1904 bytes. The host declares the range as
                                      // sizeof(ShaderInjectData) / 4 push values (CreateShadowsPipelinesIfNeeded and RunShadows);
                                      // the next added float starts a new float4, and the host range grows with sizeof automatically.
                                      // Prefer reusing a RETIRED slot.

@@ -177,6 +177,9 @@ Texture2D<uint4> rtxdiSunDetail_g : register(t46);
 StructuredBuffer<float4x4> spotShadowMatrices_g : register(t14);
 TextureCube<float4> texEnvMap_g : register(t17);
 TextureCube<float4> dynCubeHistPosTex : register(t29);  // dynamic cube history world pos (.a = capture validity)
+TextureCubeArray<float4> dynCubeProbeColorArray : register(t54);  // multi-probe captured colours (4 cubes / 24 slices)
+TextureCubeArray<float4> dynCubeProbePosArray : register(t55);    // multi-probe captured world positions
+StructuredBuffer<float4> dynCubeProbeOrigins : register(t56);     // xyz = probe origin WS, w = valid
 TextureCube<float4> dynCubeVanillaTex : register(t30);  // game's vanilla cubemap (fallback layer)
 Texture2D<float4> dynCubeSSRTex : register(t31);        // blurred SSR result (rgb=color, a=confidence)
 Texture2D<float4> dynCubeSSRRawTex : register(t32);     // raw SSR result (debug 12)
@@ -1228,6 +1231,9 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
            DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, r4.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), r22.xyz), r5.z,
            dynCubeSampleColA, dynCubeSampleFinalA,
            dynCubeNumLevelsA, dynCubeUnusedMipA);
+       DynCubeSpatialResolveMultiProbe(
+           dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
+           SmplCube_s, samPoint_s, r4.xyz, r22.xyz, dynCubeSampleColA);
       if (cortaoSpecOcc) {
         // CORTAO Specular Occlusion (M7): factor the raw cubemap sample before the SSR blend.
         cortaoSoFactor = FalcomCortaoSpecularOcclusion(r5.x, cortaoSoAxis, FalcomSafeNormalize3(r22.xyz, cortaoSoAxis), saturate(r5.z));  // M10: effective roughness (material x G-buffer), as the mip
@@ -1336,6 +1342,9 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
            DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, r4.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), r21.xyz), r2.x,
            dynCubeSampleColB, dynCubeSampleFinalB,
            dynCubeNumLevelsB, dynCubeSampleMipB);
+       DynCubeSpatialResolveMultiProbe(
+           dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
+           SmplCube_s, samPoint_s, r4.xyz, r21.xyz, dynCubeSampleColB);
       if (cortaoSpecOcc) {
         // CORTAO Specular Occlusion (M7): factor the raw cubemap sample before SSR/resolve.
         cortaoSoFactor = FalcomCortaoSpecularOcclusion(r5.x, cortaoSoAxis, FalcomSafeNormalize3(r21.xyz, cortaoSoAxis), saturate(r2.x));  // M10: effective roughness (material x G-buffer), as the mip
