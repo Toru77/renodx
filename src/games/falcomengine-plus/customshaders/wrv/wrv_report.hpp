@@ -1455,9 +1455,7 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
         pixel.gbuffer_flag = sora_flag >= 0 ? sora_flag : kai_flag;
         pixel.computed_flag = pixel.gbuffer_flag < 0;
       }
-      // Sora 2nd distant alpha-cutout billboard/impostor PS (0x82E510D8u): 99.3% transparent 83m-1439m cards without alphaTestThreshold_g.
-      pixel.alpha_tested = contract::ClassifyPixelShader(reflection) == contract::PsClass::AlphaTested
-                           || shader_hash == 0x82E510D8u;
+      pixel.alpha_tested = contract::ClassifyPixelShader(reflection) == contract::PsClass::AlphaTested;
       const dxbc::ResourceBinding* lights =
           reflection.FindResource(dxbc::kInputStructured, falcom_world::game_lights::kLightingLightsRegister);
       const dxbc::ResourceBinding* light_indices =
@@ -1467,6 +1465,20 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
           && (reflection.UsesVariable("chrLightDir_g") || reflection.UsesVariable("chrShadowColor_g")
               || reflection.UsesVariable("chrLightIntensity_g"))) {
         pixel.non_static_caster = true;
+      }
+      if (!pixel.non_static_caster) {
+        // Falcom soft-particle, volumetric cloud, mist, and refraction billboards read
+        // depthFadeWidthInv_g / texRefractionDepth and only write SV_Target0, so they are
+        // never opaque static G-buffer casters.
+        pixel.non_static_caster = reflection.UsesVariable("depthFadeWidthInv_g");
+        if (!pixel.non_static_caster) {
+          for (const auto& resource : reflection.resources) {
+            if (resource.name == "texRefractionDepth") {
+              pixel.non_static_caster = true;
+              break;
+            }
+          }
+        }
       }
       if (!pixel.non_static_caster) {
         // Sora 1st & Sora 2nd: o1.w literal flags (bit 0 = character, bit 3 == 0 = non-deferred env, bit 6 = glass).
