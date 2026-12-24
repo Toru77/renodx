@@ -144,6 +144,7 @@ struct WrvForwardState {
   uint32_t draw_count = 0u;
   std::array<WrvForwardDraw, kForwardMaxGlassDraws> glass_draws = {};
   uint32_t glass_draw_count = 0u;
+  ID3D11Resource* glass_rtv0_resource = nullptr;
   ID3D11DeviceContext1* context1 = nullptr;
   ID3DDeviceContextState* context_state = nullptr;
   ID3D11DepthStencilState* equal_depth = nullptr;
@@ -218,6 +219,7 @@ inline void ClearForwardGlassDraws() {
     ReleaseForwardDraw(&g_forward.glass_draws[index]);
   }
   g_forward.glass_draw_count = 0u;
+  g_forward.glass_rtv0_resource = nullptr;
 }
 
 inline void ReleaseForwardResources() {
@@ -225,6 +227,7 @@ inline void ReleaseForwardResources() {
   for (auto& draw : g_forward.glass_draws) ReleaseForwardDraw(&draw);
   g_forward.draw_count = 0u;
   g_forward.glass_draw_count = 0u;
+  g_forward.glass_rtv0_resource = nullptr;
   const auto release_copies = [](auto& copies_list) {
     for (auto& copies : copies_list) {
       for (auto& stage : copies.constants) {
@@ -910,6 +913,12 @@ struct WrvForwardDrawCallback {
           }
         }
         if (snapshot_ok) {
+          if (blended && *list_count == 0u && draw.rtv0 != nullptr) {
+            ID3D11Resource* res = nullptr;
+            draw.rtv0->GetResource(&res);
+            g_forward.glass_rtv0_resource = res;
+            if (res != nullptr) res->Release();
+          }
           ++(*list_count);
           if (blended) {
             ++g_forward.glass_exports;

@@ -449,30 +449,7 @@ struct WrvBackendState {
   ID3D11ComputeShader* probe_colour_cs = nullptr;
   ID3D11ComputeShader* probe_colour_gather_cs = nullptr;
   ID3D11ComputeShader* probe_colour_mips_cs = nullptr;
-  ID3D11ComputeShader* probe_merge_cs = nullptr;
   ID3D11ComputeShader* probe_to_cube_cs = nullptr;
-  // Separate per-frame dynamic character probe (R32_UINT depth + RGBA16F colour + DSV) and composite probe.
-  ID3D11Texture2D* probe_char_tex = nullptr;
-  ID3D11ShaderResourceView* probe_char_srv = nullptr;
-  ID3D11UnorderedAccessView* probe_char_uav = nullptr;
-  ID3D11Texture2D* probe_char_colour_tex = nullptr;
-  ID3D11RenderTargetView* probe_char_colour_rtv = nullptr;
-  ID3D11ShaderResourceView* probe_char_colour_srv = nullptr;
-  ID3D11Texture2D* probe_char_depth_tex = nullptr;
-  ID3D11DepthStencilView* probe_char_dsv = nullptr;
-  uint32_t probe_char_resolution = 0u;
-  uint32_t probe_char_frame_captures = 0u;
-  bool probe_char_active = false;
-  ID3D11Texture2D* probe_comp_tex = nullptr;
-  ID3D11ShaderResourceView* probe_comp_srv = nullptr;
-  ID3D11UnorderedAccessView* probe_comp_uav = nullptr;
-  ID3D11Texture2D* probe_comp_colour_tex = nullptr;
-  ID3D11ShaderResourceView* probe_comp_colour_srv = nullptr;
-  ID3D11UnorderedAccessView* probe_comp_colour_uav = nullptr;
-  std::array<ID3D11ShaderResourceView*, kProbeColourMipLevels> probe_comp_colour_mip_srv = {};
-  std::array<ID3D11UnorderedAccessView*, kProbeColourMipLevels> probe_comp_colour_mip_uav = {};
-  uint32_t probe_comp_resolution = 0u;
-  uint32_t probe_comp_colour_mips = 0u;
   // Global t17 cubemap generated from the active WRV probe colour array + remembered sky.
   ID3D11Texture2D* probe_global_cube_tex = nullptr;
   ID3D11ShaderResourceView* probe_global_cube_srv = nullptr;
@@ -1302,32 +1279,6 @@ inline void ReleaseReflectionCache(WrvBackendState& state) {
   state.refl_cache_frame = std::numeric_limits<uint64_t>::max();
 }
 
-inline void ReleaseCharacterProbe(WrvBackendState& state) {
-  for (uint32_t mip = 0u; mip < kProbeColourMipLevels; ++mip) {
-    ReleaseCom(state.probe_comp_colour_mip_uav[mip]);
-    ReleaseCom(state.probe_comp_colour_mip_srv[mip]);
-  }
-  ReleaseCom(state.probe_comp_colour_uav);
-  ReleaseCom(state.probe_comp_colour_srv);
-  ReleaseCom(state.probe_comp_colour_tex);
-  ReleaseCom(state.probe_comp_uav);
-  ReleaseCom(state.probe_comp_srv);
-  ReleaseCom(state.probe_comp_tex);
-  ReleaseCom(state.probe_char_dsv);
-  ReleaseCom(state.probe_char_depth_tex);
-  ReleaseCom(state.probe_char_colour_srv);
-  ReleaseCom(state.probe_char_colour_rtv);
-  ReleaseCom(state.probe_char_colour_tex);
-  ReleaseCom(state.probe_char_uav);
-  ReleaseCom(state.probe_char_srv);
-  ReleaseCom(state.probe_char_tex);
-  state.probe_char_resolution = 0u;
-  state.probe_char_frame_captures = 0u;
-  state.probe_char_active = false;
-  state.probe_comp_resolution = 0u;
-  state.probe_comp_colour_mips = 0u;
-}
-
 inline void ReleaseGlobalT17ProbeCube(WrvBackendState& state) {
   ReleaseCom(state.probe_global_cube_uav);
   ReleaseCom(state.probe_global_cube_srv);
@@ -1335,19 +1286,9 @@ inline void ReleaseGlobalT17ProbeCube(WrvBackendState& state) {
   state.probe_global_cube_res = 0u;
 }
 
-inline ID3D11ShaderResourceView* ActiveProbeDepthSrv(const WrvBackendState& state) {
-  return (state.probe_char_active && state.probe_comp_srv != nullptr) ? state.probe_comp_srv : state.probe_srv[0];
-}
-
-inline ID3D11ShaderResourceView* ActiveProbeColourSrv(const WrvBackendState& state) {
-  return (state.probe_char_active && state.probe_comp_colour_srv != nullptr) ? state.probe_comp_colour_srv
-                                                                             : state.probe_colour_srv[0];
-}
-
 // M3.22: releases both reflection probes, their dummy render target and the per-key capture record. The probe shaders and
 // its constant buffer are part of the shared pipeline and are released with every other WRV pipeline object.
 inline void ReleaseReflectionProbe(WrvBackendState& state) {
-  ReleaseCharacterProbe(state);
   ReleaseGlobalT17ProbeCube(state);
   for (uint32_t probe = 0u; probe < 2u; ++probe) {
     for (uint32_t mip = 0u; mip < kProbeColourMipLevels; ++mip) {
@@ -1609,7 +1550,6 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.probe_colour_cs);
   ReleaseCom(state.probe_colour_gather_cs);
   ReleaseCom(state.probe_colour_mips_cs);
-  ReleaseCom(state.probe_merge_cs);
   ReleaseCom(state.probe_to_cube_cs);
   ReleaseCom(state.probe_floor_cs);
   ReleaseCom(state.probe_ps);
@@ -2106,9 +2046,6 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
   // lookup keeps its mip-0 value.
   if (state.probe_colour_mips_cs == nullptr) {
     CreateComputeShader(device, __wrv_probe_colour_mips, &state.probe_colour_mips_cs);
-  }
-  if (state.probe_merge_cs == nullptr) {
-    CreateComputeShader(device, __wrv_probe_merge, &state.probe_merge_cs);
   }
   if (state.probe_to_cube_cs == nullptr) {
     CreateComputeShader(device, __wrv_probe_to_cube, &state.probe_to_cube_cs);
@@ -4469,13 +4406,11 @@ inline void RunDebugPass(ID3D11DeviceContext* context, const WrvLightingInputs& 
       || view == static_cast<uint32_t>(WrvDebugView::PROBE_COLOUR);
   const bool view_probe_colour = view == static_cast<uint32_t>(WrvDebugView::PROBE_COLOUR);
   if (view_probe) {
-    ID3D11ShaderResourceView* active_probe_depth = ActiveProbeDepthSrv(state);
     context->CSSetConstantBuffers(9u, 1u, &state.probe_cb);
-    context->CSSetShaderResources(22u, 1u, &active_probe_depth);
+    context->CSSetShaderResources(22u, 1u, &state.probe_srv[0]);
   }
   if (view_probe_colour) {
-    ID3D11ShaderResourceView* active_probe_colour = ActiveProbeColourSrv(state);
-    context->CSSetShaderResources(23u, 1u, &active_probe_colour);
+    context->CSSetShaderResources(23u, 1u, &state.probe_colour_srv[0]);
   }
   // M4.2d: the Forward Reflection view inspects the traced character (t24) and glass (t25) targets directly.
   const bool view_forward_refl = view == static_cast<uint32_t>(WrvDebugView::FORWARD_REFLECTION);
@@ -5484,9 +5419,9 @@ inline ID3D11ShaderResourceView* RunReflectionPasses(ID3D11DeviceContext* contex
   {
     std::array<ID3D11ShaderResourceView*, 10> srvs = {
         state.refl_guide_srv, inputs.depth, inputs.mrt0, state.sky_resolved.srv, inputs.env_cube,
-        ActiveProbeColourSrv(state), ssr_ready ? state.ssr_result.srv : nullptr,
+        state.probe_colour_srv[0], ssr_ready ? state.ssr_result.srv : nullptr,
         ssr_ready ? state.ssr_distance.srv : nullptr, cache_bound ? state.refl_cache_srv : nullptr,
-        ActiveProbeDepthSrv(state)};
+        state.probe_srv[0]};
     std::array<ID3D11UnorderedAccessView*, 4> uavs = {state.refl_trace_uav, state.refl_trace_distance_uav,
                                                       state.refl_source.uav, state.refl_cache_debug.uav};
     std::array<ID3D11SamplerState*, 3> samplers = {nullptr, state.linear_sampler, state.point_sampler};
@@ -6017,156 +5952,6 @@ inline void DispatchProbeColourMips(ID3D11DeviceContext* context, uint32_t probe
   PassEnd(context, profiler::WrvGpuRow::REFL_PROBE_MIPS);
 }
 
-inline bool EnsureCharacterProbe(ID3D11Device* device, uint32_t char_res, uint32_t comp_res) {
-  WrvBackendState& state = g_backend;
-  if (device == nullptr || char_res == 0u || comp_res == 0u) return false;
-  if (state.probe_char_tex != nullptr && state.probe_char_resolution == char_res
-      && state.probe_comp_tex != nullptr && state.probe_comp_resolution == comp_res) {
-    return true;
-  }
-  ReleaseCharacterProbe(state);
-
-  uint32_t comp_mips = 1u;
-  for (uint32_t side = comp_res; side > 1u && comp_mips < kProbeColourMipLevels; side >>= 1u) {
-    comp_mips += 1u;
-  }
-
-  const D3D11_TEXTURE2D_DESC char_desc = {
-      .Width = char_res,
-      .Height = char_res,
-      .MipLevels = 1u,
-      .ArraySize = kWrvFaceCount,
-      .Format = DXGI_FORMAT_R32_UINT,
-      .SampleDesc = {.Count = 1u, .Quality = 0u},
-      .Usage = D3D11_USAGE_DEFAULT,
-      .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
-  };
-  const D3D11_TEXTURE2D_DESC char_colour_desc = {
-      .Width = char_res,
-      .Height = char_res,
-      .MipLevels = 1u,
-      .ArraySize = kWrvFaceCount,
-      .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-      .SampleDesc = {.Count = 1u, .Quality = 0u},
-      .Usage = D3D11_USAGE_DEFAULT,
-      .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
-  };
-  const D3D11_TEXTURE2D_DESC char_depth_desc = {
-      .Width = char_res,
-      .Height = char_res,
-      .MipLevels = 1u,
-      .ArraySize = kWrvFaceCount,
-      .Format = DXGI_FORMAT_D24_UNORM_S8_UINT,
-      .SampleDesc = {.Count = 1u, .Quality = 0u},
-      .Usage = D3D11_USAGE_DEFAULT,
-      .BindFlags = D3D11_BIND_DEPTH_STENCIL,
-  };
-  const D3D11_TEXTURE2D_DESC comp_desc = {
-      .Width = comp_res,
-      .Height = comp_res,
-      .MipLevels = 1u,
-      .ArraySize = kWrvFaceCount,
-      .Format = DXGI_FORMAT_R32_UINT,
-      .SampleDesc = {.Count = 1u, .Quality = 0u},
-      .Usage = D3D11_USAGE_DEFAULT,
-      .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
-  };
-  const D3D11_TEXTURE2D_DESC comp_colour_desc = {
-      .Width = comp_res,
-      .Height = comp_res,
-      .MipLevels = comp_mips,
-      .ArraySize = kWrvFaceCount,
-      .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-      .SampleDesc = {.Count = 1u, .Quality = 0u},
-      .Usage = D3D11_USAGE_DEFAULT,
-      .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
-  };
-
-  HRESULT result = device->CreateTexture2D(&char_desc, nullptr, &state.probe_char_tex);
-  if (SUCCEEDED(result)) {
-    result = device->CreateShaderResourceView(state.probe_char_tex, nullptr, &state.probe_char_srv);
-  }
-  if (SUCCEEDED(result)) {
-    result = device->CreateUnorderedAccessView(state.probe_char_tex, nullptr, &state.probe_char_uav);
-  }
-  if (SUCCEEDED(result)) {
-    result = device->CreateTexture2D(&char_colour_desc, nullptr, &state.probe_char_colour_tex);
-  }
-  if (SUCCEEDED(result)) {
-    const D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {
-        .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-        .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY,
-        .Texture2DArray = {.MipSlice = 0u, .FirstArraySlice = 0u, .ArraySize = kWrvFaceCount},
-    };
-    result = device->CreateRenderTargetView(state.probe_char_colour_tex, &rtv_desc, &state.probe_char_colour_rtv);
-  }
-  if (SUCCEEDED(result)) {
-    result = device->CreateShaderResourceView(state.probe_char_colour_tex, nullptr, &state.probe_char_colour_srv);
-  }
-  if (SUCCEEDED(result)) {
-    result = device->CreateTexture2D(&char_depth_desc, nullptr, &state.probe_char_depth_tex);
-  }
-  if (SUCCEEDED(result)) {
-    const D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc = {
-        .Format = DXGI_FORMAT_D24_UNORM_S8_UINT,
-        .ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY,
-        .Texture2DArray = {.MipSlice = 0u, .FirstArraySlice = 0u, .ArraySize = kWrvFaceCount},
-    };
-    result = device->CreateDepthStencilView(state.probe_char_depth_tex, &dsv_desc, &state.probe_char_dsv);
-  }
-  if (SUCCEEDED(result)) {
-    result = device->CreateTexture2D(&comp_desc, nullptr, &state.probe_comp_tex);
-  }
-  if (SUCCEEDED(result)) {
-    result = device->CreateShaderResourceView(state.probe_comp_tex, nullptr, &state.probe_comp_srv);
-  }
-  if (SUCCEEDED(result)) {
-    result = device->CreateUnorderedAccessView(state.probe_comp_tex, nullptr, &state.probe_comp_uav);
-  }
-  if (SUCCEEDED(result)) {
-    result = device->CreateTexture2D(&comp_colour_desc, nullptr, &state.probe_comp_colour_tex);
-  }
-  if (SUCCEEDED(result)) {
-    result = device->CreateShaderResourceView(state.probe_comp_colour_tex, nullptr, &state.probe_comp_colour_srv);
-  }
-  if (SUCCEEDED(result)) {
-    const D3D11_UNORDERED_ACCESS_VIEW_DESC comp_uav_desc = {
-        .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-        .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY,
-        .Texture2DArray = {.MipSlice = 0u, .FirstArraySlice = 0u, .ArraySize = kWrvFaceCount},
-    };
-    result = device->CreateUnorderedAccessView(state.probe_comp_colour_tex, &comp_uav_desc,
-                                               &state.probe_comp_colour_uav);
-  }
-  for (uint32_t mip = 0u; SUCCEEDED(result) && mip < comp_mips; ++mip) {
-    const D3D11_SHADER_RESOURCE_VIEW_DESC mip_srv_desc = {
-        .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
-        .Texture2DArray = {.MostDetailedMip = mip, .MipLevels = 1u, .FirstArraySlice = 0u,
-                           .ArraySize = kWrvFaceCount},
-    };
-    const D3D11_UNORDERED_ACCESS_VIEW_DESC mip_uav_desc = {
-        .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-        .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY,
-        .Texture2DArray = {.MipSlice = mip, .FirstArraySlice = 0u, .ArraySize = kWrvFaceCount},
-    };
-    result = device->CreateShaderResourceView(state.probe_comp_colour_tex, &mip_srv_desc,
-                                              &state.probe_comp_colour_mip_srv[mip]);
-    if (SUCCEEDED(result)) {
-      result = device->CreateUnorderedAccessView(state.probe_comp_colour_tex, &mip_uav_desc,
-                                                 &state.probe_comp_colour_mip_uav[mip]);
-    }
-  }
-  if (FAILED(result)) {
-    ReleaseCharacterProbe(state);
-    return false;
-  }
-  state.probe_char_resolution = char_res;
-  state.probe_comp_resolution = comp_res;
-  state.probe_comp_colour_mips = comp_mips;
-  return true;
-}
-
 inline bool EnsureGlobalT17ProbeCube(ID3D11Device* device, uint32_t res) {
   WrvBackendState& state = g_backend;
   if (device == nullptr || res == 0u) return false;
@@ -6207,68 +5992,6 @@ inline bool EnsureGlobalT17ProbeCube(ID3D11Device* device, uint32_t res) {
   }
   state.probe_global_cube_res = res;
   return true;
-}
-
-inline void DispatchCompositeProbeColourMips(ID3D11DeviceContext* context) {
-  WrvBackendState& state = g_backend;
-  if (context == nullptr || state.probe_colour_mips_cs == nullptr || state.probe_comp_colour_tex == nullptr) return;
-  context->CSSetShader(state.probe_colour_mips_cs, nullptr, 0u);
-  for (uint32_t mip = 1u; mip < state.probe_comp_colour_mips; ++mip) {
-    ID3D11ShaderResourceView* source = state.probe_comp_colour_mip_srv[mip - 1u];
-    ID3D11UnorderedAccessView* target = state.probe_comp_colour_mip_uav[mip];
-    const uint32_t side = std::max(state.probe_comp_resolution >> mip, 1u);
-    context->CSSetShaderResources(0u, 1u, &source);
-    context->CSSetUnorderedAccessViews(0u, 1u, &target, nullptr);
-    context->Dispatch(CeilDiv(side, 8u), CeilDiv(side, 8u), kWrvFaceCount);
-    context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
-    context->CSSetShaderResources(0u, 1u, kNullSrvs);
-  }
-}
-
-inline void CaptureCharProbeDraw(ID3D11DeviceContext* context, const internal::DrawCall& call,
-                                 const internal::VertexShaderInfo& vertex) {
-  WrvBackendState& state = g_backend;
-  if (state.probe_char_tex == nullptr || state.probe_char_colour_rtv == nullptr || state.probe_char_dsv == nullptr
-      || state.probe_ps == nullptr || state.probe_cb == nullptr || state.probe_depth_state == nullptr
-      || state.probe_blend_state == nullptr) {
-    return;
-  }
-  const uint32_t char_budget = static_cast<uint32_t>(std::clamp(
-      std::lround(std::isfinite(g_refl_probe_char_budget) ? g_refl_probe_char_budget : 96.f), 8L, 256L));
-  if (state.probe_char_frame_captures >= char_budget) return;
-  if (!AdmitVoxelizerDraw(context)) return;
-
-  ID3D11Buffer* scene_cb = nullptr;
-  if (vertex.scene_cb_slot >= 0) {
-    context->VSGetConstantBuffers(static_cast<UINT>(vertex.scene_cb_slot), 1u, &scene_cb);
-    if (scene_cb == nullptr) return;
-  }
-
-  ID3D11GeometryShader* probe_gs = state.probe_camera_gs;
-  if (vertex.texcoord0_reg >= 1 && vertex.texcoord0_reg <= 6
-      && state.probe_camera_uv_gs[static_cast<size_t>(vertex.texcoord0_reg - 1)] != nullptr) {
-    probe_gs = state.probe_camera_uv_gs[static_cast<size_t>(vertex.texcoord0_reg - 1)];
-  }
-  const WrvReplayDraw probe_draw = {
-      .geometry_shader = probe_gs,
-      .pixel_shader = state.probe_ps,
-      .render_target = state.probe_char_colour_rtv,
-      .depth_target = state.probe_char_dsv,
-      .uavs = {state.probe_char_uav, nullptr, nullptr},
-      .uav_count = 1u,
-      .rasterizer = state.voxel_rasterizer,
-      .depth_state = state.probe_depth_state,
-      .blend_state = state.probe_blend_state,
-      .constants = state.probe_cb,
-      .constants_slot = 9u,
-      .ps_clipmap_cb = state.clipmap_cb,
-      .bind_ps_scene_cb = true,
-      .ps_scene_cb = scene_cb,
-      .size = state.probe_char_resolution,
-  };
-  ReplayStaticDraw(context, call, false, vertex.shadow_cb_slot, scene_cb, probe_draw);
-  if (scene_cb != nullptr) scene_cb->Release();
-  state.probe_char_frame_captures += 1u;
 }
 
 inline ID3D11ShaderResourceView* GetGlobalT17ProbeCubeSrv() {
@@ -6587,21 +6310,6 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         }
         if (start) start_fill();
       }
-      if (g_refl_probe_characters >= 0.5f && state.probe_resolution > 0u) {
-        const uint32_t char_res =
-            (g_refl_probe_char_res >= 0.5f) ? state.probe_resolution : std::max(128u, state.probe_resolution / 2u);
-        if (EnsureCharacterProbe(device, char_res, state.probe_resolution)) {
-          const UINT empty[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
-          const FLOAT clear_colour[4] = {0.f, 0.f, 0.f, 0.f};
-          context->ClearUnorderedAccessViewUint(state.probe_char_uav, empty);
-          context->ClearRenderTargetView(state.probe_char_colour_rtv, clear_colour);
-          context->ClearDepthStencilView(state.probe_char_dsv, D3D11_CLEAR_DEPTH, 1.f, 0u);
-        }
-        state.probe_char_frame_captures = 0u;
-        state.probe_char_active = false;
-      } else {
-        ReleaseCharacterProbe(state);
-      }
       state.probe_reason = state.probe_fill_active ? "filling" : (state.probe_front_valid ? "ok" : "empty");
     }
   }
@@ -6736,7 +6444,7 @@ inline void BindForwardTraceState(ID3D11DeviceContext* context) {
       state.sky_resolved.srv, nullptr};
   context->CSSetShaderResources(1u, 8u, scene_srvs);
   ID3D11ShaderResourceView* const refl_tail[3] = {
-      g_refl_cache >= 0.5f ? state.refl_cache_srv : nullptr, ActiveProbeDepthSrv(state), ActiveProbeColourSrv(state)};
+      g_refl_cache >= 0.5f ? state.refl_cache_srv : nullptr, state.probe_srv[0], state.probe_colour_srv[0]};
   context->CSSetShaderResources(16u, 3u, refl_tail);
   ID3D11ShaderResourceView* const face_views[6] = {state.face_srv[0], state.face_srv[1], state.face_srv[2],
                                                    state.face_srv[3], state.face_srv[4], state.face_srv[5]};
@@ -7261,22 +6969,6 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
     }
   }
 
-  state.probe_char_active = false;
-  if (g_refl_probe_characters >= 0.5f && state.probe_char_frame_captures > 0u && state.probe_merge_cs != nullptr
-      && state.probe_comp_tex != nullptr && state.probe_front_valid) {
-    std::array<ID3D11ShaderResourceView*, 4> merge_srvs = {
-        state.probe_srv[0], state.probe_colour_srv[0], state.probe_char_srv, state.probe_char_colour_srv};
-    std::array<ID3D11UnorderedAccessView*, 2> merge_uavs = {state.probe_comp_uav, state.probe_comp_colour_uav};
-    context->CSSetShaderResources(0u, 4u, merge_srvs.data());
-    context->CSSetUnorderedAccessViews(0u, 2u, merge_uavs.data(), nullptr);
-    context->CSSetShader(state.probe_merge_cs, nullptr, 0u);
-    context->Dispatch(CeilDiv(state.probe_comp_resolution, 8u), CeilDiv(state.probe_comp_resolution, 8u), kWrvFaceCount);
-    context->CSSetUnorderedAccessViews(0u, 2u, kNullUavs, nullptr);
-    context->CSSetShaderResources(0u, 4u, kNullSrvs);
-    DispatchCompositeProbeColourMips(context);
-    state.probe_char_active = true;
-  }
-
   if (g_refl_probe_global_t17 >= 0.5f && state.probe_to_cube_cs != nullptr && state.probe_front_valid) {
     ID3D11Device* device = nullptr;
     context->GetDevice(&device);
@@ -7288,7 +6980,7 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
       pass.ao_params[0] = g_refl_probe_global_t17_strength;
       pass.ao_params[1] = std::max(g_refl_miss_strength, 0.5f);
       UploadPassConstants(context, pass);
-      std::array<ID3D11ShaderResourceView*, 2> cube_srvs = {ActiveProbeColourSrv(state), state.sky_resolved.srv};
+      std::array<ID3D11ShaderResourceView*, 2> cube_srvs = {state.probe_colour_srv[0], state.sky_resolved.srv};
       context->CSSetConstantBuffers(12u, 1u, &state.pass_cb);
       context->CSSetShaderResources(0u, 2u, cube_srvs.data());
       context->CSSetSamplers(0u, 1u, &state.linear_sampler);
@@ -7893,7 +7585,7 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
     };
     // t16 world cache (optional), then the M3.24b probe pair every reflection now needs.
     std::array<ID3D11ShaderResourceView*, 3> refl_tail = {
-        cache_bound ? state.refl_cache_srv : nullptr, ActiveProbeDepthSrv(state), ActiveProbeColourSrv(state)};
+        cache_bound ? state.refl_cache_srv : nullptr, state.probe_srv[0], state.probe_colour_srv[0]};
     std::array<ID3D11SamplerState*, 3> samplers = {nullptr, state.linear_sampler, state.point_sampler};
     std::array<ID3D11Buffer*, 1> probe_cb = {state.probe_cb};
     context->CSSetConstantBuffers(9u, 1u, probe_cb.data());
@@ -8381,7 +8073,7 @@ inline void OnProbeColourCapture(reshade::api::command_list* cmd_list, reshade::
   saved_compute.Save(inputs.context);
   BindComputeConstants(inputs.context, inputs.scene_cb);
   UploadPassConstants(inputs.context, inputs.pass);
-  std::array<ID3D11ShaderResourceView*, 4> srvs = {inputs.color, inputs.depth, inputs.mrt0, ActiveProbeDepthSrv(state)};
+  std::array<ID3D11ShaderResourceView*, 4> srvs = {inputs.color, inputs.depth, inputs.mrt0, state.probe_srv[0]};
   std::array<ID3D11SamplerState*, 1> samplers = {state.linear_sampler};
   ID3D11Buffer* probe_cb = state.probe_cb;
   inputs.context->CSSetConstantBuffers(9u, 1u, &probe_cb);
@@ -8486,6 +8178,32 @@ inline void OnSkyCapture(reshade::api::command_list* cmd_list, reshade::api::res
   state.sky_skip_reason = "captured";
 }
 
+inline void FlushPendingForwardGlassIfRead(ID3D11DeviceContext* context) {
+  if (context == nullptr || g_forward.glass_draw_count == 0u || g_forward.glass_rtv0_resource == nullptr
+      || !WrvForwardGlassOn()) {
+    return;
+  }
+  ID3D11ShaderResourceView* ps_t0 = nullptr;
+  context->PSGetShaderResources(0u, 1u, &ps_t0);
+  if (ps_t0 == nullptr) return;
+  ID3D11Resource* ps_t0_res = nullptr;
+  ps_t0->GetResource(&ps_t0_res);
+  const bool match = (ps_t0_res == g_forward.glass_rtv0_resource);
+  if (ps_t0_res != nullptr) ps_t0_res->Release();
+  if (!match) {
+    ps_t0->Release();
+    return;
+  }
+  ID3D11ShaderResourceView* null_srv = nullptr;
+  context->PSSetShaderResources(0u, 1u, &null_srv);
+  RunForwardGlassReflections(context);
+  context->PSSetShaderResources(0u, 1u, &ps_t0);
+  ps_t0->Release();
+  ClearForwardGlassDraws();
+  g_forward.glass_replay_frame = std::numeric_limits<uint64_t>::max();
+  g_forward.lod_transparent_clear_frame = std::numeric_limits<uint64_t>::max();
+}
+
 inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal::DrawCall& call) {
   const uint32_t tier = DesiredTier();
   WrvBackendState& state = g_backend;
@@ -8525,6 +8243,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   }
   ID3D11DeviceContext* context = GetImmediateContext(cmd_list);
   if (context == nullptr) return;
+  FlushPendingForwardGlassIfRead(context);
   // M2.4/M2.10: the whole observation, voxel reissue included, is timed while the profiler or the debug log is on: two
   // clock reads on every draw of the frame would otherwise be most of what the recorder measures.
   const SpikeScope observe_scope(&state.spike_frame.observe_us, profiler::Measuring());
@@ -8917,11 +8636,6 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   // do not rasterize as solid opaque rectangles in the reflection probe.
   if (capture) {
     CaptureProbeDraw(context, call, ia, vertex, shadow);
-  }
-  if (g_refl_probe_characters >= 0.5f && state.probe_char_tex != nullptr && camera_gbuffer
-      && vertex.vs_class == falcom_world::contract::VsClass::Skinned && single_draw
-      && (!pixel_known || !pixel.alpha_tested)) {
-    CaptureCharProbeDraw(context, call, vertex);
   }
   if (scene_dump::CurrentPhase() == scene_dump::Phase::Capturing && single_draw) {
     const bool dump_draw = capturable || camera_gbuffer

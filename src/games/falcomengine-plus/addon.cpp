@@ -22352,47 +22352,6 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       },
   });
   settings.push_back(new renodx::utils::settings::Setting{
-      .key = "WrvReflProbeCharacters",
-      .binding = &falcom_wrv::g_refl_probe_characters,
-      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-      .default_value = 0.f,
-      .label = "WRV Probe Characters",
-      .section = "WRV Reflections",
-      .tooltip = "Captures skinned characters into a separate per-frame probe and merges it with the static probe "
-                 "before tracing.",
-      .labels = {"Off", "On"},
-      .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
-        return wrv_visible() && wrv_refl_probe_row_enabled();
-      },
-  });
-  settings.push_back(new renodx::utils::settings::Setting{
-      .key = "WrvReflProbeCharRes",
-      .binding = &falcom_wrv::g_refl_probe_char_res,
-      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-      .default_value = 0.f,
-      .label = "Probe Character Resolution",
-      .section = "WRV Reflections",
-      .tooltip = "Face resolution of the per-frame character probe relative to the static reflection probe.",
-      .labels = {"Half", "Full"},
-      .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
-        return wrv_visible() && wrv_refl_probe_row_enabled() && falcom_wrv::g_refl_probe_characters >= 0.5f;
-      },
-  });
-  settings.push_back(new renodx::utils::settings::Setting{
-      .key = "WrvReflProbeCharBudget",
-      .binding = &falcom_wrv::g_refl_probe_char_budget,
-      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-      .default_value = 96.f,
-      .label = "Probe Character Draw Budget",
-      .section = "WRV Reflections",
-      .tooltip = "Maximum skinned character draws replayed into the character probe each frame.",
-      .min = 8.f,
-      .max = 256.f,
-      .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
-        return wrv_visible() && wrv_refl_probe_row_enabled() && falcom_wrv::g_refl_probe_characters >= 0.5f;
-      },
-  });
-  settings.push_back(new renodx::utils::settings::Setting{
       .key = "WrvReflProbeGlobalT17",
       .binding = &falcom_wrv::g_refl_probe_global_t17,
       .value_type = renodx::utils::settings::SettingValueType::INTEGER,
