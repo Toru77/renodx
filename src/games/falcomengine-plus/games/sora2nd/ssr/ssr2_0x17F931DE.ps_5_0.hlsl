@@ -333,14 +333,16 @@ void main(
    float3 waterFinalDir;
    uint waterNumLevels;
    float waterSampleMip;
+   bool waterLiveHit = false;
+   bool waterProbeHit = false;
    DynCubeSampleDynamic(
        texEnvMap_g, DynCubeCubeSampler,
-       DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, waterPos, camPos, waterR), 0.0,
+       DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, waterPos, camPos, waterR, waterLiveHit), 0.0,
        waterDynCol, waterFinalDir,
        waterNumLevels, waterSampleMip);
    DynCubeSpatialResolveMultiProbe(
        dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
-       DynCubeCubeSampler, samPoint_s, waterPos, waterR, waterSampleMip, waterDynCol);
+       DynCubeCubeSampler, samPoint_s, waterPos, waterR, waterSampleMip, waterDynCol, waterLiveHit, waterProbeHit);
   dynCubeReflDir = waterFinalDir;
   dynCubeReflActive = true;
 
@@ -354,7 +356,7 @@ void main(
       dynCubeHistPosTex, samPoint_s,
       v1.xy, dynCubeReflDir, 0.0,
       dynCubeReflActive, dynCubeForceDynamicActive, dynCubeForceSSRActive, dynCubeNewSSRActive, false,
-      waterResolved, dynCubeReflSrc, waterVanillaW);
+      waterResolved, dynCubeReflSrc, waterVanillaW, waterProbeHit);
 
   // Game-SSR encoding: rgb = resolved reflection, w = non-vanilla fraction.
   // Miss-everywhere yields {0, 0} (no vanilla-cube tint by design on this path):

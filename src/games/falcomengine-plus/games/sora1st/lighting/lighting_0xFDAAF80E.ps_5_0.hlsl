@@ -960,6 +960,7 @@ void main(
   float3 dynCubeReflDir = float3(0, 0, 0);
    float dynCubeVanillaMipFactor = 0.0;
    bool dynCubeReflActive = false;
+  bool dynCubeProbeHitA = false;
    int dynCubeReflSrc = 1;
   // CORTAO Specular Occlusion (M7): cone-cone factor for raw cubemap samples before SSR/resolve/PT.
   const bool cortaoSpecOcc = cortaoAmbientOnly && shader_injection_data.cortao_specular_occlusion > 0.5f && (cortaoMrtFlags & 0x8000u) == 0u;
@@ -980,14 +981,15 @@ void main(
        float3 dynCubeSampleFinalA;
        uint dynCubeNumLevelsA;
        float dynCubeUnusedMipA;
+       bool dynCubeLiveHitA = false;
        DynCubeSampleDynamic(
            texEnvMap_g, SmplCube_s,
-           DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, r5.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), r18.xyz), r16.z,
+           DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, r5.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), r18.xyz, dynCubeLiveHitA), r16.z,
            dynCubeSampleColA, dynCubeSampleFinalA,
            dynCubeNumLevelsA, dynCubeUnusedMipA);
        DynCubeSpatialResolveMultiProbe(
            dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
-           SmplCube_s, samPoint_s, r5.xyz, r18.xyz, dynCubeUnusedMipA, dynCubeSampleColA);
+           SmplCube_s, samPoint_s, r5.xyz, r18.xyz, dynCubeUnusedMipA, dynCubeSampleColA, dynCubeLiveHitA, dynCubeProbeHitA);
       if (cortaoSpecOcc) {
         // CORTAO Specular Occlusion (M7): factor the raw cubemap sample before the SSR blend.
         cortaoSoFactor = FalcomCortaoSpecularOcclusion(r4.x, cortaoSoAxis, FalcomSafeNormalize3(r18.xyz, cortaoSoAxis), saturate(r16.z));  // M10: effective roughness (material x G-buffer), as the mip
@@ -1035,7 +1037,7 @@ void main(
             dynCubeHistPosTex, samPoint_s,
             dynCubeSsrUV, dynCubeReflDir, dynCubeVanillaMipFactor,
             dynCubeReflActive, dynCubeForceDynamicActive, dynCubeForceSSRActive, dynCubeNewSSRActive, true,
-            dynCubeResolvedA, dynCubeReflSrc, dynCubeUnusedVanillaWA);
+            dynCubeResolvedA, dynCubeReflSrc, dynCubeUnusedVanillaWA, dynCubeProbeHitA);
         r17.xyz = dynCubeResolvedA;
       } else if (dynCubeReflActive) {
         float2 dynCubeGameSsrUV = resolutionScaling_g.xy * v1.zw;
@@ -1047,7 +1049,7 @@ void main(
             dynCubeHistPosTex, samPoint_s,
             dynCubeGameSsrUV, dynCubeReflDir, dynCubeVanillaMipFactor,
             dynCubeReflActive, dynCubeForceDynamicActive, dynCubeForceSSRActive, dynCubeReflResolveActive, true,
-            dynCubeResolvedAGame, dynCubeReflSrc, dynCubeUnusedVanillaWAGame);
+            dynCubeResolvedAGame, dynCubeReflSrc, dynCubeUnusedVanillaWAGame, dynCubeProbeHitA);
         r17.xyz = dynCubeResolvedAGame;
       }
       // WRV M3.1: DynCube branch keeps the post-resolve placement; M3.5 owns the DynCube + WRV interaction.
@@ -1097,14 +1099,16 @@ void main(
        float3 dynCubeSampleFinalB;
        uint dynCubeNumLevelsB;
        float dynCubeSampleMipB;
+       bool dynCubeLiveHitB = false;
+       bool dynCubeProbeHitB = false;
        DynCubeSampleDynamic(
            texEnvMap_g, SmplCube_s,
-           DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, r5.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), r17.xyz), r1.w,
+           DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, r5.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), r17.xyz, dynCubeLiveHitB), r1.w,
            dynCubeSampleColB, dynCubeSampleFinalB,
            dynCubeNumLevelsB, dynCubeSampleMipB);
        DynCubeSpatialResolveMultiProbe(
            dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
-           SmplCube_s, samPoint_s, r5.xyz, r17.xyz, dynCubeSampleMipB, dynCubeSampleColB);
+           SmplCube_s, samPoint_s, r5.xyz, r17.xyz, dynCubeSampleMipB, dynCubeSampleColB, dynCubeLiveHitB, dynCubeProbeHitB);
       if (cortaoSpecOcc) {
         // CORTAO Specular Occlusion (M7): factor the raw cubemap sample before SSR/resolve.
         cortaoSoFactor = FalcomCortaoSpecularOcclusion(r4.x, cortaoSoAxis, FalcomSafeNormalize3(r17.xyz, cortaoSoAxis), saturate(r1.w));  // M10: effective roughness (material x G-buffer), as the mip
@@ -1150,7 +1154,7 @@ void main(
               dynCubeHistPosTex, samPoint_s,
               dynCubeSsrUV2, dynCubeReflDir, dynCubeVanillaMipFactor,
             dynCubeReflActive, dynCubeForceDynamicActive, dynCubeForceSSRActive, dynCubeNewSSRActive, true,
-            dynCubeResolvedB, dynCubeReflSrc, dynCubeUnusedVanillaWB);
+            dynCubeResolvedB, dynCubeReflSrc, dynCubeUnusedVanillaWB, dynCubeProbeHitB);
           r17.xyz = dynCubeResolvedB;
         } else if (dynCubeReflActive) {
           float2 dynCubeGameSsrUV2 = resolutionScaling_g.xy * v1.zw;
@@ -1162,7 +1166,7 @@ void main(
               dynCubeHistPosTex, samPoint_s,
               dynCubeGameSsrUV2, dynCubeReflDir, dynCubeVanillaMipFactor,
             dynCubeReflActive, dynCubeForceDynamicActive, dynCubeForceSSRActive, dynCubeReflResolveActive, true,
-            dynCubeResolvedBGame, dynCubeReflSrc, dynCubeUnusedVanillaWBGame);
+            dynCubeResolvedBGame, dynCubeReflSrc, dynCubeUnusedVanillaWBGame, dynCubeProbeHitB);
           r17.xyz = dynCubeResolvedBGame;
         }
         // WRV M3.1: DynCube branch keeps the post-resolve placement; M3.5 owns the DynCube + WRV interaction.

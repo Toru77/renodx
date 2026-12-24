@@ -9,7 +9,7 @@
 // uses a zero step count so both loops are skipped and R is returned unchanged.
 float3 DynCubeSpatialCorrectDir(
     TextureCube<float4> histPosTex, SamplerState pointSampler,
-    float3 surfacePosWS, float3 camPosWS, float3 R)
+    float3 surfacePosWS, float3 camPosWS, float3 R, out bool outHit)
 {
   float3 result = R;
   // FXC overflows its optimizer stack on `dynCube_enabled < 0.5f` here;
@@ -74,6 +74,7 @@ float3 DynCubeSpatialCorrectDir(
     const float thickFade = saturate((maxThickness - hitDelta) / max(maxThickness - thickness * 0.5, 1e-4));
     result = normalize(lerp(R, -hitDirWS, strength * thickFade));
   }
+  outHit = hitFound;
   return result;
 }
 
@@ -88,9 +89,11 @@ void DynCubeSpatialResolveMultiProbe(
     StructuredBuffer<float4> probeOrigins,
     SamplerState cubeSampler, SamplerState pointSampler,
     float3 surfacePosWS, float3 R, float sampleMip,
-    inout float3 dynCol)
+    inout float3 dynCol, bool liveHit, out bool outProbeHit)
 {
-  const bool earlyOut = shader_injection_data.dynCube_enabled - 0.5f < 0.0f
+  outProbeHit = false;
+  const bool earlyOut = liveHit
+      || shader_injection_data.dynCube_enabled - 0.5f < 0.0f
       || shader_injection_data.dynCube_force_vanilla > 0.5f
       || shader_injection_data.dynCube_spatial_parallax < 0.5f
       || shader_injection_data.dynCube_multiprobe_enabled < 0.5f
@@ -186,6 +189,7 @@ void DynCubeSpatialResolveMultiProbe(
     }
     dynCol = lerp(dynCol, probeCol, blend * bestThickFade);
   }
+  outProbeHit = anyHit;
 }
 
 #endif // __DYNCUBE_SPATIAL_HLSLI__

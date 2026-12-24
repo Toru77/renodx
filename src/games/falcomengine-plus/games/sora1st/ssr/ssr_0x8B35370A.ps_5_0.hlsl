@@ -408,14 +408,16 @@ void main(
      float3 s1FinalDir;
      uint s1NumLevels;
      float s1SampleMip;
+     bool s1LiveHit = false;
+     bool s1ProbeHit = false;
      DynCubeSampleDynamic(
          texEnvMap_g, DynCubeCubeSampler,
-         DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, s1WaterPos, s1CamPos, s1WaterR), s1Rough01,
+         DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, s1WaterPos, s1CamPos, s1WaterR, s1LiveHit), s1Rough01,
          s1DynCol, s1FinalDir,
          s1NumLevels, s1SampleMip);
      DynCubeSpatialResolveMultiProbe(
          dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
-         DynCubeCubeSampler, samPoint_s, s1WaterPos, s1WaterR, s1SampleMip, s1DynCol);
+         DynCubeCubeSampler, samPoint_s, s1WaterPos, s1WaterR, s1SampleMip, s1DynCol, s1LiveHit, s1ProbeHit);
     dynCubeReflDir = s1FinalDir;
     dynCubeReflActive = true;
     // Resolve march-values > dynamic > vanilla. Sky/depth-miss pixels carry no
@@ -428,7 +430,7 @@ void main(
         dynCubeHistPosTex, samPoint_s,
         resolutionScaling_g.xy * v1.zw, dynCubeReflDir, s1Rough01,
         dynCubeReflActive, dynCubeForceDynamicActive, dynCubeForceSSRActive, dynCubeNewSSRActive, false,
-        s1Resolved, dynCubeReflSrc, s1VanillaW);
+        s1Resolved, dynCubeReflSrc, s1VanillaW, s1ProbeHit);
     // Game-SSR encoding for the temporal stage + downstream: rgb = resolved
     // reflection, w = non-vanilla fraction (march convention: w = confidence).
     // Miss-everywhere yields {0, 0} (no vanilla-cube tint by design on this path).

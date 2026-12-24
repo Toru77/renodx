@@ -317,12 +317,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
     bool prevValid = (prevPos.a > 0.5);
     if (g_reset > 0.5) prevValid = false;
 
-    // Camera-motion compensation: re-anchor stored (scaled) world position to current camera
+    // curPos/prevPos are world-space positions (static geometry does not move in world
+    // space when the camera walks); keep prevPos unchanged.
     float3 prevPosComp = prevPos.xyz;
-    if (prevValid && camPrev.w > 0.5)
-    {
-        prevPosComp += (camPrev.xyz - camCur.xyz) * g_posScale;
-    }
 
     bool skipColorStore = false;
     float3 outCol;

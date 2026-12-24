@@ -27,7 +27,7 @@ void DynCubeResolveSSR(
     TextureCube<float4> histPosTex, SamplerState pointSampler,
     float2 ssrUV, float3 reflDir, float vanillaMipFactor,
     bool reflActive, bool forceDynamicActive, bool forceSSRActive, bool newSSRActive, bool vanillaFallbackActive,
-    inout float3 dynCol, inout int reflSrc, out float outVanillaWeight)
+    inout float3 dynCol, inout int reflSrc, out float outVanillaWeight, bool probeHitValid = false)
 {
   outVanillaWeight = 1.0;
   if (reflActive) {
@@ -89,7 +89,7 @@ void DynCubeResolveSSR(
       // Final dynamic validity: raw histPos capture validity (>0.5 => captured).
       float dynamicConf;
       float4 hpV = histPosTex.SampleLevel(pointSampler, reflDir, 0);
-      dynamicConf = (hpV.a > 0.5f) ? 1.0 : 0.0;
+      dynamicConf = (probeHitValid || hpV.a > 0.5f) ? 1.0 : 0.0;
       // Smooth the binary dynamic-cubemap validity edge in direction space.
       // Thickness/world-box/parallax data is intentionally not used for coverage.
       float coverageFade = 1.0;
@@ -110,8 +110,8 @@ void DynCubeResolveSSR(
       }
       // Coverage fade replaces the binary center-validity gate when enabled, so the
       // filtered signal crosses the validity boundary instead of multiplying after it.
-      float effectiveDynamicConf = (shader_injection_data.dynCube_coverage_fade > 0.5f)
-          ? coverageFade : dynamicConf;
+      float effectiveDynamicConf = probeHitValid ? 1.0
+          : ((shader_injection_data.dynCube_coverage_fade > 0.5f) ? coverageFade : dynamicConf);
       if (effMix >= -0.5f) {
         // Manual override (0=SSR, 1=Dynamic, 2=Vanilla) with validity fallback:
         // SSR if confident, else Dynamic, else Vanilla; Dynamic if valid, else Vanilla.
@@ -159,7 +159,7 @@ void DynCubeResolveSSRValues(
     TextureCube<float4> histPosTex, SamplerState pointSampler,
     float2 ssrUV, float3 reflDir, float vanillaMipFactor,
     bool reflActive, bool forceDynamicActive, bool forceSSRActive, bool newSSRActive, bool vanillaFallbackActive,
-    inout float3 dynCol, inout int reflSrc, out float outVanillaWeight)
+    inout float3 dynCol, inout int reflSrc, out float outVanillaWeight, bool probeHitValid = false)
 {
   outVanillaWeight = 1.0;
   if (reflActive) {
@@ -215,7 +215,7 @@ void DynCubeResolveSSRValues(
       // Final dynamic validity: raw histPos capture validity (>0.5 => captured).
       float dynamicConf;
       float4 hpV = histPosTex.SampleLevel(pointSampler, reflDir, 0);
-      dynamicConf = (hpV.a > 0.5f) ? 1.0 : 0.0;
+      dynamicConf = (probeHitValid || hpV.a > 0.5f) ? 1.0 : 0.0;
       // Smooth the binary dynamic-cubemap validity edge in direction space.
       // Thickness/world-box/parallax data is intentionally not used for coverage.
       float coverageFade = 1.0;
@@ -236,8 +236,8 @@ void DynCubeResolveSSRValues(
       }
       // Coverage fade replaces the binary center-validity gate when enabled, so the
       // filtered signal crosses the validity boundary instead of multiplying after it.
-      float effectiveDynamicConf = (shader_injection_data.dynCube_coverage_fade > 0.5f)
-          ? coverageFade : dynamicConf;
+      float effectiveDynamicConf = probeHitValid ? 1.0
+          : ((shader_injection_data.dynCube_coverage_fade > 0.5f) ? coverageFade : dynamicConf);
       if (effMix >= -0.5f) {
         // Manual override (0=SSR, 1=Dynamic, 2=Vanilla) with validity fallback:
         // SSR if confident, else Dynamic, else Vanilla; Dynamic if valid, else Vanilla.

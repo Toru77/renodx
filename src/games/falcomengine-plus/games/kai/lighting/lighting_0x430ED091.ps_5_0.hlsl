@@ -1897,14 +1897,16 @@ void main(
       }
 #endif
       } else {
+         bool kaiLiveHitA = false;
+         bool kaiProbeHitA = false;
          DynCubeSampleDynamic(
              texEnvMap_g, SmplCube_s,
-             DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, r2.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), exp_probe_dir_ws), kaiRoughBoostA,
+             DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, r2.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), exp_probe_dir_ws, kaiLiveHitA), kaiRoughBoostA,
              kaiSampleColA, kaiSampleFinalA,
              kaiNumLevelsA, kaiUnusedMipA);
          DynCubeSpatialResolveMultiProbe(
              dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
-             SmplCube_s, samPoint_s, r2.xyz, exp_probe_dir_ws, kaiUnusedMipA, kaiSampleColA);
+             SmplCube_s, samPoint_s, r2.xyz, exp_probe_dir_ws, kaiUnusedMipA, kaiSampleColA, kaiLiveHitA, kaiProbeHitA);
         // CORTAO Specular Occlusion (M7): factor the raw dynamic-cubemap sample before resolve/PT.
 #if OPT_FEAT_CORTAO_GTVBAO
         if (cortaoSpecOcc) {
@@ -1927,7 +1929,7 @@ void main(
             dynCubeHistPosTex, samPoint_s,
             v1.xy, dynCubeReflDir, dynCubeVanillaMipFactor,
             dynCubeReflActive, dynCubeForceDynamicActive, dynCubeForceSSRActive, dynCubeNewSSRActive, true,
-            kaiResolvedA, dynCubeReflSrc, kaiUnusedVanillaW);
+            kaiResolvedA, dynCubeReflSrc, kaiUnusedVanillaW, kaiProbeHitA);
         r20.xyz = kaiResolvedA;
       }
 #else

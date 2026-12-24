@@ -432,14 +432,16 @@ void main(
      float3 kaiFinalDir;
      uint kaiNumLevels;
      float kaiSampleMip;
+     bool kaiLiveHit = false;
+     bool kaiProbeHit = false;
      DynCubeSampleDynamic(
          texEnvMap_g, DynCubeCubeSampler,
-         DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, kaiWaterPos, kaiCamPos, kaiWaterR), kaiRough01,
+         DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, kaiWaterPos, kaiCamPos, kaiWaterR, kaiLiveHit), kaiRough01,
          kaiDynCol, kaiFinalDir,
          kaiNumLevels, kaiSampleMip);
      DynCubeSpatialResolveMultiProbe(
          dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
-         DynCubeCubeSampler, samPoint_s, kaiWaterPos, kaiWaterR, kaiSampleMip, kaiDynCol);
+         DynCubeCubeSampler, samPoint_s, kaiWaterPos, kaiWaterR, kaiSampleMip, kaiDynCol, kaiLiveHit, kaiProbeHit);
     dynCubeReflDir = kaiFinalDir;
     dynCubeReflActive = true;
     // Resolve march-values > dynamic > miss. Sky/depth-miss pixels carry no
@@ -452,7 +454,7 @@ void main(
         dynCubeHistPosTex, samPoint_s,
         resolutionScaling_g.xy * v1.zw, dynCubeReflDir, kaiRough01,
         dynCubeReflActive, dynCubeForceDynamicActive, dynCubeForceSSRActive, dynCubeNewSSRActive, false,
-        kaiResolved, dynCubeReflSrc, kaiVanillaW);
+        kaiResolved, dynCubeReflSrc, kaiVanillaW, kaiProbeHit);
     // Game-SSR encoding for the temporal stage + downstream: rgb = resolved
     // reflection, w = non-vanilla fraction (march convention: w = confidence).
     // Miss-everywhere yields {0, 0}: downstream shows the bed, never black.
