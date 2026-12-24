@@ -317,8 +317,8 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
             }
             if (camOk)
             {
-                mergedMin = max(mergedMin, camCur - 45.0);
-                mergedMax = min(mergedMax, camCur + 45.0);
+                mergedMin = max(mergedMin, camCur - kWorldBoxMaxDist);
+                mergedMax = min(mergedMax, camCur + kWorldBoxMaxDist);
             }
             float valid = (useStored || hasGeom) ? 1.0 : 0.0;
             // Probe containment: the capture camera is always inside its own

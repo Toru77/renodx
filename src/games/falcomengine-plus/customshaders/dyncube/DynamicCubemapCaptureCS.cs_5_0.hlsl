@@ -354,15 +354,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
         outValid = 1.0;
         outContrib = 1.0;
     }
-    else if (prevValid && prevContrib < 0.05f && length(prevPosComp / max(g_posScale, 1e-9) - camCur) > 25.0f)
-    {
-        // Expire stale off-screen history texel from an old room > 25 m away.
-        outCol = g_vanillaTex.SampleLevel(g_pointClamp, GetSamplingVector(dtid, w, h), 0).rgb;
-        outPos = 0.0;
-        outValid = 0.0;
-        outContrib = 0.0;
-        skipColorStore = false;
-    }
     else if (prevValid && !inside)
     {
         // Off-screen fast path: no current screen content. Only the camera-anchored
