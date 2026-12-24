@@ -57,6 +57,9 @@ float4 main(WrvProbeOutput input) : SV_Target0
   const float4 centre = wrv_probe_params.z >= 0.5 ? wrv_probe_back_centre : wrv_probe_front_centre;
   const float distance = length(input.world - centre.xyz);
   if (!(distance <= range)) discard;
+  // Keep untextured shadow-pass captures to near/mid range (<= 64 m) for behind-camera rooms and walls so distant
+  // shadow-only proxy boxes (e.g. far islands/landmarks) do not create ghost rectangles in open sky.
+  if (input.has_uv < 0.5 && distance > 64.0) discard;
 
   const float2 sample_uv = float2(input.uv.x, 1.0 - input.uv.y);
   const float2 uv_dx = ddx(sample_uv);

@@ -8500,8 +8500,9 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   if (capture) {
     CaptureStaticDraw(context, call, ia, vertex, shadow);
   }
-  // M3.22: the probe takes the same admissible draws but not the AO foliage exclusion, which only protects the voxel volume.
-  if (capturable) {
+  // M3.22/M5: match the voxelizer's foliage exclusion so alpha-tested foliage/billboard quads without alpha-discard
+  // do not rasterize as solid opaque rectangles in the reflection probe.
+  if (capture) {
     CaptureProbeDraw(context, call, ia, vertex, shadow);
   }
 
