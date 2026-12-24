@@ -76,7 +76,7 @@
 
 namespace {
 
-static_assert(sizeof(ShaderInjectData) == 1868u);
+static_assert(sizeof(ShaderInjectData) == 1888u);
 static_assert(alignof(ShaderInjectData) == alignof(float));
 static_assert(offsetof(ShaderInjectData, cs_contact_local_light_clearance) == 80u);
 
@@ -550,6 +550,11 @@ ShaderInjectData shader_injection = {
     .wrv_max_reach_m = 0.f,
     .wrv_ao_foliage_value = 1.f,
     .wrv_water_insert = 0.f,
+    .dynCube_spatial_parallax = 0.f,
+    .dynCube_spatial_steps = 16.f,
+    .dynCube_spatial_max_dist = 40.f,
+    .dynCube_spatial_thickness = 3.f,
+    .dynCube_spatial_strength = 1.f,
     // ShaderInjectData is pushed by sizeof, so a new float only needs to be appended here.
 };
 
@@ -7110,6 +7115,73 @@ renodx::utils::settings::Settings settings = {
         .max = 8.f,
         .format = "%.1f",
         .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f && shader_injection.dynCube_coverage_fade > 0.5f; },
+        .is_visible = []() { return IsAdvancedSettingsMode(); },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "DynCubeSpatialParallax",
+        .binding = &shader_injection.dynCube_spatial_parallax,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "Spatial Parallax (Depth Raymarch)",
+        .section = "Dynamic Cubemaps",
+        .tooltip = "Raymarches the dynamic cubemap against the captured world-position cube so reflections are spatially accurate instead of infinitely distant. Off = existing direction-only lookup.",
+        .labels = {"Off", "On"},
+        .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "DynCubeSpatialSteps",
+        .binding = &shader_injection.dynCube_spatial_steps,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 16.f,
+        .label = "Spatial Parallax Steps",
+        .section = "Dynamic Cubemaps",
+        .tooltip = "Number of world-position raymarch steps [4..32].",
+        .min = 4.f,
+        .max = 32.f,
+        .format = "%d",
+        .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f && shader_injection.dynCube_spatial_parallax > 0.5f; },
+        .is_visible = []() { return IsAdvancedSettingsMode(); },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "DynCubeSpatialMaxDist",
+        .binding = &shader_injection.dynCube_spatial_max_dist,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 40.f,
+        .label = "Spatial Parallax Max Distance",
+        .section = "Dynamic Cubemaps",
+        .tooltip = "Maximum raymarch distance in world units [4..128].",
+        .min = 4.f,
+        .max = 128.f,
+        .format = "%.0f",
+        .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f && shader_injection.dynCube_spatial_parallax > 0.5f; },
+        .is_visible = []() { return IsAdvancedSettingsMode(); },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "DynCubeSpatialThickness",
+        .binding = &shader_injection.dynCube_spatial_thickness,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 3.f,
+        .label = "Spatial Parallax Thickness",
+        .section = "Dynamic Cubemaps",
+        .tooltip = "World-unit depth tolerance for accepting a raymarch hit [0.25..16]. Larger accepts thicker surfaces; smaller is stricter.",
+        .min = 0.25f,
+        .max = 16.f,
+        .format = "%.2f",
+        .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f && shader_injection.dynCube_spatial_parallax > 0.5f; },
+        .is_visible = []() { return IsAdvancedSettingsMode(); },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "DynCubeSpatialStrength",
+        .binding = &shader_injection.dynCube_spatial_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Spatial Parallax Strength",
+        .section = "Dynamic Cubemaps",
+        .tooltip = "Blend between the original reflection direction (0) and the spatially corrected hit direction (1).",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f && shader_injection.dynCube_spatial_parallax > 0.5f; },
         .is_visible = []() { return IsAdvancedSettingsMode(); },
     },
     new renodx::utils::settings::Setting{

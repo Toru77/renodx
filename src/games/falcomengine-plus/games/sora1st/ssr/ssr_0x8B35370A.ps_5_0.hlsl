@@ -87,6 +87,7 @@ Texture2D<float4> wrvWaterTex : register(t52);  // WRV M3.4 water reflection, bo
 
 #include "../../../shared.h"
 #include "../../../customshaders/dyncube/dyncube_sample.hlsli"
+#include "../../../customshaders/dyncube/dyncube_spatial.hlsli"
 #include "../../../customshaders/dyncube/dyncube_resolve.hlsli"
 
 // Static point-clamp sampler for the IS-FAST noise volume (mirrors the custom
@@ -406,7 +407,7 @@ void main(
      float s1SampleMip;
      DynCubeSampleDynamic(
          texEnvMap_g, DynCubeCubeSampler,
-         s1WaterR, s1Rough01,
+         DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, s1WaterPos, s1CamPos, s1WaterR), s1Rough01,
          s1DynCol, s1FinalDir,
          s1NumLevels, s1SampleMip);
     dynCubeReflDir = s1FinalDir;

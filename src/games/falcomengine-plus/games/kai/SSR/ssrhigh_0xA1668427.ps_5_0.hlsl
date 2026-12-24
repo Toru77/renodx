@@ -98,6 +98,7 @@ Texture2D<float4> wrvWaterTex : register(t52);  // WRV M3.4 water reflection, bo
 
 #include "../../../shared.h"
 #include "../../../customshaders/dyncube/dyncube_sample.hlsli"
+#include "../../../customshaders/dyncube/dyncube_spatial.hlsli"
 #include "../../../customshaders/dyncube/dyncube_resolve.hlsli"
 
 // Static cube sampler (game binds no cube sampler on ssr draws):
@@ -432,7 +433,7 @@ void main(
      float kaiSampleMip;
      DynCubeSampleDynamic(
          texEnvMap_g, DynCubeCubeSampler,
-         kaiWaterR, kaiRough01,
+         DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, kaiWaterPos, kaiCamPos, kaiWaterR), kaiRough01,
          kaiDynCol, kaiFinalDir,
          kaiNumLevels, kaiSampleMip);
     dynCubeReflDir = kaiFinalDir;

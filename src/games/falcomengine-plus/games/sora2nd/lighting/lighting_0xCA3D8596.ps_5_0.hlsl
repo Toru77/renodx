@@ -236,6 +236,7 @@ Buffer<int> extCubeRecordSlot_g : register(t43);
 SamplerComparisonState extCubeCmpSampler_g : register(s10);
 #include "../../../customshaders/cortao/cortao_specular_occlusion.hlsli"
 #include "../../../customshaders/dyncube/dyncube_sample.hlsli"
+#include "../../../customshaders/dyncube/dyncube_spatial.hlsli"
 #include "../../../customshaders/dyncube/dyncube_resolve.hlsli"
 #include "../../../reference/brdf.hlsli"
 #include "../../../reference/rendering.hlsl"
@@ -1224,7 +1225,7 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
        float dynCubeUnusedMipA;
        DynCubeSampleDynamic(
            texEnvMap_g, SmplCube_s,
-           r22.xyz, r5.z,
+           DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, r4.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), r22.xyz), r5.z,
            dynCubeSampleColA, dynCubeSampleFinalA,
            dynCubeNumLevelsA, dynCubeUnusedMipA);
       if (cortaoSpecOcc) {
@@ -1332,7 +1333,7 @@ r12.xy = float2(maxThickness_g, depthThresholdNear_g);
        float dynCubeSampleMipB;
        DynCubeSampleDynamic(
            texEnvMap_g, SmplCube_s,
-           r21.xyz, r2.x,
+           DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, r4.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), r21.xyz), r2.x,
            dynCubeSampleColB, dynCubeSampleFinalB,
            dynCubeNumLevelsB, dynCubeSampleMipB);
       if (cortaoSpecOcc) {

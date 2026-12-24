@@ -310,6 +310,7 @@ SamplerComparisonState extCubeCmpSampler_g : register(s10);
 #endif
 #if OPT_FEAT_DYNCUBE
 #include "../../../customshaders/dyncube/dyncube_sample.hlsli"
+#include "../../../customshaders/dyncube/dyncube_spatial.hlsli"
 #include "../../../customshaders/dyncube/dyncube_resolve.hlsli"
 #endif
 // 3Dmigoto declarations
@@ -1895,7 +1896,7 @@ void main(
       } else {
          DynCubeSampleDynamic(
              texEnvMap_g, SmplCube_s,
-             exp_probe_dir_ws, kaiRoughBoostA,
+             DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, r2.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), exp_probe_dir_ws), kaiRoughBoostA,
              kaiSampleColA, kaiSampleFinalA,
              kaiNumLevelsA, kaiUnusedMipA);
         // CORTAO Specular Occlusion (M7): factor the raw dynamic-cubemap sample before resolve/PT.

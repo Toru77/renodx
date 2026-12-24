@@ -157,9 +157,10 @@ These controls fix or refine the game's existing SSR march, history blend, and d
 
 #### Dynamic cubemaps
 
-Dynamic cubemaps capture and filter scene radiance into environment textures used for reflections, including specular irradiance and parallax-corrected sampling. This code is a Falcom Engine+ port and modification of Skyrim Community Shaders' Dynamic Cubemaps.
+Dynamic cubemaps capture and filter scene radiance into environment textures used for reflections, including specular irradiance and parallax-corrected sampling. Spatial parallax optionally marches each reflected ray against the captured world-position cubemap, refines a valid hit, and returns the original direction on misses or thickness rejections. This code is a Falcom Engine+ port and modification of Skyrim Community Shaders' Dynamic Cubemaps.
 
-**Code:** [`dyncube`](customshaders/dyncube/).
+**Code:** [`dyncube`](customshaders/dyncube/), [`dyncube_spatial.hlsli`](customshaders/dyncube/dyncube_spatial.hlsli), [`DynamicCubemapCaptureCS.cs_5_0.hlsl`](customshaders/dyncube/DynamicCubemapCaptureCS.cs_5_0.hlsl).
+**Inputs:** `dynCubeHistPosTex` carries captured world positions (`xyz * 0.001`) and validity in `.a`; `dynCube_spatial_*` fields in [`shared.h`](shared.h) set steps, range, thickness and blend and are wired into the Kai, Sora 1st and Sora 2nd lighting and SSR `DynCubeSampleDynamic` sites.
 **Source and terms:** [`licenses/dyncube-license.txt`](licenses/dyncube-license.txt), [`reference/Dynamic Cubemaps`](reference/Dynamic%20Cubemaps/).
 
 ### Temporal, post-processing, and game-specific techniques
