@@ -287,7 +287,9 @@ void EmitProbeFace(float3 world[3], float2 uv[3], bool has_uv, uint face, inout 
   {
     const float3 offset = world[corner] - centre.xyz;
     const float depth = dot(offset, kWrvProbeFaceForward[face]);
-    const float z = (depth - near_plane) * depth_scale;
+    // Push non-UV shadow-pass draws slightly farther in clip Z so camera-pass
+    // textured draws win cleanly with zero Z-fighting.
+    const float z = (depth - near_plane) * depth_scale + (has_uv ? 0.0 : 0.002 * max(depth, 0.0));
     clip[corner] = float4(dot(offset, kWrvProbeFaceU[face]), -dot(offset, kWrvProbeFaceV[face]), z, depth);
   }
   if (clip[0].w <= 0.0 && clip[1].w <= 0.0 && clip[2].w <= 0.0) return;

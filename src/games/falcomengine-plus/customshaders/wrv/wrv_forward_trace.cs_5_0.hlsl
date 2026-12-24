@@ -239,43 +239,6 @@ void main(uint2 p : SV_DispatchThreadID)
       // M4.2h: use a muted ambient fallback for downward misses if hole fill finds no valid neighbour.
       probe_radiance = sky_value * sky_scale * (downward_miss ? 0.15 : 1.0) * max(refl_miss.y, 0.0);
     }
-    // M4.2i: probe thick hits and downward misses leave an occluded nook; a compact voxel cone march fills it with real
-    // 3D lit wall/ground colour from the clipmap instead of sky or a 2D blur.
-    if (probe_hole)
-    {
-      const float voxel_c0 = max(wrv_cascade_voxel_size[0].x, 0.25);
-      const float3 cone_origin = position + normal * voxel_c0;
-      const float cone_aperture = max(roughness * 0.5, 0.08);
-      float transmittance = 1.0;
-      float3 voxel_radiance = 0.0;
-      float distance = voxel_c0 * 0.75;
-      [loop]
-      for (uint step = 0u; step < 16u; ++step)
-      {
-        const float diameter = max(2.0 * distance * cone_aperture, 1e-3);
-        uint cascade = 0u;
-        bool in_bounds = false;
-        const float4 voxel = WrvSampleAnisoFaces(cone_origin + reflection_dir * distance, reflection_dir, diameter,
-                                                 1.0, g_face_sampler, cascade, in_bounds);
-        if (!in_bounds) break;
-        const float voxel_c = max(wrv_cascade_voxel_size[cascade].x, 1e-4);
-        const float step_length = max(voxel_c, diameter * 0.75);
-        if (voxel.a > 1e-4)
-        {
-          const float step_alpha =
-              1.0 - pow(max(1.0 - saturate(voxel.a), 1e-4), step_length / max(diameter, voxel_c));
-          voxel_radiance += transmittance * step_alpha * voxel.rgb;
-          transmittance *= 1.0 - step_alpha;
-        }
-        if (transmittance < 0.05) break;
-        distance += step_length;
-      }
-      if (1.0 - transmittance > 0.1)
-      {
-        probe_radiance = voxel_radiance + transmittance * probe_radiance;
-        probe_hole = false;
-      }
-    }
   }
   const float3 radiance = lerp(probe_radiance, ssr_rgb, ssr_weight) * forward_intensity;
   const float4 out_color = float4(WrvClampFp16(radiance), probe_hole ? 0.5 : 1.0);

@@ -6059,26 +6059,8 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
           const FLOAT clear_colour[4] = {0.f, 0.f, 0.f, 0.f};
           context->ClearRenderTargetView(state.probe_colour_rtv[1], clear_colour);
         }
-        // The previous front already holds the scene around the old centre: every texel that resolves a world point inside
-        // the new cube is re-projected and stored with its normal, so the seed keeps what the old centre already saw and
-        // only the surfaces it could not see are left for the capture.
-        if (state.probe_front_valid) {
-          // The seed re-encodes against the new back centre, so the constants must describe this fill before it runs.
-          upload_constants();
-          // The seed runs in the middle of the game's draw stream, so its compute bindings are saved and restored like
-          // every other WRV dispatch instead of being left behind for the game's own compute pass.
-          SavedComputeState saved_compute;
-          saved_compute.Save(context);
-          ID3D11Buffer* probe_cb = state.probe_cb;
-          context->CSSetConstantBuffers(9u, 1u, &probe_cb);
-          context->CSSetShaderResources(0u, 1u, &state.probe_srv[0]);
-          context->CSSetShader(state.probe_seed_cs, nullptr, 0u);
-          context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_uav[1], nullptr);
-          PassBegin(context, profiler::WrvGpuRow::REFL_PROBE_SEED);
-          context->Dispatch(CeilDiv(state.probe_resolution, 8u), CeilDiv(state.probe_resolution, 8u), kWrvFaceCount);
-          PassEnd(context, profiler::WrvGpuRow::REFL_PROBE_SEED);
-          saved_compute.Restore(context);
-        }
+        // M5 Phase 2: probe_uav[1], probe_dsv[1] and probe_colour_rtv[1] fill together via direct lit capture, so
+        // skip depth-only probe_seed_cs (which would populate probe_uav[1] without matching colour or hardware depth).
       };
 
       // A fill is done once a whole frame of it captured nothing new and deferred nothing, or once it ran the frame cap: a
@@ -7842,6 +7824,12 @@ inline void OnProbeColourCapture(reshade::api::command_list* cmd_list, reshade::
   }
   state.probe_colour_reason = "off";
   if (DesiredTier() == 0u || !ReflectionsActive() || g_refl_probe < 0.5f || g_refl_probe_colour < 0.5f) return;
+  // M5 Phase 2: probe_colour_tex is rendered directly with lit albedo during CaptureProbeDraw; skip screen recolor
+  // so it never fights or pulses against the direct-lit probe on swap.
+  if (state.probe_colour_rtv[0] != nullptr) {
+    state.probe_colour_reason = "direct_lit";
+    return;
+  }
   if (!state.probe_front_valid || state.probe_srv[0] == nullptr || state.probe_colour_srv[0] == nullptr
       || state.probe_colour_uav[0] == nullptr || state.probe_cb == nullptr) {
     state.probe_colour_reason = "no_probe";
