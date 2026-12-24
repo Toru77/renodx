@@ -22153,7 +22153,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .key = "WrvReflProbeRotateAngle",
       .binding = &falcom_wrv::g_refl_probe_rotate_angle,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 25.f,
+      .default_value = 0.f,
       .label = "Probe Rotate Refresh Angle",
       .section = "WRV Reflections",
       .tooltip = "Camera rotation in degrees that triggers a probe refresh. 0 disables rotation refresh.",

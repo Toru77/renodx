@@ -82,5 +82,8 @@ float4 main(WrvProbeOutput input) : SV_Target0
   const float3 lit = max(albedo * (direct_sun + ambient) * map_tint * brightness, 0.0);
 
   InterlockedMin(g_wrv_probe[uint3((uint2)pixel, input.face)], WrvProbePack(distance, range, normal));
-  return float4(lit * 0.5, 0.5);
+  if (input.has_uv > 0.5) {
+    return float4(lit * 0.5, 0.5);
+  }
+  return float4(lit * 0.25, 0.25);
 }

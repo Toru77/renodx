@@ -459,6 +459,7 @@ struct WrvBackendState {
   uint64_t probe_front_swap_frame = 0u;
   bool probe_front_valid = false;
   bool probe_fill_active = false;
+  bool probe_front_mips_dirty = false;
   uint64_t probe_fill_start_frame = 0u;
   uint32_t probe_generation = 0u;
   uint32_t probe_front_generation = 0u;
@@ -1306,6 +1307,7 @@ inline void ReleaseReflectionProbe(WrvBackendState& state) {
   state.probe_range = 0.f;
   state.probe_front_valid = false;
   state.probe_fill_active = false;
+  state.probe_front_mips_dirty = false;
   state.probe_target = 0u;
   state.probe_colour_frame = std::numeric_limits<uint64_t>::max();
   state.probe_captured_generation.clear();
@@ -6010,6 +6012,9 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
 
   if (state.probe_captured_generation.size() >= kMaxCapturedEpochEntries) state.probe_captured_generation.clear();
   state.probe_captured_generation.insert_or_assign(key, target_generation);
+  if (target == 0u) {
+    state.probe_front_mips_dirty = true;
+  }
   state.probe_frame_captures += 1u;
   state.probe_total_captures += 1u;
   state.probe_frame_triangles = std::min(state.probe_frame_triangles + triangles, kProbeTrianglesPerFrame);
@@ -6166,6 +6171,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
           state.probe_front_generation = state.probe_back_generation;
           state.probe_front_valid = true;
           state.probe_fill_active = false;
+          state.probe_front_mips_dirty = false;
           state.probe_target = 0u;
           state.probe_swaps += 1u;
           state.probe_swap_frame = state.frame_index;
@@ -6178,6 +6184,13 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
       state.probe_frame_triangles = 0u;
 
       if (!state.probe_fill_active) {
+        if (state.probe_front_mips_dirty && state.probe_colour_tex[0] != nullptr) {
+          SavedComputeState saved_compute;
+          saved_compute.Save(context);
+          DispatchProbeColourMips(context, 0u);
+          saved_compute.Restore(context);
+          state.probe_front_mips_dirty = false;
+        }
         bool start = !state.probe_front_valid;
         if (!start) {
           const float dx = desired_centre[0] - state.probe_front_centre[0];

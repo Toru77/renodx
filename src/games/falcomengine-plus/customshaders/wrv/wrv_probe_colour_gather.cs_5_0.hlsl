@@ -40,7 +40,7 @@ void main(uint3 tid : SV_DispatchThreadID)
   const uint front_word = g_probe_front_depth.Load(int4((int2)texel, (int)face, 0));
   if (front_word != kWrvProbeEmpty) {
     const float4 stored = g_probe_front_colour.Load(int4((int2)texel, (int)face, 0));
-    if (stored.a > 0.65) {
+    if (stored.a > 0.45) {
       const float front_distance = length(offset);
       const float incidence = abs(dot(WrvProbeDecodeNormal(front_word), offset / max(front_distance, 1e-4)));
       if (abs(front_distance - WrvProbeDistance(front_word, range)) <= WrvProbeThickness(front_distance, incidence)) {

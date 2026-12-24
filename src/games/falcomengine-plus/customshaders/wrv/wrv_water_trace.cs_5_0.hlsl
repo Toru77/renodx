@@ -314,6 +314,8 @@ void main(uint2 p : SV_DispatchThreadID)
     probe_thick = reflection.probe_result == 2u;
     if (reflection.probe_result == 3u) {
       probe_real = saturate(max(reflection.cache_weight, reflection.probe_colour_weight));
+    } else if (reflection.probe_result == 2u && reflection.fill_source == 1u) {
+      probe_real = 0.75;
     }
     // With no environment cube cached yet the cb is Sky-only, and the trace fills the sky in proportion to its confidence.
     // Where the capture has not seen that direction the miss would stay black, so water takes the raw sky value there
