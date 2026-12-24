@@ -146,11 +146,12 @@ float WrvProbeThickness(float distance, float incidence)
 // direction, `delta` the point's distance minus it (negative in front of the surface) and `thickness` the shell around the
 // surface. `empty` marks a texel the capture never reached.
 void WrvProbeSample(float3 world, float3 centre, uint resolution, float range, Texture2DArray<uint> probe, out bool empty,
-                    out float surface, out float delta, out float thickness)
+                    out float surface, out float delta, out float thickness, out float3 surface_normal)
 {
   surface = 0.0;
   delta = 0.0;
   thickness = 0.0;
+  surface_normal = float3(0.0, 0.0, 0.0);
   const float3 offset = world - centre;
   const float point_distance = length(offset);
   uint face = 0u;
@@ -161,7 +162,9 @@ void WrvProbeSample(float3 world, float3 centre, uint resolution, float range, T
   if (empty) return;
   surface = WrvProbeDistance(word, range);
   delta = point_distance - surface;
-  const float incidence = abs(dot(WrvProbeDecodeNormal(word), offset / max(point_distance, 1e-4)));
+  const float3 decoded_normal = WrvProbeDecodeNormal(word);
+  surface_normal = decoded_normal;
+  const float incidence = abs(dot(decoded_normal, offset / max(point_distance, 1e-4)));
   thickness = WrvProbeThickness(point_distance, incidence);
 }
 
@@ -296,13 +299,17 @@ uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DAr
     float surface = 0.0;
     float delta = 0.0;
     float thickness = 0.0;
-    WrvProbeSample(sample_point, centre, resolution, range, probe, empty, surface, delta, thickness);
+    float3 sample_normal = float3(0.0, 0.0, 0.0);
+    WrvProbeSample(sample_point, centre, resolution, range, probe, empty, surface, delta, thickness, sample_normal);
     if (empty || delta < -thickness) {
       armed = true;
       continue;
     }
     if (!armed) {
       blocked = true;
+      continue;
+    }
+    if (delta <= 0.0) {
       continue;
     }
     // First sample on or behind a surface after free space: bisect the crossing, then decide whether the ray met the
@@ -316,8 +323,9 @@ uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DAr
       float mid_surface = 0.0;
       float mid_delta = 0.0;
       float mid_thickness = 0.0;
+      float3 mid_normal = float3(0.0, 0.0, 0.0);
       WrvProbeSample(origin + direction * mid, centre, resolution, range, probe, mid_empty, mid_surface, mid_delta,
-                     mid_thickness);
+                     mid_thickness, mid_normal);
       if (!mid_empty && mid_delta > 0.0) {
         hi = mid;
       } else {
@@ -329,8 +337,16 @@ uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DAr
     float crossing_surface = 0.0;
     float crossing_delta = 0.0;
     float crossing_thickness = 0.0;
+    float3 crossing_normal = float3(0.0, 0.0, 0.0);
     WrvProbeSample(crossing, centre, resolution, range, probe, crossing_empty, crossing_surface, crossing_delta,
-                   crossing_thickness);
+                   crossing_thickness, crossing_normal);
+    if (!crossing_empty && normal.y > 0.8 && direction.y > 0.0 && crossing_normal.y > 0.85) {
+      const float crossing_surface_y =
+          centre.y + normalize(crossing - centre).y * crossing_surface;
+      if (crossing_surface_y <= position.y + 0.25) {
+        continue;
+      }
+    }
     if (!crossing_empty && abs(crossing_delta) <= crossing_thickness) {
       hit = crossing;
       march_distance = hi;
