@@ -862,11 +862,8 @@ class FrameReplayer {
     offset += sizeof(count);
 
     for (uint32_t i = 0u; i < count; ++i) {
-      if (offset + sizeof(uint32_t) * 2u > data.size()) break;
-      uint32_t layout_id = 0u;
+      if (offset + sizeof(uint32_t) > data.size()) break;
       uint32_t elem_count = 0u;
-      std::memcpy(&layout_id, data.data() + offset, sizeof(layout_id));
-      offset += sizeof(layout_id);
       std::memcpy(&elem_count, data.data() + offset, sizeof(elem_count));
       offset += sizeof(elem_count);
 
@@ -878,7 +875,7 @@ class FrameReplayer {
         std::memcpy(elems.data(), data.data() + offset, bytes);
       }
       offset += bytes;
-      input_layout_descs_[layout_id] = std::move(elems);
+      input_layout_descs_[i] = std::move(elems);
     }
 
     std::cout << std::format("Loaded {} input layout descriptors.\n", input_layout_descs_.size());
