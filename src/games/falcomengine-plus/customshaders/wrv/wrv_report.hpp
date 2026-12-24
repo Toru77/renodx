@@ -1500,13 +1500,18 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
       vs_class = reflection.HasInput("POSITION", 0u) ? contract::ClassifyVertexMotion(reflection)
                                                       : contract::VsClass::NoPosition;
     }
+    bool pos_at_o0 = false;
     int32_t texcoord0_reg = -1;
     for (const auto& output : reflection.outputs) {
-      if (output.semantic == "TEXCOORD" && output.semantic_index == 0u && (output.mask & 0x3u) == 0x3u
-          && output.reg >= 1u && output.reg <= 6u) {
+      if (output.system_value == dxbc::kSystemValuePosition && output.reg == 0u) {
+        pos_at_o0 = true;
+      } else if (output.semantic == "TEXCOORD" && output.semantic_index == 0u && (output.mask & 0x3u) == 0x3u
+                 && output.reg >= 1u && output.reg <= 6u) {
         texcoord0_reg = static_cast<int32_t>(output.reg);
-        break;
       }
+    }
+    if (!pos_at_o0) {
+      texcoord0_reg = -1;
     }
     internal::VertexShaderInfo vertex = {
         .hash = shader_hash,

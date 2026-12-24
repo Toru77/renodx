@@ -49,8 +49,8 @@ float4 main(WrvProbeOutput input) : SV_Target0
   if (input.has_uv > 0.5) {
     const float4 tex = g_albedo.SampleGrad(g_albedo_sampler, input.uv, uv_dx, uv_dy);
     // Falcom opaque diffuse textures pack material masks/roughness in t0.a (often 0 on matte
-    // banners and walls), so do not alpha-discard here.
-    albedo = all(isfinite(tex.rgb)) ? max(tex.rgb, 0.0) : albedo;
+    // banners and walls), so do not alpha-discard here. t0 is UNORM sRGB-encoded.
+    albedo = all(isfinite(tex.rgb)) ? pow(max(tex.rgb, 0.0), 2.2) : albedo;
   }
 
   const float3 normal = normalize(input.normal);
