@@ -50,9 +50,9 @@ groupshared float4 s_min[64];
 groupshared float4 s_max[64];
 groupshared float s_face[6 * 64];  // per-thread per-world-direction max displacement
 
-// Texture face (gid.z) -> world principal axis. Capture stores
-// GetSamplingVector(tid) flipped by (1,-1,-1) (capture :72-77,92), so the
-// world-space content per face is: 0:+X, 1:-X, 2:-Y, 3:+Y, 4:-Z, 5:+Z.
+// Texture face (gid.z) -> world principal axis. DynamicCubemapCaptureCS uses
+// worldDir = float3(-1.0, 1.0, 1.0) * GetSamplingVector(dtid), so the
+// world-space content per cubemap face is: 0:-X, 1:+X, 2:+Y, 3:-Y, 4:+Z, 5:-Z.
 // Extent slots below are world-ordered [+X,-X,+Y,-Y,+Z,-Z].
 
 // Current-frame geometric position candidate for one capture texel.
@@ -186,17 +186,17 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
             {
                 uint grpFace = min(i / gpf, 5u);
                 float disp;
-                if (grpFace == 0) disp = gmx.x - camCur.x;       // world +X
-                else if (grpFace == 1) disp = camCur.x - gmn.x;  // world -X
-                else if (grpFace == 2) disp = camCur.y - gmn.y;  // world -Y (face 2 holds -Y content)
-                else if (grpFace == 3) disp = gmx.y - camCur.y;  // world +Y (face 3 holds +Y content)
-                else if (grpFace == 4) disp = camCur.z - gmn.z;  // world -Z (face 4 holds -Z content)
-                else disp = gmx.z - camCur.z;                    // world +Z (face 5 holds +Z content)
-                if (grpFace == 0) ePX = max(ePX, disp);
-                else if (grpFace == 1) eNX = max(eNX, disp);
-                else if (grpFace == 3) ePY = max(ePY, disp);
-                else if (grpFace == 2) eNY = max(eNY, disp);
-                else if (grpFace == 5) ePZ = max(ePZ, disp);
+                if (grpFace == 0) disp = camCur.x - gmn.x;       // world -X
+                else if (grpFace == 1) disp = gmx.x - camCur.x;  // world +X
+                else if (grpFace == 2) disp = gmx.y - camCur.y;  // world +Y
+                else if (grpFace == 3) disp = camCur.y - gmn.y;  // world -Y
+                else if (grpFace == 4) disp = gmx.z - camCur.z;  // world +Z
+                else disp = camCur.z - gmn.z;                    // world -Z
+                if (grpFace == 0) eNX = max(eNX, disp);
+                else if (grpFace == 1) ePX = max(ePX, disp);
+                else if (grpFace == 2) ePY = max(ePY, disp);
+                else if (grpFace == 3) eNY = max(eNY, disp);
+                else if (grpFace == 4) ePZ = max(ePZ, disp);
                 else eNZ = max(eNZ, disp);
             }
         }
@@ -256,6 +256,28 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
                 if (fNY > 0.0f) { nY = fNY; faceMask |= 8u; }
                 if (fPZ > 0.0f) { pZ = fPZ; faceMask |= 16u; }
                 if (fNZ > 0.0f) { nZ = fNZ; faceMask |= 32u; }
+                // Symmetric fallback for unseen sides so the room box stays balanced
+                // instead of collapsing unseen faces to the 4 m safety extent.
+                if (fPX > 0.0f && fNX <= 0.0f) nX = max(kWorldBoxSafetyHalfExtentX, pX);
+                if (fNX > 0.0f && fPX <= 0.0f) pX = max(kWorldBoxSafetyHalfExtentX, nX);
+                if (fPZ > 0.0f && fNZ <= 0.0f) nZ = max(kWorldBoxSafetyHalfExtentZ, pZ);
+                if (fNZ > 0.0f && fPZ <= 0.0f) pZ = max(kWorldBoxSafetyHalfExtentZ, nZ);
+                if (fPX <= 0.0f && fNX <= 0.0f && (fPZ > 0.0f || fNZ > 0.0f))
+                {
+                    float halfZ = max(kWorldBoxSafetyHalfExtentX, 0.5f * (pZ + nZ));
+                    pX = halfZ;
+                    nX = halfZ;
+                }
+                if (fPZ <= 0.0f && fNZ <= 0.0f && (fPX > 0.0f || fNX > 0.0f))
+                {
+                    float halfX = max(kWorldBoxSafetyHalfExtentZ, 0.5f * (pX + nX));
+                    pZ = halfX;
+                    nZ = halfX;
+                }
+                if (fPY <= 0.0f)
+                {
+                    pY = max(kWorldBoxSafetyHalfExtentY, clamp(0.25f * (pX + nX + pZ + nZ) * 0.5f, kWorldBoxSafetyHalfExtentY, 12.0f));
+                }
                 mergedMin = camCur - float3(nX, nY, nZ);
                 mergedMax = camCur + float3(pX, pY, pZ);
             }
@@ -280,8 +302,23 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
             bool useStored = storedOk && (g_reset < 0.5);
             if (useStored)
             {
-                mergedMin = min(mergedMin, storedMin.xyz);
-                mergedMax = max(mergedMax, storedMax.xyz);
+                float3 targetMin = mergedMin;
+                float3 targetMax = mergedMax;
+                float3 minRate = float3(
+                    (targetMin.x < storedMin.x) ? 0.25 : 0.08,
+                    (targetMin.y < storedMin.y) ? 0.25 : 0.08,
+                    (targetMin.z < storedMin.z) ? 0.25 : 0.08);
+                float3 maxRate = float3(
+                    (targetMax.x > storedMax.x) ? 0.25 : 0.08,
+                    (targetMax.y > storedMax.y) ? 0.25 : 0.08,
+                    (targetMax.z > storedMax.z) ? 0.25 : 0.08);
+                mergedMin = lerp(storedMin.xyz, targetMin, minRate);
+                mergedMax = lerp(storedMax.xyz, targetMax, maxRate);
+            }
+            if (camOk)
+            {
+                mergedMin = max(mergedMin, camCur - 45.0);
+                mergedMax = min(mergedMax, camCur + 45.0);
             }
             float valid = (useStored || hasGeom) ? 1.0 : 0.0;
             // Probe containment: the capture camera is always inside its own
