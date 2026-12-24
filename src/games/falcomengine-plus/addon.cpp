@@ -22108,11 +22108,11 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .key = "WrvReflProbeReanchor",
       .binding = &falcom_wrv::g_refl_probe_reanchor,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 2.f,
+      .default_value = 1.5f,
       .label = "Probe Re-anchor Distance",
       .section = "WRV Reflections",
       .tooltip = "How far the camera may travel from the front probe's centre before a new cube is filled.",
-      .min = 0.5f,
+      .min = 0.2f,
       .max = 8.f,
       .format = "%.1f m",
       .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
@@ -22123,13 +22123,58 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .key = "WrvReflProbeBudget",
       .binding = &falcom_wrv::g_refl_probe_budget,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 48.f,
+      .default_value = 128.f,
       .label = "Probe Capture Budget",
       .section = "WRV Reflections",
       .tooltip = "Static draws replayed into the probe per frame while a fill runs.",
       .min = 8.f,
-      .max = 256.f,
+      .max = 512.f,
       .format = "%.0f",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeRefreshInterval",
+      .binding = &falcom_wrv::g_refl_probe_refresh_interval,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.f,
+      .label = "Probe Refresh Interval",
+      .section = "WRV Reflections",
+      .tooltip = "Automatically refresh the reflection probe every N frames. 0 disables periodic refresh.",
+      .min = 0.f,
+      .max = 120.f,
+      .format = "%.0f fr",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeRotateAngle",
+      .binding = &falcom_wrv::g_refl_probe_rotate_angle,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 25.f,
+      .label = "Probe Rotate Refresh Angle",
+      .section = "WRV Reflections",
+      .tooltip = "Camera rotation in degrees that triggers a probe refresh. 0 disables rotation refresh.",
+      .min = 0.f,
+      .max = 180.f,
+      .format = "%.0f deg",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeBrightness",
+      .binding = &falcom_wrv::g_refl_probe_brightness,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Probe Lit Brightness",
+      .section = "WRV Reflections",
+      .tooltip = "Brightness multiplier applied to direct-lit probe captures so probe exposure matches SSR.",
+      .min = 0.25f,
+      .max = 3.0f,
+      .format = "%.2f",
       .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
         return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
       },

@@ -31,7 +31,7 @@
 cbuffer WrvProbe : register(b9)
 {
   float4 wrv_probe_front_centre;  // xyz cube centre, w = 1 when the front probe is valid
-  float4 wrv_probe_back_centre;   // xyz cube centre, w = 1 while the back probe holds a fill
+  float4 wrv_probe_back_centre;   // xyz cube centre, w = direct-lit probe capture brightness scale [0.25..3.0]
   float4 wrv_probe_params;        // x range (m), y resolution (texels), z target probe (0 front, 1 back), w probe
                                   // roughness blur (mip LOD scale)
   float4 wrv_probe_trace;         // x trace steps, y base thickness (m), z texel angle (radians), w 1 = probe colour on

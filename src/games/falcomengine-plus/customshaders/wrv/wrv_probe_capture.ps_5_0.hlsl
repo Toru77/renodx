@@ -58,10 +58,11 @@ float4 main(WrvProbeOutput input) : SV_Target0
   const float sun_len_sq = dot(wrv_sun_dir.xyz, wrv_sun_dir.xyz);
   const float ndl = sun_len_sq > 1e-6 ? saturate(dot(normal, wrv_sun_dir.xyz * rsqrt(sun_len_sq))) : 0.0;
   const float3 sun_color = all(isfinite(wrv_sun_color.rgb)) ? max(wrv_sun_color.rgb, 0.0) : float3(0.0, 0.0, 0.0);
-  const float3 sky_ground = float3(0.08, 0.07, 0.06);
-  const float3 sky_zenith = float3(0.32, 0.38, 0.48);
+  const float3 sky_ground = float3(0.14, 0.13, 0.12);
+  const float3 sky_zenith = float3(0.36, 0.40, 0.48);
   const float3 hemi = lerp(sky_ground, sky_zenith, normal.y * 0.5 + 0.5);
-  const float3 lit = max(albedo * (sun_color * ndl + hemi), 0.0);
+  const float brightness = clamp(isfinite(wrv_probe_back_centre.w) ? wrv_probe_back_centre.w : 1.0, 0.25, 3.0);
+  const float3 lit = max(albedo * (sun_color * ndl + hemi) * brightness, 0.0);
 
   InterlockedMin(g_wrv_probe[uint3((uint2)pixel, input.face)], WrvProbePack(distance, range, normal));
   return float4(lit, 1.0);

@@ -213,7 +213,7 @@ static_assert(sizeof(WrvReflectionCb) == 256u, "WrvReflectionCb mirrors cbuffer 
 // Mirrored by wrv_reflection_probe.hlsli and by the runtime GS source string.
 struct alignas(16) WrvProbeCb {
   float front_centre[4];  // xyz, w = 1 when the front probe is valid
-  float back_centre[4];   // xyz, w = 1 while the back probe holds a fill
+  float back_centre[4];   // xyz, w = direct-lit probe capture brightness scale [0.25..3.0]
   float params[4];        // x range (m), y resolution (texels), z target probe (0 front, 1 back), w probe roughness
                           // blur (mip LOD scale)
   float trace[4];         // x trace steps, y base thickness (m), z texel angle (radians), w 1 = probe colour on
@@ -375,8 +375,11 @@ inline float g_refl_water_edge_feather = 3.f;
 inline float g_refl_probe = 1.f;
 inline float g_refl_probe_resolution = 1.f;
 inline float g_refl_probe_range = 64.f;
-inline float g_refl_probe_reanchor = 2.f;
-inline float g_refl_probe_budget = 48.f;
+inline float g_refl_probe_reanchor = 1.5f;
+inline float g_refl_probe_budget = 128.f;
+inline float g_refl_probe_refresh_interval = 0.f;
+inline float g_refl_probe_rotate_angle = 25.f;
+inline float g_refl_probe_brightness = 1.f;
 inline float g_refl_probe_steps = 48.f;
 inline float g_refl_probe_thickness = 0.10f;
 inline float g_refl_probe_colour = 1.f;

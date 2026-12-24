@@ -174,6 +174,7 @@ void main(uint2 tp : SV_DispatchThreadID)
 
   // M3.2: the screen-space hit replaces the share its weight covers; the rest keeps the probe trace (with its own
   // fallback). The resolve's coverage, and so t52.a, is whichever of the two actually supplied the reflection.
+  ssr_weight = smoothstep(0.05, 0.95, ssr_weight);
   radiance = lerp(radiance, ssr.rgb, ssr_weight);
   if (ssr_weight > 0.5) hit_distance = ssr_distance;
 

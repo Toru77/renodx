@@ -81,7 +81,7 @@ inline constexpr size_t kMaxCapturedEpochEntries = 8192u;
 inline constexpr size_t kMaxFoliagePairEntries = 8192u;
 // M3.22 reflection probe fill: fixed per-frame triangle and indirect caps (the probe has no Custom tier to tune them) and
 // the frame cap that ends a fill the capture can never make quiet.
-inline constexpr uint64_t kProbeTrianglesPerFrame = 300000u;
+inline constexpr uint64_t kProbeTrianglesPerFrame = 1000000u;
 inline constexpr uint32_t kProbeIndirectPerFrame = 16u;
 inline constexpr uint64_t kProbeFillMaxFrames = 90u;
 // M3.24a: a 1024-texel probe face has 11 mip levels, so the per-level colour views are sized for the largest probe.
@@ -454,6 +454,9 @@ struct WrvBackendState {
   float probe_range = 0.f;
   std::array<float, 3> probe_front_centre = {};
   std::array<float, 3> probe_back_centre = {};
+  std::array<float, 3> probe_front_forward = {0.f, 0.f, 1.f};
+  std::array<float, 3> probe_back_forward = {0.f, 0.f, 1.f};
+  uint64_t probe_front_swap_frame = 0u;
   bool probe_front_valid = false;
   bool probe_fill_active = false;
   uint64_t probe_fill_start_frame = 0u;
@@ -5921,7 +5924,7 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   if (captured != state.probe_captured_generation.end() && captured->second == target_generation) return;
 
   const uint32_t draw_cap = static_cast<uint32_t>(std::clamp(std::lround(
-      std::isfinite(g_refl_probe_budget) ? g_refl_probe_budget : 48.f), 8L, 256L));
+      std::isfinite(g_refl_probe_budget) ? g_refl_probe_budget : 128.f), 8L, 512L));
   const uint64_t triangles = StaticDrawTriangles(context, call);
   if (state.probe_frame_captures >= draw_cap) {
     state.probe_frame_deferred += 1u;
@@ -5989,8 +5992,22 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
 // Frame-start lifecycle: release when the probe is off, rebuild on a shape change, finish and swap a quiet fill, start a
 // fill when there is no valid front probe or the camera left its re-anchor distance, then publish the constants the GS, PS
 // and seed pass read.
-inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* context, const float camera_pos[3]) {
+inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* context, const float camera_pos[3],
+                                  const float* camera_forward) {
   WrvBackendState& state = g_backend;
+  std::array<float, 3> forward = {0.f, 0.f, 1.f};
+  bool forward_valid = false;
+  if (camera_forward != nullptr) {
+    const float fx = camera_forward[0];
+    const float fy = camera_forward[1];
+    const float fz = camera_forward[2];
+    const float len_sq = fx * fx + fy * fy + fz * fz;
+    if (std::isfinite(len_sq) && len_sq > 1e-6f) {
+      const float inv_len = 1.f / std::sqrt(len_sq);
+      forward = {fx * inv_len, fy * inv_len, fz * inv_len};
+      forward_valid = true;
+    }
+  }
   // M3.24h: the probe sits near the reflecting floor or water under the camera so it sees what low reflection rays hit.
   // Positive heights are clamped to at least 0.25 m and the centre never goes lower than floor + 0.25 m.
   float desired_centre[3] = {camera_pos[0], camera_pos[1], camera_pos[2]};
@@ -6009,8 +6026,9 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
       cb.back_centre[axis] = state.probe_fill_active ? state.probe_back_centre[axis] : state.probe_front_centre[axis];
     }
     cb.front_centre[3] = state.probe_front_valid ? 1.f : 0.f;
-    // The back probe is valid only while it holds the fill being built; once it swaps in, the front carries the result.
-    cb.back_centre[3] = state.probe_fill_active ? 1.f : 0.f;
+    // wrv_probe_back_centre.w is unused by shaders and the runtime GS, so carry direct-lit capture brightness here.
+    cb.back_centre[3] = std::clamp(
+        std::isfinite(g_refl_probe_brightness) ? g_refl_probe_brightness : 1.f, 0.25f, 3.0f);
     cb.params[0] = state.probe_range;
     cb.params[1] = static_cast<float>(state.probe_resolution);
     cb.params[2] = static_cast<float>(state.probe_target);
@@ -6055,6 +6073,9 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         state.probe_fill_start_frame = state.frame_index;
         state.probe_target = 1u;
         for (uint32_t axis = 0u; axis < 3u; ++axis) state.probe_back_centre[axis] = desired_centre[axis];
+        if (forward_valid) {
+          state.probe_back_forward = forward;
+        }
         state.probe_captured_generation.clear();
         const UINT empty[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
         context->ClearUnorderedAccessViewUint(state.probe_uav[1], empty);
@@ -6076,7 +6097,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
             ? state.frame_index - state.probe_fill_start_frame
             : 0u;
         const bool quiet = state.probe_frame_captures == 0u && state.probe_frame_deferred == 0u;
-        if ((fill_frames >= 2u && quiet) || fill_frames >= kProbeFillMaxFrames) {
+        if ((fill_frames >= 1u && quiet) || fill_frames >= kProbeFillMaxFrames) {
           // M5 Phase 1: probe_colour_tex[1] mip 0 was rendered directly with lit albedo during CaptureProbeDraw, so
           // rebuild its colour mip chain directly before swapping front <-> back (no screen/voxel gather overwrite).
           if (state.probe_colour_tex[1] != nullptr) {
@@ -6097,12 +6118,14 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
           std::swap(state.probe_depth_tex[0], state.probe_depth_tex[1]);
           std::swap(state.probe_dsv[0], state.probe_dsv[1]);
           std::swap(state.probe_front_centre, state.probe_back_centre);
+          state.probe_front_forward = state.probe_back_forward;
           state.probe_front_generation = state.probe_back_generation;
           state.probe_front_valid = true;
           state.probe_fill_active = false;
           state.probe_target = 0u;
           state.probe_swaps += 1u;
           state.probe_swap_frame = state.frame_index;
+          state.probe_front_swap_frame = state.frame_index;
         }
       }
       state.probe_frame_captures = 0u;
@@ -6117,8 +6140,26 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
           const float dy = desired_centre[1] - state.probe_front_centre[1];
           const float dz = desired_centre[2] - state.probe_front_centre[2];
           const float reanchor =
-              std::clamp(std::isfinite(g_refl_probe_reanchor) ? g_refl_probe_reanchor : 2.f, 0.5f, 8.f);
+              std::clamp(std::isfinite(g_refl_probe_reanchor) ? g_refl_probe_reanchor : 1.5f, 0.2f, 8.f);
           start = std::sqrt(dx * dx + dy * dy + dz * dz) > reanchor;
+          if (!start && forward_valid && std::isfinite(g_refl_probe_rotate_angle)
+              && g_refl_probe_rotate_angle > 0.5f) {
+            const float dot_forward = std::clamp(
+                forward[0] * state.probe_front_forward[0] + forward[1] * state.probe_front_forward[1]
+                    + forward[2] * state.probe_front_forward[2],
+                -1.f, 1.f);
+            constexpr float kRadToDeg = 57.2957795130823208768f;
+            if (std::acos(dot_forward) * kRadToDeg > g_refl_probe_rotate_angle) {
+              start = true;
+            }
+          }
+          if (!start && std::isfinite(g_refl_probe_refresh_interval) && g_refl_probe_refresh_interval >= 1.f) {
+            const uint64_t interval_frames = static_cast<uint64_t>(std::lround(g_refl_probe_refresh_interval));
+            if (state.frame_index >= state.probe_front_swap_frame
+                && state.frame_index - state.probe_front_swap_frame >= interval_frames) {
+              start = true;
+            }
+          }
           // M3.24i: a fill that settled before the floor was measured can sit sunk below the floor; re-anchor as soon as
           // the floor is known to be above the front probe.
           if (!start && probe_height > 0.f && state.probe_floor_valid
@@ -8142,7 +8183,8 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     UploadClipmapConstants(context);
     // M3.22: the probe's fill state machine runs after the clipmap has settled its origins, because the camera position and a
     // teleport invalidation both come from that update.
-    UpdateReflectionProbe(device, context, render.camera_pos);
+    const float* camera_forward = render.view_proj_valid ? &render.view_proj[12u] : nullptr;
+    UpdateReflectionProbe(device, context, render.camera_pos, camera_forward);
   }
   if (render.depth_w != 0u && render.depth_h != 0u
       && (state.screen_w != render.depth_w || state.screen_h != render.depth_h || state.radiance_tex == nullptr)) {

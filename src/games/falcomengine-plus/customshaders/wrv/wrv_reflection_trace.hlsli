@@ -549,7 +549,7 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
       uint colour_levels = 1u;
       probe_colour.GetDimensions(0u, colour_w, colour_h, colour_faces, colour_levels);
       probe_lod = clamp(log2(max(footprint_texels, 1.0)) * max(wrv_probe_params.w, 0.0), 0.0,
-                        (float)max(colour_levels, 1u) - 1.0);
+                        min((float)max(colour_levels, 1u) - 1.0, 3.0));
     }
     result.hit_distance = probe_distance;
     result.hit = 1.0;
