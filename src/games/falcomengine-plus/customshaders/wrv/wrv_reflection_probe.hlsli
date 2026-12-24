@@ -340,12 +340,9 @@ uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DAr
     float3 crossing_normal = float3(0.0, 0.0, 0.0);
     WrvProbeSample(crossing, centre, resolution, range, probe, crossing_empty, crossing_surface, crossing_delta,
                    crossing_thickness, crossing_normal);
-    if (!crossing_empty && normal.y > 0.8 && direction.y > 0.0 && crossing_normal.y > 0.85) {
-      const float crossing_surface_y =
-          centre.y + normalize(crossing - centre).y * crossing_surface;
-      if (crossing_surface_y <= position.y + 0.25) {
-        continue;
-      }
+    if (!crossing_empty && normal.y > 0.8 && direction.y > 0.0
+        && crossing_normal.y > 0.85 && dot(direction, crossing_normal) > 0.0) {
+      continue;
     }
     if (!crossing_empty && abs(crossing_delta) <= crossing_thickness) {
       hit = crossing;
