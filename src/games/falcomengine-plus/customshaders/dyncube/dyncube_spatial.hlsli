@@ -30,13 +30,14 @@ float3 DynCubeSpatialCorrectDir(
   const float strength = saturate(shader_injection_data.dynCube_spatial_strength);
   const float3 rayOrigin = surfacePosWS + physR * 0.15;
 
-  bool stop = false;
+  const float maxThickness = thickness * 1.25;
   bool hitFound = false;
   float lo = 0.0;
   float hi = 0.0;
+  float hitDelta = 0.0;
   float3 hitDirWS = physR;
   float tPrev = 0.0;
-  for (int i = 0; i < steps && !stop; ++i) {
+  for (int i = 0; i < steps && !hitFound; ++i) {
     const float u = ((float)i + 0.5) / (float)steps;
     const float t = maxDist * u * u;
     const float3 Q = rayOrigin + physR * t;
@@ -46,11 +47,10 @@ float3 DynCubeSpatialCorrectDir(
     const float4 hp = histPosTex.SampleLevel(pointSampler, lookupMul * dirWS, 0);
     const float3 surfPosWS = hp.xyz * 1000.0;
     const float delta = rayDist - length(surfPosWS - camPosWS);
-    const bool inFront = hp.a > 0.5 && delta > 0.0;
-    hitFound = inFront && delta < thickness;
-    stop = inFront;
+    hitFound = hp.a > 0.5 && delta > 0.0 && delta < maxThickness;
     lo = hitFound ? tPrev : lo;
     hi = hitFound ? t : hi;
+    hitDelta = hitFound ? delta : hitDelta;
     hitDirWS = hitFound ? dirWS : hitDirWS;
     tPrev = t;
   }
@@ -64,13 +64,15 @@ float3 DynCubeSpatialCorrectDir(
     const float4 hpM = histPosTex.SampleLevel(pointSampler, lookupMul * dirWSM, 0);
     const float3 surfPosM = hpM.xyz * 1000.0;
     const float deltaM = rayDistM - length(surfPosM - camPosWS);
-    const bool hitM = hpM.a > 0.5 && deltaM > 0.0 && deltaM < thickness;
+    const bool hitM = hpM.a > 0.5 && deltaM > 0.0 && deltaM < maxThickness;
     hi = hitM ? mid : hi;
     lo = hitM ? lo : mid;
+    hitDelta = hitM ? deltaM : hitDelta;
     hitDirWS = hitM ? dirWSM : hitDirWS;
   }
   if (hitFound) {
-    result = normalize(lerp(R, -hitDirWS, strength));
+    const float thickFade = saturate((maxThickness - hitDelta) / max(maxThickness - thickness * 0.5, 1e-4));
+    result = normalize(lerp(R, -hitDirWS, strength * thickFade));
   }
   return result;
 }
