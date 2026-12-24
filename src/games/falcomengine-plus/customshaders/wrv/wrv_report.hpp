@@ -1455,7 +1455,9 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
         pixel.gbuffer_flag = sora_flag >= 0 ? sora_flag : kai_flag;
         pixel.computed_flag = pixel.gbuffer_flag < 0;
       }
-      pixel.alpha_tested = contract::ClassifyPixelShader(reflection) == contract::PsClass::AlphaTested;
+      // Sora 2nd distant alpha-cutout billboard/impostor PS (0x82E510D8u): 99.3% transparent 83m-1439m cards without alphaTestThreshold_g.
+      pixel.alpha_tested = contract::ClassifyPixelShader(reflection) == contract::PsClass::AlphaTested
+                           || shader_hash == 0x82E510D8u;
       const dxbc::ResourceBinding* lights =
           reflection.FindResource(dxbc::kInputStructured, falcom_world::game_lights::kLightingLightsRegister);
       const dxbc::ResourceBinding* light_indices =

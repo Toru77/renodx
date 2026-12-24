@@ -279,7 +279,9 @@ uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DAr
   // chosen once so the configured step count spans twice the range, which is longer than the cube can hold, so the far
   // half of the cube is reached with large steps instead of the budget running out near the camera.
   const float3 origin = position + normal * max(0.05, 2.0 * texel_angle * length(position - centre));
-  const float growth = clamp(pow(2.0 * range / 0.05, 1.0 / (float)steps) - 1.0, 0.02, 0.5);
+  const float self_clear = max(0.5, 4.0 * texel_angle * length(origin - centre));
+  const float min_step = range > 128.0 ? 0.10 : 0.05;
+  const float growth = clamp(pow(1.25 * range / min_step, 1.0 / (float)steps) - 1.0, 0.02, 0.5);
 
   // The ray starts on its own surface's texels, where the captured surface is that same surface, so a crossing there is the
   // reflection hitting itself. Nothing counts until the ray has been in front of a surface or in empty space once.
@@ -288,11 +290,12 @@ uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DAr
   bool has_candidate = false;
   float3 candidate = 0.0;
   float candidate_distance = 0.0;
+  float occluder_surface = 0.0;
   float travel = 0.0;
   [loop]
   for (uint step = 0u; step < steps; ++step) {
     const float previous_travel = travel;
-    travel += max(0.05, travel * growth);
+    travel += max(min_step, travel * growth);
     const float3 sample_point = origin + direction * travel;
     if (length(sample_point - centre) > range) break;
     bool empty = false;
@@ -306,6 +309,19 @@ uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DAr
       continue;
     }
     if (!armed) {
+      if (travel > self_clear && abs(delta) <= thickness && surface > occluder_surface + thickness) {
+        if (dot(direction, sample_normal) < 0.0
+            && !(normal.y > 0.8 && direction.y > 0.0
+                 && sample_normal.y > 0.85 && dot(direction, sample_normal) > 0.0)) {
+          hit = sample_point;
+          march_distance = travel;
+          return 3u;
+        }
+        if (delta < 0.0) {
+          armed = true;
+          continue;
+        }
+      }
       blocked = true;
       continue;
     }
@@ -354,6 +370,9 @@ uint WrvTraceProbe(float3 position, float3 normal, float3 direction, Texture2DAr
       candidate = centre + normalize(crossing - centre) * crossing_surface;
       candidate_distance = hi;
       has_candidate = true;
+    }
+    if (!crossing_empty) {
+      occluder_surface = max(occluder_surface, crossing_surface);
     }
     armed = false;
   }
