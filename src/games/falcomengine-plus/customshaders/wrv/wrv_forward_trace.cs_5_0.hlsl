@@ -114,11 +114,15 @@ void main(uint2 p : SV_DispatchThreadID)
   {
     // Transparent glass in front of the opaque depth has no MRT normal; walk up to three texels outward along each
     // cardinal side while the export stays coplanar, then take 1-sided/2-sided differences of the farthest positions so
-    // 24-bit depth quantization cannot band the normal across flat panes, and fall back to the view plane on a sliver.
+    // 24-bit depth quantization cannot band the normal across flat panes. On steep/grazing floors where no neighbour
+    // passes the tolerance, fall back to the closer r=1 neighbour on that axis before giving up to the view plane.
     const int2 offsets[4] = {int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
     float3 neighbours[4] = {position, position, position, position};
     bool valid[4] = {false, false, false, false};
-    const float depth_tolerance = max(depth * 0.04, 1e-4);
+    float3 r1_neighbours[4] = {position, position, position, position};
+    float r1_depth_diff[4] = {1e30, 1e30, 1e30, 1e30};
+    bool r1_valid[4] = {false, false, false, false};
+    const float depth_tolerance = max(depth * 0.12, 2e-4);
     [unroll]
     for (uint i = 0u; i < 4u; ++i)
     {
@@ -129,11 +133,20 @@ void main(uint2 p : SV_DispatchThreadID)
         const uint neighbour_packed = g_lod_export.Load(int3(coord, 0));
         if (neighbour_packed == 0u) break;
         const float neighbour_depth = float(neighbour_packed >> 8u) * (1.0 / 16777215.0);
-        if (abs(neighbour_depth - depth) > depth_tolerance) break;
+        const float depth_diff = abs(neighbour_depth - depth);
+        if (r > 1u && depth_diff > depth_tolerance) break;
         const float2 neighbour_uv = (float2(coord) + 0.5) / float2(full_w, full_h);
         const float4 neighbour_world_h =
             mul(float4(neighbour_uv.x * 2.0 - 1.0, 1.0 - neighbour_uv.y * 2.0, neighbour_depth, 1.0), viewProjInv_g);
-        neighbours[i] = neighbour_world_h.xyz / max(neighbour_world_h.w, 1e-6);
+        const float3 neighbour_world = neighbour_world_h.xyz / max(neighbour_world_h.w, 1e-6);
+        if (r == 1u)
+        {
+          r1_neighbours[i] = neighbour_world;
+          r1_depth_diff[i] = depth_diff;
+          r1_valid[i] = true;
+          if (depth_diff > depth_tolerance) break;
+        }
+        neighbours[i] = neighbour_world;
         valid[i] = true;
       }
     }
@@ -157,6 +170,12 @@ void main(uint2 p : SV_DispatchThreadID)
       dx = position - neighbours[0];
       dx_valid = true;
     }
+    else if (r1_valid[0] || r1_valid[1])
+    {
+      const bool use_right = r1_valid[1] && (!r1_valid[0] || r1_depth_diff[1] <= r1_depth_diff[0]);
+      dx = use_right ? (r1_neighbours[1] - position) : (position - r1_neighbours[0]);
+      dx_valid = true;
+    }
     if (valid[2] && valid[3])
     {
       dy = neighbours[3] - neighbours[2];
@@ -170,6 +189,12 @@ void main(uint2 p : SV_DispatchThreadID)
     else if (valid[2])
     {
       dy = position - neighbours[2];
+      dy_valid = true;
+    }
+    else if (r1_valid[2] || r1_valid[3])
+    {
+      const bool use_down = r1_valid[3] && (!r1_valid[2] || r1_depth_diff[3] <= r1_depth_diff[2]);
+      dy = use_down ? (r1_neighbours[3] - position) : (position - r1_neighbours[2]);
       dy_valid = true;
     }
     const float3 n = (dx_valid && dy_valid) ? cross(dx, dy) : 0.0;
@@ -189,12 +214,29 @@ void main(uint2 p : SV_DispatchThreadID)
   float ssr_weight = 0.0;
   if (forward_ssr && refl_ssr.x != 0u && roughness < 0.85)
   {
-    const float3 screen_origin = float3(uv, depth);
+    float3 screen_origin = float3(uv, depth);
     const float3 view_position = WrvSsrScreenToView(screen_origin, projInv_g);
     const float3 view_normal = normalize(mul(float4(normal, 0.0), view_g).xyz);
+    // Offset the march origin slightly along +view_normal so grazing rays clear the surface's own quantized 24-bit
+    // u7 depth in g_hiz instead of self-intersecting.
+    const float ssr_bias = max(0.02, 0.002 * abs(view_position.z));
+    const float3 biased_view = view_position + view_normal * ssr_bias;
+    float3 march_view_origin = view_position;
+    const float4 biased_clip = mul(float4(biased_view, 1.0), proj_g);
+    if (biased_clip.w > 1e-5)
+    {
+      const float3 biased_ndc = biased_clip.xyz / biased_clip.w;
+      const float3 biased_screen =
+          float3(biased_ndc.x * 0.5 + 0.5, 0.5 - biased_ndc.y * 0.5, biased_ndc.z);
+      if (all(biased_screen.xy >= 0.0) && all(biased_screen.xy <= 1.0))
+      {
+        march_view_origin = biased_view;
+        screen_origin = biased_screen;
+      }
+    }
     const float3 view_direction = normalize(view_position);
     const float3 view_reflection = reflect(view_direction, view_normal);
-    const float3 screen_direction = WrvSsrProjectDirection(view_position, view_reflection, screen_origin, proj_g);
+    const float3 screen_direction = WrvSsrProjectDirection(march_view_origin, view_reflection, screen_origin, proj_g);
     const uint2 full = uint2(full_w, full_h);
     const uint max_intersections = clamp(refl_ssr_flags.x, 8u, 256u);
     bool exhausted = false;
