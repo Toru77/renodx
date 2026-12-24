@@ -6562,6 +6562,7 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
                                 && g_forward.frr_scratch.uav != nullptr && g_forward.frr_scratch.texture != nullptr
                                 && g_forward.frr_depth_scratch.uav != nullptr
                                 && g_forward.frr_depth_scratch.texture != nullptr && frr_target->texture != nullptr;
+  const bool allow_temporal = forward_temporal && !(is_glass && g_forward.glass_history_frame == forward_frame);
   ID3D11UnorderedAccessView* const trace_target = forward_filter ? g_forward.frr_scratch.uav : frr_target->uav;
   context->CSSetShaderResources(0u, 1u, &lod_target->srv);
   context->CSSetUnorderedAccessViews(0u, 1u, &trace_target, nullptr);
@@ -6576,7 +6577,7 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
     context->CSSetShader(state.forward_filter_cs, nullptr, 0u);
     context->Dispatch(CeilDiv(internal_w, 8u), CeilDiv(internal_h, 8u), 1u);
   }
-  if (forward_temporal) {
+  if (allow_temporal) {
     const uint64_t history_frame = is_glass ? g_forward.glass_history_frame : g_forward.char_history_frame;
     const bool history_valid = history_frame != std::numeric_limits<uint64_t>::max()
         && history_frame + 1u == forward_frame;

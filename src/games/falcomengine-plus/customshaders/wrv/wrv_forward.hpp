@@ -533,6 +533,22 @@ struct WrvForwardDrawCallback {
       premul_alpha = blended && blend_desc.RenderTarget[0].SrcBlend == D3D11_BLEND_ONE;
       src_blend = static_cast<uint32_t>(blend_desc.RenderTarget[0].SrcBlend);
       dest_blend = static_cast<uint32_t>(blend_desc.RenderTarget[0].DestBlend);
+      if (blended) {
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilState> ds_state;
+        UINT stencil_ref = 0u;
+        ctx->OMGetDepthStencilState(ds_state.GetAddressOf(), &stencil_ref);
+        if (ds_state) {
+          D3D11_DEPTH_STENCIL_DESC ds_desc = {};
+          ds_state->GetDesc(&ds_desc);
+          if (ds_desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO
+              && blend_desc.RenderTarget[1].RenderTargetWriteMask == 0u) {
+            if (g_forward.glass_exports == 0u) {
+              g_forward.glass_reason = "no_depth_write";
+            }
+            return {};
+          }
+        }
+      }
     }
     bool patched = false;
     int32_t gbuffer_flag = -1;
