@@ -137,6 +137,8 @@ inline float sky_settings = 1.f;
 inline float scene_color_settings = 1.f;
 #ifdef FATE_EXTRA_TRACY
 inline float test_video_memory = 0.f;
+#else
+inline float cpu_optimizations = 1.f;
 #endif
 inline float frame_generation = static_cast<float>(FrameGeneration::OFF);
 inline float startup_frame_generation = static_cast<float>(FrameGeneration::OFF);

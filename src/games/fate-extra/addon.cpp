@@ -106,6 +106,67 @@ namespace {
 namespace options = fate_extra::options;
 namespace shader_rules = fate_extra::shader_rules;
 
+#ifndef FATE_EXTRA_TRACY
+void ApplyCpuOptimizations(float value) {
+  options::fast_bone_upload = value;
+  options::skip_render_target_wait = value;
+  options::fast_light_interactions = value;
+  options::fast_material_updates = value;
+  options::parallel_material_updates = value;
+  options::fast_material_copies = value;
+  options::fast_buffer_updates = value;
+  options::skip_unchanged_objects = value;
+  options::reuse_feedback_buffer = value;
+  options::skip_render_thread_stop = value;
+  options::large_upload_pool = value;
+  options::skip_hidden_skeletons = value;
+  options::keep_scene_texture_size = value;
+  options::pool_lighting_textures = value;
+  options::keep_atlas_room = value;
+  options::size_object_list_once = value;
+  options::split_object_setup = value;
+  options::spread_loading = value;
+  options::add_lighting_part_first = value;
+  options::delay_battle_start = value;
+  options::batch_lighting_updates = value;
+  options::rebuild_only_changed_lighting = value;
+  options::remove_hidden_objects_early = value;
+  options::spread_memory_cleanup = value;
+  options::hold_memory_cleanup = value;
+  options::restore_field_objects_one_by_one = value;
+  options::create_textures_early = value;
+  options::create_light_textures_early = value;
+  options::keep_render_textures = value;
+  options::keep_upload_memory = value;
+  options::load_files_early = value;
+  options::build_menus_early = value;
+  options::check_reflections_first = value;
+  options::keep_screen_textures = value;
+  options::skip_hidden_reflections = value;
+  options::skip_hidden_shadows = value;
+  options::character_shadows = value;
+  options::reuse_overlap_results = value;
+  options::size_scene_textures_early = value;
+  options::build_only_last_text = value;
+  options::prepare_fonts_once = value;
+  options::update_visible_characters_first = value;
+  options::reuse_subtitle_letters = value;
+  options::skip_unchanged_animation_values = value;
+  options::split_subtitle_work = value;
+  options::slow_event_scripts = value;
+  options::unpack_textures_on_one_core = value;
+  options::loading_settings = value;
+  options::texture_streaming_settings = value;
+  options::memory_cleanup_settings = value;
+  options::shader_precompile_settings = value;
+  options::file_reading_settings = value;
+  options::cpu_gpu_settings = value;
+  options::motion_blur_settings = value;
+  options::sky_settings = value;
+  options::scene_color_settings = value;
+}
+#endif
+
 renodx::mods::shader::CustomShaders custom_shaders = {
     {shader_rules::UPSCALING_HASHES[0],
      {.crc32 = shader_rules::UPSCALING_HASHES[0], .on_drawn = fate_extra::upscaling::OnTaauDispatched}},
@@ -1190,6 +1251,21 @@ renodx::utils::settings::Settings settings = {
                  && fate_extra::game_tick::state.installed;
         },
     },
+#else
+    new renodx::utils::settings::Setting{
+        .key = "CpuOptimizations",
+        .binding = &options::cpu_optimizations,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "CPU Optimizations",
+        .section = "Performance",
+        .tooltip = "Enables all CPU and frame-pacing optimizations.",
+        .labels = {"Off", "On"},
+        .on_change_value = [](float /*previous*/, float current) {
+          ApplyCpuOptimizations(current);
+        },
+    },
 #endif
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BULLET,
@@ -1304,11 +1380,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::settings::global_name = "renodx-fate-extra";
       renodx::utils::settings::use_presets = false;
       renodx::utils::settings::open_sections_by_default = false;
-#ifdef FATE_EXTRA_TRACY
       renodx::utils::settings::default_open_sections = {"Upscaling", "Characters", "Movement", "Frame Generation", "Performance", "Setup", "About"};
-#else
-      renodx::utils::settings::default_open_sections = {"Upscaling", "Characters", "Movement", "Frame Generation", "Setup", "About"};
-#endif
       renodx::utils::state::use_snapshot = true;
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::letter_reuse::OnInitDevice);
@@ -1718,6 +1790,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   if (fdw_reason == DLL_PROCESS_ATTACH) {
     options::startup_frame_generation = options::frame_generation;
+#ifndef FATE_EXTRA_TRACY
+    ApplyCpuOptimizations(options::cpu_optimizations);
+#endif
   }
   renodx::utils::resource::Use(fdw_reason);
   shader_rules::Use(fdw_reason, {
