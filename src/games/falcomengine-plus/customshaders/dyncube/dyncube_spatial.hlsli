@@ -41,13 +41,18 @@ float3 DynCubeSpatialCorrectDir(
       const float3 t2 = (bMin.xyz - surfacePosWS) * invR;
       const float3 tFar = max(t1, t2);
       const float tHit = min(min(tFar.x, tFar.y), tFar.z);
-      if (tHit > 0.0) {
+      const float3 boxHalf = 0.5 * (bMax.xyz - bMin.xyz);
+      const float fadeMargin = clamp(min(min(boxHalf.x, boxHalf.y), boxHalf.z) * 0.25, 0.5, 4.0);
+      const float3 insideDist = min(surfacePosWS - bMin.xyz, bMax.xyz - surfacePosWS);
+      const float minInside = min(min(insideDist.x, insideDist.y), insideDist.z);
+      const float edgeFade = saturate(minInside / fadeMargin);
+      if (edgeFade > 0.0) {
         const float3 hitPosWS = surfacePosWS + physR * tHit;
         const float3 toHit = hitPosWS - probeOrigin;
         const float hitLen = length(toHit);
         if (hitLen > 1e-5) {
           const float3 hitDirWS = toHit / hitLen;
-          result = normalize(lerp(R, -hitDirWS, saturate(shader_injection_data.dynCube_spatial_strength)));
+          result = normalize(lerp(R, -hitDirWS, saturate(shader_injection_data.dynCube_spatial_strength) * edgeFade));
         }
       }
     }

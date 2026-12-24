@@ -302,23 +302,8 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
             bool useStored = storedOk && (g_reset < 0.5);
             if (useStored)
             {
-                float3 targetMin = mergedMin;
-                float3 targetMax = mergedMax;
-                float3 minRate = float3(
-                    (targetMin.x < storedMin.x) ? 0.25 : 0.08,
-                    (targetMin.y < storedMin.y) ? 0.25 : 0.08,
-                    (targetMin.z < storedMin.z) ? 0.25 : 0.08);
-                float3 maxRate = float3(
-                    (targetMax.x > storedMax.x) ? 0.25 : 0.08,
-                    (targetMax.y > storedMax.y) ? 0.25 : 0.08,
-                    (targetMax.z > storedMax.z) ? 0.25 : 0.08);
-                mergedMin = lerp(storedMin.xyz, targetMin, minRate);
-                mergedMax = lerp(storedMax.xyz, targetMax, maxRate);
-            }
-            if (camOk)
-            {
-                mergedMin = max(mergedMin, camCur - kWorldBoxMaxDist);
-                mergedMax = min(mergedMax, camCur + kWorldBoxMaxDist);
+                mergedMin = min(mergedMin, storedMin.xyz);
+                mergedMax = max(mergedMax, storedMax.xyz);
             }
             float valid = (useStored || hasGeom) ? 1.0 : 0.0;
             // Probe containment: the capture camera is always inside its own
