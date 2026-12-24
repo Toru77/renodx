@@ -22108,7 +22108,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .key = "WrvReflProbeReanchor",
       .binding = &falcom_wrv::g_refl_probe_reanchor,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 1.5f,
+      .default_value = 3.f,
       .label = "Probe Re-anchor Distance",
       .section = "WRV Reflections",
       .tooltip = "How far the camera may travel from the front probe's centre before a new cube is filled.",

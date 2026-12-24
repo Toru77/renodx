@@ -6118,8 +6118,25 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
           const FLOAT clear_colour[4] = {0.f, 0.f, 0.f, 0.f};
           context->ClearRenderTargetView(state.probe_colour_rtv[1], clear_colour);
         }
-        // M5 Phase 2: probe_uav[1], probe_dsv[1] and probe_colour_rtv[1] fill together via direct lit capture, so
-        // skip depth-only probe_seed_cs (which would populate probe_uav[1] without matching colour or hardware depth).
+        // Reproject the previous front depth into the new back cube so frustum-culled off-screen geometry keeps its
+        // depth and receives carried-over colour from probe_colour_gather_cs before swap.
+        if (state.probe_front_valid && state.probe_seed_cs != nullptr) {
+          // The seed re-encodes against the new back centre, so the constants must describe this fill before it runs.
+          upload_constants();
+          // The seed runs in the middle of the game's draw stream, so its compute bindings are saved and restored like
+          // every other WRV dispatch instead of being left behind for the game's own compute pass.
+          SavedComputeState saved_compute;
+          saved_compute.Save(context);
+          ID3D11Buffer* probe_cb = state.probe_cb;
+          context->CSSetConstantBuffers(9u, 1u, &probe_cb);
+          context->CSSetShaderResources(0u, 1u, &state.probe_srv[0]);
+          context->CSSetShader(state.probe_seed_cs, nullptr, 0u);
+          context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_uav[1], nullptr);
+          PassBegin(context, profiler::WrvGpuRow::REFL_PROBE_SEED);
+          context->Dispatch(CeilDiv(state.probe_resolution, 8u), CeilDiv(state.probe_resolution, 8u), kWrvFaceCount);
+          PassEnd(context, profiler::WrvGpuRow::REFL_PROBE_SEED);
+          saved_compute.Restore(context);
+        }
       };
 
       // A fill is done once a whole frame of it captured nothing new and deferred nothing, or once it ran the frame cap: a
@@ -6197,7 +6214,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
           const float dy = desired_centre[1] - state.probe_front_centre[1];
           const float dz = desired_centre[2] - state.probe_front_centre[2];
           const float reanchor =
-              std::clamp(std::isfinite(g_refl_probe_reanchor) ? g_refl_probe_reanchor : 1.5f, 0.2f, 8.f);
+              std::clamp(std::isfinite(g_refl_probe_reanchor) ? g_refl_probe_reanchor : 3.f, 0.2f, 8.f);
           start = std::sqrt(dx * dx + dy * dy + dz * dz) > reanchor;
           if (!start && forward_valid && std::isfinite(g_refl_probe_rotate_angle)
               && g_refl_probe_rotate_angle > 0.5f) {
