@@ -392,6 +392,11 @@ inline float g_refl_probe_hole_fill = 1.f;
 // M3.24h: how many metres above the measured reflecting floor or water under the camera the probe centre sits; 0 keeps
 // it at camera height. Positive values are clamped to at least 0.25 m so the probe never sinks to the floor.
 inline float g_refl_probe_height = 1.f;
+inline float g_refl_probe_characters = 0.f;
+inline float g_refl_probe_char_res = 0.f;
+inline float g_refl_probe_char_budget = 96.f;
+inline float g_refl_probe_global_t17 = 0.f;
+inline float g_refl_probe_global_t17_strength = 1.f;
 inline float g_char_gi_strength = 0.75f;
 // M2.7c character ambient replace: the estimated probe-ambient share a character colour loses before the bounce is added,
 // so characters only add the world's bounce and match the world around them. Host-resolved, so off means unchanged.

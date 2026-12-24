@@ -9015,6 +9015,28 @@ static void OnPushDescriptorsCapture(
         }
       }
     }
+    if (update.binding == 17u && update.count >= 1
+        && views[0].handle != 0u
+        && IsDynCubeT17Game()
+        && (static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::shader_stage::pixel))
+        && shader_injection.dynCube_enabled < 0.5f
+        && !PtReflectionOverride()) {
+      static bool s_wrvProbeT17SwapGuard = false;
+      if (!s_wrvProbeT17SwapGuard) {
+        if (ID3D11ShaderResourceView* wrv_cube = falcom_wrv::backend::GetGlobalT17ProbeCubeSrv();
+            wrv_cube != nullptr && is_vanilla_env_view() && !IsLightingShader(pixel_hash())) {
+          reshade::api::resource_view wrv_cube_view{reinterpret_cast<uint64_t>(wrv_cube)};
+          s_wrvProbeT17SwapGuard = true;
+          cmd_list->push_descriptors(
+              reshade::api::shader_stage::pixel,
+              reshade::api::pipeline_layout{0}, 0,
+              reshade::api::descriptor_table_update{{}, 17u, 0, 1,
+                                                    reshade::api::descriptor_type::texture_shader_resource_view,
+                                                    &wrv_cube_view});
+          s_wrvProbeT17SwapGuard = false;
+        }
+      }
+    }
   }
   if (update.type == reshade::api::descriptor_type::constant_buffer) {
     if (update.binding == kLightingSceneCbRegister && update.count >= 1) {
@@ -22327,6 +22349,76 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .format = "%.2f",
       .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
         return wrv_visible() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeCharacters",
+      .binding = &falcom_wrv::g_refl_probe_characters,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "WRV Probe Characters",
+      .section = "WRV Reflections",
+      .tooltip = "Captures skinned characters into a separate per-frame probe and merges it with the static probe "
+                 "before tracing.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeCharRes",
+      .binding = &falcom_wrv::g_refl_probe_char_res,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "Probe Character Resolution",
+      .section = "WRV Reflections",
+      .tooltip = "Face resolution of the per-frame character probe relative to the static reflection probe.",
+      .labels = {"Half", "Full"},
+      .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_refl_probe_row_enabled() && falcom_wrv::g_refl_probe_characters >= 0.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeCharBudget",
+      .binding = &falcom_wrv::g_refl_probe_char_budget,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 96.f,
+      .label = "Probe Character Draw Budget",
+      .section = "WRV Reflections",
+      .tooltip = "Maximum skinned character draws replayed into the character probe each frame.",
+      .min = 8.f,
+      .max = 256.f,
+      .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_refl_probe_row_enabled() && falcom_wrv::g_refl_probe_characters >= 0.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeGlobalT17",
+      .binding = &falcom_wrv::g_refl_probe_global_t17,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "WRV Probe Global t17",
+      .section = "WRV Reflections",
+      .tooltip = "Converts the live WRV reflection probe and remembered sky into a global t17 cubemap for forward "
+                 "shaders.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeGlobalT17Strength",
+      .binding = &falcom_wrv::g_refl_probe_global_t17_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Global t17 Strength",
+      .section = "WRV Reflections",
+      .tooltip = "Intensity scale applied to the global t17 WRV probe cubemap.",
+      .min = 0.25f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_refl_probe_row_enabled() && falcom_wrv::g_refl_probe_global_t17 >= 0.5f;
       },
   });
   settings.push_back(new renodx::utils::settings::Setting{
