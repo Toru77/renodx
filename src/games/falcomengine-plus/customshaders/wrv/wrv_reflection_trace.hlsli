@@ -393,7 +393,7 @@ void WrvReflectionMissFallback(float3 direction, float tuned_roughness, Texture2
   float env_weight = 0.0;
   if ((mode == 0u || mode == 1u) && refl_miss.z > 0.0 && refl_miss.w > 0.0) {
     const float env_mip = saturate(tuned_roughness) * max(env_levels - 1.0, 0.0);
-    const float3 sampled = env_cube.SampleLevel(sky_sampler, float3(1.0, -1.0, -1.0) * direction, env_mip).rgb;
+    const float3 sampled = env_cube.SampleLevel(sky_sampler, float3(-1.0, 1.0, 1.0) * direction, env_mip).rgb;
     if (all(isfinite(sampled))) {
       env = max(sampled, 0.0);
       env_weight = 1.0;
@@ -408,7 +408,7 @@ void WrvReflectionMissFallback(float3 direction, float tuned_roughness, Texture2
   float fallback_weight = 0.0;
   if (mode == 0u) {
     if (env_weight > 0.0) {
-      fallback = lerp(env, sky_value, sky_confidence);
+      fallback = env;
       fallback_weight = 1.0;
     } else if (sky_confidence > 0.0) {
       fallback = sky_value * sky_confidence;
@@ -571,7 +571,7 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
                                 result.occlusion);
       result.fill_source = 2u;
     }
-  } else if (result.probe_result == 2u && wrv_probe_trace.w >= 0.5f) {
+  } else if (result.probe_result == 2u && wrv_probe_trace.w >= 0.5f && reflection_dir.y <= 0.05) {
     // Thick-hit occlusion nook: sample the probe colour cube along the reflection direction at a coarse mip before
     // falling back to sky (which is near-black indoors). Keep probe_result == 2u so hole-fill still runs cleanly.
     float3 fill = 0.0;
