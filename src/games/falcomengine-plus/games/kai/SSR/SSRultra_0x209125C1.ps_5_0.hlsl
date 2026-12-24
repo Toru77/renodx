@@ -439,7 +439,7 @@ void main(
          kaiNumLevels, kaiSampleMip);
      DynCubeSpatialResolveMultiProbe(
          dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
-         DynCubeCubeSampler, samPoint_s, kaiWaterPos, kaiWaterR, kaiDynCol);
+         DynCubeCubeSampler, samPoint_s, kaiWaterPos, kaiWaterR, kaiSampleMip, kaiDynCol);
     dynCubeReflDir = kaiFinalDir;
     dynCubeReflActive = true;
     // Resolve march-values > dynamic > miss. Sky/depth-miss pixels carry no

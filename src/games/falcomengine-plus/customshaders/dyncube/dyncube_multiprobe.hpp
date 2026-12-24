@@ -35,6 +35,7 @@ struct DynCubeMultiProbeState {
   reshade::api::resource origins_buf = {};
   reshade::api::resource_view origins_srv = {};
   uint32_t size = 0u;
+  uint32_t mip_count = 0u;
   uint32_t next_slot = 0u;
   bool has_last_origin = false;
   bool origins_dirty = false;
@@ -89,35 +90,51 @@ inline void DestroyResources(reshade::api::device* device, DynCubeMultiProbeStat
     destroy_resource(state->origins_buf);
   }
   state->size = 0u;
+  state->mip_count = 0u;
   Reset(state);
 }
 
-inline bool EnsureResources(reshade::api::device* device, DynCubeMultiProbeState* state, uint32_t cube_size) {
-  if (device == nullptr || state == nullptr || cube_size == 0u) return false;
-  if (state->size == cube_size && state->color_array.handle != 0u && state->color_array_srv.handle != 0u
-      && state->pos_array.handle != 0u && state->pos_array_srv.handle != 0u && state->origins_buf.handle != 0u
-      && state->origins_srv.handle != 0u) {
+inline bool EnsureResources(reshade::api::device* device, DynCubeMultiProbeState* state, uint32_t cube_size,
+                            uint32_t mip_count) {
+  if (device == nullptr || state == nullptr || cube_size == 0u || mip_count == 0u) return false;
+  if (state->size == cube_size && state->mip_count == mip_count && state->color_array.handle != 0u
+      && state->color_array_srv.handle != 0u && state->pos_array.handle != 0u && state->pos_array_srv.handle != 0u
+      && state->origins_buf.handle != 0u && state->origins_srv.handle != 0u) {
     return true;
   }
   DestroyResources(device, state);
   std::memset(state->origins, 0, sizeof(state->origins));
 
-  reshade::api::resource_desc array_desc = {};
-  array_desc.type = reshade::api::resource_type::texture_2d;
-  array_desc.texture = {cube_size, cube_size, kProbeLayers, 1u, reshade::api::format::r16g16b16a16_float, 1u};
-  array_desc.heap = reshade::api::memory_heap::gpu_only;
-  array_desc.usage = reshade::api::resource_usage::copy_dest | reshade::api::resource_usage::shader_resource;
-  array_desc.flags = reshade::api::resource_flags::cube_compatible;
-  if (!device->create_resource(array_desc, nullptr, reshade::api::resource_usage::shader_resource, &state->color_array)
-      || !device->create_resource(array_desc, nullptr, reshade::api::resource_usage::shader_resource, &state->pos_array)) {
+  reshade::api::resource_desc color_desc = {};
+  color_desc.type = reshade::api::resource_type::texture_2d;
+  color_desc.texture = {cube_size, cube_size, kProbeLayers, static_cast<uint16_t>(mip_count),
+                        reshade::api::format::r16g16b16a16_float, 1u};
+  color_desc.heap = reshade::api::memory_heap::gpu_only;
+  color_desc.usage = reshade::api::resource_usage::copy_dest | reshade::api::resource_usage::shader_resource;
+  color_desc.flags = reshade::api::resource_flags::cube_compatible;
+
+  reshade::api::resource_desc pos_desc = {};
+  pos_desc.type = reshade::api::resource_type::texture_2d;
+  pos_desc.texture = {cube_size, cube_size, kProbeLayers, 1u, reshade::api::format::r16g16b16a16_float, 1u};
+  pos_desc.heap = reshade::api::memory_heap::gpu_only;
+  pos_desc.usage = reshade::api::resource_usage::copy_dest | reshade::api::resource_usage::shader_resource;
+  pos_desc.flags = reshade::api::resource_flags::cube_compatible;
+
+  if (!device->create_resource(color_desc, nullptr, reshade::api::resource_usage::shader_resource,
+                               &state->color_array)
+      || !device->create_resource(pos_desc, nullptr, reshade::api::resource_usage::shader_resource,
+                                  &state->pos_array)) {
     DestroyResources(device, state);
     return false;
   }
-  const reshade::api::resource_view_desc array_view(reshade::api::resource_view_type::texture_cube_array,
-                                                    reshade::api::format::r16g16b16a16_float, 0u, 1u, 0u, kProbeLayers);
-  if (!device->create_resource_view(state->color_array, reshade::api::resource_usage::shader_resource, array_view,
+  const reshade::api::resource_view_desc color_view(reshade::api::resource_view_type::texture_cube_array,
+                                                    reshade::api::format::r16g16b16a16_float, 0u, mip_count, 0u,
+                                                    kProbeLayers);
+  const reshade::api::resource_view_desc pos_view(reshade::api::resource_view_type::texture_cube_array,
+                                                  reshade::api::format::r16g16b16a16_float, 0u, 1u, 0u, kProbeLayers);
+  if (!device->create_resource_view(state->color_array, reshade::api::resource_usage::shader_resource, color_view,
                                     &state->color_array_srv)
-      || !device->create_resource_view(state->pos_array, reshade::api::resource_usage::shader_resource, array_view,
+      || !device->create_resource_view(state->pos_array, reshade::api::resource_usage::shader_resource, pos_view,
                                        &state->pos_array_srv)) {
     DestroyResources(device, state);
     return false;
@@ -144,17 +161,18 @@ inline bool EnsureResources(reshade::api::device* device, DynCubeMultiProbeState
     return false;
   }
   state->size = cube_size;
+  state->mip_count = mip_count;
   state->origins_dirty = false;
   return true;
 }
 
 inline void MaybeSnapshot(reshade::api::command_list* cmd_list, reshade::api::device* device,
                           DynCubeMultiProbeState* state, reshade::api::resource src_color,
-                          reshade::api::resource src_pos, uint32_t cube_size,
+                          reshade::api::resource src_pos, uint32_t cube_size, uint32_t mip_count,
                           const std::array<float, 3>& cam_pos_ws, float spacing, bool enabled) {
   if (!enabled || cmd_list == nullptr || device == nullptr || state == nullptr) return;
-  if (src_color.handle == 0u || src_pos.handle == 0u) return;
-  if (!EnsureResources(device, state, cube_size)) return;
+  if (src_color.handle == 0u || src_pos.handle == 0u || mip_count == 0u) return;
+  if (!EnsureResources(device, state, cube_size, mip_count)) return;
 
   if (state->has_last_origin) {
     const float dx = cam_pos_ws[0] - state->last_origin[0];
@@ -164,7 +182,7 @@ inline void MaybeSnapshot(reshade::api::command_list* cmd_list, reshade::api::de
   }
 
   const uint32_t slot = state->next_slot % kProbeCount;
-  reshade::api::subresource_box box = {0, 0, 0, cube_size, cube_size, 1};
+  const reshade::api::subresource_box pos_box = {0, 0, 0, cube_size, cube_size, 1};
   cmd_list->barrier(src_color, reshade::api::resource_usage::shader_resource,
                     reshade::api::resource_usage::copy_source);
   cmd_list->barrier(src_pos, reshade::api::resource_usage::shader_resource,
@@ -174,11 +192,17 @@ inline void MaybeSnapshot(reshade::api::command_list* cmd_list, reshade::api::de
   cmd_list->barrier(state->pos_array, reshade::api::resource_usage::shader_resource,
                     reshade::api::resource_usage::copy_dest);
   for (uint32_t face = 0u; face < kProbeFaces; ++face) {
-    const uint32_t dst_subresource = slot * kProbeFaces + face;
-    cmd_list->copy_texture_region(src_color, face, &box, state->color_array, dst_subresource, &box,
+    const uint32_t dst_layer = slot * kProbeFaces + face;
+    cmd_list->copy_texture_region(src_pos, face, &pos_box, state->pos_array, dst_layer, &pos_box,
                                   reshade::api::filter_mode::min_mag_mip_point);
-    cmd_list->copy_texture_region(src_pos, face, &box, state->pos_array, dst_subresource, &box,
-                                  reshade::api::filter_mode::min_mag_mip_point);
+    for (uint32_t mip = 0u; mip < mip_count; ++mip) {
+      const uint32_t mip_size = std::max(cube_size >> mip, 1u);
+      const reshade::api::subresource_box mip_box = {0, 0, 0, mip_size, mip_size, 1};
+      const uint32_t src_sub = mip + face * mip_count;
+      const uint32_t dst_sub = mip + dst_layer * mip_count;
+      cmd_list->copy_texture_region(src_color, src_sub, &mip_box, state->color_array, dst_sub, &mip_box,
+                                    reshade::api::filter_mode::min_mag_mip_point);
+    }
   }
   cmd_list->barrier(src_color, reshade::api::resource_usage::copy_source,
                     reshade::api::resource_usage::shader_resource);

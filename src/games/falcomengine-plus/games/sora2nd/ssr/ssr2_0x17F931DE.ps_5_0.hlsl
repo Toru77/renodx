@@ -340,7 +340,7 @@ void main(
        waterNumLevels, waterSampleMip);
    DynCubeSpatialResolveMultiProbe(
        dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
-       DynCubeCubeSampler, samPoint_s, waterPos, waterR, waterDynCol);
+       DynCubeCubeSampler, samPoint_s, waterPos, waterR, waterSampleMip, waterDynCol);
   dynCubeReflDir = waterFinalDir;
   dynCubeReflActive = true;
 

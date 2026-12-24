@@ -13535,10 +13535,10 @@ static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
           camera_valid = falcom_framegen::camera::g_state.promotions > 0u;
           cam_pos = falcom_framegen::camera::g_state.current.position;
         }
-        if (camera_valid) {
+        if (camera_valid && dd->dyncube_ggx_valid && dd->dyncube_ggx_out[dd->dyncube_ggx_active].handle) {
           falcom_dyncube::MaybeSnapshot(
-              cmd_list, dev, &dd->dyncube_multiprobe, dd->dyncube_hist[dd->dyncube_readSet].color,
-              dd->dyncube_hist[dd->dyncube_readSet].pos, dd->dyncube_size, cam_pos,
+              cmd_list, dev, &dd->dyncube_multiprobe, dd->dyncube_ggx_out[dd->dyncube_ggx_active],
+              dd->dyncube_hist[dd->dyncube_readSet].pos, dd->dyncube_size, dd->dyncube_mip_count, cam_pos,
               shader_injection.dynCube_multiprobe_spacing, true);
         }
       }

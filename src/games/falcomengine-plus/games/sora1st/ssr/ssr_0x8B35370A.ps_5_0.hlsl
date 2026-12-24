@@ -415,7 +415,7 @@ void main(
          s1NumLevels, s1SampleMip);
      DynCubeSpatialResolveMultiProbe(
          dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
-         DynCubeCubeSampler, samPoint_s, s1WaterPos, s1WaterR, s1DynCol);
+         DynCubeCubeSampler, samPoint_s, s1WaterPos, s1WaterR, s1SampleMip, s1DynCol);
     dynCubeReflDir = s1FinalDir;
     dynCubeReflActive = true;
     // Resolve march-values > dynamic > vanilla. Sky/depth-miss pixels carry no

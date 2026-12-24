@@ -1904,7 +1904,7 @@ void main(
              kaiNumLevelsA, kaiUnusedMipA);
          DynCubeSpatialResolveMultiProbe(
              dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
-             SmplCube_s, samPoint_s, r2.xyz, exp_probe_dir_ws, kaiSampleColA);
+             SmplCube_s, samPoint_s, r2.xyz, exp_probe_dir_ws, kaiUnusedMipA, kaiSampleColA);
         // CORTAO Specular Occlusion (M7): factor the raw dynamic-cubemap sample before resolve/PT.
 #if OPT_FEAT_CORTAO_GTVBAO
         if (cortaoSpecOcc) {

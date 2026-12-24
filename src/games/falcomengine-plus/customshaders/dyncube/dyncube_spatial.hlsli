@@ -87,7 +87,7 @@ void DynCubeSpatialResolveMultiProbe(
     TextureCubeArray<float4> probePosArray,
     StructuredBuffer<float4> probeOrigins,
     SamplerState cubeSampler, SamplerState pointSampler,
-    float3 surfacePosWS, float3 R,
+    float3 surfacePosWS, float3 R, float sampleMip,
     inout float3 dynCol)
 {
   const bool earlyOut = shader_injection_data.dynCube_enabled - 0.5f < 0.0f
@@ -105,6 +105,12 @@ void DynCubeSpatialResolveMultiProbe(
   const float thickness = max(shader_injection_data.dynCube_spatial_thickness, 0.1);
   const float maxThickness = thickness * 1.25;
   const float blend = saturate(shader_injection_data.dynCube_multiprobe_blend);
+
+  bool anyHit = false;
+  float bestProbeDist = 1e20;
+  int bestProbe = 0;
+  float bestThickFade = 0.0;
+  float3 bestHitDirWS = physR;
 
   for (int p = 0; p < probeSlots; ++p) {
     const float4 origin = probeOrigins.Load(p);
@@ -157,22 +163,28 @@ void DynCubeSpatialResolveMultiProbe(
       hitDelta = hitM ? deltaM : hitDelta;
       hitDirWS = hitM ? dirWSM : hitDirWS;
     }
-    if (hitFound) {
-      const float thickFade = saturate((maxThickness - hitDelta) / max(maxThickness - thickness * 0.5, 1e-4));
-      float3 probeCol = probeColorArray.SampleLevel(cubeSampler, float4(lookupMul * hitDirWS, (float)p), 0).rgb;
-      if (shader_injection_data.dynCube_debug != 4.f) {
-        const float hdrLum = dot(max(probeCol, 0.0), float3(0.2126, 0.7152, 0.0722));
-        if (isfinite(hdrLum) && hdrLum > 1.0) {
-          const float hdrKnee = 1.0;
-          const float hdrRange = 1.0;
-          const float hdrExcess = hdrLum - hdrKnee;
-          const float compressedLum = hdrKnee + hdrExcess / (1.0 + hdrExcess / hdrRange);
-          probeCol *= compressedLum / hdrLum;
-        }
-        probeCol *= clamp(shader_injection_data.dynCube_capture_boost, 0.0, 8.0);
-      }
-      dynCol = lerp(dynCol, probeCol, blend * thickFade);
+    if (hitFound && probeDist < bestProbeDist) {
+      anyHit = true;
+      bestProbeDist = probeDist;
+      bestProbe = p;
+      bestThickFade = saturate((maxThickness - hitDelta) / max(maxThickness - thickness * 0.5, 1e-4));
+      bestHitDirWS = hitDirWS;
     }
+  }
+  if (anyHit) {
+    float3 probeCol = probeColorArray.SampleLevel(cubeSampler, float4(lookupMul * bestHitDirWS, (float)bestProbe), sampleMip).rgb;
+    if (shader_injection_data.dynCube_debug != 4.f) {
+      const float hdrLum = dot(max(probeCol, 0.0), float3(0.2126, 0.7152, 0.0722));
+      if (isfinite(hdrLum) && hdrLum > 1.0) {
+        const float hdrKnee = 1.0;
+        const float hdrRange = 1.0;
+        const float hdrExcess = hdrLum - hdrKnee;
+        const float compressedLum = hdrKnee + hdrExcess / (1.0 + hdrExcess / hdrRange);
+        probeCol *= compressedLum / hdrLum;
+      }
+      probeCol *= clamp(shader_injection_data.dynCube_capture_boost, 0.0, 8.0);
+    }
+    dynCol = lerp(dynCol, probeCol, blend * bestThickFade);
   }
 }
 

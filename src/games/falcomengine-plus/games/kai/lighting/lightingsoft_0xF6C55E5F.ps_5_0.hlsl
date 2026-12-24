@@ -1556,7 +1556,7 @@ void main(
              kaiNumLevelsA, kaiUnusedMipA);
          DynCubeSpatialResolveMultiProbe(
              dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
-             SmplCube_s, samPoint_s, r2.xyz, exp_probe_dir_ws, kaiSampleColA);
+             SmplCube_s, samPoint_s, r2.xyz, exp_probe_dir_ws, kaiUnusedMipA, kaiSampleColA);
         // CORTAO Specular Occlusion (M7): factor the raw dynamic-cubemap sample before resolve/PT.
         if (cortaoSpecOcc) {
           cortaoSoFactor = FalcomCortaoSpecularOcclusion(r4.x, cortaoSoAxis, exp_probe_dir_ws, saturate(r16.y));  // M10: effective roughness (material x G-buffer), as the mip

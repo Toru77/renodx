@@ -987,7 +987,7 @@ void main(
            dynCubeNumLevelsA, dynCubeUnusedMipA);
        DynCubeSpatialResolveMultiProbe(
            dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
-           SmplCube_s, samPoint_s, r5.xyz, r18.xyz, dynCubeSampleColA);
+           SmplCube_s, samPoint_s, r5.xyz, r18.xyz, dynCubeUnusedMipA, dynCubeSampleColA);
       if (cortaoSpecOcc) {
         // CORTAO Specular Occlusion (M7): factor the raw cubemap sample before the SSR blend.
         cortaoSoFactor = FalcomCortaoSpecularOcclusion(r4.x, cortaoSoAxis, FalcomSafeNormalize3(r18.xyz, cortaoSoAxis), saturate(r16.z));  // M10: effective roughness (material x G-buffer), as the mip
@@ -1104,7 +1104,7 @@ void main(
            dynCubeNumLevelsB, dynCubeSampleMipB);
        DynCubeSpatialResolveMultiProbe(
            dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
-           SmplCube_s, samPoint_s, r5.xyz, r17.xyz, dynCubeSampleColB);
+           SmplCube_s, samPoint_s, r5.xyz, r17.xyz, dynCubeSampleMipB, dynCubeSampleColB);
       if (cortaoSpecOcc) {
         // CORTAO Specular Occlusion (M7): factor the raw cubemap sample before SSR/resolve.
         cortaoSoFactor = FalcomCortaoSpecularOcclusion(r4.x, cortaoSoAxis, FalcomSafeNormalize3(r17.xyz, cortaoSoAxis), saturate(r1.w));  // M10: effective roughness (material x G-buffer), as the mip
