@@ -72,6 +72,7 @@
 #include "./skeleton_updates.hpp"
 #include "./skip_hidden_reflections.hpp"
 #include "./skip_hidden_shadows.hpp"
+#include "./skip_intro_logos.hpp"
 #include "./split_object_setup.hpp"
 #include "./spread_loading.hpp"
 #include "./streamline.hpp"
@@ -472,6 +473,18 @@ renodx::utils::settings::Settings settings = {
         .max = 4.f,
         .format = "%dx",
         .is_visible = []() { return options::frame_generation == static_cast<float>(options::FrameGeneration::DLSS) && options::dlss_frames_to_generate_max > 1u; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "SkipIntroLogos",
+        .binding = &options::skip_intro_logos,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Skip Intro Logos",
+        .section = "Startup",
+        .tooltip = "Skips the intro logos when the game starts.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::skip_intro_logos::state.installed; },
     },
 #ifdef FATE_EXTRA_TRACY
     new renodx::utils::settings::Setting{
@@ -1399,6 +1412,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::keep_screen_textures::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::skip_hidden_reflections::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::skip_hidden_shadows::OnInitDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::skip_intro_logos::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::character_shadows::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::spread_loading::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_light_textures::OnInitDevice);
@@ -1467,6 +1481,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::keep_screen_textures::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::skip_hidden_reflections::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::skip_hidden_shadows::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::skip_intro_logos::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::character_shadows::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::spread_loading::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::delay_battle_start::OnDestroyDevice);
@@ -1505,6 +1520,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::keep_screen_textures::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::skip_hidden_reflections::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::skip_hidden_shadows::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::skip_intro_logos::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::character_shadows::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::spread_loading::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::early_light_textures::OnInitDevice);
@@ -1573,6 +1589,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::keep_screen_textures::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::skip_hidden_reflections::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::skip_hidden_shadows::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::skip_intro_logos::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::character_shadows::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::spread_loading::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::delay_battle_start::OnDestroyDevice);
