@@ -19857,6 +19857,40 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .is_visible = wrv_visible,
   });
   settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvDumpFullScene",
+      .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "WRV full 3D scene dump",
+      .section = "General WRV",
+      .on_draw = []() {
+        const falcom_wrv::scene_dump::DumpStatus status = falcom_wrv::scene_dump::GetStatus();
+        if (falcom_wrv::scene_dump::IsBusy(status.phase)) ImGui::BeginDisabled();
+        if (ImGui::Button("Dump Full 3D Scene")) falcom_wrv::scene_dump::RequestDump();
+        if (falcom_wrv::scene_dump::IsBusy(status.phase)) ImGui::EndDisabled();
+        switch (status.phase) {
+          case falcom_wrv::scene_dump::Phase::Armed:
+            ImGui::TextUnformatted("Armed: waiting for next frame...");
+            break;
+          case falcom_wrv::scene_dump::Phase::Capturing:
+            ImGui::TextUnformatted("Capturing 3D scene via Stream-Out...");
+            break;
+          case falcom_wrv::scene_dump::Phase::Done:
+            ImGui::Text("Dumped %u draws (%llu verts, %u textures) to %s", status.draw_count,
+                        static_cast<unsigned long long>(status.vertex_count), status.texture_count,
+                        status.output_directory.c_str());
+            break;
+          case falcom_wrv::scene_dump::Phase::Failed:
+            ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "Dump failed: %s", status.error.c_str());
+            break;
+          case falcom_wrv::scene_dump::Phase::Idle:
+            ImGui::TextDisabled("Captures 1 frame of world geometry, t0 textures, CBs, and GPU buffers.");
+            break;
+        }
+        return false;
+      },
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
       .key = "OptShadowRaster",
       .binding = &falcom_opt::shadow_raster::g_mode_setting,
       .value_type = renodx::utils::settings::SettingValueType::INTEGER,

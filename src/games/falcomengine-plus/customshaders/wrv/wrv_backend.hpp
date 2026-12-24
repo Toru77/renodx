@@ -51,6 +51,7 @@
 #include "./wrv_capture.hpp"
 #include "./wrv_forward.hpp"
 #include "./wrv_report.hpp"
+#include "./wrv_scene_dump.hpp"
 #include "./wrv_types.hpp"
 #include "./wrv_voxelize_gs.hpp"
 
@@ -7038,6 +7039,12 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
       .fill_replace = fill_replace,
   };
 
+  scene_dump::OnLighting(context, inputs.scene_cb, state.probe_cb, state.reflection_cb, state.clipmap_cb,
+                         state.sky_resolved.texture,
+                         inputs.env_cube != nullptr ? inputs.env_cube : state.refl_env_cube_srv, state.probe_tex[0],
+                         state.probe_colour_tex[0], state.scene_color_tex, state.probe_resolution, state.probe_range,
+                         state.probe_front_centre);
+
   release_inputs(inputs);
 }
 
@@ -7622,6 +7629,8 @@ inline bool OnWaterSsrDraw(reshade::api::command_list* cmd_list, reshade::api::r
   saved_compute.Restore(context);
   scene_cb->Release();
 
+  scene_dump::OnWater(context, depth, mrt0, depth_desc.Width, depth_desc.Height);
+
   ID3D11ShaderResourceView* water_view =
       water_temporal_ran ? state.water_temporal[state.water_temporal_index].srv : state.water_refl.srv;
   context->PSSetShaderResources(52u, 1u, &water_view);
@@ -8137,6 +8146,8 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   if (state.last_seen_frame != frame) {
     state.last_seen_frame = frame;
     state.frame_index = frame;
+    scene_dump::OnFrameStart(device, g_game_profile, render.depth_inverted, render.depth_w, render.depth_h,
+                             render.camera_pos);
     // M2.10: open the profiler frame before any WRV pass can bracket a GPU pair.
     profiler::BeginFrame(context, frame);
     state.profiler_last_draws_observed = internal::g_render.draws_observed;
@@ -8504,6 +8515,15 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   // do not rasterize as solid opaque rectangles in the reflection probe.
   if (capture) {
     CaptureProbeDraw(context, call, ia, vertex, shadow);
+  }
+  if (capturable && scene_dump::CurrentPhase() == scene_dump::Phase::Capturing) {
+    ID3D11Device* dump_device = nullptr;
+    context->GetDevice(&dump_device);
+    if (dump_device != nullptr) {
+      scene_dump::ObserveDraw(context, dump_device, shadow, foliage_camera, vertex, call, ps_hash,
+                              state.identity_shadow_cb, state.probe_cb);
+      dump_device->Release();
+    }
   }
 
   for (auto* rtv : rtvs) {
@@ -8875,6 +8895,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   // even while WRV has released every resource. It also runs before ReShade draws its overlay, so the PNGs stay clean.
   capture::OnPresent(queue, swapchain, state.recapture_wave_active || state.recapture_pending,
                      internal::g_render.frame);
+  scene_dump::OnPresent();
   if (DesiredTier() == 0u) {
     if ((state.t53_bound || state.t51_bound || state.t52_bound) && queue != nullptr) {
       if (auto* immediate = queue->get_immediate_command_list(); immediate != nullptr) {
@@ -8946,6 +8967,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
 inline void OnDestroyDevice(reshade::api::device* device) {
   (void)device;
   capture::OnDestroyDevice();
+  scene_dump::OnDestroyDevice();
   profiler::OnDestroyDevice();
   ReleaseAll(g_backend);
   WriteFlag(g_flag_targets.enabled, 0.f);
