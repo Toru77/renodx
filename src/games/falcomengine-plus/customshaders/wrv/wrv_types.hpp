@@ -298,6 +298,9 @@ inline float g_refl_forward_roughness = 1.f;
 // M4.2h: dedicated forward glass opacity/intensity and roughness controls; intensity/roughness above are for characters.
 inline float g_refl_forward_glass_opacity = 1.f;
 inline float g_refl_forward_glass_roughness = 1.f;
+inline float g_refl_forward_blur = 0.35f;
+inline float g_refl_forward_temporal = 0.80f;
+inline float g_refl_forward_sky_miss = 0.25f;
 inline float g_refl_forward_ssr = 1.f;
 inline float g_refl_forward_max_draws = 64.f;
 // M4.2e/M4.2f half-res forward trace: one representative pixel per 2x2 block, written to all non-zero pixels of the

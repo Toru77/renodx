@@ -90,7 +90,7 @@ void main(uint2 p : SV_DispatchThreadID)
           }
         }
         const float3 clamped_history = clamp(history.rgb, minimum, maximum);
-        blended = lerp(current.rgb, clamped_history, 0.85);
+        blended = lerp(current.rgb, clamped_history, clamp(wrv_micro_params.x, 0.0, 0.95));
       }
     }
   }

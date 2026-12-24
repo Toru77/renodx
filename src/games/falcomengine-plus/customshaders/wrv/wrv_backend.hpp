@@ -6554,6 +6554,9 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
   pass.flags[3] = forward_half_res ? 1u : 0u;
   pass.ao_params[0] = is_glass ? g_refl_forward_glass_opacity : g_refl_forward_intensity;
   pass.ao_params[1] = is_glass ? g_refl_forward_glass_roughness : g_refl_forward_roughness;
+  pass.ao_params[2] = std::clamp(g_refl_forward_blur, 0.f, 1.f);
+  pass.ao_params[3] = std::clamp(g_refl_forward_sky_miss, 0.f, 2.f);
+  pass.micro_params[0] = std::clamp(g_refl_forward_temporal, 0.f, 0.95f);
   UploadPassConstants(context, pass);
   const bool forward_filter = state.forward_filter_cs != nullptr && g_forward.frr_scratch.uav != nullptr
                               && g_forward.frr_scratch.srv != nullptr;
@@ -6562,7 +6565,8 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
                                 && g_forward.frr_scratch.uav != nullptr && g_forward.frr_scratch.texture != nullptr
                                 && g_forward.frr_depth_scratch.uav != nullptr
                                 && g_forward.frr_depth_scratch.texture != nullptr && frr_target->texture != nullptr;
-  const bool allow_temporal = forward_temporal && !(is_glass && g_forward.glass_history_frame == forward_frame);
+  const bool allow_temporal = forward_temporal && g_refl_forward_temporal > 1e-4f
+                              && !(is_glass && g_forward.glass_history_frame == forward_frame);
   ID3D11UnorderedAccessView* const trace_target = forward_filter ? g_forward.frr_scratch.uav : frr_target->uav;
   context->CSSetShaderResources(0u, 1u, &lod_target->srv);
   context->CSSetUnorderedAccessViews(0u, 1u, &trace_target, nullptr);

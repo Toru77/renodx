@@ -35,8 +35,10 @@ void main(uint2 p : SV_DispatchThreadID)
   const float4 centre_sample = g_frr_in.Load(int3(p, 0));
   const bool centre_hole = centre_sample.a < 0.75;
   const float3 centre_rgb = centre_sample.rgb;
-  const float centre_depth = opaque ? g_depth.Load(int3(p, 0)).x : float(packed >> 8u) * (1.0 / 16777215.0);
-  const float3 centre_normal = opaque ? DecodeFalcomMrtNormalAsGame(g_mrt0.Load(int3(p, 0)).xy) : float3(0.0, 0.0, 0.0);
+  const float opaque_depth = g_depth.Load(int3(p, 0)).x;
+  const float centre_depth = opaque ? opaque_depth : float(packed >> 8u) * (1.0 / 16777215.0);
+  const bool use_normal = opaque || abs(centre_depth - opaque_depth) <= 2e-4;
+  const float3 centre_normal = use_normal ? DecodeFalcomMrtNormalAsGame(g_mrt0.Load(int3(p, 0)).xy) : float3(0.0, 0.0, 0.0);
 
   float3 sum = 0.0;
   float weight_sum = 0.0;
@@ -89,6 +91,13 @@ void main(uint2 p : SV_DispatchThreadID)
     return;
   }
 
+  const float blur_blend = saturate(wrv_ao_params.z);
+  if (blur_blend <= 1e-4)
+  {
+    g_frr_out[p] = float4(WrvClampFp16(centre_rgb), 1.0);
+    return;
+  }
+
   const int stride = opaque ? 1 : 2;
   [unroll]
   for (int dy = -2; dy <= 2; ++dy)
@@ -114,7 +123,7 @@ void main(uint2 p : SV_DispatchThreadID)
       const float radius2 = float(dx * dx + dy * dy);
       float weight = exp(-radius2 / (2.0 * 2.25));
       weight *= exp(-0.5 * (relative_depth / 0.01) * (relative_depth / 0.01));
-      if (opaque)
+      if (use_normal)
       {
         const float3 neighbour_normal = DecodeFalcomMrtNormalAsGame(g_mrt0.Load(int3(q, 0)).xy);
         weight *= pow(saturate(dot(centre_normal, neighbour_normal)), 8.0);
@@ -124,5 +133,6 @@ void main(uint2 p : SV_DispatchThreadID)
       weight_sum += weight;
     }
   }
-  g_frr_out[p] = float4(WrvClampFp16(sum / weight_sum), 1.0);
+  const float3 filtered = weight_sum > 1e-4 ? (sum / weight_sum) : centre_rgb;
+  g_frr_out[p] = float4(WrvClampFp16(lerp(centre_rgb, filtered, blur_blend)), 1.0);
 }
