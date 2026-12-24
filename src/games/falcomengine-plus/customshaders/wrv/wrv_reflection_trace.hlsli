@@ -396,7 +396,7 @@ void WrvReflectionMissFallback(float3 direction, float tuned_roughness, Texture2
     const float3 sampled = env_cube.SampleLevel(sky_sampler, float3(-1.0, 1.0, 1.0) * direction, env_mip).rgb;
     if (all(isfinite(sampled))) {
       env = max(sampled, 0.0);
-      env_weight = 1.0;
+      env_weight = dot(env, float3(1.0, 1.0, 1.0)) > 1e-4 ? 1.0 : 0.0;
     }
   }
   float3 sky_value = 0.0;
