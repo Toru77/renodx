@@ -134,7 +134,7 @@ struct VertexShaderInfo {
   int32_t scene_cb_slot = -1;
   // Light-view shader whose cb_shadow starts with shadowViewProj_g, so an identity binding makes SV_Position world space.
   bool shadow_world_compatible = false;
-  // Output register index (1..6) of TEXCOORD0 (.xy) for textured probe capture, or -1 if absent.
+  // Output register index (1..6) of diffuse UV0 (TEXCOORD1.xy; TEXCOORD0 is world position) for probe capture, or -1.
   int32_t texcoord0_reg = -1;
 };
 
@@ -1505,7 +1505,7 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
     for (const auto& output : reflection.outputs) {
       if (output.system_value == dxbc::kSystemValuePosition && output.reg == 0u) {
         pos_at_o0 = true;
-      } else if (output.semantic == "TEXCOORD" && output.semantic_index == 0u && (output.mask & 0x3u) == 0x3u
+      } else if (output.semantic == "TEXCOORD" && output.semantic_index == 1u && (output.mask & 0x3u) == 0x3u
                  && output.reg >= 1u && output.reg <= 6u) {
         texcoord0_reg = static_cast<int32_t>(output.reg);
       }

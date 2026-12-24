@@ -2,7 +2,7 @@
 //
 // WrvProbeShadowGS / WrvProbeCameraGS / WrvProbeCameraUvGS rasterize one face of the target probe per instance into the
 // matching array slice of the RGBA16F colour cube and D24_UNORM_S8_UINT depth cube. Each pixel outputs direct sun +
-// hemisphere lit colour (sampling the draw's t0/s0 albedo when TEXCOORD0 is present, else a neutral surface albedo) and
+// hemisphere lit colour (sampling the draw's t0/s0 albedo when TEXCOORD1 is present, else a neutral surface albedo) and
 // records the nearest surface's radial distance and normal into g_wrv_probe via InterlockedMin so the depth/normal cube
 // stays synchronized with the colour cube.
 //
@@ -43,11 +43,12 @@ float4 main(WrvProbeOutput input) : SV_Target0
   const float distance = length(input.world - centre.xyz);
   if (!(distance <= range)) discard;
 
-  const float2 uv_dx = ddx(input.uv);
-  const float2 uv_dy = ddy(input.uv);
+  const float2 sample_uv = float2(input.uv.x, 1.0 - input.uv.y);
+  const float2 uv_dx = ddx(sample_uv);
+  const float2 uv_dy = ddy(sample_uv);
   float3 albedo = float3(0.45, 0.45, 0.45);
   if (input.has_uv > 0.5) {
-    const float4 tex = g_albedo.SampleGrad(g_albedo_sampler, input.uv, uv_dx, uv_dy);
+    const float4 tex = g_albedo.SampleGrad(g_albedo_sampler, sample_uv, uv_dx, uv_dy);
     // Falcom opaque diffuse textures pack material masks/roughness in t0.a (often 0 on matte
     // banners and walls), so do not alpha-discard here. t0 is UNORM sRGB-encoded.
     albedo = all(isfinite(tex.rgb)) ? pow(max(tex.rgb, 0.0), 2.2) : albedo;
