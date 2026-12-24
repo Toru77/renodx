@@ -45,7 +45,6 @@
 #include "./reference/CORTAO-main/tables/normal/CORTAOBentNormalLookupTable16Rays.h"  // CORTAO::bentNormalLookupTable16Rays: 65536 x R8G8_SNORM (non-inline global: include only here)
 #include "./kai_hero_light.hpp"  // Kai hero light: matches and zeroes the hero light in mapped light records
 #include "./shared.h"
-#include "./customshaders/dyncube/dyncube_multiprobe.hpp"  // Dynamic Cubemap Tier 2 multi-probe spatial ring
 #include "./world/bvh/deform_probe.hpp"  // native D3D11 event query (DynCube validity readback poll)
 #include "./world/bvh/gpu_timer.hpp"     // GpuTimer (Dynamic Cubemaps GPU Timing Log)
 #include "./world/rr/rr_state.hpp"
@@ -870,9 +869,8 @@ constexpr uint32_t kDynCubeHistPosRegister = 29u;  // t29 dynCubeHistPosTex (deb
 constexpr uint32_t kDynCubeVanillaRegister = 30u;  // t30 dynCubeVanillaTex (vanilla cube fallback)
 constexpr uint32_t kDynCubeSSRRegister = 31u;      // t31 dynCubeSSRTex (blurred SSR result)
 constexpr uint32_t kDynCubeSSRRawRegister = 32u;   // t32 dynCubeSSRRawTex (raw SSR, debug 17)
-constexpr uint32_t kDynCubeProbeColorRegister = falcom_dyncube::kProbeColorSrvRegister;          // t54 probe color array
-constexpr uint32_t kDynCubeProbePosRegister = falcom_dyncube::kProbePosSrvRegister;              // t55 probe position array
-constexpr uint32_t kDynCubeProbeOriginsRegister = falcom_dyncube::kProbeOriginsSrvRegister;      // t56 probe origins buffer
+constexpr uint32_t kDynCubeWorldBoxRegister = 54u;    // t54 dyncube_worldbox_bounds_srv (BPCEM world AABB)
+constexpr uint32_t kDynCubeCaptureCamRegister = 55u;  // t55 dyncube_cam_srv[dyncube_readSet] (BPCEM capture origin)
 constexpr uint32_t kDynCubeSSRLayoutVersion = 6u;
 constexpr uint32_t kDynCubeSSRBlurLayoutVersion = 6u;
 constexpr uint32_t kDynCubeWorldBoxLayoutVersion = 2u;
@@ -1463,7 +1461,6 @@ struct __declspec(uuid("b1a2c3d4-e5f6-7890-abcd-ef1234567890")) DeviceData {
   uint64_t dyncube_valid_poll_misses = 0u;           // scheduler ticks where the staged copy was not complete yet
   uint64_t dyncube_valid_timeouts = 0u;              // armed copies that hit DYNCUBE_VALIDITY_MAX_WAIT_TICKS (blocking map fallback)
   float dyncube_map_wait_ms_max = 0.f;               // longest validity-staging map wait since the last scheduler log line (CPU ms)
-  falcom_dyncube::DynCubeMultiProbeState dyncube_multiprobe = {};  // Tier 2 multi-probe spatial ring (t54/t55/t56)
   // Dynamic Cubemaps > GPU Timing Log: one timer per step, read without waiting.
   falcom_world::bvh::GpuTimer dyncube_gpu_capture_timer = {};
   falcom_world::bvh::GpuTimer dyncube_gpu_filter_timer = {};
@@ -7131,53 +7128,11 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.dynCube_spatial_parallax,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
         .default_value = 0.f,
-        .label = "Spatial Parallax (Depth Raymarch)",
+        .label = "Spatial Parallax (World Box)",
         .section = "Dynamic Cubemaps",
-        .tooltip = "Raymarches the dynamic cubemap against the captured world-position cube so reflections are spatially accurate instead of infinitely distant. Off = existing direction-only lookup.",
+        .tooltip = "Box-projects the dynamic cubemap onto the captured world-space bounding box from the exact capture origin (BPCEM), fixing parallax drift without raymarch jitter or off-screen popping. Off = direction-only lookup.",
         .labels = {"Off", "On"},
         .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "DynCubeSpatialSteps",
-        .binding = &shader_injection.dynCube_spatial_steps,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 16.f,
-        .label = "Spatial Parallax Steps",
-        .section = "Dynamic Cubemaps",
-        .tooltip = "Number of world-position raymarch steps [4..32].",
-        .min = 4.f,
-        .max = 32.f,
-        .format = "%d",
-        .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f && shader_injection.dynCube_spatial_parallax > 0.5f; },
-        .is_visible = []() { return IsAdvancedSettingsMode(); },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "DynCubeSpatialMaxDist",
-        .binding = &shader_injection.dynCube_spatial_max_dist,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 40.f,
-        .label = "Spatial Parallax Max Distance",
-        .section = "Dynamic Cubemaps",
-        .tooltip = "Maximum raymarch distance in world units [4..128].",
-        .min = 4.f,
-        .max = 128.f,
-        .format = "%.0f",
-        .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f && shader_injection.dynCube_spatial_parallax > 0.5f; },
-        .is_visible = []() { return IsAdvancedSettingsMode(); },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "DynCubeSpatialThickness",
-        .binding = &shader_injection.dynCube_spatial_thickness,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 3.f,
-        .label = "Spatial Parallax Thickness",
-        .section = "Dynamic Cubemaps",
-        .tooltip = "World-unit depth tolerance for accepting a raymarch hit [0.25..16]. Larger accepts thicker surfaces; smaller is stricter.",
-        .min = 0.25f,
-        .max = 16.f,
-        .format = "%.2f",
-        .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f && shader_injection.dynCube_spatial_parallax > 0.5f; },
-        .is_visible = []() { return IsAdvancedSettingsMode(); },
     },
     new renodx::utils::settings::Setting{
         .key = "DynCubeSpatialStrength",
@@ -7186,60 +7141,7 @@ renodx::utils::settings::Settings settings = {
         .default_value = 1.f,
         .label = "Spatial Parallax Strength",
         .section = "Dynamic Cubemaps",
-        .tooltip = "Blend between the original reflection direction (0) and the spatially corrected hit direction (1).",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f && shader_injection.dynCube_spatial_parallax > 0.5f; },
-        .is_visible = []() { return IsAdvancedSettingsMode(); },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "DynCubeMultiProbeEnabled",
-        .binding = &shader_injection.dynCube_multiprobe_enabled,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "Multi-Probe Spatial Ring (Tier 2)",
-        .section = "Dynamic Cubemaps",
-        .tooltip = "Snapshots the dynamic cubemap at nearby camera positions into a 4-probe world-anchored ring so reflections pick the probe closest to the hit point. Requires Spatial Parallax.",
-        .labels = {"Off", "On"},
-        .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f && shader_injection.dynCube_spatial_parallax > 0.5f; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "DynCubeMultiProbeCount",
-        .binding = &shader_injection.dynCube_multiprobe_count,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 2.f,
-        .label = "Multi-Probe Search Count",
-        .section = "Dynamic Cubemaps",
-        .tooltip = "Number of probes searched for the fallback hit [1..4].",
-        .min = 1.f,
-        .max = 4.f,
-        .format = "%d",
-        .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f && shader_injection.dynCube_spatial_parallax > 0.5f; },
-        .is_visible = []() { return IsAdvancedSettingsMode(); },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "DynCubeMultiProbeSpacing",
-        .binding = &shader_injection.dynCube_multiprobe_spacing,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 8.f,
-        .label = "Multi-Probe Snapshot Spacing",
-        .section = "Dynamic Cubemaps",
-        .tooltip = "Camera movement in world units needed before a new probe is snapshotted [2..32].",
-        .min = 2.f,
-        .max = 32.f,
-        .format = "%.0f",
-        .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f && shader_injection.dynCube_spatial_parallax > 0.5f; },
-        .is_visible = []() { return IsAdvancedSettingsMode(); },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "DynCubeMultiProbeBlend",
-        .binding = &shader_injection.dynCube_multiprobe_blend,
-        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-        .default_value = 1.f,
-        .label = "Multi-Probe Blend",
-        .section = "Dynamic Cubemaps",
-        .tooltip = "Blend weight for multi-probe fallback hits [0..1].",
+        .tooltip = "Blend between the original reflection direction (0) and the world-box parallax-corrected direction (1).",
         .min = 0.f,
         .max = 1.f,
         .format = "%.2f",
@@ -8791,9 +8693,7 @@ static void OnPushDescriptorsCapture(
       if (depth_view.handle != 0u && IsLightingShader(hash)) {
         // FG M7: the frame generation camera is cb_scene as the lighting draw holds it. b0 is bound long before this
         // pixel shader (its own push never sees the lighting shader), so it is read from the context here.
-        if ((falcom_framegen::passthrough::g_framegen_mode >= 1.5f
-             || (shader_injection.dynCube_enabled > 0.5f && shader_injection.dynCube_spatial_parallax > 0.5f
-                 && shader_injection.dynCube_multiprobe_enabled > 0.5f))
+        if (falcom_framegen::passthrough::g_framegen_mode >= 1.5f
             && device->get_api() == reshade::api::device_api::d3d11) {
           auto* const lighting_context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());  // NOLINT(performance-no-int-to-ptr)
           ID3D11Buffer* scene_cb = nullptr;
@@ -10211,7 +10111,21 @@ static bool OnBeforeSoraSSR2Draw(reshade::api::command_list* cmd_list) {
           reshade::api::descriptor_table_update{
               {}, kDynCubeHistPosRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &histPosSrv});
     }
-    falcom_dyncube::BindPixelSRVs(cmd_list, &dd->dyncube_multiprobe);
+    if (dd->dyncube_worldbox_bounds_srv.handle) {
+      cmd_list->push_descriptors(
+          reshade::api::shader_stage::pixel,
+          reshade::api::pipeline_layout{0}, 0,
+          reshade::api::descriptor_table_update{
+              {}, kDynCubeWorldBoxRegister, 0, 1, reshade::api::descriptor_type::buffer_shader_resource_view, &dd->dyncube_worldbox_bounds_srv});
+    }
+    if (dd->dyncube_cam_srv[dd->dyncube_readSet].handle) {
+      auto captureCamSrv = dd->dyncube_cam_srv[dd->dyncube_readSet];
+      cmd_list->push_descriptors(
+          reshade::api::shader_stage::pixel,
+          reshade::api::pipeline_layout{0}, 0,
+          reshade::api::descriptor_table_update{
+              {}, kDynCubeCaptureCamRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &captureCamSrv});
+    }
     cmd_list->push_descriptors(
         reshade::api::shader_stage::pixel,
         reshade::api::pipeline_layout{0}, 0,
@@ -10365,7 +10279,21 @@ static bool OnBeforeSora1stSSRDraw(reshade::api::command_list* cmd_list) {
         reshade::api::descriptor_table_update{
             {}, kDynCubeHistPosRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &histPosSrv});
   }
-  falcom_dyncube::BindPixelSRVs(cmd_list, &dd->dyncube_multiprobe);
+  if (dd->dyncube_worldbox_bounds_srv.handle) {
+    cmd_list->push_descriptors(
+        reshade::api::shader_stage::pixel,
+        reshade::api::pipeline_layout{0}, 0,
+        reshade::api::descriptor_table_update{
+            {}, kDynCubeWorldBoxRegister, 0, 1, reshade::api::descriptor_type::buffer_shader_resource_view, &dd->dyncube_worldbox_bounds_srv});
+  }
+  if (dd->dyncube_cam_srv[dd->dyncube_readSet].handle) {
+    auto captureCamSrv = dd->dyncube_cam_srv[dd->dyncube_readSet];
+    cmd_list->push_descriptors(
+        reshade::api::shader_stage::pixel,
+        reshade::api::pipeline_layout{0}, 0,
+        reshade::api::descriptor_table_update{
+            {}, kDynCubeCaptureCamRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &captureCamSrv});
+  }
   cmd_list->push_descriptors(
       reshade::api::shader_stage::pixel,
       reshade::api::pipeline_layout{0}, 0,
@@ -12378,7 +12306,21 @@ static bool OnBeforeKaiSSRDraw(reshade::api::command_list* cmd_list) {
         reshade::api::descriptor_table_update{
             {}, kDynCubeHistPosRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &histPosSrv});
   }
-  falcom_dyncube::BindPixelSRVs(cmd_list, &dd->dyncube_multiprobe);
+  if (dd->dyncube_worldbox_bounds_srv.handle) {
+    cmd_list->push_descriptors(
+        reshade::api::shader_stage::pixel,
+        reshade::api::pipeline_layout{0}, 0,
+        reshade::api::descriptor_table_update{
+            {}, kDynCubeWorldBoxRegister, 0, 1, reshade::api::descriptor_type::buffer_shader_resource_view, &dd->dyncube_worldbox_bounds_srv});
+  }
+  if (dd->dyncube_cam_srv[dd->dyncube_readSet].handle) {
+    auto captureCamSrv = dd->dyncube_cam_srv[dd->dyncube_readSet];
+    cmd_list->push_descriptors(
+        reshade::api::shader_stage::pixel,
+        reshade::api::pipeline_layout{0}, 0,
+        reshade::api::descriptor_table_update{
+            {}, kDynCubeCaptureCamRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &captureCamSrv});
+  }
   cmd_list->push_descriptors(
       reshade::api::shader_stage::pixel,
       reshade::api::pipeline_layout{0}, 0,
@@ -13382,7 +13324,6 @@ static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
         dd->dyncube_rejectedGap = false;
         dd->dyncube_dirtyFastForward = false;
         dd->dyncube_needs_reset = true;
-        falcom_dyncube::Reset(&dd->dyncube_multiprobe, cmd_list);
         dd->dyncube_worldbox_reset_pending = true;
         dd->dyncube_next_update_frame = 0;
         if (shader_injection.dynCube_debug_logging > 0.5f) {
@@ -13525,24 +13466,6 @@ static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
         }
       }
 
-      // -- Tier 2 multi-probe spatial ring: snapshot the validated serving cube when the camera moves --
-      if (shader_injection.dynCube_spatial_parallax > 0.5f && shader_injection.dynCube_multiprobe_enabled > 0.5f
-          && dd->dyncube_hasValidRead) {
-        std::array<float, 3> cam_pos = {};
-        bool camera_valid = false;
-        {
-          const std::shared_lock lock(falcom_framegen::camera::g_state.mutex);
-          camera_valid = falcom_framegen::camera::g_state.promotions > 0u;
-          cam_pos = falcom_framegen::camera::g_state.current.position;
-        }
-        if (camera_valid && dd->dyncube_ggx_valid && dd->dyncube_ggx_out[dd->dyncube_ggx_active].handle) {
-          falcom_dyncube::MaybeSnapshot(
-              cmd_list, dev, &dd->dyncube_multiprobe, dd->dyncube_ggx_out[dd->dyncube_ggx_active],
-              dd->dyncube_hist[dd->dyncube_readSet].pos, dd->dyncube_size, dd->dyncube_mip_count, cam_pos,
-              shader_injection.dynCube_multiprobe_spacing, true);
-        }
-      }
-
       // -- Throttled scheduler log (1/sec) � verify the state machine behavior --
       if (shader_injection.dynCube_debug_logging > 0.5f || g_dyncube_gpu_timing > 0.5f) {
         static auto last_log = std::chrono::steady_clock::now() - std::chrono::seconds(2);
@@ -13621,7 +13544,15 @@ static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
                                    reshade::api::descriptor_table_update{{}, kDynCubeHistPosRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &histPosSrv});
       }
     }
-    falcom_dyncube::BindPixelSRVs(cmd_list, &dd->dyncube_multiprobe);
+    if (dd->dyncube_worldbox_bounds_srv.handle) {
+      cmd_list->push_descriptors(reshade::api::shader_stage::pixel, reshade::api::pipeline_layout{0}, 0,
+                                 reshade::api::descriptor_table_update{{}, kDynCubeWorldBoxRegister, 0, 1, reshade::api::descriptor_type::buffer_shader_resource_view, &dd->dyncube_worldbox_bounds_srv});
+    }
+    if (dd->dyncube_cam_srv[dd->dyncube_readSet].handle) {
+      reshade::api::resource_view captureCamSrv = dd->dyncube_cam_srv[dd->dyncube_readSet];
+      cmd_list->push_descriptors(reshade::api::shader_stage::pixel, reshade::api::pipeline_layout{0}, 0,
+                                 reshade::api::descriptor_table_update{{}, kDynCubeCaptureCamRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &captureCamSrv});
+    }
     // Bind the game's vanilla cubemap (t30) for the SSR -> Dynamic -> Vanilla fallback.
     if (dd->captured_vanilla_env_srv.handle) {
       cmd_list->push_descriptors(reshade::api::shader_stage::pixel, reshade::api::pipeline_layout{0}, 0,
@@ -14385,7 +14316,6 @@ static void DestroyDynCubeResources(reshade::api::device* dev, DeviceData* d) {
   auto dr = [&](reshade::api::resource& r) { if (r.handle) { dev->destroy_resource(r); r = {}; } };
   auto dp = [&](reshade::api::pipeline& p) { if (p.handle) { dev->destroy_pipeline(p); p = {}; } };
   auto dl = [&](reshade::api::pipeline_layout& l) { if (l.handle) { dev->destroy_pipeline_layout(l); l = {}; } };
-  falcom_dyncube::DestroyResources(dev, &d->dyncube_multiprobe);
   if (d->dyncube_sampler.handle) {
     dev->destroy_sampler(d->dyncube_sampler);
     d->dyncube_sampler = {};
@@ -14808,7 +14738,6 @@ static bool CreateDynCubeResources(reshade::api::device* dev, DeviceData* d, uin
   // Aliases -> current history set (A initially); needs reset on first capture.
   d->dyncube_hist_cur = 0;
   d->dyncube_needs_reset = true;
-  falcom_dyncube::Reset(&d->dyncube_multiprobe);
   d->dyncube_loadingWipeDone = false;
   d->dyncube_loadingWipePending = false;
   d->dyncube_texture = d->dyncube_hist[0].color;
@@ -15666,7 +15595,6 @@ static bool RunDynCubeCapture(reshade::api::command_list* cl, DeviceData* d) {
     }
     for (auto& u : d->dyncube_cam_uav)
       if (u.handle) cl->clear_unordered_access_view_float(u, zero4);
-    falcom_dyncube::Reset(&d->dyncube_multiprobe, cl);
     d->dyncube_needs_reset = false;
   }
 
@@ -18192,9 +18120,7 @@ static void SyncFeatureHooks(bool force_disable) {
   const bool want_framegen_camera =
       !force_disable
       && (falcom_framegen::passthrough::InputsRequested() || falcom_wrv::EffectiveTier() != 0u
-          || falcom_framegen::camera::g_tracked_count.load(std::memory_order_relaxed) > 0u
-          || (shader_injection.dynCube_enabled > 0.5f && shader_injection.dynCube_spatial_parallax > 0.5f
-              && shader_injection.dynCube_multiprobe_enabled > 0.5f));
+          || falcom_framegen::camera::g_tracked_count.load(std::memory_order_relaxed) > 0u);
   const bool want_ext_shadows =
       !force_disable && falcom_extended_shadows::g_active.load(std::memory_order_relaxed);
   const bool want_wrv_report =

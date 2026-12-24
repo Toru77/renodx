@@ -92,9 +92,8 @@ Texture2D<float4> prevSSRTexture : register(t4);
 #define cmp -
 TextureCube<float4> texEnvMap_g : register(t17);
 TextureCube<float4> dynCubeHistPosTex : register(t29);
-TextureCubeArray<float4> dynCubeProbeColorArray : register(t54);  // multi-probe captured colours (4 cubes / 24 slices)
-TextureCubeArray<float4> dynCubeProbePosArray : register(t55);    // multi-probe captured world positions
-StructuredBuffer<float4> dynCubeProbeOrigins : register(t56);     // xyz = probe origin WS, w = valid
+StructuredBuffer<float4> dynCubeWorldBoxBounds : register(t54);  // persistent world-space AABB [0]=(min,valid) [1]=(max,spare)
+Texture2D<float4> dynCubeCaptureCamTex : register(t55);          // exact capture camera position (xyz, w=valid)
 TextureCube<float4> dynCubeVanillaTex : register(t30);
 Texture3D<float2> dynCubeIsfastNoiseTex : register(t5);  // IS-FAST volume (128x128x32 RG8), pushed when usable
 Texture2D<float4> wrvWaterTex : register(t52);  // WRV M3.4 water reflection, bound while wrv_water_bound
@@ -434,16 +433,11 @@ void main(
      float3 kaiFinalDir;
      uint kaiNumLevels;
      float kaiSampleMip;
-     bool kaiLiveHit = false;
-     bool kaiProbeHit = false;
      DynCubeSampleDynamic(
          texEnvMap_g, DynCubeCubeSampler,
-         DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, kaiWaterPos, kaiCamPos, kaiWaterR, kaiLiveHit), kaiRough01,
+         DynCubeSpatialCorrectDir(dynCubeWorldBoxBounds, dynCubeCaptureCamTex, kaiWaterPos, kaiCamPos, kaiWaterR), kaiRough01,
          kaiDynCol, kaiFinalDir,
          kaiNumLevels, kaiSampleMip);
-     DynCubeSpatialResolveMultiProbe(
-         dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
-         DynCubeCubeSampler, samPoint_s, kaiWaterPos, kaiWaterR, kaiSampleMip, kaiDynCol, kaiLiveHit, kaiProbeHit);
     dynCubeReflDir = kaiFinalDir;
     dynCubeReflActive = true;
     // Resolve march-values > dynamic > miss. Sky/depth-miss pixels carry no
@@ -456,7 +450,7 @@ void main(
         dynCubeHistPosTex, samPoint_s,
         resolutionScaling_g.xy * v1.zw, dynCubeReflDir, kaiRough01,
         dynCubeReflActive, dynCubeForceDynamicActive, dynCubeForceSSRActive, dynCubeNewSSRActive, false,
-        kaiResolved, dynCubeReflSrc, kaiVanillaW, kaiProbeHit);
+        kaiResolved, dynCubeReflSrc, kaiVanillaW);
     // Game-SSR encoding for the temporal stage + downstream: rgb = resolved
     // reflection, w = non-vanilla fraction (march convention: w = confidence).
     // Miss-everywhere yields {0, 0}: downstream shows the bed, never black.

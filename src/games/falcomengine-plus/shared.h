@@ -750,17 +750,17 @@ struct ShaderInjectData {
   float wrv_max_reach_m;    // M2: guaranteed-covered clipmap half-extent in meters, for the GI probe fade; was wrv_pad1
   float wrv_ao_foliage_value;  // M2.1: [0..1] foliage AO scale; the host writes 1 while Foliage Exclusion is Off
   float wrv_water_insert;      // M3.24o: Kai water SSR insert (0 Direct, 1 Game Pipeline); 0 while no water trace
-  // —— Dynamic Cubemap Tier 1 spatial parallax (appended last: do not insert above) ——
-  float dynCube_spatial_parallax;  // 0=Off, 1=On; default 0
-  float dynCube_spatial_steps;     // march steps [4..32]; default 16
-  float dynCube_spatial_max_dist;  // max raymarch distance in world units [4..128]; default 40
-  float dynCube_spatial_thickness; // hit depth thickness tolerance in world units [0.25..16]; default 3
+  // —— Dynamic Cubemap spatial parallax (appended last: do not insert above) ——
+  float dynCube_spatial_parallax;  // 0=Off, 1=On; default 0 (BPCEM world-box parallax)
+  float dynCube_spatial_steps;     // RETIRED (was depth-raymarch steps)
+  float dynCube_spatial_max_dist;  // RETIRED (was depth-raymarch max distance)
+  float dynCube_spatial_thickness; // RETIRED (was depth-raymarch thickness)
   float dynCube_spatial_strength;  // parallax blend [0..1]; default 1
-  // —— Dynamic Cubemap Tier 2 multi-probe spatial ring (appended last: do not insert above) ——
-  float dynCube_multiprobe_enabled;  // 0=Off, 1=On; default 0
-  float dynCube_multiprobe_count;    // active probe search count [1..4]; default 2
-  float dynCube_multiprobe_spacing;  // world-unit movement threshold to snapshot a new probe [2..32]; default 8
-  float dynCube_multiprobe_blend;    // blend weight for multi-probe fallback hits [0..1]; default 1
+  // —— RETIRED Dynamic Cubemap Tier 2 multi-probe slots (kept to preserve sizeof == 1904) ——
+  float dynCube_multiprobe_enabled;  // RETIRED
+  float dynCube_multiprobe_count;    // RETIRED
+  float dynCube_multiprobe_spacing;  // RETIRED
+  float dynCube_multiprobe_blend;    // RETIRED
                                      // Size: 476 floats = 1904 bytes. The host declares the range as
                                      // sizeof(ShaderInjectData) / 4 push values (CreateShadowsPipelinesIfNeeded and RunShadows);
                                      // the next added float starts a new float4, and the host range grows with sizeof automatically.

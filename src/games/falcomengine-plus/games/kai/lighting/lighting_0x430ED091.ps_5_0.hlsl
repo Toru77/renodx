@@ -255,9 +255,8 @@ Texture2D<float4> cortaoBentTexture : register(t25);  // CORTAO bent normals (R8
 Texture3D<float2> isfast_noise : register(t24);
 // Shared Dynamic Cubemap + SSR bindings (same slots as Sora 2nd; pushed unconditionally by the addon).
 TextureCube<float4> dynCubeHistPosTex : register(t29);   // temporal history world pos (a = validity)
-TextureCubeArray<float4> dynCubeProbeColorArray : register(t54);  // multi-probe captured colours (4 cubes / 24 slices)
-TextureCubeArray<float4> dynCubeProbePosArray : register(t55);    // multi-probe captured world positions
-StructuredBuffer<float4> dynCubeProbeOrigins : register(t56);     // xyz = probe origin WS, w = valid
+StructuredBuffer<float4> dynCubeWorldBoxBounds : register(t54);  // persistent world-space AABB [0]=(min,valid) [1]=(max,spare)
+Texture2D<float4> dynCubeCaptureCamTex : register(t55);          // exact capture camera position (xyz, w=valid)
 TextureCube<float4> dynCubeVanillaTex : register(t30);   // vanilla reflection fallback
 Texture2D<float4> dynCubeSSRTex : register(t31);         // blurred SSR (rgb = color, a = confidence)
 Texture2D<float4> dynCubeSSRRawTex : register(t32);      // raw SSR result (debug views)
@@ -1897,16 +1896,11 @@ void main(
       }
 #endif
       } else {
-         bool kaiLiveHitA = false;
-         bool kaiProbeHitA = false;
          DynCubeSampleDynamic(
              texEnvMap_g, SmplCube_s,
-             DynCubeSpatialCorrectDir(dynCubeHistPosTex, samPoint_s, r2.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), exp_probe_dir_ws, kaiLiveHitA), kaiRoughBoostA,
+             DynCubeSpatialCorrectDir(dynCubeWorldBoxBounds, dynCubeCaptureCamTex, r2.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), exp_probe_dir_ws), kaiRoughBoostA,
              kaiSampleColA, kaiSampleFinalA,
              kaiNumLevelsA, kaiUnusedMipA);
-         DynCubeSpatialResolveMultiProbe(
-             dynCubeProbeColorArray, dynCubeProbePosArray, dynCubeProbeOrigins,
-             SmplCube_s, samPoint_s, r2.xyz, exp_probe_dir_ws, kaiUnusedMipA, kaiSampleColA, kaiLiveHitA, kaiProbeHitA);
         // CORTAO Specular Occlusion (M7): factor the raw dynamic-cubemap sample before resolve/PT.
 #if OPT_FEAT_CORTAO_GTVBAO
         if (cortaoSpecOcc) {
@@ -1929,7 +1923,7 @@ void main(
             dynCubeHistPosTex, samPoint_s,
             v1.xy, dynCubeReflDir, dynCubeVanillaMipFactor,
             dynCubeReflActive, dynCubeForceDynamicActive, dynCubeForceSSRActive, dynCubeNewSSRActive, true,
-            kaiResolvedA, dynCubeReflSrc, kaiUnusedVanillaW, kaiProbeHitA);
+            kaiResolvedA, dynCubeReflSrc, kaiUnusedVanillaW);
         r20.xyz = kaiResolvedA;
       }
 #else
