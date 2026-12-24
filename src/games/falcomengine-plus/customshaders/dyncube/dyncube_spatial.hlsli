@@ -19,23 +19,27 @@ float3 DynCubeSpatialCorrectDir(
       || shader_injection_data.dynCube_spatial_parallax < 0.5f
       || shader_injection_data.dynCube_spatial_strength <= 1e-4f;
   const float flip = (shader_injection_data.dynCube_lookup_direction_flip > 0.5f) ? -1.0 : 1.0;
-  const float3 lookupMul = float3(1.0, -1.0, -1.0) * flip;
+  // Falcom passes R = reflect(+V, N) = -R_physical to DynCubeSampleDynamic, which
+  // samples with (1,-1,-1)*R == (-1,1,1)*R_physical. March along physR = -R, look up
+  // histPosTex with (-1,1,1)*dirWS, and return -hitDirWS to match DynCubeSampleDynamic.
+  const float3 physR = -normalize(R);
+  const float3 lookupMul = float3(-1.0, 1.0, 1.0) * flip;
   const int steps = earlyOut ? 0 : clamp((int)round(shader_injection_data.dynCube_spatial_steps), 4, 32);
   const float maxDist = max(shader_injection_data.dynCube_spatial_max_dist, 1.0);
   const float thickness = max(shader_injection_data.dynCube_spatial_thickness, 0.1);
   const float strength = saturate(shader_injection_data.dynCube_spatial_strength);
-  const float3 rayOrigin = surfacePosWS + R * 0.15;
+  const float3 rayOrigin = surfacePosWS + physR * 0.15;
 
   bool stop = false;
   bool hitFound = false;
   float lo = 0.0;
   float hi = 0.0;
-  float3 hitDirWS = R;
+  float3 hitDirWS = physR;
   float tPrev = 0.0;
   for (int i = 0; i < steps && !stop; ++i) {
     const float u = ((float)i + 0.5) / (float)steps;
     const float t = maxDist * u * u;
-    const float3 Q = rayOrigin + R * t;
+    const float3 Q = rayOrigin + physR * t;
     const float3 toQ = Q - camPosWS;
     const float rayDist = length(toQ);
     const float3 dirWS = toQ / max(rayDist, 1e-5);
@@ -53,7 +57,7 @@ float3 DynCubeSpatialCorrectDir(
 
   for (int j = 0; j < (hitFound ? 2 : 0); ++j) {
     const float mid = 0.5 * (lo + hi);
-    const float3 Qm = rayOrigin + R * mid;
+    const float3 Qm = rayOrigin + physR * mid;
     const float3 toQm = Qm - camPosWS;
     const float rayDistM = length(toQm);
     const float3 dirWSM = toQm / max(rayDistM, 1e-5);
@@ -66,7 +70,7 @@ float3 DynCubeSpatialCorrectDir(
     hitDirWS = hitM ? dirWSM : hitDirWS;
   }
   if (hitFound) {
-    result = normalize(lerp(R, hitDirWS, strength));
+    result = normalize(lerp(R, -hitDirWS, strength));
   }
   return result;
 }
