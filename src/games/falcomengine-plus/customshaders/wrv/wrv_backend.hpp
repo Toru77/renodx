@@ -427,16 +427,22 @@ struct WrvBackendState {
   // M3.24a: the cube carries a full mip chain rebuilt from mip 0 after every write, so a roughness LOD samples a 2x2 box
   // average of the premultiplied colour. The plain SRV/UAV cover all mips and mip 0; the per-level views rebuild the chain.
   std::array<ID3D11Texture2D*, 2> probe_colour_tex = {};
+  std::array<ID3D11RenderTargetView*, 2> probe_colour_rtv = {};
   std::array<ID3D11ShaderResourceView*, 2> probe_colour_srv = {};
   std::array<ID3D11UnorderedAccessView*, 2> probe_colour_uav = {};
   std::array<std::array<ID3D11ShaderResourceView*, kProbeColourMipLevels>, 2> probe_colour_mip_srv = {};
   std::array<std::array<ID3D11UnorderedAccessView*, kProbeColourMipLevels>, 2> probe_colour_mip_uav = {};
+  std::array<ID3D11Texture2D*, 2> probe_depth_tex = {};
+  std::array<ID3D11DepthStencilView*, 2> probe_dsv = {};
   uint32_t probe_colour_mips = 0u;
   ID3D11Texture2D* probe_dummy_tex = nullptr;
   ID3D11RenderTargetView* probe_dummy_rtv = nullptr;
   ID3D11Buffer* probe_cb = nullptr;
   ID3D11GeometryShader* probe_shadow_gs = nullptr;
   ID3D11GeometryShader* probe_camera_gs = nullptr;
+  ID3D11GeometryShader* probe_camera_uv_gs = nullptr;
+  ID3D11DepthStencilState* probe_depth_state = nullptr;
+  ID3D11BlendState* probe_blend_state = nullptr;
   ID3D11PixelShader* probe_ps = nullptr;
   ID3D11ComputeShader* probe_seed_cs = nullptr;
   ID3D11ComputeShader* probe_colour_cs = nullptr;
@@ -1270,6 +1276,9 @@ inline void ReleaseReflectionProbe(WrvBackendState& state) {
       ReleaseCom(state.probe_colour_mip_uav[probe][mip]);
       ReleaseCom(state.probe_colour_mip_srv[probe][mip]);
     }
+    ReleaseCom(state.probe_dsv[probe]);
+    ReleaseCom(state.probe_depth_tex[probe]);
+    ReleaseCom(state.probe_colour_rtv[probe]);
     ReleaseCom(state.probe_colour_uav[probe]);
     ReleaseCom(state.probe_colour_srv[probe]);
     ReleaseCom(state.probe_colour_tex[probe]);
@@ -1525,6 +1534,9 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.probe_ps);
   ReleaseCom(state.probe_shadow_gs);
   ReleaseCom(state.probe_camera_gs);
+  ReleaseCom(state.probe_camera_uv_gs);
+  ReleaseCom(state.probe_depth_state);
+  ReleaseCom(state.probe_blend_state);
   ReleaseCom(state.reflection_cb);
   ReleaseCom(state.probe_cb);
   ReleaseReflectionProbe(state);
@@ -1973,6 +1985,23 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
   }
   if (state.probe_camera_gs == nullptr) {
     CompileGeometryShader(device, "WrvProbeCameraGS", &state.probe_camera_gs);
+  }
+  if (state.probe_camera_uv_gs == nullptr) {
+    CompileGeometryShader(device, "WrvProbeCameraUvGS", &state.probe_camera_uv_gs);
+  }
+  if (state.probe_depth_state == nullptr) {
+    const D3D11_DEPTH_STENCIL_DESC desc = {
+        .DepthEnable = TRUE,
+        .DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL,
+        .DepthFunc = D3D11_COMPARISON_LESS_EQUAL,
+        .StencilEnable = FALSE,
+    };
+    device->CreateDepthStencilState(&desc, &state.probe_depth_state);
+  }
+  if (state.probe_blend_state == nullptr) {
+    D3D11_BLEND_DESC desc = {};
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    device->CreateBlendState(&desc, &state.probe_blend_state);
   }
   if (state.probe_ps == nullptr) {
     CreatePixelShader(device, __wrv_probe_capture, &state.probe_ps);
@@ -3240,6 +3269,7 @@ struct WrvReplayDraw {
   ID3D11GeometryShader* geometry_shader = nullptr;
   ID3D11PixelShader* pixel_shader = nullptr;
   ID3D11RenderTargetView* render_target = nullptr;
+  ID3D11DepthStencilView* depth_target = nullptr;
   std::array<ID3D11UnorderedAccessView*, 3> uavs = {};
   uint32_t uav_count = 0u;
   ID3D11RasterizerState* rasterizer = nullptr;
@@ -3247,6 +3277,7 @@ struct WrvReplayDraw {
   ID3D11BlendState* blend_state = nullptr;
   ID3D11Buffer* constants = nullptr;
   uint32_t constants_slot = 0u;
+  ID3D11Buffer* ps_clipmap_cb = nullptr;
   uint32_t size = 0u;
 };
 
@@ -3283,14 +3314,24 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
   ID3D11Buffer* saved_ps_constant = nullptr;
   UINT saved_ps_constant_first = 0u;
   UINT saved_ps_constant_count = 0u;
+  ID3D11Buffer* saved_ps_clipmap_cb = nullptr;
+  UINT saved_ps_clipmap_first = 0u;
+  UINT saved_ps_clipmap_count = 0u;
   ID3D11DeviceContext1* context1 = nullptr;
   if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&context1)))) {
     context1->GSGetConstantBuffers1(0u, 14u, saved_gs_cb.data(), saved_gs_first.data(), saved_gs_count.data());
     context1->PSGetConstantBuffers1(draw.constants_slot, 1u, &saved_ps_constant, &saved_ps_constant_first,
                                     &saved_ps_constant_count);
+    if (draw.ps_clipmap_cb != nullptr) {
+      context1->PSGetConstantBuffers1(11u, 1u, &saved_ps_clipmap_cb, &saved_ps_clipmap_first,
+                                      &saved_ps_clipmap_count);
+    }
   } else {
     context->GSGetConstantBuffers(0u, 14u, saved_gs_cb.data());
     context->PSGetConstantBuffers(draw.constants_slot, 1u, &saved_ps_constant);
+    if (draw.ps_clipmap_cb != nullptr) {
+      context->PSGetConstantBuffers(11u, 1u, &saved_ps_clipmap_cb);
+    }
   }
   context->GSGetShader(&saved_gs, nullptr, nullptr);
   context->PSGetShader(&saved_ps, nullptr, nullptr);
@@ -3340,14 +3381,17 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
     context->GSSetConstantBuffers(draw.constants_slot, 1u, &draw.constants);
     context->PSSetConstantBuffers(draw.constants_slot, 1u, &draw.constants);
   }
+  if (draw.ps_clipmap_cb != nullptr) {
+    context->PSSetConstantBuffers(11u, 1u, &draw.ps_clipmap_cb);
+  }
   if (!shadow && scene_cb != nullptr) {
     context->GSSetConstantBuffers(2u, 1u, &scene_cb);
   }
   if (shadow && shadow_slot >= 0) {
     context->VSSetConstantBuffers(static_cast<UINT>(shadow_slot), 1u, &state.identity_shadow_cb);
   }
-  // The draw's UAVs are declared at u1.., so the start slot follows the single dummy render target.
-  context->OMSetRenderTargetsAndUnorderedAccessViews(1u, &draw.render_target, nullptr, 1u, draw.uav_count,
+  // The draw's UAVs are declared at u1.., so the start slot follows the single render target.
+  context->OMSetRenderTargetsAndUnorderedAccessViews(1u, &draw.render_target, draw.depth_target, 1u, draw.uav_count,
                                                      draw.uavs.data(), nullptr);
   context->RSSetViewports(1u, &voxel_viewport);
   context->RSSetScissorRects(1u, &voxel_scissor);
@@ -3392,6 +3436,14 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
       context1->PSSetConstantBuffers1(draw.constants_slot, 1u, &saved_ps_constant, &saved_ps_constant_first,
                                       &saved_ps_constant_count);
     }
+    if (draw.ps_clipmap_cb != nullptr) {
+      if (saved_ps_clipmap_cb == nullptr || (saved_ps_clipmap_first == 0u && saved_ps_clipmap_count == 4096u)) {
+        context->PSSetConstantBuffers(11u, 1u, &saved_ps_clipmap_cb);
+      } else {
+        context1->PSSetConstantBuffers1(11u, 1u, &saved_ps_clipmap_cb, &saved_ps_clipmap_first,
+                                        &saved_ps_clipmap_count);
+      }
+    }
     if (shadow && shadow_slot >= 0) {
       if (saved_shadow_cb == nullptr || (saved_shadow_first == 0u && saved_shadow_count == 4096u)) {
         context->VSSetConstantBuffers(static_cast<UINT>(shadow_slot), 1u, &saved_shadow_cb);
@@ -3404,11 +3456,15 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
   } else {
     context->GSSetConstantBuffers(0u, 14u, saved_gs_cb.data());
     context->PSSetConstantBuffers(draw.constants_slot, 1u, &saved_ps_constant);
+    if (draw.ps_clipmap_cb != nullptr) {
+      context->PSSetConstantBuffers(11u, 1u, &saved_ps_clipmap_cb);
+    }
     if (shadow && shadow_slot >= 0) {
       context->VSSetConstantBuffers(static_cast<UINT>(shadow_slot), 1u, &saved_shadow_cb);
     }
   }
   if (saved_shadow_cb != nullptr) saved_shadow_cb->Release();
+  if (saved_ps_clipmap_cb != nullptr) saved_ps_clipmap_cb->Release();
   if (saved_ps_constant != nullptr) saved_ps_constant->Release();
   for (auto* buffer : saved_gs_cb) {
     if (buffer != nullptr) buffer->Release();
@@ -5660,7 +5716,17 @@ inline bool EnsureReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
       .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
       .SampleDesc = {.Count = 1u, .Quality = 0u},
       .Usage = D3D11_USAGE_DEFAULT,
-      .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+      .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+  };
+  const D3D11_TEXTURE2D_DESC depth_desc = {
+      .Width = resolution,
+      .Height = resolution,
+      .MipLevels = 1u,
+      .ArraySize = kWrvFaceCount,
+      .Format = DXGI_FORMAT_D24_UNORM_S8_UINT,
+      .SampleDesc = {.Count = 1u, .Quality = 0u},
+      .Usage = D3D11_USAGE_DEFAULT,
+      .BindFlags = D3D11_BIND_DEPTH_STENCIL,
   };
   for (uint32_t probe = 0u; probe < 2u; ++probe) {
     HRESULT result = device->CreateTexture2D(&probe_desc, nullptr, &state.probe_tex[probe]);
@@ -5674,7 +5740,27 @@ inline bool EnsureReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
       result = device->CreateTexture2D(&colour_desc, nullptr, &state.probe_colour_tex[probe]);
     }
     if (SUCCEEDED(result)) {
+      const D3D11_RENDER_TARGET_VIEW_DESC colour_rtv_desc = {
+          .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+          .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY,
+          .Texture2DArray = {.MipSlice = 0u, .FirstArraySlice = 0u, .ArraySize = kWrvFaceCount},
+      };
+      result = device->CreateRenderTargetView(state.probe_colour_tex[probe], &colour_rtv_desc,
+                                              &state.probe_colour_rtv[probe]);
+    }
+    if (SUCCEEDED(result)) {
       result = device->CreateShaderResourceView(state.probe_colour_tex[probe], nullptr, &state.probe_colour_srv[probe]);
+    }
+    if (SUCCEEDED(result)) {
+      result = device->CreateTexture2D(&depth_desc, nullptr, &state.probe_depth_tex[probe]);
+    }
+    if (SUCCEEDED(result)) {
+      const D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc = {
+          .Format = DXGI_FORMAT_D24_UNORM_S8_UINT,
+          .ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY,
+          .Texture2DArray = {.MipSlice = 0u, .FirstArraySlice = 0u, .ArraySize = kWrvFaceCount},
+      };
+      result = device->CreateDepthStencilView(state.probe_depth_tex[probe], &dsv_desc, &state.probe_dsv[probe]);
     }
     // The colour write and the gather keep writing mip 0 through this view; the per-level views below belong to the chain
     // rebuild.
@@ -5785,6 +5871,7 @@ inline bool EnsureReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
     colour_texels += side * side;
   }
   state.probe_bytes = static_cast<uint64_t>(resolution) * resolution * (13u * 4u)
+      + static_cast<uint64_t>(resolution) * resolution * kWrvFaceCount * 2u * 4u
       + colour_texels * kWrvFaceCount * 2u * 8u + 64u;
   state.vram_bytes += state.probe_bytes;
   return true;
@@ -5855,18 +5942,30 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   }
 
   const uint32_t target = state.probe_fill_active ? 1u : 0u;
+  if (state.probe_colour_rtv[target] == nullptr || state.probe_dsv[target] == nullptr
+      || state.probe_depth_state == nullptr || state.probe_blend_state == nullptr) {
+    return;
+  }
+  ID3D11GeometryShader* probe_gs = state.probe_camera_gs;
+  if (shadow) {
+    probe_gs = state.probe_shadow_gs;
+  } else if (vertex.has_texcoord0 && state.probe_camera_uv_gs != nullptr) {
+    probe_gs = state.probe_camera_uv_gs;
+  }
   PassBegin(context, profiler::WrvGpuRow::REFL_PROBE_CAPTURE);
   const WrvReplayDraw probe_draw = {
-      .geometry_shader = shadow ? state.probe_shadow_gs : state.probe_camera_gs,
+      .geometry_shader = probe_gs,
       .pixel_shader = state.probe_ps,
-      .render_target = state.probe_dummy_rtv,
+      .render_target = state.probe_colour_rtv[target],
+      .depth_target = state.probe_dsv[target],
       .uavs = {state.probe_uav[target], nullptr, nullptr},
       .uav_count = 1u,
       .rasterizer = state.voxel_rasterizer,
-      .depth_state = state.voxel_depth_state,
-      .blend_state = state.voxel_blend_state,
+      .depth_state = state.probe_depth_state,
+      .blend_state = state.probe_blend_state,
       .constants = state.probe_cb,
       .constants_slot = 9u,
+      .ps_clipmap_cb = state.clipmap_cb,
       .size = state.probe_resolution,
   };
   ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, probe_draw);
@@ -5953,6 +6052,13 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         state.probe_captured_generation.clear();
         const UINT empty[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
         context->ClearUnorderedAccessViewUint(state.probe_uav[1], empty);
+        if (state.probe_dsv[1] != nullptr) {
+          context->ClearDepthStencilView(state.probe_dsv[1], D3D11_CLEAR_DEPTH, 1.f, 0u);
+        }
+        if (state.probe_colour_rtv[1] != nullptr) {
+          const FLOAT clear_colour[4] = {0.f, 0.f, 0.f, 0.f};
+          context->ClearRenderTargetView(state.probe_colour_rtv[1], clear_colour);
+        }
         // The previous front already holds the scene around the old centre: every texel that resolves a world point inside
         // the new cube is re-projected and stored with its normal, so the seed keeps what the old centre already saw and
         // only the surfaces it could not see are left for the capture.
@@ -5983,35 +6089,11 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
             : 0u;
         const bool quiet = state.probe_frame_captures == 0u && state.probe_frame_deferred == 0u;
         if ((fill_frames >= 2u && quiet) || fill_frames >= kProbeFillMaxFrames) {
-          // M3.23b: the fill's colour cube has only what its own screen writes reached, so before the pair swaps the old
-          // front's colour is gathered into it wherever both describe the same surface. The constants must describe the
-          // old front centre and the fill's back centre, which is what the probe state still holds here.
-          if (state.probe_colour_gather_cs != nullptr && state.probe_colour_tex[1] != nullptr && state.probe_cb != nullptr) {
-            upload_constants();
+          // M5 Phase 1: probe_colour_tex[1] mip 0 was rendered directly with lit albedo during CaptureProbeDraw, so
+          // rebuild its colour mip chain directly before swapping front <-> back (no screen/voxel gather overwrite).
+          if (state.probe_colour_tex[1] != nullptr) {
             SavedComputeState saved_compute;
             saved_compute.Save(context);
-            std::array<ID3D11ShaderResourceView*, 3> gather_srvs = {state.probe_srv[0], state.probe_colour_srv[0],
-                                                                    state.probe_srv[1]};
-            std::array<ID3D11ShaderResourceView*, 6> gather_faces = {
-                state.face_srv[0], state.face_srv[1], state.face_srv[2],
-                state.face_srv[3], state.face_srv[4], state.face_srv[5]};
-            ID3D11Buffer* probe_cb = state.probe_cb;
-            ID3D11Buffer* clipmap_cb = state.clipmap_cb;
-            context->CSSetConstantBuffers(9u, 1u, &probe_cb);
-            context->CSSetConstantBuffers(11u, 1u, &clipmap_cb);
-            context->CSSetShaderResources(0u, 3u, gather_srvs.data());
-            context->CSSetShaderResources(10u, 6u, gather_faces.data());
-            context->CSSetSamplers(0u, 1u, &state.face_sampler);
-            context->CSSetShader(state.probe_colour_gather_cs, nullptr, 0u);
-            context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[1], nullptr);
-            PassBegin(context, profiler::WrvGpuRow::REFL_PROBE_GATHER);
-            context->Dispatch(CeilDiv(state.probe_resolution, 8u), CeilDiv(state.probe_resolution, 8u), kWrvFaceCount);
-            PassEnd(context, profiler::WrvGpuRow::REFL_PROBE_GATHER);
-            context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
-            context->CSSetShaderResources(0u, 3u, kNullSrvs);
-            context->CSSetShaderResources(10u, 6u, kNullSrvs);
-            // M3.24a: the gather wrote mip 0 of the cube that becomes the front, so its chain is rebuilt here before the
-            // pair swaps and the new front is usable at every LOD.
             DispatchProbeColourMips(context, 1u);
             saved_compute.Restore(context);
           }
@@ -6019,10 +6101,13 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
           std::swap(state.probe_srv[0], state.probe_srv[1]);
           std::swap(state.probe_uav[0], state.probe_uav[1]);
           std::swap(state.probe_colour_tex[0], state.probe_colour_tex[1]);
+          std::swap(state.probe_colour_rtv[0], state.probe_colour_rtv[1]);
           std::swap(state.probe_colour_srv[0], state.probe_colour_srv[1]);
           std::swap(state.probe_colour_uav[0], state.probe_colour_uav[1]);
           std::swap(state.probe_colour_mip_srv[0], state.probe_colour_mip_srv[1]);
           std::swap(state.probe_colour_mip_uav[0], state.probe_colour_mip_uav[1]);
+          std::swap(state.probe_depth_tex[0], state.probe_depth_tex[1]);
+          std::swap(state.probe_dsv[0], state.probe_dsv[1]);
           std::swap(state.probe_front_centre, state.probe_back_centre);
           state.probe_front_generation = state.probe_back_generation;
           state.probe_front_valid = true;

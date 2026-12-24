@@ -225,12 +225,21 @@ void WrvVoxelizeCameraGS(triangle WrvVoxelInput input[3], uint instance : SV_GSI
   EmitCascade(world, instance, false, stream);
 }
 
+struct WrvProbeUvInput
+{
+  float4 position : SV_Position;
+  float2 uv : TEXCOORD0;
+};
+
 struct WrvProbeOutput
 {
   float4 position : SV_Position;
   nointerpolation uint face : TEXCOORD0;
   float3 world : TEXCOORD1;
   float3 normal : TEXCOORD2;
+  float2 uv : TEXCOORD3;
+  nointerpolation float has_uv : TEXCOORD4;
+  uint rt_index : SV_RenderTargetArrayIndex;
 };
 
 // Probe cube face basis, identical to wrv_reflection_probe.hlsli: forward is the face axis, u grows to the right and v
@@ -247,7 +256,7 @@ static const float3 kWrvProbeFaceV[6] = {
 
 // Projects one world-space triangle onto probe face `face`. Everything past the capture range is skipped, as is a triangle
 // wholly outside one face plane, so the replay never rasterizes geometry the face cannot hold.
-void EmitProbeFace(float3 world[3], uint face, inout TriangleStream<WrvProbeOutput> stream)
+void EmitProbeFace(float3 world[3], float2 uv[3], bool has_uv, uint face, inout TriangleStream<WrvProbeOutput> stream)
 {
   if (face >= 6u) return;
   const float4 centre = wrv_probe_params.z >= 0.5 ? wrv_probe_back_centre : wrv_probe_front_centre;
@@ -268,13 +277,18 @@ void EmitProbeFace(float3 world[3], uint face, inout TriangleStream<WrvProbeOutp
     normal = -normal;
   }
 
+  const float near_plane = 0.05;
+  const float far_plane = max(range, near_plane + 0.1);
+  const float depth_scale = far_plane / (far_plane - near_plane);
+
   float4 clip[3];
   [unroll]
   for (uint corner = 0u; corner < 3u; ++corner)
   {
     const float3 offset = world[corner] - centre.xyz;
     const float depth = dot(offset, kWrvProbeFaceForward[face]);
-    clip[corner] = float4(dot(offset, kWrvProbeFaceU[face]), -dot(offset, kWrvProbeFaceV[face]), 0.5 * depth, depth);
+    const float z = (depth - near_plane) * depth_scale;
+    clip[corner] = float4(dot(offset, kWrvProbeFaceU[face]), -dot(offset, kWrvProbeFaceV[face]), z, depth);
   }
   if (clip[0].w <= 0.0 && clip[1].w <= 0.0 && clip[2].w <= 0.0) return;
   // Homogeneous side planes: all three corners outside one of them means the whole face of the triangle is clipped away.
@@ -289,11 +303,14 @@ void EmitProbeFace(float3 world[3], uint face, inout TriangleStream<WrvProbeOutp
   WrvProbeOutput output;
   output.face = face;
   output.normal = normal;
+  output.has_uv = has_uv ? 1.0 : 0.0;
+  output.rt_index = face;
   [unroll]
   for (uint emit_corner = 0u; emit_corner < 3u; ++emit_corner)
   {
     output.position = clip[emit_corner];
     output.world = world[emit_corner];
+    output.uv = uv[emit_corner];
     stream.Append(output);
   }
   stream.RestartStrip();
@@ -306,8 +323,9 @@ void WrvProbeShadowGS(triangle WrvVoxelInput input[3], uint instance : SV_GSInst
 {
   float4 clip[3] = {input[0].position, input[1].position, input[2].position};
   float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)};
+  float2 uv[3] = {float2(0.0, 0.0), float2(0.0, 0.0), float2(0.0, 0.0)};
   if (!WrvShadowWorldTriangle(clip, world)) return;
-  EmitProbeFace(world, instance, stream);
+  EmitProbeFace(world, uv, false, instance, stream);
 }
 
 [instance(6)]
@@ -317,8 +335,21 @@ void WrvProbeCameraGS(triangle WrvVoxelInput input[3], uint instance : SV_GSInst
 {
   float4 clip[3] = {input[0].position, input[1].position, input[2].position};
   float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)};
+  float2 uv[3] = {float2(0.0, 0.0), float2(0.0, 0.0), float2(0.0, 0.0)};
   if (!WrvCameraWorldTriangle(clip, world)) return;
-  EmitProbeFace(world, instance, stream);
+  EmitProbeFace(world, uv, false, instance, stream);
+}
+
+[instance(6)]
+[maxvertexcount(3)]
+void WrvProbeCameraUvGS(triangle WrvProbeUvInput input[3], uint instance : SV_GSInstanceID,
+                        inout TriangleStream<WrvProbeOutput> stream)
+{
+  float4 clip[3] = {input[0].position, input[1].position, input[2].position};
+  float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)};
+  float2 uv[3] = {input[0].uv, input[1].uv, input[2].uv};
+  if (!WrvCameraWorldTriangle(clip, world)) return;
+  EmitProbeFace(world, uv, true, instance, stream);
 }
 )hlsl";
 

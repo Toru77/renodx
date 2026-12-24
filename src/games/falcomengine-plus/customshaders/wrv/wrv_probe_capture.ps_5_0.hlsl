@@ -1,17 +1,19 @@
-// wrv_probe_capture.ps_5_0.hlsl - WRV M3.22 reflection probe capture.
+// wrv_probe_capture.ps_5_0.hlsl - WRV reflection probe direct lit + depth capture.
 //
-// WrvProbeShadowGS / WrvProbeCameraGS rasterize one face of the target probe per instance, with the clip position built
-// from the face basis so hardware clipping removes everything behind the face and everything outside its frustum. This
-// shader keeps the nearest surface per texel: it measures the radial distance from the probe centre, drops anything past
-// the capture range and folds the distance and the triangle's oriented normal into one word, which InterlockedMin stores.
-// The bound RTV has RenderTargetWriteMask 0 and only exists so D3D11 never rasterizes into a null render target.
+// WrvProbeShadowGS / WrvProbeCameraGS / WrvProbeCameraUvGS rasterize one face of the target probe per instance into the
+// matching array slice of the RGBA16F colour cube and D24_UNORM_S8_UINT depth cube. Each pixel outputs direct sun +
+// hemisphere lit colour (sampling the draw's t0/s0 albedo when TEXCOORD0 is present, else a neutral surface albedo) and
+// records the nearest surface's radial distance and normal into g_wrv_probe via InterlockedMin so the depth/normal cube
+// stays synchronized with the colour cube.
 //
-// Inputs: the GS attributes (face, world position, normal), u0 the target probe's six faces, b9 WrvProbe (range, resolution
-// and the target probe the GS/PS write to).
-//
-// The b9 block is declared by wrv_reflection_probe.hlsli.
+// Inputs: the GS attributes (face, world position, normal, uv, has_uv), t0/s0 the draw's albedo texture and sampler,
+// u1 the target probe's six R32_UINT faces, b9 WrvProbe (range, resolution, target), b11 WrvClipmap (sun dir/color).
 
+#include "wrv_common.hlsli"
 #include "wrv_reflection_probe.hlsli"
+
+Texture2D<float4> g_albedo : register(t0);
+SamplerState g_albedo_sampler : register(s0);
 
 // The UAV sits at u1: a pixel shader's u0 shares the register namespace with its render-target output.
 RWTexture2DArray<uint> g_wrv_probe : register(u1);
@@ -22,23 +24,43 @@ struct WrvProbeOutput
   nointerpolation uint face : TEXCOORD0;
   float3 world : TEXCOORD1;
   float3 normal : TEXCOORD2;
+  float2 uv : TEXCOORD3;
+  nointerpolation float has_uv : TEXCOORD4;
+  uint rt_index : SV_RenderTargetArrayIndex;
 };
 
-void main(WrvProbeOutput input, out float4 dummy : SV_Target0)
+float4 main(WrvProbeOutput input) : SV_Target0
 {
-  dummy = float4(0.0, 0.0, 0.0, 0.0);
-
   const uint resolution = (uint)round(wrv_probe_params.y);
   const float range = wrv_probe_params.x;
   const int2 pixel = (int2)floor(input.position.xy);
   if (resolution == 0u || pixel.x < 0 || pixel.y < 0 || pixel.x >= (int)resolution || pixel.y >= (int)resolution) {
-    return;
+    discard;
   }
-  if (input.face >= kWrvProbeFaceCount) return;
+  if (input.face >= kWrvProbeFaceCount) discard;
 
   const float4 centre = wrv_probe_params.z >= 0.5 ? wrv_probe_back_centre : wrv_probe_front_centre;
   const float distance = length(input.world - centre.xyz);
   if (!(distance <= range)) discard;
 
-  InterlockedMin(g_wrv_probe[uint3((uint2)pixel, input.face)], WrvProbePack(distance, range, input.normal));
+  const float2 uv_dx = ddx(input.uv);
+  const float2 uv_dy = ddy(input.uv);
+  float3 albedo = float3(0.45, 0.45, 0.45);
+  if (input.has_uv > 0.5) {
+    const float4 tex = g_albedo.SampleGrad(g_albedo_sampler, input.uv, uv_dx, uv_dy);
+    if (tex.a < 0.33) discard;
+    albedo = all(isfinite(tex.rgb)) ? max(tex.rgb, 0.0) : albedo;
+  }
+
+  const float3 normal = normalize(input.normal);
+  const float sun_len_sq = dot(wrv_sun_dir.xyz, wrv_sun_dir.xyz);
+  const float ndl = sun_len_sq > 1e-6 ? saturate(dot(normal, wrv_sun_dir.xyz * rsqrt(sun_len_sq))) : 0.0;
+  const float3 sun_color = all(isfinite(wrv_sun_color.rgb)) ? max(wrv_sun_color.rgb, 0.0) : float3(0.0, 0.0, 0.0);
+  const float3 sky_ground = float3(0.08, 0.07, 0.06);
+  const float3 sky_zenith = float3(0.32, 0.38, 0.48);
+  const float3 hemi = lerp(sky_ground, sky_zenith, normal.y * 0.5 + 0.5);
+  const float3 lit = max(albedo * (sun_color * ndl + hemi), 0.0);
+
+  InterlockedMin(g_wrv_probe[uint3((uint2)pixel, input.face)], WrvProbePack(distance, range, normal));
+  return float4(lit, 1.0);
 }
