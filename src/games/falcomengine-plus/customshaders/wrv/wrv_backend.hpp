@@ -89,7 +89,7 @@ inline constexpr size_t kMaxCapturedEpochEntries = 8192u;
 inline constexpr size_t kMaxFoliagePairEntries = 8192u;
 // M3.22 reflection probe fill: fixed per-frame triangle and indirect caps (the probe has no Custom tier to tune them) and
 // the frame cap that ends a fill the capture can never make quiet.
-inline constexpr uint64_t kProbeTrianglesPerFrame = 1000000u;
+inline constexpr uint64_t kProbeTrianglesPerFrame = 100000u;
 inline constexpr uint32_t kProbeIndirectPerFrame = 16u;
 inline constexpr uint64_t kProbeFillMaxFrames = 90u;
 inline constexpr uint64_t kRemoteProbeFillMaxFrames = 6u;
@@ -3348,7 +3348,7 @@ struct WrvIaBuffers {
 };
 
 inline uint64_t ComputeStaticKey(ID3D11DeviceContext* context, const internal::DrawCall& call, const WrvIaBuffers& ia,
-                                 uint32_t vs_hash, uint32_t source_tag) {
+                                 uint32_t vs_hash, uint32_t source_tag, bool include_cb1 = true) {
   uint64_t key = 0x517CC1B727220A95ull;
   key = falcom_extended_shadows::MixKey64(key, static_cast<uint64_t>(source_tag));
   key = falcom_extended_shadows::MixKey64(key, vs_hash);
@@ -3376,20 +3376,22 @@ inline uint64_t ComputeStaticKey(ID3D11DeviceContext* context, const internal::D
       key, (static_cast<uint64_t>(call.vertex_offset) << 32u) | call.instance_count);
   key = falcom_extended_shadows::MixKey64(key, call.first_instance);
 
-  // b1 instance constants are part of the draw identity, exactly like ComputeStaticDirectBaseKey.
-  ID3D11Buffer* cb1 = nullptr;
-  UINT cb1_first = 0u;
-  UINT cb1_count = 0u;
-  ID3D11DeviceContext1* context1 = nullptr;
-  if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&context1)))) {
-    context1->VSGetConstantBuffers1(1u, 1u, &cb1, &cb1_first, &cb1_count);
-    context1->Release();
-  } else {
-    context->VSGetConstantBuffers(1u, 1u, &cb1);
+  if (include_cb1) {
+    // b1 instance constants are part of the draw identity, exactly like ComputeStaticDirectBaseKey.
+    ID3D11Buffer* cb1 = nullptr;
+    UINT cb1_first = 0u;
+    UINT cb1_count = 0u;
+    ID3D11DeviceContext1* context1 = nullptr;
+    if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&context1)))) {
+      context1->VSGetConstantBuffers1(1u, 1u, &cb1, &cb1_first, &cb1_count);
+      context1->Release();
+    } else {
+      context->VSGetConstantBuffers(1u, 1u, &cb1);
+    }
+    key = falcom_extended_shadows::MixKey64(key, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cb1)));
+    key = falcom_extended_shadows::MixKey64(key, (static_cast<uint64_t>(cb1_first) << 32u) | cb1_count);
+    if (cb1 != nullptr) cb1->Release();
   }
-  key = falcom_extended_shadows::MixKey64(key, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cb1)));
-  key = falcom_extended_shadows::MixKey64(key, (static_cast<uint64_t>(cb1_first) << 32u) | cb1_count);
-  if (cb1 != nullptr) cb1->Release();
   return key;
 }
 
@@ -6408,7 +6410,7 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   if (!(call.indirect == false || call.indirect_draw_count == 1u)) return;
 
   const uint32_t source_tag = shadow ? 0u : 1u;
-  const uint64_t key = ComputeStaticKey(context, call, ia, vertex.hash, source_tag);
+  const uint64_t key = ComputeStaticKey(context, call, ia, vertex.hash, source_tag, /*include_cb1=*/!shadow);
   const uint32_t target_generation = state.probe_fill_active ? state.probe_back_generation : state.probe_front_generation;
   auto& captured_map = ((state.probe_fill_active && state.probe_fill_is_remote)
                             ? state.probe_remote_captured_generation
@@ -7083,7 +7085,7 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
     ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, voxelize_draw);
   }
   PassEnd(context, voxelize_row);
-  if (!call.indirect && falcom_capture::CurrentFrameDemand().need_static_cache
+  if (!shadow && !call.indirect && falcom_capture::CurrentFrameDemand().need_static_cache
       && state.static_cache_frame_captures < 4u) {
     const int32_t uv_slot =
         (!shadow && vertex.texcoord0_reg >= 1 && vertex.texcoord0_reg <= 6) ? (vertex.texcoord0_reg - 1) : -1;
