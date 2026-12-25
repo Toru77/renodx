@@ -28,7 +28,7 @@ RWByteAddressBuffer g_calib_accum : register(u0);
 SamplerState g_linear_sampler : register(s0);
 
 static const float kWrvCalibScale = 256.0;
-static const float kWrvCalibMaxSample = 16.0;
+static const float kWrvCalibMaxSample = 1.5;
 static const float kWrvCalibCeilingNormalY = -0.4;
 
 cbuffer cb_scene : register(b0)
@@ -67,8 +67,8 @@ void main(uint3 tid : SV_DispatchThreadID, uint group_index : SV_GroupIndex)
     const uint word = g_probe_depth.Load(int4((int2)tid.xy, (int)tid.z, 0));
     if (word != kWrvProbeEmpty) {
       const float4 stored = g_probe_colour.Load(int4((int2)tid.xy, (int)tid.z, 0));
-      // Only sample raw direct-lit texels (capture writes 0.25 or 0.50); carried-over screen-lit texels have a > 0.65.
-      if (stored.a > 0.0 && stored.a <= 0.60) {
+      // Only sample textured direct-lit texels (capture writes 0.50); skip untextured shadow-only 0.25 and screen-lit > 0.65.
+      if (stored.a >= 0.45 && stored.a <= 0.60) {
         const float range = wrv_probe_params.x;
         const float distance = WrvProbeDistance(word, range);
         const float3 direction = WrvProbeDirectionFromTexel(tid.z, tid.xy, resolution);

@@ -89,8 +89,9 @@ inline constexpr size_t kMaxCapturedEpochEntries = 8192u;
 inline constexpr size_t kMaxFoliagePairEntries = 8192u;
 // M3.22 reflection probe fill: fixed per-frame triangle and indirect caps (the probe has no Custom tier to tune them) and
 // the frame cap that ends a fill the capture can never make quiet.
-inline constexpr uint64_t kProbeTrianglesPerFrame = 65000u;
-inline constexpr uint32_t kProbeIndirectPerFrame = 8u;
+inline constexpr uint64_t kProbeTrianglesPerFrame = 200000u;
+inline constexpr uint64_t kProbeShadowTrianglesPerFrame = 100000u;
+inline constexpr uint32_t kProbeIndirectPerFrame = 128u;
 inline constexpr uint64_t kProbeFillMaxFrames = 90u;
 inline constexpr uint64_t kRemoteProbeFillMaxFrames = 6u;
 // M3.24a: a 1024-texel probe face has 11 mip levels, so the per-level colour views are sized for the largest probe.
@@ -507,6 +508,7 @@ struct WrvBackendState {
   uint32_t probe_frame_deferred = 0u;
   uint32_t probe_frame_indirect = 0u;
   uint64_t probe_frame_triangles = 0u;
+  uint64_t probe_frame_shadow_triangles = 0u;
   uint64_t probe_total_captures = 0u;
   uint32_t probe_frame_cap_shadow = 0u;
   uint32_t probe_frame_cap_camera = 0u;
@@ -6485,6 +6487,10 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
     state.probe_frame_deferred += 1u;
     return;
   }
+  if (!call.indirect && shadow && state.probe_frame_shadow_triangles >= kProbeShadowTrianglesPerFrame) {
+    state.probe_frame_deferred += 1u;
+    return;
+  }
   // One oversized single draw per frame, exactly like the voxelizer's wave, so one huge mesh cannot starve the fill.
   if (!call.indirect && state.probe_frame_triangles + triangles > kProbeTrianglesPerFrame
       && state.probe_frame_captures != 0u)
@@ -6588,6 +6594,10 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   }
   falcom_capture::RecordStaticReplay(falcom_capture::ReplayConsumer::WRV_PROBE);
   state.probe_frame_triangles = std::min(state.probe_frame_triangles + triangles, kProbeTrianglesPerFrame);
+  if (shadow) {
+    state.probe_frame_shadow_triangles =
+        std::min(state.probe_frame_shadow_triangles + triangles, kProbeShadowTrianglesPerFrame);
+  }
   if (call.indirect) state.probe_frame_indirect += 1u;
 }
 
@@ -6917,6 +6927,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
       state.probe_frame_deferred = 0u;
       state.probe_frame_indirect = 0u;
       state.probe_frame_triangles = 0u;
+      state.probe_frame_shadow_triangles = 0u;
       state.probe_frame_cap_shadow = 0u;
       state.probe_frame_cap_camera = 0u;
       state.probe_frame_cap_indirect = 0u;
@@ -6988,7 +6999,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
           ? (state.frame_index - state.probe_fill_start_frame)
           : 0u;
       if (state.probe_fill_active && falcom_capture::CurrentFrameDemand().need_static_cache
-          && fill_frames_post >= 1u && prev_deferred == 0u && prev_raw_tris < 35000u
+          && fill_frames_post >= 1u && prev_deferred == 0u && prev_raw_tris < 80000u
           && state.static_cache_last_probe_replay_frame != state.frame_index
           && state.probe_colour_rtv[1] != nullptr && state.probe_dsv[1] != nullptr
           && state.probe_depth_state != nullptr && state.probe_blend_state != nullptr
