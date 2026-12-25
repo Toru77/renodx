@@ -15,6 +15,7 @@ namespace falcom_capture {
 
 inline constexpr uint32_t kMaxCombinedStaticReplaysPerFrame = 48u;
 inline constexpr uint32_t kMinConsumerStaticReplaysPerFrame = 12u;
+inline constexpr uint32_t kProbeBurstOtherFloorPerFrame = 8u;
 
 inline constexpr uint32_t kUnculledIndirectPerFrame = 8u;
 inline constexpr uint32_t kUnculledInstancesPerDraw = 256u;
@@ -41,6 +42,7 @@ using ResolveUnculledFn = bool (*)(ID3D11Buffer* indirect_args, ID3D11ShaderReso
 namespace internal {
 
 inline std::atomic<uint64_t> g_budget_frame_epoch{0u};
+inline std::atomic<bool> g_probe_burst_active{false};
 inline SharedFrameBudget g_frame_budget = {};
 inline ResolveUnculledFn g_unculled_resolver = nullptr;
 
@@ -63,10 +65,18 @@ inline void AdvanceBudgetFrame() {
   internal::g_budget_frame_epoch.fetch_add(1u, std::memory_order_relaxed);
 }
 
+inline void SetProbeBurstActive(bool active) {
+  internal::g_probe_burst_active.store(active, std::memory_order_relaxed);
+}
+
 inline bool CanAdmitStaticReplay(ReplayConsumer consumer) {
   internal::EnsureBudgetCurrentFrame();
   const auto index = static_cast<size_t>(consumer);
   if (index >= internal::g_frame_budget.consumer_static_replays.size()) return false;
+  if (internal::g_probe_burst_active.load(std::memory_order_relaxed)) {
+    if (consumer == ReplayConsumer::WRV_PROBE) return true;
+    return internal::g_frame_budget.consumer_static_replays[index] < kProbeBurstOtherFloorPerFrame;
+  }
   if (internal::g_frame_budget.consumer_static_replays[index] < kMinConsumerStaticReplaysPerFrame) return true;
   return internal::g_frame_budget.total_static_replays < kMaxCombinedStaticReplaysPerFrame;
 }

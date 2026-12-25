@@ -2467,6 +2467,7 @@ inline void ObserveDraw(falcom_capture::ObservedDraw* observed, const DrawCall& 
       ID3D11ShaderResourceView* saved_vs_t15 = nullptr;
       const bool is_indirect_draw = (call.kind == DrawKind::INDIRECT || call.kind == DrawKind::INDEXED_INDIRECT);
       if (!is_dynamic_target && is_indirect_draw && call.arguments != nullptr
+          && falcom_capture::CurrentFrameDemand().AnyNeedsUnculled()
           && falcom_capture::CanUseUnculledIndirect()) {
         uint32_t unculled_instances = 0u;
         if (falcom_capture::TryResolveUnculledForDraw(call.arguments, &unculled_srv, &unculled_instances)) {
@@ -3649,7 +3650,18 @@ inline void OnPresent(
   const bool want_cube = g_cube_supported && g_cube_enabled >= 0.5f;
   const bool want_gpu_timing = g_cube_gpu_timing_enabled >= 0.5f;
   const bool want_active = want_diagnostics || want_cube || want_gpu_timing;
-  const bool ext_static_fill_active = want_cube && g_cube.created && g_cube.visible_slot_mask != 0u;
+  bool has_pending_static_slot = false;
+  if (want_cube && g_cube.created && g_cube.visible_slot_mask != 0u) {
+    for (uint64_t remaining = g_cube.visible_slot_mask; remaining != 0u; remaining &= remaining - 1u) {
+      const CubeSlot& cube_slot = g_cube.slots[std::countr_zero(remaining)];
+      if (cube_slot.static_draws_captured == 0u || cube_slot.gbuffer_refresh_pending) {
+        has_pending_static_slot = true;
+        break;
+      }
+    }
+  }
+  const bool ext_static_fill_active = want_cube && g_cube.created
+      && (g_cube.frame.static_budget_deferred > 0u || has_pending_static_slot);
   falcom_capture::PublishExtShadowsDemand(want_cube, ext_static_fill_active);
   if (!was_active && !want_active) return;
   if (queue == nullptr) return;

@@ -6396,8 +6396,8 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   const auto captured = state.probe_captured_generation.find(key);
   if (captured != state.probe_captured_generation.end() && captured->second == target_generation) return;
 
-  const uint32_t draw_cap = std::min(static_cast<uint32_t>(std::clamp(std::lround(
-      std::isfinite(g_refl_probe_budget) ? g_refl_probe_budget : 128.f), 8L, 512L)), 48u);
+  const uint32_t draw_cap = static_cast<uint32_t>(std::clamp(std::lround(
+      std::isfinite(g_refl_probe_budget) ? g_refl_probe_budget : 128.f), 8L, 512L));
   const uint64_t triangles = StaticDrawTriangles(context, call);
   if (state.probe_frame_captures >= draw_cap
       || !falcom_capture::CanAdmitStaticReplay(falcom_capture::ReplayConsumer::WRV_PROBE)) {
@@ -7254,14 +7254,14 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
               const float rz = remote_pos[2] - state.extra_probe_centres[ridx][2];
               far_from_remote = (rx * rx + ry * ry + rz * rz) > 16.f;
             }
-            if (far_from_front && far_from_remote && !state.probe_fill_active) {
+            if (far_from_front && far_from_remote && !state.probe_fill_is_remote) {
               state.probe_remote_pending_centre = remote_pos;
               state.probe_remote_pending = true;
             }
           }
         }
       }
-      if (!state.probe_fill_active) {
+      if (!state.probe_fill_is_remote) {
         const UINT zero_uint[4] = {0u, 0u, 0u, 0u};
         context->ClearUnorderedAccessViewUint(state.probe_remote_accum_uav, zero_uint);
         context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_remote_accum_uav, nullptr);
@@ -9166,11 +9166,13 @@ inline void ObserveWrvDraw(falcom_capture::ObservedDraw* observed, const interna
     const bool need_refl_probe = ReflectionsActive() && g_refl_probe >= 0.5f
         && (reflective_visible || !state.probe_front_valid || state.probe_fill_active);
     const bool need_static_cache = (need_voxels || need_refl_probe) && g_wrv_static_mesh_cache >= 0.5f;
+    const bool unculled_enabled = g_wrv_unculled_instance_capture >= 0.5f;
     const bool need_unculled = ((need_refl_probe && state.probe_fill_active)
                                 || (need_voxels && state.recapture_wave_active && state.recapture_burst))
-        && g_wrv_unculled_instance_capture >= 0.5f;
+        && unculled_enabled;
     falcom_capture::PublishWrvDemand(need_voxels, need_refl_probe, need_static_cache, need_unculled,
-                                     reflective_visible);
+                                     reflective_visible, unculled_enabled);
+    falcom_capture::SetProbeBurstActive(need_refl_probe && state.probe_fill_active);
     ClearFrameOctantMask(context);
     if (need_voxels) {
       UpdateClipmapOrigins(context, render.camera_pos);
@@ -9183,9 +9185,10 @@ inline void ObserveWrvDraw(falcom_capture::ObservedDraw* observed, const interna
     // Re-publish unculled demand after UpdateReflectionProbe in case a new probe fill just started this frame.
     const bool need_unculled_post = ((need_refl_probe && state.probe_fill_active)
                                      || (need_voxels && state.recapture_wave_active && state.recapture_burst))
-        && g_wrv_unculled_instance_capture >= 0.5f;
+        && unculled_enabled;
     falcom_capture::PublishWrvDemand(need_voxels, need_refl_probe, need_static_cache, need_unculled_post,
-                                     reflective_visible);
+                                     reflective_visible, unculled_enabled);
+    falcom_capture::SetProbeBurstActive(need_refl_probe && state.probe_fill_active);
   }
   if (render.depth_w != 0u && render.depth_h != 0u
       && (state.screen_w != render.depth_w || state.screen_h != render.depth_h || state.radiance_tex == nullptr)) {

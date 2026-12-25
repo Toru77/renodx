@@ -263,9 +263,11 @@ struct RenderState {
   uint32_t shadow_dsv_array_size = 0u;
   uint32_t shadow_tex_array_size = 0u;
 
-  StagingSlot cb_staging = {};
+  static constexpr uint32_t CB_STAGING_SLOTS = 4u;
+  std::array<StagingSlot, CB_STAGING_SLOTS> cb_staging = {};
+  std::array<uint32_t, CB_STAGING_SLOTS> cb_first_constant = {};
+  uint32_t cb_staging_write_index = 0u;
   StagingSlot lamps_staging = {};
-  uint32_t cb_first_constant = 0u;
   uint64_t cb_copy_frame = std::numeric_limits<uint64_t>::max();
   uint64_t lamps_copy_frame = std::numeric_limits<uint64_t>::max();
 };
@@ -561,7 +563,8 @@ inline void ObserveLightingDraw(ID3D11DeviceContext* context, uint32_t ps_hash, 
     } else {
       context->PSGetConstantBuffers(falcom_world::contract::kSceneCbSlot, 1u, &cb);
     }
-    if (cb != nullptr && !g_render.cb_staging.pending) {
+    StagingSlot& write_slot = g_render.cb_staging[g_render.cb_staging_write_index];
+    if (cb != nullptr && !write_slot.pending) {
       D3D11_BUFFER_DESC desc = {};
       cb->GetDesc(&desc);
       const uint32_t offset = first_constant * 16u;
@@ -570,13 +573,14 @@ inline void ObserveLightingDraw(ID3D11DeviceContext* context, uint32_t ps_hash, 
           : 0u;
       ID3D11Device* device = nullptr;
       context->GetDevice(&device);
-      if (bytes != 0u && EnsureStaging(device, &g_render.cb_staging, bytes)) {
+      if (bytes != 0u && EnsureStaging(device, &write_slot, bytes)) {
         const D3D11_BOX box = {.left = offset, .top = 0u, .front = 0u,
                                .right = offset + bytes, .bottom = 1u, .back = 1u};
-        context->CopySubresourceRegion(g_render.cb_staging.buffer, 0u, 0u, 0u, 0u, cb, 0u, &box);
-        g_render.cb_staging.pending = true;
-        g_render.cb_staging.waiting_presents = 0u;
-        g_render.cb_first_constant = first_constant;
+        context->CopySubresourceRegion(write_slot.buffer, 0u, 0u, 0u, 0u, cb, 0u, &box);
+        write_slot.pending = true;
+        write_slot.waiting_presents = 0u;
+        g_render.cb_first_constant[g_render.cb_staging_write_index] = first_constant;
+        g_render.cb_staging_write_index = (g_render.cb_staging_write_index + 1u) % RenderState::CB_STAGING_SLOTS;
         g_render.cb_copy_frame = g_render.frame;
       }
       if (device != nullptr) device->Release();
@@ -663,69 +667,72 @@ inline void ReadAdapterDescription(reshade::api::device* device) {
 }
 
 inline void PollConstantBufferReadback(ID3D11DeviceContext* context) {
-  StagingSlot& slot = g_render.cb_staging;
-  if (!slot.pending) return;
-  D3D11_MAPPED_SUBRESOURCE mapped = {};
-  const HRESULT result = context->Map(slot.buffer, 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-  if (result == S_OK) {
-    const auto* data = static_cast<const float*>(mapped.pData);
-    const uint32_t first = g_render.cb_first_constant * 4u;
-    const uint32_t available = slot.bytes / static_cast<uint32_t>(sizeof(float));
-    // Indexes below are absolute cb_scene float indexes; the staged range starts at first_constant.
-    const auto read = [data, first, available](uint32_t index, uint32_t count) -> const float* {
-      return (data != nullptr && index >= first && index - first + count <= available) ? data + (index - first)
-                                                                                       : nullptr;
-    };
-    if (const float* projection = read(32u, 12u); projection != nullptr) {
-      // Reversed-Z inverts the depth mapping, not the projection's xy block.
-      g_render.depth_inverted = std::abs(projection[10u]) < 0.5f;
-    }
-    if (const float* view_projection = read(64u, 16u); view_projection != nullptr) {
-      std::memcpy(g_render.view_proj, view_projection, sizeof(g_render.view_proj));
-      g_render.view_proj_valid = true;
-    }
-    if (const float* view_inverse = read(16u, 12u); view_inverse != nullptr) {
-      // viewInv_g columns 0..2: their .w is the camera position, their .z the view axis pointing behind it.
-      g_render.camera_pos[0] = view_inverse[3u];
-      g_render.camera_pos[1] = view_inverse[7u];
-      g_render.camera_pos[2] = view_inverse[11u];
-      g_render.camera_back[0] = view_inverse[2u];
-      g_render.camera_back[1] = view_inverse[6u];
-      g_render.camera_back[2] = view_inverse[10u];
-      g_render.camera_valid = true;
-    }
-    // lightDirection_g points from the light to the scene, so the sun sits opposite it.
-    // It is zero when there is no sun this frame, which must not produce an octant.
-    if (const float* light = read(104u, 3u); light != nullptr) {
-      const float sun_x = -light[0u];
-      const float sun_y = -light[1u];
-      const float sun_z = -light[2u];
-      g_render.sun_azimuth_mask =
-          (std::abs(sun_x) + std::abs(sun_z) > 1e-6f) ? AzimuthOctantBit(sun_x, sun_z) : 0u;
-      const float length = std::sqrt(sun_x * sun_x + sun_y * sun_y + sun_z * sun_z);
-      if (length > 1e-6f) {
-        g_render.sun_dir[0] = sun_x / length;
-        g_render.sun_dir[1] = sun_y / length;
-        g_render.sun_dir[2] = sun_z / length;
+  for (uint32_t step = 0u; step < RenderState::CB_STAGING_SLOTS; ++step) {
+    const uint32_t index = (g_render.cb_staging_write_index + step) % RenderState::CB_STAGING_SLOTS;
+    StagingSlot& slot = g_render.cb_staging[index];
+    if (!slot.pending) continue;
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    const HRESULT result = context->Map(slot.buffer, 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+    if (result == S_OK) {
+      const auto* data = static_cast<const float*>(mapped.pData);
+      const uint32_t first = g_render.cb_first_constant[index] * 4u;
+      const uint32_t available = slot.bytes / static_cast<uint32_t>(sizeof(float));
+      // Indexes below are absolute cb_scene float indexes; the staged range starts at first_constant.
+      const auto read = [data, first, available](uint32_t offset, uint32_t count) -> const float* {
+        return (data != nullptr && offset >= first && offset - first + count <= available) ? data + (offset - first)
+                                                                                           : nullptr;
+      };
+      if (const float* projection = read(32u, 12u); projection != nullptr) {
+        // Reversed-Z inverts the depth mapping, not the projection's xy block.
+        g_render.depth_inverted = std::abs(projection[10u]) < 0.5f;
       }
-    }
-    if (const float* light_color = read(100u, 3u); light_color != nullptr) {
-      g_render.sun_color[0] = light_color[0];
-      g_render.sun_color[1] = light_color[1];
-      g_render.sun_color[2] = light_color[2];
-    }
-    if (const float* scaling = read(196u, 2u); scaling != nullptr) {
-      g_render.resolution_scaling[0] = scaling[0u];
-      g_render.resolution_scaling[1] = scaling[1u];
-    }
-    context->Unmap(slot.buffer, 0u);
-    slot.pending = false;
-    slot.waiting_presents = 0u;
-  } else if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
-    slot.waiting_presents += 1u;
-    if (slot.waiting_presents > 8u) {
+      if (const float* view_projection = read(64u, 16u); view_projection != nullptr) {
+        std::memcpy(g_render.view_proj, view_projection, sizeof(g_render.view_proj));
+        g_render.view_proj_valid = true;
+      }
+      if (const float* view_inverse = read(16u, 12u); view_inverse != nullptr) {
+        // viewInv_g columns 0..2: their .w is the camera position, their .z the view axis pointing behind it.
+        g_render.camera_pos[0] = view_inverse[3u];
+        g_render.camera_pos[1] = view_inverse[7u];
+        g_render.camera_pos[2] = view_inverse[11u];
+        g_render.camera_back[0] = view_inverse[2u];
+        g_render.camera_back[1] = view_inverse[6u];
+        g_render.camera_back[2] = view_inverse[10u];
+        g_render.camera_valid = true;
+      }
+      // lightDirection_g points from the light to the scene, so the sun sits opposite it.
+      // It is zero when there is no sun this frame, which must not produce an octant.
+      if (const float* light = read(104u, 3u); light != nullptr) {
+        const float sun_x = -light[0u];
+        const float sun_y = -light[1u];
+        const float sun_z = -light[2u];
+        g_render.sun_azimuth_mask =
+            (std::abs(sun_x) + std::abs(sun_z) > 1e-6f) ? AzimuthOctantBit(sun_x, sun_z) : 0u;
+        const float length = std::sqrt(sun_x * sun_x + sun_y * sun_y + sun_z * sun_z);
+        if (length > 1e-6f) {
+          g_render.sun_dir[0] = sun_x / length;
+          g_render.sun_dir[1] = sun_y / length;
+          g_render.sun_dir[2] = sun_z / length;
+        }
+      }
+      if (const float* light_color = read(100u, 3u); light_color != nullptr) {
+        g_render.sun_color[0] = light_color[0];
+        g_render.sun_color[1] = light_color[1];
+        g_render.sun_color[2] = light_color[2];
+      }
+      if (const float* scaling = read(196u, 2u); scaling != nullptr) {
+        g_render.resolution_scaling[0] = scaling[0u];
+        g_render.resolution_scaling[1] = scaling[1u];
+      }
+      context->Unmap(slot.buffer, 0u);
       slot.pending = false;
       slot.waiting_presents = 0u;
+    } else if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+      slot.waiting_presents += 1u;
+      if (slot.waiting_presents > 8u) {
+        slot.pending = false;
+        slot.waiting_presents = 0u;
+      }
     }
   }
 }
@@ -1713,10 +1720,15 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     if (sample.slot.buffer != nullptr) sample.slot.buffer->Release();
     sample = {};
   }
-  for (auto* slot : {&internal::g_render.cb_staging, &internal::g_render.lamps_staging}) {
-    if (slot->buffer != nullptr) slot->buffer->Release();
-    *slot = {};
+  for (auto& slot : internal::g_render.cb_staging) {
+    if (slot.buffer != nullptr) slot.buffer->Release();
+    slot = {};
   }
+  internal::g_render.cb_first_constant = {};
+  internal::g_render.cb_staging_write_index = 0u;
+  internal::g_render.cb_copy_frame = std::numeric_limits<uint64_t>::max();
+  if (internal::g_render.lamps_staging.buffer != nullptr) internal::g_render.lamps_staging.buffer->Release();
+  internal::g_render.lamps_staging = {};
   internal::g_render.frame_timing_open = false;
   internal::g_render.shadow_octant_mask = 0u;
   internal::g_render.shadow_octant_frame = 0u;
