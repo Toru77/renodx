@@ -228,7 +228,7 @@ bool WrvProbeColourAt(float3 hit, Texture2DArray<uint> depth, Texture2DArray<flo
     if (abs(hit_distance - WrvProbeDistance(word, range)) > WrvProbeThickness(hit_distance, incidence)) continue;
     sum += stored.rgb * bilinear;
     weight_sum += bilinear * stored.a;
-    coverage_sum += bilinear * saturate(stored.a * 2.0);
+    coverage_sum += bilinear * saturate(stored.a);
   }
   if (weight_sum <= 0.0) return false;
   value = sum / weight_sum;
