@@ -3851,6 +3851,9 @@ class FrameReplayer {
   }
 
   void PreScanWrvCommands() {
+    wrv_has_lighting_ = false;
+    wrv_lighting_draw_index_ = 0u;
+    wrv_view_proj_valid_ = false;
     size_t offset = 0u;
     while (offset + sizeof(CommandHeader) <= commands_data_.size()) {
       CommandHeader hdr = {};

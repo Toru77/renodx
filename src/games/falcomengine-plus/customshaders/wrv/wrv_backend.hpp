@@ -9238,7 +9238,11 @@ inline void ObserveWrvDraw(falcom_capture::ObservedDraw* observed, const interna
     state.frame_foliage_skipped_shadow = 0u;
     // M3.4: the water trace's verdict is per frame, so a frame without a water SSR draw cannot report the last one.
     state.prev_water_refl_active = state.water_refl_active;
-    state.prev_forward_refl_draws = g_forward.glass_draw_count + g_forward.draw_count;
+    const bool forward_prev_current = (g_forward.stats_frame == frame)
+        || (frame > 0u && g_forward.stats_frame == frame - 1u);
+    state.prev_forward_refl_draws = forward_prev_current
+        ? (g_forward.glass_exports + g_forward.opaque_exports + g_forward.glass_draw_count + g_forward.draw_count)
+        : 0u;
     state.water_refl_active = false;
     state.water_refl_bound = false;
     state.water_temporal_history_valid = false;
