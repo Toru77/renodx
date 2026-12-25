@@ -8855,10 +8855,6 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.forward_glass_reason = g_forward.glass_reason;
   g_runtime_stats.forward_glass_flush_source = g_forward.glass_flush_source;
   g_runtime_stats.forward_glass_flush_ps = g_forward.glass_flush_ps;
-  g_runtime_stats.forward_glass_diag_r0_luma = g_forward.glass_diag_r0_luma;
-  g_runtime_stats.forward_glass_diag_r1_luma = g_forward.glass_diag_r1_luma;
-  g_runtime_stats.forward_glass_diag_frr_luma = g_forward.glass_diag_frr_luma;
-  g_runtime_stats.forward_glass_diag_delta_max = g_forward.glass_diag_delta_max;
   {
     auto& registry = falcom_world::contract::Registry();
     std::shared_lock registry_lock(registry.mutex);

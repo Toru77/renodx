@@ -1360,10 +1360,6 @@ inline void PublishSnapshot() {
     census.wrv_forward_glass_reason = g_runtime_stats.forward_glass_reason;
     census.wrv_forward_glass_flush_source = g_runtime_stats.forward_glass_flush_source;
     census.wrv_forward_glass_flush_ps = g_runtime_stats.forward_glass_flush_ps;
-    census.wrv_forward_glass_diag_r0_luma = g_runtime_stats.forward_glass_diag_r0_luma;
-    census.wrv_forward_glass_diag_r1_luma = g_runtime_stats.forward_glass_diag_r1_luma;
-    census.wrv_forward_glass_diag_frr_luma = g_runtime_stats.forward_glass_diag_frr_luma;
-    census.wrv_forward_glass_diag_delta_max = g_runtime_stats.forward_glass_diag_delta_max;
     census.wrv_forward_create_calls = g_runtime_stats.forward_create_calls;
     census.wrv_foliage_exclusion = g_runtime_stats.foliage_exclusion;
     census.wrv_foliage_pairs = g_runtime_stats.foliage_pairs;
@@ -2063,8 +2059,7 @@ inline void CopyReportToClipboard(const char* game) {
     }
     text += std::format("[wrv_forward]\n  mode={} glass_exports={} opaque_exports={} glass_traced={} "
                         "char_replayed={} rtv0_t0={} dyn_vox_draws={} tier2_albedo_hits={} vram_mb={:.2f} patched={}/{} "
-                        "reason={} glass_reason={} cb={} flush={}({:#010X}) "
-                        "diag=r0:{:.4f}/r1:{:.4f}/frr:{:.4f}/dmax:{:.4f}\n",
+                        "reason={} glass_reason={} cb={} flush={}({:#010X})\n",
                         forward_mode, census.wrv_forward_glass_exports, census.wrv_forward_opaque_exports,
                         census.wrv_forward_glass_traced, census.wrv_forward_char_replayed,
                         census.wrv_forward_rtv0_match ? "yes" : "no", census.wrv_forward_dyn_vox_draws,
@@ -2075,9 +2070,7 @@ inline void CopyReportToClipboard(const char* game) {
                         census.wrv_forward_create_calls,
                         census.wrv_forward_glass_flush_source != nullptr ? census.wrv_forward_glass_flush_source
                                                                          : "none",
-                        census.wrv_forward_glass_flush_ps,
-                        census.wrv_forward_glass_diag_r0_luma, census.wrv_forward_glass_diag_r1_luma,
-                        census.wrv_forward_glass_diag_frr_luma, census.wrv_forward_glass_diag_delta_max);
+                        census.wrv_forward_glass_flush_ps);
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"
