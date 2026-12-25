@@ -99,7 +99,7 @@ float4 main(WrvProbeOutput input) : SV_Target0
   const float3 shadow_tint = min(float3(1.0, 1.0, 1.0), shadow_fill);
   const float fill_scale = isfinite(wrv_relight_scale.w) ? max(wrv_relight_scale.w, 0.0) : 1.0;
   const float3 shadow_side_fill = sun_color * shadow_tint * fill_scale;
-  const float3 hemi_fallback = lerp(float3(0.14, 0.13, 0.12), float3(0.36, 0.40, 0.48), normal.y * 0.5 + 0.5);
+  const float3 hemi_fallback = lerp(float3(0.24, 0.22, 0.20), float3(0.36, 0.40, 0.48), normal.y * 0.5 + 0.5);
   const float3 ambient = sh_valid ? max(max(sh_raw, 0.0) + shadow_side_fill, hemi_fallback * 0.75) : hemi_fallback;
 
   const float sun_len_sq = dot(wrv_sun_dir.xyz, wrv_sun_dir.xyz);

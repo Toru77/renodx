@@ -72,17 +72,6 @@ void main(uint3 tid : SV_DispatchThreadID)
   const float depth = g_depth.Load(int3(pixel, 0)).x;
   if ((wrv_pass_flags.y != 0u) ? (depth <= 0.0f) : (depth >= 1.0f)) return;
 
-  // Without mrt0 the character test is skipped, exactly as the world-cache write skips it.
-  if ((wrv_trace_state.w & 1u) != 0u) {
-    uint mrt_w = 0u;
-    uint mrt_h = 0u;
-    g_mrt0.GetDimensions(mrt_w, mrt_h);
-    if (mrt_w != 0u && mrt_h != 0u) {
-      const uint2 mrt_px = min((uint2)(uv * float2(mrt_w, mrt_h)), uint2(mrt_w, mrt_h) - 1u);
-      if (WrvWCacheIsCharacter(g_mrt0.Load(int3(mrt_px, 0)), wrv_pass_flags.z)) return;
-    }
-  }
-
   const float4 world_h = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0), viewProjInv_g);
   const float3 world = world_h.xyz / max(world_h.w, 1e-6);
   const float view_distance = length(camera - position);
@@ -90,17 +79,25 @@ void main(uint3 tid : SV_DispatchThreadID)
                                     max(distance, view_distance) * 0.03);
   if (length(world - position) > match_tolerance) return;
 
+  // Dynamic characters are excluded from g_probe_depth, so floor/wall texels behind them already fail match_tolerance
+  // above. Avoid rejecting static emissive geometry (e.g. glowing crystal pillars) whose mrt0 flags match the Sora
+  // character test.
+
   float3 colour = g_color.SampleLevel(g_linear_sampler, uv, 0.0).rgb;
   colour *= min(1.0, kWrvReflCacheMaxValue / max(max(colour.r, max(colour.g, colour.b)), 1e-6));
   if (!all(isfinite(colour))) return;
+
+  const float2 edge = min(uv, 1.0 - uv);
+  const float frustum_w = smoothstep(0.0, 0.08, min(edge.x, edge.y));
+  if (frustum_w <= 0.0) return;
 
   // A texel seen again blends toward the new colour, as the world-cache entries do; one never seen takes it outright. The
   // stored colour is premultiplied, so the blend happens on the unpremultiplied colour. M3.24d: alpha is a coverage
   // confidence that ramps in over about four frames instead of jumping to 1, so the lookup's division by alpha fades the
   // exact colour in over the coarse mip fill.
   const float4 stored = g_probe_colour.Load(int3((int2)tid.xy, (int)tid.z));
-  const float response = clamp(asfloat(wrv_trace_state.z), 0.05, 1.0);
+  const float response = clamp(asfloat(wrv_trace_state.z), 0.05, 1.0) * frustum_w;
   const float3 blend = stored.a > 0.0 ? lerp(stored.rgb / stored.a, colour, response) : colour;
-  const float alpha = min(stored.a + kWrvProbeColourFadeIn, 1.0);
+  const float alpha = min(stored.a + kWrvProbeColourFadeIn * frustum_w, 1.0);
   g_probe_colour[uint3(tid.xy, tid.z)] = float4(blend * alpha, alpha);
 }

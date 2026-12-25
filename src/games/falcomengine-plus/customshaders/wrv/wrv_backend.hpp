@@ -462,6 +462,8 @@ struct WrvBackendState {
   ID3D11ComputeShader* probe_colour_cs = nullptr;
   ID3D11ComputeShader* probe_colour_gather_cs = nullptr;
   ID3D11ComputeShader* probe_colour_mips_cs = nullptr;
+  ID3D11ComputeShader* probe_calibrate_accum_cs = nullptr;
+  ID3D11ComputeShader* probe_calibrate_apply_cs = nullptr;
   ID3D11ComputeShader* probe_to_cube_cs = nullptr;
   // Global t17 cubemap generated from the active WRV probe colour array + remembered sky.
   ID3D11Texture2D* probe_global_cube_tex = nullptr;
@@ -480,6 +482,7 @@ struct WrvBackendState {
   bool probe_front_valid = false;
   bool probe_fill_active = false;
   bool probe_front_mips_dirty = false;
+  bool probe_front_needs_calibration = false;
   uint64_t probe_fill_start_frame = 0u;
   uint32_t probe_generation = 0u;
   uint32_t probe_front_generation = 0u;
@@ -541,6 +544,9 @@ struct WrvBackendState {
   ID3D11ComputeShader* probe_remote_target_cs = nullptr;
   ID3D11Buffer* probe_remote_accum = nullptr;
   ID3D11UnorderedAccessView* probe_remote_accum_uav = nullptr;
+  ID3D11Buffer* probe_calib_accum = nullptr;
+  ID3D11UnorderedAccessView* probe_calib_accum_uav = nullptr;
+  ID3D11ShaderResourceView* probe_calib_accum_srv = nullptr;
   std::array<ID3D11Buffer*, 2> probe_remote_staging = {};
   std::array<bool, 2> probe_remote_staging_pending = {};
   uint32_t probe_remote_staging_idx = 0u;
@@ -1374,6 +1380,9 @@ inline void ReleaseReflectionProbe(WrvBackendState& state) {
   ReleaseCom(state.probe_floor);
   ReleaseCom(state.probe_remote_accum_uav);
   ReleaseCom(state.probe_remote_accum);
+  ReleaseCom(state.probe_calib_accum_srv);
+  ReleaseCom(state.probe_calib_accum_uav);
+  ReleaseCom(state.probe_calib_accum);
   ReleaseCom(state.probe_remote_staging[0]);
   ReleaseCom(state.probe_remote_staging[1]);
   state.probe_floor_pending = false;
@@ -1403,6 +1412,7 @@ inline void ReleaseReflectionProbe(WrvBackendState& state) {
   state.probe_front_valid = false;
   state.probe_fill_active = false;
   state.probe_front_mips_dirty = false;
+  state.probe_front_needs_calibration = false;
   state.probe_target = 0u;
   state.probe_colour_frame = std::numeric_limits<uint64_t>::max();
   state.probe_captured_generation.clear();
@@ -1633,6 +1643,8 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.probe_colour_cs);
   ReleaseCom(state.probe_colour_gather_cs);
   ReleaseCom(state.probe_colour_mips_cs);
+  ReleaseCom(state.probe_calibrate_accum_cs);
+  ReleaseCom(state.probe_calibrate_apply_cs);
   ReleaseCom(state.probe_to_cube_cs);
   ReleaseCom(state.probe_floor_cs);
   ReleaseCom(state.probe_remote_target_cs);
@@ -2139,6 +2151,16 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
   if (state.probe_colour_mips_cs == nullptr) {
     CreateComputeShader(device, __wrv_probe_colour_mips, &state.probe_colour_mips_cs);
   }
+#if defined(__wrv_probe_calibrate_accum_EMBED_FILE)
+  if (state.probe_calibrate_accum_cs == nullptr) {
+    CreateComputeShader(device, __wrv_probe_calibrate_accum, &state.probe_calibrate_accum_cs);
+  }
+#endif
+#if defined(__wrv_probe_calibrate_apply_EMBED_FILE)
+  if (state.probe_calibrate_apply_cs == nullptr) {
+    CreateComputeShader(device, __wrv_probe_calibrate_apply, &state.probe_calibrate_apply_cs);
+  }
+#endif
   if (state.probe_to_cube_cs == nullptr) {
     CreateComputeShader(device, __wrv_probe_to_cube, &state.probe_to_cube_cs);
   }
@@ -6291,6 +6313,34 @@ inline bool EnsureReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
     };
     result = device->CreateBuffer(&remote_staging_desc, nullptr, &state.probe_remote_staging[slot]);
   }
+  // Direct-lit auto-calibration accumulator (64-byte raw RWByteAddressBuffer, 2 orientation buckets, GPU-only).
+  if (SUCCEEDED(result)) {
+    const D3D11_BUFFER_DESC calib_desc = {
+        .ByteWidth = 64u,
+        .Usage = D3D11_USAGE_DEFAULT,
+        .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+        .MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
+    };
+    result = device->CreateBuffer(&calib_desc, nullptr, &state.probe_calib_accum);
+  }
+  if (SUCCEEDED(result)) {
+    const D3D11_UNORDERED_ACCESS_VIEW_DESC calib_uav_desc = {
+        .Format = DXGI_FORMAT_R32_TYPELESS,
+        .ViewDimension = D3D11_UAV_DIMENSION_BUFFER,
+        .Buffer = {.FirstElement = 0u, .NumElements = 16u, .Flags = D3D11_BUFFER_UAV_FLAG_RAW},
+    };
+    result = device->CreateUnorderedAccessView(state.probe_calib_accum, &calib_uav_desc,
+                                               &state.probe_calib_accum_uav);
+  }
+  if (SUCCEEDED(result)) {
+    const D3D11_SHADER_RESOURCE_VIEW_DESC calib_srv_desc = {
+        .Format = DXGI_FORMAT_R32_TYPELESS,
+        .ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX,
+        .BufferEx = {.FirstElement = 0u, .NumElements = 16u, .Flags = D3D11_BUFFEREX_SRV_FLAG_RAW},
+    };
+    result = device->CreateShaderResourceView(state.probe_calib_accum, &calib_srv_desc,
+                                              &state.probe_calib_accum_srv);
+  }
   if (FAILED(result)) {
     state.probe_reason = std::format("create_failed:hr=0x{:08X}", static_cast<uint32_t>(result));
     g_log_ring.Push(state.frame_index, "wrv", std::format("reflection probe {}", state.probe_reason));
@@ -6301,8 +6351,10 @@ inline bool EnsureReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
     context->ClearUnorderedAccessViewFloat(state.probe_floor_uav, no_colour);
     const UINT zero_uint[4] = {0u, 0u, 0u, 0u};
     context->ClearUnorderedAccessViewUint(state.probe_remote_accum_uav, zero_uint);
+    context->ClearUnorderedAccessViewUint(state.probe_calib_accum_uav, zero_uint);
   }
   state.probe_floor_pending = false;
+  state.probe_front_needs_calibration = false;
   state.probe_remote_staging_pending = {};
   state.probe_remote_staging_idx = 0u;
   state.probe_resolution = resolution;
@@ -6853,6 +6905,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
             state.probe_fill_active = false;
             state.probe_fill_cache_started = false;
             state.probe_front_mips_dirty = false;
+            state.probe_front_needs_calibration = true;
             state.probe_target = 0u;
             state.probe_swaps += 1u;
             state.probe_swap_frame = state.frame_index;
@@ -8885,16 +8938,44 @@ inline void OnProbeColourCapture(reshade::api::command_list* cmd_list, reshade::
   saved_compute.Save(inputs.context);
   BindComputeConstants(inputs.context, inputs.scene_cb);
   UploadPassConstants(inputs.context, inputs.pass);
-  std::array<ID3D11ShaderResourceView*, 4> srvs = {inputs.color, inputs.depth, inputs.mrt0, state.probe_srv[0]};
-  std::array<ID3D11SamplerState*, 1> samplers = {state.linear_sampler};
   ID3D11Buffer* probe_cb = state.probe_cb;
+  std::array<ID3D11SamplerState*, 1> samplers = {state.linear_sampler};
+  const uint32_t probe_groups = CeilDiv(state.probe_resolution, 8u);
+  if (state.probe_front_needs_calibration && state.probe_calibrate_accum_cs != nullptr
+      && state.probe_calibrate_apply_cs != nullptr && state.probe_calib_accum_uav != nullptr
+      && state.probe_calib_accum_srv != nullptr) {
+    const UINT zero_uint[4] = {0u, 0u, 0u, 0u};
+    inputs.context->ClearUnorderedAccessViewUint(state.probe_calib_accum_uav, zero_uint);
+    std::array<ID3D11ShaderResourceView*, 5> accum_srvs = {
+        inputs.color, inputs.depth, inputs.mrt0, state.probe_srv[0], state.probe_colour_srv[0]};
+    inputs.context->CSSetConstantBuffers(9u, 1u, &probe_cb);
+    inputs.context->CSSetShaderResources(0u, 5u, accum_srvs.data());
+    inputs.context->CSSetSamplers(0u, 1u, samplers.data());
+    inputs.context->CSSetShader(state.probe_calibrate_accum_cs, nullptr, 0u);
+    inputs.context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_calib_accum_uav, nullptr);
+    inputs.context->Dispatch(probe_groups, probe_groups, kWrvFaceCount);
+    inputs.context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+    inputs.context->CSSetShaderResources(0u, 5u, kNullSrvs);
+    inputs.context->CSSetSamplers(0u, 1u, kNullSamplers);
+
+    std::array<ID3D11ShaderResourceView*, 2> apply_srvs = {state.probe_calib_accum_srv, state.probe_srv[0]};
+    inputs.context->CSSetShaderResources(0u, 2u, apply_srvs.data());
+    inputs.context->CSSetShader(state.probe_calibrate_apply_cs, nullptr, 0u);
+    inputs.context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[0], nullptr);
+    inputs.context->Dispatch(probe_groups, probe_groups, kWrvFaceCount);
+    inputs.context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+    inputs.context->CSSetShaderResources(0u, 2u, kNullSrvs);
+    inputs.context->CSSetConstantBuffers(9u, 1u, kNullCbs);
+    state.probe_front_needs_calibration = false;
+  }
+  std::array<ID3D11ShaderResourceView*, 4> srvs = {inputs.color, inputs.depth, inputs.mrt0, state.probe_srv[0]};
   inputs.context->CSSetConstantBuffers(9u, 1u, &probe_cb);
   inputs.context->CSSetShaderResources(0u, 4u, srvs.data());
   inputs.context->CSSetSamplers(0u, 1u, samplers.data());
   inputs.context->CSSetShader(state.probe_colour_cs, nullptr, 0u);
   inputs.context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[0], nullptr);
   PassBegin(inputs.context, profiler::WrvGpuRow::REFL_PROBE_COLOUR);
-  inputs.context->Dispatch(CeilDiv(state.probe_resolution, 8u), CeilDiv(state.probe_resolution, 8u), kWrvFaceCount);
+  inputs.context->Dispatch(probe_groups, probe_groups, kWrvFaceCount);
   PassEnd(inputs.context, profiler::WrvGpuRow::REFL_PROBE_COLOUR);
   inputs.context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
   inputs.context->CSSetShaderResources(0u, 4u, kNullSrvs);
