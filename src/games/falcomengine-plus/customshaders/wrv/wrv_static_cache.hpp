@@ -246,6 +246,33 @@ inline bool CaptureDraw(ID3D11Device* device, ID3D11DeviceContext* ctx, uint64_t
     }
   }
 
+  if (needs_instance_snapshot && instance_count > 1u) {
+    entry.reset();
+    return false;
+  }
+
+  for (size_t slot = 0u; slot < 15u; ++slot) {
+    ID3D11ShaderResourceView* const srv = entry->vs_srvs[slot];
+    if (srv == nullptr) continue;
+    ID3D11Resource* resource = nullptr;
+    srv->GetResource(&resource);
+    if (resource == nullptr) continue;
+    ID3D11Buffer* buf = nullptr;
+    bool is_dynamic = false;
+    if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Buffer), reinterpret_cast<void**>(&buf)))
+        && buf != nullptr) {
+      D3D11_BUFFER_DESC buf_desc = {};
+      buf->GetDesc(&buf_desc);
+      is_dynamic = (buf_desc.Usage == D3D11_USAGE_DYNAMIC);
+      buf->Release();
+    }
+    resource->Release();
+    if (is_dynamic) {
+      entry.reset();
+      return false;
+    }
+  }
+
   for (size_t slot = 0u; slot < entry->vs_srvs.size(); ++slot) {
     if (slot == 15u && needs_instance_snapshot) continue;
     if (entry->vs_srvs[slot] != nullptr) track_view(entry->vs_srvs[slot]);

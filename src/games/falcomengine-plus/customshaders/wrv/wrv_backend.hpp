@@ -87,6 +87,7 @@ inline constexpr size_t kMaxFoliagePairEntries = 8192u;
 inline constexpr uint64_t kProbeTrianglesPerFrame = 1000000u;
 inline constexpr uint32_t kProbeIndirectPerFrame = 128u;
 inline constexpr uint64_t kProbeFillMaxFrames = 90u;
+inline constexpr uint64_t kRemoteProbeFillMaxFrames = 6u;
 // M3.24a: a 1024-texel probe face has 11 mip levels, so the per-level colour views are sized for the largest probe.
 inline constexpr uint32_t kProbeColourMipLevels = 11u;
 // M3.24d: how long a probe swap cross-fades in the reflection denoiser (about a quarter second at 60 fps), so every probe
@@ -515,6 +516,8 @@ struct WrvBackendState {
   uint32_t probe_fill_remote_slot = 0u;
   std::array<float, 3> probe_remote_pending_centre = {};
   bool probe_remote_pending = false;
+  std::array<float, 3> probe_remote_anchor_cam = {};
+  bool probe_remote_anchor_valid = false;
   ID3D11ComputeShader* probe_remote_target_cs = nullptr;
   ID3D11Buffer* probe_remote_accum = nullptr;
   ID3D11UnorderedAccessView* probe_remote_accum_uav = nullptr;
@@ -1360,6 +1363,8 @@ inline void ReleaseReflectionProbe(WrvBackendState& state) {
   state.probe_fill_remote_slot = 0u;
   state.probe_remote_pending_centre = {};
   state.probe_remote_pending = false;
+  state.probe_remote_anchor_cam = {};
+  state.probe_remote_anchor_valid = false;
   state.probe_remote_staging_pending = {};
   state.probe_remote_staging_idx = 0u;
   state.probe_remote_last_dispatch_frame = 0u;
@@ -3151,6 +3156,8 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
       state.extra_probe_valid = {};
       state.extra_probe_frame = {};
       state.probe_remote_pending = false;
+      state.probe_remote_anchor_cam = {};
+      state.probe_remote_anchor_valid = false;
       state.probe_captured_generation.clear();
     }
     static_cache::Clear();
@@ -6479,7 +6486,9 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
             ? state.frame_index - state.probe_fill_start_frame
             : 0u;
         const bool quiet = state.probe_frame_captures == 0u && state.probe_frame_deferred == 0u;
-        if ((fill_frames >= 1u && quiet) || fill_frames >= kProbeFillMaxFrames) {
+        const uint64_t max_fill_frames =
+            (state.probe_fill_is_remote ? kRemoteProbeFillMaxFrames : kProbeFillMaxFrames);
+        if ((fill_frames >= 1u && quiet) || fill_frames >= max_fill_frames) {
           // Carry over only screen-lit refined texels (alpha > 0.65) onto the fresh direct-lit back probe before
           // rebuilding mips and copying slices into the multi-probe array.
           if (state.probe_colour_tex[1] != nullptr) {
@@ -6621,6 +6630,8 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         } else if (state.probe_remote_pending && g_wrv_multi_probe_remote >= 0.5f
                    && state.probe_extra_slots >= 1u) {
           start_fill(state.probe_remote_pending_centre.data(), true, state.probe_extra_slots);
+          state.probe_remote_anchor_cam = {camera_pos[0], camera_pos[1], camera_pos[2]};
+          state.probe_remote_anchor_valid = true;
           state.probe_remote_pending = false;
         }
       }
@@ -6971,61 +6982,77 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
       && state.probe_remote_target_cs != nullptr && state.probe_remote_accum != nullptr
       && state.probe_remote_accum_uav != nullptr && state.probe_cb != nullptr
       && state.frame_index >= state.probe_remote_last_dispatch_frame + 15u) {
-    const uint32_t prev_slot = 1u - state.probe_remote_staging_idx;
-    if (state.probe_remote_staging_pending[prev_slot] && state.probe_remote_staging[prev_slot] != nullptr) {
-      D3D11_MAPPED_SUBRESOURCE mapped = {};
-      if (SUCCEEDED(context->Map(state.probe_remote_staging[prev_slot], 0u, D3D11_MAP_READ,
-                                 D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped))) {
-        const auto* words = static_cast<const uint32_t*>(mapped.pData);
-        const int32_t sum_x = static_cast<int32_t>(words[0]);
-        const int32_t sum_y = static_cast<int32_t>(words[1]);
-        const int32_t sum_z = static_cast<int32_t>(words[2]);
-        const uint32_t count = words[3];
-        context->Unmap(state.probe_remote_staging[prev_slot], 0u);
-        state.probe_remote_staging_pending[prev_slot] = false;
-        if (count >= 32u) {
-          const float denom = static_cast<float>(count) * 16.f;
-          const std::array<float, 3> remote_pos = {static_cast<float>(sum_x) / denom,
-                                                   static_cast<float>(sum_y) / denom + 1.5f,
-                                                   static_cast<float>(sum_z) / denom};
-          const float fx = remote_pos[0] - state.probe_front_centre[0];
-          const float fy = remote_pos[1] - state.probe_front_centre[1];
-          const float fz = remote_pos[2] - state.probe_front_centre[2];
-          const bool far_from_front = (fx * fx + fy * fy + fz * fz) > 64.f;
-          bool far_from_remote = true;
-          const uint32_t ridx = state.probe_extra_slots - 1u;
-          if (state.extra_probe_valid[ridx]) {
-            const float rx = remote_pos[0] - state.extra_probe_centres[ridx][0];
-            const float ry = remote_pos[1] - state.extra_probe_centres[ridx][1];
-            const float rz = remote_pos[2] - state.extra_probe_centres[ridx][2];
-            far_from_remote = (rx * rx + ry * ry + rz * rz) > 16.f;
-          }
-          if (far_from_front && far_from_remote && !state.probe_fill_active) {
-            state.probe_remote_pending_centre = remote_pos;
-            state.probe_remote_pending = true;
+    const uint32_t ridx = state.probe_extra_slots - 1u;
+    bool remote_locked = false;
+    if (state.extra_probe_valid[ridx] && state.probe_remote_anchor_valid) {
+      const float cx = state.probe_front_centre[0] - state.probe_remote_anchor_cam[0];
+      const float cy = state.probe_front_centre[1] - state.probe_remote_anchor_cam[1];
+      const float cz = state.probe_front_centre[2] - state.probe_remote_anchor_cam[2];
+      const float rx = state.extra_probe_centres[ridx][0] - state.probe_front_centre[0];
+      const float ry = state.extra_probe_centres[ridx][1] - state.probe_front_centre[1];
+      const float rz = state.extra_probe_centres[ridx][2] - state.probe_front_centre[2];
+      const bool cam_near_anchor = (cx * cx + cy * cy + cz * cz) <= 36.f;     // <= 6 m
+      const bool remote_in_range = (rx * rx + ry * ry + rz * rz) <= 9216.f;   // <= 96 m
+      remote_locked = cam_near_anchor && remote_in_range;
+    }
+    if (!remote_locked) {
+      const uint32_t prev_slot = 1u - state.probe_remote_staging_idx;
+      if (state.probe_remote_staging_pending[prev_slot] && state.probe_remote_staging[prev_slot] != nullptr) {
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (SUCCEEDED(context->Map(state.probe_remote_staging[prev_slot], 0u, D3D11_MAP_READ,
+                                   D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped))) {
+          const auto* words = static_cast<const uint32_t*>(mapped.pData);
+          const int32_t sum_x = static_cast<int32_t>(words[0]);
+          const int32_t sum_y = static_cast<int32_t>(words[1]);
+          const int32_t sum_z = static_cast<int32_t>(words[2]);
+          const uint32_t count = words[3];
+          context->Unmap(state.probe_remote_staging[prev_slot], 0u);
+          state.probe_remote_staging_pending[prev_slot] = false;
+          if (count >= 32u) {
+            const float denom = static_cast<float>(count) * 16.f;
+            const std::array<float, 3> remote_pos = {static_cast<float>(sum_x) / denom,
+                                                     static_cast<float>(sum_y) / denom + 1.5f,
+                                                     static_cast<float>(sum_z) / denom};
+            const float fx = remote_pos[0] - state.probe_front_centre[0];
+            const float fy = remote_pos[1] - state.probe_front_centre[1];
+            const float fz = remote_pos[2] - state.probe_front_centre[2];
+            const bool far_from_front = (fx * fx + fy * fy + fz * fz) > 64.f;
+            bool far_from_remote = true;
+            if (state.extra_probe_valid[ridx]) {
+              const float rx = remote_pos[0] - state.extra_probe_centres[ridx][0];
+              const float ry = remote_pos[1] - state.extra_probe_centres[ridx][1];
+              const float rz = remote_pos[2] - state.extra_probe_centres[ridx][2];
+              far_from_remote = (rx * rx + ry * ry + rz * rz) > 16.f;
+            }
+            if (far_from_front && far_from_remote && !state.probe_fill_active) {
+              state.probe_remote_pending_centre = remote_pos;
+              state.probe_remote_pending = true;
+            }
           }
         }
       }
+      if (!state.probe_fill_active) {
+        const UINT zero_uint[4] = {0u, 0u, 0u, 0u};
+        context->ClearUnorderedAccessViewUint(state.probe_remote_accum_uav, zero_uint);
+        context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_remote_accum_uav, nullptr);
+        ID3D11ShaderResourceView* const remote_views[2] = {
+            lod_target->srv, forward_filter ? g_forward.frr_scratch.srv : frr_target->srv};
+        context->CSSetShaderResources(0u, 2u, remote_views);
+        ID3D11Buffer* scene_cb = state.sky_scene_cb[state.sky_scene_cb_index];
+        ID3D11Buffer* probe_cb = state.probe_cb;
+        context->CSSetConstantBuffers(0u, 1u, &scene_cb);
+        context->CSSetConstantBuffers(9u, 1u, &probe_cb);
+        context->CSSetShader(state.probe_remote_target_cs, nullptr, 0u);
+        context->Dispatch(CeilDiv(CeilDiv(internal_w, 8u), 8u), CeilDiv(CeilDiv(internal_h, 8u), 8u), 1u);
+        const uint32_t cur_slot = state.probe_remote_staging_idx;
+        if (state.probe_remote_staging[cur_slot] != nullptr) {
+          context->CopyResource(state.probe_remote_staging[cur_slot], state.probe_remote_accum);
+          state.probe_remote_staging_pending[cur_slot] = true;
+          state.probe_remote_staging_idx = prev_slot;
+        }
+        state.probe_remote_last_dispatch_frame = state.frame_index;
+      }
     }
-    const UINT zero_uint[4] = {0u, 0u, 0u, 0u};
-    context->ClearUnorderedAccessViewUint(state.probe_remote_accum_uav, zero_uint);
-    context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_remote_accum_uav, nullptr);
-    ID3D11ShaderResourceView* const remote_views[2] = {
-        lod_target->srv, forward_filter ? g_forward.frr_scratch.srv : frr_target->srv};
-    context->CSSetShaderResources(0u, 2u, remote_views);
-    ID3D11Buffer* scene_cb = state.sky_scene_cb[state.sky_scene_cb_index];
-    ID3D11Buffer* probe_cb = state.probe_cb;
-    context->CSSetConstantBuffers(0u, 1u, &scene_cb);
-    context->CSSetConstantBuffers(9u, 1u, &probe_cb);
-    context->CSSetShader(state.probe_remote_target_cs, nullptr, 0u);
-    context->Dispatch(CeilDiv(CeilDiv(internal_w, 8u), 8u), CeilDiv(CeilDiv(internal_h, 8u), 8u), 1u);
-    const uint32_t cur_slot = state.probe_remote_staging_idx;
-    if (state.probe_remote_staging[cur_slot] != nullptr) {
-      context->CopyResource(state.probe_remote_staging[cur_slot], state.probe_remote_accum);
-      state.probe_remote_staging_pending[cur_slot] = true;
-      state.probe_remote_staging_idx = prev_slot;
-    }
-    state.probe_remote_last_dispatch_frame = state.frame_index;
   }
   if (allow_temporal) {
     const uint64_t history_frame = is_glass ? g_forward.glass_history_frame : g_forward.char_history_frame;
