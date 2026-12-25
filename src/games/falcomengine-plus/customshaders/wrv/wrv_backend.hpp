@@ -3385,6 +3385,7 @@ struct WrvReplayDraw {
   ID3D11Buffer* ps_clipmap_cb = nullptr;
   bool bind_ps_scene_cb = false;
   ID3D11Buffer* ps_scene_cb = nullptr;
+  ID3D11ShaderResourceView* ps_lamp_srv = nullptr;
   uint32_t size = 0u;
 };
 
@@ -3503,6 +3504,11 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
   if (draw.bind_ps_scene_cb) {
     context->PSSetConstantBuffers(0u, 1u, &draw.ps_scene_cb);
   }
+  ID3D11ShaderResourceView* saved_ps_lamp_srv = nullptr;
+  if (draw.ps_lamp_srv != nullptr) {
+    context->PSGetShaderResources(3u, 1u, &saved_ps_lamp_srv);
+    context->PSSetShaderResources(3u, 1u, &draw.ps_lamp_srv);
+  }
   if (!shadow && scene_cb != nullptr) {
     context->GSSetConstantBuffers(2u, 1u, &scene_cb);
   }
@@ -3607,6 +3613,12 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
     }
     if (shadow && shadow_slot >= 0) {
       context->VSSetConstantBuffers(static_cast<UINT>(shadow_slot), 1u, &saved_shadow_cb);
+    }
+  }
+  if (draw.ps_lamp_srv != nullptr) {
+    context->PSSetShaderResources(3u, 1u, &saved_ps_lamp_srv);
+    if (saved_ps_lamp_srv != nullptr) {
+      saved_ps_lamp_srv->Release();
     }
   }
   if (saved_shadow_cb != nullptr) saved_shadow_cb->Release();
@@ -6262,6 +6274,7 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
       .ps_clipmap_cb = state.clipmap_cb,
       .bind_ps_scene_cb = true,
       .ps_scene_cb = shadow ? nullptr : scene_cb,
+      .ps_lamp_srv = state.lamp_srv,
       .size = state.probe_resolution,
   };
   ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, probe_draw);
@@ -6683,6 +6696,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
                   .ps_clipmap_cb = state.clipmap_cb,
                   .bind_ps_scene_cb = true,
                   .ps_scene_cb = scene_cb,
+                  .ps_lamp_srv = state.lamp_srv,
                   .size = state.probe_resolution,
               };
               ReplayStaticDraw(context, replay_call, entry.from_shadow, entry.shadow_cb_slot, scene_cb, probe_draw);

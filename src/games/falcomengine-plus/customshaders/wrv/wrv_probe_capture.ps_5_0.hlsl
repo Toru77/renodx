@@ -15,6 +15,7 @@
 
 Texture2D<float4> g_albedo : register(t0);
 SamplerState g_albedo_sampler : register(s0);
+StructuredBuffer<WrvCachedLamp> g_wrv_lamps : register(t3);
 
 // The UAV sits at u1: a pixel shader's u0 shares the register namespace with its render-target output.
 RWTexture2DArray<uint> g_wrv_probe : register(u1);
@@ -74,7 +75,10 @@ float4 main(WrvProbeOutput input) : SV_Target0
 
   const float3 normal = normalize(input.normal);
   const float3 sh_raw = lightProbe_g[0].xyz + lightProbe_g[1].xyz * normal.x
-      + lightProbe_g[2].xyz * normal.y + lightProbe_g[3].xyz * normal.z;
+      + lightProbe_g[2].xyz * normal.y + lightProbe_g[3].xyz * normal.z
+      + lightProbe_g[4].xyz * (normal.z * normal.x) + lightProbe_g[5].xyz * (normal.y * normal.z)
+      + lightProbe_g[6].xyz * (normal.y * normal.x) + lightProbe_g[7].xyz * (3.0 * normal.z * normal.z - 1.0)
+      + lightProbe_g[8].xyz * (normal.x * normal.x - normal.y * normal.y);
   const bool sh_valid = all(isfinite(sh_raw))
       && dot(max(lightProbe_g[0].xyz, 0.0), float3(1.0, 1.0, 1.0)) > 1e-4;
   const float3 shadow_fill = all(isfinite(sceneShadowColor_g)) ? max(sceneShadowColor_g, 0.0) : float3(0.0, 0.0, 0.0);
@@ -85,11 +89,39 @@ float4 main(WrvProbeOutput input) : SV_Target0
   const float ndl = sun_len_sq > 1e-6 ? saturate(dot(normal, wrv_sun_dir.xyz * rsqrt(sun_len_sq))) : 0.0;
   const float3 sun_color = all(isfinite(wrv_sun_color.rgb)) ? max(wrv_sun_color.rgb, 0.0) : float3(0.0, 0.0, 0.0);
   const float3 direct_sun = sun_color * ndl * (sh_valid ? 0.35 : 1.0);
+  float3 lamps = 0.0;
+  const float lamp_scale = isfinite(wrv_relight_scale.y) ? max(wrv_relight_scale.y, 0.0) : 0.0;
+  const uint lamp_count = min(wrv_lamp_count, 256u);
+  if (lamp_scale > 0.0 && lamp_count > 0u) {
+    for (uint i = 0u; i < lamp_count; ++i) {
+      const WrvCachedLamp lamp = g_wrv_lamps[i];
+      const float radius = lamp.pos_radius.w;
+      if (!isfinite(radius) || radius <= 0.0) continue;
+      const float3 to_lamp = lamp.pos_radius.xyz - input.world;
+      const float dist_sq = dot(to_lamp, to_lamp);
+      if (!isfinite(dist_sq) || dist_sq >= radius * radius) continue;
+      const float distance_to_lamp = sqrt(dist_sq);
+      const float3 lamp_dir = to_lamp / max(distance_to_lamp, 1e-5);
+      const float radius_inv = (isfinite(lamp.params.y) && lamp.params.y > 0.0) ? lamp.params.y : rcp(max(radius, 1e-5));
+      const float attenuation = max(0.0, 1.0 - pow(abs(distance_to_lamp * radius_inv), max(lamp.color_attenuation.w, 1e-4)));
+      float cone = 1.0;
+      if (isfinite(lamp.spot_dir_angle.w) && lamp.spot_dir_angle.w > 0.0) {
+        const float off_axis = 1.0 - max(0.0, dot(lamp_dir, lamp.spot_dir_angle.xyz));
+        cone = max(0.0, 1.0 - pow(max(0.0, off_axis * lamp.spot_dir_angle.w), max(lamp.params.x, 1e-4)));
+      }
+      const float3 contrib = lamp.color_attenuation.rgb * (attenuation * cone) * max(lamp.params.z, dot(normal, lamp_dir));
+      if (all(isfinite(contrib))) {
+        lamps += contrib;
+      }
+    }
+    lamps *= lamp_scale;
+  }
+
   const float3 map_tint = (all(isfinite(mapColor_g.rgb)) && any(mapColor_g.rgb > 0.0))
       ? clamp(mapColor_g.rgb, 0.0, 2.0)
       : float3(1.0, 1.0, 1.0);
   const float brightness = clamp(isfinite(wrv_probe_back_centre.w) ? wrv_probe_back_centre.w : 1.0, 0.25, 3.0);
-  float3 lit = max(albedo * (direct_sun + ambient) * map_tint * brightness, 0.0);
+  float3 lit = max(albedo * (direct_sun + ambient + lamps) * map_tint * brightness, 0.0);
   if (isfinite(fogNearDistance_g) && isfinite(fogFadeRangeInv_g) && fogFadeRangeInv_g > 0.0
       && isfinite(fogIntensity_g) && fogIntensity_g > 0.0 && all(isfinite(fogColor_g))) {
     const float fog_dist = saturate((distance - fogNearDistance_g) * fogFadeRangeInv_g);
@@ -101,6 +133,7 @@ float4 main(WrvProbeOutput input) : SV_Target0
     fog_factor = saturate(fog_factor * fogIntensity_g);
     lit = lerp(lit, max(fogColor_g, 0.0), fog_factor);
   }
+  lit = WrvClampFp16(lit);
 
   InterlockedMin(g_wrv_probe[uint3((uint2)pixel, input.face)], WrvProbePack(distance, range, normal));
   if (input.has_uv > 0.5) {
