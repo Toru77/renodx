@@ -17,9 +17,9 @@ inline constexpr uint32_t kMaxCombinedStaticReplaysPerFrame = 48u;
 inline constexpr uint32_t kMinConsumerStaticReplaysPerFrame = 12u;
 inline constexpr uint32_t kProbeBurstOtherFloorPerFrame = 8u;
 
-inline constexpr uint32_t kUnculledIndirectPerFrame = 8u;
-inline constexpr uint32_t kUnculledInstancesPerDraw = 256u;
-inline constexpr uint32_t kUnculledInstancesPerFrame = 1024u;
+inline constexpr uint32_t kUnculledIndirectPerFrame = 32u;
+inline constexpr uint32_t kUnculledInstancesPerDraw = 1024u;
+inline constexpr uint32_t kUnculledInstancesPerFrame = 4096u;
 
 enum class ReplayConsumer : uint8_t {
   EXT_SHADOWS = 0u,
@@ -97,13 +97,16 @@ inline bool CanUseUnculledIndirect() {
 
 inline uint32_t TryConsumeUnculledInstances(uint32_t requested_instances) {
   internal::EnsureBudgetCurrentFrame();
+  if (requested_instances == 0u || requested_instances > kUnculledInstancesPerDraw) return 0u;
   if (internal::g_frame_budget.unculled_indirect_draws >= kUnculledIndirectPerFrame) return 0u;
   if (internal::g_frame_budget.unculled_instances >= kUnculledInstancesPerFrame) return 0u;
   const uint32_t remaining = kUnculledInstancesPerFrame - internal::g_frame_budget.unculled_instances;
-  const uint32_t granted = std::min(std::clamp(requested_instances, 1u, kUnculledInstancesPerDraw), remaining);
+  // Never truncate an unsorted src_instances buffer (dropping high indices deletes visible walls/props);
+  // grant the full instance count or return 0 so the caller falls back to the normal culled indirect draw.
+  if (requested_instances > remaining) return 0u;
   internal::g_frame_budget.unculled_indirect_draws += 1u;
-  internal::g_frame_budget.unculled_instances += granted;
-  return granted;
+  internal::g_frame_budget.unculled_instances += requested_instances;
+  return requested_instances;
 }
 
 inline void SetUnculledResolver(ResolveUnculledFn resolver) {

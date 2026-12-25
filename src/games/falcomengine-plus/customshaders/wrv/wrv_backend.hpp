@@ -3754,24 +3754,29 @@ inline void IssueReplayDrawWithState(ID3D11DeviceContext* context, const interna
         && call.arguments != nullptr && falcom_capture::CanUseUnculledIndirect()
         && instance_cull::TryResolveUnculledForDraw(call.arguments, &unculled_srv, &unculled_instances);
     if (use_unculled) {
-      ID3D11Buffer*& slot_buf = state.unculled_indirect_args_ring[state.unculled_indirect_args_next++ & 31u];
-      if (slot_buf == nullptr) {
-        ID3D11Device* device = nullptr;
-        context->GetDevice(&device);
-        if (device != nullptr) {
-          const D3D11_BUFFER_DESC args_desc = {
-              .ByteWidth = 20u,
-              .Usage = D3D11_USAGE_DEFAULT,
-              .BindFlags = 0u,
-              .CPUAccessFlags = 0u,
-              .MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS,
-              .StructureByteStride = 0u,
-          };
-          device->CreateBuffer(&args_desc, nullptr, &slot_buf);
-          device->Release();
+      const uint32_t draw_instances = falcom_capture::TryConsumeUnculledInstances(unculled_instances);
+      ID3D11Buffer* slot_buf = nullptr;
+      if (draw_instances > 0u) {
+        ID3D11Buffer*& ring_slot = state.unculled_indirect_args_ring[state.unculled_indirect_args_next++ & 31u];
+        if (ring_slot == nullptr) {
+          ID3D11Device* device = nullptr;
+          context->GetDevice(&device);
+          if (device != nullptr) {
+            const D3D11_BUFFER_DESC args_desc = {
+                .ByteWidth = 20u,
+                .Usage = D3D11_USAGE_DEFAULT,
+                .BindFlags = 0u,
+                .CPUAccessFlags = 0u,
+                .MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS,
+                .StructureByteStride = 0u,
+            };
+            device->CreateBuffer(&args_desc, nullptr, &ring_slot);
+            device->Release();
+          }
         }
+        slot_buf = ring_slot;
       }
-      if (slot_buf != nullptr) {
+      if (draw_instances > 0u && slot_buf != nullptr) {
         const D3D11_BOX src_box = {
             .left = call.arguments_offset,
             .top = 0u,
@@ -3781,11 +3786,8 @@ inline void IssueReplayDrawWithState(ID3D11DeviceContext* context, const interna
             .back = 1u,
         };
         context->CopySubresourceRegion(slot_buf, 0u, 0u, 0u, 0u, call.arguments, 0u, &src_box);
-        const uint32_t draw_instances = falcom_capture::TryConsumeUnculledInstances(unculled_instances);
-        if (draw_instances > 0u) {
-          state.frame_unculled_indirect += 1u;
-          state.frame_unculled_instances += draw_instances;
-        }
+        state.frame_unculled_indirect += 1u;
+        state.frame_unculled_instances += draw_instances;
         const D3D11_BOX inst_box = {
             .left = 4u,
             .top = 0u,
