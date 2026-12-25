@@ -38,6 +38,39 @@
 
 #include "../../src/games/falcomengine-plus/customshaders/wrv/wrv_frame_format.hpp"
 
+bool IsColourOverlayFormat(DXGI_FORMAT format) {
+  switch (format) {
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC6H_UF16:
+    case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R32G32B32_FLOAT:
+    case DXGI_FORMAT_B5G6R5_UNORM:
+    case DXGI_FORMAT_B5G5R5A1_UNORM:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+      return true;
+    default:
+      return false;
+  }
+}
+
 namespace fs = std::filesystem;
 using Microsoft::WRL::ComPtr;
 
@@ -3207,7 +3240,14 @@ class FrameReplayer {
     null_ps_srvs[0] = GetSrv(cmd.ps_srvs[0]);
     const auto ps_it = shaders_.find(static_cast<uint32_t>(cmd.ps_id));
     if (ps_it != shaders_.end() && ps_it->second.has_tex1) {
-      null_ps_srvs[1] = GetSrv(cmd.ps_srvs[1]);
+      if (ID3D11ShaderResourceView* t1 = GetSrv(cmd.ps_srvs[1])) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
+        t1->GetDesc(&view_desc);
+        if (view_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D
+            && IsColourOverlayFormat(view_desc.Format)) {
+          null_ps_srvs[1] = t1;
+        }
+      }
     }
     null_ps_srvs[3] = lamp_srv_.Get();
     ID3D11SamplerState* s0[1] = {GetSampler(cmd.ps_samplers[0])};
@@ -5283,7 +5323,14 @@ void main(uint2 trace_p : SV_DispatchThreadID)
           ps_srvs[0] = GetSrv(pcmd.ps_srvs[0]);
           const auto ps_it = shaders_.find(static_cast<uint32_t>(pcmd.ps_id));
           if (ps_it != shaders_.end() && ps_it->second.has_tex1) {
-            ps_srvs[1] = GetSrv(pcmd.ps_srvs[1]);
+            if (ID3D11ShaderResourceView* t1 = GetSrv(pcmd.ps_srvs[1])) {
+              D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
+              t1->GetDesc(&view_desc);
+              if (view_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D
+                  && IsColourOverlayFormat(view_desc.Format)) {
+                ps_srvs[1] = t1;
+              }
+            }
           }
           ps_srvs[3] = lamp_srv_.Get();
           ID3D11SamplerState* ps_s0[1] = {GetSampler(pcmd.ps_samplers[0])};
