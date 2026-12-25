@@ -165,18 +165,21 @@ inline bool ObserveDispatch(ID3D11Device* device, ID3D11DeviceContext* ctx, uint
 
   Microsoft::WRL::ComPtr<ID3D11Buffer> snapshot_buf;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> snapshot_srv;
+  uint32_t snapshot_capacity = 0u;
   if (dynamic_source) {
     {
       const std::shared_lock lock(internal::g_state.mutex);
       if (internal::g_state.snapshot_buf != nullptr && internal::g_state.snapshot_srv != nullptr
-          && internal::g_state.snapshot_bytes == src_desc.ByteWidth) {
+          && internal::g_state.snapshot_bytes >= src_desc.ByteWidth) {
         snapshot_buf = internal::g_state.snapshot_buf;
         snapshot_srv = internal::g_state.snapshot_srv;
+        snapshot_capacity = internal::g_state.snapshot_bytes;
       }
     }
     if (snapshot_buf.Get() == nullptr || snapshot_srv.Get() == nullptr) {
+      snapshot_capacity = src_desc.ByteWidth;
       D3D11_BUFFER_DESC snapshot_desc = {};
-      snapshot_desc.ByteWidth = src_desc.ByteWidth;
+      snapshot_desc.ByteWidth = snapshot_capacity;
       snapshot_desc.Usage = D3D11_USAGE_DEFAULT;
       snapshot_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
       snapshot_desc.CPUAccessFlags = 0u;
@@ -189,13 +192,25 @@ inline bool ObserveDispatch(ID3D11Device* device, ID3D11DeviceContext* ctx, uint
       snapshot_srv_desc.Format = DXGI_FORMAT_UNKNOWN;
       snapshot_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
       snapshot_srv_desc.Buffer.FirstElement = 0u;
-      snapshot_srv_desc.Buffer.NumElements = src_instances;
+      snapshot_srv_desc.Buffer.NumElements = snapshot_capacity / internal::kSrcStride;
       if (FAILED(device->CreateShaderResourceView(snapshot_buf.Get(), &snapshot_srv_desc,
                                                   snapshot_srv.GetAddressOf()))) {
         return reject_match();
       }
     }
-    ctx->CopyResource(snapshot_buf.Get(), src_buf.Get());
+    if (snapshot_capacity == src_desc.ByteWidth) {
+      ctx->CopyResource(snapshot_buf.Get(), src_buf.Get());
+    } else {
+      const D3D11_BOX copy_box = {
+          .left = 0u,
+          .top = 0u,
+          .front = 0u,
+          .right = src_desc.ByteWidth,
+          .bottom = 1u,
+          .back = 1u,
+      };
+      ctx->CopySubresourceRegion(snapshot_buf.Get(), 0u, 0u, 0u, 0u, src_buf.Get(), 0u, &copy_box);
+    }
   }
 
   ID3D11ShaderResourceView* const source_srv = (dynamic_source ? snapshot_srv.Get() : src_srv.Get());
@@ -223,23 +238,15 @@ inline bool ObserveDispatch(ID3D11Device* device, ID3D11DeviceContext* ctx, uint
     replaced_capture = internal::g_state.capture;
     internal::g_state.capture = next;
 
-    if (dynamic_source) {
-      if (internal::g_state.snapshot_buf != snapshot_buf.Get()
-          || internal::g_state.snapshot_srv != snapshot_srv.Get()) {
-        replaced_snapshot_buf = internal::g_state.snapshot_buf;
-        replaced_snapshot_srv = internal::g_state.snapshot_srv;
-        internal::g_state.snapshot_buf = snapshot_buf.Detach();
-        internal::g_state.snapshot_srv = snapshot_srv.Detach();
-      }
-      internal::g_state.snapshot_bytes = src_desc.ByteWidth;
-      internal::g_state.stats.vram_bytes = src_desc.ByteWidth;
-    } else {
+    // Grow-only snapshot pool: never destroy the reusable DEFAULT snapshot buffer on a smaller or non-dynamic dispatch,
+    // avoiding repeated render-thread CreateBuffer/CreateShaderResourceView stalls.
+    if (dynamic_source && snapshot_capacity > internal::g_state.snapshot_bytes) {
       replaced_snapshot_buf = internal::g_state.snapshot_buf;
       replaced_snapshot_srv = internal::g_state.snapshot_srv;
-      internal::g_state.snapshot_buf = nullptr;
-      internal::g_state.snapshot_srv = nullptr;
-      internal::g_state.snapshot_bytes = 0u;
-      internal::g_state.stats.vram_bytes = 0u;
+      internal::g_state.snapshot_buf = snapshot_buf.Detach();
+      internal::g_state.snapshot_srv = snapshot_srv.Detach();
+      internal::g_state.snapshot_bytes = snapshot_capacity;
+      internal::g_state.stats.vram_bytes = snapshot_capacity;
     }
   }
   internal::ReleaseCaptureRefs(replaced_capture);

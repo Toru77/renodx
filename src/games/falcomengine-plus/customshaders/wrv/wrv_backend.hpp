@@ -85,7 +85,10 @@ inline constexpr size_t kMaxFoliagePairEntries = 8192u;
 // M3.22 reflection probe fill: fixed per-frame triangle and indirect caps (the probe has no Custom tier to tune them) and
 // the frame cap that ends a fill the capture can never make quiet.
 inline constexpr uint64_t kProbeTrianglesPerFrame = 1000000u;
-inline constexpr uint32_t kProbeIndirectPerFrame = 128u;
+inline constexpr uint32_t kProbeIndirectPerFrame = 16u;
+inline constexpr uint32_t kUnculledIndirectPerFrame = 8u;
+inline constexpr uint32_t kUnculledInstancesPerDraw = 256u;
+inline constexpr uint32_t kUnculledInstancesPerFrame = 1024u;
 inline constexpr uint64_t kProbeFillMaxFrames = 90u;
 inline constexpr uint64_t kRemoteProbeFillMaxFrames = 6u;
 // M3.24a: a 1024-texel probe face has 11 mip levels, so the per-level colour views are sized for the largest probe.
@@ -538,7 +541,7 @@ struct WrvBackendState {
   ID3D11Buffer* sh_cb = nullptr;
   ID3D11Buffer* gi_sh_temporal_cb = nullptr;
   ID3D11Buffer* identity_shadow_cb = nullptr;
-  std::array<ID3D11Buffer*, 16> unculled_indirect_args_ring = {};
+  std::array<ID3D11Buffer*, 32> unculled_indirect_args_ring = {};
   uint32_t unculled_indirect_args_next = 0u;
   ID3D11Buffer* lamp_buffer = nullptr;
   ID3D11ShaderResourceView* lamp_srv = nullptr;
@@ -650,6 +653,8 @@ struct WrvBackendState {
   bool world_foliage_exclusion_valid = false;
   uint32_t frame_reissues = 0u;
   uint32_t frame_indirect_reissues = 0u;
+  uint32_t frame_unculled_indirect = 0u;
+  uint32_t frame_unculled_instances = 0u;
   uint32_t static_cache_frame_captures = 0u;
   uint32_t frame_oversized_reissues = 0u;
   uint32_t frame_cache_hits = 0u;
@@ -1689,6 +1694,8 @@ inline void ReleaseAll(WrvBackendState& state) {
   state.refl_temporal_active = false;
   state.frame_reissues = 0u;
   state.frame_indirect_reissues = 0u;
+  state.frame_unculled_indirect = 0u;
+  state.frame_unculled_instances = 0u;
   state.static_cache_frame_captures = 0u;
   state.frame_oversized_reissues = 0u;
   state.frame_cache_hits = 0u;
@@ -3393,6 +3400,7 @@ struct WrvReplayDraw {
   ID3D11Buffer* ps_scene_cb = nullptr;
   ID3D11ShaderResourceView* ps_lamp_srv = nullptr;
   bool keep_ps_tex1 = false;
+  bool allow_unculled = false;
   uint32_t size = 0u;
 };
 
@@ -3556,10 +3564,12 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
   if (call.indirect) {
     ID3D11ShaderResourceView* unculled_srv = nullptr;
     uint32_t unculled_instances = 0u;
-    const bool use_unculled = g_wrv_unculled_instance_capture >= 0.5f && call.arguments != nullptr
+    const bool use_unculled = draw.allow_unculled && g_wrv_unculled_instance_capture >= 0.5f
+        && call.arguments != nullptr && state.frame_unculled_indirect < kUnculledIndirectPerFrame
+        && state.frame_unculled_instances < kUnculledInstancesPerFrame
         && instance_cull::TryResolveUnculledForDraw(call.arguments, &unculled_srv, &unculled_instances);
     if (use_unculled) {
-      ID3D11Buffer*& slot_buf = state.unculled_indirect_args_ring[state.unculled_indirect_args_next++ & 15u];
+      ID3D11Buffer*& slot_buf = state.unculled_indirect_args_ring[state.unculled_indirect_args_next++ & 31u];
       if (slot_buf == nullptr) {
         ID3D11Device* device = nullptr;
         context->GetDevice(&device);
@@ -3586,7 +3596,11 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
             .back = 1u,
         };
         context->CopySubresourceRegion(slot_buf, 0u, 0u, 0u, 0u, call.arguments, 0u, &src_box);
-        const uint32_t draw_instances = std::clamp(unculled_instances, 1u, 1024u);
+        const uint32_t remaining_instances = kUnculledInstancesPerFrame - state.frame_unculled_instances;
+        const uint32_t draw_instances =
+            std::min(std::clamp(unculled_instances, 1u, kUnculledInstancesPerDraw), remaining_instances);
+        state.frame_unculled_indirect += 1u;
+        state.frame_unculled_instances += draw_instances;
         const D3D11_BOX inst_box = {
             .left = 4u,
             .top = 0u,
@@ -6286,6 +6300,7 @@ inline ID3D11ShaderResourceView* GetGlobalT17ProbeCubeSrv() {
 inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawCall& call, const WrvIaBuffers& ia,
                              const internal::VertexShaderInfo& vertex, bool shadow, bool ps_has_tex1) {
   WrvBackendState& state = g_backend;
+  if (!ReflectionsActive() || g_refl_probe < 0.5f) return;
   if (state.probe_tex[0] == nullptr || state.probe_ps == nullptr || state.probe_cb == nullptr) return;
   if (vertex.vs_class != falcom_world::contract::VsClass::Rigid) return;
   if (shadow && (!vertex.shadow_world_compatible || vertex.shadow_cb_slot < 0)) return;
@@ -6353,6 +6368,7 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
       .ps_scene_cb = shadow ? nullptr : scene_cb,
       .ps_lamp_srv = state.lamp_srv,
       .keep_ps_tex1 = !shadow && ps_has_tex1,
+      .allow_unculled = state.probe_fill_active,
       .size = state.probe_resolution,
   };
   ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, probe_draw);
@@ -6878,6 +6894,7 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
       .blend_state = state.voxel_blend_state,
       .constants = state.clipmap_cb,
       .constants_slot = 11u,
+      .allow_unculled = state.recapture_wave_active && state.recapture_burst,
       .size = std::max(state.grid[0], state.grid[2]),
   };
   ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, voxelize_draw);
@@ -9663,6 +9680,13 @@ inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* cmd_list, resha
 
 inline bool OnDispatch(reshade::api::command_list* cmd_list, uint32_t gx, uint32_t gy, uint32_t gz) {
   if (g_wrv_unculled_instance_capture < 0.5f || DesiredTier() == 0u || cmd_list == nullptr) return false;
+  const bool need_probe_unculled = ReflectionsActive() && g_refl_probe >= 0.5f && g_backend.probe_fill_active;
+  const bool need_voxel_unculled = g_backend.recapture_wave_active && g_backend.recapture_burst;
+  if (!need_probe_unculled && !need_voxel_unculled) return false;
+  if (g_backend.frame_unculled_indirect >= kUnculledIndirectPerFrame
+      || g_backend.frame_unculled_instances >= kUnculledInstancesPerFrame) {
+    return false;
+  }
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
   if (context == nullptr) return false;
   ID3D11Device* device = nullptr;
