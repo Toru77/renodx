@@ -39,16 +39,21 @@ void main(uint2 dispatch : SV_DispatchThreadID)
   const uint packed = g_lod_export.Load(int3(p, 0));
   if (packed == 0u) return;
 
-  const float4 frr = g_frr_in.Load(int3(p, 0));
-  if (!(frr.a < 0.75f || dot(frr.rgb, float3(1.0, 1.0, 1.0)) < 1e-4f)) return;
-
   const float depth = float(packed >> 8u) * (1.0 / 16777215.0);
   const float2 uv = (float2(p) + 0.5) / float2(width, height);
   const float4 world_h = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0), viewProjInv_g);
   const float3 position = world_h.xyz / max(world_h.w, 1e-6);
-  if (!all(isfinite(position))) return;
-  if (wrv_probe_front_centre.w < 0.5) return;
-  if (!(length(position - wrv_probe_front_centre.xyz) > kWrvRemoteTargetMinDistance)) return;
+  if (!all(isfinite(position)) || wrv_probe_front_centre.w < 0.5) return;
+
+  const float3 delta = position - wrv_probe_front_centre.xyz;
+  const float dist = length(delta);
+  const float vert_dist = abs(delta.y);
+  const float4 frr = g_frr_in.Load(int3(p, 0));
+  const bool is_hole = (frr.a < 0.75f || dot(frr.rgb, float3(1.0, 1.0, 1.0)) < 1e-4f);
+  // Qualify any reflective pixel on a different floor (> 4 m vertical separation) or far from the front probe
+  // (> 16 m) even if the upstairs front probe returned a wrong-room hit (frr.a == 1.0), plus any hole > 8 m away.
+  const bool qualify = (vert_dist > 4.0f && dist > 8.0f) || (dist > 16.0f) || (is_hole && dist > kWrvRemoteTargetMinDistance);
+  if (!qualify) return;
 
   const int3 fixed_position = (int3)(position * 16.0);
   g_remote_accum.InterlockedAdd(0u, asuint(fixed_position.x));

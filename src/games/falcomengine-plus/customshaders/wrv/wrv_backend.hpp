@@ -538,6 +538,7 @@ struct WrvBackendState {
   ID3D11Buffer* sh_cb = nullptr;
   ID3D11Buffer* gi_sh_temporal_cb = nullptr;
   ID3D11Buffer* identity_shadow_cb = nullptr;
+  ID3D11Buffer* unculled_indirect_args = nullptr;
   ID3D11Buffer* lamp_buffer = nullptr;
   ID3D11ShaderResourceView* lamp_srv = nullptr;
   ID3D11Buffer* lamp_staging = nullptr;
@@ -1617,6 +1618,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseReflectionProbe(state);
   ReleaseCom(state.static_cache_copy_cs);
   static_cache::Clear();
+  ReleaseCom(state.unculled_indirect_args);
   instance_cull::Release();
   ReleaseSceneCbCopy(state);
   ReleaseCom(state.voxel_rasterizer);
@@ -3550,20 +3552,61 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
   if (call.indirect) {
     ID3D11ShaderResourceView* unculled_srv = nullptr;
     uint32_t unculled_instances = 0u;
-    const bool use_unculled = g_wrv_unculled_instance_capture >= 0.5f && call.count > 0u
+    const bool use_unculled = g_wrv_unculled_instance_capture >= 0.5f && call.arguments != nullptr
         && instance_cull::TryResolveUnculledForDraw(call.arguments, &unculled_srv, &unculled_instances);
     if (use_unculled) {
-      ID3D11ShaderResourceView* saved_vs_srv = nullptr;
-      context->VSGetShaderResources(4u, 1u, &saved_vs_srv);
-      context->VSSetShaderResources(4u, 1u, &unculled_srv);
-      const uint32_t draw_instances = std::max(unculled_instances, 1u);
-      if (call.indexed) {
-        context->DrawIndexedInstanced(call.count, draw_instances, call.first, call.vertex_offset, call.first_instance);
-      } else {
-        context->DrawInstanced(call.count, draw_instances, call.first, call.first_instance);
+      if (state.unculled_indirect_args == nullptr) {
+        ID3D11Device* device = nullptr;
+        context->GetDevice(&device);
+        if (device != nullptr) {
+          const D3D11_BUFFER_DESC args_desc = {
+              .ByteWidth = 20u,
+              .Usage = D3D11_USAGE_DEFAULT,
+              .BindFlags = 0u,
+              .CPUAccessFlags = 0u,
+              .MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS,
+              .StructureByteStride = 0u,
+          };
+          device->CreateBuffer(&args_desc, nullptr, &state.unculled_indirect_args);
+          device->Release();
+        }
       }
-      context->VSSetShaderResources(4u, 1u, &saved_vs_srv);
-      if (saved_vs_srv != nullptr) saved_vs_srv->Release();
+      if (state.unculled_indirect_args != nullptr) {
+        const D3D11_BOX src_box = {
+            .left = call.arguments_offset,
+            .top = 0u,
+            .front = 0u,
+            .right = call.arguments_offset + (call.indexed ? 20u : 16u),
+            .bottom = 1u,
+            .back = 1u,
+        };
+        context->CopySubresourceRegion(state.unculled_indirect_args, 0u, 0u, 0u, 0u, call.arguments, 0u, &src_box);
+        const uint32_t draw_instances = std::max(unculled_instances, 1u);
+        const D3D11_BOX inst_box = {
+            .left = 4u,
+            .top = 0u,
+            .front = 0u,
+            .right = 8u,
+            .bottom = 1u,
+            .back = 1u,
+        };
+        context->UpdateSubresource(state.unculled_indirect_args, 0u, &inst_box, &draw_instances, 0u, 0u);
+        // Falcom VS declares instances_g at t15.
+        ID3D11ShaderResourceView* saved_vs_srv = nullptr;
+        context->VSGetShaderResources(15u, 1u, &saved_vs_srv);
+        context->VSSetShaderResources(15u, 1u, &unculled_srv);
+        if (call.indexed) {
+          context->DrawIndexedInstancedIndirect(state.unculled_indirect_args, 0u);
+        } else {
+          context->DrawInstancedIndirect(state.unculled_indirect_args, 0u);
+        }
+        context->VSSetShaderResources(15u, 1u, &saved_vs_srv);
+        if (saved_vs_srv != nullptr) saved_vs_srv->Release();
+      } else if (call.indexed) {
+        context->DrawIndexedInstancedIndirect(call.arguments, call.arguments_offset);
+      } else {
+        context->DrawInstancedIndirect(call.arguments, call.arguments_offset);
+      }
       unculled_srv->Release();
     } else if (call.indexed) {
       context->DrawIndexedInstancedIndirect(call.arguments, call.arguments_offset);
@@ -7036,7 +7079,7 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
       const float rx = state.extra_probe_centres[ridx][0] - state.probe_front_centre[0];
       const float ry = state.extra_probe_centres[ridx][1] - state.probe_front_centre[1];
       const float rz = state.extra_probe_centres[ridx][2] - state.probe_front_centre[2];
-      const bool cam_near_anchor = (cx * cx + cy * cy + cz * cz) <= 36.f;     // <= 6 m
+      const bool cam_near_anchor = (cx * cx + cy * cy + cz * cz) <= 9.f;      // <= 3 m
       const bool remote_in_range = (rx * rx + ry * ry + rz * rz) <= 9216.f;   // <= 96 m
       remote_locked = cam_near_anchor && remote_in_range;
     }
