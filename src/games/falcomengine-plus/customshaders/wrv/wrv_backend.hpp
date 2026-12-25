@@ -68,9 +68,9 @@ namespace backend {
 inline constexpr uint32_t kSteadyReissuesPerFrame = 16u;
 inline constexpr uint32_t kSteadyIndirectReissuesPerFrame = 8u;
 inline constexpr uint64_t kSteadyReissueTrianglesPerFrame = 100000u;
-inline constexpr uint32_t kBurstReissuesPerFrame = 16u;
+inline constexpr uint32_t kBurstReissuesPerFrame = 24u;
 inline constexpr uint32_t kBurstIndirectReissuesPerFrame = 16u;
-inline constexpr uint64_t kBurstReissueTrianglesPerFrame = 100000u;
+inline constexpr uint64_t kBurstReissueTrianglesPerFrame = 150000u;
 // Upper bound on a wave that still has queued work. A key bakes in constant-buffer and indirect argument offsets, so some
 // draws can miss on every frame and never let a clean frame end the wave; without this bound the epoch would stall and
 // newly exposed bands would never be recaptured while the camera moves.
@@ -84,10 +84,10 @@ inline constexpr size_t kMaxCapturedEpochEntries = 8192u;
 inline constexpr size_t kMaxFoliagePairEntries = 8192u;
 // M3.22 reflection probe fill: fixed per-frame triangle and indirect caps (the probe has no Custom tier to tune them) and
 // the frame cap that ends a fill the capture can never make quiet.
-inline constexpr uint64_t kProbeTrianglesPerFrame = 120000u;
-inline constexpr uint32_t kProbeIndirectPerFrame = 16u;
+inline constexpr uint64_t kProbeTrianglesPerFrame = 1000000u;
+inline constexpr uint32_t kProbeIndirectPerFrame = 128u;
 inline constexpr uint64_t kProbeFillMaxFrames = 90u;
-inline constexpr uint64_t kRemoteProbeFillMaxFrames = 14u;
+inline constexpr uint64_t kRemoteProbeFillMaxFrames = 6u;
 // M3.24a: a 1024-texel probe face has 11 mip levels, so the per-level colour views are sized for the largest probe.
 inline constexpr uint32_t kProbeColourMipLevels = 11u;
 // M3.24d: how long a probe swap cross-fades in the reflection denoiser (about a quarter second at 60 fps), so every probe
@@ -538,7 +538,8 @@ struct WrvBackendState {
   ID3D11Buffer* sh_cb = nullptr;
   ID3D11Buffer* gi_sh_temporal_cb = nullptr;
   ID3D11Buffer* identity_shadow_cb = nullptr;
-  ID3D11Buffer* unculled_indirect_args = nullptr;
+  std::array<ID3D11Buffer*, 16> unculled_indirect_args_ring = {};
+  uint32_t unculled_indirect_args_next = 0u;
   ID3D11Buffer* lamp_buffer = nullptr;
   ID3D11ShaderResourceView* lamp_srv = nullptr;
   ID3D11Buffer* lamp_staging = nullptr;
@@ -1619,7 +1620,8 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseReflectionProbe(state);
   ReleaseCom(state.static_cache_copy_cs);
   static_cache::Clear();
-  ReleaseCom(state.unculled_indirect_args);
+  for (auto*& buf : state.unculled_indirect_args_ring) ReleaseCom(buf);
+  state.unculled_indirect_args_next = 0u;
   instance_cull::Release();
   ReleaseSceneCbCopy(state);
   ReleaseCom(state.voxel_rasterizer);
@@ -3557,7 +3559,8 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
     const bool use_unculled = g_wrv_unculled_instance_capture >= 0.5f && call.arguments != nullptr
         && instance_cull::TryResolveUnculledForDraw(call.arguments, &unculled_srv, &unculled_instances);
     if (use_unculled) {
-      if (state.unculled_indirect_args == nullptr) {
+      ID3D11Buffer*& slot_buf = state.unculled_indirect_args_ring[state.unculled_indirect_args_next++ & 15u];
+      if (slot_buf == nullptr) {
         ID3D11Device* device = nullptr;
         context->GetDevice(&device);
         if (device != nullptr) {
@@ -3569,11 +3572,11 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
               .MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS,
               .StructureByteStride = 0u,
           };
-          device->CreateBuffer(&args_desc, nullptr, &state.unculled_indirect_args);
+          device->CreateBuffer(&args_desc, nullptr, &slot_buf);
           device->Release();
         }
       }
-      if (state.unculled_indirect_args != nullptr) {
+      if (slot_buf != nullptr) {
         const D3D11_BOX src_box = {
             .left = call.arguments_offset,
             .top = 0u,
@@ -3582,8 +3585,8 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
             .bottom = 1u,
             .back = 1u,
         };
-        context->CopySubresourceRegion(state.unculled_indirect_args, 0u, 0u, 0u, 0u, call.arguments, 0u, &src_box);
-        const uint32_t draw_instances = std::max(unculled_instances, 1u);
+        context->CopySubresourceRegion(slot_buf, 0u, 0u, 0u, 0u, call.arguments, 0u, &src_box);
+        const uint32_t draw_instances = std::clamp(unculled_instances, 1u, 1024u);
         const D3D11_BOX inst_box = {
             .left = 4u,
             .top = 0u,
@@ -3592,15 +3595,15 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
             .bottom = 1u,
             .back = 1u,
         };
-        context->UpdateSubresource(state.unculled_indirect_args, 0u, &inst_box, &draw_instances, 0u, 0u);
+        context->UpdateSubresource(slot_buf, 0u, &inst_box, &draw_instances, 0u, 0u);
         // Falcom VS declares instances_g at t15.
         ID3D11ShaderResourceView* saved_vs_srv = nullptr;
         context->VSGetShaderResources(15u, 1u, &saved_vs_srv);
         context->VSSetShaderResources(15u, 1u, &unculled_srv);
         if (call.indexed) {
-          context->DrawIndexedInstancedIndirect(state.unculled_indirect_args, 0u);
+          context->DrawIndexedInstancedIndirect(slot_buf, 0u);
         } else {
-          context->DrawInstancedIndirect(state.unculled_indirect_args, 0u);
+          context->DrawInstancedIndirect(slot_buf, 0u);
         }
         context->VSSetShaderResources(15u, 1u, &saved_vs_srv);
         if (saved_vs_srv != nullptr) saved_vs_srv->Release();
@@ -6294,10 +6297,8 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   const auto captured = state.probe_captured_generation.find(key);
   if (captured != state.probe_captured_generation.end() && captured->second == target_generation) return;
 
-  const uint32_t draw_cap = std::min(
-      static_cast<uint32_t>(std::clamp(std::lround(
-          std::isfinite(g_refl_probe_budget) ? g_refl_probe_budget : 16.f), 8L, 512L)),
-      16u);
+  const uint32_t draw_cap = static_cast<uint32_t>(std::clamp(std::lround(
+      std::isfinite(g_refl_probe_budget) ? g_refl_probe_budget : 128.f), 8L, 512L));
   const uint64_t triangles = StaticDrawTriangles(context, call);
   if (state.probe_frame_captures >= draw_cap) {
     state.probe_frame_deferred += 1u;
@@ -6737,7 +6738,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         SavedReplayIaVsState saved_ia_vs;
         saved_ia_vs.Save(context);
         static_cache::ReplayForProbe(
-            context, state.probe_back_generation, 12u, 80000u,
+            context, state.probe_back_generation, 24u, 150000u,
             [&](const static_cache::StaticMeshEntry& entry) {
               ID3D11GeometryShader* probe_gs = state.probe_camera_gs;
               if (entry.from_shadow) {
@@ -6778,10 +6779,6 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
                   .size = state.probe_resolution,
               };
               ReplayStaticDraw(context, replay_call, entry.from_shadow, entry.shadow_cb_slot, scene_cb, probe_draw);
-              const uint64_t replay_tris =
-                  static_cast<uint64_t>(entry.count / 3u) * std::max<uint64_t>(entry.instance_count, 1u);
-              state.probe_frame_captures += 1u;
-              state.probe_frame_triangles = std::min(state.probe_frame_triangles + replay_tris, kProbeTrianglesPerFrame);
             });
         saved_ia_vs.Restore(context);
       }
@@ -6885,7 +6882,7 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
   };
   ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, voxelize_draw);
   PassEnd(context, voxelize_row);
-  if (!call.indirect && g_wrv_static_mesh_cache >= 0.5f && state.static_cache_frame_captures < 4u) {
+  if (!call.indirect && g_wrv_static_mesh_cache >= 0.5f && state.static_cache_frame_captures < 8u) {
     ID3D11Device* cache_device = nullptr;
     context->GetDevice(&cache_device);
     if (cache_device != nullptr) {
@@ -7076,7 +7073,7 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
   // Targeted remote probe placement: every 15 frames accumulate missed/occluded distant reflective pixels into a
   // 16-byte raw buffer and read back the previous staging slot with DO_NOT_WAIT (zero GPU stall).
   const uint32_t ridx = (state.probe_extra_slots >= 1u ? (state.probe_extra_slots - 1u) : 0u);
-  const uint64_t remote_interval = (state.extra_probe_valid[ridx] ? 15u : 2u);
+  const uint64_t remote_interval = (state.extra_probe_valid[ridx] ? 15u : 4u);
   if (is_glass && g_wrv_multi_probe_remote >= 0.5f && state.probe_extra_slots >= 1u
       && state.probe_remote_target_cs != nullptr && state.probe_remote_accum != nullptr
       && state.probe_remote_accum_uav != nullptr && state.probe_cb != nullptr
@@ -9271,7 +9268,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   if (capture) {
     CaptureProbeDraw(context, call, ia, vertex, shadow, pixel_known && pixel.has_tex1);
   }
-  if (state.recapture_wave_active && g_wrv_static_mesh_cache >= 0.5f && state.frame_reissues < 12u
+  if (state.recapture_wave_active && g_wrv_static_mesh_cache >= 0.5f && state.frame_reissues < 16u
       && state.static_cache_last_voxel_replay_frame != state.frame_index
       && state.dummy_rtv != nullptr && state.albedo_uav != nullptr
       && state.normal_uav != nullptr && state.octant_raw_uav != nullptr) {
@@ -9279,7 +9276,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     SavedReplayIaVsState saved_ia_vs;
     saved_ia_vs.Save(context);
     static_cache::ReplayForVoxel(
-        context, state.capture_wave_epoch, 8u, 50000u,
+        context, state.capture_wave_epoch, 16u, 100000u,
         [&](const static_cache::StaticMeshEntry& entry) {
           ID3D11Buffer* scene_cb = (!entry.from_shadow && entry.scene_cb_slot >= 0
                                     && entry.scene_cb_slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
