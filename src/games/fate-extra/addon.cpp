@@ -111,9 +111,6 @@ namespace {
 namespace options = fate_extra::options;
 namespace shader_rules = fate_extra::shader_rules;
 
-constexpr uint32_t ARENA_FADE_HASH = 0xB5740866u;
-constexpr uint32_t RADIAL_FADE_HASH = 0xCFB19DC1u;
-constexpr uint32_t MASK_FADE_HASH = 0xFFE9E42Cu;
 std::atomic<bool> hdr10_swapchain{false};
 
 bool ShouldReplaceHdrFade(reshade::api::command_list* /*cmd_list*/) {
@@ -190,9 +187,9 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     {shader_rules::FINAL_ENCODE_HASH,
      {.crc32 = shader_rules::FINAL_ENCODE_HASH, .on_drawn = fate_extra::frame_generation::OnFinalEncodeDrawn}},
     {shader_rules::DEPTH_HASH, {.crc32 = shader_rules::DEPTH_HASH, .code = __0xDC3991AB}},
-    {ARENA_FADE_HASH, {.crc32 = ARENA_FADE_HASH, .code = __0xB5740866, .on_replace = ShouldReplaceHdrFade}},
-    {RADIAL_FADE_HASH, {.crc32 = RADIAL_FADE_HASH, .code = __0xCFB19DC1, .on_replace = ShouldReplaceHdrFade}},
-    {MASK_FADE_HASH, {.crc32 = MASK_FADE_HASH, .code = __0xFFE9E42C, .on_replace = ShouldReplaceHdrFade}},
+    {shader_rules::ARENA_FADE_HASH, {.crc32 = shader_rules::ARENA_FADE_HASH, .code = __0xB5740866, .on_replace = ShouldReplaceHdrFade}},
+    {shader_rules::RADIAL_FADE_HASH, {.crc32 = shader_rules::RADIAL_FADE_HASH, .code = __0xCFB19DC1, .on_replace = ShouldReplaceHdrFade}},
+    {shader_rules::MASK_FADE_HASH, {.crc32 = shader_rules::MASK_FADE_HASH, .code = __0xFFE9E42C, .on_replace = ShouldReplaceHdrFade}},
 };
 
 renodx::utils::settings::Settings settings = {
@@ -1832,8 +1829,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   renodx::utils::resource::Use(fdw_reason);
   shader_rules::Use(fdw_reason, {
       .depth_code = __0xDC3991AB,
+      .arena_fade_code = __0xB5740866,
+      .radial_fade_code = __0xCFB19DC1,
+      .mask_fade_code = __0xFFE9E42C,
       .upscaling_drawn = fate_extra::upscaling::OnTaauDispatched,
       .frame_generation_drawn = fate_extra::frame_generation::OnFinalEncodeDrawn,
+      .hdr_fade_should_replace = ShouldReplaceHdrFade,
   });
   renodx::mods::shader::Use(fdw_reason, custom_shaders);
   if (fdw_reason == DLL_PROCESS_ATTACH) {

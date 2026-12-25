@@ -18,6 +18,7 @@
 #include "../../utils/hash.hpp"
 #include "../../utils/log.hpp"
 #include "../../utils/pipeline.hpp"
+#include "../../utils/shader.hpp"
 #include "./shader_rules/recognize.hpp"
 #ifdef FATE_EXTRA_TRACY
 #include "./tracy_zones.hpp"
@@ -41,11 +42,18 @@ inline constexpr uint32_t FINAL_ENCODE_HASH = KnownHash(0x2AB94508u);
 inline constexpr uint32_t DEPTH_HASH = KnownHash(0xDC3991ABu);
 inline constexpr uint32_t PORTRAIT_NORMAL_HASH = KnownHash(0x703E1A8Au);
 inline constexpr uint32_t PORTRAIT_EFFECT_HASH = KnownHash(0xA8073CBBu);
+inline constexpr uint32_t ARENA_FADE_HASH = KnownHash(0xB5740866u);
+inline constexpr uint32_t RADIAL_FADE_HASH = KnownHash(0xCFB19DC1u);
+inline constexpr uint32_t MASK_FADE_HASH = KnownHash(0xFFE9E42Cu);
 
 struct Config {
   std::span<const uint8_t> depth_code;
+  std::span<const uint8_t> arena_fade_code;
+  std::span<const uint8_t> radial_fade_code;
+  std::span<const uint8_t> mask_fade_code;
   void (*upscaling_drawn)(reshade::api::command_list*) = nullptr;
   void (*frame_generation_drawn)(reshade::api::command_list*) = nullptr;
+  bool (*hdr_fade_should_replace)(reshade::api::command_list*) = nullptr;
 };
 
 struct MatchResult {
@@ -68,6 +76,9 @@ inline State state;
 inline Config config;
 inline renodx::mods::shader::CustomShader upscaling_shader;
 inline renodx::mods::shader::CustomShader frame_generation_shader;
+inline renodx::mods::shader::CustomShader arena_fade_shader;
+inline renodx::mods::shader::CustomShader radial_fade_shader;
+inline renodx::mods::shader::CustomShader mask_fade_shader;
 
 inline constexpr const char* FeatureName(Rule rule) {
   switch (rule) {
@@ -81,6 +92,12 @@ inline constexpr const char* FeatureName(Rule rule) {
       return "portrait normal";
     case Rule::PORTRAIT_EFFECT:
       return "portrait effect";
+    case Rule::ARENA_FADE:
+      return "arena fade";
+    case Rule::MASK_FADE:
+      return "mask fade";
+    case Rule::RADIAL_FADE:
+      return "radial fade";
   }
   return "unknown";
 }
@@ -170,6 +187,15 @@ inline bool OnCreatePipeline(
         case Rule::PORTRAIT_EFFECT:
           known = (hash == PORTRAIT_EFFECT_HASH);
           break;
+        case Rule::ARENA_FADE:
+          known = (hash == ARENA_FADE_HASH);
+          break;
+        case Rule::MASK_FADE:
+          known = (hash == MASK_FADE_HASH);
+          break;
+        case Rule::RADIAL_FADE:
+          known = (hash == RADIAL_FADE_HASH);
+          break;
       }
       if (known) continue;
       auto it = state.results.find(hash);
@@ -211,6 +237,18 @@ inline bool OnCreatePipeline(
               break;
             case Rule::PORTRAIT_NORMAL:
             case Rule::PORTRAIT_EFFECT:
+              break;
+            case Rule::ARENA_FADE:
+              renodx::utils::shader::AddRuntimeReplacement(device, hash, config.arena_fade_code);
+              register_draw_callback(hash, &arena_fade_shader);
+              break;
+            case Rule::MASK_FADE:
+              renodx::utils::shader::AddRuntimeReplacement(device, hash, config.mask_fade_code);
+              register_draw_callback(hash, &mask_fade_shader);
+              break;
+            case Rule::RADIAL_FADE:
+              renodx::utils::shader::AddRuntimeReplacement(device, hash, config.radial_fade_code);
+              register_draw_callback(hash, &radial_fade_shader);
               break;
           }
         } else if (result == CheckResult::DATA_MOVED || result == CheckResult::CALCULATION_CHANGED) {
@@ -266,6 +304,21 @@ inline void Use(DWORD fdw_reason, const Config& new_config) {
       frame_generation_shader = {
           .crc32 = FINAL_ENCODE_HASH,
           .on_drawn = OnFrameGenerationDrawn,
+      };
+      arena_fade_shader = {
+          .crc32 = ARENA_FADE_HASH,
+          .code = config.arena_fade_code,
+          .on_replace = config.hdr_fade_should_replace,
+      };
+      radial_fade_shader = {
+          .crc32 = RADIAL_FADE_HASH,
+          .code = config.radial_fade_code,
+          .on_replace = config.hdr_fade_should_replace,
+      };
+      mask_fade_shader = {
+          .crc32 = MASK_FADE_HASH,
+          .code = config.mask_fade_code,
+          .on_replace = config.hdr_fade_should_replace,
       };
       renodx::utils::pipeline::RegisterOnCreateCallback(OnCreatePipeline);
       reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);

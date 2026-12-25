@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -28,9 +29,12 @@ enum class Rule : uint8_t {
   DEPTH,
   PORTRAIT_NORMAL,
   PORTRAIT_EFFECT,
+  ARENA_FADE,
+  MASK_FADE,
+  RADIAL_FADE,
 };
 
-inline constexpr std::size_t RULE_COUNT = 5u;
+inline constexpr std::size_t RULE_COUNT = 8u;
 
 enum class CheckResult : uint8_t {
   MATCH,
@@ -272,6 +276,9 @@ inline const RuleSpec& GetRuleSpec(Rule rule) {
   static constexpr RuleSpec SPECS[RULE_COUNT] = {
       {true, 0.85, 5u},
       {true, 0.60, 0u},
+      {false, 0.85, 0u},
+      {false, 0.85, 0u},
+      {false, 0.85, 0u},
       {false, 0.85, 0u},
       {false, 0.85, 0u},
       {false, 0.85, 0u},
@@ -2155,6 +2162,75 @@ inline CheckResult Check(Rule rule, std::span<const uint8_t> code) {
     return CheckResult::DIFFERENT;
   }
   const uint64_t interface_hash = replace ? hashes.with_registers : hashes.no_registers;
+  if (rule == Rule::RADIAL_FADE) {
+    if (interface_hash != 0x52cc50bacd5e546bULL) {
+      return CheckResult::DIFFERENT;
+    }
+    internal::ContainerInfo info;
+    if (!internal::ReadContainer(code, &info) || info.stage != 0u || !info.code.present || info.word_count < 2u) {
+      return CheckResult::DIFFERENT;
+    }
+    const auto tok = [&](std::size_t index) {
+      return internal::ReadWord(code, static_cast<std::size_t>(info.code.offset) + 4ull * index);
+    };
+    static constexpr std::array<float, 11> RADIAL_OFFSETS = {
+        -0.08f, -0.05f, -0.03f, -0.02f, -0.01f, 0.0f, 0.01f, 0.02f, 0.03f, 0.05f, 0.08f,
+    };
+    bool has_icb = false;
+    bool has_loop = false;
+    bool has_inv11 = false;
+    std::array<uint32_t, 3> cb_sizes{};
+    std::size_t cursor = 2u;
+    while (cursor < info.word_count) {
+      const uint32_t token = tok(cursor);
+      const uint32_t opcode = token & 0x7FFu;
+      if (opcode == 53u) {
+        if (cursor + 1u >= info.word_count) {
+          return CheckResult::DIFFERENT;
+        }
+        const uint32_t length = tok(cursor + 1u);
+        if (length == 0u || cursor + length > info.word_count) {
+          return CheckResult::DIFFERENT;
+        }
+        if (length == 2u + 44u) {
+          bool icb_match = true;
+          for (std::size_t i = 0u; i < RADIAL_OFFSETS.size(); ++i) {
+            if (tok(cursor + 2u + i * 4u) != std::bit_cast<uint32_t>(RADIAL_OFFSETS[i])) {
+              icb_match = false;
+              break;
+            }
+          }
+          if (icb_match) {
+            has_icb = true;
+          }
+        }
+        cursor += length;
+        continue;
+      }
+      const uint32_t length = (token >> 24u) & 127u;
+      if (length == 0u || cursor + length > info.word_count) {
+        return CheckResult::DIFFERENT;
+      }
+      if (opcode == 89u && length >= 4u) {
+        const uint32_t slot = tok(cursor + 2u);
+        const uint32_t size = tok(cursor + 3u);
+        if (slot < cb_sizes.size()) {
+          cb_sizes[slot] = size;
+        }
+      } else if (opcode == 48u) {
+        has_loop = true;
+      }
+      for (uint32_t i = 0u; i < length; ++i) {
+        if (tok(cursor + i) == 0x3dba2e8cu) {
+          has_inv11 = true;
+        }
+      }
+      cursor += length;
+    }
+    return (has_icb && has_loop && has_inv11 && cb_sizes[0] == 46u && cb_sizes[1] == 1u && cb_sizes[2] == 6u)
+               ? CheckResult::MATCH
+               : CheckResult::DIFFERENT;
+  }
   enum class Failure {
     NONE,
     COMPUTE,
