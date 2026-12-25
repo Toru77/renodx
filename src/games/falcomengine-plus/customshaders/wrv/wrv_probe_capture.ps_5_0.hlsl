@@ -14,6 +14,7 @@
 #include "wrv_reflection_probe.hlsli"
 
 Texture2D<float4> g_albedo : register(t0);
+Texture2D<float4> g_albedo_overlay : register(t1);
 SamplerState g_albedo_sampler : register(s0);
 StructuredBuffer<WrvCachedLamp> g_wrv_lamps : register(t3);
 
@@ -40,7 +41,7 @@ struct WrvProbeOutput
   nointerpolation uint face : TEXCOORD0;
   float3 world : TEXCOORD1;
   float3 normal : TEXCOORD2;
-  float2 uv : TEXCOORD3;
+  float4 uv : TEXCOORD3;
   nointerpolation float has_uv : TEXCOORD4;
   uint rt_index : SV_RenderTargetArrayIndex;
 };
@@ -62,15 +63,27 @@ float4 main(WrvProbeOutput input) : SV_Target0
   // shadow-only proxy boxes (e.g. far islands/landmarks) do not create ghost rectangles in open sky.
   if (input.has_uv < 0.5 && distance > 64.0) discard;
 
-  const float2 sample_uv = input.uv;
-  const float2 uv_dx = ddx(sample_uv);
-  const float2 uv_dy = ddy(sample_uv);
+  const float2 sample_uv0 = float2(input.uv.x, 1.0 - input.uv.y);
+  const float2 uv0_dx = ddx(sample_uv0);
+  const float2 uv0_dy = ddy(sample_uv0);
+  const float2 sample_uv1 = float2(input.uv.z, 1.0 - input.uv.w);
+  const float2 uv1_dx = ddx(sample_uv1);
+  const float2 uv1_dy = ddy(sample_uv1);
   float3 albedo = float3(0.45, 0.45, 0.45);
   if (input.has_uv > 0.5) {
-    const float4 tex = g_albedo.SampleGrad(g_albedo_sampler, sample_uv, uv_dx, uv_dy);
+    const float4 tex = g_albedo.SampleGrad(g_albedo_sampler, sample_uv0, uv0_dx, uv0_dy);
     // Falcom opaque diffuse textures pack material masks/roughness in t0.a (often 0 on matte
     // banners and walls), so do not alpha-discard here. t0 is UNORM sRGB-encoded.
     albedo = all(isfinite(tex.rgb)) ? pow(max(tex.rgb, 0.0), 2.2) : albedo;
+    uint w1 = 0u;
+    uint h1 = 0u;
+    g_albedo_overlay.GetDimensions(w1, h1);
+    if (w1 > 0u && h1 > 0u) {
+      const float4 tex1 = g_albedo_overlay.SampleGrad(g_albedo_sampler, sample_uv1, uv1_dx, uv1_dy);
+      if (all(isfinite(tex1))) {
+        albedo = lerp(albedo, pow(max(tex1.rgb, 0.0), 2.2), saturate(tex1.a));
+      }
+    }
   }
 
   const float3 normal = normalize(input.normal);

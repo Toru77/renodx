@@ -3386,6 +3386,7 @@ struct WrvReplayDraw {
   bool bind_ps_scene_cb = false;
   ID3D11Buffer* ps_scene_cb = nullptr;
   ID3D11ShaderResourceView* ps_lamp_srv = nullptr;
+  bool keep_ps_tex1 = false;
   uint32_t size = 0u;
 };
 
@@ -3509,6 +3510,13 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
     context->PSGetShaderResources(3u, 1u, &saved_ps_lamp_srv);
     context->PSSetShaderResources(3u, 1u, &draw.ps_lamp_srv);
   }
+  const bool clear_ps_tex1 = draw.pixel_shader == state.probe_ps && !draw.keep_ps_tex1;
+  ID3D11ShaderResourceView* saved_ps_t1 = nullptr;
+  if (clear_ps_tex1) {
+    context->PSGetShaderResources(1u, 1u, &saved_ps_t1);
+    ID3D11ShaderResourceView* const null_srv = nullptr;
+    context->PSSetShaderResources(1u, 1u, &null_srv);
+  }
   if (!shadow && scene_cb != nullptr) {
     context->GSSetConstantBuffers(2u, 1u, &scene_cb);
   }
@@ -3613,6 +3621,12 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
     }
     if (shadow && shadow_slot >= 0) {
       context->VSSetConstantBuffers(static_cast<UINT>(shadow_slot), 1u, &saved_shadow_cb);
+    }
+  }
+  if (clear_ps_tex1) {
+    context->PSSetShaderResources(1u, 1u, &saved_ps_t1);
+    if (saved_ps_t1 != nullptr) {
+      saved_ps_t1->Release();
     }
   }
   if (draw.ps_lamp_srv != nullptr) {
@@ -6207,7 +6221,7 @@ inline ID3D11ShaderResourceView* GetGlobalT17ProbeCubeSrv() {
 // the clipmap accepted is the draw the probe accepts; M2.6's AO foliage exclusion is not applied, because it exists to keep
 // leaves out of the AO volume the probe does not feed.
 inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawCall& call, const WrvIaBuffers& ia,
-                             const internal::VertexShaderInfo& vertex, bool shadow) {
+                             const internal::VertexShaderInfo& vertex, bool shadow, bool ps_has_tex1) {
   WrvBackendState& state = g_backend;
   if (state.probe_tex[0] == nullptr || state.probe_ps == nullptr || state.probe_cb == nullptr) return;
   if (vertex.vs_class != falcom_world::contract::VsClass::Rigid) return;
@@ -6275,6 +6289,7 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
       .bind_ps_scene_cb = true,
       .ps_scene_cb = shadow ? nullptr : scene_cb,
       .ps_lamp_srv = state.lamp_srv,
+      .keep_ps_tex1 = !shadow && ps_has_tex1,
       .size = state.probe_resolution,
   };
   ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, probe_draw);
@@ -6292,7 +6307,7 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   if (call.indirect) state.probe_frame_indirect += 1u;
 }
 
-// Saves and restores the IA/VS/PS-t0 state mutated by static_cache::ReplayForProbe and ReplayForVoxel so the game's
+// Saves and restores the IA/VS/PS-t0..t1 state mutated by static_cache::ReplayForProbe and ReplayForVoxel so the game's
 // draw stream continues untouched after a cached replay batch.
 struct SavedReplayIaVsState {
   D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -6306,7 +6321,7 @@ struct SavedReplayIaVsState {
   UINT ib_offset = 0u;
   std::array<ID3D11Buffer*, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> vs_cbs = {};
   std::array<ID3D11ShaderResourceView*, 16> vs_srvs = {};
-  ID3D11ShaderResourceView* ps_srv0 = nullptr;
+  std::array<ID3D11ShaderResourceView*, 2> ps_srvs = {};
 
   void Save(ID3D11DeviceContext* context) {
     context->IAGetPrimitiveTopology(&topology);
@@ -6316,7 +6331,7 @@ struct SavedReplayIaVsState {
     context->IAGetIndexBuffer(&ib, &ib_format, &ib_offset);
     context->VSGetConstantBuffers(0u, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, vs_cbs.data());
     context->VSGetShaderResources(0u, static_cast<UINT>(vs_srvs.size()), vs_srvs.data());
-    context->PSGetShaderResources(0u, 1u, &ps_srv0);
+    context->PSGetShaderResources(0u, static_cast<UINT>(ps_srvs.size()), ps_srvs.data());
   }
 
   void Restore(ID3D11DeviceContext* context) {
@@ -6327,14 +6342,14 @@ struct SavedReplayIaVsState {
     context->IASetIndexBuffer(ib, ib_format, ib_offset);
     context->VSSetConstantBuffers(0u, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, vs_cbs.data());
     context->VSSetShaderResources(0u, static_cast<UINT>(vs_srvs.size()), vs_srvs.data());
-    context->PSSetShaderResources(0u, 1u, &ps_srv0);
+    context->PSSetShaderResources(0u, static_cast<UINT>(ps_srvs.size()), ps_srvs.data());
     ReleaseCom(input_layout);
     ReleaseCom(vs);
     for (auto*& buffer : vbs) ReleaseCom(buffer);
     ReleaseCom(ib);
     for (auto*& buffer : vs_cbs) ReleaseCom(buffer);
     for (auto*& view : vs_srvs) ReleaseCom(view);
-    ReleaseCom(ps_srv0);
+    for (auto*& view : ps_srvs) ReleaseCom(view);
   }
 };
 
@@ -6697,6 +6712,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
                   .bind_ps_scene_cb = true,
                   .ps_scene_cb = scene_cb,
                   .ps_lamp_srv = state.lamp_srv,
+                  .keep_ps_tex1 = entry.ps_albedo1_srv != nullptr,
                   .size = state.probe_resolution,
               };
               ReplayStaticDraw(context, replay_call, entry.from_shadow, entry.shadow_cb_slot, scene_cb, probe_draw);
@@ -6712,7 +6728,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
 }
 
 inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::DrawCall& call, const WrvIaBuffers& ia,
-                              const internal::VertexShaderInfo& vertex, bool shadow) {
+                              const internal::VertexShaderInfo& vertex, bool shadow, bool ps_has_tex1) {
   WrvBackendState& state = g_backend;
   // Only rigid casters are voxelized: skinned, wind and animated geometry is re-issued from a stale pose and bakes a
   // permanent trail, so it must never enter the static cache.
@@ -6814,7 +6830,7 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
       static_cache::CaptureDraw(cache_device, context, state.frame_index, key, call.indexed, call.count,
                                 call.instance_count, call.first, static_cast<int32_t>(call.vertex_offset),
                                 call.first_instance, shadow, vertex.scene_cb_slot, vertex.shadow_cb_slot, max_entries,
-                                state.static_cache_copy_cs, uv_slot);
+                                state.static_cache_copy_cs, uv_slot, ps_has_tex1);
       cache_device->Release();
     }
   }
@@ -9179,12 +9195,12 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     state.frame_foliage_skipped_shadow += 1u;
   }
   if (capture) {
-    CaptureStaticDraw(context, call, ia, vertex, shadow);
+    CaptureStaticDraw(context, call, ia, vertex, shadow, pixel_known && pixel.has_tex1);
   }
   // M3.22/M5: match the voxelizer's foliage exclusion so alpha-tested foliage/billboard quads without alpha-discard
   // do not rasterize as solid opaque rectangles in the reflection probe.
   if (capture) {
-    CaptureProbeDraw(context, call, ia, vertex, shadow);
+    CaptureProbeDraw(context, call, ia, vertex, shadow, pixel_known && pixel.has_tex1);
   }
   if (state.recapture_wave_active && g_wrv_static_mesh_cache >= 0.5f
       && state.static_cache_last_voxel_replay_frame != state.frame_index

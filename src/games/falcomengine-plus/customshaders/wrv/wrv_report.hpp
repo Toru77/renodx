@@ -149,6 +149,8 @@ struct PixelShaderInfo {
   // M3.24p: a Kai forward water PS whose Pass 1 draw can be reissued for the procedural wave normal, detected from its
   // own DXBC reflection with no hardcoded shader hash.
   bool water_wave_compatible = false;
+  // True when the pixel shader binds a Texture2D SRV at register t1 (2-layer wall overlay blend).
+  bool has_tex1 = false;
 };
 
 struct ShaderCache {
@@ -1520,6 +1522,7 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
           && reflection.HasInput("NORMAL", 0u) && reflection.HasInput("TANGENT", 0u)
           && reflection.HasInput("BINORMAL", 0u) && reflection.HasInput("TEXCOORD", 0u)
           && reflection.HasInput("TEXCOORD", 1u);
+      pixel.has_tex1 = reflection.FindResource(dxbc::kInputTexture, 1u) != nullptr;
       const std::unique_lock lock(internal::g_shaders.mutex);
       internal::g_shaders.pixel.insert_or_assign(info->pipeline.handle, pixel);
       continue;

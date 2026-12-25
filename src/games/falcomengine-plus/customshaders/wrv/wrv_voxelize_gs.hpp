@@ -237,7 +237,7 @@ struct WrvProbeOutput
   nointerpolation uint face : TEXCOORD0;
   float3 world : TEXCOORD1;
   float3 normal : TEXCOORD2;
-  float2 uv : TEXCOORD3;
+  float4 uv : TEXCOORD3;
   nointerpolation float has_uv : TEXCOORD4;
   uint rt_index : SV_RenderTargetArrayIndex;
 };
@@ -256,7 +256,7 @@ static const float3 kWrvProbeFaceV[6] = {
 
 // Projects one world-space triangle onto probe face `face`. Everything past the capture range is skipped, as is a triangle
 // wholly outside one face plane, so the replay never rasterizes geometry the face cannot hold.
-void EmitProbeFace(float3 world[3], float2 uv[3], bool has_uv, uint face, inout TriangleStream<WrvProbeOutput> stream)
+void EmitProbeFace(float3 world[3], float4 uv[3], bool has_uv, uint face, inout TriangleStream<WrvProbeOutput> stream)
 {
   if (face >= 6u) return;
   const float4 centre = wrv_probe_params.z >= 0.5 ? wrv_probe_back_centre : wrv_probe_front_centre;
@@ -325,7 +325,7 @@ void WrvProbeShadowGS(triangle WrvVoxelInput input[3], uint instance : SV_GSInst
 {
   float4 clip[3] = {input[0].position, input[1].position, input[2].position};
   float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)};
-  float2 uv[3] = {float2(0.0, 0.0), float2(0.0, 0.0), float2(0.0, 0.0)};
+  float4 uv[3] = {float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0)};
   if (!WrvShadowWorldTriangle(clip, world)) return;
   EmitProbeFace(world, uv, false, instance, stream);
 }
@@ -337,7 +337,7 @@ void WrvProbeCameraGS(triangle WrvVoxelInput input[3], uint instance : SV_GSInst
 {
   float4 clip[3] = {input[0].position, input[1].position, input[2].position};
   float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)};
-  float2 uv[3] = {float2(0.0, 0.0), float2(0.0, 0.0), float2(0.0, 0.0)};
+  float4 uv[3] = {float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0)};
   if (!WrvCameraWorldTriangle(clip, world)) return;
   EmitProbeFace(world, uv, false, instance, stream);
 }
@@ -347,12 +347,12 @@ void WrvProbeCameraGS(triangle WrvVoxelInput input[3], uint instance : SV_GSInst
 // its real UV register without reading NORMAL/COLOR/TANGENT by mistake.
 // Each variant folds its padding inputs multiplied by a runtime zero from b9 (range < 1e30)
 // into uv so D3DCompile cannot strip them and compact uv back to v1.
-struct WrvProbeUvReg1Input { float4 position : SV_Position; float2 uv : TEXCOORD0; };
-struct WrvProbeUvReg2Input { float4 position : SV_Position; float4 p1 : PAD0; float2 uv : TEXCOORD0; };
-struct WrvProbeUvReg3Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float2 uv : TEXCOORD0; };
-struct WrvProbeUvReg4Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 p3 : PAD2; float2 uv : TEXCOORD0; };
-struct WrvProbeUvReg5Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 p3 : PAD2; float4 p4 : PAD3; float2 uv : TEXCOORD0; };
-struct WrvProbeUvReg6Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 p3 : PAD2; float4 p4 : PAD3; float4 p5 : PAD4; float2 uv : TEXCOORD0; };
+struct WrvProbeUvReg1Input { float4 position : SV_Position; float4 uv : TEXCOORD0; };
+struct WrvProbeUvReg2Input { float4 position : SV_Position; float4 p1 : PAD0; float4 uv : TEXCOORD0; };
+struct WrvProbeUvReg3Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 uv : TEXCOORD0; };
+struct WrvProbeUvReg4Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 p3 : PAD2; float4 uv : TEXCOORD0; };
+struct WrvProbeUvReg5Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 p3 : PAD2; float4 p4 : PAD3; float4 uv : TEXCOORD0; };
+struct WrvProbeUvReg6Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 p3 : PAD2; float4 p4 : PAD3; float4 p5 : PAD4; float4 uv : TEXCOORD0; };
 
 #define WRV_PROBE_CAMERA_UV_GS(NAME, INPUT_TYPE, UV_EXPR) \
 [instance(6)] \
@@ -363,17 +363,17 @@ void NAME(triangle INPUT_TYPE input[3], uint instance : SV_GSInstanceID, \
   const float zero = step(1e30, wrv_probe_params.x); \
   float4 clip[3] = {input[0].position, input[1].position, input[2].position}; \
   float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)}; \
-  float2 uv[3] = {UV_EXPR(0), UV_EXPR(1), UV_EXPR(2)}; \
+  float4 uv[3] = {UV_EXPR(0), UV_EXPR(1), UV_EXPR(2)}; \
   if (!WrvCameraWorldTriangle(clip, world)) return; \
   EmitProbeFace(world, uv, true, instance, stream); \
 }
 
 #define WRV_PROBE_UV1(c) (input[c].uv)
-#define WRV_PROBE_UV2(c) (input[c].uv + input[c].p1.xy * zero)
-#define WRV_PROBE_UV3(c) (input[c].uv + (input[c].p1.xy + input[c].p2.xy) * zero)
-#define WRV_PROBE_UV4(c) (input[c].uv + (input[c].p1.xy + input[c].p2.xy + input[c].p3.xy) * zero)
-#define WRV_PROBE_UV5(c) (input[c].uv + (input[c].p1.xy + input[c].p2.xy + input[c].p3.xy + input[c].p4.xy) * zero)
-#define WRV_PROBE_UV6(c) (input[c].uv + (input[c].p1.xy + input[c].p2.xy + input[c].p3.xy + input[c].p4.xy + input[c].p5.xy) * zero)
+#define WRV_PROBE_UV2(c) (input[c].uv + input[c].p1 * zero)
+#define WRV_PROBE_UV3(c) (input[c].uv + (input[c].p1 + input[c].p2) * zero)
+#define WRV_PROBE_UV4(c) (input[c].uv + (input[c].p1 + input[c].p2 + input[c].p3) * zero)
+#define WRV_PROBE_UV5(c) (input[c].uv + (input[c].p1 + input[c].p2 + input[c].p3 + input[c].p4) * zero)
+#define WRV_PROBE_UV6(c) (input[c].uv + (input[c].p1 + input[c].p2 + input[c].p3 + input[c].p4 + input[c].p5) * zero)
 
 WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg1GS, WrvProbeUvReg1Input, WRV_PROBE_UV1)
 WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg2GS, WrvProbeUvReg2Input, WRV_PROBE_UV2)

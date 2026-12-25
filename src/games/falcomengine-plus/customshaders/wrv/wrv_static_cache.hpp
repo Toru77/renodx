@@ -54,6 +54,7 @@ struct StaticMeshEntry {
   std::array<ID3D11Buffer*, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> vs_cbs = {};
   std::array<ID3D11ShaderResourceView*, 16> vs_srvs = {};
   ID3D11ShaderResourceView* ps_albedo_srv = nullptr;
+  ID3D11ShaderResourceView* ps_albedo1_srv = nullptr;
   bool from_shadow = false;
   int32_t scene_cb_slot = -1;
   int32_t shadow_cb_slot = -1;
@@ -81,6 +82,7 @@ inline void ReleaseEntry(StaticMeshEntry* entry) {
   for (auto*& buffer : entry->vs_cbs) release(buffer);
   for (auto*& view : entry->vs_srvs) release(view);
   release(entry->ps_albedo_srv);
+  release(entry->ps_albedo1_srv);
   *entry = {};
 }
 
@@ -125,7 +127,8 @@ struct EntryDeleter {
 inline bool CaptureDraw(ID3D11Device* device, ID3D11DeviceContext* ctx, uint64_t frame, uint64_t key, bool indexed,
                         uint32_t count, uint32_t instance_count, uint32_t first, int32_t vertex_offset,
                         uint32_t first_instance, bool from_shadow, int32_t scene_cb_slot, int32_t shadow_cb_slot,
-                        uint32_t max_entries, ID3D11ComputeShader* copy_cs = nullptr, int32_t uv_slot = -1) {
+                        uint32_t max_entries, ID3D11ComputeShader* copy_cs = nullptr, int32_t uv_slot = -1,
+                        bool has_tex1 = false) {
   if (device == nullptr || ctx == nullptr || instance_count > 1u) return false;
   const uint32_t clamped_max_entries = std::clamp(max_entries, 64u, 2048u);
   {
@@ -488,6 +491,20 @@ inline bool CaptureDraw(ID3D11Device* device, ID3D11DeviceContext* ctx, uint64_t
       ps_t0->Release();
     }
   }
+  if (has_tex1) {
+    ID3D11ShaderResourceView* ps_t1 = nullptr;
+    ctx->PSGetShaderResources(1u, 1u, &ps_t1);
+    if (ps_t1 != nullptr) {
+      D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
+      ps_t1->GetDesc(&view_desc);
+      if (view_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D) {
+        entry->ps_albedo1_srv = ps_t1;
+        track_view(ps_t1);
+      } else {
+        ps_t1->Release();
+      }
+    }
+  }
 
   std::vector<std::shared_ptr<StaticMeshEntry>> evicted;
   bool duplicate = false;
@@ -586,8 +603,8 @@ inline uint32_t ReplayEntries(ID3D11DeviceContext* ctx, uint64_t generation, boo
     ctx->VSSetShader(entry->vs, nullptr, 0u);
     ctx->VSSetConstantBuffers(0u, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, entry->vs_cbs.data());
     ctx->VSSetShaderResources(0u, static_cast<UINT>(entry->vs_srvs.size()), entry->vs_srvs.data());
-    ID3D11ShaderResourceView* const albedo_srv = entry->ps_albedo_srv;
-    ctx->PSSetShaderResources(0u, 1u, &albedo_srv);
+    ID3D11ShaderResourceView* const albedo_srvs[2] = {entry->ps_albedo_srv, entry->ps_albedo1_srv};
+    ctx->PSSetShaderResources(0u, 2u, albedo_srvs);
     fn(*entry);
   }
   return static_cast<uint32_t>(replay.size());
