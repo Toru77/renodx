@@ -543,44 +543,78 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
   float probe_lod = 0.0;
   float3 hit_probe_centre = wrv_probe_front_centre.xyz;
   uint hit_probe_slice = 0u;
-  result.probe_result = WrvTraceProbe(position, normal, reflection_dir, probe_front, probe_hit, probe_distance);
-  if ((result.probe_result == 1u || result.probe_result == 2u) && wrv_probe_multi.x > 0u) {
-    // Multi-probe fallback: when the front probe misses or only gives a thick hit, try the two nearest valid extra probes
-    // and adopt the first exact hit together with the centre and slice that produced it.
+  if (wrv_probe_multi.x == 0u) {
+    result.probe_result = WrvTraceProbe(position, normal, reflection_dir, probe_front, probe_hit, probe_distance);
+  } else {
+    // Floor-aware multi-probe ranking: penalize vertical separation across floors/ceilings so a lower-corridor probe
+    // on the same Y level beats an upstairs camera/history probe. Keep a slight 0.95 bias for Probe 0 when roughly tied.
     uint best_slice_0 = 0u;
     uint best_slice_1 = 0u;
+    uint best_slice_2 = 0u;
     float3 best_centre_0 = 0.0;
     float3 best_centre_1 = 0.0;
-    float best_distance_0 = kWrvSsrFloatMax;
-    float best_distance_1 = kWrvSsrFloatMax;
+    float3 best_centre_2 = 0.0;
+    float best_score_0 = kWrvSsrFloatMax;
+    float best_score_1 = kWrvSsrFloatMax;
+    float best_score_2 = kWrvSsrFloatMax;
+    if (wrv_probe_front_centre.w >= 0.5) {
+      const float3 d = position - wrv_probe_front_centre.xyz;
+      best_score_0 = (length(d.xz) + abs(d.y) * 4.0) * 0.95;
+      best_centre_0 = wrv_probe_front_centre.xyz;
+      best_slice_0 = 0u;
+    }
     const uint extra_count = min(wrv_probe_multi.x, 4u);
     [loop]
     for (uint k = 1u; k <= extra_count; ++k) {
       const float4 extra = wrv_probe_extra_centres[k - 1u];
       if (extra.w < 0.5) continue;
-      const float distance = length(position - extra.xyz);
-      if (distance < best_distance_0) {
-        best_distance_1 = best_distance_0;
+      const float3 d = position - extra.xyz;
+      const float score = length(d.xz) + abs(d.y) * 4.0;
+      const uint slice = k * 6u;
+      if (score < best_score_0) {
+        best_score_2 = best_score_1;
+        best_centre_2 = best_centre_1;
+        best_slice_2 = best_slice_1;
+        best_score_1 = best_score_0;
         best_centre_1 = best_centre_0;
         best_slice_1 = best_slice_0;
-        best_distance_0 = distance;
+        best_score_0 = score;
         best_centre_0 = extra.xyz;
-        best_slice_0 = k * 6u;
-      } else if (distance < best_distance_1) {
-        best_distance_1 = distance;
+        best_slice_0 = slice;
+      } else if (score < best_score_1) {
+        best_score_2 = best_score_1;
+        best_centre_2 = best_centre_1;
+        best_slice_2 = best_slice_1;
+        best_score_1 = score;
         best_centre_1 = extra.xyz;
-        best_slice_1 = k * 6u;
+        best_slice_1 = slice;
+      } else if (score < best_score_2) {
+        best_score_2 = score;
+        best_centre_2 = extra.xyz;
+        best_slice_2 = slice;
       }
     }
     [loop]
-    for (uint candidate = 0u; candidate < 2u; ++candidate) {
-      const uint candidate_slice = candidate == 0u ? best_slice_0 : best_slice_1;
-      if (candidate_slice == 0u) break;
-      const float3 candidate_centre = candidate == 0u ? best_centre_0 : best_centre_1;
+    for (uint candidate = 0u; candidate < 3u; ++candidate) {
+      const float candidate_score = candidate == 0u ? best_score_0
+          : (candidate == 1u ? best_score_1 : best_score_2);
+      if (candidate_score >= kWrvSsrFloatMax) break;
+      const float3 candidate_centre = candidate == 0u ? best_centre_0
+          : (candidate == 1u ? best_centre_1 : best_centre_2);
+      const uint candidate_slice = candidate == 0u ? best_slice_0
+          : (candidate == 1u ? best_slice_1 : best_slice_2);
       float3 candidate_hit = 0.0;
       float candidate_distance = 0.0;
-      if (WrvTraceProbeAt(position, normal, reflection_dir, probe_front, candidate_centre, candidate_slice,
-                          candidate_hit, candidate_distance) == 3u) {
+      const uint candidate_result = WrvTraceProbeAt(position, normal, reflection_dir, probe_front, candidate_centre,
+                                                    candidate_slice, candidate_hit, candidate_distance);
+      if (candidate == 0u) {
+        result.probe_result = candidate_result;
+        probe_hit = candidate_hit;
+        probe_distance = candidate_distance;
+        hit_probe_centre = candidate_centre;
+        hit_probe_slice = candidate_slice;
+      }
+      if (candidate_result == 3u) {
         result.probe_result = 3u;
         probe_hit = candidate_hit;
         probe_distance = candidate_distance;
