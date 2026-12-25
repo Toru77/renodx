@@ -559,7 +559,10 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
     float best_score_2 = kWrvSsrFloatMax;
     if (wrv_probe_front_centre.w >= 0.5) {
       const float3 d = position - wrv_probe_front_centre.xyz;
-      best_score_0 = (length(d.xz) + abs(d.y) * 4.0) * 0.95;
+      // On the same floor (|dy| <= 3.5 m), always try the live front probe first so stale history probes never cut a
+      // Voronoi seam across the room; history/remote probes still act as fallback on miss/thick-hit and take priority
+      // on different floors (|dy| > 3.5 m).
+      best_score_0 = (abs(d.y) <= 3.5) ? -1.0 : ((length(d.xz) + abs(d.y) * 4.0) * 0.95);
       best_centre_0 = wrv_probe_front_centre.xyz;
       best_slice_0 = 0u;
     }

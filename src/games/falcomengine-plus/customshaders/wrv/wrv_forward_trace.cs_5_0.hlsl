@@ -112,7 +112,7 @@ void main(uint2 p : SV_DispatchThreadID)
   }
   else
   {
-    // Transparent glass in front of the opaque depth has no MRT normal; walk up to three texels outward along each
+    // Transparent glass in front of the opaque depth has no MRT normal; walk up to eight texels outward along each
     // cardinal side while the export stays coplanar, then take 1-sided/2-sided differences of the farthest positions so
     // 24-bit depth quantization cannot band the normal across flat panes. On steep/grazing floors where no neighbour
     // passes the tolerance, fall back to the closer r=1 neighbour on that axis before giving up to the view plane.
@@ -126,7 +126,7 @@ void main(uint2 p : SV_DispatchThreadID)
     [unroll]
     for (uint i = 0u; i < 4u; ++i)
     {
-      for (uint r = 1u; r <= 3u; ++r)
+      for (uint r = 1u; r <= 8u; ++r)
       {
         const int2 coord = int2(trace_p) + offsets[i] * (int)r;
         if (coord.x < 0 || coord.y < 0 || coord.x >= (int)full_w || coord.y >= (int)full_h) break;
@@ -202,6 +202,13 @@ void main(uint2 p : SV_DispatchThreadID)
     {
       normal = normalize(n);
       if (dot(normal, -view_dir) < 0.0) normal = -normal;
+      // Stabilize near-horizontal glass planes against 24-bit u7 depth quantization bands.
+      const float abs_ny = abs(normal.y);
+      if (abs_ny > 0.98)
+      {
+        const float3 plane_up = float3(0.0, normal.y >= 0.0 ? 1.0 : -1.0, 0.0);
+        normal = normalize(lerp(normal, plane_up, smoothstep(0.98, 0.995, abs_ny)));
+      }
     }
     else
     {

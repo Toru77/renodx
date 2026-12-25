@@ -6460,7 +6460,7 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   WrvBackendState& state = g_backend;
   if (!falcom_capture::CurrentFrameDemand().need_refl_probe) return;
   if (state.probe_tex[0] == nullptr || state.probe_ps == nullptr || state.probe_cb == nullptr) return;
-  if (vertex.vs_class != falcom_world::contract::VsClass::Rigid) return;
+  if (vertex.vs_class != falcom_world::contract::VsClass::Rigid || vertex.character_attached) return;
   if (shadow && (!vertex.shadow_world_compatible || vertex.shadow_cb_slot < 0)) return;
   if (!(call.indirect == false || call.indirect_draw_count == 1u)) return;
 
@@ -7062,7 +7062,7 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
   WrvBackendState& state = g_backend;
   // Only rigid casters are voxelized: skinned, wind and animated geometry is re-issued from a stale pose and bakes a
   // permanent trail, so it must never enter the static cache.
-  if (vertex.vs_class != falcom_world::contract::VsClass::Rigid) return;
+  if (vertex.vs_class != falcom_world::contract::VsClass::Rigid || vertex.character_attached) return;
   if (shadow && (!vertex.shadow_world_compatible || vertex.shadow_cb_slot < 0)) return;
   if (!(call.indirect == false || call.indirect_draw_count == 1u)) return;
 
@@ -9545,11 +9545,11 @@ inline void ObserveWrvDraw(falcom_capture::ObservedDraw* observed, const interna
   // Shadow casters must be rigid and non-character: a skinned draw re-issued from a stale pose bakes a permanent grey
   // trail where the character used to stand, and an alpha-tested caster would need its mask to be voxelized correctly.
   const bool shadow = dsv != nullptr && vertex.view == falcom_world::contract::VsView::Light
-      && vertex.vs_class == falcom_world::contract::VsClass::Rigid
+      && vertex.vs_class == falcom_world::contract::VsClass::Rigid && !vertex.character_attached
       && (pixel_pipeline == 0u || (pixel_known && !pixel.alpha_tested && !pixel.non_static_caster));
   const bool camera_gbuffer = dsv != nullptr && vertex.view == falcom_world::contract::VsView::Camera && rtv_count >= 2u;
-  const bool gbuffer = camera_gbuffer && vertex.vs_class == falcom_world::contract::VsClass::Rigid && pixel_known
-      && !pixel.alpha_tested && !pixel.non_static_caster;
+  const bool gbuffer = camera_gbuffer && vertex.vs_class == falcom_world::contract::VsClass::Rigid
+      && !vertex.character_attached && pixel_known && !pixel.alpha_tested && !pixel.non_static_caster;
   // Foliage leaves cast shadows through a pixel shader that does not identify them, so the caster identity is learned from
   // the camera draws instead: the (vertex buffer 0, index buffer) pair of a camera draw drawn by a foliage pixel shader is
   // a leaf caster, every other rigid camera draw a solid one.

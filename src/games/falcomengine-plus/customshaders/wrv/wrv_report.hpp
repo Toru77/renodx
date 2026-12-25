@@ -137,6 +137,9 @@ struct VertexShaderInfo {
   bool shadow_world_compatible = false;
   // Output register index (1..6) of diffuse UV0 (TEXCOORD1.xy; TEXCOORD0 is world position) for probe capture, or -1.
   int32_t texcoord0_reg = -1;
+  // True when cb_local declares Falcom character/toon parameters (excludes rigid character-attached weapons from
+  // depth-only shadow and G-buffer static captures).
+  bool character_attached = false;
 };
 
 struct PixelShaderInfo {
@@ -1532,11 +1535,23 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
     if (!pos_at_o0) {
       texcoord0_reg = -1;
     }
+    bool character_attached = false;
+    if (const dxbc::ConstantBuffer* local_layout = reflection.FindConstantBuffer("cb_local", 0u);
+        local_layout != nullptr) {
+      for (const auto& variable : local_layout->variables) {
+        if (variable.name == "toonEdgeColor_g" || variable.name == "toonEdgeIntensity_g"
+            || variable.name == "shadowGradSharpness_g") {
+          character_attached = true;
+          break;
+        }
+      }
+    }
     internal::VertexShaderInfo vertex = {
         .hash = shader_hash,
         .view = contract::ClassifyVertexView(reflection),
         .vs_class = vs_class,
         .texcoord0_reg = texcoord0_reg,
+        .character_attached = character_attached,
     };
     if (vertex.view == contract::VsView::Light) {
       for (const auto& resource : reflection.resources) {
