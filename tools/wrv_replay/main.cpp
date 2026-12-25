@@ -2338,14 +2338,7 @@ class FrameReplayer {
     if (wrv_enabled_ && wrv_planar_ref_enabled_ && !wrv_glass_done_ && wrv_has_lighting_ &&
         cmd.draw_index > wrv_lighting_draw_index_ && !IsForwardGlassDraw(cmd) &&
         cmd.rtv_count > 0u && cmd.dsv_id != kInvalidId && cmd.vs_id != kInvalidId && cmd.ps_id != kInvalidId) {
-      auto rvit = views_.find(static_cast<uint32_t>(cmd.rtvs[0]));
-      auto lvit = (wrv_lighting_cmd_.rtv_count > 0u)
-                      ? views_.find(static_cast<uint32_t>(wrv_lighting_cmd_.rtvs[0]))
-                      : views_.end();
-      if (rvit != views_.end() && lvit != views_.end() &&
-          rvit->second.record.resource_id == lvit->second.record.resource_id) {
-        wrv_post_lighting_draws_.push_back(cmd);
-      }
+      wrv_post_lighting_draws_.push_back(cmd);
     }
 
     if (wrv_enabled_ && wrv_forward_glass_enabled_ && !wrv_glass_done_ && wrv_has_lighting_ &&
@@ -2779,6 +2772,10 @@ class FrameReplayer {
     rs.DepthClipEnable = TRUE;
     if (FAILED(device_->CreateRasterizerState(&rs, &wrv_rs_))) return false;
 
+    D3D11_RASTERIZER_DESC planar_rs = rs;
+    planar_rs.CullMode = D3D11_CULL_FRONT;
+    if (FAILED(device_->CreateRasterizerState(&planar_rs, &wrv_planar_rs_))) return false;
+
     D3D11_DEPTH_STENCIL_DESC ds = {};
     ds.DepthEnable = TRUE;
     ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
@@ -3032,14 +3029,46 @@ class FrameReplayer {
     const size_t record_count = raw_bytes.size() / sizeof(LightParamCpu);
     const auto* records = reinterpret_cast<const LightParamCpu*>(raw_bytes.data());
     std::vector<WrvCachedLamp> upload(kWrvLampCapacity);
+    std::unordered_map<uint64_t, uint32_t> key_to_slot;
+    uint32_t raw_active = 0u;
     uint32_t count = 0u;
-    for (size_t i = 0u; i < record_count && count < kWrvLampCapacity; ++i) {
+    const auto mix_key64 = [](uint64_t h, uint64_t v) {
+      return h ^ (v + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u));
+    };
+    const auto quantize = [](float value, float scale) {
+      return static_cast<int64_t>(std::llround(static_cast<double>(value) * scale));
+    };
+    for (size_t i = 0u; i < record_count; ++i) {
       const LightParamCpu& rec = records[i];
       const float color_max = std::max({rec.color[0], rec.color[1], rec.color[2]});
       if (!std::isfinite(rec.radius) || rec.radius <= 0.0f || !std::isfinite(color_max) || color_max <= 0.0f) {
         continue;
       }
-      WrvCachedLamp& lamp = upload[count++];
+      ++raw_active;
+      const float vec_len_sq = rec.vec[0] * rec.vec[0] + rec.vec[1] * rec.vec[1] + rec.vec[2] * rec.vec[2];
+      const bool is_spot = rec.spot_angle_inv > 0.0f && vec_len_sq > 1e-6f;
+      // Match QuantizedLampKey in wrv_backend.hpp: 1 cm position quantization,
+      // spot flag, and 1/16 quantized spot direction when is_spot is true.
+      uint64_t key = 0x9E3779B97F4A7C15ull;
+      key = mix_key64(key, static_cast<uint64_t>(quantize(rec.pos[0], 100.0f)));
+      key = mix_key64(key, static_cast<uint64_t>(quantize(rec.pos[1], 100.0f)));
+      key = mix_key64(key, static_cast<uint64_t>(quantize(rec.pos[2], 100.0f)));
+      key = mix_key64(key, static_cast<uint64_t>(is_spot ? 1u : 0u));
+      if (is_spot) {
+        key = mix_key64(key, static_cast<uint64_t>(quantize(rec.vec[0], 16.0f)));
+        key = mix_key64(key, static_cast<uint64_t>(quantize(rec.vec[1], 16.0f)));
+        key = mix_key64(key, static_cast<uint64_t>(quantize(rec.vec[2], 16.0f)));
+      }
+      uint32_t slot = 0u;
+      auto it = key_to_slot.find(key);
+      if (it != key_to_slot.end()) {
+        slot = it->second;
+      } else {
+        if (count >= kWrvLampCapacity) continue;
+        slot = count++;
+        key_to_slot.emplace(key, slot);
+      }
+      WrvCachedLamp& lamp = upload[slot];
       lamp.pos_radius[0] = rec.pos[0];
       lamp.pos_radius[1] = rec.pos[1];
       lamp.pos_radius[2] = rec.pos[2];
@@ -3051,8 +3080,6 @@ class FrameReplayer {
       lamp.spot_dir_angle[0] = rec.vec[0];
       lamp.spot_dir_angle[1] = rec.vec[1];
       lamp.spot_dir_angle[2] = rec.vec[2];
-      const float vec_len_sq = rec.vec[0] * rec.vec[0] + rec.vec[1] * rec.vec[1] + rec.vec[2] * rec.vec[2];
-      const bool is_spot = rec.spot_angle_inv > 0.0f && vec_len_sq > 1e-6f;
       lamp.spot_dir_angle[3] = is_spot ? rec.spot_angle_inv : 0.0f;
       lamp.params[0] = rec.attenuation_angle;
       lamp.params[1] = rec.radius_inv;
@@ -3061,8 +3088,8 @@ class FrameReplayer {
     }
     wrv_lamp_count_ = count;
     context_->UpdateSubresource(lamp_buffer_.Get(), 0u, nullptr, upload.data(), 0u, 0u);
-    std::cout << std::format("WRV lamps: res={} bytes={} records={} extracted_active={}\n",
-                             res_id, raw_bytes.size(), record_count, wrv_lamp_count_);
+    std::cout << std::format("WRV lamps: res={} bytes={} records={} raw_active={} unique_uploaded={}\n",
+                             res_id, raw_bytes.size(), record_count, raw_active, wrv_lamp_count_);
   }
 
   void UploadWrvProbeAndClipmap() {
@@ -3537,6 +3564,9 @@ class FrameReplayer {
     uint64_t hole_px = 0u;
     double luma_sum = 0.0;
     double luma_sum_valid = 0.0;
+    float max_rgb = -1.0f;
+    uint32_t max_x = 0u, max_y = 0u;
+    float max_r = 0.0f, max_g = 0.0f, max_b = 0.0f, max_a = 0.0f;
     for (uint32_t y = 0u; y < h; ++y) {
       const uint16_t* srow = reinterpret_cast<const uint16_t*>(
           static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch);
@@ -3545,6 +3575,18 @@ class FrameReplayer {
         const float g = HalfToFloat(srow[x * 4u + 1u]);
         const float b = HalfToFloat(srow[x * 4u + 2u]);
         const float a = HalfToFloat(srow[x * 4u + 3u]);
+        if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b)) {
+          const float px_max = std::max(r, std::max(g, b));
+          if (px_max > max_rgb) {
+            max_rgb = px_max;
+            max_x = x;
+            max_y = y;
+            max_r = r;
+            max_g = g;
+            max_b = b;
+            max_a = a;
+          }
+        }
         if (a > 0.0f) {
           ++valid_px;
           if (a < 0.75f) ++hole_px;
@@ -3560,10 +3602,142 @@ class FrameReplayer {
     }
     context_->Unmap(staging.Get(), 0u);
     std::cout << std::format(
-        "{}: nonzero_rgb={} valid(a>0)={} holes(0<a<0.75)={} mean_luma_nz={:.5f} mean_luma_valid={:.5f}\n",
+        "{}: nonzero_rgb={} valid(a>0)={} holes(0<a<0.75)={} mean_luma_nz={:.5f} mean_luma_valid={:.5f} "
+        "max_rgb={:.3f} at ({},{}) rgba=({:.3f},{:.3f},{:.3f},{:.3f})\n",
         label, nonzero_rgb, valid_px, hole_px,
         nonzero_rgb > 0u ? (luma_sum / static_cast<double>(nonzero_rgb)) : 0.0,
-        valid_px > 0u ? (luma_sum_valid / static_cast<double>(valid_px)) : 0.0);
+        valid_px > 0u ? (luma_sum_valid / static_cast<double>(valid_px)) : 0.0,
+        max_rgb, max_x, max_y, max_r, max_g, max_b, max_a);
+  }
+
+  void LogProbeColourStats(const char* label, ID3D11Texture2D* col_tex, ID3D11Texture2D* depth_u32_tex) {
+    if (!col_tex || !depth_u32_tex) return;
+    context_->Flush();
+
+    D3D11_TEXTURE2D_DESC csrc = {};
+    col_tex->GetDesc(&csrc);
+    D3D11_TEXTURE2D_DESC csd = {};
+    csd.Width = csrc.Width;
+    csd.Height = csrc.Height;
+    csd.MipLevels = 1u;
+    csd.ArraySize = 6u;
+    csd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    csd.SampleDesc.Count = 1u;
+    csd.Usage = D3D11_USAGE_STAGING;
+    csd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> col_stage;
+    if (FAILED(device_->CreateTexture2D(&csd, nullptr, &col_stage))) return;
+
+    D3D11_TEXTURE2D_DESC dsd = csd;
+    dsd.Format = DXGI_FORMAT_R32_UINT;
+    ComPtr<ID3D11Texture2D> dep_stage;
+    if (FAILED(device_->CreateTexture2D(&dsd, nullptr, &dep_stage))) return;
+
+    for (uint32_t f = 0u; f < 6u; ++f) {
+      context_->CopySubresourceRegion(col_stage.Get(), f, 0u, 0u, 0u,
+                                      col_tex, D3D11CalcSubresource(0u, f, csrc.MipLevels), nullptr);
+      context_->CopySubresourceRegion(dep_stage.Get(), f, 0u, 0u, 0u,
+                                      depth_u32_tex, f, nullptr);
+    }
+
+    struct BrightTexel {
+      float raw_max = -1.0f;
+      uint32_t face = 0u, x = 0u, y = 0u;
+      float r = 0.0f, g = 0.0f, b = 0.0f, a = 0.0f;
+      float ur = 0.0f, ug = 0.0f, ub = 0.0f;
+      float depth_m = -1.0f;
+    };
+    std::array<BrightTexel, 3> top = {};
+    float overall_max_raw = -1.0f;
+    float overall_max_unpremul = -1.0f;
+    float raw_at_max[4] = {};
+    uint64_t gt_10 = 0u;
+    uint64_t gt_100 = 0u;
+    uint64_t unpremul_gt_10 = 0u;
+    uint64_t unpremul_gt_100 = 0u;
+
+    for (uint32_t f = 0u; f < 6u; ++f) {
+      D3D11_MAPPED_SUBRESOURCE cm = {}, dm = {};
+      if (FAILED(context_->Map(col_stage.Get(), f, D3D11_MAP_READ, 0u, &cm))) continue;
+      const bool has_d = SUCCEEDED(context_->Map(dep_stage.Get(), f, D3D11_MAP_READ, 0u, &dm));
+      for (uint32_t y = 0u; y < csrc.Height; ++y) {
+        const uint16_t* crow = reinterpret_cast<const uint16_t*>(
+            static_cast<const uint8_t*>(cm.pData) + static_cast<size_t>(y) * cm.RowPitch);
+        const uint32_t* drow = has_d
+            ? reinterpret_cast<const uint32_t*>(
+                  static_cast<const uint8_t*>(dm.pData) + static_cast<size_t>(y) * dm.RowPitch)
+            : nullptr;
+        for (uint32_t x = 0u; x < csrc.Width; ++x) {
+          const float r = HalfToFloat(crow[x * 4u + 0u]);
+          const float g = HalfToFloat(crow[x * 4u + 1u]);
+          const float b = HalfToFloat(crow[x * 4u + 2u]);
+          const float a = HalfToFloat(crow[x * 4u + 3u]);
+          if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) continue;
+          const float raw_max = std::max(r, std::max(g, b));
+          const float denom = std::max(a, 1e-4f);
+          const float ur = r / denom;
+          const float ug = g / denom;
+          const float ub = b / denom;
+          const float u_max = std::max(ur, std::max(ug, ub));
+          if (raw_max > 10.0f) ++gt_10;
+          if (raw_max > 100.0f) ++gt_100;
+          if (u_max > 10.0f) ++unpremul_gt_10;
+          if (u_max > 100.0f) ++unpremul_gt_100;
+          if (raw_max > overall_max_raw) {
+            overall_max_raw = raw_max;
+            raw_at_max[0] = r;
+            raw_at_max[1] = g;
+            raw_at_max[2] = b;
+            raw_at_max[3] = a;
+          }
+          if (u_max > overall_max_unpremul) overall_max_unpremul = u_max;
+          if (raw_max > top[2].raw_max) {
+            BrightTexel t;
+            t.raw_max = raw_max;
+            t.face = f;
+            t.x = x;
+            t.y = y;
+            t.r = r;
+            t.g = g;
+            t.b = b;
+            t.a = a;
+            t.ur = ur;
+            t.ug = ug;
+            t.ub = ub;
+            if (drow && drow[x] != 0xFFFFFFFFu) {
+              t.depth_m = static_cast<float>((drow[x] & 0x7FFFFFFFu) >> 12u) * (kProbeRange / 524287.0f);
+            }
+            if (raw_max > top[0].raw_max) {
+              top[2] = top[1];
+              top[1] = top[0];
+              top[0] = t;
+            } else if (raw_max > top[1].raw_max) {
+              top[2] = top[1];
+              top[1] = t;
+            } else {
+              top[2] = t;
+            }
+          }
+        }
+      }
+      if (has_d) context_->Unmap(dep_stage.Get(), f);
+      context_->Unmap(col_stage.Get(), f);
+    }
+
+    std::cout << std::format(
+        "PROBE_COLOUR_STATS [{}]: max_raw_rgb={:.3f} rgba_at_max=({:.3f},{:.3f},{:.3f},{:.3f}) "
+        "max_unpremul_rgb={:.3f} raw>10={} raw>100={} unpremul>10={} unpremul>100={}\n",
+        label, overall_max_raw, raw_at_max[0], raw_at_max[1], raw_at_max[2], raw_at_max[3],
+        overall_max_unpremul, gt_10, gt_100, unpremul_gt_10, unpremul_gt_100);
+    for (size_t i = 0; i < top.size(); ++i) {
+      if (top[i].raw_max < 0.0f) continue;
+      std::cout << std::format(
+          "  top[{}]: face={} ({},{}) raw=({:.3f},{:.3f},{:.3f},{:.3f}) "
+          "unpremul=({:.3f},{:.3f},{:.3f}) depth_m={:.4f}\n",
+          i, top[i].face, top[i].x, top[i].y,
+          top[i].r, top[i].g, top[i].b, top[i].a,
+          top[i].ur, top[i].ug, top[i].ub, top[i].depth_m);
+    }
   }
 
   void RunForwardGlassTrace(const fs::path& out_dir) {
@@ -5138,6 +5312,8 @@ void main(uint2 trace_p : SV_DispatchThreadID)
         }
         std::cout << std::format("Captured {} draws into remote probe at ({:.4f}, {:.4f}, {:.4f}).\n",
                                  remote_draws, remote_pos[0], remote_pos[1], remote_pos[2]);
+        LogProbeColourStats("remote_probe_colour[after_capture]",
+                            remote_probe_colour_.Get(), remote_probe_depth_u32_.Get());
 
         // Step R3: Run wrv_probe_colour.cs_5_0.hlsl + mips on remote probe slices with front_centre = remote_pos.
         if (scene_copy_srv && wrv_probe_col_cs_ && wrv_probe_mips_cs_) {
@@ -5197,6 +5373,8 @@ void main(uint2 trace_p : SV_DispatchThreadID)
             UnbindAllSrvs();
           }
           std::cout << "Dispatched wrv_probe_colour + mips on remote probe slices.\n";
+          LogProbeColourStats("remote_probe_colour[after_screen_pass]",
+                              remote_probe_colour_.Get(), remote_probe_depth_u32_.Get());
         }
 
         // Step R4: Save remote_probe_panorama.png and remote_probe_colour.png.
@@ -5561,10 +5739,119 @@ void main(uint2 trace_p : SV_DispatchThreadID)
         float view_m[16], view_inv_m[16], vp_m[16], vp_inv_m[16];
         mul4(&f[0], R, view_m);          // view_mirror = view * R
         mul4(R, &f[16], view_inv_m);     // viewInv_mirror = R * viewInv
+
+        float proj_m[16], proj_inv_m[16];
+        std::memcpy(proj_m, &f[32], sizeof(proj_m));
+        std::memcpy(proj_inv_m, &f[48], sizeof(proj_inv_m));
         mul4(&f[64], R, vp_m);           // viewProj_mirror = viewProj * R
         mul4(R, &f[80], vp_inv_m);       // viewProjInv_mirror = R * viewProjInv
+
+        auto inv4 = [](const float m[16], float out[16]) -> bool {
+          double aug[4][8] = {};
+          for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) aug[r][c] = static_cast<double>(m[r * 4 + c]);
+            aug[r][4 + r] = 1.0;
+          }
+          for (int col = 0; col < 4; ++col) {
+            int piv = col;
+            double best = std::abs(aug[col][col]);
+            for (int r = col + 1; r < 4; ++r) {
+              const double v = std::abs(aug[r][col]);
+              if (v > best) {
+                best = v;
+                piv = r;
+              }
+            }
+            if (best < 1e-12) return false;
+            if (piv != col) {
+              for (int k = 0; k < 8; ++k) std::swap(aug[col][k], aug[piv][k]);
+            }
+            const double diag = aug[col][col];
+            for (int k = 0; k < 8; ++k) aug[col][k] /= diag;
+            for (int r = 0; r < 4; ++r) {
+              if (r == col) continue;
+              const double factor = aug[r][col];
+              for (int k = 0; k < 8; ++k) aug[r][k] -= factor * aug[col][k];
+            }
+          }
+          for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) out[r * 4 + c] = static_cast<float>(aug[r][4 + c]);
+          }
+          return true;
+        };
+
+        auto mul4_vec = [](const float m[16], const float v[4], float out[4]) {
+          for (int r = 0; r < 4; ++r) {
+            out[r] = m[r * 4 + 0] * v[0] + m[r * 4 + 1] * v[1] +
+                     m[r * 4 + 2] * v[2] + m[r * 4 + 3] * v[3];
+          }
+        };
+
+        if (wrv_depth_inverted_) {
+          // Oblique near-plane clip for world y >= wrv_planar_ref_y_ + 0.05f.
+          const float clip_y = wrv_planar_ref_y_ + 0.05f;
+          const float P_world[4] = {0.0f, 1.0f, 0.0f, -clip_y};
+          float P_view[4] = {};
+          for (int c = 0; c < 4; ++c) {
+            float sum = 0.0f;
+            for (int r = 0; r < 4; ++r) sum += P_world[r] * view_inv_m[r * 4 + c];
+            P_view[c] = sum;
+          }
+          const float Q_clip[4] = {
+              P_view[0] >= 0.0f ? 1.0f : -1.0f,
+              P_view[1] >= 0.0f ? 1.0f : -1.0f,
+              1e-4f,
+              1.0f};
+          float Q_view[4] = {};
+          mul4_vec(&f[48], Q_clip, Q_view);
+          if (Q_view[3] < 0.0f) {
+            for (int i = 0; i < 4; ++i) Q_view[i] = -Q_view[i];
+          }
+          const float M3[4] = {proj_m[12], proj_m[13], proj_m[14], proj_m[15]};
+          const float w_q = M3[0] * Q_view[0] + M3[1] * Q_view[1] + M3[2] * Q_view[2] + M3[3] * Q_view[3];
+          const float p_q = P_view[0] * Q_view[0] + P_view[1] * Q_view[1] + P_view[2] * Q_view[2] + P_view[3] * Q_view[3];
+          if (w_q > 1e-6f && p_q > 1e-6f) {
+            const float scale = w_q / p_q;
+            float proj_oblique[16], proj_inv_oblique[16];
+            std::memcpy(proj_oblique, proj_m, sizeof(proj_oblique));
+            for (int c = 0; c < 4; ++c) {
+              proj_oblique[8 + c] = M3[c] - scale * P_view[c];
+            }
+            if (inv4(proj_oblique, proj_inv_oblique)) {
+              float vp_oblique[16], vp_inv_oblique[16];
+              mul4(proj_oblique, view_m, vp_oblique);
+              mul4(view_inv_m, proj_inv_oblique, vp_inv_oblique);
+              std::memcpy(proj_m, proj_oblique, sizeof(proj_m));
+              std::memcpy(proj_inv_m, proj_inv_oblique, sizeof(proj_inv_m));
+              std::memcpy(vp_m, vp_oblique, sizeof(vp_m));
+              std::memcpy(vp_inv_m, vp_inv_oblique, sizeof(vp_inv_m));
+
+              const float p_above[4] = {128.0f, -52.0f, -490.0f, 1.0f};
+              const float p_below[4] = {128.0f, -58.0f, -490.0f, 1.0f};
+              float c_above[4] = {}, c_below[4] = {};
+              mul4_vec(vp_m, p_above, c_above);
+              mul4_vec(vp_m, p_below, c_below);
+              const float z_above = c_above[2] / std::max(std::abs(c_above[3]), 1e-9f);
+              const float z_below = c_below[2] / std::max(std::abs(c_below[3]), 1e-9f);
+              std::cout << std::format(
+                  "Planar oblique clip: clip_y={:.3f} w_q={:.6f} p_q={:.6f} scale={:.6f} "
+                  "P_view=({:.4f},{:.4f},{:.4f},{:.4f}) test_above_z/w={:.6f} test_below_z/w={:.6f}\n",
+                  clip_y, w_q, p_q, scale,
+                  P_view[0], P_view[1], P_view[2], P_view[3],
+                  z_above, z_below);
+            } else {
+              std::cerr << "Planar oblique clip: failed to invert proj_oblique.\n";
+            }
+          } else {
+            std::cerr << std::format(
+                "Planar oblique clip skipped: w_q={:.6f} p_q={:.6f}\n", w_q, p_q);
+          }
+        }
+
         std::memcpy(&f[0], view_m, sizeof(view_m));
         std::memcpy(&f[16], view_inv_m, sizeof(view_inv_m));
+        std::memcpy(&f[32], proj_m, sizeof(proj_m));
+        std::memcpy(&f[48], proj_inv_m, sizeof(proj_inv_m));
         std::memcpy(&f[64], vp_m, sizeof(vp_m));
         std::memcpy(&f[80], vp_inv_m, sizeof(vp_inv_m));
 
@@ -5746,7 +6033,7 @@ void main(uint2 trace_p : SV_DispatchThreadID)
           }
         };
 
-        // Pass P1: Replay opaque G-buffer draws into cloned MRTs with mirrored cb_scene and CULL_NONE.
+        // Pass P1: Replay opaque G-buffer draws into cloned MRTs with mirrored cb_scene and CULL_FRONT.
         uint32_t planar_gbuf_draws = 0u;
         uint32_t planar_vs_cb_patched = 0u;
         uint32_t planar_ps_cb_patched = 0u;
@@ -5794,7 +6081,7 @@ void main(uint2 trace_p : SV_DispatchThreadID)
             }
           }
           context_->OMSetDepthStencilState(ds, gcmd.stencil_ref);
-          context_->RSSetState(wrv_rs_.Get());  // D3D11_CULL_NONE for mirrored winding!
+          context_->RSSetState(wrv_planar_rs_.Get());  // D3D11_CULL_FRONT for mirrored winding!
           const uint32_t vp_count = std::min(gcmd.viewport_count, kMaxViewports);
           context_->RSSetViewports(vp_count, (vp_count > 0u) ? gcmd.viewports : nullptr);
           const uint32_t sc_count = std::min(gcmd.scissor_count, kMaxScissors);
@@ -5918,7 +6205,7 @@ void main(uint2 trace_p : SV_DispatchThreadID)
           std::cout << std::format("Planar lighting pass: replayed draw {} (remapped {} G-buffer SRVs).\n",
                                    wrv_lighting_cmd_.draw_index, remapped_srvs);
 
-          // Pass P3: Replay non-glass forward draws with mirror DSV + mirrored cb_scene + CULL_NONE.
+          // Pass P3: Replay non-glass forward draws with mirror DSV + mirrored cb_scene + CULL_FRONT.
           ID3D11DepthStencilView* mirror_dsv = nullptr;
           if (main_dsv_res != kInvalidId) {
             if (auto cit = res_clones.find(main_dsv_res); cit != res_clones.end()) {
@@ -5927,6 +6214,10 @@ void main(uint2 trace_p : SV_DispatchThreadID)
           }
           uint32_t planar_fwd_draws = 0u;
           for (const CmdDraw& fcmd : wrv_post_lighting_draws_) {
+            auto rvit = views_.find(static_cast<uint32_t>(fcmd.rtvs[0]));
+            if (rvit == views_.end() || rvit->second.record.resource_id != wrv_glass_rtv0_res_id_) {
+              continue;
+            }
             UnbindAllSrvs();
             UnbindComputeUavs();
             UnbindRenderTargets();
@@ -5948,7 +6239,7 @@ void main(uint2 trace_p : SV_DispatchThreadID)
                   it != ds_states_.end()) fds = it->second.Get();
             }
             context_->OMSetDepthStencilState(fds, fcmd.stencil_ref);
-            context_->RSSetState(wrv_rs_.Get());
+            context_->RSSetState(wrv_planar_rs_.Get());  // D3D11_CULL_FRONT for mirrored winding!
             const uint32_t fvp_count = std::min(fcmd.viewport_count, kMaxViewports);
             context_->RSSetViewports(fvp_count, (fvp_count > 0u) ? fcmd.viewports : nullptr);
             const uint32_t fsc_count = std::min(fcmd.scissor_count, kMaxScissors);
@@ -6136,6 +6427,10 @@ void main(uint2 trace_p : SV_DispatchThreadID)
                     const fs::path preplay_path = out_dir / "planar_replayed_frame.png";
                     if (SavePngBgra8(preplay_path, ww, wh, comp_bgra)) {
                       std::cout << "Saved " << preplay_path.string() << "\n";
+                    }
+                    const fs::path ppretaa_path = out_dir / "planar_pretaa.png";
+                    if (SavePngBgra8(ppretaa_path, ww, wh, comp_bgra)) {
+                      std::cout << "Saved " << ppretaa_path.string() << "\n";
                     }
                   }
                 }
@@ -6416,6 +6711,7 @@ void main(uint2 trace_p : SV_DispatchThreadID)
           std::vector<float> scene_buf;
           if (read_rgba16f(it->second.tex2d.Get(), &scene_buf)) {
             std::vector<uint16_t> comp_half(px_count * 4u, 0u);
+            std::vector<uint8_t> remote_pretaa_bgra(px_count * 4u, 0u);
             for (size_t i = 0u; i < px_count; ++i) {
               const float r = scene_buf[i * 4u + 0u] + delta_buf[i * 4u + 0u];
               const float g = scene_buf[i * 4u + 1u] + delta_buf[i * 4u + 1u];
@@ -6425,6 +6721,14 @@ void main(uint2 trace_p : SV_DispatchThreadID)
               comp_half[i * 4u + 1u] = FloatToHalf(g);
               comp_half[i * 4u + 2u] = FloatToHalf(b);
               comp_half[i * 4u + 3u] = FloatToHalf(a);
+              remote_pretaa_bgra[i * 4u + 0u] = LinearToSrgb8Clamp(b);
+              remote_pretaa_bgra[i * 4u + 1u] = LinearToSrgb8Clamp(g);
+              remote_pretaa_bgra[i * 4u + 2u] = LinearToSrgb8Clamp(r);
+              remote_pretaa_bgra[i * 4u + 3u] = 255u;
+            }
+            const fs::path rpretaa_path = out_dir / "remote_pretaa.png";
+            if (SavePngBgra8(rpretaa_path, ww, wh, remote_pretaa_bgra)) {
+              std::cout << "Saved " << rpretaa_path.string() << "\n";
             }
             D3D11_TEXTURE2D_DESC cd = lit_desc;
             cd.Width = ww;
@@ -6714,6 +7018,7 @@ void main(uint2 trace_p : SV_DispatchThreadID)
   ComPtr<ID3D11Buffer> cb_pass_;
   ComPtr<ID3D11Buffer> cb_refl_;
   ComPtr<ID3D11RasterizerState> wrv_rs_;
+  ComPtr<ID3D11RasterizerState> wrv_planar_rs_;
   ComPtr<ID3D11DepthStencilState> wrv_ds_;
   ComPtr<ID3D11BlendState> wrv_bs_;
   ComPtr<ID3D11SamplerState> wrv_linear_samp_;
