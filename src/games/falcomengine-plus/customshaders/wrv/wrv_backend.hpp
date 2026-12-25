@@ -519,6 +519,7 @@ struct WrvBackendState {
   uint64_t probe_remote_last_dispatch_frame = 0u;
   uint64_t static_cache_last_probe_replay_frame = std::numeric_limits<uint64_t>::max();
   uint64_t static_cache_last_voxel_replay_frame = std::numeric_limits<uint64_t>::max();
+  ID3D11ComputeShader* static_cache_copy_cs = nullptr;
 
   // Constant buffers and pipelines.
   ID3D11Buffer* clipmap_cb = nullptr;
@@ -1597,6 +1598,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   ReleaseCom(state.reflection_cb);
   ReleaseCom(state.probe_cb);
   ReleaseReflectionProbe(state);
+  ReleaseCom(state.static_cache_copy_cs);
   static_cache::Clear();
   instance_cull::Release();
   ReleaseSceneCbCopy(state);
@@ -2095,6 +2097,11 @@ inline bool EnsureSharedPipeline(ID3D11Device* device) {
 #if defined(__wrv_probe_remote_target_EMBED_FILE)
   if (state.probe_remote_target_cs == nullptr) {
     CreateComputeShader(device, __wrv_probe_remote_target, &state.probe_remote_target_cs);
+  }
+#endif
+#if defined(__wrv_static_cache_copy_EMBED_FILE)
+  if (state.static_cache_copy_cs == nullptr) {
+    CreateComputeShader(device, __wrv_static_cache_copy, &state.static_cache_copy_cs);
   }
 #endif
   if (state.radiance_cs == nullptr) {
@@ -6715,7 +6722,8 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
           std::lround(std::isfinite(g_wrv_static_mesh_cache_max) ? g_wrv_static_mesh_cache_max : 512.f), 64L, 2048L));
       static_cache::CaptureDraw(cache_device, context, state.frame_index, key, call.indexed, call.count,
                                 call.instance_count, call.first, static_cast<int32_t>(call.vertex_offset),
-                                call.first_instance, shadow, vertex.scene_cb_slot, vertex.shadow_cb_slot, max_entries);
+                                call.first_instance, shadow, vertex.scene_cb_slot, vertex.shadow_cb_slot, max_entries,
+                                state.static_cache_copy_cs);
       cache_device->Release();
     }
   }

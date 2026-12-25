@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <shared_mutex>
 #include <unordered_map>
@@ -16,6 +17,12 @@
 #include <vector>
 
 namespace falcom_wrv::static_cache {
+
+inline constexpr uint32_t kMaxStaticCacheSlots = 2048u;
+inline constexpr uint32_t kInstanceStrideBytes = 160u;
+inline constexpr uint64_t kInstanceBufferBytes =
+    static_cast<uint64_t>(kMaxStaticCacheSlots) * static_cast<uint64_t>(kInstanceStrideBytes);
+inline constexpr uint32_t kInvalidInstanceSlot = (std::numeric_limits<uint32_t>::max)();
 
 struct StaticCacheStats {
   uint32_t entries = 0u;
@@ -54,6 +61,7 @@ struct StaticMeshEntry {
   uint64_t last_probe_gen = 0u;
   uint64_t last_voxel_epoch = 0u;
   uint64_t snapshot_bytes = 0u;
+  uint32_t instance_slot = kInvalidInstanceSlot;
   std::vector<uint64_t> tracked_handles;
 };
 
@@ -75,30 +83,49 @@ inline void ReleaseEntry(StaticMeshEntry* entry) {
   *entry = {};
 }
 
+struct StaticCacheState {
+  std::shared_mutex mutex;
+  std::unordered_map<uint64_t, std::shared_ptr<StaticMeshEntry>> entries;
+  StaticCacheStats stats;
+  ID3D11Buffer* instances_buf = nullptr;
+  ID3D11ShaderResourceView* instances_srv = nullptr;
+  ID3D11UnorderedAccessView* instances_uav = nullptr;
+  ID3D11Buffer* cb1_scratch_buf = nullptr;
+  ID3D11UnorderedAccessView* cb1_scratch_uav = nullptr;
+  ID3D11Buffer* copy_params_cb = nullptr;
+  std::vector<uint32_t> free_slots;
+  uint32_t next_slot = 0u;
+  bool instance_pool_counted = false;
+};
+
+inline StaticCacheState g_static_cache;
+
 namespace internal {
+
+inline void ReturnInstanceSlot(uint32_t slot) {
+  if (slot == kInvalidInstanceSlot) return;
+  const std::unique_lock lock(g_static_cache.mutex);
+  if (slot < g_static_cache.next_slot) {
+    g_static_cache.free_slots.push_back(slot);
+  }
+}
 
 struct EntryDeleter {
   void operator()(StaticMeshEntry* entry) const {
+    const uint32_t slot = entry->instance_slot;
     ReleaseEntry(entry);
     delete entry;
+    ReturnInstanceSlot(slot);
   }
 };
 
 }  // namespace internal
 
-struct StaticCacheState {
-  std::shared_mutex mutex;
-  std::unordered_map<uint64_t, std::shared_ptr<StaticMeshEntry>> entries;
-  StaticCacheStats stats;
-};
-
-inline StaticCacheState g_static_cache;
-
 inline bool CaptureDraw(ID3D11Device* device, ID3D11DeviceContext* ctx, uint64_t frame, uint64_t key, bool indexed,
                         uint32_t count, uint32_t instance_count, uint32_t first, int32_t vertex_offset,
                         uint32_t first_instance, bool from_shadow, int32_t scene_cb_slot, int32_t shadow_cb_slot,
-                        uint32_t max_entries) {
-  if (device == nullptr || ctx == nullptr) return false;
+                        uint32_t max_entries, ID3D11ComputeShader* copy_cs = nullptr) {
+  if (device == nullptr || ctx == nullptr || instance_count > 1u) return false;
   const uint32_t clamped_max_entries = std::clamp(max_entries, 64u, 2048u);
   {
     const std::unique_lock lock(g_static_cache.mutex);
@@ -195,8 +222,251 @@ inline bool CaptureDraw(ID3D11Device* device, ID3D11DeviceContext* ctx, uint64_t
   entry->snapshot_bytes = snapshot_bytes;
 
   ctx->VSGetShaderResources(0u, static_cast<UINT>(entry->vs_srvs.size()), entry->vs_srvs.data());
-  for (auto* view : entry->vs_srvs) {
-    if (view != nullptr) track_view(view);
+  bool needs_instance_snapshot = false;
+  uint32_t src_max_elements = 0u;
+  if (ID3D11ShaderResourceView* const srv15 = entry->vs_srvs[15]; srv15 != nullptr) {
+    ID3D11Resource* resource = nullptr;
+    srv15->GetResource(&resource);
+    if (resource != nullptr) {
+      ID3D11Buffer* buf = nullptr;
+      if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Buffer), reinterpret_cast<void**>(&buf)))
+          && buf != nullptr) {
+        D3D11_BUFFER_DESC buf_desc = {};
+        buf->GetDesc(&buf_desc);
+        if ((buf_desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) != 0u
+            && buf_desc.StructureByteStride == kInstanceStrideBytes && buf_desc.Usage == D3D11_USAGE_DYNAMIC) {
+          needs_instance_snapshot = true;
+          src_max_elements = buf_desc.ByteWidth / kInstanceStrideBytes;
+        }
+        buf->Release();
+      }
+      resource->Release();
+    }
+  }
+
+  for (size_t slot = 0u; slot < entry->vs_srvs.size(); ++slot) {
+    if (slot == 15u && needs_instance_snapshot) continue;
+    if (entry->vs_srvs[slot] != nullptr) track_view(entry->vs_srvs[slot]);
+  }
+
+  if (needs_instance_snapshot) {
+    if (copy_cs == nullptr || entry->vs_cbs[1] == nullptr) {
+      entry.reset();
+      return false;
+    }
+    D3D11_BUFFER_DESC cb1_desc = {};
+    entry->vs_cbs[1]->GetDesc(&cb1_desc);
+    if (cb1_desc.Usage != D3D11_USAGE_DEFAULT || cb1_desc.ByteWidth < 16u) {
+      entry.reset();
+      return false;
+    }
+
+    bool pool_ready = false;
+    {
+      const std::shared_lock lock(g_static_cache.mutex);
+      pool_ready = (g_static_cache.instances_buf != nullptr && g_static_cache.instances_srv != nullptr
+                    && g_static_cache.instances_uav != nullptr && g_static_cache.cb1_scratch_buf != nullptr
+                    && g_static_cache.cb1_scratch_uav != nullptr && g_static_cache.copy_params_cb != nullptr);
+    }
+
+    if (!pool_ready) {
+      ID3D11Buffer* new_instances_buf = nullptr;
+      ID3D11ShaderResourceView* new_instances_srv = nullptr;
+      ID3D11UnorderedAccessView* new_instances_uav = nullptr;
+      ID3D11Buffer* new_cb1_scratch_buf = nullptr;
+      ID3D11UnorderedAccessView* new_cb1_scratch_uav = nullptr;
+      ID3D11Buffer* new_copy_params_cb = nullptr;
+
+      const D3D11_BUFFER_DESC inst_desc = {
+          .ByteWidth = kMaxStaticCacheSlots * kInstanceStrideBytes,
+          .Usage = D3D11_USAGE_DEFAULT,
+          .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+          .CPUAccessFlags = 0u,
+          .MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
+          .StructureByteStride = kInstanceStrideBytes,
+      };
+      const D3D11_SHADER_RESOURCE_VIEW_DESC inst_srv_desc = {
+          .Format = DXGI_FORMAT_UNKNOWN,
+          .ViewDimension = D3D11_SRV_DIMENSION_BUFFER,
+          .Buffer = {.FirstElement = 0u, .NumElements = kMaxStaticCacheSlots},
+      };
+      const D3D11_UNORDERED_ACCESS_VIEW_DESC inst_uav_desc = {
+          .Format = DXGI_FORMAT_UNKNOWN,
+          .ViewDimension = D3D11_UAV_DIMENSION_BUFFER,
+          .Buffer = {.FirstElement = 0u, .NumElements = kMaxStaticCacheSlots, .Flags = 0u},
+      };
+      const D3D11_BUFFER_DESC scratch_desc = {
+          .ByteWidth = 16u,
+          .Usage = D3D11_USAGE_DEFAULT,
+          .BindFlags = D3D11_BIND_UNORDERED_ACCESS,
+          .CPUAccessFlags = 0u,
+          .MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
+          .StructureByteStride = 0u,
+      };
+      const D3D11_UNORDERED_ACCESS_VIEW_DESC scratch_uav_desc = {
+          .Format = DXGI_FORMAT_R32_TYPELESS,
+          .ViewDimension = D3D11_UAV_DIMENSION_BUFFER,
+          .Buffer = {.FirstElement = 0u, .NumElements = 4u, .Flags = D3D11_BUFFER_UAV_FLAG_RAW},
+      };
+      const D3D11_BUFFER_DESC params_desc = {
+          .ByteWidth = 16u,
+          .Usage = D3D11_USAGE_DEFAULT,
+          .BindFlags = D3D11_BIND_CONSTANT_BUFFER,
+          .CPUAccessFlags = 0u,
+          .MiscFlags = 0u,
+          .StructureByteStride = 0u,
+      };
+
+      const bool created = SUCCEEDED(device->CreateBuffer(&inst_desc, nullptr, &new_instances_buf))
+                           && SUCCEEDED(device->CreateShaderResourceView(new_instances_buf, &inst_srv_desc,
+                                                                         &new_instances_srv))
+                           && SUCCEEDED(device->CreateUnorderedAccessView(new_instances_buf, &inst_uav_desc,
+                                                                          &new_instances_uav))
+                           && SUCCEEDED(device->CreateBuffer(&scratch_desc, nullptr, &new_cb1_scratch_buf))
+                           && SUCCEEDED(device->CreateUnorderedAccessView(new_cb1_scratch_buf, &scratch_uav_desc,
+                                                                          &new_cb1_scratch_uav))
+                           && SUCCEEDED(device->CreateBuffer(&params_desc, nullptr, &new_copy_params_cb));
+
+      const auto release_com = [](auto*& object) {
+        if (object != nullptr) {
+          object->Release();
+          object = nullptr;
+        }
+      };
+
+      if (!created) {
+        release_com(new_copy_params_cb);
+        release_com(new_cb1_scratch_uav);
+        release_com(new_cb1_scratch_buf);
+        release_com(new_instances_uav);
+        release_com(new_instances_srv);
+        release_com(new_instances_buf);
+        entry.reset();
+        return false;
+      }
+
+      {
+        const std::unique_lock lock(g_static_cache.mutex);
+        if (g_static_cache.instances_buf == nullptr) {
+          g_static_cache.instances_buf = new_instances_buf;
+          g_static_cache.instances_srv = new_instances_srv;
+          g_static_cache.instances_uav = new_instances_uav;
+          g_static_cache.cb1_scratch_buf = new_cb1_scratch_buf;
+          g_static_cache.cb1_scratch_uav = new_cb1_scratch_uav;
+          g_static_cache.copy_params_cb = new_copy_params_cb;
+          new_instances_buf = nullptr;
+          new_instances_srv = nullptr;
+          new_instances_uav = nullptr;
+          new_cb1_scratch_buf = nullptr;
+          new_cb1_scratch_uav = nullptr;
+          new_copy_params_cb = nullptr;
+          if (!g_static_cache.instance_pool_counted) {
+            g_static_cache.stats.vram_bytes += kInstanceBufferBytes;
+            g_static_cache.instance_pool_counted = true;
+          }
+        }
+      }
+      release_com(new_copy_params_cb);
+      release_com(new_cb1_scratch_uav);
+      release_com(new_cb1_scratch_buf);
+      release_com(new_instances_uav);
+      release_com(new_instances_srv);
+      release_com(new_instances_buf);
+    }
+
+    uint32_t dst_slot = kInvalidInstanceSlot;
+    ID3D11ShaderResourceView* pool_srv = nullptr;
+    ID3D11UnorderedAccessView* pool_uav = nullptr;
+    ID3D11Buffer* scratch_buf = nullptr;
+    ID3D11UnorderedAccessView* scratch_uav = nullptr;
+    ID3D11Buffer* params_cb = nullptr;
+    {
+      const std::unique_lock lock(g_static_cache.mutex);
+      if (g_static_cache.instances_srv != nullptr && g_static_cache.instances_uav != nullptr
+          && g_static_cache.cb1_scratch_buf != nullptr && g_static_cache.cb1_scratch_uav != nullptr
+          && g_static_cache.copy_params_cb != nullptr) {
+        if (!g_static_cache.free_slots.empty()) {
+          dst_slot = g_static_cache.free_slots.back();
+          g_static_cache.free_slots.pop_back();
+        } else if (g_static_cache.next_slot < kMaxStaticCacheSlots) {
+          dst_slot = g_static_cache.next_slot++;
+        }
+        if (dst_slot != kInvalidInstanceSlot) {
+          pool_srv = g_static_cache.instances_srv;
+          pool_srv->AddRef();
+          pool_uav = g_static_cache.instances_uav;
+          pool_uav->AddRef();
+          scratch_buf = g_static_cache.cb1_scratch_buf;
+          scratch_buf->AddRef();
+          scratch_uav = g_static_cache.cb1_scratch_uav;
+          scratch_uav->AddRef();
+          params_cb = g_static_cache.copy_params_cb;
+          params_cb->AddRef();
+        }
+      }
+    }
+
+    if (dst_slot == kInvalidInstanceSlot) {
+      entry.reset();
+      return false;
+    }
+    entry->instance_slot = dst_slot;
+
+    // Save minimal CS state mutated by the 1-thread snapshot dispatch.
+    ID3D11ComputeShader* prev_cs = nullptr;
+    ctx->CSGetShader(&prev_cs, nullptr, nullptr);
+    ID3D11ShaderResourceView* prev_t0 = nullptr;
+    ctx->CSGetShaderResources(0u, 1u, &prev_t0);
+    ID3D11UnorderedAccessView* prev_uavs[2] = {};
+    ctx->CSGetUnorderedAccessViews(0u, 2u, prev_uavs);
+    ID3D11Buffer* prev_cbs[2] = {};
+    ctx->CSGetConstantBuffers(0u, 2u, prev_cbs);
+
+    const uint32_t copy_params[4] = {dst_slot, src_max_elements, 0u, 0u};
+    ctx->UpdateSubresource(params_cb, 0u, nullptr, copy_params, 0u, 0u);
+
+    ctx->CSSetShader(copy_cs, nullptr, 0u);
+    ID3D11Buffer* bind_cbs[2] = {params_cb, entry->vs_cbs[1]};
+    ctx->CSSetConstantBuffers(0u, 2u, bind_cbs);
+    ID3D11ShaderResourceView* bind_t0 = entry->vs_srvs[15];
+    ctx->CSSetShaderResources(0u, 1u, &bind_t0);
+    ID3D11UnorderedAccessView* bind_uavs[2] = {pool_uav, scratch_uav};
+    ctx->CSSetUnorderedAccessViews(0u, 2u, bind_uavs, nullptr);
+    ctx->Dispatch(1u, 1u, 1u);
+
+    ID3D11UnorderedAccessView* null_uavs[2] = {};
+    ctx->CSSetUnorderedAccessViews(0u, 2u, null_uavs, nullptr);
+    ID3D11ShaderResourceView* null_t0 = nullptr;
+    ctx->CSSetShaderResources(0u, 1u, &null_t0);
+
+    ctx->CSSetShader(prev_cs, nullptr, 0u);
+    ctx->CSSetShaderResources(0u, 1u, &prev_t0);
+    ctx->CSSetUnorderedAccessViews(0u, 2u, prev_uavs, nullptr);
+    ctx->CSSetConstantBuffers(0u, 2u, prev_cbs);
+
+    const auto release_com = [](auto*& object) {
+      if (object != nullptr) {
+        object->Release();
+        object = nullptr;
+      }
+    };
+    release_com(prev_cs);
+    release_com(prev_t0);
+    for (auto*& uav : prev_uavs) release_com(uav);
+    for (auto*& cb : prev_cbs) release_com(cb);
+
+    const D3D11_BOX cb1_box = {0u, 0u, 0u, 16u, 1u, 1u};
+    ctx->CopySubresourceRegion(entry->vs_cbs[1], 0u, 0u, 0u, 0u, scratch_buf, 0u, &cb1_box);
+
+    // Replace Falcom's dynamic instances_g SRV with our owned snapshot pool SRV.
+    entry->vs_srvs[15]->Release();
+    entry->vs_srvs[15] = pool_srv;
+    pool_srv = nullptr;
+
+    release_com(pool_uav);
+    release_com(scratch_buf);
+    release_com(scratch_uav);
+    release_com(params_cb);
   }
 
   ID3D11ShaderResourceView* ps_t0 = nullptr;
@@ -355,12 +625,45 @@ inline void OnDestroyResource(uint64_t handle) {
 
 inline void Clear() {
   std::unordered_map<uint64_t, std::shared_ptr<StaticMeshEntry>> discarded;
+  ID3D11Buffer* old_instances_buf = nullptr;
+  ID3D11ShaderResourceView* old_instances_srv = nullptr;
+  ID3D11UnorderedAccessView* old_instances_uav = nullptr;
+  ID3D11Buffer* old_cb1_scratch_buf = nullptr;
+  ID3D11UnorderedAccessView* old_cb1_scratch_uav = nullptr;
+  ID3D11Buffer* old_copy_params_cb = nullptr;
   {
     const std::unique_lock lock(g_static_cache.mutex);
     discarded.swap(g_static_cache.entries);
+    old_instances_buf = g_static_cache.instances_buf;
+    old_instances_srv = g_static_cache.instances_srv;
+    old_instances_uav = g_static_cache.instances_uav;
+    old_cb1_scratch_buf = g_static_cache.cb1_scratch_buf;
+    old_cb1_scratch_uav = g_static_cache.cb1_scratch_uav;
+    old_copy_params_cb = g_static_cache.copy_params_cb;
+    g_static_cache.instances_buf = nullptr;
+    g_static_cache.instances_srv = nullptr;
+    g_static_cache.instances_uav = nullptr;
+    g_static_cache.cb1_scratch_buf = nullptr;
+    g_static_cache.cb1_scratch_uav = nullptr;
+    g_static_cache.copy_params_cb = nullptr;
+    g_static_cache.free_slots.clear();
+    g_static_cache.next_slot = 0u;
+    g_static_cache.instance_pool_counted = false;
     g_static_cache.stats = {};
   }
   discarded.clear();
+  const auto release_com = [](auto*& object) {
+    if (object != nullptr) {
+      object->Release();
+      object = nullptr;
+    }
+  };
+  release_com(old_copy_params_cb);
+  release_com(old_cb1_scratch_uav);
+  release_com(old_cb1_scratch_buf);
+  release_com(old_instances_uav);
+  release_com(old_instances_srv);
+  release_com(old_instances_buf);
 }
 
 inline StaticCacheStats GetStats() {
