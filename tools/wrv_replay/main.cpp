@@ -351,6 +351,8 @@ uint32_t ComputeCrc32(const uint8_t* data, size_t size) {
 
 struct CliOptions {
   fs::path frame_dir;
+  fs::path sequence_dir;
+  uint32_t seq_frames_per_key = 6u;
   fs::path out_dir;
   fs::path wrv_shaders_dir;
   bool wrv_forward_glass = false;
@@ -497,9 +499,11 @@ bool ParseInt32(std::string_view sv, int32_t* out) {
 
 void PrintUsage() {
   std::cout
-      << "Usage: wrv_replay.exe --frame <wrv_frame_dir> --out <out_dir> [options]\n"
+      << "Usage: wrv_replay.exe (--frame <wrv_frame_dir> | --sequence <wrv_seq_dir>) --out <out_dir> [options]\n"
       << "Options:\n"
       << "  --frame <dir>        Input WRV frame capture directory\n"
+      << "  --sequence <dir>     Replay multi-keyframe wrv_seq directory through one persistent WRV backend\n"
+      << "  --seq-frames-per-key <N> Frames to run per keyframe in --sequence mode (default: 6)\n"
       << "  --out <dir>          Output directory for replayed PNGs\n"
       << "  --wrv-shaders <dir>  Run WRV probe capture, colour, mips, and water trace from <dir>\n"
       << "  --wrv-forward-glass  Replay WRV forward glass trace/filter (auto-enabled with --wrv-shaders)\n"
@@ -559,6 +563,15 @@ bool ParseCli(int argc, char** argv, CliOptions* out) {
       out->keep_billboard = true;
     } else if (arg == "--frame" && i + 1 < argc) {
       out->frame_dir = argv[++i];
+    } else if (arg == "--sequence" && i + 1 < argc) {
+      out->sequence_dir = argv[++i];
+    } else if (arg == "--seq-frames-per-key" && i + 1 < argc) {
+      uint32_t val = 0u;
+      if (!ParseUint32(argv[++i], &val) || val == 0u) {
+        std::cerr << "Invalid --seq-frames-per-key value\n";
+        return false;
+      }
+      out->seq_frames_per_key = val;
     } else if (arg == "--out" && i + 1 < argc) {
       out->out_dir = argv[++i];
     } else if (arg == "--wrv-shaders" && i + 1 < argc) {
@@ -584,8 +597,8 @@ bool ParseCli(int argc, char** argv, CliOptions* out) {
       return false;
     }
   }
-  if (!out->show_help && (out->frame_dir.empty() || out->out_dir.empty())) {
-    std::cerr << "Error: --frame and --out are required.\n";
+  if (!out->show_help && ((out->frame_dir.empty() && out->sequence_dir.empty()) || out->out_dir.empty())) {
+    std::cerr << "Error: (--frame or --sequence) and --out are required.\n";
     return false;
   }
   return true;
@@ -1061,13 +1074,66 @@ class FrameReplayer {
     return true;
   }
 
+  void ResetFrameData() {
+    shaders_.clear();
+    input_layout_descs_.clear();
+    input_layout_cache_.clear();
+    resources_.clear();
+    views_.clear();
+    samplers_.clear();
+    blend_states_.clear();
+    ds_states_.clear();
+    rs_states_.clear();
+    blob_map_.clear();
+    cb_data_.clear();
+    dynamic_data_.clear();
+    commands_data_.clear();
+    wrv_lighting_draw_index_ = 0u;
+    wrv_lighting_cmd_ = {};
+    wrv_lighting_lights_srv_id_ = kInvalidId;
+    wrv_lamp_count_ = 0u;
+    wrv_water_draw_index_ = 0u;
+    wrv_glass_rtv0_res_id_ = kInvalidId;
+    wrv_glass_draws_.clear();
+    wrv_post_lighting_draws_.clear();
+    wrv_view_proj_valid_ = false;
+    wrv_lighting_depth_srv_ = nullptr;
+    wrv_lighting_mrt0_srv_ = nullptr;
+  }
+
+  void LoadBlobMap() {
+    blob_map_.clear();
+    const fs::path map_path = frame_dir_ / "blob_map.txt";
+    if (!fs::exists(map_path)) return;
+    std::ifstream file(map_path);
+    if (!file) return;
+    std::string line;
+    while (std::getline(file, line)) {
+      std::stringstream ss(line);
+      uint32_t res_id = 0u;
+      std::string hex16;
+      if (ss >> res_id >> hex16) {
+        if (!hex16.empty()) {
+          blob_map_[res_id] = hex16;
+        }
+      }
+    }
+    if (!blob_map_.empty()) {
+      std::cout << std::format("Loaded {} deduplicated blob entries from {}\n",
+                               blob_map_.size(), map_path.string());
+    }
+  }
+
   bool LoadFrame(const fs::path& frame_dir) {
+    ResetFrameData();
     frame_dir_ = frame_dir;
+    manifest_ = {};
     if (!LoadManifest(frame_dir / "manifest.txt", &manifest_)) return false;
     if (manifest_.version != kFormatVersion) {
       std::cerr << "Warning: manifest version " << manifest_.version << " != expected " << kFormatVersion << "\n";
     }
 
+    LoadBlobMap();
     if (!LoadShaders()) return false;
     if (!LoadInputLayouts()) return false;
     if (!LoadResources()) return false;
@@ -1322,55 +1388,8 @@ class FrameReplayer {
     // Auto-load live WRV settings captured with the frame dump before applying explicit CLI overrides.
     {
       const std::filesystem::path settings_path = std::filesystem::path(opts.frame_dir) / "wrv_settings.txt";
-      std::ifstream settings_file(settings_path);
-      if (settings_file.is_open()) {
-        std::string line;
-        uint32_t loaded_count = 0u;
-        while (std::getline(settings_file, line)) {
-          const size_t eq = line.find('=');
-          if (eq == std::string::npos) continue;
-          const std::string key = Trim(line.substr(0u, eq));
-          const std::string val_str = Trim(line.substr(eq + 1u));
-          if (key.empty() || val_str.empty() || key[0] == '#') continue;
-          char* end_ptr = nullptr;
-          const float val = std::strtof(val_str.c_str(), &end_ptr);
-          if (end_ptr == val_str.c_str() || !std::isfinite(val)) continue;
-          bool applied = true;
-          if (key == "wrv_tier") {
-            falcom_wrv::g_quality = val;
-          } else if (key == "gi_enabled") {
-            falcom_wrv::g_gi_enabled = val;
-          } else if (key == "ao_mode") {
-            falcom_wrv::g_ao_mode = val;
-          } else if (key == "reflections") {
-            falcom_wrv::g_reflections = val;
-          } else if (key == "refl_ssr") {
-            falcom_wrv::g_refl_ssr = val;
-          } else if (key == "refl_probe") {
-            falcom_wrv::g_refl_probe = val;
-          } else if (key == "refl_probe_resolution") {
-            falcom_wrv::g_refl_probe_resolution = val;
-          } else if (key == "refl_probe_budget") {
-            falcom_wrv::g_refl_probe_budget = val;
-          } else if (key == "refl_probe_reanchor") {
-            falcom_wrv::g_refl_probe_reanchor = val;
-          } else if (key == "refl_probe_rotate_angle") {
-            falcom_wrv::g_refl_probe_rotate_angle = val;
-          } else if (key == "refl_probe_refresh_interval") {
-            falcom_wrv::g_refl_probe_refresh_interval = val;
-          } else if (key == "refl_forward") {
-            falcom_wrv::g_refl_forward = val;
-          } else if (key == "wrv_static_mesh_cache") {
-            falcom_wrv::g_wrv_static_mesh_cache = val;
-          } else if (key == "wrv_unculled_instance_capture") {
-            falcom_wrv::g_wrv_unculled_instance_capture = val;
-          } else if (key == "wrv_multi_probe_remote") {
-            falcom_wrv::g_wrv_multi_probe_remote = val;
-          } else {
-            applied = false;
-          }
-          if (applied) loaded_count += 1u;
-        }
+      const uint32_t loaded_count = wrv_live::LoadWrvSettingsFile(settings_path);
+      if (loaded_count > 0u) {
         std::cout << std::format("Auto-loaded {} settings from {}\n", loaded_count, settings_path.string());
       }
     }
@@ -1886,70 +1905,176 @@ class FrameReplayer {
     }
 
     live_cam_move_active_ = false;
-    std::cout << std::format("\nAverage CPU: {:.2f} ms | Average GPU: {:.2f} ms ({} frames)\n",
-                             sum_cpu_ms / static_cast<double>(std::max(1u, total_frames)),
-                             gpu_samples > 0u ? sum_gpu_ms / static_cast<double>(gpu_samples) : 0.0,
-                             total_frames);
-    wrv_live::PrintLiveFinalSummary();
+    if (opts.sequence_dir.empty()) {
+      std::cout << std::format("\nAverage CPU: {:.2f} ms | Average GPU: {:.2f} ms ({} frames)\n",
+                               sum_cpu_ms / static_cast<double>(std::max(1u, total_frames)),
+                               gpu_samples > 0u ? sum_gpu_ms / static_cast<double>(gpu_samples) : 0.0,
+                               total_frames);
+      wrv_live::PrintLiveFinalSummary();
 
-    if (!saved_pretaa && wrv_glass_rtv0_res_id_ != kInvalidId) {
-      if (auto rit = resources_.find(static_cast<uint32_t>(wrv_glass_rtv0_res_id_));
-          rit != resources_.end() && rit->second.tex2d) {
-        const fs::path out_png = opts.out_dir / "live_pretaa.png";
-        saved_pretaa = SaveTexture2DPng(device_.Get(), context_.Get(), rit->second.tex2d.Get(), 0u, out_png);
-        if (saved_pretaa) {
-          std::cout << std::format("Saved {} (res={} {}x{})\n", out_png.string(), wrv_glass_rtv0_res_id_,
-                                   rit->second.meta.width, rit->second.meta.height);
+      if (!saved_pretaa && wrv_glass_rtv0_res_id_ != kInvalidId) {
+        if (auto rit = resources_.find(static_cast<uint32_t>(wrv_glass_rtv0_res_id_));
+            rit != resources_.end() && rit->second.tex2d) {
+          const fs::path out_png = opts.out_dir / "live_pretaa.png";
+          saved_pretaa = SaveTexture2DPng(device_.Get(), context_.Get(), rit->second.tex2d.Get(), 0u, out_png);
+          if (saved_pretaa) {
+            std::cout << std::format("Saved {} (res={} {}x{})\n", out_png.string(), wrv_glass_rtv0_res_id_,
+                                     rit->second.meta.width, rit->second.meta.height);
+          }
         }
       }
-    }
-    if (!saved_pretaa && last_pretaa_rtv_id != kInvalidId) {
-      DumpRtvToPng(last_pretaa_rtv_id, opts.out_dir / "live_pretaa.png");
-    }
-    if (ID3D11Texture2D* pc = falcom_wrv::backend::g_backend.probe_colour_tex[0]; pc != nullptr) {
-      SaveCubeAtlasPng(pc, 0u, opts.out_dir / "live_probe_front_colour.png");
-      D3D11_TEXTURE2D_DESC pd = {};
-      pc->GetDesc(&pd);
-      if (pd.ArraySize >= 12u) {
-        // Remote slot is the last reserved slot in the array (or slot 1 when extra_slots >= 1).
-        const uint32_t remote_slot =
-            falcom_wrv::backend::g_backend.probe_extra_slots >= 1u
-                ? falcom_wrv::backend::g_backend.probe_extra_slots
-                : 1u;
-        if ((remote_slot + 1u) * 6u <= pd.ArraySize) {
-          SaveCubeAtlasPng(pc, remote_slot * 6u, opts.out_dir / "live_probe_remote_colour.png");
+      if (!saved_pretaa && last_pretaa_rtv_id != kInvalidId) {
+        DumpRtvToPng(last_pretaa_rtv_id, opts.out_dir / "live_pretaa.png");
+      }
+      if (ID3D11Texture2D* pc = falcom_wrv::backend::g_backend.probe_colour_tex[0]; pc != nullptr) {
+        SaveCubeAtlasPng(pc, 0u, opts.out_dir / "live_probe_front_colour.png");
+        D3D11_TEXTURE2D_DESC pd = {};
+        pc->GetDesc(&pd);
+        if (pd.ArraySize >= 12u) {
+          // Remote slot is the last reserved slot in the array (or slot 1 when extra_slots >= 1).
+          const uint32_t remote_slot =
+              falcom_wrv::backend::g_backend.probe_extra_slots >= 1u
+                  ? falcom_wrv::backend::g_backend.probe_extra_slots
+                  : 1u;
+          if ((remote_slot + 1u) * 6u <= pd.ArraySize) {
+            SaveCubeAtlasPng(pc, remote_slot * 6u, opts.out_dir / "live_probe_remote_colour.png");
+          }
         }
       }
-    }
-    if (ID3D11Texture2D* gtex = falcom_wrv::g_forward.frr_glass.texture; gtex != nullptr) {
-      SaveTexture2DPng(device_.Get(), context_.Get(), gtex, 0u, opts.out_dir / "live_glass_frr.png");
-    }
-    if (manifest_.backbuffer_res_id != kInvalidId) {
-      auto it = resources_.find(static_cast<uint32_t>(manifest_.backbuffer_res_id));
-      if (it != resources_.end() && it->second.tex2d) {
-        const fs::path out_png = opts.out_dir / "live_replayed_frame.png";
-        const DXGI_FORMAT override_fmt = (manifest_.swapchain_fmt != 0u)
-                                             ? static_cast<DXGI_FORMAT>(manifest_.swapchain_fmt)
-                                             : DXGI_FORMAT_UNKNOWN;
-        UnbindRenderTargets();
-        UnbindAllSrvs();
-        context_->Flush();
-        if (SaveTexture2DPng(device_.Get(), context_.Get(), it->second.tex2d.Get(), 0u, out_png, override_fmt)) {
-          std::cout << std::format("Saved {} (res={} {}x{} fmt={})\n", out_png.string(),
-                                   manifest_.backbuffer_res_id, it->second.meta.width, it->second.meta.height,
-                                   DxgiFormatName(static_cast<uint32_t>(override_fmt)));
+      if (ID3D11Texture2D* gtex = falcom_wrv::g_forward.frr_glass.texture; gtex != nullptr) {
+        SaveTexture2DPng(device_.Get(), context_.Get(), gtex, 0u, opts.out_dir / "live_glass_frr.png");
+      }
+      if (manifest_.backbuffer_res_id != kInvalidId) {
+        auto it = resources_.find(static_cast<uint32_t>(manifest_.backbuffer_res_id));
+        if (it != resources_.end() && it->second.tex2d) {
+          const fs::path out_png = opts.out_dir / "live_replayed_frame.png";
+          const DXGI_FORMAT override_fmt = (manifest_.swapchain_fmt != 0u)
+                                               ? static_cast<DXGI_FORMAT>(manifest_.swapchain_fmt)
+                                               : DXGI_FORMAT_UNKNOWN;
+          UnbindRenderTargets();
+          UnbindAllSrvs();
+          context_->Flush();
+          if (SaveTexture2DPng(device_.Get(), context_.Get(), it->second.tex2d.Get(), 0u, out_png, override_fmt)) {
+            std::cout << std::format("Saved {} (res={} {}x{} fmt={})\n", out_png.string(),
+                                     manifest_.backbuffer_res_id, it->second.meta.width, it->second.meta.height,
+                                     DxgiFormatName(static_cast<uint32_t>(override_fmt)));
+          } else {
+            std::cerr << "Failed to save live_replayed_frame.png\n";
+          }
         } else {
-          std::cerr << "Failed to save live_replayed_frame.png\n";
+          std::cerr << "Backbuffer resource " << manifest_.backbuffer_res_id << " not found or not a Texture2D\n";
         }
       } else {
-        std::cerr << "Backbuffer resource " << manifest_.backbuffer_res_id << " not found or not a Texture2D\n";
+        std::cerr << "Warning: manifest has no valid backbuffer_res_id.\n";
       }
     } else {
-      std::cerr << "Warning: manifest has no valid backbuffer_res_id.\n";
+      last_seq_avg_gpu_ms_ = (gpu_samples > 0u) ? (sum_gpu_ms / static_cast<double>(gpu_samples)) : 0.0;
+      last_seq_avg_cpu_ms_ = sum_cpu_ms / static_cast<double>(std::max(1u, total_frames));
     }
     return true;
   }
 
+ public:
+  bool ExecuteSequence(const CliOptions& opts) {
+    fs::create_directories(opts.out_dir);
+    std::vector<fs::path> keyframe_dirs;
+    const fs::path seq_txt = opts.sequence_dir / "sequence.txt";
+    if (fs::exists(seq_txt)) {
+      std::ifstream file(seq_txt);
+      std::string line;
+      while (std::getline(file, line)) {
+        const std::string trimmed = Trim(line);
+        if (trimmed.empty() || trimmed[0] == '#') continue;
+        std::stringstream ss(trimmed);
+        std::string name;
+        if (ss >> name) {
+          const fs::path dir = opts.sequence_dir / name;
+          if (fs::is_directory(dir)) {
+            keyframe_dirs.push_back(dir);
+          }
+        }
+      }
+    }
+    if (keyframe_dirs.empty()) {
+      std::error_code ec;
+      for (const auto& entry : fs::directory_iterator(opts.sequence_dir, ec)) {
+        if (!entry.is_directory()) continue;
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("frame_", 0u) == 0u) {
+          keyframe_dirs.push_back(entry.path());
+        }
+      }
+      std::sort(keyframe_dirs.begin(), keyframe_dirs.end());
+    }
+    if (keyframe_dirs.empty()) {
+      std::cerr << "Error: no keyframes found in " << opts.sequence_dir.string() << "\n";
+      return false;
+    }
+
+    std::cout << std::format("=== SEQUENCE REPLAY: {} keyframes, {} frames/key ===\n",
+                             keyframe_dirs.size(), opts.seq_frames_per_key);
+    wrv_live::InitLiveWrv(device_.Get(), context_.Get(), 4u);
+
+    for (size_t k = 0u; k < keyframe_dirs.size(); ++k) {
+      const fs::path& key_dir = keyframe_dirs[k];
+      std::cout << std::format("\n--- Keyframe {}: {} ---\n", k, key_dir.filename().string());
+      if (!LoadFrame(key_dir)) {
+        std::cerr << "Failed to load keyframe " << key_dir.string() << "\n";
+        return false;
+      }
+      PreScanWrvCommands();
+
+      CliOptions key_opts = opts;
+      key_opts.frame_dir = key_dir;
+      key_opts.wrv_live_frames = opts.seq_frames_per_key;
+      key_opts.wrv_live_move = false;
+
+      if (!ExecuteLive(key_opts)) {
+        std::cerr << "Failed to execute keyframe " << k << "\n";
+        return false;
+      }
+
+      const std::string prefix = std::format("seq_{}_", k);
+      if (manifest_.backbuffer_res_id != kInvalidId) {
+        if (auto it = resources_.find(static_cast<uint32_t>(manifest_.backbuffer_res_id));
+            it != resources_.end() && it->second.tex2d) {
+          const DXGI_FORMAT override_fmt = (manifest_.swapchain_fmt != 0u)
+                                               ? static_cast<DXGI_FORMAT>(manifest_.swapchain_fmt)
+                                               : DXGI_FORMAT_UNKNOWN;
+          UnbindRenderTargets();
+          UnbindAllSrvs();
+          context_->Flush();
+          SaveTexture2DPng(device_.Get(), context_.Get(), it->second.tex2d.Get(), 0u,
+                           opts.out_dir / (prefix + "replayed.png"), override_fmt);
+        }
+      }
+      if (ID3D11Texture2D* gtex = falcom_wrv::g_forward.frr_glass.texture; gtex != nullptr) {
+        SaveTexture2DPng(device_.Get(), context_.Get(), gtex, 0u,
+                         opts.out_dir / (prefix + "glass_frr.png"));
+      }
+      if (ID3D11Texture2D* pc = falcom_wrv::backend::g_backend.probe_colour_tex[0]; pc != nullptr) {
+        SaveCubeAtlasPng(pc, 0u, opts.out_dir / (prefix + "probe_front.png"));
+      }
+      SaveInGameBackbufferPng(opts.out_dir / (prefix + "in_game.png"));
+
+      const auto& st = falcom_wrv::backend::g_backend;
+      std::string probe_state;
+      {
+        std::shared_lock lock(falcom_wrv::g_runtime_stats.mutex);
+        probe_state = falcom_wrv::g_runtime_stats.refl_probe_state;
+      }
+      std::cout << std::format(
+          "[SEQ {} SUMMARY] dir={} cam=({:.2f},{:.2f},{:.2f}) probe={} fill={} swaps={} cpu={:.2f}ms gpu={:.2f}ms\n",
+          k, key_dir.filename().string(), wrv_cam_pos_[0], wrv_cam_pos_[1], wrv_cam_pos_[2],
+          probe_state, st.probe_fill_active ? 1 : 0, st.probe_swaps,
+          last_seq_avg_cpu_ms_, last_seq_avg_gpu_ms_);
+    }
+
+    wrv_live::PrintLiveFinalSummary();
+    return true;
+  }
+
+ private:
   void LoadOptionalBinary(const fs::path& path, std::vector<uint8_t>* out) {
     if (!fs::exists(path)) {
       out->clear();
@@ -2182,8 +2307,15 @@ class FrameReplayer {
     for (const ResourceMeta& meta : metas) {
       std::vector<uint8_t> init_blob;
       if (meta.has_initial_data != 0u) {
-        const fs::path res_path = frame_dir_ / "resources" / std::format("res_{}.bin", meta.id);
-        ReadBinaryFile(res_path, &init_blob);
+        bool loaded_shared = false;
+        if (const auto bit = blob_map_.find(meta.id); bit != blob_map_.end()) {
+          const fs::path shared_path = frame_dir_.parent_path() / "shared" / std::format("blob_{}.bin", bit->second);
+          loaded_shared = ReadBinaryFile(shared_path, &init_blob);
+        }
+        if (!loaded_shared) {
+          const fs::path res_path = frame_dir_ / "resources" / std::format("res_{}.bin", meta.id);
+          ReadBinaryFile(res_path, &init_blob);
+        }
       }
 
       ResourceEntry entry;
@@ -3329,45 +3461,45 @@ class FrameReplayer {
       std::cerr << "Warning: manifest has no valid backbuffer_res_id.\n";
     }
 
-    // Convert optional in_game_backbuffer.bin -> in_game_backbuffer.png.
+    SaveInGameBackbufferPng(opts.out_dir / "in_game_backbuffer.png");
+    return ok;
+  }
+
+  bool SaveInGameBackbufferPng(const fs::path& out_png) {
+    // Convert optional in_game_backbuffer.bin -> PNG.
     // Format from wrv_frame_capture.hpp: 16-byte header {width, height, slices, dxgi_format} + tightly packed rows.
     const fs::path ingame_bin = frame_dir_ / "in_game_backbuffer.bin";
-    if (fs::exists(ingame_bin)) {
-      std::vector<uint8_t> raw;
-      if (ReadBinaryFile(ingame_bin, &raw) && raw.size() >= 16u) {
-        uint32_t hdr[4] = {};
-        std::memcpy(hdr, raw.data(), sizeof(hdr));
-        const uint32_t img_w = hdr[0] > 0u ? hdr[0] : manifest_.swapchain_w;
-        const uint32_t img_h = hdr[1] > 0u ? hdr[1] : manifest_.swapchain_h;
-        const DXGI_FORMAT fmt = static_cast<DXGI_FORMAT>(hdr[3] > 0u ? hdr[3] : manifest_.swapchain_fmt);
-        const uint32_t bpp = DxgiBytesPerPixel(fmt);
-        const size_t tight_pitch = static_cast<size_t>(img_w) * bpp;
-        const size_t tight_size = tight_pitch * img_h;
-        const uint8_t* px_ptr = raw.data() + 16u;
-        if (bpp > 0u && img_w > 0u && img_h > 0u && raw.size() >= 16u + tight_size) {
-          std::vector<uint8_t> bgra;
-          if (ConvertPixelsToBgra8(px_ptr, tight_pitch, img_w, img_h, fmt, &bgra)) {
-            const fs::path out_png = opts.out_dir / "in_game_backbuffer.png";
-            if (SavePngBgra8(out_png, img_w, img_h, bgra)) {
-              std::cout << "Saved " << out_png.string() << "\n";
-            }
-          }
-        } else if (bpp > 0u && manifest_.swapchain_w > 0u && manifest_.swapchain_h > 0u &&
-                   raw.size() >= static_cast<size_t>(manifest_.swapchain_w) * manifest_.swapchain_h * bpp) {
-          const size_t fallback_pitch = static_cast<size_t>(manifest_.swapchain_w) * bpp;
-          std::vector<uint8_t> bgra;
-          if (ConvertPixelsToBgra8(raw.data(), fallback_pitch, manifest_.swapchain_w, manifest_.swapchain_h,
-                                   static_cast<DXGI_FORMAT>(manifest_.swapchain_fmt), &bgra)) {
-            const fs::path out_png = opts.out_dir / "in_game_backbuffer.png";
-            if (SavePngBgra8(out_png, manifest_.swapchain_w, manifest_.swapchain_h, bgra)) {
-              std::cout << "Saved " << out_png.string() << "\n";
-            }
-          }
-        }
+    if (!fs::exists(ingame_bin)) return false;
+    std::vector<uint8_t> raw;
+    if (!ReadBinaryFile(ingame_bin, &raw) || raw.size() < 16u) return false;
+    uint32_t hdr[4] = {};
+    std::memcpy(hdr, raw.data(), sizeof(hdr));
+    const uint32_t img_w = hdr[0] > 0u ? hdr[0] : manifest_.swapchain_w;
+    const uint32_t img_h = hdr[1] > 0u ? hdr[1] : manifest_.swapchain_h;
+    const DXGI_FORMAT fmt = static_cast<DXGI_FORMAT>(hdr[3] > 0u ? hdr[3] : manifest_.swapchain_fmt);
+    const uint32_t bpp = DxgiBytesPerPixel(fmt);
+    const size_t tight_pitch = static_cast<size_t>(img_w) * bpp;
+    const size_t tight_size = tight_pitch * img_h;
+    const uint8_t* px_ptr = raw.data() + 16u;
+    if (bpp > 0u && img_w > 0u && img_h > 0u && raw.size() >= 16u + tight_size) {
+      std::vector<uint8_t> bgra;
+      if (ConvertPixelsToBgra8(px_ptr, tight_pitch, img_w, img_h, fmt, &bgra) &&
+          SavePngBgra8(out_png, img_w, img_h, bgra)) {
+        std::cout << "Saved " << out_png.string() << "\n";
+        return true;
+      }
+    } else if (bpp > 0u && manifest_.swapchain_w > 0u && manifest_.swapchain_h > 0u &&
+               raw.size() >= static_cast<size_t>(manifest_.swapchain_w) * manifest_.swapchain_h * bpp) {
+      const size_t fallback_pitch = static_cast<size_t>(manifest_.swapchain_w) * bpp;
+      std::vector<uint8_t> bgra;
+      if (ConvertPixelsToBgra8(raw.data(), fallback_pitch, manifest_.swapchain_w, manifest_.swapchain_h,
+                               static_cast<DXGI_FORMAT>(manifest_.swapchain_fmt), &bgra) &&
+          SavePngBgra8(out_png, manifest_.swapchain_w, manifest_.swapchain_h, bgra)) {
+        std::cout << "Saved " << out_png.string() << "\n";
+        return true;
       }
     }
-
-    return ok;
+    return false;
   }
 
   static bool DxbcContains(const std::vector<uint8_t>& dxbc, std::string_view needle) {
@@ -7903,6 +8035,7 @@ void main(uint2 trace_p : SV_DispatchThreadID)
   std::unordered_map<uint32_t, ComPtr<ID3D11DepthStencilState>> ds_states_;
   std::unordered_map<uint32_t, ComPtr<ID3D11RasterizerState>> rs_states_;
 
+  std::unordered_map<uint32_t, std::string> blob_map_;
   std::vector<uint8_t> cb_data_;
   std::vector<uint8_t> dynamic_data_;
   std::vector<uint8_t> commands_data_;
@@ -7910,6 +8043,8 @@ void main(uint2 trace_p : SV_DispatchThreadID)
 
   bool live_cam_move_active_ = false;
   float live_cam_offset_[3] = {};
+  double last_seq_avg_cpu_ms_ = 0.0;
+  double last_seq_avg_gpu_ms_ = 0.0;
   std::array<std::array<DynamicBuffer, kMaxCbs>, 4u> cb_pool_ = {};
   DynamicBuffer dyn_ib_;
   std::array<DynamicBuffer, kMaxVbs> dyn_vbs_ = {};
@@ -7937,7 +8072,13 @@ int main(int argc, char** argv) {
   int exit_code = 0;
   {
     FrameReplayer replayer;
-    if (!replayer.InitDevice() || !replayer.LoadFrame(opts.frame_dir) || !replayer.Execute(opts)) {
+    if (!replayer.InitDevice()) {
+      exit_code = 1;
+    } else if (!opts.sequence_dir.empty()) {
+      if (!replayer.ExecuteSequence(opts)) {
+        exit_code = 1;
+      }
+    } else if (!replayer.LoadFrame(opts.frame_dir) || !replayer.Execute(opts)) {
       exit_code = 1;
     }
   }

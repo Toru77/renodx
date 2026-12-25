@@ -9569,38 +9569,286 @@ static void SyncFeatureHooks(bool force_disable = false);
 
 static std::string FormatActiveCaptureSettings() {
   return std::format(
-      "wrv_tier={}\n"
-      "gi_enabled={}\n"
-      "ao_mode={}\n"
-      "reflections={}\n"
-      "refl_ssr={}\n"
-      "refl_probe={}\n"
-      "refl_probe_resolution={}\n"
-      "refl_probe_budget={}\n"
-      "refl_probe_reanchor={}\n"
-      "refl_probe_rotate_angle={}\n"
-      "refl_probe_refresh_interval={}\n"
-      "refl_forward={}\n"
-      "wrv_static_mesh_cache={}\n"
-      "wrv_unculled_instance_capture={}\n"
-      "wrv_multi_probe_remote={}\n"
-      "ext_shadows_enabled={}\n",
-      falcom_wrv::EffectiveTier(),
+      "wrv_tier={:.6g}\n"
+      "gi_enabled={:.6g}\n"
+      "ao_mode={:.6g}\n"
+      "reflections={:.6g}\n"
+      "ext_shadows_enabled={:.6g}\n"
+      "refl_intensity={:.6g}\n"
+      "refl_roughness_scale={:.6g}\n"
+      "refl_roughness_curve={:.6g}\n"
+      "refl_mirror_threshold={:.6g}\n"
+      "refl_fallback_start={:.6g}\n"
+      "refl_fallback_width={:.6g}\n"
+      "refl_apply_surfaces={:.6g}\n"
+      "refl_apply_crystal={:.6g}\n"
+      "refl_apply_planar={:.6g}\n"
+      "refl_forward={:.6g}\n"
+      "refl_forward_intensity={:.6g}\n"
+      "refl_forward_roughness={:.6g}\n"
+      "refl_forward_glass_opacity={:.6g}\n"
+      "refl_forward_glass_roughness={:.6g}\n"
+      "refl_forward_blur={:.6g}\n"
+      "refl_forward_temporal={:.6g}\n"
+      "refl_forward_sky_miss={:.6g}\n"
+      "refl_forward_ssr={:.6g}\n"
+      "refl_forward_max_draws={:.6g}\n"
+      "refl_forward_half_res={:.6g}\n"
+      "refl_miss_fallback={:.6g}\n"
+      "refl_miss_strength={:.6g}\n"
+      "refl_trace_resolution={:.6g}\n"
+      "refl_temporal_strength={:.6g}\n"
+      "refl_temporal_clamp={:.6g}\n"
+      "refl_mirror_sharpness={:.6g}\n"
+      "refl_denoiser={:.6g}\n"
+      "refl_hit_reprojection={:.6g}\n"
+      "refl_spatial_radius={:.6g}\n"
+      "refl_blur_pass={:.6g}\n"
+      "refl_ssr={:.6g}\n"
+      "refl_ssr_colour_source={:.6g}\n"
+      "refl_ssr_max_intersections={:.6g}\n"
+      "refl_ssr_most_detailed_mip={:.6g}\n"
+      "refl_ssr_depth_thickness={:.6g}\n"
+      "refl_ssr_occluded_hits={:.6g}\n"
+      "refl_ssr_max_ray_length={:.6g}\n"
+      "refl_ssr_roughness_cutoff={:.6g}\n"
+      "refl_ssr_roughness_fade={:.6g}\n"
+      "refl_ssr_rays_per_quad={:.6g}\n"
+      "refl_ssr_ray_mode={:.6g}\n"
+      "refl_ssr_roughness_blur={:.6g}\n"
+      "refl_ssr_variance_guided={:.6g}\n"
+      "refl_ssr_variance_threshold={:.6g}\n"
+      "refl_ssr_edge_fade={:.6g}\n"
+      "refl_ssr_grazing_start={:.6g}\n"
+      "refl_ssr_grazing_end={:.6g}\n"
+      "refl_ssr_confidence_strength={:.6g}\n"
+      "refl_cache={:.6g}\n"
+      "refl_cache_size={:.6g}\n"
+      "refl_cache_strength={:.6g}\n"
+      "refl_cache_tolerance={:.6g}\n"
+      "refl_cache_response={:.6g}\n"
+      "refl_apply_water={:.6g}\n"
+      "refl_water_intensity={:.6g}\n"
+      "refl_water_roughness={:.6g}\n"
+      "refl_water_roughness_value={:.6g}\n"
+      "refl_water_confidence={:.6g}\n"
+      "refl_water_occluded_fill={:.6g}\n"
+      "refl_water_temporal={:.6g}\n"
+      "refl_water_colour_source={:.6g}\n"
+      "refl_water_edge_fade={:.6g}\n"
+      "refl_water_insert={:.6g}\n"
+      "refl_water_wave_strength={:.6g}\n"
+      "refl_water_edge_feather={:.6g}\n"
+      "refl_probe={:.6g}\n"
+      "refl_probe_resolution={:.6g}\n"
+      "refl_probe_range={:.6g}\n"
+      "refl_probe_reanchor={:.6g}\n"
+      "refl_probe_budget={:.6g}\n"
+      "refl_probe_refresh_interval={:.6g}\n"
+      "refl_probe_rotate_angle={:.6g}\n"
+      "refl_probe_brightness={:.6g}\n"
+      "refl_probe_steps={:.6g}\n"
+      "refl_probe_thickness={:.6g}\n"
+      "refl_probe_colour={:.6g}\n"
+      "refl_probe_blur={:.6g}\n"
+      "refl_probe_hole_fill={:.6g}\n"
+      "refl_probe_height={:.6g}\n"
+      "refl_probe_global_t17={:.6g}\n"
+      "refl_probe_global_t17_strength={:.6g}\n"
+      "wrv_static_mesh_cache={:.6g}\n"
+      "wrv_static_mesh_cache_max={:.6g}\n"
+      "wrv_unculled_instance_capture={:.6g}\n"
+      "wrv_multi_probe_count={:.6g}\n"
+      "wrv_multi_probe_spacing={:.6g}\n"
+      "wrv_multi_probe_remote={:.6g}\n"
+      "gi_quality={:.6g}\n"
+      "gi_sh_resolution={:.6g}\n"
+      "gi_temporal={:.6g}\n"
+      "gi_sh_isfast={:.6g}\n"
+      "gi_intensity={:.6g}\n"
+      "gi_cone_aperture_scale={:.6g}\n"
+      "gi_max_distance={:.6g}\n"
+      "gi_sh_packing={:.6g}\n"
+      "gi_downsample_mode={:.6g}\n"
+      "gi_upscale_normal_power={:.6g}\n"
+      "gi_upscale_depth_epsilon={:.6g}\n"
+      "gi_sh_deringing={:.6g}\n"
+      "gi_sh_calibration={:.6g}\n"
+      "gi_svgf_history={:.6g}\n"
+      "gi_svgf_history_length={:.6g}\n"
+      "gi_svgf_depth_reject={:.6g}\n"
+      "gi_svgf_normal_reject={:.6g}\n"
+      "ao_quality={:.6g}\n"
+      "ao_resolution={:.6g}\n"
+      "ao_strength={:.6g}\n"
+      "ao_radius={:.6g}\n"
+      "ao_detail={:.6g}\n"
+      "ao_detail_radius={:.6g}\n"
+      "ao_falloff_power={:.6g}\n"
+      "ao_cone_aperture_scale={:.6g}\n"
+      "ao_isfast={:.6g}\n"
+      "ao_exclude_foliage={:.6g}\n"
+      "ao_foliage_value={:.6g}\n"
+      "ao_sky_weight={:.6g}\n"
+      "ao_denoise_spatial_enabled={:.6g}\n"
+      "ao_svgf_history={:.6g}\n"
+      "ao_svgf_iterations={:.6g}\n"
+      "ao_denoise_depth_sigma={:.6g}\n"
+      "ao_denoise_normal_power={:.6g}\n"
+      "ao_denoise_history_length={:.6g}\n"
+      "ao_denoise_depth_reject={:.6g}\n"
+      "ao_denoise_normal_reject={:.6g}\n",
+      static_cast<float>(falcom_wrv::EffectiveTier()),
       falcom_wrv::g_gi_enabled,
       falcom_wrv::g_ao_mode,
       falcom_wrv::g_reflections,
+      falcom_extended_shadows::g_cube_enabled,
+      falcom_wrv::g_refl_intensity,
+      falcom_wrv::g_refl_roughness_scale,
+      falcom_wrv::g_refl_roughness_curve,
+      falcom_wrv::g_refl_mirror_threshold,
+      falcom_wrv::g_refl_fallback_start,
+      falcom_wrv::g_refl_fallback_width,
+      falcom_wrv::g_refl_apply_surfaces,
+      falcom_wrv::g_refl_apply_crystal,
+      falcom_wrv::g_refl_apply_planar,
+      falcom_wrv::g_refl_forward,
+      falcom_wrv::g_refl_forward_intensity,
+      falcom_wrv::g_refl_forward_roughness,
+      falcom_wrv::g_refl_forward_glass_opacity,
+      falcom_wrv::g_refl_forward_glass_roughness,
+      falcom_wrv::g_refl_forward_blur,
+      falcom_wrv::g_refl_forward_temporal,
+      falcom_wrv::g_refl_forward_sky_miss,
+      falcom_wrv::g_refl_forward_ssr,
+      falcom_wrv::g_refl_forward_max_draws,
+      falcom_wrv::g_refl_forward_half_res,
+      falcom_wrv::g_refl_miss_fallback,
+      falcom_wrv::g_refl_miss_strength,
+      falcom_wrv::g_refl_trace_resolution,
+      falcom_wrv::g_refl_temporal_strength,
+      falcom_wrv::g_refl_temporal_clamp,
+      falcom_wrv::g_refl_mirror_sharpness,
+      falcom_wrv::g_refl_denoiser,
+      falcom_wrv::g_refl_hit_reprojection,
+      falcom_wrv::g_refl_spatial_radius,
+      falcom_wrv::g_refl_blur_pass,
       falcom_wrv::g_refl_ssr,
+      falcom_wrv::g_refl_ssr_colour_source,
+      falcom_wrv::g_refl_ssr_max_intersections,
+      falcom_wrv::g_refl_ssr_most_detailed_mip,
+      falcom_wrv::g_refl_ssr_depth_thickness,
+      falcom_wrv::g_refl_ssr_occluded_hits,
+      falcom_wrv::g_refl_ssr_max_ray_length,
+      falcom_wrv::g_refl_ssr_roughness_cutoff,
+      falcom_wrv::g_refl_ssr_roughness_fade,
+      falcom_wrv::g_refl_ssr_rays_per_quad,
+      falcom_wrv::g_refl_ssr_ray_mode,
+      falcom_wrv::g_refl_ssr_roughness_blur,
+      falcom_wrv::g_refl_ssr_variance_guided,
+      falcom_wrv::g_refl_ssr_variance_threshold,
+      falcom_wrv::g_refl_ssr_edge_fade,
+      falcom_wrv::g_refl_ssr_grazing_start,
+      falcom_wrv::g_refl_ssr_grazing_end,
+      falcom_wrv::g_refl_ssr_confidence_strength,
+      falcom_wrv::g_refl_cache,
+      falcom_wrv::g_refl_cache_size,
+      falcom_wrv::g_refl_cache_strength,
+      falcom_wrv::g_refl_cache_tolerance,
+      falcom_wrv::g_refl_cache_response,
+      falcom_wrv::g_refl_apply_water,
+      falcom_wrv::g_refl_water_intensity,
+      falcom_wrv::g_refl_water_roughness,
+      falcom_wrv::g_refl_water_roughness_value,
+      falcom_wrv::g_refl_water_confidence,
+      falcom_wrv::g_refl_water_occluded_fill,
+      falcom_wrv::g_refl_water_temporal,
+      falcom_wrv::g_refl_water_colour_source,
+      falcom_wrv::g_refl_water_edge_fade,
+      falcom_wrv::g_refl_water_insert,
+      falcom_wrv::g_refl_water_wave_strength,
+      falcom_wrv::g_refl_water_edge_feather,
       falcom_wrv::g_refl_probe,
       falcom_wrv::g_refl_probe_resolution,
-      falcom_wrv::g_refl_probe_budget,
+      falcom_wrv::g_refl_probe_range,
       falcom_wrv::g_refl_probe_reanchor,
-      falcom_wrv::g_refl_probe_rotate_angle,
+      falcom_wrv::g_refl_probe_budget,
       falcom_wrv::g_refl_probe_refresh_interval,
-      falcom_wrv::g_refl_forward,
+      falcom_wrv::g_refl_probe_rotate_angle,
+      falcom_wrv::g_refl_probe_brightness,
+      falcom_wrv::g_refl_probe_steps,
+      falcom_wrv::g_refl_probe_thickness,
+      falcom_wrv::g_refl_probe_colour,
+      falcom_wrv::g_refl_probe_blur,
+      falcom_wrv::g_refl_probe_hole_fill,
+      falcom_wrv::g_refl_probe_height,
+      falcom_wrv::g_refl_probe_global_t17,
+      falcom_wrv::g_refl_probe_global_t17_strength,
       falcom_wrv::g_wrv_static_mesh_cache,
+      falcom_wrv::g_wrv_static_mesh_cache_max,
       falcom_wrv::g_wrv_unculled_instance_capture,
+      falcom_wrv::g_wrv_multi_probe_count,
+      falcom_wrv::g_wrv_multi_probe_spacing,
       falcom_wrv::g_wrv_multi_probe_remote,
-      falcom_extended_shadows::g_cube_enabled);
+      falcom_wrv::g_gi_quality,
+      falcom_wrv::g_gi_sh_resolution,
+      falcom_wrv::g_gi_temporal,
+      falcom_wrv::g_gi_sh_isfast,
+      falcom_wrv::g_gi_intensity,
+      falcom_wrv::g_gi_cone_aperture_scale,
+      falcom_wrv::g_gi_max_distance,
+      falcom_wrv::g_gi_sh_packing,
+      falcom_wrv::g_gi_downsample_mode,
+      falcom_wrv::g_gi_upscale_normal_power,
+      falcom_wrv::g_gi_upscale_depth_epsilon,
+      falcom_wrv::g_gi_sh_deringing,
+      falcom_wrv::g_gi_sh_calibration,
+      falcom_wrv::g_gi_svgf_history,
+      falcom_wrv::g_gi_svgf_history_length,
+      falcom_wrv::g_gi_svgf_depth_reject,
+      falcom_wrv::g_gi_svgf_normal_reject,
+      falcom_wrv::g_ao_quality,
+      falcom_wrv::g_ao_resolution,
+      falcom_wrv::g_ao_strength,
+      falcom_wrv::g_ao_radius,
+      falcom_wrv::g_ao_detail,
+      falcom_wrv::g_ao_detail_radius,
+      falcom_wrv::g_ao_falloff_power,
+      falcom_wrv::g_ao_cone_aperture_scale,
+      falcom_wrv::g_ao_isfast,
+      falcom_wrv::g_ao_exclude_foliage,
+      falcom_wrv::g_ao_foliage_value,
+      falcom_wrv::g_ao_sky_weight,
+      falcom_wrv::g_ao_denoise_spatial_enabled,
+      falcom_wrv::g_ao_svgf_history,
+      falcom_wrv::g_ao_svgf_iterations,
+      falcom_wrv::g_ao_denoise_depth_sigma,
+      falcom_wrv::g_ao_denoise_normal_power,
+      falcom_wrv::g_ao_denoise_history_length,
+      falcom_wrv::g_ao_denoise_depth_reject,
+      falcom_wrv::g_ao_denoise_normal_reject);
+}
+
+static bool QueryActiveCameraPose(float out_pos[3], float out_fwd[3]) {
+  const auto& render = falcom_wrv::internal::g_render;
+  if (!render.camera_valid) return false;
+  out_pos[0] = render.camera_pos[0];
+  out_pos[1] = render.camera_pos[1];
+  out_pos[2] = render.camera_pos[2];
+  const float fx = -render.camera_back[0];
+  const float fy = -render.camera_back[1];
+  const float fz = -render.camera_back[2];
+  const float len = std::sqrt((fx * fx) + (fy * fy) + (fz * fz));
+  if (len > 1e-5f) {
+    out_fwd[0] = fx / len;
+    out_fwd[1] = fy / len;
+    out_fwd[2] = fz / len;
+  } else {
+    out_fwd[0] = 0.f;
+    out_fwd[1] = 0.f;
+    out_fwd[2] = 1.f;
+  }
+  return true;
 }
 
 static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* sc,
@@ -20018,6 +20266,16 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
         }
         if (falcom_wrv::frame_capture::IsBusy(status.phase)) ImGui::EndDisabled();
         ImGui::SameLine();
+        const falcom_wrv::frame_capture::SeqStatus seq_status = falcom_wrv::frame_capture::GetSequenceStatus();
+        const bool seq_busy = (seq_status.phase == falcom_wrv::frame_capture::SeqPhase::Active);
+        if (seq_busy || falcom_wrv::frame_capture::IsBusy(status.phase)) ImGui::BeginDisabled();
+        if (ImGui::Button("Record 6-Angle Sequence")) {
+          falcom_wrv::frame_capture::SetSettingsDumpCallback(FormatActiveCaptureSettings);
+          falcom_wrv::frame_capture::SetCameraPoseCallback(QueryActiveCameraPose);
+          falcom_wrv::frame_capture::RequestSequenceCapture();
+        }
+        if (seq_busy || falcom_wrv::frame_capture::IsBusy(status.phase)) ImGui::EndDisabled();
+        ImGui::SameLine();
         const falcom_capture::trace::TraceStatus trace_status = falcom_capture::trace::GetStatus();
         const bool trace_busy = (trace_status.phase == falcom_capture::trace::Phase::Recording);
         if (trace_busy) ImGui::BeginDisabled();
@@ -20025,6 +20283,21 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
           falcom_capture::trace::RequestStart(FormatActiveCaptureSettings());
         }
         if (trace_busy) ImGui::EndDisabled();
+        switch (seq_status.phase) {
+          case falcom_wrv::frame_capture::SeqPhase::Active:
+            ImGui::Text("%s %u/%u...", seq_status.capturing_now ? "Capturing" : "Waiting",
+                        std::min(seq_status.captured_count + 1u, seq_status.target_count),
+                        seq_status.target_count);
+            break;
+          case falcom_wrv::frame_capture::SeqPhase::Done:
+            ImGui::Text("Done: wrv_seq (%u frames)", seq_status.captured_count);
+            break;
+          case falcom_wrv::frame_capture::SeqPhase::Failed:
+            ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "Sequence failed: %s", seq_status.error.c_str());
+            break;
+          case falcom_wrv::frame_capture::SeqPhase::Idle:
+            break;
+        }
         switch (trace_status.phase) {
           case falcom_capture::trace::Phase::Recording:
             ImGui::Text("Recording %.1fs / 5.0s (%u frames)", trace_status.elapsed_s, trace_status.frame_count);

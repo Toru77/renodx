@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -19,9 +20,12 @@
 #include <fstream>
 #include <mutex>
 #include <shared_mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <include/reshade.hpp>
@@ -32,6 +36,27 @@
 namespace falcom_wrv::frame_capture {
 
 inline constexpr uint32_t MAX_DYNAMIC_SNAPSHOT_BYTES = 4u * 1024u * 1024u;
+inline constexpr uint32_t SEQ_FRAME_COUNT = 6u;
+inline constexpr double SEQ_MIN_INTERVAL_S = 0.70;
+inline constexpr double SEQ_MAX_INTERVAL_S = 1.60;
+inline constexpr float SEQ_MIN_MOVE_DIST = 1.0f;
+inline constexpr float SEQ_MIN_ROT_COS = 0.9396926f;  // cos(20 deg)
+
+enum class SeqPhase : uint32_t {
+  Idle = 0u,
+  Active = 1u,
+  Done = 2u,
+  Failed = 3u,
+};
+
+struct SeqStatus {
+  SeqPhase phase = SeqPhase::Idle;
+  uint32_t captured_count = 0u;
+  uint32_t target_count = SEQ_FRAME_COUNT;
+  bool capturing_now = false;
+  std::string output_directory = {};
+  std::string error = {};
+};
 
 enum class Phase : uint32_t {
   Idle = 0u,
@@ -81,13 +106,19 @@ struct CaptureStatus {
 };
 
 using SettingsDumpFn = std::string (*)();
+using CameraPoseFn = bool (*)(float out_pos[3], float out_fwd[3]);
 
 namespace internal {
 inline SettingsDumpFn g_settings_dump_fn = nullptr;
+inline CameraPoseFn g_camera_pose_fn = nullptr;
 }  // namespace internal
 
 inline void SetSettingsDumpCallback(SettingsDumpFn callback) {
   internal::g_settings_dump_fn = callback;
+}
+
+inline void SetCameraPoseCallback(CameraPoseFn callback) {
+  internal::g_camera_pose_fn = callback;
 }
 
 struct BlobKey {
@@ -179,6 +210,35 @@ inline CaptureSession g_session;
 inline std::atomic<uint32_t> g_phase{static_cast<uint32_t>(Phase::Idle)};
 inline std::atomic<bool> g_requested{false};
 
+struct SeqPublication {
+  mutable std::shared_mutex mutex;
+  std::string output_directory = {};
+  std::string error = {};
+};
+
+inline SeqPublication g_seq_publication;
+
+struct SeqState {
+  std::atomic<uint32_t> phase{static_cast<uint32_t>(SeqPhase::Idle)};
+  std::atomic<bool> requested{false};
+  std::atomic<uint32_t> captured_count{0u};
+  std::atomic<bool> capturing_now{false};
+
+  bool active = false;
+  uint32_t keyframe_index = 0u;
+  std::filesystem::path root_dir = {};
+  std::filesystem::path shared_dir = {};
+  std::unordered_set<uint64_t> written_blobs = {};
+  std::vector<std::pair<uint32_t, uint64_t>> current_blob_map = {};
+  std::ofstream sequence_file = {};
+  std::chrono::steady_clock::time_point last_capture_done_time = {};
+  float last_pos[3] = {};
+  float last_fwd[3] = {};
+  bool last_pose_valid = false;
+};
+
+inline SeqState g_seq;
+
 inline Phase CurrentPhase() {
   return static_cast<Phase>(g_phase.load(std::memory_order_relaxed));
 }
@@ -189,6 +249,35 @@ inline void SetGameName(std::string_view name) {
 
 inline void RequestCapture() {
   g_requested.store(true, std::memory_order_relaxed);
+}
+
+inline void PublishSeqStatus(SeqPhase phase, uint32_t captured_count, std::string_view directory,
+                             std::string_view error) {
+  {
+    const std::unique_lock lock(g_seq_publication.mutex);
+    g_seq_publication.output_directory.assign(directory);
+    g_seq_publication.error.assign(error);
+  }
+  g_seq.captured_count.store(captured_count, std::memory_order_relaxed);
+  g_seq.phase.store(static_cast<uint32_t>(phase), std::memory_order_relaxed);
+}
+
+inline void RequestSequenceCapture() {
+  g_seq.requested.store(true, std::memory_order_relaxed);
+}
+
+inline SeqStatus GetSequenceStatus() {
+  SeqStatus status = {};
+  status.phase = static_cast<SeqPhase>(g_seq.phase.load(std::memory_order_relaxed));
+  status.captured_count = g_seq.captured_count.load(std::memory_order_relaxed);
+  status.target_count = SEQ_FRAME_COUNT;
+  status.capturing_now = g_seq.capturing_now.load(std::memory_order_relaxed);
+  {
+    const std::shared_lock lock(g_seq_publication.mutex);
+    status.output_directory = g_seq_publication.output_directory;
+    status.error = g_seq_publication.error;
+  }
+  return status;
 }
 
 inline void PublishStatus(Phase phase, uint32_t command_count, uint32_t draw_count, uint32_t dispatch_count,
@@ -549,7 +638,7 @@ inline bool CopyBufferRegionBytes(ID3D11Device* device, ID3D11DeviceContext* ctx
   return true;
 }
 
-inline void WriteTextureSubresources(std::ofstream* out_file, ID3D11Device* device, ID3D11DeviceContext* ctx,
+inline void WriteTextureSubresources(std::ostream* out_file, ID3D11Device* device, ID3D11DeviceContext* ctx,
                                      ID3D11Resource* res, D3D11_RESOURCE_DIMENSION dim, uint64_t* out_data_bytes) {
   *out_data_bytes = 0u;
   if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE1D) {
@@ -782,23 +871,61 @@ inline int32_t RegisterResource(ID3D11Device* device, ID3D11DeviceContext* ctx, 
 
   const bool should_dump = dump_initial_data && !mark_written && !is_msaa && device != nullptr && ctx != nullptr;
   if (should_dump) {
-    const std::filesystem::path file_path = g_session.resources_directory / std::format("res_{}.bin", id);
-    std::ofstream out_file(file_path, std::ios::binary | std::ios::trunc);
-    if (out_file.is_open()) {
+    if (g_seq.active) {
+      const void* payload_ptr = nullptr;
+      size_t payload_size = 0u;
+      std::string tex_bytes;
       if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
         if (CopyBufferRegionBytes(device, ctx, static_cast<ID3D11Buffer*>(res), 0u, meta.width,
                                   &g_session.scratch_bytes)) {
-          out_file.write(reinterpret_cast<const char*>(g_session.scratch_bytes.data()),
-                         static_cast<std::streamsize>(g_session.scratch_bytes.size()));
-          meta.data_bytes = g_session.scratch_bytes.size();
-          meta.has_initial_data = 1u;
+          payload_ptr = g_session.scratch_bytes.data();
+          payload_size = g_session.scratch_bytes.size();
         }
       } else {
+        std::ostringstream oss(std::ios::binary);
         uint64_t written = 0u;
-        WriteTextureSubresources(&out_file, device, ctx, res, dim, &written);
+        WriteTextureSubresources(&oss, device, ctx, res, dim, &written);
         if (written > 0u) {
-          meta.data_bytes = written;
-          meta.has_initial_data = 1u;
+          tex_bytes = oss.str();
+          payload_ptr = tex_bytes.data();
+          payload_size = tex_bytes.size();
+        }
+      }
+
+      if (payload_ptr != nullptr && payload_size > 0u) {
+        const uint64_t blob_hash = ComputeFnv1a64(payload_ptr, payload_size);
+        if (g_seq.written_blobs.insert(blob_hash).second) {
+          const std::filesystem::path blob_path = g_seq.shared_dir / std::format("blob_{:016x}.bin", blob_hash);
+          if (!std::filesystem::exists(blob_path)) {
+            std::ofstream blob_file(blob_path, std::ios::binary | std::ios::trunc);
+            if (blob_file.is_open()) {
+              blob_file.write(static_cast<const char*>(payload_ptr), static_cast<std::streamsize>(payload_size));
+            }
+          }
+        }
+        g_seq.current_blob_map.emplace_back(static_cast<uint32_t>(id), blob_hash);
+        meta.data_bytes = payload_size;
+        meta.has_initial_data = 1u;
+      }
+    } else {
+      const std::filesystem::path file_path = g_session.resources_directory / std::format("res_{}.bin", id);
+      std::ofstream out_file(file_path, std::ios::binary | std::ios::trunc);
+      if (out_file.is_open()) {
+        if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+          if (CopyBufferRegionBytes(device, ctx, static_cast<ID3D11Buffer*>(res), 0u, meta.width,
+                                    &g_session.scratch_bytes)) {
+            out_file.write(reinterpret_cast<const char*>(g_session.scratch_bytes.data()),
+                           static_cast<std::streamsize>(g_session.scratch_bytes.size()));
+            meta.data_bytes = g_session.scratch_bytes.size();
+            meta.has_initial_data = 1u;
+          }
+        } else {
+          uint64_t written = 0u;
+          WriteTextureSubresources(&out_file, device, ctx, res, dim, &written);
+          if (written > 0u) {
+            meta.data_bytes = written;
+            meta.has_initial_data = 1u;
+          }
         }
       }
     }
@@ -1560,43 +1687,124 @@ inline void WriteCountedBinary(const std::filesystem::path& path, const std::vec
   }
 }
 
+inline bool BeginCaptureSession(const std::filesystem::path& target_dir) {
+  CloseSession();
+  g_session.directory = target_dir;
+  g_session.shaders_directory = g_session.directory / "shaders";
+  g_session.resources_directory = g_session.directory / "resources";
+
+  std::error_code ec;
+  std::filesystem::create_directories(g_session.shaders_directory, ec);
+  if (ec) {
+    PublishStatus(Phase::Failed, 0u, 0u, 0u, 0u, {}, "failed to create shaders directory");
+    return false;
+  }
+  std::filesystem::create_directories(g_session.resources_directory, ec);
+  if (ec) {
+    PublishStatus(Phase::Failed, 0u, 0u, 0u, 0u, {}, "failed to create resources directory");
+    return false;
+  }
+
+  g_session.commands_file.open(g_session.directory / "commands.bin", std::ios::binary | std::ios::trunc);
+  g_session.cb_data_file.open(g_session.directory / "cb_data.bin", std::ios::binary | std::ios::trunc);
+  g_session.dynamic_data_file.open(g_session.directory / "dynamic_data.bin", std::ios::binary | std::ios::trunc);
+  if (!g_session.commands_file.is_open() || !g_session.cb_data_file.is_open()
+      || !g_session.dynamic_data_file.is_open()) {
+    CloseSession();
+    PublishStatus(Phase::Failed, 0u, 0u, 0u, 0u, {}, "failed to open output binary streams");
+    return false;
+  }
+
+  PublishStatus(Phase::Capturing, 0u, 0u, 0u, 0u, g_session.directory.string(), {});
+  return true;
+}
+
+inline void CloseSequence(SeqPhase final_phase, std::string_view error) {
+  if (g_seq.sequence_file.is_open()) {
+    g_seq.sequence_file.flush();
+    g_seq.sequence_file.close();
+  }
+  g_seq.active = false;
+  g_seq.capturing_now.store(false, std::memory_order_relaxed);
+  g_seq.written_blobs.clear();
+  g_seq.current_blob_map.clear();
+  PublishSeqStatus(final_phase, g_seq.keyframe_index, g_seq.root_dir.string(), error);
+}
+
 inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
                       const reshade::api::rect* /*source_rect*/, const reshade::api::rect* /*dest_rect*/,
                       uint32_t /*dirty_rect_count*/, const reshade::api::rect* /*dirty_rects*/) {
   const Phase phase = CurrentPhase();
   if (phase != Phase::Capturing) {
+    if (g_seq.requested.exchange(false, std::memory_order_relaxed)) {
+      if (g_seq.active) {
+        CloseSequence(SeqPhase::Failed, "restarted");
+      }
+      g_seq.root_dir = renodx::utils::path::GetOutputPath() / "falcomengine-plus" / "wrv_seq";
+      g_seq.shared_dir = g_seq.root_dir / "shared";
+      std::error_code ec;
+      std::filesystem::create_directories(g_seq.shared_dir, ec);
+      if (ec) {
+        PublishSeqStatus(SeqPhase::Failed, 0u, g_seq.root_dir.string(), "failed to create wrv_seq/shared");
+        return;
+      }
+      g_seq.sequence_file.open(g_seq.root_dir / "sequence.txt", std::ios::trunc);
+      if (!g_seq.sequence_file.is_open()) {
+        PublishSeqStatus(SeqPhase::Failed, 0u, g_seq.root_dir.string(), "failed to open sequence.txt");
+        return;
+      }
+      g_seq.active = true;
+      g_seq.keyframe_index = 0u;
+      g_seq.written_blobs.clear();
+      g_seq.current_blob_map.clear();
+      g_seq.last_pose_valid = false;
+      g_seq.capturing_now.store(true, std::memory_order_relaxed);
+      PublishSeqStatus(SeqPhase::Active, 0u, g_seq.root_dir.string(), {});
+      if (!BeginCaptureSession(g_seq.root_dir / "frame_00")) {
+        CloseSequence(SeqPhase::Failed, "failed to start frame_00 capture");
+      }
+      return;
+    }
+
+    if (g_seq.active) {
+      const auto now = std::chrono::steady_clock::now();
+      const double elapsed_s = std::chrono::duration<double>(now - g_seq.last_capture_done_time).count();
+      if (elapsed_s >= SEQ_MIN_INTERVAL_S) {
+        bool trigger = (elapsed_s >= SEQ_MAX_INTERVAL_S);
+        float cur_pos[3] = {};
+        float cur_fwd[3] = {};
+        if (!trigger && internal::g_camera_pose_fn != nullptr && internal::g_camera_pose_fn(cur_pos, cur_fwd)) {
+          if (!g_seq.last_pose_valid) {
+            trigger = true;
+          } else {
+            const float dx = cur_pos[0] - g_seq.last_pos[0];
+            const float dy = cur_pos[1] - g_seq.last_pos[1];
+            const float dz = cur_pos[2] - g_seq.last_pos[2];
+            const float dist_sq = (dx * dx) + (dy * dy) + (dz * dz);
+            const float dot_fwd = (cur_fwd[0] * g_seq.last_fwd[0]) + (cur_fwd[1] * g_seq.last_fwd[1])
+                                  + (cur_fwd[2] * g_seq.last_fwd[2]);
+            if (dist_sq >= (SEQ_MIN_MOVE_DIST * SEQ_MIN_MOVE_DIST) || dot_fwd <= SEQ_MIN_ROT_COS) {
+              trigger = true;
+            }
+          }
+        }
+        if (trigger) {
+          g_seq.current_blob_map.clear();
+          g_seq.capturing_now.store(true, std::memory_order_relaxed);
+          const std::string frame_name = std::format("frame_{:02d}", g_seq.keyframe_index);
+          if (!BeginCaptureSession(g_seq.root_dir / frame_name)) {
+            CloseSequence(SeqPhase::Failed, "failed to start keyframe capture");
+          }
+        }
+      }
+      return;
+    }
+
     if (IsBusy(phase) || !g_requested.exchange(false, std::memory_order_relaxed)) {
       return;
     }
 
-    CloseSession();
-    g_session.directory = renodx::utils::path::GetOutputPath() / "falcomengine-plus" / "wrv_frame";
-    g_session.shaders_directory = g_session.directory / "shaders";
-    g_session.resources_directory = g_session.directory / "resources";
-
-    std::error_code ec;
-    std::filesystem::create_directories(g_session.shaders_directory, ec);
-    if (ec) {
-      PublishStatus(Phase::Failed, 0u, 0u, 0u, 0u, {}, "failed to create shaders directory");
-      return;
-    }
-    std::filesystem::create_directories(g_session.resources_directory, ec);
-    if (ec) {
-      PublishStatus(Phase::Failed, 0u, 0u, 0u, 0u, {}, "failed to create resources directory");
-      return;
-    }
-
-    g_session.commands_file.open(g_session.directory / "commands.bin", std::ios::binary | std::ios::trunc);
-    g_session.cb_data_file.open(g_session.directory / "cb_data.bin", std::ios::binary | std::ios::trunc);
-    g_session.dynamic_data_file.open(g_session.directory / "dynamic_data.bin", std::ios::binary | std::ios::trunc);
-    if (!g_session.commands_file.is_open() || !g_session.cb_data_file.is_open()
-        || !g_session.dynamic_data_file.is_open()) {
-      CloseSession();
-      PublishStatus(Phase::Failed, 0u, 0u, 0u, 0u, {}, "failed to open output binary streams");
-      return;
-    }
-
-    PublishStatus(Phase::Capturing, 0u, 0u, 0u, 0u, g_session.directory.string(), {});
+    BeginCaptureSession(renodx::utils::path::GetOutputPath() / "falcomengine-plus" / "wrv_frame");
     return;
   }
 
@@ -1689,6 +1897,40 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     }
   }
 
+  if (g_seq.active) {
+    std::ofstream blob_map_file(g_session.directory / "blob_map.txt", std::ios::trunc);
+    if (blob_map_file.is_open()) {
+      for (const auto& [res_id, blob_hash] : g_seq.current_blob_map) {
+        blob_map_file << std::format("{} {:016x}\n", res_id, blob_hash);
+      }
+    }
+    g_seq.current_blob_map.clear();
+
+    float cur_pos[3] = {};
+    float cur_fwd[3] = {};
+    const bool pose_ok = (internal::g_camera_pose_fn != nullptr) && internal::g_camera_pose_fn(cur_pos, cur_fwd);
+    const std::string frame_name = std::format("frame_{:02d}", g_seq.keyframe_index);
+    if (g_seq.sequence_file.is_open()) {
+      g_seq.sequence_file << std::format(
+          "{} pos=({:.4f},{:.4f},{:.4f}) fwd=({:.4f},{:.4f},{:.4f})\n",
+          frame_name, cur_pos[0], cur_pos[1], cur_pos[2], cur_fwd[0], cur_fwd[1], cur_fwd[2]);
+      g_seq.sequence_file.flush();
+    }
+    if (pose_ok) {
+      std::memcpy(g_seq.last_pos, cur_pos, sizeof(cur_pos));
+      std::memcpy(g_seq.last_fwd, cur_fwd, sizeof(cur_fwd));
+      g_seq.last_pose_valid = true;
+    }
+    g_seq.last_capture_done_time = std::chrono::steady_clock::now();
+    g_seq.capturing_now.store(false, std::memory_order_relaxed);
+    ++g_seq.keyframe_index;
+    if (g_seq.keyframe_index >= SEQ_FRAME_COUNT) {
+      CloseSequence(SeqPhase::Done, {});
+    } else {
+      PublishSeqStatus(SeqPhase::Active, g_seq.keyframe_index, g_seq.root_dir.string(), {});
+    }
+  }
+
   const uint32_t cmd_count = g_session.command_count;
   const uint32_t draw_count = g_session.draw_count;
   const uint32_t dispatch_count = g_session.dispatch_count;
@@ -1700,8 +1942,12 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
 
 inline void OnDestroyDevice(reshade::api::device* /*device*/) {
   g_requested.store(false, std::memory_order_relaxed);
+  g_seq.requested.store(false, std::memory_order_relaxed);
   const Phase phase = CurrentPhase();
   CloseSession();
+  if (g_seq.active) {
+    CloseSequence(SeqPhase::Failed, "device lost during sequence capture");
+  }
   if (IsBusy(phase)) {
     PublishStatus(Phase::Failed, 0u, 0u, 0u, 0u, {}, "device lost during frame capture");
   }

@@ -8,11 +8,15 @@
 #include <dxgi.h>
 
 #include <array>
+#include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -617,6 +621,168 @@ inline void PrintLiveFinalSummary() {
             << std::format("  peak_frame={} max_cpu_ms={:.2f} max_gpu_ms={:.2f}\n",
                            g_live.max_frame_idx, g_live.max_cpu_ms, g_live.max_gpu_ms);
   std::cout << "\n" << falcom_wrv::profiler::BuildReportText("Sora2nd") << "\n";
+}
+
+inline uint32_t LoadWrvSettingsFile(const std::filesystem::path& settings_path) {
+  std::ifstream settings_file(settings_path);
+  if (!settings_file.is_open()) return 0u;
+
+  static const std::map<std::string, float*> kFloatSettings = {
+      {"wrv_tier", &falcom_wrv::g_quality},
+      {"gi_enabled", &falcom_wrv::g_gi_enabled},
+      {"ao_mode", &falcom_wrv::g_ao_mode},
+      {"reflections", &falcom_wrv::g_reflections},
+      {"refl_intensity", &falcom_wrv::g_refl_intensity},
+      {"refl_roughness_scale", &falcom_wrv::g_refl_roughness_scale},
+      {"refl_roughness_curve", &falcom_wrv::g_refl_roughness_curve},
+      {"refl_mirror_threshold", &falcom_wrv::g_refl_mirror_threshold},
+      {"refl_fallback_start", &falcom_wrv::g_refl_fallback_start},
+      {"refl_fallback_width", &falcom_wrv::g_refl_fallback_width},
+      {"refl_apply_surfaces", &falcom_wrv::g_refl_apply_surfaces},
+      {"refl_apply_crystal", &falcom_wrv::g_refl_apply_crystal},
+      {"refl_apply_planar", &falcom_wrv::g_refl_apply_planar},
+      {"refl_forward", &falcom_wrv::g_refl_forward},
+      {"refl_forward_intensity", &falcom_wrv::g_refl_forward_intensity},
+      {"refl_forward_roughness", &falcom_wrv::g_refl_forward_roughness},
+      {"refl_forward_glass_opacity", &falcom_wrv::g_refl_forward_glass_opacity},
+      {"refl_forward_glass_roughness", &falcom_wrv::g_refl_forward_glass_roughness},
+      {"refl_forward_blur", &falcom_wrv::g_refl_forward_blur},
+      {"refl_forward_temporal", &falcom_wrv::g_refl_forward_temporal},
+      {"refl_forward_sky_miss", &falcom_wrv::g_refl_forward_sky_miss},
+      {"refl_forward_ssr", &falcom_wrv::g_refl_forward_ssr},
+      {"refl_forward_max_draws", &falcom_wrv::g_refl_forward_max_draws},
+      {"refl_forward_half_res", &falcom_wrv::g_refl_forward_half_res},
+      {"refl_miss_fallback", &falcom_wrv::g_refl_miss_fallback},
+      {"refl_miss_strength", &falcom_wrv::g_refl_miss_strength},
+      {"refl_trace_resolution", &falcom_wrv::g_refl_trace_resolution},
+      {"refl_temporal_strength", &falcom_wrv::g_refl_temporal_strength},
+      {"refl_temporal_clamp", &falcom_wrv::g_refl_temporal_clamp},
+      {"refl_mirror_sharpness", &falcom_wrv::g_refl_mirror_sharpness},
+      {"refl_denoiser", &falcom_wrv::g_refl_denoiser},
+      {"refl_hit_reprojection", &falcom_wrv::g_refl_hit_reprojection},
+      {"refl_spatial_radius", &falcom_wrv::g_refl_spatial_radius},
+      {"refl_blur_pass", &falcom_wrv::g_refl_blur_pass},
+      {"refl_ssr", &falcom_wrv::g_refl_ssr},
+      {"refl_ssr_colour_source", &falcom_wrv::g_refl_ssr_colour_source},
+      {"refl_ssr_max_intersections", &falcom_wrv::g_refl_ssr_max_intersections},
+      {"refl_ssr_most_detailed_mip", &falcom_wrv::g_refl_ssr_most_detailed_mip},
+      {"refl_ssr_depth_thickness", &falcom_wrv::g_refl_ssr_depth_thickness},
+      {"refl_ssr_occluded_hits", &falcom_wrv::g_refl_ssr_occluded_hits},
+      {"refl_ssr_max_ray_length", &falcom_wrv::g_refl_ssr_max_ray_length},
+      {"refl_ssr_roughness_cutoff", &falcom_wrv::g_refl_ssr_roughness_cutoff},
+      {"refl_ssr_roughness_fade", &falcom_wrv::g_refl_ssr_roughness_fade},
+      {"refl_ssr_rays_per_quad", &falcom_wrv::g_refl_ssr_rays_per_quad},
+      {"refl_ssr_ray_mode", &falcom_wrv::g_refl_ssr_ray_mode},
+      {"refl_ssr_roughness_blur", &falcom_wrv::g_refl_ssr_roughness_blur},
+      {"refl_ssr_variance_guided", &falcom_wrv::g_refl_ssr_variance_guided},
+      {"refl_ssr_variance_threshold", &falcom_wrv::g_refl_ssr_variance_threshold},
+      {"refl_ssr_edge_fade", &falcom_wrv::g_refl_ssr_edge_fade},
+      {"refl_ssr_grazing_start", &falcom_wrv::g_refl_ssr_grazing_start},
+      {"refl_ssr_grazing_end", &falcom_wrv::g_refl_ssr_grazing_end},
+      {"refl_ssr_confidence_strength", &falcom_wrv::g_refl_ssr_confidence_strength},
+      {"refl_cache", &falcom_wrv::g_refl_cache},
+      {"refl_cache_size", &falcom_wrv::g_refl_cache_size},
+      {"refl_cache_strength", &falcom_wrv::g_refl_cache_strength},
+      {"refl_cache_tolerance", &falcom_wrv::g_refl_cache_tolerance},
+      {"refl_cache_response", &falcom_wrv::g_refl_cache_response},
+      {"refl_apply_water", &falcom_wrv::g_refl_apply_water},
+      {"refl_water_intensity", &falcom_wrv::g_refl_water_intensity},
+      {"refl_water_roughness", &falcom_wrv::g_refl_water_roughness},
+      {"refl_water_roughness_value", &falcom_wrv::g_refl_water_roughness_value},
+      {"refl_water_confidence", &falcom_wrv::g_refl_water_confidence},
+      {"refl_water_occluded_fill", &falcom_wrv::g_refl_water_occluded_fill},
+      {"refl_water_temporal", &falcom_wrv::g_refl_water_temporal},
+      {"refl_water_colour_source", &falcom_wrv::g_refl_water_colour_source},
+      {"refl_water_edge_fade", &falcom_wrv::g_refl_water_edge_fade},
+      {"refl_water_insert", &falcom_wrv::g_refl_water_insert},
+      {"refl_water_wave_strength", &falcom_wrv::g_refl_water_wave_strength},
+      {"refl_water_edge_feather", &falcom_wrv::g_refl_water_edge_feather},
+      {"refl_probe", &falcom_wrv::g_refl_probe},
+      {"refl_probe_resolution", &falcom_wrv::g_refl_probe_resolution},
+      {"refl_probe_range", &falcom_wrv::g_refl_probe_range},
+      {"refl_probe_reanchor", &falcom_wrv::g_refl_probe_reanchor},
+      {"refl_probe_budget", &falcom_wrv::g_refl_probe_budget},
+      {"refl_probe_refresh_interval", &falcom_wrv::g_refl_probe_refresh_interval},
+      {"refl_probe_rotate_angle", &falcom_wrv::g_refl_probe_rotate_angle},
+      {"refl_probe_brightness", &falcom_wrv::g_refl_probe_brightness},
+      {"refl_probe_steps", &falcom_wrv::g_refl_probe_steps},
+      {"refl_probe_thickness", &falcom_wrv::g_refl_probe_thickness},
+      {"refl_probe_colour", &falcom_wrv::g_refl_probe_colour},
+      {"refl_probe_blur", &falcom_wrv::g_refl_probe_blur},
+      {"refl_probe_hole_fill", &falcom_wrv::g_refl_probe_hole_fill},
+      {"refl_probe_height", &falcom_wrv::g_refl_probe_height},
+      {"refl_probe_global_t17", &falcom_wrv::g_refl_probe_global_t17},
+      {"refl_probe_global_t17_strength", &falcom_wrv::g_refl_probe_global_t17_strength},
+      {"wrv_static_mesh_cache", &falcom_wrv::g_wrv_static_mesh_cache},
+      {"wrv_static_mesh_cache_max", &falcom_wrv::g_wrv_static_mesh_cache_max},
+      {"wrv_unculled_instance_capture", &falcom_wrv::g_wrv_unculled_instance_capture},
+      {"wrv_multi_probe_count", &falcom_wrv::g_wrv_multi_probe_count},
+      {"wrv_multi_probe_spacing", &falcom_wrv::g_wrv_multi_probe_spacing},
+      {"wrv_multi_probe_remote", &falcom_wrv::g_wrv_multi_probe_remote},
+      {"gi_quality", &falcom_wrv::g_gi_quality},
+      {"gi_sh_resolution", &falcom_wrv::g_gi_sh_resolution},
+      {"gi_temporal", &falcom_wrv::g_gi_temporal},
+      {"gi_sh_isfast", &falcom_wrv::g_gi_sh_isfast},
+      {"gi_intensity", &falcom_wrv::g_gi_intensity},
+      {"gi_cone_aperture_scale", &falcom_wrv::g_gi_cone_aperture_scale},
+      {"gi_max_distance", &falcom_wrv::g_gi_max_distance},
+      {"gi_sh_packing", &falcom_wrv::g_gi_sh_packing},
+      {"gi_downsample_mode", &falcom_wrv::g_gi_downsample_mode},
+      {"gi_upscale_normal_power", &falcom_wrv::g_gi_upscale_normal_power},
+      {"gi_upscale_depth_epsilon", &falcom_wrv::g_gi_upscale_depth_epsilon},
+      {"gi_sh_deringing", &falcom_wrv::g_gi_sh_deringing},
+      {"gi_sh_calibration", &falcom_wrv::g_gi_sh_calibration},
+      {"gi_svgf_history", &falcom_wrv::g_gi_svgf_history},
+      {"gi_svgf_history_length", &falcom_wrv::g_gi_svgf_history_length},
+      {"gi_svgf_depth_reject", &falcom_wrv::g_gi_svgf_depth_reject},
+      {"gi_svgf_normal_reject", &falcom_wrv::g_gi_svgf_normal_reject},
+      {"ao_quality", &falcom_wrv::g_ao_quality},
+      {"ao_resolution", &falcom_wrv::g_ao_resolution},
+      {"ao_strength", &falcom_wrv::g_ao_strength},
+      {"ao_radius", &falcom_wrv::g_ao_radius},
+      {"ao_detail", &falcom_wrv::g_ao_detail},
+      {"ao_detail_radius", &falcom_wrv::g_ao_detail_radius},
+      {"ao_falloff_power", &falcom_wrv::g_ao_falloff_power},
+      {"ao_cone_aperture_scale", &falcom_wrv::g_ao_cone_aperture_scale},
+      {"ao_isfast", &falcom_wrv::g_ao_isfast},
+      {"ao_exclude_foliage", &falcom_wrv::g_ao_exclude_foliage},
+      {"ao_foliage_value", &falcom_wrv::g_ao_foliage_value},
+      {"ao_sky_weight", &falcom_wrv::g_ao_sky_weight},
+      {"ao_denoise_spatial_enabled", &falcom_wrv::g_ao_denoise_spatial_enabled},
+      {"ao_svgf_history", &falcom_wrv::g_ao_svgf_history},
+      {"ao_svgf_iterations", &falcom_wrv::g_ao_svgf_iterations},
+      {"ao_denoise_depth_sigma", &falcom_wrv::g_ao_denoise_depth_sigma},
+      {"ao_denoise_normal_power", &falcom_wrv::g_ao_denoise_normal_power},
+      {"ao_denoise_history_length", &falcom_wrv::g_ao_denoise_history_length},
+      {"ao_denoise_depth_reject", &falcom_wrv::g_ao_denoise_depth_reject},
+      {"ao_denoise_normal_reject", &falcom_wrv::g_ao_denoise_normal_reject},
+  };
+
+  auto trim_local = [](std::string_view sv) -> std::string {
+    size_t start = 0u;
+    while (start < sv.size() && std::isspace(static_cast<unsigned char>(sv[start]))) ++start;
+    size_t end = sv.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(sv[end - 1u]))) --end;
+    return std::string(sv.substr(start, end - start));
+  };
+
+  std::string line;
+  uint32_t loaded_count = 0u;
+  while (std::getline(settings_file, line)) {
+    const size_t eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string key = trim_local(line.substr(0u, eq));
+    const std::string val_str = trim_local(line.substr(eq + 1u));
+    if (key.empty() || val_str.empty() || key[0] == '#') continue;
+    char* end_ptr = nullptr;
+    const float val = std::strtof(val_str.c_str(), &end_ptr);
+    if (end_ptr == val_str.c_str() || !std::isfinite(val)) continue;
+    if (const auto it = kFloatSettings.find(key); it != kFloatSettings.end()) {
+      *(it->second) = val;
+      ++loaded_count;
+    }
+  }
+  return loaded_count;
 }
 
 }  // namespace wrv_live
