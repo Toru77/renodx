@@ -9569,6 +9569,7 @@ static void SyncFeatureHooks(bool force_disable = false);
 static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* sc,
                       const reshade::api::rect*, const reshade::api::rect*,
                       uint32_t, const reshade::api::rect*) {
+  falcom_capture::AdvanceBudgetFrame();
   // One queued frame, independent of WRV: the game's own D3D11 swapchain is the only one acted on.
   falcom_frame_queue::Update(sc, g_limit_frame_queue >= 0.5f,
                              falcom_framegen::passthrough::DlssgRequested()
@@ -18265,6 +18266,8 @@ static void SyncFeatureHooks(bool force_disable) {
         reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
       });
   const bool want_unified_draw = want_ext_shadows || want_wrv_report || want_wrv_backend;
+  falcom_capture::SetUnculledResolver(
+      want_wrv_backend ? falcom_wrv::instance_cull::TryResolveUnculledForDraw : nullptr);
   falcom_capture::SetDrawConsumers(falcom_capture::DrawConsumers{
       .ext_shadows = want_ext_shadows ? falcom_extended_shadows::OnObservedDraw : nullptr,
       .wrv_report = want_wrv_report ? falcom_wrv::OnObservedDraw : nullptr,

@@ -16,6 +16,11 @@ struct FrameDemand {
   bool need_static_cache = false;
   bool need_unculled = false;
   bool reflective_surface_visible = false;
+  bool ext_static_fill_active = false;
+
+  bool AnyNeedsUnculled() const {
+    return need_unculled || ext_static_fill_active;
+  }
 };
 
 namespace internal {
@@ -26,6 +31,7 @@ inline constexpr uint32_t kFlagReflProbe = 1u << 2u;
 inline constexpr uint32_t kFlagStaticCache = 1u << 3u;
 inline constexpr uint32_t kFlagUnculled = 1u << 4u;
 inline constexpr uint32_t kFlagReflVisible = 1u << 5u;
+inline constexpr uint32_t kFlagExtStaticFill = 1u << 6u;
 
 inline std::atomic<uint32_t> g_demand_flags{0u};
 
@@ -39,6 +45,7 @@ inline uint32_t PackFrameDemand(const FrameDemand& demand) {
   if (demand.need_static_cache) bits |= internal::kFlagStaticCache;
   if (demand.need_unculled) bits |= internal::kFlagUnculled;
   if (demand.reflective_surface_visible) bits |= internal::kFlagReflVisible;
+  if (demand.ext_static_fill_active) bits |= internal::kFlagExtStaticFill;
   return bits;
 }
 
@@ -50,6 +57,7 @@ inline FrameDemand UnpackFrameDemand(uint32_t bits) {
       .need_static_cache = (bits & internal::kFlagStaticCache) != 0u,
       .need_unculled = (bits & internal::kFlagUnculled) != 0u,
       .reflective_surface_visible = (bits & internal::kFlagReflVisible) != 0u,
+      .ext_static_fill_active = (bits & internal::kFlagExtStaticFill) != 0u,
   };
 }
 
@@ -69,10 +77,14 @@ inline void PublishWrvDemand(bool need_voxels, bool need_refl_probe, bool need_s
       current, (current & ~wrv_mask) | wrv_bits, std::memory_order_release, std::memory_order_relaxed)) {}
 }
 
-inline void PublishExtShadowsDemand(bool need_ext_shadows) {
+inline void PublishExtShadowsDemand(bool need_ext_shadows, bool ext_static_fill_active = false) {
+  const uint32_t ext_mask = internal::kFlagExtShadows | internal::kFlagExtStaticFill;
+  uint32_t ext_bits = 0u;
+  if (need_ext_shadows) ext_bits |= internal::kFlagExtShadows;
+  if (ext_static_fill_active) ext_bits |= internal::kFlagExtStaticFill;
   uint32_t current = internal::g_demand_flags.load(std::memory_order_relaxed);
   while (!internal::g_demand_flags.compare_exchange_weak(
-      current, need_ext_shadows ? (current | internal::kFlagExtShadows) : (current & ~internal::kFlagExtShadows),
+      current, (current & ~ext_mask) | ext_bits,
       std::memory_order_release, std::memory_order_relaxed)) {}
 }
 

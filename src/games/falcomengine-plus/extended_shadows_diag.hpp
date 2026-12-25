@@ -63,8 +63,10 @@
 // and present, which D3D11 serializes. The overlay reads g_published, g_cube_published and g_gpu_timing_published. Lock
 // rule (AGENTS.md): no graphics call is made while g_shaders.mutex or a published-state mutex is held.
 
+#include "./capture/capture_budget.hpp"
 #include "./capture/capture_demand.hpp"
 #include "./capture/capture_draw_observer.hpp"
+#include "./capture/capture_scene_lights.hpp"
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
@@ -1307,6 +1309,8 @@ struct CubeState {
   // The slot mask whose list slot_list_constants holds; 0 = nothing uploaded yet (a re-issued draw always has a non-zero mask).
   uint64_t uploaded_slot_mask = 0u;
   ID3D11Buffer* identity_shadow_constants = nullptr;
+  std::array<ID3D11Buffer*, 16> unculled_indirect_args_ring = {};
+  uint32_t unculled_indirect_args_next = 0u;
   ID3D11RasterizerState* rasterizer = nullptr;
   ID3D11DepthStencilState* depth_state = nullptr;
   std::array<CubeSlot, MAX_CUBE_LIGHTS> slots = {};
@@ -1457,6 +1461,11 @@ inline void ReleaseCubeResources() {
   release(g_cube.light_constants);
   release(g_cube.slot_list_constants);
   release(g_cube.identity_shadow_constants);
+  for (auto*& args_buf : g_cube.unculled_indirect_args_ring) {
+    release(args_buf);
+    args_buf = nullptr;
+  }
+  g_cube.unculled_indirect_args_next = 0u;
   release(g_cube.rasterizer);
   release(g_cube.depth_state);
   release(g_cube.lighting_saved_view);
@@ -1923,9 +1932,11 @@ inline void ClearStaticCapturedSlots(uint64_t cleared_slot_mask, StaticCaptureCl
 inline uint64_t SelectBudgetedStaticSlots(uint64_t needed_mask, uint64_t draw_tris, uint32_t max_slots_per_draw,
                                           bool* out_deferred) {
   const uint32_t rem_slot_draws =
-      (g_cube.frame.static_slot_draws_used < CUBE_STATIC_MAX_SLOT_DRAWS_PER_FRAME)
-          ? (CUBE_STATIC_MAX_SLOT_DRAWS_PER_FRAME - g_cube.frame.static_slot_draws_used)
-          : 0u;
+      !falcom_capture::CanAdmitStaticReplay(falcom_capture::ReplayConsumer::EXT_SHADOWS)
+          ? 0u
+          : ((g_cube.frame.static_slot_draws_used < CUBE_STATIC_MAX_SLOT_DRAWS_PER_FRAME)
+                 ? (CUBE_STATIC_MAX_SLOT_DRAWS_PER_FRAME - g_cube.frame.static_slot_draws_used)
+                 : 0u);
   uint32_t max_by_tris = max_slots_per_draw;
   if (draw_tris > 0u) {
     if (g_cube.frame.static_slot_tris_used >= CUBE_STATIC_MAX_SLOT_TRIS_PER_FRAME) {
@@ -1967,6 +1978,7 @@ inline void RecordStaticCaptureIssued(uint64_t draw_key, uint64_t issued_mask, u
   const auto issued_slots = static_cast<uint32_t>(std::popcount(issued_mask));
   g_cube.frame.static_slot_draws_used += issued_slots;
   g_cube.frame.static_slot_tris_used += draw_tris * issued_slots;
+  falcom_capture::RecordStaticReplay(falcom_capture::ReplayConsumer::EXT_SHADOWS);
   for (uint64_t remaining = issued_mask; remaining != 0u; remaining &= remaining - 1u) {
     CubeSlot& cube_slot = g_cube.slots[std::countr_zero(remaining)];
     cube_slot.static_draws_captured += 1u;
@@ -2450,6 +2462,50 @@ inline void ObserveDraw(falcom_capture::ObservedDraw* observed, const DrawCall& 
       context->RSSetState(g_cube.rasterizer);
       context->OMSetDepthStencilState(g_cube.depth_state, 0u);
       // Pass p renders list entries p * CUBE_FANOUT_PASS_SLOTS onward with the smallest variant that holds them.
+      ID3D11ShaderResourceView* unculled_srv = nullptr;
+      ID3D11Buffer* unculled_args_buf = nullptr;
+      ID3D11ShaderResourceView* saved_vs_t15 = nullptr;
+      const bool is_indirect_draw = (call.kind == DrawKind::INDIRECT || call.kind == DrawKind::INDEXED_INDIRECT);
+      if (!is_dynamic_target && is_indirect_draw && call.arguments != nullptr
+          && falcom_capture::CanUseUnculledIndirect()) {
+        uint32_t unculled_instances = 0u;
+        if (falcom_capture::TryResolveUnculledForDraw(call.arguments, &unculled_srv, &unculled_instances)) {
+          const uint32_t granted = falcom_capture::TryConsumeUnculledInstances(unculled_instances);
+          ID3D11Buffer*& slot_buf = g_cube.unculled_indirect_args_ring[g_cube.unculled_indirect_args_next++ & 15u];
+          if (granted > 0u && slot_buf == nullptr) {
+            ID3D11Device* native_device = nullptr;
+            context->GetDevice(&native_device);
+            if (native_device != nullptr) {
+              const D3D11_BUFFER_DESC args_desc = {
+                  .ByteWidth = 20u,
+                  .Usage = D3D11_USAGE_DEFAULT,
+                  .MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS,
+              };
+              native_device->CreateBuffer(&args_desc, nullptr, &slot_buf);
+              native_device->Release();
+            }
+          }
+          if (granted > 0u && slot_buf != nullptr) {
+            const D3D11_BOX src_box = {
+                .left = call.arguments_offset,
+                .top = 0u,
+                .front = 0u,
+                .right = call.arguments_offset + (call.kind == DrawKind::INDEXED_INDIRECT ? 20u : 16u),
+                .bottom = 1u,
+                .back = 1u,
+            };
+            context->CopySubresourceRegion(slot_buf, 0u, 0u, 0u, 0u, call.arguments, 0u, &src_box);
+            const D3D11_BOX inst_box = {.left = 4u, .top = 0u, .front = 0u, .right = 8u, .bottom = 1u, .back = 1u};
+            context->UpdateSubresource(slot_buf, 0u, &inst_box, &granted, 0u, 0u);
+            context->VSGetShaderResources(15u, 1u, &saved_vs_t15);
+            context->VSSetShaderResources(15u, 1u, &unculled_srv);
+            unculled_args_buf = slot_buf;
+          } else {
+            unculled_srv->Release();
+            unculled_srv = nullptr;
+          }
+        }
+      }
       const auto listed_slots = static_cast<uint32_t>(std::popcount(slot_mask));
       for (uint32_t pass = 0u; pass * CUBE_FANOUT_PASS_SLOTS < listed_slots; ++pass) {
         const uint32_t pass_slots = std::min(listed_slots - pass * CUBE_FANOUT_PASS_SLOTS, CUBE_FANOUT_PASS_SLOTS);
@@ -2460,8 +2516,21 @@ inline void ObserveDraw(falcom_capture::ObservedDraw* observed, const DrawCall& 
         ID3D11GeometryShader* fanout_shader = g_cube.fanout_shaders[pass * CUBE_FANOUT_INSTANCE_COUNTS.size() + size_index];
         if (fanout_shader == nullptr) continue;
         context->GSSetShader(fanout_shader, nullptr, 0u);
-        issue_draw();
+        if (unculled_args_buf != nullptr) {
+          if (call.kind == DrawKind::INDEXED_INDIRECT) {
+            context->DrawIndexedInstancedIndirect(unculled_args_buf, 0u);
+          } else {
+            context->DrawInstancedIndirect(unculled_args_buf, 0u);
+          }
+        } else {
+          issue_draw();
+        }
         cube_frame.upper_pass_reissued += (pass != 0u ? 1u : 0u);
+      }
+      if (unculled_srv != nullptr) {
+        context->VSSetShaderResources(15u, 1u, &saved_vs_t15);
+        if (saved_vs_t15 != nullptr) saved_vs_t15->Release();
+        unculled_srv->Release();
       }
 
       context->OMSetDepthStencilState(game_depth_state, game_stencil_reference);
@@ -3580,7 +3649,8 @@ inline void OnPresent(
   const bool want_cube = g_cube_supported && g_cube_enabled >= 0.5f;
   const bool want_gpu_timing = g_cube_gpu_timing_enabled >= 0.5f;
   const bool want_active = want_diagnostics || want_cube || want_gpu_timing;
-  falcom_capture::PublishExtShadowsDemand(want_cube);
+  const bool ext_static_fill_active = want_cube && g_cube.created && g_cube.visible_slot_mask != 0u;
+  falcom_capture::PublishExtShadowsDemand(want_cube, ext_static_fill_active);
   if (!was_active && !want_active) return;
   if (queue == nullptr) return;
   auto* device = queue->get_device();
@@ -3720,6 +3790,7 @@ inline void OnPresent(
         const auto* records = static_cast<const game_lights::LightParamCpu*>(mapped[0].pData);
         const auto* scene = static_cast<const uint8_t*>(mapped[2].pData);
         stats.record_count = slot.lights_bytes / static_cast<uint32_t>(sizeof(game_lights::LightParamCpu));
+        falcom_capture::PublishSceneLights(slot.frame_serial, records, stats.record_count);
         // Bit 0: a tile lists the record as a point light. Bit 1: as a spot light.
         std::vector<uint8_t> referenced(stats.record_count, 0u);
         uint64_t point_references = 0u;

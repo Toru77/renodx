@@ -51,8 +51,10 @@
 #include "./wrv_capture.hpp"
 #include "./wrv_forward.hpp"
 #include "./wrv_instance_cull.hpp"
+#include "../../capture/capture_budget.hpp"
 #include "../../capture/capture_demand.hpp"
 #include "../../capture/capture_draw_observer.hpp"
+#include "../../capture/capture_scene_lights.hpp"
 #include "./wrv_report.hpp"
 #include "./wrv_scene_dump.hpp"
 #include "./wrv_static_cache.hpp"
@@ -88,9 +90,6 @@ inline constexpr size_t kMaxFoliagePairEntries = 8192u;
 // the frame cap that ends a fill the capture can never make quiet.
 inline constexpr uint64_t kProbeTrianglesPerFrame = 1000000u;
 inline constexpr uint32_t kProbeIndirectPerFrame = 16u;
-inline constexpr uint32_t kUnculledIndirectPerFrame = 8u;
-inline constexpr uint32_t kUnculledInstancesPerDraw = 256u;
-inline constexpr uint32_t kUnculledInstancesPerFrame = 1024u;
 inline constexpr uint64_t kProbeFillMaxFrames = 90u;
 inline constexpr uint64_t kRemoteProbeFillMaxFrames = 6u;
 // M3.24a: a 1024-texel probe face has 11 mip levels, so the per-level colour views are sized for the largest probe.
@@ -554,6 +553,7 @@ struct WrvBackendState {
   ID3D11Buffer* lamp_staging = nullptr;
   uint32_t lamp_staging_bytes = 0u;  // Capacity high-water mark of the staging copy of the lamp buffer.
   uint32_t lamp_copied_bytes = 0u;   // ByteWidth of the last successful copy, i.e. the valid prefix in staging.
+  uint64_t shared_lights_version = 0u;
   // M2.5 lamp check: dynamicLights_g and lightIndices_g copied on the same lighting draw, polled non-blocking. Both
   // staging buffers are capped at 16 MB by the check itself.
   ID3D11Buffer* lamp_check_lights_staging = nullptr;
@@ -3705,8 +3705,7 @@ inline void IssueReplayDrawWithState(ID3D11DeviceContext* context, const interna
     ID3D11ShaderResourceView* unculled_srv = nullptr;
     uint32_t unculled_instances = 0u;
     const bool use_unculled = draw.allow_unculled && g_wrv_unculled_instance_capture >= 0.5f
-        && call.arguments != nullptr && state.frame_unculled_indirect < kUnculledIndirectPerFrame
-        && state.frame_unculled_instances < kUnculledInstancesPerFrame
+        && call.arguments != nullptr && falcom_capture::CanUseUnculledIndirect()
         && instance_cull::TryResolveUnculledForDraw(call.arguments, &unculled_srv, &unculled_instances);
     if (use_unculled) {
       ID3D11Buffer*& slot_buf = state.unculled_indirect_args_ring[state.unculled_indirect_args_next++ & 31u];
@@ -3736,11 +3735,11 @@ inline void IssueReplayDrawWithState(ID3D11DeviceContext* context, const interna
             .back = 1u,
         };
         context->CopySubresourceRegion(slot_buf, 0u, 0u, 0u, 0u, call.arguments, 0u, &src_box);
-        const uint32_t remaining_instances = kUnculledInstancesPerFrame - state.frame_unculled_instances;
-        const uint32_t draw_instances =
-            std::min(std::clamp(unculled_instances, 1u, kUnculledInstancesPerDraw), remaining_instances);
-        state.frame_unculled_indirect += 1u;
-        state.frame_unculled_instances += draw_instances;
+        const uint32_t draw_instances = falcom_capture::TryConsumeUnculledInstances(unculled_instances);
+        if (draw_instances > 0u) {
+          state.frame_unculled_indirect += 1u;
+          state.frame_unculled_instances += draw_instances;
+        }
         const D3D11_BOX inst_box = {
             .left = 4u,
             .top = 0u,
@@ -3935,6 +3934,12 @@ inline void SampleLampBuffer(ID3D11DeviceContext* context) {
   const bool burst = state.lamp_burst_frames != 0u;
   if (!burst && state.frame_index % kWrvLampSampleIntervalFrames != 0u) return;
   if (state.lamp_copy_frame == state.frame_index) return;
+  // Reuse Extended Shadows' t11 staging readback when it has published a fresh snapshot recently.
+  if (falcom_capture::HasRecentSceneLights(500u)) {
+    state.lamp_copy_frame = state.frame_index;
+    if (state.lamp_burst_frames != 0u) state.lamp_burst_frames -= 1u;
+    return;
+  }
 
   ID3D11ShaderResourceView* lights_srv = nullptr;
   context->PSGetShaderResources(falcom_world::game_lights::kLightingLightsRegister, 1u, &lights_srv);
@@ -4162,18 +4167,28 @@ inline void PollLampReadback(ID3D11DeviceContext* context) {
     context->Unmap(state.lamp_check_lights_staging, 0u);
   };
   poll_lamp_check();
-  if (!state.lamp_map_pending || state.lamp_staging == nullptr) return;
-  D3D11_MAPPED_SUBRESOURCE mapped = {};
-  const HRESULT result = context->Map(state.lamp_staging, 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-  if (result == DXGI_ERROR_WAS_STILL_DRAWING) return;
-  if (result != S_OK) {
-    state.lamp_map_pending = false;
-    state.lamp_copy_pending = false;
-    return;
+  std::vector<falcom_world::game_lights::LightParamCpu> shared_records;
+  const bool using_shared_lights =
+      falcom_capture::TryConsumeSceneLights(&state.shared_lights_version, &shared_records);
+  const falcom_world::game_lights::LightParamCpu* records = nullptr;
+  uint64_t record_count = 0u;
+  if (using_shared_lights) {
+    records = shared_records.data();
+    record_count = static_cast<uint64_t>(shared_records.size());
+  } else {
+    if (!state.lamp_map_pending || state.lamp_staging == nullptr) return;
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    const HRESULT result = context->Map(state.lamp_staging, 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+    if (result == DXGI_ERROR_WAS_STILL_DRAWING) return;
+    if (result != S_OK) {
+      state.lamp_map_pending = false;
+      state.lamp_copy_pending = false;
+      return;
+    }
+    records = static_cast<const falcom_world::game_lights::LightParamCpu*>(mapped.pData);
+    record_count = state.lamp_copied_bytes / sizeof(falcom_world::game_lights::LightParamCpu);
   }
   const uint64_t now = GetTickCount64();
-  const auto* records = static_cast<const falcom_world::game_lights::LightParamCpu*>(mapped.pData);
-  const uint64_t record_count = state.lamp_copied_bytes / sizeof(falcom_world::game_lights::LightParamCpu);
   uint64_t lit = 0u;
   for (uint64_t index = 0u; index < record_count; ++index) {
     const auto& record = records[index];
@@ -4317,9 +4332,11 @@ inline void PollLampReadback(ID3D11DeviceContext* context) {
     }
   }
   state.lamp_table_dirty = true;
-  context->Unmap(state.lamp_staging, 0u);
-  state.lamp_map_pending = false;
-  state.lamp_copy_pending = false;
+  if (!using_shared_lights) {
+    context->Unmap(state.lamp_staging, 0u);
+    state.lamp_map_pending = false;
+    state.lamp_copy_pending = false;
+  }
 }
 
 inline void UploadLampTable(ID3D11DeviceContext* context) {
@@ -6382,7 +6399,8 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   const uint32_t draw_cap = std::min(static_cast<uint32_t>(std::clamp(std::lround(
       std::isfinite(g_refl_probe_budget) ? g_refl_probe_budget : 128.f), 8L, 512L)), 48u);
   const uint64_t triangles = StaticDrawTriangles(context, call);
-  if (state.probe_frame_captures >= draw_cap) {
+  if (state.probe_frame_captures >= draw_cap
+      || !falcom_capture::CanAdmitStaticReplay(falcom_capture::ReplayConsumer::WRV_PROBE)) {
     state.probe_frame_deferred += 1u;
     return;
   }
@@ -6457,6 +6475,7 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   }
   state.probe_frame_captures += 1u;
   state.probe_total_captures += 1u;
+  falcom_capture::RecordStaticReplay(falcom_capture::ReplayConsumer::WRV_PROBE);
   state.probe_frame_triangles = std::min(state.probe_frame_triangles + triangles, kProbeTrianglesPerFrame);
   if (call.indirect) state.probe_frame_indirect += 1u;
 }
@@ -6930,7 +6949,8 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
                                                            : g_custom_applied.steady_triangles),
                                          1L, 100000000L))
       : (burst ? kBurstReissueTrianglesPerFrame : kSteadyReissueTrianglesPerFrame);
-  if (state.frame_reissues >= draw_cap) {
+  if (state.frame_reissues >= draw_cap
+      || !falcom_capture::CanAdmitStaticReplay(falcom_capture::ReplayConsumer::WRV_VOXEL)) {
     state.recapture_pending = true;
     return;
   }
@@ -7016,6 +7036,7 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
 
   state.captured_epoch.insert_or_assign(key, state.capture_wave_epoch);
   state.frame_reissues += 1u;
+  falcom_capture::RecordStaticReplay(falcom_capture::ReplayConsumer::WRV_VOXEL);
   state.frame_reissue_triangles = std::min(state.frame_reissue_triangles + triangles, triangle_cap);
   state.frame_uncaptured_seen += 1u;
   if (oversized) state.frame_oversized_reissues += 1u;
@@ -9802,9 +9823,8 @@ inline void OnObservedDraw(falcom_capture::ObservedDraw* observed) {
 
 inline bool OnDispatch(reshade::api::command_list* cmd_list, uint32_t gx, uint32_t gy, uint32_t gz) {
   if (g_wrv_unculled_instance_capture < 0.5f || DesiredTier() == 0u || cmd_list == nullptr) return false;
-  if (!falcom_capture::CurrentFrameDemand().need_unculled) return false;
-  if (g_backend.frame_unculled_indirect >= kUnculledIndirectPerFrame
-      || g_backend.frame_unculled_instances >= kUnculledInstancesPerFrame) {
+  if (!falcom_capture::CurrentFrameDemand().AnyNeedsUnculled()) return false;
+  if (!falcom_capture::CanUseUnculledIndirect()) {
     return false;
   }
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
