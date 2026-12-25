@@ -24,6 +24,39 @@ inline constexpr uint64_t kInstanceBufferBytes =
     static_cast<uint64_t>(kMaxStaticCacheSlots) * static_cast<uint64_t>(kInstanceStrideBytes);
 inline constexpr uint32_t kInvalidInstanceSlot = (std::numeric_limits<uint32_t>::max)();
 
+inline bool IsColourOverlayFormat(DXGI_FORMAT format) {
+  switch (format) {
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC6H_UF16:
+    case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R32G32B32_FLOAT:
+    case DXGI_FORMAT_B5G6R5_UNORM:
+    case DXGI_FORMAT_B5G5R5A1_UNORM:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+      return true;
+    default:
+      return false;
+  }
+}
+
 struct StaticCacheStats {
   uint32_t entries = 0u;
   uint32_t max_entries = 0u;
@@ -497,7 +530,8 @@ inline bool CaptureDraw(ID3D11Device* device, ID3D11DeviceContext* ctx, uint64_t
     if (ps_t1 != nullptr) {
       D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
       ps_t1->GetDesc(&view_desc);
-      if (view_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D) {
+      if (view_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D
+          && IsColourOverlayFormat(view_desc.Format)) {
         entry->ps_albedo1_srv = ps_t1;
         track_view(ps_t1);
       } else {

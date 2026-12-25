@@ -3510,12 +3510,27 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
     context->PSGetShaderResources(3u, 1u, &saved_ps_lamp_srv);
     context->PSSetShaderResources(3u, 1u, &draw.ps_lamp_srv);
   }
-  const bool clear_ps_tex1 = draw.pixel_shader == state.probe_ps && !draw.keep_ps_tex1;
+  bool clear_ps_tex1 = false;
   ID3D11ShaderResourceView* saved_ps_t1 = nullptr;
-  if (clear_ps_tex1) {
+  if (draw.pixel_shader == state.probe_ps) {
     context->PSGetShaderResources(1u, 1u, &saved_ps_t1);
-    ID3D11ShaderResourceView* const null_srv = nullptr;
-    context->PSSetShaderResources(1u, 1u, &null_srv);
+    if (!draw.keep_ps_tex1) {
+      clear_ps_tex1 = true;
+    } else if (saved_ps_t1 != nullptr) {
+      D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
+      saved_ps_t1->GetDesc(&view_desc);
+      if (view_desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D
+          || !static_cache::IsColourOverlayFormat(view_desc.Format)) {
+        clear_ps_tex1 = true;
+      }
+    }
+    if (clear_ps_tex1) {
+      ID3D11ShaderResourceView* const null_srv = nullptr;
+      context->PSSetShaderResources(1u, 1u, &null_srv);
+    } else if (saved_ps_t1 != nullptr) {
+      saved_ps_t1->Release();
+      saved_ps_t1 = nullptr;
+    }
   }
   if (!shadow && scene_cb != nullptr) {
     context->GSSetConstantBuffers(2u, 1u, &scene_cb);
@@ -6522,7 +6537,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
           if (state.probe_colour_tex[1] != nullptr) {
             SavedComputeState saved_compute;
             saved_compute.Save(context);
-            if (state.probe_front_valid && state.probe_colour_gather_cs != nullptr
+            if (!state.probe_fill_is_remote && state.probe_front_valid && state.probe_colour_gather_cs != nullptr
                 && state.probe_srv[0] != nullptr && state.probe_colour_srv[0] != nullptr
                 && state.probe_srv[1] != nullptr && state.probe_colour_uav[1] != nullptr
                 && state.probe_cb != nullptr) {
