@@ -36,6 +36,7 @@ static const float kWrvProbeFloorBinSize = 0.1;
 
 groupshared uint s_floor_bins[kWrvProbeFloorBinCount];
 groupshared uint s_near_bins[kWrvProbeFloorBinCount];
+groupshared uint s_refl_count;
 
 [numthreads(32, 18, 1)]
 void main(uint3 gtid : SV_GroupThreadID)
@@ -50,7 +51,22 @@ void main(uint3 gtid : SV_GroupThreadID)
     s_floor_bins[flat] = 0u;
     s_near_bins[flat] = 0u;
   }
+  if (flat == 0u) {
+    s_refl_count = 0u;
+  }
   GroupMemoryBarrierWithGroupSync();
+
+  if (mode == 0u) {
+    uint guide_w = 0u;
+    uint guide_h = 0u;
+    g_refl_guide.GetDimensions(guide_w, guide_h);
+    if (guide_w != 0u && guide_h != 0u) {
+      const uint2 guide_px = min(uint2(uv * float2(guide_w, guide_h)), uint2(guide_w, guide_h) - 1u);
+      if (g_refl_guide.Load(int3(guide_px, 0)).z > 0.01) {
+        InterlockedAdd(s_refl_count, 1u);
+      }
+    }
+  }
 
   uint depth_w = 0u;
   uint depth_h = 0u;
@@ -133,6 +149,9 @@ void main(uint3 gtid : SV_GroupThreadID)
         near_y = camera.y - ((float)near_median_bin + 0.5) * kWrvProbeFloorBinSize;
       }
       g_floor[slot] = float4(median_y, near_y, (float)count, (float)near_count);
+    }
+    if (mode == 0u) {
+      g_floor[2] = float4((float)s_refl_count, 0.0, 0.0, 0.0);
     }
   }
 }

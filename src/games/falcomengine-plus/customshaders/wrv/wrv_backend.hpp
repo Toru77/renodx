@@ -51,6 +51,7 @@
 #include "./wrv_capture.hpp"
 #include "./wrv_forward.hpp"
 #include "./wrv_instance_cull.hpp"
+#include "../../capture/capture_demand.hpp"
 #include "./wrv_report.hpp"
 #include "./wrv_scene_dump.hpp"
 #include "./wrv_static_cache.hpp"
@@ -510,6 +511,10 @@ struct WrvBackendState {
   bool probe_floor_valid = false;
   uint32_t probe_floor_surface_count = 0u;
   uint32_t probe_floor_water_count = 0u;
+  uint32_t probe_floor_refl_count = 0u;
+  uint32_t refl_visible_hold_frames = 30u;
+  bool prev_water_refl_active = false;
+  uint32_t prev_forward_refl_draws = 0u;
   // Multi-probe history & targeted remote probe state.
   uint32_t probe_extra_slots = 0u;
   std::array<std::array<float, 3>, 4> extra_probe_centres = {};
@@ -6139,11 +6144,11 @@ inline bool EnsureReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
   if (SUCCEEDED(result)) {
     result = device->CreateRenderTargetView(state.probe_dummy_tex, nullptr, &state.probe_dummy_rtv);
   }
-  // M3.24h reflecting-floor height probe: a two-element float4 buffer, its UAV and the CPU readback staging. Both slots
-  // start at zero so a frame with no surface or water pass reports count 0.
+  // M3.24h reflecting-floor height probe: a three-element float4 buffer (slot 0 surfaces, slot 1 water, slot 2
+  // reflective guide visibility count), its UAV and the CPU readback staging.
   if (SUCCEEDED(result)) {
     const D3D11_BUFFER_DESC floor_desc = {
-        .ByteWidth = 2u * 4u * sizeof(float),
+        .ByteWidth = 3u * 4u * sizeof(float),
         .Usage = D3D11_USAGE_DEFAULT,
         .BindFlags = D3D11_BIND_UNORDERED_ACCESS,
     };
@@ -6153,13 +6158,13 @@ inline bool EnsureReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
     const D3D11_UNORDERED_ACCESS_VIEW_DESC floor_uav_desc = {
         .Format = DXGI_FORMAT_R32G32B32A32_FLOAT,
         .ViewDimension = D3D11_UAV_DIMENSION_BUFFER,
-        .Buffer = {.FirstElement = 0u, .NumElements = 2u},
+        .Buffer = {.FirstElement = 0u, .NumElements = 3u},
     };
     result = device->CreateUnorderedAccessView(state.probe_floor, &floor_uav_desc, &state.probe_floor_uav);
   }
   if (SUCCEEDED(result)) {
     const D3D11_BUFFER_DESC floor_staging = {
-        .ByteWidth = 2u * 4u * sizeof(float),
+        .ByteWidth = 3u * 4u * sizeof(float),
         .Usage = D3D11_USAGE_STAGING,
         .CPUAccessFlags = D3D11_CPU_ACCESS_READ,
     };
@@ -6300,7 +6305,7 @@ inline ID3D11ShaderResourceView* GetGlobalT17ProbeCubeSrv() {
 inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawCall& call, const WrvIaBuffers& ia,
                              const internal::VertexShaderInfo& vertex, bool shadow, bool ps_has_tex1) {
   WrvBackendState& state = g_backend;
-  if (!ReflectionsActive() || g_refl_probe < 0.5f) return;
+  if (!falcom_capture::CurrentFrameDemand().need_refl_probe) return;
   if (state.probe_tex[0] == nullptr || state.probe_ps == nullptr || state.probe_cb == nullptr) return;
   if (vertex.vs_class != falcom_world::contract::VsClass::Rigid) return;
   if (shadow && (!vertex.shadow_world_compatible || vertex.shadow_cb_slot < 0)) return;
@@ -6699,8 +6704,9 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
           saved_compute.Restore(context);
           state.probe_front_mips_dirty = false;
         }
-        bool start = !state.probe_front_valid;
-        if (!start) {
+        const bool probe_demanded = falcom_capture::CurrentFrameDemand().need_refl_probe;
+        bool start = probe_demanded && !state.probe_front_valid;
+        if (probe_demanded && !start) {
           const float dx = desired_centre[0] - state.probe_front_centre[0];
           const float dy = desired_centre[1] - state.probe_front_centre[1];
           const float dz = desired_centre[2] - state.probe_front_centre[2];
@@ -6734,7 +6740,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         }
         if (start) {
           start_fill(desired_centre, false, 0u);
-        } else if (state.probe_remote_pending && g_wrv_multi_probe_remote >= 0.5f
+        } else if (probe_demanded && state.probe_remote_pending && g_wrv_multi_probe_remote >= 0.5f
                    && state.probe_extra_slots >= 1u) {
           start_fill(state.probe_remote_pending_centre.data(), true, state.probe_extra_slots);
           state.probe_remote_anchor_cam = {camera_pos[0], camera_pos[1], camera_pos[2]};
@@ -6744,7 +6750,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
       }
       // Static mesh cache replay for an active probe fill (primary or remote): populates frustum-culled static
       // geometry into the capture back buffer probe_tex[1].
-      if (state.probe_fill_active && g_wrv_static_mesh_cache >= 0.5f
+      if (state.probe_fill_active && falcom_capture::CurrentFrameDemand().need_static_cache
           && state.static_cache_last_probe_replay_frame != state.frame_index
           && state.probe_colour_rtv[1] != nullptr && state.probe_dsv[1] != nullptr
           && state.probe_depth_state != nullptr && state.probe_blend_state != nullptr
@@ -6899,7 +6905,8 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
   };
   ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, voxelize_draw);
   PassEnd(context, voxelize_row);
-  if (!call.indirect && g_wrv_static_mesh_cache >= 0.5f && state.static_cache_frame_captures < 4u) {
+  if (!call.indirect && falcom_capture::CurrentFrameDemand().need_static_cache
+      && state.static_cache_frame_captures < 4u) {
     ID3D11Device* cache_device = nullptr;
     context->GetDevice(&cache_device);
     if (cache_device != nullptr) {
@@ -8936,6 +8943,8 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     state.frame_foliage_skipped_camera = 0u;
     state.frame_foliage_skipped_shadow = 0u;
     // M3.4: the water trace's verdict is per frame, so a frame without a water SSR draw cannot report the last one.
+    state.prev_water_refl_active = state.water_refl_active;
+    state.prev_forward_refl_draws = g_forward.glass_draw_count + g_forward.draw_count;
     state.water_refl_active = false;
     state.water_refl_bound = false;
     state.water_temporal_history_valid = false;
@@ -9015,6 +9024,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
           }
           state.probe_floor_surface_count = surface_count;
           state.probe_floor_water_count = water_count;
+          state.probe_floor_refl_count = static_cast<uint32_t>(std::max(0.f, std::round(slots[8])));
           context->Unmap(state.probe_floor_staging, 0u);
           state.probe_floor_pending = false;
         }
@@ -9026,13 +9036,43 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
       const FLOAT zero[4] = {0.f, 0.f, 0.f, 0.f};
       context->ClearUnorderedAccessViewFloat(state.probe_floor_uav, zero);
     }
+    const uint32_t debug_view = static_cast<uint32_t>(std::clamp(
+        std::lround(std::isfinite(g_debug_view) ? g_debug_view : 0.f), 0L, 255L));
+    const bool debug_needs_probe = debug_view == static_cast<uint32_t>(WrvDebugView::PROBE_COVERAGE)
+        || debug_view == static_cast<uint32_t>(WrvDebugView::PROBE_PANORAMA)
+        || debug_view == static_cast<uint32_t>(WrvDebugView::PROBE_COLOUR);
+    const bool saw_reflective = state.probe_floor_refl_count > 0u || state.probe_floor_water_count > 0u
+        || state.prev_water_refl_active || state.prev_forward_refl_draws > 0u || debug_needs_probe;
+    if (saw_reflective) {
+      state.refl_visible_hold_frames = 30u;
+    } else if (state.refl_visible_hold_frames > 0u) {
+      state.refl_visible_hold_frames -= 1u;
+    }
+    const bool reflective_visible = state.refl_visible_hold_frames > 0u;
+    const bool need_voxels = GiActive() || AoActive() || ReflectionsActive() || (debug_view != 0u);
+    const bool need_refl_probe = ReflectionsActive() && g_refl_probe >= 0.5f
+        && (reflective_visible || !state.probe_front_valid || state.probe_fill_active);
+    const bool need_static_cache = (need_voxels || need_refl_probe) && g_wrv_static_mesh_cache >= 0.5f;
+    const bool need_unculled = ((need_refl_probe && state.probe_fill_active)
+                                || (need_voxels && state.recapture_wave_active && state.recapture_burst))
+        && g_wrv_unculled_instance_capture >= 0.5f;
+    falcom_capture::PublishWrvDemand(need_voxels, need_refl_probe, need_static_cache, need_unculled,
+                                     reflective_visible);
     ClearFrameOctantMask(context);
-    UpdateClipmapOrigins(context, render.camera_pos);
-    UploadClipmapConstants(context);
+    if (need_voxels) {
+      UpdateClipmapOrigins(context, render.camera_pos);
+      UploadClipmapConstants(context);
+    }
     // M3.22: the probe's fill state machine runs after the clipmap has settled its origins, because the camera position and a
     // teleport invalidation both come from that update.
     const float* camera_forward = render.view_proj_valid ? &render.view_proj[12u] : nullptr;
     UpdateReflectionProbe(device, context, render.camera_pos, camera_forward);
+    // Re-publish unculled demand after UpdateReflectionProbe in case a new probe fill just started this frame.
+    const bool need_unculled_post = ((need_refl_probe && state.probe_fill_active)
+                                     || (need_voxels && state.recapture_wave_active && state.recapture_burst))
+        && g_wrv_unculled_instance_capture >= 0.5f;
+    falcom_capture::PublishWrvDemand(need_voxels, need_refl_probe, need_static_cache, need_unculled_post,
+                                     reflective_visible);
   }
   if (render.depth_w != 0u && render.depth_h != 0u
       && (state.screen_w != render.depth_w || state.screen_h != render.depth_h || state.radiance_tex == nullptr)) {
@@ -9277,15 +9317,17 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     capture = false;
     state.frame_foliage_skipped_shadow += 1u;
   }
-  if (capture) {
+  const falcom_capture::FrameDemand frame_demand = falcom_capture::CurrentFrameDemand();
+  if (capture && frame_demand.need_voxels) {
     CaptureStaticDraw(context, call, ia, vertex, shadow, pixel_known && pixel.has_tex1);
   }
   // M3.22/M5: match the voxelizer's foliage exclusion so alpha-tested foliage/billboard quads without alpha-discard
   // do not rasterize as solid opaque rectangles in the reflection probe.
-  if (capture) {
+  if (capture && frame_demand.need_refl_probe) {
     CaptureProbeDraw(context, call, ia, vertex, shadow, pixel_known && pixel.has_tex1);
   }
-  if (state.recapture_wave_active && g_wrv_static_mesh_cache >= 0.5f && state.frame_reissues < 16u
+  if (frame_demand.need_voxels && state.recapture_wave_active && frame_demand.need_static_cache
+      && state.frame_reissues < 16u
       && state.static_cache_last_voxel_replay_frame != state.frame_index
       && state.dummy_rtv != nullptr && state.albedo_uav != nullptr
       && state.normal_uav != nullptr && state.octant_raw_uav != nullptr) {
@@ -9680,9 +9722,7 @@ inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* cmd_list, resha
 
 inline bool OnDispatch(reshade::api::command_list* cmd_list, uint32_t gx, uint32_t gy, uint32_t gz) {
   if (g_wrv_unculled_instance_capture < 0.5f || DesiredTier() == 0u || cmd_list == nullptr) return false;
-  const bool need_probe_unculled = ReflectionsActive() && g_refl_probe >= 0.5f && g_backend.probe_fill_active;
-  const bool need_voxel_unculled = g_backend.recapture_wave_active && g_backend.recapture_burst;
-  if (!need_probe_unculled && !need_voxel_unculled) return false;
+  if (!falcom_capture::CurrentFrameDemand().need_unculled) return false;
   if (g_backend.frame_unculled_indirect >= kUnculledIndirectPerFrame
       || g_backend.frame_unculled_instances >= kUnculledInstancesPerFrame) {
     return false;

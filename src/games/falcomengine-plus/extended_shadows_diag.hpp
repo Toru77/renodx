@@ -63,6 +63,7 @@
 // and present, which D3D11 serializes. The overlay reads g_published, g_cube_published and g_gpu_timing_published. Lock
 // rule (AGENTS.md): no graphics call is made while g_shaders.mutex or a published-state mutex is held.
 
+#include "./capture/capture_demand.hpp"
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
@@ -3666,6 +3667,7 @@ inline void OnPresent(
   const bool want_cube = g_cube_supported && g_cube_enabled >= 0.5f;
   const bool want_gpu_timing = g_cube_gpu_timing_enabled >= 0.5f;
   const bool want_active = want_diagnostics || want_cube || want_gpu_timing;
+  falcom_capture::PublishExtShadowsDemand(want_cube);
   if (!was_active && !want_active) return;
   if (queue == nullptr) return;
   auto* device = queue->get_device();
