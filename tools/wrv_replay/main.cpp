@@ -10,6 +10,7 @@
 
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <d3d11shader.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
 #include <wincodec.h>
@@ -52,6 +53,37 @@ constexpr uint32_t kGlassPsCrc = 0xDAA57EA7u;
 constexpr uint32_t kProbeRes = 512u;
 constexpr uint32_t kProbeMips = 10u;
 constexpr float kProbeRange = 1024.0f;
+constexpr uint32_t kWrvLampCapacity = 256u;
+
+struct WrvCachedLamp {
+  float pos_radius[4];
+  float color_attenuation[4];
+  float spot_dir_angle[4];
+  float params[4];
+};
+static_assert(sizeof(WrvCachedLamp) == 64u, "WrvCachedLamp must be 64 bytes");
+
+struct LightParamCpu {
+  float pos[3];
+  float radius;
+  float color[3];
+  float radius_inv;
+  float chara_color[3];
+  float attenuation;
+  float vec[3];
+  float spot_angle_inv;
+  float attenuation_angle;
+  float specular_intensity;
+  float specular_glossiness;
+  float scatter_anisotropy;
+  float scatter_color[3];
+  float scatter_density;
+  float translucency;
+  int32_t shadowmap_index;
+  float scatter_offset;
+  float user_param;
+};
+static_assert(sizeof(LightParamCpu) == 112u, "LightParamCpu must be 112 bytes");
 
 struct WrvProbeCb {
   float front_centre[4];
@@ -132,7 +164,7 @@ struct WrvProbeOutput
   nointerpolation uint face : TEXCOORD0;
   float3 world : TEXCOORD1;
   float3 normal : TEXCOORD2;
-  float2 uv : TEXCOORD3;
+  float4 uv : TEXCOORD3;
   nointerpolation float has_uv : TEXCOORD4;
   uint rt_index : SV_RenderTargetArrayIndex;
 };
@@ -160,7 +192,7 @@ bool WrvCameraWorldTriangle(float4 clip[3], inout float3 world[3])
   return true;
 }
 
-void EmitProbeFace(float3 world[3], float2 uv[3], bool has_uv, uint face, inout TriangleStream<WrvProbeOutput> stream)
+void EmitProbeFace(float3 world[3], float4 uv[3], bool has_uv, uint face, inout TriangleStream<WrvProbeOutput> stream)
 {
   if (face >= 6u) return;
   const float4 centre = wrv_probe_params.z >= 0.5 ? wrv_probe_back_centre : wrv_probe_front_centre;
@@ -223,10 +255,45 @@ void WrvProbeCameraGS(triangle WrvVoxelInput input[3], uint instance : SV_GSInst
 {
   float4 clip[3] = {input[0].position, input[1].position, input[2].position};
   float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)};
-  float2 uv[3] = {float2(0.0, 0.0), float2(0.0, 0.0), float2(0.0, 0.0)};
+  float4 uv[3] = {float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0)};
   if (!WrvCameraWorldTriangle(clip, world)) return;
   EmitProbeFace(world, uv, false, instance, stream);
 }
+
+struct WrvProbeUvReg1Input { float4 position : SV_Position; float4 uv : TEXCOORD0; };
+struct WrvProbeUvReg2Input { float4 position : SV_Position; float4 p1 : PAD0; float4 uv : TEXCOORD0; };
+struct WrvProbeUvReg3Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 uv : TEXCOORD0; };
+struct WrvProbeUvReg4Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 p3 : PAD2; float4 uv : TEXCOORD0; };
+struct WrvProbeUvReg5Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 p3 : PAD2; float4 p4 : PAD3; float4 uv : TEXCOORD0; };
+struct WrvProbeUvReg6Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 p3 : PAD2; float4 p4 : PAD3; float4 p5 : PAD4; float4 uv : TEXCOORD0; };
+
+#define WRV_PROBE_CAMERA_UV_GS(NAME, INPUT_TYPE, UV_EXPR) \
+[instance(6)] \
+[maxvertexcount(3)] \
+void NAME(triangle INPUT_TYPE input[3], uint instance : SV_GSInstanceID, \
+          inout TriangleStream<WrvProbeOutput> stream) \
+{ \
+  const float zero = step(1e30, wrv_probe_params.x); \
+  float4 clip[3] = {input[0].position, input[1].position, input[2].position}; \
+  float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)}; \
+  float4 uv[3] = {UV_EXPR(0), UV_EXPR(1), UV_EXPR(2)}; \
+  if (!WrvCameraWorldTriangle(clip, world)) return; \
+  EmitProbeFace(world, uv, true, instance, stream); \
+}
+
+#define WRV_PROBE_UV1(c) (input[c].uv)
+#define WRV_PROBE_UV2(c) (input[c].uv + input[c].p1 * zero)
+#define WRV_PROBE_UV3(c) (input[c].uv + (input[c].p1 + input[c].p2) * zero)
+#define WRV_PROBE_UV4(c) (input[c].uv + (input[c].p1 + input[c].p2 + input[c].p3) * zero)
+#define WRV_PROBE_UV5(c) (input[c].uv + (input[c].p1 + input[c].p2 + input[c].p3 + input[c].p4) * zero)
+#define WRV_PROBE_UV6(c) (input[c].uv + (input[c].p1 + input[c].p2 + input[c].p3 + input[c].p4 + input[c].p5) * zero)
+
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg1GS, WrvProbeUvReg1Input, WRV_PROBE_UV1)
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg2GS, WrvProbeUvReg2Input, WRV_PROBE_UV2)
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg3GS, WrvProbeUvReg3Input, WRV_PROBE_UV3)
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg4GS, WrvProbeUvReg4Input, WRV_PROBE_UV4)
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg5GS, WrvProbeUvReg5Input, WRV_PROBE_UV5)
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg6GS, WrvProbeUvReg6Input, WRV_PROBE_UV6)
 )hlsl";
 
 uint32_t ComputeCrc32(const uint8_t* data, size_t size) {
@@ -254,6 +321,8 @@ struct CliOptions {
   fs::path wrv_shaders_dir;
   bool wrv_forward_glass = false;
   bool wrv_remote_probe = false;
+  bool wrv_planar_ref = false;
+  float wrv_planar_ref_y = 0.0f;
   bool keep_billboard = false;
   bool list_passes = false;
   bool has_dump_draw = false;
@@ -278,6 +347,9 @@ struct ShaderEntry {
   uint32_t crc32 = 0u;
   ShaderStage stage = ShaderStage::VS;
   bool has_forward_u7 = false;
+  bool has_tex1 = false;
+  int32_t texcoord0_reg = -1;
+  int32_t scene_cb_slot = -1;
   std::vector<uint8_t> dxbc;
   ComPtr<ID3D11VertexShader> vs;
   ComPtr<ID3D11PixelShader> ps;
@@ -395,6 +467,7 @@ void PrintUsage() {
       << "  --wrv-shaders <dir>  Run WRV probe capture, colour, mips, and water trace from <dir>\n"
       << "  --wrv-forward-glass  Replay WRV forward glass trace/filter (auto-enabled with --wrv-shaders)\n"
       << "  --wrv-remote-probe   Compute remote probe target, capture 2nd cube, and re-run multi-probe trace\n"
+      << "  --wrv-planar-ref <y> Render true planar reflection ground truth across horizontal plane Y=<y>\n"
       << "  --keep-billboard     Include distant billboard PS (0x82E510D8) during WRV probe capture\n"
       << "  --list-passes        Print RenderDoc-style pass summary table\n"
       << "  --dump-draw <index>  Save bound RTV0 of draw <index> to draw_<index>_rtv0.png\n"
@@ -414,6 +487,16 @@ bool ParseCli(int argc, char** argv, CliOptions* out) {
       out->wrv_forward_glass = true;
     } else if (arg == "--wrv-remote-probe") {
       out->wrv_remote_probe = true;
+    } else if (arg == "--wrv-planar-ref" && i + 1 < argc) {
+      const std::string s = Trim(argv[++i]);
+      char* end = nullptr;
+      const float val = std::strtof(s.c_str(), &end);
+      if (end == s.c_str() || *end != '\0' || !std::isfinite(val)) {
+        std::cerr << "Invalid --wrv-planar-ref value\n";
+        return false;
+      }
+      out->wrv_planar_ref = true;
+      out->wrv_planar_ref_y = val;
     } else if (arg == "--keep-billboard") {
       out->keep_billboard = true;
     } else if (arg == "--frame" && i + 1 < argc) {
@@ -949,10 +1032,13 @@ class FrameReplayer {
     if (!opts.wrv_shaders_dir.empty()) {
       wrv_forward_glass_enabled_ = true;
       wrv_remote_probe_enabled_ = opts.wrv_remote_probe;
+      wrv_planar_ref_enabled_ = opts.wrv_planar_ref;
+      wrv_planar_ref_y_ = opts.wrv_planar_ref_y;
       if (!InitWrv(opts.wrv_shaders_dir)) {
         return false;
       }
       PreScanWrvCommands();
+      InitWrvLamps();
     } else if (opts.wrv_forward_glass) {
       wrv_forward_glass_enabled_ = true;
     }
@@ -1123,6 +1209,44 @@ class FrameReplayer {
                                  id, static_cast<uint32_t>(stage), static_cast<uint32_t>(hr));
         ++failed;
         continue;
+      }
+      if (stage == ShaderStage::VS || stage == ShaderStage::PS) {
+        ComPtr<ID3D11ShaderReflection> refl;
+        if (SUCCEEDED(D3DReflect(entry.dxbc.data(), entry.dxbc.size(), IID_PPV_ARGS(&refl))) && refl) {
+          D3D11_SHADER_DESC sdesc = {};
+          if (SUCCEEDED(refl->GetDesc(&sdesc))) {
+            for (UINT bi = 0u; bi < sdesc.BoundResources; ++bi) {
+              D3D11_SHADER_INPUT_BIND_DESC bdesc = {};
+              if (FAILED(refl->GetResourceBindingDesc(bi, &bdesc))) continue;
+              if (bdesc.Type == D3D_SIT_CBUFFER && bdesc.Name != nullptr &&
+                  std::string_view(bdesc.Name) == "cb_scene") {
+                entry.scene_cb_slot = static_cast<int32_t>(bdesc.BindPoint);
+              } else if (stage == ShaderStage::PS && bdesc.Type == D3D_SIT_TEXTURE &&
+                         bdesc.Dimension == D3D_SRV_DIMENSION_TEXTURE2D && bdesc.BindPoint == 1u) {
+                entry.has_tex1 = true;
+              }
+            }
+            if (stage == ShaderStage::VS) {
+              bool pos_at_o0 = false;
+              int32_t texcoord0_reg = -1;
+              for (UINT oi = 0u; oi < sdesc.OutputParameters; ++oi) {
+                D3D11_SIGNATURE_PARAMETER_DESC pdesc = {};
+                if (FAILED(refl->GetOutputParameterDesc(oi, &pdesc))) continue;
+                if (pdesc.SystemValueType == D3D_NAME_POSITION && pdesc.Register == 0u) {
+                  pos_at_o0 = true;
+                } else if (pdesc.SemanticName != nullptr &&
+                           std::string_view(pdesc.SemanticName) == "TEXCOORD" &&
+                           pdesc.SemanticIndex == 1u &&
+                           (pdesc.Mask & 0x3u) == 0x3u &&
+                           pdesc.Register >= 1u && pdesc.Register <= 6u) {
+                  texcoord0_reg = static_cast<int32_t>(pdesc.Register);
+                }
+              }
+              if (!pos_at_o0) texcoord0_reg = -1;
+              entry.texcoord0_reg = texcoord0_reg;
+            }
+          }
+        }
       }
       if (stage == ShaderStage::PS) {
         if (entry.crc32 == kGlassPsCrc ||
@@ -2201,6 +2325,7 @@ class FrameReplayer {
     // Re-run only for DumpRtvToPng after Flush; notice in ExecDraw draw 916 may clear/blend earlier.
     // Check raw half-float stats inside SaveTexture2DPng too.
     if (wrv_enabled_ && wrv_has_lighting_ && cmd.draw_index == wrv_lighting_draw_index_ && !wrv_colour_done_) {
+      wrv_lighting_cmd_ = cmd;
       if (opts.has_dump_draw && cmd.draw_index == opts.dump_draw && cmd.rtv_count > 0u) {
         DumpRtvToPng(cmd.rtvs[0], opts.out_dir / std::format("draw_{}_rtv0.png", cmd.draw_index));
       }
@@ -2208,6 +2333,19 @@ class FrameReplayer {
       wrv_colour_done_ = true;
     } else if (opts.has_dump_draw && cmd.draw_index == opts.dump_draw && cmd.rtv_count > 0u) {
       DumpRtvToPng(cmd.rtvs[0], opts.out_dir / std::format("draw_{}_rtv0.png", cmd.draw_index));
+    }
+
+    if (wrv_enabled_ && wrv_planar_ref_enabled_ && !wrv_glass_done_ && wrv_has_lighting_ &&
+        cmd.draw_index > wrv_lighting_draw_index_ && !IsForwardGlassDraw(cmd) &&
+        cmd.rtv_count > 0u && cmd.dsv_id != kInvalidId && cmd.vs_id != kInvalidId && cmd.ps_id != kInvalidId) {
+      auto rvit = views_.find(static_cast<uint32_t>(cmd.rtvs[0]));
+      auto lvit = (wrv_lighting_cmd_.rtv_count > 0u)
+                      ? views_.find(static_cast<uint32_t>(wrv_lighting_cmd_.rtvs[0]))
+                      : views_.end();
+      if (rvit != views_.end() && lvit != views_.end() &&
+          rvit->second.record.resource_id == lvit->second.record.resource_id) {
+        wrv_post_lighting_draws_.push_back(cmd);
+      }
     }
 
     if (wrv_enabled_ && wrv_forward_glass_enabled_ && !wrv_glass_done_ && wrv_has_lighting_ &&
@@ -2492,6 +2630,55 @@ class FrameReplayer {
       return false;
     }
 
+    // Compile WrvProbeCameraUvReg1GS..6GS matching wrv_voxelize_gs.hpp.
+    for (uint32_t reg = 1u; reg <= 6u; ++reg) {
+      const std::string entry_name = std::format("WrvProbeCameraUvReg{}GS", reg);
+      ComPtr<ID3DBlob> uv_blob, uv_err;
+      const HRESULT hr_uv = D3DCompile(kWrvProbeCameraGsSource, sizeof(kWrvProbeCameraGsSource) - 1u,
+                                       "WrvProbeCameraGS.hlsl", nullptr, nullptr,
+                                       entry_name.c_str(), "gs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0u,
+                                       &uv_blob, &uv_err);
+      if (FAILED(hr_uv)) {
+        std::cerr << std::format("D3DCompile failed for {}: hr=0x{:08X}\n",
+                                 entry_name, static_cast<uint32_t>(hr_uv));
+        if (uv_err && uv_err->GetBufferPointer()) {
+          std::cerr << std::string_view(static_cast<const char*>(uv_err->GetBufferPointer()),
+                                        uv_err->GetBufferSize()) << "\n";
+        }
+        return false;
+      }
+      if (FAILED(device_->CreateGeometryShader(uv_blob->GetBufferPointer(), uv_blob->GetBufferSize(),
+                                               nullptr, &wrv_uv_gs_[reg - 1u]))) {
+        std::cerr << "Failed to create " << entry_name << "\n";
+        return false;
+      }
+    }
+
+    // StructuredBuffer<WrvCachedLamp> for PS t3 in wrv_probe_capture.ps_5_0.hlsl.
+    {
+      D3D11_BUFFER_DESC ldesc = {};
+      ldesc.ByteWidth = kWrvLampCapacity * static_cast<UINT>(sizeof(WrvCachedLamp));
+      ldesc.Usage = D3D11_USAGE_DEFAULT;
+      ldesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      ldesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+      ldesc.StructureByteStride = static_cast<UINT>(sizeof(WrvCachedLamp));
+      std::vector<WrvCachedLamp> empty_lamps(kWrvLampCapacity);
+      D3D11_SUBRESOURCE_DATA init = {empty_lamps.data(), 0u, 0u};
+      if (FAILED(device_->CreateBuffer(&ldesc, &init, &lamp_buffer_))) {
+        std::cerr << "Failed to create WRV lamp buffer.\n";
+        return false;
+      }
+      D3D11_SHADER_RESOURCE_VIEW_DESC lsrv = {};
+      lsrv.Format = DXGI_FORMAT_UNKNOWN;
+      lsrv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+      lsrv.Buffer.FirstElement = 0u;
+      lsrv.Buffer.NumElements = kWrvLampCapacity;
+      if (FAILED(device_->CreateShaderResourceView(lamp_buffer_.Get(), &lsrv, &lamp_srv_))) {
+        std::cerr << "Failed to create WRV lamp SRV.\n";
+        return false;
+      }
+    }
+
     // 6-face R32_UINT probe depth/normal texture.
     D3D11_TEXTURE2D_DESC depth_u32_desc = {};
     depth_u32_desc.Width = kProbeRes;
@@ -2722,6 +2909,7 @@ class FrameReplayer {
         wrv_has_lighting_ = true;
         wrv_lighting_draw_index_ = cmd.draw_index;
         wrv_lighting_cb_scene_ = cmd.ps_cbs[0].valid ? cmd.ps_cbs[0] : cmd.vs_cbs[2];
+        wrv_lighting_lights_srv_id_ = cmd.ps_srvs[11];
         // Extract camera_pos, depth_inverted, sun_dir, sun_color matching wrv_report.hpp.
         float view_inv[12] = {};
         if (ReadCbFloats(wrv_lighting_cb_scene_, 16u, 12u, view_inv)) {
@@ -2801,6 +2989,82 @@ class FrameReplayer {
     return rit->second.meta.width == wrv_lighting_w_ && rit->second.meta.height == wrv_lighting_h_;
   }
 
+  void InitWrvLamps() {
+    wrv_lamp_count_ = 0u;
+    if (!lamp_buffer_ || wrv_lighting_lights_srv_id_ == kInvalidId) {
+      std::cout << "WRV lamps: lighting PS_SRV[11] not present (lamp_count=0).\n";
+      return;
+    }
+    auto vit = views_.find(static_cast<uint32_t>(wrv_lighting_lights_srv_id_));
+    if (vit == views_.end()) {
+      std::cout << "WRV lamps: view " << wrv_lighting_lights_srv_id_ << " not found.\n";
+      return;
+    }
+    const int32_t res_id = vit->second.record.resource_id;
+    auto rit = resources_.find(static_cast<uint32_t>(res_id));
+    if (rit == resources_.end() || !rit->second.buffer) {
+      std::cout << "WRV lamps: resource " << res_id << " is not a buffer.\n";
+      return;
+    }
+
+    D3D11_BUFFER_DESC bdesc = {};
+    rit->second.buffer->GetDesc(&bdesc);
+    std::vector<uint8_t> raw_bytes;
+    D3D11_BUFFER_DESC sdesc = {};
+    sdesc.ByteWidth = bdesc.ByteWidth;
+    sdesc.Usage = D3D11_USAGE_STAGING;
+    sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Buffer> staging;
+    if (SUCCEEDED(device_->CreateBuffer(&sdesc, nullptr, &staging))) {
+      context_->CopyResource(staging.Get(), rit->second.buffer.Get());
+      D3D11_MAPPED_SUBRESOURCE mapped = {};
+      if (SUCCEEDED(context_->Map(staging.Get(), 0u, D3D11_MAP_READ, 0u, &mapped))) {
+        raw_bytes.resize(bdesc.ByteWidth);
+        std::memcpy(raw_bytes.data(), mapped.pData, bdesc.ByteWidth);
+        context_->Unmap(staging.Get(), 0u);
+      }
+    }
+    if (raw_bytes.empty()) {
+      const fs::path res_path = frame_dir_ / "resources" / std::format("res_{}.bin", res_id);
+      ReadBinaryFile(res_path, &raw_bytes);
+    }
+
+    const size_t record_count = raw_bytes.size() / sizeof(LightParamCpu);
+    const auto* records = reinterpret_cast<const LightParamCpu*>(raw_bytes.data());
+    std::vector<WrvCachedLamp> upload(kWrvLampCapacity);
+    uint32_t count = 0u;
+    for (size_t i = 0u; i < record_count && count < kWrvLampCapacity; ++i) {
+      const LightParamCpu& rec = records[i];
+      const float color_max = std::max({rec.color[0], rec.color[1], rec.color[2]});
+      if (!std::isfinite(rec.radius) || rec.radius <= 0.0f || !std::isfinite(color_max) || color_max <= 0.0f) {
+        continue;
+      }
+      WrvCachedLamp& lamp = upload[count++];
+      lamp.pos_radius[0] = rec.pos[0];
+      lamp.pos_radius[1] = rec.pos[1];
+      lamp.pos_radius[2] = rec.pos[2];
+      lamp.pos_radius[3] = rec.radius;
+      lamp.color_attenuation[0] = rec.color[0];
+      lamp.color_attenuation[1] = rec.color[1];
+      lamp.color_attenuation[2] = rec.color[2];
+      lamp.color_attenuation[3] = rec.attenuation;
+      lamp.spot_dir_angle[0] = rec.vec[0];
+      lamp.spot_dir_angle[1] = rec.vec[1];
+      lamp.spot_dir_angle[2] = rec.vec[2];
+      const float vec_len_sq = rec.vec[0] * rec.vec[0] + rec.vec[1] * rec.vec[1] + rec.vec[2] * rec.vec[2];
+      const bool is_spot = rec.spot_angle_inv > 0.0f && vec_len_sq > 1e-6f;
+      lamp.spot_dir_angle[3] = is_spot ? rec.spot_angle_inv : 0.0f;
+      lamp.params[0] = rec.attenuation_angle;
+      lamp.params[1] = rec.radius_inv;
+      lamp.params[2] = rec.translucency;
+      lamp.params[3] = is_spot ? 1.0f : 0.0f;
+    }
+    wrv_lamp_count_ = count;
+    context_->UpdateSubresource(lamp_buffer_.Get(), 0u, nullptr, upload.data(), 0u, 0u);
+    std::cout << std::format("WRV lamps: res={} bytes={} records={} extracted_active={}\n",
+                             res_id, raw_bytes.size(), record_count, wrv_lamp_count_);
+  }
+
   void UploadWrvProbeAndClipmap() {
     WrvProbeCb probe_cb = {};
     probe_cb.front_centre[0] = wrv_cam_pos_[0];
@@ -2822,6 +3086,7 @@ class FrameReplayer {
     context_->UpdateSubresource(cb_probe_.Get(), 0u, nullptr, &probe_cb, 0u, 0u);
 
     WrvClipmapCb clip_cb = {};
+    clip_cb.lamp_count = wrv_lamp_count_;
     clip_cb.camera_pos[0] = wrv_cam_pos_[0];
     clip_cb.camera_pos[1] = wrv_cam_pos_[1];
     clip_cb.camera_pos[2] = wrv_cam_pos_[2];
@@ -2832,6 +3097,10 @@ class FrameReplayer {
     clip_cb.sun_color[0] = wrv_sun_color_[0];
     clip_cb.sun_color[1] = wrv_sun_color_[1];
     clip_cb.sun_color[2] = wrv_sun_color_[2];
+    clip_cb.relight_scale[0] = 1.0f;
+    clip_cb.relight_scale[1] = 1.0f;
+    clip_cb.relight_scale[2] = 1.0f;
+    clip_cb.relight_scale[3] = 1.0f;
     context_->UpdateSubresource(cb_clipmap_.Get(), 0u, nullptr, &clip_cb, 0u, 0u);
   }
 
@@ -2871,8 +3140,17 @@ class FrameReplayer {
     const float bf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     context_->OMSetBlendState(wrv_bs_.Get(), bf, 0xFFFFFFFFu);
 
-    // Real VS stays bound; bind inline WrvProbeCameraGS and repo wrv_probe_capture.ps_5_0.hlsl.
-    context_->GSSetShader(wrv_gs_.Get(), nullptr, 0u);
+    // Real VS stays bound; select WrvProbeCameraUvReg{1..6}GS matching VS TEXCOORD1.xy register.
+    ID3D11GeometryShader* probe_gs = wrv_gs_.Get();
+    auto vs_it = shaders_.find(static_cast<uint32_t>(cmd.vs_id));
+    if (vs_it != shaders_.end() && vs_it->second.texcoord0_reg >= 1 && vs_it->second.texcoord0_reg <= 6 &&
+        wrv_uv_gs_[static_cast<size_t>(vs_it->second.texcoord0_reg - 1)]) {
+      probe_gs = wrv_uv_gs_[static_cast<size_t>(vs_it->second.texcoord0_reg - 1)].Get();
+      ++wrv_uv_gs_draws_;
+    } else {
+      ++wrv_non_uv_gs_draws_;
+    }
+    context_->GSSetShader(probe_gs, nullptr, 0u);
     context_->PSSetShader(wrv_probe_ps_.Get(), nullptr, 0u);
 
     ID3D11Buffer* b9_b11_gs[1] = {cb_probe_.Get()};
@@ -2897,9 +3175,14 @@ class FrameReplayer {
     context_->PSSetConstantBuffers(9u, 1u, ps_b9);
     context_->PSSetConstantBuffers(11u, 1u, ps_b11);
 
-    // Bind PS t0/s0 only; leave VS t0..t15 untouched.
+    // Bind PS t0 albedo, optional t1 overlay, t3 lamp_srv, and s0 sampler; leave VS t0..t15 untouched.
     ID3D11ShaderResourceView* null_ps_srvs[kMaxSrvs] = {};
     null_ps_srvs[0] = GetSrv(cmd.ps_srvs[0]);
+    const auto ps_it = shaders_.find(static_cast<uint32_t>(cmd.ps_id));
+    if (ps_it != shaders_.end() && ps_it->second.has_tex1) {
+      null_ps_srvs[1] = GetSrv(cmd.ps_srvs[1]);
+    }
+    null_ps_srvs[3] = lamp_srv_.Get();
     ID3D11SamplerState* s0[1] = {GetSampler(cmd.ps_samplers[0])};
     if (!s0[0]) s0[0] = wrv_linear_samp_.Get();
     context_->PSSetShaderResources(0u, kMaxSrvs, null_ps_srvs);
@@ -2924,7 +3207,7 @@ class FrameReplayer {
     context_->GSSetShader(nullptr, nullptr, 0u);
     UnbindRenderTargets();
     ++wrv_probe_draws_;
-    if (wrv_remote_probe_enabled_) {
+    if (wrv_remote_probe_enabled_ || wrv_planar_ref_enabled_) {
       wrv_probe_draw_cmds_.push_back(cmd);
     }
   }
@@ -4794,7 +5077,12 @@ void main(uint2 trace_p : SV_DispatchThreadID)
           context_->VSSetShaderResources(0u, kMaxSrvs, vs_srvs.data());
           context_->VSSetSamplers(0u, kMaxSamplers, vs_samps.data());
 
-          context_->GSSetShader(wrv_gs_.Get(), nullptr, 0u);
+          ID3D11GeometryShader* probe_gs = wrv_gs_.Get();
+          if (vs_it != shaders_.end() && vs_it->second.texcoord0_reg >= 1 && vs_it->second.texcoord0_reg <= 6 &&
+              wrv_uv_gs_[static_cast<size_t>(vs_it->second.texcoord0_reg - 1)]) {
+            probe_gs = wrv_uv_gs_[static_cast<size_t>(vs_it->second.texcoord0_reg - 1)].Get();
+          }
+          context_->GSSetShader(probe_gs, nullptr, 0u);
           context_->PSSetShader(wrv_probe_ps_.Get(), nullptr, 0u);
           ID3D11Buffer* b9_gs = cb_probe_.Get();
           ID3D11Buffer* b11_ps = cb_clipmap_.Get();
@@ -4819,6 +5107,11 @@ void main(uint2 trace_p : SV_DispatchThreadID)
           }
           ID3D11ShaderResourceView* ps_srvs[kMaxSrvs] = {};
           ps_srvs[0] = GetSrv(pcmd.ps_srvs[0]);
+          const auto ps_it = shaders_.find(static_cast<uint32_t>(pcmd.ps_id));
+          if (ps_it != shaders_.end() && ps_it->second.has_tex1) {
+            ps_srvs[1] = GetSrv(pcmd.ps_srvs[1]);
+          }
+          ps_srvs[3] = lamp_srv_.Get();
           ID3D11SamplerState* ps_s0[1] = {GetSampler(pcmd.ps_samplers[0])};
           if (!ps_s0[0]) ps_s0[0] = wrv_linear_samp_.Get();
           context_->PSSetShaderResources(0u, kMaxSrvs, ps_srvs);
@@ -5172,6 +5465,12 @@ void main(uint2 trace_p : SV_DispatchThreadID)
         if (SaveTexture2DPng(device_.Get(), context_.Get(), frr_raw_tex.Get(), 0u, rem_frr_path)) {
           std::cout << "Saved " << rem_frr_path.string() << "\n";
         }
+        ID3D11Buffer* rfilt_b10 = cb_refl_.Get();
+        ID3D11Buffer* rfilt_b12 = cb_pass_.Get();
+        context_->CSSetConstantBuffers(10u, 1u, &rfilt_b10);
+        context_->CSSetConstantBuffers(12u, 1u, &rfilt_b12);
+        ID3D11SamplerState* rfilt_s0 = wrv_linear_samp_.Get();
+        context_->CSSetSamplers(0u, 1u, &rfilt_s0);
         context_->CSSetShader(wrv_glass_filter_cs_.Get(), nullptr, 0u);
         ID3D11ShaderResourceView* rfilt_srvs[4] = {frr_raw_srv.Get(), lod_srv.Get(),
                                                   wrv_lighting_depth_srv_, wrv_lighting_mrt0_srv_};
@@ -5182,6 +5481,668 @@ void main(uint2 trace_p : SV_DispatchThreadID)
         UnbindComputeUavs();
         UnbindAllSrvs();
         context_->Flush();
+        LogFrrStats("remote_glass_frr_filt", frr_filt_tex.Get(), ww, wh);
+      }
+    }
+
+    // Snapshot pre-glass res=225 scene buffer before Step 4 composites remote delta (used by planar pass).
+    std::vector<float> pre_glass_scene_buf;
+    DXGI_FORMAT pre_glass_scene_fmt = DXGI_FORMAT_UNKNOWN;
+    if (wrv_planar_ref_enabled_) {
+      if (auto sit = resources_.find(static_cast<uint32_t>(wrv_glass_rtv0_res_id_));
+          sit != resources_.end() && sit->second.tex2d) {
+        D3D11_TEXTURE2D_DESC sdesc = {};
+        sit->second.tex2d->GetDesc(&sdesc);
+        pre_glass_scene_fmt = sdesc.Format;
+        if (sdesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+          D3D11_TEXTURE2D_DESC st_d = sdesc;
+          st_d.MipLevels = 1u;
+          st_d.ArraySize = 1u;
+          st_d.SampleDesc.Count = 1u;
+          st_d.SampleDesc.Quality = 0u;
+          st_d.Usage = D3D11_USAGE_STAGING;
+          st_d.BindFlags = 0u;
+          st_d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+          st_d.MiscFlags = 0u;
+          ComPtr<ID3D11Texture2D> st_tex;
+          if (SUCCEEDED(device_->CreateTexture2D(&st_d, nullptr, &st_tex))) {
+            context_->CopySubresourceRegion(st_tex.Get(), 0u, 0u, 0u, 0u, sit->second.tex2d.Get(), 0u, nullptr);
+            D3D11_MAPPED_SUBRESOURCE sm = {};
+            if (SUCCEEDED(context_->Map(st_tex.Get(), 0u, D3D11_MAP_READ, 0u, &sm))) {
+              pre_glass_scene_buf.resize(static_cast<size_t>(ww) * wh * 4u, 0.0f);
+              const uint32_t copy_w = std::min(ww, sdesc.Width);
+              const uint32_t copy_h = std::min(wh, sdesc.Height);
+              for (uint32_t y = 0u; y < copy_h; ++y) {
+                const uint16_t* srow = reinterpret_cast<const uint16_t*>(
+                    static_cast<const uint8_t*>(sm.pData) + static_cast<size_t>(y) * sm.RowPitch);
+                float* drow = pre_glass_scene_buf.data() + static_cast<size_t>(y) * ww * 4u;
+                for (uint32_t x = 0u; x < copy_w * 4u; ++x) {
+                  drow[x] = HalfToFloat(srow[x]);
+                }
+              }
+              context_->Unmap(st_tex.Get(), 0u);
+            }
+          }
+        }
+      }
+    }
+
+    if (wrv_planar_ref_enabled_ && wrv_has_lighting_) {
+      std::cout << std::format("\n=== PLANAR REFLECTION GROUND TRUTH (Y = {:.3f}) ===\n", wrv_planar_ref_y_);
+      std::cout << std::format("WRV probe capture GS breakdown: uv_gs_draws={} non_uv_gs_draws={}\n",
+                               wrv_uv_gs_draws_, wrv_non_uv_gs_draws_);
+
+      // Helper to multiply 4x4 row-major matrices representing cb_scene math matrices (cb[r*4+c]).
+      auto mul4 = [](const float a[16], const float b[16], float out[16]) {
+        for (int r = 0; r < 4; ++r) {
+          for (int c = 0; c < 4; ++c) {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k) sum += a[r * 4 + k] * b[k * 4 + c];
+            out[r * 4 + c] = sum;
+          }
+        }
+      };
+
+      // Build mirrored cb_scene bytes from wrv_lighting_cb_scene_.
+      std::vector<uint8_t> mirror_cb_bytes;
+      if (wrv_lighting_cb_scene_.valid && wrv_lighting_cb_scene_.data_size >= 384u &&
+          wrv_lighting_cb_scene_.data_offset + wrv_lighting_cb_scene_.data_size <= cb_data_.size()) {
+        mirror_cb_bytes.assign(
+            cb_data_.data() + wrv_lighting_cb_scene_.data_offset,
+            cb_data_.data() + wrv_lighting_cb_scene_.data_offset + wrv_lighting_cb_scene_.data_size);
+        float* f = reinterpret_cast<float*>(mirror_cb_bytes.data());
+        // Reflection matrix across Y = plane_y (column-vector convention matching cb[3,7,11] == cam_pos):
+        // p' = R * p => (x, 2*plane_y - y, z, 1).
+        const float R[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, -1.0f, 0.0f, 2.0f * wrv_planar_ref_y_,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f};
+        float view_m[16], view_inv_m[16], vp_m[16], vp_inv_m[16];
+        mul4(&f[0], R, view_m);          // view_mirror = view * R
+        mul4(R, &f[16], view_inv_m);     // viewInv_mirror = R * viewInv
+        mul4(&f[64], R, vp_m);           // viewProj_mirror = viewProj * R
+        mul4(R, &f[80], vp_inv_m);       // viewProjInv_mirror = R * viewProjInv
+        std::memcpy(&f[0], view_m, sizeof(view_m));
+        std::memcpy(&f[16], view_inv_m, sizeof(view_inv_m));
+        std::memcpy(&f[64], vp_m, sizeof(vp_m));
+        std::memcpy(&f[80], vp_inv_m, sizeof(vp_inv_m));
+
+        float check_id[16] = {};
+        mul4(vp_m, vp_inv_m, check_id);
+        float max_err = 0.0f;
+        for (int r = 0; r < 4; ++r) {
+          for (int c = 0; c < 4; ++c) {
+            const float expected = (r == c) ? 1.0f : 0.0f;
+            max_err = std::max(max_err, std::abs(check_id[r * 4 + c] - expected));
+          }
+        }
+        std::cout << std::format(
+            "Planar mirror camera: orig=({:.3f}, {:.3f}, {:.3f}) mirrored=({:.3f}, {:.3f}, {:.3f}) vp*vpInv_max_err={:.6f}\n",
+            wrv_cam_pos_[0], wrv_cam_pos_[1], wrv_cam_pos_[2],
+            view_inv_m[3], view_inv_m[7], view_inv_m[11], max_err);
+      }
+
+      if (!mirror_cb_bytes.empty()) {
+        // Clone every unique RTV/DSV resource used by the main G-buffer draws.
+        struct PlanarClone {
+          ComPtr<ID3D11Texture2D> tex;
+          ComPtr<ID3D11RenderTargetView> rtv;
+          ComPtr<ID3D11DepthStencilView> dsv;
+          ComPtr<ID3D11ShaderResourceView> srv;
+          DXGI_FORMAT tex_fmt = DXGI_FORMAT_UNKNOWN;
+        };
+        std::unordered_map<int32_t, PlanarClone> res_clones;
+
+        auto ensure_clone = [&](int32_t orig_res_id, bool need_rtv, bool need_dsv,
+                                DXGI_FORMAT rtv_fmt, DXGI_FORMAT dsv_fmt, DXGI_FORMAT srv_fmt) -> PlanarClone* {
+          if (orig_res_id == kInvalidId) return nullptr;
+          auto existing = res_clones.find(orig_res_id);
+          if (existing != res_clones.end()) return &existing->second;
+          auto rit = resources_.find(static_cast<uint32_t>(orig_res_id));
+          if (rit == resources_.end() || !rit->second.tex2d) return nullptr;
+          D3D11_TEXTURE2D_DESC td = {};
+          rit->second.tex2d->GetDesc(&td);
+          td.Usage = D3D11_USAGE_DEFAULT;
+          td.BindFlags = D3D11_BIND_SHADER_RESOURCE |
+                         (need_rtv ? D3D11_BIND_RENDER_TARGET : 0u) |
+                         (need_dsv ? D3D11_BIND_DEPTH_STENCIL : 0u);
+          td.CPUAccessFlags = 0u;
+          td.MiscFlags = 0u;
+          if (need_dsv) {
+            if (td.Format == DXGI_FORMAT_D24_UNORM_S8_UINT) td.Format = DXGI_FORMAT_R24G8_TYPELESS;
+            else if (td.Format == DXGI_FORMAT_D32_FLOAT) td.Format = DXGI_FORMAT_R32_TYPELESS;
+            else if (td.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) td.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+          }
+          PlanarClone cl;
+          cl.tex_fmt = td.Format;
+          if (FAILED(device_->CreateTexture2D(&td, nullptr, &cl.tex))) {
+            std::cerr << std::format("Planar: failed to clone res={} fmt={}\n",
+                                     orig_res_id, static_cast<uint32_t>(td.Format));
+            return nullptr;
+          }
+          if (need_rtv) {
+            D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+            rd.Format = (rtv_fmt != DXGI_FORMAT_UNKNOWN) ? rtv_fmt : td.Format;
+            rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            device_->CreateRenderTargetView(cl.tex.Get(), &rd, &cl.rtv);
+          }
+          if (need_dsv) {
+            D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
+            dd.Format = (dsv_fmt != DXGI_FORMAT_UNKNOWN) ? dsv_fmt : td.Format;
+            if (dd.Format == DXGI_FORMAT_R24G8_TYPELESS) dd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+            else if (dd.Format == DXGI_FORMAT_R32_TYPELESS) dd.Format = DXGI_FORMAT_D32_FLOAT;
+            else if (dd.Format == DXGI_FORMAT_R32G8X24_TYPELESS) dd.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+            dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+            device_->CreateDepthStencilView(cl.tex.Get(), &dd, &cl.dsv);
+          }
+          D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+          sd.Format = srv_fmt;
+          if (sd.Format == DXGI_FORMAT_UNKNOWN) {
+            if (td.Format == DXGI_FORMAT_R24G8_TYPELESS) sd.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+            else if (td.Format == DXGI_FORMAT_R32_TYPELESS) sd.Format = DXGI_FORMAT_R32_FLOAT;
+            else if (td.Format == DXGI_FORMAT_R32G8X24_TYPELESS) sd.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+            else sd.Format = td.Format;
+          }
+          sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+          sd.Texture2D.MostDetailedMip = 0u;
+          sd.Texture2D.MipLevels = td.MipLevels;
+          if (FAILED(device_->CreateShaderResourceView(cl.tex.Get(), &sd, &cl.srv))) {
+            std::cerr << std::format("Planar: failed to create SRV for clone res={} fmt={}\n",
+                                     orig_res_id, static_cast<uint32_t>(sd.Format));
+          }
+          auto [it, _] = res_clones.emplace(orig_res_id, std::move(cl));
+          return &it->second;
+        };
+
+        // Pre-allocate clones from all recorded G-buffer draws.
+        int32_t main_dsv_res = kInvalidId;
+        for (const CmdDraw& gcmd : wrv_probe_draw_cmds_) {
+          for (uint32_t i = 0u; i < std::min(gcmd.rtv_count, kMaxRtvs); ++i) {
+            if (gcmd.rtvs[i] == kInvalidId) continue;
+            auto vit = views_.find(static_cast<uint32_t>(gcmd.rtvs[i]));
+            if (vit != views_.end()) {
+              ensure_clone(vit->second.record.resource_id, true, false,
+                           vit->second.record.desc.rtv.Format, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN);
+            }
+          }
+          if (gcmd.dsv_id != kInvalidId) {
+            auto vit = views_.find(static_cast<uint32_t>(gcmd.dsv_id));
+            if (vit != views_.end()) {
+              main_dsv_res = vit->second.record.resource_id;
+              ensure_clone(main_dsv_res, false, true,
+                           DXGI_FORMAT_UNKNOWN, vit->second.record.desc.dsv.Format, DXGI_FORMAT_UNKNOWN);
+            }
+          }
+        }
+
+        // Clear all cloned MRTs and DSVs.
+        const float clear_zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const float clear_depth = wrv_depth_inverted_ ? 0.0f : 1.0f;
+        for (auto& [res_id, cl] : res_clones) {
+          if (cl.rtv) context_->ClearRenderTargetView(cl.rtv.Get(), clear_zero);
+          if (cl.dsv) {
+            context_->ClearDepthStencilView(cl.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL,
+                                            clear_depth, 0u);
+          }
+        }
+
+        auto bind_mirror_cb_stage = [&](ShaderStage stage, uint32_t slot) {
+          const uint32_t clamped = std::min(static_cast<uint32_t>(mirror_cb_bytes.size()), kMaxCbBytes);
+          const uint32_t aligned = (clamped + 15u) & ~15u;
+          if (ID3D11Buffer* buf = GetOrCreateCbBuffer(static_cast<uint32_t>(stage), slot, aligned)) {
+            const uint32_t cap = cb_pool_[static_cast<uint32_t>(stage)][slot].capacity;
+            std::memset(cb_upload_scratch_.data(), 0, cap);
+            std::memcpy(cb_upload_scratch_.data(), mirror_cb_bytes.data(), std::min(clamped, cap));
+            context_->UpdateSubresource(buf, 0u, nullptr, cb_upload_scratch_.data(), 0u, 0u);
+            if (stage == ShaderStage::VS) context_->VSSetConstantBuffers(slot, 1u, &buf);
+            else if (stage == ShaderStage::PS) context_->PSSetConstantBuffers(slot, 1u, &buf);
+          }
+        };
+
+        auto bind_ia_and_draw = [&](const CmdDraw& dcmd) {
+          context_->IASetPrimitiveTopology(static_cast<D3D11_PRIMITIVE_TOPOLOGY>(dcmd.topology));
+          context_->IASetInputLayout(GetOrCreateInputLayout(dcmd.input_layout_id, dcmd.vs_id));
+          if (dcmd.ib_dyn_size > 0u) {
+            ID3D11Buffer* ib = UploadDynamicSlice(&dyn_ib_, D3D11_BIND_INDEX_BUFFER,
+                                                  dcmd.ib_dyn_offset, dcmd.ib_dyn_size);
+            context_->IASetIndexBuffer(ib, static_cast<DXGI_FORMAT>(dcmd.ib_format), 0u);
+          } else if (dcmd.ib_resource_id != kInvalidId) {
+            context_->IASetIndexBuffer(GetBuffer(dcmd.ib_resource_id),
+                                       static_cast<DXGI_FORMAT>(dcmd.ib_format), dcmd.ib_offset);
+          } else {
+            context_->IASetIndexBuffer(nullptr, DXGI_FORMAT_UNKNOWN, 0u);
+          }
+          const uint32_t vb_count = std::min(dcmd.vb_count, kMaxVbs);
+          std::array<ID3D11Buffer*, kMaxVbs> vbs = {};
+          std::array<UINT, kMaxVbs> strides = {};
+          std::array<UINT, kMaxVbs> offsets = {};
+          for (uint32_t i = 0u; i < vb_count; ++i) {
+            const VbBinding& vb = dcmd.vbs[i];
+            strides[i] = vb.stride;
+            if (vb.dyn_size > 0u) {
+              vbs[i] = UploadDynamicSlice(&dyn_vbs_[i], D3D11_BIND_VERTEX_BUFFER, vb.dyn_offset, vb.dyn_size);
+              offsets[i] = 0u;
+            } else {
+              vbs[i] = GetBuffer(vb.resource_id);
+              offsets[i] = vb.offset;
+            }
+          }
+          context_->IASetVertexBuffers(0u, kMaxVbs, vbs.data(), strides.data(), offsets.data());
+          switch (static_cast<DrawKind>(dcmd.draw_kind)) {
+            case DrawKind::Draw:
+              context_->Draw(dcmd.count, dcmd.first);
+              break;
+            case DrawKind::DrawIndexed:
+              context_->DrawIndexed(dcmd.count, dcmd.first, dcmd.vertex_offset);
+              break;
+            case DrawKind::DrawInstanced:
+              context_->DrawInstanced(dcmd.count, dcmd.instance_count, dcmd.first, dcmd.first_instance);
+              break;
+            case DrawKind::DrawIndexedInstanced:
+              context_->DrawIndexedInstanced(dcmd.count, dcmd.instance_count, dcmd.first,
+                                             dcmd.vertex_offset, dcmd.first_instance);
+              break;
+          }
+        };
+
+        // Pass P1: Replay opaque G-buffer draws into cloned MRTs with mirrored cb_scene and CULL_NONE.
+        uint32_t planar_gbuf_draws = 0u;
+        uint32_t planar_vs_cb_patched = 0u;
+        uint32_t planar_ps_cb_patched = 0u;
+        for (const CmdDraw& gcmd : wrv_probe_draw_cmds_) {
+          UnbindAllSrvs();
+          UnbindComputeUavs();
+          UnbindRenderTargets();
+
+          const uint32_t rtv_count = std::min(gcmd.rtv_count, kMaxRtvs);
+          std::array<ID3D11RenderTargetView*, kMaxRtvs> rtvs = {};
+          for (uint32_t i = 0u; i < rtv_count; ++i) {
+            if (gcmd.rtvs[i] == kInvalidId) continue;
+            auto vit = views_.find(static_cast<uint32_t>(gcmd.rtvs[i]));
+            if (vit != views_.end()) {
+              auto cit = res_clones.find(vit->second.record.resource_id);
+              if (cit != res_clones.end()) rtvs[i] = cit->second.rtv.Get();
+            }
+          }
+          ID3D11DepthStencilView* dsv = nullptr;
+          if (gcmd.dsv_id != kInvalidId) {
+            auto vit = views_.find(static_cast<uint32_t>(gcmd.dsv_id));
+            if (vit != views_.end()) {
+              auto cit = res_clones.find(vit->second.record.resource_id);
+              if (cit != res_clones.end()) dsv = cit->second.dsv.Get();
+            }
+          }
+          context_->OMSetRenderTargets(rtv_count, rtvs.data(), dsv);
+          auto vs_it = shaders_.find(static_cast<uint32_t>(gcmd.vs_id));
+          auto ps_it = shaders_.find(static_cast<uint32_t>(gcmd.ps_id));
+          context_->VSSetShader((vs_it != shaders_.end()) ? vs_it->second.vs.Get() : nullptr, nullptr, 0u);
+          context_->PSSetShader((ps_it != shaders_.end()) ? ps_it->second.ps.Get() : nullptr, nullptr, 0u);
+          context_->GSSetShader(nullptr, nullptr, 0u);
+
+          ID3D11BlendState* blend = nullptr;
+          if (gcmd.blend_state_id != kInvalidId) {
+            if (auto it = blend_states_.find(static_cast<uint32_t>(gcmd.blend_state_id)); it != blend_states_.end()) {
+              blend = it->second.Get();
+            }
+          }
+          context_->OMSetBlendState(blend, gcmd.blend_factor, gcmd.sample_mask);
+          ID3D11DepthStencilState* ds = nullptr;
+          if (gcmd.ds_state_id != kInvalidId) {
+            if (auto it = ds_states_.find(static_cast<uint32_t>(gcmd.ds_state_id)); it != ds_states_.end()) {
+              ds = it->second.Get();
+            }
+          }
+          context_->OMSetDepthStencilState(ds, gcmd.stencil_ref);
+          context_->RSSetState(wrv_rs_.Get());  // D3D11_CULL_NONE for mirrored winding!
+          const uint32_t vp_count = std::min(gcmd.viewport_count, kMaxViewports);
+          context_->RSSetViewports(vp_count, (vp_count > 0u) ? gcmd.viewports : nullptr);
+          const uint32_t sc_count = std::min(gcmd.scissor_count, kMaxScissors);
+          context_->RSSetScissorRects(sc_count, (sc_count > 0u) ? gcmd.scissors : nullptr);
+
+          BindConstantBuffers(ShaderStage::VS, gcmd.vs_cbs);
+          BindConstantBuffers(ShaderStage::PS, gcmd.ps_cbs);
+          if (vs_it != shaders_.end() && vs_it->second.scene_cb_slot >= 0) {
+            bind_mirror_cb_stage(ShaderStage::VS, static_cast<uint32_t>(vs_it->second.scene_cb_slot));
+            ++planar_vs_cb_patched;
+          }
+          if (ps_it != shaders_.end() && ps_it->second.scene_cb_slot >= 0) {
+            bind_mirror_cb_stage(ShaderStage::PS, static_cast<uint32_t>(ps_it->second.scene_cb_slot));
+            ++planar_ps_cb_patched;
+          }
+
+          std::array<ID3D11ShaderResourceView*, kMaxSrvs> vs_srvs = {};
+          std::array<ID3D11ShaderResourceView*, kMaxSrvs> ps_srvs = {};
+          std::array<ID3D11SamplerState*, kMaxSamplers> vs_samps = {};
+          std::array<ID3D11SamplerState*, kMaxSamplers> ps_samps = {};
+          for (uint32_t i = 0u; i < kMaxSrvs; ++i) {
+            vs_srvs[i] = GetSrv(gcmd.vs_srvs[i]);
+            ps_srvs[i] = GetSrv(gcmd.ps_srvs[i]);
+          }
+          for (uint32_t i = 0u; i < kMaxSamplers; ++i) {
+            vs_samps[i] = GetSampler(gcmd.vs_samplers[i]);
+            ps_samps[i] = GetSampler(gcmd.ps_samplers[i]);
+          }
+          context_->VSSetShaderResources(0u, kMaxSrvs, vs_srvs.data());
+          context_->PSSetShaderResources(0u, kMaxSrvs, ps_srvs.data());
+          context_->VSSetSamplers(0u, kMaxSamplers, vs_samps.data());
+          context_->PSSetSamplers(0u, kMaxSamplers, ps_samps.data());
+
+          bind_ia_and_draw(gcmd);
+          ++planar_gbuf_draws;
+        }
+        std::cout << std::format(
+            "Planar G-buffer pass: replayed {} draws across {} cloned resources (patched vs_cb={} ps_cb={}).\n",
+            planar_gbuf_draws, res_clones.size(), planar_vs_cb_patched, planar_ps_cb_patched);
+
+        // Pass P2: Create planar colour RT (1505x847 RGBA16F) and replay lighting draw with mirrored G-buffer SRVs.
+        D3D11_TEXTURE2D_DESC pcol_d = {};
+        pcol_d.Width = ww;
+        pcol_d.Height = wh;
+        pcol_d.MipLevels = 1u;
+        pcol_d.ArraySize = 1u;
+        pcol_d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        pcol_d.SampleDesc.Count = 1u;
+        pcol_d.Usage = D3D11_USAGE_DEFAULT;
+        pcol_d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> planar_col_tex;
+        ComPtr<ID3D11RenderTargetView> planar_col_rtv;
+        ComPtr<ID3D11ShaderResourceView> planar_col_srv;
+        if (SUCCEEDED(device_->CreateTexture2D(&pcol_d, nullptr, &planar_col_tex)) &&
+            SUCCEEDED(device_->CreateRenderTargetView(planar_col_tex.Get(), nullptr, &planar_col_rtv)) &&
+            SUCCEEDED(device_->CreateShaderResourceView(planar_col_tex.Get(), nullptr, &planar_col_srv))) {
+          UnbindAllSrvs();
+          UnbindComputeUavs();
+          UnbindRenderTargets();
+          context_->ClearRenderTargetView(planar_col_rtv.Get(), clear_zero);
+
+          ID3D11RenderTargetView* prtvs[1] = {planar_col_rtv.Get()};
+          context_->OMSetRenderTargets(1u, prtvs, nullptr);
+          auto lvs_it = shaders_.find(static_cast<uint32_t>(wrv_lighting_cmd_.vs_id));
+          auto lps_it = shaders_.find(static_cast<uint32_t>(wrv_lighting_cmd_.ps_id));
+          context_->VSSetShader((lvs_it != shaders_.end()) ? lvs_it->second.vs.Get() : nullptr, nullptr, 0u);
+          context_->PSSetShader((lps_it != shaders_.end()) ? lps_it->second.ps.Get() : nullptr, nullptr, 0u);
+          context_->GSSetShader(nullptr, nullptr, 0u);
+
+          ID3D11BlendState* lblend = nullptr;
+          if (wrv_lighting_cmd_.blend_state_id != kInvalidId) {
+            if (auto it = blend_states_.find(static_cast<uint32_t>(wrv_lighting_cmd_.blend_state_id));
+                it != blend_states_.end()) lblend = it->second.Get();
+          }
+          context_->OMSetBlendState(lblend, wrv_lighting_cmd_.blend_factor, wrv_lighting_cmd_.sample_mask);
+          ID3D11DepthStencilState* lds = nullptr;
+          if (wrv_lighting_cmd_.ds_state_id != kInvalidId) {
+            if (auto it = ds_states_.find(static_cast<uint32_t>(wrv_lighting_cmd_.ds_state_id));
+                it != ds_states_.end()) lds = it->second.Get();
+          }
+          context_->OMSetDepthStencilState(lds, wrv_lighting_cmd_.stencil_ref);
+          context_->RSSetState(wrv_rs_.Get());
+          const uint32_t lvp_count = std::min(wrv_lighting_cmd_.viewport_count, kMaxViewports);
+          context_->RSSetViewports(lvp_count, (lvp_count > 0u) ? wrv_lighting_cmd_.viewports : nullptr);
+          const uint32_t lsc_count = std::min(wrv_lighting_cmd_.scissor_count, kMaxScissors);
+          context_->RSSetScissorRects(lsc_count, (lsc_count > 0u) ? wrv_lighting_cmd_.scissors : nullptr);
+
+          BindConstantBuffers(ShaderStage::VS, wrv_lighting_cmd_.vs_cbs);
+          BindConstantBuffers(ShaderStage::PS, wrv_lighting_cmd_.ps_cbs);
+          if (lps_it != shaders_.end() && lps_it->second.scene_cb_slot >= 0) {
+            bind_mirror_cb_stage(ShaderStage::PS, static_cast<uint32_t>(lps_it->second.scene_cb_slot));
+          } else {
+            bind_mirror_cb_stage(ShaderStage::PS, 0u);
+          }
+          if (lvs_it != shaders_.end() && lvs_it->second.scene_cb_slot >= 0) {
+            bind_mirror_cb_stage(ShaderStage::VS, static_cast<uint32_t>(lvs_it->second.scene_cb_slot));
+          }
+
+          std::array<ID3D11ShaderResourceView*, kMaxSrvs> lps_srvs = {};
+          std::array<ID3D11SamplerState*, kMaxSamplers> lps_samps = {};
+          uint32_t remapped_srvs = 0u;
+          for (uint32_t i = 0u; i < kMaxSrvs; ++i) {
+            lps_srvs[i] = GetSrv(wrv_lighting_cmd_.ps_srvs[i]);
+            if (wrv_lighting_cmd_.ps_srvs[i] != kInvalidId) {
+              auto vit = views_.find(static_cast<uint32_t>(wrv_lighting_cmd_.ps_srvs[i]));
+              if (vit != views_.end()) {
+                auto cit = res_clones.find(vit->second.record.resource_id);
+                if (cit != res_clones.end() && cit->second.srv) {
+                  lps_srvs[i] = cit->second.srv.Get();
+                  ++remapped_srvs;
+                }
+              }
+            }
+          }
+          for (uint32_t i = 0u; i < kMaxSamplers; ++i) {
+            lps_samps[i] = GetSampler(wrv_lighting_cmd_.ps_samplers[i]);
+          }
+          context_->PSSetShaderResources(0u, kMaxSrvs, lps_srvs.data());
+          context_->PSSetSamplers(0u, kMaxSamplers, lps_samps.data());
+          bind_ia_and_draw(wrv_lighting_cmd_);
+          std::cout << std::format("Planar lighting pass: replayed draw {} (remapped {} G-buffer SRVs).\n",
+                                   wrv_lighting_cmd_.draw_index, remapped_srvs);
+
+          // Pass P3: Replay non-glass forward draws with mirror DSV + mirrored cb_scene + CULL_NONE.
+          ID3D11DepthStencilView* mirror_dsv = nullptr;
+          if (main_dsv_res != kInvalidId) {
+            if (auto cit = res_clones.find(main_dsv_res); cit != res_clones.end()) {
+              mirror_dsv = cit->second.dsv.Get();
+            }
+          }
+          uint32_t planar_fwd_draws = 0u;
+          for (const CmdDraw& fcmd : wrv_post_lighting_draws_) {
+            UnbindAllSrvs();
+            UnbindComputeUavs();
+            UnbindRenderTargets();
+            context_->OMSetRenderTargets(1u, prtvs, mirror_dsv);
+            auto fvs_it = shaders_.find(static_cast<uint32_t>(fcmd.vs_id));
+            auto fps_it = shaders_.find(static_cast<uint32_t>(fcmd.ps_id));
+            context_->VSSetShader((fvs_it != shaders_.end()) ? fvs_it->second.vs.Get() : nullptr, nullptr, 0u);
+            context_->PSSetShader((fps_it != shaders_.end()) ? fps_it->second.ps.Get() : nullptr, nullptr, 0u);
+            context_->GSSetShader(nullptr, nullptr, 0u);
+            ID3D11BlendState* fblend = nullptr;
+            if (fcmd.blend_state_id != kInvalidId) {
+              if (auto it = blend_states_.find(static_cast<uint32_t>(fcmd.blend_state_id));
+                  it != blend_states_.end()) fblend = it->second.Get();
+            }
+            context_->OMSetBlendState(fblend, fcmd.blend_factor, fcmd.sample_mask);
+            ID3D11DepthStencilState* fds = nullptr;
+            if (fcmd.ds_state_id != kInvalidId) {
+              if (auto it = ds_states_.find(static_cast<uint32_t>(fcmd.ds_state_id));
+                  it != ds_states_.end()) fds = it->second.Get();
+            }
+            context_->OMSetDepthStencilState(fds, fcmd.stencil_ref);
+            context_->RSSetState(wrv_rs_.Get());
+            const uint32_t fvp_count = std::min(fcmd.viewport_count, kMaxViewports);
+            context_->RSSetViewports(fvp_count, (fvp_count > 0u) ? fcmd.viewports : nullptr);
+            const uint32_t fsc_count = std::min(fcmd.scissor_count, kMaxScissors);
+            context_->RSSetScissorRects(fsc_count, (fsc_count > 0u) ? fcmd.scissors : nullptr);
+            BindConstantBuffers(ShaderStage::VS, fcmd.vs_cbs);
+            BindConstantBuffers(ShaderStage::PS, fcmd.ps_cbs);
+            if (fvs_it != shaders_.end() && fvs_it->second.scene_cb_slot >= 0) {
+              bind_mirror_cb_stage(ShaderStage::VS, static_cast<uint32_t>(fvs_it->second.scene_cb_slot));
+            }
+            if (fps_it != shaders_.end() && fps_it->second.scene_cb_slot >= 0) {
+              bind_mirror_cb_stage(ShaderStage::PS, static_cast<uint32_t>(fps_it->second.scene_cb_slot));
+            }
+            std::array<ID3D11ShaderResourceView*, kMaxSrvs> fvs_srvs = {};
+            std::array<ID3D11ShaderResourceView*, kMaxSrvs> fps_srvs = {};
+            std::array<ID3D11SamplerState*, kMaxSamplers> fvs_samps = {};
+            std::array<ID3D11SamplerState*, kMaxSamplers> fps_samps = {};
+            for (uint32_t i = 0u; i < kMaxSrvs; ++i) {
+              fvs_srvs[i] = GetSrv(fcmd.vs_srvs[i]);
+              fps_srvs[i] = GetSrv(fcmd.ps_srvs[i]);
+            }
+            for (uint32_t i = 0u; i < kMaxSamplers; ++i) {
+              fvs_samps[i] = GetSampler(fcmd.vs_samplers[i]);
+              fps_samps[i] = GetSampler(fcmd.ps_samplers[i]);
+            }
+            context_->VSSetShaderResources(0u, kMaxSrvs, fvs_srvs.data());
+            context_->PSSetShaderResources(0u, kMaxSrvs, fps_srvs.data());
+            context_->VSSetSamplers(0u, kMaxSamplers, fvs_samps.data());
+            context_->PSSetSamplers(0u, kMaxSamplers, fps_samps.data());
+            bind_ia_and_draw(fcmd);
+            ++planar_fwd_draws;
+          }
+          UnbindRenderTargets();
+          UnbindAllSrvs();
+          context_->Flush();
+          std::cout << std::format("Planar forward pass: replayed {} non-glass draws.\n", planar_fwd_draws);
+
+          // Save planar_reflection_raw.png.
+          const fs::path planar_raw_path = out_dir / "planar_reflection_raw.png";
+          if (SaveTexture2DPng(device_.Get(), context_.Get(), planar_col_tex.Get(), 0u, planar_raw_path)) {
+            std::cout << "Saved " << planar_raw_path.string() << "\n";
+          }
+
+          // Mask planar reflection to glass_lod_export pixels to create planar_glass_frr.
+          std::vector<uint32_t> lod_vals(static_cast<size_t>(ww) * wh, 0u);
+          {
+            D3D11_TEXTURE2D_DESC lst = {};
+            lst.Width = ww;
+            lst.Height = wh;
+            lst.MipLevels = 1u;
+            lst.ArraySize = 1u;
+            lst.Format = DXGI_FORMAT_R32_UINT;
+            lst.SampleDesc.Count = 1u;
+            lst.Usage = D3D11_USAGE_STAGING;
+            lst.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ComPtr<ID3D11Texture2D> lod_st;
+            if (SUCCEEDED(device_->CreateTexture2D(&lst, nullptr, &lod_st))) {
+              context_->CopyResource(lod_st.Get(), lod_tex.Get());
+              D3D11_MAPPED_SUBRESOURCE lm = {};
+              if (SUCCEEDED(context_->Map(lod_st.Get(), 0u, D3D11_MAP_READ, 0u, &lm))) {
+                for (uint32_t y = 0u; y < wh; ++y) {
+                  std::memcpy(&lod_vals[static_cast<size_t>(y) * ww],
+                              static_cast<const uint8_t*>(lm.pData) + static_cast<size_t>(y) * lm.RowPitch,
+                              ww * 4u);
+                }
+                context_->Unmap(lod_st.Get(), 0u);
+              }
+            }
+          }
+          std::vector<float> pcol_buf;
+          ComPtr<ID3D11Texture2D> planar_frr_tex;
+          ComPtr<ID3D11ShaderResourceView> planar_frr_srv;
+          {
+            D3D11_TEXTURE2D_DESC pst = pcol_d;
+            pst.Usage = D3D11_USAGE_STAGING;
+            pst.BindFlags = 0u;
+            pst.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ComPtr<ID3D11Texture2D> pcol_st;
+            if (SUCCEEDED(device_->CreateTexture2D(&pst, nullptr, &pcol_st))) {
+              context_->CopyResource(pcol_st.Get(), planar_col_tex.Get());
+              D3D11_MAPPED_SUBRESOURCE pm = {};
+              if (SUCCEEDED(context_->Map(pcol_st.Get(), 0u, D3D11_MAP_READ, 0u, &pm))) {
+                pcol_buf.resize(static_cast<size_t>(ww) * wh * 4u, 0.0f);
+                for (uint32_t y = 0u; y < wh; ++y) {
+                  const uint16_t* srow = reinterpret_cast<const uint16_t*>(
+                      static_cast<const uint8_t*>(pm.pData) + static_cast<size_t>(y) * pm.RowPitch);
+                  float* drow = pcol_buf.data() + static_cast<size_t>(y) * ww * 4u;
+                  for (uint32_t x = 0u; x < ww * 4u; ++x) drow[x] = HalfToFloat(srow[x]);
+                }
+                context_->Unmap(pcol_st.Get(), 0u);
+              }
+            }
+          }
+          if (!pcol_buf.empty()) {
+            const size_t px_count = static_cast<size_t>(ww) * wh;
+            std::vector<uint16_t> pfrr_half(px_count * 4u, 0u);
+            uint64_t masked_nz = 0u;
+            for (size_t i = 0u; i < px_count; ++i) {
+              if (lod_vals[i] != 0u) {
+                pfrr_half[i * 4u + 0u] = FloatToHalf(pcol_buf[i * 4u + 0u]);
+                pfrr_half[i * 4u + 1u] = FloatToHalf(pcol_buf[i * 4u + 1u]);
+                pfrr_half[i * 4u + 2u] = FloatToHalf(pcol_buf[i * 4u + 2u]);
+                pfrr_half[i * 4u + 3u] = FloatToHalf(1.0f);
+                ++masked_nz;
+              }
+            }
+            D3D11_SUBRESOURCE_DATA init_pfrr = {pfrr_half.data(), ww * 8u, 0u};
+            if (SUCCEEDED(device_->CreateTexture2D(&pcol_d, &init_pfrr, &planar_frr_tex)) &&
+                SUCCEEDED(device_->CreateShaderResourceView(planar_frr_tex.Get(), nullptr, &planar_frr_srv))) {
+              LogFrrStats("planar_glass_frr", planar_frr_tex.Get(), ww, wh);
+              const fs::path pfrr_path = out_dir / "planar_glass_frr.png";
+              if (SaveTexture2DPng(device_.Get(), context_.Get(), planar_frr_tex.Get(), 0u, pfrr_path)) {
+                std::cout << std::format("Saved {} (masked_pixels={})\n", pfrr_path.string(), masked_nz);
+              }
+
+              // Replay glass Pass 1 with t49 = planar_frr_srv, t50 = lod_srv.
+              ComPtr<ID3D11Texture2D> planar_r1_tex;
+              ComPtr<ID3D11RenderTargetView> planar_r1_rtv;
+              if (SUCCEEDED(device_->CreateTexture2D(&tmp_desc, nullptr, &planar_r1_tex)) &&
+                  SUCCEEDED(device_->CreateRenderTargetView(planar_r1_tex.Get(), nullptr, &planar_r1_rtv))) {
+                UnbindRenderTargets();
+                UnbindAllSrvs();
+                UnbindComputeUavs();
+                context_->ClearRenderTargetView(planar_r1_rtv.Get(), zero_f);
+                draw_glass_list(planar_r1_rtv.Get(), nullptr, planar_frr_srv.Get(), lod_srv.Get());
+                UnbindRenderTargets();
+                UnbindAllSrvs();
+                context_->Flush();
+
+                // Read replay0 and planar_replay1 for planar_glass_delta.
+                auto read_f16 = [&](ID3D11Texture2D* tex, std::vector<float>* out) -> bool {
+                  D3D11_TEXTURE2D_DESC sd = {};
+                  tex->GetDesc(&sd);
+                  sd.Usage = D3D11_USAGE_STAGING;
+                  sd.BindFlags = 0u;
+                  sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                  ComPtr<ID3D11Texture2D> st;
+                  if (FAILED(device_->CreateTexture2D(&sd, nullptr, &st))) return false;
+                  context_->CopyResource(st.Get(), tex);
+                  D3D11_MAPPED_SUBRESOURCE m = {};
+                  if (FAILED(context_->Map(st.Get(), 0u, D3D11_MAP_READ, 0u, &m))) return false;
+                  out->resize(px_count * 4u, 0.0f);
+                  for (uint32_t y = 0u; y < wh; ++y) {
+                    const uint16_t* srow = reinterpret_cast<const uint16_t*>(
+                        static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch);
+                    float* drow = out->data() + static_cast<size_t>(y) * ww * 4u;
+                    for (uint32_t x = 0u; x < ww * 4u; ++x) drow[x] = HalfToFloat(srow[x]);
+                  }
+                  context_->Unmap(st.Get(), 0u);
+                  return true;
+                };
+                std::vector<float> pr0_buf, pr1_buf;
+                if (read_f16(replay_tmp_tex.Get(), &pr0_buf) && read_f16(planar_r1_tex.Get(), &pr1_buf)) {
+                  std::vector<uint8_t> pd_bgra(px_count * 4u, 0u);
+                  std::vector<float> pd_buf(px_count * 4u, 0.0f);
+                  uint64_t pd_nz = 0u;
+                  for (size_t i = 0u; i < px_count; ++i) {
+                    if (lod_vals[i] != 0u) {
+                      const float dr = pr1_buf[i * 4u + 0u] - pr0_buf[i * 4u + 0u];
+                      const float dg = pr1_buf[i * 4u + 1u] - pr0_buf[i * 4u + 1u];
+                      const float db = pr1_buf[i * 4u + 2u] - pr0_buf[i * 4u + 2u];
+                      pd_buf[i * 4u + 0u] = dr;
+                      pd_buf[i * 4u + 1u] = dg;
+                      pd_buf[i * 4u + 2u] = db;
+                      if (dr != 0.0f || dg != 0.0f || db != 0.0f) ++pd_nz;
+                      pd_bgra[i * 4u + 0u] = ClampUnorm8(std::abs(db) * 4.0f);
+                      pd_bgra[i * 4u + 1u] = ClampUnorm8(std::abs(dg) * 4.0f);
+                      pd_bgra[i * 4u + 2u] = ClampUnorm8(std::abs(dr) * 4.0f);
+                      pd_bgra[i * 4u + 3u] = 255u;
+                    } else {
+                      pd_bgra[i * 4u + 3u] = 255u;
+                    }
+                  }
+                  const fs::path pdelta_path = out_dir / "planar_glass_delta.png";
+                  if (SavePngBgra8(pdelta_path, ww, wh, pd_bgra)) {
+                    std::cout << std::format("Saved {} (nz_rgb={})\n", pdelta_path.string(), pd_nz);
+                  }
+                  if (!pre_glass_scene_buf.empty() && pre_glass_scene_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                    std::vector<uint8_t> comp_bgra(px_count * 4u, 0u);
+                    for (size_t i = 0u; i < px_count; ++i) {
+                      comp_bgra[i * 4u + 0u] = LinearToSrgb8Clamp(pre_glass_scene_buf[i * 4u + 2u] + pd_buf[i * 4u + 2u]);
+                      comp_bgra[i * 4u + 1u] = LinearToSrgb8Clamp(pre_glass_scene_buf[i * 4u + 1u] + pd_buf[i * 4u + 1u]);
+                      comp_bgra[i * 4u + 2u] = LinearToSrgb8Clamp(pre_glass_scene_buf[i * 4u + 0u] + pd_buf[i * 4u + 0u]);
+                      comp_bgra[i * 4u + 3u] = 255u;
+                    }
+                    const fs::path preplay_path = out_dir / "planar_replayed_frame.png";
+                    if (SavePngBgra8(preplay_path, ww, wh, comp_bgra)) {
+                      std::cout << "Saved " << preplay_path.string() << "\n";
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     }
 
@@ -5679,6 +6640,8 @@ void main(uint2 trace_p : SV_DispatchThreadID)
   bool wrv_enabled_ = false;
   bool wrv_forward_glass_enabled_ = false;
   bool wrv_remote_probe_enabled_ = false;
+  bool wrv_planar_ref_enabled_ = false;
+  float wrv_planar_ref_y_ = 0.0f;
   bool wrv_has_lighting_ = false;
   bool wrv_has_water_ = false;
   bool wrv_probe_cleared_ = false;
@@ -5686,11 +6649,17 @@ void main(uint2 trace_p : SV_DispatchThreadID)
   bool wrv_water_done_ = false;
   bool wrv_glass_done_ = false;
   uint32_t wrv_lighting_draw_index_ = 0u;
+  CmdDraw wrv_lighting_cmd_ = {};
+  int32_t wrv_lighting_lights_srv_id_ = kInvalidId;
+  uint32_t wrv_lamp_count_ = 0u;
+  uint32_t wrv_uv_gs_draws_ = 0u;
+  uint32_t wrv_non_uv_gs_draws_ = 0u;
   uint32_t wrv_lighting_w_ = 1505u;
   uint32_t wrv_lighting_h_ = 847u;
   uint32_t wrv_water_draw_index_ = 0u;
   int32_t wrv_glass_rtv0_res_id_ = kInvalidId;
   std::vector<CmdDraw> wrv_glass_draws_;
+  std::vector<CmdDraw> wrv_post_lighting_draws_;
   uint32_t wrv_depth_inverted_ = 1u;
   uint32_t wrv_probe_draws_ = 0u;
   uint32_t wrv_skipped_billboards_ = 0u;
@@ -5702,6 +6671,9 @@ void main(uint2 trace_p : SV_DispatchThreadID)
   ID3D11ShaderResourceView* wrv_lighting_mrt0_srv_ = nullptr;
 
   ComPtr<ID3D11GeometryShader> wrv_gs_;
+  std::array<ComPtr<ID3D11GeometryShader>, 6> wrv_uv_gs_;
+  ComPtr<ID3D11Buffer> lamp_buffer_;
+  ComPtr<ID3D11ShaderResourceView> lamp_srv_;
   ComPtr<ID3D11PixelShader> wrv_probe_ps_;
   ComPtr<ID3D11ComputeShader> wrv_probe_col_cs_;
   ComPtr<ID3D11ComputeShader> wrv_probe_mips_cs_;
