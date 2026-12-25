@@ -364,6 +364,11 @@ inline void InitLiveWrv(ID3D11Device* dev, ID3D11DeviceContext* ctx, uint32_t li
       .water_insert = &g_live.flags.water_insert,
   });
 
+  falcom_capture::SetDrawConsumers(falcom_capture::DrawConsumers{
+      .wrv_report = falcom_wrv::OnObservedDraw,
+      .wrv_backend = falcom_wrv::backend::OnObservedDraw,
+  });
+
   g_live.initialized = true;
 }
 
@@ -432,8 +437,7 @@ inline void LiveOnDispatch(uint32_t gx, uint32_t gy, uint32_t gz) {
 inline void LiveOnDraw(uint32_t vertex_count, uint32_t instance_count,
                        uint32_t first_vertex, uint32_t first_instance) {
   if (!g_live.initialized) return;
-  falcom_wrv::OnDraw(&g_live.cmd_list, vertex_count, instance_count, first_vertex, first_instance);
-  falcom_wrv::backend::OnDraw(&g_live.cmd_list, vertex_count, instance_count, first_vertex, first_instance);
+  falcom_capture::OnDraw(&g_live.cmd_list, vertex_count, instance_count, first_vertex, first_instance);
   renodx::utils::command_action::CommandContext<renodx::utils::command_action::DrawArguments> ctx = {};
   ctx.cmd_list = &g_live.cmd_list;
   ctx.arguments = {
@@ -448,9 +452,7 @@ inline void LiveOnDraw(uint32_t vertex_count, uint32_t instance_count,
 inline void LiveOnDrawIndexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index,
                               int32_t vertex_offset, uint32_t first_instance) {
   if (!g_live.initialized) return;
-  falcom_wrv::OnDrawIndexed(&g_live.cmd_list, index_count, instance_count, first_index, vertex_offset, first_instance);
-  falcom_wrv::backend::OnDrawIndexed(&g_live.cmd_list, index_count, instance_count, first_index, vertex_offset,
-                                     first_instance);
+  falcom_capture::OnDrawIndexed(&g_live.cmd_list, index_count, instance_count, first_index, vertex_offset, first_instance);
   renodx::utils::command_action::CommandContext<renodx::utils::command_action::DrawIndexedArguments> ctx = {};
   ctx.cmd_list = &g_live.cmd_list;
   ctx.arguments = {

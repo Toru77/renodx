@@ -89,8 +89,8 @@ inline constexpr size_t kMaxCapturedEpochEntries = 8192u;
 inline constexpr size_t kMaxFoliagePairEntries = 8192u;
 // M3.22 reflection probe fill: fixed per-frame triangle and indirect caps (the probe has no Custom tier to tune them) and
 // the frame cap that ends a fill the capture can never make quiet.
-inline constexpr uint64_t kProbeTrianglesPerFrame = 100000u;
-inline constexpr uint32_t kProbeIndirectPerFrame = 16u;
+inline constexpr uint64_t kProbeTrianglesPerFrame = 65000u;
+inline constexpr uint32_t kProbeIndirectPerFrame = 8u;
 inline constexpr uint64_t kProbeFillMaxFrames = 90u;
 inline constexpr uint64_t kRemoteProbeFillMaxFrames = 6u;
 // M3.24a: a 1024-texel probe face has 11 mip levels, so the per-level colour views are sized for the largest probe.
@@ -532,6 +532,7 @@ struct WrvBackendState {
   std::array<bool, 4> extra_probe_valid = {};
   std::array<uint64_t, 4> extra_probe_frame = {};
   bool probe_fill_is_remote = false;
+  bool probe_fill_cache_started = false;
   uint32_t probe_fill_remote_slot = 0u;
   std::array<float, 3> probe_remote_pending_centre = {};
   bool probe_remote_pending = false;
@@ -1385,6 +1386,7 @@ inline void ReleaseReflectionProbe(WrvBackendState& state) {
   state.extra_probe_valid = {};
   state.extra_probe_frame = {};
   state.probe_fill_is_remote = false;
+  state.probe_fill_cache_started = false;
   state.probe_fill_remote_slot = 0u;
   state.probe_remote_pending_centre = {};
   state.probe_remote_pending = false;
@@ -3184,6 +3186,7 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
       state.probe_front_valid = false;
       state.probe_fill_active = false;
       state.probe_fill_is_remote = false;
+      state.probe_fill_cache_started = false;
       state.probe_fill_remote_slot = 0u;
       state.extra_probe_centres = {};
       state.extra_probe_valid = {};
@@ -3372,11 +3375,11 @@ inline uint64_t ComputeStaticKey(ID3D11DeviceContext* context, const internal::D
   key = falcom_extended_shadows::MixKey64(key, (static_cast<uint64_t>(ia.index_offset) << 32u)
                                                 | static_cast<uint32_t>(call.indexed ? 1u : 0u));
   key = falcom_extended_shadows::MixKey64(key, (static_cast<uint64_t>(call.first) << 32u) | call.count);
-  key = falcom_extended_shadows::MixKey64(
-      key, (static_cast<uint64_t>(call.vertex_offset) << 32u) | call.instance_count);
-  key = falcom_extended_shadows::MixKey64(key, call.first_instance);
 
   if (include_cb1) {
+    key = falcom_extended_shadows::MixKey64(
+        key, (static_cast<uint64_t>(call.vertex_offset) << 32u) | call.instance_count);
+    key = falcom_extended_shadows::MixKey64(key, call.first_instance);
     // b1 instance constants are part of the draw identity, exactly like ComputeStaticDirectBaseKey.
     ID3D11Buffer* cb1 = nullptr;
     UINT cb1_first = 0u;
@@ -6679,6 +6682,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         state.probe_back_generation = state.probe_generation;
         state.probe_fill_active = true;
         state.probe_fill_is_remote = is_remote;
+        state.probe_fill_cache_started = false;
         state.probe_fill_remote_slot = is_remote ? remote_slot : 0u;
         state.probe_fill_start_frame = state.frame_index;
         state.probe_target = 1u;
@@ -6742,16 +6746,28 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         }
       };
 
-      // A fill is done once a whole frame of it captured nothing new and deferred nothing, or once it ran the frame cap: a
-      // key that changes every frame (constant-buffer or indirect argument offsets) would otherwise keep it running.
+      // Snapshot previous-frame counters before the reset below so fill completion and static_cache gating both read
+      // the frame that just ran.
+      const uint32_t prev_deferred = state.probe_frame_deferred;
+      const uint32_t prev_cap_camera = state.probe_frame_cap_camera;
+      const uint32_t prev_static_replays = state.probe_frame_static_cache_replays;
+      const uint64_t prev_raw_tris = state.probe_frame_raw_tris;
+
+      // A fill is done once a whole frame of it captured nothing new and deferred nothing, once all camera draws,
+      // deferred draws, and static_cache replays are finished, or once it ran the frame cap: a key that changes every
+      // frame (constant-buffer or indirect argument offsets) would otherwise keep it running.
       if (state.probe_fill_active) {
         const uint64_t fill_frames = state.frame_index >= state.probe_fill_start_frame
             ? state.frame_index - state.probe_fill_start_frame
             : 0u;
         const bool quiet = state.probe_frame_captures == 0u && state.probe_frame_deferred == 0u;
+        const bool cache_ready_to_finish =
+            !falcom_capture::CurrentFrameDemand().need_static_cache || state.probe_fill_cache_started;
+        const bool live_and_cache_done = fill_frames >= 2u && prev_deferred == 0u && prev_cap_camera == 0u
+                                         && prev_static_replays == 0u && cache_ready_to_finish;
         const uint64_t max_fill_frames =
             (state.probe_fill_is_remote ? kRemoteProbeFillMaxFrames : kProbeFillMaxFrames);
-        if ((fill_frames >= 1u && quiet) || fill_frames >= max_fill_frames) {
+        if ((fill_frames >= 1u && quiet) || live_and_cache_done || fill_frames >= max_fill_frames) {
           // Carry over only screen-lit refined texels (alpha > 0.65) onto the fresh direct-lit back probe before
           // rebuilding mips and copying slices into the multi-probe array.
           if (state.probe_colour_tex[1] != nullptr) {
@@ -6787,6 +6803,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
               state.extra_probe_frame[remote_slot - 1u] = state.frame_index;
             }
             state.probe_fill_is_remote = false;
+            state.probe_fill_cache_started = false;
             state.probe_fill_remote_slot = 0u;
             state.probe_fill_active = false;
             state.probe_target = 0u;
@@ -6834,6 +6851,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
             state.probe_front_generation = state.probe_back_generation;
             state.probe_front_valid = true;
             state.probe_fill_active = false;
+            state.probe_fill_cache_started = false;
             state.probe_front_mips_dirty = false;
             state.probe_target = 0u;
             state.probe_swaps += 1u;
@@ -6911,19 +6929,25 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         }
       }
       // Static mesh cache replay for an active probe fill (primary or remote): populates frustum-culled static
-      // geometry into the capture back buffer probe_tex[1].
+      // geometry into the capture back buffer probe_tex[1]. Wait until Frame 1+ with no deferred live draws and light
+      // raw triangle volume so cached replays never stack on top of a heavy live capture frame.
+      const uint64_t fill_frames_post = (state.frame_index >= state.probe_fill_start_frame)
+          ? (state.frame_index - state.probe_fill_start_frame)
+          : 0u;
       if (state.probe_fill_active && falcom_capture::CurrentFrameDemand().need_static_cache
+          && fill_frames_post >= 1u && prev_deferred == 0u && prev_raw_tris < 35000u
           && state.static_cache_last_probe_replay_frame != state.frame_index
           && state.probe_colour_rtv[1] != nullptr && state.probe_dsv[1] != nullptr
           && state.probe_depth_state != nullptr && state.probe_blend_state != nullptr
           && state.probe_ps != nullptr && state.probe_cb != nullptr) {
+        state.probe_fill_cache_started = true;
         state.static_cache_last_probe_replay_frame = state.frame_index;
         upload_constants();
         SavedReplayIaVsState saved_ia_vs;
         saved_ia_vs.Save(context);
         PassBegin(context, profiler::WrvGpuRow::REFL_PROBE_CACHE_REPLAY);
         static_cache::ReplayForProbe(
-            context, state.probe_back_generation, 24u, 150000u,
+            context, state.probe_back_generation, 10u, 60000u,
             [&](const static_cache::StaticMeshEntry& entry) {
               state.probe_frame_static_cache_replays += 1u;
               ID3D11GeometryShader* probe_gs = state.probe_camera_gs;
