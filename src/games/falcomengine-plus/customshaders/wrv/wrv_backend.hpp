@@ -68,9 +68,9 @@ namespace backend {
 inline constexpr uint32_t kSteadyReissuesPerFrame = 16u;
 inline constexpr uint32_t kSteadyIndirectReissuesPerFrame = 8u;
 inline constexpr uint64_t kSteadyReissueTrianglesPerFrame = 100000u;
-inline constexpr uint32_t kBurstReissuesPerFrame = 32u;
+inline constexpr uint32_t kBurstReissuesPerFrame = 16u;
 inline constexpr uint32_t kBurstIndirectReissuesPerFrame = 16u;
-inline constexpr uint64_t kBurstReissueTrianglesPerFrame = 200000u;
+inline constexpr uint64_t kBurstReissueTrianglesPerFrame = 100000u;
 // Upper bound on a wave that still has queued work. A key bakes in constant-buffer and indirect argument offsets, so some
 // draws can miss on every frame and never let a clean frame end the wave; without this bound the epoch would stall and
 // newly exposed bands would never be recaptured while the camera moves.
@@ -84,10 +84,10 @@ inline constexpr size_t kMaxCapturedEpochEntries = 8192u;
 inline constexpr size_t kMaxFoliagePairEntries = 8192u;
 // M3.22 reflection probe fill: fixed per-frame triangle and indirect caps (the probe has no Custom tier to tune them) and
 // the frame cap that ends a fill the capture can never make quiet.
-inline constexpr uint64_t kProbeTrianglesPerFrame = 1000000u;
-inline constexpr uint32_t kProbeIndirectPerFrame = 128u;
+inline constexpr uint64_t kProbeTrianglesPerFrame = 120000u;
+inline constexpr uint32_t kProbeIndirectPerFrame = 16u;
 inline constexpr uint64_t kProbeFillMaxFrames = 90u;
-inline constexpr uint64_t kRemoteProbeFillMaxFrames = 6u;
+inline constexpr uint64_t kRemoteProbeFillMaxFrames = 14u;
 // M3.24a: a 1024-texel probe face has 11 mip levels, so the per-level colour views are sized for the largest probe.
 inline constexpr uint32_t kProbeColourMipLevels = 11u;
 // M3.24d: how long a probe swap cross-fades in the reflection denoiser (about a quarter second at 60 fps), so every probe
@@ -649,6 +649,7 @@ struct WrvBackendState {
   bool world_foliage_exclusion_valid = false;
   uint32_t frame_reissues = 0u;
   uint32_t frame_indirect_reissues = 0u;
+  uint32_t static_cache_frame_captures = 0u;
   uint32_t frame_oversized_reissues = 0u;
   uint32_t frame_cache_hits = 0u;
   uint32_t frame_shadow_dedup_hits = 0u;
@@ -1686,6 +1687,7 @@ inline void ReleaseAll(WrvBackendState& state) {
   state.refl_temporal_active = false;
   state.frame_reissues = 0u;
   state.frame_indirect_reissues = 0u;
+  state.static_cache_frame_captures = 0u;
   state.frame_oversized_reissues = 0u;
   state.frame_cache_hits = 0u;
   state.frame_shadow_dedup_hits = 0u;
@@ -6292,8 +6294,10 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   const auto captured = state.probe_captured_generation.find(key);
   if (captured != state.probe_captured_generation.end() && captured->second == target_generation) return;
 
-  const uint32_t draw_cap = static_cast<uint32_t>(std::clamp(std::lround(
-      std::isfinite(g_refl_probe_budget) ? g_refl_probe_budget : 128.f), 8L, 512L));
+  const uint32_t draw_cap = std::min(
+      static_cast<uint32_t>(std::clamp(std::lround(
+          std::isfinite(g_refl_probe_budget) ? g_refl_probe_budget : 16.f), 8L, 512L)),
+      16u);
   const uint64_t triangles = StaticDrawTriangles(context, call);
   if (state.probe_frame_captures >= draw_cap) {
     state.probe_frame_deferred += 1u;
@@ -6733,7 +6737,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         SavedReplayIaVsState saved_ia_vs;
         saved_ia_vs.Save(context);
         static_cache::ReplayForProbe(
-            context, state.probe_back_generation, 64u, 300000u,
+            context, state.probe_back_generation, 12u, 80000u,
             [&](const static_cache::StaticMeshEntry& entry) {
               ID3D11GeometryShader* probe_gs = state.probe_camera_gs;
               if (entry.from_shadow) {
@@ -6774,6 +6778,10 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
                   .size = state.probe_resolution,
               };
               ReplayStaticDraw(context, replay_call, entry.from_shadow, entry.shadow_cb_slot, scene_cb, probe_draw);
+              const uint64_t replay_tris =
+                  static_cast<uint64_t>(entry.count / 3u) * std::max<uint64_t>(entry.instance_count, 1u);
+              state.probe_frame_captures += 1u;
+              state.probe_frame_triangles = std::min(state.probe_frame_triangles + replay_tris, kProbeTrianglesPerFrame);
             });
         saved_ia_vs.Restore(context);
       }
@@ -6877,7 +6885,7 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
   };
   ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, voxelize_draw);
   PassEnd(context, voxelize_row);
-  if (!call.indirect && g_wrv_static_mesh_cache >= 0.5f) {
+  if (!call.indirect && g_wrv_static_mesh_cache >= 0.5f && state.static_cache_frame_captures < 4u) {
     ID3D11Device* cache_device = nullptr;
     context->GetDevice(&cache_device);
     if (cache_device != nullptr) {
@@ -6889,6 +6897,7 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
                                 call.instance_count, call.first, static_cast<int32_t>(call.vertex_offset),
                                 call.first_instance, shadow, vertex.scene_cb_slot, vertex.shadow_cb_slot, max_entries,
                                 state.static_cache_copy_cs, uv_slot, ps_has_tex1);
+      state.static_cache_frame_captures += 1u;
       cache_device->Release();
     }
   }
@@ -7066,11 +7075,12 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
   }
   // Targeted remote probe placement: every 15 frames accumulate missed/occluded distant reflective pixels into a
   // 16-byte raw buffer and read back the previous staging slot with DO_NOT_WAIT (zero GPU stall).
+  const uint32_t ridx = (state.probe_extra_slots >= 1u ? (state.probe_extra_slots - 1u) : 0u);
+  const uint64_t remote_interval = (state.extra_probe_valid[ridx] ? 15u : 2u);
   if (is_glass && g_wrv_multi_probe_remote >= 0.5f && state.probe_extra_slots >= 1u
       && state.probe_remote_target_cs != nullptr && state.probe_remote_accum != nullptr
       && state.probe_remote_accum_uav != nullptr && state.probe_cb != nullptr
-      && state.frame_index >= state.probe_remote_last_dispatch_frame + 15u) {
-    const uint32_t ridx = state.probe_extra_slots - 1u;
+      && state.frame_index >= state.probe_remote_last_dispatch_frame + remote_interval) {
     bool remote_locked = false;
     if (state.extra_probe_valid[ridx] && state.probe_remote_anchor_valid) {
       const float cx = state.probe_front_centre[0] - state.probe_remote_anchor_cam[0];
@@ -7079,7 +7089,7 @@ inline void RunForwardReplayPipeline(ID3D11DeviceContext* context, bool is_glass
       const float rx = state.extra_probe_centres[ridx][0] - state.probe_front_centre[0];
       const float ry = state.extra_probe_centres[ridx][1] - state.probe_front_centre[1];
       const float rz = state.extra_probe_centres[ridx][2] - state.probe_front_centre[2];
-      const bool cam_near_anchor = (cx * cx + cy * cy + cz * cz) <= 9.f;      // <= 3 m
+      const bool cam_near_anchor = (cx * cx + cy * cy + cz * cz) <= 36.f;     // <= 6 m
       const bool remote_in_range = (rx * rx + ry * ry + rz * rz) <= 9216.f;   // <= 96 m
       remote_locked = cam_near_anchor && remote_in_range;
     }
@@ -8904,6 +8914,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     state.frame_keys.clear();
     state.frame_reissues = 0u;
     state.frame_indirect_reissues = 0u;
+    state.static_cache_frame_captures = 0u;
     state.frame_oversized_reissues = 0u;
     state.frame_cache_hits = 0u;
     state.frame_shadow_dedup_hits = 0u;
@@ -9260,7 +9271,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   if (capture) {
     CaptureProbeDraw(context, call, ia, vertex, shadow, pixel_known && pixel.has_tex1);
   }
-  if (state.recapture_wave_active && g_wrv_static_mesh_cache >= 0.5f
+  if (state.recapture_wave_active && g_wrv_static_mesh_cache >= 0.5f && state.frame_reissues < 12u
       && state.static_cache_last_voxel_replay_frame != state.frame_index
       && state.dummy_rtv != nullptr && state.albedo_uav != nullptr
       && state.normal_uav != nullptr && state.octant_raw_uav != nullptr) {
@@ -9268,7 +9279,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     SavedReplayIaVsState saved_ia_vs;
     saved_ia_vs.Save(context);
     static_cache::ReplayForVoxel(
-        context, state.capture_wave_epoch, 32u, 150000u,
+        context, state.capture_wave_epoch, 8u, 50000u,
         [&](const static_cache::StaticMeshEntry& entry) {
           ID3D11Buffer* scene_cb = (!entry.from_shadow && entry.scene_cb_slot >= 0
                                     && entry.scene_cb_slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
