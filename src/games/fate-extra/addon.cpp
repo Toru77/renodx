@@ -10,7 +10,9 @@
 #include <atomic>
 
 #include <embed/0xB5740866.h>
+#include <embed/0xCFB19DC1.h>
 #include <embed/0xDC3991AB.h>
+#include <embed/0xFFE9E42C.h>
 
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
@@ -110,7 +112,14 @@ namespace options = fate_extra::options;
 namespace shader_rules = fate_extra::shader_rules;
 
 constexpr uint32_t ARENA_FADE_HASH = 0xB5740866u;
+constexpr uint32_t RADIAL_FADE_HASH = 0xCFB19DC1u;
+constexpr uint32_t MASK_FADE_HASH = 0xFFE9E42Cu;
 std::atomic<bool> hdr10_swapchain{false};
+
+bool ShouldReplaceHdrFade(reshade::api::command_list* /*cmd_list*/) {
+  return hdr10_swapchain.load(std::memory_order_acquire)
+         && (options::hdr_fade_fix != 0.f);
+}
 
 #ifndef FATE_EXTRA_TRACY
 void ApplyCpuOptimizations(float value) {
@@ -181,14 +190,9 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     {shader_rules::FINAL_ENCODE_HASH,
      {.crc32 = shader_rules::FINAL_ENCODE_HASH, .on_drawn = fate_extra::frame_generation::OnFinalEncodeDrawn}},
     {shader_rules::DEPTH_HASH, {.crc32 = shader_rules::DEPTH_HASH, .code = __0xDC3991AB}},
-    {ARENA_FADE_HASH, {
-        .crc32 = ARENA_FADE_HASH,
-        .code = __0xB5740866,
-        .on_replace = [](reshade::api::command_list* /*cmd_list*/) {
-          return hdr10_swapchain.load(std::memory_order_acquire)
-                 && (options::hdr_fade_fix != 0.f);
-        },
-    }},
+    {ARENA_FADE_HASH, {.crc32 = ARENA_FADE_HASH, .code = __0xB5740866, .on_replace = ShouldReplaceHdrFade}},
+    {RADIAL_FADE_HASH, {.crc32 = RADIAL_FADE_HASH, .code = __0xCFB19DC1, .on_replace = ShouldReplaceHdrFade}},
+    {MASK_FADE_HASH, {.crc32 = MASK_FADE_HASH, .code = __0xFFE9E42C, .on_replace = ShouldReplaceHdrFade}},
 };
 
 renodx::utils::settings::Settings settings = {

@@ -1,4 +1,4 @@
-#include "../../../shaders/color.hlsl"
+#include "./hdr_fade_common.hlsli"
 
 Texture2D<float4> t0 : register(t0);
 Texture2D<float4> t1 : register(t1);
@@ -19,8 +19,6 @@ cbuffer cb1 : register(b1) {
 cbuffer cb2 : register(b2) {
   float4 cb2[7];
 }
-
-static const float FADE_WHITE_NITS = 100.f;
 
 void main(
     linear noperspective float4 v0 : SV_POSITION0,
@@ -77,14 +75,6 @@ void main(
   r0.yzw = r1.xyz * cb2[3].xyz + -r1.xyz;
   r0.xyz = r0.xxx * r0.yzw + r1.xyz;
 
-  if (cb2[6].z <= 0.f) {
-    o0.xyz = max(0.f, r0.xyz);
-  } else {
-    const float3 scene_nits = renodx::color::pq::DecodeSafe(max(r0.xyz, 0.f), 1.f);
-    const float3 fade_bt709 = renodx::color::srgb::DecodeSafe(max(cb2[4].xyz, 0.f));
-    const float3 fade_nits = renodx::color::bt2020::from::BT709(fade_bt709) * FADE_WHITE_NITS;
-    const float3 blended_nits = lerp(scene_nits, fade_nits, saturate(cb2[6].z));
-    o0.xyz = renodx::color::pq::EncodeSafe(blended_nits, 1.f);
-  }
+  o0.xyz = BlendPqWithSdrFade(r0.xyz, cb2[4].xyz, cb2[6].z);
   o0.w = 1.0f;
 }
