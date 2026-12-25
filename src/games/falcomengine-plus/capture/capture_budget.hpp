@@ -54,6 +54,11 @@ inline void EnsureBudgetCurrentFrame() {
 
 }  // namespace internal
 
+inline SharedFrameBudget SnapshotCurrentFrameBudget() {
+  internal::EnsureBudgetCurrentFrame();
+  return internal::g_frame_budget;
+}
+
 inline void AdvanceBudgetFrame() {
   internal::g_budget_frame_epoch.fetch_add(1u, std::memory_order_relaxed);
 }

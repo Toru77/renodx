@@ -1319,6 +1319,62 @@ class FrameReplayer {
     LARGE_INTEGER qpc_freq = {};
     QueryPerformanceFrequency(&qpc_freq);
 
+    // Auto-load live WRV settings captured with the frame dump before applying explicit CLI overrides.
+    {
+      const std::filesystem::path settings_path = std::filesystem::path(opts.frame_dir) / "wrv_settings.txt";
+      std::ifstream settings_file(settings_path);
+      if (settings_file.is_open()) {
+        std::string line;
+        uint32_t loaded_count = 0u;
+        while (std::getline(settings_file, line)) {
+          const size_t eq = line.find('=');
+          if (eq == std::string::npos) continue;
+          const std::string key = Trim(line.substr(0u, eq));
+          const std::string val_str = Trim(line.substr(eq + 1u));
+          if (key.empty() || val_str.empty() || key[0] == '#') continue;
+          char* end_ptr = nullptr;
+          const float val = std::strtof(val_str.c_str(), &end_ptr);
+          if (end_ptr == val_str.c_str() || !std::isfinite(val)) continue;
+          bool applied = true;
+          if (key == "wrv_tier") {
+            falcom_wrv::g_quality = val;
+          } else if (key == "gi_enabled") {
+            falcom_wrv::g_gi_enabled = val;
+          } else if (key == "ao_mode") {
+            falcom_wrv::g_ao_mode = val;
+          } else if (key == "reflections") {
+            falcom_wrv::g_reflections = val;
+          } else if (key == "refl_ssr") {
+            falcom_wrv::g_refl_ssr = val;
+          } else if (key == "refl_probe") {
+            falcom_wrv::g_refl_probe = val;
+          } else if (key == "refl_probe_resolution") {
+            falcom_wrv::g_refl_probe_resolution = val;
+          } else if (key == "refl_probe_budget") {
+            falcom_wrv::g_refl_probe_budget = val;
+          } else if (key == "refl_probe_reanchor") {
+            falcom_wrv::g_refl_probe_reanchor = val;
+          } else if (key == "refl_probe_rotate_angle") {
+            falcom_wrv::g_refl_probe_rotate_angle = val;
+          } else if (key == "refl_probe_refresh_interval") {
+            falcom_wrv::g_refl_probe_refresh_interval = val;
+          } else if (key == "refl_forward") {
+            falcom_wrv::g_refl_forward = val;
+          } else if (key == "wrv_static_mesh_cache") {
+            falcom_wrv::g_wrv_static_mesh_cache = val;
+          } else if (key == "wrv_unculled_instance_capture") {
+            falcom_wrv::g_wrv_unculled_instance_capture = val;
+          } else if (key == "wrv_multi_probe_remote") {
+            falcom_wrv::g_wrv_multi_probe_remote = val;
+          } else {
+            applied = false;
+          }
+          if (applied) loaded_count += 1u;
+        }
+        std::cout << std::format("Auto-loaded {} settings from {}\n", loaded_count, settings_path.string());
+      }
+    }
+
     if (opts.wrv_live_roughness >= 0.0f) {
       falcom_wrv::g_refl_forward_glass_roughness = opts.wrv_live_roughness;
       std::cout << std::format("Override g_refl_forward_glass_roughness = {:.3f}\n", opts.wrv_live_roughness);

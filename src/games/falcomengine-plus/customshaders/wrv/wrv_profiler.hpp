@@ -767,6 +767,16 @@ inline void OnDestroyDevice() {
 }
 
 // The one text builder the profiler's Copy Report and the Debug Log report both use.
+inline double LastGpuRowMs(WrvGpuRow row) {
+  const std::shared_lock lock(internal::g_snapshot_mutex);
+  if (internal::g_window_count == 0u) return 0.0;
+  const uint32_t latest_index =
+      (internal::g_window_next + kMaxWindowFrames - 1u) % kMaxWindowFrames;
+  const auto row_index = static_cast<size_t>(row);
+  if (row_index >= kWrvGpuRowCount) return 0.0;
+  return internal::g_window[latest_index].gpu[row_index];
+}
+
 inline std::string BuildReportText(const char* game) {
   WrvProfilerSnapshot snapshot;
   {

@@ -61,6 +61,7 @@
 #include "./framegen/framegen_report.hpp"  // FG M7: debug report (Copy report)
 #include "./frame_queue.hpp"  // vendor-neutral one-frame queue (DXGI maximum frame latency)
 #include "./capture/capture_draw_observer.hpp"  // Unified D3D11 immediate-context draw observer
+#include "./capture/capture_trace.hpp"  // 5-second unified capture trace recorder
 #include "./extended_shadows_diag.hpp"  // Extended Shadows: M0 diagnostics and M1 cube shadow maps
 #include "./customshaders/wrv/wrv_report.hpp"  // WRV M0: debug log ring, runtime census and Copy report
 #include "./customshaders/wrv/wrv_backend.hpp"  // WRV M1: clipmap, voxelizer, relight, aniso mips, debug view
@@ -9566,9 +9567,77 @@ static void OnKaiHeroUnmapBuffer(reshade::api::device* device, reshade::api::res
 // Defined at the end of the anonymous namespace: syncing feature hook registration needs event callbacks defined below.
 static void SyncFeatureHooks(bool force_disable = false);
 
+static std::string FormatActiveCaptureSettings() {
+  return std::format(
+      "wrv_tier={}\n"
+      "gi_enabled={}\n"
+      "ao_mode={}\n"
+      "reflections={}\n"
+      "refl_ssr={}\n"
+      "refl_probe={}\n"
+      "refl_probe_resolution={}\n"
+      "refl_probe_budget={}\n"
+      "refl_probe_reanchor={}\n"
+      "refl_probe_rotate_angle={}\n"
+      "refl_probe_refresh_interval={}\n"
+      "refl_forward={}\n"
+      "wrv_static_mesh_cache={}\n"
+      "wrv_unculled_instance_capture={}\n"
+      "wrv_multi_probe_remote={}\n"
+      "ext_shadows_enabled={}\n",
+      falcom_wrv::EffectiveTier(),
+      falcom_wrv::g_gi_enabled,
+      falcom_wrv::g_ao_mode,
+      falcom_wrv::g_reflections,
+      falcom_wrv::g_refl_ssr,
+      falcom_wrv::g_refl_probe,
+      falcom_wrv::g_refl_probe_resolution,
+      falcom_wrv::g_refl_probe_budget,
+      falcom_wrv::g_refl_probe_reanchor,
+      falcom_wrv::g_refl_probe_rotate_angle,
+      falcom_wrv::g_refl_probe_refresh_interval,
+      falcom_wrv::g_refl_forward,
+      falcom_wrv::g_wrv_static_mesh_cache,
+      falcom_wrv::g_wrv_unculled_instance_capture,
+      falcom_wrv::g_wrv_multi_probe_remote,
+      falcom_extended_shadows::g_cube_enabled);
+}
+
 static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* sc,
                       const reshade::api::rect*, const reshade::api::rect*,
                       uint32_t, const reshade::api::rect*) {
+  if (falcom_capture::trace::IsActive()) {
+    const falcom_capture::FrameDemand demand = falcom_capture::CurrentFrameDemand();
+    const falcom_capture::SharedFrameBudget budget = falcom_capture::SnapshotCurrentFrameBudget();
+    const auto& render = falcom_wrv::internal::g_render;
+    const auto& wrv = falcom_wrv::backend::g_backend;
+    falcom_capture::trace::OnPresent(falcom_capture::trace::TraceRow{
+        .frame = render.frame,
+        .need_ext_shadows = demand.need_ext_shadows ? 1u : 0u,
+        .ext_static_fill = demand.ext_static_fill_active ? 1u : 0u,
+        .need_voxels = demand.need_voxels ? 1u : 0u,
+        .need_refl_probe = demand.need_refl_probe ? 1u : 0u,
+        .refl_visible = demand.reflective_surface_visible ? 1u : 0u,
+        .need_static_cache = demand.need_static_cache ? 1u : 0u,
+        .need_unculled = demand.AnyNeedsUnculled() ? 1u : 0u,
+        .budget_ext_replays = budget.consumer_static_replays[static_cast<size_t>(falcom_capture::ReplayConsumer::EXT_SHADOWS)],
+        .budget_voxel_replays = budget.consumer_static_replays[static_cast<size_t>(falcom_capture::ReplayConsumer::WRV_VOXEL)],
+        .budget_probe_replays = budget.consumer_static_replays[static_cast<size_t>(falcom_capture::ReplayConsumer::WRV_PROBE)],
+        .budget_unculled_indirect = budget.unculled_indirect_draws,
+        .budget_unculled_instances = budget.unculled_instances,
+        .cam_x = render.camera_pos[0],
+        .cam_y = render.camera_pos[1],
+        .cam_z = render.camera_pos[2],
+        .probe_fill_active = wrv.probe_fill_active ? 1u : 0u,
+        .probe_remote_active = wrv.probe_fill_is_remote ? 1u : 0u,
+        .probe_captures = wrv.probe_frame_captures,
+        .probe_deferred = wrv.probe_frame_deferred,
+        .gpu_probe_capture_ms = falcom_wrv::profiler::LastGpuRowMs(falcom_wrv::profiler::WrvGpuRow::REFL_PROBE_CAPTURE),
+        .gpu_voxelize_shadow_ms = falcom_wrv::profiler::LastGpuRowMs(falcom_wrv::profiler::WrvGpuRow::VOXELIZE_SHADOW),
+        .gpu_voxelize_camera_ms = falcom_wrv::profiler::LastGpuRowMs(falcom_wrv::profiler::WrvGpuRow::VOXELIZE_CAMERA),
+        .gpu_refl_trace_ms = falcom_wrv::profiler::LastGpuRowMs(falcom_wrv::profiler::WrvGpuRow::REFL_TRACE),
+    });
+  }
   falcom_capture::AdvanceBudgetFrame();
   // One queued frame, independent of WRV: the game's own D3D11 swapchain is the only one acted on.
   falcom_frame_queue::Update(sc, g_limit_frame_queue >= 0.5f,
@@ -19935,8 +20004,32 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .on_draw = []() {
         const falcom_wrv::frame_capture::CaptureStatus status = falcom_wrv::frame_capture::GetStatus();
         if (falcom_wrv::frame_capture::IsBusy(status.phase)) ImGui::BeginDisabled();
-        if (ImGui::Button("Dump 1:1 D3D11 Frame")) falcom_wrv::frame_capture::RequestCapture();
+        if (ImGui::Button("Dump 1:1 D3D11 Frame")) {
+          falcom_wrv::frame_capture::SetSettingsDumpCallback(FormatActiveCaptureSettings);
+          falcom_wrv::frame_capture::RequestCapture();
+        }
         if (falcom_wrv::frame_capture::IsBusy(status.phase)) ImGui::EndDisabled();
+        ImGui::SameLine();
+        const falcom_capture::trace::TraceStatus trace_status = falcom_capture::trace::GetStatus();
+        const bool trace_busy = (trace_status.phase == falcom_capture::trace::Phase::Recording);
+        if (trace_busy) ImGui::BeginDisabled();
+        if (ImGui::Button("Record 5s Capture Trace")) {
+          falcom_capture::trace::RequestStart(FormatActiveCaptureSettings());
+        }
+        if (trace_busy) ImGui::EndDisabled();
+        switch (trace_status.phase) {
+          case falcom_capture::trace::Phase::Recording:
+            ImGui::Text("Recording %.1fs / 5.0s (%u frames)", trace_status.elapsed_s, trace_status.frame_count);
+            break;
+          case falcom_capture::trace::Phase::Done:
+            ImGui::Text("Saved: %s (%u frames)", trace_status.filename.c_str(), trace_status.frame_count);
+            break;
+          case falcom_capture::trace::Phase::Failed:
+            ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "Trace failed: %s", trace_status.error.c_str());
+            break;
+          case falcom_capture::trace::Phase::Idle:
+            break;
+        }
         switch (status.phase) {
           case falcom_wrv::frame_capture::Phase::Armed:
             ImGui::TextUnformatted("Armed: waiting for next frame...");

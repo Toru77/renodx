@@ -80,6 +80,16 @@ struct CaptureStatus {
   std::string error = {};
 };
 
+using SettingsDumpFn = std::string (*)();
+
+namespace internal {
+inline SettingsDumpFn g_settings_dump_fn = nullptr;
+}  // namespace internal
+
+inline void SetSettingsDumpCallback(SettingsDumpFn callback) {
+  internal::g_settings_dump_fn = callback;
+}
+
 struct BlobKey {
   uint64_t hash = 0u;
   uint32_t size = 0u;
@@ -1668,6 +1678,14 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
           g_session.dispatch_count, static_cast<uint32_t>(g_session.resources.size()),
           static_cast<uint32_t>(g_session.shaders.size()), static_cast<uint32_t>(g_session.input_layouts.size()),
           static_cast<uint32_t>(g_session.views.size()), g_session.cb_blob_bytes, g_session.dynamic_blob_bytes);
+    }
+  }
+
+  if (internal::g_settings_dump_fn != nullptr) {
+    const std::string settings_text = internal::g_settings_dump_fn();
+    std::ofstream settings_file(g_session.directory / "wrv_settings.txt", std::ios::trunc);
+    if (settings_file.is_open()) {
+      settings_file << settings_text;
     }
   }
 
