@@ -61,7 +61,7 @@ float4 main(WrvProbeOutput input) : SV_Target0
   // shadow-only proxy boxes (e.g. far islands/landmarks) do not create ghost rectangles in open sky.
   if (input.has_uv < 0.5 && distance > 64.0) discard;
 
-  const float2 sample_uv = float2(input.uv.x, 1.0 - input.uv.y);
+  const float2 sample_uv = input.uv;
   const float2 uv_dx = ddx(sample_uv);
   const float2 uv_dy = ddy(sample_uv);
   float3 albedo = float3(0.45, 0.45, 0.45);
