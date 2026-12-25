@@ -1345,6 +1345,19 @@ inline void PublishSnapshot() {
     census.wrv_refl_probe_floor_valid = g_runtime_stats.refl_probe_floor_valid;
     census.wrv_refl_probe_floor_surface_count = g_runtime_stats.refl_probe_floor_surface_count;
     census.wrv_refl_probe_floor_water_count = g_runtime_stats.refl_probe_floor_water_count;
+    census.wrv_static_mesh_cache_entries = g_runtime_stats.static_mesh_cache_entries;
+    census.wrv_static_mesh_cache_hits = g_runtime_stats.static_mesh_cache_hits;
+    census.wrv_static_mesh_cache_replayed_probe = g_runtime_stats.static_mesh_cache_replayed_probe;
+    census.wrv_static_mesh_cache_replayed_voxel = g_runtime_stats.static_mesh_cache_replayed_voxel;
+    census.wrv_static_mesh_cache_vram_mb = g_runtime_stats.static_mesh_cache_vram_mb;
+    census.wrv_instance_cull_detected = g_runtime_stats.instance_cull_detected;
+    census.wrv_instance_cull_dispatches = g_runtime_stats.instance_cull_dispatches;
+    census.wrv_instance_cull_src_instances = g_runtime_stats.instance_cull_src_instances;
+    census.wrv_instance_cull_vram_mb = g_runtime_stats.instance_cull_vram_mb;
+    census.wrv_multi_probe_slots = g_runtime_stats.multi_probe_slots;
+    census.wrv_multi_probe_active_slots = g_runtime_stats.multi_probe_active_slots;
+    census.wrv_multi_probe_remote_active = g_runtime_stats.multi_probe_remote_active;
+    census.wrv_multi_probe_remote_centre = g_runtime_stats.multi_probe_remote_centre;
     census.wrv_forward_mode = g_runtime_stats.forward_mode;
     census.wrv_forward_glass_exports = g_runtime_stats.forward_glass_exports;
     census.wrv_forward_opaque_exports = g_runtime_stats.forward_opaque_exports;
@@ -2023,7 +2036,7 @@ inline void CopyReportToClipboard(const char* game) {
     text += std::format("  probe={} reason={} res={} range={:.1f} centre=({:.2f},{:.2f},{:.2f}) state={} gen={} "
                         "fill_frames={} frame_captures={} frame_deferred={} frame_tris={} total_captures={} swaps={} "
                         "steps={:.0f} thickness={:.2f} colour={} colour_reason={} blur={:.2f} hole_fill={} height={:.2f} "
-                        "floor={} floor_slots={}/{} vram_mb={:.2f}\n",
+                        "floor={} floor_slots={}/{} multi={}/{} remote={} vram_mb={:.2f}\n",
                         census.wrv_refl_probe_active ? "on" : "off", census.wrv_refl_probe_reason.c_str(),
                         census.wrv_refl_probe_resolution, census.wrv_refl_probe_range,
                         census.wrv_refl_probe_centre[0], census.wrv_refl_probe_centre[1],
@@ -2035,7 +2048,18 @@ inline void CopyReportToClipboard(const char* game) {
                         census.wrv_refl_probe_colour ? "on" : "off", census.wrv_refl_probe_colour_reason.c_str(),
                         g_refl_probe_blur, g_refl_probe_hole_fill >= 0.5f ? "on" : "off", g_refl_probe_height,
                         probe_floor, census.wrv_refl_probe_floor_surface_count, census.wrv_refl_probe_floor_water_count,
+                        census.wrv_multi_probe_slots, census.wrv_multi_probe_active_slots,
+                        census.wrv_multi_probe_remote_active ? "on" : "off",
                         static_cast<double>(census.wrv_refl_probe_bytes) / (1024.0 * 1024.0));
+    text += std::format("[wrv_static_cache]\n  on={} entries={} hits={} replayed_probe={} replayed_voxel={} "
+                        "vram_mb={}\n",
+                        g_wrv_static_mesh_cache >= 0.5f ? "on" : "off", census.wrv_static_mesh_cache_entries,
+                        census.wrv_static_mesh_cache_hits, census.wrv_static_mesh_cache_replayed_probe,
+                        census.wrv_static_mesh_cache_replayed_voxel, census.wrv_static_mesh_cache_vram_mb);
+    text += std::format("[wrv_instance_cull]\n  on={} detected={} dispatches={} src_instances={} vram_mb={}\n",
+                        g_wrv_unculled_instance_capture >= 0.5f ? "on" : "off", census.wrv_instance_cull_detected,
+                        census.wrv_instance_cull_dispatches, census.wrv_instance_cull_src_instances,
+                        census.wrv_instance_cull_vram_mb);
     // M3.5: what the DynCube auto-skip leaves out while WRV owns both deferred cube classes, and the consumers that keep
     // the cube chain running.
     text += std::format("  dyncube: skipped for {} / still running for {}\n",

@@ -541,7 +541,55 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
   float3 probe_hit = 0.0;
   float probe_distance = 0.0;
   float probe_lod = 0.0;
+  float3 hit_probe_centre = wrv_probe_front_centre.xyz;
+  uint hit_probe_slice = 0u;
   result.probe_result = WrvTraceProbe(position, normal, reflection_dir, probe_front, probe_hit, probe_distance);
+  if ((result.probe_result == 1u || result.probe_result == 2u) && wrv_probe_multi.x > 0u) {
+    // Multi-probe fallback: when the front probe misses or only gives a thick hit, try the two nearest valid extra probes
+    // and adopt the first exact hit together with the centre and slice that produced it.
+    uint best_slice_0 = 0u;
+    uint best_slice_1 = 0u;
+    float3 best_centre_0 = 0.0;
+    float3 best_centre_1 = 0.0;
+    float best_distance_0 = kWrvSsrFloatMax;
+    float best_distance_1 = kWrvSsrFloatMax;
+    const uint extra_count = min(wrv_probe_multi.x, 4u);
+    [loop]
+    for (uint k = 1u; k <= extra_count; ++k) {
+      const float4 extra = wrv_probe_extra_centres[k - 1u];
+      if (extra.w < 0.5) continue;
+      const float distance = length(position - extra.xyz);
+      if (distance < best_distance_0) {
+        best_distance_1 = best_distance_0;
+        best_centre_1 = best_centre_0;
+        best_slice_1 = best_slice_0;
+        best_distance_0 = distance;
+        best_centre_0 = extra.xyz;
+        best_slice_0 = k * 6u;
+      } else if (distance < best_distance_1) {
+        best_distance_1 = distance;
+        best_centre_1 = extra.xyz;
+        best_slice_1 = k * 6u;
+      }
+    }
+    [loop]
+    for (uint candidate = 0u; candidate < 2u; ++candidate) {
+      const uint candidate_slice = candidate == 0u ? best_slice_0 : best_slice_1;
+      if (candidate_slice == 0u) break;
+      const float3 candidate_centre = candidate == 0u ? best_centre_0 : best_centre_1;
+      float3 candidate_hit = 0.0;
+      float candidate_distance = 0.0;
+      if (WrvTraceProbeAt(position, normal, reflection_dir, probe_front, candidate_centre, candidate_slice,
+                          candidate_hit, candidate_distance) == 3u) {
+        result.probe_result = 3u;
+        probe_hit = candidate_hit;
+        probe_distance = candidate_distance;
+        hit_probe_centre = candidate_centre;
+        hit_probe_slice = candidate_slice;
+        break;
+      }
+    }
+  }
   if (result.probe_result == 3u) {
     // Exact hit: the exact position names the surface, the march distance is the hit distance the denoiser reprojects
     // with, and the colour is the probe's colour at the footprint this surface's roughness spans. That LOD is the same one
@@ -550,7 +598,7 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
     if (probe_colour_on) {
       const float half_angle = tuned_roughness > 0.0 ? WrvReflectionHalfAngle(tuned_roughness) : 0.0;
       const float footprint_texels = 2.0 * tan(half_angle) * probe_distance
-          / max(length(probe_hit - wrv_probe_front_centre.xyz) * wrv_probe_trace.z, 1e-6);
+          / max(length(probe_hit - hit_probe_centre) * wrv_probe_trace.z, 1e-6);
       uint colour_w = 0u;
       uint colour_h = 0u;
       uint colour_faces = 0u;
@@ -562,7 +610,9 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
     result.hit_distance = probe_distance;
     result.hit = 1.0;
     float3 fill = 0.0;
-    if (probe_colour_on && WrvProbeColourFill(probe_hit, probe_colour, sky_sampler, probe_lod, fill)) {
+    if (probe_colour_on
+        && WrvProbeColourFillAt(probe_hit, probe_colour, sky_sampler, probe_lod, hit_probe_centre, hit_probe_slice,
+                                fill)) {
       result.radiance = fill;
       result.occlusion = 1.0;
       result.fill_source = 1u;
@@ -575,8 +625,9 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
     // Thick-hit occlusion nook: sample the probe colour cube along the reflection direction at a coarse mip before
     // falling back to sky (which is near-black indoors). Keep probe_result == 2u so hole-fill still runs cleanly.
     float3 fill = 0.0;
-    const float3 dir_point = wrv_probe_front_centre.xyz + reflection_dir * max(wrv_probe_params.x * 0.5, 1.0);
-    if (WrvProbeColourFill(dir_point, probe_colour, sky_sampler, max(probe_lod, 2.0), fill)) {
+    const float3 dir_point = hit_probe_centre + reflection_dir * max(wrv_probe_params.x * 0.5, 1.0);
+    if (WrvProbeColourFillAt(dir_point, probe_colour, sky_sampler, max(probe_lod, 2.0), hit_probe_centre,
+                             hit_probe_slice, fill)) {
       result.radiance = fill;
       result.occlusion = 1.0;
       result.fill_source = 1u;
@@ -607,8 +658,8 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
   // Mirror SSR ray takes from the scene copy, so the SSR -> probe switch keeps its blur.
   if (result.probe_result == 3u && wrv_probe_trace.w >= 0.5f) {
     float3 probe_value = 0.0;
-    if (WrvProbeColour(probe_hit, probe_front, probe_colour, sky_sampler, probe_lod, probe_value,
-                       result.probe_colour_weight)) {
+    if (WrvProbeColourAt(probe_hit, probe_front, probe_colour, sky_sampler, probe_lod, hit_probe_centre, hit_probe_slice,
+                         probe_value, result.probe_colour_weight)) {
       if (result.probe_colour_weight >= 0.75 || result.cache_weight <= 0.0) {
         result.radiance = probe_value;
       } else {

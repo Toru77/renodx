@@ -18305,6 +18305,7 @@ static void SyncFeatureHooks(bool force_disable) {
         }
         reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
             falcom_wrv::backend::OnDrawOrDispatchIndirect);
+        reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::backend::OnDispatch);
       },
       []() {
         reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
@@ -18315,6 +18316,7 @@ static void SyncFeatureHooks(bool force_disable) {
         }
         reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
             falcom_wrv::backend::OnDrawOrDispatchIndirect);
+        reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::backend::OnDispatch);
       });
   sync_group(
       g_feature_hook_state.opt_timer_hooks, want_opt_timer,
@@ -18514,6 +18516,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   }
   reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_wrv::OnForwardMapBufferRegion);
   reshade::register_event<reshade::addon_event::destroy_resource>(falcom_wrv::OnForwardDestroyResource);
+  reshade::register_event<reshade::addon_event::destroy_resource>(falcom_wrv::backend::OnDestroyResource);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_timeslice::OnPresent);
@@ -20172,6 +20175,88 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .is_visible = [wrv_visible]() {
         return wrv_visible()
             && (falcom_wrv::g_debug_log_enabled >= 0.5f || falcom_wrv::EffectiveTier() != 0u);
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvStaticMeshCache",
+      .binding = &falcom_wrv::g_wrv_static_mesh_cache,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "WRV Static Mesh Cache",
+      .section = "General WRV",
+      .tooltip = "Retains admitted static direct draws so probe fills and voxel capture waves replay frustum-culled "
+                 "world geometry even when off screen.",
+      .labels = {"Off", "On"},
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvStaticMeshCacheMax",
+      .binding = &falcom_wrv::g_wrv_static_mesh_cache_max,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 512.f,
+      .label = "Static Cache Max Meshes",
+      .section = "General WRV",
+      .tooltip = "Maximum number of static direct draws kept in the persistent WRV mesh cache.",
+      .min = 64.f,
+      .max = 2048.f,
+      .format = "%.0f",
+      .is_visible = [wrv_visible]() {
+        return wrv_visible() && falcom_wrv::g_wrv_static_mesh_cache >= 0.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvUnculledInstanceCapture",
+      .binding = &falcom_wrv::g_wrv_unculled_instance_capture,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "WRV Unculled Instance Capture",
+      .section = "General WRV",
+      .tooltip = "Captures the unculled source instance buffer from Falcom's instance-cull compute pass so WRV "
+                 "indirect replays include off-screen instances.",
+      .labels = {"Off", "On"},
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvMultiProbeCount",
+      .binding = &falcom_wrv::g_wrv_multi_probe_count,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 3.f,
+      .label = "WRV Multi-Probe Slots",
+      .section = "General WRV",
+      .tooltip = "Extra reflection probe cubes stored beyond the primary camera-anchored probe (0..4). Changing this "
+                 "rebuilds the probe array.",
+      .min = 0.f,
+      .max = 4.f,
+      .format = "%.0f",
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvMultiProbeSpacing",
+      .binding = &falcom_wrv::g_wrv_multi_probe_spacing,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 10.f,
+      .label = "Multi-Probe History Spacing (m)",
+      .section = "General WRV",
+      .tooltip = "Minimum distance in meters between saved history probe centres.",
+      .min = 4.f,
+      .max = 32.f,
+      .format = "%.0f m",
+      .is_visible = [wrv_visible]() {
+        return wrv_visible() && falcom_wrv::g_wrv_multi_probe_count >= 0.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvMultiProbeRemote",
+      .binding = &falcom_wrv::g_wrv_multi_probe_remote,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "WRV Remote Overhang Probe",
+      .section = "General WRV",
+      .tooltip = "Reserves the last extra multi-probe slot for an asynchronously targeted probe placed at distant "
+                 "missed or occluded reflective pixels.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible]() {
+        return wrv_visible() && falcom_wrv::g_wrv_multi_probe_count >= 1.f;
       },
   });
   {
@@ -22795,6 +22880,7 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::frame_capture::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_wrv::OnForwardMapBufferRegion);
   reshade::unregister_event<reshade::addon_event::destroy_resource>(falcom_wrv::OnForwardDestroyResource);
+  reshade::unregister_event<reshade::addon_event::destroy_resource>(falcom_wrv::backend::OnDestroyResource);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_timeslice::OnPresent);

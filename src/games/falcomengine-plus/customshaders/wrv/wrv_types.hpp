@@ -212,13 +212,16 @@ static_assert(sizeof(WrvReflectionCb) == 256u, "WrvReflectionCb mirrors cbuffer 
 // (M3.23b).
 // Mirrored by wrv_reflection_probe.hlsli and by the runtime GS source string.
 struct alignas(16) WrvProbeCb {
-  float front_centre[4];  // xyz, w = 1 when the front probe is valid
-  float back_centre[4];   // xyz, w = direct-lit probe capture brightness scale [0.25..3.0]
-  float params[4];        // x range (m), y resolution (texels), z target probe (0 front, 1 back), w probe roughness
-                          // blur (mip LOD scale)
-  float trace[4];         // x trace steps, y base thickness (m), z texel angle (radians), w 1 = probe colour on
+  float front_centre[4];      // xyz, w = 1 when the front probe is valid
+  float back_centre[4];       // xyz, w = direct-lit probe capture brightness scale [0.25..3.0]
+  float params[4];            // x range (m), y resolution (texels), z target probe (0 front, 1 back), w probe
+                              // roughness blur (mip LOD scale)
+  float trace[4];             // x trace steps, y base thickness (m), z texel angle (radians), w 1 = probe colour on
+  float extra_centres[4][4];  // xyz centre, w = 1 when that remote probe slot is valid
+  uint32_t multi[4];          // x extra probe count, y slice stride (faces), z reserved remote slot (0 none),
+                              // w flags bit 0 remote enabled, bit 1 remote fill active
 };
-static_assert(sizeof(WrvProbeCb) == 64u, "WrvProbeCb mirrors cbuffer WrvProbe at b9");
+static_assert(sizeof(WrvProbeCb) == 144u, "WrvProbeCb mirrors cbuffer WrvProbe at b9");
 
 // WrvShCb.flags.x bits. Mirrored by wrv_gi_sh_common.hlsli.
 inline constexpr uint32_t kWrvShFlagLumaL1 = 1u << 0u;
@@ -397,6 +400,14 @@ inline float g_refl_probe_hole_fill = 1.f;
 inline float g_refl_probe_height = 1.f;
 inline float g_refl_probe_global_t17 = 0.f;
 inline float g_refl_probe_global_t17_strength = 1.f;
+// WRV Phase-1 upgrades: static mesh cache for probe/voxel replay, unculled src-instance capture for the instance cull
+// pass, and multi-probe slots with an optional targeted remote probe.
+inline float g_wrv_static_mesh_cache = 1.f;
+inline float g_wrv_static_mesh_cache_max = 512.f;
+inline float g_wrv_unculled_instance_capture = 1.f;
+inline float g_wrv_multi_probe_count = 3.f;
+inline float g_wrv_multi_probe_spacing = 10.f;
+inline float g_wrv_multi_probe_remote = 1.f;
 inline float g_char_gi_strength = 0.75f;
 // M2.7c character ambient replace: the estimated probe-ambient share a character colour loses before the bounce is added,
 // so characters only add the world's bounce and match the world around them. Host-resolved, so off means unchanged.
@@ -675,6 +686,12 @@ inline uint32_t WrvReflectionDivisor() {
 inline uint32_t WrvProbeResolution() {
   const int index = static_cast<int>(std::lround(std::isfinite(g_refl_probe_resolution) ? g_refl_probe_resolution : 1.f));
   return 256u << static_cast<uint32_t>(std::clamp(index, 0, 2));
+}
+
+// Multi-probe extra slots: 0..4 remote history slots beyond the front cube.
+inline uint32_t WrvMultiProbeExtraSlots() {
+  const float value = std::isfinite(g_wrv_multi_probe_count) ? g_wrv_multi_probe_count : 0.f;
+  return static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(value)), 0, 4));
 }
 
 enum class WrvReasonCode : uint8_t {
@@ -1117,6 +1134,20 @@ struct WrvRuntimeStats {
   bool refl_probe_floor_valid = false;
   uint32_t refl_probe_floor_surface_count = 0u;
   uint32_t refl_probe_floor_water_count = 0u;
+  // Phase-1 WRV upgrades: static mesh cache, unculled instance capture and multi-probe slots.
+  uint32_t static_mesh_cache_entries = 0u;
+  uint64_t static_mesh_cache_hits = 0u;
+  uint64_t static_mesh_cache_replayed_probe = 0u;
+  uint64_t static_mesh_cache_replayed_voxel = 0u;
+  uint64_t static_mesh_cache_vram_mb = 0u;
+  uint32_t instance_cull_detected = 0u;
+  uint64_t instance_cull_dispatches = 0u;
+  uint32_t instance_cull_src_instances = 0u;
+  uint64_t instance_cull_vram_mb = 0u;
+  uint32_t multi_probe_slots = 0u;
+  uint32_t multi_probe_active_slots = 0u;
+  bool multi_probe_remote_active = false;
+  std::array<float, 3> multi_probe_remote_centre = {};
   // M4.1 forward t17 reflections: resolved mode, per-frame export/trace/replay counters and allocated bytes.
   uint32_t forward_mode = 0u;
   uint32_t forward_glass_exports = 0u;
@@ -1297,6 +1328,20 @@ struct WrvM0Census {
   bool wrv_refl_probe_floor_valid = false;
   uint32_t wrv_refl_probe_floor_surface_count = 0u;
   uint32_t wrv_refl_probe_floor_water_count = 0u;
+  // Phase-1 WRV upgrades, published once per present.
+  uint32_t wrv_static_mesh_cache_entries = 0u;
+  uint64_t wrv_static_mesh_cache_hits = 0u;
+  uint64_t wrv_static_mesh_cache_replayed_probe = 0u;
+  uint64_t wrv_static_mesh_cache_replayed_voxel = 0u;
+  uint64_t wrv_static_mesh_cache_vram_mb = 0u;
+  uint32_t wrv_instance_cull_detected = 0u;
+  uint64_t wrv_instance_cull_dispatches = 0u;
+  uint32_t wrv_instance_cull_src_instances = 0u;
+  uint64_t wrv_instance_cull_vram_mb = 0u;
+  uint32_t wrv_multi_probe_slots = 0u;
+  uint32_t wrv_multi_probe_active_slots = 0u;
+  bool wrv_multi_probe_remote_active = false;
+  std::array<float, 3> wrv_multi_probe_remote_centre = {};
   // M4.1 forward t17 reflections, published once per present.
   uint32_t wrv_forward_mode = 0u;
   uint32_t wrv_forward_glass_exports = 0u;
