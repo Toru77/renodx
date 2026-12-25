@@ -58,6 +58,8 @@ struct WrvProbeCb {
   float back_centre[4];
   float params[4];
   float trace[4];
+  float extra_centres[4][4];
+  uint32_t multi[4];
 };
 
 struct WrvClipmapCb {
@@ -251,6 +253,7 @@ struct CliOptions {
   fs::path out_dir;
   fs::path wrv_shaders_dir;
   bool wrv_forward_glass = false;
+  bool wrv_remote_probe = false;
   bool keep_billboard = false;
   bool list_passes = false;
   bool has_dump_draw = false;
@@ -391,6 +394,7 @@ void PrintUsage() {
       << "  --out <dir>          Output directory for replayed PNGs\n"
       << "  --wrv-shaders <dir>  Run WRV probe capture, colour, mips, and water trace from <dir>\n"
       << "  --wrv-forward-glass  Replay WRV forward glass trace/filter (auto-enabled with --wrv-shaders)\n"
+      << "  --wrv-remote-probe   Compute remote probe target, capture 2nd cube, and re-run multi-probe trace\n"
       << "  --keep-billboard     Include distant billboard PS (0x82E510D8) during WRV probe capture\n"
       << "  --list-passes        Print RenderDoc-style pass summary table\n"
       << "  --dump-draw <index>  Save bound RTV0 of draw <index> to draw_<index>_rtv0.png\n"
@@ -408,6 +412,8 @@ bool ParseCli(int argc, char** argv, CliOptions* out) {
       out->list_passes = true;
     } else if (arg == "--wrv-forward-glass") {
       out->wrv_forward_glass = true;
+    } else if (arg == "--wrv-remote-probe") {
+      out->wrv_remote_probe = true;
     } else if (arg == "--keep-billboard") {
       out->keep_billboard = true;
     } else if (arg == "--frame" && i + 1 < argc) {
@@ -942,6 +948,7 @@ class FrameReplayer {
     fs::create_directories(opts.out_dir);
     if (!opts.wrv_shaders_dir.empty()) {
       wrv_forward_glass_enabled_ = true;
+      wrv_remote_probe_enabled_ = opts.wrv_remote_probe;
       if (!InitWrv(opts.wrv_shaders_dir)) {
         return false;
       }
@@ -2344,7 +2351,7 @@ class FrameReplayer {
     if (manifest_.backbuffer_res_id != kInvalidId) {
       auto it = resources_.find(static_cast<uint32_t>(manifest_.backbuffer_res_id));
       if (it != resources_.end() && it->second.tex2d) {
-        const fs::path out_png = opts.out_dir / "replayed_frame.png";
+        const fs::path out_png = opts.out_dir / (opts.wrv_remote_probe ? "remote_replayed_frame.png" : "replayed_frame.png");
         const DXGI_FORMAT override_fmt = (manifest_.swapchain_fmt != 0u)
                                              ? static_cast<DXGI_FORMAT>(manifest_.swapchain_fmt)
                                              : DXGI_FORMAT_UNKNOWN;
@@ -2627,6 +2634,71 @@ class FrameReplayer {
       if (FAILED(device_->CreateDepthStencilState(&gds, &wrv_glass_ds_le_))) return false;
     }
 
+    if (wrv_remote_probe_enabled_) {
+      ComPtr<ID3DBlob> remote_target_blob;
+      if (!CompileHlslFile(shader_dir / "wrv_probe_remote_target.cs_5_0.hlsl", "main", "cs_5_0",
+                           &remote_target_blob)) {
+        return false;
+      }
+      if (FAILED(device_->CreateComputeShader(remote_target_blob->GetBufferPointer(),
+                                              remote_target_blob->GetBufferSize(), nullptr,
+                                              &wrv_remote_target_cs_))) {
+        std::cerr << "Failed to create wrv_probe_remote_target compute shader.\n";
+        return false;
+      }
+
+      // Remote 6-face probe textures.
+      if (FAILED(device_->CreateTexture2D(&depth_u32_desc, nullptr, &remote_probe_depth_u32_)) ||
+          FAILED(device_->CreateShaderResourceView(remote_probe_depth_u32_.Get(), nullptr, &remote_probe_depth_u32_srv_)) ||
+          FAILED(device_->CreateUnorderedAccessView(remote_probe_depth_u32_.Get(), nullptr, &remote_probe_depth_u32_uav_)) ||
+          FAILED(device_->CreateTexture2D(&col_desc, nullptr, &remote_probe_colour_)) ||
+          FAILED(device_->CreateShaderResourceView(remote_probe_colour_.Get(), nullptr, &remote_probe_colour_srv_)) ||
+          FAILED(device_->CreateRenderTargetView(remote_probe_colour_.Get(), &col_rtv_desc, &remote_probe_colour_rtv_)) ||
+          FAILED(device_->CreateTexture2D(&dsv_tex_desc, nullptr, &remote_probe_dsv_tex_)) ||
+          FAILED(device_->CreateDepthStencilView(remote_probe_dsv_tex_.Get(), &dsv_desc, &remote_probe_dsv_))) {
+        std::cerr << "Failed to create remote probe textures.\n";
+        return false;
+      }
+      remote_probe_colour_mip_srvs_.resize(kProbeMips);
+      remote_probe_colour_mip_uavs_.resize(kProbeMips);
+      for (uint32_t mip = 0u; mip < kProbeMips; ++mip) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC msrv = {};
+        msrv.Format = col_desc.Format;
+        msrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        msrv.Texture2DArray.MostDetailedMip = mip;
+        msrv.Texture2DArray.MipLevels = 1u;
+        msrv.Texture2DArray.FirstArraySlice = 0u;
+        msrv.Texture2DArray.ArraySize = 6u;
+        if (FAILED(device_->CreateShaderResourceView(remote_probe_colour_.Get(), &msrv, &remote_probe_colour_mip_srvs_[mip]))) {
+          return false;
+        }
+        D3D11_UNORDERED_ACCESS_VIEW_DESC muav = {};
+        muav.Format = col_desc.Format;
+        muav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY;
+        muav.Texture2DArray.MipSlice = mip;
+        muav.Texture2DArray.FirstArraySlice = 0u;
+        muav.Texture2DArray.ArraySize = 6u;
+        if (FAILED(device_->CreateUnorderedAccessView(remote_probe_colour_.Get(), &muav, &remote_probe_colour_mip_uavs_[mip]))) {
+          return false;
+        }
+      }
+
+      // 12-slice multi-probe arrays (slices 0..5 = front, slices 6..11 = remote).
+      D3D11_TEXTURE2D_DESC md_desc = depth_u32_desc;
+      md_desc.ArraySize = 12u;
+      md_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      D3D11_TEXTURE2D_DESC mc_desc = col_desc;
+      mc_desc.ArraySize = 12u;
+      mc_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      if (FAILED(device_->CreateTexture2D(&md_desc, nullptr, &multi_probe_depth_)) ||
+          FAILED(device_->CreateShaderResourceView(multi_probe_depth_.Get(), nullptr, &multi_probe_depth_srv_)) ||
+          FAILED(device_->CreateTexture2D(&mc_desc, nullptr, &multi_probe_colour_)) ||
+          FAILED(device_->CreateShaderResourceView(multi_probe_colour_.Get(), nullptr, &multi_probe_colour_srv_))) {
+        std::cerr << "Failed to create 12-slice multi-probe textures.\n";
+        return false;
+      }
+    }
+
     wrv_shaders_dir_ = shader_dir;
     wrv_enabled_ = true;
     std::cout << "Initialized WRV replay pipeline from " << shader_dir.string() << "\n";
@@ -2852,6 +2924,9 @@ class FrameReplayer {
     context_->GSSetShader(nullptr, nullptr, 0u);
     UnbindRenderTargets();
     ++wrv_probe_draws_;
+    if (wrv_remote_probe_enabled_) {
+      wrv_probe_draw_cmds_.push_back(cmd);
+    }
   }
 
   ID3D11ShaderResourceView* FindSrvByFormat(const int32_t (&srvs)[kMaxSrvs], bool want_depth, bool want_uint) const {
@@ -4212,14 +4287,49 @@ void main(uint2 trace_p : SV_DispatchThreadID)
 
     float3 dbg_hit = 0.0;
     float dbg_dist = 0.0;
-    const uint dbg_res = WrvTraceProbe(position, normal, reflection_dir, g_probe_front, dbg_hit, dbg_dist);
+    float3 dbg_centre = wrv_probe_front_centre.xyz;
+    uint dbg_res = WrvTraceProbe(position, normal, reflection_dir, g_probe_front, dbg_hit, dbg_dist);
+    uint hit_probe_id = (dbg_res == 3u) ? 0u : 0xFFu;
+    if ((dbg_res == 1u || dbg_res == 2u) && wrv_probe_multi.x > 0u)
+    {
+      const uint extra_count = min(wrv_probe_multi.x, 4u);
+      float best_d0 = 1e30;
+      uint best_s0 = 0u;
+      float3 best_c0 = 0.0;
+      for (uint k = 1u; k <= extra_count; ++k)
+      {
+        const float4 extra = wrv_probe_extra_centres[k - 1u];
+        if (extra.w < 0.5) continue;
+        const float d = length(position - extra.xyz);
+        if (d < best_d0)
+        {
+          best_d0 = d;
+          best_c0 = extra.xyz;
+          best_s0 = k * 6u;
+        }
+      }
+      if (best_s0 != 0u)
+      {
+        float3 ch = 0.0;
+        float cd = 0.0;
+        if (WrvTraceProbeAt(position, normal, reflection_dir, g_probe_front, best_c0, best_s0, ch, cd) == 3u)
+        {
+          dbg_res = 3u;
+          dbg_hit = ch;
+          dbg_dist = cd;
+          dbg_centre = best_c0;
+          hit_probe_id = best_s0 / 6u;
+        }
+      }
+    }
+    flags |= (hit_probe_id & 0xFFu) << 8u;
     probe_hit = dbg_hit;
     probe_distance = dbg_dist;
     if (dbg_res == 3u && wrv_probe_trace.w >= 0.5f)
     {
       const float half_angle = roughness > 0.0 ? WrvReflectionHalfAngle(roughness) : 0.0;
       const float footprint_texels = 2.0 * tan(half_angle) * dbg_dist
-          / max(length(dbg_hit - wrv_probe_front_centre.xyz) * wrv_probe_trace.z, 1e-6);
+          / max(length(dbg_hit - dbg_centre) * wrv_probe_trace.z, 1e-6);
       uint colour_w = 0u, colour_h = 0u, colour_faces = 0u, colour_levels = 1u;
       g_probe_colour.GetDimensions(0u, colour_w, colour_h, colour_faces, colour_levels);
       probe_lod = clamp(log2(max(footprint_texels, 1.0)) * max(wrv_probe_params.w, 0.0), 0.0,
@@ -4504,6 +4614,574 @@ void main(uint2 trace_p : SV_DispatchThreadID)
         if (SaveTexture2DPng(device_.Get(), context_.Get(), frr_filt_tex.Get(), 0u, filt_path)) {
           std::cout << "Saved " << filt_path.string() << "\n";
         }
+      }
+    }
+
+    // Remote overhang probe diagnostic (--wrv-remote-probe).
+    if (wrv_remote_probe_enabled_ && wrv_remote_target_cs_) {
+      std::cout << "\n=== WRV REMOTE PROBE ===\n";
+      // Step R1: Run wrv_probe_remote_target.cs_5_0.hlsl to compute exact remote_pos from glass_frr_raw.
+      D3D11_BUFFER_DESC acc_desc = {};
+      acc_desc.ByteWidth = 16u;
+      acc_desc.Usage = D3D11_USAGE_DEFAULT;
+      acc_desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+      acc_desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+      ComPtr<ID3D11Buffer> acc_buf, acc_stage;
+      ComPtr<ID3D11UnorderedAccessView> acc_uav;
+      bool got_remote = false;
+      float remote_pos[3] = {};
+      uint32_t remote_count = 0u;
+      if (SUCCEEDED(device_->CreateBuffer(&acc_desc, nullptr, &acc_buf))) {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC auav = {};
+        auav.Format = DXGI_FORMAT_R32_TYPELESS;
+        auav.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+        auav.Buffer.FirstElement = 0u;
+        auav.Buffer.NumElements = 4u;
+        auav.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+        D3D11_BUFFER_DESC st_desc = {};
+        st_desc.ByteWidth = 16u;
+        st_desc.Usage = D3D11_USAGE_STAGING;
+        st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (SUCCEEDED(device_->CreateUnorderedAccessView(acc_buf.Get(), &auav, &acc_uav)) &&
+            SUCCEEDED(device_->CreateBuffer(&st_desc, nullptr, &acc_stage))) {
+          UploadWrvProbeAndClipmap();
+          const UINT zero_u[4] = {0u, 0u, 0u, 0u};
+          context_->ClearUnorderedAccessViewUint(acc_uav.Get(), zero_u);
+          if (wrv_lighting_cb_scene_.valid && wrv_lighting_cb_scene_.data_size > 0u) {
+            const uint32_t clamped = std::min(wrv_lighting_cb_scene_.data_size, kMaxCbBytes);
+            const uint32_t aligned = (clamped + 15u) & ~15u;
+            if (ID3D11Buffer* cs_b0 = GetOrCreateCbBuffer(static_cast<uint32_t>(ShaderStage::CS), 0u, aligned)) {
+              const uint32_t cap = cb_pool_[static_cast<uint32_t>(ShaderStage::CS)][0u].capacity;
+              std::memset(cb_upload_scratch_.data(), 0, cap);
+              std::memcpy(cb_upload_scratch_.data(), cb_data_.data() + wrv_lighting_cb_scene_.data_offset,
+                          std::min(clamped, cap));
+              context_->UpdateSubresource(cs_b0, 0u, nullptr, cb_upload_scratch_.data(), 0u, 0u);
+              context_->CSSetConstantBuffers(0u, 1u, &cs_b0);
+            }
+          }
+          ID3D11Buffer* rb9 = cb_probe_.Get();
+          context_->CSSetConstantBuffers(9u, 1u, &rb9);
+          context_->CSSetShader(wrv_remote_target_cs_.Get(), nullptr, 0u);
+          ID3D11ShaderResourceView* r_srvs[2] = {lod_srv.Get(), frr_raw_srv.Get()};
+          context_->CSSetShaderResources(0u, 2u, r_srvs);
+          ID3D11UnorderedAccessView* r_uavs[1] = {acc_uav.Get()};
+          context_->CSSetUnorderedAccessViews(0u, 1u, r_uavs, &init0);
+          context_->Dispatch((ww + 63u) / 64u, (wh + 63u) / 64u, 1u);
+          UnbindComputeUavs();
+          UnbindAllSrvs();
+          context_->Flush();
+
+          context_->CopyResource(acc_stage.Get(), acc_buf.Get());
+          D3D11_MAPPED_SUBRESOURCE am = {};
+          if (SUCCEEDED(context_->Map(acc_stage.Get(), 0u, D3D11_MAP_READ, 0u, &am))) {
+            const int32_t* vals = static_cast<const int32_t*>(am.pData);
+            const uint32_t count = static_cast<uint32_t>(vals[3]);
+            remote_count = count;
+            if (count > 0u) {
+              const float denom = static_cast<float>(count) * 16.0f;
+              remote_pos[0] = static_cast<float>(vals[0]) / denom;
+              remote_pos[1] = static_cast<float>(vals[1]) / denom + 1.5f;
+              remote_pos[2] = static_cast<float>(vals[2]) / denom;
+              got_remote = true;
+            }
+            std::cout << std::format(
+                "REMOTE_TARGET: raw_sum=({}, {}, {}) count={}\n",
+                vals[0], vals[1], vals[2], count);
+            context_->Unmap(acc_stage.Get(), 0u);
+          }
+        }
+      }
+
+      if (!got_remote) {
+        std::cout << "REMOTE_TARGET: count == 0; skipping remote probe capture.\n";
+      } else {
+        const float dx = remote_pos[0] - wrv_cam_pos_[0];
+        const float dy = remote_pos[1] - wrv_cam_pos_[1];
+        const float dz = remote_pos[2] - wrv_cam_pos_[2];
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        std::cout << std::format(
+            "REMOTE_TARGET: cam=({:.4f}, {:.4f}, {:.4f}) remote_pos=({:.4f}, {:.4f}, {:.4f}) count={} dist={:.4f}\n",
+            wrv_cam_pos_[0], wrv_cam_pos_[1], wrv_cam_pos_[2],
+            remote_pos[0], remote_pos[1], remote_pos[2], remote_count, dist);
+
+        // Step R2: Re-run the exact same probe capture pass into remote_probe_* centred at remote_pos.
+        const UINT empty_u[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+        const float zero_col[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        context_->ClearUnorderedAccessViewUint(remote_probe_depth_u32_uav_.Get(), empty_u);
+        context_->ClearRenderTargetView(remote_probe_colour_rtv_.Get(), zero_col);
+        context_->ClearDepthStencilView(remote_probe_dsv_.Get(),
+                                        D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0u);
+
+        WrvProbeCb cap_cb = {};
+        cap_cb.front_centre[0] = wrv_cam_pos_[0];
+        cap_cb.front_centre[1] = wrv_cam_pos_[1];
+        cap_cb.front_centre[2] = wrv_cam_pos_[2];
+        cap_cb.front_centre[3] = 1.0f;
+        cap_cb.back_centre[0] = remote_pos[0];
+        cap_cb.back_centre[1] = remote_pos[1];
+        cap_cb.back_centre[2] = remote_pos[2];
+        cap_cb.back_centre[3] = 1.0f;
+        cap_cb.params[0] = kProbeRange;
+        cap_cb.params[1] = static_cast<float>(kProbeRes);
+        cap_cb.params[2] = 1.0f;  // target back (remote)
+        cap_cb.params[3] = 0.0f;
+        cap_cb.trace[0] = 96.0f;
+        cap_cb.trace[1] = 0.25f;
+        cap_cb.trace[2] = (3.14159265358979323846f * 0.5f) / static_cast<float>(kProbeRes);
+        cap_cb.trace[3] = 1.0f;
+        context_->UpdateSubresource(cb_probe_.Get(), 0u, nullptr, &cap_cb, 0u, 0u);
+
+        uint32_t remote_draws = 0u;
+        for (const CmdDraw& pcmd : wrv_probe_draw_cmds_) {
+          UnbindAllSrvs();
+          UnbindComputeUavs();
+          UnbindRenderTargets();
+
+          ID3D11RenderTargetView* rtvs[1] = {remote_probe_colour_rtv_.Get()};
+          ID3D11UnorderedAccessView* uavs[1] = {remote_probe_depth_u32_uav_.Get()};
+          context_->OMSetRenderTargetsAndUnorderedAccessViews(1u, rtvs, remote_probe_dsv_.Get(),
+                                                              1u, 1u, uavs, &init0);
+
+          D3D11_VIEWPORT vp = {};
+          vp.Width = static_cast<float>(kProbeRes);
+          vp.Height = static_cast<float>(kProbeRes);
+          vp.MinDepth = 0.0f;
+          vp.MaxDepth = 1.0f;
+          context_->RSSetViewports(1u, &vp);
+          context_->RSSetScissorRects(0u, nullptr);
+          context_->RSSetState(wrv_rs_.Get());
+          context_->OMSetDepthStencilState(wrv_ds_.Get(), 0u);
+          const float bf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          context_->OMSetBlendState(wrv_bs_.Get(), bf, 0xFFFFFFFFu);
+
+          // Bind IA + VS from the recorded draw command.
+          context_->IASetPrimitiveTopology(static_cast<D3D11_PRIMITIVE_TOPOLOGY>(pcmd.topology));
+          context_->IASetInputLayout(GetOrCreateInputLayout(pcmd.input_layout_id, pcmd.vs_id));
+          if (pcmd.ib_dyn_size > 0u) {
+            ID3D11Buffer* ib = UploadDynamicSlice(&dyn_ib_, D3D11_BIND_INDEX_BUFFER,
+                                                  pcmd.ib_dyn_offset, pcmd.ib_dyn_size);
+            context_->IASetIndexBuffer(ib, static_cast<DXGI_FORMAT>(pcmd.ib_format), 0u);
+          } else if (pcmd.ib_resource_id != kInvalidId) {
+            context_->IASetIndexBuffer(GetBuffer(pcmd.ib_resource_id),
+                                       static_cast<DXGI_FORMAT>(pcmd.ib_format), pcmd.ib_offset);
+          } else {
+            context_->IASetIndexBuffer(nullptr, DXGI_FORMAT_UNKNOWN, 0u);
+          }
+          const uint32_t vb_count = std::min(pcmd.vb_count, kMaxVbs);
+          std::array<ID3D11Buffer*, kMaxVbs> vbs = {};
+          std::array<UINT, kMaxVbs> strides = {};
+          std::array<UINT, kMaxVbs> offsets = {};
+          for (uint32_t i = 0u; i < vb_count; ++i) {
+            const VbBinding& vb = pcmd.vbs[i];
+            strides[i] = vb.stride;
+            if (vb.dyn_size > 0u) {
+              vbs[i] = UploadDynamicSlice(&dyn_vbs_[i], D3D11_BIND_VERTEX_BUFFER, vb.dyn_offset, vb.dyn_size);
+              offsets[i] = 0u;
+            } else {
+              vbs[i] = GetBuffer(vb.resource_id);
+              offsets[i] = vb.offset;
+            }
+          }
+          context_->IASetVertexBuffers(0u, kMaxVbs, vbs.data(), strides.data(), offsets.data());
+
+          auto vs_it = shaders_.find(static_cast<uint32_t>(pcmd.vs_id));
+          context_->VSSetShader((vs_it != shaders_.end()) ? vs_it->second.vs.Get() : nullptr, nullptr, 0u);
+          BindConstantBuffers(ShaderStage::VS, pcmd.vs_cbs);
+          std::array<ID3D11ShaderResourceView*, kMaxSrvs> vs_srvs = {};
+          std::array<ID3D11SamplerState*, kMaxSamplers> vs_samps = {};
+          for (uint32_t i = 0u; i < kMaxSrvs; ++i) vs_srvs[i] = GetSrv(pcmd.vs_srvs[i]);
+          for (uint32_t i = 0u; i < kMaxSamplers; ++i) vs_samps[i] = GetSampler(pcmd.vs_samplers[i]);
+          context_->VSSetShaderResources(0u, kMaxSrvs, vs_srvs.data());
+          context_->VSSetSamplers(0u, kMaxSamplers, vs_samps.data());
+
+          context_->GSSetShader(wrv_gs_.Get(), nullptr, 0u);
+          context_->PSSetShader(wrv_probe_ps_.Get(), nullptr, 0u);
+          ID3D11Buffer* b9_gs = cb_probe_.Get();
+          ID3D11Buffer* b11_ps = cb_clipmap_.Get();
+          context_->GSSetConstantBuffers(9u, 1u, &b9_gs);
+          context_->PSSetConstantBuffers(9u, 1u, &b9_gs);
+          context_->PSSetConstantBuffers(11u, 1u, &b11_ps);
+          const CbBinding& scene_cb = (pcmd.vs_cbs[2].valid && pcmd.vs_cbs[2].data_size >= 384u)
+                                          ? pcmd.vs_cbs[2]
+                                          : wrv_lighting_cb_scene_;
+          if (scene_cb.data_size > 0u && scene_cb.data_offset + scene_cb.data_size <= cb_data_.size()) {
+            const uint32_t clamped = std::min(scene_cb.data_size, kMaxCbBytes);
+            const uint32_t aligned = (clamped + 15u) & ~15u;
+            if (ID3D11Buffer* gs_b2 = GetOrCreateCbBuffer(static_cast<uint32_t>(ShaderStage::GS), 2u, aligned)) {
+              const uint32_t cap = cb_pool_[static_cast<uint32_t>(ShaderStage::GS)][2u].capacity;
+              std::memset(cb_upload_scratch_.data(), 0, cap);
+              std::memcpy(cb_upload_scratch_.data(), cb_data_.data() + scene_cb.data_offset,
+                          std::min(clamped, cap));
+              context_->UpdateSubresource(gs_b2, 0u, nullptr, cb_upload_scratch_.data(), 0u, 0u);
+              context_->GSSetConstantBuffers(2u, 1u, &gs_b2);
+              context_->PSSetConstantBuffers(0u, 1u, &gs_b2);
+            }
+          }
+          ID3D11ShaderResourceView* ps_srvs[kMaxSrvs] = {};
+          ps_srvs[0] = GetSrv(pcmd.ps_srvs[0]);
+          ID3D11SamplerState* ps_s0[1] = {GetSampler(pcmd.ps_samplers[0])};
+          if (!ps_s0[0]) ps_s0[0] = wrv_linear_samp_.Get();
+          context_->PSSetShaderResources(0u, kMaxSrvs, ps_srvs);
+          context_->PSSetSamplers(0u, 1u, ps_s0);
+
+          switch (static_cast<DrawKind>(pcmd.draw_kind)) {
+            case DrawKind::Draw:
+              context_->Draw(pcmd.count, pcmd.first);
+              break;
+            case DrawKind::DrawIndexed:
+              context_->DrawIndexed(pcmd.count, pcmd.first, pcmd.vertex_offset);
+              break;
+            case DrawKind::DrawInstanced:
+              context_->DrawInstanced(pcmd.count, pcmd.instance_count, pcmd.first, pcmd.first_instance);
+              break;
+            case DrawKind::DrawIndexedInstanced:
+              context_->DrawIndexedInstanced(pcmd.count, pcmd.instance_count, pcmd.first,
+                                             pcmd.vertex_offset, pcmd.first_instance);
+              break;
+          }
+          context_->GSSetShader(nullptr, nullptr, 0u);
+          UnbindRenderTargets();
+          ++remote_draws;
+        }
+        std::cout << std::format("Captured {} draws into remote probe at ({:.4f}, {:.4f}, {:.4f}).\n",
+                                 remote_draws, remote_pos[0], remote_pos[1], remote_pos[2]);
+
+        // Step R3: Run wrv_probe_colour.cs_5_0.hlsl + mips on remote probe slices with front_centre = remote_pos.
+        if (scene_copy_srv && wrv_probe_col_cs_ && wrv_probe_mips_cs_) {
+          WrvProbeCb rem_col_cb = cap_cb;
+          rem_col_cb.front_centre[0] = remote_pos[0];
+          rem_col_cb.front_centre[1] = remote_pos[1];
+          rem_col_cb.front_centre[2] = remote_pos[2];
+          rem_col_cb.front_centre[3] = 1.0f;
+          rem_col_cb.params[2] = 0.0f;
+          context_->UpdateSubresource(cb_probe_.Get(), 0u, nullptr, &rem_col_cb, 0u, 0u);
+
+          WrvPassCb col_pass_cb = {};
+          col_pass_cb.pass_flags[1] = wrv_depth_inverted_;
+          col_pass_cb.pass_flags[2] = 1u;  // Sora2nd
+          const float response = 1.0f;
+          std::memcpy(&col_pass_cb.trace_state[2], &response, sizeof(float));
+          col_pass_cb.trace_state[3] = wrv_lighting_mrt0_srv_ ? 1u : 0u;
+          context_->UpdateSubresource(cb_pass_.Get(), 0u, nullptr, &col_pass_cb, 0u, 0u);
+
+          if (wrv_lighting_cb_scene_.valid && wrv_lighting_cb_scene_.data_size > 0u) {
+            const uint32_t clamped = std::min(wrv_lighting_cb_scene_.data_size, kMaxCbBytes);
+            const uint32_t aligned = (clamped + 15u) & ~15u;
+            if (ID3D11Buffer* cs_b0 = GetOrCreateCbBuffer(static_cast<uint32_t>(ShaderStage::CS), 0u, aligned)) {
+              const uint32_t cap = cb_pool_[static_cast<uint32_t>(ShaderStage::CS)][0u].capacity;
+              std::memset(cb_upload_scratch_.data(), 0, cap);
+              std::memcpy(cb_upload_scratch_.data(), cb_data_.data() + wrv_lighting_cb_scene_.data_offset,
+                          std::min(clamped, cap));
+              context_->UpdateSubresource(cs_b0, 0u, nullptr, cb_upload_scratch_.data(), 0u, 0u);
+              context_->CSSetConstantBuffers(0u, 1u, &cs_b0);
+            }
+          }
+          ID3D11Buffer* rb9 = cb_probe_.Get();
+          ID3D11Buffer* rb12 = cb_pass_.Get();
+          context_->CSSetConstantBuffers(9u, 1u, &rb9);
+          context_->CSSetConstantBuffers(12u, 1u, &rb12);
+          context_->CSSetShader(wrv_probe_col_cs_.Get(), nullptr, 0u);
+          ID3D11ShaderResourceView* rcol_srvs[4] = {scene_copy_srv.Get(), wrv_lighting_depth_srv_,
+                                                  wrv_lighting_mrt0_srv_, remote_probe_depth_u32_srv_.Get()};
+          context_->CSSetShaderResources(0u, 4u, rcol_srvs);
+          ID3D11UnorderedAccessView* ruav0 = remote_probe_colour_mip_uavs_[0].Get();
+          context_->CSSetUnorderedAccessViews(0u, 1u, &ruav0, &init0);
+          ID3D11SamplerState* rs0 = wrv_linear_samp_.Get();
+          context_->CSSetSamplers(0u, 1u, &rs0);
+          context_->Dispatch(kProbeRes / 8u, kProbeRes / 8u, 6u);
+          UnbindComputeUavs();
+          UnbindAllSrvs();
+
+          context_->CSSetShader(wrv_probe_mips_cs_.Get(), nullptr, 0u);
+          for (uint32_t mip = 1u; mip < kProbeMips; ++mip) {
+            const uint32_t mw = std::max(1u, kProbeRes >> mip);
+            ID3D11ShaderResourceView* src = remote_probe_colour_mip_srvs_[mip - 1u].Get();
+            ID3D11UnorderedAccessView* dst = remote_probe_colour_mip_uavs_[mip].Get();
+            context_->CSSetShaderResources(0u, 1u, &src);
+            context_->CSSetUnorderedAccessViews(0u, 1u, &dst, &init0);
+            context_->Dispatch((mw + 7u) / 8u, (mw + 7u) / 8u, 6u);
+            UnbindComputeUavs();
+            UnbindAllSrvs();
+          }
+          std::cout << "Dispatched wrv_probe_colour + mips on remote probe slices.\n";
+        }
+
+        // Step R4: Save remote_probe_panorama.png and remote_probe_colour.png.
+        SaveProbePanoramasEx(out_dir, remote_probe_depth_u32_.Get(), remote_probe_colour_.Get(),
+                             "remote_probe_panorama.png", "remote_probe_colour.png");
+
+        // Step R5: Assemble 12-slice multi-probe arrays (slices 0..5 front, 6..11 remote).
+        for (uint32_t f = 0u; f < 6u; ++f) {
+          context_->CopySubresourceRegion(multi_probe_depth_.Get(), f, 0u, 0u, 0u,
+                                          probe_depth_u32_.Get(), f, nullptr);
+          context_->CopySubresourceRegion(multi_probe_depth_.Get(), 6u + f, 0u, 0u, 0u,
+                                          remote_probe_depth_u32_.Get(), f, nullptr);
+          for (uint32_t mip = 0u; mip < kProbeMips; ++mip) {
+            const UINT src_sub = D3D11CalcSubresource(mip, f, kProbeMips);
+            const UINT dst_front = D3D11CalcSubresource(mip, f, kProbeMips);
+            const UINT dst_remote = D3D11CalcSubresource(mip, 6u + f, kProbeMips);
+            context_->CopySubresourceRegion(multi_probe_colour_.Get(), dst_front, 0u, 0u, 0u,
+                                            probe_colour_.Get(), src_sub, nullptr);
+            context_->CopySubresourceRegion(multi_probe_colour_.Get(), dst_remote, 0u, 0u, 0u,
+                                            remote_probe_colour_.Get(), src_sub, nullptr);
+          }
+        }
+
+        // Step R6: Update b9 with extra_centres[0] = (remote_pos, 1.0), multi = (1, 6, 1, 1).
+        WrvProbeCb multi_cb = {};
+        multi_cb.front_centre[0] = wrv_cam_pos_[0];
+        multi_cb.front_centre[1] = wrv_cam_pos_[1];
+        multi_cb.front_centre[2] = wrv_cam_pos_[2];
+        multi_cb.front_centre[3] = 1.0f;
+        multi_cb.back_centre[0] = remote_pos[0];
+        multi_cb.back_centre[1] = remote_pos[1];
+        multi_cb.back_centre[2] = remote_pos[2];
+        multi_cb.back_centre[3] = 1.0f;
+        multi_cb.params[0] = kProbeRange;
+        multi_cb.params[1] = static_cast<float>(kProbeRes);
+        multi_cb.params[2] = 0.0f;
+        multi_cb.params[3] = 0.0f;
+        multi_cb.trace[0] = 96.0f;
+        multi_cb.trace[1] = 0.25f;
+        multi_cb.trace[2] = (3.14159265358979323846f * 0.5f) / static_cast<float>(kProbeRes);
+        multi_cb.trace[3] = 1.0f;
+        multi_cb.extra_centres[0][0] = remote_pos[0];
+        multi_cb.extra_centres[0][1] = remote_pos[1];
+        multi_cb.extra_centres[0][2] = remote_pos[2];
+        multi_cb.extra_centres[0][3] = 1.0f;
+        multi_cb.multi[0] = 1u;  // extra_probe_count
+        multi_cb.multi[1] = 6u;  // slice_stride
+        multi_cb.multi[2] = 1u;  // remote_slot
+        multi_cb.multi[3] = 1u;  // flags
+        context_->UpdateSubresource(cb_probe_.Get(), 0u, nullptr, &multi_cb, 0u, 0u);
+
+        ID3D11ShaderResourceView* multi_trace_srvs[19] = {};
+        std::memcpy(multi_trace_srvs, trace_srvs, sizeof(multi_trace_srvs));
+        multi_trace_srvs[17] = multi_probe_depth_srv_.Get();
+        multi_trace_srvs[18] = multi_probe_colour_srv_.Get();
+
+        // Step R7: Run wrv_forward_trace + TRACE_DIAG for SSR=1 and SSR=0 (SSR=0 last for output PNGs).
+        for (uint32_t ssr_on : {1u, 0u}) {
+          if (wrv_lighting_cb_scene_.valid && wrv_lighting_cb_scene_.data_size > 0u) {
+            const uint32_t clamped = std::min(wrv_lighting_cb_scene_.data_size, kMaxCbBytes);
+            const uint32_t aligned = (clamped + 15u) & ~15u;
+            if (ID3D11Buffer* cs_b0 = GetOrCreateCbBuffer(static_cast<uint32_t>(ShaderStage::CS), 0u, aligned)) {
+              const uint32_t cap = cb_pool_[static_cast<uint32_t>(ShaderStage::CS)][0u].capacity;
+              std::memset(cb_upload_scratch_.data(), 0, cap);
+              std::memcpy(cb_upload_scratch_.data(), cb_data_.data() + wrv_lighting_cb_scene_.data_offset,
+                          std::min(clamped, cap));
+              context_->UpdateSubresource(cs_b0, 0u, nullptr, cb_upload_scratch_.data(), 0u, 0u);
+              context_->CSSetConstantBuffers(0u, 1u, &cs_b0);
+            }
+          }
+          ID3D11Buffer* b9_m = cb_probe_.Get();
+          ID3D11Buffer* b10_m = cb_refl_.Get();
+          ID3D11Buffer* b11_m = cb_clipmap_.Get();
+          ID3D11Buffer* b12_m = cb_pass_.Get();
+          context_->CSSetConstantBuffers(9u, 1u, &b9_m);
+          context_->CSSetConstantBuffers(10u, 1u, &b10_m);
+          context_->CSSetConstantBuffers(11u, 1u, &b11_m);
+          context_->CSSetConstantBuffers(12u, 1u, &b12_m);
+          context_->CSSetSamplers(0u, 3u, samps);
+
+          WrvPassCb mpass_cb = {};
+          mpass_cb.pass_flags[0] = 0u;
+          mpass_cb.pass_flags[1] = 0u;  // glass
+          mpass_cb.pass_flags[2] = ssr_on;
+          mpass_cb.pass_flags[3] = 0u;  // full-res
+          mpass_cb.ao_params[0] = 1.0f;
+          mpass_cb.ao_params[1] = 0.0f;
+          context_->UpdateSubresource(cb_pass_.Get(), 0u, nullptr, &mpass_cb, 0u, 0u);
+
+          context_->CSSetShader(wrv_glass_trace_cs_.Get(), nullptr, 0u);
+          context_->CSSetShaderResources(0u, 19u, multi_trace_srvs);
+          ID3D11UnorderedAccessView* raw_uav_arr[1] = {frr_raw_uav.Get()};
+          context_->CSSetUnorderedAccessViews(0u, 1u, raw_uav_arr, &init0);
+          context_->Dispatch((ww + 7u) / 8u, (wh + 7u) / 8u, 1u);
+          UnbindComputeUavs();
+          UnbindAllSrvs();
+          context_->Flush();
+          LogFrrStats(std::format("remote_glass_frr_raw[ssr={}]", ssr_on).c_str(), frr_raw_tex.Get(), ww, wh);
+
+          if (trace_diag_cs) {
+            context_->CSSetShader(trace_diag_cs.Get(), nullptr, 0u);
+            context_->CSSetShaderResources(0u, 19u, multi_trace_srvs);
+            ID3D11UnorderedAccessView* diag_uavs[3] = {diag_u_uav.Get(), diag_f0_uav.Get(), diag_f1_uav.Get()};
+            const UINT diag_init[3] = {0u, 0u, 0u};
+            context_->CSSetUnorderedAccessViews(0u, 3u, diag_uavs, diag_init);
+            context_->Dispatch((ww + 7u) / 8u, (wh + 7u) / 8u, 1u);
+            UnbindComputeUavs();
+            UnbindAllSrvs();
+            context_->Flush();
+
+            context_->CopyResource(diag_u_stage.Get(), diag_u_tex.Get());
+            context_->CopyResource(diag_f0_stage.Get(), diag_f0_tex.Get());
+            context_->CopyResource(diag_f1_stage.Get(), diag_f1_tex.Get());
+            D3D11_MAPPED_SUBRESOURCE mu = {}, mf0 = {}, mf1 = {};
+            if (SUCCEEDED(context_->Map(diag_u_stage.Get(), 0u, D3D11_MAP_READ, 0u, &mu)) &&
+                SUCCEEDED(context_->Map(diag_f0_stage.Get(), 0u, D3D11_MAP_READ, 0u, &mf0)) &&
+                SUCCEEDED(context_->Map(diag_f1_stage.Get(), 0u, D3D11_MAP_READ, 0u, &mf1))) {
+              struct Stat {
+                double sum = 0.0;
+                float mn = std::numeric_limits<float>::infinity();
+                float mx = -std::numeric_limits<float>::infinity();
+                uint64_t n = 0u;
+                void Add(float v) {
+                  if (!std::isfinite(v)) return;
+                  sum += v;
+                  if (v < mn) mn = v;
+                  if (v > mx) mx = v;
+                  ++n;
+                }
+              };
+              uint64_t valid_px = 0u;
+              uint64_t ssr_attempted = 0u;
+              uint64_t ssr_reject_hist[10] = {};
+              uint64_t ssr_w_ge99 = 0u, ssr_w_mid = 0u, ssr_w_zero = 0u;
+              uint64_t probe_ran = 0u;
+              uint64_t probe_res_hist[4] = {};
+              uint64_t probe_hole_cnt = 0u;
+              uint64_t hit_probe0 = 0u, hit_probe1 = 0u, hit_probe_other = 0u;
+              uint64_t exact_fill1 = 0u, exact_fill2 = 0u, exact_fill_other = 0u;
+              uint64_t exact_cw_gt0 = 0u, exact_rad_gt0 = 0u, exact_rad_eq0 = 0u;
+              Stat st_pos_y, st_hit_y, st_dist, st_rdir_y, st_ndotv, st_lod;
+              Stat st_p1_hit_y, st_p1_dist;
+
+              for (uint32_t y = 0u; y < wh; ++y) {
+                const uint32_t* ru = reinterpret_cast<const uint32_t*>(
+                    static_cast<const uint8_t*>(mu.pData) + static_cast<size_t>(y) * mu.RowPitch);
+                const float* rf0 = reinterpret_cast<const float*>(
+                    static_cast<const uint8_t*>(mf0.pData) + static_cast<size_t>(y) * mf0.RowPitch);
+                const float* rf1 = reinterpret_cast<const float*>(
+                    static_cast<const uint8_t*>(mf1.pData) + static_cast<size_t>(y) * mf1.RowPitch);
+                for (uint32_t x = 0u; x < ww; ++x) {
+                  const uint32_t flags = ru[x * 4u + 0u];
+                  if ((flags & 1u) == 0u) continue;
+                  ++valid_px;
+                  const uint32_t rej = ru[x * 4u + 1u];
+                  const uint32_t pres = ru[x * 4u + 2u];
+                  const uint32_t fsrc = ru[x * 4u + 3u];
+                  const uint32_t hit_pid = (flags >> 8u) & 0xFFu;
+                  const float sw = rf0[x * 4u + 0u];
+                  const float pos_y = rf0[x * 4u + 1u];
+                  const float hit_y = rf0[x * 4u + 2u];
+                  const float dist = rf0[x * 4u + 3u];
+                  const float rdir_y = rf1[x * 4u + 0u];
+                  const float ndotv = rf1[x * 4u + 1u];
+                  const float plod = rf1[x * 4u + 2u];
+
+                  if ((flags & 2u) != 0u) {
+                    ++ssr_attempted;
+                    if (rej < 10u) ++ssr_reject_hist[rej];
+                  }
+                  if (sw >= 0.99f) ++ssr_w_ge99;
+                  else if (sw > 0.0f) ++ssr_w_mid;
+                  else ++ssr_w_zero;
+
+                  if ((flags & 8u) != 0u) {
+                    ++probe_ran;
+                    if (pres < 4u) ++probe_res_hist[pres];
+                    if ((flags & 64u) != 0u) ++probe_hole_cnt;
+                    if (pres == 3u) {
+                      if (hit_pid == 0u) ++hit_probe0;
+                      else if (hit_pid == 1u) {
+                        ++hit_probe1;
+                        st_p1_hit_y.Add(hit_y);
+                        st_p1_dist.Add(dist);
+                      } else {
+                        ++hit_probe_other;
+                      }
+                      if (fsrc == 1u) ++exact_fill1;
+                      else if (fsrc == 2u) ++exact_fill2;
+                      else ++exact_fill_other;
+                      if ((flags & 16u) != 0u) ++exact_cw_gt0;
+                      if ((flags & 32u) != 0u) ++exact_rad_gt0;
+                      else ++exact_rad_eq0;
+                    }
+                    st_pos_y.Add(pos_y);
+                    st_hit_y.Add(hit_y);
+                    st_dist.Add(dist);
+                    st_rdir_y.Add(rdir_y);
+                    st_ndotv.Add(ndotv);
+                    st_lod.Add(plod);
+                  }
+                }
+              }
+              context_->Unmap(diag_u_stage.Get(), 0u);
+              context_->Unmap(diag_f0_stage.Get(), 0u);
+              context_->Unmap(diag_f1_stage.Get(), 0u);
+
+              const auto pct = [&](uint64_t v, uint64_t denom) {
+                return denom > 0u ? (100.0 * static_cast<double>(v) / static_cast<double>(denom)) : 0.0;
+              };
+              std::cout << std::format("\n=== TRACE_DIAG [MULTI-PROBE ssr={}] valid_floor_pixels={} ===\n",
+                                       ssr_on, valid_px);
+              std::cout << std::format("  SSR attempted: {} ({:.2f}%)  weight>=0.99={}  mid={}  zero={}\n",
+                                       ssr_attempted, pct(ssr_attempted, valid_px),
+                                       ssr_w_ge99, ssr_w_mid, ssr_w_zero);
+              std::cout << std::format("  Probe ran: {} ({:.2f}%)  probe_hole={}\n",
+                                       probe_ran, pct(probe_ran, valid_px), probe_hole_cnt);
+              static const char* kProbeNames[4] = {"0=unavailable", "1=miss", "2=thick_hit", "3=exact_hit"};
+              for (uint32_t i = 0u; i < 4u; ++i) {
+                std::cout << std::format("    probe_result {}: {} ({:.2f}%)\n",
+                                         kProbeNames[i], probe_res_hist[i], pct(probe_res_hist[i], probe_ran));
+              }
+              const uint64_t exact_cnt = probe_res_hist[3];
+              std::cout << std::format("  Exact hit probe source (exact_hit={}):\n", exact_cnt);
+              std::cout << std::format("    probe 0 (front/cam): {} ({:.2f}%)\n",
+                                       hit_probe0, pct(hit_probe0, exact_cnt));
+              std::cout << std::format("    probe 1 (remote):    {} ({:.2f}%)\n",
+                                       hit_probe1, pct(hit_probe1, exact_cnt));
+              if (hit_probe_other > 0u) {
+                std::cout << std::format("    probe other:         {} ({:.2f}%)\n",
+                                         hit_probe_other, pct(hit_probe_other, exact_cnt));
+              }
+              std::cout << std::format("    fill_source==1 (colour cube): {} ({:.2f}%)\n",
+                                       exact_fill1, pct(exact_fill1, exact_cnt));
+              std::cout << std::format("    fill_source==2 (miss fallback): {} ({:.2f}%)\n",
+                                       exact_fill2, pct(exact_fill2, exact_cnt));
+              std::cout << std::format("    probe_colour_weight>0: {} ({:.2f}%)  radiance>0: {} ({:.2f}%)  ==0: {}\n",
+                                       exact_cw_gt0, pct(exact_cw_gt0, exact_cnt),
+                                       exact_rad_gt0, pct(exact_rad_gt0, exact_cnt), exact_rad_eq0);
+              auto print_stat = [](const char* name, const Stat& s) {
+                if (s.n == 0u) {
+                  std::cout << std::format("    {}: n=0\n", name);
+                  return;
+                }
+                std::cout << std::format("    {}: mean={:.5f} min={:.5f} max={:.5f} (n={})\n",
+                                         name, s.sum / static_cast<double>(s.n), s.mn, s.mx, s.n);
+              };
+              print_stat("position.y", st_pos_y);
+              print_stat("probe_hit.y", st_hit_y);
+              print_stat("probe_distance", st_dist);
+              print_stat("probe1.probe_hit.y", st_p1_hit_y);
+              print_stat("probe1.probe_distance", st_p1_dist);
+              print_stat("reflection_dir.y", st_rdir_y);
+              print_stat("dot(normal,-view_dir)", st_ndotv);
+              print_stat("probe_lod", st_lod);
+            } else {
+              context_->Unmap(diag_u_stage.Get(), 0u);
+              context_->Unmap(diag_f0_stage.Get(), 0u);
+              context_->Unmap(diag_f1_stage.Get(), 0u);
+            }
+          }
+        }
+
+        // Step R8: Save remote_glass_frr.png (ssr=0) and filter into frr_filt_tex so Step 4 composites remote result.
+        const fs::path rem_frr_path = out_dir / "remote_glass_frr.png";
+        if (SaveTexture2DPng(device_.Get(), context_.Get(), frr_raw_tex.Get(), 0u, rem_frr_path)) {
+          std::cout << "Saved " << rem_frr_path.string() << "\n";
+        }
+        context_->CSSetShader(wrv_glass_filter_cs_.Get(), nullptr, 0u);
+        ID3D11ShaderResourceView* rfilt_srvs[4] = {frr_raw_srv.Get(), lod_srv.Get(),
+                                                  wrv_lighting_depth_srv_, wrv_lighting_mrt0_srv_};
+        context_->CSSetShaderResources(0u, 4u, rfilt_srvs);
+        ID3D11UnorderedAccessView* rfilt_uav_arr[1] = {frr_filt_uav.Get()};
+        context_->CSSetUnorderedAccessViews(0u, 1u, rfilt_uav_arr, &init0);
+        context_->Dispatch((ww + 7u) / 8u, (wh + 7u) / 8u, 1u);
+        UnbindComputeUavs();
+        UnbindAllSrvs();
+        context_->Flush();
       }
     }
 
@@ -4830,6 +5508,12 @@ void main(uint2 trace_p : SV_DispatchThreadID)
   }
 
   void SaveProbePanoramas(const fs::path& out_dir) {
+    SaveProbePanoramasEx(out_dir, probe_depth_u32_.Get(), probe_colour_.Get(),
+                         "probe_panorama_clean.png", "probe_colour_clean.png");
+  }
+
+  void SaveProbePanoramasEx(const fs::path& out_dir, ID3D11Texture2D* depth_tex, ID3D11Texture2D* colour_tex,
+                            const char* depth_name, const char* colour_name) {
     UnbindRenderTargets();
     UnbindAllSrvs();
     UnbindComputeUavs();
@@ -4880,7 +5564,7 @@ void main(uint2 trace_p : SV_DispatchThreadID)
       sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
       ComPtr<ID3D11Texture2D> staging;
       if (SUCCEEDED(device_->CreateTexture2D(&sd, nullptr, &staging))) {
-        context_->CopyResource(staging.Get(), probe_depth_u32_.Get());
+        context_->CopyResource(staging.Get(), depth_tex);
         std::vector<uint32_t> faces(static_cast<size_t>(6u) * kProbeRes * kProbeRes, 0xFFFFFFFFu);
         uint32_t non_empty = 0u;
         for (uint32_t f = 0u; f < 6u; ++f) {
@@ -4923,7 +5607,7 @@ void main(uint2 trace_p : SV_DispatchThreadID)
             bgra[idx + 3u] = 255u;
           }
         }
-        const fs::path p = out_dir / "probe_panorama_clean.png";
+        const fs::path p = out_dir / depth_name;
         if (SavePngBgra8(p, kPanoW, kPanoH, bgra)) {
           std::cout << "Saved " << p.string() << "\n";
         }
@@ -4943,7 +5627,7 @@ void main(uint2 trace_p : SV_DispatchThreadID)
       sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
       ComPtr<ID3D11Texture2D> staging;
       if (SUCCEEDED(device_->CreateTexture2D(&sd, nullptr, &staging))) {
-        context_->CopyResource(staging.Get(), probe_colour_.Get());
+        context_->CopyResource(staging.Get(), colour_tex);
         std::vector<uint16_t> faces(static_cast<size_t>(6u) * kProbeRes * kProbeRes * 4u, 0u);
         for (uint32_t f = 0u; f < 6u; ++f) {
           const UINT sub = D3D11CalcSubresource(0u, f, kProbeMips);
@@ -4978,7 +5662,7 @@ void main(uint2 trace_p : SV_DispatchThreadID)
           }
         }
         std::cout << std::format("Probe colour pano alpha>0 pixels: {} / {}\n", col_nz, kPanoW * kPanoH);
-        const fs::path p = out_dir / "probe_colour_clean.png";
+        const fs::path p = out_dir / colour_name;
         if (SavePngBgra8(p, kPanoW, kPanoH, bgra)) {
           std::cout << "Saved " << p.string() << "\n";
         }
@@ -4994,6 +5678,7 @@ void main(uint2 trace_p : SV_DispatchThreadID)
 
   bool wrv_enabled_ = false;
   bool wrv_forward_glass_enabled_ = false;
+  bool wrv_remote_probe_enabled_ = false;
   bool wrv_has_lighting_ = false;
   bool wrv_has_water_ = false;
   bool wrv_probe_cleared_ = false;
@@ -5036,6 +5721,22 @@ void main(uint2 trace_p : SV_DispatchThreadID)
   std::vector<ComPtr<ID3D11UnorderedAccessView>> probe_colour_mip_uavs_;
   ComPtr<ID3D11Texture2D> probe_dsv_tex_;
   ComPtr<ID3D11DepthStencilView> probe_dsv_;
+  ComPtr<ID3D11ComputeShader> wrv_remote_target_cs_;
+  std::vector<CmdDraw> wrv_probe_draw_cmds_;
+  ComPtr<ID3D11Texture2D> remote_probe_depth_u32_;
+  ComPtr<ID3D11ShaderResourceView> remote_probe_depth_u32_srv_;
+  ComPtr<ID3D11UnorderedAccessView> remote_probe_depth_u32_uav_;
+  ComPtr<ID3D11Texture2D> remote_probe_colour_;
+  ComPtr<ID3D11ShaderResourceView> remote_probe_colour_srv_;
+  ComPtr<ID3D11RenderTargetView> remote_probe_colour_rtv_;
+  std::vector<ComPtr<ID3D11ShaderResourceView>> remote_probe_colour_mip_srvs_;
+  std::vector<ComPtr<ID3D11UnorderedAccessView>> remote_probe_colour_mip_uavs_;
+  ComPtr<ID3D11Texture2D> remote_probe_dsv_tex_;
+  ComPtr<ID3D11DepthStencilView> remote_probe_dsv_;
+  ComPtr<ID3D11Texture2D> multi_probe_depth_;
+  ComPtr<ID3D11ShaderResourceView> multi_probe_depth_srv_;
+  ComPtr<ID3D11Texture2D> multi_probe_colour_;
+  ComPtr<ID3D11ShaderResourceView> multi_probe_colour_srv_;
   ComPtr<ID3D11Buffer> cb_probe_;
   ComPtr<ID3D11Buffer> cb_clipmap_;
   ComPtr<ID3D11Buffer> cb_pass_;
