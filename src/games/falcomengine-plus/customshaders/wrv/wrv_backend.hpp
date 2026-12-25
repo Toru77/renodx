@@ -90,8 +90,8 @@ inline constexpr size_t kMaxFoliagePairEntries = 8192u;
 // the frame cap that ends a fill the capture can never make quiet.
 inline constexpr uint64_t kProbeTrianglesPerFrame = 1000000u;
 inline constexpr uint32_t kProbeIndirectPerFrame = 16u;
-inline constexpr uint64_t kProbeFillMaxFrames = 90u;
-inline constexpr uint64_t kRemoteProbeFillMaxFrames = 6u;
+inline constexpr uint64_t kProbeFillMaxFrames = 5u;
+inline constexpr uint64_t kRemoteProbeFillMaxFrames = 5u;
 // M3.24a: a 1024-texel probe face has 11 mip levels, so the per-level colour views are sized for the largest probe.
 inline constexpr uint32_t kProbeColourMipLevels = 11u;
 // M3.24d: how long a probe swap cross-fades in the reflection denoiser (about a quarter second at 60 fps), so every probe
@@ -496,6 +496,7 @@ struct WrvBackendState {
   // Key -> generation of the probe it was replayed into. A draw whose key already holds the current target's generation is
   // skipped, so a fill visits each caster once even when the game draws it every frame.
   std::unordered_map<uint64_t, uint32_t> probe_captured_generation = {};
+  std::unordered_map<uint64_t, uint32_t> probe_remote_captured_generation = {};
   uint32_t probe_frame_captures = 0u;
   uint32_t probe_frame_deferred = 0u;
   uint32_t probe_frame_indirect = 0u;
@@ -1393,6 +1394,7 @@ inline void ReleaseReflectionProbe(WrvBackendState& state) {
   state.probe_target = 0u;
   state.probe_colour_frame = std::numeric_limits<uint64_t>::max();
   state.probe_captured_generation.clear();
+  state.probe_remote_captured_generation.clear();
 }
 
 // M3.17: releases the per-pixel world-cache debug target and its footprint accounting. Its bytes are kept inside
@@ -3178,6 +3180,7 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
       state.probe_remote_anchor_cam = {};
       state.probe_remote_anchor_valid = false;
       state.probe_captured_generation.clear();
+      state.probe_remote_captured_generation.clear();
     }
     static_cache::Clear();
     state.probe_floor_pending = false;
@@ -6393,11 +6396,15 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   const uint32_t source_tag = shadow ? 0u : 1u;
   const uint64_t key = ComputeStaticKey(context, call, ia, vertex.hash, source_tag);
   const uint32_t target_generation = state.probe_fill_active ? state.probe_back_generation : state.probe_front_generation;
-  const auto captured = state.probe_captured_generation.find(key);
-  if (captured != state.probe_captured_generation.end() && captured->second == target_generation) return;
+  auto& captured_map = ((state.probe_fill_active && state.probe_fill_is_remote)
+                            ? state.probe_remote_captured_generation
+                            : state.probe_captured_generation);
+  const auto captured = captured_map.find(key);
+  if (captured != captured_map.end() && captured->second == target_generation) return;
 
-  const uint32_t draw_cap = static_cast<uint32_t>(std::clamp(std::lround(
+  const uint32_t user_budget = static_cast<uint32_t>(std::clamp(std::lround(
       std::isfinite(g_refl_probe_budget) ? g_refl_probe_budget : 128.f), 8L, 512L));
+  const uint32_t draw_cap = (state.probe_fill_active ? std::min(user_budget, 56u) : user_budget);
   const uint64_t triangles = StaticDrawTriangles(context, call);
   if (state.probe_frame_captures >= draw_cap
       || !falcom_capture::CanAdmitStaticReplay(falcom_capture::ReplayConsumer::WRV_PROBE)) {
@@ -6468,8 +6475,8 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   PassEnd(context, profiler::WrvGpuRow::REFL_PROBE_CAPTURE);
   if (scene_cb != nullptr) scene_cb->Release();
 
-  if (state.probe_captured_generation.size() >= kMaxCapturedEpochEntries) state.probe_captured_generation.clear();
-  state.probe_captured_generation.insert_or_assign(key, target_generation);
+  if (captured_map.size() >= kMaxCapturedEpochEntries) captured_map.clear();
+  captured_map.insert_or_assign(key, target_generation);
   if (target == 0u) {
     state.probe_front_mips_dirty = true;
   }
@@ -6630,7 +6637,11 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         if (forward_valid) {
           state.probe_back_forward = forward;
         }
-        state.probe_captured_generation.clear();
+        if (is_remote) {
+          state.probe_remote_captured_generation.clear();
+        } else {
+          state.probe_captured_generation.clear();
+        }
         const UINT empty[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
         context->ClearUnorderedAccessViewUint(state.probe_uav[1], empty);
         if (state.probe_dsv[1] != nullptr) {
@@ -6689,7 +6700,8 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         const bool quiet = state.probe_frame_captures == 0u && state.probe_frame_deferred == 0u;
         const uint64_t max_fill_frames =
             (state.probe_fill_is_remote ? kRemoteProbeFillMaxFrames : kProbeFillMaxFrames);
-        if ((fill_frames >= 1u && quiet) || fill_frames >= max_fill_frames) {
+        if ((fill_frames >= 2u && state.probe_frame_deferred == 0u) || (fill_frames >= 1u && quiet)
+            || fill_frames >= max_fill_frames) {
           // Carry over only screen-lit refined texels (alpha > 0.65) onto the fresh direct-lit back probe before
           // rebuilding mips and copying slices into the multi-probe array.
           if (state.probe_colour_tex[1] != nullptr) {
@@ -6849,7 +6861,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         SavedReplayIaVsState saved_ia_vs;
         saved_ia_vs.Save(context);
         static_cache::ReplayForProbe(
-            context, state.probe_back_generation, 24u, 150000u,
+            context, state.probe_back_generation, 10u, 75000u,
             [&](const static_cache::StaticMeshEntry& entry) {
               ID3D11GeometryShader* probe_gs = state.probe_camera_gs;
               if (entry.from_shadow) {
