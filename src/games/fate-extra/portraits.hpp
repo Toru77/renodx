@@ -126,9 +126,6 @@ struct State {
   bool composite_pipeline_failed = false;
   bool fence_failed = false;
   std::vector<std::pair<uint32_t, uint32_t>> failed_targets;
-#ifdef FATE_EXTRA_TRACY
-  std::vector<uint32_t> logged_unseen_ps;
-#endif
   double saved_width = 0.0;
   double saved_height = 0.0;
   bool saved_valid = false;
@@ -445,23 +442,6 @@ inline void PrepareWorkerMain() {
             const auto code = (job_scale == 2u ? __0xA8073CBB : __portrait_0xA8073CBB_3x);
             renodx::utils::shader::AddShaderReplacement(&subobjects[source.pixel_index], code, dev->get_api());
           }
-#ifdef FATE_EXTRA_TRACY
-          else {
-            bool log_unseen = false;
-            {
-              std::unique_lock lock(state.mutex);
-              if (state.owner == dev
-                  && std::ranges::find(state.logged_unseen_ps, source.pixel_hash) == state.logged_unseen_ps.end()) {
-                state.logged_unseen_ps.push_back(source.pixel_hash);
-                log_unseen = true;
-              }
-            }
-            if (log_unseen) {
-              renodx::utils::log::i(std::format(
-                  "fate-extra portraits: generic supersampling for Spine pixel shader 0x{:08X}.", source.pixel_hash));
-            }
-          }
-#endif
           bool format_found = false;
           bool blend_found = false;
           for (uint32_t index = 0u; index < source.subobject_count; ++index) {
@@ -669,9 +649,6 @@ inline void Destroy(device* source) {
   state.composite_pipeline_failed = false;
   state.fence_failed = false;
   state.failed_targets.clear();
-#ifdef FATE_EXTRA_TRACY
-  state.logged_unseen_ps.clear();
-#endif
   state.drawn_valid = false;
   state.save_pending = false;
   state.observed_scale = 0u;
@@ -1034,6 +1011,7 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
   pixel_hash = shader_rules::ResolvePortraitHash(pixel_hash);
   const bool known_portrait_ps =
       (pixel_hash == shader_rules::PORTRAIT_NORMAL_HASH || pixel_hash == shader_rules::PORTRAIT_EFFECT_HASH);
+  if (!known_portrait_ps) return;
   auto* cloned = renodx::utils::pipeline::ClonePipelineSubObjects(subobjects, subobject_count);
   if (cloned == nullptr) return;
   bool notify = false;
