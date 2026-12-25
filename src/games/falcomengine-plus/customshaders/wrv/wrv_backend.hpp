@@ -55,6 +55,7 @@
 #include "../../capture/capture_demand.hpp"
 #include "../../capture/capture_draw_observer.hpp"
 #include "../../capture/capture_scene_lights.hpp"
+#include "../../capture/capture_trace.hpp"
 #include "./wrv_report.hpp"
 #include "./wrv_scene_dump.hpp"
 #include "./wrv_static_cache.hpp"
@@ -497,11 +498,20 @@ struct WrvBackendState {
   // skipped, so a fill visits each caster once even when the game draws it every frame.
   std::unordered_map<uint64_t, uint32_t> probe_captured_generation = {};
   std::unordered_map<uint64_t, uint32_t> probe_remote_captured_generation = {};
+  std::unordered_map<uint64_t, uint32_t> probe_trace_geom_generation = {};
+  std::unordered_map<uint64_t, uint32_t> probe_trace_remote_geom_generation = {};
   uint32_t probe_frame_captures = 0u;
   uint32_t probe_frame_deferred = 0u;
   uint32_t probe_frame_indirect = 0u;
   uint64_t probe_frame_triangles = 0u;
   uint64_t probe_total_captures = 0u;
+  uint32_t probe_frame_cap_shadow = 0u;
+  uint32_t probe_frame_cap_camera = 0u;
+  uint32_t probe_frame_cap_indirect = 0u;
+  uint32_t probe_frame_miss_new_geom = 0u;
+  uint32_t probe_frame_miss_key_churn = 0u;
+  uint32_t probe_frame_static_cache_replays = 0u;
+  uint64_t probe_frame_raw_tris = 0u;
   // M3.24h reflecting-floor height probe: a two-element RWBuffer<float4> (slot 0 surfaces, slot 1 water), its UAV and the
   // readback staging. The CPU keeps the measured floor height and validity the probe centre anchors above.
   ID3D11Buffer* probe_floor = nullptr;
@@ -1395,6 +1405,8 @@ inline void ReleaseReflectionProbe(WrvBackendState& state) {
   state.probe_colour_frame = std::numeric_limits<uint64_t>::max();
   state.probe_captured_generation.clear();
   state.probe_remote_captured_generation.clear();
+  state.probe_trace_geom_generation.clear();
+  state.probe_trace_remote_geom_generation.clear();
 }
 
 // M3.17: releases the per-pixel world-cache debug target and its footprint accounting. Its bytes are kept inside
@@ -3181,6 +3193,8 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
       state.probe_remote_anchor_valid = false;
       state.probe_captured_generation.clear();
       state.probe_remote_captured_generation.clear();
+      state.probe_trace_geom_generation.clear();
+      state.probe_trace_remote_geom_generation.clear();
     }
     static_cache::Clear();
     state.probe_floor_pending = false;
@@ -6481,6 +6495,40 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   }
   state.probe_frame_captures += 1u;
   state.probe_total_captures += 1u;
+  if (shadow) {
+    state.probe_frame_cap_shadow += 1u;
+  } else {
+    state.probe_frame_cap_camera += 1u;
+  }
+  if (call.indirect) {
+    state.probe_frame_cap_indirect += 1u;
+  }
+  state.probe_frame_raw_tris += triangles;
+  if (falcom_capture::trace::IsActive()) {
+    uint64_t geom_key = 0x9E3779B97F4A7C15ull;
+    geom_key = falcom_extended_shadows::MixKey64(geom_key, static_cast<uint64_t>(source_tag));
+    geom_key = falcom_extended_shadows::MixKey64(geom_key, vertex.hash);
+    geom_key = falcom_extended_shadows::MixKey64(geom_key, ia.vertex);
+    geom_key = falcom_extended_shadows::MixKey64(
+        geom_key, (static_cast<uint64_t>(ia.vertex_offset) << 32u) | ia.vertex_stride);
+    geom_key = falcom_extended_shadows::MixKey64(geom_key, ia.index);
+    geom_key = falcom_extended_shadows::MixKey64(
+        geom_key, (static_cast<uint64_t>(ia.index_offset) << 32u)
+                      | static_cast<uint32_t>(call.indexed ? 1u : 0u));
+    geom_key = falcom_extended_shadows::MixKey64(
+        geom_key, (static_cast<uint64_t>(call.first) << 32u) | call.count);
+    auto& trace_geom_map = ((state.probe_fill_active && state.probe_fill_is_remote)
+                                ? state.probe_trace_remote_geom_generation
+                                : state.probe_trace_geom_generation);
+    if (trace_geom_map.size() >= kMaxCapturedEpochEntries) trace_geom_map.clear();
+    const auto trace_found = trace_geom_map.find(geom_key);
+    if (trace_found != trace_geom_map.end() && trace_found->second == target_generation) {
+      state.probe_frame_miss_key_churn += 1u;
+    } else {
+      state.probe_frame_miss_new_geom += 1u;
+      trace_geom_map.insert_or_assign(geom_key, target_generation);
+    }
+  }
   falcom_capture::RecordStaticReplay(falcom_capture::ReplayConsumer::WRV_PROBE);
   state.probe_frame_triangles = std::min(state.probe_frame_triangles + triangles, kProbeTrianglesPerFrame);
   if (call.indirect) state.probe_frame_indirect += 1u;
@@ -6638,8 +6686,10 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         }
         if (is_remote) {
           state.probe_remote_captured_generation.clear();
+          state.probe_trace_remote_geom_generation.clear();
         } else {
           state.probe_captured_generation.clear();
+          state.probe_trace_geom_generation.clear();
         }
         const UINT empty[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
         context->ClearUnorderedAccessViewUint(state.probe_uav[1], empty);
@@ -6794,6 +6844,17 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
       state.probe_frame_deferred = 0u;
       state.probe_frame_indirect = 0u;
       state.probe_frame_triangles = 0u;
+      state.probe_frame_cap_shadow = 0u;
+      state.probe_frame_cap_camera = 0u;
+      state.probe_frame_cap_indirect = 0u;
+      state.probe_frame_miss_new_geom = 0u;
+      state.probe_frame_miss_key_churn = 0u;
+      state.probe_frame_static_cache_replays = 0u;
+      state.probe_frame_raw_tris = 0u;
+      if (!falcom_capture::trace::IsActive()) {
+        if (!state.probe_trace_geom_generation.empty()) state.probe_trace_geom_generation.clear();
+        if (!state.probe_trace_remote_geom_generation.empty()) state.probe_trace_remote_geom_generation.clear();
+      }
 
       if (!state.probe_fill_active) {
         if (state.probe_front_mips_dirty && state.probe_colour_tex[0] != nullptr) {
@@ -6858,9 +6919,11 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         upload_constants();
         SavedReplayIaVsState saved_ia_vs;
         saved_ia_vs.Save(context);
+        PassBegin(context, profiler::WrvGpuRow::REFL_PROBE_CACHE_REPLAY);
         static_cache::ReplayForProbe(
             context, state.probe_back_generation, 24u, 150000u,
             [&](const static_cache::StaticMeshEntry& entry) {
+              state.probe_frame_static_cache_replays += 1u;
               ID3D11GeometryShader* probe_gs = state.probe_camera_gs;
               if (entry.from_shadow) {
                 probe_gs = state.probe_shadow_gs;
@@ -6901,6 +6964,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
               };
               ReplayStaticDraw(context, replay_call, entry.from_shadow, entry.shadow_cb_slot, scene_cb, probe_draw);
             });
+        PassEnd(context, profiler::WrvGpuRow::REFL_PROBE_CACHE_REPLAY);
         saved_ia_vs.Restore(context);
       }
       state.probe_reason = state.probe_fill_active ? (state.probe_fill_is_remote ? "filling_remote" : "filling")

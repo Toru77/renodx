@@ -9636,6 +9636,14 @@ static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
         .gpu_voxelize_shadow_ms = falcom_wrv::profiler::LastGpuRowMs(falcom_wrv::profiler::WrvGpuRow::VOXELIZE_SHADOW),
         .gpu_voxelize_camera_ms = falcom_wrv::profiler::LastGpuRowMs(falcom_wrv::profiler::WrvGpuRow::VOXELIZE_CAMERA),
         .gpu_refl_trace_ms = falcom_wrv::profiler::LastGpuRowMs(falcom_wrv::profiler::WrvGpuRow::REFL_TRACE),
+        .probe_cap_shadow = wrv.probe_frame_cap_shadow,
+        .probe_cap_camera = wrv.probe_frame_cap_camera,
+        .probe_cap_indirect = wrv.probe_frame_cap_indirect,
+        .probe_miss_new_geom = wrv.probe_frame_miss_new_geom,
+        .probe_miss_key_churn = wrv.probe_frame_miss_key_churn,
+        .probe_static_cache_replays = wrv.probe_frame_static_cache_replays,
+        .probe_tris = wrv.probe_frame_raw_tris,
+        .gpu_probe_cache_replay_ms = falcom_wrv::profiler::LastGpuRowMs(falcom_wrv::profiler::WrvGpuRow::REFL_PROBE_CACHE_REPLAY),
     });
   }
   falcom_capture::AdvanceBudgetFrame();

@@ -55,6 +55,14 @@ struct TraceRow {
   double gpu_voxelize_shadow_ms = 0.0;
   double gpu_voxelize_camera_ms = 0.0;
   double gpu_refl_trace_ms = 0.0;
+  uint32_t probe_cap_shadow = 0u;
+  uint32_t probe_cap_camera = 0u;
+  uint32_t probe_cap_indirect = 0u;
+  uint32_t probe_miss_new_geom = 0u;
+  uint32_t probe_miss_key_churn = 0u;
+  uint32_t probe_static_cache_replays = 0u;
+  uint64_t probe_tris = 0u;
+  double gpu_probe_cache_replay_ms = 0.0;
 };
 
 struct TraceStatus {
@@ -121,16 +129,22 @@ inline void FlushTraceFileLocked() {
          "need_static_cache,need_unculled,budget_ext_replays,budget_voxel_replays,budget_probe_replays,"
          "budget_unculled_indirect,budget_unculled_instances,cam_x,cam_y,cam_z,probe_fill_active,"
          "probe_remote_active,probe_captures,probe_deferred,gpu_probe_capture_ms,gpu_voxelize_shadow_ms,"
-         "gpu_voxelize_camera_ms,gpu_refl_trace_ms\n";
+         "gpu_voxelize_camera_ms,gpu_refl_trace_ms,probe_cap_shadow,probe_cap_camera,"
+         "probe_cap_indirect,probe_miss_new_geom,probe_miss_key_churn,probe_static_cache_replays,"
+         "probe_tris,gpu_probe_cache_replay_ms\n";
   for (const TraceRow& row : g_rows) {
     out << std::format(
-        "{},{:.3f},{},{},{},{},{},{},{},{},{},{},{},{},{:.4f},{:.4f},{:.4f},{},{},{},{},{:.4f},{:.4f},{:.4f},{:.4f}\n",
+        "{},{:.3f},{},{},{},{},{},{},{},{},{},{},{},{},{:.4f},{:.4f},{:.4f},{},{},{},{},{:.4f},{:.4f},{:.4f},{:.4f},"
+        "{},{},{},{},{},{},{},{:.4f}\n",
         row.frame, row.dt_ms, row.need_ext_shadows, row.ext_static_fill, row.need_voxels, row.need_refl_probe,
         row.refl_visible, row.need_static_cache, row.need_unculled, row.budget_ext_replays,
         row.budget_voxel_replays, row.budget_probe_replays, row.budget_unculled_indirect,
         row.budget_unculled_instances, row.cam_x, row.cam_y, row.cam_z, row.probe_fill_active,
         row.probe_remote_active, row.probe_captures, row.probe_deferred, row.gpu_probe_capture_ms,
-        row.gpu_voxelize_shadow_ms, row.gpu_voxelize_camera_ms, row.gpu_refl_trace_ms);
+        row.gpu_voxelize_shadow_ms, row.gpu_voxelize_camera_ms, row.gpu_refl_trace_ms,
+        row.probe_cap_shadow, row.probe_cap_camera, row.probe_cap_indirect,
+        row.probe_miss_new_geom, row.probe_miss_key_churn, row.probe_static_cache_replays,
+        row.probe_tris, row.gpu_probe_cache_replay_ms);
   }
   g_status.phase = Phase::Done;
   g_status.filename = filename;
